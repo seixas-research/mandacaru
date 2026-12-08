@@ -1,5 +1,5 @@
 //! The streamed Cholesky columns of the PAW-LCAO supercell's two-body source against the stored
-//! pair densities (`BLOCH_VQE_PLAN.md` 4.5): `BasisCoulomb` forms each column from the `n`
+//! pair densities: `BasisCoulomb` forms each column from the `n`
 //! functions of the supercell, `StoredColumns` reads it from the `n^2` held transforms of their
 //! products ([`mandacaru_periodic::wannier::downfold::pairs`]). The diagonal, every column
 //! and the Cholesky-factored integrals agree to rounding. The factors the Hamiltonian stores per

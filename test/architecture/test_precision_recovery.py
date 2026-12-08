@@ -129,66 +129,31 @@ class TestRouteRefusals:
         assert reached
 
 
-class TestQuantumFloors:
-    """A setting the complex64 state cannot resolve raises, naming the floor."""
-
-    @property
-    def energy_floor(self):
-        from mandacaru import _native
-
-        return _native.FLOAT32_ENERGY_FLOOR_HA
-
-    @property
-    def gradient_floor(self):
-        from mandacaru import _native
-
-        return _native.FLOAT32_GRADIENT_FLOOR
-
-    def test_the_floors_are_positive_rust_constants_in_hartree(self):
-        assert 0 < self.energy_floor < 1e-3
-        assert 0 < self.gradient_floor < 1e-3
+class TestQuantumTolerances:
+    """Every setting a float64 run accepts, a float32 run accepts: the tolerance the precision
+    cannot reach is raised to that precision's floor where the solver is built, never refused."""
 
     @pytest.mark.parametrize("method", ["vqe", "adapt-vqe", "subspace-vqe",
                                         "subspace-adapt-vqe"])
-    def test_an_optimizer_tolerance_below_the_floor_raises(self, method):
-        below = self.energy_floor / 100
-        with pytest.raises(ValueError, match=rf"optimizer tol {below:g} Ha.*float32 energy floor {self.energy_floor:g} Ha"):
-            Mandacaru(method=method, precision="float32",
-                      optimizer={"method": "SLSQP", "tol": below})
-
-    def test_a_tolerance_at_the_floor_is_accepted(self):
-        calc = Mandacaru(method="vqe", precision="float32",
-                         optimizer={"method": "SLSQP", "tol": self.energy_floor})
-        assert calc._optimizer["tol"] == self.energy_floor
+    def test_an_optimizer_tolerance_below_the_float32_floor_is_accepted(self, method):
+        calc = Mandacaru(method=method, precision="float32",
+                         optimizer={"method": "SLSQP", "tol": 1e-12})
+        assert calc._optimizer["tol"] == 1e-12
 
     @pytest.mark.parametrize("method", ["adapt-vqe", "subspace-adapt-vqe"])
-    def test_an_adapt_gradient_threshold_below_the_floor_raises(self, method):
-        below = self.gradient_floor / 100
-        with pytest.raises(ValueError, match=rf"gradient.*{below:g}.*floor {self.gradient_floor:g} Ha/rad"):
-            Mandacaru(method=method, precision="float32", convergence={"gradient": below})
+    def test_an_adapt_gradient_threshold_below_the_float32_floor_is_accepted(self, method):
+        Mandacaru(method=method, precision="float32",
+                  convergence={"gradient": 1e-12, "energy": 1e-12})
 
-    def test_an_adapt_energy_threshold_below_the_floor_raises(self):
-        from mandacaru import _native
-
-        below_ev = self.energy_floor * _native.HARTREE_TO_EV / 100
-        with pytest.raises(ValueError, match=rf"convergence\['energy'\].*floor {self.energy_floor:g} Ha"):
-            Mandacaru(method="adapt-vqe", precision="float32",
-                      convergence={"energy": below_ev})
-
-    def test_a_tolerance_of_none_resolves_below_the_floor_and_raises_before_the_scf(self):
-        with pytest.raises(ValueError, match=rf"tol=None.*float32 energy floor {self.energy_floor:g} Ha"):
-            Mandacaru(method="vqe", precision="float32",
+    def test_a_tolerance_of_none_is_accepted_in_both_precisions(self):
+        for precision in ("float32", "float64"):
+            Mandacaru(method="vqe", precision=precision,
                       optimizer={"method": "SLSQP", "tol": None})
-        # SPSA without a tolerance runs its whole budget and tests nothing.
-        Mandacaru(method="vqe", precision="float32",
-                  optimizer={"method": "SPSA", "tol": None})
+            Mandacaru(method="vqe", precision=precision,
+                      optimizer={"method": "SPSA", "tol": None})
 
-    def test_the_same_settings_are_fine_in_float64(self):
-        Mandacaru(method="adapt-vqe", convergence={"gradient": 1e-7, "energy": 1e-9},
-                  optimizer={"method": "SLSQP", "tol": 1e-12})
-
-    def test_an_unset_tolerance_resolves_to_the_floor_and_float64_keeps_its_own(self):
-        assert Mandacaru(method="vqe", precision="float32")._optimizer["tol"] == self.energy_floor
+    def test_an_unset_tolerance_is_the_same_in_both_precisions(self):
+        assert Mandacaru(method="vqe", precision="float32")._optimizer["tol"] == 1e-12
         assert Mandacaru(method="vqe")._optimizer["tol"] == 1e-12
 
     def test_a_circuit_device_has_no_state_vector_and_no_floor(self):

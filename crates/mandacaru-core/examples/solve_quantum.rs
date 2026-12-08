@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: solve_quantum CACHE [adapt]")?;
     let context = Context::new(Some(1), 512 * 1024 * 1024)?;
     let problem = Document::read(&context, std::path::Path::new(&path), HAMILTONIAN)?
-        .problem(&context, true, false, true)?;
+        .problem::<f64>(&context, true, false, true)?;
     let options = SolveOptions {
         adapt: std::env::args().nth(2).as_deref() == Some("adapt"),
         ..Default::default()

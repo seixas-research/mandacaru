@@ -46,7 +46,7 @@ fn vectors<'py>(py: Python<'py>, rows: &[[f64; 3]]) -> PyResult<Array<'py, f64>>
 /// `kick_energy_ha`, `energy_drift` (kick energies), `width_ha` (the basis width `W` of the
 /// reference Fock matrix), `largest_width_ha`, `step_width_bound` (the scheme's largest `dt W`),
 /// `aliased_weight` (the bare weight above `pi / dt`), `builds`, `corrector_iterations`, and
-/// the request. A periodic supercell, float32, an unconverged, fractional-occupation or
+/// the request. A periodic supercell, an unconverged, fractional-occupation or
 /// non-aufbau reference are refused; a spinor (`ghf`) reference runs under the same checks, with
 /// the density kick and an `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10` or `hse06`
 /// functional (a spin kick is refused for it).
@@ -517,8 +517,10 @@ pub fn time_spectrum<'py>(
 /// one point of each star of the operations the SCF kept and completed by the group average
 /// (`kpoints_diagonalized` counts them, `kpoints` the whole mesh; the record's `symmetry` line
 /// names the reason where the whole mesh is visited: the Bethe-Salpeter kernel, a spinor
-/// crystal, DFT+U, a meta-GGA, an SCF that kept no operation, a `bands` window that cuts a
-/// degenerate set). Returns
+/// crystal, DFT+U, a meta-GGA, an SCF that kept no operation). A `bands` window whose edge
+/// falls inside a degenerate multiplet at some k-point raises `ValueError` naming the edge
+/// bands, the k-point, the splitting and the nearest windows that keep whole multiplets; the
+/// default window extends to whole multiplets. Returns
 /// `energies`, `tensor` `(n, 3, 3)` complex, `epsilon` `(n,)` complex along the direction,
 /// `loss` (`-Im 1 / epsilon`), `absorption` (`2 omega Im sqrt(epsilon) / c`, 1/Angstrom),
 /// `static_tensor` `(3, 3)` (`eps(0)` without damping), `sum_rule` `(3, 3)` (`N^{ab}` of the
@@ -527,7 +529,7 @@ pub fn time_spectrum<'py>(
 /// crystal's the velocity `i [V_U, r]` of its +U operator (every kernel but `"independent"`
 /// adds the adiabatic +U kernel; no test gates DFT+U here). A meta-GGA crystal's carries the exact
 /// velocity `i [V_tau, r]` of its kinetic-density operator. Metals, fractional occupations,
-/// hybrid crystals, `precision="float32"`, a mesh not closed under `k -> -k`, a
+/// hybrid crystals, a mesh not closed under `k -> -k`, a
 /// window above the memory budget and a snapshot without a setup raise.
 #[pyfunction]
 #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",

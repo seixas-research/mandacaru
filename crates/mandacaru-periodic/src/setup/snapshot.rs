@@ -293,6 +293,7 @@ impl PeriodicSetup {
             }
         });
         Ok(Self {
+            identity: crate::kept_bands::Identity::fresh(),
             dual,
             grid: crystal.grid.clone(),
             lattice,

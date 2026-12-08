@@ -13,9 +13,9 @@ use mandacaru_math::{Context, Error, Result, C64};
 use mandacaru_periodic::{
     gradient::Breakdown, response::Response, setup::parse::create_setup, setup::parse::AtomSpec,
     setup::parse::SetupInput, setup::PeriodicSetup, solver::Options, stress_terms::Stress, Crystal,
-    Distributed, PeriodicResult, Ranks, SharedState,
+    Distributed, PeriodicResult, SharedState,
 };
-use mandacaru_transport::{InProcess, InProcessRank, Traffic, Transport};
+use mandacaru_transport::{InProcess, InProcessRank, Ranks, Traffic, Transport};
 use nalgebra::{Matrix3, Vector3};
 use std::sync::{Arc, OnceLock};
 
@@ -128,12 +128,38 @@ pub struct Run {
     pub peak: usize,
 }
 
+/// The cell on a mesh of `points` generic k-points, none the partner of another under `-k`, each
+/// with the weight `1 / points`: every point owns matrices, so a rank's memory shows its share.
+pub fn setup_on_a_mesh(ctx: &Context, points: usize) -> PeriodicSetup {
+    setup_with(ctx, "lda-sr", |input| {
+        input.kpoints_frac = (0..points)
+            .map(|i| {
+                [
+                    0.0625 + 0.25 * (i % 4) as f64,
+                    0.1 + 0.4 * ((i / 4) % 2) as f64,
+                    0.2 + 0.3 * (i / 8) as f64,
+                ]
+            })
+            .collect();
+        input.weights = vec![1. / points as f64; points];
+    })
+}
+
 /// The cell built on this rank of its group (its share of the k-points formed here), solved on
 /// the group, and, when `derivatives` is asked for, differentiated on it.
 pub fn run_on(rank: &InProcessRank, derivatives: bool) -> Result<Run> {
+    run_cell_on(rank, derivatives, setup)
+}
+
+/// [`run_on`] of the cell `cell` forms on this rank's context.
+pub fn run_cell_on(
+    rank: &InProcessRank,
+    derivatives: bool,
+    cell: impl FnOnce(&Context) -> PeriodicSetup,
+) -> Result<Run> {
     let ranks = Ranks::on(rank);
     let ctx = rank.context();
-    let crystal = setup(ctx).build_on(ranks)?;
+    let crystal = cell(ctx).build_on(ranks)?;
     let (held_after_build, peak_after_build) = (ctx.memory_used(), ctx.memory_peak());
     let state = crystal.solve_on(ranks, &options())?;
     if !state.converged() {

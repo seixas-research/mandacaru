@@ -5,11 +5,13 @@
 pub mod angular;
 pub mod assignment;
 pub mod autodiff;
+pub mod checkpoint;
 pub mod constrained;
 pub mod context;
 pub mod csr;
 pub mod davidson;
 pub mod derived;
+mod device;
 pub mod farm;
 pub mod fft;
 pub mod files;
@@ -17,6 +19,7 @@ pub mod gemm;
 pub mod geometry;
 pub mod grid;
 pub mod harmonics;
+mod hermitian;
 pub mod index;
 pub mod isosurface;
 pub mod kernels;
@@ -29,12 +32,14 @@ pub mod partial_charges;
 pub mod peaks;
 pub mod pivoted_cholesky;
 pub mod projection;
+mod projection_f32;
 pub mod propagator;
 pub mod radial;
 pub mod random;
 pub mod reciprocal;
 pub mod rigid;
 pub mod roots;
+pub mod scan;
 pub mod separable;
 pub mod sha256;
 pub mod smearing;
@@ -59,11 +64,14 @@ fn invalid(message: impl Into<String>) -> crate::Error {
 pub mod archive;
 
 pub use context::{
-    default_threads, hardware_threads, worker_threads, Buffer, Context, Layout, Lazy, Level,
-    Reservation,
+    default_threads, hardware_threads, share_node_threads, worker_threads, Buffer, Context, Layout,
+    Lazy, Level, Reclaim, Reservation,
 };
+pub use gemm::Real;
 pub use geometry::Geometry;
 pub use index::Grid;
+/// The float32 accelerator (Metal), whose device the [`Context`] hands to the kernels above.
+pub use mandacaru_gpu as gpu;
 pub use mandacaru_kernels::bloch::Complex64;
 pub use mandacaru_kernels::runtime::WorkerStats;
 pub use stages::StageGuard;

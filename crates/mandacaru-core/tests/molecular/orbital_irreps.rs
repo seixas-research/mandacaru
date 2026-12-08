@@ -533,7 +533,7 @@ fn scale(matrix: &DMatrix<f64>) -> f64 {
 
 #[test]
 fn the_sampled_operators_of_aligned_water_keep_both_mirrors_on_the_coarse_grid() {
-    // At 0.35 Angstrom the SCF state breaks both mirrors (measured once, `VASQA_LOG.md`),
+    // At 0.35 Angstrom the SCF state breaks both mirrors (measured once),
     // but the grid, the sampled orbitals and the one-body operators do not.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {

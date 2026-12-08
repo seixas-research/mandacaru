@@ -51,6 +51,34 @@ fn a_payload_larger_than_the_senders_share_raises() {
 }
 
 #[test]
+fn a_paired_exchange_reserves_the_room_for_the_reply_before_it_sends() {
+    // 2 ranks share 4000 bytes, 2000 each. Rank 1 holds 1500 of them, so it has the room for a
+    // 50-number reply (400 B) but not for the 100 numbers (800 B) rank 0 hands it: it refuses
+    // at once, before it sends, and rank 0, released by its end, gets an error naming it.
+    let outcomes = InProcess::new(2, 4000)
+        .unwrap()
+        .run(|rank| {
+            let _held = (rank.rank() == 1)
+                .then(|| rank.context().reserve(1500))
+                .transpose()?;
+            let sent = if rank.rank() == 0 { 100 } else { 50 };
+            let expected = if rank.rank() == 0 { 50 } else { 100 };
+            let outcome = rank.sendrecv(
+                rank.rank() ^ 1,
+                rank.rank() ^ 1,
+                2,
+                &vec![0.0; sent],
+                expected,
+            );
+            Ok((outcome.map(|_| ()), rank.traffic().messages_sent))
+        })
+        .unwrap();
+    assert!(matches!(outcomes[1].0, Err(Error::Budget { .. })));
+    assert_eq!(outcomes[1].1, 0, "the refused rank sent nothing");
+    assert!(matches!(&outcomes[0].0, Err(Error::Kernel(message)) if message.contains("rank 1")));
+}
+
+#[test]
 fn a_group_that_cannot_be_built_raises_by_name() {
     assert!(matches!(InProcess::new(0, 1 << 20), Err(Error::Invalid(_))));
     assert!(matches!(

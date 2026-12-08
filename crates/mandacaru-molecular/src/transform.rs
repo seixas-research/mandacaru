@@ -1,9 +1,32 @@
 use super::two_body::{BlockCut, DenseView, PackedBuilder, TwoBody};
 use super::{integrals::Eri, invalid};
-use mandacaru_algebra::{BlockRule, Encoding, Operator, Term};
+use mandacaru_algebra::{BlockRule, Encoding, Monomials, Operator, OperatorBuilder, Term};
 use mandacaru_math::C64;
-use mandacaru_math::{product, Buffer, Context, Reservation, Result};
+use mandacaru_math::{product, Buffer, Context, Level, Reservation, Result};
 use nalgebra::DMatrix;
+
+/// The rows of the dense visit each lane forms in one window ([`Model::feed`]): the lanes map a
+/// window of rows, then the shards of the builders take their terms from it on lanes of their
+/// own, each shard reading every row of the window in order. A bound on the memory held ahead
+/// of the builders, not on the bits.
+const WINDOW_ROWS_PER_LANE: usize = 4;
+
+/// The Pauli terms of one row of the dense visit, each marked with whether its fermion term is
+/// one-body, grouped by the shard of the builder their string belongs to (the order of the visit
+/// kept inside a group), and the bytes they hold.
+struct MappedRow {
+    terms: Vec<(Term, bool)>,
+    /// `starts[s]..starts[s + 1]` are the terms of shard `s`.
+    starts: Vec<usize>,
+    _memory: Reservation,
+}
+
+impl MappedRow {
+    /// The terms of shard `shard`, in the order of the visit.
+    fn shard(&self, shard: usize) -> &[(Term, bool)] {
+        &self.terms[self.starts[shard]..self.starts[shard + 1]]
+    }
+}
 
 pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Result<Buffer<C64>> {
     four_with(ctx, eri, coefficients, None)
@@ -842,16 +865,33 @@ impl Model {
             _memory: ctx.reserve(64)?,
         })
     }
+    /// The second-quantized terms of the model, as a list ([`Self::visit_fermion_terms`] collected).
     pub fn fermion_terms(&self) -> Result<Vec<(Vec<(usize, bool)>, C64)>> {
+        let mut out = Vec::new();
+        self.visit_fermion_terms(|ladders, coefficient| {
+            out.push((ladders.to_vec(), coefficient));
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Calls `visit` with each second-quantized term of the model, the constant first, then for
+    /// each `(p, q)` its one-body term and the two-body terms `(p, q, r, s)` over `r` and `s`, in
+    /// the order of [`Self::fermion_terms`]. Nothing is listed: a model of 25 orbitals has 1.5
+    /// million such terms, and a builder that merges them as they come ([`Self::operator`]) holds
+    /// only the distinct Pauli strings. A refusal of `visit` ends the walk.
+    pub fn visit_fermion_terms(
+        &self,
+        mut visit: impl FnMut(&[(usize, bool)], C64) -> Result<()>,
+    ) -> Result<()> {
         if let Some(factorized) = &self.spinor_factorized {
-            let mut out = vec![(vec![], C64::new(self.constant, 0.))];
+            visit(&[], C64::new(self.constant, 0.))?;
             let n = 2 * self.m;
             let pairings: Vec<_> = factorized.pairings().collect();
             for p in 0..n {
                 for q in 0..n {
                     let h = self.one.as_slice()[p * n + q];
                     if h.norm() > 1e-12 {
-                        out.push((vec![(p, true), (q, false)], h));
+                        visit(&[(p, true), (q, false)], h)?;
                     }
                     for r in 0..n {
                         for s in 0..n {
@@ -860,51 +900,77 @@ impl Model {
                                 .map(|part| part.matrix[(p, r)] * part.matrix[(q, s)] * part.sign)
                                 .sum();
                             if g.norm() > 1e-12 {
-                                out.push((
-                                    vec![(p, true), (q, true), (s, false), (r, false)],
-                                    0.5 * g,
-                                ));
+                                visit(&[(p, true), (q, true), (s, false), (r, false)], 0.5 * g)?;
                             }
                         }
                     }
                 }
             }
-            return Ok(out);
+            return Ok(());
         }
         let two = self.two_body("the fermion term list")?;
-        let mut out = vec![(vec![], C64::new(self.constant, 0.))];
+        for row in 0..self.dense_rows() {
+            self.visit_dense_row(two, row, &mut visit)?;
+        }
+        Ok(())
+    }
+    /// The rows of the dense visit: the constant, then one row for each `(p, q)`. A row is the
+    /// unit [`Self::operator`] forms on a lane; the visit is the rows in order.
+    fn dense_rows(&self) -> usize {
         let n = if self.spinor { 2 * self.m } else { self.m };
-        for p in 0..n {
-            for q in 0..n {
-                let h = self.one.as_slice()[p * n + q];
-                if h.norm() > 1e-12 {
-                    for spin in 0..if self.spinor { 1 } else { 2 } {
-                        out.push((vec![(p + spin * n, true), (q + spin * n, false)], h));
-                    }
-                }
-                for r in 0..n {
-                    for s in 0..n {
-                        let g = two.get(p, q, r, s);
-                        if g.norm() > 1e-12 {
-                            for alpha in 0..if self.spinor { 1 } else { 2 } {
-                                for beta in 0..if self.spinor { 1 } else { 2 } {
-                                    out.push((
-                                        vec![
-                                            (p + alpha * n, true),
-                                            (q + beta * n, true),
-                                            (s + beta * n, false),
-                                            (r + alpha * n, false),
-                                        ],
-                                        0.5 * g,
-                                    ));
-                                }
-                            }
+        1 + n * n
+    }
+    /// An upper bound of the Pauli terms row `row` maps to: its fermion terms, at most 16 strings
+    /// each (a product of four ladders of two strings, merged).
+    fn dense_row_terms(&self, row: usize) -> usize {
+        if row == 0 {
+            return 1;
+        }
+        let n = if self.spinor { 2 * self.m } else { self.m };
+        let spins = if self.spinor { 1 } else { 2 };
+        (spins + spins * spins * n * n) * 16
+    }
+    /// The terms of row `row` of the dense visit ([`Self::dense_rows`]), in the order of
+    /// [`Self::fermion_terms`]: row 0 is the constant, row `1 + p * n + q` the one-body term of
+    /// `(p, q)` and the two-body terms `(p, q, r, s)` over `r` and `s`.
+    fn visit_dense_row(
+        &self,
+        two: &TwoBody,
+        row: usize,
+        visit: &mut impl FnMut(&[(usize, bool)], C64) -> Result<()>,
+    ) -> Result<()> {
+        if row == 0 {
+            return visit(&[], C64::new(self.constant, 0.));
+        }
+        let n = if self.spinor { 2 * self.m } else { self.m };
+        let (p, q) = ((row - 1) / n, (row - 1) % n);
+        let h = self.one.as_slice()[p * n + q];
+        if h.norm() > 1e-12 {
+            for spin in 0..if self.spinor { 1 } else { 2 } {
+                visit(&[(p + spin * n, true), (q + spin * n, false)], h)?;
+            }
+        }
+        for r in 0..n {
+            for s in 0..n {
+                let g = two.get(p, q, r, s);
+                if g.norm() > 1e-12 {
+                    for alpha in 0..if self.spinor { 1 } else { 2 } {
+                        for beta in 0..if self.spinor { 1 } else { 2 } {
+                            visit(
+                                &[
+                                    (p + alpha * n, true),
+                                    (q + beta * n, true),
+                                    (s + beta * n, false),
+                                    (r + alpha * n, false),
+                                ],
+                                0.5 * g,
+                            )?;
                         }
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
     pub fn operator(&self, ctx: &Context, mapping: &str) -> Result<Operator> {
         if self.spinor && mapping == "parity_reduced" {
@@ -917,39 +983,212 @@ impl Model {
         if let Some(factorized) = &self.spinor_factorized {
             return factorized.operator(ctx, &encoding, self.one.as_slice(), self.constant);
         }
-        // Budget the finite polynomial expansion before constructing it.
-        let _terms = ctx.reserve(product(&[
-            2 * self.m,
-            2 * self.m,
-            2 * self.m,
-            2 * self.m,
-            384,
-        ])?)?;
-        let mut terms = Vec::new();
-        let mut groups = [Vec::new(), Vec::new()];
-        for (ladders, coefficient) in self.fermion_terms()? {
-            let mapped = encoding.monomial(ctx, &ladders)?;
-            let entries: Vec<_> = mapped
-                .terms
-                .iter()
-                .map(|t| Term {
-                    coefficient: t.coefficient * coefficient,
-                    ..*t
-                })
-                .collect();
-            if !ladders.is_empty() {
-                groups[usize::from(ladders.len() == 4)].extend_from_slice(&entries);
-            }
-            terms.extend(entries);
-        }
-        let mut operator = Operator::from_terms(ctx, encoding.n_qubits(), terms)?;
-        for terms in groups {
-            let group = Operator::from_terms(ctx, encoding.n_qubits(), terms)?;
+        // The terms are merged as they are mapped, so only the distinct Pauli strings are held,
+        // each reserved before it is stored (`OperatorBuilder`). The operator and its one-body
+        // group merge in a first visit of the terms and the two-body group in a second: the
+        // builder of the whole is finished (it keeps its merged terms alone) before the largest
+        // builder of the two-body strings starts, so two merge maps of the size of the Hamiltonian
+        // never exist together. Each builder takes its terms in the order of the visit, so its
+        // sums have the bits of one visit that fed all three. A visit maps its rows on the
+        // context's lanes and feeds the shards of the builders on lanes, each shard the terms of
+        // its strings in the order of the rows ([`Self::feed`]).
+        let n = encoding.n_qubits();
+        let monomials = encoding.monomials(ctx)?;
+        let two = self.two_body("the fermion term list")?;
+        let mut whole = OperatorBuilder::new(ctx, n)?;
+        let mut one_body = OperatorBuilder::new(ctx, n)?;
+        let mut shards: Vec<_> = whole
+            .shards_mut()
+            .iter_mut()
+            .zip(one_body.shards_mut())
+            .collect();
+        self.feed(
+            ctx,
+            two,
+            &monomials,
+            false,
+            &mut shards,
+            |(w, _)| w.index(),
+            |(w, o), terms| {
+                for &(term, one) in terms {
+                    w.add(term)?;
+                    if one {
+                        o.add(term)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        drop(shards);
+        let merging = ctx.stage("operator merge");
+        let mut operator = whole.finish()?;
+        let one_body = one_body.finish()?;
+        drop(merging);
+        let mut two_body = OperatorBuilder::new(ctx, n)?;
+        let mut shards: Vec<_> = two_body.shards_mut().iter_mut().collect();
+        self.feed(
+            ctx,
+            two,
+            &monomials,
+            true,
+            &mut shards,
+            |shard| shard.index(),
+            |shard, terms| {
+                for &(term, _) in terms {
+                    shard.add(term)?;
+                }
+                Ok(())
+            },
+        )?;
+        drop(shards);
+        let merging = ctx.stage("operator merge");
+        let two_body = two_body.finish()?;
+        drop(merging);
+        for group in [one_body, two_body] {
             if !group.terms.is_empty() {
                 operator.decomposition.push(group);
             }
         }
         Ok(operator)
+    }
+    /// Maps the rows of the dense visit to Pauli terms and hands them to the shards of a builder
+    /// (`two_body_only`: the second pass, which maps the four-ladder terms alone). The rows are
+    /// fixed by the problem; a window of them is mapped at once on the context's lanes. Then each
+    /// shard, one state of `shards` that names its place (`index(state)`, the shard of the
+    /// builder it holds), takes the terms of its strings from the rows of the window in the order
+    /// of the visit (`take(state, terms)`, a row's terms with whether each is one-body), the
+    /// shards on separate lanes: a string belongs to one shard alone, so every coefficient is
+    /// summed in the order of a serial visit whatever the lane count. The states must name every
+    /// shard once. A window holds at most a quarter of the free budget (one row at least, which
+    /// is the serial route), and each lane reserves its row's worst case before forming it.
+    fn feed<S: Send>(
+        &self,
+        ctx: &Context,
+        two: &TwoBody,
+        monomials: &Monomials<'_>,
+        two_body_only: bool,
+        shards: &mut [S],
+        index: impl Fn(&S) -> usize + Sync,
+        take: impl Fn(&mut S, &[(Term, bool)]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let mut named = [false; OperatorBuilder::SHARDS];
+        for state in shards.iter() {
+            match named.get_mut(index(state)) {
+                Some(seen) if !*seen => *seen = true,
+                _ => return Err(invalid("the shards of a builder are not named once each")),
+            }
+        }
+        if !named.iter().all(|seen| *seen) {
+            return Err(invalid("the shards of a builder are not named once each"));
+        }
+        let rows = self.dense_rows();
+        let widest = (0..rows).map(|row| self.dense_row_terms(row)).max();
+        let per_row = product(&[widest.unwrap_or(1), size_of::<(Term, bool)>()])?;
+        let mut next = 0;
+        while next < rows {
+            let left = rows - next;
+            let lanes = ctx.independent_lanes(left, per_row, usize::MAX);
+            let held = (ctx.free_budget_bytes() / 4 / per_row.max(1)).max(1);
+            let window = (lanes * WINDOW_ROWS_PER_LANE).min(held).min(left);
+            let formed = {
+                let _stage = ctx.stage("operator terms");
+                ctx.map_independent_lanes(lanes.min(window), window, |i| {
+                    self.map_row(ctx, two, monomials, next + i, two_body_only)
+                })?
+            };
+            let _stage = ctx.stage("operator merge");
+            ctx.run_lanes(Level::Threads, shards, |_, state| {
+                let shard = index(state);
+                for row in &formed {
+                    take(state, row.shard(shard))?;
+                }
+                Ok(())
+            })?;
+            next += window;
+        }
+        Ok(())
+    }
+    /// The Pauli terms of row `row` of the dense visit, scaled by their fermion terms'
+    /// coefficients and marked with whether their fermion term is one-body, in the order of the
+    /// visit. The bytes are reserved at the row's bound before the list is allocated and cut to
+    /// what the row holds.
+    fn map_row(
+        &self,
+        ctx: &Context,
+        two: &TwoBody,
+        monomials: &Monomials<'_>,
+        row: usize,
+        two_body_only: bool,
+    ) -> Result<MappedRow> {
+        let bound = self.dense_row_terms(row);
+        let mut memory = ctx.reserve(product(&[bound, size_of::<(Term, bool)>()])?)?;
+        let mut terms = Vec::new();
+        terms
+            .try_reserve_exact(bound)
+            .map_err(|_| mandacaru_math::Error::Allocation)?;
+        let mut workspace = monomials.workspace(ctx)?;
+        self.visit_dense_row(two, row, &mut |ladders, coefficient| {
+            let four = ladders.len() == 4;
+            if two_body_only && !four {
+                return Ok(());
+            }
+            let one_body = !ladders.is_empty() && !four;
+            let mapped = monomials.map_into(ctx, ladders, &mut workspace)?;
+            // A product of at most four ladders has at most 16 strings, which is the bound.
+            if terms.len() + mapped.len() > bound {
+                return Err(invalid(
+                    "a row of fermion terms maps to more Pauli terms than its bound",
+                ));
+            }
+            terms.extend(mapped.iter().map(|t| {
+                (
+                    Term {
+                        coefficient: t.coefficient * coefficient,
+                        ..*t
+                    },
+                    one_body,
+                )
+            }));
+            Ok(())
+        })?;
+        terms.shrink_to_fit();
+        let bytes = product(&[terms.len(), size_of::<(Term, bool)>()])?;
+        memory.shrink_to(bytes)?;
+        // Grouped by shard, stably: the order of the visit inside a shard is what fixes the sums.
+        let shards = OperatorBuilder::SHARDS;
+        let mut starts = vec![0usize; shards + 1];
+        for (term, _) in &terms {
+            starts[OperatorBuilder::shard_of(term) + 1] += 1;
+        }
+        for shard in 0..shards {
+            starts[shard + 1] += starts[shard];
+        }
+        let Some(&filler) = terms.first() else {
+            return Ok(MappedRow {
+                terms,
+                starts,
+                _memory: memory,
+            });
+        };
+        memory.absorb(ctx.reserve(bytes)?)?;
+        let mut grouped = Vec::new();
+        grouped
+            .try_reserve_exact(terms.len())
+            .map_err(|_| mandacaru_math::Error::Allocation)?;
+        grouped.resize(terms.len(), filler);
+        let mut cursor = starts.clone();
+        for entry in &terms {
+            let shard = OperatorBuilder::shard_of(&entry.0);
+            grouped[cursor[shard]] = *entry;
+            cursor[shard] += 1;
+        }
+        drop(terms);
+        memory.shrink_to(bytes)?;
+        Ok(MappedRow {
+            terms: grouped,
+            starts,
+            _memory: memory,
+        })
     }
 
     /// Return `true` iff every non-negligible 1- and 2-body matrix element of this active model

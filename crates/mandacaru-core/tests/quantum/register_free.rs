@@ -81,7 +81,7 @@ fn every_state_vector_method_refuses_by_name() {
     refusal(problem.register("the test"), "the test");
     refusal(problem.evaluate(&[], &[], true), "energy evaluation");
     refusal(problem.prepare_state(&[], &[], true), "prepare_state");
-    refusal(problem.rdms::<C64>(&[], false), "density matrices");
+    refusal(problem.rdms(&[], false), "density matrices");
     refusal(
         problem.solve(&SolveOptions::default(), None),
         "a native simulation",
@@ -169,7 +169,7 @@ fn tapering_keeps_the_problem_register_free() {
 /// two-body groups together hold its terms once more).
 ///
 /// The counter is the `Context` reservation, the engine's own measure of its allocations; the
-/// peak RSS of a fresh process is measured separately (`VASQA_LOG.md`, tapering without a register).
+/// peak RSS of a fresh process is measured separately (tapering without a register).
 #[test]
 fn tapering_memory_per_term_at_fifty_qubits() {
     let ctx = context();

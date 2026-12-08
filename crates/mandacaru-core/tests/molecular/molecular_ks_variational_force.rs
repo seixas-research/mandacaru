@@ -1,4 +1,4 @@
-//! Analytic variational forces on Kohn-Sham references (`NI-6.1`):
+//! Analytic variational forces on Kohn-Sham references:
 //! * Closed-shell RKS (`lda`, `pbe`, `pbe` + MP2 active space, `r2scan`, `hse06`) vs central FD;
 //! * Open-shell UKS (`pbe`, full and active space) vs central FD;
 //! * Spinor KS (`lda`, `pbe`) zero-SOC parity with UKS and active-space force vs central FD;
@@ -312,7 +312,7 @@ fn spinor_ks_with_spin_orbit_matches_finite_differences() {
             &state,
             &model,
             &problem,
-            reference.complex128().unwrap(),
+            reference.as_slice(),
             &response::Options::default(),
         )
         .unwrap();
@@ -327,7 +327,7 @@ fn spinor_ks_with_spin_orbit_matches_finite_differences() {
                 &s,
                 &m,
                 &p,
-                r.complex128().unwrap(),
+                r.as_slice(),
                 &response::Options::default(),
             )
             .unwrap()

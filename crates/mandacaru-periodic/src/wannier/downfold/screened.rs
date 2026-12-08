@@ -20,13 +20,14 @@ use super::{
 };
 use crate::{
     invalid, response::setup::Setup, screening::bloch::Bloch, screening::dyson,
-    screening::interaction::solve, screening::medium::within, screening::medium::Medium,
-    screening::medium::Paw, screening::transitions::components_of,
-    screening::transitions::Augmentation, screening::transitions::Engine,
-    screening::transitions::Remainders, wannier::model::Channel, wannier::sampling::Frame,
-    wannier::setup::Wannier, Crystal,
+    screening::interaction::conjugate_polarizability, screening::interaction::over_mesh,
+    screening::interaction::solve, screening::medium::frames_bytes, screening::medium::within,
+    screening::medium::Held, screening::medium::Medium, screening::medium::Paw,
+    screening::transitions::components_of, screening::transitions::Augmentation,
+    screening::transitions::Engine, screening::transitions::Remainders, wannier::model::Channel,
+    wannier::sampling::Frame, wannier::setup::Wannier, Crystal,
 };
-use mandacaru_math::{Error, Result, C64};
+use mandacaru_math::{product, Error, Result, C64};
 use nalgebra::{DMatrix, Vector3};
 use std::f64::consts::PI;
 
@@ -41,6 +42,9 @@ pub struct Block {
     pub m: Vec<[i64; 3]>,
     pub delta: DMatrix<C64>,
 }
+
+/// `W - v` of one mesh vector and the integer coordinates `G` of its vectors.
+type Solved = (DMatrix<C64>, Vec<[i64; 3]>);
 
 pub struct Screened {
     pub blocks: Vec<Block>,
@@ -195,11 +199,8 @@ impl<'a> Rest<'a> {
         })
     }
 
-    /// `(chi, Q, G)` at the mesh point `q_cell` (integer mesh coordinates).
-    pub(crate) fn polarizability(
-        &self,
-        q_cell: [i64; 3],
-    ) -> Result<(DMatrix<C64>, Vec<[f64; 3]>, Vec<[i64; 3]>)> {
+    /// `(chi, Q, G)` at the mesh point `q_cell` (integer mesh coordinates), reserved.
+    pub(crate) fn polarizability(&self, q_cell: [i64; 3]) -> Result<Held> {
         let cell = self.cell;
         let mesh = cell.cells;
         let q = cell.vector(q_cell);
@@ -210,8 +211,12 @@ impl<'a> Rest<'a> {
                 pairs.push((&channel[k], &channel[partner(k, q_cell, cell.size)]));
             }
         }
-        let (chi, vectors) = self.medium.polarizability(q, &g, &pairs, mesh)?;
-        Ok((chi, vectors, g))
+        self.medium.polarizability_held(q, g, &pairs, mesh)
+    }
+
+    /// The bytes of the frames a transition of this fragment's states reads ([`frames_bytes`]).
+    fn frames(&self) -> usize {
+        frames_bytes(self.states.iter().flatten())
     }
 
     /// `rho_ab(Q = 0)` of every pair of states of mesh point `k` of a spin channel.
@@ -256,8 +261,8 @@ impl<'a> Rest<'a> {
     /// `W - v` of every mesh point and the long-wavelength head.
     pub(crate) fn interaction(&self, radius: f64) -> Result<Screened> {
         let cell = self.cell;
-        // The mesh points one after another through the shared loop of
-        // `periodic::screening::interaction`, which keeps the lanes out of the medium's pool.
+        // The mesh points on the lanes of the shared loop of `periodic::screening::interaction`:
+        // each vector is one serial polarizability and Dyson solve.
         // When the crystal is time-reversal invariant and the constrained target weights keep
         // `p_a(-k) = p_a(k)`, pair `(q, -q)` via `chi_{GG'}(-q)^* = chi_{-G,-G'}(q)`.
         let energies: Vec<Vec<&[f64]>> = self
@@ -318,6 +323,7 @@ impl<'a> Rest<'a> {
                 },
             ),
         };
+        let head_stage = self.medium.ctx.stage("screening head");
         let head = long_wavelength_head(
             self.wannier,
             &self.medium,
@@ -327,6 +333,7 @@ impl<'a> Rest<'a> {
             self.cutoff,
             self.bands,
         )?;
+        drop(head_stage);
         // The mesh's first vector is `q = 0` and keeps its own `G = 0` slot, which the head fills.
         let at = blocks[0]
             .m
@@ -353,66 +360,78 @@ impl<'a> Rest<'a> {
                 .try_inverse()
                 .ok_or_else(|| invalid("degenerate cell lattice in screened downfolding"))?
                 .transpose();
-        let tr_cache: std::cell::RefCell<
-            std::collections::HashMap<usize, (DMatrix<C64>, Vec<[i64; 3]>)>,
-        > = std::cell::RefCell::new(std::collections::HashMap::new());
-        let solved = solve(
-            ctx,
-            cell.cells,
-            |t| {
-                let q_cell = cell.cell_vector(t);
-                if can_reduce_q {
-                    let neg_q_cell =
-                        std::array::from_fn(|a| (-q_cell[a]).rem_euclid(cell.size[a] as i64));
-                    let neg_t = partner(0, neg_q_cell, cell.size);
-                    if neg_t < t {
-                        if let Some((neg_chi, neg_g)) = tr_cache.borrow_mut().remove(&t) {
-                            let q_phys = cell.vector(q_cell);
-                            let g = crate::screening::medium::within(
-                                &cell.lattice,
-                                q_phys,
-                                self.cutoff,
-                            );
-                            let g_shift = std::array::from_fn(|a| {
-                                (q_cell[a] + neg_q_cell[a]) / cell.size[a] as i64
-                            });
-                            if let Some(chi) =
-                                crate::screening::interaction::conjugate_polarizability(
-                                    &neg_chi, &neg_g, &g, g_shift,
-                                )
-                            {
-                                let vectors: Vec<[f64; 3]> = g
-                                    .iter()
-                                    .map(|gi| {
-                                        let g_cart = reciprocal
-                                            * nalgebra::Vector3::new(
-                                                gi[0] as f64,
-                                                gi[1] as f64,
-                                                gi[2] as f64,
-                                            );
-                                        [
-                                            q_phys[0] + g_cart[0],
-                                            q_phys[1] + g_cart[1],
-                                            q_phys[2] + g_cart[2],
-                                        ]
-                                    })
-                                    .collect();
-                                return Ok((chi, vectors, g));
-                            }
+        // The vectors that are computed: every one, or with time reversal the smaller of each
+        // pair `(q, -q)`, whose task derives the other's polarizability by conjugation. A task is
+        // one serial computation, so a vector's matrix is the same whatever lane ran it.
+        let computed: Vec<usize> = (0..cell.cells)
+            .filter(|&t| !can_reduce_q || t <= negated(t, cell))
+            .collect();
+        // A lane holds the widest of a vector and of its partner (derived from it, or computed
+        // alone when the vector sets do not match).
+        let widest = self.widest(
+            computed
+                .iter()
+                .flat_map(|&t| [cell.cell_vector(t), cell.cell_vector(negated(t, cell))]),
+        );
+        let solve_one =
+            |chi: &DMatrix<C64>, vectors: &[[f64; 3]], g: Vec<[i64; 3]>| -> Result<Solved> {
+                Ok((dyson(ctx, chi, vectors)?.correction, g))
+            };
+        let tasks = over_mesh(
+            &self.medium,
+            computed.len(),
+            self.medium.lane_bytes(widest, self.frames()),
+            |i| -> Result<Vec<(usize, Solved)>> {
+                let t = computed[i];
+                let held = self.polarizability(cell.cell_vector(t))?;
+                let mut solved = Vec::with_capacity(2);
+                solved.push((t, solve_one(&held.chi, &held.vectors, held.g.clone())?));
+                let neg_t = negated(t, cell);
+                if can_reduce_q && t < neg_t {
+                    // The partner `-q` (the mesh vector `neg_t`) from `chi(q)`:
+                    // `chi_{GG'}(-q) = chi_{-G,-G'}(q)^*`, folded by the reciprocal vector that
+                    // brings `-q` into the cell; the partner's own polarizability when the two
+                    // vector sets do not match.
+                    let q_cell = cell.cell_vector(neg_t);
+                    let neg_q_cell = cell.cell_vector(t);
+                    let q_phys = cell.vector(q_cell);
+                    let partner_g = within(&cell.lattice, q_phys, self.cutoff);
+                    let g_shift =
+                        std::array::from_fn(|a| (q_cell[a] + neg_q_cell[a]) / cell.size[a] as i64);
+                    let n = partner_g.len();
+                    let _partner = ctx.reserve(product(&[n, n, 16])?.saturating_add(n * 48))?;
+                    match conjugate_polarizability(&held.chi, &held.g, &partner_g, g_shift) {
+                        Some(conjugated) => {
+                            let vectors: Vec<[f64; 3]> = partner_g
+                                .iter()
+                                .map(|gi| {
+                                    let g_cart = reciprocal
+                                        * Vector3::new(gi[0] as f64, gi[1] as f64, gi[2] as f64);
+                                    [
+                                        q_phys[0] + g_cart[0],
+                                        q_phys[1] + g_cart[1],
+                                        q_phys[2] + g_cart[2],
+                                    ]
+                                })
+                                .collect();
+                            solved.push((neg_t, solve_one(&conjugated, &vectors, partner_g)?));
                         }
-                    } else if t < neg_t {
-                        let (chi, vectors, g) = self.polarizability(q_cell)?;
-                        tr_cache
-                            .borrow_mut()
-                            .insert(neg_t, (chi.clone(), g.clone()));
-                        return Ok((chi, vectors, g));
+                        None => {
+                            let own = self.polarizability(q_cell)?;
+                            solved.push((neg_t, solve_one(&own.chi, &own.vectors, own.g.clone())?));
+                        }
                     }
                 }
-                self.polarizability(q_cell)
+                Ok(solved)
             },
-            |_, solution, _, g| Ok((solution.correction, g)),
         )?;
-        for (t, (correction, g)) in solved.into_iter().enumerate() {
+        let mut by_vector: Vec<Option<Solved>> = (0..cell.cells).map(|_| None).collect();
+        for (t, solved) in tasks.into_iter().flatten() {
+            by_vector[t] = Some(solved);
+        }
+        for (t, solved) in by_vector.into_iter().enumerate() {
+            let (correction, g) =
+                solved.ok_or_else(|| invalid("a mesh vector was left without a screened block"))?;
             let q_cell = cell.cell_vector(t);
             blocks.push(Block {
                 m: g.iter()
@@ -422,6 +441,15 @@ impl<'a> Rest<'a> {
             });
         }
         Ok(blocks)
+    }
+
+    /// The most plane waves any of the mesh vectors `cells` has: what a lane of the loop over
+    /// the mesh holds at its widest.
+    fn widest(&self, cells: impl Iterator<Item = [i64; 3]>) -> usize {
+        cells
+            .map(|q| within(&self.cell.lattice, self.cell.vector(q), self.cutoff).len())
+            .max()
+            .unwrap_or(0)
     }
 
     /// `W - v` of every mesh point from the star representatives alone: each representative's
@@ -438,8 +466,10 @@ impl<'a> Rest<'a> {
         };
         let cell = self.cell;
         let solved = solve(
-            self.medium.ctx,
+            &self.medium,
             representatives.len(),
+            self.widest(representatives.iter().map(|&t| cell.cell_vector(t))),
+            self.frames(),
             |i| self.polarizability(cell.cell_vector(representatives[i])),
             |_, solution, _, g| Ok((solution.correction, g)),
         )?;
@@ -500,7 +530,7 @@ fn long_wavelength_head(
     // The states at `k + q` of one axis: one call sets the matrices of every shifted point up
     // (a call has a fixed cost, 0.25 s for the H2 chain against 0.008 s per point, that chunks
     // would multiply) and the eigensolves, one per point and spin, follow. Every point is
-    // independent, so an axis's points run on the layout's lanes (P6); each frame is computed
+    // independent, so an axis's points run on the layout's lanes; each frame is computed
     // alone, so nothing depends on the number of workers.
     let shifted_frames = |axis: usize| -> Result<Vec<Vec<Frame>>> {
         let mut q = [0.; 3];
@@ -536,10 +566,20 @@ fn long_wavelength_head(
     // The axes one after another (each sets its shifted matrices up through the setup, which may
     // use the pool), the points of an axis on the lanes: one level of lanes, never nested.
     let axes: Vec<Vec<Vec<Frame>>> = (0..3).map(shifted_frames).collect::<Result<Vec<_>>>()?;
-    let mut total = 0.;
-    for (axis, shifted) in axes.iter().enumerate() {
+    // One polarizability and Dyson solve per axis, the three of them on lanes like the mesh
+    // vectors; the axes' heads are added in axis order.
+    let wavevector = |axis: usize| -> [f64; 3] {
         let mut q = [0.; 3];
         q[axis] = HEAD_WAVEVECTOR;
+        q
+    };
+    let widest = (0..3)
+        .map(|axis| within(&cell.lattice, wavevector(axis), cutoff).len())
+        .max()
+        .unwrap_or(0);
+    let head_of = |axis: usize| -> Result<f64> {
+        let shifted = &axes[axis];
+        let q = wavevector(axis);
         let views: Vec<Vec<Bloch<'_>>> = shifted
             .iter()
             .zip(target_weights)
@@ -561,10 +601,13 @@ fn long_wavelength_head(
             .zip(&views)
             .flat_map(|(own, moved)| own.iter().zip(moved))
             .collect();
-        let (chi, vectors) = medium.polarizability(q, &g, &pairs, mesh)?;
-        let interaction = dyson(ctx, &chi, &vectors)?;
-        total += interaction.inverse_dielectric[(head, head)].re;
-    }
+        let held = medium.polarizability_held(q, g, &pairs, mesh)?;
+        let interaction = dyson(ctx, &held.chi, &held.vectors)?;
+        Ok(interaction.inverse_dielectric[(head, head)].re)
+    };
+    let frames = frames_bytes(states.iter().flatten());
+    let heads = over_mesh(medium, 3, medium.lane_bytes(widest, frames), head_of)?;
+    let total = heads.iter().fold(0., |sum, head| sum + head);
     Ok(total / 3.)
 }
 

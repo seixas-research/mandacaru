@@ -201,6 +201,13 @@ pub(crate) mod alloc_harness {
         )
     }
 
+    /// Live bytes allocated on this thread and not yet freed on it. Read it twice around a
+    /// stretch of work with nothing printed in between (the capture buffer of the test harness
+    /// grows on the printing thread), to measure what the stretch released.
+    pub fn thread_live() -> usize {
+        TL_LIVE.with(Cell::get)
+    }
+
     /// `(value, peak_growth, total_allocated, left_alive)` on this thread while `f` runs.
     pub fn measured_thread<T>(f: impl FnOnce() -> T) -> (T, usize, usize, usize) {
         let before = TL_LIVE.with(Cell::get);

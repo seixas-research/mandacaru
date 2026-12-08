@@ -493,3 +493,99 @@ fn the_kernel_of_a_collinear_state_is_the_unrestricted_hessian() {
     }
     assert!(largest < 1e-10, "{largest:e}");
 }
+
+/// A kinetic frame density that rounds to a tiny negative number is round-off of a nonnegative
+/// quantity: the clamp sets it to zero and keeps its slopes, as it does for a tiny positive one.
+/// A clearly negative one is cut off with its slopes, as before.
+#[test]
+fn a_kinetic_clamp_keeps_its_slopes_within_round_off_of_zero() {
+    let at = |v: f64| {
+        let mut d = D::<f64>::c(v);
+        d.d[16] = 0.5;
+        d.d[17] = -0.25;
+        d
+    };
+    let band = KINETIC_NOISE * 7e-3;
+    // Round-off below zero (relative -1e-17 of the 7e-3 it is a difference of): zero value, the
+    // slopes and the indicator of the positive side.
+    let (tiny, kept) = at(-1e-17 * 7e-3).clamp_kinetic(band);
+    let (above, above_kept) = at(1e-17 * 7e-3).clamp_kinetic(band);
+    assert_eq!((tiny.v, kept), (0., 1.));
+    assert_eq!(tiny.d, above.d);
+    assert_eq!(above_kept, 1.);
+    // The band is a statement about round-off: below it the value is cut off with its slopes.
+    let (cut, cut_kept) = at(-1e-3 * 7e-3).clamp_kinetic(band);
+    assert_eq!((cut.v, cut.d, cut_kept), (0., [0.; K], 0.));
+    // A band of width zero is the plain clamp.
+    let (plain, plain_kept) = at(-1e-17 * 7e-3).clamp_kinetic(0.);
+    assert_eq!((plain.v, plain.d, plain_kept), (0., [0.; K], 0.));
+}
+
+/// A fully polarized state whose minority frame density is zero (`|m| = n`): the potentials of
+/// `n` and of `m` are the same for `|m|` a rounding above `n` (a tiny negative minority density)
+/// as for one a rounding below it, and the minority density stays in them (`f = n_up tau_up +
+/// n_dn tau_dn` gives `v_n = (tau_up + tau_dn) / 2`, `v_m = (tau_up - tau_dn) / 2` with `T` along
+/// `m`). A minority density that is clearly negative (`|m|` above `n` by `1e-3` of it) is still
+/// cut off, with its slopes.
+#[test]
+fn the_potentials_of_n_and_m_do_not_depend_on_the_sign_of_a_rounding() {
+    let e = [0., 0., 1.];
+    let (n, tau, abs_t) = (0.3, 0.42, 0.2);
+    let gn = [0.11, -0.07, 0.05];
+    let potentials = |magnitude: f64| {
+        let fields = MetaFields {
+            n,
+            m: e.map(|v| v * magnitude),
+            grad_n: gn,
+            grad_m: std::array::from_fn(|i| e.map(|v| v * gn[i])),
+            tau,
+            t: e.map(|v| v * abs_t),
+        };
+        let p = evaluate(&DensityKinetic, &fields).unwrap();
+        (p.n, p.m[2])
+    };
+    let ulp = |k: i64| f64::from_bits((n.to_bits() as i64 + k) as u64);
+    let (want_n, want_m) = (0.5 * tau, 0.5 * abs_t);
+    for k in [-3, -2, -1, 0, 1, 2, 3] {
+        let (v_n, v_m) = potentials(ulp(k));
+        assert!((v_n - want_n).abs() < 1e-12, "{k} ulp: v_n {v_n:e}");
+        assert!((v_m - want_m).abs() < 1e-12, "{k} ulp: v_m {v_m:e}");
+    }
+    let (cut_n, cut_m) = potentials(n * (1. + 1e-3));
+    assert!(
+        (cut_n - want_n).abs() > 1e-2 && (cut_m - want_m).abs() > 1e-2,
+        "cut: v_n {cut_n}, v_m {cut_m}"
+    );
+}
+
+/// A fully polarized state whose minority frame kinetic density is zero (`|T| = tau_0`, the
+/// minority channel of one orbital at a stationary point): the potential of `tau` is the same
+/// for `|T|` a rounding above `tau_0` (a tiny negative minority density) as for one a rounding
+/// below it. A minority density that is clearly negative (`|T|` above `tau_0` by `2e-3` of it) is
+/// still cut off: the minority density drops out of the potential of `tau`.
+#[test]
+fn the_potential_of_tau_does_not_depend_on_the_sign_of_a_rounding() {
+    let e = [0., 0., 1.];
+    let (n, s, tau) = (0.3, 0.08, 0.42);
+    let gn = [0.11, -0.07, 0.05];
+    let gs = [0.04, 0.02, -0.03];
+    let potential = |abs_t: f64| {
+        let fields = MetaFields {
+            n,
+            m: e.map(|v| v * s),
+            grad_n: gn,
+            grad_m: std::array::from_fn(|i| e.map(|v| v * gs[i])),
+            tau,
+            t: e.map(|v| v * abs_t),
+        };
+        evaluate(&DensityKinetic, &fields).unwrap().tau
+    };
+    let ulp = |k: i64| f64::from_bits((tau.to_bits() as i64 + k) as u64);
+    let (below, above) = (potential(ulp(-2)), potential(ulp(2)));
+    // `f = n_up tau_up + n_dn tau_dn` with `T` along `m`: both densities enter, `n / 2`.
+    assert!((below - 0.5 * n).abs() < 1e-14, "{below:e}");
+    assert!((above - below).abs() < 1e-14, "{:e}", above - below);
+    // The minority density of the cut-off side is `(n - m) / 2`: only the majority is left.
+    let cut = potential(tau * (1. + 2e-3));
+    assert!((cut - 0.5 * 0.5 * (n + s)).abs() < 1e-14, "{cut:e}");
+}

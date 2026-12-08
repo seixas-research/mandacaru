@@ -56,7 +56,7 @@ pub struct Entry {
     /// Angular momentum of the shell: 0 for `s`, 1 for `p`, 2 for `d`, 3 for `f`.
     pub l: usize,
     pub form: Form,
-    /// Subspace projector mode (`"raw"` default `HU-D1`, or `"orthonormal"` Löwdin).
+    /// Subspace projector mode (`"raw"` by default, or `"orthonormal"` Löwdin).
     pub projector: Projector,
     /// Hartree.
     pub u: f64,
@@ -252,7 +252,7 @@ impl Entry {
 }
 
 /// Resolves explicit Slater integrals `("F0", "F2", "F4", "F6")` (in eV) into `(U, J, Ratios)`
-/// using the exact FLL tensor-trace formulas (`HL-D4`).
+/// using the exact FLL tensor-trace formulas.
 fn parse_slater_integrals(
     symbol: &str,
     l: usize,
@@ -393,8 +393,8 @@ impl Request {
         Ok(Self { entries })
     }
 
-    /// Refuses what a crystal's SCF does not take ([`Use::CrystalScf`]): a precision other than
-    /// float64 (unvalidated). A screened hybrid takes the +U layer here; the one crystal of a
+    /// Refuses what a crystal's SCF does not take ([`Use::CrystalScf`]); both precisions pass
+    /// ([`check_scope`]). A screened hybrid takes the +U layer here; the one crystal of a
     /// hybrid that the arm leaves out (a spinor) is refused by [`check_crystal_case`], which
     /// needs the crystal.
     pub fn require_scope(&self, xc: &str, precision: &str) -> Result<()> {

@@ -1,5 +1,5 @@
 //! Diagnostic criterion for nodal vs. nodeless `s` (`l = 0`) and `p` (`l = 1`) partial-wave
-//! roots (`PAW_SAGA.md` §14.4, `RD6.6`).
+//! roots.
 //!
 //! For an `s` or `p` channel, the norm-constrained residual-kinetic minimization can admit
 //! competing nodal and nodeless branches inside `r_cut` (for example `Li 2s`, `Na 3s`, `Bi 6p`).

@@ -1,7 +1,12 @@
 //! Gauge-invariant subspace projection and projected densities of states (Berry phases and
 //! Wilson loops are `periodic::berry`).
 use super::{invalid, Crystal, PeriodicResult};
-use mandacaru_math::{linalg::eigen, product, storage::MatrixSource, Buffer, Result, C64};
+use mandacaru_math::{
+    linalg::eigen,
+    product,
+    storage::{MatrixSource, Precision},
+    Buffer, Result, C64,
+};
 use nalgebra::{DMatrix, DVector};
 pub struct Projection {
     pub weights: Buffer<f64>,
@@ -132,12 +137,46 @@ pub fn projectability(
     })
 }
 
-/// The bands of a converged crystal at fractional k-points off its mesh (P6): `eigenvalues`
+/// The bands of a converged crystal at fractional k-points off its mesh: `eigenvalues`
 /// `(spins, n_k, bands)` in Hartree with the crystal's reference added, and `projections`
 /// `(spins, n_k, bands, bands)`, the `|y_ab|^2` of the eigenvectors in the orthogonalized basis.
+#[derive(Clone)]
 pub struct OffMeshBands {
     pub eigenvalues: Vec<f64>,
     pub projections: Vec<f64>,
+}
+
+/// Whether the crystal's own k-points, formed with its setup in one call, are the matrices a
+/// fresh [`PeriodicSetup::matrices_at`] of `fractional_k` would form: the list is the crystal's
+/// list to the last bit, in its order and count (a point's matrices depend on the number of
+/// points of the call that formed it), and the crystal holds all of its points, as a semilocal
+/// scalar crystal does. The weight a point carries is not read by its diagonalization.
+///
+/// Only the crystals whose own points are known to equal a fresh formation to the bit are
+/// admitted: a scalar crystal, unpolarized or collinear spin-polarized, with a local or gradient
+/// functional, in double precision and without Hubbard operators (the tests of
+/// `periodic_kept_bands` cover silicon in LDA, spin-polarized LDA and PBE). Any other (a meta
+/// functional, a Hubbard shell, single precision) forms the list as before, and its repeated
+/// lists are still read from the kept bands.
+fn holds_the_points_of(
+    c: &Crystal,
+    result: &PeriodicResult,
+    fractional_k: &[[f64; 3]],
+) -> Result<bool> {
+    Ok(!c.spinor
+        && c.share.is_whole()
+        && c.precision == Precision::Float64
+        && c.core_tau.is_none()
+        && result.hubbard.is_none()
+        && c.screened_exchange()?.is_none()
+        && fractional_k.len() == c.points.len()
+        && c.points.iter().zip(fractional_k).all(|(point, k)| {
+            point
+                .fractional
+                .iter()
+                .zip(k)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        }))
 }
 
 /// Diagonalizes the converged potential of `result` at `fractional_k` (with the hybrid exchange
@@ -147,19 +186,44 @@ pub struct OffMeshBands {
 /// or the calling thread's workers), at most one lane per task (one point under `kpts = 4` still
 /// runs); a hybrid crystal runs them in order on the calling thread, since its exchange opens its
 /// own band lanes and the fast tests cannot gate the nesting.
+///
+/// The bands of a list are kept in `result` for the next call that asks for the same list (bit
+/// for bit) with the same crystal and setup, within the context's budget (see the private `kept_bands` module); a list that is the crystal's own
+/// is diagonalized from its points, which the SCF formed in that same call, so no matrix is formed.
+/// What comes back is what forming the list afresh gives, to the bit.
 pub fn bands_at(
     c: &Crystal,
     setup: &super::setup::PeriodicSetup,
     result: &PeriodicResult,
     fractional_k: &[[f64; 3]],
 ) -> Result<OffMeshBands> {
+    let ctx = &c.context;
     let n_k = fractional_k.len();
     if n_k == 0 {
         return Err(invalid("fractional_k cannot be empty"));
     }
-    let weights = vec![1.0 / n_k as f64; n_k];
-    let points = setup.matrices_at(&c.context, fractional_k, &weights)?;
-    bands_of_points(c, result, &points)
+    // The bands this result has solved at exactly this list are read, not formed again.
+    let owner = super::kept_bands::Owner::of(c, setup);
+    let read = {
+        let _clock = ctx.stage("bands kept read");
+        result.kept_bands.read(owner, fractional_k)
+    };
+    if let Some(bands) = read {
+        return Ok(bands);
+    }
+    let bands = if holds_the_points_of(c, result, fractional_k)? {
+        bands_of_points(c, result, &c.points)?
+    } else {
+        let weights = vec![1.0 / n_k as f64; n_k];
+        let points = {
+            let _clock = ctx.stage("bands matrices");
+            setup.matrices_at(ctx, fractional_k, &weights)?
+        };
+        bands_of_points(c, result, &points)?
+    };
+    let _clock = ctx.stage("bands kept store");
+    result.kept_bands.keep(ctx, owner, fractional_k, &bands)?;
+    Ok(bands)
 }
 
 /// [`bands_at`] at k-points whose matrices are already assembled (`points`, in that order).
@@ -218,11 +282,13 @@ pub fn bands_of_points(
             .collect();
         Ok((eigenvalues, projections))
     };
+    let solving = ctx.stage("bands diagonalization");
     let solved = if is_hybrid {
         (0..tasks).map(solve).collect::<Result<Vec<_>>>()?
     } else {
         ctx.map_independent(tasks, solve)?
     };
+    drop(solving);
     let mut out = OffMeshBands {
         eigenvalues: Vec::with_capacity(tasks * m),
         projections: Vec::with_capacity(tasks * m * m),

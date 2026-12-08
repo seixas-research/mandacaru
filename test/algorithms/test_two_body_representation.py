@@ -19,6 +19,7 @@ truncations are pinned in Rust (``crates/mandacaru-core/tests/molecular_double_f
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from ase import Atoms
 
@@ -129,11 +130,11 @@ class TestASavedFactorizedHamiltonian:
 class TestTheForceOfAFactorizedModel:
     """The analytic variational force of a double-factorized model: at truncation ``0`` the
     representation drops only roundoff pairs and equals the dense model, so its force equals the
-    dense force (FF-4a, gate G-F4a). A truncation above ``0`` has
-    the exact derivative of its truncated operator at a fixed kept set (FF-4c, gate G-F4c, against
+    dense force. A truncation above ``0`` has
+    the exact derivative of its truncated operator at a fixed kept set (against
     the reconverged finite difference of the truncated energy: ``tests/double_factorized_force.rs``)
     on a closed-shell and an unrestricted Hartree-Fock reference, and on the subspace and device
-    routes (FF-5, ``tests/double_factorized_routes.rs``). A PAW-LCAO supercell has the dense force at
+    routes (``tests/double_factorized_routes.rs``). A PAW-LCAO supercell has the dense force at
     truncation ``0`` and raises by name for a model that drops pairs. A basis with no variational
     force at all (HAO) raises for another reason, so the tests run on PAW-LCAO."""
 
@@ -153,7 +154,7 @@ class TestTheForceOfAFactorizedModel:
         exact_atoms = self.h2(representation="double-factorized", truncation=0.0)
         exact = exact_atoms.get_forces()
         assert dense.shape == (2, 3)
-        # the gate of the plan, 1e-9 Ha/Bohr, in eV/A
+        # the gate, 1e-9 Ha/Bohr, in eV/A
         assert exact == pytest.approx(dense, abs=5e-8)
         # a model that drops no pair with weight has no gap to report and no crossing to measure
         report = exact_atoms.calc.result.hamiltonian.two_body_report
@@ -193,7 +194,7 @@ class TestTheForceOfAFactorizedModel:
     def test_an_unrestricted_reference_has_the_truncated_force(self):
         """A doublet H3 on an unrestricted reference (three active electrons, so a nonzero
         two-body density): the truncated leaves have their derivative on the unrestricted route
-        too (FF-5; the gate against the replay oracle is in ``tests/double_factorized_routes.rs``),
+        too (the gate against the replay oracle is in ``tests/double_factorized_routes.rs``),
         so the force is that of the truncated operator, which a large truncation moves away from
         the dense force."""
         def doublet(**two_body):
@@ -235,18 +236,23 @@ class TestTheForceOfAFactorizedModel:
 
     def test_a_paw_supercell_model_has_the_dense_force_at_truncation_zero(self):
         """At a truncation of exactly 0 the model equals the dense one and the supercell's
-        force is the dense route's (FF-5, G-F5: 0 against 1e-9 Ha/Bohr in
+        force is the dense route's (0 against 1e-9 Ha/Bohr in
         ``tests/double_factorized_routes.rs``)."""
         dense = self.supercell().get_forces()
         atoms = self.supercell(representation="double-factorized", truncation=0.0)
         assert atoms.calc.result.hamiltonian.two_body_report["representation"] == "double-factorized"
         assert atoms.get_forces() == pytest.approx(dense, abs=5e-8)
 
-    def test_a_paw_supercell_model_that_truncates_refuses_the_force_by_name(self):
-        """A model that drops pairs stores its Cholesky factors per translation orbit
-        (``Eri::Translated``), whose derivative is not implemented: its force raises by name."""
+    def test_a_paw_supercell_model_that_truncates_has_a_force_unless_the_cut_splits_a_level(self):
+        """A model that drops pairs has the analytic force of the kept model, finite and
+        translation invariant to the accuracy of the unconverged state. Where the cut falls
+        between two equal eigenvalues of the Cholesky matrix the kept space is not
+        differentiable and the force raises by name."""
+        atoms = self.supercell(representation="double-factorized", truncation=0.01)
+        forces = atoms.get_forces()
+        assert np.isfinite(forces).all()
+        assert np.abs(forces.sum(axis=0)).max() < 1e-4
         atoms = self.supercell(representation="double-factorized", truncation=0.05)
-        assert atoms.calc.result.hamiltonian.two_body_report["representation"] == "double-factorized"
-        with pytest.raises(NotImplementedError, match="translation orbit"):
+        with pytest.raises(NotImplementedError, match="kept and the dropped eigenvalue"):
             atoms.get_forces()
         assert "forces" not in atoms.calc.results

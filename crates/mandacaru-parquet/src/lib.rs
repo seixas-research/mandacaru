@@ -1,6 +1,6 @@
 //! Parquet read and write, hand-written, with no dependency on Python or NumPy.
 //!
-//! Layout of this module (one owner per file, see `dev_plan/PARQUET_RUST_PLAN.md`):
+//! Layout of this module (one owner per file):
 //!
 //! - `thrift`: Thrift compact protocol reader and writer.
 //! - `format`: the Parquet footer and page-header structs over `thrift`.

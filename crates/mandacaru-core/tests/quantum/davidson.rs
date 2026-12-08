@@ -242,3 +242,90 @@ fn a_shift_that_leaves_the_operator_indefinite_is_reported_not_converged() {
     );
     assert!(!solve.converged && !solve.positive);
 }
+
+/// The same operator in float32: a float32 vector of numbers is the operator's, and the solvers
+/// return float32 roots that agree with the float64 solve to the precision of the type.
+struct Dense32(DMatrix<f32>);
+impl Symmetric<f32> for Dense32 {
+    fn dimension(&self) -> usize {
+        self.0.nrows()
+    }
+    fn diagonal(&self) -> Vec<f32> {
+        self.0.diagonal().iter().copied().collect()
+    }
+    fn apply(&self, block: &DMatrix<f32>) -> mandacaru_math::Result<DMatrix<f32>> {
+        Ok(&self.0 * block)
+    }
+}
+impl Paired<f32> for DensePair32 {
+    fn dimension(&self) -> usize {
+        self.sum.nrows()
+    }
+    fn diagonal(&self) -> Vec<f32> {
+        self.difference.diagonal().iter().copied().collect()
+    }
+    fn sum(&self, block: &DMatrix<f32>) -> mandacaru_math::Result<DMatrix<f32>> {
+        Ok(&self.sum * block)
+    }
+    fn difference(&self, block: &DMatrix<f32>) -> mandacaru_math::Result<DMatrix<f32>> {
+        Ok(&self.difference * block)
+    }
+}
+struct DensePair32 {
+    sum: DMatrix<f32>,
+    difference: DMatrix<f32>,
+}
+
+#[test]
+fn the_float32_solvers_agree_with_the_float64_ones_to_float32_precision() {
+    let a = response_like(120, 7, 0.02);
+    let (exact, _) = real_eigen(a.clone()).unwrap();
+    let narrow = a.map(|v| v as f32);
+    let mut options = Options::<f32>::new(6);
+    options.tolerance = 1e-4;
+    let roots = lowest(&Dense32(narrow.clone()), &options).unwrap();
+    assert!(roots.converged);
+    for k in 0..6 {
+        assert!(
+            (f64::from(roots.values[k]) - exact[k]).abs() < 2e-5,
+            "root {k}"
+        );
+        let x = roots.vectors.column(k);
+        assert!((&narrow * x - x * roots.values[k]).norm() <= 1e-4);
+    }
+    let gram = roots.vectors.transpose() * &roots.vectors;
+    assert!((gram - DMatrix::identity(6, 6)).amax() < 1e-4);
+    // The dense path, the Davidson path and the shifted solve of a float32 operator.
+    for limit in [0, 1000] {
+        let root = lowest_root(&Dense32(narrow.clone()), limit, 1e-4f32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(root.dense, limit == 1000);
+        assert!((f64::from(root.value) - exact[0]).abs() < 2e-5);
+    }
+    let b = nalgebra::DVector::from_iterator(120, (0..120).map(|i| ((i * 7) % 11) as f32 - 5.));
+    let shifted = solve_shifted(&Dense32(narrow.clone()), 0.5f32, &b, 1e-5, 500).unwrap();
+    assert!(shifted.converged && shifted.positive);
+    let target = (&a + DMatrix::<f64>::identity(120, 120) * 0.5)
+        .lu()
+        .solve(&b.map(f64::from))
+        .unwrap();
+    assert!((shifted.x.map(f64::from) - &target).norm() < 1e-4 * target.norm());
+    // The paired form.
+    let sum = response_like(60, 11, 0.02);
+    let difference = response_like(60, 13, 0.01);
+    let pair = DensePair32 {
+        sum: sum.map(|v| v as f32),
+        difference: difference.map(|v| v as f32),
+    };
+    let mut options = Options::<f32>::new(3);
+    options.tolerance = 1e-4;
+    let paired = lowest_paired(&pair, &options).unwrap();
+    assert!(paired.converged);
+    let root = symmetric_root(&difference);
+    let (squares, _) = real_eigen(&root * &sum * &root).unwrap();
+    for k in 0..3 {
+        let omega = f64::from(paired.values[k]);
+        assert!((omega - squares[k].sqrt()).abs() < 5e-5, "paired root {k}");
+    }
+}

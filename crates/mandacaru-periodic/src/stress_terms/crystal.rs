@@ -1,4 +1,4 @@
-//! The stress of a REAL converged SCF crystal (AS-6): the entry that ties the strain provider to
+//! The stress of a REAL converged SCF crystal: the entry that ties the strain provider to
 //! the SCF crystal the way the force engine ties its provider ([`SetupDerivatives::with_scf`]).
 //!
 //! The state is frozen by the force engine's own [`crate::gradient::freeze`]: the channel moments, the potentials
@@ -11,11 +11,11 @@
 //! `rho_G` (`solver::reciprocal`), the xc energy and, for a GGA, the gradients and the flux of
 //! `solver::exchange_correlation` (the arrays the xc potential is made of).
 //!
-//! A spinor crystal (AS-8) additionally needs the spin-orbit union projectors and couplings of its
+//! A spinor crystal additionally needs the spin-orbit union projectors and couplings of its
 //! datasets ([`SpinOrbitInputs`]): both the force provider (whose `with_spin_orbit` ties `h^SO(k)`
 //! of these projections and this operator to the matrix the crystal diagonalized with, at every
 //! k-point) and the strain provider are built from them. Without them a spinor request raises, it is
-//! never differentiated without its spin-orbit term. A hybrid spinor (AS-10) adds the exchange terms of
+//! never differentiated without its spin-orbit term. A hybrid spinor adds the exchange terms of
 //! [`hybrid`] on top.
 //!
 //! The stress is that of the discretized functional at the crystal's pins (node counts, ion
@@ -27,13 +27,13 @@ use super::{
 };
 use crate::{
     gradient::freeze_on, gradient::Frozen, gradient::Layout, gradient::State, invalid,
-    ranks::Ranks, setup::projection_table::SetupTables, setup::provider::Fields,
-    setup::provider::Inputs, setup::provider::Operators, setup::provider::SetupDerivatives,
-    setup::spheres::Projector, setup::strain_provider::StrainFields,
-    setup::strain_provider::StrainSetup, setup::strain_provider::XcFields, solver, Crystal,
-    Options,
+    setup::projection_table::SetupTables, setup::provider::Fields, setup::provider::Inputs,
+    setup::provider::Operators, setup::provider::SetupDerivatives, setup::spheres::Projector,
+    setup::strain_provider::StrainFields, setup::strain_provider::StrainSetup,
+    setup::strain_provider::XcFields, solver, Crystal, Options,
 };
 use mandacaru_math::{Context, Error, Reservation, Result, C64};
+use mandacaru_transport::Ranks;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// The spin-orbit union projectors (every atom's, `Projector::atom` the owner) and the radial

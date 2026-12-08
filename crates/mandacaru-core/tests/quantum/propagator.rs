@@ -1,7 +1,7 @@
 //! The orbital propagator of `math::propagator` on models with exact references: a constant and
-//! an explicitly time-dependent Hermitian matrix (R1), and an interacting many-level mean-field
+//! an explicitly time-dependent Hermitian matrix, and an interacting many-level mean-field
 //! model whose matrix is the derivative of its energy (stationarity, energy conservation, time
-//! reversal, R3, and the stability map against `dt W`, R1b; TDDFT_PLAN.md section 13).
+//! reversal, and the stability map against `dt W`).
 use mandacaru_math::{
     linalg::eigen, propagator::evolve, propagator::Channel, propagator::Evaluation,
     propagator::FockMap, propagator::Options, propagator::Propagator, propagator::Scheme,
@@ -213,7 +213,7 @@ struct Model {
     width: f64,
 }
 
-/// The model of vera's T6 check (m = 24, 8 occupied, a bare span of 40), its ground state
+/// The model of the stability check (m = 24, 8 occupied, a bare span of 40), its ground state
 /// converged to 1e-13, the basis width `W` of `F[D_0]`, and a kick operator: dense (random) or
 /// with elements damped by `exp(-abs(e_a - e_b) / 4)` in the eigenbasis of `F[D_0]`.
 fn model(seed: u64, coupling: f64, dense: bool) -> Model {

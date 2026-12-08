@@ -186,7 +186,7 @@ warned for energies; an MP2 selection resolves the virtual orbitals by their MP2
 instead. The tolerance is the absolute 1e-8, so a tail of near-zero MP2 occupations can be flagged
 as a group when the selection cuts among them.
 
-**Stress** is analytic on a PAW-LCAO supercell (Stage 6d, differentiating the supercell energy per
+**Stress** is analytic on a PAW-LCAO supercell (it differentiates the supercell energy per
 primitive cell at the crystal's pins for collinear RHF/UHF, spinor GHF, and variational/device
 states, matching `get_stress()` in eV/Å³). On the HAO or Gaussian basis, stress raises
 `NotImplementedError`: a strain moves the grid's wavevectors against the band limit, so the set of
@@ -225,8 +225,8 @@ pruned by its momentum and point symmetry for every method. A labeled model is n
 reference's frame, so its analytic force and a density of its state in the reference's orbitals
 raise. The unfolded bands and the
 density of states are those of the generalized Hartree-Fock reference and the spectral function at
-the mesh points is that of the correlated spinor state ([below](#bloch-spin-orbit-bands)); `finite_size_correction()` raises `NotImplementedError` (it
-reads spin-free density matrices). `subspace-vasqa` and
+the mesh points is that of the correlated spinor state ([below](#bloch-spin-orbit-bands)); `finite_size_correction()` runs (`"mpc"` and `"kzk"` are pinned by a test; it reduces the spinor
+density matrices to spin-summed spatial ones, `spinor_spatial_rdms`). `subspace-vasqa` and
 `subspace-valsqa` raise on a spinor model with their default pool and need
 `pool="spin-orbit-generalized"` ([quantum methods on a spin-orbit dataset](#spinor-quantum-model)),
 and the initial moments of the atoms are a start for
@@ -263,6 +263,7 @@ After a run, the calculator resolves the mesh points the supercell realizes:
 chain.calc.kpoints                       # (nk, 3) fractional coordinates
 ```
 
+(bloch-band-structure-correlated)=
 **Mean-field and correlated band structures.** `band_structure(path, npoints, correlated=False)`
 returns an ASE `BandStructure`. With `correlated=False` (the default), it unfolds the
 supercell's Hartree-Fock reference onto the primitive cell (each Fock matrix element assigned to
@@ -313,6 +314,25 @@ diagonalizations of the points of a star is amplified by the tetrahedron formula
 zone cannot serve raises by name and is never answered from the whole mesh: a hybrid, spinor or
 operation-free (`symmetry=False`) crystal and the unfolded bands of a supercell raise
 `NotImplementedError`, and Gaussian integration with `irreducible=True` raises `ValueError`.
+
+A crystal keeps the bands it solved for a list of mesh points, so a `pdos` asked after the `dos`
+of the same mesh (or a second `dos`) reads them: forming the matrices of every point was nearly the
+whole cost of a call, and what comes back is the numbers a first call forms, to the last bit. A list
+is the same list only when its points agree to the last bit and come in the same order, for the same
+crystal and setup. This holds for every crystal, hybrid and spinor ones included. For a scalar
+crystal in double precision (unpolarized or collinear spin-polarized, LDA or GGA) without a hybrid
+functional, a meta functional or a Hubbard shell, the irreducible zone of the calculation's own
+`kpts` is also the list the SCF already formed, so that first call forms nothing. A hybrid, spinor
+or rank-group crystal, a Hubbard or meta-functional or single-precision one, never reads the SCF's
+points: its first call forms the list like any other, and only a list asked again is read. A denser
+mesh, or the whole mesh of a calculation that ran on its zone, is another list, formed once by its
+first call. The kept bands are small, are taken from the calculation's memory budget within a
+quarter of what is free, the oldest list first out, and are given back (and formed again) when
+another step needs the memory. A call that does not fit a quarter of the free memory keeps nothing
+and the next one forms the list again. A list read from the kept bands shows a `bands kept read`
+stage and no `bands matrices` or `bands diagonalization` stage in
+`calc.context.stage_seconds()` ([the stage rows](../reference/run_log.md)); `dos()` and `pdos()`
+are not ASE calculations, so they write no `[PERFORMANCE]` block.
 
 The `pdos` of a DFT crystal with `integration="tetrahedron"` shares the weight of bands that are
 degenerate (within 1e-8 Ha) equally among the set, on the whole mesh and on the zone alike: the
@@ -484,15 +504,17 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 
 ## Not available
 
-- band paths between mesh points (the correlated spectral function is resolved at the mesh points only);
+- the spectral function between mesh points (`get_spectral_function` is resolved at the mesh
+  points only, and another k raises `ValueError`; `band_structure(correlated=True)` runs on any
+  path, by interpolation of the quasiparticle shift, [above](#bloch-band-structure-correlated));
 - a UPAW-LCAO supercell, and a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
   (each raises; the PAW-LCAO supercell with the other options runs);
-- on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): `finite_size_correction()`
-  (`NotImplementedError`: spin-free density matrices) and the crystal point symmetry of the spinor
-  model (not attached, but for the double-group labels of the active space,
+- on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): the crystal point
+  symmetry of the spinor model (not attached, but for the double-group labels of the active space,
   [the labels](#spinor-active-space-symmetry)); the energy, the analytic forces, the quantum methods under either
   `crystal_orbitals` (including `active_space` and double-factorized `two_body`),
-  the unfolded bands and DOS and the spectral function at the mesh points run, see
+  the unfolded bands and DOS, the spectral function at the mesh points and
+  `finite_size_correction()` run, see
   [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a
   spinor model with their default pool and need `pool="spin-orbit-generalized"`);
 - stress on HAO/Gaussian (`NotImplementedError` due to the band-limit cutoff; PAW-LCAO supercell
@@ -500,7 +522,9 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
   `crystal_orbitals="real-space"`, but not with a truncated double-factorized `two_body`) and
   analytic forces on HAO/Gaussian (their forces are finite differences; PAW-LCAO supercell forces
   are analytic, but not with a double-factorized `two_body` that drops pairs);
-- a correlated band between mesh points.
+- `band_structure(correlated=True)` on a structure that is not a periodic quantum supercell
+  (`NotImplementedError`), and the correlated spectral function and bands of a shot-based run
+  (`NotImplementedError`: the state vector is needed).
 
 Notice that the default `crystal_orbitals="k-space"` transforms the supercell orbitals into crystal-momentum Bloch orbitals (`MeanField.bloch_model`) and prunes momentum-violating excitations via `QuantumProblem.with_momentum`, while `crystal_orbitals="real-space"` solves the full Born-von Karman supercell directly in real orbitals.
 

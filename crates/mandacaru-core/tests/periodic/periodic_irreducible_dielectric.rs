@@ -10,8 +10,8 @@
 //!   the first moment and the onset. The control: the stars' sum without the group average
 //!   misses by far more than the gate.
 //! * `silicon_independent_*`: the independent-particle tensor on 2^3, the default window of the
-//!   zone against the whole mesh's, and the band windows that cut a degenerate set, which keep
-//!   the whole mesh and say why.
+//!   zone against the whole mesh's, and the band windows that cut a degenerate set, which are
+//!   refused by name (on the stars and on the whole mesh) with the windows that keep whole sets.
 //! * `displaced_silicon_*`: one atom moved along `[1 1 0]`: a polar crystal with two operations
 //!   and no inversion, so a star is reached through `-k` (the transposed matrix) as well, and a
 //!   tensor with an off-diagonal element; also a partial band window that cuts no set.
@@ -42,7 +42,7 @@ use mandacaru_periodic::{
         dielectric::{
             default_window, dielectric, pairs, pairs_in, Dielectric, Kernel, Pairs, Request,
         },
-        zone::{whole_because, Zone, CUT_WINDOW, SWITCHED_OFF},
+        zone::{whole_because, Zone, SWITCHED_OFF},
     },
     setup::PeriodicSetup,
     unfold::NO_OPERATIONS,
@@ -202,7 +202,7 @@ fn silicon_dielectric_function_from_the_irreducible_zone_equals_the_whole_mesh()
 }
 
 #[test]
-fn silicon_independent_tensor_default_window_and_cut_windows_follow_the_zone() {
+fn silicon_independent_tensor_and_default_window_follow_the_zone_and_cut_windows_are_refused() {
     let s = ideal_silicon();
     let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
     let (reduced, whole) = both(&s, &mesh, Kernel::Independent);
@@ -217,20 +217,104 @@ fn silicon_independent_tensor_default_window_and_cut_windows_follow_the_zone() {
         default_window(&sampler, &zone, top, 0., 1e-5, &mut Kept::none()).unwrap(),
         default_window(&sampler, &all, top, 0., 1e-5, &mut Kept::none()).unwrap(),
     );
+    // The default window extends outward to whole sets: a range that asks for no transition and
+    // a static criterion that is off (tolerance 1) leave one band of each kind, which cuts the
+    // valence triplet at Gamma and the pairs at X and L and is refused as a given window, so the
+    // default one is wider and runs.
+    let narrow = default_window(&sampler, &all, 1e-9, 0., 1., &mut Kept::none()).unwrap();
+    assert!(narrow.0 > 1 && narrow.1 > 1, "{narrow:?}");
+    let mut given = request(Kernel::Independent, true);
+    given.window = Some((1, 1));
+    assert!(dielectric(&sampler, &mesh, &given).is_err());
+    given.window = Some(narrow);
+    assert_eq!(
+        dielectric(&sampler, &mesh, &given).unwrap().window,
+        vec![narrow]
+    );
     // A window that cuts a degenerate set (the valence triplet at Gamma, the pairs at X and L)
-    // holds states that depend on the gauge of each diagonalization: the stars' sum would miss
-    // the whole mesh's by 8e-2 to 2e-1 (measured, before this guard), so the run keeps the whole
-    // mesh, says why, and is the whole mesh's answer.
-    for window in [(2, 4), (4, 2)] {
-        let mut cut = request(Kernel::Independent, true);
-        cut.window = Some(window);
-        let reduced = dielectric(&sampler, &mesh, &cut).unwrap();
-        assert_eq!(reduced.whole_because, Some(CUT_WINDOW), "{window:?}");
-        assert_eq!((reduced.kpoints, reduced.operations), (mesh.points(), 1));
-        cut.reduce = false;
-        let whole = dielectric(&sampler, &mesh, &cut).unwrap();
-        assert_eq!(reduced.tensor, whole.tensor, "{window:?}");
+    // holds states that depend on the gauge of each diagonalization (the stars' sum would miss
+    // the whole mesh's by 8e-2 to 2e-1): it is refused, on the stars and on the whole mesh,
+    // naming the edge bands, the k-point, the splitting and the windows that keep whole sets,
+    // and each of those windows runs, reduced, to the whole mesh's number.
+    // Silicon holds four valence bands (0 to 3): `(2, 4)` keeps bands 2 and 3 and leaves band 1
+    // out, `(4, 2)` keeps bands 4 and 5 of the conduction bands and leaves band 6 out.
+    for (window, edge) in [
+        ((2, 4), "the valence edge, band 2, is "),
+        ((4, 2), "the conduction edge, band 5, is "),
+    ] {
+        let outside = if window.0 == 2 {
+            "from band 1,"
+        } else {
+            "from band 6,"
+        };
+        for reduce in [true, false] {
+            let mut cut = request(Kernel::Independent, reduce);
+            cut.window = Some(window);
+            let message = dielectric(&sampler, &mesh, &cut).unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!("bands={window:?} cuts a degenerate multiplet")),
+                "{message}"
+            );
+            assert!(
+                message.contains(edge)
+                    && message.contains(&format!(" eV {outside} which the window leaves out"))
+                    && message.contains(" at k = ["),
+                "{message}"
+            );
+            let whole_windows = suggested_windows(&message);
+            assert!(!whole_windows.is_empty(), "{message}");
+            if !reduce {
+                continue;
+            }
+            for kept in whole_windows {
+                let mut run = request(Kernel::Independent, true);
+                run.window = Some(kept);
+                let reduced = dielectric(&sampler, &mesh, &run).unwrap();
+                assert_eq!(reduced.window, vec![kept]);
+                run.reduce = false;
+                let whole = dielectric(&sampler, &mesh, &run).unwrap();
+                let m = miss(&format!("silicon 2^3 bands {kept:?}"), &reduced, &whole);
+                assert!(m < GATE, "{kept:?}: {m:e}");
+            }
+        }
     }
+}
+
+/// The Bethe-Salpeter kernel reads the frames of every point before it forms a column: its
+/// refusal of a cut window is the same message, read from the held frames, naming the same
+/// windows as the independent-particle route does.
+#[test]
+fn the_bethe_salpeter_kernel_refuses_a_window_that_cuts_a_multiplet() {
+    let s = ideal_silicon();
+    let sampler = s.sampler();
+    let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
+    let mut cut = request(Kernel::Bse, true);
+    cut.window = Some((2, 4));
+    let message = dielectric(&sampler, &mesh, &cut).unwrap_err().to_string();
+    assert!(
+        message.starts_with("bands=(2, 4) cuts a degenerate multiplet"),
+        "{message}"
+    );
+    assert!(message.contains("the valence edge, band "), "{message}");
+    cut.kernel = Kernel::Independent;
+    let independent = dielectric(&sampler, &mesh, &cut).unwrap_err().to_string();
+    assert_eq!(suggested_windows(&message), suggested_windows(&independent));
+}
+
+/// The windows a refusal names (`bands=(v, c)` after its last colon).
+fn suggested_windows(message: &str) -> Vec<(usize, usize)> {
+    let named = message.rsplit(": ").next().unwrap();
+    named
+        .split("bands=(")
+        .skip(1)
+        .map(|w| {
+            let mut counts = w
+                .trim_end_matches([')', ',', ' '])
+                .split(", ")
+                .map(|n| n.parse::<usize>().unwrap());
+            (counts.next().unwrap(), counts.next().unwrap())
+        })
+        .collect()
 }
 
 #[test]

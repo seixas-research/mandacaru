@@ -126,7 +126,7 @@ fn the_fixed_density_gradient_of_an_adapt_state_is_the_derivative_at_fixed_orbit
             &ctx,
             &problem.encoding,
             problem.register("test").unwrap(),
-            solved.state.complex128().unwrap(),
+            solved.state.as_slice(),
         )
         .unwrap();
         let t = rdm.m;
@@ -225,8 +225,7 @@ fn parity_with(
                 problem
                     .prepare_state(&solved.indices, &solved.parameters, true)
                     .unwrap()
-                    .complex128()
-                    .unwrap(),
+                    .as_slice(),
                 &Default::default(),
             )
             .unwrap()
@@ -239,7 +238,7 @@ fn parity_with(
         let prepared = problem
             .prepare_state(&solved.indices, &theta, true)
             .unwrap();
-        let psi = prepared.complex128().unwrap();
+        let psi = prepared.as_slice();
         let ansatz = Ansatz {
             indices: &solved.indices,
             parameters: &theta,
@@ -379,7 +378,7 @@ fn a_loosely_stopped_h4_state_is_polished_to_a_stationary_one_before_its_force()
             let held = problem
                 .prepare_state(&solved.indices, &stop.parameters, true)
                 .unwrap();
-            let held = held.complex128().unwrap();
+            let held = held.as_slice();
             // The ceiling of the polish band is raised so that every short budget qualifies; the
             // default (1e-6) is the production band.
             let defaults = Options {
@@ -418,7 +417,7 @@ fn a_loosely_stopped_h4_state_is_polished_to_a_stationary_one_before_its_force()
             let residual = problem
                 .lagrangian(
                     &polished_ansatz,
-                    polished.state.complex128().unwrap(),
+                    polished.state.as_slice(),
                     &defaults,
                 )
                 .unwrap();
@@ -595,7 +594,7 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 Some(&indices),
             )
             .unwrap();
-        let states = solved.states.complex128().unwrap();
+        let states = solved.states.as_slice();
         let d = states.len() / weights.len();
         let ansatz = Ansatz {
             indices: &solved.indices,
@@ -682,7 +681,7 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 )
                 .unwrap();
             assert_eq!(shifted_res.parameters, shifted_params);
-            let shifted_states = shifted_res.states.complex128().unwrap();
+            let shifted_states = shifted_res.states.as_slice();
             let shifted_root = &shifted_states[root * d..(root + 1) * d];
             let lagrangian = response::subspace_gradient(
                 &base,
@@ -772,7 +771,7 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
             .unwrap();
         let ss_p: Vec<f64> = ss.parameters.iter().map(|t| t + 0.04).collect();
         let ss_eval = problem.prepare_state(&ss.indices, &ss_p, true).unwrap();
-        let ss_psi = ss_eval.complex128().unwrap();
+        let ss_psi = ss_eval.as_slice();
         let ss_ansatz = Ansatz {
             indices: &ss.indices,
             parameters: &ss_p,
@@ -847,7 +846,7 @@ fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_it
         };
         let d = problem.register("sub").unwrap().len();
         let at_tight = |root: usize| {
-            let states = grown.states.complex128().unwrap();
+            let states = grown.states.as_slice();
             response::subspace_gradient(
                 &base,
                 &state,
@@ -912,7 +911,7 @@ fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_it
                 parameters: &stop.parameters,
                 product_form: true,
             };
-            let roots = stop.states.complex128().unwrap();
+            let roots = stop.states.as_slice();
             let mut band = false;
             for root in 0..weights.len() {
                 let held = &roots[root * d..(root + 1) * d];
@@ -1000,7 +999,7 @@ fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_it
                 Some(&indices),
             )
             .unwrap();
-        let root = &far.states.complex128().unwrap()[..d];
+        let root = &far.states.as_slice()[..d];
         let far_ansatz = Ansatz {
             indices: &indices,
             parameters: &displaced,
@@ -1029,7 +1028,7 @@ fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_it
                 .subspace_polish_verdict(
                     &converged,
                     &weights,
-                    &grown.states.complex128().unwrap()[..d],
+                    &grown.states.as_slice()[..d],
                     &banded
                 )
                 .unwrap(),
@@ -1060,7 +1059,7 @@ fn a_loosely_stopped_subspace_ensemble_is_polished_to_a_stationary_one_before_it
         let prepared = problem
             .prepare_state(&single.indices, &theta, true)
             .unwrap();
-        let psi = prepared.complex128().unwrap();
+        let psi = prepared.as_slice();
         let Verdict::Polished(alone) = problem.polish_verdict(&ansatz, psi, &banded).unwrap()
         else {
             panic!("the displaced single state was not polished");

@@ -1,5 +1,5 @@
 //! The momentum matrix of a crystal's Bloch states in its static LCAO basis, and the
-//! diamagnetic band sum it gives (`TDDFT_PLAN.md`, section 13.5.2 and 13.5.3).
+//! diamagnetic band sum it gives.
 //!
 //! The velocity-gauge Hamiltonian at fixed basis is `H(k) + A . P(k) + (A^2 / 2) S(k)`, so `P` is
 //! the exact derivative of the SCF's own Hamiltonian along a uniform vector potential:
@@ -1005,6 +1005,34 @@ pub fn transitions(
     stars: &Stars,
     direction: [f64; 3],
 ) -> Result<Transitions> {
+    transitions_via(sampler, stars, direction, |bands, visit| {
+        sampler.visit_listed(&stars.points, bands, visit)
+    })
+}
+
+/// [`transitions`] for a caller that holds the matrices of the points of `stars` already, formed
+/// as one call of the setup (`formed`: a propagation's crystal, built on them): the result is
+/// [`transitions`]'s to the bit, and the points are formed again only when the sampler would not
+/// form them as one call itself ([`Sampler::visit_listed_formed`]).
+pub fn transitions_formed(
+    sampler: &Sampler<'_>,
+    stars: &Stars,
+    direction: [f64; 3],
+    formed: &[KPoint],
+) -> Result<Transitions> {
+    transitions_via(sampler, stars, direction, |bands, visit| {
+        sampler.visit_listed_formed(&stars.points, formed, bands, visit)
+    })
+}
+
+/// [`transitions`] over the frames `frames` hands to the visitor it is given, for the band lists
+/// of every channel.
+fn transitions_via(
+    sampler: &Sampler<'_>,
+    stars: &Stars,
+    direction: [f64; 3],
+    frames: impl FnOnce(&[Vec<usize>], &mut dyn FnMut(usize, Frame) -> Result<()>) -> Result<()>,
+) -> Result<Transitions> {
     let norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !norm.is_finite() || norm == 0. {
         return Err(invalid("the direction must be a finite nonzero vector"));
@@ -1031,7 +1059,7 @@ pub fn transitions(
     let mut point = vec![0usize; sampler.channels()];
     // Streamed: each frame is dropped after its transitions are read, so the mesh costs one
     // chunk of frames (`Sampler::visit_listed`), never the whole mesh of orbital samples.
-    sampler.visit_listed(&stars.points, &all, |s, frame| {
+    frames(&all, &mut |s, frame| {
         let fractional = stars.points[point[s]];
         let weight = stars.weights[point[s]];
         point[s] += 1;

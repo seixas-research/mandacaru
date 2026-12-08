@@ -8,16 +8,14 @@ pub mod snapshot_table;
 
 pub use model::ModelDocument;
 
-use mandacaru_algebra::{Amplitude, Basis, Encoding, Operator, State};
-use mandacaru_math::{
-    files::atomic_write, product, storage::Precision, Buffer, Context, Error, Reservation, Result,
-    C64,
-};
+use mandacaru_algebra::{Basis, Encoding, Operator, Scalar, State};
+use mandacaru_math::{files::atomic_write, product, Context, Error, Reservation, Result};
 use mandacaru_parquet::{self as parquet, Codec, Table, WriteOptions};
 use mandacaru_quantum::{
-    evolution, solver::by_precision, solver::CheckpointState, solver::Checkpointing,
-    QuantumProblem, SolveOptions, SolveResult, Space,
+    evolution, solver::CheckpointState, solver::Checkpointing, QuantumProblem, SolveOptions,
+    SolveResult, Space,
 };
+use num_complex::Complex;
 use serde_json::{json, Value};
 use std::{fs::File, io::Read, path::Path};
 
@@ -42,7 +40,8 @@ fn number(value: &Value, name: &str) -> Result<f64> {
         .filter(|x| x.is_finite())
         .ok_or_else(|| invalid(format!("{name} must be finite")))
 }
-pub fn pauli(ctx: &Context, n: usize, rows: &Value) -> Result<Operator> {
+/// The operator of a file's Pauli terms, its numbers (JSON floats) entering the run in `T`.
+pub fn pauli<T: Scalar>(ctx: &Context, n: usize, rows: &Value) -> Result<Operator<T>> {
     let rows = rows
         .as_array()
         .ok_or_else(|| invalid("Pauli terms must be [label, real, imag] triples"))?;
@@ -59,18 +58,19 @@ pub fn pauli(ctx: &Context, n: usize, rows: &Value) -> Result<Operator> {
             .to_owned();
         terms.push((
             label,
-            C64::new(
-                number(&row[1], "real coefficient")?,
-                number(&row[2], "imaginary coefficient")?,
+            Complex::new(
+                T::constant(number(&row[1], "real coefficient")?),
+                T::constant(number(&row[2], "imaginary coefficient")?),
             ),
         ));
     }
     Operator::new(ctx, n, &terms)
 }
-pub fn pauli_payload(op: &Operator) -> Value {
+/// The file form of an operator: its coefficients leave the run as the JSON floats they are.
+pub fn pauli_payload<T: Scalar>(op: &Operator<T>) -> Value {
     let mut terms = op.labels();
     terms.sort_by(|a, b| a.0.cmp(&b.0));
-    json!({"num_qubits":op.n,"terms":terms.into_iter().map(|(s,c)| json!([s,c.re,c.im])).collect::<Vec<_>>()})
+    json!({"num_qubits":op.n,"terms":terms.into_iter().map(|(s,c)| json!([s,c.re.report(),c.im.report()])).collect::<Vec<_>>()})
 }
 /// Upper bound of the heap bytes a JSON value holds (the `Value` itself is
 /// 32 bytes; strings, arrays and map nodes add their contents and a fixed
@@ -354,7 +354,7 @@ impl Document {
             }
         }
         if kind == HAMILTONIAN {
-            pauli(ctx, n, &p["terms"])?;
+            pauli::<f64>(ctx, n, &p["terms"])?;
         } else {
             for q in p["reference_qubits"]
                 .as_array()
@@ -377,13 +377,13 @@ impl Document {
                 .ok_or_else(|| invalid("checkpoint requires operators"))?
             {
                 number(&op["parameter"], "parameter")?;
-                let g = Self::embedded(ctx, &op["generator"], n)?;
+                let g = Self::embedded::<f64>(ctx, &op["generator"], n)?;
                 if !g.is_antihermitian() {
                     return Err(invalid("checkpoint generators must be anti-Hermitian"));
                 }
             }
             if !p["hamiltonian"].is_null() {
-                let h = Self::embedded(ctx, &p["hamiltonian"], n)?;
+                let h = Self::embedded::<f64>(ctx, &p["hamiltonian"], n)?;
                 if !h.is_hermitian() {
                     return Err(invalid("checkpoint Hamiltonian must be Hermitian"));
                 }
@@ -391,7 +391,7 @@ impl Document {
         }
         Ok(())
     }
-    fn embedded(ctx: &Context, p: &Value, n: usize) -> Result<Operator> {
+    fn embedded<T: Scalar>(ctx: &Context, p: &Value, n: usize) -> Result<Operator<T>> {
         if integer(&p["num_qubits"], "operator qubits")? != n {
             return Err(invalid(
                 "embedded operator qubit count differs from snapshot",
@@ -470,13 +470,13 @@ impl Document {
             out.write_all(b"\n").map_err(|e| invalid(e.to_string()))
         })
     }
-    pub fn problem(
+    pub fn problem<T: Scalar>(
         &self,
         ctx: &Context,
         sector: bool,
         dense: bool,
         singles: bool,
-    ) -> Result<QuantumProblem> {
+    ) -> Result<QuantumProblem<T>> {
         let space = if sector {
             Space::Sector
         } else {
@@ -485,13 +485,13 @@ impl Document {
         self.problem_in(ctx, space, dense, singles)
     }
     /// The quantum problem of this Hamiltonian snapshot in `space` (see [`Space`]).
-    pub fn problem_in(
+    pub fn problem_in<T: Scalar>(
         &self,
         ctx: &Context,
         space: Space,
         dense: bool,
         singles: bool,
-    ) -> Result<QuantumProblem> {
+    ) -> Result<QuantumProblem<T>> {
         let p = &self.payload;
         if p["format"] != HAMILTONIAN {
             return Err(invalid("expected a Hamiltonian snapshot"));
@@ -520,12 +520,9 @@ impl Document {
             QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
         }
     }
-    /// The state this checkpoint prepares, stored in `precision` (complex128
-    /// or complex64); the generators and parameters stay float64.
-    pub fn state(&self, ctx: &Context, precision: Precision) -> Result<State> {
-        by_precision!(precision, A => self.state_as::<A>(ctx).map(Amplitude::wrap))
-    }
-    fn state_as<A: Amplitude>(&self, ctx: &Context) -> Result<Buffer<A>> {
+    /// The state this checkpoint prepares in the precision `T`: the file's generators and
+    /// parameters (JSON floats) enter the run in `T`.
+    pub fn state<T: Scalar>(&self, ctx: &Context) -> Result<State<T>> {
         ctx.run(|| {
             if self.payload["format"] != CHECKPOINT {
                 return Err(invalid("state preparation requires a checkpoint"));
@@ -541,24 +538,24 @@ impl Document {
                 other => other,
             };
             let basis = Basis::register(ctx, n).map_err(too_wide)?;
-            let mut initial = ctx.allocate::<A>(basis.len()).map_err(too_wide)?;
+            let mut initial = ctx.allocate::<Complex<T>>(basis.len()).map_err(too_wide)?;
             let mut index = 0;
             for q in array_field(p, "reference_qubits")? {
                 index |= 1usize << (n - 1 - integer(q, "reference qubit")?);
             }
-            initial.as_mut_slice()[index] = A::narrow(C64::new(1., 0.));
+            initial.as_mut_slice()[index] = Complex::new(T::ONE, T::ZERO);
             let operators = array_field(p, "operators")?;
             let _memory = ctx.reserve(product(&[operators.len(), 64])?)?;
-            let generators: Vec<_> = operators
+            let generators: Vec<Operator<T>> = operators
                 .iter()
                 .map(|op| Self::embedded(ctx, &op["generator"], n))
                 .collect::<Result<_>>()?;
-            let parameters: Vec<_> = operators
+            let parameters: Vec<T> = operators
                 .iter()
-                .map(|op| number(&op["parameter"], "parameter"))
+                .map(|op| number(&op["parameter"], "parameter").map(T::constant))
                 .collect::<Result<_>>()?;
             let ops: Vec<_> = generators.iter().collect();
-            evolution::state_from(
+            evolution::state_from::<T>(
                 ctx,
                 &basis,
                 &ops,
@@ -567,17 +564,19 @@ impl Document {
                 false,
                 Some(initial.as_slice()),
             )
+            .map(State::new)
         })
     }
-    pub fn expectation(&self, ctx: &Context) -> Result<f64> {
-        let state = self.state_as::<C64>(ctx)?;
+    /// The Hartree energy of the checkpoint's state under its stored Hamiltonian, in `T`.
+    pub fn expectation<T: Scalar>(&self, ctx: &Context) -> Result<T> {
+        let state = self.state::<T>(ctx)?;
         ctx.run(|| {
             let n = integer(&self.payload["n_qubits"], "qubits")?;
             let basis = Basis::register(ctx, n)?;
-            let h = Self::embedded(ctx, &self.payload["hamiltonian"], n)?;
+            let h = Self::embedded::<T>(ctx, &self.payload["hamiltonian"], n)?;
             let action = h.apply(ctx, &basis, state.as_slice())?;
             let value = evolution::inner(state.as_slice(), action.as_slice());
-            if !value.re.is_finite() || value.im.abs() > 1e-10 {
+            if !value.re.is_finite_value() || value.im.mag() > T::HERMITIAN_TOLERANCE {
                 return Err(invalid("nonfinite checkpoint expectation"));
             }
             Ok(value.re)
@@ -585,7 +584,7 @@ impl Document {
     }
     /// The checks every resume makes: the register (mapping, width, tapering), the Hamiltonian,
     /// the reference determinant and the particle and orbital counts are the problem's.
-    fn check_register(&self, problem: &QuantumProblem) -> Result<()> {
+    fn check_register<T: Scalar>(&self, problem: &QuantumProblem<T>) -> Result<()> {
         let p = &self.payload;
         if p["format"] != CHECKPOINT
             || p["mapping"] != problem.encoding.mapping
@@ -625,7 +624,7 @@ impl Document {
         Ok(())
     }
     /// The stored generators as pool indices, with their parameters.
-    fn sequence(&self, problem: &QuantumProblem) -> Result<(Vec<usize>, Vec<f64>)> {
+    fn sequence<T: Scalar>(&self, problem: &QuantumProblem<T>) -> Result<(Vec<usize>, Vec<T>)> {
         let ctx = &problem.context;
         let n = problem.n_qubits();
         let operators = array_field(&self.payload, "operators")?;
@@ -648,7 +647,7 @@ impl Document {
                         ))
                     })?,
             );
-            parameters.push(number(&op["parameter"], "parameter")?);
+            parameters.push(T::constant(number(&op["parameter"], "parameter")?));
         }
         Ok((indices, parameters))
     }
@@ -665,11 +664,11 @@ impl Document {
     /// unusable after a deliberate change of optimizer for what is only a starting guess. A
     /// version-3 file without an entry was written by another optimizer or a fixed ansatz and
     /// starts from the identity silently.
-    fn with_stored_hessian(
+    fn with_stored_hessian<T: Scalar>(
         &self,
-        options: &SolveOptions,
+        options: &SolveOptions<T>,
         count: usize,
-    ) -> Result<(SolveOptions, Vec<String>)> {
+    ) -> Result<(SolveOptions<T>, Vec<String>)> {
         let p = &self.payload;
         let mut options = options.clone();
         let mut notes = Vec::new();
@@ -714,12 +713,12 @@ impl Document {
     /// register, method and state weights; `subspace-vqe` restarts its optimization from the
     /// stored parameters, `subspace-adapt-vqe` keeps growing from the stored sequence (continuing from its
     /// stored Hessian, or relaxing it first when the file has none).
-    pub fn resume_subspace(
+    pub fn resume_subspace<T: Scalar>(
         &self,
-        problem: &QuantumProblem,
-        options: &SolveOptions,
+        problem: &QuantumProblem<T>,
+        options: &SolveOptions<T>,
         weights: &[f64],
-    ) -> Result<mandacaru_quantum::subspace::SubspaceResult> {
+    ) -> Result<mandacaru_quantum::subspace::SubspaceResult<T>> {
         let p = &self.payload;
         self.check_register(problem)?;
         let method = if options.adapt {
@@ -756,15 +755,19 @@ impl Document {
         result.notes.extend(notes);
         Ok(result)
     }
-    pub fn resume(&self, problem: &QuantumProblem, options: &SolveOptions) -> Result<SolveResult> {
+    pub fn resume<T: Scalar>(
+        &self,
+        problem: &QuantumProblem<T>,
+        options: &SolveOptions<T>,
+    ) -> Result<SolveResult<T>> {
         self.resume_observed(problem, options, None)
     }
-    pub fn resume_observed(
+    pub fn resume_observed<T: Scalar>(
         &self,
-        problem: &QuantumProblem,
-        options: &SolveOptions,
-        observer: Option<&mut mandacaru_quantum::solver::GrowthObserver<'_>>,
-    ) -> Result<SolveResult> {
+        problem: &QuantumProblem<T>,
+        options: &SolveOptions<T>,
+        observer: Option<&mut mandacaru_quantum::solver::GrowthObserver<'_, T>>,
+    ) -> Result<SolveResult<T>> {
         let p = &self.payload;
         self.check_register(problem)?;
         let n = problem.n_qubits();
@@ -777,9 +780,12 @@ impl Document {
             let indices: Vec<usize> =
                 serde_json::from_value(p["metadata"]["hva"]["indices"].clone())
                     .map_err(|_| invalid("HVA checkpoint lacks its logical group indices"))?;
-            let parameters: Vec<f64> =
-                serde_json::from_value(p["metadata"]["hva"]["parameters"].clone())
-                    .map_err(|_| invalid("HVA checkpoint lacks its logical parameters"))?;
+            let parameters: Vec<T> =
+                serde_json::from_value::<Vec<f64>>(p["metadata"]["hva"]["parameters"].clone())
+                    .map_err(|_| invalid("HVA checkpoint lacks its logical parameters"))?
+                    .into_iter()
+                    .map(T::constant)
+                    .collect();
             if indices != (0..problem.pool.len()).collect::<Vec<_>>()
                 || p["preparation"] != "product"
                 || options.adapt
@@ -797,9 +803,10 @@ impl Document {
                 .zip(expanded.operators)
                 .zip(&expanded.parameters)
             {
-                let actual = Self::embedded(ctx, &entry["generator"], n)?;
+                let actual = Self::embedded::<T>(ctx, &entry["generator"], n)?;
                 if !same_operator(&actual, operator)
-                    || (number(&entry["parameter"], "parameter")? - parameter).abs() > 1e-12
+                    || (T::constant(number(&entry["parameter"], "parameter")?) - parameter).mag()
+                        > T::constant(1e-12)
                 {
                     return Err(invalid(
                         "HVA checkpoint stages differ from its logical parameters",
@@ -842,7 +849,7 @@ impl Document {
 }
 /// The Z2 tapering a checkpoint was written on (`null` for an untapered register): its anchors,
 /// the sector signs and the generators, so a resume on another register is refused.
-fn taper_record(problem: &QuantumProblem) -> Value {
+fn taper_record<T: Scalar>(problem: &QuantumProblem<T>) -> Value {
     problem.taper.as_ref().map_or(
         Value::Null,
         |t| json!({"anchors": t.anchors, "signs": t.signs, "generators": t.labels()}),
@@ -852,7 +859,7 @@ fn taper_record(problem: &QuantumProblem) -> Value {
 /// register): the Z2 generators, the momentum mesh, the point-symmetry labels, the size of the
 /// restricted basis and the pool generators dropped as symmetry-changing. A resume in another
 /// sector would read the state in another basis, so it is refused.
-fn sector_record(problem: &QuantumProblem) -> Value {
+fn sector_record<T: Scalar>(problem: &QuantumProblem<T>) -> Value {
     let (Some(sector), Some(z2)) = (&problem.symmetry_sector, problem.sector_z2_labels()) else {
         return Value::Null;
     };
@@ -865,11 +872,15 @@ fn sector_record(problem: &QuantumProblem) -> Value {
         "dropped": problem.dropped.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>(),
     })
 }
-fn same_operator(a: &Operator, b: &Operator) -> bool {
+/// Whether two operators are the same: the file's numbers are exact in `T` (written with
+/// `report`, read with `constant`), so the tolerance is the one of the f64 check.
+fn same_operator<T: Scalar>(a: &Operator<T>, b: &Operator<T>) -> bool {
+    let tolerance = T::constant(1e-10);
     a.n == b.n
         && a.terms.len() == b.terms.len()
         && a.terms.iter().zip(&b.terms).all(|(a, b)| {
-            a.x == b.x && a.z == b.z && (a.coefficient - b.coefficient).norm() <= 1e-10
+            let difference = a.coefficient - b.coefficient;
+            a.x == b.x && a.z == b.z && difference.re.hyp(difference.im) <= tolerance
         })
 }
 /// `status` with the curvature estimate of the ansatz parameters (`hessian`, row-major `n x n`)
@@ -907,11 +918,11 @@ pub fn status_with_hessian(
 /// The mid-run checkpoint plan of a `vqe` or `adapt-vqe` solve: every `every` accepted growth
 /// steps (ADAPT) or cost evaluations (a fixed ansatz), the solver hands its state to a writer that
 /// saves an incomplete [`checkpoint`] document at `path`.
-pub fn checkpointing(
+pub fn checkpointing<T: Scalar>(
     path: impl Into<std::path::PathBuf>,
     every: usize,
     method: &str,
-) -> Result<Checkpointing> {
+) -> Result<Checkpointing<T>> {
     if every == 0 || !["vqe", "adapt-vqe"].contains(&method) {
         return Err(invalid(
             "a mid-run checkpoint needs a positive cadence and the vqe or adapt-vqe method",
@@ -920,7 +931,7 @@ pub fn checkpointing(
     let (path, method) = (path.into(), method.to_string());
     Ok(Checkpointing {
         every,
-        write: std::sync::Arc::new(move |s: &CheckpointState| {
+        write: std::sync::Arc::new(move |s: &CheckpointState<T>| {
             let status = status_with_hessian(
                 json!({
                     "complete": false,
@@ -928,7 +939,9 @@ pub fn checkpointing(
                     (if s.growth { "iteration" } else { "num_evaluations" }): s.count,
                 }),
                 s.optimizer,
-                s.hessian,
+                s.hessian
+                    .map(|h| h.iter().map(|v| v.report()).collect::<Vec<_>>())
+                    .as_deref(),
             )?;
             checkpoint(
                 &s.problem.context,
@@ -945,20 +958,20 @@ pub fn checkpointing(
     })
 }
 #[allow(clippy::too_many_arguments)]
-pub fn checkpoint(
+pub fn checkpoint<T: Scalar>(
     ctx: &Context,
-    problem: &QuantumProblem,
+    problem: &QuantumProblem<T>,
     indices: &[usize],
-    parameters: &[f64],
+    parameters: &[T],
     product_form: bool,
     method: &str,
     status: Value,
-    energy: f64,
+    energy: T,
 ) -> Result<Document> {
     if indices.len() != parameters.len()
         || indices.iter().any(|&i| i >= problem.pool.len())
-        || parameters.iter().any(|x| !x.is_finite())
-        || !energy.is_finite()
+        || parameters.iter().any(|x| !x.is_finite_value())
+        || !energy.is_finite_value()
         || ![
             "vqe",
             "adapt-vqe",
@@ -990,13 +1003,13 @@ pub fn checkpoint(
     ])?)?;
     let (operators, metadata) = if let Some(hva) = &problem.hva {
         let expanded = hva.expand(&problem.pool, indices, parameters)?;
-        let operators=expanded.operators.iter().zip(&expanded.parameters).enumerate().map(|(i,(op,t))|json!({"label":format!("HVA-stage({i})"),"kind":"hamiltonian-group","parameter":t,"generator":pauli_payload(op)})).collect::<Vec<_>>();
+        let operators=expanded.operators.iter().zip(&expanded.parameters).enumerate().map(|(i,(op,t))|json!({"label":format!("HVA-stage({i})"),"kind":"hamiltonian-group","parameter":t.report(),"generator":pauli_payload(op)})).collect::<Vec<_>>();
         (
             operators,
-            json!({"engine":"rust","hva":{"indices":indices,"parameters":parameters,"trotter":hva.trotter}}),
+            json!({"engine":"rust","hva":{"indices":indices,"parameters":parameters.iter().map(|t| t.report()).collect::<Vec<_>>(),"trotter":hva.trotter}}),
         )
     } else {
-        (indices.iter().zip(parameters).map(|(&i,&t)|json!({"label":problem.pool[i].label,"kind":"fermionic","parameter":t,"generator":pauli_payload(&problem.pool[i].operator)})).collect::<Vec<_>>(),json!({"engine":"rust"}))
+        (indices.iter().zip(parameters).map(|(&i,&t)|json!({"label":problem.pool[i].label,"kind":"fermionic","parameter":t.report(),"generator":pauli_payload(&problem.pool[i].operator)})).collect::<Vec<_>>(),json!({"engine":"rust"}))
     };
     let mut metadata = metadata;
     if problem.taper.is_some() {
@@ -1005,26 +1018,27 @@ pub fn checkpoint(
     if problem.symmetry_sector.is_some() {
         metadata["sector"] = sector_record(problem);
     }
-    let payload = json!({"format":CHECKPOINT,"version":3,"energy_unit":"Ha","n_qubits":n,"mapping":problem.encoding.mapping,"num_particles":problem.encoding.particles,"n_spatial_orbitals":problem.encoding.modes/2,"reference_qubits":(0..n).filter(|q| reference & (1<<(n-1-q))!=0).collect::<Vec<_>>(),"preparation":if problem.hva.is_some() || product_form {"product"} else {"sum"},"method":method,"energy":energy,"operators":operators,"hamiltonian":pauli_payload(&problem.hamiltonian),"status":status,"metadata":metadata});
+    let payload = json!({"format":CHECKPOINT,"version":3,"energy_unit":"Ha","n_qubits":n,"mapping":problem.encoding.mapping,"num_particles":problem.encoding.particles,"n_spatial_orbitals":problem.encoding.modes/2,"reference_qubits":(0..n).filter(|q| reference & (1<<(n-1-q))!=0).collect::<Vec<_>>(),"preparation":if problem.hva.is_some() || product_form {"product"} else {"sum"},"method":method,"energy":energy.report(),"operators":operators,"hamiltonian":pauli_payload(&problem.hamiltonian),"status":status,"metadata":metadata});
     Document::parse(ctx, &payload.to_string(), CHECKPOINT)
 }
 /// A checkpoint of a subspace calculation: the shared ansatz, plus the state weights and the
 /// sorted state energies (`subspace`). `energy` is the lowest state's.
 #[allow(clippy::too_many_arguments)]
-pub fn subspace_checkpoint(
+pub fn subspace_checkpoint<T: Scalar>(
     ctx: &Context,
-    problem: &QuantumProblem,
+    problem: &QuantumProblem<T>,
     indices: &[usize],
-    parameters: &[f64],
+    parameters: &[T],
     adapt: bool,
     product_form: bool,
     weights: &[f64],
-    energies: &[f64],
+    energies: &[T],
     status: Value,
 ) -> Result<Document> {
     if weights.is_empty()
         || weights.len() != energies.len()
-        || energies.iter().chain(weights).any(|v| !v.is_finite())
+        || energies.iter().any(|v| !v.is_finite_value())
+        || weights.iter().any(|v| !v.is_finite())
         || problem.hva.is_some()
     {
         return Err(invalid(
@@ -1052,6 +1066,9 @@ pub fn subspace_checkpoint(
         status,
         energies[0],
     )?;
-    doc.payload["subspace"] = json!({"weights": weights, "energies": energies});
+    doc.payload["subspace"] = json!({
+        "weights": weights,
+        "energies": energies.iter().map(|e| e.report()).collect::<Vec<_>>(),
+    });
     Ok(doc)
 }

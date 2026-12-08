@@ -181,8 +181,7 @@ fn a_magnetized_pbe_reference_has_its_excited_state_force_unless_fully_polarized
 /// +U triplet's (the spinor directions are magnetizations and carry the imaginary +U term in
 /// their spin blocks), and the fixed-density contraction at the reference, the +U projections
 /// included, is the ground-state gradient. The singlet, Liechtenstein, the 0.5 Bohr grid with p
-/// shells and the state-averaged triplet matched to 6e-11 Ha/Bohr or better (2026-11-27,
-/// `dev_plan/SOC_PLAN.md` SOC-10b).
+/// shells and the state-averaged triplet matched to 6e-11 Ha/Bohr or better.
 #[test]
 fn a_spinor_hubbard_reference_has_the_restricted_excited_state_forces() {
     use mandacaru_molecular::excitations::{excited_state, gradient::seams};
@@ -314,6 +313,12 @@ fn the_spinor_pbe_roots_of_a_magnetized_reference_hold_the_unrestricted_ones() {
 /// The spinor r2SCAN response carries the gauge-invariant paramagnetic spin-current term:
 /// on 3-electron H2 (magnetized open shell), the spinor r2SCAN TDA and Casida spin-conserving
 /// roots match the unrestricted r2SCAN roots (closing the 1.8e-2 Ha gap without the current term).
+///
+/// The minority channel of this reference is one orbital, whose kinetic density is zero at the
+/// bond midpoint: there the frame kinetic density `(tau_0 - |T|) / 2` is a difference of two equal
+/// numbers, and its rounding has either sign. The clamp keeps its slopes within a rounding band of
+/// zero, so the virtual levels, and the roots, do not depend on the sign of that rounding, and the
+/// roots hold the unrestricted ones at the tolerance of the other tests of this file.
 #[test]
 fn the_spinor_r2scan_roots_of_a_magnetized_reference_hold_the_unrestricted_ones() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
@@ -881,7 +886,7 @@ fn spinor_soc_excited_forces_for_r2scan_rvv10_match_fd() {
     check_hbr_soc_excited_force_fd("r2scan+rvv10");
 }
 
-/// NI-2.4: zero-SOC GHF excited-state forces (TDA & Casida) match collinear RHF/UHF (`< 1e-10`
+/// zero-SOC GHF excited-state forces (TDA & Casida) match collinear RHF/UHF (`< 1e-10`
 /// Ha/Bohr).
 #[test]
 fn ghf_zero_soc_excited_forces_match_collinear() {
@@ -929,7 +934,7 @@ fn ghf_zero_soc_excited_forces_match_collinear() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// NI-2.4: live-SOC (`lda-fr`) GHF excited-state force (Tamm-Dancoff) matches central finite
+/// live-SOC (`lda-fr`) GHF excited-state force (Tamm-Dancoff) matches central finite
 /// differences (`< 1e-6` Ha/Bohr).
 #[test]
 fn ghf_soc_excited_forces_match_fd() {
@@ -1007,7 +1012,7 @@ fn ghf_soc_excited_forces_match_fd() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// NI-3.1: collinear `pbe+rvv10` and `r2scan+rvv10` excited-state forces (restricted &
+/// collinear `pbe+rvv10` and `r2scan+rvv10` excited-state forces (restricted &
 /// unrestricted, TDA & Casida) match zero-SOC spinor (`< 1e-10` Ha/Bohr) and central FD
 /// (`< 1e-6` Ha/Bohr).
 fn check_collinear_rvv10_excited_forces(name: &str) {

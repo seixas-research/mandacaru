@@ -1,4 +1,4 @@
-//! The analytic nuclear gradient of a variational state (MG-ZA): the state's density matrices,
+//! The analytic nuclear gradient of a variational state: the state's density matrices,
 //! with the Lagrangian (Z-vector) correction of its residual parameter gradient folded in, are
 //! relaxed for the response of the orbitals the Hamiltonian was built in (canonical
 //! Hartree-Fock, MP2 natural orbitals, frozen orbitals; `molecular::variational_gradient`) and
@@ -204,9 +204,9 @@ fn require_analytic_forces(integrals: &MolecularIntegrals) -> Result<()> {
     use mandacaru_molecular::periodic::paw::HamiltonianKind;
     match integrals.kind() {
         HamiltonianKind::PawMolecule if integrals.corrections.is_some() => Ok(()),
-        // Bloch-VQE stage 6a: the explicit derivative through the crystal's engines at the mesh
+        // The explicit derivative through the crystal's engines at the mesh
         // (`molecular::periodic::paw::fixed_density_gradient`; a spin-orbit supercell's through
-        // `spinor_fixed_density_gradient`, SOC-7b).
+        // `spinor_fixed_density_gradient`).
         HamiltonianKind::PawSupercell => Ok(()),
         _ => Err(mandacaru_math::Error::Unsupported(
             "variational forces are analytic and PAW-LCAO only; the all-electron (HAO) basis has none: \
@@ -263,11 +263,7 @@ fn validate_response_setup(
     }
     let basis = problem.register("variational geometry response")?;
     let norm = state.iter().map(|v| v.norm_sqr()).sum::<f64>();
-    let norm_tol = match problem.precision {
-        mandacaru_math::storage::Precision::Float64 => 1e-9,
-        mandacaru_math::storage::Precision::Float32 => 1e-5,
-    };
-    if (norm - 1.).abs() > norm_tol {
+    if (norm - 1.).abs() > 1e-9 {
         return Err(invalid("variational forces require a normalized state"));
     }
     let action = problem
@@ -922,7 +918,7 @@ fn prepare_variational(
     };
     let (state, energy, ansatz) = match (&polished, options.ansatz) {
         (Some(p), Some(ansatz)) => (
-            p.state.widen(ctx)?,
+            p.state.copy(ctx)?,
             p.energy,
             Some(Ansatz {
                 parameters: &p.parameters,
@@ -941,7 +937,7 @@ fn prepare_variational(
         .transpose()?;
     let (chi, expected) = match &residual {
         Some(Residual::Corrected { z, .. }) => {
-            let (plus, minus) = (z.plus.widen(ctx)?, z.minus.widen(ctx)?);
+            let (plus, minus) = (z.plus.copy(ctx)?, z.minus.copy(ctx)?);
             let mut chi = ctx.allocate::<C64>(state.len())?;
             for (((c, s), p), m) in chi
                 .as_mut_slice()
@@ -1121,7 +1117,7 @@ fn prepare_subspace(
     };
     let (eigenstate, energy, ansatz) = match (&polished, options.ansatz) {
         (Some(p), Some(ansatz)) => (
-            p.state.widen(ctx)?,
+            p.state.copy(ctx)?,
             p.energy,
             Some(Ansatz {
                 parameters: &p.parameters,
@@ -1173,7 +1169,7 @@ fn prepare_subspace(
                 if term.scale == 0. {
                     continue;
                 }
-                let (plus, minus) = (term.plus.widen(ctx)?, term.minus.widen(ctx)?);
+                let (plus, minus) = (term.plus.copy(ctx)?, term.minus.copy(ctx)?);
                 let factor = -term.weight / term.scale;
                 for ((o, &p), &m_val) in ket
                     .as_mut_slice()
@@ -1183,7 +1179,7 @@ fn prepare_subspace(
                 {
                     *o = (p - m_val) * factor;
                 }
-                let bra = term.state.widen(ctx)?;
+                let bra = term.state.copy(ctx)?;
                 let (_, corr_one, corr_two) = transition_rdms(
                     ctx,
                     problem,

@@ -1,36 +1,48 @@
-//! Ordered Pauli product formulas and finite-register phase estimation.
+//! Ordered Pauli product formulas and finite-register phase estimation. Every kernel is generic
+//! over the real type `T` of the state (`Complex<T>` amplitudes): the schedule, the angles, the
+//! phases and the probabilities are of that same type.
 use super::{
     algebra::Term,
-    amplitude::{finite, inner, stack, Amplitude, State},
-    Basis, Operator, C64,
+    amplitude::{finite, inner, stack, Scalar, State},
+    Basis, Operator,
 };
 use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
+use num_complex::Complex;
 use rustfft::FftPlanner;
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
-pub fn check_state<A: Amplitude>(state: &[A], dimension: usize, normalized: bool) -> Result<()> {
+/// The unit complex number `exp(i angle)`.
+pub(crate) fn unit_phase<T: Scalar>(angle: T) -> Complex<T> {
+    let (sine, cosine) = angle.sin_cos();
+    Complex::new(cosine, sine)
+}
+pub fn check_state<T: Scalar>(
+    state: &[Complex<T>],
+    dimension: usize,
+    normalized: bool,
+) -> Result<()> {
     if state.len() != dimension || !finite(state) {
         return Err(invalid(
             "state must have finite amplitudes and match the basis",
         ));
     }
-    if normalized && (inner(state, state).re - 1.).abs() > A::INPUT_NORM_TOLERANCE {
+    if normalized && (inner(state, state).re - T::ONE).mag() > T::INPUT_NORM_TOLERANCE {
         return Err(invalid("initial state must be normalized"));
     }
     Ok(())
 }
-pub struct Propagator {
+pub struct Propagator<T: Scalar = f64> {
     basis: Basis,
-    h: Operator,
-    rotations: Vec<(Term, f64)>,
-    constant: f64,
+    h: Operator<T>,
+    rotations: Vec<(Term<T>, T)>,
+    constant: T,
     _memory: Reservation,
 }
-impl Propagator {
+impl<T: Scalar> Propagator<T> {
     /// The same ordered Pauli rotations used by propagation, for SDK export.
-    pub fn schedule(&self) -> (f64, Vec<(String, f64)>) {
+    pub fn schedule(&self) -> (T, Vec<(String, T)>) {
         let n = self.h.n;
         let rotations = self
             .rotations
@@ -56,8 +68,8 @@ impl Propagator {
     /// What an exported circuit of `steps` slices of `time` is made of: the global phase
     /// `-time constant` of the identity part and, for one slice, each ordered Pauli rotation as
     /// `(label, time weight / steps)`; the circuit repeats the slice `steps` times.
-    pub fn circuit_plan(&self, time: f64, steps: usize) -> Result<(f64, Vec<(String, f64)>)> {
-        if steps == 0 || !time.is_finite() {
+    pub fn circuit_plan(&self, time: T, steps: usize) -> Result<(T, Vec<(String, T)>)> {
+        if steps == 0 || !time.is_finite_value() {
             return Err(invalid(
                 "a circuit needs a finite time and at least one step",
             ));
@@ -65,12 +77,17 @@ impl Propagator {
         let (constant, rotations) = self.schedule();
         let angles = rotations
             .into_iter()
-            .map(|(label, weight)| (label, time * weight / steps as f64))
+            .map(|(label, weight)| (label, time * weight / T::constant(steps as f64)))
             .collect();
         Ok((-time * constant, angles))
     }
 
-    pub fn new(ctx: &Context, n: usize, terms: &[(String, C64)], order: usize) -> Result<Self> {
+    pub fn new(
+        ctx: &Context,
+        n: usize,
+        terms: &[(String, Complex<T>)],
+        order: usize,
+    ) -> Result<Self> {
         if order != 1 && (order == 0 || order % 2 != 0) {
             return Err(invalid("order must be 1 or a positive even integer"));
         }
@@ -88,13 +105,13 @@ impl Propagator {
                 "Suzuki rotation schedule exceeds one million entries",
             ));
         }
-        let memory = ctx.reserve(product(&[count, std::mem::size_of::<(Term, f64)>()])?)?;
+        let memory = ctx.reserve(product(&[count, std::mem::size_of::<(Term<T>, T)>()])?)?;
         let h = Operator::new(ctx, n, terms)?;
-        if !h.is_hermitian() || terms.iter().any(|(_, c)| c.im.abs() > 1e-12) {
+        if !h.is_hermitian() || terms.iter().any(|(_, c)| c.im.mag() > T::ZERO_COEFFICIENT) {
             return Err(invalid("propagation requires a Hermitian Hamiltonian"));
         }
         let mut active = Vec::new();
-        let mut constant = 0.;
+        let mut constant = T::ZERO;
         for (label, coefficient) in terms {
             let op = Operator::new(ctx, n, &[(label.clone(), *coefficient)])?;
             for t in op.terms {
@@ -106,15 +123,21 @@ impl Propagator {
             }
         }
         let mut rotations = Vec::new();
-        fn stages(order: usize, scale: f64, active: &[Term], out: &mut Vec<(Term, f64)>) {
+        fn stages<T: Scalar>(
+            order: usize,
+            scale: T,
+            active: &[Term<T>],
+            out: &mut Vec<(Term<T>, T)>,
+        ) {
             if order > 2 {
-                let p = 1. / (4. - 4f64.powf(1. / (order - 1) as f64));
-                for w in [p, p, 1. - 4. * p, p, p] {
+                let four = T::constant(4.);
+                let p = T::ONE / (four - four.powf(T::ONE / T::constant((order - 1) as f64)));
+                for w in [p, p, T::ONE - four * p, p, p] {
                     stages(order - 2, scale * w, active, out);
                 }
             } else {
                 for t in active.iter().chain(active.iter().rev()) {
-                    let weight = t.coefficient.re * scale / 2.;
+                    let weight = t.coefficient.re * scale / T::constant(2.);
                     if let Some((last, w)) = out.last_mut() {
                         if last.x == t.x && last.z == t.z {
                             *w += weight;
@@ -125,7 +148,7 @@ impl Propagator {
                         Term {
                             x: t.x,
                             z: t.z,
-                            coefficient: C64::new(1., 0.),
+                            coefficient: Complex::new(T::ONE, T::ZERO),
                         },
                         weight,
                     ));
@@ -137,14 +160,14 @@ impl Propagator {
                 let weight = t.coefficient.re;
                 rotations.push((
                     Term {
-                        coefficient: C64::new(1., 0.),
+                        coefficient: Complex::new(T::ONE, T::ZERO),
                         ..t
                     },
                     weight,
                 ));
             }
         } else {
-            stages(order, 1., &active, &mut rotations);
+            stages(order, T::ONE, &active, &mut rotations);
         }
         Ok(Self {
             basis: Basis::register(ctx, n)?,
@@ -154,33 +177,35 @@ impl Propagator {
             _memory: memory,
         })
     }
-    /// Ordered Pauli rotations on a stored state of either precision; each
-    /// rotation is evaluated in float64 and rounded once into the stored state.
-    pub fn evolve<A: Amplitude>(
+    /// Ordered Pauli rotations on a stored state.
+    pub fn evolve(
         &self,
         ctx: &Context,
-        state: &[A],
-        time: f64,
+        state: &[Complex<T>],
+        time: T,
         steps: usize,
         inverse: bool,
         normalized: bool,
-    ) -> Result<Buffer<A>> {
+    ) -> Result<Buffer<Complex<T>>> {
         ctx.run(|| {
             check_state(state, self.basis.len(), normalized)?;
-            if !time.is_finite() || steps == 0 {
+            if !time.is_finite_value() || steps == 0 {
                 return Err(invalid("finite time and positive steps required"));
             }
-            let mut out = ctx.allocate::<A>(state.len())?;
+            let mut out = ctx.allocate::<Complex<T>>(state.len())?;
             out.as_mut_slice().copy_from_slice(state);
             let signed_time = if inverse { -time } else { time };
-            let dt = signed_time / steps as f64;
-            if self.rotations.iter().any(|(_, w)| !(dt * w).is_finite())
-                || !(signed_time * self.constant).is_finite()
+            let dt = signed_time / T::constant(steps as f64);
+            if self
+                .rotations
+                .iter()
+                .any(|(_, w)| !(dt * *w).is_finite_value())
+                || !(signed_time * self.constant).is_finite_value()
             {
                 return Err(invalid("propagation angle overflow"));
             }
-            if time != 0. {
-                let mut scratch = ctx.allocate::<A>(state.len())?;
+            if time != T::ZERO {
+                let mut scratch = ctx.allocate::<Complex<T>>(state.len())?;
                 for _ in 0..steps {
                     for k in 0..self.rotations.len() {
                         let (term, w) = &self.rotations[if inverse {
@@ -188,22 +213,20 @@ impl Propagator {
                         } else {
                             k
                         }];
-                        let (sine, cosine) = (dt * w).sin_cos();
+                        let (sine, cosine) = (dt * *w).sin_cos();
                         for ket in 0..state.len() {
                             let target = ket ^ term.x as usize;
-                            scratch.as_mut_slice()[target] = A::narrow(
-                                cosine * out.as_slice()[target].widen()
-                                    - C64::new(0., sine)
-                                        * term.amplitude(ket as u64)
-                                        * out.as_slice()[ket].widen(),
-                            );
+                            scratch.as_mut_slice()[target] = out.as_slice()[target] * cosine
+                                - Complex::new(T::ZERO, sine)
+                                    * term.amplitude(ket as u64)
+                                    * out.as_slice()[ket];
                         }
                         std::mem::swap(&mut out, &mut scratch);
                     }
                 }
-                let phase = C64::from_polar(1., -signed_time * self.constant);
+                let phase = unit_phase(-signed_time * self.constant);
                 for c in out.as_mut_slice() {
-                    *c = A::narrow(c.widen() * phase);
+                    *c *= phase;
                 }
             }
             if !finite(out.as_slice()) {
@@ -214,35 +237,38 @@ impl Propagator {
             Ok(out)
         })
     }
-    pub fn apply<A: Amplitude>(&self, ctx: &Context, state: &[A]) -> Result<Buffer<A>> {
+    pub fn apply(&self, ctx: &Context, state: &[Complex<T>]) -> Result<Buffer<Complex<T>>> {
         ctx.run(|| {
             if self.h.n != self.basis.n || state.len() != self.basis.len() || !finite(state) {
                 return Err(invalid("state must be finite and match the operator basis"));
             }
-            let mut out = ctx.allocate::<A>(state.len())?;
-            let mut acc = ctx.allocate::<C64>(A::accumulator_len(state.len()))?;
-            A::with_wide(out.as_mut_slice(), acc.as_mut_slice(), |wide| {
-                self.h.add_into(&self.basis, state, C64::new(1., 0.), wide)
-            });
+            let mut out = ctx.allocate::<Complex<T>>(state.len())?;
+            out.as_mut_slice().fill(Complex::default());
+            self.h.add_into(
+                &self.basis,
+                state,
+                Complex::new(T::ONE, T::ZERO),
+                out.as_mut_slice(),
+            );
             Ok(out)
         })
     }
 }
 
-impl Propagator {
+impl<T: Scalar> Propagator<T> {
     /// `C(t_i) = <U(t_i) V psi | V U(t_i) psi>` at `t_i = i dt`, `i < samples`, with `V` the operator
     /// of `kick` and `U` this propagator sliced into `steps` per interval: the echo correlation of
     /// the linear response, with both vectors evolved incrementally (cost linear in `samples`).
-    pub fn echo_correlation<A: Amplitude>(
+    pub fn echo_correlation(
         &self,
         ctx: &Context,
-        kick: &Propagator,
-        state: &[A],
-        dt: f64,
+        kick: &Propagator<T>,
+        state: &[Complex<T>],
+        dt: T,
         samples: usize,
         steps: usize,
-    ) -> Result<Vec<C64>> {
-        if samples == 0 || !(dt.is_finite() && dt > 0.) {
+    ) -> Result<Vec<Complex<T>>> {
+        if samples == 0 || !(dt.is_finite_value() && dt > T::ZERO) {
             return Err(invalid(
                 "echo sampling needs a positive time step and samples",
             ));
@@ -252,10 +278,7 @@ impl Propagator {
         let mut out = Vec::with_capacity(samples);
         for i in 0..samples {
             let kicked = kick.apply(ctx, state.as_slice())?;
-            out.push(super::amplitude::inner(
-                perturbed.as_slice(),
-                kicked.as_slice(),
-            ));
+            out.push(inner(perturbed.as_slice(), kicked.as_slice()));
             if i + 1 < samples {
                 state = self.evolve(ctx, state.as_slice(), dt, steps, false, false)?;
                 perturbed = self.evolve(ctx, perturbed.as_slice(), dt, steps, false, false)?;
@@ -266,16 +289,17 @@ impl Propagator {
 
     /// `U_k psi` with `U_k = B(t) [M B(t)]^(k-1)` and `B(t) = U(t)^dagger B U(t)`, each backward
     /// leg the exact adjoint of its discrete forward leg.
-    fn otoc_sequence<A: Amplitude>(
+    #[allow(clippy::too_many_arguments)]
+    fn otoc_sequence(
         &self,
         ctx: &Context,
-        b: &Propagator,
-        m: &Propagator,
-        state: &[A],
-        time: f64,
+        b: &Propagator<T>,
+        m: &Propagator<T>,
+        state: &[Complex<T>],
+        time: T,
         steps: usize,
         k: usize,
-    ) -> Result<Buffer<A>> {
+    ) -> Result<Buffer<Complex<T>>> {
         let mut out = ctx.copy_slice(state)?;
         for index in 0..k {
             if index > 0 {
@@ -292,37 +316,36 @@ impl Propagator {
     /// `m`. An initial `M` eigenstate (`|M psi - s psi| <= tolerance`, `s = +-1`) needs one branch,
     /// `C = s <U_k psi | M U_k psi>`. Returns the sequence state `U_k psi`, the correlator, the
     /// final `<M>` and the eigenvalue.
-    pub fn nested_otoc<A: Amplitude>(
+    #[allow(clippy::type_complexity)]
+    pub fn nested_otoc(
         &self,
         ctx: &Context,
-        (b, m): (&Propagator, &Propagator),
-        psi: &[A],
-        (time, steps): (f64, usize),
-        (k, tolerance): (usize, f64),
-    ) -> Result<(Buffer<A>, C64, f64, Option<i8>)> {
-        if k == 0 || !(tolerance.is_finite() && tolerance >= 0.) {
+        (b, m): (&Propagator<T>, &Propagator<T>),
+        psi: &[Complex<T>],
+        (time, steps): (T, usize),
+        (k, tolerance): (usize, T),
+    ) -> Result<(Buffer<Complex<T>>, Complex<T>, T, Option<i8>)> {
+        if k == 0 || !(tolerance.is_finite_value() && tolerance >= T::ZERO) {
             return Err(invalid(
                 "a nested OTOC needs a positive order and a finite tolerance",
             ));
         }
         let m_psi = m.apply(ctx, psi)?;
         let eigenvalue = [1i8, -1].into_iter().find(|&sign| {
-            let distance: f64 = m_psi
-                .as_slice()
-                .iter()
-                .zip(psi)
-                .map(|(x, y)| (x.widen() - f64::from(sign) * y.widen()).norm_sqr())
-                .sum();
+            let (applied, sign) = (m_psi.as_slice(), T::constant(f64::from(sign)));
+            let distance: T = super::amplitude::sum_by(applied.len().min(psi.len()), |k| {
+                (applied[k] - psi[k] * sign).norm_sqr()
+            });
             distance <= tolerance * tolerance
         });
         let state = self.otoc_sequence(ctx, b, m, psi, time, steps, k)?;
         let m_state = m.apply(ctx, state.as_slice())?;
-        let measured = super::amplitude::inner(state.as_slice(), m_state.as_slice()).re;
+        let measured = inner(state.as_slice(), m_state.as_slice()).re;
         let correlator = match eigenvalue {
-            Some(sign) => C64::new(f64::from(sign) * measured, 0.),
+            Some(sign) => Complex::new(T::constant(f64::from(sign)) * measured, T::ZERO),
             None => {
                 let branch = self.otoc_sequence(ctx, b, m, m_psi.as_slice(), time, steps, k)?;
-                super::amplitude::inner(m_state.as_slice(), branch.as_slice())
+                inner(m_state.as_slice(), branch.as_slice())
             }
         };
         Ok((state, correlator, measured, eigenvalue))
@@ -330,15 +353,15 @@ impl Propagator {
 
     /// `C^(2k)(j dt)` for `j < samples`, every leg of sample `j` sliced into `max(1, j steps)` steps
     /// so the Trotter step stays fixed as the observation time grows.
-    pub fn nested_otoc_series<A: Amplitude>(
+    pub fn nested_otoc_series(
         &self,
         ctx: &Context,
-        (b, m): (&Propagator, &Propagator),
-        psi: &[A],
-        (dt, samples, steps): (f64, usize, usize),
-        (k, tolerance): (usize, f64),
-    ) -> Result<Vec<C64>> {
-        if samples == 0 || steps == 0 || !(dt.is_finite() && dt > 0.) {
+        (b, m): (&Propagator<T>, &Propagator<T>),
+        psi: &[Complex<T>],
+        (dt, samples, steps): (T, usize, usize),
+        (k, tolerance): (usize, T),
+    ) -> Result<Vec<Complex<T>>> {
+        if samples == 0 || steps == 0 || !(dt.is_finite_value() && dt > T::ZERO) {
             return Err(invalid(
                 "OTOC sampling needs a positive time step, samples and steps",
             ));
@@ -349,7 +372,7 @@ impl Propagator {
                     ctx,
                     (b, m),
                     psi,
-                    (j as f64 * dt, (j * steps).max(1)),
+                    (T::constant(j as f64) * dt, (j * steps).max(1)),
                     (k, tolerance),
                 )
                 .map(|outcome| outcome.1)
@@ -362,44 +385,50 @@ impl Propagator {
 /// `amplitudes = dt fftshift(fft(w (C - elastic)))` (`w` the Hann window `0.5 - 0.5 cos(2 pi n /
 /// (N - 1))` or ones) and `energies = 2 pi fftshift(fftfreq(N, dt))`: positive-phase oscillations at
 /// positive energy, as NumPy's convention.
-pub fn fourier_spectrum(
+pub fn fourier_spectrum<T: Scalar>(
     ctx: &Context,
-    signal: &[C64],
-    dt: f64,
-    elastic: f64,
+    signal: &[Complex<T>],
+    dt: T,
+    elastic: T,
     hann: bool,
-) -> Result<(Vec<f64>, Vec<C64>)> {
+) -> Result<(Vec<T>, Vec<Complex<T>>)> {
     let n = signal.len();
-    if !(n >= 4 && dt.is_finite() && dt > 0. && elastic.is_finite() && finite(signal)) {
+    if !(n >= 4 && dt.is_finite_value() && dt > T::ZERO && elastic.is_finite_value() && finite(signal))
+    {
         return Err(invalid(
             "a spectrum needs at least four finite samples and a positive time step",
         ));
     }
     let weight = |k: usize| {
         if hann {
-            0.5 - 0.5 * (2. * std::f64::consts::PI * k as f64 / (n - 1) as f64).cos()
+            T::constant(0.5)
+                - T::constant(0.5)
+                    * (T::constant(2.) * T::constant(std::f64::consts::PI) * T::constant(k as f64)
+                        / T::constant((n - 1) as f64))
+                    .cos()
         } else {
-            1.
+            T::ONE
         }
     };
-    let mut values: Vec<C64> = signal
+    let mut values: Vec<Complex<T>> = signal
         .iter()
         .enumerate()
         .map(|(k, &c)| (c - elastic) * weight(k))
         .collect();
-    let mut fft = mandacaru_math::fft::Fft3::new(ctx, [n, 1, 1])?;
+    let mut fft = mandacaru_math::fft::Fft3::<T>::new(ctx, [n, 1, 1])?;
     fft.transform(&mut values, false)?;
     let shift = n / 2;
-    let amplitudes: Vec<C64> = (0..n).map(|k| values[(k + n - shift) % n] * dt).collect();
-    let energies: Vec<f64> = (0..n)
+    let amplitudes: Vec<Complex<T>> = (0..n).map(|k| values[(k + n - shift) % n] * dt).collect();
+    let energies: Vec<T> = (0..n)
         .map(|k| {
             let index = (k + n - shift) % n;
             let frequency = if index < n.div_ceil(2) {
-                index as f64
+                T::constant(index as f64)
             } else {
-                index as f64 - n as f64
+                T::constant(index as f64) - T::constant(n as f64)
             };
-            2. * std::f64::consts::PI * frequency / (n as f64 * dt)
+            T::constant(2.) * T::constant(std::f64::consts::PI) * frequency
+                / (T::constant(n as f64) * dt)
         })
         .collect();
     Ok((energies, amplitudes))
@@ -429,11 +458,14 @@ impl QpeMemory {
 /// `(shift, time)` of the unitary `exp(-i time (H + shift))` whose phases read the energies of
 /// the window `[lo, hi]`: the Hamiltonian is shifted by `-lo` and evolved for `-2 pi / (hi - lo)`,
 /// so an energy `E` has the phase `(E - lo) / (hi - lo)`.
-pub fn qpe_unitary(lo: f64, hi: f64) -> Result<(f64, f64)> {
-    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+pub fn qpe_unitary<T: Scalar>(lo: T, hi: T) -> Result<(T, T)> {
+    if !lo.is_finite_value() || !hi.is_finite_value() || hi <= lo {
         return Err(invalid("the QPE window must be finite with hi above lo"));
     }
-    Ok((-lo, -2.0 * std::f64::consts::PI / (hi - lo)))
+    Ok((
+        -lo,
+        -T::constant(2.0) * T::constant(std::f64::consts::PI) / (hi - lo),
+    ))
 }
 
 /// `(width, system wires)` of a QPE circuit of `evaluation` evaluation qubits and `system` system
@@ -458,17 +490,18 @@ pub fn state_qubits(amplitudes: usize) -> Result<usize> {
 
 /// The global phase of a Pauli string with the real sign `sign`: `pi` for a negative sign (the
 /// string multiplies the state by `-1 = exp(i pi)`), else zero.
-pub fn sign_phase(sign: f64) -> f64 {
-    if sign < 0. {
-        std::f64::consts::PI
+pub fn sign_phase<T: Scalar>(sign: T) -> T {
+    if sign < T::ZERO {
+        T::constant(std::f64::consts::PI)
     } else {
-        0.
+        T::ZERO
     }
 }
 
 /// Size a QPE simulation before allocating anything: `amplitude_bytes 2^(n+t)` for the state,
 /// [`QPE_WORKING_SET_FACTOR`] of those for the working set and, when the system is diagonalized
-/// densely (`dense`, or by default `n <= QPE_DENSE_LIMIT`), `16 4^n` for its complex128 unitary.
+/// densely (`dense`, or by default `n <= QPE_DENSE_LIMIT`), `2 amplitude_bytes 4^n` for its
+/// unitary.
 pub fn qpe_memory(
     system: usize,
     evaluation: usize,
@@ -490,7 +523,7 @@ pub fn qpe_memory(
         .ok_or(Error::Overflow)?;
     let unitary = if dense {
         power(system.checked_mul(2).ok_or(Error::Overflow)?)?
-            .checked_mul(16)
+            .checked_mul(amplitude_bytes)
             .ok_or(Error::Overflow)?
     } else {
         0
@@ -505,7 +538,8 @@ pub fn qpe_memory(
     })
 }
 
-/// What a QPE run reports of its evaluation register.
+/// What a QPE run reports of its evaluation register (values as the `f64` an outside format
+/// holds).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QpeReadout {
     /// The phase `m / 2^t` of every bin.
@@ -522,7 +556,7 @@ pub struct QpeReadout {
 /// The readout of the evaluation-register `probabilities` (`2^t` of them) for the window
 /// `(lo, hi)`: the bins' phases and energies, the resolution, and the `max(8, 2^min(t, 4))` most
 /// probable bins, ordered as `np.argsort(probabilities)[::-1]` orders them (equal probabilities
-/// included).
+/// included). This is a report: it orders and tabulates numbers a calculation already produced.
 pub fn qpe_readout(
     probabilities: &[f64],
     evaluation: usize,
@@ -555,7 +589,8 @@ pub fn qpe_readout(
 
 /// The probability of the ground eigenspace: the sum of the `overlaps` of the levels within
 /// `1e-10` Hartree of the lowest one (`np.isclose(E, E.min(), rtol=0, atol=1e-10)`), added as NumPy
-/// adds. `exact` is in Hartree, or in eV when `hartree` is false.
+/// adds. `exact` is in Hartree, or in eV when `hartree` is false. A report of numbers a
+/// calculation already produced.
 pub fn qpe_ground_overlap(exact: &[f64], overlaps: &[f64], hartree: bool) -> Result<f64> {
     use mandacaru_math::{numpy_rules, units::energy_factor, units::EnergyConversion};
     if exact.is_empty() || exact.len() != overlaps.len() {
@@ -581,7 +616,7 @@ pub fn qpe_ground_overlap(exact: &[f64], overlaps: &[f64], hartree: bool) -> Res
 
 /// The indices of the positive-energy peaks of an echo spectrum: local maxima of `intensities` at
 /// least `relative_threshold` times its largest value over the positive energies, in increasing
-/// energy order (none for an all-zero positive side).
+/// energy order (none for an all-zero positive side). A report of a finished spectrum.
 pub fn echo_peaks(
     energies: &[f64],
     intensities: &[f64],
@@ -612,65 +647,65 @@ pub fn echo_peaks(
 /// The QPE energy window `(lo, hi)`: `explicit`, or the Gershgorin bound `c_I -+ sum |c_P|` over
 /// the non-identity terms (`c_I -+ 1/2` when that is empty), widened by `1 + 2 / 2^t` so that no
 /// phase reaches 1.
-pub fn qpe_window(
-    h: &Operator,
+pub fn qpe_window<T: Scalar>(
+    h: &Operator<T>,
     evaluation_qubits: usize,
-    explicit: Option<[f64; 2]>,
-) -> Result<[f64; 2]> {
+    explicit: Option<[T; 2]>,
+) -> Result<[T; 2]> {
     let [mut lo, mut hi] = match explicit {
         Some(window) => window,
         None => {
-            let identity: f64 = h
+            let identity: T = h
                 .terms
                 .iter()
                 .filter(|t| t.x == 0 && t.z == 0)
                 .map(|t| t.coefficient.re)
-                .sum();
-            let radius: f64 = h
+                .fold(-T::ZERO, |sum, term| sum + term);
+            let radius: T = h
                 .terms
                 .iter()
                 .filter(|t| t.x != 0 || t.z != 0)
-                .map(|t| t.coefficient.norm())
-                .sum();
+                .map(|t| t.coefficient.re.hyp(t.coefficient.im))
+                .fold(-T::ZERO, |sum, term| sum + term);
             [identity - radius, identity + radius]
         }
     };
     if explicit.is_none() && hi <= lo {
-        let centre = (lo + hi) / 2.;
-        (lo, hi) = (centre - 0.5, centre + 0.5);
+        let centre = (lo + hi) / T::constant(2.);
+        (lo, hi) = (centre - T::constant(0.5), centre + T::constant(0.5));
     }
     let bins = u32::try_from(evaluation_qubits)
         .ok()
         .filter(|&t| t > 0 && t < 64)
         .ok_or_else(|| invalid("evaluation qubits must be in 1..64"))?;
-    let width = (hi - lo) * (1. + 2. / (1u64 << bins) as f64);
-    if !(lo.is_finite() && width.is_finite()) {
+    let width = (hi - lo) * (T::ONE + T::constant(2.) / T::constant((1u64 << bins) as f64));
+    if !(lo.is_finite_value() && width.is_finite_value()) {
         return Err(invalid("the QPE energy window must be finite"));
     }
     Ok([lo, lo + width])
 }
 
-pub struct QpeResult {
-    pub probabilities: Buffer<f64>,
-    pub amplitudes: Option<State>,
-    pub exact_energies: Option<Vec<f64>>,
-    pub overlaps: Option<Vec<f64>>,
+pub struct QpeResult<T: Scalar = f64> {
+    pub probabilities: Buffer<T>,
+    pub amplitudes: Option<State<T>>,
+    pub exact_energies: Option<Vec<T>>,
+    pub overlaps: Option<Vec<T>>,
     _memory: Reservation,
 }
 /// Exact finite-register simulation: powers of exp(2πi(H-lo)/width), then DFT.
-pub fn qpe<A: Amplitude>(
+pub fn qpe<T: Scalar>(
     ctx: &Context,
-    h: &Operator,
-    state: &[A],
+    h: &Operator<T>,
+    state: &[Complex<T>],
     evaluation_qubits: usize,
-    window: [f64; 2],
+    window: [T; 2],
     keep: bool,
-) -> Result<QpeResult> {
+) -> Result<QpeResult<T>> {
     ctx.run(|| {
         if !h.is_hermitian()
-            || !window.iter().all(|x| x.is_finite())
+            || !window.iter().all(|x| x.is_finite_value())
             || window[1] <= window[0]
-            || !(window[1] - window[0]).is_finite()
+            || !(window[1] - window[0]).is_finite_value()
         {
             return Err(invalid(
                 "QPE needs a Hermitian Hamiltonian and a finite increasing energy window",
@@ -685,96 +720,89 @@ pub fn qpe<A: Amplitude>(
         let basis = Basis::register(ctx, h.n)?;
         let d = basis.len();
         check_state(state, d, true)?;
+        let amplitude_bytes = std::mem::size_of::<Complex<T>>();
         let memory = ctx.reserve(if h.n <= QPE_DENSE_LIMIT {
-            product(&[d, 16])?
+            product(&[d, amplitude_bytes])?
         } else {
             0
         })?;
-        let mut columns = stack::<A>(ctx, bins, d)?;
+        let mut columns = stack::<T>(ctx, bins, d)?;
         let mut exact_energies = None;
         let mut overlaps = None;
         let width = window[1] - window[0];
+        let tau = T::constant(std::f64::consts::TAU);
         if h.n <= QPE_DENSE_LIMIT {
-            let _workspace = ctx.reserve(product(&[d, d, 16, 10])?)?;
+            let _workspace = ctx.reserve(product(&[d, d, amplitude_bytes, 10])?)?;
             let dense = h.dense(ctx, &basis)?;
             let (energies, vectors) = mandacaru_math::linalg::eigen(
                 nalgebra::DMatrix::from_row_slice(d, d, dense.as_slice()),
             )?;
-            let c: Vec<C64> = (0..d)
+            let c: Vec<Complex<T>> = (0..d)
                 .map(|j| {
                     (0..d)
-                        .map(|i| vectors[(i, j)].conj() * state[i].widen())
-                        .sum()
+                        .map(|i| vectors[(i, j)].conj() * state[i])
+                        .fold(Complex::default(), |sum, term| sum + term)
                 })
                 .collect();
-            let mut row = ctx.allocate::<C64>(d)?;
+            let mut row = ctx.allocate::<Complex<T>>(d)?;
             for k in 0..bins {
-                row.as_mut_slice().fill(C64::default());
+                row.as_mut_slice().fill(Complex::default());
                 for j in 0..d {
-                    let phase = C64::from_polar(
-                        1.,
-                        std::f64::consts::TAU * k as f64 * (energies[j] - window[0]) / width,
-                    ) * c[j];
+                    let phase = unit_phase(tau * T::constant(k as f64) * (energies[j] - window[0]) / width)
+                        * c[j];
                     for i in 0..d {
                         row.as_mut_slice()[i] += vectors[(i, j)] * phase;
                     }
                 }
-                for (to, &from) in columns.as_mut_slice()[k * d..(k + 1) * d]
-                    .iter_mut()
-                    .zip(row.as_slice())
-                {
-                    *to = A::narrow(from);
-                }
+                columns.as_mut_slice()[k * d..(k + 1) * d].copy_from_slice(row.as_slice());
             }
             overlaps = Some(c.iter().map(|x| x.norm_sqr()).collect());
             exact_energies = Some(energies);
         } else {
-            let mut terms: Vec<Term> = h
+            let mut terms: Vec<Term<T>> = h
                 .terms
                 .iter()
                 .map(|t| Term {
                     x: t.x,
                     z: t.z,
-                    coefficient: t.coefficient * C64::new(0., 1.),
+                    coefficient: t.coefficient * Complex::new(T::ZERO, T::ONE),
                 })
                 .collect();
             terms.push(Term {
                 x: 0,
                 z: 0,
-                coefficient: C64::new(0., -window[0]),
+                coefficient: Complex::new(T::ZERO, -window[0]),
             });
             let generator = Operator::from_terms(ctx, h.n, terms)?;
             columns.as_mut_slice()[..d].copy_from_slice(state);
-            let mut acc = ctx.allocate::<C64>(A::accumulator_len(d))?;
             for k in 1..bins {
                 let (previous, next) = columns.as_mut_slice().split_at_mut(k * d);
                 next[..d].copy_from_slice(&previous[(k - 1) * d..k * d]);
                 super::evolution::exponential(
                     ctx,
                     &basis,
-                    (&[&generator], &[std::f64::consts::TAU / width]),
+                    (&[&generator], &[tau / width]),
                     &mut next[..d],
                     1,
                     &[],
-                    acc.as_mut_slice(),
                 )?;
             }
         }
         // Cover planner tables and its temporary construction workspace as well.
         let _fft_plan = ctx.reserve(product(&[bins, 128])?)?;
-        let fft = FftPlanner::new().plan_fft_forward(bins);
-        let mut line = ctx.allocate::<C64>(bins)?;
-        let mut scratch = ctx.allocate::<C64>(fft.get_inplace_scratch_len())?;
+        let fft = FftPlanner::<T>::new().plan_fft_forward(bins);
+        let mut line = ctx.allocate::<Complex<T>>(bins)?;
+        let mut scratch = ctx.allocate::<Complex<T>>(fft.get_inplace_scratch_len())?;
         for i in 0..d {
             for k in 0..bins {
-                line.as_mut_slice()[k] = columns.as_slice()[k * d + i].widen();
+                line.as_mut_slice()[k] = columns.as_slice()[k * d + i];
             }
             fft.process_with_scratch(line.as_mut_slice(), scratch.as_mut_slice());
             for k in 0..bins {
-                columns.as_mut_slice()[k * d + i] = A::narrow(line.as_slice()[k] / bins as f64);
+                columns.as_mut_slice()[k * d + i] = line.as_slice()[k] / T::constant(bins as f64);
             }
         }
-        let mut probabilities = ctx.allocate::<f64>(bins)?;
+        let mut probabilities = ctx.allocate::<T>(bins)?;
         for (k, p) in probabilities.as_mut_slice().iter_mut().enumerate() {
             *p = inner(
                 &columns.as_slice()[k * d..(k + 1) * d],
@@ -782,15 +810,31 @@ pub fn qpe<A: Amplitude>(
             )
             .re;
         }
-        if probabilities.as_slice().iter().any(|p| !p.is_finite())
-            || (probabilities.as_slice().iter().sum::<f64>() - 1.).abs()
-                > A::norm_tolerance(bins).max(1e-9)
+        let total = probabilities
+            .as_slice()
+            .iter()
+            .fold(-T::ZERO, |sum, &term| sum + term);
+        let tolerance = T::norm_tolerance(bins);
+        let tolerance = if tolerance > T::constant(1e-9) {
+            tolerance
+        } else {
+            T::constant(1e-9)
+        };
+        if probabilities
+            .as_slice()
+            .iter()
+            .any(|p| !p.is_finite_value())
+            || (total - T::ONE).mag() > tolerance
         {
             return Err(Error::Kernel("QPE lost probability normalization".into()));
         }
         Ok(QpeResult {
             probabilities,
-            amplitudes: if keep { Some(A::wrap(columns)) } else { None },
+            amplitudes: if keep {
+                Some(State::new(columns))
+            } else {
+                None
+            },
             exact_energies,
             overlaps,
             _memory: memory,

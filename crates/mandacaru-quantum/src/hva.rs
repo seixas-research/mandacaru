@@ -1,6 +1,7 @@
 //! Hamiltonian variational groups with shared-angle product-formula stages.
-use super::{algebra::Generator, Encoding, Operator, QuantumProblem, Space, C64};
+use super::{algebra::Generator, Encoding, Operator, QuantumProblem, Scalar, Space};
 use mandacaru_math::{product, Error, Reservation, Result};
+use num_complex::Complex;
 
 /// The options of the Hamiltonian-variational ansatz (`ansatz={"name": "hva", ...}`), with the
 /// defaults an option left out takes.
@@ -26,7 +27,7 @@ impl Default for HvaOptions {
     }
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     /// The same Hamiltonian with the Hamiltonian-variational ansatz of `options` in place of the
     /// pool: rebuilt from the untapered encoding on the same space and precision, restricted to
     /// the same crystal momentum and point symmetry, with the sparse matrix when this problem
@@ -37,7 +38,7 @@ impl QuantumProblem {
     /// stays in the sector) and given the ansatz on its register, which must be the whole tapered
     /// one: a stage of a product formula is a single Pauli term, which leaves the particle-number
     /// sector.
-    pub fn with_hva(&self, options: &HvaOptions) -> Result<QuantumProblem> {
+    pub fn with_hva(&self, options: &HvaOptions) -> Result<QuantumProblem<T>> {
         if self.taper.is_some() {
             if self.basis.as_ref().is_some_and(|b| !b.is_register()) {
                 return Err(Error::Invalid(
@@ -97,7 +98,6 @@ impl QuantumProblem {
             self.dense.is_some(),
             true,
         )?;
-        problem.precision = self.precision;
         problem.use_hva(
             options.layers,
             &options.evolution,
@@ -121,24 +121,24 @@ impl QuantumProblem {
     }
 }
 
-pub struct HVA {
-    stages: Vec<Vec<(Operator, f64)>>,
-    pub seed_angle: f64,
+pub struct HVA<T: Scalar = f64> {
+    stages: Vec<Vec<(Operator<T>, T)>>,
+    pub seed_angle: T,
     pub trotter: bool,
     _memory: Reservation,
 }
-pub struct Expanded<'a> {
-    pub operators: Vec<&'a Operator>,
-    pub parameters: Vec<f64>,
-    pub links: Vec<(usize, f64)>,
+pub struct Expanded<'a, T: Scalar = f64> {
+    pub operators: Vec<&'a Operator<T>>,
+    pub parameters: Vec<T>,
+    pub links: Vec<(usize, T)>,
 }
-impl HVA {
+impl<T: Scalar> HVA<T> {
     pub fn expand<'a>(
         &'a self,
-        pool: &'a [Generator],
+        pool: &'a [Generator<T>],
         indices: &[usize],
-        parameters: &[f64],
-    ) -> Result<Expanded<'a>> {
+        parameters: &[T],
+    ) -> Result<Expanded<'a, T>> {
         if indices.len() != parameters.len() || indices.iter().any(|&i| i >= pool.len()) {
             return Err(Error::Invalid(
                 "HVA logical parameters do not match the group sequence".into(),
@@ -150,25 +150,26 @@ impl HVA {
             links: vec![],
         };
         for (j, (&i, &t)) in indices.iter().zip(parameters).enumerate() {
-            if !t.is_finite() {
+            if !t.is_finite_value() {
                 return Err(Error::Invalid("HVA parameters must be finite".into()));
             }
             if self.trotter {
                 for (op, weight) in &self.stages[i] {
                     out.operators.push(op);
-                    out.parameters.push(t * weight);
+                    out.parameters.push(t * *weight);
                     out.links.push((j, *weight));
                 }
             } else {
                 out.operators.push(&pool[i].operator);
                 out.parameters.push(t);
-                out.links.push((j, 1.));
+                out.links.push((j, T::ONE));
             }
         }
         Ok(out)
     }
 }
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
+    /// `seed_angle` is the caller's number (a Python float); it enters the run once, in `T`.
     pub fn use_hva(
         &mut self,
         layers: usize,
@@ -228,7 +229,7 @@ impl QuantumProblem {
                         .terms
                         .iter()
                         .map(|t| super::algebra::Term {
-                            coefficient: -C64::new(0., 1.) * t.coefficient,
+                            coefficient: -Complex::new(T::ZERO, T::ONE) * t.coefficient,
                             ..*t
                         })
                         .collect(),
@@ -241,7 +242,7 @@ impl QuantumProblem {
                 let mut sequence = Vec::new();
                 if mode == "trotter" {
                     for _ in 0..steps {
-                        let weight = 1. / (steps * order) as f64;
+                        let weight = T::ONE / T::constant((steps * order) as f64);
                         let mut terms: Vec<_> = group.terms.iter().collect();
                         if order == 2 {
                             terms.extend(group.terms.iter().rev());
@@ -251,7 +252,8 @@ impl QuantumProblem {
                                 &self.context,
                                 group.n,
                                 vec![super::algebra::Term {
-                                    coefficient: -C64::new(0., 1.) * term.coefficient,
+                                    coefficient: -Complex::new(T::ZERO, T::ONE)
+                                        * term.coefficient,
                                     ..*term
                                 }],
                             )?;
@@ -269,7 +271,7 @@ impl QuantumProblem {
         self._pool_metadata = pool_memory;
         self.hva = Some(HVA {
             stages,
-            seed_angle,
+            seed_angle: T::constant(seed_angle),
             trotter: mode == "trotter",
             _memory: memory,
         });

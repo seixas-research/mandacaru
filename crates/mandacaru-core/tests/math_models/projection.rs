@@ -27,7 +27,7 @@ fn parallel_projection_respects_thread_and_memory_limits_and_matches_a_direct_su
             }
             assert!(ctx.workers_peak() <= threads);
             if threads == 4 && budget == 16 << 20 {
-                assert!(ctx.workers_peak() > 1);
+                assert!(ctx.workers_total() > 1);
             }
             assert!(ctx.memory_peak() <= budget);
         }
@@ -37,23 +37,28 @@ fn parallel_projection_respects_thread_and_memory_limits_and_matches_a_direct_su
 }
 
 #[test]
-fn float32_tiles_widen_per_tile_and_match_the_projection_of_the_widened_values() {
+fn float32_projection_runs_in_float32_and_reports_its_difference_from_float64() {
     let (m, n) = (20, 5001);
     let wide: Vec<f64> = (0..m * n).map(|i| (i as f64 * 0.031).sin()).collect();
     let narrow: Vec<f32> = wide.iter().map(|v| *v as f32).collect();
     let rounded: Vec<f64> = narrow.iter().map(|v| f64::from(*v)).collect();
-    let field: Vec<_> = (0..n).map(|i| (i as f64 * 0.017).cos()).collect();
+    let field: Vec<f64> = (0..n).map(|i| (i as f64 * 0.017).cos()).collect();
+    let field32: Vec<f32> = field.iter().map(|v| *v as f32).collect();
     let ctx = Context::new(Some(1), 8 << 20).unwrap();
     {
         let mut reference = RealProjector::new(&ctx, &rounded, m, n).unwrap();
         let expected = reference.project(&field).unwrap().to_vec();
-        let live = ctx.memory_used();
         let mut projector = RealProjector::new(&ctx, &narrow, m, n).unwrap();
-        // The float32 source adds no whole-stack expansion: only its own tile
-        // workspace is charged, and the products are those of the widened values.
-        assert!(ctx.memory_used() - live <= live);
-        let result = projector.project(&field).unwrap();
-        assert_eq!(result, expected.as_slice());
+        // The float32 projector reserves float32 storage: no float64 copy of anything.
+        let result = projector.project(&field32).unwrap();
+        let scale = expected.iter().fold(0f64, |s, v| s.max(v.abs()));
+        let worst = result
+            .iter()
+            .zip(&expected)
+            .map(|(g, e)| (f64::from(*g) - e).abs() / scale)
+            .fold(0., f64::max);
+        println!("float32 projection: worst relative difference from float64 {worst:e}");
+        assert!(worst < 1e-3, "{worst:e}");
         let mut invalid = narrow.clone();
         invalid[7] = f32::NAN;
         assert!(RealProjector::new(&ctx, &invalid, m, n).is_err());
@@ -94,7 +99,7 @@ fn streamed_signed_quadrature_matches_direct_outer_products_across_partial_tiles
     }
     assert_eq!(ctx.memory_used(), 0);
     let small = Context::new(Some(1), 64).unwrap();
-    assert!(PointAccumulator::new(&small, 7, 5).is_err());
+    assert!(PointAccumulator::<f64>::new(&small, 7, 5).is_err());
     assert_eq!(small.memory_used(), 0);
 }
 
@@ -221,7 +226,7 @@ fn the_real_projection_is_bitwise_the_same_on_every_thread_count_and_budget() {
         };
         if threads == 4 && budget == 64 << 20 {
             assert!(
-                ctx.workers_peak() > 1,
+                ctx.workers_total() > 1,
                 "the test must start several workers"
             );
         }

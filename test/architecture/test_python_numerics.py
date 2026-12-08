@@ -298,7 +298,7 @@ def test_a_function_keeps_its_own_counters():
 # ---------------------------------------------------------------------------
 # The numeric tests (gate version 2): what counts and what never does
 # ---------------------------------------------------------------------------
-#: Each is a site named by the MG-PY audit (or its shape); the gate must flag it before the port.
+#: Each is a site found by the numerics audit (or its shape); the gate must flag it before the port.
 NUMERIC_TEST_CASES = {
     "a difference": ("response = a - b", {"addsub": 1}),
     "a sum, augmented": ("total += x", {"addsub": 1}),

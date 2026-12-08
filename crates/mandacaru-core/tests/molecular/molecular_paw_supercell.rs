@@ -1,11 +1,11 @@
-//! Stages 4a and 4b of the Bloch methods, the PAW-LCAO supercell from the crystal setup
-//! (`molecular::periodic::paw`, `BLOCH_VQE_PLAN.md` Stage 4).
+//! The PAW-LCAO supercell of the Bloch methods, from the crystal setup
+//! (`molecular::periodic::paw`).
 //!
-//! 4b: the pair-density engine on the supercell's Lowdin functions (orthonormal on the grid and
-//! the projectors), gate S4-1 (the supercell Hartree-Fock energy of a 2 x 1 x 1 mesh equals the
-//! doubled cell's at Gamma) and S4-5 (a rigid shift of the crystal on the grid).
+//! The pair-density engine on the supercell's Lowdin functions (orthonormal on the grid and
+//! the projectors): the supercell Hartree-Fock energy of a 2 x 1 x 1 mesh equals the
+//! doubled cell's at Gamma, and a rigid shift of the crystal on the grid.
 //!
-//! 4a: gate S4-2, the crystal setup's
+//! The unfolding: the crystal setup's
 //! `S(k)`, `fixed(k)` and projections `C(k)` recovered from the folded supercell blocks to 1e-12
 //! at every point of the Gamma-centered mesh; the folded `S` and `fixed` real (time reversal; the
 //! projections keep the complex harmonics of the projectors), the overlap symmetric positive
@@ -101,7 +101,7 @@ fn the_pair_engine_sees_the_lowdin_functions_orthonormal() {
     }
 }
 
-/// S4-1: the Born-von Karman identity. The supercell Hartree-Fock energy per cell at mesh
+/// The Born-von Karman identity. The supercell Hartree-Fock energy per cell at mesh
 /// (2, 1, 1) equals the doubled cell's at (1, 1, 1), to 1e-9 Ha.
 #[test]
 fn a_two_cell_mesh_is_the_doubled_cell_at_gamma() {
@@ -149,9 +149,9 @@ fn a_two_cell_mesh_is_the_doubled_cell_at_gamma() {
     }
 }
 
-/// S4-5: a rigid shift of the crystal on the grid changes the RHF energy per cell by the
-/// placement residual of the point-sampled filtered basis (measured; the plan's 1e-6 Ha at a
-/// grid spacing of 0.2 A, owner Q12: reported, as the crystal DFT does).
+/// A rigid shift of the crystal on the grid changes the RHF energy per cell by the
+/// placement residual of the point-sampled filtered basis (measured, and reported as the
+/// crystal DFT does; 1e-6 Ha is not reached at a grid spacing of 0.2 A).
 #[test]
 fn a_rigid_shift_of_the_crystal_moves_the_energy_by_the_placement_residual() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -297,7 +297,7 @@ fn molecular_rhf(ctx: &Context, setup: &PeriodicSetup) -> f64 {
     rhf.electronic_energy + integrals.nuclear
 }
 
-/// The audit of the one-center Hartree-Fock operator (S4-3's N2 gap): the molecule's
+/// The audit of the one-center Hartree-Fock operator (the N2 gap): the molecule's
 /// `Delta W . reference` (from its operator, `-onsite - xc + core_exchange`) against the crystal's
 /// remainder contracted with the same reference, per channel at `m = 0`.
 #[test]
@@ -478,12 +478,12 @@ fn the_pair_integrals_carry_the_crystals_hartree_energy() {
     }
 }
 
-/// S4-3's audit at one density: N2 and H2 in an 8 A box, the supercell and the molecular PAW-LCAO
+/// The audit at one density: N2 and H2 in an 8 A box, the supercell and the molecular PAW-LCAO
 /// Hamiltonians in the raw atomic orbitals both share. The overlaps agree; the one-body operators
 /// and the pair integrals agree once the shifts of the periodic kernel's dropped `G = 0` are taken
 /// out (about `a S_ab` and `v S_ab S_cd`); each route's energy at the other's RHF density lies
 /// above its own RHF energy (each SCF reached the minimum), and the two energies of one density
-/// differ by the box's finite-size term only. The N2 gap of S4-3 (-0.667 Ha) was the molecule's
+/// differ by the box's finite-size term only. The N2 gap (-0.667 Ha) was the molecule's
 /// cold-start RHF on a saddle (Hessian root -0.325 Ha, the pi levels split), fixed by the SCF's
 /// stability following: the cold start now equals the molecule's SCF seeded with the
 /// supercell's orbitals.
@@ -603,12 +603,12 @@ fn the_supercell_and_the_molecule_agree_at_one_density_and_each_reaches_its_mini
             molecular[1] > molecular[0] - 1e-6 && periodic[0] > periodic[1] - 1e-6,
             "{name}: a route's own SCF is not its minimum"
         );
-        // The 8 A box's finite-size term (S4-3 extrapolates it away).
+        // The 8 A box's finite-size term (an extrapolation removes it).
         assert!((periodic[0] - molecular[0]).abs() < 2e-2, "{name}");
     }
 }
 
-/// The analytic variational force dispatches on the Hamiltonian's kind (Bloch-VQE stage 6a): a
+/// The analytic variational force dispatches on the Hamiltonian's kind: a
 /// PAW-LCAO supercell's force is the derivative of the energy per cell, one row of three per
 /// primitive atom (the image average folded in Rust), and rigid internal directions are refused by
 /// name (rotations are not a symmetry of a crystal).
@@ -636,7 +636,7 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
             None,
         )
         .unwrap();
-    let state = solved.state.complex128().unwrap();
+    let state = solved.state.as_slice();
     let gradient = response::gradient(
         &integrals,
         &reference,
@@ -729,7 +729,7 @@ fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
             None,
         )
         .unwrap();
-    let state = solved.state.complex128().unwrap();
+    let state = solved.state.as_slice();
 
     let rhf_stress = integrals.stress(&rhf).unwrap();
     let uhf_stress = integrals.stress(&uhf).unwrap();

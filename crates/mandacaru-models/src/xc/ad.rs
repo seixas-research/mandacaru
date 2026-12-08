@@ -12,6 +12,17 @@ pub(crate) trait Scalar:
     + Div<Output = Self>
     + Neg<Output = Self>
 {
+    /// How far inside `|z| = 1` the spin polarization of a functional is held, so that the
+    /// powers `(1 -+ z)^p` of a fully polarized point keep a finite slope: the smallest gap the
+    /// arithmetic resolves (`1e-12` in float64, 2^-23 in float32).
+    const POLARIZATION_GAP: f64;
+    /// The floor of a reduced density gradient below which the exchange enhancement's
+    /// `exp(-c / p^(1/4))` is replaced by its exact limit zero (`1e-30` in float64, `1e-12` in
+    /// float32, where `p^(-5/4)` of the floor stays under the largest finite number).
+    const GRADIENT_FLOOR: f64;
+    /// The relative rounding of one operation, which bounds how negative a contraction assembled
+    /// from three rounded products may come out.
+    const ROUNDING: f64;
     fn constant(v: f64) -> Self;
     /// The plain value, for branches and floors.
     fn re(self) -> f64;
@@ -28,7 +39,54 @@ pub(crate) trait Scalar:
     /// `exp(x^2) erfc(x)`.
     fn erfcx(self) -> Self;
 }
+impl Scalar for f32 {
+    const POLARIZATION_GAP: f64 = 1.1920929e-7;
+    const GRADIENT_FLOOR: f64 = 1e-12;
+    const ROUNDING: f64 = f32::EPSILON as f64;
+    fn constant(v: f64) -> Self {
+        v as f32
+    }
+    fn re(self) -> f64 {
+        f64::from(self)
+    }
+    fn powf(self, p: f64) -> Self {
+        f32::powf(self, p as f32)
+    }
+    fn ln(self) -> Self {
+        f32::ln(self)
+    }
+    fn ln_1p(self) -> Self {
+        f32::ln_1p(self)
+    }
+    fn exp_m1(self) -> Self {
+        f32::exp_m1(self)
+    }
+    fn exp(self) -> Self {
+        f32::exp(self)
+    }
+    fn recip(self) -> Self {
+        f32::recip(self)
+    }
+    fn sqrt(self) -> Self {
+        f32::sqrt(self)
+    }
+    fn asinh(self) -> Self {
+        f32::asinh(self)
+    }
+    fn erfc(self) -> Self {
+        libm::erfcf(self)
+    }
+    fn tanh(self) -> Self {
+        f32::tanh(self)
+    }
+    fn erfcx(self) -> Self {
+        (self * self).exp() * libm::erfcf(self)
+    }
+}
 impl Scalar for f64 {
+    const POLARIZATION_GAP: f64 = 1e-12;
+    const GRADIENT_FLOOR: f64 = 1e-30;
+    const ROUNDING: f64 = f64::EPSILON;
     fn constant(v: f64) -> Self {
         v
     }
@@ -70,6 +128,9 @@ impl Scalar for f64 {
     }
 }
 impl<S: Scalar> Scalar for Jet<S> {
+    const POLARIZATION_GAP: f64 = S::POLARIZATION_GAP;
+    const GRADIENT_FLOOR: f64 = S::GRADIENT_FLOOR;
+    const ROUNDING: f64 = S::ROUNDING;
     fn constant(v: f64) -> Self {
         Self::c(v)
     }
@@ -123,25 +184,30 @@ impl<S: Scalar> Scalar for Jet<S> {
 /// potential at `n + t dn` is half the third derivative of the energy contracted twice with `dn`
 /// (the excited-state gradient's third-order term), from the same expression as the potential.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Taylor2 {
-    pub(crate) c: [f64; 3],
+pub(crate) struct Taylor2<T = f64> {
+    pub(crate) c: [T; 3],
 }
-impl Taylor2 {
-    pub(crate) fn new(c: [f64; 3]) -> Self {
+impl<T: Scalar> Taylor2<T> {
+    pub(crate) fn new(c: [T; 3]) -> Self {
         Self { c }
     }
     /// `g(a(t))` from `g`, `g'` and `g''` at `a(0)`. A coefficient of `a` that is zero takes
     /// no part, whatever the derivative it multiplies, as in a nested forward derivative: `t^p`
     /// at `t = 0` along a curve that does not move has no change, not `0 * inf`.
-    pub(super) fn unary(self, g0: f64, g1: f64, g2: f64) -> Self {
+    pub(super) fn unary(self, g0: T, g1: T, g2: T) -> Self {
         let [_, a1, a2] = self.c;
-        let times = |g: f64, a: f64| if a == 0. { 0. } else { g * a };
+        let zero = T::constant(0.);
+        let times = |g: T, a: T| if a.re() == 0. { zero } else { g * a };
         Self {
-            c: [g0, times(g1, a1), times(g1, a2) + times(0.5 * g2 * a1, a1)],
+            c: [
+                g0,
+                times(g1, a1),
+                times(g1, a2) + times(T::constant(0.5) * g2 * a1, a1),
+            ],
         }
     }
 }
-impl Add for Taylor2 {
+impl<T: Scalar> Add for Taylor2<T> {
     type Output = Self;
     fn add(self, b: Self) -> Self {
         Self {
@@ -149,7 +215,7 @@ impl Add for Taylor2 {
         }
     }
 }
-impl Sub for Taylor2 {
+impl<T: Scalar> Sub for Taylor2<T> {
     type Output = Self;
     fn sub(self, b: Self) -> Self {
         Self {
@@ -157,7 +223,7 @@ impl Sub for Taylor2 {
         }
     }
 }
-impl Neg for Taylor2 {
+impl<T: Scalar> Neg for Taylor2<T> {
     type Output = Self;
     fn neg(self) -> Self {
         Self {
@@ -165,7 +231,7 @@ impl Neg for Taylor2 {
         }
     }
 }
-impl Mul for Taylor2 {
+impl<T: Scalar> Mul for Taylor2<T> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         let (a, b) = (self.c, b.c);
@@ -178,7 +244,7 @@ impl Mul for Taylor2 {
         }
     }
 }
-impl Div for Taylor2 {
+impl<T: Scalar> Div for Taylor2<T> {
     type Output = Self;
     fn div(self, b: Self) -> Self {
         let (a, b) = (self.c, b.c);
@@ -188,25 +254,34 @@ impl Div for Taylor2 {
         Self { c: [q0, q1, q2] }
     }
 }
-impl Scalar for Taylor2 {
+impl<T: Scalar> Scalar for Taylor2<T> {
+    const POLARIZATION_GAP: f64 = T::POLARIZATION_GAP;
+    const GRADIENT_FLOOR: f64 = T::GRADIENT_FLOOR;
+    const ROUNDING: f64 = T::ROUNDING;
     fn constant(v: f64) -> Self {
-        Self { c: [v, 0., 0.] }
+        Self {
+            c: [T::constant(v), T::constant(0.), T::constant(0.)],
+        }
     }
     fn re(self) -> f64 {
-        self.c[0]
+        self.c[0].re()
     }
     fn powf(self, p: f64) -> Self {
         let a = self.c[0];
-        self.unary(a.powf(p), p * a.powf(p - 1.), p * (p - 1.) * a.powf(p - 2.))
+        self.unary(
+            a.powf(p),
+            T::constant(p) * a.powf(p - 1.),
+            T::constant(p * (p - 1.)) * a.powf(p - 2.),
+        )
     }
     fn ln(self) -> Self {
         let a = self.c[0];
-        self.unary(a.ln(), 1. / a, -1. / (a * a))
+        self.unary(a.ln(), T::constant(1.) / a, T::constant(-1.) / (a * a))
     }
     fn ln_1p(self) -> Self {
         let a = self.c[0];
-        let b = 1. + a;
-        self.unary(a.ln_1p(), 1. / b, -1. / (b * b))
+        let b = T::constant(1.) + a;
+        self.unary(a.ln_1p(), T::constant(1.) / b, T::constant(-1.) / (b * b))
     }
     fn exp_m1(self) -> Self {
         let a = self.c[0];
@@ -219,33 +294,41 @@ impl Scalar for Taylor2 {
     }
     fn recip(self) -> Self {
         let a = self.c[0];
-        self.unary(1. / a, -1. / (a * a), 2. / (a * a * a))
+        self.unary(
+            T::constant(1.) / a,
+            T::constant(-1.) / (a * a),
+            T::constant(2.) / (a * a * a),
+        )
     }
     fn sqrt(self) -> Self {
         let a = self.c[0];
         let r = a.sqrt();
-        self.unary(r, 0.5 / r, -0.25 / (r * a))
+        self.unary(r, T::constant(0.5) / r, T::constant(-0.25) / (r * a))
     }
     fn asinh(self) -> Self {
         let a = self.c[0];
-        let q = 1. + a * a;
-        self.unary(a.asinh(), 1. / q.sqrt(), -a / (q * q.sqrt()))
+        let q = T::constant(1.) + a * a;
+        self.unary(
+            a.asinh(),
+            T::constant(1.) / q.sqrt(),
+            -a / (q * q.sqrt()),
+        )
     }
     fn erfc(self) -> Self {
         let a = self.c[0];
-        let g = (-a * a).exp() * 2. / PI.sqrt();
-        self.unary(libm::erfc(a), -g, 2. * a * g)
+        let g = (-a * a).exp() * T::constant(2.) / T::constant(PI.sqrt());
+        self.unary(a.erfc(), -g, T::constant(2.) * a * g)
     }
     fn tanh(self) -> Self {
         let t = self.c[0].tanh();
-        let d = 1. - t * t;
-        self.unary(t, d, -2. * t * d)
+        let d = T::constant(1.) - t * t;
+        self.unary(t, d, T::constant(-2.) * t * d)
     }
     fn erfcx(self) -> Self {
         let a = self.c[0];
         let e = Scalar::erfcx(a);
-        let first = 2. * a * e - 2. / PI.sqrt();
-        self.unary(e, first, 2. * e + 2. * a * first)
+        let first = T::constant(2.) * a * e - T::constant(2. / PI.sqrt());
+        self.unary(e, first, T::constant(2.) * e + T::constant(2.) * a * first)
     }
 }
 

@@ -24,8 +24,10 @@ pub mod paw;
 pub mod paw_forces;
 pub mod periodic;
 pub mod point_group;
+pub mod real;
 pub mod realtime;
 pub mod scf;
+mod shared_cholesky;
 pub mod spectral;
 pub mod spinor_dft;
 pub mod spinor_factorized;
@@ -41,6 +43,7 @@ pub use integrals::MolecularIntegrals;
 use mandacaru_math::Error;
 use mandacaru_math::SpatialGrid;
 pub use scf::{FockBlocking, MeanField, ProjectionGroup, ScfOptions};
+pub use shared_cholesky::SharedCholesky;
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }

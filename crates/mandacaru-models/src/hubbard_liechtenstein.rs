@@ -51,8 +51,8 @@ pub struct Liechtenstein {
 }
 
 impl Liechtenstein {
-    /// Builds interaction parameters for shell `l` with `U >= 0`, `J >= 0` (`J > U` is allowed,
-    /// `HL-D3`) and valid ratios (or defaults for `l`).
+    /// Builds interaction parameters for shell `l` with `U >= 0`, `J >= 0` (`J > U` is allowed)
+    /// and valid ratios (or defaults for `l`).
     pub fn new(l: usize, u: f64, j: f64, ratios: Option<Ratios>) -> Result<Self> {
         check_shell(l)?;
         if !u.is_finite() || !j.is_finite() {

@@ -1,4 +1,4 @@
-//! The spinor mean-field energy as two-stage terms (REFACTOR P4, `models::term`): one `2m x 2m`
+//! The spinor mean-field energy as two-stage terms (`models::term`): one `2m x 2m`
 //! channel. The charge enters through the one-body Hamiltonian, the Hartree energy and the PAW
 //! pairs. The exchange-correlation is the noncollinear functional of the four Pauli channels.
 //! The screened exchange takes the four spin blocks, with the frozen sphere terms linear in the
@@ -10,7 +10,6 @@ use crate::spinor_dft::{
     channel_densities, current_matrix, local_matrix, meta_channels, meta_matrix, Shared,
 };
 use crate::{invalid, scf, MolecularIntegrals};
-use mandacaru_math::fft::Poisson;
 use mandacaru_math::{product, Buffer, Result, C64};
 use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices, MatrixSlot, System};
 use mandacaru_models::{noncollinear, noncollinear_xc, xc};
@@ -27,7 +26,6 @@ pub(crate) struct Spinor<'a> {
     pub(crate) name: &'a str,
     pub(crate) shared: &'a Shared,
     pub(crate) spin_orbit: Option<&'a Matrix>,
-    pub(crate) poisson: RefCell<Poisson>,
     /// The real-time path reads `Im D` for a meta-GGA's gauge-invariant kinetic density and
     /// antisymmetric current Fock operator.
     pub(crate) complex_density: bool,
@@ -37,6 +35,7 @@ pub(crate) struct Spinor<'a> {
 }
 
 impl System for Spinor<'_> {
+    type Real = f64;
     type State = Matrix;
     type Fields = SpinorFields;
     type Matrix = Matrix;
@@ -196,8 +195,10 @@ impl EnergyTerm<Spinor<'_>> for HartreeTerm {
             fields.total.as_mut_slice()[k] = C64::new(rho[k] + rho[n + k], 0.);
         }
         system
+            .shared
             .poisson
-            .borrow_mut()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .solve_into(fields.total.as_slice(), fields.hartree.as_mut_slice())
     }
     fn matrices(

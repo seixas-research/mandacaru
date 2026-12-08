@@ -110,24 +110,46 @@ impl Drop for Restore {
     }
 }
 
-pub fn thread_count() -> usize {
-    if let Some(n) = POLICY.with(|p| p.borrow().as_ref().map(|p| p.threads)) {
-        return n;
-    }
+/// The ranks of this process's launch that run on this node and so share its hardware threads
+/// (one for a process nothing launched).
+static RANKS_ON_NODE: AtomicUsize = AtomicUsize::new(1);
+
+/// Records that `ranks` ranks of a launch share the hardware threads of this node, so the
+/// automatic worker count of each is its share of them. Set once, by the group that starts the
+/// ranks, before any context takes the automatic count.
+pub fn share_node(ranks: usize) {
+    RANKS_ON_NODE.store(ranks.max(1), Ordering::Relaxed);
+}
+
+/// The worker count a calculation takes when none is requested: `MANDACARU_NUM_THREADS`, then
+/// `OMP_NUM_THREADS`, each as given (a count somebody chose is never divided), then the
+/// `hardware` threads divided by the `ranks_on_node` that share them, at least one.
+pub fn automatic_threads(
+    lookup: impl Fn(&str) -> Option<String>,
+    hardware: usize,
+    ranks_on_node: usize,
+) -> usize {
     for key in ["MANDACARU_NUM_THREADS", "OMP_NUM_THREADS"] {
-        if let Some(n) = std::env::var(key)
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        {
+        if let Some(n) = lookup(key).and_then(|s| s.parse::<usize>().ok()) {
             if n > 0 {
                 return n.min(MAX_THREADS);
             }
         }
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(MAX_THREADS)
+    (hardware / ranks_on_node.max(1)).clamp(1, MAX_THREADS)
+}
+
+pub fn thread_count() -> usize {
+    if let Some(n) = POLICY.with(|p| p.borrow().as_ref().map(|p| p.threads)) {
+        return n;
+    }
+    automatic_threads(
+        |key| std::env::var(key).ok(),
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        RANKS_ON_NODE.load(Ordering::Relaxed),
+    )
 }
 
 /// Runs `f` under a policy of `threads` with the given executor (`None`: the regions `f` opens

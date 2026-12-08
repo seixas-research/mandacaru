@@ -1,12 +1,14 @@
-//! Spin-orbital RDMs in physicists' notation, evaluated in occupation space.
+//! Spin-orbital RDMs in physicists' notation, evaluated in occupation space. Every quantity is of
+//! the real type `T` of the state (`Complex<T>` amplitudes).
 use super::{
-    amplitude::{finite, Amplitude},
-    Basis, Encoding, C64,
+    amplitude::{finite, Scalar},
+    Basis, Encoding,
 };
 use mandacaru_math::{product, Buffer, Context, Error, Result};
+use num_complex::Complex;
 
-fn ladder(n: usize, mut ket: u64, factors: &[(usize, bool)]) -> Option<(u64, f64)> {
-    let mut sign = 1.;
+fn ladder<T: Scalar>(n: usize, mut ket: u64, factors: &[(usize, bool)]) -> Option<(u64, T)> {
+    let mut sign = T::ONE;
     for &(j, creation) in factors.iter().rev() {
         let mask = 1u64 << (n - 1 - j);
         if (ket & mask != 0) == creation {
@@ -19,45 +21,45 @@ fn ladder(n: usize, mut ket: u64, factors: &[(usize, bool)]) -> Option<(u64, f64
     }
     Some((ket, sign))
 }
-fn expectation<A: Amplitude>(
+fn expectation<T: Scalar>(
     encoding: &Encoding,
     basis: &Basis,
-    state: &[A],
+    state: &[Complex<T>],
     factors: &[(usize, bool)],
-) -> C64 {
-    let mut value = C64::default();
+) -> Complex<T> {
+    let mut value = Complex::<T>::default();
     for (&index, amplitude) in basis.indices.as_slice().iter().zip(state) {
-        if let Some((target, sign)) = ladder(encoding.modes, encoding.decode(index), factors) {
+        if let Some((target, sign)) = ladder::<T>(encoding.modes, encoding.decode(index), factors) {
             let encoded = encoding.encode(target);
             // Reduced registers represent only the fixed parity subspace.
             if encoding.decode(encoded) != target {
                 continue;
             }
             if let Some(row) = basis.index(encoded) {
-                value += state[row].widen().conj() * amplitude.widen() * sign;
+                value += state[row].conj() * *amplitude * sign;
             }
         }
     }
     value
 }
-pub struct Rdms {
-    pub one: Buffer<C64>,
-    pub two: Option<Buffer<C64>>,
+pub struct Rdms<T: Scalar = f64> {
+    pub one: Buffer<Complex<T>>,
+    pub two: Option<Buffer<Complex<T>>>,
 }
 /// Spin-summed spatial density matrices without allocating a spin-orbital
 /// four-index tensor. Occupied annihilators and allowed empty creators are
 /// enumerated once per determinant, rather than scanning every zero RDM term.
-pub struct SpatialRdms {
+pub struct SpatialRdms<T: Scalar = f64> {
     pub m: usize,
-    pub one: Buffer<C64>,
-    pub two: Buffer<C64>,
+    pub one: Buffer<Complex<T>>,
+    pub two: Buffer<Complex<T>>,
 }
-pub fn spatial_rdms<A: Amplitude>(
+pub fn spatial_rdms<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     basis: &Basis,
-    state: &[A],
-) -> Result<SpatialRdms> {
+    state: &[Complex<T>],
+) -> Result<SpatialRdms<T>> {
     if basis.n != encoding.n_qubits() {
         return Err(Error::Invalid(
             "the basis is a tapered register: lift the state to the fermionic register first"
@@ -71,8 +73,8 @@ pub fn spatial_rdms<A: Amplitude>(
     }
     let n = encoding.modes;
     let m = n / 2;
-    let mut one = ctx.allocate::<C64>(product(&[m, m])?)?;
-    let mut two = ctx.allocate::<C64>(product(&[m, m, m, m])?)?;
+    let mut one = ctx.allocate::<Complex<T>>(product(&[m, m])?)?;
+    let mut two = ctx.allocate::<Complex<T>>(product(&[m, m, m, m])?)?;
     let locate = |occupation| {
         let encoded = encoding.encode(occupation);
         if encoding.decode(encoded) != occupation {
@@ -82,38 +84,37 @@ pub fn spatial_rdms<A: Amplitude>(
         }
     };
     for (&index, &amplitude) in basis.indices.as_slice().iter().zip(state) {
-        if amplitude == A::default() {
+        if amplitude == Complex::default() {
             continue;
         }
-        let amplitude = amplitude.widen();
         let ket = encoding.decode(index);
         for r in 0..n {
-            let Some((first, sign_r)) = ladder(n, ket, &[(r, false)]) else {
+            let Some((first, sign_r)) = ladder::<T>(n, ket, &[(r, false)]) else {
                 continue;
             };
             let spin_r = r / m * m;
             for p in spin_r..spin_r + m {
-                if let Some((target, sign_p)) = ladder(n, first, &[(p, true)]) {
+                if let Some((target, sign_p)) = ladder::<T>(n, first, &[(p, true)]) {
                     if let Some(row) = locate(target) {
                         one.as_mut_slice()[(p % m) * m + r % m] +=
-                            state[row].widen().conj() * amplitude * (sign_r * sign_p);
+                            state[row].conj() * amplitude * (sign_r * sign_p);
                     }
                 }
             }
             for s in 0..n {
-                let Some((second, sign_s)) = ladder(n, first, &[(s, false)]) else {
+                let Some((second, sign_s)) = ladder::<T>(n, first, &[(s, false)]) else {
                     continue;
                 };
                 let spin_s = s / m * m;
                 for q in spin_s..spin_s + m {
-                    let Some((third, sign_q)) = ladder(n, second, &[(q, true)]) else {
+                    let Some((third, sign_q)) = ladder::<T>(n, second, &[(q, true)]) else {
                         continue;
                     };
                     for p in spin_r..spin_r + m {
-                        if let Some((target, sign_p)) = ladder(n, third, &[(p, true)]) {
+                        if let Some((target, sign_p)) = ladder::<T>(n, third, &[(p, true)]) {
                             if let Some(row) = locate(target) {
                                 let at = (((p % m) * m + q % m) * m + r % m) * m + s % m;
-                                two.as_mut_slice()[at] += state[row].widen().conj()
+                                two.as_mut_slice()[at] += state[row].conj()
                                     * amplitude
                                     * (sign_r * sign_s * sign_q * sign_p);
                             }
@@ -125,13 +126,13 @@ pub fn spatial_rdms<A: Amplitude>(
     }
     Ok(SpatialRdms { m, one, two })
 }
-pub fn rdms<A: Amplitude>(
+pub fn rdms<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     basis: &Basis,
-    state: &[A],
+    state: &[Complex<T>],
     two_body: bool,
-) -> Result<Rdms> {
+) -> Result<Rdms<T>> {
     if basis.n != encoding.n_qubits() {
         return Err(Error::Invalid(
             "the basis is a tapered register: lift the state to the fermionic register first"
@@ -144,9 +145,9 @@ pub fn rdms<A: Amplitude>(
         ));
     }
     let n = encoding.modes;
-    let mut one = ctx.allocate(product(&[n, n])?)?;
+    let mut one = ctx.allocate::<Complex<T>>(product(&[n, n])?)?;
     let mut two = if two_body {
-        Some(ctx.allocate(product(&[n, n, n, n])?)?)
+        Some(ctx.allocate::<Complex<T>>(product(&[n, n, n, n])?)?)
     } else {
         None
     };
@@ -181,13 +182,13 @@ pub fn rdms<A: Amplitude>(
 /// With `bra == ket` they are [`rdms`]. One pass over the determinants of `ket`, one partial: the
 /// memory is `n^2 + n^4` amplitudes whatever the thread count (the spin-summed
 /// [`spatial_transition_rdms`] holds one partial per worker).
-pub fn spin_orbital_transition_rdms(
+pub fn spin_orbital_transition_rdms<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     basis: &Basis,
-    bra: &[C64],
-    ket: &[C64],
-) -> Result<Rdms> {
+    bra: &[Complex<T>],
+    ket: &[Complex<T>],
+) -> Result<Rdms<T>> {
     if basis.n != encoding.n_qubits() {
         return Err(Error::Invalid(
             "the basis is a tapered register: lift the state to the fermionic register first"
@@ -200,8 +201,8 @@ pub fn spin_orbital_transition_rdms(
         ));
     }
     let n = encoding.modes;
-    let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
-    let mut two = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
+    let mut one = ctx.allocate::<Complex<T>>(product(&[n, n])?)?;
+    let mut two = ctx.allocate::<Complex<T>>(product(&[n, n, n, n])?)?;
     let locate = |occupation| {
         let encoded = encoding.encode(occupation);
         if encoding.decode(encoded) != occupation {
@@ -212,16 +213,16 @@ pub fn spin_orbital_transition_rdms(
     };
     for (column, &index) in basis.indices.as_slice().iter().enumerate() {
         let amplitude = ket[column];
-        if amplitude == C64::default() {
+        if amplitude == Complex::default() {
             continue;
         }
         let determinant = encoding.decode(index);
         for r in 0..n {
-            let Some((first, sign_r)) = ladder(n, determinant, &[(r, false)]) else {
+            let Some((first, sign_r)) = ladder::<T>(n, determinant, &[(r, false)]) else {
                 continue;
             };
             for p in 0..n {
-                if let Some((target, sign_p)) = ladder(n, first, &[(p, true)]) {
+                if let Some((target, sign_p)) = ladder::<T>(n, first, &[(p, true)]) {
                     if let Some(row) = locate(target) {
                         one.as_mut_slice()[p * n + r] +=
                             bra[row].conj() * amplitude * (sign_r * sign_p);
@@ -229,15 +230,15 @@ pub fn spin_orbital_transition_rdms(
                 }
             }
             for s in 0..n {
-                let Some((second, sign_s)) = ladder(n, first, &[(s, false)]) else {
+                let Some((second, sign_s)) = ladder::<T>(n, first, &[(s, false)]) else {
                     continue;
                 };
                 for q in 0..n {
-                    let Some((third, sign_q)) = ladder(n, second, &[(q, true)]) else {
+                    let Some((third, sign_q)) = ladder::<T>(n, second, &[(q, true)]) else {
                         continue;
                     };
                     for p in 0..n {
-                        if let Some((target, sign_p)) = ladder(n, third, &[(p, true)]) {
+                        if let Some((target, sign_p)) = ladder::<T>(n, third, &[(p, true)]) {
                             if let Some(row) = locate(target) {
                                 two.as_mut_slice()[((p * n + q) * n + r) * n + s] += bra[row]
                                     .conj()
@@ -263,14 +264,14 @@ pub const RDM_CHUNK: usize = 4096;
 /// The spin-summed spatial transition density matrices `one[p*m+q] = <bra| E_pq |ket>` and
 /// `two[((p*m+q)*m+r)*m+s] = sum_st <bra| a+_ps a+_qt a_st a_rs |ket>` in one pass over `ket`'s
 /// determinants, split over the context's threads. With `bra == ket` they are
-/// [`spatial_rdms`] (up to the order of the float64 sums).
-pub fn spatial_transition_rdms(
+/// [`spatial_rdms`] (up to the order of the sums).
+pub fn spatial_transition_rdms<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     basis: &Basis,
-    bra: &[C64],
-    ket: &[C64],
-) -> Result<SpatialRdms> {
+    bra: &[Complex<T>],
+    ket: &[Complex<T>],
+) -> Result<SpatialRdms<T>> {
     if basis.n != encoding.n_qubits() {
         return Err(Error::Invalid(
             "the basis is a tapered register: lift the state to the fermionic register first"
@@ -294,7 +295,11 @@ pub fn spatial_transition_rdms(
         .width()
         .max(1)
         .min(basis.len().div_ceil(RDM_CHUNK).max(1));
-    let _memory = ctx.reserve(product(&[workers, m2 + m4, 16])?)?;
+    let _memory = ctx.reserve(product(&[
+        workers,
+        m2 + m4,
+        std::mem::size_of::<Complex<T>>(),
+    ])?)?;
     let locate = |occupation| {
         let encoded = encoding.encode(occupation);
         if encoding.decode(encoded) != occupation {
@@ -304,21 +309,24 @@ pub fn spatial_transition_rdms(
         }
     };
     let indices = basis.indices.as_slice();
-    let block = |start: usize, end: usize| -> (Vec<C64>, Vec<C64>) {
-        let (mut one, mut two) = (vec![C64::default(); m2], vec![C64::default(); m4]);
+    let block = |start: usize, end: usize| -> (Vec<Complex<T>>, Vec<Complex<T>>) {
+        let (mut one, mut two) = (
+            vec![Complex::<T>::default(); m2],
+            vec![Complex::<T>::default(); m4],
+        );
         for column in start..end {
             let amplitude = ket[column];
-            if amplitude == C64::default() {
+            if amplitude == Complex::default() {
                 continue;
             }
             let determinant = encoding.decode(indices[column]);
             for r in 0..n {
-                let Some((first, sign_r)) = ladder(n, determinant, &[(r, false)]) else {
+                let Some((first, sign_r)) = ladder::<T>(n, determinant, &[(r, false)]) else {
                     continue;
                 };
                 let spin_r = r / m * m;
                 for p in spin_r..spin_r + m {
-                    if let Some((target, sign_p)) = ladder(n, first, &[(p, true)]) {
+                    if let Some((target, sign_p)) = ladder::<T>(n, first, &[(p, true)]) {
                         if let Some(row) = locate(target) {
                             one[(p % m) * m + r % m] +=
                                 bra[row].conj() * amplitude * (sign_r * sign_p);
@@ -326,16 +334,16 @@ pub fn spatial_transition_rdms(
                     }
                 }
                 for s in 0..n {
-                    let Some((second, sign_s)) = ladder(n, first, &[(s, false)]) else {
+                    let Some((second, sign_s)) = ladder::<T>(n, first, &[(s, false)]) else {
                         continue;
                     };
                     let spin_s = s / m * m;
                     for q in spin_s..spin_s + m {
-                        let Some((third, sign_q)) = ladder(n, second, &[(q, true)]) else {
+                        let Some((third, sign_q)) = ladder::<T>(n, second, &[(q, true)]) else {
                             continue;
                         };
                         for p in spin_r..spin_r + m {
-                            if let Some((target, sign_p)) = ladder(n, third, &[(p, true)]) {
+                            if let Some((target, sign_p)) = ladder::<T>(n, third, &[(p, true)]) {
                                 if let Some(row) = locate(target) {
                                     let at = (((p % m) * m + q % m) * m + r % m) * m + s % m;
                                     two[at] += bra[row].conj()
@@ -356,11 +364,11 @@ pub fn spatial_transition_rdms(
     let block = &block;
     let chunks = basis.len().div_ceil(RDM_CHUNK).max(1);
     let range = |c: usize| (c * RDM_CHUNK, ((c + 1) * RDM_CHUNK).min(basis.len()));
-    let mut one = ctx.allocate::<C64>(m2)?;
-    let mut two = ctx.allocate::<C64>(m4)?;
+    let mut one = ctx.allocate::<Complex<T>>(m2)?;
+    let mut two = ctx.allocate::<Complex<T>>(m4)?;
     for wave in (0..chunks).step_by(workers) {
         let last = (wave + workers).min(chunks);
-        let parts: Vec<(Vec<C64>, Vec<C64>)> = if last - wave == 1 {
+        let parts: Vec<(Vec<Complex<T>>, Vec<Complex<T>>)> = if last - wave == 1 {
             let (start, end) = range(wave);
             vec![block(start, end)]
         } else {
@@ -390,12 +398,12 @@ pub fn spatial_transition_rdms(
 /// $\langle \hat{S}^2 \rangle = (\|\hat{S}_+ |\psi\rangle\|^2 + \langle \psi | \hat{S}_z(\hat{S}_z + 1) | \psi \rangle) / \langle \psi | \psi \rangle$,
 /// remaining exact and nonnegative even when `basis` restricts to a fixed `(N_alpha, N_beta)`
 /// sector.
-pub fn spin_squared<A: Amplitude>(
+pub fn spin_squared<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     basis: &Basis,
-    state: &[A],
-) -> Result<f64> {
+    state: &[Complex<T>],
+) -> Result<T> {
     if basis.n != encoding.n_qubits() {
         return Err(Error::Invalid(
             "the basis is a tapered register: lift the state to the fermionic register first"
@@ -410,36 +418,35 @@ pub fn spin_squared<A: Amplitude>(
     let n = encoding.modes;
     let m = n / 2;
     let beta_mask = (1u64 << m) - 1;
-    let nnz = state.iter().filter(|a| **a != A::default()).count();
+    let nnz = state.iter().filter(|a| **a != Complex::default()).count();
     let _memory = ctx.reserve(product(&[nnz.max(1), m.max(1), 24])?)?;
-    let mut s_plus: Vec<(u64, C64)> = Vec::new();
-    let mut norm_sqr = 0.;
-    let mut diag = 0.;
+    let mut s_plus: Vec<(u64, Complex<T>)> = Vec::new();
+    let mut norm_sqr = T::ZERO;
+    let mut diag = T::ZERO;
     for (&index, &amplitude) in basis.indices.as_slice().iter().zip(state) {
-        if amplitude == A::default() {
+        if amplitude == Complex::default() {
             continue;
         }
-        let amp = amplitude.widen();
-        let weight = amp.norm_sqr();
+        let weight = amplitude.norm_sqr();
         norm_sqr += weight;
         let ket = encoding.decode(index);
-        let n_alpha = (ket >> m).count_ones() as f64;
-        let n_beta = (ket & beta_mask).count_ones() as f64;
-        let sz = 0.5 * (n_alpha - n_beta);
-        diag += weight * sz * (sz + 1.);
+        let n_alpha = T::constant((ket >> m).count_ones() as f64);
+        let n_beta = T::constant((ket & beta_mask).count_ones() as f64);
+        let sz = T::constant(0.5) * (n_alpha - n_beta);
+        diag += weight * sz * (sz + T::ONE);
         for p in 0..m {
-            if let Some((target, sign)) = ladder(n, ket, &[(p, true), (m + p, false)]) {
-                s_plus.push((target, amp * sign));
+            if let Some((target, sign)) = ladder::<T>(n, ket, &[(p, true), (m + p, false)]) {
+                s_plus.push((target, amplitude * sign));
             }
         }
     }
-    if norm_sqr <= 0. {
+    if norm_sqr <= T::ZERO {
         return Err(Error::Invalid(
             "spin expectation needs a nonzero state".into(),
         ));
     }
     s_plus.sort_unstable_by_key(|&(ket, _)| ket);
-    let mut s_plus_norm_sqr = 0.;
+    let mut s_plus_norm_sqr = T::ZERO;
     let mut i = 0usize;
     while i < s_plus.len() {
         let target = s_plus[i].0;
@@ -457,11 +464,11 @@ pub fn spin_squared<A: Amplitude>(
 /// Electronic transition dipole vector `<bra | r_a | ket>` (Bohr) from the spin-summed spatial
 /// one-body transition RDM (`one[p*m + q] = <bra | E_pq | ket>`) and the `(3, m, m)` Cartesian
 /// position integrals `<p | r_a | q>`.
-pub fn transition_dipole(
-    one_trdm: &[C64],
-    position_integrals: &[C64],
+pub fn transition_dipole<T: Scalar>(
+    one_trdm: &[Complex<T>],
+    position_integrals: &[Complex<T>],
     m: usize,
-) -> Result<[C64; 3]> {
+) -> Result<[Complex<T>; 3]> {
     if m == 0
         || one_trdm.len() != product(&[m, m])?
         || position_integrals.len() != product(&[3, m, m])?
@@ -471,10 +478,10 @@ pub fn transition_dipole(
                 .into(),
         ));
     }
-    let mut dipole = [C64::default(); 3];
+    let mut dipole = [Complex::<T>::default(); 3];
     for (axis, slot) in dipole.iter_mut().enumerate() {
         let r_block = &position_integrals[axis * m * m..(axis + 1) * m * m];
-        let mut acc = C64::default();
+        let mut acc = Complex::<T>::default();
         for p in 0..m {
             for q in 0..m {
                 acc += one_trdm[p * m + q] * r_block[p * m + q];
@@ -487,7 +494,10 @@ pub fn transition_dipole(
 
 /// Length-gauge electric-dipole oscillator strength $f = \frac{2}{3} \Delta E |\mu_{0n}|^2$
 /// (dimensionless, $\Delta E$ in Hartree and $\mu_{0n}$ in atomic units / e Bohr).
-pub fn oscillator_strength(delta_energy_ha: f64, dipole_bohr: [C64; 3]) -> f64 {
-    let mu_sqr: f64 = dipole_bohr.iter().map(|c| c.norm_sqr()).sum();
-    (2. / 3.) * delta_energy_ha * mu_sqr
+pub fn oscillator_strength<T: Scalar>(delta_energy_ha: T, dipole_bohr: [Complex<T>; 3]) -> T {
+    let mu_sqr = dipole_bohr
+        .iter()
+        .map(|c| c.norm_sqr())
+        .fold(-T::ZERO, |sum, term| sum + term);
+    T::constant(2. / 3.) * delta_energy_ha * mu_sqr
 }

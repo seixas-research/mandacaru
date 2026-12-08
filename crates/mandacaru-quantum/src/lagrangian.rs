@@ -39,11 +39,16 @@
 //! 5031 (1984); the Lagrangian formulation, Helgaker and Jorgensen, Theor. Chim. Acta 75, 111
 //! (1989); variational quantum states, Mitarai, Nakagawa and Mizukami, Phys. Rev. Research 2,
 //! 013129 (2020).
-use super::amplitude::{inner_wide, stack, Amplitude};
-use super::evolution::{exponential, inner};
-use super::{optimizer, solver::QuantumProblem, Basis, Operator, State, C64};
-use mandacaru_math::{storage::Precision, symmetric_solve, Error, Result};
+use super::amplitude::{inner, stack};
+use super::evolution::exponential;
+use super::{optimizer, solver::QuantumProblem, Basis, Operator, State};
+use mandacaru_math::{symmetric_solve, Error, Result, C64};
 use nalgebra::DMatrix;
+
+// The Lagrangian forces of a variational state are formed in float64: the force-grade gradient
+// they polish to (`Polishing`) lies below the floor of a float32 state, and the objects they hold
+// (`QuantumProblem`, `Operator`, `State`) are the float64 ones. A float32 problem has no
+// Lagrangian: the callers refuse it by name.
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -329,16 +334,13 @@ fn subspace_coefficients(prepared: &[&[C64]], eigenstate: &[C64]) -> Result<Vec<
 }
 
 /// `state` must be the state `prepared` (the ansatz's own), to a global phase.
-fn check_prepared(prepared: &[C64], state: &[C64], precision: Precision) -> Result<()> {
+fn check_prepared(prepared: &[C64], state: &[C64]) -> Result<()> {
     if prepared.len() != state.len() {
         return Err(invalid(
             "the state and the ansatz live in different registers",
         ));
     }
-    let tol = match precision {
-        Precision::Float64 => 1e-8,
-        Precision::Float32 => 1e-5,
-    };
+    let tol = 1e-8;
     let overlap: C64 = prepared.iter().zip(state).map(|(a, b)| a.conj() * b).sum();
     if (1. - overlap.norm()).abs() > tol {
         return Err(invalid(format!(
@@ -419,9 +421,8 @@ impl QuantumProblem {
     ) -> Result<mandacaru_math::Buffer<C64>> {
         let ctx = &self.context;
         let d = basis.len();
-        let mut rows = stack::<C64>(ctx, 2, d)?;
+        let mut rows = stack::<f64>(ctx, 2, d)?;
         rows.as_mut_slice()[..d].copy_from_slice(initial);
-        let mut acc = ctx.allocate::<C64>(C64::accumulator_len(d))?;
         let mut action = ctx.allocate::<C64>(d)?;
         for (j, (g, &angle)) in product.ops.iter().zip(&product.angles).enumerate() {
             exponential(
@@ -431,7 +432,6 @@ impl QuantumProblem {
                 rows.as_mut_slice(),
                 2,
                 &[None],
-                acc.as_mut_slice(),
             )?;
             let (i, w) = product.links[j];
             let direction = w * v[i];
@@ -455,21 +455,12 @@ impl QuantumProblem {
         let ctx = &self.context;
         let d = basis.len();
         let n = product.ops.len();
-        let mut states = stack::<C64>(ctx, n.max(1), d)?;
-        let mut adjoints = stack::<C64>(ctx, n.max(1), d)?;
-        let mut acc = ctx.allocate::<C64>(C64::accumulator_len(d))?;
+        let mut states = stack::<f64>(ctx, n.max(1), d)?;
+        let mut adjoints = stack::<f64>(ctx, n.max(1), d)?;
         let mut row = ctx.allocate::<C64>(d)?;
         row.as_mut_slice().copy_from_slice(initial);
         for (j, (g, &angle)) in product.ops.iter().zip(&product.angles).enumerate() {
-            exponential(
-                ctx,
-                basis,
-                (&[*g], &[angle]),
-                row.as_mut_slice(),
-                1,
-                &[],
-                acc.as_mut_slice(),
-            )?;
+            exponential(ctx, basis, (&[*g], &[angle]), row.as_mut_slice(), 1, &[])?;
             states.as_mut_slice()[j * d..(j + 1) * d].copy_from_slice(row.as_slice());
         }
         let mut lambda = ctx.allocate::<C64>(d)?;
@@ -492,7 +483,6 @@ impl QuantumProblem {
                     lambda.as_mut_slice(),
                     1,
                     &[],
-                    acc.as_mut_slice(),
                 )?;
             }
         }
@@ -514,7 +504,6 @@ impl QuantumProblem {
                     row.as_mut_slice(),
                     1,
                     &[],
-                    acc.as_mut_slice(),
                 )?;
                 second[(j, k)] = inner(&adjoints.as_slice()[k * d..(k + 1) * d], row.as_slice()).re;
                 second[(k, j)] = second[(j, k)];
@@ -643,7 +632,7 @@ impl QuantumProblem {
             return Ok(out);
         }
         let product = self.product(ansatz.indices, ansatz.parameters)?;
-        let rows = super::evolution::state_from::<C64>(
+        let rows = super::evolution::state_from::<f64>(
             ctx,
             basis,
             &product.ops,
@@ -688,9 +677,6 @@ impl QuantumProblem {
         let Some(polishing) = options.polish else {
             return Ok(Run::Skipped(Skip::Off));
         };
-        if self.precision != Precision::Float64 {
-            return Ok(Run::Skipped(Skip::Off));
-        }
         if !(polishing.tolerance > 0.)
             || !(polishing.ceiling >= 0.)
             || polishing.max_iterations == 0
@@ -799,7 +785,7 @@ impl QuantumProblem {
                     kept: at.state,
                 })
             },
-            |held| check_prepared(held.widen(&self.context)?.as_slice(), state, self.precision),
+            |held| check_prepared(held.as_slice(), state),
         )?;
         Ok(match run {
             Run::Skipped(skip) => Verdict::Skipped(skip),
@@ -890,10 +876,7 @@ impl QuantumProblem {
                     })
                 },
                 |held| {
-                    let views = held
-                        .iter()
-                        .map(|s| s.complex128())
-                        .collect::<Result<Vec<_>>>()?;
+                    let views = held.iter().map(|s| s.as_slice()).collect::<Vec<_>>();
                     coefficients = subspace_coefficients(&views, eigenstate)?;
                     Ok(())
                 },
@@ -909,8 +892,8 @@ impl QuantumProblem {
                     .point
                     .kept
                     .iter()
-                    .map(|s| s.complex128())
-                    .collect::<Result<Vec<_>>>()?;
+                    .map(|s| s.as_slice())
+                    .collect::<Vec<_>>();
                 for (i, out) in buffer.as_mut_slice().iter_mut().enumerate() {
                     *out = coefficients
                         .iter()
@@ -932,7 +915,7 @@ impl QuantumProblem {
             let parameters = c.parameters;
             Ok(Verdict::Polished(Polished {
                 parameters,
-                state: C64::wrap(buffer),
+                state: State::new(buffer),
                 energy,
                 report,
             }))
@@ -986,8 +969,7 @@ impl QuantumProblem {
         }
         self.context.run(|| {
             let at = self.evaluate(indices, parameters, product_form)?;
-            let prepared = at.state.widen(&self.context)?;
-            check_prepared(prepared.as_slice(), state, self.precision)?;
+            check_prepared(at.state.as_slice(), state)?;
             let gradient = at.gradient;
             let gradient_norm = norm(&gradient);
             if gradient.len() != parameters.len() || !gradient_norm.is_finite() {
@@ -1040,7 +1022,7 @@ impl QuantumProblem {
                 neglected_scale: solution.neglected_scale(),
             };
             let tangent = self.tangent(ansatz, &solution.x)?;
-            let tangent_norm = inner_wide(tangent.as_slice(), tangent.as_slice()).re.sqrt();
+            let tangent_norm = inner(tangent.as_slice(), tangent.as_slice()).re.sqrt();
             if !(tangent_norm > 0.) || !tangent_norm.is_finite() {
                 return Err(invalid("the tangent of the ansatz along z vanishes: z lies in the redundant parameter directions"));
             }
@@ -1050,12 +1032,12 @@ impl QuantumProblem {
                 for ((o, p), t) in buffer
                     .as_mut_slice()
                     .iter_mut()
-                    .zip(prepared.as_slice())
+                    .zip(at.state.as_slice())
                     .zip(tangent.as_slice())
                 {
                     *o = p + t * (sign * scale);
                 }
-                Ok(C64::wrap(buffer))
+                Ok(State::new(buffer))
             };
             let (plus, minus) = (shifted(1.)?, shifted(-1.)?);
             Ok(Residual::Corrected {
@@ -1113,11 +1095,7 @@ impl QuantumProblem {
                     seed.as_slice(),
                 )?);
             }
-            let prepared = evals
-                .iter()
-                .map(|e| e.state.widen(&self.context))
-                .collect::<Result<Vec<_>>>()?;
-            let views: Vec<&[C64]> = prepared.iter().map(|b| b.as_slice()).collect();
+            let views: Vec<&[C64]> = evals.iter().map(|e| e.state.as_slice()).collect();
             let coeffs = subspace_coefficients(&views, eigenstate)?;
             let mut chi0 = self.context.allocate::<C64>(d)?;
             for (&row, &c) in ref_rows.iter().zip(&coeffs) {
@@ -1197,11 +1175,11 @@ impl QuantumProblem {
             for (j, &w) in weights.iter().enumerate() {
                 let tangent =
                     self.tangent_from(ansatz, Some(ref_states[j].as_slice()), &solution.x)?;
-                let t_norm = inner_wide(tangent.as_slice(), tangent.as_slice())
+                let t_norm = inner(tangent.as_slice(), tangent.as_slice())
                     .re
                     .sqrt();
                 weighted_tangent_sq += w * t_norm * t_norm;
-                let prepared = evals[j].state.widen(&self.context)?;
+                let prepared = &evals[j].state;
                 let (scale, plus, minus) = if t_norm > 0. {
                     let s = 1. / t_norm;
                     let mut p = self.context.allocate::<C64>(d)?;
@@ -1215,17 +1193,17 @@ impl QuantumProblem {
                         *po = pr + tg * s;
                         *mo = pr - tg * s;
                     }
-                    (s, C64::wrap(p), C64::wrap(m))
+                    (s, State::new(p), State::new(m))
                 } else {
                     (
                         0.,
-                        C64::wrap(self.context.allocate::<C64>(d)?),
-                        C64::wrap(self.context.allocate::<C64>(d)?),
+                        State::new(self.context.allocate::<C64>(d)?),
+                        State::new(self.context.allocate::<C64>(d)?),
                     )
                 };
                 terms.push(SubspaceTerm {
                     weight: w,
-                    state: C64::wrap({
+                    state: State::new({
                         let mut buf = self.context.allocate::<C64>(d)?;
                         buf.as_mut_slice().copy_from_slice(prepared.as_slice());
                         buf

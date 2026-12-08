@@ -181,7 +181,7 @@ impl Kernel {
 /// the energy contracted twice with `delta` over two (`d^2 v / dt^2 = 2 out`). It is the
 /// derivative of [`Kernel::apply`] along `delta` (`densities` as in [`Kernel::new`], the smooth
 /// core included), with the same stencil, threshold and divergence: the third-order term of the
-/// excited-state gradient (`dev_plan/TDDFT_PLAN.md`, T7).
+/// excited-state gradient.
 pub fn second_change(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -438,7 +438,7 @@ impl MetaKernel {
 /// `g + t dg` and the kinetic densities `tau + t dtau + t^2 tau2` (`tau2` the curvature of a
 /// gauge-invariant kinetic density along an imaginary density change, or zero). The ground fields
 /// are those of [`MetaKernel::new`]; the curve's `t` coefficients reproduce [`MetaKernel::apply`],
-/// so this is the third-order term of the excited-state gradient (`dev_plan/TDDFT_PLAN.md`, T7).
+/// so this is the third-order term of the excited-state gradient.
 pub fn second_change_meta(
     ctx: &Context,
     (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),

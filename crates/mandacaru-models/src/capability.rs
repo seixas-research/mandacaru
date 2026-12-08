@@ -120,8 +120,8 @@ pub const REFUSALS: &[Refusal] = &[
         System::Crystal,
         RealTime,
         Unsupported,
-        "real-time propagation of a hybrid crystal is not offered (one hybrid iteration per \
-         step; owner decision Q24)",
+        "real-time propagation of a hybrid crystal is not offered (it would need one hybrid \
+         iteration per step)",
     ),
     row(
         TsWithRvv10,

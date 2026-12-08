@@ -59,6 +59,14 @@ impl Remainders {
     pub(crate) fn absent() -> Self {
         Self { atoms: vec![] }
     }
+    /// The entries of `E_ab(Q)` per wave vector, summed over the atoms (`sum m^2`): what
+    /// [`Remainders::tables`] stores for each vector.
+    pub(crate) fn entries(&self) -> usize {
+        self.atoms
+            .iter()
+            .map(|(columns, _)| columns.len() * columns.len())
+            .sum()
+    }
     /// For each atom with projectors: its columns and `E_ab(Q)` at `vectors`,
     /// `[(a * m + b) * vectors.len() + v]`.
     pub fn tables(&self, vectors: &[[f64; 3]]) -> Result<Vec<(&[usize], Vec<C64>)>> {

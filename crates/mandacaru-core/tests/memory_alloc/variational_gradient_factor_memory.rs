@@ -1,5 +1,4 @@
-//! The memory of the factor-contracted relaxation of the variational gradient (FF-2, gates G-F2
-//! (a) and (c)): on a synthetic Cholesky-factored Coulomb pair matrix of `m` orbitals, a closed-shell
+//! The memory of the factor-contracted relaxation of the variational gradient: on a synthetic Cholesky-factored Coulomb pair matrix of `m` orbitals, a closed-shell
 //! reference and an MP2 active space, the whole relaxation (`closed_shell::relax`: the model
 //! block, the MP2 amplitudes and their Lagrangian, the Fock-type responses, the CPHF Hessian and
 //! its solve) holds nothing but the factors the energy calculation already holds, `m x m`
@@ -318,7 +317,7 @@ fn the_matrix_free_cphf_solve_runs_on_the_96_orbital_reference_and_equals_the_st
     assert!(peak < 64 << 20);
 }
 
-/// Gate G-F2 (a) as the plan words it: at `m = 96` on a synthetic `PairColumns`, the relaxation runs
+/// At `m = 96` on a synthetic `PairColumns`, the relaxation runs
 /// under a 512 MB `Context` (here the factors come out of the pivoted Cholesky of the columns, 800
 /// vectors of the 4656 pairs, so the rank is 17 percent; the 72 percent rank of a real molecule is
 /// the test above).

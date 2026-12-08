@@ -4,31 +4,42 @@
 pub mod amplitude;
 pub mod block_rule;
 pub mod crystal;
+mod merge;
 pub mod momentum_blocks;
 pub mod parallel;
 pub mod sector;
+pub mod slices;
 pub mod sparse;
 
-pub use amplitude::{Amplitude, Floors, State};
+pub use amplitude::{Floors, Scalar, State};
 pub use block_rule::{BlockRule, IrrepBlocks};
 pub use crystal::{CrystalMomentum, CrystalPointSymmetry, PointGroupKind};
+pub use merge::{OperatorBuilder, Shard, OPERATOR_SHARDS};
 pub use momentum_blocks::MomentumBlocks;
 pub use sector::{Label, SectorLabels};
 
-use mandacaru_math::C64;
-use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
+use mandacaru_math::{product, Buffer, Context, Error, Real, Reservation, Result};
+use num_complex::Complex;
 use parallel::parallel_rows;
 use std::collections::BTreeMap;
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
-fn phase(n: i32) -> C64 {
+/// `|c|` of a complex number of `T`: `hypot` of its parts, as `Complex::norm` is.
+pub(crate) fn abs<T: Real>(c: Complex<T>) -> T {
+    c.re.hyp(c.im)
+}
+/// The complex number one.
+fn one<T: Real>() -> Complex<T> {
+    Complex::new(T::ONE, T::ZERO)
+}
+fn phase<T: Real>(n: i32) -> Complex<T> {
     match n.rem_euclid(4) {
-        0 => C64::new(1., 0.),
-        1 => C64::new(0., 1.),
-        2 => C64::new(-1., 0.),
-        _ => C64::new(0., -1.),
+        0 => Complex::new(T::ONE, T::ZERO),
+        1 => Complex::new(T::ZERO, T::ONE),
+        2 => Complex::new(-T::ONE, T::ZERO),
+        _ => Complex::new(T::ZERO, -T::ONE),
     }
 }
 fn bit(n: usize, j: usize) -> u64 {
@@ -43,12 +54,12 @@ fn width(n: usize) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Term {
+pub struct Term<T: Scalar = f64> {
     pub x: u64,
     pub z: u64,
-    pub coefficient: C64,
+    pub coefficient: Complex<T>,
 }
-impl Term {
+impl<T: Scalar> Term<T> {
     /// The Pauli string on `n` qubits, qubit zero first (`I`, `X`, `Y`, `Z`).
     pub fn label(&self, n: usize) -> String {
         (0..n)
@@ -64,7 +75,7 @@ impl Term {
     }
     /// The product `self * other` of two weighted Pauli strings, one string with the phase of
     /// the pair: the rule [`Operator::compose`] applies to every pair of terms.
-    pub fn times(&self, other: &Term) -> Term {
+    pub fn times(&self, other: &Term<T>) -> Term<T> {
         let (x, z) = (self.x ^ other.x, self.z ^ other.z);
         let exponent = (self.x & self.z).count_ones() as i32
             + (other.x & other.z).count_ones() as i32
@@ -76,32 +87,36 @@ impl Term {
             coefficient: self.coefficient * other.coefficient * phase(exponent),
         }
     }
-    pub fn amplitude(&self, ket: u64) -> C64 {
-        self.coefficient
-            * phase((self.x & self.z).count_ones() as i32)
+    /// The coefficient with the phase of `Y = i X Z`: the amplitude of the term at a ket whose
+    /// overlap with `z` is even.
+    pub(crate) fn weight(&self) -> Complex<T> {
+        self.coefficient * phase((self.x & self.z).count_ones() as i32)
+    }
+    pub fn amplitude(&self, ket: u64) -> Complex<T> {
+        self.weight()
             * if (ket & self.z).count_ones() % 2 == 0 {
-                1.
+                T::ONE
             } else {
-                -1.
+                -T::ONE
             }
     }
 }
 
 /// The rows of one partial sum of a large threaded overlap: fixed, so the sum's bits do not
 /// depend on the thread count.
-const OVERLAP_BLOCK: usize = 4096;
+pub const OVERLAP_BLOCK: usize = 4096;
 
 /// A canonical, deterministic Pauli sum with calculation-owned storage.
 #[derive(Debug)]
-pub struct Operator {
+pub struct Operator<T: Scalar = f64> {
     pub n: usize,
-    pub terms: Vec<Term>,
+    pub terms: Vec<Term<T>>,
     /// Optional physical decomposition retained across calculation ownership.
-    pub decomposition: Vec<Operator>,
-    pub rotation_frequency: Option<f64>,
+    pub decomposition: Vec<Operator<T>>,
+    pub rotation_frequency: Option<T>,
     _memory: Reservation,
 }
-impl Operator {
+impl<T: Scalar> Operator<T> {
     /// Copy an operator into another calculation's checked allocation budget.
     pub fn copy_into(&self, ctx: &Context) -> Result<Self> {
         let _temporary = ctx.reserve(product(&[self.terms.len(), 128])?)?;
@@ -123,24 +138,23 @@ impl Operator {
         let _temporary = ctx.reserve(product(&[self.terms.len(), 32])?)?;
         let mut ordered = self.terms.clone();
         ordered.sort_by(|a, b| {
-            b.coefficient
-                .norm()
-                .total_cmp(&a.coefficient.norm())
+            abs(b.coefficient)
+                .total_order(abs(a.coefficient))
                 .then_with(|| a.x.cmp(&b.x))
                 .then_with(|| a.z.cmp(&b.z))
         });
         ordered.truncate(limit);
         Self::from_masks(ctx, self.n, ordered)
     }
-    pub fn from_terms(ctx: &Context, n: usize, terms: Vec<Term>) -> Result<Self> {
+    pub fn from_terms(ctx: &Context, n: usize, terms: Vec<Term<T>>) -> Result<Self> {
         Self::from_masks(ctx, n, terms)
     }
-    pub fn new(ctx: &Context, n: usize, terms: &[(String, C64)]) -> Result<Self> {
+    pub fn new(ctx: &Context, n: usize, terms: &[(String, Complex<T>)]) -> Result<Self> {
         width(n)?;
         let _temporary = ctx.reserve(product(&[terms.len(), 128])?)?;
         let mut masks = Vec::new();
         for (label, c) in terms {
-            if label.len() != n || !c.re.is_finite() || !c.im.is_finite() {
+            if label.len() != n || !c.re.is_finite_value() || !c.im.is_finite_value() {
                 return Err(invalid(
                     "Pauli labels must match the register and coefficients must be finite",
                 ));
@@ -166,58 +180,38 @@ impl Operator {
         }
         Self::from_masks(ctx, n, masks)
     }
-    fn from_masks(ctx: &Context, n: usize, terms: Vec<Term>) -> Result<Self> {
-        width(n)?;
-        // Includes the temporary ordered map and its nodes, not just final terms.
-        let memory = ctx.reserve(product(&[terms.len(), 128])?)?;
-        let mut combined = BTreeMap::new();
+    fn from_masks(ctx: &Context, n: usize, terms: Vec<Term<T>>) -> Result<Self> {
+        let mut merge = merge::Merge::new(n)?;
+        // While the terms merge: the ordered map, its nodes and the list built from it, at most
+        // `MERGE_BYTES_PER_STRING` per input term. What the operator keeps afterwards is its
+        // terms alone.
+        let memory = ctx.reserve(product(&[terms.len(), merge::MERGE_BYTES_PER_STRING])?)?;
         for t in terms {
-            if !t.coefficient.re.is_finite() || !t.coefficient.im.is_finite() {
-                return Err(invalid("nonfinite operator coefficient"));
-            }
-            if t.x >= (1u64 << n) || t.z >= (1u64 << n) {
-                return Err(invalid("Pauli mask exceeds register"));
-            }
-            let value = combined.entry((t.x, t.z)).or_insert(C64::default());
-            *value += t.coefficient;
-            if !value.re.is_finite() || !value.im.is_finite() {
-                return Err(invalid("operator coefficient overflow"));
-            }
+            merge.add(t)?;
         }
-        let terms: Vec<_> = combined
-            .into_iter()
-            .filter(|(_, c)| c.norm() > 1e-14)
-            .map(|((x, z), coefficient)| Term { x, z, coefficient })
-            .collect();
-        if terms
-            .iter()
-            .any(|t| !t.coefficient.re.is_finite() || !t.coefficient.im.is_finite())
-        {
-            return Err(invalid("nonfinite operator coefficient"));
-        }
-        let rotation_frequency = rotation_frequency(ctx, &terms);
-        Ok(Self {
-            n,
-            terms,
-            decomposition: Vec::new(),
-            rotation_frequency,
-            _memory: memory,
-        })
+        merge.finish(ctx, memory)
     }
-    pub fn labels(&self) -> Vec<(String, C64)> {
+    pub fn labels(&self) -> Vec<(String, Complex<T>)> {
         self.terms
             .iter()
             .map(|t| (t.label(self.n), t.coefficient))
             .collect()
     }
     pub fn is_hermitian(&self) -> bool {
-        self.terms.iter().all(|t| t.coefficient.im.abs() < 1e-12)
+        self.terms
+            .iter()
+            .all(|t| t.coefficient.im.mag() < T::ZERO_COEFFICIENT)
     }
     pub fn is_antihermitian(&self) -> bool {
-        self.terms.iter().all(|t| t.coefficient.re.abs() < 1e-12)
+        self.terms
+            .iter()
+            .all(|t| t.coefficient.re.mag() < T::ZERO_COEFFICIENT)
     }
-    pub fn norm_bound(&self) -> f64 {
-        self.terms.iter().map(|t| t.coefficient.norm()).sum()
+    pub fn norm_bound(&self) -> T {
+        self.terms
+            .iter()
+            .map(|t| abs(t.coefficient))
+            .fold(-T::ZERO, |sum, term| sum + term)
     }
     pub fn dagger(&self, ctx: &Context) -> Result<Self> {
         let _temporary = ctx.reserve(product(&[self.terms.len(), 32])?)?;
@@ -233,8 +227,8 @@ impl Operator {
                 .collect(),
         )
     }
-    pub fn add(&self, ctx: &Context, other: &Self, scale: C64) -> Result<Self> {
-        if !scale.re.is_finite() || !scale.im.is_finite() {
+    pub fn add(&self, ctx: &Context, other: &Self, scale: Complex<T>) -> Result<Self> {
+        if !scale.re.is_finite_value() || !scale.im.is_finite_value() {
             return Err(invalid("operator scale must be finite"));
         }
         if self.n != other.n {
@@ -274,7 +268,7 @@ impl Operator {
             return Err(invalid("operator register mismatch"));
         }
         let anticommutes =
-            |a: &Term, b: &Term| ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1;
+            |a: &Term<T>, b: &Term<T>| ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1;
         // The pairs that anticommute are the only ones stored: count them first, so the reservation
         // is the memory used and not the product of the two term counts.
         let pairs: usize = self
@@ -291,7 +285,7 @@ impl Operator {
                 }
                 let paired = a.times(b);
                 terms.push(Term {
-                    coefficient: 2. * paired.coefficient,
+                    coefficient: paired.coefficient * T::constant(2.),
                     ..paired
                 });
             }
@@ -307,66 +301,117 @@ impl Operator {
             self.n,
             self.terms
                 .iter()
-                .filter(|t| t.coefficient.re != 0.)
+                .filter(|t| t.coefficient.re != T::ZERO)
                 .map(|t| Term {
-                    coefficient: C64::new(t.coefficient.re, 0.),
+                    coefficient: Complex::new(t.coefficient.re, T::ZERO),
                     ..*t
                 })
                 .collect(),
         )
     }
     /// Whether `[self, other]` vanishes as a Pauli sum: an algebraic test, `O(terms^2)`, with no
-    /// state vector and no matrix.
+    /// state vector and no matrix. When `other` is a sum of `Z` strings (a particle number), the
+    /// commutator keeps the `x` mask of each term of `self`, so the terms that share an `x` (they
+    /// are adjacent, the terms being sorted) are summed and tested one run at a time, and the
+    /// commutator is never formed whole: its unmerged pairs are as many as the terms of `self`
+    /// times half those of `other`, and a 50-qubit Hamiltonian has millions of terms.
     pub fn commutes_with(&self, ctx: &Context, other: &Self) -> Result<bool> {
-        Ok(self
-            .commutator(ctx, other)?
-            .terms
-            .iter()
-            .all(|t| t.coefficient.norm() <= 1e-11))
+        if self.n != other.n {
+            return Err(invalid("operator register mismatch"));
+        }
+        if other.terms.iter().any(|t| t.x != 0) {
+            return Ok(self
+                .commutator(ctx, other)?
+                .terms
+                .iter()
+                .all(|t| abs(t.coefficient) <= T::COMMUTATOR_ZERO));
+        }
+        let mut rest = self.terms.as_slice();
+        while let Some(first) = rest.first() {
+            let run = rest.partition_point(|t| t.x == first.x);
+            let (terms, after) = rest.split_at(run);
+            rest = after;
+            // The pairs that anticommute are the ones summed, so they are counted before anything
+            // is reserved: a run with none (the terms of `x == 0`, which commute with every `Z`
+            // string) stores nothing and reserves nothing, and a run reserves 64 bytes for each
+            // pair it can store, at most half what the commutator reserves per pair.
+            let pairs = terms
+                .iter()
+                .map(|a| {
+                    other
+                        .terms
+                        .iter()
+                        .filter(|b| (a.x & b.z).count_ones() % 2 == 1)
+                        .count()
+                })
+                .sum::<usize>();
+            if pairs == 0 {
+                continue;
+            }
+            let _temporary = ctx.reserve(product(&[pairs, 64])?)?;
+            let mut sums = BTreeMap::<u64, Complex<T>>::new();
+            for a in terms {
+                for b in &other.terms {
+                    if (a.x & b.z).count_ones() % 2 == 0 {
+                        continue;
+                    }
+                    let paired = a.times(b);
+                    let value = sums.entry(paired.z).or_default();
+                    *value += paired.coefficient * T::constant(2.);
+                    if !value.re.is_finite_value() || !value.im.is_finite_value() {
+                        return Err(invalid("operator coefficient overflow"));
+                    }
+                }
+            }
+            if sums.values().any(|c| abs(*c) > T::COMMUTATOR_ZERO) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// `<ket| self |ket>` for the computational basis state `ket` (qubit zero the most
     /// significant bit): only the terms without an `X` or `Y` contribute, each `+-` its
     /// coefficient. `O(terms)`, no state vector.
-    pub fn expectation_at(&self, ket: u64) -> C64 {
+    pub fn expectation_at(&self, ket: u64) -> Complex<T> {
         self.terms
             .iter()
             .filter(|t| t.x == 0)
             .map(|t| t.amplitude(ket))
-            .sum()
+            .fold(Complex::default(), |sum, term| sum + term)
     }
     /// Apply without constructing a matrix. Projection is allowed only after
     /// `Basis::check_invariant` has validated a solver's Hamiltonian/generators.
-    /// The input is a stored state of either precision; the output row is
-    /// float64, so a many-term sum accumulates without float32 rounding.
-    pub fn apply_into<A: Amplitude>(&self, basis: &Basis, input: &[A], output: &mut [C64]) {
-        output.fill(C64::default());
-        Self::apply_terms(&self.terms, basis, input, C64::new(1., 0.), output)
+    /// The input and the output row are of the one precision of the operator: a many-term sum
+    /// accumulates in it.
+    pub fn apply_into(&self, basis: &Basis, input: &[Complex<T>], output: &mut [Complex<T>]) {
+        output.fill(Complex::default());
+        Self::apply_terms(&self.terms, basis, input, one(), output)
     }
-    /// `output += scale * H input`, accumulated in float64.
-    pub fn add_into<A: Amplitude>(
+    /// `output += scale * H input`.
+    pub fn add_into(
         &self,
         basis: &Basis,
-        input: &[A],
-        scale: C64,
-        output: &mut [C64],
+        input: &[Complex<T>],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
     ) {
         Self::apply_terms(&self.terms, basis, input, scale, output)
     }
-    pub fn identity(&self) -> C64 {
+    pub fn identity(&self) -> Complex<T> {
         self.terms
             .first()
             .filter(|term| term.x == 0 && term.z == 0)
-            .map_or(C64::default(), |term| term.coefficient)
+            .map_or(Complex::default(), |term| term.coefficient)
     }
-    pub fn centered_diagonal(&self, ket: u64) -> C64 {
+    pub fn centered_diagonal(&self, ket: u64) -> Complex<T> {
         self.terms
             .iter()
             .take_while(|t| t.x == 0)
             .filter(|t| t.z != 0)
             .map(|t| t.amplitude(ket))
-            .sum()
+            .fold(Complex::default(), |sum, term| sum + term)
     }
-    fn centered_terms(&self) -> &[Term] {
+    fn centered_terms(&self) -> &[Term<T>] {
         if self
             .terms
             .first()
@@ -377,35 +422,29 @@ impl Operator {
             &self.terms
         }
     }
-    pub fn apply_centered_into<A: Amplitude>(
+    pub fn apply_centered_into(
         &self,
         basis: &Basis,
-        input: &[A],
-        output: &mut [C64],
+        input: &[Complex<T>],
+        output: &mut [Complex<T>],
     ) {
-        output.fill(C64::default());
-        Self::apply_terms(
-            self.centered_terms(),
-            basis,
-            input,
-            C64::new(1., 0.),
-            output,
-        )
+        output.fill(Complex::default());
+        Self::apply_terms(self.centered_terms(), basis, input, one(), output)
     }
     /// `apply_centered_into` when the ascending nonzero `support` of `input` is already known,
     /// skipping the `O(D)` scan for nonzeros on the sparse scatter path.
-    pub fn apply_centered_support_into<A: Amplitude>(
+    pub fn apply_centered_support_into(
         &self,
         basis: &Basis,
-        input: &[A],
+        input: &[Complex<T>],
         support: &[usize],
-        output: &mut [C64],
+        output: &mut [Complex<T>],
     ) {
-        output.fill(C64::default());
+        output.fill(Complex::default());
         let terms = self.centered_terms();
         let rows = output.len();
         let work = rows.saturating_mul(terms.len());
-        let scale = C64::new(1., 0.);
+        let scale = one();
         if work >= parallel::PARALLEL_WORK {
             if Self::gathers(rows, terms.len(), support.len()) {
                 return Self::gather_terms(terms, basis, input, scale, output);
@@ -445,40 +484,48 @@ impl Operator {
     }
     /// `<psi | (self - identity) | psi>` computed directly on the sparse state `entries` and its
     /// ascending computational `kets`, without `O(D)` allocations or basis-wide lookups.
-    pub fn centered_expectation_sparse(&self, entries: &[(usize, C64)], kets: &[u64]) -> C64 {
+    pub fn centered_expectation_sparse(
+        &self,
+        entries: &[(usize, Complex<T>)],
+        kets: &[u64],
+    ) -> Complex<T> {
         let terms = self.centered_terms();
-        let mut wide_on_supp = vec![C64::default(); entries.len()];
+        let mut on_support = vec![Complex::<T>::default(); entries.len()];
         if Self::shares_mask(terms) {
             if let Some(first) = terms.first() {
                 for (&(_, amp_c), &ket_c) in entries.iter().zip(kets) {
-                    if amp_c == C64::default() {
+                    if amp_c == Complex::default() {
                         continue;
                     }
                     if let Ok(row_pos) = kets.binary_search(&(ket_c ^ first.x)) {
-                        let coeff: C64 = terms.iter().map(|t| t.amplitude(ket_c)).sum();
-                        wide_on_supp[row_pos] += coeff * amp_c;
+                        let coeff: Complex<T> = terms
+                            .iter()
+                            .map(|t| t.amplitude(ket_c))
+                            .fold(Complex::default(), |sum, term| sum + term);
+                        on_support[row_pos] += coeff * amp_c;
                     }
                 }
             }
         } else {
             for (&(_, amp_c), &ket_c) in entries.iter().zip(kets) {
-                if amp_c == C64::default() {
+                if amp_c == Complex::default() {
                     continue;
                 }
                 for group in terms.chunk_by(|a, b| a.x == b.x) {
                     if let Ok(row_pos) = kets.binary_search(&(ket_c ^ group[0].x)) {
                         for t in group {
-                            wide_on_supp[row_pos] += t.amplitude(ket_c) * amp_c;
+                            on_support[row_pos] += t.amplitude(ket_c) * amp_c;
                         }
                     }
                 }
             }
         }
-        entries
-            .iter()
-            .zip(&wide_on_supp)
-            .map(|(&(_, p), &w)| p.conj() * w)
-            .sum()
+        amplitude::sum_complex_listed(
+            entries.last().map_or(0, |&(row, _)| row + 1),
+            entries.len(),
+            |k| entries[k].0,
+            |k| entries[k].1.conj() * on_support[k],
+        )
     }
     /// Compute `(self - identity) |psi>` as an ascending, coalesced, nonzero sparse vector
     /// `(row, amplitude)` directly from sparse state `entries` and its computational `kets`, with
@@ -486,9 +533,9 @@ impl Operator {
     pub fn centered_action_sparse_on_kets(
         &self,
         basis: &Basis,
-        entries: &[(usize, C64)],
+        entries: &[(usize, Complex<T>)],
         kets: &[u64],
-    ) -> Vec<(usize, C64)> {
+    ) -> Vec<(usize, Complex<T>)> {
         let terms = self.centered_terms();
         if terms.is_empty() || entries.is_empty() {
             return Vec::new();
@@ -503,20 +550,23 @@ impl Operator {
         if shared {
             let x = terms[0].x;
             for (&(_, amp_c), &ket_c) in entries.iter().zip(kets) {
-                if amp_c == C64::default() {
+                if amp_c == Complex::default() {
                     continue;
                 }
                 if let Some(row) = basis.index(ket_c ^ x) {
-                    let coeff: C64 = terms.iter().map(|t| t.amplitude(ket_c)).sum();
+                    let coeff: Complex<T> = terms
+                        .iter()
+                        .map(|t| t.amplitude(ket_c))
+                        .fold(Complex::default(), |sum, term| sum + term);
                     let val = coeff * amp_c;
-                    if val != C64::default() {
+                    if val != Complex::default() {
                         raw.push((row, val));
                     }
                 }
             }
         } else {
             for (&(col, amp_c), &ket_c) in entries.iter().zip(kets) {
-                if amp_c == C64::default() {
+                if amp_c == Complex::default() {
                     continue;
                 }
                 for group in terms.chunk_by(|a, b| a.x == b.x) {
@@ -526,12 +576,12 @@ impl Operator {
                         basis.index(ket_c ^ group[0].x)
                     };
                     if let Some(row) = row {
-                        let mut coeff = C64::default();
+                        let mut coeff = Complex::<T>::default();
                         for t in group {
                             coeff += t.amplitude(ket_c);
                         }
                         let val = coeff * amp_c;
-                        if val != C64::default() {
+                        if val != Complex::default() {
                             raw.push((row, val));
                         }
                     }
@@ -549,7 +599,7 @@ impl Operator {
                 sum += raw[read].1;
                 read += 1;
             }
-            if sum != C64::default() {
+            if sum != Complex::default() {
                 raw[write] = (row, sum);
                 write += 1;
             }
@@ -557,18 +607,18 @@ impl Operator {
         raw.truncate(write);
         raw
     }
-    /// `output += scale * (H - identity) input`, accumulated in float64.
-    pub fn add_centered_into<A: Amplitude>(
+    /// `output += scale * (H - identity) input`.
+    pub fn add_centered_into(
         &self,
         basis: &Basis,
-        input: &[A],
-        scale: C64,
-        output: &mut [C64],
+        input: &[Complex<T>],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
     ) {
         Self::apply_terms(self.centered_terms(), basis, input, scale, output)
     }
-    /// The single action kernel: adds `scale * (terms input)` into a float64
-    /// row. Float64 rows are the stored rows; float32 callers narrow once.
+    /// The single action kernel: adds `scale * (terms input)` into a row of the operator's own
+    /// precision.
     ///
     /// A small action, or one on a sparse input (fewer than one row in eight
     /// nonzero, as near the reference determinant), scatters each nonzero
@@ -581,17 +631,17 @@ impl Operator {
     /// gathered whenever eight workers would beat the scatter measured slower,
     /// 2026-11-10: a 30-iteration H2O ADAPT growth took 125.8 s on 8 threads
     /// and 329.3 s on 1, against 115.1 s and 162.0 s with this rule.)
-    fn apply_terms<A: Amplitude>(
-        terms: &[Term],
+    fn apply_terms(
+        terms: &[Term<T>],
         basis: &Basis,
-        input: &[A],
-        scale: C64,
-        output: &mut [C64],
+        input: &[Complex<T>],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
     ) {
         let rows = output.len();
         let work = rows.saturating_mul(terms.len());
         if work >= parallel::PARALLEL_WORK {
-            let nonzero = input.iter().filter(|a| **a != A::default()).count();
+            let nonzero = input.iter().filter(|a| **a != Complex::default()).count();
             if Self::gathers(rows, terms.len(), nonzero) {
                 return Self::gather_terms(terms, basis, input, scale, output);
             }
@@ -621,12 +671,12 @@ impl Operator {
     /// would not be small: the dense action gathers for this input ([`Self::gathers`]), or the
     /// rows it could write (`support x flip masks`) reach an eighth of the basis. The caller then
     /// runs [`Self::apply_into`]. The answer depends on the data alone, never on a thread count.
-    pub fn apply_support_into<A: Amplitude>(
+    pub fn apply_support_into(
         &self,
         basis: &Basis,
-        input: &[A],
+        input: &[Complex<T>],
         support: &[usize],
-        output: &mut [C64],
+        output: &mut [Complex<T>],
         touched: &mut Vec<usize>,
     ) -> bool {
         let rows = output.len();
@@ -642,7 +692,7 @@ impl Operator {
             basis,
             input,
             support.iter().copied(),
-            C64::new(1., 0.),
+            one(),
             output,
             |row| touched.push(row),
         );
@@ -659,24 +709,24 @@ impl Operator {
     /// Each string's `(z, coefficient * i^|x & z|)`: `Term::amplitude(ket)` is that value times
     /// the parity sign of `ket & z`, so a sum over strings formed from these is bit-identical to
     /// one formed from `amplitude`, without recomputing the phase for every row.
-    fn phased(&self) -> Vec<(u64, C64)> {
+    fn phased(&self) -> Vec<(u64, Complex<T>)> {
         self.terms
             .iter()
             .map(|t| (t.z, t.coefficient * phase((t.x & t.z).count_ones() as i32)))
             .collect()
     }
     /// `sum_t amplitude_t(ket)` from [`Self::phased`].
-    fn summed(phased: &[(u64, C64)], ket: u64) -> C64 {
+    fn summed(phased: &[(u64, Complex<T>)], ket: u64) -> Complex<T> {
         phased
             .iter()
             .map(|&(z, c)| {
                 c * if (ket & z).count_ones() % 2 == 0 {
-                    1.
+                    T::ONE
                 } else {
-                    -1.
+                    -T::ONE
                 }
             })
-            .sum()
+            .fold(Complex::default(), |sum, term| sum + term)
     }
     /// The basis state of row `i`.
     pub fn ket(basis: &Basis, i: usize) -> u64 {
@@ -691,33 +741,33 @@ impl Operator {
     /// kernel (in place, gathered, fused with the adjoint overlap) shares, so all of them give the
     /// same bits. `to_r` and `to_c` are [`Self::summed`] at the partner's and at this row's state.
     #[inline]
-    fn rotated<A: Amplitude>(
-        to_r: C64,
-        to_c: C64,
-        linear: f64,
-        quadratic: f64,
-        old_r: A,
-        old_c: A,
-    ) -> A {
-        let one = C64::new(1., 0.);
-        let zero = C64::default();
-        let first = |coefficient: C64, source: A| {
-            if source == A::default() {
-                A::default()
-            } else {
-                A::narrow(zero + coefficient * (one * source.widen()))
-            }
-        };
-        let second = |coefficient: C64, source: A| {
-            if source == A::default() {
+    fn rotated(
+        to_r: Complex<T>,
+        to_c: Complex<T>,
+        linear: T,
+        quadratic: T,
+        old_r: Complex<T>,
+        old_c: Complex<T>,
+    ) -> Complex<T> {
+        let one = one::<T>();
+        let zero = Complex::<T>::default();
+        let first = |coefficient: Complex<T>, source: Complex<T>| {
+            if source == zero {
                 zero
             } else {
-                zero + coefficient * (one * source.widen())
+                zero + coefficient * (one * source)
+            }
+        };
+        let second = |coefficient: Complex<T>, source: Complex<T>| {
+            if source == zero {
+                zero
+            } else {
+                zero + coefficient * (one * source)
             }
         };
         // G sends column c to row r with its strings at ket_c, and r to c at ket_r.
         let (first_r, first_c) = (first(to_r, old_c), first(to_c, old_r));
-        A::narrow(old_r.widen() + (linear * first_r.widen() + quadratic * second(to_r, first_c)))
+        old_r + (first_r * linear + second(to_r, first_c) * quadratic)
     }
     /// `row += linear G row + quadratic G (G row)` for a generator whose strings share the flip
     /// mask `x` ([`Self::single_mask`]): `G` maps each basis state to at most one partner, so the
@@ -726,18 +776,24 @@ impl Operator {
     /// products, zero skips and roundings into the stored precision), so the row is bit-identical
     /// to them. A large row is gathered into `scratch` in row blocks across the context's threads
     /// and copied back; a small one is updated pair by pair in place. Both give the same bits.
-    pub fn rotate_pairs<A: Amplitude>(
+    pub fn rotate_pairs(
         &self,
         basis: &Basis,
         x: u64,
-        linear: f64,
-        quadratic: f64,
-        row: &mut [A],
-        scratch: &mut [A],
+        linear: T,
+        quadratic: T,
+        row: &mut [Complex<T>],
+        scratch: &mut [Complex<T>],
     ) {
         let phased = self.phased();
+        // A float32 register of enough amplitudes is rotated whole on the device.
+        if basis.full_register
+            && T::rotate_on_device(&basis.context, x, &phased, linear, quadratic, row)
+        {
+            return;
+        }
         // The new value at `r` from the old values at `r` and its partner `c`.
-        let updated = |ket_r: u64, old_r: A, old_c: A| {
+        let updated = |ket_r: u64, old_r: Complex<T>, old_c: Complex<T>| {
             let (to_r, to_c) = (
                 Self::summed(&phased, ket_r ^ x),
                 Self::summed(&phased, ket_r),
@@ -768,17 +824,17 @@ impl Operator {
     /// Sparse-support counterpart to [`Self::rotate_pairs`]: updates only the pairs `(r, c)`
     /// reachable from `support` (the ascending indices of every nonzero amplitude of `row`, with
     /// every index outside `support` equal to `+0`). Returns the updated sorted nonzero support.
-    pub fn rotate_pairs_support<A: Amplitude>(
+    pub fn rotate_pairs_support(
         &self,
         basis: &Basis,
         x: u64,
-        linear: f64,
-        quadratic: f64,
-        row: &mut [A],
+        linear: T,
+        quadratic: T,
+        row: &mut [Complex<T>],
         support: &[usize],
     ) -> Vec<usize> {
         let phased = self.phased();
-        let updated = |ket_r: u64, old_r: A, old_c: A| {
+        let updated = |ket_r: u64, old_r: Complex<T>, old_c: Complex<T>| {
             let (to_r, to_c) = (
                 Self::summed(&phased, ket_r ^ x),
                 Self::summed(&phased, ket_r),
@@ -792,20 +848,20 @@ impl Operator {
                 continue;
             };
             let old_c = row[c];
-            if c < r && old_c != A::default() {
+            if c < r && old_c != Complex::default() {
                 continue;
             }
             let old_r = row[r];
             row[r] = updated(ket_r, old_r, old_c);
             row[c] = updated(ket_r ^ x, old_c, old_r);
-            if old_c == A::default() && row[c] != A::default() {
+            if old_c == Complex::default() && row[c] != Complex::default() {
                 added.push(c);
             }
         }
         let mut next: Vec<usize> = support
             .iter()
             .copied()
-            .filter(|&r| row[r] != A::default())
+            .filter(|&r| row[r] != Complex::default())
             .collect();
         if !added.is_empty() {
             next.extend(added);
@@ -815,9 +871,9 @@ impl Operator {
     }
     /// Evaluate `f` with the precomputed [`Self::phased`] terms using stack storage when small.
     #[inline]
-    fn with_phased<R>(&self, f: impl FnOnce(&[(u64, C64)]) -> R) -> R {
+    fn with_phased<R>(&self, f: impl FnOnce(&[(u64, Complex<T>)]) -> R) -> R {
         if self.terms.len() <= 16 {
-            let mut buf = [(0u64, C64::default()); 16];
+            let mut buf = [(0u64, Complex::<T>::default()); 16];
             for (dst, t) in buf.iter_mut().zip(&self.terms) {
                 *dst = (t.z, t.coefficient * phase((t.x & t.z).count_ones() as i32));
             }
@@ -832,21 +888,21 @@ impl Operator {
     pub fn apply_sparse_state_into(
         &self,
         basis: &Basis,
-        state: &[(usize, C64)],
-        out: &mut Vec<(usize, C64)>,
+        state: &[(usize, Complex<T>)],
+        out: &mut Vec<(usize, Complex<T>)>,
     ) {
         out.clear();
         if let Some(x) = self.single_mask() {
             self.with_phased(|phased| {
                 out.reserve(state.len());
                 for &(col, amp) in state {
-                    if amp == C64::default() {
+                    if amp == Complex::default() {
                         continue;
                     }
                     let ket = Self::ket(basis, col);
                     if let Some(row) = basis.index(ket ^ x) {
                         let val = Self::summed(phased, ket) * amp;
-                        if val != C64::default() {
+                        if val != Complex::default() {
                             out.push((row, val));
                         }
                     }
@@ -855,9 +911,9 @@ impl Operator {
             });
             return;
         }
-        let mut map = BTreeMap::<usize, C64>::new();
+        let mut map = BTreeMap::<usize, Complex<T>>::new();
         for &(col, amp) in state {
-            if amp == C64::default() {
+            if amp == Complex::default() {
                 continue;
             }
             let ket = Self::ket(basis, col);
@@ -867,7 +923,10 @@ impl Operator {
                 }
             }
         }
-        out.extend(map.into_iter().filter(|&(_, val)| val != C64::default()));
+        out.extend(
+            map.into_iter()
+                .filter(|&(_, val)| val != Complex::default()),
+        );
     }
     /// Apply the single-mask rotation `1 + linear G + quadratic G^2` to a sorted sparse
     /// `(row, amplitude)` state vector, writing sorted nonzero entries into `out` (reusing its allocation).
@@ -875,10 +934,10 @@ impl Operator {
         &self,
         basis: &Basis,
         x: u64,
-        linear: f64,
-        quadratic: f64,
-        state: &[(usize, C64)],
-        out: &mut Vec<(usize, C64)>,
+        linear: T,
+        quadratic: T,
+        state: &[(usize, Complex<T>)],
+        out: &mut Vec<(usize, Complex<T>)>,
     ) {
         out.clear();
         out.reserve(state.len().saturating_mul(2));
@@ -886,7 +945,7 @@ impl Operator {
             for &(r, old_r) in state {
                 let ket_r = Self::ket(basis, r);
                 let Some(c) = basis.index(ket_r ^ x) else {
-                    if old_r != C64::default() {
+                    if old_r != Complex::default() {
                         out.push((r, old_r));
                     }
                     continue;
@@ -894,15 +953,15 @@ impl Operator {
                 let old_c = match state.binary_search_by_key(&c, |&(idx, _)| idx) {
                     Ok(_j) if c < r => continue,
                     Ok(j) => state[j].1,
-                    Err(_) => C64::default(),
+                    Err(_) => Complex::default(),
                 };
                 let (to_r, to_c) = (Self::summed(phased, ket_r ^ x), Self::summed(phased, ket_r));
                 let new_r = Self::rotated(to_r, to_c, linear, quadratic, old_r, old_c);
                 let new_c = Self::rotated(to_c, to_r, linear, quadratic, old_c, old_r);
-                if new_r != C64::default() {
+                if new_r != Complex::default() {
                     out.push((r, new_r));
                 }
-                if new_c != C64::default() {
+                if new_c != Complex::default() {
                     out.push((c, new_c));
                 }
             }
@@ -921,14 +980,14 @@ impl Operator {
     }
     /// The rotation of [`Self::rotate_pairs`] gathered from `source` into `out` in row blocks
     /// across the context's threads: the caller swaps the two buffers instead of copying back.
-    pub fn rotate_gather<A: Amplitude>(
+    pub fn rotate_gather(
         &self,
         basis: &Basis,
         x: u64,
-        linear: f64,
-        quadratic: f64,
-        source: &[A],
-        out: &mut [A],
+        linear: T,
+        quadratic: T,
+        source: &[Complex<T>],
+        out: &mut [Complex<T>],
     ) {
         let phased = self.phased();
         let rows = source.len();
@@ -961,18 +1020,18 @@ impl Operator {
     /// [`Self::rotate_pairs`]' rule into `psi_out` and `lambda_out`. Each row's values come from
     /// the old rows alone, and each partner pair's strings are summed once for the three results.
     /// One parallel region replaces the overlap's and the two rotations'.
-    pub fn adjoint_step<A: Amplitude>(
+    pub fn adjoint_step(
         &self,
         basis: &Basis,
         x: u64,
-        (linear, quadratic): (f64, f64),
-        (psi, lambda): (&[A], &[A]),
-        (psi_out, lambda_out): (&mut [A], &mut [A]),
-    ) -> C64 {
-        let one = C64::new(1., 0.);
+        (linear, quadratic): (T, T),
+        (psi, lambda): (&[Complex<T>], &[Complex<T>]),
+        (psi_out, lambda_out): (&mut [Complex<T>], &mut [Complex<T>]),
+    ) -> Complex<T> {
+        let one = one::<T>();
         let phased = self.phased();
         let rows = psi.len();
-        let mut partial = vec![C64::default(); rows.div_ceil(OVERLAP_BLOCK)];
+        let mut partial = vec![Complex::<T>::default(); rows.div_ceil(OVERLAP_BLOCK)];
         parallel::parallel_row_pairs(
             &basis.context,
             OVERLAP_BLOCK,
@@ -995,9 +1054,9 @@ impl Operator {
                         Self::summed(&phased, ket_r ^ x),
                         Self::summed(&phased, ket_r),
                     );
-                    if psi[c] != A::default() {
-                        *sum += lambda[r].widen().conj()
-                            * (C64::default() + to_r * (one * psi[c].widen()));
+                    if psi[c] != Complex::default() {
+                        *sum += lambda[r].conj()
+                            * (Complex::<T>::default() + to_r * (one * psi[c]));
                     }
                     *p = Self::rotated(to_r, to_c, linear, quadratic, psi[r], psi[c]);
                     *l = Self::rotated(to_r, to_c, linear, quadratic, lambda[r], lambda[c]);
@@ -1006,30 +1065,54 @@ impl Operator {
         );
         partial
             .into_iter()
-            .fold(C64::default(), |sum, block| sum + block)
+            .fold(Complex::default(), |sum, block| sum + block)
+    }
+    /// The term of row `r` (basis state `ket_r`) of `sum_r conj(bra_r) (G ket)_r` for a
+    /// single-mask generator, from the bra amplitude of the row and the ket amplitude `source` of
+    /// its partner `ket_r ^ x`: the one formula every overlap kernel shares. A zero `source`
+    /// contributes nothing.
+    #[inline]
+    fn overlap_term(
+        phased: &[(u64, Complex<T>)],
+        ket_r: u64,
+        x: u64,
+        bra: Complex<T>,
+        source: Complex<T>,
+    ) -> Option<Complex<T>> {
+        if source == Complex::default() {
+            return None;
+        }
+        let to_r = Self::summed(phased, ket_r ^ x);
+        Some(bra.conj() * (Complex::<T>::default() + to_r * (one::<T>() * source)))
     }
     /// `sum_r conj(bra_r) (G ket)_r` for a single-mask generator: the action and the overlap in
     /// one pass, without the action's row. A small one folds in row order, equal to forming the
     /// row and folding the overlap; a large one sums fixed blocks of [`OVERLAP_BLOCK`] rows across
     /// the context's threads and adds the block sums in order, so its bits do not depend on the
     /// thread count either.
-    pub fn overlap_single<A: Amplitude>(&self, basis: &Basis, x: u64, bra: &[A], ket: &[A]) -> C64 {
-        let one = C64::new(1., 0.);
+    pub fn overlap_single(
+        &self,
+        basis: &Basis,
+        x: u64,
+        bra: &[Complex<T>],
+        ket: &[Complex<T>],
+    ) -> Complex<T> {
         let phased = self.phased();
-        let term = |r: usize, b: &A| {
+        // A float32 register of enough amplitudes is reduced on the device.
+        if basis.full_register {
+            if let Some(sum) = T::overlap_on_device(&basis.context, x, &phased, bra, ket) {
+                return sum;
+            }
+        }
+        let term = |r: usize, b: &Complex<T>| {
             let ket_r = Self::ket(basis, r);
             let c = basis.index(ket_r ^ x)?;
-            let source = ket[c];
-            if source == A::default() {
-                return None;
-            }
-            let to_r = Self::summed(&phased, ket_r ^ x);
-            Some(b.widen().conj() * (C64::default() + to_r * (one * source.widen())))
+            Self::overlap_term(&phased, ket_r, x, *b, ket[c])
         };
         let rows = bra.len();
         let work = rows.saturating_mul(self.terms.len());
-        if work < parallel::PARALLEL_WORK {
-            let mut sum = C64::default();
+        if !self.blocked_overlap(rows) {
+            let mut sum = Complex::<T>::default();
             for (r, b) in bra.iter().enumerate() {
                 if let Some(value) = term(r, b) {
                     sum += value;
@@ -1038,7 +1121,7 @@ impl Operator {
             return sum;
         }
         let blocks = rows.div_ceil(OVERLAP_BLOCK);
-        let mut partial = vec![C64::default(); blocks];
+        let mut partial = vec![Complex::<T>::default(); blocks];
         let threads = parallel::threads_for(&basis.context, work, blocks);
         let mut lanes = vec![(); threads];
         parallel::parallel_tasks(
@@ -1059,15 +1142,15 @@ impl Operator {
         );
         partial
             .into_iter()
-            .fold(C64::default(), |sum, block| sum + block)
+            .fold(Complex::default(), |sum, block| sum + block)
     }
     /// Scatter every nonzero column through the strings, on one thread.
-    fn scatter_terms<A: Amplitude>(
-        terms: &[Term],
+    fn scatter_terms(
+        terms: &[Term<T>],
         basis: &Basis,
-        input: &[A],
-        scale: C64,
-        output: &mut [C64],
+        input: &[Complex<T>],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
     ) {
         Self::scatter_columns(terms, basis, input, 0..input.len(), scale, output, |_| {})
     }
@@ -1075,13 +1158,13 @@ impl Operator {
     /// `written(row)` for every output row it adds to. A zero amplitude contributes nothing and
     /// is skipped, so the columns may list zeros; listing every nonzero column in ascending order
     /// gives the full scatter, bit for bit, whatever else it lists.
-    fn scatter_columns<A: Amplitude>(
-        terms: &[Term],
+    fn scatter_columns(
+        terms: &[Term<T>],
         basis: &Basis,
-        input: &[A],
+        input: &[Complex<T>],
         columns: impl Iterator<Item = usize>,
-        scale: C64,
-        output: &mut [C64],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
         mut written: impl FnMut(usize),
     ) {
         let shared = Self::shares_mask(terms);
@@ -1093,7 +1176,7 @@ impl Operator {
         }
     }
     /// Whether every string has the first one's flip mask (an excitation generator).
-    fn shares_mask(terms: &[Term]) -> bool {
+    fn shares_mask(terms: &[Term<T>]) -> bool {
         terms
             .first()
             .is_some_and(|first| terms.iter().all(|term| term.x == first.x))
@@ -1103,17 +1186,20 @@ impl Operator {
     /// split over workers ([`Self::ordered_scatter_terms`]), so both form the same values. A zero
     /// amplitude adds nothing.
     #[inline]
-    fn column_products<A: Amplitude>(
-        terms: &[Term],
+    fn column_products(
+        terms: &[Term<T>],
         shared: bool,
         basis: &Basis,
-        input: &[A],
+        input: &[Complex<T>],
         column: usize,
-        scale: C64,
-        mut add: impl FnMut(usize, C64),
+        scale: Complex<T>,
+        mut add: impl FnMut(usize, Complex<T>),
     ) {
-        if input[column] == A::default() {
+        if input[column] == Complex::default() {
             return;
+        }
+        if basis.full_register {
+            return Self::register_column(terms, shared, column as u64, input[column], scale, add);
         }
         if shared {
             // Excitation strings share their flip mask. Sum their exact
@@ -1121,19 +1207,15 @@ impl Operator {
             // forbidden occupations cancel without roundoff leakage.
             let ket = basis.indices.as_slice()[column];
             if let Some(row) = basis.index(ket ^ terms[0].x) {
-                let coefficient: C64 = terms.iter().map(|term| term.amplitude(ket)).sum();
-                add(row, coefficient * (scale * input[column].widen()));
+                let coefficient: Complex<T> = terms
+                    .iter()
+                    .map(|term| term.amplitude(ket))
+                    .fold(Complex::default(), |sum, term| sum + term);
+                add(row, coefficient * (scale * input[column]));
             }
             return;
         }
-        let weighted = scale * input[column].widen();
-        if basis.full_register {
-            let ket = column as u64;
-            for term in terms {
-                add((ket ^ term.x) as usize, term.amplitude(ket) * weighted);
-            }
-            return;
-        }
+        let weighted = scale * input[column];
         let ket = basis.indices.as_slice()[column];
         for t in terms {
             if let Some(row) = basis.index(ket ^ t.x) {
@@ -1141,21 +1223,50 @@ impl Operator {
             }
         }
     }
+    /// [`Self::column_products`] of a whole register, where a column is its own basis state: what
+    /// the nonzero amplitude `amplitude` of column `ket` adds to the output, `add(row, value)` per
+    /// product. The one body of the register's scatter, whether the register is one array or a
+    /// slice of it ([`Self::apply_slice`]).
+    #[inline]
+    fn register_column(
+        terms: &[Term<T>],
+        shared: bool,
+        ket: u64,
+        amplitude: Complex<T>,
+        scale: Complex<T>,
+        mut add: impl FnMut(usize, Complex<T>),
+    ) {
+        if shared {
+            let coefficient: Complex<T> = terms
+                .iter()
+                .map(|term| term.amplitude(ket))
+                .fold(Complex::default(), |sum, term| sum + term);
+            add(
+                (ket ^ terms[0].x) as usize,
+                coefficient * (scale * amplitude),
+            );
+            return;
+        }
+        let weighted = scale * amplitude;
+        for term in terms {
+            add((ket ^ term.x) as usize, term.amplitude(ket) * weighted);
+        }
+    }
     /// The serial scatter of a large action on a sparse input, split over the context's workers
     /// with each output row adding the scatter's values in the scatter's order
     /// ([`parallel::ordered_scatter`]): bit-identical to [`Self::scatter_terms`] on any worker
     /// count. Returns `false` when it runs on one worker (the caller scatters).
-    fn ordered_scatter_terms<A: Amplitude>(
-        terms: &[Term],
+    fn ordered_scatter_terms(
+        terms: &[Term<T>],
         basis: &Basis,
-        input: &[A],
+        input: &[Complex<T>],
         nonzero: usize,
-        scale: C64,
-        output: &mut [C64],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
     ) -> bool {
         let columns = || {
             (0..input.len())
-                .filter(|&c| input[c] != A::default())
+                .filter(|&c| input[c] != Complex::default())
                 .collect()
         };
         let shared = Self::shares_mask(terms);
@@ -1167,22 +1278,10 @@ impl Operator {
             })
         })
     }
-    /// Gather: each output row reads, for every flip mask `x`, the one source
-    /// amplitude at `ket ^ x`, with the exact sum of that mask's Pauli
-    /// coefficients (forbidden occupations cancel without roundoff leakage).
-    /// The terms are stored in `(x, z)` order, so a mask's strings are
-    /// contiguous. Rows are independent, so the rows split into contiguous
-    /// blocks across the context's threads, and every row's arithmetic is the
-    /// same whatever the thread count.
-    fn gather_terms<A: Amplitude>(
-        terms: &[Term],
-        basis: &Basis,
-        input: &[A],
-        scale: C64,
-        output: &mut [C64],
-    ) {
-        // Each mask's strings as `(z, coefficient * i^|x & z|)`, formed once per action.
-        let groups: Vec<(u64, Vec<(u64, C64)>)> = terms
+    /// Each flip mask's strings as `(z, coefficient * i^|x & z|)`, in `(x, z)` order, formed once
+    /// per action: the groups a gather sums over.
+    fn mask_groups(terms: &[Term<T>]) -> Vec<(u64, Vec<(u64, Complex<T>)>)> {
+        terms
             .chunk_by(|a, b| a.x == b.x)
             .map(|group| {
                 let phased = group
@@ -1191,26 +1290,50 @@ impl Operator {
                     .collect();
                 (group[0].x, phased)
             })
-            .collect();
+            .collect()
+    }
+    /// What a source amplitude adds to a gathered row: the mask's exact coefficient at the source
+    /// state `source` times the amplitude, nothing for a zero one. The one term of every gather.
+    #[inline]
+    fn gathered(
+        phased: &[(u64, Complex<T>)],
+        source: u64,
+        amplitude: Complex<T>,
+    ) -> Option<Complex<T>> {
+        (amplitude != Complex::default()).then(|| Self::summed(phased, source) * amplitude)
+    }
+    /// Gather: each output row reads, for every flip mask `x`, the one source
+    /// amplitude at `ket ^ x`, with the exact sum of that mask's Pauli
+    /// coefficients (forbidden occupations cancel without roundoff leakage).
+    /// The terms are stored in `(x, z)` order, so a mask's strings are
+    /// contiguous. Rows are independent, so the rows split into contiguous
+    /// blocks across the context's threads, and every row's arithmetic is the
+    /// same whatever the thread count.
+    fn gather_terms(
+        terms: &[Term<T>],
+        basis: &Basis,
+        input: &[Complex<T>],
+        scale: Complex<T>,
+        output: &mut [Complex<T>],
+    ) {
+        let groups = Self::mask_groups(terms);
         let rows = output.len();
-        let block = |start: usize, out: &mut [C64]| {
+        let block = |start: usize, out: &mut [Complex<T>]| {
             for (offset, value) in out.iter_mut().enumerate() {
                 let ket = if basis.full_register {
                     (start + offset) as u64
                 } else {
                     basis.indices.as_slice()[start + offset]
                 };
-                let mut sum = C64::default();
+                let mut sum = Complex::<T>::default();
                 for (x, phased) in &groups {
                     let source = ket ^ x;
                     let Some(column) = basis.index(source) else {
                         continue;
                     };
-                    let amplitude = input[column];
-                    if amplitude == A::default() {
-                        continue;
+                    if let Some(term) = Self::gathered(phased, source, input[column]) {
+                        sum += term;
                     }
-                    sum += Self::summed(phased, source) * amplitude.widen();
                 }
                 *value += scale * sum;
             }
@@ -1229,13 +1352,13 @@ impl Operator {
     /// modify. Every result is the one [`Self::apply_into`] gives on its own, on any thread count:
     /// this is the route for many Hamiltonian actions on sparse states, whose single action is a
     /// serial scatter that no row split can reproduce bit for bit.
-    pub fn apply_each<A: Amplitude, T: Send>(
+    pub fn apply_each<R: Send>(
         &self,
         basis: &Basis,
-        inputs: &[&[A]],
+        inputs: &[&[Complex<T>]],
         centered: bool,
-        finish: impl Fn(usize, &mut [C64]) -> T + Sync,
-    ) -> Result<Vec<T>> {
+        finish: impl Fn(usize, &mut [Complex<T>]) -> R + Sync,
+    ) -> Result<Vec<R>> {
         if self.n != basis.n || inputs.iter().any(|input| input.len() != basis.len()) {
             return Err(invalid("states must match the operator basis"));
         }
@@ -1253,10 +1376,17 @@ impl Operator {
             finish(k, out)
         })
     }
-    pub fn apply(&self, ctx: &Context, basis: &Basis, input: &[C64]) -> Result<Buffer<C64>> {
+    pub fn apply(
+        &self,
+        ctx: &Context,
+        basis: &Basis,
+        input: &[Complex<T>],
+    ) -> Result<Buffer<Complex<T>>> {
         if self.n != basis.n
             || input.len() != basis.len()
-            || input.iter().any(|c| !c.re.is_finite() || !c.im.is_finite())
+            || input
+                .iter()
+                .any(|c| !c.re.is_finite_value() || !c.im.is_finite_value())
         {
             return Err(invalid("state must be finite and match the operator basis"));
         }
@@ -1269,13 +1399,13 @@ impl Operator {
     /// share a flip mask `x` send column `c` to the one row `c ^ x`, so each mask contributes at
     /// most one entry per row and no two masks reach the same entry: nothing is summed twice and
     /// the storage is the result plus one row of scratch.
-    pub fn csr(&self, ctx: &Context, basis: &Basis) -> Result<Csr> {
+    pub fn csr(&self, ctx: &Context, basis: &Basis) -> Result<Csr<T>> {
         if self.n != basis.n {
             return Err(invalid("operator basis mismatch"));
         }
         let d = basis.len();
         let _scratch = ctx.reserve(product(&[self.terms.len(), 128])?)?;
-        let mut flips = BTreeMap::<u64, Vec<(u64, C64)>>::new();
+        let mut flips = BTreeMap::<u64, Vec<(u64, Complex<T>)>>::new();
         for t in &self.terms {
             flips.entry(t.x).or_default().push((t.z, t.amplitude(0)));
         }
@@ -1290,14 +1420,14 @@ impl Operator {
         let mut offsets = ctx.allocate(d.checked_add(1).ok_or(Error::Overflow)?)?;
         let mut columns = ctx.allocate(capacity)?;
         let mut values = ctx.allocate(capacity)?;
-        let mut row_entries: Vec<(usize, C64)> = Vec::with_capacity(flips.len());
+        let mut row_entries: Vec<(usize, Complex<T>)> = Vec::with_capacity(flips.len());
         let mut cursor = 0;
         for (row, &ket) in basis.indices.as_slice().iter().enumerate() {
             row_entries.clear();
             for (&flip, group) in &flips {
                 let source = ket ^ flip;
                 if let Some(column) = basis.index(source) {
-                    let value: C64 = group
+                    let value: Complex<T> = group
                         .iter()
                         .map(|&(z, coefficient)| {
                             if (z & source).count_ones() % 2 == 0 {
@@ -1306,8 +1436,8 @@ impl Operator {
                                 -coefficient
                             }
                         })
-                        .sum();
-                    if value.norm() > 1e-14 {
+                        .fold(Complex::default(), |sum, term| sum + term);
+                    if abs(value) > T::CANCELLED {
                         row_entries.push((column, value));
                     }
                 }
@@ -1327,7 +1457,7 @@ impl Operator {
             nnz: cursor,
         })
     }
-    pub fn dense(&self, ctx: &Context, basis: &Basis) -> Result<Buffer<C64>> {
+    pub fn dense(&self, ctx: &Context, basis: &Basis) -> Result<Buffer<Complex<T>>> {
         if self.n != basis.n {
             return Err(invalid("operator register mismatch"));
         }
@@ -1345,35 +1475,42 @@ impl Operator {
 }
 
 /// A matrix in compressed-row storage; the buffers can be longer than `nnz` entries.
-pub struct Csr {
+pub struct Csr<T: Scalar = f64> {
     pub offsets: Buffer<usize>,
     pub columns: Buffer<usize>,
-    pub values: Buffer<C64>,
+    pub values: Buffer<Complex<T>>,
     pub nnz: usize,
 }
 
 /// Certify A³ = -omega² A in the complete Pauli algebra before using the
 /// exact excitation-rotation polynomial. Other generators keep the general
 /// exponential action; no spectral assumption is made from a pool's name.
-fn rotation_frequency(ctx: &Context, terms: &[Term]) -> Option<f64> {
-    if terms.is_empty() || terms.len() > 16 || terms.iter().any(|t| t.coefficient.re != 0.) {
+fn rotation_frequency<T: Scalar>(ctx: &Context, terms: &[Term<T>]) -> Option<T> {
+    if terms.is_empty() || terms.len() > 16 || terms.iter().any(|t| t.coefficient.re != T::ZERO) {
         return None;
     }
     let _memory = ctx.reserve(terms.len().pow(3) * 128).ok()?;
-    let multiply = |a: &Term, b: &Term| {
+    let multiply = |a: &Term<T>, b: &Term<T>| {
         let paired = a.times(b);
         ((paired.x, paired.z), paired.coefficient)
     };
-    let mut square = BTreeMap::<(u64, u64), C64>::new();
+    let mut square = BTreeMap::<(u64, u64), Complex<T>>::new();
     for a in terms {
         for b in terms {
             let (key, value) = multiply(a, b);
             *square.entry(key).or_default() += value;
         }
     }
-    let norm = terms.iter().map(|t| t.coefficient.norm_sqr()).sum::<f64>();
-    let frequency_squared = square.values().map(C64::norm_sqr).sum::<f64>() / norm;
-    if !frequency_squared.is_finite() || frequency_squared <= 0. {
+    let norm = terms
+        .iter()
+        .map(|t| t.coefficient.norm_sqr())
+        .fold(-T::ZERO, |sum, term| sum + term);
+    let frequency_squared = square
+        .values()
+        .map(|c| c.norm_sqr())
+        .fold(-T::ZERO, |sum, term| sum + term)
+        / norm;
+    if !frequency_squared.is_finite_value() || frequency_squared <= T::ZERO {
         return None;
     }
     let mut residual: BTreeMap<_, _> = terms
@@ -1387,11 +1524,16 @@ fn rotation_frequency(ctx: &Context, terms: &[Term]) -> Option<f64> {
             *residual.entry(key).or_default() += value;
         }
     }
-    let error = residual.values().map(C64::norm_sqr).sum::<f64>().sqrt();
-    (error <= 1e-13 * frequency_squared * norm.sqrt()).then(|| frequency_squared.sqrt())
+    let error = residual
+        .values()
+        .map(|c| c.norm_sqr())
+        .fold(-T::ZERO, |sum, term| sum + term)
+        .root();
+    (error <= T::ROTATION_CERTIFICATE * frequency_squared * norm.root())
+        .then(|| frequency_squared.root())
 }
 
 mod basis;
 mod encoding;
 pub use basis::{choose, excitation_pool, excitation_pool_filtered, Basis, Generator};
-pub use encoding::Encoding;
+pub use encoding::{Encoding, Monomials, ProductWorkspace};

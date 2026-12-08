@@ -1,16 +1,17 @@
 use super::*;
 
-pub(super) fn solution_dict<'py>(
+pub(super) fn solution_dict<'py, T: Scalar>(
     py: Python<'py>,
-    result: mandacaru_quantum::SolveResult,
-) -> PyResult<Bound<'py, PyDict>> {
+    result: mandacaru_quantum::SolveResult<T>,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    Complex<T>: numpy::Element,
+{
     let out = PyDict::new(py);
-    out.set_item("energy_ha", result.energy)?;
-    out.set_item("reference_ha", result.reference)?;
-    out.set_item(
-        "parameters",
-        array(py, &[result.parameters.len()], result.parameters)?,
-    )?;
+    out.set_item("energy_ha", result.energy.report())?;
+    out.set_item("reference_ha", result.reference.report())?;
+    let parameters = reported(&result.parameters);
+    out.set_item("parameters", array(py, &[parameters.len()], parameters)?)?;
     // A register-free (shot-based) result carries no state vector, so the key is absent.
     let length = result.state.len();
     if length > 0 {
@@ -27,19 +28,19 @@ pub(super) fn solution_dict<'py>(
     out.set_item(
         "hessian",
         match result.hessian {
-            Some(h) => Some(array(py, &[operators, operators], h)?),
+            Some(h) => Some(array(py, &[operators, operators], reported(&h))?),
             None => None,
         },
     )?;
     out.set_item("notes", result.notes)?;
-    out.set_item("history_ha", result.history)?;
+    out.set_item("history_ha", reported(&result.history))?;
     out.set_item("optimizer_steps", result.optimizer_steps)?;
-    out.set_item("final_max_gradient", result.final_gradient)?;
+    out.set_item("final_max_gradient", result.final_gradient.report())?;
     out.set_item("elapsed_seconds", result.elapsed_seconds)?;
     if let Some(seed) = result.seed {
         let details = PyDict::new(py);
         details.set_item("kept", seed.kept)?;
-        details.set_item("energy_ha", seed.energy)?;
+        details.set_item("energy_ha", seed.energy.report())?;
         details.set_item("success", seed.success)?;
         details.set_item("message", seed.message)?;
         details.set_item("num_evaluations", seed.evaluations)?;
@@ -53,8 +54,52 @@ pub(super) fn solution_dict<'py>(
         .map(|it| {
             (
                 it.pool_index,
-                it.energy,
-                it.max_gradient,
+                it.energy.report(),
+                it.max_gradient.report(),
+                it.optimizer_steps,
+                it.num_evaluations,
+                it.success,
+                it.message,
+                it.num_parameters,
+            )
+        })
+        .collect();
+    out.set_item("iterations", iterations)?;
+    Ok(out)
+}
+
+/// The result of a solve on the slices of a group, in the shape of [`solution_dict`] of a
+/// register-free run: every number the ranks hold alike, and no state (a rank holds a slice of
+/// it, and no rank can read the rest).
+pub(super) fn shared_solution_dict<'py, T: Scalar>(
+    py: Python<'py>,
+    result: mandacaru_quantum::shared::SharedSolve<T>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("energy_ha", result.energy.report())?;
+    out.set_item("reference_ha", result.reference.report())?;
+    let parameters = reported(&result.parameters);
+    out.set_item("parameters", array(py, &[parameters.len()], parameters)?)?;
+    out.set_item("success", result.success)?;
+    out.set_item("message", result.message)?;
+    out.set_item("budget_stopped", false)?;
+    out.set_item("pruned", Vec::<usize>::new())?;
+    out.set_item("operators", result.labels)?;
+    out.set_item("indices", result.indices)?;
+    out.set_item("hessian", py.None())?;
+    out.set_item("notes", Vec::<String>::new())?;
+    out.set_item("history_ha", reported(&result.history))?;
+    out.set_item("optimizer_steps", result.optimizer_steps)?;
+    out.set_item("final_max_gradient", result.final_gradient.report())?;
+    out.set_item("elapsed_seconds", result.elapsed_seconds)?;
+    let iterations: Vec<_> = result
+        .iterations
+        .into_iter()
+        .map(|it| {
+            (
+                it.pool_index,
+                it.energy.report(),
+                it.max_gradient.report(),
                 it.optimizer_steps,
                 it.num_evaluations,
                 it.success,

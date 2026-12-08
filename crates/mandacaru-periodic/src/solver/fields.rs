@@ -1,15 +1,16 @@
 use super::*;
-use mandacaru_math::{fft::Fft3f32, storage::Precision};
-use num_complex::Complex32 as C32;
+use crate::real::PeriodicReal;
+use mandacaru_math::storage::Precision;
+use num_complex::{Complex, Complex32 as C32};
 
 pub(crate) enum GridFft {
     Float64(Fft3),
-    Float32(Fft3f32),
+    Float32(Fft3<f32>),
 }
 
 pub(crate) enum GridFftRef<'a> {
     Float64(&'a mut Fft3),
-    Float32(&'a mut Fft3f32),
+    Float32(&'a mut Fft3<f32>),
 }
 
 impl GridFftRef<'_> {
@@ -25,7 +26,7 @@ impl GridFft {
     pub(crate) fn for_crystal(c: &Crystal) -> Result<Self> {
         match c.precision {
             Precision::Float64 => Ok(Self::Float64(Fft3::new(&c.context, c.grid.index.shape())?)),
-            Precision::Float32 => Ok(Self::Float32(Fft3f32::new(
+            Precision::Float32 => Ok(Self::Float32(Fft3::<f32>::new(
                 &c.context,
                 c.grid.index.shape(),
             )?)),
@@ -40,7 +41,7 @@ impl GridFft {
     }
 }
 
-pub(crate) fn sym_field(c: &Crystal, field: &[f64], out: &mut [f64]) {
+pub(crate) fn sym_field<R: PeriodicReal>(c: &Crystal<R>, field: &[R], out: &mut [R]) {
     if c.permutations.is_empty() {
         out.copy_from_slice(field);
         return;
@@ -53,7 +54,7 @@ pub(crate) fn sym_field(c: &Crystal, field: &[f64], out: &mut [f64]) {
 /// operations (the setup, or a snapshot the loader checked against its permutations); flags that
 /// do not fit them would average the channels wrongly, so a crystal built by hand with such flags
 /// is an error, not a panic.
-pub(crate) fn spin_flips(c: &Crystal) -> Result<Option<&[bool]>> {
+pub(crate) fn spin_flips<R: PeriodicReal>(c: &Crystal<R>) -> Result<Option<&[bool]>> {
     let Some(flags) = c.spin_flip.as_deref() else {
         return Ok(None);
     };
@@ -76,7 +77,11 @@ pub(crate) fn spin_flips(c: &Crystal) -> Result<Option<&[bool]>> {
 /// `n_down(g r)` and the other way round, so channel `s` of the average sums channel `1 - s` at
 /// the image nodes of those operations. Without a flip every channel is [`sym_field`]'s average
 /// (the same additions in the same order).
-pub(crate) fn sym_spin_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+pub(crate) fn sym_spin_fields<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &[R],
+    out: &mut [R],
+) -> Result<()> {
     let n = c.grid.index.points();
     debug_assert!(fields.len() == out.len() && fields.len() % n == 0);
     let Some(flips) = spin_flips(c)? else {
@@ -91,14 +96,14 @@ pub(crate) fn sym_spin_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> R
             "a crystal that exchanges the spin channels symmetrizes exactly two fields",
         ));
     }
-    let count = c.permutations.len() as f64;
+    let count = R::constant(c.permutations.len() as f64);
     crate::node_map::walk(c.grid.index.shape(), &c.permutations, |k, images| {
         for s in 0..2 {
             out[s * n + k] = images
                 .iter()
                 .zip(flips)
                 .map(|(&p, &flip)| fields[(s ^ usize::from(flip)) * n + p])
-                .sum::<f64>()
+                .sum::<R>()
                 / count;
         }
     });
@@ -146,7 +151,9 @@ pub(crate) fn star_average(c: &Crystal) -> Result<Option<nalgebra::Matrix3<f64>>
 /// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
 /// nonempty (each entry maps axial vectors `m`, `v_spin`, `tau_vec`, `d_k` from the crystal
 /// frame to its star image).
-pub(crate) fn magnetic_axial_rotations(c: &Crystal) -> Result<Vec<nalgebra::Matrix3<f64>>> {
+pub(crate) fn magnetic_axial_rotations<R: PeriodicReal>(
+    c: &Crystal<R>,
+) -> Result<Vec<nalgebra::Matrix3<f64>>> {
     let description = c.description.as_ref().ok_or_else(|| {
         invalid("symmetrizing magnetic spinor fields requires the setup description")
     })?;
@@ -176,7 +183,11 @@ pub(crate) fn magnetic_axial_rotations(c: &Crystal) -> Result<Vec<nalgebra::Matr
 /// Symmetrizes a 4-component spinor Pauli field `[n_or_v0, mx_or_vx, my_or_vy, mz_or_vz]` (`4 * n`)
 /// under the magnetic little group: channel 0 as a scalar, channels 1..4 as an axial vector
 /// transformed by `sigma_TR * det(R) R` (`sigma_TR = -1` for anti-unitary `T * g`, `+1` for unitary `g`).
-pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+pub(crate) fn sym_pauli_fields<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &[R],
+    out: &mut [R],
+) -> Result<()> {
     let n = c.grid.index.points();
     if fields.len() != 4 * n || out.len() != 4 * n {
         return Err(invalid("spinor Pauli fields must match 4 * grid points"));
@@ -186,9 +197,11 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
         return Ok(());
     }
     sym_field(c, &fields[..n], &mut out[..n]);
-    let axial_t: Vec<nalgebra::Matrix3<f64>> = magnetic_axial_rotations(c)?
+    // The operations are those of the group, found on the geometry in float64: they join the
+    // scalar here.
+    let axial_t: Vec<nalgebra::Matrix3<R>> = magnetic_axial_rotations(c)?
         .into_iter()
-        .map(|m| m.transpose())
+        .map(|m| m.transpose().map(R::constant))
         .collect();
     crate::node_map::average_blocks(
         c.grid.index.shape(),
@@ -201,7 +214,7 @@ pub(crate) fn sym_pauli_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> 
 }
 pub(crate) fn reciprocal(c: &Crystal, fft: &mut GridFft, input: &[f64]) -> Result<Buffer<C64>> {
     match fft {
-        GridFft::Float64(fft) => reciprocal_c64(c, fft, input),
+        GridFft::Float64(fft) => reciprocal_in(c, fft, input),
         GridFft::Float32(fft) => {
             let out32 = reciprocal_c32(c, fft, input)?;
             let mut out = c.context.allocate::<C64>(out32.as_slice().len())?;
@@ -213,19 +226,26 @@ pub(crate) fn reciprocal(c: &Crystal, fft: &mut GridFft, input: &[f64]) -> Resul
     }
 }
 
-fn reciprocal_c64(c: &Crystal, fft: &mut Fft3, input: &[f64]) -> Result<Buffer<C64>> {
-    let mut out = c.context.allocate::<C64>(input.len())?;
+/// The reciprocal-space samples of a real field of the grid, with the crystal's phase and the
+/// volume element.
+fn reciprocal_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    input: &[R],
+) -> Result<Buffer<Complex<R>>> {
+    let mut out = c.context.allocate::<Complex<R>>(input.len())?;
     for (a, &b) in out.as_mut_slice().iter_mut().zip(input) {
-        *a = C64::new(b, 0.);
+        *a = Complex::new(b, R::ZERO);
     }
     fft.transform(out.as_mut_slice(), false)?;
+    let dv = R::constant(c.grid.index.dv());
     for (k, v) in out.as_mut_slice().iter_mut().enumerate() {
-        *v *= c.phase.as_slice()[k] * c.grid.index.dv();
+        *v *= c.phase.as_slice()[k].scale(dv);
     }
     Ok(out)
 }
 
-fn reciprocal_c32(c: &Crystal, fft: &mut Fft3f32, input: &[f64]) -> Result<Buffer<C32>> {
+fn reciprocal_c32(c: &Crystal, fft: &mut Fft3<f32>, input: &[f64]) -> Result<Buffer<C32>> {
     let mut out = c.context.allocate::<C32>(input.len())?;
     for (a, &b) in out.as_mut_slice().iter_mut().zip(input) {
         *a = C32::new(b as f32, 0.);
@@ -240,20 +260,26 @@ fn reciprocal_c32(c: &Crystal, fft: &mut Fft3f32, input: &[f64]) -> Result<Buffe
     Ok(out)
 }
 
-fn inverse_c64(c: &Crystal, fft: &mut Fft3, input: &[C64]) -> Result<Buffer<f64>> {
-    let mut out = c.context.allocate::<C64>(input.len())?;
+/// The real field of the grid of reciprocal-space samples (the inverse of [`reciprocal_in`]).
+fn inverse_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    input: &[Complex<R>],
+) -> Result<Buffer<R>> {
+    let mut out = c.context.allocate::<Complex<R>>(input.len())?;
+    let dv = R::constant(c.grid.index.dv());
     for (k, value) in input.iter().enumerate() {
-        out.as_mut_slice()[k] = value * c.phase.as_slice()[k].conj() / c.grid.index.dv();
+        out.as_mut_slice()[k] = value * c.phase.as_slice()[k].conj() / dv;
     }
     fft.transform(out.as_mut_slice(), true)?;
-    let mut real = c.context.allocate::<f64>(input.len())?;
+    let mut real = c.context.allocate::<R>(input.len())?;
     for (r, v) in real.as_mut_slice().iter_mut().zip(out.as_slice()) {
         *r = v.re;
     }
     Ok(real)
 }
 
-fn inverse_c32(c: &Crystal, fft: &mut Fft3f32, input: &[C32]) -> Result<Buffer<f64>> {
+fn inverse_c32(c: &Crystal, fft: &mut Fft3<f32>, input: &[C32]) -> Result<Buffer<f64>> {
     let mut out = c.context.allocate::<C32>(input.len())?;
     let inv_dv = 1.0 / c.grid.index.dv();
     for (k, &value) in input.iter().enumerate() {
@@ -269,59 +295,84 @@ fn inverse_c32(c: &Crystal, fft: &mut Fft3f32, input: &[C32]) -> Result<Buffer<f
     Ok(real)
 }
 
-enum SpectralWork {
-    Float64(Buffer<C64>),
-    Float32(Buffer<C32>),
+/// The crystal's spectral derivative as a [`GradientOperator`] in the scalar `R` (one complex
+/// work field of the grid).
+pub(crate) struct SpectralIn<'a, R: PeriodicReal> {
+    c: &'a Crystal<R>,
+    fft: &'a mut Fft3<R>,
+    work: Buffer<Complex<R>>,
 }
 
-/// The crystal's spectral derivative as a [`GradientOperator`] (one complex work field).
-pub(crate) struct Spectral<'a> {
-    c: &'a Crystal,
-    fft: GridFftRef<'a>,
-    work: SpectralWork,
+impl<'a, R: PeriodicReal> SpectralIn<'a, R> {
+    pub(crate) fn new(c: &'a Crystal<R>, fft: &'a mut Fft3<R>) -> Result<Self> {
+        let work = c.context.allocate::<Complex<R>>(c.grid.index.points())?;
+        Ok(Self { c, fft, work })
+    }
+}
+
+impl<R: PeriodicReal> GradientOperator<R> for SpectralIn<'_, R> {
+    fn derivative(&mut self, field: &[R], axis: usize, out: &mut [R]) -> Result<()> {
+        let n = self.c.grid.index.points();
+        if field.len() != n || out.len() != n {
+            return Err(invalid("derivative buffer lengths must match grid"));
+        }
+        let work = self.work.as_mut_slice();
+        for (k, value) in field.iter().enumerate() {
+            work[k] = Complex::new(*value, R::ZERO);
+        }
+        self.fft.transform(work, false)?;
+        for (k, w) in work.iter_mut().enumerate() {
+            *w *= Complex::new(R::ZERO, self.c.xc_wave.as_slice()[axis * n + k]);
+        }
+        self.fft.transform(work, true)?;
+        for k in 0..n {
+            out[k] = work[k].re;
+        }
+        Ok(())
+    }
+}
+
+/// The crystal's spectral derivative of a crystal whose grid fields are float64 buffers: in
+/// float64 the generic [`SpectralIn`], in the float32 twin (float32 transforms on float64
+/// fields) its own work field.
+pub(crate) enum Spectral<'a> {
+    Float64(SpectralIn<'a, f64>),
+    Float32 {
+        c: &'a Crystal,
+        fft: &'a mut Fft3<f32>,
+        work: Buffer<C32>,
+    },
 }
 
 impl<'a> Spectral<'a> {
     pub(crate) fn new(c: &'a Crystal, fft: GridFftRef<'a>) -> Result<Self> {
-        let n = c.grid.index.points();
-        let work = match fft {
-            GridFftRef::Float64(_) => SpectralWork::Float64(c.context.allocate::<C64>(n)?),
-            GridFftRef::Float32(_) => SpectralWork::Float32(c.context.allocate::<C32>(n)?),
-        };
-        Ok(Self { c, fft, work })
+        Ok(match fft {
+            GridFftRef::Float64(fft) => Self::Float64(SpectralIn::new(c, fft)?),
+            GridFftRef::Float32(fft) => Self::Float32 {
+                c,
+                fft,
+                work: c.context.allocate::<C32>(c.grid.index.points())?,
+            },
+        })
     }
 }
 
 impl GradientOperator for Spectral<'_> {
     fn derivative(&mut self, field: &[f64], axis: usize, out: &mut [f64]) -> Result<()> {
-        let n = self.c.grid.index.points();
-        if field.len() != n || out.len() != n {
-            return Err(invalid("derivative buffer lengths must match grid"));
-        }
-        match (&mut self.fft, &mut self.work) {
-            (GridFftRef::Float64(fft), SpectralWork::Float64(work)) => {
-                let work = work.as_mut_slice();
-                for (k, value) in field.iter().enumerate() {
-                    work[k] = C64::new(*value, 0.);
+        match self {
+            Self::Float64(operator) => operator.derivative(field, axis, out),
+            Self::Float32 { c, fft, work } => {
+                let n = c.grid.index.points();
+                if field.len() != n || out.len() != n {
+                    return Err(invalid("derivative buffer lengths must match grid"));
                 }
-                fft.transform(work, false)?;
-                for (k, w) in work.iter_mut().enumerate() {
-                    *w *= C64::new(0., self.c.xc_wave.as_slice()[axis * n + k]);
-                }
-                fft.transform(work, true)?;
-                for k in 0..n {
-                    out[k] = work[k].re;
-                }
-                Ok(())
-            }
-            (GridFftRef::Float32(fft), SpectralWork::Float32(work)) => {
                 let work = work.as_mut_slice();
                 for (k, value) in field.iter().enumerate() {
                     work[k] = C32::new(*value as f32, 0.);
                 }
                 fft.transform(work, false)?;
                 for (k, w) in work.iter_mut().enumerate() {
-                    *w *= C32::new(0., self.c.xc_wave.as_slice()[axis * n + k] as f32);
+                    *w *= C32::new(0., c.xc_wave.as_slice()[axis * n + k] as f32);
                 }
                 fft.transform(work, true)?;
                 for k in 0..n {
@@ -329,15 +380,56 @@ impl GradientOperator for Spectral<'_> {
                 }
                 Ok(())
             }
-            _ => Err(invalid("spectral work buffer precision mismatch")),
         }
     }
 }
 
-pub(super) struct Electro {
-    pub(super) potential: Buffer<f64>,
-    pub(super) moments: Buffer<C64>,
+pub(super) struct Electro<R = f64> {
+    pub(super) potential: Buffer<R>,
+    pub(super) moments: Buffer<Complex<R>>,
 }
+
+/// The energy of the charge `rho` and the moments `q` in the crystal's electrostatic model: the
+/// ionic and constant terms, the Hartree and ion-density cross terms in reciprocal space, and the
+/// on-site terms of the moment tables.
+pub(crate) fn electrostatic_energy_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    q: &[Complex<R>],
+) -> Result<R> {
+    let n = c.grid.index.points();
+    let h = c.channels;
+    let volume = R::constant(n as f64) * R::constant(c.grid.index.dv());
+    let half = R::constant(0.5);
+    let mut energy = c.eion + c.ion_constant;
+    let rho = reciprocal_in(c, fft, rho)?;
+    let mut hats = c.context.allocate::<Complex<R>>(n)?;
+    let mut staged = c.context.allocate::<Complex<R>>(n)?;
+    for (a, &charge) in q.iter().enumerate().take(h) {
+        let table = R::rows(&c.hats, a * n, staged.as_mut_slice())?;
+        for k in 0..n {
+            hats.as_mut_slice()[k] += charge * table[k];
+        }
+    }
+    for k in 0..n {
+        energy += c.kernel.as_slice()[k]
+            * (half * rho.as_slice()[k].norm_sqr()
+                + (rho.as_slice()[k].conj() * (hats.as_slice()[k] + c.ion.as_slice()[k])).re)
+            / volume;
+    }
+    for a in 0..h {
+        let uq = (0..h)
+            .map(|b| c.u.as_slice()[a * h + b] * q[b])
+            .sum::<Complex<R>>();
+        energy += (q[a].conj().scale(half) * uq
+            + q[a].conj() * c.uion.as_slice()[a]
+            + q[a] * c.linear.as_slice()[a])
+            .re;
+    }
+    Ok(energy)
+}
+
 pub(crate) fn electrostatic_energy(
     c: &Crystal,
     fft: &mut GridFft,
@@ -349,24 +441,7 @@ pub(crate) fn electrostatic_energy(
     let volume = n as f64 * c.grid.index.dv();
     let mut energy = c.eion + c.ion_constant;
     match fft {
-        GridFft::Float64(fft) => {
-            let rho = reciprocal_c64(c, fft, rho)?;
-            let mut hats = c.context.allocate::<C64>(n)?;
-            let mut staged = c.context.allocate::<C64>(n)?;
-            for (a, &charge) in q.iter().enumerate().take(h) {
-                let table = c.hats.slice(a * n, staged.as_mut_slice())?;
-                for k in 0..n {
-                    hats.as_mut_slice()[k] += charge * table[k];
-                }
-            }
-            for k in 0..n {
-                energy += c.kernel.as_slice()[k]
-                    * (0.5 * rho.as_slice()[k].norm_sqr()
-                        + (rho.as_slice()[k].conj() * (hats.as_slice()[k] + c.ion.as_slice()[k]))
-                            .re)
-                    / volume;
-            }
-        }
+        GridFft::Float64(fft) => return electrostatic_energy_in(c, fft, rho, q),
         GridFft::Float32(fft) => {
             let rho = reciprocal_c32(c, fft, rho)?;
             let mut hats = c.context.allocate::<C32>(n)?;
@@ -404,6 +479,50 @@ pub(crate) fn electrostatic_energy(
     }
     Ok(energy)
 }
+
+/// The electrostatic potential on the grid of the charge `rho` and the moments `q`, and the
+/// moment potentials the tables turn it into.
+pub(super) fn electrostatic_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    q: &[Complex<R>],
+) -> Result<Electro<R>> {
+    let n = c.grid.index.points();
+    let h = c.channels;
+    let volume = R::constant(n as f64) * R::constant(c.grid.index.dv());
+    let mut moments = c.context.allocate::<Complex<R>>(h)?;
+    let rho = reciprocal_in(c, fft, rho)?;
+    let mut hats = c.context.allocate::<Complex<R>>(n)?;
+    // One channel at a time: a stack on disk is read into this one reusable row.
+    let mut staged = c.context.allocate::<Complex<R>>(n)?;
+    let mut potential = c.context.allocate::<Complex<R>>(n)?;
+    for (a, &charge) in q.iter().enumerate().take(h) {
+        let table = R::rows(&c.hats, a * n, staged.as_mut_slice())?;
+        for k in 0..n {
+            hats.as_mut_slice()[k] += charge * table[k];
+        }
+        moments.as_mut_slice()[a] = (0..n)
+            .map(|k| rho.as_slice()[k].conj().scale(c.kernel.as_slice()[k]) * table[k])
+            .sum::<Complex<R>>()
+            / volume;
+    }
+    for k in 0..n {
+        potential.as_mut_slice()[k] =
+            (rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k])
+                .scale(c.kernel.as_slice()[k]);
+    }
+    let potential = inverse_in(c, fft, potential.as_slice())?;
+    for a in 0..h {
+        moments.as_mut_slice()[a] += (0..h)
+            .map(|b| q[b].conj() * c.u.as_slice()[b * h + a])
+            .sum::<Complex<R>>()
+            + c.uion.as_slice()[a].conj()
+            + c.linear.as_slice()[a];
+    }
+    Ok(Electro { potential, moments })
+}
+
 pub(super) fn electrostatic(
     c: &Crystal,
     fft: &mut GridFft,
@@ -415,28 +534,7 @@ pub(super) fn electrostatic(
     let volume = n as f64 * c.grid.index.dv();
     let mut moments = c.context.allocate::<C64>(h)?;
     let potential = match fft {
-        GridFft::Float64(fft) => {
-            let rho = reciprocal_c64(c, fft, rho)?;
-            let mut hats = c.context.allocate::<C64>(n)?;
-            // One channel at a time: a stack on disk is read into this one reusable row.
-            let mut staged = c.context.allocate::<C64>(n)?;
-            let mut potential = c.context.allocate::<C64>(n)?;
-            for (a, &charge) in q.iter().enumerate().take(h) {
-                let table = c.hats.slice(a * n, staged.as_mut_slice())?;
-                for k in 0..n {
-                    hats.as_mut_slice()[k] += charge * table[k];
-                }
-                moments.as_mut_slice()[a] = (0..n)
-                    .map(|k| c.kernel.as_slice()[k] * rho.as_slice()[k].conj() * table[k])
-                    .sum::<C64>()
-                    / volume;
-            }
-            for k in 0..n {
-                potential.as_mut_slice()[k] = c.kernel.as_slice()[k]
-                    * (rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k]);
-            }
-            inverse_c64(c, fft, potential.as_slice())?
-        }
+        GridFft::Float64(fft) => return electrostatic_in(c, fft, rho, q),
         GridFft::Float32(fft) => {
             let rho = reciprocal_c32(c, fft, rho)?;
             let mut hats = c.context.allocate::<C32>(n)?;
@@ -461,16 +559,10 @@ pub(super) fn electrostatic(
                     / volume;
             }
             for k in 0..n {
-                let r = C64::new(
-                    f64::from(rho.as_slice()[k].re),
-                    f64::from(rho.as_slice()[k].im),
-                );
-                let h_val = C64::new(
-                    f64::from(hats.as_slice()[k].re),
-                    f64::from(hats.as_slice()[k].im),
-                );
-                let val = c.kernel.as_slice()[k] * (r + h_val + c.ion.as_slice()[k]);
-                potential.as_mut_slice()[k] = C32::new(val.re as f32, val.im as f32);
+                let ion = c.ion.as_slice()[k];
+                let charge =
+                    rho.as_slice()[k] + hats.as_slice()[k] + C32::new(ion.re as f32, ion.im as f32);
+                potential.as_mut_slice()[k] = charge * (c.kernel.as_slice()[k] as f32);
             }
             inverse_c32(c, fft, potential.as_slice())?
         }
@@ -495,10 +587,10 @@ pub(crate) fn exchange_correlation(
     }
     crate::fields::evaluate_with(c, fft.as_ref(), rho, tau, c.spins)
 }
-pub(crate) struct LocalPotential {
-    pub(crate) local: Buffer<f64>,
-    pub(crate) moments: Buffer<C64>,
-    pub(crate) kinetic: Option<Buffer<f64>>,
+pub(crate) struct LocalPotential<R = f64> {
+    pub(crate) local: Buffer<R>,
+    pub(crate) moments: Buffer<Complex<R>>,
+    pub(crate) kinetic: Option<Buffer<R>>,
 }
 pub(crate) fn local_potential(
     c: &Crystal,
@@ -509,6 +601,65 @@ pub(crate) fn local_potential(
 ) -> Result<LocalPotential> {
     let terms = exchange_correlation(c, fft, rho, tau)?;
     local_potential_with(c, fft, rho, q, terms.potential, terms.kinetic_potential)
+}
+/// [`local_potential_with`] in the scalar `R` of the crystal: the electrostatics of `rho` and `q`
+/// added to the exchange-correlation potentials and every channel symmetrized.
+pub(crate) fn local_potential_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    q: &[Complex<R>],
+    xc: Buffer<R>,
+    kinetic: Option<Buffer<R>>,
+) -> Result<LocalPotential<R>> {
+    let n = c.grid.index.points();
+    let mut total = c.context.allocate::<R>(n)?;
+    for k in 0..n {
+        total.as_mut_slice()[k] = if c.spinor {
+            rho[k]
+        } else {
+            (0..c.spins).map(|s| rho[s * n + k]).sum()
+        };
+    }
+    let electro = electrostatic_in(c, fft, total.as_slice(), q)?;
+    let (mut xc, mut kinetic) = (xc, kinetic);
+    if c.spinor && !c.time_reversal {
+        let mut work = c.context.allocate::<R>(4 * n)?;
+        work.as_mut_slice().copy_from_slice(xc.as_slice());
+        for k in 0..n {
+            work.as_mut_slice()[k] += electro.potential.as_slice()[k];
+        }
+        sym_pauli_fields(c, work.as_slice(), xc.as_mut_slice())?;
+        if let Some(v) = &mut kinetic {
+            work.as_mut_slice().copy_from_slice(v.as_slice());
+            sym_pauli_fields(c, work.as_slice(), v.as_mut_slice())?;
+        }
+    } else {
+        // Every channel's potential is complete before any is averaged: a spin flip averages
+        // the two channels with each other.
+        let channels = c.field_channels();
+        let mut work = c.context.allocate::<R>(channels * n)?;
+        for s in 0..channels {
+            for k in 0..n {
+                work.as_mut_slice()[s * n + k] = xc.as_slice()[s * n + k]
+                    + if !c.spinor || s == 0 {
+                        electro.potential.as_slice()[k]
+                    } else {
+                        R::ZERO
+                    };
+            }
+        }
+        sym_spin_fields(c, work.as_slice(), xc.as_mut_slice())?;
+        if let Some(v) = &mut kinetic {
+            work.as_mut_slice().copy_from_slice(v.as_slice());
+            sym_spin_fields(c, work.as_slice(), v.as_mut_slice())?;
+        }
+    }
+    Ok(LocalPotential {
+        local: xc,
+        moments: electro.moments,
+        kinetic,
+    })
 }
 /// [`local_potential`] with the exchange-correlation potentials `xc` (and a meta-GGA's kinetic
 /// ones) given: the electrostatics of `rho` and `q` added and the fields symmetrized. The
@@ -521,6 +672,9 @@ pub(crate) fn local_potential_with(
     xc: Buffer<f64>,
     kinetic: Option<Buffer<f64>>,
 ) -> Result<LocalPotential> {
+    if let GridFft::Float64(fft) = fft {
+        return local_potential_in(c, fft, rho, q, xc, kinetic);
+    }
     let n = c.grid.index.points();
     let mut total = c.context.allocate::<f64>(n)?;
     for k in 0..n {

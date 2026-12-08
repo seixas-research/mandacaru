@@ -1,5 +1,5 @@
-//! The scope of the crystal's analytic derivatives, one list for the force and the stress
-//! (REFACTOR P5). [`forces`] and [`stress`] refuse a crystal the engines do not differentiate,
+//! The scope of the crystal's analytic derivatives, one list for the force and the stress.
+//! [`forces`] and [`stress`] refuse a crystal the engines do not differentiate,
 //! from the crystal itself; [`check_request`] is the provider-level guard both engines run on
 //! the request of any provider (the crystal's or a test's).
 //!
@@ -9,7 +9,7 @@
 //! - a hybrid without the PAW spheres of its sites block;
 //! - more than two spin channels;
 //! - a k mesh reduced by space-group symmetry whose operations the snapshot does not carry
-//!   ([`reduced_mesh`]; with them the engines average the k-sum over the group, CF-6).
+//!   ([`reduced_mesh`]; with them the engines average the k-sum over the group).
 //!
 //! A DFT+U crystal, a collinear spin-polarized crystal and a spinor, magnetic or not, hybrid or
 //! not, are differentiated; with a hybrid the +U layer is differentiated for the collinear
@@ -76,7 +76,7 @@ fn require(c: &Crystal, derivative: Derivative) -> Result<()> {
 }
 
 /// The provider-level guard of both engines: an unknown functional raises. Every known
-/// functional is differentiated (a meta-GGA through P6/E6, spinor included; rVV10 needs no term
+/// functional is differentiated (a meta-GGA through its kinetic-density terms, spinor included; rVV10 needs no term
 /// of its own: its kernel depends on the positions only through the density, and its partials join
 /// the semilocal ones in `v_xc`, which the Local and core terms contract). Single-precision
 /// crystals widen their per-k orbital samples to float64 on the fly during contraction.

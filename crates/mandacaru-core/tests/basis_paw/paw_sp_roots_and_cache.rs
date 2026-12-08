@@ -1,4 +1,4 @@
-//! Fast integration tests for Wave W2.5 (`PAW_PLAN.md` `RD6.6` & `PAW_SAGA.md` §14.4, §16):
+//! Fast integration tests of two PAW generation helpers:
 //! 1. `s`/`p` partial-wave nodal vs. nodeless root diagnostic (`diagnose::sp_roots`).
 //! 2. Optional content-keyed disk cache for reference-atom solves (`solve_reference_cached`) with
 //!    exact bit-for-bit parity.

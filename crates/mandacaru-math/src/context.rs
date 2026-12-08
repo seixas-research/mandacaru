@@ -58,6 +58,57 @@ struct Memory {
     archived: AtomicUsize,
     used: AtomicUsize,
     peak: AtomicUsize,
+    /// The holders of memory kept only to be reused ([`Reclaim`]), asked to give it back when a
+    /// reservation would not fit.
+    reclaimable: Mutex<Vec<std::sync::Weak<dyn Reclaim>>>,
+    /// The part of `used` the holders keep for reuse ([`Reservation::make_reclaimable`]).
+    reclaimable_bytes: AtomicUsize,
+}
+
+impl Memory {
+    /// Asks every holder to give back what it keeps for reuse; the bytes released. The holders
+    /// are asked outside the registry's lock.
+    fn reclaim(&self) -> usize {
+        // Holders give back only what they marked reclaimable: with nothing marked there is
+        // nothing to ask for, and a refused reserve allocates nothing while no reservation is
+        // marked.
+        if self.reclaimable_bytes.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let holders: Vec<Arc<dyn Reclaim>> = {
+            let Ok(mut registered) = self.reclaimable.lock() else {
+                return 0;
+            };
+            registered.retain(|holder| holder.strong_count() > 0);
+            registered
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        holders.iter().map(|holder| holder.reclaim()).sum()
+    }
+}
+
+/// Memory a holder keeps only to reuse it later (a result held for the next call that asks for
+/// the same thing): its reservation is the holder's own, and the context takes it back, through
+/// [`Reclaim::reclaim`], when another reservation would not fit, so that keeping it never makes
+/// a call that fits without it fail. `reclaim` is called from whichever thread is reserving,
+/// holding none of the context's locks. Holders are asked only while some reservation is marked
+/// ([`Context::memory_reclaimable`] above zero): a context with nothing marked asks none of them,
+/// so a holder that is enrolled with nothing marked is never called, and what it holds
+/// unmarked is never taken back.
+///
+/// The guarantee is the holder's: the context counts as free ([`Context::memory_used`],
+/// [`Context::free_budget_bytes`], [`Context::check_lanes`]) every byte of a reservation marked
+/// [`Reservation::make_reclaimable`], so a holder must give back, from the moment it marks one,
+/// everything it marked. A holder that never holds its lock across a reservation waits for the
+/// lock and keeps that promise. A holder whose lock may be held by the very thread that is
+/// reserving must use `try_lock` and give back nothing when it is busy; it keeps the promise only
+/// when it is not busy, and a reservation that relied on its bytes is then refused as before
+/// (`Error::Budget`), never served wrongly.
+pub trait Reclaim: Send + Sync {
+    /// Gives back what can be given back now and returns the bytes released (0 when none).
+    fn reclaim(&self) -> usize;
 }
 
 /// A shared, calculation-scoped allocation budget, independent of Python.
@@ -67,6 +118,10 @@ pub struct Context {
     /// The `auto` layout: the processors, `kpts = bands = 1` in `layout`, spread over the
     /// k-point tasks of each region (see [`Context::with_auto_layout`]).
     auto: bool,
+    /// Whether the float32 kernels may run on the system device ([`Context::device`]).
+    device: bool,
+    /// The device kernels this calculation has run ([`Context::device_report`]).
+    device_use: Arc<crate::device::DeviceUse>,
     memory: Arc<Memory>,
     workers: Arc<WorkerStats>,
     execution: Arc<Mutex<()>>,
@@ -127,10 +182,31 @@ unsafe impl Executor for PoolExecutor {
 pub struct Reservation {
     memory: Arc<Memory>,
     bytes: usize,
+    /// Held by a [`Reclaim`] holder ([`Reservation::make_reclaimable`]): counted as free by
+    /// [`Context::memory_used`] and [`Context::free_budget_bytes`], since the context takes it
+    /// back when a reservation needs it.
+    reclaimable: bool,
 }
 impl Reservation {
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+    /// Marks these bytes as kept only for reuse, so that the context counts them as free
+    /// ([`Context::memory_used`], [`Context::free_budget_bytes`], [`Context::check_lanes`]) and
+    /// takes them back when a reservation would not fit. Call it only once the reservation is in
+    /// the hands of an enrolled [`Reclaim`] holder that gives it up in `reclaim` (a holder that
+    /// marks it under its own lock cannot be asked before it holds it): a byte counted free that
+    /// no holder can give back would let a region be sized for memory that is not there. The
+    /// bytes count as used until this returns, never the other way round.
+    pub fn make_reclaimable(&mut self) {
+        if !self.reclaimable {
+            self.reclaimable = true;
+            // After `used` rose, and `memory_used` reads the two consistently: never more free
+            // than there is.
+            self.memory
+                .reclaimable_bytes
+                .fetch_add(self.bytes, Ordering::AcqRel);
+        }
     }
     /// Release unused workspace capacity while continuously accounting for
     /// storage retained by a result. This operation cannot grow a reservation.
@@ -140,15 +216,52 @@ impl Reservation {
                 "cannot grow a memory reservation with shrink_to".into(),
             ));
         }
+        // The reclaimable count falls before the total does, so a reader never sees more free
+        // than there is (`Context::memory_used` rereads until the two agree).
+        if self.reclaimable {
+            self.memory
+                .reclaimable_bytes
+                .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        }
         self.memory
             .used
             .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
         self.bytes = bytes;
         Ok(())
     }
+    /// Takes `other`'s bytes into this reservation, which then holds both (a store that grows in
+    /// steps reserves each step before it allocates it and keeps one reservation for the whole).
+    /// The two must belong to one context, or the call is refused (an error, not a panic) and
+    /// `other`, consumed by the call, gives its bytes back to its own context; the bytes keep this
+    /// reservation's reclaimable mark.
+    pub fn absorb(&mut self, mut other: Reservation) -> Result<()> {
+        if !Arc::ptr_eq(&self.memory, &other.memory) {
+            return Err(Error::Invalid(
+                "reservations of two contexts cannot be absorbed into one".into(),
+            ));
+        }
+        let bytes = std::mem::take(&mut other.bytes);
+        if other.reclaimable {
+            self.memory
+                .reclaimable_bytes
+                .fetch_sub(bytes, Ordering::AcqRel);
+        }
+        if self.reclaimable {
+            self.memory
+                .reclaimable_bytes
+                .fetch_add(bytes, Ordering::AcqRel);
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.reclaimable {
+            self.memory
+                .reclaimable_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
         self.memory.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
@@ -213,9 +326,17 @@ impl<T> Lazy<T> {
 }
 
 /// The worker count a context takes when none is requested: `MANDACARU_NUM_THREADS`, then
-/// `OMP_NUM_THREADS`, then the parallelism the operating system offers this process.
+/// `OMP_NUM_THREADS`, then the parallelism the operating system offers this process divided by
+/// the ranks of a launch that share this node ([`share_node_threads`]).
 pub fn default_threads() -> usize {
     mandacaru_kernels::runtime::thread_count()
+}
+
+/// Records that `ranks` ranks of a launch run on this node: the automatic worker count of each
+/// is then its share of the node's hardware threads, not all of them. Called once by the group
+/// that starts the ranks, before any context takes the automatic count.
+pub fn share_node_threads(ranks: usize) {
+    mandacaru_kernels::runtime::share_node(ranks);
 }
 
 /// The hardware threads this process may run on, whatever the environment asks for: the width at
@@ -272,12 +393,16 @@ impl Context {
                 threads,
             },
             auto: false,
+            device: true,
+            device_use: Arc::default(),
             memory: Arc::new(Memory {
                 limit: memory_bytes,
                 offload: offload_bytes,
                 archived: AtomicUsize::new(0),
                 used: AtomicUsize::new(0),
                 peak: AtomicUsize::new(0),
+                reclaimable: Mutex::new(Vec::new()),
+                reclaimable_bytes: AtomicUsize::new(0),
             }),
             executor: Arc::new(PoolExecutor {
                 id: Arc::as_ptr(&execution) as usize,
@@ -291,6 +416,57 @@ impl Context {
             pool,
             stages: Arc::default(),
         })
+    }
+    /// This context with the device off: every float32 kernel runs on the host. A calculation
+    /// that must give the same bits on a machine without a device asks for it.
+    pub fn without_device(mut self) -> Self {
+        self.device = false;
+        self
+    }
+    /// The system device the float32 kernels of large shapes run on (Metal on Apple silicon), or
+    /// `None` on a machine without one or in a context [`without_device`](Self::without_device).
+    /// It is opened on the first call in the process.
+    pub fn device(&self) -> Option<&'static mandacaru_gpu::Device> {
+        if self.device {
+            mandacaru_gpu::Device::system()
+        } else {
+            None
+        }
+    }
+    /// The name of [`Context::device`].
+    pub fn device_name(&self) -> Option<&'static str> {
+        self.device().map(mandacaru_gpu::Device::name)
+    }
+    /// Counts one run of a device kernel.
+    pub(crate) fn note_device(&self, kernel: crate::device::Kernel) {
+        self.device_use.note(kernel);
+    }
+    /// Counts one run of a device kernel of a crate above this one (the state-vector kernels).
+    pub fn note_device_rotation(&self) {
+        self.device_use.note(crate::device::Kernel::Rotation);
+    }
+    /// Counts one run of the device's overlap kernel.
+    pub fn note_device_overlap(&self) {
+        self.device_use.note(crate::device::Kernel::Overlap);
+    }
+    /// The `device` line of the run log's `[PERFORMANCE]` block: the device the float32 kernels
+    /// ran on and what ran there, or why none did.
+    pub fn device_report(&self) -> String {
+        let Some(name) = self.device_name() else {
+            return if self.device {
+                "not used (no Metal device on this machine)".to_string()
+            } else {
+                "not used (switched off for this calculation)".to_string()
+            };
+        };
+        let [products, transforms, solves, rotations, overlaps] = self.device_use.counts();
+        if products + transforms + solves + rotations + overlaps == 0 {
+            return format!("{name} (Metal), no kernel ran on it");
+        }
+        format!(
+            "{name} (Metal): {products} matrix products, {transforms} transforms, {solves} \
+             Poisson solves, {rotations} rotations, {overlaps} overlaps"
+        )
     }
     /// This context with its processors arranged as `kpts x bands x threads`, `threads` being the
     /// worker count it was created with. Call it before the context is shared: its pool is
@@ -374,7 +550,9 @@ impl Context {
     /// The workers a kernel called from this thread may use: the processor count outside any
     /// parallel region, the share of one task inside a region of [`Context::map_tasks`] or
     /// [`Context::run_lanes`]. Every kernel sizes its workers by it, so a task never takes more
-    /// than its share.
+    /// than its share. Inside a lane the regions a kernel opens still run on the lane's own
+    /// thread ([`Context::run`] gives a lane no executor), so the share bounds the kernel's
+    /// partition, not the threads it starts.
     pub fn width(&self) -> usize {
         scope_of(self.id()).map_or(self.layout.workers(), |scope| scope.width)
     }
@@ -411,8 +589,23 @@ impl Context {
     pub fn scratch(&self) -> &Arc<ScratchDir> {
         &self.scratch
     }
+    /// The bytes reserved that no reservation can take back: what a [`Reclaim`] holder keeps for
+    /// reuse ([`Context::memory_reclaimable`]) is not counted, since it is free to whoever asks.
     pub fn memory_used(&self) -> usize {
-        self.memory.used.load(Ordering::Acquire)
+        // `used` and the reclaimable count are two counters that change one after the other
+        // (the count rises after `used` and falls before it), so the pair read while the count
+        // is steady is exact, and any other reading is of more used than there is, never less.
+        loop {
+            let reclaimable = self.memory.reclaimable_bytes.load(Ordering::Acquire);
+            let used = self.memory.used.load(Ordering::Acquire);
+            if reclaimable == self.memory.reclaimable_bytes.load(Ordering::Acquire) {
+                return used.saturating_sub(reclaimable);
+            }
+        }
+    }
+    /// The bytes reserved by [`Reclaim`] holders for reuse ([`Reservation::make_reclaimable`]).
+    pub fn memory_reclaimable(&self) -> usize {
+        self.memory.reclaimable_bytes.load(Ordering::Acquire)
     }
     pub fn memory_peak(&self) -> usize {
         self.memory.peak.load(Ordering::Acquire)
@@ -539,7 +732,7 @@ impl Context {
     /// context's pool (on the calling thread without one, or with one entry). Each lane runs as
     /// one counted worker for this context with the width `width() / lanes of the level` (at
     /// least one), so a nested [`Context::run`] re-enters instead of waiting for the context and
-    /// the kernels it calls take only that share. Returns the first error by lane order.
+    /// runs its regions on the lane's own thread. Returns the first error by lane order.
     pub fn run_lanes<S: Send>(
         &self,
         level: Level,
@@ -592,13 +785,71 @@ impl Context {
         count: usize,
         task: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        let level = if self.layout.kpts > 1 || self.auto {
+        self.map_independent_within(count, 0, task)
+    }
+    /// [`Context::map_independent`] for tasks that each hold `per_lane` bytes (reserved by the
+    /// task itself, before it allocates them): at most as many lanes as fit `per_lane` bytes each
+    /// in half the free budget, and at least one, so the memory the lanes hold at once never
+    /// exceeds what the budget leaves. The tasks and the order the results are read in do not
+    /// depend on the lane count, so neither do the results. A task whose `per_lane` does not fit
+    /// even alone is refused by its own reservation, with [`Error::Budget`]. `0` bounds nothing.
+    pub fn map_independent_within<T: Send>(
+        &self,
+        count: usize,
+        per_lane: usize,
+        task: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.map_independent_capped(count, per_lane, usize::MAX, task)
+    }
+    /// [`Context::map_independent_within`] on at most `cap` lanes (and at least one), for a
+    /// caller that bounds its own parallelism (a request for fewer workers than the layout has).
+    /// The tasks and the order of the results do not depend on the cap. A single lane runs as a
+    /// region of this context like any other ([`Context::run`]: the context's width and its
+    /// pool for the kernels the tasks call); a task that opens a region of the pool through
+    /// [`Context::pool`] itself, whose workers call back into the context, must not run there
+    /// (the region holds the calculation while the workers wait for it): such a caller reads
+    /// [`Context::independent_lanes`] and runs a single lane on its own thread.
+    pub fn map_independent_capped<T: Send>(
+        &self,
+        count: usize,
+        per_lane: usize,
+        cap: usize,
+        task: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let lanes = self.independent_lanes(count, per_lane, cap);
+        self.map_independent_lanes(lanes, count, task)
+    }
+    /// The lanes [`Context::map_independent_capped`] runs `count` tasks of `per_lane` bytes each
+    /// on, at most `cap` (and at least one): the layout's lanes for the tasks, cut to what half
+    /// the free budget holds.
+    pub fn independent_lanes(&self, count: usize, per_lane: usize, cap: usize) -> usize {
+        let mut lanes = self.lanes(self.independent_level(), count).min(cap.max(1));
+        if let Some(fit) = (self.free_budget_bytes() / 2).checked_div(per_lane) {
+            lanes = lanes.min(fit).max(1);
+        }
+        lanes
+    }
+    /// `task(i)` for every `i` in `0..count` on `lanes` lanes ([`Context::independent_lanes`]),
+    /// the results in index order.
+    pub fn map_independent_lanes<T: Send>(
+        &self,
+        lanes: usize,
+        count: usize,
+        task: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.map_tasks(
+            self.independent_level(),
+            &mut vec![(); lanes.max(1)],
+            count,
+            |_, i| task(i),
+        )
+    }
+    fn independent_level(&self) -> Level {
+        if self.layout.kpts > 1 || self.auto {
             Level::Kpts
         } else {
             Level::Threads
-        };
-        let lanes = self.lanes(level, count);
-        self.map_tasks(level, &mut vec![(); lanes], count, |_, i| task(i))
+        }
     }
     /// `task(state, i)` for every `i` in `0..count`, the results in index order whatever lane ran
     /// them: the lanes (one per entry of `states`, see [`Context::run_lanes`]) take the next
@@ -651,11 +902,34 @@ impl Context {
         }
         Ok(out)
     }
+    /// Enrolls `holder` among the holders this context's budget takes memory back from
+    /// ([`Reclaim`]); the context keeps no strong reference, and enrolling twice is one entry.
+    pub fn enroll_reclaimable(&self, holder: &Arc<dyn Reclaim>) {
+        if let Ok(mut registered) = self.memory.reclaimable.lock() {
+            let weak = Arc::downgrade(holder);
+            registered.retain(|known| known.strong_count() > 0);
+            if !registered.iter().any(|known| known.ptr_eq(&weak)) {
+                registered.push(weak);
+            }
+        }
+    }
     pub fn reserve(&self, bytes: usize) -> Result<Reservation> {
         let mut used = self.memory.used.load(Ordering::Acquire);
         loop {
             let next = used.checked_add(bytes).ok_or(Error::Overflow)?;
             if next > self.memory.limit {
+                // What holders keep for reuse is given back before a reservation is refused.
+                if self.memory.reclaim() > 0 {
+                    used = self.memory.used.load(Ordering::Acquire);
+                    continue;
+                }
+                // Another lane may have taken the holders' memory back, or released its own,
+                // since `used` was read: it is refused only on the memory as it is now.
+                let now = self.memory.used.load(Ordering::Acquire);
+                if now != used {
+                    used = now;
+                    continue;
+                }
                 return Err(Error::Budget {
                     requested: bytes,
                     available: self.memory.limit - used,
@@ -677,6 +951,7 @@ impl Context {
         Ok(Reservation {
             memory: self.memory.clone(),
             bytes,
+            reclaimable: false,
         })
     }
     pub fn allocate<T: Default + Clone>(&self, len: usize) -> Result<Buffer<T>> {

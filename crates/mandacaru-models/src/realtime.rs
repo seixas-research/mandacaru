@@ -43,17 +43,17 @@ impl Kick {
 }
 
 /// What responds to the field: a mask on the terms of the Fock builder, one type for a molecule
-/// and a crystal, in real time and in linear response (REFACTOR P4). `Hartree` masks the
+/// and a crystal, in real time and in linear response. `Hartree` masks the
 /// exchange-correlation term; the `+U` term stays adiabatic in a crystal's propagation, is dropped
 /// by the molecular linear response and refused by the molecular propagation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
     /// The functional's own adiabatic Hamiltonian, rebuilt from the propagated density.
     Adiabatic,
-    /// `H` frozen at the ground state: independent particles (the oracle of R8 and R10).
+    /// `H` frozen at the ground state: independent particles.
     Independent,
     /// The exchange-correlation potential frozen at the ground state, the Hartree potential
-    /// rebuilt: TD-Hartree, the random-phase approximation with local fields (R13).
+    /// rebuilt: TD-Hartree, the random-phase approximation with local fields.
     Hartree,
 }
 impl Kernel {
@@ -114,7 +114,7 @@ pub struct Request {
     pub steps: usize,
     /// The ETRS corrector's bound on the change of any density element **at the default kick**
     /// ([`default_strength`]); the run applies it scaled by `abs(strength) / default_strength()`,
-    /// because the induced density scales with the kick (owner decision Q18c, 2026-11-12). 1e-6
+    /// because the induced density scales with the kick. 1e-6
     /// was measured on water to keep the trace within 5e-5 of the 1e-10 run at half the builds;
     /// the absolute 1e-6 at a kick of 1e-4 / Bohr cost 1.1e-3.
     pub corrector_tolerance: f64,
@@ -124,7 +124,7 @@ pub struct Request {
     pub max_energy_drift: Option<f64>,
 }
 impl Request {
-    /// The defaults of owner decision Q18b (2026-11-12): ETRS, corrector tolerance 1e-6, at most
+    /// The defaults: ETRS, corrector tolerance 1e-6, at most
     /// 8 corrector iterations, an energy drift of at most 0.05 kick energies. Every run is also
     /// held to the scheme's `dt W` bound ([`Scheme::step_width_bound`]).
     pub fn new(direction: [f64; 3], strength: f64, time_step: f64, steps: usize) -> Self {

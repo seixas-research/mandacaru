@@ -1,10 +1,5 @@
 """Physical density and orbital contracts behind the ASE visualization views."""
 
-import os
-from pathlib import Path
-import subprocess
-import sys
-
 from ase import Atoms
 from ase.io.cube import read_cube_data
 import numpy as np
@@ -86,35 +81,7 @@ def test_complex_rdm_and_frozen_core_use_the_correct_orbital_conjugation():
         assert frozen["integral"] == pytest.approx(2.0, abs=1e-12)
 
 
-def test_original_stretched_h2_visualization_example_writes_physical_fields(tmp_path):
-    import shutil
-
-    example = (
-        Path(__file__).resolve().parents[2]
-        / "examples/visualization/02_h2_stretched_cube_files.py"
-    )
-    target = tmp_path / example.name
-    shutil.copyfile(example, target)
-    run = subprocess.run(
-        [sys.executable, str(target)],
-        cwd=tmp_path,
-        env=dict(
-            os.environ, MPLBACKEND="Agg", MPLCONFIGDIR=str(tmp_path / "matplotlib")
-        ),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert run.returncode == 0, run.stdout + run.stderr
-    data = tmp_path / "data"
-    assert len(list(data.glob("*.cube"))) == 3
-    assert (data / "h2_difference_slice.png").stat().st_size > 1000
-    density, _ = read_cube_data(data / "h2_stretched_density.cube")
-    difference, _ = read_cube_data(data / "h2_stretched_difference.cube")
-    with (data / "h2_stretched_density.cube").open() as cube:
-        lines = [next(cube) for _ in range(6)]
-    step = np.array([[float(v) for v in row.split()[1:]] for row in lines[3:6]])
-    dv = abs(np.linalg.det(step))
-    assert np.sum(density) * dv == pytest.approx(2.0, abs=2e-5)
-    assert abs(np.sum(difference) * dv) < 1e-7
-    assert np.linalg.norm(difference) > 1e-3
+# (The run of ``examples/visualization/02_h2_stretched_cube_files.py`` and its cube checks, 11.7 s,
+# was removed on 2026-12-07 for the test-time budget: ``scripts/check_examples.py`` runs the
+# script, and the cube writer, the density integral and the difference density are checked above
+# and in ``test_orbital_fields.py``.)

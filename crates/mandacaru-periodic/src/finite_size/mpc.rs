@@ -102,7 +102,7 @@ pub fn mpc_from_hole_energies(
     })
 }
 
-/// Verify the hole trace identity $\sum_q (\Gamma_{pqrq} - D_{pr} D_{qq}) = -D_{pr}$ (test T5).
+/// Verify the hole trace identity $\sum_q (\Gamma_{pqrq} - D_{pr} D_{qq}) = -D_{pr}$.
 ///
 /// Returns the maximum absolute residual over orbital indices $p, r$.
 pub fn verify_hole_trace(gamma: &[f64], d: &[f64], m: usize) -> Result<f64> {

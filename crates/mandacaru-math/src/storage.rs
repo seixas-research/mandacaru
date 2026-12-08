@@ -1,6 +1,6 @@
 //! Calculation-owned sample storage with float64 accumulation views.
-use crate::{product, Buffer, Context, Error, Result};
-use num_complex::{Complex32, Complex64};
+use crate::{product, Buffer, Context, Error, Real, Result};
+use num_complex::{Complex, Complex32, Complex64};
 type C64 = Complex64;
 use std::ops::Deref;
 
@@ -39,6 +39,11 @@ pub trait Sample: Copy + Default + Send + Sync + Into<f64> + 'static {
     }
     /// Wrap a buffer of this sample type into [`RealSamples`].
     fn into_samples(buffer: Buffer<Self>) -> RealSamples;
+    /// The stored values of a stack of this type, borrowed; `None` for a stack of the other type.
+    fn view(samples: &RealSamples) -> Option<&[Self]>;
+    /// The stored values of a stack of this type, borrowed for writing; `None` for a stack of the
+    /// other type.
+    fn view_mut(samples: &mut RealSamples) -> Option<&mut [Self]>;
 }
 impl Sample for f64 {
     const PRECISION: Precision = Precision::Float64;
@@ -48,6 +53,18 @@ impl Sample for f64 {
     fn into_samples(buffer: Buffer<Self>) -> RealSamples {
         RealSamples::Float64(buffer)
     }
+    fn view(samples: &RealSamples) -> Option<&[Self]> {
+        match samples {
+            RealSamples::Float64(values) => Some(values.as_slice()),
+            RealSamples::Float32(_) => None,
+        }
+    }
+    fn view_mut(samples: &mut RealSamples) -> Option<&mut [Self]> {
+        match samples {
+            RealSamples::Float64(values) => Some(values.as_mut_slice()),
+            RealSamples::Float32(_) => None,
+        }
+    }
 }
 impl Sample for f32 {
     const PRECISION: Precision = Precision::Float32;
@@ -56,6 +73,18 @@ impl Sample for f32 {
     }
     fn into_samples(buffer: Buffer<Self>) -> RealSamples {
         RealSamples::Float32(buffer)
+    }
+    fn view(samples: &RealSamples) -> Option<&[Self]> {
+        match samples {
+            RealSamples::Float32(values) => Some(values.as_slice()),
+            RealSamples::Float64(_) => None,
+        }
+    }
+    fn view_mut(samples: &mut RealSamples) -> Option<&mut [Self]> {
+        match samples {
+            RealSamples::Float32(values) => Some(values.as_mut_slice()),
+            RealSamples::Float64(_) => None,
+        }
     }
 }
 /// Typed view of a stored stack: a kernel matches once and runs generic over
@@ -256,6 +285,73 @@ impl<'a> SampleBlocks<'a> {
         self.values.as_slice()
     }
     pub fn row(&self, row: usize) -> &[f64] {
+        &self.values.as_slice()[row * self.block..row * self.block + self.count]
+    }
+}
+
+/// [`SampleBlocks`] of a float32 stack, in float32: one block of every row is copied into a
+/// `rows x block` float32 buffer (row `r` at `r * stride()`), with no widening. A float64 stack is
+/// refused.
+pub struct SampleBlocksF32<'a> {
+    source: &'a [f32],
+    rows: usize,
+    points: usize,
+    block: usize,
+    count: usize,
+    values: Buffer<f32>,
+}
+impl<'a> SampleBlocksF32<'a> {
+    pub const BLOCK: usize = SampleBlocks::BLOCK;
+    pub fn new(ctx: &Context, source: &'a RealSamples, rows: usize, points: usize) -> Result<Self> {
+        let RealSamples::Float32(stack) = source else {
+            return Err(Error::Invalid(
+                "the float32 block reader needs a float32 sample stack".into(),
+            ));
+        };
+        if rows == 0
+            || points == 0
+            || stack.as_slice().len() != rows.checked_mul(points).ok_or(Error::Overflow)?
+        {
+            return Err(Error::Invalid(
+                "sample stack does not match the block reader dimensions".into(),
+            ));
+        }
+        let block = points.min(Self::BLOCK);
+        Ok(Self {
+            source: stack.as_slice(),
+            rows,
+            points,
+            block,
+            count: 0,
+            values: ctx.allocate(rows.checked_mul(block).ok_or(Error::Overflow)?)?,
+        })
+    }
+    /// Points per block (and the row stride of [`values`](Self::values)).
+    pub fn block(&self) -> usize {
+        self.block
+    }
+    pub fn stride(&self) -> usize {
+        self.block
+    }
+    /// Copy points `start..start + count` of every row; returns `count`.
+    pub fn load(&mut self, start: usize) -> Result<usize> {
+        if start >= self.points {
+            return Err(Error::Invalid("sample block starts past the grid".into()));
+        }
+        let count = self.block.min(self.points - start);
+        for row in 0..self.rows {
+            let from = row * self.points + start;
+            self.values.as_mut_slice()[row * self.block..row * self.block + count]
+                .copy_from_slice(&self.source[from..from + count]);
+        }
+        self.count = count;
+        Ok(count)
+    }
+    /// All rows of the loaded block, row `r` at `r * stride()`.
+    pub fn values(&self) -> &[f32] {
+        self.values.as_slice()
+    }
+    pub fn row(&self, row: usize) -> &[f32] {
         &self.values.as_slice()[row * self.block..row * self.block + self.count]
     }
 }
@@ -624,15 +720,15 @@ impl ComplexSamples {
 
 /// Points `start..start + count` of every row of a row-major `(rows, points)` stack.
 #[derive(Clone, Copy)]
-pub struct Tile<'a> {
-    data: &'a [C64],
+pub struct Tile<'a, T: Real = f64> {
+    data: &'a [Complex<T>],
     base: usize,
     stride: usize,
     count: usize,
 }
-impl<'a> Tile<'a> {
+impl<'a, T: Real> Tile<'a, T> {
     /// Row `row` of the tile (`count` values).
-    pub fn row(&self, row: usize) -> &'a [C64] {
+    pub fn row(&self, row: usize) -> &'a [Complex<T>] {
         let begin = self.base + row * self.stride;
         &self.data[begin..begin + self.count]
     }
@@ -643,7 +739,7 @@ impl<'a> Tile<'a> {
 
 /// A row-major `(rows, points)` complex stack that is read one grid tile at a time, so a
 /// projection or a density never needs the whole stack in memory.
-pub trait ComplexTiles {
+pub trait ComplexTiles<T: Real = f64> {
     /// Number of values of the whole stack.
     fn len(&self) -> usize;
     /// Whether the stack holds no value.
@@ -662,8 +758,8 @@ pub trait ComplexTiles {
         points: usize,
         start: usize,
         count: usize,
-        scratch: &'a mut [C64],
-    ) -> Result<Tile<'a>>;
+        scratch: &'a mut [Complex<T>],
+    ) -> Result<Tile<'a, T>>;
 }
 fn check_tile(len: usize, rows: usize, points: usize, start: usize, count: usize) -> Result<()> {
     if rows.checked_mul(points) != Some(len) || start.checked_add(count).is_none_or(|e| e > points)
@@ -674,12 +770,13 @@ fn check_tile(len: usize, rows: usize, points: usize, start: usize, count: usize
     }
     Ok(())
 }
-impl ComplexTiles for [C64] {
+impl<T: Real> ComplexTiles<T> for [Complex<T>] {
     fn len(&self) -> usize {
-        <[C64]>::len(self)
+        <[Complex<T>]>::len(self)
     }
     fn finite(&self) -> bool {
-        self.iter().all(|v| v.re.is_finite() && v.im.is_finite())
+        self.iter()
+            .all(|v| v.re.is_finite_value() && v.im.is_finite_value())
     }
     fn scratch_len(&self, _rows: usize, _count: usize) -> usize {
         0
@@ -690,8 +787,8 @@ impl ComplexTiles for [C64] {
         points: usize,
         start: usize,
         count: usize,
-        _scratch: &'a mut [C64],
-    ) -> Result<Tile<'a>> {
+        _scratch: &'a mut [Complex<T>],
+    ) -> Result<Tile<'a, T>> {
         check_tile(self.len(), rows, points, start, count)?;
         Ok(Tile {
             data: self,
@@ -701,7 +798,58 @@ impl ComplexTiles for [C64] {
         })
     }
 }
-impl ComplexTiles for ComplexSamples {
+/// A float32 calculation reads the tiles of a float32 stack in float32, resident or on disk. A
+/// float64 stack is refused rather than narrowed on read.
+impl ComplexTiles<f32> for ComplexSamples {
+    fn len(&self) -> usize {
+        ComplexSamples::len(self)
+    }
+    fn finite(&self) -> bool {
+        ComplexSamples::finite(self)
+    }
+    fn scratch_len(&self, rows: usize, count: usize) -> usize {
+        match self {
+            Self::Float32(_) => 0,
+            _ => rows * count,
+        }
+    }
+    fn tile<'a>(
+        &'a self,
+        rows: usize,
+        points: usize,
+        start: usize,
+        count: usize,
+        scratch: &'a mut [Complex32],
+    ) -> Result<Tile<'a, f32>> {
+        check_tile(self.len(), rows, points, start, count)?;
+        if self.precision() != Precision::Float32 {
+            return Err(Error::Invalid(
+                "a float64 sample stack cannot be read by a float32 calculation".into(),
+            ));
+        }
+        if let Self::Float32(values) = self {
+            return Ok(Tile {
+                data: values.as_slice(),
+                base: start,
+                stride: points,
+                count,
+            });
+        }
+        if scratch.len() < rows * count {
+            return Err(Error::Invalid("sample tile scratch is too small".into()));
+        }
+        for (row, to) in scratch[..rows * count].chunks_exact_mut(count).enumerate() {
+            self.slice_c32(row * points + start, to)?;
+        }
+        Ok(Tile {
+            data: &scratch[..rows * count],
+            base: 0,
+            stride: count,
+            count,
+        })
+    }
+}
+impl ComplexTiles<f64> for ComplexSamples {
     fn len(&self) -> usize {
         ComplexSamples::len(self)
     }
@@ -760,19 +908,26 @@ impl Deref for ComplexRead<'_> {
     }
 }
 
-pub enum StoredMatrix {
+pub enum StoredMatrix<T: Real = f64> {
     Resident {
-        value: nalgebra::DMatrix<Complex64>,
+        value: nalgebra::DMatrix<Complex<T>>,
         _memory: crate::Reservation,
     },
     Archived {
         rows: usize,
         columns: usize,
-        values: super::archive::Archive<Complex64>,
+        values: super::archive::Archive<Complex<T>>,
     },
 }
-impl StoredMatrix {
-    pub fn new(ctx: &Context, value: nalgebra::DMatrix<Complex64>, archive: bool) -> Result<Self> {
+impl<T: Real> StoredMatrix<T>
+where
+    Complex<T>: super::archive::Scalar,
+{
+    pub fn new(
+        ctx: &Context,
+        value: nalgebra::DMatrix<Complex<T>>,
+        archive: bool,
+    ) -> Result<Self> {
         if archive {
             Ok(Self::Archived {
                 rows: value.nrows(),
@@ -780,7 +935,10 @@ impl StoredMatrix {
                 values: super::archive::Archive::create(ctx, value.len(), |i| Ok(value[i]))?,
             })
         } else {
-            let memory = ctx.reserve(crate::product(&[value.len(), 16])?)?;
+            let memory = ctx.reserve(crate::product(&[
+                value.len(),
+                std::mem::size_of::<Complex<T>>(),
+            ])?)?;
             Ok(Self::Resident {
                 value,
                 _memory: memory,
@@ -788,15 +946,15 @@ impl StoredMatrix {
         }
     }
 }
-pub enum MatrixRead<'a> {
-    Borrowed(&'a nalgebra::DMatrix<Complex64>),
+pub enum MatrixRead<'a, T: Real = f64> {
+    Borrowed(&'a nalgebra::DMatrix<Complex<T>>),
     Owned {
-        value: nalgebra::DMatrix<Complex64>,
+        value: nalgebra::DMatrix<Complex<T>>,
         _memory: crate::Reservation,
     },
 }
-impl Deref for MatrixRead<'_> {
-    type Target = nalgebra::DMatrix<Complex64>;
+impl<T: Real> Deref for MatrixRead<'_, T> {
+    type Target = nalgebra::DMatrix<Complex<T>>;
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(v) => v,
@@ -804,16 +962,19 @@ impl Deref for MatrixRead<'_> {
         }
     }
 }
-pub trait MatrixSource {
-    fn matrix<'a>(&'a self, ctx: &Context) -> Result<MatrixRead<'a>>;
+pub trait MatrixSource<T: Real = f64> {
+    fn matrix<'a>(&'a self, ctx: &Context) -> Result<MatrixRead<'a, T>>;
 }
-impl MatrixSource for nalgebra::DMatrix<Complex64> {
-    fn matrix<'a>(&'a self, _ctx: &Context) -> Result<MatrixRead<'a>> {
+impl<T: Real> MatrixSource<T> for nalgebra::DMatrix<Complex<T>> {
+    fn matrix<'a>(&'a self, _ctx: &Context) -> Result<MatrixRead<'a, T>> {
         Ok(MatrixRead::Borrowed(self))
     }
 }
-impl MatrixSource for StoredMatrix {
-    fn matrix<'a>(&'a self, ctx: &Context) -> Result<MatrixRead<'a>> {
+impl<T: Real> MatrixSource<T> for StoredMatrix<T>
+where
+    Complex<T>: super::archive::Scalar,
+{
+    fn matrix<'a>(&'a self, ctx: &Context) -> Result<MatrixRead<'a, T>> {
         match self {
             Self::Resident { value, .. } => Ok(MatrixRead::Borrowed(value)),
             Self::Archived {
@@ -821,7 +982,11 @@ impl MatrixSource for StoredMatrix {
                 columns,
                 values,
             } => {
-                let memory = ctx.reserve(crate::product(&[*rows, *columns, 16])?)?;
+                let memory = ctx.reserve(crate::product(&[
+                    *rows,
+                    *columns,
+                    std::mem::size_of::<Complex<T>>(),
+                ])?)?;
                 let mut value = nalgebra::DMatrix::zeros(*rows, *columns);
                 values.read_into(value.as_mut_slice(), |v| v)?;
                 Ok(MatrixRead::Owned {

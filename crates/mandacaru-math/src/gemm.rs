@@ -1,19 +1,26 @@
 //! Checked column-major multiplication, including padded grid tiles.
 //! Platform math kernels execute on the calling thread; they never change
 //! a process-wide thread setting or introduce a second scientific engine.
-use crate::{Error, Result};
+use crate::{Context, Error, Result};
 use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut};
-use num_complex::{Complex32, Complex64};
+use num_complex::{Complex, Complex32};
 
-/// Hermitian Gram matrix of column-major complex samples, with no adjoint copy.
-pub fn complex_gram(
-    values: &[Complex64],
+/// Whether the platform's matrix unit is shared by the cores of a cluster (Apple silicon, through
+/// Accelerate), so that products started by several threads at once serialize on it. Only the
+/// products of the crystal sphere tables (`axis_products` in `mandacaru-periodic`) consult it,
+/// to take turns; it decides when a product runs, never its bits.
+pub const SHARED_MATRIX_UNIT: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+/// Hermitian Gram matrix of column-major complex samples, with no adjoint copy: every element
+/// the conjugated dot product of two columns, in the precision of the samples.
+pub fn complex_gram<T: Real>(
+    values: &[Complex<T>],
     rows: usize,
     columns: usize,
-    scale: f64,
-) -> Result<DMatrix<Complex64>> {
+    scale: T,
+) -> Result<DMatrix<Complex<T>>> {
     validate(values.len(), rows, columns, rows)?;
-    if rows == 0 || columns == 0 || !scale.is_finite() {
+    if rows == 0 || columns == 0 || !scale.is_finite_value() {
         return Err(Error::Invalid(
             "invalid complex Gram dimensions or scale".into(),
         ));
@@ -30,47 +37,486 @@ pub fn complex_gram(
     Ok(out)
 }
 
-/// Float32-input variant of [`complex_gram`], accumulating inner products in `Complex64` without
-/// allocating a `Complex64` copy of the input.
+/// The real scalar every numerical kernel is generic over: `f64` or `f32` (the platform `dgemm`
+/// or `sgemm`). Sealed, so the kernels are written once, and a calculation at one precision
+/// cannot name the other: the only way from one to the other is [`Real::constant`], which
+/// rounds a literal of an algorithm once.
+///
+/// The arithmetic helpers are inherent-method calls of the concrete type: `abs`, `signum` and
+/// `max` exist on both `nalgebra`'s `RealField` and `Signed`, so a generic call of them is
+/// ambiguous; `mag`, `sgn` and the rest here are not.
+pub trait Real:
+    Copy
+    + Default
+    + PartialEq
+    + PartialOrd
+    + Send
+    + Sync
+    + 'static
+    + std::ops::Mul<Output = Self>
+    + nalgebra::RealField
+    + rustfft::FftNum
+    + sealed::Sealed
+{
+    /// Zero.
+    const ZERO: Self;
+    /// One.
+    const ONE: Self;
+    /// The precision this scalar is.
+    const PRECISION: crate::storage::Precision;
+    /// The machine epsilon.
+    const EPS: Self;
+    /// The smallest positive normal number.
+    const TINY: Self;
+    /// Relative off-diagonal norm at which cyclic Jacobi rotations stop.
+    const JACOBI_STOP: Self;
+    /// Off-diagonal element (relative to the matrix norm) below which a rotation is skipped.
+    const JACOBI_SKIP: Self;
+    /// Relative deflation tolerance of the symmetric QR iteration.
+    const QR_TOLERANCE: Self;
+    /// Largest relative error of an eigendecomposition per row of the matrix (at least ten
+    /// rows count), roughly 450 times the machine epsilon.
+    const ACCEPT_PER_ROW: Self;
+    /// The least a pivoted Cholesky residual diagonal may fall below zero, absolutely, before
+    /// the pair matrix is called not positive semidefinite (a pair matrix of rounded integrals
+    /// is positive semidefinite only to the rounding of its arithmetic).
+    const PSD_SLACK_ABSOLUTE: Self;
+    /// The same, relative to the largest initial diagonal of the pair matrix; the slack is the
+    /// larger of the two.
+    const PSD_SLACK_RELATIVE: Self;
+    /// The least tolerance a pivoted Cholesky stops at: a smaller one asks for pivots below the
+    /// rounding of the diagonal it reads.
+    const CHOLESKY_FLOOR: Self;
+    /// The width of a bisection bracket (in Hartree) at which the search for a Fermi level stops.
+    const BISECTION_STOP: Self;
+    /// The fraction of the band capacity by which an electron count may exceed it before the
+    /// Fermi search refuses the count: the rounding of the capacity sum (zero for float64, which
+    /// keeps the absolute allowance alone).
+    const CAPACITY_SLACK: Self;
+    /// The least norm, relative to a unit vector, that a correction keeps after it is
+    /// orthogonalized against a search subspace for it to be a new direction (about the square
+    /// root of the machine epsilon: a smaller remainder is the rounding of the subtraction).
+    const NEW_DIRECTION: Self;
+    /// The most a matrix may differ from its adjoint, relative to its largest entry (at least
+    /// one), and still be taken as Hermitian: the rounding of the arithmetic that formed it.
+    const ADJOINT_TOLERANCE: Self;
+    /// A literal of an algorithm, rounded once to this type.
+    fn constant(value: f64) -> Self;
+    /// The value as the `f64` an outside format holds (a Python `float`, a JSON number): the one
+    /// way out of a calculation, never a step inside one.
+    fn report(self) -> f64;
+    /// The absolute value.
+    fn mag(self) -> Self;
+    /// The square root.
+    fn root(self) -> Self;
+    /// `sqrt(self^2 + other^2)` without undue overflow.
+    fn hyp(self, other: Self) -> Self;
+    /// The magnitude of `self` with the sign of `sign`.
+    fn copy_sign(self, sign: Self) -> Self;
+    /// One with the sign of `self` (`-1` for a negative zero).
+    fn sgn(self) -> Self;
+    /// The IEEE total order.
+    fn total_order(self, other: Self) -> std::cmp::Ordering;
+    /// Whether the value is neither infinite nor NaN.
+    fn is_finite_value(self) -> bool;
+    /// Runs the product on the context's device when this precision has one and the shape rule
+    /// of [`multiply_in`] sends it there; whether it did.
+    /// Transforms the row-major array `values` of `shape` on the context's device when this
+    /// precision has one and the shape rule of [`crate::fft::Fft3`] sends it there (a forward
+    /// transform is unscaled, an inverse one carries `1/N`); whether it did.
+    #[doc(hidden)]
+    fn transform_on_device(
+        ctx: &Context,
+        shape: [usize; 3],
+        values: &mut [Complex<Self>],
+        inverse: bool,
+    ) -> Result<bool>;
+    /// The fused Poisson solve `workspace <- ifft(fft(workspace) * kernel)` on the device, under
+    /// the same rule; whether it ran.
+    #[doc(hidden)]
+    fn solve_on_device(
+        ctx: &Context,
+        shape: [usize; 3],
+        workspace: &mut [Complex<Self>],
+        kernel: &[Complex<Self>],
+    ) -> Result<bool>;
+    #[doc(hidden)]
+    fn multiply_on_device(
+        ctx: &Context,
+        transpose_a: bool,
+        a: &MatrixRef<'_, Self>,
+        b: &MatrixRef<'_, Self>,
+        c: &mut MatrixMut<'_, Self>,
+        alpha: Self,
+        beta: Self,
+    ) -> Result<bool>;
+    #[doc(hidden)]
+    fn multiply_platform(
+        transpose_a: bool,
+        a: &MatrixRef<'_, Self>,
+        b: &MatrixRef<'_, Self>,
+        c: &mut MatrixMut<'_, Self>,
+        alpha: Self,
+        beta: Self,
+    );
+}
+mod sealed {
+    pub trait Sealed {}
+}
+macro_rules! real_scalar {
+    ($t:ident, $accelerate:ident, $precision:ident, $jacobi_stop:expr, $jacobi_skip:expr,
+     $qr_tolerance:expr, $accept:expr, $psd_absolute:expr, $psd_relative:expr,
+     $cholesky_floor:expr, $bisection_stop:expr, $capacity_slack:expr, $new_direction:expr,
+     $hermitian:expr, $device:ident,
+     $transform:path, $solve:path) => {
+        impl sealed::Sealed for $t {}
+        impl Real for $t {
+            const ZERO: Self = 0.;
+            const ONE: Self = 1.;
+            const PRECISION: crate::storage::Precision = crate::storage::Precision::$precision;
+            const EPS: Self = $t::EPSILON;
+            const TINY: Self = $t::MIN_POSITIVE;
+            const JACOBI_STOP: Self = $jacobi_stop;
+            const JACOBI_SKIP: Self = $jacobi_skip;
+            const QR_TOLERANCE: Self = $qr_tolerance;
+            const ACCEPT_PER_ROW: Self = $accept;
+            const PSD_SLACK_ABSOLUTE: Self = $psd_absolute;
+            const PSD_SLACK_RELATIVE: Self = $psd_relative;
+            const CHOLESKY_FLOOR: Self = $cholesky_floor;
+            const BISECTION_STOP: Self = $bisection_stop;
+            const CAPACITY_SLACK: Self = $capacity_slack;
+            const NEW_DIRECTION: Self = $new_direction;
+            const ADJOINT_TOLERANCE: Self = $hermitian;
+            fn constant(value: f64) -> Self {
+                value as $t
+            }
+            fn report(self) -> f64 {
+                f64::from(self)
+            }
+            fn mag(self) -> Self {
+                $t::abs(self)
+            }
+            fn root(self) -> Self {
+                $t::sqrt(self)
+            }
+            fn hyp(self, other: Self) -> Self {
+                $t::hypot(self, other)
+            }
+            fn copy_sign(self, sign: Self) -> Self {
+                $t::copysign(self, sign)
+            }
+            fn sgn(self) -> Self {
+                $t::signum(self)
+            }
+            fn total_order(self, other: Self) -> std::cmp::Ordering {
+                $t::total_cmp(&self, &other)
+            }
+            fn is_finite_value(self) -> bool {
+                $t::is_finite(self)
+            }
+            fn multiply_on_device(
+                ctx: &Context,
+                transpose_a: bool,
+                a: &MatrixRef<'_, Self>,
+                b: &MatrixRef<'_, Self>,
+                c: &mut MatrixMut<'_, Self>,
+                alpha: Self,
+                beta: Self,
+            ) -> Result<bool> {
+                $device(ctx, transpose_a, a, b, c, alpha, beta)
+            }
+            fn transform_on_device(
+                ctx: &Context,
+                shape: [usize; 3],
+                values: &mut [Complex<Self>],
+                inverse: bool,
+            ) -> Result<bool> {
+                $transform(ctx, shape, values, inverse)
+            }
+            fn solve_on_device(
+                ctx: &Context,
+                shape: [usize; 3],
+                workspace: &mut [Complex<Self>],
+                kernel: &[Complex<Self>],
+            ) -> Result<bool> {
+                $solve(ctx, shape, workspace, kernel)
+            }
+            fn multiply_platform(
+                transpose_a: bool,
+                a: &MatrixRef<'_, Self>,
+                b: &MatrixRef<'_, Self>,
+                c: &mut MatrixMut<'_, Self>,
+                alpha: Self,
+                beta: Self,
+            ) {
+                #[cfg(target_os = "macos")]
+                if accelerate::$accelerate(transpose_a, a, b, c, alpha, beta) {
+                    return;
+                }
+                let left =
+                    DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
+                let right =
+                    DMatrixView::from_slice_with_strides(b.values, b.rows, b.columns, 1, b.leading);
+                let mut result = DMatrixViewMut::from_slice_with_strides_mut(
+                    &mut *c.values,
+                    c.rows,
+                    c.columns,
+                    1,
+                    c.leading,
+                );
+                if transpose_a {
+                    result.gemm_tr(alpha, &left, &right, beta);
+                } else {
+                    result.gemm(alpha, &left, &right, beta);
+                }
+            }
+        }
+    };
+}
+real_scalar!(
+    f64,
+    multiply_f64,
+    Float64,
+    1e-15,
+    1e-18,
+    1e-14,
+    1e-13,
+    1e-9,
+    0.,
+    0.,
+    1e-13,
+    0.,
+    1e-8,
+    1e-10,
+    no_device,
+    crate::device::no_transform,
+    crate::device::no_solve
+);
+real_scalar!(
+    f32,
+    multiply_f32,
+    Float32,
+    5e-7,
+    5e-10,
+    1.2e-7,
+    5e-5,
+    1e-4,
+    1e-3,
+    1e-5,
+    1e-6,
+    16. * f32::EPSILON,
+    3e-4,
+    1e-4,
+    float32_on_device,
+    crate::device::float32_transform,
+    crate::device::float32_solve
+);
+
+/// The precisions with no device (float64: the device computes in float32 at best) run every
+/// product on the host.
+fn no_device<T: Real>(
+    _ctx: &Context,
+    _transpose_a: bool,
+    _a: &MatrixRef<'_, T>,
+    _b: &MatrixRef<'_, T>,
+    _c: &mut MatrixMut<'_, T>,
+    _alpha: T,
+    _beta: T,
+) -> Result<bool> {
+    Ok(false)
+}
+
+/// Floating-point operations (`2 m n k`) from which a float32 product is sent to the device: the
+/// floor under which the fixed cost of a launch (a command, a kernel lookup) is the whole
+/// product, set by the owner's order to use the device for float32 work of real size. The
+/// measured host and device times at and above it are in `dev_plan/LOG/PARALLEL_LOG.md`, PX-8.7.
+pub const DEVICE_PRODUCT_FLOPS: usize = 1 << 24;
+
+/// The float32 product on the device, when the shape rule sends it there: at least
+/// [`DEVICE_PRODUCT_FLOPS`] operations, a layout the shaders take, and a context with a device.
+/// The route is a function of the shape (and of whether the context has a device), never of the
+/// thread count, the lane or the free memory. The arrays the device stages are reserved in the
+/// context's budget for the call.
+fn float32_on_device(
+    ctx: &Context,
+    transpose_a: bool,
+    a: &MatrixRef<'_, f32>,
+    b: &MatrixRef<'_, f32>,
+    c: &mut MatrixMut<'_, f32>,
+    alpha: f32,
+    beta: f32,
+) -> Result<bool> {
+    use mandacaru_gpu::{GemmJob, GemmOperand, GemmResult, Source, Target};
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    let (rows, inner) = if transpose_a {
+        (a.columns, a.rows)
+    } else {
+        (a.rows, a.columns)
+    };
+    let flops = rows
+        .saturating_mul(b.columns)
+        .saturating_mul(inner)
+        .saturating_mul(2);
+    // A product whose storage, dimensions or factors are wrong is the host's to refuse.
+    if flops < DEVICE_PRODUCT_FLOPS
+        || validate(a.values.len(), a.rows, a.columns, a.leading).is_err()
+        || validate(b.values.len(), b.rows, b.columns, b.leading).is_err()
+        || validate(c.values.len(), c.rows, c.columns, c.leading).is_err()
+        || inner != b.rows
+        || c.rows != rows
+        || c.columns != b.columns
+        || !alpha.is_finite()
+        || !beta.is_finite()
+    {
+        return Ok(false);
+    }
+    let (a_values, b_values) = (a.values, b.values);
+    let (c_rows, c_columns, c_leading) = (c.rows, c.columns, c.leading);
+    let mut job = GemmJob {
+        a: GemmOperand {
+            source: Source::Host(a_values),
+            rows: a.rows,
+            columns: a.columns,
+            leading: a.leading,
+        },
+        transpose_a,
+        b: GemmOperand {
+            source: Source::Host(b_values),
+            rows: b.rows,
+            columns: b.columns,
+            leading: b.leading,
+        },
+        c: GemmResult {
+            target: Target::Host(&mut *c.values),
+            rows: c_rows,
+            columns: c_columns,
+            leading: c_leading,
+        },
+        alpha,
+        beta,
+    };
+    if !device.supports_gemm(&job) {
+        return Ok(false);
+    }
+    // The device stages the three matrices (padded to their last column's row stride), each in
+    // a staging buffer of its class: reserved here before the call acquires them.
+    let staged = [
+        a.columns * a.leading,
+        b.columns * b.leading,
+        c_columns * c_leading,
+    ]
+    .iter()
+    .fold(0usize, |sum, entries| {
+        sum.saturating_add(mandacaru_gpu::staging_bytes(entries.saturating_mul(4)))
+    });
+    let _staging = ctx.reserve(staged)?;
+    device
+        .gemm_f32(std::slice::from_mut(&mut job))
+        .map_err(|e| Error::Kernel(e.to_string()))?;
+    ctx.note_device(crate::device::Kernel::Product);
+    Ok(true)
+}
+
+/// The float32 name of [`complex_gram_in`], kept until its callers name the precision by type.
 pub fn complex_gram_f32(
+    ctx: &Context,
     values: &[Complex32],
     rows: usize,
     columns: usize,
-    scale: f64,
-) -> Result<DMatrix<Complex64>> {
+    scale: f32,
+) -> Result<DMatrix<Complex32>> {
+    complex_gram_in(ctx, values, rows, columns, scale)
+}
+
+/// Hermitian Gram matrix `scale * conj(V)^T V` of column-major complex samples (`rows` points by
+/// `columns` functions), in the precision of the samples: the four real products of the real and
+/// imaginary planes, summed over tiles of points. Each tile goes through [`multiply_in`], so a
+/// product large enough runs on the device at float32.
+pub fn complex_gram_in<T: Real>(
+    ctx: &Context,
+    values: &[Complex<T>],
+    rows: usize,
+    columns: usize,
+    scale: T,
+) -> Result<DMatrix<Complex<T>>> {
     validate(values.len(), rows, columns, rows)?;
-    if rows == 0 || columns == 0 || !scale.is_finite() {
+    if rows == 0 || columns == 0 || !scale.is_finite_value() {
         return Err(Error::Invalid(
             "invalid complex Gram dimensions or scale".into(),
         ));
     }
-    let mut out = DMatrix::zeros(columns, columns);
-    for i in 0..columns {
-        let col_i = &values[i * rows..(i + 1) * rows];
-        for j in i..columns {
-            let col_j = &values[j * rows..(j + 1) * rows];
-            let mut sum = Complex64::new(0., 0.);
-            for (&a, &b) in col_i.iter().zip(col_j) {
-                let ca = Complex64::new(f64::from(a.re), f64::from(a.im));
-                let cb = Complex64::new(f64::from(b.re), f64::from(b.im));
-                sum += ca.conj() * cb;
+    let tile = rows.min(GRAM_TILE);
+    let n = columns;
+    let mut real_plane = ctx.allocate::<T>(crate::product(&[tile, n])?)?;
+    let mut imag_plane = ctx.allocate::<T>(crate::product(&[tile, n])?)?;
+    let mut real = vec![T::ZERO; n * n];
+    let mut imag = vec![T::ZERO; n * n];
+    for start in (0..rows).step_by(tile) {
+        let count = tile.min(rows - start);
+        for j in 0..n {
+            let column = &values[j * rows + start..j * rows + start + count];
+            for (k, value) in column.iter().enumerate() {
+                real_plane.as_mut_slice()[j * count + k] = value.re;
+                imag_plane.as_mut_slice()[j * count + k] = value.im;
             }
-            let value = sum * scale;
+        }
+        let (re, im) = (real_plane.as_slice(), imag_plane.as_slice());
+        fn plane<T>(values: &[T], count: usize, n: usize) -> MatrixRef<'_, T> {
+            MatrixRef {
+                values,
+                rows: count,
+                columns: n,
+                leading: count,
+            }
+        }
+        // Re = Ar^T Ar + Ai^T Ai, Im = Ar^T Ai - Ai^T Ar.
+        for (target, left, right, sign) in [
+            (0, re, re, T::ONE),
+            (0, im, im, T::ONE),
+            (1, re, im, T::ONE),
+            (1, im, re, -T::ONE),
+        ] {
+            let destination = if target == 0 { &mut real } else { &mut imag };
+            multiply_in(
+                ctx,
+                true,
+                plane(left, count, n),
+                plane(right, count, n),
+                MatrixMut {
+                    values: destination.as_mut_slice(),
+                    rows: n,
+                    columns: n,
+                    leading: n,
+                },
+                sign,
+                T::ONE,
+            )?;
+        }
+    }
+    let mut out = DMatrix::zeros(n, n);
+    for i in 0..n {
+        out[(i, i)] = Complex::new(real[i + n * i] * scale, T::ZERO);
+        for j in i + 1..n {
+            let value = Complex::new(real[i + n * j] * scale, imag[i + n * j] * scale);
             out[(i, j)] = value;
             out[(j, i)] = value.conj();
         }
     }
     Ok(out)
 }
+/// Points of a tile of [`complex_gram_in`]: the planes of a tile are `GRAM_TILE x columns`.
+const GRAM_TILE: usize = 4096;
 
 /// `op(A) B` for complex column-major matrices, `op` the identity or (with `adjoint`) the
 /// conjugate transpose, by four real products of the real and imaginary planes (the platform
 /// `multiply`): a complex matrix product in nalgebra's generic loops is several times slower.
-pub fn complex_product(
-    a: DMatrixView<'_, Complex64>,
+pub fn complex_product<T: Real>(
+    a: DMatrixView<'_, Complex<T>>,
     adjoint: bool,
-    b: DMatrixView<'_, Complex64>,
-) -> Result<DMatrix<Complex64>> {
+    b: DMatrixView<'_, Complex<T>>,
+) -> Result<DMatrix<Complex<T>>> {
     let (rows, inner) = if adjoint {
         (a.ncols(), a.nrows())
     } else {
@@ -87,7 +533,7 @@ pub fn complex_product(
     }
     // The planes of `op(A)` (`rows x inner`) and of `B` (`inner x columns`), column-major.
     // Packed in the order `a` is stored (column by column), whichever way it is read.
-    let mut left = [vec![0.; rows * inner], vec![0.; rows * inner]];
+    let mut left = [vec![T::ZERO; rows * inner], vec![T::ZERO; rows * inner]];
     for column in 0..a.ncols() {
         for row in 0..a.nrows() {
             let (i, j, value) = if adjoint {
@@ -99,7 +545,10 @@ pub fn complex_product(
             left[1][i + rows * j] = value.im;
         }
     }
-    let mut right = [vec![0.; inner * columns], vec![0.; inner * columns]];
+    let mut right = [
+        vec![T::ZERO; inner * columns],
+        vec![T::ZERO; inner * columns],
+    ];
     for j in 0..columns {
         for i in 0..inner {
             let value = b[(i, j)];
@@ -107,9 +556,15 @@ pub fn complex_product(
             right[1][i + inner * j] = value.im;
         }
     }
-    let mut planes = [vec![0.; rows * columns], vec![0.; rows * columns]];
+    let mut planes = [vec![T::ZERO; rows * columns], vec![T::ZERO; rows * columns]];
     // Re = Ar Br - Ai Bi, Im = Ar Bi + Ai Br.
-    for (plane, l, r, alpha) in [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)] {
+    let (plus, minus) = (T::ONE, -T::ONE);
+    for (plane, l, r, alpha) in [
+        (0, 0, 0, plus),
+        (0, 1, 1, minus),
+        (1, 0, 1, plus),
+        (1, 1, 0, plus),
+    ] {
         multiply(
             MatrixRef {
                 values: &left[l],
@@ -130,22 +585,62 @@ pub fn complex_product(
                 leading: rows,
             },
             alpha,
-            1.,
+            T::ONE,
         )?;
     }
     Ok(DMatrix::from_fn(rows, columns, |i, j| {
-        Complex64::new(planes[0][i + rows * j], planes[1][i + rows * j])
+        Complex::new(planes[0][i + rows * j], planes[1][i + rows * j])
     }))
 }
 
-pub struct MatrixRef<'a> {
-    pub values: &'a [f64],
+/// The product `a b` of two real matrices by [`multiply`], the way `a * b` reads. Like that
+/// operator it panics when the inner dimensions disagree (a programming error, not an input).
+pub fn real_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
+    assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
+    let mut out = DMatrix::zeros(a.nrows(), b.ncols());
+    let result = multiply(
+        MatrixRef {
+            values: a.as_slice(),
+            rows: a.nrows(),
+            columns: a.ncols(),
+            leading: a.nrows(),
+        },
+        MatrixRef {
+            values: b.as_slice(),
+            rows: b.nrows(),
+            columns: b.ncols(),
+            leading: b.nrows(),
+        },
+        MatrixMut {
+            rows: a.nrows(),
+            columns: b.ncols(),
+            leading: a.nrows(),
+            values: out.as_mut_slice(),
+        },
+        T::ONE,
+        T::ZERO,
+    );
+    result.expect("the checked dimensions of a matrix product agree");
+    out
+}
+
+/// A column-major matrix of `T` (`f64` unless named) read in place: `rows x columns` with
+/// `leading` entries between the starts of consecutive columns.
+pub struct MatrixRef<'a, T = f64> {
+    pub values: &'a [T],
     pub rows: usize,
     pub columns: usize,
     pub leading: usize,
 }
-pub struct MatrixMut<'a> {
-    pub values: &'a mut [f64],
+impl<T> Clone for MatrixRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for MatrixRef<'_, T> {}
+/// A column-major matrix of `T` (`f64` unless named) written in place.
+pub struct MatrixMut<'a, T = f64> {
+    pub values: &'a mut [T],
     pub rows: usize,
     pub columns: usize,
     pub leading: usize,
@@ -166,23 +661,233 @@ fn validate(length: usize, rows: usize, columns: usize, leading: usize) -> Resul
     }
     Ok(())
 }
-pub fn multiply(
-    a: MatrixRef<'_>,
-    b: MatrixRef<'_>,
-    c: MatrixMut<'_>,
-    alpha: f64,
-    beta: f64,
+/// Columns of the product one task computes: a block fixed by the problem, never by the width of
+/// the pool, and a multiple of every register tile of the platform kernels.
+const COLUMN_BLOCK: usize = 64;
+/// Floating-point operations (`2 m n k`) from which the columns of a product are divided into
+/// blocks, each one platform multiplication; below it the product is one call.
+const SPLIT_FLOPS: usize = 1 << 24;
+/// Rows of the product one task computes when a product with fewer than two column blocks is
+/// divided by rows.
+const ROW_BLOCK: usize = 256;
+/// Elements of `C` up to which a product is divided by rows: the blocks are formed in buffers
+/// that together are as large as `C`, so a larger product stays one call.
+const ROW_SPLIT_ELEMENTS: usize = 1 << 22;
+/// `C = alpha A B + beta C`. A product of at least `SPLIT_FLOPS` operations with more than
+/// `COLUMN_BLOCK` columns is divided by columns into blocks of `COLUMN_BLOCK` (the last one
+/// shorter) that run as the tasks of the calling thread's region, on the calling thread when it
+/// has no executor. Every element is the inner product of its row of `A` and its column of `B`
+/// in the one order the platform kernel uses for a block, so the blocks, fixed by the
+/// dimensions, give the same bits on any number of threads. A product of that size with fewer
+/// than two column blocks and at least two blocks of `ROW_BLOCK` rows is divided by rows instead.
+pub fn multiply<T: Real>(
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
 ) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    multiply_op(false, a, b, c, alpha, beta)
+}
+/// `C = alpha A^T B + beta C` with `A` stored `inner x rows` (so a Gram or projection of samples
+/// laid out `points x functions` needs no transposed copy), under the block rules of
+/// [`multiply`].
+pub fn multiply_transposed<T: Real>(
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
+    multiply_op(true, a, b, c, alpha, beta)
+}
+/// The float32 name of [`multiply_in`], kept until its callers name the precision by type.
+pub fn multiply_f32(
+    ctx: &Context,
+    transpose_a: bool,
+    a: MatrixRef<'_, f32>,
+    b: MatrixRef<'_, f32>,
+    c: MatrixMut<'_, f32>,
+    alpha: f32,
+    beta: f32,
+) -> Result<()> {
+    multiply_in(ctx, transpose_a, a, b, c, alpha, beta)
+}
+/// The product a caller with a [`Context`] uses: `C = alpha op(A) B + beta C`, `op` the identity
+/// or (with `transpose_a`) the transpose. Its shape rule decides where it runs and never anything
+/// else (not the threads, the lane or the free budget): [`multiply`] or [`multiply_transposed`]
+/// on the CPU.
+pub fn multiply_in<T: Real>(
+    ctx: &Context,
+    transpose_a: bool,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    mut c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
+    if T::multiply_on_device(ctx, transpose_a, &a, &b, &mut c, alpha, beta)? {
+        return Ok(());
+    }
+    multiply_op(transpose_a, a, b, c, alpha, beta)
+}
+fn multiply_op<T: Real>(
+    transpose_a: bool,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
+    validate(a.values.len(), a.rows, a.columns, a.leading)?;
+    validate(b.values.len(), b.rows, b.columns, b.leading)?;
+    validate(c.values.len(), c.rows, c.columns, c.leading)?;
+    // The rows of `op(A)` and the length of the sums.
+    let (rows, inner) = if transpose_a {
+        (a.columns, a.rows)
+    } else {
+        (a.rows, a.columns)
+    };
+    if inner != b.rows
+        || c.rows != rows
+        || c.columns != b.columns
+        || !alpha.is_finite_value()
+        || !beta.is_finite_value()
+    {
+        return Err(Error::Invalid(
+            "matrix multiplication dimensions or scale factors disagree".into(),
+        ));
+    }
+    let flops = rows
+        .saturating_mul(b.columns)
+        .saturating_mul(inner)
+        .saturating_mul(2);
+    if flops < SPLIT_FLOPS {
+        return multiply_block(transpose_a, a, b, c, alpha, beta);
+    }
+    if c.columns < 2 * COLUMN_BLOCK {
+        if c.rows >= 2 * ROW_BLOCK && c.rows * c.columns <= ROW_SPLIT_ELEMENTS {
+            return multiply_by_rows(transpose_a, a, b, c, alpha, beta);
+        }
+        return multiply_block(transpose_a, a, b, c, alpha, beta);
+    }
+    let (rows, columns, leading) = (c.rows, c.columns, c.leading);
+    // The storage may be longer than the matrix needs: only its columns are divided.
+    let needed = (columns - 1) * leading + rows;
+    let blocks = c.values[..needed]
+        .chunks_mut(COLUMN_BLOCK * leading)
+        .enumerate()
+        .map(|(index, values)| {
+            let first = index * COLUMN_BLOCK;
+            let width = COLUMN_BLOCK.min(columns - first);
+            let right = MatrixRef {
+                values: &b.values[first * b.leading..],
+                rows: b.rows,
+                columns: width,
+                leading: b.leading,
+            };
+            move || {
+                let target = MatrixMut {
+                    values,
+                    rows,
+                    columns: width,
+                    leading,
+                };
+                multiply_block(transpose_a, a, right, target, alpha, beta)
+            }
+        });
+    mandacaru_kernels::runtime::run_tasks(blocks)
+        .into_iter()
+        .collect()
+}
+/// A product with fewer than `2 COLUMN_BLOCK` columns, divided by rows of `C` and `A` into
+/// blocks of `ROW_BLOCK` (the last one shorter). The rows of a block are not contiguous in the
+/// columns of `C`, so each task forms its block in a buffer of its own (a copy of `C`'s rows when
+/// `beta` is not zero) and the blocks are copied back in order. Every element is still the inner
+/// product of its row of `A` and its column of `B` in the platform kernel's order, and the blocks
+/// are fixed by the dimensions, so the bits are the same on any number of threads.
+fn multiply_by_rows<T: Real>(
+    transpose_a: bool,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
+    let (rows, columns, leading) = (c.rows, c.columns, c.leading);
+    let current: &[T] = c.values;
+    let tasks = (0..rows).step_by(ROW_BLOCK).map(|first| {
+        let height = ROW_BLOCK.min(rows - first);
+        move || {
+            let mut block = vec![T::ZERO; height * columns];
+            if beta != T::ZERO {
+                for j in 0..columns {
+                    let from = first + j * leading;
+                    block[j * height..(j + 1) * height]
+                        .copy_from_slice(&current[from..from + height]);
+                }
+            }
+            // The rows `first..first + height` of `op(A)`: rows of `A`, or columns of a
+            // transposed `A`.
+            let left = if transpose_a {
+                MatrixRef {
+                    values: &a.values[first * a.leading..],
+                    rows: a.rows,
+                    columns: height,
+                    leading: a.leading,
+                }
+            } else {
+                MatrixRef {
+                    values: &a.values[first..],
+                    rows: height,
+                    columns: a.columns,
+                    leading: a.leading,
+                }
+            };
+            let target = MatrixMut {
+                values: &mut block,
+                rows: height,
+                columns,
+                leading: height,
+            };
+            multiply_block(transpose_a, left, b, target, alpha, beta).map(|()| block)
+        }
+    });
+    let blocks = mandacaru_kernels::runtime::run_tasks(tasks);
+    let values = c.values;
+    for (index, block) in blocks.into_iter().enumerate() {
+        let block = block?;
+        let first = index * ROW_BLOCK;
+        let height = ROW_BLOCK.min(rows - first);
+        for j in 0..columns {
+            let to = first + j * leading;
+            values[to..to + height].copy_from_slice(&block[j * height..(j + 1) * height]);
+        }
+    }
+    Ok(())
+}
+fn multiply_block<T: Real>(
+    transpose_a: bool,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
     let mut c = c;
     validate(a.values.len(), a.rows, a.columns, a.leading)?;
     validate(b.values.len(), b.rows, b.columns, b.leading)?;
     validate(c.values.len(), c.rows, c.columns, c.leading)?;
-    if a.columns != b.rows
-        || c.rows != a.rows
+    let (rows, inner) = if transpose_a {
+        (a.columns, a.rows)
+    } else {
+        (a.rows, a.columns)
+    };
+    if inner != b.rows
+        || c.rows != rows
         || c.columns != b.columns
-        || !alpha.is_finite()
-        || !beta.is_finite()
+        || !alpha.is_finite_value()
+        || !beta.is_finite_value()
     {
         return Err(Error::Invalid(
             "matrix multiplication dimensions or scale factors disagree".into(),
@@ -191,24 +896,20 @@ pub fn multiply(
     if c.rows == 0 || c.columns == 0 {
         return Ok(());
     }
-    if a.columns == 0 {
+    if inner == 0 {
         for column in 0..c.columns {
             for row in 0..c.rows {
                 let value = &mut c.values[row + column * c.leading];
-                *value = if beta == 0. { 0. } else { *value * beta };
+                *value = if beta == T::ZERO {
+                    T::ZERO
+                } else {
+                    *value * beta
+                };
             }
         }
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    if accelerate::multiply(&a, &b, &mut c, alpha, beta) {
-        return Ok(());
-    }
-    let left = DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
-    let right = DMatrixView::from_slice_with_strides(b.values, b.rows, b.columns, 1, b.leading);
-    let mut result =
-        DMatrixViewMut::from_slice_with_strides_mut(c.values, c.rows, c.columns, 1, c.leading);
-    result.gemm(alpha, &left, &right, beta);
+    T::multiply_platform(transpose_a, &a, &b, &mut c, alpha, beta);
     Ok(())
 }
 
@@ -235,10 +936,27 @@ mod accelerate {
         *mut f64,
         c_int,
     );
+    type SingleGemm = unsafe extern "C" fn(
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        f32,
+        *const f32,
+        c_int,
+        *const f32,
+        c_int,
+        f32,
+        *mut f32,
+        c_int,
+    );
     type SetThreads = unsafe extern "C" fn(c_uint) -> c_int;
     type GetThreads = unsafe extern "C" fn() -> c_uint;
     struct Functions {
         gemm: Gemm,
+        single_gemm: Option<SingleGemm>,
         set: SetThreads,
         get: GetThreads,
     }
@@ -257,9 +975,10 @@ mod accelerate {
                 let handle = (-2isize) as *mut c_void;
                 // SAFETY: fixed, NUL-terminated SDK symbol names; no library is
                 // unloaded. The NEWLAPACK symbol has the 32-bit integer ABI.
-                let (gemm, set, get) = unsafe {
+                let (gemm, single, set, get) = unsafe {
                     (
                         dlsym(handle, c"cblas_dgemm$NEWLAPACK".as_ptr()),
+                        dlsym(handle, c"cblas_sgemm$NEWLAPACK".as_ptr()),
                         dlsym(handle, c"BLASSetThreading".as_ptr()),
                         dlsym(handle, c"BLASGetThreading".as_ptr()),
                     )
@@ -268,10 +987,13 @@ mod accelerate {
                     return None;
                 }
                 // SAFETY: signatures match cblas_new.h and thread_api.h in the
-                // platform SDK. All pointers were checked and remain valid.
+                // platform SDK. All pointers were checked and remain valid; the
+                // single-precision symbol is optional (null: the portable route).
                 Some(unsafe {
                     Functions {
                         gemm: std::mem::transmute::<*mut c_void, Gemm>(gemm),
+                        single_gemm: (!single.is_null())
+                            .then(|| std::mem::transmute::<*mut c_void, SingleGemm>(single)),
                         set: std::mem::transmute::<*mut c_void, SetThreads>(set),
                         get: std::mem::transmute::<*mut c_void, GetThreads>(get),
                     }
@@ -291,59 +1013,81 @@ mod accelerate {
             }
         }
     }
-    pub(super) fn multiply(
-        a: &MatrixRef<'_>,
-        b: &MatrixRef<'_>,
-        c: &mut MatrixMut<'_>,
-        alpha: f64,
-        beta: f64,
-    ) -> bool {
-        let Some(functions) = functions() else {
-            return false;
+    /// The sizes of a product for the 32-bit-integer BLAS ABI, or `None` when one does not fit.
+    fn abi_sizes<T>(
+        transpose_a: bool,
+        a: &MatrixRef<'_, T>,
+        b: &MatrixRef<'_, T>,
+        c: &MatrixMut<'_, T>,
+    ) -> Option<[i32; 6]> {
+        let (rows, inner) = if transpose_a {
+            (a.columns, a.rows)
+        } else {
+            (a.rows, a.columns)
         };
-        let sizes = [
-            a.rows, b.columns, a.columns, a.leading, b.leading, c.leading,
-        ];
+        let sizes = [rows, b.columns, inner, a.leading, b.leading, c.leading];
         let mut abi = [0i32; 6];
         for (to, &from) in abi.iter_mut().zip(&sizes) {
-            let Ok(size) = i32::try_from(from) else {
-                return false;
-            };
-            *to = size;
+            *to = i32::try_from(from).ok()?;
         }
-        // SAFETY: the API reads and changes only this calling thread's model.
-        let previous = unsafe { (functions.get)() };
-        if unsafe { (functions.set)(1) } != 0 {
-            return false;
-        }
-        let _restore = Restore {
-            functions,
-            previous,
-        };
-        // SAFETY: the public wrapper checked every storage extent and matrix
-        // dimension. Column-major views use unit row stride and the supplied
-        // leading dimensions; Rust borrows guarantee disjoint mutable output.
-        // BLAS runs single-threaded and the prior policy is restored on return.
-        unsafe {
-            (functions.gemm)(
-                102,
-                111,
-                111,
-                abi[0],
-                abi[1],
-                abi[2],
-                alpha,
-                a.values.as_ptr(),
-                abi[3],
-                b.values.as_ptr(),
-                abi[4],
-                beta,
-                c.values.as_mut_ptr(),
-                abi[5],
-            );
-        }
-        true
+        Some(abi)
     }
+    macro_rules! accelerate_multiply {
+        ($name:ident, $t:ty, $field:expr) => {
+            pub(super) fn $name(
+                transpose_a: bool,
+                a: &MatrixRef<'_, $t>,
+                b: &MatrixRef<'_, $t>,
+                c: &mut MatrixMut<'_, $t>,
+                alpha: $t,
+                beta: $t,
+            ) -> bool {
+                let Some(functions) = functions() else {
+                    return false;
+                };
+                let Some(gemm) = $field(functions) else {
+                    return false;
+                };
+                let Some(abi) = abi_sizes(transpose_a, a, b, c) else {
+                    return false;
+                };
+                // SAFETY: the API reads and changes only this calling thread's model.
+                let previous = unsafe { (functions.get)() };
+                if unsafe { (functions.set)(1) } != 0 {
+                    return false;
+                }
+                let _restore = Restore {
+                    functions,
+                    previous,
+                };
+                // SAFETY: the public wrapper checked every storage extent and matrix
+                // dimension. Column-major views use unit row stride and the supplied
+                // leading dimensions; Rust borrows guarantee disjoint mutable output.
+                // BLAS runs single-threaded and the prior policy is restored on return.
+                unsafe {
+                    gemm(
+                        102,
+                        if transpose_a { 112 } else { 111 },
+                        111,
+                        abi[0],
+                        abi[1],
+                        abi[2],
+                        alpha,
+                        a.values.as_ptr(),
+                        abi[3],
+                        b.values.as_ptr(),
+                        abi[4],
+                        beta,
+                        c.values.as_mut_ptr(),
+                        abi[5],
+                    );
+                }
+                true
+            }
+        };
+    }
+    accelerate_multiply!(multiply_f64, f64, |f: &Functions| Some(f.gemm));
+    accelerate_multiply!(multiply_f32, f32, |f: &Functions| f.single_gemm);
     #[cfg(test)]
     #[test]
     fn calling_thread_policy_is_restored() {

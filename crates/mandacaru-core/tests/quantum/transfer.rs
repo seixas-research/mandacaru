@@ -84,14 +84,14 @@ fn molecular_transfer_tracks_orbital_signs_and_preserves_the_physical_density() 
             &context,
             &old_problem.encoding,
             old_problem.register("test").unwrap(),
-            first.complex128().unwrap(),
+            first.as_slice(),
         )
         .unwrap();
         let second = properties::spatial_rdms(
             &context,
             &new_problem.encoding,
             new_problem.register("test").unwrap(),
-            second.complex128().unwrap(),
+            second.as_slice(),
         )
         .unwrap();
         let density = |reference: &DMatrix<C64>, one: &[C64]| {
@@ -260,7 +260,7 @@ fn a_coupled_exchange_ansatz_follows_orbital_sign_flips() {
                 &context,
                 &problem.encoding,
                 problem.register("test").unwrap(),
-                state.complex128().unwrap(),
+                state.as_slice(),
             )
             .unwrap()
         };

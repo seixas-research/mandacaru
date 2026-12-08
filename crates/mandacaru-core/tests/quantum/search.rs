@@ -193,11 +193,11 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
             .apply(
                 &context,
                 problem.register("test").unwrap(),
-                first.solution.state.complex128().unwrap(),
+                first.solution.state.as_slice(),
             )
             .unwrap();
         let expected = mandacaru_quantum::evolution::inner(
-            first.solution.state.complex128().unwrap(),
+            first.solution.state.as_slice(),
             action.as_slice(),
         )
         .re;

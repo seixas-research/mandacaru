@@ -1,4 +1,4 @@
-//! The finite-difference route the analytic variational force replaced (MG-ZA, ZA-6), kept only
+//! The finite-difference route the analytic variational force replaced, kept only
 //! as a test oracle: a Richardson difference of the reduced Hamiltonian at fixed RDMs over
 //! displaced SCF solutions, MP2 selections and transformations, the displaced orbitals followed
 //! by assignment and, inside exactly degenerate clusters, by the polar factor of their overlap.
@@ -331,9 +331,8 @@ pub fn gradient(
         // (a quadratic form; the constant cancels in the difference).
         let shifted = match &residual {
             Some(Residual::Corrected { z, .. }) => {
-                let plus = problem.transition_rdms(z.plus.complex128()?, z.plus.complex128()?)?;
-                let minus =
-                    problem.transition_rdms(z.minus.complex128()?, z.minus.complex128()?)?;
+                let plus = problem.transition_rdms(z.plus.as_slice(), z.plus.as_slice())?;
+                let minus = problem.transition_rdms(z.minus.as_slice(), z.minus.as_slice())?;
                 let at_reference = (contracted(model, &plus, &identity, &unit)?
                     - contracted(model, &minus, &identity, &unit)?)
                     / (2. * z.scale);

@@ -1,4 +1,4 @@
-//! The explicit atom-position derivative of the periodic screened exact exchange (HX-1).
+//! The explicit atom-position derivative of the periodic screened exact exchange.
 //!
 //! The force of a hybrid crystal is the derivative of the exchange energy at FIXED occupied
 //! states (the AO coefficients `c_n(q)`, so the density matrices `D`), plus the orthonormality
@@ -33,7 +33,7 @@
 //! with tangent inputs, so a change of the energy is a change of this derivative.
 //!
 //! A spinor crystal (time-reversal symmetric: [`Crystal`] only builds a spinor hybrid in that
-//! case) is the same pass with the rows doubled (`2m`, `D_spin = D`, occupation 1; SH-F1). The
+//! case) is the same pass with the rows doubled (`2m`, `D_spin = D`, occupation 1). The
 //! motion's owners and the responses are always in the SCALAR frame of one spin block: `owner`
 //! names an atom for each of the `m` functions (a bra row `(sigma, mu)` goes to `owner[mu]`) and
 //! every `Z` is `p x m`, summed over the two components because `dC/dR` is spin diagonal.

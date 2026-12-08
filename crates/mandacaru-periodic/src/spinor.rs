@@ -1,6 +1,7 @@
 //! Two-component Bloch states with a vector magnetization and separable SOC.
 //! Spin-major ordering: alpha orbitals followed by beta orbitals.
 use super::{invalid, solver, Crystal, KPoint};
+use crate::real::PeriodicReal;
 use mandacaru_math::{
     linalg::davidson, linalg::eigen, linalg::rmm_diis, storage::MatrixSource, Buffer, Result, C64,
 };
@@ -33,6 +34,10 @@ pub(crate) fn exchange_correlation_with(
     fields: &[f64],
     tau: Option<&[f64]>,
 ) -> Result<super::fields::Terms> {
+    let fft = match fft {
+        solver::GridFftRef::Float64(fft) => return exchange_correlation_in(c, fft, fields, tau),
+        fft => fft,
+    };
     if c.time_reversal {
         return super::fields::evaluate_with(c, fft, fields, tau, 1);
     }
@@ -49,6 +54,63 @@ pub(crate) fn exchange_correlation_with(
         &c.context,
         &c.grid,
         &mut solver::Spectral::new(c, fft)?,
+        pauli.as_slice(),
+        &c.functional,
+        c.relativistic && kind.relativistic_exchange(),
+        true,
+    )?;
+    Ok(super::fields::Terms {
+        energy: lifted.energy,
+        potential: lifted.potentials,
+        kinetic_potential: None,
+        gradients: lifted.gradients,
+        flux: lifted.flux,
+        nonlocal_source: lifted.nonlocal_source,
+    })
+}
+
+/// [`exchange_correlation`] in the scalar `R` of the crystal.
+pub(crate) fn exchange_correlation_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut mandacaru_math::fft::Fft3<R>,
+    fields: &[R],
+    tau: Option<&[R]>,
+) -> Result<super::fields::Terms<R>> {
+    if c.time_reversal {
+        return super::fields::evaluate_in(c, fft, fields, tau, 1);
+    }
+    let n = c.grid.index.points();
+    let kind = mandacaru_models::functional(&c.functional)?.semilocal;
+    let mut pauli = c.context.copy_slice(fields)?;
+    for k in 0..n {
+        pauli.as_mut_slice()[k] += c.core.as_slice()[k];
+    }
+    if let Some(tau) = tau {
+        let mut kinetic = c.context.copy_slice(tau)?;
+        for k in 0..n {
+            kinetic.as_mut_slice()[k] += c.core_tau.as_ref().map_or(R::ZERO, |t| t.as_slice()[k]);
+        }
+        let lifted = mandacaru_models::noncollinear_xc::evaluate_meta_on(
+            &c.context,
+            &c.grid,
+            &mut solver::SpectralIn::new(c, fft)?,
+            (pauli.as_slice(), kinetic.as_slice(), None),
+            &c.functional,
+            (c.relativistic, true),
+        )?;
+        return Ok(super::fields::Terms {
+            energy: lifted.energy,
+            potential: lifted.potentials,
+            kinetic_potential: Some(lifted.kinetic),
+            gradients: Some(lifted.gradients),
+            flux: Some(lifted.flux),
+            nonlocal_source: lifted.nonlocal_source,
+        });
+    }
+    let lifted = mandacaru_models::noncollinear_xc::evaluate_on(
+        &c.context,
+        &c.grid,
+        &mut solver::SpectralIn::new(c, fft)?,
         pauli.as_slice(),
         &c.functional,
         c.relativistic && kind.relativistic_exchange(),

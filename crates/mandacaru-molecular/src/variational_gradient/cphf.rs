@@ -19,8 +19,8 @@ pub const MATRIX_FREE_ABOVE: usize = 3000;
 /// every factor): the preconditioned system converges in a few tens.
 const MAX_ITERATIONS: usize = 300;
 
-/// A symmetric orbital Hessian: the one trait every orbital response of the molecule solves with
-/// (REFACTOR P5), the CPHF of the variational gradients ([`Closed`], [`Open`], the spinor's) and
+/// A symmetric orbital Hessian: the one trait every orbital response of the molecule solves with:
+/// the CPHF of the variational gradients ([`Closed`], [`Open`], the spinor's) and
 /// the Z-vector of the excited-state gradients (the singlet `A + B` of a closed shell, the
 /// spin-conserving one of an unrestricted reference, the spinor's).
 pub trait Hessian {
@@ -77,8 +77,8 @@ pub struct Solve {
     pub converged: bool,
 }
 
-/// The one preconditioned conjugate-gradient solve of the molecule's orbital responses
-/// (REFACTOR P5): `H z = rhs` from `z = 0`, preconditioned by the orbital-energy differences,
+/// The one preconditioned conjugate-gradient solve of the molecule's orbital responses:
+/// `H z = rhs` from `z = 0`, preconditioned by the orbital-energy differences,
 /// until `|r| <= tolerance |rhs|` or `max_iterations` products. The CPHF of the variational
 /// gradients and the Z-vector of the excited states both run it. Non-positive orbital-energy
 /// differences, or a Hessian that is not positive along a search direction (an unstable

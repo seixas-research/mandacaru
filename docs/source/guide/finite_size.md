@@ -210,8 +210,9 @@ $S_c(k) = a k^2 + b k^4$ reliably extracts the curvature $\lim_{k \to 0} S_c(k)/
 ### Python interface
 
 Finite-size corrections are accessible via the `finite_size_correction` method on the calculator
-(it reads spin-free density matrices, so a spin-orbit crystal's spinor model raises
-`NotImplementedError`):
+(a quantum method on a periodic structure; `method="dft"` raises `ValueError`. A spin-orbit
+crystal's spinor model runs too: its density matrices are reduced to spin-summed spatial ones
+first):
 
 ```python
 from ase import Atoms

@@ -1,4 +1,4 @@
-//! Outer self-consistent linear-response loop for DFT+U parameters (`LR-12`).
+//! Outer self-consistent linear-response loop for DFT+U parameters.
 //!
 //! Off by default. Iterates single-shot linear-response measurement (`hubbard_response_with_options`)
 //! with damped updates `U_{k+1} = (1 - damping) U_k + damping U_out` until element-averaged
@@ -17,7 +17,7 @@ use mandacaru_models::{
     hubbard_response::Options as ResponseOptions,
 };
 
-/// Controls for the outer self-consistent linear-response loop (`LR-12`).
+/// Controls for the outer self-consistent linear-response loop.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub max_iterations: usize,
@@ -60,7 +60,7 @@ pub struct SelfConsistentResponse {
     pub state: PeriodicResult,
 }
 
-/// Runs the outer damped self-consistent linear-response loop (`LR-12`), returning updated
+/// Runs the outer damped self-consistent linear-response loop, returning updated
 /// Hubbard shell parameters with `U_source = "lr-scf"`.
 pub fn converge_hubbard_u(
     crystal: &Crystal,
@@ -75,15 +75,13 @@ pub fn converge_hubbard_u(
         || options.damping > 1.
         || options.alphas.is_empty()
     {
-        return Err(invalid(
-            "invalid LR-12 self-consistent Hubbard response options",
-        ));
+        return Err(invalid("invalid self-consistent Hubbard response options"));
     }
-    let mut spec = crystal
-        .hubbard
-        .as_ref()
-        .cloned()
-        .ok_or_else(|| invalid("LR-12 requires a crystal with a hubbard specification"))?;
+    let mut spec = crystal.hubbard.as_ref().cloned().ok_or_else(|| {
+        invalid(
+            "the self-consistent Hubbard response requires a crystal with a hubbard specification",
+        )
+    })?;
     let n_shells = spec.shells.len();
     let mut owned_state: Option<PeriodicResult> = None;
     let fit = if options.alphas.len() >= 2 {
@@ -142,7 +140,7 @@ pub fn converge_hubbard_u(
             crystal.solve_with_hubbard(&options.scf_options, Some(current), None, Some(&spec))?;
         if !next_state.converged {
             return Err(invalid(format!(
-                "SCF failed to converge at LR-12 iteration {iteration}"
+                "SCF failed to converge at self-consistent response iteration {iteration}"
             )));
         }
         owned_state = Some(next_state);
@@ -152,8 +150,10 @@ pub fn converge_hubbard_u(
         }
     }
 
-    let response = last_response.ok_or_else(|| invalid("LR-12 ran zero iterations"))?;
-    let state = owned_state.ok_or_else(|| invalid("LR-12 solved zero iterations"))?;
+    let response =
+        last_response.ok_or_else(|| invalid("the self-consistent response ran zero iterations"))?;
+    let state = owned_state
+        .ok_or_else(|| invalid("the self-consistent response solved zero iterations"))?;
     let elements = history.last().cloned().unwrap_or_default();
     Ok(SelfConsistentResponse {
         iterations: history.len(),

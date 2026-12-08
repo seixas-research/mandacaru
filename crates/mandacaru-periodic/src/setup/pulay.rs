@@ -557,49 +557,6 @@ pub fn kinetic_grid(
     samples: &[Complex64],
     functions: usize,
 ) -> Result<Matrix> {
-    kinetic_grid_typed(ctx, grid, k, samples, functions, |x| x)
-}
-
-/// Float32 sample variant of [`kinetic_grid`].
-pub fn kinetic_grid_f32(
-    ctx: &Context,
-    grid: &SpatialGrid,
-    k: [f64; 3],
-    samples: &[num_complex::Complex32],
-    functions: usize,
-) -> Result<Matrix> {
-    kinetic_grid_typed(ctx, grid, k, samples, functions, |x| {
-        Complex64::new(x.re as f64, x.im as f64)
-    })
-}
-
-/// [`kinetic_grid`] dispatched over [`mandacaru_math::storage::ComplexSamples`].
-pub fn kinetic_grid_samples(
-    ctx: &Context,
-    grid: &SpatialGrid,
-    k: [f64; 3],
-    samples: &mandacaru_math::storage::ComplexSamples,
-    functions: usize,
-) -> Result<Matrix> {
-    use mandacaru_math::storage::ComplexSamples;
-    match samples {
-        ComplexSamples::Float64(buf) => kinetic_grid(ctx, grid, k, buf.as_slice(), functions),
-        ComplexSamples::Float32(buf) => kinetic_grid_f32(ctx, grid, k, buf.as_slice(), functions),
-        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
-            let expanded = samples.read(ctx)?;
-            kinetic_grid(ctx, grid, k, &expanded, functions)
-        }
-    }
-}
-
-fn kinetic_grid_typed<T: Copy>(
-    ctx: &Context,
-    grid: &SpatialGrid,
-    k: [f64; 3],
-    samples: &[T],
-    functions: usize,
-    convert: impl Fn(T) -> Complex64,
-) -> Result<Matrix> {
     let n = grid.index.points();
     if samples.len() != product(&[n, functions])? {
         return Err(invalid(
@@ -627,7 +584,7 @@ fn kinetic_grid_typed<T: Copy>(
     let mut fft = Fft3::new(ctx, grid.index.shape())?;
     for (to, from) in transformed.chunks_mut(n).zip(samples.chunks(n)) {
         for ((target, source), factor) in to.iter_mut().zip(from).zip(phase.as_slice()) {
-            *target = convert(*source) * factor;
+            *target = *source * factor;
         }
         fft.transform(to, false)?;
         for (target, factor) in to.iter_mut().zip(&weights) {
@@ -636,6 +593,74 @@ fn kinetic_grid_typed<T: Copy>(
     }
     let transformed = Matrix::from_vec(n, functions, transformed);
     hermitian_gram(&transformed)
+}
+
+/// [`kinetic_grid`] of float32 samples, in float32: the phase, the transform and the weights
+/// act on complex64 rows (half the workspace of the float64 form), and the Gram matrix of the
+/// transformed rows is the small float64 result.
+pub fn kinetic_grid_f32(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    k: [f64; 3],
+    samples: &[num_complex::Complex32],
+    functions: usize,
+) -> Result<Matrix> {
+    use num_complex::Complex32;
+    let n = grid.index.points();
+    if samples.len() != product(&[n, functions])? {
+        return Err(invalid(
+            "orbital samples do not match the grid and function count",
+        ));
+    }
+    let dv = grid.step.determinant().abs();
+    let symbols = reciprocal::bloch(ctx, grid, k)?;
+    let _weights_held = ctx.reserve(product(&[n, 4])?)?;
+    let weights: Vec<f32> = symbols
+        .squares
+        .as_slice()
+        .iter()
+        .map(|s| ((0.5 * s / (dv * n as f64)).sqrt() * dv) as f32)
+        .collect();
+    drop(symbols);
+    let mut phase = ctx.allocate::<Complex32>(n)?;
+    for (j, value) in phase.as_mut_slice().iter_mut().enumerate() {
+        let r = grid.point(j);
+        let angle = -(k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
+        *value = Complex32::new(angle.cos() as f32, angle.sin() as f32);
+    }
+    let _held = ctx.reserve(product(&[n, functions, 8])?)?;
+    let mut transformed = vec![Complex32::new(0., 0.); n * functions];
+    let mut fft = Fft3::<f32>::new(ctx, grid.index.shape())?;
+    for (to, from) in transformed.chunks_mut(n).zip(samples.chunks(n)) {
+        for ((target, source), factor) in to.iter_mut().zip(from).zip(phase.as_slice()) {
+            *target = *source * factor;
+        }
+        fft.transform(to, false)?;
+        for (target, factor) in to.iter_mut().zip(&weights) {
+            *target *= *factor;
+        }
+    }
+    mandacaru_math::gemm::complex_gram_f32(ctx, &transformed, n, functions, 1.)
+        .map(|gram| gram.map(|v| mandacaru_math::C64::new(f64::from(v.re), f64::from(v.im))))
+}
+
+/// [`kinetic_grid`] dispatched over [`mandacaru_math::storage::ComplexSamples`].
+pub fn kinetic_grid_samples(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    k: [f64; 3],
+    samples: &mandacaru_math::storage::ComplexSamples,
+    functions: usize,
+) -> Result<Matrix> {
+    use mandacaru_math::storage::ComplexSamples;
+    match samples {
+        ComplexSamples::Float64(buf) => kinetic_grid(ctx, grid, k, buf.as_slice(), functions),
+        ComplexSamples::Float32(buf) => kinetic_grid_f32(ctx, grid, k, buf.as_slice(), functions),
+        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
+            let expanded = samples.read(ctx)?;
+            kinetic_grid(ctx, grid, k, &expanded, functions)
+        }
+    }
 }
 
 /// P2: `G^a = -sum_G conj(FFT[e^{-ik.r} d_a chi_mu]) w(G) FFT[e^{-ik.r} chi_nu]`, the derivative

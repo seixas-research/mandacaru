@@ -20,7 +20,7 @@
 //! gradient `grad n_a = 2 sum Re D_a phi grad phi` (the molecular scalar meta-GGA's own choice),
 //! and its channel matrices carry
 //! `1/2 v_tau grad phi . grad phi + F . (phi grad phi + grad phi phi)` as the scalar Fock does.
-//! A screened hybrid (HSE06, F2c) keeps the restricted evaluation's frozen sphere terms (linear in
+//! A screened hybrid (HSE06) keeps the restricted evaluation's frozen sphere terms (linear in
 //! the charge) and replaces its exact exchange by that of the four spin blocks,
 //! `-(a/2) sum_st tr(D_ts K[D_st])` (spin-flip blocks included), and adds the spheres' vector
 //! polarization (`SpinTerms::vector_polarization`): the same function of the Pauli fields as the
@@ -30,12 +30,20 @@
 //! spinors themselves (`molecular::paw::gradient::spinor_screened`), so it needs unit occupations.
 //! A semilocal functional takes DFT+U; a screened hybrid with DFT+U raises by name.
 use super::integrals::MolecularIntegrals;
+use super::real::MolecularReal;
 use crate::invalid;
 use mandacaru_math::{storage::RealSamples, storage::SampleBlocks, Buffer, Result, C64};
 use mandacaru_models::{noncollinear, spin::SpinRep, xc};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 type Matrix = DMatrix<C64>;
+
+/// A float64 complex table of an outside interface (the setup's spin-orbit term) in the scalar of
+/// the calculation: each entry rounded once.
+fn narrowed<R: MolecularReal>(table: &DMatrix<C64>) -> DMatrix<Complex<R>> {
+    table.map(|v| Complex::new(R::narrow(v.re), R::narrow(v.im)))
+}
 
 /// The energy and `2m x 2m` Fock of a spinor density.
 pub struct SpinorEvaluation {
@@ -63,37 +71,6 @@ pub fn check(integrals: &MolecularIntegrals, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `task(phi, stride, start, count)` on every block of the orthonormal orbital samples, the
-/// blocks on the context's lanes (each with its own block reader) and the results in block order.
-/// A block's arithmetic is the same whichever lane runs it, so a caller that adds the results in
-/// that order gets the same numbers as the serial loop over the blocks.
-fn sample_blocks<T: Send>(
-    integrals: &MolecularIntegrals,
-    task: impl Fn(&[f64], usize, usize, usize) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    let (ctx, m, n) = (
-        &integrals.context,
-        integrals.m(),
-        integrals.grid.index.points(),
-    );
-    let samples = &integrals.orthonormal_samples;
-    let block = n.min(SampleBlocks::BLOCK);
-    let starts: Vec<usize> = (0..n).step_by(block).collect();
-    let lanes = ctx.lanes(mandacaru_math::Level::Threads, starts.len());
-    let mut readers = (0..lanes)
-        .map(|_| SampleBlocks::new(ctx, samples, m, n))
-        .collect::<Result<Vec<_>>>()?;
-    ctx.map_tasks(
-        mandacaru_math::Level::Threads,
-        &mut readers,
-        starts.len(),
-        |blocks, t| {
-            let count = blocks.load(starts[t])?;
-            task(blocks.values(), blocks.stride(), starts[t], count)
-        },
-    )
-}
-
 /// `n_c(x) = sum_ab M_c[a, b] phi_a(x) phi_b(x)` for real symmetric `matrices` (unclamped: a
 /// magnetization channel takes either sign), one block of the grid each.
 pub(crate) fn channel_densities(
@@ -104,28 +81,34 @@ pub(crate) fn channel_densities(
     let mut out = integrals
         .context
         .allocate::<f64>(mandacaru_math::product(&[matrices.len(), n])?)?;
-    let parts = sample_blocks(integrals, |phi, w, _, count| {
-        let mut values = vec![0.; matrices.len() * count];
-        for (c, matrix) in matrices.iter().enumerate() {
-            for i in 0..count {
-                let mut value = 0.;
-                for a in 0..m {
-                    let row: f64 = (0..m).map(|b| matrix[(a, b)] * phi[b * w + i]).sum();
-                    value += phi[a * w + i] * row;
-                }
-                values[c * count + i] = value;
-            }
-        }
-        Ok(values)
-    })?;
     let block = n.min(SampleBlocks::BLOCK);
-    for (t, values) in parts.iter().enumerate() {
-        let (start, count) = (t * block, values.len() / matrices.len().max(1));
-        for c in 0..matrices.len() {
-            out.as_mut_slice()[c * n + start..c * n + start + count]
-                .copy_from_slice(&values[c * count..(c + 1) * count]);
-        }
-    }
+    super::dft::sample_blocks(
+        integrals,
+        0,
+        mandacaru_math::product(&[matrices.len(), block, 8])?,
+        |phi, w, _, count, _| {
+            let mut values = vec![0.; matrices.len() * count];
+            for (c, matrix) in matrices.iter().enumerate() {
+                for i in 0..count {
+                    let mut value = 0.;
+                    for a in 0..m {
+                        let row: f64 = (0..m).map(|b| matrix[(a, b)] * phi[b * w + i]).sum();
+                        value += phi[a * w + i] * row;
+                    }
+                    values[c * count + i] = value;
+                }
+            }
+            Ok(values)
+        },
+        |t, values| {
+            let (start, count) = (t * block, values.len() / matrices.len().max(1));
+            for c in 0..matrices.len() {
+                out.as_mut_slice()[c * n + start..c * n + start + count]
+                    .copy_from_slice(&values[c * count..(c + 1) * count]);
+            }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -138,32 +121,38 @@ pub(crate) fn local_matrix(integrals: &MolecularIntegrals, v: &[f64]) -> Result<
     let dv = integrals.grid.index.dv();
     let mut out = DMatrix::<f64>::zeros(m, m);
     // Each block's dots, added to the matrix in block order (the serial loop's order).
-    let parts = sample_blocks(integrals, |phi, w, start, count| {
-        let mut dots = Vec::with_capacity(m * (m + 1) / 2);
-        for b in 0..m {
-            for a in 0..=b {
-                dots.push(
-                    (0..count)
-                        .map(|i| phi[a * w + i] * phi[b * w + i] * v[start + i])
-                        .sum::<f64>(),
-                );
-            }
-        }
-        Ok(dots)
-    })?;
-    for dots in parts {
-        let mut k = 0;
-        for b in 0..m {
-            for a in 0..=b {
-                let dot = dots[k];
-                k += 1;
-                out[(a, b)] += dot * dv;
-                if a != b {
-                    out[(b, a)] += dot * dv;
+    super::dft::sample_blocks(
+        integrals,
+        0,
+        mandacaru_math::product(&[m, m + 1, 4])?,
+        |phi, w, start, count, _| {
+            let mut dots = Vec::with_capacity(m * (m + 1) / 2);
+            for b in 0..m {
+                for a in 0..=b {
+                    dots.push(
+                        (0..count)
+                            .map(|i| phi[a * w + i] * phi[b * w + i] * v[start + i])
+                            .sum::<f64>(),
+                    );
                 }
             }
-        }
-    }
+            Ok(dots)
+        },
+        |_, dots| {
+            let mut k = 0;
+            for b in 0..m {
+                for a in 0..=b {
+                    let dot = dots[k];
+                    k += 1;
+                    out[(a, b)] += dot * dv;
+                    if a != b {
+                        out[(b, a)] += dot * dv;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -307,10 +296,13 @@ pub(crate) fn current_matrix(
 }
 /// integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
 /// the term it folded from its crystal ([`crate::periodic::paw::PawSupercell`]).
-pub fn spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
-    // A supercell holds its folded term already.
+pub fn spin_orbit_term<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<Option<DMatrix<Complex<R>>>> {
+    // A supercell holds its folded term already (a float64 table of the setup, joined once to the
+    // scalar of the calculation).
     if let Some(source) = integrals.paw_supercell.as_ref() {
-        return Ok(source.spin_orbit.as_ref().map(|term| (**term).clone()));
+        return Ok(source.spin_orbit.as_ref().map(|term| narrowed(term)));
     }
     // A molecule's is formed once per integrals (the SCF, its final operator, the response and the
     // gradients all ask for it); an error is not kept, so a failed build is retried and raises again.
@@ -321,7 +313,9 @@ pub fn spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>>
     Ok(integrals.spin_orbit.get_or_init(|| term).clone())
 }
 
-fn molecular_spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Matrix>> {
+fn molecular_spin_orbit_term<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<Option<DMatrix<Complex<R>>>> {
     let Some(setup) = integrals.paw_setup.as_ref() else {
         return Ok(None);
     };
@@ -335,8 +329,11 @@ fn molecular_spin_orbit_term(integrals: &MolecularIntegrals) -> Result<Option<Ma
             "the spin-orbit term does not match the basis of the integrals",
         ));
     }
-    let l = lowdin.map(|v| C64::new(v, 0.));
-    let mut out = Matrix::zeros(2 * m, 2 * m);
+    // The setup's term is a float64 table (an outside interface): it joins the scalar of the
+    // calculation here, once.
+    let h = narrowed(&h);
+    let l = lowdin.map(|v| Complex::new(v, R::ZERO));
+    let mut out = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
     for s in 0..2 {
         for t in 0..2 {
             let block = h.view((s * ao, t * ao), (ao, ao));
@@ -360,10 +357,13 @@ pub fn spinor_response(
 }
 
 /// What every evaluation of one functional on one geometry shares, built once per SCF rather
-/// than per iteration: a meta-GGA's orbital gradients and a screened hybrid's pair integrals.
+/// than per iteration: a meta-GGA's orbital gradients, a screened hybrid's pair integrals and the
+/// isolated Poisson solver of the grid (its kernel is a transform of the padded box).
 pub(crate) struct Shared {
     pub(crate) gradients: Option<RealSamples>,
     pub(crate) screening: Option<super::dft::Screening>,
+    /// An evaluation holds it for its Hartree solve; evaluations of one `Shared` do not overlap.
+    pub(crate) poisson: std::sync::Mutex<mandacaru_math::fft::Poisson>,
 }
 impl Shared {
     pub(crate) fn new(integrals: &MolecularIntegrals, name: &str) -> Result<Self> {
@@ -375,6 +375,10 @@ impl Shared {
         Ok(Self {
             gradients,
             screening: integrals.screening(name)?,
+            poisson: std::sync::Mutex::new(mandacaru_math::fft::Poisson::isolated(
+                &integrals.context,
+                &integrals.grid,
+            )?),
         })
     }
 }
@@ -389,7 +393,7 @@ pub(crate) struct ChannelPotentials {
 /// [`spinor_response`] and what its force needs: the grid fields of the charge (the valence of
 /// `D_0 / 2` per spin, its Hartree potential, the charge channel's exchange-correlation
 /// potentials) and the Pauli-channel exchange-correlation potentials. One loop over the spinor
-/// terms (`crate::spinor_terms`, REFACTOR P4).
+/// terms (`crate::spinor_terms`).
 pub(crate) fn spinor_parts(
     integrals: &MolecularIntegrals,
     d: &Matrix,
@@ -434,10 +438,6 @@ fn spinor_parts_with(
         name,
         shared,
         spin_orbit,
-        poisson: std::cell::RefCell::new(mandacaru_math::fft::Poisson::isolated(
-            &integrals.context,
-            &integrals.grid,
-        )?),
         complex_density,
         field,
     };
@@ -802,8 +802,8 @@ impl MolecularIntegrals {
             };
             // One start: the orbitals of the core Hamiltonian (with the spin-orbit term), or of the
             // Fock matrix of the given density. A second start with the frontier spinors turned in
-            // spin space ran beside it until 2026-11-24; it never gave the lower state (15 cells,
-            // `dev_plan/SOC_PLAN.md`) and on Au-Be it did not converge in 600 iterations.
+            // spin space was tried beside it and removed: it never gave the lower state (15 cells)
+            // and on Au-Be it did not converge in 600 iterations.
             let (start, start_levels) = match &density {
                 Some(d) => {
                     let (levels, orbitals) = mandacaru_math::linalg::eigen(evaluate(d)?.fock)?;
@@ -867,6 +867,7 @@ impl MolecularIntegrals {
                 workspace,
                 Some((functional, eh, exc)),
                 hubbard_data,
+                None,
                 None,
             )?;
             out.smearing_width = smearing.map(|(_, w)| w);

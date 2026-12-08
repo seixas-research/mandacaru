@@ -188,7 +188,7 @@ impl RdmMeasurement {
             |ladders: &[Vec<(usize, bool)>], at: [usize; 4]| -> Result<Option<Element>> {
                 let mut merged: HashMap<(u64, u64), f64> = HashMap::new();
                 for product in ladders {
-                    for t in &encoding.monomial(ctx, product)?.terms {
+                    for t in &encoding.monomial::<f64>(ctx, product)?.terms {
                         *merged.entry((t.x, t.z)).or_default() += t.coefficient.re;
                     }
                 }

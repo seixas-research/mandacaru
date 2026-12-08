@@ -36,7 +36,7 @@ pub fn complexes(v: &Value) -> Vec<Complex64> {
         .map(|p| Complex64::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
         .collect()
 }
-/// Largest difference over the largest magnitude of the reference (T1).
+/// Largest difference over the largest magnitude of the reference.
 pub fn relative<T: Copy + Into<Complex64>>(got: &[T], want: &[T]) -> f64 {
     assert_eq!(got.len(), want.len());
     let scale = want.iter().map(|w| (*w).into().norm()).fold(0., f64::max);

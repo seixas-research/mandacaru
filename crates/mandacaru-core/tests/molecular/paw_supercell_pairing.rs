@@ -585,6 +585,155 @@ fn the_force_contraction_over_the_pairs_equals_the_whole_contraction_for_p_funct
     assert!(out.engine < 1e-12, "{:e}", out.engine);
 }
 
+/// The crystal of the H2 chain at the points the pairing of `mesh` computes, the mesh's
+/// listed points (each partner the conjugate of its source) not yet in it, the pairing, and the
+/// folded density and energy-weighted density at the computed points.
+struct PairedParts {
+    crystal: mandacaru_periodic::Crystal,
+    listed: Vec<mandacaru_periodic::KPoint>,
+    pairing: Pairing,
+    density: Vec<DMatrix<C64>>,
+    weighted: Vec<DMatrix<C64>>,
+    onsite: DMatrix<C64>,
+}
+
+fn paired_parts(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> PairedParts {
+    let cells = PawSupercell::new(ctx, setup, mesh).unwrap();
+    let count = cells.n_cells();
+    let pairing = Pairing::for_setup(ctx, setup, mesh, &cells.kpoints).unwrap();
+    assert!(pairing.is_paired());
+    let at: Vec<[f64; 3]> = pairing
+        .computed()
+        .into_iter()
+        .map(|index| cells.kpoints[index])
+        .collect();
+    let mut crystal = setup
+        .with_kpoints(ctx, &at, &pairing.weights())
+        .unwrap()
+        .build(ctx)
+        .unwrap();
+    let conjugation = Conjugation::of(crystal.description.as_ref().unwrap()).unwrap();
+    let onsite = hartree_fock_onsite(&crystal).unwrap();
+    let cartesian = setup.cartesian_kpoints(&cells.kpoints).unwrap();
+    let mut built = std::mem::take(&mut crystal.points);
+    for point in &mut built {
+        point.weight = 1. / count as f64;
+    }
+    let listed = pairing
+        .expand(built, |source, index| {
+            conjugation.point(
+                ctx,
+                source,
+                cells.kpoints[index],
+                cartesian[index],
+                1. / count as f64,
+            )
+        })
+        .unwrap();
+    let size = count * cells.m;
+    let chosen = |x: &DMatrix<f64>| {
+        let folded = cells.fold_density(x).unwrap();
+        pairing
+            .computed()
+            .into_iter()
+            .map(|index| folded[index].clone())
+            .collect::<Vec<_>>()
+    };
+    let density = chosen(&symmetric_pattern(size, 0.5, 0.3));
+    let weighted = chosen(&symmetric_pattern(size, 0.05, 1.1));
+    PairedParts {
+        crystal,
+        listed,
+        pairing,
+        density,
+        weighted,
+        onsite,
+    }
+}
+
+/// A crystal whose list of k-points is replaced through [`Crystal::list_points`] keeps the weight
+/// of every point in the density its one-body force reads: the force of the H2 chain (3,1,1)
+/// listing its three mesh points over the two computed ones equals the contraction over every
+/// point of a crystal built at all three, in the terms that read the density (the grid
+/// density and the compensation moments).
+#[test]
+fn a_crystal_whose_point_list_is_replaced_keeps_every_points_weight_in_the_density() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let make = || cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+    let mesh = [3, 1, 1];
+    let setup = make();
+    let mut parts = paired_parts(&ctx, &setup, mesh);
+    let listed = std::mem::take(&mut parts.listed);
+    assert_eq!(listed.len(), 3);
+    let weight: f64 = listed.iter().map(|point| point.weight).sum();
+    assert!((weight - 1.).abs() < 1e-14, "{weight}");
+    parts.crystal.list_points(listed).unwrap();
+    let onsite = parts.onsite.clone();
+    let listed_force = supercell_gradient(
+        &parts.crystal,
+        &parts.density,
+        &parts.weighted,
+        &onsite,
+        &parts.pairing,
+    )
+    .unwrap();
+    // The reference: every mesh point built and contracted, the pairing of a magnetic setup.
+    let whole = whole_mesh_pairing(&ctx, make(), mesh);
+    let cells = PawSupercell::new(&ctx, &setup, mesh).unwrap();
+    let size = cells.n_cells() * cells.m;
+    let every = |x: &DMatrix<f64>| cells.fold_density(x).unwrap();
+    let all = setup
+        .with_kpoints(&ctx, &cells.kpoints, &[1. / 3.; 3])
+        .unwrap()
+        .build(&ctx)
+        .unwrap();
+    let reference = supercell_gradient(
+        &all,
+        &every(&symmetric_pattern(size, 0.5, 0.3)),
+        &every(&symmetric_pattern(size, 0.05, 1.1)),
+        &onsite,
+        &whole,
+    )
+    .unwrap();
+    let (gap, largest) = breakdown_gap(&listed_force, &reference);
+    let dense = reference
+        .dense
+        .iter()
+        .flatten()
+        .fold(0f64, |w, v| w.max(v.abs()));
+    println!(
+        "H2 chain {mesh:?}: listed crystal against the whole contraction, largest term {largest:.3e}, dense {dense:.3e}, miss {gap:.2e} Ha/Bohr"
+    );
+    assert!(largest > 1e-3 && dense > 1e-6, "forces vanish");
+    assert!(gap < 1e-12, "{gap:e}");
+}
+
+/// Assigning the point list of a crystal built on fewer points leaves its share counting the
+/// points it was built with: the density refuses the crystal by naming the mismatch, rather than
+/// summing the points of the share only.
+#[test]
+fn a_crystal_whose_share_counts_other_points_than_it_lists_is_refused_by_name() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let setup = cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
+    let mut parts = paired_parts(&ctx, &setup, [3, 1, 1]);
+    parts.crystal.points = std::mem::take(&mut parts.listed);
+    let refusal = match supercell_gradient(
+        &parts.crystal,
+        &parts.density,
+        &parts.weighted,
+        &parts.onsite,
+        &parts.pairing,
+    ) {
+        Ok(_) => panic!("a crystal that lists more points than its share counts must be refused"),
+        Err(error) => error.to_string(),
+    };
+    println!("{refusal}");
+    assert!(
+        refusal.contains("lists 3 k-points but its share counts 2"),
+        "{refusal}"
+    );
+}
+
 /// The sum over the computed points weighted by their pairs, completed with the conjugate
 /// partner, is the sum over both points of the pair, and a self-conjugate point's block is its
 /// own completion; the sum without the completion is not (it would miss the partner's `m != 0`

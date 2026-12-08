@@ -19,7 +19,7 @@ use mandacaru_periodic::{
     solver::Options,
 };
 use nalgebra::Matrix3;
-use std::f64::consts::PI;
+use std::{f64::consts::PI, sync::Arc};
 
 fn cell() -> Matrix3<f64> {
     Matrix3::new(6., 0.5, 0., 0., 7., 0.3, 0., 0., 8.)
@@ -356,11 +356,63 @@ fn born_charges_symmetry_reduction_and_relaxed_piezoelectric_work_on_crystals() 
     }
 }
 
+/// The single-zeta basis of the polar LiH chain is confined by this energy shift (eV; the default
+/// is 0.1 eV). The cost of an analytic force follows the number of basis function images that
+/// reach an atom's sphere, which a shorter basis cuts.
+const POLAR_CONFINEMENT_EV: f64 = 4.0;
+
+/// The polar skew LiH chain of the Born-charge and soft-mode gates, solved on a coarser grid than
+/// the shared cell (12 x 11 x 13 instead of 20 x 19 x 22) and with the confined basis. The Born
+/// charges and the force constants are finite differences over one SCF, one Berry phase and (for
+/// the force constants) one analytic force per displacement and strain. Both gates are
+/// qualitative (a sum rule to a quarter of the largest charge; a force-constant mode below the
+/// threshold): the soft mode reads -1.20e-2 Ha/Bohr^2 here and -1.16e-2 on the shared cell.
+fn polar_lih() -> berry_support::Solved {
+    let mut cell = berry_support::lih("lda-sr");
+    cell.grid = [12, 11, 13];
+    let base = berry_support::solve(&cell);
+    let mut recipe = base.setup.recipe.clone().unwrap();
+    recipe.recipes = Some(
+        ["Li", "H"]
+            .iter()
+            .map(|symbol| {
+                (
+                    symbol.to_string(),
+                    serde_json::json!({
+                        "zetas": 1,
+                        "polarizations": 0,
+                        "cutoff": "auto",
+                        "energy_shift": POLAR_CONFINEMENT_EV,
+                    }),
+                )
+            })
+            .collect(),
+    );
+    let setup = Arc::new(create_setup(&base.ctx, recipe, base.setup.datasets.clone()).unwrap());
+    let crystal = Arc::new(setup.build(&base.ctx).unwrap());
+    let state = Arc::new(
+        crystal
+            .solve(&Options {
+                tolerance: 1e-10,
+                density_tolerance: 1e-8,
+                width: cell.width,
+                ..Options::default()
+            })
+            .unwrap(),
+    );
+    assert!(state.converged, "the confined LiH chain did not converge");
+    berry_support::Solved {
+        ctx: base.ctx,
+        setup,
+        crystal,
+        state,
+    }
+}
+
 #[test]
-fn polar_lih_soft_mode_gate() {
-    // Polar skew LiH (1D chain in skew box): Born charges succeed cleanly,
-    // while relaxed-ion refuses its soft rotational mode below 1e-4 Ha/Bohr^2.
-    let lih = berry_support::solve(&berry_support::lih("lda-sr"));
+fn polar_lih_born_charges_satisfy_the_acoustic_sum_rule() {
+    // Polar skew LiH (1D chain in skew box): Born charges succeed cleanly.
+    let lih = polar_lih();
     let lih_perturber = SetupPerturber { setup: &lih.setup };
     let lih_sampler = lih.sampler();
     let lih_z = born_effective_charges_with(
@@ -385,6 +437,15 @@ fn polar_lih_soft_mode_gate() {
         "{:?}",
         lih_z.sum_rule
     );
+}
+
+#[test]
+fn relaxed_ion_piezoelectric_of_the_polar_lih_chain_refuses_its_soft_rotational_mode() {
+    // The chain in its skew box rotates freely: its force constants have a mode below
+    // 1e-4 Ha/Bohr^2 and the relaxed-ion tensor refuses it.
+    let lih = polar_lih();
+    let lih_perturber = SetupPerturber { setup: &lih.setup };
+    let lih_sampler = lih.sampler();
     let soft_err = piezoelectric_tensor(
         &lih.ctx,
         &lih_sampler,

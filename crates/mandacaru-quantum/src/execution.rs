@@ -643,8 +643,8 @@ impl CircuitExecution<'_> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             // A basis with too many covariance products leaves the energies without an error
-            // (owner, "Exempt products from budget"; for the device force "Run, error None"): the
-            // force is still measured and its error is not reported, with this reason.
+            // (the budget exempts those products): the force is still measured and its error is
+            // not reported, with this reason.
             error_unavailable = plan.unavailable.clone();
             let counted = readings.counted(shots)?;
             (0..evaluations)

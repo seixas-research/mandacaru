@@ -1,4 +1,4 @@
-//! Molecular DFT+U linear-response U/J tests (`MP-6`, `MP-7`, and spinor smearing `U3`).
+//! Molecular DFT+U linear-response U/J tests, with spinor smearing.
 use crate::paw_molecular_support;
 
 use mandacaru_math::Context;

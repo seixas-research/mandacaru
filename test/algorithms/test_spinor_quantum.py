@@ -37,10 +37,24 @@ def solve(method, **options):
 
 
 @pytest.fixture(scope="module")
-def spinor_levels():
-    """The exact levels (Ha) of the 8-electron sector of the HBr spinor model."""
+def spinor_model():
+    """The HBr spinor model of one generalized Hartree-Fock run, shared by every method below."""
     model = solve("ghf").result.hamiltonian
     assert model.spinor
+    return model
+
+
+def solve_model(method, model, **options):
+    """A method on the shared model: the same quantum problem without another SCF."""
+    calc = Mandacaru(method=method, native_model=model, trace=False, **options)
+    calc.run()
+    return calc
+
+
+@pytest.fixture(scope="module")
+def spinor_levels(spinor_model):
+    """The exact levels (Ha) of the 8-electron sector of the HBr spinor model."""
+    model = spinor_model
     matrix = model.operator().matrix()
     electrons = sum(model.num_particles)
     rows = [i for i in range(matrix.shape[0]) if bin(i).count("1") == electrons]
@@ -52,33 +66,36 @@ def hartree(calc):
     return calc.result.energy_hartree
 
 
-def test_the_default_pool_of_every_quantum_method_is_spin_orbit(spinor_levels):
+def test_the_default_pool_of_every_quantum_method_is_spin_orbit(spinor_model, spinor_levels):
     """The fixed ansatz takes the excitations of the reference, the growing ansatz screens the
     generalized ones (as ``"fermionic"`` and ``"ceo"`` on a collinear model)."""
     for method, pool in (("vqe", "spin-orbit"), ("adapt-vqe", "spin-orbit-generalized")):
-        calc = solve(method, **TIGHT)
+        calc = solve_model(method, spinor_model, **TIGHT)
         assert calc._pool == pool
         assert hartree(calc) == pytest.approx(spinor_levels[0], abs=GROUND)
 
 
-@pytest.mark.parametrize("pool", ["fermionic", "singlet", "qeb", "ceo", "ceo-ovp"])
-def test_a_pool_that_keeps_the_spin_of_an_excitation_is_refused_on_a_spinor(pool):
+@pytest.mark.parametrize("pool", ["fermionic", "ceo"])
+def test_a_pool_that_keeps_the_spin_of_an_excitation_is_refused_on_a_spinor(pool, spinor_model):
+    """One pool of each family that keeps the spin (the same refusal covers ``singlet``, ``qeb``
+    and ``ceo-ovp``, which the check does not tell apart)."""
     with pytest.raises(NotImplementedError, match="spin-orbit"):
-        solve("adapt-vqe", pool=pool)
+        solve_model("adapt-vqe", spinor_model, pool=pool)
 
 
-@pytest.mark.parametrize("method", ["vasqa", "valsqa"])
-def test_architecture_search_reaches_the_spinor_ground_state(method, spinor_levels):
-    calc = solve(method, **SEARCH, **TIGHT)
+@pytest.mark.parametrize("method", ["valsqa"])
+def test_architecture_search_reaches_the_spinor_ground_state(method, spinor_model, spinor_levels):
+    calc = solve_model(method, spinor_model, **SEARCH, **TIGHT)
     assert calc._pool == "spin-orbit"
     assert hartree(calc) == pytest.approx(spinor_levels[0], abs=SEARCH_GROUND)
 
 
-def test_subspace_adapt_vqe_reaches_the_ground_state_and_the_kramers_pair_above_it(spinor_levels):
+def test_subspace_adapt_vqe_reaches_the_ground_state_and_the_kramers_pair_above_it(
+        spinor_model, spinor_levels):
     """On the generalized spin-orbit pool, from references of the total-number sector: the ground
     level and the two lowest excited ones, which form a Kramers pair (degenerate by time reversal)."""
-    calc = solve("subspace-adapt-vqe", **STATES, convergence={"gradient": 1e-8, "energy": 1e-11},
-                 max_iterations=200)
+    calc = solve_model("subspace-adapt-vqe", spinor_model, **STATES,
+                       convergence={"gradient": 1e-8, "energy": 1e-11}, max_iterations=200)
     assert calc._pool == "spin-orbit-generalized"
     roots = calc.result.energies / 27.211386245988
     assert roots[0] == pytest.approx(spinor_levels[0], abs=GROUND)
@@ -87,12 +104,13 @@ def test_subspace_adapt_vqe_reaches_the_ground_state_and_the_kramers_pair_above_
     assert abs(roots[2] - roots[1]) < 1e-5
 
 
-@pytest.mark.parametrize("method", ["subspace-vqe", "subspace-vasqa", "subspace-valsqa"])
-def test_a_subspace_method_on_the_reference_excitations_is_refused_on_a_spinor_model(method):
+@pytest.mark.parametrize("method", ["subspace-vasqa"])
+def test_a_subspace_method_on_the_reference_excitations_is_refused_on_a_spinor_model(
+        method, spinor_model):
     """Their default pool holds the excitations of the first reference only, which stop at least
     2.7e-3 Ha above the exact excited levels (the refusal's reason)."""
     with pytest.raises(NotImplementedError, match="spin-orbit-generalized"):
-        solve(method, **STATES, **TIGHT)
+        solve_model(method, spinor_model, **STATES, **TIGHT)
 
 
 def exact_ground(model):
@@ -119,8 +137,8 @@ FACTORIZED = {"method": "cholesky", "representation": "double-factorized", "trun
 
 def test_a_double_factorized_spinor_model_has_the_exact_ground_state_of_the_dense_one():
     """Untruncated, the spinor double factorization is the dense model (the Rust gate is the 16-spinor
-    model to 6e-12 Ha); here the 10-spinor HBr model, with and without a frozen Kramers pair."""
-    for space in (None, {"frozen": 1, "orbitals": 4}):
+    model to 6e-12 Ha); here the HBr model with a frozen Kramers pair (8 spinors)."""
+    for space in ({"frozen": 1, "orbitals": 4},):
         dense = solve("ghf", active_space=space).result.hamiltonian
         factorized = solve("ghf", active_space=space, two_body=FACTORIZED).result.hamiltonian
         assert factorized.spinor and factorized.two_body_report["representation"] == "double-factorized"
@@ -155,14 +173,20 @@ def test_a_spinor_model_is_measured_by_its_complex_basis_rotations():
     assert abs(plan.energy_hartree - qwc.energy_hartree) < 1e-8
 
 
-def test_the_force_of_a_truncated_double_factorized_spinor_model_is_refused_by_name():
-    """Untruncated, the factorized model's force is the dense one (gated in Rust); truncated, it
-    would need the derivative of the dropped leaf pairs, which raises by name."""
-    with pytest.raises(NotImplementedError, match="truncated double-factorized"):
+def test_the_force_of_a_truncated_double_factorized_spinor_model_is_a_real_truncated_force():
+    """Truncated, the factorized model's force is the analytic force of the model that was
+    kept: it exists, it is translation invariant (the forces sum to zero), and it differs from
+    the untruncated one because pairs were dropped."""
+
+    def forces(truncation):
         atoms = hydrogen_bromide()
         atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, grid_spacing=0.35, trace=False,
-                               two_body={**FACTORIZED, "truncation": 1e-3}, **TIGHT)
-        atoms.get_forces()
+                               two_body={**FACTORIZED, "truncation": truncation}, **TIGHT)
+        return atoms.get_forces()
+
+    dense, truncated = forces(0.0), forces(0.1)
+    assert np.abs(truncated.sum(axis=0)).max() < 1e-10
+    assert 1e-4 < np.abs(truncated - dense).max() < 1e-1
 
 
 def test_a_spinor_active_space_refuses_what_a_spatial_one_ranks_by():

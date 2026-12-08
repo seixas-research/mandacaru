@@ -1,50 +1,58 @@
 //! Weighted shared-unitary VQE/ADAPT; bare expectations, sorted with their states.
-use super::amplitude::{inner_wide, stack, Amplitude, State};
-use super::solver::by_precision;
-use super::{evolution, optimizer, pools, QuantumProblem, SolveOptions};
-use mandacaru_math::C64;
+use super::amplitude::{inner, stack, State};
+use super::{evolution, optimizer, pools, QuantumProblem, Scalar, SolveOptions};
 use mandacaru_math::{product, Buffer, Error, Reservation, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::time::Instant;
 
 /// Captured multi-state evaluation from `subspace_probe_capturing` for reuse in screening/final steps.
-pub(super) struct CapturedSubspacePoint {
-    pub parameters: Vec<f64>,
-    pub gradient: Vec<f64>,
-    pub energies: Vec<f64>,
-    pub states: Vec<State>,
-    pub hpsis: Vec<Option<Buffer<C64>>>,
+pub(super) struct CapturedSubspacePoint<T: Scalar> {
+    pub parameters: Vec<T>,
+    pub gradient: Vec<T>,
+    pub energies: Vec<T>,
+    pub states: Vec<State<T>>,
+    pub hpsis: Vec<Option<Buffer<Complex<T>>>>,
 }
 
 /// Output of preparing `k` subspace ansatz states and Rayleigh-Ritz diagonalizing `H`.
-pub(super) struct SubspaceDiagonalization {
-    pub ensemble_energies: Vec<f64>,
-    pub energies: Vec<f64>,
-    pub ground_state: State,
-    pub states: State,
+pub(super) struct SubspaceDiagonalization<T: Scalar> {
+    pub ensemble_energies: Vec<T>,
+    pub energies: Vec<T>,
+    pub ground_state: State<T>,
+    pub states: State<T>,
 }
 
-pub(super) type CapturedSubspace = std::rc::Rc<std::cell::RefCell<Option<CapturedSubspacePoint>>>;
+pub(super) type CapturedSubspace<T = f64> =
+    std::rc::Rc<std::cell::RefCell<Option<CapturedSubspacePoint<T>>>>;
 
-pub struct SubspaceResult {
-    pub energies: Vec<f64>,
-    pub parameters: Vec<f64>,
-    pub states: State,
-    pub reference: f64,
+pub struct SubspaceResult<T: Scalar = f64> {
+    pub energies: Vec<T>,
+    pub parameters: Vec<T>,
+    pub states: State<T>,
+    pub reference: T,
     pub indices: Vec<usize>,
     pub reference_indices: Vec<usize>,
-    pub history: Vec<f64>,
+    pub history: Vec<T>,
     pub optimizer_failures: Vec<(usize, String)>,
     pub success: bool,
     pub message: String,
-    pub final_gradient: f64,
+    pub final_gradient: T,
     pub elapsed_seconds: f64,
     /// The Hessian approximation (row-major, `n x n`) of the final ansatz of `n` parameters,
     /// for SLSQP growth (see `SolveResult::hessian`); `None` otherwise.
-    pub hessian: Option<Vec<f64>>,
+    pub hessian: Option<Vec<T>>,
     /// What the caller should know about how the run started (see `SolveResult::notes`).
     pub notes: Vec<String>,
     _memory: Reservation,
+}
+/// The smaller of two numbers that are not NaN.
+fn smaller<T: Scalar>(a: T, b: T) -> T {
+    if b < a {
+        b
+    } else {
+        a
+    }
 }
 pub(super) fn validate_subspace_weights(weights: &[f64]) -> Result<()> {
     if weights.is_empty()
@@ -58,7 +66,7 @@ pub(super) fn validate_subspace_weights(weights: &[f64]) -> Result<()> {
     Ok(())
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     pub fn subspace_ref_rows(&self, count: usize) -> Result<Vec<usize>> {
         // A pool the table does not know cannot be shown to reach the levels: refused too.
         if !pools::reaches_excited_levels(&self.pool_name).unwrap_or(false) {
@@ -119,16 +127,16 @@ impl QuantumProblem {
         }
         Ok(out)
     }
-    pub(super) fn subspace_evaluate<A: Amplitude>(
+    pub(super) fn subspace_evaluate(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
         ref_row: usize,
         sparse_kernels: bool,
-    ) -> Result<evolution::Evaluation> {
+    ) -> Result<evolution::Evaluation<T>> {
         let ops: Vec<_> = indices.iter().map(|&i| &self.pool[i].operator).collect();
-        evolution::evaluate_from_row::<A>(
+        evolution::evaluate_from_row::<T>(
             &self.context,
             self.register("a subspace calculation")?,
             evolution::HamiltonianRef {
@@ -145,23 +153,25 @@ impl QuantumProblem {
             },
         )
     }
-    pub(super) fn subspace_probe_with<'p, A: Amplitude>(
+    /// The weighted energy of the shared ansatz over the reference rows, with its gradient
+    /// deferred (and the states captured for reuse when `capture` is given).
+    pub(super) fn subspace_probe_capturing<'p>(
         &'p self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-        weights: &[f64],
+        weights: &[T],
         ref_rows: &[usize],
-        capture: Option<CapturedSubspace>,
+        capture: Option<CapturedSubspace<T>>,
         sparse_kernels: bool,
-    ) -> Result<optimizer::Probe<'p>> {
+    ) -> Result<optimizer::Probe<'p, T>> {
         let basis = self.register("a subspace calculation")?;
         let ops: Vec<_> = indices.iter().map(|&i| &self.pool[i].operator).collect();
         let theta = parameters.to_vec();
         let mut forwards = Vec::with_capacity(weights.len());
-        let mut weighted_energy = 0.;
+        let mut weighted_energy = T::ZERO;
         for (w, &ref_row) in weights.iter().zip(ref_rows) {
-            let forward = evolution::forward_from_row::<A>(
+            let forward = evolution::forward_from_row::<T>(
                 &self.context,
                 basis,
                 evolution::HamiltonianRef {
@@ -177,12 +187,12 @@ impl QuantumProblem {
                     sparse_kernels,
                 },
             )?;
-            weighted_energy += w * forward.energy();
+            weighted_energy += *w * forward.energy();
             forwards.push((*w, forward));
         }
         let ctx = &self.context;
         Ok(optimizer::Probe::deferred(weighted_energy, move || {
-            let mut gradient = vec![0.; theta.len()];
+            let mut gradient = vec![T::ZERO; theta.len()];
             let capturing = capture.is_some();
             let mut energies = Vec::with_capacity(if capturing { forwards.len() } else { 0 });
             let mut states = Vec::with_capacity(if capturing { forwards.len() } else { 0 });
@@ -214,82 +224,45 @@ impl QuantumProblem {
             Ok(gradient)
         }))
     }
-    /// Precision-dispatched wrapper over [`Self::subspace_probe_with`] for ensemble objectives.
-    pub(super) fn subspace_probe_capturing<'p>(
-        &'p self,
-        indices: &[usize],
-        parameters: &[f64],
-        trotter: bool,
-        weights: &[f64],
-        ref_rows: &[usize],
-        capture: Option<CapturedSubspace>,
-        sparse_kernels: bool,
-    ) -> Result<optimizer::Probe<'p>> {
-        by_precision!(
-            self.precision,
-            A => self.subspace_probe_with::<A>(
-                indices,
-                parameters,
-                trotter,
-                weights,
-                ref_rows,
-                capture,
-                sparse_kernels,
-            )
-        )
-    }
     /// Prepare a single computational basis `ref_row` under the circuit parameters.
     pub(super) fn subspace_prepare_state(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
         ref_row: usize,
         sparse_kernels: bool,
-    ) -> Result<State> {
-        by_precision!(
-            self.precision,
-            A => Ok(self
-                .subspace_evaluate::<A>(indices, parameters, trotter, ref_row, sparse_kernels)?
-                .state)
-        )
+    ) -> Result<State<T>> {
+        Ok(self
+            .subspace_evaluate(indices, parameters, trotter, ref_row, sparse_kernels)?
+            .state)
     }
     /// Prepare each reference state under the shared circuit, compute bare ensemble expectations,
     /// and Rayleigh-Ritz diagonalize `H` inside their span.
     pub(super) fn subspace_prepare_and_diagonalize(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
         ref_rows: &[usize],
         sparse_kernels: bool,
-    ) -> Result<SubspaceDiagonalization> {
+    ) -> Result<SubspaceDiagonalization<T>> {
         let basis = self.register("a subspace diagonalization")?;
         let d = basis.len();
         let mut ensemble_energies = Vec::with_capacity(ref_rows.len());
         let mut bare_states = Vec::with_capacity(ref_rows.len());
-        by_precision!(self.precision, A => {
-            for &ref_row in ref_rows {
-                let eval = self.subspace_evaluate::<A>(
-                    indices,
-                    parameters,
-                    trotter,
-                    ref_row,
-                    sparse_kernels,
-                )?;
-                ensemble_energies.push(eval.energy);
-                bare_states.push(eval.state);
-            }
-        });
+        for &ref_row in ref_rows {
+            let eval =
+                self.subspace_evaluate(indices, parameters, trotter, ref_row, sparse_kernels)?;
+            ensemble_energies.push(eval.energy);
+            bare_states.push(eval.state);
+        }
         let (energies, states) = self.diagonalize_subspace(&bare_states)?;
-        let ground_state = by_precision!(self.precision, A => {
-            let mut single = stack::<A>(&self.context, 1, d)?;
-            let src = A::view(&states).ok_or_else(|| {
-                mandacaru_math::Error::Invalid("eigenstates do not match problem precision".into())
-            })?;
-            single.as_mut_slice().copy_from_slice(&src[..d]);
-            A::wrap(single)
-        });
+        let mut single = stack::<T>(&self.context, 1, d)?;
+        single
+            .as_mut_slice()
+            .copy_from_slice(&states.as_slice()[..d]);
+        let ground_state = State::new(single);
         Ok(SubspaceDiagonalization {
             ensemble_energies,
             energies,
@@ -299,86 +272,55 @@ impl QuantumProblem {
     }
     /// Rayleigh-Ritz diagonalization of `<psi_a | H | psi_b>` inside `span(states)`, returning
     /// sorted variational eigenvalues and rotated orthogonal eigenvectors (`k x d` stacked [`State`]).
-    pub(super) fn diagonalize_subspace(&self, states: &[State]) -> Result<(Vec<f64>, State)> {
+    pub(super) fn diagonalize_subspace(
+        &self,
+        states: &[State<T>],
+    ) -> Result<(Vec<T>, State<T>)> {
         let basis = self.register("a subspace diagonalization")?;
         let d = basis.len();
         let k = states.len();
         let ctx = &self.context;
-        let mut h_mat = DMatrix::<C64>::zeros(k, k);
-        let mut wide = ctx.allocate::<C64>(d)?;
+        let mut h_mat = DMatrix::<Complex<T>>::zeros(k, k);
+        let mut action = ctx.allocate::<Complex<T>>(d)?;
         for b in 0..k {
-            match &states[b] {
-                State::Float64(buf) => {
-                    self.hamiltonian
-                        .apply_into(basis, buf.as_slice(), wide.as_mut_slice());
-                }
-                State::Float32(buf) => {
-                    self.hamiltonian
-                        .apply_into(basis, buf.as_slice(), wide.as_mut_slice());
-                }
-            }
+            self.hamiltonian
+                .apply_into(basis, states[b].as_slice(), action.as_mut_slice());
             for a in 0..=b {
-                let val = match &states[a] {
-                    State::Float64(buf) => inner_wide(buf.as_slice(), wide.as_slice()),
-                    State::Float32(buf) => inner_wide(buf.as_slice(), wide.as_slice()),
-                };
+                let val = inner(states[a].as_slice(), action.as_slice());
                 h_mat[(a, b)] = val;
                 if a != b {
                     h_mat[(b, a)] = val.conj();
                 } else {
-                    h_mat[(a, a)] = C64::new(val.re, 0.);
+                    h_mat[(a, a)] = Complex::new(val.re, T::ZERO);
                 }
             }
         }
         let eigen = h_mat.symmetric_eigen();
         let mut order: Vec<usize> = (0..k).collect();
-        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
+        order.sort_by(|&a, &b| {
+            eigen.eigenvalues[a].total_order(eigen.eigenvalues[b])
+        });
         let energies = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
 
-        let rotated = match self.precision {
-            mandacaru_math::storage::Precision::Float64 => {
-                let mut out = stack::<C64>(ctx, k, d)?;
-                let dst = out.as_mut_slice();
-                for (out_idx, &eig_idx) in order.iter().enumerate() {
-                    let row_dst = &mut dst[out_idx * d..(out_idx + 1) * d];
-                    for (src_idx, state) in states.iter().enumerate() {
-                        let coeff = eigen.eigenvectors[(src_idx, eig_idx)];
-                        let src = state.complex128()?;
-                        for (acc, &amp) in row_dst.iter_mut().zip(src) {
-                            *acc += coeff * amp;
-                        }
-                    }
+        let mut out = stack::<T>(ctx, k, d)?;
+        let dst = out.as_mut_slice();
+        for (out_idx, &eig_idx) in order.iter().enumerate() {
+            let row_dst = &mut dst[out_idx * d..(out_idx + 1) * d];
+            for (src_idx, state) in states.iter().enumerate() {
+                let coeff = eigen.eigenvectors[(src_idx, eig_idx)];
+                for (acc, &amp) in row_dst.iter_mut().zip(state.as_slice()) {
+                    *acc += coeff * amp;
                 }
-                State::Float64(out)
             }
-            mandacaru_math::storage::Precision::Float32 => {
-                let mut out = stack::<num_complex::Complex32>(ctx, k, d)?;
-                let mut row_wide = ctx.allocate::<C64>(d)?;
-                for (out_idx, &eig_idx) in order.iter().enumerate() {
-                    row_wide.as_mut_slice().fill(C64::default());
-                    for (src_idx, state) in states.iter().enumerate() {
-                        let coeff = eigen.eigenvectors[(src_idx, eig_idx)];
-                        let src = state.complex64()?;
-                        for (acc, &amp) in row_wide.as_mut_slice().iter_mut().zip(src) {
-                            *acc += coeff * amp.widen();
-                        }
-                    }
-                    let row_dst = &mut out.as_mut_slice()[out_idx * d..(out_idx + 1) * d];
-                    for (d_val, &w) in row_dst.iter_mut().zip(row_wide.as_slice()) {
-                        *d_val = num_complex::Complex32::narrow(w);
-                    }
-                }
-                State::Float32(out)
-            }
-        };
-        Ok((energies, rotated))
+        }
+        Ok((energies, State::new(out)))
     }
     pub fn solve_subspace(
         &self,
-        options: &SolveOptions,
+        options: &SolveOptions<T>,
         weights: &[f64],
-        initial: Option<&[f64]>,
-    ) -> Result<SubspaceResult> {
+        initial: Option<&[T]>,
+    ) -> Result<SubspaceResult<T>> {
         self.solve_subspace_sequence(options, weights, initial, None)
     }
     /// As [`Self::solve_subspace`], an ADAPT run continuing from `sequence` (a resumed
@@ -386,26 +328,23 @@ impl QuantumProblem {
     /// `max_growth`, and growth continues from it.
     pub fn solve_subspace_sequence(
         &self,
-        options: &SolveOptions,
+        options: &SolveOptions<T>,
         weights: &[f64],
-        initial: Option<&[f64]>,
+        initial: Option<&[T]>,
         sequence: Option<&[usize]>,
-    ) -> Result<SubspaceResult> {
-        by_precision!(
-            self.precision,
-            A => self.solve_subspace_as::<A>(options, weights, initial, sequence)
-        )
-    }
-    fn solve_subspace_as<A: Amplitude>(
-        &self,
-        options: &SolveOptions,
-        weights: &[f64],
-        initial: Option<&[f64]>,
-        sequence: Option<&[usize]>,
-    ) -> Result<SubspaceResult> {
+    ) -> Result<SubspaceResult<T>> {
         self.context.run(|| {
-            options.validate(self.precision)?;
+            options.validate()?;
             validate_subspace_weights(weights)?;
+            // The weights are the caller's numbers: they enter the run in its type once.
+            let carried: Option<Vec<T>> = options
+                .hessian
+                .as_ref()
+                .map(|h| h.iter().map(|&x| T::constant(x)).collect());
+            let weights: Vec<T> = weights.iter().map(|&w| T::constant(w)).collect();
+            let weights = weights.as_slice();
+            let energy_threshold = options.energy_threshold();
+            let gradient_threshold = options.gradient_threshold();
             let start = Instant::now();
             let ctx = &self.context;
             let k = weights.len();
@@ -476,18 +415,18 @@ impl QuantumProblem {
             };
             let mut parameters = initial
                 .map(|x| x.to_vec())
-                .unwrap_or_else(|| vec![0.; indices.len()]);
+                .unwrap_or_else(|| vec![T::ZERO; indices.len()]);
             if parameters.len() != indices.len() {
                 return Err(Error::Invalid(
                     "subspace initial parameter count differs from the ansatz".into(),
                 ));
             }
-            let mut reused: Option<CapturedSubspacePoint> = None;
+            let mut reused: Option<CapturedSubspacePoint<T>> = None;
             let objective = |indices: &[usize],
-                             theta: &[f64],
-                             capture: Option<CapturedSubspace>|
-             -> Result<optimizer::Probe<'_>> {
-                self.subspace_probe_with::<A>(
+                             theta: &[T],
+                             capture: Option<CapturedSubspace<T>>|
+             -> Result<optimizer::Probe<'_, T>> {
+                self.subspace_probe_capturing(
                     indices,
                     theta,
                     if options.adapt { true } else { options.trotter },
@@ -498,14 +437,14 @@ impl QuantumProblem {
                 )
             };
             let reference = self
-                .subspace_evaluate::<A>(&[], &[], true, ref_rows[0], options.sparse_kernels)?
+                .subspace_evaluate(&[], &[], true, ref_rows[0], options.sparse_kernels)?
                 .energy;
             let mut history = Vec::new();
             let mut optimizer_failures = Vec::new();
             let mut success = false;
             let mut message = "growth budget exhausted".to_owned();
             let mut delta = None;
-            let mut final_gradient = 0.;
+            let mut final_gradient = T::ZERO;
             let mut screened_final = false;
             // The SLSQP Hessian or BFGS inverse Hessian approximation travels from one growth
             // step to the next, extended by the identity for the appended parameters (as in
@@ -513,9 +452,9 @@ impl QuantumProblem {
             let carries_curvature = options.carry_hessian
                 && options.adapt
                 && options.optimizer.method.carries_curvature();
-            let mut curvature: Option<Vec<f64>> = None;
+            let mut curvature: Option<Vec<T>> = None;
             if !options.adapt {
-                let capture: Option<CapturedSubspace> = options
+                let capture: Option<CapturedSubspace<T>> = options
                     .reuse_evaluations
                     .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
                 let out = optimizer::minimize_deferred_from(
@@ -534,16 +473,15 @@ impl QuantumProblem {
                     .and_then(|c| c.borrow_mut().take())
                     .filter(|p| p.parameters == parameters);
                 if let Some(ref p) = reused {
-                    final_gradient = p.gradient.iter().fold(0f64, |a, g| a.max(g.abs()));
+                    final_gradient = optimizer::max_magnitude(&p.gradient);
                 } else {
-                    let post_capture: Option<CapturedSubspace> = options
+                    let post_capture: Option<CapturedSubspace<T>> = options
                         .reuse_evaluations
                         .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
-                    final_gradient =
-                        objective(&indices, &parameters, post_capture.as_ref().cloned())?
-                            .into_gradient()?
-                            .iter()
-                            .fold(0f64, |a, g| a.max(g.abs()));
+                    final_gradient = optimizer::max_magnitude(
+                        &objective(&indices, &parameters, post_capture.as_ref().cloned())?
+                            .into_gradient()?,
+                    );
                     reused = post_capture
                         .as_ref()
                         .and_then(|c| c.borrow_mut().take())
@@ -553,17 +491,17 @@ impl QuantumProblem {
                 if options.continuation {
                     // The stored end of an earlier growth step of this very problem: growth
                     // continues from it without a relaxation, as the uninterrupted run did.
-                    curvature = options.hessian.clone().filter(|_| carries_curvature);
+                    curvature = carried.clone().filter(|_| carries_curvature);
                 } else if !indices.is_empty() {
                     // A resumed ansatz is relaxed before it grows.
-                    let seed_capture: Option<CapturedSubspace> = options
+                    let seed_capture: Option<CapturedSubspace<T>> = options
                         .reuse_evaluations
                         .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
                     let mut out = optimizer::minimize_deferred_from(
                         ctx,
                         &parameters,
                         &options.optimizer,
-                        options.hessian.as_deref(),
+                        carried.as_deref(),
                         |t| objective(&indices, t, seed_capture.as_ref().cloned()),
                     )?;
                     parameters = std::mem::take(&mut out.parameters);
@@ -578,7 +516,7 @@ impl QuantumProblem {
                     }
                 }
                 for growth in self.growth_steps(&indices)?..=options.max_growth {
-                    let mut gradients = ctx.allocate::<f64>(self.pool.len())?;
+                    let mut gradients = ctx.allocate::<T>(self.pool.len())?;
                     let (step_energies, step_states, step_hpsis) = match reused.take() {
                         Some(point) => (point.energies, point.states, point.hpsis),
                         None => {
@@ -586,7 +524,7 @@ impl QuantumProblem {
                             let mut ss = Vec::with_capacity(k);
                             let mut hs = Vec::with_capacity(k);
                             for &ref_row in &ref_rows {
-                                let evaluation = self.subspace_evaluate::<A>(
+                                let evaluation = self.subspace_evaluate(
                                     &indices,
                                     &parameters,
                                     true,
@@ -600,13 +538,13 @@ impl QuantumProblem {
                             (es, ss, hs)
                         }
                     };
-                    let mut lowest = f64::INFINITY;
+                    let mut lowest = T::constant(f64::INFINITY);
                     for ((&e, state), (hpsi_opt, &w)) in step_energies
                         .iter()
                         .zip(&step_states)
                         .zip(step_hpsis.iter().zip(weights))
                     {
-                        lowest = lowest.min(e);
+                        lowest = smaller(lowest, e);
                         let g_vec = match hpsi_opt.as_ref() {
                             Some(hpsi) if options.reuse_evaluations => {
                                 self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
@@ -622,21 +560,20 @@ impl QuantumProblem {
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| self.pool_screenable[*i])
-                        .max_by(|(i, a), (j, b)| a.abs().total_cmp(&b.abs()).then_with(|| j.cmp(i)))
+                        .max_by(|(i, a), (j, b)| {
+                            a.mag().total_order(b.mag()).then_with(|| j.cmp(i))
+                        })
                         .map(|(i, _)| i);
                     final_gradient = selected
-                        .map(|i| gradients.as_slice()[i].abs())
-                        .unwrap_or(0.);
-                    if gradients.as_slice().iter().any(|g| !g.is_finite()) {
+                        .map(|i| gradients.as_slice()[i].mag())
+                        .unwrap_or(T::ZERO);
+                    if gradients.as_slice().iter().any(|g| !g.is_finite_value()) {
                         return Err(Error::Kernel("nonfinite weighted pool gradient".into()));
                     }
-                    let gradient_ok = options
-                        .gradient_tolerance
-                        .is_none_or(|t| final_gradient < t);
-                    let energy_ok = options
-                        .energy_tolerance
-                        .is_none_or(|t| delta.is_some_and(|change: f64| change.abs() < t));
-                    if final_gradient < 1e-12 || (gradient_ok && energy_ok) {
+                    let gradient_ok = gradient_threshold.is_none_or(|t| final_gradient < t);
+                    let energy_ok = energy_threshold
+                        .is_none_or(|t| delta.is_some_and(|change: T| change.mag() < t));
+                    if final_gradient < T::constant(1e-12) || (gradient_ok && energy_ok) {
                         screened_final = true;
                         if options.reuse_evaluations {
                             reused = Some(CapturedSubspacePoint {
@@ -672,7 +609,7 @@ impl QuantumProblem {
                     let members: Vec<_> = self.growth_members[selected]
                         .iter()
                         .copied()
-                        .filter(|&i| gradients.as_slice()[i].abs() > 1e-12)
+                        .filter(|&i| gradients.as_slice()[i].mag() > T::constant(1e-12))
                         .collect();
                     let grown = if members.len() >= 2 {
                         members
@@ -682,13 +619,13 @@ impl QuantumProblem {
                     let accepted = indices.len();
                     for index in grown {
                         indices.push(index);
-                        parameters.push(0.);
+                        parameters.push(T::ZERO);
                     }
                     let start_curvature = curvature
                         .as_deref()
                         .filter(|h| carries_curvature && h.len() == accepted * accepted)
                         .map(|h| super::solver::extend_hessian(h, accepted, parameters.len()));
-                    let step_capture: Option<CapturedSubspace> = options
+                    let step_capture: Option<CapturedSubspace<T>> = options
                         .reuse_evaluations
                         .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
                     let mut out = optimizer::minimize_deferred_from(
@@ -705,15 +642,16 @@ impl QuantumProblem {
                         .as_ref()
                         .and_then(|c| c.borrow_mut().take())
                         .filter(|p| p.parameters == parameters);
-                    let mut next_lowest = f64::INFINITY;
+                    let mut next_lowest = T::constant(f64::INFINITY);
                     if let Some(point) = reused.as_ref() {
                         for &e in &point.energies {
-                            next_lowest = next_lowest.min(e);
+                            next_lowest = smaller(next_lowest, e);
                         }
                     } else {
                         for &ref_row in &ref_rows {
-                            next_lowest = next_lowest.min(
-                                self.subspace_evaluate::<A>(
+                            next_lowest = smaller(
+                                next_lowest,
+                                self.subspace_evaluate(
                                     &indices,
                                     &parameters,
                                     true,
@@ -738,7 +676,7 @@ impl QuantumProblem {
                     let mut hs = Vec::with_capacity(k);
                     let trotter = if options.adapt { true } else { options.trotter };
                     for &ref_row in &ref_rows {
-                        let result = self.subspace_evaluate::<A>(
+                        let result = self.subspace_evaluate(
                             &indices,
                             &parameters,
                             trotter,
@@ -752,15 +690,12 @@ impl QuantumProblem {
                     (es, ss, hs)
                 }
             };
-            let mut states = stack::<A>(ctx, k, d)?;
+            let mut states = stack::<T>(ctx, k, d)?;
             for (j, st) in final_states.iter().enumerate() {
-                let src = A::view(st).ok_or_else(|| {
-                    mandacaru_math::Error::Invalid("state does not match problem precision".into())
-                })?;
-                states.as_mut_slice()[j * d..(j + 1) * d].copy_from_slice(src);
+                states.as_mut_slice()[j * d..(j + 1) * d].copy_from_slice(st.as_slice());
             }
             if options.adapt && (!options.reuse_evaluations || !screened_final) {
-                let mut gradients = ctx.allocate::<f64>(self.pool.len())?;
+                let mut gradients = ctx.allocate::<T>(self.pool.len())?;
                 for ((state, hpsi_opt), &w) in final_states.iter().zip(&final_hpsis).zip(weights) {
                     let g_vec = match hpsi_opt.as_ref() {
                         Some(hpsi) if options.reuse_evaluations => {
@@ -772,7 +707,7 @@ impl QuantumProblem {
                         *slot += w * g;
                     }
                 }
-                if gradients.as_slice().iter().any(|g| !g.is_finite()) {
+                if gradients.as_slice().iter().any(|g| !g.is_finite_value()) {
                     return Err(Error::Kernel("nonfinite weighted pool gradient".into()));
                 }
                 final_gradient = gradients
@@ -780,11 +715,11 @@ impl QuantumProblem {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| self.pool_screenable[*i])
-                    .fold(0f64, |a, (_, g)| a.max(g.abs()));
+                    .fold(T::ZERO, |a, (_, g)| optimizer::larger(a, g.mag()));
             }
             let mut order: Vec<_> = (0..k).collect();
-            order.sort_by(|&a, &b| energies[a].total_cmp(&energies[b]));
-            let mut sorted = stack::<A>(ctx, k, d)?;
+            order.sort_by(|&a, &b| energies[a].total_order(energies[b]));
+            let mut sorted = stack::<T>(ctx, k, d)?;
             for (j, &source) in order.iter().enumerate() {
                 sorted.as_mut_slice()[j * d..(j + 1) * d]
                     .copy_from_slice(&states.as_slice()[source * d..(source + 1) * d]);
@@ -794,7 +729,7 @@ impl QuantumProblem {
             Ok(SubspaceResult {
                 energies: sorted_energies,
                 parameters,
-                states: A::wrap(sorted),
+                states: State::new(sorted),
                 reference,
                 indices,
                 reference_indices: order,

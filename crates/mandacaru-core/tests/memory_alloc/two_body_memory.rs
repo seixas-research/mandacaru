@@ -1,8 +1,11 @@
 //! The memory of the active-space two-body tensor (`molecular::two_body`): for six real orbitals
 //! the packed tensor stores `21 * 22 / 2 = 231` numbers, 1848 bytes, where the dense tensor needs
-//! `6^4 * 16 = 20736`. This binary installs a counting global allocator (process-wide atomics;
-//! contract in `crates/mandacaru-kernels/SAFETY.md`), so the bytes the build really allocates are
-//! measured against the `Context` reservation, not inferred from it. The build's own transients
+//! `6^4 * 16 = 20736`. This binary installs a counting global allocator (contract in
+//! `crates/mandacaru-kernels/SAFETY.md`), so the bytes the build really allocates are measured
+//! against the `Context` reservation, not inferred from it. The build runs on the calling thread
+//! and is measured by that thread's own counters, so what the test harness allocates on other
+//! threads, or into its capture buffer when a test prints, never enters the measurement. The
+//! build's own transients
 //! (the Cholesky vector's `n x n` products) are inside the workspace the transform reserves; a
 //! reader that expands the tensor to the dense slice reserves and allocates `n^4` complex numbers,
 //! and says so.
@@ -54,10 +57,8 @@ fn the_packed_active_tensor_allocates_inside_its_reservation() {
     let c = DMatrix::from_fn(m, n, |_, _| C64::new(rng.next(), 0.));
     // The build has a context of its own, so its peak reservation is the transform's alone.
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
-    let live = alloc_harness::global_live();
-    let (two, peak) =
-        alloc_harness::measured_global(|| transform::two_electron(&ctx, &eri, &c).unwrap());
-    let kept = alloc_harness::global_live() - live;
+    let (two, peak, _, kept) =
+        alloc_harness::measured_thread(|| transform::two_electron(&ctx, &eri, &c).unwrap());
     let packed_bytes = 8 * TwoBody::packed_len(n).unwrap();
     let dense_bytes = 16 * n * n * n * n;
     eprintln!(
@@ -80,14 +81,14 @@ fn the_packed_active_tensor_allocates_inside_its_reservation() {
 
     // A reader that needs the dense slice reserves the `n^4` complex numbers before it
     // allocates them, and holds nothing once it is dropped.
-    let live = alloc_harness::global_live();
     let before = ctx.memory_used();
-    let (view, _) = alloc_harness::measured_global(|| two.dense(&ctx).unwrap());
+    let (view, _, _, kept) = alloc_harness::measured_thread(|| two.dense(&ctx).unwrap());
     assert_eq!(ctx.memory_used() - before, dense_bytes);
-    assert_eq!(alloc_harness::global_live() - live, dense_bytes);
+    assert_eq!(kept, dense_bytes);
+    let live = alloc_harness::thread_live();
     drop(view);
+    assert_eq!(live - alloc_harness::thread_live(), dense_bytes);
     assert_eq!(ctx.memory_used(), before);
-    assert_eq!(alloc_harness::global_live(), live);
 }
 
 #[test]
@@ -114,13 +115,9 @@ fn the_blocked_active_tensor_allocates_inside_its_reservation() {
     // numbers are stored, and the index tables of the pair classes are reserved with them.
     let rule = IrrepBlocks::new(vec![0, 0, 0, 1, 1, 2], 2).unwrap();
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
-    // The first print of the process allocates a few bytes that stay: do it before the baseline.
-    eprintln!("{n} orbitals: blocked build");
-    let live = alloc_harness::global_live();
-    let ((two, cut), peak) = alloc_harness::measured_global(|| {
+    let ((two, cut), peak, _, kept) = alloc_harness::measured_thread(|| {
         transform::two_electron_blocked(&ctx, &eri, &c, &rule).unwrap()
     });
-    let kept = alloc_harness::global_live() - live;
     let packed_bytes = 8 * TwoBody::packed_len(n).unwrap();
     let dense_bytes = 16 * n * n * n * n;
     eprintln!(
@@ -143,7 +140,9 @@ fn the_blocked_active_tensor_allocates_inside_its_reservation() {
     // less than the dense tensor alone.
     assert!(peak <= ctx.memory_peak(), "{peak} > {}", ctx.memory_peak());
     assert!(peak < dense_bytes, "{peak} >= {dense_bytes}");
+    let stored = two.stored_bytes();
+    let live = alloc_harness::thread_live();
     drop(two);
+    assert_eq!(live - alloc_harness::thread_live(), stored);
     assert_eq!(ctx.memory_used(), 0);
-    assert_eq!(alloc_harness::global_live(), live);
 }

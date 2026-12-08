@@ -1,4 +1,4 @@
-//! The strain derivative of the pair shapes of the exact exchange (H-3 of the stress plan).
+//! The strain derivative of the pair shapes of the exact exchange.
 //!
 //! `T_a(G) = hat_a(Q) e^{+iG.r0} / dv` with `hat_a(Q) = 4 pi (-i)^L Y_LM(Q^) F_L(|Q|) e^{-iQ.R}`
 //! and `Q` the box vector of the grid index shifted by `k_diff` and wrapped into the FFT box (one

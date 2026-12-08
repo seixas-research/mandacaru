@@ -1,5 +1,6 @@
-use crate::{bit, invalid, phase, width, Operator, Term};
-use mandacaru_math::{product, Context, Result, C64};
+use crate::{bit, invalid, phase, width, Operator, Scalar, Term};
+use mandacaru_math::{product, Context, Error, Reservation, Result};
+use num_complex::Complex;
 
 /// Invertible binary occupation encoding; parity reduction fixes two symmetries.
 #[derive(Debug)]
@@ -134,15 +135,16 @@ impl Encoding {
     /// The alpha and beta particle-number operators on this encoding's register. A Hamiltonian
     /// or a pool generator that commutes with both preserves every particle sector, which is the
     /// algebraic form of `Basis::check_invariant` and needs no basis.
-    pub fn number_operators(&self, ctx: &Context) -> Result<[Operator; 2]> {
+    pub fn number_operators<T: Scalar>(&self, ctx: &Context) -> Result<[Operator<T>; 2]> {
         let m = self.modes / 2;
-        let spin = |modes: std::ops::Range<usize>| -> Result<Operator> {
-            let mut total = Operator::from_masks(ctx, self.n_qubits(), vec![])?;
+        let monomials = self.monomials::<T>(ctx)?;
+        let spin = |modes: std::ops::Range<usize>| -> Result<Operator<T>> {
+            let mut total = Operator::<T>::from_masks(ctx, self.n_qubits(), vec![])?;
             for j in modes {
                 total = total.add(
                     ctx,
-                    &self.monomial(ctx, &[(j, true), (j, false)])?,
-                    C64::new(1., 0.),
+                    &monomials.product(ctx, &[(j, true), (j, false)])?,
+                    Complex::new(T::ONE, T::ZERO),
                 )?;
             }
             Ok(total)
@@ -182,65 +184,70 @@ impl Encoding {
                 .fold(0, |out, j| out | bit(self.modes, j)),
         )
     }
-    pub fn map_operator(&self, ctx: &Context, op: &Operator) -> Result<Operator> {
+    pub fn map_operator<T: Scalar>(&self, ctx: &Context, op: &Operator<T>) -> Result<Operator<T>> {
         if op.n != self.modes {
             return Err(invalid("encoding mode mismatch"));
         }
         let _temporary = ctx.reserve(product(&[op.terms.len(), 32])?)?;
         let mut terms = Vec::new();
         for t in &op.terms {
-            let x = self.transform(t.x, &self.rows);
-            let mut z = 0;
-            for j in 0..self.modes {
-                if t.z & bit(self.modes, j) != 0 {
-                    z ^= self.inverse[j];
-                }
-            }
-            let mut c = t.coefficient
-                * phase((t.x & t.z).count_ones() as i32 - (x & z).count_ones() as i32);
-            if self.mapping == "parity_reduced" {
-                for (j, p) in [
-                    (self.modes / 2 - 1, self.particles[0]),
-                    (self.modes - 1, self.particles[0] + self.particles[1]),
-                ] {
-                    if x & bit(self.modes, j) != 0 {
-                        return Err(invalid("operator changes a tapered particle parity"));
-                    }
-                    if z & bit(self.modes, j) != 0 && p % 2 != 0 {
-                        c = -c;
-                    }
-                }
-            }
-            terms.push(Term {
-                x: self.reduce_bits(x),
-                z: self.reduce_bits(z),
-                coefficient: c,
-            });
+            terms.push(self.map_term(t)?);
         }
         Operator::from_masks(ctx, self.n_qubits(), terms)
+    }
+    /// One Pauli string of an operator on the modes, on the encoding's register.
+    fn map_term<T: Scalar>(&self, t: &Term<T>) -> Result<Term<T>> {
+        let x = self.transform(t.x, &self.rows);
+        let mut z = 0;
+        for j in 0..self.modes {
+            if t.z & bit(self.modes, j) != 0 {
+                z ^= self.inverse[j];
+            }
+        }
+        let mut c =
+            t.coefficient * phase((t.x & t.z).count_ones() as i32 - (x & z).count_ones() as i32);
+        if self.mapping == "parity_reduced" {
+            for (j, p) in [
+                (self.modes / 2 - 1, self.particles[0]),
+                (self.modes - 1, self.particles[0] + self.particles[1]),
+            ] {
+                if x & bit(self.modes, j) != 0 {
+                    return Err(invalid("operator changes a tapered particle parity"));
+                }
+                if z & bit(self.modes, j) != 0 && p % 2 != 0 {
+                    c = -c;
+                }
+            }
+        }
+        Ok(Term {
+            x: self.reduce_bits(x),
+            z: self.reduce_bits(z),
+            coefficient: c,
+        })
     }
     /// `sum_t c_t prod a^(dagger)` of the fermionic terms, each product multiplied in the
     /// Jordan-Wigner algebra and mapped once, merged in one pass. A reduced encoding maps each
     /// product on its own, so every term has to preserve both tapered parities.
-    pub fn map_fermion(
+    pub fn map_fermion<T: Scalar>(
         &self,
         ctx: &Context,
-        terms: &[(Vec<(usize, bool)>, C64)],
-    ) -> Result<Operator> {
+        terms: &[(Vec<(usize, bool)>, Complex<T>)],
+    ) -> Result<Operator<T>> {
         let _temporary = ctx.reserve(product(&[terms.len(), 640])?)?;
+        let monomials = self.monomials::<T>(ctx)?;
         let mut mapped = Vec::new();
         for (ladders, coefficient) in terms {
-            if !coefficient.re.is_finite() || !coefficient.im.is_finite() {
+            if !coefficient.re.is_finite_value() || !coefficient.im.is_finite_value() {
                 return Err(invalid("nonfinite fermionic coefficient"));
             }
-            mapped.extend(self.monomial(ctx, ladders)?.terms.iter().map(|t| Term {
+            mapped.extend(monomials.product(ctx, ladders)?.terms.iter().map(|t| Term {
                 coefficient: t.coefficient * coefficient,
                 ..*t
             }));
         }
         Operator::from_masks(ctx, self.n_qubits(), mapped)
     }
-    pub fn ladder(&self, ctx: &Context, j: usize, dagger: bool) -> Result<Operator> {
+    pub fn ladder<T: Scalar>(&self, ctx: &Context, j: usize, dagger: bool) -> Result<Operator<T>> {
         if j >= self.modes {
             return Err(invalid("fermionic mode exceeds register"));
         }
@@ -254,12 +261,15 @@ impl Encoding {
                 Term {
                     x,
                     z,
-                    coefficient: C64::new(0.5, 0.),
+                    coefficient: Complex::new(T::constant(0.5), T::ZERO),
                 },
                 Term {
                     x,
                     z: z | x,
-                    coefficient: C64::new(0., if dagger { -0.5 } else { 0.5 }),
+                    coefficient: Complex::new(
+                        T::ZERO,
+                        T::constant(if dagger { -0.5 } else { 0.5 }),
+                    ),
                 },
             ],
         )?;
@@ -267,20 +277,155 @@ impl Encoding {
     }
     /// Ordered ladder product, mapped only after multiplication so a reduced
     /// encoding can represent number-conserving products of untaperable ladders.
-    pub fn monomial(&self, ctx: &Context, ladders: &[(usize, bool)]) -> Result<Operator> {
+    pub fn monomial<T: Scalar>(
+        &self,
+        ctx: &Context,
+        ladders: &[(usize, bool)],
+    ) -> Result<Operator<T>> {
         let jw = Self::build("jordan_wigner", self.modes, self.particles)?;
-        let mut op = Operator::from_masks(
-            ctx,
-            self.modes,
-            vec![Term {
-                x: 0,
-                z: 0,
-                coefficient: C64::new(1., 0.),
-            }],
-        )?;
+        let mut op = Self::identity(ctx, self.modes)?;
         for &(j, dagger) in ladders {
             op = op.compose(ctx, &jw.ladder(ctx, j, dagger)?)?;
         }
         self.map_operator(ctx, &op)
+    }
+    fn identity<T: Scalar>(ctx: &Context, modes: usize) -> Result<Operator<T>> {
+        Operator::from_masks(
+            ctx,
+            modes,
+            vec![Term {
+                x: 0,
+                z: 0,
+                coefficient: Complex::new(T::ONE, T::ZERO),
+            }],
+        )
+    }
+    /// The ladder operators of every mode, built once, for a caller that maps many products
+    /// ([`Monomials::product`], bit-equal to [`Self::monomial`]): `monomial` builds the
+    /// Jordan-Wigner encoding and the ladders of its product on every call, which for a
+    /// Hamiltonian of millions of terms is most of the cost of mapping it.
+    pub fn monomials<T: Scalar>(&self, ctx: &Context) -> Result<Monomials<'_, T>> {
+        let jw = Self::build("jordan_wigner", self.modes, self.particles)?;
+        let memory = ctx.reserve(product(&[self.modes, 2, size_of::<Operator<T>>()])?)?;
+        let mut ladders = Vec::new();
+        ladders
+            .try_reserve_exact(self.modes)
+            .map_err(|_| Error::Allocation)?;
+        for j in 0..self.modes {
+            ladders.push([jw.ladder(ctx, j, false)?, jw.ladder(ctx, j, true)?]);
+        }
+        Ok(Monomials {
+            encoding: self,
+            ladders,
+            _memory: memory,
+        })
+    }
+}
+
+/// The Jordan-Wigner ladders of an [`Encoding`]'s modes, held for the products mapped through it
+/// ([`Encoding::monomials`]). Each ladder reserves its own terms; the list reserves its own bytes.
+#[derive(Debug)]
+pub struct Monomials<'e, T: Scalar = f64> {
+    encoding: &'e Encoding,
+    ladders: Vec<[Operator<T>; 2]>,
+    _memory: Reservation,
+}
+
+/// The strings of a product while [`Monomials::map_into`] forms it, kept between calls so that a
+/// caller mapping many products (the fermion terms of a Hamiltonian, a pool) allocates and
+/// reserves once, not for each of the operators a product passes through. One workspace belongs
+/// to one thread.
+#[derive(Debug)]
+pub struct ProductWorkspace<T: Scalar = f64> {
+    work: Vec<Term<T>>,
+    next: Vec<Term<T>>,
+    memory: Reservation,
+}
+
+impl<T: Scalar> ProductWorkspace<T> {
+    /// Strings both lists have room for at first: a product of four ladders has at most 16.
+    const ROOM: usize = 64;
+
+    /// Makes room for `strings` more in the list a ladder multiplies into. The bytes of the
+    /// larger list are reserved from `ctx` first, then the list grows to exactly that size.
+    fn fit(&mut self, ctx: &Context, strings: usize) -> Result<()> {
+        let capacity = self.next.len().saturating_add(strings);
+        if capacity <= self.next.capacity() {
+            return Ok(());
+        }
+        let held = product(&[self.work.capacity() + capacity, size_of::<Term<T>>()])?;
+        if held > self.memory.bytes() {
+            self.memory
+                .absorb(ctx.reserve(held - self.memory.bytes())?)?;
+        }
+        self.next
+            .try_reserve_exact(capacity - self.next.len())
+            .map_err(|_| Error::Allocation)?;
+        Ok(())
+    }
+}
+
+impl<T: Scalar> Monomials<'_, T> {
+    /// The workspace of [`Self::map_into`], reserved from `ctx`.
+    pub fn workspace(&self, ctx: &Context) -> Result<ProductWorkspace<T>> {
+        let memory = ctx.reserve(product(&[
+            2,
+            ProductWorkspace::<T>::ROOM,
+            size_of::<Term<T>>(),
+        ])?)?;
+        let mut work = Vec::new();
+        let mut next = Vec::new();
+        for list in [&mut work, &mut next] {
+            list.try_reserve_exact(ProductWorkspace::<T>::ROOM)
+                .map_err(|_| Error::Allocation)?;
+        }
+        Ok(ProductWorkspace { work, next, memory })
+    }
+    /// The Pauli strings of the ordered ladder product, as [`Encoding::monomial`] maps them, from
+    /// the held ladders: each ladder multiplied in and the like strings summed in the order they
+    /// arrive (`merge::merge_in_order`, the sums [`Operator::from_terms`] makes), then every
+    /// string mapped to the register and summed again, with no operator formed in between. The
+    /// strings are sorted by `(x, z)` and carry the bits of [`Self::product`].
+    pub fn map_into<'w>(
+        &self,
+        ctx: &Context,
+        ladders: &[(usize, bool)],
+        workspace: &'w mut ProductWorkspace<T>,
+    ) -> Result<&'w [Term<T>]> {
+        workspace.work.clear();
+        workspace.work.push(Term {
+            x: 0,
+            z: 0,
+            coefficient: Complex::new(T::ONE, T::ZERO),
+        });
+        for &(j, dagger) in ladders {
+            let ladder = self
+                .ladders
+                .get(j)
+                .ok_or_else(|| invalid("fermionic mode exceeds register"))?;
+            let ladder = &ladder[usize::from(dagger)];
+            workspace.next.clear();
+            workspace.fit(ctx, workspace.work.len() * ladder.terms.len())?;
+            for a in &workspace.work {
+                for b in &ladder.terms {
+                    workspace.next.push(a.times(b));
+                }
+            }
+            crate::merge::merge_in_order(&mut workspace.next)?;
+            std::mem::swap(&mut workspace.work, &mut workspace.next);
+        }
+        workspace.next.clear();
+        workspace.fit(ctx, workspace.work.len())?;
+        for t in &workspace.work {
+            workspace.next.push(self.encoding.map_term(t)?);
+        }
+        crate::merge::merge_in_order(&mut workspace.next)?;
+        Ok(&workspace.next)
+    }
+    /// The ordered ladder product, as [`Encoding::monomial`] maps it, from the held ladders.
+    pub fn product(&self, ctx: &Context, ladders: &[(usize, bool)]) -> Result<Operator<T>> {
+        let mut workspace = self.workspace(ctx)?;
+        let terms = self.map_into(ctx, ladders, &mut workspace)?.to_vec();
+        Operator::from_masks(ctx, self.encoding.n_qubits(), terms)
     }
 }

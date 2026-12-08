@@ -1,4 +1,4 @@
-//! DFT+U on a reduced k mesh (HU-4): the shell occupations completed over the kept operations
+//! DFT+U on a reduced k mesh: the shell occupations completed over the kept operations
 //! and time reversal.
 //!
 //! A mesh reduced by the crystal's operations (and by time reversal) holds one k-point per
@@ -20,7 +20,7 @@
 //! `n_{m m'} <- (-1)^{m+m'} conj(n_{-m,-m'})`, since `K Y_lm = (-1)^m Y_l,-m`. It is applied
 //! whenever the k-points are not closed under `k -> -k` (a half mesh), exactly when the density
 //! is completed the same way; on a mesh that holds both `k` and `-k` the occupations already
-//! have the property and nothing is touched, so those runs are bit-identical to before HU-4.
+//! have the property and nothing is touched, so those runs are bit-identical to the unaveraged ones.
 //!
 //! The averaging runs inside [`Spec::occupations`](super::hubbard::Spec::occupations), the seam
 //! every consumer shares: the SCF, the converged report, the energy and the operators of the
@@ -34,7 +34,7 @@ use super::{
     hubbard::Spec, invalid, point_group::PointGroup, setup::symmetry::rotation_tables,
     space_group::double_group::su2, Crystal,
 };
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{Real, Result, C64};
 use mandacaru_models::hubbard_spinor::Layout as SpinorLayout;
 use nalgebra::DMatrix;
 use std::collections::HashMap;
@@ -67,7 +67,7 @@ struct Operation {
 
 /// Whether the k-points hold, for each `k`, its time-reversal partner `-k` (modulo a reciprocal
 /// vector) with the same weight: the mesh a plain sum over it already completes.
-fn closed_under_time_reversal(c: &Crystal) -> bool {
+fn closed_under_time_reversal<R: Real>(c: &Crystal<R>) -> bool {
     // Coordinates are taken modulo 1; a value a rounding error below 1 is the point at 0.
     let size = (1. / KPOINT_TOLERANCE).round() as i64;
     let canonical = |f: [f64; 3]| -> [i64; 3] {
@@ -76,18 +76,18 @@ fn closed_under_time_reversal(c: &Crystal) -> bool {
     let weights: HashMap<[i64; 3], f64> = c
         .points
         .iter()
-        .map(|p| (canonical(p.fractional), p.weight))
+        .map(|p| (canonical(p.fractional), p.weight.report()))
         .collect();
     c.points.iter().all(|p| {
         weights
             .get(&canonical(p.fractional.map(|x| -x)))
-            .is_some_and(|w| (w - p.weight).abs() < 1e-9)
+            .is_some_and(|w| (w - p.weight.report()).abs() < 1e-9)
     })
 }
 
 /// The point group of the operations a reduced crystal kept, which only a crystal that carries
 /// its setup block has.
-fn kept_group(c: &Crystal) -> Result<&PointGroup> {
+fn kept_group<R: Real>(c: &Crystal<R>) -> Result<&PointGroup> {
     c.description
         .as_ref()
         .and_then(|d| d.point_group.as_ref())
@@ -178,7 +178,7 @@ impl Averager {
     /// The averager the crystal's mesh needs, `None` when its occupations are already complete.
     /// A reduced mesh needs the operations of the snapshot's `setup` block; a crystal without
     /// them raises.
-    pub fn for_crystal(spec: &Spec, c: &Crystal) -> Result<Option<Self>> {
+    pub fn for_crystal<R: Real>(spec: &Spec, c: &Crystal<R>) -> Result<Option<Self>> {
         let reduced = !c.permutations.is_empty();
         let group = if reduced { Some(kept_group(c)?) } else { None };
         let anti_unitary = if c.spinor && !c.time_reversal && reduced {

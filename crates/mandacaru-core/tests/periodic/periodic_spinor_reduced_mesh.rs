@@ -22,15 +22,16 @@
 //! reduced mesh is the whole mesh for any basis and lattice constant, so what the gates test is
 //! unchanged. Every SCF is still cold-started on both meshes. The printed `[...]` lines give the
 //! seconds of each phase. The sphere table forms its image-resolved values in one thread region
-//! per shell and sample (`kernels::bloch_images`; one region per image before 2026-11-30), which
-//! took a further 1 to 2 s off each first call.
+//! per shell (`kernels::bloch_images`).
 //!
-//! The HSE06 half (`magnetic_spinor_reduced_mesh_hybrid`) predates the owner's stop of the hybrid
-//! work (2026-11-24) and is kept as it was. It takes about 270 s (273 s after the sphere-table fix,
-//! 289 s before; both SCFs about 230 s, the two forces 41 s, 61 s before). One shrink candidate (a 4-point mesh, the stretched lattice, a
-//! 1 eV basis, looser SCF) still took 52 s for the whole mesh and 19 s for the 1-point reduced
-//! one, and missed the 1e-7 Ha energy gate at 5e-5 Ha, so the hybrid half waits for the hybrid
-//! work to resume (`VASQA_LOG.md`, the spinor reduced-mesh runtime entry).
+//! The HSE06 gate (`magnetic_spinor_reduced_mesh_hse06`, budget 90 s) runs the displaced FeSi cell
+//! on a 2 x 1 x 1 mesh that the magnetic group reduces to one point, on a 10^3 grid, with the
+//! default basis. It was a 2 x 2 x 2 mesh (8 -> 1 points) on a 12^3 grid and took 273 s. The
+//! shrinks that kept its gates: the mesh (2 points), the grid, a density mixing of 0.5 and SCF
+//! tolerances of 1e-7 (density) and 1e-9 Ha, still two orders of magnitude below the gates. Those
+//! that did not: a 1.2 stretch of the lattice or a basis confined by 0.5 eV, which reached another
+//! magnetic state (|dE| 1.3e-5 to 7.6e-5 Ha between the meshes) or took 250 s; a 9^3 grid, a
+//! smearing of 0.3 eV and a hydrogen or carbon second atom, which did not converge or took longer.
 //!
 //! Needs `MANDACARU_PAW_PATH`. Run: `MANDACARU_PAW_PATH=... cargo test --profile release-test -p
 //! mandacaru-core --test periodic periodic_spinor_reduced_mesh -- --nocapture --test-threads=1`.
@@ -434,12 +435,17 @@ fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
     assert!(miss < 1e-9, "stress miss {miss:e}");
 }
 
+/// The density mixing of the HSE06 gate (the default is 0.25): the metallic hybrid SCF of this
+/// two-atom cell converges in 47 and 46 iterations at 0.5 against 60 and 76 at 0.25, and the two
+/// meshes reach the same state at either.
+const HSE06_MIXING: f64 = 0.5;
+
 #[test]
-fn magnetic_spinor_reduced_mesh_hybrid() {
+fn magnetic_spinor_reduced_mesh_hse06() {
     let ctx = context();
     let metal_opts = metal();
-    // Hybrid HSE06 magnetic spinor star reduction (displaced FeSi, 8 -> 1 pts via 4m'm'):
-    let fesi_hse = displaced_fm_fesi_cell("hse06", 12, ([2, 2, 2], false), 1.0);
+    // Hybrid HSE06 magnetic spinor star reduction (displaced FeSi, 2 -> 1 pts via 4m'm'):
+    let fesi_hse = displaced_fm_fesi_cell("hse06", 10, ([2, 1, 1], false), 1.0);
     let hse_whole = build(&ctx, &fesi_hse.lattice, &fesi_hse, Points::Whole);
     let hse_red = build(
         &ctx,
@@ -452,10 +458,11 @@ fn magnetic_spinor_reduced_mesh_hybrid() {
         .image_census()
         .expect("magnetic spinor HSE06 crystal has its star images");
     let mut hse_opts = metal_opts.clone();
-    hse_opts.density_tolerance = 1e-8;
-    hse_opts.tolerance = 1e-10;
-    let hrw = solve(&hse_whole, &hse_opts);
-    let hrr = solve(&hse_red, &hse_opts);
+    hse_opts.density_tolerance = 1e-7;
+    hse_opts.tolerance = 1e-9;
+    hse_opts.mixing = HSE06_MIXING;
+    let hrw = run("whole", &hse_whole, &hse_opts);
+    let hrr = run("reduced", &hse_red, &hse_opts);
     let hse_gap = (hrw.free_energy - hrr.free_energy).abs();
     let hse_mag_gap = (hrw.magnetization - hrr.magnetization).abs();
     println!(

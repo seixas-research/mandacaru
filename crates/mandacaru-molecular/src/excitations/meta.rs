@@ -13,8 +13,7 @@
 //! `tau~_s = tau_s - |j_s|^2 / (2 n_s)` (`molecular::dft`, the real-time path), whose second
 //! variation in `Im D` at the real ground state (`j = 0`) adds
 //! `(A - B)_{ia,jb} += -2 int (v_tau,s / n_s) j^{ia} . j^{jb}`, `j^{ia} = (phi_i grad phi_a -
-//! phi_a grad phi_i) / 2`, same spin only ([`current_elements`], TDDFT_PLAN.md 13.6.1, vera fix
-//! 1); `A + B` is untouched.
+//! phi_a grad phi_i) / 2`, same spin only ([`current_elements`]); `A + B` is untouched.
 use super::{invalid, response::view};
 use crate::{dft, MolecularIntegrals};
 use mandacaru_math::{product, storage::SampleBlocks, Buffer, Result, C64};
@@ -120,7 +119,7 @@ pub(super) fn ground_kernel(
 
 /// `v_tau,s / n_s` of the ground state of `functional` (`[spin][point]`, zero where the density
 /// is not positive): the weight of the current-density term that the gauge-invariant kinetic
-/// density `tau~ = tau - |j|^2 / (2 n)` adds to `A - B` (TDDFT_PLAN.md 13.6.1, vera fix 1), from
+/// density `tau~ = tau - |j|^2 / (2 n)` adds to `A - B`, from
 /// the fields [`ground_kernel`] linearizes. The ground state carries no current, so `A + B` and the
 /// ground state are untouched.
 pub(super) fn current_weights(

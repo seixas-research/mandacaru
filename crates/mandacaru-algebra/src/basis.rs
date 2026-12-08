@@ -1,6 +1,9 @@
+mod invariance;
+
 use crate::sector::{Label, SectorLabels};
-use crate::{amplitude, bit, invalid, width, Amplitude, Encoding, Operator, Term};
-use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result, C64};
+use crate::{amplitude, bit, invalid, width, Encoding, Operator, Scalar};
+use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
+use num_complex::Complex;
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -79,38 +82,47 @@ impl Classes<'_> {
 
 impl Basis {
     /// Embed a compact sector state into the user-visible qubit register.
-    pub fn expand_state<A: Amplitude>(&self, ctx: &Context, state: &[A]) -> Result<Buffer<A>> {
+    pub fn expand_state<T: Scalar>(
+        &self,
+        ctx: &Context,
+        state: &[Complex<T>],
+    ) -> Result<Buffer<Complex<T>>> {
         if state.len() != self.len() || !amplitude::finite(state) {
             return Err(invalid(
                 "state must be finite and match the simulation basis",
             ));
         }
         let size = 1usize.checked_shl(self.n as u32).ok_or(Error::Overflow)?;
-        let mut out = ctx.allocate::<A>(size)?;
+        let mut out = ctx.allocate::<Complex<T>>(size)?;
         for (&index, &value) in self.indices.as_slice().iter().zip(state) {
             out.as_mut_slice()[index as usize] = value;
         }
         Ok(out)
     }
     /// A register state may enter a sector calculation only without leakage.
-    pub fn compress_state<A: Amplitude>(&self, ctx: &Context, state: &[A]) -> Result<Buffer<A>> {
+    pub fn compress_state<T: Scalar>(
+        &self,
+        ctx: &Context,
+        state: &[Complex<T>],
+    ) -> Result<Buffer<Complex<T>>> {
         let size = 1usize.checked_shl(self.n as u32).ok_or(Error::Overflow)?;
         if state.len() != size || !amplitude::finite(state) {
             return Err(invalid("state must be finite and match the qubit register"));
         }
-        let mut out = ctx.allocate::<A>(self.len())?;
+        let mut out = ctx.allocate::<Complex<T>>(self.len())?;
         let mut position = 0;
-        let mut leakage = 0.;
+        let mut leakage = T::ZERO;
         for (i, &value) in state.iter().enumerate() {
             if self.indices.as_slice().get(position) == Some(&(i as u64)) {
                 out.as_mut_slice()[position] = value;
                 position += 1;
             } else {
-                leakage += value.widen().norm_sqr();
+                leakage += value.norm_sqr();
             }
         }
         let norm = amplitude::norm_squared(state);
-        if !norm.is_finite() || leakage > 1e-12 * norm.max(1.) {
+        let scale = if norm > T::ONE { norm } else { T::ONE };
+        if !norm.is_finite_value() || leakage > T::ZERO_COEFFICIENT * scale {
             return Err(invalid("state leaves the configured particle sector"));
         }
         Ok(out)
@@ -143,6 +155,16 @@ impl Basis {
         Self::build_sector(ctx, encoding, sector, false)
     }
 
+    /// The number of determinants of the particle-number sector of `encoding`, as [`Basis::new`]
+    /// lists them (the counts of each spin fixed), found without listing them.
+    pub fn sector_dimension(encoding: &Encoding) -> Result<usize> {
+        let m = encoding.modes / 2;
+        product(&[
+            choose(m, encoding.particles[0])?,
+            choose(m, encoding.particles[1])?,
+        ])
+    }
+
     /// Basis of all computational states with fixed total electron count `N_alpha + N_beta`
     /// (`S_z` mixing allowed for relativistic spinor / GHF Hamiltonians).
     pub fn total_number(ctx: &Context, encoding: &Encoding) -> Result<Self> {
@@ -163,10 +185,7 @@ impl Basis {
         } else if spinor_total {
             choose(encoding.modes, total_e)?
         } else {
-            product(&[
-                choose(m, encoding.particles[0])?,
-                choose(m, encoding.particles[1])?,
-            ])?
+            Self::sector_dimension(encoding)?
         };
         let mut indices = ctx.allocate(d)?;
         if sector && spinor_total {
@@ -385,63 +404,39 @@ impl Basis {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn check_invariant(&self, op: &Operator) -> Result<()> {
-        if op.n != self.n {
-            return Err(invalid("operator basis mismatch"));
-        }
-        if self.full_register {
-            return Ok(());
-        }
-        // Terms with the same flip can cancel outside the sector. Test their
-        // combined amplitude, never each Pauli string separately.
-        let _memory = self.context.reserve(product(&[op.terms.len(), 128])?)?;
-        let mut flips = std::collections::BTreeMap::<u64, Vec<&Term>>::new();
-        for term in &op.terms {
-            flips.entry(term.x).or_default().push(term);
-        }
-        for &ket in self.indices.as_slice() {
-            for (&flip, terms) in &flips {
-                if self.index(ket ^ flip).is_none() {
-                    let amplitude: C64 = terms.iter().map(|term| term.amplitude(ket)).sum();
-                    if amplitude.norm() > 1e-11 {
-                        return Err(invalid(
-                            "operator does not preserve the requested particle sector",
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
-pub struct Generator {
+pub struct Generator<T: Scalar = f64> {
     pub label: String,
-    pub operator: Operator,
+    pub operator: Operator<T>,
 }
-pub fn excitation_pool(
+pub fn excitation_pool<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     singles: bool,
-) -> Result<Vec<Generator>> {
+) -> Result<Vec<Generator<T>>> {
     excitation_pool_filtered(ctx, encoding, singles, |_, _| true)
 }
 
-pub fn excitation_pool_filtered(
+pub fn excitation_pool_filtered<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     singles: bool,
     mut keep: impl FnMut(&[usize], &[usize]) -> bool,
-) -> Result<Vec<Generator>> {
+) -> Result<Vec<Generator<T>>> {
     let m = encoding.modes / 2;
     let [na, nb] = encoding.particles;
     let occ: Vec<_> = (0..na).chain(m..m + nb).collect();
     let virt: Vec<_> = (na..m).chain(m + nb..2 * m).collect();
     let mut pool = Vec::new();
+    // The ladders of every mode are built once for the whole pool (`Monomials::product` is
+    // `Encoding::monomial` bit for bit).
+    let _stage = ctx.stage("pool mapping");
+    let monomials = encoding.monomials::<T>(ctx)?;
     let mut append = |label: String, ladders: &[(usize, bool)]| -> Result<()> {
-        let t = encoding.monomial(ctx, ladders)?;
-        let operator = t.add(ctx, &t.dagger(ctx)?, C64::new(-1., 0.))?;
+        let t = monomials.product(ctx, ladders)?;
+        let operator = t.add(ctx, &t.dagger(ctx)?, Complex::new(-T::ONE, T::ZERO))?;
         pool.push(Generator { label, operator });
         Ok(())
     };

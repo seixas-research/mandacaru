@@ -181,7 +181,7 @@ fn unsupported_states_raise_instead_of_returning_forces() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
         let base = integrals(&ctx, &H2, "lda");
-        // GHF has analytic forces (SOC-3): its gate is `molecular_spinor_hartree_fock_force.rs`.
+        // GHF has analytic forces: its gate is `molecular_spinor_hartree_fock_force.rs`.
         let mut state = solve(&base, Method::Hf("rhf"), [1, 1]);
         state.converged = false;
         assert!(refusal(&base, &state).contains("converged"));

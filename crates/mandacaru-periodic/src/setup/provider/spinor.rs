@@ -55,7 +55,7 @@ impl<'a> SetupDerivatives<'a> {
         Ok(out)
     }
 
-    /// P6 for a spinor: the meta-GGA operator of each Pauli channel of `v_tau`
+    /// The kinetic-density term (P6) for a spinor: the meta-GGA operator of each Pauli channel of `v_tau`
     /// (`tau_cross`), combined like the local potential's (`pauli_sum`).
     pub(super) fn spinor_kinetic(&self, k: usize, fields: &Fields) -> Result<[Matrix; 3]> {
         let (blocks, _) = fields.kinetic.as_ref().ok_or_else(|| {

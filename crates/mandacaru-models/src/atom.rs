@@ -188,7 +188,7 @@ impl Solver<'_> {
 }
 
 /// Solve the spherical atom of `model` with the variational radial exchange-correlation scheme
-/// (D-2b: the potential differentiates the discrete energy quadrature of
+/// (the potential differentiates the discrete energy quadrature of
 /// `spherical::exchange_correlation`).
 pub fn solve_model(
     ctx: &Context,

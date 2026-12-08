@@ -214,6 +214,10 @@ pub(crate) fn write_parquet_with_ctx(
     compression: &str,
 ) -> PyResult<()> {
     let codec = Codec::parse(compression).map_err(error)?;
+    // On a group of ranks only the rank 0 writes.
+    if !crate::group::writes_output() {
+        return Ok(());
+    }
     let metadata = metadata_from(metadata)?;
     let mut table = Table {
         columns: Vec::with_capacity(columns.len()),

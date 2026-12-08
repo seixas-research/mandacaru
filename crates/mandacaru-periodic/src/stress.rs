@@ -1,6 +1,6 @@
 //! Strain derivatives of the screened Coulomb kernel `v^omega` of the exact exchange.
 //!
-//! Convention (the stress plan's, shared by every strain derivative of the crystal): the strain
+//! Convention (shared by every strain derivative of the crystal): the strain
 //! `eps` acts as `x -> (1 + eps) x` on lattice vectors, atoms and grid nodes at fixed fractional
 //! coordinates, so a wave vector moves as `Q -> (1 - eps^T) Q` and `Q^2` as
 //! `d Q^2 / d eps_ab = -2 Q_a Q_b`. Every function here returns the derivative of the energy-side

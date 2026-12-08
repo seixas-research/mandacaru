@@ -34,6 +34,15 @@ pub(crate) const LOCAL: [usize; 3] = [64, 32, 64];
 pub(crate) const ELECTROSTATIC: [usize; 3] = [50, 24, 48];
 pub(crate) const IONIC: [usize; 3] = [48, 24, 48];
 
+/// A field of `len` points in the scalar of the stored `stack` it is projected with.
+fn field_like<T: Sample>(
+    ctx: &Context,
+    _stack: &[T],
+    len: usize,
+) -> Result<mandacaru_math::Buffer<T>> {
+    ctx.allocate::<T>(len)
+}
+
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
 }
@@ -995,6 +1004,7 @@ impl Setup {
         let mut values = ctx.allocate::<f64>(m * m)?;
         sphere_pieces(
             ctx,
+            "PAW sphere pieces",
             atoms.len(),
             LOCAL,
             PieceBytes {
@@ -1033,7 +1043,8 @@ impl Setup {
             } else {
                 None
             };
-            let mut field = ctx.allocate::<f64>(g)?;
+            // The field is of the stack's type: a float32 stack is projected in float32.
+            let mut field = field_like(ctx, stored, g)?;
             let workers = ctx.width().max(1).min(g.max(1));
             let chunk = g.div_ceil(workers).max(1);
             for (a, ch) in multipoles.iter().enumerate() {
@@ -1052,26 +1063,32 @@ impl Setup {
                                     let offset = std::array::from_fn(|dim| {
                                         grid_ref.point(k)[dim] - ch_atom_pos[dim]
                                     });
-                                    *val = shape_potential_at(
-                                        distance(offset, [0.; 3]),
-                                        sp.compensation_radius,
-                                        ch.l,
-                                    ) * harmonic(ch.l, ch.m, offset)
-                                        * dv;
+                                    *val = Sample::narrow(
+                                        shape_potential_at(
+                                            distance(offset, [0.; 3]),
+                                            sp.compensation_radius,
+                                            ch.l,
+                                        ) * harmonic(ch.l, ch.m, offset)
+                                            * dv,
+                                    );
                                 }
                             });
                         }
                     });
                 });
                 if let Some(projector) = projector.as_mut() {
-                    ws[a]
+                    for (to, from) in ws[a]
                         .as_mut_slice()
-                        .copy_from_slice(projector.project(field.as_slice())?);
+                        .iter_mut()
+                        .zip(projector.project(field.as_slice())?)
+                    {
+                        *to = from.widen();
+                    }
                 } else {
                     for i in 0..m {
                         for j in 0..m {
                             for k in 0..g {
-                                ws[a][(i, j)] += field_slice[k]
+                                ws[a][(i, j)] += field_slice[k].widen()
                                     * stored[i * g + k].widen()
                                     * stored[j * g + k].widen();
                             }

@@ -69,7 +69,7 @@ fn pin_against_lift(ctx: &Context, case: &str, h: &Operator, encoding: &Encoding
                 "{case}: ket {c} expands out of the sector"
             );
             assert_eq!(taper.bits(b), c as u64, "{case}: bits inverts expand_bits");
-            expected[b as usize] += amplitude * taper.lift_phase(b);
+            expected[b as usize] += amplitude * taper.lift_phase::<f64>(b);
         }
         worst = worst.max(difference(lifted.as_slice(), &expected));
     };
@@ -253,23 +253,23 @@ fn the_tapered_sector_gives_the_untapered_densities_spin_and_transition_densitie
             state(&tapered, &local, &other),
         );
         let (want, got) = (
-            plain.rdms(a.complex128().unwrap(), true).unwrap(),
-            tapered.rdms(b.complex128().unwrap(), true).unwrap(),
+            plain.rdms(a.as_slice(), true).unwrap(),
+            tapered.rdms(b.as_slice(), true).unwrap(),
         );
         let one = difference(want.one.as_slice(), got.one.as_slice());
         let two = difference(
             want.two.as_ref().unwrap().as_slice(),
             got.two.as_ref().unwrap().as_slice(),
         );
-        let spin = (plain.spin_squared(a.complex128().unwrap()).unwrap()
-            - tapered.spin_squared(b.complex128().unwrap()).unwrap())
+        let spin = (plain.spin_squared(a.as_slice()).unwrap()
+            - tapered.spin_squared(b.as_slice()).unwrap())
         .abs();
         let (want, got) = (
             plain
-                .transition_rdms(a.complex128().unwrap(), a2.complex128().unwrap())
+                .transition_rdms(a.as_slice(), a2.as_slice())
                 .unwrap(),
             tapered
-                .transition_rdms(b.complex128().unwrap(), b2.complex128().unwrap())
+                .transition_rdms(b.as_slice(), b2.as_slice())
                 .unwrap(),
         );
         let transition_one = difference(want.one.as_slice(), got.one.as_slice());
@@ -331,8 +331,8 @@ fn the_whole_tapered_register_is_what_it_was_with_the_sector_off() {
     let b = whole.evaluate(&local, &theta, true).unwrap();
     assert!((a.energy - b.energy).abs() < 1e-11);
     // Its densities are lifted through the Cliffords, not the signed map: the same numbers.
-    let want = plain.rdms(a.state.complex128().unwrap(), true).unwrap();
-    let got = whole.rdms(b.state.complex128().unwrap(), true).unwrap();
+    let want = plain.rdms(a.state.as_slice(), true).unwrap();
+    let got = whole.rdms(b.state.as_slice(), true).unwrap();
     assert!(difference(want.one.as_slice(), got.one.as_slice()) < 1e-12);
 }
 

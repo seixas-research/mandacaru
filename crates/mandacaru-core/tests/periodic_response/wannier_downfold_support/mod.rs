@@ -7,8 +7,8 @@ use crate::setup_shells_support::dataset;
 use mandacaru_math::{Context, C64};
 use mandacaru_periodic::{
     setup::parse::create_setup, setup::parse::AtomSpec, setup::parse::SetupInput,
-    solver::Options as Scf, wannier::downfold::CoulombBox, wannier::downfold::Request,
-    wannier::model, wannier::setup::Wannier, wannier::Options,
+    solver::Options as Scf, wannier::downfold::CoulombBox, wannier::downfold::Downfolded,
+    wannier::downfold::Request, wannier::model, wannier::setup::Wannier, wannier::Options,
 };
 use nalgebra::{DMatrix, Matrix3};
 use serde_json::json;
@@ -29,6 +29,30 @@ pub fn chain_on(size: [usize; 3], moments: Option<[f64; 2]>, threads: usize) -> 
     chain_build(
         size, moments, threads, "lda-sr", false, false, [0.; 2], None,
     )
+}
+
+/// The non-magnetic spinor chain on `lda-fr` (`SZ`), its second atom moved `skew` Bohr along y and
+/// z (unequally), on a context of `threads` workers. The crystal keeps no space group and time
+/// reversal alone relates its mesh vectors: the pairing of `q` with `-q` is the only reduction
+/// the screening can take, and it needs a mesh axis of at least three.
+pub fn chain_spinor_skewed(size: [usize; 3], skew: [f64; 2], threads: usize) -> (Context, Wannier) {
+    chain_build(size, None, threads, "lda-fr", true, false, skew, None)
+}
+
+/// Every number of a downfolded problem (the two-body and one-body blocks and the head) as its
+/// bit pattern, to compare two runs for identity.
+pub fn bits(folded: &Downfolded) -> Vec<u64> {
+    let problem = &folded.problem;
+    let mut out: Vec<u64> = vec![];
+    let mut push = |z: &C64| out.extend([z.re.to_bits(), z.im.to_bits()]);
+    for matrix in &problem.wannier.two_body {
+        matrix.iter().for_each(&mut push);
+    }
+    for matrix in &problem.wannier.one_body {
+        matrix.iter().for_each(&mut push);
+    }
+    out.push(problem.dielectric_head.unwrap().to_bits());
+    out
 }
 
 /// [`chain`] on a crystal that keeps its space group (the 16 operations of the chain's `D4h` that
@@ -259,6 +283,35 @@ fn chain_build(
     environment: Option<&str>,
 ) -> (Context, Wannier) {
     let ctx = Context::new(Some(threads), 2 << 30).unwrap();
+    chain_on_context(
+        ctx,
+        size,
+        moments,
+        dataset_set,
+        spinor,
+        symmetry,
+        skew,
+        environment,
+    )
+}
+
+/// [`chain`] (or [`chain_symmetric`], which keeps its space group) on the context `ctx`, whatever
+/// its threads, layout and memory limit.
+pub fn chain_in(ctx: Context, size: [usize; 3], symmetry: bool) -> (Context, Wannier) {
+    chain_on_context(ctx, size, None, "lda-sr", false, symmetry, [0.; 2], None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_on_context(
+    ctx: Context,
+    size: [usize; 3],
+    moments: Option<[f64; 2]>,
+    dataset_set: &str,
+    spinor: bool,
+    symmetry: bool,
+    skew: [f64; 2],
+    environment: Option<&str>,
+) -> (Context, Wannier) {
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join(dataset_set);
     let path = root.join("H.parquet");

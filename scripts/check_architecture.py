@@ -31,6 +31,7 @@ INTEGRATIONS = {
 # The workspace crates, lowest layer first: a crate may depend only on crates before it.
 LAYERS = [
     "mandacaru-kernels",
+    "mandacaru-gpu",
     "mandacaru-math",
     "mandacaru-transport",
     "mandacaru-algebra",

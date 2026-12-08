@@ -7,8 +7,8 @@
 //! overlap) gives the same energy, gradient and state on every thread count, in both storage
 //! precisions.
 
-use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator};
-use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator, Scalar};
+use mandacaru_math::{Context, C64};
 
 /// A deterministic Pauli sum on `n` qubits: `groups` flip masks with several `Z` patterns each,
 /// so the strings of one mask must be summed together, and no identity string.
@@ -204,56 +204,21 @@ fn many_actions_spread_over_the_workers_are_each_the_single_action() {
     );
 }
 
-/// A Hubbard chain of `sites` sites (spin-blocked modes: `spin * sites + site`).
-fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
-    let modes = 2 * sites;
-    let mut h = Operator::new(ctx, modes, &[]).unwrap();
-    for spin in 0..2 {
-        for site in 0..sites - 1 {
-            let (i, j) = (spin * sites + site, spin * sites + site + 1);
-            for (p, q) in [(i, j), (j, i)] {
-                h = h
-                    .add(
-                        ctx,
-                        &encoding.monomial(ctx, &[(p, true), (q, false)]).unwrap(),
-                        C64::new(-1., 0.),
-                    )
-                    .unwrap();
-            }
-        }
-    }
-    for site in 0..sites {
-        let (up, down) = (site, sites + site);
-        h = h
-            .add(
-                ctx,
-                &encoding
-                    .monomial(ctx, &[(up, true), (up, false), (down, true), (down, false)])
-                    .unwrap(),
-                C64::new(4., 0.),
-            )
-            .unwrap();
-    }
-    h
-}
-
 /// The energy, gradient and state of a product ansatz of `operators` coupled-exchange operators
 /// (the combined four-string ones and their eight-string members, alternating) of a Hubbard
 /// chain, on `threads` threads, as bits.
-fn product_run(
+fn product_run<T: Scalar>(
     threads: usize,
     modes: usize,
     electrons: [usize; 2],
     operators: usize,
     derivatives: usize,
-    precision: Precision,
 ) -> (u64, Vec<u64>, Vec<(u64, u64)>) {
     let ctx = Context::new(Some(threads), 1 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", modes, electrons).unwrap();
-    let h = hubbard(&ctx, &encoding, modes / 2);
-    let mut problem = mandacaru_quantum::QuantumProblem::new(&ctx, encoding, h, true, false, true)
-        .unwrap()
-        .with_precision(precision);
+    let h = crate::product_ansatz_support::hubbard::<T>(&ctx, &encoding, modes / 2);
+    let mut problem =
+        mandacaru_quantum::QuantumProblem::new(&ctx, encoding, h, true, false, true).unwrap();
     let pool = mandacaru_quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
     let mut combined = Vec::new();
     let mut members = Vec::new();
@@ -279,8 +244,8 @@ fn product_run(
     assert_eq!(chosen.len(), operators);
     problem.pool = chosen;
     let indices: Vec<usize> = (0..operators).collect();
-    let theta: Vec<f64> = (0..operators)
-        .map(|k| 0.3 * ((k as f64) * 1.7 + 0.4).sin())
+    let theta: Vec<T> = (0..operators)
+        .map(|k| T::constant(0.3 * ((k as f64) * 1.7 + 0.4).sin()))
         .collect();
     let evaluation = problem.evaluate(&indices, &theta, true).unwrap();
     // The analytic gradient against a central difference of the same energy.
@@ -288,45 +253,44 @@ fn product_run(
         .into_iter()
         .take(derivatives)
     {
-        let step = 1e-5;
+        let step = T::constant(1e-5);
         let mut plus = theta.clone();
         plus[k] += step;
         let mut minus = theta.clone();
         minus[k] -= step;
         let difference = (problem.evaluate(&indices, &plus, true).unwrap().energy
             - problem.evaluate(&indices, &minus, true).unwrap().energy)
-            / (2. * step);
+            / (T::constant(2.) * step);
         assert!(
-            (difference - evaluation.gradient[k]).abs() < 1e-7,
-            "{k}: {difference} vs {}",
+            (difference - evaluation.gradient[k]).abs() < T::constant(1e-7),
+            "{k}: {difference:?} vs {:?}",
             evaluation.gradient[k]
         );
     }
-    let state = match precision {
-        Precision::Float64 => bits(evaluation.state.complex128().unwrap()),
-        Precision::Float32 => evaluation
-            .state
-            .complex64()
-            .unwrap()
-            .iter()
-            .map(|v| (v.re.to_bits() as u64, v.im.to_bits() as u64))
-            .collect(),
-    };
+    let state = evaluation
+        .state
+        .as_slice()
+        .iter()
+        .map(|v| (v.re.report().to_bits(), v.im.report().to_bits()))
+        .collect();
     (
-        evaluation.energy.to_bits(),
-        evaluation.gradient.iter().map(|g| g.to_bits()).collect(),
+        evaluation.energy.report().to_bits(),
+        evaluation
+            .gradient
+            .iter()
+            .map(|g| g.report().to_bits())
+            .collect(),
         state,
     )
 }
 
-fn assert_product_runs_agree(
+fn assert_product_runs_agree<T: Scalar>(
     modes: usize,
     electrons: [usize; 2],
     operators: usize,
     rows_at_least: usize,
     thread_counts: &[usize],
     derivatives: usize,
-    precision: Precision,
 ) {
     let encoding_rows = {
         let ctx = Context::new(Some(1), 1 << 30).unwrap();
@@ -344,13 +308,12 @@ fn assert_product_runs_agree(
         .map(|&threads| {
             (
                 threads,
-                product_run(
+                product_run::<T>(
                     threads,
                     modes,
                     electrons,
                     operators,
                     if threads == 1 { derivatives } else { 0 },
-                    precision,
                 ),
             )
         })
@@ -376,7 +339,7 @@ fn a_product_ansatz_energy_and_gradient_are_the_same_on_one_and_four_threads() {
     // 22 modes, 5 + 6 electrons: 213444 rows, so the excitation rotations and the adjoint
     // overlaps of the product ansatz cross the parallel threshold (row gather and fixed blocks
     // on the threaded runs, the in-place pair update on one).
-    assert_product_runs_agree(22, [5, 6], 12, 200_000, &[1, 4], 3, Precision::Float64);
+    assert_product_runs_agree::<f64>(22, [5, 6], 12, 200_000, &[1, 4], 3);
 }
 
 #[test]
@@ -385,12 +348,12 @@ fn a_growth_sized_product_ansatz_is_the_same_on_every_thread_count() {
     // members cross the threshold (the fused adjoint step and the gathered forward rotation run),
     // its four-string combinations do not (they stay in place), and a long ansatz of both
     // alternates the two within one sweep, on a state that goes from sparse to dense.
-    assert_product_runs_agree(20, [4, 4], 40, 40_000, &[1, 2, 4], 3, Precision::Float64);
+    assert_product_runs_agree::<f64>(20, [4, 4], 40, 40_000, &[1, 2, 4], 3);
 }
 
 #[test]
 fn a_float32_growth_sized_product_ansatz_is_the_same_on_every_thread_count() {
     // The same 44100-row ansatz stored as complex64: the fused kernels are generic over the
     // stored amplitude, and the narrowing after each rotation must not depend on the split.
-    assert_product_runs_agree(20, [4, 4], 40, 40_000, &[1, 2, 4], 0, Precision::Float32);
+    assert_product_runs_agree::<f32>(20, [4, 4], 40, 40_000, &[1, 2, 4], 0);
 }

@@ -618,7 +618,7 @@ pub fn overlap_mesh(
     let total = product(&[frames.len(), shells.vectors.len(), bands, bands, 16])?;
     let free = ctx.memory_limit().saturating_sub(ctx.memory_used());
     let archive = total > free / 4;
-    // The links of a point are one task (P6: on the layout's lanes); the points go in chunks so
+    // The links of a point are one task (on the layout's lanes); the points go in chunks so
     // that an archived mesh never holds more than a chunk of links in memory.
     let mut links = Vec::with_capacity(frames.len() * shells.vectors.len());
     let targets = neighbors.as_slice();

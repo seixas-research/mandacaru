@@ -9,6 +9,7 @@ description = "Numerical foundation: grids, FFTs, linear algebra, context and me
 
 [dependencies]
 mandacaru-kernels.workspace = true
+mandacaru-gpu.workspace = true
 nalgebra.workspace = true
 rustfft.workspace = true
 num-complex.workspace = true

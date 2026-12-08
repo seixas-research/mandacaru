@@ -1,10 +1,10 @@
 //! Real-time propagation of molecular references (`molecular::realtime`), checked against the
-//! linear response of the same builder (`TDDFT_PLAN.md`, sections 13.4 and 13.8):
+//! linear response of the same builder:
 //!
 //! - V9: for a weak kick, the odd part `[mu(kappa) - mu(-kappa)] / 2 kappa` of the induced
 //!   dipole equals `alpha(t) = sum_n (f_n / omega_n) sin(omega_n t)` over every Casida root,
 //!   here `4 d^T S sin(sqrt(M) t) M^{-1/2} S d` with `S = (A - B)^{1/2}`, `M = S (A + B) S` from
-//!   the dense T1 matrices, to `O(dt^2)`; the spin kick against the triplet matrices;
+//!   the dense linear-response matrices, to `O(dt^2)`; the spin kick against the triplet matrices;
 //! - R2: the energy after a kick is conserved in both gauges;
 //! - R5: the initial slope of the dipole is the finite-basis f-sum `4 d^T (A - B) d`;
 //! - the r2SCAN current-density term of `A - B` is the derivative of the propagated Fock
@@ -270,8 +270,8 @@ fn the_weak_kick_response_is_the_casida_response_function() {
 
 #[test]
 fn the_r2scan_weak_kick_response_is_the_amended_casida_response_function() {
-    // V9 for r2SCAN against T3's kernel with the current-density term of tau~ (owner decision
-    // Q19a): the propagation sees tau~, so the two agree only with the amendment.
+    // V9 for r2SCAN against the kernel with the current-density term of tau~:
+    // the propagation sees tau~, so the two agree only with the amendment.
     check_v9(&["r2scan"], &[2], &["r2scan"], Scheme::Aetrs, 4.);
 }
 
@@ -392,7 +392,7 @@ fn the_energy_is_conserved_after_a_kick_in_both_gauges() {
     for (method, gauge) in [
         ("lda", Gauge::Length),
         ("lda", Gauge::Velocity),
-        // tau~ with its density term (vera fix 3): without it the finite kick drifts.
+        // tau~ with its density term: without it the finite kick drifts.
         ("r2scan", Gauge::Length),
     ] {
         let state = reference(&integrals, method);
@@ -413,7 +413,7 @@ fn the_energy_is_conserved_after_a_kick_in_both_gauges() {
 
 #[test]
 fn the_corrector_tolerance_scales_with_the_kick() {
-    // Q18c: the requested tolerance holds at the default kick (0.002 / Angstrom) and scales with
+    // The requested tolerance holds at the default kick (0.002 / Angstrom) and scales with
     // the strength, because the induced density does.
     use mandacaru_models::{realtime::default_strength, realtime::effective_corrector_tolerance};
     let at_default = Request::new([1., 0., 0.], default_strength(), 0.1, 1);
@@ -528,7 +528,7 @@ fn the_unrestricted_weak_kick_response_is_the_unrestricted_casida_response_funct
 #[test]
 fn the_velocity_kick_momentum_follows_the_casida_velocity_lines() {
     // R6: after a vector-potential step A_0 the kinetic momentum is
-    // A_0 [N - sum_n v_n (1 - cos omega_n t)], v_n = 4 (g^T (A - B)^{-1/2} u_n)^2 (the T2 velocity
+    // A_0 [N - sum_n v_n (1 - cos omega_n t)], v_n = 4 (g^T (A - B)^{-1/2} u_n)^2 (the velocity
     // strengths times omega_n / 2 summed into the diamagnetic balance); its static limit
     // N - 4 g^T (A - B)^{-1} g is the finite-basis diamagnetic deficit.
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
@@ -839,7 +839,7 @@ fn after_a_length_kick_the_kinetic_densities_shift_at_the_order_of_the_kick() {
     assert!(core <= (1. + current).powi(2) - 1., "{measured:?}");
 }
 
-/// The velocity gauge and the partial core (vera's note of the sixteenth session): in a
+/// The velocity gauge and the partial core: in a
 /// uniform vector potential `A = kappa e_x` the ground state's kinetic fields are exactly the
 /// length kick's in a complete basis, `j = kappa n_v` and `tau = tau_0 + kappa^2 n_v / 2`, so
 /// `tau~` shifts by the partial core's share `(1 - n_v / n) n_v kappa^2 / 2`, the length kick's

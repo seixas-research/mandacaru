@@ -16,7 +16,7 @@
 //! [`Response::difference`] is `(A - B) y`: the orbital-energy differences plus the exchange, +U
 //! and meta-GGA current parts, the only pieces of these kernels that see the antisymmetric part
 //! of `dD`. A meta-GGA's plain kinetic density depends on the symmetric part only, but the
-//! gauge-invariant `tau~ = tau - |j|^2 / (2 n)` the propagation uses (owner decision Q19a) adds
+//! gauge-invariant `tau~ = tau - |j|^2 / (2 n)` the propagation uses adds
 //! `-2 int (v_tau / n) j^{ia} . j^{jb}` per spin (`super::meta::current_elements`), so its
 //! `A - B` is not the gap and its Casida roots come from the paired solver.
 //! The grid passes run on the calculator's lanes, one trial vector per task, each serial and in

@@ -139,7 +139,7 @@ pub fn plane(sampler: &Sampler, lattice: &Lattice, normal: usize, layer: usize) 
             vec![C64::default(); size[0] * size[1]],
             vec![C64::default(); size[0] * size[1]],
         ];
-        // One task per plaquette corner (P6: on the layout's lanes), read back in the old order.
+        // One task per plaquette corner (on the layout's lanes), read back in the old order.
         let phases = sampler
             .crystal
             .context

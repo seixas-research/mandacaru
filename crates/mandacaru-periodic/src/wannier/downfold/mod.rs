@@ -173,8 +173,12 @@ impl Wannier {
             bands,
         )?;
         rest.medium.workers = workers;
-        let (chi, vectors, g) = rest.polarizability(q)?;
-        Ok(Response { chi, vectors, g })
+        let held = rest.polarizability(q)?;
+        Ok(Response {
+            chi: held.chi,
+            vectors: held.vectors,
+            g: held.g,
+        })
     }
 
     /// `rho_ab(Q = 0)` of every pair of the first `bands` Kohn-Sham states of mesh point `k` in
@@ -322,6 +326,7 @@ impl Wannier {
                     false,
                 )?;
                 if let Some((remainders, screened)) = &screened {
+                    let _stage = ctx.stage("screened correction");
                     let extra =
                         correction(&setup, remainders, &cell, &pairs[s], &pairs[t], screened)?;
                     for (v, e) in integrals.values.iter_mut().zip(&extra.values) {

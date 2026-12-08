@@ -28,6 +28,7 @@ fn h2_chain_vqe() -> (PeriodicQuantum, Geometry) {
     let problem = entries(&[
         ("mapping", Value::Str("jordan_wigner".into())),
         ("sector", Value::Bool(true)),
+        ("symmetry_sector", Value::Bool(false)),
         ("sparse", Value::Bool(false)),
         ("include_singles", Value::Bool(true)),
         ("pool", Value::Str("fermionic".into())),

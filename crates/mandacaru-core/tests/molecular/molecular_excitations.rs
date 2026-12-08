@@ -1,5 +1,5 @@
 //! Linear-response excitations of closed-shell molecules (`molecular::excitations`), checked by
-//! identities of the engine's own numbers (`dev_plan/TDDFT_PLAN.md`, section 6):
+//! identities of the engine's own numbers:
 //!
 //! - V1/V1b: the kernel is the derivative of the reference's Fock builder, in the symmetric
 //!   (`A + B`) and the antisymmetric (`A - B`, exchange) channels;
@@ -1345,7 +1345,7 @@ fn a_rounding_sized_negative_total_gradient_contraction_is_zero_and_a_real_one_r
 
 #[test]
 fn meta_gga_roots_satisfy_the_dense_and_sum_rule_identities() {
-    // V3 and V4 for r2SCAN with the current-density term of tau~ (owner decision Q19a): A - B is
+    // V3 and V4 for r2SCAN with the current-density term of tau~: A - B is
     // the gap plus -2 int (v_tau / n) j^ia . j^jb, symmetric and not diagonal, so the Casida
     // roots are those of the paired problem and V4 takes its general form
     // sum_n omega_n mu_n^2 = 2 d^T (A - B) d.
@@ -1611,7 +1611,7 @@ fn hubbard_roots_satisfy_the_dense_and_sum_rule_identities() {
     }
 }
 
-/// The transition density as a field (`Excitations::transition_field`, T1): sampled on the
+/// The transition density as a field (`Excitations::transition_field`): sampled on the
 /// integration grid, its moment plus the PAW one-center dipole is the root's transition dipole,
 /// its integral plus the one-center charge vanishes (the orbitals are orthogonal in the PAW
 /// metric), and `2/3 omega |mu|^2` of that dipole is the root's oscillator strength. Library water
@@ -1706,7 +1706,7 @@ fn the_transition_density_field_carries_the_transition_dipole_and_the_strength()
     assert!(field.augmentation_charge == 0. && field.augmentation_dipole == [0.; 3]);
 }
 
-/// V13, the one-electron limit (T4): with one electron CIS is full configuration interaction and
+/// V13, the one-electron limit: with one electron CIS is full configuration interaction and
 /// TDHF adds nothing (`J - K` of the electron with itself cancels), so on H2+ run unrestricted
 /// Hartree-Fock both give every root as an eigenvalue of the bare one-electron operator the SCF
 /// diagonalizes (`MolecularIntegrals::one`, orthonormal frame) less its lowest. Synthetic PAW H2+

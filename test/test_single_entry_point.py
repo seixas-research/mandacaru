@@ -47,7 +47,7 @@ class TestTheCalculatorIsTheEntryPoint:
             Mandacaru(method="adapt-vqe", gradient="nope")
 
     def test_the_cholesky_tolerance_is_set_through_two_body_in_ev(self):
-        """``cholesky_tolerance=`` was removed (owner 2026-11-10): ``two_body`` is the one
+        """``cholesky_tolerance=`` was removed: ``two_body`` is the one
         spelling, in eV, and a non-positive tolerance is refused."""
         with pytest.raises(TypeError):
             Mandacaru(method="rhf", cholesky_tolerance=1e-10)

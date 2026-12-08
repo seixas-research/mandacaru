@@ -1,7 +1,7 @@
 //! The communication a rank is offered.
 
 use crate::units::{tree_sum, unit_range};
-use mandacaru_math::{Context, Error, Result};
+use mandacaru_math::{Context, Error, Reservation, Result};
 use std::ops::Range;
 
 /// What one rank has communicated so far, counted at the **logical** level: the payload bytes of
@@ -18,6 +18,7 @@ use std::ops::Range;
 /// | `broadcast` of `n` numbers | root `8 n (p - 1)`, others 0 | root 0, others `8 n` |
 /// | `all_gather` of `n_r` numbers on rank `r` | `8 n_r (p - 1)` | `8 (sum of n_s) - 8 n_r` |
 /// | `send` or `receive` of `n` numbers | `8 n` on the sender | `8 n` on the receiver |
+/// | `sendrecv` of `n` numbers out and `m` in | `8 n` to the one rank | `8 m` from the other |
 /// | `sum_units`, `gather_units` | its `all_gather` of the rank's units | its `all_gather` |
 /// | `fold_in_rank_order` of `n` numbers | `8 n` to the next rank, plus on the last rank `8 n (p - 1)` | `8 n` from the previous rank (ranks above 0), plus `8 n` from the last rank (all but the last) |
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,16 +62,61 @@ pub trait Transport {
     /// Collective: every rank's `local` (the lengths may differ, an empty one is allowed) to all
     /// ranks; element `r` of the result is rank `r`'s.
     fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>>;
-    /// Hands `data` to rank `to` on `channel`; it does not wait for the receiver. A rank cannot
-    /// send to itself. A backend implements this and [`Transport::receive_on`]; a caller uses
-    /// [`Transport::send`], whose tags can never reach the channel of an ordered operation.
+    /// Hands `data` to rank `to` on `channel`; the in-process backend does not wait for the
+    /// receiver, and a backend over a message library may (a large message goes when the
+    /// receiver takes it), so a caller never relies on a send returning before its peer receives.
+    /// A rank cannot send to itself. A backend implements this and [`Transport::receive_on`]; a
+    /// caller uses [`Transport::send`], whose tags can never reach the channel of an ordered
+    /// operation.
     fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()>;
     /// Waits for the next message of rank `from`, which must come on `channel`: messages between
     /// two ranks arrive in the order they were sent.
     fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>>;
+    /// Hands `data` to rank `to` on `channel` and returns the next message of rank `from` on it,
+    /// as one operation: the send and the receive progress together, so two ranks that call it
+    /// at once on each other (or every rank of a ring) cannot wait on each other's send, however
+    /// large the messages and whether or not the backend buffers them. A backend implements this
+    /// (`MPI_Sendrecv`); a caller uses [`Transport::sendrecv`], which reserves the room for the
+    /// reply first, so an implementation does not check the reply against the budget again.
+    fn sendrecv_on(
+        &self,
+        to: usize,
+        from: usize,
+        channel: Channel,
+        data: &[f64],
+    ) -> Result<Vec<f64>>;
 
-    /// Hands `data` to rank `to` under `tag`; it does not wait for the receiver. A rank cannot
-    /// send to itself.
+    /// Paired exchange: hands `data` to rank `to` under `tag` and returns the message of rank
+    /// `from`, which must carry `tag` and hold exactly `incoming` numbers. A swap between two
+    /// ranks is `to == from`; the shifts of a ring (send to `rank + d`, receive from `rank - d`)
+    /// have two ranks. Both ranks of a swap call it, neither sends and then receives. The room
+    /// for the `incoming` numbers is reserved from this rank's budget before anything is sent,
+    /// and the reply holds it until the caller drops the reply.
+    fn sendrecv(
+        &self,
+        to: usize,
+        from: usize,
+        tag: u32,
+        data: &[f64],
+        incoming: usize,
+    ) -> Result<Received> {
+        let bytes = incoming
+            .checked_mul(std::mem::size_of::<f64>())
+            .ok_or(Error::Overflow)?;
+        let held = self.context().reserve(bytes)?;
+        let payload = self.sendrecv_on(to, from, Channel::Tag(tag), data)?;
+        if payload.len() != incoming {
+            return Err(Error::Invalid(format!(
+                "rank {from} sent {} numbers to rank {}; {incoming} expected",
+                payload.len(),
+                self.rank()
+            )));
+        }
+        Ok(Received::new(payload, held))
+    }
+
+    /// Hands `data` to rank `to` under `tag` ([`Transport::send_on`]). A rank cannot send to
+    /// itself.
     fn send(&self, to: usize, tag: u32, data: &[f64]) -> Result<()> {
         self.send_on(to, Channel::Tag(tag), data)
     }
@@ -171,6 +217,28 @@ pub trait Transport {
             self.broadcast(size - 1, state)?;
         }
         Ok(())
+    }
+}
+
+/// The reply of a paired exchange ([`Transport::sendrecv`]) and the reservation that holds it
+/// from this rank's budget: both end when the reply is dropped.
+pub struct Received {
+    payload: Vec<f64>,
+    _held: Reservation,
+}
+
+impl Received {
+    /// The reply `payload` and the reservation that holds it.
+    pub(crate) fn new(payload: Vec<f64>, held: Reservation) -> Self {
+        Self {
+            payload,
+            _held: held,
+        }
+    }
+
+    /// The numbers of the other rank's message.
+    pub fn payload(&self) -> &[f64] {
+        &self.payload
     }
 }
 

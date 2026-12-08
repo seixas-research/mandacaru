@@ -100,7 +100,7 @@ qubits it has 588,300 generators and one gradient step needs about 7.8 million P
 observables, against the default ceiling of 50,000. The native planner forms the pool's
 commutators in bounded batches and stops at the first batch that carries the distinct Pauli
 strings past the `observables` ceiling, so the refusal comes in seconds with bounded memory
-(measured 2026-11-10 on the 50-qubit one-electron run: 360 s and 1.9 GB before, 2.1 s and
+(measured on the 50-qubit one-electron run: 360 s and 1.9 GB before, 2.1 s and
 0.29 GB after) and no job or gradient plan is built:
 
 ```text

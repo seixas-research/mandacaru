@@ -351,7 +351,7 @@ fn collinear_hartree_fock_is_refused_and_the_spinor_force_is_translation_invaria
     );
     // A rigid shift moves the atoms against the fixed grid (the egg-box term), so the sum is
     // small, not zero: 2.6e-6 Ha/Bohr on this grid, where the force follows the reconverged energy
-    // to 9e-11 (`dev_plan/SOC_PLAN.md`, SOC-7b).
+    // to 9e-11.
     assert!(drift < 1e-5, "{drift:e}");
     assert!(spin_orbit > 1e-6, "{spin_orbit:e}");
 }
@@ -360,8 +360,7 @@ fn collinear_hartree_fock_is_refused_and_the_spinor_force_is_translation_invaria
 /// HCl chain at Gamma is the restricted one of the same chain without the term (the datasets'
 /// spin-orbit tables removed), and its analytic force is the restricted force: every piece but
 /// the spin-orbit term (the doubled one-body frame, the exchange of the complex spinors as real
-/// forms) against the collinear route. The `(2, 1, 1)` mesh matched to 1.8e-14 Ha/Bohr
-/// (2026-11-27, 89 s: `dev_plan/SOC_PLAN.md`, SOC-7b).
+/// forms) against the collinear route. The `(2, 1, 1)` mesh matched to 1.8e-14 Ha/Bohr.
 #[test]
 fn with_the_coupling_zeroed_the_spinor_force_is_the_restricted_one() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -466,7 +465,7 @@ fn the_determinant_of_the_spinor_model_has_the_mean_field_force() {
         &state,
         &model,
         &problem,
-        reference.complex128().unwrap(),
+        reference.as_slice(),
         &mandacaru_quantum::response::Options::default(),
     )
     .unwrap();
@@ -925,14 +924,15 @@ fn double_factorized_spinor_k_space_matches_dense_within_truncation() {
     );
 }
 
-#[test]
-fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_and_zero_soc_parity() {
+/// Live spin-orbit coupling: the analytic stress component `(a, b)` of the generalized
+/// Hartree-Fock state and of its exact ground state matches the central finite difference of the
+/// energy under that strain (gate 1e-6 Ha), and the exact stress carries the exact energy.
+fn spinor_stress_against_finite_difference(a: usize, b: usize) {
     use mandacaru_quantum::response;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let base = hydrogen_chloride_cell();
     let mesh = [1, 1, 1];
 
-    // 1. Live SOC: GHF and exact FCI stress match central finite difference (< 1e-6 Ha).
     let s_live = setup(&ctx, 1);
     let (_, ints_live, ghf_live) = ghf_per_cell(&ctx, s_live, mesh);
     let ghf_stress = ints_live.stress(&ghf_live).unwrap();
@@ -980,48 +980,99 @@ fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_and_zero_soc_parity(
         let (e_ex, _) = exact_ground(&p);
         (e_ghf, e_ex)
     };
-    for (a, b) in [(0, 0), (0, 1)] {
-        let (gp, ep) = eval_strained(a, b, h);
-        let (gm, em) = eval_strained(a, b, -h);
-        let fd_ghf = (gp - gm) / (2. * h);
-        let fd_ex = (ep - em) / (2. * h);
-        assert!(
-            (ghf_stress.gradient[a][b] - fd_ghf).abs() < 1e-6,
-            "spinor GHF ({a},{b}) analytic {:.9} vs FD {:.9}",
-            ghf_stress.gradient[a][b],
-            fd_ghf
-        );
-        assert!(
-            (exact_stress.gradient[a][b] - fd_ex).abs() < 1e-6,
-            "spinor exact ({a},{b}) analytic {:.9} vs FD {:.9}",
-            exact_stress.gradient[a][b],
-            fd_ex
-        );
-    }
+    let (gp, ep) = eval_strained(a, b, h);
+    let (gm, em) = eval_strained(a, b, -h);
+    let fd_ghf = (gp - gm) / (2. * h);
+    let fd_ex = (ep - em) / (2. * h);
+    let (miss_ghf, miss_ex) = (
+        (ghf_stress.gradient[a][b] - fd_ghf).abs(),
+        (exact_stress.gradient[a][b] - fd_ex).abs(),
+    );
+    println!(
+        "HCl spin-orbit stress ({a},{b}): GHF analytic {:+.9} finite difference {fd_ghf:+.9} miss {miss_ghf:.2e}; exact analytic {:+.9} finite difference {fd_ex:+.9} miss {miss_ex:.2e}",
+        ghf_stress.gradient[a][b], exact_stress.gradient[a][b]
+    );
+    assert!(
+        miss_ghf < 1e-6,
+        "spinor GHF ({a},{b}) analytic {:.9} vs FD {:.9}",
+        ghf_stress.gradient[a][b],
+        fd_ghf
+    );
+    assert!(
+        miss_ex < 1e-6,
+        "spinor exact ({a},{b}) analytic {:.9} vs FD {:.9}",
+        exact_stress.gradient[a][b],
+        fd_ex
+    );
+}
 
-    // 2. Zero-SOC parity: spinor GHF and exact stress with coupling=0 match scalar RHF/exact (< 1e-10).
-    let mut s_zero = paw_supercell_support::cells_of(&ctx, "lda-fr", true, &base, 1, [0.; 3]);
+#[test]
+fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_for_a_normal_strain() {
+    spinor_stress_against_finite_difference(0, 0);
+}
+
+#[test]
+fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_for_a_shear_strain() {
+    spinor_stress_against_finite_difference(0, 1);
+}
+
+/// The HCl supercell with its spin-orbit coupling set to zero and the generalized Hartree-Fock
+/// state on it, and the same cell on the scalar `lda-fr` dataset with its restricted state.
+fn zero_coupling_and_scalar_states(
+    ctx: &Context,
+) -> (
+    MolecularIntegrals,
+    mandacaru_molecular::MeanField,
+    MolecularIntegrals,
+    mandacaru_molecular::MeanField,
+) {
+    let base = hydrogen_chloride_cell();
+    let mesh = [1, 1, 1];
+    let mut s_zero = paw_supercell_support::cells_of(ctx, "lda-fr", true, &base, 1, [0.; 3]);
     for coupling in s_zero.spin_orbit_couplings.values_mut() {
         coupling.values.iter_mut().for_each(|v| *v = 0.);
     }
-    let s_scalar = paw_supercell_support::cells_of(&ctx, "lda-fr", false, &base, 1, [0.; 3]);
-    let (_, ints_z, ghf_z) = ghf_per_cell(&ctx, s_zero, mesh);
-    let ints_s = MolecularIntegrals::paw_supercell(&ctx, Arc::new(s_scalar), mesh, None).unwrap();
+    let s_scalar = paw_supercell_support::cells_of(ctx, "lda-fr", false, &base, 1, [0.; 3]);
+    let (_, ints_z, ghf_z) = ghf_per_cell(ctx, s_zero, mesh);
+    let ints_s = MolecularIntegrals::paw_supercell(ctx, Arc::new(s_scalar), mesh, None).unwrap();
     let n = ints_s.neutral_electrons();
     let rhf_s = ints_s
         .mean_field("rhf", [n / 2, n / 2], &options())
         .unwrap();
+    (ints_z, ghf_z, ints_s, rhf_s)
+}
+
+/// Zero-SOC parity of the mean-field stress: the spinor generalized Hartree-Fock stress with the
+/// coupling set to zero is the scalar restricted one (gate 1e-10).
+#[test]
+fn the_mean_field_stress_of_a_spinor_paw_supercell_with_zero_coupling_is_the_scalar_one() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (ints_z, ghf_z, ints_s, rhf_s) = zero_coupling_and_scalar_states(&ctx);
     let st_z = ints_z.stress(&ghf_z).unwrap();
     let st_s = ints_s.stress(&rhf_s).unwrap();
+    let mut worst_mean_field = 0f64;
     for a in 0..3 {
         for b in 0..3 {
             let diff = (st_z.gradient[a][b] - st_s.gradient[a][b]).abs();
+            worst_mean_field = worst_mean_field.max(diff);
             assert!(
                 diff < 1e-10,
                 "zero-SOC GHF vs RHF stress ({a},{b}) diff {diff:e}"
             );
         }
     }
+    println!(
+        "HCl zero coupling against scalar: worst GHF-RHF stress gap {worst_mean_field:.2e} (gate 1e-10)"
+    );
+}
+
+/// Zero-SOC parity of the exact stress: the exact-ground-state stress of the spinor model with the
+/// coupling set to zero is the scalar one (gate 1e-10).
+#[test]
+fn the_exact_stress_of_a_spinor_paw_supercell_with_zero_coupling_is_the_scalar_one() {
+    use mandacaru_quantum::response;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let (ints_z, ghf_z, ints_s, rhf_s) = zero_coupling_and_scalar_states(&ctx);
     let m_z = ghf_z.model(&ints_z).unwrap();
     let m_s = rhf_s.model(&ints_s).unwrap();
     let p_z = m_z
@@ -1036,13 +1087,18 @@ fn the_analytic_stress_of_a_spinor_paw_supercell_matches_fd_and_zero_soc_parity(
         response::stress(&ints_z, &ghf_z, &m_z, &p_z, &state_z, &Default::default()).unwrap();
     let ex_s =
         response::stress(&ints_s, &rhf_s, &m_s, &p_s, &state_s, &Default::default()).unwrap();
+    let mut worst_exact = 0f64;
     for i in 0..6 {
         let diff = (ex_z.sigma[i] - ex_s.sigma[i]).abs();
+        worst_exact = worst_exact.max(diff);
         assert!(
             diff < 1e-10,
             "zero-SOC exact stress Voigt[{i}] diff {diff:e}"
         );
     }
+    println!(
+        "HCl zero coupling against scalar: worst exact stress gap {worst_exact:.2e} (gate 1e-10)"
+    );
 }
 
 #[test]

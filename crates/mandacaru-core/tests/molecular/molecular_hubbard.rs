@@ -160,7 +160,7 @@ fn shell_of(form: Form, l: usize, u: f64, j: f64) -> (MolecularHubbard, Molecula
 
 #[test]
 fn the_liechtenstein_energy_of_real_harmonic_occupations_is_the_real_basis_energy() {
-    // G-M4 of `dev_plan/DFTU_PLAN.md`: `shell_response` at occupations in the real harmonics
+    // `shell_response` at occupations in the real harmonics
     // equals the real-harmonic tensor of the model and the paper's formula on that tensor, energy
     // and potential, for d and f, restricted and unrestricted, with and without J.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();

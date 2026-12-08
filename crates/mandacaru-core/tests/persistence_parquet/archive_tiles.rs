@@ -112,7 +112,7 @@ fn tiles_cover_the_stack_and_refuse_what_is_outside_it() {
     let (m, n) = (3, 700);
     let original = stack(m, n, 11, false);
     let archived = ComplexSamples::archived_copy(&ctx, &original, Precision::Float64).unwrap();
-    let mut scratch = vec![C64::default(); archived.scratch_len(m, 300)];
+    let mut scratch = vec![C64::default(); ComplexTiles::<f64>::scratch_len(&archived, m, 300)];
     assert_eq!(scratch.len(), m * 300);
     for (start, count) in [(0, 300), (300, 300), (600, 100), (699, 1)] {
         let tile = archived.tile(m, n, start, count, &mut scratch).unwrap();

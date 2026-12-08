@@ -301,7 +301,9 @@ fn occupation_state(
     problem: &PyQuantumProblem,
     state: &PyReadonlyArray1<'_, Complex64>,
 ) -> PyResult<Vec<(u64, mandacaru_math::C64)>> {
-    let cached = &problem.inner;
+    let cached = problem
+        .inner
+        .float64("the correlated spectral function of a state vector")?;
     if cached.taper.is_some() {
         return Err(PyValueError::new_err(
             "the spectral function needs the untapered register: use taper=False",

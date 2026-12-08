@@ -1,4 +1,4 @@
-//! The core-valence exchange of PAW Hartree-Fock (`paw::core_exchange`, stage 4-0c):
+//! The core-valence exchange of PAW Hartree-Fock (`paw::core_exchange`):
 //!
 //! - C2: the angular factor `(q_c / 2) (l L l_c; 0 0 0)^2` of the closed form equals an
 //!   independent product quadrature over the sphere (Gauss-Legendre in `cos theta`, uniform in
@@ -9,7 +9,7 @@
 //!   from the orbital the stored density gives (`sqrt(2 pi n_c)`), to twice the density's
 //!   reproduction error.
 //!
-//! - Q9 (the wiring): `FrozenCore` builds the core of a record's stored states or refuses it by
+//! - the wiring: `FrozenCore` builds the core of a record's stored states or refuses it by
 //!   name; the molecule's and the supercell's one-center operator (`hartree_fock_onsite_channels`,
 //!   one owner) is the closed-1s term for Li-Ne and the multi-shell term for Si and Cu, in the raw
 //!   projector basis (`V^-1 X V^-T`); a record without core states or with an open subshell is

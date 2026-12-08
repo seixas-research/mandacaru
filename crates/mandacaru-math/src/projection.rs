@@ -1,25 +1,43 @@
 //! Bounded tiled projection of a local field into a real orbital basis.
 use super::gemm::{self, MatrixMut, MatrixRef};
-use super::storage::{ComplexTiles, Sample, TILE};
-use crate::{finite, product, Buffer, Context, Error, Reservation, Result};
+use super::storage::{ComplexTiles, TILE};
+use crate::{finite, product, Buffer, Context, Error, Real, Reservation, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::{Complex, Complex64 as C64};
 
-/// A bounded sum of outer products of streamed quadrature samples. Matrix
+pub use super::projection_f32::ComplexProjectorF32;
+
+/// The float32 names of the generic projections, kept until their callers name the precision
+/// by type.
+pub type PointAccumulatorF32 = PointAccumulator<f32>;
+pub type RealProjectorF32<'a> = RealProjector<'a, f32>;
+/// [`real_projector_bytes`] at float32.
+pub fn real_projector_bytes_f32(orbitals: usize, points: usize) -> usize {
+    real_projector_bytes::<f32>(orbitals, points)
+}
+
+/// Whether every value is finite, in the precision of the values.
+fn all_finite<T: Real>(values: &[T]) -> bool {
+    values.iter().all(|v| v.is_finite_value())
+}
+
+/// A bounded sum of outer products of streamed quadrature samples, in the precision `T`. Matrix
 /// products retain signed weights and do not change the integration rule.
-pub struct PointAccumulator {
+pub struct PointAccumulator<T: Real = f64> {
+    context: Context,
     rows: usize,
     columns: usize,
     tile: usize,
     filled: usize,
-    left: Buffer<f64>,
-    right: Buffer<f64>,
-    matrix: Buffer<f64>,
+    left: Buffer<T>,
+    right: Buffer<T>,
+    matrix: Buffer<T>,
 }
-impl PointAccumulator {
+impl<T: Real> PointAccumulator<T> {
     pub fn new(ctx: &Context, rows: usize, columns: usize) -> Result<Self> {
         let tile = 2048;
         Ok(Self {
+            context: ctx.clone(),
             rows,
             columns,
             tile,
@@ -29,16 +47,17 @@ impl PointAccumulator {
             matrix: ctx.allocate(product(&[rows, columns])?)?,
         })
     }
-    pub fn push(&mut self, left: &[f64], right: &[f64]) -> Result<()> {
+    pub fn push(&mut self, left: &[T], right: &[T]) -> Result<()> {
         if left.len() != self.rows
             || right.len() != self.columns
-            || left.iter().chain(right).any(|v| !v.is_finite())
+            || !all_finite(left)
+            || !all_finite(right)
         {
             return Err(Error::Invalid(
                 "quadrature sample dimensions or values disagree with the accumulator".into(),
             ));
         }
-        if left.iter().all(|v| *v == 0.) || right.iter().all(|v| *v == 0.) {
+        if left.iter().all(|v| *v == T::ZERO) || right.iter().all(|v| *v == T::ZERO) {
             return Ok(());
         }
         self.left.as_mut_slice()[self.filled * self.rows..(self.filled + 1) * self.rows]
@@ -56,7 +75,9 @@ impl PointAccumulator {
         if self.filled == 0 {
             return Ok(());
         }
-        gemm::multiply(
+        gemm::multiply_in(
+            &self.context,
+            false,
             MatrixRef {
                 values: self.left.as_slice(),
                 rows: self.rows,
@@ -75,37 +96,47 @@ impl PointAccumulator {
                 columns: self.columns,
                 leading: self.rows,
             },
-            1.,
-            1.,
+            T::ONE,
+            T::ONE,
         )?;
         self.filled = 0;
         Ok(())
     }
-    pub fn finish(mut self) -> Result<Buffer<f64>> {
+    pub fn finish(mut self) -> Result<Buffer<T>> {
         self.flush()?;
-        finite(self.matrix.as_slice(), "quadrature contraction")?;
+        if !all_finite(self.matrix.as_slice()) {
+            return Err(Error::Invalid(
+                "quadrature contraction must contain only finite values".into(),
+            ));
+        }
         Ok(self.matrix)
     }
 }
 
-pub struct RealProjector<'a, T: Sample = f64> {
+/// Projection of a local field into real orbitals, row-major `(orbitals, points)`, in the
+/// precision `T` of the samples: the products and their sums are all of that type (at float32 the
+/// products go through [`gemm::multiply_in`], so a tile large enough runs on the device). The
+/// tiling, the fixed groups and the order of their sums do not depend on the precision or on the
+/// thread count.
+pub struct RealProjector<'a, T: Real = f64> {
     context: Context,
     samples: &'a [T],
     orbitals: usize,
     points: usize,
     tile: usize,
-    workers: Vec<RealWorkspace>,
-    matrix: Buffer<f64>,
+    workers: Vec<RealWorkspace<T>>,
+    matrix: Buffer<T>,
 }
-struct RealWorkspace {
-    left: Buffer<f64>,
-    right: Buffer<f64>,
-    matrix: Buffer<f64>,
+struct RealWorkspace<T: Real> {
+    context: Context,
+    left: Buffer<T>,
+    right: Buffer<T>,
+    matrix: Buffer<T>,
     _packing: Reservation,
 }
 struct RealTile<'a, T> {
     samples: &'a [T],
-    field: &'a [f64],
+    field: &'a [T],
     orbitals: usize,
     points: usize,
     tile: usize,
@@ -118,10 +149,8 @@ impl<T> Clone for RealTile<'_, T> {
     }
 }
 impl<T> Copy for RealTile<'_, T> {}
-impl RealWorkspace {
-    /// The samples stay in their stored precision; each tile widens its own
-    /// values to float64 for the products.
-    fn compute<T: Sample>(&mut self, input: RealTile<'_, T>) -> Result<()> {
+impl<T: Real> RealWorkspace<T> {
+    fn compute(&mut self, input: RealTile<'_, T>) -> Result<()> {
         let RealTile {
             samples,
             field,
@@ -131,17 +160,19 @@ impl RealWorkspace {
             begin,
             end,
         } = input;
-        self.matrix.as_mut_slice().fill(0.);
+        self.matrix.as_mut_slice().fill(T::ZERO);
         for start in (begin..end).step_by(tile) {
             let count = tile.min(end - start);
             for a in 0..m {
                 for k in 0..count {
-                    let value = samples[a * points + start + k].widen();
+                    let value = samples[a * points + start + k];
                     self.left.as_mut_slice()[k * m + a] = value;
                     self.right.as_mut_slice()[a * tile + k] = value * field[start + k];
                 }
             }
-            gemm::multiply(
+            gemm::multiply_in(
+                &self.context,
+                false,
                 MatrixRef {
                     values: self.left.as_slice(),
                     rows: m,
@@ -160,8 +191,8 @@ impl RealWorkspace {
                     columns: m,
                     leading: m,
                 },
-                1.,
-                1.,
+                T::ONE,
+                T::ONE,
             )?;
         }
         Ok(())
@@ -418,12 +449,12 @@ impl ComplexProjectorWorkspace {
 
 /// Grid diagonal `phi^T D conj(phi)` for a Hermitian density matrix.
 /// Tiled real products retain complex coherence, including imaginary D.
-pub fn hermitian_density(
+pub fn hermitian_density<T: Real>(
     ctx: &Context,
-    samples: &[C64],
-    matrix: &DMatrix<C64>,
+    samples: &[Complex<T>],
+    matrix: &DMatrix<Complex<T>>,
     points: usize,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<T>> {
     hermitian_density_tiles(ctx, samples, matrix, points)
 }
 
@@ -431,25 +462,32 @@ pub fn hermitian_density(
 /// [`hermitian_density`] over a tiled stack: the samples are read one tile at a time (a stack on
 /// disk is never materialized). Each tile runs only the products its own values need: a tile of
 /// real samples skips the imaginary ones, which add exact zeros to the same sums.
-pub fn hermitian_density_tiles<S: ComplexTiles + ?Sized>(
+pub fn hermitian_density_tiles<T: Real, S: ComplexTiles<T> + ?Sized>(
     ctx: &Context,
     samples: &S,
-    matrix: &DMatrix<C64>,
+    matrix: &DMatrix<Complex<T>>,
     points: usize,
-) -> Result<Buffer<f64>> {
-    let mut density = ctx.allocate::<f64>(points)?;
-    hermitian_density_tiles_accumulate(ctx, samples, matrix, points, 1.0, density.as_mut_slice())?;
+) -> Result<Buffer<T>> {
+    let mut density = ctx.allocate::<T>(points)?;
+    hermitian_density_tiles_accumulate(
+        ctx,
+        samples,
+        matrix,
+        points,
+        T::ONE,
+        density.as_mut_slice(),
+    )?;
     Ok(density)
 }
 
 /// Accumulate [`hermitian_density_tiles`] directly into an existing buffer scaled by `weight`.
-pub fn hermitian_density_tiles_accumulate<S: ComplexTiles + ?Sized>(
+pub fn hermitian_density_tiles_accumulate<T: Real, S: ComplexTiles<T> + ?Sized>(
     ctx: &Context,
     samples: &S,
-    matrix: &DMatrix<C64>,
+    matrix: &DMatrix<Complex<T>>,
     points: usize,
-    weight: f64,
-    out: &mut [f64],
+    weight: T,
+    out: &mut [T],
 ) -> Result<()> {
     if out.len() != points {
         return Err(Error::Invalid(
@@ -469,14 +507,14 @@ pub fn density_tile(points: usize) -> usize {
 /// only, `out` holding those points. The range is made of whole tiles of the grid
 /// ([`density_tile`]), each computed exactly as the whole-grid call computes it: a grid split
 /// into ranges gets the same values, bit for bit, as the grid in one call.
-pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
+pub fn hermitian_density_tiles_accumulate_range<T: Real, S: ComplexTiles<T> + ?Sized>(
     ctx: &Context,
     samples: &S,
-    matrix: &DMatrix<C64>,
+    matrix: &DMatrix<Complex<T>>,
     points: usize,
-    weight: f64,
+    weight: T,
     first: usize,
-    out: &mut [f64],
+    out: &mut [T],
 ) -> Result<()> {
     let m = matrix.nrows();
     let end = first.checked_add(out.len()).ok_or(Error::Overflow)?;
@@ -490,7 +528,7 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
         || !samples.finite()
         || matrix
             .iter()
-            .any(|v| !v.re.is_finite() || !v.im.is_finite())
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         || end > points
         || !whole_tiles
     {
@@ -498,29 +536,35 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
             "complex density projection has invalid dimensions or values".into(),
         ));
     }
-    let scale = matrix.iter().map(|v| v.norm()).fold(1f64, f64::max);
-    if (0..m)
-        .any(|a| (0..m).any(|b| (matrix[(a, b)] - matrix[(b, a)].conj()).norm() > 1e-10 * scale))
-    {
+    let modulus = |v: Complex<T>| v.re.hyp(v.im);
+    let scale = matrix
+        .iter()
+        .map(|&v| modulus(v))
+        .fold(T::ONE, |largest, v| if v > largest { v } else { largest });
+    if (0..m).any(|a| {
+        (0..m).any(|b| {
+            modulus(matrix[(a, b)] - matrix[(b, a)].conj()) > T::ADJOINT_TOLERANCE * scale
+        })
+    }) {
         return Err(Error::Invalid(
             "grid density needs a Hermitian matrix".into(),
         ));
     }
     let tile = points.min(TILE);
-    let mut staged = ctx.allocate::<C64>(samples.scratch_len(m, tile))?;
-    let mut x = ctx.allocate::<f64>(product(&[m, tile])?)?;
-    let mut y = ctx.allocate::<f64>(product(&[m, tile])?)?;
-    let mut work = ctx.allocate::<f64>(product(&[m, tile])?)?;
-    let mut a = ctx.allocate::<f64>(product(&[m, m])?)?;
-    let mut b = ctx.allocate::<f64>(product(&[m, m])?)?;
+    let mut staged = ctx.allocate::<Complex<T>>(samples.scratch_len(m, tile))?;
+    let mut x = ctx.allocate::<T>(product(&[m, tile])?)?;
+    let mut y = ctx.allocate::<T>(product(&[m, tile])?)?;
+    let mut work = ctx.allocate::<T>(product(&[m, tile])?)?;
+    let mut a = ctx.allocate::<T>(product(&[m, m])?)?;
+    let mut b = ctx.allocate::<T>(product(&[m, m])?)?;
     for j in 0..m {
         for i in 0..m {
             a.as_mut_slice()[i + j * m] = matrix[(i, j)].re;
             b.as_mut_slice()[i + j * m] = matrix[(i, j)].im;
         }
     }
-    let imaginary_matrix = b.as_slice().iter().any(|v| *v != 0.);
-    let _packing = ctx.reserve(product(&[m, tile, 16])?)?;
+    let imaginary_matrix = b.as_slice().iter().any(|v| *v != T::ZERO);
+    let _packing = ctx.reserve(product(&[m, tile, std::mem::size_of::<Complex<T>>()])?)?;
     for start in (first..end).step_by(tile) {
         let count = tile.min(points - start);
         let block = samples.tile(m, points, start, count, staged.as_mut_slice())?;
@@ -528,15 +572,15 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
         for j in 0..count {
             for i in 0..m {
                 let value = block.row(i)[j];
-                imaginary_samples |= value.im != 0.;
+                imaginary_samples |= value.im != T::ZERO;
                 x.as_mut_slice()[i + j * m] = value.re;
                 y.as_mut_slice()[i + j * m] = value.im;
             }
         }
         for (operator, input, contraction, factor) in [
-            (a.as_slice(), x.as_slice(), x.as_slice(), 1.),
-            (a.as_slice(), y.as_slice(), y.as_slice(), 1.),
-            (b.as_slice(), y.as_slice(), x.as_slice(), 2.),
+            (a.as_slice(), x.as_slice(), x.as_slice(), T::ONE),
+            (a.as_slice(), y.as_slice(), y.as_slice(), T::ONE),
+            (b.as_slice(), y.as_slice(), x.as_slice(), T::constant(2.)),
         ]
         .into_iter()
         .take(if !imaginary_samples {
@@ -546,7 +590,9 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
         } else {
             3
         }) {
-            gemm::multiply(
+            gemm::multiply_in(
+                ctx,
+                false,
                 MatrixRef {
                     values: operator,
                     rows: m,
@@ -565,15 +611,15 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
                     columns: count,
                     leading: m,
                 },
-                1.,
-                0.,
+                T::ONE,
+                T::ZERO,
             )?;
             for j in 0..count {
                 out[start - first + j] += weight
                     * factor
                     * (0..m)
                         .map(|i| contraction[i + j * m] * work.as_slice()[i + j * m])
-                        .sum::<f64>();
+                        .fold(-T::ZERO, |sum, term| sum + term);
             }
         }
     }
@@ -584,29 +630,31 @@ pub fn hermitian_density_tiles_accumulate_range<S: ComplexTiles + ?Sized>(
 pub const PROJECTION_GROUP_TILES: usize = 4;
 /// The bytes a [`RealProjector`] of one worker reserves: its matrix, and the worker's two tiles,
 /// partial matrix and packing.
-pub fn real_projector_bytes(orbitals: usize, points: usize) -> usize {
+pub fn real_projector_bytes<T: Real>(orbitals: usize, points: usize) -> usize {
     let tile = points.min(2048);
+    let size = std::mem::size_of::<T>();
     orbitals
         .saturating_mul(orbitals)
-        .saturating_mul(16)
-        .saturating_add(orbitals.saturating_mul(tile).saturating_mul(32))
+        .saturating_mul(2 * size)
+        .saturating_add(orbitals.saturating_mul(tile).saturating_mul(4 * size))
 }
-impl<'a, T: Sample> RealProjector<'a, T> {
+impl<'a, T: Real> RealProjector<'a, T> {
     pub fn new(ctx: &Context, samples: &'a [T], orbitals: usize, points: usize) -> Result<Self> {
         if orbitals == 0 || points == 0 || samples.len() != product(&[orbitals, points])? {
             return Err(Error::Invalid(
                 "orbital samples have inconsistent projection dimensions".into(),
             ));
         }
-        if samples.iter().any(|v| !v.widen().is_finite()) {
+        if !all_finite(samples) {
             return Err(Error::Invalid(
                 "orbital samples must contain only finite values".into(),
             ));
         }
+        let size = std::mem::size_of::<T>();
         let tile = points.min(2048);
         let matrix = ctx.allocate(product(&[orbitals, orbitals])?)?;
-        let per_worker = product(&[orbitals, tile, 32])?
-            .checked_add(product(&[orbitals, orbitals, 8])?)
+        let per_worker = product(&[orbitals, tile, 4 * size])?
+            .checked_add(product(&[orbitals, orbitals, size])?)
             .ok_or(Error::Overflow)?;
         // The worker count (the width, the groups, half of the free budget) only sets the speed:
         // the groups and their order of addition are fixed (`project`).
@@ -621,10 +669,11 @@ impl<'a, T: Sample> RealProjector<'a, T> {
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
             workers.push(RealWorkspace {
+                context: ctx.clone(),
                 left: ctx.allocate(product(&[orbitals, tile])?)?,
                 right: ctx.allocate(product(&[orbitals, tile])?)?,
                 matrix: ctx.allocate(product(&[orbitals, orbitals])?)?,
-                _packing: ctx.reserve(product(&[orbitals, tile, 16])?)?,
+                _packing: ctx.reserve(product(&[orbitals, tile, 2 * size])?)?,
             });
         }
         Ok(Self {
@@ -650,13 +699,17 @@ impl<'a, T: Sample> RealProjector<'a, T> {
     /// Column-major local-field matrix. Independent tiles share only immutable
     /// input; each calling-thread BLAS kernel stays single-threaded. Partial
     /// matrices are reduced in a fixed order within the owner's thread budget.
-    pub fn project(&mut self, field: &[f64]) -> Result<&[f64]> {
+    pub fn project(&mut self, field: &[T]) -> Result<&[T]> {
         if field.len() != self.points {
             return Err(Error::Invalid(
                 "local field does not match the orbital grid".into(),
             ));
         }
-        finite(field, "local field")?;
+        if !all_finite(field) {
+            return Err(Error::Invalid(
+                "local field must contain only finite values".into(),
+            ));
+        }
         let ctx = self.context.clone();
         ctx.run(|| {
             let input = RealTile {
@@ -675,7 +728,7 @@ impl<'a, T: Sample> RealProjector<'a, T> {
             // worker always summed it.
             let span = self.tile * PROJECTION_GROUP_TILES;
             let groups = self.points.div_ceil(span);
-            self.matrix.as_mut_slice().fill(0.);
+            self.matrix.as_mut_slice().fill(T::ZERO);
             let count = self.workers.len();
             for wave in (0..groups).step_by(count) {
                 let last = (wave + count).min(groups);
@@ -709,7 +762,7 @@ impl<'a, T: Sample> RealProjector<'a, T> {
                         .iter_mut()
                         .zip(worker.matrix.as_slice())
                     {
-                        *to += from;
+                        *to += *from;
                     }
                 }
             }

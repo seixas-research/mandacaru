@@ -24,8 +24,8 @@ pub fn hole_kink_gradient(n: f64) -> Option<[f64; 3]> {
 /// by a softplus cap; the bend meets `t` with a slope jump of about 5e-4, so the functional is not
 /// smooth there. The kernel at such a point is the one-sided derivative of its branch, and a finite
 /// difference of the HSE06 potential needs steps that keep tail points on one side (steps of 1e-5
-/// relative; 1e-3 can miss by tens of percent at a crossing point). Kept by the owner (TDDFT_PLAN
-/// Q17, 2026-11-12): smoothing it would move every frozen HSE06 number.
+/// relative; 1e-3 can miss by tens of percent at a crossing point). The bend is kept as it is:
+/// smoothing it would move every HSE06 energy.
 fn hole_parameters<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> (Jet<S>, Jet<S>, Jet<S>, Jet<S>) {
     let kf = (3. * PI * PI * rho).pow(1. / 3.);
     let mut t = sigma / (4. * kf * kf * rho * rho);
@@ -203,7 +203,7 @@ fn integrate_hole<S: Scalar>(
     Ok(integrate_hole(f, lo, mid, depth + 1, budget)?
         + integrate_hole(f, mid, hi, depth + 1, budget)?)
 }
-pub(super) fn hse_partials(values: [f64; 7], relativistic: bool) -> Result<(f64, [f64; 7])> {
+pub(super) fn hse_partials<S: Scalar>(values: [S; 7], relativistic: bool) -> Result<(S, [S; 7])> {
     hybrid_partials(
         values,
         relativistic,
@@ -211,21 +211,22 @@ pub(super) fn hse_partials(values: [f64; 7], relativistic: bool) -> Result<(f64,
         crate::HSE06_EXACT_FRACTION,
     )
 }
-pub(super) fn hybrid_partials(
-    values: [f64; 7],
+pub(super) fn hybrid_partials<S: Scalar>(
+    values: [S; 7],
     relativistic: bool,
     omega: f64,
     fraction: f64,
-) -> Result<(f64, [f64; 7])> {
-    if [0, 1, 2, 4].iter().any(|&i| values[i] < 0.) {
+) -> Result<(S, [S; 7])> {
+    let plain = values.map(Scalar::re);
+    if [0, 1, 2, 4].iter().any(|&i| plain[i] < 0.) {
         return Err(invalid(
             "hse06 needs nonnegative spin densities and diagonal gradients",
         ));
     }
-    check_semilocal(std::array::from_fn(|i| values[i]))?;
+    check_semilocal(std::array::from_fn(|i| plain[i]))?;
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
     let result = hybrid_eval(variables, relativistic, omega, fraction)?;
-    if !result.v.is_finite() || result.d.iter().any(|v| !v.is_finite()) {
+    if !result.v.re().is_finite() || result.d.iter().any(|v| !v.re().is_finite()) {
         return Err(invalid("nonfinite screened hybrid evaluation"));
     }
     Ok((result.v, result.d))

@@ -199,7 +199,7 @@ fn the_norm_of_a_stored_state_is_the_root_of_its_float64_inner_product() {
         ]),
         13.
     );
-    assert_eq!(norm::<C64>(&[]), 0.);
+    assert_eq!(norm::<f64>(&[]), 0.);
 }
 
 #[test]

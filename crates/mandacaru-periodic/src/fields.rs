@@ -4,12 +4,13 @@ use super::{
     solver::{sym_field, sym_spin_fields, Spectral},
     Crystal, KPoint,
 };
+use crate::real::PeriodicReal;
 use mandacaru_math::{
     fft::Fft3, product, projection::hermitian_density, projection::ComplexProjector, reciprocal,
     reciprocal::BlochSymbols, storage::MatrixSource, Buffer, Result, C64,
 };
-use mandacaru_models::{self as models, grid_xc, nonlocal, xc};
-use nalgebra::DMatrix;
+use mandacaru_models::{self as models, grid_xc, grid_xc::GridReal, nonlocal};
+use nalgebra::{DMatrix, RealField};
 
 /// Cartesian Bloch gradients for row-major complex128 orbital samples.
 pub fn bloch_gradients(
@@ -103,7 +104,14 @@ pub(super) fn initial_kinetic_density(
             weights.push(point.weight);
         }
     }
-    let (_, occupations, _) = super::solver::compute_occupations(c, &energies, options)?;
+    // The orbitals are scalar: each holds a spin pair, also on a spinor crystal (whose own levels
+    // hold one electron), or the guess would fill them with half the electrons they carry.
+    let (_, occupations, _) = super::solver::occupations_of_levels(
+        c,
+        &energies,
+        options,
+        mandacaru_math::derived::level_degeneracy(c.spins, false),
+    )?;
     let matrices: Vec<_> = coefficients
         .iter()
         .zip(&occupations)
@@ -127,38 +135,38 @@ pub(super) fn initial_kinetic_density(
     Ok(out)
 }
 
-pub struct Terms {
-    pub energy: f64,
-    pub potential: Buffer<f64>,
-    pub kinetic_potential: Option<Buffer<f64>>,
+pub struct Terms<R = f64> {
+    pub energy: R,
+    pub potential: Buffer<R>,
+    pub kinetic_potential: Option<Buffer<R>>,
     /// `partial_c n_s` of the channels the functional differentiates, `(3 channels, n)` with row
     /// `3 s + c`: the two spin channels (half core included) of a collinear functional, the four
     /// Pauli channels (core in the charge) and, with rVV10, the total density of a magnetic spinor
     /// (`spinor::exchange_correlation`); a GGA only (the crystal stress differentiates the spectral
     /// gradient).
-    pub gradients: Option<Buffer<f64>>,
+    pub gradients: Option<Buffer<R>>,
     /// `d f / d (partial_c n_s)`, the same layout: the flux whose divergence is in `potential`.
-    pub flux: Option<Buffer<f64>>,
+    pub flux: Option<Buffer<R>>,
     /// The charge and its squared gradient the rVV10 correlation was evaluated on (half core
     /// included, clamped as the energy saw them); `None` for a functional without it. The
     /// crystal stress differentiates the kernel's wave numbers on these ([`nonlocal::strain`]).
-    pub nonlocal_source: Option<nonlocal::Source>,
+    pub nonlocal_source: Option<nonlocal::Source<R>>,
 }
 
 /// What the functional gives at its nodes before the flux divergence: the frame of
 /// [`partials`].
-pub(super) struct Partials {
-    pub energy: f64,
+pub(super) struct Partials<R = f64> {
+    pub energy: R,
     /// `d f / d n_s`, two blocks of `n`, without the divergence of the flux.
-    pub local: Buffer<f64>,
+    pub local: Buffer<R>,
     /// A meta-GGA's `d f / d tau_s`, `spins` blocks of `n`, zero where the kinetic density is
     /// negative.
-    pub kinetic_potential: Option<Buffer<f64>>,
+    pub kinetic_potential: Option<Buffer<R>>,
     /// `partial_c n_s` the functional saw, `(6, n)` with row `3 s + c` (half core included).
-    pub gradients: Buffer<f64>,
+    pub gradients: Buffer<R>,
     /// `d f / d (partial_c n_s)`, the same layout.
-    pub flux: Buffer<f64>,
-    pub nonlocal_source: Option<nonlocal::Source>,
+    pub flux: Buffer<R>,
+    pub nonlocal_source: Option<nonlocal::Source<R>>,
 }
 
 /// The semilocal functional of the spin layout `spins` of `rho` (and `tau`): one block holds the
@@ -177,6 +185,62 @@ pub fn evaluate(
 
 pub(crate) fn evaluate_with(
     c: &Crystal,
+    fft: super::solver::GridFftRef<'_>,
+    rho: &[f64],
+    tau: Option<&[f64]>,
+    spins: usize,
+) -> Result<Terms> {
+    match fft {
+        super::solver::GridFftRef::Float64(fft) => evaluate_in(c, fft, rho, tau, spins),
+        fft @ super::solver::GridFftRef::Float32(_) => evaluate_twin(c, fft, rho, tau, spins),
+    }
+}
+
+/// [`evaluate`] in the scalar `R` of the crystal: the fields, the functional and the sums are all
+/// of it.
+pub fn evaluate_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    tau: Option<&[R]>,
+    spins: usize,
+) -> Result<Terms<R>> {
+    let _stage = c.context.stage("exchange-correlation");
+    let gradient = models::functional(&c.functional)?.semilocal.gradient();
+    let Partials {
+        energy,
+        mut local,
+        kinetic_potential,
+        gradients,
+        flux,
+        nonlocal_source,
+    } = partials_in(c, fft, rho, tau, spins)?;
+    if gradient {
+        let n = c.grid.index.points();
+        let mut work = c.context.allocate::<R>(n)?;
+        grid_xc::subtract_divergence(
+            &mut super::solver::SpectralIn::new(c, fft)?,
+            flux.as_slice(),
+            2,
+            n,
+            local.as_mut_slice(),
+            work.as_mut_slice(),
+        )?;
+    }
+    Ok(Terms {
+        energy,
+        potential: vanish_below_zero(c, rho, spins, local.as_slice())?,
+        kinetic_potential,
+        gradients: gradient.then_some(gradients),
+        flux: gradient.then_some(flux),
+        nonlocal_source,
+    })
+}
+
+/// [`evaluate_with`] of a crystal whose grid fields are float64 buffers solved with float32
+/// transforms and point functions (the twin the generic [`evaluate_in`] replaces).
+fn evaluate_twin(
+    c: &Crystal,
     mut fft: super::solver::GridFftRef<'_>,
     rho: &[f64],
     tau: Option<&[f64]>,
@@ -191,7 +255,7 @@ pub(crate) fn evaluate_with(
         gradients,
         flux,
         nonlocal_source,
-    } = partials(c, &mut fft, rho, tau, spins)?;
+    } = partials_twin(c, &mut fft, rho, tau, spins)?;
     if gradient {
         let n = c.grid.index.points();
         let mut work = c.context.allocate::<f64>(n)?;
@@ -217,34 +281,198 @@ pub(crate) fn evaluate_with(
 /// The exchange-correlation energy of [`evaluate`], without its potentials.
 pub(super) fn energy(
     c: &Crystal,
-    mut fft: super::solver::GridFftRef<'_>,
+    fft: super::solver::GridFftRef<'_>,
     rho: &[f64],
     spins: usize,
 ) -> Result<f64> {
-    Ok(partials(c, &mut fft, rho, None, spins)?.energy)
+    match fft {
+        super::solver::GridFftRef::Float64(fft) => {
+            Ok(partials_in(c, fft, rho, None, spins)?.energy)
+        }
+        mut fft @ super::solver::GridFftRef::Float32(_) => {
+            Ok(partials_twin(c, &mut fft, rho, None, spins)?.energy)
+        }
+    }
 }
 
 /// `local` of the spin layout `spins` of `rho` where the density the functional saw is positive,
 /// zero where its clamp at zero acted.
-pub(super) fn vanish_below_zero(
-    c: &Crystal,
-    rho: &[f64],
+pub(super) fn vanish_below_zero<R: PeriodicReal>(
+    c: &Crystal<R>,
+    rho: &[R],
     spins: usize,
-    local: &[f64],
-) -> Result<Buffer<f64>> {
+    local: &[R],
+) -> Result<Buffer<R>> {
     let n = c.grid.index.points();
-    let mut potential = c.context.allocate::<f64>(spins * n)?;
+    let half = R::constant(0.5);
+    let mut potential = c.context.allocate::<R>(spins * n)?;
     for s in 0..spins {
         for k in 0..n {
             let raw = if spins == 1 {
                 rho[k] + c.core.as_slice()[k]
             } else {
-                rho[s * n + k] + 0.5 * c.core.as_slice()[k]
+                rho[s * n + k] + half * c.core.as_slice()[k]
             };
-            potential.as_mut_slice()[s * n + k] = if raw < 0. { 0. } else { local[s * n + k] };
+            potential.as_mut_slice()[s * n + k] = if raw < R::ZERO {
+                R::ZERO
+            } else {
+                local[s * n + k]
+            };
         }
     }
     Ok(potential)
+}
+
+/// The functional at the nodes of `rho` (and `tau`) in the scalar `R` of the crystal, as
+/// [`evaluate`] but without the divergence of the flux in `local`; the gradients of the two spin
+/// channels are the spectral derivatives of the clamped densities (see [`partials_twin`] for the
+/// gradients a spinor crystal supplies).
+pub(super) fn partials_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    tau: Option<&[R]>,
+    spins: usize,
+) -> Result<Partials<R>> {
+    let ctx = &c.context;
+    let definition = models::functional(&c.functional)?;
+    let gradient = definition.semilocal.gradient();
+    let n = c.grid.index.points();
+    if rho.len() != product(&[spins, n])?
+        || rho.iter().any(|v| !v.is_finite_value())
+        || tau.is_some_and(|v| v.len() != rho.len() || v.iter().any(|v| !v.is_finite_value()))
+        || (definition.requires_tau && (tau.is_none() || c.core_tau.is_none()))
+    {
+        return Err(invalid(
+            "periodic XC needs matching spin fields and actual kinetic densities for a meta-GGA",
+        ));
+    }
+    let (half, two) = (R::constant(0.5), R::constant(2.));
+    let mut densities = ctx.allocate::<R>(2 * n)?;
+    let mut kinetic = ctx.allocate::<R>(2 * n)?;
+    for s in 0..2 {
+        for k in 0..n {
+            densities.as_mut_slice()[s * n + k] = RealField::max(
+                if spins == 1 {
+                    half * rho[k]
+                } else {
+                    rho[s * n + k]
+                } + half * c.core.as_slice()[k],
+                R::ZERO,
+            );
+            kinetic.as_mut_slice()[s * n + k] = RealField::max(
+                tau.map_or(R::ZERO, |t| {
+                    if spins == 1 {
+                        half * t[k]
+                    } else {
+                        t[s * n + k]
+                    }
+                }),
+                R::ZERO,
+            ) + half
+                * c.core_tau.as_ref().map_or(R::ZERO, |t| t.as_slice()[k]);
+        }
+    }
+    let mut gradients = ctx.allocate::<R>(6 * n)?;
+    let mut sigma = ctx.allocate::<R>(3 * n)?;
+    // LDA reads no gradient: its contractions stay zero.
+    if gradient {
+        grid_xc::field_gradients(
+            &mut super::solver::SpectralIn::new(c, fft)?,
+            densities.as_slice(),
+            2,
+            n,
+            gradients.as_mut_slice(),
+        )?;
+    }
+    for k in 0..n {
+        if densities.as_slice()[k] + densities.as_slice()[n + k] > R::WEIGHT_CUTOFF {
+            let s = grid_xc::contractions(gradients.as_slice(), n, k);
+            sigma.as_mut_slice()[k] = s[0];
+            sigma.as_mut_slice()[n + k] = s[1];
+            sigma.as_mut_slice()[2 * n + k] = s[2];
+        }
+    }
+    let mut nonlocal_source = None;
+    let nonlocal = if let Some(b) = definition.nonlocal_b {
+        let mut total = ctx.allocate::<R>(n)?;
+        let mut total_sigma = ctx.allocate::<R>(n)?;
+        for k in 0..n {
+            total.as_mut_slice()[k] = densities.as_slice()[k] + densities.as_slice()[n + k];
+            total_sigma.as_mut_slice()[k] = RealField::max(
+                sigma.as_slice()[k] + two * sigma.as_slice()[n + k] + sigma.as_slice()[2 * n + k],
+                R::ZERO,
+            );
+        }
+        let terms = R::nonlocal(ctx, &c.grid, total.as_slice(), total_sigma.as_slice(), b)?;
+        nonlocal_source = Some(nonlocal::Source {
+            density: total,
+            sigma: total_sigma,
+        });
+        Some(terms)
+    } else {
+        None
+    };
+    let mut local = ctx.allocate::<R>(2 * n)?;
+    let mut vtau = definition
+        .requires_tau
+        .then(|| ctx.allocate::<R>(spins * n))
+        .transpose()?;
+    let mut flux = ctx.allocate::<R>(6 * n)?;
+    // The point values summed first (in runs, for the scalar that needs them) and scaled once by
+    // the volume element.
+    let mut sum = grid_xc::RunningSum::<R>::new();
+    let relativistic = c.relativistic && definition.semilocal.relativistic_exchange();
+    for k in 0..n {
+        let point = [
+            densities.as_slice()[k],
+            densities.as_slice()[n + k],
+            sigma.as_slice()[k],
+            sigma.as_slice()[n + k],
+            sigma.as_slice()[2 * n + k],
+            kinetic.as_slice()[k],
+            kinetic.as_slice()[n + k],
+        ];
+        let (value, mut partial) = R::point(definition.semilocal, point, relativistic)?;
+        sum.add(value);
+        if let Some(nl) = &nonlocal {
+            partial[0] += nl.density.as_slice()[k];
+            partial[1] += nl.density.as_slice()[k];
+            partial[2] += nl.sigma.as_slice()[k];
+            partial[3] += two * nl.sigma.as_slice()[k];
+            partial[4] += nl.sigma.as_slice()[k];
+        }
+        local.as_mut_slice()[k] = partial[0];
+        local.as_mut_slice()[n + k] = partial[1];
+        if let (Some(v), Some(tau)) = (&mut vtau, tau) {
+            for s in 0..spins {
+                v.as_mut_slice()[s * n + k] = if tau[s * n + k] < R::ZERO {
+                    R::ZERO
+                } else {
+                    partial[5 + s]
+                };
+            }
+        }
+        if gradient && densities.as_slice()[k] + densities.as_slice()[n + k] > R::WEIGHT_CUTOFF {
+            grid_xc::store_flux(
+                [partial[2], partial[3], partial[4]],
+                gradients.as_slice(),
+                n,
+                k,
+                flux.as_mut_slice(),
+            );
+        }
+    }
+    let energy = nonlocal.as_ref().map_or(R::ZERO, |t| t.energy)
+        + sum.value() * R::constant(c.grid.index.dv());
+    Ok(Partials {
+        energy,
+        local,
+        kinetic_potential: vtau,
+        gradients,
+        flux,
+        nonlocal_source,
+    })
 }
 
 /// The functional at the nodes of `rho` (and `tau`), as [`evaluate`] but without the divergence
@@ -253,7 +481,7 @@ pub(super) fn vanish_below_zero(
 /// densities `rho` only: the half core's gradient is added here, and the clamp does not touch
 /// them): a spinor meta-GGA hands the frame projections of the Pauli gradients
 /// (`models::noncollinear::rotate_gradients`), and takes the divergence on the Pauli channels.
-pub(super) fn partials(
+pub(super) fn partials_twin(
     c: &Crystal,
     fft: &mut super::solver::GridFftRef<'_>,
     rho: &[f64],
@@ -346,19 +574,26 @@ pub(super) fn partials(
     // The point values summed first and scaled once by the volume element.
     let mut sum = 0.;
     for k in 0..n {
-        let (value, mut partial) = xc::point_partials(
-            definition.semilocal,
-            [
-                densities.as_slice()[k],
-                densities.as_slice()[n + k],
-                sigma.as_slice()[k],
-                sigma.as_slice()[n + k],
-                sigma.as_slice()[2 * n + k],
-                kinetic.as_slice()[k],
-                kinetic.as_slice()[n + k],
-            ],
-            c.relativistic && definition.semilocal.relativistic_exchange(),
-        )?;
+        let point = [
+            densities.as_slice()[k],
+            densities.as_slice()[n + k],
+            sigma.as_slice()[k],
+            sigma.as_slice()[n + k],
+            sigma.as_slice()[2 * n + k],
+            kinetic.as_slice()[k],
+            kinetic.as_slice()[n + k],
+        ];
+        let relativistic = c.relativistic && definition.semilocal.relativistic_exchange();
+        // The twin's grid fields are float64 buffers: the point is formed in float32 and widened
+        // (a float64 island that goes with the twin).
+        let (value, mut partial) = {
+            let (value, partial) = <f32 as GridReal>::point(
+                definition.semilocal,
+                point.map(|v| v as f32),
+                relativistic,
+            )?;
+            (f64::from(value), partial.map(f64::from))
+        };
         sum += value;
         if let Some(nl) = &nonlocal {
             partial[0] += nl.density.as_slice()[k];

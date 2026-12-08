@@ -246,7 +246,7 @@ fn determinant_energies_and_analytic_limits() {
                 &[&n_up, &n_dn],
             )
             .unwrap();
-            // Analytic formula from G-L2: E_U = -9/98 F2 + 5/98 F4
+            // Analytic formula: E_U = -9/98 F2 + 5/98 F4
             let want = -(9. / 98.) * f2 + (5. / 98.) * f4;
             assert!(
                 (eval.energy - want).abs() < 1e-13,
@@ -716,7 +716,7 @@ fn refusals() {
         Err(Error::Invalid(m)) if m.contains("s, p, d, or f shell")
     ));
 
-    // J > U is allowed for Liechtenstein (HL-D3)
+    // J > U is allowed for Liechtenstein
     let j_gt_u = Hubbard::with_form(1.0, 2.0, Form::Liechtenstein).unwrap();
     let eval_j_gt_u = evaluate(&ctx, &j_gt_u, 2, Spin::Restricted, &[&n]).unwrap();
     assert!(eval_j_gt_u.energy.is_finite());

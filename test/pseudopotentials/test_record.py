@@ -152,6 +152,14 @@ class TestLocalPotential:
         assert values[1] == pytest.approx(v[-1], rel=1e-12)
         assert values[2] == pytest.approx(-hydrogen.valence_charge / (2 * r[-1]), rel=1e-12)
         assert slopes[2] == pytest.approx(hydrogen.valence_charge / (2 * r[-1]) ** 2, rel=1e-12)
-        flat = _native.paw_local_value(context(), r, v, 1.0, np.array([0.5 * r[0]]))
-        assert flat[1][0] == 0.0 and flat[0][0] == pytest.approx(v[0], rel=1e-12)
+
+    def test_the_native_spline_continues_below_the_first_point_as_an_even_parabola(self, hydrogen):
+        r, v = hydrogen.r, hydrogen.v_local
+        values, slopes = _native.paw_local_value(
+            context(), r, v, 1.0, np.array([0.0, 0.5 * r[0], r[0]]))
+        # a + b r^2 continuing the table's value and slope at r[0]: slope 0 at the origin,
+        # linear in r, and a value lower than the first one by half of slope times r[0]
+        assert slopes[0] == 0.0 and slopes[1] == pytest.approx(0.5 * slopes[2], rel=1e-12)
+        assert values[2] == pytest.approx(v[0], rel=1e-12)
+        assert values[0] - values[2] == pytest.approx(-slopes[2] * r[0] / 2, rel=1e-12)
 

@@ -366,7 +366,7 @@ impl<'a> Evaluator<'a> {
             )
         } else {
             let gradients = std::cell::Cell::new(0);
-            let single_capture: solver::CapturedScreen = Rc::new(RefCell::new(None));
+            let single_capture: solver::CapturedScreen<f64> = Rc::new(RefCell::new(None));
             let subspace_capture: subspace::CapturedSubspace = Rc::new(RefCell::new(None));
             let carries = self.options.carry_hessian
                 && self.options.warm_start
@@ -591,7 +591,7 @@ impl<'a> Evaluator<'a> {
                     return Err(invalid("learned proposal temperature overflows scores"));
                 }
                 // A ready model draws from its own proposal alone: the gradient enters only the
-                // first stage of its training (owner, 2026-11-09).
+                // first stage of its training.
                 probabilities = training::softmax(&scores);
                 // Every operator must keep a positive probability, or an insertion loses its reverse
                 // deletion and the Metropolis-Hastings ratio is no longer exact.

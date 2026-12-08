@@ -1,4 +1,4 @@
-//! The spin-orbit union-projector term of the spinor crystal force (CS-2).
+//! The spin-orbit union-projector term of the spinor crystal force.
 //!
 //! The spin-orbit matrix of a k-point is the molecule's operator
 //! ([`mandacaru_models::spin_orbit::pair`], the single source of the coupling) between the
@@ -212,7 +212,7 @@ impl SpinOrbit {
     }
 
     /// The strain derivative of this k-point's share of `E_SO`, `w 2 Re sum_{mu p} dC_ab[mu, p]
-    /// Z[p, mu]` for each strain direction (AS-8): the same `Z` as [`add_k`](Self::add_k),
+    /// Z[p, mu]` for each strain direction: the same `Z` as [`add_k`](Self::add_k),
     /// contracted with the strain tangent of the projections `dc[direction]` (`m x p`, every function
     /// and projector moves: nothing is owner-masked). `B` is constant, so there is no `dB`, no hat
     /// and no `W`.

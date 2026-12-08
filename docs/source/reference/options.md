@@ -235,8 +235,8 @@ of the run log. Refused with
 `ValueError`: forces of a quantum method (the analytic variational
 force, with its orbital response and Z-vector correction, is
 implemented and gated in float64 only; the analytic forces of the
-classical methods, all-electron and PAW-LCAO, are allowed), the forces and stress of a crystal (the
-analytic derivative engines read float64 data only), `load_crystal` with a precision other than
+classical methods, all-electron and PAW-LCAO, and the forces and stress of a crystal are
+allowed), `load_crystal` with a precision other than
 the one stored in the file, and `hamiltonian`,
 `load_hamiltonian` or `native_model` on a circuit device
 (`shots > 0` or a hardware device), which holds neither orbital
@@ -280,7 +280,10 @@ in `memory_limit_bytes` raise `MemoryError` naming the largest
 exact exchange, so above 1 it needs a hybrid (`xc="hse06"`, else
 `ValueError`); band groups that do not fit in `memory_limit_bytes`
 raise `MemoryError` naming the largest `bands` that does. Not
-allowed together with `native_model` (`ValueError`).
+allowed together with `native_model` (`ValueError`). The layout is
+the processors of one process: the ranks of an MPI launch come from the
+launcher and are not an option, and under more than one rank `kpts` or
+`bands` above 1 raises ([parallel runs](#parallel-runs)).
 
 ### `resources`
 
@@ -589,14 +592,23 @@ Quantum methods only; mutually exclusive with `hamiltonian`,
 Write the final wavefunction checkpoint (ansatz indices, parameters,
 energy and termination status) to this path at the end of a quantum
 run, and during it with `checkpoint_every`. A `"subspace-*"`
-checkpoint also stores the state weights and energies. The classical
-methods ignore it.
+checkpoint also stores the state weights and energies. For `rhf`,
+`uhf` and the crystal `dft` it is the SCF checkpoint instead: the state
+after a completed iteration, written every `checkpoint_every`
+iterations by rank 0 alone (one file, the same bytes at any rank
+count). `resume` continues from it with the bits of the run that was
+never stopped, on any number of ranks. A checkpoint of another system,
+method or option set raises (`ValueError`); a spin-orbit crystal, DFT+U,
+a hybrid or meta-GGA functional, a generalized or symmetrized
+molecular SCF and a molecular Kohn-Sham route raise
+(`NotImplementedError`).
 
 ### `checkpoint_every`
 
 *int, optional*
 
-Also write `checkpoint` during the run (`vqe` and `adapt-vqe`).
+Also write `checkpoint` during the run (`vqe`, `adapt-vqe`, and the
+SCF of `rhf`, `uhf` and `dft`, where it counts SCF iterations).
 `adapt-vqe` writes it after every `checkpoint_every` accepted growth
 steps. `vqe` writes the best point so far after every
 `checkpoint_every` cost evaluations. A mid-run checkpoint's status
@@ -614,7 +626,8 @@ checkpoint file written by `checkpoint`; a `"subspace-*"` run needs a
 checkpoint of the same method and weights (`ValueError`), and a
 `"vasqa"` or `"valsqa"` run needs a file that holds a saved chain state
 (`ValueError` otherwise). `transfer=True` together with `resume` raises
-`ValueError`.
+`ValueError`. For `rhf`, `uhf` and the crystal `dft` it names an SCF
+checkpoint written by `checkpoint` and `checkpoint_every`.
 
 ### `transfer`
 

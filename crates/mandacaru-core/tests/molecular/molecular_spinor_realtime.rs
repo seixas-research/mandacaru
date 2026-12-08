@@ -100,7 +100,7 @@ fn a_closed_shell_spinor_r2scan_rvv10_propagation_is_the_restricted_one() {
     twin("r2scan+rvv10", 1e-3, 0.1, 1.);
 }
 
-/// NI-2.5: GHF weak-kick real-time propagation reproduces GHF Casida excitation poles, conserves
+/// GHF weak-kick real-time propagation reproduces GHF Casida excitation poles, conserves
 /// norm (`< 1e-12`) and energy (`drift < 1e-4`), and matches RHF.
 #[test]
 fn ghf_weak_kick_reproduces_casida_poles() {
@@ -171,7 +171,7 @@ fn ghf_weak_kick_reproduces_casida_poles() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// NI-2.5: zero-SOC spinor `Kick::Spin` matches collinear `Kick::Spin` dipole and momentum time
+/// zero-SOC spinor `Kick::Spin` matches collinear `Kick::Spin` dipole and momentum time
 /// series (`< 1e-11`), conserving norm (`< 1e-12`) and energy (`drift < 1e-4`).
 #[test]
 fn zero_soc_spinor_spin_kick_matches_collinear() {
@@ -214,7 +214,7 @@ fn zero_soc_spinor_spin_kick_matches_collinear() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// NI-3.2: `kernel="hartree"` with meta-GGA (`r2scan`), `+U`, and spinor references: norm
+/// `kernel="hartree"` with meta-GGA (`r2scan`), `+U`, and spinor references: norm
 /// conservation (`< 1e-12`), energy conservation (`drift < 1e-4`), and zero-SOC spinor
 /// `kernel="hartree"` matching collinear `kernel="hartree"` (`< 1e-11`).
 #[test]

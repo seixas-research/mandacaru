@@ -16,7 +16,9 @@
 //! occupation domains and a moment provider; [`lab_moments`] is the provider that integrates
 //! the operators on the molecular grid.
 use super::irreps::OrbitalIrreps;
+use super::real::MolecularReal;
 use super::{invalid, MeanField, MolecularIntegrals};
+use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 
 /// Two orbitals whose labels (orbital energies, or natural occupations) differ by less than this
 /// are one exactly degenerate cluster, inside which the SCF fixes no frame.
@@ -24,20 +26,27 @@ pub const DEGENERACY_TOLERANCE: f64 = 1e-8;
 use mandacaru_math::{linalg::real_eigen, storage::Precision, storage::SampleBlocks};
 use mandacaru_math::{product, Result, C64};
 use mandacaru_models::spin::SpinRep;
-use nalgebra::{DMatrix, DVector, Matrix3};
+use nalgebra::{ComplexField, DMatrix, DVector, Matrix3};
+use num_complex::Complex;
+
+/// [`DEGENERACY_TOLERANCE`] in the scalar of the calculation, or the label difference its
+/// eigensolver resolves ([`MolecularReal::FRAME_NOISE`]) when that is larger.
+fn degeneracy_tolerance<R: MolecularReal>() -> R {
+    R::constant(DEGENERACY_TOLERANCE).larger(R::FRAME_NOISE)
+}
 
 /// The operator matrices and orbital functionals of a block of orbitals, in the block's own
 /// basis (the `k` columns handed to the provider).
-pub struct Moments {
+pub struct Moments<R: MolecularReal = f64> {
     /// Real symmetric `k x k` operators in the order they are tried; the first resolves what it
     /// can, each next one only the eigenspaces still degenerate. Empty when the provider was
     /// asked for the functionals only.
-    pub operators: Vec<DMatrix<f64>>,
+    pub operators: Vec<DMatrix<R>>,
     /// Linear functionals `<f|psi_c>` of the orbital functions (a `k` vector each) with the
     /// norm of `f`; the first one that is not negligible fixes each orbital's sign.
-    pub functionals: Vec<(DVector<f64>, f64)>,
+    pub functionals: Vec<(DVector<R>, R)>,
     /// The relative separation of two operator eigenvalues below which they count as one.
-    pub resolution: f64,
+    pub resolution: R,
 }
 
 /// An exactly degenerate orbital group (labels within [`DEGENERACY_TOLERANCE`]) that a model
@@ -90,22 +99,23 @@ const CLUSTER_INVARIANCE: f64 = 1e-4;
 /// of the lowest one, each cluster of two or more as its ascending indices. A cluster the
 /// domains split is two clusters (mixing an occupied orbital with an empty one changes the
 /// state, not the frame).
-pub fn clusters(labels: &[f64], domains: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
-    if labels.iter().any(|v| !v.is_finite()) {
+pub fn clusters<R: MolecularReal>(labels: &[R], domains: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
+    if labels.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid("orbital labels must be finite"));
     }
+    let tolerance = degeneracy_tolerance::<R>();
     let mut out = Vec::new();
     for domain in domains {
         if domain.iter().any(|&i| i >= labels.len()) {
             return Err(invalid("an occupation domain reaches past the orbitals"));
         }
         let mut order: Vec<usize> = domain.clone();
-        order.sort_by(|&a, &b| labels[a].total_cmp(&labels[b]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| labels[a].total_order(labels[b]).then(a.cmp(&b)));
         let mut current: Vec<usize> = Vec::new();
         for &i in &order {
             if current
                 .first()
-                .is_some_and(|&f| (labels[i] - labels[f]).abs() >= DEGENERACY_TOLERANCE)
+                .is_some_and(|&f| (labels[i] - labels[f]).mag() >= tolerance)
             {
                 out.push(std::mem::take(&mut current));
             }
@@ -123,15 +133,16 @@ pub fn clusters(labels: &[f64], domains: &[Vec<usize>]) -> Result<Vec<Vec<usize>
 /// Flip each column of `u` (orbitals as combinations of the block's columns) whose first
 /// non-negligible functional is negative: the sign of an orbital is then a property of its
 /// function, not of the frame it was handed in.
-fn orient(functionals: &[(DVector<f64>, f64)], u: &mut DMatrix<f64>) -> Result<()> {
+fn orient<R: MolecularReal>(functionals: &[(DVector<R>, R)], u: &mut DMatrix<R>) -> Result<()> {
+    let threshold = R::constant(SIGN_THRESHOLD).larger(R::FRAME_NOISE);
     for c in 0..u.ncols() {
         let sign = functionals
             .iter()
             .map(|(f, scale)| (u.column(c).dot(f), *scale))
-            .find(|(value, scale)| value.abs() > SIGN_THRESHOLD * scale)
+            .find(|(value, scale)| value.mag() > threshold * *scale)
             .map(|(value, _)| value);
         match sign {
-            Some(value) if value < 0. => u.column_mut(c).scale_mut(-1.),
+            Some(value) if value < R::ZERO => u.column_mut(c).scale_mut(-R::ONE),
             Some(_) => {}
             None => {
                 return Err(mandacaru_math::Error::Unsupported(
@@ -144,26 +155,29 @@ fn orient(functionals: &[(DVector<f64>, f64)], u: &mut DMatrix<f64>) -> Result<(
 }
 
 /// The orthogonal `k x k` matrix that takes the cluster's orbitals to the deterministic frame.
-fn resolve(moments: &Moments) -> Result<DMatrix<f64>> {
+fn resolve<R: MolecularReal>(moments: &Moments<R>) -> Result<DMatrix<R>> {
     let k = moments.operators.first().map_or(0, |q| q.nrows());
     if k == 0
         || moments
             .operators
             .iter()
-            .any(|q| q.shape() != (k, k) || q.iter().any(|v| !v.is_finite()))
+            .any(|q| q.shape() != (k, k) || q.iter().any(|v| !v.is_finite_value()))
         || moments.functionals.iter().any(|(f, s)| {
-            f.len() != k || !s.is_finite() || *s <= 0. || f.iter().any(|v| !v.is_finite())
+            f.len() != k
+                || !s.is_finite_value()
+                || *s <= R::ZERO
+                || f.iter().any(|v| !v.is_finite_value())
         })
     {
         return Err(invalid(
             "cluster moments must be finite and match the cluster",
         ));
     }
-    let mut u = DMatrix::<f64>::identity(k, k);
+    let mut u = DMatrix::<R>::identity(k, k);
     // Groups of column positions of `u` that no operator has separated yet, in frame order.
     let mut groups: Vec<Vec<usize>> = vec![(0..k).collect()];
     for q in &moments.operators {
-        let scale = q.iter().fold(1f64, |a, v| a.max(v.abs()));
+        let scale = q.iter().fold(R::ONE, |a, v| a.larger(v.mag()));
         let gap = moments.resolution * scale;
         let mut next = Vec::with_capacity(groups.len());
         for group in groups {
@@ -173,7 +187,8 @@ fn resolve(moments: &Moments) -> Result<DMatrix<f64>> {
             }
             let sub = DMatrix::from_fn(k, group.len(), |r, c| u[(r, group[c])]);
             let projected = sub.transpose() * q * &sub;
-            let (values, vectors) = real_eigen((&projected + projected.transpose()) * 0.5)?;
+            let (values, vectors) =
+                real_eigen((&projected + projected.transpose()) * R::constant(0.5))?;
             let rotated = &sub * &vectors;
             for (j, &c) in group.iter().enumerate() {
                 u.set_column(c, &rotated.column(j));
@@ -205,12 +220,13 @@ fn resolve(moments: &Moments) -> Result<DMatrix<f64>> {
 /// is asked for operators only when a cluster exists (`operators` true), and once for the
 /// functionals of the orbitals outside every cluster (`operators` false), whose columns are
 /// otherwise untouched but for a sign.
-pub fn fix_cluster_gauge(
-    orbitals: &mut DMatrix<C64>,
-    labels: &[f64],
+pub fn fix_cluster_gauge<R: MolecularReal>(
+    orbitals: &mut DMatrix<Complex<R>>,
+    labels: &[R],
     domains: &[Vec<usize>],
-    moments: &mut dyn FnMut(&DMatrix<f64>, bool) -> Result<Moments>,
+    moments: &mut dyn FnMut(&DMatrix<R>, bool) -> Result<Moments<R>>,
 ) -> Result<usize> {
+    let imaginary = R::constant(1e-10).larger(R::FRAME_NOISE);
     if labels.len() != orbitals.ncols() {
         return Err(invalid("a cluster frame needs one label per orbital"));
     }
@@ -222,15 +238,15 @@ pub fn fix_cluster_gauge(
                 orbitals
                     .column(c)
                     .iter()
-                    .map(|v| v.norm())
+                    .map(|v| v.re.hyp(v.im))
                     .collect::<Vec<_>>()
             })
-            .fold(1f64, f64::max);
+            .fold(R::ONE, R::larger);
         if cluster.iter().any(|&c| {
             orbitals
                 .column(c)
                 .iter()
-                .any(|v| v.im.abs() > 1e-10 * scale)
+                .any(|v| v.im.mag() > imaginary * scale)
         }) {
             return Err(invalid(
                 "the cluster frame of degenerate orbitals needs real orbitals",
@@ -243,7 +259,7 @@ pub fn fix_cluster_gauge(
         let rotated = &block * u;
         for (c, &target) in cluster.iter().enumerate() {
             for r in 0..orbitals.nrows() {
-                orbitals[(r, target)] = C64::new(rotated[(r, c)], 0.);
+                orbitals[(r, target)] = Complex::new(rotated[(r, c)], R::ZERO);
             }
         }
     }
@@ -258,17 +274,20 @@ pub fn fix_cluster_gauge(
         let block = DMatrix::from_fn(orbitals.nrows(), single.len(), |r, c| {
             orbitals[(r, single[c])]
         });
-        if block.iter().any(|v| v.im.abs() > 1e-10 * v.norm().max(1.)) {
+        if block
+            .iter()
+            .any(|v| v.im.mag() > imaginary * v.re.hyp(v.im).larger(R::ONE))
+        {
             return Err(invalid(
                 "the sign frame of the orbitals needs real orbitals",
             ));
         }
         let real = block.map(|v| v.re);
-        let mut flips = DMatrix::<f64>::identity(single.len(), single.len());
+        let mut flips = DMatrix::<R>::identity(single.len(), single.len());
         orient(&moments(&real, false)?.functionals, &mut flips)?;
         for (c, &target) in single.iter().enumerate() {
-            if flips[(c, c)] < 0. {
-                orbitals.column_mut(target).scale_mut(-1.);
+            if flips[(c, c)] < R::ZERO {
+                orbitals.column_mut(target).scale_mut(-R::ONE);
             }
         }
     }
@@ -278,13 +297,14 @@ pub fn fix_cluster_gauge(
 /// The lab-frame operators, as functions of the position `u` from the nuclear charge centroid
 /// (Bohr): a quadrupole with distinct axis weights, the off-diagonal quadrupole, two cubic
 /// moments. Each is tried only on what the one before left degenerate.
-fn operators(u: [f64; 3]) -> [f64; 4] {
+fn operators<R: MolecularReal>(u: [R; 3]) -> [R; 4] {
     let [x, y, z] = u;
+    let k = R::constant;
     [
-        x * x + 1.7 * y * y + 2.9 * z * z,
-        x * y + 1.3 * y * z + 1.9 * z * x,
-        x * x * x + 1.4 * y * y * y + 2.1 * z * z * z,
-        x * x * y + 1.3 * y * y * z + 1.7 * z * z * x,
+        x * x + k(1.7) * y * y + k(2.9) * z * z,
+        x * y + k(1.3) * y * z + k(1.9) * z * x,
+        x * x * x + k(1.4) * y * y * y + k(2.1) * z * z * z,
+        x * x * y + k(1.3) * y * y * z + k(1.7) * z * z * x,
     ]
 }
 
@@ -516,40 +536,43 @@ pub(super) fn frame_response(
 /// Three fixed generic polynomials under a Gaussian envelope: linear functionals of an orbital
 /// function whose sign is the orbital's own (unlike the sign of a coefficient in some other
 /// frame). The next takes over when the one before vanishes by symmetry.
-fn functionals(u: [f64; 3]) -> [f64; 3] {
+fn functionals<R: MolecularReal>(u: [R; 3]) -> [R; 3] {
     let [x, y, z] = u;
-    let envelope = (-(x * x + y * y + z * z) / 18.).exp();
+    let k = R::constant;
+    let envelope = ComplexField::exp(-(x * x + y * y + z * z) / k(18.));
     [
-        (1. + 0.9 * x
-            + 1.3 * y
-            + 1.7 * z
-            + 0.31 * x * y
-            + 0.47 * y * z
-            + 0.59 * z * x
-            + 0.23 * x * x
-            + 0.37 * y * y
-            + 0.53 * z * z)
+        (k(1.)
+            + k(0.9) * x
+            + k(1.3) * y
+            + k(1.7) * z
+            + k(0.31) * x * y
+            + k(0.47) * y * z
+            + k(0.59) * z * x
+            + k(0.23) * x * x
+            + k(0.37) * y * y
+            + k(0.53) * z * z)
             * envelope,
-        (0.7 - 1.1 * x + 0.6 * y - 0.8 * z + 0.43 * x * y - 0.29 * y * z
-            + 0.17 * z * x
-            + 0.13 * x * x * x
-            + 0.19 * y * y * y
-            + 0.11 * z * z * z)
+        (k(0.7) - k(1.1) * x + k(0.6) * y - k(0.8) * z + k(0.43) * x * y - k(0.29) * y * z
+            + k(0.17) * z * x
+            + k(0.13) * x * x * x
+            + k(0.19) * y * y * y
+            + k(0.11) * z * z * z)
             * envelope,
-        (-0.4 + 0.5 * x + 1.2 * y - 1.5 * z - 0.61 * x * y + 0.37 * y * z - 0.23 * z * x
-            + 0.29 * x * x
-            - 0.41 * y * y
-            + 0.17 * z * z
-            + 0.07 * x * y * z)
+        (-k(0.4) + k(0.5) * x + k(1.2) * y - k(1.5) * z - k(0.61) * x * y + k(0.37) * y * z
+            - k(0.23) * z * x
+            + k(0.29) * x * x
+            - k(0.41) * y * y
+            + k(0.17) * z * z
+            + k(0.07) * x * y * z)
             * envelope,
     ]
 }
 
 /// The moment provider of a molecule in the lab frame: [`frame_moments`] with the identity axes,
 /// the provider of [`MeanField::fix_frame`] and of the analytic frame response.
-pub fn lab_moments(
-    integrals: &MolecularIntegrals,
-) -> impl FnMut(&DMatrix<f64>, bool) -> Result<Moments> + '_ {
+pub fn lab_moments<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> impl FnMut(&DMatrix<R>, bool) -> Result<Moments<R>> + '_ {
     frame_moments(integrals, &Matrix3::identity())
 }
 
@@ -561,12 +584,12 @@ pub fn lab_moments(
 /// them), so this is bit for bit the lab-frame provider; the axes of a point-group subgroup
 /// ([`super::point_group::AbelianSubgroup::axes`]) make every operator invariant under the
 /// subgroup, so that its eigenvectors inside a degenerate cluster can be signature eigenvectors.
-pub fn frame_moments<'a>(
-    integrals: &'a MolecularIntegrals,
+pub fn frame_moments<'a, R: MolecularReal>(
+    integrals: &'a MolecularIntegrals<R>,
     axes: &Matrix3<f64>,
-) -> impl FnMut(&DMatrix<f64>, bool) -> Result<Moments> + 'a {
-    let axes = *axes;
-    let rotated = axes != Matrix3::identity();
+) -> impl FnMut(&DMatrix<R>, bool) -> Result<Moments<R>> + 'a {
+    let rotated = *axes != Matrix3::identity();
+    let axes: Matrix3<R> = axes.map(R::narrow);
     let charge: f64 = integrals
         .geometry
         .numbers()
@@ -584,6 +607,7 @@ pub fn frame_moments<'a>(
             center[axis] += f64::from(z) * r[axis] / charge;
         }
     }
+    let center = center.map(R::narrow);
     move |orbitals, with_operators| {
         let ctx = &integrals.context;
         let m = integrals.m();
@@ -594,33 +618,43 @@ pub fn frame_moments<'a>(
             ));
         }
         let points = integrals.grid.index.points();
-        let dv = integrals.grid.index.dv();
-        let mut blocks = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, points)?;
-        let stride = blocks.stride();
-        let _work = ctx.reserve(product(&[stride, k + 16, 8])?)?;
-        let mut operator_sums = vec![DMatrix::<f64>::zeros(k, k); 4 * usize::from(with_operators)];
-        let mut functional_sums = vec![DVector::<f64>::zeros(k); 3];
-        let mut functional_norms = [0f64; 3];
+        let dv = R::constant(integrals.grid.index.dv());
+        let stack = R::view(&integrals.orthonormal_samples).ok_or_else(|| {
+            invalid("the orthonormal samples are not stored in the calculation's scalar")
+        })?;
+        let stride = points.min(SampleBlocks::BLOCK);
+        let _work = ctx.reserve(product(&[stride, k + 16, std::mem::size_of::<R>()])?)?;
+        let mut operator_sums = vec![DMatrix::<R>::zeros(k, k); 4 * usize::from(with_operators)];
+        let mut functional_sums = vec![DVector::<R>::zeros(k); 3];
+        let mut functional_norms: [RunningSum<R>; 3] = Default::default();
         let mut weights = [
-            vec![0f64; stride],
-            vec![0f64; stride],
-            vec![0f64; stride],
-            vec![0f64; stride],
+            vec![R::ZERO; stride],
+            vec![R::ZERO; stride],
+            vec![R::ZERO; stride],
+            vec![R::ZERO; stride],
         ];
-        let mut linear = [vec![0f64; stride], vec![0f64; stride], vec![0f64; stride]];
+        let mut linear = [
+            vec![R::ZERO; stride],
+            vec![R::ZERO; stride],
+            vec![R::ZERO; stride],
+        ];
         for start in (0..points).step_by(stride) {
-            let count = blocks.load(start)?;
+            let count = stride.min(points - start);
             let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
-                blocks.values(),
+                &stack[start..],
                 nalgebra::Dyn(count),
                 nalgebra::Dyn(m),
                 nalgebra::Const::<1>,
-                nalgebra::Dyn(stride),
+                nalgebra::Dyn(points),
             );
-            let psi: DMatrix<f64> = samples * orbitals;
+            let psi: DMatrix<R> = samples * orbitals;
             for i in 0..count {
                 let p = integrals.grid.point(start + i);
-                let mut u = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                let mut u = [
+                    R::narrow(p[0]) - center[0],
+                    R::narrow(p[1]) - center[1],
+                    R::narrow(p[2]) - center[2],
+                ];
                 if rotated {
                     let v = axes.transpose() * nalgebra::Vector3::from(u);
                     u = [v[0], v[1], v[2]];
@@ -629,7 +663,7 @@ pub fn frame_moments<'a>(
                     if with_operators {
                         operators(u)
                     } else {
-                        [0.; 4]
+                        [R::ZERO; 4]
                     },
                     functionals(u),
                 );
@@ -638,7 +672,7 @@ pub fn frame_moments<'a>(
                 }
                 for a in 0..3 {
                     linear[a][i] = f[a];
-                    functional_norms[a] += f[a] * f[a];
+                    functional_norms[a].add(f[a] * f[a]);
                 }
             }
             for (sum, w) in operator_sums.iter_mut().zip(&weights) {
@@ -647,42 +681,45 @@ pub fn frame_moments<'a>(
             }
             for (sum, f) in functional_sums.iter_mut().zip(&linear) {
                 for c in 0..k {
-                    sum[c] += (0..count).map(|i| psi[(i, c)] * f[i]).sum::<f64>();
+                    sum[c] += chunked_sum((0..count).map(|i| psi[(i, c)] * f[i]));
                 }
             }
         }
         Ok(Moments {
             operators: operator_sums
                 .into_iter()
-                .map(|q| (&q + q.transpose()) * (0.5 * dv))
+                .map(|q| (&q + q.transpose()) * (R::constant(0.5) * dv))
                 .collect(),
             functionals: functional_sums
                 .into_iter()
                 .zip(functional_norms)
-                .map(|(f, n)| (f * dv, (n * dv).sqrt()))
+                .map(|(f, n)| (f * dv, (n.value() * dv).root()))
                 .collect(),
-            resolution: match integrals.samples.precision() {
-                Precision::Float64 => 1e-6,
-                Precision::Float32 => 1e-3,
+            resolution: match R::precision() {
+                Precision::Float64 => R::constant(1e-6),
+                Precision::Float32 => R::constant(1e-3),
             },
         })
     }
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// Whether the frame of this reference can be put into the deterministic frame of
     /// [`fix_cluster_gauge`]: a collinear determinant of real orbitals on an isolated grid.
     /// Spinors (every Kramers pair is a cluster, which needs a spin-aware operator), a periodic
     /// grid (a position operator is undefined on it) and a state that is not a determinant
     /// (fractional or non-aufbau occupations) are not covered: their clusters stay as the SCF
     /// returned them.
-    pub(super) fn frame_covered(&self, integrals: &MolecularIntegrals) -> bool {
+    pub(super) fn frame_covered(&self, integrals: &MolecularIntegrals<R>) -> bool {
         self.method != SpinRep::Spinor
             && !integrals.grid.periodic
             && integrals.supercell.is_none()
             && !self.is_ensemble()
             && self.aufbau_inversion.is_none()
-            && self.model_orbitals.iter().all(|v| v.im.abs() <= 1e-10)
+            && self
+                .model_orbitals
+                .iter()
+                .all(|v| v.im.mag() <= R::constant(1e-10).larger(R::FRAME_NOISE))
     }
     /// Put the canonical orbitals' exactly degenerate clusters into the deterministic frame of
     /// [`fix_cluster_gauge`]. The labels are the orbital energies of a restricted frame, with
@@ -699,7 +736,7 @@ impl MeanField {
     /// rotate with the geometry (they follow the lab-frame operators); the analytic force carries
     /// that rotation ([`frame_response`]), gated on linear H3 UHF against the production finite
     /// difference (`tests/frame_force_gap.rs`, under 0.1 meV/A; 20.1 meV/A without it).
-    pub(super) fn fix_frame(&mut self, integrals: &MolecularIntegrals) -> Result<()> {
+    pub(super) fn fix_frame(&mut self, integrals: &MolecularIntegrals<R>) -> Result<()> {
         if self.method == SpinRep::Spinor {
             return self.fix_kramers_frame();
         }
@@ -722,6 +759,47 @@ impl MeanField {
         }
         Ok(())
     }
+    /// The labels of the model orbitals and their occupation domains, as [`Self::fix_frame`]
+    /// clusters them: the orbital energies of a restricted frame (doubly occupied, empty), the
+    /// natural occupations of an unrestricted one (doubly occupied, singly occupied, empty).
+    pub(super) fn frame_labels(&self) -> Result<(Vec<R>, Vec<Vec<usize>>)> {
+        let m = self.model_orbitals.ncols();
+        let (labels, domains): (Vec<R>, Vec<Vec<usize>>) = if self.method == SpinRep::Restricted {
+            let n = self.particles[0].min(m);
+            (
+                self.energies[0].clone(),
+                vec![(0..n).collect(), (n..m).collect()],
+            )
+        } else {
+            let low = self.particles[0].min(self.particles[1]).min(m);
+            let high = self.particles[0].max(self.particles[1]).min(m);
+            (
+                self.natural_occupations.clone(),
+                vec![
+                    (0..low).collect(),
+                    (low..high).collect(),
+                    (high..m).collect(),
+                ],
+            )
+        };
+        if labels.len() != m {
+            return Err(invalid("the model orbitals and their labels disagree"));
+        }
+        Ok((labels, domains))
+    }
+    /// An error when the degenerate clusters of the model orbitals have no deterministic frame
+    /// (a truncated ansatz built on them would depend on the eigensolver's roundoff).
+    pub fn require_frame(&self) -> Result<()> {
+        match &self.frame_error {
+            Some(reason) => Err(invalid(format!(
+                "the model orbitals have a degenerate cluster without a deterministic frame, so a \
+                 truncated ansatz on them would depend on the eigensolver's roundoff: {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+impl MeanField {
     /// The model orbitals in the frame adapted to the point group of `irreps`, returned and
     /// never stored: no model, selection or force reads it yet (`fix_frame` is untouched).
     ///
@@ -822,34 +900,6 @@ impl MeanField {
             )));
         }
         Ok(())
-    }
-    /// The labels of the model orbitals and their occupation domains, as [`Self::fix_frame`]
-    /// clusters them: the orbital energies of a restricted frame (doubly occupied, empty), the
-    /// natural occupations of an unrestricted one (doubly occupied, singly occupied, empty).
-    pub(super) fn frame_labels(&self) -> Result<(Vec<f64>, Vec<Vec<usize>>)> {
-        let m = self.model_orbitals.ncols();
-        let (labels, domains): (Vec<f64>, Vec<Vec<usize>>) = if self.method == SpinRep::Restricted {
-            let n = self.particles[0].min(m);
-            (
-                self.energies[0].clone(),
-                vec![(0..n).collect(), (n..m).collect()],
-            )
-        } else {
-            let low = self.particles[0].min(self.particles[1]).min(m);
-            let high = self.particles[0].max(self.particles[1]).min(m);
-            (
-                self.natural_occupations.clone(),
-                vec![
-                    (0..low).collect(),
-                    (low..high).collect(),
-                    (high..m).collect(),
-                ],
-            )
-        };
-        if labels.len() != m {
-            return Err(invalid("the model orbitals and their labels disagree"));
-        }
-        Ok((labels, domains))
     }
     /// The exactly degenerate orbital groups that `model`'s partition of the selection frame
     /// into frozen, active and deleted orbitals splits, where no deterministic frame fixes the
@@ -966,17 +1016,6 @@ impl MeanField {
                 groups.len(),
                 if groups.len() == 1 { "" } else { "s" },
             ))),
-        }
-    }
-    /// An error when the degenerate clusters of the model orbitals have no deterministic frame
-    /// (a truncated ansatz built on them would depend on the eigensolver's roundoff).
-    pub fn require_frame(&self) -> Result<()> {
-        match &self.frame_error {
-            Some(reason) => Err(invalid(format!(
-                "the model orbitals have a degenerate cluster without a deterministic frame, so a \
-                 truncated ansatz on them would depend on the eigensolver's roundoff: {reason}"
-            ))),
-            None => Ok(()),
         }
     }
 }

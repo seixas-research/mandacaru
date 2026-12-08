@@ -9,6 +9,7 @@ description = "Quantum problems, pools, VQE, ADAPT-VQE and measurement"
 
 [dependencies]
 mandacaru-math.workspace = true
+mandacaru-transport.workspace = true
 mandacaru-algebra.workspace = true
 mandacaru-models.workspace = true
 mandacaru-basis.workspace = true

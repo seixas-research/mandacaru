@@ -1,33 +1,44 @@
 use super::{invalid, State};
 use crate::optimizer;
-use mandacaru_algebra::amplitude;
-use mandacaru_math::{storage::Precision, Reservation, Result};
+use mandacaru_algebra::Scalar;
+use mandacaru_math::{Reservation, Result};
 
 /// The state a mid-run checkpoint records, handed to [`Checkpointing::write`].
-pub struct CheckpointState<'a> {
-    pub problem: &'a super::QuantumProblem,
+pub struct CheckpointState<'a, T: Scalar = f64> {
+    pub problem: &'a super::QuantumProblem<T>,
     pub indices: &'a [usize],
-    pub parameters: &'a [f64],
+    pub parameters: &'a [T],
     pub product_form: bool,
-    pub energy: f64,
+    pub energy: T,
     /// Whether `count` counts growth steps (ADAPT) or cost evaluations (a fixed ansatz).
     pub growth: bool,
     pub count: usize,
     pub optimizer: &'a str,
-    pub hessian: Option<&'a [f64]>,
+    pub hessian: Option<&'a [T]>,
 }
+
+/// The writer of a mid-run checkpoint.
+pub type CheckpointWriter<T> =
+    std::sync::Arc<dyn Fn(&CheckpointState<T>) -> Result<()> + Send + Sync>;
 
 /// How often a solve writes its mid-run checkpoint (`SolveOptions::checkpoint`), and the writer
 /// that records it. The solver decides when; the writer owns the file format
 /// (`persistence::checkpointing` builds one), so the solver never depends on persistence.
-#[derive(Clone)]
-pub struct Checkpointing {
+pub struct Checkpointing<T: Scalar = f64> {
     /// Accepted growth steps (ADAPT) or cost evaluations (fixed ansatz) between two writes.
     pub every: usize,
-    pub write: std::sync::Arc<dyn Fn(&CheckpointState) -> Result<()> + Send + Sync>,
+    pub write: CheckpointWriter<T>,
+}
+impl<T: Scalar> Clone for Checkpointing<T> {
+    fn clone(&self) -> Self {
+        Self {
+            every: self.every,
+            write: self.write.clone(),
+        }
+    }
 }
 
-impl std::fmt::Debug for Checkpointing {
+impl<T: Scalar> std::fmt::Debug for Checkpointing<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Checkpointing")
             .field("every", &self.every)
@@ -35,8 +46,10 @@ impl std::fmt::Debug for Checkpointing {
     }
 }
 
+/// What a solve is asked for. Every number here is one the caller wrote (a Python float): it
+/// enters a run of the real type `T` once, through `Real::constant`.
 #[derive(Clone, Debug)]
-pub struct SolveOptions {
+pub struct SolveOptions<T: Scalar = f64> {
     pub adapt: bool,
     pub trotter: bool,
     /// Re-optimize every parameter after each change (`true`, standard ADAPT-VQE and VQE).
@@ -59,7 +72,7 @@ pub struct SolveOptions {
     /// Mid-run checkpoints: ADAPT writes one after every `every` accepted growth steps, a fixed
     /// ansatz the best point so far after every `every` cost evaluations. The caller writes the
     /// final, complete checkpoint.
-    pub checkpoint: Option<Checkpointing>,
+    pub checkpoint: Option<Checkpointing<T>>,
     pub max_growth: usize,
     pub gradient_tolerance: Option<f64>,
     pub energy_tolerance: Option<f64>,
@@ -111,11 +124,11 @@ pub struct GroundSolve {
 impl GroundSolve {
     /// The solve options, with the curvature of a carried sequence (`hessian`) and the mid-run
     /// checkpoint writer, when there are any.
-    pub fn options(
+    pub fn options<T: Scalar>(
         &self,
         hessian: Option<Vec<f64>>,
-        checkpoint: Option<Checkpointing>,
-    ) -> SolveOptions {
+        checkpoint: Option<Checkpointing<T>>,
+    ) -> SolveOptions<T> {
         SolveOptions {
             adapt: self.adapt,
             trotter: self.trotter,
@@ -142,7 +155,7 @@ impl GroundSolve {
     }
 }
 
-impl Default for SolveOptions {
+impl<T: Scalar> Default for SolveOptions<T> {
     fn default() -> Self {
         Self {
             adapt: false,
@@ -163,10 +176,12 @@ impl Default for SolveOptions {
         }
     }
 }
-impl SolveOptions {
-    /// Reject thresholds the state precision cannot resolve. The float32
-    /// floors are the measured values of `amplitude::FLOAT32_FLOORS`.
-    pub fn validate(&self, precision: Precision) -> Result<()> {
+impl<T: Scalar> SolveOptions<T> {
+    /// Reject thresholds that are not finite and positive. A threshold the type `T` cannot
+    /// resolve is not refused: it is raised to the floor of the type where it is used
+    /// ([`SolveOptions::energy_threshold`], [`SolveOptions::gradient_threshold`], and the
+    /// optimizer's own tolerance).
+    pub fn validate(&self) -> Result<()> {
         self.optimizer.validate()?;
         if self
             .gradient_tolerance
@@ -179,66 +194,58 @@ impl SolveOptions {
                 "ADAPT needs positive finite convergence thresholds and at least one criterion",
             ));
         }
-        if let Some(floors) = amplitude::floors(precision) {
-            let name = precision.name();
-            // `None` is the optimizer default (1e-9), below the floor; SPSA
-            // without a tolerance runs its whole budget and tests nothing.
-            let tolerance = self
-                .optimizer
-                .tolerance
-                .or((self.optimizer.method != optimizer::Method::Spsa)
-                    .then_some(optimizer::DEFAULT_TOLERANCE));
-            if let Some(tolerance) = tolerance.filter(|&t| t < floors.energy) {
-                return Err(invalid(&format!(
-                    "optimizer tolerance {:e} Ha is below the {name} state floor {:e} Ha; \
-                     raise it or use precision='float64'",
-                    tolerance, floors.energy
-                )));
-            }
-            if self.adapt {
-                if let Some(t) = self.energy_tolerance.filter(|&t| t < floors.energy) {
-                    return Err(invalid(&format!(
-                        "ADAPT energy threshold {t:e} Ha is below the {name} state floor {:e} Ha; \
-                         raise it or use precision='float64'",
-                        floors.energy
-                    )));
-                }
-                if let Some(t) = self.gradient_tolerance.filter(|&t| t < floors.gradient) {
-                    return Err(invalid(&format!(
-                        "ADAPT gradient threshold {t:e} Ha/rad is below the {name} state floor {:e} Ha/rad; \
-                         raise it or use precision='float64'",
-                        floors.gradient
-                    )));
-                }
-            }
-        }
         Ok(())
     }
+    /// The ADAPT energy threshold in the type of the run, raised to the floor the type resolves.
+    pub fn energy_threshold(&self) -> Option<T> {
+        self.energy_tolerance.map(|t| {
+            let floor = mandacaru_algebra::amplitude::floors::<T>().energy;
+            let t = T::constant(t);
+            if t > floor {
+                t
+            } else {
+                floor
+            }
+        })
+    }
+    /// The ADAPT pool-gradient threshold in the type of the run, raised to the floor the type
+    /// resolves.
+    pub fn gradient_threshold(&self) -> Option<T> {
+        self.gradient_tolerance.map(|t| {
+            let floor = mandacaru_algebra::amplitude::floors::<T>().gradient;
+            let t = T::constant(t);
+            if t > floor {
+                t
+            } else {
+                floor
+            }
+        })
+    }
 }
-pub struct Iteration {
+pub struct Iteration<T: Scalar = f64> {
     pub pool_index: usize,
-    pub energy: f64,
-    pub max_gradient: f64,
+    pub energy: T,
+    pub max_gradient: T,
     pub optimizer_steps: usize,
     pub num_evaluations: usize,
     pub success: bool,
     pub message: String,
     pub num_parameters: usize,
 }
-pub struct SolveResult {
-    pub seed: Option<SeedRelaxation>,
-    pub energy: f64,
-    pub reference: f64,
-    pub parameters: Vec<f64>,
-    pub state: State,
+pub struct SolveResult<T: Scalar = f64> {
+    pub seed: Option<SeedRelaxation<T>>,
+    pub energy: T,
+    pub reference: T,
+    pub parameters: Vec<T>,
+    pub state: State<T>,
     pub indices: Vec<usize>,
     pub labels: Vec<String>,
-    pub iterations: Vec<Iteration>,
-    pub history: Vec<f64>,
+    pub iterations: Vec<Iteration<T>>,
+    pub history: Vec<T>,
     pub optimizer_steps: usize,
     pub success: bool,
     pub message: String,
-    pub final_gradient: f64,
+    pub final_gradient: T,
     /// The executor refused further circuits (its run budget is exhausted)
     /// and the result is the best point reached, `success == false`.
     pub budget_stopped: bool,
@@ -250,15 +257,15 @@ pub struct SolveResult {
     /// after each growth step (`quenching`): the next growth step, a resume or a handover to
     /// another geometry starts from it. `None` otherwise (the optimizer that produced it is
     /// `SolveOptions::optimizer.method`).
-    pub hessian: Option<Vec<f64>>,
+    pub hessian: Option<Vec<T>>,
     /// What the caller should know about how the run started (a checkpoint that recorded no
     /// Hessian resumes from the identity).
     pub notes: Vec<String>,
     pub(crate) _memory: Reservation,
 }
-pub struct SeedRelaxation {
+pub struct SeedRelaxation<T: Scalar = f64> {
     pub kept: bool,
-    pub energy: f64,
+    pub energy: T,
     pub success: bool,
     pub message: String,
     pub evaluations: usize,

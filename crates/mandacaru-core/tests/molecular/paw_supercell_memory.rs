@@ -1,13 +1,13 @@
-//! Gate S4-8 of the Bloch methods (`BLOCH_VQE_PLAN.md` 4.7, 4.5): the memory of the PAW-LCAO
+//! The memory gate of the Bloch methods: the memory of the PAW-LCAO
 //! supercell's two-body source. The pair densities are streamed per Cholesky column: the
 //! Hamiltonian of a mesh holds the `m` functions on the supercell grid (`P` points), the pair
 //! charges, the grid's tables and the Cholesky factors, and no `m^2` transforms of the grid. The
 //! reserved peak of building the Hamiltonian and factoring its integrals stays under the estimate
-//! of 4.5, piece by piece, above the peak of the crystal setup alone: the two sample stacks
+//! below, piece by piece, above the peak of the crystal setup alone: the two sample stacks
 //! `2 m P 8`, the held functions `m P 16`, the charges and their lattice sums `channels x cells x
 //! m^2 x 32`, the factors, one column's work `4 P 16` and the grid's tables. The factors are stored
 //! once per translation orbit of pivots (`stored m (m + 1) / 2 8`, `stored` about the rank over the
-//! cells), so it also stays under the budget of 2 GB (the plan's ceiling through `m` about 200)
+//! cells), so it also stays under the budget of 2 GB (through `m` about 200)
 //! at the production size.
 //! The factorization itself adds the factors once to what the Hamiltonian holds (the growing
 //! factors are rows in lazily mapped storage, dense, grown by an eighth and slid to the pair-major

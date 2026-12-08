@@ -4,8 +4,8 @@
 use crate::periodic_ranks_support::{group, options, setup, setup_with};
 use mandacaru_math::Error;
 use mandacaru_models::hubbard_request::Request;
-use mandacaru_periodic::{setup::parse::SetupInput, Ranks};
-use mandacaru_transport::Transport;
+use mandacaru_periodic::setup::parse::SetupInput;
+use mandacaru_transport::{Ranks, Transport};
 
 #[test]
 fn a_rank_that_fails_in_the_self_consistent_loop_releases_the_others_with_its_error() {

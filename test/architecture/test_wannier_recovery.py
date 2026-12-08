@@ -11,7 +11,7 @@ def test_wannier_full_space_recovers_ase_bands_and_releases_owned_frames():
     atoms = bulk("Si", "diamond", a=5.43)
     calc = Mandacaru(method="dft", xc="lda",
                      basis={"name": "PAW-LCAO", "size": "SZ"},
-                     grid_spacing=0.8, kpts={"size": (2, 2, 2), "gamma": True},
+                     grid_spacing=0.8, kpts={"size": (2, 1, 1), "gamma": True},
                      parallelization={"threads": 1})
     atoms.calc = calc
     atoms.get_potential_energy()

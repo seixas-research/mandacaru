@@ -1,16 +1,18 @@
 //! Native weighted-k SCF, generalized Hermitian solves and density/moment DIIS.
 use super::{
     invalid,
-    ranks::{refuse_on_group, Features, Ranks},
+    ranks::{refuse_on_group, Features},
     spectrum::{self, Smearing},
     Crystal, KPoint,
 };
+use mandacaru_math::checkpoint::Schedule;
 use mandacaru_math::{
     fft::Fft3, linalg::davidson, linalg::eigen, linalg::rmm_diis, product, storage::MatrixSource,
     storage::StoredMatrix, Buffer, Error, Level, Reservation, Result, C64,
 };
 use mandacaru_models::grid_xc::GradientOperator;
 use mandacaru_models::term::{Energies, EnergySlot};
+use mandacaru_transport::Ranks;
 use nalgebra::{DMatrix, DVector};
 type Matrix = DMatrix<C64>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -157,6 +159,9 @@ pub struct PeriodicResult {
     /// the last iteration: by irrep blocks, or whole with the reason (`irreps::irrep_blocking`
     /// holds the reasons of the setup; a Hamiltonian that coupled the blocks adds its own).
     pub irrep_blocking: Vec<super::irreps::PointBlocking>,
+    /// The bands this result has solved at lists of k-points off its mesh
+    /// ([`super::analysis::bands_at`]), for the next call that asks for the same list.
+    pub(crate) kept_bands: super::kept_bands::KeptBands,
     _memory: Reservation,
 }
 
@@ -183,13 +188,14 @@ impl PeriodicResult {
         })
     }
 }
+mod checkpoint;
 mod fields;
 mod mixer;
 use fields::electrostatic;
 pub(super) use fields::{
     electrostatic_energy, exchange_correlation, local_potential, local_potential_with,
     magnetic_axial_rotations, reciprocal, spin_flips, star_average, sym_field, sym_pauli_fields,
-    sym_spin_fields, sym_vector, GridFft, GridFftRef, LocalPotential, Spectral,
+    sym_spin_fields, sym_vector, GridFft, GridFftRef, LocalPotential, Spectral, SpectralIn,
 };
 use mixer::{pack, unpack, Mixer, MIXER_RESTART};
 
@@ -581,7 +587,7 @@ pub(super) fn density_over_on(
     visits: &[(usize, f64)],
     pairs: Option<&super::pairing::Conjugation>,
 ) -> Result<(Buffer<f64>, Buffer<C64>)> {
-    ranks.agree(&c.share)?;
+    c.agree(ranks)?;
     if c.spinor {
         return Err(invalid(
             "a density over chosen points is formed for a scalar crystal only",
@@ -687,7 +693,7 @@ pub(super) fn density_over_on(
     Ok((rho, q))
 }
 /// The energy terms of the density matrices `matrices` (with their density `rho`, moments `q`
-/// and a meta-GGA's `tau`), by slot (`models::term`, REFACTOR P4): the band energy of the fixed
+/// and a meta-GGA's `tau`), by slot (`models::term`): the band energy of the fixed
 /// one-body part, the electrostatics, the exchange-correlation and the constant. The caller adds
 /// a hybrid's exact exchange to the exchange-correlation slot and the `+U` energy to its own.
 pub(super) fn energy(
@@ -712,7 +718,7 @@ pub(super) fn energy_on(
     q: &[C64],
     tau: Option<&[f64]>,
 ) -> Result<Energies> {
-    ranks.agree(&c.share)?;
+    c.agree(ranks)?;
     let n = c.grid.index.points();
     let mut total = c.context.allocate::<f64>(n)?;
     for k in 0..n {
@@ -744,7 +750,7 @@ pub(super) fn energy_on(
         own.iter().sum::<f64>()
     } else {
         ranks
-            .gather_tasks(&c.share, c.spins, 1, &own)?
+            .gather_sets(c.share.total, c.spins, 1, &own)?
             .iter()
             .sum::<f64>()
     };
@@ -795,14 +801,33 @@ fn entry_figures(
     Ok((retained, reserved))
 }
 
-/// Compute Fermi level, per-point band occupations (`0..degeneracy`), and electronic entropy
-/// (`-T S` in Hartree) for either smearing or Bloechl-corrected tetrahedron integration.
+/// Compute Fermi level, per-point band occupations (each about `0..degeneracy`: the corrected
+/// tetrahedron weights stray slightly outside), and electronic entropy (`-T S` in Hartree) for
+/// either smearing or Bloechl-corrected tetrahedron integration. Every row holds the crystal's
+/// `bands()` levels: levels of another count (the scalar orbitals of a spinor crystal's guess)
+/// go through [`occupations_of_levels`] with their own degeneracy.
 pub(crate) fn compute_occupations(
     c: &Crystal,
     eigenvalues: &[Vec<f64>],
     options: &Options,
 ) -> Result<(f64, Vec<Vec<f64>>, f64)> {
-    let degeneracy = c.degeneracy();
+    if eigenvalues.iter().any(|row| row.len() != c.bands()) {
+        return Err(invalid(
+            "every k-point must hold the crystal's bands to be occupied at its degeneracy",
+        ));
+    }
+    occupations_of_levels(c, eigenvalues, options, c.degeneracy())
+}
+
+/// [`compute_occupations`] of levels that each hold `degeneracy` electrons: the crystal's own
+/// (`Crystal::degeneracy`) for its bands, two for the scalar orbitals of a spinor crystal's
+/// starting guess (a scalar level is a spin pair even when the crystal's levels are spinors).
+pub(crate) fn occupations_of_levels(
+    c: &Crystal,
+    eigenvalues: &[Vec<f64>],
+    options: &Options,
+    degeneracy: f64,
+) -> Result<(f64, Vec<Vec<f64>>, f64)> {
     if options.smearing == Smearing::Tetrahedron {
         return tetrahedron_occupations(c, eigenvalues, degeneracy);
     }
@@ -846,8 +871,14 @@ fn tetrahedron_occupations(
     degeneracy: f64,
 ) -> Result<(f64, Vec<Vec<f64>>, f64)> {
     let nk = c.points.len();
-    let bands = c.bands();
-    if nk == 0 || bands == 0 || eigenvalues.len() != c.spins * nk {
+    // The levels the caller holds per point: the crystal's bands, or the scalar orbitals of a
+    // spinor crystal's starting guess (half as many).
+    let bands = eigenvalues.first().map_or(0, Vec::len);
+    if nk == 0
+        || bands == 0
+        || eigenvalues.len() != c.spins * nk
+        || eigenvalues.iter().any(|e| e.len() != bands)
+    {
         return Err(invalid("eigenvalues must match crystal spins and k-points"));
     }
     let desc = c
@@ -989,7 +1020,25 @@ impl Crystal {
         shifts: Option<&[Matrix]>,
         hubbard_override: Option<&super::hubbard::Spec>,
     ) -> Result<PeriodicResult> {
-        self.solve_ranked(Ranks::whole(), options, initial, shifts, hubbard_override)
+        self.solve_ranked(
+            Ranks::whole(),
+            options,
+            initial,
+            shifts,
+            hubbard_override,
+            None,
+        )
+    }
+
+    /// [`Crystal::solve`] that writes a checkpoint every few iterations and, when the schedule
+    /// names one, continues from a checkpoint ([`checkpoint`]): the continued run ends with the
+    /// bits of the run that was never stopped.
+    pub fn solve_checkpointed(
+        &self,
+        options: &Options,
+        schedule: &Schedule,
+    ) -> Result<PeriodicResult> {
+        self.solve_ranked(Ranks::whole(), options, None, None, None, Some(schedule))
     }
 
     /// [`Crystal::solve`] of the crystal this rank of `ranks` built (`Distributed::solve_on`):
@@ -1009,7 +1058,18 @@ impl Crystal {
     /// Several ranks run scalar, semilocal crystals with no DFT+U, shifts or exchange; any other
     /// raises.
     pub(crate) fn solve_on(&self, ranks: Ranks<'_>, options: &Options) -> Result<PeriodicResult> {
-        self.solve_ranked(ranks, options, None, None, None)
+        self.solve_ranked(ranks, options, None, None, None, None)
+    }
+
+    /// [`Crystal::solve_on`] with a checkpoint schedule ([`Crystal::solve_checkpointed`]): rank 0
+    /// writes the file, every rank reads the one it resumes from.
+    pub(crate) fn solve_checkpointed_on(
+        &self,
+        ranks: Ranks<'_>,
+        options: &Options,
+        schedule: &Schedule,
+    ) -> Result<PeriodicResult> {
+        self.solve_ranked(ranks, options, None, None, None, Some(schedule))
     }
 
     /// Whether this rank has room to start another SCF beside the result it holds: what the
@@ -1050,13 +1110,14 @@ impl Crystal {
         initial: Option<&PeriodicResult>,
         shifts: Option<&[Matrix]>,
         hubbard_override: Option<&super::hubbard::Spec>,
+        checkpoint: Option<&Schedule>,
     ) -> Result<PeriodicResult> {
         let first = self.solve_from_hubbard(
             options,
             initial,
             shifts,
             None,
-            (None, true, ranks),
+            (None, true, ranks, checkpoint),
             hubbard_override,
         )?;
         if ranks.same(first.converged, "whether the SCF converged")? {
@@ -1080,7 +1141,7 @@ impl Crystal {
                     None,
                     shifts,
                     Some(&start),
-                    (None, true, ranks),
+                    (None, true, ranks, None),
                     hubbard_override,
                 ) {
                     Ok(run) => run,
@@ -1110,7 +1171,7 @@ impl Crystal {
                 initial,
                 shifts,
                 None,
-                (Some(MIXER_RESTART), true, ranks),
+                (Some(MIXER_RESTART), true, ranks, None),
                 hubbard_override,
             ) {
                 Ok(run) => {
@@ -1139,7 +1200,7 @@ impl Crystal {
             initial,
             shifts,
             start,
-            (restart, use_double_group_blocking, Ranks::whole()),
+            (restart, use_double_group_blocking, Ranks::whole(), None),
             None,
         )
     }
@@ -1150,7 +1211,12 @@ impl Crystal {
         initial: Option<&PeriodicResult>,
         shifts: Option<&[Matrix]>,
         start: Option<&[Vec<C64>]>,
-        (restart, use_double_group_blocking, ranks): (Option<f64>, bool, Ranks<'_>),
+        (restart, use_double_group_blocking, ranks, checkpoint): (
+            Option<f64>,
+            bool,
+            Ranks<'_>,
+            Option<&Schedule>,
+        ),
         hubbard_override: Option<&super::hubbard::Spec>,
     ) -> Result<PeriodicResult> {
         let c = self;
@@ -1161,7 +1227,7 @@ impl Crystal {
         let meta = mandacaru_models::functional(&c.functional)?.requires_tau;
         let hub = hubbard_override.or(c.hubbard.as_ref());
         let active = hub.is_some_and(|h| h.is_active());
-        ranks.agree(&c.share)?;
+        c.agree(ranks)?;
         if !ranks.is_whole() {
             refuse_on_group(Features {
                 spinor: c.spinor,
@@ -1184,8 +1250,7 @@ impl Crystal {
         // The spinor XC evaluates the collinear functional in the local spin frame
         // (`spinor::exchange_correlation`). rVV10 depends on the charge alone, n_up + n_dn, and
         // on its gradient, sigma_uu + 2 sigma_ud + sigma_dd = |grad n|^2, both exact in that
-        // frame, so PBE+rVV10 is supported. A meta-GGA needs a spinor kinetic density, which the
-        // spinor path does not build (F5c).
+        // frame, so PBE+rVV10 is supported.
         // A meta-GGA (r2SCAN, r2SCAN+rVV10) uses the spinor kinetic density in the same frame
         // (`fields::kinetic_density`, `spinor::exchange_correlation`).
         let definition = mandacaru_models::functional(&c.functional)?;
@@ -1358,7 +1423,41 @@ impl Crystal {
             let mut exchange_energy = 0.0;
             let mut coupled: Vec<Option<f64>> = vec![None; nk];
             let mut previous_y: Vec<Option<Matrix>> = vec![None; c.spins * nk];
-            for iteration in 1..=options.max_iterations {
+            // The checkpoint of this run, and the iteration it continues from.
+            let plan = match checkpoint {
+                Some(schedule) => Some(checkpoint::Plan::new(
+                    c,
+                    options,
+                    schedule,
+                    Features {
+                        spinor: c.spinor,
+                        hubbard: active,
+                        hybrid: hybrid.is_some(),
+                        meta_gga: meta,
+                        shifts: shifts.is_some(),
+                    },
+                    initial.is_some() || start.is_some(),
+                )?),
+                None => None,
+            };
+            let mut first_iteration = 1;
+            if let Some(resumed) = match &plan {
+                Some(plan) => plan.resume(c, ranks, options, &owned_tasks)?,
+                None => None,
+            } {
+                let (done, saved) = resumed.apply(
+                    c,
+                    options,
+                    rho.as_mut_slice(),
+                    q.as_mut_slice(),
+                    &mut mixer,
+                    &mut previous_y,
+                )?;
+                first_iteration = done + 1;
+                previous = saved.last().map(|it| it.free_energy);
+                history = saved;
+            }
+            for iteration in first_iteration..=options.max_iterations {
                 let potential_stage = ctx.stage("SCF potential");
                 let LocalPotential {
                     local: v,
@@ -1483,7 +1582,7 @@ impl Crystal {
                         }
                         own.extend_from_slice(&eigenvalues[idx]);
                     }
-                    let all = ranks.gather_tasks(&c.share, c.spins, m, &own)?;
+                    let all = ranks.gather_sets(c.share.total, c.spins, m, &own)?;
                     for (idx, eps) in eigenvalues.iter_mut().enumerate() {
                         if !c.share.owns(idx % nk) {
                             *eps = all[idx * m..(idx + 1) * m].to_vec();
@@ -1761,6 +1860,7 @@ impl Crystal {
                             .zip(&coupled)
                             .map(|(how, coupling)| how.outcome(*coupling))
                             .collect(),
+                        kept_bands: Default::default(),
                         _memory: memory,
                     });
                 }
@@ -1789,6 +1889,16 @@ impl Crystal {
                     super::exchange_state::restore(&mut exchange_in, &next[exchange_from..]);
                 }
                 previous = Some(free);
+                if let Some(plan) = &plan {
+                    plan.step(
+                        c,
+                        ranks,
+                        iteration,
+                        (rho.as_slice(), q.as_slice(), &history, &mixer),
+                        &owned_tasks,
+                        &previous_y,
+                    )?;
+                }
             }
             unreachable!()
         })

@@ -1,8 +1,11 @@
 //! Molecular orbital symmetry representations and whole-multiplet selection. The crystal half
 //! (the supercell's space-group representations) is `periodic::symmetry`.
+use super::real::MolecularReal;
 use super::{invalid, MeanField, MolecularIntegrals};
+use mandacaru_math::storage::Sample;
 use mandacaru_math::{product, symmetry, Reservation, Result, C64};
-use nalgebra::{DMatrix, Matrix3, Vector3};
+use nalgebra::{ComplexField, DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 pub struct OrbitalSymmetry {
     pub sets: Vec<Vec<usize>>,
     pub characters: Vec<Vec<f64>>,
@@ -17,16 +20,16 @@ fn root(parent: &[usize], mut i: usize) -> usize {
 }
 /// The multiplets of `m` orbitals: the sets the operations (their representation matrices in the
 /// orbital basis) couple by more than 0.3 in an entry, each ascending.
-fn multiplet_sets(m: usize, representations: &[DMatrix<C64>]) -> Vec<Vec<usize>> {
+fn multiplet_sets<R: MolecularReal>(
+    m: usize,
+    representations: &[DMatrix<Complex<R>>],
+) -> Vec<Vec<usize>> {
     let mut parent: Vec<_> = (0..m).collect();
     for representation in representations {
         for p in 0..m {
             for q in p + 1..m {
-                if representation[(p, q)]
-                    .norm()
-                    .max(representation[(q, p)].norm())
-                    > 0.3
-                {
+                let (above, below) = (representation[(p, q)], representation[(q, p)]);
+                if above.re.hyp(above.im).larger(below.re.hyp(below.im)) > R::constant(0.3) {
                     let a = root(&parent, p);
                     let b = root(&parent, q);
                     parent[a] = b;
@@ -49,12 +52,20 @@ fn multiplet_sets(m: usize, representations: &[DMatrix<C64>]) -> Vec<Vec<usize>>
 }
 
 /// The character of each operation on each multiplet of `sets`, one vector per multiplet.
-fn multiplet_traces(sets: &[Vec<usize>], representations: &[DMatrix<C64>]) -> Vec<Vec<f64>> {
+fn multiplet_traces<R: MolecularReal>(
+    sets: &[Vec<usize>],
+    representations: &[DMatrix<Complex<R>>],
+) -> Vec<Vec<f64>> {
     sets.iter()
         .map(|set| {
             representations
                 .iter()
-                .map(|u| set.iter().map(|&p| u[(p, p)].re).sum())
+                .map(|u| {
+                    set.iter()
+                        .map(|&p| u[(p, p)].re)
+                        .reduce(|sum, term| sum + term)
+                        .map_or(0., Sample::widen)
+                })
                 .collect()
         })
         .collect()
@@ -64,14 +75,16 @@ fn multiplet_traces(sets: &[Vec<usize>], representations: &[DMatrix<C64>]) -> Ve
 /// operation, in the orbital basis) act on: what [`finalize_orbital_symmetry`] records, without
 /// the budget claim, for a caller that only needs to compare subgroups
 /// ([`crate::point_group::best_subgroup`]).
-pub(crate) fn multiplet_characters(representations: &[DMatrix<C64>]) -> Vec<Vec<f64>> {
+pub(crate) fn multiplet_characters<R: MolecularReal>(
+    representations: &[DMatrix<Complex<R>>],
+) -> Vec<Vec<f64>> {
     let m = representations.first().map_or(0, DMatrix::nrows);
     multiplet_traces(&multiplet_sets(m, representations), representations)
 }
 
-pub(crate) fn finalize_orbital_symmetry(
+pub(crate) fn finalize_orbital_symmetry<R: MolecularReal>(
     m: usize,
-    representations: &[DMatrix<C64>],
+    representations: &[DMatrix<Complex<R>>],
     memory: Reservation,
 ) -> OrbitalSymmetry {
     let sets = multiplet_sets(m, representations);
@@ -124,12 +137,13 @@ pub fn orbitals(
 /// `lowdin * reference.model_orbitals * rotation`, by Gaussian sampling of the basis around the
 /// atoms: the one place [`orbitals`] and the point-group irreps ([`super::irreps`]) take them from.
 /// Built once per orbital basis, it serves any number of operations.
-pub(crate) struct AoRepresentations<'a> {
-    integrals: &'a MolecularIntegrals,
-    samples: Vec<Vector3<f64>>,
-    inverse: DMatrix<f64>,
-    coefficients: DMatrix<C64>,
-    overlap: DMatrix<C64>,
+pub(crate) struct AoRepresentations<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
+    /// The sample points, drawn about the atoms in the calculation's scalar.
+    samples: Vec<Vector3<R>>,
+    inverse: DMatrix<R>,
+    coefficients: DMatrix<Complex<R>>,
+    overlap: DMatrix<Complex<R>>,
     _work: Reservation,
 }
 
@@ -149,16 +163,17 @@ pub(crate) fn ao_representations<'a>(
 /// orbitals): [`ao_representations`] is this with the Loewdin frame times the reference orbitals,
 /// and the SCF's density projection ([`super::scf`]) is this with the Loewdin frame alone, the
 /// orthonormal frame the densities live in (`coefficients = lowdin`, so `U = L S A L`).
-pub(crate) fn ao_representations_of<'a>(
-    integrals: &'a MolecularIntegrals,
-    coefficients: DMatrix<C64>,
-) -> Result<AoRepresentations<'a>> {
+pub(crate) fn ao_representations_of<'a, R: MolecularReal>(
+    integrals: &'a MolecularIntegrals<R>,
+    coefficients: DMatrix<Complex<R>>,
+) -> Result<AoRepresentations<'a, R>> {
+    let width = std::mem::size_of::<R>();
     let ctx = &integrals.context;
     let m = integrals.m();
     let points = product(&[integrals.geometry.numbers().len(), 400])?;
     let work = ctx.reserve(
-        product(&[points, m, 8, 5])?
-            .checked_add(product(&[m, m, 16, 12])?)
+        product(&[points, m, width, 5])?
+            .checked_add(product(&[m, m, 2 * width, 12])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
     let mut samples = Vec::with_capacity(points);
@@ -169,27 +184,37 @@ pub(crate) fn ao_representations_of<'a>(
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        R::constant(((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64)
     };
+    let (two, full_turn, width) = (
+        R::constant(2.),
+        R::constant(2. * std::f64::consts::PI),
+        R::constant(1.5),
+    );
     for atom in integrals.geometry.positions() {
         for _ in 0..400 {
-            let p = Vector3::from(*atom)
+            let p = Vector3::from(*atom).map(R::narrow)
                 + Vector3::from_fn(|_, _| {
-                    (-2. * uniform().ln()).sqrt()
-                        * (2. * std::f64::consts::PI * uniform()).cos()
-                        * 1.5
+                    (-two * ComplexField::ln(uniform())).root()
+                        * ComplexField::cos(full_turn * uniform())
+                        * width
                 });
             samples.push(p);
         }
     }
     let phi = DMatrix::from_fn(points, m, |i, j| {
-        integrals.basis.orbitals[j].evaluate(samples[i].into())
+        R::narrow(integrals.basis.orbitals[j].evaluate(samples[i].map(Sample::widen).into()))
     });
     let svd = phi.svd(true, true);
-    let scale = svd.singular_values.amax();
-    let inverse = svd.pseudo_inverse(1e-12 * scale).map_err(invalid)?;
+    let scale = svd
+        .singular_values
+        .iter()
+        .fold(R::ZERO, |largest, &value| largest.larger(value));
+    let inverse = svd
+        .pseudo_inverse(R::SAMPLING_CUTOFF * scale)
+        .map_err(invalid)?;
     let overlap = DMatrix::from_fn(m, m, |i, j| {
-        C64::new(integrals.overlap.as_slice()[i * m + j], 0.)
+        Complex::new(integrals.overlap.as_slice()[i * m + j], R::ZERO)
     });
     Ok(AoRepresentations {
         integrals,
@@ -201,14 +226,14 @@ pub(crate) fn ao_representations_of<'a>(
     })
 }
 
-impl AoRepresentations<'_> {
+impl<R: MolecularReal> AoRepresentations<'_, R> {
     /// The matrix of `operation` (an orthogonal matrix acting on points about `center`) on the
     /// orbitals: `U = C^+ S A C`, with `A` the atomic-orbital matrix of the moved basis.
     pub(crate) fn representation(
         &self,
-        center: &Vector3<f64>,
-        operation: &Matrix3<f64>,
-    ) -> DMatrix<C64> {
+        center: &Vector3<R>,
+        operation: &Matrix3<R>,
+    ) -> DMatrix<Complex<R>> {
         let m = self.integrals.m();
         let points = self.samples.len();
         let moved: Vec<_> = self
@@ -217,12 +242,12 @@ impl AoRepresentations<'_> {
             .map(|p| center + operation.transpose() * (p - center))
             .collect();
         let transformed = DMatrix::from_fn(points, m, |i, j| {
-            self.integrals.basis.orbitals[j].evaluate(moved[i].into())
+            R::narrow(self.integrals.basis.orbitals[j].evaluate(moved[i].map(Sample::widen).into()))
         });
         let ao = &self.inverse * transformed;
         self.coefficients.adjoint()
             * &self.overlap
-            * ao.map(|v| C64::new(v, 0.))
+            * ao.map(|v| Complex::new(v, R::ZERO))
             * &self.coefficients
     }
 }

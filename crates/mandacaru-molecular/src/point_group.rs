@@ -16,6 +16,7 @@
 use super::symmetry::{
     has_inversion, image_atoms, matrix_tolerance, FoundOperations, ATOM_GROUP, ATOM_MATCH_TOLERANCE,
 };
+use crate::real::MolecularReal;
 use mandacaru_math::symmetry::product_table;
 use mandacaru_math::{Error, Result};
 use mandacaru_periodic::point_group::PointGroup as AtomGroup;
@@ -24,13 +25,18 @@ use std::collections::BTreeSet;
 
 /// The point group of a geometry, as orthogonal matrices acting on the points about
 /// [`Self::center`].
+///
+/// The group is found once, on the geometry (positions in float64, an outside interface), as a
+/// `PointGroup<f64>`; [`Self::narrowed`] gives the same group with its center, operations and
+/// margin in the scalar `R` of a calculation, so the sample points of the representations move in
+/// the arithmetic they are used in. The table, the inverses and the classes are indices.
 #[derive(Clone, Debug)]
-pub struct PointGroup {
+pub struct PointGroup<R = f64> {
     /// The center the operations act about (the charge-weighted mean of the atoms, bohr).
-    pub center: Vector3<f64>,
+    pub center: Vector3<R>,
     /// The operations, the identity first, then in canonical order: proper rotations before
     /// improper ones, the larger trace first, then the sign-fixed axis, then the angle.
-    pub operations: Vec<Matrix3<f64>>,
+    pub operations: Vec<Matrix3<R>>,
     /// `table[a][b]` is the index of `operations[a] * operations[b]`.
     pub table: Vec<Vec<usize>>,
     /// `inverse[a]` is the index of the inverse of operation `a`.
@@ -43,7 +49,29 @@ pub struct PointGroup {
     /// is the exact finite subgroup `C2v`, `D2h` with the inversion, in the frame of the axis.
     pub continuous: bool,
     /// The tolerance on the entries of an operation matrix with which products were matched.
-    pub margin: f64,
+    pub margin: R,
+}
+
+impl<R: MolecularReal> PointGroup<R> {
+    /// This group (found on the geometry in float64) with its center and operations in `R`.
+    /// The margin is the one the group was found at, raised to what `R` can resolve
+    /// ([`MolecularReal::SYMMETRY_FLOOR`], zero for float64: the group is unchanged there).
+    pub fn narrowed(group: &PointGroup<f64>) -> Self {
+        Self {
+            center: group.center.map(R::narrow),
+            operations: group
+                .operations
+                .iter()
+                .map(|operation| operation.map(R::narrow))
+                .collect(),
+            table: group.table.clone(),
+            inverse: group.inverse.clone(),
+            classes: group.classes.clone(),
+            label: group.label.clone(),
+            continuous: group.continuous,
+            margin: R::constant(group.margin).larger(R::SYMMETRY_FLOOR),
+        }
+    }
 }
 
 /// An Abelian subgroup of exponent two of a [`PointGroup`]: every element is its own inverse, so

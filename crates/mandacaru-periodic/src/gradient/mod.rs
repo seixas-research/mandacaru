@@ -1,4 +1,4 @@
-//! The plain-DFT force engine (CF-3): the contraction algebra of the crystal force, generic over
+//! The plain-DFT force engine: the contraction algebra of the crystal force, generic over
 //! [`Derivatives`], the one trait a geometry provider implements (the Rust setup, later; a toy
 //! with analytic `C(X)`, `S(X)` today).
 //!
@@ -25,7 +25,7 @@
 //! +U operator are those of the OUTPUT density, and `W` takes eigenvalues with the reference
 //! removed.
 //!
-//! # Hybrid functionals (HX-W)
+//! # Hybrid functionals
 //!
 //! The exact exchange `E_x[D; R] = -(a/2) sum_k w_k tr(D_k K_k[D])` is quadratic in the density
 //! matrix, so at fixed `D` its derivative is the explicit terms of [`super::hybrid_gradient`]
@@ -38,7 +38,7 @@
 //! Hamiltonian-like, so `W` takes the eigenvalues of THAT `H` and the matrix terms above are the
 //! semilocal ones. A provider that does not implement the hook raises; it never returns a zero.
 //!
-//! # Spin polarization (F1)
+//! # Spin polarization
 //!
 //! A collinear unrestricted crystal (`Layout::spins = 2`, degeneracy 1) is the same contraction
 //! with one density matrix `D_s` and one energy-weighted `W_s` per spin channel, a common Fermi
@@ -90,9 +90,10 @@ pub mod spin_orbit;
 pub mod spinor;
 pub mod state;
 
-use super::{hybrid_gradient, invalid, point_group::PointGroup, ranks::Ranks};
+use super::{hybrid_gradient, invalid, point_group::PointGroup};
 use mandacaru_math::{product, Context, Error, Level, Reservation, Result, C64};
 use mandacaru_models as models;
+use mandacaru_transport::Ranks;
 use nalgebra::DMatrix;
 use std::ops::Range;
 
@@ -191,8 +192,11 @@ pub trait Derivatives: Sync {
     /// (the projection and short-range sphere quadrature, read for every k-point at once). The
     /// engine calls it before the k-point lanes start: a table first asked for inside a lane is
     /// formed on that lane's thread while the other lanes wait for it, and its kernels cannot
-    /// use the context's workers. The default has nothing to form.
-    fn prepare(&self) -> Result<()> {
+    /// use the context's workers. On a group of ranks the tables are formed by every rank
+    /// together (each a block of the chunks of the quadrature, the others' blocks received), so
+    /// every rank calls it at the same point, before any k-point reads a table (the freezing of
+    /// the state does, ahead of the moments). The default has nothing to form.
+    fn prepare(&self, _ranks: Ranks<'_>) -> Result<()> {
         Ok(())
     }
     /// The channel blocks `B_a` (`p x p`, position independent).
@@ -282,7 +286,7 @@ pub trait Derivatives: Sync {
         Err(no_spin_orbit())
     }
 
-    /// The space-group operations the k mesh was reduced with (CF-6): the engine averages every
+    /// The space-group operations the k mesh was reduced with: the engine averages every
     /// term of the [`Breakdown`] over them. `None`: the mesh is whole (or reduced by time reversal
     /// alone), nothing to average.
     fn point_group(&self) -> Option<&PointGroup> {
@@ -430,7 +434,7 @@ impl Breakdown {
         ]
     }
 
-    /// Replaces every term by its average over the operations of `group` (CF-6): the k-sum of a
+    /// Replaces every term by its average over the operations of `group`: the k-sum of a
     /// symmetry-reduced mesh visited one point per star, the full mesh's is the group average.
     pub fn symmetrize(&mut self, group: &PointGroup) {
         for term in self.terms_mut() {

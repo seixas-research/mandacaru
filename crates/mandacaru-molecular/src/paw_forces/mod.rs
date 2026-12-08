@@ -168,7 +168,9 @@ impl MolecularIntegrals {
         self.context.run(|| self.analytic_gradient(state, setup))
     }
     fn analytic_gradient(&self, state: &MeanField, setup: &crate::paw::Setup) -> Result<Gradient> {
+        let stage = self.context.stage("force frozen state");
         let frozen = self.freeze(state)?;
+        drop(stage);
         self.contract_frozen(frozen, setup)
     }
 
@@ -276,12 +278,14 @@ impl MolecularIntegrals {
         let nocc = frame.orbitals.len();
         let occupied: &[Occupied] = &frame.orbitals;
         let _orbital_memory = ctx.reserve(product(&[nocc.max(1), n, 8, 2])?)?;
+        let stage = ctx.stage("force orbitals on grid");
         let psi = self.on_grid(occupied)?;
         let mut rho = ctx.allocate::<f64>(n)?;
         for k in 0..n {
             rho.as_mut_slice()[k] = valence.as_slice()[k] + valence.as_slice()[n + k];
         }
         drop(valence);
+        drop(stage);
         let response = setup.response(
             self,
             occupied,
@@ -297,6 +301,7 @@ impl MolecularIntegrals {
             .corrections
             .as_ref()
             .ok_or_else(|| invalid("PAW forces need the PAW corrections"))?;
+        let stage = ctx.stage("force grid actions");
         let points = grid::points(self)?;
         let mut terms: Vec<(&'static str, Vec<f64>)> = Vec::new();
         let mut kinetic_action = ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?;
@@ -338,6 +343,8 @@ impl MolecularIntegrals {
                 xc_gradient_action = Some(action);
             }
         }
+        drop(stage);
+        let stage = ctx.stage("force grid contraction");
         let combined = grid::contract_combined(
             self,
             occupied,
@@ -353,6 +360,7 @@ impl MolecularIntegrals {
                 xc_tau: xc_tau_action.as_ref().map(|b| b.as_slice()),
             },
         );
+        drop(stage);
         drop(hartree);
         drop(coulomb);
         drop(kinetic_action);
@@ -374,6 +382,7 @@ impl MolecularIntegrals {
         }
         terms.push(("pairs_coulomb/compensation_basis", combined.coulomb));
         terms.push(("pulay_grid/basis", combined.pulay));
+        let stage = ctx.stage("force exact exchange");
         let hybrid = match frozen_functional.as_deref() {
             Some(name) if exact_exchange => mandacaru_models::functional(name)?.screened_exchange,
             _ => None,
@@ -413,6 +422,8 @@ impl MolecularIntegrals {
         }
         drop(action);
         drop(points);
+        drop(stage);
+        let stage = ctx.stage("force core fields");
         let core = xc
             .as_ref()
             .map(|fields| core_fields(self, fields))
@@ -420,6 +431,7 @@ impl MolecularIntegrals {
         let core_view = core
             .as_ref()
             .map(|(p, t)| (p.as_slice(), t.as_ref().map(|t| t.as_slice())));
+        drop(stage);
         for part in response.contributions(core_view, include_hubbard)? {
             terms.push((part.name, part.gradient));
         }
@@ -433,6 +445,7 @@ impl MolecularIntegrals {
         // The sum order the force declares (the pieces as computed, the ion-ion term, then a
         // spinor's own), like `System::MATRIX_ORDER`: the term loop decides who owns a piece,
         // this order keeps the total bit for bit.
+        let _stage = ctx.stage("force term claims");
         let order: Vec<&'static str> = terms
             .iter()
             .map(|(name, _)| *name)

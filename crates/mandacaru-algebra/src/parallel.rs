@@ -5,7 +5,8 @@
 //! locks, and each row's arithmetic does not depend on the split. The blocks run on the
 //! context's persistent pool ([`Context::pool`]): a dispatch wakes parked workers instead of
 //! creating threads, which an evaluation does thousands of times.
-use mandacaru_math::Context;
+use mandacaru_math::{Context, Real};
+use num_complex::Complex;
 use rayon::prelude::*;
 
 /// The work (row-term products) below which an action stays on the calling thread.
@@ -69,15 +70,15 @@ pub(crate) fn parallel_rows<T: Send>(
 }
 
 /// The products of one round of [`ordered_scatter`], sorted by the output block they add to.
-pub(crate) struct Buckets {
+pub(crate) struct Buckets<T: Real> {
     block: usize,
-    lists: Vec<Vec<(usize, mandacaru_math::C64)>>,
+    lists: Vec<Vec<(usize, Complex<T>)>>,
 }
 
-impl Buckets {
+impl<T: Real> Buckets<T> {
     /// Queues `value` for `out[row] += value`.
     #[inline]
-    pub(crate) fn push(&mut self, row: usize, value: mandacaru_math::C64) {
+    pub(crate) fn push(&mut self, row: usize, value: Complex<T>) {
         self.lists[row / self.block].push((row, value));
     }
 }
@@ -93,13 +94,13 @@ const ROUND_PRODUCTS: usize = 1 << 20;
 /// `columns()` lists the `count` columns (ascending) and is called only when the region splits;
 /// `products` bounds what one column pushes. Returns `false`, touching nothing, when the region
 /// would run on one worker or its queues cannot be reserved: the caller runs the serial loop.
-pub(crate) fn ordered_scatter(
+pub(crate) fn ordered_scatter<T: Real>(
     ctx: &Context,
     count: usize,
     columns: impl FnOnce() -> Vec<usize>,
     products: usize,
-    out: &mut [mandacaru_math::C64],
-    emit: impl Fn(usize, &mut Buckets) + Sync,
+    out: &mut [Complex<T>],
+    emit: impl Fn(usize, &mut Buckets<T>) + Sync,
 ) -> bool {
     let lanes = threads_for(
         ctx,
@@ -110,7 +111,7 @@ pub(crate) fn ordered_scatter(
         return false;
     };
     let per_round = (ROUND_PRODUCTS / products.max(1)).max(1);
-    let entry = std::mem::size_of::<(usize, mandacaru_math::C64)>();
+    let entry = std::mem::size_of::<(usize, Complex<T>)>();
     // A queue grows by doubling, so a round's queues hold up to twice its products.
     let queued = 2 * per_round.saturating_mul(products).saturating_mul(entry);
     let listed = count.saturating_mul(std::mem::size_of::<usize>());
@@ -120,7 +121,7 @@ pub(crate) fn ordered_scatter(
     let columns = columns();
     let block = out.len().div_ceil(lanes);
     let blocks = out.len().div_ceil(block);
-    let mut queues: Vec<Buckets> = (0..lanes)
+    let mut queues: Vec<Buckets<T>> = (0..lanes)
         .map(|_| Buckets {
             block,
             lists: (0..blocks).map(|_| Vec::new()).collect(),
@@ -223,18 +224,18 @@ pub(crate) fn parallel_row_pairs<T: Send, S: Send>(
 /// of them, in row-term products) reaches [`PARALLEL_WORK`]. Each worker owns one scratch row of
 /// `rows` entries, reused from one task to the next: a task that needs a clean row clears it. A task is one serial computation (every region it opens stays on its
 /// worker), so a result does not depend on the thread count or on which worker computed it.
-pub fn parallel_each<T: Send>(
+pub fn parallel_each<R: Send, T: Real>(
     ctx: &Context,
     count: usize,
     rows: usize,
     work: usize,
-    task: impl Fn(usize, &mut [mandacaru_math::C64]) -> T + Sync,
-) -> mandacaru_math::Result<Vec<T>> {
+    task: impl Fn(usize, &mut [Complex<T>]) -> R + Sync,
+) -> mandacaru_math::Result<Vec<R>> {
     let lanes = threads_for(ctx, work, count);
     let mut scratch = (0..lanes)
-        .map(|_| ctx.allocate::<mandacaru_math::C64>(rows))
+        .map(|_| ctx.allocate::<Complex<T>>(rows))
         .collect::<mandacaru_math::Result<Vec<_>>>()?;
-    let mut out: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let mut out: Vec<Option<R>> = (0..count).map(|_| None).collect();
     parallel_tasks(ctx, &mut out, &mut scratch, |first, slots, row| {
         for (offset, slot) in slots.iter_mut().enumerate() {
             *slot = Some(task(first + offset, row.as_mut_slice()));

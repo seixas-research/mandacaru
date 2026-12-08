@@ -2,75 +2,97 @@
 //! energies use an adjoint sweep; the summed UCC exponential uses a
 //! differentiated Taylor recurrence (Frechet action).
 //!
-//! Every kernel is generic over the stored amplitude (`Amplitude`): complex128
-//! or complex64 rows. Many-term sums (a generator applied to a row, the Taylor
-//! recurrence of one row) accumulate in a float64 row and are rounded once into
-//! the stored row; every reduction is float64.
-use super::amplitude::{
-    finite, inner_wide, inner_wide_rows, norm_squared, stack, Amplitude, State,
-};
-use super::{parallel, Basis, Operator, C64};
-use mandacaru_math::{storage::Precision, Buffer, Context, Error, Result};
+//! Every kernel is generic over the real type `T` of the stored amplitudes (`Complex<T>`): a
+//! complex128 or a complex64 state, and every number formed from it (generator sums, norms,
+//! energies, gradients) is of that same type. There is no wide accumulator and no narrowing.
+use super::amplitude::{finite, inner_rows, norm_squared, stack, Scalar, State};
+use super::{parallel, Basis, Operator};
+use mandacaru_math::{Buffer, Context, Error, Result};
+use num_complex::Complex;
 use rayon::prelude::*;
 
 pub use super::amplitude::inner;
 
-/// Borrowed Hamiltonian representation (Pauli operator plus optional dense/sparse cache).
-#[derive(Clone, Copy)]
-pub(crate) struct HamiltonianRef<'h, 'a> {
-    pub h: &'h Operator,
-    pub dense: Option<&'a [C64]>,
-    pub sparse: Option<&'a crate::sparse::SparseMatrix>,
+/// The complex number one.
+fn one<T: Scalar>() -> Complex<T> {
+    Complex::new(T::ONE, T::ZERO)
 }
 
+/// The larger of `value` and one, as `f64::max(value, 1.)` gives it (a NaN gives one).
+fn at_least_one<T: Scalar>(value: T) -> T {
+    if value > T::ONE {
+        value
+    } else {
+        T::ONE
+    }
+}
+
+/// Borrowed Hamiltonian representation (Pauli operator plus optional dense/sparse cache).
+pub(crate) struct HamiltonianRef<'h, 'a, T: Scalar = f64> {
+    pub h: &'h Operator<T>,
+    pub dense: Option<&'a [Complex<T>]>,
+    pub sparse: Option<&'a crate::sparse::SparseMatrix<T>>,
+}
+impl<T: Scalar> Clone for HamiltonianRef<'_, '_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Scalar> Copy for HamiltonianRef<'_, '_, T> {}
+
 /// Borrowed ansatz evaluation configuration for state preparation and sweeps.
-#[derive(Clone, Copy)]
-pub(crate) struct EvalConfig<'a, A> {
+pub(crate) struct EvalConfig<'a, T: Scalar = f64> {
     pub trotter: bool,
-    pub initial: Option<&'a [A]>,
+    pub initial: Option<&'a [Complex<T>]>,
     pub start_row: usize,
     pub sparse_kernels: bool,
 }
+impl<T: Scalar> Clone for EvalConfig<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Scalar> Copy for EvalConfig<'_, T> {}
 
-struct ProductScratch<'a, A: Amplitude> {
-    data: &'a mut Buffer<A>,
-    acc: &'a mut [C64],
-    gathered: &'a mut Option<Buffer<A>>,
+struct ProductScratch<'a, T: Scalar> {
+    data: &'a mut Buffer<Complex<T>>,
+    gathered: &'a mut Option<Buffer<Complex<T>>>,
     support: &'a mut Option<Vec<usize>>,
 }
 
-fn norm<A: Amplitude>(a: &[A]) -> f64 {
-    norm_squared(a).sqrt()
+fn norm<T: Scalar>(a: &[Complex<T>]) -> T {
+    norm_squared(a).root()
 }
-/// `out = narrow(G input)`: the many-term sum accumulates in `acc` (float64).
-fn apply_stored<A: Amplitude>(
-    generator: &Operator,
+/// `out = G input`: the many-term sum accumulates in `out`.
+fn apply_stored<T: Scalar>(
+    generator: &Operator<T>,
     basis: &Basis,
-    input: &[A],
-    out: &mut [A],
-    acc: &mut [C64],
+    input: &[Complex<T>],
+    out: &mut [Complex<T>],
 ) {
-    A::with_wide(out, acc, |wide| {
-        generator.add_into(basis, input, C64::new(1., 0.), wide)
-    });
+    out.fill(Complex::default());
+    generator.add_into(basis, input, one(), out)
 }
 
 /// The closed-form rotation of a one-generator exponential, `exp(theta G) = 1 + linear G +
 /// quadratic G^2`, as `(linear, quadratic)`, for a generator whose strings have the eigenvalue
 /// spacing `frequency`.
-fn rotation(frequency: f64, theta: f64) -> Result<(f64, f64)> {
+fn rotation<T: Scalar>(frequency: T, theta: T) -> Result<(T, T)> {
     let angle = theta * frequency;
-    if !angle.is_finite() {
+    if !angle.is_finite_value() {
         return Err(Error::Invalid("excitation rotation angle overflow".into()));
     }
     Ok((
         angle.sin() / frequency,
-        2. * (0.5 * angle).sin().powi(2) / frequency.powi(2),
+        T::constant(2.) * (T::constant(0.5) * angle).sin().powi(2) / frequency.powi(2),
     ))
 }
 /// The flip mask and rotation of a generator the closed form rotates in one pass over row pairs
 /// (an excitation: one flip mask and several strings), or `None`.
-fn pair_rotation(generator: &Operator, theta: f64) -> Result<Option<(u64, f64, f64)>> {
+pub(crate) fn pair_rotation<T: Scalar>(
+    generator: &Operator<T>,
+    theta: T,
+) -> Result<Option<(u64, T, T)>> {
     let (Some(frequency), Some(x)) = (generator.rotation_frequency, generator.single_mask()) else {
         return Ok(None);
     };
@@ -81,21 +103,20 @@ fn pair_rotation(generator: &Operator, theta: f64) -> Result<Option<(u64, f64, f
     Ok(Some((x, linear, quadratic)))
 }
 
-pub(super) fn exponential<A: Amplitude>(
+pub(super) fn exponential<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
-    data: &mut [A],
+    (ops, theta): (&[&Operator<T>], &[T]),
+    data: &mut [Complex<T>],
     rows: usize,
     directions: &[Option<usize>],
-    acc: &mut [C64],
 ) -> Result<()> {
     let d = basis.len();
     if let [generator] = ops {
         if generator.terms.len() > 1 {
             if let Some(frequency) = generator.rotation_frequency {
                 let (linear, quadratic) = rotation(frequency, theta[0])?;
-                let mut first = ctx.allocate::<A>(d)?;
+                let mut first = ctx.allocate::<Complex<T>>(d)?;
                 if let Some(x) = generator.single_mask() {
                     // An excitation: one pass over the pairs it connects.
                     for row in data.chunks_exact_mut(d).take(rows) {
@@ -109,29 +130,26 @@ pub(super) fn exponential<A: Amplitude>(
                         );
                     }
                 } else {
-                    let mut own = ctx.allocate::<C64>(A::own_wide_len(d))?;
+                    let mut second = ctx.allocate::<Complex<T>>(d)?;
                     for row in data.chunks_exact_mut(d).take(rows) {
-                        apply_stored(generator, basis, row, first.as_mut_slice(), acc);
-                        // G(G row) stays a float64 row: it is read, never stored.
-                        let second = A::wide_row(own.as_mut_slice(), acc);
-                        generator.apply_into(basis, first.as_slice(), second);
+                        apply_stored(generator, basis, row, first.as_mut_slice());
+                        generator.apply_into(basis, first.as_slice(), second.as_mut_slice());
                         for ((value, &a), &b) in
-                            row.iter_mut().zip(first.as_slice()).zip(second.iter())
+                            row.iter_mut().zip(first.as_slice()).zip(second.as_slice())
                         {
-                            *value =
-                                A::narrow(value.widen() + (linear * a.widen() + quadratic * b));
+                            *value = *value + (a * linear + b * quadratic);
                         }
                     }
                 }
                 if directions.iter().any(Option::is_some) {
-                    apply_stored(generator, basis, &data[..d], first.as_mut_slice(), acc);
+                    apply_stored(generator, basis, &data[..d], first.as_mut_slice());
                     for (j, direction) in directions.iter().enumerate() {
                         if direction == &Some(0) {
                             for (value, &derivative) in data[(j + 1) * d..(j + 2) * d]
                                 .iter_mut()
                                 .zip(first.as_slice())
                             {
-                                *value = A::narrow(value.widen() + derivative.widen());
+                                *value = *value + derivative;
                             }
                         }
                     }
@@ -142,83 +160,81 @@ pub(super) fn exponential<A: Amplitude>(
     }
     if ops.len() == 1
         && ops[0].terms.len() == 1
-        && ops[0].terms[0].coefficient.re == 0.
-        && ops[0].terms[0].coefficient.im != 0.
+        && ops[0].terms[0].coefficient.re == T::ZERO
+        && ops[0].terms[0].coefficient.im != T::ZERO
     {
         let coefficient = ops[0].terms[0].coefficient.im;
         let angle = theta[0] * coefficient;
-        if !angle.is_finite() {
+        if !angle.is_finite_value() {
             return Err(Error::Invalid("Pauli rotation angle overflow".into()));
         }
-        let mut action = ctx.allocate::<A>(d)?;
+        let mut action = ctx.allocate::<Complex<T>>(d)?;
         let (sin, cos) = angle.sin_cos();
         for row in data.chunks_exact_mut(d).take(rows) {
-            apply_stored(ops[0], basis, row, action.as_mut_slice(), acc);
+            apply_stored(ops[0], basis, row, action.as_mut_slice());
             for (out, &applied) in row.iter_mut().zip(action.as_slice()) {
-                *out = A::narrow(out.widen() * cos + applied.widen() * (sin / coefficient));
+                *out = *out * cos + applied * (sin / coefficient);
             }
         }
         if directions.iter().any(Option::is_some) {
-            apply_stored(ops[0], basis, &data[..d], action.as_mut_slice(), acc);
+            apply_stored(ops[0], basis, &data[..d], action.as_mut_slice());
             for (j, direction) in directions.iter().enumerate() {
                 if direction == &Some(0) {
                     for (out, &applied) in data[(j + 1) * d..(j + 2) * d]
                         .iter_mut()
                         .zip(action.as_slice())
                     {
-                        *out = A::narrow(out.widen() + applied.widen());
+                        *out = *out + applied;
                     }
                 }
             }
         }
         return Ok(());
     }
-    let bound: f64 = ops
+    let bound: T = ops
         .iter()
         .zip(theta)
-        .map(|(g, t)| g.norm_bound() * t.abs())
-        .sum();
-    if !bound.is_finite() || bound > 2048. {
+        .map(|(g, t)| g.norm_bound() * t.mag())
+        .fold(-T::ZERO, |sum, term| sum + term);
+    if !bound.is_finite_value() || bound > T::constant(2048.) {
         return Err(Error::Invalid(
             "exponential action exceeds the scaling budget".into(),
         ));
     }
-    let steps = (bound / 0.5).ceil().max(1.) as usize;
-    let scale = 1. / steps as f64;
-    let mut term = stack::<A>(ctx, rows, d)?;
-    let mut next = stack::<A>(ctx, rows, d)?;
+    // The least number of half-unit steps that covers `bound`, at least one.
+    let half = T::constant(0.5);
+    let mut steps = 1usize;
+    let mut covered = half;
+    while covered < bound {
+        steps += 1;
+        covered += half;
+    }
+    let scale = T::ONE / T::constant(steps as f64);
+    let mut term = stack::<T>(ctx, rows, d)?;
+    let mut next = stack::<T>(ctx, rows, d)?;
     for _ in 0..steps {
         term.as_mut_slice().copy_from_slice(data);
         let mut converged = false;
         for order in 1..=80 {
             for row in 0..rows {
                 let source = &term.as_slice()[row * d..(row + 1) * d];
-                A::with_wide(
-                    &mut next.as_mut_slice()[row * d..(row + 1) * d],
-                    acc,
-                    |wide| {
-                        for (g, t) in ops.iter().zip(theta) {
-                            g.add_into(basis, source, C64::new(*t, 0.), wide);
-                        }
-                        if row > 0 {
-                            if let Some(g) = directions[row - 1] {
-                                ops[g].add_into(
-                                    basis,
-                                    &term.as_slice()[..d],
-                                    C64::new(1., 0.),
-                                    wide,
-                                );
-                            }
-                        }
-                    },
-                );
+                let wide = &mut next.as_mut_slice()[row * d..(row + 1) * d];
+                wide.fill(Complex::default());
+                for (g, t) in ops.iter().zip(theta) {
+                    g.add_into(basis, source, Complex::new(*t, T::ZERO), wide);
+                }
+                if row > 0 {
+                    if let Some(g) = directions[row - 1] {
+                        ops[g].add_into(basis, &term.as_slice()[..d], one(), wide);
+                    }
+                }
             }
-            let factor = scale / order as f64;
+            let factor = scale / T::constant(order as f64);
             for (v, delta) in data.iter_mut().zip(next.as_mut_slice()) {
-                *delta = A::narrow(delta.widen() * factor);
-                *v = A::narrow(v.widen() + delta.widen());
+                *delta = *delta * factor;
+                *v = *v + *delta;
             }
-            if norm(next.as_slice()) < A::TAYLOR_STOP * norm(data).max(1.) {
+            if norm(next.as_slice()) < T::TAYLOR_STOP * at_least_one(norm(data)) {
                 converged = true;
                 break;
             }
@@ -239,16 +255,15 @@ pub(super) fn exponential<A: Amplitude>(
 /// rotates by gathering into a second row and swapping the two, one parallel region per operator
 /// and no copy back; the same bits as the in-place pair update the other path runs. When `rows == 1`
 /// and `support` is tracked, sparse single-mask excitation steps touch only reachable pairs `(r, c)`.
-fn rotate_product_support<A: Amplitude>(
+fn rotate_product_support<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
+    (ops, theta): (&[&Operator<T>], &[T]),
     (offset, rows): (usize, usize),
-    scratch: ProductScratch<'_, A>,
+    scratch: ProductScratch<'_, T>,
 ) -> Result<()> {
     let ProductScratch {
         data,
-        acc,
         gathered,
         support,
     } = scratch;
@@ -275,7 +290,7 @@ fn rotate_product_support<A: Amplitude>(
                 if let Some((x, linear, quadratic)) = pair_rotation(g, *t)? {
                     let other = match gathered.as_mut() {
                         Some(other) => other,
-                        None => gathered.insert(ctx.allocate::<A>(d)?),
+                        None => gathered.insert(ctx.allocate::<Complex<T>>(d)?),
                     };
                     g.rotate_gather(
                         basis,
@@ -302,36 +317,35 @@ fn rotate_product_support<A: Amplitude>(
             data.as_mut_slice(),
             rows,
             &directions,
-            acc,
         )?;
     }
     Ok(())
 }
 
-pub struct Evaluation {
-    pub energy: f64,
-    pub gradient: Vec<f64>,
-    pub state: State,
+pub struct Evaluation<T: Scalar = f64> {
+    pub energy: T,
+    pub gradient: Vec<T>,
+    pub state: State<T>,
 }
-pub fn state<A: Amplitude>(
+pub fn state<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    ops: &[&Operator],
-    theta: &[f64],
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
     derivatives: bool,
-) -> Result<Buffer<A>> {
+) -> Result<Buffer<Complex<T>>> {
     state_from(ctx, basis, ops, theta, trotter, derivatives, None)
 }
-pub fn state_from<A: Amplitude>(
+pub fn state_from<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    ops: &[&Operator],
-    theta: &[f64],
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
     derivatives: bool,
-    initial: Option<&[A]>,
-) -> Result<Buffer<A>> {
+    initial: Option<&[Complex<T>]>,
+) -> Result<Buffer<Complex<T>>> {
     Ok(state_from_with_support(
         ctx,
         basis,
@@ -347,13 +361,13 @@ pub fn state_from<A: Amplitude>(
     .0)
 }
 
-fn state_from_with_support<A: Amplitude>(
+fn state_from_with_support<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
+    (ops, theta): (&[&Operator<T>], &[T]),
     derivatives: bool,
-    config: EvalConfig<'_, A>,
-) -> Result<(Buffer<A>, Option<Vec<usize>>)> {
+    config: EvalConfig<'_, T>,
+) -> Result<(Buffer<Complex<T>>, Option<Vec<usize>>)> {
     let EvalConfig {
         trotter,
         initial,
@@ -361,7 +375,7 @@ fn state_from_with_support<A: Amplitude>(
         sparse_kernels,
     } = config;
     if ops.len() != theta.len()
-        || theta.iter().any(|t| !t.is_finite())
+        || theta.iter().any(|t| !t.is_finite_value())
         || ops.iter().any(|g| g.n != basis.n || !g.is_antihermitian())
     {
         return Err(Error::Invalid(
@@ -379,18 +393,17 @@ fn state_from_with_support<A: Amplitude>(
             "initial computational basis index exceeds basis dimension".into(),
         ));
     }
-    let mut data = stack::<A>(ctx, rows, d)?;
-    let mut acc = ctx.allocate::<C64>(A::accumulator_len(d))?;
+    let mut data = stack::<T>(ctx, rows, d)?;
     let mut support = if let Some(initial) = initial {
         super::dynamics::check_state(initial, d, true)?;
         data.as_mut_slice()[..d].copy_from_slice(initial);
         None
     } else {
-        data.as_mut_slice()[start_row] = A::narrow(C64::new(1., 0.));
+        data.as_mut_slice()[start_row] = one();
         (sparse_kernels && rows == 1 && d >= 1024).then(|| vec![start_row])
     };
     if trotter {
-        let mut gathered: Option<Buffer<A>> = None;
+        let mut gathered: Option<Buffer<Complex<T>>> = None;
         rotate_product_support(
             ctx,
             basis,
@@ -398,7 +411,6 @@ fn state_from_with_support<A: Amplitude>(
             (0, rows),
             ProductScratch {
                 data: &mut data,
-                acc: acc.as_mut_slice(),
                 gathered: &mut gathered,
                 support: &mut support,
             },
@@ -413,18 +425,13 @@ fn state_from_with_support<A: Amplitude>(
             data.as_mut_slice(),
             rows,
             &directions,
-            acc.as_mut_slice(),
         )?;
     }
     let state_norm = match support.as_deref() {
-        Some(sup) => sup
-            .iter()
-            .map(|&r| data.as_slice()[r].widen().norm_sqr())
-            .sum::<f64>()
-            .sqrt(),
+        Some(sup) => super::amplitude::norm_squared_rows(data.as_slice(), sup).root(),
         None => norm(&data.as_slice()[..d]),
     };
-    if (state_norm - 1.).abs() > A::norm_tolerance(ops.len()) {
+    if (state_norm - T::ONE).mag() > T::norm_tolerance(ops.len()) {
         return Err(Error::Kernel(
             "exponential action lost state normalization".into(),
         ));
@@ -432,48 +439,48 @@ fn state_from_with_support<A: Amplitude>(
     Ok((data, support))
 }
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate<A: Amplitude>(
+pub fn evaluate<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    h: &Operator,
-    dense: Option<&[C64]>,
-    sparse: Option<&super::sparse::SparseMatrix>,
-    ops: &[&Operator],
-    theta: &[f64],
+    h: &Operator<T>,
+    dense: Option<&[Complex<T>]>,
+    sparse: Option<&super::sparse::SparseMatrix<T>>,
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
-) -> Result<Evaluation> {
-    evaluate_from::<A>(ctx, basis, h, dense, sparse, ops, theta, trotter, None)
+) -> Result<Evaluation<T>> {
+    evaluate_from(ctx, basis, h, dense, sparse, ops, theta, trotter, None)
 }
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_from<A: Amplitude>(
+pub fn evaluate_from<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    h: &Operator,
-    dense: Option<&[C64]>,
-    sparse: Option<&super::sparse::SparseMatrix>,
-    ops: &[&Operator],
-    theta: &[f64],
+    h: &Operator<T>,
+    dense: Option<&[Complex<T>]>,
+    sparse: Option<&super::sparse::SparseMatrix<T>>,
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
-    initial: Option<&[A]>,
-) -> Result<Evaluation> {
-    evaluate_from_with_mode::<A>(
+    initial: Option<&[Complex<T>]>,
+) -> Result<Evaluation<T>> {
+    evaluate_from_with_mode(
         ctx, basis, h, dense, sparse, ops, theta, trotter, initial, true,
     )
 }
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_from_with_mode<A: Amplitude>(
+pub fn evaluate_from_with_mode<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    h: &Operator,
-    dense: Option<&[C64]>,
-    sparse: Option<&super::sparse::SparseMatrix>,
-    ops: &[&Operator],
-    theta: &[f64],
+    h: &Operator<T>,
+    dense: Option<&[Complex<T>]>,
+    sparse: Option<&super::sparse::SparseMatrix<T>>,
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
-    initial: Option<&[A]>,
+    initial: Option<&[Complex<T>]>,
     sparse_kernels: bool,
-) -> Result<Evaluation> {
-    evaluate_from_row::<A>(
+) -> Result<Evaluation<T>> {
+    evaluate_from_row(
         ctx,
         basis,
         HamiltonianRef { h, dense, sparse },
@@ -487,14 +494,14 @@ pub fn evaluate_from_with_mode<A: Amplitude>(
     )
 }
 /// Like [`evaluate_from_with_mode`], preparing from basis index `start_row` when `initial` is `None`.
-pub(super) fn evaluate_from_row<A: Amplitude>(
+pub(super) fn evaluate_from_row<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    hamiltonian: HamiltonianRef<'_, '_>,
-    (ops, theta): (&[&Operator], &[f64]),
-    config: EvalConfig<'_, A>,
-) -> Result<Evaluation> {
-    forward_from_row::<A>(ctx, basis, hamiltonian, (ops, theta), config)?.finish(
+    hamiltonian: HamiltonianRef<'_, '_, T>,
+    (ops, theta): (&[&Operator<T>], &[T]),
+    config: EvalConfig<'_, T>,
+) -> Result<Evaluation<T>> {
+    forward_from_row(ctx, basis, hamiltonian, (ops, theta), config)?.finish(
         ctx,
         basis,
         ops,
@@ -503,21 +510,21 @@ pub(super) fn evaluate_from_row<A: Amplitude>(
     )
 }
 
-/// `(H - identity) psi` into `wide` (float64) and the energy `<psi|(H - identity)|psi> / <psi|psi>`
-/// of the state, as `(norm squared, energy)`. `identity` is the Hamiltonian's identity term, which
-/// the Hermiticity check adds back.
-fn centered_expectation<A: Amplitude>(
+/// `(H - identity) psi` into `wide` and the energy `<psi|(H - identity)|psi> / <psi|psi>` of the
+/// state, as `(norm squared, energy)`. `identity` is the Hamiltonian's identity term, which the
+/// Hermiticity check adds back.
+fn centered_expectation<T: Scalar>(
     basis: &Basis,
-    hamiltonian: HamiltonianRef<'_, '_>,
-    identity: C64,
-    psi: &[A],
+    hamiltonian: HamiltonianRef<'_, '_, T>,
+    identity: Complex<T>,
+    psi: &[Complex<T>],
     support: Option<&[usize]>,
-    wide: &mut [C64],
-) -> Result<(f64, C64)> {
+    wide: &mut [Complex<T>],
+) -> Result<(T, Complex<T>)> {
     let HamiltonianRef { h, dense, sparse } = hamiltonian;
     let d = basis.len();
     let normalization = match support {
-        Some(sup) => sup.iter().map(|&r| psi[r].widen().norm_sqr()).sum::<f64>(),
+        Some(sup) => super::amplitude::norm_squared_rows(psi, sup),
         None => inner(psi, psi).re,
     };
     if let Some(matrix) = dense {
@@ -527,9 +534,9 @@ fn centered_expectation<A: Amplitude>(
                 .zip(psi)
                 .enumerate()
                 .filter(|(column, _)| *column != row)
-                .map(|(_, (a, b))| a * b.widen())
-                .sum::<C64>()
-                + h.centered_diagonal(basis.indices.as_slice()[row]) * psi[row].widen();
+                .map(|(_, (a, b))| *a * *b)
+                .fold(Complex::<T>::default(), |sum, term| sum + term)
+                + h.centered_diagonal(basis.indices.as_slice()[row]) * psi[row];
         }
     } else if let Some(sparse) = sparse {
         sparse.apply_centered_into(psi, wide);
@@ -540,14 +547,16 @@ fn centered_expectation<A: Amplitude>(
     }
     let expect = match support {
         Some(sup)
-            if h.norm_bound() < 1e100 && normalization.is_finite() && normalization <= 1e100 =>
+            if h.norm_bound() < T::HUGE_BOUND
+                && normalization.is_finite_value()
+                && normalization <= T::HUGE_BOUND =>
         {
-            inner_wide_rows(psi, wide, sup)
+            inner_rows(psi, wide, sup)
         }
-        _ => inner_wide(psi, wide),
+        _ => inner(psi, wide),
     };
     let energy = expect / normalization;
-    if !energy.re.is_finite() || (energy.im + identity.im).abs() > A::HERMITIAN_TOLERANCE {
+    if !energy.re.is_finite_value() || (energy.im + identity.im).mag() > T::HERMITIAN_TOLERANCE {
         return Err(Error::Kernel("invalid Hermitian expectation value".into()));
     }
     Ok((normalization, energy))
@@ -555,20 +564,19 @@ fn centered_expectation<A: Amplitude>(
 
 /// Whether every operator in `ops` is a single-mask excitation with a certified rotation frequency,
 /// eligible for the sparse tangent-vector gradient formulation.
-fn can_tangent(ops: &[&Operator]) -> bool {
+fn can_tangent<T: Scalar>(ops: &[&Operator<T>]) -> bool {
     ops.iter()
         .all(|g| g.single_mask().is_some() && g.terms.len() > 1 && g.rotation_frequency.is_some())
 }
 
 /// Threshold condition under which [`Forward::finish`] switches from dense
 /// `O(L D)` adjoint unwinding to the sparse `O(L^2 nnz)` tangent-vector formulation.
-fn use_sparse_tangent<A: Amplitude>(
+fn use_sparse_tangent<T: Scalar>(
     d: usize,
-    ops: &[&Operator],
+    ops: &[&Operator<T>],
     support: Option<&[usize]>,
 ) -> bool {
-    A::PRECISION == Precision::Float64
-        && d >= 1024
+    d >= 1024
         && support.is_some_and(|s| s.len().saturating_mul(ops.len().max(1)).saturating_mul(4) < d)
         && can_tangent(ops)
 }
@@ -576,14 +584,14 @@ fn use_sparse_tangent<A: Amplitude>(
 /// Sorted 3-way sparse inner product `<tk | (hpsi - energy * psi)>` in `O(|tk| + |hpsi| + |psi|)`.
 /// Computes `(hpsi_r - energy * psi_r)` elementwise before accumulating to avoid cancellation
 /// when `energy` is large and to match the dense `(wide[r] - energy * psi[r])` residual order.
-fn sparse_residual_inner(
-    tk: &[(usize, C64)],
-    hpsi: &[(usize, C64)],
-    psi: &[(usize, C64)],
-    energy: f64,
-) -> C64 {
+fn sparse_residual_inner<T: Scalar>(
+    tk: &[(usize, Complex<T>)],
+    hpsi: &[(usize, Complex<T>)],
+    psi: &[(usize, Complex<T>)],
+    energy: T,
+) -> Complex<T> {
     let (mut j, mut m) = (0usize, 0usize);
-    let mut sum = C64::default();
+    let mut sum = Complex::<T>::default();
     for &(r, amp) in tk {
         while j < hpsi.len() && hpsi[j].0 < r {
             j += 1;
@@ -594,26 +602,31 @@ fn sparse_residual_inner(
         let h_val = if j < hpsi.len() && hpsi[j].0 == r {
             hpsi[j].1
         } else {
-            C64::default()
+            Complex::default()
         };
         let p_val = if m < psi.len() && psi[m].0 == r {
             psi[m].1
         } else {
-            C64::default()
+            Complex::default()
         };
-        sum += amp.conj() * (h_val - energy * p_val);
+        sum += amp.conj() * (h_val - p_val * energy);
     }
     sum
 }
 
+/// The rotation of one generator of a sparse forward sweep: its flip mask and the two
+/// coefficients of its closed form.
+type PairRotation<T> = (u64, T, T);
+
 /// Propagate `ops` with `theta` using sparse pair rotations from `|start_row>`, returning
 /// `(rotations, states)` where `states[k] = U_k ... U_0 |start_row>`.
-fn sparse_forward_states(
+#[allow(clippy::type_complexity)]
+fn sparse_forward_states<T: Scalar>(
     basis: &Basis,
-    ops: &[&Operator],
-    theta: &[f64],
+    ops: &[&Operator<T>],
+    theta: &[T],
     start_row: usize,
-) -> Result<(Vec<(u64, f64, f64)>, Vec<Vec<(usize, C64)>>)> {
+) -> Result<(Vec<PairRotation<T>>, Vec<Vec<(usize, Complex<T>)>>)> {
     let length = ops.len();
     let mut rotations = Vec::with_capacity(length);
     for (g, &t) in ops.iter().zip(theta) {
@@ -622,7 +635,7 @@ fn sparse_forward_states(
         rotations.push((x, linear, quadratic));
     }
     let mut states = Vec::with_capacity(length);
-    let mut cur = vec![(start_row, C64::new(1., 0.))];
+    let mut cur = vec![(start_row, one::<T>())];
     let mut next = Vec::new();
     for (k, g) in ops.iter().enumerate() {
         let (x, linear, quadratic) = rotations[k];
@@ -639,22 +652,22 @@ fn sparse_forward_states(
 }
 
 /// Evaluate `|d_k psi>` for each `k` via sparse tangent propagation and dot with a residual closure.
-fn tangent_gradient_with(
+fn tangent_gradient_with<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    ops: &[&Operator],
-    rotations: &[(u64, f64, f64)],
-    states: &[Vec<(usize, C64)>],
-    normalization: f64,
-    overlap_with: impl Fn(&[(usize, C64)]) -> C64 + Sync,
-) -> Vec<f64> {
+    ops: &[&Operator<T>],
+    rotations: &[PairRotation<T>],
+    states: &[Vec<(usize, Complex<T>)>],
+    normalization: T,
+    overlap_with: impl Fn(&[(usize, Complex<T>)]) -> Complex<T> + Sync,
+) -> Vec<T> {
     let length = ops.len();
     let work: usize = states
         .iter()
         .map(Vec::len)
         .sum::<usize>()
         .saturating_mul(length);
-    let compute_k = |k: usize| -> f64 {
+    let compute_k = |k: usize| -> T {
         let mut tk = Vec::new();
         let mut next = Vec::new();
         ops[k].apply_sparse_state_into(basis, &states[k], &mut tk);
@@ -663,7 +676,7 @@ fn tangent_gradient_with(
             ops[j].rotate_sparse_state_into(basis, x, linear, quadratic, &tk, &mut next);
             std::mem::swap(&mut tk, &mut next);
         }
-        2. * overlap_with(&tk).re / normalization
+        T::constant(2.) * overlap_with(&tk).re / normalization
     };
     let threads = parallel::threads_for(ctx, work.saturating_mul(64), length);
     if threads > 1 {
@@ -686,16 +699,16 @@ fn tangent_gradient_with(
 /// Each tangent vector stays sparse (`O(nnz)` nonzeros), avoiding `O(L D)` dense adjoint
 /// unwinding of `(H - E) |psi>` when `nnz << D`.
 #[allow(clippy::too_many_arguments)]
-pub fn tangent_gradient<A: Amplitude>(
+pub fn tangent_gradient<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    ops: &[&Operator],
-    theta: &[f64],
-    psi: &[A],
-    wide: &[C64],
-    energy: f64,
-    normalization: f64,
-) -> Result<Vec<f64>> {
+    ops: &[&Operator<T>],
+    theta: &[T],
+    psi: &[Complex<T>],
+    wide: &[Complex<T>],
+    energy: T,
+    normalization: T,
+) -> Result<Vec<T>> {
     tangent_gradient_row(
         ctx,
         basis,
@@ -707,15 +720,15 @@ pub fn tangent_gradient<A: Amplitude>(
     )
 }
 
-fn tangent_gradient_row<A: Amplitude>(
+fn tangent_gradient_row<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
-    psi: &[A],
-    wide: &[C64],
-    (energy, normalization): (f64, f64),
+    (ops, theta): (&[&Operator<T>], &[T]),
+    psi: &[Complex<T>],
+    wide: &[Complex<T>],
+    (energy, normalization): (T, T),
     start_row: usize,
-) -> Result<Vec<f64>> {
+) -> Result<Vec<T>> {
     if ops.len() != theta.len() || !can_tangent(ops) {
         return Err(Error::Invalid(
             "tangent gradient requires matching single-mask excitation operators".into(),
@@ -733,23 +746,29 @@ fn tangent_gradient_row<A: Amplitude>(
         &states,
         normalization,
         |tk| {
-            tk.iter()
-                .map(|&(r, amp)| amp.conj() * (wide[r] - energy * psi[r].widen()))
-                .sum()
+            super::amplitude::sum_complex_listed(
+                psi.len(),
+                tk.len(),
+                |k| tk[k].0,
+                |k| {
+                    let (r, amp) = tk[k];
+                    amp.conj() * (wide[r] - psi[r] * energy)
+                },
+            )
         },
     ))
 }
 
 /// Zero-`D` sparse tangent gradient from sparse `psi` and sparse `(H - I) psi`.
-fn tangent_gradient_sparse(
+fn tangent_gradient_sparse<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
-    psi_sparse: &[(usize, C64)],
-    hpsi_sparse: &[(usize, C64)],
-    (energy, normalization): (f64, f64),
+    (ops, theta): (&[&Operator<T>], &[T]),
+    psi_sparse: &[(usize, Complex<T>)],
+    hpsi_sparse: &[(usize, Complex<T>)],
+    (energy, normalization): (T, T),
     start_row: usize,
-) -> Result<Vec<f64>> {
+) -> Result<Vec<T>> {
     if ops.is_empty() {
         return Ok(vec![]);
     }
@@ -765,16 +784,16 @@ fn tangent_gradient_sparse(
     ))
 }
 
-enum ForwardInner<'h, A: Amplitude> {
+enum ForwardInner<'h, T: Scalar> {
     Dense {
-        data: Buffer<A>,
-        wide: Buffer<C64>,
+        data: Buffer<Complex<T>>,
+        wide: Buffer<Complex<T>>,
         support: Option<Vec<usize>>,
     },
     Sparse {
-        entries: Vec<(usize, C64)>,
+        entries: Vec<(usize, Complex<T>)>,
         kets: Vec<u64>,
-        h: &'h Operator,
+        h: &'h Operator<T>,
     },
 }
 
@@ -783,16 +802,16 @@ enum ForwardInner<'h, A: Amplitude> {
 /// ([`Forward::finish`]): an optimizer's rejected trial point needs only [`Forward::energy`], so
 /// the half it does not use is never spent. When the circuit stays sparse on large registers, even
 /// the state and `(H - identity) psi` stay sparse until [`Forward::finish`] materializes them.
-pub struct Forward<'h, A: Amplitude> {
-    inner: ForwardInner<'h, A>,
+pub struct Forward<'h, T: Scalar = f64> {
+    inner: ForwardInner<'h, T>,
     start_row: usize,
-    normalization: f64,
-    energy: C64,
-    identity: C64,
+    normalization: T,
+    energy: Complex<T>,
+    identity: Complex<T>,
 }
-impl<'h, A: Amplitude> Forward<'h, A> {
+impl<'h, T: Scalar> Forward<'h, T> {
     /// The energy, with the Hamiltonian's identity term.
-    pub fn energy(&self) -> f64 {
+    pub fn energy(&self) -> T {
         self.energy.re + self.identity.re
     }
     /// The energy, the gradient and the state. `ops`, `theta` and `trotter` are the ones this
@@ -801,33 +820,35 @@ impl<'h, A: Amplitude> Forward<'h, A> {
         self,
         ctx: &Context,
         basis: &Basis,
-        ops: &[&Operator],
-        theta: &[f64],
+        ops: &[&Operator<T>],
+        theta: &[T],
         trotter: bool,
-    ) -> Result<Evaluation> {
+    ) -> Result<Evaluation<T>> {
         Ok(self.finish_inner(ctx, basis, ops, theta, trotter, false)?.0)
     }
     /// Like [`Self::finish`], also returning the intact `(H - identity) psi` buffer when the
     /// gradient pass left `wide` unmodified (for reuse in subsequent pool screening).
+    #[allow(clippy::type_complexity)]
     pub fn finish_with_hpsi(
         self,
         ctx: &Context,
         basis: &Basis,
-        ops: &[&Operator],
-        theta: &[f64],
+        ops: &[&Operator<T>],
+        theta: &[T],
         trotter: bool,
-    ) -> Result<(Evaluation, Option<Buffer<C64>>)> {
+    ) -> Result<(Evaluation<T>, Option<Buffer<Complex<T>>>)> {
         self.finish_inner(ctx, basis, ops, theta, trotter, true)
     }
+    #[allow(clippy::type_complexity)]
     fn finish_inner(
         self,
         ctx: &Context,
         basis: &Basis,
-        ops: &[&Operator],
-        theta: &[f64],
+        ops: &[&Operator<T>],
+        theta: &[T],
         trotter: bool,
         need_hpsi: bool,
-    ) -> Result<(Evaluation, Option<Buffer<C64>>)> {
+    ) -> Result<(Evaluation<T>, Option<Buffer<Complex<T>>>)> {
         let Self {
             inner,
             start_row,
@@ -854,35 +875,35 @@ impl<'h, A: Amplitude> Forward<'h, A> {
                         (energy.re, normalization),
                         start_row,
                     )?;
-                    if gradient.iter().any(|g| !g.is_finite()) {
+                    if gradient.iter().any(|g| !g.is_finite_value()) {
                         return Err(Error::Kernel("nonfinite energy derivative".into()));
                     }
-                    let mut state = stack::<A>(ctx, 1, d)?;
+                    let mut state = stack::<T>(ctx, 1, d)?;
                     {
                         let slice = state.as_mut_slice();
                         for (r, amp) in entries {
-                            slice[r] = A::narrow(amp);
+                            slice[r] = amp;
                         }
                     }
                     return Ok((
                         Evaluation {
                             energy: energy.re + identity.re,
                             gradient,
-                            state: A::wrap(state),
+                            state: State::new(state),
                         },
                         None,
                     ));
                 }
-                let mut data = stack::<A>(ctx, 1, d)?;
+                let mut data = stack::<T>(ctx, 1, d)?;
                 let mut support = Vec::with_capacity(entries.len());
                 {
                     let slice = data.as_mut_slice();
                     for (r, amp) in entries {
-                        slice[r] = A::narrow(amp);
+                        slice[r] = amp;
                         support.push(r);
                     }
                 }
-                let mut wide = ctx.allocate::<C64>(d)?;
+                let mut wide = ctx.allocate::<Complex<T>>(d)?;
                 h.apply_centered_support_into(
                     basis,
                     data.as_slice(),
@@ -895,8 +916,8 @@ impl<'h, A: Amplitude> Forward<'h, A> {
         let rows = data.as_slice().len() / d;
         let psi = &data.as_slice()[..d];
         let preserves_wide = trotter && (can_tangent(ops) || ops.len() <= 1);
-        let gradient: Vec<f64> = if trotter {
-            if use_sparse_tangent::<A>(d, ops, support.as_deref()) {
+        let gradient: Vec<T> = if trotter {
+            if use_sparse_tangent(d, ops, support.as_deref()) {
                 tangent_gradient_row(
                     ctx,
                     basis,
@@ -907,7 +928,7 @@ impl<'h, A: Amplitude> Forward<'h, A> {
                     start_row,
                 )?
             } else {
-                adjoint_sweep::<A>(
+                adjoint_sweep(
                     ctx,
                     basis,
                     (ops, theta),
@@ -920,23 +941,28 @@ impl<'h, A: Amplitude> Forward<'h, A> {
         } else {
             // The residual (H - E) psi replaces H psi in place.
             for (out, &p) in wide.as_mut_slice().iter_mut().zip(psi) {
-                *out -= energy.re * p.widen();
+                *out -= p * energy.re;
             }
             (0..theta.len())
                 .map(|k| {
-                    2. * inner_wide(&data.as_slice()[(k + 1) * d..(k + 2) * d], wide.as_slice()).re
+                    T::constant(2.)
+                        * super::amplitude::inner(
+                            &data.as_slice()[(k + 1) * d..(k + 2) * d],
+                            wide.as_slice(),
+                        )
+                        .re
                         / normalization
                 })
                 .collect()
         };
-        if gradient.iter().any(|g| !g.is_finite()) {
+        if gradient.iter().any(|g| !g.is_finite_value()) {
             return Err(Error::Kernel("nonfinite energy derivative".into()));
         }
         let hpsi = if preserves_wide { Some(wide) } else { None };
         let state = if rows == 1 {
             data
         } else {
-            let mut state = ctx.allocate::<A>(d)?;
+            let mut state = ctx.allocate::<Complex<T>>(d)?;
             state.as_mut_slice().copy_from_slice(&data.as_slice()[..d]);
             state
         };
@@ -944,7 +970,7 @@ impl<'h, A: Amplitude> Forward<'h, A> {
             Evaluation {
                 energy: energy.re + identity.re,
                 gradient,
-                state: A::wrap(state),
+                state: State::new(state),
             },
             hpsi,
         ))
@@ -952,36 +978,36 @@ impl<'h, A: Amplitude> Forward<'h, A> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn forward_from<'h, A: Amplitude>(
+pub fn forward_from<'h, T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    h: &'h Operator,
-    dense: Option<&[C64]>,
-    sparse: Option<&super::sparse::SparseMatrix>,
-    ops: &[&Operator],
-    theta: &[f64],
+    h: &'h Operator<T>,
+    dense: Option<&[Complex<T>]>,
+    sparse: Option<&super::sparse::SparseMatrix<T>>,
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
-    initial: Option<&[A]>,
-) -> Result<Forward<'h, A>> {
-    forward_from_with_mode::<A>(
+    initial: Option<&[Complex<T>]>,
+) -> Result<Forward<'h, T>> {
+    forward_from_with_mode(
         ctx, basis, h, dense, sparse, ops, theta, trotter, initial, true,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn forward_from_with_mode<'h, A: Amplitude>(
+pub fn forward_from_with_mode<'h, T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    h: &'h Operator,
-    dense: Option<&[C64]>,
-    sparse: Option<&super::sparse::SparseMatrix>,
-    ops: &[&Operator],
-    theta: &[f64],
+    h: &'h Operator<T>,
+    dense: Option<&[Complex<T>]>,
+    sparse: Option<&super::sparse::SparseMatrix<T>>,
+    ops: &[&Operator<T>],
+    theta: &[T],
     trotter: bool,
-    initial: Option<&[A]>,
+    initial: Option<&[Complex<T>]>,
     sparse_kernels: bool,
-) -> Result<Forward<'h, A>> {
-    forward_from_row::<A>(
+) -> Result<Forward<'h, T>> {
+    forward_from_row(
         ctx,
         basis,
         HamiltonianRef { h, dense, sparse },
@@ -995,13 +1021,13 @@ pub fn forward_from_with_mode<'h, A: Amplitude>(
     )
 }
 
-pub(super) fn forward_from_row<'h, A: Amplitude>(
+pub(super) fn forward_from_row<'h, T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    hamiltonian: HamiltonianRef<'h, '_>,
-    (ops, theta): (&[&Operator], &[f64]),
-    config: EvalConfig<'_, A>,
-) -> Result<Forward<'h, A>> {
+    hamiltonian: HamiltonianRef<'h, '_, T>,
+    (ops, theta): (&[&Operator<T>], &[T]),
+    config: EvalConfig<'_, T>,
+) -> Result<Forward<'h, T>> {
     let HamiltonianRef { h, dense, sparse } = hamiltonian;
     let EvalConfig {
         trotter,
@@ -1023,16 +1049,10 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
         ));
     }
     let identity = h.identity();
-    if sparse_kernels
-        && trotter
-        && initial.is_none()
-        && dense.is_none()
-        && A::PRECISION == Precision::Float64
-        && d >= 1024
-        && can_tangent(ops)
+    if sparse_kernels && trotter && initial.is_none() && dense.is_none() && d >= 1024 && can_tangent(ops)
     {
         if ops.len() != theta.len()
-            || theta.iter().any(|t| !t.is_finite())
+            || theta.iter().any(|t| !t.is_finite_value())
             || ops.iter().any(|g| g.n != basis.n || !g.is_antihermitian())
         {
             return Err(Error::Invalid(
@@ -1040,7 +1060,7 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
             ));
         }
         let sparse_limit = d / 8;
-        let mut entries = vec![(start_row, C64::new(1., 0.))];
+        let mut entries = vec![(start_row, one::<T>())];
         let mut next = Vec::new();
         let mut fell_back = None;
         for (k, (&g, &t)) in ops.iter().zip(theta).enumerate() {
@@ -1054,11 +1074,10 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
             }
         }
         if let Some(next_k) = fell_back {
-            let mut data = stack::<A>(ctx, 1, d)?;
+            let mut data = stack::<T>(ctx, 1, d)?;
             for (r, amp) in entries {
-                data.as_mut_slice()[r] = A::narrow(amp);
+                data.as_mut_slice()[r] = amp;
             }
-            let mut acc = ctx.allocate::<C64>(A::accumulator_len(d))?;
             let mut gathered = None;
             let mut support = None;
             rotate_product_support(
@@ -1068,18 +1087,17 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
                 (0, 1),
                 ProductScratch {
                     data: &mut data,
-                    acc: acc.as_mut_slice(),
                     gathered: &mut gathered,
                     support: &mut support,
                 },
             )?;
             let state_norm = norm(&data.as_slice()[..d]);
-            if (state_norm - 1.).abs() > A::norm_tolerance(ops.len()) {
+            if (state_norm - T::ONE).mag() > T::norm_tolerance(ops.len()) {
                 return Err(Error::Kernel(
                     "exponential action lost state normalization".into(),
                 ));
             }
-            let mut wide = ctx.allocate::<C64>(d)?;
+            let mut wide = ctx.allocate::<Complex<T>>(d)?;
             let (normalization, energy) = centered_expectation(
                 basis,
                 HamiltonianRef { h, dense, sparse },
@@ -1100,19 +1118,25 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
                 identity,
             });
         }
-        let normalization: f64 = entries.iter().map(|&(_, a)| a.norm_sqr()).sum();
-        if (normalization.sqrt() - 1.).abs() > A::norm_tolerance(ops.len()) {
+        let normalization: T = super::amplitude::sum_listed(
+            basis.len(),
+            entries.len(),
+            |k| entries[k].0,
+            |k| entries[k].1.norm_sqr(),
+        );
+        if (normalization.root() - T::ONE).mag() > T::norm_tolerance(ops.len()) {
             return Err(Error::Kernel(
                 "exponential action lost state normalization".into(),
             ));
         }
         let kets: Vec<u64> = entries
             .iter()
-            .map(|&(r, _)| Operator::ket(basis, r))
+            .map(|&(r, _)| Operator::<T>::ket(basis, r))
             .collect();
         let expect = h.centered_expectation_sparse(&entries, &kets);
         let energy = expect / normalization;
-        if !energy.re.is_finite() || (energy.im + identity.im).abs() > A::HERMITIAN_TOLERANCE {
+        if !energy.re.is_finite_value() || (energy.im + identity.im).mag() > T::HERMITIAN_TOLERANCE
+        {
             return Err(Error::Kernel("invalid Hermitian expectation value".into()));
         }
         return Ok(Forward {
@@ -1137,7 +1161,7 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
             sparse_kernels,
         },
     )?;
-    let mut wide = ctx.allocate::<C64>(d)?;
+    let mut wide = ctx.allocate::<Complex<T>>(d)?;
     let (normalization, energy) = centered_expectation(
         basis,
         HamiltonianRef { h, dense, sparse },
@@ -1166,17 +1190,17 @@ pub(super) fn forward_from_row<'h, A: Amplitude>(
 /// intermediate state or propagating all parameter derivatives. The step at `lowest` reads its
 /// overlap and stops: nothing below it is wanted, so the rows are not unwound past it (with
 /// `lowest = 0` this is the full gradient, whose last step never unwound either).
-fn adjoint_sweep<A: Amplitude>(
+fn adjoint_sweep<T: Scalar>(
     ctx: &Context,
     basis: &Basis,
-    (ops, theta): (&[&Operator], &[f64]),
+    (ops, theta): (&[&Operator<T>], &[T]),
     lowest: usize,
-    psi: &[A],
-    wide: &mut Buffer<C64>,
-    (energy, normalization): (f64, f64),
-) -> Result<Vec<f64>> {
+    psi: &[Complex<T>],
+    wide: &mut Buffer<Complex<T>>,
+    (energy, normalization): (T, T),
+) -> Result<Vec<T>> {
     let d = basis.len();
-    let mut work = stack::<A>(ctx, 2, d)?;
+    let mut work = stack::<T>(ctx, 2, d)?;
     work.as_mut_slice()[..d].copy_from_slice(psi);
     for ((out, &h), &p) in work.as_mut_slice()[d..]
         .iter_mut()
@@ -1185,18 +1209,18 @@ fn adjoint_sweep<A: Amplitude>(
     {
         // Removing E|psi> leaves the real gradient unchanged and avoids
         // cancellation from large constant shifts in the Hamiltonian.
-        *out = A::narrow(h - energy * p.widen());
+        *out = h - p * energy;
     }
-    let mut gradient = vec![0.; theta.len()];
+    let mut gradient = vec![T::ZERO; theta.len()];
     // The adjoint step of a large excitation is one fused pass into a second pair of rows
     // (the two swap), not an overlap and two rotations; the same bits as they give.
-    let mut gathered: Option<Buffer<A>> = None;
+    let mut gathered: Option<Buffer<Complex<T>>> = None;
     for k in (lowest..theta.len()).rev() {
         if k > lowest && ops[k].lockstep(basis) {
             if let Some((x, linear, quadratic)) = pair_rotation(ops[k], -theta[k])? {
                 let other = match gathered.as_mut() {
                     Some(other) => other,
-                    None => gathered.insert(stack::<A>(ctx, 2, d)?),
+                    None => gathered.insert(stack::<T>(ctx, 2, d)?),
                 };
                 let (psi_out, lambda_out) = other.as_mut_slice().split_at_mut(d);
                 let (psi_now, lambda_now) = work.as_slice().split_at(d);
@@ -1208,7 +1232,7 @@ fn adjoint_sweep<A: Amplitude>(
                     (psi_out, lambda_out),
                 );
                 std::mem::swap(&mut work, other);
-                gradient[k] = 2. * overlap.re / normalization;
+                gradient[k] = T::constant(2.) * overlap.re / normalization;
                 continue;
             }
         }
@@ -1218,10 +1242,10 @@ fn adjoint_sweep<A: Amplitude>(
             }
             None => {
                 ops[k].apply_into(basis, &work.as_slice()[..d], wide.as_mut_slice());
-                inner_wide(&work.as_slice()[d..], wide.as_slice())
+                inner(&work.as_slice()[d..], wide.as_slice())
             }
         };
-        gradient[k] = 2. * overlap.re / normalization;
+        gradient[k] = T::constant(2.) * overlap.re / normalization;
         if k > lowest {
             exponential(
                 ctx,
@@ -1230,7 +1254,6 @@ fn adjoint_sweep<A: Amplitude>(
                 work.as_mut_slice(),
                 2,
                 &[None],
-                wide.as_mut_slice(),
             )?;
         }
     }

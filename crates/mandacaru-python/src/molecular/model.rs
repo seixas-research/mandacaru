@@ -187,6 +187,10 @@ impl PyModel {
     }
     #[pyo3(signature=(path,*,mapping="jordan_wigner"))]
     fn save(&self, py: Python<'_>, path: String, mapping: &str) -> PyResult<()> {
+        // On a group of ranks only the rank 0 writes.
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         py.detach(|| {
             self.inner()
                 .save(&self.context, std::path::Path::new(&path), mapping)
@@ -202,6 +206,9 @@ impl PyModel {
         compression: &str,
     ) -> PyResult<()> {
         let codec = mandacaru_parquet::Codec::parse(compression).map_err(error)?;
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         py.detach(|| {
             self.inner()
                 .save_parquet(&self.context, std::path::Path::new(&path), mapping, codec)
@@ -277,6 +284,8 @@ impl PyModel {
     ) -> PyResult<PyQuantumProblem> {
         let measurement = Measurement::parse(measurement).map_err(error)?;
         let precision = crate::quantum::parse_precision(precision)?;
+        let register_free =
+            crate::group::register_free_on_ranks(register_free, symmetry_sector).map_err(error)?;
         let inner = py
             .detach(|| {
                 let options = ProblemOptions {
@@ -301,7 +310,9 @@ impl PyModel {
                 self.inner().problem_with(&self.context, &options)
             })
             .map_err(error)?;
-        Ok(PyQuantumProblem { inner })
+        Ok(PyQuantumProblem {
+            inner: crate::quantum::Problem::Float64(inner),
+        })
     }
     #[pyo3(signature=(mapping="jordan_wigner"))]
     fn reference_state<'py>(&self, py: Python<'py>, mapping: &str) -> PyResult<Array<'py, C64>> {

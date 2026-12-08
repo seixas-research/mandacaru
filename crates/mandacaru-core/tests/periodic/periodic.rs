@@ -201,7 +201,7 @@ fn metal_smearing_conserves_particle_number_for_every_scheme() {
             })
             .sum::<f64>();
         assert!((count - 3.4).abs() < 1e-10);
-        assert!((scheme.occupation(1.7) + scheme.occupation(-1.7) - 1.).abs() < 1e-14);
+        assert!((scheme.occupation(1.7_f64) + scheme.occupation(-1.7_f64) - 1.).abs() < 1e-14);
     }
 }
 #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use mandacaru_math::Real as _;
 
 /// A real number argument that is not a `bool` (Python would read `True` as 1.0); every other
 /// value is the binding's own float conversion. A `bool` or a value that is not a number is a
@@ -308,7 +309,10 @@ impl PyQuantumProblem {
         shots: u64,
         resume_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.inner.taper.is_some() {
+        let problem = self
+            .inner
+            .float64("the architecture search of vasqa and valsqa")?;
+        if problem.taper.is_some() {
             return Err(PyValueError::new_err(
                 "architecture search builds its reference from the untapered register and cannot run on a tapered one",
             ));
@@ -350,7 +354,7 @@ impl PyQuantumProblem {
                     serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
                 mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
                     &v,
-                    self.inner.pool.len(),
+                    problem.pool.len(),
                     options.max_length,
                 )
                 .map_err(error)
@@ -361,7 +365,7 @@ impl PyQuantumProblem {
             let model = proposal_model
                 .map(|s| {
                     mandacaru_quantum::search::learning::training::Model::from_json(
-                        &self.inner.context,
+                        &problem.context,
                         s,
                     )
                 })
@@ -371,17 +375,16 @@ impl PyQuantumProblem {
             if let Some(executor) = executor.as_ref() {
                 use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
                 let mut invoke = |requests: &[Request]| {
-                    call_executor(&self.inner.context, executor, requests).map_err(|error| {
+                    call_executor(&problem.context, executor, requests).map_err(|error| {
                         execution_error = Some(error);
                         mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
                 };
                 let mut exec = CircuitExecution::new(&mut invoke).with_shots(shots);
                 if let Some(ckpt) = resume_ckpt.as_ref() {
-                    self.inner
-                        .resume_search(&options, ckpt, model.as_ref(), Some(&mut exec))
+                    problem.resume_search(&options, ckpt, model.as_ref(), Some(&mut exec))
                 } else {
-                    self.inner.search_with_execution(
+                    problem.search_with_execution(
                         &options,
                         &init_idx,
                         &init_params,
@@ -390,11 +393,9 @@ impl PyQuantumProblem {
                     )
                 }
             } else if let Some(ckpt) = resume_ckpt.as_ref() {
-                self.inner
-                    .resume_search(&options, ckpt, model.as_ref(), None)
+                problem.resume_search(&options, ckpt, model.as_ref(), None)
             } else {
-                self.inner
-                    .search_with_model(&options, &init_idx, &init_params, model.as_ref())
+                problem.search_with_model(&options, &init_idx, &init_params, model.as_ref())
             }
         });
         if let Some(err) = execution_error {
@@ -465,7 +466,10 @@ impl PyQuantumProblem {
         screen_hamiltonian_terms: Option<usize>,
         resume_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        if self.inner.taper.is_some() {
+        let problem = self
+            .inner
+            .float64("the architecture search of vasqa and valsqa")?;
+        if problem.taper.is_some() {
             return Err(PyValueError::new_err(
                 "architecture search builds its reference from the untapered register and cannot run on a tapered one",
             ));
@@ -507,7 +511,7 @@ impl PyQuantumProblem {
                     serde_json::from_str(raw).map_err(|e| PyValueError::new_err(e.to_string()))?;
                 mandacaru_quantum::search::vasqa::SearchCheckpoint::from_json(
                     &v,
-                    self.inner.pool.len(),
+                    problem.pool.len(),
                     options.max_length,
                 )
                 .map_err(error)
@@ -519,16 +523,15 @@ impl PyQuantumProblem {
                 let model = proposal_model
                     .map(|s| {
                         mandacaru_quantum::search::learning::training::Model::from_json(
-                            &self.inner.context,
+                            &problem.context,
                             s,
                         )
                     })
                     .transpose()?;
                 if let Some(ckpt) = resume_ckpt.as_ref() {
-                    self.inner
-                        .resume_search_subspace(&options, &weights, ckpt, model.as_ref())
+                    problem.resume_search_subspace(&options, &weights, ckpt, model.as_ref())
                 } else {
-                    self.inner.search_subspace_with_model(
+                    problem.search_subspace_with_model(
                         &options,
                         &weights,
                         &initial_indices.unwrap_or_default(),
@@ -599,80 +602,77 @@ impl PyQuantumProblem {
         }
         // The subspace methods always re-optimize every parameter and grow one operator per
         // step (`quenching=False`, `tetris` and `prune` are refused by the calculator).
-        let options = SolveOptions {
-            adapt,
-            trotter,
-            quenching: true,
-            tetris: false,
-            prune: false,
-            checkpoint: None,
-            max_growth,
-            gradient_tolerance,
-            energy_tolerance,
-            sparse_kernels,
-            reuse_evaluations,
-            optimizer: optimizer::Options {
-                method,
-                max_iterations,
-                max_evaluations,
-                tolerance,
-                seed: 0,
-                track_best,
-                ..Default::default()
-            },
-            hessian: None,
-            continuation: false,
+        let optimizer = optimizer::Options {
+            method,
+            max_iterations,
+            max_evaluations,
+            tolerance,
+            seed: 0,
+            track_best,
             ..Default::default()
         };
         let dimension = self.dimension()?;
-        let result = py
-            .detach(|| match resume {
-                Some(snapshot) => snapshot
-                    .inner
-                    .resume_subspace(&self.inner, &options, &weights),
-                None => {
-                    self.inner
-                        .solve_subspace(&options, &weights, initial_parameters.as_deref())
-                }
-            })
-            .map_err(error)?;
         let out = PyDict::new(py);
-        out.set_item("energies_ha", result.energies)?;
-        out.set_item(
-            "parameters",
-            array(py, &[result.parameters.len()], result.parameters)?,
-        )?;
-        out.set_item(
-            "states",
-            state_array(py, &[weights.len(), dimension], result.states)?,
-        )?;
-        out.set_item("weights", weights)?;
-        out.set_item("reference_ha", result.reference)?;
-        out.set_item(
-            "operators",
-            result
-                .indices
-                .iter()
-                .map(|&i| self.inner.pool[i].label.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        let operators = result.indices.len();
-        out.set_item("indices", result.indices)?;
-        out.set_item(
-            "hessian",
-            match result.hessian {
-                Some(h) => Some(array(py, &[operators, operators], h)?),
-                None => None,
-            },
-        )?;
-        out.set_item("notes", result.notes)?;
-        out.set_item("reference_indices", result.reference_indices)?;
-        out.set_item("history_ha", result.history)?;
-        out.set_item("optimizer_failures", result.optimizer_failures)?;
-        out.set_item("success", result.success)?;
-        out.set_item("message", result.message)?;
-        out.set_item("final_max_gradient", result.final_gradient)?;
-        out.set_item("elapsed_seconds", result.elapsed_seconds)?;
+        with_problem!(&self.inner, problem => {
+            let options = SolveOptions {
+                adapt,
+                trotter,
+                quenching: true,
+                tetris: false,
+                prune: false,
+                checkpoint: None,
+                max_growth,
+                gradient_tolerance,
+                energy_tolerance,
+                sparse_kernels,
+                reuse_evaluations,
+                optimizer,
+                hessian: None,
+                continuation: false,
+                ..Default::default()
+            };
+            let initial: Option<Vec<_>> = initial_parameters.as_deref().map(entered);
+            let result = py
+                .detach(|| match resume {
+                    Some(snapshot) => snapshot.inner.resume_subspace(problem, &options, &weights),
+                    None => problem.solve_subspace(&options, &weights, initial.as_deref()),
+                })
+                .map_err(error)?;
+            out.set_item("energies_ha", reported(&result.energies))?;
+            let parameters = reported(&result.parameters);
+            out.set_item("parameters", array(py, &[parameters.len()], parameters)?)?;
+            out.set_item(
+                "states",
+                state_array(py, &[weights.len(), dimension], result.states)?,
+            )?;
+            out.set_item("weights", weights)?;
+            out.set_item("reference_ha", result.reference.report())?;
+            out.set_item(
+                "operators",
+                result
+                    .indices
+                    .iter()
+                    .map(|&i| problem.pool[i].label.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+            let operators = result.indices.len();
+            out.set_item("indices", result.indices)?;
+            out.set_item(
+                "hessian",
+                match result.hessian {
+                    Some(h) => Some(array(py, &[operators, operators], reported(&h))?),
+                    None => None,
+                },
+            )?;
+            out.set_item("notes", result.notes)?;
+            out.set_item("reference_indices", result.reference_indices)?;
+            out.set_item("history_ha", reported(&result.history))?;
+            out.set_item("optimizer_failures", result.optimizer_failures)?;
+            out.set_item("success", result.success)?;
+            out.set_item("message", result.message)?;
+            out.set_item("final_max_gradient", result.final_gradient.report())?;
+            out.set_item("elapsed_seconds", result.elapsed_seconds)?;
+        });
         Ok(out)
     }
 
@@ -685,6 +685,7 @@ impl PyQuantumProblem {
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
+        let problem = self.inner.float64("the measured device Hessian")?;
         let mut execution_error = None;
         let mut options = mandacaru_quantum::lagrangian::Options::default();
         if let Some(floor) = gradient_floor {
@@ -697,7 +698,7 @@ impl PyQuantumProblem {
         let (measured, solved) = py
             .detach(|| {
                 let mut invoke = |requests: &[Request]| {
-                    call_executor(&self.inner.context, &executor, requests).map_err(|error| {
+                    call_executor(&problem.context, &executor, requests).map_err(|error| {
                         execution_error = Some(error);
                         mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
@@ -706,8 +707,7 @@ impl PyQuantumProblem {
                 if let Some(verifier) = verifier {
                     execution = execution.with_verifier(verifier);
                 }
-                let measured =
-                    execution.gradient_and_hessian(&self.inner, &indices, &parameters)?;
+                let measured = execution.gradient_and_hessian(problem, &indices, &parameters)?;
                 let solved = mandacaru_quantum::lagrangian::measured_z(
                     &measured.gradient,
                     &measured.hessian,
@@ -798,17 +798,7 @@ impl PyQuantumProblem {
                 "a mid-run checkpoint needs both a path and a positive cadence",
             ));
         }
-        let checkpoint = checkpoint_path
-            .map(|path| {
-                mandacaru_core::persistence::checkpointing(
-                    path,
-                    checkpoint_every,
-                    if adapt { "adapt-vqe" } else { "vqe" },
-                )
-            })
-            .transpose()
-            .map_err(error)?;
-        let options = GroundSolve {
+        let ground = GroundSolve {
             adapt,
             trotter,
             quenching,
@@ -822,11 +812,9 @@ impl PyQuantumProblem {
             max_evaluations,
             tolerance,
             track_best,
-        }
-        .options(
-            initial_hessian.map(|h| h.as_array().iter().copied().collect()),
-            checkpoint,
-        );
+        };
+        let initial_hessian: Option<Vec<f64>> =
+            initial_hessian.map(|h| h.as_array().iter().copied().collect());
         if resume.is_some() && (initial_parameters.is_some() || initial_indices.is_some()) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "choose initial parameters or a resume checkpoint",
@@ -837,6 +825,49 @@ impl PyQuantumProblem {
                 "transferred sequences currently require local native execution",
             ));
         }
+        // On a group of ranks the state is split into slices: every rank runs the loop on the
+        // numbers all ranks hold alike and meets the others inside each evaluation. What the
+        // slices do not run is refused here, by name, before any message.
+        if crate::group::size() > 1
+            && (executor.is_some()
+                || resume.is_some()
+                || callback.is_some()
+                || initial_parameters.is_some()
+                || initial_indices.is_some())
+        {
+            return Err(error(mandacaru_math::Error::Unsupported(
+                "a state split across ranks starts from the reference determinant and is \
+                 solved without a circuit executor, a resume, a growth callback or carried \
+                 parameters"
+                    .into(),
+            )));
+        }
+        if executor.is_none() {
+            let local = Local {
+                ground,
+                initial_hessian,
+                checkpoint: checkpoint_path.map(|path| (path, checkpoint_every)),
+                resume,
+                callback,
+                initial_parameters,
+                initial_indices,
+            };
+            return with_problem!(&self.inner, problem => solve_local(py, problem, local));
+        }
+        let problem = self
+            .inner
+            .float64("a circuit executor (the circuit device is a 64-bit interface)")?;
+        let checkpoint = checkpoint_path
+            .map(|path| {
+                mandacaru_core::persistence::checkpointing(
+                    path,
+                    checkpoint_every,
+                    if adapt { "adapt-vqe" } else { "vqe" },
+                )
+            })
+            .transpose()
+            .map_err(error)?;
+        let options = ground.options(initial_hessian, checkpoint);
         let mut callback_error = None;
         let mut execution_error = None;
         let mut energy_errors: Option<(Option<f64>, Vec<Option<f64>>)> = None;
@@ -887,67 +918,45 @@ impl PyQuantumProblem {
                         })
                     })
                 };
-                if let Some(executor) = executor.as_ref() {
-                    use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
-                    let mut invoke = |requests: &[Request]| {
-                        call_executor(&self.inner.context, executor, requests).map_err(|error| {
-                            execution_error = Some(error);
-                            mandacaru_math::Error::Kernel("circuit execution failed".into())
-                        })
-                    };
-                    let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
-                    if let Some(verifier) = &verifier {
-                        execution = execution.with_verifier(verifier.clone());
-                    }
-                    let solved = self.inner.solve_executed(
-                        &options,
-                        initial_parameters.as_deref(),
-                        if callback.is_some() {
-                            Some(&mut observer)
-                        } else {
-                            None
-                        },
-                        &mut execution,
-                    );
-                    if let Ok(result) = &solved {
-                        if let Some(verifier) = &verifier {
-                            verification = Some(verifier.report()?.text());
-                        }
-                        energy_error_reason = execution.energy_error_reason().map(str::to_owned);
-                        energy_errors = Some((
-                            execution.energy_error(result.energy),
-                            result
-                                .iterations
-                                .iter()
-                                .map(|it| execution.energy_error(it.energy))
-                                .collect::<Vec<_>>(),
-                        ));
-                    }
-                    return solved;
+                let executor = executor.as_ref().ok_or_else(|| {
+                    mandacaru_math::Error::Invalid("a circuit executor is required".into())
+                })?;
+                use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
+                let mut invoke = |requests: &[Request]| {
+                    call_executor(&problem.context, executor, requests).map_err(|error| {
+                        execution_error = Some(error);
+                        mandacaru_math::Error::Kernel("circuit execution failed".into())
+                    })
+                };
+                let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
+                if let Some(verifier) = &verifier {
+                    execution = execution.with_verifier(verifier.clone());
                 }
-                if callback.is_some() {
-                    return if let Some(resume) = resume {
-                        resume
-                            .inner
-                            .resume_observed(&self.inner, &options, Some(&mut observer))
+                let solved = problem.solve_executed(
+                    &options,
+                    initial_parameters.as_deref(),
+                    if callback.is_some() {
+                        Some(&mut observer)
                     } else {
-                        self.inner.solve_observed(
-                            &options,
-                            initial_parameters.as_deref(),
-                            initial_indices.as_deref(),
-                            &mut observer,
-                        )
-                    };
+                        None
+                    },
+                    &mut execution,
+                );
+                if let Ok(result) = &solved {
+                    if let Some(verifier) = &verifier {
+                        verification = Some(verifier.report()?.text());
+                    }
+                    energy_error_reason = execution.energy_error_reason().map(str::to_owned);
+                    energy_errors = Some((
+                        execution.energy_error(result.energy),
+                        result
+                            .iterations
+                            .iter()
+                            .map(|it| execution.energy_error(it.energy))
+                            .collect::<Vec<_>>(),
+                    ));
                 }
-                if let Some(resume) = resume {
-                    resume.inner.resume(&self.inner, &options)
-                } else {
-                    self.inner.solve_sequence(
-                        &options,
-                        initial_parameters.as_deref(),
-                        initial_indices.as_deref(),
-                    )
-                }
+                solved
             })
             .map_err(|e| {
                 callback_error
@@ -966,4 +975,107 @@ impl PyQuantumProblem {
         }
         Ok(out)
     }
+}
+
+/// What a solve on the state vector (no circuit executor) is asked for, in the user's f64
+/// numbers: each enters the run of the problem's precision once.
+pub(super) struct Local<'a> {
+    ground: GroundSolve,
+    initial_hessian: Option<Vec<f64>>,
+    checkpoint: Option<(String, usize)>,
+    resume: Option<&'a crate::persistence::PySnapshot>,
+    callback: Option<Py<PyAny>>,
+    initial_parameters: Option<Vec<f64>>,
+    initial_indices: Option<Vec<usize>>,
+}
+
+/// The solve of `problem` at its own precision: the shared slices of a group of ranks, a resume,
+/// a growth observer or a plain sequence.
+pub(super) fn solve_local<'py, T: Scalar>(
+    py: Python<'py>,
+    problem: &QuantumProblem<T>,
+    local: Local<'_>,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    Complex<T>: numpy::Element,
+{
+    let Local {
+        ground,
+        initial_hessian,
+        checkpoint,
+        resume,
+        callback,
+        initial_parameters,
+        initial_indices,
+    } = local;
+    let checkpoint = checkpoint
+        .map(|(path, every)| {
+            mandacaru_core::persistence::checkpointing::<T>(
+                path,
+                every,
+                if ground.adapt { "adapt-vqe" } else { "vqe" },
+            )
+        })
+        .transpose()
+        .map_err(error)?;
+    let options = ground.options::<T>(initial_hessian, checkpoint);
+    let initial_parameters: Option<Vec<T>> = initial_parameters.as_deref().map(entered);
+    if crate::group::size() > 1 {
+        let solved = py
+            .detach(|| {
+                crate::group::with_ranks(|ranks| {
+                    mandacaru_quantum::shared::SharedProblem::new(problem, ranks)?.solve(&options)
+                })
+            })
+            .map_err(error)?;
+        return super::helpers::shared_solution_dict(py, solved);
+    }
+    let mut callback_error = None;
+    let result = py
+        .detach(|| {
+            let mut observer = |indices: &[usize], parameters: &[T], energy: T| {
+                Python::attach(|py| {
+                    let invoke = || -> PyResult<()> {
+                        let info = PyDict::new(py);
+                        info.set_item("indices", indices.to_vec())?;
+                        info.set_item("parameters", reported(parameters))?;
+                        info.set_item("energy_ha", energy.report())?;
+                        info.set_item("num_operators", indices.len())?;
+                        if let Some(callback) = callback.as_ref() {
+                            callback.bind(py).call1((info,))?;
+                        }
+                        Ok(())
+                    };
+                    invoke().map_err(|error| {
+                        callback_error = Some(error);
+                        mandacaru_math::Error::Kernel("growth observer failed".into())
+                    })
+                })
+            };
+            if callback.is_some() {
+                return if let Some(resume) = resume {
+                    resume
+                        .inner
+                        .resume_observed(problem, &options, Some(&mut observer))
+                } else {
+                    problem.solve_observed(
+                        &options,
+                        initial_parameters.as_deref(),
+                        initial_indices.as_deref(),
+                        &mut observer,
+                    )
+                };
+            }
+            if let Some(resume) = resume {
+                resume.inner.resume(problem, &options)
+            } else {
+                problem.solve_sequence(
+                    &options,
+                    initial_parameters.as_deref(),
+                    initial_indices.as_deref(),
+                )
+            }
+        })
+        .map_err(|e| callback_error.unwrap_or_else(|| error(e)))?;
+    super::helpers::solution_dict(py, result)
 }

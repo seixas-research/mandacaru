@@ -1,5 +1,5 @@
-//! The two-body integrals of the PAW-LCAO supercell Hamiltonian (`molecular::periodic::paw`,
-//! `BLOCH_VQE_PLAN.md` Stage 4b): the pair-density engine of the downfolding ([`super::pairs`])
+//! The two-body integrals of the PAW-LCAO supercell Hamiltonian (`molecular::periodic::paw`):
+//! the pair-density engine of the downfolding ([`super::pairs`])
 //! run on the supercell functions of the crystal's basis, with the periodic kernel.
 //!
 //! The function `a` of the supercell frame `X` (rows `R m + mu`, the primitive function `mu` of
@@ -97,7 +97,7 @@ fn functions(
 }
 
 /// The center derivative `d phi_a / d tau_axis` of the supercell functions of a frame when the
-/// primitive atom `atom` and all its images move (Bloch-VQE stage 6a, two-body part): on the
+/// primitive atom `atom` and all its images move (the two-body part): on the
 /// grid the Bloch sums of the functions `atom` owns, `-d chi_{mu k} / d x_axis` (the grid fixed),
 /// and on the projectors `dC = P_X G_C - G_C Q_X` (the functions of `atom` moving and its
 /// projectors moving, [`crate::setup::pulay::projection_gradient`]), mapped by

@@ -56,7 +56,7 @@ os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 _now = time.perf_counter
 
 TEST_LIMIT_S = 30.0
-#: The per-test budget of a test involving the HSE06 functional (owner order, 2026-12-01).
+#: The per-test budget of a test involving the HSE06 functional.
 HSE06_TEST_LIMIT_S = 90.0
 SESSION_LIMIT_S = 180.0
 RSS_LIMIT_GB = 4.0

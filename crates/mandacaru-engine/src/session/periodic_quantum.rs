@@ -3,8 +3,8 @@
 //! reference, the model, the quantum problem and the variational solve
 //! ([`PeriodicQuantum::supercell_energy`]); and the central-difference force on the primitive
 //! atoms ([`PeriodicQuantum::finite_difference_forces`]), whose 6N displaced energies are full
-//! calculations of the same request. The owner kept finite differences for the HAO supercell
-//! (Q2, 2026-11-12); the PAW-LCAO supercell has its analytic force elsewhere.
+//! calculations of the same request. The HAO supercell keeps finite differences; the PAW-LCAO
+//! supercell has its analytic force elsewhere.
 //!
 //! Every stage takes typed options, parsed once ([`PeriodicQuantum::parse`]) from the values the
 //! interface hands to the stage bindings: [`Supercell`], [`Electrons`], [`ScfOptions`],

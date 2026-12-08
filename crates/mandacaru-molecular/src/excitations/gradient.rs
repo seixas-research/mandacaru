@@ -1,5 +1,5 @@
 //! The energy and analytic nuclear gradient of one excited state of a Kohn-Sham or Hartree-Fock
-//! PAW-LCAO molecule, restricted or unrestricted (`dev_plan/TDDFT_PLAN.md`, T7):
+//! PAW-LCAO molecule, restricted or unrestricted:
 //! `E = E_0 + omega`, with `omega` a Tamm-Dancoff or Casida root of [`Response`] or
 //! [`Unrestricted`] (adiabatic LDA, PBE, r2SCAN or HSE06, with or without +U; CIS or TDHF).
 //!

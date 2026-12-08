@@ -21,12 +21,19 @@ impl PySnapshot {
         self.inner.spinor()
     }
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        // On a group of ranks only the rank 0 writes.
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         py.detach(|| self.inner.save(Path::new(path)))
             .map_err(error)
     }
     #[pyo3(signature = (path, compression = "zstd"))]
     fn save_parquet(&self, py: Python<'_>, path: &str, compression: &str) -> PyResult<()> {
         let codec = mandacaru_parquet::Codec::parse(compression).map_err(error)?;
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         py.detach(|| {
             self.inner
                 .save_parquet(&self.context, Path::new(path), codec)
@@ -35,15 +42,23 @@ impl PySnapshot {
     }
     #[pyo3(signature=(*,precision="float64"))]
     fn state<'py>(&self, py: Python<'py>, precision: &str) -> PyResult<Bound<'py, PyAny>> {
+        use super::quantum::AnyState;
         let precision = super::quantum::parse_precision(precision)?;
         let state = py
-            .detach(|| self.inner.state(&self.context, precision))
+            .detach(|| match precision {
+                mandacaru_math::storage::Precision::Float64 => {
+                    self.inner.state::<f64>(&self.context).map(AnyState::from)
+                }
+                mandacaru_math::storage::Precision::Float32 => {
+                    self.inner.state::<f32>(&self.context).map(AnyState::from)
+                }
+            })
             .map_err(error)?;
         let len = state.len();
-        super::quantum::state_array(py, &[len], state)
+        state.array(py, &[len])
     }
     fn expectation(&self, py: Python<'_>) -> PyResult<f64> {
-        py.detach(|| self.inner.expectation(&self.context))
+        py.detach(|| self.inner.expectation::<f64>(&self.context))
             .map_err(error)
     }
     #[pyo3(signature=(*,sector=true,symmetry_sector=false,dense=false,include_singles=true,sparse=false,pool="fermionic",precision="float64",taper=false,register_free=false))]
@@ -66,31 +81,29 @@ impl PySnapshot {
                 "a dense or sparse Hamiltonian matrix needs a state-vector register; a register-free (shot-based) problem builds none",
             ));
         }
-        let mut inner = py
-            .detach(|| {
-                self.inner.problem_in(
-                    &self.context,
-                    mandacaru_quantum::Space::requested(register_free, sector, symmetry_sector)?,
-                    dense && !symmetry_sector,
-                    include_singles,
-                )
-            })
-            .map_err(error)?
-            .with_precision(precision);
-        if pool != inner.pool_name {
-            py.detach(|| inner.use_pool(pool, include_singles))
+        let space =
+            crate::group::problem_space(register_free, sector, symmetry_sector).map_err(error)?;
+        let shape = super::quantum::Shape {
+            pool,
+            taper,
+            symmetry_sector,
+            dense,
+            sparse,
+            include_singles,
+        };
+        let inner = super::quantum::by_precision!(precision, T => {
+            let built = py
+                .detach(|| {
+                    self.inner.problem_in::<T>(
+                        &self.context,
+                        space,
+                        dense && !symmetry_sector,
+                        include_singles,
+                    )
+                })
                 .map_err(error)?;
-        }
-        if taper {
-            py.detach(|| inner.taper()).map_err(error)?;
-        }
-        if symmetry_sector {
-            py.detach(|| inner.attach_register(mandacaru_quantum::Register::Symmetry, dense))
-                .map_err(error)?;
-        }
-        if sparse {
-            super::quantum::attach_sparse(py, &mut inner)?;
-        }
+            super::quantum::shaped(py, built, &shape)?
+        });
         Ok(super::quantum::PyQuantumProblem { inner })
     }
 }

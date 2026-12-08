@@ -1,4 +1,4 @@
-//! The Born-von Karman supercell Hamiltonian of a crystal (the Bloch methods, Stage 1).
+//! The Born-von Karman supercell Hamiltonian of a crystal on the hydrogen-like basis (the Bloch methods).
 //!
 //! A Gamma-centered `n1 x n2 x n3` Monkhorst-Pack mesh of a primitive cell is the Gamma point of
 //! the `n1 x n2 x n3` supercell. The correlated solvers act on that supercell, so its

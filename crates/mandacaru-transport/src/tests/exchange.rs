@@ -88,6 +88,75 @@ fn point_to_point_messages_arrive_exactly_and_in_order() {
 }
 
 #[test]
+fn a_paired_exchange_swaps_two_ranks_and_shifts_a_ring_exactly() {
+    let sent = awkward();
+    // Four ranks swap in pairs (rank r with r ^ 1), each message its own length.
+    let swapped = group(4)
+        .run(|rank| {
+            let partner = rank.rank() ^ 1;
+            let mine: Vec<f64> = sent.iter().take(2 + rank.rank()).copied().collect();
+            let reply = rank.sendrecv(partner, partner, 3, &mine, 2 + partner)?;
+            Ok(bits(reply.payload()))
+        })
+        .unwrap();
+    for (me, reply) in swapped.iter().enumerate() {
+        let from = me ^ 1;
+        assert_eq!(*reply, bits(&sent[..2 + from]), "rank {me}");
+    }
+    // Five ranks shift a ring by every distance: send to me + d, receive from me - d.
+    let shifted = group(5)
+        .run(|rank| {
+            let (me, size) = (rank.rank(), rank.size());
+            let mut replies = Vec::new();
+            for d in 1..size {
+                let (to, from) = ((me + d) % size, (me + size - d) % size);
+                let reply = rank.sendrecv(to, from, 5, &[me as f64, d as f64], 2)?;
+                replies.push(reply.payload().to_vec());
+            }
+            Ok(replies)
+        })
+        .unwrap();
+    for (me, replies) in shifted.iter().enumerate() {
+        for (d, reply) in (1..5).zip(replies) {
+            assert_eq!(
+                *reply,
+                vec![((me + 5 - d) % 5) as f64, d as f64],
+                "rank {me}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_paired_exchange_raises_by_name_when_it_is_misused() {
+    // A reply of another length than the receiver expects.
+    let short = group(2).run(|rank| {
+        let partner = rank.rank() ^ 1;
+        let mine = vec![0.0; 3 + rank.rank()];
+        rank.sendrecv(partner, partner, 1, &mine, 3).map(|_| ())
+    });
+    assert!(matches!(short, Err(Error::Invalid(message)) if message.contains("expected")));
+    // A rank cannot exchange with itself, and a peer must exist.
+    assert!(matches!(
+        group(2).run(|rank| rank.sendrecv(rank.rank(), 1 - rank.rank(), 1, &[1.0], 1)),
+        Err(Error::Invalid(message)) if message.contains("itself")
+    ));
+    assert!(matches!(
+        group(2).run(|rank| rank.sendrecv(1 - rank.rank(), 7, 1, &[1.0], 1)),
+        Err(Error::Invalid(_))
+    ));
+    // A paired exchange met by a receive of another tag raises instead of hanging.
+    let mismatched = group(2).run(|rank| match rank.rank() {
+        0 => rank.sendrecv(1, 1, 1, &[1.0], 1).map(|_| ()),
+        _ => {
+            rank.send(0, 2, &[1.0])?;
+            rank.receive(0, 2).map(|_| ())
+        }
+    });
+    assert!(matches!(mismatched, Err(Error::Invalid(message)) if message.contains("tag")));
+}
+
+#[test]
 fn a_misused_operation_raises_by_name() {
     let one = group(2);
     // A rank cannot message itself, a peer must exist, a tag must match.

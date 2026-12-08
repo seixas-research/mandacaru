@@ -4,7 +4,7 @@
 //! dataset's Kohn-Sham one-center terms into Hartree-Fock ones.
 //!
 //! The exchange-correlation potentials here are the variational radial scheme of
-//! `models::spherical` (D-2b: the scheme the reference atom is solved with and the datasets
+//! `models::spherical` (the scheme the reference atom is solved with and the datasets
 //! are unscreened with).
 use super::{
     checks::interpolate_linear,

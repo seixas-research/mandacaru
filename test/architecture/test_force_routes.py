@@ -1,8 +1,8 @@
 """Every cell of the forces table reaches the Rust analytic route.
 
 The 30 cells are {molecule, crystal} x {LDA, PBE, r2SCAN, rVV10, HSE06} x {unpolarized,
-spin-polarized, spin-orbit}. Their accuracy is gated in Rust (``dev_plan/STATUS.md`` section 2a
-names each gate); this test pins only the route from ``Mandacaru(...).get_forces()``. A
+spin-polarized, spin-orbit}. Their accuracy is gated in Rust
+(``crates/mandacaru-core/tests/``); this test pins only the route from ``Mandacaru(...).get_forces()``. A
 molecule's force reports the analytic scheme of its stationary state, and a crystal's comes from
 the periodic engine, with the finite-difference driver of the quantum methods made to fail, so no
 cell can reach a difference of energies.
@@ -66,7 +66,7 @@ def test_a_magnetic_spinor_hybrid_crystal_force_comes_from_the_periodic_engine()
     unpolarized saddle (the smooth noncollinear functional lets them turn)."""
     atoms = _crystal("spin-polarized")
     atoms.set_initial_magnetic_moments([1.0, -1.0])
-    atoms.calc = Mandacaru(method="dft", xc="hse06", paw_dataset="pbe-fr", grid_spacing=0.45,
+    atoms.calc = Mandacaru(method="dft", xc="hse06", paw_dataset="pbe-fr", grid_spacing=0.6,
                            trace=False, basis={**BASIS, "filter_cutoff": 200},
                            kpts={"size": (1, 1, 1), "gamma": True}, symmetry=False,
                            periodic_scf_options={"max_iterations": 200, "tolerance": 1e-7})

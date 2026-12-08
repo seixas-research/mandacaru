@@ -6,8 +6,8 @@ use mandacaru_math::Result;
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 
-/// A string-phase spread (radians) above this is reported as a warning (owner decision
-/// 2026-11-11: "Warn"): beyond it the pairwise differences of the string phases may exceed pi and
+/// A string-phase spread (radians) above this is reported as a warning:
+/// beyond it the pairwise differences of the string phases may exceed pi and
 /// the branch of their average is no longer unique. It is that edge, not a bound on the error of
 /// the transverse sampling, which only a comparison of two transverse meshes measures.
 pub const SPREAD_WARNING: f64 = 0.5 * PI;

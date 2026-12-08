@@ -1,4 +1,4 @@
-//! Quantitative PAW formulation audits (`dev_plan/PAW_PLAN.md` §2):
+//! Quantitative PAW formulation audits:
 //!
 //! 1. Rigid-shift egg-box audit of the molecular grid `ws` cross-term (`paw/molecular/mod.rs`)
 //!    across molecules (`H2`, `O2`, `H2O`, `CO`) and grid spacings (`0.50`, `0.35`, `0.25` Bohr),

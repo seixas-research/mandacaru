@@ -2128,5 +2128,25 @@
     "topics": [
       "dispersion"
     ]
+  },
+  {
+    "category": "algorithms",
+    "key": "BeckeEdgecombe1990",
+    "entry": "@article{BeckeEdgecombe1990,\n  author  = {Becke, A. D. and Edgecombe, K. E.},\n  title   = {A simple measure of electron localization in atomic and molecular systems},\n  journal = {J. Chem. Phys.},\n  volume  = {92},\n  pages   = {5397--5403},\n  year    = {1990},\n  doi     = {10.1063/1.458517}\n}",
+    "note": "the electron localization function and the kinetic energy density it is built from (atoms.get_elf())",
+    "verified": false,
+    "topics": [
+      "elf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Savin1992",
+    "entry": "@article{Savin1992,\n  author  = {Savin, A. and Jepsen, O. and Flad, J. and Andersen, O. K. and Preuss, H. and von Schnering, H. G.},\n  title   = {Electron localization in solid-state structures of the elements: the diamond structure},\n  journal = {Angew. Chem. Int. Ed. Engl.},\n  volume  = {31},\n  pages   = {187--188},\n  year    = {1992},\n  doi     = {10.1002/anie.199201871}\n}",
+    "note": "the ELF as the kinetic energy density less its von Weizsaecker part over the uniform-gas value, per spin channel (atoms.get_elf())",
+    "verified": false,
+    "topics": [
+      "elf"
+    ]
   }
 ]

@@ -9,8 +9,8 @@
 //! reproduced: these are the formulas of the Arm build. The default sort is an introsort whose order
 //! among equal keys is part of its result, so [`argsort`] is that algorithm, not a stable sort.
 use super::invalid;
-use crate::Result;
-use num_complex::{Complex32, Complex64};
+use crate::{gemm::Real, Result};
+use num_complex::{Complex, Complex32, Complex64};
 
 /// `np.sum(values)`: the pairwise summation NumPy applies along a contiguous axis (blocks of eight
 /// partial sums up to 128 elements, halves above), not the running sum.
@@ -151,19 +151,25 @@ pub fn percentile(values: &[f64], q: f64) -> Result<f64> {
     })
 }
 
-/// `np.abs(z)` of a contiguous complex128 array: the SIMD magnitude `larger * sqrt(fma(r, r, 1))`
-/// with `r = smaller / larger`, infinite when a part is, NaN when a part is NaN.
-pub fn complex_abs(z: Complex64) -> f64 {
-    let (re, im) = (z.re.abs(), z.im.abs());
-    if re.is_infinite() || im.is_infinite() {
-        return f64::INFINITY;
+/// `np.abs(z)` of a contiguous complex array of either precision: the SIMD magnitude
+/// `larger * sqrt(fma(r, r, 1))` with `r = smaller / larger`, infinite when a part is, NaN when a
+/// part is NaN.
+pub fn complex_abs<T: Real>(z: Complex<T>) -> T {
+    let (re, im) = (z.re.mag(), z.im.mag());
+    let infinite = |x: T| !x.is_finite_value() && x == x;
+    if infinite(re) || infinite(im) {
+        return T::constant(f64::INFINITY);
     }
-    if re.is_nan() || im.is_nan() {
-        return f64::NAN;
+    if re != re || im != im {
+        return T::constant(f64::NAN);
     }
-    let (larger, smaller) = (re.max(im), re.min(im));
-    let ratio = if larger == 0.0 { 0.0 } else { smaller / larger };
-    ratio.mul_add(ratio, 1.0).sqrt() * larger
+    let (larger, smaller) = if re >= im { (re, im) } else { (im, re) };
+    let ratio = if larger == T::ZERO {
+        T::ZERO
+    } else {
+        smaller / larger
+    };
+    nalgebra::ComplexField::mul_add(ratio, ratio, T::ONE).root() * larger
 }
 
 /// `z / x` of a complex128 array by a Python float, as NumPy's complex quotient evaluates it for

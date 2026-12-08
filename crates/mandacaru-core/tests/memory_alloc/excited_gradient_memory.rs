@@ -1,5 +1,5 @@
-//! The two-body density of a Hartree-Fock excited-state gradient (FF-2d,
-//! `molecular::excitations::two_body`): the Coulomb forms of
+//! The two-body density of a Hartree-Fock excited-state gradient
+//! (`molecular::excitations::two_body`): the Coulomb forms of
 //! `C[D, D] + C[D, P] + C[P, D] + 2 C[T, T] + 2 C[iT', iT']` reproduce the dense `m^4` density they
 //! replace, and they hold `forms x m` numbers, not `m^4` and not an `m^2 x m^2` eigenproblem.
 //!

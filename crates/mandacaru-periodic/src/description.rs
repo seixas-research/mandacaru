@@ -182,6 +182,43 @@ impl Recipe {
         })
     }
 
+    /// The bytes [`Recipe::parse`] will hold and take on the way, read from the block as it is
+    /// (no allocation): the basis size's text, the moments, and the copy of the element recipes
+    /// (the map, the list it is collected through, and every key and value in it). A recipe is a
+    /// per-atom fact, so a list of moments and a map of element recipes longer than the atom list
+    /// (an element is at least one atom) cannot be what a setup wrote and are refused before
+    /// anything is copied.
+    fn bytes(value: &Value, atoms: usize) -> Result<usize> {
+        if value.is_null() {
+            return Ok(0);
+        }
+        let moments = value["moments"].as_array().map_or(0, Vec::len);
+        let recipes = value["recipes"].as_object().map_or(0, serde_json::Map::len);
+        for (what, count) in [("moments", moments), ("element recipes", recipes)] {
+            if count > atoms {
+                return Err(invalid(format!(
+                    "the setup block: recipe lists {count} {what} for {atoms} atoms"
+                )));
+            }
+        }
+        let held = match &value["recipes"] {
+            Value::Object(_) => {
+                // The map is collected through a list of its entries first.
+                let entry = std::mem::size_of::<(String, Value)>();
+                sum(&[
+                    value_heap(&value["recipes"], 0)?,
+                    product(&[recipes, entry])?,
+                ])?
+            }
+            _ => 0,
+        };
+        sum(&[
+            value["basis_size"].as_str().map_or(0, str::len),
+            product(&[moments, std::mem::size_of::<f64>()])?,
+            held,
+        ])
+    }
+
     fn parse(value: &Value) -> Result<Self> {
         let mesh = match &value["mesh"] {
             Value::Null => None,
@@ -322,6 +359,55 @@ fn sum(parts: &[usize]) -> Result<usize> {
         .ok_or(Error::Overflow)
 }
 
+/// Nesting `serde_json` itself accepts when it reads a file; deeper values are not a snapshot's.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// A bound on the heap of a `BTreeMap<String, Value>` of `entries` entries, the keys' and values'
+/// own heaps apart: its nodes hold at most 11 entries and 12 child links, at least 5 entries
+/// each (but the root), and the internal nodes are fewer than the leaves.
+fn map_bytes(entries: usize) -> Result<usize> {
+    const NODE_ENTRIES: usize = 11;
+    const MIN_ENTRIES: usize = 5;
+    if entries == 0 {
+        return Ok(0);
+    }
+    let word = std::mem::size_of::<usize>();
+    let entry = std::mem::size_of::<String>() + std::mem::size_of::<Value>();
+    let node = sum(&[
+        product(&[NODE_ENTRIES, entry])?,
+        product(&[NODE_ENTRIES + 1, word])?,
+        2 * word,
+    ])?;
+    product(&[2 * entries.div_ceil(MIN_ENTRIES), node])
+}
+
+/// The heap of a clone of `value` (its own `size_of` apart), counted without allocating.
+fn value_heap(value: &Value, depth: usize) -> Result<usize> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(invalid(
+            "the setup block: a recipe is nested deeper than a file can be",
+        ));
+    }
+    match value {
+        Value::String(text) => Ok(text.len()),
+        Value::Array(items) => {
+            let mut total = product(&[items.len(), std::mem::size_of::<Value>()])?;
+            for item in items {
+                total = sum(&[total, value_heap(item, depth + 1)?])?;
+            }
+            Ok(total)
+        }
+        Value::Object(map) => {
+            let mut total = map_bytes(map.len())?;
+            for (key, item) in map {
+                total = sum(&[total, key.len(), value_heap(item, depth + 1)?])?;
+            }
+            Ok(total)
+        }
+        _ => Ok(0),
+    }
+}
+
 /// The bytes `Description::parse` will hold, read from the lengths of the arrays the file already
 /// contains (no allocation), after the checks that need only those lengths. A count the file
 /// declares is bounded by what the arrays hold: functions by the crystal's `m`, projectors by its
@@ -422,6 +508,7 @@ fn declared_bytes(
         basis,
         product(&[channels, std::mem::size_of::<(usize, usize, i32)>()])?,
         group,
+        Recipe::bytes(&block["recipe"], atoms)?,
     ])
 }
 

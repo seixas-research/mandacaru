@@ -45,8 +45,10 @@ fn matrix<'py>(py: Python<'py>, value: &nalgebra::DMatrix<C64>) -> PyResult<Arra
 }
 mod integrals;
 mod model;
+mod single;
 pub use integrals::PyIntegrals;
 pub use model::PyModel;
+pub use single::{PyIntegralsF32, PyMeanFieldF32};
 
 #[pyclass(name = "MolecularHandover", module = "mandacaru._native", frozen)]
 pub struct PyHandover {
@@ -271,6 +273,9 @@ impl PyMeanField {
         hessian: Option<PyReadonlyArray2<'_, f64>>,
     ) -> PyResult<PyHandover> {
         use mandacaru_quantum::{transfer, transfer::Frame};
+        let problem_f64 = problem
+            .inner
+            .float64("the handover of an ansatz to another geometry")?;
         let hessian: Option<Vec<f64>> = hessian.map(|h| h.as_array().iter().copied().collect());
         let inner = py
             .detach(|| {
@@ -279,7 +284,7 @@ impl PyMeanField {
                         integrals: &self.integrals,
                         reference: &self.inner,
                         model: model.inner(),
-                        problem: &problem.inner,
+                        problem: problem_f64,
                     },
                     &indices,
                     &parameters,
@@ -302,6 +307,9 @@ impl PyMeanField {
         threshold: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
         use mandacaru_quantum::{transfer, transfer::Frame};
+        let problem_f64 = problem
+            .inner
+            .float64("the handover of an ansatz to another geometry")?;
         let seed = py
             .detach(|| {
                 transfer::carry(
@@ -310,7 +318,7 @@ impl PyMeanField {
                         integrals: &self.integrals,
                         reference: &self.inner,
                         model: model.inner(),
-                        problem: &problem.inner,
+                        problem: problem_f64,
                     },
                     threshold,
                 )
@@ -348,6 +356,9 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let problem_f64 = problem
+            .inner
+            .float64("the Lagrangian force and stress of a variational state")?;
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
@@ -370,7 +381,7 @@ impl PyMeanField {
                     &self.integrals,
                     &self.inner,
                     model.inner(),
-                    &problem.inner,
+                    problem_f64,
                     values.as_slice(),
                     &mandacaru_quantum::response::Options {
                         ansatz,
@@ -396,6 +407,9 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let problem_f64 = problem
+            .inner
+            .float64("the Lagrangian force and stress of a variational state")?;
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
@@ -418,7 +432,7 @@ impl PyMeanField {
                     &self.integrals,
                     &self.inner,
                     model.inner(),
-                    &problem.inner,
+                    problem_f64,
                     values.as_slice(),
                     &mandacaru_quantum::response::Options {
                         ansatz,
@@ -446,6 +460,9 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let problem_f64 = problem
+            .inner
+            .float64("the Lagrangian force and stress of a variational state")?;
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
@@ -468,7 +485,7 @@ impl PyMeanField {
                     &self.integrals,
                     &self.inner,
                     model.inner(),
-                    &problem.inner,
+                    problem_f64,
                     values.as_slice(),
                     &mandacaru_quantum::response::SubspaceOptions {
                         weights: &weights,
@@ -496,6 +513,9 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let problem_f64 = problem
+            .inner
+            .float64("the Lagrangian force and stress of a variational state")?;
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
             problem,
@@ -518,7 +538,7 @@ impl PyMeanField {
                     &self.integrals,
                     &self.inner,
                     model.inner(),
-                    &problem.inner,
+                    problem_f64,
                     values.as_slice(),
                     &mandacaru_quantum::response::SubspaceOptions {
                         weights: &weights,
@@ -772,6 +792,24 @@ impl PyMeanField {
         index: usize,
         component: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if let Some(quantity) =
+            quantity.filter(|q| mandacaru_molecular::observables::kinetic::is_kinetic(q))
+        {
+            // The field of the reference's own orbitals: an option that selects orbitals or a
+            // component has nothing to select, so it is refused rather than ignored.
+            for (name, set) in [
+                ("index", index != 0),
+                ("component", component != "auto"),
+                ("active", active.is_some()),
+                ("frozen", !frozen.is_empty()),
+            ] {
+                if set {
+                    return Err(PyValueError::new_err(format!(
+                        "{quantity} is the field of the reference's orbitals and takes no `{name}` option"
+                    )));
+                }
+            }
+        }
         let (active, frozen, rotation, gamma) =
             self.prepare_active_density(gamma, active, frozen, model)?;
         let grid = grid.map_or(&self.integrals.grid, |grid| &grid.inner);
@@ -787,6 +825,20 @@ impl PyMeanField {
                 let analysis = observables::analyze(&self.integrals, &self.inner, input)?;
                 let field = quantity
                     .map(|quantity| {
+                        if observables::kinetic::is_kinetic(quantity) {
+                            if gamma.is_some() {
+                                return Err(mandacaru_math::Error::Invalid(format!(
+                                    "{quantity} is the field of a mean-field state's orbitals: use \
+                                     method=\"dft\" (or \"rhf\", \"uhf\"), not a correlated state"
+                                )));
+                            }
+                            return observables::kinetic::sample(
+                                &self.integrals,
+                                &self.inner,
+                                grid,
+                                quantity,
+                            );
+                        }
                         observables::sample(
                             &self.integrals,
                             &analysis,
@@ -823,6 +875,11 @@ impl PyMeanField {
             out.set_item("component", field.component)?;
             out.set_item("augmentation_charge", field.augmentation_charge)?;
             out.set_item("n_electrons", field.electrons)?;
+            out.set_item(
+                "units",
+                mandacaru_molecular::observables::field_units(quantity.unwrap_or("density"))
+                    .map_err(error)?,
+            )?;
             out.set_item(
                 "charges",
                 self.integrals.corrections.as_ref().map_or_else(

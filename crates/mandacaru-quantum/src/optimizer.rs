@@ -1,8 +1,11 @@
-//! Native optimizers for unconstrained variational parameters.
+//! Native optimizers for unconstrained variational parameters, generic over the real type `T` of
+//! the objective: the parameters, the energies, the gradients, the curvature estimate and every
+//! test are of that one type.
 mod conjugate;
 mod derivative_free;
 mod sequential;
 mod stochastic;
+use mandacaru_algebra::Scalar;
 use mandacaru_math::{product, Context, Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,16 +61,15 @@ impl Method {
     }
 }
 
-/// Convergence tolerance of every method when `Options::tolerance` is `None`
-/// (SPSA is the exception: `None` disables its convergence test).
-pub const DEFAULT_TOLERANCE: f64 = 1e-9;
-
+/// What the caller asks of an optimizer. The settings are numbers the caller wrote (a Python
+/// float): each enters a run of the real type `T` once, through `Real::constant`, and a tolerance
+/// the type cannot resolve is raised to its floor ([`mandacaru_algebra::amplitude::floors`]).
 #[derive(Clone, Debug)]
 pub struct Options {
     pub method: Method,
     pub max_iterations: usize,
     pub max_evaluations: usize,
-    /// `None` means the method default ([`DEFAULT_TOLERANCE`]); for SPSA it
+    /// `None` means the method default (`Scalar::OPTIMIZER_TOLERANCE`); for SPSA it
     /// disables the five-calm-steps test so the run uses its whole iteration
     /// budget.
     pub tolerance: Option<f64>,
@@ -84,7 +86,7 @@ impl Default for Options {
             method: Method::Bfgs,
             max_iterations: 300,
             max_evaluations: 5000,
-            tolerance: Some(DEFAULT_TOLERANCE),
+            tolerance: Some(1e-9),
             seed: 0,
             track_best: true,
             patience: 5,
@@ -93,16 +95,34 @@ impl Default for Options {
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
-        if self.max_evaluations == 0 || self.tolerance.is_some_and(|t| !t.is_finite() || t <= 0.) {
+        if self.max_evaluations == 0
+            || self.tolerance.is_some_and(|t| !t.is_finite() || t <= 0.)
+        {
             return Err(Error::Invalid(
                 "optimizer needs positive finite tolerance and evaluation budget".into(),
             ));
         }
         Ok(())
     }
-    /// The tolerance a method that always tests convergence uses.
-    fn tolerance_or_default(&self) -> f64 {
-        self.tolerance.unwrap_or(DEFAULT_TOLERANCE)
+    /// The tolerance a method that always tests convergence uses, in the type of the run: the
+    /// default of the type, or the setting rounded once and raised to the type's floor.
+    fn tolerance_or_default<T: Scalar>(&self) -> T {
+        match self.tolerance {
+            None => T::OPTIMIZER_TOLERANCE,
+            Some(tolerance) => larger(
+                T::constant(tolerance),
+                mandacaru_algebra::amplitude::floors::<T>().energy,
+            ),
+        }
+    }
+    /// The tolerance of SPSA's calm-step test, `None` when the test is off.
+    fn calm_tolerance<T: Scalar>(&self) -> Option<T> {
+        self.tolerance.map(|t| {
+            larger(
+                T::constant(t),
+                mandacaru_algebra::amplitude::floors::<T>().energy,
+            )
+        })
     }
     /// Most objective evaluations the method can request, or `None` when an
     /// objective call is not one energy evaluation (gradient methods).
@@ -118,10 +138,10 @@ impl Options {
         }
     }
 }
-pub struct Outcome {
-    pub parameters: Vec<f64>,
-    pub energy: f64,
-    pub history: Vec<f64>,
+pub struct Outcome<T: Scalar = f64> {
+    pub parameters: Vec<T>,
+    pub energy: T,
+    pub history: Vec<T>,
     pub steps: usize,
     pub success: bool,
     pub message: String,
@@ -134,13 +154,32 @@ pub struct Outcome {
     /// [`Method::carries_curvature`]); `None` for every other method and for an interrupted
     /// run. A caller that re-optimizes the same parameters after growing them hands it back
     /// through [`minimize_from`] instead of starting from the identity.
-    pub hessian: Option<Vec<f64>>,
+    pub hessian: Option<Vec<T>>,
 }
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+/// `sum a b`, from the initial value `-0` the standard library's sum of reals starts at.
+fn dot<T: Scalar>(a: &[T], b: &[T]) -> T {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| *a * *b)
+        .fold(-T::ZERO, |sum, term| sum + term)
 }
-fn validate(energy: f64, gradient: &[f64], n: usize) -> Result<()> {
-    if !energy.is_finite() || gradient.len() != n || gradient.iter().any(|g| !g.is_finite()) {
+/// The larger of two numbers that are not NaN.
+pub(crate) fn larger<T: Scalar>(a: T, b: T) -> T {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+/// The largest magnitude of `values`, at least zero.
+pub(crate) fn max_magnitude<T: Scalar>(values: &[T]) -> T {
+    values.iter().fold(T::ZERO, |a, g| larger(a, g.mag()))
+}
+fn validate<T: Scalar>(energy: T, gradient: &[T], n: usize) -> Result<()> {
+    if !energy.is_finite_value()
+        || gradient.len() != n
+        || gradient.iter().any(|g| !g.is_finite_value())
+    {
         Err(Error::Kernel(
             "objective returned nonfinite or inconsistent energy/gradient".into(),
         ))
@@ -157,31 +196,31 @@ fn validate(energy: f64, gradient: &[f64], n: usize) -> Result<()> {
 /// state the energy left behind, by the very code an eager evaluation runs, and a rejected
 /// point's is never computed. The `history` of an [`Outcome`] still holds one energy per
 /// evaluation: an entry no longer implies that a gradient was computed.
-pub struct Probe<'p> {
-    pub energy: f64,
-    gradient: Gradient<'p>,
+pub struct Probe<'p, T: Scalar = f64> {
+    pub energy: T,
+    gradient: Gradient<'p, T>,
 }
-enum Gradient<'p> {
-    Ready(Vec<f64>),
-    Deferred(Box<dyn FnOnce() -> Result<Vec<f64>> + 'p>),
+enum Gradient<'p, T: Scalar> {
+    Ready(Vec<T>),
+    Deferred(Box<dyn FnOnce() -> Result<Vec<T>> + 'p>),
 }
-impl<'p> Probe<'p> {
+impl<'p, T: Scalar> Probe<'p, T> {
     /// An evaluation whose gradient is already known.
-    pub fn ready(energy: f64, gradient: Vec<f64>) -> Self {
+    pub fn ready(energy: T, gradient: Vec<T>) -> Self {
         Self {
             energy,
             gradient: Gradient::Ready(gradient),
         }
     }
     /// An evaluation whose gradient `gradient` computes on demand (at most once).
-    pub fn deferred(energy: f64, gradient: impl FnOnce() -> Result<Vec<f64>> + 'p) -> Self {
+    pub fn deferred(energy: T, gradient: impl FnOnce() -> Result<Vec<T>> + 'p) -> Self {
         Self {
             energy,
             gradient: Gradient::Deferred(Box::new(gradient)),
         }
     }
     /// The same evaluation with `map` applied to its gradient (a block of the parameters).
-    pub fn map_gradient(self, map: impl FnOnce(Vec<f64>) -> Vec<f64> + 'p) -> Self {
+    pub fn map_gradient(self, map: impl FnOnce(Vec<T>) -> Vec<T> + 'p) -> Self {
         let energy = self.energy;
         Self {
             energy,
@@ -194,30 +233,30 @@ impl<'p> Probe<'p> {
         }
     }
     /// The gradient, computed now if it was deferred.
-    pub fn into_gradient(self) -> Result<Vec<f64>> {
+    pub fn into_gradient(self) -> Result<Vec<T>> {
         match self.gradient {
             Gradient::Ready(g) => Ok(g),
             Gradient::Deferred(compute) => compute(),
         }
     }
     /// The energy, which must be finite.
-    fn checked_energy(&self) -> Result<f64> {
+    fn checked_energy(&self) -> Result<T> {
         validate(self.energy, &[], 0)?;
         Ok(self.energy)
     }
     /// The gradient of `n` parameters, which must be finite.
-    fn checked_gradient(self, n: usize) -> Result<Vec<f64>> {
+    fn checked_gradient(self, n: usize) -> Result<Vec<T>> {
         let gradient = self.into_gradient()?;
-        validate(0., &gradient, n)?;
+        validate(T::ZERO, &gradient, n)?;
         Ok(gradient)
     }
 }
 /// A closure that returns the energy and the gradient together, as a [`Probe`] whose gradient is
 /// ready. It is checked at every call, whether or not the method reads the gradient, as it
 /// always was.
-fn eager<'p>(
-    mut objective: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
-) -> impl FnMut(&[f64]) -> Result<Probe<'p>> {
+fn eager<'p, T: Scalar>(
+    mut objective: impl FnMut(&[T]) -> Result<(T, Vec<T>)>,
+) -> impl FnMut(&[T]) -> Result<Probe<'p, T>> {
     move |x| {
         let (energy, gradient) = objective(x)?;
         validate(energy, &gradient, x.len())?;
@@ -226,20 +265,20 @@ fn eager<'p>(
 }
 /// A trial point's [`Probe`] whose gradient a line search reads at most when a test needs it, and
 /// then once: the first read computes it, later reads and the final hand-over reuse it.
-struct Pending<'p> {
-    probe: Option<Probe<'p>>,
-    gradient: Option<Vec<f64>>,
+struct Pending<'p, T: Scalar> {
+    probe: Option<Probe<'p, T>>,
+    gradient: Option<Vec<T>>,
     n: usize,
 }
-impl<'p> Pending<'p> {
-    fn new(probe: Probe<'p>, n: usize) -> Self {
+impl<'p, T: Scalar> Pending<'p, T> {
+    fn new(probe: Probe<'p, T>, n: usize) -> Self {
         Self {
             probe: Some(probe),
             gradient: None,
             n,
         }
     }
-    fn gradient(&mut self) -> Result<&[f64]> {
+    fn gradient(&mut self) -> Result<&[T]> {
         if self.gradient.is_none() {
             let probe = self.probe.take().ok_or_else(|| {
                 Error::Invalid("optimizer probe has already been consumed".into())
@@ -250,7 +289,7 @@ impl<'p> Pending<'p> {
             .as_deref()
             .ok_or_else(|| Error::Invalid("optimizer gradient was not computed".into()))
     }
-    fn into_gradient(mut self) -> Result<Vec<f64>> {
+    fn into_gradient(mut self) -> Result<Vec<T>> {
         self.gradient()?;
         self.gradient
             .take()
@@ -262,37 +301,37 @@ impl<'p> Pending<'p> {
 /// completed evaluations is returned with `success == false`, `interrupted`
 /// set and `steps == 0` (the loop was cut short). When no evaluation
 /// completed there is no best point and the error propagates.
-pub fn minimize_interruptible(
+pub fn minimize_interruptible<T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    objective: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
-) -> Result<Outcome> {
+    objective: impl FnMut(&[T]) -> Result<(T, Vec<T>)>,
+) -> Result<Outcome<T>> {
     minimize_interruptible_from(ctx, initial, options, None, objective)
 }
 /// [`minimize_interruptible`] starting from a Hessian approximation (see [`minimize_from`]).
-pub fn minimize_interruptible_from(
+pub fn minimize_interruptible_from<T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    hessian: Option<&[f64]>,
-    objective: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
-) -> Result<Outcome> {
+    hessian: Option<&[T]>,
+    objective: impl FnMut(&[T]) -> Result<(T, Vec<T>)>,
+) -> Result<Outcome<T>> {
     minimize_interruptible_deferred_from(ctx, initial, options, hessian, eager(objective))
 }
 /// [`minimize_interruptible_from`] for an objective that defers its gradient ([`Probe`]).
-pub fn minimize_interruptible_deferred_from<'p>(
+pub fn minimize_interruptible_deferred_from<'p, T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    hessian: Option<&[f64]>,
-    mut objective: impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Outcome> {
-    let mut best: Option<(Vec<f64>, f64)> = None;
+    hessian: Option<&[T]>,
+    mut objective: impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Outcome<T>> {
+    let mut best: Option<(Vec<T>, T)> = None;
     let mut history = Vec::new();
     let result = minimize_deferred_from(ctx, initial, options, hessian, |x| {
         let probe = objective(x)?;
-        if probe.energy.is_finite() {
+        if probe.energy.is_finite_value() {
             history.push(probe.energy);
             if best.as_ref().is_none_or(|(_, e)| probe.energy < *e) {
                 best = Some((x.to_vec(), probe.energy));
@@ -314,38 +353,38 @@ pub fn minimize_interruptible_deferred_from<'p>(
         (result, _) => result,
     }
 }
-pub fn minimize(
+pub fn minimize<T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    objective: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
-) -> Result<Outcome> {
+    objective: impl FnMut(&[T]) -> Result<(T, Vec<T>)>,
+) -> Result<Outcome<T>> {
     minimize_from(ctx, initial, options, None, objective)
 }
 /// [`minimize`] from a given curvature estimate, row-major `n x n` with `n = initial.len()` (an
 /// [`Outcome::hessian`] of the same method, extended by the caller for any parameter it
 /// appended). Only SLSQP (Hessian) and BFGS (inverse Hessian) keep one: another method given
 /// one raises rather than ignoring it.
-pub fn minimize_from(
+pub fn minimize_from<T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    hessian: Option<&[f64]>,
-    objective: impl FnMut(&[f64]) -> Result<(f64, Vec<f64>)>,
-) -> Result<Outcome> {
+    hessian: Option<&[T]>,
+    objective: impl FnMut(&[T]) -> Result<(T, Vec<T>)>,
+) -> Result<Outcome<T>> {
     minimize_deferred_from(ctx, initial, options, hessian, eager(objective))
 }
 /// [`minimize_from`] for an objective that defers its gradient ([`Probe`]): the one body every
 /// closure form runs. The gradient of a point is computed only where the method reads it.
-pub fn minimize_deferred_from<'p>(
+pub fn minimize_deferred_from<'p, T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    hessian: Option<&[f64]>,
-    mut objective: impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Outcome> {
+    hessian: Option<&[T]>,
+    mut objective: impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Outcome<T>> {
     options.validate()?;
-    if initial.iter().any(|t| !t.is_finite()) {
+    if initial.iter().any(|t| !t.is_finite_value()) {
         return Err(Error::Invalid("initial parameters must be finite".into()));
     }
     if hessian.is_some() && !options.method.carries_curvature() {
@@ -364,18 +403,19 @@ pub fn minimize_deferred_from<'p>(
     }
     let limited_memory = options.method == Method::Lbfgs;
     let n = initial.len();
-    let _workspace = ctx.reserve(product(&[n, 8, 12])?)?;
-    let _history = ctx.reserve(product(&[options.max_evaluations, 8])?)?;
+    let scalar = std::mem::size_of::<T>();
+    let _workspace = ctx.reserve(product(&[n, scalar, 12])?)?;
+    let _history = ctx.reserve(product(&[options.max_evaluations, scalar])?)?;
     let _corrections = ctx.reserve(if limited_memory {
-        product(&[n, 20, 8])?
+        product(&[n, 20, scalar])?
     } else {
         0
     })?;
-    let mut corrections: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
-    let mut inverse = ctx.allocate::<f64>(if limited_memory { 0 } else { product(&[n, n])? })?;
+    let mut corrections: Vec<(Vec<T>, Vec<T>, T)> = Vec::new();
+    let mut inverse = ctx.allocate::<T>(if limited_memory { 0 } else { product(&[n, n])? })?;
     match hessian {
         Some(values) => {
-            if values.len() != n * n || values.iter().any(|v| !v.is_finite()) {
+            if values.len() != n * n || values.iter().any(|v| !v.is_finite_value()) {
                 return Err(Error::Invalid(
                     "the carried inverse Hessian must be finite and n x n for the n parameters"
                         .into(),
@@ -385,7 +425,7 @@ pub fn minimize_deferred_from<'p>(
         }
         None => {
             for k in 0..if limited_memory { 0 } else { n } {
-                inverse.as_mut_slice()[k * n + k] = 1.;
+                inverse.as_mut_slice()[k * n + k] = T::ONE;
             }
         }
     }
@@ -398,7 +438,7 @@ pub fn minimize_deferred_from<'p>(
     let mut reset_after_failure = false;
     let mut message = "iteration budget exhausted".to_owned();
     loop {
-        let max_gradient = gradient.iter().fold(0f64, |a, g| a.max(g.abs()));
+        let max_gradient = max_magnitude(&gradient);
         if max_gradient <= options.tolerance_or_default() {
             return Ok(Outcome {
                 parameters: x,
@@ -422,22 +462,22 @@ pub fn minimize_deferred_from<'p>(
             let mut q = gradient.clone();
             let mut alphas = Vec::new();
             for (s, y, sy) in corrections.iter().rev() {
-                let alpha = dot(s, &q) / sy;
+                let alpha = dot(s, &q) / *sy;
                 alphas.push(alpha);
                 for (q, y) in q.iter_mut().zip(y) {
-                    *q -= alpha * y;
+                    *q -= alpha * *y;
                 }
             }
             if let Some((_, y, sy)) = corrections.last() {
-                let scale = sy / dot(y, y);
+                let scale = *sy / dot(y, y);
                 for q in &mut q {
                     *q *= scale;
                 }
             }
             for ((s, y, sy), alpha) in corrections.iter().zip(alphas.into_iter().rev()) {
-                let beta = dot(y, &q) / sy;
+                let beta = dot(y, &q) / *sy;
                 for (q, s) in q.iter_mut().zip(s) {
-                    *q += s * (alpha - beta);
+                    *q += *s * (alpha - beta);
                 }
             }
             q.into_iter().map(|q| -q).collect()
@@ -446,18 +486,18 @@ pub fn minimize_deferred_from<'p>(
                 .map(|i| -dot(&inverse.as_slice()[i * n..(i + 1) * n], &gradient))
                 .collect()
         };
-        if dot(&direction, &gradient) >= -1e-14 * dot(&gradient, &gradient) {
-            direction = gradient.iter().map(|g| -g).collect();
-            inverse.as_mut_slice().fill(0.);
+        if dot(&direction, &gradient) >= -T::constant(1e-14) * dot(&gradient, &gradient) {
+            direction = gradient.iter().map(|g| -*g).collect();
+            inverse.as_mut_slice().fill(T::ZERO);
             corrections.clear();
             for k in 0..if limited_memory { 0 } else { n } {
-                inverse.as_mut_slice()[k * n + k] = 1.;
+                inverse.as_mut_slice()[k * n + k] = T::ONE;
             }
         }
         let slope = dot(&direction, &gradient);
-        let mut alpha = 1.;
+        let mut alpha = T::ONE;
         let mut accepted = None;
-        let mut lower = 0.;
+        let mut lower = T::ZERO;
         let mut upper = None;
         let mut lower_value = energy;
         for _ in 0..60 {
@@ -467,12 +507,12 @@ pub fn minimize_deferred_from<'p>(
             let trial: Vec<_> = x
                 .iter()
                 .zip(&direction)
-                .map(|(x, p)| x + alpha * p)
+                .map(|(x, p)| *x + alpha * *p)
                 .collect();
             let probe = objective(&trial)?;
             let value = probe.checked_energy()?;
             history.push(value);
-            let noise = 4. * f64::EPSILON * energy.abs().max(1.);
+            let noise = T::constant(4.) * T::EPS * larger(energy.mag(), T::ONE);
             // The gradient is computed where a test first reads it, and not for a trial that the
             // energy alone sends to `upper`.
             let mut pending = Pending::new(probe, n);
@@ -481,41 +521,45 @@ pub fn minimize_deferred_from<'p>(
             // analytic directional derivatives do. This accepts a step,
             // never a convergence certificate; the requested gradient
             // tolerance remains the sole successful stopping test.
-            if value <= energy + 1e-12 * energy.abs().max(1.) {
+            if value <= energy + T::constant(1e-12) * larger(energy.mag(), T::ONE) {
                 let derivative = dot(pending.gradient()?, &direction);
-                if derivative >= 0.9 * slope && derivative <= (2e-4 - 1.) * slope {
+                if derivative >= T::constant(0.9) * slope
+                    && derivative <= (T::constant(2e-4) - T::ONE) * slope
+                {
                     accepted = Some((trial, value, pending.into_gradient()?));
                     break;
                 }
             }
-            if value > energy + 1e-4 * alpha * slope + noise
-                || (lower > 0. && value >= lower_value + noise)
+            if value > energy + T::constant(1e-4) * alpha * slope + noise
+                || (lower > T::ZERO && value >= lower_value + noise)
             {
                 upper = Some(alpha);
             } else {
                 let derivative = dot(pending.gradient()?, &direction);
-                if derivative.abs() <= -0.9 * slope {
+                if derivative.mag() <= -T::constant(0.9) * slope {
                     accepted = Some((trial, value, pending.into_gradient()?));
                     break;
                 }
-                if derivative >= 0. {
+                if derivative >= T::ZERO {
                     upper = Some(alpha);
                 } else {
                     lower = alpha;
                     lower_value = value;
                 }
             }
-            let next_alpha = upper.map_or(alpha * 2., |high| 0.5 * (lower + high));
-            if next_alpha == alpha || !next_alpha.is_finite() {
+            let next_alpha = upper.map_or(alpha * T::constant(2.), |high| {
+                T::constant(0.5) * (lower + high)
+            });
+            if next_alpha == alpha || !next_alpha.is_finite_value() {
                 break;
             }
             alpha = next_alpha;
         }
         let Some((next, value, g)) = accepted else {
             if !reset_after_failure && history.len() < options.max_evaluations {
-                inverse.as_mut_slice().fill(0.);
+                inverse.as_mut_slice().fill(T::ZERO);
                 for k in 0..if limited_memory { 0 } else { n } {
-                    inverse.as_mut_slice()[k * n + k] = 1.;
+                    inverse.as_mut_slice()[k * n + k] = T::ONE;
                 }
                 corrections.clear();
                 reset_after_failure = true;
@@ -526,15 +570,15 @@ pub fn minimize_deferred_from<'p>(
             } else {
                 format!(
                     "line search failed (max gradient {:.3e})",
-                    gradient.iter().map(|g| g.abs()).fold(0., f64::max)
+                    max_magnitude(&gradient).report()
                 )
             };
             break;
         };
-        let s: Vec<_> = next.iter().zip(&x).map(|(a, b)| a - b).collect();
-        let y: Vec<_> = g.iter().zip(&gradient).map(|(a, b)| a - b).collect();
+        let s: Vec<_> = next.iter().zip(&x).map(|(a, b)| *a - *b).collect();
+        let y: Vec<_> = g.iter().zip(&gradient).map(|(a, b)| *a - *b).collect();
         let sy = dot(&s, &y);
-        if sy > 1e-12 * dot(&s, &s).sqrt() * dot(&y, &y).sqrt() {
+        if sy > T::constant(1e-12) * dot(&s, &s).root() * dot(&y, &y).root() {
             if limited_memory {
                 if corrections.len() == 10 {
                     corrections.remove(0);
@@ -544,7 +588,7 @@ pub fn minimize_deferred_from<'p>(
                 let hy: Vec<_> = (0..n)
                     .map(|i| dot(&inverse.as_slice()[i * n..(i + 1) * n], &y))
                     .collect();
-                let factor = (1. + dot(&y, &hy) / sy) / sy;
+                let factor = (T::ONE + dot(&y, &hy) / sy) / sy;
                 for i in 0..n {
                     for j in 0..n {
                         inverse.as_mut_slice()[i * n + j] +=

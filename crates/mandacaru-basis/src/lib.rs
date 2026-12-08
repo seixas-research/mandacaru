@@ -364,6 +364,7 @@ impl Basis {
             return Err(invalid("basis specification exceeds the 1 MiB input limit"));
         }
         let _input = ctx.reserve(product(&[spec.len(), 32])?)?;
+        let _stage = ctx.stage("basis build");
         let spec: Value = serde_json::from_str(spec)
             .map_err(|e| invalid(format!("invalid basis specification: {e}")))?;
         let name = spec["name"]
@@ -578,6 +579,7 @@ impl Basis {
         grid: &SpatialGrid,
         precision: mandacaru_math::storage::Precision,
     ) -> Result<mandacaru_math::storage::RealSamples> {
+        let _stage = ctx.stage("basis samples");
         let g = grid.index.points();
         let mut out = mandacaru_math::storage::RealSamples::zeros(
             ctx,

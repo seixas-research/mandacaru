@@ -26,9 +26,19 @@ rustfft.workspace = true
 libm.workspace = true
 rayon.workspace = true
 
+[features]
+# Builds the MPI parity program (`examples/mpi_parity`) over the MPI backend of the transport
+# crate. Off by default; the wheel build never enables it.
+mpi = ["mandacaru-transport/mpi"]
+
 [[bench]]
 name = "vasqa_bench"
 harness = false
+
+[[example]]
+name = "mpi_parity"
+path = "examples/mpi_parity/main.rs"
+required-features = ["mpi"]
 
 [lints]
 workspace = true

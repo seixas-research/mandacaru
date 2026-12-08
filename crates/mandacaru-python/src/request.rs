@@ -123,6 +123,27 @@ impl PySession {
             }
         };
         let capability = methods::resolve(&name).map_err(raise)?;
+        // A calculation joins the group of the launch it runs in (`mpiexec`, a batch scheduler):
+        // the ranks come from the launcher and from no option. The node's memory is the
+        // calculation's `memory_limit_bytes` and a rank's processors are its `threads`: one when
+        // `parallelization` names a layout without them, the automatic count when it is omitted.
+        let given = |option: &str, key: &str| -> Option<usize> {
+            options
+                .get_item(option)
+                .ok()
+                .flatten()
+                .and_then(|value| value.get_item(key).ok())
+                .and_then(|value| value.extract::<usize>().ok())
+        };
+        let layout_named = options
+            .get_item("parallelization")?
+            .is_some_and(|layout| !layout.is_none());
+        crate::group::join_group(
+            options.py(),
+            given("resources", "memory_limit_bytes")
+                .unwrap_or(crate::group::DEFAULT_NODE_MEMORY_BYTES),
+            layout_named.then(|| given("parallelization", "threads").unwrap_or(1)),
+        )?;
         let mut changed = Vec::new();
         for (option, _) in request::scoped_options() {
             let given = options.get_item(option)?;
@@ -214,8 +235,6 @@ impl PySession {
         &self,
         py: Python<'py>,
         optimizer: &Bound<'py, PyAny>,
-        precision: &str,
-        execute_circuits: bool,
         shots: f64,
         convergence: &Bound<'py, PyDict>,
     ) -> PyResult<Bound<'py, PyDict>> {
@@ -248,9 +267,6 @@ impl PySession {
         let convergence = entries(convergence.as_any())?;
         let config = request::optimizer(OptimizerRequest {
             requested,
-            precision,
-            capability: self.capability,
-            execute_circuits,
             shots,
             convergence: &convergence,
         })
@@ -545,6 +561,33 @@ impl PySession {
         request::checkpoint_every(&v, !checkpoint.is_none()).map_err(raise)
     }
 
+    /// The checkpoint arguments of a self-consistent-field run: the file the run writes, the
+    /// steps between two writes and the file it resumes from, for the classical methods; empty
+    /// for a quantum method, whose `checkpoint` and `resume` are the wavefunction files.
+    #[staticmethod]
+    fn scf_checkpoint<'py>(
+        py: Python<'py>,
+        quantum: bool,
+        checkpoint: &Bound<'py, PyAny>,
+        every: Option<i64>,
+        resume: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        if quantum {
+            return Ok(out);
+        }
+        if !checkpoint.is_none() {
+            out.set_item("checkpoint", checkpoint.str()?.to_string())?;
+        }
+        if let Some(every) = every {
+            out.set_item("checkpoint_every", every)?;
+        }
+        if !resume.is_none() {
+            out.set_item("resume", resume.str()?.to_string())?;
+        }
+        Ok(out)
+    }
+
     /// The state weights: `num_states` exactly a positive `int`; `n, n - 1, ..., 1` when
     /// `weights` is left out, otherwise one positive finite value per state.
     #[staticmethod]
@@ -655,6 +698,7 @@ impl PySession {
             bands_workers,
             exxdiv_treatment,
             xc,
+            ranks: crate::group::size(),
         })
         .map_err(raise)?;
         Ok(route.as_str())
@@ -668,8 +712,9 @@ impl PySession {
         has_spin_orbit: bool,
         particles: (usize, usize),
         unrestricted: bool,
+        checkpointed: bool,
     ) -> PyResult<(&'static str, Option<String>)> {
-        match lifecycle::resolve_mean_field_route(
+        let route = lifecycle::resolve_mean_field_route(
             self.capability.name,
             has_moment_vectors,
             has_molecular_smearing,
@@ -677,8 +722,18 @@ impl PySession {
             particles,
             unrestricted,
         )
-        .map_err(raise)?
-        {
+        .map_err(raise)?;
+        if checkpointed && !matches!(route, MeanFieldRoute::HartreeFock(_)) {
+            return Err(raise(RequestError::Engine(
+                mandacaru_math::Error::Unsupported(format!(
+                    "method={:?} on this molecule takes a route with no SCF checkpoint: only \
+                     restricted and unrestricted Hartree-Fock ('rhf', 'uhf') and the crystal \
+                     'dft' write and resume one",
+                    self.capability.name
+                )),
+            )));
+        }
+        match route {
             MeanFieldRoute::SpinorNoncollinear => Ok(("spinor_noncollinear", None)),
             MeanFieldRoute::SpinorKohnSham => Ok(("spinor_ks", None)),
             MeanFieldRoute::KohnSham { unrestricted } => Ok((
@@ -711,6 +766,7 @@ impl PySession {
             project_translation_false,
             n_atoms,
             is_paw_basis,
+            ranks: crate::group::size(),
         })
         .map_err(raise)?;
         let out = PyDict::new(py);

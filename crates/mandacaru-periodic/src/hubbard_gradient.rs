@@ -1,4 +1,4 @@
-//! The +U increment of the crystal force and of the strain derivative (HU-10a), with no engine.
+//! The +U increment of the crystal force and of the strain derivative, with no engine.
 //!
 //! # Derivation
 //!

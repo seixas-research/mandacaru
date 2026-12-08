@@ -1,4 +1,4 @@
-//! MG-Q7: Z2 tapering (`quantum::tapering`) on H2, LiH and H2O under every mapping, with the
+//! Z2 tapering (`quantum::tapering`) on H2, LiH and H2O under every mapping, with the
 //! Hamiltonians built here from their real-space integrals (HAO basis, a frozen core and an
 //! active space for LiH and water): the generators found commute with the Hamiltonian, the
 //! tapered Hamiltonian is narrower by exactly their number, the reference determinant has the

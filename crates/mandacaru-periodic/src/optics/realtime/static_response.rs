@@ -1,8 +1,8 @@
 use super::*;
 
-/// The adiabatic ramp of [`Prepared::ramp_response`], the cross-check of the static response
-/// (R9b): `A` rises over `RAMP` a.u. (sin^2), is held for `SETTLE` a.u., and the current is
-/// averaged over the next `AVERAGE` a.u. (the R9b gate's window: 0.23 % on LiH; a 20 a.u. window
+/// The adiabatic ramp of [`Prepared::ramp_response`], the cross-check of the static response:
+/// `A` rises over `RAMP` a.u. (sin^2), is held for `SETTLE` a.u., and the current is
+/// averaged over the next `AVERAGE` a.u. (the window's error is 0.23 % on LiH; a 20 a.u. window
 /// left 1.1 %).
 const RAMP: f64 = 100.;
 const SETTLE: f64 = 20.;
@@ -85,8 +85,8 @@ pub struct StaticResponse {
     /// `N_dia e` (Cartesian).
     pub vector: [f64; 3],
     /// `e . N_dia e` by the energy route: `N - (E(+A_0) + E(-A_0) - 2 E(0)) / A_0^2`, the energy
-    /// of each fixed point with its field terms, flat to second order in `A` for an insulator
-    /// (R9b). Equal to `e . vector` to the `A_0^2` order and the fixed points' tolerance.
+    /// of each fixed point with its field terms, flat to second order in `A` for an insulator.
+    /// Equal to `e . vector` to the `A_0^2` order and the fixed points' tolerance.
     pub energy: f64,
     /// The iterations the slower of the two signs took.
     pub iterations: usize,
@@ -96,10 +96,10 @@ impl Prepared {
     /// The run of `request` from this start; `sampler` gives the band sum on the same mesh. A
     /// DFT+U or meta-GGA crystal with the adiabatic or Hartree kernel first measures its static response
     /// `N_dia e` by self-consistency at `+-A_0` ([`Self::static_response`]; module
-    /// documentation; owner decision Q21a).
+    /// documentation).
     pub fn propagate(&self, sampler: &Sampler<'_>, request: &Request) -> Result<CrystalRealTime> {
         // The kernels with an Im D channel: DFT+U's shell occupations and the meta-GGA current
-        // term of tau~ (TDDFT_PLAN.md 13.5.3: the band sum is exact for a density-only kernel).
+        // term of tau~ (the band sum is exact for a density-only kernel).
         let channel = self.crystal.hubbard.as_ref().is_some_and(|h| h.is_active())
             || mandacaru_models::functional(&self.crystal.functional)?.requires_tau;
         let ramp = channel
@@ -220,7 +220,7 @@ impl Prepared {
     }
 
     /// The static paramagnetic response `N_dia e` along `request`'s direction by self-consistency
-    /// at a fixed field (vera's oracle, R9b): at `A = +-A_0 e` the occupied bands of
+    /// at a fixed field: at `A = +-A_0 e` the occupied bands of
     /// `H_o[D] + A . P_o` of every channel are iterated to a fixed point, and
     /// `N_dia e = -(t(+A_0) - t(-A_0)) / (2 A_0)` with `t_axis = sum_{s,k} w_k tr[D P_o,axis]` and,
     /// for a meta-GGA with a partial core, the exchange-correlation current `dE_xc / dA_axis` (the
@@ -328,7 +328,7 @@ impl Prepared {
     }
 
     /// The static paramagnetic response `N_dia e` measured by two adiabatic ramps of `request`'s
-    /// strength to `+-A_0` along its direction (R9b), the cross-check of
+    /// strength to `+-A_0` along its direction, the cross-check of
     /// [`Self::static_response`]: `A` rises over `RAMP` a.u. (sin^2) and is held, and the odd
     /// current averaged over `AVERAGE` a.u. after `SETTLE` more is `-A_0 (N e - N_dia e) / Omega`.
     /// Exact for any kernel in the adiabatic limit, up to the ramp's own error (2e-4 relative on
@@ -385,6 +385,7 @@ impl Prepared {
             Kernel::Adiabatic => {}
         }
         // The field adds A . P_o to the width the stability bound reads.
+        let width_stage = ctx.stage("real-time start");
         let largest_momentum = self
             .momenta
             .iter()
@@ -393,6 +394,7 @@ impl Prepared {
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .fold(0., f64::max);
+        drop(width_stage);
         let width = self.width + request.strength.abs() * largest_momentum;
         let limit = request.scheme.step_width_bound();
         if request.time_step * width > limit {
@@ -407,10 +409,13 @@ impl Prepared {
         // The band sum along e at the propagation's own points, from the SCF's own frames: its
         // scalars are the whole mesh's, and its vector, a sum over stars, is completed by the
         // group like the momentum.
-        let lines = transitions(sampler, &self.band_stars, direction)?;
+        let band_stage = ctx.stage("real-time band sum");
+        // The propagation's crystal holds the matrices of these points already.
+        let lines = transitions_formed(sampler, &self.band_stars, direction, &c.points)?;
         momentum_residual = momentum_residual.max(lines.residual);
         let mut band_sum = lines.diamagnetic(sampler.channels());
         band_sum.vector = sym_vector(c, band_sum.vector)?;
+        drop(band_stage);
         let nyquist = std::f64::consts::PI / request.time_step;
         let aliased: f64 = lines
             .gaps
@@ -440,7 +445,10 @@ impl Prepared {
         let observe = |propagator: &Propagator<CrystalMap<'_>>, time: f64| {
             let map = propagator.map();
             let a = map.field(time);
-            let paramagnetic = map.momentum(&propagator.densities());
+            let state_stage = ctx.stage("real-time state");
+            let densities = propagator.densities();
+            drop(state_stage);
+            let paramagnetic = map.momentum(&densities);
             // -dE/dA / Omega at the state of the propagator's last build (this one).
             let j: [f64; 3] = std::array::from_fn(|axis| {
                 -(paramagnetic[axis] + electrons * a[axis] + map.xc_current[axis]) / volume

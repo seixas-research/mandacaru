@@ -470,6 +470,10 @@ A layout the calculation cannot use raises instead of running another one:
 | `bands` groups that do not fit in `memory_limit_bytes` | `MemoryError`, naming the largest `bands` that fits |
 | `parallelization` together with `native_model` | `ValueError` |
 
+The processors of one process are these three levels. To spread one crystal over several
+processes, or nodes, launch it under `mpiexec` ([parallel runs](#parallel-runs)); the
+ranks are not an option of the calculator.
+
 The k-point tasks of the SCF (the eigensolve and the density matrices of each task) run on
 the `kpts` level, and the hybrid exchange of the SCF runs on the `kpts` and `bands` levels.
 The forces and stress, the setup's k-point loop and the post-processing still run on all

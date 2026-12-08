@@ -1,4 +1,4 @@
-//! MG-Q8: the pairwise ranker of VALSQA's decision A (`quantum::search::learning::ranker`): the
+//! The pairwise ranker of VALSQA's learned proposals (`quantum::search::learning::ranker`): the
 //! standardization, the pair count and the weights. The weights are checked to be the minimizer
 //! to round-off independently: the gradient of the objective vanishes at them.
 use mandacaru_quantum::{

@@ -35,7 +35,8 @@ def validate(spec, *, xc, precision):
 
     ``spec`` maps an element symbol to ``{"l": "d" or "f", "U": ..., "J": ...}`` with the
     energies in eV, ``J`` defaulting to 0 and an optional ``"form"``. Rust refuses a malformed
-    mapping and a single-precision calculation, with the reason. A screened hybrid functional is
+    mapping, with the reason; ``precision="float32"`` runs, with the shell matrices kept in
+    ``float64``. A screened hybrid functional is
     in scope for the SCF and force of a molecule and for the SCF, force and stress of a
     collinear crystal: the system is not known here, so the other cases (a spinor run, a
     response) are refused by name where they are built or asked for.

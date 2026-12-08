@@ -1,9 +1,8 @@
 //! The analytic variational force of a double-factorized model on every route that has it
-//! (FF-5, gates G-F5 and the route gates).
 //!
-//! FF-4a and FF-4c gave the state-vector force of a closed-shell molecule: equal to the dense force at
+//! The state-vector force of a closed-shell molecule is equal to the dense force at
 //! a truncation of exactly 0, and the exact derivative of the truncated leaves (at a fixed kept set,
-//! `cholesky_force`) above it. FF-5 lifts the routes that kept their refusal by name:
+//! `cholesky_force`) above it. These routes have it as well:
 //!
 //! * the device force (`response::device_gradient`, measured RDMs): the force is affine in the
 //!   densities, so the truncated correction is contracted once per call of its closure;
@@ -12,12 +11,12 @@
 //! * a PAW-LCAO supercell at a truncation of exactly 0 (the dense route; a model that drops pairs
 //!   stores its Cholesky factors per translation orbit and is refused by name).
 //!
-//! Each route is gated the way its FF-4 predecessor was: the truncation-0 force against the dense
+//! Each route is gated like the state-vector one: the truncation-0 force against the dense
 //! force at the same state to `GATE_ZERO` Ha/Bohr, and the truncated force against the replay oracle
 //! (`variational_forces_support::oracle`: the fixed Coulomb pivots and the fixed kept set of the model,
 //! replayed at every displaced geometry) to `GATE_ORACLE` eV/A, with the dense force of the same state
-//! (option A of FF-4b) printed against the same reference and the kept set asserted to drop pairs.
-//! The refusals that stay (G-F5) are pinned at the end of the file, each by the words it names.
+//! printed against the same reference and the kept set asserted to drop pairs.
+//! The refusals that stay are pinned at the end of the file, each by the words it names.
 use crate::paw_forces_support;
 use crate::paw_supercell_support;
 
@@ -134,7 +133,7 @@ fn subspace_sequence(problem: &QuantumProblem, weights: &[f64]) -> (Vec<usize>, 
     (solved.indices, solved.parameters)
 }
 
-/// G-F5 subspace, truncation 0: the ground and the excited root of a weighted subspace ansatz of
+/// The subspace route, truncation 0: the ground and the excited root of a weighted subspace ansatz of
 /// H2 (four active orbitals), the force with the Lagrangian correction of a fixed ansatz moved off its
 /// optimum, equals the dense force to `GATE_ZERO` Ha/Bohr. Measured 2026-11-23: 6.7 s.
 #[test]
@@ -160,7 +159,7 @@ fn subspace_forces_at_truncation_zero_equal_the_dense_forces() {
             let force = |model: &transform::Model, root: usize| {
                 let problem = problem_of(&base, model);
                 let states = subspace_states(&problem, &sequence, &weights);
-                let all = states.complex128().unwrap();
+                let all = states.as_slice();
                 let d = all.len() / weights.len();
                 response::subspace_gradient(
                     &base,
@@ -185,7 +184,7 @@ fn subspace_forces_at_truncation_zero_equal_the_dense_forces() {
                 let (a, b) = (force(&dense, root), force(&zero, root));
                 let gap = worst(a.gradient.as_slice(), b.gradient.as_slice());
                 println!(
-                    "[G-F5 subspace] H2 {label} root {root}: |dE| {:.2e} Ha, max |F_df0 - F_dense| \
+                    "[subspace] H2 {label} root {root}: |dE| {:.2e} Ha, max |F_df0 - F_dense| \
                      {gap:.3e} Ha/Bohr ({} operators)",
                     (a.energy - b.energy).abs(),
                     sequence.0.len()
@@ -244,7 +243,7 @@ fn refused(what: &str, result: Result<impl Sized, Error>, wording: &[&str]) -> S
         Err(error) => error,
     };
     let message = error.to_string();
-    println!("[G-F5 refusal] {what}: {error}");
+    println!("[refusal] {what}: {error}");
     assert!(matches!(error, Error::Unsupported(_)), "{what}: {message}");
     for word in wording {
         assert!(message.contains(word), "{what} lacks {word:?}: {message}");
@@ -252,7 +251,7 @@ fn refused(what: &str, result: Result<impl Sized, Error>, wording: &[&str]) -> S
     message
 }
 
-/// G-F5, `Eri::Translated` & Bloch orbitals (NI-6.3): a double-factorized model of a PAW-LCAO
+/// `Eri::Translated` & Bloch orbitals: a double-factorized model of a PAW-LCAO
 /// supercell that drops pairs works on every force route (state-vector, subspace, device, replayed
 /// cut, and Bloch orbitals), and degenerate/crossing kept-vs-dropped eigenvalues are refused by
 /// name.
@@ -267,7 +266,7 @@ fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
         assert!(plan.rank() > 0);
         let problem = problem_of(&base, df);
         let prepared = problem.prepare_state(&[], &[], true).unwrap();
-        let psi = prepared.complex128().unwrap();
+        let psi = prepared.as_slice();
         let grad =
             response::gradient(&base, &reference, df, &problem, psi, &Default::default()).unwrap();
         let sub = response::subspace_gradient(
@@ -341,7 +340,7 @@ fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
             &reference,
             &bloch,
             &bloch_problem,
-            bloch_solved.state.complex128().unwrap(),
+            bloch_solved.state.as_slice(),
             &Default::default(),
         )
         .unwrap();
@@ -393,7 +392,7 @@ fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// G-F5, a packed tensor: the Coulomb table of the all-pairs `Eri::Packed` has no Cholesky factors
+/// A packed tensor: the Coulomb table of the all-pairs `Eri::Packed` has no Cholesky factors
 /// to factorize twice and no pivots to differentiate; both refuse it by name.
 #[test]
 fn a_packed_coulomb_table_has_no_double_factorization_and_no_pivots() {
@@ -474,7 +473,7 @@ fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one(
             &reference,
             &df,
             &plain,
-            prepared.complex128().unwrap(),
+            prepared.as_slice(),
             &Default::default(),
         )
         .unwrap();
@@ -483,7 +482,7 @@ fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one(
             &reference,
             &df,
             &tapered,
-            tapered_state.complex128().unwrap(),
+            tapered_state.as_slice(),
             &Default::default(),
         )
         .unwrap();
@@ -494,8 +493,8 @@ fn a_z2_tapered_register_gives_the_double_factorized_force_of_the_untapered_one(
             want.gradient.as_slice()
         );
         let state_vector = worst(want.gradient.as_slice(), got.gradient.as_slice());
-        let want = subspace(&plain, prepared.complex128().unwrap());
-        let got = subspace(&tapered, tapered_state.complex128().unwrap());
+        let want = subspace(&plain, prepared.as_slice());
+        let got = subspace(&tapered, tapered_state.as_slice());
         assert!(
             largest(want.gradient.as_slice()) > 1e-6,
             "the untapered subspace force is zero: {:?}",
@@ -583,7 +582,7 @@ fn the_device_force_of_a_tapered_register_is_the_untapered_device_force() {
                 plan.measured(),
             )
         };
-        let (psi_a, psi_b) = (a.complex128().unwrap(), b.complex128().unwrap());
+        let (psi_a, psi_b) = (a.as_slice(), b.as_slice());
         let (one_a, two_a, strings_a) = measured(&plain, psi_a);
         let (one_b, two_b, strings_b) = measured(&tapered, psi_b);
         let (exact_one, exact_two) = real_rdms(&base, &plain, psi_a);

@@ -227,7 +227,7 @@ mod tests {
         );
         assert_eq!(
             message(Method::parse(Some("PBE"), VdwRequest::Unset)),
-            "expected a canonical XC name in ('lda', 'pbe', 'r2scan', 'hse06', 'pbe+rvv10', 'r2scan+rvv10')"
+            "expected a canonical XC name in ('lda', 'pbe', 'reg-pbe', 'r2scan', 'hse06', 'pbe+rvv10', 'r2scan+rvv10')"
         );
         let ts = Dispersion::Ts;
         assert_eq!(

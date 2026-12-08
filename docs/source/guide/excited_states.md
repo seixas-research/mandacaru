@@ -401,7 +401,7 @@ and `(a, j)` (Dudarev form, up to the factor `U_eff`). So it enters `A - B` as w
 `A + B`, and a state with `hubbard_u` has no density-only kernel. The request follows the limits of the ground state's `hubbard_u`: `method="dft"` on a
 PAW-LCAO basis, no screened hybrid
 ([DFT+U on molecules](#dft-u-molecules)). The test suite exercises the response with
-`xc="lda"` on copper hydride and its cation. A spinor +U reference (`lda` or `pbe`) responds
+`xc="lda"` on copper hydride and its cation. A spinor +U reference responds
 too, and its excited-state force is analytic under the spinor rules
 ([`excited_state=`](#excited-states-surface)).
 
@@ -462,10 +462,12 @@ h2.calc.close()
 
 What is solved:
 
-- **The Tamm-Dancoff and the Casida forms with the adiabatic noncollinear kernel of `lda` or
-  `pbe`:** the Hartree kernel of the charge, the PAW compensation pairs and the
-  semilocal kernel of the four Pauli channels (charge and magnetization), the derivative of
-  the smooth noncollinear functional of [the Kohn-Sham guide](#dft-noncollinear). The amplitudes
+- **The Tamm-Dancoff and the Casida forms with the adiabatic noncollinear kernel of `lda`,
+  `pbe`, `pbe+rvv10`, `r2scan` or `r2scan+rvv10`:** the Hartree kernel of the charge, the PAW
+  compensation pairs and the semilocal kernel of the four Pauli channels (charge and
+  magnetization), the derivative of the smooth noncollinear functional of
+  [the Kohn-Sham guide](#dft-noncollinear); a meta-GGA's kernel acts on the kinetic channels and
+  the product-rule gradients of the change, and the rVV10 kernel on the total density. The amplitudes
   are complex: the view has one channel of spinors, `view.spin == "spinor"`, and
   `spin_squared`, `reference_spin_squared`, `one_center_hartree` and `one_center_xc` are
   `None`.
@@ -513,10 +515,13 @@ What is solved:
   not expose it yet.
 
 The request must leave `spin` unset (a spinor reference mixes the spins) and `kernel` at
-`"adiabatic"`; both raise `ValueError` otherwise. `xc="r2scan"` and the rVV10
-pairings raise `NotImplementedError` naming what the spinor response lacks (the noncollinear
-meta-GGA kernel and the nonlocal kernel), and so does `xc="hse06"` at a magnetized reference,
-which needs the second variation of the spheres' short-range exchange for the magnetization. A spinor
+`"adiabatic"`; both raise `ValueError` otherwise. `xc="lda"`, `"pbe"`, `"pbe+rvv10"`,
+`"r2scan"` and `"r2scan+rvv10"` run: the rVV10 kernel acts on the spinor total density, and the
+meta-GGAs take the kernel of their four-branch lift with the paramagnetic spin-current term (the
+Python tests pin spinor `pbe+rvv10` and `r2scan` on H2 against the roots of the collinear
+singlet and triplet). `xc="hse06"` runs at a Kramers-unpolarized reference and raises
+`NotImplementedError` at a magnetized one, which needs the second variation of the spheres' vector
+polarization of the short-range exchange. A spinor
 reference that is not a converged projector of its own Fock matrix raises `ValueError`,
 and one that is not the lowest of its symmetry (a root that is not positive) raises
 `ValueError` advising to converge the spinor SCF to its lowest state.
@@ -533,7 +538,7 @@ rotations are not returned as roots. Up to 3000 real amplitudes (twice the occup
 the empty spinors) `approximation="casida"` solves it densely (`iterations` on the view is
 0); above, on a growing subspace kept out of those modes, the same small problem at each
 step (it agrees with the dense solve to 1e-14 Ha on the bent H3, at rest and displaced).
-Both take `lda` and `pbe` like the rest of the spinor response, and
+Both take `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `r2scan+rvv10` like the rest of the spinor response, and
 the other rules above (a reference that is not the lowest of its symmetry raises
 `ValueError`) hold. Spin-orbit coupling and a Kramers-unpolarized reference (a closed shell)
 are not affected: they keep the Davidson solver.
@@ -668,8 +673,8 @@ On a PAW-LCAO basis the kernel is the exact second derivative of the energy the
 calculation implements, and that energy is "frozen": the one-center Hartree and
 exchange-correlation terms of each atom are linearized at the reference atom. A
 linear functional of the density matrix has no second derivative, so the kernel has no
-one-center term. The ground state omits the second-order one-center term too (the
-audit that measured it is in the maintainers' plan files), and the response omits the same physics.
+one-center term. The ground state omits the second-order one-center term too, and the
+response omits the same physics.
 The effect is largest for excitations localized on one atom, such as lone-pair and
 semicore transitions. (For `hse06` the exact-exchange part of the kernel does carry the PAW
 compensation and one-center pieces of the screened factors, and a triplet's kernel carries
@@ -753,7 +758,8 @@ subshell is refused by name ([not yet available](#not-yet-available)).
 - **Crystals** do not run this molecular response. A semilocal adiabatic kernel gives no
   bound excitons in an insulator, so `get_excitations` on a crystal solves the
   Bethe-Salpeter equation on the screened interaction instead, for an
-  insulating `lda` or `pbe` crystal, and returns a `CrystalExcitations` view. The crystal
+  insulating `lda`, `pbe`, `pbe+rvv10`, `r2scan` or `r2scan+rvv10` crystal, and returns a
+  `CrystalExcitations` view. The crystal
   may be closed shell, spin-polarized or a spinor crystal, with or without spin-orbit
   coupling: the momentum matrix that gives the dipoles carries the velocity of the
   spin-orbit term. A spin-polarized crystal's excitons are the spin-conserving ones of both
@@ -773,7 +779,9 @@ subshell is refused by name ([not yet available](#not-yet-available)).
   `bands=` left out keeps every band, and the explicit operator of that window can exceed
   the memory budget: the request then raises `NotImplementedError` and the message names the
   largest `bands=(valence, conduction)` that fits (or says that not even `bands=(1, 1)`
-  does). `kernel="adiabatic"` and a hybrid or DFT+U crystal raise
+  does). A `bands=(valence, conduction)` whose edge falls inside a degenerate multiplet raises
+  `ValueError` and names the nearest windows that keep whole multiplets
+  ([the rule](#real-time-band-window)). `kernel="adiabatic"` and a hybrid or DFT+U crystal raise
   `NotImplementedError`; a metallic crystal, or one with fractional occupations, raises
   `ValueError`.
 
@@ -795,12 +803,13 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | `spin="singlet"` or `"triplet"` on an unrestricted reference (an open shell, `method="uhf"`, `spin=True` or `unrestricted=True`) | `ValueError`: an unrestricted reference has spin-conserving excitations of both spins, and the spin adaptation is that of a closed shell; leave `spin` unset |
 | An unrestricted reference with no gap between the highest occupied and lowest empty orbital of one spin | `ValueError` naming the spin channel |
 | `hubbard_u=` with `xc="hse06"` (`get_excitations` and `excited_state=`; [DFT+U on a hybrid](#dft-u-hybrid)) | `NotImplementedError` naming the excited states: the hybrid's SCF and forces run, its response does not |
-| `hubbard_u=` where the ground state refuses it (`precision="float32"`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error, raised when the calculation starts: no response is attempted |
+| `hubbard_u=` where the ground state refuses it (a method other than `dft`, a basis without PAW datasets, an element or shell the dataset lacks; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error, raised when the calculation starts: no response is attempted |
 | A fractional-occupation state (a degenerate or nearly degenerate frontier shell, [Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError` naming the fractional occupations; give the spin state explicitly instead |
 | A crystal beyond an insulating semilocal, rVV10 or meta-GGA one (closed shell, spin-polarized, or spinor with or without spin-orbit coupling) solved in the Bethe-Salpeter form (`pbc`, or `load_crystal=`; [Limits](#excited-states-limits)), or `kernel="adiabatic"` on a crystal; a metal or fractional occupations are the next row | `NotImplementedError` |
 | A metallic crystal, or a crystal with fractional occupations (a smearing wider than the gap), solved in the Bethe-Salpeter form | `ValueError`: the occupied manifold is defined for an insulator only |
 | `approximation="casida"` on a crystal reference that is unstable against the coupling | `NotImplementedError`: the call never falls back to Tamm-Dancoff |
 | A crystal's band window (every band when `bands=` is left out) whose operator does not fit the memory budget | `NotImplementedError` naming the largest `bands=(valence, conduction)` that fits, or that not even `bands=(1, 1)` does |
+| A crystal's `bands=(valence, conduction)` whose edge falls inside a degenerate multiplet (levels within 2.7e-5 eV) at any k-point | `ValueError` naming the edge bands, the k-point, the splitting and the nearest windows that keep whole multiplets ([the rule](#real-time-band-window)) |
 | `spin="triplet"` on a spin-polarized or a spinor crystal | `ValueError`: its excitons have no triplet apart; its operator is `spin="singlet"` |
 | An unconverged SCF, or no gap between the highest occupied and lowest empty orbital | `ValueError` |
 | `num_states` below 1 or above the number of occupied-to-empty transitions | `ValueError` |

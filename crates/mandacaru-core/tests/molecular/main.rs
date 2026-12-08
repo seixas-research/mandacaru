@@ -1,3 +1,4 @@
+mod molecular_ranks_support;
 #[path = "../common/paw_forces_support/mod.rs"]
 mod paw_forces_support;
 #[path = "../common/paw_molecular_support/mod.rs"]
@@ -32,8 +33,13 @@ mod molecular_double_factorized;
 mod molecular_ensemble;
 mod molecular_excitations;
 mod molecular_excited_forces;
+mod molecular_float32_arithmetic;
+mod molecular_float32_one_body;
+mod molecular_float64_digest;
+mod molecular_force_layout;
 mod molecular_hubbard;
 mod molecular_hubbard_response;
+mod molecular_kinetic_field;
 mod molecular_kramers_frame;
 mod molecular_ks_variational_force;
 mod molecular_layout;
@@ -42,8 +48,10 @@ mod molecular_occupation;
 mod molecular_paw_supercell;
 mod molecular_paw_supercell_spinor;
 mod molecular_periodic;
+mod molecular_ranks_checkpoint;
+mod molecular_ranks_cholesky;
+mod molecular_ranks_scf;
 mod molecular_realtime;
-mod molecular_selection;
 mod molecular_spin_orbit;
 mod molecular_spinor_active_space;
 mod molecular_spinor_dft;

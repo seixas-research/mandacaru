@@ -18,7 +18,7 @@ from mandacaru.pseudopotentials.native_context import context
 def test_one_context_serves_each_thread_request():
     """A request is served by one shared context; no request takes the
     engine's own thread policy (``MANDACARU_NUM_THREADS``, ``OMP_NUM_THREADS``,
-    then the hardware), a request for ``n`` threads takes ``n``."""
+    then the hardware threads per rank), a request for ``n`` threads takes ``n``."""
     assert context() is context()
     assert context().threads == _native.num_threads()
     assert context(2) is context(2)

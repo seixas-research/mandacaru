@@ -24,6 +24,9 @@ solver's final status (`complete`, `converged` and the termination reason).
   reached.
 - `vqe` writes the best point so far after every `N` cost evaluations.
 
+The SCF of `rhf`, `uhf` and a crystal `dft` takes the same three options and
+writes its own kind of checkpoint ([under ranks](#parallel-runs)).
+
 A mid-run file says `"complete": false` (with `iteration` or `num_evaluations`).
 `resume=` continues from it like from a final one: LiH resumed from the file of
 its second growth step grows the same six operators to the same energy as the

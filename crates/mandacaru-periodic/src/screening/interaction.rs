@@ -16,16 +16,17 @@
 //! Atomic units: `W` in Hartree Bohr^3, before the `1 / (N_k Omega)` of a mesh sum.
 //!
 //! The Wannier downfold builds the same blocks for a fragment (`wannier::downfold::screened`,
-//! with the constrained-RPA weights); this one needs no fragment. Both walk their mesh through
-//! `solve`, which owns the loop and the Dyson solve.
+//! with the constrained-RPA weights); this one needs no fragment. Both walk their mesh vectors
+//! through `over_mesh`, the one loop over wave vectors, on the lanes of the context; `solve` adds
+//! to each vector its polarizability and Dyson solve.
 use super::{
     bloch::Bloch,
     dyson,
-    medium::{within, Medium},
+    medium::{frames_bytes, within, Held, Medium},
     ScreenedInteraction,
 };
 use crate::{bloch_mesh::MeshIndex, invalid};
-use mandacaru_math::{Context, Result, C64};
+use mandacaru_math::{Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;
 
@@ -58,28 +59,50 @@ pub fn vector(reciprocal: &Matrix3<f64>, mesh: &MeshIndex, steps: [i32; 3]) -> [
     (reciprocal * fractional).into()
 }
 
-/// The polarizability of one mesh vector: `(chi, q + G, G)`.
-pub(crate) type Response = (DMatrix<C64>, Vec<[f64; 3]>, Vec<[i64; 3]>);
-
-/// The Dyson solution of the mesh vectors `0..count` one after another, in mesh order: each
-/// `polarizability(t)` runs on the medium's workers, and `finish(t, solution, q + G, G)` keeps
-/// what the caller needs of it before the next vector starts (its sum does not depend on the
-/// number of workers). Running the vectors on the context's lanes as well nests the pool inside
-/// its own lanes, and that deadlocked under the Python calculator's automatic layout (every lane
-/// waiting in `pool.install`).
-pub(crate) fn solve<T>(
-    ctx: &Context,
+/// `task(t)` for the mesh vectors `0..count`, the results in mesh order: each vector is one
+/// serial computation (a polarizability and its Dyson solve) on a lane of the context, at most
+/// as many lanes at once as the medium's workers allow and as `lane_bytes` each fit in half the
+/// memory the budget has free. A lane runs its kernels on its own thread (a region opened inside
+/// a lane never reaches the pool, so the pool is not nested), and the results are read in mesh
+/// order, so they depend neither on the lane count nor on the lane that ran a vector.
+///
+/// A single lane (one vector, one worker, a cap of one, or a budget that holds one) runs on the
+/// calling thread, outside `Context::run`, as the loop over one polarizability always did: the
+/// polarizability opens regions of the pool itself, whose workers call back into the context,
+/// and a region that holds the calculation while they wait for it never ends.
+pub(crate) fn over_mesh<T: Send>(
+    medium: &Medium<'_>,
     count: usize,
-    polarizability: impl Fn(usize) -> Result<Response>,
-    finish: impl Fn(usize, ScreenedInteraction, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T>,
+    lane_bytes: usize,
+    task: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    let ctx = medium.ctx;
     let _stage = ctx.stage("screened interaction q loop");
-    (0..count)
-        .map(|t| {
-            let (chi, vectors, g) = polarizability(t)?;
-            finish(t, dyson(ctx, &chi, &vectors)?, vectors, g)
-        })
-        .collect()
+    let lanes = ctx.independent_lanes(count, lane_bytes, medium.lane_cap());
+    if lanes <= 1 {
+        return (0..count).map(task).collect();
+    }
+    ctx.map_independent_lanes(lanes, count, task)
+}
+
+/// The Dyson solution of the mesh vectors `0..count`, in mesh order, on the lanes of
+/// [`over_mesh`]: `polarizability(t)` is the vector's response, reserved until the vector is
+/// done, and `finish(t, solution, q + G, G)` keeps what the caller needs of its solution.
+/// `vectors` is the most plane waves any vector has and `frames` the bytes of the frames a
+/// transition reads ([`frames_bytes`]), for the memory each lane holds.
+pub(crate) fn solve<T: Send>(
+    medium: &Medium<'_>,
+    count: usize,
+    vectors: usize,
+    frames: usize,
+    polarizability: impl Fn(usize) -> Result<Held> + Sync,
+    finish: impl Fn(usize, ScreenedInteraction, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    over_mesh(medium, count, medium.lane_bytes(vectors, frames), |t| {
+        let held = polarizability(t)?;
+        let solved = dyson(medium.ctx, &held.chi, &held.vectors)?;
+        finish(t, solved, held.vectors, held.g)
+    })
 }
 
 /// Reindex `chi(-q)` to `chi(q)` using time-reversal symmetry `chi_{GG'}(q) = chi_{-G,-G'}(-q)^*`
@@ -132,7 +155,7 @@ pub fn screened(
             "the screened interaction needs the states of every mesh point",
         ));
     }
-    let response = |t: usize| -> Result<Response> {
+    let response = |t: usize| -> Result<Held> {
         let steps = folded(mesh, t);
         let q = vector(reciprocal, mesh, steps);
         let g = within(lattice, q, cutoff);
@@ -142,8 +165,7 @@ pub fn screened(
                 pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
             }
         }
-        let (chi, vectors) = medium.polarizability(q, &g, &pairs, n)?;
-        Ok((chi, vectors, g))
+        medium.polarizability_held(q, g, &pairs, n)
     };
     let block = |t: usize,
                  solved: ScreenedInteraction,
@@ -187,7 +209,12 @@ pub fn screened(
             screened,
         })
     };
-    solve(medium.ctx, n, response, block)
+    let widest = (0..n)
+        .map(|t| within(lattice, vector(reciprocal, mesh, folded(mesh, t)), cutoff).len())
+        .max()
+        .unwrap_or(0);
+    let frames = frames_bytes(states.iter().flatten());
+    solve(medium, n, widest, frames, response, block)
 }
 
 /// The mean of `4 pi / (q . eps . q)` over the mesh's mini-zone, the parallelepiped

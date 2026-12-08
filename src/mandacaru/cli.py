@@ -48,19 +48,19 @@ def build_parser():
     parser.add_argument("--grid-spacing", type=float, default=0.2)
     parser.add_argument(
         "--precision", choices=("float64", "float32"), default="float64",
-        help="storage precision (default float64). float32 stores float32 reals and "
-             "complex64 complex numbers for the stored sampled orbitals (with the "
-             "r2SCAN orbital gradients), the crystal Bloch orbitals and the quantum "
-             "state vector; the Poisson/FFT workspace, the Cholesky factors and "
-             "two-body model, the small matrices, the SCF iteration, the Hamiltonian "
-             "coefficients and every sum over many terms stay float64. Forces of "
-             "quantum methods are refused under float32; settings "
-             "float32 cannot resolve raise an error")
+        help="precision (default float64). float32 stores float32 reals and complex64 "
+             "complex numbers and runs the arithmetic on them in float32: the sampled "
+             "and Bloch orbitals, the Poisson/FFT solves, the Cholesky factors and "
+             "two-body model, the sphere and projection tables, the orbital-on-grid "
+             "and Gram products and the quantum state vector; the small matrices, the "
+             "SCF and DIIS iteration, the Hamiltonian coefficients and every final sum "
+             "stay float64. Forces of quantum methods are refused under float32; "
+             "settings float32 cannot resolve raise an error")
     parser.add_argument(
         "--parallelization", type=_layout, default=None, metavar="kpts=K,bands=B,threads=T",
         help="processor layout (Mandacaru(parallelization=...)): K groups of k-point tasks of a "
              "crystal, B groups of states each, T workers each; a missing key is 1 "
-             "(default: threads from MANDACARU_NUM_THREADS, OMP_NUM_THREADS, the hardware)")
+             "(default: threads from MANDACARU_NUM_THREADS, OMP_NUM_THREADS, hardware per rank)")
     parser.add_argument("--memory-mb", type=int, default=32768)
     parser.add_argument("--forces", action="store_true")
     parser.add_argument("--load-hamiltonian")
@@ -86,7 +86,7 @@ def main(argv=None):
         return farm_main(argv[1:])
     parser = build_parser()
     options = parser.parse_args(argv)
-    from . import Mandacaru
+    from . import Mandacaru, _native
     from .structure import Geometry
 
     geometry = None
@@ -99,8 +99,7 @@ def main(argv=None):
                 from ase.io import read
             except ImportError:
                 parser.error(
-                    "this geometry format needs the ase extra; JSON input needs no ASE"
-                )
+                    "this geometry format needs the ase extra; JSON input needs no ASE")
             geometry = read(path)
     if geometry is None and not (options.load_hamiltonian or options.load_crystal):
         parser.error("provide geometry or a cached problem")
@@ -136,7 +135,9 @@ def main(argv=None):
         if options.forces:
             report["forces_ev_per_angstrom"] = calculator.results["forces"].tolist()
         text = json.dumps(report, indent=2)
-        if options.output:
-            Path(options.output).write_text(text + "\n")
-        print(text)
+        # Under `mpiexec` every rank holds the report; the first writes and prints it.
+        if _native.writes_output():
+            if options.output:
+                Path(options.output).write_text(text + "\n")
+            print(text)
     return 0

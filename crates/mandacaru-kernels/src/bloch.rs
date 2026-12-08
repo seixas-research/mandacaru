@@ -133,6 +133,30 @@ pub fn legendre_q(l: i32, m: i32, u: f64, q: &mut f64, dq: &mut f64) {
     *dq = d1;
 }
 
+use crate::one_body::Complex32;
+
+/// An element of the image-resolved shell samples ([`bloch_images`]): the value a sample slot
+/// takes when the kernel's value for it is added.
+pub trait ImageSample: Copy + Send + Sync {
+    /// `self + value`, in this type.
+    fn accumulate(self, value: Complex64) -> Self;
+}
+impl ImageSample for Complex64 {
+    #[inline(always)]
+    fn accumulate(self, value: Complex64) -> Self {
+        self.add(value)
+    }
+}
+impl ImageSample for Complex32 {
+    #[inline(always)]
+    fn accumulate(self, value: Complex64) -> Self {
+        Self {
+            re: self.re + value.re as f32,
+            im: self.im + value.im as f32,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Complex64 {
@@ -228,45 +252,108 @@ pub fn gradient_value(
         };
         Complex64::new(g.re * slope, g.im * slope)
     } else {
-        let x = [dx, dy, dz];
-        let u = dz / r;
-        let w = Complex64::new(dx / r, dy / r);
-        let mut q = 0.0;
-        let mut dq = 0.0;
-        legendre_q(l, order, u, &mut q, &mut dq);
-        let mut wm = Complex64::new(1.0, 0.0);
-        let mut wm1 = Complex64::new(1.0, 0.0);
-        for _ in 0..order {
-            wm1 = wm;
-            wm = wm.mul(w);
-        }
-        let du = ((if axis == 2 { 1.0 } else { 0.0 }) - u * x[axis as usize] / r) / r;
-        let e = if axis == 0 {
-            Complex64::new(1.0, 0.0)
-        } else if axis == 1 {
-            Complex64::new(0.0, 1.0)
-        } else {
-            Complex64::new(0.0, 0.0)
-        };
-        let dw = Complex64::new(
-            (e.re - w.re * x[axis as usize] / r) / r,
-            (e.im - w.im * x[axis as usize] / r) / r,
-        );
-        let y = Complex64::new(q * wm.re, q * wm.im);
-        let dy_ = if order > 0 {
-            let term2 = Complex64::new(
-                q * (order as f64) * (wm1.re * dw.re - wm1.im * dw.im),
-                q * (order as f64) * (wm1.re * dw.im + wm1.im * dw.re),
-            );
-            Complex64::new(dq * du * wm.re + term2.re, dq * du * wm.im + term2.im)
-        } else {
-            Complex64::new(dq * du * wm.re, dq * du * wm.im)
-        };
-        Complex64::new(
-            dr * (x[axis as usize] / r) * y.re + r_val * dy_.re,
-            dr * (x[axis as usize] / r) * y.im + r_val * dy_.im,
-        )
+        let frame = gradient_frame(dx, dy, dz, r, l, order);
+        gradient_along(&frame, dx, dy, dz, r, axis, r_val, dr)
     }
+}
+
+/// What the gradient of a shell component at one point takes from the angular order and the
+/// direction of the point alone, not from the axis: the same for the three axes, and for the
+/// components `m` and `-m`. `r` must be at least `1e-12`.
+#[derive(Copy, Clone)]
+pub(crate) struct GradientFrame {
+    u: f64,
+    w: Complex64,
+    q: f64,
+    dq: f64,
+    wm: Complex64,
+    wm1: Complex64,
+    order: i32,
+}
+
+/// The [`GradientFrame`] of the component of angular order `order` of an `l` shell at the offset
+/// `(dx, dy, dz)` from the center, `r` its length.
+#[inline(always)]
+pub(crate) fn gradient_frame(
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    r: f64,
+    l: i32,
+    order: i32,
+) -> GradientFrame {
+    let u = dz / r;
+    let w = Complex64::new(dx / r, dy / r);
+    let mut q = 0.0;
+    let mut dq = 0.0;
+    legendre_q(l, order, u, &mut q, &mut dq);
+    let mut wm = Complex64::new(1.0, 0.0);
+    let mut wm1 = Complex64::new(1.0, 0.0);
+    for _ in 0..order {
+        wm1 = wm;
+        wm = wm.mul(w);
+    }
+    GradientFrame {
+        u,
+        w,
+        q,
+        dq,
+        wm,
+        wm1,
+        order,
+    }
+}
+
+/// The derivative along `axis` of the component of `frame`, for the same offset and `r` that
+/// formed it: the second half of [`gradient_value`] for `r >= 1e-12`, with the same operations in
+/// the same order. `r_val` and `dr` are the radial value and slope at `r`.
+#[inline(always)]
+pub(crate) fn gradient_along(
+    frame: &GradientFrame,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    r: f64,
+    axis: i32,
+    r_val: f64,
+    dr: f64,
+) -> Complex64 {
+    let GradientFrame {
+        u,
+        w,
+        q,
+        dq,
+        wm,
+        wm1,
+        order,
+    } = *frame;
+    let x = [dx, dy, dz];
+    let du = ((if axis == 2 { 1.0 } else { 0.0 }) - u * x[axis as usize] / r) / r;
+    let e = if axis == 0 {
+        Complex64::new(1.0, 0.0)
+    } else if axis == 1 {
+        Complex64::new(0.0, 1.0)
+    } else {
+        Complex64::new(0.0, 0.0)
+    };
+    let dw = Complex64::new(
+        (e.re - w.re * x[axis as usize] / r) / r,
+        (e.im - w.im * x[axis as usize] / r) / r,
+    );
+    let y = Complex64::new(q * wm.re, q * wm.im);
+    let dy_ = if order > 0 {
+        let term2 = Complex64::new(
+            q * (order as f64) * (wm1.re * dw.re - wm1.im * dw.im),
+            q * (order as f64) * (wm1.re * dw.im + wm1.im * dw.re),
+        );
+        Complex64::new(dq * du * wm.re + term2.re, dq * du * wm.im + term2.im)
+    } else {
+        Complex64::new(dq * du * wm.re, dq * du * wm.im)
+    };
+    Complex64::new(
+        dr * (x[axis as usize] / r) * y.re + r_val * dy_.re,
+        dr * (x[axis as usize] / r) * y.im + r_val * dy_.im,
+    )
 }
 
 /// The values (`derivative < 0`) or the Cartesian derivative along `derivative` of the image of
@@ -369,6 +456,110 @@ fn image_values(
         }
     }
     n_inside
+}
+
+/// The value and the three Cartesian derivatives of the image of the shell at `center + shift`
+/// at the points `j0..j0 + n`: `values[(s * nm + i) * BLOCK + jj]`, `s = 0` the value and
+/// `s = 1 + axis` the derivative along `axis`. Every number is the one [`image_values`] forms for
+/// `derivative = s - 1` and no weight, by the same operations in the same order; what differs is
+/// that the radial function and its slope of a point are evaluated once, and so is the angular
+/// frame of an order (`sources[i]` is the first component with the order of component `i`, so
+/// `m` and `-m` share one), instead of once for each of the four samples.
+#[inline(always)]
+fn image_samples(
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+    j0: usize,
+    n: usize,
+    center: &[f64],
+    shift: &[f64],
+    support2: f64,
+    l: i32,
+    ms: &[i32],
+    sources: &[usize],
+    breaks: &[f64],
+    coeffs: &[f64],
+    rc: f64,
+    values: &mut [Complex64],
+    frames: &mut Vec<GradientFrame>,
+) {
+    let nm = ms.len();
+    let nb = breaks.len();
+    for jj in 0..n {
+        let j = j0 + jj;
+        for s in 0..4 {
+            for i in 0..nm {
+                values[(s * nm + i) * BLOCK + jj] = Complex64::new(0.0, 0.0);
+            }
+        }
+        let dx = x[j] - center[0] - shift[0];
+        let dy = y[j] - center[1] - shift[1];
+        let dz = z[j] - center[2] - shift[2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 >= support2 {
+            continue;
+        }
+        let r = r2.sqrt();
+        let radial = radial_value(r, breaks, coeffs, nb, rc, l);
+        if radial != 0.0 {
+            let rho = (dx * dx + dy * dy).sqrt();
+            let cos_t = if r > 0.0 { dz / r } else { 0.0 };
+            let sin_t = if r > 0.0 { rho / r } else { 1.0 };
+            let unit = if rho > 0.0 {
+                Complex64::new(dx / rho, dy / rho)
+            } else {
+                Complex64::new(1.0, 0.0)
+            };
+            for i in 0..nm {
+                let m_val = ms[i];
+                let order = m_val.abs();
+                let mut e = Complex64::new(1.0, 0.0);
+                for _ in 0..order {
+                    e = e.mul(unit);
+                }
+                let p_lm = legendre(l, order, cos_t, sin_t);
+                let mut y_lm = Complex64::new(p_lm * e.re, p_lm * e.im);
+                if m_val < 0 {
+                    let sign = if (order & 1) != 0 { -1.0 } else { 1.0 };
+                    y_lm = Complex64::new(sign * y_lm.re, -sign * y_lm.im);
+                }
+                values[i * BLOCK + jj] = Complex64::new(radial * y_lm.re, radial * y_lm.im);
+            }
+        }
+        let (r_val, dr) = if r >= 1e-12 {
+            (radial, radial_slope(r, breaks, coeffs, nb, rc, l))
+        } else {
+            (0.0, 0.0)
+        };
+        frames.clear();
+        for i in 0..nm {
+            let m_val = ms[i];
+            let order = m_val.abs();
+            if r >= 1e-12 {
+                let frame = if sources[i] == i {
+                    gradient_frame(dx, dy, dz, r, l, order)
+                } else {
+                    frames[sources[i]]
+                };
+                frames.push(frame);
+            }
+            for axis in 0..3 {
+                let mut g = if r >= 1e-12 {
+                    gradient_along(&frames[i], dx, dy, dz, r, axis, r_val, dr)
+                } else {
+                    gradient_value(
+                        dx, dy, dz, r, axis, l, order, r_val, dr, breaks, coeffs, nb, rc,
+                    )
+                };
+                if m_val < 0 {
+                    let sign = if (order & 1) != 0 { -1.0 } else { 1.0 };
+                    g = Complex64::new(sign * g.re, -sign * g.im);
+                }
+                values[((1 + axis as usize) * nm + i) * BLOCK + jj] = g;
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -794,20 +985,23 @@ pub unsafe fn bloch_shell_weighted(
     });
 }
 
-/// The image-resolved shell: adds `phi_m(r_j - center - R_r)` (the value, or the Cartesian
-/// derivative along `derivative`) to `out[(r * nm + i) * npts + j]` for every image `r` and
-/// component `i`, with no phase and no sum over images. It is [`bloch_shell`] of one image at a
-/// time with the phase one, for all the images in a single call: the same arithmetic per image
-/// and point, so `out` holds the very bits the separate calls would have added (`out` starts at
-/// zero). One call forms one thread region and hands the point blocks out as the workers finish
-/// one, which a loop of calls over single images (each its own region, over the few blocks of a
-/// chunk of points) cannot do. An image that reaches no point of a block leaves it as it was.
+/// The image-resolved shell: adds `phi_m(r_j - center - R_r)` and its three Cartesian
+/// derivatives to `out[s][(r * nm + i) * npts + j]` for every image `r` and component `i`, with
+/// no phase and no sum over images (`s = 0` the value, `s = 1 + axis` the derivative along
+/// `axis`). It is [`bloch_shell`] of one image at a time with the phase one, once for each of
+/// the four samples, for all the images in a single call: the same arithmetic per image, point
+/// and sample, so `out[s]` holds the very bits the separate calls would have added (every `out[s]`
+/// starts at zero). One call forms one thread region and hands the point blocks out as the
+/// workers finish one, which a loop of calls over single images (each its own region, over the
+/// few blocks of a chunk of points) cannot do, and the radial function and the angular frame of
+/// a point are formed once for the four samples. An image that reaches no point of a block leaves
+/// it as it was.
 ///
 /// # Safety
 ///
 /// The caller upholds the pointer and length contract of this entry point in
 /// `crates/mandacaru-kernels/SAFETY.md`.
-pub unsafe fn bloch_images(
+pub unsafe fn bloch_images<S: ImageSample>(
     x: *const f64,
     y: *const f64,
     z: *const f64,
@@ -821,10 +1015,9 @@ pub unsafe fn bloch_images(
     nb: i32,
     rc: f64,
     l: i32,
-    derivative: i32,
     ms: *const i32,
     nm: i32,
-    out: *mut Complex64,
+    out: [*mut S; 4],
 ) {
     let support2 = support * support;
     let npts_usize = npts as usize;
@@ -844,15 +1037,23 @@ pub unsafe fn bloch_images(
     let n_blocks = npts_usize.div_ceil(BLOCK);
     let n_threads = crate::runtime::parallelism().min(n_blocks.max(1));
     let next_block = AtomicUsize::new(0);
-    let out_ptr = out as usize;
+    let out_ptr = out.map(|p| p as usize);
+    // The first component of each angular order: `m` and `-m` share one frame.
+    let sources: Vec<usize> = (0..nm_usize)
+        .map(|i| {
+            (0..i)
+                .find(|&k| ms_slice[k].abs() == ms_slice[i].abs())
+                .unwrap_or(i)
+        })
+        .collect();
 
     // Each block is formed whole by one worker and writes only its own points of every image's
     // rows, so the output does not depend on which worker takes which block.
     let work = || {
-        let out_raw = out_ptr as *mut Complex64;
+        let out_raw = out_ptr.map(|p| p as *mut S);
         let mut hits = vec![0usize; n_images_usize.max(1)];
-        let mut inside = [0usize; BLOCK];
-        let mut values = vec![Complex64::default(); nm_usize * BLOCK];
+        let mut frames = Vec::with_capacity(nm_usize);
+        let mut values = vec![Complex64::default(); 4 * nm_usize * BLOCK];
         loop {
             let b = next_block.fetch_add(1, Ordering::Relaxed);
             if b >= n_blocks {
@@ -874,7 +1075,7 @@ pub unsafe fn bloch_images(
             );
             for &image in &hits[..n_hits] {
                 let shift = &trans_slice[3 * image..3 * image + 3];
-                image_values(
+                image_samples(
                     x_slice,
                     y_slice,
                     z_slice,
@@ -883,22 +1084,25 @@ pub unsafe fn bloch_images(
                     center_slice,
                     shift,
                     support2,
-                    derivative,
-                    -1,
                     l,
                     ms_slice,
+                    &sources,
                     breaks_slice,
                     coeffs_slice,
                     rc,
                     &mut values,
-                    &mut inside,
+                    &mut frames,
                 );
-                for i in 0..nm_usize {
-                    let target = unsafe { out_raw.add((image * nm_usize + i) * npts_usize + j0) };
-                    for jj in 0..n {
-                        unsafe {
-                            let curr = *target.add(jj);
-                            *target.add(jj) = curr.add(values[i * BLOCK + jj]);
+                for (sample, out_sample) in out_raw.iter().enumerate() {
+                    for i in 0..nm_usize {
+                        let target =
+                            unsafe { out_sample.add((image * nm_usize + i) * npts_usize + j0) };
+                        for jj in 0..n {
+                            unsafe {
+                                let curr = *target.add(jj);
+                                *target.add(jj) =
+                                    curr.accumulate(values[(sample * nm_usize + i) * BLOCK + jj]);
+                            }
                         }
                     }
                 }

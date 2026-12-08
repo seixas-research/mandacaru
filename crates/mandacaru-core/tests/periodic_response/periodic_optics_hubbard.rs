@@ -206,7 +206,9 @@ fn crystal_dielectric_and_bse_with_hubbard_u_collinear_and_spinor() {
         }
         let mut bse_req = bse::Request::new(OptKernel::Bse, bse::Spin::Singlet);
         bse_req.cutoff = 1.5;
-        bse_req.window = Some((2, 1));
+        // A spinor crystal's bands are Kramers pairs: `(2, 1)` would keep one band of the lowest
+        // conduction pair, which is refused by name, so it keeps the pair.
+        bse_req.window = Some(if spinor { (2, 2) } else { (2, 1) });
         bse_req.scissor = 0.25;
         let op = bse::operator(&sampler, &mesh, &bse_req).unwrap();
         let ex = op.lowest(2, 1e-8, 200).unwrap();

@@ -1,19 +1,19 @@
-//! Real-time propagation of a crystal in the velocity gauge (`TDDFT_PLAN.md`, section 13.5, T6b).
+//! Real-time propagation of a crystal in the velocity gauge.
 //!
 //! A spatially uniform vector potential `A(t) = A_0 s(t) e` (`A = A_phys / c`, a momentum in
-//! Bohr^-1) enters the fixed-basis Hamiltonian of every k-point (formulation F1, owner decision
-//! Q20a): `H_o(k; A) = L^dagger H(k)[D] L + A . P_o(k) + (A^2 / 2) 1`, with `P_o = L^dagger P L` the
+//! Bohr^-1) enters the fixed-basis Hamiltonian of every k-point (formulation F1):
+//! `H_o(k; A) = L^dagger H(k)[D] L + A . P_o(k) + (A^2 / 2) 1`, with `P_o = L^dagger P L` the
 //! momentum of the Bloch basis functions ([`super::momentum::basis_momenta`]: the exact
 //! derivative of the SCF's own kinetic matrix plus the PAW one-center momentum) and `L` the
 //! Loewdin frame of the SCF. The occupied orbitals `C_k(t)` of every spin channel and k-point are
-//! propagated by `math::propagator` (ETRS by default, owner decision Q18b) and the macroscopic
+//! propagated by `math::propagator` (ETRS by default) and the macroscopic
 //! current density is `j(t) = -(1 / Omega) sum_{s,k} w_k tr[D_o (P_o + A 1)]` (electron charge
 //! `-1`; `D_o` carries the band degeneracy), `-(1 / Omega) dE / dA` at fixed `D` (with a
 //! meta-GGA's partial core, plus the exchange-correlation current below).
 //!
 //! **The mesh is rebuilt, never the SCF's.** A uniform `A` breaks time reversal and every
 //! operation that moves `e`; the SCF's symmetrization would project the response out without an
-//! error (section 13.5.4). The propagation therefore builds its own setup from the SCF's recipe
+//! error. The propagation therefore builds its own setup from the SCF's recipe
 //! and starts each k-point from the converged potential of the SCF; no SCF code runs with a
 //! symmetrizer. The whole mesh is closed under `-k` (checked) and has uniform weights.
 //!
@@ -70,14 +70,14 @@
 //! response `N_dia e` measured at a fixed field builds its Fock matrices through the same
 //! routes, so it is the whole mesh's.
 //!
-//! **The diamagnetic balance** (owner decision Q21a). In a finite basis the static paramagnetic
+//! **The diamagnetic balance.** In a finite basis the static paramagnetic
 //! response `N_dia` (the band sum of [`super::momentum::transitions`]) does not cancel the
 //! diamagnetic `N`, and a kick leaves a constant current `-A_0 (N - N_dia) / Omega`. The run
 //! reports `N`, `N_dia` and the deficit, and `corrected` is the current along `e` with it
 //! removed, `j + A (N - N_dia) / Omega`. The band sum is exact for the static part of a
 //! density-only kernel only; DFT+U (through its shell occupations) and a meta-GGA (through the
 //! current term of `tau~`) respond to `Im D`, so with the adiabatic or Hartree kernel their `N_dia e` is
-//! measured first by self-consistency at a static `+-A_0` (R9b; vera's oracle, cross-checked by
+//! measured first by self-consistency at a static `+-A_0` (cross-checked by
 //! two adiabatic ramps) and the correction uses that.
 //!
 //! The kernels: the functional's own (`Adiabatic`), the exchange-correlation potential frozen at
@@ -87,8 +87,7 @@
 //! the on-site remainder, and the two agree only without that remainder,
 //! `periodic_realtime_hubbard.rs`), or the whole Hamiltonian frozen (`Independent`).
 //!
-//! **A meta-GGA reads the gauge-invariant `tau~ = tau - |j|^2 / (2 n)`** (owner decision Q19a,
-//! section 13.6.1; T6c-c): `j` is the current of the propagated Bloch orbitals, from their Bloch
+//! **A meta-GGA reads the gauge-invariant `tau~ = tau - |j|^2 / (2 n)`**: `j` is the current of the propagated Bloch orbitals, from their Bloch
 //! gradients, and the Fock matrix gains `v_tau |u|^2 / (2 n^2)` in the local potential and the
 //! imaginary-antisymmetric `F^j` of `u`, so it stays the derivative of the energy. In the field
 //! `A` the fixed basis's gradients carry no `A`, so `tau` and `j` are made kinetic,
@@ -99,9 +98,9 @@
 //! `dE_xc / dA = sum_s int v_tau,s (1 - n_v,s / n_s) j_s` (`j_s` kinetic), zero without a partial
 //! core: the run's current and the static field's trace both read it.
 //!
-//! Refused: hybrids (Q24), a meta-GGA with
+//! Refused: hybrids, a meta-GGA with
 //! `formulation="moved"` or `kernel="hartree"`, `formulation="moved"` with a time-dependent `A`,
-//! metals and fractional occupations (Q25), float32, a mesh not closed under
+//! metals and fractional occupations, a mesh not closed under
 //! `-k`, and a snapshot without a setup recipe. DFT+U is not refused with `formulation="moved"`
 //! or `kernel="hartree"`: `periodic_realtime_hubbard.rs` gates the Hartree run against the linear
 //! response of the pair densities of the self-consistent field (`dielectric_without_remainders`)
@@ -128,7 +127,7 @@ use super::{
     },
     momentum::{
         basis_momenta_with, check_inversion_closed, hubbard_operator, kinetic_potential,
-        one_center_momentum, transitions, Stars,
+        one_center_momentum, transitions_formed, Stars,
     },
 };
 use mandacaru_math::{
@@ -142,7 +141,7 @@ use nalgebra::DMatrix;
 
 type Matrix = DMatrix<C64>;
 
-/// How the vector potential enters the static LCAO basis (TDDFT_PLAN.md 13.5.2, Q20).
+/// How the vector potential enters the static LCAO basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Formulation {
     /// F1: the basis stays at `k` and `A . P + A^2 / 2` enters the Hamiltonian; the velocity
@@ -177,7 +176,7 @@ pub enum Field {
     /// `s = 1` for `t >= 0`: the electric field `-A_0 delta(t) e` (the `t = 0` sample is `0+`).
     Kick,
     /// `s = sin^2(pi t / 2 T)` up to `T = duration`, then 1: the adiabatic switch-on of a static
-    /// `A` (R9b) and a smooth pulse for the power balance (R2).
+    /// `A` and a smooth pulse for the power balance.
     Ramp { duration: f64 },
 }
 impl Field {
@@ -225,8 +224,7 @@ pub struct Request {
     pub scheme: Scheme,
     pub time_step: f64,
     pub steps: usize,
-    /// The ETRS corrector tolerance at the default kick, scaled with the kick as for a molecule
-    /// (owner decision Q18c).
+    /// The ETRS corrector tolerance at the default kick, scaled with the kick as for a molecule.
     pub corrector_tolerance: f64,
     pub max_corrector_iterations: usize,
     /// The largest energy deviation after a kick, in kick energies; `None` checks nothing. A
@@ -246,7 +244,7 @@ pub struct Request {
     pub reduce: bool,
 }
 impl Request {
-    /// The molecular defaults (Q18b): ETRS, 1e-6 at the default kick, 8 iterations, a drift of
+    /// The molecular defaults: ETRS, 1e-6 at the default kick, 8 iterations, a drift of
     /// at most 0.05 kick energies; a kick on the SCF's mesh with the adiabatic kernel.
     pub fn new(direction: [f64; 3], strength: f64, time_step: f64, steps: usize) -> Self {
         Self {
@@ -352,7 +350,7 @@ pub struct CrystalRealTime {
     pub deficit: f64,
     /// The column `N_dia e` of the static paramagnetic response, and whether it was measured by
     /// self-consistency at a static field ([`Prepared::static_response`]; DFT+U and meta-GGAs,
-    /// whose kernels respond to `Im D`; owner decision Q21a) instead of read from the band sum
+    /// whose kernels respond to `Im D`) instead of read from the band sum
     /// `band_sum` (a density-only kernel).
     pub diamagnetic_vector: [f64; 3],
     pub self_consistent: bool,
@@ -368,7 +366,7 @@ pub struct CrystalRealTime {
     pub kpoints_whole: usize,
     pub operations: usize,
     pub whole_because: Option<&'static str>,
-    /// The largest change of the `t = 0` density over the SCF's (R15), per grid point.
+    /// The largest change of the `t = 0` density over the SCF's, per grid point.
     pub initial_density_change: f64,
     pub formulation: Formulation,
     /// F2: the static current density of the moved basis's ground state along `e` (removed from
@@ -415,7 +413,7 @@ fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<Vec<usize
                 } else if f.abs() > 1e-6 {
                     return Err(Error::Unsupported(
                         "real-time propagation of a metal or of fractional occupations is not \
-                         offered (owner decision Q25)"
+                         offered"
                             .into(),
                     ));
                 }
@@ -423,7 +421,7 @@ fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<Vec<usize
             if count.is_some_and(|c| c != here) {
                 return Err(Error::Unsupported(
                     "real-time propagation of a metal is not offered: the occupied band count \
-                     changes across the mesh (owner decision Q25)"
+                     changes across the mesh"
                         .into(),
                 ));
             }
@@ -581,17 +579,52 @@ fn whole_mesh_at(
     Ok((whole, crystal))
 }
 
-/// The non-orthogonal-basis density matrices `L D_o L^dagger` of every channel.
+/// The bytes one channel's product `L D_o L^dagger` holds besides its result: `L`, `L D_o`,
+/// `L^dagger` and the product before it is stored, four `n x n` complex matrices.
+fn basis_density_bytes(n: usize) -> Result<usize> {
+    mandacaru_math::product(&[n, n, 4, std::mem::size_of::<C64>()])
+}
+
+/// The non-orthogonal-basis density matrices `L D_o L^dagger` of every channel, one channel to a
+/// lane (each is one serial product, the matrices in channel order whatever the lane count).
+/// A lane reserves its temporaries before forming them and the lanes held at once are cut by the
+/// free budget ([`Context::map_independent_within`]); a budget that does not hold one lane
+/// refuses with `Budget`.
 fn basis_densities(c: &Crystal, densities: &[Matrix]) -> Result<Vec<StoredMatrix>> {
     let nk = c.points.len();
-    densities
-        .iter()
-        .enumerate()
-        .map(|(idx, d)| {
+    let widest = densities.iter().map(Matrix::nrows).max().unwrap_or(0);
+    c.context
+        .map_independent_within(densities.len(), basis_density_bytes(widest)?, |idx| {
+            let _temporaries = c
+                .context
+                .reserve(basis_density_bytes(densities[idx].nrows())?)?;
             let lowdin = lowdin_block(&c.points[idx % nk], c.m, c.spinor);
-            StoredMatrix::new(&c.context, &lowdin * d * lowdin.adjoint(), false)
+            StoredMatrix::new(
+                &c.context,
+                &lowdin * &densities[idx] * lowdin.adjoint(),
+                false,
+            )
         })
-        .collect()
+}
+
+/// `Re tr(A B)` of two square matrices from the diagonal of the product alone, to the bit of
+/// `(a * b).trace().re`: each diagonal element is summed over the inner index in ascending order,
+/// starting from its first term (the order the matrix product sums it in), and the diagonal from
+/// zero (as `trace` does); the real part of a sum of products never reads an imaginary part
+/// of the running sum. It is the `n^2` of the traces the field terms and the current need, in
+/// place of the `n^3` product they discarded.
+fn trace_of_product(a: &Matrix, b: &Matrix) -> f64 {
+    let n = a.nrows();
+    let term = |i: usize, k: usize| a[(i, k)].re * b[(k, i)].re - a[(i, k)].im * b[(k, i)].im;
+    let mut total = 0f64;
+    for i in 0..n {
+        let mut diagonal = if n > 0 { term(i, 0) } else { 0. };
+        for k in 1..n {
+            diagonal += term(i, k);
+        }
+        total += diagonal;
+    }
+    total
 }
 
 /// The orbital samples `Phi` (`n x m`, column `a` the Bloch function `phi_a`) of a k-point and
@@ -715,8 +748,10 @@ impl<'a> CrystalMap<'a> {
         let ctx = &c.context;
         let nk = c.points.len();
         let n = c.grid.index.points();
+        let densities_stage = ctx.stage("real-time densities");
         let matrices = basis_densities(c, densities)?;
         let (rho, q) = density(c, &matrices)?;
+        drop(densities_stage);
         let meta = if self.meta {
             Some(gauge_invariant_kinetic(
                 c,
@@ -730,6 +765,7 @@ impl<'a> CrystalMap<'a> {
         };
         // The Hartree kernel masks the exchange-correlation term: the ground state's potentials
         // in place of this density's (the moment potentials are electrostatic only).
+        let potentials_stage = ctx.stage("real-time potentials");
         let mut potential = match &self.frozen_xc {
             Some(frozen) => local_potential_with(
                 c,
@@ -751,7 +787,8 @@ impl<'a> CrystalMap<'a> {
                 meta.as_ref().map(|m| m.tau.as_slice()),
             )?,
         };
-        // The current's share of the Fock matrix (TDDFT_PLAN.md 13.6.1, vera fixes 2 and 3):
+        drop(potentials_stage);
+        // The current's share of the Fock matrix:
         // d tau~ / d n_s adds v_tau |u_s|^2 / (2 n_s^2) to the local potential, and the weights
         // (v_tau,s / n_s) u_s give F^j below; d tau~ / dA gives the exchange-correlation current.
         self.xc_current = [0.; 3];
@@ -780,6 +817,7 @@ impl<'a> CrystalMap<'a> {
         };
         let operators = hubbard.as_ref().map(|(o, _)| o);
         let gradients = &self.gradients;
+        let matrices_stage = ctx.stage("real-time matrices");
         let focks = ctx.map_tasks(
             Level::Kpts,
             &mut self.workspaces,
@@ -842,6 +880,8 @@ impl<'a> CrystalMap<'a> {
                 Ok((&h + h.adjoint()) * C64::new(0.5, 0.))
             },
         )?;
+        drop(matrices_stage);
+        let energy_stage = ctx.stage("real-time energy");
         let mut terms = energy(
             c,
             &mut self.fft,
@@ -850,6 +890,7 @@ impl<'a> CrystalMap<'a> {
             q.as_slice(),
             meta.as_ref().map(|m| m.tau.as_slice()),
         )?;
+        drop(energy_stage);
         if let Some(frozen) = &self.frozen_xc {
             let dv = c.grid.index.dv();
             // The frozen kernel: the exchange-correlation term at its ground-state expansion.
@@ -884,13 +925,14 @@ impl<'a> CrystalMap<'a> {
     /// whole mesh: on stars of the field's little group, brought back by [`sym_vector`] (the
     /// part along the field, the only one the energy reads, is the stars' sum itself).
     fn momentum(&self, densities: &[Matrix]) -> [f64; 3] {
+        let _stage = self.crystal.context.stage("real-time momentum");
         let nk = self.crystal.points.len();
         let mut out = [0.; 3];
         for (idx, d) in densities.iter().enumerate() {
             let k = idx % nk;
             let weight = self.crystal.points[k].weight;
             for (axis, value) in out.iter_mut().enumerate() {
-                *value += weight * (d * &self.momenta[idx][axis]).trace().re;
+                *value += weight * trace_of_product(d, &self.momenta[idx][axis]);
             }
         }
         match &self.star_average {
@@ -909,7 +951,9 @@ impl<'a> CrystalMap<'a> {
                     .iter()
                     .zip(frozen)
                     .enumerate()
-                    .map(|(idx, (d, h))| self.crystal.points[idx % nk].weight * (d * h).trace().re)
+                    .map(|(idx, (d, h))| {
+                        self.crystal.points[idx % nk].weight * trace_of_product(d, h)
+                    })
                     .sum();
                 self.xc_current = [0.; 3];
                 (frozen.clone(), energy)
@@ -944,7 +988,7 @@ impl FockMap for CrystalMap<'_> {
 }
 
 /// The state a run starts from, on the whole mesh (module documentation): everything the
-/// propagation reads, exposed so the frozen-Hamiltonian identity (R8) can be checked against an
+/// propagation reads, exposed so the frozen-Hamiltonian identity can be checked against an
 /// exact spectral evolution.
 pub struct Prepared {
     pub setup: PeriodicSetup,
@@ -966,7 +1010,7 @@ pub struct Prepared {
     pub width: f64,
     /// The largest change of the occupied projector from the SCF potential's bands to the start's.
     pub stationarity: f64,
-    /// The largest difference of the start's density from the SCF's, per grid point (R15).
+    /// The largest difference of the start's density from the SCF's, per grid point.
     pub initial_density_change: f64,
     pub momentum_residual: f64,
     pub formulation: Formulation,
@@ -1207,6 +1251,8 @@ fn prepare_on(
         }),
     )?;
     let nk = c.points.len();
+    // What follows the setup: the momenta, the SCF potential's bands, the start's own bands.
+    let _start = ctx.stage("real-time start");
     // The diamagnetic band sum visits the propagation's own points at their own weights: the
     // stars of the field's little group, or the whole mesh in mesh order.
     let band_stars = if whole_because.is_none() {
@@ -1324,8 +1370,7 @@ fn prepare_on(
             let (levels, vectors) = eigen(fock.clone())?;
             if levels[o] - levels[o - 1] <= 1e-6 {
                 return Err(Error::Unsupported(format!(
-                    "the crystal has no gap at k-point {} of the propagation mesh (a metal; \
-                     owner decision Q25)",
+                    "the crystal has no gap at k-point {} of the propagation mesh (a metal)",
                     idx % nk
                 )));
             }
@@ -1406,6 +1451,9 @@ pub fn propagate_axes(sampler: &Sampler<'_>, request: &Request) -> Result<Vec<Cr
         one
     };
     if request.formulation == Formulation::Moved || whole_because(sampler, request).is_none() {
+        // Three runs that share nothing (each has its own mesh and setup), one after the other,
+        // each with the whole width: on lanes (a width-1 run each) they took as long and held
+        // three propagations in memory at once.
         return (0..3)
             .map(|axis| propagate(sampler, &along(axis)))
             .collect();

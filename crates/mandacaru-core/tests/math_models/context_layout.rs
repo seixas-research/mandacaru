@@ -82,8 +82,8 @@ fn k_point_tasks_run_on_their_lanes_with_their_share_and_return_in_index_order()
 }
 
 #[test]
-fn a_lane_reenters_its_context_and_sizes_its_kernels_by_its_share() {
-    // 32^3 points: the transform splits its lines over its workers in each of its three passes.
+fn a_lane_reenters_its_context_and_runs_its_kernels_on_its_own_thread() {
+    // 32^3 points: outside a lane the transform splits its lines over workers in each pass.
     let shape = [32, 32, 32];
     let input = |i: usize| -> Vec<C64> {
         (0..32768)
@@ -116,9 +116,9 @@ fn a_lane_reenters_its_context_and_sizes_its_kernels_by_its_share() {
             Ok(values)
         })
         .unwrap();
-    // Two lanes, each one counted worker whose transform started its share of two workers in
-    // each of the three passes: 2 + 2 x 3 x 2. The whole width would have started 2 + 2 x 3 x 4.
-    assert_eq!(ctx.workers_total() - before, 2 + 2 * 3 * 2);
+    // Two lanes, each one counted worker; a region opened inside a lane runs on the lane's own
+    // thread (the pool's other threads serve the other lanes), so the passes start no worker.
+    assert_eq!(ctx.workers_total() - before, 2);
     for (got, want) in out.iter().zip(&expected) {
         assert!(
             got.iter().zip(want).all(|(a, b)| a == b),
@@ -237,6 +237,112 @@ fn the_auto_layout_spreads_the_processors_over_the_tasks_it_has_and_shrinks_to_t
         .with_layout(2, 1)
         .unwrap();
     assert!(!arranged.auto_layout());
+}
+
+#[test]
+fn independent_tasks_that_hold_memory_run_on_the_lanes_the_budget_leaves_and_return_the_same() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PER_LANE: usize = 200 << 10;
+    // Eight tasks that each reserve their bytes before they work, and count how many are inside.
+    let run = |ctx: &Context| {
+        let inside = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let out = ctx
+            .map_independent_within(8, PER_LANE, |i| {
+                let _held = ctx.reserve(PER_LANE)?;
+                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                let value =
+                    (0..20_000u64).fold(i as u64, |a, k| a.wrapping_mul(31).wrapping_add(k));
+                inside.fetch_sub(1, Ordering::SeqCst);
+                Ok(value)
+            })
+            .unwrap();
+        (out, most.load(Ordering::SeqCst))
+    };
+    let roomy = Context::new(Some(4), 64 << 20).unwrap();
+    let (reference, _) = run(&roomy);
+    assert_eq!(reference.len(), 8);
+    // 1 MiB: half of it is 2 lanes of 200 KiB, never the 4 workers.
+    let tight = Context::new(Some(4), 1 << 20).unwrap();
+    let (out, most) = run(&tight);
+    assert_eq!(out, reference, "the results do not depend on the lanes");
+    assert!(most <= 2, "{most} tasks held their memory at once");
+    assert!(tight.workers_peak() <= 2);
+    assert!(tight.memory_peak() <= 1 << 20);
+    // Room for one lane only: one task at a time, the same results.
+    let one = Context::new(Some(4), 2 * PER_LANE).unwrap();
+    let (out, most) = run(&one);
+    assert_eq!(out, reference);
+    assert_eq!(most, 1);
+    // A budget that does not hold even one lane refuses, by name.
+    let none = Context::new(Some(4), PER_LANE / 2).unwrap();
+    let refused = none.map_independent_within(8, PER_LANE, |_| {
+        let _held = none.reserve(PER_LANE)?;
+        Ok(())
+    });
+    assert!(matches!(refused, Err(Error::Budget { .. })));
+}
+
+#[test]
+fn independent_tasks_run_on_at_most_the_lanes_a_cap_names_and_return_the_same() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ctx = Context::new(Some(4), 64 << 20).unwrap();
+    let run = |cap: usize| {
+        let inside = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let out = ctx
+            .map_independent_capped(8, 0, cap, |i| {
+                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                let value =
+                    (0..200_000u64).fold(i as u64, |a, k| a.wrapping_mul(31).wrapping_add(k));
+                inside.fetch_sub(1, Ordering::SeqCst);
+                Ok(value)
+            })
+            .unwrap();
+        (out, most.load(Ordering::SeqCst))
+    };
+    let (reference, _) = run(usize::MAX);
+    assert_eq!(reference.len(), 8);
+    for cap in [0, 1, 2, 3] {
+        let (out, most) = run(cap);
+        assert_eq!(
+            out, reference,
+            "the results do not depend on a cap of {cap}"
+        );
+        assert!(
+            most <= cap.max(1),
+            "{most} tasks at once under a cap of {cap}"
+        );
+    }
+}
+
+#[test]
+fn a_single_lane_keeps_the_context_policy_and_returns_the_bits_of_many_lanes() {
+    // A task on the one lane of a cap of one still has the context's pool and its whole width
+    // (the regions its kernels open run on the pool), and the results are those of four lanes.
+    let ctx = Context::new(Some(4), 64 << 20).unwrap();
+    assert_eq!(ctx.independent_lanes(8, 0, 1), 1);
+    assert_eq!(ctx.independent_lanes(8, 0, usize::MAX), 4);
+    let seen = |lanes: usize| {
+        ctx.map_independent_lanes(lanes, 8, |i| {
+            let value = (0..50_000u64).fold(i as u64, |a, k| a.wrapping_mul(31).wrapping_add(k));
+            Ok((value, ctx.pool().is_some(), ctx.width()))
+        })
+        .unwrap()
+    };
+    let one = seen(1);
+    let many = seen(4);
+    for (i, (value, pool, width)) in one.iter().enumerate() {
+        assert!(*pool, "task {i} on a single lane lost the pool");
+        assert_eq!(
+            *width,
+            ctx.width(),
+            "task {i} on a single lane lost the width"
+        );
+        assert_eq!(*value, many[i].0, "task {i} differs from the many-lane run");
+    }
 }
 
 #[test]

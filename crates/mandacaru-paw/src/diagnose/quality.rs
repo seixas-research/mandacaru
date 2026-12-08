@@ -30,7 +30,7 @@ use mandacaru_math::{Context, Result};
 use std::collections::BTreeMap;
 
 /// A channel whose smooth partial waves keep more than this residual kinetic energy above
-/// `q_cut` (Hartree) is hard. Measured on the shipped sets (2026-11-09 audit): O 2p keeps 0.017
+/// `q_cut` (Hartree) is hard. Measured on the shipped sets: O 2p keeps 0.017
 /// Ha and its molecules converge at 0.2 Angstrom; Cl converges too (HCl moves 5 meV between 0.20
 /// and 0.15 Angstrom). Br d keeps 8.2 Ha and HBr moves 186 eV over the same step; Xe 4d keeps
 /// 2.4 Ha and sits 3.1 / 2.9 / 1.6 eV off its level at 0.2 / 0.15 / 0.1 Angstrom. One Hartree,
@@ -211,7 +211,7 @@ pub fn grid_residual(
 }
 
 /// The grid residual (Hartree per atom) a dataset may leave at its working spacing. Calibrated on
-/// the measured outcomes of the 2026-11-09 audit: predicted from the shipped pbe-sr files, Cl
+/// the measured outcomes of an audit of the shipped sets: predicted from the shipped pbe-sr files, Cl
 /// changes by 2.3e-4 Ha (6 meV) between 0.20 and 0.15 Angstrom where HCl moved 5 meV, and Br by
 /// 3.1 Ha (85 eV) where HBr moved 186 eV; O leaves 9.0 mHa at 0.15 and 0.9 mHa at 0.12.
 pub const GRID_TOLERANCE: f64 = 1e-2;

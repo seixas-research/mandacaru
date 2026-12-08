@@ -12,6 +12,7 @@
 //! that move every node alike compare equal.
 use crate::invalid;
 use mandacaru_math::{product, Result};
+use mandacaru_models::grid_xc::GridReal;
 
 /// `n'_i = sum_j matrix[i][j] n_j + shift[i]` modulo `N_i`, on the grid of `grid` nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +177,10 @@ impl NodeMap {
 /// The group average of a scalar field: `out[k] = (1/n) sum_o field[image_o(k)]`, the sum over the
 /// operations in the order of `maps`, node by node (the symmetrization of every density and
 /// potential the SCF carries). `field` and `out` hold one value per node of `grid`.
-pub fn average(grid: [usize; 3], maps: &[NodeMap], field: &[f64], out: &mut [f64]) {
-    let count = maps.len() as f64;
+pub fn average<R: GridReal>(grid: [usize; 3], maps: &[NodeMap], field: &[R], out: &mut [R]) {
+    let count = R::constant(maps.len() as f64);
     walk(grid, maps, |k, images| {
-        out[k] = images.iter().map(|&p| field[p]).sum::<f64>() / count;
+        out[k] = images.iter().map(|&p| field[p]).sum::<R>() / count;
     });
 }
 
@@ -190,21 +191,21 @@ pub fn average(grid: [usize; 3], maps: &[NodeMap], field: &[f64], out: &mut [f64
 /// (a current), of `det R` times the rotation (and the sign of time reversal) for an axial one (a
 /// magnetization), and for the tensor of an axial and a polar index (a spin current, `D = 9`) the
 /// product of the two, `det R (R^T kron R^T)`.
-pub fn average_blocks<const D: usize>(
+pub fn average_blocks<R: GridReal, const D: usize>(
     grid: [usize; 3],
     maps: &[NodeMap],
-    matrices: &[nalgebra::SMatrix<f64, D, D>],
-    field: &[f64],
-    out: &mut [f64],
+    matrices: &[nalgebra::SMatrix<R, D, D>],
+    field: &[R],
+    out: &mut [R],
 ) {
     assert_eq!(maps.len(), matrices.len(), "one matrix per node map");
     assert_eq!(field.len() % D, 0, "whole blocks of the grid");
     let n = field.len() / D;
-    let inv_n = 1. / maps.len() as f64;
+    let inv_n = R::ONE / R::constant(maps.len() as f64);
     walk(grid, maps, |k, images| {
-        let mut sum = nalgebra::SVector::<f64, D>::zeros();
+        let mut sum = nalgebra::SVector::<R, D>::zeros();
         for (&p, matrix) in images.iter().zip(matrices) {
-            sum += matrix * nalgebra::SVector::<f64, D>::from_fn(|c, _| field[c * n + p]);
+            sum += matrix * nalgebra::SVector::<R, D>::from_fn(|c, _| field[c * n + p]);
         }
         for c in 0..D {
             out[c * n + k] = sum[c] * inv_n;

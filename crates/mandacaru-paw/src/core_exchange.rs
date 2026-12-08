@@ -1,5 +1,5 @@
 //! The exchange of the valence with a frozen core, one-center, for the PAW Hartree-Fock
-//! Hamiltonian (stage 4-0c of `dev_plan/BLOCH_VQE_PLAN.md`).
+//! Hamiltonian.
 //!
 //! A frozen core subshell `(n_c, l_c)` holding `q_c` electrons, spherically averaged (a closed
 //! shell is spherical already), exchanges with a valence function of angular momentum `l`

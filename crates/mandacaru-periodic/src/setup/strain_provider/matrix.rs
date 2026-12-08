@@ -15,11 +15,11 @@
 //! scatters.
 use super::{StrainFields, StrainSetup};
 use crate::{
-    gradient::Term, invalid, setup::basis_gradient::ShortRange, setup::pulay::block_len,
-    setup::pulay::block_samples, setup::pulay::kinetic_setup, setup::pulay::KineticSetup,
-    setup::pulay::Matrix, setup::shells::Sampling, setup::sphere_table::SphereTable,
-    setup::strain_grid::VOIGT, setup::strain_pulay::bloch_values, setup::strain_pulay::dotc,
-    setup::strain_pulay::hermitian, setup::strain_pulay::tau_strain,
+    gradient::Term, invalid, setup::basis_gradient::ShortRange, setup::projection_table::Formation,
+    setup::pulay::block_len, setup::pulay::block_samples, setup::pulay::kinetic_setup,
+    setup::pulay::KineticSetup, setup::pulay::Matrix, setup::shells::Sampling,
+    setup::sphere_table::SphereTable, setup::strain_grid::VOIGT, setup::strain_pulay::bloch_values,
+    setup::strain_pulay::dotc, setup::strain_pulay::hermitian, setup::strain_pulay::tau_strain,
     setup::strain_samples::weighted_derivatives_along, setup::strain_samples::StrainSamples,
     stress_terms::Direction, stress_terms::SpinMatrices,
 };
@@ -58,6 +58,10 @@ fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
 impl StrainSetup<'_> {
     /// The image-resolved short-range sphere tables of every atom, formed on first use.
     pub(super) fn sphere_tables(&self) -> Result<&[SphereTable]> {
+        self.sphere_tables_as(Formation::Lazy)
+    }
+
+    pub(super) fn sphere_tables_as(&self, formation: Formation<'_>) -> Result<&[SphereTable]> {
         let sites = &self.inputs.sites;
         let spheres: Vec<ShortRange> = sites
             .atoms
@@ -69,8 +73,13 @@ impl StrainSetup<'_> {
                 sigma: sites.sigma,
             })
             .collect();
-        self.projections
-            .short_range(self.ctx, self.inputs.shells, self.lattice(), &spheres)
+        self.projections.short_range_as(
+            formation,
+            self.ctx,
+            self.inputs.shells,
+            self.lattice(),
+            &spheres,
+        )
     }
 
     /// The scalar-frame `(potential channel, matrix)` pairs a term contracts for one spin channel.

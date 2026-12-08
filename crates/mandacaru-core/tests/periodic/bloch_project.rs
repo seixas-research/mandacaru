@@ -99,9 +99,13 @@ fn the_workers_of_a_projection_are_bounded_by_the_context_and_add_in_group_order
             ctx.workers_peak()
         );
         if threads > 1 {
-            assert!(
-                ctx.workers_peak() > 1,
-                "the test must start several workers"
+            // The work is split by image: one worker task per image up to the width (the problem
+            // has four images). The count of tasks started is structural; the peak of those
+            // that overlapped in time depends on the load of the machine and is only bounded.
+            assert_eq!(
+                ctx.workers_total(),
+                threads,
+                "the projection must split into one task per thread"
             );
         }
         // Forty repeats: before the partial arrays were added in worker order, three or more

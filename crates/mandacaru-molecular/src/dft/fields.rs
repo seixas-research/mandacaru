@@ -248,8 +248,8 @@ pub(crate) fn add_vector_potential(
 }
 /// The grid fields behind a meta-GGA's gauge-invariant kinetic density at the orthonormal-frame
 /// densities `d` (one per-spin matrix of a restricted state, or both spins), formed as the
-/// real-time builder forms them (`evaluate_with` at complex densities, TDDFT_PLAN.md 13.6.1),
-/// each `[spin][point]`. The diagnostic of R16(b): after a length kick only the valence carries
+/// real-time builder forms them (`evaluate_with` at complex densities),
+/// each `[spin][point]`. The diagnostic of the current: after a length kick only the valence carries
 /// the current, so `tau~` shifts by the partial core's share.
 pub struct KineticFields {
     /// The valence density `n_v,s`.

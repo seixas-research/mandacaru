@@ -4,7 +4,10 @@ mod budget;
 mod counters;
 mod exchange;
 mod failure;
+#[cfg(feature = "mpi")]
+mod mpi_tags;
 mod ordered;
+mod ranks;
 mod reduction;
 
 use crate::InProcess;

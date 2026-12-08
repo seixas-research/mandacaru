@@ -36,6 +36,7 @@ spinor point function, "relativistic exchange" the correction of a spin-orbit da
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `lda` | lda | no | no | yes | yes | no | no | 1 | no |
 | `pbe` | pbe | yes | no | yes | yes | no | no | 0.94 | 0.83 |
+| `reg-pbe` | reg-pbe | yes | no | yes | yes | no | no | 0.94 | 0.83 |
 | `r2scan` | r2scan | yes | yes | no | yes | no | no | 1 | no |
 | `hse06` | hse06 | yes | no | yes | no | yes | no | no | no |
 | `pbe+rvv10` | pbe | yes | no | yes | yes | no | 6.3 | no | no |
@@ -124,9 +125,8 @@ reduced by its magnetic group (see `symmetry` in the `Mandacaru` docstring and
 basis, with energy and analytic forces ([molecules](#dft-u-molecules)), and a crystal also has
 analytic stress; `xc="hse06"` takes it for a collinear molecule or crystal (SCF, forces and, for a
 crystal, stress: [the hybrid](#dft-u-hybrid-crystals)). A molecule with another method raises
-`ValueError`, and a spinor hybrid, `hubbard_response` on a hybrid, or `precision="float32"` raises
-(`NotImplementedError` for the first two, `ValueError` for the last; the full list is in
-[DFT+U](../guide/dft_u.md)).
+`ValueError`, and a spinor hybrid or `hubbard_response` on a hybrid raises `NotImplementedError`
+(`precision="float32"` runs with `hubbard_u`; the full list is in [DFT+U](../guide/dft_u.md)).
 
 **Excited states.** `get_excitations()` is a post-SCF request on a converged `rhf` or
 `uhf` state or on a `dft` state with `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"`, with or

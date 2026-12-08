@@ -37,13 +37,46 @@ fn parseval_coulomb_quadratic_form_matches_the_real_space_convolution() {
 }
 
 #[test]
+fn the_float32_quadratic_form_of_a_large_grid_stays_near_the_float64_one() {
+    use mandacaru_math::{fft::Poisson, SpatialGrid};
+    // 70^3 reciprocal terms: a float32 running sum came out low by 2e-4 to 1e-3 relative.
+    let context = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let grid = SpatialGrid::new(
+            [70, 70, 70],
+            [0.; 3],
+            [0.3, 0., 0., 0., 0.3, 0., 0., 0., 0.3],
+            false,
+        )
+        .unwrap();
+        let n = grid.index.points();
+        let density: Vec<f64> = (0..n)
+            .map(|i| 1. + (i as f64 * 0.013).sin() * (i as f64 * 0.0007).cos())
+            .collect();
+        let narrow: Vec<f32> = density.iter().map(|&v| v as f32).collect();
+        let wide: Vec<f64> = narrow.iter().map(|&v| f64::from(v)).collect();
+        let exact = Poisson::<f64>::periodic(&context, &grid)
+            .unwrap()
+            .quadratic_form_real(&wide)
+            .unwrap();
+        let low = Poisson::<f32>::periodic(&context, &grid)
+            .unwrap()
+            .quadratic_form_real(&narrow)
+            .unwrap();
+        let relative = (f64::from(low) - exact).abs() / exact.abs();
+        assert!(relative < 2e-5, "relative error {relative:e}");
+    }
+    assert_eq!(context.memory_used(), 0);
+}
+
+#[test]
 fn fft_batches_match_independent_dft_and_parallel_roundtrips() {
     for shape in [[3, 4, 5], [32, 33, 35]] {
         let count = shape.iter().product();
         let input: Vec<_> = (0..count)
             .map(|k| C64::new((0.13 * k as f64).sin(), (0.07 * k as f64).cos()))
             .collect();
-        let mut reference = None;
+        let mut reference: Option<Vec<C64>> = None;
         for threads in [1, 3] {
             let context = Context::new(Some(threads), 64 << 20).unwrap();
             {
@@ -98,6 +131,6 @@ fn fft_batches_match_independent_dft_and_parallel_roundtrips() {
         }
     }
     let context = Context::new(Some(3), 1024).unwrap();
-    assert!(Fft3::new(&context, [32; 3]).is_err());
+    assert!(Fft3::<f64>::new(&context, [32; 3]).is_err());
     assert_eq!(context.memory_used(), 0);
 }

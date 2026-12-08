@@ -4,6 +4,7 @@ use mandacaru_math::{linalg::eigen, product, Buffer, Context, Reservation, Resul
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
+pub mod kinetic;
 type Matrix = DMatrix<C64>;
 
 pub struct ActiveDensity<'a> {
@@ -150,6 +151,16 @@ pub fn analyze(
     })
 }
 
+/// The units of the field a quantity samples: what `volumetric_field` labels it with.
+pub fn field_units(quantity: &str) -> Result<&'static str> {
+    Ok(match quantity {
+        "density" | "reference_density" | "difference_density" => "e/Bohr^3",
+        "natural_orbital" => "Bohr^-3/2",
+        "kinetic_energy_density" => "Ha/Bohr^3",
+        "elf" => "dimensionless",
+        _ => return Err(invalid("unknown native molecular field quantity")),
+    })
+}
 pub struct Field {
     pub values: Buffer<f64>,
     pub integral: f64,

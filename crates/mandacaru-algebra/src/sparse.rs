@@ -1,21 +1,22 @@
 //! Compressed-row storage built directly from a Pauli sum on its basis.
-use super::{amplitude::Amplitude, parallel::parallel_rows, Basis, Operator, C64};
+use super::{abs, amplitude::Scalar, parallel::parallel_rows, Basis, Operator};
 use mandacaru_math::{product, Buffer, Context, Error, Result};
+use num_complex::Complex;
 use std::collections::BTreeMap;
 
 /// Row `r` holds, for every flip mask that reaches it from a basis state, the column of that
 /// source state and the exact coefficient sum of the mask's strings at it; applying the matrix
 /// gathers each row from inputs it only reads, so the rows split across threads.
-pub struct SparseMatrix {
-    identity: C64,
+pub struct SparseMatrix<T: Scalar = f64> {
+    identity: Complex<T>,
     /// The building context: its worker pool runs every large action.
     context: Context,
     offsets: Buffer<usize>,
     columns: Buffer<usize>,
-    values: Buffer<C64>,
+    values: Buffer<Complex<T>>,
 }
-impl SparseMatrix {
-    pub fn new(ctx: &Context, basis: &Basis, op: &Operator) -> Result<Self> {
+impl<T: Scalar> SparseMatrix<T> {
+    pub fn new(ctx: &Context, basis: &Basis, op: &Operator<T>) -> Result<Self> {
         if basis.n != op.n {
             return Err(Error::Invalid("operator basis mismatch".into()));
         }
@@ -48,17 +49,17 @@ impl SparseMatrix {
             for (&flip, terms) in &flips {
                 let source = ket ^ flip;
                 if let Some(column) = basis.index(source) {
-                    let value: C64 = terms
+                    let value: Complex<T> = terms
                         .iter()
-                        .map(|&(z, coefficient)| {
+                        .map(|&(z, coefficient): &(u64, Complex<T>)| {
                             if (z & source).count_ones() % 2 == 0 {
                                 coefficient
                             } else {
                                 -coefficient
                             }
                         })
-                        .sum();
-                    if value.norm() <= 1e-14 {
+                        .fold(Complex::default(), |sum, term| sum + term);
+                    if abs(value) <= T::CANCELLED {
                         continue;
                     }
                     columns.as_mut_slice()[cursor] = column;
@@ -76,19 +77,19 @@ impl SparseMatrix {
             values,
         })
     }
-    /// `out = H state`; the state is stored in either precision, the row is float64.
-    pub fn apply_into<A: Amplitude>(&self, state: &[A], out: &mut [C64]) {
-        out.fill(C64::default());
-        self.add_into(state, C64::new(1., 0.), out);
+    /// `out = H state`, the state and the row in the matrix's precision.
+    pub fn apply_into(&self, state: &[Complex<T>], out: &mut [Complex<T>]) {
+        out.fill(Complex::default());
+        self.add_into(state, Complex::new(T::ONE, T::ZERO), out);
         for (value, amplitude) in out.iter_mut().zip(state) {
-            *value += self.identity * amplitude.widen();
+            *value += self.identity * *amplitude;
         }
     }
-    pub fn apply_centered_into<A: Amplitude>(&self, state: &[A], out: &mut [C64]) {
-        out.fill(C64::default());
-        self.add_into(state, C64::new(1., 0.), out);
+    pub fn apply_centered_into(&self, state: &[Complex<T>], out: &mut [Complex<T>]) {
+        out.fill(Complex::default());
+        self.add_into(state, Complex::new(T::ONE, T::ZERO), out);
     }
-    fn add_into<A: Amplitude>(&self, state: &[A], scale: C64, out: &mut [C64]) {
+    fn add_into(&self, state: &[Complex<T>], scale: Complex<T>, out: &mut [Complex<T>]) {
         let (offsets, columns, values) = (
             self.offsets.as_slice(),
             self.columns.as_slice(),
@@ -100,14 +101,14 @@ impl SparseMatrix {
                 let row = start + offset;
                 // Four independent partial sums in a fixed order: a row's entries no longer wait
                 // on one another, and the result does not depend on the thread split.
-                let mut partial = [C64::default(); 4];
+                let mut partial = [Complex::<T>::default(); 4];
                 let (first, last) = (offsets[row], offsets[row + 1]);
                 for (k, (&column, &entry)) in columns[first..last]
                     .iter()
                     .zip(&values[first..last])
                     .enumerate()
                 {
-                    partial[k % 4] += entry * state[column].widen();
+                    partial[k % 4] += entry * state[column];
                 }
                 *value += scale * ((partial[0] + partial[1]) + (partial[2] + partial[3]));
             }

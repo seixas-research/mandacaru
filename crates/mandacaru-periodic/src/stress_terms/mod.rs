@@ -1,4 +1,4 @@
-//! The analytic stress of a plain-DFT PAW-LCAO crystal (AS-4/AS-5): the strain `eps` as one more
+//! The analytic stress of a plain-DFT PAW-LCAO crystal: the strain `eps` as one more
 //! perturbation of the force engine's chain rule.
 //!
 //! # Derivation
@@ -75,10 +75,10 @@ pub use directions::{Direction, Directions};
 use super::{
     gradient::{Frozen, Layout, Matrix, SpinOrbit, Term},
     invalid,
-    ranks::Ranks,
 };
 use mandacaru_math::{Error, Result, C64};
 use mandacaru_models as models;
+use mandacaru_transport::Ranks;
 
 /// `[a][b]`: the derivative with respect to the strain entry `eps_ab`.
 pub type Tensor<T> = [[T; 3]; 3];
@@ -112,7 +112,7 @@ pub trait Strain: Sync {
     /// (the projection and short-range sphere quadrature); [`pulay::contract`] calls it before the
     /// k-point lanes start, so the tables are not formed on one lane's thread while the others
     /// wait for it. The default has nothing to form.
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self, _ranks: Ranks<'_>) -> Result<()> {
         Ok(())
     }
     /// The strain directions the matrix terms are contracted along, and how the numbers become
@@ -216,7 +216,7 @@ pub struct Breakdown {
     pub xc_nonlocal: Tensor<f64>,
     /// SO-1, zero for a scalar crystal.
     pub spin_orbit: Tensor<f64>,
-    /// H-1..H-6, the explicit derivative of the screened exact exchange at fixed `D` (AS-9): the
+    /// H-1..H-6, the explicit derivative of the screened exact exchange at fixed `D`: the
     /// sum of `exchange_parts`, zero for a semilocal crystal.
     pub exchange: Tensor<f64>,
     /// The terms of `exchange`, `None` for a semilocal crystal.
@@ -404,7 +404,7 @@ pub(crate) fn stress_on<S: Strain>(
     ))
 }
 
-/// The stress of a scalar collinear HYBRID crystal (AS-9): every semilocal term of [`contract`]
+/// The stress of a scalar collinear HYBRID crystal: every semilocal term of [`contract`]
 /// (with `W` built from the bands of the hybrid Hamiltonian, which is the frozen state's job)
 /// plus the explicit derivative of the screened exact exchange, [`hybrid::exchange_terms`].
 pub fn stress_hybrid<S: Strain>(

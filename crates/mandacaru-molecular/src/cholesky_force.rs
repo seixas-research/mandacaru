@@ -1,5 +1,5 @@
 //! The analytic derivative of a fixed-pivot Cholesky model of the two-electron integrals, and of
-//! its double-factorized truncation (FF-3a and FF-4c).
+//! its double-factorized truncation.
 //!
 //! A fixed-pivot pivoted Cholesky is the Nystrom approximant `W_chol = W[:,S] W[S,S]^-1 W[S,:]`
 //! of the pair matrix `W` of the pseudo-grid Coulomb integrals (`math::pivoted_cholesky`). With
@@ -24,9 +24,9 @@
 //! Two consumers build `(Z, C)`:
 //!
 //! * the fitted Coulomb forms of a relaxed density ([`forms_pair_action`]): `M = Gamma L`, the
-//!   Nystrom effective density `Gamma_eff = Gamma B^T` of the plan (FF-3a);
+//!   Nystrom effective density `Gamma_eff = Gamma B^T`;
 //! * the truncated double factorization ([`truncation_response`]): `M = [Y_l]`, with `Y_l` the
-//!   image of the leaf's density under the Frechet map of its eigenvalue truncation (FF-4c). It is
+//!   image of the leaf's density under the Frechet map of its eigenvalue truncation. It is
 //!   built as the difference from the untruncated model, so the derivative that the force path
 //!   already takes is corrected by what the truncation changes.
 //!
@@ -45,9 +45,23 @@ use super::{
 };
 use mandacaru_math::C64;
 use mandacaru_math::{fft::Poisson, linalg::real_eigen};
-use mandacaru_math::{product, Context, Reservation, Result};
+use mandacaru_math::{product, Buffer, Context, Level, Reservation, Result};
 use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut, DVector};
 use std::sync::{Arc, Mutex};
+
+/// What one lane of the pivot loop of [`MolecularIntegrals::pair_action_gradient_prepared`] holds:
+/// its Poisson solver and the source field of the pivot it is solving.
+struct PivotLane {
+    poisson: Poisson,
+    source: Buffer<C64>,
+}
+
+/// One pivot's potentials (`P_s` in the real part, `Q_s` in the imaginary part) and its orbital
+/// action `Z_s phi` (`g x q`, orbital-major), which the loop adds to its sums in pivot order.
+struct PivotResult {
+    solved: Vec<C64>,
+    transformed: Vec<f64>,
+}
 
 /// The pivot-side pieces `(Z, C)` of a differential (see the module documentation) over the
 /// orbitals `frame` (`m x q`, raw atomic-orbital coefficients, columns): `z` holds `Z_s` as the
@@ -135,12 +149,11 @@ const SINGULAR_GAP: f64 = 1e-12;
 /// a kept `t` and a dropped `s` eigenvalue ([`straddling_gap`]), below which the force of a
 /// truncated model is refused: the two are degenerate to this tolerance, which of them the model
 /// keeps is not defined, and the truncated energy can jump within a displacement as small as the
-/// gap's. No gap at which the force fails was reached (FF-4e): on cuts
-/// of leaf 64 of water the force matches the replay oracle to 1e-6 eV/A down to a gap of 1.7e-6
-/// (7.5e-7 eV/A at an oracle step of 3.5e-7 Bohr), and below it the oracle's own noise, about
-/// 3.5e-13 eV/A divided by its step, hides any force error at every gap measured down to 1.4e-7.
-/// The tolerance is therefore the default of the measurement rule, 1e-5, with no failing gap
-/// behind it: a wider margin than the 5.4e-6 and 1.7e-6 rows that were verified.
+/// gap's. No gap at which the force fails was reached: the force matches the replay oracle (the
+/// energy of the same cut rebuilt at displaced geometries) as far down in gap as the oracle can
+/// tell, and below that its own rounding noise, divided by its step, hides any force error. The
+/// tolerance is therefore the default of the measurement rule, with no failing gap behind it, and
+/// it is wider than the smallest gaps at which the match was verified.
 pub const MIN_TRUNCATION_GAP: f64 = 1e-5;
 
 /// The base of an augmented factorization (the Cholesky vectors).
@@ -666,6 +679,7 @@ pub fn truncation_response_with(
     orbitals: &DMatrix<f64>,
     active_two: &[f64],
 ) -> Result<Truncation> {
+    let _stage = ctx.stage("truncation response");
     let n = orbitals.ncols();
     let m = eri.m();
     if active_two.len() != n.pow(4) {
@@ -855,6 +869,7 @@ pub fn spinor_truncation_response_with(
     active_indices: &[usize],
     active_two: &[C64],
 ) -> Result<SpinorTruncation> {
+    let _stage = ctx.stage("truncation response");
     let m = eri.m();
     let n_full = 2 * m;
     let n_act = active_indices.len();
@@ -1018,7 +1033,7 @@ pub fn spinor_truncation_response_with(
 }
 
 /// The pivot-side pieces of the Nystrom-consistent derivative of the Coulomb forms `forms` of a
-/// relaxed density (FF-3a): with `M = Gamma L` the closed form `Gamma_eff = Gamma B^T`,
+/// relaxed density: with `M = Gamma L` the closed form `Gamma_eff = Gamma B^T`,
 /// `B = W_SS^-1 W[S,:] = T^-T L^T`, so each form `k` is fitted by `c_k = T^-T (L^T x_k)` and
 /// `zeta_s = sum_k lambda_k c_ks rho_k`, `C = (1/2) sum_k lambda_k c_k c_k^T`. `canonical` holds
 /// the orbitals the forms are written over (`m x q`, orthonormal frame, columns) and `frame` the
@@ -1203,8 +1218,8 @@ impl MolecularIntegrals {
     /// to the model's slot: its gap rate is the largest component of [`Self::gap_gradient`], its
     /// distance `gap / rate`. A report only: the force is refused by gap
     /// ([`MIN_TRUNCATION_GAP`]), not by this distance, and the leaf of the smallest gap is not
-    /// always the nearest crossing (FF-4d probed up to three leaves of an H4 row and found one
-    /// 40 percent nearer). `None` when no leaf is cut.
+    /// always the nearest crossing (probing several leaves of an H4 row found a nearer one at
+    /// another leaf). `None` when no leaf is cut.
     fn crossing(
         &self,
         plan: &Arc<PivotPlan>,
@@ -1267,10 +1282,12 @@ impl MolecularIntegrals {
     /// ([`PreparedPairAction`]). Any differential of the same model applies to it.
     pub fn prepare_pair_action(&self, action: &PairAction<'_>) -> Result<PreparedPairAction> {
         self.require_pair_action_shapes(action)?;
+        let stage = self.context.stage("pair action crossing");
         let crossing = match &action.crossing {
             Some(probes) => self.crossing(&action.plan, &action.frame, probes)?,
             None => None,
         };
+        drop(stage);
         let cuts: Vec<(usize, f64)> = action.crossing.as_ref().map_or_else(Vec::new, |p| {
             p.cuts.iter().map(|c| (c.leaf, c.gap)).collect()
         });
@@ -1296,7 +1313,9 @@ impl MolecularIntegrals {
     /// transform (the isolated kernel is real, so the two real fields do not mix); the action on
     /// the orbitals is `2 P_s Z_s phi` and on the pivot orbitals `Q_s phi_b` and `Q_s phi_a`. The
     /// forms of `exact` subtract their exact Hartree action `2 lambda V[rho] x phi`. The grid
-    /// holds `q + m` orbital rows and three more grid-sized fields; no array has `r` rows.
+    /// holds `q + m` orbital rows and a few more grid-sized fields; no array has `r` rows. The
+    /// pivots run in windows, one per lane with a solver of its own, and their sums are formed
+    /// in pivot order, so the lane count never reaches the result.
     pub fn pair_action_gradient_prepared(
         &self,
         prepared: &PreparedPairAction,
@@ -1318,74 +1337,141 @@ impl MolecularIntegrals {
             let dv = self.grid.index.dv();
             // The Lowdin orbitals the pivots index, as the factorization saw them.
             let identity = DMatrix::<f64>::identity(m, m);
+            let stage = ctx.stage("pair action orbitals");
             let phi_l = on_grid_columns(ctx, &self.orthonormal_samples, &identity, g)?;
             let phi_f = on_grid_columns(ctx, &self.samples, &action.frame, g)?;
+            drop(stage);
             let phi_t = DMatrixView::from_slice(phi_f.as_slice(), g, q);
             let mut act = ctx.allocate::<f64>(product(&[q.max(1), g])?)?;
             let mut pivot_act = ctx.allocate::<f64>(product(&[m, g])?)?;
-            let mut poisson = if self.grid.periodic {
+            let poisson = if self.grid.periodic {
                 Poisson::periodic(ctx, &self.grid)?
             } else {
                 Poisson::isolated(ctx, &self.grid)?
             };
-            let mut source = ctx.allocate::<C64>(g)?;
-            let mut solved = ctx.allocate::<C64>(g)?;
-            let mut product_buffer = ctx.allocate::<f64>(g)?;
-            let mut zeta = ctx.allocate::<f64>(g)?;
-            let mut transformed = ctx.allocate::<f64>(product(&[q.max(1), g])?)?;
             let orbitals: Vec<(usize, usize)> = (0..r).map(|s| action.plan.orbitals(s)).collect();
-            for s in 0..r {
-                let (a, b) = orbitals[s];
-                let (ra, rb) = (a * g, b * g);
-                for i in 0..g {
-                    product_buffer.as_mut_slice()[i] =
-                        phi_l.as_slice()[ra + i] * phi_l.as_slice()[rb + i];
-                }
-                // T_s = Phi Z_s (points x q) and zeta_s(i) = Phi(i) . T_s(i).
-                let z_s = DMatrix::from_fn(q, q, |i, j| action.z[(i * q + j, s)]);
-                for start in (0..g).step_by(POINT_BLOCK) {
-                    let count = POINT_BLOCK.min(g - start);
-                    let block = phi_t.rows(start, count);
-                    let tb = block * &z_s;
-                    for i in 0..count {
-                        zeta.as_mut_slice()[start + i] = block.row(i).dot(&tb.row(i));
+            // A pivot's solve is one serial computation that reads the shared orbitals and
+            // changes nothing, so the pivots of a window run side by side, one per lane. Their
+            // sums over the pivots are then formed in pivot order, as the serial loop forms them,
+            // so the bits do not depend on the lane count. A lane holds a solver of its own and
+            // the source field; a window holds each pivot's potential and orbital action. One
+            // lane keeps the solver (its transform runs on the whole width) and a window of one,
+            // so it holds what a serial loop holds; more lanes each fork a one-worker solver,
+            // which gives the same bits. The lanes fill at most half of what is free and the
+            // window a quarter of it.
+            let stage = ctx.stage("pair action pivots");
+            let slot = product(&[g, 16 + 8 * q])?;
+            let lane_bytes = poisson.fork_bytes().saturating_add(product(&[g, 16])?);
+            // A lane takes a pivot of the window, so there are never more lanes than the window
+            // holds.
+            let slots = (ctx.free_budget_bytes() / 4 / slot.max(1)).max(1);
+            let lanes = ctx
+                .lanes(Level::Threads, r.max(1))
+                .min(ctx.free_budget_bytes() / 2 / lane_bytes.max(1))
+                .min(slots)
+                .max(1);
+            let window = if lanes == 1 {
+                1
+            } else {
+                (4 * lanes).min(r.max(1)).min(slots)
+            };
+            let (mut states, mut spare) = if lanes == 1 {
+                let lane = PivotLane {
+                    poisson,
+                    source: ctx.allocate::<C64>(g)?,
+                };
+                (vec![lane], None)
+            } else {
+                let states = (0..lanes)
+                    .map(|_| {
+                        Ok(PivotLane {
+                            poisson: poisson.fork(ctx)?,
+                            source: ctx.allocate::<C64>(g)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (states, Some(poisson))
+            };
+            let window_bytes = ctx.reserve(product(&[window, slot])?)?;
+            let (pair_z, pair_c) = (&action.z, &action.c);
+            for first in (0..r).step_by(window) {
+                let count = window.min(r - first);
+                let results = ctx.map_tasks(Level::Threads, &mut states, count, |lane, t| {
+                    let s = first + t;
+                    let (a, b) = orbitals[s];
+                    let mut transformed = vec![0.; q * g];
+                    let source = lane.source.as_mut_slice();
+                    // T_s = Phi Z_s (points x q) and zeta_s(i) = Phi(i) . T_s(i).
+                    let z_s = DMatrix::from_fn(q, q, |i, j| pair_z[(i * q + j, s)]);
+                    for start in (0..g).step_by(POINT_BLOCK) {
+                        let count = POINT_BLOCK.min(g - start);
+                        let block = phi_t.rows(start, count);
+                        let tb = block * &z_s;
+                        for i in 0..count {
+                            source[start + i].im = block.row(i).dot(&tb.row(i));
+                        }
+                        let mut target = DMatrixViewMut::from_slice(&mut transformed, g, q);
+                        target.rows_mut(start, count).copy_from(&tb);
                     }
-                    let mut target = DMatrixViewMut::from_slice(transformed.as_mut_slice(), g, q);
-                    target.rows_mut(start, count).copy_from(&tb);
-                }
-                // kappa_s = zeta_s - 2 sum_s' C_ss' pi_s'.
-                for i in 0..g {
-                    source.as_mut_slice()[i] =
-                        C64::new(product_buffer.as_slice()[i], zeta.as_slice()[i]);
-                }
-                for (sp, &(ap, bp)) in orbitals.iter().enumerate() {
-                    let w = -2. * action.c[(s, sp)];
-                    if w == 0. {
-                        continue;
+                    let row = |index: usize| &phi_l.as_slice()[index * g..(index + 1) * g];
+                    for ((value, x), y) in source.iter_mut().zip(row(a)).zip(row(b)) {
+                        value.re = x * y;
                     }
-                    let (rap, rbp) = (ap * g, bp * g);
-                    for i in 0..g {
-                        source.as_mut_slice()[i].im +=
-                            w * phi_l.as_slice()[rap + i] * phi_l.as_slice()[rbp + i];
+                    // kappa_s = zeta_s - 2 sum_s' C_ss' pi_s'.
+                    for (sp, &(ap, bp)) in orbitals.iter().enumerate() {
+                        let w = -2. * pair_c[(s, sp)];
+                        if w == 0. {
+                            continue;
+                        }
+                        for ((value, x), y) in source.iter_mut().zip(row(ap)).zip(row(bp)) {
+                            value.im += w * x * y;
+                        }
                     }
-                }
-                poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
-                // The orbital side: act_p += 2 P_s (Z_s phi)_p.
-                for p in 0..q {
-                    let target = &mut act.as_mut_slice()[p * g..(p + 1) * g];
-                    let source = &transformed.as_slice()[p * g..(p + 1) * g];
-                    for ((t, x), v) in target.iter_mut().zip(source).zip(solved.as_slice()) {
-                        *t += 2. * v.re * x;
+                    let mut solved = vec![C64::default(); g];
+                    lane.poisson
+                        .solve_into(lane.source.as_slice(), &mut solved)?;
+                    Ok(PivotResult {
+                        solved,
+                        transformed,
+                    })
+                })?;
+                // In the order of the pivots: the orbital side, act_p += 2 P_s (Z_s phi)_p, and
+                // the pivot side, dE contains int Q_s d(phi_a phi_b).
+                for (t, result) in results.into_iter().enumerate() {
+                    let (a, b) = orbitals[first + t];
+                    for p in 0..q {
+                        let target = &mut act.as_mut_slice()[p * g..(p + 1) * g];
+                        let source = &result.transformed[p * g..(p + 1) * g];
+                        for ((t, x), v) in target.iter_mut().zip(source).zip(&result.solved) {
+                            *t += 2. * v.re * x;
+                        }
                     }
-                }
-                // The pivot side: dE contains int Q_s d(phi_a phi_b).
-                for i in 0..g {
-                    let qv = solved.as_slice()[i].im;
-                    pivot_act.as_mut_slice()[a * g + i] += qv * phi_l.as_slice()[rb + i];
-                    pivot_act.as_mut_slice()[b * g + i] += qv * phi_l.as_slice()[ra + i];
+                    // Row `a` then row `b`: each element is touched once per pivot (twice, in
+                    // this order, when a pivot pairs an orbital with itself).
+                    for (row, partner) in [(a, b), (b, a)] {
+                        let target = &mut pivot_act.as_mut_slice()[row * g..(row + 1) * g];
+                        let other = &phi_l.as_slice()[partner * g..(partner + 1) * g];
+                        for ((t, v), x) in target.iter_mut().zip(&result.solved).zip(other) {
+                            *t += v.im * x;
+                        }
+                    }
                 }
             }
+            drop(window_bytes);
+            // The exact solver is the one of the single lane, or the one kept beside the forks.
+            let mut poisson = match spare.take() {
+                Some(whole) => whole,
+                None => states.pop().map(|lane| lane.poisson).ok_or_else(|| {
+                    invalid("the pivot loop has no lane to take its solver back from")
+                })?,
+            };
+            drop(states);
+            drop(stage);
             // The exact Hartree action of the forms, removed: act_p -= 2 lambda V[rho] (x phi)_p.
+            let stage = ctx.stage("pair action exact forms");
+            let mut source = ctx.allocate::<C64>(g)?;
+            let mut solved = ctx.allocate::<C64>(g)?;
+            let mut transformed = ctx.allocate::<f64>(product(&[q.max(1), g])?)?;
             let mut rho = ctx.allocate::<f64>(g)?;
             for form in action.exact {
                 for start in (0..g).step_by(POINT_BLOCK) {
@@ -1420,18 +1506,11 @@ impl MolecularIntegrals {
                     }
                 }
             }
-            drop((
-                source,
-                solved,
-                product_buffer,
-                zeta,
-                transformed,
-                rho,
-                phi_f,
-                phi_l,
-            ));
+            drop(stage);
+            drop((source, solved, transformed, rho, phi_f, phi_l));
             // The motion of the basis functions at fixed coefficients: the orbitals over the
             // frame (raw coefficients) and the Lowdin orbitals (the columns of `lowdin`).
+            let stage = ctx.stage("pair action basis motion");
             let orbital_columns: Vec<Vec<f64>> = (0..q)
                 .map(|p| action.frame.column(p).iter().copied().collect())
                 .collect();
@@ -1443,7 +1522,9 @@ impl MolecularIntegrals {
             for (t, v) in total.iter_mut().zip(&pivot_total) {
                 *t += v;
             }
+            drop(stage);
             // The frame term: G_{mu a} = int A_a chi_mu is dE / d(S^-1/2)_{mu a}.
+            let stage = ctx.stage("pair action frame term");
             let mut frame_gradient = DMatrix::<f64>::zeros(m, m);
             let mut row_values = ctx.allocate::<f64>(g)?;
             for mu in 0..m {
@@ -1459,7 +1540,9 @@ impl MolecularIntegrals {
                 }
             }
             let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
-            Ok((total, inverse_root_adjoint(&overlap, &frame_gradient)?))
+            let frame = inverse_root_adjoint(&overlap, &frame_gradient)?;
+            drop(stage);
+            Ok((total, frame))
         })
     }
 

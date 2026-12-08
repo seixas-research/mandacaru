@@ -25,6 +25,17 @@ python -m pip install --force-reinstall --no-deps -e .
 uv pip install --reinstall-package mandacaru --no-deps -e .
 ```
 
+The default install links no MPI library. To run one calculation over several MPI
+ranks, build the extension with the opt-in switch (Open MPI 4 or 5 and its `mpicc`
+needed; [parallel runs](#parallel-runs) has the details and the macOS note):
+
+```bash
+MANDACARU_MPI=1 pip install -e '.[dev]'
+```
+
+This replaces the default extension in place. To return to the default build,
+install again with `MANDACARU_MPI` unset or set to `0` (not run yet).
+
 Check the install:
 
 ```bash

@@ -1,5 +1,5 @@
-//! The explicit derivative of the one-body energy of a PAW-LCAO supercell at fixed densities
-//! (Bloch-VQE stage 6a, `BLOCH_VQE_PLAN.md` 4.6): the crystal's own force engines contracted with
+//! The explicit derivative of the one-body energy of a PAW-LCAO supercell at fixed densities:
+//! the crystal's own force engines contracted with
 //! the supercell's densities folded to the mesh.
 //!
 //! The supercell's one-body energy at a raw-AO density `P` and energy-weighted density `W`,

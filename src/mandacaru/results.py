@@ -475,7 +475,7 @@ class CalculationResult:
                 "are Pauli operators measured on the device), so it has no density matrices or "
                 "orbitals to read; run with shots=0 for the state"
             )
-        if self._reference is None or self._integrals is None:
+        if self.scf is None or (self.periodic is None and self._integrals is None):
             raise ValueError("molecular fields require the calculation's retained basis and orbitals")
         if self._problem is None:
             if state != 0:
@@ -492,7 +492,7 @@ class CalculationResult:
 
     def _molecular_observables(self, *, state=0, **options):
         gamma = self._molecular_gamma(state=state)  # its refusals come before the reference lookup
-        return self._reference.observables(**gamma, **options)
+        return self.scf.observables(**gamma, **options)
 
     def _native_grid(self, grid):
         from . import _native
@@ -529,7 +529,14 @@ class CalculationResult:
         return NaturalOrbitals(**self._molecular_observables(state=state))
 
     def volumetric_field(self, quantity="density", index=0, *, state=0, component="auto", grid=None):
-        """Sample a molecular density, density difference or natural orbital in Rust."""
+        """Sample a molecular density, density difference, natural orbital, kinetic energy density
+        or ELF in Rust.
+
+        ``"kinetic_energy_density"`` (Hartree per cubic Bohr) and ``"elf"`` (dimensionless) are
+        fields of a mean-field state's orbitals: ``method="dft"`` (or ``"rhf"``, ``"uhf"``).
+        A correlated method raises ``ValueError`` naming them, a two-component reference and a
+        crystal (it has no volumetric field yet) ``NotImplementedError``.
+        """
         from .analysis.fields import SamplingGrid, VolumetricField
 
         values = self._molecular_observables(
@@ -543,7 +550,7 @@ class CalculationResult:
             numbers=np.asarray(values["numbers"]),
             positions=np.asarray(values["positions"]),
             charges=np.asarray(values["charges"], dtype=float),
-            units="Bohr^-3/2" if orbital else "e/Bohr^3",
+            units=values["units"],
             integral=values["integral"],
             norm=values["norm"],
             n_electrons=values["n_electrons"],

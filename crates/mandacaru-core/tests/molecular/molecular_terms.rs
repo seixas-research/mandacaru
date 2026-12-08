@@ -1,5 +1,5 @@
-//! The terms of the molecular mean-field energy (`molecular::terms`, `molecular::spinor_terms`,
-//! REFACTOR P4): one closed-shell state in its three forms, restricted (`[D]`), unrestricted
+//! The terms of the molecular mean-field energy (`molecular::terms`, `molecular::spinor_terms`):
+//! one closed-shell state in its three forms, restricted (`[D]`), unrestricted
 //! (`[D, D]`) and spinor (`blockdiag(D, D)`), has the same energy in every term. The synthetic
 //! hydrogen species (`paw_forces_support::synthetic`) carries a `d` shell, so the `+U` term of a
 //! `d` channel is among them (LDA and PBE; the screened hybrid runs without it).
@@ -27,7 +27,7 @@ fn every_term_agrees_across_the_restricted_unrestricted_and_spinor_forms_of_a_st
     {
         let hubbard = r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#;
         // The synthetic species' spheres are PBE's; the hybrid reads them as the SCF does. The
-        // spinor hybrid takes no `+U` (owner decision 2026-11-24): it runs on its own integrals.
+        // spinor hybrid takes no `+U`: it runs on its own integrals.
         let corrected = integrals_with(&ctx, &H2, "pbe", Precision::Float64, 2, Some(hubbard));
         let plain = integrals_with(&ctx, &H2, "pbe", Precision::Float64, 2, None);
         let m = corrected.m();

@@ -1,4 +1,4 @@
-//! The crystal Kohn-Sham matrix `H(k)` as two-stage terms (REFACTOR P4, `models::term`). The
+//! The crystal Kohn-Sham matrix `H(k)` as two-stage terms (`models::term`). The
 //! SCF's mixed potentials are the state the terms read: the local potential, the compensation
 //! moments' potentials, a meta-GGA's kinetic potential, the `+U` operator and the exact exchange.
 //! [`hamiltonian`] (collinear, one spin channel) and [`spinor_hamiltonian`] (`2m x 2m`) are the
@@ -38,6 +38,7 @@ pub(crate) struct Point<'a> {
 }
 
 impl<'a> System for Point<'a> {
+    type Real = f64;
     type State = Potentials<'a>;
     type Fields = ();
     type Matrix = Matrix;
@@ -57,6 +58,7 @@ pub(crate) struct SpinorPoint<'a> {
 }
 
 impl<'a> System for SpinorPoint<'a> {
+    type Real = f64;
     type State = Potentials<'a>;
     type Fields = ();
     type Matrix = Matrix;

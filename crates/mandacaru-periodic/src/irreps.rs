@@ -1,5 +1,5 @@
 //! Spinor & Bloch band irrep classification, connectivity tracking, irrep-projected eigensolver,
-//! double-group optical transition selection rules (Waves DG-2 & DG-3), and live PAW crystal
+//! double-group optical transition selection rules, and live PAW crystal
 //! double-group adapters.
 use super::setup::{symmetry::rotation_tables, PeriodicSetup};
 use super::space_group::{
@@ -541,6 +541,7 @@ pub(crate) fn irrep_blocking_among(
     c: &Crystal,
     owned: std::ops::Range<usize>,
 ) -> Result<(Vec<KBlocking>, Vec<Reservation>)> {
+    c.require_listed_share()?;
     if owned.start > owned.end || owned.end > c.points.len() {
         return Err(invalid(format!(
             "the points {}..{} are not points of a crystal of {} k-points",

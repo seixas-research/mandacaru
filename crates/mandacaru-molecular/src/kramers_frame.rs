@@ -14,10 +14,12 @@
 //! a fixed generic real vector of the Lowdin frame is real and positive, and its time reversal
 //! second. Nothing in the result depends on the incoming rotation or phases of the pair,
 //! and every step is a smooth function of the spinors.
+use super::real::MolecularReal;
 use super::MeanField;
 use crate::frame::clusters;
-use mandacaru_math::{Result, C64};
-use nalgebra::DMatrix;
+use mandacaru_math::Result;
+use nalgebra::{ComplexField, DMatrix};
+use num_complex::Complex;
 
 /// The spin axis (not normalized): along no symmetry axis of a molecule.
 const SPIN_AXIS: [f64; 3] = [0.37, 0.52, 0.77];
@@ -28,29 +30,39 @@ pub const PAIR_RESOLUTION: f64 = 1e-6;
 
 /// The unit vector of [`SPIN_AXIS`].
 pub fn spin_axis() -> [f64; 3] {
-    let norm = SPIN_AXIS.iter().map(|v| v * v).sum::<f64>().sqrt();
-    [
-        SPIN_AXIS[0] / norm,
-        SPIN_AXIS[1] / norm,
-        SPIN_AXIS[2] / norm,
-    ]
+    spin_axis_in::<f64>()
+}
+
+/// The unit vector of [`SPIN_AXIS`] in the scalar `R`.
+fn spin_axis_in<R: MolecularReal>() -> [R; 3] {
+    let axis = SPIN_AXIS.map(R::constant);
+    let norm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).root();
+    [axis[0] / norm, axis[1] / norm, axis[2] / norm]
+}
+
+/// `scale * z`.
+fn scaled<R: MolecularReal>(scale: R, z: Complex<R>) -> Complex<R> {
+    Complex::new(scale * z.re, scale * z.im)
 }
 
 /// The projection `sigma . n` of two spinors (columns of `orbitals`, spin-blocked rows: up over
 /// the first `m`, down over the second `m`): the Hermitian `2 x 2` matrix `A^+ (sigma . n) A`.
-pub fn spin_projection(orbitals: &DMatrix<C64>, columns: [usize; 2]) -> [[C64; 2]; 2] {
+pub fn spin_projection<R: MolecularReal>(
+    orbitals: &DMatrix<Complex<R>>,
+    columns: [usize; 2],
+) -> [[Complex<R>; 2]; 2] {
     let m = orbitals.nrows() / 2;
-    let [nx, ny, nz] = spin_axis();
-    let flip = C64::new(nx, -ny);
-    let mut out = [[C64::default(); 2]; 2];
+    let [nx, ny, nz] = spin_axis_in::<R>();
+    let flip = Complex::new(nx, -ny);
+    let mut out = [[Complex::<R>::default(); 2]; 2];
     for (i, &ci) in columns.iter().enumerate() {
         for (j, &cj) in columns.iter().enumerate() {
-            let mut value = C64::default();
+            let mut value = Complex::<R>::default();
             for a in 0..m {
                 let (up_i, down_i) = (orbitals[(a, ci)], orbitals[(m + a, ci)]);
                 let (up_j, down_j) = (orbitals[(a, cj)], orbitals[(m + a, cj)]);
-                value += up_i.conj() * (nz * up_j + flip * down_j)
-                    + down_i.conj() * (flip.conj() * up_j - nz * down_j);
+                value += up_i.conj() * (scaled(nz, up_j) + flip * down_j)
+                    + down_i.conj() * (flip.conj() * up_j - scaled(nz, down_j));
             }
             out[i][j] = value;
         }
@@ -60,9 +72,12 @@ pub fn spin_projection(orbitals: &DMatrix<C64>, columns: [usize; 2]) -> [[C64; 2
 
 /// The fixed real vector (over the `2m` Lowdin functions) whose overlap with a spinor fixes the
 /// spinor's phase.
-fn phase_functional(n: usize) -> Vec<f64> {
+fn phase_functional<R: MolecularReal>(n: usize) -> Vec<R> {
+    let golden = R::constant(0.618_033_988_749_894_9);
     (0..n)
-        .map(|a| 1. + 0.5 * ((a as f64 + 1.) * 0.618_033_988_749_894_9).sin())
+        .map(|a| {
+            R::ONE + R::constant(0.5) * ComplexField::sin((R::constant(a as f64) + R::ONE) * golden)
+        })
         .collect()
 }
 
@@ -70,19 +85,19 @@ fn phase_functional(n: usize) -> Vec<f64> {
 /// frame: the spin-up eigenvector (`+lambda` of `sigma . n`) in the first position, the
 /// spin-down one in the second, each phased. Returns false and leaves the columns untouched
 /// when the axis does not resolve the pair (`lambda` below [`PAIR_RESOLUTION`]).
-pub fn fix_pair(orbitals: &mut DMatrix<C64>, columns: [usize; 2]) -> bool {
+pub fn fix_pair<R: MolecularReal>(orbitals: &mut DMatrix<Complex<R>>, columns: [usize; 2]) -> bool {
     let matrix = spin_projection(orbitals, columns);
     let (a, d, b) = (matrix[0][0].re, matrix[1][1].re, matrix[0][1]);
-    let half = 0.5 * (a - d);
-    let radius = (half * half + b.norm_sqr()).sqrt();
-    if radius < PAIR_RESOLUTION {
+    let half = R::constant(0.5) * (a - d);
+    let radius = (half * half + b.norm_sqr()).root();
+    if radius < R::constant(PAIR_RESOLUTION).larger(R::FRAME_NOISE) {
         return false;
     }
-    let upper = 0.5 * (a + d) + radius;
+    let upper = R::constant(0.5) * (a + d) + radius;
     // The eigenvector of `upper` in the basis of the two columns, from the better conditioned of
     // the two rows of `M - upper`.
-    let first = [b, C64::new(upper - a, 0.)];
-    let second = [C64::new(upper - d, 0.), b.conj()];
+    let first = [b, Complex::new(upper - a, R::ZERO)];
+    let second = [Complex::new(upper - d, R::ZERO), b.conj()];
     let chosen = if first[0].norm_sqr() + first[1].norm_sqr()
         >= second[0].norm_sqr() + second[1].norm_sqr()
     {
@@ -90,18 +105,19 @@ pub fn fix_pair(orbitals: &mut DMatrix<C64>, columns: [usize; 2]) -> bool {
     } else {
         second
     };
-    let norm = (chosen[0].norm_sqr() + chosen[1].norm_sqr()).sqrt();
+    let norm = (chosen[0].norm_sqr() + chosen[1].norm_sqr()).root();
     let plus = [chosen[0] / norm, chosen[1] / norm];
     let rows = orbitals.nrows();
-    let weights = phase_functional(rows);
+    let weights = phase_functional::<R>(rows);
     let old = [
         orbitals.column(columns[0]).into_owned(),
         orbitals.column(columns[1]).into_owned(),
     ];
     let mut first = &old[0] * plus[0] + &old[1] * plus[1];
-    let overlap: C64 = first.iter().zip(&weights).map(|(v, w)| v * *w).sum();
-    if overlap.norm() > 1e-8 {
-        first *= overlap.conj() / overlap.norm();
+    let overlap: Complex<R> = first.iter().zip(&weights).map(|(v, w)| v * *w).sum();
+    let magnitude = overlap.re.hyp(overlap.im);
+    if magnitude > R::constant(1e-8).larger(R::FRAME_NOISE) {
+        first *= overlap.conj() / magnitude;
     }
     // The second spinor is the time reversal of the first, `Theta (up, down) = (-conj down, conj
     // up)`: it is the eigenvector of `-lambda` (the spin is odd), and with it the pair has the
@@ -117,7 +133,7 @@ pub fn fix_pair(orbitals: &mut DMatrix<C64>, columns: [usize; 2]) -> bool {
     true
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// Put every Kramers pair of this spinor reference (exactly two spinors of one occupation
     /// domain whose orbital energies agree within the degeneracy tolerance) into the
     /// deterministic frame of [`fix_pair`], in the model orbitals. A cluster of more than two

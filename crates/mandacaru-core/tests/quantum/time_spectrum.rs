@@ -1,6 +1,6 @@
 //! The time-to-frequency transforms of `models::time_spectrum` against closed forms: a damped
 //! sinusoid, a sum of lines (the kicked dipole of a discrete spectrum) and the free electron gas
-//! (TDDFT_PLAN.md section 13.5.3: the `1 / (omega + i gamma)` prefactor of `epsilon`).
+//! (the `1 / (omega + i gamma)` prefactor of `epsilon`).
 use mandacaru_math::Context;
 use mandacaru_models::{
     time_spectrum::damped_transform, time_spectrum::dielectric_function,

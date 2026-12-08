@@ -1,4 +1,4 @@
-//! The grid pipeline every collinear response operator shares (REFACTOR P5 item 3): from the
+//! The grid pipeline every collinear response operator shares: from the
 //! density changes of both spins (`densities`, and for a meta-GGA the gradient and kinetic-density
 //! changes) to the potential changes of both spins: the XC kernel, the rVV10 kernel of the total
 //! change, the Hartree potential of the total change. A closed shell is the unrestricted case on

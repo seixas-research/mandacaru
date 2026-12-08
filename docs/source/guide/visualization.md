@@ -45,6 +45,8 @@ For a mean-field run the density is the SCF density.
 | `reference_density` | the same for the mean-field reference | e/Bohr³ | the electron count |
 | `difference_density` | `density` minus `reference_density` | e/Bohr³ | zero |
 | `natural_orbital` | eigenvector `index` of the spin-summed density matrix | Bohr^(-3/2) | – |
+| `kinetic_energy_density` | the Kohn-Sham kinetic energy density $\tau$ of the mean-field orbitals ([below](#kinetic-energy-density-and-elf)) | Ha/Bohr³ | the Kohn-Sham kinetic energy |
+| `elf` | the electron localization function | dimensionless | – |
 
 Natural orbitals are ordered by **descending occupation**, so `index=0` is the
 most occupied one; the occupation is returned on the field and written into the
@@ -60,9 +62,66 @@ the bond and puts it back on the two atoms:
 ```
 
 Spin-resolved densities, individual molecular orbitals, and fields of a crystal
-are not yet available ([open items](#not-yet-available)). A frozen core is refilled
+are not yet available ([open items](#not-yet-available)); asking a crystal for any field
+(`volumetric_field`, `write_cube`, `natural_orbitals`, `Viewer3D`) raises `NotImplementedError`. A frozen core is refilled
 before the density is built, so an all-electron density integrates to the full
 electron count whatever the active space.
+
+(kinetic-energy-density-and-elf)=
+## Kinetic energy density and the electron localization function
+
+A converged `method="dft"` molecule (or `"rhf"`, `"uhf"`) gives two more fields, both formed
+in Rust from the orbitals of its density matrix with the analytic gradients of the basis
+functions at each grid point (no finite differences of a sampled grid):
+
+```python
+atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size": "DZP"}, grid_spacing=0.2)
+atoms.get_potential_energy()
+
+tau = atoms.get_kinetic_energy_density()   # Ha/Bohr^3, array of the grid's shape
+elf = atoms.get_elf()                      # dimensionless, in [0, 1]
+atoms.calc.write_cube("elf.cube", quantity="elf")
+field = atoms.calc.volumetric_field("kinetic_energy_density")
+print(field.integral)                      # Ha: the Kohn-Sham kinetic energy of the smooth orbitals
+```
+
+`atoms.get_kinetic_energy_density()` and `atoms.get_elf()` are methods Mandacaru adds to
+ASE's `Atoms` the first time `mandacaru.calculation` is imported, which
+`from mandacaru import Mandacaru` does (a bare `import mandacaru` imports neither ASE nor
+them). They pass every option (`grid_spacing=`, `grid=`) to the calculator's methods of the same
+name, and raise as `get_potential_energy` does without a calculator. If a future ASE defines
+either name itself, Mandacaru does not replace it: the import emits a `RuntimeWarning` and
+`atoms.calc.get_elf(atoms)` (or `atoms.calc.get_kinetic_energy_density(atoms)`) still returns
+Mandacaru's field. ASE's own `atoms.get_kinetic_energy()` is the **nuclear** kinetic energy of
+the momenta, which its molecular dynamics reads, and is not touched.
+
+The kinetic energy density is the positive-definite one,
+$\tau(\mathbf r) = \tfrac12\sum_i f_i\,\lvert\nabla\psi_i(\mathbf r)\rvert^2$, summed over
+spins, and its integral (`field.integral`) is the Kohn-Sham kinetic energy
+$T_s=\tfrac12\sum_i f_i\int\lvert\nabla\psi_i\rvert^2$ of the same smooth orbitals. The kinetic
+matrix the SCF itself uses is a spectral operator on the calculation's own grid, and differs from
+that integral by the quadrature error of the grid (a few percent at a spacing of 0.35 Å, closing as
+the spacing shrinks). The ELF is Becke and Edgecombe's in Savin's form,
+with $D_s=\tau_s-\lvert\nabla n_s\rvert^2/(8 n_s)$ and the uniform-gas value
+$D_{h,s}=\tfrac{3}{10}(6\pi^2)^{2/3}n_s^{5/3}$ per spin channel $s$:
+
+$$ \mathrm{ELF} = \Big[1+\Big(\tfrac{D_\alpha+D_\beta}{D_{h,\alpha}+D_{h,\beta}}\Big)^2\Big]^{-1}. $$
+
+A closed shell run restricted or unrestricted gives the same field. It is one where a
+single orbital fills the density ($D=0$, the von Weizsaecker bound is saturated) and about one
+half in a uniform gas. Where the total density is below $10^{-8}$ e/Bohr³ the ratio is not
+defined and the ELF is zero; it is never NaN. On PAW-LCAO the density the route shows is the
+smooth valence density (the one-center charge is reported apart as `augmentation_charge`), so
+$\tau$ is that of the same smooth orbitals and the ELF combines the two without mixing
+conventions; no one-center or core part is added to either. The integral of an ELF field is not
+a quantity, so `volumetric_field("elf").integral` is NaN. Both fields are those of the
+reference's own orbitals: `index=`, `component=`, `active=` and `frozen=` select nothing there
+and raise `ValueError` rather than being ignored. Crystals, two-component (`ghf`,
+spinor) references and correlated methods are refused: `NotImplementedError` for the first
+two, `ValueError` naming `method="dft"` for the last. `examples/visualization/03_h2o_elf.py`
+writes both fields for water. The ELF cites Becke and Edgecombe (J. Chem. Phys. 92, 5397,
+1990) and Savin et al. (Angew. Chem. Int. Ed. 31, 187, 1992); the bibliography key set is
+`citation_keys(analysis="elf")`.
 
 ## Occupations as data
 

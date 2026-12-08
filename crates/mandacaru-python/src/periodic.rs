@@ -234,6 +234,62 @@ impl PyPeriodicSymmetry {
     }
 }
 
+/// The SCF options of a crystal solve, parsed and validated: one parser for the crystal of one
+/// process and the crystal split over a group of ranks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scf_options(
+    max_iterations: usize,
+    tolerance: f64,
+    density_tolerance: f64,
+    smearing: &str,
+    width_ha: f64,
+    mixing: f64,
+    history: usize,
+    exxdiv_treatment: &str,
+    algorithm: &str,
+    spin_mixing: Option<f64>,
+    eigensolver: &str,
+    switch_tolerance: f64,
+) -> PyResult<Options> {
+    let exxdiv = mandacaru_periodic::screened_exchange::ExxDivTreatment::parse(exxdiv_treatment)
+        .map_err(error)?;
+    let scf_algo = mandacaru_periodic::solver::ScfAlgorithm::parse(algorithm).map_err(error)?;
+    let eigen_algo = mandacaru_periodic::solver::Eigensolver::parse(eigensolver).map_err(error)?;
+    Ok(Options {
+        max_iterations,
+        tolerance,
+        density_tolerance,
+        smearing: Smearing::parse(smearing).map_err(error)?,
+        width: width_ha,
+        mixing,
+        history,
+        exxdiv_treatment: exxdiv,
+        algorithm: scf_algo,
+        spin_mixing,
+        eigensolver: eigen_algo,
+        switch_tolerance,
+    })
+}
+
+/// The `(atom, l)` of every basis function of a crystal's description, spinor copies included.
+pub(crate) fn orbital_groups_of(crystal: &Crystal) -> Vec<(usize, usize)> {
+    let Some(desc) = &crystal.description else {
+        return Vec::new();
+    };
+    let mut groups = Vec::with_capacity(desc.function_atom.len());
+    for (&atom, &table_idx) in desc.function_atom.iter().zip(&desc.function_table) {
+        let l = desc.tables.get(table_idx).map(|t| t.l).unwrap_or(0);
+        groups.push((atom, l));
+    }
+    if crystal.spinor {
+        let len = groups.len();
+        for i in 0..len {
+            groups.push(groups[i]);
+        }
+    }
+    groups
+}
+
 #[pyclass(name = "PeriodicProblem", module = "mandacaru._native", frozen)]
 pub struct PyCrystal {
     pub inner: Arc<Crystal>,
@@ -335,27 +391,12 @@ impl PyCrystal {
     }
     #[getter]
     fn orbital_groups(&self) -> PyResult<Vec<(usize, usize)>> {
-        if let Some(desc) = &self.inner.description {
-            let mut groups = Vec::with_capacity(desc.function_atom.len());
-            for (&atom, &table_idx) in desc.function_atom.iter().zip(&desc.function_table) {
-                let l = desc.tables.get(table_idx).map(|t| t.l).unwrap_or(0);
-                groups.push((atom, l));
-            }
-            if self.inner.spinor {
-                let len = groups.len();
-                for i in 0..len {
-                    groups.push(groups[i]);
-                }
-            }
-            Ok(groups)
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(orbital_groups_of(&self.inner))
     }
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         py.detach(|| self.inner.save(path)).map_err(error)
     }
-    #[pyo3(signature=(*,max_iterations=300,tolerance=1e-7,density_tolerance=1e-5,smearing="fermi-dirac",width_ha=0.003674932217565499,mixing=0.25,history=7,exxdiv_treatment="none",algorithm="diis",spin_mixing=None,eigensolver="davidson",switch_tolerance=1e-2))]
+    #[pyo3(signature=(*,max_iterations=300,tolerance=1e-7,density_tolerance=1e-5,smearing="fermi-dirac",width_ha=0.003674932217565499,mixing=0.25,history=7,exxdiv_treatment="none",algorithm="diis",spin_mixing=None,eigensolver="davidson",switch_tolerance=1e-2,checkpoint=None,checkpoint_every=None,resume=None))]
     fn solve(
         &self,
         py: Python<'_>,
@@ -371,28 +412,36 @@ impl PyCrystal {
         spin_mixing: Option<f64>,
         eigensolver: &str,
         switch_tolerance: f64,
+        checkpoint: Option<String>,
+        checkpoint_every: Option<usize>,
+        resume: Option<String>,
     ) -> PyResult<PyPeriodicResult> {
-        let exxdiv =
-            mandacaru_periodic::screened_exchange::ExxDivTreatment::parse(exxdiv_treatment)
-                .map_err(error)?;
-        let scf_algo = mandacaru_periodic::solver::ScfAlgorithm::parse(algorithm).map_err(error)?;
-        let eigen_algo =
-            mandacaru_periodic::solver::Eigensolver::parse(eigensolver).map_err(error)?;
-        let options = Options {
+        let options = scf_options(
             max_iterations,
             tolerance,
             density_tolerance,
-            smearing: Smearing::parse(smearing).map_err(error)?,
-            width: width_ha,
+            smearing,
+            width_ha,
             mixing,
             history,
-            exxdiv_treatment: exxdiv,
-            algorithm: scf_algo,
+            exxdiv_treatment,
+            algorithm,
             spin_mixing,
-            eigensolver: eigen_algo,
+            eigensolver,
             switch_tolerance,
-        };
-        let inner = py.detach(|| self.inner.solve(&options)).map_err(error)?;
+        )?;
+        let schedule = mandacaru_math::checkpoint::Schedule::new(
+            checkpoint.as_deref(),
+            checkpoint_every,
+            resume.as_deref(),
+        )
+        .map_err(error)?;
+        let inner = py
+            .detach(|| match &schedule {
+                Some(schedule) => self.inner.solve_checkpointed(&options, schedule),
+                None => self.inner.solve(&options),
+            })
+            .map_err(error)?;
         Ok(PyPeriodicResult {
             inner: Arc::new(inner),
             crystal: self.inner.clone(),
@@ -491,6 +540,17 @@ impl PyPeriodicResult {
         Err(pyo3::exceptions::PyNotImplementedError::new_err(
             "a crystal has no dipole moment: its polarization is get_polarization (the Berry phase \
              of the occupied bands)",
+        ))
+    }
+    /// A crystal has no sampled molecular field (density, natural orbital, kinetic energy density,
+    /// ELF): raises `NotImplementedError` naming the missing volumetric field. The options are the
+    /// molecular reference's `observables` and are not read.
+    #[pyo3(signature=(**options))]
+    fn observables(&self, options: Option<&Bound<'_, pyo3::types::PyDict>>) -> PyResult<()> {
+        let _ = options;
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "the volumetric field of a crystal (density, natural orbital, kinetic energy density, \
+             ELF) is not built: fields are sampled for a molecule",
         ))
     }
     /// Evaluates the linear-response Hubbard U parameters for this converged crystal.
@@ -1106,10 +1166,13 @@ impl PyPeriodicResult {
         };
         let dos = py
             .detach(|| {
-                let reduction = if irreducible {
-                    Reduction::of(c, size, gamma)?
-                } else {
-                    Reduction::whole(&c.context, size, gamma)?
+                let reduction = {
+                    let _clock = c.context.stage("dos reduction");
+                    if irreducible {
+                        Reduction::of(c, size, gamma)?
+                    } else {
+                        Reduction::whole(&c.context, size, gamma)?
+                    }
                 };
                 let axis = match &given {
                     Some((energies, _)) => Axis::Given(energies),

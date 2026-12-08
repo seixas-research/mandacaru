@@ -51,7 +51,7 @@ impl Gradients {
     }
 }
 
-/// The gauge-invariant kinetic density of complex Bloch orbitals (TDDFT_PLAN.md 13.6.1): the
+/// The gauge-invariant kinetic density of complex Bloch orbitals: the
 /// paramagnetic current `j_s = Im sum_ab D_ba conj(phi_a) grad phi_b` (summed over the mesh with
 /// its weights; the partial core carries none), made kinetic in the uniform vector potential
 /// `field` (`j_s + n_v,s A`, `tau_s + A . j_s + n_v,s A^2 / 2`), the per-spin density `n_s` with

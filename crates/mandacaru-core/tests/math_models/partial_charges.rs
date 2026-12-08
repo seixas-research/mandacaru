@@ -228,7 +228,7 @@ fn molecular_hf_and_vqe_partial_charges_match_symmetry() {
         .unwrap();
     let ans = problem.solve(&SolveOptions::default(), None).unwrap();
     let rdms = problem
-        .rdms(ans.state.complex128().unwrap(), false)
+        .rdms(ans.state.as_slice(), false)
         .unwrap();
     let gamma = rdms.one.as_slice();
 

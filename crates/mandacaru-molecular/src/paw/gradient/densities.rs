@@ -166,9 +166,20 @@ pub struct Prepared {
     pub q: Vec<f64>,
 }
 
+/// What one form adds to the sums of [`FormTerms`]: its part of the per-atom projection actions
+/// and of the multipole weights, and the form's atomic-orbital matrix with the scale of each
+/// channel's compensation-center density (`lambda q[A]`; [`FormTerms::absorb`] forms the
+/// matrices, so no `channels x basis^2` array is held per form).
+pub struct Increment {
+    coulomb: Vec<DMatrix<f64>>,
+    weights: DMatrix<f64>,
+    ao: DMatrix<f64>,
+    scales: Vec<f64>,
+}
+
 /// The accumulation of the form-dependent PAW terms: built once from the one-body density and the
-/// setup ([`Setup::form_terms`]), fed one form at a time ([`FormTerms::add`]) and closed by
-/// [`FormTerms::finish`].
+/// setup ([`Setup::form_terms`]), fed one form at a time ([`FormTerms::increment`] and
+/// [`FormTerms::absorb`], in the order of the forms) and closed by [`FormTerms::finish`].
 pub struct FormTerms<'a> {
     setup: &'a Setup,
     integrals: &'a MolecularIntegrals,
@@ -294,8 +305,11 @@ impl FormTerms<'_> {
         }
     }
 
-    /// Adds the form `lambda/2 (rho|rho)` with density `rho` on the grid.
-    pub fn add(&mut self, lambda: f64, prepared: &Prepared, rho: &[f64]) {
+    /// What the form `lambda/2 (rho|rho)` with density `rho` on the grid adds to the sums
+    /// ([`FormTerms::absorb`] adds it). It reads the terms and changes none, so the forms of a
+    /// window are formed side by side and absorbed in their order: the sums are the serial
+    /// loop's, bit for bit.
+    pub fn increment(&self, lambda: f64, prepared: &Prepared, rho: &[f64]) -> Increment {
         let n = self.integrals.grid.index.points();
         let dv = self.integrals.grid.index.dv();
         let nch = self.channels.len();
@@ -311,7 +325,8 @@ impl FormTerms<'_> {
             .collect();
         let usym = &self.prepared.usym;
         let m = self.integrals.m();
-        for (atom, gamma) in self.coulomb.iter_mut().enumerate() {
+        let mut coulomb = Vec::with_capacity(self.coulomb.len());
+        for (atom, gamma) in self.coulomb.iter().enumerate() {
             let s = self.setup.atoms[atom];
             let terms = &self.setup.species_terms[s];
             let c = &self.prepared.matrices[atom];
@@ -329,13 +344,40 @@ impl FormTerms<'_> {
                 coupling += sym(f) * (weight * moment);
             }
             debug_assert_eq!(gamma.shape(), (m, c.ncols()));
-            *gamma += &prepared.ao * c * coupling * (2. * lambda);
+            coulomb.push(&prepared.ao * c * coupling * (2. * lambda));
         }
+        let mut weights = DMatrix::zeros(nch, nch);
         for a in 0..nch {
             for b in 0..nch {
-                self.weights[(a, b)] += 0.5 * lambda * q[a] * q[b];
+                weights[(a, b)] = 0.5 * lambda * q[a] * q[b];
             }
-            self.center[a] += &prepared.ao * (lambda * q[a]);
+        }
+        Increment {
+            coulomb,
+            weights,
+            ao: prepared.ao.clone(),
+            scales: (0..nch).map(|a| lambda * q[a]).collect(),
+        }
+    }
+
+    /// The bytes of one [`Increment`] of the terms.
+    pub fn increment_bytes(&self) -> usize {
+        let m = self.integrals.m();
+        let doubles = self.coulomb.iter().map(|x| x.len()).sum::<usize>()
+            + self.weights.len()
+            + m * m
+            + self.channels.len();
+        doubles.saturating_mul(std::mem::size_of::<f64>())
+    }
+
+    /// Adds what [`FormTerms::increment`] formed to the sums.
+    pub fn absorb(&mut self, increment: Increment) {
+        for (gamma, part) in self.coulomb.iter_mut().zip(&increment.coulomb) {
+            *gamma += part;
+        }
+        self.weights += &increment.weights;
+        for (center, scale) in self.center.iter_mut().zip(&increment.scales) {
+            *center += &increment.ao * *scale;
         }
         self.added += 1;
     }

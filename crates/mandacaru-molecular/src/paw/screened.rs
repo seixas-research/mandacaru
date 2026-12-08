@@ -286,7 +286,8 @@ impl Setup {
                 } else {
                     None
                 };
-                let mut field = ctx.allocate::<f64>(g)?;
+                // The field is of the stack's type: a float32 stack is projected in float32.
+                let mut field = field_like(ctx, stored, g)?;
                 for (a, ch) in multipoles.iter().enumerate() {
                     let sp = &species[atoms[ch.atom]];
                     let center = geometry.positions()[ch.atom];
@@ -304,7 +305,7 @@ impl Setup {
                     for k in 0..g {
                         let weight = values[k] * harmonic(ch.l, ch.m, offsets[k]) * grid.index.dv();
                         if projector.is_some() {
-                            field.as_mut_slice()[k] = weight;
+                            field.as_mut_slice()[k] = Sample::narrow(weight);
                         } else {
                             for i in 0..m {
                                 for j in 0..m {
@@ -316,9 +317,13 @@ impl Setup {
                         }
                     }
                     if let Some(projector) = projector.as_mut() {
-                        ws[a]
+                        for (to, from) in ws[a]
                             .as_mut_slice()
-                            .copy_from_slice(projector.project(field.as_slice())?);
+                            .iter_mut()
+                            .zip(projector.project(field.as_slice())?)
+                        {
+                            *to = from.widen();
+                        }
                     }
                 }
             });

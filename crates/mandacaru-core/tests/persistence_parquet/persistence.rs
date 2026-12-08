@@ -46,12 +46,12 @@ fn standalone_checkpoint_prepare_expectation_and_roundtrip() {
     {
         let payload = json!({"format":CHECKPOINT,"version":2,"energy_unit":"Ha","n_qubits":1,"reference_qubits":[],"mapping":"jordan_wigner","preparation":"product","operators":[{"parameter":0.3,"generator":{"num_qubits":1,"terms":[["Y",0.,1.]]}}],"hamiltonian":{"num_qubits":1,"terms":[["Z",1.,0.]]},"metadata":{"note":"🌵"}});
         let doc = Document::parse(&ctx, &payload.to_string(), CHECKPOINT).unwrap();
-        let state = doc.state(&ctx, Precision::Float64).unwrap();
-        assert!((state.complex128().unwrap()[0].re - 0.3f64.cos()).abs() < 1e-13);
-        let narrow = doc.state(&ctx, Precision::Float32).unwrap();
-        assert!((f64::from(narrow.complex64().unwrap()[0].re) - 0.3f64.cos()).abs() < 1e-7);
-        assert!(narrow.complex128().is_err());
-        assert!((doc.expectation(&ctx).unwrap() - 0.6f64.cos()).abs() < 1e-13);
+        let state = doc.state::<f64>(&ctx).unwrap();
+        assert!((state.as_slice()[0].re - 0.3f64.cos()).abs() < 1e-13);
+        let narrow = doc.state::<f32>(&ctx).unwrap();
+        assert!((f64::from(narrow.as_slice()[0].re) - 0.3f64.cos()).abs() < 1e-7);
+        assert_eq!(narrow.precision(), Precision::Float32);
+        assert!((doc.expectation::<f64>(&ctx).unwrap() - 0.6f64.cos()).abs() < 1e-13);
         let path = dir.0.join("nested/state.json");
         doc.save(&path).unwrap();
         let loaded = Document::read(&ctx, &path, CHECKPOINT).unwrap();

@@ -71,7 +71,7 @@ impl Form {
     }
 }
 
-/// Subspace projector normalization for DFT+U (`HU-D1` / `U5`):
+/// Subspace projector normalization for DFT+U:
 /// - `"raw"` (`Projector::Raw`, default): sphere-truncated PAW partial-wave projectors (`n = W^T R W`,
 ///   `n < 1` for a filled shell).
 /// - `"orthonormal"` (`Projector::Orthonormal`): Löwdin $S^{-1/2}$-orthonormalized shell projectors
@@ -165,7 +165,7 @@ pub struct Hubbard {
 
 impl Hubbard {
     /// `U >= 0`, `J >= 0`, all finite; for `Form::Dudarev`, also `J <= U` (so `U_eff >= 0`).
-    /// For `Form::Liechtenstein` and `Form::Amf`, `J > U >= 0` is admitted (`HL-D3`).
+    /// For `Form::Liechtenstein` and `Form::Amf`, `J > U >= 0` is admitted.
     pub fn with_form(u: f64, j: f64, form: Form) -> Result<Self> {
         if !u.is_finite() || !j.is_finite() {
             return Err(invalid("Hubbard U and J must be finite"));

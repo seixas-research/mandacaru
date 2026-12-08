@@ -865,6 +865,23 @@ fn axis_choice(rng: &mut Rng, random: bool) -> [f64; 3] {
     }
 }
 
+/// The relative size (of `n`) of a frame density `(n -+ |m|) / 2` below which the noncollinear
+/// point function takes it as the rounding of zero and sets it to exactly zero. It is the value of
+/// `DENSITY_NOISE` in `mandacaru-models/src/frame_clamp.rs` (`pub(crate)` there, so named here
+/// once). Two checks keep the two together: a unit test in `frame_clamp.rs` pins
+/// `DENSITY_NOISE == 1e-10`, and `the_minority_band_edge` has a case at half the band (inside) and
+/// one at twice the band (outside), so a drift of more than a factor 2 fails. A change of the band
+/// moves both, and this constant.
+const BAND: f64 = 1e-10;
+
+/// The smallest minority ratio `n_min / n` a twin sample draws: one decade above [`BAND`]. The twin
+/// invariant holds wherever the minority ratio is above the band; inside it the point function
+/// equals the unrestricted one at an exactly zero minority density (`the_minority_band_edge`).
+/// Class 3 already reaches a ratio of 5e-10 (`1 - zeta = 1e-9`), five times the band.
+const MINORITY_FLOOR: f64 = 10. * BAND;
+
+/// The classes of the raw collinear states (the swap symmetry of the point function, which the
+/// band does not touch, and the stencil controls).
 const COLLINEAR_CLASSES: [&str; 9] = [
     "zeta < 0.5",
     "0.5 < zeta < 0.9",
@@ -877,12 +894,43 @@ const COLLINEAR_CLASSES: [&str; 9] = [
     "density at the cutoff, 2e-11 .. 5e-10",
 ];
 
+/// The classes of the collinear twin (G1), which compares the point function with the unrestricted
+/// one at the true density, so every minority ratio stays above the band (classes 4 and 7 differ
+/// from [`COLLINEAR_CLASSES`]). Class 4 overlaps class 3 in `1 - zeta` but straddles `FLOOR`
+/// (2e-8), so it still draws the floor path (about 4 of 10 points) and the clear one. In class 7
+/// the cap on `n_up` is deliberate: the minority density keeps its absolute range (2e-12 to 1e-9,
+/// the neighborhood of the density cutoff) and the majority density is bounded so that the ratio
+/// stays at 1e-9 or above.
+const TWIN_CLASSES: [&str; 9] = [
+    "zeta < 0.5",
+    "0.5 < zeta < 0.9",
+    "0.9 < zeta < 0.99",
+    "0.99 < zeta < 1 - 1e-9",
+    "1 - zeta in 2e-9 .. 1e-7 (n_dn / n from 1e-9)",
+    "zeta = 1 exactly (n_dn = 0)",
+    "node, s = 0 exactly",
+    "n_dn in 2e-12 .. 1e-9 with n_dn / n >= 1e-9, minority gradient parallel and vanishing",
+    "density at the cutoff, 2e-11 .. 5e-10",
+];
+
+/// A raw collinear sample: classes 4 and 7 reach minority ratios far below the band.
 fn collinear_sample(rng: &mut Rng, class: usize) -> Collinear {
     // the polarized corner needs the axis along a coordinate (a random one rounds |m|)
-    collinear_sample_about(rng, class, class <= 1)
+    collinear_sample_about(rng, class, class <= 1, false)
 }
 
-fn collinear_sample_about(rng: &mut Rng, class: usize, random_axis: bool) -> Collinear {
+/// A twin sample: the same classes with every minority ratio above the band (`TWIN_CLASSES`).
+fn twin_sample(rng: &mut Rng, class: usize) -> Collinear {
+    collinear_sample_about(rng, class, class <= 1, true)
+}
+
+/// `above_band` draws classes 4 and 7 with the minority ratio at `MINORITY_FLOOR` or above.
+fn collinear_sample_about(
+    rng: &mut Rng,
+    class: usize,
+    random_axis: bool,
+    above_band: bool,
+) -> Collinear {
     let n = if class == 8 {
         rng.log_between(2e-11, 5e-10)
     } else {
@@ -895,6 +943,7 @@ fn collinear_sample_about(rng: &mut Rng, class: usize, random_axis: bool) -> Col
             1 => rng.between(0.5, 0.9),
             2 => rng.between(0.9, 0.99),
             3 => 1. - rng.log_between(1e-9, 1e-2),
+            4 if above_band => 1. - rng.log_between(2. * MINORITY_FLOOR, 1e-7),
             4 => 1. - rng.log_between(1e-13, 1e-9),
             6 => 0.,
             8 => rng.between(0., 1.),
@@ -905,8 +954,13 @@ fn collinear_sample_about(rng: &mut Rng, class: usize, random_axis: bool) -> Col
         (up, dn) = if zeta > 0. { (n, 0.) } else { (0., n) };
     }
     if class == 7 {
-        up = rng.log_between(1e-3, 10.);
-        dn = rng.log_between(2e-12, 1e-9);
+        if above_band {
+            dn = rng.log_between(2e-12, 1e-9);
+            up = rng.log_between(1e-3, dn / MINORITY_FLOOR);
+        } else {
+            up = rng.log_between(1e-3, 10.);
+            dn = rng.log_between(2e-12, 1e-9);
+        }
     }
     let strong = |rng: &mut Rng, d: f64| {
         let a = rng.log_between(0.05, 5.) * d.powf(4. / 3.);
@@ -1022,7 +1076,13 @@ fn termwise(diff: &[f64; 16], terms: &[f64; 16]) -> f64 {
 /// the derivative miss in units of the reference's summands, the transverse potential, and whether
 /// the point takes the floor path of the layer.
 fn collinear_miss(p: &Semilocal, c: &Collinear) -> (f64, f64, f64, f64, bool) {
-    let (reference, partials, terms) = unrestricted(p, c);
+    miss_against(p, c, c)
+}
+
+/// The same, with the unrestricted reference evaluated at another collinear state `twin` (of the
+/// same axis): the one with the minority density set to exactly zero, for a state inside the band.
+fn miss_against(p: &Semilocal, c: &Collinear, twin: &Collinear) -> (f64, f64, f64, f64, bool) {
+    let (reference, partials, terms) = unrestricted(p, twin);
     let mine = evaluate(p, &c.fields).unwrap();
     let diff: [f64; 16] = std::array::from_fn(|k| mine.to_array()[k] - partials[k]);
     let abs = (mine.energy - reference).abs();
@@ -1045,14 +1105,14 @@ fn collinear_miss(p: &Semilocal, c: &Collinear) -> (f64, f64, f64, f64, bool) {
 fn collinear_gate(name: &str, relativistic: bool) {
     let p = point(name, relativistic);
     println!("G1 [{name}] relativistic exchange: {relativistic}");
-    let per = TOTAL / COLLINEAR_CLASSES.len();
+    let per = TOTAL / TWIN_CLASSES.len();
     let mut worst_value = 0.0f64;
     let mut worst_abs = 0.0f64;
     let mut worst_deriv = 0.0f64;
-    for (ci, label) in COLLINEAR_CLASSES.iter().enumerate() {
+    for (ci, label) in TWIN_CLASSES.iter().enumerate() {
         let results = run(per, |i| {
             let mut rng = Rng(0xC0DE_0000 + (ci as u64) * 999_983 + i as u64);
-            let c = collinear_sample(&mut rng, ci);
+            let c = twin_sample(&mut rng, ci);
             collinear_miss(&p, &c)
         });
         let abs = results.iter().map(|r| r.0).fold(0., f64::max);
@@ -1084,12 +1144,12 @@ fn collinear_gate(name: &str, relativistic: bool) {
     for ci in 2..=4 {
         let results = run(per, |i| {
             let mut rng = Rng(0xC0DE_0000 + (ci as u64) * 999_983 + i as u64);
-            let c = collinear_sample_about(&mut rng, ci, true);
+            let c = collinear_sample_about(&mut rng, ci, true, true);
             collinear_miss(&p, &c)
         });
         println!(
             "G1 [{name}] {} with a random axis (not asserted): value relative {:.2e}, derivative {:.2e}",
-            COLLINEAR_CLASSES[ci],
+            TWIN_CLASSES[ci],
             results.iter().map(|r| r.1).fold(0., f64::max),
             results.iter().map(|r| r.2).fold(0., f64::max)
         );
@@ -1102,6 +1162,120 @@ fn collinear_gate(name: &str, relativistic: bool) {
         worst_deriv < 1e-13,
         "G1 [{name}]: derivative {worst_deriv:.2e} >= 1e-13"
     );
+}
+
+/// How a band-edge sample carries its minority density.
+#[derive(Clone, Copy)]
+enum Edge {
+    /// `n_min = ratio * n_maj`.
+    Ratio(f64),
+    /// `|m| = (1 + k eps) n` with `n` the majority density: a minority frame density of `-k eps n / 2`,
+    /// the rounding of a fully polarized state (`k` of either sign).
+    Rounding(f64),
+}
+
+/// A collinear state whose minority density is `edge`, and its twin with the minority density
+/// exactly zero (the same majority density and the same gradients).
+fn band_edge_sample(rng: &mut Rng, edge: Edge) -> (Collinear, Collinear) {
+    let up = rng.log_between(1e-3, 10.);
+    let a = rng.log_between(0.05, 5.) * up.powf(4. / 3.);
+    let u = rng.unit();
+    let gup = [a * u[0], a * u[1], a * u[2]];
+    let r = rng.log_between(1e-12, 1e-3);
+    let gdn: [f64; 3] = match rng.next() % 4 {
+        0 => [0.; 3],
+        1 => gup,
+        2 => gup.map(|v| -v),
+        _ => gup.map(|v| r * v),
+    };
+    let axis = axis_choice(rng, false);
+    let zero = collinear_state(up, 0., gup, gdn, axis);
+    let near = match edge {
+        Edge::Ratio(r) => collinear_state(up, r * up, gup, gdn, axis),
+        Edge::Rounding(k) => {
+            let mut c = zero;
+            c.fields.m = axis.map(|e| (1. + k * f64::EPSILON) * up * e);
+            c
+        }
+    };
+    (near, zero)
+}
+
+/// The band edge of the frame density, as a checked behavior. A minority frame density
+/// within `BAND * n` of zero, on either side, is the rounding of a nonnegative quantity and is
+/// zero: the point function then equals the unrestricted one at an exactly zero minority density
+/// (the collinear limit), which differs from the unrestricted one at the genuine density. Above the
+/// band it equals the unrestricted one at the genuine density. The cost, taken on purpose: a genuine
+/// minority density below `BAND * n` is treated as zero. The cases at half the band and at twice
+/// the band, derived from [`BAND`], make a drift of more than a factor 2 fail. A case marked
+/// `distinct` also asserts that the two references differ by far more than the tolerance (a
+/// thousand times its derivative gate), so the agreement inside the band is not a vacuous pass.
+fn band_edge_gate(name: &str, relativistic: bool) {
+    let p = point(name, relativistic);
+    // (label, minority density, inside the band, the zero and true references must differ)
+    let cases: [(&str, Edge, bool, bool); 8] = [
+        ("n_min = 0.5 BAND n", Edge::Ratio(0.5 * BAND), true, true),
+        ("n_min = 1e-11 n", Edge::Ratio(1e-11), true, true),
+        ("n_min = 1e-13 n", Edge::Ratio(1e-13), true, false),
+        ("n_min = 1e-15 n", Edge::Ratio(1e-15), true, false),
+        ("|m| = n + 2 eps n", Edge::Rounding(2.), true, false),
+        ("|m| = n - 2 eps n", Edge::Rounding(-2.), true, false),
+        ("n_min = 2 BAND n", Edge::Ratio(2. * BAND), false, false),
+        ("n_min = 1e-9 n", Edge::Ratio(1e-9), false, false),
+    ];
+    let count = 400;
+    let mut worst_value = 0.0f64;
+    let mut worst_deriv = 0.0f64;
+    for (ci, (label, edge, inside, distinct)) in cases.iter().enumerate() {
+        let results = run(count, |i| {
+            let mut rng = Rng(0xBA9D_0000 + (ci as u64) * 999_983 + i as u64);
+            let (near, zero) = band_edge_sample(&mut rng, *edge);
+            let twin = if *inside { &zero } else { &near };
+            let miss = miss_against(&p, &near, twin);
+            (miss, reference_gap(&p, &near, &zero))
+        });
+        let rel = results.iter().map(|r| r.0 .1).fold(0., f64::max);
+        let deriv = results.iter().map(|r| r.0 .2).fold(0., f64::max);
+        let gap = results.iter().map(|r| r.1).fold(0., f64::max);
+        println!(
+            "band edge [{name}] {label} ({}): value relative {rel:.2e}, derivative {deriv:.2e}; \
+             zero-minority against true-density reference, derivative {gap:.2e}",
+            if *inside {
+                "inside the band, against an exactly zero minority density"
+            } else {
+                "above the band, against the true density"
+            }
+        );
+        if *distinct {
+            assert!(
+                gap > 1e3 * BAND_EDGE_DERIVATIVE_GATE,
+                "band edge [{name}] {label}: the zero-minority and true-density references differ \
+                 by only {gap:.2e}; the agreement inside the band would be vacuous"
+            );
+        }
+        worst_value = worst_value.max(rel);
+        worst_deriv = worst_deriv.max(deriv);
+    }
+    assert!(
+        worst_value < 1e-14,
+        "band edge [{name}]: value {worst_value:.2e} >= 1e-14"
+    );
+    assert!(
+        worst_deriv < BAND_EDGE_DERIVATIVE_GATE,
+        "band edge [{name}]: derivative {worst_deriv:.2e} >= {BAND_EDGE_DERIVATIVE_GATE:.0e}"
+    );
+}
+
+/// The derivative gate of the twins, in units of the summands of the reference.
+const BAND_EDGE_DERIVATIVE_GATE: f64 = 1e-13;
+
+/// The largest `|difference| / summands` between the unrestricted partials at the zero-minority
+/// state and at the state with the minority density it carries.
+fn reference_gap(p: &Semilocal, near: &Collinear, zero: &Collinear) -> f64 {
+    let (_, at_zero, terms) = unrestricted(p, zero);
+    let (_, at_near, _) = unrestricted(p, near);
+    let diff: [f64; 16] = std::array::from_fn(|k| at_zero[k] - at_near[k]);
+    termwise(&diff, &terms)
 }
 
 /// G0: the engine's point function has the exact spin-swap symmetry the layer relies on.
@@ -1329,11 +1503,11 @@ fn crossover_gate(name: &str) {
             worst = worst.max(st);
         }
     }
-    // the plan's 1e-13 holds for the model sweep, whose gradient part is of the size of the density
+    // the nominal 1e-13 holds for the model sweep, whose gradient part is of the size of the density
     // part; on the engine's function the mixture quotient loses `eps |h| / (omega~ |gradient part of
     // h|)`, which grows as the density gradient falls (`a` is the gradient scale), so this is a
-    // regression guard at about three times the measured worst, not the plan's gate
-    println!("crossover [{name}]: worst potential step {worst:.2e} (guard {CROSSOVER_GUARD:.0e}, the plan's gate 1e-13 is the model sweep's)");
+    // regression guard at about three times the measured worst, not the nominal gate
+    println!("crossover [{name}]: worst potential step {worst:.2e} (guard {CROSSOVER_GUARD:.0e}, the nominal gate 1e-13 is the model sweep's)");
     assert!(
         worst <= CROSSOVER_GUARD,
         "crossover [{name}]: {worst:.2e} > {CROSSOVER_GUARD:.0e}"
@@ -1601,6 +1775,10 @@ macro_rules! functional_gates {
             #[test]
             fn g1_collinear_twin() {
                 collinear_gate($name, $rel);
+            }
+            #[test]
+            fn the_minority_band_edge() {
+                band_edge_gate($name, $rel);
             }
             $(#[$noether])*
             #[test]
@@ -2206,7 +2384,7 @@ fn small_argument_sweep(potential_gate: f64, directional_gate: f64) {
     );
 }
 
-/// The directional derivative of the partials, against the exact Hessian of the model: the plan's
+/// The directional derivative of the partials, against the exact Hessian of the model: the nominal
 /// gate is 1e-7 against central differences on the engine's functions (met, see the gates above). On
 /// the model, whose third derivatives are large by construction, the band `omega~` in
 /// `[1.8e-8, 3.3e-8]` around `FLOOR` and `ORIGIN` reaches 1.4e-7: the slope of a Hessian-derived value

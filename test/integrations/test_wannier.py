@@ -87,7 +87,7 @@ def test_a_fragment_moved_by_a_lattice_vector_is_the_same_problem(chain):
 
 
 def test_the_two_site_model_is_solved_by_adapt_vqe_to_its_exact_ground_state(chain):
-    """The plan's own gate (CRPA_PLAN S1): ADAPT on the two-site model equals its exact ground
+    """ADAPT on the two-site model equals its exact ground
     state. The exact value is the lowest eigenvalue of the model's 4-qubit Fock matrix in the
     sector of one electron per spin (a 4 x 4 block), not a reference calculation on a molecule."""
     model = chain.downfold()

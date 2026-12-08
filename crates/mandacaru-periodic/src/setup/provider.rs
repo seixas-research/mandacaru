@@ -35,7 +35,7 @@ use super::{
         short_range_ion_compensation_gradient, DenseGradients,
     },
     ions::LocalPotential,
-    projection_table::{ProjectionTable, SetupTables},
+    projection_table::{Formation, ProjectionTable, SetupTables},
     pulay::{
         core_gradient, core_kinetic_gradient, cross_streamed, kinetic_setup, mesh_dot, tau_cross,
         KSamples, Ket, Matrix, Mesh,
@@ -49,9 +49,10 @@ use crate::{
     gradient::scf, gradient::scf::OutputFields, gradient::spinor::doubled,
     gradient::spinor::doubled_layout, gradient::Bands, gradient::Dense, gradient::Derivatives,
     gradient::Hubbard, gradient::Layout, gradient::SpinOrbit, gradient::State, gradient::Term,
-    hybrid_gradient, invalid, point_group::PointGroup, ranks::Ranks, Crystal, Options,
+    hybrid_gradient, invalid, point_group::PointGroup, Crystal, Options,
 };
 use mandacaru_math::{Context, Error, Reservation, Result, SpatialGrid, C64};
+use mandacaru_transport::Ranks;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -106,9 +107,9 @@ pub struct Fields {
     pub xc: Vec<f64>,
     pub weights: Vec<C64>,
     pub moments: Vec<C64>,
-    /// A meta-GGA's `v_tau`, one block per spin channel (P6), and its spin average, the potential
-    /// the partial core's kinetic density is differentiated against (E6; the core tau is split in
-    /// halves between the spins, as the core density is for E5). `None` for every other functional.
+    /// A meta-GGA's `v_tau`, one block per spin channel, and its spin average, the potential
+    /// the partial core's kinetic density is differentiated against (the core tau is split in
+    /// halves between the spins, as the core density is). `None` for every other functional.
     pub kinetic: Option<(Vec<Vec<f64>>, Vec<f64>)>,
     /// The re-diagonalized bands of the density, when the fields come from a real SCF crystal
     /// ([`SetupDerivatives::with_scf`]): the Fermi level needs the whole mesh, so
@@ -483,8 +484,13 @@ impl<'a> SetupDerivatives<'a> {
         }
     }
 
-    /// The image-resolved short-range sphere tables of every atom, formed on first use.
+    /// The image-resolved short-range sphere tables of every atom, formed on first use (by every
+    /// rank together, in [`Derivatives::prepare`], on a group).
     fn sphere_tables(&self) -> Result<&[SphereTable]> {
+        self.sphere_tables_as(Formation::Lazy)
+    }
+
+    fn sphere_tables_as(&self, formation: Formation<'_>) -> Result<&[SphereTable]> {
         let spheres: Vec<ShortRange> = self
             .inputs
             .sites
@@ -497,7 +503,8 @@ impl<'a> SetupDerivatives<'a> {
                 sigma: self.inputs.sites.sigma,
             })
             .collect();
-        self.projections.short_range(
+        self.projections.short_range_as(
+            formation,
             self.ctx,
             self.inputs.shells,
             &self.inputs.sites.lattice,
@@ -507,7 +514,12 @@ impl<'a> SetupDerivatives<'a> {
 
     /// The projections of the scalar projectors on the Bloch sums of every k-point.
     fn projection_table(&self) -> Result<&ProjectionTable> {
-        self.projections.scalar(
+        self.projection_table_as(Formation::Lazy)
+    }
+
+    fn projection_table_as(&self, formation: Formation<'_>) -> Result<&ProjectionTable> {
+        self.projections.scalar_as(
+            formation,
             self.ctx,
             self.inputs.shells,
             &self.inputs.sites.lattice,
@@ -637,9 +649,10 @@ impl Derivatives for SetupDerivatives<'_> {
     fn context(&self) -> Option<&Context> {
         Some(self.ctx)
     }
-    fn prepare(&self) -> Result<()> {
-        self.projection_table()?;
-        self.sphere_tables()?;
+    fn prepare(&self, ranks: Ranks<'_>) -> Result<()> {
+        self.projections.serve(ranks);
+        self.projection_table_as(Formation::Together(ranks))?;
+        self.sphere_tables_as(Formation::Together(ranks))?;
         if self.layout.request.spinor {
             self.spin_orbit_table()?;
         }

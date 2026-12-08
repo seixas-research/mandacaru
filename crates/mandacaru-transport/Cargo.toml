@@ -5,10 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Ranks and their communication: a Transport trait, a fixed-order reduction, the in-process backend"
+description = "Ranks and their communication: a Transport trait, a fixed-order reduction, the in-process backend, an optional MPI backend"
+build = "build.rs"
+# Lets the build script hand the run-time library path of the MPI library to the build script of a
+# crate that links a binary (`DEP_MANDACARU_MPI_RPATH`); nothing is linked without the feature.
+links = "mandacaru_mpi"
 
 [dependencies]
 mandacaru-math.workspace = true
+
+[features]
+# The MPI backend over a system Open MPI (`src/mpi/`). Off by default and never enabled by the
+# wheel build: no dependency is added, the feature links the library the `mpicc` of the build
+# environment names.
+mpi = []
 
 [lints]
 workspace = true

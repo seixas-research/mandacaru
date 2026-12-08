@@ -49,9 +49,11 @@ def _is_stdout(target) -> bool:
 def _targets(path) -> tuple[str, ...]:
     if path is None:
         return ()
-    if isinstance(path, (str, os.PathLike)):
-        return (os.fspath(path),)
-    return tuple(os.fspath(p) for p in path)
+    names = (path,) if isinstance(path, (str, os.PathLike)) else tuple(path)
+    # A rank of a group other than the first writes nothing, to the file or to the terminal: the
+    # native predicate is the one owner of that rule.
+    quiet = not _native.writes_output()
+    return tuple(os.devnull if quiet else os.fspath(name) for name in names)
 
 
 def _key(target) -> str:

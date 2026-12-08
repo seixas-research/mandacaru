@@ -4,59 +4,64 @@ use super::{
     Iteration, QuantumProblem, SeedRelaxation, SolveOptions, SolveResult,
 };
 use crate::optimizer;
-use mandacaru_math::{product, storage::Precision, Error, Result};
+use mandacaru_algebra::Scalar;
+use mandacaru_math::{product, Error, Result};
 use std::time::Instant;
 
-impl QuantumProblem {
-    pub fn solve(&self, options: &SolveOptions, initial: Option<&[f64]>) -> Result<SolveResult> {
+impl<T: Scalar> QuantumProblem<T> {
+    pub fn solve(
+        &self,
+        options: &SolveOptions<T>,
+        initial: Option<&[T]>,
+    ) -> Result<SolveResult<T>> {
         self.solve_sequence(options, initial, None)
     }
     pub fn solve_sequence(
         &self,
-        options: &SolveOptions,
-        initial: Option<&[f64]>,
+        options: &SolveOptions<T>,
+        initial: Option<&[T]>,
         sequence: Option<&[usize]>,
-    ) -> Result<SolveResult> {
+    ) -> Result<SolveResult<T>> {
         self.context
             .run(|| self.solve_inner(options, initial, sequence, None, None))
     }
     pub fn solve_observed(
         &self,
-        options: &SolveOptions,
-        initial: Option<&[f64]>,
+        options: &SolveOptions<T>,
+        initial: Option<&[T]>,
         sequence: Option<&[usize]>,
-        observer: &mut GrowthObserver<'_>,
-    ) -> Result<SolveResult> {
+        observer: &mut GrowthObserver<'_, T>,
+    ) -> Result<SolveResult<T>> {
         self.context
             .run(|| self.solve_inner(options, initial, sequence, Some(observer), None))
     }
     pub fn solve_executed(
         &self,
-        options: &SolveOptions,
-        initial: Option<&[f64]>,
-        observer: Option<&mut GrowthObserver<'_>>,
-        execution: &mut dyn Execution,
-    ) -> Result<SolveResult> {
+        options: &SolveOptions<T>,
+        initial: Option<&[T]>,
+        observer: Option<&mut GrowthObserver<'_, T>>,
+        execution: &mut dyn Execution<T>,
+    ) -> Result<SolveResult<T>> {
         self.context
             .run(|| self.solve_inner(options, initial, None, observer, Some(execution)))
     }
     fn solve_inner(
         &self,
-        options: &SolveOptions,
-        initial: Option<&[f64]>,
+        options: &SolveOptions<T>,
+        initial: Option<&[T]>,
         sequence: Option<&[usize]>,
-        mut observer: Option<&mut GrowthObserver<'_>>,
-        mut execution: Option<&mut dyn Execution>,
-    ) -> Result<SolveResult> {
+        mut observer: Option<&mut GrowthObserver<'_, T>>,
+        mut execution: Option<&mut dyn Execution<T>>,
+    ) -> Result<SolveResult<T>> {
         if self.is_register_free() && execution.is_none() {
             return Err(register_free_refusal("a native simulation"));
         }
-        // A circuit executor measures energies: the state floors do not apply.
-        options.validate(if execution.is_none() {
-            self.precision
-        } else {
-            Precision::Float64
-        })?;
+        options.validate()?;
+        // The curvature of a carried sequence enters the run in its type once.
+        let carried: Option<Vec<T>> = options
+            .hessian
+            .as_ref()
+            .map(|h| h.iter().map(|&x| T::constant(x)).collect());
         if options.adapt && self.hva.is_some() {
             return Err(invalid("HVA is a fixed ansatz"));
         }
@@ -106,7 +111,7 @@ impl QuantumProblem {
             && options.adapt
             && options.quenching
             && options.optimizer.method.carries_curvature();
-        let mut curvature: Option<Vec<f64>> = None;
+        let mut curvature: Option<Vec<T>> = None;
         let max_parameters = if options.adapt {
             product(&[
                 options.max_growth,
@@ -160,23 +165,23 @@ impl QuantumProblem {
         let mut steps = 0;
         let mut success = false;
         let mut message = "growth budget exhausted".to_owned();
-        let mut final_gradient = 0.;
+        let mut final_gradient = T::ZERO;
         let mut seed = None;
         // A run budget exhausted mid-solve (the executor answered with a stop)
         // ends the solve at the best point reached. `measured` holds the last
         // measured energy of the accepted ansatz; without one there is no
         // point to keep and the interruption propagates.
         let mut stopped: Option<String> = None;
-        let mut measured: Option<f64> = None;
+        let mut measured: Option<T> = None;
         let mut pruned: Vec<(usize, String)> = Vec::new();
-        let mut reused_eval: Option<CapturedPoint> = None;
+        let mut reused_eval: Option<CapturedPoint<T>> = None;
         let mut screened_final = false;
         if !options.adapt {
             indices = (0..self.pool.len())
                 .filter(|&i| self.pool_screenable[i])
                 .collect();
             parameters = initial.map(|x| x.to_vec()).unwrap_or_else(|| {
-                vec![self.hva.as_ref().map_or(0., |h| h.seed_angle); indices.len()]
+                vec![self.hva.as_ref().map_or(T::ZERO, |h| h.seed_angle); indices.len()]
             });
             if parameters.len() != indices.len() {
                 return Err(invalid(
@@ -185,12 +190,12 @@ impl QuantumProblem {
             }
             // The best point seen, written every `every` evaluations when checkpointing: the
             // optimizer's own iterate may be a trial step, the best is not.
-            let mut best: Option<(Vec<f64>, f64)> = None;
+            let mut best: Option<(Vec<T>, T)> = None;
             let mut evaluations = 0usize;
-            let capture: Option<CapturedScreen> = (execution.is_none()
+            let capture: Option<CapturedScreen<T>> = (execution.is_none()
                 && options.reuse_evaluations)
                 .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
-            let mut objective = |t: &[f64]| -> Result<optimizer::Probe<'_>> {
+            let mut objective = |t: &[T]| -> Result<optimizer::Probe<'_, T>> {
                 let v = probe_of(
                     self,
                     execution.as_deref_mut(),
@@ -248,16 +253,16 @@ impl QuantumProblem {
                 .as_ref()
                 .and_then(|c| c.borrow_mut().take())
                 .filter(|p| p.parameters == parameters);
-            final_gradient = f64::NAN;
+            final_gradient = T::constant(f64::NAN);
             // A measured gradient is two device evaluations per rotation: only a gradient-based
             // optimizer, which already pays for them, reports one. A derivative-free shot-based
             // run (register-free) leaves it NaN rather than spending thousands of jobs on a
             // diagnostic; a simulated one is free and keeps it.
             if stopped.is_none() && (!self.is_register_free() || derivatives) {
                 if let Some(point) = reused_eval.as_ref() {
-                    final_gradient = point.gradient.iter().fold(0f64, |a, g| a.max(g.abs()));
+                    final_gradient = optimizer::max_magnitude(&point.gradient);
                 } else {
-                    let post_capture: Option<CapturedScreen> = (execution.is_none()
+                    let post_capture: Option<CapturedScreen<T>> = (execution.is_none()
                         && options.reuse_evaluations)
                         .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
                     let measured_gradient = probe_of(
@@ -274,7 +279,7 @@ impl QuantumProblem {
                     .and_then(optimizer::Probe::into_gradient);
                     match measured_gradient {
                         Ok(gradient) => {
-                            final_gradient = gradient.iter().fold(0f64, |a, g| a.max(g.abs()));
+                            final_gradient = optimizer::max_magnitude(&gradient);
                             reused_eval = post_capture
                                 .as_ref()
                                 .and_then(|c| c.borrow_mut().take())
@@ -295,17 +300,17 @@ impl QuantumProblem {
                     .ok_or_else(|| invalid("seeded ansatz sequence requires initial parameters"))?
                     .to_vec();
                 if options.continuation {
-                    curvature = options.hessian.clone().filter(|_| carries_curvature);
+                    curvature = carried.clone().filter(|_| carries_curvature);
                 } else if !indices.is_empty() {
-                    let warm = options.hessian.is_some();
-                    let seed_capture: Option<CapturedScreen> = (execution.is_none()
+                    let warm = carried.is_some();
+                    let seed_capture: Option<CapturedScreen<T>> = (execution.is_none()
                         && options.reuse_evaluations)
                         .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
                     let mut outcome = optimizer::minimize_deferred_from(
                         ctx,
                         &parameters,
                         &options.optimizer,
-                        options.hessian.as_deref(),
+                        carried.as_deref(),
                         |t| {
                             probe_of(
                                 self,
@@ -380,8 +385,8 @@ impl QuantumProblem {
                 };
                 measured = Some(energy);
                 let mut selected = 0;
-                final_gradient = 0.;
-                let mut gradients = vec![0.; self.pool.len()];
+                final_gradient = T::ZERO;
+                let mut gradients = vec![T::ZERO; self.pool.len()];
                 // Local screening is the first step only (the reference determinant, where the
                 // gradients are exact); from the second step on the device measures them all.
                 // A register-free problem reads the first step off Pauli terms, never a state.
@@ -399,14 +404,7 @@ impl QuantumProblem {
                             None => self.pool_gradients(state, true)?,
                         }
                     };
-                    for (i, signed) in signed.into_iter().enumerate() {
-                        let magnitude = signed.abs();
-                        gradients[i] = magnitude;
-                        if self.pool_screenable[i] && magnitude > final_gradient {
-                            final_gradient = magnitude;
-                            selected = i;
-                        }
-                    }
+                    (gradients, selected, final_gradient) = screen(&self.pool_screenable, signed);
                 }
                 if !indices.is_empty() {
                     if let Some(device) = execution.as_mut() {
@@ -416,7 +414,7 @@ impl QuantumProblem {
                             // is not asked for the whole pool's commutators (the step that costs
                             // more than every energy of the optimization put together). The
                             // final gradient is unknown, as for a fixed ansatz.
-                            final_gradient = f64::NAN;
+                            final_gradient = T::constant(f64::NAN);
                             break;
                         }
                         gradients = match device.pool_gradients(self, &indices, &parameters) {
@@ -427,15 +425,15 @@ impl QuantumProblem {
                             other => other?,
                         };
                         if gradients.len() != self.pool.len()
-                            || gradients.iter().any(|g| !g.is_finite())
+                            || gradients.iter().any(|g| !g.is_finite_value())
                         {
                             return Err(invalid(
                                 "external pool gradients have invalid size or values",
                             ));
                         }
-                        final_gradient = 0.;
+                        final_gradient = T::ZERO;
                         for (i, gradient) in gradients.iter_mut().enumerate() {
-                            *gradient = gradient.abs();
+                            *gradient = gradient.mag();
                             if self.pool_screenable[i] && *gradient > final_gradient {
                                 final_gradient = *gradient;
                                 selected = i;
@@ -443,13 +441,7 @@ impl QuantumProblem {
                         }
                     }
                 }
-                let gradient_ok = options
-                    .gradient_tolerance
-                    .is_none_or(|t| final_gradient < t);
-                let energy_ok = options
-                    .energy_tolerance
-                    .is_none_or(|t| delta.is_some_and(|d: f64| d.abs() < t));
-                if final_gradient < 1e-12 || (gradient_ok && energy_ok) {
+                if converged(options, final_gradient, delta) {
                     screened_final = execution.is_none();
                     if execution.is_none() && options.reuse_evaluations {
                         if let Some(state) = reused_state {
@@ -493,26 +485,16 @@ impl QuantumProblem {
                 };
                 let accepted = indices.len();
                 for pick in picks {
-                    let members: Vec<_> = self.growth_members[pick]
-                        .iter()
-                        .copied()
-                        .filter(|&i| gradients[i] > 1e-12)
-                        .collect();
-                    let grown = if members.len() >= 2 {
-                        members
-                    } else {
-                        vec![pick]
-                    };
-                    for index in grown {
+                    for index in grown_operators(&self.growth_members, &gradients, pick) {
                         indices.push(index);
-                        parameters.push(0.);
+                        parameters.push(T::ZERO);
                     }
                 }
 
-                let step_capture: Option<CapturedScreen> = (execution.is_none()
+                let step_capture: Option<CapturedScreen<T>> = (execution.is_none()
                     && options.reuse_evaluations)
                     .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
-                let objective = |t: &[f64]| {
+                let objective = |t: &[T]| {
                     probe_of(
                         self,
                         execution.as_deref_mut(),
@@ -700,7 +682,7 @@ impl QuantumProblem {
             && execution.is_none()
             && (!options.reuse_evaluations || !screened_final || stopped.is_some())
         {
-            final_gradient = 0.;
+            final_gradient = T::ZERO;
             let signed = match final_hpsi.as_ref() {
                 Some(hpsi) if options.reuse_evaluations => {
                     self.pool_gradients_with_centered_hpsi(&state, hpsi.as_slice())?
@@ -709,7 +691,7 @@ impl QuantumProblem {
             };
             for (i, signed) in signed.into_iter().enumerate() {
                 if self.pool_screenable[i] {
-                    final_gradient = final_gradient.max(signed.abs());
+                    final_gradient = optimizer::larger(final_gradient, signed.mag());
                 }
             }
         }
@@ -742,6 +724,58 @@ impl QuantumProblem {
     }
 }
 
+/// The screening of one growth step from the signed pool gradients: their magnitudes, the
+/// screenable generator of the largest one (the first of equals) and that magnitude. Every ADAPT
+/// loop selects through here, whether it runs on a whole state or on slices of one.
+pub(crate) fn screen<T: Scalar>(screenable: &[bool], signed: Vec<T>) -> (Vec<T>, usize, T) {
+    let mut gradients = vec![T::ZERO; signed.len()];
+    let (mut selected, mut largest) = (0, T::ZERO);
+    for (i, signed) in signed.into_iter().enumerate() {
+        let magnitude = signed.mag();
+        gradients[i] = magnitude;
+        if screenable[i] && magnitude > largest {
+            largest = magnitude;
+            selected = i;
+        }
+    }
+    (gradients, selected, largest)
+}
+
+/// Whether the growth stops: the pool gradient is zero, or it is under its threshold and the
+/// energy changed by less than its threshold over the last step (a threshold that is off is met).
+pub(crate) fn converged<T: Scalar>(
+    options: &SolveOptions<T>,
+    largest: T,
+    delta: Option<T>,
+) -> bool {
+    let gradient_ok = options
+        .gradient_threshold()
+        .is_none_or(|t| largest < t);
+    let energy_ok = options
+        .energy_threshold()
+        .is_none_or(|t| delta.is_some_and(|d| d.mag() < t));
+    largest < T::constant(1e-12) || (gradient_ok && energy_ok)
+}
+
+/// The operators one growth step appends for the selected `pick`: its coupled members that have
+/// a gradient, when there are two or more, else `pick` alone.
+pub(crate) fn grown_operators<T: Scalar>(
+    members: &[Vec<usize>],
+    gradients: &[T],
+    pick: usize,
+) -> Vec<usize> {
+    let grown: Vec<_> = members[pick]
+        .iter()
+        .copied()
+        .filter(|&i| gradients[i] > T::constant(1e-12))
+        .collect();
+    if grown.len() >= 2 {
+        grown
+    } else {
+        vec![pick]
+    }
+}
+
 /// Pruning's position weight `alpha` in `exp(-alpha x)`.
 pub const PRUNE_ALPHA: f64 = 10.;
 /// Fraction of the recent mean amplitude below which the top-ranked operator is removed.
@@ -752,25 +786,25 @@ pub const PRUNE_RECENT: usize = 4;
 pub const PRUNE_MIN_OPERATORS: usize = 2;
 
 /// The qubits a generator acts on, as a bit mask over its Pauli terms.
-fn support(operator: &mandacaru_algebra::Operator) -> u64 {
+fn support<T: Scalar>(operator: &mandacaru_algebra::Operator<T>) -> u64 {
     operator
         .terms
         .iter()
-        .filter(|t| t.coefficient.norm() > 0.)
+        .filter(|t| t.coefficient.re.hyp(t.coefficient.im) > T::ZERO)
         .fold(0, |mask, t| mask | t.x | t.z)
 }
 
 /// TETRIS selection: the screenable pool indices of one growth step, the largest gradient
 /// first, then each next largest whose support touches no qubit taken so far, until the
 /// register is covered or nothing disjoint with a gradient above 1e-12 is left.
-fn disjoint_selection(
-    pool: &[mandacaru_algebra::Generator],
+fn disjoint_selection<T: Scalar>(
+    pool: &[mandacaru_algebra::Generator<T>],
     screenable: &[bool],
-    gradients: &[f64],
+    gradients: &[T],
     n_qubits: usize,
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..pool.len()).filter(|&i| screenable[i]).collect();
-    order.sort_by(|&a, &b| gradients[b].total_cmp(&gradients[a]));
+    order.sort_by(|&a, &b| gradients[b].total_order(gradients[a]));
     let full = if n_qubits >= 64 {
         u64::MAX
     } else {
@@ -778,7 +812,7 @@ fn disjoint_selection(
     };
     let (mut chosen, mut covered) = (Vec::new(), 0u64);
     for i in order {
-        if gradients[i] <= 1e-12 {
+        if gradients[i] <= T::constant(1e-12) {
             break;
         }
         let mask = support(&pool[i].operator);
@@ -796,28 +830,28 @@ fn disjoint_selection(
 
 /// Pruning's candidate among optimized `parameters` (ansatz order): the position of the one to
 /// remove, or `None`.
-pub fn prune_candidate(parameters: &[f64]) -> Option<usize> {
+pub fn prune_candidate<T: Scalar>(parameters: &[T]) -> Option<usize> {
     let n = parameters.len();
     if n <= PRUNE_MIN_OPERATORS {
         return None;
     }
     let recent = PRUNE_RECENT.min(n);
-    let threshold = PRUNE_FRACTION
+    let threshold = T::constant(PRUNE_FRACTION)
         * parameters[n - recent..]
             .iter()
-            .map(|t| t.abs())
-            .sum::<f64>()
-        / recent as f64;
+            .map(|t| t.mag())
+            .fold(-T::ZERO, |sum, t| sum + t)
+        / T::constant(recent as f64);
     // The newest operator is never a candidate: it was just selected on the largest gradient.
     let (candidate, _) = parameters[..n - 1]
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let x = (i + 1) as f64 / n as f64;
-            (i, (-PRUNE_ALPHA * x).exp() / (t * t))
+            let x = T::constant((i + 1) as f64) / T::constant(n as f64);
+            (i, (-T::constant(PRUNE_ALPHA) * x).exp() / (*t * *t))
         })
-        .max_by(|a, b| a.1.total_cmp(&b.1))?;
-    (parameters[candidate].abs() < threshold).then_some(candidate)
+        .max_by(|a, b| a.1.total_order(b.1))?;
+    (parameters[candidate].mag() < threshold).then_some(candidate)
 }
 
 /// One objective evaluation of a solve: a circuit executor's measurement when there is one (its
@@ -829,13 +863,13 @@ struct ProbeFlags {
     sparse_kernels: bool,
 }
 
-fn probe_of<'p>(
-    problem: &'p QuantumProblem,
-    execution: Option<&mut (dyn Execution + '_)>,
-    (indices, parameters): (&[usize], &[f64]),
-    capture: Option<CapturedScreen>,
+fn probe_of<'p, T: Scalar>(
+    problem: &'p QuantumProblem<T>,
+    execution: Option<&mut (dyn Execution<T> + '_)>,
+    (indices, parameters): (&[usize], &[T]),
+    capture: Option<CapturedScreen<T>>,
     flags: ProbeFlags,
-) -> Result<optimizer::Probe<'p>> {
+) -> Result<optimizer::Probe<'p, T>> {
     let ProbeFlags {
         trotter,
         gradients,
@@ -857,13 +891,13 @@ fn probe_of<'p>(
 
 /// Minimize `objective` over the coordinates `free` of `full`, the others held: the objective and
 /// the outcome see the full vector, the optimizer only the free block (and its gradient slice).
-fn minimize_block<'p>(
+fn minimize_block<'p, T: Scalar>(
     ctx: &mandacaru_math::Context,
-    full: &[f64],
+    full: &[T],
     free: std::ops::Range<usize>,
     options: &optimizer::Options,
-    mut objective: impl FnMut(&[f64]) -> Result<optimizer::Probe<'p>>,
-) -> Result<optimizer::Outcome> {
+    mut objective: impl FnMut(&[T]) -> Result<optimizer::Probe<'p, T>>,
+) -> Result<optimizer::Outcome<T>> {
     let mut point = full.to_vec();
     let start = full[free.clone()].to_vec();
     let mut outcome =
@@ -889,12 +923,12 @@ fn minimize_block<'p>(
 /// One sequential sweep (`quenching = false` on a fixed ansatz): parameter `k` alone, `0..k` at
 /// their optimized values and `k+1..` at their starting values. The outcome's steps and history
 /// are the sums over the one-parameter searches; a stop ends the sweep at the best point.
-fn sweep<'p>(
+fn sweep<'p, T: Scalar>(
     ctx: &mandacaru_math::Context,
-    initial: &[f64],
+    initial: &[T],
     options: &optimizer::Options,
-    mut objective: impl FnMut(&[f64]) -> Result<optimizer::Probe<'p>>,
-) -> Result<optimizer::Outcome> {
+    mut objective: impl FnMut(&[T]) -> Result<optimizer::Probe<'p, T>>,
+) -> Result<optimizer::Outcome<T>> {
     if initial.len() <= 1 {
         return optimizer::minimize_interruptible_deferred_from(
             ctx, initial, options, None, objective,
@@ -902,7 +936,7 @@ fn sweep<'p>(
     }
     let mut parameters = initial.to_vec();
     let (mut history, mut steps, mut success) = (Vec::new(), 0, true);
-    let mut energy = f64::NAN;
+    let mut energy = T::constant(f64::NAN);
     for k in 0..parameters.len() {
         let step = minimize_block(ctx, &parameters, k..k + 1, options, &mut objective)?;
         parameters = step.parameters;

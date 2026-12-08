@@ -5,6 +5,7 @@ use crate::invalid;
 use mandacaru_kernels::two_center::spherical_bessel;
 use mandacaru_math::{angular, radial::integrate, Context, Level, Reservation, Result};
 use mandacaru_paw::{multipole::shape_function, pseudize_tables::linspace};
+use mandacaru_transport::Ranks;
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
 use std::{collections::BTreeMap, f64::consts::PI, sync::Mutex};
@@ -358,6 +359,21 @@ impl Shapes {
     /// Tables on `[0, max(q_max, 15, 120)]` at step 0.01 for every distinct
     /// (radius, L) of the channels.
     pub fn new(ctx: &Context, sites: &Sites, q_max: f64) -> Result<Self> {
+        Self::new_on(Ranks::whole(), ctx, sites, q_max)
+    }
+
+    /// [`Shapes::new`] formed by the ranks of a group together: a rank evaluates a contiguous
+    /// block of the wave numbers of each table (every wave number is an integral of its own, so
+    /// the table is the one-process table by bits) and receives the others'. A group does not
+    /// read or write the process-wide cache of tables: its ranks are separate processes under MPI
+    /// and would not share it, and a table of the cache is no evidence of what the ranks form.
+    /// Collective on a group.
+    pub(crate) fn new_on(
+        ranks: Ranks<'_>,
+        ctx: &Context,
+        sites: &Sites,
+        q_max: f64,
+    ) -> Result<Self> {
         sites.check()?;
         let top = q_max.max(COMPENSATION_CUTOFF).max(SHAPE_TABLE_MAX);
         let points = (top / SHAPE_TABLE_STEP) as usize + 1;
@@ -373,22 +389,22 @@ impl Shapes {
         let storage = ctx.reserve(mandacaru_math::product(&[distinct.len(), points, 16])?)?;
 
         let mut needed: Vec<(f64, usize)> = Vec::new();
-        {
-            if let Ok(mut cache_guard) = CACHED_SHAPE_TABLES.lock() {
-                let cache = cache_guard.get_or_insert_with(BTreeMap::new);
-                for &(radius, l) in &distinct {
-                    let k = key(radius, l);
-                    if let Some(cached) = cache.get(&k) {
-                        if cached.q.last().copied().unwrap_or(0.0) >= top - 1e-9 {
-                            tables.insert(k, cached.clone());
-                            continue;
-                        }
+        if !ranks.is_whole() {
+            needed = distinct.clone();
+        } else if let Ok(mut cache_guard) = CACHED_SHAPE_TABLES.lock() {
+            let cache = cache_guard.get_or_insert_with(BTreeMap::new);
+            for &(radius, l) in &distinct {
+                let k = key(radius, l);
+                if let Some(cached) = cache.get(&k) {
+                    if cached.q.last().copied().unwrap_or(0.0) >= top - 1e-9 {
+                        tables.insert(k, cached.clone());
+                        continue;
                     }
-                    needed.push((radius, l));
                 }
-            } else {
-                needed = distinct.clone();
+                needed.push((radius, l));
             }
+        } else {
+            needed = distinct.clone();
         }
 
         if !needed.is_empty() {
@@ -397,11 +413,25 @@ impl Shapes {
             for (radius, l) in needed {
                 let r = linspace(0., radius, SHAPE_POINTS);
                 let shape = shape_function(&r, radius, l)?;
-                let f = radial_transform(ctx, &r, &shape, l, &q, Transient::of(ctx).radial_bytes)?;
+                let bytes = Transient::of(ctx).radial_bytes;
+                let f = if ranks.is_whole() {
+                    radial_transform(ctx, &r, &shape, l, &q, bytes)?
+                } else {
+                    let own = ranks.block(0..q.len());
+                    let part = radial_transform(ctx, &r, &shape, l, &q[own], bytes)?;
+                    let _joined = ranks.hold(q.len())?;
+                    let shared = ranks.exchange(&part)?;
+                    drop(part);
+                    shared.parts().concat()
+                };
                 let table = ShapeTable::build(q.clone(), f);
                 newly_computed.push((key(radius, l), table));
             }
-            if let Ok(mut cache_guard) = CACHED_SHAPE_TABLES.lock() {
+            if !ranks.is_whole() {
+                for (k, table) in newly_computed {
+                    tables.insert(k, table);
+                }
+            } else if let Ok(mut cache_guard) = CACHED_SHAPE_TABLES.lock() {
                 let cache = cache_guard.get_or_insert_with(BTreeMap::new);
                 for (k, table) in newly_computed {
                     cache.insert(k, table.clone());

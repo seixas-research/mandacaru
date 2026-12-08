@@ -1,18 +1,18 @@
-//! The crystal force and stress as loops over term hooks (REFACTOR P5,
-//! `models::term::DerivativeTerm`): the system runs the one implicit pass (the basis functions
+//! The crystal force and stress as loops over term hooks
+//! (`models::term::DerivativeTerm`): the system runs the one implicit pass (the basis functions
 //! and projectors moving through the k-sum, [`gradient::pulay`] / [`stress_terms::pulay`]) and,
 //! for the force, the one electrostatic contraction both the Hartree and the partial-core terms
 //! read; every physical term claims its pieces of those and computes its explicit ones. The
 //! [`Breakdown`]s keep their slots and their declared sum order (`terms()`, like
 //! `System::MATRIX_ORDER`), so the totals are what they were bit for bit.
 use crate::gradient::{self, Breakdown, Derivatives, Frozen};
-use crate::ranks::Ranks;
 use crate::stress_terms::{self, Strain, Tensor};
 use mandacaru_math::{Error, Result};
 use mandacaru_models::term::{
     derivative, Claims, DerivativeTerm, Differentiable, Energies, EnergyTerm, Matrices, Owner,
     Pieces, System,
 };
+use mandacaru_transport::Ranks;
 
 /// The force of one frozen crystal state.
 struct Force<'a, D: Derivatives> {
@@ -27,6 +27,7 @@ struct Stress<'a, S: Strain> {
 }
 
 impl<D: Derivatives> System for Force<'_, D> {
+    type Real = f64;
     type State = ();
     type Fields = ();
     type Matrix = f64;
@@ -35,6 +36,7 @@ impl<D: Derivatives> Differentiable for Force<'_, D> {
     type Frozen = Claims;
 }
 impl<S: Strain> System for Stress<'_, S> {
+    type Real = f64;
     type State = ();
     type Fields = ();
     type Matrix = f64;

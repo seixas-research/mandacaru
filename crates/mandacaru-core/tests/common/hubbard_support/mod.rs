@@ -62,14 +62,13 @@ pub fn load(ctx: &Context, case: &str) -> Crystal {
     spec(case).crystal(ctx)
 }
 
-/// [`load`] through its snapshot, after `edit` has changed the metadata (a refusal test changes
-/// one key).
-pub fn try_load(
-    ctx: &Context,
-    case: &str,
-    edit: impl FnOnce(&mut serde_json::Value),
-) -> mandacaru_math::Result<Crystal> {
-    let mut metadata = support::snapshot_json(&load(ctx, case));
-    edit(&mut metadata);
+/// The snapshot of `crystal` as metadata: a refusal test takes it once, changes one key of a
+/// clone and [`restore`]s it, instead of building the crystal again for every refusal.
+pub fn snapshot(crystal: &Crystal) -> serde_json::Value {
+    support::snapshot_json(crystal)
+}
+
+/// The crystal of `metadata` (a [`snapshot`], perhaps edited).
+pub fn restore(ctx: &Context, metadata: &serde_json::Value) -> mandacaru_math::Result<Crystal> {
     Crystal::from_json(ctx, &metadata.to_string())
 }

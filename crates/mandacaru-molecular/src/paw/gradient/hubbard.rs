@@ -278,7 +278,7 @@ fn zero_gamma(setup: &super::Setup, functions: usize) -> Vec<Vec<DVector<f64>>> 
         .collect()
 }
 
-/// The general bilinear +U nuclear term, written once for every spin form (REFACTOR P5).
+/// The general bilinear +U nuclear term, written once for every spin form.
 fn add_bilinear(
     gamma: &mut [DVector<f64>],
     map: &[(usize, usize, f64)],

@@ -166,7 +166,7 @@ pub fn solve_reference_cached(
 
 /// Solve the reference atom of `recipe`: the relaxed configuration with the recipe's occupancy
 /// overrides laid over it, at the generator's tolerance and mixing, with the variational radial
-/// exchange-correlation scheme (the scheme the dataset is unscreened with, D-2b).
+/// exchange-correlation scheme (the scheme the dataset is unscreened with).
 ///
 /// When `MANDACARU_ATOM_CACHE_DIR` is set to a non-empty directory path, uses it as an optional
 /// content-keyed disk cache; otherwise performs no disk I/O.

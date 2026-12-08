@@ -1,4 +1,4 @@
-//! The whole k mesh a space-group-reduced mesh stands for, as the exact exchange needs it (SH-5b, SH-5c).
+//! The whole k mesh a space-group-reduced mesh stands for, as the exact exchange needs it.
 //!
 //! A hybrid's exchange sums over the occupied states of EVERY mesh point, but a mesh reduced by the
 //! operations `{(W_s, t_s)}` (`x -> W x + t` in fractional coordinates) lists one point `k` per

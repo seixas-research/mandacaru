@@ -22,16 +22,18 @@
 use super::{
     basis_gradient::ShortRange,
     images::Images,
+    projection_table::Formation,
     pulay::Matrix,
     shells::Shells,
     spheres::{Sphere, CHUNK_POINTS},
 };
 use crate::invalid;
 use mandacaru_math::{
-    gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, kernels, kernels::ShellImages, product,
-    Buffer, Context, Error, Level, Result,
+    gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, gemm::SHARED_MATRIX_UNIT, kernels,
+    kernels::ShellPoints, product, Buffer, Context, Error, Level, Result,
 };
 use mandacaru_paw::local_split::short_range_potential;
+use mandacaru_transport::Ranks;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use std::{
@@ -44,9 +46,12 @@ const WINDOW_CHUNKS: usize = 8;
 
 /// The real and imaginary planes of `bra^+ ket` (`active x active`) for the derivative samples
 /// `slope` (`(function, point)` rows) of the `active` image functions on a chunk of `n` points,
-/// `ket` being the weighted values as two real `n x active` planes.
+/// `ket` being the weighted values as two real `n x active` planes. The four products of the
+/// axis run under `unit` when the platform's matrix unit is shared ([`SHARED_MATRIX_UNIT`]), so
+/// the lanes of a window take turns at them while the others sample their next chunk.
 fn axis_products(
     ctx: &Context,
+    unit: &Mutex<()>,
     slope: &[Complex64],
     ket: &[Buffer<f64>; 2],
     active: &[usize],
@@ -68,6 +73,7 @@ fn axis_products(
     for plane in planes.iter_mut() {
         plane.as_mut_slice().fill(0.);
     }
+    let _alone = SHARED_MATRIX_UNIT.then(|| unit.lock().unwrap_or_else(|e| e.into_inner()));
     // (Ar + i Ai)(Br + i Bi) with A = bra^+ and B = ket.
     for (plane, left, right, alpha) in [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
     {
@@ -97,6 +103,82 @@ fn axis_products(
     Ok(planes)
 }
 
+/// The real and imaginary planes of the three axes' pair sums, `count x count` column-major.
+type Sums = [[Buffer<f64>; 2]; 3];
+
+/// The real and imaginary planes of the three axes' `bra^+ ket` of one chunk of the rule, on the
+/// chunk's `active` image functions (`active x active`, column-major).
+struct Chunk {
+    active: Vec<usize>,
+    products: [[Buffer<f64>; 2]; 3],
+}
+
+impl Chunk {
+    /// The numbers of [`Chunk::pack`]: the count of active functions, the functions and the six
+    /// planes.
+    fn numbers(&self) -> usize {
+        let live = self.active.len();
+        1 + live + 6 * live * live
+    }
+
+    fn add_to(&self, sums: &mut Sums, count: usize) {
+        let planes = std::array::from_fn(|axis| {
+            std::array::from_fn(|plane| self.products[axis][plane].as_slice())
+        });
+        add_planes(sums, count, &self.active, &planes);
+    }
+
+    /// Appends the chunk as numbers: `live`, the active functions, then the planes of axis 0, 1
+    /// and 2 (real, imaginary). The values are copied as they are, so the sum over the unpacked
+    /// chunk has the bits of the sum over this one.
+    fn pack(&self, out: &mut Vec<f64>) {
+        out.push(self.active.len() as f64);
+        out.extend(self.active.iter().map(|&i| i as f64));
+        for plane in self.products.iter().flatten() {
+            out.extend_from_slice(plane.as_slice());
+        }
+    }
+}
+
+/// `sums += planes` over the active functions: the entry `(i, j)` of a plane takes the entry
+/// `(ci, cj)` of the chunk's.
+fn add_planes(sums: &mut Sums, count: usize, active: &[usize], planes: &[[&[f64]; 2]; 3]) {
+    let live = active.len();
+    for (axis, from) in planes.iter().enumerate() {
+        for (plane, values) in sums[axis].iter_mut().zip(from) {
+            for (cj, &j) in active.iter().enumerate() {
+                for (ci, &i) in active.iter().enumerate() {
+                    plane.as_mut_slice()[i + j * count] += values[ci + cj * live];
+                }
+            }
+        }
+    }
+}
+
+/// Adds the chunks [`Chunk::pack`] wrote into `stream`, in the order they were packed.
+fn add_packed(sums: &mut Sums, count: usize, stream: &[f64]) -> Result<()> {
+    let torn = || invalid("a rank's chunk products ended inside a chunk");
+    let mut rest = stream;
+    while let Some((&live, tail)) = rest.split_first() {
+        let live = live as usize;
+        let (active, tail) = tail.split_at_checked(live).ok_or_else(torn)?;
+        let active: Vec<usize> = active.iter().map(|&i| i as usize).collect();
+        if active.iter().any(|&i| i >= count) {
+            return Err(invalid(
+                "a rank's chunk products name a function past the table",
+            ));
+        }
+        let square = live * live;
+        let (planes, tail) = tail.split_at_checked(6 * square).ok_or_else(torn)?;
+        let planes: [[&[f64]; 2]; 3] = std::array::from_fn(|axis| {
+            std::array::from_fn(|plane| &planes[(2 * axis + plane) * square..][..square])
+        });
+        add_planes(sums, count, &active, &planes);
+        rest = tail;
+    }
+    Ok(())
+}
+
 /// One atom's short-range sphere, image resolved.
 pub struct SphereTable {
     /// The function `mu` of each image function.
@@ -110,6 +192,21 @@ pub struct SphereTable {
 
 impl SphereTable {
     pub fn new(
+        ctx: &Context,
+        shells: &Shells,
+        lattice: &Matrix3<f64>,
+        sphere: &ShortRange<'_>,
+    ) -> Result<Self> {
+        Self::new_on(Ranks::whole(), ctx, shells, lattice, sphere)
+    }
+
+    /// The table, formed by the ranks of a group together: the chunks of the rule are the units,
+    /// each rank forms a contiguous block of every window of them and receives the others' raw
+    /// products, and every rank adds all of them in chunk order, as one process does. The table is
+    /// the one-process table by bits and every rank holds it whole (every k-point contracts all of
+    /// it). Collective on a group: every rank calls it for the same sphere in the same order.
+    pub(crate) fn new_on(
+        ranks: Ranks<'_>,
         ctx: &Context,
         shells: &Shells,
         lattice: &Matrix3<f64>,
@@ -175,12 +272,9 @@ impl SphereTable {
         let mut sums = [planes()?, planes()?, planes()?];
         // The four `N x n` arrays (value and three derivatives) of a chunk take `BLOCK_BYTES`.
         let chunk = (crate::BLOCK_BYTES / (4 * count * 16)).clamp(64, CHUNK_POINTS);
-        // The real and imaginary planes of the three axes' `bra^+ ket` of one chunk, on the
-        // chunk's `active` image functions.
-        struct Chunk {
-            active: Vec<usize>,
-            products: [[Buffer<f64>; 2]; 3],
-        }
+        // The lanes of a window take turns at the products when the platform's matrix unit is
+        // shared ([`SHARED_MATRIX_UNIT`]).
+        let unit = Mutex::new(());
         // One chunk of the rule, formed whole and independently of every other: the sums over the
         // chunks are added afterwards in chunk order, so the table does not depend on which worker
         // formed which chunk.
@@ -189,38 +283,37 @@ impl SphereTable {
             let n = range.len();
             let w = &weights[range];
             // Value and derivative samples of every image function, `(function, point)`.
-            let mut phi: Vec<Buffer<Complex64>> = (0..4)
-                .map(|_| ctx.allocate::<Complex64>(product(&[count, n])?))
-                .collect::<Result<_>>()?;
-            // One call per shell and sample, over all its images: the images of a shell are
-            // consecutive `(image, component, point)` rows of `phi`, which is the layout of
-            // `bloch_images`. (One call per image formed a thread region each, over the few
-            // point blocks of a chunk.)
+            let sample = || ctx.allocate::<Complex64>(product(&[count, n])?);
+            let mut phi = [sample()?, sample()?, sample()?, sample()?];
+            // One call per shell, over all its images and the four samples: the images of a shell
+            // are consecutive `(image, component, point)` rows of each array of `phi`, which is
+            // the layout of `bloch_images`.
             for (shell, block) in reached.shells.shells().iter().zip(&blocks) {
                 let spline = shell.radial.spline(shell.l)?;
                 let images = block.images.vectors();
                 if images.is_empty() {
                     continue;
                 }
-                let ones = vec![Complex64::new(1., 0.); images.len()];
                 let start = block.base * n;
                 let length = images.len() * shell.ms.len() * n;
-                for (slot, buffer) in phi.iter_mut().enumerate() {
-                    kernels::bloch_images(
-                        ctx,
-                        &ShellImages {
-                            xyz: points,
-                            center: shell.center,
-                            images,
-                            phases: &ones,
-                            support: shell.radial.support(),
-                            spline: &spline,
-                            ms: &shell.ms,
-                            derivative: slot as i32 - 1,
-                        },
-                        &mut buffer.as_mut_slice()[start..start + length],
-                    )?;
-                }
+                let [value, along_x, along_y, along_z] = &mut phi;
+                kernels::bloch_images(
+                    ctx,
+                    &ShellPoints {
+                        xyz: points,
+                        center: shell.center,
+                        images,
+                        support: shell.radial.support(),
+                        spline: &spline,
+                        ms: &shell.ms,
+                    },
+                    [
+                        &mut value.as_mut_slice()[start..start + length],
+                        &mut along_x.as_mut_slice()[start..start + length],
+                        &mut along_y.as_mut_slice()[start..start + length],
+                        &mut along_z.as_mut_slice()[start..start + length],
+                    ],
+                )?;
             }
             // Only the image functions that are nonzero somewhere on this chunk take part: the
             // chunk is a slab of the sphere and a function reaches a fraction of it, so the
@@ -255,9 +348,9 @@ impl SphereTable {
                 ctx.allocate::<f64>(product(&[live, n])?)?,
             ];
             let products = [
-                axis_products(ctx, phi[1].as_slice(), &ket, &active, n, &mut bra)?,
-                axis_products(ctx, phi[2].as_slice(), &ket, &active, n, &mut bra)?,
-                axis_products(ctx, phi[3].as_slice(), &ket, &active, n, &mut bra)?,
+                axis_products(ctx, &unit, phi[1].as_slice(), &ket, &active, n, &mut bra)?,
+                axis_products(ctx, &unit, phi[2].as_slice(), &ket, &active, n, &mut bra)?,
+                axis_products(ctx, &unit, phi[3].as_slice(), &ket, &active, n, &mut bra)?,
             ];
             Ok(Some(Chunk { active, products }))
         };
@@ -275,26 +368,43 @@ impl SphereTable {
         // A window holds several chunks per lane, handed out as the lanes finish one (the chunks
         // differ widely in cost: a slab through the middle of the sphere holds the most image
         // functions), and its products are added in chunk order before the next window starts.
-        let window = (WINDOW_CHUNKS * lanes).min(fits).max(lanes);
-        for tasks in ranges.chunks(window) {
+        let mut window = (WINDOW_CHUNKS * lanes).min(fits).max(lanes);
+        // A group forms the chunks of a window together: a rank forms its contiguous block of
+        // them and every rank receives all the products of the window (a chunk's, at most a
+        // table's worth), so the window of a rank is cut to what the gathered products of the
+        // group may take of the free memory, and the ranks agree on it.
+        let ranks_count = ranks.size();
+        if ranks_count > 1 {
+            let gathered = product(&[ranks_count, 8, 6 * count * count + count + 1])?;
+            window = window.min((free / gathered.max(1)).max(1));
+            window = ranks.smallest(window)?;
+        }
+        for tasks in ranges.chunks(window * ranks_count) {
+            let own = ranks.block(0..tasks.len());
             let formed = ctx.map_tasks(
                 Level::Threads,
-                &mut vec![(); lanes.min(tasks.len())],
-                tasks.len(),
-                |_, w| form(tasks[w].clone()),
+                &mut vec![(); lanes.min(own.len()).max(1)],
+                own.len(),
+                |_, w| form(tasks[own.start + w].clone()),
             )?;
-            for Chunk { active, products } in formed.into_iter().flatten() {
-                let live = active.len();
-                for (axis, planes) in products.iter().enumerate() {
-                    for (plane, from) in sums[axis].iter_mut().zip(planes) {
-                        for (cj, &j) in active.iter().enumerate() {
-                            for (ci, &i) in active.iter().enumerate() {
-                                plane.as_mut_slice()[i + j * count] +=
-                                    from.as_slice()[ci + cj * live];
-                            }
-                        }
-                    }
+            if ranks.is_whole() {
+                for chunk in formed.into_iter().flatten() {
+                    chunk.add_to(&mut sums, count);
                 }
+                continue;
+            }
+            // The products of this rank's chunks, packed, are what the others receive; the
+            // window's products of every rank, in rank order, are in chunk order.
+            let _packed_held = ranks.hold(formed.iter().flatten().map(Chunk::numbers).sum())?;
+            let mut packed = Vec::new();
+            for chunk in formed.iter().flatten() {
+                chunk.pack(&mut packed);
+            }
+            drop(formed);
+            let window_products = ranks.exchange(&packed)?;
+            drop(packed);
+            for part in window_products.parts() {
+                add_packed(&mut sums, count, part)?;
             }
         }
         for (pair, [real, imaginary]) in pairs.iter_mut().zip(&sums) {
@@ -413,8 +523,10 @@ impl SphereCache {
     }
 
     /// One table per sphere of `spheres`, in order.
-    pub fn tables(
+    pub(crate) fn tables(
         &self,
+        served: usize,
+        formation: Formation<'_>,
         ctx: &Context,
         shells: &Shells,
         lattice: &Matrix3<f64>,
@@ -425,10 +537,11 @@ impl SphereCache {
         }
         let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
         if self.tables.get().is_none() {
+            formation.permits(served, "the short-range sphere tables")?;
             let _stage = ctx.stage("short-range sphere tables");
             let tables = spheres
                 .iter()
-                .map(|sphere| SphereTable::new(ctx, shells, lattice, sphere))
+                .map(|sphere| SphereTable::new_on(formation.ranks(), ctx, shells, lattice, sphere))
                 .collect::<Result<Vec<_>>>()?;
             let _ = self.tables.set(tables);
         }

@@ -7,7 +7,8 @@
 //! thread tests in `molecular_excitations` and `paw_forces`.
 //!
 //! A comparison of serial runs would pass for one of parallel runs, so every run on a context of
-//! more than one processor must have started a parallel region (`workers_peak() > 1`), and the
+//! more than one processor must have started a parallel region (`workers_total() > 1`: tasks
+//! handed to workers, a count that does not depend on how the scheduler overlaps them), and the
 //! systems are sized past the thresholds below which a kernel stays on one worker: the padded
 //! transform of a Poisson solve of 32768 points (every system here), and the split of the Coulomb
 //! column projection from 32 orbitals (only the generated-orbital chains of seven and eight
@@ -68,8 +69,8 @@ fn require_bitwise(what: &str, calculation: impl Fn(&Context) -> Vec<Item>) {
         );
         if ctx.layout().workers() > 1 {
             assert!(
-                ctx.workers_peak() > 1,
-                "{what} on {label} never ran two workers at once: the comparison would be of \
+                ctx.workers_total() > 1,
+                "{what} on {label} never handed a region to workers: the comparison would be of \
                  serial runs"
             );
         } else {
@@ -121,16 +122,7 @@ fn require_bitwise(what: &str, calculation: impl Fn(&Context) -> Vec<Item>) {
             }
         }
     }
-    // A digest of every compared bit (FNV-1a), printed so that two builds of the library can be
-    // compared by their output lines: equal digests are equal bits.
-    let digest = reference.iter().flat_map(|(_, values)| values.iter()).fold(
-        0xcbf2_9ce4_8422_2325u64,
-        |hash, value| {
-            value.to_bits().to_le_bytes().iter().fold(hash, |h, byte| {
-                (h ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-            })
-        },
-    );
+    let digest = digest(reference);
     println!(
         "{what}: {} results, {} numbers, identical on {} layouts, digest {digest:016x}",
         reference.len(),
@@ -142,6 +134,19 @@ fn require_bitwise(what: &str, calculation: impl Fn(&Context) -> Vec<Item>) {
         "{what} is not bit-identical to {reference_label}:\n{}",
         differences.join("\n")
     );
+}
+
+/// A digest of every compared bit (FNV-1a), printed so that two builds of the library can be
+/// compared by their output lines: equal digests are equal bits.
+fn digest(items: &[Item]) -> u64 {
+    items.iter().flat_map(|(_, values)| values.iter()).fold(
+        0xcbf2_9ce4_8422_2325u64,
+        |hash, value| {
+            value.to_bits().to_le_bytes().iter().fold(hash, |h, byte| {
+                (h ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+            })
+        },
+    )
 }
 
 fn real(name: &str, values: &[f64]) -> Item {
@@ -660,4 +665,153 @@ fn a_paw_force_that_does_not_fit_the_budget_raises_budget_and_gives_the_memory_b
     drop(hold);
     assert_eq!(ctx.memory_used(), before);
     assert_eq!(bits(&base.gradient(&state).unwrap()), reference);
+}
+
+#[test]
+fn a_kohn_sham_scf_is_bitwise_the_same_on_eight_threads_and_with_little_memory_left() {
+    // The grid work of a Kohn-Sham evaluation (densities, exchange-correlation points, local
+    // matrix) runs on lanes in windows that the free memory cuts, and every sum keeps its order,
+    // so the bits are those of one thread on a roomy context: at eight threads and with the
+    // budget cut down to the edge of what the whole calculation needs. A level the budget cannot
+    // serve is refused by name, never answered differently. (At this size the lane cut bites
+    // only below what the rest of the calculation needs; the levels test the reservations.)
+    let run = |ctx: &Context, free: Option<usize>, closed: bool| -> Result<Vec<Item>, Error> {
+        let base = paw_chain(ctx, if closed { 4 } else { 3 }, "pbe");
+        let _hold = free
+            .map(|free| ctx.reserve(ctx.memory_limit() - ctx.memory_used() - free))
+            .transpose()?;
+        let (label, particles) = if closed {
+            ("pbe closed", [2, 2])
+        } else {
+            ("pbe open", [2, 1])
+        };
+        let state = base.kohn_sham("pbe", particles, !closed, &scf())?;
+        Ok(state_items(label, &state))
+    };
+    for closed in [true, false] {
+        let roomy = Context::new(Some(1), 1 << 30).unwrap();
+        let reference = run(&roomy, None, closed).unwrap();
+        println!(
+            "Kohn-Sham PBE, {}: digest {:016x}",
+            if closed { "closed shell" } else { "open shell" },
+            digest(&reference)
+        );
+        let wide = Context::new(Some(8), 1 << 30).unwrap();
+        assert_eq!(
+            digest(&run(&wide, None, closed).unwrap()),
+            digest(&reference)
+        );
+        assert_eq!(wide.memory_used(), 0);
+        let mut served = 0;
+        let levels = [64 << 20, 24 << 20, 12 << 20, 8 << 20, 6 << 20, 4 << 20];
+        for free in levels {
+            let tight = Context::new(Some(4), 1 << 30).unwrap();
+            match run(&tight, Some(free), closed) {
+                Ok(items) => {
+                    served += 1;
+                    assert_eq!(
+                        digest(&items),
+                        digest(&reference),
+                        "{free} bytes left: another result"
+                    );
+                }
+                Err(Error::Budget { .. }) => {}
+                Err(other) => panic!("{free} bytes left: {other}"),
+            }
+            assert_eq!(tight.memory_used(), 0, "{free} bytes left: a leaked budget");
+        }
+        println!("{served} of {} memory levels served", levels.len());
+        assert!(served >= 1, "the 64 MiB level must be served");
+    }
+}
+
+#[test]
+fn the_one_body_matrices_are_bitwise_the_same_when_the_budget_cuts_the_lanes() {
+    // The kinetic matrix is formed one column per lane; the free memory cuts the lanes and a
+    // single lane is the floor. At the edge of what one thread needs, at four threads, the
+    // matrices are those of the roomy one-thread run or the build is refused by name.
+    let build = |ctx: &Context| -> Result<Vec<Item>, Error> {
+        let positions: Vec<[f64; 3]> = (0..6)
+            .map(|i| [3.5 + 0.3 * (i % 2) as f64, 3.5, 2.2 + 0.9 * i as f64])
+            .collect();
+        let geometry = Geometry::new(
+            vec![1; 6],
+            positions,
+            [[7., 0., 0.], [0., 7., 0.], [0., 0., 9.7]],
+            [false; 3],
+            LengthUnit::Angstrom,
+        )?;
+        let grid = SpatialGrid::from_geometry(&geometry, [0.5 / BOHR; 3], false, false)?;
+        let integrals = MolecularIntegrals::new(
+            ctx,
+            geometry,
+            grid,
+            r#"{"name":"HAO","virtual_orbitals":2}"#,
+            "spectral",
+            None,
+            Default::default(),
+        )?;
+        Ok(one_body_items(&integrals))
+    };
+    let one = Context::new(Some(1), 1 << 30).unwrap();
+    let reference = digest(&build(&one).unwrap());
+    assert_eq!(one.memory_used(), 0);
+    assert_eq!(
+        one.workers_total(),
+        0,
+        "one thread ran a parallel region: the comparison would be of serial runs"
+    );
+    let edge = one.memory_peak();
+    // What the cut is measured against: the same build on four threads with room to spare. Every
+    // lane a region starts counts once in `workers_total`, whatever the scheduler overlaps, so a
+    // region cut to fewer lanes shows as a smaller total (a single lane runs on the calling
+    // thread and counts none).
+    let roomy = Context::new(Some(4), 1 << 30).unwrap();
+    assert_eq!(digest(&build(&roomy).unwrap()), reference);
+    let lanes_roomy = roomy.workers_total();
+    assert!(lanes_roomy > 1, "four threads started no parallel region");
+    let mut served = Vec::new();
+    for slack in [0, 1 << 20, 4 << 20, 64 << 20] {
+        let tight = Context::new(Some(4), edge + slack).unwrap();
+        match build(&tight) {
+            Ok(items) => {
+                assert_eq!(
+                    digest(&items),
+                    reference,
+                    "{slack} bytes above one thread's peak: another result"
+                );
+                println!(
+                    "{slack} bytes above one thread's peak: {} lanes started (roomy {lanes_roomy}), peak {} against {} bytes",
+                    tight.workers_total(),
+                    tight.memory_peak(),
+                    roomy.memory_peak()
+                );
+                served.push((slack, tight.workers_total()));
+            }
+            Err(Error::Budget { .. }) => {}
+            Err(other) => panic!("{slack} bytes above one thread's peak: {other}"),
+        }
+        assert_eq!(tight.memory_used(), 0, "{slack} bytes: a leaked budget");
+    }
+    println!(
+        "{} of 4 memory levels served; one-body digest {reference:016x}",
+        served.len()
+    );
+    assert!(
+        served.iter().any(|&(slack, _)| slack == 64 << 20),
+        "the 64 MiB level must be served"
+    );
+    for &(slack, lanes) in &served {
+        assert!(
+            lanes <= lanes_roomy,
+            "{slack} bytes above one thread's peak started more lanes than the roomy run"
+        );
+        if slack == 64 << 20 {
+            assert_eq!(lanes, lanes_roomy, "64 MiB of room cut the lanes");
+        }
+    }
+    assert!(
+        served.iter().any(|&(_, lanes)| lanes < lanes_roomy),
+        "no level was tight enough to cut the lanes: the test would pass without the cut"
+    );
 }

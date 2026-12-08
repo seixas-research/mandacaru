@@ -1,8 +1,9 @@
 //! Fermionic, singlet-adapted, spin-orbit, qubit-excitation and coupled-exchange ADAPT pools,
 //! plus optional Bloch crystal-momentum symmetry filtering.
 use super::algebra::{excitation_pool_filtered, Generator, Term};
-use super::{Encoding, Operator, C64};
-use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry};
+use super::{Encoding, Operator};
+use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Scalar};
+use num_complex::Complex;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
 use std::collections::BTreeSet;
 
@@ -53,18 +54,18 @@ pub(crate) fn label_conserves_point_symmetry(
     label_matches_excitation(label, |ann, cre| symmetry.conserves_modes(ann, cre))
 }
 
-pub struct Pool {
-    pub operators: Vec<Generator>,
+pub struct Pool<T: Scalar = f64> {
+    pub operators: Vec<Generator<T>>,
     pub screenable: Vec<bool>,
     pub growth_members: Vec<Vec<usize>>,
     pub memory: Reservation,
 }
 
-fn qubit_excitation(
+fn qubit_excitation<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     ladders: &[(usize, bool)],
-) -> Result<Operator> {
+) -> Result<Operator<T>> {
     let modes = encoding.modes;
     let mut value = Operator::from_terms(
         ctx,
@@ -72,7 +73,7 @@ fn qubit_excitation(
         vec![Term {
             x: 0,
             z: 0,
-            coefficient: C64::new(1., 0.),
+            coefficient: Complex::new(T::ONE, T::ZERO),
         }],
     )?;
     for &(mode, dagger) in ladders {
@@ -84,37 +85,40 @@ fn qubit_excitation(
                 Term {
                     x: bit,
                     z: 0,
-                    coefficient: C64::new(0.5, 0.),
+                    coefficient: Complex::new(T::constant(0.5), T::ZERO),
                 },
                 Term {
                     x: bit,
                     z: bit,
-                    coefficient: C64::new(0., if dagger { -0.5 } else { 0.5 }),
+                    coefficient: Complex::new(
+                        T::ZERO,
+                        T::constant(if dagger { -0.5 } else { 0.5 }),
+                    ),
                 },
             ],
         )?;
         value = value.compose(ctx, &ladder)?;
     }
-    let anti = value.add(ctx, &value.dagger(ctx)?, C64::new(-1., 0.))?;
+    let anti = value.add(ctx, &value.dagger(ctx)?, Complex::new(-T::ONE, T::ZERO))?;
     encoding.map_operator(ctx, &anti)
 }
 
-fn spin_orbit_pair(
+fn spin_orbit_pair<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     ladders: &[(usize, bool)],
-) -> Result<[Operator; 2]> {
-    let excitation = encoding.monomial(ctx, ladders)?;
+) -> Result<[Operator<T>; 2]> {
+    let excitation = encoding.monomial::<T>(ctx, ladders)?;
     let adjoint = excitation.dagger(ctx)?;
-    let real = excitation.add(ctx, &adjoint, C64::new(-1., 0.))?;
-    let sum = excitation.add(ctx, &adjoint, C64::new(1., 0.))?;
+    let real = excitation.add(ctx, &adjoint, Complex::new(-T::ONE, T::ZERO))?;
+    let sum = excitation.add(ctx, &adjoint, Complex::new(T::ONE, T::ZERO))?;
     let imaginary = Operator::from_terms(
         ctx,
         encoding.n_qubits(),
         sum.terms
             .iter()
             .map(|term| Term {
-                coefficient: C64::new(0., 1.) * term.coefficient,
+                coefficient: Complex::new(T::ZERO, T::ONE) * term.coefficient,
                 ..*term
             })
             .collect(),
@@ -124,21 +128,21 @@ fn spin_orbit_pair(
 
 /// The spin-summed excitation `E = a†_{to,alpha} a_{from,alpha} + a†_{to,beta} a_{from,beta}` of
 /// spatial orbitals: a rank-zero spin tensor, so it commutes with S^2 and Sz.
-fn spin_summed_excitation(
+fn spin_summed_excitation<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     from: usize,
     to: usize,
-) -> Result<Operator> {
+) -> Result<Operator<T>> {
     let m = encoding.modes / 2;
-    let alpha = encoding.monomial(ctx, &[(to, true), (from, false)])?;
-    let beta = encoding.monomial(ctx, &[(to + m, true), (from + m, false)])?;
-    alpha.add(ctx, &beta, C64::new(1., 0.))
+    let alpha = encoding.monomial::<T>(ctx, &[(to, true), (from, false)])?;
+    let beta = encoding.monomial::<T>(ctx, &[(to + m, true), (from + m, false)])?;
+    alpha.add(ctx, &beta, Complex::new(T::ONE, T::ZERO))
 }
 
 /// `value - value†`, the anti-Hermitian generator of an excitation.
-fn antihermitian_part(ctx: &Context, value: &Operator) -> Result<Operator> {
-    value.add(ctx, &value.dagger(ctx)?, C64::new(-1., 0.))
+fn antihermitian_part<T: Scalar>(ctx: &Context, value: &Operator<T>) -> Result<Operator<T>> {
+    value.add(ctx, &value.dagger(ctx)?, Complex::new(-T::ONE, T::ZERO))
 }
 
 /// The singlet-adapted excitations of a closed-shell reference: every generator is built from
@@ -155,12 +159,12 @@ fn antihermitian_part(ctx: &Context, value: &Operator) -> Result<Operator> {
 /// A label carries the one spatial excitation that the generator is made of, so its character
 /// under an Abelian group (momentum, point group) is that of the whole generator, and `keep`
 /// receives spatial indices.
-fn singlet_excitation_pool(
+fn singlet_excitation_pool<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     singles: bool,
     keep: impl Fn(&[usize], &[usize]) -> bool,
-) -> Result<Vec<Generator>> {
+) -> Result<Vec<Generator<T>>> {
     let m = encoding.modes / 2;
     let [alpha, beta] = encoding.particles;
     if alpha != beta {
@@ -411,32 +415,37 @@ pub fn conserves_number(name: &str) -> bool {
     entry(name).is_ok_and(|pool| pool.conserves_number)
 }
 
-pub fn build(ctx: &Context, encoding: &Encoding, name: &str, singles: bool) -> Result<Pool> {
+pub fn build<T: Scalar>(
+    ctx: &Context,
+    encoding: &Encoding,
+    name: &str,
+    singles: bool,
+) -> Result<Pool<T>> {
     build_with_momentum(ctx, encoding, name, singles, None)
 }
 
 /// Build an operator pool optionally restricted to excitations conserving crystal momentum
 /// (`Bloch-*` domain extension, preserving spin-orbit/fermionic/qeb/ceo/qubit parity).
-pub fn build_with_momentum(
+pub fn build_with_momentum<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     name: &str,
     singles: bool,
     momentum: Option<&CrystalMomentum>,
-) -> Result<Pool> {
+) -> Result<Pool<T>> {
     build_with_crystal_symmetry(ctx, encoding, name, singles, momentum, None)
 }
 
 /// Build an operator pool optionally restricted to excitations conserving crystal momentum
 /// and Abelian crystal point-/space-group characters.
-pub fn build_with_crystal_symmetry(
+pub fn build_with_crystal_symmetry<T: Scalar>(
     ctx: &Context,
     encoding: &Encoding,
     name: &str,
     singles: bool,
     momentum: Option<&CrystalMomentum>,
     point_symmetry: Option<&CrystalPointSymmetry>,
-) -> Result<Pool> {
+) -> Result<Pool<T>> {
     let m = encoding.modes / 2;
     if let Some(mom) = momentum {
         if encoding.modes % 2 != 0 || mom.orbital_k.len() != m {
@@ -461,7 +470,7 @@ pub fn build_with_crystal_symmetry(
     let mut operators = Vec::new();
     let mut screenable = Vec::new();
     let mut growth_members = Vec::new();
-    let mut append = |generator: Generator, visible: bool, members: Vec<usize>| {
+    let mut append = |generator: Generator<T>, visible: bool, members: Vec<usize>| {
         let index = operators.len();
         operators.push(generator);
         screenable.push(visible);
@@ -591,7 +600,7 @@ pub fn build_with_crystal_symmetry(
             }
             let mut masks = BTreeSet::new();
             for generator in
-                excitation_pool_filtered(ctx, encoding, singles, |a, c| conserves(a, c))?
+                excitation_pool_filtered::<T>(ctx, encoding, singles, |a, c| conserves(a, c))?
             {
                 for term in &generator.operator.terms {
                     if term.x != 0 {
@@ -606,7 +615,7 @@ pub fn build_with_crystal_symmetry(
                     vec![Term {
                         x,
                         z,
-                        coefficient: C64::new(0., 1.),
+                        coefficient: Complex::new(T::ZERO, T::ONE),
                     }],
                 )?;
                 let label = format!("iP[{}]", operator.labels()[0].0);
@@ -728,11 +737,11 @@ pub fn build_with_crystal_symmetry(
                             }
                             for x in 0..members.len() {
                                 for y in x + 1..members.len() {
-                                    for (sign, mark) in [(1., "+"), (-1., "-")] {
+                                    for (sign, mark) in [(T::ONE, "+"), (-T::ONE, "-")] {
                                         let operator = members[x].operator.add(
                                             ctx,
                                             &members[y].operator,
-                                            C64::new(sign, 0.),
+                                            Complex::new(sign, T::ZERO),
                                         )?;
                                         let label = format!(
                                             "CEO[o{p},o{q},o{r},o{s}]{{{}{mark}{}}}",

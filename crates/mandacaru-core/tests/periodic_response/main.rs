@@ -85,4 +85,6 @@ mod wannier_crystal;
 mod wannier_downfold;
 mod wannier_sampling;
 mod wannier_screening;
+mod wannier_screening_layout;
+mod wannier_screening_pairing;
 mod wannier_screening_stars;

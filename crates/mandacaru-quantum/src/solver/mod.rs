@@ -3,45 +3,27 @@ mod hessian;
 mod options;
 mod probes;
 
+pub(crate) use adapt::{converged, grown_operators, screen};
 pub use adapt::{prune_candidate, PRUNE_ALPHA, PRUNE_FRACTION, PRUNE_MIN_OPERATORS, PRUNE_RECENT};
 pub(crate) use hessian::{
     drop_parameter, drop_parameter_of_inverse, extend_hessian, insert_hessian,
     reset_hessian_parameter,
 };
 pub use options::{
-    CheckpointState, Checkpointing, GroundSolve, Iteration, SeedRelaxation, SolveOptions,
-    SolveResult,
+    CheckpointState, CheckpointWriter, Checkpointing, GroundSolve, Iteration, SeedRelaxation,
+    SolveOptions, SolveResult,
 };
 
-use super::amplitude::State;
+use super::amplitude::{Scalar, State};
 use super::factorized_measurement::FactorizedMeasurement;
-use super::{algebra::Generator, evolution, tapering::Taper, Basis, Encoding, Operator, C64};
+use super::{algebra::Generator, evolution, tapering::Taper, Basis, Encoding, Operator};
 use mandacaru_math::{storage::Precision, Buffer, Context, Error, Reservation, Result};
+use num_complex::Complex;
 
 /// The pool screen takes the support-restricted route when fewer than one amplitude in this many
 /// is nonzero. Only a cost threshold: the restricted route gives the dense bits
 /// (`Operator::apply_support_into` refuses whenever it could not), so no value depends on it.
 const RESTRICTED_SUPPORT: usize = 32;
-
-/// Run `body` once with `A` bound to the stored amplitude of `precision`.
-/// The one dispatch point of every quantum entry: below it the code is
-/// generic, so there is a single numerical definition per precision.
-#[macro_export]
-macro_rules! by_precision {
-    ($precision:expr, $a:ident => $body:expr) => {
-        match $precision {
-            ::mandacaru_math::storage::Precision::Float64 => {
-                type $a = ::mandacaru_math::C64;
-                $body
-            }
-            ::mandacaru_math::storage::Precision::Float32 => {
-                type $a = ::num_complex::Complex32;
-                $body
-            }
-        }
-    };
-}
-pub use crate::by_precision;
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
@@ -144,49 +126,55 @@ pub fn register_free_refusal(what: &str) -> Error {
     ))
 }
 
-/// `Basis::check_invariant` when there is a basis; otherwise the commutation with the particle
-/// number operators when the register-free problem asked for it (nothing to check without them).
-fn check_invariant(
+/// `Basis::check_invariants` when there is a basis; otherwise the commutation of each operator
+/// with the particle number operators when the register-free problem asked for it (nothing to
+/// check without them). The first refusal is returned.
+fn check_invariants<'a, T: Scalar>(
     basis: Option<&Basis>,
-    conserved: &[Operator],
+    conserved: &[Operator<T>],
     ctx: &Context,
-    operator: &Operator,
+    operators: impl IntoIterator<Item = &'a Operator<T>>,
 ) -> Result<()> {
     if let Some(basis) = basis {
-        return basis.check_invariant(operator);
+        return basis.check_invariants(operators);
     }
-    for number in conserved {
-        if !operator.commutes_with(ctx, number)? {
-            return Err(invalid(
-                "operator does not preserve the requested particle sector",
-            ));
+    for operator in operators {
+        for number in conserved {
+            if !operator.commutes_with(ctx, number)? {
+                return Err(invalid(
+                    "operator does not preserve the requested particle sector",
+                ));
+            }
         }
     }
     Ok(())
 }
-pub type GrowthObserver<'a> = dyn FnMut(&[usize], &[f64], f64) -> Result<()> + 'a;
+pub type GrowthObserver<'a, T = f64> = dyn FnMut(&[usize], &[T], T) -> Result<()> + 'a;
 
-/// External circuit execution. Optimization and operator construction stay native.
-pub trait Execution {
+/// External circuit execution. Optimization and operator construction stay native. A circuit
+/// executor is an outside interface that works in float64 (the SDKs of the hardware and the
+/// simulators): the executors that exist implement `Execution<f64>` only, so a float32
+/// problem cannot be handed to one, by type.
+pub trait Execution<T: Scalar = f64> {
     fn evaluate(
         &mut self,
-        problem: &QuantumProblem,
+        problem: &QuantumProblem<T>,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         gradients: bool,
-    ) -> Result<evolution::Evaluation>;
+    ) -> Result<evolution::Evaluation<T>>;
     fn pool_gradients(
         &mut self,
-        problem: &QuantumProblem,
+        problem: &QuantumProblem<T>,
         indices: &[usize],
-        parameters: &[f64],
-    ) -> Result<Vec<f64>>;
+        parameters: &[T],
+    ) -> Result<Vec<T>>;
 }
 
-pub struct QuantumProblem {
+pub struct QuantumProblem<T: Scalar = f64> {
     pub context: Context,
     pub encoding: Encoding,
-    pub hamiltonian: Operator,
+    pub hamiltonian: Operator<T>,
     /// The state-vector register (the particle sector or the whole register), or `None` for a
     /// register-free problem: Pauli operators only, built for shot-based execution, where no
     /// `2^n` or sector-sized object may exist. Read it through [`QuantumProblem::register`].
@@ -194,16 +182,13 @@ pub struct QuantumProblem {
     /// The alpha and beta number operators a register-free problem checks its Hamiltonian and
     /// pool generators against (algebraically, in place of `Basis::check_invariant`); empty when
     /// a basis checks them, or when the register-free problem asked for no check.
-    pub conserved: Vec<Operator>,
-    pub pool: Vec<Generator>,
-    pub dense: Option<Buffer<C64>>,
-    /// Storage precision of every state this problem prepares. The
-    /// Hamiltonian, the pool, the parameters and all reductions are float64.
-    pub precision: Precision,
-    pub sparse: Option<mandacaru_algebra::sparse::SparseMatrix>,
+    pub conserved: Vec<Operator<T>>,
+    pub pool: Vec<Generator<T>>,
+    pub dense: Option<Buffer<Complex<T>>>,
+    pub sparse: Option<mandacaru_algebra::sparse::SparseMatrix<T>>,
     pub pool_screenable: Vec<bool>,
     pub growth_members: Vec<Vec<usize>>,
-    pub hva: Option<crate::hva::HVA>,
+    pub hva: Option<crate::hva::HVA<T>>,
     /// The name of the pool `pool` was built from (`pools::kind` describes it).
     pub pool_name: String,
     /// Whether the electron count is the one conserved number: a spinor (generalized-orbital)
@@ -215,6 +200,8 @@ pub struct QuantumProblem {
     /// `hamiltonian`, `pool` and `basis` live on the tapered register while `encoding` still
     /// describes the fermionic problem.
     pub taper: Option<Taper>,
+    // `factorized` below is a measurement plan for a circuit executor (float64 by contract): a
+    // problem of `f32` holds none.
     /// The pool generators dropped as symmetry-changing by `taper`: their index in the pool as
     /// built, and their label.
     pub dropped: Vec<(usize, String)>,
@@ -237,16 +224,16 @@ pub struct QuantumProblem {
 }
 /// Shared slot capturing `(parameters, energy, gradient, state, centered_hpsi)` at an optimizer's
 /// evaluated step (`centered_hpsi` is `Some` when the gradient pass left `(H - I) psi` intact).
-pub(crate) struct CapturedPoint {
-    pub parameters: Vec<f64>,
-    pub energy: f64,
-    pub gradient: Vec<f64>,
-    pub state: State,
-    pub centered_hpsi: Option<Buffer<C64>>,
+pub(crate) struct CapturedPoint<T: Scalar> {
+    pub parameters: Vec<T>,
+    pub energy: T,
+    pub gradient: Vec<T>,
+    pub state: State<T>,
+    pub centered_hpsi: Option<Buffer<Complex<T>>>,
 }
 
 /// Shared capture slot filled whenever an optimizer requests the deferred gradient of a trial.
-pub(crate) type CapturedScreen = std::rc::Rc<std::cell::RefCell<Option<CapturedPoint>>>;
+pub(crate) type CapturedScreen<T> = std::rc::Rc<std::cell::RefCell<Option<CapturedPoint<T>>>>;
 
 struct PoolBuild<'a> {
     pool_name: &'a str,
@@ -255,11 +242,11 @@ struct PoolBuild<'a> {
     singles: bool,
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     pub fn new(
         ctx: &Context,
         encoding: Encoding,
-        hamiltonian: Operator,
+        hamiltonian: Operator<T>,
         sector: bool,
         dense: bool,
         singles: bool,
@@ -277,7 +264,7 @@ impl QuantumProblem {
     pub fn new_in(
         ctx: &Context,
         encoding: Encoding,
-        hamiltonian: Operator,
+        hamiltonian: Operator<T>,
         space: Space,
         dense: bool,
         singles: bool,
@@ -305,7 +292,7 @@ impl QuantumProblem {
                     return Err(register_free_refusal("a dense Hamiltonian matrix"));
                 }
                 let conserved = if number_conserving {
-                    encoding.number_operators(ctx)?.into()
+                    encoding.number_operators::<T>(ctx)?.into()
                 } else {
                     Vec::new()
                 };
@@ -332,15 +319,19 @@ impl QuantumProblem {
     /// Hamiltonian that conserves both counts, or conserves no count, is not spin-mixed (the
     /// first is collinear, the second is refused by whichever problem it reaches). The
     /// `parity_reduced` register has no alpha parity to test, so it is never spin-mixed.
-    pub fn spin_mixed(ctx: &Context, encoding: &Encoding, hamiltonian: &Operator) -> Result<bool> {
+    pub fn spin_mixed(
+        ctx: &Context,
+        encoding: &Encoding,
+        hamiltonian: &Operator<T>,
+    ) -> Result<bool> {
         if encoding.mapping == "parity_reduced" || hamiltonian.n != encoding.n_qubits() {
             return Ok(false);
         }
-        let [alpha, beta] = encoding.number_operators(ctx)?;
+        let [alpha, beta] = encoding.number_operators::<T>(ctx)?;
         if hamiltonian.commutes_with(ctx, &alpha)? {
             return Ok(false);
         }
-        let total = alpha.add(ctx, &beta, C64::new(1., 0.))?;
+        let total = alpha.add(ctx, &beta, Complex::new(T::ONE, T::ZERO))?;
         hamiltonian.commutes_with(ctx, &total)
     }
 
@@ -350,7 +341,7 @@ impl QuantumProblem {
     pub fn from_operator_in(
         ctx: &Context,
         encoding: Encoding,
-        hamiltonian: Operator,
+        hamiltonian: Operator<T>,
         space: Space,
         dense: bool,
         singles: bool,
@@ -367,7 +358,7 @@ impl QuantumProblem {
     pub fn spinor_in(
         ctx: &Context,
         encoding: Encoding,
-        hamiltonian: Operator,
+        hamiltonian: Operator<T>,
         space: Space,
         dense: bool,
         singles: bool,
@@ -386,8 +377,8 @@ impl QuantumProblem {
                 }
                 let mut ops = Vec::new();
                 if number_conserving {
-                    let [na, nb] = encoding.number_operators(ctx)?;
-                    ops.push(na.add(ctx, &nb, C64::new(1., 0.))?);
+                    let [na, nb] = encoding.number_operators::<T>(ctx)?;
+                    ops.push(na.add(ctx, &nb, Complex::new(T::ONE, T::ZERO))?);
                 }
                 (None, ops)
             }
@@ -410,9 +401,9 @@ impl QuantumProblem {
     fn build_with_pool(
         ctx: &Context,
         encoding: Encoding,
-        hamiltonian: Operator,
+        hamiltonian: Operator<T>,
         basis: Option<Basis>,
-        conserved: Vec<Operator>,
+        conserved: Vec<Operator<T>>,
         spec: PoolBuild<'_>,
     ) -> Result<Self> {
         let PoolBuild {
@@ -421,12 +412,15 @@ impl QuantumProblem {
             dense,
             singles,
         } = spec;
-        check_invariant(basis.as_ref(), &conserved, ctx, &hamiltonian)?;
-        let built = crate::pools::build(ctx, &encoding, pool_name, singles)?;
+        check_invariants(basis.as_ref(), &conserved, ctx, [&hamiltonian])?;
+        let built = crate::pools::build::<T>(ctx, &encoding, pool_name, singles)?;
         let pool = built.operators;
-        for g in &pool {
-            check_invariant(basis.as_ref(), &conserved, ctx, &g.operator)?;
-        }
+        check_invariants(
+            basis.as_ref(),
+            &conserved,
+            ctx,
+            pool.iter().map(|g| &g.operator),
+        )?;
         let dense = match (&basis, dense) {
             (Some(basis), true) => Some(hamiltonian.dense(ctx, basis)?),
             _ => None,
@@ -439,7 +433,6 @@ impl QuantumProblem {
             conserved,
             pool,
             dense,
-            precision: Precision::Float64,
             sparse: None,
             pool_screenable: built.screenable,
             growth_members: built.growth_members,
@@ -470,29 +463,29 @@ impl QuantumProblem {
     }
     /// Check that `operator` preserves the particle sector: with the basis when there is one,
     /// with the number operators when the problem is register-free and asked for the check.
-    pub fn check_invariant(&self, operator: &Operator) -> Result<()> {
-        check_invariant(
+    pub fn check_invariant(&self, operator: &Operator<T>) -> Result<()> {
+        check_invariants(
             self.basis.as_ref(),
             &self.conserved,
             &self.context,
-            operator,
+            [operator],
         )
     }
     /// The state a result carries: the prepared one, or the empty state of a register-free problem.
     pub(crate) fn result_state(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-    ) -> Result<State> {
+    ) -> Result<State<T>> {
         if self.is_register_free() {
-            return State::zeros(&self.context, self.precision, 0);
+            return State::zeros(&self.context, 0);
         }
         self.prepare_state(indices, parameters, trotter)
     }
     /// `<r| [H, G_k] |r>` for every pool generator at the reference determinant `r`: the first
     /// ADAPT screening of a register-free problem, exact and `O(pool * terms^2)`, with no state.
-    pub(crate) fn reference_gradients(&self) -> Result<Vec<f64>> {
+    pub(crate) fn reference_gradients(&self) -> Result<Vec<T>> {
         let reference = self.register_reference();
         let _stage = self.context.stage("pool commutators");
         self.pool
@@ -517,10 +510,9 @@ impl QuantumProblem {
         let reference = self.encoding.reference();
         self.taper.as_ref().map_or(reference, |t| t.bits(reference))
     }
-    /// State storage: complex128 (`Float64`, the default) or complex64.
-    pub fn with_precision(mut self, precision: Precision) -> Self {
-        self.precision = precision;
-        self
+    /// The precision of the problem's numbers and states: that of its real type.
+    pub fn precision(&self) -> Precision {
+        T::PRECISION
     }
     /// Build and keep the sparse matrix of the Hamiltonian on the register (refused when the
     /// problem is register-free).
@@ -583,7 +575,7 @@ impl QuantumProblem {
         // the record is rebuilt against the same pool without them.
         let pruning = match &self.point_symmetry {
             Some(symmetry) => {
-                let whole = crate::pools::build_with_crystal_symmetry(
+                let whole = crate::pools::build_with_crystal_symmetry::<T>(
                     &self.context,
                     &self.encoding,
                     name,
@@ -599,9 +591,12 @@ impl QuantumProblem {
             }
             None => None,
         };
-        for generator in &pool.operators {
-            self.check_invariant(&generator.operator)?;
-        }
+        check_invariants(
+            self.basis.as_ref(),
+            &self.conserved,
+            &self.context,
+            pool.operators.iter().map(|g| &g.operator),
+        )?;
         self.pool = pool.operators;
         self.pool_screenable = pool.screenable;
         self.growth_members = pool.growth_members;

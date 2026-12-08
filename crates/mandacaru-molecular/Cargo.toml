@@ -9,6 +9,7 @@ description = "Molecular integrals, SCF, DFT, forces, excitations and model buil
 
 [dependencies]
 mandacaru-math.workspace = true
+mandacaru-transport.workspace = true
 mandacaru-algebra.workspace = true
 mandacaru-models.workspace = true
 mandacaru-basis.workspace = true

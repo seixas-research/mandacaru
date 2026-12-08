@@ -3,14 +3,15 @@
 //! register that the density matrices read.
 use super::{
     algebra::{choose, CrystalMomentum, CrystalPointSymmetry, Generator, SectorLabels, Term},
-    amplitude::Amplitude,
+    amplitude::Scalar,
     pools::{self, label_conserves_momentum, label_conserves_point_symmetry},
     properties::{self, Rdms, SpatialRdms},
     solver::{QuantumProblem, Register, SectorSymmetry},
     tapering::Taper,
-    Basis, Encoding, Operator, C64,
+    Basis, Encoding, Operator,
 };
-use mandacaru_math::{product, Buffer, Error, Result};
+use mandacaru_math::{product, Buffer, Error, Result, C64};
+use num_complex::Complex;
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
@@ -31,19 +32,20 @@ pub enum PoolPruning {
     Skipped(String),
 }
 
-enum ResolvedFermion<'a, A: Amplitude> {
-    Wide(Basis, Buffer<C64>),
-    Local(Buffer<A>),
-    Borrowed(&'a [A]),
+enum ResolvedFermion<'a, T: Scalar> {
+    // Boxed: the basis (its kets and its sector invariance data) dwarfs the other variants.
+    Wide(Box<Basis>, Buffer<Complex<T>>),
+    Local(Buffer<Complex<T>>),
+    Borrowed(&'a [Complex<T>]),
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     /// Filter `(pool, pool_screenable, growth_members, _pool_metadata)` via `map` (`Ok(None)`
     /// drops the generator, `Ok(Some(op))` keeps and transforms it), remapping CEO members
     /// consistently without leaving dangling indices.
     fn retain_and_map_pool(
         &mut self,
-        mut map: impl FnMut(&Generator) -> Result<Option<Operator>>,
+        mut map: impl FnMut(&Generator<T>) -> Result<Option<Operator<T>>>,
     ) -> Result<Vec<(usize, String)>> {
         let ctx = &self.context;
         let mut renumber = vec![None; self.pool.len()];
@@ -133,7 +135,6 @@ impl QuantumProblem {
         out.pool_screenable = self.pool_screenable.clone();
         out.growth_members = self.growth_members.clone();
         out.pool_name = self.pool_name.clone();
-        out.precision = self.precision;
         out.momentum = self.momentum.clone();
         out.point_symmetry = self.point_symmetry.clone();
         out.pool_pruning = self.pool_pruning.clone();
@@ -194,7 +195,6 @@ impl QuantumProblem {
             conserved,
             pool,
             dense: None,
-            precision: self.precision,
             sparse: None,
             pool_screenable: self.pool_screenable.clone(),
             growth_members: self.growth_members.clone(),
@@ -233,14 +233,14 @@ impl QuantumProblem {
         Ok(out)
     }
 
-    fn filter_pool_by_charge<T: Clone>(
+    fn filter_pool_by_charge<C: Clone>(
         &mut self,
         what: &str,
         orbital_count: usize,
         charge_bytes: usize,
         label_check: impl Fn(&str) -> Option<bool>,
-        charge_of_occ: impl Fn(u64) -> T,
-        same_charge: impl Fn(&T, &T) -> bool,
+        charge_of_occ: impl Fn(u64) -> C,
+        same_charge: impl Fn(&C, &C) -> bool,
     ) -> Result<Vec<(usize, String)>> {
         if self.encoding.modes % 2 != 0
             || (self.encoding.modes / 2 != orbital_count && self.encoding.modes != orbital_count)
@@ -257,7 +257,7 @@ impl QuantumProblem {
                 .iter()
                 .any(|generator| label_check(&generator.label).is_none());
         let mut _charge_memory = None;
-        let basis_charges: Option<Vec<T>> = if self.taper.is_none() && needs_charges {
+        let basis_charges: Option<Vec<C>> = if self.taper.is_none() && needs_charges {
             match self.basis.as_ref() {
                 Some(b) => {
                     _charge_memory =
@@ -282,12 +282,12 @@ impl QuantumProblem {
                     let ok = charges.iter().enumerate().all(|(row, ch_in)| {
                         generator.operator.apply_sparse_state_into(
                             basis,
-                            &[(row, C64::new(1., 0.))],
+                            &[(row, Complex::new(T::ONE, T::ZERO))],
                             &mut scratch,
                         );
                         scratch
                             .iter()
-                            .filter(|&&(_, amp)| amp.norm() > 1e-12)
+                            .filter(|&&(_, amp)| amp.re.hyp(amp.im) > T::ZERO_COEFFICIENT)
                             .all(|&(out_row, _)| same_charge(ch_in, &charges[out_row]))
                     });
                     if !ok {
@@ -313,12 +313,14 @@ impl QuantumProblem {
                             charges.iter().enumerate().all(|(row, ch_in)| {
                                 generator.operator.apply_sparse_state_into(
                                     basis,
-                                    &[(row, C64::new(1., 0.))],
+                                    &[(row, Complex::new(T::ONE, T::ZERO))],
                                     &mut scratch,
                                 );
                                 scratch
                                     .iter()
-                                    .filter(|&&(_, amp)| amp.norm() > 1e-12)
+                                    .filter(|&&(_, amp)| {
+                                        amp.re.hyp(amp.im) > T::ZERO_COEFFICIENT
+                                    })
                                     .all(|&(out_row, _)| same_charge(ch_in, &charges[out_row]))
                             })
                         } else {
@@ -483,10 +485,10 @@ impl QuantumProblem {
                 .z2()
                 .iter()
                 .map(|&tau| {
-                    Term {
+                    Term::<T> {
                         x: 0,
                         z: tau,
-                        coefficient: C64::new(1., 0.),
+                        coefficient: Complex::new(T::ONE, T::ZERO),
                     }
                     .label(n)
                 })
@@ -701,7 +703,7 @@ impl QuantumProblem {
         &mut self,
         kind: Register,
         dense: bool,
-        cleaned: Option<Operator>,
+        cleaned: Option<Operator<T>>,
     ) -> Result<()> {
         let basis = self.build_basis(kind)?;
         // Every determinant of the number sector shares the reference's labels: the restriction
@@ -738,11 +740,12 @@ impl QuantumProblem {
             .filter(|_| self.taper.is_none())
             .map(|s| &s.labels);
         let leaks = |x: u64| labels.is_some_and(|l| l.leaks(x));
-        for generator in &self.pool {
-            if !generator.operator.terms.iter().any(|t| leaks(t.x)) {
-                basis.check_invariant(&generator.operator)?;
-            }
-        }
+        basis.check_invariants(
+            self.pool
+                .iter()
+                .filter(|generator| !generator.operator.terms.iter().any(|t| leaks(t.x)))
+                .map(|generator| &generator.operator),
+        )?;
         let dense = if dense {
             Some(self.hamiltonian.dense(&ctx, &basis)?)
         } else {
@@ -864,11 +867,11 @@ impl QuantumProblem {
         Ok(())
     }
 
-    fn resolve_fermionic_state<'a, A: Amplitude>(
+    fn resolve_fermionic_state<'a>(
         &self,
         purpose: &str,
-        state: &'a [A],
-    ) -> Result<ResolvedFermion<'a, A>> {
+        state: &'a [Complex<T>],
+    ) -> Result<ResolvedFermion<'a, T>> {
         let ctx = &self.context;
         let basis = self.register(purpose)?;
         if let Some(taper) = &self.taper {
@@ -877,7 +880,7 @@ impl QuantumProblem {
                 let lifted = taper.lift(ctx, state)?;
                 let sector = Basis::new(ctx, &self.encoding, true)?;
                 let compressed = sector.compress_state(ctx, lifted.as_slice())?;
-                return Ok(ResolvedFermion::Wide(sector, compressed));
+                return Ok(ResolvedFermion::Wide(Box::new(sector), compressed));
             }
             // A tapered sector: each row is a determinant of the reference's Z2 sector up to a
             // sign (`expand_bits`, `lift_phase`), so the lifted state is the same amplitudes
@@ -890,6 +893,7 @@ impl QuantumProblem {
                 )));
             }
             let _order = ctx.reserve(product(&[basis.len(), 16])?)?;
+            // 16 bytes per row: the sort key and the row.
             let mut order: Vec<(u64, usize)> = basis
                 .indices
                 .as_slice()
@@ -899,10 +903,10 @@ impl QuantumProblem {
                 .collect();
             order.sort_unstable();
             let mut kets = ctx.allocate::<u64>(order.len())?;
-            let mut lifted = ctx.allocate::<C64>(order.len())?;
+            let mut lifted = ctx.allocate::<Complex<T>>(order.len())?;
             for (at, &(ket, row)) in order.iter().enumerate() {
                 kets.as_mut_slice()[at] = ket;
-                lifted.as_mut_slice()[at] = state[row].widen() * taper.lift_phase(ket);
+                lifted.as_mut_slice()[at] = state[row] * taper.lift_phase::<T>(ket);
             }
             let sector = Basis::from_kets(
                 ctx,
@@ -910,7 +914,7 @@ impl QuantumProblem {
                 kets,
                 self.encoding.reference(),
             )?;
-            return Ok(ResolvedFermion::Wide(sector, lifted));
+            return Ok(ResolvedFermion::Wide(Box::new(sector), lifted));
         }
         if state.len() != basis.len() {
             Ok(ResolvedFermion::Local(basis.compress_state(ctx, state)?))
@@ -923,7 +927,7 @@ impl QuantumProblem {
     /// whole register of an untapered problem, or the tapered register. A tapered state is first
     /// lifted to the fermionic register (`Taper::lift`, `2^n` amplitudes, state-vector only) and
     /// read there in the particle-number sector; one that leaves the sector raises.
-    pub fn rdms<A: Amplitude>(&self, state: &[A], two_body: bool) -> Result<Rdms> {
+    pub fn rdms(&self, state: &[Complex<T>], two_body: bool) -> Result<Rdms<T>> {
         let resolved = self.resolve_fermionic_state("density matrices", state)?;
         let basis = self.register("density matrices")?;
         match &resolved {
@@ -949,7 +953,7 @@ impl QuantumProblem {
 
     /// Total spin expectation `<psi | S^2 | psi> / <psi | psi>` for a state in this problem's
     /// register (lifted to the fermionic particle sector when tapered).
-    pub fn spin_squared<A: Amplitude>(&self, state: &[A]) -> Result<f64> {
+    pub fn spin_squared(&self, state: &[Complex<T>]) -> Result<T> {
         let resolved = self.resolve_fermionic_state("spin expectation", state)?;
         let basis = self.register("spin expectation")?;
         match &resolved {
@@ -967,33 +971,30 @@ impl QuantumProblem {
 
     /// Spin-summed spatial transition density matrices `(<bra | E_pq | ket>, ...)` between two
     /// states in this problem's register (lifted when tapered).
-    pub fn transition_rdms<A: Amplitude>(&self, bra: &[A], ket: &[A]) -> Result<SpatialRdms> {
+    pub fn transition_rdms(
+        &self,
+        bra: &[Complex<T>],
+        ket: &[Complex<T>],
+    ) -> Result<SpatialRdms<T>> {
         let resolved_b = self.resolve_fermionic_state("transition RDMs", bra)?;
         let resolved_k = self.resolve_fermionic_state("transition RDMs", ket)?;
         let basis = self.register("transition RDMs")?;
-        let to_wide = |slice: &[A]| -> Result<Buffer<C64>> {
-            let mut out = self.context.allocate::<C64>(slice.len())?;
-            for (dst, &src) in out.as_mut_slice().iter_mut().zip(slice) {
-                *dst = src.widen();
-            }
-            Ok(out)
+        let (sector_opt, bra_buf) = match &resolved_b {
+            ResolvedFermion::Wide(sector, buf) => (Some(sector.as_ref()), buf.as_slice()),
+            ResolvedFermion::Local(buf) => (None, buf.as_slice()),
+            ResolvedFermion::Borrowed(slice) => (None, *slice),
         };
-        let (sector_opt, bra_buf) = match resolved_b {
-            ResolvedFermion::Wide(sector, buf) => (Some(sector), buf),
-            ResolvedFermion::Local(buf) => (None, to_wide(buf.as_slice())?),
-            ResolvedFermion::Borrowed(slice) => (None, to_wide(slice)?),
-        };
-        let ket_buf = match resolved_k {
-            ResolvedFermion::Wide(_, buf) => buf,
-            ResolvedFermion::Local(buf) => to_wide(buf.as_slice())?,
-            ResolvedFermion::Borrowed(slice) => to_wide(slice)?,
+        let ket_buf = match &resolved_k {
+            ResolvedFermion::Wide(_, buf) => buf.as_slice(),
+            ResolvedFermion::Local(buf) => buf.as_slice(),
+            ResolvedFermion::Borrowed(slice) => *slice,
         };
         properties::spatial_transition_rdms(
             &self.context,
             &self.encoding,
-            sector_opt.as_ref().unwrap_or(basis),
-            bra_buf.as_slice(),
-            ket_buf.as_slice(),
+            sector_opt.unwrap_or(basis),
+            bra_buf,
+            ket_buf,
         )
     }
 

@@ -14,7 +14,7 @@ fn a_gapped_frontier_is_exactly_aufbau() {
     // the determinant's arithmetic and the entropy is exactly zero.
     let levels = [-1.0, -0.5, -0.304, -0.296, 0.1];
     let f = fermi_dirac(&levels, 3, DEFAULT_WIDTH).unwrap();
-    assert_eq!(f, aufbau(5, 3));
+    assert_eq!(f, aufbau::<f64>(5, 3));
     assert_eq!(entropy(&f), 0.);
     assert_eq!(fermi_dirac(&levels, 0, DEFAULT_WIDTH).unwrap(), vec![0.; 5]);
     assert_eq!(fermi_dirac(&levels, 5, DEFAULT_WIDTH).unwrap(), vec![1.; 5]);

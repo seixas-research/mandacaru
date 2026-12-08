@@ -142,7 +142,7 @@ def chain(tmp_path=None, **options):
                                    [3.7 * BOHR, 4.0 * BOHR, 4.0 * BOHR]],
                   cell=[6.0 * BOHR, 8.0 * BOHR, 8.0 * BOHR], pbc=True)
     settings = dict(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                    grid_spacing=0.4 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
+                    grid_spacing=0.6 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
                     smearing={"method": "fermi-dirac", "width": 0.01}, trace=False)
     settings.update(options)
     if tmp_path is not None:
@@ -219,6 +219,27 @@ def test_a_spin_orbit_crystal_has_its_dielectric_function_and_excitons():
     assert excitons.transitions == 4 * chain().calc.get_excitations(1).transitions
     with pytest.raises(ValueError, match="singlet"):
         spinor.calc.get_excitations(1, spin="triplet")
+
+
+def test_a_band_window_that_cuts_a_multiplet_is_refused_by_name():
+    """The spinor H2 chain's four bands are two Kramers pairs, so ``bands=(1, 1)`` keeps one band
+    of each: the dielectric function (independent particles and the Bethe-Salpeter kernel) and
+    the excitons refuse it, naming both edge bands, the k-point, the splitting and the window
+    that keeps whole pairs, and that window runs."""
+    atoms = chain(paw_dataset="lda-fr")
+    for kernel in ("independent", "bse"):
+        with pytest.raises(ValueError, match=r"bands=\(1, 1\) cuts a degenerate multiplet") as refused:
+            atoms.calc.get_dielectric_function([5.0], kernel=kernel, bands=(1, 1))
+        message = str(refused.value)
+        assert "the valence edge, band 1, is" in message and "from band 0" in message
+        assert "the conduction edge, band 2, is" in message and "from band 3" in message
+        assert re.search(r"eV from band 0, which the window leaves out, at k = \[0\.0000, 0\.0000, 0\.0000\]",
+                         message)
+        assert message.endswith("at every k-point of the run: bands=(2, 2)")
+    with pytest.raises(ValueError, match="cuts a degenerate multiplet"):
+        atoms.calc.get_excitations(1, bands=(1, 1))
+    whole = atoms.calc.get_dielectric_function([5.0], kernel="independent", bands=(2, 2))
+    assert whole.static_tensor[0, 0] > 1
 
 
 def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):

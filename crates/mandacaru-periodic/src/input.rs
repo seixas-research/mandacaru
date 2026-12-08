@@ -1,11 +1,13 @@
 //! Validated portable density-independent crystal data. No Python dependency.
 use super::invalid;
 use crate::node_map::NodeMap;
+use mandacaru_math::Real;
 use mandacaru_math::{archive::Archive, storage::ComplexSamples, storage::Precision};
 use mandacaru_math::{
     linalg::eigen, product, Buffer, Context, Reservation, Result, SpatialGrid, C64,
 };
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -109,45 +111,52 @@ impl Source {
         }
     }
 }
-pub struct KPoint {
+/// One k-point of a crystal in the scalar `R` the crystal is solved in: the vectors are the
+/// geometry's (float64, an outside interface), the weight and the matrices are `R`.
+pub struct KPoint<R: Real = f64> {
     pub k: [f64; 3],
     pub fractional: [f64; 3],
-    pub weight: f64,
+    pub weight: R,
     pub psi: ComplexSamples,
-    pub overlap: DMatrix<C64>,
-    pub fixed: DMatrix<C64>,
-    pub projections: DMatrix<C64>,
-    pub lowdin: DMatrix<C64>,
-    pub spin_orbit: Option<DMatrix<C64>>,
+    pub overlap: DMatrix<Complex<R>>,
+    pub fixed: DMatrix<Complex<R>>,
+    pub projections: DMatrix<Complex<R>>,
+    pub lowdin: DMatrix<Complex<R>>,
+    pub spin_orbit: Option<DMatrix<Complex<R>>>,
 }
-pub struct Crystal {
+/// A crystal in the scalar `R` (`f64` or `f32`): the grid tables, the moment blocks and the
+/// matrices of its k-points are `R`, so a crystal solved at one precision never holds the other.
+pub struct Crystal<R: Real = f64> {
+    /// Which crystal this is, for the results that keep what they solved with it
+    /// ([`super::kept_bands`]): drawn once when it is built, never reused in the process.
+    pub(crate) identity: super::kept_bands::Identity,
     pub context: Context,
     pub grid: SpatialGrid,
     pub m: usize,
     pub p: usize,
     pub channels: usize,
-    pub points: Vec<KPoint>,
-    pub blocks: Buffer<C64>,
-    pub core: Buffer<f64>,
-    pub core_tau: Option<Buffer<f64>>,
+    pub points: Vec<KPoint<R>>,
+    pub blocks: Buffer<Complex<R>>,
+    pub core: Buffer<R>,
+    pub core_tau: Option<Buffer<R>>,
     pub precision: Precision,
-    pub initial: Buffer<f64>,
-    pub initial_m: Buffer<f64>,
-    pub initial_q: Buffer<C64>,
-    pub kernel: Buffer<f64>,
-    pub xc_wave: Buffer<f64>,
-    pub phase: Buffer<C64>,
-    pub kerker: Buffer<f64>,
-    pub ion: Buffer<C64>,
+    pub initial: Buffer<R>,
+    pub initial_m: Buffer<R>,
+    pub initial_q: Buffer<Complex<R>>,
+    pub kernel: Buffer<R>,
+    pub xc_wave: Buffer<R>,
+    pub phase: Buffer<Complex<R>>,
+    pub kerker: Buffer<R>,
+    pub ion: Buffer<Complex<R>>,
     pub hats: ComplexSamples,
-    pub u: Buffer<C64>,
-    pub uion: Buffer<C64>,
-    pub linear: Buffer<C64>,
-    pub eion: f64,
-    pub ion_constant: f64,
-    pub constant: f64,
-    pub reference: f64,
-    pub electrons: f64,
+    pub u: Buffer<Complex<R>>,
+    pub uion: Buffer<Complex<R>>,
+    pub linear: Buffer<Complex<R>>,
+    pub eion: R,
+    pub ion_constant: R,
+    pub constant: R,
+    pub reference: R,
+    pub electrons: R,
     pub spins: usize,
     pub spinor: bool,
     pub time_reversal: bool,
@@ -163,7 +172,7 @@ pub struct Crystal {
     /// without the entry means. It is part of the crystal, not of the `setup` block a derivative
     /// engine may set aside: a crystal that lost it would converge to another state.
     pub spin_flip: Option<Vec<bool>>,
-    pub qsym: Buffer<C64>,
+    pub qsym: Buffer<Complex<R>>,
     /// DFT+U shells, when the snapshot carries a `hubbard` object.
     pub hubbard: Option<super::hubbard::Spec>,
     /// The PAW spheres of a hybrid crystal (its `sites` block); `None` for a semilocal one.
@@ -351,7 +360,7 @@ pub(super) fn has_partner(points: &[KPoint], q: usize) -> bool {
 /// stand beside several points (an irreducible wedge of the point group would give a wrong
 /// energy and wrong bands with no error). One Gamma point is complete whatever the table says.
 pub(super) fn hybrid_needs_a_complete_mesh(points: &[KPoint], permutations: usize) -> Result<()> {
-    // A table of more than the identity is the point-group reduction of the mesh (SH-5b): the
+    // A table of more than the identity is the point-group reduction of the mesh: the
     // exchange rotates the states of every listed point to the rest of its star
     // (`star::Reduction`, which also checks the weights against the stars).
     if permutations > 1 {
@@ -381,33 +390,33 @@ pub(super) fn hybrid_needs_a_complete_mesh(points: &[KPoint], permutations: usiz
 }
 
 /// Components to assemble a [`Crystal`] directly from Rust setup engines.
-pub struct CrystalComponents {
+pub struct CrystalComponents<R: Real = f64> {
     pub grid: SpatialGrid,
     pub m: usize,
     pub p: usize,
     pub channels: usize,
-    pub points: Vec<KPoint>,
-    pub blocks: Buffer<C64>,
-    pub core: Buffer<f64>,
-    pub core_tau: Option<Buffer<f64>>,
+    pub points: Vec<KPoint<R>>,
+    pub blocks: Buffer<Complex<R>>,
+    pub core: Buffer<R>,
+    pub core_tau: Option<Buffer<R>>,
     pub precision: Precision,
-    pub initial: Buffer<f64>,
-    pub initial_m: Buffer<f64>,
-    pub initial_q: Buffer<C64>,
-    pub kernel: Buffer<f64>,
-    pub xc_wave: Buffer<f64>,
-    pub phase: Buffer<C64>,
-    pub kerker: Buffer<f64>,
-    pub ion: Buffer<C64>,
+    pub initial: Buffer<R>,
+    pub initial_m: Buffer<R>,
+    pub initial_q: Buffer<Complex<R>>,
+    pub kernel: Buffer<R>,
+    pub xc_wave: Buffer<R>,
+    pub phase: Buffer<Complex<R>>,
+    pub kerker: Buffer<R>,
+    pub ion: Buffer<Complex<R>>,
     pub hats: ComplexSamples,
-    pub u: Buffer<C64>,
-    pub uion: Buffer<C64>,
-    pub linear: Buffer<C64>,
-    pub eion: f64,
-    pub ion_constant: f64,
-    pub constant: f64,
-    pub reference: f64,
-    pub electrons: f64,
+    pub u: Buffer<Complex<R>>,
+    pub uion: Buffer<Complex<R>>,
+    pub linear: Buffer<Complex<R>>,
+    pub eion: R,
+    pub ion_constant: R,
+    pub constant: R,
+    pub reference: R,
+    pub electrons: R,
     pub spins: usize,
     pub spinor: bool,
     pub time_reversal: bool,
@@ -417,15 +426,126 @@ pub struct CrystalComponents {
     /// Per operation of `permutations`, whether it exchanges the two spin channels; `None` when
     /// none does (see [`Crystal::spin_flip`]).
     pub spin_flip: Option<Vec<bool>>,
-    pub qsym: Buffer<C64>,
+    pub qsym: Buffer<Complex<R>>,
     pub hubbard: Option<super::hubbard::Spec>,
     pub hybrid: Option<super::hybrid_setup::Hybrid>,
     pub description: Option<super::description::Description>,
     pub description_unavailable: Option<String>,
 }
 
-impl Crystal {
-    pub(crate) fn from_components(ctx: &Context, c: CrystalComponents) -> Result<Self> {
+/// The buffer of float64 values as `R`, each rounded once; the float64 buffer is released first.
+fn narrowed_real<R: Real>(ctx: &Context, values: Buffer<f64>) -> Result<Buffer<R>> {
+    let mut out = ctx.allocate::<R>(values.as_slice().len())?;
+    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+        *to = R::constant(*from);
+    }
+    Ok(out)
+}
+
+/// [`narrowed_real`] for complex values.
+fn narrowed_complex<R: Real>(
+    ctx: &Context,
+    values: Buffer<Complex<f64>>,
+) -> Result<Buffer<Complex<R>>> {
+    let mut out = ctx.allocate::<Complex<R>>(values.as_slice().len())?;
+    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+        *to = Complex::new(R::constant(from.re), R::constant(from.im));
+    }
+    Ok(out)
+}
+
+fn narrowed_matrix<R: Real>(matrix: DMatrix<Complex<f64>>) -> DMatrix<Complex<R>> {
+    matrix.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+}
+
+impl CrystalComponents {
+    /// The components in the scalar `R`: every table, matrix and constant rounded once from the
+    /// float64 the setup engines build in, the Bloch samples and the hat functions stored at
+    /// `R`'s precision. The way a float32 crystal is assembled: the setup is exact and the
+    /// solve is in `R`.
+    pub fn narrowed<R: Real>(self, ctx: &Context) -> Result<CrystalComponents<R>> {
+        let archive = |samples: ComplexSamples| -> Result<ComplexSamples> {
+            samples.into_precision(ctx, R::PRECISION)
+        };
+        let mut points = Vec::with_capacity(self.points.len());
+        for point in self.points {
+            points.push(KPoint {
+                k: point.k,
+                fractional: point.fractional,
+                weight: R::constant(point.weight),
+                psi: archive(point.psi)?,
+                overlap: narrowed_matrix(point.overlap),
+                fixed: narrowed_matrix(point.fixed),
+                projections: narrowed_matrix(point.projections),
+                lowdin: narrowed_matrix(point.lowdin),
+                spin_orbit: point.spin_orbit.map(narrowed_matrix),
+            });
+        }
+        Ok(CrystalComponents {
+            grid: self.grid,
+            m: self.m,
+            p: self.p,
+            channels: self.channels,
+            points,
+            blocks: narrowed_complex(ctx, self.blocks)?,
+            core: narrowed_real(ctx, self.core)?,
+            core_tau: self.core_tau.map(|t| narrowed_real(ctx, t)).transpose()?,
+            precision: R::PRECISION,
+            initial: narrowed_real(ctx, self.initial)?,
+            initial_m: narrowed_real(ctx, self.initial_m)?,
+            initial_q: narrowed_complex(ctx, self.initial_q)?,
+            kernel: narrowed_real(ctx, self.kernel)?,
+            xc_wave: narrowed_real(ctx, self.xc_wave)?,
+            phase: narrowed_complex(ctx, self.phase)?,
+            kerker: narrowed_real(ctx, self.kerker)?,
+            ion: narrowed_complex(ctx, self.ion)?,
+            hats: archive(self.hats)?,
+            u: narrowed_complex(ctx, self.u)?,
+            uion: narrowed_complex(ctx, self.uion)?,
+            linear: narrowed_complex(ctx, self.linear)?,
+            eion: R::constant(self.eion),
+            ion_constant: R::constant(self.ion_constant),
+            constant: R::constant(self.constant),
+            reference: R::constant(self.reference),
+            electrons: R::constant(self.electrons),
+            spins: self.spins,
+            spinor: self.spinor,
+            time_reversal: self.time_reversal,
+            functional: self.functional,
+            relativistic: self.relativistic,
+            permutations: self.permutations,
+            spin_flip: self.spin_flip,
+            qsym: narrowed_complex(ctx, self.qsym)?,
+            hubbard: self.hubbard,
+            hybrid: self.hybrid,
+            description: self.description,
+            description_unavailable: self.description_unavailable,
+        })
+    }
+}
+
+impl<R: Real> Crystal<R> {
+    /// Refuses, before any SCF, a DFT+U table the crystal's symmetry operations cannot complete
+    /// (see `hubbard_symmetry`).
+    fn check_hubbard_symmetry(&self) -> Result<()> {
+        if let Some(spec) = &self.hubbard {
+            super::hubbard_symmetry::Averager::for_crystal(spec, self)?;
+        }
+        Ok(())
+    }
+
+    /// Charge and three magnetization components for a spinor density.
+    pub fn field_channels(&self) -> usize {
+        if self.spinor && !self.time_reversal {
+            4
+        } else {
+            self.spins
+        }
+    }
+}
+
+impl<R: Real> Crystal<R> {
+    pub(crate) fn from_components(ctx: &Context, c: CrystalComponents<R>) -> Result<Self> {
         let labels = c
             .description
             .as_ref()
@@ -448,7 +568,7 @@ impl Crystal {
             .iter()
             .map(|p| {
                 serde_json::json!({
-                    "k": p.k, "fractional": p.fractional, "weight": p.weight,
+                    "k": p.k, "fractional": p.fractional, "weight": p.weight.report(),
                 })
             })
             .collect();
@@ -457,8 +577,9 @@ impl Crystal {
             "energy_unit": "Ha", "length_unit": "bohr",
             "grid": {"shape": c.grid.index.shape(), "origin": c.grid.origin, "step": step},
             "m": c.m, "p": c.p, "channels": c.channels, "channel_labels": labels,
-            "kpoints": points, "eion": c.eion, "ion_constant": c.ion_constant,
-            "constant": c.constant, "reference": c.reference, "electrons": c.electrons,
+            "kpoints": points, "eion": c.eion.report(), "ion_constant": c.ion_constant.report(),
+            "constant": c.constant.report(), "reference": c.reference.report(),
+            "electrons": c.electrons.report(),
             "spins": c.spins, "spinor": c.spinor, "time_reversal": c.time_reversal,
             "functional": c.functional, "precision": c.precision.name(),
             "relativistic": c.relativistic,
@@ -501,6 +622,7 @@ impl Crystal {
         )?;
         let share = super::ranks::Share::whole(c.points.len());
         let crystal = Self {
+            identity: super::kept_bands::Identity::fresh(),
             context: ctx.clone(),
             grid: c.grid,
             m: c.m,
@@ -547,7 +669,9 @@ impl Crystal {
         crystal.check_hubbard_symmetry()?;
         Ok(crystal)
     }
+}
 
+impl Crystal {
     pub fn from_json(ctx: &Context, source: &str) -> Result<Self> {
         Self::from_arrays(ctx, source, InputArrays::default())
     }
@@ -912,6 +1036,7 @@ impl Crystal {
         };
         let share = super::ranks::Share::whole(points.len());
         let result = Self {
+            identity: super::kept_bands::Identity::fresh(),
             context: ctx.clone(),
             grid,
             m,
@@ -1090,14 +1215,6 @@ impl Crystal {
         Ok(())
     }
 
-    /// Refuses, before any SCF, a DFT+U table the crystal's symmetry operations cannot complete
-    /// (see `hubbard_symmetry`).
-    fn check_hubbard_symmetry(&self) -> Result<()> {
-        if let Some(spec) = &self.hubbard {
-            super::hubbard_symmetry::Averager::for_crystal(spec, self)?;
-        }
-        Ok(())
-    }
     pub fn load(ctx: &Context, path: &str) -> Result<Self> {
         let n = std::fs::metadata(path)
             .map_err(|e| invalid(format!("crystal input: {e}")))?
@@ -1204,22 +1321,65 @@ impl Crystal {
     pub fn bands(&self) -> usize {
         self.m * if self.spinor { 2 } else { 1 }
     }
-    /// Charge and three magnetization components for a spinor density.
-    pub fn field_channels(&self) -> usize {
-        if self.spinor && !self.time_reversal {
-            4
-        } else {
-            self.spins
-        }
-    }
     pub fn degeneracy(&self) -> f64 {
         mandacaru_math::derived::level_degeneracy(self.spins, self.spinor)
+    }
+
+    /// Replaces the list of k-points of a crystal that holds every point of its list (not built
+    /// on a group of ranks) and makes the share follow: the new list is the crystal's whole.
+    /// The PAW-LCAO supercell builds its crystal at the points a time-reversal pairing
+    /// computes and lists every mesh point, each partner the conjugate of its source; assigning
+    /// the points alone would leave the share on the computed ones, and every sum that keeps the
+    /// points of its share would drop the rest.
+    pub fn list_points(&mut self, points: Vec<KPoint>) -> Result<()> {
+        self.require_own_every_point("replacing the k-point list")?;
+        if points.is_empty() {
+            return Err(mandacaru_math::Error::Invalid(
+                "a crystal lists at least one k-point".into(),
+            ));
+        }
+        self.share = super::ranks::Share::whole(points.len());
+        self.points = points;
+        // Another list is another crystal for every store keyed by the crystal's identity (the
+        // kept bands): a fresh identity keeps them from serving the old list's bands.
+        self.identity = super::kept_bands::Identity::fresh();
+        Ok(())
+    }
+
+    /// Refuses a crystal whose share counts another number of k-points than it lists: a sum
+    /// over the points the share owns would drop the others without any other symptom.
+    pub(crate) fn require_listed_share(&self) -> Result<()> {
+        if self.share.total == self.points.len() {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Invalid(format!(
+            "this crystal lists {} k-points but its share counts {} (it owns {}..{}): replace the \
+             list with `Crystal::list_points`, which keeps the share with it",
+            self.points.len(),
+            self.share.total,
+            self.share.points.start,
+            self.share.points.end
+        )))
+    }
+
+    /// Refuses a crystal built for another rank or group size than `ranks`, or whose share does
+    /// not count the points it lists.
+    pub(crate) fn agree(&self, ranks: mandacaru_transport::Ranks<'_>) -> Result<()> {
+        self.require_listed_share()?;
+        self.share.agree(ranks)
     }
 
     /// Refuses a crystal that holds only its share of the k-points (built on a group of ranks)
     /// where `what` needs every point: the other ranks' points carry no matrices, so a routine
     /// that visits all of them would calculate another crystal without any other symptom.
     pub(crate) fn require_whole(&self, what: &str) -> Result<()> {
+        self.require_listed_share()?;
+        self.require_own_every_point(what)
+    }
+
+    /// [`Crystal::require_whole`] without the check of the share's count: the share is the
+    /// rank's block of the points, and this rank's block is all of them.
+    fn require_own_every_point(&self, what: &str) -> Result<()> {
         if self.share.is_whole() {
             return Ok(());
         }

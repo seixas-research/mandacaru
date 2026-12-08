@@ -41,7 +41,7 @@ fn a_tile_read_from_disk_allocates_nothing_and_the_streamed_products_stay_in_the
 
     // The tile read itself: no heap at all, whatever the precision on disk.
     for source in [&archived, &narrow] {
-        let mut scratch = vec![C64::default(); source.scratch_len(m, TILE)];
+        let mut scratch = vec![C64::default(); ComplexTiles::<f64>::scratch_len(source, m, TILE)];
         let (_, growth, total) = measure(|| {
             for start in (0..n).step_by(TILE) {
                 let count = TILE.min(n - start);

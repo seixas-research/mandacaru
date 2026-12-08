@@ -36,10 +36,9 @@
 //! (`macroscopic`) is not linear in `chi0`, so symmetrizing only the 3 x 3 tensor would be right for
 //! independent particles alone. The identity needs the transitions of whole degenerate sets: a
 //! window that cuts a set at a representative (a band outside it within
-//! [`SEPARATION`](super::super::bloch_mesh::SEPARATION) of one inside, the rule of
-//! [`check_isolated`](super::super::bloch_mesh::check_isolated)) holds states that depend on the
-//! gauge each point's diagonalization picked, and on a cut the run visits the whole mesh instead
-//! ([`CUT_WINDOW`]).
+//! [`SEPARATION`](super::super::bloch_mesh::SEPARATION) of one inside) would hold states that
+//! depend on the gauge each point's diagonalization picked, and `band_window` refuses it, on the
+//! whole mesh as well, so the reduction never meets one.
 //!
 //! The group acts on the local-field vectors `G = B m` through the integer matrix `A` of
 //! [`integer_action`] on their integer coordinates `m` (exact: a permutation of the vectors, and
@@ -50,10 +49,10 @@
 //! for.
 //!
 //! A run stays on the whole mesh, and says why, where the reduction is not carried
-//! ([`whole_because`]) and where a pass of it finds it cannot be completed ([`declining`]: a band
-//! window that cuts a degenerate set, local-field vectors that a cutoff left open under the
-//! operations). The two kinds of failure differ: those are properties of the request, served by
-//! the whole mesh as they were before the reduction; a lattice or an operation the reduction
+//! ([`whole_because`]) and where a pass of it finds it cannot be completed ([`declining`]:
+//! local-field vectors that a cutoff left open under the operations). The two kinds of failure
+//! differ: that is a property of the request, served by the whole mesh as it was before the
+//! reduction; a lattice or an operation the reduction
 //! cannot read (a singular lattice, an action that is not an integer matrix, a point carried off
 //! its star) is a defect and raises.
 use super::{
@@ -71,19 +70,14 @@ use std::{collections::HashMap, f64::consts::PI};
 
 /// Why a run that switched the reduction off visits the whole mesh.
 pub const SWITCHED_OFF: &str = "the reduction was switched off";
-/// Why a run whose band window cuts a degenerate set visits the whole mesh: which states of the
-/// set the window holds is a matter of the gauge each point's diagonalization picked, so the
-/// stars' sum is not the whole mesh's (measured on silicon, 8e-2 to 2e-1).
-pub const CUT_WINDOW: &str = "the band window cuts a degenerate set, whose states depend on the gauge of each point's diagonalization";
 /// Why a run whose local-field vectors are open under the kept operations visits the whole mesh:
 /// the cutoff left part of a shell out, so no operation maps the set onto itself.
 pub const OPEN_SHELL: &str = "the local-field vectors are not closed under the kept operations (the cutoff cuts a shell of the reciprocal lattice)";
 
-/// The reason a reduced pass failed in a way the whole mesh answers ([`CUT_WINDOW`],
-/// [`OPEN_SHELL`]); `None` for every other error, which is not the request's to answer.
+/// The reason a reduced pass failed in a way the whole mesh answers ([`OPEN_SHELL`]); `None` for
+/// every other error, which is not the request's to answer.
 pub fn declining(error: &Error) -> Option<&'static str> {
     match error {
-        Error::Invalid(why) if why == CUT_WINDOW => Some(CUT_WINDOW),
         Error::Invalid(why) if why == OPEN_SHELL => Some(OPEN_SHELL),
         _ => None,
     }
@@ -228,12 +222,6 @@ impl Zone {
             whole_because: None,
             group: Some(group),
         })
-    }
-
-    /// Whether the zone is one point per star (the sum needs the group average), not the whole
-    /// mesh.
-    pub fn is_reduced(&self) -> bool {
-        self.group.is_some()
     }
 
     /// The same stars without the group average that completes their sum, which then is not the

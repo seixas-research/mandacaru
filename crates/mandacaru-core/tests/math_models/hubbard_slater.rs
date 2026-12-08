@@ -172,7 +172,7 @@ fn the_one_electron_filled_and_half_filled_shells_have_no_correction() {
 
 #[test]
 fn the_default_ratios_are_pinned_and_the_hydrogenic_ones_are_derived() {
-    // d: 15/23 is hydrogenic 3d and is NOT the default (HL-D2); f defaults are hydrogenic 4f
+    // d: 15/23 is hydrogenic 3d and is NOT the default; f defaults are hydrogenic 4f
     assert!((hydrogenic(2, 4) / hydrogenic(2, 2) - 15. / 23.).abs() < 1e-9);
     assert!((hydrogenic(3, 4) / hydrogenic(3, 2) - 451. / 675.).abs() < 1e-9);
     assert!((hydrogenic(3, 6) / hydrogenic(3, 2) - 1001. / 2025.).abs() < 1e-9);

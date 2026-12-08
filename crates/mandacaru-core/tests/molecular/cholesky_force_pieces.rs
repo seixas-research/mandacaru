@@ -1,4 +1,4 @@
-//! The algebra of `molecular::cholesky_force` (FF-3a and FF-4c) on small dense matrices, before
+//! The algebra of `molecular::cholesky_force` on small dense matrices, before
 //! any grid: the pivot-side
 //! pieces `(Z, C)` against the adjoint of `math::pivoted_cholesky` (the triangle convention, the
 //! pair multiplicity), the derivative of `S^-1/2` against a difference of two overlaps, and the
@@ -99,9 +99,7 @@ fn the_pivot_pieces_equal_the_adjoint_of_the_pivoted_cholesky() {
     }
     let worst_block = (&c - &reference.block).amax();
     let scale = reference.block.amax().max(1.);
-    println!(
-        "[G-F3a pieces] columns {worst_columns:.2e}, block {worst_block:.2e} (scale {scale:.2e})"
-    );
+    println!("[pieces] columns {worst_columns:.2e}, block {worst_block:.2e} (scale {scale:.2e})");
     assert!(worst_columns < 1e-10 * scale, "{worst_columns:.2e}");
     assert!(worst_block < 1e-10 * scale, "{worst_block:.2e}");
     assert!((&reference.block - reference.block.transpose()).amax() < 1e-12 * scale);
@@ -126,7 +124,7 @@ fn the_inverse_root_adjoint_equals_a_difference_of_two_overlaps() {
     let derivative = (inverse_root(&s + &e * h) - inverse_root(&s - &e * h)) / (2. * h);
     let numeric: f64 = g.component_mul(&derivative).sum();
     let analytic: f64 = adjoint.component_mul(&e).sum();
-    println!("[G-F3a pieces] d(S^-1/2): analytic {analytic:.10e}, difference {numeric:.10e}");
+    println!("[pieces] d(S^-1/2): analytic {analytic:.10e}, difference {numeric:.10e}");
     assert!(
         (numeric - analytic).abs() < 1e-8 * numeric.abs().max(1.),
         "{numeric:.10e} vs {analytic:.10e}"
@@ -174,9 +172,7 @@ fn the_frechet_map_equals_a_difference_of_the_truncated_matrix() {
     let mut gap = f64::INFINITY;
     let analytic = frechet(&split, &e, &mut gap).unwrap();
     let worst = (&numeric - &analytic).amax();
-    println!(
-        "[G-F4c pieces] Frechet map: worst |difference - analytic| {worst:.2e}, gap {gap:.2e}"
-    );
+    println!("[pieces] Frechet map: worst |difference - analytic| {worst:.2e}, gap {gap:.2e}");
     assert!(gap > 1e-3, "the random spectrum has a gap");
     assert!(worst < 1e-7, "{worst:.2e}");
     // A truncation that keeps everything is the identity map.

@@ -1,4 +1,4 @@
-//! Linear-response determination of Hubbard `U` parameters for molecules (`MP-7`).
+//! Linear-response determination of Hubbard `U` parameters for molecules.
 //!
 //! Uses [`mandacaru_models::hubbard_response`] (`Probe`, `measure`, `sum_over_states`) on top of
 //! [`MolecularIntegrals::kohn_sham_from`] (collinear) and
@@ -326,7 +326,7 @@ impl<'a> Probe for MolecularProbe<'a> {
     }
 }
 
-/// Result of molecular linear-response Hubbard U measurement (`MP-7`).
+/// Result of molecular linear-response Hubbard U measurement.
 #[derive(Clone, Debug)]
 pub struct ResponseResult {
     pub u_matrix: DMatrix<f64>,

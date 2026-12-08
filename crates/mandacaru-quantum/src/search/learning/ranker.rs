@@ -1,4 +1,4 @@
-//! The pairwise ranker of VALSQA's decision A (2026-10-01): a Bradley-Terry model on the
+//! The pairwise ranker of VALSQA's learned proposals: a Bradley-Terry model on the
 //! standardized insertion descriptors, `P(mu gains more than nu) = sigma(w . (x_mu - x_nu))`, fitted
 //! on every pair of insertions measured at one state.
 //!

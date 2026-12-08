@@ -4,9 +4,10 @@ import numpy as np
 from .. import _native
 from . import bloch as _bloch
 from . import kspace as _kspace
+from .orbital_fields import OrbitalFields
 
 
-class ASEProperties:
+class ASEProperties(OrbitalFields):
     def wannier(self, n_functions=None, *, guess="bonds", windows=None,
                 bands=None, kpts=None, max_iterations=2000, tolerance=1e-10,
                 step=0.5, localization="spread", populations="mulliken",
@@ -254,7 +255,10 @@ class ASEProperties:
         spin-polarized crystal's excitons are the spin-conserving ones of both channels, coupled
         by the exchange, and a spinor crystal's mix the spins, so both take ``"singlet"`` only and
         ``"triplet"`` raises ``ValueError``); the
-        keywords ``bands=(valence, conduction)`` (default every band), ``scissor`` (eV) and
+        keywords ``bands=(valence, conduction)`` (default every band; a window whose edge falls
+        inside a degenerate multiplet at any k-point raises ``ValueError`` naming the edge
+        bands, the k-point, the splitting and the nearest windows that keep whole multiplets),
+        ``scissor`` (eV) and
         ``cutoff`` (1/Angstrom, the largest ``|q + G|``). Each exciton's binding is measured
         against the continuum's onset on the same mesh. ``kernel="adiabatic"`` raises
         ``NotImplementedError``, as does a window above the memory budget (the message names
@@ -354,8 +358,8 @@ class ASEProperties:
         Gamma-anchored mesh ``kpts`` (default: the SCF's mesh), diagonalized at one k-point per
         star of the operations the SCF kept and completed by the group average (the whole mesh,
         with the reason in the run log, for ``kernel="bse"``, a spinor crystal, DFT+U, a meta-GGA,
-        an SCF without symmetry or a ``bands`` window that cuts a degenerate set; for a given
-        ``bands`` window the same numbers to 1e-10 either way). The
+        or an SCF without symmetry; for a given ``bands`` window the same numbers to 1e-10
+        either way). The
         long-wavelength head uses the momentum matrix of the static PAW-LCAO basis, the matrix
         :meth:`get_real_time` reads. ``kernel`` is ``"hartree"`` (the random-phase
         approximation with local fields on the reciprocal vectors ``|G| <= cutoff``,
@@ -370,8 +374,13 @@ class ASEProperties:
         ``bands=(valence, conduction)`` keeps that many bands of each spin channel on each side
         of the gap (default: the smallest window that holds every transition up to the highest
         of ``energies``, ``scissor`` included, and whose omitted transitions carry at most 1e-5
-        of the independent-particle ``eps(0) - 1``, so the static limit is kept); ``scissor``
-        (eV) is added to every transition energy,
+        of the independent-particle ``eps(0) - 1``, so the static limit is kept, and extended
+        outward to whole degenerate multiplets). A window whose edge falls inside a
+        degenerate multiplet (levels within 2.7e-5 eV) at any k-point keeps a vector of it
+        chosen by rounding and breaks the crystal's symmetry, so it raises ``ValueError`` naming
+        the edge bands, the k-point, the splitting and the nearest windows that keep whole
+        multiplets;
+        ``scissor`` (eV) is added to every transition energy,
         the dipoles kept. ``direction`` (``"x"``, ``"y"``, ``"z"`` or a vector) sets the view's
         ``epsilon``, ``loss`` and ``absorption``; ``None`` takes the isotropic average, and the
         view always holds the whole ``tensor``. Its first moment (``sum_rule``) is the

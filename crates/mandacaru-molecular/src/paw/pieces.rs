@@ -128,9 +128,11 @@ fn plan(free: usize, wanted: usize, bytes: &PieceBytes, total: usize) -> (usize,
 /// that only a window of results is held at once ([`plan`]). The nodes of the spheres and the
 /// window are reserved from the context before they are allocated, so a budget that cannot hold
 /// them (the window never holds fewer results than [`plan`] gives) raises `Budget`, and the lanes
-/// are cut again by what the window leaves.
+/// are cut again by what the window leaves. The run is the clock stage `stage`, one per term, so
+/// that the run log names which term of the spheres the time belongs to.
 pub(super) fn sphere_pieces<T: Send>(
     ctx: &Context,
+    stage: &'static str,
     atoms: usize,
     [radial, polar, azimuthal]: [usize; 3],
     bytes: PieceBytes,
@@ -138,7 +140,7 @@ pub(super) fn sphere_pieces<T: Send>(
     piece: impl Fn(usize, &SphereNodes, usize) -> Result<T> + Sync,
     mut add: impl FnMut(usize, T) -> Result<()>,
 ) -> Result<()> {
-    let _stage = ctx.stage("PAW sphere pieces");
+    let _stage = ctx.stage(stage);
     let total = atoms * SPHERE_PIECES;
     if total == 0 {
         return Ok(());
@@ -209,6 +211,7 @@ mod tests {
         let (mut sum, mut order) = (0., Vec::new());
         sphere_pieces(
             ctx,
+            "PAW sphere pieces",
             atoms,
             [8, 4, 8],
             PieceBytes { running: 0, held },
@@ -299,6 +302,7 @@ mod tests {
         let ctx = Context::new(Some(threads), limit).unwrap();
         let outcome = sphere_pieces(
             &ctx,
+            "PAW sphere pieces",
             2,
             [8, 4, 8],
             PieceBytes { running, held: 0 },
@@ -344,6 +348,7 @@ mod tests {
         let mut rules = std::collections::BTreeSet::new();
         sphere_pieces(
             &ctx,
+            "PAW sphere pieces",
             atoms,
             [radial, polar, azimuthal],
             PieceBytes {

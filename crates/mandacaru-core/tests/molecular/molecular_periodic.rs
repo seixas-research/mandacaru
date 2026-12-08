@@ -114,11 +114,16 @@ fn the_hamiltonian_keeps_the_primitive_translation() {
             }
         }
     }
-    // The constant holds the Madelung term for the neutral cell, and a charged cell is refused.
+    // The constant holds the Madelung term for the neutral cell. A charged cell is legal: its
+    // electron count follows the charge, and its constant moves by half a Madelung term per
+    // electron added or removed (the neutralizing background of a charged supercell).
     let v = madelung_constant(&ctx, integrals.geometry.cell()).unwrap();
     assert!((integrals.madelung - 0.5 * 2. * v).abs() < 1e-14);
-    assert!(integrals.particles(1, 0., None).is_err());
     assert_eq!(integrals.particles(0, 0., None).unwrap(), [1, 1]);
+    assert_eq!(integrals.particles(1, 0., None).unwrap(), [1, 0]);
+    assert_eq!(integrals.nuclear_for(2), integrals.nuclear);
+    assert!((integrals.nuclear_for(1) - (integrals.nuclear - 0.5 * v)).abs() < 1e-14);
+    assert!((integrals.nuclear_for(3) - (integrals.nuclear + 0.5 * v)).abs() < 1e-14);
 }
 
 #[test]
@@ -268,7 +273,7 @@ fn a_metallic_chain_reaches_the_rhf_minimum_not_the_level_shifted_saddle() {
     // still the aufbau minimum (occupied below empty, checked below).
     const HARTREE_EV: f64 = 27.211386245988;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
-    // vera's cell: 10 A of vacuum transversely.
+    // A cell with 10 A of vacuum transversely.
     let primitive = Geometry::new(
         vec![1],
         vec![[0.; 3]],
@@ -381,7 +386,7 @@ fn inverse_power_fit(rows: &[(f64, f64)]) -> (f64, f64, f64) {
     (x[0], x[1], x[2])
 }
 
-/// MG-REST item 9 (measurement): the box scatter of the HAO supercell's one-body integrals. H2 in
+/// A measurement: the box scatter of the HAO supercell's one-body integrals. H2 in
 /// cubic boxes of side `n x grid_spacing` (`n` from 24 to 60 step 4, at 0.3 and 0.2 A, one offset):
 /// the 1s kinetic and overlap diagonals, which an isolated molecule's box leaves constant once the
 /// tails fit, against their mean over the boxes of 12 A and more, and the RHF HOMO's residual from
@@ -389,7 +394,7 @@ fn inverse_power_fit(rows: &[(f64, f64)]) -> (f64, f64, f64) {
 /// 1s, `zeta = 1.2`, on the same boxes): `sum_G |phi(G)|^2 w(G)^2 / Omega` and its kinetic
 /// counterpart with the sharp cutoff `w = 1` below `k_c` (`molecular::periodic::sample_images`)
 /// and with cosine-squared tapers from `0.9`, `0.8`, `0.7` and `0.5 k_c`, each against its own limit (the
-/// radial integral). Measured 2026-11-15 (DECISIONS, MG-REST item 9): the kinetic diagonal
+/// radial integral). Measured: the kinetic diagonal
 /// departs from its mean by 3.1e-4 Ha at 0.3 A and 8.2e-5 at 0.2 A; on the model the sharp edge
 /// scatters the kinetic sum by 1.6e-3 and 4.3e-4, a taper from 0.9 k_c by 1.5e-4 and 1.7e-5 but
 /// lowers the kinetic limit by 2.1e-2 and 9.0e-3 Ha (from 0.7 k_c: 6.9e-5, 4.4e-6; 7.5e-2,
@@ -567,9 +572,7 @@ fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
         )
         .unwrap();
     let basis = problem.register("correlated bands").unwrap();
-    let mandacaru_algebra::State::Float64(state_buf) = &solved.state else {
-        panic!("expected float64 state");
-    };
+    let state_buf = solved.state.buffer();
     let occ_state: Vec<(u64, C64)> = basis
         .indices
         .as_slice()

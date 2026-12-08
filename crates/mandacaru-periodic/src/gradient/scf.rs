@@ -2,7 +2,7 @@
 //! strain differencing need.
 //!
 //! * [`state_energy`]: band + electrostatic + xc + constant at FIXED density matrices (the energy
-//!   of `PeriodicResult::matrices`, without the entropy), the quantity CF-5 differences.
+//!   of `PeriodicResult::matrices`, without the entropy), the quantity the force differences.
 //! * [`output_fields`]: the potentials, channel potentials and reciprocal weights of the OUTPUT
 //!   density of a set of density matrices (the traps of `solve()` are the engine's to close).
 //! * [`rediagonalize`]: one more diagonalization with those fields, the Fermi level over the whole
@@ -17,15 +17,14 @@
 //! engine removes it again through `Layout::reference`. Occupations are per spin channel
 //! (`0..=1`); the solver's own occupations carry the degeneracy.
 use super::{Bands, Matrix, Request};
-use crate::{
-    invalid, ranks::Ranks, screened_exchange::ExxDivTreatment, solver, solver::Options, Crystal,
-};
+use crate::{invalid, screened_exchange::ExxDivTreatment, solver, solver::Options, Crystal};
 use mandacaru_math::{storage::StoredMatrix, Buffer, Error, Result, C64};
 use mandacaru_models::term::EnergySlot;
 use mandacaru_models::{
     self as models, hubbard_request::check_crystal_case, hubbard_request::check_scope,
     hubbard_request::Use,
 };
+use mandacaru_transport::Ranks;
 
 /// The scope of an active DFT+U table on a screened hybrid for the consumer `scope`
 /// ([`Use::CrystalForce`] or [`Use::CrystalStress`]): the table of
@@ -362,7 +361,7 @@ pub(crate) fn rediagonalize_per_k_on(
     exchange: &[Matrix],
     hubbard: &[Vec<Matrix>],
 ) -> Result<Vec<Vec<Bands>>> {
-    ranks.agree(&c.share)?;
+    c.agree(ranks)?;
     let n = c.grid.index.points();
     let hybrid = c.screened_exchange()?.is_some();
     if exchange.len() != if hybrid { c.spins * c.points.len() } else { 0 } {
@@ -441,7 +440,7 @@ pub(crate) fn rediagonalize_per_k_on(
             }
             own.extend_from_slice(&eigenvalues[idx]);
         }
-        let all = ranks.gather_tasks(&c.share, c.spins, bands, &own)?;
+        let all = ranks.gather_sets(c.share.total, c.spins, bands, &own)?;
         for (idx, eps) in eigenvalues.iter_mut().enumerate() {
             if !c.share.owns(idx % nk) {
                 *eps = all[idx * bands..(idx + 1) * bands].to_vec();
@@ -478,6 +477,9 @@ pub(crate) fn rediagonalize_per_k_on(
 /// The density matrices `C (deg f) C^+` of engine bands, in the solver's layout and
 /// normalization (`spin * nk + k`).
 pub fn densities(c: &Crystal, bands: &[Vec<Bands>]) -> Result<Vec<StoredMatrix>> {
+    // The points this rank does not own get no matrix below: a share that counts another list
+    // would drop owned points without any other symptom.
+    c.require_listed_share()?;
     if bands.len() != c.spins || bands.iter().any(|s| s.len() != c.points.len()) {
         return Err(invalid("one set of bands per spin and k-point"));
     }

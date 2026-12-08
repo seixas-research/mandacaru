@@ -1,28 +1,198 @@
 //! Restricted and collinear unrestricted Kohn–Sham with native XC and Poisson.
+use super::integrals::GridPoisson;
+use super::terms::HartreeSolver;
 use super::{
     invalid, occupation,
     scf::{self, Candidate, Diis, Iteration},
     MeanField, MolecularIntegrals, ScfOptions,
 };
 use mandacaru_math::fft::Poisson;
+use mandacaru_math::storage::{RealSamples, Rows, SampleBlocks};
 use mandacaru_math::{gemm, gemm::MatrixMut, gemm::MatrixRef};
-use mandacaru_math::{product, Buffer, Result, C64};
-use mandacaru_math::{storage::RealSamples, storage::SampleBlocks, with_rows};
+use mandacaru_math::{product, Buffer, Level, Result, C64};
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::xc;
 use mandacaru_models::{hubbard_request::check_scope, hubbard_request::Use};
 use nalgebra::DMatrix;
 type Matrix = DMatrix<C64>;
 
+/// One lane of [`sample_blocks`]: its own block reader and `work` numbers of scratch.
+struct BlockLane<'a> {
+    reader: SampleBlocks<'a>,
+    work: Buffer<f64>,
+}
+
+/// `task(phi, stride, start, count, work)` on every block of the orthonormal orbital samples, the
+/// blocks on the context's lanes (each with its own block reader and `work` numbers of scratch),
+/// and `consume(block, result)` on the results in block order, on the calling thread. A block's
+/// arithmetic is the same whichever lane runs it, so a caller that adds the results in that order
+/// gets the numbers of the serial loop over the blocks, at any lane count. `held` is the bytes
+/// of one result: the lanes are cut by the free memory, and the window of results in flight (four
+/// per lane at most) is reserved before the first block is read.
+pub(crate) fn sample_blocks<T: Send>(
+    integrals: &MolecularIntegrals,
+    work: usize,
+    held: usize,
+    task: impl Fn(&[f64], usize, usize, usize, &mut [f64]) -> Result<T> + Sync,
+    mut consume: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    let (ctx, m, n) = (
+        &integrals.context,
+        integrals.m(),
+        integrals.grid.index.points(),
+    );
+    let samples = &integrals.orthonormal_samples;
+    let block = n.min(SampleBlocks::BLOCK);
+    let blocks = n.div_ceil(block);
+    let per_lane = product(&[m, block, 8])?
+        .saturating_add(product(&[work, 8])?)
+        .saturating_add(held);
+    let lanes = ctx
+        .lanes(Level::Threads, blocks)
+        .min(ctx.free_budget_bytes() / 2 / per_lane.max(1))
+        .max(1);
+    let mut states = (0..lanes)
+        .map(|_| {
+            Ok(BlockLane {
+                reader: SampleBlocks::new(ctx, samples, m, n)?,
+                work: ctx.allocate::<f64>(work)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let window = (4 * lanes)
+        .min(blocks)
+        .min(ctx.free_budget_bytes() / 2 / held.max(1))
+        .max(1);
+    let _window = ctx.reserve(product(&[window, held])?)?;
+    for first in (0..blocks).step_by(window) {
+        let count = window.min(blocks - first);
+        let parts = ctx.map_tasks(Level::Threads, &mut states, count, |lane, t| {
+            let start = (first + t) * block;
+            let count = lane.reader.load(start)?;
+            task(
+                lane.reader.values(),
+                lane.reader.stride(),
+                start,
+                count,
+                lane.work.as_mut_slice(),
+            )
+        })?;
+        for (t, part) in parts.into_iter().enumerate() {
+            consume(first + t, part)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`grid_densities`] of float32 orbital samples: the contraction of the density matrix with the
+/// orbitals of every point tile and the sum over the orbitals run in float32 on the stored rows
+/// themselves (no float64 block is widened); only the densities handed back are float64 numbers.
+fn grid_densities_f32(
+    integrals: &MolecularIntegrals,
+    d: &[Matrix],
+    samples: &[f32],
+) -> Result<Buffer<f64>> {
+    let ctx = &integrals.context;
+    let m = integrals.m();
+    let n = integrals.grid.index.points();
+    let mut rho = ctx.allocate::<f64>(2 * n)?;
+    let block = n.min(SampleBlocks::BLOCK);
+    let blocks = n.div_ceil(block);
+    let tile = 256.min(block);
+    let mut density = ctx.allocate::<f32>(product(&[m, m, d.len()])?)?;
+    for (spin, matrix) in d.iter().enumerate() {
+        for b in 0..m {
+            for a in 0..m {
+                density.as_mut_slice()[spin * m * m + a + b * m] = matrix[(a, b)].re as f32;
+            }
+        }
+    }
+    let spins = if d.len() == 1 { 1 } else { 2 };
+    let held = product(&[spins, block, 4])?;
+    let per_lane = product(&[tile, m, 4])?.saturating_add(held);
+    let lanes = ctx
+        .lanes(Level::Threads, blocks)
+        .min(ctx.free_budget_bytes() / 2 / per_lane.max(1))
+        .max(1);
+    let mut states = (0..lanes)
+        .map(|_| ctx.allocate::<f32>(product(&[tile, m])?))
+        .collect::<Result<Vec<_>>>()?;
+    let window = (4 * lanes)
+        .min(blocks)
+        .min(ctx.free_budget_bytes() / 2 / held.max(1))
+        .max(1);
+    let _window = ctx.reserve(product(&[window, held])?)?;
+    for first in (0..blocks).step_by(window) {
+        let count = window.min(blocks - first);
+        let parts = ctx.map_tasks(Level::Threads, &mut states, count, |contracted, t| {
+            let start = (first + t) * block;
+            let count = block.min(n - start);
+            let mut values = vec![0f32; spins * count];
+            for s in 0..spins {
+                let matrix = &density.as_slice()[s * m * m..(s + 1) * m * m];
+                for offset in (0..count).step_by(tile) {
+                    let width = tile.min(count - offset);
+                    let at = start + offset;
+                    gemm::multiply::<f32>(
+                        MatrixRef {
+                            values: &samples[at..],
+                            rows: width,
+                            columns: m,
+                            leading: n,
+                        },
+                        MatrixRef {
+                            values: matrix,
+                            rows: m,
+                            columns: m,
+                            leading: m,
+                        },
+                        MatrixMut {
+                            values: contracted.as_mut_slice(),
+                            rows: width,
+                            columns: m,
+                            leading: tile,
+                        },
+                        1.,
+                        0.,
+                    )?;
+                    for i in 0..width {
+                        let value = (0..m)
+                            .map(|a| samples[a * n + at + i] * contracted.as_slice()[a * tile + i])
+                            .sum::<f32>();
+                        // Roundoff in a positive semidefinite density may be slightly negative.
+                        values[s * count + offset + i] = value.max(0.);
+                    }
+                }
+            }
+            Ok(values)
+        })?;
+        for (t, values) in parts.into_iter().enumerate() {
+            let (start, count) = ((first + t) * block, values.len() / spins);
+            for s in 0..spins {
+                for (k, &value) in values[s * count..(s + 1) * count].iter().enumerate() {
+                    rho.as_mut_slice()[s * n + start + k] = f64::from(value);
+                }
+            }
+            if spins == 1 {
+                rho.as_mut_slice()
+                    .copy_within(start..start + count, n + start);
+            }
+        }
+    }
+    Ok(rho)
+}
+
 pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Result<Buffer<f64>> {
+    if let Rows::Float32(samples) = integrals.orthonormal_samples.rows() {
+        return grid_densities_f32(integrals, d, samples);
+    }
     let m = integrals.m();
     let n = integrals.grid.index.points();
     let mut rho = integrals.context.allocate::<f64>(2 * n)?;
-    let mut blocks = SampleBlocks::new(&integrals.context, &integrals.orthonormal_samples, m, n)?;
+    let block = n.min(SampleBlocks::BLOCK);
     // A small point tile bounds the extra workspace while allowing a BLAS
     // contraction of the density matrix with all orbitals in that tile.
-    let tile = 256.min(blocks.block());
-    let mut contracted = integrals.context.allocate::<f64>(product(&[tile, m])?)?;
+    let tile = 256.min(block);
     let mut density = integrals
         .context
         .allocate::<f64>(product(&[m, m, d.len()])?)?;
@@ -33,52 +203,65 @@ pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Re
             }
         }
     }
-    for start in (0..n).step_by(blocks.block()) {
-        let count = blocks.load(start)?;
-        let (phi, w) = (blocks.values(), blocks.stride());
-        // A restricted state stores one spin density; evaluating it twice
-        // gives exactly the same values and doubles the matrix contraction.
-        for s in 0..if d.len() == 1 { 1 } else { 2 } {
-            let matrix = &density.as_slice()[s * m * m..(s + 1) * m * m];
-            for offset in (0..count).step_by(tile) {
-                let width = tile.min(count - offset);
-                gemm::multiply(
-                    MatrixRef {
-                        values: &phi[offset..],
-                        rows: width,
-                        columns: m,
-                        leading: w,
-                    },
-                    MatrixRef {
-                        values: matrix,
-                        rows: m,
-                        columns: m,
-                        leading: m,
-                    },
-                    MatrixMut {
-                        values: contracted.as_mut_slice(),
-                        rows: width,
-                        columns: m,
-                        leading: tile,
-                    },
-                    1.,
-                    0.,
-                )?;
-                for i in 0..width {
-                    let value = (0..m)
-                        .map(|a| phi[a * w + offset + i] * contracted.as_slice()[a * tile + i])
-                        .sum::<f64>();
-                    // Roundoff in a positive semidefinite density may be slightly negative.
-                    rho.as_mut_slice()[s * n + start + offset + i] = value.max(0.);
+    // A restricted state stores one spin density; evaluating it twice
+    // gives exactly the same values and doubles the matrix contraction.
+    let spins = if d.len() == 1 { 1 } else { 2 };
+    sample_blocks(
+        integrals,
+        product(&[tile, m])?,
+        product(&[spins, block, 8])?,
+        |phi, w, _, count, contracted| {
+            let mut values = vec![0.; spins * count];
+            for s in 0..spins {
+                let matrix = &density.as_slice()[s * m * m..(s + 1) * m * m];
+                for offset in (0..count).step_by(tile) {
+                    let width = tile.min(count - offset);
+                    gemm::multiply(
+                        MatrixRef {
+                            values: &phi[offset..],
+                            rows: width,
+                            columns: m,
+                            leading: w,
+                        },
+                        MatrixRef {
+                            values: matrix,
+                            rows: m,
+                            columns: m,
+                            leading: m,
+                        },
+                        MatrixMut {
+                            values: contracted,
+                            rows: width,
+                            columns: m,
+                            leading: tile,
+                        },
+                        1.,
+                        0.,
+                    )?;
+                    for i in 0..width {
+                        let value = (0..m)
+                            .map(|a| phi[a * w + offset + i] * contracted[a * tile + i])
+                            .sum::<f64>();
+                        // Roundoff in a positive semidefinite density may be slightly negative.
+                        values[s * count + offset + i] = value.max(0.);
+                    }
                 }
             }
-        }
-        if d.len() == 1 {
-            for i in 0..count {
-                rho.as_mut_slice()[n + start + i] = rho.as_slice()[start + i];
+            Ok(values)
+        },
+        |t, values| {
+            let (start, count) = (t * block, values.len() / spins);
+            for s in 0..spins {
+                rho.as_mut_slice()[s * n + start..s * n + start + count]
+                    .copy_from_slice(&values[s * count..(s + 1) * count]);
             }
-        }
-    }
+            if spins == 1 {
+                rho.as_mut_slice()
+                    .copy_within(start..start + count, n + start);
+            }
+            Ok(())
+        },
+    )?;
     Ok(rho)
 }
 /// What one start of [`MolecularIntegrals::iterate_start`] reached.
@@ -165,7 +348,7 @@ pub(super) fn response_with_shared(
     gradients: Option<&RealSamples>,
     screened: Option<&Screening>,
 ) -> Result<(Vec<Matrix>, Fields, f64, f64)> {
-    let mut poisson = Poisson::isolated(&integrals.context, &integrals.grid)?;
+    let mut poisson = integrals.hartree_solver()?;
     let evaluation = evaluate_with(
         integrals,
         &integrals.kohn_sham_core(),
@@ -201,7 +384,7 @@ fn evaluate(
     h: &Matrix,
     d: &[Matrix],
     name: &str,
-    poisson: &mut Poisson,
+    poisson: &mut dyn HartreeSolver,
     orbital_gradients: Option<&RealSamples>,
     screened: Option<&Screening>,
 ) -> Result<Evaluation> {
@@ -229,7 +412,7 @@ fn evaluate_scratch(
     h: &Matrix,
     d: &[Matrix],
     name: &str,
-    poisson: &mut Poisson,
+    poisson: &mut dyn HartreeSolver,
     orbital_gradients: Option<&RealSamples>,
     screened: Option<&Screening>,
     scratch: Option<(&mut [C64], &mut [C64])>,
@@ -280,7 +463,7 @@ pub(super) fn fock_and_energy(
     h: &Matrix,
     d: &[Matrix],
     name: &str,
-    poisson: &mut Poisson,
+    poisson: &mut dyn HartreeSolver,
     extras: EvalExtras<'_>,
     scratch: (&mut [C64], &mut [C64]),
 ) -> Result<(Vec<Matrix>, f64, [[f64; 3]; 2])> {
@@ -304,7 +487,7 @@ fn evaluate_with(
     h: &Matrix,
     d: &[Matrix],
     name: &str,
-    poisson: &mut Poisson,
+    poisson: &mut dyn HartreeSolver,
     extras: EvalExtras<'_>,
     mode: EvalMode<'_>,
 ) -> Result<Evaluation> {
@@ -476,6 +659,11 @@ impl MolecularIntegrals {
     /// The screened exact exchange of `name`, or `None` for a semilocal functional.
     /// On PAW-LCAO the pair integrals carry the compensation charges and the
     /// one-center tensor under the screened kernel, never the bare one.
+    /// The Poisson solver of the Hartree term of a functional: float32 under
+    /// `precision="float32"`, a screened hybrid's included.
+    pub(super) fn hartree_solver(&self) -> Result<GridPoisson> {
+        GridPoisson::isolated(&self.context, &self.grid, self.precision())
+    }
     pub(super) fn screening(&self, name: &str) -> Result<Option<Screening>> {
         let Some((omega, fraction)) = mandacaru_models::functional(name)?.screened_exchange else {
             return Ok(None);
@@ -495,18 +683,27 @@ impl MolecularIntegrals {
             )));
         }
         let (ctx, m) = (&self.context, self.m());
-        let mut solver = Poisson::screened(ctx, &self.grid, omega)?;
-        let base = std::sync::Arc::new(with_rows!(self.orthonormal_samples.rows(), |samples| {
-            super::integrals::cholesky_from_grid(
+        let base = std::sync::Arc::new(match self.orthonormal_samples.rows() {
+            Rows::Float64(samples) => super::integrals::cholesky_from_grid(
                 ctx,
                 &self.grid,
                 samples,
                 m,
                 1e-12,
-                &mut solver,
+                &mut Poisson::<f64>::screened(ctx, &self.grid, omega)?,
                 None,
-            )
-        })?);
+            )?,
+            Rows::Float32(samples) => super::integrals::cholesky_from_grid(
+                ctx,
+                &self.grid,
+                samples,
+                m,
+                1e-12,
+                &mut Poisson::<f32>::screened(ctx, &self.grid, omega)?,
+                None,
+            )?
+            .into_float64()?,
+        });
         let Some(_) = self.corrections.as_ref() else {
             return Ok(Some(Screening {
                 eri: base,
@@ -560,9 +757,8 @@ impl MolecularIntegrals {
         if d.is_empty() || d.len() > 2 || d.iter().any(|d| d.shape() != (m, m)) {
             return Err(invalid("Kohn-Sham energy needs one or two spin densities"));
         }
-        let ctx = &self.context;
         let screened = self.screening(functional)?;
-        let mut poisson = Poisson::isolated(ctx, &self.grid)?;
+        let mut poisson = self.hartree_solver()?;
         let gradients = if definition.requires_tau {
             Some(orbital_gradients(self)?)
         } else {
@@ -589,7 +785,7 @@ impl MolecularIntegrals {
         d: &[Matrix],
     ) -> Result<mandacaru_models::term::Energies> {
         self.require_hubbard_scope(functional, Use::MolecularScf)?;
-        let mut poisson = Poisson::isolated(&self.context, &self.grid)?;
+        let mut poisson = self.hartree_solver()?;
         let gradients = if mandacaru_models::functional(functional)?.requires_tau {
             Some(orbital_gradients(self)?)
         } else {
@@ -828,10 +1024,9 @@ impl MolecularIntegrals {
         if d.is_empty() || d.len() > 2 || d.iter().any(|d| d.shape() != (m, m)) {
             return Err(invalid("Kohn-Sham Fock needs one or two spin densities"));
         }
-        let ctx = &self.context;
         let definition = mandacaru_models::functional(functional)?;
         let screened = self.screening(functional)?;
-        let mut poisson = Poisson::isolated(ctx, &self.grid)?;
+        let mut poisson = self.hartree_solver()?;
         let gradients = if definition.requires_tau {
             Some(orbital_gradients(self)?)
         } else {
@@ -851,7 +1046,7 @@ impl MolecularIntegrals {
 
     /// Restarts a converged collinear Kohn-Sham calculation from `ground_state` with optional
     /// per-spin one-body potential shifts `shifts` (`alpha` additions in the orthonormal frame,
-    /// Hartree), keeping the electron count and Fermi-Dirac width fixed (`MP-6`).
+    /// Hartree), keeping the electron count and Fermi-Dirac width fixed.
     pub fn kohn_sham_from(
         &self,
         functional: &str,
@@ -999,7 +1194,7 @@ impl MolecularIntegrals {
             } else {
                 vec![particles[0]]
             };
-            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
+            let mut poisson = self.hartree_solver()?;
             if shifts.is_none() && starts.len() == 1 && options.guesses >= 2 {
                 let d = starts[0]
                     .0
@@ -1079,7 +1274,7 @@ impl MolecularIntegrals {
             // Every start at one width; the best candidate, with the levels of its columns.
             let solve = |starts: Vec<(Vec<Matrix>, Vec<Vec<f64>>)>,
                          width: f64,
-                         poisson: &mut Poisson|
+                         poisson: &mut GridPoisson|
              -> Result<Best> {
                 let mut best: Option<Best> = None;
                 for (start, levels) in starts {
@@ -1235,6 +1430,7 @@ impl MolecularIntegrals {
                 Some((functional, eh, exc)),
                 hubbard_data,
                 projector,
+                None,
             )?;
             state.smearing_width = Some(width);
             Ok(state)

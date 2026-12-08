@@ -1,7 +1,7 @@
-//! The options a calculation is asked for, validated once (REFACTOR P6): each rule and its message
+//! The options a calculation is asked for, validated once: each rule and its message
 //! as the Python interface wrote them, so a refused option reads the same.
 
-use crate::format::{g, repr};
+use crate::format::repr;
 use crate::methods::{self, Capability};
 use crate::RequestError;
 use mandacaru_math::units::{energy_factor, EnergyConversion};
@@ -96,10 +96,6 @@ fn set(entries: &mut Entries, key: &str, value: Value) {
 
 fn to_hartree(ev: f64) -> f64 {
     EnergyConversion::ToHartree(energy_factor("eV").unwrap_or(1.0)).apply(ev)
-}
-
-fn from_hartree(ha: f64) -> f64 {
-    EnergyConversion::FromHartree(energy_factor("eV").unwrap_or(1.0)).apply(ha)
 }
 
 /// The divergence treatments of a periodic exact exchange.
@@ -419,9 +415,6 @@ pub const NOISE_INTOLERANT: [&str; 4] = ["SLSQP", "BFGS", "L-BFGS", "CG"];
 pub struct OptimizerRequest<'a> {
     /// The requested settings (`optimizer=` as a dict, a name or an `Optimizer`).
     pub requested: Entries,
-    pub precision: &'a str,
-    pub capability: Capability,
-    pub execute_circuits: bool,
     /// `shots=` as given (a count; the interface does not require an integer here).
     pub shots: f64,
     /// `convergence=` resolved (`{"gradient": 1e-3, "energy": 1e-3}` when left out).
@@ -431,8 +424,6 @@ pub struct OptimizerRequest<'a> {
 /// The validated optimizer configuration: the defaults of the run, overridden by the request.
 pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
     let keys = ["method", "maxiter", "maxfev", "tol", "track_best"];
-    let float32_state =
-        request.precision == "float32" && request.capability.quantum && !request.execute_circuits;
     let spsa = get(&request.requested, "method").is_none()
         || get(&request.requested, "method") == Some(&Value::Str("SPSA".into()));
     let mut config: Entries = if request.shots > 0. && spsa {
@@ -446,14 +437,9 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
         vec![
             ("method".into(), Value::Str("SLSQP".into())),
             ("maxiter".into(), Value::Int(2000)),
-            (
-                "tol".into(),
-                Value::Float(if float32_state {
-                    mandacaru_algebra::amplitude::FLOAT32_FLOORS.energy
-                } else {
-                    1e-12
-                }),
-            ),
+            // A tolerance the precision of the run cannot reach is raised to the floor of that
+            // precision where the optimizer is built (`amplitude::floors`), never refused.
+            ("tol".into(), Value::Float(1e-12)),
         ]
     };
     for (k, v) in &request.requested {
@@ -504,71 +490,7 @@ pub fn optimizer(request: OptimizerRequest) -> Result<Entries, RequestError> {
             "convergence options are gradient and energy".into(),
         ));
     }
-    if float32_state {
-        float32_floors(
-            optimizer_method,
-            get(&config, "tol").unwrap_or(&Value::None),
-            request.convergence,
-            request.capability.name.ends_with("adapt-vqe"),
-        )?;
-    }
     Ok(config)
-}
-
-/// Raises for a setting a complex64 state cannot resolve, naming the floor (the solver checks
-/// them again as defense in depth). `convergence["energy"]` is in eV like every convergence
-/// energy of the calculator; the optimizer `tol` is in Hartree.
-fn float32_floors(
-    method: mandacaru_quantum::optimizer::Method,
-    tolerance: &Value,
-    convergence: &Entries,
-    adapt: bool,
-) -> Result<(), RequestError> {
-    let floors = mandacaru_algebra::amplitude::FLOAT32_FLOORS;
-    let (energy_floor, gradient_floor) = (floors.energy, floors.gradient);
-    if *tolerance == Value::None && method != mandacaru_quantum::optimizer::Method::Spsa {
-        return Err(RequestError::Value(format!(
-            "optimizer tol=None resolves to the solver default, which is below the float32 \
-             energy floor {} Ha of the complex64 state; give a tol at or above the floor or use \
-             precision='float64'",
-            g(energy_floor)
-        )));
-    }
-    if let Some(t) = tolerance.number() {
-        if t < energy_floor {
-            return Err(RequestError::Value(format!(
-                "optimizer tol {} Ha is below the float32 energy floor {} Ha of the complex64 \
-                 state; raise it or use precision='float64'",
-                g(t),
-                g(energy_floor)
-            )));
-        }
-    }
-    if !adapt {
-        return Ok(());
-    }
-    if let Some(energy) = get(convergence, "energy").and_then(Value::number) {
-        if to_hartree(energy) < energy_floor {
-            return Err(RequestError::Value(format!(
-                "convergence['energy'] {} eV is below the float32 energy floor {} Ha ({} eV) of \
-                 the complex64 state; raise it or use precision='float64'",
-                g(energy),
-                g(energy_floor),
-                g(from_hartree(energy_floor))
-            )));
-        }
-    }
-    if let Some(gradient) = get(convergence, "gradient").and_then(Value::number) {
-        if gradient < gradient_floor {
-            return Err(RequestError::Value(format!(
-                "convergence['gradient'] {} Ha/rad is below the float32 gradient floor {} Ha/rad \
-                 of the complex64 state; raise it or use precision='float64'",
-                g(gradient),
-                g(gradient_floor)
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The options that act only for some methods (a value other than the default on any other
@@ -633,7 +555,11 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
     out.push(("measurement_scheme", single_variational.clone()));
     out.push(("symmetry_verification", single_variational.clone()));
     out.push(("quenching", single_variational.clone()));
-    out.push(("checkpoint_every", single_variational));
+    // The self-consistent field of a crystal or a molecule writes its checkpoint at the same
+    // cadence as the wavefunction checkpoint of the single variational methods.
+    let mut writes = single_variational;
+    writes.extend(["rhf", "uhf", "dft"]);
+    out.push(("checkpoint_every", writes));
     out.push(("tetris", single_adapt.clone()));
     out.push(("prune", single_adapt));
     out.push(("kpts", methods::names(|m| m.periodic)));
@@ -1371,12 +1297,8 @@ mod tests {
             ("gradient".into(), Value::Float(1e-3)),
             ("energy".into(), Value::Float(1e-3)),
         ];
-        let vqe = methods::resolve("vqe").unwrap();
         let config = optimizer(OptimizerRequest {
             requested: vec![],
-            precision: "float64",
-            capability: vqe,
-            execute_circuits: false,
             shots: 0.,
             convergence: &convergence,
         })
@@ -1384,9 +1306,6 @@ mod tests {
         assert_eq!(config[0].1, Value::Str("SLSQP".into()));
         let shot = optimizer(OptimizerRequest {
             requested: vec![],
-            precision: "float64",
-            capability: vqe,
-            execute_circuits: true,
             shots: 100.,
             convergence: &convergence,
         })
@@ -1394,9 +1313,6 @@ mod tests {
         assert_eq!(shot[0].1, Value::Str("SPSA".into()));
         let e = optimizer(OptimizerRequest {
             requested: vec![("method".into(), Value::Str("BFGS".into()))],
-            precision: "float64",
-            capability: vqe,
-            execute_circuits: true,
             shots: 100.,
             convergence: &convergence,
         })

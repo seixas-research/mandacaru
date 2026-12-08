@@ -1,4 +1,4 @@
-//! The explicit terms of the hybrid crystal force (HX-1): the phase of the compensation shapes,
+//! The explicit terms of the hybrid crystal force: the phase of the compensation shapes,
 //! the response of the exchange to the stored projections (compensation charges and one-center
 //! spheres), and the tie of the energy the derivative is taken of to the production entries.
 //!
@@ -20,7 +20,7 @@ use periodic_screened_augmentation_support::{Geometry, Rig, GB};
 
 /// (fixture, first point alone, occupied states): Si at Gamma, H2 with two points (`k != q`), a
 /// unrestricted H with one electron per spin (the spin-scaling remainder is on the path; the
-/// fully polarized limit `[1, 0]` is NOT smooth in the model, see the log).
+/// fully polarized limit `[1, 0]` is NOT smooth in the model, so a central difference does not apply to it).
 pub const RIGS: [(&str, bool, &[usize]); 3] = [
     ("si_crystal.json", true, &[4]),
     ("h2_skew_pbe.json", false, &[1]),
@@ -30,14 +30,23 @@ pub const RIGS: [(&str, bool, &[usize]); 3] = [
 const STEP: f64 = 2e-3;
 const PERTURBATION: f64 = 1e-3;
 
-/// The rig and the geometry its compensation centers are evaluated at (Si off the symmetric
-/// site; the molecules as they are).
+/// The rig and the geometry its compensation centers are evaluated at. A center on a site its
+/// pair densities are symmetric about has a zero phase derivative by symmetry, so the second Si
+/// atom and the lone H atom (the inversion center of its cubic box) are moved off their sites;
+/// the H2 molecule is already generic.
 fn setup(fixture: &str, gamma: bool, occupied: &[usize]) -> (Rig, Geometry) {
     let rig = Rig::new(fixture, gamma, occupied);
     let mut geometry = rig.geometry.translated([0.; 3]);
-    if fixture.starts_with("si") {
+    let symmetric_site = if fixture.starts_with("si") {
+        Some(1)
+    } else if fixture.starts_with("h_spin") {
+        Some(0)
+    } else {
+        None
+    };
+    if let Some(atom) = symmetric_site {
         for axis in 0..3 {
-            geometry = moved(&geometry, 1, axis, OFF_SITE[axis]);
+            geometry = moved(&geometry, atom, axis, OFF_SITE[axis]);
         }
     }
     (rig, geometry)

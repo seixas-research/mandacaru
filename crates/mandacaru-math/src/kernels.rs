@@ -409,6 +409,46 @@ fn c64_finite(values: &[C64], name: &str) -> Result<()> {
     }
 }
 
+/// What an image-resolved shell is sampled on ([`bloch_images`]): the points, the lattice images
+/// that reach them and the radial function. It has no phases and no derivative axis, which
+/// [`ShellImages`] adds for the summed Bloch kernels.
+pub struct ShellPoints<'a> {
+    pub xyz: [&'a [f64]; 3],
+    pub center: [f64; 3],
+    pub images: &'a [[f64; 3]],
+    pub support: f64,
+    pub spline: &'a Spline<'a>,
+    pub ms: &'a [i32],
+}
+
+impl ShellPoints<'_> {
+    /// Validates the shape of the call; returns the number of points.
+    fn check(&self) -> Result<usize> {
+        let points = self.xyz[0].len();
+        let (images, nm) = (self.images.len(), self.ms.len());
+        dimension(points)?;
+        dimension(images)?;
+        dimension(nm)?;
+        if !self.support.is_finite()
+            || self.support <= 0.0
+            || self.ms.iter().any(|&m| m.abs() > self.spline.l)
+        {
+            return Err(Error::Invalid(
+                "invalid shell support or angular component".into(),
+            ));
+        }
+        for axis in self.xyz {
+            length(axis.len(), points, "shell coordinates")?;
+            finite(axis, "shell coordinates")?;
+        }
+        finite(&self.center, "shell center")?;
+        if self.images.iter().any(|t| t.iter().any(|x| !x.is_finite())) {
+            return Err(Error::Invalid("lattice images must be finite".into()));
+        }
+        Ok(points)
+    }
+}
+
 /// What one atom-centered shell is sampled on: the points, the lattice images that reach them and
 /// the radial function. `phases` is `(k, image)` row-major, one row per k-point.
 pub struct ShellImages<'a> {
@@ -426,28 +466,19 @@ pub struct ShellImages<'a> {
 impl ShellImages<'_> {
     /// Validates the shape of the call; returns the number of k-points and of points.
     fn check(&self) -> Result<(usize, usize)> {
-        let points = self.xyz[0].len();
-        let (images, nm) = (self.images.len(), self.ms.len());
-        dimension(points)?;
-        dimension(images)?;
-        dimension(nm)?;
-        if !self.support.is_finite()
-            || self.support <= 0.0
-            || !(-1..=2).contains(&self.derivative)
-            || self.ms.iter().any(|&m| m.abs() > self.spline.l)
-        {
-            return Err(Error::Invalid(
-                "invalid shell support, angular component or derivative axis".into(),
-            ));
+        let points = ShellPoints {
+            xyz: self.xyz,
+            center: self.center,
+            images: self.images,
+            support: self.support,
+            spline: self.spline,
+            ms: self.ms,
         }
-        for axis in self.xyz {
-            length(axis.len(), points, "shell coordinates")?;
-            finite(axis, "shell coordinates")?;
+        .check()?;
+        if !(-1..=2).contains(&self.derivative) {
+            return Err(Error::Invalid("invalid derivative axis".into()));
         }
-        finite(&self.center, "shell center")?;
-        if self.images.iter().any(|t| t.iter().any(|x| !x.is_finite())) {
-            return Err(Error::Invalid("lattice images must be finite".into()));
-        }
+        let images = self.images.len();
         if self.phases.is_empty() || self.phases.len() % images != 0 {
             return Err(Error::Invalid(format!(
                 "{} phases do not make whole rows of {images} images",
@@ -569,24 +600,27 @@ pub fn bloch_project(
     Ok(output)
 }
 
-/// Adds `phi_m(r_j - center - R)` (or its derivative along `call.derivative`) to
-/// `out[(image * nm + m) * points + j]` for every image `R` of `call` and component `m`: the
-/// images one by one, with no phase and no sum over them (`call.phases` is not read; pass the
-/// images alone as one row of ones, as for [`bloch_project`]). The same bits as [`bloch_shell`]
-/// called on each image alone with a phase of one, in one call, so the work is one thread region
-/// and not one per image; `out` holds `images * nm * points` entries and starts at zero.
-pub fn bloch_images(ctx: &Context, call: &ShellImages<'_>, out: &mut [C64]) -> Result<()> {
-    let (_, points) = call.check()?;
-    length(
-        out.len(),
-        product(&[call.images.len(), call.ms.len(), points])?,
-        "image-resolved Bloch values",
-    )?;
+/// Adds `phi_m(r_j - center - R)` and its three Cartesian derivatives to
+/// `out[s][(image * nm + m) * points + j]` for every image `R` of `call` and component `m`
+/// (`s = 0` the value, `s = 1 + axis` the derivative along `axis`): the images one by one, with
+/// no phase and no sum over them. The same bits as [`bloch_shell`] called on each image alone
+/// with a phase of one, once for each sample, in one call, so the work is one thread region and
+/// not one per image and sample, and the radial function and the angular frame of a point are
+/// formed once; each `out[s]` holds `images * nm * points` entries and starts at zero.
+pub fn bloch_images(ctx: &Context, call: &ShellPoints<'_>, out: [&mut [C64]; 4]) -> Result<()> {
+    let points = call.check()?;
+    let entries = product(&[call.images.len(), call.ms.len(), points])?;
+    for sample in &out {
+        length(sample.len(), entries, "image-resolved Bloch values")?;
+    }
     let spline = call.spline;
     let points_i = i64::try_from(points).map_err(|_| Error::Overflow)?;
-    // SAFETY: coordinates, images, spline and angular indices are checked above; `out` holds
-    // `images * nm * points` entries and cannot alias the read-only inputs; every write of the
-    // kernel is at `(image * nm + i) * points + j` with `image < images`, `i < nm`, `j < points`.
+    let mut out = out;
+    let pointers = [0, 1, 2, 3].map(|s| out[s].as_mut_ptr().cast::<Complex64>());
+    // SAFETY: coordinates, images, spline and angular indices are checked above; the four `out`
+    // slices are distinct `&mut` borrows of `images * nm * points` entries each, so they cannot
+    // alias one another or the read-only inputs; every write of the kernel is at
+    // `(image * nm + i) * points + j` of one of them with `image < images`, `i < nm`, `j < points`.
     ctx.run(|| unsafe {
         bloch::bloch_images(
             call.xyz[0].as_ptr(),
@@ -602,14 +636,74 @@ pub fn bloch_images(ctx: &Context, call: &ShellImages<'_>, out: &mut [C64]) -> R
             spline.breaks.len() as i32,
             spline.cutoff,
             spline.l,
-            call.derivative,
             call.ms.as_ptr(),
             call.ms.len() as i32,
-            out.as_mut_ptr().cast::<Complex64>(),
+            pointers,
         )
     });
-    c64_finite(out, "image-resolved Bloch values")
+    for sample in out {
+        c64_finite(sample, "image-resolved Bloch values")?;
+    }
+    Ok(())
 }
+
+/// [`bloch_images`] into float32 arrays: the same samples, stored as `Complex32` (each value is
+/// rounded once when it is stored; the kernel forms the radial function and the angular frame of
+/// a point as it always does).
+pub fn bloch_images_f32(
+    ctx: &Context,
+    call: &ShellPoints<'_>,
+    out: [&mut [num_complex::Complex32]; 4],
+) -> Result<()> {
+    let points = call.check()?;
+    let entries = product(&[call.images.len(), call.ms.len(), points])?;
+    for sample in &out {
+        length(sample.len(), entries, "image-resolved Bloch values")?;
+    }
+    let spline = call.spline;
+    let points_i = i64::try_from(points).map_err(|_| Error::Overflow)?;
+    let mut out = out;
+    let pointers = [0, 1, 2, 3].map(|s| out[s].as_mut_ptr().cast::<one_body::Complex32>());
+    // SAFETY: as `bloch_images`; `num_complex::Complex32` and the kernels' `Complex32` are two
+    // `f32` in the same order (asserted below), so the entries written are the slices' own.
+    ctx.run(|| unsafe {
+        bloch::bloch_images(
+            call.xyz[0].as_ptr(),
+            call.xyz[1].as_ptr(),
+            call.xyz[2].as_ptr(),
+            points_i,
+            call.center.as_ptr(),
+            call.images.as_ptr().cast::<f64>(),
+            call.images.len() as i32,
+            call.support,
+            spline.breaks.as_ptr(),
+            spline.coefficients.as_ptr(),
+            spline.breaks.len() as i32,
+            spline.cutoff,
+            spline.l,
+            call.ms.as_ptr(),
+            call.ms.len() as i32,
+            pointers,
+        )
+    });
+    for sample in out {
+        if !sample.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
+            return Err(Error::Invalid(
+                "image-resolved Bloch values must contain finite complex values".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+const _: () = {
+    assert!(
+        std::mem::size_of::<num_complex::Complex32>() == std::mem::size_of::<one_body::Complex32>()
+    );
+    assert!(
+        std::mem::align_of::<num_complex::Complex32>()
+            == std::mem::align_of::<one_body::Complex32>()
+    );
+};
 
 /// [`bloch_shell`] with the derivative of every image multiplied by one component of that image's
 /// own argument: adds `sum_R phase(k, R) (d_axis phi_m)(y) y_weight`, `y = r - center - R`, to

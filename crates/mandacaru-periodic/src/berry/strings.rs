@@ -68,7 +68,7 @@ pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result
         ranges: lattice.ranges.clone(),
         minimum: f64::INFINITY,
     };
-    // The links of every string, one task per string and channel (P6: on the layout's lanes);
+    // The links of every string, one task per string and channel (on the layout's lanes);
     // the phases and centers below read them in the old order.
     let start = |i: usize, j: usize| {
         let mut at = [0; 3];

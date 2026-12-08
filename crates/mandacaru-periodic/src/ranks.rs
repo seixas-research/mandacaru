@@ -21,8 +21,8 @@
 //! and what it computes are the serial loop's floating-point operations, so the result is the
 //! single-process one at any rank count.
 use crate::{response::Response, solver::Iteration, Crystal, Options, PeriodicResult};
-use mandacaru_math::{Context, Error, Reservation, Result, C64};
-use mandacaru_transport::{unit_range, Transport};
+use mandacaru_math::{Error, Result, C64};
+use mandacaru_transport::Ranks;
 use std::ops::Range;
 
 /// The crystal one rank of a group built ([`crate::setup::PeriodicSetup::build_on`]): the matrices
@@ -72,10 +72,34 @@ impl Distributed {
         self.crystal.solve_on(ranks, options).map(SharedState::new)
     }
 
+    /// [`Distributed::solve_on`] that writes a checkpoint every few iterations and continues
+    /// from one when the schedule names it ([`Crystal::solve_checkpointed`]). Rank 0 writes the
+    /// file and receives the eigenvectors of the other ranks' points to do so; every rank reads
+    /// the file it resumes from, whatever the rank count that wrote it.
+    pub fn solve_checkpointed_on(
+        &self,
+        ranks: Ranks<'_>,
+        options: &Options,
+        schedule: &mandacaru_math::checkpoint::Schedule,
+    ) -> Result<SharedState> {
+        self.crystal
+            .solve_checkpointed_on(ranks, options, schedule)
+            .map(SharedState::new)
+    }
+
     /// The force and stress engine of this crystal, to be run with
     /// [`Response::breakdown_on`] and [`Response::stress_on`].
     pub fn response(&self) -> Result<Response> {
         Response::new(&self.crystal)
+    }
+
+    /// What every rank holds alike of the crystal: its functional, precision, spin channels, the
+    /// k-points with their weights and the grid. Only this description is read from it: the
+    /// matrices of the points of other ranks are placeholders, so no routine that visits every
+    /// point may run on it (an interface that views the numbers of the run reads the description,
+    /// never calls the analyses).
+    pub fn replicated(&self) -> &Crystal {
+        &self.crystal
     }
 
     /// The ordinary crystal of a group of one rank, which holds every k-point. A rank of a larger
@@ -129,6 +153,32 @@ impl SharedState {
 
     pub fn terms(&self) -> &[f64; 5] {
         &self.result.terms
+    }
+
+    /// The energy extrapolated to zero smearing width, Hartree.
+    pub fn extrapolated_energy(&self) -> f64 {
+        self.result.extrapolated_energy
+    }
+
+    /// The total magnetization, in Bohr magnetons.
+    pub fn magnetization(&self) -> f64 {
+        self.result.magnetization
+    }
+
+    /// The spin-orbit energy of a spinor crystal; `None` on a scalar one.
+    pub fn spin_orbit_energy(&self) -> Option<f64> {
+        self.result.spin_orbit_energy
+    }
+
+    /// The options the self-consistent field ran with.
+    pub fn options(&self) -> &Options {
+        &self.result.options
+    }
+
+    /// The electrons of each spin channel, from the occupations and weights every rank holds
+    /// alike, on the crystal `d` the state was solved on.
+    pub fn electron_counts(&self, d: &Distributed) -> Result<[f64; 2]> {
+        self.result.electron_counts(d.replicated())
     }
 
     pub fn history(&self) -> &[Iteration] {
@@ -209,15 +259,16 @@ pub(crate) struct Share {
 impl Share {
     /// Every point of `total`, on the only rank.
     pub fn whole(total: usize) -> Self {
-        Self::of(0, 1, total)
+        Self::on(Ranks::whole(), total)
     }
 
-    /// The block of rank `rank` of `size` ranks.
-    pub fn of(rank: usize, size: usize, total: usize) -> Self {
+    /// The block of the `total` points rank `ranks` owns.
+    pub fn on(ranks: Ranks<'_>, total: usize) -> Self {
+        let (rank, size) = ranks.position();
         Self {
             rank,
             size,
-            points: unit_range(total, rank, size),
+            points: ranks.block(0..total),
             total,
         }
     }
@@ -231,199 +282,20 @@ impl Share {
     pub fn owns(&self, k: usize) -> bool {
         self.points.contains(&k)
     }
-}
 
-/// The group of ranks a calculation runs on: a transport, or none (one process, no
-/// communication: every operation is then the serial loop with nothing to exchange).
-#[derive(Clone, Copy)]
-pub struct Ranks<'a> {
-    group: Option<&'a dyn Transport>,
-}
-
-impl<'a> Ranks<'a> {
-    /// One process.
-    pub fn whole() -> Self {
-        Self { group: None }
-    }
-
-    /// The ranks of `group`, this being one of them.
-    pub fn on(group: &'a dyn Transport) -> Self {
-        Self { group: Some(group) }
-    }
-
-    pub fn rank(&self) -> usize {
-        self.group.map_or(0, |g| g.rank())
-    }
-
-    pub fn size(&self) -> usize {
-        self.group.map_or(1, |g| g.size())
-    }
-
-    pub fn is_whole(&self) -> bool {
-        self.size() == 1
-    }
-
-    /// The context of this rank: its own budget and pool. `None` for one process, which runs on
-    /// the context of the object it calculates.
-    pub(crate) fn context(&self) -> Option<&'a Context> {
-        self.group.map(|g| g.context())
-    }
-
-    /// The share of `total` k-points this rank owns.
-    pub(crate) fn share(&self, total: usize) -> Share {
-        Share::of(self.rank(), self.size(), total)
-    }
-
-    /// Refuses a crystal built for another rank or another group size than this one.
-    pub(crate) fn agree(&self, share: &Share) -> Result<()> {
-        if (share.rank, share.size) != (self.rank(), self.size()) {
+    /// Refuses a crystal built for another rank or another group size than `ranks`.
+    pub fn agree(&self, ranks: Ranks<'_>) -> Result<()> {
+        if (self.rank, self.size) != ranks.position() {
             return Err(Error::Invalid(format!(
                 "this crystal holds the k-points of rank {} of {}; it was run on rank {} of {}: \
                  build it and solve it on the same group",
-                share.rank,
-                share.size,
-                self.rank(),
-                self.size()
+                self.rank,
+                self.size,
+                ranks.rank(),
+                ranks.size()
             )));
         }
         Ok(())
-    }
-
-    /// Holds `numbers` numbers of a payload this rank is about to build or receive (a packed
-    /// accumulator, a gathered list) from its own context; `None` for one process, which holds
-    /// no payload.
-    pub(crate) fn hold(&self, numbers: usize) -> Result<Option<Reservation>> {
-        match self.group.filter(|g| g.size() > 1) {
-            Some(group) => {
-                let bytes = numbers
-                    .checked_mul(std::mem::size_of::<f64>())
-                    .ok_or(Error::Overflow)?;
-                Ok(Some(group.context().reserve(bytes)?))
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Collective: whether every rank answers yes. One process: its own answer, with no message.
-    /// A decision the ranks must take alike (whether to start a second attempt) goes through
-    /// here, between two operations that every rank reaches in the same order, never from an
-    /// error path in the middle of an operation: a message posted there would be read by a peer
-    /// waiting inside another operation as that operation's.
-    pub(crate) fn all_of(&self, yes: bool) -> Result<bool> {
-        let Some(group) = self.group.filter(|g| g.size() > 1) else {
-            return Ok(yes);
-        };
-        let answers = group.all_gather(&[f64::from(u8::from(yes))])?;
-        Ok(answers.iter().all(|a| a.first() == Some(&1.0)))
-    }
-
-    /// Collective: whether the group starts a repeated attempt. One process starts it (it decides
-    /// by trying, and keeps the first attempt if the repeat does not fit). A group starts it only
-    /// if every rank says it has the room, asked of `room` here, where every rank is between two
-    /// operations; a rank whose `room` raises ends the group with that error, and a rank without
-    /// room makes every rank decline, so the ranks return the first attempt alike.
-    pub(crate) fn repeat_together(&self, room: impl FnOnce() -> Result<bool>) -> Result<bool> {
-        if self.is_whole() {
-            return Ok(true);
-        }
-        self.all_of(room()?)
-    }
-
-    /// Collective: `flag`, which every rank must hold alike (a value each rank derives from
-    /// replicated data, like whether an SCF converged); ranks that differ raise, naming the
-    /// quantity and the ranks on each side, instead of taking different branches.
-    pub(crate) fn same(&self, flag: bool, what: &str) -> Result<bool> {
-        let Some(group) = self.group.filter(|g| g.size() > 1) else {
-            return Ok(flag);
-        };
-        let answers = group.all_gather(&[f64::from(u8::from(flag))])?;
-        let yes: Vec<usize> = (0..answers.len())
-            .filter(|&r| answers[r].first() == Some(&1.0))
-            .collect();
-        if !yes.is_empty() && yes.len() != answers.len() {
-            return Err(Error::Invalid(format!(
-                "the ranks disagree on {what}: ranks {yes:?} say yes, the others say no"
-            )));
-        }
-        Ok(flag)
-    }
-
-    /// `work` runs on one accumulator rank after rank, in rank order, and every rank ends with the
-    /// final accumulator ([`Transport::fold_in_rank_order`]); one process runs `work` once.
-    pub(crate) fn fold(
-        &self,
-        state: &mut [f64],
-        work: &mut dyn FnMut(&mut [f64]) -> Result<()>,
-    ) -> Result<()> {
-        match self.group {
-            Some(group) if group.size() > 1 => group.fold_in_rank_order(state, work),
-            _ => work(state),
-        }
-    }
-
-    /// The `units` units of `len` numbers of every rank, in unit order, on every rank, from this
-    /// rank's own `local` (its share's points when the units are k-points). The caller folds
-    /// them in that order.
-    pub(crate) fn gather(&self, units: usize, len: usize, local: &[f64]) -> Result<Vec<f64>> {
-        match self.group {
-            Some(group) if group.size() > 1 => group.gather_units(units, len, local),
-            _ => {
-                if units.checked_mul(len) != Some(local.len()) {
-                    return Err(Error::Invalid(format!(
-                        "one process holds {units} units of {len} numbers, not {} numbers",
-                        local.len()
-                    )));
-                }
-                Ok(local.to_vec())
-            }
-        }
-    }
-
-    /// The numbers of every `(spin, k-point)` task, `len` per task, from the tasks this rank owns
-    /// (`own`: spin-major, its points within a spin), as the `spins * total` tasks of the whole
-    /// crystal in the order `spin * total + k`. A copy of the whole list, on every rank.
-    pub(crate) fn gather_tasks(
-        &self,
-        share: &Share,
-        spins: usize,
-        len: usize,
-        own: &[f64],
-    ) -> Result<Vec<f64>> {
-        let own_tasks = spins * share.points.len();
-        if own.len() != own_tasks * len {
-            return Err(Error::Invalid(format!(
-                "this rank owns {own_tasks} (spin, k-point) tasks of {len} numbers; it passed {} \
-                 numbers",
-                own.len()
-            )));
-        }
-        let Some(group) = self.group.filter(|g| g.size() > 1) else {
-            return Ok(own.to_vec());
-        };
-        let total = share.total;
-        let _held = group
-            .context()
-            .reserve((2 * spins * total * len).saturating_mul(std::mem::size_of::<f64>()))?;
-        let parts = group.all_gather(own)?;
-        let mut all = vec![0.0; spins * total * len];
-        for (rank, part) in parts.iter().enumerate() {
-            let points = unit_range(total, rank, group.size());
-            if part.len() != spins * points.len() * len {
-                return Err(Error::Invalid(format!(
-                    "rank {rank} sent {} numbers for its (spin, k-point) tasks; {} expected",
-                    part.len(),
-                    spins * points.len() * len
-                )));
-            }
-            for s in 0..spins {
-                for (j, k) in points.clone().enumerate() {
-                    let from = (s * points.len() + j) * len;
-                    let to = (s * total + k) * len;
-                    all[to..to + len].copy_from_slice(&part[from..from + len]);
-                }
-            }
-        }
-        Ok(all)
     }
 }
 
@@ -431,10 +303,6 @@ impl<'a> Ranks<'a> {
 mod tests {
     use super::*;
     use mandacaru_transport::InProcess;
-
-    fn group(ranks: usize) -> InProcess {
-        InProcess::new(ranks, 1 << 30).unwrap()
-    }
 
     #[test]
     fn every_feature_the_split_does_not_run_is_refused_by_its_name() {
@@ -488,130 +356,43 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_every_rank_takes_alike_is_no_when_one_rank_says_no() {
-        for ranks in [2usize, 3, 4] {
-            for no in 0..ranks {
-                let answers = group(ranks)
-                    .run(|rank| Ranks::on(rank).all_of(rank.rank() != no))
-                    .unwrap();
-                assert!(
-                    answers.iter().all(|a| !a),
-                    "{ranks} ranks, rank {no} says no"
-                );
-            }
-            let yes = group(ranks)
-                .run(|rank| Ranks::on(rank).all_of(true))
-                .unwrap();
-            assert!(yes.iter().all(|a| *a));
-        }
-    }
-
-    #[test]
-    fn one_process_decides_alone_and_sends_nothing() {
+    fn a_table_not_formed_yet_is_formed_alone_by_one_process_and_refused_to_a_group() {
+        use crate::setup::projection_table::Formation;
         let ranks = Ranks::whole();
-        assert!(ranks.all_of(true).unwrap());
-        assert!(!ranks.all_of(false).unwrap());
-        assert!(ranks.same(true, "a flag").unwrap());
-        assert!(!ranks.same(false, "a flag").unwrap());
-        let traffic = group(1)
-            .run(|rank| {
-                let ranks = Ranks::on(rank);
-                ranks.all_of(false)?;
-                ranks.same(true, "a flag")?;
-                Ok(rank.traffic())
-            })
-            .unwrap();
-        assert_eq!(traffic[0].messages_sent, 0);
-    }
-
-    #[test]
-    fn ranks_that_disagree_on_a_flag_raise_naming_it() {
-        let result =
-            group(3).run(|rank| Ranks::on(rank).same(rank.rank() == 1, "whether it converged"));
-        match result {
+        assert!(Formation::Lazy.permits(1, "a table").is_ok());
+        assert!(Formation::Together(ranks).permits(1, "a table").is_ok());
+        assert!(Formation::Together(ranks).permits(4, "a table").is_ok());
+        match Formation::Lazy.permits(4, "the sphere table") {
             Err(Error::Invalid(message)) => {
-                assert!(message.contains("whether it converged"), "{message}");
-                assert!(message.contains("[1]"), "{message}");
+                assert!(message.starts_with("the sphere table"), "{message}");
+                assert!(message.contains("4 ranks"), "{message}");
             }
-            other => panic!("expected the disagreement to be named, got {other:?}"),
-        }
-        let alike = group(3)
-            .run(|rank| Ranks::on(rank).same(true, "whether it converged"))
-            .unwrap();
-        assert_eq!(alike, vec![true; 3]);
-    }
-
-    #[test]
-    fn a_rank_that_fails_before_the_decision_releases_the_others_with_its_error() {
-        let result = group(3).run(|rank| {
-            if rank.rank() == 2 {
-                return Err(Error::Budget {
-                    requested: 2,
-                    available: 1,
-                });
-            }
-            Ranks::on(rank).all_of(true)
-        });
-        assert!(matches!(result, Err(Error::Budget { .. })), "{result:?}");
-    }
-
-    #[test]
-    fn the_repeat_starts_only_if_every_rank_has_the_room_and_one_process_starts_it_alone() {
-        assert!(Ranks::whole().repeat_together(|| Ok(false)).unwrap());
-        for ranks in 2..=4 {
-            for none in 0..ranks {
-                let answers = group(ranks)
-                    .run(|rank| Ranks::on(rank).repeat_together(|| Ok(rank.rank() != none)))
-                    .unwrap();
-                assert_eq!(
-                    answers,
-                    vec![false; ranks],
-                    "{ranks} ranks, rank {none} has no room"
-                );
-            }
-            let roomy = group(ranks)
-                .run(|rank| Ranks::on(rank).repeat_together(|| Ok(true)))
-                .unwrap();
-            assert_eq!(roomy, vec![true; ranks]);
+            other => panic!("a lazy request on a group must raise, got {other:?}"),
         }
     }
 
     #[test]
-    fn a_rank_whose_room_check_raises_ends_the_group_with_its_error_and_the_others_never_hang() {
-        let result = group(3).run(|rank| {
-            Ranks::on(rank).repeat_together(|| {
-                if rank.rank() == 1 {
-                    Err(Error::Budget {
-                        requested: 7,
-                        available: 3,
-                    })
-                } else {
-                    Ok(true)
-                }
-            })
-        });
-        match result {
-            Err(Error::Budget {
-                requested,
-                available,
-            }) => assert_eq!((requested, available), (7, 3)),
-            other => panic!("expected the squeezed rank's budget error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_payload_held_from_a_rank_is_given_back_and_one_process_holds_none() {
-        assert!(Ranks::whole().hold(10).unwrap().is_none());
-        let used = group(2)
+    fn the_shares_of_a_group_cover_the_points_and_a_share_agrees_only_with_its_own_group() {
+        assert_eq!(Share::whole(5).points, 0..5);
+        assert!(Share::whole(5).agree(Ranks::whole()).is_ok());
+        let shares = InProcess::new(3, 1 << 30)
+            .unwrap()
             .run(|rank| {
                 let ranks = Ranks::on(rank);
-                let held = ranks.hold(100)?.expect("a group holds its payloads");
-                assert_eq!(held.bytes(), 800);
-                assert_eq!(rank.context().memory_used(), 800);
-                drop(held);
-                Ok(rank.context().memory_used())
+                let share = Share::on(ranks, 8);
+                assert!(share.agree(ranks).is_ok());
+                match Share::whole(8).agree(ranks) {
+                    Err(Error::Invalid(message)) => {
+                        assert!(message.contains("build it and solve it"), "{message}")
+                    }
+                    other => panic!("a whole share on a group must raise, got {other:?}"),
+                }
+                Ok(share)
             })
             .unwrap();
-        assert_eq!(used, vec![0, 0]);
+        let blocks: Vec<_> = shares.iter().map(|s| s.points.clone()).collect();
+        assert_eq!(blocks, vec![0..3, 3..6, 6..8]);
+        assert!(shares.iter().all(|s| s.total == 8 && !s.is_whole()));
+        assert!(shares[1].owns(3) && !shares[1].owns(6));
     }
 }

@@ -370,6 +370,63 @@ impl<'a> Sampler<'a> {
         )
     }
 
+    /// [`Self::visit_listed`] for a caller that has already formed the matrices of the listed
+    /// `points` as one call of the setup, `formed` (the crystal of a propagation, built on the
+    /// points it visits): the frames are the bits of [`Self::visit_listed`]'s, and nothing is
+    /// formed twice. A point's matrices depend on the number of points of the call that formed
+    /// it (the setup cuts its sphere sums by it), so `formed` is read only when `visit_listed`
+    /// itself would form the list in one call, at exactly these points; otherwise the points are
+    /// formed as before.
+    pub fn visit_listed_formed(
+        &self,
+        points: &[[f64; 3]],
+        formed: &[super::KPoint],
+        bands: &[Vec<usize>],
+        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+    ) -> Result<()> {
+        let one_call = self.chunk_of(points.len())? >= points.len();
+        let same = formed.len() == points.len()
+            && formed
+                .iter()
+                .zip(points)
+                .all(|(point, fractional)| point.fractional == *fractional);
+        if !(one_call && same) {
+            return self.visit_listed(points, bands, visit);
+        }
+        if bands.len() != self.channels() {
+            return Err(invalid("a k mesh needs a band list for every spin channel"));
+        }
+        self.crystal.context.run(|| {
+            for point in formed {
+                for (s, selection) in bands.iter().enumerate() {
+                    if selection.is_empty() {
+                        continue;
+                    }
+                    visit(
+                        s,
+                        Frame::from_point(self.crystal, self.state, point, s, selection)?,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The points one call of the setup takes at once in a pass over `count` points: a function
+    /// of the problem, not of the memory ([`Self::visit_at`]).
+    fn chunk_of(&self, count: usize) -> Result<usize> {
+        let per_point = self.point_bytes()?;
+        Ok((crate::BLOCK_BYTES / per_point.max(1)).clamp(1, count.max(1)))
+    }
+
+    /// What one point of a pass holds: its AO samples and its matrices.
+    fn point_bytes(&self) -> Result<usize> {
+        let c = self.crystal;
+        product(&[c.m, c.grid.index.points(), 16])?
+            .checked_add(product(&[c.m, c.m + c.p, 16, 4])?)
+            .ok_or(Error::Overflow)
+    }
+
     /// The one loop of [`Self::visit_points`] and [`Self::visit_listed`]: `count` points, point
     /// `i` at the fractional wave vector `at(i)`.
     fn visit_at(
@@ -392,10 +449,8 @@ impl<'a> Sampler<'a> {
         // (`setup::spheres::chunk_size`), so it sets where the sums of each point are cut. A
         // budget that cannot hold a chunk raises `Budget` and never takes a smaller one.
         let c = self.crystal;
-        let per_point = product(&[c.m, c.grid.index.points(), 16])?
-            .checked_add(product(&[c.m, c.m + c.p, 16, 4])?)
-            .ok_or(Error::Overflow)?;
-        let chunk = (crate::BLOCK_BYTES / per_point.max(1)).clamp(1, count.max(1));
+        let per_point = self.point_bytes()?;
+        let chunk = self.chunk_of(count)?;
         // The matrices of a point the pass may keep: the overlap, the fixed and Löwdin matrices
         // and the projections, and the spin-orbit block of a spinor crystal.
         let matrices = product(&[c.m, 3 * c.m + c.p + if c.spinor { 4 * c.m } else { 0 }, 16])?;

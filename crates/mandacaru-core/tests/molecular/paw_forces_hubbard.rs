@@ -123,18 +123,74 @@ fn direct_rust_spinor_dft_refuses_hubbard_u_with_screened_hybrid() {
     );
 }
 
-/// The spinor route has no precision check of its own: `Use::Spinor` of the scope table decides,
-/// so a single-precision `+U` spinor calculation refuses with the table's message.
+/// Single-precision DFT+U is a supported calculation (the scope table of `hubbard_request` refuses
+/// no precision; the shell matrices stay in double precision inside it): the spinor SCF of H2 with
+/// a physical Dudarev U of 4 eV on the occupied H 1s shell converges in both precisions and
+/// applies the correction (a Dudarev energy is positive and far above the float32 round-off).
+///
+/// The shell is the 1s, not the synthetic d: the d shell of H2 is nearly empty (a trace of 2.6e-8
+/// electrons per shell), so a U on it gives a +U energy of about 8e-9 Ha, below the float32
+/// round-off of the total energy (6e-8 relative, about 5e-8 Ha on a total of about -0.9 Ha), and
+/// compares nothing. The shell of the 1s is the projection on its partial wave (an element of its
+/// occupation matrix is the weight of the projector, about 7e-3, five orders above the d shell's),
+/// and its +U energy is asserted above 1e-4 Ha, three orders above the round-off. The total
+/// energy agrees with double precision to 1e-6 Ha (twenty times the round-off). The shell
+/// matrices and the +U energy are formed in double precision from the float32 orbitals, so they
+/// carry the orbitals' round-off alone, a relative 1e-7, and are asserted to agree to a relative
+/// 1e-5.
 #[test]
-fn direct_rust_spinor_dft_refuses_hubbard_u_in_single_precision_by_name() {
+fn single_precision_spinor_dft_plus_u_converges_and_matches_double_precision() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    let base = integrals_with(&ctx, &H2, "lda", Precision::Float32, 2, Some(&dudarev()));
-    let msg = base
-        .spinor_kohn_sham("lda", 2, &Default::default())
-        .err()
-        .expect("must refuse")
-        .to_string();
-    assert!(msg.contains("hubbard_u needs precision='float64'"), "{msg}");
+    let request = r#"{"H": {"l": "s", "U": 4.0, "J": 0.0, "form": "dudarev"}}"#;
+    let run = |precision| {
+        let base = integrals_with(&ctx, &H2, "lda", precision, 2, Some(request));
+        let state = base
+            .spinor_kohn_sham("lda", 2, &Default::default())
+            .expect("a single-precision +U spinor calculation is supported");
+        let total = state.electronic_energy + base.nuclear;
+        (state, total)
+    };
+    let (double, e64) = run(Precision::Float64);
+    let (single, e32) = run(Precision::Float32);
+    assert_eq!(single.method, mandacaru_models::spin::SpinRep::Spinor);
+    assert!(double.converged && single.converged, "both must converge");
+    assert!(
+        (e32 - e64).abs() < 1e-6,
+        "total energy: {e32} against {e64} Ha"
+    );
+    let hubbard64 = double.hubbard_energy.expect("the +U energy in float64");
+    let hubbard32 = single.hubbard_energy.expect("the +U energy in float32");
+    assert!(
+        hubbard64 > 1e-4 && hubbard32 > 1e-4,
+        "the +U energy of an occupied shell is positive and resolvable: {hubbard64} {hubbard32} Ha"
+    );
+    assert!(
+        (hubbard32 - hubbard64).abs() < 1e-5 * hubbard64,
+        "+U energy: {hubbard32} against {hubbard64} Ha"
+    );
+    let shells64 = double.hubbard.as_ref().expect("the shells in float64");
+    let shells32 = single.hubbard.as_ref().expect("the shells in float32");
+    assert_eq!(shells64.len(), shells32.len());
+    for (a, b) in shells64.iter().zip(shells32) {
+        let mut largest = 0f64;
+        let mut worst = 0f64;
+        for (x, y) in a.n.iter().zip(&b.n) {
+            for (p, q) in x.iter().zip(y.iter()) {
+                largest = largest.max(p.norm());
+                worst = worst.max((p - q).norm());
+            }
+        }
+        assert!(
+            largest > 1e-3,
+            "the shell of {} is empty: {largest}",
+            a.symbol
+        );
+        assert!(
+            worst < 1e-5 * largest,
+            "occupation matrix of {}: {worst:.3e} against its largest element {largest:.3e}",
+            a.symbol
+        );
+    }
 }
 
 #[test]

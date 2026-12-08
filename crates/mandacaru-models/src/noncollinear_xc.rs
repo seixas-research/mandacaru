@@ -19,13 +19,33 @@
 //! carried to the channels.
 //!
 //! Atomic units: densities in Bohr^-3, potentials in Hartree.
-use super::grid_xc::{self, Stencil};
+use super::grid_xc::{self, GridReal, RunningSum, Stencil};
 use super::{
     functional, invalid,
     noncollinear_gga::{self, Fields, Partials, Semilocal},
     nonlocal,
 };
+use crate::frame_clamp::{Clamp, DENSITY_NOISE};
 use mandacaru_math::{product, Buffer, Context, Result, SpatialGrid};
+use nalgebra::RealField;
+
+/// The indicators of the unclamped branches of the frame densities `raw_p`, `raw_m` of a state of
+/// charge density `n`: the gradient layer's rule, a value within round-off of zero (a band of
+/// `DENSITY_NOISE * |n|`, on either side) keeps its slope (see [`noncollinear_gga`]). A positive
+/// value is unclamped under either rule, but a value that is negative within the band is cut under
+/// the plain clamp and kept here, so the shares change at those points. The total density `T` they
+/// weight is unchanged: it adds the plain positive parts of the frame densities, which differ from
+/// the zeroed ones by at most the band.
+///
+/// The clamp is decided in float64 from the values (`Real::report`), a float64 island of the
+/// float32 grid layer (the result is 0 or 1 or a share between, rounded once into `T`).
+fn frame_indicators<T: GridReal>(raw_p: T, raw_m: T, n: T) -> (T, T) {
+    let noise = DENSITY_NOISE * n.report().abs();
+    (
+        T::constant(Clamp::of_density(raw_p.report(), noise).indicator()),
+        T::constant(Clamp::of_density(raw_m.report(), noise).indicator()),
+    )
+}
 
 /// The energy and the four Pauli-channel potentials (`[v_0 | v_x | v_y | v_z]`) of a spinor
 /// state.
@@ -38,83 +58,77 @@ pub struct Evaluation {
 /// the gradients themselves (the crystal stress): `gradients` and `flux` are `[channel][axis][n]`
 /// of the four Pauli channels and, with rVV10, a fifth channel, the total density `T` the
 /// nonlocal correlation sees and its flux; `None` for LDA.
-pub struct Lifted {
-    pub energy: f64,
-    pub potentials: Buffer<f64>,
-    pub gradients: Option<Buffer<f64>>,
-    pub flux: Option<Buffer<f64>>,
+pub struct Lifted<T = f64> {
+    pub energy: T,
+    pub potentials: Buffer<T>,
+    pub gradients: Option<Buffer<T>>,
+    pub flux: Option<Buffer<T>>,
     /// The density `T` and `|grad T|^2` the rVV10 correlation was evaluated on.
-    pub nonlocal_source: Option<nonlocal::Source>,
+    pub nonlocal_source: Option<nonlocal::Source<T>>,
 }
 
 /// The total density `T` of the rVV10 block, its gradient and flux (`[axis][n]`).
-struct Rvv10Fields {
-    slope: Buffer<f64>,
-    flux: Buffer<f64>,
-    source: nonlocal::Source,
+struct Rvv10Fields<T = f64> {
+    slope: Buffer<T>,
+    flux: Buffer<T>,
+    source: nonlocal::Source<T>,
 }
 
 /// The rVV10 correlation of a spinor state: the total density the collinear evaluation sees and
 /// its gradient by `op`, its potential carried to the channels of `potentials` (`[4][n]`), and
 /// the fields it was evaluated on.
-fn rvv10_block<G: grid_xc::GradientOperator>(
+fn rvv10_block<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ctx: &Context,
     grid: &SpatialGrid,
     op: &mut G,
-    fields: &[f64],
+    fields: &[T],
     n: usize,
     b: f64,
-    potentials: &mut [f64],
-) -> Result<(f64, Rvv10Fields)> {
+    potentials: &mut [T],
+) -> Result<(T, Rvv10Fields<T>)> {
     // The nonlocal correlation of the total density the engine's collinear evaluation sees,
     // the sum of the two clamped frame densities `T = max((n + |m|) / 2, 0) + max((n - |m|) / 2,
     // 0)` (`n` wherever both are positive), with `sigma = |grad T|^2` (zero under the weight
     // cutoff). Its potential and flux are those of `T`, carried to the channels by `dT / dn`
     // and `dT / dm`.
-    let (mut total, mut sigma) = (ctx.allocate::<f64>(n)?, ctx.allocate::<f64>(n)?);
-    let mut share = ctx.allocate::<f64>(2 * n)?;
+    let (mut total, mut sigma) = (ctx.allocate::<T>(n)?, ctx.allocate::<T>(n)?);
+    let mut share = ctx.allocate::<T>(2 * n)?;
+    let (half, two) = (T::constant(0.5), T::constant(2.));
     for k in 0..n {
         let mu = (1..4)
-            .map(|a| fields[a * n + k].powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let rho = fields[k].max(0.);
-        let (raw_p, raw_m) = (0.5 * (rho + mu), 0.5 * (rho - mu));
-        total.as_mut_slice()[k] = raw_p.max(0.) + raw_m.max(0.);
-        let (ind_p, ind_m) = (f64::from(raw_p >= 0.), f64::from(raw_m >= 0.));
-        share.as_mut_slice()[k] = 0.5 * (ind_p + ind_m);
-        share.as_mut_slice()[n + k] = 0.5 * (ind_p - ind_m);
+            .map(|a| fields[a * n + k] * fields[a * n + k])
+            .sum::<T>()
+            .root();
+        let rho = RealField::max(fields[k], T::ZERO);
+        let (raw_p, raw_m) = (half * (rho + mu), half * (rho - mu));
+        total.as_mut_slice()[k] = RealField::max(raw_p, T::ZERO) + RealField::max(raw_m, T::ZERO);
+        let (ind_p, ind_m) = frame_indicators(raw_p, raw_m, fields[k]);
+        share.as_mut_slice()[k] = half * (ind_p + ind_m);
+        share.as_mut_slice()[n + k] = half * (ind_p - ind_m);
     }
-    let mut slope = ctx.allocate::<f64>(product(&[3, n])?)?;
+    let mut slope = ctx.allocate::<T>(product(&[3, n])?)?;
     grid_xc::field_gradients(op, total.as_slice(), 1, n, slope.as_mut_slice())?;
     for k in 0..n {
-        if total.as_slice()[k] > noncollinear_gga::WEIGHT_CUTOFF {
-            sigma.as_mut_slice()[k] = (0..3).map(|i| slope.as_slice()[i * n + k].powi(2)).sum();
+        if total.as_slice()[k] > T::WEIGHT_CUTOFF {
+            sigma.as_mut_slice()[k] = (0..3)
+                .map(|i| slope.as_slice()[i * n + k] * slope.as_slice()[i * n + k])
+                .sum();
         }
     }
-    let terms = nonlocal::evaluate(
-        ctx,
-        grid,
-        total.as_slice(),
-        sigma.as_slice(),
-        nonlocal::Options {
-            b,
-            ..Default::default()
-        },
-    )?;
+    let terms = T::nonlocal(ctx, grid, total.as_slice(), sigma.as_slice(), b)?;
     let mut v_total = ctx.copy_slice(terms.density.as_slice())?;
-    let mut total_flux = ctx.allocate::<f64>(product(&[3, n])?)?;
+    let mut total_flux = ctx.allocate::<T>(product(&[3, n])?)?;
     for axis in 0..3 {
         for k in 0..n {
-            let weighted = total.as_slice()[k] > noncollinear_gga::WEIGHT_CUTOFF;
+            let weighted = total.as_slice()[k] > T::WEIGHT_CUTOFF;
             total_flux.as_mut_slice()[axis * n + k] = if weighted {
-                2. * terms.sigma.as_slice()[k] * slope.as_slice()[axis * n + k]
+                two * terms.sigma.as_slice()[k] * slope.as_slice()[axis * n + k]
             } else {
-                0.
+                T::ZERO
             };
         }
     }
-    let mut work = ctx.allocate::<f64>(n)?;
+    let mut work = ctx.allocate::<T>(n)?;
     grid_xc::subtract_divergence(
         op,
         total_flux.as_slice(),
@@ -127,10 +141,10 @@ fn rvv10_block<G: grid_xc::GradientOperator>(
         let v = v_total.as_slice()[k];
         potentials[k] += v * share.as_slice()[k];
         let mu = (1..4)
-            .map(|a| fields[a * n + k].powi(2))
-            .sum::<f64>()
-            .sqrt();
-        if mu > 0. {
+            .map(|a| fields[a * n + k] * fields[a * n + k])
+            .sum::<T>()
+            .root();
+        if mu > T::ZERO {
             for a in 0..3 {
                 potentials[(a + 1) * n + k] +=
                     v * share.as_slice()[n + k] * fields[(a + 1) * n + k] / mu;
@@ -155,26 +169,26 @@ fn rvv10_block<G: grid_xc::GradientOperator>(
 pub type SpinorMetaResponse = (Buffer<f64>, Buffer<f64>, Buffer<f64>);
 
 /// Optional cached GGA slopes, flux, and nonlocal rVV10 source.
-type PackagedFields = (
-    Option<Buffer<f64>>,
-    Option<Buffer<f64>>,
-    Option<nonlocal::Source>,
+type PackagedFields<T = f64> = (
+    Option<Buffer<T>>,
+    Option<Buffer<T>>,
+    Option<nonlocal::Source<T>>,
 );
 
 /// and the rVV10 source.
-fn package(
+fn package<T: GridReal>(
     ctx: &Context,
     keep: bool,
-    slopes: Buffer<f64>,
-    flux: Buffer<f64>,
-    nonlocal: Option<Rvv10Fields>,
-) -> Result<PackagedFields> {
+    slopes: Buffer<T>,
+    flux: Buffer<T>,
+    nonlocal: Option<Rvv10Fields<T>>,
+) -> Result<PackagedFields<T>> {
     Ok(match (keep, nonlocal) {
         (false, _) => (None, None, None),
         (true, None) => (Some(slopes), Some(flux), None),
         (true, Some(rvv10)) => {
-            let join = |a: &[f64], b: &[f64]| -> Result<Buffer<f64>> {
-                let mut out = ctx.allocate::<f64>(a.len() + b.len())?;
+            let join = |a: &[T], b: &[T]| -> Result<Buffer<T>> {
+                let mut out = ctx.allocate::<T>(a.len() + b.len())?;
                 out.as_mut_slice()[..a.len()].copy_from_slice(a);
                 out.as_mut_slice()[a.len()..].copy_from_slice(b);
                 Ok(out)
@@ -217,42 +231,42 @@ fn subtract_divergence(
 
 /// The sixteen quantities at point `k`: `fields` is `[4][n]`, `slopes` is `[channel][axis][n]` or
 /// empty for a functional without gradients.
-fn point_fields(fields: &[f64], slopes: &[f64], n: usize, k: usize) -> Fields {
+fn point_fields<T: GridReal>(fields: &[T], slopes: &[T], n: usize, k: usize) -> Fields {
     let slope = |c: usize, axis: usize| {
         if slopes.is_empty() {
             0.
         } else {
-            slopes[(c * 3 + axis) * n + k]
+            slopes[(c * 3 + axis) * n + k].report()
         }
     };
     Fields {
-        n: fields[k],
-        m: std::array::from_fn(|a| fields[(a + 1) * n + k]),
+        n: fields[k].report(),
+        m: std::array::from_fn(|a| fields[(a + 1) * n + k].report()),
         grad_n: std::array::from_fn(|i| slope(0, i)),
         grad_m: std::array::from_fn(|i| std::array::from_fn(|a| slope(a + 1, i))),
     }
 }
 
 /// Writes the partials of point `k` into the potential and flux arrays (`[channel][axis][n]`).
-fn store(out: &Partials, potentials: &mut [f64], flux: &mut [f64], n: usize, k: usize) {
-    potentials[k] = out.n;
+fn store<T: GridReal>(out: &Partials, potentials: &mut [T], flux: &mut [T], n: usize, k: usize) {
+    potentials[k] = T::constant(out.n);
     for a in 0..3 {
-        potentials[(a + 1) * n + k] = out.m[a];
+        potentials[(a + 1) * n + k] = T::constant(out.m[a]);
     }
     if flux.is_empty() {
         return;
     }
     for i in 0..3 {
-        flux[i * n + k] = out.flux_n[i];
+        flux[i * n + k] = T::constant(out.flux_n[i]);
         for a in 0..3 {
-            flux[((a + 1) * 3 + i) * n + k] = out.flux_m[i][a];
+            flux[((a + 1) * 3 + i) * n + k] = T::constant(out.flux_m[i][a]);
         }
     }
 }
 
-fn check(grid: &SpatialGrid, fields: &[f64]) -> Result<usize> {
+fn check<T: GridReal>(grid: &SpatialGrid, fields: &[T]) -> Result<usize> {
     let n = grid.index.points();
-    if fields.len() != product(&[4, n])? || fields.iter().any(|v| !v.is_finite()) {
+    if fields.len() != product(&[4, n])? || fields.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the noncollinear exchange-correlation needs four finite Pauli-channel fields",
         ));
@@ -267,11 +281,11 @@ const BLOCK: usize = 2048;
 /// The partials at the points `range`, in point order, on the context's workers
 /// ([`Context::map_independent`]: each point is independent and pure, so a point's partials do not
 /// depend on which worker took it, and an error is that of the smallest failing point).
-fn evaluate_points(
+fn evaluate_points<T: GridReal>(
     ctx: &Context,
     point: &Semilocal,
-    fields: &[f64],
-    slopes: &[f64],
+    fields: &[T],
+    slopes: &[T],
     n: usize,
     range: std::ops::Range<usize>,
 ) -> Result<Vec<Partials>> {
@@ -307,15 +321,21 @@ pub fn evaluate(
 
 /// [`evaluate`] with the gradient operator `op` (the molecular [`Stencil`] or a crystal's
 /// spectral derivative); `keep` returns the gradients, the flux and the rVV10 source.
-pub fn evaluate_on<G: grid_xc::GradientOperator>(
+///
+/// The grid layer is written over the real type `T` of the fields: the arrays, the gradients, the
+/// sums and the potentials are `T`. The point reduction (`noncollinear_gga::evaluate`, with its
+/// regimes and thresholds tuned in float64) is a float64 island of the float32 instance: the
+/// sixteen quantities of a point are read as float64, and its partials are rounded once into
+/// `T`.
+pub fn evaluate_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ctx: &Context,
     grid: &SpatialGrid,
     op: &mut G,
-    fields: &[f64],
+    fields: &[T],
     name: &str,
     relativistic: bool,
     keep: bool,
-) -> Result<Lifted> {
+) -> Result<Lifted<T>> {
     let n = check(grid, fields)?;
     let definition = functional(name)?;
     if !definition.semilocal.noncollinear() {
@@ -326,25 +346,25 @@ pub fn evaluate_on<G: grid_xc::GradientOperator>(
     let point = Semilocal::new(name, relativistic)?;
     let gradient = definition.semilocal.gradient();
     let slopes = if gradient {
-        let mut out = ctx.allocate::<f64>(product(&[12, n])?)?;
+        let mut out = ctx.allocate::<T>(product(&[12, n])?)?;
         grid_xc::field_gradients(op, fields, 4, n, out.as_mut_slice())?;
         out
     } else {
-        ctx.allocate::<f64>(0)?
+        ctx.allocate::<T>(0)?
     };
-    let mut potentials = ctx.allocate::<f64>(product(&[4, n])?)?;
-    let mut flux = ctx.allocate::<f64>(if gradient { product(&[12, n])? } else { 0 })?;
-    let mut energy = 0.;
+    let mut potentials = ctx.allocate::<T>(product(&[4, n])?)?;
+    let mut flux = ctx.allocate::<T>(if gradient { product(&[12, n])? } else { 0 })?;
+    let mut sum = RunningSum::<T>::new();
     for first in (0..n).step_by(BLOCK) {
         let last = (first + BLOCK).min(n);
         let outs = evaluate_points(ctx, &point, fields, slopes.as_slice(), n, first..last)?;
         // In point order, as the serial loop: the energy is the same sum whatever the workers.
         for (k, out) in (first..last).zip(&outs) {
-            energy += out.energy;
+            sum.add(T::constant(out.energy));
             store(out, potentials.as_mut_slice(), flux.as_mut_slice(), n, k);
         }
     }
-    energy *= grid.index.dv();
+    let mut energy = sum.value() * T::constant(grid.index.dv());
     let mut nonlocal = None;
     if let Some(b) = definition.nonlocal_b {
         let (e, fields_rvv10) =
@@ -353,7 +373,7 @@ pub fn evaluate_on<G: grid_xc::GradientOperator>(
         nonlocal = Some(fields_rvv10);
     }
     if gradient {
-        let mut work = ctx.allocate::<f64>(n)?;
+        let mut work = ctx.allocate::<T>(n)?;
         grid_xc::subtract_divergence(
             op,
             flux.as_slice(),
@@ -378,13 +398,13 @@ pub fn evaluate_on<G: grid_xc::GradientOperator>(
 /// (`[v_0 | v_m]`, the flux divergence subtracted when asked), the four kinetic potentials
 /// (`[v_tau0 | v_T]`), and the Pauli gradients and fluxes (`[channel][axis][n]`; the rVV10 total
 /// density a fifth channel) with the rVV10 source.
-pub struct MetaLifted {
-    pub energy: f64,
-    pub potentials: Buffer<f64>,
-    pub kinetic: Buffer<f64>,
-    pub gradients: Buffer<f64>,
-    pub flux: Buffer<f64>,
-    pub nonlocal_source: Option<nonlocal::Source>,
+pub struct MetaLifted<T = f64> {
+    pub energy: T,
+    pub potentials: Buffer<T>,
+    pub kinetic: Buffer<T>,
+    pub gradients: Buffer<T>,
+    pub flux: Buffer<T>,
+    pub nonlocal_source: Option<nonlocal::Source<T>>,
 }
 
 /// The noncollinear meta-GGA (r2SCAN, r2SCAN+rVV10) on the Pauli fields `fields` (`[n | m]`) and
@@ -394,14 +414,17 @@ pub struct MetaLifted {
 /// derivative). With `divergence` the potentials take `- div flux` by `op`; without it the caller
 /// contracts the returned flux (the molecule's orbital-product gradients). The rVV10 part is the
 /// GGA lift's: the total density, its gradient and divergence by `op`.
-pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
+///
+/// Written over the real type `T` as [`evaluate_on`] is; the four-branch point reduction
+/// (`noncollinear_meta::evaluate`) is a float64 island of the float32 instance.
+pub fn evaluate_meta_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ctx: &Context,
     grid: &SpatialGrid,
     op: &mut G,
-    (fields, tau, supplied): (&[f64], &[f64], Option<&[f64]>),
+    (fields, tau, supplied): (&[T], &[T], Option<&[T]>),
     name: &str,
     (relativistic, divergence): (bool, bool),
-) -> Result<MetaLifted> {
+) -> Result<MetaLifted<T>> {
     let n = check(grid, fields)?;
     let definition = functional(name)?;
     if !definition.semilocal.meta() {
@@ -409,14 +432,14 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
             "the noncollinear meta-GGA lift is defined for r2scan and r2scan+rvv10",
         ));
     }
-    if tau.len() != 4 * n || tau.iter().any(|v| !v.is_finite()) {
+    if tau.len() != 4 * n || tau.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the noncollinear meta-GGA needs four finite kinetic channels",
         ));
     }
     let slopes = match supplied {
         Some(given) => {
-            if given.len() != 12 * n || given.iter().any(|v| !v.is_finite()) {
+            if given.len() != 12 * n || given.iter().any(|v| !v.is_finite_value()) {
                 return Err(invalid(
                     "the supplied Pauli gradients are four channels of three finite axes",
                 ));
@@ -424,15 +447,15 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
             ctx.copy_slice(given)?
         }
         None => {
-            let mut out = ctx.allocate::<f64>(product(&[12, n])?)?;
+            let mut out = ctx.allocate::<T>(product(&[12, n])?)?;
             grid_xc::field_gradients(op, fields, 4, n, out.as_mut_slice())?;
             out
         }
     };
-    let mut potentials = ctx.allocate::<f64>(product(&[4, n])?)?;
-    let mut kinetic = ctx.allocate::<f64>(product(&[4, n])?)?;
-    let mut flux = ctx.allocate::<f64>(product(&[12, n])?)?;
-    let mut energy = 0.;
+    let mut potentials = ctx.allocate::<T>(product(&[4, n])?)?;
+    let mut kinetic = ctx.allocate::<T>(product(&[4, n])?)?;
+    let mut flux = ctx.allocate::<T>(product(&[12, n])?)?;
+    let mut sum = RunningSum::<T>::new();
     let slope = slopes.as_slice();
     for first in (0..n).step_by(BLOCK) {
         let last = (first + BLOCK).min(n);
@@ -445,22 +468,22 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
         })?;
         // In point order, as the serial loop: the energy is the same sum whatever the workers.
         for (k, out) in (first..last).zip(&outs) {
-            energy += out.energy;
-            potentials.as_mut_slice()[k] = out.n;
-            kinetic.as_mut_slice()[k] = out.tau;
+            sum.add(T::constant(out.energy));
+            potentials.as_mut_slice()[k] = T::constant(out.n);
+            kinetic.as_mut_slice()[k] = T::constant(out.tau);
             for a in 0..3 {
-                potentials.as_mut_slice()[(a + 1) * n + k] = out.m[a];
-                kinetic.as_mut_slice()[(a + 1) * n + k] = out.t[a];
+                potentials.as_mut_slice()[(a + 1) * n + k] = T::constant(out.m[a]);
+                kinetic.as_mut_slice()[(a + 1) * n + k] = T::constant(out.t[a]);
             }
             for i in 0..3 {
-                flux.as_mut_slice()[i * n + k] = out.flux_n[i];
+                flux.as_mut_slice()[i * n + k] = T::constant(out.flux_n[i]);
                 for a in 0..3 {
-                    flux.as_mut_slice()[((a + 1) * 3 + i) * n + k] = out.flux_m[i][a];
+                    flux.as_mut_slice()[((a + 1) * 3 + i) * n + k] = T::constant(out.flux_m[i][a]);
                 }
             }
         }
     }
-    energy *= grid.index.dv();
+    let mut energy = sum.value() * T::constant(grid.index.dv());
     let mut nonlocal = None;
     if let Some(b) = definition.nonlocal_b {
         let (e, fields_rvv10) =
@@ -469,7 +492,7 @@ pub fn evaluate_meta_on<G: grid_xc::GradientOperator>(
         nonlocal = Some(fields_rvv10);
     }
     if divergence {
-        let mut work = ctx.allocate::<f64>(n)?;
+        let mut work = ctx.allocate::<T>(n)?;
         grid_xc::subtract_divergence(
             op,
             flux.as_slice(),
@@ -723,21 +746,21 @@ impl SpinorMetaKernel {
 }
 
 /// The twenty quantities at point `k` of the Pauli layouts.
-fn meta_point(
-    fields: &[f64],
-    tau: &[f64],
-    slopes: &[f64],
+fn meta_point<T: GridReal>(
+    fields: &[T],
+    tau: &[T],
+    slopes: &[T],
     n: usize,
     k: usize,
 ) -> super::noncollinear_meta::MetaFields {
-    let at = |c: usize, i: usize| slopes[(c * 3 + i) * n + k];
+    let at = |c: usize, i: usize| slopes[(c * 3 + i) * n + k].report();
     super::noncollinear_meta::MetaFields {
-        n: fields[k],
-        m: std::array::from_fn(|a| fields[(a + 1) * n + k]),
+        n: fields[k].report(),
+        m: std::array::from_fn(|a| fields[(a + 1) * n + k].report()),
         grad_n: std::array::from_fn(|i| at(0, i)),
         grad_m: std::array::from_fn(|i| std::array::from_fn(|a| at(a + 1, i))),
-        tau: tau[k],
-        t: std::array::from_fn(|a| tau[(a + 1) * n + k]),
+        tau: tau[k].report(),
+        t: std::array::from_fn(|a| tau[(a + 1) * n + k].report()),
     }
 }
 
@@ -765,7 +788,7 @@ impl Rvv10Kernel {
             let rho = fields[k].max(0.);
             let (raw_p, raw_m) = (0.5 * (rho + mu), 0.5 * (rho - mu));
             total.as_mut_slice()[k] = raw_p.max(0.) + raw_m.max(0.);
-            let (ind_p, ind_m) = (f64::from(raw_p >= 0.), f64::from(raw_m >= 0.));
+            let (ind_p, ind_m) = frame_indicators(raw_p, raw_m, fields[k]);
             share.as_mut_slice()[k] = 0.5 * (ind_p + ind_m);
             let sm = 0.5 * (ind_p - ind_m);
             share.as_mut_slice()[n + k] = sm;
@@ -1202,6 +1225,28 @@ mod tests {
             fields[3 * n + k] = 0.09 * env * (0.5 * z + 0.2 * seed).cos();
         }
         fields
+    }
+
+    /// A fully polarized state, `|m|` a few ulp off `n` on either side: the frame density
+    /// `(n - |m|) / 2` is a rounding of either sign, and the shares of the rVV10 chain rule must
+    /// not depend on it (the plain clamp cut the negative ones and kept the positive ones).
+    #[test]
+    fn the_shares_of_a_rounded_frame_density_do_not_depend_on_the_sign_of_the_rounding() {
+        let n = 0.3_f64;
+        let ulp = |k: i64| f64::from_bits((n.to_bits() as i64 + k) as u64);
+        for k in -4..=4 {
+            let mu = ulp(k);
+            let (raw_p, raw_m) = (0.5 * (n + mu), 0.5 * (n - mu));
+            assert_eq!(frame_indicators(raw_p, raw_m, n), (1., 1.), "{k} ulp");
+            // the band is relative to `|n|`: the same state with the sign of the charge flipped
+            assert_eq!(frame_indicators(raw_p, raw_m, -n), (1., 1.), "{k} ulp, -n");
+        }
+        // `|m|` above `n` by `1e-3` of it is a clearly negative minority density: cut off.
+        let mu = n * (1. + 1e-3);
+        assert_eq!(
+            frame_indicators(0.5 * (n + mu), 0.5 * (n - mu), n),
+            (1., 0.)
+        );
     }
 
     #[test]

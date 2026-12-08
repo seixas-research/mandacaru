@@ -96,12 +96,19 @@ fn grid_overlap_samples(
         ComplexSamples::Float64(buf) => {
             mandacaru_math::gemm::complex_gram(buf.as_slice(), points, functions, dv)
         }
-        ComplexSamples::Float32(buf) => {
-            mandacaru_math::gemm::complex_gram_f32(buf.as_slice(), points, functions, dv)
-        }
+        ComplexSamples::Float32(buf) => mandacaru_math::gemm::complex_gram_f32(
+            ctx,
+            buf.as_slice(),
+            points,
+            functions,
+            dv as f32,
+        )
+        .map(|gram| gram.map(|v| Complex64::new(f64::from(v.re), f64::from(v.im)))),
         ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
             let block = points.min(TILE);
-            let mut scratch = ctx.allocate::<Complex64>(samples.scratch_len(functions, block))?;
+            let mut scratch = ctx.allocate::<Complex64>(ComplexTiles::<f64>::scratch_len(
+                samples, functions, block,
+            ))?;
             let mut out = DMatrix::<Complex64>::zeros(functions, functions);
             for start in (0..points).step_by(block) {
                 let count = block.min(points - start);

@@ -1,4 +1,4 @@
-//! The analytic nuclear gradient of a variational state on a PAW-LCAO reference (MG-ZA).
+//! The analytic nuclear gradient of a variational state on a PAW-LCAO reference.
 //!
 //! With the state's reduced density matrices held fixed, the energy is
 //! `E(R) = sum gamma_pq h_pq + 1/2 sum Gamma_pqrs <pq|rs> + E_nn` in the model orbitals; the frozen

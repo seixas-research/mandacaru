@@ -1,5 +1,5 @@
 //! The Bethe-Salpeter equation of an insulating crystal on its Kohn-Sham states, in the
-//! Tamm-Dancoff approximation (`TDDFT_PLAN.md`, section 4.2, stage T5b): bound excitons and the
+//! Tamm-Dancoff approximation: bound excitons and the
 //! excitonic `epsilon(omega)` at `q -> 0`.
 //!
 //! The transitions `t = (k, v, c)` of a window of valence and conduction bands on the whole
@@ -19,7 +19,7 @@
 //! Triplets drop `K^x`. With the direct term written this way `H` is Hermitian by the symmetry
 //! of `W` alone; the assembled matrix's anti-Hermitian residual is reported.
 //!
-//! **Spinor crystals** (T8, with or without spin-orbit coupling): the transitions are spinor
+//! **Spinor crystals** (with or without spin-orbit coupling): the transitions are spinor
 //! pairs, `g = 1`, every pair density is the charge density `psi_a^dagger psi_b`, summed over the
 //! two components, and the dipoles carry the spin-orbit velocity ([`super::momentum`]). There is
 //! no triplet apart: `spin='singlet'` is the whole operator, and on a Kramers-unpolarized crystal
@@ -27,20 +27,20 @@
 //!
 //! **The `q = 0` head.** The `G = G' = 0` element of `W(0)` is the mean of
 //! `4 pi / (q . eps_M . q)` over the mesh's mini-zone ([`head_average`]), with `eps_M` the static
-//! macroscopic tensor of the same states with local fields (T5a, every band, the screening
+//! macroscopic tensor of the same states with local fields (the dielectric function of [`super::dielectric`], every band, the screening
 //! cutoff); the wings of `W(0)` are dropped and its body is the inverse of the body alone. At
 //! the other mesh vectors (and on every diagonal `G`) `W_GG(p) = eps^-1_GG(p) <4 pi / |q + G|^2>`,
 //! the mean over the mini-zone cell around `p + G` ([`interaction::cell_average`]): the mesh sum
-//! integrates the Coulomb singularity cell by cell (gate E3).
+//! integrates the Coulomb singularity cell by cell.
 //!
-//! **The spectrum.** With `h^a_t = P^a_vc / (e_c - e_v)` the k . p dipoles of T5a and
+//! **The spectrum.** With `h^a_t = P^a_vc / (e_c - e_v)` the k . p dipoles of the dielectric function and
 //! `o^a_l = sum_t h^a_t A^l_t` for each exciton `(E_l, A^l)`,
 //!
 //! ```text
 //! eps^{ab}(z) = delta_ab - 4 pi s sum_l [ o^a_l o^b_l^* / (z - E_l) - o^a_l^* o^b_l / (z + E_l) ],
 //! ```
 //!
-//! `s = g / (N_k Omega)`: with `K^d = 0` it is T5a's local-field tensor in the Tamm-Dancoff
+//! `s = g / (N_k Omega)`: with `K^d = 0` it is the local-field tensor of the dielectric function in the Tamm-Dancoff
 //! approximation, and with `K^x = 0` too its independent-particle tensor.
 //!
 //! **The coupling form** (`Request::coupling`, `approximation="casida"`): the resonant
@@ -52,15 +52,15 @@
 //! A'_{tt'}        = D_t delta + s sum_G rho_cv(G)^* v(G) rho_c'v'(G) - conj(K^d_{tt'})
 //! ```
 //!
-//! (the exchange from both orders of T5a's columns, the direct term from the screening code's
+//! (the exchange from both orders of the columns of the dielectric function's pair densities, the direct term from the screening code's
 //! pair densities across `k' = k + p`). `M = [[A, B], [B^dagger, A']]` is Hermitian and the
 //! operator is `diag(1, -1) M`; with `M` positive definite (`M = L L^dagger`) its eigenvalues are
 //! those of the Hermitian `L^dagger diag(1, -1) L`, `n` positive and `n` negative, with
 //! eigenvectors `Z = diag(1, -1) L u / sqrt|E|` (`Z^dagger diag(1, -1) Z = sign E`). Every
 //! eigenpair enters the tensor, `chi^{ab}(z) = s sum_l sign(E_l) o^a_l o^b_l^* / (z - E_l)` with
 //! `o_l = sum_t (h_t Z_tl + h~_t Z_{n+t,l})` and `h~` the head rows of `rho_cv`. Dense only, up
-//! to [`COUPLING_LIMIT`] transitions. With the exchange alone it is T5a's Dyson equation (gate
-//! E1, against [`coupled_tensor`], the Woodbury form of the same equation). Below [`DENSE_LIMIT`]
+//! to [`COUPLING_LIMIT`] transitions. With the exchange alone it is the Dyson equation of the dielectric function
+//! (checked against [`coupled_tensor`], the Woodbury form of the same equation). Below [`DENSE_LIMIT`]
 //! transitions `H` is diagonalized whole; above it the lowest excitons come from Davidson on the
 //! real form `[[Re H, -Im H], [Im H, Re H]]` (each root twice, then a complex Rayleigh-Ritz step),
 //! and the spectrum from the Lanczos recursion of [`mandacaru_math::lanczos`] from each dipole
@@ -74,7 +74,7 @@
 //! operator); on an unpolarized crystal solved spin-polarized its roots are the singlets and the
 //! triplets, each once. Each channel takes its own default window (every band).
 //!
-//! Refused here besides T5a's refusals: `spin='triplet'` on a spinor or spin-polarized crystal, a
+//! Refused here besides the refusals of the dielectric function: `spin='triplet'` on a spinor or spin-polarized crystal, a
 //! window wider than the memory budget for the explicit `H`.
 use super::{
     super::{
@@ -160,7 +160,7 @@ impl Spin {
 /// What the Bethe-Salpeter operator is built from, in atomic units.
 #[derive(Clone, Debug)]
 pub struct Request {
-    /// `Bse` (exchange and direct), `Hartree` (exchange only: T5a's local fields in the
+    /// `Bse` (exchange and direct), `Hartree` (exchange only: the local fields of the dielectric function in the
     /// Tamm-Dancoff approximation) or `Independent` (neither).
     pub kernel: Kernel,
     pub spin: Spin,
@@ -231,6 +231,8 @@ pub struct Operator {
     pub residual: f64,
     /// The blocks of the coupling form, when requested.
     pub coupling: Option<Coupling>,
+    /// The context the operator was built in: its solvers run on that context's workers.
+    context: mandacaru_math::Context,
     _memory: mandacaru_math::Reservation,
 }
 
@@ -364,7 +366,9 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
     let n = pairs.energies.len();
     let nk = mesh.points();
     let bytes = |n: usize| -> Result<usize> {
-        let tda = product(&[n, n, 16, 3])?;
+        // `H` and two more copies; the dense solve holds about five more (the planes of the
+        // tridiagonal reduction and of the eigenvectors, then the products of its check).
+        let tda = product(&[n, n, 16, if n <= DENSE_LIMIT { 8 } else { 3 }])?;
         if request.coupling {
             if n <= COUPLING_LIMIT {
                 tda.checked_add(product(&[2 * n, 2 * n, 16, 6])?)
@@ -573,6 +577,7 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
         volume: pairs.volume,
         residual: pairs.residual,
         coupling,
+        context: ctx.clone(),
         _memory: memory,
     })
 }
@@ -979,7 +984,7 @@ pub fn contract(
         return Err(invalid("the direct term's pair densities do not match W"));
     }
     // Serial products (nalgebra's loops, not the platform multiply), so a block's bits depend
-    // neither on the lane that computes it nor on the thread count (gate E7).
+    // neither on the lane that computes it nor on the thread count.
     let screened = screened * conduction;
     let pairs = valence.adjoint() * screened;
     Ok(DMatrix::from_fn(nv * nc, nv * nc, |i, j| {
@@ -1094,12 +1099,22 @@ impl Symmetric for RealForm<'_> {
 impl Operator {
     /// Every exciton, by a dense diagonalization.
     pub fn dense(&self) -> Result<Excitons> {
-        solve_dense(&self.hamiltonian)
+        self.context.run(|| solve_dense(&self.hamiltonian))
     }
 
     /// The `roots` lowest excitons: dense up to [`DENSE_LIMIT`] transitions, else
     /// [`solve_davidson`] with residuals below `tolerance` in at most `max_iterations` steps.
     pub fn lowest(&self, roots: usize, tolerance: f64, max_iterations: usize) -> Result<Excitons> {
+        self.context
+            .run(|| self.lowest_roots(roots, tolerance, max_iterations))
+    }
+
+    fn lowest_roots(
+        &self,
+        roots: usize,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<Excitons> {
         let n = self.energies.len();
         if roots == 0 || roots > n {
             return Err(invalid(format!(
@@ -1136,6 +1151,10 @@ impl Operator {
     /// their `X` and `Y`, and every eigenpair for the tensor. Refuses an operator built without
     /// the coupling blocks, and an `M` that is not positive definite (an unstable reference).
     pub fn coupled(&self) -> Result<Excitons> {
+        self.context.run(|| self.coupled_roots())
+    }
+
+    fn coupled_roots(&self) -> Result<Excitons> {
         let Some(coupling) = &self.coupling else {
             return Err(invalid(
                 "the operator was built in the Tamm-Dancoff approximation (Request::coupling)",
@@ -1199,6 +1218,16 @@ impl Operator {
     /// The `roots` lowest positive excitons of the coupling form via a structure-preserving
     /// pseudo-Hermitian Davidson iteration on `(V_X, V_Y)`.
     pub fn coupled_davidson(
+        &self,
+        roots: usize,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<Excitons> {
+        self.context
+            .run(|| self.coupled_davidson_roots(roots, tolerance, max_iterations))
+    }
+
+    fn coupled_davidson_roots(
         &self,
         roots: usize,
         tolerance: f64,
@@ -1660,7 +1689,7 @@ impl Haydock {
 /// The full (coupling) form of the exchange-only equation, dense: `eps^{ab}(z)` from
 /// `R (Lambda0(z) - K)^-1 R^dagger s` over both orders of every transition of `pairs`, with
 /// `Lambda0 = diag(z - D, -(z + D))` and `K = s R^dagger v R` on the local-field rows. By the
-/// Woodbury identity this is the Dyson equation of `pairs.tensor` (gate E1): the oracle of the
+/// Woodbury identity this is the Dyson equation of `pairs.tensor`: the oracle of the
 /// coupling form's exchange, one linear solve per frequency, not a route to results.
 pub fn coupled_tensor(pairs: &Pairs, z: C64) -> Result<[[C64; 3]; 3]> {
     let n = pairs.energies.len();

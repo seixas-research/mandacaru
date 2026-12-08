@@ -6,6 +6,7 @@
 
 use crate::format::repr;
 use crate::methods::Capability;
+use crate::ranks;
 use crate::request;
 use crate::RequestError;
 use mandacaru_math::units::{self, energy_factor, EnergyConversion, Quantity};
@@ -58,10 +59,29 @@ pub struct RunValidation<'a> {
     pub bands_workers: usize,
     pub exxdiv_treatment: &'a str,
     pub xc: &'a str,
+    /// The ranks of the launch this process belongs to (one when it is alone).
+    pub ranks: usize,
 }
 
-/// Validates `run()` preconditions and resolves the execution route.
+/// Validates `run()` preconditions and resolves the execution route; on a group of ranks the
+/// route must also be one that runs distributed ([`ranks::refuse_unrouted`]).
 pub fn validate_run(v: &RunValidation<'_>) -> Result<RunRoute, RequestError> {
+    let route = resolve_route(v)?;
+    ranks::refuse_unrouted(&ranks::RankRoute {
+        ranks: v.ranks,
+        route,
+        method: v.capability.name,
+        solver: v.capability.solver,
+        quantum: v.capability.quantum,
+        objective: v.capability.objective,
+        kpts_workers: v.kpts_workers,
+        bands_workers: v.bands_workers,
+        shots: v.shots,
+    })?;
+    Ok(route)
+}
+
+fn resolve_route(v: &RunValidation<'_>) -> Result<RunRoute, RequestError> {
     if v.log_expressivity && (v.capability.name != "adapt-vqe" || v.shots > 0.0) {
         return Err(RequestError::Value(
             "log_expressivity samples the state fidelities of the grown ansatz: it needs \
@@ -255,6 +275,8 @@ pub struct CalculateSpec<'a> {
     pub project_translation_false: bool,
     pub n_atoms: usize,
     pub is_paw_basis: bool,
+    /// The ranks of the launch this process belongs to (one when it is alone).
+    pub ranks: usize,
 }
 
 pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, RequestError> {
@@ -267,9 +289,17 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
         project_translation_false,
         n_atoms,
         is_paw_basis,
+        ranks,
     } = spec;
     let want_forces = properties.iter().any(|p| p == "forces");
     let want_stress = properties.iter().any(|p| p == "stress");
+    ranks::refuse_unrouted_derivatives(
+        ranks,
+        is_periodic,
+        capability.name,
+        want_forces,
+        want_stress,
+    )?;
     if want_forces && (!capability.forces || (!is_periodic && kinetic != "spectral")) {
         return Err(RequestError::Engine(Error::Unsupported(
             "forces require a supported native calculation with spectral kinetic energy".into(),
@@ -494,6 +524,7 @@ mod tests {
             bands_workers: 1,
             exxdiv_treatment: "none",
             xc: "pbe",
+            ranks: 1,
         };
         assert_eq!(validate_run(&base), Ok(RunRoute::MolecularMeanField));
 
@@ -590,6 +621,7 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: true,
+            ranks: 1,
         })
         .expect("valid forces");
         assert!(plan.want_forces);
@@ -606,12 +638,14 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: false,
+            ranks: 1,
         })
         .expect("float32 quantum forces are supported");
         assert!(f32_plan.want_forces);
         assert!(f32_plan.need_force_grid);
 
         let stress_mol = validate_calculate(CalculateSpec {
+            ranks: 1,
             capability: cap("dft"),
             properties: &["stress".to_string()],
             is_periodic: false,

@@ -100,8 +100,7 @@ N_PROJECTORS = {"H2": 16, "LiH": 16}
 #:
 #: Re-measured 2026-09-27 against the library regenerated on 2026-09-25 (all
 #: four tables below move together, H2 by ~8 uHa and LiH by ~11 uHa; the
-#: old pins described files no current generator reproduces, dev_plan/PAW_SAGA.md
-#: section 7).  Old -> new, rhf / adapt:
+#: old pins described files no current generator reproduces).  Old -> new, rhf / adapt:
 #:   PAW                      H2 -1.094865 / -1.108616 -> -1.094873 / -1.108624
 #:                            LiH -0.769928 / -0.777671 -> -0.769939 / -0.777683
 #:   PAW_FILTER_ONLY          H2 -1.094911 / -1.108663 -> -1.094919 / -1.108671
@@ -930,8 +929,7 @@ class TestResolution:
 
     @pytest.mark.xfail(strict=True, reason=(
         "no code path raises \"'frozen' core is redundant\" any more: a frozen core on a "
-        "PAW basis is accepted silently (PAW_MIGRATION_LOG.md, A7 / S2: a lost refusal "
-        "of the molecular cutover, reported to the owner)"))
+        "PAW basis is accepted silently (a refusal lost in the molecular cutover)"))
     @pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])
     def test_a_frozen_core_is_refused_on_a_paw_basis(self, method):
         with pytest.raises(ValueError, match="'frozen' core is redundant"):

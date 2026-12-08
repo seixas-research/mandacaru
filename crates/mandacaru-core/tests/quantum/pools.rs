@@ -32,14 +32,14 @@ fn every_pool_is_antihermitian_and_conserving_pools_stay_in_the_physical_sector(
 fn qubit_generators_require_an_untapered_full_register() {
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
     let encoding = Encoding::new("jordan_wigner", 6, [1, 1]).unwrap();
-    let pool = pools::build(&ctx, &encoding, "qubit", true).unwrap();
+    let pool = pools::build::<f64>(&ctx, &encoding, "qubit", true).unwrap();
     let basis = mandacaru_algebra::Basis::new(&ctx, &encoding, true).unwrap();
     assert!(pool
         .operators
         .iter()
         .any(|g| basis.check_invariant(&g.operator).is_err()));
     let reduced = Encoding::new("parity_reduced", 4, [1, 1]).unwrap();
-    assert!(pools::build(&ctx, &reduced, "qubit", true).is_err());
+    assert!(pools::build::<f64>(&ctx, &reduced, "qubit", true).is_err());
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
         assert_eq!(pool.operators.len(), 10);
         // Generalized over the four slots: six pairs of singles and the three pairings of the one
         // quadruple, each a real and an imaginary generator.
-        let generalized = pools::build(&ctx, &encoding, "spin-orbit-generalized", true).unwrap();
+        let generalized = pools::build::<f64>(&ctx, &encoding, "spin-orbit-generalized", true).unwrap();
         assert_eq!(generalized.operators.len(), 2 * 6 + 2 * 3);
         assert!(generalized
             .operators
@@ -84,7 +84,7 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
         }
         assert!(pool.operators.iter().any(|g| g.label == "iS(0->3)"));
         assert_eq!(
-            pools::build(&ctx, &encoding, "spin-orbit", false)
+            pools::build::<f64>(&ctx, &encoding, "spin-orbit", false)
                 .unwrap()
                 .operators
                 .len(),
@@ -92,7 +92,7 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
         );
     }
     let reduced = Encoding::new("parity_reduced", 4, [1, 1]).unwrap();
-    assert!(pools::build(&ctx, &reduced, "spin-orbit", true).is_err());
+    assert!(pools::build::<f64>(&ctx, &reduced, "spin-orbit", true).is_err());
     drop(reduced);
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -144,7 +144,7 @@ fn complex_spin_mixing_reaches_the_independent_one_electron_ground_state() {
             .indices
             .as_slice()
             .iter()
-            .zip(result.state.complex128().unwrap())
+            .zip(result.state.as_slice())
         {
             let occupation = p.encoding.decode(encoded);
             if occupation.count_ones() != 1 {
@@ -277,7 +277,7 @@ fn every_pool_that_builds_has_a_kind_and_an_unknown_name_has_neither() {
         "ceo",
         "ceo-ovp",
     ] {
-        pools::build(&ctx, &encoding, name, true).unwrap();
+        pools::build::<f64>(&ctx, &encoding, name, true).unwrap();
         assert!(labels.insert(pools::kind(name).unwrap()), "{name}");
         assert!(!pools::citations(name).unwrap().is_empty(), "{name}");
     }
@@ -287,7 +287,7 @@ fn every_pool_that_builds_has_a_kind_and_an_unknown_name_has_neither() {
     let names = pools::names();
     assert!(names.contains(&"singlet") && names.len() >= labels.len());
     for name in &names {
-        pools::build(&ctx, &encoding, name, true).unwrap();
+        pools::build::<f64>(&ctx, &encoding, name, true).unwrap();
         let circuits = pools::runs_on_circuits(name).unwrap();
         assert_eq!(circuits, *name != "singlet", "{name}");
         // The table's flags, read by capability: the spin-orbit pools, and the one pool whose
@@ -315,7 +315,7 @@ fn every_pool_that_builds_has_a_kind_and_an_unknown_name_has_neither() {
     assert!(pools::capabilities("uccsd").is_err());
     assert!(!pools::is_spin_orbit("uccsd") && !pools::conserves_number("uccsd"));
     assert!(pools::needs_untapered_register("uccsd"));
-    assert!(pools::build(&ctx, &encoding, "uccsd", true).is_err());
+    assert!(pools::build::<f64>(&ctx, &encoding, "uccsd", true).is_err());
     assert_eq!(ctx.memory_used(), 0);
 }
 
@@ -417,7 +417,7 @@ fn every_singlet_generator_commutes_with_spin_and_number_and_the_pool_has_the_si
             assert!(noncommuting.iter().all(|label| label.starts_with("SD")));
         }
         // Without singles only the doubles remain.
-        let doubles = pools::build(&ctx, &encoding, "singlet", false).unwrap();
+        let doubles = pools::build::<f64>(&ctx, &encoding, "singlet", false).unwrap();
         assert_eq!(doubles.operators.len(), 10);
 
         // The check can fail: a spin-orbital excitation of one spin changes S^2.
@@ -531,7 +531,7 @@ fn adapt_with_the_singlet_pool_matches_the_spin_orbital_energy_with_fewer_parame
     // The final state is a singlet: <S^2> = 0 to roundoff.
     let (_, s2) = spin_operators(&ctx, &singlet.encoding);
     let basis = singlet.register("test").unwrap();
-    let state = by_singlet.state.complex128().unwrap();
+    let state = by_singlet.state.as_slice();
     let applied = s2.apply(&ctx, basis, state).unwrap();
     let spin_squared: C64 = state
         .iter()
@@ -632,7 +632,7 @@ fn the_singlet_pool_refuses_a_spinor_model_an_open_shell_reference_and_excited_l
 
     // An open-shell reference has no singlet.
     let open = Encoding::new("jordan_wigner", 8, [2, 1]).unwrap();
-    let message = refusal(pools::build(&ctx, &open, "singlet", true).err().unwrap());
+    let message = refusal(pools::build::<f64>(&ctx, &open, "singlet", true).err().unwrap());
     assert!(message.contains("closed-shell"), "{message}");
 
     // A subspace calculation and a deflation would leave the singlets out or mix the spins.

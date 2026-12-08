@@ -128,7 +128,7 @@ fn factor_orbits(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mut factors = GrowingRows::new(ctx, n)?;
+    let mut factors = GrowingRows::new(ctx, n, n)?;
     let mut used = vec![false; n];
     // Each stored vector's share of the `cells` translates the update sums over (orbit size
     // over cells: a pair its stabilizer fixes is counted once).

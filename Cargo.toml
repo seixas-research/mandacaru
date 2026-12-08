@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-python", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
-default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
+members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-gpu", "crates/mandacaru-python", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
+default-members = ["crates/mandacaru-core", "crates/mandacaru-kernels", "crates/mandacaru-gpu", "crates/mandacaru-math", "crates/mandacaru-transport", "crates/mandacaru-algebra", "crates/mandacaru-parquet", "crates/mandacaru-models", "crates/mandacaru-basis", "crates/mandacaru-paw", "crates/mandacaru-periodic", "crates/mandacaru-molecular", "crates/mandacaru-quantum", "crates/mandacaru-engine"]
 resolver = "2"
 
 [workspace.package]
-version = "26.12.6"
+version = "26.12.7"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -30,6 +30,7 @@ type_complexity = "allow"
 
 [workspace.dependencies]
 mandacaru-kernels = { path = "crates/mandacaru-kernels" }
+mandacaru-gpu = { path = "crates/mandacaru-gpu" }
 mandacaru-core = { path = "crates/mandacaru-core" }
 mandacaru-math = { path = "crates/mandacaru-math" }
 mandacaru-transport = { path = "crates/mandacaru-transport" }
@@ -54,6 +55,12 @@ ruzstd = { version = "=0.8.1", default-features = false, features = ["std"] }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
 pyo3-build-config = "0.30"
+# The float32 accelerator (`mandacaru-gpu`): Metal and the Metal Performance Shaders, macOS only.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-metal-performance-shaders = "0.3"
+objc2-metal-performance-shaders-graph = "0.3"
 
 [profile.dev]
 debug = 0

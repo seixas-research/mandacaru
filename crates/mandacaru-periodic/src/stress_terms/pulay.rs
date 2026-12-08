@@ -7,8 +7,9 @@
 //! `dE_C = 2 Re sum_{mu,p} dC_ab[mu,p] Z[p,mu]`. Nothing is owner-masked; the +U operator joins
 //! `D_ion` here and nowhere else, so `-W dS` carries it through the bands.
 use super::{spin_orbit, SpinMatrices, Strain, Tensor};
-use crate::{gradient::Frozen, gradient::Matrix, gradient::Term, ranks::Ranks};
+use crate::{gradient::Frozen, gradient::Matrix, gradient::Term, ranks::Share};
 use mandacaru_math::{product, Result, C64};
+use mandacaru_transport::Ranks;
 
 /// The five matrix terms, `dE/d eps_ab`.
 pub struct Terms {
@@ -239,13 +240,13 @@ fn contract_with<S: Strain>(
         }
         Ok(())
     };
-    s.prepare()?;
+    s.prepare(ranks)?;
     let (nk, mut consume) = (l.weights.len(), consume);
     if ranks.is_whole() {
         crate::gradient::kpoint_windows(s.context(), nk, per_lane, produce, consume)?;
     } else {
         let width = (l.spins, terms.len(), n);
-        let share = ranks.share(nk);
+        let share = Share::on(ranks, nk);
         let each = l.spins * (terms.len() + 1) * n;
         // The flattened data of this rank's points and, after the gather, those of every rank:
         // both reserved before they are built (the gather holds its own copies while it runs).

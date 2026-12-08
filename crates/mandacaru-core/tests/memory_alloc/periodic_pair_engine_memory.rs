@@ -1,12 +1,12 @@
 //! The memory of the streamed pair engine of the PAW-LCAO supercell's analytic force
-//! (`molecular::periodic::paw::two_body_gradient`, `periodic::wannier::downfold::basis`, FF-5c):
+//! (`molecular::periodic::paw::two_body_gradient`, `periodic::wannier::downfold::basis`):
 //! the force's Coulomb forms are contracted a block at a time, so the stage holds no object
 //! indexed by the number of forms, and its heap and its reservation are the same at ten forms as
 //! at a hundred. The frame's functions on the grid are formed a block of grid points at a time
-//! from the Bloch samples, by every sweep of the grid that reads them (FF-5f; FF-5d held them
-//! whole, once), and a pass forms the moving functions a block at a time from the derivative
+//! from the Bloch samples, by every sweep of the grid that reads them (never held
+//! whole), and a pass forms the moving functions a block at a time from the derivative
 //! states, so no function of the frame is held on the grid. The force of an integrals object reads the grid tables and the setup of
-//! the energy engine it keeps (`PawSupercellSource::engine`, FF-5e) instead of building its own
+//! the energy engine it keeps (`PawSupercellSource::engine`) instead of building its own
 //! (the compensation shapes alone are `channels x points x 16` bytes): the same force, a smaller
 //! heap, and an engine of another supercell is refused by name.
 //!
@@ -132,7 +132,7 @@ fn integrals(cells: usize) -> (Context, Arc<PeriodicSetup>, [usize; 3], Molecula
 }
 
 /// The force's pinned numbers on two cells (`r = 4`, ten forms), per atom the
-/// motion of the functions and of the shapes (Ha/Bohr), from before FF-5f, when the frame's
+/// motion of the functions and of the shapes (Ha/Bohr), from when the frame's
 /// functions were held whole on the grid.
 const FROZEN: [([f64; 3], [f64; 3]); 2] = [
     (

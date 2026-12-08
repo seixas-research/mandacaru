@@ -25,10 +25,10 @@
 //! **The exchange parameter.** `J` is the fully-localized-limit consistent exchange of the
 //! tensor, fixed by `E_Hub(n = 1) = E_dc` for the filled shell with `U = F^0`:
 //! `J = sum_{k>=2} F^k S_k / (p (p-1))`, `S_k = sum_ab a_k(a,b,b,a)`. It is NOT the average of
-//! `v_abab - v_abba` over `a != b` (other coefficients, see P2-7 of the plan).
+//! `v_abab - v_abba` over `a != b` (the coefficients differ).
 //!
 //! The ratios `F^4/F^2` (and `F^6/F^2` for `f`) are fractions of the radial integrals. The
-//! defaults are plan decision HL-D2: `d` 5/8, the usual empirical value (to verify), `f` 451/675
+//! defaults are `d` 5/8, the usual empirical value (to verify), `f` 451/675
 //! and 1001/2025 (the hydrogenic 4f ratios). Any ratio is overridable; the range
 //! `0 < ratio <= 1` is an engine bound, not a literature value.
 use super::hubbard::shell_letter;
@@ -38,7 +38,7 @@ use mandacaru_math::{Buffer, Context, Result};
 use num_complex::Complex64 as C64;
 use std::f64::consts::PI;
 
-/// Default `F^4/F^2` of a `d` shell (HL-D2: the usual empirical value, to verify; the
+/// Default `F^4/F^2` of a `d` shell (the usual empirical value, to verify; the
 /// hydrogenic 3d value is 15/23).
 pub const D_F4_F2: f64 = 5. / 8.;
 /// Default `F^4/F^2` of an `f` shell (hydrogenic 4f).
@@ -65,7 +65,7 @@ pub struct Ratios {
 }
 
 impl Ratios {
-    /// The defaults of the shell with angular momentum `l` (HL-D2).
+    /// The defaults of the shell with angular momentum `l`.
     pub fn default_for(l: usize) -> Result<Self> {
         match check_shell(l)? {
             0 | 1 => Ok(Self {

@@ -1,6 +1,5 @@
 //! The frequency-domain dielectric function of a crystal at `q -> 0`
-//! (`periodic::optics::dielectric`, TDDFT_PLAN.md T5a), checked by identities of the engine's
-//! own numbers (section 4.4):
+//! (`periodic::optics::dielectric`), checked by identities of the engine's own numbers:
 //!
 //! - E0 (R10): the independent-particle tensor is the closed form of the band sum's transitions,
 //!   and equals the real-time `kernel="independent"` spectrum at the same complex frequency;
@@ -8,7 +7,7 @@
 //!   static polarizability (the same transitions); the macroscopic static limit against the cRPA
 //!   head and the real-time TD-Hartree run is recorded (`#[ignore]`);
 //! - E7: the tensor is bit-identical across `kpts` layouts and thread counts;
-//! - E8: the first moment (`eps -> 1 - 4 pi N_dia / (Omega z^2)` on the imaginary axis) and
+//! - the first moment (`eps -> 1 - 4 pi N_dia / (Omega z^2)` on the imaginary axis) and
 //!   Kramers-Kronig on the real line, with and without local fields;
 //! - the refusals by name, and the mesh convergence of Si (recorded, `#[ignore]`).
 //!
@@ -151,60 +150,77 @@ fn the_static_local_field_block_is_the_screening_polarizability() {
     assert!(largest > 0. && worst < 1e-10 * largest, "{worst:e}");
 }
 
-#[test]
-fn the_first_moment_and_kramers_kronig_hold_with_and_without_local_fields() {
-    // E8: (a) on the imaginary axis eps(i Y) - 1 -> 4 pi N_dia / (Omega Y^2): the first moment of
-    // epsilon_2 is the band sum, for the head alone and with local fields; (b) on the line
-    // z = omega + i eta, Re(eps - 1) is the Kramers-Kronig transform of Im eps.
+/// (a) On the imaginary axis `eps(i Y) - 1 -> 4 pi N_dia / (Omega Y^2)`: the first moment of
+/// `epsilon_2` is the band sum. (b) On the line `z = omega + i eta`, `Re(eps - 1)` is the
+/// Kramers-Kronig transform of `Im eps`. Both for `kernel`, one test each: the line is a few
+/// thousand frequencies, each a product over every transition (and an inversion with local
+/// fields).
+fn check_first_moment_and_kramers_kronig(kernel: Kernel) {
     let solved = solve(&lih("lda-sr"));
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
-    for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::Adiabatic] {
-        let request = Request::new(vec![0.], 0., kernel);
-        let pairs = pairs(&sampler, &mesh, &request).unwrap();
-        let top = 2e3;
-        let far = pairs.tensor(C64::new(0., top)).unwrap();
-        let mut moment = [0f64; 3];
-        for (a, m) in moment.iter_mut().enumerate() {
-            *m = (far[a][a].re - 1.) * pairs.volume * top * top / (4. * PI);
-        }
-        let (damping, step, last) = (0.05, 0.004, 24.);
-        let frequencies: Vec<f64> = (1..=(last / step) as usize)
-            .map(|i| i as f64 * step)
-            .collect();
-        let line: Vec<C64> = frequencies
-            .iter()
-            .map(|w| pairs.tensor(C64::new(*w, damping)).unwrap()[0][0])
-            .collect();
-        let mut worst = 0f64;
-        let mut largest = 0f64;
-        for i in (100..frequencies.len() / 4).step_by(50) {
-            let omega = frequencies[i] + 0.5 * step;
-            let direct = 0.5 * (line[i].re + line[i + 1].re) - 1.;
-            let transformed: f64 = frequencies
-                .iter()
-                .zip(&line)
-                .map(|(w, e)| 2. / PI * w * e.im / (w * w - omega * omega) * step)
-                .sum();
-            largest = largest.max(direct.abs());
-            worst = worst.max((direct - transformed).abs());
-        }
-        eprintln!(
-            "LiH {}: first moment {moment:.8?} against N_dia {:.8?}; Kramers-Kronig worst \
-             {worst:.2e} of {largest:.4e}; eps_xx(0) {:.6}",
-            kernel.name(),
-            [0, 1, 2].map(|a| pairs.sum_rule[a][a]),
-            pairs.tensor(C64::new(0., 0.)).unwrap()[0][0].re
-        );
-        for (a, m) in moment.iter().enumerate() {
-            let expected = pairs.sum_rule[a][a];
-            assert!(
-                (m - expected).abs() < 1e-4 * expected,
-                "{m} against {expected}"
-            );
-        }
-        assert!(worst < 2e-2 * largest, "{worst:e} against {largest:e}");
+    let request = Request::new(vec![0.], 0., kernel);
+    let pairs = pairs(&sampler, &mesh, &request).unwrap();
+    let top = 2e3;
+    let far = pairs.tensor(C64::new(0., top)).unwrap();
+    let mut moment = [0f64; 3];
+    for (a, m) in moment.iter_mut().enumerate() {
+        *m = (far[a][a].re - 1.) * pairs.volume * top * top / (4. * PI);
     }
+    // Kramers-Kronig holds on every line `Im z = eta > 0`; the quadrature error depends on
+    // `eta / step` (12.5 here) and on the tail beyond `last`, so a larger `eta` and `step` check
+    // the same transform at the same frequencies with half the evaluations.
+    let (damping, step, last) = (0.1, 0.008, 24.);
+    let frequencies: Vec<f64> = (1..=(last / step) as usize)
+        .map(|i| i as f64 * step)
+        .collect();
+    let line: Vec<C64> = frequencies
+        .iter()
+        .map(|w| pairs.tensor(C64::new(*w, damping)).unwrap()[0][0])
+        .collect();
+    let mut worst = 0f64;
+    let mut largest = 0f64;
+    for i in (50..frequencies.len() / 4).step_by(25) {
+        let omega = frequencies[i] + 0.5 * step;
+        let direct = 0.5 * (line[i].re + line[i + 1].re) - 1.;
+        let transformed: f64 = frequencies
+            .iter()
+            .zip(&line)
+            .map(|(w, e)| 2. / PI * w * e.im / (w * w - omega * omega) * step)
+            .sum();
+        largest = largest.max(direct.abs());
+        worst = worst.max((direct - transformed).abs());
+    }
+    eprintln!(
+        "LiH {}: first moment {moment:.8?} against N_dia {:.8?}; Kramers-Kronig worst \
+         {worst:.2e} of {largest:.4e}; eps_xx(0) {:.6}",
+        kernel.name(),
+        [0, 1, 2].map(|a| pairs.sum_rule[a][a]),
+        pairs.tensor(C64::new(0., 0.)).unwrap()[0][0].re
+    );
+    for (a, m) in moment.iter().enumerate() {
+        let expected = pairs.sum_rule[a][a];
+        assert!(
+            (m - expected).abs() < 1e-4 * expected,
+            "{m} against {expected}"
+        );
+    }
+    assert!(worst < 2e-2 * largest, "{worst:e} against {largest:e}");
+}
+
+#[test]
+fn the_first_moment_and_kramers_kronig_hold_for_the_independent_particle_head() {
+    check_first_moment_and_kramers_kronig(Kernel::Independent);
+}
+
+#[test]
+fn the_first_moment_and_kramers_kronig_hold_with_local_fields() {
+    check_first_moment_and_kramers_kronig(Kernel::Hartree);
+}
+
+#[test]
+fn the_first_moment_and_kramers_kronig_hold_with_local_fields_and_the_adiabatic_kernel() {
+    check_first_moment_and_kramers_kronig(Kernel::Adiabatic);
 }
 
 #[test]
@@ -624,15 +640,15 @@ fn the_spin_orbit_velocity_is_the_field_derivative_of_the_gauge_transformed_term
     assert!(same < 1e-12, "{same:e}");
 }
 
-/// The default window (`bands=None` of the dielectric function, `TDDFT_PLAN.md` section 4.5,
-/// DECISIONS.md 2026-11-16 fifteenth session) on the H2 chain DZP (Gamma). With the static
+/// The default window (`bands=None` of the dielectric function) on the H2 chain DZP (Gamma). With the static
 /// criterion off (`tolerance` 1) it is the smallest window that holds every transition up to the
-/// top of the energy range: for four tops the windowed transitions at or below the top are
-/// exactly the full set's, one band fewer of either kind (where the window holds more than one)
-/// loses one of them, and a top above every transition gives every band. With the static
+/// top of the energy range (extended outward to whole degenerate multiplets, since a window that
+/// cuts one is refused): for four tops the windowed transitions at or below the top are exactly
+/// the full set's, one whole multiplet fewer of either kind (where the window holds more than
+/// one) loses one of them, and a top above every transition gives every band. With the static
 /// criterion at `tolerance` the transitions it omits carry at most that share of the
-/// independent-particle `eps(0) - 1` (its trace) and one conduction band fewer carries more; at
-/// the shipped [`STATIC_TOLERANCE`] the window's static tensor is every band's.
+/// independent-particle `eps(0) - 1` (its trace) and one conduction multiplet fewer carries
+/// more; at the shipped [`STATIC_TOLERANCE`] the window's static tensor is every band's.
 #[test]
 fn the_default_window_holds_the_range_and_the_static_limit() {
     use mandacaru_periodic::{
@@ -649,10 +665,32 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
     let mut sorted = all.energies.clone();
     sorted.sort_by(f64::total_cmp);
     let last = sorted[sorted.len() - 1];
-    let windowed = |window: (usize, usize)| {
+    let try_windowed = |window: (usize, usize)| {
         let mut r = request.clone();
         r.window = Some(window);
-        pairs(&sampler, &mesh, &r).unwrap()
+        pairs(&sampler, &mesh, &r)
+    };
+    let windowed = |window: (usize, usize)| try_windowed(window).unwrap();
+    // The window one whole multiplet fewer on one side (valence or conduction): a window that
+    // cuts a degenerate multiplet is refused by name, so the count goes down to the next whole one.
+    let one_fewer = |window: (usize, usize), valence: bool| -> Option<((usize, usize), Pairs)> {
+        let mut smaller = window;
+        loop {
+            let count = if valence {
+                &mut smaller.0
+            } else {
+                &mut smaller.1
+            };
+            if *count <= 1 {
+                return None;
+            }
+            *count -= 1;
+            match try_windowed(smaller) {
+                Ok(held) => return Some((smaller, held)),
+                Err(e) if e.to_string().contains("cuts a degenerate multiplet") => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
     };
     let trace = |p: &Pairs| {
         let t = p.tensor(C64::new(0., 0.)).unwrap();
@@ -667,10 +705,10 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
     ] {
         let window = default_window(&sampler, &zone, top, 0., 1., &mut Kept::none()).unwrap();
         let held = windowed(window);
-        let lost: Vec<usize> = [(window.0 - 1, window.1), (window.0, window.1 - 1)]
+        let lost: Vec<usize> = [one_fewer(window, true), one_fewer(window, false)]
             .into_iter()
-            .filter(|w| w.0 >= 1 && w.1 >= 1)
-            .map(|w| below(&all, top) - below(&windowed(w), top))
+            .flatten()
+            .map(|(_, fewer)| below(&all, top) - below(&fewer, top))
             .collect();
         eprintln!(
             "H2 chain DZP: top {top:.6} Ha, range window {window:?} of {:?}, transitions at or \
@@ -701,7 +739,7 @@ fn the_default_window_holds_the_range_and_the_static_limit() {
         )
         .unwrap();
         let omitted = 1. - trace(&windowed(window)) / whole;
-        let fewer = (window.1 > 1).then(|| 1. - trace(&windowed((window.0, window.1 - 1))) / whole);
+        let fewer = one_fewer(window, false).map(|(_, held)| 1. - trace(&held) / whole);
         eprintln!(
             "H2 chain DZP, lowest top: tolerance {tolerance:.0e}, window {window:?}, omitted \
              share of eps(0) - 1 {omitted:.3e}, one conduction band fewer {fewer:?}"
@@ -926,58 +964,71 @@ fn a_kinetic_potential_of_the_wrong_size_raises_instead_of_reading_as_absent() {
     );
 }
 
-#[test]
-fn adiabatic_kernel_satisfies_kramers_kronig_and_matches_real_time() {
-    for (functional, check_rt) in [("lda", true), ("pbe", false)] {
-        let mut c = lih("lda-sr");
-        c.functional = functional;
-        let solved = solve(&c);
+/// LiH under `functional`, solved, with the adiabatic and the Hartree (RPA) dielectric function
+/// on `frequencies` at `damping`; asserts that the adiabatic kernel differs from the RPA by the
+/// exchange-correlation contribution, and returns the solved cell with both functions.
+fn adiabatic_against_hartree(
+    functional: &'static str,
+    frequencies: &[f64],
+    damping: f64,
+) -> (Solved, Dielectric) {
+    let mut c = lih("lda-sr");
+    c.functional = functional;
+    let solved = solve(&c);
+    let (adiabatic, xc_diff) = {
         let sampler = solved.sampler();
         let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
-
-        let damping = 0.08;
-        let frequencies = vec![0.02, 0.1, 0.2, 0.3, 0.5];
         let adiabatic = dielectric(
             &sampler,
             &mesh,
-            &Request::new(frequencies.clone(), damping, Kernel::Adiabatic),
+            &Request::new(frequencies.to_vec(), damping, Kernel::Adiabatic),
         )
         .unwrap();
         let hartree = dielectric(
             &sampler,
             &mesh,
-            &Request::new(frequencies.clone(), damping, Kernel::Hartree),
+            &Request::new(frequencies.to_vec(), damping, Kernel::Hartree),
         )
         .unwrap();
-
-        // Differs cleanly from RPA (Hartree) by the XC contribution.
         let xc_diff = (adiabatic.static_tensor[0][0] - hartree.static_tensor[0][0]).abs();
-        assert!(
-            xc_diff > 1e-4,
-            "{functional}: adiabatic vs hartree static diff too small: {xc_diff:e}"
-        );
+        (adiabatic, xc_diff)
+    };
+    assert!(
+        xc_diff > 1e-4,
+        "{functional}: adiabatic vs hartree static diff too small: {xc_diff:e}"
+    );
+    (solved, adiabatic)
+}
 
-        if check_rt {
-            // Matches real-time propagation with kernel="adiabatic" in the weak-kick limit.
-            let time = real_time_epsilon(
-                &sampler,
-                mandacaru_models::realtime::Kernel::Adiabatic,
-                0.15,
-                2000,
-                &frequencies,
-                damping,
-            );
-            let mut worst = 0f64;
-            for (t, tensor) in time.iter().zip(&adiabatic.tensor) {
-                worst = worst.max((t - tensor[0][0]).norm() / tensor[0][0].norm());
-            }
-            eprintln!(
-                "LiH {functional} adiabatic: worst relative diff vs RT {worst:.2e}; xc_diff={xc_diff:.2e}"
-            );
-            assert!(
-                worst < 1e-2,
-                "{functional} adiabatic dielectric vs RT mismatch: {worst:e}"
-            );
-        }
+#[test]
+fn adiabatic_kernel_differs_from_the_rpa_by_the_exchange_correlation_contribution() {
+    adiabatic_against_hartree("pbe", &[0.02, 0.1, 0.2, 0.3, 0.5], 0.08);
+}
+
+#[test]
+fn adiabatic_kernel_matches_real_time_in_the_weak_kick_limit() {
+    let damping = 0.08;
+    let frequencies = [0.02, 0.1, 0.2, 0.3, 0.5];
+    let (solved, adiabatic) = adiabatic_against_hartree("lda", &frequencies, damping);
+    let sampler = solved.sampler();
+    // The signal is windowed by exp(-damping t): a run of 800 steps of 0.15 ends at
+    // exp(-0.08 * 120) = 7e-5 of its start, far below the 1e-2 gate. The difference it reads
+    // (1.67e-3) is the one the 2000 steps this test had read (1.62e-3), to the truncation.
+    let time = real_time_epsilon(
+        &sampler,
+        mandacaru_models::realtime::Kernel::Adiabatic,
+        0.15,
+        800,
+        &frequencies,
+        damping,
+    );
+    let mut worst = 0f64;
+    for (t, tensor) in time.iter().zip(&adiabatic.tensor) {
+        worst = worst.max((t - tensor[0][0]).norm() / tensor[0][0].norm());
     }
+    eprintln!("LiH lda adiabatic: worst relative diff vs RT {worst:.2e}");
+    assert!(
+        worst < 1e-2,
+        "lda adiabatic dielectric vs RT mismatch: {worst:e}"
+    );
 }

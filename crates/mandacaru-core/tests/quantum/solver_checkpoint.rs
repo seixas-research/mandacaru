@@ -104,8 +104,8 @@ fn a_fixed_ansatz_writes_its_best_point_every_few_evaluations() {
     assert!((value - best).abs() < 1e-12);
     assert_eq!(file["preparation"], "sum");
     // A zero cadence or another method is refused.
-    assert!(checkpointing(&path, 0, "vqe").is_err());
-    assert!(checkpointing(&path, 1, "subspace-vqe").is_err());
+    assert!(checkpointing::<f64>(&path, 0, "vqe").is_err());
+    assert!(checkpointing::<f64>(&path, 1, "subspace-vqe").is_err());
     drop(result);
     std::fs::remove_dir_all(&dir).unwrap();
 }

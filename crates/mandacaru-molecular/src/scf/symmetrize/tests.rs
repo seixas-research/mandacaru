@@ -257,7 +257,7 @@ fn the_blocked_symmetrized_scf_reaches_the_state_of_the_whole_one() {
                     .context
                     .run(|| {
                         iterate(
-                            &integrals,
+                            &FockSource::whole(&integrals).unwrap(),
                             method,
                             &h,
                             particles,
@@ -308,7 +308,8 @@ fn the_blocked_symmetrized_scf_reaches_the_state_of_the_whole_one() {
                 &h,
                 &with.densities,
                 method,
-            );
+            )
+            .unwrap();
             let coupling = fock_of_density
                 .iter()
                 .map(|f| {

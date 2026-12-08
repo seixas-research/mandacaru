@@ -1,4 +1,4 @@
-//! MG-V1: the viewer's geometry kernels (`math::isosurface`): the triangles of a signed field on
+//! The viewer's geometry kernels (`math::isosurface`): the triangles of a signed field on
 //! a skewed grid, a sphere and an empty level, checked against what a surface must be (its
 //! vertices on the level, its area), and the enclosing levels exactly.
 use mandacaru_math::{isosurface::enclosing_level, isosurface::marching_tetrahedra};

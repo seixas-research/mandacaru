@@ -120,8 +120,8 @@ fn a_spinor_without_spin_orbit_along_z_is_the_unrestricted_hybrid() {
     // density residual (`density_tolerance` 1e-9), measured 8.1e-10, so its gate is 1e-8.
     assert!(bands < 1e-8);
     assert!((scalar.magnetization - along_z.magnetization).abs() < 1e-7);
-    // MEASURED, NOT GATED: the empty band against the unrestricted minority band (m = 1: only the
-    // minority potential can differ, so equality shows the z path exact).
+    // The empty band of a fully polarized box is not converged by the density tolerance (it follows
+    // the minority remnant of the last SCF input), so it is printed, not gated.
     let nk = along_z.eigenvalues.len();
     println!(
         "empty band along z {:?}, unrestricted minority {:?}",
@@ -155,9 +155,9 @@ fn the_moment_direction_does_not_change_the_energy() {
             (e - ez).abs(),
             r.history.len()
         );
-        // MEASURED, NOT GATED: the empty band of this fully polarized system (no minority density)
-        // sits where the minority potential is evaluated at n_dn ~ 0, which is not a number the
-        // functional pins down (z: 1.76 Ha, x: 15.2 Ha; attribution not isolated).
+        // MEASURED, NOT GATED: the empty band of a fully polarized box is not converged by the
+        // density tolerance (it follows the minority remnant of the last SCF input), so it is
+        // printed, not gated.
         println!(
             "empty band: z {:?}, x {:?}",
             along_z.eigenvalues.iter().map(|k| k[1]).collect::<Vec<_>>(),

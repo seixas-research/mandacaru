@@ -32,11 +32,14 @@ impl Default for Options {
         }
     }
 }
-pub struct Terms {
-    pub energy: f64,
-    pub density: Buffer<f64>,
-    pub sigma: Buffer<f64>,
+/// The nonlocal correlation: its energy and its partials with respect to the density and to
+/// the gradient contraction, on a grid field of the real type `T`.
+pub struct TermsOf<T> {
+    pub energy: T,
+    pub density: Buffer<T>,
+    pub sigma: Buffer<T>,
 }
+pub type Terms = TermsOf<f64>;
 pub fn beta(b: f64) -> f64 {
     (3. / (b * b)).powf(0.75) / 32.
 }
@@ -187,9 +190,9 @@ pub fn calculate(
 
 /// The fields a correlation energy was evaluated on (the charge and its squared gradient, as
 /// [`evaluate`] receives them): what the strain derivative of the same energy needs.
-pub struct Source {
-    pub density: Buffer<f64>,
-    pub sigma: Buffer<f64>,
+pub struct Source<T = f64> {
+    pub density: Buffer<T>,
+    pub sigma: Buffer<T>,
 }
 
 /// What the energy and its strain derivative share: the interpolation mesh, the FFTs of the local
@@ -1031,7 +1034,7 @@ fn second_response(
     })
 }
 
-/// The kernel of the rVV10 correlation (REFACTOR P5): the change `(dv_n, dv_sigma)` of its
+/// The kernel of the rVV10 correlation: the change `(dv_n, dv_sigma)` of its
 /// potentials `dE/dn`, `dE/dsigma` along the change `(dn, dsigma)` of the fields it reads, the
 /// density and its squared gradient (`sigma` is an independent field here; the caller carries
 /// `dsigma = 2 grad n . grad dn` and contracts `dv_sigma` back, as for a GGA). The energy

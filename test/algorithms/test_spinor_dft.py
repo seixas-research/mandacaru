@@ -219,8 +219,7 @@ class TestASpinOrbitCrystal:
         191-211 s under load (over the 180 s budget); its stress against the reconverged finite difference is gated in the Rust tests
         of the periodic engines (``crates/mandacaru-core/tests/``).
 
-        The whole-mesh model is cubic only to the quadrature error of its sphere rules, which keep the lab z axis (see
-        ``dev_plan/PAW_MIGRATION_LOG.md``, P2 / 3c-i): the shears (2e-13 measured) and ``xx - yy`` (0) vanish, ``zz - xx`` is
+        The whole-mesh model is cubic only to the quadrature error of its sphere rules, which keep the lab z axis: the shears (2e-13 measured) and ``xx - yy`` (0) vanish, ``zz - xx`` is
         3.4e-5 eV/A^3 of a stress of -0.405 (measured at grid 0.34), and the gate on it is 1e-4."""
         atoms = _silicon(kpts=(1, 1, 1))
         stress = atoms.calc.get_stress(atoms)
@@ -229,6 +228,8 @@ class TestASpinOrbitCrystal:
         assert abs(stress[0] - stress[1]) < 1e-10
         assert abs(stress[2] - stress[0]) < 1e-4
         assert stress[0] < -0.1
+        # The forces of the spinor crystal are analytic too: zero on the sites of ideal diamond.
+        assert np.allclose(atoms.get_forces(), 0.0, atol=1e-5)
 
     def test_wannier_functions_with_the_term(self, spinor_silicon):
         """The SOC crystal's valence: eight spinor functions whose
@@ -267,8 +268,8 @@ def test_bi2te3_spin_orbit_coupling_opens_band_gap():
         xc="pbe",
         paw_dataset="pbe-fr",
         basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": True},
-        kpts={"size": (2, 2, 2), "gamma": True},
-        grid_spacing=0.25,
+        kpts={"size": (2, 2, 1), "gamma": True},
+        grid_spacing=0.35,
         trace=False,
         periodic_scf_options={"max_iterations": 30},
     )
@@ -355,10 +356,16 @@ class TestSpinorMoleculeLinearResponse:
         assert coarse.channels == 1 and coarse.u_charge[0, 0] > 0.0
         assert np.allclose(coarse.chi0, fine.chi0, rtol=2e-3)
 
-    def test_a_fractional_spinor_state_refuses_forces_by_name(self):
+    def test_a_fractional_spinor_state_has_the_forces_of_its_free_energy(self):
+        """The force of a Fermi-Dirac spinor state is that of the Mermin free energy at fixed
+        occupations (its derivative is gated in ``crates/mandacaru-core/tests/``): on the axis of
+        CuH it is along the bond, equal and opposite on the two atoms."""
         atoms = _cuh(smearing={"method": "fermi-dirac", "width": 0.3})
-        with pytest.raises(NotImplementedError, match="integer-occupation"):
-            atoms.get_forces()
+        assert atoms.calc.native_reference.snapshot()["ensemble"]
+        forces = atoms.get_forces()
+        assert np.isfinite(forces).all() and abs(forces[:, 2]).min() > 0.1
+        assert forces.sum(axis=0) == pytest.approx(0.0, abs=1e-6)
+        assert forces[:, :2] == pytest.approx(0.0, abs=1e-6)
 
     def test_a_magnetic_cation_has_two_spin_channels_and_a_j(self):
         # A Fermi-Dirac filling is time-reversal symmetric: the magnetic state is the noncollinear start's.

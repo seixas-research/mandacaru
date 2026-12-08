@@ -121,8 +121,12 @@ fn the_spread_falls_monotonically_to_one_minimum_from_two_guesses() {
         let localized = &wannier.channels[0].localized;
         assert!(localized.converged);
         let totals: Vec<f64> = localized.history.iter().map(|h| h.iter().sum()).collect();
+        // At the converged floor the total (about 5 square Bohr here) moves by about ten units
+        // in the last place from step to step; a rise is allowed only within 64 ulp of the total.
         assert!(
-            totals.windows(2).all(|w| w[1] <= w[0] + 1e-14),
+            totals
+                .windows(2)
+                .all(|w| w[1] <= w[0] + 64.0 * f64::EPSILON * w[0].abs()),
             "{totals:?}"
         );
         let invariant = localized.history[0][0];

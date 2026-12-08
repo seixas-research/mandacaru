@@ -9,7 +9,7 @@
 //! [`super::provider::Operators`]); the output-density data a strain term reads beyond the
 //! potentials ([`StrainFields`]: the reciprocal density, the xc energy and, for a GGA, the
 //! gradients and the flux) are handed in by the caller, who owns the state (a real SCF crystal
-//! fills them in AS-6; a test builds them from a density it holds).
+//! fills them from its state; a test builds them from a density it holds).
 //!
 //! A spinor crystal (`Layout::request.spinor`, described by the SCALAR `M` functions and `P`
 //! projectors) is presented in the doubled frame of the force engine (`spinor`, a child module):
@@ -19,7 +19,7 @@
 //!
 //! The dense sums run over the ball `|G| <= dense_cutoff` of the REFERENCE cell, or over a
 //! caller-supplied list of reciprocal vectors ([`StrainSetup::with_dense_vectors`], the pinned
-//! integer triples of the plan's section 2 at the reference cell): the derivative of a
+//! integer triples at the reference cell): the derivative of a
 //! re-enumerated list would add a jump that is not a derivative.
 mod matrix;
 mod spinor;
@@ -27,7 +27,7 @@ mod spinor;
 use super::{
     electrostatics::{hats, ion_charge},
     gradients::ion_constants_strain,
-    projection_table::{ProjectionTable, SetupTables},
+    projection_table::{Formation, ProjectionTable, SetupTables},
     provider::{Inputs, Operators},
     pulay::{mesh_dot, Matrix, Mesh},
     shapes::visit_lattice,
@@ -44,6 +44,7 @@ use crate::{
 };
 use mandacaru_math::{Context, Result, C64};
 use mandacaru_models as models;
+use mandacaru_transport::Ranks;
 use std::sync::Arc;
 
 /// The output-density data of the xc strain terms.
@@ -152,7 +153,7 @@ impl<'a> StrainSetup<'a> {
     }
 
     /// Contracts along the strain directions invariant under the operations a symmetry-reduced
-    /// mesh was built with (CF-6); without operations, along the six symmetric tensors.
+    /// mesh was built with; without operations, along the six symmetric tensors.
     pub fn with_point_group(mut self, group: Option<PointGroup>) -> Result<Self> {
         self.set_point_group(group)?;
         Ok(self)
@@ -179,7 +180,12 @@ impl<'a> StrainSetup<'a> {
     }
 
     fn projection_table(&self) -> Result<&ProjectionTable> {
-        self.projections.scalar(
+        self.projection_table_as(Formation::Lazy)
+    }
+
+    fn projection_table_as(&self, formation: Formation<'_>) -> Result<&ProjectionTable> {
+        self.projections.scalar_as(
+            formation,
             self.ctx,
             self.inputs.shells,
             self.lattice(),
@@ -247,9 +253,10 @@ impl Strain for StrainSetup<'_> {
     fn context(&self) -> Option<&Context> {
         Some(self.ctx)
     }
-    fn prepare(&self) -> Result<()> {
-        self.projection_table()?;
-        self.sphere_tables()?;
+    fn prepare(&self, ranks: Ranks<'_>) -> Result<()> {
+        self.projections.serve(ranks);
+        self.projection_table_as(Formation::Together(ranks))?;
+        self.sphere_tables_as(Formation::Together(ranks))?;
         if self.layout.request.spinor {
             self.spin_orbit_table()?;
         }

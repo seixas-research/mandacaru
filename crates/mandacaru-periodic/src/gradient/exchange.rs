@@ -7,7 +7,7 @@
 //! so it is contracted with `dC/dR` here, one k-point at a time, by the ownership identity
 //! `dC_X = P_X G_C - G_C Q_X` of [`super::pulay`], and never joins the engine's own `z`.
 //!
-//! A spinor crystal (SH-F2) is presented to the engine in the doubled frame (`2M` rows, owners
+//! A spinor crystal is presented to the engine in the doubled frame (`2M` rows, owners
 //! repeated per spin, `dC = I2 x dC^0`), but the exchange response is already summed over the
 //! two spin components in the scalar frame of one block ([`crate::hybrid_gradient`]:
 //! `Z` is `P x M`). It is therefore contracted with the scalar block `G_C^0` of the doubled

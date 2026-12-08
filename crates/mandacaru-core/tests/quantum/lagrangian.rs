@@ -117,7 +117,7 @@ fn the_exact_z_vector_matches_the_differenced_hessian_and_its_tangent_gives_z_do
             ..Default::default()
         };
         let Residual::Corrected { z, .. } = problem
-            .lagrangian(&ansatz, state.complex128().unwrap(), &options)
+            .lagrangian(&ansatz, state.as_slice(), &options)
             .unwrap()
         else {
             panic!("an off-optimum state is corrected");
@@ -148,7 +148,7 @@ fn the_exact_z_vector_matches_the_differenced_hessian_and_its_tangent_gives_z_do
         assert!(z.solve.noise < 1e-12 && z.solve.exact && z.solve.gradient_evaluations == 0);
         // psi ± s psi' reproduce z . g exactly through the energy (a quadratic form).
         let energy = |s: &mandacaru_algebra::State| {
-            let psi = s.complex128().unwrap();
+            let psi = s.as_slice();
             let basis = problem.register("test").unwrap();
             let action = problem.hamiltonian.apply(&context, basis, psi).unwrap();
             mandacaru_quantum::evolution::inner(psi, action.as_slice()).re
@@ -517,7 +517,7 @@ fn a_curvature_within_five_of_its_shot_errors_is_refused_by_name() {
 
 /// A measurement basis past the covariance-product limit (`energy_error::MAX_PRODUCTS`): 40 qubits,
 /// every `Z_i` and `Z_i Z_j`, one diagonal basis of 820 strings. The Hessian batch is still
-/// measured and solved (owner, 2026-11-10: "Run, error None"), its energies carry no error and the
+/// measured and solved, its energies carry no error and the
 /// reason, `measured_z` neither checks the curvature nor forms a covariance, and no product string
 /// is priced. The device answers every string with a value set by the first rotation's angle, so
 /// the energy has a gradient and a positive curvature there.

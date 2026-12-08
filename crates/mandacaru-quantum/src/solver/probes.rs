@@ -1,61 +1,53 @@
 use super::{
-    by_precision, invalid, CapturedPoint, CapturedScreen, Operator, QuantumProblem,
+    invalid, CapturedPoint, CapturedScreen, Operator, QuantumProblem, Scalar, State,
     RESTRICTED_SUPPORT,
 };
-use crate::{evolution, optimizer, parallel, C64};
-use mandacaru_algebra::{
-    amplitude, amplitude::inner_wide, amplitude::Amplitude, amplitude::State, Basis,
-};
-use mandacaru_math::{storage::Precision, Buffer, Result};
-use num_complex::Complex32;
+use crate::{evolution, optimizer, parallel};
+use mandacaru_algebra::{amplitude, Basis};
+use mandacaru_math::{Buffer, Result};
+use num_complex::Complex;
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     pub fn evaluate(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-    ) -> Result<evolution::Evaluation> {
+    ) -> Result<evolution::Evaluation<T>> {
         self.evaluate_with_mode(indices, parameters, trotter, true)
     }
     /// Like [`Self::evaluate`], letting the caller enable or disable sparse forward/tangent kernels.
     pub fn evaluate_with_mode(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
         sparse_kernels: bool,
-    ) -> Result<evolution::Evaluation> {
-        by_precision!(
-            self.precision,
-            A => self.evaluate_as::<A>(indices, parameters, trotter, None, sparse_kernels)
-        )
+    ) -> Result<evolution::Evaluation<T>> {
+        self.evaluate_seeded(indices, parameters, trotter, None, sparse_kernels)
     }
-    /// Evaluates energy and parameter gradients starting from an arbitrary float64 state `initial`.
+    /// Evaluates energy and parameter gradients starting from an arbitrary state `initial`.
     pub fn evaluate_from_state(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-        initial: &[C64],
-    ) -> Result<evolution::Evaluation> {
-        if self.precision != Precision::Float64 {
-            return Err(invalid("state-seeded evaluations require float64"));
-        }
-        self.evaluate_as::<C64>(indices, parameters, trotter, Some(initial), true)
+        initial: &[Complex<T>],
+    ) -> Result<evolution::Evaluation<T>> {
+        self.evaluate_seeded(indices, parameters, trotter, Some(initial), true)
     }
-    fn evaluate_as<A: Amplitude>(
+    fn evaluate_seeded(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-        initial: Option<&[A]>,
+        initial: Option<&[Complex<T>]>,
         sparse_kernels: bool,
-    ) -> Result<evolution::Evaluation> {
+    ) -> Result<evolution::Evaluation<T>> {
         let basis = self.register("a state-vector energy evaluation")?;
         if let Some(hva) = &self.hva {
             let expanded = hva.expand(&self.pool, indices, parameters)?;
-            let mut out = evolution::evaluate_from_with_mode::<A>(
+            let mut out = evolution::evaluate_from_with_mode::<T>(
                 &self.context,
                 basis,
                 &self.hamiltonian,
@@ -67,15 +59,15 @@ impl QuantumProblem {
                 initial,
                 sparse_kernels,
             )?;
-            let mut gradient = vec![0.; parameters.len()];
+            let mut gradient = vec![T::ZERO; parameters.len()];
             for (g, (i, w)) in out.gradient.iter().zip(expanded.links) {
-                gradient[i] += w * g;
+                gradient[i] += w * *g;
             }
             out.gradient = gradient;
             return Ok(out);
         }
         let ops = self.product_operators(indices)?;
-        evolution::evaluate_from_with_mode::<A>(
+        evolution::evaluate_from_with_mode::<T>(
             &self.context,
             basis,
             &self.hamiltonian,
@@ -98,49 +90,43 @@ impl QuantumProblem {
     pub fn probe<'p>(
         &'p self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-    ) -> Result<optimizer::Probe<'p>> {
+    ) -> Result<optimizer::Probe<'p, T>> {
         self.probe_with_mode(indices, parameters, trotter, true)
     }
     /// Like [`Self::probe`], letting the caller enable or disable sparse forward/tangent kernels.
     pub fn probe_with_mode<'p>(
         &'p self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
         sparse_kernels: bool,
-    ) -> Result<optimizer::Probe<'p>> {
-        by_precision!(
-            self.precision,
-            A => self.probe_as::<A>(indices, parameters, trotter, None, sparse_kernels)
-        )
+    ) -> Result<optimizer::Probe<'p, T>> {
+        self.probe_with(indices, parameters, trotter, None, sparse_kernels)
     }
     /// Like [`Self::probe_with_mode`], capturing `(parameters, energy, gradient, state,
     /// centered_hpsi)` whenever the optimizer accepts a point and evaluates its gradient.
     pub(crate) fn probe_capturing<'p>(
         &'p self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-        capture: CapturedScreen,
+        capture: CapturedScreen<T>,
         sparse_kernels: bool,
-    ) -> Result<optimizer::Probe<'p>> {
-        by_precision!(
-            self.precision,
-            A => self.probe_as::<A>(indices, parameters, trotter, Some(capture), sparse_kernels)
-        )
+    ) -> Result<optimizer::Probe<'p, T>> {
+        self.probe_with(indices, parameters, trotter, Some(capture), sparse_kernels)
     }
-    fn probe_as<'p, A: Amplitude>(
+    fn probe_with<'p>(
         &'p self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-        capture: Option<CapturedScreen>,
+        capture: Option<CapturedScreen<T>>,
         sparse_kernels: bool,
-    ) -> Result<optimizer::Probe<'p>> {
+    ) -> Result<optimizer::Probe<'p, T>> {
         if self.hva.is_some() {
-            let full = self.evaluate_as::<A>(indices, parameters, trotter, None, sparse_kernels)?;
+            let full = self.evaluate_seeded(indices, parameters, trotter, None, sparse_kernels)?;
             if let Some(slot) = capture {
                 let gradient = full.gradient.clone();
                 *slot.borrow_mut() = Some(CapturedPoint {
@@ -158,7 +144,7 @@ impl QuantumProblem {
         let ops = self.product_operators(indices)?;
         let theta = parameters.to_vec();
         let context = &self.context;
-        let forward = evolution::forward_from_with_mode::<A>(
+        let forward = evolution::forward_from_with_mode::<T>(
             context,
             basis,
             &self.hamiltonian,
@@ -191,7 +177,7 @@ impl QuantumProblem {
         }))
     }
     /// The pool generators of `indices`, in order.
-    fn product_operators(&self, indices: &[usize]) -> Result<Vec<&Operator>> {
+    pub(crate) fn product_operators(&self, indices: &[usize]) -> Result<Vec<&Operator<T>>> {
         indices
             .iter()
             .map(|&i| {
@@ -205,30 +191,22 @@ impl QuantumProblem {
     pub fn prepare_state(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-    ) -> Result<State> {
-        by_precision!(self.precision, A => self.prepare_state_as::<A>(indices, parameters, trotter))
-    }
-    fn prepare_state_as<A: Amplitude>(
-        &self,
-        indices: &[usize],
-        parameters: &[f64],
-        trotter: bool,
-    ) -> Result<State> {
-        Ok(A::wrap(
-            self.prepare_buffer::<A>(indices, parameters, trotter)?,
+    ) -> Result<State<T>> {
+        Ok(State::new(
+            self.prepare_buffer(indices, parameters, trotter)?,
         ))
     }
-    pub(crate) fn prepare_buffer<A: Amplitude>(
+    pub(crate) fn prepare_buffer(
         &self,
         indices: &[usize],
-        parameters: &[f64],
+        parameters: &[T],
         trotter: bool,
-    ) -> Result<Buffer<A>> {
+    ) -> Result<Buffer<Complex<T>>> {
         let basis = self.register("prepare_state")?;
         let expanded = self.sequence(indices, parameters)?;
-        evolution::state_from::<A>(
+        evolution::state_from::<T>(
             &self.context,
             basis,
             &expanded.operators,
@@ -239,67 +217,47 @@ impl QuantumProblem {
         )
     }
     /// `2 Re <H psi | G_i psi>` for every pool generator (the Hamiltonian
-    /// without its identity term when `centered`). `H psi` is stored in the
-    /// state precision, `G_i psi` is a float64 row, the sums are float64.
-    pub fn pool_gradients(&self, state: &State, centered: bool) -> Result<Vec<f64>> {
+    /// without its identity term when `centered`). Every row and sum is in the precision of the
+    /// problem.
+    pub fn pool_gradients(&self, state: &State<T>, centered: bool) -> Result<Vec<T>> {
         self.pool_gradients_for(state, centered, &self.hamiltonian)
     }
     /// Like [`Self::pool_gradients`], evaluated against an explicit Pauli `hamiltonian` (for
     /// example, a top-term surrogate operator used during proposal screening).
     pub fn pool_gradients_for(
         &self,
-        state: &State,
+        state: &State<T>,
         centered: bool,
-        hamiltonian: &Operator,
-    ) -> Result<Vec<f64>> {
-        match state {
-            State::Float64(buffer) => {
-                self.pool_gradients_of::<C64>(hamiltonian, buffer.as_slice(), centered, None)
-            }
-            State::Float32(buffer) => {
-                self.pool_gradients_of::<Complex32>(hamiltonian, buffer.as_slice(), centered, None)
-            }
-        }
+        hamiltonian: &Operator<T>,
+    ) -> Result<Vec<T>> {
+        self.pool_gradients_of(hamiltonian, state.as_slice(), centered)
     }
     /// Exact diagonal second-order curvature `<psi | [[H, G_i], G_i] | psi>` (= `d^2 E / d theta_i^2 |_{0}`)
     /// for every generator `G_i` in the pool on `state`.
-    pub fn pool_curvatures(&self, state: &State) -> Result<Vec<f64>> {
-        match state {
-            State::Float64(buffer) => self.pool_curvatures_of::<C64>(buffer.as_slice()),
-            State::Float32(buffer) => self.pool_curvatures_of::<Complex32>(buffer.as_slice()),
-        }
+    pub fn pool_curvatures(&self, state: &State<T>) -> Result<Vec<T>> {
+        self.pool_curvatures_of(state.as_slice())
     }
     /// Like [`Self::pool_gradients`] with `centered = true`, reusing a precomputed `(H - I) psi`
-    /// float64 buffer (such as the one retained from [`evolution::Forward::finish_with_hpsi`]).
+    /// buffer (such as the one retained from [`evolution::Forward::finish_with_hpsi`]).
     pub(crate) fn pool_gradients_with_centered_hpsi(
         &self,
-        state: &State,
-        hpsi_wide: &[C64],
-    ) -> Result<Vec<f64>> {
+        state: &State<T>,
+        hpsi: &[Complex<T>],
+    ) -> Result<Vec<T>> {
         let basis = self.register("pool gradients on a local state")?;
-        match state {
-            State::Float64(buffer) => {
-                // Zero-copy reuse of `(H - I) psi` directly in Float64 without allocating `D`.
-                self.pool_gradients_with_slice::<C64, C64>(basis, buffer.as_slice(), hpsi_wide)
-            }
-            State::Float32(buffer) => self.pool_gradients_of::<Complex32>(
-                &self.hamiltonian,
-                buffer.as_slice(),
-                true,
-                Some(hpsi_wide),
-            ),
-        }
+        self.pool_gradients_with_slice(basis, state.as_slice(), hpsi)
     }
-    pub fn pool_curvatures_of<A: Amplitude>(&self, state: &[A]) -> Result<Vec<f64>> {
+    pub fn pool_curvatures_of(&self, state: &[Complex<T>]) -> Result<Vec<T>> {
         let ctx = &self.context;
         let basis = self.register("pool curvatures on a local state")?;
         let d = basis.len();
         if state.len() != d || !amplitude::finite(state) {
             return Err(invalid("state must be finite and match the operator basis"));
         }
-        let mut hpsi = ctx.allocate::<C64>(d)?;
+        let one = Complex::new(T::ONE, T::ZERO);
+        let mut hpsi = ctx.allocate::<Complex<T>>(d)?;
         self.hamiltonian
-            .add_centered_into(basis, state, C64::new(1., 0.), hpsi.as_mut_slice());
+            .add_centered_into(basis, state, one, hpsi.as_mut_slice());
         let hpsi_slice = hpsi.as_slice();
         let work = self
             .pool
@@ -308,65 +266,55 @@ impl QuantumProblem {
             .saturating_mul(self.hamiltonian.terms.len().max(1));
         let threads = parallel::threads_for(ctx, work, self.pool.len());
         let mut lanes = (0..threads)
-            .map(|_| Ok((ctx.allocate::<C64>(d)?, ctx.allocate::<C64>(d)?)))
+            .map(|_| {
+                Ok((
+                    ctx.allocate::<Complex<T>>(d)?,
+                    ctx.allocate::<Complex<T>>(d)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
-        let mut out = vec![0.; self.pool.len()];
+        let mut out = vec![T::ZERO; self.pool.len()];
         parallel::parallel_tasks(ctx, &mut out, &mut lanes, |first, values, (g_buf, work)| {
             let g_slice = g_buf.as_mut_slice();
             let w_slice = work.as_mut_slice();
             for (k, value) in values.iter_mut().enumerate() {
                 let op = &self.pool[first + k].operator;
                 op.apply_into(basis, state, g_slice);
-                w_slice.fill(C64::default());
+                w_slice.fill(Complex::default());
                 self.hamiltonian
-                    .add_centered_into(basis, g_slice, C64::new(1., 0.), w_slice);
-                let ghg = inner_wide(g_slice, w_slice).re;
+                    .add_centered_into(basis, g_slice, one, w_slice);
+                let ghg = amplitude::inner(g_slice, w_slice).re;
                 op.apply_into(basis, g_slice, w_slice);
-                let hgg = inner_wide(hpsi_slice, w_slice).re;
-                *value = 2. * (ghg + hgg);
+                let hgg = amplitude::inner(hpsi_slice, w_slice).re;
+                *value = T::constant(2.) * (ghg + hgg);
             }
         });
         Ok(out)
     }
-    fn pool_gradients_of<A: Amplitude>(
+    fn pool_gradients_of(
         &self,
-        hamiltonian: &Operator,
-        state: &[A],
+        hamiltonian: &Operator<T>,
+        state: &[Complex<T>],
         centered: bool,
-        precomputed_hpsi_wide: Option<&[C64]>,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Vec<T>> {
         let ctx = &self.context;
         let basis = self.register("pool gradients on a local state")?;
         let d = basis.len();
-        if let Some(pre) = precomputed_hpsi_wide {
-            if pre.len() != d {
-                return Err(invalid(
-                    "precomputed H psi length must match the operator basis",
-                ));
-            }
-            let mut buf = ctx.allocate::<A>(d)?;
-            for (dst, &src) in buf.as_mut_slice().iter_mut().zip(pre) {
-                *dst = A::narrow(src);
-            }
-            return self.pool_gradients_with_slice(basis, state, buf.as_slice());
+        let one = Complex::new(T::ONE, T::ZERO);
+        let mut buf = ctx.allocate::<Complex<T>>(d)?;
+        if centered {
+            hamiltonian.add_centered_into(basis, state, one, buf.as_mut_slice())
+        } else {
+            hamiltonian.add_into(basis, state, one, buf.as_mut_slice())
         }
-        let mut buf = ctx.allocate::<A>(d)?;
-        let mut acc = ctx.allocate::<C64>(A::accumulator_len(d))?;
-        A::with_wide(buf.as_mut_slice(), acc.as_mut_slice(), |wide| {
-            if centered {
-                hamiltonian.add_centered_into(basis, state, C64::new(1., 0.), wide)
-            } else {
-                hamiltonian.add_into(basis, state, C64::new(1., 0.), wide)
-            }
-        });
         self.pool_gradients_with_slice(basis, state, buf.as_slice())
     }
-    pub(crate) fn pool_gradients_with_slice<A: Amplitude, H: Amplitude>(
+    pub(crate) fn pool_gradients_with_slice(
         &self,
         basis: &Basis,
-        state: &[A],
-        hpsi: &[H],
-    ) -> Result<Vec<f64>> {
+        state: &[Complex<T>],
+        hpsi: &[Complex<T>],
+    ) -> Result<Vec<T>> {
         let ctx = &self.context;
         let d = basis.len();
         if state.len() != d || hpsi.len() != d || !amplitude::finite(state) {
@@ -375,9 +323,10 @@ impl QuantumProblem {
         // A sparse state restricts each generator's work to the rows it can write. The route is
         // chosen once from the data (the support of the state and the finiteness of `H psi`),
         // never from the thread count, and gives the dense bits: see `Operator::apply_support_into`
-        // and `amplitude::inner_wide_rows`. A non-finite `H psi` would turn a skipped `0 * inf`
+        // and `amplitude::inner_rows`. A non-finite `H psi` would turn a skipped `0 * inf`
         // into a NaN the dense dot has, so it takes the dense route.
-        let nonzero = state.iter().filter(|a| **a != A::default()).count();
+        let zero = Complex::<T>::default();
+        let nonzero = state.iter().filter(|a| **a != zero).count();
         let restricted = nonzero.saturating_mul(RESTRICTED_SUPPORT) < d && amplitude::finite(hpsi);
         let _support_bytes = ctx.reserve(if restricted {
             nonzero.saturating_mul(size_of::<usize>())
@@ -388,7 +337,7 @@ impl QuantumProblem {
             state
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| **a != A::default())
+                .filter(|(_, a)| **a != zero)
                 .map(|(row, _)| row)
                 .collect::<Vec<_>>()
         });
@@ -412,9 +361,10 @@ impl QuantumProblem {
             None => 0,
         })?;
         let mut lanes = (0..threads)
-            .map(|_| Ok((ctx.allocate::<C64>(d)?, Vec::<usize>::new())))
+            .map(|_| Ok((ctx.allocate::<Complex<T>>(d)?, Vec::<usize>::new())))
             .collect::<Result<Vec<_>>>()?;
-        let mut out = vec![0.; self.pool.len()];
+        let mut out = vec![T::ZERO; self.pool.len()];
+        let two = T::constant(2.);
         parallel::parallel_tasks(
             ctx,
             &mut out,
@@ -427,15 +377,15 @@ impl QuantumProblem {
                         operator.apply_support_into(basis, state, support, action, written)
                     });
                     if restricted {
-                        *value = 2. * amplitude::inner_wide_rows(hpsi, action, written).re;
+                        *value = two * amplitude::inner_rows(hpsi, action, written).re;
                         for &row in written.iter() {
-                            action[row] = C64::default();
+                            action[row] = zero;
                         }
                     } else {
                         operator.apply_into(basis, state, action);
-                        *value = 2. * inner_wide(hpsi, action).re;
+                        *value = two * amplitude::inner(hpsi, action).re;
                         if support.is_some() {
-                            action.fill(C64::default());
+                            action.fill(zero);
                         }
                     }
                 }
@@ -446,8 +396,8 @@ impl QuantumProblem {
     pub fn sequence<'a>(
         &'a self,
         indices: &[usize],
-        parameters: &[f64],
-    ) -> Result<crate::hva::Expanded<'a>> {
+        parameters: &[T],
+    ) -> Result<crate::hva::Expanded<'a, T>> {
         if let Some(hva) = &self.hva {
             return hva.expand(&self.pool, indices, parameters);
         }
@@ -466,7 +416,7 @@ impl QuantumProblem {
         Ok(crate::hva::Expanded {
             operators,
             parameters: parameters.to_vec(),
-            links: (0..parameters.len()).map(|i| (i, 1.)).collect(),
+            links: (0..parameters.len()).map(|i| (i, T::ONE)).collect(),
         })
     }
 }

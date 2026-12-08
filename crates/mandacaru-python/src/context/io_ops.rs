@@ -67,40 +67,63 @@ impl PyContext {
                 "a sparse Hamiltonian matrix needs a state-vector register; a register-free (shot-based) problem builds none",
             ));
         }
-        let inner = py
+        let space = crate::group::problem_space(register_free, sector, symmetry_sector)
+            .map_err(crate::error)?;
+        let modes = n_spatial_orbitals
+            .checked_mul(2)
+            .ok_or(Error::Overflow)
+            .map_err(error)?;
+        let encoding =
+            mandacaru_algebra::Encoding::new(mapping, modes, num_particles).map_err(error)?;
+        // The problem's own pool (the collinear fermionic one, or a spinor problem's spin-orbit
+        // one) stays as built; any other name replaces it, and a spinor problem refuses the
+        // names that keep the spin of an excitation.
+        let shape = quantum::Shape {
+            pool,
+            taper,
+            symmetry_sector,
+            dense: false,
+            sparse,
+            include_singles,
+        };
+        let inner = match precision {
+            mandacaru_math::storage::Precision::Float64 => {
+                let operator = py
+                    .detach(|| operator.inner.copy_into(&self.inner))
+                    .map_err(error)?;
+                quantum::Problem::Float64(self.problem_of(py, encoding, operator, space, &shape)?)
+            }
+            mandacaru_math::storage::Precision::Float32 => {
+                let operator = py
+                    .detach(|| quantum::operator_in::<f32>(&self.inner, &operator.inner))
+                    .map_err(error)?;
+                quantum::Problem::Float32(self.problem_of(py, encoding, operator, space, &shape)?)
+            }
+        };
+        Ok(quantum::PyQuantumProblem { inner })
+    }
+    /// The problem of `operator` under `encoding`, shaped as the call asks.
+    fn problem_of<T: mandacaru_algebra::Scalar>(
+        &self,
+        py: Python<'_>,
+        encoding: mandacaru_algebra::Encoding,
+        operator: mandacaru_algebra::Operator<T>,
+        space: mandacaru_quantum::Space,
+        shape: &quantum::Shape<'_>,
+    ) -> PyResult<mandacaru_quantum::QuantumProblem<T>> {
+        let problem = py
             .detach(|| {
-                let modes = n_spatial_orbitals.checked_mul(2).ok_or(Error::Overflow)?;
-                let encoding = mandacaru_algebra::Encoding::new(mapping, modes, num_particles)?;
-                let operator = operator.inner.copy_into(&self.inner)?;
-                let mut problem = mandacaru_quantum::QuantumProblem::from_operator_in(
+                mandacaru_quantum::QuantumProblem::from_operator_in(
                     &self.inner,
                     encoding,
                     operator,
-                    mandacaru_quantum::Space::requested(register_free, sector, symmetry_sector)?,
+                    space,
                     false,
-                    include_singles,
-                )?
-                .with_precision(precision);
-                // The problem's own pool (the collinear fermionic one, or a spinor problem's
-                // spin-orbit one) stays as built; any other name replaces it, and a spinor
-                // problem refuses the names that keep the spin of an excitation.
-                if pool != problem.pool_name {
-                    problem.use_pool(pool, include_singles)?;
-                }
-                if taper {
-                    problem.taper()?;
-                }
-                if symmetry_sector {
-                    problem.attach_register(mandacaru_quantum::Register::Symmetry, false)?;
-                }
-                Ok::<_, Error>(problem)
+                    shape.include_singles,
+                )
             })
             .map_err(error)?;
-        let mut inner = inner;
-        if sparse {
-            quantum::attach_sparse(py, &mut inner)?;
-        }
-        Ok(quantum::PyQuantumProblem { inner })
+        quantum::shaped(py, problem, shape)
     }
 
     pub(super) fn nonlocal_correlation_impl<'py>(
@@ -165,6 +188,10 @@ impl PyContext {
         periodic: bool,
         comment: &str,
     ) -> PyResult<()> {
+        // On a group of ranks only the rank 0 writes.
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         let shape: [usize; 3] = data
             .shape()
             .try_into()
@@ -206,6 +233,9 @@ impl PyContext {
         fermi_level: f64,
         comment: &str,
     ) -> PyResult<()> {
+        if !crate::group::writes_output() {
+            return Ok(());
+        }
         let shape: [usize; 4] = energies
             .shape()
             .try_into()
@@ -479,31 +509,39 @@ impl PyContext {
                 "choose either dense or sparse storage",
             ));
         }
-        let mut inner = py
+        let document = py
             .detach(|| {
                 mandacaru_core::persistence::Document::read(
                     &self.inner,
                     std::path::Path::new(&path),
                     mandacaru_core::persistence::HAMILTONIAN,
-                )?
-                .problem_in(
-                    &self.inner,
-                    mandacaru_quantum::Space::requested(false, sector, symmetry_sector)?,
-                    dense && !symmetry_sector,
-                    include_singles,
                 )
-                .map(|problem| problem.with_precision(precision))
-                .and_then(|mut problem| {
-                    if symmetry_sector {
-                        problem.attach_register(mandacaru_quantum::Register::Symmetry, dense)?;
-                    }
-                    Ok(problem)
-                })
             })
             .map_err(error)?;
-        if sparse {
-            quantum::attach_sparse(py, &mut inner)?;
-        }
+        let space =
+            mandacaru_quantum::Space::requested(false, sector, symmetry_sector).map_err(error)?;
+        let inner = quantum::by_precision!(precision, T => {
+            let problem = py
+                .detach(|| {
+                    document.problem_in::<T>(
+                        &self.inner,
+                        space,
+                        dense && !symmetry_sector,
+                        include_singles,
+                    )
+                })
+                .map_err(error)?;
+            // The file's own pool stays as built.
+            let shape = quantum::Shape {
+                pool: &problem.pool_name.clone(),
+                taper: false,
+                symmetry_sector,
+                dense,
+                sparse,
+                include_singles,
+            };
+            quantum::shaped(py, problem, &shape)?
+        });
         Ok(quantum::PyQuantumProblem { inner })
     }
 }

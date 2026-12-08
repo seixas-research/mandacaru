@@ -12,9 +12,9 @@
 //! the raw value at a modest resolution can fail a 1 % gate. This module owns
 //! its transform and does not depend on `Poisson`.
 use super::{fft::Fft3, invalid, SpatialGrid};
-use crate::{product, Buffer, Context, Result};
-use nalgebra::{Matrix3, Vector3};
-use num_complex::Complex64 as C64;
+use crate::{product, Buffer, Context, Real, Result};
+use nalgebra::{Matrix3, RealField, Vector3};
+use num_complex::Complex;
 
 /// `int_cube d^3r / r = CUBE_CONSTANT * L^2 = (3 ln(2 + sqrt 3) - pi/2) L^2`.
 pub const CUBE_CONSTANT: f64 = 2.380_077_363_979_553;
@@ -234,32 +234,34 @@ pub fn minimum_image_radius(kernel: &[f64]) -> f64 {
 /// times Bohr^3), so `spectrum()[0]` is the kernel's integral over the cell.
 /// Resident memory is `8 N` bytes of spectrum plus `16 N` of workspace, all
 /// reserved from the context; building from a kernel holds that kernel too.
-pub struct RealKernel {
+pub struct RealKernel<T: Real = f64> {
     shape: [usize; 3],
-    dv: f64,
-    spectrum: Buffer<f64>,
-    work: Buffer<C64>,
-    fft: Fft3,
+    dv: T,
+    spectrum: Buffer<T>,
+    work: Buffer<Complex<T>>,
+    fft: Fft3<T>,
 }
-impl RealKernel {
+impl<T: Real> RealKernel<T> {
     /// `kernel` is in FFT order. It must be finite and even (to
-    /// [`EVEN_TOLERANCE`], relative), which is what makes the transform real.
-    pub fn new(ctx: &Context, grid: &SpatialGrid, kernel: &[f64]) -> Result<Self> {
+    /// [`EVEN_TOLERANCE`], relative, or ten machine epsilons of the precision if that is
+    /// larger), which is what makes the transform real.
+    pub fn new(ctx: &Context, grid: &SpatialGrid, kernel: &[T]) -> Result<Self> {
         if !grid.periodic {
             return Err(invalid("a kernel transform needs a periodic grid"));
         }
         let shape = grid.index.shape();
         let n = grid.index.points();
-        if kernel.len() != n || kernel.iter().any(|v| !v.is_finite()) {
+        if kernel.len() != n || kernel.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid("kernel must be finite and match the grid"));
         }
         let [nx, ny, nz] = shape;
+        let tolerance = RealField::max(T::constant(EVEN_TOLERANCE), T::constant(10.) * T::EPS);
         for i in 0..nx {
             for j in 0..ny {
                 for k in 0..nz {
                     let a = kernel[(i * ny + j) * nz + k];
                     let b = kernel[(((nx - i) % nx) * ny + (ny - j) % ny) * nz + (nz - k) % nz];
-                    if (a - b).abs() > EVEN_TOLERANCE * a.abs().max(b.abs()) {
+                    if (a - b).mag() > tolerance * RealField::max(a.mag(), b.mag()) {
                         return Err(invalid(
                             "kernel must be even, K(d) = K(-d), for a real transform",
                         ));
@@ -267,14 +269,14 @@ impl RealKernel {
                 }
             }
         }
-        let mut fft = Fft3::new(ctx, shape)?;
-        let mut work = ctx.allocate::<C64>(n)?;
-        let mut spectrum = ctx.allocate::<f64>(n)?;
+        let mut fft = Fft3::<T>::new(ctx, shape)?;
+        let mut work = ctx.allocate::<Complex<T>>(n)?;
+        let mut spectrum = ctx.allocate::<T>(n)?;
         for (w, &k) in work.as_mut_slice().iter_mut().zip(kernel) {
-            *w = C64::new(k, 0.);
+            *w = Complex::new(k, T::ZERO);
         }
         fft.transform(work.as_mut_slice(), false)?;
-        let dv = grid.index.dv();
+        let dv = T::constant(grid.index.dv());
         for (s, w) in spectrum.as_mut_slice().iter_mut().zip(work.as_slice()) {
             *s = w.re * dv;
         }
@@ -289,11 +291,11 @@ impl RealKernel {
     pub fn shape(&self) -> [usize; 3] {
         self.shape
     }
-    pub fn spectrum(&self) -> &[f64] {
+    pub fn spectrum(&self) -> &[T] {
         self.spectrum.as_slice()
     }
     /// `out = (K * rho)(r)`, the circular convolution with the volume element.
-    pub fn convolve_into(&mut self, rho: &[C64], out: &mut [C64]) -> Result<()> {
+    pub fn convolve_into(&mut self, rho: &[Complex<T>], out: &mut [Complex<T>]) -> Result<()> {
         if out.len() != rho.len() {
             return Err(invalid("convolution output must match its density"));
         }
@@ -303,28 +305,30 @@ impl RealKernel {
         Ok(())
     }
     /// `Re int rho* (K * rho) dV`, from the spectrum alone (no inverse transform).
-    pub fn quadratic_form(&mut self, rho: &[C64]) -> Result<f64> {
+    pub fn quadratic_form(&mut self, rho: &[Complex<T>]) -> Result<T> {
         self.load_forward(rho)?;
-        let n = self.work.as_slice().len() as f64;
+        let n = T::constant(self.work.as_slice().len() as f64);
         Ok(self.dv / n
             * self
                 .work
                 .as_slice()
                 .iter()
                 .zip(self.spectrum.as_slice())
-                .map(|(r, s)| s * r.norm_sqr())
-                .sum::<f64>())
+                .map(|(r, &s)| s * r.norm_sqr())
+                .fold(-T::ZERO, |sum, term| sum + term))
     }
-    fn load_forward(&mut self, rho: &[C64]) -> Result<()> {
+    fn load_forward(&mut self, rho: &[Complex<T>]) -> Result<()> {
         if rho.len() != self.work.as_slice().len()
-            || rho.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+            || rho
+                .iter()
+                .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         {
             return Err(invalid("density must be finite and match the grid"));
         }
         self.work.as_mut_slice().copy_from_slice(rho);
         self.fft.transform(self.work.as_mut_slice(), false)
     }
-    fn load(&mut self, rho: &[C64]) -> Result<()> {
+    fn load(&mut self, rho: &[Complex<T>]) -> Result<()> {
         self.load_forward(rho)?;
         for (w, s) in self
             .work
@@ -340,7 +344,17 @@ impl RealKernel {
 
 /// The Wigner-Seitz kernel of `grid` with its transform. Peak memory while
 /// building is `8 N` (kernel) `+ 8 N` (spectrum) `+ 16 N` (workspace) bytes.
-pub fn wigner_seitz(ctx: &Context, grid: &SpatialGrid, shells: usize) -> Result<RealKernel> {
+pub fn wigner_seitz<T: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    shells: usize,
+) -> Result<RealKernel<T>> {
     let kernel = minimum_image_kernel(ctx, grid, shells)?;
-    RealKernel::new(ctx, grid, kernel.as_slice())
+    // The kernel is formed from the geometry in float64 and rounded once into `T`.
+    let mut rounded = ctx.allocate::<T>(kernel.as_slice().len())?;
+    for (to, &from) in rounded.as_mut_slice().iter_mut().zip(kernel.as_slice()) {
+        *to = T::constant(from);
+    }
+    drop(kernel);
+    RealKernel::new(ctx, grid, rounded.as_slice())
 }

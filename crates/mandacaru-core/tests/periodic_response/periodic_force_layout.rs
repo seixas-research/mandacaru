@@ -168,7 +168,10 @@ fn checked_run(label: &str, ctx: &Context, held: usize) -> (Vec<Item>, Footprint
         ctx.layout().workers()
     );
     if ctx.layout().workers() > 1 {
-        assert!(ctx.workers_peak() > 1, "{label}: no two workers at once");
+        assert!(
+            ctx.workers_total() > 1,
+            "{label}: no region handed to workers"
+        );
     } else {
         assert_eq!(ctx.workers_peak(), 0, "{label}: the reference ran a region");
     }

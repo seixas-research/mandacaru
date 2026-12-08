@@ -1,30 +1,29 @@
 //! The analytic variational force of a double-factorized model at a truncation of exactly zero
-//! (FF-4a, gate G-F4a). At `truncation = 0` the
+//! At `truncation = 0` the
 //! representation drops only the round-off pairs and equals the dense model, and the force path
 //! reads no two-body element, so the force must equal the dense force. A truncation above zero has
 //! the exact derivative of its truncated operator on the state-vector route of a closed-shell
-//! molecule (FF-4c, the `*_truncated_force_*` tests below); the device, subspace and unrestricted
-//! routes have it too, and the refusals that stay are pinned (FF-5, `double_factorized_routes.rs`).
+//! molecule (the `*_truncated_force_*` tests below); the device, subspace and unrestricted
+//! routes have it too, and the refusals that stay are pinned (`double_factorized_routes.rs`).
 //!
 //! Each case builds the dense and the double-factorized model of one active space on the same
 //! reference, takes the ADAPT-VQE sequence of the dense problem, and evaluates both forces at the
 //! same state: the Hartree-Fock determinant, the converged ADAPT state, and a fixed ansatz
 //! (VQE) at displaced parameters, whose Lagrangian correction enters the force.
 //!
-//! FF-4b adds, in the same file: the refusal of a
+//! The same file holds the refusal of a
 //! double-factorized PAW supercell force at truncation 0 (`a_double_factorized_supercell_...`), the
 //! replay seam (`*_replay_seam_...`: kept counts replayed at a rebuilt geometry), the operator-build
 //! memory probe, the option (A) baseline and the `delta_min` scan of the replay oracle.
 //!
-//! FF-4c adds gate G-F4c: the analytic force of the truncated
+//! The truncated gate: the analytic force of the truncated
 //! model against the replay oracle at 1e-4, 1e-3 and 1e-2 Ha (`water_truncated_force_...`,
 //! `h4_truncated_force_...`), the refusal of a kept set within a gap tolerance of a crossing, the
 //! route of a replayed cut at a truncation of zero, and the axis-aligned water.
 //!
-//! FF-4d replaced the fixed relative gap of that refusal
-//! by the crossing distance of the cut leaves; FF-4e measures the force error against
-//! the relative gap (`water_force_error_against_the_gap`), deletes the distance refusal and keeps
-//! the crossing as a reported number: every G-F4c row prints the crossing its force measured and
+//! The crossing distance of the cut leaves is a reported number, not a refusal; the force error
+//! is measured against
+//! the relative gap (`water_force_error_against_the_gap`): every truncated row prints the crossing its force measured and
 //! records a refusal instead of stopping (`water_a_cut_near_a_crossing_...`,
 //! `water_axis_aligned_truncations_...`).
 use crate::paw_forces_support;
@@ -42,7 +41,7 @@ use mandacaru_quantum::{properties, response, response::MeasuredDensities, Solve
 use paw_forces_support::synthetic::{integrals, solve, Method, H2};
 use variational_forces_support::oracle;
 
-/// The bound of G-F4a, Hartree per Bohr.
+/// The bound of the truncation-zero gate, Hartree per Bohr.
 const GATE: f64 = 1e-9;
 
 /// Linear H4: two occupied orbitals, degenerate pi pairs, a frozen orbital.
@@ -113,7 +112,7 @@ fn h2_device_force_at_truncation_zero_equals_the_dense_device_force() {
                 &ctx,
                 &problem.encoding,
                 basis,
-                prepared.complex128().unwrap(),
+                prepared.as_slice(),
             )
             .unwrap();
             let one: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
@@ -135,7 +134,7 @@ fn h2_device_force_at_truncation_zero_equals_the_dense_device_force() {
             .map(|(x, y)| (x - y).abs())
             .fold(0f64, f64::max);
         println!(
-            "[G-F4a] device {spec}: {} operators, max |F_df0 - F_dense| {gap:.3e} Ha/Bohr",
+            "[truncation 0] device {spec}: {} operators, max |F_df0 - F_dense| {gap:.3e} Ha/Bohr",
             sequence.0.len()
         );
         assert!(gap < GATE, "{gap:.3e} Ha/Bohr");
@@ -227,7 +226,7 @@ fn a_double_factorized_supercell_force_matches_finite_differences() {
                 None,
             )
             .unwrap();
-        let psi_dense = solved_dense.state.complex128().unwrap();
+        let psi_dense = solved_dense.state.as_slice();
         let f_dense = response::gradient(
             &base,
             &reference,
@@ -275,7 +274,7 @@ fn a_double_factorized_supercell_force_matches_finite_differences() {
             .unwrap();
         let (ops, params) = sequence(&base, &model);
         let prepared = problem.prepare_state(&ops, &params, true).unwrap();
-        let psi = prepared.complex128().unwrap();
+        let psi = prepared.as_slice();
         let grad = response::gradient(
             &base,
             &reference,
@@ -333,7 +332,7 @@ fn a_double_factorized_supercell_force_matches_finite_differences() {
                 .unwrap();
             let moved_basis = moved_prob.register("fd").unwrap();
             let state = moved_prob.prepare_state(&ops, &params, true).unwrap();
-            let psi_m = state.complex128().unwrap();
+            let psi_m = state.as_slice();
             let act = moved_prob
                 .hamiltonian
                 .apply(&ctx, moved_basis, psi_m)
@@ -480,7 +479,7 @@ fn adapt_state(
         &base.context,
         &problem.encoding,
         basis,
-        prepared.complex128().unwrap(),
+        prepared.as_slice(),
     )
     .unwrap();
     (problem, sequence, rdms)
@@ -492,7 +491,7 @@ fn energy_of(model: &transform::Model, rdms: &properties::SpatialRdms) -> f64 {
     oracle::contracted(model, rdms, &identity, &vec![C64::new(1., 0.); model.m]).unwrap()
 }
 
-/// G-F4b, the seam: a model rebuilt with the fixed Coulomb pivots at the unchanged geometry and
+/// The seam: a model rebuilt with the fixed Coulomb pivots at the unchanged geometry and
 /// replayed with the fixed per-leaf kept counts reproduces the truncated energy. All in Hartree:
 /// the replay on the same integrals (the mechanism alone: bitwise), the replay against a fresh
 /// truncation of the rebuilt integrals (the same kept set: the replay adds nothing), the replay
@@ -518,7 +517,7 @@ fn replay_seam(base: &MolecularIntegrals, reference: &MeanField, spec: &str, tru
             Representation::DoubleFactorized { truncation: 0. },
         )
         .unwrap();
-    // The augmentation leaves are never truncated (`double_factorized.rs`, FF-4b item 2): their
+    // The augmentation leaves are never truncated (`double_factorized.rs`): their
     // kept counts at this truncation are those of the untruncated model.
     let whole = factorized.kept_counts.len() - factorized.augmentation;
     assert_eq!(
@@ -601,7 +600,7 @@ fn replay_seam(base: &MolecularIntegrals, reference: &MeanField, spec: &str, tru
     // One unit in the last place of the energy being compared.
     let ulp = f64::from_bits(e0.abs().to_bits() + 1) - e0.abs();
     println!(
-        "[G-F4b] {spec} truncation {truncation:.1e} Ha: {} of {} eigenpairs kept in {} leaves; \
+        "[seam] {spec} truncation {truncation:.1e} Ha: {} of {} eigenpairs kept in {} leaves; \
          rebuilt tensor vs dense {tensor_gap:.2e} Ha; max leaf eigenvalue gap {eigenvalue_gap:.2e}; \
          |dE|: replay on the same integrals {mechanism:.2e} Ha (leaves bitwise equal: {identical}), \
          replay vs fresh truncation of the rebuilt integrals {against_fresh:.2e} Ha, replay vs \
@@ -723,8 +722,8 @@ fn find_cut(
     None
 }
 
-/// G-F4e: a cut within a relative gap of `NEAR` of a crossing (FF-4b's leaf 12) gives its force
-/// (FF-4d refused it by crossing distance), and the model reports the crossing of its smallest-gap
+/// A cut within a relative gap of `NEAR` of a crossing (leaf 12 of the water model) gives its
+/// force (it is not refused by crossing distance), and the model reports the crossing of its smallest-gap
 /// leaf: the leaf, the gap the model recorded, the rate, the distance `gap / rate`.
 #[test]
 fn water_a_cut_near_a_crossing_gives_its_force_and_reports_the_crossing() {
@@ -769,7 +768,7 @@ fn water_a_cut_near_a_crossing_gives_its_force_and_reports_the_crossing() {
             &reference,
             &near,
             &problem,
-            prepared.complex128().unwrap(),
+            prepared.as_slice(),
             &response::Options {
                 internal: true,
                 ..Default::default()
@@ -780,7 +779,7 @@ fn water_a_cut_near_a_crossing_gives_its_force_and_reports_the_crossing() {
             .crossing()
             .expect("the force records the crossing it measured");
         println!(
-            "[G-F4e] hand-built cut: leaf {leaf} keeps {keep} of {}, gap {gap:.3e}; crossing {crossing:?}; largest force \
+            "[crossing] hand-built cut: leaf {leaf} keeps {keep} of {}, gap {gap:.3e}; crossing {crossing:?}; largest force \
              component {:.3e} Ha/Bohr",
             center[leaf].len(),
             force.gradient.as_slice().iter().fold(0f64, |a, b| a.max(b.abs()))

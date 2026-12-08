@@ -32,6 +32,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
+from .. import _native
+
 
 _ACTIVE_TIMINGS = ContextVar("mandacaru_active_timings", default=None)
 
@@ -62,8 +64,7 @@ def peak_memory_mb() -> float:
         return float("nan")
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # ru_maxrss is bytes on macOS, kibibytes on Linux.
-    scale = 1.0 if sys.platform == "darwin" else 1024.0
-    return float(ru) * scale / (1024.0 ** 2)
+    return float(ru) * (1.0 if sys.platform == "darwin" else 1024.0) / (1024.0 ** 2)
 
 
 def cpu_count() -> int | None:
@@ -153,16 +154,16 @@ class Timings:
         """The machine context for a performance report.
 
         ``parallelization`` is the calculation's processor layout and ``cpu_count`` what the
-        machine offers; ``mpi`` records that there is no distributed parallelism at all
-        (Mandacaru is a single process, shared-memory threads inside the native kernels),
-        which is worth stating rather than leaving to be inferred.
+        machine offers; ``mpi`` records whether the calculation ran on the ranks of a launch
+        (the native group states it: one process with shared-memory threads, or the number of
+        ranks), which is worth stating rather than leaving to be inferred.
         """
         return {
             "integration_backend": "Rust",
             "parallelization": ("n/a (not recorded)" if self.parallelization is None
                                 else self.parallelization),
             "cpu_count": cpu_count(),
-            "mpi": "not used (single process, shared-memory scoped threads)",
+            "mpi": _native.group_description(),
             "peak_memory_MiB": self.peak_memory_mb,
         }
 

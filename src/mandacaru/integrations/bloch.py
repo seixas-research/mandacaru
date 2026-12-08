@@ -85,7 +85,7 @@ def hao_supercell_options(calculation):
 
 
 def hao_forces(calculation, geometry, result):
-    """The crystal force (eV/A) of a quantum method on the HAO supercell (owner Q2): the engine
+    """The crystal force (eV/A) of a quantum method on the HAO supercell: the engine
     reruns the calculation at the 6N displaced geometries from one request
     (``session::periodic_quantum``) and takes the central difference of the energies per cell;
     this hands it the options of each stage.
@@ -93,7 +93,7 @@ def hao_forces(calculation, geometry, result):
     An active space that splits an exactly degenerate orbital group is refused before any
     displaced run: no deterministic frame covers a periodic grid, so every displaced calculation
     keeps whichever members its eigensolver returned, and the differences are not a derivative
-    (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair, 2026-11-12: net force 0.016 eV/A,
+    (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair: net force 0.016 eV/A,
     components changing with the step, nonzero forces across a mirror plane).
     """
     result._reference.require_unsplit(result.hamiltonian, "the crystal force of a quantum method")
@@ -116,9 +116,9 @@ def hao_forces(calculation, geometry, result):
 def check_derivatives(calculation, properties):
     """Which derivatives of a quantum method on a crystal exist, refused before any work.
 
-    On a PAW-LCAO supercell the forces are analytic (Bloch-VQE stage 6a, the Rust gradient of the
+    On a PAW-LCAO supercell the forces are analytic (the Rust gradient of the
     energy per cell). On the HAO basis they are central finite differences of the supercell energy
-    per cell (owner Q2 keeps that route), run by the engine from one request
+    per cell, run by the engine from one request
     (``session::periodic_quantum``); an architecture search is refused there, since its displaced
     runs would be separate searches. The HAO energy is exactly
     invariant under a rigid translation of the crystal (band-limited orbitals and a G-space ion
@@ -127,11 +127,11 @@ def check_derivatives(calculation, properties):
     force is the grid convergence of the band-limited basis (H2 chain, bond derivative: -5.155,
     -5.033, -5.321, -5.153, -5.036, -5.056 eV/A at grid_spacing 0.25, 0.2, 0.15, 0.125, 0.1,
     0.075), not the step (-5.03257, -5.03272, -5.03333 eV/A at 1, 2, 4 mA). Stress on a PAW-LCAO
-    supercell is analytic (Bloch-VQE stage 6d, the Rust strain derivative of the energy per cell).
+    supercell is analytic (the Rust strain derivative of the energy per cell).
     Stress on an HAO or Gaussian basis is refused: a strain moves the grid's wavevectors against
     the band limit, and the set of plane waves kept changes discontinuously (jumps of 6 to 30 meV
     per cell in the second difference of E under a 1 percent uniaxial strain, H2 chain at
-    grid_spacing 0.2 and 0.25, 2026-11-10).
+    grid_spacing 0.2 and 0.25).
     """
     if "stress" in properties and calculation._basis_spec is not None:
         raise NotImplementedError(

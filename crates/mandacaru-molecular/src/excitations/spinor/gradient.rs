@@ -1,5 +1,5 @@
-//! The analytic gradient of one excited state of a spinor Kohn-Sham reference
-//! (`dev_plan/TDDFT_PLAN.md`, T8): `E = E_0 + omega` for a Kramers-unpolarized reference (a
+//! The analytic gradient of one excited state of a spinor Kohn-Sham reference,
+//! `E = E_0 + omega`, for a Kramers-unpolarized reference (a
 //! closed shell, with or without spin-orbit coupling; adiabatic LDA or PBE, with or without +U)
 //! or a magnetized one
 //! without spin-orbit coupling (an odd electron count or initial moments; LDA, or PBE with a

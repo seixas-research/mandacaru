@@ -62,5 +62,6 @@ measurement_cost
 backends
 aws_braket
 scalability
+parallel
 task_farms
 ```

@@ -3,6 +3,7 @@ pub mod atom;
 pub mod capability;
 pub mod configuration;
 pub mod elements;
+mod frame_clamp;
 pub mod grid_xc;
 pub mod hubbard;
 pub mod hubbard_liechtenstein;
@@ -60,9 +61,15 @@ impl Semilocal {
     /// point-function name is read. A registry functional reaches its point function through
     /// [`functional`] instead.
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Lda, Self::Pbe, Self::RegPbe, Self::R2scan, Self::Hse06]
-            .into_iter()
-            .find(|k| k.name() == name)
+        [
+            Self::Lda,
+            Self::Pbe,
+            Self::RegPbe,
+            Self::R2scan,
+            Self::Hse06,
+        ]
+        .into_iter()
+        .find(|k| k.name() == name)
     }
     pub const fn name(self) -> &'static str {
         match self {

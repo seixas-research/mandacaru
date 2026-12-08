@@ -406,7 +406,7 @@ pub struct ResponseResult {
     pub j_response: Option<Vec<f64>>,
     /// Element symbol per shell.
     pub symbols: Vec<String>,
-    /// Whether this response came from a self-consistent outer U loop (`LR-12`).
+    /// Whether this response came from a self-consistent outer U loop.
     pub self_consistent: bool,
     /// The full underlying `Response` object.
     pub response: Response,
@@ -660,7 +660,7 @@ pub fn hubbard_response(
     hubbard_response_with_options(crystal, result, &options)
 }
 
-/// Identifies symmetry-equivalent full-mesh shell columns (`LR-6`) when crystal space-group
+/// Identifies symmetry-equivalent full-mesh shell columns when crystal space-group
 /// operations map Hubbard shells bijectively with matching species, `l`, `U`, `J`, total charge,
 /// and magnetic moment magnitude (`flip` if moments reverse sign).
 pub fn detect_column_sources(crystal: &Crystal, result: &PeriodicResult) -> Vec<ColumnSource> {

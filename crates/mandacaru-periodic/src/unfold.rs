@@ -412,11 +412,9 @@ pub fn tetrahedron_dos(
         None
     };
     let (n, stars, bands, spins) = (mesh.full.len(), mesh.points.len(), c.bands(), c.spins);
-    let uniform = vec![1. / stars as f64; stars];
-    let solved = {
-        let points = setup.matrices_at(ctx, &mesh.points, &uniform)?;
-        analysis::bands_of_points(c, result, &points)?
-    };
+    // Read from the bands this result kept for the same list, or the crystal's own points when the
+    // list is theirs; formed (and kept) otherwise.
+    let solved = analysis::bands_at(c, setup, result, &mesh.points)?;
     let axis_ev = match axis {
         Axis::Given(energies) => energies.to_vec(),
         Axis::Spanning { npoints, margin_ev } => {
@@ -424,6 +422,7 @@ pub fn tetrahedron_dos(
         }
     };
     let axis: Vec<f64> = axis_ev.iter().map(|e| e / HARTREE_TO_EV).collect();
+    let unfolding = ctx.stage("dos unfolding");
     let mut eigenvalues = ctx.allocate::<f64>(product(&[spins, n, bands])?)?;
     for s in 0..spins {
         for (i, &star) in mesh.mapping.iter().enumerate() {
@@ -433,6 +432,8 @@ pub fn tetrahedron_dos(
                 .copy_from_slice(&solved.eigenvalues[from..from + bands]);
         }
     }
+    drop(unfolding);
+    let shell_weights = ctx.stage("dos shell weights");
     let weights = match &shells {
         Some(shells) => {
             let groups = shells.groups.len();
@@ -469,6 +470,8 @@ pub fn tetrahedron_dos(
         }
         None => None,
     };
+    drop(shell_weights);
+    let integration = ctx.stage("dos tetrahedron integration");
     let (dos, integrated, projection) = tetrahedra.spin_summed(
         &mesh.full,
         eigenvalues.as_slice(),
@@ -480,6 +483,7 @@ pub fn tetrahedron_dos(
         c.degeneracy(),
         &axis,
     )?;
+    drop(integration);
     let per_ev =
         |values: Vec<f64>| -> Vec<f64> { values.into_iter().map(|v| v / HARTREE_TO_EV).collect() };
     Ok(Dos {

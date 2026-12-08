@@ -70,6 +70,69 @@ def test_the_irreducible_zone_density_follows_the_whole_mesh_and_unmet_requests_
         atoms.calc.dos(irreducible=True, **request)
 
 
+def test_a_density_asked_again_is_the_one_a_fresh_calculation_gives_to_the_bit(crystal):
+    # The bands of a list of points are kept for the next call that asks for it (a density, the
+    # projected one, the zone's): what comes back is what a calculation that has not been asked
+    # before forms, whichever call came first.
+    axis = np.linspace(-30.0, 60.0, 2001)
+    request = {"energies": axis, "kpts": (8, 1, 1), "integration": "tetrahedron"}
+
+    def solved():
+        atoms = crystal.copy()
+        atoms.calc = Mandacaru(method="dft", basis={"name": "PAW-LCAO", "size": "SZ"},
+                               grid_spacing=0.3, kpts={"size": (4, 1, 1), "gamma": True}, trace=False)
+        atoms.get_potential_energy()
+        return atoms.calc
+
+    first = solved()
+    _, dos = first.dos(**request)
+    _, pdos = first.pdos(**request)
+    _, again = first.dos(**request)
+    _, zone = first.dos(irreducible=True, **request)
+    _, zone_again = first.dos(irreducible=True, **request)
+    assert np.array_equal(dos, again)
+    assert np.array_equal(zone, zone_again)
+    second = solved()
+    _, pdos_first = second.pdos(**request)
+    _, zone_first = second.dos(irreducible=True, **request)
+    _, dos_second = second.dos(**request)
+    assert np.array_equal(dos, dos_second)
+    assert np.array_equal(zone, zone_first)
+    assert sorted(pdos) == sorted(pdos_first)
+    for shell, values in pdos.items():
+        assert np.array_equal(values, pdos_first[shell])
+
+
+def test_the_zone_of_the_calculations_own_mesh_is_the_whole_mesh_density(crystal):
+    # The zone of the calculation's own kpts is the list its SCF formed, so that call reads the
+    # SCF's points instead of forming them: asked first, asked after the whole mesh, or asked
+    # twice, it is the same numbers to the last bit, and it is the whole mesh's density to the
+    # round-off of the tetrahedron formula.
+    axis = np.linspace(-30.0, 60.0, 2001)
+    request = {"energies": axis, "kpts": (4, 1, 1), "integration": "tetrahedron"}
+
+    def solved():
+        atoms = crystal.copy()
+        atoms.calc = Mandacaru(method="dft", basis={"name": "PAW-LCAO", "size": "SZ"},
+                               grid_spacing=0.3, kpts={"size": (4, 1, 1), "gamma": True}, trace=False)
+        atoms.get_potential_energy()
+        return atoms.calc
+
+    first = solved()
+    _, zone = first.dos(irreducible=True, **request)
+    _, zone_again = first.dos(irreducible=True, **request)
+    _, whole = first.dos(**request)
+    second = solved()
+    _, whole_first = second.dos(**request)
+    _, zone_after = second.dos(irreducible=True, **request)
+    assert np.array_equal(zone, zone_again)
+    assert np.array_equal(zone, zone_after)
+    assert np.array_equal(whole, whole_first)
+    assert np.allclose(zone, whole, rtol=0, atol=1e-8 * whole.max())
+    shells = first.pdos(irreducible=True, **request)[1]
+    assert sorted(shells) == sorted(second.pdos(**request)[1])
+
+
 def test_bad_integration_requests_raise(crystal):
     calc = crystal.calc
     with pytest.raises(ValueError, match="integration"):

@@ -1,5 +1,5 @@
-//! PAW shell weights of the DFT+U occupation matrix `n = W^T R W` (HU-2): the
-//! partial-wave projection, computed from the shipped datasets and checked against the owner's
+//! PAW shell weights of the DFT+U occupation matrix `n = W^T R W`: the
+//! partial-wave projection, computed from the shipped datasets and checked against the
 //! sphere fractions, the invariance of `n` under the basis change and the closed forms.
 //!
 //! The datasets are read from `MANDACARU_PAW_PATH/lda-sr` (the scalar-occupation channels also

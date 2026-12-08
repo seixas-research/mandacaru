@@ -17,7 +17,7 @@
 //!
 //! H-5 and H-6 (the projections) are the response `Z` contracted with `dC_ab`: [`super::chain`].
 //!
-//! A spinor crystal (AS-10) runs the same algebra on `rows = 2m` rows `(sigma, mu)` with
+//! A spinor crystal runs the same algebra on `rows = 2m` rows `(sigma, mu)` with
 //! `D_spin = D` (`2m x 2m`, occupation 1 per state, `mult = 1`), as the force pass does: the
 //! spin sum of the pair density is inside `weighted_pairs` (a row reads the component `sigma` of
 //! the state), the tangents of the basis are the scalar `m x N` ones (the strain acts on space

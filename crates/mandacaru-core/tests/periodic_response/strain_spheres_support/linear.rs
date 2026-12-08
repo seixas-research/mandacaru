@@ -8,20 +8,85 @@ use super::local::Local;
 use crate::setup_gradients_support::Cell;
 use mandacaru_math::{angular, Context};
 use mandacaru_paw::{
-    local_split::lattice_angular_rule, local_split::radial_rule,
+    local_split::lattice_angular_rule, local_split::long_range_potential, local_split::radial_rule,
     local_split::short_range_potential_derivative, multipole::shape_function,
 };
 use mandacaru_periodic::{
-    setup::ions::short_range_ion_compensation, setup::ions::LocalPotential,
-    setup::ions::SPHERE_AZIMUTHAL, setup::ions::SPHERE_POLAR, setup::ions::SPHERE_RADIAL,
-    setup::shapes::visit_lattice, setup::shapes::Sites,
+    setup::ions::LocalPotential, setup::ions::SPHERE_AZIMUTHAL, setup::ions::SPHERE_POLAR,
+    setup::ions::SPHERE_RADIAL, setup::shapes::visit_lattice, setup::shapes::Sites,
 };
 use nalgebra::Vector3;
 use num_complex::Complex64;
 
-/// `short_range_ion_compensation` of the cell, per channel.
+/// `short_range_ion_compensation` of the cell, per channel, written out with the angular rule of
+/// the case's UNSTRAINED lattice on every sphere: the sphere is rigid, so the sum is a smooth
+/// function of the strain and its central difference is the derivative [`linear_strain`] takes.
+/// The library's rule is built from the lattice it is given, so a difference of
+/// `short_range_ion_compensation` over strained cells is a difference of sums on different
+/// rules; [`linear_strain`] differentiates the sum on the rule of the unstrained lattice, and the
+/// test header fixes the sphere rule. At the unstrained cell this is the library's sum (the test
+/// asserts it).
+///
+/// [`linear_strain`]: mandacaru_periodic::setup::strain_spheres::linear_strain
 pub fn linear_at(ctx: &Context, local: &Local, cell: &Cell) -> Vec<Complex64> {
-    short_range_ion_compensation(ctx, &cell.sites(), &local.potentials).unwrap()
+    let sites = cell.sites();
+    let sigma = sites.sigma;
+    let (axes, angular_weights) =
+        lattice_angular_rule(ctx, &local.cell.lattice, SPHERE_POLAR, SPHERE_AZIMUTHAL).unwrap();
+    let directions: Vec<[f64; 3]> = (0..angular_weights.len())
+        .map(|j| [axes[0][j], axes[1][j], axes[2][j]])
+        .collect();
+    let mut out = vec![Complex64::default(); sites.channels.len()];
+    for owner in 0..sites.atoms.len() {
+        let radius = sites.atoms[owner].compensation_radius;
+        let (r, radial_weights) = radial_rule(radius, 0., SPHERE_RADIAL).unwrap();
+        let points = r.len() * directions.len();
+        let center = Vector3::from(sites.atoms[owner].center);
+        let at = |p: usize| {
+            center + Vector3::from(directions[p % directions.len()]) * r[p / directions.len()]
+        };
+        let mut potential = vec![0.; points];
+        for (other, species) in local.potentials.iter().enumerate() {
+            let reach = species.reach(sigma).unwrap() + radius;
+            let d0 = center - Vector3::from(sites.atoms[other].center);
+            visit_lattice(
+                &sites.lattice,
+                reach + d0.norm(),
+                false,
+                4096,
+                &mut |images| {
+                    for image in images {
+                        let shift = Vector3::from(*image);
+                        if other == owner && shift.norm() < 1e-10 {
+                            continue;
+                        }
+                        if (d0 - shift).norm() > reach {
+                            continue;
+                        }
+                        let origin = Vector3::from(sites.atoms[other].center) + shift;
+                        let distance: Vec<f64> =
+                            (0..points).map(|p| (at(p) - origin).norm()).collect();
+                        let long = long_range_potential(species.charge, sigma, &distance);
+                        for ((total, &d), l) in potential.iter_mut().zip(&distance).zip(long) {
+                            *total += species.value(d) - l;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        for row in (0..out.len()).filter(|&c| sites.channels[c].0 == owner) {
+            let (_, l, m) = sites.channels[row];
+            let shape = shape_function(&r, radius, l).unwrap();
+            for (p, &v) in potential.iter().enumerate() {
+                let (i, j) = (p / directions.len(), p % directions.len());
+                let weight = radial_weights[i] * angular_weights[j] * shape[i];
+                out[row] += angular::complex(l, m, directions[j]) * (weight * v);
+            }
+        }
+    }
+    out
 }
 
 /// The central difference of [`linear_at`] along `eps_ab` with a Richardson pair (`step`, `2 step`).

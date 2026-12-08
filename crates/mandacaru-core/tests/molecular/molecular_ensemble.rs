@@ -1,4 +1,4 @@
-//! Fractional-occupation (ensemble) references (`NI-6.2`):
+//! Fractional-occupation (ensemble) references:
 //! * Ground-state forces (RKS, UKS, spinor KS) vs central FD of Mermin free energy `F = E - T S`;
 //! * Real-time propagation conserving norm and energy;
 //! * Active-space energy selection vs MP2 refusal;

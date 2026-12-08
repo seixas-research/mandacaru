@@ -180,8 +180,7 @@ fn one_body_sweep(
     }
 }
 
-/// The fast case of [`one_body_sweep`]: the convention on the three cells, one component of the
-/// H2 chain (3,1,1) at 4, 2, 1 mBohr.
+/// The convention and one component of the derivative on the H2 chain (3,1,1) at 4, 2, 1 mBohr.
 #[test]
 fn the_one_body_derivative_of_a_paw_supercell_is_the_crystal_engines_at_the_mesh() {
     one_body_sweep(
@@ -190,11 +189,24 @@ fn the_one_body_derivative_of_a_paw_supercell_is_the_crystal_engines_at_the_mesh
         &[4e-3, 2e-3, 1e-3],
         1e-9,
     );
+}
+
+/// The convention alone (no displaced supercell) on LiH (2,1,1): two unlike atoms per cell.
+#[test]
+fn the_one_body_convention_of_a_paw_supercell_holds_for_lithium_hydride() {
     one_body_sweep(
-        vec![
-            ("LiH", lithium_hydride_cell(), [2, 1, 1]),
-            ("N2 chain", nitrogen_chain_cell(), [3, 1, 1]),
-        ],
+        vec![("LiH", lithium_hydride_cell(), [2, 1, 1])],
+        Some(&[]),
+        &[4e-3, 2e-3, 1e-3],
+        1e-9,
+    );
+}
+
+/// The convention alone on the N2 chain (3,1,1): p functions, the complex harmonics `U` count.
+#[test]
+fn the_one_body_convention_of_a_paw_supercell_holds_for_a_nitrogen_chain() {
+    one_body_sweep(
+        vec![("N2 chain", nitrogen_chain_cell(), [3, 1, 1])],
         Some(&[]),
         &[4e-3, 2e-3, 1e-3],
         1e-9,
@@ -752,7 +764,7 @@ fn fixed_density_gradient_of_an_adapt_state(checked: std::ops::Range<usize>) {
         &ctx,
         &problem.encoding,
         problem.register("test").unwrap(),
-        solved.state.complex128().unwrap(),
+        solved.state.as_slice(),
     )
     .unwrap();
     let t = rdm.m;

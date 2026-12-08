@@ -47,10 +47,11 @@ use crate::{
     input::CrystalComponents,
     input::KPoint,
     invalid,
-    ranks::{refuse_on_group, Distributed, Features, Ranks, Share},
+    ranks::{refuse_on_group, Distributed, Features, Share},
 };
 use mandacaru_math::{product, storage::Precision, Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
+use mandacaru_transport::Ranks;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use std::sync::Arc;
@@ -68,6 +69,9 @@ pub struct Pins {
 
 /// The complete recipe and geometry of a periodic PAW problem.
 pub struct PeriodicSetup {
+    /// Which setup this is, for the results that keep what they solved with it
+    /// ([`crate::kept_bands`]): drawn once when it is built, never reused in the process.
+    pub(crate) identity: crate::kept_bands::Identity,
     /// The projectors and operator blocks are in the dual basis (`projector_basis="dual"`).
     pub dual: bool,
     pub grid: SpatialGrid,
@@ -159,11 +163,11 @@ impl PeriodicSetup {
 
     /// Build the full [`Crystal`] structure ready for the Kohn-Sham SCF solver.
     pub fn build(&self, ctx: &Context) -> Result<Crystal> {
-        self.build_share(ctx, &Share::whole(self.kpoints_cart.len()))
+        self.build_share(ctx, Ranks::whole(), &Share::whole(self.kpoints_cart.len()))
     }
 
     /// Build the crystal of this rank of `ranks`: the matrices of the k-points the rank owns
-    /// ([`Ranks::share`]) on the rank's own context, placeholders for the other ranks' points.
+    /// ([`Ranks::block`]) on the rank's own context, placeholders for the other ranks' points.
     /// Every rank builds from the same setup; the crystal is solved and differentiated on the
     /// same group ([`Distributed::solve_on`](crate::ranks::Distributed::solve_on),
     /// [`Response::breakdown_on`](crate::response::Response::breakdown_on)). One rank builds
@@ -179,7 +183,7 @@ impl PeriodicSetup {
                 ranks.size()
             )));
         }
-        let share = ranks.share(points);
+        let share = Share::on(ranks, points);
         if !share.is_whole() {
             let definition = mandacaru_models::functional(&self.functional)?;
             refuse_on_group(Features {
@@ -190,10 +194,39 @@ impl PeriodicSetup {
                 shifts: false,
             })?;
         }
-        Ok(Distributed::new(self.build_share(ctx, &share)?))
+        Ok(Distributed::new(self.build_share(ctx, ranks, &share)?))
     }
 
-    fn build_share(&self, ctx: &Context, share: &Share) -> Result<Crystal> {
+    /// The crystal with the k-points of `share`; the k-independent shape tables are formed by
+    /// the ranks of `ranks` together.
+    fn build_share(&self, ctx: &Context, ranks: Ranks<'_>, share: &Share) -> Result<Crystal> {
+        let components = self.components(ctx, ranks, share)?;
+        let _assembly = ctx.stage("setup assembly");
+        let mut crystal = Crystal::from_components(ctx, components)?;
+        crystal.share = share.clone();
+        Ok(crystal)
+    }
+
+    /// The crystal in the scalar `R`: the setup is built in float64 and its components rounded
+    /// once to `R` ([`CrystalComponents::narrowed`]).
+    pub fn build_in<R: mandacaru_math::Real>(&self, ctx: &Context) -> Result<Crystal<R>> {
+        let share = Share::whole(self.kpoints_cart.len());
+        let components = self
+            .components(ctx, Ranks::whole(), &share)?
+            .narrowed::<R>(ctx)?;
+        let _assembly = ctx.stage("setup assembly");
+        let mut crystal = Crystal::from_components(ctx, components)?;
+        crystal.share = share;
+        Ok(crystal)
+    }
+
+    /// The float64 components of the crystal with the k-points of `share`.
+    fn components(
+        &self,
+        ctx: &Context,
+        ranks: Ranks<'_>,
+        share: &Share,
+    ) -> Result<CrystalComponents> {
         let m = self.shells.functions();
         let p = self.projectors.len();
         let n_ch = self.channels.len();
@@ -261,7 +294,7 @@ impl PeriodicSetup {
         };
 
         let q_max = electrostatics::max_wavenumber(ctx, &self.grid)?;
-        let shapes = shapes::Shapes::new(ctx, &sites, q_max)?;
+        let shapes = shapes::Shapes::new_on(ranks, ctx, &sites, q_max)?;
 
         // 5. Electrostatic fields
         let kernel = electrostatics::kernel(ctx, &self.grid)?;
@@ -553,10 +586,7 @@ impl PeriodicSetup {
             description_unavailable: None,
         };
 
-        let _assembly = ctx.stage("setup assembly");
-        let mut crystal = Crystal::from_components(ctx, components)?;
-        crystal.share = share.clone();
-        Ok(crystal)
+        Ok(components)
     }
 
     /// The Cartesian wave vectors (1/Bohr) of fractional ones, `k = 2 pi L^-T f`: the vectors
@@ -695,7 +725,9 @@ impl PeriodicSetup {
             None
         };
 
+        // Another geometry is another setup: its own identity, not the copied one's.
         Ok(Self {
+            identity: crate::kept_bands::Identity::fresh(),
             dual: self.dual,
             grid,
             lattice: *new_lattice,

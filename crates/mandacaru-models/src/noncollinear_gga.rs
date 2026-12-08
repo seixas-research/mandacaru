@@ -162,12 +162,17 @@
 //!
 //! The total density cutoff is [`WEIGHT_CUTOFF`] on the clamped sum `n_+ + n_-`: at or below it
 //! the gradients are zero and so are the fluxes. A frame density is clamped at zero, and its
-//! derivative is the indicator of the unclamped branch (zero below zero, one at zero).
+//! derivative is the indicator of the unclamped branch (zero below zero, one at zero). A value
+//! within `DENSITY_NOISE` of `|n|` of zero, on either side, is the rounding of a nonnegative
+//! quantity (a fully polarized state has no minority density; the collinear code has exactly zero
+//! there and applies the slope of the functional at zero spin density, never clamping): it is set
+//! to exactly zero and keeps its slopes and indicator one.
 
 use super::invalid;
 use super::xc::{
     curve_function, curve_hessian, hole_kink_gradient, point_hessian, point_partials, Taylor2,
 };
+use crate::frame_clamp::{Clamp, DENSITY_NOISE};
 use mandacaru_math::Result;
 
 /// The engine's total-density cutoff ([`super::grid_xc::WEIGHT_CUTOFF`]): at or below it (on the
@@ -502,15 +507,16 @@ struct Invariants<S> {
 }
 
 /// The frame densities `max((n +- mu) / 2, 0)` and the indicators of their unclamped branches.
+/// A frame density within [`DENSITY_NOISE`] of `|n|` of zero, on either side, is the rounding of a
+/// nonnegative quantity (zero minority density of a fully polarized state or at the node of a
+/// minority orbital): its value is exactly zero and its slopes and indicator stay, as the
+/// collinear code applies the slope at zero spin density (a positive rounding of `1e-16 n` would
+/// move the plain-PBE minority potential by 1e-3 Ha, see `frame_clamp`).
 fn frame<S: Real>(n: S, mu: S) -> (S, S, f64, f64) {
-    let raw_p = (n + mu).scale(0.5);
-    let raw_m = (n - mu).scale(0.5);
-    (
-        raw_p.clamp_zero(),
-        raw_m.clamp_zero(),
-        f64::from(raw_p.re() >= 0.),
-        f64::from(raw_m.re() >= 0.),
-    )
+    let noise = DENSITY_NOISE * n.re().abs();
+    let (np, ip) = (n + mu).scale(0.5).clamp_density(noise);
+    let (nm, im) = (n - mu).scale(0.5).clamp_density(noise);
+    (np, nm, ip, im)
 }
 
 fn invariants<S: Real>(f: &Field<S>) -> Invariants<S> {
@@ -704,6 +710,9 @@ fn mu_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec<S>
     let (n, mu) = (inv.n.re(), inv.mu.re());
     let mut cuts: Vec<S> = Vec::new();
     for (sign, s) in [(1., inv.suu), (-1., inv.sdd)] {
+        // The density the kink is looked up at, not a frame-density clamp: it only keeps the
+        // argument of `kink_gradient` nonnegative where `n + sign mu tau` is a rounding below zero,
+        // and no slope or indicator of the potential comes from it.
         let density = |tau: f64| ((n + sign * mu * tau) * 0.5).max(0.);
         let indicator = |tau: f64| point.kink_gradient(density(tau)).map(|k| s.re() - k[0]);
         let Some(root) = kink_root(&indicator) else {
@@ -1187,9 +1196,12 @@ pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partial
     // Hessian.
     if fields.m == [0.; 3] && fields.grad_m == [[0.; 3]; 3] {
         check(fields)?;
+        // Both frame densities are `n / 2`: the same rule as [`frame`] (the band is `|n|` times a
+        // relative width, so it holds only an exact zero here).
         let raw = 0.5 * fields.n;
-        let n_half = raw.max(0.);
-        let ind = f64::from(raw >= 0.);
+        let clamp = Clamp::of_density(raw, DENSITY_NOISE * fields.n.abs());
+        let n_half = if clamp == Clamp::Open { raw } else { 0. };
+        let ind = clamp.indicator();
         let weighted = n_half + n_half > WEIGHT_CUTOFF;
         let gn = if weighted { fields.grad_n } else { [0.; 3] };
         let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
@@ -1652,5 +1664,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A fully polarized state along z, `|m|` a few ulp off `n`: its minority frame density
+    /// `(n - |m|) / 2` is exactly zero up to a rounding of either sign.
+    fn polarized(name: &str, magnitude: f64) -> Partials {
+        let point = Semilocal::new(name, false).expect("valid semilocal functional");
+        let gn = [0.11, -0.07, 0.05];
+        let fields = Fields {
+            n: 0.3,
+            m: [0., 0., magnitude],
+            grad_n: gn,
+            grad_m: std::array::from_fn(|i| [0., 0., gn[i]]),
+        };
+        evaluate(&point, &fields).expect("finite partials")
+    }
+
+    /// The potentials of a fully polarized state, `|m|` a few ulp of `n` off `n` on either side
+    /// (a minority frame density that is a rounding above or below zero), are those of the
+    /// collinear point function at exactly zero minority density: within round-off of zero the
+    /// clamp sets the density to zero and keeps its slopes, as the collinear code does at zero spin
+    /// density (a positive rounding would move the plain-PBE potential by 1e-3 Ha). A clearly
+    /// positive frame density is untouched and a clearly negative one is cut off.
+    #[test]
+    fn the_potential_of_a_polarized_state_does_not_depend_on_the_sign_of_a_rounding() {
+        let n = 0.3_f64;
+        let ulp = |k: i64| f64::from_bits((n.to_bits() as i64 + k) as u64);
+        for name in ["lda", "pbe"] {
+            let point = Semilocal::new(name, false).expect("valid semilocal functional");
+            let gn = [0.11, -0.07, 0.05];
+            let (_, p) = point
+                .partials([n, 0., dot(gn, gn), 0., 0.])
+                .expect("finite partials");
+            let (want_n, want_m) = (0.5 * (p[0] + p[1]), 0.5 * (p[0] - p[1]));
+            let exact = polarized(name, n);
+            // `|m|` is `k` ulp of `n` from `n`: the minority frame density is `-k / 2` ulp, so
+            // `k = -4` and `k = 4` are the frame densities `+2` and `-2` ulp of `n`.
+            for k in [-4, -3, -2, -1, 0, 1, 2, 3, 4] {
+                let nearby = polarized(name, ulp(k));
+                let gaps = [
+                    nearby.n - want_n,
+                    nearby.m[2] - want_m,
+                    nearby.n - exact.n,
+                    nearby.flux_m[1][2] - exact.flux_m[1][2],
+                ];
+                let worst = gaps.iter().fold(0f64, |a, g| a.max(g.abs()));
+                assert!(
+                    worst < 1e-8 * want_n.abs().max(1.),
+                    "{name}, {k} ulp: {gaps:?}"
+                );
+            }
+            // A minority density of `1e-6 n` is far above the band: it is left as it is, and the
+            // potentials are those of the collinear point function there, not those at zero.
+            let (_, q) = point
+                .partials([n * (1. - 1e-6), n * 1e-6, dot(gn, gn), 0., 0.])
+                .expect("finite partials");
+            let open = polarized(name, n * (1. - 2e-6));
+            let (open_n, open_m) = (0.5 * (q[0] + q[1]), 0.5 * (q[0] - q[1]));
+            assert!(
+                (open.n - open_n).abs() < 1e-8 * open_n.abs().max(1.)
+                    && (open.m[2] - open_m).abs() < 1e-8 * open_m.abs().max(1.),
+                "{name}: open v_n {} against {open_n}, v_mz {} against {open_m}",
+                open.n,
+                open.m[2]
+            );
+            assert!(
+                (open.n - exact.n).abs() > 1e-4,
+                "{name}: the potential of a density of 1e-6 n equals that at zero"
+            );
+            // `|m|` above `n` by `1e-3` of it: the minority density is negative by far more than
+            // the band, so it is cut off with its slopes and the potentials step.
+            let cut = polarized(name, n * (1. + 1e-3));
+            assert!(
+                (cut.n - exact.n).abs() > 1e-2 && (cut.m[2] - exact.m[2]).abs() > 1e-2,
+                "{name}: v_n {} -> {}, v_mz {} -> {}",
+                exact.n,
+                cut.n,
+                exact.m[2],
+                cut.m[2]
+            );
+        }
+    }
+
+    /// The frame densities of the three arithmetics of the layer (`f64` for the potentials, [`Dual`]
+    /// for the kernel, [`Taylor2`] for the second change) at `|m|` 1 to 4 ulp of `n` off `n`, on
+    /// either side: the minority value is exactly zero, its slopes (the series coefficients) stay,
+    /// and the indicator is one. A clearly negative one is cut with its slopes. An exact zero is the
+    /// rounded branch and gives a zero value with an indicator of one (no NaN).
+    #[test]
+    fn a_rounded_frame_density_is_zero_with_its_slopes_in_every_arithmetic() {
+        let n = 0.3_f64;
+        let ulp = |k: i64| f64::from_bits((n.to_bits() as i64 + k) as u64);
+        for k in -4..=4 {
+            let mu = ulp(k);
+            // `f64`
+            let (np, nm, ip, im) = frame(n, mu);
+            assert_eq!((nm, ip, im), (0., 1., 1.), "f64, {k} ulp");
+            assert!((np - n).abs() < 1e-15, "f64, {k} ulp: {np}");
+            // `Dual`: the minority density `(n - mu) / 2` has the slope `(0.7 - 0.2) / 2`.
+            let (n_d, mu_d) = (Dual { v: n, t: 0.7 }, Dual { v: mu, t: 0.2 });
+            let (np, nm, ip, im) = frame(n_d, mu_d);
+            assert_eq!((nm.v, ip, im), (0., 1., 1.), "dual, {k} ulp");
+            assert!((nm.t - 0.25).abs() < 1e-15, "dual, {k} ulp: {}", nm.t);
+            assert!((np.t - 0.45).abs() < 1e-15, "dual, {k} ulp: {}", np.t);
+            // `Taylor2`
+            let n_t = Taylor2::new([n, 0.7, 0.1]);
+            let mu_t = Taylor2::new([mu, 0.2, 0.06]);
+            let (np, nm, ip, im) = frame(n_t, mu_t);
+            assert_eq!((nm.c[0], ip, im), (0., 1., 1.), "taylor, {k} ulp");
+            assert!(
+                (nm.c[1] - 0.25).abs() < 1e-15,
+                "taylor, {k} ulp: {:?}",
+                nm.c
+            );
+            assert!(
+                (nm.c[2] - 0.02).abs() < 1e-15,
+                "taylor, {k} ulp: {:?}",
+                nm.c
+            );
+            assert!((np.c[1] - 0.45).abs() < 1e-15 && (np.c[2] - 0.08).abs() < 1e-15);
+        }
+        // A clearly negative minority density (`|m|` above `n` by `1e-3` of it) is cut off.
+        let mu = n * (1. + 1e-3);
+        let (_, nm, _, im) = frame(Dual { v: n, t: 0.7 }, Dual { v: mu, t: 0.2 });
+        assert_eq!((nm.v, nm.t, im), (0., 0., 0.));
+        let (_, nm, _, im) = frame(Taylor2::new([n, 0.7, 0.1]), Taylor2::new([mu, 0.2, 0.06]));
+        assert_eq!((nm.c, im), ([0.; 3], 0.));
+        // An exact zero density (`n = |m| = 0`) is the rounded branch: zero value, indicator one.
+        let (np, nm, ip, im) = frame(0., 0.);
+        assert_eq!((np, nm, ip, im), (0., 0., 1., 1.));
+        let (np, nm, ip, im) = frame(Dual { v: 0., t: 0.7 }, Dual { v: 0., t: 0.2 });
+        assert_eq!((np.v, nm.v, ip, im), (0., 0., 1., 1.));
+        assert!(np.t.is_finite() && nm.t.is_finite());
     }
 }

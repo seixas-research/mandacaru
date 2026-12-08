@@ -11,6 +11,38 @@ from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
+#: The environment variable that builds the extension with the MPI backend (Cargo feature
+#: ``mpi``): ``MANDACARU_MPI=1 pip install -e '.[dev]'``. It needs Open MPI 4 or 5 and its
+#: ``mpicc`` (``MANDACARU_MPICC`` names another wrapper). Unset, empty or ``0``, the extension is
+#: the default build, which links no MPI library; the published wheels are built that way.
+MPI_SWITCH = "MANDACARU_MPI"
+_ON = ("1", "true", "yes", "on")
+_OFF = ("", "0", "false", "no", "off")
+
+
+def mpi_requested(environ) -> bool:
+    """Whether ``MANDACARU_MPI`` asks for the MPI backend; any value that is neither on nor off
+    raises, so a misspelled switch does not quietly build the default extension."""
+    value = environ.get(MPI_SWITCH, "").strip().lower()
+    if value in _ON:
+        return True
+    if value in _OFF:
+        return False
+    raise RuntimeError(
+        f"{MPI_SWITCH}={environ[MPI_SWITCH]!r}: use 1 to build with the MPI backend, or unset it "
+        "(or 0) for the default build"
+    )
+
+
+def cargo_command(cargo, manifest, environ) -> list[str]:
+    """The ``cargo build`` of the extension: the default build, or with the ``mpi`` feature when
+    ``MANDACARU_MPI`` asks for it."""
+    command = [cargo, "build", "--locked", "--release", "--manifest-path", str(manifest),
+               "--package", "mandacaru-python"]
+    if mpi_requested(environ):
+        command += ["--features", "mpi"]
+    return command
+
 
 class NativeBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
@@ -30,8 +62,7 @@ class NativeBuildHook(BuildHookInterface):
                    CARGO_TARGET_DIR=str(target))
         if env.get("CARGO_BUILD_TARGET"):
             raise RuntimeError("Cross-target wheels are not configured; unset CARGO_BUILD_TARGET for a host build.")
-        subprocess.run([cargo, "build", "--locked", "--release", "--manifest-path", str(manifest),
-                        "--package", "mandacaru-python"], cwd=root, env=env, check=True)
+        subprocess.run(cargo_command(cargo, manifest, env), cwd=root, env=env, check=True)
         if sys.platform == "win32":
             filename = "_native.dll"
         elif sys.platform == "darwin":

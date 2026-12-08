@@ -20,6 +20,7 @@ pub mod properties;
 pub mod rdm_measurement;
 pub mod response;
 pub mod search;
+pub mod shared;
 pub mod solver;
 pub mod subspace;
 pub mod symmetries;
@@ -28,7 +29,7 @@ pub mod term_lists;
 pub mod transfer;
 pub mod verification;
 use mandacaru_algebra::{
-    self as algebra, amplitude, parallel, sparse, Basis, Encoding, Operator, State,
+    self as algebra, amplitude, parallel, sparse, Basis, Encoding, Operator, Scalar, State,
 };
 use mandacaru_math::C64;
 pub use model::ModelProblem;

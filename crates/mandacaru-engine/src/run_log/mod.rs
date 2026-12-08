@@ -1,4 +1,4 @@
-//! The keyed lines of the run log's blocks (REFACTOR P6): what `[ELECTRONS]`, `[SCF SETUP]`,
+//! The keyed lines of the run log's blocks: what `[ELECTRONS]`, `[SCF SETUP]`,
 //! `[ACTIVE SPACE]`, `[OPTIMIZATION SETUP]` (with a search's controls and a run's lineage), the
 //! search summary and the DFT+U lines of `[SCF SUMMARY]` say, as ordered `(key, text)` pairs.
 //!

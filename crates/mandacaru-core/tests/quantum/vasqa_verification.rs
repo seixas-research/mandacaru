@@ -250,7 +250,7 @@ fn tangent_gradient_matches_adjoint_and_finite_differences_at_large_and_boundary
 
             for theta in &angle_sets {
                 let eval = problem.evaluate(&indices, theta, true).unwrap();
-                let psi = eval.state.complex128().unwrap();
+                let psi = eval.state.as_slice();
                 let mut wide = ctx.allocate::<C64>(basis.len()).unwrap();
                 problem
                     .hamiltonian
@@ -434,7 +434,7 @@ fn single_qubit_system_and_vanishing_gradient_symmetry_edge_cases() {
             ..Default::default()
         };
         let out = optimizer::minimize(&ctx, &[0.0], &opts, |t| {
-            let ev = evaluate::<C64>(&ctx, &basis, &h, None, None, &[&g_y], t, true)?;
+            let ev = evaluate::<f64>(&ctx, &basis, &h, None, None, &[&g_y], t, true)?;
             Ok((ev.energy, ev.gradient))
         })
         .unwrap();
@@ -453,7 +453,7 @@ fn single_qubit_system_and_vanishing_gradient_symmetry_edge_cases() {
         )
         .unwrap();
         let g_sym = Operator::new(&ctx, 2, &[("ZZ".into(), C64::new(0., 1.))]).unwrap();
-        let ev_sym = evaluate::<C64>(&ctx, &b2, &h2, None, None, &[&g_sym], &[0.42], true).unwrap();
+        let ev_sym = evaluate::<f64>(&ctx, &b2, &h2, None, None, &[&g_sym], &[0.42], true).unwrap();
         assert!(ev_sym.gradient[0].abs() < 1e-14);
 
         // 2-qubit minimal-basis H2-like Hamiltonian through QuantumProblem::search.
@@ -628,7 +628,7 @@ fn forward_sparse_energy_avoids_basis_allocations_and_matches_dense() {
             .collect();
 
         let used_before = ctx.memory_used();
-        let f_sp = forward_from_with_mode::<C64>(
+        let f_sp = forward_from_with_mode::<f64>(
             &ctx,
             basis,
             &problem.hamiltonian,
@@ -648,7 +648,7 @@ fn forward_sparse_energy_avoids_basis_allocations_and_matches_dense() {
             "sparse Forward held {sp_held} bytes of Context buffers"
         );
 
-        let f_dn = forward_from_with_mode::<C64>(
+        let f_dn = forward_from_with_mode::<f64>(
             &ctx,
             basis,
             &problem.hamiltonian,
@@ -697,7 +697,7 @@ fn forward_sparse_energy_avoids_basis_allocations_and_matches_dense() {
             .iter()
             .map(|&i| &problem.pool[i].operator)
             .collect();
-        let ev_deep_sp = forward_from_with_mode::<C64>(
+        let ev_deep_sp = forward_from_with_mode::<f64>(
             &ctx,
             basis,
             &problem.hamiltonian,
@@ -712,7 +712,7 @@ fn forward_sparse_energy_avoids_basis_allocations_and_matches_dense() {
         .unwrap()
         .finish(&ctx, basis, &deep_ops, &deep_theta, true)
         .unwrap();
-        let ev_deep_dn = forward_from_with_mode::<C64>(
+        let ev_deep_dn = forward_from_with_mode::<f64>(
             &ctx,
             basis,
             &problem.hamiltonian,
@@ -1208,7 +1208,7 @@ fn subspace_vasqa_finds_variational_ground_and_excited_states_vs_exact() {
 
     // Check rotated eigenstate orthonormality and Rayleigh-Ritz expectation consistency.
     let d = basis.len();
-    let buf = res.states.complex128().unwrap();
+    let buf = res.states.as_slice();
     let h_dense = p.hamiltonian.dense(&p.context, basis).unwrap();
     for a in 0..2 {
         let row_a = &buf[a * d..(a + 1) * d];
@@ -1381,7 +1381,7 @@ fn spin_squared_and_transition_dipoles_distinguish_subspace_vasqa_singlet_and_tr
         )
         .unwrap();
     let d = p_untap.register("sub_s2").unwrap().len();
-    let buf = res.states.complex128().unwrap();
+    let buf = res.states.as_slice();
     let mut singlets = 0usize;
     let mut triplets = 0usize;
     for root in 0..4 {
@@ -1439,23 +1439,23 @@ fn spin_squared_and_transition_dipoles_distinguish_subspace_vasqa_singlet_and_tr
         )
         .unwrap();
     let su = p_untap
-        .spin_squared(r_u.state.complex128().unwrap())
+        .spin_squared(r_u.state.as_slice())
         .unwrap();
-    let st = p_tap.spin_squared(r_t.state.complex128().unwrap()).unwrap();
+    let st = p_tap.spin_squared(r_t.state.as_slice()).unwrap();
     assert!(
         (su - st).abs() < 1e-11 && su.abs() < 1e-11,
         "su={su} st={st}"
     );
     let tu = p_untap
         .transition_rdms(
-            r_u.state.complex128().unwrap(),
-            r_u.state.complex128().unwrap(),
+            r_u.state.as_slice(),
+            r_u.state.as_slice(),
         )
         .unwrap();
     let tt = p_tap
         .transition_rdms(
-            r_t.state.complex128().unwrap(),
-            r_t.state.complex128().unwrap(),
+            r_t.state.as_slice(),
+            r_t.state.as_slice(),
         )
         .unwrap();
     for (a, b) in tu.one.as_slice().iter().zip(tt.one.as_slice()) {
@@ -2071,9 +2071,7 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
     // Lehmann Bloch spectral function directly consumes k-space Bloch eigenvectors and keeps unit sum rule.
     let kpts = [[0., 0., 0.], [0.5, 0., 0.]];
     let basis = bloch_prob.register("spectral").unwrap();
-    let mandacaru_algebra::State::Float64(state_buf) = &adapt.state else {
-        panic!("expected float64 state");
-    };
+    let state_buf = adapt.state.buffer();
     let occ_state: Vec<(u64, mandacaru_math::C64)> = basis
         .indices
         .as_slice()

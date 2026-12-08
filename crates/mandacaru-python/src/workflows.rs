@@ -16,17 +16,20 @@ fn floats(input: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
 }
 
 /// Convert an engine `SpectrumView` into a Python dict with owned NumPy arrays.
-pub(crate) fn spectrum_view_dict<'py>(
+pub(crate) fn spectrum_view_dict<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
     py: Python<'py>,
-    view: engine_workflows::SpectrumView,
-) -> PyResult<Bound<'py, PyDict>> {
+    view: engine_workflows::SpectrumView<T>,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    num_complex::Complex<T>: numpy::Element,
+{
     let out = PyDict::new(py);
     out.set_item("energies", view.energies.into_pyarray(py))?;
     out.set_item("amplitudes", numpy::PyArray1::from_vec(py, view.amplitudes))?;
     out.set_item("intensities", view.intensities.into_pyarray(py))?;
     out.set_item("times", view.times.into_pyarray(py))?;
-    out.set_item("resolution", view.resolution)?;
-    out.set_item("nyquist", view.nyquist)?;
+    out.set_item("resolution", view.resolution.report())?;
+    out.set_item("nyquist", view.nyquist.report())?;
     Ok(out)
 }
 

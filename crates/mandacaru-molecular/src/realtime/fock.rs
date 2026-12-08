@@ -2,17 +2,17 @@
 //! propagator of `math::propagator`.
 //!
 //! It is the builder the SCF and the linear response use, so the propagated matrix is the first
-//! derivative of the same energy whose second derivative T1 assembles: Kohn-Sham through
+//! derivative of the same energy whose second derivative the linear response assembles: Kohn-Sham through
 //! `dft::fock_and_energy` (the grid terms read `Re D`, exact in the real basis; the PAW one-center
 //! terms are linearized at the reference atom and live in the constant core matrix, so nothing in
 //! the spheres is recomputed), Hartree-Fock as `h + J[D] - K[D]` with the SCF's pair factors and
 //! the whole complex `D` in the exchange. The Poisson solver, the screening of a hybrid, the
 //! orbital gradients of a meta-GGA and the grid scratch are built once. A meta-GGA sees the
 //! gauge-invariant kinetic density `tau~ = tau - |j|^2 / (2 n)` of the complex orbitals
-//! (`dft::evaluate_with`; TDDFT_PLAN.md 13.6.1, owner decision Q19a).
+//! (`dft::evaluate_with`).
 //!
 //! A uniform vector potential `A` along `e` (the velocity gauge) adds `A e.P + (A^2 / 2) 1` to
-//! every channel, `P = -i <a|grad|b>` the Hermitian momentum matrix (the T2 operator with its
+//! every channel, `P = -i <a|grad|b>` the Hermitian momentum matrix (the momentum operator with its
 //! one-center part), and the matching terms to the energy; a meta-GGA's `tau~` reads the kinetic
 //! `tau` and current in it (`dft::fock_and_energy`), so with a partial core it keeps the core's
 //! share as the length kick's does, and the energy's slope in `A` gains the exchange-correlation
@@ -183,8 +183,10 @@ impl<'a> MolecularMap<'a> {
     /// Masks the builder's terms by `kernel` at the reference `densities`, whose adiabatic
     /// matrices are `focks`: `Independent` freezes them all, `Hartree` the exchange-correlation
     /// term (its potential at the reference, its energy to first order about it), `Adiabatic`
-    /// nothing. The Hartree kernel takes a density-only functional: a meta-GGA's `tau~` (with its
-    /// current), a hybrid's exchange, a spinor and Hartree-Fock are refused by name.
+    /// nothing. The Hartree kernel of a density-only functional freezes the exchange-correlation
+    /// potential; a meta-GGA's `tau~` (with its current), a spinor reference and a `+U` shell
+    /// freeze every term but the Hartree potential at the reference; a hybrid's exact exchange
+    /// and Hartree-Fock are refused by name.
     pub(super) fn freeze(
         &mut self,
         kernel: mandacaru_models::realtime::Kernel,
@@ -409,11 +411,11 @@ impl<'a> MolecularMap<'a> {
             }
             Theory::SpinorHartreeFock { core, eri } => {
                 let focks = crate::scf::fock(
-                    eri,
+                    eri.as_ref(),
                     core,
                     densities,
                     mandacaru_models::spin::SpinRep::Spinor,
-                );
+                )?;
                 let energy = crate::scf::energy(
                     densities,
                     &focks,

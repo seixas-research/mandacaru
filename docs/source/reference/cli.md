@@ -110,8 +110,8 @@ usage above. The manifest, the folders, the cluster form and a scan example are 
 
 | Flag | Default | Effect |
 | --- | --- | --- |
-| `MANIFEST` (positional) | required | A `.json` or `.toml` file: a `defaults` table and a `tasks` list of the options above. |
-| `--out DIR` | `./MANIFEST-NAME.farm` | The folder of the task folders (`0000-NAME/`, ...), `summary.json` and `summary.txt`. |
+| `MANIFEST` (positional) | required | A `.json` or `.toml` file: a `defaults` table and a `tasks` list of the options above, or a `scan` table (a bond-length, equation-of-state or displacements scan) in place of `tasks`. |
+| `--out DIR` | `./MANIFEST-NAME.farm` | The folder of the task folders (`0000-NAME/`, ...), `summary.json` and `summary.txt`; a scan also gets `scan.csv` (`displacements.csv`, with the forces, for a displacements scan). |
 | `--workers W` | `1` | Tasks that run at once, at most the machine's cores. Each runs on `cores / W` threads. |
 | `--threads T` | `cores / W` | Threads of each worker; `W * T` above the cores is refused. |
 | `--node-memory-mb M` | the machine's memory | The memory the farm may use. The `W` largest `memory_mb` of the tasks must fit in it, or the farm refuses by name. |

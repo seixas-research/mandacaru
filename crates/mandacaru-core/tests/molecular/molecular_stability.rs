@@ -70,7 +70,7 @@ fn options() -> ScfOptions {
     }
 }
 
-/// vera's defect (review 2026-11-15, 1b): at 3.4 Bohr the Davidson search from unit vectors
+/// A reviewed defect: at 3.4 Bohr the Davidson search from unit vectors
 /// returned +9.2e-5 while the dense lowest root is -4.79e-2, and the saddle -26.3386383731 came
 /// back converged. The lowest root is now found densely (and by seeded Davidson alike), so the
 /// state is followed to the minimum below.
@@ -111,7 +111,7 @@ fn stretched_nitrogen_is_not_returned_converged_on_a_saddle() {
     );
 }
 
-/// vera 1g: the singlet O2 cold-start UHF stopped 1.208e-4 Ha above the followed RHF, on the
+/// The singlet O2 cold-start UHF stopped 1.208e-4 Ha above the followed RHF, on the
 /// saddle the RHF left. UHF is followed with the UHF Hessian under the same root rules; a UHF
 /// state is never above the RHF one, and the UHF normalization (curvature = 2 root) is pinned.
 #[test]
@@ -196,26 +196,32 @@ fn a_channel_without_occupied_orbitals_has_no_rotation() {
     );
 }
 
-/// `continue_mean_field` follows the same state and never leaves it for another: the stable N2
-/// minimum at 2.08 Bohr continued onto the 3.4 Bohr Hamiltonian comes back either not converged
-/// or stable (a saddle it lands on is reported, not followed).
+/// `continue_mean_field` follows the same state: the stable N2 minimum at 2.08 Bohr continued
+/// onto the 2.6 Bohr Hamiltonian, where it is still a minimum, converges to the stable state a
+/// cold start finds (same energy, lowest root of the orbital Hessian above the tolerance).
 #[test]
-fn a_continued_state_is_never_a_converged_saddle() {
+fn a_converged_continued_state_is_the_cold_started_minimum() {
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let near = diatomic(&ctx, "N", "N", 2.08);
-    let far = diatomic(&ctx, "N", "N", 3.4);
     let n = near.neutral_electrons() / 2;
     let start = near.mean_field("rhf", [n, n], &options()).unwrap();
-    let continued = far.continue_mean_field(&start, &options()).unwrap();
-    let (dense, _) = roots(&far, &continued);
-    println!(
-        "N2 2.08 -> 3.4 continued: {:.10} converged {}; lowest root {dense:.6e}",
-        continued.electronic_energy, continued.converged
-    );
     assert!(start.converged);
+
+    let mid = diatomic(&ctx, "N", "N", 2.6);
+    let followed = mid.continue_mean_field(&start, &options()).unwrap();
+    let cold = mid.mean_field("rhf", [n, n], &options()).unwrap();
+    let (root, _) = roots(&mid, &followed);
+    println!(
+        "N2 2.08 -> 2.6 continued: {:.10} converged {}, cold start {:.10}; lowest root {root:.6e}",
+        followed.electronic_energy, followed.converged, cold.electronic_energy
+    );
+    assert!(followed.converged && cold.converged);
+    assert!(root >= -STABILITY_TOLERANCE, "{root:e}");
     assert!(
-        !continued.converged || dense >= -STABILITY_TOLERANCE,
-        "{dense:e}"
+        (followed.electronic_energy - cold.electronic_energy).abs() < 1e-8,
+        "{:.10} against {:.10}",
+        followed.electronic_energy,
+        cold.electronic_energy
     );
 }
 

@@ -3,7 +3,7 @@
 //! degree 17, 23, 29 and 47 (110, 194, 302 and 770 points): the degrees that
 //! `local_split::invariant_angular_rule` asks for. The unit test holds each of them to a
 //! harmonic-integration error below 1e-14.
-// The tables are the stored orbit generators digit for digit (decision D-LEB, 2026-11-22): their
+// The tables are the stored orbit generators digit for digit: their
 // 1/sqrt(2) entries are quadrature data, not approximated constants.
 #![allow(clippy::approx_constant)]
 use nalgebra::{Matrix3, Vector3};

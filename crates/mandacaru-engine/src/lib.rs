@@ -1,4 +1,4 @@
-//! The calculation engine (REFACTOR P6): the facade the interface calls. A calculation's request
+//! The calculation engine: the facade the interface calls. A calculation's request
 //! is parsed and validated here once (`request`), against the one table of methods (`methods`),
 //! with the messages written as the user reads them (`format`); whole calculations run from one
 //! request in `session`, and the keyed lines of the run log's blocks are written in `run_log`.
@@ -7,6 +7,7 @@ pub mod bibliography;
 pub mod finite_size;
 pub mod format;
 pub mod methods;
+pub mod ranks;
 pub mod request;
 pub mod run_log;
 pub mod session;

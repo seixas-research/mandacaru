@@ -26,26 +26,27 @@ pub(super) fn evaluation_bound(options: &Options) -> usize {
         .saturating_add(1)
         .min(options.max_evaluations)
 }
-fn random(state: &mut u64) -> f64 {
+fn random<T: Scalar>(state: &mut u64) -> T {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     if (z ^ (z >> 31)) >> 63 == 0 {
-        1.
+        T::ONE
     } else {
-        -1.
+        -T::ONE
     }
 }
-pub(super) fn minimize<'p>(
+pub(super) fn minimize<'p, T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    mut objective: impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Outcome> {
+    mut objective: impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Outcome<T>> {
     let n = initial.len();
-    let _work = ctx.reserve(product(&[n, 8, 12])?)?;
-    let _history = ctx.reserve(product(&[options.max_evaluations, 8])?)?;
+    let scalar = std::mem::size_of::<T>();
+    let _work = ctx.reserve(product(&[n, scalar, 12])?)?;
+    let _history = ctx.reserve(product(&[options.max_evaluations, scalar])?)?;
     let mut x = initial.to_vec();
     let mut best_energy = objective(&x)?.checked_energy()?;
     let mut best = x.clone();
@@ -66,15 +67,17 @@ pub(super) fn minimize<'p>(
             message = "evaluation budget exhausted".into();
             break;
         }
-        let ak = 0.2 / (k as f64 + 1. + 0.1 * options.max_iterations as f64).powf(0.602);
-        let ck = 0.1 / (k as f64 + 1.).powf(0.101);
-        let delta: Vec<_> = (0..n).map(|_| random(&mut seed)).collect();
-        let mut values = [0.; 2];
-        for (sign, out) in [1., -1.].into_iter().zip(&mut values) {
+        let ak = T::constant(0.2)
+            / (T::constant(k as f64) + T::ONE + T::constant(0.1) * T::constant(options.max_iterations as f64))
+                .powf(T::constant(0.602));
+        let ck = T::constant(0.1) / (T::constant(k as f64) + T::ONE).powf(T::constant(0.101));
+        let delta: Vec<T> = (0..n).map(|_| random::<T>(&mut seed)).collect();
+        let mut values = [T::ZERO; 2];
+        for (sign, out) in [T::ONE, -T::ONE].into_iter().zip(&mut values) {
             let trial: Vec<_> = x
                 .iter()
                 .zip(&delta)
-                .map(|(x, d)| x + sign * ck * d)
+                .map(|(x, d)| *x + sign * ck * *d)
                 .collect();
             let value = objective(&trial)?.checked_energy()?;
             history.push(value);
@@ -84,7 +87,7 @@ pub(super) fn minimize<'p>(
                 best = trial;
             }
         }
-        let estimate = (values[0] - values[1]) / (2. * ck);
+        let estimate = (values[0] - values[1]) / (T::constant(2.) * ck);
         let step = ak * estimate;
         for (x, d) in x.iter_mut().zip(delta) {
             *x -= step * d;
@@ -99,8 +102,8 @@ pub(super) fn minimize<'p>(
             }
         }
         calm = if options
-            .tolerance
-            .is_some_and(|t| step.abs() * (n as f64).sqrt() < t)
+            .calm_tolerance::<T>()
+            .is_some_and(|t| step.mag() * T::constant(n as f64).root() < t)
         {
             calm + 1
         } else {

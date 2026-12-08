@@ -42,7 +42,9 @@ every band, so `kernel="bse"` builds the full Bethe-Salpeter operator by default
 window does not fit the memory budget the request raises `NotImplementedError`, and the
 message names the largest `bands=(valence, conduction)` that fits (or says that not even
 `bands=(1, 1)` does). `bands=(valence, conduction)` fixes the window instead, and a window
-cut at the requested range leaves the higher transitions out of the view's `static_tensor`.
+cut at the requested range leaves the higher transitions out of the view's `static_tensor`. A
+window whose edge falls inside a degenerate multiplet raises `ValueError`
+([the rule](#real-time-band-window)).
 [What raises](#real-time-refusals) lists every refused molecular request, and
 [the not-yet-available table](#not-yet-available) what is planned.
 
@@ -268,7 +270,7 @@ arm64 machine):
 | NH2 (unrestricted), `lda` | 1.116e-4 | 3.32e-3 | 454 | 83.6 | 22 |
 | CuH, `lda`, `hubbard_u` Cu d U = 4 eV | 7.00e-5 | 1.70e-3 | 403 | 162.3 | 17 |
 
-The `hse06` case was measured again on 2026-11-12, when the corrector tolerance began to scale
+The `hse06` case was measured again once the corrector tolerance began to scale
 with the kick: the weak kick it uses had carried the error of an absolute tolerance. Its
 Fock builds went from 402 to 572 and its energy drift from 1.00e-2 to 5.77e-3 kick energies.
 The other four did not move.
@@ -390,15 +392,27 @@ rotation of a state between the points of a star is not built), for `get_excitat
 operator is always built on the whole mesh (its `[EXCITED STATES]` block says why), for a spinor
 crystal, for `hubbard_u`, for a meta-GGA, and when the SCF kept no operation. A collinear magnet
 uses the operations that keep every moment; the ones that exchange the two spin channels are not
-used here. A `bands=` window that cuts a degenerate set at some k-point holds states that depend
-on the gauge of each point's diagonalization (on silicon the stars' sum would miss the whole
-mesh's by 8e-2 to 2e-1), so such a run visits the whole mesh and says why; so does a run whose
-local-field cutoff leaves a shell of reciprocal vectors open under the operations (the cutoff takes
-a whole shell or none, so this needs a lattice whose shells split by more than 1e-5 of the
-cutoff). The default window (`bands=None`) is chosen on the same stars, from the totals of whole
-degenerate sets so that the gauge of a diagonalization cannot move it: it is the window the whole
-mesh gives, with the reduction on or off. It can still be a window that cuts a set, and then the
-run visits the whole mesh with that window.
+used here. A run whose local-field cutoff leaves a shell of reciprocal vectors open under the
+operations visits the whole mesh and says why (the cutoff takes a whole shell or none, so this
+needs a lattice whose shells split by more than 1e-5 of the cutoff). The default window
+(`bands=None`) is chosen on the same stars, from the totals of whole degenerate sets so that the
+gauge of a diagonalization cannot move it: it is the window the whole mesh gives, with the
+reduction on or off, extended outward where an edge would fall inside a degenerate multiplet.
+
+(real-time-band-window)=
+**A `bands=` window must hold whole multiplets.** Kohn-Sham levels within $10^{-6}$ Ha
+(2.7e-5 eV, the tolerance that groups degenerate bands everywhere else in the crystal code) are one multiplet, and a diagonalization mixes
+its states by whatever gauge rounding picked. A window whose edge falls inside a multiplet at any
+k-point keeps an arbitrary vector of it: on cubic silicon (Si$_2$ DZP, $3\times3\times3$,
+`bands=(4, 20)`, whose upper edge splits two bands degenerate to $8\times10^{-11}$ eV at some
+points) the static tensor came out anisotropic by $1.9\times10^{-5}$ and moved by
+$2.4\times10^{-7}$ between two equally valid self-consistent routes, while the windows `(4, 6)`,
+`(4, 14)` and `(4, 22)`, which keep whole multiplets, agree to $10^{-14}$. So `get_dielectric_function`
+and the crystal `get_excitations` refuse such a window, for every kernel, with `ValueError`
+naming the edge bands (indices from 0), the k-point, the splitting in eV and the nearest windows
+that keep whole multiplets at every k-point the run visits (the whole mesh, or one point of
+each star). The bands of a spinor crystal with
+inversion symmetry and time reversal come in pairs, so there an odd count raises.
 
 The velocity-gauge run has a second formulation in the engine, which `get_real_time` does not expose
 (the Python call runs the default, with the vector potential in the Hamiltonian at a fixed $\mathbf{k}$;
@@ -437,11 +451,12 @@ raises `ValueError` and names the accepted ones.
 | `kernel="hartree"` on a molecule with a hybrid or Hartree-Fock reference | `NotImplementedError`: hybrids and Hartree-Fock are not frozen (semilocal, rVV10, meta-GGA, `hubbard_u`, and spinor Kohn-Sham references run) |
 | A crystal that is a hybrid, a metal, fractional occupations, a meta-GGA with `kernel="hartree"`, `gauge="length"`, `kick="spin"` | `NotImplementedError` (`ValueError` for the gauge and the kick): see the docstring of `Mandacaru.get_real_time` |
 | An unconverged SCF | `ValueError` |
+| `get_dielectric_function(bands=...)` or the crystal `get_excitations(bands=...)` whose window edge falls inside a degenerate multiplet at some k-point ([the rule](#real-time-band-window)) | `ValueError` naming the edge bands, the k-point, the splitting and the nearest windows that keep whole multiplets |
 | A periodic grid or supercell on the molecular route | `ValueError`: the propagation needs an isolated molecule |
 | Fractional occupations ([Occupations](#dft-degenerate-shell)), or a state that is not aufbau | `NotImplementedError`; give the spin state explicitly instead |
 | `rhf` or `uhf` of a molecule whose PAW frozen core has a partially filled subshell | `ValueError`, naming the element: the Hartree-Fock exchange of that core is not available (Kohn-Sham runs on every element) |
 | `hubbard_u=` with `xc="hse06"` ([DFT+U on a hybrid](#dft-u-hybrid)) | `NotImplementedError` naming real-time propagation: the hybrid's SCF and forces run, its propagation does not |
-| `hubbard_u=` where the ground state refuses it (`float32`; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error |
+| `hubbard_u=` where the ground state refuses it (a method other than `dft`, a basis without PAW datasets, an element or shell the dataset lacks; [DFT+U on molecules](#dft-u-molecules)) | The ground state's own error |
 | A reference that is not a fixed point of its Fock matrix | `ValueError` |
 | `kick="spin"` with `gauge="velocity"` | `ValueError` |
 | An unknown `kick`, `gauge`, `propagator` or `direction`; a zero `direction` or `strength`; a `duration` that rounds to zero steps | `ValueError` |

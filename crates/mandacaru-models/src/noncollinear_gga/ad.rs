@@ -1,4 +1,5 @@
 use super::{dot, CollinearPoint, FLOOR};
+use crate::frame_clamp::Clamp;
 use crate::xc::Taylor2;
 use mandacaru_math::Result;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -28,8 +29,11 @@ pub(super) trait Real:
     /// The quantity as the corner terms of the first-order kernel see it: the value alone for
     /// [`Dual`] (those terms are constants), itself for `f64` and [`Taylor2`].
     fn fixed(self) -> Self;
-    /// `max(x, 0)`; below zero the slope is zero too, the clamp's derivative.
-    fn clamp_zero(self) -> Self;
+    /// `max(x, 0)` of a frame density with the indicator of its unclamped branch: below zero by
+    /// more than `noise` the value and every slope are zero (indicator 0); within `noise` of zero,
+    /// on either side, the value is exactly zero and the slopes stay (indicator 1), as that is the
+    /// rounding of a nonnegative quantity (`Clamp::of_density`).
+    fn clamp_density(self, noise: f64) -> (Self, f64);
     fn clamp_unit(self) -> Self;
     /// The point function and its five partials at `x`, in this arithmetic.
     fn lift<P: CollinearPoint>(point: &P, x: [Self; 5]) -> Result<(Self, [Self; 5])>;
@@ -67,8 +71,12 @@ impl Real for f64 {
     fn fixed(self) -> Self {
         self
     }
-    fn clamp_zero(self) -> Self {
-        self.max(0.)
+    fn clamp_density(self, noise: f64) -> (Self, f64) {
+        let clamp = Clamp::of_density(self, noise);
+        (
+            if clamp == Clamp::Open { self } else { 0. },
+            clamp.indicator(),
+        )
     }
     fn clamp_unit(self) -> Self {
         self.clamp(-1., 1.)
@@ -176,12 +184,14 @@ impl Real for Dual {
     fn fixed(self) -> Self {
         Self::constant(self.v)
     }
-    fn clamp_zero(self) -> Self {
-        if self.v < 0. {
-            Self::constant(0.)
-        } else {
-            self
-        }
+    fn clamp_density(self, noise: f64) -> (Self, f64) {
+        let clamp = Clamp::of_density(self.v, noise);
+        let kept = match clamp {
+            Clamp::Open => self,
+            Clamp::Rounded => Self { v: 0., t: self.t },
+            Clamp::Cut => Self::constant(0.),
+        };
+        (kept, clamp.indicator())
     }
     fn clamp_unit(self) -> Self {
         if self.v > 1. {
@@ -267,12 +277,14 @@ impl Real for Taylor2 {
     fn fixed(self) -> Self {
         self
     }
-    fn clamp_zero(self) -> Self {
-        if self.c[0] < 0. {
-            Self::constant(0.)
-        } else {
-            self
-        }
+    fn clamp_density(self, noise: f64) -> (Self, f64) {
+        let clamp = Clamp::of_density(self.c[0], noise);
+        let kept = match clamp {
+            Clamp::Open => self,
+            Clamp::Rounded => Self::new([0., self.c[1], self.c[2]]),
+            Clamp::Cut => Self::constant(0.),
+        };
+        (kept, clamp.indicator())
     }
     fn clamp_unit(self) -> Self {
         if self.c[0] > 1. {

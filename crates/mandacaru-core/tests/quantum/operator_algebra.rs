@@ -1,5 +1,5 @@
 //! The Pauli-operator algebra behind `PauliSum` and `Fermion`: commutators, the Hermitian part,
-//! compressed-row matrices, plain encodings and the fermionic term builders (MG-Q5).
+//! compressed-row matrices, plain encodings and the fermionic term builders.
 use mandacaru_algebra::{Basis, Encoding, Operator};
 use mandacaru_math::{Context, C64};
 use mandacaru_quantum::fermion_terms;
@@ -127,7 +127,7 @@ fn the_csr_matrix_is_the_dense_one_with_sorted_columns() {
             .fold(0., f64::max);
         assert!(worst < 1e-13);
     }
-    let empty = Operator::new(&ctx, 3, &[]).unwrap();
+    let empty = Operator::<f64>::new(&ctx, 3, &[]).unwrap();
     let csr = empty.csr(&ctx, &Basis::register(&ctx, 3).unwrap()).unwrap();
     assert_eq!(csr.nnz, 0);
 }
@@ -304,4 +304,274 @@ fn spatial_terms_are_those_of_the_spin_blocked_tensor_in_the_same_order() {
         assert!(fermion_terms::from_spatial(&ctx, m, resolved, &one[1..], None, None, 0.).is_err());
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The ladders held by `Encoding::monomials` map a product with the bits of `monomial`, which
+/// builds them on every call: under every mapping, for the identity, one ladder, a hop, a number
+/// operator and a four-ladder term, and a mode past the register is refused with the same message.
+#[test]
+fn held_ladders_map_a_product_with_the_bits_of_a_single_call() {
+    let ctx = context();
+    let products: [&[(usize, bool)]; 6] = [
+        &[],
+        &[(2, true)],
+        &[(1, true), (4, false)],
+        &[(3, true), (3, false)],
+        &[(0, true), (3, true), (4, false), (1, false)],
+        &[(5, false), (2, true), (2, false), (5, true)],
+    ];
+    for mapping in ["jordan_wigner", "parity", "bravyi_kitaev", "parity_reduced"] {
+        let encoding = Encoding::new(mapping, 6, [1, 1]).unwrap();
+        let held = encoding.monomials::<f64>(&ctx).unwrap();
+        for ladders in products {
+            let (one, other) = (
+                encoding.monomial::<f64>(&ctx, ladders).map(|o| o.terms),
+                held.product(&ctx, ladders).map(|o| o.terms),
+            );
+            match (one, other) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.len(), b.len(), "{mapping} {ladders:?}");
+                    for (s, t) in a.iter().zip(&b) {
+                        assert_eq!((s.x, s.z), (t.x, t.z), "{mapping} {ladders:?}");
+                        assert_eq!(
+                            (s.coefficient.re.to_bits(), s.coefficient.im.to_bits()),
+                            (t.coefficient.re.to_bits(), t.coefficient.im.to_bits()),
+                            "{mapping} {ladders:?}"
+                        );
+                    }
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{mapping}"),
+                _ => panic!("{mapping} {ladders:?}: one route refuses and the other does not"),
+            }
+        }
+        let past = encoding.monomial::<f64>(&ctx, &[(6, true)]).err().unwrap();
+        assert_eq!(
+            held.product(&ctx, &[(6, true)]).err().unwrap().to_string(),
+            past.to_string()
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// One workspace, reused for every product of up to three ladders over six modes and for 3,000
+/// products of four, gives the strings of `monomial` with the same bits (the signs of zeros
+/// included), or the same refusal, under every mapping: the operators `monomial` forms between
+/// the ladders are a different route to the same sums.
+#[test]
+fn a_reused_workspace_maps_every_short_product_with_the_bits_of_a_single_call() {
+    let ctx = context();
+    let ladder = |index: usize| (index / 2, index % 2 == 1);
+    let mut stream = Stream(5);
+    let mut products: Vec<Vec<(usize, bool)>> = vec![Vec::new()];
+    for length in 1..=3usize {
+        for code in 0..12usize.pow(length as u32) {
+            products.push(
+                (0..length)
+                    .map(|k| ladder(code / 12usize.pow(k as u32) % 12))
+                    .collect(),
+            );
+        }
+    }
+    for _ in 0..3000 {
+        let mut draw = || ladder(((stream.next() + 1.) * 6.) as usize % 12);
+        products.push(vec![draw(), draw(), draw(), draw()]);
+    }
+    for mapping in ["jordan_wigner", "parity", "bravyi_kitaev", "parity_reduced"] {
+        let encoding = Encoding::new(mapping, 6, [1, 1]).unwrap();
+        let held = encoding.monomials::<f64>(&ctx).unwrap();
+        let mut workspace = held.workspace(&ctx).unwrap();
+        for ladders in &products {
+            let single = encoding.monomial::<f64>(&ctx, ladders);
+            let reused = held.map_into(&ctx, ladders, &mut workspace);
+            match (single, reused) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.terms.len(), b.len(), "{mapping} {ladders:?}");
+                    for (s, t) in a.terms.iter().zip(b) {
+                        assert_eq!(
+                            (
+                                s.x,
+                                s.z,
+                                s.coefficient.re.to_bits(),
+                                s.coefficient.im.to_bits()
+                            ),
+                            (
+                                t.x,
+                                t.z,
+                                t.coefficient.re.to_bits(),
+                                t.coefficient.im.to_bits()
+                            ),
+                            "{mapping} {ladders:?}"
+                        );
+                    }
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{mapping}"),
+                _ => panic!("{mapping} {ladders:?}: one route refuses and the other does not"),
+            }
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The terms of a number-conserving two-body Hamiltonian on `orbitals` spatial orbitals (the
+/// four spin blocks of every `(p, q, r, s)`), with random coefficients.
+fn two_body_terms(orbitals: usize, seed: u64) -> Vec<(Vec<(usize, bool)>, C64)> {
+    let mut stream = Stream(seed);
+    let mut out = Vec::new();
+    for p in 0..orbitals {
+        for q in 0..orbitals {
+            for r in 0..orbitals {
+                for s in 0..orbitals {
+                    let g = C64::new(stream.next(), 0.);
+                    for alpha in 0..2 {
+                        for beta in 0..2 {
+                            out.push((
+                                vec![
+                                    (p + alpha * orbitals, true),
+                                    (q + beta * orbitals, true),
+                                    (s + beta * orbitals, false),
+                                    (r + alpha * orbitals, false),
+                                ],
+                                0.5 * g,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn vanishes(commutator: &Operator) -> bool {
+    commutator
+        .terms
+        .iter()
+        .all(|t| t.coefficient.norm() <= 1e-11)
+}
+
+#[test]
+fn commuting_with_a_particle_number_is_decided_as_the_commutator_decides_without_forming_it() {
+    let orbitals = 5;
+    let encoding = Encoding::new("jordan_wigner", 2 * orbitals, [2, 2]).unwrap();
+    let ctx = context();
+    let [alpha, beta] = encoding.number_operators(&ctx).unwrap();
+    let h = encoding
+        .map_fermion(&ctx, &two_body_terms(orbitals, 3))
+        .unwrap();
+    assert!(h.terms.len() > 500, "{} terms", h.terms.len());
+    // One that hops an alpha electron into the beta block does not conserve the alpha number.
+    let flip = encoding
+        .map_fermion(
+            &ctx,
+            &[
+                (vec![(0, true), (orbitals, false)], C64::new(0.4, 0.)),
+                (vec![(orbitals, true), (0, false)], C64::new(0.4, 0.)),
+            ],
+        )
+        .unwrap();
+    let total = alpha.add(&ctx, &beta, C64::new(1., 0.)).unwrap();
+    for (name, operator, number) in [
+        ("H and alpha", &h, &alpha),
+        ("H and beta", &h, &beta),
+        ("H and total", &h, &total),
+        ("flip and alpha", &flip, &alpha),
+        ("flip and beta", &flip, &beta),
+        ("flip and total", &flip, &total),
+    ] {
+        let by_commutator = vanishes(&operator.commutator(&ctx, number).unwrap());
+        assert_eq!(
+            operator.commutes_with(&ctx, number).unwrap(),
+            by_commutator,
+            "{name}"
+        );
+    }
+    assert!(h.commutes_with(&ctx, &alpha).unwrap());
+    assert!(!flip.commutes_with(&ctx, &alpha).unwrap());
+    assert!(flip.commutes_with(&ctx, &total).unwrap());
+    // An operator against a string that has an X part takes the commutator itself.
+    let x = Operator::new(
+        &ctx,
+        2 * orbitals,
+        &[("XIIIIIIIII".into(), C64::new(1., 0.))],
+    )
+    .unwrap();
+    assert_eq!(
+        h.commutes_with(&ctx, &x).unwrap(),
+        vanishes(&h.commutator(&ctx, &x).unwrap())
+    );
+
+    // The commutator of H with the alpha number has a pair for every term of H whose X mask meets
+    // a Z of the number operator an odd number of times (a reservation of 128 bytes each while it
+    // merges); the test, in a context of its own, reserves 64 bytes for each pair of one run of
+    // equal X masks.
+    let tested = context();
+    assert!(h.commutes_with(&tested, &alpha).unwrap());
+    let formed = context();
+    h.commutator(&formed, &alpha).unwrap();
+    assert!(
+        tested.memory_peak() * 10 < formed.memory_peak(),
+        "the test reserved {} B, the commutator {} B",
+        tested.memory_peak(),
+        formed.memory_peak()
+    );
+}
+
+#[test]
+fn a_commutator_that_cancels_exactly_or_to_rounding_is_decided_as_the_commutator_decides() {
+    // `[XX + YY, N]` has the strings `YX` and `XY` twice, with opposite signs, from the pairs
+    // (XX, Z1) and (YY, Z0): the two terms share one `x` mask, so they are summed in one run.
+    // The sums are exactly zero, 1e-13 (under the 1e-11 threshold) and 1e-9 (over it).
+    let ctx = context();
+    let number = Operator::new(
+        &ctx,
+        2,
+        &[
+            ("II".into(), C64::new(1., 0.)),
+            ("ZI".into(), C64::new(-0.5, 0.)),
+            ("IZ".into(), C64::new(-0.5, 0.)),
+        ],
+    )
+    .unwrap();
+    for (offset, conserves) in [(0., true), (1e-13, true), (1e-9, false)] {
+        let hop = Operator::new(
+            &ctx,
+            2,
+            &[
+                ("XX".into(), C64::new(0.5, 0.)),
+                ("YY".into(), C64::new(0.5 + offset, 0.)),
+            ],
+        )
+        .unwrap();
+        let formed = hop.commutator(&ctx, &number).unwrap();
+        assert_eq!(vanishes(&formed), conserves, "offset {offset}");
+        assert_eq!(
+            hop.commutes_with(&ctx, &number).unwrap(),
+            conserves,
+            "offset {offset}"
+        );
+    }
+}
+
+/// A budget that the commutator route fits is not refused by the test of a `Z`-string number: a
+/// diagonal operator (every term `x == 0`) commutes with it and stores and reserves nothing.
+#[test]
+fn a_diagonal_operator_commutes_with_a_particle_number_in_a_budget_with_no_room_for_pairs() {
+    let orbitals = 5;
+    let encoding = Encoding::new("jordan_wigner", 2 * orbitals, [2, 2]).unwrap();
+    let ctx = context();
+    let [alpha, _] = encoding.number_operators(&ctx).unwrap();
+    // Hartree-Fock-like: the terms of a number-number interaction are all `Z` strings.
+    let density = encoding
+        .map_fermion(
+            &ctx,
+            &[(
+                vec![(0, true), (0, false), (3, true), (3, false)],
+                C64::new(0.7, 0.),
+            )],
+        )
+        .unwrap();
+    assert!(density.terms.iter().all(|t| t.x == 0));
+    let tight = Context::new(Some(1), 1).unwrap();
+    assert!(density.commutes_with(&tight, &alpha).unwrap());
+    assert_eq!(tight.memory_peak(), 0);
 }

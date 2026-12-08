@@ -7,12 +7,13 @@
 //! lines as an ordered `dict`; nothing is formatted or computed here.
 use super::error;
 use super::molecular::{PyIntegrals, PyModel};
-use super::periodic::PyPeriodicResult;
+use super::periodic_group::PeriodicResultView;
 use super::persistence::PySnapshot;
-use super::quantum::PyQuantumProblem;
+use super::quantum::{with_problem, PyQuantumProblem};
 use mandacaru_algebra::Encoding;
 use mandacaru_engine::run_log::{self, Fields};
 use mandacaru_math::derived;
+use mandacaru_math::Real;
 use mandacaru_quantum::pools;
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::{
@@ -130,7 +131,7 @@ fn run_log_electrons<'py>(
     py: Python<'py>,
     problem: Option<PyRef<'py, PyQuantumProblem>>,
     raw: &Bound<'py, PyDict>,
-    periodic: Option<PyRef<'py, PyPeriodicResult>>,
+    periodic: Option<Bound<'py, PyAny>>,
     integrals: Option<PyRef<'py, PyIntegrals>>,
     model: Option<Bound<'py, PyAny>>,
     unit: &str,
@@ -151,7 +152,8 @@ fn run_log_electrons<'py>(
     let spacing = || grid_spacing.ok_or_else(|| needed("requested grid spacing"));
     let charge = || charge.ok_or_else(|| needed("charge"));
     if let Some(periodic) = periodic {
-        let crystal = &periodic.crystal;
+        let periodic = PeriodicResultView::of(&periodic)?;
+        let crystal = periodic.crystal();
         let block = run_log::crystal_electrons(&run_log::CrystalElectrons {
             grid_spacing: spacing()?,
             grid: (&crystal.grid).into(),
@@ -220,8 +222,7 @@ fn run_log_electrons<'py>(
         _ => None,
     };
     let (particles, spatial_orbitals, register) = match &problem {
-        Some(problem) => {
-            let inner = &problem.inner;
+        Some(problem) => with_problem!(&problem.inner, inner => {
             let tapering = match (taper, &inner.taper) {
                 (false, _) => run_log::Tapering::Off,
                 (true, None) => run_log::Tapering::NoneFound,
@@ -230,9 +231,9 @@ fn run_log_electrons<'py>(
                     qubits_before: found.n,
                     signs: found.signs.clone(),
                     dropped: inner.dropped.len(),
-                    cut_ha: found.report.tolerance,
+                    cut_ha: found.report.tolerance.report(),
                     cut_terms: found.report.dropped,
-                    cut_norm_ha: found.report.norm,
+                    cut_norm_ha: found.report.norm.report(),
                 },
             };
             let [alpha, beta] = inner.encoding.particles;
@@ -246,7 +247,7 @@ fn run_log_electrons<'py>(
                     qubits: inner.n_qubits(),
                 }),
             )
-        }
+        }),
         None => {
             let orbitals = integrals.as_ref().map(|i| i.inner.m()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
@@ -329,11 +330,12 @@ fn run_log_scf_rows<'py>(
 #[pyfunction]
 fn run_log_crystal_scf_setup<'py>(
     py: Python<'py>,
-    periodic: PyRef<'py, PyPeriodicResult>,
+    periodic: Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let options = &periodic.inner.options;
+    let periodic = PeriodicResultView::of(&periodic)?;
+    let options = periodic.options();
     let block = run_log::crystal_scf_setup(&run_log::CrystalScf {
-        functional: periodic.crystal.functional.clone(),
+        functional: periodic.crystal().functional.clone(),
         max_iterations: options.max_iterations,
         tolerance: options.tolerance,
         density_tolerance: options.density_tolerance,
@@ -352,13 +354,13 @@ fn run_log_crystal_scf_setup<'py>(
 #[pyfunction]
 fn run_log_crystal_scf_rows<'py>(
     py: Python<'py>,
-    periodic: PyRef<'py, PyPeriodicResult>,
+    periodic: Bound<'py, PyAny>,
     unit: &str,
 ) -> PyResult<Bound<'py, PyList>> {
-    let spin = periodic.crystal.spins == 2;
+    let periodic = PeriodicResultView::of(&periodic)?;
+    let spin = periodic.crystal().spins == 2;
     let records: Vec<run_log::ScfRecord> = periodic
-        .inner
-        .history
+        .history()
         .iter()
         .map(|it| run_log::ScfRecord {
             iteration: it.iteration,
@@ -528,7 +530,9 @@ fn run_log_lineage<'py>(
         None => None,
     };
     let labels: Vec<String> = match &problem {
-        Some(problem) => problem.inner.pool.iter().map(|g| g.label.clone()).collect(),
+        Some(problem) => {
+            with_problem!(&problem.inner, p => p.pool.iter().map(|g| g.label.clone()).collect())
+        }
         None => Vec::new(),
     };
     let block = run_log::transfer_start(&transfer, relaxed, &labels, unit).map_err(error)?;
@@ -563,7 +567,32 @@ fn run_log_optimizer_setup<'py>(
     device: Option<String>,
     provider: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let inner = &problem.inner;
+    with_problem!(&problem.inner, inner => optimizer_setup_of(
+        py, inner, raw, unit, pool, optimizer, search, method, precision, execute_circuits, record,
+        transfer, growth, shots, sparse, sector, device, provider,
+    ))
+}
+#[allow(clippy::too_many_arguments)]
+fn optimizer_setup_of<'py, T: mandacaru_algebra::Scalar>(
+    py: Python<'py>,
+    inner: &mandacaru_quantum::QuantumProblem<T>,
+    raw: &Bound<'py, PyDict>,
+    unit: &str,
+    pool: String,
+    optimizer: &Bound<'py, PyDict>,
+    search: Option<Bound<'py, PyDict>>,
+    method: &str,
+    precision: String,
+    execute_circuits: bool,
+    record: Option<std::path::PathBuf>,
+    transfer: Option<(f64, Option<u64>)>,
+    growth: (bool, bool, bool),
+    shots: u64,
+    sparse: bool,
+    sector: bool,
+    device: Option<String>,
+    provider: Option<String>,
+) -> PyResult<Bound<'py, PyDict>> {
     let growth = match search {
         None => {
             let (reoptimize_all, tetris, prune) = growth;
@@ -621,9 +650,9 @@ fn run_log_optimizer_setup<'py>(
         (Some(restricted), _) => run_log::StateSector::Symmetry {
             number: restricted.number_dimension,
             cut: restricted.cut.map(|cut| run_log::NoiseCut {
-                cut_ha: cut.tolerance,
+                cut_ha: cut.tolerance.report(),
                 terms: cut.dropped,
-                norm_ha: cut.norm,
+                norm_ha: cut.norm.report(),
             }),
         },
         (None, true) => run_log::StateSector::Number,
@@ -631,7 +660,7 @@ fn run_log_optimizer_setup<'py>(
     };
     let backend =
         run_log::backend_text(shots, sparse, state_sector, inner.n_qubits(), unit, || {
-            Ok(inner.register("dimension")?.len())
+            crate::group::state_dimension(inner, sector)
         })
         .map_err(error)?;
     let block = run_log::optimizer_setup(

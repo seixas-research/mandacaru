@@ -4,7 +4,7 @@
 //!   a global spin rotation, so a converged unrestricted state turned to a general axis is a
 //!   stationary spinor state with the unrestricted energy and force, term by term.
 //!
-//! The gate is the plan's: the force of the turned state equals the unrestricted force to 1e-10
+//! The gate: the force of the turned state equals the unrestricted force to 1e-10
 //! Ha/Bohr, and every term the two share (the grid terms of the charge channel, the exchange on the
 //! grid and in the compensation charges, the sphere projections) agrees to the same bound.
 use crate::paw_molecular_support;

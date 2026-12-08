@@ -4,30 +4,32 @@
 //! These entry points assemble multi-step workflow operations and derived
 //! quantities in Rust so Python workflow modules remain thin facades.
 
-use mandacaru_algebra::Amplitude;
-use mandacaru_math::{derived, numpy_rules, units, Buffer, Context, Error, Result, C64};
+use mandacaru_algebra::Scalar;
+use mandacaru_math::{derived, numpy_rules, units, Buffer, Context, Error, Result};
 use mandacaru_quantum::dynamics::{self, Propagator};
+use num_complex::Complex;
 
-/// Result of a Fourier spectrum transform of a uniformly sampled correlation series.
+/// Result of a Fourier spectrum transform of a uniformly sampled correlation series, in the
+/// precision of the run.
 #[derive(Clone, Debug)]
-pub struct SpectrumView {
-    pub energies: Vec<f64>,
-    pub amplitudes: Vec<C64>,
-    pub intensities: Vec<f64>,
-    pub times: Vec<f64>,
-    pub resolution: f64,
-    pub nyquist: f64,
+pub struct SpectrumView<T: Scalar = f64> {
+    pub energies: Vec<T>,
+    pub amplitudes: Vec<Complex<T>>,
+    pub intensities: Vec<T>,
+    pub times: Vec<T>,
+    pub resolution: T,
+    pub nyquist: T,
 }
 
 /// Transform uniformly sampled `signal` into a complete spectrum view with times,
 /// Fourier magnitudes, bin spacing, and Nyquist frequency.
-pub fn fourier_spectrum_view(
+pub fn fourier_spectrum_view<T: Scalar>(
     ctx: &Context,
-    signal: &[C64],
-    dt: f64,
-    elastic: f64,
+    signal: &[Complex<T>],
+    dt: T,
+    elastic: T,
     hann: bool,
-) -> Result<SpectrumView> {
+) -> Result<SpectrumView<T>> {
     let (energies, amplitudes) = dynamics::fourier_spectrum(ctx, signal, dt, elastic, hann)?;
     let intensities = derived::magnitudes(&amplitudes);
     let times = derived::sample_times(signal.len(), dt);
@@ -45,18 +47,19 @@ pub fn fourier_spectrum_view(
 
 /// Result of a single dipole-kicked quantum echo experiment.
 #[derive(Debug)]
-pub struct EchoRunResult<T: Amplitude> {
-    pub state: Buffer<T>,
-    pub amplitude: C64,
-    pub fidelity: f64,
-    pub response: f64,
-    pub correlation: C64,
-    pub perturbation_bound: f64,
+pub struct EchoRunResult<T: Scalar> {
+    pub state: Buffer<Complex<T>>,
+    pub amplitude: Complex<T>,
+    pub fidelity: T,
+    pub response: T,
+    pub correlation: Complex<T>,
+    pub perturbation_bound: T,
 }
 
 /// Validate the pulse bound and execute a single dipole-kicked forward/backward echo:
 /// `|echo(t)> = U(t)† exp(-i tau_p V) U(t) |psi>`.
-/// Parameters for a single quantum-echo evolution run.
+/// Parameters for a single quantum-echo evolution run (the user's numbers, entering the run in
+/// its precision once).
 #[derive(Clone, Copy, Debug)]
 pub struct EchoParams {
     pub time: f64,
@@ -88,11 +91,11 @@ pub struct OtocSpectrumParams {
     pub hann: bool,
 }
 
-pub fn run_quantum_echo<T: Amplitude>(
+pub fn run_quantum_echo<T: Scalar>(
     ctx: &Context,
-    evolution: &Propagator,
-    kick: &Propagator,
-    psi: &[T],
+    evolution: &Propagator<T>,
+    kick: &Propagator<T>,
+    psi: &[Complex<T>],
     params: EchoParams,
 ) -> Result<EchoRunResult<T>> {
     let EchoParams {
@@ -103,13 +106,15 @@ pub fn run_quantum_echo<T: Amplitude>(
         max_perturbation,
         kick_norm_bound,
     } = params;
-    let bound = derived::pulse_bound(tau_p, kick_norm_bound);
-    if bound > max_perturbation {
+    let bound = derived::pulse_bound(T::constant(tau_p), T::constant(kick_norm_bound));
+    if bound > T::constant(max_perturbation) {
         let allowed = derived::ratio(max_perturbation, kick_norm_bound)?;
         return Err(Error::Invalid(format!(
-            "pulse is not small: |tau_p| sum|v_P| = {bound} > {max_perturbation}; use |tau_p| <= {allowed}"
+            "pulse is not small: |tau_p| sum|v_P| = {} > {max_perturbation}; use |tau_p| <= {allowed}",
+            bound.report()
         )));
     }
+    let (time, tau_p) = (T::constant(time), T::constant(tau_p));
     let forward = evolution.evolve(ctx, psi, time, steps, false, false)?;
     let kicked = kick.evolve(ctx, forward.as_slice(), tau_p, kick_steps, false, false)?;
     let echo = evolution.evolve(ctx, kicked.as_slice(), time, steps, true, false)?;
@@ -136,13 +141,13 @@ pub fn run_quantum_echo<T: Amplitude>(
 
 /// Sample the echo correlation `C(t) = <U(t) V psi | V U(t) psi>` and compute its
 /// Fourier spectrum view in one engine call.
-pub fn run_echo_spectrum<T: Amplitude>(
+pub fn run_echo_spectrum<T: Scalar>(
     ctx: &Context,
-    evolution: &Propagator,
-    kick: &Propagator,
-    psi: &[T],
+    evolution: &Propagator<T>,
+    kick: &Propagator<T>,
+    psi: &[Complex<T>],
     params: EchoSpectrumParams,
-) -> Result<(Vec<C64>, f64, SpectrumView)> {
+) -> Result<(Vec<Complex<T>>, T, SpectrumView<T>)> {
     let EchoSpectrumParams {
         dt,
         samples,
@@ -154,22 +159,23 @@ pub fn run_echo_spectrum<T: Amplitude>(
         let perturbed = kick.apply(ctx, psi)?;
         derived::squared(inner_product(psi, perturbed.as_slice()).re)
     } else {
-        0.0
+        T::ZERO
     };
+    let dt = T::constant(dt);
     let correlation = evolution.echo_correlation(ctx, kick, psi, dt, samples, steps)?;
     let spectrum = fourier_spectrum_view(ctx, &correlation, dt, elastic, hann)?;
     Ok((correlation, elastic, spectrum))
 }
 
 /// Sample the nested OTOC correlator `C^(2k)(j dt)` and compute its Fourier spectrum view.
-pub fn run_nested_otoc_spectrum<T: Amplitude>(
+pub fn run_nested_otoc_spectrum<T: Scalar>(
     ctx: &Context,
-    evolution: &Propagator,
-    butterfly: &Propagator,
-    measurement: &Propagator,
-    psi: &[T],
+    evolution: &Propagator<T>,
+    butterfly: &Propagator<T>,
+    measurement: &Propagator<T>,
+    psi: &[Complex<T>],
     params: OtocSpectrumParams,
-) -> Result<(Vec<C64>, SpectrumView)> {
+) -> Result<(Vec<Complex<T>>, SpectrumView<T>)> {
     let OtocSpectrumParams {
         dt,
         samples,
@@ -182,10 +188,10 @@ pub fn run_nested_otoc_spectrum<T: Amplitude>(
         ctx,
         (butterfly, measurement),
         psi,
-        (dt, samples, steps),
-        (order, tolerance),
+        (T::constant(dt), samples, steps),
+        (order, T::constant(tolerance)),
     )?;
-    let spectrum = fourier_spectrum_view(ctx, &correlation, dt, 0.0, hann)?;
+    let spectrum = fourier_spectrum_view(ctx, &correlation, T::constant(dt), T::ZERO, hann)?;
     Ok((correlation, spectrum))
 }
 
@@ -226,18 +232,15 @@ pub fn energy_level_differences(
     ))
 }
 
-/// Inner product `<a | b>` accumulated in `f64` precision.
-fn inner_product<T: Amplitude>(a: &[T], b: &[T]) -> C64 {
-    a.iter()
-        .zip(b.iter())
-        .fold(C64::new(0.0, 0.0), |acc, (&x, &y)| {
-            acc + x.widen().conj() * y.widen()
-        })
+/// Inner product `<a | b>` accumulated in the precision of the amplitudes.
+fn inner_product<T: Scalar>(a: &[Complex<T>], b: &[Complex<T>]) -> Complex<T> {
+    mandacaru_algebra::amplitude::inner(a, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mandacaru_math::C64;
 
     #[test]
     fn energy_level_differences_matches_relative_and_gaps() {

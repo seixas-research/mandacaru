@@ -272,7 +272,7 @@ fn missing_tolerance_means_the_default_for_every_other_method() {
             max_evaluations: 4000,
             ..Default::default()
         };
-        assert_eq!(base.tolerance, Some(optimizer::DEFAULT_TOLERANCE));
+        assert_eq!(base.tolerance, Some(<f64 as mandacaru_algebra::Scalar>::OPTIMIZER_TOLERANCE));
         let omitted = Options {
             tolerance: None,
             ..base.clone()

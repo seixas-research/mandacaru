@@ -6,7 +6,7 @@
 //!   `x -> (1 + eps) x` (functions, centers and lattice carried, the sphere rule and the radial
 //!   potential rigid about the carried atom);
 //! * `v_variant` is the library's short-range strain written out with the tangent form of
-//!   [`super::Form`] swapped, and `image_potential_term` is the plan's pre-correction `du_A`
+//!   [`super::Form`] swapped, and `image_potential_term` is `du_A`
 //!   (the image potentials of the other atoms seen from the sphere) that does not belong to
 //!   `V_sr`.
 #![allow(dead_code)]
@@ -41,6 +41,9 @@ pub enum Control {
     Reported,
     /// Run and asserted to miss by more than 100 gates.
     Asserted,
+    /// Run and asserted to miss by more than this many gates (a geometry where the control bites
+    /// less than 100 gates, with its measured margin).
+    Margin(f64),
 }
 
 /// The lattice (vectors as columns) of the skewed Al2: tetragonal Al2 with three off-diagonal
@@ -231,7 +234,7 @@ pub fn v_variant(
     out
 }
 
-/// The plan's pre-correction `du_A` contracted with the functions on the sphere of `atom`:
+/// The image-potential term `du_A` contracted with the functions on the sphere of `atom`:
 /// `sum_x w_x conj(chi_i) du_ab(x) chi_j`, `du_ab = -sum_{B,T} (v_B^sr)'(|y|) y_a Delta_b / |y|`,
 /// the image potentials of the other atoms (and the own images) seen from the sphere. It belongs
 /// to the compensation sum, NOT to `V_sr`, whose potential is the atom's own and rigid.

@@ -7,8 +7,8 @@
 //! in `W`). [`freeze`] recomputes `q`, the potentials and the +U operator from the density the
 //! last diagonalization produced, re-diagonalizes with them, and keeps the new bands.
 use super::{invalid, Derivatives, Hubbard, Matrix};
-use crate::ranks::Ranks;
 use mandacaru_math::{Error, Result, C64};
+use mandacaru_transport::Ranks;
 
 /// The occupied (and partly occupied) orbitals of one spin and k-point.
 #[derive(Clone, Debug)]
@@ -97,7 +97,7 @@ pub(crate) fn moments_on<D: Derivatives>(
 ) -> Result<Vec<C64>> {
     let l = d.layout();
     let mut q = vec![C64::new(0.0, 0.0); d.blocks().len()];
-    let owned = ranks.share(l.weights.len()).points;
+    let owned = ranks.block(0..l.weights.len());
     let add = |q: &mut [C64]| -> Result<()> {
         for k in owned.clone() {
             let c = d.projection(k)?;
@@ -188,6 +188,10 @@ pub(crate) fn freeze_on<D: Derivatives>(
         ));
     }
     input.check(d)?;
+    // The k-independent tables, formed here by every rank together on a group, before the first
+    // read of a k-point (the moments read the projections inside the ordered fold, where a rank
+    // that forms a table waits for the ranks before it).
+    d.prepare(ranks)?;
     let l = d.layout();
     let q = moments_on(d, ranks, input)?;
     let fields = d.fields_on(ranks, input, &q)?;
@@ -197,7 +201,7 @@ pub(crate) fn freeze_on<D: Derivatives>(
             return Err(invalid("crystal gradient: one p x p +U operator per spin"));
         }
     }
-    let owned = ranks.share(l.weights.len()).points;
+    let owned = ranks.block(0..l.weights.len());
     let bands = (0..l.spins)
         .map(|s| {
             (0..l.weights.len())

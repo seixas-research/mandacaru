@@ -87,6 +87,38 @@ fn a_point_to_point_message_counts_once_on_each_side() {
 }
 
 #[test]
+fn a_paired_exchange_counts_one_message_each_way() {
+    // Rank r sends r + 1 numbers to the next rank and receives the previous rank's.
+    let traffic = group(3)
+        .run(|rank| {
+            let (me, size) = (rank.rank(), rank.size());
+            let previous = (me + size - 1) % size;
+            rank.sendrecv(
+                (me + 1) % size,
+                previous,
+                4,
+                &vec![0.0; me + 1],
+                previous + 1,
+            )?;
+            Ok(rank.traffic())
+        })
+        .unwrap();
+    for (me, t) in traffic.iter().enumerate() {
+        let previous = (me + 2) % 3;
+        assert_eq!(
+            *t,
+            Traffic {
+                bytes_sent: 8 * (me as u64 + 1),
+                bytes_received: 8 * (previous as u64 + 1),
+                messages_sent: 1,
+                messages_received: 1,
+            },
+            "rank {me}"
+        );
+    }
+}
+
+#[test]
 fn a_reduction_counts_the_ranks_own_units_for_every_other_rank() {
     let (units, len) = (13usize, 3usize);
     for ranks in [1usize, 2, 3, 4, 7] {

@@ -1,7 +1,7 @@
 //! The derivative of a fixed-pivot pivoted Cholesky factorization (`math::pivoted_cholesky`),
 //! gated on dense random positive semidefinite families against Romberg differences of the
-//! factors themselves (G-F1a, any `M`), and the closed Nystrom form against the adjoint with
-//! `M = Gamma L` and against a difference of an independently computed approximant (G-F1b).
+//! factors themselves (any `M`), and the closed Nystrom form against the adjoint with
+//! `M = Gamma L` and against a difference of an independently computed approximant.
 use mandacaru_math::{
     pivoted_cholesky::nystrom_gradient, pivoted_cholesky::PivotGradient,
     pivoted_cholesky::PivotedCholesky,
@@ -166,11 +166,11 @@ fn the_adjoint_of_the_fixed_pivot_factors_matches_a_difference_for_any_m() {
         };
         let difference = romberg(energy, X0, 0.02);
         let error = (analytic - difference).abs() / difference.abs().max(1e-3);
-        println!("[G-F1a] n {n} q {q} r {r}: adjoint {analytic:.12e} difference {difference:.12e} relative error {error:.2e}");
+        println!("[adjoint] n {n} q {q} r {r}: adjoint {analytic:.12e} difference {difference:.12e} relative error {error:.2e}");
         worst = worst.max(error);
         assert!(error < 1e-9, "n {n} q {q} r {r}: {error:.3e}");
     }
-    println!("[G-F1a] worst relative error {worst:.2e}");
+    println!("[adjoint] worst relative error {worst:.2e}");
 }
 
 /// `W[:,S] W_SS^-1 W[S,:]` by a general (LU) solve: no Cholesky factor.
@@ -203,7 +203,7 @@ fn the_nystrom_closed_form_equals_the_adjoint_of_gamma_l_and_the_difference_of_t
         let scale = adjoint.columns.amax().max(adjoint.block.amax()).max(1.);
         let columns = (&adjoint.columns - &closed.columns).amax() / scale;
         let block = (&adjoint.block - &closed.block).amax() / scale;
-        println!("[G-F1b] n {n} q {q} r {r}: closed form against adjoint(Gamma L): columns {columns:.2e} block {block:.2e}");
+        println!("[closed form] n {n} q {q} r {r}: closed form against adjoint(Gamma L): columns {columns:.2e} block {block:.2e}");
         worst_form = worst_form.max(columns).max(block);
         assert!(
             columns < 1e-12 && block < 1e-12,
@@ -217,11 +217,11 @@ fn the_nystrom_closed_form_equals_the_adjoint_of_gamma_l_and_the_difference_of_t
             0.02,
         );
         let error = (analytic - difference).abs() / difference.abs().max(1e-3);
-        println!("[G-F1b] n {n} q {q} r {r}: closed form {analytic:.12e} difference {difference:.12e} relative error {error:.2e}");
+        println!("[closed form] n {n} q {q} r {r}: closed form {analytic:.12e} difference {difference:.12e} relative error {error:.2e}");
         worst_difference = worst_difference.max(error);
         assert!(error < 1e-9, "n {n} q {q} r {r}: {error:.3e}");
     }
-    println!("[G-F1b] worst closed-form against adjoint {worst_form:.2e}, against difference {worst_difference:.2e}");
+    println!("[closed form] worst closed-form against adjoint {worst_form:.2e}, against difference {worst_difference:.2e}");
 }
 
 #[test]
@@ -265,11 +265,11 @@ fn the_gradient_of_gamma_l_does_not_depend_on_the_order_of_the_pivots() {
         }
         let closed_scale = reference_closed.columns.amax().max(1.);
         closed_gap /= closed_scale;
-        println!("[G-F1b] pivot order {order:?}: approximant {approximant:.2e}, adjoint gradient {adjoint_gap:.2e}, closed-form columns {closed_gap:.2e}");
+        println!("[closed form] pivot order {order:?}: approximant {approximant:.2e}, adjoint gradient {adjoint_gap:.2e}, closed-form columns {closed_gap:.2e}");
         worst = worst.max(approximant).max(adjoint_gap).max(closed_gap);
         assert!(approximant < 1e-11 && adjoint_gap < 1e-12 && closed_gap < 1e-12);
     }
-    println!("[G-F1b] worst permutation gap {worst:.2e}");
+    println!("[closed form] worst permutation gap {worst:.2e}");
 }
 
 #[test]

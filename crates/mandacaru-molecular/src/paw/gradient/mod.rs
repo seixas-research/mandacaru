@@ -18,7 +18,7 @@ mod screened;
 mod spheres;
 mod spinor_screened;
 
-pub use densities::{FormTerms, Prepared, PreparedTerms};
+pub use densities::{FormTerms, Increment, Prepared, PreparedTerms};
 pub use hubbard::{
     imaginary_force as hubbard_imaginary_force, spinor_force as hubbard_spinor_force,
 };
@@ -115,7 +115,10 @@ impl Setup {
             ));
         }
         let channels = compensation::channels(self);
+        let stage = integrals.context.stage("force projections");
         let (_, projected) = projections::project(self, integrals, occupied)?;
+        drop(stage);
+        let _stage = integrals.context.stage("force multipole moments");
         // The bare channels match the calculation's cached electrostatic matrices.
         let cached = integrals
             .corrections
@@ -231,6 +234,8 @@ impl Response<'_> {
             .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let mut out = Vec::new();
+        let ctx = &integrals.context;
+        let stage = ctx.stage("force projection terms");
         let samples = projections::derivative_samples(setup, integrals)?;
         let pi = projections::derivatives(
             setup,
@@ -271,16 +276,22 @@ impl Response<'_> {
                 });
             }
         }
+        drop(stage);
+        let stage = ctx.stage("force local sphere");
         out.push(Contribution {
             name: "projector_potential/local_sphere",
             gradient: spheres::local_force(setup, integrals, self.occupied)?,
         });
+        drop(stage);
         // The ionic potentials in the compensation spheres are weighted by the
         // moments of the projections.
+        let stage = ctx.stage("force ionic spheres");
         out.push(Contribution {
             name: "projector_potential/ionic",
             gradient: compensation::ionic_force(setup, integrals, &self.channels, &self.moments.q)?,
         });
+        drop(stage);
+        let stage = ctx.stage("force electrostatic spheres");
         let weights = compensation::pair_weights(&self.moments, self.occupied, self.pair_exchange);
         out.push(Contribution {
             name: "pairs_coulomb/electrostatic",
@@ -291,12 +302,16 @@ impl Response<'_> {
                 &weights.coulomb,
             )?,
         });
+        drop(stage);
+        let stage = ctx.stage("force compensation centers");
         let q = &self.moments.q;
         let rho = self.grid.rho;
         out.push(Contribution {
             name: "pairs_coulomb/compensation_center",
             gradient: compensation::field_force(integrals, &self.channels, |a, k| q[a] * rho[k])?,
         });
+        drop(stage);
+        let stage = ctx.stage("force centered potentials");
         out.push(Contribution {
             name: "external/center",
             gradient: spheres::external_force(setup, integrals, rho),
@@ -307,7 +322,9 @@ impl Response<'_> {
                 gradient: spheres::core_force(setup, integrals, potential, tau),
             });
         }
+        drop(stage);
         if self.pair_exchange {
+            let stage = ctx.stage("force exchange spheres");
             out.push(Contribution {
                 name: "pairs_exchange/projection",
                 gradient: contract(&pi.exchange),
@@ -340,6 +357,7 @@ impl Response<'_> {
                     -sum
                 })?,
             });
+            drop(stage);
         }
         debug_assert!(out.iter().all(|c| c.gradient.len() == 3 * self.atoms()));
         Ok(out)

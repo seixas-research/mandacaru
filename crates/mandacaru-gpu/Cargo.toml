@@ -1,0 +1,21 @@
+[package]
+name = "mandacaru-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The float32 accelerator: a Metal device, shared buffers and the device kernels (macOS); aligned storage elsewhere"
+
+[dependencies]
+num-complex.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
+objc2-metal-performance-shaders.workspace = true
+objc2-metal-performance-shaders-graph.workspace = true
+
+[lints]
+workspace = true

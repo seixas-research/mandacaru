@@ -382,7 +382,7 @@ fn a_noncollinear_start_turns_the_collinear_state_without_changing_its_energy() 
             .spinor_kohn_sham_noncollinear("lda", 1, &[[0., 0., 1.]], None, &options)
             .is_err());
 
-        // NI-2.10: GHF noncollinear start rotates UHF spin density onto moment_vectors,
+        // GHF noncollinear start rotates UHF spin density onto moment_vectors,
         // UHF with moment_vectors is Invalid, and smeared noncollinear KS converges.
         let uhf = base.mean_field("uhf", [1, 0], &options).unwrap();
         let ghf = base
@@ -415,4 +415,89 @@ fn a_noncollinear_start_turns_the_collinear_state_without_changing_its_energy() 
         assert_eq!(smeared.smearing_width, Some(1e-2));
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+/// A fully polarized spinor state has no minority density: the frame density `(n - |m|) / 2` is
+/// zero at every grid point, up to the rounding of a difference of two numbers of size `n`, whose
+/// sign is arbitrary. The minority levels (the empty down orbitals) are the eigenvalues of a Fock
+/// that depends on the slope of the functional in the minority density, and that slope is finite
+/// at zero minority density, so a level must not depend on the sign of the rounding: the spinor
+/// levels of H2+ are the union of the levels of the unrestricted state, the minority ones included.
+/// The state is along z (`|m| = |m_z|` exactly) and tilted off the axis (`|m|` is a three-term
+/// norm, so the sign of `n - |m|` varies from point to point). Plain PBE is gated tilted too: its
+/// minority potential at `zeta -> 1` is the derivative of its spin scaling at its floor, which a
+/// density of `1e-17 n` moves by 1e-3 Ha, so the clamp sets a frame density within round-off of
+/// zero, on either side, to exactly zero, as the unrestricted code has it. The regularized PBE
+/// is gated along z and tilted too: along z its SCF reaches a Pulay matrix with a null mode
+/// (near-equal stored errors), which the extrapolation must leave out of its solution.
+#[test]
+fn the_minority_levels_of_a_fully_polarized_spinor_state_are_the_unrestricted_ones() {
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        let base = integrals(&ctx, &H2, "dual");
+        let gaps: Vec<_> = [
+            ("lda", false),
+            ("pbe", false),
+            ("reg-pbe", false),
+            ("lda", true),
+            ("pbe", true),
+            ("reg-pbe", true),
+        ]
+        .into_iter()
+        .map(|(name, tilted)| (name, tilted, polarized_level_gap(&base, name, tilted)))
+        .collect();
+        for (name, tilted, worst) in gaps {
+            assert!(
+                worst < 1e-8,
+                "{name} (tilted {tilted}): worst level gap {worst:e}"
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The worst gap between the sorted levels of the one-electron spinor state of `base` (along z, or
+/// with its moment tilted off the axis) and the union of the up and down levels of the unrestricted
+/// state of the same functional.
+fn polarized_level_gap(
+    base: &mandacaru_molecular::MolecularIntegrals,
+    name: &str,
+    tilted: bool,
+) -> f64 {
+    use mandacaru_molecular::ScfOptions;
+    let options = ScfOptions {
+        tolerance: 1e-11,
+        max_iterations: 300,
+        ..Default::default()
+    };
+    let spinor = if tilted {
+        base.spinor_kohn_sham_noncollinear(name, 1, &[[0.3, -0.2, 0.33]; 2], None, &options)
+    } else {
+        base.spinor_kohn_sham(name, 1, &options)
+    }
+    .unwrap();
+    let uks = base.kohn_sham(name, [1, 0], true, &options).unwrap();
+    assert!(spinor.converged && uks.converged, "{name}");
+    let mut want: Vec<f64> = uks.energies[0]
+        .iter()
+        .chain(&uks.energies[1])
+        .copied()
+        .collect();
+    let mut got = spinor.energies[0].clone();
+    want.sort_by(f64::total_cmp);
+    got.sort_by(f64::total_cmp);
+    assert_eq!(got.len(), want.len(), "{name}");
+    let worst = got
+        .iter()
+        .zip(&want)
+        .fold(0f64, |a, (g, w)| a.max((g - w).abs()));
+    let minority = uks.energies[1].iter().fold(f64::INFINITY, |a, e| a.min(*e));
+    eprintln!(
+        "{name} H2+ {}: {} levels, lowest minority {minority:+.6}, worst spinor-UKS gap \
+         {worst:.2e}, energy gap {:.2e}",
+        if tilted { "tilted" } else { "along z" },
+        got.len(),
+        spinor.electronic_energy - uks.electronic_energy
+    );
+    worst
 }

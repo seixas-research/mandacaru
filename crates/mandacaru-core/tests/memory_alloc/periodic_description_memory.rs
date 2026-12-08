@@ -88,6 +88,86 @@ fn the_setup_block_is_reserved_before_it_is_allocated_and_the_reservation_covers
         "the refused parse allocated {early} bytes, the description is {left}"
     );
 
+    // The recipe the setup was made from (the basis size, the moments, the element recipes) is
+    // held by the description too, and reserved with it: the same block with element recipes
+    // holds more, and what it holds more is inside what it reserves more.
+    assert!(
+        root["setup"]["recipe"].is_object(),
+        "the snapshot carries a recipe"
+    );
+    let mut with = root.clone();
+    with["setup"]["recipe"]["recipes"] = serde_json::json!({
+        "Si": {
+            "zetas": 2,
+            "polarizations": 1,
+            "cutoff": "auto",
+            "note": "x".repeat(300),
+            "list": [1, 2, 3, [4, 5], {"a": "b"}],
+        },
+        "Ge": {"zetas": 1},
+    });
+    let parse_with = |ctx: &Context| {
+        Description::parse(
+            ctx,
+            &with,
+            crystal.m,
+            crystal.p,
+            &cell,
+            shape,
+            &crystal.permutations,
+        )
+    };
+    let ctx_with = Context::new(Some(1), 512 << 20).unwrap();
+    let (described, peak_with, left_with) = measured(|| parse_with(&ctx_with).unwrap());
+    let (reserved_with, held_with) = (ctx_with.memory_peak(), ctx_with.memory_used());
+    println!(
+        "with element recipes: {peak_with} bytes at the peak, {left_with} left; reserved \
+         {reserved_with} at the peak, {held_with} held"
+    );
+    assert!(described.recipe.as_ref().unwrap().recipes.is_some());
+    assert!(held_with > held && left_with > left);
+    assert!(
+        peak_with <= reserved_with,
+        "the parse took {peak_with}, {reserved_with} were reserved"
+    );
+    assert!(
+        left_with - left <= held_with - held,
+        "the recipes keep {}, {} more are held",
+        left_with - left,
+        held_with - held
+    );
+    drop(described);
+    let small = Context::new(Some(1), held_with / 2).unwrap();
+    let (refused, early, _) = measured(|| parse_with(&small));
+    assert!(
+        matches!(refused, Err(Error::Budget { .. })),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(early, 0, "{early} bytes allocated before the refusal");
+    // More element recipes than atoms is no setup's: refused by name before anything is copied.
+    let atoms = root["sites"]["centers"].as_array().unwrap().len();
+    let many: serde_json::Map<String, serde_json::Value> = (0..=atoms)
+        .map(|i| (format!("E{i}"), serde_json::json!({"zetas": 1})))
+        .collect();
+    let mut crowded = root.clone();
+    crowded["setup"]["recipe"]["recipes"] = serde_json::Value::Object(many);
+    let refused = Description::parse(
+        &ctx_with,
+        &crowded,
+        crystal.m,
+        crystal.p,
+        &cell,
+        shape,
+        &crystal.permutations,
+    );
+    assert!(
+        matches!(&refused, Err(Error::Invalid(message)) if message.contains("recipe lists")),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(ctx_with.memory_used(), 0);
+
     // The same for the operations alone.
     let operations = &root["setup"]["operations"];
     let centers = &description_centers(&root);

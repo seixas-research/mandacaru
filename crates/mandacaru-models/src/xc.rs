@@ -1,11 +1,15 @@
 //! Spin-resolved local, gradient, meta-GGA and screened exchange kernels.
 //! Forward derivatives of the energy expression and
 //! skew-adjoint grid differences make the potential a derivative by construction.
-use super::grid_xc::{self, Stencil};
+use super::grid_xc::{self, GridReal, Stencil};
 use super::{invalid, Semilocal};
 use mandacaru_math::SpatialGrid;
-use mandacaru_math::{product, Buffer, Context, Result};
+use mandacaru_math::{product, Buffer, Context, Level, Result};
 use std::f64::consts::PI;
+
+/// Points per task of the exchange-correlation point loop of [`evaluate_fields_relativistic`]: the
+/// unit handed to a lane, fixed by the grid and not by the number of lanes.
+const POINT_TASK: usize = 2048;
 
 mod ad;
 mod hybrid;
@@ -125,7 +129,7 @@ fn semilocal<S: Scalar>(kind: Semilocal, variables: [Jet<S>; 5], relativistic: b
         let z = if kind == Semilocal::RegPbe {
             (up - dn) / rho
         } else {
-            (1. - 1e-12) * ((up - dn) / rho)
+            (1. - S::POLARIZATION_GAP) * ((up - dn) / rho)
         };
         let fz = if kind == Semilocal::RegPbe {
             let p = ((1. + z) * (1. + z) + eps2).pow(2. / 3.);
@@ -176,10 +180,22 @@ pub fn point_hessian(
     values: [f64; 5],
     relativistic: bool,
 ) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
-    check_semilocal(values)?;
-    let variables = std::array::from_fn(|i| Jet::variable(Jet::<f64>::variable(values[i], i), i));
+    point_hessian_as(kind, values, relativistic)
+}
+/// [`point_hessian`] in the arithmetic of `T`: the value, the five partials and the second
+/// partials are formed from `T` variables through the one expression of each functional, and are
+/// returned as `T`.
+pub(crate) fn point_hessian_as<T: Scalar>(
+    kind: Semilocal,
+    values: [T; 5],
+    relativistic: bool,
+) -> Result<(T, [T; 5], [[T; 5]; 5])> {
+    check_semilocal(values.map(Scalar::re))?;
+    let variables = std::array::from_fn(|i| Jet::variable(Jet::<T>::variable(values[i], i), i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => semilocal(kind, variables, relativistic),
+        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
+            semilocal(kind, variables, relativistic)
+        }
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
@@ -190,17 +206,17 @@ pub fn point_hessian(
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
         }
     };
-    let first: [f64; 5] = std::array::from_fn(|i| f.d[i].v);
-    let mut second = [[0.; 5]; 5];
+    let first: [T; 5] = std::array::from_fn(|i| f.d[i].v);
+    let mut second = [[T::constant(0.); 5]; 5];
     for (i, row) in second.iter_mut().enumerate() {
         for (j, value) in row.iter_mut().enumerate() {
             // The two mixed orders differ only by round-off; their mean is symmetric exactly.
-            *value = 0.5 * (f.d[i].d[j] + f.d[j].d[i]);
+            *value = T::constant(0.5) * (f.d[i].d[j] + f.d[j].d[i]);
         }
     }
-    if !f.v.v.is_finite()
-        || first.iter().any(|v| !v.is_finite())
-        || second.iter().flatten().any(|v| !v.is_finite())
+    if !f.v.v.re().is_finite()
+        || first.iter().any(|v| !v.re().is_finite())
+        || second.iter().flatten().any(|v| !v.re().is_finite())
     {
         return Err(invalid("nonfinite XC kernel evaluation"));
     }
@@ -210,23 +226,25 @@ pub fn point_hessian(
 /// from the same expression as [`partials_relativistic`] with the same floors and branches (the
 /// branch the value at `t = 0` takes). Their `t` and `t^2` coefficients are the kernel and half
 /// the third derivative contracted with the curve.
-pub(crate) fn curve_partials(
+pub(crate) fn curve_partials<T: Scalar>(
     kind: Semilocal,
-    values: [Taylor2; 5],
+    values: [Taylor2<T>; 5],
     relativistic: bool,
-) -> Result<[Taylor2; 5]> {
+) -> Result<[Taylor2<T>; 5]> {
     Ok(curve_function(kind, values, relativistic)?.1)
 }
 /// [`curve_partials`] with the value of the energy per volume along the curve.
-pub(crate) fn curve_function(
+pub(crate) fn curve_function<T: Scalar>(
     kind: Semilocal,
-    values: [Taylor2; 5],
+    values: [Taylor2<T>; 5],
     relativistic: bool,
-) -> Result<(Taylor2, [Taylor2; 5])> {
-    check_semilocal(values.map(|v| v.c[0]))?;
+) -> Result<(Taylor2<T>, [Taylor2<T>; 5])> {
+    check_semilocal(values.map(|v| v.c[0].re()))?;
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => semilocal(kind, variables, relativistic),
+        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
+            semilocal(kind, variables, relativistic)
+        }
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
@@ -239,7 +257,12 @@ pub(crate) fn curve_function(
             ))
         }
     };
-    if f.d.iter().take(5).flat_map(|d| d.c).any(|v| !v.is_finite()) {
+    if f.d
+        .iter()
+        .take(5)
+        .flat_map(|d| d.c)
+        .any(|v| !v.re().is_finite())
+    {
         return Err(invalid("nonfinite third-order XC evaluation"));
     }
     Ok((f.v, std::array::from_fn(|i| f.d[i])))
@@ -248,15 +271,17 @@ pub(crate) fn curve_function(
 /// along the curve `values(t)` (each variable a [`Taylor2`]): [`point_hessian`] forward over
 /// forward on a curve, so the `t` coefficient of a second partial is the third derivative along
 /// the curve and the `t^2` coefficient carries the fourth.
-pub(crate) fn curve_hessian(
+pub(crate) fn curve_hessian<T: Scalar>(
     kind: Semilocal,
-    values: [Taylor2; 5],
+    values: [Taylor2<T>; 5],
     relativistic: bool,
-) -> Result<(Taylor2, [Taylor2; 5], [[Taylor2; 5]; 5])> {
-    check_semilocal(values.map(|v| v.c[0]))?;
+) -> Result<(Taylor2<T>, [Taylor2<T>; 5], [[Taylor2<T>; 5]; 5])> {
+    check_semilocal(values.map(|v| v.c[0].re()))?;
     let variables = std::array::from_fn(|i| Jet::variable(Jet::variable(values[i], i), i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => semilocal(kind, variables, relativistic),
+        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
+            semilocal(kind, variables, relativistic)
+        }
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
@@ -267,15 +292,15 @@ pub(crate) fn curve_hessian(
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
         }
     };
-    let half = Taylor2::constant(0.5);
-    let first: [Taylor2; 5] = std::array::from_fn(|i| f.d[i].v);
-    let second: [[Taylor2; 5]; 5] =
+    let half = Taylor2::<T>::constant(0.5);
+    let first: [Taylor2<T>; 5] = std::array::from_fn(|i| f.d[i].v);
+    let second: [[Taylor2<T>; 5]; 5] =
         std::array::from_fn(|i| std::array::from_fn(|j| (f.d[i].d[j] + f.d[j].d[i]) * half));
     if first
         .iter()
         .chain(second.iter().flatten())
         .chain([&f.v.v])
-        .any(|v| v.c.iter().any(|c| !c.is_finite()))
+        .any(|v| v.c.iter().any(|c| !c.re().is_finite()))
     {
         return Err(invalid("nonfinite XC curve Hessian"));
     }
@@ -305,28 +330,44 @@ pub fn point_partials(
     values: [f64; 7],
     relativistic: bool,
 ) -> Result<(f64, [f64; 7])> {
-    if values.iter().any(|v| !v.is_finite()) {
+    point_partials_as(kind, values, relativistic)
+}
+/// [`point_partials`] in the arithmetic of `S`: the point's energy and seven partials are formed
+/// from `S` variables through the one expression of each functional (`Jet<S>`; the polarization
+/// gap, the gradient floor and the contraction rounding of [`Scalar`] are those of `S`), and are
+/// returned as `S`. A variable that is not finite, or a result that is not finite, is an error by
+/// name. The `f64` views of `re()` only decide validity and branches.
+pub(crate) fn point_partials_as<S: Scalar>(
+    kind: Semilocal,
+    values: [S; 7],
+    relativistic: bool,
+) -> Result<(S, [S; 7])> {
+    let plain = values.map(Scalar::re);
+    if plain.iter().any(|v| !v.is_finite()) {
         return Err(invalid("point XC variables must be finite"));
     }
+    let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
+    let finite = |value: S, partials: &[S; 7]| {
+        value.re().is_finite() && partials.iter().all(|d| d.re().is_finite())
+    };
     match kind {
         Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
-            let (energy, derivative) =
-                partials_relativistic(kind, std::array::from_fn(|i| values[i]), relativistic)?;
-            Ok((
-                energy,
-                std::array::from_fn(|i| if i < 5 { derivative[i] } else { 0. }),
-            ))
+            let kind = collinear(kind)?;
+            check_semilocal(std::array::from_fn(|i| plain[i]))?;
+            let f = semilocal(kind, std::array::from_fn(|i| variables[i]), relativistic);
+            let partials = std::array::from_fn(|i| if i < 5 { f.d[i] } else { S::constant(0.) });
+            if !finite(f.v, &partials) {
+                return Err(invalid("nonfinite XC evaluation"));
+            }
+            Ok((f.v, partials))
         }
         Semilocal::Hse06 => hse_partials(values, relativistic),
         Semilocal::R2scan => {
-            if values.iter().any(|v| !v.is_finite())
-                || [0, 1, 2, 4, 5, 6].iter().any(|&i| values[i] < 0.)
-            {
+            if [0, 1, 2, 4, 5, 6].iter().any(|&i| plain[i] < 0.) {
                 return Err(invalid("point XC requires finite physical densities, diagonal contractions and kinetic densities"));
             }
-            let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
             let f = meta(variables, relativistic)?;
-            if !f.v.is_finite() || f.d.iter().any(|v| !v.is_finite()) {
+            if !finite(f.v, &f.d) {
                 return Err(invalid("nonfinite meta-GGA evaluation"));
             }
             Ok((f.v, f.d))
@@ -334,9 +375,9 @@ pub fn point_partials(
     }
 }
 /// The relative rounding allowed in a total density-gradient contraction, in units of `suu + sdd`:
-/// 16 f64 epsilons (about 3.6e-15), against a measured 0.3 epsilon (the H2 midpoint of a spin-flip
-/// trial density).
-const CONTRACTION_ROUNDING: f64 = 16. * f64::EPSILON;
+/// 16 epsilons of the arithmetic ([`Scalar::ROUNDING`]; about 3.6e-15 in float64), against a
+/// measured 0.3 epsilon (the H2 midpoint of a spin-flip trial density).
+const CONTRACTION_EPSILONS: f64 = 16.;
 
 /// The r2SCAN energy per volume of `(up, down, uu, ud, dd, tau_up, tau_down)` in any [`Scalar`]
 /// (zero at a total density at or below 1e-12).
@@ -362,18 +403,18 @@ fn meta<S: Scalar>(variables: [Jet<S>; 7], relativistic: bool) -> Result<Jet<S>>
         // rounding where the two spin gradients are opposite (a bond midpoint under a
         // spin-flip trial density; a node of the total density in a polarized ground state).
         // The sum of three products each good to a few ulps leaves at most
-        // `CONTRACTION_ROUNDING * (suu + sdd)` (`2 |sud| <= suu + sdd`), so a negative within
+        // `CONTRACTION_EPSILONS * ROUNDING * (suu + sdd)` (`2 |sud| <= suu + sdd`), so a negative within
         // that bound is zero; the value is shifted, the derivatives are kept. Beyond it the
         // inputs are not a gradient field and the call raises. A nonnegative contraction does
         // not reach this branch, so its result is unchanged.
-        if sigma.re() < -CONTRACTION_ROUNDING * (suu.re() + sdd.re()) {
+        if sigma.re() < -CONTRACTION_EPSILONS * S::ROUNDING * (suu.re() + sdd.re()) {
             return Err(invalid(
                 "total density-gradient contraction must be nonnegative",
             ));
         }
         sigma = sigma - sigma.re();
     }
-    let z = (1. - 1e-12) * (up - dn) / total;
+    let z = (1. - S::POLARIZATION_GAP) * (up - dn) / total;
     Ok(f + r2_correlation(total, z, sigma, tu + td))
 }
 
@@ -536,7 +577,11 @@ fn r2_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, tau: Jet<S>) -> Jet<S> {
     let x = ((20. / 27. + 5. * 0.001 / 3.) * restored * damping + 10. / 81.) * p;
     let h1 = 1. + 0.065 - 0.065 / (1. + x / 0.065);
     let fx = interpolation(alpha, &R2_CX, 0.8, 1.24);
-    let safe = if p.re() < 1e-30 { Jet::c(1e-30) } else { p };
+    let safe = if p.re() < S::GRADIENT_FLOOR {
+        Jet::c(S::GRADIENT_FLOOR)
+    } else {
+        p
+    };
     let gx = 1. - (-4.9479 / safe.pow(0.25)).exp();
     -0.75 * (3. / PI).cbrt() * rho.pow(4. / 3.) * (h1 + fx * (1.174 - h1)) * gx
 }
@@ -589,7 +634,12 @@ fn r2_correlation<S: Scalar>(rho: Jet<S>, z: Jet<S>, sigma: Jet<S>, tau: Jet<S>)
     rho * (e1_full + interpolation(alpha, &R2_CC, 1.5, 0.7) * (e0_full - e1_full))
 }
 /// Molecular orthorhombic ninth-point periodic-wrap stencil, also at boundaries.
-pub fn derivative(grid: &SpatialGrid, field: &[f64], axis: usize, out: &mut [f64]) -> Result<()> {
+pub fn derivative<T: GridReal>(
+    grid: &SpatialGrid,
+    field: &[T],
+    axis: usize,
+    out: &mut [T],
+) -> Result<()> {
     let n = grid.index.points();
     if axis > 2 || field.len() != n || out.len() != n {
         return Err(invalid("invalid XC derivative shape"));
@@ -611,22 +661,94 @@ pub fn derivative(grid: &SpatialGrid, field: &[f64], axis: usize, out: &mut [f64
             .map(|(m, c)| {
                 let ahead = (index + m + 1) % length;
                 let back = (index + length - (m + 1) % length) % length;
-                c * (field[base + ahead * stride] - field[base + back * stride])
+                T::constant(*c) * (field[base + ahead * stride] - field[base + back * stride])
             })
-            .sum::<f64>()
-            / grid.step[(axis, axis)];
+            .sum::<T>()
+            / T::constant(grid.step[(axis, axis)]);
     }
     Ok(())
 }
-pub struct Xc {
-    pub energy: f64,
-    pub potentials: Buffer<f64>,
-    pub tau_potentials: Option<Buffer<f64>>,
+pub struct Xc<T = f64> {
+    pub energy: T,
+    pub potentials: Buffer<T>,
+    pub tau_potentials: Option<Buffer<T>>,
     /// Flux `dE/d(grad rho_s)` of each spin (`[spin][axis][point]`), returned
     /// only when the caller supplied the density gradient itself: the caller
     /// then contracts it with the gradient's own dependence on its density
     /// matrix, and `potentials` leaves out the divergence of the flux.
-    pub gradient_potentials: Option<Buffer<f64>>,
+    pub gradient_potentials: Option<Buffer<T>>,
+}
+impl GridReal for f64 {
+    const WEIGHT_CUTOFF: Self = grid_xc::WEIGHT_CUTOFF;
+    const SUM_CHUNK: usize = 1;
+    fn point(kind: Semilocal, values: [f64; 7], relativistic: bool) -> Result<(f64, [f64; 7])> {
+        point_partials_as(kind, values, relativistic)
+    }
+    fn nonlocal(
+        ctx: &Context,
+        grid: &SpatialGrid,
+        total: &[f64],
+        sigma: &[f64],
+        b: f64,
+    ) -> Result<super::nonlocal::TermsOf<f64>> {
+        super::nonlocal::evaluate(
+            ctx,
+            grid,
+            total,
+            sigma,
+            super::nonlocal::Options {
+                b,
+                ..Default::default()
+            },
+        )
+    }
+}
+impl GridReal for f32 {
+    const WEIGHT_CUTOFF: Self = 1e-10;
+    const SUM_CHUNK: usize = 256;
+    fn point(kind: Semilocal, values: [f32; 7], relativistic: bool) -> Result<(f32, [f32; 7])> {
+        point_partials_as(kind, values, relativistic)
+    }
+    /// The rVV10 kernel is not yet written over the real type: until it is, it runs on float64
+    /// copies of the two fields and its three results are narrowed, so this one route still
+    /// computes in float64 under float32 (an island to remove, not a design).
+    fn nonlocal(
+        ctx: &Context,
+        grid: &SpatialGrid,
+        total: &[f32],
+        sigma: &[f32],
+        b: f64,
+    ) -> Result<super::nonlocal::TermsOf<f32>> {
+        let widen = |values: &[f32]| -> Result<Buffer<f64>> {
+            let mut out = ctx.allocate::<f64>(values.len())?;
+            for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
+                *target = f64::from(*source);
+            }
+            Ok(out)
+        };
+        let terms = super::nonlocal::evaluate(
+            ctx,
+            grid,
+            widen(total)?.as_slice(),
+            widen(sigma)?.as_slice(),
+            super::nonlocal::Options {
+                b,
+                ..Default::default()
+            },
+        )?;
+        let narrow = |values: &Buffer<f64>| -> Result<Buffer<f32>> {
+            let mut out = ctx.allocate::<f32>(values.as_slice().len())?;
+            for (target, source) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+                *target = *source as f32;
+            }
+            Ok(out)
+        };
+        Ok(super::nonlocal::TermsOf {
+            energy: terms.energy as f32,
+            density: narrow(&terms.density)?,
+            sigma: narrow(&terms.sigma)?,
+        })
+    }
 }
 pub fn evaluate(ctx: &Context, grid: &SpatialGrid, densities: &[f64], name: &str) -> Result<Xc> {
     let name = lda_or_pbe(name)?.name();
@@ -661,13 +783,28 @@ pub fn evaluate_fields_relativistic(
     name: &str,
     relativistic: bool,
 ) -> Result<Xc> {
+    evaluate_fields_in(ctx, grid, densities, kinetic, gradient, name, relativistic)
+}
+/// [`evaluate_fields_relativistic`] on grid fields of the real type `T`: the stencil
+/// derivatives, the point energies and partials, the flux and its divergence, the potentials and
+/// the energy sum are all formed and held in `T`.
+pub fn evaluate_fields_in<T: GridReal>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    densities: &[T],
+    kinetic: Option<&[T]>,
+    gradient: Option<&[T]>,
+    name: &str,
+    relativistic: bool,
+) -> Result<Xc<T>> {
     let definition = crate::functional(name)?;
     let kind = definition.semilocal;
     let nonlocal_b = definition.nonlocal_b;
     let n = grid.index.points();
     if densities.len() != product(&[2, n])?
         || kinetic.is_some_and(|t| {
-            t.len() != densities.len() || t.iter().any(|v| !v.is_finite() || *v < 0.)
+            t.len() != densities.len()
+                || t.iter().any(|v| !v.is_finite_value() || *v < T::default())
         })
     {
         return Err(invalid("XC requires two grid densities"));
@@ -681,17 +818,17 @@ pub fn evaluate_fields_relativistic(
                 "an orbital density gradient is defined only for a meta-GGA",
             ));
         }
-        if field.len() != product(&[6, n])? || field.iter().any(|v| !v.is_finite()) {
+        if field.len() != product(&[6, n])? || field.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid("XC requires a finite density gradient per spin"));
         }
     }
-    let mut potentials = ctx.allocate::<f64>(2 * n)?;
+    let mut potentials = ctx.allocate::<T>(2 * n)?;
     let mut tau_potentials = if kind.meta() {
-        Some(ctx.allocate::<f64>(2 * n)?)
+        Some(ctx.allocate::<T>(2 * n)?)
     } else {
         None
     };
-    let mut gradients = ctx.allocate::<f64>(6 * n)?;
+    let mut gradients = ctx.allocate::<T>(6 * n)?;
     if kind.gradient() && (gradient.is_none() || nonlocal_b.is_some()) {
         grid_xc::field_gradients(
             &mut Stencil(grid),
@@ -702,94 +839,118 @@ pub fn evaluate_fields_relativistic(
         )?;
     }
     let nonlocal = if let Some(b) = nonlocal_b {
-        let mut total = ctx.allocate::<f64>(n)?;
-        let mut sigma = ctx.allocate::<f64>(n)?;
+        let mut total = ctx.allocate::<T>(n)?;
+        let mut sigma = ctx.allocate::<T>(n)?;
         for k in 0..n {
             total.as_mut_slice()[k] = densities[k] + densities[n + k];
-            if total.as_slice()[k] > 1e-10 {
+            if total.as_slice()[k] > T::WEIGHT_CUTOFF {
                 sigma.as_mut_slice()[k] = (0..3)
                     .map(|a| {
-                        (gradients.as_slice()[a * n + k] + gradients.as_slice()[(3 + a) * n + k])
-                            .powi(2)
+                        let both =
+                            gradients.as_slice()[a * n + k] + gradients.as_slice()[(3 + a) * n + k];
+                        both * both
                     })
                     .sum();
             }
         }
-        Some(super::nonlocal::evaluate(
+        Some(T::nonlocal(
             ctx,
             grid,
             total.as_slice(),
             sigma.as_slice(),
-            super::nonlocal::Options {
-                b,
-                ..Default::default()
-            },
+            b,
         )?)
     } else {
         None
     };
-    let mut flux = ctx.allocate::<f64>(6 * n)?;
+    let mut flux = ctx.allocate::<T>(6 * n)?;
     let mut product_flux = if gradient.is_some() {
-        Some(ctx.allocate::<f64>(6 * n)?)
+        Some(ctx.allocate::<T>(6 * n)?)
     } else {
         None
     };
     let semilocal = gradient.unwrap_or(gradients.as_slice());
-    let mut work = ctx.allocate::<f64>(n)?;
-    let mut energy = 0.;
-    for k in 0..n {
-        let weighted = densities[k] + densities[n + k] > grid_xc::WEIGHT_CUTOFF;
-        let sigma = if weighted {
+    let mut work = ctx.allocate::<T>(n)?;
+    let mut energy = T::default();
+    let two = T::constant(2.);
+    // The energy and its partials at point `k` depend on that point alone, and they are the
+    // costly part of the loop: they are formed on lanes, in tasks of `POINT_TASK` points, a window
+    // of tasks at a time, and the points are then taken in order on this thread, which adds the
+    // energy in point order and writes every field as the serial loop did.
+    let at_point = |k: usize| -> Result<(T, [T; 7])> {
+        if kind.meta() && densities[k] + densities[n + k] <= T::WEIGHT_CUTOFF {
+            return Ok((T::default(), [T::default(); 7]));
+        }
+        let sigma = if densities[k] + densities[n + k] > T::WEIGHT_CUTOFF {
             grid_xc::contractions(semilocal, n, k)
         } else {
-            [0.; 3]
+            [T::default(); 3]
         };
-        let (f, mut df) = if kind.meta() && !weighted {
-            (0., [0.; 7])
-        } else {
-            point_partials(
-                kind,
-                [
-                    densities[k],
-                    densities[n + k],
-                    sigma[0],
-                    sigma[1],
-                    sigma[2],
-                    kinetic.map(|v| v[k]).unwrap_or(0.),
-                    kinetic.map(|v| v[n + k]).unwrap_or(0.),
-                ],
-                relativistic,
-            )?
-        };
-        if let Some(ref nonlocal) = nonlocal {
-            df[0] += nonlocal.density.as_slice()[k];
-            df[1] += nonlocal.density.as_slice()[k];
-            // With a supplied gradient the semilocal flux is returned whole
-            // and the nonlocal one, on the grid derivative, stays here.
-            if product_flux.is_none() {
-                df[2] += nonlocal.sigma.as_slice()[k];
-                df[3] += 2. * nonlocal.sigma.as_slice()[k];
-                df[4] += nonlocal.sigma.as_slice()[k];
-            } else if weighted {
-                let s = nonlocal.sigma.as_slice()[k];
-                for a in 0..3 {
-                    let u = gradients.as_slice()[a * n + k];
-                    let d = gradients.as_slice()[(3 + a) * n + k];
-                    flux.as_mut_slice()[a * n + k] = 2. * s * u + 2. * s * d;
-                    flux.as_mut_slice()[(3 + a) * n + k] = 2. * s * d + 2. * s * u;
+        T::point(
+            kind,
+            [
+                densities[k],
+                densities[n + k],
+                sigma[0],
+                sigma[1],
+                sigma[2],
+                kinetic.map(|v| v[k]).unwrap_or_default(),
+                kinetic.map(|v| v[n + k]).unwrap_or_default(),
+            ],
+            relativistic,
+        )
+    };
+    let tasks = n.div_ceil(POINT_TASK);
+    let per_task = product(&[POINT_TASK, size_of::<(T, [T; 7])>()])?;
+    let lanes = ctx
+        .lanes(Level::Threads, tasks)
+        .min(ctx.free_budget_bytes() / 2 / per_task)
+        .max(1);
+    let window = (4 * lanes)
+        .min(tasks)
+        .min(ctx.free_budget_bytes() / 2 / per_task)
+        .max(1);
+    let _window = ctx.reserve(product(&[window, per_task])?)?;
+    for first in (0..tasks).step_by(window) {
+        let count = window.min(tasks - first);
+        let partials = ctx.map_tasks(Level::Threads, &mut vec![(); lanes], count, |_, t| {
+            let begin = (first + t) * POINT_TASK;
+            (begin..(begin + POINT_TASK).min(n))
+                .map(&at_point)
+                .collect::<Result<Vec<_>>>()
+        })?;
+        for (k, (f, mut df)) in (first * POINT_TASK..).zip(partials.into_iter().flatten()) {
+            let weighted = densities[k] + densities[n + k] > T::WEIGHT_CUTOFF;
+            if let Some(ref nonlocal) = nonlocal {
+                df[0] += nonlocal.density.as_slice()[k];
+                df[1] += nonlocal.density.as_slice()[k];
+                // With a supplied gradient the semilocal flux is returned whole
+                // and the nonlocal one, on the grid derivative, stays here.
+                if product_flux.is_none() {
+                    df[2] += nonlocal.sigma.as_slice()[k];
+                    df[3] += two * nonlocal.sigma.as_slice()[k];
+                    df[4] += nonlocal.sigma.as_slice()[k];
+                } else if weighted {
+                    let s = nonlocal.sigma.as_slice()[k];
+                    for a in 0..3 {
+                        let u = gradients.as_slice()[a * n + k];
+                        let d = gradients.as_slice()[(3 + a) * n + k];
+                        flux.as_mut_slice()[a * n + k] = two * s * u + two * s * d;
+                        flux.as_mut_slice()[(3 + a) * n + k] = two * s * d + two * s * u;
+                    }
                 }
             }
-        }
-        energy += f;
-        potentials.as_mut_slice()[k] = df[0];
-        potentials.as_mut_slice()[n + k] = df[1];
-        if let Some(ref mut tau) = tau_potentials {
-            tau.as_mut_slice()[k] = df[5];
-            tau.as_mut_slice()[n + k] = df[6];
-        }
-        if weighted && kind.gradient() {
-            let target = product_flux.as_mut().unwrap_or(&mut flux).as_mut_slice();
-            grid_xc::store_flux([df[2], df[3], df[4]], semilocal, n, k, target);
+            energy += f;
+            potentials.as_mut_slice()[k] = df[0];
+            potentials.as_mut_slice()[n + k] = df[1];
+            if let Some(ref mut tau) = tau_potentials {
+                tau.as_mut_slice()[k] = df[5];
+                tau.as_mut_slice()[n + k] = df[6];
+            }
+            if weighted && kind.gradient() {
+                let target = product_flux.as_mut().unwrap_or(&mut flux).as_mut_slice();
+                grid_xc::store_flux([df[2], df[3], df[4]], semilocal, n, k, target);
+            }
         }
     }
     if kind.gradient() && (product_flux.is_none() || nonlocal.is_some()) {
@@ -803,7 +964,7 @@ pub fn evaluate_fields_relativistic(
         )?;
     }
     Ok(Xc {
-        energy: energy * grid.index.dv() + nonlocal.map_or(0., |v| v.energy),
+        energy: energy * T::constant(grid.index.dv()) + nonlocal.map_or(T::default(), |v| v.energy),
         potentials,
         tau_potentials,
         gradient_potentials: product_flux,

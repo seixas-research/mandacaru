@@ -1,6 +1,7 @@
 //! Values the run log and the ASE results derive from a calculation's numbers: force norms and
 //! their summary, the rows of the ADAPT iteration table, a cell's lengths and angles.
-use crate::{numpy_rules, Error, Result};
+use crate::{gemm::Real, numpy_rules, Error, Result};
+use num_complex::Complex;
 
 /// The norms of the per-atom forces and their summary, as the `[FORCES]` block and the
 /// optimization history report them.
@@ -454,22 +455,22 @@ pub fn max_abs(values: &[f64]) -> f64 {
 }
 
 /// The times `i dt` of `n` uniform samples.
-pub fn sample_times(n: usize, dt: f64) -> Vec<f64> {
-    (0..n).map(|i| i as f64 * dt).collect()
+pub fn sample_times<T: Real>(n: usize, dt: T) -> Vec<T> {
+    (0..n).map(|i| T::constant(i as f64) * dt).collect()
 }
 
 /// The spacing `2 pi / (n dt)` of the Fourier bins of `n` samples a time step `dt` apart.
-pub fn fourier_bin_spacing(samples: usize, dt: f64) -> f64 {
-    2. * std::f64::consts::PI / (samples as f64 * dt)
+pub fn fourier_bin_spacing<T: Real>(samples: usize, dt: T) -> T {
+    T::constant(2.) * T::constant(std::f64::consts::PI) / (T::constant(samples as f64) * dt)
 }
 
 /// The Nyquist frequency `pi / dt` of samples a time step `dt` apart.
-pub fn nyquist_frequency(dt: f64) -> f64 {
-    std::f64::consts::PI / dt
+pub fn nyquist_frequency<T: Real>(dt: T) -> T {
+    T::constant(std::f64::consts::PI) / dt
 }
 
-/// `np.abs` of complex128 values (see [`numpy_rules::complex_abs`]).
-pub fn magnitudes(values: &[crate::C64]) -> Vec<f64> {
+/// `np.abs` of complex values of either precision (see [`numpy_rules::complex_abs`]).
+pub fn magnitudes<T: Real>(values: &[Complex<T>]) -> Vec<T> {
     values
         .iter()
         .map(|&z| numpy_rules::complex_abs(z))
@@ -478,18 +479,18 @@ pub fn magnitudes(values: &[crate::C64]) -> Vec<f64> {
 
 /// `x ** 2` as Python evaluates it for a float, through the C library's `pow`: it can differ
 /// from `x * x` in the last bit.
-pub fn squared(x: f64) -> f64 {
-    x.powf(std::hint::black_box(2.))
+pub fn squared<T: Real>(x: T) -> T {
+    nalgebra::ComplexField::powf(x, std::hint::black_box(T::constant(2.)))
 }
 
 /// `abs(z) ** 2` of a Python complex (`hypot`, then [`squared`]): the fidelity of an amplitude.
-pub fn modulus_squared(re: f64, im: f64) -> f64 {
-    squared(re.hypot(im))
+pub fn modulus_squared<T: Real>(re: T, im: T) -> T {
+    squared(re.hyp(im))
 }
 
 /// `|tau| * norm_bound`: the strength bound of a pulse of signed strength `tau`.
-pub fn pulse_bound(tau: f64, norm_bound: f64) -> f64 {
-    tau.abs() * norm_bound
+pub fn pulse_bound<T: Real>(tau: T, norm_bound: T) -> T {
+    tau.mag() * norm_bound
 }
 
 /// `numerators[i] / denominators[i]`, element by element (a reduced radial function over `r`).

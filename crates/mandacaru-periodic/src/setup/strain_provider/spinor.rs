@@ -1,4 +1,4 @@
-//! The spinor half of the strain provider (AS-8): the doubled frame the contraction runs in, the
+//! The spinor half of the strain provider: the doubled frame the contraction runs in, the
 //! Pauli sum of the local term's channel tangents, and the spin-orbit union projectors with the
 //! operator `B` they are contracted with.
 //!

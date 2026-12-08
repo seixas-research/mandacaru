@@ -7,6 +7,12 @@ license.workspace = true
 publish.workspace = true
 description = "PyO3 and NumPy boundary for the Mandacaru scientific core"
 
+[features]
+# Distributed runs over MPI (Open MPI 4 or 5 and its `mpicc` at build time). Off by default and
+# never in the wheel: the default extension links no MPI library. `build_hooks/native.py` turns it
+# on when `MANDACARU_MPI` is set.
+mpi = ["mandacaru-transport/mpi"]
+
 [lib]
 name = "_native"
 crate-type = ["cdylib"]
@@ -25,6 +31,7 @@ mandacaru-paw.workspace = true
 mandacaru-periodic.workspace = true
 mandacaru-molecular.workspace = true
 mandacaru-quantum.workspace = true
+mandacaru-transport.workspace = true
 nalgebra.workspace = true
 num-complex.workspace = true
 pyo3.workspace = true

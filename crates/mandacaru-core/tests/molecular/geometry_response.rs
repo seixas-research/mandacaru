@@ -116,7 +116,7 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
             &reference,
             &model,
             &problem,
-            solved.state.complex128().unwrap(),
+            solved.state.as_slice(),
             &response::Options::default(),
         )
         .err()
@@ -188,7 +188,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
                 &reference,
                 &model,
                 &problem,
-                state.complex128().unwrap(),
+                state.as_slice(),
                 &response::Options {
                     ansatz: with_ansatz.then_some(Ansatz {
                         indices: &solved.indices,
@@ -316,7 +316,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
             &reference,
             &model,
             &problem,
-            state.complex128().unwrap(),
+            state.as_slice(),
             &response::Options {
                 ansatz: Some(Ansatz {
                     indices: &solved.indices,
@@ -346,7 +346,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
             &reference,
             &model,
             &problem,
-            state.complex128().unwrap(),
+            state.as_slice(),
             &response::Options {
                 ansatz: Some(Ansatz {
                     indices: &solved.indices,
@@ -372,7 +372,7 @@ fn the_lagrangian_correction_makes_the_force_of_an_unconverged_state_second_orde
             &reference,
             &model,
             &problem,
-            state.complex128().unwrap(),
+            state.as_slice(),
             &response::Options {
                 ansatz: Some(Ansatz {
                     indices: &solved.indices,
@@ -415,7 +415,7 @@ fn a_redundant_parameter_is_dropped_and_leaves_the_force_of_the_single_parameter
                 &reference,
                 &model,
                 &problem,
-                state.complex128().unwrap(),
+                state.as_slice(),
                 &response::Options {
                     ansatz: Some(Ansatz {
                         indices,

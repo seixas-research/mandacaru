@@ -1,25 +1,26 @@
 //! Polak–Ribiere+ nonlinear conjugate gradients with strong-Wolfe search.
 use super::*;
-pub(super) fn minimize<'p>(
+pub(super) fn minimize<'p, T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    mut objective: impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Outcome> {
+    mut objective: impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Outcome<T>> {
     let n = initial.len();
-    let _work = ctx.reserve(product(&[n, 8, 16])?)?;
-    let _history = ctx.reserve(product(&[options.max_evaluations, 8])?)?;
+    let scalar = std::mem::size_of::<T>();
+    let _work = ctx.reserve(product(&[n, scalar, 16])?)?;
+    let _history = ctx.reserve(product(&[options.max_evaluations, scalar])?)?;
     let mut x = initial.to_vec();
     let first = objective(&x)?;
     let mut energy = first.checked_energy()?;
     let mut gradient = first.checked_gradient(n)?;
-    let mut direction: Vec<_> = gradient.iter().map(|g| -g).collect();
+    let mut direction: Vec<_> = gradient.iter().map(|g| -*g).collect();
     let mut history = vec![energy];
     let mut steps = 0;
     let mut success = false;
     let mut message = "iteration budget exhausted".to_owned();
     loop {
-        if gradient.iter().fold(0_f64, |a, g| a.max(g.abs())) <= options.tolerance_or_default() {
+        if max_magnitude(&gradient) <= options.tolerance_or_default() {
             success = true;
             message = "gradient converged".into();
             break;
@@ -31,12 +32,12 @@ pub(super) fn minimize<'p>(
             message = "evaluation budget exhausted".into();
             break;
         }
-        if dot(&direction, &gradient) >= -1e-12 * dot(&gradient, &gradient) {
-            direction = gradient.iter().map(|g| -g).collect();
+        if dot(&direction, &gradient) >= -T::constant(1e-12) * dot(&gradient, &gradient) {
+            direction = gradient.iter().map(|g| -*g).collect();
         }
         let slope = dot(&direction, &gradient);
-        let mut alpha = 1.;
-        let mut lower = 0.;
+        let mut alpha = T::ONE;
+        let mut lower = T::ZERO;
         let mut upper = None;
         let mut low_value = energy;
         let mut accepted = None;
@@ -47,14 +48,14 @@ pub(super) fn minimize<'p>(
             let next: Vec<_> = x
                 .iter()
                 .zip(&direction)
-                .map(|(x, p)| x + alpha * p)
+                .map(|(x, p)| *x + alpha * *p)
                 .collect();
             let probe = objective(&next)?;
             let value = probe.checked_energy()?;
             history.push(value);
-            let noise = 4. * f64::EPSILON * energy.abs().max(1.);
-            if value > energy + 1e-4 * alpha * slope + noise
-                || (lower > 0. && value > low_value + noise)
+            let noise = T::constant(4.) * T::EPS * larger(energy.mag(), T::ONE);
+            if value > energy + T::constant(1e-4) * alpha * slope + noise
+                || (lower > T::ZERO && value > low_value + noise)
             {
                 upper = Some(alpha);
             } else {
@@ -62,19 +63,21 @@ pub(super) fn minimize<'p>(
                 // energy sends to `upper` never computes it.
                 let mut pending = Pending::new(probe, n);
                 let derivative = dot(pending.gradient()?, &direction);
-                if derivative.abs() <= -0.1 * slope {
+                if derivative.mag() <= -T::constant(0.1) * slope {
                     accepted = Some((next, value, pending.into_gradient()?));
                     break;
                 }
-                if derivative >= 0. {
+                if derivative >= T::ZERO {
                     upper = Some(alpha);
                 } else {
                     lower = alpha;
                     low_value = value;
                 }
             }
-            let next = upper.map_or(alpha * 2., |hi| 0.5 * (lower + hi));
-            if next == alpha || !next.is_finite() {
+            let next = upper.map_or(alpha * T::constant(2.), |hi| {
+                T::constant(0.5) * (lower + hi)
+            });
+            if next == alpha || !next.is_finite_value() {
                 break;
             }
             alpha = next;
@@ -88,17 +91,18 @@ pub(super) fn minimize<'p>(
             .into();
             break;
         };
-        let beta = (g
-            .iter()
-            .zip(&gradient)
-            .map(|(a, b)| a * (a - b))
-            .sum::<f64>()
-            / dot(&gradient, &gradient))
-        .max(0.);
+        let beta = larger(
+            g.iter()
+                .zip(&gradient)
+                .map(|(a, b)| *a * (*a - *b))
+                .fold(-T::ZERO, |sum, term| sum + term)
+                / dot(&gradient, &gradient),
+            T::ZERO,
+        );
         direction = g
             .iter()
             .zip(&direction)
-            .map(|(g, p)| -g + beta * p)
+            .map(|(g, p)| -*g + beta * *p)
             .collect();
         x = next;
         energy = value;

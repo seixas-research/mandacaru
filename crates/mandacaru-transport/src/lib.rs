@@ -2,7 +2,7 @@
 //!
 //! A distributed calculation is a group of **ranks**, each running the same program on its share
 //! of the data and talking to the others through a [`Transport`]: broadcast, all-gather,
-//! point-to-point messages and a deterministic reduction. The crate depends on `mandacaru-math`
+//! point-to-point messages, a paired exchange and a deterministic reduction. The crate depends on `mandacaru-math`
 //! only (its `Context` budget and `Error`), so a molecular, crystal or quantum crate can take a
 //! `&dyn Transport` without a dependency on a backend.
 //!
@@ -26,12 +26,24 @@
 //!   memory limit is the node's budget divided by the ranks on the node ([`rank_memory`]); a
 //!   call reserves the copies it makes from that budget before making them and releases them
 //!   when it returns, so a rank's peak does not depend on how the ranks are scheduled.
-//! - **A failure is an error, not a hang.** A rank that panics, fails or ends releases the ranks
-//!   waiting for it with an error naming it; a call sequence that disagrees between ranks raises
-//!   `Error::Invalid` naming both operations.
+//! - **A failure is an error, not a hang.** In process, a rank that panics, fails or ends
+//!   releases the ranks waiting for it with an error naming it, and a call sequence that
+//!   disagrees between ranks raises `Error::Invalid` naming both operations. Over MPI a failing
+//!   rank ends the whole group instead (see the `mpi` module documentation, "Failure"); an MPI
+//!   collective cannot detect a call sequence that disagrees, so an algorithm is checked on the
+//!   in-process backend first.
 //! - **Ranks are not lanes.** A rank is a process or a thread of its own with its own `Context`
 //!   and pool; the kernels of a rank use the lanes of that context as they do in a single
 //!   process, and no region nests another.
+//!
+//! # The group a calculation sees
+//!
+//! [`Ranks`] wraps an optional `&dyn Transport` for the crystal and molecular engines: one
+//! process is a group of one with nothing to send, so the single-process route and a rank of a
+//! larger group run the same code. It adds the contiguous block of a run of units a rank owns,
+//! the memory of a payload held from the rank's context, the decisions every rank takes alike
+//! (all-of, same, smallest, largest, repeat), and the ordered gather and fold that keep the bits
+//! of a serial loop. What a unit is stays with the caller.
 //!
 //! # Backends
 //!
@@ -39,18 +51,20 @@
 //! the tests use: a distributed algorithm and its rank-count independence are checked in a fast
 //! test, on any machine. It needs nothing beyond the standard library.
 //!
-//! # Design note: the MPI backend (not built yet)
+//! `Mpi` and `MpiRank` (Cargo feature `mpi`) are the ranks of one `mpiexec` launch, one per
+//! process. The feature is off by default and the wheel build never enables it, so the Python
+//! extension links no MPI library; it adds no crate dependency, only a system Open MPI (4 or 5)
+//! found through its `mpicc`. The `mpi` module documents the launch, the failure contract
+//! and the calls used; the contract of every `unsafe` block is in
+//! `crates/mandacaru-kernels/SAFETY.md`, "The MPI backend".
 //!
-//! A backend over an MPI library implements the same trait; nothing above this crate changes.
+//! # The MPI backend as built
 //!
-//! - **Feature.** A Cargo feature of this crate (named `mpi`), off by default and never enabled
-//!   by the wheel build, so the Python extension keeps linking no MPI library. The feature is the
-//!   only place a new dependency and a system MPI install are required.
-//! - **Binding.** The candidates are the `mpi` crate (rsmpi) and a hand-written binding of the
-//!   few calls used (`MPI_Send`, `MPI_Recv`, `MPI_Bcast`, `MPI_Allgatherv`, `MPI_Comm_rank`,
-//!   `MPI_Comm_size`) over a thin `-sys` layer. The choice is made by evidence when the backend
-//!   is built: what builds on the cluster's compilers, the build-time needs (a C compiler,
-//!   `libclang`, the MPI wrapper) and the size of the surface actually needed.
+//! It implements the same trait over a hand-written binding of fifteen calls of Open MPI 4 and
+//! 5; nothing above this crate changes. The build compiles and runs a probe against the
+//! library's `mpi.h` and refuses any other library (MPICH, Intel MPI and their derivatives) or
+//! major version, by name; see `build.rs`.
+//!
 //! - **The fixed-order reduction.** It maps onto MPI as `MPI_Allgatherv` of the units, followed
 //!   by [`tree_sum`] on every rank: [`Transport::sum_units`] is a provided method built on
 //!   `all_gather`, so a backend gets the same order by implementing `all_gather` alone. An
@@ -58,25 +72,43 @@
 //!   chooses the order of its additions from the rank count and the algorithm, so the bits would
 //!   change with the launch. Integer and logical reductions, whose result does not depend on the
 //!   order, may use it.
+//! - **A paired exchange** is one `MPI_Sendrecv` ([`Transport::sendrecv`], the method every
+//!   caller uses, which knows the reply length), never a blocking send followed by a receive,
+//!   which two ranks sending large messages at each other would deadlock on. The bare
+//!   `sendrecv_on` does not know the length and exchanges it first (two `MPI_Sendrecv`).
+//! - **Point-to-point** is `MPI_Send` (it may wait for the receiver of a large message) and a
+//!   probed `MPI_Recv`; the caller's `u32` tag is folded into the tags every library guarantees
+//!   (checked against `MPI_TAG_UB` when the group starts), so a receiver that is sent another
+//!   tag raises instead of waiting.
 //! - **Counts.** The backend keeps the logical [`Traffic`] counters of this crate (payload bytes
 //!   handed to each other rank), not what the network moved, so a measured and a predicted volume
 //!   compare.
-//! - **Budget.** `rank_memory` is taken with the ranks per node the launcher reports
-//!   (`MPI_Comm_split_type` by shared memory), never assumed.
-//! - **`unsafe`.** The calls cross a foreign boundary: the contract belongs in
-//!   `crates/mandacaru-kernels/SAFETY.md` before the feature is merged. It states that a buffer
-//!   passed to a call is a live slice of the counted length for the whole call; that the library
-//!   is initialized once, before the first rank handle, and finalized after the last; that a
-//!   handle is used by one thread (the library is requested at its funneled thread level, and
-//!   the lanes of a rank never call it); and that a library error code becomes an
-//!   `mandacaru_math::Error`, never a panic across the boundary.
+//! - **Budget.** `rank_memory` is taken with the ranks per node the library reports
+//!   (`MPI_Comm_split_type` by shared memory), never assumed, and an operation asks the budget for
+//!   the room the in-process backend asks for, so a rank is refused at the same size on both.
+//! - **One group per process.** An MPI process is one rank; `Mpi::run` runs once per process,
+//!   and a program started with no launcher is a group of one.
+//! - **Abort contract.** In-process, a rank that fails inside a collective drops its endpoint,
+//!   and that releases every peer waiting for it with an error naming the rank (a refused
+//!   `reserve` in the middle of an exchange, a failed allocation between two collectives). An
+//!   MPI group has no such release: the peers would wait forever for a message that never
+//!   comes. So a rank's error inside an operation aborts the whole group (`MPI_Abort`), never
+//!   returns from that rank alone; an error a rank can foresee before it enters the collective
+//!   (the room for what its peers send) is agreed on by all ranks first ([`Ranks::together`]),
+//!   so the group refuses together and no abort is needed.
 
 mod in_process;
+#[cfg(feature = "mpi")]
+pub mod mpi;
+mod ranks;
 mod transport;
 pub mod units;
 
 pub use in_process::{rank_memory, InProcess, InProcessRank, MAX_RANKS};
-pub use transport::{Channel, Traffic, Transport};
+#[cfg(feature = "mpi")]
+pub use mpi::{Mpi, MpiRank};
+pub use ranks::Ranks;
+pub use transport::{Channel, Received, Traffic, Transport};
 pub use units::{tree_sum, unit_range};
 
 #[cfg(test)]

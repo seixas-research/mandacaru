@@ -221,13 +221,27 @@ fn peak_of(bytes: usize, particles: [usize; 2]) -> (usize, Vec<f64>) {
 #[test]
 fn the_memory_of_a_step_is_bounded_by_the_batch_not_by_the_pool() {
     let (streamed, a) = peak_of(1 << 20, [2, 2]);
+    let (single, c) = peak_of(1, [2, 2]);
     let (whole, b) = peak_of(usize::MAX / 2, [2, 2]);
     assert_eq!(a.len(), b.len());
-    for (x, y) in a.iter().zip(&b) {
+    for ((x, y), z) in a.iter().zip(&b).zip(&c) {
         assert!((x - y).abs() < 1e-12);
+        assert!((x - z).abs() < 1e-12);
     }
+    // The pool's distinct strings are held whatever the batch, and a commutator keeps only its
+    // merged terms once formed, so the commutators alive at once are what separates the peaks.
+    // The whole pool in one batch adds more than a batch to the peak of one commutator at a time
+    // (so the gap is wide enough to read), and a batch of a megabyte adds less than half of what
+    // the whole pool adds: a step that ignored its batch would have `streamed == whole` and fail.
+    let extra_streamed = streamed.saturating_sub(single);
+    let extra_whole = whole.saturating_sub(single);
     assert!(
-        streamed * 2 < whole,
-        "streamed {streamed} B against whole {whole} B"
+        extra_whole > 1 << 20,
+        "the whole pool adds {extra_whole} B to one commutator at a time ({single} B)"
+    );
+    assert!(
+        extra_streamed * 2 < extra_whole,
+        "a batch of 1 MiB adds {extra_streamed} B, the whole pool {extra_whole} B \
+         (single {single} B, streamed {streamed} B, whole {whole} B)"
     );
 }

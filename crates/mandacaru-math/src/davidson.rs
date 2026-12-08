@@ -19,66 +19,66 @@
 //! [`linalg::davidson`](super::linalg::davidson) is a different routine: the dense refinement of
 //! a full eigenbasis that the periodic eigensolver uses.
 use super::{invalid, linalg::real_eigen};
-use crate::Result;
+use crate::{Real, Result};
 use nalgebra::{DMatrix, DVector};
 
 /// What [`lowest`] and [`lowest_paired`] are asked for.
 #[derive(Clone, Debug)]
-pub struct Options {
+pub struct Options<T: Real = f64> {
     /// The number of lowest roots.
     pub roots: usize,
     /// The largest residual norm a root may keep.
-    pub tolerance: f64,
+    pub tolerance: T,
     /// The largest number of expansion steps.
     pub max_iterations: usize,
     /// The largest subspace before a restart from the current roots (at least `2 roots + 2`).
     pub max_subspace: usize,
 }
-impl Options {
+impl<T: Real> Options<T> {
     pub fn new(roots: usize) -> Self {
         Self {
             roots,
-            tolerance: 1e-5,
+            tolerance: T::constant(1e-5),
             max_iterations: 200,
             max_subspace: (10 * roots).max(48),
         }
     }
 }
 
-/// A symmetric operator given by its action.
-pub trait Symmetric {
+/// A symmetric operator given by its action, in the precision `T` of its numbers.
+pub trait Symmetric<T: Real = f64> {
     fn dimension(&self) -> usize;
     /// The diagonal (the preconditioner).
-    fn diagonal(&self) -> Vec<f64>;
+    fn diagonal(&self) -> Vec<T>;
     /// `A V` for the columns of `block`.
-    fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    fn apply(&self, block: &DMatrix<T>) -> Result<DMatrix<T>>;
     /// Clears from a correction vector the rounding noise outside the symmetry block of `A` it
     /// lies in, before it joins the subspace. Any vector may join the subspace, so this changes
     /// no root; it keeps the trial vectors of an operator that is applied block by block in one
     /// block each. The default leaves the vector as it is.
-    fn clean(&self, _vector: &mut DVector<f64>) {}
+    fn clean(&self, _vector: &mut DVector<T>) {}
 }
 
 /// The two symmetric operators of a paired problem.
-pub trait Paired {
+pub trait Paired<T: Real = f64> {
     fn dimension(&self) -> usize;
     /// An approximation to the diagonals of both `A + B` and `A - B` (the preconditioner).
-    fn diagonal(&self) -> Vec<f64>;
+    fn diagonal(&self) -> Vec<T>;
     /// `(A + B) V`.
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    fn sum(&self, block: &DMatrix<T>) -> Result<DMatrix<T>>;
     /// `(A - B) V`.
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    fn difference(&self, block: &DMatrix<T>) -> Result<DMatrix<T>>;
     /// As [`Symmetric::clean`].
-    fn clean(&self, _vector: &mut DVector<f64>) {}
+    fn clean(&self, _vector: &mut DVector<T>) {}
 }
 
 /// The roots of [`lowest`].
 #[derive(Clone, Debug)]
-pub struct Roots {
-    pub values: Vec<f64>,
+pub struct Roots<T: Real = f64> {
+    pub values: Vec<T>,
     /// Orthonormal columns, one per root; each sign makes its largest component positive.
-    pub vectors: DMatrix<f64>,
-    pub residuals: Vec<f64>,
+    pub vectors: DMatrix<T>,
+    pub residuals: Vec<T>,
     pub iterations: usize,
     pub converged: bool,
     /// Operator applications (vectors), for the record.
@@ -88,24 +88,27 @@ pub struct Roots {
 /// The roots of [`lowest_paired`]: `omega` and the columns `X + Y`, `X - Y` normalized to
 /// `(X + Y)^T (X - Y) = 1`.
 #[derive(Clone, Debug)]
-pub struct PairedRoots {
-    pub values: Vec<f64>,
-    pub plus: DMatrix<f64>,
-    pub minus: DMatrix<f64>,
-    pub residuals: Vec<f64>,
+pub struct PairedRoots<T: Real = f64> {
+    pub values: Vec<T>,
+    pub plus: DMatrix<T>,
+    pub minus: DMatrix<T>,
+    pub residuals: Vec<T>,
     pub iterations: usize,
     pub converged: bool,
     pub applications: usize,
 }
 
-fn check(options: &Options, n: usize) -> Result<()> {
+fn check<T: Real>(options: &Options<T>, n: usize) -> Result<()> {
     if n == 0 || options.roots == 0 || options.roots > n {
         return Err(invalid(format!(
             "Davidson needs between 1 and {n} roots of a nonempty operator, not {}",
             options.roots
         )));
     }
-    if !options.tolerance.is_finite() || options.tolerance <= 0. || options.max_iterations == 0 {
+    if !options.tolerance.is_finite_value()
+        || options.tolerance <= T::ZERO
+        || options.max_iterations == 0
+    {
         return Err(invalid(
             "Davidson needs a positive finite tolerance and at least one iteration",
         ));
@@ -115,24 +118,25 @@ fn check(options: &Options, n: usize) -> Result<()> {
 
 /// The first `count` indices of `diagonal` in ascending order (ties by index): the unit
 /// vectors the search starts from.
-fn start(diagonal: &[f64], count: usize) -> DMatrix<f64> {
+fn start<T: Real>(diagonal: &[T], count: usize) -> DMatrix<T> {
     let mut order: Vec<usize> = (0..diagonal.len()).collect();
-    order.sort_by(|&a, &b| diagonal[a].total_cmp(&diagonal[b]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| diagonal[a].total_order(diagonal[b]).then(a.cmp(&b)));
     let mut v = DMatrix::zeros(diagonal.len(), count);
     for (column, &row) in order.iter().take(count).enumerate() {
-        v[(row, column)] = 1.;
+        v[(row, column)] = T::ONE;
     }
     v
 }
 
 /// Appends the columns of `candidates` to the orthonormal `basis`, each orthogonalized twice
-/// against what is there and dropped when less than `1e-8` of it remains.
-fn extend(basis: &DMatrix<f64>, candidates: &[DVector<f64>]) -> DMatrix<f64> {
-    let mut columns: Vec<DVector<f64>> = basis.column_iter().map(|c| c.into_owned()).collect();
+/// against what is there and dropped when less than [`Real::NEW_DIRECTION`] of it remains
+/// (`1e-8` in float64).
+fn extend<T: Real>(basis: &DMatrix<T>, candidates: &[DVector<T>]) -> DMatrix<T> {
+    let mut columns: Vec<DVector<T>> = basis.column_iter().map(|c| c.into_owned()).collect();
     let old = columns.len();
     for candidate in candidates {
         let norm = candidate.norm();
-        if !(norm > 0.) || !norm.is_finite() {
+        if !(norm > T::ZERO) || !norm.is_finite_value() {
             continue;
         }
         let mut t = candidate / norm;
@@ -143,7 +147,7 @@ fn extend(basis: &DMatrix<f64>, candidates: &[DVector<f64>]) -> DMatrix<f64> {
             }
         }
         let remaining = t.norm();
-        if remaining > 1e-8 {
+        if remaining > T::NEW_DIRECTION {
             columns.push(t / remaining);
         }
     }
@@ -154,17 +158,17 @@ fn extend(basis: &DMatrix<f64>, candidates: &[DVector<f64>]) -> DMatrix<f64> {
 }
 
 /// Orthonormal columns spanning the columns of `coefficients` (in subspace coordinates).
-fn orthonormal(coefficients: &DMatrix<f64>) -> DMatrix<f64> {
-    let candidates: Vec<DVector<f64>> =
-        coefficients.column_iter().map(|c| c.into_owned()).collect();
+fn orthonormal<T: Real>(coefficients: &DMatrix<T>) -> DMatrix<T> {
+    let candidates: Vec<DVector<T>> = coefficients.column_iter().map(|c| c.into_owned()).collect();
     extend(&DMatrix::zeros(coefficients.nrows(), 0), &candidates)
 }
 
-fn precondition(residual: &DVector<f64>, diagonal: &[f64], shift: f64) -> DVector<f64> {
+fn precondition<T: Real>(residual: &DVector<T>, diagonal: &[T], shift: T) -> DVector<T> {
     DVector::from_fn(residual.len(), |i, _| {
         let denominator = diagonal[i] - shift;
-        let safe = if denominator.abs() < 1e-8 {
-            1e-8f64.copysign(denominator)
+        let floor = T::constant(1e-8);
+        let safe = if denominator.mag() < floor {
+            floor.copy_sign(denominator)
         } else {
             denominator
         };
@@ -173,28 +177,32 @@ fn precondition(residual: &DVector<f64>, diagonal: &[f64], shift: f64) -> DVecto
 }
 
 /// A deterministic sign: the largest component (lowest index on ties) is positive.
-fn fix_sign(column: &mut DVector<f64>) -> f64 {
+fn fix_sign<T: Real>(column: &mut DVector<T>) -> T {
     let mut pivot = 0;
     for i in 1..column.len() {
-        if column[i].abs() > column[pivot].abs() {
+        if column[i].mag() > column[pivot].mag() {
             pivot = i;
         }
     }
-    let sign = if column[pivot] < 0. { -1. } else { 1. };
+    let sign = if column[pivot] < T::ZERO {
+        -T::ONE
+    } else {
+        T::ONE
+    };
     *column *= sign;
     sign
 }
 
-fn symmetric_part(m: DMatrix<f64>) -> DMatrix<f64> {
-    (&m + m.transpose()) * 0.5
+fn symmetric_part<T: Real>(m: DMatrix<T>) -> DMatrix<T> {
+    (&m + m.transpose()) * T::constant(0.5)
 }
 
-fn initial_count(options: &Options, n: usize) -> usize {
+fn initial_count<T: Real>(options: &Options<T>, n: usize) -> usize {
     (2 * options.roots).max(options.roots + 4).min(n)
 }
 
 /// The lowest `options.roots` eigenpairs of the symmetric operator `op`.
-pub fn lowest(op: &impl Symmetric, options: &Options) -> Result<Roots> {
+pub fn lowest<T: Real>(op: &impl Symmetric<T>, options: &Options<T>) -> Result<Roots<T>> {
     search(op, options, None)
 }
 
@@ -202,11 +210,11 @@ pub fn lowest(op: &impl Symmetric, options: &Options) -> Result<Roots> {
 /// vectors only reaches the blocks of the operator its components belong to; a seed with
 /// weight on every component reaches every block. A stalled search is returned with
 /// `converged` false instead of an error.
-pub fn lowest_seeded(
-    op: &impl Symmetric,
-    options: &Options,
-    seeds: &DMatrix<f64>,
-) -> Result<Roots> {
+pub fn lowest_seeded<T: Real>(
+    op: &impl Symmetric<T>,
+    options: &Options<T>,
+    seeds: &DMatrix<T>,
+) -> Result<Roots<T>> {
     if seeds.nrows() != op.dimension() {
         return Err(invalid("the Davidson seeds must match the operator"));
     }
@@ -216,26 +224,29 @@ pub fn lowest_seeded(
 /// A start vector with weight on every component: `1 / (1 + d_k - d_min)` with a fixed
 /// pseudo-random sign per component (the low diagonal entries weigh most, no component is
 /// zero, and no symmetry of the operator's blocks is shared by the signs).
-pub fn spread_seed(diagonal: &[f64]) -> DVector<f64> {
-    let low = diagonal.iter().copied().fold(f64::INFINITY, f64::min);
+pub fn spread_seed<T: Real>(diagonal: &[T]) -> DVector<T> {
+    let low = diagonal
+        .iter()
+        .copied()
+        .fold(T::constant(f64::INFINITY), |low, d| if d < low { d } else { low });
     let mut state = 0x2545_f491_4f6c_dd1du64;
     DVector::from_iterator(
         diagonal.len(),
-        diagonal.iter().map(|d| {
+        diagonal.iter().map(|&d| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let sign = if state & 1 == 0 { 1. } else { -1. };
-            sign / (1. + d - low)
+            let sign = if state & 1 == 0 { T::ONE } else { -T::ONE };
+            sign / (T::ONE + d - low)
         }),
     )
 }
 
 /// The lowest root of [`lowest_root`], its unit vector, and whether the solve is shown converged.
 #[derive(Clone, Debug)]
-pub struct LowestRoot {
-    pub value: f64,
-    pub vector: DVector<f64>,
+pub struct LowestRoot<T: Real = f64> {
+    pub value: T,
+    pub vector: DVector<T>,
     /// False when Davidson stopped at its iteration limit or stalled: the value is then an
     /// upper bound of the lowest root, not the root.
     pub converged: bool,
@@ -248,11 +259,11 @@ pub struct LowestRoot {
 /// the identity and diagonalized exactly (every block seen); above it, Davidson for
 /// `min(3, n)` roots to `tolerance` from the unit vectors of the lowest diagonal entries and
 /// [`spread_seed`].
-pub fn lowest_root(
-    op: &impl Symmetric,
+pub fn lowest_root<T: Real>(
+    op: &impl Symmetric<T>,
     dense_limit: usize,
-    tolerance: f64,
-) -> Result<Option<LowestRoot>> {
+    tolerance: T,
+) -> Result<Option<LowestRoot<T>>> {
     let n = op.dimension();
     if n == 0 {
         return Ok(None);
@@ -274,7 +285,7 @@ pub fn lowest_root(
         }));
     }
     let diagonal = op.diagonal();
-    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite()) {
+    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the Davidson diagonal must be finite and match the operator",
         ));
@@ -299,9 +310,9 @@ pub fn lowest_root(
 
 /// The outcome of [`solve_shifted`].
 #[derive(Clone, Debug)]
-pub struct Shifted {
+pub struct Shifted<T: Real = f64> {
     /// The last iterate (zero when the right-hand side already met the tolerance).
-    pub x: DVector<f64>,
+    pub x: DVector<T>,
     /// Whether the residual met the tolerance.
     pub converged: bool,
     /// Whether every search direction had positive curvature: `false` means `A + shift` is not
@@ -315,26 +326,30 @@ pub struct Shifted {
 /// above zero), to a residual of `tolerance |rhs|` or `max_iterations` applications. A search
 /// direction of non-positive curvature ends the solve not converged (never an error): the caller
 /// learns that the shift does not make the operator positive.
-pub fn solve_shifted(
-    op: &impl Symmetric,
-    shift: f64,
-    rhs: &DVector<f64>,
-    tolerance: f64,
+pub fn solve_shifted<T: Real>(
+    op: &impl Symmetric<T>,
+    shift: T,
+    rhs: &DVector<T>,
+    tolerance: T,
     max_iterations: usize,
-) -> Result<Shifted> {
+) -> Result<Shifted<T>> {
     let n = op.dimension();
-    if rhs.len() != n || !shift.is_finite() || !(tolerance > 0.) {
+    if rhs.len() != n || !shift.is_finite_value() || !(tolerance > T::ZERO) {
         return Err(invalid("a shifted solve needs a right-hand side of the operator's size, a finite shift and a positive tolerance"));
     }
-    let inverse: Vec<f64> = op
+    let floor = T::constant(1e-3);
+    let inverse: Vec<T> = op
         .diagonal()
         .iter()
-        .map(|d| 1. / (d + shift).max(1e-3))
+        .map(|&d| {
+            let shifted = d + shift;
+            T::ONE / if shifted > floor { shifted } else { floor }
+        })
         .collect();
     let target = tolerance * rhs.norm();
     let mut x = DVector::zeros(n);
     let mut r = rhs.clone();
-    let done = |x: DVector<f64>, converged: bool, positive: bool| Shifted {
+    let done = |x: DVector<T>, converged: bool, positive: bool| Shifted {
         x,
         converged,
         positive,
@@ -351,7 +366,7 @@ pub fn solve_shifted(
             .column(0)
             + &p * shift;
         let curvature = p.dot(&ap);
-        if !(curvature > 0.) {
+        if !(curvature > T::ZERO) {
             return Ok(done(x, false, false));
         }
         let alpha = rz / curvature;
@@ -368,12 +383,16 @@ pub fn solve_shifted(
     Ok(done(x, false, true))
 }
 
-fn search(op: &impl Symmetric, options: &Options, seeds: Option<&DMatrix<f64>>) -> Result<Roots> {
+fn search<T: Real>(
+    op: &impl Symmetric<T>,
+    options: &Options<T>,
+    seeds: Option<&DMatrix<T>>,
+) -> Result<Roots<T>> {
     let n = op.dimension();
     check(options, n)?;
     let k = options.roots;
     let diagonal = op.diagonal();
-    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite()) {
+    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the Davidson diagonal must be finite and match the operator",
         ));
@@ -381,7 +400,7 @@ fn search(op: &impl Symmetric, options: &Options, seeds: Option<&DMatrix<f64>>) 
     let limit = options.max_subspace.max(2 * k + 2).min(n);
     let mut v = start(&diagonal, initial_count(options, n));
     if let Some(seeds) = seeds {
-        let columns: Vec<DVector<f64>> = seeds.column_iter().map(|c| c.into_owned()).collect();
+        let columns: Vec<DVector<T>> = seeds.column_iter().map(|c| c.into_owned()).collect();
         v = extend(&v, &columns);
     }
     let mut av = op.apply(&v)?;
@@ -477,12 +496,15 @@ fn search(op: &impl Symmetric, options: &Options, seeds: Option<&DMatrix<f64>>) 
 /// Raises when the projected `A - B` is not positive definite or a projected `omega^2` is not
 /// positive: the eigenproblem then has no real root there (an unstable reference, in the
 /// language of linear response), and the caller decides what that means.
-pub fn lowest_paired(op: &impl Paired, options: &Options) -> Result<PairedRoots> {
+pub fn lowest_paired<T: Real>(
+    op: &impl Paired<T>,
+    options: &Options<T>,
+) -> Result<PairedRoots<T>> {
     let n = op.dimension();
     check(options, n)?;
     let k = options.roots;
     let diagonal = op.diagonal();
-    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite()) {
+    if diagonal.len() != n || diagonal.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the Davidson diagonal must be finite and match the operator",
         ));
@@ -508,21 +530,26 @@ pub fn lowest_paired(op: &impl Paired, options: &Options) -> Result<PairedRoots>
         })?;
         let l = l.l();
         let (squares, u) = real_eigen(symmetric_part(l.transpose() * &p * &l))?;
-        if let Some((root, value)) = squares[..k].iter().enumerate().find(|(_, w)| **w <= 0.) {
+        if let Some((root, value)) = squares[..k]
+            .iter()
+            .enumerate()
+            .find(|(_, w)| **w <= T::ZERO)
+        {
             return Err(invalid(format!(
-                "root {root} of the paired eigenproblem has omega^2 = {value:.3e} <= 0: no real \
-                 root (an unstable reference)"
+                "root {root} of the paired eigenproblem has omega^2 = {:.3e} <= 0: no real \
+                 root (an unstable reference)",
+                value.report()
             )));
         }
-        let omega: Vec<f64> = squares[..k].iter().map(|w| w.sqrt()).collect();
+        let omega: Vec<T> = squares[..k].iter().map(|w| w.root()).collect();
         let mut a = &l * u.columns(0, k);
         let mut b = &p * &a;
         for root in 0..k {
             let mut column = b.column_mut(root);
             column /= omega[root];
-            let scale = a.column(root).dot(&b.column(root)).sqrt();
-            a.column_mut(root).scale_mut(1. / scale);
-            b.column_mut(root).scale_mut(1. / scale);
+            let scale = a.column(root).dot(&b.column(root)).root();
+            a.column_mut(root).scale_mut(T::ONE / scale);
+            b.column_mut(root).scale_mut(T::ONE / scale);
         }
         let plus = &v * &a;
         let minus = &v * &b;
@@ -533,7 +560,7 @@ pub fn lowest_paired(op: &impl Paired, options: &Options) -> Result<PairedRoots>
         for root in 0..k {
             let r1 = sum_plus.column(root) - minus.column(root) * omega[root];
             let r2 = difference_minus.column(root) - plus.column(root) * omega[root];
-            let norm = (r1.norm_squared() + r2.norm_squared()).sqrt();
+            let norm = (r1.norm_squared() + r2.norm_squared()).root();
             residuals.push(norm);
             if norm > options.tolerance {
                 for r in [r1, r2] {
@@ -587,7 +614,7 @@ pub fn lowest_paired(op: &impl Paired, options: &Options) -> Result<PairedRoots>
             .into_owned();
         let (snew, dnew) = (op.sum(&new)?, op.difference(&new)?);
         applications += new.ncols();
-        let join = |old: &DMatrix<f64>, add: &DMatrix<f64>| {
+        let join = |old: &DMatrix<T>, add: &DMatrix<T>| {
             DMatrix::from_columns(
                 &old.column_iter()
                     .chain(add.column_iter())

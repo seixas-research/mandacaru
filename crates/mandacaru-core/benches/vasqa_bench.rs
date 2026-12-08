@@ -94,7 +94,7 @@ fn bench_eval_scaling() {
         ref_state[basis.reference] = C64::new(1., 0.);
         let t1 = Instant::now();
         for _ in 0..iters {
-            let _ = evaluate_from::<C64>(
+            let _ = evaluate_from::<f64>(
                 &problem.context,
                 basis,
                 &problem.hamiltonian,
@@ -152,7 +152,7 @@ fn bench_forward_energy_scaling() {
         let before_sp = p_sp.context.memory_peak();
         let t0 = Instant::now();
         for _ in 0..iters {
-            let f = forward_from_with_mode::<C64>(
+            let f = forward_from_with_mode::<f64>(
                 &p_sp.context,
                 b_sp,
                 &p_sp.hamiltonian,
@@ -176,7 +176,7 @@ fn bench_forward_energy_scaling() {
         let before_dn = p_dn.context.memory_peak();
         let t1 = Instant::now();
         for _ in 0..iters {
-            let f = forward_from_with_mode::<C64>(
+            let f = forward_from_with_mode::<f64>(
                 &p_dn.context,
                 b_dn,
                 &p_dn.hamiltonian,
@@ -409,7 +409,7 @@ fn bench_search_options() {
     // Reference `evolution::evaluate` symbol so benchmark exercises public API cleanly.
     let p = build_problem(1, 4, [1, 1], "fermionic");
     let b = p.register("ref").unwrap();
-    let _ = evaluate::<C64>(&p.context, b, &p.hamiltonian, None, None, &[], &[], true).unwrap();
+    let _ = evaluate::<f64>(&p.context, b, &p.hamiltonian, None, None, &[], &[], true).unwrap();
 }
 
 fn bench_subspace_scaling() {

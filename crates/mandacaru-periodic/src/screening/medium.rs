@@ -16,7 +16,7 @@ use super::{
     Options, Polarizability, State,
 };
 use crate::{invalid, response::setup::Setup, spectrum::Smearing, Crystal};
-use mandacaru_math::{product, Context, Result, SpatialGrid, C64};
+use mandacaru_math::{product, Context, Reservation, Result, SpatialGrid, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -45,8 +45,9 @@ pub struct Medium<'a> {
     /// Remove the transitions inside the target subspace (`1 - p_a p_b`).
     pub constrained: bool,
     pub paw: Option<Paw<'a>>,
-    /// Workers of the context's pool the transition loop uses; `None`: all of them. The result
-    /// does not depend on it.
+    /// Workers of the context's pool a polarizability uses for its transition loop, and the most
+    /// lanes a loop over wave vectors runs on; `None`: all of them. The result does not depend
+    /// on it.
     pub workers: Option<usize>,
 }
 
@@ -62,6 +63,44 @@ impl<'a> Medium<'a> {
             1
         }
     }
+    /// The lanes a loop over wave vectors may run on: the workers a request for fewer than the
+    /// pool's gave (`None`: no cap beyond the layout's).
+    pub(crate) fn lane_cap(&self) -> usize {
+        self.workers.unwrap_or(usize::MAX)
+    }
+    /// The bytes [`Medium::polarizability`] allocates outside the `Context`'s accounting at
+    /// `vectors` wave vectors, which it reserves before it allocates them: the engine's tables
+    /// (the plane-wave phases over the cell grid, the vector lists) and the augmentation's (the
+    /// compensation shapes and every atom's remainder transforms).
+    pub(crate) fn tables_bytes(&self, vectors: usize) -> usize {
+        let per_vector = 8
+            + 16
+            + 24
+            + self.paw.map_or(0, |paw| {
+                16 * (paw.crystal.channels + paw.remainders.entries())
+            });
+        vectors
+            .saturating_mul(per_vector)
+            .saturating_add(self.grid.index.points().saturating_mul(16))
+    }
+    /// The bytes one wave vector's polarizability and Dyson solve hold at `vectors` plane waves,
+    /// the most a lane of a loop over wave vectors needs at once: the engine's and
+    /// augmentation's tables, the accumulator's blocks and the batch of transition densities,
+    /// the worker's transform scratch, the two frames of the pair being transformed
+    /// (`frames`, see [`frames_bytes`]: a frame the states hold archived or in single precision is
+    /// read into a complex double array of its own), the polarizability itself and the Dyson
+    /// solve's matrices (counted as `14` complex `vectors x vectors` matrices). A bound for
+    /// sizing the lanes; each allocation is reserved from the `Context` on its own.
+    pub(crate) fn lane_bytes(&self, vectors: usize, frames: usize) -> usize {
+        let blocks = vectors.saturating_mul(BATCH * 16 + 128 * (16 + 8 + 8 + 16));
+        let matrices = vectors.saturating_mul(vectors).saturating_mul(14 * 16);
+        let scratch = self.grid.index.points().saturating_mul(2 * 16);
+        self.tables_bytes(vectors)
+            .saturating_add(blocks)
+            .saturating_add(matrices)
+            .saturating_add(scratch)
+            .saturating_add(frames)
+    }
     /// `(chi, Q)` at `q` (Cartesian, Bohr^-1) on the vectors `Q = q + G` of the integer cell
     /// coordinates `g`, from `pairs` of `(k, k + q)` states, `mesh` the number of k-points the
     /// sum is averaged over.
@@ -72,13 +111,28 @@ impl<'a> Medium<'a> {
         pairs: &[(&Bloch<'_>, &Bloch<'_>)],
         mesh: usize,
     ) -> Result<(DMatrix<C64>, Vec<[f64; 3]>)> {
+        let Held { chi, vectors, .. } = self.polarizability_held(q, g.to_vec(), pairs, mesh)?;
+        Ok((chi, vectors))
+    }
+    /// [`Medium::polarizability`] for the loop over wave vectors: the polarizability, its vectors
+    /// `Q` and the integer vectors `g` it was given, with the reservations that cover them
+    /// handed to the caller, so that none of them ever exists unreserved.
+    pub(crate) fn polarizability_held(
+        &self,
+        q: [f64; 3],
+        g: Vec<[i64; 3]>,
+        pairs: &[(&Bloch<'_>, &Bloch<'_>)],
+        mesh: usize,
+    ) -> Result<Held> {
         let ctx = self.ctx;
         if mesh == 0 || g.is_empty() {
             return Err(invalid(
                 "a polarizability needs a mesh and reciprocal vectors",
             ));
         }
-        let engine = Engine::new(ctx, self.grid, q, g)?;
+        let setup_stage = ctx.stage("response setup");
+        let mut tables = ctx.reserve(self.tables_bytes(g.len()))?;
+        let engine = Engine::new(ctx, self.grid, q, &g)?;
         let augmentation = self
             .paw
             .map(|p| Augmentation::new(p.crystal, p.setup, p.remainders, &engine.vectors))
@@ -106,6 +160,7 @@ impl<'a> Medium<'a> {
             .collect::<Result<Vec<_>>>()?;
         let nv = g.len();
         let mut batch = ctx.allocate::<C64>(product(&[BATCH, nv])?)?;
+        drop(setup_stage);
         for (left, right) in pairs {
             left.check()?;
             right.check()?;
@@ -141,6 +196,7 @@ impl<'a> Medium<'a> {
             for chunk in todo.chunks(BATCH) {
                 let share = chunk.len().div_ceil(workers);
                 let out = &mut batch.as_mut_slice()[..chunk.len() * nv];
+                let densities_stage = ctx.stage("transition densities");
                 let compute = |(pieces, own): (&[(usize, usize)], &mut Scratch),
                                rows: &mut [C64]|
                  -> Result<()> {
@@ -173,14 +229,57 @@ impl<'a> Medium<'a> {
                     })?,
                     None => compute((chunk, &mut scratch[0]), out)?,
                 }
+                drop(densities_stage);
+                let _sums = ctx.stage("polarizability sums");
                 for (&(a, b), row) in chunk.iter().zip(out.chunks(nv)) {
                     accumulator.add(state(left, a), state(right, b), row)?;
                 }
             }
         }
-        let (chi, _memory) = accumulator.finish()?;
-        Ok((chi, engine.vectors))
+        let _sums = ctx.stage("polarizability sums");
+        let (chi, chi_memory) = accumulator.finish()?;
+        // What the caller keeps besides the polarizability: the vectors `Q` and the integer
+        // vectors `g` (a `[f64; 3]` and a `[i64; 3]` each), which stay reserved as long as it
+        // holds them; the rest of the tables is released with the engine and the augmentation.
+        tables.shrink_to(product(&[g.len(), 48])?)?;
+        Ok(Held {
+            chi,
+            vectors: engine.vectors,
+            g,
+            _chi: chi_memory,
+            _tables: tables,
+        })
     }
+}
+
+/// A polarizability with the vectors it is on and the memory that covers them (see
+/// [`Medium::polarizability_held`]): the reservations end when the value does.
+pub(crate) struct Held {
+    pub chi: DMatrix<C64>,
+    /// `Q = q + G`.
+    pub vectors: Vec<[f64; 3]>,
+    /// The integer cell coordinates `G`.
+    pub g: Vec<[i64; 3]>,
+    _chi: Reservation,
+    _tables: Reservation,
+}
+
+/// The bytes the two frames of a transition pair may be read into: a frame held archived or in
+/// single precision is read into a complex double array of its own (`components * bands *
+/// points` elements), so the widest frame of `states` twice.
+pub(crate) fn frames_bytes<'a, 'b: 'a>(states: impl IntoIterator<Item = &'a Bloch<'b>>) -> usize {
+    states
+        .into_iter()
+        .map(|state| {
+            state
+                .components
+                .saturating_mul(state.bands())
+                .saturating_mul(state.points)
+                .saturating_mul(16)
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(2)
 }
 
 /// Vectors whose lengths agree to this share of the cutoff are one shell: the vectors of a star of

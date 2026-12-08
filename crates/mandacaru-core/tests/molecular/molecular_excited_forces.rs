@@ -1,5 +1,5 @@
 //! Excited-state energies and analytic gradients of closed-shell Kohn-Sham PAW-LCAO molecules
-//! (`molecular::excitations::excited_state`, `dev_plan/TDDFT_PLAN.md` T7), checked by the
+//! (`molecular::excitations::excited_state`), checked by the
 //! engine's own numbers:
 //!
 //! - the third-order change of the XC potential is the derivative of the kernel's action;
@@ -393,7 +393,7 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The noncollinear kernel of LDA and PBE (T8) against a Richardson central difference of the
+/// The noncollinear kernel of LDA and PBE against a Richardson central difference of the
 /// spinor Pauli-channel potentials themselves (`noncollinear_xc::evaluate`, the reduction layer
 /// of the noncollinear functional): on a magnetization that turns in space, on a collinear one, and on an unpolarized
 /// state. The energy is analytic in `m` everywhere (a function of the polynomial invariants), so
@@ -756,7 +756,7 @@ fn noncollinear_kernel_gate(hybrid: bool) {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// T8: the second change of the noncollinear kernel at a Kramers-unpolarized reference
+/// The second change of the noncollinear kernel at a Kramers-unpolarized reference
 /// (`NoncollinearKernel::second_change`) is the derivative of its action along the reference's
 /// charge: `d/ds K(f + s e) delta = [c(e + delta) - c(e - delta)] / 2` for a charge change `e`
 /// (the reference stays unpolarized) and a change `delta` whose magnetization turns, against

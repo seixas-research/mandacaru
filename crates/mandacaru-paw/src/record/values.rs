@@ -3,8 +3,9 @@
 //! A not-a-knot cubic spline of `v_local` (the interpolant of
 //! `scipy.interpolate.CubicSpline`, so the potential and its slope are C^2 and
 //! the PAW-LCAO force has no kink at a table point). Below the first point the
-//! potential is flat (slope 0); beyond the last it is the ionic tail
-//! `-Z/r` (slope `Z/r^2`), `Z` being the valence charge.
+//! potential continues as `a + b r^2`, matching the value and the slope at the point (slope 0 at
+//! the origin); beyond the last it is the ionic tail `-Z/r` (slope `Z/r^2`), `Z` being the
+//! valence charge.
 
 use super::PawDataset;
 use mandacaru_math::spline::Cubic;

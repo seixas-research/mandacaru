@@ -1,5 +1,5 @@
 //! The chain from the response `Z` of the projections to the force on the atoms: the ownership
-//! identity of CF-2, `dC_X = P_X G_C - G_C Q_X`, with `G_C = dC/dc_row` and `Z` as the engine
+//! identity of the force engine, `dC_X = P_X G_C - G_C Q_X`, with `G_C = dC/dc_row` and `Z` as the engine
 //! contracts it (`2 Re sum_{mu,p} G_C[mu,p] Z[p,mu]`, added to the owner of the row `mu` and
 //! subtracted from the owner of the projector `p`).
 use super::Matrix;

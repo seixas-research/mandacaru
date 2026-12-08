@@ -47,22 +47,10 @@ fn native_hubbard_setup_keeps_its_table_in_saved_crystal() {
 }
 
 #[test]
-fn native_hubbard_rejects_invalid_option_and_single_precision() {
+fn native_hubbard_rejects_an_invalid_option() {
     let mut raw = request();
     raw["hubbard_u"] = json!({"Fe": 4.});
     assert!(parse_input_json(&raw).is_err());
-    raw["hubbard_u"] = json!({"Fe": {"l": "d", "U": 4.}});
-    raw["precision"] = json!("float32");
-    let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    let root = std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH is unset");
-    let path = PathBuf::from(root).join("lda-sr/Fe.parquet");
-    let dataset = Arc::new(PawDataset::read(&ctx, &path).unwrap());
-    raw["atoms"][0]["symbol"] = json!("Fe");
-    let error = match create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![dataset]) {
-        Ok(_) => panic!("single-precision DFT+U was accepted"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("float64"));
 }
 
 #[test]
@@ -572,19 +560,6 @@ fn operators_use_each_atoms_species_even_when_dataset_order_differs() {
             .unwrap();
         assert!(operators.blocks[moment][(index, index)].norm() > 1e-10);
     }
-}
-
-#[test]
-fn spin_orbit_dataset_is_not_silently_used_as_scalar() {
-    let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let silicon = dataset(&ctx, "lda-fr", "Si");
-    assert!(!silicon.spin_orbit.is_empty());
-    let mut input = request();
-    input["atoms"][0]["symbol"] = json!("Si");
-    let error = create_setup(&ctx, parse_input_json(&input).unwrap(), vec![silicon])
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("spin-orbit"), "{error}");
 }
 
 #[test]

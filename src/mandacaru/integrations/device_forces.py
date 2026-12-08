@@ -1,5 +1,5 @@
-"""Forces of a variational state on a circuit device (owner, 2026-11-10: "Measure the Hessian",
-"Exact, limit 256").
+"""Forces of a variational state on a circuit device: the Hessian is measured, and the error
+is exact up to 256 unique elements.
 
 The force is the analytic one of ``response.rs`` evaluated on the density matrices measured on
 the device. The parameter gradient and Hessian are measured with the shift rule of the
@@ -14,8 +14,7 @@ standard errors of the Hessian job's energies through ``z`` (``Cov(z)`` from
 ``QuantumProblem.device_hessian``; a Hessian eigenvalue within five of its standard errors of
 zero refuses by name). When a measurement basis needs more covariance products than the
 classical limit (``energy_error``), the Hessian energies carry no standard error: the force is
-still measured and returned, its error is ``None`` with the reason (owner, 2026-11-10: "Run,
-error None"), and the five-sigma curvature check, which needs those errors, is skipped and said so
+still measured and returned, its error is ``None`` with the reason, and the five-sigma curvature check, which needs those errors, is skipped and said so
 once. No state vector is formed.
 """
 import numpy as np

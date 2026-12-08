@@ -136,7 +136,7 @@ fn the_determinant_of_a_closed_shell_spinor_reference_has_the_mean_field_force()
             &state,
             &model,
             &problem,
-            reference.complex128().unwrap(),
+            reference.as_slice(),
             &response::Options::default(),
         )
         .unwrap();

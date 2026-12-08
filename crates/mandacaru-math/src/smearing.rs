@@ -1,7 +1,24 @@
 //! Electronic smearing distributions and chemical-potential root finding.
 
+use crate::gemm::Real;
 use crate::{Error, Result};
 use std::f64::consts::PI;
+use std::iter::Sum;
+
+/// The complementary error function of a [`Real`], in its own precision.
+pub trait Erfc: Real {
+    fn erfc(self) -> Self;
+}
+impl Erfc for f64 {
+    fn erfc(self) -> Self {
+        libm::erfc(self)
+    }
+}
+impl Erfc for f32 {
+    fn erfc(self) -> Self {
+        libm::erfcf(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Smearing {
@@ -31,57 +48,67 @@ impl Smearing {
         }
     }
 
-    pub fn occupation(self, x: f64) -> f64 {
+    pub fn occupation<T: Erfc>(self, x: T) -> T {
+        let half = T::constant(0.5);
         match self {
-            Self::FermiDirac => 0.5 * (1. - (0.5 * x).tanh()),
-            Self::Gaussian => 0.5 * libm::erfc(x),
-            Self::MethfesselPaxton => 0.5 * libm::erfc(x) - x * (-x * x).exp() / (2. * PI.sqrt()),
+            Self::FermiDirac => half * (T::ONE - (half * x).tanh()),
+            Self::Gaussian => half * x.erfc(),
+            Self::MethfesselPaxton => {
+                half * x.erfc() - x * (-x * x).exp() / T::constant(2. * PI.sqrt())
+            }
             Self::Tetrahedron => {
-                if x < 0. {
-                    1.
-                } else if x > 0. {
-                    0.
+                if x < T::ZERO {
+                    T::ONE
+                } else if x > T::ZERO {
+                    T::ZERO
                 } else {
-                    0.5
+                    half
                 }
             }
         }
     }
 
     /// Derivative with respect to the dimensionless energy argument.
-    pub fn slope(self, x: f64) -> f64 {
+    pub fn slope<T: Erfc>(self, x: T) -> T {
+        let forty = T::constant(40.);
         match self {
-            Self::FermiDirac => 0.25 * ((0.5 * x).tanh().powi(2) - 1.),
-            Self::Gaussian if x.abs() <= 40. => -(-x * x).exp() / PI.sqrt(),
-            Self::MethfesselPaxton if x.abs() <= 40. => (x * x - 1.5) * (-x * x).exp() / PI.sqrt(),
-            _ => 0.,
+            Self::FermiDirac => {
+                T::constant(0.25) * ((T::constant(0.5) * x).tanh().powi(2) - T::ONE)
+            }
+            Self::Gaussian if x.mag() <= forty => -(-x * x).exp() / T::constant(PI.sqrt()),
+            Self::MethfesselPaxton if x.mag() <= forty => {
+                (x * x - T::constant(1.5)) * (-x * x).exp() / T::constant(PI.sqrt())
+            }
+            _ => T::ZERO,
         }
     }
 
-    pub fn entropy(self, x: f64) -> f64 {
+    pub fn entropy<T: Erfc>(self, x: T) -> T {
         match self {
             Self::FermiDirac => {
                 let f = self.occupation(x);
-                let term = |v: f64| if v > 0. { v * v.ln() } else { 0. };
-                -term(f) - term(1. - f)
+                let term = |v: T| if v > T::ZERO { v * v.ln() } else { T::ZERO };
+                -term(f) - term(T::ONE - f)
             }
-            Self::Gaussian => (-x * x).exp() / (2. * PI.sqrt()),
-            Self::MethfesselPaxton => -(2. * x * x - 1.) * (-x * x).exp() / (4. * PI.sqrt()),
-            Self::Tetrahedron => 0.,
+            Self::Gaussian => (-x * x).exp() / T::constant(2. * PI.sqrt()),
+            Self::MethfesselPaxton => {
+                -(T::constant(2.) * x * x - T::ONE) * (-x * x).exp() / T::constant(4. * PI.sqrt())
+            }
+            Self::Tetrahedron => T::ZERO,
         }
     }
 }
 
 // Pairwise eight-lane reduction avoids moving a saturated insulating Fermi
 // bracket merely by changing the nesting of k-point and band summations.
-fn occupation_sum(mut values: impl Iterator<Item = f64>, length: usize) -> f64 {
+fn occupation_sum<T: Real + Sum>(mut values: impl Iterator<Item = T>, length: usize) -> T {
     if length < 8 {
         return values.sum();
     }
-    let mut lanes = std::array::from_fn::<_, 8, _>(|_| values.next().unwrap_or(0.));
+    let mut lanes = std::array::from_fn::<_, 8, _>(|_| values.next().unwrap_or(T::ZERO));
     for _ in 0..(length / 8 - 1) {
         for lane in &mut lanes {
-            *lane += values.next().unwrap_or(0.);
+            *lane += values.next().unwrap_or(T::ZERO);
         }
     }
     let sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
@@ -89,26 +116,26 @@ fn occupation_sum(mut values: impl Iterator<Item = f64>, length: usize) -> f64 {
     values.fold(sum, |a, b| a + b)
 }
 
-pub fn fermi(
-    eps: &[Vec<f64>],
-    weights: &[f64],
-    electrons: f64,
+pub fn fermi<T: Erfc + Sum>(
+    eps: &[Vec<T>],
+    weights: &[T],
+    electrons: T,
     method: Smearing,
-    width: f64,
-    degeneracy: f64,
-) -> Result<f64> {
+    width: T,
+    degeneracy: T,
+) -> Result<T> {
     if eps.is_empty()
         || eps.len() != weights.len()
         || eps
             .iter()
-            .any(|v| v.is_empty() || v.iter().any(|x| !x.is_finite()))
-        || weights.iter().any(|w| !w.is_finite() || *w < 0.)
-        || !width.is_finite()
-        || width <= 0.
-        || !electrons.is_finite()
-        || electrons < 0.
-        || !degeneracy.is_finite()
-        || degeneracy <= 0.
+            .any(|v| v.is_empty() || v.iter().any(|x| !x.is_finite_value()))
+        || weights.iter().any(|w| !w.is_finite_value() || *w < T::ZERO)
+        || !width.is_finite_value()
+        || width <= T::ZERO
+        || !electrons.is_finite_value()
+        || electrons < T::ZERO
+        || !degeneracy.is_finite_value()
+        || degeneracy <= T::ZERO
     {
         return Err(Error::Invalid(
             "invalid Fermi-level dimensions, energies, electron count or smearing width".into(),
@@ -118,28 +145,41 @@ pub fn fermi(
         * eps
             .iter()
             .zip(weights)
-            .map(|(e, w)| e.len() as f64 * w)
-            .sum::<f64>();
-    if electrons > capacity + 1e-9 || capacity <= 0. {
+            .map(|(e, w)| T::constant(e.len() as f64) * *w)
+            .sum::<T>();
+    // The rounding of the capacity sum is allowed for at the scalar that has any (zero slack at
+    // float64: the absolute allowance alone, as it always was).
+    let allowed = if T::CAPACITY_SLACK > T::ZERO {
+        capacity + T::constant(1e-9) + T::CAPACITY_SLACK * capacity
+    } else {
+        capacity + T::constant(1e-9)
+    };
+    if electrons > allowed || capacity <= T::ZERO {
         return Err(Error::Invalid(
             "electron count exceeds the band capacity".into(),
         ));
     }
-    let mut lo = eps.iter().flatten().copied().fold(f64::INFINITY, f64::min) - 60. * width;
-    let mut hi = eps
-        .iter()
-        .flatten()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max)
-        + 60. * width;
+    let pick = |keep_first: fn(&T, &T) -> bool, start: f64| {
+        let mut best = T::constant(start);
+        for value in eps.iter().flatten().copied() {
+            if !keep_first(&best, &value) {
+                best = value;
+            }
+        }
+        best
+    };
+    let margin = T::constant(60.) * width;
+    let mut lo = pick(|a, b| a <= b, f64::INFINITY) - margin;
+    let mut hi = pick(|a, b| a >= b, f64::NEG_INFINITY) + margin;
+    let half = T::constant(0.5);
     for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
+        let mid = half * (lo + hi);
         let length = eps.iter().map(Vec::len).sum();
         let count = degeneracy
             * occupation_sum(
                 eps.iter().zip(weights).flat_map(|(e, w)| {
                     e.iter()
-                        .map(move |e| w * method.occupation((e - mid) / width))
+                        .map(move |e| *w * method.occupation((*e - mid) / width))
                 }),
                 length,
             );
@@ -148,9 +188,9 @@ pub fn fermi(
         } else {
             hi = mid;
         }
-        if hi - lo < 1e-13 {
+        if hi - lo < T::BISECTION_STOP {
             break;
         }
     }
-    Ok(0.5 * (lo + hi))
+    Ok(half * (lo + hi))
 }

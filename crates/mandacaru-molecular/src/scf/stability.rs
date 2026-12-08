@@ -20,8 +20,8 @@ pub(super) const HESSIAN_TOLERANCE: f64 = 1e-7;
 /// is invariant under global spin rotations: those exact zero modes are projected out, so they
 /// can be neither followed nor mistaken for a saddle. The energy's curvature along a unit mode is
 /// `4 root` (RHF) or `2 root` (UHF, GHF).
-pub struct OrbitalHessian {
-    eri: Arc<crate::integrals::Eri>,
+pub struct OrbitalHessian<'a> {
+    eri: Arc<dyn TwoBody + 'a>,
     method: SpinRep,
     /// Semicanonical orbitals (occupied first), their levels, the occupied count, per channel.
     channels: Vec<(Matrix, Vec<f64>, usize)>,
@@ -38,11 +38,11 @@ pub struct OrbitalHessian {
     symmetry: Option<Arc<DensityProjector>>,
 }
 
-impl OrbitalHessian {
+impl<'a> OrbitalHessian<'a> {
     /// The Hessian of the determinant of `densities` (one per channel of `method`, orthonormal
     /// frame) under the core operator `h`; `None` when it has no rotation.
     pub(super) fn new(
-        eri: Arc<crate::integrals::Eri>,
+        eri: Arc<dyn TwoBody + 'a>,
         h: &Matrix,
         method: SpinRep,
         densities: &[Matrix],
@@ -56,7 +56,7 @@ impl OrbitalHessian {
         if densities.len() != filled.len() {
             return Err(invalid("an orbital Hessian needs one density per channel"));
         }
-        let f = fock(eri.as_ref(), h, densities, method);
+        let f = fock(eri.as_ref(), h, densities, method)?;
         let complex = method == SpinRep::Spinor
             || f.iter()
                 .chain(densities)
@@ -319,7 +319,7 @@ pub(super) fn exponential(k: &Matrix, angle: f64, complex: bool) -> Result<Matri
     Ok(u.map(|v| C64::new(v, 0.)))
 }
 
-impl mandacaru_math::davidson::Symmetric for OrbitalHessian {
+impl mandacaru_math::davidson::Symmetric for OrbitalHessian<'_> {
     fn dimension(&self) -> usize {
         self.size()
     }
@@ -350,7 +350,7 @@ impl mandacaru_math::davidson::Symmetric for OrbitalHessian {
                     &half + half.adjoint()
                 })
                 .collect();
-            let response = fock(self.eri.as_ref(), &zero, &d1, self.method);
+            let response = fock(self.eri.as_ref(), &zero, &d1, self.method)?;
             let y: Vec<Matrix> = x
                 .iter()
                 .zip(&self.channels)
@@ -372,14 +372,14 @@ impl mandacaru_math::davidson::Symmetric for OrbitalHessian {
 /// The lowest root of the orbital Hessian of `densities`: `Ok(None)` without a rotation;
 /// `converged` false when the root solve is not shown converged (the state is then not shown
 /// stable).
-pub(super) fn lowest_mode(
-    eri: Arc<crate::integrals::Eri>,
+pub(super) fn lowest_mode<'a>(
+    eri: Arc<dyn TwoBody + 'a>,
     h: &Matrix,
     method: SpinRep,
     densities: &[Matrix],
     particles: [usize; 2],
     projector: Option<&Arc<DensityProjector>>,
-) -> Result<Option<(OrbitalHessian, mandacaru_math::davidson::LowestRoot)>> {
+) -> Result<Option<(OrbitalHessian<'a>, mandacaru_math::davidson::LowestRoot)>> {
     let Some(hessian) = OrbitalHessian::new(eri, h, method, densities, particles)? else {
         return Ok(None);
     };
@@ -421,7 +421,7 @@ const NEWTON_MARGIN: f64 = 0.02;
 /// a root solve not shown converged, or a saddle left after [`STABILITY_FOLLOWS`] restarts makes
 /// the state not converged: a saddle is never returned as a converged state.
 pub(super) fn follow_instabilities(
-    integrals: &MolecularIntegrals,
+    source: &FockSource<'_>,
     method: SpinRep,
     h: &Matrix,
     particles: [usize; 2],
@@ -433,7 +433,7 @@ pub(super) fn follow_instabilities(
         if !best.converged {
             break;
         }
-        let eri = integrals.eri()?;
+        let eri = &source.two_body;
         let Some((hessian, root)) = lowest_mode(
             eri.clone(),
             h,
@@ -459,7 +459,7 @@ pub(super) fn follow_instabilities(
         let start = descent(eri.as_ref(), h, method, &hessian, &root.vector)?;
         let below = |c: &Candidate| c.energy < best.energy - 1e-10;
         let mut candidate = iterate(
-            integrals,
+            source,
             method,
             h,
             particles,
@@ -470,7 +470,7 @@ pub(super) fn follow_instabilities(
         )?;
         if !(candidate.converged && below(&candidate)) {
             let second =
-                second_order_descent(integrals, method, h, particles, options, projector, start)?;
+                second_order_descent(source, method, h, particles, options, projector, start)?;
             if (second.converged && below(&second)) || second.energy < candidate.energy - 1e-10 {
                 candidate = second;
             }
@@ -492,7 +492,7 @@ pub(super) fn follow_instabilities(
 /// when the energy falls (or, at the float rounding floor of a positive Hessian, when `[F, D]`
 /// falls strictly); then the SCF from the last point.
 pub(super) fn second_order_descent(
-    integrals: &MolecularIntegrals,
+    source: &FockSource<'_>,
     method: SpinRep,
     h: &Matrix,
     particles: [usize; 2],
@@ -500,7 +500,7 @@ pub(super) fn second_order_descent(
     projector: Option<&Arc<DensityProjector>>,
     start: Vec<Matrix>,
 ) -> Result<Candidate> {
-    let eri = integrals.eri()?;
+    let eri = source.two_body.clone();
     let filled: Vec<usize> = match method {
         SpinRep::Restricted => vec![particles[0]],
         SpinRep::Unrestricted => particles.to_vec(),
@@ -515,7 +515,7 @@ pub(super) fn second_order_descent(
     };
     let mut c = start;
     let mut d = densities(&c);
-    let mut f_now = fock(eri.as_ref(), h, &d, method);
+    let mut f_now = fock(eri.as_ref(), h, &d, method)?;
     let mut value = energy(&d, &f_now, h, method);
     let mut stat_now = stationarity_in(projector, &f_now, &d);
     let mut radius = NEWTON_RADIUS;
@@ -592,7 +592,7 @@ pub(super) fn second_order_descent(
         while x.norm() > step_floor {
             let trial = hessian.rotated(&x, 1.)?;
             let td = densities(&trial);
-            let tf = fock(eri.as_ref(), h, &td, method);
+            let tf = fock(eri.as_ref(), h, &td, method)?;
             let trial_value = energy(&td, &tf, h, method);
             let trial_stat = stationarity_in(projector, &tf, &td);
             let floor_tol = 1e-12 * (1. + value.abs());
@@ -614,7 +614,7 @@ pub(super) fn second_order_descent(
         }
     }
     let _ = f_now;
-    let mut out = iterate(integrals, method, h, particles, c, options, projector, 0)?;
+    let mut out = iterate(source, method, h, particles, c, options, projector, 0)?;
     out.converged &= !missed;
     Ok(out)
 }
@@ -622,16 +622,16 @@ pub(super) fn second_order_descent(
 /// The orbitals of `hessian` rotated along the unit `mode` to the angle of [`STABILITY_ANGLES`]
 /// with the lowest energy.
 pub(super) fn descent(
-    eri: &crate::integrals::Eri,
+    eri: &dyn TwoBody,
     h: &Matrix,
     method: SpinRep,
-    hessian: &OrbitalHessian,
+    hessian: &OrbitalHessian<'_>,
     mode: &DVector<f64>,
 ) -> Result<Vec<Matrix>> {
     let mut lowest = (f64::INFINITY, STABILITY_ANGLES[0]);
     for angle in STABILITY_ANGLES {
         let d = hessian.rotated_densities(mode, angle)?;
-        let value = energy(&d, &fock(eri, h, &d, method), h, method);
+        let value = energy(&d, &fock(eri, h, &d, method)?, h, method);
         if value < lowest.0 {
             lowest = (value, angle);
         }

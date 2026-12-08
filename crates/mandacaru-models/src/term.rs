@@ -1,4 +1,4 @@
-//! Two-stage energy terms (REFACTOR P4): one interface for the pieces of a mean-field energy,
+//! Two-stage energy terms: one interface for the pieces of a mean-field energy,
 //! whatever the system (a molecule on its grid, a crystal on its k-mesh) and the spin
 //! representation.
 //!
@@ -15,11 +15,13 @@
 //! others bit for bit. Stage 1 does depend on the listing order: a term may complete a field that
 //! an earlier one has read (the partial core added to the densities after the Hartree charge).
 use mandacaru_math::Result;
-use std::ops::AddAssign;
+use std::ops::{Add, AddAssign};
 
 /// A system the terms act on: its state (the density matrices), its grid fields and the matrices
 /// of its channels.
 pub trait System {
+    /// The real type its energies are held and summed in (`f64` or `f32`).
+    type Real: Copy + Default + Add<Output = Self::Real>;
     type State: ?Sized;
     type Fields;
     type Matrix: Clone + for<'a> AddAssign<&'a Self::Matrix>;
@@ -68,34 +70,42 @@ pub enum MatrixSlot {
 const MATRIX_SLOTS: usize = 7;
 
 /// The energies of the terms, by slot.
-#[derive(Clone, Debug, Default)]
-pub struct Energies {
-    values: [Option<f64>; ENERGY_SLOTS],
+#[derive(Clone, Debug)]
+pub struct Energies<T = f64> {
+    values: [Option<T>; ENERGY_SLOTS],
 }
 
-impl Energies {
+impl<T> Default for Energies<T> {
+    fn default() -> Self {
+        Self {
+            values: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl<T: Copy + Default + Add<Output = T>> Energies<T> {
     /// Adds `value` to `slot` (a slot several terms share sums in the order they add).
-    pub fn add(&mut self, slot: EnergySlot, value: f64) {
+    pub fn add(&mut self, slot: EnergySlot, value: T) {
         let entry = &mut self.values[slot as usize];
         *entry = Some(entry.map_or(value, |v| v + value));
     }
-    pub fn get(&self, slot: EnergySlot) -> Option<f64> {
+    pub fn get(&self, slot: EnergySlot) -> Option<T> {
         self.values[slot as usize]
     }
     /// Replaces the value of `slot` (a frozen term: the real-time kernels that hold a piece of
     /// the energy at its ground-state expansion).
-    pub fn set(&mut self, slot: EnergySlot, value: f64) {
+    pub fn set(&mut self, slot: EnergySlot, value: T) {
         self.values[slot as usize] = Some(value);
     }
     /// The total: the slots before [`EnergySlot::Hubbard`] summed in order (an empty slot is
     /// zero), then the `+U` slot where present.
-    pub fn total(&self) -> f64 {
-        let mut total = self.values[0].unwrap_or(0.);
+    pub fn total(&self) -> T {
+        let mut total = self.values[0].unwrap_or_default();
         for slot in 1..EnergySlot::Hubbard as usize {
-            total += self.values[slot].unwrap_or(0.);
+            total = total + self.values[slot].unwrap_or_default();
         }
         if let Some(u) = self.values[EnergySlot::Hubbard as usize] {
-            total += u;
+            total = total + u;
         }
         total
     }
@@ -154,12 +164,12 @@ pub trait EnergyTerm<S: System> {
         system: &S,
         state: &S::State,
         fields: &S::Fields,
-        energies: &mut Energies,
+        energies: &mut Energies<S::Real>,
         matrices: &mut Matrices<S::Matrix>,
     ) -> Result<()>;
 }
 
-/// The derivative hooks of a term (REFACTOR P5): what it adds to `dE/dR` and `dE/d eps` beyond
+/// The derivative hooks of a term: what it adds to `dE/dR` and `dE/d eps` beyond
 /// the one implicit (Pulay) pass its system shares, read from the frozen output state, as named
 /// pieces. The defaults have none.
 pub trait DerivativeTerm<S: Differentiable>: EnergyTerm<S> {
@@ -181,7 +191,7 @@ pub trait DerivativeTerm<S: Differentiable>: EnergyTerm<S> {
     }
 }
 
-/// A system whose terms differentiate their energy (REFACTOR P5): the frozen output state the
+/// A system whose terms differentiate their energy: the frozen output state the
 /// derivative hooks read (the converged densities, the shared implicit pass, the setup's
 /// one-center pieces).
 pub trait Differentiable: System {
@@ -237,7 +247,7 @@ impl<S: Differentiable<Frozen = Claims>> EnergyTerm<S> for Owner {
         _system: &S,
         _state: &S::State,
         _fields: &S::Fields,
-        _energies: &mut Energies,
+        _energies: &mut Energies<S::Real>,
         _matrices: &mut Matrices<S::Matrix>,
     ) -> Result<()> {
         Ok(())
@@ -337,6 +347,7 @@ mod tests {
 
     struct Scalars;
     impl System for Scalars {
+        type Real = f64;
         type State = ();
         type Fields = ();
         type Matrix = Scalar;

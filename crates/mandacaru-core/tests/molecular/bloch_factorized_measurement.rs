@@ -532,9 +532,9 @@ fn a_problem_that_keeps_a_crystal_momentum_keeps_the_plan_of_its_model() {
 /// The public restrictions of a problem (`with_momentum`, `with_point_symmetry`,
 /// `with_crystal_symmetry`) filter its pool and record the symmetry; none changes the Hamiltonian
 /// the plan measures, so each keeps the plan of the problem it restricts. `with_taper` moves the
-/// register the plan reads and refuses by name instead of dropping the plan.
+/// register the plan reads and maps the plan onto the tapered register instead of dropping it.
 #[test]
-fn a_symmetry_restriction_of_a_problem_keeps_its_plan_or_refuses_by_name() {
+fn the_restrictions_of_a_problem_keep_its_plan_and_taper_maps_it_onto_the_tapered_register() {
     let ctx = context();
     let options = |pool: &str| ProblemOptions {
         mapping: "jordan_wigner".into(),
@@ -580,12 +580,26 @@ fn a_symmetry_restriction_of_a_problem_keeps_its_plan_or_refuses_by_name() {
         assert_eq!(cost(plan), expected, "{name}");
     }
     assert!(restricted[0].1.momentum.is_some());
-    // A scalar problem on a pool that tapering admits reaches the plan's own refusal.
+    // Tapering moves the register the plan reads, and the plan moves with it: every basis acts
+    // on the tapered register.
     let (_, scalar) = two_cell_models(&ctx, 1e-3);
     let problem = scalar.problem_with(&ctx, &options("singlet")).unwrap();
     assert!(problem.factorized.is_some());
-    let message = problem.with_taper().err().unwrap().to_string();
-    assert!(message.contains("factorized measurement"), "{message}");
+    let tapered = problem.with_taper().unwrap();
+    let plan = tapered
+        .factorized
+        .as_ref()
+        .expect("tapering dropped the plan");
+    assert!(plan
+        .bases
+        .iter()
+        .all(|b| b.observable.n == tapered.hamiltonian.n));
+    let taper = tapered
+        .taper
+        .as_ref()
+        .expect("the problem has a Z2 symmetry");
+    assert_eq!(tapered.hamiltonian.n, taper.width());
+    assert!(tapered.hamiltonian.n < problem.hamiltonian.n);
 }
 
 /// The shot path holds no register: the plan of 50 qubits (25 spin-free orbitals) and of 40 spinors,

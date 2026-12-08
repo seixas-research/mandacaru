@@ -19,6 +19,7 @@ mod excitations;
 mod farm;
 mod finite_size;
 mod geometry;
+mod group;
 mod hubbard;
 mod kpath;
 mod measurement;
@@ -33,6 +34,7 @@ mod paw_pseudize;
 mod paw_record;
 mod paw_validate;
 mod periodic;
+mod periodic_group;
 mod persistence;
 mod quantum;
 mod real_time;
@@ -136,15 +138,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "EXCHANGE_DIVERGENCE",
         mandacaru_engine::request::EXCHANGE_DIVERGENCE.to_vec(),
     )?;
-    // The smallest settings a complex64 state resolves: one definition, in Rust.
-    m.add(
-        "FLOAT32_ENERGY_FLOOR_HA",
-        mandacaru_algebra::amplitude::FLOAT32_FLOORS.energy,
-    )?;
-    m.add(
-        "FLOAT32_GRADIENT_FLOOR",
-        mandacaru_algebra::amplitude::FLOAT32_FLOORS.gradient,
-    )?;
+    m.add("HAS_MPI", group::MPI_AVAILABLE)?;
+    m.add_class::<group::PyProcessGroup>()?;
+    m.add_function(wrap_pyfunction!(group::process_group, m)?)?;
+    m.add_function(wrap_pyfunction!(group::finish_group, m)?)?;
+    m.add_function(wrap_pyfunction!(group::py_writes_output, m)?)?;
+    m.add_function(wrap_pyfunction!(group::py_description, m)?)?;
     m.add_function(wrap_pyfunction!(context::num_threads, m)?)?;
     m.add_function(wrap_pyfunction!(request::method_table, m)?)?;
     m.add_class::<request::PySession>()?;
@@ -161,6 +160,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(context::grid_blas_threads, m)?)?;
     m.add_function(wrap_pyfunction!(context::worker_threads, m)?)?;
     m.add_function(wrap_pyfunction!(farm::farm_layout, m)?)?;
+    m.add_function(wrap_pyfunction!(farm::scan_range, m)?)?;
+    m.add_function(wrap_pyfunction!(farm::scan_bond, m)?)?;
+    m.add_function(wrap_pyfunction!(farm::scan_cell, m)?)?;
+    m.add_function(wrap_pyfunction!(farm::scan_displacements, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::optimizer_evaluation_bound, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::shot_noise, m)?)?;
     units::register(m)?;
@@ -237,9 +240,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySpatialGrid>()?;
     m.add_class::<molecular::PyIntegrals>()?;
     m.add_class::<molecular::PyMeanField>()?;
+    m.add_class::<molecular::PyIntegralsF32>()?;
+    m.add_class::<molecular::PyMeanFieldF32>()?;
     m.add_class::<molecular::PyHandover>()?;
     m.add_class::<molecular::PyModel>()?;
     m.add_class::<periodic::PyCrystal>()?;
+    m.add_class::<periodic_group::PyDistributedCrystal>()?;
+    m.add_class::<periodic_group::PyDistributedResult>()?;
     m.add_class::<periodic::PyPeriodicSymmetry>()?;
     m.add_class::<periodic::PyPeriodicResult>()?;
     m.add_class::<wannier::PyWannierResult>()?;

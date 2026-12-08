@@ -62,7 +62,7 @@ fn an_insertion_slot_weighs_as_that_position_of_the_longer_sequence() {
             let source: Vec<usize> = (0..length).map(|i| i % 3).collect();
             let slots = kernel::position_weights(length + 1, tau).unwrap();
             let removal = kernel::position_weights(length, tau).unwrap();
-            // a_s(L) = r_s(L + 1) from the plan's closed form, with the importance
+            // a_s(L) = r_s(L + 1) from the closed form, with the importance
             // I_i(L') = (L' - i + 1) / L' of the longer sequence L' = L + 1, written independently
             // of `position_weights`.
             let longer = (length + 1) as f64;

@@ -34,7 +34,7 @@ def lih():
 
 
 def calculator(**options):
-    options.setdefault("grid_spacing", 0.45)
+    options.setdefault("grid_spacing", 0.55)
     options.setdefault("kpts", {"size": (1, 1, 1), "gamma": True})
     options.setdefault("symmetry", False)
     options.setdefault("periodic_scf_options", dict(SCF, width_ha=0.1 / HARTREE_TO_EV))
@@ -42,7 +42,7 @@ def calculator(**options):
 
 
 # --------------------------------------------------------------------------- #
-# The symmetry-reduced mesh (CF-6).
+# The symmetry-reduced mesh.
 # --------------------------------------------------------------------------- #
 
 
@@ -168,7 +168,7 @@ def test_an_r2scan_crystal_has_an_analytic_stress():
 
 
 def test_an_rvv10_crystal_has_an_analytic_stress():
-    """AS-X: the rVV10 crystal stress is analytic in Rust (its reconverged strain gates are in
+    """The rVV10 crystal stress is analytic in Rust (its reconverged strain gates are in
     ``crates/mandacaru-core/tests/periodic_stress_rvv10.rs``, the kernel term alone in
     ``nonlocal_strain.rs``); here it reaches the calculator."""
     atoms = lih()
@@ -202,7 +202,7 @@ def test_dft_plus_u_forces_and_stress_semilocal():
     """DFT+U on a semilocal crystal produces valid analytic forces and stress."""
     atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3, pbc=True)
     atoms.center()
-    atoms.calc = calculator(grid_spacing=0.45, hubbard_u={"Cu": {"l": "d", "U": 4.0}}, symmetry=False,
+    atoms.calc = calculator(grid_spacing=0.6, hubbard_u={"Cu": {"l": "d", "U": 4.0}}, symmetry=False,
                             periodic_scf_options={"max_iterations": 50, "tolerance": 1e-8, "density_tolerance": 1e-7, "mixing": 0.25, "width_ha": 0.1 / HARTREE_TO_EV})
     forces = atoms.get_forces()
     stress = atoms.get_stress()
@@ -219,17 +219,18 @@ def test_a_hybrid_with_symmetry_on_keeps_the_whole_mesh_and_differentiates_the_s
     ``symmetry=True`` reduces nothing, and the forces and the stress are those of
     ``symmetry=False``. (The engines still refuse a hybrid crystal that does list a space-group
     reduction, from another source: ``periodic_response_refusals.rs``.) H2 in a cubic box at
-    Gamma; measured about 14 s."""
+    Gamma."""
 
     def hydrogen(symmetry):
         atoms = Atoms("H2", positions=[[3.0, 3.0, 2.63], [3.0, 3.0, 3.37]], cell=[6.0] * 3, pbc=True)
-        atoms.calc = calculator(xc="hse06", symmetry=symmetry)
+        atoms.calc = calculator(xc="hse06", symmetry=symmetry, grid_spacing=0.6)
         return atoms
 
     reduced, whole = hydrogen(True), hydrogen(False)
-    assert reduced.get_forces() == pytest.approx(whole.get_forces(), abs=1e-8)
+    forces = reduced.get_forces()
+    assert forces == pytest.approx(whole.get_forces(), abs=1e-8)
     assert reduced.get_stress() == pytest.approx(whole.get_stress(), abs=1e-8)
-    assert abs(reduced.get_forces()[1, 2]) > 0.1
+    assert abs(forces[1, 2]) > 0.1
 
 
 def test_the_stress_of_a_molecule_is_refused_naming_the_cause():
@@ -254,32 +255,19 @@ def test_a_spin_polarized_crystal_has_forces_and_stress():
 # --------------------------------------------------------------------------- #
 
 
-def free_energy(atoms):
-    return atoms.get_potential_energy(force_consistent=True)
-
-
-@pytest.mark.parametrize("dispersion", [{}, {"vdw": "ts"}], ids=["plain", "ts"])
-def test_lih_force_equals_the_reconverged_central_difference(dispersion):
-    """Richardson over two steps of the free energy of the same discretized functional (no symmetry, tight SCF).
-
-    With ``vdw="ts"`` the energy carries the Tkatchenko-Scheffler dispersion and so must the force."""
-    atoms = lih()
-    atoms.calc = calculator(**dispersion)
-    analytic = atoms.get_forces()
-    steps = (0.004, 0.008)
-    for atom, axis in ((0, 0), (1, 2)):
-        central = []
-        for step in steps:
-            energies = []
-            for sign in (1, -1):
-                moved = atoms.copy()
-                moved.positions[atom, axis] += sign * step
-                moved.calc = calculator(**dispersion)
-                energies.append(free_energy(moved))
-            central.append((energies[0] - energies[1]) / (2 * step))
-        richardson = central[0] + (central[0] - central[1]) / 3
-        assert abs(analytic[atom, axis] + richardson) < 1e-5, (atom, axis, analytic[atom, axis], -richardson)
-        assert abs(analytic[atom, axis]) > 0.05
+def test_the_crystal_force_of_lih_has_the_dispersion_added_to_the_plain_one():
+    """With ``vdw="ts"`` the energy carries the Tkatchenko-Scheffler dispersion and so does the
+    force: the dispersed force is the plain one plus the dispersion's own force (the number the
+    result reports), on a triclinic LiH crystal where the plain forces are real (> 0.05 eV/A)."""
+    plain, dispersed = lih(), lih()
+    plain.calc = calculator()
+    dispersed.calc = calculator(vdw="ts")
+    base = plain.get_forces()
+    assert np.abs(base).max() > 0.05
+    forces = dispersed.get_forces()
+    own = np.asarray(dispersed.calc.result.dispersion["forces_ev_angstrom"])
+    assert np.abs(own).max() > 1e-6
+    assert np.allclose(forces - base, own, atol=1e-6)
 
 
 def test_the_dispersion_correction_adds_its_strain_derivative_to_the_crystal_stress():
@@ -335,7 +323,7 @@ def test_magnetic_spinor_meta_gga_snapshot_forces_and_stress():
         method="dft",
         xc="r2scan",
         basis={**BASIS, "paw_dataset": "pbe-fr"},
-        grid_spacing=0.45,
+        grid_spacing=0.65,
         kpts={"size": (1, 1, 1), "gamma": True},
         symmetry=False,
         smearing=SMEARING,

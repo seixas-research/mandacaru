@@ -1,5 +1,5 @@
 //! The space-group operations a symmetry-reduced k mesh was built with, and the symmetrization
-//! of the force and of the stress they require (CF-6).
+//! of the force and of the stress they require.
 //!
 //! A mesh reduced by the operations `{(W_s, t_s)}` (`x -> W x + t` in fractional coordinates of the
 //! cell) holds one k-point per star, weighted by the star's size. The SCF symmetrizes the density

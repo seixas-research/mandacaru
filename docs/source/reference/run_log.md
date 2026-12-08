@@ -1213,7 +1213,11 @@ circuit metrics, writing the log). `solver_wall_time_s` is the native solver's o
 clock, next to `wall_time_s`. `parallelization` is the calculation's processor layout
 (`kpts`, `bands` and `threads` levels and the workers they make; [Parallel
 layout](#dft-parallel-layout)) and the one place the log writes it, once per block;
-`cpu_count` is what the machine offers. `peak_memory_MiB` is the process's peak resident
+`cpu_count` is what the machine offers. `mpi` says whether the run was one process or a
+group of MPI ranks: `used (Open MPI, 2 ranks, 4 worker threads per rank)` under
+`mpiexec -n 2`, with the worker threads of a rank that the `parallelization` line
+states, and the line above otherwise ([parallel runs](#parallel-runs)); rank 0
+alone writes the log. `peak_memory_MiB` is the process's peak resident
 size. `context_peak_MiB` is the most memory the calculation's context had reserved at once
 (the budget `resources={"memory_limit_bytes": ...}` bounds), and `workers_peak` the most
 worker threads that ran at once (the driving thread is not one: a one-thread run says 0);
@@ -1238,8 +1242,39 @@ absent when its phase did not run:
   crystal's SCF Hamiltonian is not in it.
 - `exchange-correlation`: the semilocal functional's fields on the grid, a molecule's
   (inside the Fock build) or a crystal's SCF.
-- `PAW sphere pieces`: the radial pieces of the PAW spheres (the one-center terms), whichever
-  call asks for them.
+- `PAW sphere pieces`: the radial pieces of the PAW spheres (the one-center terms) of an energy
+  evaluation. A force's sphere terms have their own rows below.
+- `force local sphere pieces`, `force local pair pieces`: the radial pieces of the local-potential
+  sphere terms of a molecular PAW force (the pieces of the atoms run on the calculation's
+  workers, atom after atom), and the pair integrals of the same spheres.
+- `force projections`, `force multipole moments`, `force projection terms`, `force local
+  sphere`, `force ionic spheres`, `force electrostatic spheres`, `force compensation centers`,
+  `force centered potentials`, `force exchange spheres`: the parts of a molecular PAW force's
+  response, less the sphere pieces they contain: the projections of the orbitals, the multipole
+  moments, the derivative of the projections and its contractions, and each sphere term. The
+  exchange row exists only for a hybrid or Hartree-Fock force.
+- `force frozen state`, `force orbitals on grid`, `force grid actions`, `force grid
+  contraction`, `force exact exchange`, `force core fields`, `force term claims`: the molecular
+  PAW force's own steps: the converged state's densities and potentials, the orbitals on the
+  grid, the actions of the potentials on them, their contraction with the basis motion, the
+  exact-exchange terms, the partial-core fields and the closing of the named terms.
+- `fixed density orbital blocks`, `fixed density PAW terms`, `fixed density forms`, `fixed
+  density frame contraction`, `fixed density PAW finish`: the force of a fixed density
+  (a variational solver's): the one-body pseudo-orbitals in blocks, the PAW terms of the
+  one-body density, the loop over the Coulomb forms (each form's density, Poisson solve and
+  potential, and its action on the frame, on the calculation's workers, the forms of a window
+  side by side and their sums added in the order of the forms), the contraction of the frame's
+  action and the closing of the PAW terms.
+- `truncation response`, `pair action crossing`, `pair action orbitals`, `pair action pivots`,
+  `pair action exact forms`, `pair action basis motion`, `pair action frame term`: the force of
+  a truncated double-factorized model (a spinor model's too): the response of its truncation
+  (`truncation response`), the crossing measured for its cut leaf of the smallest gap, then the
+  pair-side contraction with the grid. The crossing runs the pair-side contraction once more, and
+  that run is counted under the `pair action` rows below: `pair action crossing` holds only the
+  rest of the probe. The contraction's steps are: the orbitals on the grid, the loop over the Cholesky
+  pivots (one Poisson solve each, the pivots of a window side by side on the calculation's
+  workers, their sums added in pivot order), the removal of the exact Hartree action of the
+  forms, the motion of the basis functions and the Lowdin-frame term.
 - `basis states`: the bound levels of the empty channels of an element, which decide whether a
   channel is a state of its basis (one task per channel; a crystal's setup and a molecule's
   basis recipe both reach it, and `setup basis tables` holds it for a crystal).
@@ -1248,6 +1283,16 @@ absent when its phase did not run:
   calculation's workers.
 - `basis filters`: the Fourier filter of every shell of an element's basis, one shell after
   another (each filter spreads its transforms over the calculation's workers).
+- `basis build`: a molecular basis made from its specification, one atom after another (the
+  radial functions of a numerical or Gaussian family; a hydrogen-like basis has none to solve; a
+  PAW-LCAO molecule's shells come from the three rows above, one element at a time).
+- `basis samples`: the basis functions evaluated at the grid points, one function after another,
+  rounded into the calculation's precision.
+- `one-body external potential`, `one-body overlap and potential`, `one-body kinetic`,
+  `one-body orthonormal samples`: the molecular one-body matrices from the samples: the nuclear
+  potential on the grid, the overlap and nuclear-potential matrices in blocks of grid points, the
+  kinetic matrix (the Laplacian of each function and its contraction with all, one function per
+  worker) and the Loewdin-orthonormal functions on the grid.
 - `setup basis tables`: a crystal's basis shells (the basis recipe of each species), projectors
   and local potentials, from the datasets, less the three rows above.
 - `setup symmetry and mesh`: the space-group detection and the reduction of the k mesh.
@@ -1286,6 +1331,27 @@ absent when its phase did not run:
   transitions (the diagonalizations at each point, and the matrices of the points the window
   pass did not keep, less their own rows). A request that names its band window has no window
   pass, and this row forms all the matrices.
+- `bands kept read`: the lookup of a list of k-points among the bands the result has already
+  solved (a density of states, the projected one and the same on the irreducible zone each ask for
+  the bands of a list). A list asked again is read, not formed: it has this row and no `bands
+  matrices` or `bands diagonalization` row.
+- `bands matrices`: the matrices of the k-points of a list that is not the crystal's own (the
+  setup's call that forms them, less their own rows `projector projections`, `short-range matrices`
+  and `per-k matrices`).
+- `bands diagonalization`: the diagonalization of the converged potential at every spin and
+  k-point of the list, a hybrid's exchange at each point included.
+- `bands kept store`: keeping the bands of a list for the next call, within a quarter of the
+  free memory of the context ([the density of states](../guide/bloch.md)).
+- `dos reduction`: the reduction of the mesh of a density of states by the operations the setup
+  kept (the representative of each star and the operation that carries it to each mesh point),
+  timed where the call builds it.
+- `dos unfolding`: the copy of each star's bands, solved at its representative, to every point of
+  the mesh of a tetrahedron density of states.
+- `dos shell weights`: the `(atom, l)` weights of a projected density: the sums over the orbitals
+  of each shell, their mean over each degenerate set of bands, and their move to the other points
+  of a star by the atom map of the operation.
+- `dos tetrahedron integration`: the linear tetrahedron integral over the whole mesh, total and
+  projected.
 - `crystal forces`: the force of a converged crystal, less the rows below (the setup it rebuilds
   from its snapshot, the contraction of the Hellmann-Feynman and symmetrization terms).
 - `force state`: the crystal force's output-density state: the channel moments, the potentials
@@ -1300,11 +1366,52 @@ absent when its phase did not run:
   hats, the ions, the dense lattice sums, the partial core).
 - `dense gradients`: the derivative of a crystal's dense electrostatic couplings, in its forces.
 - `real-time propagator`: the matrix exponentials of a propagation.
+- `real-time state`: a propagation's own work in each step, outside its exponentials and its
+  Fock builds (the matrix combinations, the densities of the orbitals, the orthonormality check)
+  and the densities its observables read.
+- `real-time start`: what a crystal propagation forms after its setup: the momentum matrices,
+  the bands of the SCF potential and of the start's own Hamiltonian, and the width the stability
+  bound reads.
+- `real-time band sum`: the diamagnetic band sum of a crystal propagation (its transitions).
+- `real-time densities`, `real-time potentials`, `real-time matrices`, `real-time energy`,
+  `real-time momentum`: the parts of a crystal propagation's Fock build: the density from the
+  orbitals, the local potentials from it, the Hamiltonian of every k-point, the energy, and the
+  paramagnetic momentum the field term and the current read.
 - `screened interaction q loop`: the loop over the mesh vectors of a screened interaction
-  (the full RPA, and the Wannier downfold's constrained RPA).
+  (the full RPA, and the Wannier downfold's constrained RPA), and over the three axes of its
+  long-wavelength head. The vectors run on the processor layout's lanes, one serial computation
+  each. The rows `response setup`, `transition densities`, `polarizability sums` and `screened
+  Dyson solve` (below) are opened inside a vector's computation and time only where it runs on
+  the driving thread (one thread, a single vector, a request for one worker, or a memory budget
+  that holds one lane); on lanes their time is inside this row.
+- `response setup`, `transition densities`, `polarizability sums`: the parts of one
+  polarizability: the plane-wave tables and accumulator, the pair densities of the Kohn-Sham
+  transitions (the transforms), and the accumulation of their weighted products.
+- `screened Dyson solve`: the Dyson equation of one mesh vector (the dielectric matrix, its
+  inverse and the correction to the bare interaction).
+- `screening head`: what the long-wavelength head sets up besides its polarizabilities: the
+  Kohn-Sham states at the shifted wave vectors of the three axes.
+- `screened correction`: the contraction of the screened interaction with the fragment's pair
+  densities.
 - `pool commutators`: the commutators of the Hamiltonian with the operator pool, formed for a
   measured pool gradient (a shot-based or device run, from its second step; the first step's
   gradients are exact from Pauli terms, in the same row).
+- `operator terms`: the fermion terms of a molecular model's Hamiltonian mapped to Pauli
+  strings, a window of rows at a time on the calculation's lanes (a row is the terms of one
+  orbital pair `(p, q)`; the rows are fixed by the model, not by the lane count). The
+  Hamiltonian is mapped twice, once for the operator and its one-body group and once for the
+  two-body group, and the row adds to the same stage.
+- `operator merge`: the mapped terms added to the sums that become the Hamiltonian and its
+  groups, and the sums finished into operators. The sums are kept in 16 shards, a string in
+  the one its masks hash to, and the shards take their terms on separate lanes; each string's
+  terms still arrive in the order of a serial visit, which is the order of its floating-point
+  sum, so the coefficients do not depend on the lane count.
+- `pool mapping`: the singles-and-doubles excitation generators `T - T†` of the `fermionic` pool
+  and of the `qubit` pool (which takes its strings from them), mapped to Pauli strings one
+  generator after another. The row is the whole walk over the excitations, so it includes the
+  filter the pool applies to each candidate excitation before it is mapped (the crystal
+  momentum and point symmetry the problem carries). The `singlet`, `qeb`, `ceo` and `ceo-ovp`
+  pools are not in it.
 
 A request that is not an ASE calculation (a real-time propagation, a dielectric function, a
 downfold) writes no block; its native stages stay in the context

@@ -42,6 +42,12 @@ def chain():
     return _chain()
 
 
+@pytest.fixture(scope="module")
+def polarized():
+    """The same chain with two spin channels, converged once for every test that needs it."""
+    return _chain(spin=True)
+
+
 MESH = (3, 2, 2)
 MESH_3 = (3, 3, 3)
 
@@ -97,8 +103,7 @@ def test_the_hall_conductivity_of_a_time_reversal_insulator_vanishes(chain):
     assert np.all(sigma == 0.0)
 
 
-def test_spin_polarized_equals_unpolarized_channel_by_channel(chain):
-    polarized = _chain(spin=True)
+def test_spin_polarized_equals_unpolarized_channel_by_channel(chain, polarized):
     p = chain.calc.get_polarization(kpts=MESH)
     q = polarized.calc.get_polarization(kpts=MESH)
     assert q.degeneracy == 1.0 and q.phases.shape == (2, 3)
@@ -196,6 +201,7 @@ def test_an_insulator_reports_its_chern_numbers_in_the_hall_view(chain):
 def test_a_spin_degenerate_crystal_has_the_z2_zero_of_its_doubled_manifold_by_flow_and_by_parity(chain):
     # Without spin-orbit coupling every Wannier center appears twice (once per spin): every
     # crossing is counted twice and every index is zero. The H2 chain is also centrosymmetric.
+    # The flow runs over the six time-reversal-invariant planes of a 3x3x3 mesh of strings.
     flow = chain.calc.get_z2_invariant(kpts=MESH_3)
     assert isinstance(flow, Z2Invariant) and flow.method == "flow"
     assert flow.indices == (0, 0, 0, 0) and flow.strong == 0 and flow.weak == (0, 0, 0)
@@ -253,8 +259,7 @@ def test_bad_z2_requests_raise_value_error(chain, call):
         call(chain.calc)
 
 
-def test_a_spin_polarized_crystal_has_no_z2_index_and_a_metal_none_either(chain, metal):
-    polarized = _chain(spin=True)
+def test_a_spin_polarized_crystal_has_no_z2_index_and_a_metal_none_either(chain, metal, polarized):
     for method in ("flow", "parity"):
         with pytest.raises(NotImplementedError, match="spin-polarized"):
             polarized.calc.get_z2_invariant(kpts=MESH_3, method=method)
@@ -302,8 +307,7 @@ def _rhombohedral_bi2se3(a, c, u_bi, u_se):
 #: u(Bi) = 0.4008, u(Se) = 0.2117 (COD 9011965): 0.1 % and 0.006 away; the exact source of the set used here
 #: was not found, and the independent plane-wave reference (-0.53 eV) was computed with it.
 BI2SE3_EXPERIMENTAL = (4.138, 28.64, 0.399, 0.206)
-#: The working point, fixed by the regeneration diagnosis (``dev_plan/DECISIONS.md``, 2026-11-13, "G12
-#: Bi2Se3 diagnosis"): DZP at the minimum (SZ inverts only because its scalar gap is 0.35 eV too small),
+#: The working point, fixed by the regeneration diagnosis of Bi2Se3: DZP at the minimum (SZ inverts only because its scalar gap is 0.35 eV too small),
 #: 0.18 Angstrom, a 3x3x3 SCF mesh, and a narrow Fermi-Dirac smearing (eV: the occupied manifold is
 #: accepted only when every occupation is 0 or 1). ``MANDACARU_G12_LIBRARY`` names a folder holding
 #: ``pbe-fr/`` and ``pbe-sr/`` (how a regenerated set is gated), ``MANDACARU_G12_BASIS`` another size.
@@ -394,32 +398,32 @@ def _lih_polar(**options):
     return atoms
 
 
-def test_born_effective_charges_views_asr_and_spin_channels(chain):
-    z = chain.calc.get_born_effective_charges(displacement=0.01, kpts=MESH)
+def test_born_effective_charges_views_asr_and_spin_channels(chain, polarized):
+    mesh = (2, 2, 2)
+    z = chain.calc.get_born_effective_charges(
+        displacement=0.01, kpts=mesh, acoustic_sum_rule="impose"
+    )
     assert isinstance(z, BornCharges)
     assert z.charges.shape == (2, 3, 3)
     assert z.channels.shape == (1, 2, 3, 3)
     assert z.polarization_steps.shape == (2, 3, 3)
     assert abs(z.displacement - 0.01) < 1e-12
-    assert isinstance(z.asr_residual, float) and z.corrected is None
+    assert isinstance(z.asr_residual, float)
     assert len(z.scf_iterations) > 0
     np.testing.assert_allclose(z.charges[0] + z.charges[1], z.asr_mean * 2.0, atol=1e-10)
+    assert z.corrected is not None and z.corrected.shape == (2, 3, 3)
+    np.testing.assert_allclose(z.corrected.sum(axis=0), 0.0, atol=1e-12)
 
-    z_imposed = chain.calc.get_born_effective_charges(
-        displacement=0.01, kpts=MESH, acoustic_sum_rule="impose"
-    )
-    assert z_imposed.corrected is not None and z_imposed.corrected.shape == (2, 3, 3)
-    np.testing.assert_allclose(z_imposed.corrected.sum(axis=0), 0.0, atol=1e-12)
-
-    polarized = _chain(spin=True)
-    z_spin = polarized.calc.get_born_effective_charges(displacement=0.01, kpts=MESH)
-    assert z_spin.channels.shape == (2, 2, 3, 3)
+    z_spin = polarized.calc.get_born_effective_charges(displacement=0.01, kpts=mesh)
+    assert z_spin.channels.shape == (2, 2, 3, 3) and z_spin.corrected is None
     np.testing.assert_allclose(z_spin.charges, z.charges, atol=1e-3)
 
 
-def test_piezoelectric_tensor_clamped_and_units(chain):
+def test_piezoelectric_tensor_clamped_and_units():
+    """The six strains of a coarse chain (the grid of the shared fixture is finer than this needs)."""
     mesh = (2, 2, 2)
-    e_si = chain.calc.get_piezoelectric_tensor(strain=0.005, kpts=mesh, ions="clamped")
+    coarse = _chain(grid_spacing=0.8 * BOHR, vdw="ts")
+    e_si = coarse.calc.get_piezoelectric_tensor(strain=0.005, kpts=mesh, ions="clamped")
     assert isinstance(e_si, PiezoelectricTensor)
     assert e_si.tensor.shape == (3, 6) and e_si.clamped.shape == (3, 6)
     np.testing.assert_allclose(e_si.tensor, e_si.clamped, atol=1e-12)
@@ -431,9 +435,11 @@ def test_piezoelectric_tensor_clamped_and_units(chain):
     # Centrosymmetric H2 chain has zero clamped piezoelectric tensor.
     np.testing.assert_allclose(e_si.clamped, 0.0, atol=1e-3)
 
+    # The units: atomic_units=True reports the polarization quantum in e/Bohr^2.
     chain_au = _chain(atomic_units=True)
-    e_au = chain_au.calc.get_piezoelectric_tensor(strain=0.005, kpts=mesh, ions="clamped")
-    np.testing.assert_allclose(e_au.tensor * E_PER_BOHR2, e_si.tensor, atol=1e-6)
+    p_au = chain_au.calc.get_polarization(kpts=MESH)
+    volume = float(np.prod(CELL / BOHR))
+    np.testing.assert_allclose(np.diag(p_au.quanta), CELL / BOHR / volume, rtol=1e-9)
 
 
 def test_born_and_piezo_refusals(chain, metal):
@@ -477,13 +483,6 @@ def test_born_and_piezo_refusals(chain, metal):
         f32.calc.get_born_effective_charges(kpts=MESH)
     with pytest.raises(ValueError, match="float64"):
         f32.calc.get_piezoelectric_tensor(kpts=MESH)
-
-
-def test_ts_dispersion_clamped_piezoelectric():
-    chain_ts = _chain(vdw="ts")
-    e_ts = chain_ts.calc.get_piezoelectric_tensor(strain=0.005, kpts=(2, 2, 2), ions="clamped")
-    assert e_ts.tensor.shape == (3, 6)
-    np.testing.assert_allclose(e_ts.clamped, 0.0, atol=1e-3)
 
 
 

@@ -68,6 +68,7 @@ pub const FLOOR: f64 = 2e-8;
 /// `T`): its error is `SHIFT^2`, its points' ratios `SHIFT`, above [`FLOOR`].
 pub const SHIFT: f64 = 1e-6;
 use super::{invalid, xc, Semilocal};
+use crate::frame_clamp::{Clamp, DENSITY_NOISE, KINETIC_NOISE};
 use mandacaru_math::Result;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
@@ -374,13 +375,30 @@ impl<S: Num> D<S> {
             Self::c(0.)
         }
     }
-    /// `max(self, 0)` with the indicator of the unclamped branch (one at zero).
-    fn clamp(self) -> (Self, f64) {
-        if self.v.re() >= 0. {
-            (self, 1.)
-        } else {
-            (Self::c(0.), 0.)
-        }
+    /// `max(self, 0)` of a KINETIC frame density with the indicator of the unclamped branch (one
+    /// at zero), one-sided: a value in `[-noise, 0)` is round-off of a nonnegative quantity, so it
+    /// clamps to zero and keeps its slopes and the indicator one, and a tiny positive value is left
+    /// as it is ([`Clamp::of`]).
+    fn clamp_kinetic(self, noise: f64) -> (Self, f64) {
+        self.clamped(Clamp::of(self.v.re(), noise))
+    }
+    /// The clamp of a frame DENSITY, two-sided: a value within `noise` of zero on either side is
+    /// round-off, so a tiny positive value is set to exactly zero too (the collinear code has no
+    /// minority density there, and the functional's slope in it is not continuous at zero;
+    /// [`Clamp::of_density`]).
+    fn clamp_density(self, noise: f64) -> (Self, f64) {
+        self.clamped(Clamp::of_density(self.v.re(), noise))
+    }
+    fn clamped(self, clamp: Clamp) -> (Self, f64) {
+        let kept = match clamp {
+            Clamp::Open => self,
+            Clamp::Rounded => Self {
+                v: S::c(0.),
+                d: self.d,
+            },
+            Clamp::Cut => Self::c(0.),
+        };
+        (kept, clamp.indicator())
     }
 }
 
@@ -485,10 +503,15 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
     /// The seven arguments of `f` at a point and their slopes in the odd variables (with the
     /// indicators of the density and kinetic clamps).
     fn arguments(&self, at: &At<S>) -> ([D<S>; 7], [[f64; 7]; 3]) {
-        let (up, iu) = ((self.n + at.mu).scale(0.5)).clamp();
-        let (dn, id) = ((self.n - at.mu).scale(0.5)).clamp();
-        let (tu, itu) = ((self.tau + at.gamma).scale(0.5)).clamp();
-        let (td, itd) = ((self.tau - at.gamma).scale(0.5)).clamp();
+        // The frame densities are nonnegative in exact arithmetic: a value within the band of zero,
+        // on either side, is rounding and is set to zero with its slopes kept. The kinetic frame
+        // density has a one-sided band (see `DENSITY_NOISE` and `KINETIC_NOISE`).
+        let noise = DENSITY_NOISE * self.n.v.re().abs();
+        let (up, iu) = ((self.n + at.mu).scale(0.5)).clamp_density(noise);
+        let (dn, id) = ((self.n - at.mu).scale(0.5)).clamp_density(noise);
+        let band = KINETIC_NOISE * self.tau.v.re().abs();
+        let (tu, itu) = ((self.tau + at.gamma).scale(0.5)).clamp_kinetic(band);
+        let (td, itd) = ((self.tau - at.gamma).scale(0.5)).clamp_kinetic(band);
         // The mean of the two branches with nonnegative weights.
         let (wp, wm) = (0.5 * (1. + at.x), 0.5 * (1. - at.x));
         let [uu, ud, dd] =

@@ -6,7 +6,7 @@
 //! The compensation tangents are carried by `Phi[i,a] = sum_at omega T_a conj(V_i)`: with the
 //! shape slopes `dT` it gives the phase term, with `T` the response `Z` of the projections.
 //!
-//! A spinor crystal (SH-F1) has `rows = 2m`, row `i = sigma m + mu`, `D_spin = D` (occupation 1,
+//! A spinor crystal has `rows = 2m`, row `i = sigma m + mu`, `D_spin = D` (occupation 1,
 //! `mult = 1`) and the same algebra. What the second component changes: a bra row `(sigma, mu)`
 //! belongs to the owner of the function `mu` (`owner[i % m]`); the state moved by atom `X` is one
 //! function per component; the projections `C(k)` act identically on both components, so the

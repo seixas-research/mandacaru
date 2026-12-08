@@ -9,7 +9,9 @@
 //! sending end. A rank that panics, fails or ends drops its endpoint, which disconnects every
 //! channel it sends on: a rank waiting for it gets an error naming it, so a failure cannot hang
 //! the group. Sends never block (the channels are unbounded), so a collective in which every
-//! rank sends before it receives cannot deadlock.
+//! rank sends before it receives cannot deadlock. A paired exchange is posted and then taken here,
+//! which the unbounded channels make safe; it is an operation of its own so that a backend whose
+//! sends block carries it out as one `MPI_Sendrecv`.
 
 use crate::transport::{payload_bytes, Channel, Traffic, Transport};
 use mandacaru_math::{Context, Error, Result};
@@ -236,7 +238,7 @@ enum Outcome<R> {
     Failed(String),
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|s| s.to_string())
@@ -299,7 +301,9 @@ impl InProcessRank {
         Ok(())
     }
 
-    fn take(&self, from: usize, kind: Kind) -> Result<Vec<f64>> {
+    /// The next message of rank `from`, counted, with no check of this rank's budget: the caller
+    /// has reserved the room for the payload ([`Transport::sendrecv`]).
+    fn take_reserved(&self, from: usize, kind: Kind) -> Result<Vec<f64>> {
         let message = self.from[from]
             .as_ref()
             .expect("a channel joins every ordered pair of distinct ranks")
@@ -317,14 +321,21 @@ impl InProcessRank {
                 self.rank, message.kind
             )));
         }
-        let bytes = payload_bytes(message.payload.len());
-        // The receiver's own budget must hold the payload too.
-        drop(self.context.reserve(bytes as usize)?);
         let mut traffic = self.traffic.get();
-        traffic.bytes_received += bytes;
+        traffic.bytes_received += payload_bytes(message.payload.len());
         traffic.messages_received += 1;
         self.traffic.set(traffic);
         Ok(message.payload)
+    }
+
+    /// The next message of rank `from`, whose payload the receiver's own budget must hold too.
+    fn take(&self, from: usize, kind: Kind) -> Result<Vec<f64>> {
+        let payload = self.take_reserved(from, kind)?;
+        drop(
+            self.context
+                .reserve(payload_bytes(payload.len()) as usize)?,
+        );
+        Ok(payload)
     }
 }
 
@@ -395,5 +406,18 @@ impl Transport for InProcessRank {
     fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
         self.check_peer(from, "receive from")?;
         self.take(from, Kind::Point(channel))
+    }
+
+    fn sendrecv_on(
+        &self,
+        to: usize,
+        from: usize,
+        channel: Channel,
+        data: &[f64],
+    ) -> Result<Vec<f64>> {
+        self.check_peer(to, "send to")?;
+        self.check_peer(from, "receive from")?;
+        self.post(to, Kind::Point(channel), data)?;
+        self.take_reserved(from, Kind::Point(channel))
     }
 }

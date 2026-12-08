@@ -1,5 +1,5 @@
-//! The two-component linear response of a spinor PAW-LCAO molecule (`dev_plan/TDDFT_PLAN.md`,
-//! T8): Tamm-Dancoff and Casida excitations of a reference whose orbitals are complex spinors (a
+//! The two-component linear response of a spinor PAW-LCAO molecule:
+//! Tamm-Dancoff and Casida excitations of a reference whose orbitals are complex spinors (a
 //! spin-orbit dataset, or noncollinear moments). The kernel is the noncollinear semilocal one
 //! ([`NoncollinearKernel`]: LDA, PBE, PBE+rVV10 and the semilocal part of HSE06) with, for a
 //! screened hybrid, the exchange of the four spin blocks on the screened pair factors and the
@@ -1466,7 +1466,7 @@ pub(super) fn spinor_excitations(
     let operator = Spinor::new(integrals, reference)?;
     // Where both spins flip (or the magnetization is noncollinear), `A + B` and `A - B` have
     // different zero modes; Davidson on the complement of `N` in both did not converge at a
-    // displaced geometry (H3, `dev_plan/DECISIONS.md`, 2026-11-16), so Casida is solved densely
+    // displaced geometry (H3), so Casida is solved densely
     // on the complement of `N` alone ([`dense_casida`]).
     let dense = request.approximation == Approximation::Casida && !operator.closed;
     // The lifted spin-rotation zero modes are no states: each pair is one complex amplitude.

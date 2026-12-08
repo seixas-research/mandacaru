@@ -176,7 +176,7 @@ class Mandacaru(ASEProperties, Calculator):
         from .integrations import measurement_scheme as scheme_options, tapering
 
         self._checkpoint_path, self._resume_path = opts["checkpoint"], opts["resume"]
-        self._checkpoint_every = _native.Session.checkpoint_every(opts["checkpoint_every"], opts["checkpoint"])
+        self._checkpoint_every, self._scf_checkpoint = _native.Session.checkpoint_every(opts["checkpoint_every"], opts["checkpoint"]), _native.Session.scf_checkpoint(self._capabilities.quantum, opts["checkpoint"], opts["checkpoint_every"], opts["resume"])
         self._trotter = opts["trotter"] or self._hva is not None or self._execute_circuits or self._capabilities.solver == "search"
         self._include_singles = opts["include_singles"]
         self._taper = tapering.validate(
@@ -212,9 +212,7 @@ class Mandacaru(ASEProperties, Calculator):
             )
         elif opts["max_steps"] is not None or opts["record"] is not None or opts["screen_insertions"] or opts["proposal_model"] is not None:
             raise ValueError("architecture-search controls require vasqa, valsqa, subspace-vasqa or subspace-valsqa")
-        self._optimizer = self._session.optimizer(
-            opts["optimizer"], opts["precision"], self._execute_circuits, opts["shots"], self._convergence,
-        )
+        self._optimizer = self._session.optimizer(opts["optimizer"], opts["shots"], self._convergence)
         self._geometry = self._attached_atoms = self._force_grid = None
         self.integrals = self.native_reference = self.problem = self._solver_instance = None
         self.result = self.checkpoint = self._resume_lineage = self._basis_report = None
@@ -415,7 +413,7 @@ class Mandacaru(ASEProperties, Calculator):
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             route, arg = self._session.resolve_mean_field_route(
                 geometry.moment_vectors is not None, bool(self._molecular_smearing),
-                self._has_spin_orbit_dataset(geometry), (int(particles[0]), int(particles[1])), self._unrestricted,
+                self._has_spin_orbit_dataset(geometry), (int(particles[0]), int(particles[1])), self._unrestricted, bool(self._scf_checkpoint),
             )
             if route == "spinor_noncollinear":
                 self.native_reference = self.integrals.spinor_kohn_sham_noncollinear(
@@ -426,7 +424,7 @@ class Mandacaru(ASEProperties, Calculator):
                 self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), **self._scf_options, **self._molecular_smearing)
             else:
                 extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
-                self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra)
+                self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra, **self._scf_checkpoint)
         return CalculationResult(
             method=self.method, context=self.context, reference=self.native_reference, integrals=self.integrals,
             mapping=self._mapping, active_space=self._active_spec,
@@ -673,7 +671,7 @@ class Mandacaru(ASEProperties, Calculator):
         if self._save_crystal:
             self.periodic_problem.save(str(self._save_crystal))
         self.context.release_freed_memory()
-        periodic = self.periodic_problem.solve(**self._periodic_options)
+        periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint)
         return CalculationResult(
             method="dft", context=self.context, raw=periodic.snapshot(include_matrices=False),
             periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry, periodic=periodic),
@@ -950,7 +948,7 @@ class Mandacaru(ASEProperties, Calculator):
                 )
             elif self.native_reference is not None and self.method == "dft":
                 if self_consistent:
-                    raise NotImplementedError("self_consistent LR-12 hubbard_response is only implemented for crystals")
+                    raise NotImplementedError("self_consistent hubbard_response is only implemented for crystals")
                 resp = self.native_reference.hubbard_response(self._xc, alphas=alphas_ha, energy_scale=energy_scale, unit=unit)
             else:
                 raise ValueError("hubbard_response requires a converged DFT crystal or molecular PAW-LCAO calculation")

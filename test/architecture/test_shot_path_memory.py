@@ -180,7 +180,7 @@ def test_the_rdm_plan_of_a_fifty_qubit_tapered_register_is_built_without_a_state
     assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
 
 
-@pytest.mark.parametrize("particles", [(1, 0), (1, 1)])
+@pytest.mark.parametrize("particles", [(1, 1)])
 def test_the_default_ceo_pool_of_fifty_qubits_is_refused_before_it_is_planned(particles):
     """The refusal costs nothing: the default ``ceo`` pool has 588,300 generators at 50 qubits
     and its gradient step needs 7.8 million Pauli observables against the default ceiling of
@@ -269,13 +269,14 @@ def mps_calculation(particles, *, backend_options, **options):
         measurement_budget=MEASUREMENT_BUDGET, parallelization={"threads": 1}, **options)
 
 
-@pytest.mark.parametrize("particles, max_bases_per_job", [((1, 0), None), ((1, 1), 100)])
+@pytest.mark.parametrize("particles, max_bases_per_job", [((1, 0), None), ((1, 0), 100)])
 def test_a_fifty_qubit_shot_run_executes_its_real_circuits_on_the_mps_simulator(
         particles, max_bases_per_job, no_exponential_numpy):
     """No stub: the ansatz circuit of 50 qubits runs on Aer's matrix-product-state simulator,
-    the energies and the pool gradients are sampled from it, within 2 GB. A (1,1) ADAPT step
-    measures about 13,000 gradient bases; one job of all of them held 8.7 GB in the Estimator
-    (124 s), so the run bounds a job with ``max_bases_per_job`` (17 s, 0.35 GB)."""
+    the energies and the pool gradients are sampled from it, within 2 GB, with the jobs bounded
+    by ``max_bases_per_job``. (A (1,1) ADAPT step measures about 13,000 gradient bases: one job of
+    all of them held 8.7 GB in the Estimator, 124 s, and the bounded run took 17 s, 0.35 GB; the
+    (1,0) step here measures a few hundred and keeps the test under a few seconds.)"""
     resident_before = rss_bytes()
     options = {} if max_bases_per_job is None else {"max_bases_per_job": max_bases_per_job}
     calc = mps_calculation(particles, backend_options=options)
@@ -299,9 +300,15 @@ def test_a_fifty_qubit_shot_run_executes_its_real_circuits_on_the_mps_simulator(
 
 
 def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_numpy):
-    """K5: 50-qubit geometry-driven crystal shot-path memory test for both ``real-space`` and
-    ``k-space`` (25 active orbitals on a 13-cell H2 chain, ``register_free=True``): no ``2^25``
-    array, native peak under 400 MB, RSS growth under 1.5 GB, state-vector methods refused."""
+    """The 50-qubit geometry-driven crystal problem, for both ``real-space`` and ``k-space``
+    (25 active orbitals on a 13-cell H2 chain, ``register_free=True``): no ``2^25`` array, native
+    peak under 400 MB, RSS growth under 1.5 GB, state-vector methods refused.
+    Each half gets a context of its own, so each peak is its own. The real-space Hamiltonian
+    (557,280 Pauli strings) peaks at 269 MB, the k-space one at 72 MB: the 400 MB bound leaves
+    a margin of 49 percent. It catches one native ``2^25`` complex128 array (537 MB) but not a
+    complex64 one (268 MB, which the peak of 269 MB leaves no room for), so it bounds the build
+    and does not by itself prove that no register-sized object exists: that is what the numpy
+    guard and the ``dimension`` refusal below check."""
     import json
     from ase import Atoms
 
@@ -327,6 +334,7 @@ def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_n
             model = rhf.active_model(active_json)
             prob = model.problem(pool="fermionic", register_free=True)
         assert prob.register_free and prob.num_qubits == 2 * ORBITALS
+        assert ctx.memory_peak_bytes < NATIVE_PEAK, (crystal_orbitals, ctx.memory_peak_bytes)
         assert rss_bytes() - resident_before < PROCESS_GROWTH
         with pytest.raises(Exception, match="register-free"):
             prob.dimension

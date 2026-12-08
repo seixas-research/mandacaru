@@ -1,4 +1,4 @@
-//! The spinor frame of the crystal force (CS-3): the one place where a scalar description of a
+//! The spinor frame of the crystal force: the one place where a scalar description of a
 //! crystal becomes the doubled frame the engine contracts a spinor in.
 //!
 //! The spinor Hamiltonian of a k-point is, in the spin-major basis (`alpha` block first),

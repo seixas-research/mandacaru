@@ -1,5 +1,5 @@
 //! State-wise first-choice likelihood, native Adam, and held-out ranking of the two proposal
-//! kinds of VALSQA's decision A: the pairwise ranker ([`super::ranker`]) and the graph network.
+//! kinds of VALSQA's learned proposals: the pairwise ranker ([`super::ranker`]) and the graph network.
 //!
 //! Readiness is judged within states: a kind's pooled within-state Spearman correlation must exceed
 //! the gradient's by 0.05, and it must beat the gradient in most held-out groups. Among the kinds

@@ -33,12 +33,20 @@ use super::{
 };
 use crate::invalid;
 use mandacaru_math::{kernels, kernels::ShellImages, product, Buffer, Context, Error, Result};
+use mandacaru_transport::Ranks;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    ops::Range,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
 };
+
+/// The most chunks of a sphere's rule a rank forms in one window of a group's formation.
+const WINDOW_CHUNKS: usize = 8;
 
 /// A strain direction: `E_ab` multiplies `d / d eps_ab`.
 pub type Direction = [[f64; 3]; 3];
@@ -74,6 +82,29 @@ impl ProjectionTable {
     /// Forms the blocks of the value (`derivatives` contains `None`) and of the derivative along
     /// each listed axis. Projectors of one atom with the same cutoff share one sphere.
     pub fn new(
+        ctx: &Context,
+        shells: &Shells,
+        lattice: &Matrix3<f64>,
+        projectors: &[Projector],
+        derivatives: &[Option<usize>],
+    ) -> Result<Self> {
+        Self::new_on(
+            Ranks::whole(),
+            ctx,
+            shells,
+            lattice,
+            projectors,
+            derivatives,
+        )
+    }
+
+    /// The table, formed by the ranks of a group together: the chunks of each sphere's rule are
+    /// the units, a rank forms a contiguous block of every window of them and receives the
+    /// others' blocks, and every rank adds all of them in chunk order, as one process does, so
+    /// the table is the one-process table by bits. Every rank holds it whole (every k-point reads
+    /// all of it). Collective on a group.
+    pub(crate) fn new_on(
+        ranks: Ranks<'_>,
         ctx: &Context,
         shells: &Shells,
         lattice: &Matrix3<f64>,
@@ -138,7 +169,15 @@ impl ProjectionTable {
             }
             let mut columns =
                 ctx.allocate::<Complex64>(product(&[members.len(), CHUNK_POINTS])?)?;
-            for range in sphere.chunks(CHUNK_POINTS) {
+            let images: Vec<Vec<[f64; 3]>> =
+                group.shells.iter().map(|t| t.images.clone()).collect();
+            // One chunk of the rule: its projector columns, then the block of every
+            // `(shell, derivative)` in that order, each handed to `sink` with the shell's position
+            // and the slot of the derivative. A chunk's blocks are the sum over its points alone.
+            let sweep = |range: Range<usize>,
+                         columns: &mut Buffer<Complex64>,
+                         sink: &mut dyn FnMut(usize, usize, &[Complex64]) -> Result<()>|
+             -> Result<()> {
                 let points = sphere.points(range.clone());
                 let weights = sphere.weights(range.clone());
                 let n = weights.len();
@@ -149,9 +188,9 @@ impl ProjectionTable {
                         *value *= *w;
                     }
                 }
-                for (shell, table) in near_shells.iter().zip(&mut group.shells) {
+                for (s, (shell, images)) in near_shells.iter().zip(&images).enumerate() {
                     let spline = shell.radial.spline(shell.l)?;
-                    let unit = vec![Complex64::new(1., 0.); table.images.len()];
+                    let unit = vec![Complex64::new(1., 0.); images.len()];
                     for derivative in derivatives {
                         let slot = derivative.map_or(0, |a| a + 1);
                         let block = kernels::bloch_project(
@@ -159,7 +198,7 @@ impl ProjectionTable {
                             &ShellImages {
                                 xyz: points,
                                 center: shell.center,
-                                images: &table.images,
+                                images,
                                 phases: &unit,
                                 support: shell.radial.support(),
                                 spline: &spline,
@@ -168,11 +207,103 @@ impl ProjectionTable {
                             },
                             slice,
                         )?;
-                        let to = table.blocks[slot]
+                        sink(s, slot, block.as_slice())?;
+                    }
+                }
+                Ok(())
+            };
+            let ranges: Vec<Range<usize>> = sphere.chunks(CHUNK_POINTS).collect();
+            if ranks.is_whole() {
+                for range in ranges {
+                    sweep(range, &mut columns, &mut |s, slot, block| {
+                        let to = group.shells[s].blocks[slot]
                             .as_mut()
                             .ok_or_else(|| invalid("a projection block was not allocated"))?;
-                        for (x, y) in to.as_mut_slice().iter_mut().zip(block.as_slice()) {
+                        for (x, y) in to.as_mut_slice().iter_mut().zip(block) {
                             *x += y;
+                        }
+                        Ok(())
+                    })?;
+                }
+            } else {
+                // The numbers of one chunk's blocks, in the order `sweep` hands them out.
+                let mut per_chunk = 0usize;
+                for table in &group.shells {
+                    for derivative in derivatives {
+                        let slot = derivative.map_or(0, |a| a + 1);
+                        let size = table.blocks[slot]
+                            .as_ref()
+                            .map_or(0, |b| b.as_slice().len());
+                        per_chunk = size
+                            .checked_mul(2)
+                            .and_then(|n| n.checked_add(per_chunk))
+                            .ok_or(Error::Overflow)?;
+                    }
+                }
+                if per_chunk > 0 {
+                    // The chunks of a window are formed by the ranks together, a contiguous block
+                    // each, and every rank receives all of their blocks: a rank's window is cut to
+                    // what the gathered blocks of the group may take of the free memory, and the
+                    // ranks agree on it.
+                    let free = ctx.free_budget_bytes() / 4;
+                    let gathered = product(&[ranks.size(), 8, per_chunk])?;
+                    let window =
+                        ranks.smallest((free / gathered.max(1)).clamp(1, WINDOW_CHUNKS))?;
+                    // The packed blocks of a window, held once for the largest window (the
+                    // first), and the headroom for the blocks of every rank that the exchange
+                    // reserves inside: the ranks agree on both before the first exchange, so one
+                    // that cannot take them refuses on every rank with the same error instead of
+                    // leaving the others waiting at the exchange.
+                    let first = ranges
+                        .chunks(window * ranks.size())
+                        .next()
+                        .map_or(0, <[_]>::len);
+                    let own_most = ranks.block(0..first).len();
+                    let word = std::mem::size_of::<f64>();
+                    let staged = ranks
+                        .hold(product(&[own_most + first, per_chunk])?)
+                        .and_then(|held| match held {
+                            Some(mut held) => {
+                                held.shrink_to(product(&[own_most, per_chunk, word])?)?;
+                                Ok(Some(held))
+                            }
+                            None => Ok(None),
+                        });
+                    let _held = ranks.together(staged)?;
+                    for tasks in ranges.chunks(window * ranks.size()) {
+                        let own = ranks.block(0..tasks.len());
+                        let mut packed = Vec::with_capacity(own.len() * per_chunk);
+                        for range in &tasks[own] {
+                            sweep(range.clone(), &mut columns, &mut |_, _, block| {
+                                packed.extend(block.iter().flat_map(|z| [z.re, z.im]));
+                                Ok(())
+                            })?;
+                        }
+                        let window_blocks = ranks.exchange(&packed)?;
+                        drop(packed);
+                        for part in window_blocks.parts() {
+                            if part.len() % per_chunk != 0 {
+                                return Err(invalid(
+                                    "a rank's projection blocks ended inside a chunk",
+                                ));
+                            }
+                            for chunk in part.chunks(per_chunk) {
+                                let mut at = 0;
+                                for table in &mut group.shells {
+                                    for derivative in derivatives {
+                                        let slot = derivative.map_or(0, |a| a + 1);
+                                        let to = table.blocks[slot].as_mut().ok_or_else(|| {
+                                            invalid("a projection block was not allocated")
+                                        })?;
+                                        for (x, y) in
+                                            to.as_mut_slice().iter_mut().zip(chunk[at..].chunks(2))
+                                        {
+                                            *x += Complex64::new(y[0], y[1]);
+                                        }
+                                        at += 2 * to.as_slice().len();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -282,6 +413,8 @@ pub struct SetupTables {
     spin_orbit: OnceLock<ProjectionTable>,
     forming: Mutex<()>,
     spheres: SphereCache,
+    /// The ranks the tables serve: one process unless declared ([`SetupTables::serve`]).
+    served: AtomicUsize,
 }
 
 impl Default for SetupTables {
@@ -297,6 +430,7 @@ impl SetupTables {
             spin_orbit: OnceLock::new(),
             forming: Mutex::new(()),
             spheres: SphereCache::new(),
+            served: AtomicUsize::new(1),
         }
     }
 
@@ -308,7 +442,27 @@ impl SetupTables {
         lattice: &Matrix3<f64>,
         spheres: &[ShortRange<'_>],
     ) -> Result<&[SphereTable]> {
-        self.spheres.tables(ctx, shells, lattice, spheres)
+        self.short_range_as(Formation::Lazy, ctx, shells, lattice, spheres)
+    }
+
+    /// [`SetupTables::short_range`], formed as `formation` says.
+    pub(crate) fn short_range_as(
+        &self,
+        formation: Formation<'_>,
+        ctx: &Context,
+        shells: &Shells,
+        lattice: &Matrix3<f64>,
+        spheres: &[ShortRange<'_>],
+    ) -> Result<&[SphereTable]> {
+        let served = self.served.load(Ordering::Acquire);
+        self.spheres
+            .tables(served, formation, ctx, shells, lattice, spheres)
+    }
+
+    /// Declares that these tables serve a group of `ranks`: a table not formed yet is formed only
+    /// together ([`Formation::Together`]), a lazy request raises.
+    pub(crate) fn serve(&self, ranks: Ranks<'_>) {
+        self.served.store(ranks.size(), Ordering::Release);
     }
 
     /// The table of the scalar projectors, with the value and the three derivatives.
@@ -319,9 +473,22 @@ impl SetupTables {
         lattice: &Matrix3<f64>,
         projectors: &[Projector],
     ) -> Result<&ProjectionTable> {
+        self.scalar_as(Formation::Lazy, ctx, shells, lattice, projectors)
+    }
+
+    /// [`SetupTables::scalar`], formed as `formation` says.
+    pub(crate) fn scalar_as(
+        &self,
+        formation: Formation<'_>,
+        ctx: &Context,
+        shells: &Shells,
+        lattice: &Matrix3<f64>,
+        projectors: &[Projector],
+    ) -> Result<&ProjectionTable> {
         Self::table(
             &self.scalar,
-            &self.forming,
+            (&self.forming, self.served.load(Ordering::Acquire)),
+            formation,
             ctx,
             shells,
             lattice,
@@ -339,7 +506,8 @@ impl SetupTables {
     ) -> Result<&ProjectionTable> {
         Self::table(
             &self.spin_orbit,
-            &self.forming,
+            (&self.forming, self.served.load(Ordering::Acquire)),
+            Formation::Lazy,
             ctx,
             shells,
             lattice,
@@ -347,10 +515,12 @@ impl SetupTables {
         )
     }
 
-    /// Formed under the lock, so that k-point lanes asking at once form it once.
+    /// Formed under the lock, so that k-point lanes asking at once form it once. `served` is
+    /// the number of ranks the cache serves ([`SetupTables::serve`]).
     fn table<'a>(
         slot: &'a OnceLock<ProjectionTable>,
-        forming: &Mutex<()>,
+        (forming, served): (&Mutex<()>, usize),
+        formation: Formation<'_>,
         ctx: &Context,
         shells: &Shells,
         lattice: &Matrix3<f64>,
@@ -361,8 +531,10 @@ impl SetupTables {
         }
         let _forming = forming.lock().unwrap_or_else(|e| e.into_inner());
         if slot.get().is_none() {
+            formation.permits(served, "the projection table")?;
             let _stage = ctx.stage("projection tables");
-            let table = ProjectionTable::new(
+            let table = ProjectionTable::new_on(
+                formation.ranks(),
                 ctx,
                 shells,
                 lattice,
@@ -373,5 +545,197 @@ impl SetupTables {
         }
         slot.get()
             .ok_or_else(|| invalid("the projection table was not formed"))
+    }
+}
+
+/// How a table of [`SetupTables`] may be formed when it is asked for and does not exist yet. One
+/// process forms it on the spot ([`Formation::Lazy`]). The ranks of a group form it together,
+/// every rank forming a block of its chunks and receiving the others', so a group forms it only
+/// where every rank asks in the same order ([`Formation::Together`], the providers' `prepare`,
+/// with the group); a lazy request on a group (a cache [served](SetupTables::serve) to more than
+/// one rank) raises, by name, instead of making every rank form the whole table alone (the
+/// replication this split removes) or waiting for peers that never ask.
+#[derive(Clone, Copy)]
+pub(crate) enum Formation<'r> {
+    Lazy,
+    Together(Ranks<'r>),
+}
+
+impl<'r> Formation<'r> {
+    /// The ranks the table is formed on.
+    pub(crate) fn ranks(self) -> Ranks<'r> {
+        match self {
+            Formation::Lazy => Ranks::whole(),
+            Formation::Together(ranks) => ranks,
+        }
+    }
+
+    /// Raises when the cache serves a group of `served` ranks and the table may not be formed
+    /// together here.
+    pub(crate) fn permits(self, served: usize, table: &str) -> Result<()> {
+        if matches!(self, Formation::Lazy) && served > 1 {
+            return Err(invalid(format!(
+                "{table} of a group of {served} ranks is formed by all the ranks together, \
+                 before the first k-point reads it; a rank asked for it alone"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::shells::{Radial, Shell};
+    use mandacaru_math::Reservation;
+    use mandacaru_transport::{Channel, InProcess, InProcessRank, Traffic, Transport};
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    /// A rank that takes all but `leave` bytes of its free memory the first time it talks to its
+    /// peers, which is after the table has reserved its blocks and before it reserves the packed
+    /// blocks of its first window.
+    struct Squeezed<'a> {
+        inner: &'a InProcessRank,
+        leave: Option<usize>,
+        held: RefCell<Option<Reservation>>,
+    }
+
+    impl Squeezed<'_> {
+        fn squeeze(&self) -> Result<()> {
+            if let Some(leave) = self.leave {
+                let mut held = self.held.borrow_mut();
+                if held.is_none() {
+                    let ctx = self.inner.context();
+                    *held = Some(ctx.reserve(ctx.free_budget_bytes().saturating_sub(leave))?);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Transport for Squeezed<'_> {
+        fn rank(&self) -> usize {
+            self.inner.rank()
+        }
+        fn size(&self) -> usize {
+            self.inner.size()
+        }
+        fn context(&self) -> &Context {
+            self.inner.context()
+        }
+        fn traffic(&self) -> Traffic {
+            self.inner.traffic()
+        }
+        fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
+            self.squeeze()?;
+            self.inner.broadcast(root, data)
+        }
+        fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+            self.squeeze()?;
+            self.inner.all_gather(local)
+        }
+        fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+            self.inner.send_on(to, channel, data)
+        }
+        fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
+            self.inner.receive_on(from, channel)
+        }
+        fn sendrecv_on(
+            &self,
+            to: usize,
+            from: usize,
+            channel: Channel,
+            data: &[f64],
+        ) -> Result<Vec<f64>> {
+            self.inner.sendrecv_on(to, from, channel, data)
+        }
+    }
+
+    /// An atom in the middle of a cubic cell with an `s` and a `p` function and four projectors.
+    fn atom(ctx: &Context) -> (Shells, Vec<Projector>, Matrix3<f64>) {
+        let r: Vec<f64> = (1..=48).map(|i| 0.1 * f64::from(i)).collect();
+        let values: Vec<f64> = r.iter().map(|x| x * (-x).exp()).collect();
+        let radial = Arc::new(Radial::new(ctx, &r, &values, None).unwrap());
+        let center = [4.; 3];
+        let shell = |l: usize, ms: Vec<i32>, rows: Vec<usize>| Shell {
+            center,
+            l,
+            ms,
+            rows,
+            radial: radial.clone(),
+        };
+        let shells = Shells::new(vec![
+            shell(0, vec![0], vec![0]),
+            shell(1, vec![-1, 0, 1], vec![1, 2, 3]),
+        ])
+        .unwrap();
+        let projectors = [(0, 0), (1, -1), (1, 0), (1, 1)]
+            .map(|(l, m)| Projector {
+                atom: 0,
+                l,
+                m,
+                index: 0,
+                center,
+                r_cut: 3.,
+                radial: radial.clone(),
+            })
+            .to_vec();
+        (shells, projectors, Matrix3::identity() * 8.)
+    }
+
+    /// The table of that atom formed by two ranks, the second of which keeps `leave` bytes of
+    /// its free memory once it starts to talk to the first. Each rank's outcome.
+    fn formed_by_two(leave: Option<usize>) -> Vec<Result<usize>> {
+        InProcess::new(2, 1 << 30)
+            .unwrap()
+            .with_ranks_per_node(1)
+            .unwrap()
+            .run(|rank| {
+                let ctx = rank.context();
+                let (shells, projectors, lattice) = atom(ctx);
+                let squeezed = Squeezed {
+                    inner: rank,
+                    leave: leave.filter(|_| rank.rank() == 1),
+                    held: RefCell::new(None),
+                };
+                let table = ProjectionTable::new_on(
+                    Ranks::on(&squeezed),
+                    ctx,
+                    &shells,
+                    &lattice,
+                    &projectors,
+                    &[None, Some(0), Some(1), Some(2)],
+                );
+                Ok(table.map(|table| table.groups.len()))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rank_short_of_memory_for_the_packed_blocks_refuses_on_every_rank_by_name() {
+        let roomy = formed_by_two(None);
+        assert!(
+            roomy.iter().all(|table| matches!(table, Ok(1))),
+            "{roomy:?}"
+        );
+        // Rank 1 is left a few kilobytes (the agreement between the ranks takes a few bytes)
+        // where the packed blocks of a window are reserved, far under what they take: it is
+        // refused there, before the exchange, and rank 0, which has the room, returns the same
+        // refusal by name instead of waiting at the exchange for a rank that has gone.
+        let short = formed_by_two(Some(4096));
+        let rooms: Vec<(usize, usize)> = short
+            .iter()
+            .enumerate()
+            .map(|(rank, table)| match table {
+                Err(Error::Budget {
+                    requested,
+                    available,
+                }) => (*requested, *available),
+                other => panic!("rank {rank}: expected a Budget refusal, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(rooms[0], rooms[1], "the ranks were refused different rooms");
+        assert!(rooms[1].1 <= 4096 && rooms[1].0 > 4096, "{rooms:?}");
     }
 }

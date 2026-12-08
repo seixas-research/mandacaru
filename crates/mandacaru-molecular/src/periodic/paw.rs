@@ -1,5 +1,4 @@
-//! Stage 4a of the Bloch methods: the PAW-LCAO supercell from the crystal setup
-//! (`BLOCH_VQE_PLAN.md`, Stage 4 design 4B).
+//! The PAW-LCAO supercell of the Bloch methods, from the crystal setup.
 //!
 //! The `n1 x n2 x n3` supercell of a Gamma-centered mesh is built from the crystal's own
 //! [`PeriodicSetup`] at that mesh, so every PAW fact (datasets, filtered shells, projectors,
@@ -30,10 +29,9 @@
 //! engine takes the list of `N`). [`PawSupercell::unfold`] is the
 //! inverse at a mesh point,
 //! `X(k) = sum_{R'} e^{-ik.(R - R')} X_{R mu, R' nu}` for any `R` (the blocks depend on `R - R'`
-//! only), the gate S4-2 of the plan: the crystal's `S(k)` and `fixed(k)` recovered from the
-//! supercell blocks to 1e-12.
+//! only): the crystal's `S(k)` and `fixed(k)` are recovered from the supercell blocks to 1e-12.
 //!
-//! Stage 4b builds the Hamiltonian of the quantum methods on it
+//! The Hamiltonian of the quantum methods is built on it
 //! ([`MolecularIntegrals::paw_supercell`]):
 //! - the one-body operator `h(k)` is the crystal's bare operator
 //!   ([`mandacaru_periodic::solver::bare_hamiltonian`]: `fixed(k)`, the field of the Gaussian ions on
@@ -43,7 +41,7 @@
 //!   ([`mandacaru_periodic::wannier::downfold::basis`]), factored by the pivoted Cholesky;
 //! - the constants are the crystal's ion-ion energy per cell (`eion + ion_constant`) times the
 //!   cells, and the Madelung term `1/2 N_e v_M` of the supercell (the exchange's `G = 0`, as on
-//!   the hydrogen-like supercell of Stage 1).
+//!   the hydrogen-like supercell).
 //!
 //! The dataset coupling in `fixed(k)` is screened by the reference atom (Kohn-Sham); `h` takes
 //! the molecular PAW Hartree-Fock one-center operator in its place
@@ -139,7 +137,7 @@ pub enum HamiltonianKind {
     AllElectronMolecule,
     /// A PAW-LCAO molecule (`molecular::paw`).
     PawMolecule,
-    /// The hydrogen-like atomic orbital supercell of Stage 1 (`molecular::periodic`).
+    /// The hydrogen-like atomic orbital supercell (`molecular::periodic`).
     Hao,
     /// The PAW-LCAO supercell of the crystal setup (this module).
     PawSupercell,
@@ -505,7 +503,7 @@ fn fold_spinor_to_mesh(
 /// The explicit derivative (`dE/dtau`, Hartree/Bohr, per primitive atom, every image moving
 /// with it) of the PAW-LCAO supercell's one-body energy `tr(P h) - tr(W S) + E_ions` at the
 /// fixed raw-AO density `density` and energy-weighted density `weighted` of the supercell of
-/// `mesh` on `setup` (Bloch-VQE stage 6a, [`mandacaru_periodic::response::supercell`]): the
+/// `mesh` on `setup` ([`mandacaru_periodic::response::supercell`]): the
 /// crystal's force engines at the mesh points (one point of each pair),
 /// term by term. The two-body terms are not in it.
 pub fn one_body_gradient(
@@ -1184,7 +1182,7 @@ pub fn per_cell(
 /// Refuses, by name, a reference whose Fermi level is degenerate on the supercell's mesh (a
 /// metal on this mesh: the lowest empty level of a channel within
 /// [`crate::frame::DEGENERACY_TOLERANCE`] of its highest occupied one), whose
-/// orbital response has vanishing denominators (Bloch-VQE stage 6a, G7).
+/// orbital response has vanishing denominators.
 pub fn require_gap(state: &crate::MeanField) -> Result<()> {
     // A spinor state has one channel of spinors and may keep the request's per-spin counts.
     let spinor = state.method == SpinRep::Spinor;
@@ -1733,7 +1731,7 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
     for point in &mut built {
         point.weight = 1. / count as f64;
     }
-    crystal.points = pairing.expand(built, |source, index| {
+    crystal.list_points(pairing.expand(built, |source, index| {
         conjugation.point(
             ctx,
             source,
@@ -1741,7 +1739,7 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
             cartesian[index],
             1. / count as f64,
         )
-    })?;
+    })?)?;
     let placed = crystal.points.len() == count
         && crystal
             .points
@@ -1788,8 +1786,8 @@ fn mesh_pairing(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
 pub const SUPERCELL_CHOLESKY_TOLERANCE: f64 = 1e-8 / mandacaru_math::units::HARTREE_TO_EV;
 
 impl MolecularIntegrals {
-    /// The PAW-LCAO supercell Hamiltonian of the Gamma-centered `mesh` of the crystal `setup`
-    /// (`BLOCH_VQE_PLAN.md` Stage 4b): the bare one-body operator and the overlap folded from the
+    /// The PAW-LCAO supercell Hamiltonian of the Gamma-centered `mesh` of the crystal `setup`:
+    /// the bare one-body operator and the overlap folded from the
     /// crystal's per-k blocks, the PAW two-body integrals of the Lowdin functions with the
     /// periodic kernel factored by the pivoted Cholesky (`cholesky`: its tolerance, by default
     /// [`SUPERCELL_CHOLESKY_TOLERANCE`]), and the
@@ -2348,6 +2346,7 @@ fn solve_supercell_ks(
         candidate,
         workspace,
         Some((functional, scale * result.terms[1], scale * result.terms[2])),
+        None,
         None,
         None,
     )?;

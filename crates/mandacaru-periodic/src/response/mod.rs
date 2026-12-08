@@ -1,4 +1,4 @@
-//! The force and the stress of a converged crystal, from the crystal itself (CF-7, AS-11).
+//! The force and the stress of a converged crystal, from the crystal itself.
 //!
 //! The engines ([`gradient`](super::gradient), [`stress_terms`](super::stress_terms)) differentiate
 //! the discretized free energy of the SCF crystal given the Rust setup of the same structure. This
@@ -33,7 +33,7 @@ use super::{
     },
     invalid,
     point_group::PointGroup,
-    ranks::{Distributed, Ranks, SharedState},
+    ranks::{Distributed, SharedState},
     scope::{check_request, Derivative},
     setup::{
         projection_table::SetupTables,
@@ -47,6 +47,7 @@ use super::{
     Crystal, PeriodicResult,
 };
 use mandacaru_math::{product, storage::MatrixSource, Error, Result};
+use mandacaru_transport::Ranks;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod setup;
@@ -94,6 +95,7 @@ fn belongs(c: &Crystal, r: &PeriodicResult) -> Result<()> {
 /// The converged bands as the engine's state: all bands of every `(spin, k)`, occupations per
 /// spin channel. Refuses a state that did not converge.
 fn state(c: &Crystal, r: &PeriodicResult) -> Result<State> {
+    c.require_listed_share()?;
     if !r.converged {
         return Err(Error::Unsupported(
             "crystal forces and stress need a converged SCF: the derivative is first order in \
@@ -242,6 +244,7 @@ impl Response {
     /// projections and the averaging over `group`.
     fn with_provider<T>(
         &self,
+        ranks: Ranks<'_>,
         c: &Crystal,
         r: &PeriodicResult,
         group: Option<PointGroup>,
@@ -261,6 +264,8 @@ impl Response {
         )?
         .with_scf(c, r.options.clone())?
         .with_projections(self.projections.clone());
+        // The tables of a group are formed by all of its ranks together, at `prepare`.
+        self.projections.serve(ranks);
         if c.spinor {
             provider = provider.with_spin_orbit(&so_projectors, &so_couplings)?;
         }
@@ -276,7 +281,9 @@ impl Response {
     ) -> Result<&Frozen<Fields>> {
         match self.frozen.get() {
             Some(frozen) => Ok(frozen),
-            None => self.with_provider(c, r, None, |provider| self.frozen(ranks, c, r, provider)),
+            None => self.with_provider(ranks, c, r, None, |provider| {
+                self.frozen(ranks, c, r, provider)
+            }),
         }
     }
 
@@ -287,9 +294,9 @@ impl Response {
         r: &PeriodicResult,
         group: Option<PointGroup>,
     ) -> Result<Breakdown> {
-        ranks.agree(&c.share)?;
+        c.agree(ranks)?;
         let _stage = c.context.stage("crystal forces");
-        self.with_provider(c, r, group, |provider| {
+        self.with_provider(ranks, c, r, group, |provider| {
             check_request(&provider.layout().request, Derivative::Force)?;
             contract_forces_on(provider, ranks, self.frozen(ranks, c, r, provider)?)
         })
@@ -318,7 +325,7 @@ impl Response {
         entries: Option<Directions>,
         frozen: Option<&Frozen<Fields>>,
     ) -> Result<Stress> {
-        ranks.agree(&c.share)?;
+        c.agree(ranks)?;
         belongs(c, r)?;
         crate::scope::stress(c)?;
         let _held = reserve_state(c)?;
@@ -453,7 +460,7 @@ impl Response {
         r: &PeriodicResult,
         damage: &Damage<'_>,
     ) -> Result<Frozen<Fields>> {
-        self.with_provider(c, r, None, |provider| {
+        self.with_provider(Ranks::whole(), c, r, None, |provider| {
             let mut frozen =
                 crate::gradient::freeze(provider, self.state(c, r)?, c.hubbard_hook())?;
             damage(provider, &mut frozen)?;
@@ -473,7 +480,7 @@ pub fn forces_damaged(
 ) -> Result<Vec<[f64; 3]>> {
     let response = Response::new(c)?;
     let frozen = response.damaged(c, r, damage)?;
-    response.with_provider(c, r, own_group(c), |provider| {
+    response.with_provider(Ranks::whole(), c, r, own_group(c), |provider| {
         check_request(&provider.layout().request, Derivative::Force)?;
         Ok(contract_forces(provider, &frozen)?.forces())
     })

@@ -1,6 +1,6 @@
-//! The one-center screened terms of the periodic hybrid (W-E4P / P2) as a model, without a
+//! The one-center screened terms of the periodic hybrid as a model, without a
 //! crystal: the complex harmonics as a rotation of the real ones, the species tables of the
-//! record against the pinned oxygen terms of the molecular code, the energy and the operators
+//! record as one physical object in both projector bases, the energy and the operators
 //! of `SphereModel` against the older `onecenter_hybrid::Hybrid` evaluator fed with the rotated
 //! tensor, the operators as the derivative of the energy, and the controls that a wrong
 //! convention fails these gates.
@@ -10,11 +10,15 @@ use crate::periodic_screened_onecenter_spinor_support;
 use crate::periodic_screened_onecenter_support;
 
 use mandacaru_math::{angular, Context, C64};
-use mandacaru_paw::{onecenter::Basis, onecenter_hybrid::Hybrid, onecenter_hybrid::HybridAtom};
+use mandacaru_paw::{
+    onecenter::Basis, onecenter_hybrid::Hybrid, onecenter_hybrid::HybridAtom, pair_tables::layout,
+    screened_atom::screened, screened_atom::ScreenedAtom, species_tables::SpeciesTables,
+};
 use mandacaru_periodic::{
     screened_augmentation::OneCenter, screened_onecenter::harmonic_rotation,
     screened_onecenter::Species, screened_onecenter::Sphere, screened_onecenter::SphereModel,
 };
+use nalgebra::DMatrix;
 use periodic_screened_onecenter_spinor_support::remainder;
 use periodic_screened_onecenter_support::*;
 
@@ -48,47 +52,114 @@ fn the_complex_harmonics_are_a_unitary_rotation_of_the_real_ones() {
     assert!(worst < 1e-13);
 }
 
-#[test]
-fn the_species_tables_of_the_record_reproduce_the_pinned_oxygen_terms() {
-    // Pins of the E4 log, section 'What is in Rust now' (pbe-sr oxygen, omega 0.11, raw basis),
-    // taken from the molecular adapter's tables: the same radial code on the same waves.
-    // The frozen short-range exchange (constant, V) was re-pinned on 2026-11-10, when its smooth
-    // side began to carry the dataset's smooth core (the grid's density): constant 0.1761248251
-    // -> 0.1761542582, |V_s| 1.96921590 -> 1.96918449, |V_p| 4.63398732 -> 4.63390392 (PAW
-    // migration log). Delta W^SR does not read the core and is unchanged.
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    let (atom, projectors) = terms(&ctx, "pbe-sr", "O", Basis::Raw);
-    let p = projectors.len();
-    let mut frobenius = 0f64;
+/// The terms of the record's oxygen (pbe-sr, omega 0.11) in one projector basis, and the
+/// reference density matrix of the species in that basis, in the projector layout.
+fn oxygen(ctx: &Context, basis: Basis) -> (ScreenedAtom, DMatrix<f64>) {
+    let record = read(ctx, "pbe-sr", "O");
+    let tables = SpeciesTables::from_record(ctx, &record, basis).unwrap();
+    let view = tables.view();
+    let projectors = layout(&view);
+    let atom = screened(ctx, &view, &projectors, OMEGA).unwrap();
+    let reference = DMatrix::from_fn(projectors.len(), projectors.len(), |a, b| {
+        let (pa, pb) = (&projectors[a], &projectors[b]);
+        if pa.channel == pb.channel && pa.m == pb.m {
+            view.channels[pa.channel].reference[(pa.radial, pb.radial)]
+        } else {
+            0.
+        }
+    });
+    (atom, reference)
+}
+
+/// `Delta W^SR` as `sum_k w_k F_k (x) F_k` read two ways: the Frobenius norm of the tensor from
+/// the overlaps of its factors, and from its weights alone (the factors are orthonormal
+/// eigenvectors of the pair tensor, so the norm is `sqrt(sum w^2)`).
+fn tensor_norms(atom: &ScreenedAtom) -> (f64, f64) {
+    let mut overlaps = 0f64;
     for (a, wa) in atom.factors.iter().zip(&atom.weights) {
         for (b, wb) in atom.factors.iter().zip(&atom.weights) {
             let overlap: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-            frobenius += wa * wb * overlap * overlap;
+            overlaps += wa * wb * overlap * overlap;
         }
     }
-    let frobenius = frobenius.sqrt();
-    let block = |l: usize| -> f64 {
-        let mut sum = 0.;
-        for (i, a) in projectors.iter().enumerate() {
-            for (j, b) in projectors.iter().enumerate() {
-                if a.l == l && b.l == l && a.m == b.m {
-                    sum += atom.v[(i, j)].powi(2);
-                }
-            }
-        }
-        // The block of one m: the E4 entry quotes it per (l, m).
-        (sum / (2 * l + 1) as f64).sqrt()
-    };
-    println!(
-        "O pbe-sr raw: p {p}, |Delta W^SR| {frobenius:.10}, constant {:.10}, |V_s| {:.8} |V_p| {:.8}",
-        atom.constant,
-        block(0),
-        block(1)
+    let weights: f64 = atom.weights.iter().map(|w| w * w).sum();
+    (overlaps.sqrt(), weights.sqrt())
+}
+
+/// The three one-center terms of the hybrid at the density matrix `d`: the pair term
+/// `(1/2) D . Delta W^SR . D`, the one-body term `V . D` and the constant.
+fn one_center_terms(atom: &ScreenedAtom, d: &DMatrix<f64>) -> [f64; 3] {
+    let dot = |m: &DMatrix<f64>| m.component_mul(d).sum();
+    let pair: f64 = atom
+        .factors
+        .iter()
+        .zip(&atom.weights)
+        .map(|(f, w)| w * dot(f).powi(2))
+        .sum();
+    [0.5 * pair, dot(&atom.v), atom.constant]
+}
+
+#[test]
+fn the_oxygen_terms_of_the_record_are_one_physical_object_in_both_projector_bases() {
+    // What the terms of one species must satisfy whatever dataset generation the record is of
+    // (the pbe-sr oxygen file was rewritten on 2026-11-13 and 2026-11-16, and the screened
+    // core-valence exchange entered `V` and the constant on 2026-11-18; the numbers the
+    // earlier pins held have no standing after either, and no number is pinned here):
+    //  1. the tensor is the sum of its orthonormal eigen-factors;
+    //  2. the screened core-valence exchange lies between the bare one (omega -> 0, Fourier
+    //     transform 4 pi / k^2) and zero (omega -> infinity), since `1 - exp(-k^2 / 4 omega^2)`
+    //     rises from 0 to 1 and the entries on the diagonal are negative;
+    //  3. the three terms evaluated on the species' own reference density matrix do not depend
+    //     on the projector basis, raw or dual: they are one-center energies of one state.
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    let (raw, d_raw) = oxygen(&ctx, Basis::Raw);
+    let (dual, d_dual) = oxygen(&ctx, Basis::Dual);
+    for (name, atom) in [("raw", &raw), ("dual", &dual)] {
+        let (overlaps, weights) = tensor_norms(atom);
+        println!(
+            "O pbe-sr {name}: |Delta W^SR| {overlaps:.10} (weights {weights:.10}), constant {:.10}",
+            atom.constant
+        );
+        assert!(overlaps > 1., "{name}: an empty tensor");
+        assert!(
+            (overlaps - weights).abs() < 1e-9 * weights,
+            "{name}: {overlaps} against {weights}"
+        );
+        assert!(
+            atom.core_exchange.amax() > 1e-2,
+            "{name}: oxygen carries a 1s core"
+        );
+        assert!((&atom.core_exchange - atom.core_exchange.transpose()).amax() < 1e-13);
+    }
+
+    let (raw_terms, dual_terms) = (
+        one_center_terms(&raw, &d_raw),
+        one_center_terms(&dual, &d_dual),
     );
-    assert!((frobenius - 80.8910441923).abs() < 1e-6);
-    assert!((atom.constant - 0.1761542582).abs() < 1e-9);
-    assert!((block(0) - 1.96918449).abs() < 1e-7);
-    assert!((block(1) - 4.63390392).abs() < 1e-7);
+    for (term, (r, d)) in ["pair", "one-body", "constant"]
+        .iter()
+        .zip(raw_terms.iter().zip(&dual_terms))
+    {
+        println!("O pbe-sr {term}: raw {r:.10}, dual {d:.10}");
+        assert!(
+            (r - d).abs() < 1e-7 * r.abs().max(1.),
+            "{term}: raw {r} against dual {d}"
+        );
+    }
+
+    // Screening orders the core-valence exchange: bare <= screened <= 0 on the diagonal.
+    let record = read(&ctx, "pbe-sr", "O");
+    let tables = SpeciesTables::from_record(&ctx, &record, Basis::Raw).unwrap();
+    let view = tables.view();
+    let projectors = layout(&view);
+    let bare = screened(&ctx, &view, &projectors, 1e-6).unwrap();
+    for i in 0..projectors.len() {
+        let (b, s) = (bare.core_exchange[(i, i)], raw.core_exchange[(i, i)]);
+        assert!(
+            b <= s + 1e-9 && s <= 1e-12,
+            "projector {i}: bare {b}, screened {s}"
+        );
+    }
 }
 
 fn model_of(ctx: &Context, set: &str, symbol: &str) -> (SphereModel, Hybrid, usize) {

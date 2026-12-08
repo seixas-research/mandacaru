@@ -1,6 +1,6 @@
 //! The memory and the numbers of the analytic force on the Bloch (`crystal_orbitals="k-space"`)
-//! route of a PAW-LCAO supercell (`response::gradient` of a model from `MeanField::bloch_model`,
-//! FF-2c): the state's reduced density matrices are in complex Bloch orbitals, lifted to the real
+//! route of a PAW-LCAO supercell (`response::gradient` of a model from `MeanField::bloch_model`):
+//! the state's reduced density matrices are in complex Bloch orbitals, lifted to the real
 //! canonical orbitals of the supercell reference and relaxed there.
 //!
 //! Each case prints its forces to 16 digits (the gate of a change to the route is the same forces
@@ -98,7 +98,7 @@ fn bloch_force(label: &str, mesh: [usize; 3], specification: Option<&str>) -> Ve
             None,
         )
         .unwrap();
-    let state = solved.state.complex128().unwrap();
+    let state = solved.state.as_slice();
     let before_peak = ctx.memory_peak();
     let (gradient, heap) = measured(|| {
         response::gradient(

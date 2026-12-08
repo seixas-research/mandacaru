@@ -15,8 +15,8 @@
 //! `U` is the shell-projected screened kernel, a definition: it equals a Hubbard-model
 //! interaction only when the feedback depends on a shell through its occupation alone
 //! (exact in the toy models of `tests/hubbard_response.rs`). Whether a probe holds the
-//! Hubbard operator itself frozen in both passes (the engine definition of the plan,
-//! literature comparison TO-VERIFY) or lets it respond is the probe's choice, not the
+//! Hubbard operator itself frozen in both passes (the engine's definition; its
+//! literature comparison is still to be verified) or lets it respond is the probe's choice, not the
 //! kernel's. A probe must also keep the electron number fixed in both passes, which means
 //! re-finding the chemical potential: a fixed-potential probe passes every finite
 //! difference here and breaks the sum rule.
@@ -83,7 +83,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// The fit is a required choice; the limits take the plan's defaults.
+    /// The fit is a required choice; the limits take their defaults.
     pub fn new(alphas: &[f64], fit: Fit) -> Result<Self> {
         let mut alphas = alphas.to_vec();
         alphas.sort_by(f64::total_cmp);

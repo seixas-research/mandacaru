@@ -1,5 +1,5 @@
-//! The molecular force as a loop over term hooks (REFACTOR P5,
-//! `models::term::DerivativeTerm::nuclear`): every physical term claims its named pieces of the
+//! The molecular force as a loop over term hooks
+//! (`models::term::DerivativeTerm::nuclear`): every physical term claims its named pieces of the
 //! derivative. The system shares what is computed once: the implicit pass (the basis functions
 //! moving, one streamed contraction of every grid potential, the exchange's included) and the
 //! PAW setup's one-center contributions (one call); the ion-ion term computes its own. The pieces
@@ -21,6 +21,7 @@ pub(super) struct Forces<'a> {
 }
 
 impl System for Forces<'_> {
+    type Real = f64;
     type State = ();
     type Fields = ();
     type Matrix = DMatrix<C64>;

@@ -180,7 +180,7 @@ fn a_file_without_a_spinor_model_stays_schema_one() {
     assert!(!loaded.spinor());
     assert!(
         !loaded
-            .problem(&ctx, true, false, true)
+            .problem::<f64>(&ctx, true, false, true)
             .unwrap()
             .total_number
     );
@@ -229,7 +229,7 @@ fn a_per_spin_file_that_mixes_the_spin_slots_is_refused_by_name() {
         .save(&path)
         .unwrap();
     let old = Document::read(&ctx, &path, HAMILTONIAN).unwrap();
-    let message = unsupported(old.problem(&ctx, true, false, true).err().unwrap());
+    let message = unsupported(old.problem::<f64>(&ctx, true, false, true).err().unwrap());
     assert!(message.contains("mixes alpha and beta"), "{message}");
 }
 

@@ -277,7 +277,7 @@ class CircuitExecutor:
     def _check_mps_job(self, bases):
         """Refuse an MPS simulation whose one job would hold more bases than this machine can.
 
-        The MPS simulator holds every basis of a job at once: measured 2026-11-09, about 0.67 MB
+        The MPS simulator holds every basis of a job at once: measured, about 0.67 MB
         per basis (a 13,000-basis gradient job of a 50-qubit register took 8.7 GB), against
         0.35 GB at 100 bases per job.
         """

@@ -207,7 +207,7 @@ pub fn symmetry_log_fields<'py>(
     geometry: PyRef<'py, crate::geometry::PyGeometry>,
     raw: &Bound<'py, PyDict>,
     problem: Option<PyRef<'py, crate::quantum::PyQuantumProblem>>,
-    crystal: Option<PyRef<'py, crate::periodic::PyCrystal>>,
+    crystal: Option<Bound<'py, PyAny>>,
     method: &str,
     moments: Option<Bound<'py, PyAny>>,
     moment_vectors: Option<Bound<'py, PyAny>>,
@@ -227,7 +227,9 @@ pub fn symmetry_log_fields<'py>(
         None => 1,
     };
     let num_particles: Option<[usize; 2]> = match &problem {
-        Some(problem) => Some(problem.inner.encoding.particles),
+        Some(problem) => {
+            Some(crate::quantum::with_problem!(&problem.inner, p => p.encoding.particles))
+        }
         None => item("num_particles")?.map(|n| n.extract()).transpose()?,
     };
     let magnetization: Option<f64> = item("magnetization")?.map(|m| m.extract()).transpose()?;
@@ -236,11 +238,15 @@ pub fn symmetry_log_fields<'py>(
     let pbc = geometry.pbc();
     let lattice_rows = *geometry.cell();
     let ctx = context_or(context, Some(1))?;
-    let kmesh = match crystal.as_ref().and_then(|c| c.setup.as_ref()) {
+    let crystal = crystal
+        .as_ref()
+        .map(crate::periodic_group::CrystalView::of)
+        .transpose()?;
+    let kmesh = match crystal.as_ref().and_then(|c| c.setup()) {
         Some(setup) => py.detach(|| setup.kmesh_report(&ctx)).map_err(error)?,
         None => None,
     };
-    let flipped_operations = crystal.as_ref().map_or(0, |c| c.inner.flipped_operations());
+    let flipped_operations = crystal.as_ref().map_or(0, |c| c.flipped_operations());
 
     let pairs = py
         .detach(|| {

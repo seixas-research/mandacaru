@@ -2,16 +2,16 @@
 use super::*;
 use nalgebra::{DMatrix, DVector};
 
-struct Sample {
-    x: Vec<f64>,
-    value: f64,
+struct Sample<T: Scalar> {
+    x: Vec<T>,
+    value: T,
 }
-fn evaluate<'p>(
-    x: Vec<f64>,
+fn evaluate<'p, T: Scalar>(
+    x: Vec<T>,
     options: &Options,
-    history: &mut Vec<f64>,
-    objective: &mut impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Option<Sample>> {
+    history: &mut Vec<T>,
+    objective: &mut impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Option<Sample<T>>> {
     if history.len() >= options.max_evaluations {
         return Ok(None);
     }
@@ -19,20 +19,21 @@ fn evaluate<'p>(
     history.push(value);
     Ok(Some(Sample { x, value }))
 }
-pub(super) fn minimize<'p>(
+pub(super) fn minimize<'p, T: Scalar>(
     ctx: &Context,
-    initial: &[f64],
+    initial: &[T],
     options: &Options,
-    mut objective: impl FnMut(&[f64]) -> Result<Probe<'p>>,
-) -> Result<Outcome> {
+    mut objective: impl FnMut(&[T]) -> Result<Probe<'p, T>>,
+) -> Result<Outcome<T>> {
     let n = initial.len();
+    let scalar = std::mem::size_of::<T>();
     let _work = ctx.reserve(product(&[
         n.checked_add(1).ok_or(Error::Overflow)?,
         n.max(1),
-        8,
+        scalar,
         12,
     ])?)?;
-    let _history = ctx.reserve(product(&[options.max_evaluations, 8])?)?;
+    let _history = ctx.reserve(product(&[options.max_evaluations, scalar])?)?;
     let mut history = Vec::new();
     let first =
         evaluate(initial.to_vec(), options, &mut history, &mut objective)?.ok_or_else(|| {
@@ -56,17 +57,18 @@ pub(super) fn minimize<'p>(
         });
     }
     let cobyla = options.method == Method::Cobyla;
-    let mut radius = 0.5;
+    let mut radius = T::constant(0.5);
     let mut simplex = vec![first];
     for i in 0..n {
         let mut x = initial.to_vec();
-        x[i] += if cobyla {
+        let step = if cobyla {
             radius
-        } else if x[i] == 0. {
-            0.00025
+        } else if x[i] == T::ZERO {
+            T::constant(0.00025)
         } else {
-            0.05 * x[i].abs()
+            T::constant(0.05) * x[i].mag()
         };
+        x[i] += step;
         if let Some(point) = evaluate(x, options, &mut history, &mut objective)? {
             simplex.push(point);
         } else {
@@ -78,7 +80,7 @@ pub(super) fn minimize<'p>(
     let mut failures = 0;
     let mut message = "iteration budget exhausted".to_owned();
     while simplex.len() == n + 1 && steps < options.max_iterations {
-        simplex.sort_by(|a, b| a.value.total_cmp(&b.value));
+        simplex.sort_by(|a, b| a.value.total_order(b.value));
         if history.len() >= options.max_evaluations {
             message = "evaluation budget exhausted".into();
             break;
@@ -94,9 +96,9 @@ pub(super) fn minimize<'p>(
                 .map(|s| {
                     s.x.iter()
                         .zip(&simplex[0].x)
-                        .map(|(a, b)| (a - b).powi(2))
-                        .sum::<f64>()
-                        .sqrt()
+                        .map(|(a, b)| (*a - *b).powi(2))
+                        .fold(-T::ZERO, |sum, term| sum + term)
+                        .root()
                 })
                 .collect();
             let mut matrix = DMatrix::from_fn(n, n, |i, j| simplex[i + 1].x[j] - simplex[0].x[j]);
@@ -106,7 +108,7 @@ pub(super) fn minimize<'p>(
             if model.is_none()
                 || distances
                     .iter()
-                    .any(|d| *d < 0.1 * radius || *d > 4. * radius)
+                    .any(|d| *d < T::constant(0.1) * radius || *d > T::constant(4.) * radius)
             {
                 let center = simplex[0].x.clone();
                 for i in 0..n {
@@ -131,15 +133,15 @@ pub(super) fn minimize<'p>(
                 distances.clear();
             }
             let Some(model) = model else {
-                radius *= 0.5;
+                radius *= T::constant(0.5);
                 continue;
             };
             let norm = model.norm();
-            if !norm.is_finite() {
+            if !norm.is_finite_value() {
                 return Err(Error::Kernel("nonfinite COBYLA linear model".into()));
             }
-            if norm <= f64::MIN_POSITIVE {
-                radius *= 0.5;
+            if norm <= T::TINY {
+                radius *= T::constant(0.5);
                 continue;
             }
             let step = -model * (radius / norm);
@@ -147,7 +149,7 @@ pub(super) fn minimize<'p>(
                 .x
                 .iter()
                 .zip(step.iter())
-                .map(|(x, d)| x + d)
+                .map(|(x, d)| *x + *d)
                 .collect();
             let Some(trial) = evaluate(x, options, &mut history, &mut objective)? else {
                 message = "evaluation budget exhausted".into();
@@ -155,13 +157,13 @@ pub(super) fn minimize<'p>(
             };
             let improvement = simplex[0].value - trial.value;
             let coefficients = matrix.transpose().lu().solve(&step);
-            let replace = if improvement > 0. {
+            let replace = if improvement > T::ZERO {
                 n
             } else if let Some(c) = coefficients {
                 (0..n).fold(
                     0,
                     |best, i| {
-                        if c[i].abs() > c[best].abs() {
+                        if c[i].mag() > c[best].mag() {
                             i
                         } else {
                             best
@@ -173,44 +175,60 @@ pub(super) fn minimize<'p>(
             };
             simplex[replace] = trial;
             steps += 1;
-            if improvement > 0. {
+            if improvement > T::ZERO {
                 failures = 0;
             } else {
                 failures += 1;
             }
             if failures > n {
-                radius *= 0.5;
+                radius *= T::constant(0.5);
                 failures = 0;
             }
         } else {
             let spread = simplex[1..]
                 .iter()
-                .flat_map(|s| s.x.iter().zip(&simplex[0].x).map(|(a, b)| (a - b).abs()))
-                .fold(0_f64, f64::max);
+                .flat_map(|s| s.x.iter().zip(&simplex[0].x).map(|(a, b)| (*a - *b).mag()))
+                .fold(T::ZERO, larger);
             if spread <= options.tolerance_or_default()
-                && (simplex[n].value - simplex[0].value).abs() <= options.tolerance_or_default()
+                && (simplex[n].value - simplex[0].value).mag() <= options.tolerance_or_default()
             {
                 success = true;
                 message = "simplex converged".into();
                 break;
             }
             let center: Vec<_> = (0..n)
-                .map(|j| simplex[..n].iter().map(|s| s.x[j]).sum::<f64>() / n as f64)
+                .map(|j| {
+                    simplex[..n]
+                        .iter()
+                        .map(|s| s.x[j])
+                        .fold(-T::ZERO, |sum, term| sum + term)
+                        / T::constant(n as f64)
+                })
                 .collect();
-            let trial = |factor: f64| {
+            let trial = |factor: T| {
                 center
                     .iter()
                     .zip(&simplex[n].x)
-                    .map(|(a, b)| a + factor * (a - b))
+                    .map(|(a, b)| *a + factor * (*a - *b))
                     .collect::<Vec<_>>()
             };
-            let Some(reflected) = evaluate(trial(1.), options, &mut history, &mut objective)?
+            let Some(reflected) = evaluate(
+                trial(T::ONE),
+                options,
+                &mut history,
+                &mut objective,
+            )?
             else {
                 message = "evaluation budget exhausted".into();
                 break;
             };
             if reflected.value < simplex[0].value {
-                let expanded = evaluate(trial(2.), options, &mut history, &mut objective)?;
+                let expanded = evaluate(
+                    trial(T::constant(2.)),
+                    options,
+                    &mut history,
+                    &mut objective,
+                )?;
                 simplex[n] = expanded
                     .filter(|s| s.value < reflected.value)
                     .unwrap_or(reflected);
@@ -219,7 +237,7 @@ pub(super) fn minimize<'p>(
             } else {
                 let outside = reflected.value < simplex[n].value;
                 let contracted = evaluate(
-                    trial(if outside { 0.5 } else { -0.5 }),
+                    trial(T::constant(if outside { 0.5 } else { -0.5 })),
                     options,
                     &mut history,
                     &mut objective,
@@ -240,7 +258,7 @@ pub(super) fn minimize<'p>(
                             .x
                             .iter()
                             .zip(&best)
-                            .map(|(x, b)| 0.5 * (x + b))
+                            .map(|(x, b)| T::constant(0.5) * (*x + *b))
                             .collect();
                         if let Some(new) = evaluate(x, options, &mut history, &mut objective)? {
                             *point = new;
@@ -253,7 +271,7 @@ pub(super) fn minimize<'p>(
             steps += 1;
         }
     }
-    simplex.sort_by(|a, b| a.value.total_cmp(&b.value));
+    simplex.sort_by(|a, b| a.value.total_order(b.value));
     if !success && history.len() >= options.max_evaluations {
         message = "evaluation budget exhausted".into();
     }

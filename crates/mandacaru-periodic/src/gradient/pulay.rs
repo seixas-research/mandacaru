@@ -8,8 +8,8 @@
 //! added to the owner of `mu` (the rows) and subtracted from the owner of `p` (the columns).
 //! The +U operator joins `D_ion` here and nowhere else.
 use super::{invalid, spin_orbit::Gradient, Derivatives, Frozen, Matrix, Term};
-use crate::ranks::Ranks;
 use mandacaru_math::{Result, C64};
+use mandacaru_transport::Ranks;
 
 /// `dE/dtau` per atom, matrix terms only.
 pub struct Pulay {
@@ -336,12 +336,12 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
         }
         Ok(())
     };
-    d.prepare()?;
+    d.prepare(ranks)?;
     let _stage = d.context().map(|c| c.stage("force k-point terms"));
     super::kpoint_fold(
         ranks,
         d.context(),
-        ranks.share(l.weights.len()).points,
+        ranks.block(0..l.weights.len()),
         per_lane,
         (produce, KData::bytes),
         &mut out,

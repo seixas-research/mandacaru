@@ -8,6 +8,7 @@
 //! ([`super::noncollinear_xc`]), and its four-branch extension for
 //! the meta-GGA ([`super::noncollinear_meta`]), exact for a collinear state and smooth at
 //! every node of `m`.
+use crate::frame_clamp::{Clamp, DENSITY_NOISE};
 use nalgebra::DMatrix;
 use num_complex::Complex64 as C64;
 
@@ -53,6 +54,15 @@ pub fn assemble_into(h: &mut DMatrix<C64>, channels: &[DMatrix<C64>], m: usize) 
     }
 }
 
+/// Whether the minority frame density `(n - |m|) / 2` of a state with charge `n > 0` is zero for
+/// the exchange-correlation: within the band of round-off of zero or below it, the decision of
+/// [`Clamp::of_density`]. The shift of the kinetic density divides by `n - |m|`, so it takes the
+/// majority channel alone exactly where the clamp has set the minority density to zero (or cut it
+/// off), and the two never disagree on what the minority channel is.
+fn fully_polarized(n: f64, diff: f64) -> bool {
+    Clamp::of_density(0.5 * diff, DENSITY_NOISE * n) != Clamp::Open
+}
+
 /// Noncollinear gauge-invariant kinetic-density shift `[Delta tau_0, Delta T_x, Delta T_y, Delta T_z]`
 /// at one grid point from the Pauli density `n_pauli = [n, m_x, m_y, m_z]` and shifted currents
 /// `u = [u_0, u_x, u_y, u_z]` (`u_0 = j_0^kin - n A = j_0^para - n_core A`,
@@ -60,7 +70,10 @@ pub fn assemble_into(h: &mut DMatrix<C64>, channels: &[DMatrix<C64>], m: usize) 
 ///
 /// Uses the SO(3)-invariant anticommutator `1/4 {N^{-1}, J . J}`, which is smooth at `|m| = 0`,
 /// reproduces `|u_s|^2 / (2 n_s)` on any collinear state, and falls back to the majority-channel
-/// pseudoinverse when `n - |m| <= 1e-12 n` (full spin polarization).
+/// pseudoinverse where the minority frame density `(n - |m|) / 2` is within the round-off band of
+/// the exchange-correlation clamp (`DENSITY_NOISE * n`) of zero or below it (full spin
+/// polarization). The division by `n - |m|` of the general branch carries a relative round-off of
+/// about `1e-16 n / (n - |m|)`, which the band keeps below `1e-6`.
 pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
     let n = n_pauli[0];
     if n <= 0. {
@@ -69,7 +82,7 @@ pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
     let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
     let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let diff = n - mu;
-    if diff <= 1e-12 * n {
+    if fully_polarized(n, diff) {
         if mu <= 0. {
             return [0.; 4];
         }
@@ -130,7 +143,7 @@ pub fn current_tau_derivatives(
     let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
     let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let diff = n - mu;
-    if diff <= 1e-12 * n {
+    if fully_polarized(n, diff) {
         if mu <= 0. {
             return ([0.; 4], [[0.; 3]; 4]);
         }
@@ -270,5 +283,39 @@ mod tests {
         assert!((sh_up - ref_up).abs() < 1e-14);
         assert!((sh_dn - ref_dn).abs() < 1e-14);
         assert!(sh[1].abs() < 1e-15 && sh[2].abs() < 1e-15);
+    }
+
+    /// A minority frame density within the clamp's band of zero is zero for the shift too: the
+    /// majority channel alone, whatever current the minority channel is handed (the general branch
+    /// would divide it by the `n - |m|` of the band). Above the band the minority channel counts.
+    #[test]
+    fn the_shift_takes_the_majority_channel_alone_where_the_clamp_zeroes_the_minority() {
+        let n = 1.3_f64;
+        let u: [[f64; 3]; 4] = [[0.12, -0.07, 0.05], [0.; 3], [0.; 3], [-0.05, 0.02, 0.09]];
+        // `m` along z: `m_hat = z`, `u_plus = (u_0 + u_z) / 2`, `shift = |u_plus|^2 / (2 n_plus)`.
+        let majority = |mu: f64| {
+            let n_plus = 0.5 * (n + mu);
+            let sq: f64 = (0..3).map(|a| (0.5 * (u[0][a] + u[3][a])).powi(2)).sum();
+            0.5 * sq / n_plus
+        };
+        // `n - |m|` is `1e-11 n` and `1e-12 n` (below the clamp's band of `2e-10 n`): majority only.
+        for relative in [1e-11, 1e-12, 1e-14] {
+            let mu = n * (1. - relative);
+            let shift = current_tau_shift([n, 0., 0., mu], u);
+            let want = majority(mu);
+            assert!(
+                (shift[0] - want).abs() < 1e-12 * want && (shift[3] - want).abs() < 1e-12 * want,
+                "{relative}: {shift:?} against {want}"
+            );
+            let (_, w) = current_tau_derivatives([n, 0., 0., mu], u, [0.7, 0., 0., -0.2]);
+            assert!(w.iter().flatten().all(|x| x.is_finite()));
+        }
+        // `n - |m| = 1e-8 n` is above the band: the minority current is divided by its density.
+        let mu = n * (1. - 1e-8);
+        let shift = current_tau_shift([n, 0., 0., mu], u);
+        assert!(
+            (shift[0] - majority(mu)).abs() > 1e-3 * majority(mu),
+            "{shift:?}"
+        );
     }
 }

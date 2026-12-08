@@ -1,4 +1,4 @@
-//! The screened hybrid's pieces of an excited-state gradient (`dev_plan/TDDFT_PLAN.md`, T7): the
+//! The screened hybrid's pieces of an excited-state gradient: the
 //! explicit derivatives of its quadratic exact exchange and of its spheres along the directions
 //! of the Lagrangian, at fixed raw-AO densities.
 //!

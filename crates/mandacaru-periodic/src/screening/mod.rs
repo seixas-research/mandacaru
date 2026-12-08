@@ -256,6 +256,7 @@ pub fn dyson(
             "static response must be finite and Hermitian on its reciprocal vectors",
         ));
     }
+    let _stage = ctx.stage("screened Dyson solve");
     let memory = ctx.reserve(product(&[n, n, 16, 2])?)?;
     let _work = ctx.reserve(product(&[n, n, 16, 10])?)?;
     ctx.run(|| {

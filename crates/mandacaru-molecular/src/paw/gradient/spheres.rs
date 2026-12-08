@@ -187,6 +187,7 @@ pub(super) fn local_force(
     }
     sphere_pieces(
         &integrals.context,
+        "force local sphere pieces",
         n_atoms,
         LOCAL,
         PieceBytes {
@@ -367,6 +368,7 @@ pub(super) fn local_pairs(
     }
     sphere_pieces(
         &integrals.context,
+        "force local pair pieces",
         n_atoms,
         LOCAL,
         PieceBytes {

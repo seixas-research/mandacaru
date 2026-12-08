@@ -1,13 +1,14 @@
 //! A Hubbard chain with a product ansatz of coupled-exchange operators, shared by the tests of the
 //! deferred gradient.
-use mandacaru_algebra::{Encoding, Operator};
-use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_algebra::{Encoding, Operator, Scalar};
+use mandacaru_math::Context;
 use mandacaru_quantum::QuantumProblem;
+use num_complex::Complex;
 
 /// A Hubbard chain of `sites` sites (spin-blocked modes: `spin * sites + site`).
-pub fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
+pub fn hubbard<T: Scalar>(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator<T> {
     let modes = 2 * sites;
-    let mut h = Operator::new(ctx, modes, &[]).unwrap();
+    let mut h = Operator::<T>::new(ctx, modes, &[]).unwrap();
     for spin in 0..2 {
         for site in 0..sites - 1 {
             let (i, j) = (spin * sites + site, spin * sites + site + 1);
@@ -15,8 +16,10 @@ pub fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
                 h = h
                     .add(
                         ctx,
-                        &encoding.monomial(ctx, &[(p, true), (q, false)]).unwrap(),
-                        C64::new(-1., 0.),
+                        &encoding
+                            .monomial::<T>(ctx, &[(p, true), (q, false)])
+                            .unwrap(),
+                        Complex::new(T::constant(-1.), T::ZERO),
                     )
                     .unwrap();
             }
@@ -28,9 +31,9 @@ pub fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
             .add(
                 ctx,
                 &encoding
-                    .monomial(ctx, &[(up, true), (up, false), (down, true), (down, false)])
+                    .monomial::<T>(ctx, &[(up, true), (up, false), (down, true), (down, false)])
                     .unwrap(),
-                C64::new(4., 0.),
+                Complex::new(T::constant(4.), T::ZERO),
             )
             .unwrap();
     }
@@ -41,19 +44,16 @@ pub fn hubbard(ctx: &Context, encoding: &Encoding, sites: usize) -> Operator {
 /// their eight-string members alternating (the eight-string ones cross the parallel threshold on a
 /// 44100-row sector; the four-string ones stay in place), with angles of both signs and an exact
 /// zero among them.
-pub fn problem(
+pub fn problem<T: Scalar>(
     threads: usize,
     modes: usize,
     electrons: [usize; 2],
     operators: usize,
-    precision: Precision,
-) -> (QuantumProblem, Vec<usize>, Vec<f64>) {
+) -> (QuantumProblem<T>, Vec<usize>, Vec<T>) {
     let ctx = Context::new(Some(threads), 1 << 30).unwrap();
     let encoding = Encoding::new("jordan_wigner", modes, electrons).unwrap();
-    let h = hubbard(&ctx, &encoding, modes / 2);
-    let mut problem = QuantumProblem::new(&ctx, encoding, h, true, false, true)
-        .unwrap()
-        .with_precision(precision);
+    let h = hubbard::<T>(&ctx, &encoding, modes / 2);
+    let mut problem = QuantumProblem::new(&ctx, encoding, h, true, false, true).unwrap();
     let pool = mandacaru_quantum::pools::build(&ctx, &problem.encoding, "ceo", true).unwrap();
     let (mut combined, mut members) = (Vec::new(), Vec::new());
     for (g, visible) in pool.operators.into_iter().zip(pool.screenable) {
@@ -77,13 +77,13 @@ pub fn problem(
         .collect();
     assert_eq!(chosen.len(), operators);
     problem.pool = chosen;
-    let theta: Vec<f64> = (0..operators)
+    let theta: Vec<T> = (0..operators)
         .map(|k| {
-            if k == 3 {
+            T::constant(if k == 3 {
                 0.
             } else {
                 0.3 * ((k as f64) * 1.7 + 0.4).sin()
-            }
+            })
         })
         .collect();
     ((problem), (0..operators).collect(), theta)

@@ -283,7 +283,7 @@ fn a_wider_search_changes_nothing_and_bad_input_raises() {
         Err(Error::Budget { .. })
     ));
     assert!(matches!(
-        wigner_seitz(&tiny, &big, 2),
+        wigner_seitz::<f64>(&tiny, &big, 2),
         Err(Error::Budget { .. })
     ));
     assert_eq!((tiny.memory_used(), ctx.memory_used()), (0, 0));
@@ -295,7 +295,7 @@ fn memory_is_reserved_from_the_context_and_bounded() {
     let n = 48;
     let g = grid(n, sc_step(12., n));
     let points = n * n * n;
-    let solver = wigner_seitz(&ctx, &g, 2).unwrap();
+    let solver = wigner_seitz::<f64>(&ctx, &g, 2).unwrap();
     let resident = ctx.memory_used();
     // Kernel (dropped) 8 N + spectrum 8 N + workspace 16 N, plus the FFT plans.
     assert!(
@@ -485,7 +485,7 @@ fn cube_transform_at_the_reciprocal_nodes_converges_to_the_independent_quadratur
     let mut errors = vec![];
     for n in [24, 48, 96] {
         let g = grid(n, sc_step(l, n));
-        let solver = wigner_seitz(&ctx, &g, 2).unwrap();
+        let solver = wigner_seitz::<f64>(&ctx, &g, 2).unwrap();
         errors.push(modes.map(|m| {
             let q = m.map(|c| 2. * PI * c as f64 / l);
             solver.spectrum()[(m[0] * n + m[1]) * n + m[2]] - cube_transform(l, q)
@@ -649,7 +649,7 @@ fn pair_integral(ctx: &Context, l: f64, n: usize, s: f64) -> f64 {
     }
     let total: f64 = rho.iter().map(|v| v.re).sum::<f64>() * h * h * h;
     rho.iter_mut().for_each(|v| *v /= total);
-    wigner_seitz(ctx, &g, 2)
+    wigner_seitz::<f64>(ctx, &g, 2)
         .unwrap()
         .quadratic_form(&rho)
         .unwrap()

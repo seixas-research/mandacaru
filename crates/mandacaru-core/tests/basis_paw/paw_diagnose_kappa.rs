@@ -26,7 +26,7 @@ use paw_diagnose_support::*;
 /// 1.4e-4, lda-fr Yb), and it does not shrink on finer tables in the
 /// way an interpolation error would (below): the level of a branch depends on where the sphere
 /// edge falls between table nodes. So the gate is the largest measured one, rounded up. The
-/// 1e-9 mHa (1e-12 Ha) gate of the plan is a full-resolution gate for the in-memory output of
+/// 1e-9 mHa (1e-12 Ha) gate is a full-resolution gate for the in-memory output of
 /// the spin-orbit chain, which this file cannot test.
 const LEVEL_GATE: f64 = 2e-4;
 /// Gate on the spin-orbit splitting of the level errors, `down - up`: the table-spacing shift is
@@ -311,8 +311,8 @@ fn a_branch_ghost_and_a_missing_state_have_keys_in_the_record() {
     assert_eq!(back.defects, ds.defects);
 }
 
-/// The plan's full-resolution gate for the branch levels: on the in-memory dataset of the Dirac
-/// chain (A4), whose tables are the generation grid and not the stride-4 table of a file, the
+/// The full-resolution gate for the branch levels: on the in-memory dataset of the Dirac
+/// chain, whose tables are the generation grid and not the stride-4 table of a file, the
 /// level of a branch recomputed by the diagnostics from the blocks equals the level the
 /// generator recorded. The shipped files cannot show this (the same levels agree to 1.4e-4 Ha
 /// at worst, `LEVEL_GATE`: where the sphere edge falls between table nodes); the generated

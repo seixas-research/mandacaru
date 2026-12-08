@@ -488,6 +488,28 @@ fn create_setup_with(
         moments.push(a.moment);
     }
 
+    // The recipes are written into the snapshot whole (and its load refuses a map longer than the
+    // atom list): a recipe for an element the structure does not have is refused here, by name,
+    // rather than saved and refused on load.
+    if let Some(table) = &input.recipes {
+        let present: Vec<&str> = input
+            .atoms
+            .iter()
+            .map(|a| &*datasets[a.species].symbol)
+            .collect();
+        let extra: Vec<&str> = table
+            .keys()
+            .map(String::as_str)
+            .filter(|symbol| !present.contains(symbol))
+            .collect();
+        if !extra.is_empty() {
+            return Err(invalid(format!(
+                "the setup block: recipe lists element recipes for {}, which the structure does not have",
+                extra.join(", ")
+            )));
+        }
+    }
+
     // Build minimal SZ basis from datasets
     let basis_stage = ctx.stage("setup basis tables");
     let mut shells_vec = Vec::new();
@@ -745,8 +767,8 @@ fn create_setup_with(
             .map(|(&m, d)| [m * d[0], m * d[1], m * d[2]])
             .collect();
         // Measured: with every Pauli component of the moments live, the magnetic group's SCF
-        // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997
-        // (`dev_plan/SOC_PLAN.md`, SOC-12); the cause is not found, so the case is refused.
+        // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997;
+        // the cause is not found, so the case is refused.
         if magnetic_spinor && (0..3).all(|axis| vectors.iter().any(|v| v[axis].abs() > 1e-9)) {
             return Err(mandacaru_math::Error::Unsupported(
                 "initial moments with all three components nonzero need symmetry=False: the \
@@ -1005,6 +1027,7 @@ fn create_setup_with(
     )?);
 
     Ok(PeriodicSetup {
+        identity: crate::kept_bands::Identity::fresh(),
         dual,
         grid,
         lattice: input.lattice,

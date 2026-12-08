@@ -177,7 +177,7 @@ fn the_one_center_operators_do_not_depend_on_the_projector_basis() {
 
 #[test]
 fn the_dipole_moment_is_the_field_derivative_of_the_energy() {
-    // Q10a, `multipoles::dipole_moment` on library water (LDA, partial cores): the electrons'
+    // `multipoles::dipole_moment` on library water (LDA, partial cores): the electrons'
     // share of the moment is minus the derivative of the SCF energy under a field term `F x_k` in
     // the one-body operator (the energy is variational, so it is `g tr(D x_k)`), by central
     // differences at 2e-3 and 1e-3 a.u. (Richardson), on every axis; the neutral molecule's

@@ -21,11 +21,6 @@ use paw_molecular_support::{dataset, table};
 use serde_json::json;
 
 const TO_EV: f64 = 27.211386245988 / 0.529177210903;
-const WATER: [[f64; 3]; 3] = [
-    [0.11, 0.07, 0.12],
-    [1.55, 0.04, -0.93],
-    [-1.43, -0.05, -0.97],
-];
 const H2: [[f64; 3]; 2] = [[0.03, -0.02, -0.70], [0.12, 0.07, 0.71]];
 
 /// The DZP recipe of the calculator, with the default diffuse shells or none (unfiltered).
@@ -317,7 +312,7 @@ fn diffuse_h2_force_case(
             let prepared = problem
                 .prepare_state(&solved.indices, &solved.parameters, true)
                 .unwrap();
-            let psi = prepared.complex128().unwrap();
+            let psi = prepared.as_slice();
             let ansatz = Ansatz {
                 indices: &solved.indices,
                 parameters: &solved.parameters,
@@ -398,7 +393,7 @@ fn an_active_space_that_cuts_a_near_degenerate_block_of_diffuse_h2_is_refused_by
 }
 
 // =============================================================================================
-// Production DLPNO-MP2 analytic variational forces (NI-4.7): frozen core, partial domains,
+// Production DLPNO-MP2 analytic variational forces: frozen core, partial domains,
 // truncated PNOs, both RHF and UHF, verified against central finite differences.
 // =============================================================================================
 
@@ -436,7 +431,7 @@ fn dlpno_energy_and_force(
             &state,
             &model,
             &problem,
-            prepared.complex128().unwrap(),
+            prepared.as_slice(),
             &response::Options {
                 ansatz: Some(Ansatz {
                     indices: &solved.indices,

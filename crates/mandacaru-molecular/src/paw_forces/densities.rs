@@ -7,12 +7,71 @@ use crate::forces::Gradient;
 use crate::{
     integrals::laplacian_of, invalid, variational_gradient::FixedDensities, MolecularIntegrals,
 };
-use crate::{paw::gradient::Occupied, paw::gradient::PreparedTerms};
+use crate::{paw::gradient::Increment, paw::gradient::Occupied, paw::gradient::PreparedTerms};
 use mandacaru_math::fft::Poisson;
+use mandacaru_math::gemm::{multiply, MatrixMut, MatrixRef};
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::storage::SampleBlocks;
-use mandacaru_math::{product, Result};
-use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut};
+use mandacaru_math::{product, Buffer, Level, Result};
+use nalgebra::DMatrix;
+
+/// What one lane of the form loop holds: its block reader of the basis samples, the scratch of
+/// a block's products, the density of the form on the grid and a solver of its own.
+struct FormLane<'a> {
+    samples: SampleBlocks<'a>,
+    scratch: Buffer<f64>,
+    rho: Buffer<f64>,
+    poisson: Poisson,
+}
+
+/// What a form leaves for the ordered sums: its increment of the PAW terms, its potential on the
+/// grid (`lambda` included) and the matrix `G` of its action on the frame.
+struct FormResult {
+    increment: Increment,
+    potential: Vec<f64>,
+    g: DMatrix<f64>,
+}
+
+/// `rows[k] += weights[k] * action[k]`: one frame orbital's row of a form's action on a block of
+/// points, added to the sum over the forms (the one expression of the serial and the lane route).
+fn accumulate(rows: &mut [f64], weights: &[f64], action: &[f64]) {
+    for ((t, w), a) in rows.iter_mut().zip(weights).zip(action) {
+        *t += w * a;
+    }
+}
+
+/// `out[..width, ..] = chi[..width, ..] right` for a block of `width` grid points held in the
+/// first rows of columns of stride `stride` (`chi` and `out` both), by the threaded product.
+fn block_product(
+    chi: &[f64],
+    stride: usize,
+    width: usize,
+    right: &DMatrix<f64>,
+    out: &mut [f64],
+) -> Result<()> {
+    multiply(
+        MatrixRef {
+            values: chi,
+            rows: width,
+            columns: right.nrows(),
+            leading: stride,
+        },
+        MatrixRef {
+            values: right.as_slice(),
+            rows: right.nrows(),
+            columns: right.ncols(),
+            leading: right.nrows(),
+        },
+        MatrixMut {
+            values: out,
+            rows: width,
+            columns: right.ncols(),
+            leading: stride,
+        },
+        1.,
+        0.,
+    )
+}
 
 /// Eigen-decomposition of a symmetric matrix into pseudo-orbitals: `weight` (or `w_weight`) the
 /// eigenvalue, those below `1e-14` of the largest dropped.
@@ -262,6 +321,7 @@ impl MolecularIntegrals {
             ])?)?;
             let mut rho_one = ctx.allocate::<f64>(n)?;
             let zeros = ctx.allocate::<f64>(n)?;
+            let blocks_stage = ctx.stage("fixed density orbital blocks");
             let points = grid::points(self)?;
             // The pseudo-orbitals in blocks: their kinetic, external and Pulay contractions are sums
             // over orbitals, so one block's grid values and kinetic rows are all that is held.
@@ -308,6 +368,7 @@ impl MolecularIntegrals {
                 }
             }
             drop(zeros);
+            drop(blocks_stage);
             let mut terms: Vec<(&'static str, Vec<f64>)> = vec![
                 ("kinetic/basis", kinetic_total),
                 ("external/basis", external_total),
@@ -328,6 +389,7 @@ impl MolecularIntegrals {
                     ao: densities.frame.column(p).iter().copied().collect(),
                 })
                 .collect();
+            let stage = ctx.stage("fixed density PAW terms");
             let mut paw = setup.form_terms(
                 self,
                 held,
@@ -336,69 +398,229 @@ impl MolecularIntegrals {
                 &densities.weighted,
                 &densities.frame,
             )?;
+            drop(stage);
             // tau_p = sum_k lambda_k U_k sum_q x_pq phi_q, U_k = V_H[rho_k] + the compensation potential.
-            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
-            let mut samples = SampleBlocks::new(ctx, &self.samples, m, n)?;
-            let stride = samples.block();
-            let mut scratch = ctx.allocate::<f64>(product(&[stride, m.max(r).max(1)])?)?;
-            let mut rho = ctx.allocate::<f64>(n)?;
-            let mut potential = ctx.allocate::<f64>(n)?;
             let mut tau = ctx.allocate::<f64>(product(&[r.max(1), n])?)?;
-            for form in &densities.two {
-                let prepared = paw.prepare(&form.u, &form.v);
-                for start in (0..n).step_by(stride) {
-                    let width = samples.load(start)?;
-                    let chi = DMatrixView::from_slice(samples.values(), stride, m);
-                    let chi = chi.rows(0, width);
-                    let mut y = DMatrixViewMut::from_slice(scratch.as_mut_slice(), stride, m);
-                    let mut y = y.rows_mut(0, width);
-                    y.gemm(1., &chi, &prepared.ao, 0.);
-                    let block = &mut rho.as_mut_slice()[start..start + width];
-                    block.fill(0.);
-                    for a in 0..m {
-                        for ((x, y), c) in block
-                            .iter_mut()
-                            .zip(y.column(a).iter())
-                            .zip(chi.column(a).iter())
-                        {
-                            *x += y * c;
+            let stride = n.min(SampleBlocks::BLOCK);
+            let blocks = n.div_ceil(stride.max(1));
+            let stage = ctx.stage("fixed density forms");
+            let solver = Poisson::isolated(ctx, &self.grid)?;
+            // A form's density, solve and potential are one serial computation that reads the
+            // shared terms and changes none, so the forms of a window run side by side, one per
+            // lane. Their sums are then formed in the order of the forms, as the serial loop
+            // forms them, so the bits do not depend on the lane count. A lane holds a block
+            // reader, its scratch, the density and a solver of its own, and while it forms a
+            // result it holds that form's matrices (`task`: the atomic-orbital matrix and its
+            // products, the frame action, the increment of the PAW terms); a window holds the
+            // forms' results (potential, frame action and increment). The lanes are cut so that
+            // the lanes, with their transients, fill at most half of what is free.
+            let task = product(&[6 * m * m + 4 * m * r + 3 * r * r, 8])?
+                .saturating_add(paw.increment_bytes());
+            let held_lane = [
+                solver.fork_bytes(),
+                product(&[m, stride, 8])?,
+                product(&[stride, m.max(r).max(1), 8])?,
+                product(&[n, 8])?,
+                task,
+            ]
+            .iter()
+            .fold(0usize, |a, b| a.saturating_add(*b));
+            let held_slot = [
+                product(&[n, 8])?,
+                product(&[m, r, 8])?,
+                paw.increment_bytes(),
+            ]
+            .iter()
+            .fold(0usize, |a, b| a.saturating_add(*b));
+            let forms = densities.two.len();
+            let lanes = ctx
+                .lanes(Level::Threads, forms.max(1))
+                .min(ctx.free_budget_bytes() / 2 / held_lane.max(1))
+                .max(1);
+            // One lane is the serial loop: a form at a time, and no more reserved than that loop
+            // held (its potential), so a budget that served it serves this.
+            let serial = lanes == 1;
+            let window = if serial {
+                1
+            } else {
+                (4 * lanes)
+                    .min(forms.max(1))
+                    .min(ctx.free_budget_bytes() / 4 / held_slot.max(1))
+                    .max(1)
+            };
+            // One lane keeps the solver (its transform runs on the whole width); more lanes each
+            // fork a one-worker solver, which gives the same bits.
+            let solvers = if lanes == 1 {
+                vec![solver]
+            } else {
+                let forks = (0..lanes)
+                    .map(|_| solver.fork(ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                drop(solver);
+                forks
+            };
+            let mut states = solvers
+                .into_iter()
+                .map(|poisson| {
+                    Ok(FormLane {
+                        samples: SampleBlocks::new(ctx, &self.samples, m, n)?,
+                        scratch: ctx.allocate::<f64>(product(&[stride, m.max(r).max(1)])?)?,
+                        rho: ctx.allocate::<f64>(n)?,
+                        poisson,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let held_part = product(&[r.max(1), stride, 8])?;
+            let batch = if serial {
+                1
+            } else {
+                (4 * lanes)
+                    .min(blocks)
+                    .min(ctx.free_budget_bytes() / 4 / held_part.max(1))
+                    .max(1)
+            };
+            let window_bytes = ctx.reserve(if serial {
+                product(&[n, 8])?
+            } else {
+                [
+                    product(&[window, held_slot])?,
+                    product(&[batch, held_part])?,
+                    product(&[lanes, task])?,
+                ]
+                .iter()
+                .try_fold(0usize, |a, b| a.checked_add(*b))
+                .ok_or(mandacaru_math::Error::Overflow)?
+            })?;
+            // tau_p = sum_k lambda_k U_k sum_q x_pq phi_q, U_k = V_H[rho_k] + the compensation potential.
+            for first in (0..forms).step_by(window) {
+                let count = window.min(forms - first);
+                let results = ctx.map_tasks(Level::Threads, &mut states, count, |lane, t| {
+                    let form = &densities.two[first + t];
+                    let prepared = paw.prepare(&form.u, &form.v);
+                    let width_of = lane.samples.block();
+                    for start in (0..n).step_by(width_of) {
+                        let width = lane.samples.load(start)?;
+                        block_product(
+                            lane.samples.values(),
+                            width_of,
+                            width,
+                            &prepared.ao,
+                            lane.scratch.as_mut_slice(),
+                        )?;
+                        let block = &mut lane.rho.as_mut_slice()[start..start + width];
+                        block.fill(0.);
+                        for a in 0..m {
+                            let y = &lane.scratch.as_slice()[a * width_of..a * width_of + width];
+                            let chi = &lane.samples.values()[a * width_of..a * width_of + width];
+                            for ((x, y), c) in block.iter_mut().zip(y).zip(chi) {
+                                *x += y * c;
+                            }
+                        }
+                    }
+                    let increment = paw.increment(form.lambda, &prepared, lane.rho.as_slice());
+                    lane.poisson.solve_real_in_place(lane.rho.as_mut_slice())?;
+                    let mut potential = vec![0.; n];
+                    paw.compensation_into(&prepared, &mut potential);
+                    for (u, hartree) in potential.iter_mut().zip(lane.rho.as_slice()) {
+                        *u = form.lambda * (hartree + *u);
+                    }
+                    let s = &form.u * form.v.transpose();
+                    let g = &densities.frame * ((&s + s.transpose()) * 0.5);
+                    Ok(FormResult {
+                        increment,
+                        potential,
+                        g,
+                    })
+                })?;
+                // In the order of the forms: the PAW sums, and the action of each form on the
+                // frame, added to `tau`. The blocks of points are independent (the sum at every
+                // point runs over the forms in order, whichever lane forms the block), so they
+                // run on the lanes: a block's rows of `tau` are copied in, every form of the
+                // window is added to them in order and the rows are copied back.
+                let mut potentials = Vec::with_capacity(count);
+                let mut actions = Vec::with_capacity(count);
+                for result in results {
+                    paw.absorb(result.increment);
+                    potentials.push(result.potential);
+                    actions.push(result.g);
+                }
+                if serial {
+                    // One lane: the action is added to `tau` in place, a form at a time.
+                    let lane = &mut states[0];
+                    for start in (0..n).step_by(stride) {
+                        let width = lane.samples.load(start)?;
+                        for (potential, g) in potentials.iter().zip(&actions) {
+                            block_product(
+                                lane.samples.values(),
+                                stride,
+                                width,
+                                g,
+                                lane.scratch.as_mut_slice(),
+                            )?;
+                            for p in 0..r {
+                                accumulate(
+                                    &mut tau.as_mut_slice()[p * n + start..p * n + start + width],
+                                    &potential[start..start + width],
+                                    &lane.scratch.as_slice()[p * stride..p * stride + width],
+                                );
+                            }
                         }
                     }
                 }
-                paw.add(form.lambda, &prepared, rho.as_slice());
-                poisson.solve_real_in_place(rho.as_mut_slice())?;
-                paw.compensation_into(&prepared, potential.as_mut_slice());
-                for (u, hartree) in potential.as_mut_slice().iter_mut().zip(rho.as_slice()) {
-                    *u = form.lambda * (hartree + *u);
-                }
-                let s = &form.u * form.v.transpose();
-                let g = &densities.frame * ((&s + s.transpose()) * 0.5);
-                for start in (0..n).step_by(stride) {
-                    let width = samples.load(start)?;
-                    let chi = DMatrixView::from_slice(samples.values(), stride, m);
-                    let chi = chi.rows(0, width);
-                    let mut action = DMatrixViewMut::from_slice(scratch.as_mut_slice(), stride, r);
-                    let mut action = action.rows_mut(0, width);
-                    action.gemm(1., &chi, &g, 0.);
-                    for p in 0..r {
-                        let weights = &potential.as_slice()[start..start + width];
+                for first in (0..if serial { 0 } else { blocks }).step_by(batch) {
+                    let count = batch.min(blocks - first);
+                    let parts = ctx.map_tasks(Level::Threads, &mut states, count, |lane, t| {
+                        let start = (first + t) * stride;
+                        let width = lane.samples.load(start)?;
                         // `tau` is `n x r` column-major: orbital `p` is one row of the `r x n` action.
-                        let rows = &mut tau.as_mut_slice()[p * n + start..p * n + start + width];
-                        for ((t, w), a) in rows.iter_mut().zip(weights).zip(action.column(p).iter())
-                        {
-                            *t += w * a;
+                        let mut part = vec![0.; r * width];
+                        for p in 0..r {
+                            part[p * width..(p + 1) * width].copy_from_slice(
+                                &tau.as_slice()[p * n + start..p * n + start + width],
+                            );
+                        }
+                        for (potential, g) in potentials.iter().zip(&actions) {
+                            block_product(
+                                lane.samples.values(),
+                                stride,
+                                width,
+                                g,
+                                lane.scratch.as_mut_slice(),
+                            )?;
+                            for p in 0..r {
+                                accumulate(
+                                    &mut part[p * width..(p + 1) * width],
+                                    &potential[start..start + width],
+                                    &lane.scratch.as_slice()[p * stride..p * stride + width],
+                                );
+                            }
+                        }
+                        Ok(part)
+                    })?;
+                    for (t, part) in parts.into_iter().enumerate() {
+                        let start = (first + t) * stride;
+                        let width = part.len() / r.max(1);
+                        for p in 0..r {
+                            tau.as_mut_slice()[p * n + start..p * n + start + width]
+                                .copy_from_slice(&part[p * width..(p + 1) * width]);
                         }
                     }
                 }
             }
+            drop((states, window_bytes));
+            drop(stage);
             // The frame's action is contracted before the PAW terms close, so the Poisson solver
             // and the action are gone when their derivative samples are built.
+            let stage = ctx.stage("fixed density frame contraction");
             terms.push((
                 "two_body/basis",
                 grid::contract(self, &frame, points.as_slice(), tau.as_slice()),
             ));
-            drop((rho, potential, scratch, samples, poisson, tau));
+            drop(tau);
+            drop(stage);
+            let stage = ctx.stage("fixed density PAW finish");
             let contributions = paw.finish()?;
+            drop(stage);
             for part in contributions {
                 terms.push((part.name, part.gradient));
             }

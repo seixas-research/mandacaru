@@ -638,30 +638,47 @@ impl PyContext {
         py: Python<'_>,
         request_json: &str,
         dataset_paths: Vec<String>,
-    ) -> PyResult<periodic::PyCrystal> {
+    ) -> PyResult<Py<PyAny>> {
         self._periodic_problem_from_request(py, request_json, dataset_paths)
     }
+    /// The crystal of a request: the whole crystal of one process, or, on a group of more than
+    /// one rank, the share of this rank (`DistributedProblem`).
     #[doc(hidden)]
     fn _periodic_problem_from_request(
         &self,
         py: Python<'_>,
         request_json: &str,
         dataset_paths: Vec<String>,
-    ) -> PyResult<periodic::PyCrystal> {
+    ) -> PyResult<Py<PyAny>> {
         let v: serde_json::Value = serde_json::from_str(request_json)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         let setup = setup_from_request(&self.inner, &v, &dataset_paths)?;
         let setup_arc = std::sync::Arc::new(setup);
         let setup_for_build = setup_arc.clone();
+        if crate::group::size() > 1 {
+            let share = py
+                .detach(|| crate::group::with_ranks(|ranks| setup_for_build.build_on(ranks)))
+                .map_err(error)?;
+            return Ok(Py::new(
+                py,
+                crate::periodic_group::PyDistributedCrystal::new(share, setup_arc),
+            )?
+            .into_any());
+        }
         let crystal = py
             .detach(|| setup_for_build.build(&self.inner))
             .map_err(error)?;
-        Ok(periodic::PyCrystal {
-            inner: std::sync::Arc::new(crystal),
-            setup: Some(setup_arc),
-        })
+        Ok(Py::new(
+            py,
+            periodic::PyCrystal {
+                inner: std::sync::Arc::new(crystal),
+                setup: Some(setup_arc),
+            },
+        )?
+        .into_any())
     }
     fn load_crystal(&self, py: Python<'_>, path: &str) -> PyResult<PyCrystal> {
+        crate::group::require_alone("loading a saved crystal").map_err(error)?;
         let inner = py
             .detach(|| Crystal::load(&self.inner, path))
             .map_err(error)?;
@@ -876,6 +893,29 @@ impl PyContext {
             precision,
         )
     }
+    /// The molecule's integrals in float32 (`MolecularIntegralsF32`): the generic driver's
+    /// scalar. Not reached from `Mandacaru` until the entry switches to it.
+    #[pyo3(signature=(geometry,*,basis_spec="{\"name\":\"HAO\"}",spacing_bohr=0.37794522492515404,grid=None,kinetic="spectral",cholesky_tolerance=None))]
+    fn molecular_integrals_f32(
+        &self,
+        py: Python<'_>,
+        geometry: &PyGeometry,
+        basis_spec: &str,
+        spacing_bohr: f64,
+        grid: Option<&PySpatialGrid>,
+        kinetic: &str,
+        cholesky_tolerance: Option<f64>,
+    ) -> PyResult<molecular::PyIntegralsF32> {
+        molecular::PyIntegralsF32::build(
+            py,
+            &self.inner,
+            geometry,
+            basis_spec,
+            grid,
+            spacing_bohr,
+            (kinetic, cholesky_tolerance),
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false))]
     fn paw_molecular_integrals(
@@ -1009,7 +1049,8 @@ impl PyContext {
         )
     }
     /// A calculation context of `kpts x bands x threads` processors (`threads=None`: the
-    /// default worker count, `MANDACARU_NUM_THREADS`, then `OMP_NUM_THREADS`, then the hardware).
+    /// default worker count, `MANDACARU_NUM_THREADS`, then `OMP_NUM_THREADS`, then the hardware
+    /// threads shared out among the MPI ranks on the node).
     #[new]
     #[pyo3(signature = (threads=None, kpts=1, bands=1, memory_limit_bytes=34359738368, disk_offload_bytes=None, scratch_dir=None, auto=false))]
     #[allow(clippy::too_many_arguments)]
@@ -1040,7 +1081,7 @@ impl PyContext {
             .map_err(error)?,
         })
     }
-    /// Whether the processors are spread over the k-point tasks of each region (`auto`, P7).
+    /// Whether the processors are spread over the k-point tasks of each region (`auto`).
     #[getter]
     fn auto(&self) -> bool {
         self.inner.auto_layout()
@@ -1121,11 +1162,13 @@ impl PyContext {
         }
     }
     /// The context's high-water marks as `[PERFORMANCE]` writes them: `context_peak_MiB` (the
-    /// reservation peak) and `workers_peak` (the most worker threads that ran at once).
+    /// reservation peak), `workers_peak` (the most worker threads that ran at once) and `device`
+    /// (the Metal device the float32 kernels ran on and what ran there, or why none did).
     fn peaks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let peaks = PyDict::new(py);
         peaks.set_item("context_peak_MiB", self.inner.memory_peak_mib())?;
         peaks.set_item("workers_peak", self.inner.workers_peak())?;
+        peaks.set_item("device", self.inner.device_report())?;
         Ok(peaks)
     }
 
@@ -1373,7 +1416,7 @@ impl PyContext {
 }
 
 /// The worker count a context takes when none is requested (`MANDACARU_NUM_THREADS`, then
-/// `OMP_NUM_THREADS`, then the hardware parallelism).
+/// `OMP_NUM_THREADS`, then the hardware parallelism shared out among the MPI ranks on the node).
 #[pyfunction]
 pub fn num_threads() -> usize {
     mandacaru_math::default_threads()

@@ -35,10 +35,10 @@ fn sparse_storage_counts_connected_rows_instead_of_pauli_terms() {
 }
 
 #[test]
-fn sparse_apply_of_a_complex64_state_accumulates_in_float64() {
-    // The stored values and the output row are float64 whatever the state's
-    // precision: the result equals the float64 apply of the same (rounded) state
-    // to float64 round-off, not to float32 round-off.
+fn sparse_apply_of_a_float32_problem_agrees_with_the_matrix_free_action_and_float64() {
+    // Every number of the float32 instance is a float32: the sparse store and the matrix-free
+    // action are the same definition at float32 round-off, and both sit at float32 round-off of
+    // the float64 apply of the same (rounded) state.
     let context = Context::new(Some(1), 8 << 20).unwrap();
     {
         let n = 10;
@@ -60,7 +60,18 @@ fn sparse_apply_of_a_complex64_state_accumulates_in_float64() {
                 terms.push((label, C64::new(0.5 + 0.01 * q as f64, 0.)));
             }
         }
-        let operator = Operator::new(&context, n, &terms).unwrap();
+        let narrow_terms: Vec<(String, num_complex::Complex32)> = terms
+            .iter()
+            .map(|(label, c)| {
+                (
+                    label.clone(),
+                    num_complex::Complex32::new(c.re as f32, c.im as f32),
+                )
+            })
+            .collect();
+        let wide_operator = Operator::new(&context, n, &terms).unwrap();
+        let operator = Operator::new(&context, n, &narrow_terms).unwrap();
+        let wide_sparse = SparseMatrix::new(&context, &basis, &wide_operator).unwrap();
         let sparse = SparseMatrix::new(&context, &basis, &operator).unwrap();
         let narrow: Vec<num_complex::Complex32> = (0..basis.len())
             .map(|i| num_complex::Complex32::new((i as f32 * 0.37).sin(), (i as f32 * 0.11).cos()))
@@ -69,17 +80,18 @@ fn sparse_apply_of_a_complex64_state_accumulates_in_float64() {
             .iter()
             .map(|c| C64::new(f64::from(c.re), f64::from(c.im)))
             .collect();
-        let mut from_narrow = vec![C64::default(); basis.len()];
+        let mut from_narrow = vec![num_complex::Complex32::default(); basis.len()];
         let mut from_wide = vec![C64::default(); basis.len()];
         sparse.apply_into(&narrow, &mut from_narrow);
-        sparse.apply_into(&widened, &mut from_wide);
-        assert_eq!(from_narrow, from_wide);
-        let mut matrix_free = vec![C64::default(); basis.len()];
+        wide_sparse.apply_into(&widened, &mut from_wide);
+        let mut matrix_free = vec![num_complex::Complex32::default(); basis.len()];
         operator.apply_into(&basis, &narrow, &mut matrix_free);
-        assert!(matrix_free
-            .iter()
-            .zip(&from_narrow)
-            .all(|(a, b)| (a - b).norm() < 1e-12));
+        for ((a, b), c) in from_narrow.iter().zip(&from_wide).zip(&matrix_free) {
+            let a = C64::new(f64::from(a.re), f64::from(a.im));
+            let c = C64::new(f64::from(c.re), f64::from(c.im));
+            assert!((a - b).norm() < 2e-4, "{a} {b}");
+            assert!((a - c).norm() < 2e-4, "{a} {c}");
+        }
     }
     assert_eq!(context.memory_used(), 0);
 }

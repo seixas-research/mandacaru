@@ -145,6 +145,17 @@ impl ModelProblem for Model {
         QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
     }
     fn problem_with(&self, ctx: &Context, options: &ProblemOptions) -> Result<QuantumProblem> {
+        // The Hamiltonian of a model is formed by the molecular layer in float64 until
+        // `Model::operator` is generic over the precision: a float32 problem has no operator to
+        // be built from, and none is narrowed from a float64 one.
+        if options.precision == Precision::Float32 {
+            return Err(Error::Unsupported(
+                "a float32 quantum problem needs the model's Hamiltonian formed in float32 \
+                 (`Model::operator` generic over the precision), which the molecular layer does \
+                 not provide yet"
+                    .into(),
+            ));
+        }
         if options.sparse && options.dense {
             return Err(Error::Invalid(
                 "choose either dense or sparse storage".into(),
@@ -169,8 +180,7 @@ impl ModelProblem for Model {
                 space,
                 options.dense && !options.symmetry_sector,
                 options.include_singles,
-            )?
-            .with_precision(options.precision);
+            )?;
         // The model's own pool (the collinear fermionic one, or the spinor model's spin-orbit one)
         // stays as built; any other name replaces it, and a spinor model refuses the names that
         // keep the spin of an excitation.
@@ -195,12 +205,17 @@ impl ModelProblem for Model {
             }
             _ => labels,
         };
-        if options.bloch_momentum.is_some() || (spinor_crystal && labels.is_some()) {
-            problem = problem.with_crystal_symmetry(options.bloch_momentum.as_ref(), labels)?;
+        // The restrictions filter the problem in place: the problem built above is the only one,
+        // not a copy beside it (a copy would hold a second Hamiltonian and a second pool, built
+        // whole, while the first still lives).
+        if let Some(momentum) = options.bloch_momentum.as_ref() {
+            problem.restrict_momentum(momentum)?;
         }
-        // The plan is attached after the crystal symmetry, which rebuilds the problem as a copy:
-        // the copy carries a plan (`clone_for_symmetry`), so the order is not what keeps it, but
-        // attaching it last spares copying it.
+        if let Some(labels) = labels.filter(|_| spinor_crystal || options.bloch_momentum.is_some())
+        {
+            problem.restrict_point_symmetry(labels)?;
+        }
+        // The plan is attached after the crystal symmetry, so that no step copies it.
         if options.measurement == Measurement::DoubleFactorized {
             let plan = self.factorized_measurement(ctx)?;
             problem.factorize(plan)?;

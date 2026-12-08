@@ -7,8 +7,7 @@
 //! row first). So
 //! - the memory resident and charged is `n x stride`, within an eighth of the factors, and never
 //!   a row's partially filled pages beyond it;
-//! - the update `sum_k L[a,k] L[pivot,k]` of every row is one contiguous dot product, parallel
-//!   over rows;
+//! - the update `sum_k L[a,k] L[pivot,k]` of every row is one contiguous dot product;
 //! - the pair-major matrix `n x rank` of [`super::integrals::Eri::Cholesky`] is made at the end
 //!   by sliding the rows down to stride `rank` (into pages they already occupy) and releasing the
 //!   capacity beyond, so the factors are never held twice.
@@ -49,9 +48,11 @@ fn dot<T: Sample>(a: &[T], b: &[T]) -> f64 {
 }
 
 impl<'a, T: Sample> GrowingRows<'a, T> {
-    pub(super) fn new(ctx: &'a Context, rows: usize) -> Result<Self> {
+    /// `rows` rows that gain entries one at a time, up to `columns` of them (the most a
+    /// factorization of that many pairs can have, whatever share of them the rows are).
+    pub(super) fn new(ctx: &'a Context, rows: usize, columns: usize) -> Result<Self> {
         let elem = std::mem::size_of::<T>();
-        let limit = rows
+        let limit = columns
             .min(ctx.free_budget_bytes() / mandacaru_math::product(&[rows, elem])?.max(1))
             .max(1);
         Ok(Self {
@@ -74,7 +75,6 @@ impl<'a, T: Sample> GrowingRows<'a, T> {
     }
 
     /// `out[a] = sum_k L[a,k] pivot[k]` for every row (`pivot` is a filled row).
-    #[allow(dead_code)]
     pub(super) fn apply(&self, pivot: &[T], out: &mut [f64]) {
         debug_assert_eq!(pivot.len(), self.count);
         if self.count == 0 {

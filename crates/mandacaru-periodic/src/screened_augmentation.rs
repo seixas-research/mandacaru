@@ -26,7 +26,7 @@
 //! The one-center terms (`Delta W^SR`, `V`, the frozen semilocal exchange) are NOT here. They
 //! plug in through [`OneCenter`].
 //!
-//! Two approximations are measured, not hidden (log, section W-E4P / P1). The shapes are
+//! Two approximations are measured, not hidden. The shapes are
 //! evaluated at the wrapped wave vector `Q` of each grid index, each alias with its own origin
 //! phase, not averaged at one origin phase as the setup's `hats` are: that averaged form breaks
 //! the exact translation invariance of `K` (the origin phase is at one alias, the atoms at the

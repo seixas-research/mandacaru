@@ -154,7 +154,7 @@ impl PyIntegrals {
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
     /// a converged collinear reference. `symmetrize` projects the density onto the molecule's
     /// point group at every iteration (`rhf` and `uhf`; `ghf` refuses it).
-    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None))]
+    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None))]
     #[allow(clippy::too_many_arguments)]
     fn mean_field(
         &self,
@@ -170,6 +170,9 @@ impl PyIntegrals {
         charge: i32,
         n_electrons: Option<usize>,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
+        checkpoint: Option<String>,
+        checkpoint_every: Option<usize>,
+        resume: Option<String>,
     ) -> PyResult<PyMeanField> {
         let options = ScfOptions {
             max_iterations,
@@ -179,17 +182,67 @@ impl PyIntegrals {
             symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
+        let schedule = mandacaru_math::checkpoint::Schedule::new(
+            checkpoint.as_deref(),
+            checkpoint_every,
+            resume.as_deref(),
+        )
+        .map_err(error)?;
+        if schedule.is_some() && (moment_vectors.is_some() || target.is_some()) {
+            return Err(error(mandacaru_math::Error::Unsupported(
+                "noncollinear initial moments and excited states are not checkpointed: \
+                 Hartree-Fock energies are ('rhf' and 'uhf')"
+                    .into(),
+            )));
+        }
+        // On a group of ranks the Cholesky vectors are split and the Fock matrices are folded
+        // over them in the order of the pivots: the energy and the orbitals of one process, bit
+        // for bit. What the split does not run is refused here, by name, and on every rank alike.
+        let distributed = crate::group::size() > 1;
+        if distributed && (moment_vectors.is_some() || target.is_some()) {
+            return Err(error(mandacaru_math::Error::Unsupported(
+                "noncollinear initial moments and excited states are not run on a group of ranks: \
+                 Hartree-Fock energies are ('rhf' and 'uhf')"
+                    .into(),
+            )));
+        }
         let (inner, excited) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                let inner = match moment_vectors.as_deref() {
-                    Some(moments) => self.inner.mean_field_noncollinear(
-                        method,
-                        charge,
-                        moments,
-                        n_electrons,
-                        &options,
-                    )?,
-                    None => self.inner.mean_field(method, num_particles, &options)?,
+                let inner = if distributed {
+                    crate::group::with_ranks(|ranks| {
+                        let shared = self.inner.cholesky_on(ranks)?;
+                        match &schedule {
+                            Some(schedule) => self.inner.mean_field_checkpointed_on(
+                                &shared,
+                                ranks,
+                                method,
+                                num_particles,
+                                &options,
+                                schedule,
+                            ),
+                            None => self.inner.mean_field_on(
+                                &shared,
+                                ranks,
+                                method,
+                                num_particles,
+                                &options,
+                            ),
+                        }
+                    })?
+                } else if let Some(schedule) = &schedule {
+                    self.inner
+                        .mean_field_checkpointed(method, num_particles, &options, schedule)?
+                } else {
+                    match moment_vectors.as_deref() {
+                        Some(moments) => self.inner.mean_field_noncollinear(
+                            method,
+                            charge,
+                            moments,
+                            n_electrons,
+                            &options,
+                        )?,
+                        None => self.inner.mean_field(method, num_particles, &options)?,
+                    }
                 };
                 self.excited(inner, target)
             })
@@ -219,6 +272,7 @@ impl PyIntegrals {
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
+        crate::group::require_alone("a molecule's Kohn-Sham calculation").map_err(error)?;
         let options = ScfOptions {
             max_iterations,
             tolerance,
@@ -266,6 +320,7 @@ impl PyIntegrals {
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
+        crate::group::require_alone("a molecule's spinor Kohn-Sham calculation").map_err(error)?;
         let options = ScfOptions {
             max_iterations,
             tolerance,
@@ -316,6 +371,8 @@ impl PyIntegrals {
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
     ) -> PyResult<PyMeanField> {
+        crate::group::require_alone("a molecule's noncollinear spinor Kohn-Sham calculation")
+            .map_err(error)?;
         let options = ScfOptions {
             max_iterations,
             tolerance,

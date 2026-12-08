@@ -108,7 +108,7 @@ fn bounded_sector_lookup_matches_sorted_indices_and_preserves_cancellation_check
                 .unwrap();
             let hopping = encoding.map_operator(&ctx, &hopping).unwrap();
             basis.check_invariant(&hopping).unwrap();
-            let leaking = jw.monomial(&ctx, &[(0, true), (1, true)]).unwrap();
+            let leaking = jw.monomial::<f64>(&ctx, &[(0, true), (1, true)]).unwrap();
             // Single creation pairs change tapered parity, so mapping itself
             // may reject them before the sector check.
             if let Ok(leaking) = encoding.map_operator(&ctx, &leaking) {

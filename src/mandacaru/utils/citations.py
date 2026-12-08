@@ -153,6 +153,7 @@ _ANALYSIS_KEYS = {
     "z2": ("Fu2007", "Soluyanov2011a", "Soluyanov2011b", "Yu2011"),
     "anomalous-hall": ("Thouless1982", "Fukui2005", "Xiao2010"),
     "isosurface": ("Kuhn1960", "Doi1991"),
+    "elf": ("BeckeEdgecombe1990", "Savin1992"),
     # Linear-response excited states of a molecule (``calc.get_excitations``).
     "excited-states": ("RungeGross1984", "Casida1995", "HirataHeadGordon1999",
                        "StratmannScuseriaFrisch1998", "Martin2003"),
@@ -352,7 +353,8 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
     ``"polarization"``, ``"born-charges"``, ``"piezoelectric"``,
     ``"berry-phase"``, ``"berry-curvature"`` (with the Chern number), ``"z2"`` (the Z2 invariant,
     ``get_z2_invariant`` and the Wannier-center flow), ``"anomalous-hall"``,
-    ``"excited-states"`` (``get_excitations``) or ``"isosurface"``.
+    ``"excited-states"`` (``get_excitations``), ``"elf"`` (``get_elf``, the electron
+    localization function) or ``"isosurface"``.
     Circuit-measured energies (``shots`` or ``execute_circuits`` on a quantum
     method) also cite the parameter-shift gradient.
 

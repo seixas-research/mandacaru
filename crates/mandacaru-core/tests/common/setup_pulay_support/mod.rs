@@ -1,6 +1,6 @@
 //! Shared by the `setup_pulay*` tests: a case (Si, Al2 or Al, SZ, `lda-sr`) built by the setup in
 //! the test, with its grid, an atom-by-atom way of moving the basis, the projectors and the
-//! short-range spheres, and the central difference that every gate of CF-2 is.
+//! short-range spheres, and the central difference that every gate of those tests is.
 #![allow(dead_code)]
 
 use crate::{setup_gradients_support::*, setup_shells_support::projector_list};

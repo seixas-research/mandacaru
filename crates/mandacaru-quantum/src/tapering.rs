@@ -65,10 +65,16 @@
 //!   tapering find the same generators and share the cut, the report and the bound.
 use super::{
     algebra::{Basis, Operator, Term},
-    amplitude::Amplitude,
-    Encoding, C64,
+    amplitude::Scalar,
+    Encoding,
 };
 use mandacaru_math::{product, Buffer, Context, Error, Result};
+use num_complex::Complex;
+
+/// `|c|` of a complex number of `T`.
+fn magnitude<T: Scalar>(c: Complex<T>) -> T {
+    c.re.hyp(c.im)
+}
 
 /// A tapered coefficient below this is treated as cancelled.
 pub const TAPER_TOLERANCE: f64 = 1e-12;
@@ -143,9 +149,9 @@ enum Leaks {
 
 /// The terms [`Leaks::Noise`] dropped.
 #[derive(Clone, Copy, Default)]
-struct Dropped {
+struct Dropped<T> {
     count: usize,
-    norm: f64,
+    norm: T,
 }
 
 /// The Z2 symmetries of one Hamiltonian and the sector of its reference.
@@ -216,14 +222,18 @@ impl Taper {
     /// collected from the `Context`'s budget. The terms below the cut that break a generator
     /// found are counted into [`Taper::report`]; their 1-norm above [`TAPER_DROP_BOUND`] is
     /// refused by name, so no tapering is silent about what it removes.
-    pub fn find(ctx: &Context, hamiltonian: &Operator, reference: u64) -> Result<Option<Self>> {
+    pub fn find<T: Scalar>(
+        ctx: &Context,
+        hamiltonian: &Operator<T>,
+        reference: u64,
+    ) -> Result<Option<Self>> {
         let cut = TAPER_CUT;
         let n = hamiltonian.n;
         let _masks = ctx.reserve(product(&[hamiltonian.terms.len(), 8])?)?;
         let mut masks: Vec<u64> = hamiltonian
             .terms
             .iter()
-            .filter(|t| t.coefficient.norm() >= cut)
+            .filter(|t| magnitude(t.coefficient) >= T::constant(cut))
             .map(|t| t.x)
             .collect();
         masks.sort_unstable();
@@ -254,13 +264,13 @@ impl Taper {
                 ..TaperReport::default()
             },
         };
-        let (mut dropped, mut norm) = (0, 0.);
+        let (mut dropped, mut norm) = (0, T::ZERO);
         for t in hamiltonian.terms.iter().filter(|t| taper.is_noise(t)) {
             dropped += 1;
-            norm += t.coefficient.norm();
+            norm += magnitude(t.coefficient);
         }
         taper.report.dropped = dropped;
-        taper.report.norm = norm;
+        taper.report.norm = norm.report();
         if taper.report.norm > TAPER_DROP_BOUND {
             return Err(Error::Invalid(format!(
                 "Z2 symmetry search refused: the {} terms below {:.1e} that break the symmetries \
@@ -276,8 +286,8 @@ impl Taper {
     /// Whether `t` is a term the cut ignored that breaks a generator: below the cut and not
     /// commuting with a generator. The one rule of what is dropped; [`Taper::find`] counts these,
     /// and [`Taper::hamiltonian`] and [`Taper::cleaned`] remove them.
-    fn is_noise(&self, t: &Term) -> bool {
-        t.coefficient.norm() < self.report.tolerance && self.leaks(t.x)
+    fn is_noise<T: Scalar>(&self, t: &Term<T>) -> bool {
+        magnitude(t.coefficient) < T::constant(self.report.tolerance) && self.leaks(t.x)
     }
 
     /// The register width after tapering.
@@ -294,7 +304,7 @@ impl Taper {
 
     /// `operator` reduced to the tapered register. Refuses an operator with a term that does not
     /// commute with the symmetries, which tapering would silently replace by its projection.
-    pub fn operator(&self, ctx: &Context, operator: &Operator) -> Result<Operator> {
+    pub fn operator<T: Scalar>(&self, ctx: &Context, operator: &Operator<T>) -> Result<Operator<T>> {
         self.check_symmetric(operator, 0.)?;
         Ok(self.reduce(ctx, operator, Leaks::Refuse)?.0)
     }
@@ -303,7 +313,11 @@ impl Taper {
     /// the terms below the noise cut that break a generator, which [`Taper::report`] counted when
     /// they were found (this checks that the Hamiltonian given is that one), and refuses a leaking
     /// term at or above the cut. The groups of its decomposition follow the same rule.
-    pub fn hamiltonian(&self, ctx: &Context, hamiltonian: &Operator) -> Result<Operator> {
+    pub fn hamiltonian<T: Scalar>(
+        &self,
+        ctx: &Context,
+        hamiltonian: &Operator<T>,
+    ) -> Result<Operator<T>> {
         self.check_symmetric(hamiltonian, self.report.tolerance)?;
         let (out, dropped) = self.reduce(ctx, hamiltonian, Leaks::Noise)?;
         self.check_dropped(dropped)?;
@@ -314,7 +328,11 @@ impl Taper {
     /// [`Taper::report`] counted (the same drop as [`Taper::hamiltonian`], with no tapering). A
     /// term that breaks a generator at or above the cut is refused, and so is an operator that is
     /// not the Hamiltonian the symmetries were found on. The groups of its decomposition follow.
-    pub fn cleaned(&self, ctx: &Context, hamiltonian: &Operator) -> Result<Operator> {
+    pub fn cleaned<T: Scalar>(
+        &self,
+        ctx: &Context,
+        hamiltonian: &Operator<T>,
+    ) -> Result<Operator<T>> {
         if hamiltonian.n != self.n {
             return Err(Error::Invalid(
                 "the operator is not on the Hamiltonian's register".into(),
@@ -328,15 +346,19 @@ impl Taper {
 
     /// `operator` without the terms [`Taper::is_noise`] selects, counted from the top level; the
     /// groups of its decomposition are cleaned the same way and their counts are not added.
-    fn without_noise(&self, ctx: &Context, operator: &Operator) -> Result<(Operator, Dropped)> {
-        let mut dropped = Dropped::default();
+    fn without_noise<T: Scalar>(
+        &self,
+        ctx: &Context,
+        operator: &Operator<T>,
+    ) -> Result<(Operator<T>, Dropped<T>)> {
+        let mut dropped = Dropped::<T>::default();
         let mut out = {
             let _kept = ctx.reserve(product(&[operator.terms.len(), 32])?)?;
             let mut kept = Vec::with_capacity(operator.terms.len());
             for t in &operator.terms {
                 if self.is_noise(t) {
                     dropped.count += 1;
-                    dropped.norm += t.coefficient.norm();
+                    dropped.norm += magnitude(t.coefficient);
                 } else {
                     kept.push(*t);
                 }
@@ -351,9 +373,13 @@ impl Taper {
 
     /// Whether `dropped` is what the search counted: the operator reduced or cleaned is the
     /// Hamiltonian the symmetries were found on.
-    fn check_dropped(&self, dropped: Dropped) -> Result<()> {
-        let (count, norm) = (self.report.dropped, self.report.norm);
-        if dropped.count != count || (dropped.norm - norm).abs() > 1e-9 * norm.max(dropped.norm) {
+    fn check_dropped<T: Scalar>(&self, dropped: Dropped<T>) -> Result<()> {
+        let count = self.report.dropped;
+        let norm = T::constant(self.report.norm);
+        let larger = if dropped.norm > norm { dropped.norm } else { norm };
+        if dropped.count != count
+            || (dropped.norm - norm).mag() > T::OPTIMIZER_TOLERANCE * larger
+        {
             return Err(Error::Invalid(
                 "the operator is not the Hamiltonian the symmetries were found on: it drops a \
                  different set of terms than the symmetry report counted"
@@ -448,13 +474,13 @@ impl Taper {
     /// `U_j = (tau_j + X_{q_j}) / sqrt 2` sends `|b>` to `sign_j |c>|x_j>` when the anchor bit of
     /// `b` is 0 and to `|c>|x_j>` when it is 1 (`|x_j>` the `X` eigenstate of the sector sign), and
     /// `U_j^2 = 1`, so the factor is `sign_j` for each clear anchor bit.
-    pub fn lift_phase(&self, ket: u64) -> f64 {
+    pub fn lift_phase<T: Scalar>(&self, ket: u64) -> T {
         self.anchors
             .iter()
             .zip(&self.signs)
-            .fold(1., |factor, (&q, &sign)| {
+            .fold(T::ONE, |factor, (&q, &sign)| {
                 if ket & bit(self.n, q) == 0 {
-                    factor * f64::from(sign)
+                    factor * T::constant(f64::from(sign))
                 } else {
                     factor
                 }
@@ -479,8 +505,8 @@ impl Taper {
 
     /// `U_j = (tau_j + X_{q_j}) / sqrt 2`, the Hermitian Clifford sending the `j`-th generator to
     /// the `X` on its anchor.
-    fn clifford(&self, ctx: &Context, j: usize) -> Result<Operator> {
-        let root = std::f64::consts::FRAC_1_SQRT_2;
+    fn clifford<T: Scalar>(&self, ctx: &Context, j: usize) -> Result<Operator<T>> {
+        let root = T::constant(std::f64::consts::FRAC_1_SQRT_2);
         Operator::from_terms(
             ctx,
             self.n,
@@ -488,12 +514,12 @@ impl Taper {
                 Term {
                     x: 0,
                     z: self.generators[j],
-                    coefficient: C64::new(root, 0.),
+                    coefficient: Complex::new(root, T::ZERO),
                 },
                 Term {
                     x: bit(self.n, self.anchors[j]),
                     z: 0,
-                    coefficient: C64::new(root, 0.),
+                    coefficient: Complex::new(root, T::ZERO),
                 },
             ],
         )
@@ -527,7 +553,11 @@ impl Taper {
     /// result equals the tapered one. The result has `2^n` amplitudes (`n` the untapered width),
     /// charged to the `Context` before it is allocated: this is the state-vector route, and the
     /// allocation is what a register too wide for one refuses.
-    pub fn lift<A: Amplitude>(&self, ctx: &Context, state: &[A]) -> Result<Buffer<C64>> {
+    pub fn lift<T: Scalar>(
+        &self,
+        ctx: &Context,
+        state: &[Complex<T>],
+    ) -> Result<Buffer<Complex<T>>> {
         let width = self.width();
         let tapered = 1usize.checked_shl(width as u32).ok_or(Error::Overflow)?;
         if state.len() != tapered {
@@ -537,12 +567,12 @@ impl Taper {
             )));
         }
         let full_size = 1usize.checked_shl(self.n as u32).ok_or(Error::Overflow)?;
-        let mut full = ctx.allocate::<C64>(full_size)?;
+        let mut full = ctx.allocate::<Complex<T>>(full_size)?;
         let kept: Vec<usize> = (0..self.n).filter(|j| !self.anchors.contains(j)).collect();
-        let root = std::f64::consts::FRAC_1_SQRT_2.powi(self.anchors.len() as i32);
+        let root = T::constant(std::f64::consts::FRAC_1_SQRT_2).powi(self.anchors.len() as i32);
         for (t, amplitude) in state.iter().enumerate() {
-            let amplitude = amplitude.widen();
-            if amplitude == C64::default() {
+            let amplitude = *amplitude;
+            if amplitude == Complex::default() {
                 continue;
             }
             let base = kept
@@ -555,7 +585,7 @@ impl Taper {
                 for (i, (&q, &sign)) in self.anchors.iter().zip(&self.signs).enumerate() {
                     if pattern >> i & 1 == 1 {
                         index |= bit(self.n, q);
-                        factor *= f64::from(sign);
+                        factor *= T::constant(f64::from(sign));
                     }
                 }
                 full.as_mut_slice()[index as usize] = amplitude * factor;
@@ -582,11 +612,11 @@ impl Taper {
     /// One term in, one term out: the conjugation of a whole operator is one pass over its
     /// terms, with no composition against the Cliffords. Anything but a sign on a real string
     /// (a non-real phase, a `Z` or `Y` left on an anchor) is an internal error, raised by name.
-    pub fn map_term(&self, t: &Term) -> Result<Option<Term>> {
+    pub fn map_term<T: Scalar>(&self, t: &Term<T>) -> Result<Option<Term<T>>> {
         if self.leaks(t.x) {
             return Ok(None);
         }
-        let one = C64::new(1., 0.);
+        let one = Complex::new(T::ONE, T::ZERO);
         let mut string = Term {
             x: t.x,
             z: t.z,
@@ -609,12 +639,13 @@ impl Taper {
             }
         }
         // A Hermitian string stays Hermitian under a Clifford conjugation: the phase is a sign.
-        if string.coefficient.im != 0. {
+        if string.coefficient.im != T::ZERO {
             return Err(Error::Invalid(format!(
-                "internal error in tapering: the string {} has the non-real phase {} after \
+                "internal error in tapering: the string {} has the non-real phase {}+{}i after \
                  the conjugation",
                 t.label(self.n),
-                string.coefficient
+                string.coefficient.re.report(),
+                string.coefficient.im.report()
             )));
         }
         let mut sign = string.coefficient.re;
@@ -622,7 +653,7 @@ impl Taper {
             let anchor = bit(self.n, q);
             match (string.x & anchor != 0, string.z & anchor != 0) {
                 (false, false) => {}
-                (true, false) => sign *= f64::from(eigenvalue),
+                (true, false) => sign *= T::constant(f64::from(eigenvalue)),
                 _ => {
                     return Err(Error::Invalid(format!(
                         "internal error in tapering: qubit {q} carries Z or Y after the \
@@ -645,18 +676,19 @@ impl Taper {
     /// does not commute with the generators is handled as `leaks` says; the terms dropped are
     /// counted from the top level of `operator` (its decomposition groups hold the same terms
     /// again, so their counts are not added).
-    fn reduce(
+    fn reduce<T: Scalar>(
         &self,
         ctx: &Context,
-        operator: &Operator,
+        operator: &Operator<T>,
         leaks: Leaks,
-    ) -> Result<(Operator, Dropped)> {
+    ) -> Result<(Operator<T>, Dropped<T>)> {
         if operator.n != self.n {
             return Err(Error::Invalid(
                 "the operator is not on the tapered Hamiltonian's register".into(),
             ));
         }
-        let mut dropped = Dropped::default();
+        let tolerance = T::constant(TAPER_TOLERANCE);
+        let mut dropped = Dropped::<T>::default();
         let mut out = {
             let _mapped = ctx.reserve(product(&[operator.terms.len(), 32])?)?;
             let mut terms = Vec::with_capacity(operator.terms.len());
@@ -664,12 +696,12 @@ impl Taper {
                 if self.leaks(t.x) {
                     if matches!(leaks, Leaks::Noise) && self.is_noise(t) {
                         dropped.count += 1;
-                        dropped.norm += t.coefficient.norm();
+                        dropped.norm += magnitude(t.coefficient);
                         continue;
                     }
                     return Err(leak_error(operator.n, t));
                 }
-                if t.coefficient.norm() <= TAPER_TOLERANCE {
+                if magnitude(t.coefficient) <= tolerance {
                     continue;
                 }
                 match self.map_term(t)? {
@@ -681,14 +713,14 @@ impl Taper {
             if out
                 .terms
                 .iter()
-                .all(|t| t.coefficient.norm() > TAPER_TOLERANCE)
+                .all(|t| magnitude(t.coefficient) > tolerance)
             {
                 out
             } else {
-                let kept: Vec<Term> = out
+                let kept: Vec<Term<T>> = out
                     .terms
                     .iter()
-                    .filter(|t| t.coefficient.norm() > TAPER_TOLERANCE)
+                    .filter(|t| magnitude(t.coefficient) > tolerance)
                     .copied()
                     .collect();
                 Operator::from_terms(ctx, self.width(), kept)?
@@ -708,11 +740,11 @@ impl Taper {
     /// checks the full operator, every term of any size ([`Taper::operator`]'s contract, `cut`
     /// zero); [`Taper::hamiltonian`] passes the noise cut, below which a leaking term is not a
     /// refusal but a counted drop.
-    fn check_symmetric(&self, operator: &Operator, cut: f64) -> Result<()> {
+    fn check_symmetric<T: Scalar>(&self, operator: &Operator<T>, cut: f64) -> Result<()> {
         if let Some(term) = operator
             .terms
             .iter()
-            .find(|t| self.leaks(t.x) && t.coefficient.norm() >= cut)
+            .find(|t| self.leaks(t.x) && magnitude(t.coefficient) >= T::constant(cut))
         {
             return Err(leak_error(operator.n, term));
         }
@@ -729,7 +761,7 @@ impl Taper {
     }
 }
 
-fn leak_error(n: usize, term: &Term) -> Error {
+fn leak_error<T: Scalar>(n: usize, term: &Term<T>) -> Error {
     Error::Invalid(format!(
         "a term of this operator ({}) does not commute with the Z2 symmetries: \
          tapering would replace it by its projection, and an ansatz built from projected \

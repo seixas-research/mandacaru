@@ -6,7 +6,7 @@ Two options configure a calculation's native context, each with one parser here:
   ``k`` groups of k-point (and spin channel) tasks, each split into ``b`` groups of states,
   each running its kernels on ``t`` workers; the processor count is ``k * b * t``. A missing
   key is 1. Omitted, a calculation takes the ``auto`` layout: the default worker count
-  (``MANDACARU_NUM_THREADS``, then ``OMP_NUM_THREADS``, then the hardware) spread by the engine
+  (``MANDACARU_NUM_THREADS``, ``OMP_NUM_THREADS``, then the hardware per rank) spread by the engine
   over the k-point tasks of each region, with the bits of any explicit layout.
 * ``resources`` -- the memory budget (``memory_limit_bytes``), the size from which bulk arrays
   live on disk (``disk_offload_bytes``) and the scratch parent (``scratch_dir``).
@@ -67,7 +67,7 @@ def parse_resources(value, *, owner="resources", takes_layout=True):
             "parallelization={'kpts': ..., 'bands': ..., 'threads': ...}"
             if takes_layout
             else f"{owner} does not take 'threads': this helper runs on the default worker "
-            "count (MANDACARU_NUM_THREADS, then OMP_NUM_THREADS, then the hardware); a "
+            "count (MANDACARU_NUM_THREADS, then OMP_NUM_THREADS, then the hardware per rank); a "
             "calculation's processors are Mandacaru(parallelization=...)"
         )
     unknown = sorted(str(key) for key in settings if key not in RESOURCE_KEYS)

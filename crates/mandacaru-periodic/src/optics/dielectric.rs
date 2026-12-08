@@ -37,11 +37,16 @@
 //! It equals the whole-mesh sum to round-off. A run the reduction cannot carry visits the whole
 //! mesh and names the reason in [`Dielectric::whole_because`]: the Bethe-Salpeter kernel (its
 //! direct term couples the points through states the star does not hand over), a spinor crystal,
-//! DFT+U, a meta-GGA, a setup that kept no operations, a band window that cuts a degenerate
-//! set (whose states then depend on the gauge of each diagonalization) and local-field vectors
-//! that the cutoff left open under the operations. The last two are found by the reduced pass
-//! itself and answered by the whole mesh ([`super::zone::declining`]); any other failure of the
-//! reduction raises.
+//! DFT+U, a meta-GGA, a setup that kept no operations and local-field vectors that the cutoff
+//! left open under the operations. The last is found by the reduced pass itself and answered by
+//! the whole mesh ([`super::zone::declining`]); any other failure of the reduction raises.
+//!
+//! **The band window** `Request::window` holds whole degenerate multiplets (`super::band_window`):
+//! a window whose edge falls inside a multiplet at any visited k-point, reduced or whole, is
+//! refused by name with the nearest windows that keep whole multiplets, and the default window
+//! ([`default_window`]) extends outward to whole multiplets. The states a window cut from a
+//! multiplet keeps depend on the rounding of the diagonalization, so no sum over them is a
+//! property of the crystal.
 //!
 //! **The matrices of the two passes.** A run that chooses its band window visits the points of its
 //! zone twice, once for the window ([`default_window`]) and once for the transitions. The matrices
@@ -63,7 +68,7 @@
 //!
 //! Refused: metals and fractional occupations (the intraband term), hybrids (the
 //! velocity of a nonlocal exchange potential is not in `P`),
-//! float32, a mesh not closed under `-k`, `kernel="adiabatic"`. Meta-GGAs (`r2scan`,
+//! a mesh not closed under `-k`. Meta-GGAs (`r2scan`,
 //! `r2scan+rvv10`, collinear and spinor) carry the exact velocity commutator
 //! `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in `P`. DFT+U is not refused: `P` carries the
 //! velocity `i [V_U, r]` of the +U operator and every kernel but `"independent"` the adiabatic
@@ -73,7 +78,7 @@
 use super::{
     super::{
         berry::{Bands, Metal},
-        bloch_mesh::{check_isolated, degenerate_sets, Kept, MeshIndex, Sampler},
+        bloch_mesh::{degenerate_sets, Kept, MeshIndex, Sampler},
         hubbard::OpticalKernel,
         invalid,
         response::setup::Setup,
@@ -83,10 +88,11 @@ use super::{
         },
         setup::pulay::Mesh,
     },
+    band_window::Multiplets,
     momentum::{
         band_momenta_with, check_inversion_closed, one_center_momentum, velocity_operators,
     },
-    zone::{declining, Completion, Zone, CUT_WINDOW},
+    zone::{declining, Completion, Zone},
 };
 use mandacaru_math::{gemm::complex_product, product, Error, Result, C64};
 use nalgebra::{DMatrix, DMatrixView};
@@ -460,11 +466,9 @@ fn tensor_of(
     let pairs = match sharing(kept, |kept| {
         columns_with(sampler, mesh, &zone, request, None, on_site_remainder, kept)
     }) {
-        // A window that cuts a degenerate set at a representative (which states of the set it
-        // holds depends on the gauge of each diagonalization), or local-field vectors a cutoff
-        // left open under the operations: the stars cannot complete the sum, and the whole mesh
-        // answers, as it did before the reduction existed. Any other error is not the request's.
-        // The matrices kept for the stars are not the whole mesh's.
+        // Local-field vectors a cutoff left open under the operations: the stars cannot complete
+        // the sum, and the whole mesh answers, as it did before the reduction existed. Any other
+        // error is not the request's. The matrices kept for the stars are not the whole mesh's.
         Err(error) if declining(&error).is_some() => {
             kept.release();
             zone = Zone::whole(mesh, declining(&error));
@@ -556,7 +560,10 @@ pub const STATIC_TOLERANCE: f64 = 1e-5;
 /// limit, conduction bands are added (every valence band held) until the omitted share is
 /// within the tolerance, then valence bands are dropped from the bottom while it stays there.
 /// The window keeps at least one band of each kind, the larger count of the two criteria and of
-/// the channels, within every channel's bands.
+/// the channels, within every channel's bands, and is extended outward until neither edge falls
+/// inside a degenerate multiplet at a point of `zone` (`super::band_window`): a window that cut
+/// one would be refused, and the tolerance of that rule is the `SEPARATION` of
+/// `degenerate_sets`, which this function sums over.
 ///
 /// `zone` is the points the sum visits, the stars of the kept operations or the whole mesh, and
 /// the window does not depend on which: the share of a band inside a degenerate set depends on
@@ -611,10 +618,12 @@ pub fn default_window(
         .map(|_| (0..bands).collect())
         .collect();
     let mut point = vec![0usize; sampler.channels()];
+    let mut multiplets = Multiplets::new(manifold.ranges.iter().map(|r| r.1).collect(), bands);
     let window_stage = ctx.stage("dielectric window");
     sampler.visit_listed_keeping(&zone.points, &all, kept, |s, frame| {
         let hi = manifold.ranges[s].1;
         let levels = frame.energies.as_slice();
+        multiplets.observe(s, frame.fractional, frame.levels.as_slice());
         let (top, bottom) = (levels[hi - 1], levels[hi]);
         let (v_range, c_range) = &mut window[s];
         while *v_range < hi && bottom - levels[hi - 1 - *v_range] + scissor <= highest {
@@ -689,10 +698,10 @@ pub fn default_window(
         window.iter().map(|w| w.0).max().unwrap_or(1),
         window.iter().map(|w| w.1).max().unwrap_or(1),
     );
-    Ok((
+    Ok(multiplets.extend((
         range.0.max(v_static).min(valence),
         range.1.max(c_static).min(conduction),
-    ))
+    )))
 }
 
 /// The window `(v, c)`, `v <= valence` and `c <= conduction`, of the most transitions per mesh
@@ -820,8 +829,19 @@ fn columns_with(
         window.push((valence, conduction));
         selections.push((hi - valence..hi + conduction).collect::<Vec<usize>>());
     }
-    // A reduced zone needs every window to hold whole degenerate sets (`CUT_WINDOW`).
-    let reduced = zone.is_reduced();
+    // A window holds whole degenerate multiplets at every point visited, or it is refused
+    // (`Multiplets::check`): a pass that holds its frames reads them all first, a pass that
+    // forms them reads each as it comes and finishes without forming the columns once it finds
+    // a cut, so the refusal names the windows that are whole at every point.
+    let mut multiplets = Multiplets::new(manifold.ranges.iter().map(|r| r.1).collect(), bands);
+    if let (Some(frames), Some(given)) = (held, request.window) {
+        for (s, channel) in frames.iter().take(sampler.channels()).enumerate() {
+            for frame in channel {
+                multiplets.observe(s, frame.fractional, frame.levels.as_slice());
+            }
+        }
+        multiplets.check(given)?;
+    }
     // The local-field vectors: every `0 < |G| <= cutoff` (the set is closed under `G -> -G`).
     let body: Vec<[i64; 3]> = if rpa {
         within(&sampler.lattice, [0.; 3], request.cutoff)
@@ -938,6 +958,13 @@ fn columns_with(
                    frame: &crate::wannier::sampling::Frame,
                    offset: usize|
      -> Result<()> {
+        if let (None, Some(given)) = (held, request.window) {
+            multiplets.observe(s, frame.fractional, frame.levels.as_slice());
+            if multiplets.cuts(given) {
+                // Refused when the pass ends; the points left are read for their levels alone.
+                return Ok(());
+            }
+        }
         let fractional = zone.points[point[s]];
         let star = zone.stars[point[s]];
         point[s] += 1;
@@ -954,9 +981,6 @@ fn columns_with(
         residual = residual.max(momenta.residual);
         let (valence, conduction) = window[s];
         let energies = frame.energies.as_slice();
-        if reduced && check_isolated(frame, s, &selections[s], "").is_err() {
-            return Err(invalid(CUT_WINDOW));
-        }
         // A spinor frame's samples and projection rows are `(component, band)`: its bands are
         // read whole and each pair density sums the two components.
         let components = frame.components;
@@ -1098,6 +1122,9 @@ fn columns_with(
         }
     }
     drop(transitions_stage);
+    if let (None, Some(given)) = (held, request.window) {
+        multiplets.check(given)?;
+    }
     if transition_energies.len() != total {
         return Err(invalid("the mesh made the wrong number of transitions"));
     }

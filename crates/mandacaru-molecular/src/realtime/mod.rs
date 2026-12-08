@@ -1,5 +1,4 @@
-//! Real-time propagation of a molecular mean-field state after a delta kick (`TDDFT_PLAN.md`,
-//! sections 13.3 and 13.4).
+//! Real-time propagation of a molecular mean-field state after a delta kick.
 //!
 //! The occupied orbitals of a converged reference are propagated in the orthonormal (Loewdin)
 //! frame, `i dC/dt = F[D(t)] C`, by `math::propagator`, with `F` the reference's own Fock builder
@@ -7,10 +6,10 @@
 //!
 //! - **Density kick (length gauge):** `C -> exp(-i kappa X) C` at `t = 0+`, `X = e . r` in the
 //!   orthonormal frame (`multipoles::position_integrals`: the grid part and the PAW one-center
-//!   dipole blocks), the operator that gives T1 its transition dipoles. For `t > 0` there is no
+//!   dipole blocks), the operator that gives the linear response its transition dipoles. For `t > 0` there is no
 //!   external term. The induced dipole `delta mu(t) = -tr[D X] + tr[D_0 X]` (electrons, charge
 //!   -1) then obeys `delta mu / kappa -> sum_n 2 abs(mu_n . e)^2 sin(omega_n t)` over every Casida
-//!   root (V9) as `kappa -> 0`.
+//!   root as `kappa -> 0`.
 //! - **Spin kick:** `exp(-i kappa X)` on the up spin and `exp(+i kappa X)` on the down spin; the
 //!   observable is the spin dipole `-tr[(D_up - D_down) X]`. A closed shell is expanded to two
 //!   equal channels, and the kick excites its `M_s = 0` triplets.
@@ -21,9 +20,9 @@
 //! +U enters through the complex occupations of its shells (`MolecularHubbard::evaluate_complex`),
 //! which carry the current through the shell. A meta-GGA (r2SCAN) sees the gauge-invariant
 //! kinetic density `tau~ = tau - |j|^2 / (2 n)` of the complex orbitals, with its current-density
-//! Fock term (`dft::evaluate_with`, owner decision Q19a), the same functional whose second
+//! Fock term (`dft::evaluate_with`), the same functional whose second
 //! derivative the amended linear-response kernel is. The rVV10 correlation propagates on the same
-//! builder, which carries it. The run refuses what it cannot do: a periodic supercell, float32, an
+//! builder, which carries it. The run refuses what it cannot do: a periodic supercell, an
 //! unconverged reference, fractional occupations, a state that is not aufbau, and a step above the
 //! scheme's `dt W` bound. A spinor Kohn-Sham reference runs under the same checks, with the
 //! density kick and `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, or `hse06` (with or
@@ -168,7 +167,7 @@ pub fn check_molecular_options(kpts: Option<[usize; 3]>) -> Result<()> {
 /// reference read at complex densities (the meta-GGA's `tau~` with its current, +U on complex
 /// occupations, the complex exchange), in the uniform vector potential `field` (Bohr^-1; the
 /// velocity gauge's, which a meta-GGA's kinetic fields carry) without the field's one-body terms
-/// `A e.P + A^2 / 2`. The oracle of the antisymmetric kernel checks (V1b, R16a).
+/// `A e.P + A^2 / 2`. The oracle of the antisymmetric kernel checks.
 pub fn fock_matrices(
     integrals: &MolecularIntegrals,
     reference: &MeanField,

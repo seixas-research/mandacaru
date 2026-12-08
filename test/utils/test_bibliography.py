@@ -546,6 +546,8 @@ class TestWhatTheCodeImplementsIsCited:
         assert "GoogleQuantumAI2025" not in citation_keys(
             analysis="time-evolution")
         assert {"Kuhn1960", "Doi1991"} <= set(citation_keys(analysis="isosurface"))
+        assert {"BeckeEdgecombe1990", "Savin1992"} <= set(citation_keys(analysis="elf"))
+        assert not {"BeckeEdgecombe1990", "Savin1992"} & set(citation_keys())
         assert {"KingSmith1993", "Resta1994", "Gonze1997"} <= set(
             citation_keys(analysis="born-charges"))
         assert {"KingSmith1993", "Vanderbilt2000", "Gonze1997"} <= set(

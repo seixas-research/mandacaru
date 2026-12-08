@@ -8,7 +8,7 @@ number comes from the calculations themselves.
 
 One execution path serves both forms. A task runs through :func:`run_task`, whether a local
 worker or a scheduler's array job calls it, and the summary is always built by
-:func:`gather` from the files the tasks left in their folders, in manifest order.
+``farm_summary.gather`` from the files the tasks left in their folders, in manifest order.
 """
 
 from __future__ import annotations
@@ -25,8 +25,11 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from . import farm_scan, farm_summary
+from .specifications import METHODS
 
 # The manifest keys of one task: the options of ``mandacaru GEOMETRY ...``. ``output`` and
 # ``txt`` are owned by the farm (the report and the run log of each task folder).
@@ -50,6 +53,7 @@ class Task:
     name: str
     folder: str
     options: dict
+    point: farm_scan.Point | None = None  # the geometry of a scan point, else the task's file
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,13 @@ def _options(table, where):
             raise FarmError(f"{where}: unknown key {key!r} (known: {', '.join(_KEYS)})")
         if norm in options:
             raise FarmError(f"{where}: {norm!r} is given twice")
+        if norm == "method" and isinstance(value, str) and value in METHODS and (
+                METHODS[value].solver == "search"):
+            raise FarmError(
+                f"{where}: method {value!r} is an architecture search, which the farm does not run: "
+                "the command has no seed or replica option, so N tasks are N unrelated random "
+                "chains, and each one records into the MANDACARU_PROPOSAL_DATA store at once; "
+                "run the search with Mandacaru(method=...) and seed= or replicas=")
         if norm == "forces":
             if not isinstance(value, bool):
                 raise FarmError(f"{where}: forces must be true or false, got {value!r}")
@@ -93,7 +104,8 @@ def load_manifest(path):
     """The tasks of a manifest (JSON or TOML) in file order.
 
     ``{"defaults": {...}, "tasks": [{...}, ...]}``: each task is the defaults overridden by its
-    own keys, plus an optional ``name``.
+    own keys, plus an optional ``name``. A ``"scan": {...}`` table stands in for ``tasks``
+    (``farm_scan``): one task per point, in scan order, read the same way by every array element.
     """
     path = Path(path)
     try:
@@ -109,14 +121,22 @@ def load_manifest(path):
             raise FarmError(f"the manifest {path.name} must be a .json or a .toml file")
     except (ValueError, tomllib.TOMLDecodeError) as exc:
         raise FarmError(f"the manifest {path.name} is not valid: {exc}") from None
-    if not isinstance(document, dict) or set(document) - {"defaults", "tasks"}:
-        raise FarmError("the manifest holds a 'defaults' table and a 'tasks' list, nothing else")
+    if not isinstance(document, dict) or set(document) - {"defaults", "tasks", "scan"}:
+        raise FarmError("the manifest holds a 'defaults' table and a 'tasks' list (or a 'scan' "
+                        "table instead), nothing else")
     defaults_table = document.get("defaults", {})
     if isinstance(defaults_table, dict) and "name" in defaults_table:
         raise FarmError("'name' belongs to a task, not to the defaults")
     defaults = _options(defaults_table, "defaults")
-    entries = document.get("tasks")
-    if not isinstance(entries, list) or not entries:
+    entries, points = document.get("tasks"), []
+    if "scan" in document:
+        if entries is not None:
+            raise FarmError("the manifest holds 'tasks' or a 'scan', not both")
+        try:
+            entries, points = farm_scan.expand(document["scan"], defaults, path.parent)
+        except (ValueError, TypeError) as exc:
+            raise FarmError(f"scan: {exc}") from None
+    elif not isinstance(entries, list) or not entries:
         raise FarmError("the manifest needs a non-empty 'tasks' list")
     width = max(4, len(str(len(entries) - 1)))
     tasks = []
@@ -128,7 +148,8 @@ def load_manifest(path):
         if not isinstance(name, str) or not name:
             raise FarmError(f"task {index}: name must be a non-empty string")
         slug = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-        tasks.append(Task(index, name, f"{index:0{width}d}-{slug}", options))
+        tasks.append(Task(index, name, f"{index:0{width}d}-{slug}", options,
+                          points[index] if points else None))
     return tasks
 
 
@@ -212,6 +233,9 @@ def run_task(task, manifest_dir, out, layout):
     scratch.mkdir(exist_ok=True)
     env = dict(os.environ, MANDACARU_NUM_THREADS=str(layout.threads),
                OMP_NUM_THREADS=str(layout.threads), TMPDIR=str(scratch))
+    if task.point is not None:  # a scan point runs on its own geometry file, in its folder
+        task = replace(task, options={**task.options,
+                                      "geometry": str(farm_scan.write_geometry(task.point, folder))})
     argv = _command(task, Path(manifest_dir), folder, layout.memory_mb)
     started = time.perf_counter()
     code, error = None, None
@@ -228,59 +252,6 @@ def run_task(task, manifest_dir, out, layout):
          "threads": layout.threads, "memory_mb": task.options.get("memory_mb", layout.memory_mb)},
         indent=2) + "\n")
     return code
-
-
-def _entry(task, out):
-    folder = Path(out) / task.folder
-    entry = {"index": task.index, "name": task.name, "folder": str(folder),
-             "status": "missing", "exit_code": None, "seconds": None, "energy_ev": None,
-             "converged": None, "method": None,
-             "run_log": str(folder / "run.log"), "stderr_log": str(folder / "stderr.log")}
-    try:
-        status = json.loads((folder / "status.json").read_text())
-    except (OSError, ValueError):
-        return entry
-    entry.update(exit_code=status.get("exit_code"), seconds=status.get("seconds"))
-    entry["status"] = "ok" if entry["exit_code"] == 0 else "failed"
-    if entry["status"] == "ok":
-        try:
-            report = json.loads((folder / "report.json").read_text())
-            entry.update(energy_ev=report["energy_ev"], converged=report["converged"],
-                         method=report["method"])
-        except (OSError, ValueError, KeyError):
-            entry["status"] = "failed"
-    return entry
-
-
-def gather(tasks, out, manifest=None):
-    """The summary of a farm, in manifest order, from the files its tasks left; written to
-    ``summary.json`` and ``summary.txt`` in ``out`` and returned as text with the entries."""
-    out = Path(out)
-    entries = [_entry(task, out) for task in tasks]
-    failed = [e for e in entries if e["status"] != "ok"]
-    rows = [("task", "name", "status", "exit", "energy_ev", "converged", "seconds")]
-    for e in entries:
-        rows.append((str(e["index"]), e["name"], e["status"],
-                     "-" if e["exit_code"] is None else str(e["exit_code"]),
-                     "-" if e["energy_ev"] is None else f"{e['energy_ev']:.8f}",
-                     "-" if e["converged"] is None else str(e["converged"]).lower(),
-                     "-" if e["seconds"] is None else f"{e['seconds']:.1f}"))
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
-    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
-             for row in rows]
-    lines.append(f"{len(entries) - len(failed)} of {len(entries)} tasks finished")
-    for e in failed:
-        what = "has no result (not run, or killed before it ended)" if e["status"] == "missing" \
-            else f"failed with exit code {e['exit_code']}"
-        lines.append(f"task {e['index']} ({e['name']}) {what}; stderr: {e['stderr_log']}; "
-                     f"run log: {e['run_log']}")
-    text = "\n".join(lines) + "\n"
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "summary.json").write_text(json.dumps(
-        {"manifest": None if manifest is None else str(manifest), "tasks": entries,
-         "failed": len(failed)}, indent=2) + "\n")
-    (out / "summary.txt").write_text(text)
-    return text, entries
 
 
 def run_farm(tasks, manifest_dir, out, layout):
@@ -315,7 +286,8 @@ def build_parser():
         epilog="Array job: run `mandacaru farm MANIFEST --out DIR --task I` for each index I, "
                "then `mandacaru farm MANIFEST --out DIR --gather`.")
     parser.add_argument("manifest", help="JSON or TOML manifest: a 'defaults' table and a "
-                                         "'tasks' list of mandacaru options")
+                                         "'tasks' list of mandacaru options, or a 'scan' table "
+                                         "(a bond, EOS or displacements scan) in its place")
     parser.add_argument("--out", help="folder of the task folders and the summary "
                                       "(default: ./<manifest name>.farm)")
     parser.add_argument("--workers", type=int, default=1,
@@ -362,7 +334,7 @@ def _run(args):
     out = Path(args.out) if args.out else Path.cwd() / f"{manifest.stem}.farm"
     out = out.resolve()
     if args.gather:
-        text, entries = gather(tasks, out, manifest)
+        text, entries = farm_summary.gather(tasks, out, manifest)
         print(text, end="")
         return int(any(e["status"] != "ok" for e in entries))
     if args.task is not None:
@@ -376,6 +348,6 @@ def _run(args):
     layout = plan_layout(tasks, manifest.parent, args.workers, args.threads, args.node_memory_mb)
     out.mkdir(parents=True, exist_ok=True)
     run_farm(tasks, manifest.parent, out, layout)
-    text, entries = gather(tasks, out, manifest)
+    text, entries = farm_summary.gather(tasks, out, manifest)
     print(text, end="")
     return int(any(e["status"] != "ok" for e in entries))

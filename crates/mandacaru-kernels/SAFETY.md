@@ -29,7 +29,7 @@ from `mandacaru-core` only, and every call requires the contracts below.
 | One-body | `psi[M,G]`, `potential[G]`, inverse metric `[9]`, and separate kinetic/local outputs `[M,M]`; `G=nx*ny*nz`. Each worker owns disjoint output columns and a private Laplacian scratch field. |
 | Laplacian | Input and separate output `[N,nx,ny,nz]`, inverse metric `[9]`; workers own disjoint field/x planes. |
 | Projectors | `psi[M,G]`, `chi[P,G]`, output `[M,P]`; workers own disjoint orbital rows. |
-| Real/Bloch shells | Coordinates `[3,G]`, center `[3]`, strictly increasing knots `[B]` with `B>=2`, interval-major cubic coefficients `[B-1,4]`, valid angular indices `-l..l`, derivative `-1..2`, destination row indices inside `M`. Bloch inputs additionally need translations `[I,3]`, phases `[K,I]` and output `[K,M,G]`. Real outputs use `[M,G]`. Destination rows must be unique to prevent overlapping writes. `bloch::bloch_shell_weighted` (Rust-internal, no `extern` symbol) is `bloch_shell` plus one by-value `weight` in `-1..=2`: `-1` is the plain sum, `0..=2` is allowed only with `derivative` in `0..=2` and multiplies every image's derivative by that component of its own argument `r - center - R` (the strain tangent); it reads no extra memory, so the pointer contract above is its whole contract. `bloch::bloch_shell` keeps its signature and calls it with `-1`. `bloch::bloch_images` (Rust-internal, no `extern` symbol) takes the same coordinates, translations `[I,3]`, spline and angular indices, with no phases, rows or weight, and adds `out[(image*M + i)*G + j]`, `I*M*G` entries that cannot alias the inputs; the workers take whole 256-point blocks from one shared counter, each block writing only its own `G` range of every image row, so no two workers write the same entry. |
+| Real/Bloch shells | Coordinates `[3,G]`, center `[3]`, strictly increasing knots `[B]` with `B>=2`, interval-major cubic coefficients `[B-1,4]`, valid angular indices `-l..l`, derivative `-1..2`, destination row indices inside `M`. Bloch inputs additionally need translations `[I,3]`, phases `[K,I]` and output `[K,M,G]`. Real outputs use `[M,G]`. Destination rows must be unique to prevent overlapping writes. `bloch::bloch_shell_weighted` (Rust-internal, no `extern` symbol) is `bloch_shell` plus one by-value `weight` in `-1..=2`: `-1` is the plain sum, `0..=2` is allowed only with `derivative` in `0..=2` and multiplies every image's derivative by that component of its own argument `r - center - R` (the strain tangent); it reads no extra memory, so the pointer contract above is its whole contract. `bloch::bloch_shell` keeps its signature and calls it with `-1`. `bloch::bloch_images` (Rust-internal, no `extern` symbol) takes the same coordinates, translations `[I,3]`, spline and angular indices, with no phases, rows, weight or derivative axis, and adds the value and the three derivatives to `out[s][(image*M + i)*G + j]`, `s` in `0..4`, four buffers of `I*M*G` entries that cannot alias the inputs or one another; the workers take whole 256-point blocks from one shared counter, each block writing only its own `G` range of every image row, so no two workers write the same entry. |
 | Bloch projection | Shell inputs above, columns `[P,G]` and output `[I,nm,P]`; all dimensions and derived block counts must be positive. The point blocks form fixed groups of `PROJECT_GROUP_BLOCKS` (independent of the thread count), summed and added in group order. Workers own disjoint sets of images (`r % workers == w`): each writes only its own images' rows of the output, through the output pointer, and keeps a private partial; below `PROJECT_INLINE_WORK` the calling thread does it all. |
 | Two-center | Radii `[nr]`, wave numbers `[nk]`, Bessel output `[nr,nk]`; Fourier-Bessel weights `[nr]` and output `[nk]`. Parallel output ranges are disjoint. |
 | Numerov | Coefficients, source and solution all `[N]`, `N>=3`, valid boundary below `N-1`, two initial boundary values, positive squared step and nonsingular recurrence denominators. Solution is the sole mutable buffer. |
@@ -108,7 +108,15 @@ process-wide atomic counters and const-initialized thread-locals that never
 allocate, and thread-locals are read with `try_with` so an allocation made
 during thread teardown is ignored instead of re-entering the allocator. Every
 test in `tests/memory_alloc/` acquires the shared `alloc_harness::gate()`
-mutex for its full body so measurements never interfere across threads. Tests
+mutex for its full body so measurements never interfere across threads. The gate
+does not stop the test harness itself (its capture buffer grows on the printing
+thread, and its other threads allocate while a test runs), so a test whose work
+runs on the calling thread measures with the thread-local counters
+(`measured_thread`, `thread_live`), which count only that thread's calls; the
+process-wide counters are for work that spreads over worker threads. `tl_shrink`
+saturates at zero, so a free on a thread other than the allocating one
+undercounts silently: the per-thread counters are valid only when the measured
+work runs on the measuring thread (a 1-worker `Context`, which has no pool). Tests
 that enforce an emulated hard limit (`parquet_memory`: 300 MiB,
 `paw_record_memory`: 700 MiB, `excited_gradient_memory`: 1700 MiB,
 `variational_gradient_factor_memory` / `periodic_bloch_force` /
@@ -160,4 +168,76 @@ read through `std::io::Error::last_os_error` immediately after it, on the same t
 process of another user) report it alive, so the scratch sweep never removes the folder of a
 running process. Other platforms compile a function that reports every process alive. The unit
 test in the same file checks the current process (alive) and a reaped child (not).
+
+## The MPI backend
+
+`mandacaru-transport/src/mpi/` (Cargo feature `mpi`, off by default, never enabled by the wheel
+build) declares fifteen functions of the Open MPI C interface and three of its global objects,
+and calls them from `rank.rs` (the `Transport` operations and the start of the group) and
+`mod.rs` (the driver). The crate takes no dependency. **The ABI is measured, not remembered:**
+`build.rs` compiles and runs a C probe with the `mpicc` of the build environment against the
+library's own `mpi.h`, refuses by name a missing wrapper, a library that is not Open MPI (MPICH,
+Intel MPI and the libraries derived from MPICH have integer handles and no `OMPI_MAJOR_VERSION`),
+a major other than 4 and 5, a probe that cannot run (a cross build), and a library whose handles
+are not pointers or not the addresses of `ompi_mpi_comm_world`, `ompi_mpi_double` and
+`ompi_mpi_info_null`, or whose `MPI_Status` fields are not `int`; and it writes the values the
+binding passes (`MPI_SUCCESS`, `MPI_THREAD_FUNNELED`, `MPI_COMM_TYPE_SHARED`, `MPI_ANY_TAG`, the
+key of `MPI_TAG_UB`) and the size and field offsets of `MPI_Status` into `mpi_abi.rs`, which
+`ffi.rs` includes; compile-time assertions in `ffi.rs` fail the build, by name, if the Rust
+`Status` declaration does not have the measured size and offsets. The link flags come from
+`--showme:link`, with its run-time search path (`-Wl,-rpath`) kept. Every `unsafe` block carries
+a `SAFETY` comment that names the rules below it rests on.
+
+- **Handles.** A communicator, a datatype and an info object of Open MPI are pointers to objects
+  the library exports (`ompi_mpi_comm_world`, `ompi_mpi_double`, `ompi_mpi_info_null`; the probe
+  checks it). `ffi.rs` takes the address of each (`&raw const`, never a read) and never frees
+  it. The one handle the crate creates, the node communicator of `MPI_Comm_split_type`, is freed
+  exactly once, right after its size is read, and is not used again.
+- **Status.** An `MPI_Status` is declared with the layout the probe measured (`int` source, tag
+  and error, then `int` and `size_t` of its own): the private fields are filled and read by the
+  library only, and the struct is the size the library writes. Every call that takes a status
+  (`MPI_Probe`, `MPI_Recv`, `MPI_Sendrecv`) is given a live `Status` of this crate; **the status
+  is never null** (`MPI_STATUS_IGNORE` is not used), so the library writes only into an object
+  of the right size. `MPI_Get_count` reads a status a completed call of the same rank filled.
+- **Attributes.** `MPI_Comm_get_attr` for `MPI_TAG_UB` is given the address of a pointer slot,
+  into which the library stores the address of an `int` it owns; the value is read only if the
+  call reported the attribute set and the address is non-null, once, at the start of the group,
+  while the communicator is alive. Nothing writes through it.
+- **Initialization.** `MPI_Init_thread` is called once per process, with null `argc`/`argv`
+  (allowed) and the funneled thread level, by `Mpi::start` (which `Mpi::run` calls), which
+  refuses a second call in the same process (a static flag); the library cannot be initialized
+  again after it is finalized. `MPI_Finalize` is called once, by `MpiRank::finish`, which
+  consumes the handle: `Mpi::run` calls it after the body has returned, and a process that
+  outlives any one body (the Python extension) calls it at exit, on every rank, from the thread
+  that holds the handle (`mandacaru-python` keeps it in a thread-local slot of the interpreter's
+  main thread and finishes it from an `atexit` function, which Python runs on that thread). A
+  failure never finalizes: it calls `MPI_Abort(MPI_COMM_WORLD, 1)`,
+  which ends every process of the job and does not return (the code after it, `process::exit`,
+  is unreachable in practice).
+- **Threads.** A rank handle (`MpiRank`) holds a raw-pointer marker and a `Cell`, so it is
+  neither `Send` nor `Sync`: every call is made by the thread that initialized the library, as
+  the funneled level requires. The lanes of the rank's `Context` never receive the handle.
+- **Buffers.** Every call is blocking and none keeps a pointer after it returns (no request
+  objects exist). A send buffer is a live `&[f64]`, a receive buffer a live `&mut [f64]` (or
+  a `Vec<f64>` of the counted length), alive and unaliased for the whole call; the count passed
+  is that length, checked to fit a C `int` before the call (a longer message is refused by
+  name, never truncated). A zero-length slice passes its non-null dangling pointer with count 0,
+  which the library does not read. `MPI_Allgatherv` receives into one buffer of exactly the
+  total of the gathered counts, with counts and offsets that tile it; a message longer than
+  the receive count is a library error (truncation), not a write past the buffer. `f64` has no
+  invalid bit pattern, so a received buffer is always a valid slice of numbers.
+- **Collectives and messages are matched by the caller.** A mismatch in a collective's call
+  sequence between ranks is a hang or garbage, not a memory error: no pointer is used beyond its
+  call whatever the peers do. Point-to-point receives probe the next message first, check its
+  tag and take exactly the probed length.
+- **Errors.** The library's error handler is its default (fatal): a library error ends the job
+  itself. Every return code is checked as well, and a nonzero code is an error that ends the
+  group like any other failure of an operation (`MPI_Abort`); a panic never crosses the foreign
+  boundary because no callback is registered with the library.
+- **What the tests check.** `mpi_parity` (`crates/mandacaru-core/examples/mpi_parity`, built with
+  `--features mpi` and run under `mpiexec`) gives the bits of the in-process backend and of one
+  process for one case of each distributed algorithm, the same counted traffic and rank budget,
+  the same refusal size of an all-gather on both backends, and the end of the group when a rank
+  fails (an error, a panic, an exit, a signal); it also runs with no launcher, as a group of
+  one.
 

@@ -2,7 +2,7 @@
 //! ions, the compensation shapes of the channel moments, all on the grid's reciprocal set with each
 //! frequency the mean over its lattice aliases, and the smooth core on the grid nodes.
 //!
-//! Convention (the stress plan's; see `periodic::stress`): the strain `eps` carries lattice
+//! Convention (see `periodic::stress`): the strain `eps` carries lattice
 //! vectors, atoms, the grid origin and the grid nodes by `x -> (1 + eps) x`, so a wave vector moves
 //! as `G -> (1 - eps^T) G`, `G.R` and `G.r0` are invariant and `d f(G) / d eps_ab = -G_a d_b f`.
 //! What is pinned stays at its reference value: the node counts, the lattice operations of the

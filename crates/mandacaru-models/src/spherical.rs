@@ -96,9 +96,12 @@ pub fn exchange_correlation(
     relativistic: bool,
 ) -> Result<RadialXc> {
     validate(r, rho)?;
-    let Some(kind) = crate::Semilocal::parse(functional)
-        .filter(|k| matches!(k, crate::Semilocal::Lda | crate::Semilocal::Pbe | crate::Semilocal::RegPbe))
-    else {
+    let Some(kind) = crate::Semilocal::parse(functional).filter(|k| {
+        matches!(
+            k,
+            crate::Semilocal::Lda | crate::Semilocal::Pbe | crate::Semilocal::RegPbe
+        )
+    }) else {
         return Err(invalid(
             "radial XC needs positive radii, nonnegative density and lda or pbe",
         ));

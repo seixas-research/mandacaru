@@ -23,8 +23,10 @@
 //! scheme is second order from the first step.
 //!
 //! Every build happens at the end of a step, at the new state: `F_{n+1}` is never extrapolated
-//! into the history. Every step is serial and in a fixed order, so the trajectory depends only on
-//! the map's values.
+//! into the history. The steps follow one another in a fixed order; inside a step the exponentials
+//! of the channels run on lanes (one serial computation per channel, the results read in channel
+//! order) and the step's first matrix is diagonalized once for all of its exponentials, so the
+//! trajectory depends only on the map's values, never on the processor count.
 use super::{invalid, linalg::eigen};
 use crate::{Context, Reservation, Result};
 use nalgebra::DMatrix;
@@ -55,9 +57,8 @@ impl Scheme {
     }
     /// The largest `dt W` (`W = e_max - e_min` of the matrix) a run of this scheme takes: 4 for
     /// ETRS, 1 for AETRS and the midpoint. Measured on an interacting many-level model and on
-    /// water (TDDFT_PLAN.md, the T6.0 record): past 1 the extrapolated schemes lose 4e-2 kick
-    /// energies on water and diverge from 2 to 8; ETRS stays within 1e-1 to 4 (owner decision
-    /// Q18b, 2026-11-12).
+    /// water: past 1 the extrapolated schemes lose 4e-2 kick energies on water and diverge from
+    /// 2 to 8; ETRS stays within 1e-1 to 4.
     pub fn step_width_bound(self) -> f64 {
         match self {
             Self::Etrs => 4.,
@@ -215,6 +216,45 @@ pub fn hermitian_part(matrix: &Matrix, tolerance: f64) -> Result<Matrix> {
     Ok(out)
 }
 
+/// The eigendecomposition of a Hermitian matrix (already Hermitized): what every exponential of
+/// it needs, taken once for as many durations and blocks as a step asks.
+struct Spectrum {
+    values: Vec<f64>,
+    vectors: Matrix,
+}
+
+impl Spectrum {
+    fn of(hamiltonian: &Matrix) -> Result<Self> {
+        let (values, vectors) = eigen(hamiltonian.clone())?;
+        Ok(Self { values, vectors })
+    }
+
+    /// The width `e_max - e_min` of the matrix.
+    fn width(&self) -> f64 {
+        match (self.values.first(), self.values.last()) {
+            (Some(low), Some(high)) => high - low,
+            _ => 0.,
+        }
+    }
+
+    /// `exp(-i duration H) block`; exact for any `duration`.
+    fn evolve(&self, duration: f64, block: &Matrix) -> Result<Matrix> {
+        if block.nrows() != self.vectors.nrows() {
+            return Err(invalid(
+                "the orbitals and the matrix have different dimensions",
+            ));
+        }
+        let mut projected = self.vectors.adjoint() * block;
+        for (i, &e) in self.values.iter().enumerate() {
+            let phase = C64::from_polar(1., -duration * e);
+            for j in 0..projected.ncols() {
+                projected[(i, j)] *= phase;
+            }
+        }
+        Ok(&self.vectors * projected)
+    }
+}
+
 /// `exp(-i duration H) block` for a Hermitian `H` (already Hermitized), and the width
 /// `e_max - e_min` of `H`. One eigendecomposition; exact for any `duration`.
 pub fn evolve(hamiltonian: &Matrix, duration: f64, block: &Matrix) -> Result<(Matrix, f64)> {
@@ -223,19 +263,8 @@ pub fn evolve(hamiltonian: &Matrix, duration: f64, block: &Matrix) -> Result<(Ma
             "the orbitals and the matrix have different dimensions",
         ));
     }
-    let (values, vectors) = eigen(hamiltonian.clone())?;
-    let width = match (values.first(), values.last()) {
-        (Some(low), Some(high)) => high - low,
-        _ => 0.,
-    };
-    let mut projected = vectors.adjoint() * block;
-    for (i, &e) in values.iter().enumerate() {
-        let phase = C64::from_polar(1., -duration * e);
-        for j in 0..projected.ncols() {
-            projected[(i, j)] *= phase;
-        }
-    }
-    Ok((vectors * projected, width))
+    let spectrum = Spectrum::of(hamiltonian)?;
+    Ok((spectrum.evolve(duration, block)?, spectrum.width()))
 }
 
 /// Propagates the channels of a state under a [`FockMap`].
@@ -298,9 +327,10 @@ impl<M: FockMap> Propagator<M> {
                     "the initial orbitals are not orthonormal: max |C^dagger C - 1| = {norm:.3e}"
                 )));
             }
-            // The two stored matrices, the density, two exponential workspaces (the matrix and
-            // its eigenvectors) and two copies of the orbitals (the step and the corrector).
-            let per = crate::product(&[m, m, 5])?
+            // The two stored matrices, the density, three exponential workspaces (the matrix and
+            // its eigenvectors, and the eigenvectors of the step's first matrix, which the step
+            // keeps for its corrector) and two copies of the orbitals (the step and the corrector).
+            let per = crate::product(&[m, m, 6])?
                 .checked_add(crate::product(&[m, n, 2])?)
                 .ok_or(crate::Error::Overflow)?;
             bytes = bytes
@@ -362,29 +392,52 @@ impl<M: FockMap> Propagator<M> {
         Ok((matrices, evaluation.energy))
     }
 
+    /// The spectrum of every channel's matrix, for the exponentials of a step that take the same
+    /// matrix more than once (the ETRS corrector does, with its first matrix). The channels are
+    /// independent, so each is one serial eigendecomposition on a lane
+    /// ([`Context::map_independent`]), whose workspace [`Propagator::new`] holds.
+    fn spectra(&self, matrices: &[Matrix]) -> Result<Vec<Spectrum>> {
+        let _stage = self.context.stage("real-time propagator");
+        self.context
+            .map_independent(matrices.len(), |s| Spectrum::of(&matrices[s]))
+    }
+
     /// Each channel advanced by `exp(-i tau second) exp(-i tau first)` (or one exponential when
-    /// `second` is `None`, with `tau` the whole duration).
+    /// `second` is `None`, with `tau` the whole duration), `first` given by its spectra. The
+    /// channels are independent, so each is one serial computation on a lane: the orbitals and
+    /// the widths do not depend on the lane count or on the lane that ran a channel, and the
+    /// workspace of every channel is already held ([`Propagator::new`]), so no lane takes memory
+    /// the propagator did not reserve.
     fn apply(
         &self,
-        first: &[Matrix],
+        first: &[Spectrum],
         second: Option<&[Matrix]>,
         tau: f64,
         width: &mut f64,
     ) -> Result<Vec<Channel>> {
         let _stage = self.context.stage("real-time propagator");
-        let mut out = Vec::with_capacity(self.channels.len());
-        for (s, channel) in self.channels.iter().enumerate() {
-            let (mut orbitals, w) = evolve(&first[s], tau, &channel.orbitals)?;
-            *width = width.max(w);
+        let channels = &self.channels;
+        let evolved = self.context.map_independent(channels.len(), |s| {
+            let channel = &channels[s];
+            let mut orbitals = first[s].evolve(tau, &channel.orbitals)?;
+            let mut widest = first[s].width();
             if let Some(second) = second {
-                let (next, w) = evolve(&second[s], tau, &orbitals)?;
-                *width = width.max(w);
-                orbitals = next;
+                let spectrum = Spectrum::of(&second[s])?;
+                orbitals = spectrum.evolve(tau, &orbitals)?;
+                widest = widest.max(spectrum.width());
             }
-            out.push(Channel {
-                orbitals,
-                occupations: channel.occupations.clone(),
-            });
+            Ok((
+                Channel {
+                    orbitals,
+                    occupations: channel.occupations.clone(),
+                },
+                widest,
+            ))
+        })?;
+        let mut out = Vec::with_capacity(evolved.len());
+        for (channel, widest) in evolved {
+            *width = width.max(widest);
+            out.push(channel);
         }
         Ok(out)
     }
@@ -411,6 +464,9 @@ impl<M: FockMap> Propagator<M> {
     /// One step, recorded; a corrector that misses its tolerance is reported in
     /// [`Step::converged`] and its last iterate is kept. [`Propagator::step`] refuses it instead.
     pub fn advance(&mut self) -> Result<Step> {
+        // The step's own work: the matrix combinations, the densities and their changes, the
+        // orthonormality check; the exponentials and the map's builds are stages inside it.
+        let _stage = self.context.stage("real-time state");
         let dt = self.options.time_step;
         let tau = 0.5 * dt;
         let next_time = self.time + dt;
@@ -422,13 +478,14 @@ impl<M: FockMap> Propagator<M> {
             match (self.options.scheme, previous.as_ref()) {
                 (Scheme::Midpoint, Some(previous)) => {
                     let middle = Self::combine(&current, 1.5, previous, -0.5);
-                    let channels = self.apply(&middle, None, dt, &mut width)?;
+                    let channels = self.apply(&self.spectra(&middle)?, None, dt, &mut width)?;
                     let (matrices, energy) = self.build(next_time, &channels)?;
                     (channels, matrices, energy, 0, 0., true)
                 }
                 (Scheme::Aetrs, Some(previous)) => {
                     let predicted = Self::combine(&current, 2., previous, -1.);
-                    let channels = self.apply(&current, Some(&predicted), tau, &mut width)?;
+                    let first = self.spectra(&current)?;
+                    let channels = self.apply(&first, Some(&predicted), tau, &mut width)?;
                     let (matrices, energy) = self.build(next_time, &channels)?;
                     (channels, matrices, energy, 0, 0., true)
                 }
@@ -439,7 +496,10 @@ impl<M: FockMap> Propagator<M> {
                         Some(previous) => Self::combine(&current, 2., previous, -1.),
                         None => current.clone(),
                     };
-                    let mut channels = self.apply(&current, Some(&predicted), tau, &mut width)?;
+                    // The step's first matrix is exponentiated in the predictor and again in every
+                    // corrector iteration: it is diagonalized once.
+                    let first = self.spectra(&current)?;
+                    let mut channels = self.apply(&first, Some(&predicted), tau, &mut width)?;
                     let (mut matrices, mut energy) = self.build(next_time, &channels)?;
                     let limit = if scheme == Scheme::Etrs {
                         self.options.max_corrector_iterations
@@ -452,9 +512,9 @@ impl<M: FockMap> Propagator<M> {
                         let next = match scheme {
                             Scheme::Midpoint if previous.is_none() => {
                                 let middle = Self::combine(&current, 0.5, &matrices, 0.5);
-                                self.apply(&middle, None, dt, &mut width)?
+                                self.apply(&self.spectra(&middle)?, None, dt, &mut width)?
                             }
-                            _ => self.apply(&current, Some(&matrices), tau, &mut width)?,
+                            _ => self.apply(&first, Some(&matrices), tau, &mut width)?,
                         };
                         iterations += 1;
                         change = Self::density_change(&next, &channels);
@@ -564,7 +624,7 @@ pub struct Trace<O> {
     pub corrector_iterations: usize,
 }
 
-/// The real-time driver both engines run (REFACTOR P4): `steps` steps of `propagator` from the
+/// The real-time driver both engines run: `steps` steps of `propagator` from the
 /// kicked state, `observe` read at the start and after every step at the state of the last build;
 /// with `check_drift` the run raises once the energy moves from its value after the kick by more
 /// than `max_energy_drift` kick energies (`kick_energy = E(0) - ground_energy`).

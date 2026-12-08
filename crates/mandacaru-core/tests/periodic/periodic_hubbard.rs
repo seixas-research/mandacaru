@@ -10,7 +10,7 @@
 //! 1e-5 (`FIRST_ORDER_EV`, `N_TOLERANCE`).
 use crate::hubbard_support;
 
-use hubbard_support::{load, try_load, HARTREE_EV};
+use hubbard_support::{load, restore, snapshot, HARTREE_EV};
 use mandacaru_math::{linalg::eigen, Context, C64};
 use mandacaru_periodic::{
     hubbard::Seed, hubbard::Spec, hubbard::MAX_SHELLS, hubbard::MAX_SHELL_BYTES,
@@ -600,7 +600,7 @@ fn a_saved_crystal_keeps_its_shell_table() {
 }
 
 #[test]
-fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table() {
+fn no_full_mesh_crystal_has_a_symmetry_table() {
     let ctx = context();
     for case in ["ni2_afm", "ni_atom_7", "cuh_7", "cuh_7_spin"] {
         let c = load(&ctx, case);
@@ -609,15 +609,22 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
             "{case}: a full mesh must carry no symmetry table"
         );
     }
+}
+
+#[test]
+fn unsupported_hubbard_tables_and_combinations_raise() {
+    let ctx = context();
+    // Each crystal is built once; a refusal edits a clone of its snapshot.
+    let nickel_pair = snapshot(&load(&ctx, "ni2_afm"));
+    let cuh = load(&ctx, "cuh_7");
+    let cuh_snapshot = snapshot(&cuh);
     let error = |r: mandacaru_math::Result<Crystal>| r.err().expect("must raise").to_string();
-    // float32 samples
-    let message = error(try_load(&ctx, "cuh_7", |m| {
-        m["precision"] = "float32".into()
-    }));
-    assert!(message.contains("float64"), "{message}");
     // a shell outside the basis, a wrong projector count, a shared projector, a wrong form, s/p shells
-    let table =
-        |edit: fn(&mut Value)| error(try_load(&ctx, "ni2_afm", move |m| edit(&mut m["hubbard"])));
+    let table = |edit: fn(&mut Value)| {
+        let mut metadata = nickel_pair.clone();
+        edit(&mut metadata["hubbard"]);
+        error(restore(&ctx, &metadata))
+    };
     assert!(table(|h| h["shells"][0]["projectors"][3] = 9999.into()).contains("outside the basis"));
     assert!(table(|h| {
         h["shells"][0]["projectors"].as_array_mut().unwrap().pop();
@@ -636,16 +643,15 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
     assert!(table(|h| h["shells"][1]["atom"] = 0.into()).contains("per atom"));
     assert!(table(|h| h["shells"] = Value::Array(vec![])).contains("at least one shell"));
     // a restricted run has no spin polarization: a seed moment would be ignored, so it raises
-    let message = error(try_load(&ctx, "cuh_7", |m| {
-        m["hubbard"]["shells"][0]["seed"]["moment"] = 1.0.into()
-    }));
+    let mut seeded = cuh_snapshot.clone();
+    seeded["hubbard"]["shells"][0]["seed"]["moment"] = 1.0.into();
+    let message = error(restore(&ctx, &seeded));
     assert!(
         message.contains("restricted") && message.contains("moment"),
         "{message}"
     );
     // spin-orbit crystals accept both Dudarev and Liechtenstein
-    let cuh = load(&ctx, "cuh_7");
-    let (projectors, spec) = (cuh.p, cuh.hubbard.unwrap().to_json());
+    let (projectors, spec) = (cuh.p, cuh.hubbard.as_ref().unwrap().to_json());
     let parse = |raw: &Value, spinor| {
         mandacaru_periodic::hubbard::Spec::parse(
             raw,
@@ -661,7 +667,7 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
     liech["form"] = Value::String("liechtenstein".into());
     assert!(parse(&liech, true).unwrap().is_some());
     // the plain entry point would drop the operator
-    let mut c = load(&ctx, "cuh_7");
+    let mut c = cuh;
     with_u(&mut c, 4.);
     let potential = vec![0.; c.grid.index.points()];
     let moments = vec![C64::default(); c.channels];
@@ -669,7 +675,7 @@ fn unsupported_combinations_raise_and_no_full_mesh_crystal_has_a_symmetry_table(
         .expect_err("must raise")
         .to_string();
     assert!(message.contains("diagonalize_with"), "{message}");
-    assert!(try_load(&ctx, "cuh_7", |_| {}).is_ok());
+    assert!(restore(&ctx, &cuh_snapshot).is_ok());
 }
 
 #[test]

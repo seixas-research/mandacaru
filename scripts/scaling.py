@@ -230,6 +230,29 @@ calc = atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.18, txt=
 with phase("energy"):
     atoms.get_potential_energy()
 '''),
+    Case("h2o_hao_rhf", "H2O, HAO, RHF (Cholesky from the grid), grid 0.2 A", 5.0, '''\
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+atoms = molecule("H2O")
+atoms.center(vacuum=3.0)
+calc = atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.2, txt="output.txt")
+with phase("energy"):
+    atoms.get_potential_energy()
+'''),
+    Case("benzene_nao_rhf", "benzene, NAO SZ (radial solves of the basis), RHF, grid 0.2 A", 20.0, '''\
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+atoms = molecule("C6H6")
+atoms.center(vacuum=2.5)
+calc = atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.2,
+                              txt="output.txt")
+with phase("energy"):
+    atoms.get_potential_energy()
+'''),
+    Case("bda_paw_lda", "1,4-benzenediamine (16 atoms), PAW-LCAO SZ, LDA, grid 0.2 A, energy", 60.0,
+         _molecule("BDA", "lda", "SZ", 0.2, forces=False)),
     Case("si_pbe_4x4x4", "Si diamond, PAW-LCAO SZ, PBE, 4x4x4 Gamma mesh, energy and forces", 50.0,
          _crystal("Si", "diamond", 5.43, "pbe", "SZ", 0.3, (4, 4, 4), forces=True)),
     Case("al_pbe_4x4x4", "Al fcc, PAW-LCAO DZP, PBE, grid 0.22 A, 4x4x4 Gamma mesh, Fermi-Dirac 0.1 eV", 30.0,
@@ -275,6 +298,23 @@ with phase("energy"):
     Case("vqe_16q_shots_mps", "VQE, 16 qubits, 64 shots, COBYLA 6 evaluations, AER_mps simulator", 30.0, MPS_VQE),
     Case("adapt_vqe_shots_mps", "ADAPT-VQE, 12 qubits, 64 shots, 3 steps, AER_mps simulator (measured pool gradients)", 20.0,
          MPS_ADAPT),
+    Case("vqe_h2o_truncated_force", "VQE, H2O, PAW-LCAO DZP, 4 active orbitals, truncated double-factorized Cholesky, energy and forces",
+         40.0, '''\
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+atoms = molecule("H2O")
+atoms.center(vacuum=3.0)
+calc = atoms.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "DZP"}, grid_spacing=0.2,
+                              active_space={"orbitals": 4},
+                              optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
+                              two_body={"method": "cholesky", "representation": "double-factorized",
+                                        "truncation": 0.05}, txt="output.txt")
+with phase("energy"):
+    atoms.get_potential_energy()
+with phase("forces"):
+    atoms.get_forces()
+'''),
     Case("smoke_h2_lda", "H2, PAW-LCAO SZ, LDA (plumbing check only)", 8.0,
          _molecule("H2", "lda", "SZ", 0.4, forces=False, vacuum=2.0), smoke=True),
 )

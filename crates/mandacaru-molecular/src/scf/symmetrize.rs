@@ -40,12 +40,24 @@
 use super::*;
 use crate::point_group::{best_subgroup, PointGroup};
 use crate::symmetry::{ao_representations_of, multiplet_characters, MOLECULE_TOLERANCE};
-use mandacaru_math::linalg::real_eigen;
 
 /// The largest entry of the part of a Fock matrix between the irreps (relative to the larger of
 /// its entries and 1) that the blocked solve drops: the Fock matrix of a symmetric density couples
 /// no two irreps to rounding, and above this the solve is whole, with the reason on the record.
 const FOCK_COUPLING_TOLERANCE: f64 = 1e-11;
+
+/// The coupling between the irreps of a Fock matrix above which the blocked solve is whole, in the
+/// scalar of the calculation: [`FOCK_COUPLING_TOLERANCE`], or the coupling the scalar's rounding
+/// resolves ([`MolecularReal::COUPLING_FLOOR`]) when that is larger.
+fn coupling_tolerance<R: MolecularReal>() -> R {
+    R::constant(FOCK_COUPLING_TOLERANCE).larger(R::COUPLING_FLOOR)
+}
+
+/// [`SYMMETRIZE_TOLERANCE`] in the scalar of the calculation, or the tolerance its sampling of the
+/// basis resolves ([`MolecularReal::SYMMETRY_FLOOR`]) when that is larger.
+fn symmetrize_tolerance<R: MolecularReal>() -> R {
+    R::constant(SYMMETRIZE_TOLERANCE).larger(R::SYMMETRY_FLOOR)
+}
 
 /// The largest entry of `U U^T - 1` and of `U h U^T - h` (the latter relative to the larger of the
 /// entries of `h` and 1) that an operation may have: the sampled grid operators of an aligned
@@ -101,17 +113,17 @@ impl ProjectionGroup {
 /// The characters of the multiplets of the eigenvectors of `core`, a symmetric operator, under the
 /// operations `operators`: the irreps every orbital of a projected SCF falls into, which is what
 /// [`best_subgroup`] weighs the subgroups by (the orbital irreps weigh the same irreps).
-fn core_multiplets(
-    operators: &[Matrix],
-    core: &Matrix,
+fn core_multiplets<R: MolecularReal>(
+    operators: &[Matrix<R>],
+    core: &Matrix<R>,
 ) -> std::result::Result<Vec<Vec<f64>>, String> {
     if operators.is_empty() {
         return Ok(Vec::new());
     }
     let (_, vectors) = real_eigen(core.map(|v| v.re))
         .map_err(|error| format!("the eigenvectors of the core operator failed: {error}"))?;
-    let frame = vectors.map(|v| C64::new(v, 0.));
-    let in_frame: Vec<Matrix> = operators
+    let frame = vectors.map(|v| Complex::new(v, R::ZERO));
+    let in_frame: Vec<Matrix<R>> = operators
         .iter()
         .map(|u| frame.adjoint() * u * &frame)
         .collect();
@@ -121,16 +133,16 @@ fn core_multiplets(
 /// The orthonormal basis of the Loewdin orbitals adapted to the irreps of an Abelian subgroup of
 /// exponent two of the point group: the space of each irrep is the range of its projector
 /// `(1/|A|) sum_h chi(h) U_h`, built from the one set of `U_R` of the [`DensityProjector`].
-struct IrrepBlocks {
+struct IrrepBlocks<R: MolecularReal = f64> {
     /// The order of the subgroup.
     order: usize,
     /// The functions of each irrep, indexed by the signature bits.
     dimensions: Vec<usize>,
     /// The irreps that have functions, as the `m x n` orthonormal columns of each.
-    spaces: Vec<Matrix>,
+    spaces: Vec<Matrix<R>>,
 }
 
-impl IrrepBlocks {
+impl<R: MolecularReal> IrrepBlocks<R> {
     /// The blocks of the Abelian subgroup of exponent two of `group` that resolves the multiplets
     /// of `core` best ([`best_subgroup`], the rule the orbital irreps choose by), whose operations
     /// on the orbitals are `operators` (in the order of `group.operations`), or the reason there
@@ -140,10 +152,11 @@ impl IrrepBlocks {
     /// between irreps.
     fn of(
         group: &PointGroup,
-        operators: &[Matrix],
-        core: &Matrix,
-        scale: f64,
+        operators: &[Matrix<R>],
+        core: &Matrix<R>,
+        scale: R,
     ) -> std::result::Result<Self, String> {
+        let tolerance = symmetrize_tolerance::<R>();
         let candidates = group.abelian_subgroups();
         let characters = core_multiplets(operators, core)?;
         let subgroup = best_subgroup(&candidates, &characters)
@@ -162,25 +175,25 @@ impl IrrepBlocks {
         let mut dimensions = vec![0; count];
         let mut spaces = Vec::new();
         for signature in 0..count {
-            let mut projector = DMatrix::<f64>::zeros(m, m);
+            let mut projector = DMatrix::<R>::zeros(m, m);
             for (position, &element) in subgroup.elements.iter().enumerate() {
-                let sign = f64::from(subgroup.sign(position, signature));
+                let sign = R::constant(f64::from(subgroup.sign(position, signature)));
                 projector += operators[element].map(|v| v.re) * sign;
             }
-            projector /= subgroup.order() as f64;
-            let projector = (&projector + projector.transpose()) * 0.5;
+            projector /= R::constant(subgroup.order() as f64);
+            let projector = (&projector + projector.transpose()) * R::constant(0.5);
             let (values, vectors) = real_eigen(projector)
                 .map_err(|error| format!("the projector of irrep {signature} failed: {error}"))?;
             let mut dimension = 0;
             for &value in &values {
-                if value.abs() <= SYMMETRIZE_TOLERANCE {
+                if value.mag() <= tolerance {
                     continue;
                 }
-                if (value - 1.).abs() > SYMMETRIZE_TOLERANCE {
+                if (value - R::ONE).mag() > tolerance {
                     return Err(format!(
                         "the projector of irrep {signature} of the order {} subgroup of the \
                          point group {} has an eigenvalue {value:.3e}, not 0 or 1 (tolerance \
-                         {SYMMETRIZE_TOLERANCE:.0e}): the sampled operations are not a \
+                         {tolerance:.0e}): the sampled operations are not a \
                          representation of the subgroup",
                         subgroup.order(),
                         group.label
@@ -193,7 +206,7 @@ impl IrrepBlocks {
                 spaces.push(
                     vectors
                         .columns(m - dimension, dimension)
-                        .map(|v| C64::new(v, 0.)),
+                        .map(|v| Complex::new(v, R::ZERO)),
                 );
             }
         }
@@ -212,11 +225,11 @@ impl IrrepBlocks {
             spaces,
         };
         let between = blocks.between(core) / scale;
-        if between > SYMMETRIZE_TOLERANCE {
+        if between > tolerance {
             return Err(format!(
                 "the core operator has a part {between:.3e} (relative) between the irreps of \
                  the order {} subgroup of the point group {} (tolerance \
-                 {SYMMETRIZE_TOLERANCE:.0e})",
+                 {tolerance:.0e})",
                 blocks.order, group.label
             ));
         }
@@ -224,15 +237,15 @@ impl IrrepBlocks {
     }
 
     /// The largest entry of the part of `matrix` between different irreps.
-    fn between(&self, matrix: &Matrix) -> f64 {
-        let mut within = Matrix::zeros(matrix.nrows(), matrix.ncols());
+    fn between(&self, matrix: &Matrix<R>) -> R {
+        let mut within = Matrix::<R>::zeros(matrix.nrows(), matrix.ncols());
         for basis in &self.spaces {
             within += basis * (basis.adjoint() * matrix * basis) * basis.adjoint();
         }
         (matrix - within)
             .iter()
-            .map(|v| v.norm())
-            .fold(0f64, f64::max)
+            .map(|v| v.re.hyp(v.im))
+            .fold(R::ZERO, R::larger)
     }
 
     /// The record of the blocks the SCF reports.
@@ -246,17 +259,17 @@ impl IrrepBlocks {
     /// The eigenpairs of the part of `f` inside the irreps, ascending: the block of each irrep is
     /// solved on its own and the levels are merged by energy (ties by irrep, then by place), so
     /// an aufbau filling of the first columns reads the same order as the whole solver's.
-    fn diagonalize(&self, f: &Matrix) -> Result<(Vec<f64>, Matrix)> {
-        let mut levels: Vec<(f64, usize, usize)> = Vec::with_capacity(f.nrows());
+    fn diagonalize(&self, f: &Matrix<R>) -> Result<(Vec<R>, Matrix<R>)> {
+        let mut levels: Vec<(R, usize, usize)> = Vec::with_capacity(f.nrows());
         let mut orbitals = Vec::with_capacity(self.spaces.len());
         for (space, basis) in self.spaces.iter().enumerate() {
             let (values, vectors) = eigen(hermitian(basis.adjoint() * f * basis))?;
             levels.extend(values.iter().enumerate().map(|(j, &e)| (e, space, j)));
             orbitals.push(basis * vectors);
         }
-        levels.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        levels.sort_by(|a, b| a.0.total_order(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         let energies = levels.iter().map(|level| level.0).collect();
-        let c = Matrix::from_fn(f.nrows(), f.nrows(), |i, j| {
+        let c = Matrix::<R>::from_fn(f.nrows(), f.nrows(), |i, j| {
             let (_, space, column) = levels[j];
             orbitals[space][(i, column)]
         });
@@ -266,21 +279,21 @@ impl IrrepBlocks {
 
 /// The operations of a point group on the Loewdin orbitals, for the density projection and for the
 /// symmetric subspace of the orbital Hessian.
-pub(crate) struct DensityProjector {
+pub(crate) struct DensityProjector<R: MolecularReal = f64> {
     /// `U_R` for each element of the group, real orthogonal.
-    operators: Vec<Matrix>,
+    operators: Vec<Matrix<R>>,
     /// The group the operators are the elements of.
     pub(crate) group: ProjectionGroup,
     /// The irrep blocks of the Fock matrix, when they could be built (`group.blocking` says).
-    blocks: Option<IrrepBlocks>,
+    blocks: Option<IrrepBlocks<R>>,
     /// The largest part (relative) between the irreps of a matrix that a solve of this run found
     /// above [`FOCK_COUPLING_TOLERANCE`] and so solved whole; `None` while every solve was
     /// blocked.
-    coupled: Mutex<Option<f64>>,
+    coupled: Mutex<Option<R>>,
     _memory: Reservation,
 }
 
-impl DensityProjector {
+impl<R: MolecularReal> DensityProjector<R> {
     /// The eigenpairs (ascending) of the Hermitian matrix `f` of the projected state (a Fock
     /// matrix, or a density whose natural orbitals are wanted): block by block when the
     /// `projector` has irrep blocks and `f` has no part between them above
@@ -290,21 +303,21 @@ impl DensityProjector {
     /// this one function.
     pub(crate) fn diagonalize(
         projector: Option<&Arc<Self>>,
-        f: Matrix,
-    ) -> Result<(Vec<f64>, Matrix)> {
+        f: Matrix<R>,
+    ) -> Result<(Vec<R>, Matrix<R>)> {
         let Some((projector, blocks)) =
             projector.and_then(|p| p.blocks.as_ref().map(|blocks| (p, blocks)))
         else {
             return eigen(f);
         };
-        let scale = f.iter().map(|v| v.norm()).fold(1f64, f64::max);
+        let scale = f.iter().map(|v| v.re.hyp(v.im)).fold(R::ONE, R::larger);
         let coupling = blocks.between(&f) / scale;
-        if coupling > FOCK_COUPLING_TOLERANCE {
+        if coupling > coupling_tolerance::<R>() {
             let mut worst = projector
                 .coupled
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *worst = Some(worst.map_or(coupling, |seen| seen.max(coupling)));
+            *worst = Some(worst.map_or(coupling, |seen| seen.larger(coupling)));
             drop(worst);
             return eigen(f);
         }
@@ -323,7 +336,8 @@ impl DensityProjector {
             group.blocking = FockBlocking::Whole {
                 reason: format!(
                     "a Fock matrix of the run had a part {coupling:.3e} (relative) between the \
-                     irreps, above {FOCK_COUPLING_TOLERANCE:.0e}: that solve was whole"
+                     irreps, above {:.0e}: that solve was whole",
+                    coupling_tolerance::<R>()
                 ),
             };
         }
@@ -333,7 +347,7 @@ impl DensityProjector {
     /// The spin densities `d` projected, or `d` itself (untouched, so an unprojected run keeps
     /// every bit) without a `projector`. Every SCF loop, Hartree-Fock and Kohn-Sham, projects
     /// through this one function.
-    pub(crate) fn project_all(projector: Option<&Arc<Self>>, d: Vec<Matrix>) -> Vec<Matrix> {
+    pub(crate) fn project_all(projector: Option<&Arc<Self>>, d: Vec<Matrix<R>>) -> Vec<Matrix<R>> {
         match projector {
             Some(projector) => d.iter().map(|d| projector.project(d)).collect(),
             None => d,
@@ -342,27 +356,32 @@ impl DensityProjector {
 
     /// The largest entry by which the projection moved the densities: `raw` against its
     /// `projected` image. Zero when the orbitals' own density is already symmetric.
-    pub(crate) fn asymmetry(raw: &[Matrix], projected: &[Matrix]) -> f64 {
+    pub(crate) fn asymmetry(raw: &[Matrix<R>], projected: &[Matrix<R>]) -> R {
         raw.iter()
             .zip(projected)
-            .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).norm()))
-            .fold(0f64, f64::max)
+            .flat_map(|(a, b)| {
+                a.iter().zip(b).map(|(a, b)| {
+                    let difference = a - b;
+                    difference.re.hyp(difference.im)
+                })
+            })
+            .fold(R::ZERO, R::larger)
     }
 
     /// `(1/|G|) sum_R U_R d U_R^+`.
-    pub(crate) fn project(&self, d: &Matrix) -> Matrix {
-        let mut sum = Matrix::zeros(d.nrows(), d.ncols());
+    pub(crate) fn project(&self, d: &Matrix<R>) -> Matrix<R> {
+        let mut sum = Matrix::<R>::zeros(d.nrows(), d.ncols());
         for u in &self.operators {
             sum += u * d * u.adjoint();
         }
-        sum / C64::new(self.operators.len() as f64, 0.)
+        sum / Complex::new(R::constant(self.operators.len() as f64), R::ZERO)
     }
 
     /// The totally symmetric part of the occupied-virtual rotation `x` (`(m - n) x n`) of the
     /// orbitals `c` (the `n` occupied columns first): `c_v^+ [(1/|G|) sum_R U_R c_v x c_o^+ U_R^+] c_o`.
     /// An orthogonal projection when the occupied and the empty space are invariant, which is
     /// what the Hessian of a projected state asks of it.
-    pub(crate) fn symmetric_rotation(&self, c: &Matrix, n: usize, x: &Matrix) -> Matrix {
+    pub(crate) fn symmetric_rotation(&self, c: &Matrix<R>, n: usize, x: &Matrix<R>) -> Matrix<R> {
         let m = c.ncols();
         let occupied = c.columns(0, n).into_owned();
         let empty = c.columns(n, m - n).into_owned();
@@ -371,7 +390,7 @@ impl DensityProjector {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The density projector of `options`, or `None` when they do not ask for one. Raises, by
     /// name, when the request is one the projection does not serve: a spinor or generalized
     /// state, a supercell or a PAW molecule, and a group whose operations the grid does not
@@ -380,7 +399,7 @@ impl MolecularIntegrals {
         &self,
         method: SpinRep,
         options: &ScfOptions,
-    ) -> Result<Option<Arc<DensityProjector>>> {
+    ) -> Result<Option<Arc<DensityProjector<R>>>> {
         if !options.symmetrize {
             return Ok(None);
         }
@@ -424,47 +443,54 @@ impl MolecularIntegrals {
             ));
         }
         let m = self.m();
-        let memory = self
-            .context
-            .reserve(product(&[group.operations.len() + 2, m, m, 16])?)?;
-        let sampler = ao_representations_of(self, self.lowdin.map(|v| C64::new(v, 0.)))?;
-        let core = Matrix::from_fn(m, m, |i, j| C64::new(self.one.as_slice()[i * m + j], 0.));
-        let scale = core.iter().map(|v| v.norm()).fold(1f64, f64::max);
+        let tolerance = symmetrize_tolerance::<R>();
+        let memory = self.context.reserve(product(&[
+            group.operations.len() + 2,
+            m,
+            m,
+            2 * std::mem::size_of::<R>(),
+        ])?)?;
+        let sampler = ao_representations_of(self, self.lowdin.map(|v| Complex::new(v, R::ZERO)))?;
+        let core = Matrix::<R>::from_fn(m, m, |i, j| {
+            Complex::new(self.one.as_slice()[i * m + j], R::ZERO)
+        });
+        let scale = core.iter().map(|v| v.re.hyp(v.im)).fold(R::ONE, R::larger);
+        let moving = PointGroup::<R>::narrowed(&group);
         let mut operators = Vec::with_capacity(group.operations.len());
-        for (index, operation) in group.operations.iter().enumerate() {
-            let u = sampler.representation(&group.center, operation);
+        for (index, operation) in moving.operations.iter().enumerate() {
+            let u = sampler.representation(&moving.center, operation);
             let name = format!(
                 "operation {} of {} of the point group {}",
                 index + 1,
                 group.operations.len(),
                 group.label
             );
-            let imaginary = u.iter().map(|v| v.im.abs()).fold(0f64, f64::max);
-            let unitary = (&u * u.adjoint() - Matrix::identity(m, m))
+            let imaginary = u.iter().map(|v| v.im.mag()).fold(R::ZERO, R::larger);
+            let unitary = (&u * u.adjoint() - Matrix::<R>::identity(m, m))
                 .iter()
-                .map(|v| v.norm())
-                .fold(0f64, f64::max);
-            if imaginary > SYMMETRIZE_TOLERANCE || unitary > SYMMETRIZE_TOLERANCE {
+                .map(|v| v.re.hyp(v.im))
+                .fold(R::ZERO, R::larger);
+            if imaginary > tolerance || unitary > tolerance {
                 return refuse(&format!(
                     "the representation of {name} on the basis is not a real orthogonal matrix \
                      (imaginary part {imaginary:.3e}, |U U^T - 1| {unitary:.3e}, tolerance \
-                     {SYMMETRIZE_TOLERANCE:.0e}): the grid's overlap does not keep the operation \
+                     {tolerance:.0e}): the grid's overlap does not keep the operation \
                      (a molecule off the grid's axes) or the basis is not closed under it"
                 ));
             }
             let moved = (&u * &core * u.adjoint() - &core)
                 .iter()
-                .map(|v| v.norm())
-                .fold(0f64, f64::max)
+                .map(|v| v.re.hyp(v.im))
+                .fold(R::ZERO, R::larger)
                 / scale;
-            if moved > SYMMETRIZE_TOLERANCE {
+            if moved > tolerance {
                 return refuse(&format!(
                     "the grid does not map onto itself under {name}: the core operator moves by \
-                     {moved:.3e} (relative, tolerance {SYMMETRIZE_TOLERANCE:.0e}); align the \
+                     {moved:.3e} (relative, tolerance {tolerance:.0e}); align the \
                      molecule with the grid axes"
                 ));
             }
-            operators.push(u.map(|v| C64::new(v.re, 0.)));
+            operators.push(u.map(|v| Complex::new(v.re, R::ZERO)));
         }
         let (blocks, blocking) = match IrrepBlocks::of(&group, &operators, &core, scale) {
             Ok(blocks) => {

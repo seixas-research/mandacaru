@@ -1,4 +1,4 @@
-//! MG-Q7 at the problem level: a `QuantumProblem` tapered by `taper()` against the untapered one
+//! Tapering at the problem level: a `QuantumProblem` tapered by `taper()` against the untapered one
 //! it came from, on the H2 and LiH Hamiltonians built here from their real-space integrals.
 //!
 //! The pool generators that commute with the symmetries survive and act on the tapered register as
@@ -214,8 +214,8 @@ fn a_tapered_problem_reproduces_the_untapered_energy_gradient_and_density_matric
                 .fold(0., f64::max);
             assert!(worst <= 1e-10, "{name}: gradient miss {worst:e}");
             // The tapered state lifted to the fermionic register reads the same density matrices.
-            let want = plain.rdms(a.state.complex128().unwrap(), true).unwrap();
-            let got = tapered.rdms(b.state.complex128().unwrap(), true).unwrap();
+            let want = plain.rdms(a.state.as_slice(), true).unwrap();
+            let got = tapered.rdms(b.state.as_slice(), true).unwrap();
             let one = max_difference(want.one.as_slice(), got.one.as_slice());
             let two = max_difference(
                 want.two.as_ref().unwrap().as_slice(),
@@ -351,7 +351,7 @@ fn a_tapered_state_lifts_into_density_matrices_of_its_sector_and_a_wrong_size_is
     // The reference determinant is inside; a state of the wrong size is refused outright.
     let reference = tapered.evaluate(&[], &[], true).unwrap();
     assert!(tapered
-        .rdms(reference.state.complex128().unwrap(), false)
+        .rdms(reference.state.as_slice(), false)
         .is_ok());
     assert!(tapered.rdms(&[C64::default(); 3], false).is_err());
 }
@@ -459,7 +459,7 @@ fn a_tapered_checkpoint_is_written_on_the_tapered_register_and_resumes_only_ther
     )
     .unwrap();
     // The state and the energy the checkpoint prepares are those of the tapered register.
-    let expectation = document.expectation(&ctx).unwrap();
+    let expectation = document.expectation::<f64>(&ctx).unwrap();
     assert!(
         (expectation - solved.energy).abs() < 1e-10,
         "{expectation} against {}",
