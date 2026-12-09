@@ -192,11 +192,21 @@ class TestPrecision:
         assert result.initial_measurement_eigenvalue == sign
         assert result.correlator == pytest.approx(np.cos(4 * 0.3), abs=2e-6)
 
-    def test_float32_spectrum_series_is_float64(self):
+    def test_float32_spectrum_series_is_float32_and_matches(self):
         psi = np.array([1, 2j, -1j, 3]) / np.sqrt(15)
-        spectrum = NestedOTOC(self.H, self.B, self.M, precision="float32").spectrum(
+        wide = NestedOTOC(self.H, self.B, self.M).spectrum(
             psi, time_step=0.3, num_samples=8)
-        assert spectrum.correlation.dtype == np.complex128
+        narrow = NestedOTOC(self.H, self.B, self.M, precision="float32").spectrum(
+            psi, time_step=0.3, num_samples=8)
+        assert narrow.correlation.dtype == np.complex64
+        assert narrow.amplitudes.dtype == np.complex64
+        for series in ("frequencies", "times", "intensities"):
+            assert getattr(narrow, series).dtype == np.float32
+        # The per-type bound: sixteen float32 epsilons per unit of the series' largest entry.
+        bound = 16 * np.finfo(np.float32).eps * max(1.0, np.abs(wide.correlation).max())
+        difference = np.abs(narrow.correlation - wide.correlation).max()
+        print(f"float32 vs float64 correlation series: {difference:.3e} (bound {bound:.3e})")
+        assert difference < bound
 
     @pytest.mark.parametrize("precision", ["single", "double", "FLOAT32", None])
     def test_any_other_precision_raises(self, precision):

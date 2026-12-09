@@ -1,6 +1,6 @@
 //! Metallic occupations, reciprocal meshes and spectral observables.
 use super::invalid;
-use mandacaru_math::{finite, product, Buffer, Context, Reservation, Result};
+use mandacaru_math::{product, Buffer, Context, Real, Reservation, Result};
 pub use mandacaru_math::{smearing::fermi, smearing::Smearing};
 use std::{collections::HashMap, f64::consts::PI};
 pub struct Mesh {
@@ -132,20 +132,24 @@ pub(crate) fn mesh_signed(
         _memory: memory,
     })
 }
-pub fn broaden(
+/// The Gaussian-broadened density of states on `energies` of the levels `eps` (per `k`-point),
+/// optionally projected on `columns` channels, in the scalar `R` of the calculation.
+pub fn broaden<R: Real>(
     ctx: &Context,
-    energies: &[f64],
-    eps: &[Vec<f64>],
-    weights: &[f64],
-    width: f64,
-    degeneracy: f64,
-    projections: Option<(&[f64], usize)>,
-) -> Result<Buffer<f64>> {
-    finite(energies, "DOS energy grid")?;
-    if !width.is_finite()
-        || width <= 0.
-        || !degeneracy.is_finite()
-        || degeneracy <= 0.
+    energies: &[R],
+    eps: &[Vec<R>],
+    weights: &[R],
+    width: R,
+    degeneracy: R,
+    projections: Option<(&[R], usize)>,
+) -> Result<Buffer<R>> {
+    if !energies.iter().all(|v| v.is_finite_value()) {
+        return Err(invalid("DOS energy grid must contain only finite values"));
+    }
+    if !width.is_finite_value()
+        || width <= R::ZERO
+        || !degeneracy.is_finite_value()
+        || degeneracy <= R::ZERO
         || eps.is_empty()
         || eps.len() != weights.len()
     {
@@ -155,30 +159,34 @@ pub fn broaden(
     if bands == 0
         || eps
             .iter()
-            .any(|e| e.len() != bands || e.iter().any(|v| !v.is_finite()))
-        || weights.iter().any(|w| !w.is_finite() || *w < 0.)
+            .any(|e| e.len() != bands || e.iter().any(|v| !v.is_finite_value()))
+        || weights.iter().any(|w| !w.is_finite_value() || *w < R::ZERO)
     {
         return Err(invalid("invalid DOS bands or weights"));
     }
     let (projection, columns) = projections.unwrap_or((&[], 1));
     if columns == 0
         || (projections.is_some() && projection.len() != product(&[eps.len(), columns, bands])?)
-        || projection.iter().any(|p| !p.is_finite() || *p < 0.)
+        || projection
+            .iter()
+            .any(|p| !p.is_finite_value() || *p < R::ZERO)
     {
         return Err(invalid("invalid projected DOS weights"));
     }
-    let mut out = ctx.allocate::<f64>(product(&[energies.len(), columns])?)?;
+    let mut out = ctx.allocate::<R>(product(&[energies.len(), columns])?)?;
+    let normalization = width * R::constant(2. * PI).root();
     for (k, levels) in eps.iter().enumerate() {
         for (b, &level) in levels.iter().enumerate() {
             for (i, &energy) in energies.iter().enumerate() {
-                let peak = degeneracy * weights[k] / (width * (2. * PI).sqrt())
-                    * (-0.5 * ((energy - level) / width).powi(2)).exp();
+                let z = (energy - level) / width;
+                let peak =
+                    degeneracy * weights[k] / normalization * (R::constant(-0.5) * (z * z)).exp();
                 for column in 0..columns {
                     out.as_mut_slice()[i * columns + column] += peak
                         * if projections.is_some() {
                             projection[(k * columns + column) * bands + b]
                         } else {
-                            1.
+                            R::ONE
                         };
                 }
             }

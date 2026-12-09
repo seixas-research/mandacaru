@@ -26,6 +26,7 @@
 //! counted by `GridWork`, not here.
 use super::response::Factors;
 use super::{invalid, Operator};
+use crate::real::MolecularReal;
 use mandacaru_math::Result;
 use nalgebra::DMatrix;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,13 +101,13 @@ impl Selection {
 /// to `out`, the density change of one spin from the orbital samples `[orbital][point]` of `n`
 /// points (`o` occupied first). On a zeroed `out` it is [`super::response::pair_density`] of a
 /// vector that is zero outside the selection; the slices of several irreps add into one density.
-pub(super) fn add_pair_density_on(
-    samples: &[f64],
+pub(super) fn add_pair_density_on<R: MolecularReal>(
+    samples: &[R],
     n: usize,
     o: usize,
     selection: &Selection,
-    y: &[f64],
-    out: &mut [f64],
+    y: &[R],
+    out: &mut [R],
 ) -> Result<()> {
     if out.len() != n || y.len() != selection.pairs.len() {
         return Err(invalid("a transition density does not match the grid"));
@@ -114,9 +115,9 @@ pub(super) fn add_pair_density_on(
     for (&(i, a), &value) in selection.pairs.iter().zip(y) {
         let occupied = &samples[i * n..(i + 1) * n];
         let empty = &samples[(o + a) * n..(o + a + 1) * n];
-        let scale = 2. * value;
+        let scale = R::constant(2.) * value;
         for (d, (p, q)) in out.iter_mut().zip(occupied.iter().zip(empty)) {
-            *d += scale * p * q;
+            *d += scale * *p * *q;
         }
     }
     Ok(())
@@ -125,14 +126,14 @@ pub(super) fn add_pair_density_on(
 /// `<i| w |a> = dv sum_r phi_i(r) w(r) phi_a(r)` of a local potential `w` for the pairs of
 /// `selection` only, in their order: the entries of [`super::response::local_elements`] at those
 /// pairs.
-pub(super) fn local_elements_on(
-    samples: &[f64],
+pub(super) fn local_elements_on<R: MolecularReal>(
+    samples: &[R],
     n: usize,
     o: usize,
     selection: &Selection,
-    potential: &[f64],
-    dv: f64,
-) -> Result<Vec<f64>> {
+    potential: &[R],
+    dv: R,
+) -> Result<Vec<R>> {
     if potential.len() != n {
         return Err(invalid("a potential does not match the grid"));
     }
@@ -142,11 +143,11 @@ pub(super) fn local_elements_on(
         .map(|&(i, a)| {
             let occupied = &samples[i * n..(i + 1) * n];
             let empty = &samples[(o + a) * n..(o + a + 1) * n];
-            let sum: f64 = occupied
+            let sum: R = occupied
                 .iter()
                 .zip(empty)
                 .zip(potential)
-                .map(|((p, q), w)| p * q * w)
+                .map(|((p, q), w)| *p * *q * *w)
                 .sum();
             sum * dv
         })
@@ -155,7 +156,7 @@ pub(super) fn local_elements_on(
 
 /// The dot product of the `o x v` pair factor `block` with `y` over the pairs of `selection`
 /// (`y` at those pairs).
-pub(super) fn contract(block: &DMatrix<f64>, selection: &Selection, y: &[f64]) -> f64 {
+pub(super) fn contract<R: MolecularReal>(block: &DMatrix<R>, selection: &Selection, y: &[R]) -> R {
     selection
         .pairs
         .iter()
@@ -165,22 +166,27 @@ pub(super) fn contract(block: &DMatrix<f64>, selection: &Selection, y: &[f64]) -
 }
 
 /// `out += scale * block` at the pairs of `selection`.
-pub(super) fn spread(block: &DMatrix<f64>, selection: &Selection, scale: f64, out: &mut [f64]) {
+pub(super) fn spread<R: MolecularReal>(
+    block: &DMatrix<R>,
+    selection: &Selection,
+    scale: R,
+    out: &mut [R],
+) {
     for (&(i, a), k) in selection.pairs.iter().zip(out.iter_mut()) {
         *k += block[(i, a)] * scale;
     }
 }
 
-impl Factors {
+impl<R: MolecularReal> Factors<R> {
     /// [`Factors::exchange`] at the pairs of `selection` only, from `y` given at those pairs:
     /// `sum_{jb in B} [(ij|ab) + sign (ib|ja)] y_jb` for each `(i, a)` in `B`. Two sparse passes
     /// per factor (the intermediates of `oo y vv` and `ov y^T ov` over the touched orbitals), never
     /// a vector of the full dimension; the work is `exchange_products`.
-    pub(super) fn exchange_on(&self, selection: &Selection, y: &[f64], sign: f64) -> Vec<f64> {
+    pub(super) fn exchange_on(&self, selection: &Selection, y: &[R], sign: R) -> Vec<R> {
         let (nr, nc) = (selection.rows.len(), selection.cols.len());
-        let mut out = vec![0.; y.len()];
-        let mut z = vec![0.; nr * nc];
-        let mut w = vec![0.; nr * nr];
+        let mut out = vec![R::ZERO; y.len()];
+        let mut z = vec![R::ZERO; nr * nc];
+        let mut w = vec![R::ZERO; nr * nr];
         for (((oo, vv), ov), &weight) in self
             .oo
             .iter()
@@ -188,8 +194,8 @@ impl Factors {
             .zip(&self.ov)
             .zip(&self.weights)
         {
-            z.fill(0.);
-            w.fill(0.);
+            z.fill(R::ZERO);
+            w.fill(R::ZERO);
             for (&(j, b), &value) in selection.pairs.iter().zip(y) {
                 let r = selection.row_slot[j];
                 for (c, &a) in selection.cols.iter().enumerate() {
@@ -201,7 +207,7 @@ impl Factors {
             }
             for (&(i, a), k) in selection.pairs.iter().zip(out.iter_mut()) {
                 let (s, c) = (selection.row_slot[i], selection.col_slot[a]);
-                let (mut first, mut second) = (0., 0.);
+                let (mut first, mut second) = (R::ZERO, R::ZERO);
                 for (r, &j) in selection.rows.iter().enumerate() {
                     first += oo[(i, j)] * z[r * nc + c];
                     second += w[s * nr + r] * ov[(j, a)];
@@ -222,11 +228,11 @@ pub(super) enum Part {
 }
 
 /// `part` of `operator` applied to `block`.
-pub(super) fn apply<O: Operator>(
+pub(super) fn apply<R: MolecularReal, O: Operator<R>>(
     operator: &O,
     part: Part,
-    block: &DMatrix<f64>,
-) -> Result<DMatrix<f64>> {
+    block: &DMatrix<R>,
+) -> Result<DMatrix<R>> {
     match part {
         Part::Sum => operator.sum(block),
         Part::Difference => operator.difference(block),

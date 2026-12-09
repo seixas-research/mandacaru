@@ -10,15 +10,19 @@
 //! every node of `m`.
 use crate::frame_clamp::{Clamp, DENSITY_NOISE};
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::Complex;
 
 /// The Pauli component `D_a` (`m x m`) of a `2m x 2m` spinor matrix (alpha block first):
 /// `D_0 = D_aa + D_bb`, `D_x = D_ab + D_ba`, `D_y = i (D_ab - D_ba)`, `D_z = D_aa - D_bb`.
-pub fn component(d: &DMatrix<C64>, m: usize, a: usize) -> DMatrix<C64> {
+pub fn component<T: mandacaru_math::Real>(
+    d: &DMatrix<Complex<T>>,
+    m: usize,
+    a: usize,
+) -> DMatrix<Complex<T>> {
     DMatrix::from_fn(m, m, |i, j| match a {
         0 => d[(i, j)] + d[(m + i, m + j)],
         1 => d[(i, m + j)] + d[(m + i, j)],
-        2 => C64::i() * (d[(i, m + j)] - d[(m + i, j)]),
+        2 => Complex::<T>::i() * (d[(i, m + j)] - d[(m + i, j)]),
         _ => d[(i, j)] - d[(m + i, m + j)],
     })
 }
@@ -26,7 +30,11 @@ pub fn component(d: &DMatrix<C64>, m: usize, a: usize) -> DMatrix<C64> {
 /// Adds `sum_a sigma_a x V_a` to the `2m x 2m` operator `h` for the channel matrices `channels`
 /// (`m x m`; one channel is the charge alone, four are `0, x, y, z`), the adjoint of
 /// [`component`]: `tr(D h) = sum_a tr(D_a V_a)`.
-pub fn assemble_into(h: &mut DMatrix<C64>, channels: &[DMatrix<C64>], m: usize) {
+pub fn assemble_into<T: mandacaru_math::Real>(
+    h: &mut DMatrix<Complex<T>>,
+    channels: &[DMatrix<Complex<T>>],
+    m: usize,
+) {
     for (a, v) in channels.iter().enumerate() {
         for i in 0..m {
             for j in 0..m {
@@ -41,8 +49,8 @@ pub fn assemble_into(h: &mut DMatrix<C64>, channels: &[DMatrix<C64>], m: usize) 
                         h[(m + i, j)] += value;
                     }
                     2 => {
-                        h[(i, m + j)] -= C64::i() * value;
-                        h[(m + i, j)] += C64::i() * value;
+                        h[(i, m + j)] -= Complex::<T>::i() * value;
+                        h[(m + i, j)] += Complex::<T>::i() * value;
                     }
                     _ => {
                         h[(i, j)] += value;

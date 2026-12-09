@@ -1066,8 +1066,11 @@ fn library_amidogen(ctx: &Context, set: &str) -> MolecularIntegrals {
     molecule(
         ctx,
         &[7, 1, 1],
-        &[[6.03, 6.05, 6.31], [7.53, 6.02, 5.08], [4.49, 5.97, 5.12]],
-        12.,
+        // The geometry of the 12 Bohr box moved by 1.5 Bohr into a 9 Bohr box (18 nodes of 0.5
+        // Bohr): every check here compares routes of one discretized model (test budget,
+        // 2026-12-09).
+        &[[4.53, 4.55, 4.81], [6.03, 4.52, 3.58], [2.99, 4.47, 3.62]],
+        9.,
         0.5,
         (vec![nitrogen, hydrogen], vec![0, 1, 1], arrays),
         "raw",
@@ -1167,11 +1170,10 @@ fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
     let state = unrestricted_reference(&pbe, "pbe", [4, 3]);
     check_unrestricted_channel(&pbe, &state, "NH2 pbe on pbe-sr");
     let integrals = library_amidogen(&ctx, "lda-sr");
-    for method in ["lda", "uhf"] {
-        let state = unrestricted_reference(&integrals, method, [4, 3]);
-        check_unrestricted_channel(&integrals, &state, &format!("NH2 {method}"));
-    }
+    let lda = unrestricted_reference(&integrals, "lda", [4, 3]);
+    check_unrestricted_channel(&integrals, &lda, "NH2 lda");
     let state = unrestricted_reference(&integrals, "uhf", [4, 3]);
+    check_unrestricted_channel(&integrals, &state, "NH2 uhf");
     let response = Unrestricted::new(&integrals, &state, Kernel::Adiabatic).unwrap();
     let n = response.dimension();
     let y = trial(n, 1.37);

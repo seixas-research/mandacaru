@@ -25,9 +25,25 @@ fn silicon_forces(library: &str, functional: &str, spin: bool, spinor: bool) -> 
         fractional,
         moment: if spin { 0.2 } else { 0. },
     };
+    // The first force of a crystal costs in proportion to the basis function images that reach an
+    // atom's sphere (13.6 s of the 15.3 s of the LDA case at the default shift of 0.1 eV, a
+    // reduced basis is cheaper by the cube of its reach); the test asks only for the sign of a
+    // restoring force, which a compressed bond gives with any single-zeta basis.
     let input = SetupInput {
         mesh: None,
-        recipes: None,
+        recipes: Some(
+            [(
+                "Si".to_string(),
+                serde_json::json!({
+                    "zetas": 1,
+                    "polarizations": 0,
+                    "cutoff": "auto",
+                    "energy_shift": 2.0,
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        ),
         projector_basis: "raw".into(),
         lattice: Matrix3::from_row_slice(&[0., h, h, h, 0., h, h, h, 0.]),
         grid_shape: [8, 8, 8],

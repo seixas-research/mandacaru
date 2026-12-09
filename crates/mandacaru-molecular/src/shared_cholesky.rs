@@ -130,29 +130,25 @@ impl<R: MolecularReal> SharedCholesky<R> {
     /// augmentation, which every rank holds.
     fn real_jk(&self, ranks: Ranks<'_>, d: &DMatrix<R>) -> Result<(DMatrix<R>, DMatrix<R>)> {
         let m = self.m;
-        let _held = ranks.hold(2 * m * m)?;
-        // The accumulator passes from rank to rank as wire words; each rank narrows it, adds its
-        // block in `R` and widens it again.
-        let mut state = vec![0.; 2 * m * m];
+        let _held = ranks.hold_as::<R>(2 * m * m)?;
+        // The accumulator passes from rank to rank in the scalar of the calculation: each rank
+        // adds its block to it as it arrives.
+        let mut state = vec![R::ZERO; 2 * m * m];
         ranks.fold(&mut state, &mut |state| {
             let (js, ks) = state.split_at_mut(m * m);
-            let mut j = DMatrix::from_iterator(m, m, js.iter().map(|v| R::narrow(*v)));
-            let mut k = DMatrix::from_iterator(m, m, ks.iter().map(|v| R::narrow(*v)));
+            let mut j = DMatrix::from_column_slice(m, m, js);
+            let mut k = DMatrix::from_column_slice(m, m, ks);
             add_columns(&mut j, &mut k, self.columns.clone(), d, &|column| {
                 self.factor(column)
                     .ok_or_else(|| invalid("a vector of this rank's block is missing"))
             })?;
-            for (to, from) in js.iter_mut().zip(j.as_slice()) {
-                *to = from.widen();
-            }
-            for (to, from) in ks.iter_mut().zip(k.as_slice()) {
-                *to = from.widen();
-            }
+            js.copy_from_slice(j.as_slice());
+            ks.copy_from_slice(k.as_slice());
             Ok(())
         })?;
         let (js, ks) = state.split_at(m * m);
-        let mut j = DMatrix::from_iterator(m, m, js.iter().map(|v| R::narrow(*v)));
-        let mut k = DMatrix::from_iterator(m, m, ks.iter().map(|v| R::narrow(*v)));
+        let mut j = DMatrix::from_column_slice(m, m, js);
+        let mut k = DMatrix::from_column_slice(m, m, ks);
         if let Some(correction) = &self.correction {
             add_correction(&mut j, &mut k, d, correction);
         }
@@ -239,16 +235,17 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     .map(|to| rows.len() * ranks.block_of(0..rank, to).len())
                     .max()
                     .unwrap_or(0);
-                let word = std::mem::size_of::<f64>();
-                let staged = ranks
-                    .hold(incoming + 2 * largest)
-                    .and_then(|held| match held {
-                        Some(mut held) => {
-                            held.shrink_to((incoming + largest) * word)?;
-                            Ok(Some(held))
-                        }
-                        None => Ok(None),
-                    });
+                let word = R::DTYPE.bytes();
+                let staged =
+                    ranks
+                        .hold_as::<R>(incoming + 2 * largest)
+                        .and_then(|held| match held {
+                            Some(mut held) => {
+                                held.shrink_to((incoming + largest) * word)?;
+                                Ok(Some(held))
+                            }
+                            None => Ok(None),
+                        });
                 let mut room = ranks.together(staged)?;
                 let mut received = Vec::with_capacity(size - 1);
                 for d in 1..size {
@@ -256,7 +253,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     let columns = ranks.block_of(0..rank, to);
                     let mut message = Vec::with_capacity(rows.len() * columns.len());
                     for row in 0..rows.len() {
-                        message.extend(factors.row(row)[columns.clone()].iter().map(|v| v.widen()));
+                        message.extend_from_slice(&factors.row(row)[columns.clone()]);
                     }
                     let theirs = ranks.block_of(0..n, from);
                     let coming = theirs.len() * width;
@@ -287,7 +284,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                         .iter_mut()
                         .zip(block.payload())
                     {
-                        *to = R::narrow(*from);
+                        *to = *from;
                     }
                 }
                 share

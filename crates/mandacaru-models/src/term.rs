@@ -268,12 +268,12 @@ impl<S: Differentiable<Frozen = Claims>> DerivativeTerm<S> for Owner {
     }
 }
 
-/// The derivative of `system`, term by term: every term's hooks in order, every shared piece
 /// Named nuclear gradient pieces `(term_name, gradient_vector)`.
 pub type NuclearPieces = Vec<(&'static str, Vec<f64>)>;
 /// Named strain derivative pieces `(term_name, 3x3 stress tensor)`.
 pub type StrainPieces = Vec<(&'static str, [[f64; 3]; 3])>;
 
+/// The derivative of `system`, term by term: every term's hooks in order, every shared piece
 /// claimed by its term (one no term claims raises, naming it).
 pub fn derivative<S: Differentiable<Frozen = Claims>>(
     system: &S,

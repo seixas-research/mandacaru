@@ -8,11 +8,11 @@ use super::{
     model::{self, Channel, Windows},
     populations::{AtomPartition, PopulationScheme},
     sampling::{self, Trial},
-    Localization, Matrix, Options,
+    Localization, Options,
 };
 use crate::{
-    berry::hall::Hall, bloch_mesh::check_isolated, bloch_mesh::MeshIndex, bloch_mesh::Sampler,
-    setup::PeriodicSetup, Crystal, PeriodicResult,
+    berry::hall::Hall, bloch_mesh::check_isolated, bloch_mesh::MeshIndex, setup::PeriodicSetup,
+    Crystal, PeriodicResult,
 };
 use mandacaru_math::{product, Reservation, Result, C64};
 use serde_json::Value;
@@ -541,67 +541,72 @@ impl Wannier {
             ..*options
         };
 
-        let sampler = Sampler::new(&crystal, &state, &setup)?;
-        let mut sorted = bands.clone();
-        sorted.sort_unstable();
-        let isolated = windows.is_none();
-        let need_overlap = matches!(loc_mode, Localization::Populations { .. });
-        let mut frames: Vec<Vec<_>> = (0..crystal.spins).map(|_| Vec::new()).collect();
-        let mut ao_metrics: Vec<(Matrix, Matrix)> = Vec::new();
-        sampler.visit_points(
-            &mesh,
-            &vec![bands.clone(); crystal.spins],
-            |s, frame, kp| {
-                if isolated {
-                    // A windowless group must be a smooth subspace: one that touches an outside band
-                    // localizes without an error into a gauge that is not smooth.
-                    check_isolated(
-                        &frame,
-                        s,
-                        &sorted,
-                        "so its Wannier functions are not defined without disentanglement: give \
-                     windows= (an outer and a frozen energy window)",
-                    )?;
-                }
-                if need_overlap && s == 0 {
-                    ao_metrics.push((kp.overlap.clone(), kp.lowdin.clone()));
-                }
-                frames[s].push(frame);
-                Ok(())
-            },
-        )?;
-        let partition = if need_overlap {
-            Some(AtomPartition::from_setup(&setup)?)
-        } else {
-            None
-        };
-        let pop_arg = partition.as_ref().map(|p| (p, ao_metrics.as_slice()));
+        let channels: Vec<Channel> = crate::with_sampler!(
+            &*crystal,
+            &*state,
+            &*setup,
+            |sampler| {
+                let mut sorted = bands.clone();
+                sorted.sort_unstable();
+                let isolated = windows.is_none();
+                let need_overlap = matches!(loc_mode, Localization::Populations { .. });
+                let mut frames: Vec<Vec<_>> = (0..crystal.spins).map(|_| Vec::new()).collect();
+                let mut ao_metrics = Vec::new();
+                sampler.visit_points(
+                &mesh,
+                &vec![bands.clone(); crystal.spins],
+                |s, frame, kp| {
+                    if isolated {
+                        // A windowless group must be a smooth subspace: one that touches an outside band
+                        // localizes without an error into a gauge that is not smooth.
+                        check_isolated(
+                            &frame,
+                            s,
+                            &sorted,
+                            "so its Wannier functions are not defined without disentanglement: give \
+                         windows= (an outer and a frozen energy window)",
+                        )?;
+                    }
+                    if need_overlap && s == 0 {
+                        ao_metrics.push((kp.overlap.clone(), kp.lowdin.clone()));
+                    }
+                    frames[s].push(frame);
+                    Ok(())
+                },
+            )?;
+                let partition = if need_overlap {
+                    Some(AtomPartition::from_setup(&setup)?)
+                } else {
+                    None
+                };
+                let pop_arg = partition.as_ref().map(|p| (p, ao_metrics.as_slice()));
 
-        // Only a Hamiltonian without time-reversal symmetry (a spinor crystal with a moment) can
-        // give a subspace a Chern number; every collinear or time-reversal-invariant channel has
-        // C = 0 by symmetry.
-        let guard = crystal.spinor && !setup.time_reversal;
-        let channels = frames
-            .into_iter()
-            .map(|frames| {
-                model::localize_channel(
-                    &crystal,
-                    &state,
-                    frames,
-                    model::Localization {
-                        size,
-                        augmentation: sampler.augmentation(),
-                        trials: &trials,
-                        windows: windows.as_ref(),
-                        reciprocal: sampler.reciprocal,
-                        chern_guard: guard,
-                        populations: pop_arg,
-                    },
-                    &channel_options,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(sampler);
+                // Only a Hamiltonian without time-reversal symmetry (a spinor crystal with a moment) can
+                // give a subspace a Chern number; every collinear or time-reversal-invariant channel has
+                // C = 0 by symmetry.
+                let guard = crystal.spinor && !setup.time_reversal;
+                frames
+                    .into_iter()
+                    .map(|frames| {
+                        model::localize_channel(
+                            sampler.crystal,
+                            sampler.state,
+                            frames,
+                            model::Localization {
+                                size,
+                                augmentation: sampler.augmentation(),
+                                trials: &trials,
+                                windows: windows.as_ref(),
+                                reciprocal: sampler.reciprocal,
+                                chern_guard: guard,
+                                populations: pop_arg,
+                            },
+                            &channel_options,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            }
+        )?;
         Ok(Wannier {
             crystal,
             state,

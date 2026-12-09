@@ -277,7 +277,7 @@ pub fn one_body_stress(
         stress_terms::pulay::contract_matrices(&strain, &fields, Some(&prepared.extra), |_, k| {
             (densities[k].clone(), weighted[k].clone())
         })?;
-    let dk = kernel_strain(ctx, &c.grid)?;
+    let dk = kernel_strain::<f64>(ctx, &c.grid)?;
     let di = ions_strain(ctx, &c.grid, &inputs.sites)?;
     let ion_g = ion_charge(ctx, &c.grid, &inputs.sites)?;
     let dense_data = strain.dense()?;

@@ -1,9 +1,12 @@
 //! Frozen-window subspace selection by minimization of the invariant spread (Souza, Marzari,
 //! Vanderbilt).
 use super::{invalid, Matrix, Mesh};
+use crate::real::PeriodicReal;
 use mandacaru_math::{
-    linalg::eigen, product, storage::MatrixSource, Buffer, Context, Reservation, Result, C64,
+    archive::Scalar, linalg::eigen, product, raised_tolerance, storage::MatrixSource, Buffer,
+    Context, Real, Reservation, Result,
 };
+use num_complex::Complex;
 
 pub struct Windows {
     pub inside: Buffer<u8>,
@@ -24,28 +27,32 @@ impl Default for Options {
         }
     }
 }
-pub struct Subspace {
-    pub gauge: Vec<Matrix>,
-    pub history: Vec<f64>,
+pub struct Subspace<R: Real = f64> {
+    pub gauge: Vec<Matrix<R>>,
+    pub history: Vec<R>,
     pub converged: bool,
     _memory: Reservation,
 }
-fn leading(matrix: &Matrix, functions: usize) -> Result<Matrix> {
+fn leading<R: Real>(matrix: &Matrix<R>, functions: usize) -> Result<Matrix<R>> {
     if functions == 0 {
-        return Ok(Matrix::zeros(matrix.nrows(), 0));
+        return Ok(Matrix::<R>::zeros(matrix.nrows(), 0));
     }
-    let (_, vectors) = eigen((matrix + matrix.adjoint()) * C64::new(0.5, 0.))?;
+    let (_, vectors) =
+        eigen((matrix + matrix.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))?;
     Ok(vectors
         .columns(matrix.nrows() - functions, functions)
         .into_owned())
 }
-pub fn select(
+pub fn select<R: PeriodicReal>(
     ctx: &Context,
-    mesh: &Mesh,
-    trials: &[Matrix],
+    mesh: &Mesh<R>,
+    trials: &[Matrix<R>],
     windows: &Windows,
     options: &Options,
-) -> Result<Subspace> {
+) -> Result<Subspace<R>>
+where
+    Complex<R>: Scalar,
+{
     mesh.validate(ctx)?;
     let functions = windows.functions;
     if functions == 0
@@ -61,7 +68,8 @@ pub fn select(
         || trials.len() != mesh.points
         || trials.iter().any(|a| {
             a.shape() != (mesh.bands, functions)
-                || a.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+                || a.iter()
+                    .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         })
         || options.max_iterations == 0
         || !options.tolerance.is_finite()
@@ -92,7 +100,18 @@ pub fn select(
     ctx.run(|| {
         let mut free = vec![];
         let mut fixed = vec![];
-        let mut gauge = vec![Matrix::zeros(mesh.bands, functions); mesh.points];
+        let mut gauge = vec![Matrix::<R>::zeros(mesh.bands, functions); mesh.points];
+        // The change of the invariant spread below which the iteration is converged: the entered
+        // tolerance, never below what the arithmetic resolves in a spread of this size.
+        let converged_below = {
+            let entered = R::constant(options.tolerance);
+            let resolved = raised_tolerance::<R>(0., 64) * R::constant((mesh.bands as f64).max(1.));
+            if entered < resolved {
+                resolved
+            } else {
+                entered
+            }
+        };
         for (k, g) in gauge.iter_mut().enumerate() {
             let mut f = vec![];
             let mut r = vec![];
@@ -116,18 +135,18 @@ pub fn select(
                 ));
             }
             for (j, &i) in f.iter().enumerate() {
-                g[(i, j)] = C64::new(1., 0.);
+                g[(i, j)] = Complex::new(R::ONE, R::ZERO);
             }
             free.push(r);
             fixed.push(f);
         }
-        let update = |matrices: &[Matrix], gauge: &mut [Matrix]| -> Result<()> {
+        let update = |matrices: &[Matrix<R>], gauge: &mut [Matrix<R>]| -> Result<()> {
             for k in 0..mesh.points {
                 let rest = functions - fixed[k].len();
                 if rest == 0 {
                     continue;
                 }
-                let block = Matrix::from_fn(free[k].len(), free[k].len(), |i, j| {
+                let block = Matrix::<R>::from_fn(free[k].len(), free[k].len(), |i, j| {
                     matrices[k][(free[k][i], free[k][j])]
                 });
                 let chosen = leading(&block, rest)?;
@@ -143,27 +162,28 @@ pub fn select(
         // phases cannot influence the invariant objective.
         let projectors: Vec<_> = trials.iter().map(|a| a * a.adjoint()).collect();
         update(&projectors, &mut gauge)?;
-        let mut history: Vec<f64> = vec![];
-        let mut mixed: Option<Vec<Matrix>> = None;
+        let mut history: Vec<R> = vec![];
+        let mut mixed: Option<Vec<Matrix<R>>> = None;
         let mut converged = false;
         for iteration in 0..=options.max_iterations {
-            let mut z = vec![Matrix::zeros(mesh.bands, mesh.bands); mesh.points];
-            let mut invariant = 0.;
+            let mut z = vec![Matrix::<R>::zeros(mesh.bands, mesh.bands); mesh.points];
+            let mut invariant = R::ZERO;
             for k in 0..mesh.points {
                 for b in 0..mesh.vectors.as_slice().len() {
                     let at = k * mesh.vectors.as_slice().len() + b;
                     let link = mesh.links[at].matrix(ctx)?;
                     let x = &*link * &gauge[mesh.neighbors.as_slice()[at]];
                     let projected = gauge[k].adjoint() * &x;
-                    let weight = mesh.weights.as_slice()[b];
-                    invariant +=
-                        weight * (functions as f64 - projected.norm_squared()) / mesh.points as f64;
-                    z[k] += &x * x.adjoint() * C64::new(weight, 0.);
+                    let weight = R::constant(mesh.weights.as_slice()[b]);
+                    invariant += weight
+                        * (R::constant(functions as f64) - projected.norm_squared())
+                        / R::constant(mesh.points as f64);
+                    z[k] += &x * x.adjoint() * Complex::new(weight, R::ZERO);
                 }
             }
             let done = history
                 .last()
-                .is_some_and(|previous| (previous - invariant).abs() < options.tolerance);
+                .is_some_and(|previous| (*previous - invariant).mag() < converged_below);
             history.push(invariant);
             if done || iteration == options.max_iterations {
                 converged = done;
@@ -171,8 +191,8 @@ pub fn select(
             }
             if let Some(previous) = &mixed {
                 for (new, old) in z.iter_mut().zip(previous) {
-                    *new = &*new * C64::new(options.mixing, 0.)
-                        + old * C64::new(1. - options.mixing, 0.);
+                    *new = &*new * Complex::new(R::constant(options.mixing), R::ZERO)
+                        + old * Complex::new(R::constant(1. - options.mixing), R::ZERO);
                 }
             }
             update(&z, &mut gauge)?;

@@ -48,7 +48,21 @@
 //! `SHIFT^2` of its scale. There the three quotients enter as values: their prefactors `kappa`,
 //! `kappa_T`, `lambda` are of the shift's order, so every term their slopes reach is odd in the
 //! shift (it cancels in the mean) or of its second order.
-use super::noncollinear_gga::{ORIGIN, RULE, WEIGHT_CUTOFF};
+//!
+//! # The real type
+//!
+//! Every routine is written once over the real type `T` of the fields ([`GridReal`]: `f64` or
+//! `f32`): the fields, the point function's partials, the reduction, the quotients' regimes and
+//! their thresholds are numbers of `T` (the thresholds are the per-type constants of
+//! [`GridReal`]; [`SERIES_META`] and the others here are their float64 values). A literal of the
+//! algorithm is rounded once into `T`. There is no float64 island in a float32 evaluation.
+use super::grid_xc::GridReal;
+use super::noncollinear_gga::RULE;
+use super::{invalid, Semilocal};
+use crate::frame_clamp::Clamp;
+use mandacaru_math::{running_sum, Real, Result};
+use nalgebra::RealField;
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// The relative size (`mu / n`, `2 omega / (g + C)`, `|T| / tau_0`) below which a quotient takes the
 /// Gauss mean along that variable instead of the quotient of branch values. Lower than the
@@ -67,10 +81,23 @@ pub const FLOOR: f64 = 2e-8;
 /// The relative shift of the kernel's mean (of `n` in `m`, of `grad n` in `grad m`, of `tau_0` in
 /// `T`): its error is `SHIFT^2`, its points' ratios `SHIFT`, above [`FLOOR`].
 pub const SHIFT: f64 = 1e-6;
-use super::{invalid, xc, Semilocal};
-use crate::frame_clamp::{Clamp, DENSITY_NOISE, KINETIC_NOISE};
-use mandacaru_math::Result;
-use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// A literal of an algorithm, rounded once into `T`.
+fn lit<T: Real>(v: f64) -> T {
+    T::constant(v)
+}
+/// The larger of two numbers of `T` (`RealField::max`: the `f64::max` of a float64 run).
+fn max<T: Real>(a: T, b: T) -> T {
+    RealField::max(a, b)
+}
+/// The smaller of two numbers of `T`.
+fn min<T: Real>(a: T, b: T) -> T {
+    RealField::min(a, b)
+}
+/// `x^(4/3)` of a nonnegative density: the scale of the gradients' round-off.
+fn four_thirds<T: Real>(x: T) -> T {
+    nalgebra::ComplexField::powf(x, lit(4. / 3.))
+}
 
 /// A collinear meta-GGA point function of `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)` with
 /// the swap symmetry of the spins.
@@ -79,64 +106,64 @@ pub type MetaPointPartials<T = f64> = (T, [T; 7]);
 /// Value, first partials, and symmetric Hessian of a 7-variable meta-GGA point function.
 pub type MetaPointHessian<T = f64> = (T, [T; 7], [[T; 7]; 7]);
 /// Value, first, second, and third partials of a 7-variable meta-GGA point function.
-pub type MetaPointThird = (f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7]);
+pub type MetaPointThird<T = f64> = (T, [T; 7], [[T; 7]; 7], [[[T; 7]; 7]; 7]);
 
-pub trait MetaPoint {
+pub trait MetaPoint<T: GridReal = f64> {
     /// The value and the seven partials.
-    fn partials(&self, x: [f64; 7]) -> Result<MetaPointPartials>;
+    fn partials(&self, x: [T; 7]) -> Result<MetaPointPartials<T>>;
     /// The value, the partials and the symmetric matrix of second partials.
-    fn hessian(&self, x: [f64; 7]) -> Result<MetaPointHessian>;
+    fn hessian(&self, x: [T; 7]) -> Result<MetaPointHessian<T>>;
     /// [`Self::hessian`] with the third partials `T[i][j][k]`.
-    fn third(&self, x: [f64; 7]) -> Result<MetaPointThird>;
+    fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>>;
 }
 
 /// The engine's r2SCAN.
 pub struct R2scan;
 
-impl MetaPoint for R2scan {
-    fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
-        xc::point_partials(Semilocal::R2scan, x, false)
+impl<T: GridReal> MetaPoint<T> for R2scan {
+    fn partials(&self, x: [T; 7]) -> Result<MetaPointPartials<T>> {
+        T::point(Semilocal::R2scan, x, false)
     }
-    fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-        xc::point_hessian_meta(x)
+    fn hessian(&self, x: [T; 7]) -> Result<MetaPointHessian<T>> {
+        T::point_hessian_meta(x, false)
     }
-    fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
-        xc::point_third_meta(x)
+    fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>> {
+        T::point_third_meta(x, false)
     }
 }
 
 /// The r2SCAN meta-GGA point function with optional scalar-relativistic exchange.
 pub struct R2scanRelativistic(pub bool);
 
-impl MetaPoint for R2scanRelativistic {
-    fn partials(&self, x: [f64; 7]) -> Result<(f64, [f64; 7])> {
-        xc::point_partials(Semilocal::R2scan, x, self.0)
+impl<T: GridReal> MetaPoint<T> for R2scanRelativistic {
+    fn partials(&self, x: [T; 7]) -> Result<MetaPointPartials<T>> {
+        T::point(Semilocal::R2scan, x, self.0)
     }
-    fn hessian(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-        xc::point_hessian_meta_relativistic(x, self.0)
+    fn hessian(&self, x: [T; 7]) -> Result<MetaPointHessian<T>> {
+        T::point_hessian_meta(x, self.0)
     }
-    fn third(&self, x: [f64; 7]) -> Result<(f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7])> {
-        xc::point_third_meta_relativistic(x, self.0)
+    fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>> {
+        T::point_third_meta(x, self.0)
     }
 }
 
 /// The twenty quantities at a point.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MetaFields {
-    pub n: f64,
-    pub m: [f64; 3],
-    pub grad_n: [f64; 3],
+pub struct MetaFields<T = f64> {
+    pub n: T,
+    pub m: [T; 3],
+    pub grad_n: [T; 3],
     /// `grad_m[i][a] = d_i m_a`.
-    pub grad_m: [[f64; 3]; 3],
-    pub tau: f64,
+    pub grad_m: [[T; 3]; 3],
+    pub tau: T,
     /// The spin kinetic density `T = tau_vec`.
-    pub t: [f64; 3],
+    pub t: [T; 3],
 }
 
-impl MetaFields {
+impl<T: Real> MetaFields<T> {
     /// The twenty quantities in the order of [`MetaPartials::to_array`].
-    pub fn to_array(&self) -> [f64; K] {
-        let mut out = [0.; K];
+    pub fn to_array(&self) -> [T; K] {
+        let mut out = [T::ZERO; K];
         out[0] = self.n;
         out[1..4].copy_from_slice(&self.m);
         out[4..7].copy_from_slice(&self.grad_n);
@@ -147,7 +174,7 @@ impl MetaFields {
         out[17..20].copy_from_slice(&self.t);
         out
     }
-    pub fn from_array(a: [f64; K]) -> Self {
+    pub fn from_array(a: [T; K]) -> Self {
         Self {
             n: a[0],
             m: [a[1], a[2], a[3]],
@@ -161,20 +188,20 @@ impl MetaFields {
 
 /// The energy density per volume and its partials in the twenty quantities.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MetaPartials {
-    pub energy: f64,
-    pub n: f64,
-    pub m: [f64; 3],
-    pub flux_n: [f64; 3],
+pub struct MetaPartials<T = f64> {
+    pub energy: T,
+    pub n: T,
+    pub m: [T; 3],
+    pub flux_n: [T; 3],
     /// `flux_m[i][a] = d f / d (d_i m_a)`.
-    pub flux_m: [[f64; 3]; 3],
-    pub tau: f64,
-    pub t: [f64; 3],
+    pub flux_m: [[T; 3]; 3],
+    pub tau: T,
+    pub t: [T; 3],
 }
 
-impl MetaPartials {
+impl<T: Real> MetaPartials<T> {
     /// The twenty partials, in the order of [`MetaFields::to_array`].
-    pub fn to_array(&self) -> [f64; K] {
+    pub fn to_array(&self) -> [T; K] {
         MetaFields {
             n: self.n,
             m: self.m,
@@ -190,7 +217,9 @@ impl MetaPartials {
 /// The number of quantities at a point.
 pub const K: usize = 20;
 
-/// The arithmetic the reduction runs in: `f64` for the potential, [`Grad`] for the kernel.
+/// The arithmetic the reduction runs in: the base type itself for the potential, [`Grad`] for the
+/// kernel. Every one carries its numbers in [`Self::Base`], so a float32 reduction holds no
+/// float64.
 trait Num:
     Copy
     + Add<Output = Self>
@@ -199,29 +228,38 @@ trait Num:
     + Div<Output = Self>
     + Neg<Output = Self>
 {
-    fn c(v: f64) -> Self;
-    fn re(self) -> f64;
+    /// The real type of the numbers: `f64` or `f32`.
+    type Base: GridReal;
+    /// A base number as a quantity with no slope.
+    fn of_base(v: Self::Base) -> Self;
+    /// The plain value, for branches and floors.
+    fn re(self) -> Self::Base;
     fn sqrt(self) -> Self;
     /// The point function's value and partials at `x`.
-    fn partials<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])>;
+    fn partials<P: MetaPoint<Self::Base>>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])>;
     /// The point function's value, partials and second partials at `x`.
-    fn hessian<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<Self>>;
+    fn hessian<P: MetaPoint<Self::Base>>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<Self>>;
+    /// A literal of the algorithm, rounded once into the base type.
+    fn c(v: f64) -> Self {
+        Self::of_base(lit(v))
+    }
 }
 
-impl Num for f64 {
-    fn c(v: f64) -> Self {
+impl<T: GridReal> Num for T {
+    type Base = T;
+    fn of_base(v: T) -> Self {
         v
     }
-    fn re(self) -> f64 {
+    fn re(self) -> T {
         self
     }
     fn sqrt(self) -> Self {
-        f64::sqrt(self)
+        self.root()
     }
-    fn partials<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])> {
+    fn partials<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])> {
         f.partials(x)
     }
-    fn hessian<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7], [[Self; 7]; 7])> {
+    fn hessian<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<T>> {
         f.hessian(x)
     }
 }
@@ -229,12 +267,12 @@ impl Num for f64 {
 /// A value and its slopes along the twenty quantities, the inner arithmetic of the kernel (the
 /// outer [`D`] carries the first partials, this one their slopes: one pass gives the Hessian).
 #[derive(Clone, Copy, Debug)]
-struct Grad {
-    v: f64,
-    s: [f64; K],
+struct Grad<T> {
+    v: T,
+    s: [T; K],
 }
 
-impl Add for Grad {
+impl<T: GridReal> Add for Grad<T> {
     type Output = Self;
     fn add(self, o: Self) -> Self {
         Self {
@@ -243,7 +281,7 @@ impl Add for Grad {
         }
     }
 }
-impl Sub for Grad {
+impl<T: GridReal> Sub for Grad<T> {
     type Output = Self;
     fn sub(self, o: Self) -> Self {
         Self {
@@ -254,7 +292,7 @@ impl Sub for Grad {
 }
 // The product rule adds the two slope terms.
 #[allow(clippy::suspicious_arithmetic_impl)]
-impl Mul for Grad {
+impl<T: GridReal> Mul for Grad<T> {
     type Output = Self;
     fn mul(self, o: Self) -> Self {
         Self {
@@ -265,7 +303,7 @@ impl Mul for Grad {
 }
 // The quotient rule subtracts the slope of the divisor.
 #[allow(clippy::suspicious_arithmetic_impl)]
-impl Div for Grad {
+impl<T: GridReal> Div for Grad<T> {
     type Output = Self;
     fn div(self, o: Self) -> Self {
         let v = self.v / o.v;
@@ -275,7 +313,7 @@ impl Div for Grad {
         }
     }
 }
-impl Neg for Grad {
+impl<T: GridReal> Neg for Grad<T> {
     type Output = Self;
     fn neg(self) -> Self {
         Self {
@@ -285,25 +323,30 @@ impl Neg for Grad {
     }
 }
 
-impl Num for Grad {
-    fn c(v: f64) -> Self {
-        Self { v, s: [0.; K] }
+impl<T: GridReal> Num for Grad<T> {
+    type Base = T;
+    fn of_base(v: T) -> Self {
+        Self { v, s: [T::ZERO; K] }
     }
-    fn re(self) -> f64 {
+    fn re(self) -> T {
         self.v
     }
     fn sqrt(self) -> Self {
-        let v = self.v.sqrt();
-        let k = if v > 0. { 0.5 / v } else { 0. };
+        let v = self.v.root();
+        let k = if v > T::ZERO {
+            lit::<T>(0.5) / v
+        } else {
+            T::ZERO
+        };
         Self {
             v,
             s: self.s.map(|x| x * k),
         }
     }
-    fn partials<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])> {
+    fn partials<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])> {
         let (value, p, h) = f.hessian(x.map(|v| v.v))?;
-        let along = |row: &[f64; 7]| -> [f64; K] {
-            std::array::from_fn(|q| (0..7).map(|j| row[j] * x[j].s[q]).sum())
+        let along = |row: &[T; 7]| -> [T; K] {
+            std::array::from_fn(|q| running_sum((0..7).map(|j| row[j] * x[j].s[q])))
         };
         Ok((
             Grad {
@@ -316,10 +359,10 @@ impl Num for Grad {
             }),
         ))
     }
-    fn hessian<P: MetaPoint>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7], [[Self; 7]; 7])> {
+    fn hessian<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<Self>> {
         let (value, p, h, third) = f.third(x.map(|v| v.v))?;
-        let along = |row: &[f64; 7]| -> [f64; K] {
-            std::array::from_fn(|q| (0..7).map(|j| row[j] * x[j].s[q]).sum())
+        let along = |row: &[T; 7]| -> [T; K] {
+            std::array::from_fn(|q| running_sum((0..7).map(|j| row[j] * x[j].s[q])))
         };
         Ok((
             Grad {
@@ -349,13 +392,22 @@ struct D<S> {
 
 impl<S: Num> D<S> {
     fn c(v: f64) -> Self {
+        Self::of_base(lit(v))
+    }
+    /// A base number with no slope.
+    fn of_base(v: S::Base) -> Self {
         Self {
-            v: S::c(v),
+            v: S::of_base(v),
             d: [S::c(0.); K],
         }
     }
+    /// The quantity times a literal.
     fn scale(self, s: f64) -> Self {
-        let k = S::c(s);
+        self.scale_by(lit(s))
+    }
+    /// The quantity times a base number.
+    fn scale_by(self, s: S::Base) -> Self {
+        let k = S::of_base(s);
         Self {
             v: self.v * k,
             d: self.d.map(|x| x * k),
@@ -364,7 +416,7 @@ impl<S: Num> D<S> {
     /// `sqrt` of a nonnegative square, with a zero slope at zero (the analytic quantities that
     /// carry it are even in it).
     fn root(self) -> Self {
-        if self.v.re() > 0. {
+        if self.v.re() > S::Base::ZERO {
             let v = self.v.sqrt();
             let k = S::c(0.5) / v;
             Self {
@@ -379,17 +431,17 @@ impl<S: Num> D<S> {
     /// at zero), one-sided: a value in `[-noise, 0)` is round-off of a nonnegative quantity, so it
     /// clamps to zero and keeps its slopes and the indicator one, and a tiny positive value is left
     /// as it is ([`Clamp::of`]).
-    fn clamp_kinetic(self, noise: f64) -> (Self, f64) {
+    fn clamp_kinetic(self, noise: S::Base) -> (Self, S::Base) {
         self.clamped(Clamp::of(self.v.re(), noise))
     }
     /// The clamp of a frame DENSITY, two-sided: a value within `noise` of zero on either side is
     /// round-off, so a tiny positive value is set to exactly zero too (the collinear code has no
     /// minority density there, and the functional's slope in it is not continuous at zero;
     /// [`Clamp::of_density`]).
-    fn clamp_density(self, noise: f64) -> (Self, f64) {
+    fn clamp_density(self, noise: S::Base) -> (Self, S::Base) {
         self.clamped(Clamp::of_density(self.v.re(), noise))
     }
-    fn clamped(self, clamp: Clamp) -> (Self, f64) {
+    fn clamped(self, clamp: Clamp) -> (Self, S::Base) {
         let kept = match clamp {
             Clamp::Open => self,
             Clamp::Rounded => Self {
@@ -398,7 +450,7 @@ impl<S: Num> D<S> {
             },
             Clamp::Cut => Self::c(0.),
         };
-        (kept, clamp.indicator())
+        (kept, lit(clamp.indicator()))
     }
 }
 
@@ -464,13 +516,13 @@ enum Odd {
 
 /// `H` at one point: its first derivatives in the odd variables (with their own slopes, at the
 /// Gauss nodes) and the second ones (plain values).
-struct Eval<S> {
+struct Eval<S: Num> {
     first: [D<S>; 3],
-    second: [[f64; 3]; 3],
+    second: [[S::Base; 3]; 3],
 }
 
 /// The invariants and branch inputs of a point.
-struct Point<'a, P, S> {
+struct Point<'a, P, S: Num> {
     f: &'a P,
     n: D<S>,
     /// `(s_uu, s_ud, s_dd)` of the branches `beta = +omega` and `-omega`, as sums of squares of
@@ -481,7 +533,7 @@ struct Point<'a, P, S> {
     tau: D<S>,
     /// The magnitudes `mu`, `omega`, `|T|` and their relative sizes.
     size: [D<S>; 3],
-    ratio: [f64; 3],
+    ratio: [S::Base; 3],
     /// The branch values `H(mu, +-omega, +-|T|)`, `[beta sign][gamma sign]` (`+` first): every
     /// corner of the mixture quotients is one of them (`H(-mu, -beta, -gamma) = H(mu, beta, gamma)`,
     /// the spin swap, as functions of the fields).
@@ -493,36 +545,37 @@ struct Point<'a, P, S> {
 
 /// A point of the branch function: `mu'` and `gamma` as values, `beta` as its position `x` in
 /// `[-1, 1]` between the branches `-omega` and `+omega` (the contractions are linear in it).
-struct At<S> {
+struct At<S: Num> {
     mu: D<S>,
-    x: f64,
+    x: S::Base,
     gamma: D<S>,
 }
 
-impl<P: MetaPoint, S: Num> Point<'_, P, S> {
+impl<P: MetaPoint<S::Base>, S: Num> Point<'_, P, S> {
     /// The seven arguments of `f` at a point and their slopes in the odd variables (with the
     /// indicators of the density and kinetic clamps).
-    fn arguments(&self, at: &At<S>) -> ([D<S>; 7], [[f64; 7]; 3]) {
+    fn arguments(&self, at: &At<S>) -> ([D<S>; 7], [[S::Base; 7]; 3]) {
+        let (zero, half) = (S::Base::ZERO, lit::<S::Base>(0.5));
         // The frame densities are nonnegative in exact arithmetic: a value within the band of zero,
         // on either side, is rounding and is set to zero with its slopes kept. The kinetic frame
         // density has a one-sided band (see `DENSITY_NOISE` and `KINETIC_NOISE`).
-        let noise = DENSITY_NOISE * self.n.v.re().abs();
+        let noise = S::Base::DENSITY_NOISE * self.n.v.re().mag();
         let (up, iu) = ((self.n + at.mu).scale(0.5)).clamp_density(noise);
         let (dn, id) = ((self.n - at.mu).scale(0.5)).clamp_density(noise);
-        let band = KINETIC_NOISE * self.tau.v.re().abs();
+        let band = S::Base::KINETIC_NOISE * self.tau.v.re().mag();
         let (tu, itu) = ((self.tau + at.gamma).scale(0.5)).clamp_kinetic(band);
         let (td, itd) = ((self.tau - at.gamma).scale(0.5)).clamp_kinetic(band);
         // The mean of the two branches with nonnegative weights.
-        let (wp, wm) = (0.5 * (1. + at.x), 0.5 * (1. - at.x));
+        let (wp, wm) = (half * (S::Base::ONE + at.x), half * (S::Base::ONE - at.x));
         let [uu, ud, dd] =
-            std::array::from_fn(|i| self.plus[i].scale(wp) + self.minus[i].scale(wm));
-        let mut slopes = [[0.; 7]; 3];
-        slopes[0][0] = 0.5 * iu;
-        slopes[0][1] = -0.5 * id;
-        slopes[1][2] = 0.5;
-        slopes[1][4] = -0.5;
-        slopes[2][5] = 0.5 * itu;
-        slopes[2][6] = -0.5 * itd;
+            std::array::from_fn(|i| self.plus[i].scale_by(wp) + self.minus[i].scale_by(wm));
+        let mut slopes = [[zero; 7]; 3];
+        slopes[0][0] = half * iu;
+        slopes[0][1] = -half * id;
+        slopes[1][2] = half;
+        slopes[1][4] = -half;
+        slopes[2][5] = half * itu;
+        slopes[2][6] = -half * itd;
         ([up, dn, uu, ud, dd, tu, td], slopes)
     }
 
@@ -530,7 +583,7 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
         // A diagonal contraction is nonnegative up to round-off (`omega <= (g + C) / 2`).
         let mut out = x.map(|v| v.v);
         for i in [2, 4] {
-            if out[i].re() < 0. {
+            if out[i].re() < S::Base::ZERO {
                 out[i] = S::c(0.);
             }
         }
@@ -558,20 +611,22 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
         let (x, s) = self.arguments(at);
         if self.values_only && !second {
             let (_, p) = S::partials(self.f, Self::plain(&x))?;
-            let first = std::array::from_fn(|a| D::c((0..7).map(|j| p[j].re() * s[a][j]).sum()));
+            let first = std::array::from_fn(|a| {
+                D::of_base(running_sum((0..7).map(|j| p[j].re() * s[a][j])))
+            });
             return Ok(Eval {
                 first,
-                second: [[0.; 3]; 3],
+                second: [[S::Base::ZERO; 3]; 3],
             });
         }
         let (_, p, h) = S::hessian(self.f, Self::plain(&x))?;
         let first = std::array::from_fn(|a| {
             let mut out = D {
-                v: (0..7).fold(S::c(0.), |acc, j| acc + p[j] * S::c(s[a][j])),
+                v: (0..7).fold(S::c(0.), |acc, j| acc + p[j] * S::of_base(s[a][j])),
                 d: [S::c(0.); K],
             };
             for (k, xk) in x.iter().enumerate() {
-                let weight = (0..7).fold(S::c(0.), |acc, j| acc + h[j][k] * S::c(s[a][j]));
+                let weight = (0..7).fold(S::c(0.), |acc, j| acc + h[j][k] * S::of_base(s[a][j]));
                 for i in 0..K {
                     out.d[i] = out.d[i] + weight * xk.d[i];
                 }
@@ -580,7 +635,7 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
         });
         let second = std::array::from_fn(|a| {
             std::array::from_fn(|b| {
-                let mut sum = 0.;
+                let mut sum = S::Base::ZERO;
                 for j in 0..7 {
                     for k in 0..7 {
                         sum += h[j][k].re() * s[a][j] * s[b][k];
@@ -593,17 +648,17 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
     }
 
     /// The point with the pair `(a, b)` at `x a`, `y b` and the third variable at `sign c`.
-    fn at(&self, pair: (Odd, Odd), x: f64, y: f64, third: (Odd, f64)) -> At<S> {
+    fn at(&self, pair: (Odd, Odd), x: S::Base, y: S::Base, third: (Odd, S::Base)) -> At<S> {
         let mut out = At {
             mu: D::c(0.),
-            x: 0.,
+            x: S::Base::ZERO,
             gamma: D::c(0.),
         };
         for (which, t) in [(pair.0, x), (pair.1, y), third] {
             match which {
-                Odd::Mu => out.mu = self.size[0].scale(t),
+                Odd::Mu => out.mu = self.size[0].scale_by(t),
                 Odd::Beta => out.x = t,
-                Odd::Gamma => out.gamma = self.size[2].scale(t),
+                Odd::Gamma => out.gamma = self.size[2].scale_by(t),
             }
         }
         out
@@ -645,23 +700,25 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
             }
             Ok(sum)
         };
-        if ra.min(rb) >= SERIES_META {
+        if min(ra, rb) >= S::Base::META_SERIES {
             let corners = [phi(1., 1.)?, phi(1., -1.)?, phi(-1., 1.)?, phi(-1., -1.)?];
             let mixed = (corners[0] - corners[1] - corners[2] + corners[3]).scale(0.25);
             return Ok(mixed / (size_a * size_b));
         }
-        if ra.max(rb) < ORIGIN {
+        let rule = RULE.map(|(x, w)| (lit::<S::Base>(x), lit::<S::Base>(w)));
+        if max(ra, rb) < S::Base::ORIGIN {
             // The corner: the mean of the mixed second derivative, a value.
-            let mut sum = 0.;
+            let mut sum = S::Base::ZERO;
             for &(sign, weight) in Self::signs(average) {
-                for (x, wx) in RULE {
-                    for (y, wy) in RULE {
+                let (sign, weight) = (lit::<S::Base>(sign), lit::<S::Base>(weight));
+                for (x, wx) in rule {
+                    for (y, wy) in rule {
                         let e = self.full(&self.at((a, b), x, y, (c, sign)), true)?;
                         sum += weight * wx * wy * e.second[a as usize][b as usize];
                     }
                 }
             }
-            return Ok(D::c(sum));
+            return Ok(D::of_base(sum));
         }
         // One variable small: a Gauss mean of the first derivative along it, the other a
         // difference of its two signs.
@@ -671,16 +728,18 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
             (b, size_a, true)
         };
         let mean = |sign_large: f64| -> Result<D<S>> {
+            let sign_large = lit::<S::Base>(sign_large);
             let mut sum = D::c(0.);
             for &(sign, weight) in Self::signs(average) {
-                for (t, w) in RULE {
+                let (sign, weight) = (lit::<S::Base>(sign), lit::<S::Base>(weight));
+                for (t, w) in rule {
                     let (x, y) = if swap {
                         (sign_large, t)
                     } else {
                         (t, sign_large)
                     };
                     let e = self.full(&self.at((a, b), x, y, (c, sign)), false)?;
-                    sum = sum + e.first[small as usize].scale(weight * w);
+                    sum = sum + e.first[small as usize].scale_by(weight * w);
                 }
             }
             Ok(sum)
@@ -694,23 +753,25 @@ impl<P: MetaPoint, S: Num> Point<'_, P, S> {
 /// With `frozen` the three quotients take those values, their slopes not carried (the kernel's
 /// shifted points, where every term their slopes reach is odd in the shift or of its second
 /// order). Returns the energy density with its slopes and the quotients' values.
-fn lift<P: MetaPoint, S: Num>(
+fn lift<P: MetaPoint<S::Base>, S: Num>(
     f: &P,
     x: [S; K],
-    frozen: Option<[f64; 3]>,
-) -> Result<(D<S>, [f64; 3])> {
+    frozen: Option<[S::Base; 3]>,
+) -> Result<(D<S>, [S::Base; 3])> {
     lift_with(f, x, frozen, false)
 }
 
 /// [`lift`]; with `values_only` the quotients' slopes are not wanted (their Gauss nodes take the
 /// first partials alone).
-fn lift_with<P: MetaPoint, S: Num>(
+fn lift_with<P: MetaPoint<S::Base>, S: Num>(
     f: &P,
     x: [S; K],
-    frozen: Option<[f64; 3]>,
+    frozen: Option<[S::Base; 3]>,
     values_only: bool,
-) -> Result<(D<S>, [f64; 3])> {
-    if x.iter().any(|v| !v.re().is_finite()) {
+) -> Result<(D<S>, [S::Base; 3])> {
+    type B<S> = <S as Num>::Base;
+    let zero = B::<S>::ZERO;
+    if x.iter().any(|v| !v.re().is_finite_value()) {
         return Err(invalid("the noncollinear meta-GGA needs finite fields"));
     }
     let var = |i: usize| {
@@ -727,10 +788,11 @@ fn lift_with<P: MetaPoint, S: Num>(
     let mu = dot(&m, &m).root();
     // Below the engine's weight cutoff (on the clamped sum of the frame densities) the meta-GGA is
     // zero, as the collinear evaluation's.
+    let half = lit::<B<S>>(0.5);
     let (nv, muv) = (n.v.re(), mu.v.re());
-    let total = (nv + muv).max(0.) * 0.5 + (nv - muv).max(0.) * 0.5;
-    if total <= WEIGHT_CUTOFF {
-        return Ok((D::c(0.), [0.; 3]));
+    let total = max(nv + muv, zero) * half + max(nv - muv, zero) * half;
+    if total <= B::<S>::WEIGHT_CUTOFF {
+        return Ok((D::c(0.), [zero; 3]));
     }
     let g = dot(&gn, &gn);
     let cc = (0..3).fold(D::c(0.), |s, i| s + dot(&gm[i], &gm[i]));
@@ -739,7 +801,7 @@ fn lift_with<P: MetaPoint, S: Num>(
     let t_size = dot(&t, &t).root();
     // The branch contractions from `u_b = (grad n + b q) / 2`, `v_b = (grad n - b q) / 2`,
     // `q_i = w^ . d_i m` and `C_perp = sum (d_i m_a - w^_a q_i)^2` (`C_perp = C` where `w = 0`).
-    let w_hat: [D<S>; 3] = if omega.v.re() > 0. {
+    let w_hat: [D<S>; 3] = if omega.v.re() > zero {
         std::array::from_fn(|a| w[a] / omega)
     } else {
         [D::c(0.); 3]
@@ -762,13 +824,13 @@ fn lift_with<P: MetaPoint, S: Num>(
             dot(&v, &v) + quarter,
         ]
     };
-    let ratio = |x: f64, scale: f64| {
-        if scale > 0. {
+    let ratio = |x: B<S>, scale: B<S>| {
+        if scale > zero {
             x / scale
-        } else if x > 0. {
-            1.
+        } else if x > zero {
+            B::<S>::ONE
         } else {
-            0.
+            zero
         }
     };
     let mut point = Point {
@@ -779,22 +841,22 @@ fn lift_with<P: MetaPoint, S: Num>(
         tau,
         size: [mu, omega, t_size],
         ratio: [
-            ratio(muv, nv.abs()),
-            ratio(2. * omega.v.re(), g.v.re() + cc.v.re()),
-            ratio(t_size.v.re(), tau.v.re().abs()),
+            ratio(muv, nv.mag()),
+            ratio(lit::<B<S>>(2.) * omega.v.re(), g.v.re() + cc.v.re()),
+            ratio(t_size.v.re(), tau.v.re().mag()),
         ],
         corners: [[D::c(0.); 2]; 2],
         values_only,
     };
-    if (g.v.re() + cc.v.re()).sqrt() <= GRADIENT_NOISE * nv.max(0.).powf(4. / 3.) {
-        point.ratio[1] = 0.;
+    if (g.v.re() + cc.v.re()).root() <= B::<S>::META_GRADIENT_NOISE * four_thirds(max(nv, zero)) {
+        point.ratio[1] = zero;
     }
     let mut a = D::c(0.);
     for (i, sb) in [1., -1.].into_iter().enumerate() {
         for (j, st) in [1., -1.].into_iter().enumerate() {
             let at = At {
                 mu,
-                x: sb,
+                x: lit::<B<S>>(sb),
                 gamma: t_size.scale(st),
             };
             point.corners[i][j] = point.value(&at)?;
@@ -807,7 +869,7 @@ fn lift_with<P: MetaPoint, S: Num>(
     // Every quotient enters, its prefactor zero or not: the prefactor's slope (`m . grad w` where
     // `w = 0`) carries it into the partials.
     let q = match frozen {
-        Some(q) => q.map(D::c),
+        Some(q) => q.map(D::of_base),
         None => [
             point.quotient(Odd::Mu, Odd::Beta, Odd::Gamma, true)?,
             point.quotient(Odd::Mu, Odd::Gamma, Odd::Beta, true)?,
@@ -815,46 +877,51 @@ fn lift_with<P: MetaPoint, S: Num>(
         ],
     };
     let out = a + kappa * q[0] + kappa_t * q[1] + lambda * q[2];
-    if !out.v.re().is_finite() || out.d.iter().any(|v| !v.re().is_finite()) {
+    if !out.v.re().is_finite_value() || out.d.iter().any(|v| !v.re().is_finite_value()) {
         return Err(invalid("nonfinite noncollinear meta-GGA evaluation"));
     }
     Ok((out, q.map(|v| v.v.re())))
 }
 
 /// The energy density and its partials of the point function `f` lifted to the Pauli fields.
-pub fn evaluate<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<MetaPartials> {
-    if fields.m == [0.; 3] && fields.grad_m == [[0.; 3]; 3] && fields.t == [0.; 3] {
-        if !fields.n.is_finite()
-            || !fields.tau.is_finite()
-            || fields.grad_n.iter().any(|v| !v.is_finite())
+pub fn evaluate<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+) -> Result<MetaPartials<T>> {
+    let zero = T::ZERO;
+    if fields.m == [zero; 3] && fields.grad_m == [[zero; 3]; 3] && fields.t == [zero; 3] {
+        if !fields.n.is_finite_value()
+            || !fields.tau.is_finite_value()
+            || fields.grad_n.iter().any(|v| !v.is_finite_value())
         {
             return Err(invalid("the noncollinear meta-GGA needs finite fields"));
         }
-        let total = fields.n.max(0.);
-        if total <= WEIGHT_CUTOFF {
+        let total = max(fields.n, zero);
+        if total <= T::WEIGHT_CUTOFF {
             return Ok(MetaPartials::default());
         }
+        let (half, quarter) = (lit::<T>(0.5), lit::<T>(0.25));
         let gn = fields.grad_n;
         let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
-        let tau_half = (0.5 * fields.tau).max(0.);
+        let tau_half = max(half * fields.tau, zero);
         let (energy, p) = f.partials([
-            0.5 * total,
-            0.5 * total,
-            0.25 * g,
-            0.25 * g,
-            0.25 * g,
+            half * total,
+            half * total,
+            quarter * g,
+            quarter * g,
+            quarter * g,
             tau_half,
             tau_half,
         ])?;
-        let slope = 0.5 * (p[2] + p[3] + p[4]);
+        let slope = half * (p[2] + p[3] + p[4]);
         return Ok(MetaPartials {
             energy,
-            n: 0.5 * (p[0] + p[1]),
-            m: [0.; 3],
+            n: half * (p[0] + p[1]),
+            m: [zero; 3],
             flux_n: [slope * gn[0], slope * gn[1], slope * gn[2]],
-            flux_m: [[0.; 3]; 3],
-            tau: 0.5 * (p[5] + p[6]),
-            t: [0.; 3],
+            flux_m: [[zero; 3]; 3],
+            tau: half * (p[5] + p[6]),
+            t: [zero; 3],
         });
     }
     let (out, _) = lift(f, fields.to_array(), None)?;
@@ -871,19 +938,21 @@ pub fn evaluate<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<MetaPartials
 }
 
 /// Whether a quantity's unit vector is defined: its relative size at least [`FLOOR`].
-fn regular(fields: &MetaFields) -> bool {
-    let d = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let mu = d(fields.m, fields.m).sqrt();
-    let w: [f64; 3] =
-        std::array::from_fn(|a| (0..3).map(|i| fields.grad_n[i] * fields.grad_m[i][a]).sum());
-    let omega = d(w, w).sqrt();
+fn regular<T: GridReal>(fields: &MetaFields<T>) -> bool {
+    let zero = T::ZERO;
+    let d = |a: [T; 3], b: [T; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mu = d(fields.m, fields.m).root();
+    let w: [T; 3] = std::array::from_fn(|a| {
+        running_sum((0..3).map(|i| fields.grad_n[i] * fields.grad_m[i][a]))
+    });
+    let omega = d(w, w).root();
     let g = d(fields.grad_n, fields.grad_n);
-    let c: f64 = fields.grad_m.iter().flatten().map(|v| v * v).sum();
-    let t = d(fields.t, fields.t).sqrt();
-    let noise = (g + c).sqrt() <= GRADIENT_NOISE * fields.n.max(0.).powf(4. / 3.);
-    mu >= FLOOR * fields.n.abs()
-        && t >= FLOOR * fields.tau.abs()
-        && (noise || 2. * omega >= FLOOR * (g + c))
+    let c: T = running_sum(fields.grad_m.iter().flatten().map(|v| *v * *v));
+    let t = d(fields.t, fields.t).root();
+    let noise = (g + c).root() <= T::META_GRADIENT_NOISE * four_thirds(max(fields.n, zero));
+    mu >= T::META_FLOOR * fields.n.mag()
+        && t >= T::META_FLOOR * fields.tau.mag()
+        && (noise || lit::<T>(2.) * omega >= T::META_FLOOR * (g + c))
 }
 
 /// The relative size of every spin quantity below which a point is unpolarized for the kernel:
@@ -893,20 +962,17 @@ pub const UNPOLARIZED: f64 = 1e-12;
 
 /// Whether every spin quantity (`m`, `grad m`, `T`) is below [`UNPOLARIZED`] of its scale: an
 /// unpolarized point, whose Hessian is [`unpolarized_hessian`].
-fn unpolarized(fields: &MetaFields) -> bool {
-    let d = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let g = d(fields.grad_n, fields.grad_n).sqrt();
-    let c: f64 = fields
-        .grad_m
-        .iter()
-        .flatten()
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt();
-    let g_scale = g.max(GRADIENT_NOISE * fields.n.max(0.).powf(4. / 3.));
-    d(fields.m, fields.m).sqrt() <= UNPOLARIZED * fields.n.abs()
-        && c <= UNPOLARIZED * g_scale
-        && d(fields.t, fields.t).sqrt() <= UNPOLARIZED * fields.tau.abs()
+fn unpolarized<T: GridReal>(fields: &MetaFields<T>) -> bool {
+    let d = |a: [T; 3], b: [T; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let g = d(fields.grad_n, fields.grad_n).root();
+    let c: T = running_sum(fields.grad_m.iter().flatten().map(|v| *v * *v)).root();
+    let g_scale = max(
+        g,
+        T::META_GRADIENT_NOISE * four_thirds(max(fields.n, T::ZERO)),
+    );
+    d(fields.m, fields.m).root() <= T::META_UNPOLARIZED * fields.n.mag()
+        && c <= T::META_UNPOLARIZED * g_scale
+        && d(fields.t, fields.t).root() <= T::META_UNPOLARIZED * fields.tau.mag()
 }
 
 /// The Hessian at an unpolarized point (`m = 0`, `grad m = 0`, `T = 0`) in closed form from the
@@ -918,41 +984,46 @@ fn unpolarized(fields: &MetaFields) -> bool {
 /// slope of the branch function in `C` (`H_C = (f_uu - f_ud + f_dd) / 4`), and the quotients at the
 /// origin (`q1 = H_mubeta`, `q2 = H_mugamma`, `q3 = H_betagamma`) on the second partials of their
 /// prefactors `m . w`, `m . T`, `w . T`.
-fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]> {
+fn unpolarized_hessian<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+) -> Result<[[T; K]; K]> {
+    let zero = T::ZERO;
+    let (half, quarter) = (lit::<T>(0.5), lit::<T>(0.25));
     let n = fields.n;
     let gn = fields.grad_n;
     let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
-    let total = n.max(0.);
-    let mut out = [[0.; K]; K];
-    if total <= WEIGHT_CUTOFF {
+    let total = max(n, zero);
+    let mut out = [[zero; K]; K];
+    if total <= T::WEIGHT_CUTOFF {
         return Ok(out);
     }
-    let tau_half = (0.5 * fields.tau).max(0.);
+    let tau_half = max(half * fields.tau, zero);
     let x0 = [
-        0.5 * total,
-        0.5 * total,
-        0.25 * g,
-        0.25 * g,
-        0.25 * g,
+        half * total,
+        half * total,
+        quarter * g,
+        quarter * g,
+        quarter * g,
         tau_half,
         tau_half,
     ];
     let (_, p, h) = f.hessian(x0)?;
     // The charge block: the arguments' slopes in (n, grad n, tau_0) and their second partials.
-    let mut jac = [[0.; 7]; K];
-    jac[0][0] = 0.5;
-    jac[0][1] = 0.5;
+    let mut jac = [[zero; 7]; K];
+    jac[0][0] = half;
+    jac[0][1] = half;
     for i in 0..3 {
         for j in [2, 3, 4] {
-            jac[4 + i][j] = 0.5 * gn[i];
+            jac[4 + i][j] = half * gn[i];
         }
     }
-    jac[16][5] = 0.5;
-    jac[16][6] = 0.5;
+    jac[16][5] = half;
+    jac[16][6] = half;
     let charge = [0, 4, 5, 6, 16];
     for &u in &charge {
         for &v in &charge {
-            let mut value = 0.;
+            let mut value = zero;
             for j in 0..7 {
                 for k in 0..7 {
                     value += h[j][k] * jac[u][j] * jac[v][k];
@@ -963,16 +1034,16 @@ fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64
     }
     // d2 (g / 4) / d(d_i n) d(d_j n) = delta_ij / 2, in s_uu, s_ud and s_dd.
     for i in 0..3 {
-        out[4 + i][4 + i] += 0.5 * (p[2] + p[3] + p[4]);
+        out[4 + i][4 + i] += half * (p[2] + p[3] + p[4]);
     }
     // The odd variables.
     let e = [
-        [0.5, -0.5, 0., 0., 0., 0., 0.],
-        [0., 0., 0.5, 0., -0.5, 0., 0.],
-        [0., 0., 0., 0., 0., 0.5, -0.5],
+        [half, -half, zero, zero, zero, zero, zero],
+        [zero, zero, half, zero, -half, zero, zero],
+        [zero, zero, zero, zero, zero, half, -half],
     ];
-    let odd = |a: usize, b: usize| -> f64 {
-        let mut value = 0.;
+    let odd = |a: usize, b: usize| -> T {
+        let mut value = zero;
         for j in 0..7 {
             for k in 0..7 {
                 value += h[j][k] * e[a][j] * e[b][k];
@@ -982,7 +1053,8 @@ fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64
     };
     let (mumu, betabeta, gammagamma) = (odd(0, 0), odd(1, 1), odd(2, 2));
     let (q1, q2, q3) = (odd(0, 1), odd(0, 2), odd(1, 2));
-    let h_c = 0.25 * (p[2] - p[3] + p[4]);
+    let h_c = quarter * (p[2] - p[3] + p[4]);
+    let two = lit::<T>(2.);
     for a in 0..3 {
         out[1 + a][1 + a] = mumu;
         out[17 + a][17 + a] = gammagamma;
@@ -998,7 +1070,7 @@ fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64
                 let gmb = 7 + 3 * j + a;
                 out[gma][gmb] += betabeta * gn[i] * gn[j];
             }
-            out[gma][gma] += 2. * h_c;
+            out[gma][gma] += two * h_c;
         }
     }
     Ok(out)
@@ -1006,11 +1078,12 @@ fn unpolarized_hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64
 
 /// The twenty-by-twenty symmetric matrix of second partials of the energy density at `fields`
 /// (the kernel; module docs), row-major in the order of [`MetaFields::to_array`].
-pub fn hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]> {
-    let columns = |x: [f64; K], frozen: Option<[f64; 3]>| -> Result<[[f64; K]; K]> {
-        let point: [Grad; K] = std::array::from_fn(|i| {
-            let mut s = [0.; K];
-            s[i] = 1.;
+pub fn hessian<T: GridReal, P: MetaPoint<T>>(f: &P, fields: &MetaFields<T>) -> Result<[[T; K]; K]> {
+    let zero = T::ZERO;
+    let columns = |x: [T; K], frozen: Option<[T; 3]>| -> Result<[[T; K]; K]> {
+        let point: [Grad<T>; K] = std::array::from_fn(|i| {
+            let mut s = [zero; K];
+            s[i] = T::ONE;
             Grad { v: x[i], s }
         });
         let d = lift(f, point, frozen)?.0.d;
@@ -1022,30 +1095,33 @@ pub fn hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]
         columns(fields.to_array(), None)?
     } else {
         // The mean of the two shifted points, along z in `m`, `grad m` and `T` together.
-        let mut sum = [[0.; K]; K];
-        for sign in [1., -1.] {
+        let mut sum = [[zero; K]; K];
+        let half = lit::<T>(0.5);
+        for sign in [T::ONE, -T::ONE] {
             let mut shifted = *fields;
-            let scale_n = fields.n.abs().max(f64::MIN_POSITIVE);
-            shifted.m[2] += sign * SHIFT * scale_n;
+            // A density below the smallest normal number is below the weight cutoff.
+            let scale_n = max(fields.n.mag(), T::TINY);
+            shifted.m[2] += sign * T::META_SHIFT * scale_n;
             for i in 0..3 {
-                shifted.grad_m[i][2] += sign * SHIFT * fields.grad_n[i];
+                shifted.grad_m[i][2] += sign * T::META_SHIFT * fields.grad_n[i];
             }
-            shifted.t[2] += sign * SHIFT * fields.tau.abs();
+            shifted.t[2] += sign * T::META_SHIFT * fields.tau.mag();
             // The quotients as values, from the first partials alone (module docs).
             let (_, q) = lift_with(f, shifted.to_array(), None, true)?;
             let h = columns(shifted.to_array(), Some(q))?;
             for i in 0..K {
                 for j in 0..K {
-                    sum[i][j] += 0.5 * h[i][j];
+                    sum[i][j] += half * h[i][j];
                 }
             }
         }
         sum
     };
     // The two mixed orders differ by round-off; their mean is symmetric exactly.
+    let half = lit::<T>(0.5);
     for i in 0..K {
         for j in 0..i {
-            let mean = 0.5 * (out[i][j] + out[j][i]);
+            let mean = half * (out[i][j] + out[j][i]);
             out[i][j] = mean;
             out[j][i] = mean;
         }
@@ -1058,71 +1134,73 @@ pub fn hessian<P: MetaPoint>(f: &P, fields: &MetaFields) -> Result<[[f64; K]; K]
 /// curvature `[tau2_0, T2_x, T2_y, T2_z]` from paramagnetic spin currents). Uses spin-swap
 /// symmetry and one `MetaPoint::third` call: zero finite differences, exact to machine precision.
 #[inline(never)]
-fn unpolarized_second_change<P: MetaPoint>(
+fn unpolarized_second_change<T: GridReal, P: MetaPoint<T>>(
     f: &P,
-    fields: &MetaFields,
-    change: &MetaFields,
-    tau2: [f64; 4],
-) -> Result<[f64; K]> {
-    let mut out = [0.; K];
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<[T; K]> {
+    let zero = T::ZERO;
+    let (half, quarter, two) = (lit::<T>(0.5), lit::<T>(0.25), lit::<T>(2.));
+    let mut out = [zero; K];
     let n = fields.n;
-    let total = n.max(0.);
-    if total <= WEIGHT_CUTOFF {
+    let total = max(n, zero);
+    if total <= T::WEIGHT_CUTOFF {
         return Ok(out);
     }
     let gn = fields.grad_n;
     let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
-    let tau_half = (0.5 * fields.tau).max(0.);
+    let tau_half = max(half * fields.tau, zero);
     let x0 = [
-        0.5 * total,
-        0.5 * total,
-        0.25 * g,
-        0.25 * g,
-        0.25 * g,
+        half * total,
+        half * total,
+        quarter * g,
+        quarter * g,
+        quarter * g,
         tau_half,
         tau_half,
     ];
     let (_, _, h, t3) = f.third(x0)?;
     let dgn = change.grad_n;
-    let gn_dot_dgn: f64 = (0..3).map(|i| gn[i] * dgn[i]).sum();
-    let dgn_sq: f64 = (0..3).map(|i| dgn[i] * dgn[i]).sum();
+    let gn_dot_dgn: T = running_sum((0..3).map(|i| gn[i] * dgn[i]));
+    let dgn_sq: T = running_sum((0..3).map(|i| dgn[i] * dgn[i]));
     // Charge Jacobian jac[u][j] = dx_j / du for u in {0, 4, 5, 6, 16}.
-    let mut jac = [[0.; 7]; K];
-    jac[0][0] = 0.5;
-    jac[0][1] = 0.5;
+    let mut jac = [[zero; 7]; K];
+    jac[0][0] = half;
+    jac[0][1] = half;
     for i in 0..3 {
         for j in [2, 3, 4] {
-            jac[4 + i][j] = 0.5 * gn[i];
+            jac[4 + i][j] = half * gn[i];
         }
     }
-    jac[16][5] = 0.5;
-    jac[16][6] = 0.5;
+    jac[16][5] = half;
+    jac[16][6] = half;
     let dx1 = [
-        0.5 * change.n,
-        0.5 * change.n,
-        0.5 * gn_dot_dgn,
-        0.5 * gn_dot_dgn,
-        0.5 * gn_dot_dgn,
-        0.5 * change.tau,
-        0.5 * change.tau,
+        half * change.n,
+        half * change.n,
+        half * gn_dot_dgn,
+        half * gn_dot_dgn,
+        half * gn_dot_dgn,
+        half * change.tau,
+        half * change.tau,
     ];
     let dx2 = [
-        0.,
-        0.,
-        0.25 * dgn_sq,
-        0.25 * dgn_sq,
-        0.25 * dgn_sq,
-        0.5 * tau2[0],
-        0.5 * tau2[0],
+        zero,
+        zero,
+        quarter * dgn_sq,
+        quarter * dgn_sq,
+        quarter * dgn_sq,
+        half * tau2[0],
+        half * tau2[0],
     ];
-    let mut p1 = [0.; 7];
-    let mut p2 = [0.; 7];
+    let mut p1 = [zero; 7];
+    let mut p2 = [zero; 7];
     for j in 0..7 {
         for k in 0..7 {
             p1[j] += h[j][k] * dx1[k];
             p2[j] += h[j][k] * dx2[k];
             for l in 0..7 {
-                p2[j] += 0.5 * t3[j][k][l] * dx1[k] * dx1[l];
+                p2[j] += half * t3[j][k][l] * dx1[k] * dx1[l];
             }
         }
     }
@@ -1133,16 +1211,16 @@ fn unpolarized_second_change<P: MetaPoint>(
         }
     }
     for i in 0..3 {
-        out[4 + i] += 0.5 * dgn[i] * (p1[2] + p1[3] + p1[4]);
+        out[4 + i] += half * dgn[i] * (p1[2] + p1[3] + p1[4]);
     }
     // Spin block M(c) and its derivatives wrt x_k.
     let e = [
-        [0.5, -0.5, 0., 0., 0., 0., 0.],
-        [0., 0., 0.5, 0., -0.5, 0., 0.],
-        [0., 0., 0., 0., 0., 0.5, -0.5],
+        [half, -half, zero, zero, zero, zero, zero],
+        [zero, zero, half, zero, -half, zero, zero],
+        [zero, zero, zero, zero, zero, half, -half],
     ];
-    let odd = |a: usize, b: usize| -> f64 {
-        let mut value = 0.;
+    let odd = |a: usize, b: usize| -> T {
+        let mut value = zero;
         for j in 0..7 {
             for k in 0..7 {
                 value += h[j][k] * e[a][j] * e[b][k];
@@ -1150,8 +1228,8 @@ fn unpolarized_second_change<P: MetaPoint>(
         }
         value
     };
-    let dodd = |a: usize, b: usize, k: usize| -> f64 {
-        let mut value = 0.;
+    let dodd = |a: usize, b: usize, k: usize| -> T {
+        let mut value = zero;
         for r in 0..7 {
             for s in 0..7 {
                 value += t3[r][s][k] * e[a][r] * e[b][s];
@@ -1161,30 +1239,30 @@ fn unpolarized_second_change<P: MetaPoint>(
     };
     let (betabeta, gammagamma) = (odd(1, 1), odd(2, 2));
     let (q1, q2, q3) = (odd(0, 1), odd(0, 2), odd(1, 2));
-    let dmumu: [f64; 7] = std::array::from_fn(|k| dodd(0, 0, k));
-    let dbetabeta: [f64; 7] = std::array::from_fn(|k| dodd(1, 1, k));
-    let dgammagamma: [f64; 7] = std::array::from_fn(|k| dodd(2, 2, k));
-    let dq1: [f64; 7] = std::array::from_fn(|k| dodd(0, 1, k));
-    let dq2: [f64; 7] = std::array::from_fn(|k| dodd(0, 2, k));
-    let dq3: [f64; 7] = std::array::from_fn(|k| dodd(1, 2, k));
-    let dh_c: [f64; 7] = std::array::from_fn(|k| 0.25 * (h[2][k] - h[3][k] + h[4][k]));
+    let dmumu: [T; 7] = std::array::from_fn(|k| dodd(0, 0, k));
+    let dbetabeta: [T; 7] = std::array::from_fn(|k| dodd(1, 1, k));
+    let dgammagamma: [T; 7] = std::array::from_fn(|k| dodd(2, 2, k));
+    let dq1: [T; 7] = std::array::from_fn(|k| dodd(0, 1, k));
+    let dq2: [T; 7] = std::array::from_fn(|k| dodd(0, 2, k));
+    let dq3: [T; 7] = std::array::from_fn(|k| dodd(1, 2, k));
+    let dh_c: [T; 7] = std::array::from_fn(|k| quarter * (h[2][k] - h[3][k] + h[4][k]));
 
     // 1. Charge-spin-spin: 1/2 s1^T (dM / dc) s1.
-    let mut s_m2 = 0.;
-    let mut s_w2 = 0.;
-    let mut s_t2 = 0.;
-    let mut s_mw = 0.;
-    let mut s_mt = 0.;
-    let mut s_wt = 0.;
-    let mut s_c = 0.;
-    let mut w_a = [0.; 3];
-    let mut dw_a = [0.; 3];
+    let mut s_m2 = zero;
+    let mut s_w2 = zero;
+    let mut s_t2 = zero;
+    let mut s_mw = zero;
+    let mut s_mt = zero;
+    let mut s_wt = zero;
+    let mut s_c = zero;
+    let mut w_a = [zero; 3];
+    let mut dw_a = [zero; 3];
     for a in 0..3 {
         let ma = change.m[a];
         let ta = change.t[a];
-        let mut wa = 0.;
-        let mut dwa = 0.;
-        let mut ca = 0.;
+        let mut wa = zero;
+        let mut dwa = zero;
+        let mut ca = zero;
         for i in 0..3 {
             let g_ia = change.grad_m[i][a];
             wa += gn[i] * g_ia;
@@ -1201,16 +1279,16 @@ fn unpolarized_second_change<P: MetaPoint>(
         s_wt += wa * ta;
         s_c += ca;
     }
-    let mut dform_dx = [0.; 7];
+    let mut dform_dx = [zero; 7];
     for k in 0..7 {
-        dform_dx[k] = 0.5
+        dform_dx[k] = half
             * (dmumu[k] * s_m2
                 + dbetabeta[k] * s_w2
                 + dgammagamma[k] * s_t2
-                + 2. * dq1[k] * s_mw
-                + 2. * dq2[k] * s_mt
-                + 2. * dq3[k] * s_wt
-                + 2. * dh_c[k] * s_c);
+                + two * dq1[k] * s_mw
+                + two * dq2[k] * s_mt
+                + two * dq3[k] * s_wt
+                + two * dh_c[k] * s_c);
     }
     for &u in &charge {
         for k in 0..7 {
@@ -1218,7 +1296,7 @@ fn unpolarized_second_change<P: MetaPoint>(
         }
     }
     for i in 0..3 {
-        let mut extra = 0.;
+        let mut extra = zero;
         for a in 0..3 {
             extra +=
                 (betabeta * w_a[a] + q1 * change.m[a] + q3 * change.t[a]) * change.grad_m[i][a];
@@ -1227,7 +1305,7 @@ fn unpolarized_second_change<P: MetaPoint>(
     }
 
     // 2. Spin-charge-spin + spin-tau2: (dM/dt) s1 + M s2.
-    let dot7 = |v: &[f64; 7]| -> f64 { (0..7).map(|k| v[k] * dx1[k]).sum() };
+    let dot7 = |v: &[T; 7]| -> T { running_sum((0..7).map(|k| v[k] * dx1[k])) };
     let (d_mumu, d_betabeta, d_gammagamma) = (dot7(&dmumu), dot7(&dbetabeta), dot7(&dgammagamma));
     let (d_q1, d_q2, d_q3, d_hc) = (dot7(&dq1), dot7(&dq2), dot7(&dq3), dot7(&dh_c));
     for a in 0..3 {
@@ -1241,7 +1319,7 @@ fn unpolarized_second_change<P: MetaPoint>(
             let gma = 7 + 3 * i + a;
             out[gma] += dcoeff * gn[i]
                 + coeff * dgn[i]
-                + 2. * d_hc * change.grad_m[i][a]
+                + two * d_hc * change.grad_m[i][a]
                 + q3 * gn[i] * tau2[1 + a];
         }
     }
@@ -1249,16 +1327,16 @@ fn unpolarized_second_change<P: MetaPoint>(
 }
 
 #[inline(never)]
-fn add_hessian_vec<P: MetaPoint>(
+fn add_hessian_vec<T: GridReal, P: MetaPoint<T>>(
     f: &P,
-    at: &MetaFields,
-    vec: &[f64; K],
-    scale: f64,
-    out: &mut [f64; K],
+    at: &MetaFields<T>,
+    vec: &[T; K],
+    scale: T,
+    out: &mut [T; K],
 ) -> Result<()> {
     let h = hessian(f, at)?;
     for i in 0..K {
-        let mut s = 0.;
+        let mut s = T::ZERO;
         for j in 0..K {
             s += h[i][j] * vec[j];
         }
@@ -1268,51 +1346,55 @@ fn add_hessian_vec<P: MetaPoint>(
 }
 
 #[inline(never)]
-fn magnetized_second_change<P: MetaPoint>(
+fn magnetized_second_change<T: GridReal, P: MetaPoint<T>>(
     f: &P,
-    fields: &MetaFields,
-    change: &MetaFields,
-    tau2: [f64; 4],
-) -> Result<[f64; K]> {
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<[T; K]> {
+    let zero = T::ZERO;
+    let (half, quarter) = (lit::<T>(0.5), lit::<T>(0.25));
     let mu =
-        (fields.m[0] * fields.m[0] + fields.m[1] * fields.m[1] + fields.m[2] * fields.m[2]).sqrt();
-    let total = 0.5 * (fields.n + mu).max(0.) + 0.5 * (fields.n - mu).max(0.);
-    if total <= WEIGHT_CUTOFF {
-        return Ok([0.; K]);
+        (fields.m[0] * fields.m[0] + fields.m[1] * fields.m[1] + fields.m[2] * fields.m[2]).root();
+    let total = half * max(fields.n + mu, zero) + half * max(fields.n - mu, zero);
+    if total <= T::WEIGHT_CUTOFF {
+        return Ok([zero; K]);
     }
     let x0 = fields.to_array();
     let x1 = change.to_array();
-    let mut out = [0.; K];
+    let mut out = [zero; K];
     // H(x0) * x2 (only tau2 slots 16..20 are nonzero).
-    if tau2.iter().any(|&v| v != 0.) {
-        let mut x2 = [0.; K];
+    if tau2.iter().any(|&v| v != zero) {
+        let mut x2 = [zero; K];
         x2[16..20].copy_from_slice(&tau2);
-        add_hessian_vec(f, fields, &x2, 1., &mut out)?;
+        add_hessian_vec(f, fields, &x2, T::ONE, &mut out)?;
     }
     // 1/2 d/dt [H(x0 + t x1) x1] by central difference of `hessian`.
-    let g_scale = (x0[4] * x0[4] + x0[5] * x0[5] + x0[6] * x0[6])
-        .sqrt()
-        .max(GRADIENT_NOISE * fields.n.max(0.).powf(4. / 3.));
+    let floor = lit::<T>(1e-12);
+    let g_scale = max(
+        (x0[4] * x0[4] + x0[5] * x0[5] + x0[6] * x0[6]).root(),
+        T::META_GRADIENT_NOISE * four_thirds(max(fields.n, zero)),
+    );
     let scales = [
-        fields.n.abs().max(1e-12),
-        g_scale.max(1e-12),
-        fields.tau.abs().max(1e-12),
+        max(fields.n.mag(), floor),
+        max(g_scale, floor),
+        max(fields.tau.mag(), floor),
     ];
-    let mut rel = 0f64;
+    let mut rel = zero;
     for k in 0..4 {
-        rel = rel.max(x1[k].abs() / scales[0]);
+        rel = max(rel, x1[k].mag() / scales[0]);
     }
     for k in 4..16 {
-        rel = rel.max(x1[k].abs() / scales[1]);
+        rel = max(rel, x1[k].mag() / scales[1]);
     }
     for k in 16..20 {
-        rel = rel.max(x1[k].abs() / scales[2]);
+        rel = max(rel, x1[k].mag() / scales[2]);
     }
-    if rel > 0. {
-        let h_step = (1e-4 / rel).min(0.25 / rel);
+    if rel > zero {
+        let h_step = min(T::META_STEP / rel, quarter / rel);
         let plus = MetaFields::from_array(std::array::from_fn(|k| x0[k] + h_step * x1[k]));
         let minus = MetaFields::from_array(std::array::from_fn(|k| x0[k] - h_step * x1[k]));
-        let inv = 0.25 / h_step;
+        let inv = quarter / h_step;
         add_hessian_vec(f, &plus, &x1, inv, &mut out)?;
         add_hessian_vec(f, &minus, &x1, -inv, &mut out)?;
     }
@@ -1323,12 +1405,12 @@ fn magnetized_second_change<P: MetaPoint>(
 /// along the curve `fields + t change + t^2 tau2` (`tau2 = [tau2_0, T2_x, T2_y, T2_z]` from
 /// paramagnetic spin currents). Uses exact analytic third partials at unpolarized points and a
 /// central difference of [`hessian`] plus `H(fields) * tau2` at magnetized points.
-pub fn second_change<P: MetaPoint>(
+pub fn second_change<T: GridReal, P: MetaPoint<T>>(
     f: &P,
-    fields: &MetaFields,
-    change: &MetaFields,
-    tau2: [f64; 4],
-) -> Result<MetaPartials> {
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<MetaPartials<T>> {
     let arr = if unpolarized(fields) {
         unpolarized_second_change(f, fields, change, tau2)?
     } else {
@@ -1337,9 +1419,9 @@ pub fn second_change<P: MetaPoint>(
     Ok(partials_from_array(arr))
 }
 
-fn partials_from_array(d: [f64; K]) -> MetaPartials {
+fn partials_from_array<T: Real>(d: [T; K]) -> MetaPartials<T> {
     MetaPartials {
-        energy: 0.,
+        energy: T::ZERO,
         n: d[0],
         m: [d[1], d[2], d[3]],
         flux_n: [d[4], d[5], d[6]],

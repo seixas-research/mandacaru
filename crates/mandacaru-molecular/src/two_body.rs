@@ -33,25 +33,30 @@
 //! measure what was left out ([`BlockCut`]).
 use super::integrals::{packed_len, pair};
 use super::invalid;
+use super::real::MolecularReal;
 use mandacaru_algebra::BlockRule;
-use mandacaru_math::C64;
 use mandacaru_math::{product, Buffer, Context, Reservation, Result};
+use num_complex::Complex;
 use std::ops::Deref;
 
-/// The two-body tensor of a model over `n` orbitals (`n` spin orbitals for a spinor model).
+/// The two-body tensor of a model over `n` orbitals (`n` spin orbitals for a spinor model), in
+/// the scalar `R` of the calculation that built it.
 #[derive(Debug)]
-pub enum TwoBody {
+pub enum TwoBody<R: MolecularReal = f64> {
     /// Every element `(p, q, r, s)` at `((p n + q) n + r) n + s`: a complex or spinor tensor, or
     /// the empty tensor of a factorized model (`n = 0`).
-    Dense { n: usize, values: Buffer<C64> },
+    Dense {
+        n: usize,
+        values: Buffer<Complex<R>>,
+    },
     /// One real number per orbit of the eight-fold symmetry of a real tensor.
-    Packed { n: usize, values: Buffer<f64> },
+    Packed { n: usize, values: Buffer<R> },
     /// The packed numbers of a real tensor whose symmetry allows only the elements of equal pair
     /// classes ([`PairBlocks`]): one triangle per class, every other element zero.
     Blocked {
         n: usize,
         blocks: PairBlocks,
-        values: Buffer<f64>,
+        values: Buffer<R>,
     },
 }
 
@@ -213,7 +218,7 @@ impl PairBlocks {
     /// of them (the measurement is then exact), else `count` of them drawn deterministically and
     /// uniformly over the pairs of pairs (an estimate). The vector holds exactly
     /// `min(count, forbidden_count)` places (the caller reserves them), however many it fills.
-    fn forbidden_sample(&self, count: usize) -> Result<Vec<([u16; 4], f64)>> {
+    fn forbidden_sample<R: MolecularReal>(&self, count: usize) -> Result<Vec<([u16; 4], R)>> {
         let pairs = self.pairs;
         let class = self.class();
         let forbidden = self.forbidden_count()?;
@@ -223,7 +228,7 @@ impl PairBlocks {
                 for b in 0..a {
                     if class[a] != class[b] {
                         let ((p, r), (q, s)) = (unpair(a), unpair(b));
-                        out.push(([p as u16, q as u16, r as u16, s as u16], 0.));
+                        out.push(([p as u16, q as u16, r as u16, s as u16], R::ZERO));
                     }
                 }
             }
@@ -244,7 +249,7 @@ impl PairBlocks {
             if class[a] != class[b] {
                 let ((p, r), (q, s)) = (unpair(a), unpair(b));
                 // `PackedBuilder::blocked` refuses more than `u16::MAX` orbitals.
-                out.push(([p as u16, q as u16, r as u16, s as u16], 0.));
+                out.push(([p as u16, q as u16, r as u16, s as u16], R::ZERO));
             }
         }
         Ok(out)
@@ -303,14 +308,14 @@ impl TwoBodyBlocking {
 
 /// A slice of the dense tensor: borrowed when the tensor is dense, an owned expansion when it
 /// was packed.
-pub enum DenseView<'a> {
-    Borrowed(&'a [C64]),
-    Owned(Buffer<C64>),
+pub enum DenseView<'a, R: MolecularReal = f64> {
+    Borrowed(&'a [Complex<R>]),
+    Owned(Buffer<Complex<R>>),
 }
 
-impl Deref for DenseView<'_> {
-    type Target = [C64];
-    fn deref(&self) -> &[C64] {
+impl<R: MolecularReal> Deref for DenseView<'_, R> {
+    type Target = [Complex<R>];
+    fn deref(&self) -> &[Complex<R>] {
         match self {
             Self::Borrowed(values) => values,
             Self::Owned(values) => values.as_slice(),
@@ -335,26 +340,26 @@ fn representatives(n: usize, mut visit: impl FnMut(usize, usize, usize, usize)) 
 
 /// A packed tensor under construction: [`PackedBuilder::add`] may be called any number of times
 /// (a sum over Cholesky vectors), and [`PackedBuilder::finish`] makes the tensor.
-pub struct PackedBuilder {
+pub struct PackedBuilder<R: MolecularReal = f64> {
     n: usize,
-    values: Buffer<f64>,
+    values: Buffer<R>,
     /// The classes of a blocked build, `None` for the whole packed layout.
     blocks: Option<PairBlocks>,
     /// A blocked build's sample of skipped elements and their running sums, and the claim on the
     /// budget they hold.
-    probes: Vec<([u16; 4], f64)>,
+    probes: Vec<([u16; 4], R)>,
     _probe_memory: Option<Reservation>,
 }
 
 /// How many skipped elements a blocked build sums as the measurement of what it left out.
 pub const SKIPPED_SAMPLE: usize = 512;
 
-impl PackedBuilder {
+impl<R: MolecularReal> PackedBuilder<R> {
     /// Zeros over `n` orbitals, reserved from `ctx`.
     pub fn new(ctx: &Context, n: usize) -> Result<Self> {
         Ok(Self {
             n,
-            values: ctx.allocate(TwoBody::packed_len(n)?)?,
+            values: ctx.allocate(packed_tensor_len(n)?)?,
             blocks: None,
             probes: Vec::new(),
             _probe_memory: None,
@@ -382,7 +387,7 @@ impl PackedBuilder {
         let values = ctx.allocate(blocks.len())?;
         let probe_memory = ctx.reserve(product(&[
             SKIPPED_SAMPLE.min(blocks.forbidden_count()?),
-            std::mem::size_of::<([u16; 4], f64)>(),
+            std::mem::size_of::<([u16; 4], R)>(),
         ])?)?;
         let probes = blocks.forbidden_sample(SKIPPED_SAMPLE)?;
         Ok(Self {
@@ -394,7 +399,7 @@ impl PackedBuilder {
         })
     }
     /// Adds `value(p, q, r, s)` at every orbit's representative.
-    pub fn add(&mut self, value: impl FnMut(usize, usize, usize, usize) -> f64) {
+    pub fn add(&mut self, value: impl FnMut(usize, usize, usize, usize) -> R) {
         self.add_selected(None, value);
     }
     /// [`Self::add`] at the representatives `rule` allows (every one for `None`); the others
@@ -405,7 +410,7 @@ impl PackedBuilder {
     pub(crate) fn add_selected(
         &mut self,
         rule: Option<&dyn BlockRule>,
-        mut value: impl FnMut(usize, usize, usize, usize) -> f64,
+        mut value: impl FnMut(usize, usize, usize, usize) -> R,
     ) {
         let mut at = self.values.as_mut_slice().iter_mut();
         if let Some(blocks) = &self.blocks {
@@ -438,47 +443,54 @@ impl PackedBuilder {
         self.blocks.as_ref().map(|blocks| BlockCut {
             occupied_classes: blocks.occupied_classes(),
             stored: blocks.len(),
-            packed: TwoBody::packed_len(self.n).unwrap_or(0),
+            packed: packed_tensor_len(self.n).unwrap_or(0),
             sampled: self.probes.len(),
             exhaustive: blocks.forbidden_count().is_ok_and(|f| f <= SKIPPED_SAMPLE),
-            largest_skipped: self.probes.iter().fold(0., |a, (_, sum)| a.max(sum.abs())),
+            largest_skipped: self
+                .probes
+                .iter()
+                .fold(R::ZERO, |a, (_, sum)| a.larger(sum.mag()))
+                .report(),
         })
     }
     /// The packed form of the dense `n^4` tensor `dense` of real orbitals. Refuses, by name, a
     /// tensor with an imaginary part, and one that breaks the eight-fold symmetry by more than
     /// `bound` anywhere: the packed value of an orbit replaces every one of its positions, so a
     /// tensor that is not symmetric must never be packed.
-    pub fn from_dense(ctx: &Context, n: usize, dense: &[C64], bound: f64) -> Result<Self> {
+    pub fn from_dense(ctx: &Context, n: usize, dense: &[Complex<R>], bound: R) -> Result<Self> {
         if dense.len() != product(&[n, n, n, n])? {
             return Err(invalid("a dense two-body tensor holds n^4 elements"));
         }
-        if dense.iter().any(|v| v.im != 0.) {
+        if dense.iter().any(|v| v.im != R::ZERO) {
             return Err(invalid(
                 "a two-body tensor of real orbitals has an imaginary part; it cannot be packed",
             ));
         }
         let mut builder = Self::new(ctx, n)?;
         builder.add(|p, q, r, s| dense[((p * n + q) * n + r) * n + s].re);
-        let mut worst = 0f64;
+        let mut worst = R::ZERO;
         for p in 0..n {
             for q in 0..n {
                 for r in 0..n {
                     for s in 0..n {
                         let packed = builder.values.as_slice()[pair(pair(p, r), pair(q, s))];
-                        worst = worst.max((dense[((p * n + q) * n + r) * n + s].re - packed).abs());
+                        worst =
+                            worst.larger((dense[((p * n + q) * n + r) * n + s].re - packed).mag());
                     }
                 }
             }
         }
         if worst > bound {
             return Err(invalid(format!(
-                "a two-body tensor breaks the eight-fold permutation symmetry by {worst:.3e}, \
-                 above the packing bound {bound:.3e}; it cannot be packed"
+                "a two-body tensor breaks the eight-fold permutation symmetry by {:.3e}, \
+                 above the packing bound {:.3e}; it cannot be packed",
+                worst.report(),
+                bound.report()
             )));
         }
         Ok(builder)
     }
-    pub fn finish(self) -> TwoBody {
+    pub fn finish(self) -> TwoBody<R> {
         match self.blocks {
             Some(blocks) => TwoBody::Blocked {
                 n: self.n,
@@ -493,7 +505,12 @@ impl PackedBuilder {
     }
 }
 
-impl TwoBody {
+/// How many numbers a packed tensor over `n` orbitals stores.
+pub fn packed_tensor_len(n: usize) -> Result<usize> {
+    packed_len(packed_len(n)?)
+}
+
+impl<R: MolecularReal> TwoBody<R> {
     /// The tensor of a model that holds none (a factorized model).
     pub fn empty(ctx: &Context) -> Result<Self> {
         Ok(Self::Dense {
@@ -502,7 +519,7 @@ impl TwoBody {
         })
     }
     /// Every element of an `n^4` tensor, row-major.
-    pub fn from_dense(n: usize, values: Buffer<C64>) -> Result<Self> {
+    pub fn from_dense(n: usize, values: Buffer<Complex<R>>) -> Result<Self> {
         if values.as_slice().len() != product(&[n, n, n, n])? {
             return Err(invalid("a dense two-body tensor holds n^4 elements"));
         }
@@ -512,7 +529,7 @@ impl TwoBody {
     pub fn packed(
         ctx: &Context,
         n: usize,
-        value: impl FnMut(usize, usize, usize, usize) -> f64,
+        value: impl FnMut(usize, usize, usize, usize) -> R,
     ) -> Result<Self> {
         let mut builder = PackedBuilder::new(ctx, n)?;
         builder.add(value);
@@ -524,15 +541,11 @@ impl TwoBody {
         ctx: &Context,
         n: usize,
         rule: &dyn BlockRule,
-        value: impl FnMut(usize, usize, usize, usize) -> f64,
+        value: impl FnMut(usize, usize, usize, usize) -> R,
     ) -> Result<Self> {
         let mut builder = PackedBuilder::blocked(ctx, n, rule)?;
         builder.add(value);
         Ok(builder.finish())
-    }
-    /// How many numbers a packed tensor over `n` orbitals stores.
-    pub fn packed_len(n: usize) -> Result<usize> {
-        packed_len(packed_len(n)?)
     }
     /// The number of orbitals (0 for the empty tensor of a factorized model).
     pub fn n(&self) -> usize {
@@ -568,36 +581,41 @@ impl TwoBody {
         }
     }
     /// The element `<pq|rs>`.
-    pub fn get(&self, p: usize, q: usize, r: usize, s: usize) -> C64 {
+    pub fn get(&self, p: usize, q: usize, r: usize, s: usize) -> Complex<R> {
         match self {
             Self::Dense { n, values } => values.as_slice()[((p * n + q) * n + r) * n + s],
             Self::Packed { values, .. } => {
-                C64::new(values.as_slice()[pair(pair(p, r), pair(q, s))], 0.)
+                Complex::new(values.as_slice()[pair(pair(p, r), pair(q, s))], R::ZERO)
             }
-            Self::Blocked { blocks, values, .. } => C64::new(
+            Self::Blocked { blocks, values, .. } => Complex::new(
                 blocks
                     .index(p, q, r, s)
-                    .map_or(0., |at| values.as_slice()[at]),
-                0.,
+                    .map_or(R::ZERO, |at| values.as_slice()[at]),
+                R::ZERO,
             ),
         }
     }
     /// The largest `|element|`.
-    pub fn max_norm(&self) -> f64 {
+    pub fn max_norm(&self) -> R {
         match self {
-            Self::Dense { values, .. } => values.as_slice().iter().fold(0., |a, c| a.max(c.norm())),
-            Self::Packed { values, .. } | Self::Blocked { values, .. } => {
-                values.as_slice().iter().fold(0., |a, v| a.max(v.abs()))
-            }
+            Self::Dense { values, .. } => values
+                .as_slice()
+                .iter()
+                .fold(R::ZERO, |a, c| a.larger(c.re.hyp(c.im))),
+            Self::Packed { values, .. } | Self::Blocked { values, .. } => values
+                .as_slice()
+                .iter()
+                .fold(R::ZERO, |a, v| a.larger(v.mag())),
         }
     }
     /// The largest `|Im element|` (zero for a packed tensor, which is real).
-    pub fn max_imaginary(&self) -> f64 {
+    pub fn max_imaginary(&self) -> R {
         match self {
-            Self::Dense { values, .. } => {
-                values.as_slice().iter().fold(0., |a, c| a.max(c.im.abs()))
-            }
-            Self::Packed { .. } | Self::Blocked { .. } => 0.,
+            Self::Dense { values, .. } => values
+                .as_slice()
+                .iter()
+                .fold(R::ZERO, |a, c| a.larger(c.im.mag())),
+            Self::Packed { .. } | Self::Blocked { .. } => R::ZERO,
         }
     }
     /// The sub-tensor over the orbitals `orbitals` (in that order), of the same form.
@@ -610,7 +628,7 @@ impl TwoBody {
         }
         match self {
             Self::Dense { .. } => {
-                let mut values = ctx.allocate::<C64>(product(&[k, k, k, k])?)?;
+                let mut values = ctx.allocate::<Complex<R>>(product(&[k, k, k, k])?)?;
                 for (a, &p) in orbitals.iter().enumerate() {
                     for (b, &q) in orbitals.iter().enumerate() {
                         for (c, &r) in orbitals.iter().enumerate() {
@@ -632,7 +650,7 @@ impl TwoBody {
                 let selected = PairBlocks::new(ctx, k, blocks.classes(), |a, b| {
                     Some(blocks.class_of_pair(pair(orbitals[a], orbitals[b])))
                 })?;
-                let mut values = ctx.allocate::<f64>(selected.len())?;
+                let mut values = ctx.allocate::<R>(selected.len())?;
                 let mut at = values.as_mut_slice().iter_mut();
                 selected.visit(|a, b, c, d| {
                     if let Some(slot) = at.next() {
@@ -651,12 +669,12 @@ impl TwoBody {
     }
     /// The dense `n^4` slice, for a reader that needs one: borrowed from a dense tensor, expanded
     /// (and reserved from `ctx` before it is allocated) from a packed one.
-    pub fn dense(&self, ctx: &Context) -> Result<DenseView<'_>> {
+    pub fn dense(&self, ctx: &Context) -> Result<DenseView<'_, R>> {
         match self {
             Self::Dense { values, .. } => Ok(DenseView::Borrowed(values.as_slice())),
             Self::Packed { n, .. } | Self::Blocked { n, .. } => {
                 let n = *n;
-                let mut out = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
+                let mut out = ctx.allocate::<Complex<R>>(product(&[n, n, n, n])?)?;
                 for p in 0..n {
                     for q in 0..n {
                         for r in 0..n {
@@ -672,9 +690,9 @@ impl TwoBody {
         }
     }
     /// The real parts of the dense `n^4` tensor, reserved from `ctx` before they are allocated.
-    pub fn real_dense(&self, ctx: &Context) -> Result<Buffer<f64>> {
+    pub fn real_dense(&self, ctx: &Context) -> Result<Buffer<R>> {
         let n = self.n();
-        let mut out = ctx.allocate::<f64>(product(&[n, n, n, n])?)?;
+        let mut out = ctx.allocate::<R>(product(&[n, n, n, n])?)?;
         for p in 0..n {
             for q in 0..n {
                 for r in 0..n {

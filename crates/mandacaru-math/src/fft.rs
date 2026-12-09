@@ -1,5 +1,6 @@
 //! Bounded reusable FFT workspaces; no process-global plans or thread pools.
 use super::{invalid, SpatialGrid};
+use crate::plane::Plane;
 use crate::{product, Buffer, Context, Real, Reservation, Result};
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex;
@@ -357,9 +358,9 @@ pub struct Poisson<T: Real = f64> {
     pub padded: [usize; 3],
     /// Shared with the forks of this solver ([`Poisson::fork`]); it changes only while the
     /// solver is built.
-    kernel: Arc<Buffer<Complex<T>>>,
+    kernel: Arc<Plane<T>>,
     fft: Fft3<T>,
-    workspace: Buffer<Complex<T>>,
+    workspace: Plane<T>,
     dv: T,
 }
 impl<T: Real> Poisson<T> {
@@ -494,8 +495,7 @@ impl<T: Real> Poisson<T> {
                 (2 * shape[i] - 1).max(shape[i].checked_add(reach).ok_or(crate::Error::Overflow)?),
             )?;
         }
-        let size = product(&padded)?;
-        let mut kernel = ctx.allocate::<Complex<T>>(size)?;
+        let mut kernel = Plane::<T>::allocate(ctx, padded)?;
         for i in 0..padded[0] {
             for j in 0..padded[1] {
                 for k in 0..padded[2] {
@@ -540,15 +540,14 @@ impl<T: Real> Poisson<T> {
             padded,
             kernel: Arc::new(kernel),
             fft,
-            workspace: ctx.allocate(size)?,
+            workspace: Plane::allocate(ctx, padded)?,
             dv: T::constant(dv),
         })
     }
     pub fn periodic(ctx: &Context, grid: &SpatialGrid) -> Result<Self> {
         let shape = grid.index.shape();
-        let size = grid.index.points();
         let dv = grid.index.dv();
-        let mut kernel = ctx.allocate::<Complex<T>>(size)?;
+        let mut kernel = Plane::<T>::allocate(ctx, shape)?;
         for i in 0..shape[0] {
             for j in 0..shape[1] {
                 for k in 0..shape[2] {
@@ -565,7 +564,7 @@ impl<T: Real> Poisson<T> {
             padded: shape,
             kernel: Arc::new(kernel),
             fft: Fft3::<T>::new(ctx, shape)?,
-            workspace: ctx.allocate(size)?,
+            workspace: Plane::allocate(ctx, shape)?,
             dv: T::constant(dv),
         })
     }
@@ -584,7 +583,7 @@ impl<T: Real> Poisson<T> {
             padded: self.padded,
             kernel: self.kernel.clone(),
             fft: self.fft.fork(ctx)?,
-            workspace: ctx.allocate(product(&self.padded)?)?,
+            workspace: Plane::allocate(ctx, self.padded)?,
             dv: self.dv,
         })
     }
@@ -595,10 +594,7 @@ impl<T: Real> Poisson<T> {
     }
     /// The bytes [`Poisson::fork`] reserves.
     pub fn fork_bytes(&self) -> usize {
-        product(&self.padded)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(std::mem::size_of::<Complex<T>>())
-            .saturating_add(self.fft.fork_bytes())
+        Plane::<T>::bytes(&self.fft.context, self.padded).saturating_add(self.fft.fork_bytes())
     }
     fn check_density(&self, rho: &[Complex<T>]) -> Result<()> {
         if rho.len() != product(&self.shape)?
@@ -629,12 +625,7 @@ impl<T: Real> Poisson<T> {
         self.fill_density(rho);
         let context = self.fft.context.clone();
         let padded = self.padded;
-        if T::solve_on_device(
-            &context,
-            padded,
-            self.workspace.as_mut_slice(),
-            self.kernel.as_slice(),
-        )? {
+        if T::solve_on_device(&context, padded, &mut self.workspace, &self.kernel)? {
             let dv = self.dv;
             for value in self.workspace.as_mut_slice() {
                 *value *= dv;
@@ -688,10 +679,7 @@ impl<T: Real> Poisson<T> {
             // every term added late: halves are summed separately down to short runs.
             pairwise_parseval(density, kernel)
         };
-        let value = sum
-            * self.dv
-            * self.dv
-            / T::constant(self.workspace.as_slice().len() as f64);
+        let value = sum * self.dv * self.dv / T::constant(self.workspace.as_slice().len() as f64);
         if !value.is_finite_value() {
             return Err(crate::Error::Kernel(
                 "Poisson quadratic form overflowed".into(),

@@ -1,7 +1,19 @@
-//! Local MP2 in Boys-localized occupied orbitals and pair-natural domains.
+//! Local MP2 in Boys-localized occupied orbitals and pair-natural domains, every state in the
+//! scalar `R` of the calculation (the thresholds that read the rounding of a quantity are
+//! raised per type: the entered value at float64).
 use super::{correlation::Mp2Result, invalid, transform, MeanField, MolecularIntegrals};
-use mandacaru_math::{linalg::real_eigen, product, Reservation, Result, C64};
+use crate::real::MolecularReal;
+use mandacaru_math::{linalg::real_eigen, product, raised_tolerance, Reservation, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
+
+/// The multiples of the rounding unit of the scalar that the tolerances of this module are never
+/// under (float64: the values as entered, whose unit is zero).
+const TOLERANCE_UNITS: u32 = 16;
+/// The amplitude residual cannot fall under the rounding of the pair integrals it is formed
+/// from: its stopping value is never under this many units.
+const AMPLITUDE_UNITS: u32 = 8;
+
 /// The largest `amplitude_tolerance` at which the natural orbitals of a local selection are those
 /// of canonical MP2 closely enough for the analytic force (`pno_cutoff` 0 and full domains are
 /// the other two conditions of [`Selection::force_shortfalls`]).
@@ -59,54 +71,60 @@ impl Selection {
         out
     }
 }
-pub struct LocalResult {
-    pub mp2: Mp2Result,
+pub struct LocalResult<R: MolecularReal = f64> {
+    pub mp2: Mp2Result<R>,
     pub pno_counts: Vec<usize>,
     pub iterations: usize,
     pub domains: Vec<Vec<usize>>,
     _memory: Reservation,
 }
-pub(crate) struct SpinPno {
-    pub q: DMatrix<f64>,
-    pub eps_q: Vec<f64>,
-    pub v_keep: DMatrix<f64>,
-    pub v_drop: DMatrix<f64>,
-    pub occ_keep: Vec<f64>,
-    pub occ_drop: Vec<f64>,
-    pub w: DMatrix<f64>,
+pub(crate) struct SpinPno<R: MolecularReal = f64> {
+    pub q: DMatrix<R>,
+    pub eps_q: Vec<R>,
+    pub v_keep: DMatrix<R>,
+    pub v_drop: DMatrix<R>,
+    pub occ_keep: Vec<R>,
+    pub occ_drop: Vec<R>,
+    pub w: DMatrix<R>,
 }
 
-pub(crate) struct PairPnoResponse {
-    pub spin: SpinPno,
-    pub k_q: DMatrix<f64>,
-    pub t0_q: DMatrix<f64>,
+pub(crate) struct PairPnoResponse<R: MolecularReal = f64> {
+    pub spin: SpinPno<R>,
+    pub k_q: DMatrix<R>,
+    pub t0_q: DMatrix<R>,
 }
 
-pub(crate) struct AbPnoResponse {
-    pub a: Option<SpinPno>,
-    pub b: Option<SpinPno>,
-    pub qa: DMatrix<f64>,
-    pub qb: DMatrix<f64>,
-    pub eps_a: Vec<f64>,
-    pub eps_b: Vec<f64>,
-    pub k_q: DMatrix<f64>,
-    pub t0_q: DMatrix<f64>,
+pub(crate) struct AbPnoResponse<R: MolecularReal = f64> {
+    pub a: Option<SpinPno<R>>,
+    pub b: Option<SpinPno<R>>,
+    pub qa: DMatrix<R>,
+    pub qb: DMatrix<R>,
+    pub eps_a: Vec<R>,
+    pub eps_b: Vec<R>,
+    pub k_q: DMatrix<R>,
+    pub t0_q: DMatrix<R>,
 }
 
-pub(crate) struct Pair {
+pub(crate) struct Pair<R: MolecularReal = f64> {
     pub i: usize,
     pub j: usize,
-    pub c: DMatrix<f64>,
-    pub eps: Vec<f64>,
-    pub k: DMatrix<f64>,
-    pub t: DMatrix<f64>,
+    pub c: DMatrix<R>,
+    pub eps: Vec<R>,
+    pub k: DMatrix<R>,
+    pub t: DMatrix<R>,
     /// Smallest gap `|kept - dropped| / max(|kept|, 1e-12)` at PNO truncation (`f64::INFINITY` if none dropped).
     pub pno_gap: f64,
-    pub pno_resp: Option<PairPnoResponse>,
+    pub pno_resp: Option<PairPnoResponse<R>>,
 }
-fn canonical_domain(p: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+/// The largest magnitude of the entries of `matrix` (`amax`).
+fn largest_entry<R: MolecularReal>(matrix: &DMatrix<R>) -> R {
+    matrix
+        .iter()
+        .fold(R::ZERO, |largest, value| R::larger(largest, value.mag()))
+}
+fn canonical_domain<R: MolecularReal>(p: &DMatrix<R>) -> Result<DMatrix<R>> {
     let (values, vectors) = real_eigen(p.transpose() * p)?;
-    let cutoff = 1e-7 * values.iter().copied().fold(1_f64, f64::max);
+    let cutoff = raised_tolerance::<R>(1e-7, 64) * values.iter().copied().fold(R::ONE, R::larger);
     let keep: Vec<_> = values
         .iter()
         .enumerate()
@@ -119,10 +137,10 @@ fn canonical_domain(p: &DMatrix<f64>) -> Result<DMatrix<f64>> {
         ));
     }
     Ok(p * DMatrix::from_fn(p.ncols(), keep.len(), |i, j| {
-        vectors[(i, keep[j])] / values[keep[j]].sqrt()
+        vectors[(i, keep[j])] / values[keep[j]].root()
     }))
 }
-pub(crate) fn amplitude(pair: &Pair, i: usize, j: usize) -> DMatrix<f64> {
+pub(crate) fn amplitude<R: MolecularReal>(pair: &Pair<R>, i: usize, j: usize) -> DMatrix<R> {
     if i <= j {
         pair.t.clone()
     } else {
@@ -130,7 +148,11 @@ pub(crate) fn amplitude(pair: &Pair, i: usize, j: usize) -> DMatrix<f64> {
     }
 }
 
-pub(crate) fn same_spin_amplitude(pair: &Pair, i: usize, j: usize) -> DMatrix<f64> {
+pub(crate) fn same_spin_amplitude<R: MolecularReal>(
+    pair: &Pair<R>,
+    i: usize,
+    j: usize,
+) -> DMatrix<R> {
     if i < j {
         pair.t.clone()
     } else {
@@ -138,44 +160,44 @@ pub(crate) fn same_spin_amplitude(pair: &Pair, i: usize, j: usize) -> DMatrix<f6
     }
 }
 
-pub(crate) struct ClosedShellLocalState {
-    pub lmo: DMatrix<f64>,
-    pub boys_rotation: DMatrix<f64>,
-    pub boys_centers: Vec<DMatrix<f64>>,
-    pub position: [DMatrix<f64>; 3],
-    pub occupied_fock: DMatrix<f64>,
-    pub pairs: Vec<Pair>,
+pub(crate) struct ClosedShellLocalState<R: MolecularReal = f64> {
+    pub lmo: DMatrix<R>,
+    pub boys_rotation: DMatrix<R>,
+    pub boys_centers: Vec<DMatrix<R>>,
+    pub position: [DMatrix<R>; 3],
+    pub occupied_fock: DMatrix<R>,
+    pub pairs: Vec<Pair<R>>,
     pub lookup: Vec<usize>,
-    pub correlation_energy: f64,
-    pub virtual_density: DMatrix<f64>,
+    pub correlation_energy: R,
+    pub virtual_density: DMatrix<R>,
     pub pno_gap: f64,
     #[allow(dead_code)]
     _memory: Reservation,
 }
 
-pub(crate) struct SinglesBlock {
-    pub occ_s: DMatrix<f64>,
-    pub vir_s: DMatrix<f64>,
-    pub e_occ: Vec<f64>,
-    pub e_vir: Vec<f64>,
-    pub t1: DMatrix<f64>,
+pub(crate) struct SinglesBlock<R: MolecularReal = f64> {
+    pub occ_s: DMatrix<R>,
+    pub vir_s: DMatrix<R>,
+    pub e_occ: Vec<R>,
+    pub e_vir: Vec<R>,
+    pub t1: DMatrix<R>,
 }
 
-pub(crate) struct OpenShellLocalState {
+pub(crate) struct OpenShellLocalState<R: MolecularReal = f64> {
     pub correlated: [Vec<usize>; 2],
-    pub lmos: [DMatrix<f64>; 2],
-    pub boys_rotations: [DMatrix<f64>; 2],
-    pub boys_centers: [Vec<DMatrix<f64>>; 2],
-    pub position: [DMatrix<f64>; 3],
-    pub focks: [DMatrix<f64>; 2],
-    pub occupied_focks: [DMatrix<f64>; 2],
-    pub singles: [Option<SinglesBlock>; 2],
-    pub same_pairs: [Vec<Pair>; 2],
+    pub lmos: [DMatrix<R>; 2],
+    pub boys_rotations: [DMatrix<R>; 2],
+    pub boys_centers: [Vec<DMatrix<R>>; 2],
+    pub position: [DMatrix<R>; 3],
+    pub focks: [DMatrix<R>; 2],
+    pub occupied_focks: [DMatrix<R>; 2],
+    pub singles: [Option<SinglesBlock<R>>; 2],
+    pub same_pairs: [Vec<Pair<R>>; 2],
     pub same_lookup: [Vec<usize>; 2],
-    pub ab_pairs: Vec<AbPair>,
+    pub ab_pairs: Vec<AbPair<R>>,
     pub ab_lookup: Vec<usize>,
-    pub correlation_energy: f64,
-    pub virtual_density: DMatrix<f64>,
+    pub correlation_energy: R,
+    pub virtual_density: DMatrix<R>,
     pub pno_gap: f64,
     #[allow(dead_code)]
     _memory: Reservation,
@@ -202,22 +224,22 @@ fn validate_options(options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn position_matrices(
-    integrals: &MolecularIntegrals,
-    c: &DMatrix<f64>,
-) -> Result<[DMatrix<f64>; 3]> {
+fn position_matrices<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    c: &DMatrix<R>,
+) -> Result<[DMatrix<R>; 3]> {
     let m = integrals.m();
     let g = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
-    let mut position: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let dv = R::constant(integrals.grid.index.dv());
+    let mut position: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     for start in (0..g).step_by(4096) {
         let size = (g - start).min(4096);
         let samples = DMatrix::from_fn(size, m, |i, j| {
-            integrals.orthonormal_samples.value(j * g + start + i)
+            R::constant(integrals.orthonormal_samples.value(j * g + start + i))
         });
         for (axis, r) in position.iter_mut().enumerate() {
             let weighted = DMatrix::from_fn(size, m, |i, j| {
-                samples[(i, j)] * integrals.grid.point(start + i)[axis] * dv
+                samples[(i, j)] * R::constant(integrals.grid.point(start + i)[axis]) * dv
             });
             *r += samples.transpose() * weighted;
         }
@@ -228,11 +250,13 @@ fn position_matrices(
     Ok(position)
 }
 
-fn boys_orbitals(
-    position: &[DMatrix<f64>; 3],
-    c: &DMatrix<f64>,
+type Boys<R> = (DMatrix<R>, Vec<DMatrix<R>>, DMatrix<R>, DMatrix<R>);
+
+fn boys_orbitals<R: MolecularReal>(
+    position: &[DMatrix<R>; 3],
+    c: &DMatrix<R>,
     correlated: &[usize],
-) -> Result<(DMatrix<f64>, Vec<DMatrix<f64>>, DMatrix<f64>, DMatrix<f64>)> {
+) -> Result<Boys<R>> {
     let m = c.nrows();
     let n = correlated.len();
     if n == 0 {
@@ -250,7 +274,11 @@ fn boys_orbitals(
     let rotation = if n == 1 {
         DMatrix::identity(1, 1)
     } else {
-        let boys = mandacaru_math::localization::boys(&mut centers, 200, 1e-10)?;
+        let boys = mandacaru_math::localization::boys(
+            &mut centers,
+            200,
+            raised_tolerance::<R>(1e-10, 64),
+        )?;
         if !boys.converged {
             return Err(invalid("Boys localization did not converge"));
         }
@@ -260,34 +288,37 @@ fn boys_orbitals(
         correlated
             .iter()
             .position(|&p| p == i)
-            .map_or(0., |k| rotation[(k, j)])
+            .map_or(R::ZERO, |k| rotation[(k, j)])
     });
     let lmo_ao = c * &lmo;
     Ok((rotation, centers, lmo, lmo_ao))
 }
 
-struct SpinDomains {
-    paos: DMatrix<f64>,
+struct SpinDomains<R: MolecularReal> {
+    paos: DMatrix<R>,
     alive: Vec<usize>,
     owners: Vec<usize>,
     domains: Vec<Vec<usize>>,
 }
 
-fn build_spin_domains(
-    integrals: &MolecularIntegrals,
-    c: &DMatrix<f64>,
-    lmo: &DMatrix<f64>,
-    lmo_ao: &DMatrix<f64>,
+fn build_spin_domains<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    c: &DMatrix<R>,
+    lmo: &DMatrix<R>,
+    lmo_ao: &DMatrix<R>,
     occupied: usize,
     options: &Options,
-) -> SpinDomains {
+) -> SpinDomains<R> {
     let m = integrals.m();
     let n = lmo.ncols();
     let mut paos = c.transpose();
     for i in 0..occupied {
-        paos.row_mut(i).fill(0.);
+        paos.row_mut(i).fill(R::ZERO);
     }
-    let alive: Vec<_> = (0..m).filter(|&j| paos.column(j).norm() > 1e-8).collect();
+    let alive_norm = R::constant(1e-8);
+    let alive: Vec<_> = (0..m)
+        .filter(|&j| paos.column(j).norm() > alive_norm)
+        .collect();
     let paos = DMatrix::from_fn(m, alive.len(), |i, j| {
         paos[(i, alive[j])] / paos.column(alive[j]).norm()
     });
@@ -306,41 +337,45 @@ fn build_spin_domains(
         };
     }
     let g = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
-    let mut doi = DMatrix::<f64>::zeros(n, m);
+    let dv = R::constant(integrals.grid.index.dv());
+    let mut doi = DMatrix::<R>::zeros(n, m);
     if n > 0 {
         for start in (0..g).step_by(4096) {
             let size = (g - start).min(4096);
             let samples = DMatrix::from_fn(size, m, |i, j| {
-                integrals.orthonormal_samples.value(j * g + start + i)
+                R::constant(integrals.orthonormal_samples.value(j * g + start + i))
             });
             let local = (&samples * lmo_ao).map(|x| x * x);
             doi += local.transpose() * samples.map(|x| x * x) * dv;
         }
-        doi = doi.map(|x| x.max(0.).sqrt());
+        doi = doi.map(|x| R::larger(x, R::ZERO).root());
     }
     let populations = c * lmo;
+    let (domain_population, doi_cutoff) = (
+        R::constant(options.domain_population),
+        R::constant(options.doi_cutoff),
+    );
     let domains = (0..n)
         .map(|i| {
             let population: Vec<_> = (0..atoms)
                 .map(|atom| {
                     (0..m)
                         .filter(|&mu| integrals.basis.orbitals[mu].atom == atom)
-                        .map(|mu| populations[(mu, i)].powi(2))
-                        .sum::<f64>()
+                        .map(|mu| populations[(mu, i)] * populations[(mu, i)])
+                        .sum::<R>()
                 })
                 .collect();
             let largest = (0..atoms)
-                .max_by(|&a, &b| population[a].total_cmp(&population[b]))
+                .max_by(|&a, &b| population[a].total_order(population[b]))
                 .unwrap_or(0);
             (0..atoms)
                 .filter(|&atom| {
                     atom == largest
-                        || population[atom] >= options.domain_population
+                        || population[atom] >= domain_population
                         || alive
                             .iter()
                             .enumerate()
-                            .any(|(j, &mu)| owners[j] == atom && doi[(i, mu)] >= options.doi_cutoff)
+                            .any(|(j, &mu)| owners[j] == atom && doi[(i, mu)] >= doi_cutoff)
                 })
                 .collect()
         })
@@ -353,19 +388,23 @@ fn build_spin_domains(
     }
 }
 
-fn select_pnos(
-    q: &DMatrix<f64>,
-    eps_q: Vec<f64>,
-    fock: &DMatrix<f64>,
-    density: &DMatrix<f64>,
+type Pnos<R> = (DMatrix<R>, Vec<R>, DMatrix<R>, f64, Option<SpinPno<R>>);
+
+fn select_pnos<R: MolecularReal>(
+    q: &DMatrix<R>,
+    eps_q: Vec<R>,
+    fock: &DMatrix<R>,
+    density: &DMatrix<R>,
     pno_cutoff: f64,
-) -> Result<(DMatrix<f64>, Vec<f64>, DMatrix<f64>, f64, Option<SpinPno>)> {
+) -> Result<Pnos<R>> {
     let size = q.ncols();
-    let (occupations, vectors) = real_eigen((density + density.transpose()) * 0.5)?;
+    let half = R::constant(0.5);
+    let cutoff = R::constant(pno_cutoff);
+    let (occupations, vectors) = real_eigen((density + density.transpose()) * half)?;
     let mut keep: Vec<_> = occupations
         .iter()
         .enumerate()
-        .filter(|(_, v)| pno_cutoff == 0. || **v >= pno_cutoff)
+        .filter(|(_, v)| pno_cutoff == 0. || **v >= cutoff)
         .map(|(a, _)| a)
         .collect();
     if keep.is_empty() {
@@ -376,12 +415,12 @@ fn select_pnos(
         let min_kept = keep
             .iter()
             .map(|&a| occupations[a])
-            .fold(f64::INFINITY, f64::min);
+            .fold(R::constant(f64::INFINITY), R::smaller);
         let max_dropped = drop_idx
             .iter()
             .map(|&a| occupations[a])
-            .fold(f64::NEG_INFINITY, f64::max);
-        (min_kept - max_dropped).abs() / min_kept.abs().max(1e-12)
+            .fold(R::constant(f64::NEG_INFINITY), R::larger);
+        ((min_kept - max_dropped).mag() / R::larger(min_kept.mag(), R::constant(1e-12))).report()
     } else {
         f64::INFINITY
     };
@@ -409,20 +448,22 @@ fn select_pnos(
     Ok((pno, ep, transform, pno_gap, spin_pno))
 }
 
-pub(crate) fn closed_shell_state(
-    integrals: &MolecularIntegrals,
-    c: &DMatrix<f64>,
-    energies: &[f64],
-    o: usize,
-    frozen: &[usize],
-    options: &Options,
-) -> Result<(
-    ClosedShellLocalState,
-    DMatrix<f64>,
+type ClosedShellState<R> = (
+    ClosedShellLocalState<R>,
+    DMatrix<R>,
     usize,
     Vec<Vec<usize>>,
     Reservation,
-)> {
+);
+
+pub(crate) fn closed_shell_state<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    c: &DMatrix<R>,
+    energies: &[R],
+    o: usize,
+    frozen: &[usize],
+    options: &Options,
+) -> Result<ClosedShellState<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let v = m - o;
@@ -431,20 +472,27 @@ pub(crate) fn closed_shell_state(
             "local MP2 needs occupied/virtual orbitals and valid frozen indices",
         ));
     }
+    let width = std::mem::size_of::<R>();
     let correlated: Vec<_> = (0..o).filter(|i| !frozen.contains(i)).collect();
     let n = correlated.len();
     let np = n * (n + 1) / 2;
-    let memory = ctx.reserve(product(&[np.max(1), m, m, 8, 12])?)?;
+    let memory = ctx.reserve(product(&[np.max(1), m, m, width, 12])?)?;
     let _work = ctx.reserve(
-        product(&[4096, m, 8, 4])?
-            .checked_add(product(&[m, m, 8, 24])?)
+        product(&[4096, m, width, 4])?
+            .checked_add(product(&[m, m, width, 24])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
+    let (two, half) = (R::constant(2.), R::constant(0.5));
+    let coupling = R::constant(1e-6);
+    let guard = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
     let position = position_matrices(integrals, c)?;
     let (rotation, boys_centers, lmo, lmo_ao) = boys_orbitals(&position, c, &correlated)?;
     // The levels of the MP-type denominators: the occupied ones take `v_M` (a supercell).
-    let levels =
-        super::correlation::denominator_levels(energies, o, integrals.exchange_madelung()?);
+    let levels = super::correlation::denominator_levels(
+        energies,
+        o,
+        R::constant(integrals.exchange_madelung()?),
+    );
     let fock = DMatrix::from_diagonal(&nalgebra::DVector::from_vec(levels));
     let occupied_fock = lmo.transpose() * &fock * &lmo;
     let SpinDomains {
@@ -453,7 +501,7 @@ pub(crate) fn closed_shell_state(
         owners,
         domains,
     } = build_spin_domains(integrals, c, &lmo, &lmo_ao, o, options);
-    let eri = integrals.eri()?;
+    let eri = R::whole_eri(integrals)?;
     let mut pairs = Vec::new();
     let mut lookup = vec![usize::MAX; n * n];
     for i in 0..n {
@@ -465,22 +513,22 @@ pub(crate) fn closed_shell_state(
             let q = canonical_domain(&p)?;
             let (eps, vectors) = real_eigen(q.transpose() * &fock * &q)?;
             let q = q * vectors;
-            let ci = lmo_ao.columns(i, 1).map(|x| C64::new(x, 0.));
-            let cj = lmo_ao.columns(j, 1).map(|x| C64::new(x, 0.));
-            let cv = (c * &q).map(|x| C64::new(x, 0.));
+            let ci = lmo_ao.columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+            let cj = lmo_ao.columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+            let cv = (c * &q).map(|x| Complex::new(x, R::ZERO));
             let block = transform::four(ctx, &eri, [&ci, &cj, &cv, &cv])?;
             let size = q.ncols();
             let k = DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re);
             let denominator = |a: usize, b: usize| {
                 eps[a] + eps[b] - occupied_fock[(i, i)] - occupied_fock[(j, j)]
             };
-            if (0..size).any(|a| (0..size).any(|b| denominator(a, b).abs() < 1e-6)) {
+            if (0..size).any(|a| (0..size).any(|b| denominator(a, b).mag() < guard)) {
                 return Err(invalid("local MP2 denominator is below 1e-6 Ha"));
             }
             let t0_q = DMatrix::from_fn(size, size, |a, b| -k[(a, b)] / denominator(a, b));
-            let tt = &t0_q * 2. - t0_q.transpose();
+            let tt = &t0_q * two - t0_q.transpose();
             let density = (tt.transpose() * &t0_q + &tt * t0_q.transpose())
-                * (2. / if i == j { 2. } else { 1. });
+                * (two / if i == j { two } else { R::ONE });
             let (pno, ep, transform, pno_gap, spin_pno) =
                 select_pnos(&q, eps, &fock, &density, options.pno_cutoff)?;
             let k_pno = transform.transpose() * &k * &transform;
@@ -503,11 +551,12 @@ pub(crate) fn closed_shell_state(
             });
         }
     }
+    let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
     let mut converged = pairs.is_empty();
     for iteration in 0..200 {
         let mut next = Vec::new();
-        let mut largest = 0_f64;
+        let mut largest = R::ZERO;
         for pair in &pairs {
             let size = pair.eps.len();
             let mut residual = &pair.k
@@ -515,20 +564,20 @@ pub(crate) fn closed_shell_state(
                     (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
                 });
             for k in 0..n {
-                if occupied_fock[(pair.i, k)].abs() > 1e-6 {
+                if occupied_fock[(pair.i, k)].mag() > coupling {
                     let other = &pairs[lookup[k * n + pair.j]];
                     let s = pair.c.transpose() * &other.c;
                     residual -= (&s * amplitude(other, k, pair.j) * s.transpose())
                         * occupied_fock[(pair.i, k)];
                 }
-                if occupied_fock[(k, pair.j)].abs() > 1e-6 {
+                if occupied_fock[(k, pair.j)].mag() > coupling {
                     let other = &pairs[lookup[pair.i * n + k]];
                     let s = pair.c.transpose() * &other.c;
                     residual -= (&s * amplitude(other, pair.i, k) * s.transpose())
                         * occupied_fock[(k, pair.j)];
                 }
             }
-            largest = largest.max(residual.amax());
+            largest = R::larger(largest, largest_entry(&residual));
             next.push(
                 &pair.t
                     - DMatrix::from_fn(size, size, |a, b| {
@@ -543,7 +592,7 @@ pub(crate) fn closed_shell_state(
             pair.t = t;
         }
         iterations = iteration + 1;
-        if largest < options.amplitude_tolerance {
+        if largest < tolerance {
             converged = true;
             break;
         }
@@ -551,13 +600,13 @@ pub(crate) fn closed_shell_state(
     if !converged {
         return Err(invalid("coupled local MP2 amplitudes did not converge"));
     }
-    let mut energy = 0.;
-    let mut virtual_density = DMatrix::<f64>::zeros(m, m);
+    let mut energy = R::ZERO;
+    let mut virtual_density = DMatrix::<R>::zeros(m, m);
     for pair in &pairs {
-        energy += (if pair.i == pair.j { 1. } else { 2. })
+        energy += (if pair.i == pair.j { R::ONE } else { two })
             * pair
                 .k
-                .component_mul(&(&pair.t * 2. - pair.t.transpose()))
+                .component_mul(&(&pair.t * two - pair.t.transpose()))
                 .sum();
         for t in [
             Some(pair.t.clone()),
@@ -571,34 +620,34 @@ pub(crate) fn closed_shell_state(
         .flatten()
         {
             virtual_density +=
-                (&pair.c * ((&t * 2. - t.transpose()) * t.transpose()) * pair.c.transpose()) * 2.;
+                (&pair.c * ((&t * two - t.transpose()) * t.transpose()) * pair.c.transpose()) * two;
         }
     }
-    let mut occupied_density = DMatrix::<f64>::identity(o, o) * 2.;
+    let mut occupied_density = DMatrix::<R>::identity(o, o) * two;
     let local_density = DMatrix::from_fn(n, n, |i, j| {
-        let mut value = 0.;
+        let mut value = R::ZERO;
         for k in 0..n {
             let ik = &pairs[lookup[i * n + k]];
             let jk = &pairs[lookup[j * n + k]];
             let a = amplitude(ik, i, k);
             let b = amplitude(jk, j, k);
             let s = ik.c.transpose() * &jk.c;
-            value -= 2.
-                * (&a * 2. - a.transpose())
+            value -= two
+                * (&a * two - a.transpose())
                     .component_mul(&(&s * b * s.transpose()))
                     .sum();
         }
         value
     });
     let correction =
-        &rotation * ((&local_density + local_density.transpose()) * 0.5) * rotation.transpose();
+        &rotation * ((&local_density + local_density.transpose()) * half) * rotation.transpose();
     for i in 0..n {
         for j in 0..n {
             occupied_density[(correlated[i], correlated[j])] += correction[(i, j)];
         }
     }
     let virtual_density = virtual_density.view((o, o), (v, v)).into_owned();
-    let virtual_density = (&virtual_density + virtual_density.transpose()) * 0.5;
+    let virtual_density = (&virtual_density + virtual_density.transpose()) * half;
     let pno_gap = pairs
         .iter()
         .map(|p| p.pno_gap)
@@ -625,15 +674,65 @@ pub(crate) fn closed_shell_state(
     ))
 }
 
-pub fn calculate(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+/// The natural orbitals a local MP2 reports: the occupied density as is, the virtual block
+/// diagonalized with its largest occupation first.
+fn natural_orbitals<R: MolecularReal>(
+    ctx: &mandacaru_math::Context,
+    m: usize,
+    occupied: usize,
+    virtual_block: DMatrix<R>,
+    occupied_density: &DMatrix<R>,
+    correlation_energy: R,
+) -> Result<Mp2Result<R>> {
+    let v = m - occupied;
+    let (values, vectors) = real_eigen(virtual_block)?;
+    let mut transform = ctx.allocate::<R>(product(&[m, m])?)?;
+    for i in 0..m {
+        for j in 0..m {
+            transform.as_mut_slice()[i * m + j] = if i < occupied && j < occupied {
+                if i == j {
+                    R::ONE
+                } else {
+                    R::ZERO
+                }
+            } else if i >= occupied && j >= occupied {
+                vectors[(i - occupied, v - 1 - (j - occupied))]
+            } else {
+                R::ZERO
+            };
+        }
+    }
+    let mut density = ctx.allocate::<R>(product(&[occupied, occupied])?)?;
+    for i in 0..occupied {
+        for j in 0..occupied {
+            density.as_mut_slice()[i * occupied + j] = occupied_density[(i, j)];
+        }
+    }
+    let occupations: Vec<_> = (0..occupied).map(|i| occupied_density[(i, i)]).collect();
+    let values: Vec<_> = values.into_iter().rev().collect();
+    Ok(Mp2Result {
+        correlation_energy,
+        occupied_occupations: ctx.copy_slice(&occupations)?,
+        virtual_occupations: ctx.copy_slice(&values)?,
+        rotation: transform,
+        occupied_density: density,
+    })
+}
+
+pub fn calculate<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     frozen: &[usize],
     options: &Options,
-) -> Result<LocalResult> {
+) -> Result<LocalResult<R>> {
     integrals.require_hartree_fock_core()?;
     validate_options(options)?;
-    if reference.model_orbitals.iter().any(|x| x.im.abs() > 1e-10) {
+    let real_tolerance = raised_tolerance::<R>(1e-10, 64);
+    if reference
+        .model_orbitals
+        .iter()
+        .any(|x| x.im.mag() > real_tolerance)
+    {
         return Err(invalid("local MP2 requires real orbitals"));
     }
     if reference.method == mandacaru_models::spin::SpinRep::Unrestricted {
@@ -649,72 +748,55 @@ pub fn calculate(
     let ctx = &integrals.context;
     let m = integrals.m();
     let o = reference.particles[0];
-    let v = m - o;
     let c = reference.model_orbitals.map(|x| x.re);
     let (state, occupied_density, iterations, domains, memory) =
         closed_shell_state(integrals, &c, &reference.energies[0], o, frozen, options)?;
-    let (values, vectors) = real_eigen(state.virtual_density)?;
-    let mut transform = ctx.allocate::<f64>(product(&[m, m])?)?;
-    for i in 0..m {
-        for j in 0..m {
-            transform.as_mut_slice()[i * m + j] = if i < o && j < o {
-                f64::from(i == j)
-            } else if i >= o && j >= o {
-                vectors[(i - o, v - 1 - (j - o))]
-            } else {
-                0.
-            };
-        }
-    }
-    let mut density = ctx.allocate::<f64>(product(&[o, o])?)?;
-    for i in 0..o {
-        for j in 0..o {
-            density.as_mut_slice()[i * o + j] = occupied_density[(i, j)];
-        }
-    }
-    let occupations: Vec<_> = (0..o).map(|i| occupied_density[(i, i)]).collect();
-    let values: Vec<_> = values.into_iter().rev().collect();
+    let pno_counts = state.pairs.iter().map(|p| p.eps.len()).collect();
+    let mp2 = natural_orbitals(
+        ctx,
+        m,
+        o,
+        state.virtual_density,
+        &occupied_density,
+        state.correlation_energy,
+    )?;
     Ok(LocalResult {
-        mp2: Mp2Result {
-            correlation_energy: state.correlation_energy,
-            occupied_occupations: ctx.copy_slice(&occupations)?,
-            virtual_occupations: ctx.copy_slice(&values)?,
-            rotation: transform,
-            occupied_density: density,
-        },
-        pno_counts: state.pairs.iter().map(|p| p.eps.len()).collect(),
+        mp2,
+        pno_counts,
         iterations,
         domains,
         _memory: memory,
     })
 }
 
-pub(crate) struct AbPair {
+pub(crate) struct AbPair<R: MolecularReal = f64> {
     pub i: usize,
     pub j: usize,
-    pub ca: DMatrix<f64>,
-    pub cb: DMatrix<f64>,
-    pub eps_a: Vec<f64>,
-    pub eps_b: Vec<f64>,
-    pub k: DMatrix<f64>,
-    pub t: DMatrix<f64>,
+    pub ca: DMatrix<R>,
+    pub cb: DMatrix<R>,
+    pub eps_a: Vec<R>,
+    pub eps_b: Vec<R>,
+    pub k: DMatrix<R>,
+    pub t: DMatrix<R>,
     pub pno_gap: f64,
-    pub pno_resp: Option<AbPnoResponse>,
+    pub pno_resp: Option<AbPnoResponse<R>>,
 }
 
-pub(crate) fn open_shell_state(
-    integrals: &MolecularIntegrals,
-    v_mat: &DMatrix<f64>,
-    nocc: [usize; 2],
-    frozen: &[usize],
-    options: &Options,
-) -> Result<(
-    OpenShellLocalState,
-    DMatrix<f64>,
+type OpenShellState<R> = (
+    OpenShellLocalState<R>,
+    DMatrix<R>,
     usize,
     Vec<Vec<usize>>,
     Reservation,
-)> {
+);
+
+pub(crate) fn open_shell_state<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    v_mat: &DMatrix<R>,
+    nocc: [usize; 2],
+    frozen: &[usize],
+    options: &Options,
+) -> Result<OpenShellState<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let (na, nb) = (nocc[0], nocc[1]);
@@ -724,27 +806,32 @@ pub(crate) fn open_shell_state(
             "open-shell local MP2 needs occupied/virtual orbitals and valid frozen indices",
         ));
     }
+    let width = std::mem::size_of::<R>();
     let correlated: [Vec<usize>; 2] = [
         (0..na).filter(|i| !frozen.contains(i)).collect(),
         (0..nb).filter(|i| !frozen.contains(i)).collect(),
     ];
     let (n0, n1) = (correlated[0].len(), correlated[1].len());
     let np = n0 * n0.saturating_sub(1) / 2 + n1 * n1.saturating_sub(1) / 2 + n0 * n1;
-    let memory = ctx.reserve(product(&[np.max(1), m, m, 8, 12])?)?;
+    let memory = ctx.reserve(product(&[np.max(1), m, m, width, 12])?)?;
     let _work = ctx.reserve(
-        product(&[4096, m, 8, 4])?
-            .checked_add(product(&[m, m, 8, 32])?)
+        product(&[4096, m, width, 4])?
+            .checked_add(product(&[m, m, width, 32])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
+    let half = R::constant(0.5);
+    let coupling = R::constant(1e-6);
+    let guard = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
+    let singles_guard = raised_tolerance::<R>(1e-10, 64);
     let h = DMatrix::from_row_slice(m, m, integrals.one.as_slice());
-    let eri = integrals.eri()?;
+    let eri = R::whole_eri(integrals)?;
     let density = |n: usize| {
         let cols = v_mat.columns(0, n);
         cols * cols.transpose()
     };
     let (d_a, d_b) = (density(na), density(nb));
     let (coulomb, _) = super::scf::real_jk(&eri, m, &(&d_a + &d_b));
-    let shift = integrals.exchange_madelung()?;
+    let shift = R::constant(integrals.exchange_madelung()?);
     let position = position_matrices(integrals, v_mat)?;
 
     let mut focks = Vec::with_capacity(2);
@@ -754,16 +841,16 @@ pub(crate) fn open_shell_state(
     let mut lmos = Vec::with_capacity(2);
     let mut lmo_aos = Vec::with_capacity(2);
     let mut spin_domains = Vec::with_capacity(2);
-    let mut singles: [Option<SinglesBlock>; 2] = [None, None];
-    let mut singles_energy = 0.;
-    let mut virtual_density = DMatrix::<f64>::zeros(m, m);
-    let mut occ_singles = [DMatrix::<f64>::zeros(m, m), DMatrix::<f64>::zeros(m, m)];
+    let mut singles: [Option<SinglesBlock<R>>; 2] = [None, None];
+    let mut singles_energy = R::ZERO;
+    let mut virtual_density = DMatrix::<R>::zeros(m, m);
+    let mut occ_singles = [DMatrix::<R>::zeros(m, m), DMatrix::<R>::zeros(m, m)];
 
     for (s, &o_s) in nocc.iter().enumerate() {
         let d_s = if s == 0 { &d_a } else { &d_b };
         let (_, exchange) = super::scf::real_jk(&eri, m, d_s);
         let fock = v_mat.tr_mul(&(&h + &coulomb - exchange)) * v_mat;
-        let fock = (&fock + fock.transpose()) * 0.5;
+        let fock = (&fock + fock.transpose()) * half;
         let mut fock_shifted = fock.clone();
         for i in 0..o_s {
             fock_shifted[(i, i)] += shift;
@@ -772,32 +859,28 @@ pub(crate) fn open_shell_state(
         let n_s = corr.len();
         if n_s > 0 {
             let f_oo = DMatrix::from_fn(n_s, n_s, |i, j| fock[(corr[i], corr[j])]);
-            let (e_occ, u_occ) = real_eigen((&f_oo + f_oo.transpose()) * 0.5)?;
+            let (e_occ, u_occ) = real_eigen((&f_oo + f_oo.transpose()) * half)?;
             let occ_s = DMatrix::from_fn(m, n_s, |p, i| {
                 corr.iter()
                     .position(|&idx| idx == p)
-                    .map_or(0., |k| u_occ[(k, i)])
+                    .map_or(R::ZERO, |k| u_occ[(k, i)])
             });
             let v_s = m - o_s;
             let f_vv = fock.view((o_s, o_s), (v_s, v_s)).into_owned();
-            let (e_vir, u_vir) = real_eigen((&f_vv + f_vv.transpose()) * 0.5)?;
-            let vir_s = DMatrix::from_fn(
-                m,
-                v_s,
-                |p, a| {
-                    if p >= o_s {
-                        u_vir[(p - o_s, a)]
-                    } else {
-                        0.
-                    }
-                },
-            );
+            let (e_vir, u_vir) = real_eigen((&f_vv + f_vv.transpose()) * half)?;
+            let vir_s = DMatrix::from_fn(m, v_s, |p, a| {
+                if p >= o_s {
+                    u_vir[(p - o_s, a)]
+                } else {
+                    R::ZERO
+                }
+            });
             let f_ov = occ_s.transpose() * &fock * &vir_s;
-            let mut t1 = DMatrix::<f64>::zeros(n_s, v_s);
+            let mut t1 = DMatrix::<R>::zeros(n_s, v_s);
             for i in 0..n_s {
                 for a in 0..v_s {
                     let denom = e_occ[i] + shift - e_vir[a];
-                    if denom.abs() < 1e-10 {
+                    if denom.mag() < singles_guard {
                         return Err(invalid(
                             "open-shell local MP2 singles denominator is below 1e-10 Ha",
                         ));
@@ -828,7 +911,7 @@ pub(crate) fn open_shell_state(
         lmo_aos.push(lmo_ao);
     }
 
-    let mut same_pairs: [Vec<Pair>; 2] = [Vec::new(), Vec::new()];
+    let mut same_pairs: [Vec<Pair<R>>; 2] = [Vec::new(), Vec::new()];
     let mut same_lookup: [Vec<usize>; 2] = [vec![usize::MAX; n0 * n0], vec![usize::MAX; n1 * n1]];
     for s in 0..2 {
         let n_s = correlated[s].len();
@@ -847,16 +930,16 @@ pub(crate) fn open_shell_state(
                 let q = canonical_domain(&p)?;
                 let (eps, vectors) = real_eigen(q.transpose() * fock * &q)?;
                 let q = q * vectors;
-                let ci = lmo_aos[s].columns(i, 1).map(|x| C64::new(x, 0.));
-                let cj = lmo_aos[s].columns(j, 1).map(|x| C64::new(x, 0.));
-                let cv = (v_mat * &q).map(|x| C64::new(x, 0.));
+                let ci = lmo_aos[s].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+                let cj = lmo_aos[s].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+                let cv = (v_mat * &q).map(|x| Complex::new(x, R::ZERO));
                 let block = transform::four(ctx, &eri, [&ci, &cj, &cv, &cv])?;
                 let size = q.ncols();
                 let k = DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re);
                 let k_anti = &k - k.transpose();
                 let denominator =
                     |a: usize, b: usize| eps[a] + eps[b] - occ_f[(i, i)] - occ_f[(j, j)];
-                if (0..size).any(|a| (0..size).any(|b| denominator(a, b).abs() < 1e-6)) {
+                if (0..size).any(|a| (0..size).any(|b| denominator(a, b).mag() < guard)) {
                     return Err(invalid("local MP2 denominator is below 1e-6 Ha"));
                 }
                 let t0_q = DMatrix::from_fn(size, size, |a, b| -k_anti[(a, b)] / denominator(a, b));
@@ -864,7 +947,7 @@ pub(crate) fn open_shell_state(
                 let (pno, ep, transform, pno_gap, spin_pno) =
                     select_pnos(&q, eps, fock, &density, options.pno_cutoff)?;
                 let k_pno = transform.transpose() * &k_anti * &transform;
-                let k_pno = (&k_pno - k_pno.transpose()) * 0.5;
+                let k_pno = (&k_pno - k_pno.transpose()) * half;
                 let size = pno.ncols();
                 let t = DMatrix::from_fn(size, size, |a, b| {
                     -k_pno[(a, b)] / (ep[a] + ep[b] - occ_f[(i, i)] - occ_f[(j, j)])
@@ -914,17 +997,17 @@ pub(crate) fn open_shell_state(
             let (eps_b, vb) = real_eigen(qb.transpose() * &focks[1] * &qb)?;
             let qa = qa * va;
             let qb = qb * vb;
-            let ci = lmo_aos[0].columns(i, 1).map(|x| C64::new(x, 0.));
-            let cj = lmo_aos[1].columns(j, 1).map(|x| C64::new(x, 0.));
-            let cva = (v_mat * &qa).map(|x| C64::new(x, 0.));
-            let cvb = (v_mat * &qb).map(|x| C64::new(x, 0.));
+            let ci = lmo_aos[0].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+            let cj = lmo_aos[1].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+            let cva = (v_mat * &qa).map(|x| Complex::new(x, R::ZERO));
+            let cvb = (v_mat * &qb).map(|x| Complex::new(x, R::ZERO));
             let block = transform::four(ctx, &eri, [&ci, &cj, &cva, &cvb])?;
             let (sa, sb) = (qa.ncols(), qb.ncols());
             let k = DMatrix::from_fn(sa, sb, |a, b| block.as_slice()[a * sb + b].re);
             let denom = |a: usize, b: usize| {
                 eps_a[a] + eps_b[b] - occupied_focks[0][(i, i)] - occupied_focks[1][(j, j)]
             };
-            if (0..sa).any(|a| (0..sb).any(|b| denom(a, b).abs() < 1e-6)) {
+            if (0..sa).any(|a| (0..sb).any(|b| denom(a, b).mag() < guard)) {
                 return Err(invalid("local MP2 denominator is below 1e-6 Ha"));
             }
             let t0_q = DMatrix::from_fn(sa, sb, |a, b| -k[(a, b)] / denom(a, b));
@@ -980,11 +1063,12 @@ pub(crate) fn open_shell_state(
         }
     }
 
+    let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
     let mut converged = same_pairs[0].is_empty() && same_pairs[1].is_empty() && ab_pairs.is_empty();
     for iteration in 0..200 {
-        let mut largest = 0_f64;
-        let mut next_same: [Vec<DMatrix<f64>>; 2] = [Vec::new(), Vec::new()];
+        let mut largest = R::ZERO;
+        let mut next_same: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
         for s in 0..2 {
             let n_s = correlated[s].len();
             let occ_f = &occupied_focks[s];
@@ -995,14 +1079,14 @@ pub(crate) fn open_shell_state(
                         (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
                     });
                 for k in 0..n_s {
-                    if k != pair.j && occ_f[(pair.i, k)].abs() > 1e-6 {
+                    if k != pair.j && occ_f[(pair.i, k)].mag() > coupling {
                         let other = &same_pairs[s][same_lookup[s][k * n_s + pair.j]];
                         let s_ov = pair.c.transpose() * &other.c;
                         residual -=
                             (&s_ov * same_spin_amplitude(other, k, pair.j) * s_ov.transpose())
                                 * occ_f[(pair.i, k)];
                     }
-                    if k != pair.i && occ_f[(k, pair.j)].abs() > 1e-6 {
+                    if k != pair.i && occ_f[(k, pair.j)].mag() > coupling {
                         let other = &same_pairs[s][same_lookup[s][pair.i * n_s + k]];
                         let s_ov = pair.c.transpose() * &other.c;
                         residual -=
@@ -1010,7 +1094,7 @@ pub(crate) fn open_shell_state(
                                 * occ_f[(k, pair.j)];
                     }
                 }
-                largest = largest.max(residual.amax());
+                largest = R::larger(largest, largest_entry(&residual));
                 next_same[s].push(
                     &pair.t
                         - DMatrix::from_fn(size, size, |a, b| {
@@ -1030,7 +1114,7 @@ pub(crate) fn open_shell_state(
                     (pair.eps_a[a] + pair.eps_b[b]) * pair.t[(a, b)]
                 });
             for k in 0..n0 {
-                if occupied_focks[0][(pair.i, k)].abs() > 1e-6 {
+                if occupied_focks[0][(pair.i, k)].mag() > coupling {
                     let other = &ab_pairs[ab_lookup[k * n1 + pair.j]];
                     let s_a = pair.ca.transpose() * &other.ca;
                     let s_b = pair.cb.transpose() * &other.cb;
@@ -1039,7 +1123,7 @@ pub(crate) fn open_shell_state(
                 }
             }
             for k in 0..n1 {
-                if occupied_focks[1][(k, pair.j)].abs() > 1e-6 {
+                if occupied_focks[1][(k, pair.j)].mag() > coupling {
                     let other = &ab_pairs[ab_lookup[pair.i * n1 + k]];
                     let s_a = pair.ca.transpose() * &other.ca;
                     let s_b = pair.cb.transpose() * &other.cb;
@@ -1047,7 +1131,7 @@ pub(crate) fn open_shell_state(
                         (&s_a * &other.t * s_b.transpose()) * occupied_focks[1][(k, pair.j)];
                 }
             }
-            largest = largest.max(residual.amax());
+            largest = R::larger(largest, largest_entry(&residual));
             next_ab.push(
                 &pair.t
                     - DMatrix::from_fn(sa, sb, |a, b| {
@@ -1060,14 +1144,14 @@ pub(crate) fn open_shell_state(
         }
         for s in 0..2 {
             for (pair, t) in same_pairs[s].iter_mut().zip(next_same[s].drain(..)) {
-                pair.t = (&t - t.transpose()) * 0.5;
+                pair.t = (&t - t.transpose()) * half;
             }
         }
         for (pair, t) in ab_pairs.iter_mut().zip(next_ab) {
             pair.t = t;
         }
         iterations = iteration + 1;
-        if largest < options.amplitude_tolerance {
+        if largest < tolerance {
             converged = true;
             break;
         }
@@ -1081,7 +1165,7 @@ pub(crate) fn open_shell_state(
     let mut energy = singles_energy;
     for s in 0..2 {
         for pair in &same_pairs[s] {
-            energy += 0.5 * pair.k.component_mul(&pair.t).sum();
+            energy += half * pair.k.component_mul(&pair.t).sum();
             virtual_density += &pair.c * (&pair.t * pair.t.transpose()) * pair.c.transpose();
         }
     }
@@ -1091,9 +1175,9 @@ pub(crate) fn open_shell_state(
         virtual_density += &pair.cb * (pair.t.transpose() * &pair.t) * pair.cb.transpose();
     }
 
-    let mut occupied_density = DMatrix::<f64>::zeros(high, high);
+    let mut occupied_density = DMatrix::<R>::zeros(high, high);
     for p in 0..high {
-        let ref_occ = if p < low { 2. } else { 1. };
+        let ref_occ = if p < low { R::constant(2.) } else { R::ONE };
         occupied_density[(p, p)] = ref_occ;
     }
     for s in 0..2 {
@@ -1110,7 +1194,7 @@ pub(crate) fn open_shell_state(
             continue;
         }
         let local_density = DMatrix::from_fn(n_s, n_s, |i, j| {
-            let mut value = 0.;
+            let mut value = R::ZERO;
             for k in 0..n_s {
                 if k != i && k != j {
                     let ik = &same_pairs[s][same_lookup[s][i * n_s + k]];
@@ -1118,7 +1202,7 @@ pub(crate) fn open_shell_state(
                     let a = same_spin_amplitude(ik, i, k);
                     let b = same_spin_amplitude(jk, j, k);
                     let s_ov = ik.c.transpose() * &jk.c;
-                    value -= 0.5 * a.component_mul(&(&s_ov * b * s_ov.transpose())).sum();
+                    value -= half * a.component_mul(&(&s_ov * b * s_ov.transpose())).sum();
                 }
             }
             if s == 0 {
@@ -1141,7 +1225,7 @@ pub(crate) fn open_shell_state(
             value
         });
         let correction = &rotations[s]
-            * ((&local_density + local_density.transpose()) * 0.5)
+            * ((&local_density + local_density.transpose()) * half)
             * rotations[s].transpose();
         for i in 0..n_s {
             for j in 0..n_s {
@@ -1150,19 +1234,13 @@ pub(crate) fn open_shell_state(
         }
     }
 
-    let virtual_density = (&virtual_density + virtual_density.transpose()) * 0.5;
+    let virtual_density = (&virtual_density + virtual_density.transpose()) * half;
     let pno_gap = same_pairs[0]
         .iter()
         .chain(&same_pairs[1])
         .map(|p| p.pno_gap)
         .chain(ab_pairs.iter().map(|p| p.pno_gap))
         .fold(f64::INFINITY, f64::min);
-    let mut pno_counts: Vec<usize> = same_pairs[0]
-        .iter()
-        .chain(&same_pairs[1])
-        .map(|p| p.eps.len())
-        .collect();
-    pno_counts.extend(ab_pairs.iter().map(|p| p.eps_a.len().max(p.eps_b.len())));
     let mut domains = spin_domains[0].domains.clone();
     domains.extend(spin_domains[1].domains.clone());
     let mem_state = ctx.reserve(0)?;
@@ -1192,17 +1270,18 @@ pub(crate) fn open_shell_state(
     ))
 }
 
-fn calculate_open_shell(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+fn calculate_open_shell<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     frozen: &[usize],
     options: &Options,
-) -> Result<LocalResult> {
+) -> Result<LocalResult<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let nocc = reference.particles;
     let high = nocc[0].max(nocc[1]);
     let v = m - high;
+    let half = R::constant(0.5);
     let v_mat = reference.model_orbitals.map(|x| x.re);
     let (state, occupied_density, iterations, domains, memory) =
         open_shell_state(integrals, &v_mat, nocc, frozen, options)?;
@@ -1210,27 +1289,6 @@ fn calculate_open_shell(
         .virtual_density
         .view((high, high), (v, v))
         .into_owned();
-    let (values, vectors) = real_eigen((&virtual_block + virtual_block.transpose()) * 0.5)?;
-    let mut transform = ctx.allocate::<f64>(product(&[m, m])?)?;
-    for i in 0..m {
-        for j in 0..m {
-            transform.as_mut_slice()[i * m + j] = if i < high && j < high {
-                f64::from(i == j)
-            } else if i >= high && j >= high {
-                vectors[(i - high, v - 1 - (j - high))]
-            } else {
-                0.
-            };
-        }
-    }
-    let mut density = ctx.allocate::<f64>(product(&[high, high])?)?;
-    for i in 0..high {
-        for j in 0..high {
-            density.as_mut_slice()[i * high + j] = occupied_density[(i, j)];
-        }
-    }
-    let occupations: Vec<_> = (0..high).map(|i| occupied_density[(i, i)]).collect();
-    let values: Vec<_> = values.into_iter().rev().collect();
     let mut pno_counts: Vec<usize> = state.same_pairs[0]
         .iter()
         .chain(&state.same_pairs[1])
@@ -1242,14 +1300,16 @@ fn calculate_open_shell(
             .iter()
             .map(|p| p.eps_a.len().max(p.eps_b.len())),
     );
+    let mp2 = natural_orbitals(
+        ctx,
+        m,
+        high,
+        (&virtual_block + virtual_block.transpose()) * half,
+        &occupied_density,
+        state.correlation_energy,
+    )?;
     Ok(LocalResult {
-        mp2: Mp2Result {
-            correlation_energy: state.correlation_energy,
-            occupied_occupations: ctx.copy_slice(&occupations)?,
-            virtual_occupations: ctx.copy_slice(&values)?,
-            rotation: transform,
-            occupied_density: density,
-        },
+        mp2,
         pno_counts,
         iterations,
         domains,

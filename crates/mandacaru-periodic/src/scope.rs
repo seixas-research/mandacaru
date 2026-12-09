@@ -18,7 +18,7 @@
 use crate::gradient::scf::{is_reduced, reduced_mesh, request, require_hubbard_hybrid_scope};
 use crate::gradient::Request;
 use crate::Crystal;
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{Error, Real, Result};
 use mandacaru_models::hubbard_request::Use;
 
 /// The derivative a scope is asked for.
@@ -46,16 +46,16 @@ impl Derivative {
 }
 
 /// Refuses a crystal whose analytic forces the engine does not differentiate (module docs).
-pub fn forces(c: &Crystal) -> Result<()> {
+pub fn forces<R: Real>(c: &Crystal<R>) -> Result<()> {
     require(c, Derivative::Force)
 }
 
 /// Refuses a crystal whose analytic stress the engine does not differentiate (module docs).
-pub fn stress(c: &Crystal) -> Result<()> {
+pub fn stress<R: Real>(c: &Crystal<R>) -> Result<()> {
     require(c, Derivative::Stress)
 }
 
-fn require(c: &Crystal, derivative: Derivative) -> Result<()> {
+fn require<R: Real>(c: &Crystal<R>, derivative: Derivative) -> Result<()> {
     check_request(&request(c), derivative)?;
     require_hubbard_hybrid_scope(c, derivative.hubbard_scope())?;
     if c.screened_exchange()?.is_some() && c.hybrid.is_none() {

@@ -10,6 +10,8 @@
 //! arithmetic (plain `f64`, dual numbers, series, the twenty-slope jet of the meta-GGA) only
 //! applies it to its value and slopes.
 
+use mandacaru_math::Real;
+
 /// The relative size (of `n`) of a frame density `(n -+ |m|) / 2` around zero that is round-off,
 /// not a density.
 ///
@@ -85,8 +87,8 @@ pub(crate) enum Clamp {
 impl Clamp {
     /// The branch of `value` clamped at zero, with `noise >= 0` the band below zero that is
     /// round-off.
-    pub(crate) fn of(value: f64, noise: f64) -> Self {
-        if value >= 0. {
+    pub(crate) fn of<T: Real>(value: T, noise: T) -> Self {
+        if value >= T::ZERO {
             Self::Open
         } else if value >= -noise {
             Self::Rounded
@@ -101,10 +103,10 @@ impl Clamp {
     /// `Open`, below it `Cut`. A kinetic density keeps [`Self::of`], which leaves a tiny positive
     /// value as it is: the kinetic functional is smooth through `tau = 0`, while the density
     /// slope is not.
-    pub(crate) fn of_density(value: f64, noise: f64) -> Self {
-        if value.abs() <= noise {
+    pub(crate) fn of_density<T: Real>(value: T, noise: T) -> Self {
+        if value.mag() <= noise {
             Self::Rounded
-        } else if value > 0. {
+        } else if value > T::ZERO {
             Self::Open
         } else {
             Self::Cut

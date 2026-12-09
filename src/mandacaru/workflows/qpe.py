@@ -114,7 +114,8 @@ def qpe_memory_estimate(
     ``dense`` says whether the Hamiltonian will be diagonalized densely
     (``None``: the module's own rule, :data:`DENSE_LIMIT_QUBITS`).
     ``precision`` sets the bytes of one stored amplitude (16 for ``"float64"``,
-    8 for ``"float32"``); the dense unitary of a small system stays complex128.
+    8 for ``"float32"``); the dense unitary of a small system holds amplitudes of the same
+    precision.
     """
     state_dtype(precision)
     n, t = (int(n_system), int(n_evaluation))
@@ -314,10 +315,13 @@ class QuantumPhaseEstimation:
     precision : {"float64", "float32"}
         Storage of the ``2^(n+t)`` simulated state: ``complex128`` (default)
         or ``complex64``. The Hamiltonian coefficients, the evaluation phases,
-        the energies, the FFT lines and every probability sum stay float64;
-        the dense eigendecomposition of a small system (``n <= 12``) is
-        float64 as well. The memory estimate counts 8 bytes per stored
-        amplitude for ``"float32"``. Anything else raises ``ValueError``.
+        the FFT lines, every probability sum and the dense eigendecomposition
+        of a small system (``n <= 12``) are of that precision as well, so a
+        long evaluation register at float32 reads its probabilities to
+        about ``2^t`` float32 epsilons (the phase of the highest power turns
+        an eigenvalue rounding ``2^t`` times). The memory estimate counts 8
+        bytes per stored amplitude, and 8 per entry of the dense unitary, for
+        ``"float32"``. Anything else raises ``ValueError``.
     verbose : bool
         Print the memory estimate and the result summary.
     """

@@ -449,11 +449,60 @@ impl<R: MolecularReal> Eri<R> {
         })
     }
 }
+impl Eri<f64> {
+    /// A translation-orbit base (`Eri::Translated`) of the supercell engine, whose columns are
+    /// float64, with its factors and residual rounded once into the scalar `R`.
+    pub(crate) fn rounded_translated<R: MolecularReal>(self, ctx: &Context) -> Result<Eri<R>> {
+        match self {
+            Self::Translated {
+                m,
+                stored,
+                factors,
+                translations,
+                columns,
+                residual,
+                pivots,
+                kept,
+            } => {
+                let mut rounded = ctx.allocate::<R>(factors.as_slice().len())?;
+                for (to, from) in rounded.as_mut_slice().iter_mut().zip(factors.as_slice()) {
+                    *to = R::constant(*from);
+                }
+                Ok(Eri::Translated {
+                    m,
+                    stored,
+                    factors: rounded,
+                    translations,
+                    columns,
+                    residual: residual.map(R::constant),
+                    pivots,
+                    kept,
+                })
+            }
+            _ => Err(invalid(
+                "only a translation-orbit base is rounded into the scalar of the calculation",
+            )),
+        }
+    }
+}
 impl Eri<f32> {
     /// The factors of a float32 Cholesky base under the float64 interface of the routes that are
     /// not generic in the scalar yet (the factors stay float32; only the residual is widened).
     pub(crate) fn into_float64(self) -> Result<Eri<f64>> {
         match self {
+            Self::Augmented {
+                m,
+                base,
+                correction,
+            } => Ok(Eri::Augmented {
+                m,
+                base: Arc::new(
+                    Arc::try_unwrap(base)
+                        .map_err(|_| invalid("a shared Coulomb base is not carried to float64"))?
+                        .into_float64()?,
+                ),
+                correction,
+            }),
             Self::Cholesky {
                 m,
                 rank,
@@ -476,8 +525,8 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     pub geometry: Geometry,
     pub grid: SpatialGrid,
     pub basis: Basis,
-    pub samples: RealSamples,
-    pub orthonormal_samples: RealSamples,
+    pub samples: Arc<RealSamples>,
+    pub orthonormal_samples: Arc<RealSamples>,
     pub overlap: Buffer<R>,
     pub kinetic: Buffer<R>,
     pub potential: Buffer<R>,
@@ -493,7 +542,7 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     pub kinetic_method: String,
     pub overlap_min: R,
     pub resolution_ratios: Vec<R>,
-    pub corrections: Option<MolecularCorrections>,
+    pub corrections: Option<Arc<MolecularCorrections>>,
     pub paw_setup: Option<Arc<crate::paw::Setup>>,
     /// The Born-von Karman supercell this Hamiltonian describes, when the grid is periodic
     /// (`molecular::periodic`); `None` for a molecule.
@@ -504,6 +553,10 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     /// The PAW-LCAO supercell this Hamiltonian was built from (`molecular::periodic::paw`);
     /// `None` for every other kind.
     pub paw_supercell: Option<Arc<PawSupercellSource>>,
+    /// TEMPORARY (the float32 bridge, `integrals/widen.rs`): the float32 integrals these were
+    /// widened from, whose Coulomb factors this object takes over instead of factoring again.
+    /// Deleted with the bridge once every consumer is generic in the scalar.
+    seed: Mutex<Option<Arc<MolecularIntegrals<f32>>>>,
     /// A molecule's spin-orbit term in the orthonormal frame (`spinor_dft::spin_orbit_term`), formed
     /// on its first use: it depends on the geometry and the basis alone, which these integrals fix
     /// (a supercell's folded term is in `paw_supercell`).
@@ -512,11 +565,13 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
 }
 mod cholesky;
 mod grid;
+pub(crate) mod seam;
+mod widen;
 pub use cholesky::{cholesky_by_translation_orbits, cholesky_from_columns};
+pub(crate) use grid::Factorization;
 pub(super) use grid::{cholesky_from_grid, laplacian_of, PeriodicElectrostatics};
 use grid::{exact_kinetic, stored_kinetic, ExactBlocks};
 pub use grid::{pair_integrals, PawSupercellSource};
-pub(crate) use grid::{Factorization, GridPoisson};
 
 impl MolecularIntegrals {
     /// Rebuild on the same fixed integration grid with the same basis recipe
@@ -574,29 +629,16 @@ impl MolecularIntegrals {
             )
         })
     }
-    pub fn has_eri(&self) -> bool {
-        self.eri.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
-    /// Keep the same low-rank Coulomb approximation while differentiating a
-    /// geometry. Fresh calculations continue to select their own pivots.
-    pub fn at_geometry_with_fixed_pivots(&self, geometry: Geometry) -> Result<Self> {
-        let source = self.eri()?;
-        let plan = source
-            .pivots()
-            .ok_or_else(|| invalid("geometry response needs a Coulomb factorization"))?;
-        let mut rebuilt = self.at_geometry(geometry)?;
-        let mut pivots = self.context.allocate::<usize>(plan.len())?;
-        pivots.as_mut_slice().copy_from_slice(plan);
-        rebuilt.fixed_pivots = Some(pivots);
-        rebuilt.fixed_kept = source.kept().map(<[usize]>::to_vec);
-        Ok(rebuilt)
-    }
     /// Build Coulomb factors only when a solver or Hamiltonian asks for them.
     /// Failed allocations do not poison the cache and can be retried.
     pub fn eri(&self) -> Result<Arc<Eri>> {
         let mut cache = self.eri.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(value) = cache.as_ref() {
             return Ok(value.clone());
+        }
+        if let Some(factors) = self.eri_from_seed()? {
+            *cache = Some(factors.clone());
+            return Ok(factors);
         }
         if let Some(source) = &self.paw_supercell {
             let fixed =
@@ -607,13 +649,22 @@ impl MolecularIntegrals {
                         "fixed Coulomb pivots of a supercell need the kept counts of their orbits",
                     )),
                 };
-            let base = Arc::new(cholesky_by_translation_orbits(
+            let mut base = cholesky_by_translation_orbits(
                 &self.context,
                 source.columns.as_ref(),
                 &source.translations,
                 self.cholesky_tolerance,
                 fixed,
-            )?);
+            )?;
+            // The factors of a float32 calculation are held to float32: rounded once.
+            if let (Eri::Translated { factors, .. }, Precision::Float32) =
+                (&mut base, self.precision())
+            {
+                for value in factors.as_mut_slice() {
+                    *value = f64::from(*value as f32);
+                }
+            }
+            let base = Arc::new(base);
             let factors = Arc::new(Eri::Augmented {
                 m: self.m(),
                 base,
@@ -656,6 +707,10 @@ impl MolecularIntegrals {
         *cache = Some(factors.clone());
         Ok(factors)
     }
+}
+
+/// The particle counts of a calculation: the electrons and the moment, whatever the scalar.
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// [`Self::particles`] from the initial magnetic moment of each atom (their sum is the
     /// total moment).
     pub fn particles_from_moments(
@@ -715,8 +770,9 @@ impl MolecularIntegrals {
     }
     /// Nuclear repulsion plus the Madelung term for `electrons` (identical to `self.nuclear` for
     /// a neutral cell or an isolated molecule; for a charged periodic supercell, replaces
-    /// `0.5 * N_neutral * v_M` with `0.5 * electrons * v_M`).
-    pub fn nuclear_for(&self, electrons: usize) -> f64 {
+    /// `0.5 * N_neutral * v_M` with `0.5 * electrons * v_M`). The shift is a geometry constant,
+    /// formed in float64 and rounded once into `R`.
+    pub fn nuclear_for(&self, electrons: usize) -> R {
         if self.supercell.is_none() {
             return self.nuclear;
         }
@@ -725,7 +781,7 @@ impl MolecularIntegrals {
             return self.nuclear;
         }
         let v_m = 2. * self.madelung / neutral as f64;
-        self.nuclear + 0.5 * (electrons as f64 - neutral as f64) * v_m
+        self.nuclear + R::constant(0.5 * (electrons as f64 - neutral as f64) * v_m)
     }
     /// `v_M` (Hartree): the exchange's dropped `G = 0` term of a periodic Hamiltonian (an HAO or
     /// PAW-LCAO supercell), the Madelung constant of its own lattice; zero for a molecule. The
@@ -733,6 +789,7 @@ impl MolecularIntegrals {
     /// not move), so MP-type denominators add `v_M` to the occupied levels
     /// ([`super::correlation::natural_orbitals`]); the stored levels, the Fock and every orbital
     /// Hessian (A + B, CPHF, z-vector) keep it, where it cancels against the `+v_M` of `(ab|ij)`.
+    /// A geometry constant, held in float64 and rounded once into the scalar `R` of a model.
     pub fn exchange_madelung(&self) -> Result<f64> {
         use super::periodic::paw::HamiltonianKind;
         match self.kind() {
@@ -742,82 +799,38 @@ impl MolecularIntegrals {
             HamiltonianKind::PawMolecule | HamiltonianKind::AllElectronMolecule => Ok(0.),
         }
     }
-    /// Where this Hamiltonian comes from: the one seam the routes that differ by kind dispatch on.
-    pub fn kind(&self) -> super::periodic::paw::HamiltonianKind {
-        use super::periodic::paw::HamiltonianKind;
-        match (&self.paw_supercell, &self.supercell, &self.paw_setup) {
-            (Some(_), _, _) => HamiltonianKind::PawSupercell,
-            (None, Some(_), _) => HamiltonianKind::Hao,
-            (None, None, Some(_)) => HamiltonianKind::PawMolecule,
-            (None, None, None) => HamiltonianKind::AllElectronMolecule,
-        }
-    }
-    /// The PAW-LCAO supercell Hamiltonian from its assembled parts (`molecular::periodic::paw`):
-    /// the raw overlap `S`, the raw bare one-body operator split as `fixed` (kinetic, short-range
-    /// local and one-center: stored as `kinetic`) and the field of the Gaussian ions (stored as
-    /// `potential`), the Lowdin frame, the smooth samples of the raw and orthonormal functions on
-    /// the supercell grid, and the constants.
-    pub(super) fn from_paw_supercell(
-        ctx: &Context,
-        (geometry, grid, basis): (Geometry, SpatialGrid, Basis),
-        (samples, orthonormal_samples): (RealSamples, RealSamples),
-        (overlap, fixed, field): (&DMatrix<f64>, &DMatrix<f64>, &DMatrix<f64>),
-        (lowdin, overlap_min): (DMatrix<f64>, f64),
-        (ions, madelung): (f64, f64),
-        (cholesky, supercell, source): (
-            Option<f64>,
-            Arc<super::periodic::Supercell>,
-            PawSupercellSource,
-        ),
-    ) -> Result<Self> {
-        let m = lowdin.nrows();
-        if basis.orbitals.len() != m || overlap.shape() != (m, m) || fixed.shape() != (m, m) {
-            return Err(invalid("the PAW supercell parts disagree with its basis"));
-        }
-        let matrices = ctx.reserve(product(&[m, m, 8, 12])?)?;
-        let buffer = |matrix: &DMatrix<f64>| -> Result<Buffer<f64>> {
-            let mut out = ctx.allocate::<f64>(m * m)?;
-            for a in 0..m {
-                for b in 0..m {
-                    out.as_mut_slice()[a * m + b] = matrix[(a, b)];
+}
+
+impl MolecularIntegrals {
+    /// These integrals with their orbital stacks stored in `precision`: float64 stacks are
+    /// rounded once into float32 rows (the one-body matrices were contracted from the exact
+    /// float64 values, as for a float32 molecule), and the Coulomb factors are formed from the
+    /// stored rows, in `precision`. Where the stacks are already stored so, the integrals are
+    /// returned as they are.
+    pub(crate) fn stored_in(mut self, precision: Precision) -> Result<Self> {
+        let round = |stack: RealSamples| -> Result<RealSamples> {
+            match (&stack, precision) {
+                (RealSamples::Float64(values), Precision::Float32) => {
+                    RealSamples::from_slice(&self.context, Precision::Float32, values.as_slice())
                 }
+                _ => Ok(stack),
             }
-            Ok(out)
         };
-        let h = lowdin.transpose() * (fixed + field) * &lowdin;
-        let h = (&h + h.transpose()) * 0.5;
-        let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
-        if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
-            return Err(invalid("Cholesky tolerance must be finite and positive"));
-        }
-        Ok(Self {
-            context: ctx.clone(),
-            geometry,
-            grid,
-            basis,
-            samples,
-            orthonormal_samples,
-            overlap: buffer(overlap)?,
-            kinetic: buffer(fixed)?,
-            potential: buffer(field)?,
-            lowdin,
-            one: buffer(&h)?,
-            eri: Mutex::new(None),
-            cholesky_tolerance,
-            fixed_pivots: None,
-            fixed_kept: None,
-            nuclear: ions + madelung,
-            kinetic_method: "spectral".into(),
-            overlap_min,
-            resolution_ratios: Vec::new(),
-            corrections: None,
-            paw_setup: None,
-            supercell: Some(supercell),
-            madelung,
-            paw_supercell: Some(Arc::new(source)),
-            spin_orbit: Default::default(),
-            _matrices: matrices,
-        })
+        let own = |stack: Arc<RealSamples>| {
+            Arc::try_unwrap(stack)
+                .map_err(|_| invalid("shared orbital stacks are not restored in place"))
+        };
+        let samples = std::mem::replace(
+            &mut self.samples,
+            Arc::new(RealSamples::Float64(self.context.allocate(0)?)),
+        );
+        self.samples = Arc::new(round(own(samples)?)?);
+        let orthonormal = std::mem::replace(
+            &mut self.orthonormal_samples,
+            Arc::new(RealSamples::Float64(self.context.allocate(0)?)),
+        );
+        self.orthonormal_samples = Arc::new(round(own(orthonormal)?)?);
+        Ok(self)
     }
     /// The Cholesky tolerance this Hamiltonian factors its integrals with.
     pub fn cholesky_tolerance(&self) -> f64 {
@@ -1145,8 +1158,8 @@ impl MolecularIntegrals {
             geometry,
             grid,
             basis,
-            samples,
-            orthonormal_samples,
+            samples: Arc::new(samples),
+            orthonormal_samples: Arc::new(orthonormal_samples),
             overlap,
             kinetic: t,
             potential: v,
@@ -1160,15 +1173,80 @@ impl MolecularIntegrals {
             kinetic_method: kinetic.into(),
             overlap_min,
             resolution_ratios,
-            corrections,
+            corrections: corrections.map(Arc::new),
             paw_setup: None,
             supercell,
             madelung,
             paw_supercell: None,
+            seed: Mutex::new(None),
             spin_orbit: Default::default(),
             _matrices: matrices,
         })
     }
+}
+
+impl MolecularIntegrals<f32> {
+    /// These integrals at the molecule of `geometry`, on the same grid, with the same basis
+    /// recipe or PAW setup, all in float32 (the continuation of [`MolecularReal::continue_at`]).
+    pub fn at_geometry(&self, geometry: Geometry) -> Result<Self> {
+        if geometry.numbers() != self.geometry.numbers() || geometry.pbc() != self.geometry.pbc() {
+            return Err(invalid(
+                "geometry continuation needs the same atomic composition and boundary conditions",
+            ));
+        }
+        if self.supercell.is_some() || self.paw_supercell.is_some() {
+            return Err(invalid(
+                "a periodic supercell is continued in float64 storage, not by the float32 molecule",
+            ));
+        }
+        self.context.run(|| {
+            if let Some(setup) = &self.paw_setup {
+                return setup.at_geometry_float32(
+                    &self.context,
+                    geometry,
+                    self.grid.clone(),
+                    &self.kinetic_method,
+                    self.cholesky_tolerance,
+                );
+            }
+            if self.corrections.is_some() {
+                return Err(invalid(
+                    "custom molecular corrections have no geometry-dependent setup",
+                ));
+            }
+            let mut orbitals = self.basis.orbitals.clone();
+            for orbital in &mut orbitals {
+                orbital.center = geometry.positions()[orbital.atom];
+            }
+            let basis = Basis::from_orbitals(&self.context, orbitals)?;
+            let samples = basis.sample(&self.context, &self.grid, Precision::Float32)?;
+            Self::build(
+                &self.context,
+                (geometry, self.grid.clone(), basis),
+                samples,
+                (&self.kinetic_method, Some(self.cholesky_tolerance)),
+            )
+        })
+    }
+}
+
+/// `term` added to `sum` with the rounding of the addition kept in `error` (Neumaier): the
+/// compensated total is `sum + error`.
+///
+/// The scalar whose runs are single terms (`SUM_CHUNK == 1`, float64) adds plainly: its sums
+/// are the ones it always formed, bit for bit.
+fn add_compensated<R: MolecularReal>(sum: &mut R, error: &mut R, term: R) {
+    if R::SUM_CHUNK == 1 {
+        *sum += term;
+        return;
+    }
+    let total = *sum + term;
+    *error += if *sum * *sum >= term * term {
+        (*sum - total) + term
+    } else {
+        (term - total) + *sum
+    };
+    *sum = total;
 }
 
 /// The points an overlap or potential element adds up in one pass over a block of the grid.
@@ -1181,6 +1259,16 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
     pub fn m(&self) -> usize {
         self.basis.orbitals.len()
+    }
+    /// Where this Hamiltonian comes from: the one seam the routes that differ by kind dispatch on.
+    pub fn kind(&self) -> super::periodic::paw::HamiltonianKind {
+        use super::periodic::paw::HamiltonianKind;
+        match (&self.paw_supercell, &self.supercell, &self.paw_setup) {
+            (Some(_), _, _) => HamiltonianKind::PawSupercell,
+            (None, Some(_), _) => HamiltonianKind::Hao,
+            (None, None, Some(_)) => HamiltonianKind::PawMolecule,
+            (None, None, None) => HamiltonianKind::AllElectronMolecule,
+        }
     }
     /// Whether the Hamiltonian carries a spin-orbit term: a PAW-LCAO molecule or supercell of a
     /// spin-orbit dataset. Collinear Hartree-Fock and Kohn-Sham cannot represent it.
@@ -1272,6 +1360,33 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             ranks,
         )
     }
+    /// Keep the same low-rank Coulomb approximation while differentiating a
+    /// geometry: the pivots (and the kept counts of a factorization per translation orbit) of
+    /// these factors carry over to the continuation, so a geometry derivative differentiates one
+    /// fixed approximation. Fresh calculations continue to select their own pivots.
+    pub fn at_geometry_with_fixed_pivots(&self, geometry: Geometry) -> Result<Self> {
+        let source = R::whole_eri(self)?;
+        let plan = source
+            .pivots()
+            .ok_or_else(|| invalid("geometry response needs a Coulomb factorization"))?;
+        let mut rebuilt = R::continue_at(self, geometry)?;
+        let mut pivots = self.context.allocate::<usize>(plan.len())?;
+        pivots.as_mut_slice().copy_from_slice(plan);
+        rebuilt.fixed_pivots = Some(pivots);
+        rebuilt.fixed_kept = source.kept().map(<[usize]>::to_vec);
+        Ok(rebuilt)
+    }
+    /// Whether the Coulomb factors exist already (or wait in the float32 integrals this object
+    /// was widened from).
+    pub fn has_eri(&self) -> bool {
+        self.eri.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || self
+                .seed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|narrow| narrow.has_eri())
+    }
     /// The pivoted Cholesky factors of the Coulomb integrals of the grid, in the scalar `R`,
     /// built when they are first asked for. Failed allocations do not poison the cache.
     pub fn grid_eri(&self) -> Result<Arc<Eri<R>>> {
@@ -1279,10 +1394,37 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if let Some(value) = cache.as_ref() {
             return Ok(value.clone());
         }
+        if let Some(source) = &self.paw_supercell {
+            let fixed =
+                match (&self.fixed_pivots, &self.fixed_kept) {
+                    (Some(pivots), Some(kept)) => Some((pivots.as_slice(), kept.as_slice())),
+                    (None, _) => None,
+                    (Some(_), None) => return Err(invalid(
+                        "fixed Coulomb pivots of a supercell need the kept counts of their orbits",
+                    )),
+                };
+            // The pair columns of the supercell are the float64 engine's; the factors are rounded
+            // once into the scalar of the calculation.
+            let base = cholesky_by_translation_orbits(
+                &self.context,
+                source.columns.as_ref(),
+                &source.translations,
+                self.cholesky_tolerance,
+                fixed,
+            )?
+            .rounded_translated::<R>(&self.context)?;
+            let factors = Arc::new(Eri::Augmented {
+                m: self.m(),
+                base: Arc::new(base),
+                correction: source.correction.clone(),
+            });
+            *cache = Some(factors.clone());
+            return Ok(factors);
+        }
         let samples = R::view(&self.orthonormal_samples).ok_or_else(|| {
             invalid("the orthonormal samples are not stored in the calculation's scalar")
         })?;
-        let factors = Arc::new(grid::cholesky_from_grid_with_solver(
+        let base = Arc::new(grid::cholesky_from_grid_with_solver(
             &self.context,
             &self.grid,
             samples,
@@ -1291,6 +1433,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             &mut self.grid_poisson::<R>()?,
             self.fixed_pivots.as_ref().map(|p| p.as_slice()),
         )?);
+        let factors = match self.corrections.as_ref() {
+            Some(correction) => Arc::new(Eri::Augmented {
+                m: self.m(),
+                base,
+                correction: correction.pairs.clone(),
+            }),
+            None => base,
+        };
         *cache = Some(factors.clone());
         Ok(factors)
     }
@@ -1301,9 +1451,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// over the grid in runs of [`GridReal::SUM_CHUNK`] points.
     pub fn build(
         ctx: &Context,
+        parts: (Geometry, SpatialGrid, Basis),
+        samples: RealSamples,
+        options: (&str, Option<f64>),
+    ) -> Result<Self> {
+        Self::build_with(ctx, parts, samples, options, None)
+    }
+    /// [`Self::build`] of a PAW-LCAO molecule: with the one-center `corrections` of its setup
+    /// (the overlap and potential matrices, the external potential, the ionic charges and the
+    /// pair terms, which stay float64 data and go to the orthonormal frame by the Lowdin matrix
+    /// of the calculation).
+    pub fn build_with(
+        ctx: &Context,
         (geometry, grid, basis): (Geometry, SpatialGrid, Basis),
         samples: RealSamples,
         (kinetic, cholesky): (&str, Option<f64>),
+        mut corrections: Option<MolecularCorrections>,
     ) -> Result<Self> {
         if grid.periodic {
             return Err(invalid("molecular integrals require an isolated grid; a periodic cell is built by molecular::periodic (the Born-von Karman supercell)"));
@@ -1313,6 +1476,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         let m = basis.orbitals.len();
         let g = grid.index.points();
+        if let Some(c) = &corrections {
+            if c.external.as_slice().len() != g
+                || c.overlap.shape() != (m, m)
+                || c.potential.shape() != (m, m)
+                || c.charges.len() != geometry.numbers().len()
+            {
+                return Err(invalid(
+                    "molecular correction dimensions disagree with the basis/grid",
+                ));
+            }
+            mandacaru_math::finite(c.external.as_slice(), "external potential")?;
+            mandacaru_math::finite(c.overlap.as_slice(), "overlap correction")?;
+            mandacaru_math::finite(c.potential.as_slice(), "potential correction")?;
+            mandacaru_math::finite(&c.charges, "ionic charges")?;
+            c.pairs.check(m)?;
+        }
         let width = std::mem::size_of::<R>();
         let matrices = ctx.reserve(product(&[m, m, width, 12])?)?;
         if samples.len() != product(&[m, g])? {
@@ -1333,10 +1512,18 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             .numbers()
             .iter()
             .zip(geometry.positions())
-            .map(|(&z, r)| (R::constant(z as f64), r.map(R::constant)))
+            .enumerate()
+            .map(|(i, (&z, r))| {
+                let charge = corrections.as_ref().map_or(z as f64, |c| c.charges[i]);
+                (R::constant(charge), r.map(R::constant))
+            })
             .collect();
         let stage = ctx.stage("one-body external potential");
         for k in 0..g {
+            if let Some(c) = &corrections {
+                external.as_mut_slice()[k] = R::constant(c.external.as_slice()[k]);
+                continue;
+            }
             let point = grid.point(k).map(R::constant);
             external.as_mut_slice()[k] = nuclei
                 .iter()
@@ -1352,6 +1539,10 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         drop(stage);
         let stage = ctx.stage("one-body overlap and potential");
+        // The runs join each element's sum with a compensation (Neumaier), in the scalar: the
+        // sum over a few hundred runs would otherwise carry that many roundings of its size.
+        let mut overlap_error = vec![zero; m * m];
+        let mut potential_error = vec![zero; m * m];
         for start in (0..g).step_by(POINT_BLOCK) {
             let count = POINT_BLOCK.min(g - start);
             let ext = &external.as_slice()[start..start + count];
@@ -1361,6 +1552,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     let right = &stored[b * g + start..b * g + start + count];
                     let mut s = overlap.as_slice()[a * m + b];
                     let mut potential = v.as_slice()[a * m + b];
+                    let (mut s_error, mut potential_error_ab) =
+                        (overlap_error[a * m + b], potential_error[a * m + b]);
                     for first in (0..count).step_by(R::SUM_CHUNK) {
                         let last = (first + R::SUM_CHUNK).min(count);
                         let (mut run_s, mut run_p) = (zero, zero);
@@ -1369,13 +1562,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                             run_s += joint;
                             run_p += joint * ext[i];
                         }
-                        s += run_s;
-                        potential += run_p;
+                        add_compensated(&mut s, &mut s_error, run_s);
+                        add_compensated(&mut potential, &mut potential_error_ab, run_p);
                     }
                     overlap.as_mut_slice()[a * m + b] = s;
                     v.as_mut_slice()[a * m + b] = potential;
+                    overlap_error[a * m + b] = s_error;
+                    potential_error[a * m + b] = potential_error_ab;
                 }
             }
+        }
+        for i in 0..m * m {
+            overlap.as_mut_slice()[i] += overlap_error[i];
+            v.as_mut_slice()[i] += potential_error[i];
         }
         drop(stage);
         let stage = ctx.stage("one-body kinetic");
@@ -1389,6 +1588,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 overlap.as_mut_slice()[b * m + a] = s;
                 v.as_mut_slice()[a * m + b] = potential;
                 v.as_mut_slice()[b * m + a] = potential;
+            }
+        }
+        if let Some(c) = &corrections {
+            for a in 0..m {
+                for b in 0..m {
+                    overlap.as_mut_slice()[a * m + b] += R::constant(c.overlap[(a, b)]);
+                    v.as_mut_slice()[a * m + b] += R::constant(c.potential[(a, b)]);
+                }
             }
         }
         let (values, vectors) = real_eigen(DMatrix::from_row_slice(m, m, overlap.as_slice()))?;
@@ -1405,6 +1612,37 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 values.iter().map(|s| R::ONE / s.root()),
             ))
             * vectors.transpose();
+        if let Some(c) = corrections.as_mut() {
+            // The one-center terms are float64 data: they go to the orthonormal frame by the
+            // calculation's own Lowdin matrix, widened exactly.
+            let frame = lowdin.map(Sample::widen);
+            let pairs = Arc::get_mut(&mut c.pairs)
+                .ok_or_else(|| invalid("setup Coulomb corrections require unique ownership"))?;
+            if let Some(dft) = c.dft.as_mut() {
+                dft.one = frame.transpose() * &dft.one * &frame;
+                PairCorrection::congruence(&mut [pairs, &mut dft.pairs], &frame);
+            } else {
+                PairCorrection::congruence(&mut [pairs], &frame);
+            }
+            if let Some(hubbard) = c.hubbard.as_mut() {
+                for shell in &mut hubbard.shells {
+                    let q_raw = frame.transpose() * &shell.q_ao;
+                    match hubbard.projector {
+                        mandacaru_models::hubbard::Projector::Raw => {
+                            shell.q = q_raw;
+                            shell.metric = None;
+                        }
+                        mandacaru_models::hubbard::Projector::Orthonormal => {
+                            let gram = q_raw.transpose() * &q_raw;
+                            let metric =
+                                mandacaru_paw::shell::RealOrthonormalMetric::from_gram(&gram)?;
+                            shell.q = &q_raw * &metric.inv_sqrt;
+                            shell.metric = Some(metric);
+                        }
+                    }
+                }
+            }
+        }
         let half = R::constant(0.5);
         let h = DMatrix::from_fn(m, m, |a, b| {
             half * (t.as_slice()[a * m + b]
@@ -1416,7 +1654,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let mut one = ctx.allocate::<R>(m * m)?;
         for a in 0..m {
             for b in 0..m {
-                one.as_mut_slice()[a * m + b] = h[(a, b)];
+                // The frame's congruence of a symmetric matrix is symmetric to the scalar's
+                // rounding only: where that matters the operator is held exactly symmetric.
+                one.as_mut_slice()[a * m + b] = if R::SYMMETRIZE_ONE_BODY {
+                    half * (h[(a, b)] + h[(b, a)])
+                } else {
+                    h[(a, b)]
+                };
             }
         }
         // The orthonormal rows by blocks of points: the block of every raw orbital is multiplied
@@ -1499,8 +1743,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             geometry,
             grid,
             basis,
-            samples,
-            orthonormal_samples,
+            samples: Arc::new(samples),
+            orthonormal_samples: Arc::new(orthonormal_samples),
             overlap,
             kinetic: t,
             potential: v,
@@ -1514,11 +1758,12 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             kinetic_method: kinetic.into(),
             overlap_min,
             resolution_ratios,
-            corrections: None,
+            corrections: corrections.map(Arc::new),
             paw_setup: None,
             supercell: None,
             madelung: 0.,
             paw_supercell: None,
+            seed: Mutex::new(None),
             spin_orbit: Default::default(),
             _matrices: matrices,
         })

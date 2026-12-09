@@ -41,7 +41,8 @@ fn contexts() -> Vec<(&'static str, Context)> {
 
 /// The term-by-term force and the stress of a hydrogen molecule stretched to 1.5 Bohr in a
 /// periodic box, on two k-points, solved and differentiated on `ctx`.
-fn molecule_in_a_box(ctx: &Context) -> (Vec<Item>, Footprint) {
+/// The hydrogen molecule stretched to 1.5 Bohr in a periodic box, on two k-points, built on `ctx`.
+fn hydrogen_pair(ctx: &Context) -> mandacaru_periodic::Crystal {
     let path = std::path::PathBuf::from(
         std::env::var_os("MANDACARU_PAW_PATH")
             .filter(|v| !v.is_empty())
@@ -82,6 +83,11 @@ fn molecule_in_a_box(ctx: &Context) -> (Vec<Item>, Footprint) {
         .unwrap()
         .build(ctx)
         .unwrap();
+    crystal
+}
+
+fn molecule_in_a_box(ctx: &Context) -> (Vec<Item>, Footprint) {
+    let crystal = hydrogen_pair(ctx);
     let state = crystal.solve(&Options::default()).unwrap();
     assert!(state.converged, "the SCF did not converge");
     let response = Response::new(&crystal).unwrap();
@@ -300,5 +306,71 @@ fn the_force_and_the_stress_are_bitwise_the_same_on_every_layout() {
         differences.is_empty(),
         "the force and the stress are not bit-identical to {reference_label}:\n{}",
         differences.join("\n")
+    );
+}
+
+#[test]
+fn the_geometry_tables_are_kept_across_calls_of_one_crystal_and_rebuilt_when_the_geometry_moves() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let mut crystal = hydrogen_pair(&ctx);
+    let state = crystal.solve(&Options::default()).unwrap();
+    // A force and a stress of one crystal, each from a fresh engine, read the same tables.
+    let first = Response::new(&crystal).unwrap();
+    let forces = first.forces(&crystal, &state).unwrap();
+    let second = Response::new(&crystal).unwrap();
+    assert!(second.shares_tables_with(&first));
+    let again = second.forces(&crystal, &state).unwrap();
+    assert!(forces
+        .iter()
+        .flatten()
+        .zip(again.iter().flatten())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    // A moved atom is another geometry: its tables are formed again (the description's center is
+    // the one the tables are made from).
+    crystal.description.as_mut().unwrap().centers[0][0] += 0.01;
+    let moved = Response::new(&crystal).unwrap();
+    assert!(!moved.shares_tables_with(&first));
+}
+
+/// The kept tables are memory kept only for reuse: free to the context while no engine reads
+/// them, taken back when another reservation needs it, formed again to the same bits.
+#[test]
+fn the_kept_geometry_tables_give_way_to_a_reservation_that_needs_the_memory() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let crystal = hydrogen_pair(&ctx);
+    let state = crystal.solve(&Options::default()).unwrap();
+    let engine = Response::new(&crystal).unwrap();
+    let forces = engine.forces(&crystal, &state).unwrap();
+    // Read by an engine: the tables are in use, nothing is kept for reuse.
+    assert_eq!(ctx.memory_reclaimable(), 0);
+    drop(engine);
+    let kept = ctx.memory_reclaimable();
+    println!("geometry tables kept for reuse: {kept} bytes");
+    assert!(kept > 0, "the idle tables are not marked reclaimable");
+    // The kept bytes are free: a reservation of all the free memory is granted, and takes them.
+    let free = ctx.free_budget_bytes();
+    let used_before = ctx.memory_used();
+    let everything = ctx.reserve(free).unwrap();
+    assert_eq!(
+        ctx.memory_reclaimable(),
+        0,
+        "the tables were not given back"
+    );
+    assert!(ctx.memory_used() + kept > used_before);
+    drop(everything);
+    // The next engine forms them again, to the same bits, and keeps them in turn.
+    let rebuilt = Response::new(&crystal).unwrap();
+    assert_eq!(ctx.memory_reclaimable(), 0);
+    let again = rebuilt.forces(&crystal, &state).unwrap();
+    assert!(forces
+        .iter()
+        .flatten()
+        .zip(again.iter().flatten())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    drop(rebuilt);
+    assert_eq!(
+        ctx.memory_reclaimable(),
+        kept,
+        "the rebuilt tables are another size"
     );
 }

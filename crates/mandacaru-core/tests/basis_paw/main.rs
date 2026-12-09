@@ -15,6 +15,7 @@ mod basis_orbital;
 mod basis_radial;
 mod basis_sampling;
 mod basis_table;
+mod paw_atom_terms_store;
 mod paw_basis_blocks;
 mod paw_basis_recipe;
 mod paw_basis_recipe_layout;

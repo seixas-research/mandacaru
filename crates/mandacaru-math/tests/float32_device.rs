@@ -1,10 +1,10 @@
 //! The float32 kernels of large shapes on the device against the host's float32 kernels, and the
 //! timings the crossover constants come from. Each test returns early on a machine without a
 //! Metal device.
-use mandacaru_math::fft::Fft3;
+use mandacaru_math::fft::{Fft3, Poisson};
 use mandacaru_math::gemm::{multiply, multiply_in, MatrixMut, MatrixRef};
 use mandacaru_math::gpu::{GemmJob, GemmOperand, GemmResult, Shared, Source, Target};
-use mandacaru_math::Context;
+use mandacaru_math::{Context, SpatialGrid};
 use num_complex::Complex32;
 use std::time::Instant;
 
@@ -148,6 +148,76 @@ fn a_transform_above_the_crossover_runs_on_the_device_and_agrees_with_the_host()
         "{}",
         on.device_report()
     );
+}
+
+/// The device holds nothing between calls and a solve whose workspace and kernel are page-aligned
+/// stages one buffer, its output: the budget's peak is the solver at rest plus one staging buffer
+/// of the box, whatever the pool of an earlier call would have kept, and everything is released
+/// with the solver.
+#[test]
+fn a_float32_poisson_solve_on_the_device_stages_only_its_output() {
+    let on = context(true);
+    if on.device().is_none() {
+        return;
+    }
+    let off = context(false);
+    let grid = SpatialGrid::new(
+        [20, 20, 20],
+        [0.; 3],
+        [0.4, 0., 0., 0., 0.4, 0., 0., 0., 0.4],
+        false,
+    )
+    .unwrap();
+    let density: Vec<Complex32> = draw(20 * 20 * 20, 5)
+        .iter()
+        .map(|&v| Complex32::new(v * v, 0.))
+        .collect();
+    let run = |ctx: &Context| {
+        let mut out = vec![Complex32::default(); density.len()];
+        let (resting, padded) = {
+            let mut solver = Poisson::<f32>::isolated(ctx, &grid).unwrap();
+            let resting = ctx.memory_used();
+            solver.solve_into(&density, &mut out).unwrap();
+            assert_eq!(
+                ctx.memory_used(),
+                resting,
+                "a solve releases what it staged"
+            );
+            (resting, solver.padded())
+        };
+        assert_eq!(ctx.memory_used(), 0, "the solver releases its arrays");
+        (resting, padded, out)
+    };
+    let (resting_off, _, host) = run(&off);
+    let (resting_on, padded, device) = run(&on);
+    assert!(
+        on.device_report().contains("1 Poisson solves"),
+        "{}",
+        on.device_report()
+    );
+    let points = padded.iter().product::<usize>();
+    assert!(
+        points >= 32 * 32 * 32,
+        "the box is above the crossover: {padded:?}"
+    );
+    let output = mandacaru_math::gpu::staging_bytes(points * 8);
+    assert_eq!(
+        off.memory_peak(),
+        resting_off,
+        "the host solve stages nothing"
+    );
+    assert!(
+        on.memory_peak() <= resting_on + output,
+        "peak {} against {resting_on} at rest plus one output buffer of {output}",
+        on.memory_peak()
+    );
+    let scale = host.iter().fold(0f32, |s, v| s.max(v.norm()));
+    let worst = device
+        .iter()
+        .zip(&host)
+        .map(|(d, h)| (d - h).norm() / scale)
+        .fold(0., f32::max);
+    assert!(worst < 1e-5, "{worst:e}");
 }
 
 /// Wall seconds of `work`, the best of `repeats`.

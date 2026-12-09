@@ -50,6 +50,15 @@ pub fn solve(cell: &Cell) -> Solved {
     solve_in(cell, "raw")
 }
 
+/// The LiH crystal of [`lih`] on the `lda-sr` library, solved once for the whole test process.
+/// The tests that only read it (a sampler, a response, a propagation) share it instead of each
+/// solving the same self-consistent cell. A test that needs a context of its own (memory
+/// accounting, a layout, a thread count) or a changed cell calls [`solve`].
+pub fn lih_solved() -> &'static Solved {
+    static SOLVED: std::sync::OnceLock<Solved> = std::sync::OnceLock::new();
+    SOLVED.get_or_init(|| solve(&lih("lda-sr")))
+}
+
 /// [`solve`] with the projectors and operator blocks in `projector_basis` (`"raw"` or `"dual"`).
 pub fn solve_in(cell: &Cell, projector_basis: &str) -> Solved {
     solve_sized(cell, projector_basis, "SZ")
@@ -98,6 +107,7 @@ pub fn solve_scaled_spin_orbit(cell: &Cell, size: &str, scale: f64) -> Solved {
         size,
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
+        "float64",
         |setup| {
             for coupling in setup.spin_orbit_couplings.values_mut() {
                 coupling.values.iter_mut().for_each(|v| *v *= scale);
@@ -121,6 +131,7 @@ pub fn solve_scaled_directed(
         size,
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
+        "float64",
         |setup| {
             for coupling in setup.spin_orbit_couplings.values_mut() {
                 coupling.values.iter_mut().for_each(|v| *v *= scale);
@@ -141,7 +152,31 @@ pub fn solve_edited(
     scalar: bool,
     edit: impl FnOnce(&mut Crystal),
 ) -> Solved {
-    solve_set(cell, projector_basis, size, ctx, scalar, |_| {}, edit)
+    solve_set(
+        cell,
+        projector_basis,
+        size,
+        ctx,
+        scalar,
+        "float64",
+        |_| {},
+        edit,
+    )
+}
+
+/// [`solve`] of `cell` in the `precision` (`"float64"` or `"float32"`) of the whole calculation:
+/// the float32 SCF stops at the default tolerances, which its arithmetic reaches.
+pub fn solve_in_precision(cell: &Cell, precision: &str) -> Solved {
+    solve_set(
+        cell,
+        "raw",
+        "SZ",
+        Context::new(Some(2), 1 << 30).unwrap(),
+        false,
+        precision,
+        |_| {},
+        |_| {},
+    )
 }
 
 /// [`solve_edited`] with `prepare` applied to the setup before the crystal is built.
@@ -151,6 +186,7 @@ fn solve_set(
     size: &str,
     ctx: Context,
     scalar: bool,
+    precision: &str,
     prepare: impl FnOnce(&mut PeriodicSetup),
     edit: impl FnOnce(&mut Crystal),
 ) -> Solved {
@@ -210,7 +246,7 @@ fn solve_set(
             .collect(),
         weights: vec![1. / count as f64; count],
         functional: cell.functional.into(),
-        precision: "float64".into(),
+        precision: precision.into(),
         basis_size: size.into(),
         spinor: cell.spinor,
         spin: cell.spin,
@@ -230,11 +266,18 @@ fn solve_set(
     let crystal = Arc::new(crystal);
     let state = Arc::new(
         crystal
-            .solve(&Options {
-                tolerance: 1e-10,
-                density_tolerance: 1e-8,
-                width: cell.width,
-                ..Options::default()
+            .solve(&if precision == "float32" {
+                Options {
+                    width: cell.width,
+                    ..Options::default()
+                }
+            } else {
+                Options {
+                    tolerance: 1e-10,
+                    density_tolerance: 1e-8,
+                    width: cell.width,
+                    ..Options::default()
+                }
             })
             .unwrap(),
     );

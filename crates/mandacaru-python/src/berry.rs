@@ -23,8 +23,9 @@ pub(crate) fn berry_phase<'py>(
     let (crystal, state) = (&*result.crystal, &*result.inner);
     let set = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
-            strings::berry_phase(&sampler, direction, size, bands(range))
+            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                strings::berry_phase(&sampler, direction, size, bands(range))
+            })
         })
         .map_err(error)?;
     let [t0, t1] = mandacaru_periodic::berry::transverse_axes(direction).map_err(error)?;
@@ -87,8 +88,15 @@ pub(crate) fn berry_curvature<'py>(
     let [a, b] = mandacaru_periodic::berry::plane_axes(normal).map_err(error)?;
     let plane = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
-            curvature::berry_curvature(&sampler, normal, [size[a], size[b]], offset, bands(range))
+            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                curvature::berry_curvature(
+                    &sampler,
+                    normal,
+                    [size[a], size[b]],
+                    offset,
+                    bands(range),
+                )
+            })
         })
         .map_err(error)?;
     let [na, nb] = plane.size;
@@ -140,8 +148,9 @@ pub(crate) fn polarization<'py>(
     let (crystal, state) = (&*result.crystal, &*result.inner);
     let p = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
-            polarization::polarization(&sampler, size)
+            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                polarization::polarization(&sampler, size)
+            })
         })
         .map_err(error)?;
     let out = PyDict::new(py);
@@ -187,8 +196,9 @@ pub(crate) fn anomalous_hall<'py>(
     let (crystal, state) = (&*result.crystal, &*result.inner);
     let h = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
-            hall::anomalous_hall(&sampler, size)
+            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                hall::anomalous_hall(&sampler, size)
+            })
         })
         .map_err(error)?;
     hall_dict(py, &h, "direct")
@@ -304,8 +314,9 @@ pub(crate) fn wannier_flow<'py>(
     let (crystal, state) = (&*result.crystal, &*result.inner);
     let plane = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
-            flow::plane_flow(&sampler, normal, direction, size, offset, bands(range))
+            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                flow::plane_flow(&sampler, normal, direction, size, offset, bands(range))
+            })
         })
         .map_err(error)?;
     flow_dict(py, &plane)
@@ -326,8 +337,9 @@ pub(crate) fn z2_invariant<'py>(
         "flow" => {
             let found = py
                 .detach(|| {
-                    let sampler = Sampler::new(crystal, state, &setup)?;
-                    flow::indices(&sampler, size)
+                    mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                        flow::indices(&sampler, size)
+                    })
                 })
                 .map_err(error)?;
             out.set_item("strong", found.strong)?;
@@ -347,8 +359,9 @@ pub(crate) fn z2_invariant<'py>(
         "parity" => {
             let found = py
                 .detach(|| {
-                    let sampler = Sampler::new(crystal, state, &setup)?;
-                    parity::parity(&sampler)
+                    mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                        parity::parity(&sampler)
+                    })
                 })
                 .map_err(error)?;
             out.set_item("strong", found.strong)?;

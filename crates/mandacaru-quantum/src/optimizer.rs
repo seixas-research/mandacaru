@@ -95,9 +95,7 @@ impl Default for Options {
 }
 impl Options {
     pub fn validate(&self) -> Result<()> {
-        if self.max_evaluations == 0
-            || self.tolerance.is_some_and(|t| !t.is_finite() || t <= 0.)
-        {
+        if self.max_evaluations == 0 || self.tolerance.is_some_and(|t| !t.is_finite() || t <= 0.) {
             return Err(Error::Invalid(
                 "optimizer needs positive finite tolerance and evaluation budget".into(),
             ));

@@ -4,7 +4,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 /// The arithmetic a [`Jet`] carries its value and slopes in: `f64` for the potential, and a
 /// `Jet<f64>` itself for the second derivatives of the kernel (forward over forward), so the
 /// functionals below are written once for both.
-pub(crate) trait Scalar:
+pub trait Scalar:
     Copy
     + Add<Output = Self>
     + Sub<Output = Self>
@@ -23,6 +23,12 @@ pub(crate) trait Scalar:
     /// The relative rounding of one operation, which bounds how negative a contraction assembled
     /// from three rounded products may come out.
     const ROUNDING: f64;
+    /// The absolute and relative agreement of the coarse and the fine Gauss rule of the screened
+    /// exchange hole at which a panel is accepted: a few thousand and a few hundred thousand
+    /// roundings in float64 (`1e-12`, `1e-10`), a few roundings above the sum of 32 terms in
+    /// float32, which cannot agree more closely than it rounds.
+    const QUADRATURE_ABSOLUTE: f64;
+    const QUADRATURE_RELATIVE: f64;
     fn constant(v: f64) -> Self;
     /// The plain value, for branches and floors.
     fn re(self) -> f64;
@@ -43,6 +49,8 @@ impl Scalar for f32 {
     const POLARIZATION_GAP: f64 = 1.1920929e-7;
     const GRADIENT_FLOOR: f64 = 1e-12;
     const ROUNDING: f64 = f32::EPSILON as f64;
+    const QUADRATURE_ABSOLUTE: f64 = 1e-6;
+    const QUADRATURE_RELATIVE: f64 = 3e-6;
     fn constant(v: f64) -> Self {
         v as f32
     }
@@ -87,6 +95,8 @@ impl Scalar for f64 {
     const POLARIZATION_GAP: f64 = 1e-12;
     const GRADIENT_FLOOR: f64 = 1e-30;
     const ROUNDING: f64 = f64::EPSILON;
+    const QUADRATURE_ABSOLUTE: f64 = 1e-12;
+    const QUADRATURE_RELATIVE: f64 = 1e-10;
     fn constant(v: f64) -> Self {
         v
     }
@@ -131,6 +141,8 @@ impl<S: Scalar> Scalar for Jet<S> {
     const POLARIZATION_GAP: f64 = S::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = S::GRADIENT_FLOOR;
     const ROUNDING: f64 = S::ROUNDING;
+    const QUADRATURE_ABSOLUTE: f64 = S::QUADRATURE_ABSOLUTE;
+    const QUADRATURE_RELATIVE: f64 = S::QUADRATURE_RELATIVE;
     fn constant(v: f64) -> Self {
         Self::c(v)
     }
@@ -258,6 +270,8 @@ impl<T: Scalar> Scalar for Taylor2<T> {
     const POLARIZATION_GAP: f64 = T::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = T::GRADIENT_FLOOR;
     const ROUNDING: f64 = T::ROUNDING;
+    const QUADRATURE_ABSOLUTE: f64 = T::QUADRATURE_ABSOLUTE;
+    const QUADRATURE_RELATIVE: f64 = T::QUADRATURE_RELATIVE;
     fn constant(v: f64) -> Self {
         Self {
             c: [T::constant(v), T::constant(0.), T::constant(0.)],
@@ -308,11 +322,7 @@ impl<T: Scalar> Scalar for Taylor2<T> {
     fn asinh(self) -> Self {
         let a = self.c[0];
         let q = T::constant(1.) + a * a;
-        self.unary(
-            a.asinh(),
-            T::constant(1.) / q.sqrt(),
-            -a / (q * q.sqrt()),
-        )
+        self.unary(a.asinh(), T::constant(1.) / q.sqrt(), -a / (q * q.sqrt()))
     }
     fn erfc(self) -> Self {
         let a = self.c[0];

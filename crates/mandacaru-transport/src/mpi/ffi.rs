@@ -77,11 +77,16 @@ const _: () = {
         std::mem::size_of::<f64>() == DOUBLE_SIZE,
         "mandacaru-transport: the C double of the linked Open MPI is not an f64"
     );
+    assert!(
+        std::mem::size_of::<f32>() == FLOAT_SIZE,
+        "mandacaru-transport: the C float of the linked Open MPI is not an f32"
+    );
 };
 
 unsafe extern "C" {
     static ompi_mpi_comm_world: Communicator;
     static ompi_mpi_double: Datatype;
+    static ompi_mpi_float: Datatype;
     static ompi_mpi_info_null: Info;
 
     pub fn MPI_Init_thread(
@@ -172,6 +177,20 @@ pub fn world() -> Comm {
 /// `MPI_DOUBLE`.
 pub fn double() -> *mut Datatype {
     (&raw const ompi_mpi_double).cast_mut()
+}
+
+/// `MPI_FLOAT`.
+pub fn float() -> *mut Datatype {
+    (&raw const ompi_mpi_float).cast_mut()
+}
+
+/// The datatype of a message of the scalar `dtype`: `MPI_FLOAT` for float32, `MPI_DOUBLE` for
+/// float64.
+pub fn datatype(dtype: crate::Dtype) -> *mut Datatype {
+    match dtype {
+        crate::Dtype::F32 => float(),
+        crate::Dtype::F64 => double(),
+    }
 }
 
 /// `MPI_INFO_NULL`.

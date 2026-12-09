@@ -251,8 +251,16 @@ def generated(symbol: str) -> PAWDataset:
     Nonrelativistic: the checks below are properties of the PAW transformation, not
     of the relativistic treatment of the reference atom."""
     if symbol not in _GENERATED:
-        _GENERATED[symbol] = generate_paw(symbol, relativity="none")
+        _GENERATED[symbol] = generate_paw(symbol, relativity="none", **_grid(symbol))
     return _GENERATED[symbol]
+
+
+def _grid(symbol: str) -> dict:
+    """The radial grid of the reference atom: the default one for the light elements whose numbers
+    the tests pin, 3000 points past neon (a sixth of the time; the checks of the heavier atoms are
+    of the transformation, not of the grid)."""
+    from ase.data import atomic_numbers
+    return {"points": 3000} if atomic_numbers[symbol] > 10 else {}
 
 
 _CHECKS: dict = {}
@@ -474,7 +482,7 @@ class TestAtomic:
         the library's are 2.35/2.35 Bohr since the sphere-against-bond decision
         (2026-11-12), where r_cl lies inside both."""
         pp = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII,
-                          local_shift=5.0, relativity="none")
+                          local_shift=5.0, relativity="none", **_grid("Al"))
         s, p = pp.channels[0], pp.channels[1]
         assert pp.r_cut_local > s.r_cut
         assert pp.projector_radius(0) == pytest.approx(pp.r_cut_local)
@@ -498,7 +506,7 @@ class TestAtomic:
         assert set(errors) == {2}
         assert errors[2] < 0.2                      # the generator's acceptance
         raised = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII,
-                              local_shift=5.0, relativity="none")
+                              local_shift=5.0, relativity="none", **_grid("Al"))
         assert diagnose(raised)["unprojected"][2] > 0.4
 
     def test_the_local_potential_alone_binds_no_ghost(self):
@@ -511,7 +519,7 @@ class TestAtomic:
         projectors, so this guards the channel without projectors by
         building iron with ``semicore_subshells=()`` (old -4.6 Ha ghost
         reproduced: -4.58 Ha)."""
-        valence_only = {"semicore_subshells": ()}
+        valence_only = {"semicore_subshells": (), **_grid("Fe")}
         # The historical construction: the compact local radius and no raise
         # of the local potential (iron's 10 Ha entry went with the semicore
         # p channel; here the default raise is 0).

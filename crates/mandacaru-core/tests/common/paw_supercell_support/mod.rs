@@ -19,11 +19,12 @@ pub struct Primitive {
     pub atoms: Vec<(&'static str, [f64; 3])>,
 }
 
-/// LiH in a skew cell.
+/// LiH in a skew cell (a grid of about 0.45 Bohr: coarse on purpose, the checks compare two routes
+/// of the same discretized model; 2026-12-09, from 0.35).
 pub fn lithium_hydride_cell() -> Primitive {
     Primitive {
         lattice: Matrix3::new(7., 0.8, 0.4, 0., 6.5, 0.6, 0., 0., 7.5),
-        shape: [20, 19, 22],
+        shape: [15, 15, 17],
         atoms: vec![("Li", [0.1, 0.2, 0.15]), ("H", [0.1 + 3. / 7., 0.2, 0.15])],
     }
 }
@@ -32,7 +33,7 @@ pub fn lithium_hydride_cell() -> Primitive {
 pub fn hydrogen_chain_cell() -> Primitive {
     Primitive {
         lattice: Matrix3::new(5.6, 0.3, 0.2, 0., 7., 0.4, 0., 0., 7.),
-        shape: [16, 20, 20],
+        shape: [12, 15, 15],
         atoms: vec![
             ("H", [0.1, 0.2, 0.15]),
             ("H", [0.1 + 1.4 / 5.6, 0.22, 0.15]),
@@ -51,12 +52,13 @@ pub fn aligned_hydrogen_chain() -> Primitive {
     }
 }
 
-/// Silicon (fcc, 10.26 Bohr), two atoms in the primitive cell, a grid of about 0.2 A.
+/// Silicon (fcc, 10.26 Bohr), two atoms in the primitive cell, a grid of about 0.25 A (from 0.2 A,
+/// 2026-12-09: the checks compare two routes of the same discretized model).
 pub fn silicon_cell() -> Primitive {
     let h = 10.26 / 2.;
     Primitive {
         lattice: Matrix3::new(0., h, h, h, 0., h, h, h, 0.),
-        shape: [20, 20, 20],
+        shape: [16, 16, 16],
         atoms: vec![("Si", [0.; 3]), ("Si", [0.25; 3])],
     }
 }
@@ -66,7 +68,7 @@ pub fn silicon_cell() -> Primitive {
 pub fn nitrogen_chain_cell() -> Primitive {
     Primitive {
         lattice: Matrix3::new(5.6, 0.3, 0.2, 0., 7., 0.4, 0., 0., 7.),
-        shape: [16, 20, 20],
+        shape: [12, 15, 15],
         atoms: vec![
             ("N", [0.1, 0.2, 0.15]),
             ("N", [0.1 + 2.07 / 5.6, 0.23, 0.16]),
@@ -117,6 +119,25 @@ pub fn cells_with_pins(
     shift: [f64; 3],
     basis_size: &str,
     spacing: f64,
+) -> PeriodicSetup {
+    cells_with_pins_in(
+        ctx, library, spinor, cell, copies, shift, basis_size, spacing, "float64",
+    )
+}
+
+/// [`cells_with_pins`] with the orbital stacks stored at `precision` (`"float32"` or
+/// `"float64"`).
+#[allow(clippy::too_many_arguments)]
+pub fn cells_with_pins_in(
+    ctx: &Context,
+    library: &str,
+    spinor: bool,
+    cell: &Primitive,
+    copies: usize,
+    shift: [f64; 3],
+    basis_size: &str,
+    spacing: f64,
+    precision: &str,
 ) -> PeriodicSetup {
     let primitive = cell.lattice;
     let shape = cell.shape;
@@ -177,7 +198,7 @@ pub fn cells_with_pins(
         kpoints_frac: vec![[0.; 3]],
         weights: vec![1.],
         functional: "lda".into(),
-        precision: "float64".into(),
+        precision: precision.into(),
         basis_size: basis_size.into(),
         spinor,
         spin: false,

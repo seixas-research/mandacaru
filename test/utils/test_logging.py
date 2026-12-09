@@ -1890,31 +1890,37 @@ def test_symmetry_log_reports_what_the_setup_did_with_the_k_mesh(tmp_path):
     """``kmesh_symmetry`` says how the setup reduced the mesh, not what was requested: with
     ``symmetry=False`` no operation is kept and time reversal alone reduces a 3-point Gamma mesh to
     the 2 points ``[ELECTRONS]`` lists (the count has one owner)."""
-    from ase.build import bulk
+    from ase import Atoms
     from mandacaru import Mandacaru
     from mandacaru.pseudopotentials import get_paw
 
     try:
-        get_paw("Si", "lda-sr")
+        get_paw("H", "lda-sr")
     except (FileNotFoundError, ValueError):
         pytest.skip("MANDACARU_PAW_PATH is not configured")
-    log = str(tmp_path / "si_mesh.txt")
-    si = bulk("Si", "diamond", a=5.43)
-    si.calc = Mandacaru(
-        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.5,
+
+    def chain():
+        """An H2 chain along x (period 3 Angstrom, vacuum around it): the smallest crystal."""
+        return Atoms("H2", positions=[[0.0, 2.5, 2.5], [0.74, 2.5, 2.5]], cell=[3.0, 5.0, 5.0],
+                     pbc=True)
+
+    log = str(tmp_path / "chain_mesh.txt")
+    atoms = chain()
+    atoms.calc = Mandacaru(
+        method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.8,
         kpts={"size": (3, 1, 1), "gamma": True}, symmetry=False, txt=log)
-    si.get_potential_energy()
+    atoms.get_potential_energy()
     line = parse_output(log)["symmetry"]["kmesh_symmetry"]
     assert line == "reduced by time reversal alone (no operation kept)"
     assert "2 in the calculation" in parse_output(log)["electrons"]["k-points"]
 
     # ``symmetry=True`` that keeps nothing: a hybrid on a 2 x 1 x 1 Gamma mesh, which no operation
-    # of diamond reduces beyond time reversal (the setup drops them), runs on the whole mesh.
-    log = str(tmp_path / "si_hybrid.txt")
-    si = bulk("Si", "diamond", a=5.43)
-    si.calc = Mandacaru(
+    # reduces beyond time reversal (the setup drops them), runs on the whole mesh.
+    log = str(tmp_path / "chain_hybrid.txt")
+    atoms = chain()
+    atoms.calc = Mandacaru(
         method="dft", xc="hse06", basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-        grid_spacing=0.5, kpts={"size": (2, 1, 1), "gamma": True}, symmetry=True, txt=log,
+        grid_spacing=0.8, kpts={"size": (2, 1, 1), "gamma": True}, symmetry=True, txt=log,
         parallelization={"threads": 2}, trace=False)
-    si.get_potential_energy()
+    atoms.get_potential_energy()
     assert parse_output(log)["symmetry"]["kmesh_symmetry"] == "whole mesh (no operation kept)"

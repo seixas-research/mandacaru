@@ -17,115 +17,140 @@
 //! `tau` and current in it (`dft::fock_and_energy`), so with a partial core it keeps the core's
 //! share as the length kick's does, and the energy's slope in `A` gains the exchange-correlation
 //! current `dE_xc / dA` ([`MolecularMap::xc_current`]).
+//!
+//! The matrices, the densities and the energy are `R`, the arithmetic of the run. The PAW pair
+//! factors of the frozen-Hartree term are tables of the dataset (`PairFactor`): every contraction
+//! with the density change runs at `R`, the tables rounded once into it.
+use super::ordered_sum;
+use crate::real::MolecularReal;
 use crate::{dft, integrals::Eri, spinor_dft, MolecularIntegrals};
 use mandacaru_math::fft::Poisson;
 use mandacaru_math::{propagator::Evaluation, propagator::FockMap};
-use mandacaru_math::{Buffer, Result, C64};
+use mandacaru_math::{Buffer, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::sync::Arc;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
 
 // Built once per run and matched in place; boxing the large variant buys nothing.
 #[allow(clippy::large_enum_variant)]
-enum Theory {
+enum Theory<R: MolecularReal> {
     KohnSham {
         name: String,
-        core: Matrix,
-        poisson: Poisson,
-        screening: Option<dft::Screening>,
-        scratch: (Buffer<C64>, Buffer<C64>),
+        core: Matrix<R>,
+        poisson: Poisson<R>,
+        screening: Option<dft::Screening<R>>,
+        scratch: (Buffer<Complex<R>>, Buffer<Complex<R>>),
         /// The orbital gradients of a meta-GGA (its kinetic density and current), built once.
         gradients: Option<mandacaru_math::storage::RealSamples>,
     },
     SpinorKohnSham {
         name: String,
-        spin_orbit: Option<Matrix>,
-        shared: spinor_dft::Shared,
+        spin_orbit: Option<Matrix<R>>,
+        shared: spinor_dft::Shared<R>,
     },
     HartreeFock {
-        core: Matrix,
-        eri: Arc<Eri>,
+        core: Matrix<R>,
+        eri: Arc<Eri<R>>,
     },
     SpinorHartreeFock {
-        core: Matrix,
-        eri: Arc<Eri>,
+        core: Matrix<R>,
+        eri: Arc<Eri<R>>,
     },
 }
 
 /// `kernel="hartree"` state when freezing ground-state XC, kinetic (`tau~`), and +U terms at
 /// `t = 0`: only the Hartree potential `Delta J[rho(t) - rho(0)]` updates each step.
-struct FrozenHartree {
-    reference_densities: Vec<Matrix>,
-    reference_focks: Vec<Matrix>,
-    reference_energy: f64,
-    reference_rho: Buffer<f64>,
-    poisson: Poisson,
-    scratch: (Buffer<C64>, Buffer<C64>),
+struct FrozenHartree<R: MolecularReal> {
+    reference_densities: Vec<Matrix<R>>,
+    reference_focks: Vec<Matrix<R>>,
+    reference_energy: R,
+    reference_rho: Buffer<R>,
+    poisson: Poisson<R>,
+    scratch: (Buffer<Complex<R>>, Buffer<Complex<R>>),
+}
+
+/// The channels of a restricted state hold two electrons each, those of a spin-polarized or
+/// spinor state one.
+fn degeneracy<R: MolecularReal>(spinor: bool, channels: usize) -> R {
+    if spinor || channels > 1 {
+        R::ONE
+    } else {
+        R::constant(2.)
+    }
+}
+
+/// `tr(a b)`, real part.
+fn trace_re<R: MolecularReal>(a: &Matrix<R>, b: &Matrix<R>) -> R {
+    (a * b).trace().re
 }
 
 /// The Fock map of a reference (`functional` `None` is Hartree-Fock), with an optional constant
 /// vector potential `strength` along the unit `direction` and its momentum matrix `momentum`
 /// (already `e . P`).
-pub(super) struct MolecularMap<'a> {
-    integrals: &'a MolecularIntegrals,
-    theory: Theory,
-    field: Option<(Matrix, f64)>,
+pub(super) struct MolecularMap<'a, R: MolecularReal> {
+    integrals: &'a MolecularIntegrals<R>,
+    theory: Theory<R>,
+    field: Option<(Matrix<R>, f64)>,
     /// The vector potential `A e` (Bohr^-1) a meta-GGA's kinetic fields carry.
     potential: Option<[f64; 3]>,
     /// Evaluations so far (the record of the run).
     pub(super) evaluations: usize,
     /// `dE_xc / dA` at fixed `D` per spin (`[spin][axis]`) of the last [`MolecularMap::bare`]
     /// build: a meta-GGA with a partial core; zero otherwise.
-    pub(super) xc_current: [[f64; 3]; 2],
+    pub(super) xc_current: [[R; 3]; 2],
     /// `kernel="independent"`: the reference's matrices, frozen.
-    frozen: Option<Vec<Matrix>>,
+    frozen: Option<Vec<Matrix<R>>>,
     /// `kernel="hartree"`: the exchange-correlation term at its expansion about the reference.
-    frozen_xc: Option<dft::FrozenXc>,
+    frozen_xc: Option<dft::FrozenXc<R>>,
     /// `kernel="hartree"` for +U, meta-GGA, and spinor references: freezes all non-Hartree terms at
     /// `t = 0` and updates only `Delta J[rho(t) - rho(0)]`.
-    frozen_hartree: Option<FrozenHartree>,
+    frozen_hartree: Option<FrozenHartree<R>>,
 }
 
-impl<'a> MolecularMap<'a> {
-    pub(super) fn new_spinor(integrals: &'a MolecularIntegrals, name: &str) -> Result<Self> {
+impl<'a, R: MolecularReal> MolecularMap<'a, R> {
+    fn with_theory(integrals: &'a MolecularIntegrals<R>, theory: Theory<R>) -> Self {
+        Self {
+            integrals,
+            theory,
+            field: None,
+            potential: None,
+            evaluations: 0,
+            xc_current: [[R::ZERO; 3]; 2],
+            frozen: None,
+            frozen_xc: None,
+            frozen_hartree: None,
+        }
+    }
+
+    pub(super) fn new_spinor(integrals: &'a MolecularIntegrals<R>, name: &str) -> Result<Self> {
         let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
         let shared = spinor_dft::Shared::new(integrals, name)?;
-        Ok(Self {
+        Ok(Self::with_theory(
             integrals,
-            theory: Theory::SpinorKohnSham {
+            Theory::SpinorKohnSham {
                 name: name.to_string(),
                 spin_orbit,
                 shared,
             },
-            field: None,
-            potential: None,
-            evaluations: 0,
-            xc_current: [[0.; 3]; 2],
-            frozen: None,
-            frozen_xc: None,
-            frozen_hartree: None,
-        })
+        ))
     }
 
-    pub(super) fn new_spinor_hf(integrals: &'a MolecularIntegrals) -> Result<Self> {
+    pub(super) fn new_spinor_hf(integrals: &'a MolecularIntegrals<R>) -> Result<Self> {
         integrals.require_hartree_fock_core()?;
         let core = integrals.core_operator(mandacaru_models::spin::SpinRep::Spinor)?;
-        let eri = integrals.eri()?;
-        Ok(Self {
+        let eri = R::whole_eri(integrals)?;
+        Ok(Self::with_theory(
             integrals,
-            theory: Theory::SpinorHartreeFock { core, eri },
-            field: None,
-            potential: None,
-            evaluations: 0,
-            xc_current: [[0.; 3]; 2],
-            frozen: None,
-            frozen_xc: None,
-            frozen_hartree: None,
-        })
+            Theory::SpinorHartreeFock { core, eri },
+        ))
     }
 
-    pub(super) fn new(integrals: &'a MolecularIntegrals, functional: Option<&str>) -> Result<Self> {
+    pub(super) fn new(
+        integrals: &'a MolecularIntegrals<R>,
+        functional: Option<&str>,
+    ) -> Result<Self> {
         let m = integrals.m();
         let theory = match functional {
             Some(name) => {
@@ -136,7 +161,10 @@ impl<'a> MolecularMap<'a> {
                     core: integrals.kohn_sham_core(),
                     poisson: Poisson::isolated(ctx, &integrals.grid)?,
                     screening: integrals.screening(name)?,
-                    scratch: (ctx.allocate::<C64>(n)?, ctx.allocate::<C64>(n)?),
+                    scratch: (
+                        ctx.allocate::<Complex<R>>(n)?,
+                        ctx.allocate::<Complex<R>>(n)?,
+                    ),
                     gradients: if mandacaru_models::functional(name)?.requires_tau {
                         Some(dft::orbital_gradients(integrals)?)
                     } else {
@@ -150,28 +178,18 @@ impl<'a> MolecularMap<'a> {
                 integrals.require_hartree_fock_core()?;
                 Theory::HartreeFock {
                     core: DMatrix::from_fn(m, m, |a, b| {
-                        C64::new(integrals.one.as_slice()[a * m + b], 0.)
+                        Complex::new(integrals.one.as_slice()[a * m + b], R::ZERO)
                     }),
-                    eri: integrals.eri()?,
+                    eri: R::whole_eri(integrals)?,
                 }
             }
         };
-        Ok(Self {
-            integrals,
-            theory,
-            field: None,
-            potential: None,
-            evaluations: 0,
-            xc_current: [[0.; 3]; 2],
-            frozen: None,
-            frozen_xc: None,
-            frozen_hartree: None,
-        })
+        Ok(Self::with_theory(integrals, theory))
     }
 
     /// Switches on the constant vector potential `strength` along the unit `direction`, whose
     /// momentum matrix is `momentum` (`e . P`).
-    pub(super) fn set_field(&mut self, momentum: Matrix, strength: f64, direction: [f64; 3]) {
+    pub(super) fn set_field(&mut self, momentum: Matrix<R>, strength: f64, direction: [f64; 3]) {
         self.field = Some((momentum, strength));
         self.potential = Some(direction.map(|e| strength * e));
     }
@@ -190,9 +208,9 @@ impl<'a> MolecularMap<'a> {
     pub(super) fn freeze(
         &mut self,
         kernel: mandacaru_models::realtime::Kernel,
-        densities: &[Matrix],
-        focks: &[Matrix],
-        energy: f64,
+        densities: &[Matrix<R>],
+        focks: &[Matrix<R>],
+        energy: R,
     ) -> Result<()> {
         use mandacaru_models::realtime::Kernel;
         let unsupported = |what: &str| {
@@ -207,7 +225,7 @@ impl<'a> MolecularMap<'a> {
             .as_ref()
             .is_some_and(|c| c.hubbard.is_some());
         let frozen_hartree =
-            |integrals: &MolecularIntegrals, spinor: bool| -> Result<FrozenHartree> {
+            |integrals: &MolecularIntegrals<R>, spinor: bool| -> Result<FrozenHartree<R>> {
                 let ctx = &integrals.context;
                 let n = integrals.grid.index.points();
                 Ok(FrozenHartree {
@@ -216,7 +234,10 @@ impl<'a> MolecularMap<'a> {
                     reference_energy: energy,
                     reference_rho: charge_density(integrals, densities, spinor)?,
                     poisson: Poisson::isolated(ctx, &integrals.grid)?,
-                    scratch: (ctx.allocate::<C64>(n)?, ctx.allocate::<C64>(n)?),
+                    scratch: (
+                        ctx.allocate::<Complex<R>>(n)?,
+                        ctx.allocate::<Complex<R>>(n)?,
+                    ),
                 })
             };
         match kernel {
@@ -259,7 +280,7 @@ impl<'a> MolecularMap<'a> {
     /// The matrices and the energy without the field's one-body terms, at `densities` (one
     /// per-spin matrix of a restricted state, or both spin matrices); a meta-GGA's kinetic fields
     /// carry the field.
-    pub(super) fn bare(&mut self, densities: &[Matrix]) -> Result<(Vec<Matrix>, f64)> {
+    pub(super) fn bare(&mut self, densities: &[Matrix<R>]) -> Result<(Vec<Matrix<R>>, R)> {
         self.evaluations += 1;
         let integrals = self.integrals;
         let m = integrals.m();
@@ -270,17 +291,9 @@ impl<'a> MolecularMap<'a> {
                 self.theory,
                 Theory::SpinorKohnSham { .. } | Theory::SpinorHartreeFock { .. }
             );
-            let g = if spinor || densities.len() > 1 {
-                1.
-            } else {
-                2.
-            };
-            let energy = g * densities
-                .iter()
-                .zip(frozen)
-                .map(|(d, h)| (d * h).trace().re)
-                .sum::<f64>();
-            self.xc_current = [[0.; 3]; 2];
+            let g = degeneracy::<R>(spinor, densities.len());
+            let energy = g * ordered_sum(densities.iter().zip(frozen).map(|(d, h)| trace_re(d, h)));
+            self.xc_current = [[R::ZERO; 3]; 2];
             return Ok((frozen.clone(), energy));
         }
         if let Some(frozen) = &mut self.frozen_hartree {
@@ -289,31 +302,38 @@ impl<'a> MolecularMap<'a> {
             let n = integrals.grid.index.points();
             let (source, solved) = (&mut frozen.scratch.0, &mut frozen.scratch.1);
             for k in 0..n {
-                source.as_mut_slice()[k] = C64::new(
+                source.as_mut_slice()[k] = Complex::new(
                     rho_now.as_slice()[k] - frozen.reference_rho.as_slice()[k],
-                    0.,
+                    R::ZERO,
                 );
             }
             frozen
                 .poisson
                 .solve_into(source.as_slice(), solved.as_mut_slice())?;
-            let hartree: Vec<f64> = solved.as_slice().iter().map(|z| z.re).collect();
+            let hartree: Vec<R> = solved.as_slice().iter().map(|z| z.re).collect();
             let mut delta_j =
-                spinor_dft::local_matrix(integrals, &hartree)?.map(|x| C64::new(x, 0.));
+                spinor_dft::local_matrix(integrals, &hartree)?.map(|x| Complex::new(x, R::ZERO));
+            let two = R::constant(2.);
             let delta_charge = if spinor {
                 let d = &densities[0] - &frozen.reference_densities[0];
                 mandacaru_models::noncollinear::component(&d, m, 0).map(|z| z.re)
             } else if densities.len() == 1 {
-                (&densities[0] - &frozen.reference_densities[0]).map(|z| 2. * z.re)
+                (&densities[0] - &frozen.reference_densities[0]).map(|z| two * z.re)
             } else {
                 (&densities[0] - &frozen.reference_densities[0] + &densities[1]
                     - &frozen.reference_densities[1])
                     .map(|z| z.re)
             };
+            // The spheres' Hartree term: the pair factors are tables of the dataset, borrowed at
+            // float64 and rounded once at float32 inside each contraction.
             if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
                 for (weight, factor) in paw.pairs.iter() {
-                    let moment = factor.trace_with(&delta_charge);
-                    factor.add_scaled(&mut delta_j, C64::new(weight * moment, 0.));
+                    let moment = R::pair_trace(factor, &delta_charge);
+                    R::pair_add_scaled(
+                        factor,
+                        &mut delta_j,
+                        Complex::new(R::constant(weight) * moment, R::ZERO),
+                    );
                 }
             }
             let focks = if spinor {
@@ -327,20 +347,17 @@ impl<'a> MolecularMap<'a> {
                     .map(|f| f + &delta_j)
                     .collect()
             };
-            let g = if spinor || densities.len() > 1 {
-                1.
-            } else {
-                2.
-            };
-            let first_order = g * densities
-                .iter()
-                .zip(&frozen.reference_focks)
-                .zip(&frozen.reference_densities)
-                .map(|((d, f), d0)| ((d - d0) * f).trace().re)
-                .sum::<f64>();
-            let second_order = 0.5 * (&delta_charge * delta_j.map(|z| z.re)).trace();
+            let g = degeneracy::<R>(spinor, densities.len());
+            let first_order = g * ordered_sum(
+                densities
+                    .iter()
+                    .zip(&frozen.reference_focks)
+                    .zip(&frozen.reference_densities)
+                    .map(|((d, f), d0)| ((d - d0) * f).trace().re),
+            );
+            let second_order = R::constant(0.5) * (&delta_charge * delta_j.map(|z| z.re)).trace();
             let energy = frozen.reference_energy + first_order + second_order;
-            self.xc_current = [[0.; 3]; 2];
+            self.xc_current = [[R::ZERO; 3]; 2];
             return Ok((focks, energy));
         }
         let frozen_xc = self.frozen_xc.as_ref();
@@ -383,7 +400,7 @@ impl<'a> MolecularMap<'a> {
                     shared,
                     field,
                 )?;
-                self.xc_current = [eval.xc_current, [0.; 3]];
+                self.xc_current = [eval.xc_current, [R::ZERO; 3]];
                 Ok((vec![eval.fock], eval.energy))
             }
             Theory::HartreeFock { core, eri } => {
@@ -391,22 +408,27 @@ impl<'a> MolecularMap<'a> {
                     .iter()
                     .map(|d| crate::scf::jk(eri, m, d))
                     .collect();
-                let focks: Vec<Matrix> = if densities.len() == 1 {
+                let focks: Vec<Matrix<R>> = if densities.len() == 1 {
                     let (j, k) = &parts[0];
-                    vec![&*core + j * C64::new(2., 0.) - k]
+                    vec![&*core + j * Complex::new(R::constant(2.), R::ZERO) - k]
                 } else {
                     let total = &parts[0].0 + &parts[1].0;
                     parts.iter().map(|(_, k)| &*core + &total - k).collect()
                 };
                 // E = (g / 2) sum_s tr[D_s (h + F_s)], g = 2 for one restricted channel.
-                let g = if densities.len() == 1 { 2. } else { 1. };
-                let energy = 0.5
+                let g = if densities.len() == 1 {
+                    R::constant(2.)
+                } else {
+                    R::ONE
+                };
+                let energy = R::constant(0.5)
                     * g
-                    * densities
-                        .iter()
-                        .zip(&focks)
-                        .map(|(d, f)| (d * (&*core + f)).trace().re)
-                        .sum::<f64>();
+                    * ordered_sum(
+                        densities
+                            .iter()
+                            .zip(&focks)
+                            .map(|(d, f)| trace_re(d, &(&*core + f))),
+                    );
                 Ok((focks, energy))
             }
             Theory::SpinorHartreeFock { core, eri } => {
@@ -429,11 +451,11 @@ impl<'a> MolecularMap<'a> {
 }
 
 /// Total valence charge density on the grid (`n` points) for a spinor or collinear density slice.
-fn charge_density(
-    integrals: &MolecularIntegrals,
-    densities: &[Matrix],
+fn charge_density<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    densities: &[Matrix<R>],
     spinor: bool,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let m = integrals.m();
     let n = integrals.grid.index.points();
     let rho = if spinor {
@@ -446,33 +468,29 @@ fn charge_density(
     } else {
         dft::grid_densities(integrals, densities)?
     };
-    let mut total = integrals.context.allocate::<f64>(n)?;
+    let mut total = integrals.context.allocate::<R>(n)?;
     for k in 0..n {
         total.as_mut_slice()[k] = rho.as_slice()[k] + rho.as_slice()[n + k];
     }
     Ok(total)
 }
 
-impl FockMap for MolecularMap<'_> {
-    fn evaluate(&mut self, _time: f64, densities: &[Matrix]) -> Result<Evaluation> {
+impl<R: MolecularReal> FockMap<R> for MolecularMap<'_, R> {
+    fn evaluate(&mut self, _time: f64, densities: &[Matrix<R>]) -> Result<Evaluation<R>> {
         let spinor = matches!(
             self.theory,
             Theory::SpinorKohnSham { .. } | Theory::SpinorHartreeFock { .. }
         );
         let (mut matrices, mut energy) = self.bare(densities)?;
         if let Some((momentum, strength)) = &self.field {
-            let g = if spinor || densities.len() > 1 {
-                1.
-            } else {
-                2.
-            };
+            let g = degeneracy::<R>(spinor, densities.len());
+            let a = R::constant(*strength);
+            let half_square = R::constant(0.5) * a * a;
             let m = momentum.nrows();
-            let shift = Matrix::identity(m, m) * C64::new(0.5 * strength * strength, 0.);
+            let shift = Matrix::<R>::identity(m, m) * Complex::new(half_square, R::ZERO);
             for (f, d) in matrices.iter_mut().zip(densities) {
-                *f += momentum * C64::new(*strength, 0.) + &shift;
-                energy += g
-                    * (strength * (d * momentum).trace().re
-                        + 0.5 * strength * strength * d.trace().re);
+                *f += momentum * Complex::new(a, R::ZERO) + &shift;
+                energy += g * (a * trace_re(d, momentum) + half_square * d.trace().re);
             }
         }
         Ok(Evaluation { matrices, energy })

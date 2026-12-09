@@ -34,10 +34,11 @@
 //! charge is built from the spin-summed density), so there is no on-site magnetization term to
 //! differentiate.
 use super::{invalid, Layout, Matrix};
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{Real, Result};
+use num_complex::Complex;
 
 /// `I2 x a`: `a` on both spin blocks, nothing between them.
-pub fn doubled(a: &Matrix) -> Matrix {
+pub fn doubled<R: Real>(a: &Matrix<R>) -> Matrix<R> {
     let (r, c) = a.shape();
     let mut out = Matrix::zeros(2 * r, 2 * c);
     for s in 0..2 {
@@ -75,8 +76,8 @@ pub fn doubled_layout(scalar: &Layout) -> Result<Layout> {
 /// ```text
 /// aa = G0 + G3,  bb = G0 - G3,  ab = G1 - i G2,  ba = G1 + i G2.
 /// ```
-pub fn pauli_sum(parts: &[Matrix]) -> Result<Matrix> {
-    let shape = parts.first().map(Matrix::shape);
+pub fn pauli_sum<R: Real>(parts: &[Matrix<R>]) -> Result<Matrix<R>> {
+    let shape = parts.first().map(Matrix::<R>::shape);
     if !matches!(parts.len(), 1 | 4) || parts.iter().any(|g| Some(g.shape()) != shape) {
         return Err(invalid(
             "spinor local term: one (time-reversal) or four Pauli channels of one shape",
@@ -85,7 +86,7 @@ pub fn pauli_sum(parts: &[Matrix]) -> Result<Matrix> {
     if parts.len() == 1 {
         return Ok(doubled(&parts[0]));
     }
-    let (m, i) = (parts[0].nrows(), C64::i());
+    let (m, i) = (parts[0].nrows(), Complex::<R>::i());
     let mut out = Matrix::zeros(2 * m, 2 * m);
     out.view_mut((0, 0), (m, m))
         .copy_from(&(&parts[0] + &parts[3]));

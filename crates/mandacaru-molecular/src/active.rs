@@ -4,11 +4,17 @@ use super::two_body::{TwoBody, TwoBodyBlocking, SKIPPED_BOUND};
 use super::{
     correlation, frame, invalid, local_correlation, scf, transform, MeanField, MolecularIntegrals,
 };
-use mandacaru_math::{linalg::real_eigen, product, Result, C64};
+use crate::real::MolecularReal;
+use mandacaru_math::{linalg::real_eigen, product, raised_tolerance, Result};
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use serde_json::Value;
 use std::sync::Arc;
+
+/// The multiples of the rounding unit of the scalar that the occupation and imaginary-part
+/// tolerances below are never under (float64: the values as entered, whose unit is zero).
+const TOLERANCE_UNITS: u32 = 64;
 
 /// The active-space selection methods, in one place (the bibliography sweep reads them).
 pub const METHODS: &[&str] = &["energy", "mp2", "dlpno-mp2"];
@@ -41,7 +47,7 @@ impl ActiveSpaceMethod {
 
 /// The number of core orbitals (doubly occupied spatial orbitals, or Kramers pairs of a spinor
 /// reference) that `frozen: "auto"` freezes: the filled shells below the valence of each atom.
-pub(super) fn core_orbitals(integrals: &MolecularIntegrals) -> usize {
+pub(super) fn core_orbitals<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> usize {
     if integrals.corrections.is_some() || integrals.paw_supercell.is_some() {
         return 0;
     }
@@ -121,22 +127,22 @@ fn local_options(spec: &Value, method: ActiveSpaceMethod) -> Result<local_correl
     Ok(options)
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// Put the clusters of the natural-orbital `rotation` (columns over the model orbitals)
     /// that lie inside one `domain` of orbital indices into the deterministic frame of
     /// [`frame::fix_cluster_gauge`]; their labels are the natural `occupations`. The
     /// moments are those of the orbitals `model_orbitals * rotation`.
     fn fix_rotation_frame(
         &self,
-        integrals: &MolecularIntegrals,
-        rotation: &mut DMatrix<C64>,
-        occupations: &[f64],
+        integrals: &MolecularIntegrals<R>,
+        rotation: &mut DMatrix<Complex<R>>,
+        occupations: &[R],
         domain: Vec<usize>,
     ) -> Result<()> {
         let basis = self.model_orbitals.map(|v| v.re);
         let mut lab = frame::lab_moments(integrals);
         let mut in_model_frame =
-            |block: &DMatrix<f64>, operators: bool| lab(&(&basis * block), operators);
+            |block: &DMatrix<R>, operators: bool| lab(&(&basis * block), operators);
         frame::fix_cluster_gauge(rotation, occupations, &[domain], &mut in_model_frame)?;
         Ok(())
     }
@@ -144,9 +150,9 @@ impl MeanField {
     /// block from Coulomb factors, never a full source-MO tensor.
     pub fn active_model(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: &str,
-    ) -> Result<transform::Model> {
+    ) -> Result<transform::Model<R>> {
         self.active_model_with(integrals, specification, Representation::Dense)
     }
     /// [`Self::active_model`] with its two-body part in `representation`; the double-factorized
@@ -154,10 +160,10 @@ impl MeanField {
     /// tensor.
     pub fn active_model_with(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: &str,
         representation: Representation,
-    ) -> Result<transform::Model> {
+    ) -> Result<transform::Model<R>> {
         self.active_model_planned(integrals, specification, representation, None)
     }
     /// The double-factorized active model of `integrals` with the truncation and the kept counts
@@ -166,10 +172,10 @@ impl MeanField {
     /// [`MolecularIntegrals::at_geometry_with_fixed_pivots`] replays the Coulomb pivots.
     pub fn active_model_replaying(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: &str,
         plan: &Replay,
-    ) -> Result<transform::Model> {
+    ) -> Result<transform::Model<R>> {
         self.active_model_planned(
             integrals,
             specification,
@@ -181,11 +187,11 @@ impl MeanField {
     }
     fn active_model_planned(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: &str,
         representation: Representation,
         replay: Option<&[usize]>,
-    ) -> Result<transform::Model> {
+    ) -> Result<transform::Model<R>> {
         integrals.require_hartree_fock_core()?;
         self.require_frame()?;
         let spec: Value =
@@ -212,6 +218,7 @@ impl MeanField {
         if self.method == SpinRep::Spinor {
             return self.active_spinor_model(integrals, &spec, representation, replay);
         }
+        let tolerance = raised_tolerance::<R>(1e-10, TOLERANCE_UNITS);
         let pairs = match &spec["correlating_pairs"] {
             Value::Null => false,
             Value::Bool(b) => *b,
@@ -264,18 +271,18 @@ impl MeanField {
                 (
                     self.natural_occupations
                         .iter()
-                        .filter(|&&n| n > 1e-10)
+                        .filter(|&&n| n > tolerance)
                         .count(),
                     self.natural_occupations
                         .iter()
-                        .filter(|&&n| n >= 2. - 1e-10)
+                        .filter(|&&n| n >= R::constant(2.) - tolerance)
                         .count(),
                 )
             } else {
                 let occ = &self.occupations[0];
                 (
-                    occ.iter().filter(|&&f| f > 1e-10).count(),
-                    occ.iter().filter(|&&f| f >= 1. - 1e-10).count(),
+                    occ.iter().filter(|&&f| f > tolerance).count(),
+                    occ.iter().filter(|&&f| f >= R::ONE - tolerance).count(),
                 )
             }
         } else {
@@ -314,9 +321,9 @@ impl MeanField {
         }
         let ctx = &integrals.context;
         let _workspace = ctx.reserve(product(&[m, m, 16, 16])?)?;
-        let eri = integrals.eri()?;
-        let mut rotation = DMatrix::<C64>::identity(m, m);
-        let mut occupations = vec![];
+        let eri = R::whole_eri(integrals)?;
+        let mut rotation = DMatrix::<Complex<R>>::identity(m, m);
+        let mut occupations: Vec<R> = vec![];
         let mut correlation_energy = None;
         let mut occupied_density = None;
         let mut selection = None;
@@ -325,7 +332,7 @@ impl MeanField {
                 return Err(invalid("MP2 selection needs occupied and virtual orbitals"));
             }
             let c = &self.model_orbitals;
-            if c.iter().any(|v| v.im.abs() > 1e-10) {
+            if c.iter().any(|v| v.im.mag() > tolerance) {
                 return Err(invalid("MP2 selection requires real reference orbitals"));
             }
             let mp2 = if method == ActiveSpaceMethod::DlpnoMp2 {
@@ -347,15 +354,15 @@ impl MeanField {
                 let co = c.columns(0, occupied).into_owned();
                 let cv = c.columns(occupied, m - occupied).into_owned();
                 let block = transform::four(ctx, &eri, [&co, &co, &cv, &cv])?;
-                if block.as_slice().iter().any(|v| v.im.abs() > 1e-10) {
+                if block.as_slice().iter().any(|v| v.im.mag() > tolerance) {
                     return Err(invalid("MP2 selection requires real integrals"));
                 }
-                let mut real = ctx.allocate::<f64>(block.as_slice().len())?;
+                let mut real = ctx.allocate::<R>(block.as_slice().len())?;
                 for (out, value) in real.as_mut_slice().iter_mut().zip(block.as_slice()) {
                     *out = value.re;
                 }
-                let canonical: Vec<_> = (0..m * m)
-                    .map(|i| if i / m == i % m { 1. } else { 0. })
+                let canonical: Vec<R> = (0..m * m)
+                    .map(|i| if i / m == i % m { R::ONE } else { R::ZERO })
                     .collect();
                 correlation::from_block(
                     ctx,
@@ -363,14 +370,14 @@ impl MeanField {
                     &correlation::denominator_levels(
                         &self.energies[0],
                         occupied,
-                        integrals.exchange_madelung()?,
+                        R::constant(integrals.exchange_madelung()?),
                     ),
                     occupied,
                     &canonical,
                 )?
             };
             rotation = DMatrix::from_fn(m, m, |i, j| {
-                C64::new(mp2.rotation.as_slice()[i * m + j], 0.)
+                Complex::new(mp2.rotation.as_slice()[i * m + j], R::ZERO)
             });
             occupations.extend_from_slice(mp2.occupied_occupations.as_slice());
             occupations.extend_from_slice(mp2.virtual_occupations.as_slice());
@@ -388,7 +395,7 @@ impl MeanField {
             occupied_density = Some(mp2.occupied_density);
             if let Some(t) = threshold {
                 for (i, &n) in occupations[..doubly].iter().enumerate() {
-                    if 2. - n < t && !frozen.contains(&i) {
+                    if R::constant(2.) - n < R::constant(t) && !frozen.contains(&i) {
                         frozen.push(i);
                     }
                 }
@@ -438,7 +445,7 @@ impl MeanField {
             return Err(invalid("invalid active orbital selection"));
         };
         if let Some(t) = threshold.filter(|_| !symmetry) {
-            active.retain(|&i| i < occupied || occupations[i] >= t);
+            active.retain(|&i| i < occupied || occupations[i] >= R::constant(t));
         }
         if let Some(setup) = &integrals.paw_setup {
             mandacaru_basis::diffuse::refuse_energy_ranking(
@@ -502,7 +509,7 @@ impl MeanField {
                     }
                     if chosen.contains(&a)
                         || barred.contains(&a)
-                        || threshold.is_some_and(|t| occupations[a] < t)
+                        || threshold.is_some_and(|t| occupations[a] < R::constant(t))
                     {
                         continue;
                     }
@@ -534,7 +541,8 @@ impl MeanField {
                 for (j, &target) in keep.iter().enumerate() {
                     occupations[target] = values[keep.len() - 1 - j];
                     for (i, &source) in keep.iter().enumerate() {
-                        rotation[(source, target)] = C64::new(vectors[(i, keep.len() - 1 - j)], 0.);
+                        rotation[(source, target)] =
+                            Complex::new(vectors[(i, keep.len() - 1 - j)], R::ZERO);
                     }
                 }
                 // Likewise the occupied natural orbitals of a degenerate density block.
@@ -567,8 +575,9 @@ impl MeanField {
         }
         let selected = DMatrix::from_fn(m, active.len(), |i, j| rotation[(i, active[j])]);
         let c = &self.model_orbitals * selected;
+        let two = Complex::new(R::constant(2.), R::ZERO);
         let h = DMatrix::from_fn(m, m, |i, j| {
-            C64::new(integrals.one.as_slice()[i * m + j], 0.)
+            Complex::new(integrals.one.as_slice()[i * m + j], R::ZERO)
         });
         let mut effective = h.clone();
         let mut constant = integrals.nuclear;
@@ -577,15 +586,13 @@ impl MeanField {
                 DMatrix::from_fn(m, frozen.len(), |i, j| self.model_orbitals[(i, frozen[j])]);
             let density = &core * core.adjoint();
             let (j, k) = scf::jk(&eri, m, &density);
-            let potential = j * C64::new(2., 0.) - k;
-            constant += (density.clone() * (h * C64::new(2., 0.) + &potential))
-                .trace()
-                .re;
+            let potential = j * two - k;
+            constant += (density.clone() * (h * two + &potential)).trace().re;
             effective += potential;
         }
         let n = active.len();
         let h = c.adjoint() * effective * &c;
-        let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
         for i in 0..n {
             for j in 0..n {
                 one.as_mut_slice()[i * n + j] = h[(i, j)];
@@ -611,7 +618,7 @@ impl MeanField {
         model.two_body_blocking = blocking;
         model.orbital_indices = active;
         model.frozen_indices = frozen;
-        model.exchange_madelung = integrals.exchange_madelung()?;
+        model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         model.orbital_symmetry_sets = symmetry_sets;
         if let Some(irreps) = orbital_irreps {
             model.crystal_point_symmetry = irreps.point_symmetry(&model.orbital_indices, &model)?;
@@ -642,17 +649,17 @@ impl MeanField {
 /// below [`SKIPPED_BOUND`]. Otherwise it is the whole packed tensor and the record says why: a
 /// tensor is never cut on a symmetry the integrals were not measured to have. Without `irreps`
 /// nothing is asked and nothing is recorded.
-fn two_body_tensor(
+fn two_body_tensor<R: MolecularReal>(
     ctx: &mandacaru_math::Context,
-    eri: &super::integrals::Eri,
-    c: &DMatrix<C64>,
+    eri: &super::integrals::Eri<R>,
+    c: &DMatrix<Complex<R>>,
     irreps: Option<&super::irreps::OrbitalIrreps>,
     active: &[usize],
-) -> Result<(TwoBody, Option<TwoBodyBlocking>)> {
+) -> Result<(TwoBody<R>, Option<TwoBodyBlocking>)> {
     let Some(irreps) = irreps else {
         return Ok((transform::two_electron(ctx, eri, c)?, None));
     };
-    let whole = |reason: String| -> Result<(TwoBody, Option<TwoBodyBlocking>)> {
+    let whole = |reason: String| -> Result<(TwoBody<R>, Option<TwoBodyBlocking>)> {
         Ok((
             transform::two_electron(ctx, eri, c)?,
             Some(TwoBodyBlocking::Whole(reason)),
@@ -693,9 +700,9 @@ fn two_body_tensor(
 /// energy the pair excitation `i^2 -> a^2` costs). `orbitals` are the selection's orbitals
 /// (columns over the orthonormal basis); `F` is the Fock operator of the reference occupations
 /// (2, 1 or 0 per orbital, the open shell's singly occupied orbitals 1).
-pub fn correlating_partners(
-    integrals: &MolecularIntegrals,
-    orbitals: &DMatrix<C64>,
+pub fn correlating_partners<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    orbitals: &DMatrix<Complex<R>>,
     particles: &[usize; 2],
     occupied: &[usize],
     virtuals: &[usize],
@@ -705,22 +712,22 @@ pub fn correlating_partners(
     }
     let ctx = &integrals.context;
     let m = integrals.m();
-    let eri = integrals.eri()?;
+    let eri = R::whole_eri(integrals)?;
     let (high, low) = (
         particles[0].max(particles[1]),
         particles[0].min(particles[1]),
     );
-    let mut density = DMatrix::<C64>::zeros(m, m);
+    let mut density = DMatrix::<Complex<R>>::zeros(m, m);
     for p in 0..high {
         let weight = if p < low { 2. } else { 1. };
         let c = orbitals.column(p);
-        density += c * c.adjoint() * C64::new(weight, 0.);
+        density += c * c.adjoint() * Complex::new(R::constant(weight), R::ZERO);
     }
     let (j, k) = scf::jk(&eri, m, &density);
     let h = DMatrix::from_fn(m, m, |i, j| {
-        C64::new(integrals.one.as_slice()[i * m + j], 0.)
+        Complex::new(integrals.one.as_slice()[i * m + j], R::ZERO)
     });
-    let fock = h + j - k * C64::new(0.5, 0.);
+    let fock = h + j - k * Complex::new(R::constant(0.5), R::ZERO);
     let diagonal =
         |p: usize| (orbitals.column(p).adjoint() * &fock * orbitals.column(p))[(0, 0)].re;
     let co = DMatrix::from_fn(m, occupied.len(), |r, c| orbitals[(r, occupied[c])]);
@@ -728,11 +735,13 @@ pub fn correlating_partners(
     let (no, nv) = (occupied.len(), virtuals.len());
     let block = transform::four(ctx, &eri, [&co, &co, &cv, &cv])?;
     let size = no.max(nv);
-    let mut cost = DMatrix::<f64>::zeros(size, size);
+    let mut cost = DMatrix::<R>::zeros(size, size);
+    let floor = R::constant(1e-6);
     for (r, &i) in occupied.iter().enumerate() {
         for (c, &a) in virtuals.iter().enumerate() {
-            let exchange = block.as_slice()[((r * no + r) * nv + c) * nv + c].norm();
-            let gap = (diagonal(a) - diagonal(i)).max(1e-6);
+            let element = block.as_slice()[((r * no + r) * nv + c) * nv + c];
+            let exchange = element.re.hyp(element.im);
+            let gap = R::larger(diagonal(a) - diagonal(i), floor);
             cost[(r, c)] = -exchange / gap;
         }
     }

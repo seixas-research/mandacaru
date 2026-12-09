@@ -8,13 +8,17 @@
 //! c_ia <-grad chi_a | A_i>`. One function at a time is differentiated, so the
 //! derivative stack of the whole basis never exists.
 use crate::paw::gradient::Occupied;
+use crate::real::MolecularReal;
 use crate::MolecularIntegrals;
 use mandacaru_basis::Radial;
 use mandacaru_math::{product, Buffer, Result};
+use mandacaru_models::grid_xc::RunningSum;
 use nalgebra::{Matrix3, Vector3};
 
-/// The grid points as `[x, y, z]` triples.
-pub(crate) fn points(integrals: &MolecularIntegrals) -> Result<Buffer<f64>> {
+/// The grid points as `[x, y, z]` triples: the coordinates of the geometry, which the basis tables
+/// the derivative of a function is read from take as they are (the stored samples of the basis
+/// are the same tables rounded to the scalar of the calculation).
+pub(crate) fn points<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> Result<Buffer<f64>> {
     let n = integrals.grid.index.points();
     let mut out = integrals.context.allocate::<f64>(product(&[3, n])?)?;
     let workers = integrals.context.width().max(1).min(n.max(1));
@@ -66,53 +70,55 @@ fn orbital_bounding_box(
     Some(ranges)
 }
 
+/// The grid fields the combined contraction takes: the state's (the orbitals, the potentials, the
+/// actions) in the scalar of the calculation, the ionic external potential as the setup tabulates
+/// it (float64, rounded once where it meets the orbitals).
 #[derive(Clone, Copy)]
-pub(super) struct CombinedInputs<'a> {
-    pub psi: &'a [f64],
+pub(super) struct CombinedInputs<'a, R> {
+    pub psi: &'a [R],
     pub external: &'a [f64],
-    pub hartree: &'a [f64],
-    pub xc: Option<&'a [f64]>,
-    pub coulomb: &'a [f64],
-    pub kinetic: Option<&'a [f64]>,
-    pub xc_gradient: Option<&'a [f64]>,
-    pub xc_tau: Option<&'a [f64]>,
+    pub hartree: &'a [R],
+    pub xc: Option<&'a [R]>,
+    pub coulomb: &'a [R],
+    pub kinetic: Option<&'a [R]>,
+    pub xc_gradient: Option<&'a [R]>,
+    pub xc_tau: Option<&'a [R]>,
 }
 
-#[derive(Default)]
-pub(super) struct CombinedOutputs {
-    pub external: Vec<f64>,
-    pub hartree: Vec<f64>,
-    pub xc: Vec<f64>,
-    pub coulomb: Vec<f64>,
-    pub pulay: Vec<f64>,
-    pub kinetic: Option<Vec<f64>>,
-    pub xc_gradient: Option<Vec<f64>>,
-    pub xc_tau: Option<Vec<f64>>,
+pub(super) struct CombinedOutputs<R> {
+    pub external: Vec<R>,
+    pub hartree: Vec<R>,
+    pub xc: Vec<R>,
+    pub coulomb: Vec<R>,
+    pub pulay: Vec<R>,
+    pub kinetic: Option<Vec<R>>,
+    pub xc_gradient: Option<Vec<R>>,
+    pub xc_tau: Option<Vec<R>>,
 }
 
-impl CombinedOutputs {
-    fn new(atoms: usize, inputs: &CombinedInputs<'_>) -> Self {
+impl<R: MolecularReal> CombinedOutputs<R> {
+    fn new(atoms: usize, inputs: &CombinedInputs<'_, R>) -> Self {
         Self {
-            external: vec![0.; 3 * atoms],
-            hartree: vec![0.; 3 * atoms],
-            xc: vec![0.; 3 * atoms],
-            coulomb: vec![0.; 3 * atoms],
-            pulay: vec![0.; 3 * atoms],
-            kinetic: inputs.kinetic.map(|_| vec![0.; 3 * atoms]),
-            xc_gradient: inputs.xc_gradient.map(|_| vec![0.; 3 * atoms]),
-            xc_tau: inputs.xc_tau.map(|_| vec![0.; 3 * atoms]),
+            external: vec![R::ZERO; 3 * atoms],
+            hartree: vec![R::ZERO; 3 * atoms],
+            xc: vec![R::ZERO; 3 * atoms],
+            coulomb: vec![R::ZERO; 3 * atoms],
+            pulay: vec![R::ZERO; 3 * atoms],
+            kinetic: inputs.kinetic.map(|_| vec![R::ZERO; 3 * atoms]),
+            xc_gradient: inputs.xc_gradient.map(|_| vec![R::ZERO; 3 * atoms]),
+            xc_tau: inputs.xc_tau.map(|_| vec![R::ZERO; 3 * atoms]),
         }
     }
 }
 
-pub(super) fn contract_combined(
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
+pub(super) fn contract_combined<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
     points: &[f64],
-    inputs: CombinedInputs<'_>,
-) -> CombinedOutputs {
+    inputs: CombinedInputs<'_, R>,
+) -> CombinedOutputs<R> {
     let n = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let atoms = integrals.geometry.numbers().len();
     let num_orbitals = integrals.basis.orbitals.len();
     if num_orbitals == 0 {
@@ -134,18 +140,18 @@ pub(super) fn contract_combined(
 
     // Each orbital's sums are recorded with its atom and applied afterwards in orbital order: the
     // forces are the same on any number of threads (a partial per worker rounded differently).
-    let worker_fn = |start: usize, end: usize| -> Vec<(usize, [[f64; 3]; 8])> {
+    let worker_fn = |start: usize, end: usize| -> Vec<(usize, [[R; 3]; 8])> {
         let mut records = Vec::new();
-        let mut weight = vec![0.; occupied.len()];
+        let mut weight = vec![R::ZERO; occupied.len()];
         // The same orbital's weight in W = sum w_weight a a^T, for the grid Pulay term.
-        let mut pulay_weight = vec![0.; occupied.len()];
+        let mut pulay_weight = vec![R::ZERO; occupied.len()];
         for a in start..end {
             let orbital = &integrals.basis.orbitals[a];
             for ((w, pw), o) in weight.iter_mut().zip(pulay_weight.iter_mut()).zip(occupied) {
-                *w = 2. * o.weight * o.ao[a];
-                *pw = 2. * o.w_weight * o.ao[a];
+                *w = R::constant(2.) * o.weight * o.ao[a];
+                *pw = R::constant(2.) * o.w_weight * o.ao[a];
             }
-            if weight.iter().chain(&pulay_weight).all(|&w| w == 0.) {
+            if weight.iter().chain(&pulay_weight).all(|&w| w == R::ZERO) {
                 continue;
             }
             let r_cut = match &orbital.radial {
@@ -173,14 +179,9 @@ pub(super) fn contract_combined(
                 None => continue,
             };
 
-            let mut sum_ext = [0.; 3];
-            let mut sum_har = [0.; 3];
-            let mut sum_xc = [0.; 3];
-            let mut sum_coul = [0.; 3];
-            let mut sum_pulay = [0.; 3];
-            let mut sum_kin = [0.; 3];
-            let mut sum_grad = [0.; 3];
-            let mut sum_tau = [0.; 3];
+            // external, Hartree, xc, compensation, Pulay, kinetic, density-gradient, tau
+            let mut sums: [[RunningSum<R>; 3]; 8] =
+                std::array::from_fn(|_| std::array::from_fn(|_| RunningSum::new()));
 
             for ix in ranges[0].clone() {
                 for iy in ranges[1].clone() {
@@ -195,16 +196,16 @@ pub(super) fn contract_combined(
                             continue;
                         }
 
-                        let mut s_wv = 0.;
-                        let mut t_pulay = 0.;
-                        let mut t_xc = 0.;
-                        let mut t_kin = 0.;
-                        let mut t_grad = 0.;
-                        let mut t_tau = 0.;
+                        let mut s_wv = R::ZERO;
+                        let mut t_pulay = R::ZERO;
+                        let mut t_xc = R::ZERO;
+                        let mut t_kin = R::ZERO;
+                        let mut t_grad = R::ZERO;
+                        let mut t_tau = R::ZERO;
 
                         for (i, o) in occupied.iter().enumerate() {
                             let (w, pw) = (weight[i], pulay_weight[i]);
-                            if w == 0. && pw == 0. {
+                            if w == R::ZERO && pw == R::ZERO {
                                 continue;
                             }
                             let v = inputs.psi[i * n + k];
@@ -225,52 +226,47 @@ pub(super) fn contract_combined(
                             }
                         }
 
-                        let t_ext = inputs.external[k] * s_wv;
+                        let t_ext = R::constant(inputs.external[k]) * s_wv;
                         let t_har = inputs.hartree[k] * s_wv;
                         let t_coul = inputs.coulomb[k] * s_wv;
 
-                        if s_wv == 0.
-                            && t_pulay == 0.
-                            && t_xc == 0.
-                            && t_kin == 0.
-                            && t_grad == 0.
-                            && t_tau == 0.
+                        if s_wv == R::ZERO
+                            && t_pulay == R::ZERO
+                            && t_xc == R::ZERO
+                            && t_kin == R::ZERO
+                            && t_grad == R::ZERO
+                            && t_tau == R::ZERO
                         {
                             continue;
                         }
 
                         let gradient = orbital.gradient(point);
                         for axis in 0..3 {
-                            let g = gradient[axis];
-                            sum_ext[axis] += g * t_ext;
-                            sum_har[axis] += g * t_har;
-                            sum_xc[axis] += g * t_xc;
-                            sum_coul[axis] += g * t_coul;
-                            sum_pulay[axis] += g * t_pulay;
+                            let g = R::constant(gradient[axis]);
+                            sums[0][axis].add(g * t_ext);
+                            sums[1][axis].add(g * t_har);
+                            sums[2][axis].add(g * t_xc);
+                            sums[3][axis].add(g * t_coul);
+                            sums[4][axis].add(g * t_pulay);
                             if inputs.kinetic.is_some() {
-                                sum_kin[axis] += g * t_kin;
+                                sums[5][axis].add(g * t_kin);
                             }
                             if inputs.xc_gradient.is_some() {
-                                sum_grad[axis] += g * t_grad;
+                                sums[6][axis].add(g * t_grad);
                             }
                             if inputs.xc_tau.is_some() {
-                                sum_tau[axis] += g * t_tau;
+                                sums[7][axis].add(g * t_tau);
                             }
                         }
                     }
                 }
             }
 
-            records.push((
-                orbital.atom,
-                [
-                    sum_ext, sum_har, sum_xc, sum_coul, sum_pulay, sum_kin, sum_grad, sum_tau,
-                ],
-            ));
+            records.push((orbital.atom, sums.map(|part| part.map(|axis| axis.value()))));
         }
         records
     };
-    let apply = |out: &mut CombinedOutputs, records: &[(usize, [[f64; 3]; 8])]| {
+    let apply = |out: &mut CombinedOutputs<R>, records: &[(usize, [[R; 3]; 8])]| {
         for (atom, sums) in records {
             let [ext, har, xc, coul, pulay, kin, grad, tau] = sums;
             let atom_base = 3 * atom;
@@ -309,19 +305,22 @@ pub(super) fn contract_combined(
     total_out
 }
 
-/// The force on every atom from one action (`nocc * n` values).
-pub(crate) fn contract(
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
+/// The force on every atom from one action (`nocc * n` values), in the scalar of the calculation:
+/// the action, the weights and the sums over the grid are `R` (the sums join in runs of
+/// [`mandacaru_models::grid_xc::GridReal::SUM_CHUNK`] points), and the gradient of a basis function
+/// is read from its table at the point and rounded once.
+pub(crate) fn contract<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
     points: &[f64],
-    action: &[f64],
-) -> Vec<f64> {
+    action: &[R],
+) -> Vec<R> {
     let n = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let atoms = integrals.geometry.numbers().len();
     let num_orbitals = integrals.basis.orbitals.len();
     if num_orbitals == 0 {
-        return vec![0.; 3 * atoms];
+        return vec![R::ZERO; 3 * atoms];
     }
 
     let inv_step = integrals
@@ -339,15 +338,15 @@ pub(crate) fn contract(
 
     // Each orbital's sum is recorded with its atom and applied in orbital order (see
     // `contract_combined`): the same forces on any number of threads.
-    let worker_fn = |start: usize, end: usize| -> Vec<(usize, [f64; 3])> {
+    let worker_fn = |start: usize, end: usize| -> Vec<(usize, [R; 3])> {
         let mut records = Vec::new();
-        let mut weight = vec![0.; occupied.len()];
+        let mut weight = vec![R::ZERO; occupied.len()];
         for a in start..end {
             let orbital = &integrals.basis.orbitals[a];
             for (w, o) in weight.iter_mut().zip(occupied) {
-                *w = 2. * o.weight * o.ao[a];
+                *w = R::constant(2.) * o.weight * o.ao[a];
             }
-            if weight.iter().all(|&w| w == 0.) {
+            if weight.iter().all(|&w| w == R::ZERO) {
                 continue;
             }
             let r_cut = match &orbital.radial {
@@ -374,7 +373,7 @@ pub(crate) fn contract(
                 Some(r) => r,
                 None => continue,
             };
-            let mut sum = [0.; 3];
+            let mut sum: [RunningSum<R>; 3] = std::array::from_fn(|_| RunningSum::new());
             for ix in ranges[0].clone() {
                 for iy in ranges[1].clone() {
                     let base = (ix * ny + iy) * nz;
@@ -387,27 +386,27 @@ pub(crate) fn contract(
                         if r2 > support2 {
                             continue;
                         }
-                        let mut t = 0.;
+                        let mut t = R::ZERO;
                         for (i, &w) in weight.iter().enumerate() {
-                            if w != 0. {
+                            if w != R::ZERO {
                                 t += w * action[i * n + k];
                             }
                         }
-                        if t == 0. {
+                        if t == R::ZERO {
                             continue;
                         }
                         let gradient = orbital.gradient(point);
                         for axis in 0..3 {
-                            sum[axis] += gradient[axis] * t;
+                            sum[axis].add(R::constant(gradient[axis]) * t);
                         }
                     }
                 }
             }
-            records.push((orbital.atom, sum));
+            records.push((orbital.atom, sum.map(|axis| axis.value())));
         }
         records
     };
-    let apply = |out: &mut [f64], records: &[(usize, [f64; 3])]| {
+    let apply = |out: &mut [R], records: &[(usize, [R; 3])]| {
         for (atom, sum) in records {
             for axis in 0..3 {
                 out[3 * atom + axis] -= dv * sum[axis];
@@ -415,7 +414,7 @@ pub(crate) fn contract(
         }
     };
 
-    let mut total_out = vec![0.; 3 * atoms];
+    let mut total_out = vec![R::ZERO; 3 * atoms];
     let workers = integrals.context.width().max(1).min(num_orbitals.max(1));
     let chunk = num_orbitals.div_ceil(workers).max(1);
     let outputs = integrals.context.run(|| {

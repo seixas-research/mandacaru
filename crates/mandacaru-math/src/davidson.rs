@@ -225,10 +225,11 @@ pub fn lowest_seeded<T: Real>(
 /// pseudo-random sign per component (the low diagonal entries weigh most, no component is
 /// zero, and no symmetry of the operator's blocks is shared by the signs).
 pub fn spread_seed<T: Real>(diagonal: &[T]) -> DVector<T> {
-    let low = diagonal
-        .iter()
-        .copied()
-        .fold(T::constant(f64::INFINITY), |low, d| if d < low { d } else { low });
+    let low =
+        diagonal.iter().copied().fold(
+            T::constant(f64::INFINITY),
+            |low, d| if d < low { d } else { low },
+        );
     let mut state = 0x2545_f491_4f6c_dd1du64;
     DVector::from_iterator(
         diagonal.len(),
@@ -496,10 +497,7 @@ fn search<T: Real>(
 /// Raises when the projected `A - B` is not positive definite or a projected `omega^2` is not
 /// positive: the eigenproblem then has no real root there (an unstable reference, in the
 /// language of linear response), and the caller decides what that means.
-pub fn lowest_paired<T: Real>(
-    op: &impl Paired<T>,
-    options: &Options<T>,
-) -> Result<PairedRoots<T>> {
+pub fn lowest_paired<T: Real>(op: &impl Paired<T>, options: &Options<T>) -> Result<PairedRoots<T>> {
     let n = op.dimension();
     check(options, n)?;
     let k = options.roots;

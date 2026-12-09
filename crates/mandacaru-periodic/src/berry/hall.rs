@@ -9,9 +9,11 @@
 //! the Fermi level re-solved on the Berry mesh; its convergence with the mesh is reported
 //! (`sigma_coarse`, the stride-2 sub-mesh, and the fraction of merged plaquettes) and warned about.
 use super::{curvature, invalid, plane_axes, weighted, Bands, Lattice, Manifold, Metal, Sampler};
+use crate::real::PeriodicReal;
 use crate::spectrum;
-use mandacaru_math::{units::Quantity, Error, Result, C64};
+use mandacaru_math::{archive::Scalar, running_sum, units::Quantity, Error, Result};
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// Marks the insulator path's refusal of a metal, which [`anomalous_hall`] answers with the
@@ -93,7 +95,10 @@ pub fn conductivity(reciprocal: &Matrix3<f64>, chern: [i64; 3]) -> ([f64; 3], [[
 
 /// The Hall conductivity on the mesh `size`: an insulator's quantized one from its Chern numbers,
 /// a metal's intrinsic one ([`intrinsic`]).
-pub fn anomalous_hall(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
+pub fn anomalous_hall<R: PeriodicReal>(sampler: &Sampler<'_, R>, size: [usize; 3]) -> Result<Hall>
+where
+    Complex<R>: Scalar,
+{
     match insulating(sampler, size) {
         Err(Error::Unsupported(message)) if message.ends_with(METAL) => intrinsic(sampler, size),
         other => other,
@@ -112,7 +117,10 @@ fn mesh_check(size: [usize; 3]) -> Result<()> {
 
 /// The Hall conductivity of an insulator: every layer of every plane family gives its Chern
 /// number, and the layers of one family must agree.
-fn insulating(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
+fn insulating<R: PeriodicReal>(sampler: &Sampler<'_, R>, size: [usize; 3]) -> Result<Hall>
+where
+    Complex<R>: Scalar,
+{
     mesh_check(size)?;
     let manifold = sampler.manifold(Bands::Occupied, Metal::Unimplemented(METAL))?;
     let lattice = sampler.lattice(size, [0.; 3], &manifold)?;
@@ -161,7 +169,7 @@ fn insulating(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
         cap: 0,
         merged: 0,
         plaquettes: 0,
-        fermi: sampler.state.fermi,
+        fermi: sampler.state.fermi.report(),
         scf_electron_error: 0.,
         warnings: vec![],
     })
@@ -169,14 +177,17 @@ fn insulating(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
 
 /// The links of every point of `lattice` along the three directions over `stride` steps, per
 /// channel: `[channel][direction][point]`.
-fn all_links(
-    sampler: &Sampler,
-    lattice: &Lattice,
+fn all_links<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    lattice: &Lattice<R>,
     stride: usize,
-) -> Result<Vec<[Vec<DMatrix<C64>>; 3]>> {
+) -> Result<Vec<[Vec<DMatrix<Complex<R>>>; 3]>>
+where
+    Complex<R>: Scalar,
+{
     (0..lattice.frames.len())
         .map(|s| {
-            let mut out: [Vec<DMatrix<C64>>; 3] = std::array::from_fn(|_| vec![]);
+            let mut out: [Vec<DMatrix<Complex<R>>>; 3] = std::array::from_fn(|_| vec![]);
             for (d, links) in out.iter_mut().enumerate() {
                 for p in 0..lattice.mesh.points() {
                     let at = lattice.mesh.indices(p);
@@ -201,16 +212,19 @@ struct Sum {
 }
 
 /// The filling-weighted plane numbers of the sub-mesh of stride `stride`.
-fn plane_numbers(
-    sampler: &Sampler,
-    lattice: &Lattice,
-    levels: &[Vec<Vec<f64>>],
-    occupations: &[Vec<Vec<f64>>],
+fn plane_numbers<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    lattice: &Lattice<R>,
+    levels: &[Vec<Vec<R>>],
+    occupations: &[Vec<Vec<R>>],
     stride: usize,
-) -> Result<Sum> {
+) -> Result<Sum>
+where
+    Complex<R>: Scalar,
+{
     let links = all_links(sampler, lattice, stride)?;
     let channels = lattice.frames.len();
-    let full = sampler.degeneracy();
+    let full = R::constant(sampler.degeneracy());
     let mut out = Sum {
         numbers: [0.; 3],
         layers: std::array::from_fn(|_| vec![vec![]; channels]),
@@ -263,18 +277,21 @@ fn plane_numbers(
 /// The intrinsic Hall conductivity of a metal (or of any crystal) on the mesh `size`: the
 /// occupation-weighted lattice field of the converged smearing, averaged over the layers of each
 /// plane family, with the stride-2 sub-mesh value as its convergence estimate.
-pub fn intrinsic(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
+pub fn intrinsic<R: PeriodicReal>(sampler: &Sampler<'_, R>, size: [usize; 3]) -> Result<Hall>
+where
+    Complex<R>: Scalar,
+{
     mesh_check(size)?;
     let (c, state) = (sampler.crystal, sampler.state);
-    let full = sampler.degeneracy();
-    let (smearing, width) = (state.options.smearing, state.options.width);
-    if !(width.is_finite() && width > 0.) {
+    let full = R::constant(sampler.degeneracy());
+    let (smearing, width) = (state.options.smearing, R::constant(state.options.width));
+    if !(width.is_finite_value() && width > R::ZERO) {
         return Err(invalid(
             "the intrinsic Hall conductivity needs a positive smearing width",
         ));
     }
     let window = width * weighted::occupation_window(|x| smearing.occupation(x));
-    let count = |levels: &[f64], mu: f64| levels.iter().filter(|e| **e < mu + window).count();
+    let count = |levels: &[R], mu: R| levels.iter().filter(|e| **e < mu + window).count();
     let mut cap = state
         .eigenvalues
         .iter()
@@ -288,7 +305,7 @@ pub fn intrinsic(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
     let (lattice, levels, mu) = loop {
         let manifold = Manifold::window(sampler.channels(), cap);
         let lattice = sampler.lattice(size, [0.; 3], &manifold)?;
-        let levels: Vec<Vec<Vec<f64>>> = lattice
+        let levels: Vec<Vec<Vec<R>>> = lattice
             .frames
             .iter()
             .map(|frames| {
@@ -298,8 +315,8 @@ pub fn intrinsic(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
                     .collect()
             })
             .collect();
-        let rows: Vec<Vec<f64>> = levels.iter().flatten().cloned().collect();
-        let weights = vec![1. / lattice.mesh.points() as f64; rows.len()];
+        let rows: Vec<Vec<R>> = levels.iter().flatten().cloned().collect();
+        let weights = vec![R::ONE / R::constant(lattice.mesh.points() as f64); rows.len()];
         let mu = spectrum::fermi(&rows, &weights, c.electrons, smearing, width, full)?;
         let needed = rows
             .iter()
@@ -313,18 +330,18 @@ pub fn intrinsic(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
         }
         cap = needed;
     };
-    let electrons_at = |mu: f64| {
-        levels
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|e| full * smearing.occupation((e - mu) / width))
-            .sum::<f64>()
-            / lattice.mesh.points() as f64
+    let electrons_at = |mu: R| {
+        running_sum(
+            levels
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|e| full * smearing.occupation((*e - mu) / width)),
+        ) / R::constant(lattice.mesh.points() as f64)
     };
-    let scf_electron_error = electrons_at(state.fermi) - c.electrons;
-    let occupy = |e: &f64| full * smearing.occupation((e - mu) / width);
-    let occupations: Vec<Vec<Vec<f64>>> = levels
+    let scf_electron_error = (electrons_at(state.fermi) - c.electrons).report();
+    let occupy = |e: &R| full * smearing.occupation((*e - mu) / width);
+    let occupations: Vec<Vec<Vec<R>>> = levels
         .iter()
         .map(|channel| {
             channel
@@ -394,7 +411,7 @@ pub fn intrinsic(sampler: &Sampler, size: [usize; 3]) -> Result<Hall> {
         cap,
         merged: fine.merged,
         plaquettes: fine.plaquettes,
-        fermi: mu,
+        fermi: mu.report(),
         scf_electron_error,
         warnings,
     })

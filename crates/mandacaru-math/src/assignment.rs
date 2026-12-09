@@ -1,27 +1,30 @@
 //! Minimum-cost square assignment by augmenting paths and dual potentials.
-use crate::{product, Context, Error, Result};
+use crate::{product, Context, Error, Real, Result};
 use nalgebra::DMatrix;
-pub fn minimum(context: &Context, cost: &DMatrix<f64>) -> Result<Vec<usize>> {
+/// The assignment of rows to columns of least total cost, with the dual potentials formed in the
+/// precision `T` of the cost.
+pub fn minimum<T: Real>(context: &Context, cost: &DMatrix<T>) -> Result<Vec<usize>> {
     let n = cost.nrows();
-    if n != cost.ncols() || cost.iter().any(|v| !v.is_finite()) {
+    if n != cost.ncols() || cost.iter().any(|v| !v.is_finite_value()) {
         return Err(Error::Invalid(
             "assignment needs a finite square cost matrix".into(),
         ));
     }
     let _memory = context.reserve(product(&[n + 1, 64])?)?;
-    let mut u = vec![0.; n + 1];
-    let mut v = vec![0.; n + 1];
+    let infinity = T::constant(f64::INFINITY);
+    let mut u = vec![T::ZERO; n + 1];
+    let mut v = vec![T::ZERO; n + 1];
     let mut matched = vec![0; n + 1];
     let mut previous = vec![0; n + 1];
     for row in 1..=n {
         matched[0] = row;
         let mut column = 0;
-        let mut distance = vec![f64::INFINITY; n + 1];
+        let mut distance = vec![infinity; n + 1];
         let mut used = vec![false; n + 1];
         loop {
             used[column] = true;
             let row = matched[column];
-            let mut delta = f64::INFINITY;
+            let mut delta = infinity;
             let mut next = 0;
             for j in 1..=n {
                 if !used[j] {
@@ -36,7 +39,7 @@ pub fn minimum(context: &Context, cost: &DMatrix<f64>) -> Result<Vec<usize>> {
                     }
                 }
             }
-            if !delta.is_finite() {
+            if !delta.is_finite_value() {
                 return Err(Error::Invalid("assignment cost arithmetic overflow".into()));
             }
             for j in 0..=n {

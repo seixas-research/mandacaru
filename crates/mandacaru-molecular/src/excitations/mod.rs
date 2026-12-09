@@ -47,11 +47,15 @@ pub use lane::GridWork;
 pub use response::Response;
 pub use unrestricted::Unrestricted;
 
+use super::real::MolecularReal;
 use super::{invalid, MeanField, MolecularIntegrals};
-use mandacaru_math::{davidson, davidson::Options, davidson::Paired, davidson::Symmetric, Result};
+use mandacaru_math::{
+    davidson, davidson::Options, davidson::Paired, davidson::Symmetric, raised_tolerance, Result,
+};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::spin::SpinRep;
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 
 /// Roots closer than this (Hartree) belong to one multiplet: a request that would cut one is
 /// extended to the whole multiplet, whose summed strengths do not depend on the frame the
@@ -162,67 +166,67 @@ impl Request {
 /// 1 beta for an unrestricted reference), occupied and empty orbital indices (in the channel's
 /// ascending order) and its weight (`X^2` for TDA, `X^2 - Y^2` for Casida).
 #[derive(Clone, Debug)]
-pub struct Transition {
+pub struct Transition<R = f64> {
     pub channel: usize,
     pub occupied: usize,
     pub virtual_orbital: usize,
-    pub weight: f64,
+    pub weight: R,
 }
 
 /// One spin channel of the reference: its occupied and empty orbital counts, orbital energies
 /// (Hartree, ascending) and orbitals in the nonorthogonal atomic basis (columns).
-pub struct Channel {
+pub struct Channel<R = f64> {
     pub occupied: usize,
     pub virtual_orbitals: usize,
-    pub orbital_energies: Vec<f64>,
-    pub atomic_orbitals: DMatrix<f64>,
+    pub orbital_energies: Vec<R>,
+    pub atomic_orbitals: DMatrix<R>,
 }
 
-/// The excitations of one request.
-pub struct Excitations {
+/// The excitations of one request, in the precision `R` of the reference they were solved from.
+pub struct Excitations<R: MolecularReal = f64> {
     pub approximation: Approximation,
     pub spin: Spin,
     pub coupling: Kernel,
     /// The functional of a Kohn-Sham reference; `None` for Hartree-Fock.
     pub functional: Option<String>,
     /// `omega_n`, Hartree, ascending.
-    pub energies: Vec<f64>,
+    pub energies: Vec<R>,
     /// `f_n = 2/3 omega_n abs(mu_n)^2` (zero for triplets).
-    pub oscillator_strengths: Vec<f64>,
+    pub oscillator_strengths: Vec<R>,
     /// `mu_n = <0| r |n>`, e Bohr (zero for triplets; the sign of each root is a convention).
-    pub transition_dipoles: Vec<[f64; 3]>,
+    pub transition_dipoles: Vec<[R; 3]>,
     /// The velocity form `p_n = <0| grad |n>` (Bohr^-1; zero for triplets), from `X - Y`.
-    pub transition_velocities: Vec<[f64; 3]>,
+    pub transition_velocities: Vec<[R; 3]>,
     /// `f^V_n = 2/3 abs(p_n)^2 / omega_n`. It equals the length form for exact states of a local
     /// Hamiltonian; in a finite basis, or with exact exchange, the two differ.
-    pub velocity_oscillator_strengths: Vec<f64>,
+    pub velocity_oscillator_strengths: Vec<R>,
     /// `X + Y` of each root and channel (occupied x virtual), `sum (X + Y) . (X - Y) = 1`
     /// (TDA: `X`, normalized).
-    pub plus: Vec<Vec<DMatrix<f64>>>,
+    pub plus: Vec<Vec<DMatrix<R>>>,
     /// `X - Y` of each root and channel (TDA: `X`).
-    pub minus: Vec<Vec<DMatrix<f64>>>,
-    pub transitions: Vec<Vec<Transition>>,
+    pub minus: Vec<Vec<DMatrix<R>>>,
+    pub transitions: Vec<Vec<Transition<R>>>,
     /// The natural transition orbital weights of each root (`sigma_k^2 / sum sigma^2`).
-    pub nto_weights: Vec<Vec<f64>>,
+    pub nto_weights: Vec<Vec<R>>,
     /// The first-order shift of each root from the one-center Hartree kernel that the
     /// linearized PAW one-center energy omits (PAW-LCAO Kohn-Sham only), Hartree.
-    pub one_center_hartree: Option<Vec<f64>>,
+    pub one_center_hartree: Option<Vec<R>>,
     /// The first-order shift of each root from the one-center exchange-correlation kernel that
     /// the same linearization omits (PAW-LCAO Kohn-Sham with LDA or PBE only), Hartree: the
     /// second change of `E_xc[n^1] - E_xc[n~^1 + n~_c]` about the spherical reference atom along
     /// the root's spin changes (`molecular::paw::XcSpheres::second_change`). Singlets move the
     /// charge, triplets the magnetization, an unrestricted root both spins.
-    pub one_center_xc: Option<Vec<f64>>,
+    pub one_center_xc: Option<Vec<R>>,
     /// The reference's spin channels: one for a closed shell, alpha and beta otherwise.
-    pub channels: Vec<Channel>,
+    pub channels: Vec<Channel<R>>,
     /// Unrestricted references: `<S^2>` of each root as the singles combination of the
     /// reference's determinants with the root's `X` amplitudes (normalized), and of the reference.
-    pub spin_squared: Option<Vec<f64>>,
-    pub reference_spin_squared: Option<f64>,
+    pub spin_squared: Option<Vec<R>>,
+    pub reference_spin_squared: Option<R>,
     /// Roots asked for, and how many more the multiplet rule added.
     pub requested: usize,
     pub added: usize,
-    pub residuals: Vec<f64>,
+    pub residuals: Vec<R>,
     pub iterations: usize,
     pub applications: usize,
     /// The multiply-adds of the orbital-pair contractions the solve made, counted analytically
@@ -242,11 +246,13 @@ pub struct Excitations {
     /// A spinor reference (a spin-orbit dataset or noncollinear moments): the complex moments,
     /// amplitudes and spinors. Then `transition_dipoles`, `transition_velocities`, `plus` and
     /// `minus` are empty, the one channel holds the spinor counts and energies (its real
-    /// `atomic_orbitals` empty) and the transitions are between spinors. `None` otherwise.
+    /// `atomic_orbitals` empty) and the transitions are between spinors. `None` otherwise. The
+    /// spinor lane is `f64` (its kernels belong to the noncollinear models), so this is `None`
+    /// for every other precision.
     pub spinor: Option<spinor::Spinors>,
 }
-impl Excitations {
-    fn amplitude(&self, root: usize, channel: usize) -> Result<(&DMatrix<f64>, &Channel)> {
+impl<R: MolecularReal> Excitations<R> {
+    fn amplitude(&self, root: usize, channel: usize) -> Result<(&DMatrix<R>, &Channel<R>)> {
         if self.spinor.is_some() {
             return Err(mandacaru_math::Error::Unsupported(
                 "the transition density and natural transition orbitals of a spinor reference \
@@ -268,12 +274,12 @@ impl Excitations {
     }
     /// The transition density matrix of `root` in `channel` in the nonorthogonal atomic basis,
     /// `T = C_o (X + Y) C_v^T`, symmetrized (the spatial factor of that spin's change).
-    pub fn transition_density(&self, root: usize, channel: usize) -> Result<DMatrix<f64>> {
+    pub fn transition_density(&self, root: usize, channel: usize) -> Result<DMatrix<R>> {
         let (plus, c) = self.amplitude(root, channel)?;
         let o = c.occupied;
         let a = &c.atomic_orbitals;
         let t = a.columns(0, o) * plus * a.columns(o, c.virtual_orbitals).transpose();
-        Ok((&t + t.transpose()) * 0.5)
+        Ok((&t + t.transpose()) * R::constant(0.5))
     }
     /// The transition density of `root` sampled on the isolated `grid`
     /// (`observables::sample_pairs`). With `channel` `None` it is the charge transition density,
@@ -283,14 +289,16 @@ impl Excitations {
     /// of [`Self::transition_density`].
     pub fn transition_field(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         root: usize,
         channel: Option<usize>,
         grid: &mandacaru_math::SpatialGrid,
     ) -> Result<super::observables::PairField> {
         let t = match (channel, self.spin) {
             (Some(c), _) => self.transition_density(root, c)?,
-            (None, Spin::Singlet) => self.transition_density(root, 0)? * std::f64::consts::SQRT_2,
+            (None, Spin::Singlet) => {
+                self.transition_density(root, 0)? * R::constant(std::f64::consts::SQRT_2)
+            }
             (None, Spin::Unrestricted) => {
                 self.transition_density(root, 0)? + self.transition_density(root, 1)?
             }
@@ -304,6 +312,89 @@ impl Excitations {
         };
         super::observables::sample_pairs(integrals, grid, &t)
     }
+    /// The natural transition orbitals of `root` in `channel`: weights (within the channel) and
+    /// the occupied and empty orbital pairs (columns in the nonorthogonal atomic basis), in
+    /// descending weight.
+    pub fn natural_transition_orbitals(
+        &self,
+        root: usize,
+        channel: usize,
+    ) -> Result<(Vec<R>, DMatrix<R>, DMatrix<R>)> {
+        let (plus, c) = self.amplitude(root, channel)?;
+        properties::natural_transition_orbitals(plus, &c.atomic_orbitals, c.occupied)
+    }
+    /// Sample an occupied (hole) or empty (particle) natural transition orbital of `root` on
+    /// `grid` as a volumetric field, returning `(weight, field)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn natural_transition_orbital_field(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        root: usize,
+        index: usize,
+        kind: &str,
+        channel: usize,
+        grid: &mandacaru_math::SpatialGrid,
+        component: &str,
+        spin_component: Option<usize>,
+    ) -> Result<(R, super::observables::Field)> {
+        let is_occupied = match kind {
+            "occupied" | "hole" => true,
+            "empty" | "virtual" | "particle" => false,
+            _ => return Err(invalid(
+                "NTO kind must be \"occupied\" (\"hole\") or \"empty\" (\"virtual\", \"particle\")",
+            )),
+        };
+        if let Some(spinors) = self.spinor.as_ref() {
+            if channel != 0 {
+                return Err(invalid("a spinor reference has one channel (channel=0)"));
+            }
+            let (weights, holes, particles) = spinors.natural_transition_orbitals(root)?;
+            if index >= weights.len() {
+                return Err(invalid("NTO pair index out of range"));
+            }
+            let m = integrals.m();
+            let col = if is_occupied {
+                holes.column(index)
+            } else {
+                particles.column(index)
+            };
+            let round =
+                |z: &mandacaru_math::C64| Complex::new(R::constant(z.re), R::constant(z.im));
+            let alpha: Vec<Complex<R>> = col.rows(0, m).iter().map(round).collect();
+            let beta: Vec<Complex<R>> = col.rows(m, m).iter().map(round).collect();
+            let field = super::observables::sample_atomic_orbital(
+                integrals,
+                grid,
+                &alpha,
+                Some(&beta),
+                component,
+                spin_component,
+            )?;
+            return Ok((R::constant(weights[index]), field));
+        }
+        let (weights, holes, particles) = self.natural_transition_orbitals(root, channel)?;
+        if index >= weights.len() {
+            return Err(invalid("NTO pair index out of range"));
+        }
+        let col = if is_occupied {
+            holes.column(index)
+        } else {
+            particles.column(index)
+        };
+        let alpha: Vec<Complex<R>> = col.iter().map(|&v| Complex::new(v, R::ZERO)).collect();
+        let field = super::observables::sample_atomic_orbital(
+            integrals,
+            grid,
+            &alpha,
+            None,
+            component,
+            spin_component,
+        )?;
+        Ok((weights[index], field))
+    }
+}
+
+impl Excitations {
     /// The transition density of the spinor state `root` sampled on the isolated `grid`: the
     /// Pauli component `component` (0 the charge, 1 to 3 the magnetization along x, y, z) of the
     /// complex transition density `<0| psi+ sigma psi |n>`, as its real and imaginary parts
@@ -354,85 +445,6 @@ impl Excitations {
             .ok_or_else(|| invalid("this is not a spinor reference's excitations"))?
             .natural_transition_orbitals(root)
     }
-    /// The natural transition orbitals of `root` in `channel`: weights (within the channel) and
-    /// the occupied and empty orbital pairs (columns in the nonorthogonal atomic basis), in
-    /// descending weight.
-    pub fn natural_transition_orbitals(
-        &self,
-        root: usize,
-        channel: usize,
-    ) -> Result<(Vec<f64>, DMatrix<f64>, DMatrix<f64>)> {
-        let (plus, c) = self.amplitude(root, channel)?;
-        properties::natural_transition_orbitals(plus, &c.atomic_orbitals, c.occupied)
-    }
-    /// Sample an occupied (hole) or empty (particle) natural transition orbital of `root` on
-    /// `grid` as a volumetric field, returning `(weight, field)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn natural_transition_orbital_field(
-        &self,
-        integrals: &MolecularIntegrals,
-        root: usize,
-        index: usize,
-        kind: &str,
-        channel: usize,
-        grid: &mandacaru_math::SpatialGrid,
-        component: &str,
-        spin_component: Option<usize>,
-    ) -> Result<(f64, super::observables::Field)> {
-        use mandacaru_math::C64;
-        let is_occupied = match kind {
-            "occupied" | "hole" => true,
-            "empty" | "virtual" | "particle" => false,
-            _ => return Err(invalid(
-                "NTO kind must be \"occupied\" (\"hole\") or \"empty\" (\"virtual\", \"particle\")",
-            )),
-        };
-        if self.spinor.is_some() {
-            if channel != 0 {
-                return Err(invalid("a spinor reference has one channel (channel=0)"));
-            }
-            let (weights, holes, particles) = self.spinor_natural_transition_orbitals(root)?;
-            if index >= weights.len() {
-                return Err(invalid("NTO pair index out of range"));
-            }
-            let m = integrals.m();
-            let col = if is_occupied {
-                holes.column(index)
-            } else {
-                particles.column(index)
-            };
-            let alpha: Vec<C64> = col.rows(0, m).iter().copied().collect();
-            let beta: Vec<C64> = col.rows(m, m).iter().copied().collect();
-            let field = super::observables::sample_atomic_orbital(
-                integrals,
-                grid,
-                &alpha,
-                Some(&beta),
-                component,
-                spin_component,
-            )?;
-            return Ok((weights[index], field));
-        }
-        let (weights, holes, particles) = self.natural_transition_orbitals(root, channel)?;
-        if index >= weights.len() {
-            return Err(invalid("NTO pair index out of range"));
-        }
-        let col = if is_occupied {
-            holes.column(index)
-        } else {
-            particles.column(index)
-        };
-        let alpha: Vec<C64> = col.iter().map(|&v| C64::new(v, 0.)).collect();
-        let field = super::observables::sample_atomic_orbital(
-            integrals,
-            grid,
-            &alpha,
-            None,
-            component,
-            spin_component,
-        )?;
-        Ok((weights[index], field))
-    }
 }
 
 /// The Fock matrices of the energy `reference` minimizes, at the density matrices `densities`
@@ -450,12 +462,11 @@ impl Excitations {
 /// `gradient.rs`) and refuse a hybrid + U before reaching this oracle; the oracle carries no guard
 /// of that scope because the additivity gate of `tests/molecular_hubbard_hybrid.rs` evaluates it
 /// on a hybrid + U state.
-pub fn reference_fock(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    densities: &[DMatrix<mandacaru_math::C64>],
-) -> Result<Vec<DMatrix<mandacaru_math::C64>>> {
-    use mandacaru_math::C64;
+pub fn reference_fock<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    densities: &[DMatrix<Complex<R>>],
+) -> Result<Vec<DMatrix<Complex<R>>>> {
     let m = integrals.m();
     if densities.is_empty() || densities.len() > 2 || densities.iter().any(|d| d.shape() != (m, m))
     {
@@ -468,9 +479,9 @@ pub fn reference_fock(
         .run(|| match reference.functional.as_deref() {
             Some(name) => Ok(super::dft::response(integrals, densities, name)?.0),
             None => {
-                let eri = integrals.eri()?;
+                let eri = R::whole_eri(integrals)?;
                 let h = DMatrix::from_fn(m, m, |a, b| {
-                    C64::new(integrals.one.as_slice()[a * m + b], 0.)
+                    Complex::new(integrals.one.as_slice()[a * m + b], R::ZERO)
                 });
                 let parts: Vec<_> = densities
                     .iter()
@@ -478,7 +489,7 @@ pub fn reference_fock(
                     .collect();
                 if densities.len() == 1 {
                     let (j, k) = &parts[0];
-                    return Ok(vec![&h + j * C64::new(2., 0.) - k]);
+                    return Ok(vec![&h + j * Complex::new(R::constant(2.), R::ZERO) - k]);
                 }
                 let total = &parts[0].0 + &parts[1].0;
                 Ok(parts.iter().map(|(_, k)| &h + &total - k).collect())
@@ -490,23 +501,27 @@ pub fn reference_fock(
 /// [`Response`] or the [`Unrestricted`] one.
 /// `diag(e_a - e_i) block + kernel`: the gaps of the transitions plus a kernel product, the form
 /// of a collinear operator's `(A + B) block`, `(A - B) block` and `A block`.
-pub(super) fn with_gaps(delta: &[f64], block: &DMatrix<f64>, kernel: DMatrix<f64>) -> DMatrix<f64> {
+pub(super) fn with_gaps<R: MolecularReal>(
+    delta: &[R],
+    block: &DMatrix<R>,
+    kernel: DMatrix<R>,
+) -> DMatrix<R> {
     DMatrix::from_fn(block.nrows(), block.ncols(), |r, c| {
         delta[r] * block[(r, c)]
     }) + kernel
 }
 
-pub(super) trait Operator {
+pub(super) trait Operator<R: MolecularReal = f64> {
     fn dimension(&self) -> usize;
     /// `e_a - e_i` of every transition (the preconditioner).
-    fn delta(&self) -> &[f64];
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>>;
+    fn delta(&self) -> &[R];
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>>;
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>>;
+    fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>>;
     fn spin(&self) -> Spin;
     /// The real orbital frames the transitions run over, in order (empty for an operator with
     /// none, a spinor's): what the irreps of the transitions are read from.
-    fn frames(&self) -> Vec<blocks::Frame<'_>> {
+    fn frames(&self) -> Vec<blocks::Frame<'_, R>> {
         Vec::new()
     }
     /// The multiply-adds of the orbital-pair contractions applied so far (`restricted`); zero for
@@ -520,52 +535,52 @@ pub(super) trait Operator {
     }
     /// Clears from a correction vector the rounding noise outside the irrep it lies in, for an
     /// operator that is applied irrep by irrep ([`mandacaru_math::davidson::Symmetric::clean`]).
-    fn clean(&self, _vector: &mut DVector<f64>) {}
+    fn clean(&self, _vector: &mut DVector<R>) {}
     /// Gives back what the operator keeps between applications (its grid lanes): the solve is
     /// over.
     fn release(&self) {}
 }
 
 struct Tda<'r, O>(&'r O);
-impl<O: Operator> Symmetric for Tda<'_, O> {
+impl<R: MolecularReal, O: Operator<R>> Symmetric<R> for Tda<'_, O> {
     fn dimension(&self) -> usize {
         self.0.dimension()
     }
-    fn diagonal(&self) -> Vec<f64> {
+    fn diagonal(&self) -> Vec<R> {
         self.0.delta().to_vec()
     }
-    fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.0.resonant(block)
     }
-    fn clean(&self, vector: &mut DVector<f64>) {
+    fn clean(&self, vector: &mut DVector<R>) {
         self.0.clean(vector);
     }
 }
 struct Full<'r, O>(&'r O);
-impl<O: Operator> Paired for Full<'_, O> {
+impl<R: MolecularReal, O: Operator<R>> Paired<R> for Full<'_, O> {
     fn dimension(&self) -> usize {
         self.0.dimension()
     }
-    fn diagonal(&self) -> Vec<f64> {
+    fn diagonal(&self) -> Vec<R> {
         self.0.delta().to_vec()
     }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.0.sum(block)
     }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.0.difference(block)
     }
-    fn clean(&self, vector: &mut DVector<f64>) {
+    fn clean(&self, vector: &mut DVector<R>) {
         self.0.clean(vector);
     }
 }
 
 /// The roots of one solve: energies, `X + Y`, `X - Y` (columns), residuals, counters.
-struct Solved {
-    values: Vec<f64>,
-    plus: DMatrix<f64>,
-    minus: DMatrix<f64>,
-    residuals: Vec<f64>,
+struct Solved<R: MolecularReal = f64> {
+    values: Vec<R>,
+    plus: DMatrix<R>,
+    minus: DMatrix<R>,
+    residuals: Vec<R>,
     iterations: usize,
     applications: usize,
     /// The operator's orbital-pair products over the solve (set by `blocks::roots_by_irrep`).
@@ -574,27 +589,55 @@ struct Solved {
     work: GridWork,
 }
 
-fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<Solved> {
-    let mut options = Options::new(roots);
-    options.tolerance = request.tolerance;
+fn solve<R: MolecularReal, O: Operator<R>>(
+    response: &O,
+    request: &Request,
+    roots: usize,
+) -> Result<Solved<R>> {
+    let mut options = Options::<R>::new(roots);
+    // The residual `A x - theta x` of a root cannot fall below the rounding of the float32
+    // operator's own product, which grows with the size of the operator: its largest orbital-energy
+    // difference `scale`. Measured on the four roots of the unrestricted H2 operator (dimension
+    // 14, scale 2.648 Ha): the fourth stops at a true residual, from a fresh `A x`, of 2.6e-5 with
+    // a basis of 12 and 2.3e-5 with 13 (73 to 82 times `eps scale`), while the basis stays
+    // orthonormal (|V^T V - I| = 1.2e-7) and its last correction is rounding (8.6e-7); the other
+    // roots and the restricted solves (scale 2.06 to 2.65) end under 3 times `eps scale`. The
+    // tolerance is therefore never below `FLOOR_MULTIPLE eps scale` (2.7 times the measured
+    // multiple; 6.3e-5 for that operator), nor below 128 units of the rounding. At float64 the
+    // rounding unit is zero: the value as entered.
+    const FLOOR_MULTIPLE: f64 = 200.;
+    let scale = response
+        .delta()
+        .iter()
+        .fold(R::ZERO, |a, d| if d.mag() > a { d.mag() } else { a });
+    let floor = R::constant(FLOOR_MULTIPLE) * R::TOLERANCE_UNIT * scale;
+    let asked = raised_tolerance::<R>(request.tolerance, 128);
+    options.tolerance = if asked < floor { floor } else { asked };
     options.max_iterations = request.max_iterations;
-    let unconverged = |iterations: usize, residual: f64| {
+    let unconverged = |iterations: usize, residual: R| {
         mandacaru_math::Error::Kernel(format!(
             "the excitation solver did not converge in {iterations} iterations (largest residual \
              {residual:.2e} above the tolerance {:.1e}); raise max_iterations or the tolerance",
-            request.tolerance
+            options.tolerance
         ))
     };
     match request.approximation {
         Approximation::TammDancoff => {
             let roots = davidson::lowest(&Tda(response), &options)?;
             if !roots.converged {
-                let worst = roots.residuals.iter().copied().fold(0., f64::max);
-                return Err(unconverged(roots.iterations, worst));
+                return Err(unconverged(
+                    roots.iterations,
+                    largest_residual(&roots.residuals),
+                ));
             }
             // A non-positive root of A is a lower state of this symmetry than the reference: the
             // restricted reference is unstable (a stretched bond's triplet, for example).
-            if let Some((root, omega)) = roots.values.iter().enumerate().find(|(_, w)| **w <= 0.) {
+            if let Some((root, omega)) = roots
+                .values
+                .iter()
+                .enumerate()
+                .find(|(_, w)| **w <= R::ZERO)
+            {
                 return Err(invalid(format!(
                     "the {} Tamm-Dancoff problem has a non-positive root (root {root}, omega = \
                      {omega:.6e} Ha): the reference is unstable in this symmetry; {}",
@@ -625,8 +668,10 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
                     other => other,
                 })?;
             if !roots.converged {
-                let worst = roots.residuals.iter().copied().fold(0., f64::max);
-                return Err(unconverged(roots.iterations, worst));
+                return Err(unconverged(
+                    roots.iterations,
+                    largest_residual(&roots.residuals),
+                ));
             }
             Ok(Solved {
                 values: roots.values,
@@ -640,6 +685,14 @@ fn solve<O: Operator>(response: &O, request: &Request, roots: usize) -> Result<S
             })
         }
     }
+}
+
+/// The largest of `residuals` (`f64::max` over them, from zero: a NaN is skipped).
+fn largest_residual<R: MolecularReal>(residuals: &[R]) -> R {
+    residuals
+        .iter()
+        .copied()
+        .fold(R::ZERO, |worst, r| if r > worst { r } else { worst })
 }
 
 /// What an unstable reference of `spin` should be replaced with.
@@ -671,7 +724,10 @@ fn check_count(n: usize, request: &Request) -> Result<()> {
 
 /// The lowest roots of `operator` for `request`, completed to whole multiplets: the solve and
 /// the number of roots kept.
-fn roots<O: Operator>(operator: &O, request: &Request) -> Result<(Solved, usize)> {
+fn roots<R: MolecularReal, O: Operator<R>>(
+    operator: &O,
+    request: &Request,
+) -> Result<(Solved<R>, usize)> {
     let n = operator.dimension();
     check_count(n, request)?;
     let mut extra = 3;
@@ -679,7 +735,9 @@ fn roots<O: Operator>(operator: &O, request: &Request) -> Result<(Solved, usize)
         let roots = (request.num_states + extra).min(n);
         let solved = solve(operator, request, roots)?;
         let mut count = request.num_states;
-        while count < roots && solved.values[count] - solved.values[count - 1] < DEGENERATE_ROOTS {
+        while count < roots
+            && solved.values[count] - solved.values[count - 1] < R::constant(DEGENERATE_ROOTS)
+        {
             count += 1;
         }
         if count < roots || roots == n {
@@ -689,14 +747,12 @@ fn roots<O: Operator>(operator: &O, request: &Request) -> Result<(Solved, usize)
     }
 }
 
-/// The lowest `request.num_states` excitations of `reference` (completed to whole multiplets):
-/// spin-adapted for a closed-shell (restricted) reference, spin-conserving for an unrestricted
-/// one, two-component for a spinor Kohn-Sham reference ([`Excitations::spinor`]).
-pub fn excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+/// What every route into the excitations checks first.
+fn check_request<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<Excitations> {
+) -> Result<()> {
     if request.num_states == 0 {
         return Err(invalid("num_states must be at least 1"));
     }
@@ -708,12 +764,72 @@ pub fn excitations(
     if reference.functional.is_none() {
         integrals.require_hartree_fock_core()?;
     }
+    Ok(())
+}
+
+/// The lowest `request.num_states` excitations of `reference` (completed to whole multiplets):
+/// spin-adapted for a closed-shell (restricted) reference, spin-conserving for an unrestricted
+/// one, two-component for a spinor Kohn-Sham reference ([`Excitations::spinor`]).
+pub fn excitations(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    request: &Request,
+) -> Result<Excitations> {
+    if reference.method == SpinRep::Spinor {
+        check_request(integrals, reference, request)?;
+        return integrals.context.run(|| {
+            if reference.is_ensemble() {
+                ensemble::spinor_excitations(integrals, reference, request)
+            } else {
+                spinor::spinor_excitations(integrals, reference, request)
+            }
+        });
+    }
+    excitations_in(integrals, reference, request)
+}
+
+/// The excitations of a reference of any scalar: [`excitations_in`], except that a spinor
+/// reference runs the float64 spinor lane ([`excitations`]; its kernels belong to the
+/// noncollinear models) and a spinor reference of another precision is refused by name.
+pub fn excitations_of<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    request: &Request,
+) -> Result<Excitations<R>> {
+    if reference.method == SpinRep::Spinor {
+        if let (Some(integrals), Some(reference)) = (
+            (integrals as &dyn std::any::Any).downcast_ref::<MolecularIntegrals<f64>>(),
+            (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
+        ) {
+            let found = excitations(integrals, reference, request)?;
+            if let Ok(found) = (Box::new(found) as Box<dyn std::any::Any>).downcast::<Excitations<R>>() {
+                return Ok(*found);
+            }
+        }
+    }
+    excitations_in(integrals, reference, request)
+}
+
+/// The excitations of a collinear `reference` (closed-shell, unrestricted, or a fractional-
+/// occupation ensemble of either) in the precision `R` of its integrals. A spinor reference
+/// raises: its noncollinear kernels are not yet generic in the precision, so it runs through
+/// [`excitations`] alone.
+pub fn excitations_in<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    request: &Request,
+) -> Result<Excitations<R>> {
+    check_request(integrals, reference, request)?;
+    if reference.method == SpinRep::Spinor {
+        return Err(mandacaru_math::Error::Unsupported(
+            "a spinor reference's excitations run through `excitations`, in float64: the \
+             noncollinear kernels are not yet generic in the precision"
+                .into(),
+        ));
+    }
     integrals.context.run(|| {
         if reference.is_ensemble() {
             return ensemble::excitations(integrals, reference, request);
-        }
-        if reference.method == SpinRep::Spinor {
-            return spinor::spinor_excitations(integrals, reference, request);
         }
         if reference.method == SpinRep::Unrestricted {
             if request.spin.is_some() {

@@ -68,6 +68,31 @@ def test_frozen_ready_model_actually_changes_the_native_proposal_probabilities(t
                        atol=1e-14)
 
 
+def _model_numbers(model):
+    """Every network weight and statistic of a model file."""
+    value = json.loads(model.native_json)
+    weights = np.concatenate([np.asarray(row["values"]) for row in value["weights"].values()])
+    return np.concatenate([weights, value["mean"], value["std"], [value["mixing"], value["temperature"]]])
+
+
+def test_a_float32_model_is_stored_as_float32_and_drives_a_float32_search(tmp_path):
+    wide = fit(tmp_path / "wide", fractions=(1.,), parallelization={"threads": 1})
+    narrow = fit(tmp_path / "narrow", fractions=(1.,), precision="float32",
+                 parallelization={"threads": 1})
+    numbers = _model_numbers(narrow)
+    assert numbers.size > 1000
+    # Every stored number is its own float32 rounding: trained and held in float32.
+    assert np.all(numbers.astype(np.float32).astype(np.float64) == numbers)
+    assert not np.all(_model_numbers(wide).astype(np.float32).astype(np.float64) == _model_numbers(wide))
+    with pytest.raises(ValueError, match="float32"):
+        fit(tmp_path / "single", fractions=(1.,), precision="single")
+    for precision in ("float32", "float64"):
+        with calculator(proposal_model=narrow, precision=precision) as calc:
+            result = calc.run()
+            assert result.proposal_reason == narrow.report["reason"]
+            assert result.completed
+
+
 def test_malformed_recorded_training_data_is_rejected(tmp_path):
     store = tmp_path / "broken"
     chains = store / "chains"

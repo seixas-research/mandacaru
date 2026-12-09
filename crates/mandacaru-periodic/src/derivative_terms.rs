@@ -7,7 +7,7 @@
 //! `System::MATRIX_ORDER`), so the totals are what they were bit for bit.
 use crate::gradient::{self, Breakdown, Derivatives, Frozen};
 use crate::stress_terms::{self, Strain, Tensor};
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{Error, Real, Result};
 use mandacaru_models::term::{
     derivative, Claims, DerivativeTerm, Differentiable, Energies, EnergyTerm, Matrices, Owner,
     Pieces, System,
@@ -15,33 +15,33 @@ use mandacaru_models::term::{
 use mandacaru_transport::Ranks;
 
 /// The force of one frozen crystal state.
-struct Force<'a, D: Derivatives> {
+struct Force<'a, R: Real, D: Derivatives<R>> {
     d: &'a D,
-    frozen: &'a Frozen<D::Fields>,
+    frozen: &'a Frozen<D::Fields, R>,
 }
 
 /// The strain derivative of one frozen crystal state.
-struct Stress<'a, S: Strain> {
+struct Stress<'a, R: Real, S: Strain<R>> {
     s: &'a S,
-    frozen: &'a Frozen<S::Fields>,
+    frozen: &'a Frozen<S::Fields, R>,
 }
 
-impl<D: Derivatives> System for Force<'_, D> {
+impl<R: Real, D: Derivatives<R>> System for Force<'_, R, D> {
     type Real = f64;
     type State = ();
     type Fields = ();
     type Matrix = f64;
 }
-impl<D: Derivatives> Differentiable for Force<'_, D> {
+impl<R: Real, D: Derivatives<R>> Differentiable for Force<'_, R, D> {
     type Frozen = Claims;
 }
-impl<S: Strain> System for Stress<'_, S> {
+impl<R: Real, S: Strain<R>> System for Stress<'_, R, S> {
     type Real = f64;
     type State = ();
     type Fields = ();
     type Matrix = f64;
 }
-impl<S: Strain> Differentiable for Stress<'_, S> {
+impl<R: Real, S: Strain<R>> Differentiable for Stress<'_, R, S> {
     type Frozen = Claims;
 }
 
@@ -78,13 +78,14 @@ struct Term<F> {
     explicit: F,
 }
 
-impl<'a, D, F> EnergyTerm<Force<'a, D>> for Term<F>
+impl<'a, R, D, F> EnergyTerm<Force<'a, R, D>> for Term<F>
 where
-    D: Derivatives,
+    R: Real,
+    D: Derivatives<R>,
 {
     fn matrices(
         &self,
-        _system: &Force<'a, D>,
+        _system: &Force<'a, R, D>,
         _state: &(),
         _fields: &(),
         _energies: &mut Energies,
@@ -94,29 +95,31 @@ where
     }
 }
 
-impl<'a, D, F> DerivativeTerm<Force<'a, D>> for Term<F>
+impl<'a, R, D, F> DerivativeTerm<Force<'a, R, D>> for Term<F>
 where
-    D: Derivatives,
-    F: Fn(&Force<'a, D>, &mut Pieces<Vec<f64>>) -> Result<()>,
+    R: Real,
+    D: Derivatives<R>,
+    F: Fn(&Force<'a, R, D>, &mut Pieces<Vec<f64>>) -> Result<()>,
 {
     fn nuclear(
         &self,
-        system: &Force<'a, D>,
+        system: &Force<'a, R, D>,
         frozen: &Claims,
         pieces: &mut Pieces<Vec<f64>>,
     ) -> Result<()> {
-        DerivativeTerm::<Force<'a, D>>::nuclear(&self.owner, system, frozen, pieces)?;
+        DerivativeTerm::<Force<'a, R, D>>::nuclear(&self.owner, system, frozen, pieces)?;
         (self.explicit)(system, pieces)
     }
 }
 
-impl<'a, S, F> EnergyTerm<Stress<'a, S>> for Term<F>
+impl<'a, R, S, F> EnergyTerm<Stress<'a, R, S>> for Term<F>
 where
-    S: Strain,
+    R: Real,
+    S: Strain<R>,
 {
     fn matrices(
         &self,
-        _system: &Stress<'a, S>,
+        _system: &Stress<'a, R, S>,
         _state: &(),
         _fields: &(),
         _energies: &mut Energies,
@@ -126,31 +129,38 @@ where
     }
 }
 
-impl<'a, S, F> DerivativeTerm<Stress<'a, S>> for Term<F>
+impl<'a, R, S, F> DerivativeTerm<Stress<'a, R, S>> for Term<F>
 where
-    S: Strain,
-    F: Fn(&Stress<'a, S>, &mut Pieces<Tensor<f64>>) -> Result<()>,
+    R: Real,
+    S: Strain<R>,
+    F: Fn(&Stress<'a, R, S>, &mut Pieces<Tensor<f64>>) -> Result<()>,
 {
     fn strain(
         &self,
-        system: &Stress<'a, S>,
+        system: &Stress<'a, R, S>,
         frozen: &Claims,
         pieces: &mut Pieces<Tensor<f64>>,
     ) -> Result<()> {
-        DerivativeTerm::<Stress<'a, S>>::strain(&self.owner, system, frozen, pieces)?;
+        DerivativeTerm::<Stress<'a, R, S>>::strain(&self.owner, system, frozen, pieces)?;
         (self.explicit)(system, pieces)
     }
 }
 
-fn flat(v: Vec<[f64; 3]>) -> Vec<f64> {
-    v.into_iter().flatten().collect()
+/// A strain tensor widened to float64 (an `R` widens exactly).
+fn wide<R: Real>(x: Tensor<R>) -> Tensor<f64> {
+    x.map(|row| row.map(R::report))
+}
+
+/// A per-atom term as the flat float64 numbers of a piece (an `R` widens exactly).
+fn flat<R: Real>(v: Vec<[R; 3]>) -> Vec<f64> {
+    v.into_iter().flatten().map(R::report).collect()
 }
 
 /// The term-by-term force of a consistent frozen state, before the point-group average.
-pub(crate) fn forces<D: Derivatives>(
+pub(crate) fn forces<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
-    frozen: &Frozen<D::Fields>,
+    frozen: &Frozen<D::Fields, R>,
 ) -> Result<Breakdown> {
     let atoms = d.layout().atoms;
     // The shared passes, computed once.
@@ -179,8 +189,8 @@ pub(crate) fn forces<D: Derivatives>(
         .into(),
         ..Default::default()
     };
-    type Hook<'a, D> = fn(&Force<'a, D>, &mut Pieces<Vec<f64>>) -> Result<()>;
-    let none: Hook<D> = |_, _| Ok(());
+    type Hook<'a, R, D> = fn(&Force<'a, R, D>, &mut Pieces<Vec<f64>>) -> Result<()>;
+    let none: Hook<R, D> = |_, _| Ok(());
     let one_body = Term {
         owner: ONE_BODY,
         explicit: none,
@@ -192,17 +202,17 @@ pub(crate) fn forces<D: Derivatives>(
     // A meta-GGA's partial-core kinetic density moving (zeros for every other functional).
     let xc = Term {
         owner: XC,
-        explicit: (|f: &Force<D>, pieces: &mut Pieces<Vec<f64>>| {
+        explicit: (|f: &Force<R, D>, pieces: &mut Pieces<Vec<f64>>| {
             pieces.push(
                 "core_kinetic",
                 flat(gradient::core::kinetic(f.d, f.frozen)?),
             )
-        }) as Hook<D>,
+        }) as Hook<R, D>,
     };
     // The screened exact exchange of a hybrid (zeros for a semilocal functional).
     let exchange = Term {
         owner: Owner { prefixes: &[] },
-        explicit: (|f: &Force<D>, pieces: &mut Pieces<Vec<f64>>| {
+        explicit: (|f: &Force<R, D>, pieces: &mut Pieces<Vec<f64>>| {
             let layout = f.d.layout();
             let terms = if gradient::is_hybrid(&layout.request)? {
                 gradient::exchange::contract(f.d, &f.frozen.state)?
@@ -213,10 +223,10 @@ pub(crate) fn forces<D: Derivatives>(
             pieces.push("exchange_functions", flat(terms.functions))?;
             pieces.push("exchange_rows", flat(terms.rows))?;
             pieces.push("exchange_columns", flat(terms.columns))
-        }) as Hook<D>,
+        }) as Hook<R, D>,
     };
     let system = Force { d, frozen };
-    let terms: [&dyn DerivativeTerm<Force<D>>; 4] = [&one_body, &hartree, &xc, &exchange];
+    let terms: [&dyn DerivativeTerm<Force<R, D>>; 4] = [&one_body, &hartree, &xc, &exchange];
     let (pieces, _) = derivative(&system, claims, &terms)?;
     let mut slots = Slots(pieces);
     let mut take = |name| -> Result<Vec<[f64; 3]>> {
@@ -254,10 +264,10 @@ pub(crate) fn forces<D: Derivatives>(
 
 /// The term-by-term strain derivative of a consistent frozen state, projected on the strain
 /// directions (the exact exchange of a hybrid enters after, [`stress_terms::stress_hybrid`]).
-pub(crate) fn stress<S: Strain>(
+pub(crate) fn stress<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
-    frozen: &Frozen<S::Fields>,
+    frozen: &Frozen<S::Fields, R>,
 ) -> Result<stress_terms::Breakdown> {
     let directions = s.directions();
     if directions.is_empty() {
@@ -278,8 +288,8 @@ pub(crate) fn stress<S: Strain>(
         .into(),
         ..Default::default()
     };
-    type Hook<'a, S> = fn(&Stress<'a, S>, &mut Pieces<Tensor<f64>>) -> Result<()>;
-    let none: Hook<S> = |_, _| Ok(());
+    type Hook<'a, R, S> = fn(&Stress<'a, R, S>, &mut Pieces<Tensor<f64>>) -> Result<()>;
+    let none: Hook<R, S> = |_, _| Ok(());
     let one_body = Term {
         owner: ONE_BODY,
         explicit: none,
@@ -288,8 +298,8 @@ pub(crate) fn stress<S: Strain>(
     // one the matrix terms carry.
     let hartree = Term {
         owner: Owner { prefixes: &[] },
-        explicit: (|t: &Stress<S>, pieces: &mut Pieces<Tensor<f64>>| {
-            let project = |x: Tensor<f64>| t.s.directions().project(&x);
+        explicit: (|t: &Stress<R, S>, pieces: &mut Pieces<Tensor<f64>>| {
+            let project = |x: Tensor<R>| t.s.directions().project(&wide(x));
             let hartree = t.s.hartree(&t.frozen.fields, &t.frozen.q)?;
             pieces.push("hartree", project(hartree.jacobian))?;
             pieces.push("kernel", project(hartree.kernel))?;
@@ -299,24 +309,24 @@ pub(crate) fn stress<S: Strain>(
             pieces.push("dense", project(dense.dense))?;
             pieces.push("linear", project(dense.linear))?;
             pieces.push("constants", project(t.s.constants()?))
-        }) as Hook<S>,
+        }) as Hook<R, S>,
     };
     let xc = Term {
         owner: Owner {
             prefixes: &["kinetic_density"],
         },
-        explicit: (|t: &Stress<S>, pieces: &mut Pieces<Tensor<f64>>| {
-            let project = |x: Tensor<f64>| t.s.directions().project(&x);
+        explicit: (|t: &Stress<R, S>, pieces: &mut Pieces<Tensor<f64>>| {
+            let project = |x: Tensor<R>| t.s.directions().project(&wide(x));
             let xc = t.s.xc(&t.frozen.fields)?;
             pieces.push("xc_jacobian", project(xc.jacobian))?;
             pieces.push("xc_gradient", project(xc.gradient))?;
             pieces.push("xc_core", project(xc.core))?;
             pieces.push("xc_core_kinetic", project(xc.core_kinetic))?;
             pieces.push("xc_nonlocal", project(xc.nonlocal))
-        }) as Hook<S>,
+        }) as Hook<R, S>,
     };
     let system = Stress { s, frozen };
-    let terms: [&dyn DerivativeTerm<Stress<S>>; 3] = [&one_body, &hartree, &xc];
+    let terms: [&dyn DerivativeTerm<Stress<R, S>>; 3] = [&one_body, &hartree, &xc];
     let (_, pieces) = derivative(&system, claims, &terms)?;
     let mut slots = Slots(pieces);
     Ok(stress_terms::Breakdown {

@@ -123,7 +123,7 @@ fn a_magnetic_spinor_crystal_has_no_z2_index() {
 #[test]
 fn a_crystal_without_an_inversion_center_refuses_the_parity_route_and_keeps_the_flow() {
     // LiH is polar: no inversion center. Its flow still gives the spin-degenerate zero.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let message = parity::parity(&sampler).unwrap_err().to_string();
     assert!(message.contains("inversion center"), "{message}");

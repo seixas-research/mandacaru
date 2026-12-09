@@ -155,19 +155,25 @@ class TestProviderProfiling:
 
 class TestDriverAcrossProviders:
     @pytest.mark.parametrize("name", PROVIDERS)
-    def test_adapt_vqe_energy_is_provider_independent(self, name, h2_cache):
+    def test_adapt_vqe_energy_is_provider_independent(self, name, h2_cache, capsys):
         reference = Mandacaru(method="adapt-vqe", pool="qeb",
                               load_hamiltonian=h2_cache, trace=False,
                               max_iterations=4).run()
+        capsys.readouterr()
         executed = Mandacaru(method="adapt-vqe", pool="qeb",
-                             load_hamiltonian=h2_cache, trace=False,
+                             load_hamiltonian=h2_cache, trace=True,
                              max_iterations=4, backend_provider=name,
                              execute_circuits=True).run()
+        out = capsys.readouterr().out
         assert executed.optimal_energy == pytest.approx(
             reference.optimal_energy, abs=1e-8 * HARTREE_TO_EV)
         # The selected *set* must match; the order of symmetry-degenerate
         # operators can be decided by optimizer noise below 1e-9.
         assert set(executed.operators) == set(reference.operators)
+        # `[OPTIMIZATION SETUP]` is one option per line, `key: value`, and it
+        # is the same block whether the run prints it or writes it to `txt=`.
+        assert re.search(rf"^\s+backend_provider: {name}$", out, re.M)
+        assert re.search(r"^\s+circuit_execution: True$", out, re.M)
 
     @pytest.mark.parametrize("name", PROVIDERS)
     def test_vqe_energy_is_provider_independent(self, name, h2_cache):
@@ -180,14 +186,3 @@ class TestDriverAcrossProviders:
         # (double) excitation but only close for the general cluster operator.
         assert executed.optimal_energy == pytest.approx(
             reference.optimal_energy, abs=1e-6 * HARTREE_TO_EV)
-
-    @pytest.mark.parametrize("name", PROVIDERS)
-    def test_verbose_header_reports_the_provider(self, name, h2_cache, capsys):
-        Mandacaru(method="adapt-vqe", pool="qeb", load_hamiltonian=h2_cache,
-                  trace=True, max_iterations=1, backend_provider=name,
-                  execute_circuits=True).run()
-        out = capsys.readouterr().out
-        # `[OPTIMIZATION SETUP]` is one option per line, `key: value`, and it
-        # is the same block whether the run prints it or writes it to `txt=`.
-        assert re.search(rf"^\s+backend_provider: {name}$", out, re.M)
-        assert re.search(r"^\s+circuit_execution: True$", out, re.M)

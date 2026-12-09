@@ -121,3 +121,74 @@ fn the_kernel_strain_of_an_alias_averaged_skew_cell_matches_the_energy_differenc
         &[(0, 0), (0, 1), (1, 1), (2, 2)],
     );
 }
+
+/// The kernel over `f32` against the same kernel over `f64` on the same (rounded) node values:
+/// the energy, both partials and the strain term all run in float32, so their differences are
+/// float32 rounding of the whole chain (local functions, transforms, table, convolution). The
+/// measured values are printed; the bounds are per-type constants set above them.
+#[test]
+fn the_float32_kernel_follows_the_float64_kernel_with_its_measured_differences() {
+    // Relative to the largest entry of each field, measured 2026-12-09 (energy 6.1e-6, partials 1.6e-6, strain 1.1e-5): see the printed line.
+    const ENERGY: f64 = 1e-5;
+    const PARTIAL: f64 = 5e-6;
+    const STRAIN: f64 = 2e-5;
+    let ctx = Context::new(Some(1), 1 << 28).unwrap();
+    for (label, shape, step, b) in [
+        (
+            "orthorhombic",
+            [8, 6, 6],
+            [[1.1, 0., 0.], [0., 1.3, 0.], [0., 0., 0.9]],
+            6.3,
+        ),
+        (
+            "hexagonal",
+            [6, 6, 4],
+            [[1., 0.5, 0.], [0., 3f64.sqrt() / 2., 0.], [0., 0., 1.2]],
+            11.95,
+        ),
+    ] {
+        let grid = strained(shape, step, [[0.; 3]; 3]);
+        let (density, sigma) = fields(shape);
+        let narrow = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
+        let (density32, sigma32) = (narrow(&density), narrow(&sigma));
+        let widened = |v: &[f32]| v.iter().map(|x| f64::from(*x)).collect::<Vec<f64>>();
+        // The float64 reference sees exactly the float32 inputs, so only the arithmetic differs.
+        let (density_in, sigma_in) = (widened(&density32), widened(&sigma32));
+        let options = Options {
+            b,
+            ..Default::default()
+        };
+        let wide = evaluate(&ctx, &grid, &density_in, &sigma_in, options).unwrap();
+        let low = evaluate(&ctx, &grid, &density32, &sigma32, options).unwrap();
+        let gap = |a: &[f64], c: &[f32]| {
+            let peak = a.iter().fold(0f64, |m, x| m.max(x.abs()));
+            a.iter()
+                .zip(c)
+                .fold(0f64, |m, (x, y)| m.max((x - f64::from(*y)).abs()))
+                / peak
+        };
+        let energy = (wide.energy - f64::from(low.energy)).abs() / wide.energy.abs();
+        let d_density = gap(wide.density.as_slice(), low.density.as_slice());
+        let d_sigma = gap(wide.sigma.as_slice(), low.sigma.as_slice());
+        let kernel_wide = strain(&ctx, &grid, &density_in, &sigma_in, options).unwrap();
+        let kernel_low = strain(&ctx, &grid, &density32, &sigma32, options).unwrap();
+        let scale = kernel_wide
+            .iter()
+            .flatten()
+            .fold(0f64, |m, x| m.max(x.abs()));
+        let mut d_strain = 0f64;
+        for a in 0..3 {
+            for c in 0..3 {
+                d_strain = d_strain.max((kernel_wide[a][c] - f64::from(kernel_low[a][c])).abs());
+            }
+        }
+        d_strain /= scale;
+        eprintln!(
+            "rVV10 float32 against float64 on {label}: energy {energy:.2e}, d/dn {d_density:.2e}, d/dsigma {d_sigma:.2e}, strain {d_strain:.2e} (relative to the peak)"
+        );
+        assert!(energy < ENERGY, "{label}: energy {energy:e}");
+        assert!(d_density < PARTIAL, "{label}: d/dn {d_density:e}");
+        assert!(d_sigma < PARTIAL, "{label}: d/dsigma {d_sigma:e}");
+        assert!(d_strain < STRAIN, "{label}: strain {d_strain:e}");
+    }
+}

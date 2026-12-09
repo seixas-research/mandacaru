@@ -17,10 +17,40 @@ use super::{
     shapes::{Shapes, Sites, Transient},
 };
 use crate::invalid;
-use mandacaru_math::{reciprocal, spline::Cubic, Buffer, Context, Result, SpatialGrid};
+use mandacaru_math::{reciprocal, spline::Cubic, Buffer, Context, Real, Result, SpatialGrid};
 use mandacaru_paw::fields::place_by;
-use num_complex::Complex64;
-use std::ops::{Add, Mul, Sub};
+use num_complex::{Complex, Complex64};
+use std::ops::{Add, Sub};
+
+/// A value the alias mean of a table is taken in: the weight of an alias is a float64 geometry
+/// number, rounded once into the scalar of the value.
+pub trait Mean: Real {
+    fn weighted(self, weight: f64) -> Self;
+}
+impl Mean for f64 {
+    fn weighted(self, weight: f64) -> Self {
+        self * weight
+    }
+}
+impl Mean for f32 {
+    fn weighted(self, weight: f64) -> Self {
+        self * <f32 as Real>::constant(weight)
+    }
+}
+/// A complex value is averaged as its real scalar is.
+pub trait MeanOf: Copy + Default + Add<Output = Self> + Sub<Output = Self> {
+    fn weighted_by(self, weight: f64) -> Self;
+}
+impl<R: Mean> MeanOf for R {
+    fn weighted_by(self, weight: f64) -> Self {
+        self.weighted(weight)
+    }
+}
+impl<R: Mean> MeanOf for Complex<R> {
+    fn weighted_by(self, weight: f64) -> Self {
+        self * R::constant(weight)
+    }
+}
 
 /// The index pairs of the six Voigt rows.
 pub const VOIGT: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
@@ -37,7 +67,7 @@ fn mean_rows<T>(
     evaluate: &mut dyn FnMut(&[[f64; 3]], &mut [T]) -> Result<()>,
 ) -> Result<Buffer<T>>
 where
-    T: Default + Copy + Add<Output = T> + Sub<Output = T> + Mul<f64, Output = T>,
+    T: MeanOf,
 {
     let n = grid.index.points();
     let shape = grid.index.shape();
@@ -66,11 +96,25 @@ where
         }
         evaluate(&table.vectors[range.clone()], &mut values[..rows * m])?;
         for row in 0..rows {
-            table.combine(
+            // The mean over the aliases of each frequency, in the scalar of the table.
+            let (target, alias) = (
                 &mut out.as_mut_slice()[row * n..(row + 1) * n],
-                range.clone(),
                 &values[row * m..(row + 1) * m],
             );
+            let (mut last, mut base) = (usize::MAX, None);
+            for (k, entry) in range.clone().enumerate() {
+                let at = table.index[entry];
+                let current = match base {
+                    Some(b) if at == last => b,
+                    _ => {
+                        last = at;
+                        let b = target[at];
+                        base = Some(b);
+                        b
+                    }
+                };
+                target[at] = target[at] + (alias[k] - current).weighted_by(table.weights[entry]);
+            }
         }
     }
     Ok(out)
@@ -79,22 +123,22 @@ where
 /// `d K / d eps_ab` of [`super::electrostatics::kernel`], `(6, n)`: per alias
 /// `2 K G_a G_b / G^2` (from `K = 4 pi / G^2`, `d G^2 = -2 G_a G_b`), zero at `G = 0` where the
 /// kernel is dropped.
-pub fn kernel_strain(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<f64>> {
+pub fn kernel_strain<R: Mean>(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<R>> {
     mean_rows(
         ctx,
         grid,
         6,
         0,
-        &mut |vectors: &[[f64; 3]], out: &mut [f64]| {
+        &mut |vectors: &[[f64; 3]], out: &mut [R]| {
             let m = vectors.len();
             for (v, g) in vectors.iter().enumerate() {
                 let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
                 for (row, &(a, b)) in VOIGT.iter().enumerate() {
-                    out[row * m + v] = if g2 > 0. {
+                    out[row * m + v] = R::constant(if g2 > 0. {
                         2. * coulomb(*g) * g[a] * g[b] / g2
                     } else {
                         0.
-                    };
+                    });
                 }
             }
             Ok(())
@@ -105,7 +149,11 @@ pub fn kernel_strain(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<f64>> {
 /// `d I / d eps_ab` of [`super::electrostatics::ion_charge`], `(6, n)`: the Gaussian envelope
 /// `exp(-sigma^2 G^2 / 2)` at the pinned width gives `sigma^2 G_a G_b I(G)` and the atom phases
 /// do not move.
-pub fn ions_strain(ctx: &Context, grid: &SpatialGrid, sites: &Sites) -> Result<Buffer<Complex64>> {
+pub fn ions_strain<R: Mean>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    sites: &Sites,
+) -> Result<Buffer<Complex<R>>> {
     sites.check()?;
     let sigma2 = sites.sigma * sites.sigma;
     mean_rows(
@@ -113,12 +161,13 @@ pub fn ions_strain(ctx: &Context, grid: &SpatialGrid, sites: &Sites) -> Result<B
         grid,
         6,
         0,
-        &mut |vectors: &[[f64; 3]], out: &mut [Complex64]| {
+        &mut |vectors: &[[f64; 3]], out: &mut [Complex<R>]| {
             let m = vectors.len();
             for (v, g) in vectors.iter().enumerate() {
                 let ion = ion_transform(sites, *g);
                 for (row, &(a, b)) in VOIGT.iter().enumerate() {
-                    out[row * m + v] = ion * (sigma2 * g[a] * g[b]);
+                    let value = ion * (sigma2 * g[a] * g[b]);
+                    out[row * m + v] = Complex::new(R::constant(value.re), R::constant(value.im));
                 }
             }
             Ok(())
@@ -131,41 +180,43 @@ pub fn ions_strain(ctx: &Context, grid: &SpatialGrid, sites: &Sites) -> Result<B
 /// per alias, the derivative `d_b` taken by [`Shapes::transform_gradients`] (the slope of the
 /// shape table's interpolant, the harmonics' angular gradient, the atom phases fixed). The
 /// shapes are not symmetric in `ab`, nor is this.
-pub fn hats_strain(
+pub fn hats_strain<R: Mean>(
     ctx: &Context,
     grid: &SpatialGrid,
     shapes: &Shapes,
     sites: &Sites,
-    moments: &[Complex64],
-) -> Result<Buffer<Complex64>> {
+    moments: &[Complex<R>],
+) -> Result<Buffer<Complex<R>>> {
     sites.check()?;
     let rows = sites.channels.len();
     if moments.len() != rows {
         return Err(invalid("one moment per compensation channel"));
     }
     let mut gradients = Vec::new();
-    mean_rows(
-        ctx,
-        grid,
-        9,
-        rows * 3 * 16,
-        &mut |vectors: &[[f64; 3]], out: &mut [Complex64]| {
-            let m = vectors.len();
-            gradients.resize(rows * 3 * m, Complex64::default());
-            shapes.transform_gradients(sites, vectors, &mut gradients, m)?;
-            for (v, g) in vectors.iter().enumerate() {
-                for b in 0..3 {
-                    let slope: Complex64 = (0..rows)
-                        .map(|c| moments[c] * gradients[(c * 3 + b) * m + v])
-                        .sum();
-                    for a in 0..3 {
-                        out[(a * 3 + b) * m + v] = slope * -g[a];
-                    }
+    mean_rows(ctx, grid, 9, rows * 3 * 16, &mut |vectors: &[[f64;
+                                                       3]],
+                                                 out: &mut [Complex<
+        R,
+    >]| {
+        let m = vectors.len();
+        gradients.resize(rows * 3 * m, Complex64::default());
+        shapes.transform_gradients(sites, vectors, &mut gradients, m)?;
+        for (v, g) in vectors.iter().enumerate() {
+            for b in 0..3 {
+                // The shape slopes are a float64 geometry table, rounded once into `R`.
+                let slope: Complex<R> = (0..rows)
+                    .map(|c| {
+                        let table = gradients[(c * 3 + b) * m + v];
+                        moments[c] * Complex::new(R::constant(table.re), R::constant(table.im))
+                    })
+                    .sum();
+                for a in 0..3 {
+                    out[(a * 3 + b) * m + v] = slope * R::constant(-g[a]);
                 }
             }
-            Ok(())
-        },
-    )
+        }
+        Ok(())
+    })
 }
 
 /// `d rho_core / d eps_ab` on the grid nodes for the smooth core `core(radius)` of atoms at

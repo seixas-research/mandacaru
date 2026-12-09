@@ -3,9 +3,10 @@ use crate::{
     amplitude::State, optimizer, search::kernel, search::kernel::Action, search::kernel::Move,
     search::learning::graph::BipartiteGraph, search::learning::graph::Candidates,
     search::learning::training, search::learning::training::Model, solver, solver::Execution,
-    subspace, Operator, QuantumProblem, C64,
+    subspace, Operator, QuantumProblem, Scalar,
 };
 use mandacaru_math::{Buffer, Result};
+use num_complex::Complex;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -17,20 +18,20 @@ use std::{
 /// the slot weights. `gradients` is empty when nothing but the proposal reads them (a uniform
 /// chain that records nothing).
 #[derive(Clone)]
-pub(super) struct Screen {
-    pub(super) gradients: Vec<f64>,
-    pub(super) probabilities: Vec<f64>,
+pub(super) struct Screen<T: Scalar = f64> {
+    pub(super) gradients: Vec<T>,
+    pub(super) probabilities: Vec<T>,
     /// The insertion-slot weights $a_s(L)$, one per slot of the state ([`kernel::position_weights`]
     /// of the length plus one).
-    pub(super) insertion: Vec<f64>,
-    pub(super) curvatures: Option<Vec<f64>>,
+    pub(super) insertion: Vec<T>,
+    pub(super) curvatures: Option<Vec<T>>,
 }
 /// The position weights of a state's deletions and replacements.
 #[derive(Clone)]
-pub(super) struct Weights {
+pub(super) struct Weights<T: Scalar = f64> {
     /// The deletion and replacement position weights $r_i(L)$: [`kernel::position_weights`], or the
     /// softmax of a ready learned model's delete head.
-    pub(super) removal: Vec<f64>,
+    pub(super) removal: Vec<T>,
 }
 /// A relaxed state and, once something needs them, its two analyses. The relaxation is what the
 /// Metropolis test reads (the cost); the screen and the weights are the proposal distribution
@@ -39,24 +40,24 @@ pub(super) struct Weights {
 /// computed when something first needs it ([`Evaluator::screen`], [`Evaluator::weigh`]) and a state
 /// becomes the chain's current state only complete ([`Evaluator::complete`]).
 #[derive(Clone)]
-pub(super) struct Evaluated {
+pub(super) struct Evaluated<T: Scalar = f64> {
     pub(super) sequence: Vec<usize>,
-    pub(super) parameters: Vec<f64>,
-    pub(super) energy: f64,
-    pub(super) cost: f64,
-    pub(super) screen: Option<Arc<Screen>>,
-    pub(super) weights: Option<Arc<Weights>>,
-    pub(super) hessian: Option<Vec<f64>>,
+    pub(super) parameters: Vec<T>,
+    pub(super) energy: T,
+    pub(super) cost: T,
+    pub(super) screen: Option<Arc<Screen<T>>>,
+    pub(super) weights: Option<Arc<Weights<T>>>,
+    pub(super) hessian: Option<Vec<T>>,
     pub(super) success: bool,
     pub(super) message: String,
 }
-impl Evaluated {
-    pub(super) fn screened(&self) -> Result<&Screen> {
+impl<T: Scalar> Evaluated<T> {
+    pub(super) fn screened(&self) -> Result<&Screen<T>> {
         self.screen
             .as_deref()
             .ok_or_else(|| invalid("a search state was used before its pool screen"))
     }
-    pub(super) fn weighed(&self) -> Result<&Weights> {
+    pub(super) fn weighed(&self) -> Result<&Weights<T>> {
         self.weights
             .as_deref()
             .ok_or_else(|| invalid("a search state was used before its removal weights"))
@@ -64,27 +65,29 @@ impl Evaluated {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Ensemble<'a> {
-    pub(super) weights: &'a [f64],
+pub(super) struct Ensemble<'a, T: Scalar = f64> {
+    pub(super) weights: &'a [T],
     pub(super) ref_rows: &'a [usize],
 }
 
-pub(super) struct ScreenCache {
-    pub(super) states: Vec<State>,
-    pub(super) hpsis: Vec<Option<Buffer<C64>>>,
+pub(super) struct ScreenCache<T: Scalar = f64> {
+    pub(super) states: Vec<State<T>>,
+    pub(super) hpsis: Vec<Option<Buffer<Complex<T>>>>,
 }
 
-pub(super) fn parameter_bits(parameters: &[f64]) -> Vec<u64> {
-    parameters.iter().map(|&p| p.to_bits()).collect()
+/// The identity of a start for the warm-start memo: the bits of its angles, each widened exactly
+/// to `f64` (the widening of a float32 is injective, and for float64 it is the number itself).
+pub(super) fn parameter_bits<T: Scalar>(parameters: &[T]) -> Vec<u64> {
+    parameters.iter().map(|&p| p.report().to_bits()).collect()
 }
 
-pub(super) fn adapt_hessian(
+pub(super) fn adapt_hessian<T: Scalar>(
     action: Action,
-    hessian: &[f64],
+    hessian: &[T],
     old_len: usize,
     method: optimizer::Method,
     replace_inherit: bool,
-) -> Option<Vec<f64>> {
+) -> Option<Vec<T>> {
     if hessian.len() != old_len * old_len {
         return None;
     }
@@ -119,43 +122,43 @@ pub(super) fn adapt_hessian(
     }
 }
 
-pub(super) struct WorkerDelta {
-    pub(super) cache: BTreeMap<Vec<usize>, Evaluated>,
-    pub(super) warm_cache: BTreeMap<(Vec<usize>, Vec<u64>), Evaluated>,
+pub(super) struct WorkerDelta<T: Scalar = f64> {
+    pub(super) cache: BTreeMap<Vec<usize>, Evaluated<T>>,
+    pub(super) warm_cache: BTreeMap<(Vec<usize>, Vec<u64>), Evaluated<T>>,
     pub(super) seen: BTreeSet<Vec<usize>>,
-    pub(super) history: Vec<f64>,
+    pub(super) history: Vec<T>,
     pub(super) optimizer_steps: usize,
     pub(super) screenings: usize,
     pub(super) gradient_evaluations: usize,
     pub(super) failures: Vec<(usize, String)>,
 }
 
-pub(super) struct Evaluator<'a> {
-    pub(super) problem: &'a QuantumProblem,
+pub(super) struct Evaluator<'a, T: Scalar = f64> {
+    pub(super) problem: &'a QuantumProblem<T>,
     pub(super) options: &'a SearchOptions,
-    pub(super) learned: Option<&'a Model>,
+    pub(super) learned: Option<&'a Model<T>>,
     pub(super) graph: Option<&'a BipartiteGraph>,
-    pub(super) screen_hamiltonian: Option<&'a Operator>,
-    pub(super) ensemble: Option<Ensemble<'a>>,
-    pub(super) prior_cache: Option<&'a BTreeMap<Vec<usize>, Evaluated>>,
-    pub(super) prior_warm: Option<&'a BTreeMap<(Vec<usize>, Vec<u64>), Evaluated>>,
-    pub(super) cache: BTreeMap<Vec<usize>, Evaluated>,
-    pub(super) warm_cache: BTreeMap<(Vec<usize>, Vec<u64>), Evaluated>,
+    pub(super) screen_hamiltonian: Option<&'a Operator<T>>,
+    pub(super) ensemble: Option<Ensemble<'a, T>>,
+    pub(super) prior_cache: Option<&'a BTreeMap<Vec<usize>, Evaluated<T>>>,
+    pub(super) prior_warm: Option<&'a BTreeMap<(Vec<usize>, Vec<u64>), Evaluated<T>>>,
+    pub(super) cache: BTreeMap<Vec<usize>, Evaluated<T>>,
+    pub(super) warm_cache: BTreeMap<(Vec<usize>, Vec<u64>), Evaluated<T>>,
     pub(super) seen: BTreeSet<Vec<usize>>,
-    pub(super) history: Vec<f64>,
+    pub(super) history: Vec<T>,
     pub(super) optimizer_steps: usize,
     pub(super) screenings: usize,
     pub(super) gradient_evaluations: usize,
     pub(super) failures: Vec<(usize, String)>,
 }
-impl<'a> Evaluator<'a> {
+impl<'a, T: Scalar> Evaluator<'a, T> {
     pub(super) fn new(
-        problem: &'a QuantumProblem,
+        problem: &'a QuantumProblem<T>,
         options: &'a SearchOptions,
-        learned: Option<&'a Model>,
+        learned: Option<&'a Model<T>>,
         graph: Option<&'a BipartiteGraph>,
-        screen_hamiltonian: Option<&'a Operator>,
-        ensemble: Option<Ensemble<'a>>,
+        screen_hamiltonian: Option<&'a Operator<T>>,
+        ensemble: Option<Ensemble<'a, T>>,
     ) -> Self {
         Self {
             problem,
@@ -176,7 +179,7 @@ impl<'a> Evaluator<'a> {
             failures: vec![],
         }
     }
-    pub(super) fn fork_readonly(&self) -> Evaluator<'_> {
+    pub(super) fn fork_readonly(&self) -> Evaluator<'_, T> {
         Evaluator {
             problem: self.problem,
             options: self.options,
@@ -196,7 +199,7 @@ impl<'a> Evaluator<'a> {
             failures: vec![],
         }
     }
-    pub(super) fn into_delta(self) -> WorkerDelta {
+    pub(super) fn into_delta(self) -> WorkerDelta<T> {
         WorkerDelta {
             cache: self.cache,
             warm_cache: self.warm_cache,
@@ -208,7 +211,7 @@ impl<'a> Evaluator<'a> {
             failures: self.failures,
         }
     }
-    pub(super) fn merge_delta(&mut self, worker: WorkerDelta) {
+    pub(super) fn merge_delta(&mut self, worker: WorkerDelta<T>) {
         for (k, v) in worker.cache {
             self.cache.entry(k).or_insert(v);
         }
@@ -227,11 +230,11 @@ impl<'a> Evaluator<'a> {
     pub(super) fn evaluate(
         &mut self,
         sequence: Vec<usize>,
-        initial: Vec<f64>,
-        start_hessian: Option<&[f64]>,
+        initial: Vec<T>,
+        start_hessian: Option<&[T]>,
         step: usize,
-        execution: Option<&mut (dyn Execution + '_)>,
-    ) -> Result<(Evaluated, Option<ScreenCache>)> {
+        execution: Option<&mut (dyn Execution<T> + '_)>,
+    ) -> Result<(Evaluated<T>, Option<ScreenCache<T>>)> {
         if !self.seen.contains(&sequence) {
             self.seen.insert(sequence.clone());
         }
@@ -266,7 +269,7 @@ impl<'a> Evaluator<'a> {
     }
     /// Write the analyses of `state` into the memo entry of its sequence, when that entry is this
     /// very state (an uncached transferred start shares the sequence, not the angles).
-    fn store(&mut self, state: &Evaluated, initial_bits: Option<&[u64]>) {
+    fn store(&mut self, state: &Evaluated<T>, initial_bits: Option<&[u64]>) {
         if !self.options.warm_start {
             if let Some(entry) = self.cache.get_mut(&state.sequence) {
                 if entry.parameters == state.parameters {
@@ -291,21 +294,21 @@ impl<'a> Evaluator<'a> {
     pub(super) fn evaluate_uncached(
         &mut self,
         sequence: Vec<usize>,
-        initial: Vec<f64>,
+        initial: Vec<T>,
         step: usize,
-        execution: Option<&mut (dyn Execution + '_)>,
-    ) -> Result<(Evaluated, Option<ScreenCache>)> {
+        execution: Option<&mut (dyn Execution<T> + '_)>,
+    ) -> Result<(Evaluated<T>, Option<ScreenCache<T>>)> {
         self.seen.insert(sequence.clone());
         self.relax(sequence, initial, None, step, execution)
     }
     fn relax(
         &mut self,
         sequence: Vec<usize>,
-        initial: Vec<f64>,
-        start_hessian: Option<&[f64]>,
+        initial: Vec<T>,
+        start_hessian: Option<&[T]>,
         step: usize,
-        execution: Option<&mut (dyn Execution + '_)>,
-    ) -> Result<(Evaluated, Option<ScreenCache>)> {
+        execution: Option<&mut (dyn Execution<T> + '_)>,
+    ) -> Result<(Evaluated<T>, Option<ScreenCache<T>>)> {
         let mut screen_cache = None;
         let (parameters, energy, hessian, success, message) = if sequence.is_empty() {
             let energy = match (execution, &self.ensemble) {
@@ -366,8 +369,8 @@ impl<'a> Evaluator<'a> {
             )
         } else {
             let gradients = std::cell::Cell::new(0);
-            let single_capture: solver::CapturedScreen<f64> = Rc::new(RefCell::new(None));
-            let subspace_capture: subspace::CapturedSubspace = Rc::new(RefCell::new(None));
+            let single_capture: solver::CapturedScreen<T> = Rc::new(RefCell::new(None));
+            let subspace_capture: subspace::CapturedSubspace<T> = Rc::new(RefCell::new(None));
             let carries = self.options.carry_hessian
                 && self.options.warm_start
                 && self.options.optimizer.method.carries_curvature();
@@ -439,7 +442,8 @@ impl<'a> Evaluator<'a> {
         };
         Ok((
             Evaluated {
-                cost: energy + self.options.length_penalty * sequence.len() as f64,
+                cost: energy
+                    + T::constant(self.options.length_penalty) * T::constant(sequence.len() as f64),
                 sequence,
                 parameters,
                 energy,
@@ -456,10 +460,10 @@ impl<'a> Evaluator<'a> {
     /// reusing the `(state, centered_hpsi)` captured from the relaxation's final accepted step.
     pub(super) fn screen(
         &mut self,
-        state: &mut Evaluated,
-        precomputed: Option<&ScreenCache>,
+        state: &mut Evaluated<T>,
+        precomputed: Option<&ScreenCache<T>>,
         initial_bits: Option<&[u64]>,
-        execution: Option<&mut (dyn Execution + '_)>,
+        execution: Option<&mut (dyn Execution<T> + '_)>,
     ) -> Result<()> {
         if state.screen.is_some() {
             return Ok(());
@@ -481,7 +485,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 match (&self.ensemble, self.screen_hamiltonian) {
                     (Some(ens), Some(h_surr)) => {
-                        let mut acc = vec![0.; self.problem.pool.len()];
+                        let mut acc = vec![T::ZERO; self.problem.pool.len()];
                         for (&w, &ref_row) in ens.weights.iter().zip(ens.ref_rows) {
                             let prepared = self.problem.subspace_prepare_state(
                                 &state.sequence,
@@ -500,7 +504,7 @@ impl<'a> Evaluator<'a> {
                         acc
                     }
                     (Some(ens), None) => {
-                        let mut acc = vec![0.; self.problem.pool.len()];
+                        let mut acc = vec![T::ZERO; self.problem.pool.len()];
                         for (j, (&w, &ref_row)) in ens.weights.iter().zip(ens.ref_rows).enumerate()
                         {
                             let cached_pair = precomputed
@@ -565,9 +569,9 @@ impl<'a> Evaluator<'a> {
         };
         let mut probabilities = if self.options.uniform {
             let pool = self.problem.pool.len();
-            vec![1. / pool as f64; pool]
+            vec![T::ONE / T::constant(pool as f64); pool]
         } else {
-            kernel::softmax(&gradients, self.options.proposal_temperature)?
+            kernel::softmax(&gradients, T::constant(self.options.proposal_temperature))?
         };
         if let (Some(model), Some(graph)) = (self.learned, &self.graph) {
             if model.ready && !gradients.is_empty() {
@@ -578,7 +582,7 @@ impl<'a> Evaluator<'a> {
                     &state.sequence,
                     &candidates,
                     &gradients,
-                    state.energy - graph.reference_energy,
+                    state.energy - T::constant(graph.reference_energy),
                 )?;
                 let scores = model.scores_with_curvatures(
                     &self.problem.context,
@@ -586,8 +590,9 @@ impl<'a> Evaluator<'a> {
                     &rows,
                     curvatures.as_deref(),
                 )?;
-                let scores: Vec<_> = scores.iter().map(|v| v / model.temperature).collect();
-                if scores.iter().any(|v| !v.is_finite()) {
+                let temperature = model.temperature;
+                let scores: Vec<_> = scores.iter().map(|&v| v / temperature).collect();
+                if scores.iter().any(|v| !v.is_finite_value()) {
                     return Err(invalid("learned proposal temperature overflows scores"));
                 }
                 // A ready model draws from its own proposal alone: the gradient enters only the
@@ -595,7 +600,7 @@ impl<'a> Evaluator<'a> {
                 probabilities = training::softmax(&scores);
                 // Every operator must keep a positive probability, or an insertion loses its reverse
                 // deletion and the Metropolis-Hastings ratio is no longer exact.
-                if probabilities.iter().any(|p| *p <= 0.) {
+                if probabilities.iter().any(|p| *p <= T::ZERO) {
                     return Err(invalid(
                         "the learned proposal gives an operator zero probability (its scores span more \
                          than the float range at this temperature): raise the model's temperature",
@@ -603,8 +608,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let insertion =
-            kernel::position_weights(state.sequence.len() + 1, self.options.position_temperature)?;
+        let insertion = kernel::position_weights(
+            state.sequence.len() + 1,
+            T::constant(self.options.position_temperature),
+        )?;
         state.screen = Some(Arc::new(Screen {
             gradients,
             probabilities,
@@ -619,9 +626,9 @@ impl<'a> Evaluator<'a> {
     /// (a function of the state, which is why a reverse deletion needs them before the test).
     pub(super) fn weigh(
         &mut self,
-        state: &mut Evaluated,
+        state: &mut Evaluated<T>,
         initial_bits: Option<&[u64]>,
-        execution: Option<&mut (dyn Execution + '_)>,
+        execution: Option<&mut (dyn Execution<T> + '_)>,
     ) -> Result<()> {
         if state.weights.is_some() {
             return Ok(());
@@ -632,8 +639,10 @@ impl<'a> Evaluator<'a> {
         {
             self.screen(state, None, initial_bits, execution)?;
         }
-        let mut removal =
-            kernel::position_weights(state.sequence.len(), self.options.position_temperature)?;
+        let mut removal = kernel::position_weights(
+            state.sequence.len(),
+            T::constant(self.options.position_temperature),
+        )?;
         if let (Some(model), Some(graph), Some(screen)) =
             (self.learned, &self.graph, state.screen.as_ref())
         {
@@ -644,14 +653,15 @@ impl<'a> Evaluator<'a> {
                     &state.sequence,
                     &screen.gradients,
                     screen.curvatures.as_deref(),
-                    state.energy - graph.reference_energy,
+                    state.energy - T::constant(graph.reference_energy),
                 )? {
-                    let scaled: Vec<_> = rem_scores.iter().map(|v| v / model.temperature).collect();
-                    if scaled.iter().any(|v| !v.is_finite()) {
+                    let temperature = model.temperature;
+                    let scaled: Vec<_> = rem_scores.iter().map(|&v| v / temperature).collect();
+                    if scaled.iter().any(|v| !v.is_finite_value()) {
                         return Err(invalid("learned removal temperature overflows scores"));
                     }
                     let learned_removal = training::softmax(&scaled);
-                    if learned_removal.iter().any(|p| *p <= 0.) {
+                    if learned_removal.iter().any(|p| *p <= T::ZERO) {
                         return Err(invalid(
                             "the learned deletion proposal gives a position zero probability: raise the model's temperature",
                         ));
@@ -667,10 +677,10 @@ impl<'a> Evaluator<'a> {
     /// Both analyses: what a state needs to be drawn from, so to become the current state.
     pub(super) fn complete(
         &mut self,
-        state: &mut Evaluated,
-        precomputed: Option<&ScreenCache>,
+        state: &mut Evaluated<T>,
+        precomputed: Option<&ScreenCache<T>>,
         initial_bits: Option<&[u64]>,
-        mut execution: Option<&mut (dyn Execution + '_)>,
+        mut execution: Option<&mut (dyn Execution<T> + '_)>,
     ) -> Result<()> {
         self.screen(state, precomputed, initial_bits, execution.as_deref_mut())?;
         self.weigh(state, initial_bits, execution)

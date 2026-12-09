@@ -149,8 +149,13 @@ class TestTheForceOfAFactorizedModel:
         atoms.get_potential_energy()
         return atoms
 
-    def test_the_force_at_truncation_zero_is_the_dense_force(self):
-        dense = self.h2().get_forces()
+    @pytest.fixture(scope="class")
+    def dense_forces(self):
+        """The dense H2 force, solved once for the tests below."""
+        return self.h2().get_forces()
+
+    def test_the_force_at_truncation_zero_is_the_dense_force(self, dense_forces):
+        dense = dense_forces
         exact_atoms = self.h2(representation="double-factorized", truncation=0.0)
         exact = exact_atoms.get_forces()
         assert dense.shape == (2, 3)
@@ -160,8 +165,8 @@ class TestTheForceOfAFactorizedModel:
         report = exact_atoms.calc.result.hamiltonian.two_body_report
         assert not {key for key in report if key.startswith(("truncation_gap", "crossing"))}
 
-    def test_the_truncated_model_has_an_analytic_force(self):
-        dense = self.h2().get_forces()
+    def test_the_truncated_model_has_an_analytic_force(self, dense_forces):
+        dense = dense_forces
         # 0.05 eV drops 129 of the 210 eigenpairs and moves the force by 4e-5 eV/A: the
         # derivative of the truncated operator stays a force of this molecule, equal and opposite
         # on the two atoms and along the bond.
@@ -226,7 +231,7 @@ class TestTheForceOfAFactorizedModel:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
                       cell=[[3.0, 0, 0], [0, 6.0, 0], [0, 0, 6.0]], pbc=[True, False, False])
         atoms.calc = Mandacaru(
-            method="vqe", basis="PAW-LCAO", grid_spacing=0.2, mapping="jordan_wigner",
+            method="vqe", basis="PAW-LCAO", grid_spacing=0.25, mapping="jordan_wigner",
             kpts={"size": (2, 1, 1), "gamma": True}, crystal_orbitals="real-space",
             trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
             parallelization={"threads": 1},
@@ -234,14 +239,19 @@ class TestTheForceOfAFactorizedModel:
         atoms.get_potential_energy()
         return atoms
 
-    def test_a_paw_supercell_model_has_the_dense_force_at_truncation_zero(self):
+    @pytest.fixture(scope="class")
+    def dense_supercell(self):
+        """The dense supercell with its force, solved once."""
+        atoms = self.supercell()
+        return atoms.get_forces()
+
+    def test_a_paw_supercell_model_has_the_dense_force_at_truncation_zero(self, dense_supercell):
         """At a truncation of exactly 0 the model equals the dense one and the supercell's
         force is the dense route's (0 against 1e-9 Ha/Bohr in
         ``tests/double_factorized_routes.rs``)."""
-        dense = self.supercell().get_forces()
         atoms = self.supercell(representation="double-factorized", truncation=0.0)
         assert atoms.calc.result.hamiltonian.two_body_report["representation"] == "double-factorized"
-        assert atoms.get_forces() == pytest.approx(dense, abs=5e-8)
+        assert atoms.get_forces() == pytest.approx(dense_supercell, abs=5e-8)
 
     def test_a_paw_supercell_model_that_truncates_has_a_force_unless_the_cut_splits_a_level(self):
         """A model that drops pairs has the analytic force of the kept model, finite and

@@ -1,30 +1,41 @@
 //! Model-free Jacobi orbital localization kernels (`Foster-Boys` and `Pipek-Mezey`).
 //!
-//! Operates purely on symmetric real matrices in orbital space (`DMatrix<f64>`), leaving all
-//! AO/PAW/grid physics in the caller crates (`molecular`, `periodic`).
+//! Operates purely on symmetric real matrices in orbital space (`DMatrix<T>`, `T` the scalar of
+//! the calculation), leaving all AO/PAW/grid physics in the caller crates (`molecular`,
+//! `periodic`). The thresholds of the angle search are literals rounded once to `T`.
 use super::invalid;
-use crate::Result;
-use nalgebra::DMatrix;
+use crate::{Real, Result};
+use nalgebra::{ComplexField, DMatrix};
 use std::f64::consts::FRAC_PI_4;
 
 /// Output of an orbital Jacobi localization sweep.
 #[derive(Clone, Debug)]
-pub struct JacobiResult {
-    pub rotation: DMatrix<f64>,
-    pub objective: f64,
+pub struct JacobiResult<T = f64> {
+    pub rotation: DMatrix<T>,
+    pub objective: T,
     pub sweeps: usize,
     pub converged: bool,
 }
 
-fn apply_jacobi_pair(
-    matrices: &mut [DMatrix<f64>],
-    rotation: &mut DMatrix<f64>,
+/// The larger of two numbers (`max`, which is ambiguous between the traits a generic scalar
+/// carries).
+fn larger<T: Real>(a: T, b: T) -> T {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn apply_jacobi_pair<T: Real>(
+    matrices: &mut [DMatrix<T>],
+    rotation: &mut DMatrix<T>,
     i: usize,
     j: usize,
-    angle: f64,
+    angle: T,
 ) {
     let n = rotation.nrows();
-    let (s, q) = angle.sin_cos();
+    let (s, q) = (ComplexField::sin(angle), ComplexField::cos(angle));
     for m in matrices {
         for k in 0..n {
             let (a, b) = (m[(i, k)], m[(j, k)]);
@@ -44,7 +55,7 @@ fn apply_jacobi_pair(
     }
 }
 
-fn validate_square_set(matrices: &[DMatrix<f64>], what: &str) -> Result<usize> {
+fn validate_square_set<T: Real>(matrices: &[DMatrix<T>], what: &str) -> Result<usize> {
     let Some(first) = matrices.first() else {
         return Err(invalid(format!(
             "{what} needs at least one operator matrix"
@@ -53,7 +64,7 @@ fn validate_square_set(matrices: &[DMatrix<f64>], what: &str) -> Result<usize> {
     let n = first.nrows();
     if matrices
         .iter()
-        .any(|m| m.nrows() != n || m.ncols() != n || m.iter().any(|v| !v.is_finite()))
+        .any(|m| m.nrows() != n || m.ncols() != n || m.iter().any(|v| !v.is_finite_value()))
     {
         return Err(invalid(format!(
             "{what} matrices must be square, finite, and matching size"
@@ -63,47 +74,62 @@ fn validate_square_set(matrices: &[DMatrix<f64>], what: &str) -> Result<usize> {
 }
 
 /// Optimal 2x2 angle maximizing `sum_A [(M^A_{ii})^4 + (M^A_{jj})^4]`.
-fn quartic_pair_angle(matrices: &[DMatrix<f64>], i: usize, j: usize) -> f64 {
-    let eval_d1_d2 = |gamma: f64| -> (f64, f64, f64) {
-        let (s2, c2) = (2. * gamma).sin_cos();
-        let mut f = 0.;
-        let mut df = 0.;
-        let mut d2f = 0.;
+fn quartic_pair_angle<T: Real>(matrices: &[DMatrix<T>], i: usize, j: usize) -> T {
+    let (zero, half) = (T::ZERO, T::constant(0.5));
+    let (two, four, twelve) = (T::constant(2.), T::constant(4.), T::constant(12.));
+    let eval_d1_d2 = |gamma: T| -> (T, T, T) {
+        let (s2, c2) = (
+            ComplexField::sin(two * gamma),
+            ComplexField::cos(two * gamma),
+        );
+        let mut f = zero;
+        let mut df = zero;
+        let mut d2f = zero;
         for m in matrices {
-            let avg = 0.5 * (m[(i, i)] + m[(j, j)]);
-            let diff = 0.5 * (m[(i, i)] - m[(j, j)]);
-            let off = 0.5 * (m[(i, j)] + m[(j, i)]);
+            let avg = half * (m[(i, i)] + m[(j, j)]);
+            let diff = half * (m[(i, i)] - m[(j, j)]);
+            let off = half * (m[(i, j)] + m[(j, i)]);
             let d = diff * c2 + off * s2;
-            let d1 = -2. * diff * s2 + 2. * off * c2;
-            let d2 = -4. * d;
+            let d1 = -two * diff * s2 + two * off * c2;
+            let d2 = -four * d;
             let qp = avg + d;
             let qm = avg - d;
-            f += qp.powi(4) + qm.powi(4);
-            df += 4. * (qp.powi(3) - qm.powi(3)) * d1;
-            d2f += 12. * (qp * qp + qm * qm) * d1 * d1 + 4. * (qp.powi(3) - qm.powi(3)) * d2;
+            f += ComplexField::powi(qp, 4) + ComplexField::powi(qm, 4);
+            df += four * (ComplexField::powi(qp, 3) - ComplexField::powi(qm, 3)) * d1;
+            d2f += twelve * (qp * qp + qm * qm) * d1 * d1
+                + four * (ComplexField::powi(qp, 3) - ComplexField::powi(qm, 3)) * d2;
         }
         (f, df, d2f)
     };
-    let (base_f, _, _) = eval_d1_d2(0.);
+    let (base_f, _, _) = eval_d1_d2(zero);
     // Sample 8 points in (-pi/4, pi/4] to capture any multi-peaked quartic landscape cleanly.
-    let mut best_g = 0.;
+    let mut best_g = zero;
     let mut best_f = base_f;
     for k in -3..=4 {
-        let g = (k as f64 / 4.) * FRAC_PI_4;
+        let g = T::constant((k as f64 / 4.) * FRAC_PI_4);
         let (f, _, _) = eval_d1_d2(g);
         if f > best_f {
             best_f = f;
             best_g = g;
         }
     }
+    let (derivative_stop, curvature_stop) = (T::constant(1e-13), T::constant(-1e-12));
+    let (reach, step_size) = (T::constant(0.2), T::constant(1e-3));
     let mut g = best_g;
     for _ in 0..16 {
         let (_, df, d2f) = eval_d1_d2(g);
-        if df.abs() < 1e-13 {
+        if df.mag() < derivative_stop {
             break;
         }
-        if d2f < -1e-12 {
-            let step = (-df / d2f).clamp(-0.2, 0.2);
+        if d2f < curvature_stop {
+            let raw = -df / d2f;
+            let step = if raw < -reach {
+                -reach
+            } else if raw > reach {
+                reach
+            } else {
+                raw
+            };
             let trial = g + step;
             let (f_trial, _, _) = eval_d1_d2(trial);
             let (f_curr, _, _) = eval_d1_d2(g);
@@ -112,7 +138,7 @@ fn quartic_pair_angle(matrices: &[DMatrix<f64>], i: usize, j: usize) -> f64 {
                 continue;
             }
         }
-        let g_step = 1e-3 * df.signum();
+        let g_step = step_size * df.sgn();
         let (f_try, _, _) = eval_d1_d2(g + g_step);
         let (f_curr, _, _) = eval_d1_d2(g);
         if f_try > f_curr {
@@ -122,43 +148,45 @@ fn quartic_pair_angle(matrices: &[DMatrix<f64>], i: usize, j: usize) -> f64 {
         }
     }
     let (f_final, _, _) = eval_d1_d2(g);
-    if f_final <= base_f + 1e-15 {
-        0.
+    if f_final <= base_f + T::constant(1e-15) {
+        zero
     } else {
         g
     }
 }
 
-fn quadratic_pair_angle(matrices: &[DMatrix<f64>], i: usize, j: usize) -> f64 {
-    let mut aa = 0.;
-    let mut bb = 0.;
+fn quadratic_pair_angle<T: Real>(matrices: &[DMatrix<T>], i: usize, j: usize) -> T {
+    let (half, quarter) = (T::constant(0.5), T::constant(0.25));
+    let mut aa = T::ZERO;
+    let mut bb = T::ZERO;
     for m in matrices {
-        let a = 0.5 * (m[(i, j)] + m[(j, i)]);
+        let a = half * (m[(i, j)] + m[(j, i)]);
         let b = m[(i, i)] - m[(j, j)];
-        aa += a * a - 0.25 * b * b;
+        aa += a * a - quarter * b * b;
         bb += a * b;
     }
-    if aa.abs() < 1e-14 && bb.abs() < 1e-14 {
-        0.
+    let stop = T::constant(1e-14);
+    if aa.mag() < stop && bb.mag() < stop {
+        T::ZERO
     } else {
-        0.25 * bb.atan2(-aa)
+        quarter * nalgebra::RealField::atan2(bb, -aa)
     }
 }
 
-fn jacobi_maximize(
-    matrices: &mut [DMatrix<f64>],
+fn jacobi_maximize<T: Real>(
+    matrices: &mut [DMatrix<T>],
     exponent: usize,
     max_iterations: usize,
-    tolerance: f64,
+    tolerance: T,
     what: &str,
-) -> Result<JacobiResult> {
+) -> Result<JacobiResult<T>> {
     let n = validate_square_set(matrices, what)?;
     if ![2, 4].contains(&exponent) {
         return Err(invalid(format!(
             "{what} exponent must be 2 or 4; got {exponent}"
         )));
     }
-    if max_iterations == 0 || !tolerance.is_finite() || tolerance <= 0. {
+    if max_iterations == 0 || !tolerance.is_finite_value() || tolerance <= T::ZERO {
         return Err(invalid(format!("invalid {what} options")));
     }
     let mut rotation = DMatrix::identity(n, n);
@@ -166,7 +194,7 @@ fn jacobi_maximize(
     let mut sweeps = 0;
     for sweep in 0..max_iterations {
         sweeps = sweep + 1;
-        let mut largest = 0_f64;
+        let mut largest = T::ZERO;
         for i in 0..n {
             for j in i + 1..n {
                 let angle = if exponent == 2 {
@@ -174,8 +202,8 @@ fn jacobi_maximize(
                 } else {
                     quartic_pair_angle(matrices, i, j)
                 };
-                largest = largest.max(angle.abs());
-                if angle.abs() < tolerance {
+                largest = larger(largest, angle.mag());
+                if angle.mag() < tolerance {
                     continue;
                 }
                 apply_jacobi_pair(matrices, &mut rotation, i, j, angle);
@@ -187,9 +215,16 @@ fn jacobi_maximize(
         }
     }
     let p = exponent as i32;
-    let objective = (0..n)
-        .map(|i| matrices.iter().map(|m| m[(i, i)].powi(p)).sum::<f64>())
-        .sum();
+    // The sums start from negative zero, as `Iterator::sum` does, so a float64 objective keeps
+    // its bits.
+    let mut objective = -T::ZERO;
+    for i in 0..n {
+        let mut inner = -T::ZERO;
+        for m in matrices.iter() {
+            inner += ComplexField::powi(m[(i, i)], p);
+        }
+        objective += inner;
+    }
     Ok(JacobiResult {
         rotation,
         objective,
@@ -200,11 +235,11 @@ fn jacobi_maximize(
 
 /// Jacobi Foster-Boys localization maximizing `sum_i sum_a (r^a_{ii})^2` over orthonormal pairs.
 /// Mutates `coords` into the rotated frame; returns the orthogonal rotation `U` (`C' = C U`).
-pub fn boys(
-    coords: &mut [DMatrix<f64>],
+pub fn boys<T: Real>(
+    coords: &mut [DMatrix<T>],
     max_iterations: usize,
-    tolerance: f64,
-) -> Result<JacobiResult> {
+    tolerance: T,
+) -> Result<JacobiResult<T>> {
     jacobi_maximize(
         coords,
         2,
@@ -216,12 +251,12 @@ pub fn boys(
 
 /// Jacobi Pipek-Mezey localization maximizing `sum_i sum_A (q^A_{ii})^p` (`exponent` 2 or 4)
 /// over symmetric atomic population matrices `populations[A]`.
-pub fn pipek_mezey(
-    populations: &mut [DMatrix<f64>],
+pub fn pipek_mezey<T: Real>(
+    populations: &mut [DMatrix<T>],
     exponent: usize,
     max_iterations: usize,
-    tolerance: f64,
-) -> Result<JacobiResult> {
+    tolerance: T,
+) -> Result<JacobiResult<T>> {
     jacobi_maximize(
         populations,
         exponent,

@@ -39,20 +39,45 @@ use super::super::{
     wannier::sampling::Frame,
     Crystal, PeriodicResult,
 };
+use crate::real::PeriodicReal;
 use mandacaru_math::{
-    angular::cartesian, angular::complex, fft::Fft3, reciprocal, storage::ComplexSamples, Context,
-    Result, C64,
+    angular::cartesian, angular::complex, archive::Scalar, fft::Fft3, raised_tolerance, reciprocal,
+    storage::ComplexSamples, Context, Real, Result, C64,
 };
 use mandacaru_paw::{
     momentum::one_center_gradient, momentum::SphereWaves, pair_tables::angular_rule,
     pair_tables::Projector as Wave,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
-/// The largest anti-Hermitian part of `P` (relative to its largest element) a crystal accepts.
+/// A float64 table of the geometry (a projection, a one-center momentum, a spin-orbit velocity)
+/// rounded once into the scalar of the calculation.
+fn rounded<R: Real>(table: &Matrix) -> Matrix<R> {
+    table.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+}
+
+/// The first `length` orbital samples of `samples` as `R`: borrowed when they are stored as `R`,
+/// read (and rounded once, if stored wider) otherwise.
+fn read_rows<R: PeriodicReal>(
+    samples: &ComplexSamples,
+    length: usize,
+) -> Result<std::borrow::Cow<'_, [Complex<R>]>> {
+    if let Some(values) = R::resident(samples) {
+        return Ok(std::borrow::Cow::Borrowed(&values[..length]));
+    }
+    let mut out = vec![Complex::new(R::ZERO, R::ZERO); length];
+    R::rows(samples, 0, &mut out)?;
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// The largest anti-Hermitian part of `P` (relative to its largest element) a crystal accepts, as
+/// entered; a float32 `P` is held to `TOLERANCE_UNITS` rounding units when that is larger
+/// ([`raised_tolerance`]).
 pub const HERMITIAN_TOLERANCE: f64 = 1e-6;
+const TOLERANCE_UNITS: u32 = 64;
 /// The scale (Bohr^-1) below which a frame's `P` vanishes, by symmetry (bands of one parity at a
 /// k invariant under inversion: rock-salt LiH in SZ, largest element about 4e-16), so its
 /// anti-Hermitian part is rounding: the residual is measured against this floor, not against
@@ -174,18 +199,18 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
 
 /// The momentum of the bands of one frame: `bands x bands` matrices along the three Cartesian
 /// axes, Hermitized, and the anti-Hermitian residual before (relative to the largest element).
-pub struct BandMomenta {
-    pub matrices: [Matrix; 3],
-    pub residual: f64,
+pub struct BandMomenta<R: Real = f64> {
+    pub matrices: [Matrix<R>; 3],
+    pub residual: R,
 }
 
 /// The converged DFT+U operator for spin channel `channel` (or the `2p x 2p` spinor operator),
 /// together with `crystal.spinor`.
-pub fn hubbard_operator<'a>(
-    crystal: &Crystal,
-    state: &'a PeriodicResult,
+pub fn hubbard_operator<'a, R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    state: &'a PeriodicResult<R>,
     channel: usize,
-) -> Option<(&'a Matrix, bool)> {
+) -> Option<(&'a Matrix<R>, bool)> {
     crystal
         .hubbard
         .as_ref()
@@ -201,11 +226,11 @@ pub fn hubbard_operator<'a>(
 /// grid points; spinor: `crystal.field_channels() * n` Pauli channels). `Ok(None)` is a state
 /// without one (a functional that is no meta-GGA); a potential of any other length than
 /// `field_channels() * n` raises, so a mis-sized one is never read as absent.
-pub fn kinetic_potential<'a>(
-    crystal: &Crystal,
-    state: &'a PeriodicResult,
+pub fn kinetic_potential<'a, R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    state: &'a PeriodicResult<R>,
     channel: usize,
-) -> Result<Option<&'a [f64]>> {
+) -> Result<Option<&'a [R]>> {
     let Some(v) = state.kinetic_potential.as_ref().map(|v| v.as_slice()) else {
         return Ok(None);
     };
@@ -233,17 +258,17 @@ pub fn kinetic_potential<'a>(
 
 /// Optional nonlocal / semilocal velocity-commutator operators carried into `band_momenta_with`.
 #[derive(Clone, Copy, Default)]
-pub struct VelocityOperators<'a> {
-    pub hubbard: Option<(&'a Matrix, bool)>,
-    pub kinetic: Option<&'a [f64]>,
+pub struct VelocityOperators<'a, R: Real = f64> {
+    pub hubbard: Option<(&'a Matrix<R>, bool)>,
+    pub kinetic: Option<&'a [R]>,
 }
 
 /// The DFT+U and meta-GGA velocity operators of `state` for spin channel `channel`.
-pub fn velocity_operators<'a>(
-    crystal: &Crystal,
-    state: &'a PeriodicResult,
+pub fn velocity_operators<'a, R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    state: &'a PeriodicResult<R>,
     channel: usize,
-) -> Result<VelocityOperators<'a>> {
+) -> Result<VelocityOperators<'a, R>> {
     Ok(VelocityOperators {
         hubbard: hubbard_operator(crystal, state, channel),
         kinetic: kinetic_potential(crystal, state, channel)?,
@@ -255,15 +280,16 @@ pub fn velocity_operators<'a>(
 /// `<psi_n | 1/2 (v_tau p_a + p_a v_tau) | psi_m> = (-i/2) int v_tau [psi_n^* d_a psi_m - (d_a psi_n)^* psi_m] dr`.
 /// Supports collinear (`frame.components == 1`, `v_tau.len() == n`) and spinor (`frame.components == 2`,
 /// `v_tau.len() == n` for time-reversal or `4 * n` for magnetic Pauli channels).
-pub fn meta_band_velocity(
+pub fn meta_band_velocity<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
-    frame: &Frame,
+    frame: &Frame<R>,
     k: [f64; 3],
-    v_tau: &[f64],
-) -> Result<[Matrix; 3]> {
+    v_tau: &[R],
+) -> Result<[Matrix<R>; 3]> {
     let n = setup.grid.index.points();
-    let dv = setup.grid.index.dv();
+    let dv = R::constant(setup.grid.index.dv());
+    let (zero, half_i) = (R::ZERO, Complex::new(R::ZERO, R::constant(-0.5)));
     let components = frame.components;
     if components != 1 && components != 2 {
         return Err(invalid("a frame has one or two components"));
@@ -286,12 +312,10 @@ pub fn meta_band_velocity(
     };
     let total_rows = frame.projections.nrows();
     let bands = total_rows / components;
-    let samples = frame
-        .samples
-        .read_range(ctx, 0, mandacaru_math::product(&[total_rows, n])?)?;
+    let samples = read_rows::<R>(&frame.samples, mandacaru_math::product(&[total_rows, n])?)?;
     let gradients = crate::fields::bloch_gradients(ctx, &setup.grid, k, &samples, total_rows)?;
     let grad_slice = gradients.as_slice();
-    let scale_cols = |g: &Matrix, v: &[f64]| -> Matrix {
+    let scale_cols = |g: &Matrix<R>, v: &[R]| -> Matrix<R> {
         let mut out = g.clone();
         for mut col in out.column_iter_mut() {
             for (r, val) in col.iter_mut().enumerate() {
@@ -301,26 +325,26 @@ pub fn meta_band_velocity(
         out
     };
     let mut out = [
-        Matrix::zeros(bands, bands),
-        Matrix::zeros(bands, bands),
-        Matrix::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
     ];
     if components == 1 {
-        let phi = Matrix::from_column_slice(n, bands, &samples);
+        let phi = Matrix::<R>::from_column_slice(n, bands, &samples);
         for (axis, dst) in out.iter_mut().enumerate() {
-            let g = Matrix::from_column_slice(
+            let g = Matrix::<R>::from_column_slice(
                 n,
                 bands,
                 &grad_slice[axis * bands * n..(axis + 1) * bands * n],
             );
             let scaled = scale_cols(&g, v_tau);
             let y = mandacaru_math::gemm::complex_product(phi.as_view(), true, scaled.as_view())?;
-            *dst = (&y - y.adjoint()) * C64::new(0., -0.5);
+            *dst = (&y - y.adjoint()) * half_i;
         }
         return Ok(out);
     }
-    let phi_up = Matrix::from_column_slice(n, bands, &samples[..bands * n]);
-    let phi_dn = Matrix::from_column_slice(n, bands, &samples[bands * n..]);
+    let phi_up = Matrix::<R>::from_column_slice(n, bands, &samples[..bands * n]);
+    let phi_dn = Matrix::<R>::from_column_slice(n, bands, &samples[bands * n..]);
     for (axis, dst) in out.iter_mut().enumerate() {
         let base = axis * total_rows * n;
         let g_up = Matrix::from_column_slice(n, bands, &grad_slice[base..base + bands * n]);
@@ -335,7 +359,7 @@ pub fn meta_band_velocity(
         let s_dn = scale_cols(&g_dn, v0);
         let w0 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_up.as_view())?
             + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_dn.as_view())?;
-        *dst += (&w0 - w0.adjoint()) * C64::new(0., -0.5);
+        *dst += (&w0 - w0.adjoint()) * half_i;
         if channels == 4 {
             // a = 1: sigma_x
             let v1 = &v_tau[n..2 * n];
@@ -343,23 +367,23 @@ pub fn meta_band_velocity(
             let s_dn = scale_cols(&g_dn, v1);
             let w1 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_dn.as_view())?
                 + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_up.as_view())?;
-            *dst += (&w1 - w1.adjoint()) * C64::new(0., -0.5);
+            *dst += (&w1 - w1.adjoint()) * half_i;
             // a = 2: sigma_y = [[0, -i], [i, 0]]
             let v2 = &v_tau[2 * n..3 * n];
             let s_up = scale_cols(&g_up, v2);
             let s_dn = scale_cols(&g_dn, v2);
             let w2 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_dn.as_view())?
-                * C64::new(0., -1.)
+                * Complex::new(zero, -R::ONE)
                 + mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_up.as_view())?
-                    * C64::new(0., 1.);
-            *dst += (&w2 - w2.adjoint()) * C64::new(0., -0.5);
+                    * Complex::new(zero, R::ONE);
+            *dst += (&w2 - w2.adjoint()) * half_i;
             // a = 3: sigma_z = [[1, 0], [0, -1]]
             let v3 = &v_tau[3 * n..4 * n];
             let s_up = scale_cols(&g_up, v3);
             let s_dn = scale_cols(&g_dn, v3);
             let w3 = mandacaru_math::gemm::complex_product(phi_up.as_view(), true, s_up.as_view())?
                 - mandacaru_math::gemm::complex_product(phi_dn.as_view(), true, s_dn.as_view())?;
-            *dst += (&w3 - w3.adjoint()) * C64::new(0., -0.5);
+            *dst += (&w3 - w3.adjoint()) * half_i;
         }
     }
     Ok(out)
@@ -367,16 +391,16 @@ pub fn meta_band_velocity(
 
 /// The meta-GGA velocity commutator `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in the Bloch LCAO
 /// basis of `point` (`m x m` for collinear, `2m x 2m` spin-major for spinor).
-pub fn meta_basis_velocity(
+pub fn meta_basis_velocity<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
-    point: &KPoint,
-    v_tau: &[f64],
+    point: &KPoint<R>,
+    v_tau: &[R],
     spinor: bool,
-) -> Result<[Matrix; 3]> {
+) -> Result<[Matrix<R>; 3]> {
     let m = setup.shells.functions();
     let n = setup.grid.index.points();
-    let dv = setup.grid.index.dv();
+    let dv = R::constant(setup.grid.index.dv());
     let channels = if !spinor {
         if v_tau.len() != n {
             return Err(invalid(
@@ -393,21 +417,20 @@ pub fn meta_basis_velocity(
             "spinor kinetic potential must match 1 or 4 grid channels",
         ));
     };
-    let samples = point
-        .psi
-        .read_range(ctx, 0, mandacaru_math::product(&[m, n])?)?;
+    let samples = read_rows::<R>(&point.psi, mandacaru_math::product(&[m, n])?)?;
     let gradients = crate::fields::bloch_gradients(ctx, &setup.grid, point.k, &samples, m)?;
     let grad_slice = gradients.as_slice();
-    let phi = Matrix::from_column_slice(n, m, &samples);
+    let phi = Matrix::<R>::from_column_slice(n, m, &samples);
     let dim = if spinor { 2 * m } else { m };
     let mut out = [
-        Matrix::zeros(dim, dim),
-        Matrix::zeros(dim, dim),
-        Matrix::zeros(dim, dim),
+        Matrix::<R>::zeros(dim, dim),
+        Matrix::<R>::zeros(dim, dim),
+        Matrix::<R>::zeros(dim, dim),
     ];
+    let half_i = Complex::new(R::ZERO, R::constant(-0.5));
     for (axis, dst) in out.iter_mut().enumerate() {
-        let g = Matrix::from_column_slice(n, m, &grad_slice[axis * m * n..(axis + 1) * m * n]);
-        let spatial = |v: &[f64]| -> Result<Matrix> {
+        let g = Matrix::<R>::from_column_slice(n, m, &grad_slice[axis * m * n..(axis + 1) * m * n]);
+        let spatial = |v: &[R]| -> Result<Matrix<R>> {
             let mut scaled = g.clone();
             for mut col in scaled.column_iter_mut() {
                 for (r, val) in col.iter_mut().enumerate() {
@@ -415,7 +438,7 @@ pub fn meta_basis_velocity(
                 }
             }
             let y = mandacaru_math::gemm::complex_product(phi.as_view(), true, scaled.as_view())?;
-            Ok((&y - y.adjoint()) * C64::new(0., -0.5))
+            Ok((&y - y.adjoint()) * half_i)
         };
         if !spinor {
             *dst = spatial(v_tau)?;
@@ -436,13 +459,13 @@ pub fn meta_basis_velocity(
 /// Since `V_U = sum_{i,j} |p_i> O_{ij} <p_j|` acts strictly intra-atomically, the atomic center
 /// shifts `R_I` cancel identically inside the commutator `i (|p_i> O_{ij} <(r - R)_c p_j| -
 /// |(r - R)_c p_i> O_{ij} <p_j|)` = `d/dA (exp(-i A.r) V_U exp(i A.r))|_{A=0}`.
-pub fn hubbard_velocity(
+pub fn hubbard_velocity<R: Real>(
     ctx: &Context,
     setup: &PeriodicSetup,
     k: [f64; 3],
-    operator: &Matrix,
+    operator: &Matrix<R>,
     spinor: bool,
-) -> Result<[Matrix; 3]> {
+) -> Result<[Matrix<R>; 3]> {
     let m = setup.shells.functions();
     let p = setup.projectors.len();
     let expected = if spinor { 2 * p } else { p };
@@ -451,22 +474,17 @@ pub fn hubbard_velocity(
             "Hubbard operator shape does not match crystal projectors",
         ));
     }
+    // The projections on the projectors and on their moments are tables of the geometry (the
+    // basis and the projectors, no state): float64, rounded once into `R`.
     let p0_buf = projections(ctx, &setup.shells, &setup.lattice, &[k], &setup.projectors)?;
-    let p0 = Matrix::from_row_slice(m, p, p0_buf.as_slice());
+    let p0 = rounded::<R>(&Matrix::from_row_slice(m, p, p0_buf.as_slice()));
+    let dim = if spinor { 2 * m } else { m };
     let mut out = [
-        Matrix::zeros(
-            if spinor { 2 * m } else { m },
-            if spinor { 2 * m } else { m },
-        ),
-        Matrix::zeros(
-            if spinor { 2 * m } else { m },
-            if spinor { 2 * m } else { m },
-        ),
-        Matrix::zeros(
-            if spinor { 2 * m } else { m },
-            if spinor { 2 * m } else { m },
-        ),
+        Matrix::<R>::zeros(dim, dim),
+        Matrix::<R>::zeros(dim, dim),
+        Matrix::<R>::zeros(dim, dim),
     ];
+    let i = Complex::new(R::ZERO, R::ONE);
     for (axis, dst) in out.iter_mut().enumerate() {
         let mc_buf = moment_projections(
             ctx,
@@ -476,17 +494,17 @@ pub fn hubbard_velocity(
             &setup.projectors,
             axis,
         )?;
-        let mc = Matrix::from_row_slice(m, p, mc_buf.as_slice());
+        let mc = rounded::<R>(&Matrix::from_row_slice(m, p, mc_buf.as_slice()));
         if !spinor {
             let prod = &p0 * operator * mc.adjoint();
-            *dst = (&prod - prod.adjoint()) * C64::new(0., 1.);
+            *dst = (&prod - prod.adjoint()) * i;
         } else {
             let p0_adj = p0.adjoint();
             let mc_adj = mc.adjoint();
             for s in 0..2 {
                 for t in 0..2 {
                     let op_st = operator.view((s * p, t * p), (p, p));
-                    let v_st = (&p0 * op_st * &mc_adj - &mc * op_st * &p0_adj) * C64::new(0., 1.);
+                    let v_st = (&p0 * op_st * &mc_adj - &mc * op_st * &p0_adj) * i;
                     dst.view_mut((s * m, t * m), (m, m)).copy_from(&v_st);
                 }
             }
@@ -503,13 +521,13 @@ pub fn hubbard_velocity(
 /// `R_I` cancel identically, yielding
 /// `M^a O (M^b)^+ + M^b O (M^a)^+ - Q^{ab} O P0^+ - P0 O (Q^{ab})^+`,
 /// where `M^a = <chi | (r - R)_a p>` and `Q^{ab} = <chi | (r - R)_a (r - R)_b p>`.
-pub fn hubbard_second_moment(
+pub fn hubbard_second_moment<R: Real>(
     ctx: &Context,
     setup: &PeriodicSetup,
     k: [f64; 3],
-    operator: &Matrix,
+    operator: &Matrix<R>,
     spinor: bool,
-) -> Result<[[Matrix; 3]; 3]> {
+) -> Result<[[Matrix<R>; 3]; 3]> {
     let m = setup.shells.functions();
     let p = setup.projectors.len();
     let expected = if spinor { 2 * p } else { p };
@@ -520,7 +538,7 @@ pub fn hubbard_second_moment(
     }
     let dim = if spinor { 2 * m } else { m };
     let p0_buf = projections(ctx, &setup.shells, &setup.lattice, &[k], &setup.projectors)?;
-    let p0 = Matrix::from_row_slice(m, p, p0_buf.as_slice());
+    let p0 = rounded::<R>(&Matrix::from_row_slice(m, p, p0_buf.as_slice()));
     let p0_adj = p0.adjoint();
     let mut mc = Vec::with_capacity(3);
     let mut mc_adj = Vec::with_capacity(3);
@@ -533,12 +551,12 @@ pub fn hubbard_second_moment(
             &setup.projectors,
             axis,
         )?;
-        let mat = Matrix::from_row_slice(m, p, buf.as_slice());
+        let mat = rounded::<R>(&Matrix::from_row_slice(m, p, buf.as_slice()));
         mc_adj.push(mat.adjoint());
         mc.push(mat);
     }
-    let mut out: [[Matrix; 3]; 3] =
-        std::array::from_fn(|_| std::array::from_fn(|_| Matrix::zeros(dim, dim)));
+    let mut out: [[Matrix<R>; 3]; 3] =
+        std::array::from_fn(|_| std::array::from_fn(|_| Matrix::<R>::zeros(dim, dim)));
     for a in 0..3 {
         for b in a..3 {
             let q_buf = second_moment_projections(
@@ -550,9 +568,9 @@ pub fn hubbard_second_moment(
                 a,
                 b,
             )?;
-            let q = Matrix::from_row_slice(m, p, q_buf.as_slice());
+            let q = rounded::<R>(&Matrix::from_row_slice(m, p, q_buf.as_slice()));
             let q_adj = q.adjoint();
-            let mut mat = Matrix::zeros(dim, dim);
+            let mut mat = Matrix::<R>::zeros(dim, dim);
             if !spinor {
                 let m_term = &mc[a] * operator * &mc_adj[b] + &mc[b] * operator * &mc_adj[a];
                 let q_term = &q * operator * &p0_adj;
@@ -580,23 +598,26 @@ pub fn hubbard_second_moment(
 /// The Hubbard second-moment contribution to the Thomas-Reiche-Kuhn diamagnetic sum rule on
 /// `mesh`: `Delta N_U^{ab} = (g / N_k) sum_{s, k, v occ} <v k | -[r_a, [r_b, V_U]] | v k>`.
 /// Returns zeros when the crystal has no active DFT+U operator.
-pub fn hubbard_diamagnetic_correction(
-    sampler: &Sampler<'_>,
+pub fn hubbard_diamagnetic_correction<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
-) -> Result<[[f64; 3]; 3]> {
+) -> Result<[[R; 3]; 3]>
+where
+    Complex<R>: Scalar,
+{
     check_inversion_closed(mesh)?;
     let crystal = sampler.crystal;
     if hubbard_operator(crystal, sampler.state, 0).is_none() {
-        return Ok([[0.; 3]; 3]);
+        return Ok([[R::ZERO; 3]; 3]);
     }
     let ctx = &crystal.context;
     let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined)?;
     let all: Vec<Vec<usize>> = (0..sampler.channels())
         .map(|s| (manifold.ranges[s].0..manifold.ranges[s].1).collect())
         .collect();
-    let weight = sampler.degeneracy() / mesh.points() as f64;
+    let weight = R::constant(sampler.degeneracy() / mesh.points() as f64);
     let mut point = vec![0usize; sampler.channels()];
-    let mut total = [[0f64; 3]; 3];
+    let mut total = [[R::ZERO; 3]; 3];
     sampler.visit(mesh, &all, |s, frame| {
         let fractional = mesh.point(point[s]);
         point[s] += 1;
@@ -618,27 +639,27 @@ pub fn hubbard_diamagnetic_correction(
 
 /// [`BandMomenta`] of `frame` (every band it holds) at the Cartesian `k`; a spinor frame's
 /// carries the spin-orbit part when the crystal has the term (module documentation).
-pub fn band_momenta(
+pub fn band_momenta<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    frame: &Frame,
+    frame: &Frame<R>,
     k: [f64; 3],
     one_center: &[Matrix; 3],
-) -> Result<BandMomenta> {
+) -> Result<BandMomenta<R>> {
     band_momenta_with_hubbard(ctx, setup, mesh, frame, k, one_center, None)
 }
 
 /// [`band_momenta`] with the one-center DFT+U commutator `i [V_U, r]` from `hubbard`.
-pub fn band_momenta_with_hubbard(
+pub fn band_momenta_with_hubbard<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    frame: &Frame,
+    frame: &Frame<R>,
     k: [f64; 3],
     one_center: &[Matrix; 3],
-    hubbard: Option<(&Matrix, bool)>,
-) -> Result<BandMomenta> {
+    hubbard: Option<(&Matrix<R>, bool)>,
+) -> Result<BandMomenta<R>> {
     band_momenta_with(
         ctx,
         setup,
@@ -655,15 +676,15 @@ pub fn band_momenta_with_hubbard(
 
 /// [`band_momenta`] with the optional DFT+U (`i [V_U, r]`) and meta-GGA (`i [V_tau, r]`)
 /// velocity commutators in `operators`.
-pub fn band_momenta_with(
+pub fn band_momenta_with<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    frame: &Frame,
+    frame: &Frame<R>,
     k: [f64; 3],
     one_center: &[Matrix; 3],
-    operators: VelocityOperators<'_>,
-) -> Result<BandMomenta> {
+    operators: VelocityOperators<'_, R>,
+) -> Result<BandMomenta<R>> {
     let whole = momenta(
         ctx,
         setup,
@@ -673,10 +694,10 @@ pub fn band_momenta_with(
         k,
         one_center,
     )?;
-    let add_basis_term = |matrices: &mut [Matrix; 3], v: &[Matrix; 3], c: &Matrix| {
+    let add_basis_term = |matrices: &mut [Matrix<R>; 3], v: &[Matrix<R>; 3], c: &Matrix<R>| {
         for (to, mat) in matrices.iter_mut().zip(v) {
             let proj = c.adjoint() * mat * c;
-            *to += (&proj + proj.adjoint()) * C64::new(0.5, 0.);
+            *to += (&proj + proj.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         }
     };
     let mut matrices = match frame.components {
@@ -712,7 +733,7 @@ pub fn band_momenta_with(
                             "the spin-orbit velocity does not match the frame's coefficients",
                         ));
                     }
-                    let v = Matrix::from_row_slice(size, size, v.as_slice());
+                    let v = rounded::<R>(&Matrix::from_row_slice(size, size, v.as_slice()));
                     *to += c.adjoint() * v * c;
                 }
             }
@@ -738,42 +759,42 @@ pub fn band_momenta_with(
 
 /// [`BandMomenta`] of the Bloch basis functions of `point` (`m x m`, the frame the SCF's `H(k)`
 /// is assembled in, before the Loewdin transform).
-pub fn basis_momenta(
+pub fn basis_momenta<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    point: &KPoint,
+    point: &KPoint<R>,
     one_center: &[Matrix; 3],
-) -> Result<BandMomenta> {
+) -> Result<BandMomenta<R>> {
     basis_momenta_with_hubbard(ctx, setup, mesh, point, one_center, false, None)
 }
 
 /// [`basis_momenta`] generalized for spinor (`2m x 2m`, carrying `i [h^SO, r]`) and DFT+U
 /// (`i [V_U, r]`) crystals.
-pub fn basis_momenta_with_hubbard(
+pub fn basis_momenta_with_hubbard<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    point: &KPoint,
+    point: &KPoint<R>,
     one_center: &[Matrix; 3],
     spinor: bool,
-    hubbard: Option<&Matrix>,
-) -> Result<BandMomenta> {
+    hubbard: Option<&Matrix<R>>,
+) -> Result<BandMomenta<R>> {
     basis_momenta_with(ctx, setup, mesh, point, one_center, spinor, hubbard, None)
 }
 
 /// [`basis_momenta_with_hubbard`] with an optional meta-GGA velocity commutator `i [V_tau, r]`.
 #[allow(clippy::too_many_arguments)]
-pub fn basis_momenta_with(
+pub fn basis_momenta_with<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
-    point: &KPoint,
+    point: &KPoint<R>,
     one_center: &[Matrix; 3],
     spinor: bool,
-    hubbard: Option<&Matrix>,
-    kinetic: Option<&[f64]>,
-) -> Result<BandMomenta> {
+    hubbard: Option<&Matrix<R>>,
+    kinetic: Option<&[R]>,
+) -> Result<BandMomenta<R>> {
     let whole = momenta(
         ctx,
         setup,
@@ -794,8 +815,8 @@ pub fn basis_momenta_with(
         matrices
     } else {
         let m = setup.shells.functions();
-        let mut matrices: [Matrix; 3] = whole.matrices.map(|spatial| {
-            let mut big = Matrix::zeros(2 * m, 2 * m);
+        let mut matrices: [Matrix<R>; 3] = whole.matrices.map(|spatial| {
+            let mut big = Matrix::<R>::zeros(2 * m, 2 * m);
             big.view_mut((0, 0), (m, m)).copy_from(&spatial);
             big.view_mut((m, m), (m, m)).copy_from(&spatial);
             big
@@ -815,7 +836,7 @@ pub fn basis_momenta_with(
                         "the spin-orbit velocity does not match the basis size",
                     ));
                 }
-                *to += Matrix::from_row_slice(2 * m, 2 * m, v.as_slice());
+                *to += rounded::<R>(&Matrix::from_row_slice(2 * m, 2 * m, v.as_slice()));
             }
         }
         if let Some(op) = hubbard {
@@ -840,67 +861,68 @@ pub fn basis_momenta_with(
 
 /// `P = P_grid + proj Delta p proj^dagger` of the functions whose grid samples are the rows of
 /// `samples` and whose projector overlaps are the rows of `projections`, Hermitized.
-fn momenta(
+fn momenta<R: PeriodicReal>(
     ctx: &Context,
     setup: &PeriodicSetup,
     mesh: &Mesh,
     samples: &ComplexSamples,
-    projections: &Matrix,
+    projections: &Matrix<R>,
     k: [f64; 3],
     one_center: &[Matrix; 3],
-) -> Result<BandMomenta> {
+) -> Result<BandMomenta<R>> {
     let n = mesh.len();
     let bands = projections.nrows();
-    let samples = samples.read_range(ctx, 0, mandacaru_math::product(&[bands, n])?)?;
-    let mut fft = Fft3::new(ctx, setup.grid.index.shape())?;
+    let samples = read_rows::<R>(samples, mandacaru_math::product(&[bands, n])?)?;
+    let mut fft = Fft3::<R>::new(ctx, setup.grid.index.shape())?;
     let (parts, _held) = periodic_parts(ctx, &mut fft, mesh, k, &samples, bands)?;
     let symbols = reciprocal::bloch(ctx, &setup.grid, k)?;
     let mut matrices = [
-        Matrix::zeros(bands, bands),
-        Matrix::zeros(bands, bands),
-        Matrix::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
+        Matrix::<R>::zeros(bands, bands),
     ];
-    let mut largest = 0f64;
-    let mut defect = 0f64;
+    let mut largest = R::ZERO;
+    let mut defect = R::ZERO;
     // The anti-Hermitian parts of the grid and sphere terms apart, for the refusal's message.
-    let mut parts_defect = [0f64; 2];
-    let anti = |m: &Matrix| {
-        (m - m.adjoint())
-            .iter()
-            .map(|v| v.norm())
-            .fold(0., f64::max)
+    let mut parts_defect = [R::ZERO; 2];
+    let larger = |a: R, b: R| if b > a { b } else { a };
+    let largest_of = |m: &Matrix<R>| {
+        m.iter()
+            .map(|v| nalgebra::ComplexField::modulus(*v))
+            .fold(R::ZERO, larger)
     };
+    let anti = |m: &Matrix<R>| largest_of(&(m - m.adjoint()));
     for (axis, out) in matrices.iter_mut().enumerate() {
         let weights = &symbols.vectors.as_slice()[axis * n..(axis + 1) * n];
         let mut weighted = parts.clone();
         for mut column in weighted.column_iter_mut() {
             for (value, w) in column.iter_mut().zip(weights) {
-                *value *= *w / mesh.volume;
+                *value *= R::constant(*w / mesh.volume);
             }
         }
         let grid = parts.adjoint() * weighted;
-        let sphere = projections * &one_center[axis] * projections.adjoint();
+        // The one-center tensor is a table of the geometry (float64), rounded once.
+        let sphere = projections * rounded::<R>(&one_center[axis]) * projections.adjoint();
         parts_defect = [
-            parts_defect[0].max(anti(&grid)),
-            parts_defect[1].max(anti(&sphere)),
+            larger(parts_defect[0], anti(&grid)),
+            larger(parts_defect[1], anti(&sphere)),
         ];
         let total = grid + sphere;
-        largest = largest.max(total.iter().map(|v| v.norm()).fold(0., f64::max));
-        defect = defect.max(
-            (&total - total.adjoint())
-                .iter()
-                .map(|v| v.norm())
-                .fold(0., f64::max),
-        );
-        *out = (&total + total.adjoint()) * C64::new(0.5, 0.);
+        largest = larger(largest, largest_of(&total));
+        defect = larger(defect, largest_of(&(&total - total.adjoint())));
+        *out = (&total + total.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
     }
-    let residual = defect / largest.max(MOMENTUM_FLOOR);
-    if residual > HERMITIAN_TOLERANCE {
+    let residual = defect / larger(largest, R::constant(MOMENTUM_FLOOR));
+    let bound = raised_tolerance::<R>(HERMITIAN_TOLERANCE, TOLERANCE_UNITS);
+    if residual > bound {
         return Err(mandacaru_math::Error::Kernel(format!(
-            "the momentum matrix is not Hermitian: anti-Hermitian part {residual:.3e} of its \
-             largest element (bound {HERMITIAN_TOLERANCE:.0e}; grid part {:.3e}, sphere part \
+            "the momentum matrix is not Hermitian: anti-Hermitian part {:.3e} of its \
+             largest element (bound {bound:.0e}; grid part {:.3e}, sphere part \
              {:.3e}, absolute)",
-            parts_defect[0], parts_defect[1]
+            residual.report(),
+            parts_defect[0].report(),
+            parts_defect[1].report(),
+            bound = bound.report()
         )));
     }
     Ok(BandMomenta { matrices, residual })
@@ -908,18 +930,18 @@ fn momenta(
 
 /// The diamagnetic band sum of a crystal along a direction (module documentation).
 #[derive(Clone, Debug)]
-pub struct Diamagnetic {
+pub struct Diamagnetic<R: Real = f64> {
     /// `N_dia,s` of each spin channel.
-    pub channels: Vec<f64>,
+    pub channels: Vec<R>,
     /// The band degeneracy times the sum over channels.
-    pub total: f64,
+    pub total: R,
     /// The column `N_dia e` of the band-sum tensor (Cartesian; `e . vector = total`): the static
     /// paramagnetic current along every axis of a field along `e`.
-    pub vector: [f64; 3],
+    pub vector: [R; 3],
     /// The valence electrons of the cell.
     pub electrons: f64,
     /// The largest anti-Hermitian residual of `P` over the mesh.
-    pub residual: f64,
+    pub residual: R,
 }
 
 /// Refuses a mesh that is not closed under `k -> -k` (to 1e-10 in fractional coordinates): its
@@ -984,27 +1006,30 @@ impl Stars {
 /// and `e`; `cross`, a vector, is the whole mesh's only after the group's average
 /// (`solver::sym_vector`).
 #[derive(Clone, Debug)]
-pub struct Transitions {
+pub struct Transitions<R: Real = f64> {
     pub channels: Vec<usize>,
-    pub gaps: Vec<f64>,
-    pub weights: Vec<f64>,
+    pub gaps: Vec<R>,
+    pub weights: Vec<R>,
     /// `w_k Re[conj(e . P_cv) P_cv]` along the three axes (`e .` of it is the weight).
-    pub cross: Vec<[f64; 3]>,
+    pub cross: Vec<[R; 3]>,
     /// Electrons one band of a channel holds (2 unpolarized, 1 otherwise).
     pub degeneracy: f64,
     pub electrons: f64,
     /// The cell volume, Bohr^3.
     pub volume: f64,
     /// The largest anti-Hermitian residual of `P` over the mesh.
-    pub residual: f64,
+    pub residual: R,
 }
 
 /// [`Transitions`] of `sampler` on `stars` along `direction`.
-pub fn transitions(
-    sampler: &Sampler<'_>,
+pub fn transitions<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     stars: &Stars,
     direction: [f64; 3],
-) -> Result<Transitions> {
+) -> Result<Transitions<R>>
+where
+    Complex<R>: Scalar,
+{
     transitions_via(sampler, stars, direction, |bands, visit| {
         sampler.visit_listed(&stars.points, bands, visit)
     })
@@ -1014,12 +1039,15 @@ pub fn transitions(
 /// as one call of the setup (`formed`: a propagation's crystal, built on them): the result is
 /// [`transitions`]'s to the bit, and the points are formed again only when the sampler would not
 /// form them as one call itself ([`Sampler::visit_listed_formed`]).
-pub fn transitions_formed(
-    sampler: &Sampler<'_>,
+pub fn transitions_formed<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     stars: &Stars,
     direction: [f64; 3],
-    formed: &[KPoint],
-) -> Result<Transitions> {
+    formed: &[KPoint<R>],
+) -> Result<Transitions<R>>
+where
+    Complex<R>: Scalar,
+{
     transitions_via(sampler, stars, direction, |bands, visit| {
         sampler.visit_listed_formed(&stars.points, formed, bands, visit)
     })
@@ -1027,12 +1055,15 @@ pub fn transitions_formed(
 
 /// [`transitions`] over the frames `frames` hands to the visitor it is given, for the band lists
 /// of every channel.
-fn transitions_via(
-    sampler: &Sampler<'_>,
+fn transitions_via<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     stars: &Stars,
     direction: [f64; 3],
-    frames: impl FnOnce(&[Vec<usize>], &mut dyn FnMut(usize, Frame) -> Result<()>) -> Result<()>,
-) -> Result<Transitions> {
+    frames: impl FnOnce(&[Vec<usize>], &mut dyn FnMut(usize, Frame<R>) -> Result<()>) -> Result<()>,
+) -> Result<Transitions<R>>
+where
+    Complex<R>: Scalar,
+{
     let norm = direction.iter().map(|v| v * v).sum::<f64>().sqrt();
     if !norm.is_finite() || norm == 0. {
         return Err(invalid("the direction must be a finite nonzero vector"));
@@ -1052,16 +1083,17 @@ fn transitions_via(
         weights: vec![],
         cross: vec![],
         degeneracy: sampler.degeneracy(),
-        electrons: crystal.electrons,
+        electrons: crystal.electrons.report(),
         volume: sampler.lattice.determinant().abs(),
-        residual: 0.,
+        residual: R::ZERO,
     };
+    let e = e.map(R::constant);
     let mut point = vec![0usize; sampler.channels()];
     // Streamed: each frame is dropped after its transitions are read, so the mesh costs one
     // chunk of frames (`Sampler::visit_listed`), never the whole mesh of orbital samples.
     frames(&all, &mut |s, frame| {
         let fractional = stars.points[point[s]];
-        let weight = stars.weights[point[s]];
+        let weight = R::constant(stars.weights[point[s]]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -1073,16 +1105,18 @@ fn transitions_via(
             &one_center,
             velocity_operators(sampler.crystal, sampler.state, s)?,
         )?;
-        out.residual = out.residual.max(momenta.residual);
-        let along = &momenta.matrices[0] * C64::new(e[0], 0.)
-            + &momenta.matrices[1] * C64::new(e[1], 0.)
-            + &momenta.matrices[2] * C64::new(e[2], 0.);
+        if momenta.residual > out.residual {
+            out.residual = momenta.residual;
+        }
+        let along = &momenta.matrices[0] * Complex::new(e[0], R::ZERO)
+            + &momenta.matrices[1] * Complex::new(e[1], R::ZERO)
+            + &momenta.matrices[2] * Complex::new(e[2], R::ZERO);
         let (lo, hi) = manifold.ranges[s];
         let energies = frame.energies.as_slice();
         for v in lo..hi {
             for c in hi..energies.len() {
                 let gap = energies[c] - energies[v];
-                if gap <= 0. {
+                if gap <= R::ZERO {
                     return Err(invalid("an empty band lies below an occupied one"));
                 }
                 out.channels.push(s);
@@ -1098,11 +1132,12 @@ fn transitions_via(
     Ok(out)
 }
 
-impl Transitions {
+impl<R: Real> Transitions<R> {
     /// The diamagnetic band sum (module documentation).
-    pub fn diamagnetic(&self, channels: usize) -> Diamagnetic {
-        let mut per = vec![0f64; channels];
-        let mut vector = [0f64; 3];
+    pub fn diamagnetic(&self, channels: usize) -> Diamagnetic<R> {
+        let mut per = vec![R::ZERO; channels];
+        let mut vector = [R::ZERO; 3];
+        let (two, degeneracy) = (R::constant(2.), R::constant(self.degeneracy));
         for (((s, gap), w), cross) in self
             .channels
             .iter()
@@ -1110,13 +1145,13 @@ impl Transitions {
             .zip(&self.weights)
             .zip(&self.cross)
         {
-            per[*s] += 2. * w / gap;
+            per[*s] += two * *w / *gap;
             for (to, x) in vector.iter_mut().zip(cross) {
-                *to += 2. * self.degeneracy * x / gap;
+                *to += two * degeneracy * *x / *gap;
             }
         }
         Diamagnetic {
-            total: self.degeneracy * per.iter().sum::<f64>(),
+            total: degeneracy * per.iter().fold(-R::ZERO, |sum, x| sum + *x),
             vector,
             channels: per,
             electrons: self.electrons,
@@ -1131,13 +1166,17 @@ impl Transitions {
     pub fn independent_epsilon2(
         &self,
         ctx: &Context,
-        frequencies: &[f64],
-        width: f64,
-    ) -> Result<Vec<f64>> {
-        if frequencies.iter().any(|w| !(w.is_finite() && *w > 0.)) {
+        frequencies: &[R],
+        width: R,
+    ) -> Result<Vec<R>> {
+        if frequencies
+            .iter()
+            .any(|w| !(w.is_finite_value() && *w > R::ZERO))
+        {
             return Err(invalid("epsilon_2 needs positive finite frequencies"));
         }
-        let strengths: Vec<f64> = self.weights.iter().map(|w| self.degeneracy * w).collect();
+        let degeneracy = R::constant(self.degeneracy);
+        let strengths: Vec<R> = self.weights.iter().map(|w| degeneracy * *w).collect();
         let lines = mandacaru_models::spectrum::line_spectrum(
             ctx,
             &self.gaps,
@@ -1146,22 +1185,25 @@ impl Transitions {
             width,
             mandacaru_models::spectrum::LineShape::Gaussian,
         )?;
-        let prefactor = 4. * std::f64::consts::PI.powi(2) / self.volume;
+        let prefactor = R::constant(4. * std::f64::consts::PI.powi(2) / self.volume);
         Ok(lines
             .as_slice()
             .iter()
             .zip(frequencies)
-            .map(|(s, w)| prefactor * s / (w * w))
+            .map(|(s, w)| prefactor * *s / (*w * *w))
             .collect())
     }
 }
 
 /// The diamagnetic band sum of the insulator `sampler` holds, along the unit `direction`, on
 /// `stars` ([`transitions`]).
-pub fn diamagnetic_sum(
-    sampler: &Sampler<'_>,
+pub fn diamagnetic_sum<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     stars: &Stars,
     direction: [f64; 3],
-) -> Result<Diamagnetic> {
+) -> Result<Diamagnetic<R>>
+where
+    Complex<R>: Scalar,
+{
     Ok(transitions(sampler, stars, direction)?.diamagnetic(sampler.channels()))
 }

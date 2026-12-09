@@ -13,14 +13,17 @@
 //! No operation here forms the dense matrix of a centered leaf.
 use super::invalid;
 use mandacaru_math::C64;
-use mandacaru_math::{Reservation, Result};
+use mandacaru_math::{Real, Reservation, Result};
 use nalgebra::{ComplexField, DMatrix, DVector};
+use num_complex::Complex;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// A scalar the leaf operations apply to: `f64` borrows the stored real matrices, `C64` lifts
-/// them (a lifted copy of a centered leaf's frame is `m x r`, of a dense leaf `m x m`).
-pub trait Element: ComplexField<RealField = f64> + Copy {
+/// A scalar the leaf operations apply to: `f64` borrows the stored real matrices, every other
+/// scalar lifts them (a lifted copy of a centered leaf's frame is `m x r`, of a dense leaf `m x m`),
+/// each value rounded once from the float64 the leaves are built in. The complex scalars are the
+/// real ones with a zero imaginary part.
+pub trait Element: ComplexField + Copy {
     fn lift(matrix: &DMatrix<f64>) -> Cow<'_, DMatrix<Self>>;
 }
 impl Element for f64 {
@@ -28,9 +31,19 @@ impl Element for f64 {
         Cow::Borrowed(matrix)
     }
 }
+impl Element for f32 {
+    fn lift(matrix: &DMatrix<f64>) -> Cow<'_, DMatrix<f32>> {
+        Cow::Owned(matrix.map(<f32 as Real>::constant))
+    }
+}
 impl Element for C64 {
     fn lift(matrix: &DMatrix<f64>) -> Cow<'_, DMatrix<C64>> {
         Cow::Owned(matrix.map(|v| C64::new(v, 0.)))
+    }
+}
+impl Element for Complex<f32> {
+    fn lift(matrix: &DMatrix<f64>) -> Cow<'_, DMatrix<Complex<f32>>> {
+        Cow::Owned(matrix.map(|v| Complex::new(<f32 as Real>::constant(v), 0.)))
     }
 }
 
@@ -282,6 +295,61 @@ impl PairCorrection {
                 Leaf::Dense(matrix) => Some((*w, &**matrix)),
                 Leaf::Centered { .. } => None,
             })
+    }
+    /// The Coulomb and exchange terms of the real density `d`, added to `j` and `k`: for every
+    /// leaf `charge = tr(d L)`, `j += w charge L`, `k += w L d L`. The same operations in the
+    /// same order as calling [`PairFactor::trace_with`], [`PairFactor::add_scaled`] and
+    /// [`PairFactor::add_conjugate`] leaf by leaf (so the same bits): the projection
+    /// `F^T d F` of a centered leaf is held for the next leaf that shares its frame instead of
+    /// being formed twice per leaf, and the two sums, which share nothing but `d`, run side by
+    /// side on the workers of the calling thread, each in leaf order.
+    pub fn add_real_jk(&self, d: &DMatrix<f64>, j: &mut DMatrix<f64>, k: &mut DMatrix<f64>) {
+        // The projection of the leaf's frame, formed again only when the frame changes.
+        fn projection<'a>(
+            held: &'a mut Option<(*const DMatrix<f64>, DMatrix<f64>)>,
+            frame: &DMatrix<f64>,
+            d: &DMatrix<f64>,
+        ) -> &'a DMatrix<f64> {
+            if held
+                .as_ref()
+                .is_none_or(|(at, _)| !std::ptr::eq(*at, frame))
+            {
+                *held = Some((frame as *const DMatrix<f64>, frame.transpose() * d * frame));
+            }
+            &held.as_ref().expect("held").1
+        }
+        let coulomb = || {
+            let mut held = None;
+            for (weight, factor) in self.iter() {
+                match factor {
+                    PairFactor::Dense(_) => {
+                        let charge = factor.trace_with(d);
+                        factor.add_scaled(j, charge * weight);
+                    }
+                    PairFactor::Centered { frame, core } => {
+                        let projected = projection(&mut held, frame, d);
+                        let charge = core.dot(&projected.transpose());
+                        let left = frame * (core * (charge * weight));
+                        j.gemm(1., &left, &frame.transpose(), 1.);
+                    }
+                }
+            }
+        };
+        let exchange = || {
+            let mut held = None;
+            for (weight, factor) in self.iter() {
+                match factor {
+                    PairFactor::Dense(_) => factor.add_conjugate(d, k, weight),
+                    PairFactor::Centered { frame, core } => {
+                        let projected = projection(&mut held, frame, d);
+                        let inner = (core * projected * core) * weight;
+                        k.gemm(1., &(frame * inner), &frame.transpose(), 1.);
+                    }
+                }
+            }
+        };
+        let sums: Vec<Box<dyn FnOnce() + Send + '_>> = vec![Box::new(coulomb), Box::new(exchange)];
+        mandacaru_kernels::runtime::run_tasks(sums);
     }
     pub fn weights(&self) -> impl Iterator<Item = f64> + '_ {
         self.leaves.iter().map(|(w, _)| *w)

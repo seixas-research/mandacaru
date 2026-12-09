@@ -63,7 +63,7 @@ def _state_vector(
     """Copy and validate a normalized full-register state or checkpoint.
 
     The copy has the dtype of ``precision``; a checkpoint is prepared directly
-    in that dtype. The norm (summed in float64) is checked in Rust against the
+    in that dtype. The norm (summed in that precision) is checked in Rust against the
     tolerance of that dtype.
     """
     dtype = state_dtype(precision)
@@ -98,10 +98,10 @@ class SuzukiTrotter:
         roughly ``5**(order/2 - 1)`` times as much as order 2.
     precision : {"float64", "float32"}
         Storage of the propagated state: ``complex128`` (default) or
-        ``complex64``. Pauli coefficients, rotation angles and every sum stay
-        float64; each rotation is evaluated in float64 and rounded once into
-        the stored state. An input state is converted once, at the entry, to
-        that dtype, and the result has it. Any other value raises
+        ``complex64``. Pauli coefficients, rotation angles, each rotation and
+        every sum are of that precision (a compensated sum in the Taylor series
+        of a matrix-free exponential at float32). An input state is converted
+        once, at the entry, to that dtype, and the result has it. Any other value raises
         ``ValueError``. A complex64 state is rounded at every rotation, so its
         norm drifts from one as the propagation lengthens (measured: 3.0e-7
         after 5 steps of an order-4 formula, 30 terms, 6 qubits).

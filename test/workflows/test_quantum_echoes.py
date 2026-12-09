@@ -141,14 +141,21 @@ class TestPrecision:
         assert narrow.response == pytest.approx(wide.response, abs=1e-6)
         assert isinstance(narrow.correlation, complex)
 
-    def test_float32_spectrum_series_is_float64_and_matches(self):
+    def test_float32_spectrum_series_is_float32_and_matches(self):
         psi = np.array([1, 2j, -1j, 3], complex) / np.sqrt(15)
         wide = QuantumEchoes(self.H, self.V).spectrum(
             psi, time_step=0.4, num_samples=16, steps_per_sample=4)
         narrow = QuantumEchoes(self.H, self.V, precision="float32").spectrum(
             psi, time_step=0.4, num_samples=16, steps_per_sample=4)
-        assert narrow.correlation.dtype == np.complex128
-        np.testing.assert_allclose(narrow.correlation, wide.correlation, atol=2e-6)
+        assert narrow.correlation.dtype == np.complex64
+        assert narrow.amplitudes.dtype == np.complex64
+        for series in ("energies", "times", "intensities"):
+            assert getattr(narrow, series).dtype == np.float32
+        # The per-type bound: sixteen float32 epsilons per unit of the series' largest entry.
+        bound = 16 * np.finfo(np.float32).eps * max(1.0, np.abs(wide.correlation).max())
+        difference = np.abs(narrow.correlation - wide.correlation).max()
+        print(f"float32 vs float64 correlation series: {difference:.3e} (bound {bound:.3e})")
+        assert difference < bound
 
     @pytest.mark.parametrize("precision", ["single", "double", "Float32", None])
     def test_any_other_precision_raises(self, precision):

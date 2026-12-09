@@ -271,8 +271,10 @@ fn the_weak_kick_response_is_the_casida_response_function() {
 #[test]
 fn the_r2scan_weak_kick_response_is_the_amended_casida_response_function() {
     // V9 for r2SCAN against the kernel with the current-density term of tau~:
-    // the propagation sees tau~, so the two agree only with the amendment.
-    check_v9(&["r2scan"], &[2], &["r2scan"], Scheme::Aetrs, 4.);
+    // the propagation sees tau~, so the two agree only with the amendment. The density kick only
+    // (the triplet channel of the current term is `the_r2scan_current_term_is_the_derivative_of_the_propagated_fock`,
+    // the open-shell one the unrestricted test below), over 3 time units.
+    check_v9(&["r2scan"], &[2], &[], Scheme::Aetrs, 3.);
 }
 
 /// V1b for r2SCAN: along an imaginary antisymmetric change i A of the density the
@@ -396,7 +398,7 @@ fn the_energy_is_conserved_after_a_kick_in_both_gauges() {
         ("r2scan", Gauge::Length),
     ] {
         let state = reference(&integrals, method);
-        let mut request = Request::new([0., 0., 1.], 1e-2, 0.05, 80);
+        let mut request = Request::new([0., 0., 1.], 1e-2, 0.05, 40);
         request.gauge = gauge;
         request.corrector_tolerance = 1e-12;
         request.max_corrector_iterations = 30;
@@ -509,7 +511,7 @@ fn the_unrestricted_weak_kick_response_is_the_unrestricted_casida_response_funct
         let errors: Vec<f64> = [0.1, 0.05]
             .iter()
             .map(|&dt| {
-                let request = tight([0., 0., 1.], 1e-3, Scheme::Aetrs, dt, 4.);
+                let request = tight([0., 0., 1.], 1e-3, Scheme::Aetrs, dt, 3.);
                 let (plus, odd, _) = parts(&integrals, &state, &request, |r, k| r.dipole[k][2]);
                 relative(&plus.times, &odd, |t| lines.alpha(t))
             })

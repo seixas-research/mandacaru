@@ -36,6 +36,7 @@ mod sources;
 pub use sources::{Production, Sources};
 
 use super::{Directions, Tensor};
+use crate::real::PeriodicReal;
 use crate::{
     gradient::scf, gradient::Bands, gradient::Layout, hybrid_gradient::explicit, invalid,
     screened_exchange::ExxDivTreatment, screened_exchange::Screening,
@@ -43,8 +44,11 @@ use crate::{
     setup::pulay::Mesh, setup::shells::Shells, setup::spheres::Projector,
     setup::strain_samples::StrainSamples, Crystal,
 };
-use mandacaru_math::{storage::MatrixSource, Buffer, Context, Result, C64};
+use mandacaru_math::{
+    archive::Scalar, raised_tolerance, storage::MatrixSource, Buffer, Context, Real, Result, C64,
+};
 use nalgebra::Matrix3;
+use num_complex::Complex;
 
 /// Whether the functional of the request has screened exact exchange.
 pub fn is_hybrid(layout: &Layout) -> Result<bool> {
@@ -144,7 +148,7 @@ impl<'a> Tangents<'a> {
 
     /// Raises unless the setup these tangents come from is the crystal's: its k-points, basis and
     /// projector counts and mesh.
-    fn check(&self, c: &Crystal) -> Result<()> {
+    fn check<R: Real>(&self, c: &Crystal<R>) -> Result<()> {
         let fine = self.kpoints.len() == c.points.len()
             && self.shells.functions() == c.m
             && self.projectors.len() == c.p
@@ -172,14 +176,17 @@ impl<'a> Tangents<'a> {
 ///
 /// The pass energy is tied to the energy `explicit` differentiates; they must agree to 1e-9
 /// (relative to `max(|E|, 1)`), else the pass is not differentiating the exchange of the SCF.
-pub fn exchange_strain<M: MatrixSource + Sync>(
-    c: &Crystal,
+pub fn exchange_strain<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     matrices: &[M],
     exxdiv: ExxDivTreatment,
     tangents: &Tangents,
-    sources: &dyn Sources,
+    sources: &dyn Sources<R>,
     directions: &Directions,
-) -> Result<Terms> {
+) -> Result<Terms>
+where
+    Complex<R>: Scalar,
+{
     tangents.check(c)?;
     let screening = Screening::of(c)?;
     let augmentation = c.hybrid_augmentation()?;
@@ -194,25 +201,36 @@ pub fn exchange_strain<M: MatrixSource + Sync>(
         sources,
         directions,
     )?;
-    if (terms.energy - gradient.energy).abs() > 1e-9 * gradient.energy.abs().max(1.) {
+    // The two energies are sums of the same pair densities in different orders: they agree to
+    // 1e-9 at float64 and to the rounding of a sum over the grid at float32.
+    let gate = raised_tolerance::<R>(1e-9, ENERGY_AGREEMENT_UNITS).report();
+    let reference = gradient.energy.report();
+    if (terms.energy - reference).abs() > gate * reference.abs().max(1.) {
         return Err(invalid(format!(
             "exchange strain: the pass energy {} is not the exchange energy {} it differentiates",
-            terms.energy, gradient.energy
+            terms.energy, reference
         )));
     }
     chain::contract(c, tangents, &gradient, &mut terms, directions)?;
     Ok(terms)
 }
 
+/// How many rounding units of the pair sums the pass energy may differ from the exchange energy
+/// by, at a precision whose rounding exceeds the float64 gate.
+const ENERGY_AGREEMENT_UNITS: u32 = 1000;
+
 /// [`exchange_strain`] of the density matrices of the (re-diagonalized) `bands`, with the
 /// production derivatives.
-pub fn exchange_terms(
-    c: &Crystal,
-    bands: &[Vec<Bands>],
+pub fn exchange_terms<R: PeriodicReal>(
+    c: &Crystal<R>,
+    bands: &[Vec<Bands<R>>],
     exxdiv: ExxDivTreatment,
     tangents: &Tangents,
     directions: &Directions,
-) -> Result<Terms> {
+) -> Result<Terms>
+where
+    Complex<R>: Scalar,
+{
     let densities = scf::densities(c, bands)?;
     exchange_strain(c, &densities, exxdiv, tangents, &Production, directions)
 }

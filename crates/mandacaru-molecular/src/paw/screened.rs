@@ -13,6 +13,7 @@
 //! is the one-body matrix `C V C^T` and the constant `X0 - V . D0`; the hybrid
 //! adds `-fraction` times both.
 use super::{atom_terms::view, *};
+use crate::real::MolecularReal;
 use mandacaru_math::with_rows;
 use mandacaru_paw::{
     multipole::shape_at, multipole::shape_potential_at,
@@ -218,9 +219,9 @@ impl Setup {
     }
 
     /// The screened-hybrid terms of this setup at the geometry of `integrals`.
-    pub fn screened_exchange(
+    pub fn screened_exchange<R: MolecularReal>(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         omega: f64,
     ) -> Result<Screened> {
         let ctx = &integrals.context;
@@ -411,7 +412,8 @@ impl Setup {
             }
         }
         // The Loewdin-orthonormal frame, as the integrals' own corrections.
-        let lowdin = &integrals.lowdin;
+        // The Loewdin matrix of the calculation, widened exactly: the setup's tables are float64.
+        let lowdin = &integrals.lowdin.map(|v| v.widen());
         let spin_memory = ctx.reserve(
             atoms
                 .iter()

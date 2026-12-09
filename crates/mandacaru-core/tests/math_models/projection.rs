@@ -2,9 +2,10 @@ use mandacaru_math::{
     projection::density_tile, projection::hermitian_density,
     projection::hermitian_density_tiles_accumulate,
     projection::hermitian_density_tiles_accumulate_range, projection::ComplexProjector,
-    projection::RealProjector, Context, C64,
+    projection::ComplexProjectorWorkspace, projection::RealProjector, Context, C64,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 #[test]
 fn parallel_projection_respects_thread_and_memory_limits_and_matches_a_direct_sum() {
@@ -64,6 +65,67 @@ fn float32_projection_runs_in_float32_and_reports_its_difference_from_float64() 
         assert!(RealProjector::new(&ctx, &invalid, m, n).is_err());
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The reusable workspace is the projector with the stack given per call: the same bits at float64,
+/// a float32 matrix from a float32 stack, and its reservation is the bytes it reports.
+#[test]
+fn the_complex_projector_workspace_equals_the_projector_and_runs_in_float32() {
+    let context = Context::new(Some(1), 16 << 20).unwrap();
+    let (m, n) = (5, 2051);
+    let samples: Vec<C64> = (0..m * n)
+        .map(|i| C64::new((i as f64 * 0.031).sin(), (i as f64 * 0.071).cos()))
+        .collect();
+    let field: Vec<f64> = (0..n).map(|i| (i as f64 * 0.013).cos()).collect();
+    {
+        let mut projector = ComplexProjector::new(&context, &samples, m, n).unwrap();
+        let expected = projector.project(&field).unwrap().to_vec();
+        let before = context.memory_used();
+        let mut workspace = ComplexProjectorWorkspace::<f64>::new(&context, m, n).unwrap();
+        assert_eq!(
+            context.memory_used() - before,
+            ComplexProjectorWorkspace::<f64>::bytes(m, n).unwrap()
+        );
+        assert_eq!(
+            workspace.project(&samples[..], &field).unwrap(),
+            &expected[..],
+            "the workspace gives the bits of the projector"
+        );
+    }
+    assert_eq!(context.memory_used(), 0);
+    let narrow: Vec<Complex<f32>> = samples
+        .iter()
+        .map(|c| Complex::new(c.re as f32, c.im as f32))
+        .collect();
+    let field32: Vec<f32> = field.iter().map(|v| *v as f32).collect();
+    let rounded: Vec<C64> = narrow
+        .iter()
+        .map(|c| C64::new(f64::from(c.re), f64::from(c.im)))
+        .collect();
+    let expected = ComplexProjector::new(&context, &rounded, m, n)
+        .unwrap()
+        .project(&field)
+        .unwrap()
+        .to_vec();
+    {
+        let before = context.memory_used();
+        let mut workspace = ComplexProjectorWorkspace::<f32>::new(&context, m, n).unwrap();
+        assert_eq!(
+            context.memory_used() - before,
+            ComplexProjectorWorkspace::<f32>::bytes(m, n).unwrap()
+        );
+        let result = workspace.project(&narrow[..], &field32).unwrap();
+        let scale = expected.iter().fold(0f64, |s, v| s.max(v.norm()));
+        let worst = result
+            .iter()
+            .zip(&expected)
+            .map(|(g, e)| (C64::new(f64::from(g.re), f64::from(g.im)) - e).norm() / scale)
+            .fold(0., f64::max);
+        println!("float32 workspace projection: worst relative difference from float64 {worst:e}");
+        assert!(worst < 1e-4, "{worst:e}");
+        assert!(workspace.project(&narrow[..], &field32[..n - 1]).is_err());
+    }
+    assert_eq!(context.memory_used(), 0);
 }
 
 #[test]

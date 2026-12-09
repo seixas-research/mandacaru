@@ -36,62 +36,65 @@ use super::{
     strain_sums::CouplingsStrainSum,
 };
 use crate::{
-    gradient::Layout, gradient::SpinOrbit, gradient::Term, invalid, point_group::PointGroup,
+    gradient::matrix_at, gradient::Layout, gradient::Matrix as Block, gradient::SpinOrbit,
+    gradient::Term, invalid, point_group::PointGroup, real::PeriodicReal,
     stress_terms::electrostatic, stress_terms::electrostatic::Grid,
     stress_terms::electrostatic::Hartree, stress_terms::xc, stress_terms::Dense,
     stress_terms::Direction, stress_terms::Directions, stress_terms::SpinMatrices,
     stress_terms::Strain, stress_terms::Tensor,
 };
-use mandacaru_math::{Context, Result, C64};
+use mandacaru_math::{Context, Real, Result, C64};
 use mandacaru_models as models;
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 use std::sync::Arc;
 
 /// The output-density data of the xc strain terms.
 #[derive(Clone, Debug)]
-pub struct XcFields {
+pub struct XcFields<R: Real = f64> {
     /// `E_xc[rho + rho_core]` of the output density (Hartree).
-    pub energy: f64,
+    pub energy: R,
     /// The spin-averaged xc potential `(v_up + v_dn) / 2` per node (what the partial core sees).
-    pub potential: Vec<f64>,
+    pub potential: Vec<R>,
     /// `partial_c n_s` for the two rotated spin channels, `(6, n)` with row `3 s + c`; `None` for
     /// a local functional.
-    pub gradients: Option<Vec<f64>>,
+    pub gradients: Option<Vec<R>>,
     /// `d f / d (partial_c n_s)`, the same layout; `None` for a local functional.
-    pub flux: Option<Vec<f64>>,
+    pub flux: Option<Vec<R>>,
     /// X-6, `dE_nl / d eps_ab` of the rVV10 kernel's wave numbers at the output density
     /// (`nonlocal::strain`); `Some` exactly for a functional with the rVV10 correction.
-    pub nonlocal: Option<[[f64; 3]; 3]>,
+    pub nonlocal: Option<[[R; 3]; 3]>,
 }
 
 /// The fields of one output density as the strain terms read them.
 #[derive(Clone, Debug)]
-pub struct StrainFields {
+pub struct StrainFields<R: Real = f64> {
     /// The potential the basis sees in spin channel `s` (`v_ee + v_xc`) per node.
-    pub local: Vec<Vec<f64>>,
+    pub local: Vec<Vec<R>>,
     /// The channel potentials `m_a`.
-    pub moments: Vec<C64>,
+    pub moments: Vec<Complex<R>>,
     /// `K rho_G^* / Omega`.
-    pub weights: Vec<C64>,
+    pub weights: Vec<Complex<R>>,
     /// `rho_G = dv sum_i rho_i e^{-iG.r_i}` (the spin sum), per node of the reciprocal set.
-    pub density: Vec<C64>,
-    pub xc: XcFields,
+    pub density: Vec<Complex<R>>,
+    pub xc: XcFields<R>,
     /// A meta-GGA's `v_tau`, one block per spin channel (per Pauli channel for a spinor), and its
     /// spin average, the potential the partial core's kinetic density is differentiated against
     /// (X-5). `None` for every other functional.
-    pub kinetic: Option<(Vec<Vec<f64>>, Vec<f64>)>,
+    pub kinetic: Option<(Vec<Vec<R>>, Vec<R>)>,
 }
 
-/// The strain provider.
-pub struct StrainSetup<'a> {
+/// The strain provider, differentiating a crystal solved in `R` (the setup tables and the sphere
+/// and lattice sums are float64 geometry, rounded once into `R` where the contraction reads them).
+pub struct StrainSetup<'a, R: PeriodicReal = f64> {
     ctx: &'a Context,
     inputs: Inputs<'a>,
     /// The layout the contraction reads: the scalar one, or its doubled frame for a spinor.
     layout: Layout,
     /// The number of basis functions of one spin block (`layout.m` is `2M` for a spinor).
     functions: usize,
-    operators: Operators,
-    spin_orbit: Option<spinor::SpinOrbitData<'a>>,
+    operators: Operators<R>,
+    spin_orbit: Option<spinor::SpinOrbitData<'a, R>>,
     mesh: Mesh,
     dense_vectors: Option<Vec<[f64; 3]>>,
     /// The strain directions of the contraction: the invariant basis of the operations of a
@@ -104,12 +107,12 @@ pub struct StrainSetup<'a> {
     net_charge: f64,
 }
 
-impl<'a> StrainSetup<'a> {
+impl<'a, R: PeriodicReal> StrainSetup<'a, R> {
     pub fn new(
         ctx: &'a Context,
         inputs: Inputs<'a>,
         layout: Layout,
-        operators: Operators,
+        operators: Operators<R>,
     ) -> Result<Self> {
         let atoms = inputs.sites.atoms.len();
         let p = inputs.projectors.len();
@@ -212,7 +215,7 @@ impl<'a> StrainSetup<'a> {
         &self.inputs.sites.lattice
     }
 
-    fn check_fields(&self, fields: &StrainFields) -> Result<()> {
+    fn check_fields(&self, fields: &StrainFields<R>) -> Result<()> {
         let n = self.mesh.len();
         let channels = if self.layout.request.spinor {
             matches!(fields.local.len(), 1 | 4)
@@ -244,8 +247,8 @@ fn collect<T>(f: impl Fn(usize, usize) -> T) -> Tensor<T> {
     std::array::from_fn(|a| std::array::from_fn(|b| f(a, b)))
 }
 
-impl Strain for StrainSetup<'_> {
-    type Fields = StrainFields;
+impl<R: PeriodicReal> Strain<R> for StrainSetup<'_, R> {
+    type Fields = StrainFields<R>;
 
     fn layout(&self) -> &Layout {
         &self.layout
@@ -271,33 +274,34 @@ impl Strain for StrainSetup<'_> {
         // a kinetic form per spin channel).
         let forms = 2 * self.layout.spins.max(1) * terms.max(1) + 6;
         let block = super::pulay::block_len(self.functions, self.mesh.len(), forms);
-        mandacaru_math::product(&[self.functions, self.mesh.len(), 16])?
+        let element = std::mem::size_of::<Complex<R>>();
+        mandacaru_math::product(&[self.functions, self.mesh.len(), element])?
             .checked_add(mandacaru_math::product(&[
                 self.functions,
                 block,
-                16,
+                element,
                 forms,
             ])?)
             .ok_or(mandacaru_math::Error::Overflow)
     }
-    fn blocks(&self) -> &[Matrix] {
+    fn blocks(&self) -> &[Block<R>] {
         &self.operators.blocks
     }
-    fn augmentation(&self) -> &Matrix {
+    fn augmentation(&self) -> &Block<R> {
         &self.operators.augmentation
     }
-    fn ion_operator(&self) -> &Matrix {
+    fn ion_operator(&self) -> &Block<R> {
         &self.operators.ion_operator
     }
     fn volume(&self) -> f64 {
         self.mesh.volume
     }
 
-    fn projection(&self, k: usize) -> Result<Matrix> {
+    fn projection(&self, k: usize) -> Result<Block<R>> {
         Ok(self.frame(self.projection_table()?.value(self.kpoint(k)?)?))
     }
 
-    fn projection_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Matrix>> {
+    fn projection_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Block<R>>> {
         Ok(self
             .projection_table()?
             .strain(self.kpoint(k)?, directions)?
@@ -309,19 +313,19 @@ impl Strain for StrainSetup<'_> {
     fn matrix_strain(
         &self,
         k: usize,
-        fields: &StrainFields,
-        matrices: &[SpinMatrices],
+        fields: &StrainFields<R>,
+        matrices: &[SpinMatrices<R>],
         terms: &[Term],
         directions: &[Direction],
-    ) -> Result<Vec<Vec<Vec<f64>>>> {
+    ) -> Result<Vec<Vec<Vec<R>>>> {
         self.matrix_terms(k, fields, matrices, terms, directions)
     }
 
-    fn moments<'f>(&self, fields: &'f StrainFields) -> &'f [C64] {
+    fn moments<'f>(&self, fields: &'f StrainFields<R>) -> &'f [Complex<R>] {
         &fields.moments
     }
 
-    fn hartree(&self, fields: &StrainFields, q: &[C64]) -> Result<Hartree> {
+    fn hartree(&self, fields: &StrainFields<R>, q: &[Complex<R>]) -> Result<Hartree<R>> {
         self.check_fields(fields)?;
         let (ctx, grid, sites) = (self.ctx, self.inputs.grid, &self.inputs.sites);
         let (shapes, n) = (self.inputs.shapes, self.mesh.len());
@@ -330,26 +334,28 @@ impl Strain for StrainSetup<'_> {
         }
         let table = hats(ctx, grid, shapes, sites)?;
         let ion = ion_charge(ctx, grid, sites)?;
-        let mut charge = ctx.allocate::<C64>(n)?;
+        // The ion charges and the hat functions are float64 geometry tables, rounded once.
+        let round = |z: &C64| Complex::new(R::constant(z.re), R::constant(z.im));
+        let mut charge = ctx.allocate::<Complex<R>>(n)?;
         for (j, to) in charge.as_mut_slice().iter_mut().enumerate() {
-            *to = ion.as_slice()[j]
+            *to = round(&ion.as_slice()[j])
                 + q.iter()
                     .enumerate()
-                    .map(|(a, qa)| qa * table.as_slice()[a * n + j])
-                    .sum::<C64>();
+                    .map(|(a, qa)| *qa * round(&table.as_slice()[a * n + j]))
+                    .sum::<Complex<R>>();
         }
         electrostatic::hartree(&Grid {
             volume: self.mesh.volume,
             density: &fields.density,
             weights: &fields.weights,
             charge,
-            kernel: kernel_strain(ctx, grid)?,
+            kernel: kernel_strain::<R>(ctx, grid)?,
             hats: hats_strain(ctx, grid, shapes, sites, q)?,
-            ions: ions_strain(ctx, grid, sites)?,
+            ions: ions_strain::<R>(ctx, grid, sites)?,
         })
     }
 
-    fn dense(&self) -> Result<Dense> {
+    fn dense(&self) -> Result<Dense<R>> {
         let (ctx, sites, shapes) = (self.ctx, &self.inputs.sites, self.inputs.shapes);
         let sums = match &self.dense_vectors {
             Some(vectors) => {
@@ -375,15 +381,16 @@ impl Strain for StrainSetup<'_> {
         };
         let c = sites.channels.len();
         let linear = linear_strain(ctx, sites, self.inputs.potentials)?;
+        let round = |z: &C64| Complex::new(R::constant(z.re), R::constant(z.im));
         Ok(Dense {
-            u: collect(|a, b| Matrix::from_row_slice(c, c, sums.u(a, b))),
-            u_ion: collect(|a, b| sums.u_ion(a, b).to_vec()),
-            linear: collect(|a, b| linear.iter().map(|channel| channel[a][b]).collect()),
-            e_ion: sums.e_ion,
+            u: collect(|a, b| matrix_at::<R>(&Matrix::from_row_slice(c, c, sums.u(a, b)))),
+            u_ion: collect(|a, b| sums.u_ion(a, b).iter().map(round).collect()),
+            linear: collect(|a, b| linear.iter().map(|channel| round(&channel[a][b])).collect()),
+            e_ion: collect(|a, b| R::constant(sums.e_ion[a][b])),
         })
     }
 
-    fn constants(&self) -> Result<Tensor<f64>> {
+    fn constants(&self) -> Result<Tensor<R>> {
         let mut out = ion_constants_strain(&self.inputs.sites)?;
         if self.net_charge != 0.0 {
             let diag = self.layout.reference * self.net_charge;
@@ -391,22 +398,29 @@ impl Strain for StrainSetup<'_> {
                 out[a][a] += diag;
             }
         }
-        Ok(out)
+        Ok(collect(|a, b| R::constant(out[a][b])))
     }
 
-    fn spin_orbit(&self) -> Result<&SpinOrbit> {
+    fn spin_orbit(&self) -> Result<&SpinOrbit<R>> {
         Ok(&self.spin_orbit_data()?.operator)
     }
 
-    fn spin_orbit_projection(&self, k: usize) -> Result<Matrix> {
-        self.spin_orbit_table()?.value(self.kpoint(k)?)
+    fn spin_orbit_projection(&self, k: usize) -> Result<Block<R>> {
+        Ok(R::from_geometry(
+            self.spin_orbit_table()?.value(self.kpoint(k)?)?,
+        ))
     }
 
-    fn spin_orbit_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Matrix>> {
-        self.spin_orbit_table()?.strain(self.kpoint(k)?, directions)
+    fn spin_orbit_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Block<R>>> {
+        Ok(self
+            .spin_orbit_table()?
+            .strain(self.kpoint(k)?, directions)?
+            .into_iter()
+            .map(R::from_geometry)
+            .collect())
     }
 
-    fn xc(&self, fields: &StrainFields) -> Result<xc::Terms> {
+    fn xc(&self, fields: &StrainFields<R>) -> Result<xc::Terms<R>> {
         self.check_fields(fields)?;
         // A gradient functional without its gradients and flux would give a silently zero term.
         let definition = models::functional(&self.layout.request.functional)?;
@@ -431,8 +445,8 @@ impl Strain for StrainSetup<'_> {
         }
         let (ctx, grid) = (self.ctx, self.inputs.grid);
         let n = self.mesh.len();
-        let mut core = [[0.; 3]; 3];
-        let mut core_kinetic = [[0.; 3]; 3];
+        let mut core = [[R::ZERO; 3]; 3];
+        let mut core_kinetic = [[R::ZERO; 3]; 3];
         for (atom, table) in self.inputs.cores.iter().enumerate() {
             let Some(table) = table else { continue };
             let center = self.inputs.sites.atoms[atom].center;
@@ -453,7 +467,7 @@ impl Strain for StrainSetup<'_> {
                 let slope = core_strain(ctx, grid, table.radius, table.values, &[center], (a, b))?;
                 let mut t = [
                     mesh_dot(&self.mesh, &fields.xc.potential, slope.as_slice())?,
-                    0.,
+                    R::ZERO,
                 ];
                 if let Some((tau, average)) = &kinetic {
                     let slope = core_strain(
@@ -477,7 +491,7 @@ impl Strain for StrainSetup<'_> {
         Ok(xc::Terms {
             jacobian: xc::jacobian(fields.xc.energy),
             gradient: xc::gradient(
-                self.mesh.dv,
+                R::constant(self.mesh.dv),
                 n,
                 fields.xc.gradients.as_deref(),
                 fields.xc.flux.as_deref(),

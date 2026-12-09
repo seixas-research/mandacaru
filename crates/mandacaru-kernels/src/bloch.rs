@@ -10,6 +10,26 @@ pub const PROJECT_GROUP_BLOCKS: usize = 16;
 /// changes no bit; it only sets the speed.
 pub const PROJECT_INLINE_WORK: usize = 1 << 16;
 
+/// The largest interval index `lo <= nb - 2` with `breaks[lo] <= r` (0 when none): what a binary
+/// search over the increasing `breaks` returns. The first guess assumes evenly spaced knots, then
+/// steps to the interval whose bounds bracket `r`; for any increasing knots the answer is the
+/// same index, and for the even grids the radial functions sit on it takes one comparison on each
+/// side instead of `log2(nb)` unpredictable branches.
+#[inline(always)]
+fn locate(breaks: &[f64], nb: usize, r: f64) -> usize {
+    let last = nb - 2;
+    let span = breaks[nb - 1] - breaks[0];
+    let guess = ((r - breaks[0]) / span * (nb - 1) as f64) as usize;
+    let mut lo = if guess > last { last } else { guess };
+    while lo > 0 && breaks[lo] > r {
+        lo -= 1;
+    }
+    while lo < last && breaks[lo + 1] <= r {
+        lo += 1;
+    }
+    lo
+}
+
 #[inline(always)]
 pub fn radial_value(r: f64, breaks: &[f64], coeffs: &[f64], nb: usize, rc: f64, l: i32) -> f64 {
     let x0 = breaks[0];
@@ -30,16 +50,7 @@ pub fn radial_value(r: f64, breaks: &[f64], coeffs: &[f64], nb: usize, rc: f64, 
             (c0 + c2 * t * t) * t.powi(l)
         };
     }
-    let mut lo = 0usize;
-    let mut hi = nb - 2;
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if breaks[mid] <= r {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
+    let lo = locate(breaks, nb, r);
     let c = &coeffs[4 * lo..4 * lo + 4];
     let t = r - breaks[lo];
     ((c[0] * t + c[1]) * t + c[2]) * t + c[3]
@@ -65,16 +76,7 @@ pub fn radial_slope(r: f64, breaks: &[f64], coeffs: &[f64], nb: usize, rc: f64, 
         let tl_1 = t.powi(l - 1);
         return (lf * c0 * tl_1 + (lf + 2.0) * c2 * tl_1 * t * t) / x0;
     }
-    let mut lo = 0usize;
-    let mut hi = nb - 2;
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if breaks[mid] <= r {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
+    let lo = locate(breaks, nb, r);
     let c = &coeffs[4 * lo..4 * lo + 4];
     let t = r - breaks[lo];
     (3.0 * c[0] * t + 2.0 * c[1]) * t + c[2]
@@ -383,12 +385,15 @@ fn image_values(
 ) -> usize {
     let nm = ms.len();
     let nb = breaks.len();
+    // Only the entries of the points that reach this image (`inside[..n_inside]`) are written; the
+    // rest of `values` is left as it was and is never read.
     let mut n_inside = 0;
+    // The phase power and the Legendre factor of each order of a point (angular momentum is
+    // at most 10).
+    let mut power = [Complex64::new(1.0, 0.0); 11];
+    let mut factor = [0.0f64; 11];
     for jj in 0..n {
         let j = j0 + jj;
-        for i in 0..nm {
-            values[i * BLOCK + jj] = Complex64::new(0.0, 0.0);
-        }
         let dx = x[j] - center[0] - shift[0];
         let dy = y[j] - center[1] - shift[1];
         let dz = z[j] - center[2] - shift[2];
@@ -429,6 +434,9 @@ fn image_values(
         }
         let radial = radial_value(r, breaks, coeffs, nb, rc, l);
         if radial == 0.0 {
+            for i in 0..nm {
+                values[i * BLOCK + jj] = Complex64::new(0.0, 0.0);
+            }
             continue;
         }
         let rho = (dx * dx + dy * dy).sqrt();
@@ -439,14 +447,23 @@ fn image_values(
         } else {
             Complex64::new(1.0, 0.0)
         };
+        // The components `+m` and `-m` of a point share the phase power and the Legendre factor of
+        // their order: each is formed once, by the same operations, at its first component.
+        let mut formed = 0u16;
         for i in 0..nm {
             let m_val = ms[i];
             let order = m_val.abs();
-            let mut e = Complex64::new(1.0, 0.0);
-            for _ in 0..order {
-                e = e.mul(unit);
+            let slot = order as usize;
+            if formed & (1 << slot) == 0 {
+                let mut e = Complex64::new(1.0, 0.0);
+                for _ in 0..order {
+                    e = e.mul(unit);
+                }
+                power[slot] = e;
+                factor[slot] = legendre(l, order, cos_t, sin_t);
+                formed |= 1 << slot;
             }
-            let p_lm = legendre(l, order, cos_t, sin_t);
+            let (e, p_lm) = (power[slot], factor[slot]);
             let mut y_lm = Complex64::new(p_lm * e.re, p_lm * e.im);
             if m_val < 0 {
                 let sign = if (order & 1) != 0 { -1.0 } else { 1.0 };
@@ -900,7 +917,9 @@ pub unsafe fn bloch_shell_weighted(
     let work = move |b_start: usize, b_end: usize| {
         let out_raw = out_ptr as *mut Complex64;
         let mut hits = vec![0usize; n_images_usize.max(1)];
-        let mut inside = [0usize; BLOCK];
+        // The points each hit image reaches (inside its support), and how many of them.
+        let mut inside = vec![0usize; n_images_usize.max(1) * BLOCK];
+        let mut reached = vec![0usize; n_images_usize.max(1)];
         let mut buffer = vec![Complex64::default(); n_images_usize.max(1) * nm_usize * BLOCK];
 
         for b in b_start..b_end {
@@ -925,7 +944,7 @@ pub unsafe fn bloch_shell_weighted(
             for h in 0..n_hits {
                 let shift = &trans_slice[3 * hits[h]..3 * hits[h] + 3];
                 let buf_offset = h * nm_usize * BLOCK;
-                image_values(
+                reached[h] = image_values(
                     x_slice,
                     y_slice,
                     z_slice,
@@ -942,10 +961,14 @@ pub unsafe fn bloch_shell_weighted(
                     coeffs_slice,
                     rc,
                     &mut buffer[buf_offset..buf_offset + nm_usize * BLOCK],
-                    &mut inside,
+                    &mut inside[h * BLOCK..(h + 1) * BLOCK],
                 );
             }
 
+            // A point outside an image's support holds zero in that image's values: adding its
+            // product with the phase would add a zero to a sum that never holds a negative zero
+            // (the caller zeroes `out`), so only the points an image reaches are added, in the
+            // same image order.
             for k in 0..nk_usize {
                 for i in 0..nm_usize {
                     let target_offset =
@@ -954,7 +977,7 @@ pub unsafe fn bloch_shell_weighted(
                     for h in 0..n_hits {
                         let phase = phases_slice[k * n_images_usize + hits[h]];
                         let val_offset = (h * nm_usize + i) * BLOCK;
-                        for jj in 0..n {
+                        for &jj in &inside[h * BLOCK..h * BLOCK + reached[h]] {
                             let v = buffer[val_offset + jj];
                             let prod = phase.mul(v);
                             unsafe {

@@ -68,8 +68,10 @@ pub(super) fn minimize<'p, T: Scalar>(
             break;
         }
         let ak = T::constant(0.2)
-            / (T::constant(k as f64) + T::ONE + T::constant(0.1) * T::constant(options.max_iterations as f64))
-                .powf(T::constant(0.602));
+            / (T::constant(k as f64)
+                + T::ONE
+                + T::constant(0.1) * T::constant(options.max_iterations as f64))
+            .powf(T::constant(0.602));
         let ck = T::constant(0.1) / (T::constant(k as f64) + T::ONE).powf(T::constant(0.101));
         let delta: Vec<T> = (0..n).map(|_| random::<T>(&mut seed)).collect();
         let mut values = [T::ZERO; 2];

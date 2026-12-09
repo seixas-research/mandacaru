@@ -1,36 +1,41 @@
 //! Orbital-aware molecular ansatz handover between independent geometries.
-use super::{response, QuantumProblem, C64};
+use super::{response, QuantumProblem, Scalar, C64};
 use mandacaru_basis::{Basis, Radial};
-use mandacaru_math::{product, storage::SampleBlocks, Error, Reservation, Result};
+use mandacaru_math::{
+    product, raised_tolerance, storage::SampleBlocks, Error, Real, Reservation, Result,
+};
 use mandacaru_molecular::{transform::Model, MeanField, MolecularIntegrals};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::collections::BTreeMap;
-pub struct Frame<'a> {
+pub struct Frame<'a, T: Scalar = f64> {
     pub integrals: &'a MolecularIntegrals,
     pub reference: &'a MeanField,
     pub model: &'a Model,
-    pub problem: &'a QuantumProblem,
+    pub problem: &'a QuantumProblem<T>,
 }
-/// Immutable handover data without an integral cache, Hamiltonian or solver workspace.
-pub struct Handover {
+/// Immutable handover data without an integral cache, Hamiltonian or solver workspace. The angles,
+/// the Hessian and the orbital coefficients (the mean-field orbitals of the molecular engine,
+/// rounded once into `T` where they enter) are numbers of the run's type `T`.
+pub struct Handover<T: Scalar = f64> {
     basis: Basis,
-    coefficients: DMatrix<C64>,
+    coefficients: DMatrix<Complex<T>>,
     numbers: Vec<u8>,
     particles: [usize; 2],
     spinor: bool,
     mapping: String,
     labels: Vec<String>,
-    parameters: Vec<f64>,
+    parameters: Vec<T>,
     /// The previous run's Hessian approximation of `parameters` (row-major), when it kept one.
-    hessian: Option<Vec<f64>>,
+    hessian: Option<Vec<T>>,
     _memory: Reservation,
 }
-impl Handover {
+impl<T: Scalar> Handover<T> {
     /// The previous run's Hessian approximation of the captured parameters (row-major), which
     /// [`carry`] hands on under the operator renaming.
-    pub fn with_hessian(mut self, hessian: Vec<f64>) -> Result<Self> {
+    pub fn with_hessian(mut self, hessian: Vec<T>) -> Result<Self> {
         let n = self.parameters.len();
-        if hessian.len() != n * n || hessian.iter().any(|v| !v.is_finite()) {
+        if hessian.len() != n * n || hessian.iter().any(|v| !v.is_finite_value()) {
             return Err(Error::Invalid(
                 "ansatz handover needs a finite Hessian with one row per parameter".into(),
             ));
@@ -39,12 +44,15 @@ impl Handover {
         Ok(self)
     }
 }
-fn lowdin_coefficients(
+/// The orbitals of the molecular engine (`f64`, as it stores them) in the Lowdin-orthonormal
+/// frame, both factors rounded once into `T` and multiplied in it.
+fn lowdin_coefficients<T: Real>(
     lowdin: &DMatrix<f64>,
     orbitals: &DMatrix<C64>,
     spinor: bool,
-) -> DMatrix<C64> {
-    let lowdin_c = lowdin.map(|v| C64::new(v, 0.));
+) -> DMatrix<Complex<T>> {
+    let lowdin_c = lowdin.map(|v| Complex::new(T::constant(v), T::ZERO));
+    let orbitals = orbitals.map(|z| Complex::new(T::constant(z.re), T::constant(z.im)));
     if !spinor {
         return lowdin_c * orbitals;
     }
@@ -61,10 +69,14 @@ fn lowdin_coefficients(
     })
 }
 
-pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Result<Handover> {
+pub fn capture<T: Scalar>(
+    previous: Frame<'_, T>,
+    indices: &[usize],
+    parameters: &[T],
+) -> Result<Handover<T>> {
     if indices.len() != parameters.len()
         || indices.iter().any(|i| *i >= previous.problem.pool.len())
-        || parameters.iter().any(|p| !p.is_finite())
+        || parameters.iter().any(|p| !p.is_finite_value())
     {
         return Err(Error::Invalid(
             "ansatz handover needs a valid previous operator sequence".into(),
@@ -90,8 +102,9 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
                 _ => 0,
             })
             .sum::<usize>();
+        let element = size_of::<Complex<T>>();
         let memory = ctx.reserve(
-            product(&[orb.nrows(), orb.ncols(), 16])?
+            product(&[orb.nrows(), orb.ncols(), element])?
                 .checked_add(labels_memory)
                 .and_then(|v| v.checked_add(radial_memory))
                 .and_then(|v| {
@@ -102,9 +115,9 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
                 })
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
-        let _work = ctx.reserve(product(&[orb.nrows(), orb.nrows(), 16, 8])?)?;
+        let _work = ctx.reserve(product(&[orb.nrows(), orb.nrows(), element, 8])?)?;
         let coefficients =
-            lowdin_coefficients(&previous.integrals.lowdin, &orb, previous.model.spinor);
+            lowdin_coefficients::<T>(&previous.integrals.lowdin, &orb, previous.model.spinor);
         let basis = Basis::from_orbitals(ctx, previous.integrals.basis.orbitals.clone())?;
         Ok(Handover {
             basis,
@@ -123,21 +136,26 @@ pub fn capture(previous: Frame<'_>, indices: &[usize], parameters: &[f64]) -> Re
         })
     })
 }
-pub struct Seed {
+/// The rounding of the overlaps a phase comes from, in [`Real::TOLERANCE_UNIT`]s: the least a
+/// phase tolerance (1e-9 for a real part to be real, 1e-12 for a phase to be one) is raised to.
+const PHASE_UNITS: u32 = 16;
+
+pub struct Seed<T: Scalar = f64> {
     pub indices: Vec<usize>,
-    pub parameters: Vec<f64>,
+    pub parameters: Vec<T>,
+    /// The smallest matched orbital overlap (a figure of the matching, reported as `f64`).
     pub confidence: f64,
     pub accepted: bool,
     pub reason: String,
     /// The previous Hessian approximation under the same operator renaming (`S H S` for the
     /// sign `S` of each carried angle), when the previous run kept one.
-    pub hessian: Option<Vec<f64>>,
+    pub hessian: Option<Vec<T>>,
     /// The handover was refused because the two systems cannot exchange an ansatz at all (another
     /// atomic composition, active register, occupations or mapping), as opposed to a refusal
     /// of this geometry's overlaps, phases or operators.
     pub incompatible: bool,
 }
-fn refused(reason: impl Into<String>, confidence: f64) -> Seed {
+fn refused<T: Scalar>(reason: impl Into<String>, confidence: f64) -> Seed<T> {
     Seed {
         indices: vec![],
         parameters: vec![],
@@ -148,26 +166,36 @@ fn refused(reason: impl Into<String>, confidence: f64) -> Seed {
         incompatible: false,
     }
 }
-fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatrix<C64>> {
+/// The overlaps of the orbitals of `previous` with those of `current`, each pair normalized by
+/// the sampled norms, formed in the precision `T` of the frame: the grid contractions run over
+/// point blocks (the previous basis functions evaluated per point and rounded once, the current
+/// stored rows read per block), and the small orbital transforms keep their complex phases.
+fn normalized_overlap<P: Scalar, T: Scalar>(
+    previous: &Handover<P>,
+    current: &Frame<'_, T>,
+) -> Result<DMatrix<Complex<T>>> {
     let ctx = &current.integrals.context;
     let grid = &current.integrals.grid;
     let points = grid.index.points();
     let a = previous.basis.orbitals.len();
     let b = current.integrals.m();
-    let _memory = ctx.reserve(product(&[a.max(b), a.max(b), 16, 12])?)?;
+    let element = size_of::<T>();
+    let _memory = ctx.reserve(product(&[a.max(b), a.max(b), 2 * element, 12])?)?;
     // Raw samples are real. All large grid contractions remain real and run
     // over point blocks (the previous orbitals evaluated per point, the
-    // current stored rows widened per block): no sample stack of either basis
+    // current stored rows read per block): no sample stack of either basis
     // exists. The small orbital transforms retain complex phases without
     // clipping.
-    let mut blocks = SampleBlocks::new(ctx, &current.integrals.samples, b, points)?;
+    let mut blocks = SampleBlocks::<T>::new_in(ctx, &current.integrals.samples, b, points)?;
     let stride = blocks.stride();
-    let _old_block = ctx.reserve(product(&[stride, a, 8])?)?;
-    let mut old = DMatrix::<f64>::zeros(stride, a);
+    let _old_block = ctx.reserve(product(&[stride, a, element])?)?;
+    let mut old = DMatrix::<T>::zeros(stride, a);
+    // The basis functions are evaluated from their tabulated radial forms (`f64` setup data of
+    // the basis); each value is rounded once into `T` as it enters the contraction.
     let mut raw = vec![0.; a];
-    let mut cross = DMatrix::<f64>::zeros(a, b);
-    let mut old_metric = DMatrix::<f64>::zeros(a, a);
-    let mut new_metric = DMatrix::<f64>::zeros(b, b);
+    let mut cross = DMatrix::<T>::zeros(a, b);
+    let mut old_metric = DMatrix::<T>::zeros(a, a);
+    let mut new_metric = DMatrix::<T>::zeros(b, b);
     for start in (0..points).step_by(stride) {
         let count = blocks.load(start)?;
         for i in 0..count {
@@ -175,7 +203,7 @@ fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatri
                 .basis
                 .evaluate_at(0, grid.point(start + i), &mut raw);
             for (j, value) in raw.iter().enumerate() {
-                old[(i, j)] = *value;
+                old[(i, j)] = T::constant(*value);
             }
         }
         let old_block = old.rows(0, count);
@@ -190,16 +218,20 @@ fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatri
         old_metric += old_block.transpose() * old_block;
         new_metric += new_block.transpose() * new_block;
     }
-    let dv = grid.index.dv();
+    let dv = T::constant(grid.index.dv());
     let cross = cross * dv;
     let old_metric = old_metric * dv;
     let new_metric = new_metric * dv;
-    let old_coeff = &previous.coefficients;
+    // The coefficients of the handover (of its own precision) enter the frame's precision.
+    let old_coeff = previous
+        .coefficients
+        .map(|z| Complex::new(T::constant(z.re.report()), T::constant(z.im.report())));
     let new_orb = response::orbitals(current.reference, current.model)?;
-    let new_coeff = lowdin_coefficients(&current.integrals.lowdin, &new_orb, current.model.spinor);
-    let cross_c = cross.map(|v| C64::new(v, 0.));
-    let old_m_c = old_metric.map(|v| C64::new(v, 0.));
-    let new_m_c = new_metric.map(|v| C64::new(v, 0.));
+    let new_coeff =
+        lowdin_coefficients::<T>(&current.integrals.lowdin, &new_orb, current.model.spinor);
+    let cross_c = cross.map(|v| Complex::new(v, T::ZERO));
+    let old_m_c = old_metric.map(|v| Complex::new(v, T::ZERO));
+    let new_m_c = new_metric.map(|v| Complex::new(v, T::ZERO));
     let (mut overlap, old_norm, new_norm) = if previous.spinor {
         let oa = old_coeff.rows(0, a);
         let ob = old_coeff.rows(a, a);
@@ -219,8 +251,8 @@ fn normalized_overlap(previous: &Handover, current: &Frame<'_>) -> Result<DMatri
     };
     for i in 0..overlap.nrows() {
         for j in 0..overlap.ncols() {
-            let norm = (old_norm[(i, i)].re * new_norm[(j, j)].re).sqrt();
-            if !norm.is_finite() || norm <= 0. {
+            let norm = (old_norm[(i, i)].re * new_norm[(j, j)].re).root();
+            if !norm.is_finite_value() || norm <= T::ZERO {
                 return Err(Error::Invalid(
                     "orbital handover has a zero or nonfinite sampled norm".into(),
                 ));
@@ -306,7 +338,11 @@ fn rename(label: &str, permutation: &[usize], signs: &[f64]) -> Option<(String, 
 /// Under `|old_k> = p_k |new_{perm[k]}>`, `E_old = a†_a a_i = (p_a p_i*) E_new = omega E_new`,
 /// so `S = E - E†` maps to `Re(omega) S' + Im(omega) iS'` and `iS = i(E + E†)` maps to
 /// `-Im(omega) S' + Re(omega) iS'` (and similarly for doubles `D` and `iD`).
-fn rename_spinor(label: &str, permutation: &[usize], phases: &[C64]) -> Option<Vec<(String, f64)>> {
+fn rename_spinor<T: Real>(
+    label: &str,
+    permutation: &[usize],
+    phases: &[Complex<T>],
+) -> Option<Vec<(String, T)>> {
     let (prefix, body) = label.split_once('(')?;
     let (is_imag, base_prefix, arity) = match prefix {
         "S" => (false, "S", 1),
@@ -317,8 +353,8 @@ fn rename_spinor(label: &str, permutation: &[usize], phases: &[C64]) -> Option<V
     };
     let (occupied, virtuals) = body.strip_suffix(')')?.split_once("->")?;
     let n = permutation.len();
-    let mut omega = C64::new(1., 0.);
-    let map = |part: &str, is_virt: bool, omega: &mut C64| -> Option<Vec<usize>> {
+    let mut omega = Complex::new(T::ONE, T::ZERO);
+    let map = |part: &str, is_virt: bool, omega: &mut Complex<T>| -> Option<Vec<usize>> {
         part.split(',')
             .map(|v| {
                 let i = v.parse::<usize>().ok()?;
@@ -357,11 +393,13 @@ fn rename_spinor(label: &str, permutation: &[usize], phases: &[C64]) -> Option<V
     } else {
         (omega.re, omega.im)
     };
+    // A weight below 1e-12 is dropped; at `f32` the floor is the rounding of the phase product.
+    let floor = raised_tolerance::<T>(1e-12, PHASE_UNITS);
     let mut out = Vec::with_capacity(2);
-    if c_real.abs() > 1e-12 || c_imag.abs() <= 1e-12 {
+    if c_real.mag() > floor || c_imag.mag() <= floor {
         out.push((real_label, c_real));
     }
-    if c_imag.abs() > 1e-12 {
+    if c_imag.mag() > floor {
         out.push((imag_label, c_imag));
     }
     Some(out)
@@ -371,8 +409,14 @@ fn rename_spinor(label: &str, permutation: &[usize], phases: &[C64]) -> Option<V
 /// onto them, refusing (`accepted` false, with the reason) where the smallest matched overlap is
 /// below `threshold`, where the matched orbital phases of a collinear model are complex, or where
 /// an operator cannot follow the matching. Only a different atomic composition, spinor kind,
-/// active register, occupation or mapping is `incompatible`.
-pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<Seed> {
+/// active register, occupation or mapping is `incompatible`. The handover is of the precision `P`
+/// it was captured at and the seed of the precision `T` of the frame it is carried to: each angle
+/// and Hessian entry is rounded once into `T` (the identity when the two are one).
+pub fn carry<T: Scalar, P: Scalar>(
+    previous: &Handover<P>,
+    current: Frame<'_, T>,
+    threshold: f64,
+) -> Result<Seed<T>> {
     if !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
         return Err(Error::Invalid(
             "ansatz handover needs a valid previous sequence and an overlap threshold in [0,1]"
@@ -397,14 +441,14 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         return Ok(refused("the previous ansatz is empty", 1.));
     }
     let overlap = normalized_overlap(previous, &current)?;
-    let identity = DMatrix::identity(overlap.nrows(), overlap.ncols());
+    let identity = DMatrix::<Complex<T>>::identity(overlap.nrows(), overlap.ncols());
     let (permutation, phases) = if current.model.spinor {
         response::match_spinor_orbitals(
             &current.integrals.context,
             &identity,
             &overlap,
             current.model.particles,
-            0.,
+            T::ZERO,
         )?
     } else {
         response::match_orbitals(
@@ -412,35 +456,42 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
             &identity,
             &overlap,
             current.model.particles,
-            0.,
+            T::ZERO,
         )?
     };
-    let confidence = permutation
+    // The matched overlaps and the phases are numbers of `T`: the threshold enters `T` once, and
+    // the figures the run log reports leave it as `f64`.
+    let smallest = permutation
         .iter()
         .enumerate()
-        .map(|(i, &j)| overlap[(i, j)].norm())
-        .fold(1., f64::min);
-    if confidence < threshold {
+        .map(|(i, &j)| overlap[(i, j)].re.hyp(overlap[(i, j)].im))
+        .fold(T::ONE, |least, v| if v < least { v } else { least });
+    let confidence = smallest.report();
+    if smallest < T::constant(threshold) {
         return Ok(refused(
             format!("smallest matched orbital overlap {confidence:.3} is below {threshold:.3}"),
             confidence,
         ));
     }
-    if !current.model.spinor && phases.iter().any(|p| p.im.abs() > 1e-9) {
+    // Phases of a real frame are real, and a spinor phase of one is one, to the rounding of the
+    // overlaps they come from (a tolerance below that is raised to it at `f32`).
+    let imaginary = raised_tolerance::<T>(1e-9, PHASE_UNITS);
+    if !current.model.spinor && phases.iter().any(|p| p.im.mag() > imaginary) {
         return Ok(refused(
             "complex orbital phases require a complex excitation-frame handover",
             confidence,
         ));
     }
-    let signs: Vec<_> = phases
+    let signs: Vec<f64> = phases
         .iter()
-        .map(|p| if p.re < 0. { -1. } else { 1. })
+        .map(|p| if p.re < T::ZERO { -1. } else { 1. })
         .collect();
     let unchanged = if current.model.spinor {
+        let same = raised_tolerance::<T>(1e-12, PHASE_UNITS);
         permutation.iter().enumerate().all(|(i, &j)| i == j)
             && phases
                 .iter()
-                .all(|p| (p.re - 1.).abs() <= 1e-12 && p.im.abs() <= 1e-12)
+                .all(|p| (p.re - T::ONE).mag() <= same && p.im.mag() <= same)
     } else {
         permutation.iter().enumerate().all(|(i, &j)| i == j) && signs.iter().all(|s| *s == 1.)
     };
@@ -453,14 +504,15 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
         .collect();
     let mut moved = Vec::with_capacity(previous.labels.len());
     let mut angles = Vec::with_capacity(previous.labels.len());
-    let mut jacobian: Vec<(usize, f64)> = Vec::with_capacity(previous.labels.len());
+    let mut jacobian: Vec<(usize, T)> = Vec::with_capacity(previous.labels.len());
     for (old_idx, (label, &angle)) in previous.labels.iter().zip(&previous.parameters).enumerate() {
-        let renamed: Option<Vec<(String, f64)>> = if unchanged {
-            Some(vec![(label.clone(), 1.)])
+        let renamed: Option<Vec<(String, T)>> = if unchanged {
+            Some(vec![(label.clone(), T::ONE)])
         } else if current.model.spinor {
             rename_spinor(label, &permutation, &phases)
         } else {
-            rename(label, &permutation, &signs).map(|pair| vec![pair])
+            rename(label, &permutation, &signs)
+                .map(|(label, sign)| vec![(label, T::constant(sign))])
         };
         let Some(terms) = renamed else {
             return Ok(refused(
@@ -476,7 +528,7 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
                 ));
             };
             moved.push(index);
-            angles.push(angle * weight);
+            angles.push(T::constant(angle.report()) * weight);
             jacobian.push((old_idx, weight));
         }
     }
@@ -487,7 +539,7 @@ pub fn carry(previous: &Handover, current: Frame<'_>, threshold: f64) -> Result<
             .map(|k| {
                 let (oi, wi) = jacobian[k / n_new];
                 let (oj, wj) = jacobian[k % n_new];
-                h[oi * n_old + oj] * wi * wj
+                T::constant(h[oi * n_old + oj].report()) * wi * wj
             })
             .collect::<Vec<_>>()
     });

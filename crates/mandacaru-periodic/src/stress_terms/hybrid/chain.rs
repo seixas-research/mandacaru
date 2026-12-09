@@ -5,29 +5,29 @@
 //! added to the semilocal response of the pulay terms (that would weight it twice).
 use super::{Tangents, Terms};
 use crate::stress_terms::Directions;
-use crate::{hybrid_gradient::Gradient, invalid, Crystal};
-use mandacaru_math::Result;
+use crate::{
+    gradient::matrix_at, gradient::ordered_sum, hybrid_gradient::Gradient, invalid, Crystal,
+};
+use mandacaru_math::{Real, Result};
+use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// `Re tr[left right]` of an `m x p` and a `p x m` matrix.
-fn trace(
-    left: &nalgebra::DMatrix<mandacaru_math::C64>,
-    right: &nalgebra::DMatrix<mandacaru_math::C64>,
-) -> f64 {
+fn trace<R: Real>(left: &DMatrix<Complex<R>>, right: &DMatrix<Complex<R>>) -> R {
     let (m, p) = left.shape();
-    (0..m)
-        .map(|i| {
-            (0..p)
-                .map(|j| left[(i, j)] * right[(j, i)])
-                .sum::<mandacaru_math::C64>()
-                .re
-        })
-        .sum()
+    ordered_sum((0..m).map(|i| {
+        (0..p)
+            .fold(Complex::new(R::ZERO, R::ZERO), |sum, j| {
+                sum + left[(i, j)] * right[(j, i)]
+            })
+            .re
+    }))
 }
 
-pub(super) fn contract(
-    c: &Crystal,
+pub(super) fn contract<R: Real>(
+    c: &Crystal<R>,
     tangents: &Tangents,
-    gradient: &Gradient,
+    gradient: &Gradient<R>,
     terms: &mut Terms,
     directions: &Directions,
 ) -> Result<()> {
@@ -37,10 +37,15 @@ pub(super) fn contract(
             "exchange strain: the response must hold one matrix per spin and k-point",
         ));
     }
-    let mut compensation = vec![0.; directions.len()];
-    let mut sphere_terms = vec![0.; directions.len()];
+    let mut compensation = vec![R::ZERO; directions.len()];
+    let mut sphere_terms = vec![R::ZERO; directions.len()];
     for k in 0..nk {
-        let dc = tangents.projection_strain(k, directions.as_slice())?;
+        // The tangents of the projections are float64 geometry, rounded once.
+        let dc: Vec<DMatrix<Complex<R>>> = tangents
+            .projection_strain(k, directions.as_slice())?
+            .iter()
+            .map(matrix_at::<R>)
+            .collect();
         for s in 0..c.spins {
             let at = s * nk + k;
             let (comp, sphere) = (&gradient.compensation[at], &gradient.sphere[at]);
@@ -48,12 +53,13 @@ pub(super) fn contract(
                 return Err(invalid("exchange strain: the response is p x m"));
             }
             for (d, dc) in dc.iter().enumerate() {
-                compensation[d] += 2. * trace(dc, comp);
-                sphere_terms[d] += 2. * trace(dc, sphere);
+                compensation[d] += R::constant(2.) * trace(dc, comp);
+                sphere_terms[d] += R::constant(2.) * trace(dc, sphere);
             }
         }
     }
-    terms.compensation = directions.assemble(&compensation);
-    terms.sphere = directions.assemble(&sphere_terms);
+    let report = |values: &[R]| values.iter().map(|v| v.report()).collect::<Vec<f64>>();
+    terms.compensation = directions.assemble(&report(&compensation));
+    terms.sphere = directions.assemble(&report(&sphere_terms));
     Ok(())
 }

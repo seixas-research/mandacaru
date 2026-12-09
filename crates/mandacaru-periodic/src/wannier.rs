@@ -2,17 +2,19 @@
 //! Atomic units. Neighbor links include the boundary sewing phases and PAW
 //! metric before entering this solver; no position-operator proxy is used.
 use super::{
-    berry::{links, LINK_TOLERANCE},
+    berry::{link_tolerance, links},
     bloch_mesh::MeshIndex,
     invalid,
+    real::PeriodicReal,
 };
 use mandacaru_math::{
-    linalg::eigen, product, storage::MatrixSource, storage::StoredMatrix, Buffer, Context,
-    Reservation, Result, C64,
+    archive::Scalar, linalg::eigen, product, raised_tolerance, running_sum, storage::MatrixSource,
+    storage::StoredMatrix, Buffer, Context, Real, Reservation, Result,
 };
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{ComplexField, DMatrix, DVector};
+use num_complex::Complex;
 use std::f64::consts::PI;
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 pub mod disentangle;
 pub mod downfold;
 pub mod interpolation;
@@ -21,15 +23,23 @@ pub mod populations;
 pub mod sampling;
 pub mod setup;
 
-pub struct Mesh {
+/// The neighbor mesh of a Wannier calculation: the `b` vectors and weights (geometry, float64) and
+/// the links `M(k, b)` in the scalar `R` of the calculation.
+pub struct Mesh<R: PeriodicReal = f64>
+where
+    Complex<R>: Scalar,
+{
     pub points: usize,
     pub bands: usize,
     pub vectors: Buffer<[f64; 3]>,
     pub weights: Buffer<f64>,
     pub neighbors: Buffer<usize>,
-    pub links: Vec<StoredMatrix>,
+    pub links: Vec<StoredMatrix<R>>,
 }
-impl Mesh {
+impl<R: PeriodicReal> Mesh<R>
+where
+    Complex<R>: Scalar,
+{
     pub fn validate(&self, ctx: &Context) -> Result<()> {
         let count = self.vectors.as_slice().len();
         if self.points == 0
@@ -70,68 +80,84 @@ impl Mesh {
         for link in &self.links {
             let link = link.matrix(ctx)?;
             if link.shape() != (self.bands, self.bands)
-                || link.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+                || link
+                    .iter()
+                    .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
             {
                 return Err(invalid("Wannier links must match the Bloch band space"));
             }
         }
         Ok(())
     }
-    fn rotated(&self, ctx: &Context, gauge: &[Matrix], k: usize, b: usize) -> Result<Matrix> {
+    fn rotated(&self, ctx: &Context, gauge: &[Matrix<R>], k: usize, b: usize) -> Result<Matrix<R>> {
         let index = k * self.vectors.as_slice().len() + b;
         let link = self.links[index].matrix(ctx)?;
         Ok(gauge[k].adjoint() * &*link * &gauge[self.neighbors.as_slice()[index]])
     }
 }
 
-pub struct Spread {
-    pub centers: Buffer<[f64; 3]>,
-    pub second_moments: Buffer<f64>,
-    pub invariant: f64,
-    pub off_diagonal: f64,
-    pub diagonal: f64,
+/// The spread of a gauge: the centers and second moments of its functions and the three terms of
+/// `Omega`, in the scalar `R` of the calculation.
+pub struct Spread<R: Real = f64> {
+    pub centers: Buffer<[R; 3]>,
+    pub second_moments: Buffer<R>,
+    pub invariant: R,
+    pub off_diagonal: R,
+    pub diagonal: R,
 }
-impl Spread {
+impl<R: Real> Spread<R> {
     /// Each function's spread `<r^2> - <r>^2`.
-    pub fn spreads(&self) -> Vec<f64> {
+    pub fn spreads(&self) -> Vec<R> {
         self.second_moments
             .as_slice()
             .iter()
             .zip(self.centers.as_slice())
-            .map(|(second, r)| second - r.iter().map(|v| v * v).sum::<f64>())
+            .map(|(second, r)| *second - running_sum(r.iter().map(|v| *v * *v)))
             .collect()
     }
-    pub fn total(&self) -> f64 {
+    pub fn total(&self) -> R {
         self.invariant + self.off_diagonal + self.diagonal
     }
 }
-fn phase(value: C64, vector: [f64; 3], reference: Option<[f64; 3]>) -> f64 {
-    let angle = value.arg();
+/// The phase of a link diagonal, on the branch that puts `angle + b.center` within half a turn
+/// of zero when a reference center is given.
+fn phase<R: Real>(value: Complex<R>, vector: [f64; 3], reference: Option<[R; 3]>) -> R {
+    let angle = value.argument();
+    let turn = R::constant(2. * PI);
     match reference {
         Some(center) => {
             angle
-                - 2. * PI
-                    * ((angle + (0..3).map(|a| vector[a] * center[a]).sum::<f64>()) / (2. * PI))
+                - turn
+                    * ((angle + running_sum((0..3).map(|a| R::constant(vector[a]) * center[a])))
+                        / turn)
                         .round()
         }
         None => angle,
     }
 }
-fn validate_gauge(mesh: &Mesh, gauge: &[Matrix]) -> Result<usize> {
+/// The tolerance of the orthonormality of a gauge: `1e-8` at float64, raised at another precision.
+fn gauge_tolerance<R: Real>() -> R {
+    raised_tolerance::<R>(1e-8, 64)
+}
+fn validate_gauge<R: PeriodicReal>(mesh: &Mesh<R>, gauge: &[Matrix<R>]) -> Result<usize>
+where
+    Complex<R>: Scalar,
+{
     let functions = gauge.first().map_or(0, |g| g.ncols());
     if gauge.len() != mesh.points
         || functions == 0
         || functions > mesh.bands
         || gauge.iter().any(|g| {
             g.shape() != (mesh.bands, functions)
-                || g.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+                || g.iter()
+                    .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         })
     {
         return Err(invalid("invalid Wannier gauge dimensions or values"));
     }
     for g in gauge {
         let gram = g.adjoint() * g;
-        if (gram - Matrix::identity(functions, functions)).norm() > 1e-8 {
+        if (gram - Matrix::<R>::identity(functions, functions)).norm() > gauge_tolerance::<R>() {
             return Err(invalid(
                 "Wannier gauge columns must be orthonormal in band space",
             ));
@@ -139,14 +165,18 @@ fn validate_gauge(mesh: &Mesh, gauge: &[Matrix]) -> Result<usize> {
     }
     Ok(functions)
 }
-pub fn spread(
+pub fn spread<R: PeriodicReal>(
     ctx: &Context,
-    mesh: &Mesh,
-    gauge: &[Matrix],
-    reference: Option<&[[f64; 3]]>,
-) -> Result<Spread> {
+    mesh: &Mesh<R>,
+    gauge: &[Matrix<R>],
+    reference: Option<&[[R; 3]]>,
+) -> Result<Spread<R>>
+where
+    Complex<R>: Scalar,
+{
     let functions = validate_gauge(mesh, gauge)?;
-    if reference.is_some_and(|r| r.len() != functions || r.iter().flatten().any(|v| !v.is_finite()))
+    if reference
+        .is_some_and(|r| r.len() != functions || r.iter().flatten().any(|v| !v.is_finite_value()))
     {
         return Err(invalid(
             "Wannier phase references must match the requested centers",
@@ -158,18 +188,19 @@ pub fn spread(
             .checked_add(product(&[mesh.points, count, functions, 8])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let mut centers = ctx.allocate::<[f64; 3]>(functions)?;
-    let mut second = ctx.allocate::<f64>(functions)?;
-    let mut invariant = 0.;
-    let mut off = 0.;
+    let mut centers = ctx.allocate::<[R; 3]>(functions)?;
+    let mut second = ctx.allocate::<R>(functions)?;
+    let mut invariant = R::ZERO;
+    let mut off = R::ZERO;
+    let points = R::constant(mesh.points as f64);
     // One pass over the links: the branch-chosen phases of the diagonal are kept for the
     // center-dependent term, so every stored link is read once per evaluation.
     let mut angles = Vec::with_capacity(product(&[mesh.points, count, functions])?);
     for k in 0..mesh.points {
         for b in 0..count {
             let m = mesh.rotated(ctx, gauge, k, b)?;
-            let weight = mesh.weights.as_slice()[b] / mesh.points as f64;
-            invariant += weight * (functions as f64 - m.norm_squared());
+            let weight = R::constant(mesh.weights.as_slice()[b]) / points;
+            invariant += weight * (R::constant(functions as f64) - m.norm_squared());
             for i in 0..functions {
                 let angle = phase(
                     m[(i, i)],
@@ -178,9 +209,11 @@ pub fn spread(
                 );
                 angles.push(angle);
                 for a in 0..3 {
-                    centers.as_mut_slice()[i][a] -= weight * mesh.vectors.as_slice()[b][a] * angle;
+                    centers.as_mut_slice()[i][a] -=
+                        weight * R::constant(mesh.vectors.as_slice()[b][a]) * angle;
                 }
-                second.as_mut_slice()[i] += weight * (1. - m[(i, i)].norm_sqr() + angle * angle);
+                second.as_mut_slice()[i] +=
+                    weight * (R::ONE - m[(i, i)].norm_sqr() + angle * angle);
                 for j in 0..functions {
                     if i != j {
                         off += weight * m[(i, j)].norm_sqr();
@@ -190,16 +223,16 @@ pub fn spread(
         }
     }
     // The center-dependent term differentiates to zero at these centers.
-    let mut diagonal = 0.;
+    let mut diagonal = R::ZERO;
     for k in 0..mesh.points {
         for b in 0..count {
             for i in 0..functions {
                 let angle = angles[(k * count + b) * functions + i];
                 let q = angle
-                    + (0..3)
-                        .map(|a| mesh.vectors.as_slice()[b][a] * centers.as_slice()[i][a])
-                        .sum::<f64>();
-                diagonal += mesh.weights.as_slice()[b] * q * q / mesh.points as f64;
+                    + running_sum((0..3).map(|a| {
+                        R::constant(mesh.vectors.as_slice()[b][a]) * centers.as_slice()[i][a]
+                    }));
+                diagonal += R::constant(mesh.weights.as_slice()[b]) * q * q / points;
             }
         }
     }
@@ -215,63 +248,75 @@ pub fn spread(
 /// Riemannian derivative for U(k) -> U(k) exp(W(k)), W anti-Hermitian.
 /// Both endpoints of every directed link participate, so no implicit pairing
 /// or symmetry of the supplied neighbor list is required.
-pub fn gradient(
+pub fn gradient<R: PeriodicReal>(
     ctx: &Context,
-    mesh: &Mesh,
-    gauge: &[Matrix],
-    centers: &[[f64; 3]],
-) -> Result<GaugeGradient> {
+    mesh: &Mesh<R>,
+    gauge: &[Matrix<R>],
+    centers: &[[R; 3]],
+) -> Result<GaugeGradient<R>>
+where
+    Complex<R>: Scalar,
+{
     let functions = validate_gauge(mesh, gauge)?;
-    if centers.len() != functions || centers.iter().flatten().any(|v| !v.is_finite()) {
+    if centers.len() != functions || centers.iter().flatten().any(|v| !v.is_finite_value()) {
         return Err(invalid("Wannier gradient needs matching centers"));
     }
     let memory = ctx.reserve(product(&[mesh.points, functions, functions, 16])?)?;
     let _work = ctx.reserve(product(&[mesh.bands, mesh.bands, 16, 8])?)?;
-    let mut result = vec![Matrix::zeros(functions, functions); mesh.points];
+    let mut result = vec![Matrix::<R>::zeros(functions, functions); mesh.points];
+    // A link diagonal of exactly vanishing modulus has no phase derivative (`1e-14`, representable
+    // at float32).
+    let floor = R::constant(1e-28);
     for k in 0..mesh.points {
         for b in 0..mesh.vectors.as_slice().len() {
             let neighbor = mesh.neighbors.as_slice()[k * mesh.vectors.as_slice().len() + b];
             let m = mesh.rotated(ctx, gauge, k, b)?;
-            let weight = 2. * mesh.weights.as_slice()[b] / mesh.points as f64;
-            let mut derivative = Matrix::zeros(functions, functions);
+            let weight =
+                R::constant(2. * mesh.weights.as_slice()[b]) / R::constant(mesh.points as f64);
+            let mut derivative = Matrix::<R>::zeros(functions, functions);
             for i in 0..functions {
                 let value = m[(i, i)];
-                if value.norm_sqr() < 1e-28 {
+                if value.norm_sqr() < floor {
                     return Err(invalid(
                         "zero Wannier link diagonal has an undefined phase derivative",
                     ));
                 }
                 let q = phase(value, mesh.vectors.as_slice()[b], Some(centers[i]))
-                    + (0..3)
-                        .map(|a| mesh.vectors.as_slice()[b][a] * centers[i][a])
-                        .sum::<f64>();
-                derivative[(i, i)] = -value + C64::i() * q / value.conj();
+                    + running_sum(
+                        (0..3).map(|a| R::constant(mesh.vectors.as_slice()[b][a]) * centers[i][a]),
+                    );
+                derivative[(i, i)] =
+                    -value + Complex::new(R::ZERO, R::ONE).scale(q) / value.conjugate();
             }
-            result[k] -= &derivative * m.adjoint() * C64::new(weight, 0.);
-            result[neighbor] += m.adjoint() * derivative * C64::new(weight, 0.);
+            result[k] -= &derivative * m.adjoint() * Complex::new(weight, R::ZERO);
+            result[neighbor] += m.adjoint() * derivative * Complex::new(weight, R::ZERO);
         }
     }
     for matrix in &mut result {
-        *matrix = (&*matrix - matrix.adjoint()) * C64::new(0.5, 0.);
+        *matrix = (&*matrix - matrix.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
     }
     Ok(GaugeGradient {
         values: result,
         _memory: memory,
     })
 }
-pub struct GaugeGradient {
-    pub values: Vec<Matrix>,
+pub struct GaugeGradient<R: PeriodicReal = f64> {
+    pub values: Vec<Matrix<R>>,
     _memory: Reservation,
 }
-pub fn unitary_step(generator: &Matrix) -> Result<Matrix> {
-    if generator.nrows() != generator.ncols() || (generator + generator.adjoint()).norm() > 1e-9 {
+pub fn unitary_step<R: PeriodicReal>(generator: &Matrix<R>) -> Result<Matrix<R>> {
+    if generator.nrows() != generator.ncols()
+        || (generator + generator.adjoint()).norm() > raised_tolerance::<R>(1e-9, 64)
+    {
         return Err(invalid("Wannier gauge step must be anti-Hermitian"));
     }
-    let (values, vectors) = eigen(generator * C64::i())?;
+    let (values, vectors) = eigen(generator * Complex::new(R::ZERO, R::ONE))?;
     Ok(&vectors
-        * Matrix::from_diagonal(&DVector::from_iterator(
+        * Matrix::<R>::from_diagonal(&DVector::from_iterator(
             values.len(),
-            values.into_iter().map(|v| C64::from_polar(1., -v)),
+            values
+                .into_iter()
+                .map(|v| Complex::new((-v).cos(), (-v).sin())),
         ))
         * vectors.adjoint())
 }
@@ -293,7 +338,10 @@ pub enum Localization {
 /// less than `tolerance` (Bohr^2), at a point that a small rotation and a new descent do not
 /// lower (a saddle check, [`localize`]); it also stops, unconverged unless the first two hold,
 /// after `max_iterations` steps in all or when no step lowers the spread. `step` scales the first
-/// trial step `step N / (4 sum_b |w_b|)` of every line search.
+/// trial step `step N / (4 sum_b |w_b|)` of every line search. The tolerances are entered at
+/// float64; at another precision they are raised to what its arithmetic reaches
+/// ([`Tolerances`]).
+#[derive(Clone, Copy)]
 pub struct Options {
     pub max_iterations: usize,
     pub tolerance: f64,
@@ -313,51 +361,137 @@ impl Default for Options {
     }
 }
 
-/// `sqrt(N sum_k ||G_k||^2)`: the size of the gauge gradient, independent of the mesh size `N`
-/// (every `G_k` carries the `1/N` of the mesh average).
-pub fn gradient_norm(gradient: &[Matrix]) -> f64 {
-    (gradient.len() as f64 * gradient.iter().map(|g| g.norm_squared()).sum::<f64>()).sqrt()
+/// The convergence tolerances of a localization in the scalar `R`, from [`Options`]: the entered
+/// value, never below [`NOISE_UNITS`] rounding units of the quantity it bounds (the objective, of
+/// the size of the spread, and the gradient norm, of the size of the objective's relative noise).
+struct Tolerances<R: Real> {
+    /// The change of the objective a step may leave and still be converged.
+    change: R,
+    /// The gradient norm below which the point is stationary.
+    gradient: R,
+    /// The relative objective change below which a line-search point is not lower than its start
+    /// (`1e-12` of the objective, or of one Hartree-scale unit when it is smaller).
+    noise: R,
+}
+/// Rounding units above which a float32 objective or gradient is not told from its noise.
+const NOISE_UNITS: u32 = 64;
+impl<R: Real> Tolerances<R> {
+    fn new(options: &Options, scale: R) -> Self {
+        let unit = R::constant(f64::from(NOISE_UNITS)) * R::TOLERANCE_UNIT;
+        let scale = if scale > R::ONE { scale } else { R::ONE };
+        let raised = |entered: f64, by: R| {
+            let entered = R::constant(entered);
+            if entered < by {
+                by
+            } else {
+                entered
+            }
+        };
+        Self {
+            change: raised(options.tolerance, unit * scale),
+            gradient: raised(options.gradient_tolerance, unit * scale.root()),
+            noise: raised(1e-12, unit),
+        }
+    }
 }
 
-fn inner(a: &[Matrix], b: &[Matrix]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x.adjoint() * y).trace().re)
-        .sum()
+/// `sqrt(N sum_k ||G_k||^2)`: the size of the gauge gradient, independent of the mesh size `N`
+/// (every `G_k` carries the `1/N` of the mesh average).
+pub fn gradient_norm<R: Real>(gradient: &[Matrix<R>]) -> R {
+    (R::constant(gradient.len() as f64) * running_sum(gradient.iter().map(|g| g.norm_squared())))
+        .root()
 }
-pub struct Localized {
-    pub gauge: Vec<Matrix>,
-    pub spread: Spread,
-    pub history: Vec<[f64; 3]>,
+
+fn inner<R: Real>(a: &[Matrix<R>], b: &[Matrix<R>]) -> R {
+    running_sum(a.iter().zip(b).map(|(x, y)| (x.adjoint() * y).trace().re))
+}
+pub struct Localized<R: PeriodicReal = f64> {
+    pub gauge: Vec<Matrix<R>>,
+    pub spread: Spread<R>,
+    pub history: Vec<[R; 3]>,
     pub converged: bool,
-    pub objective: f64,
+    pub objective: R,
     _memory: Reservation,
 }
 
-struct ObjectiveSample {
-    value: f64,
-    record: [f64; 3],
-    gradient: Vec<Matrix>,
-    spread: Option<Spread>,
+impl<R: PeriodicReal> Spread<R> {
+    /// This spread as the float64 values a stored result reports.
+    pub fn reported(&self, ctx: &Context) -> Result<Spread<f64>> {
+        Ok(Spread {
+            centers: ctx.copy_slice(
+                &self
+                    .centers
+                    .as_slice()
+                    .iter()
+                    .map(|c| c.map(|v| v.report()))
+                    .collect::<Vec<_>>(),
+            )?,
+            second_moments: ctx.copy_slice(
+                &self
+                    .second_moments
+                    .as_slice()
+                    .iter()
+                    .map(|v| v.report())
+                    .collect::<Vec<_>>(),
+            )?,
+            invariant: self.invariant.report(),
+            off_diagonal: self.off_diagonal.report(),
+            diagonal: self.diagonal.report(),
+        })
+    }
+}
+impl<R: PeriodicReal> Localized<R> {
+    /// This localization as the float64 values a stored Wannier channel reports; every value is
+    /// widened exactly.
+    pub fn reported(self, ctx: &Context) -> Result<Localized<f64>> {
+        Ok(Localized {
+            gauge: self
+                .gauge
+                .iter()
+                .map(|g| {
+                    DMatrix::<Complex<f64>>::from_fn(g.nrows(), g.ncols(), |i, j| {
+                        Complex::new(g[(i, j)].re.report(), g[(i, j)].im.report())
+                    })
+                })
+                .collect(),
+            spread: self.spread.reported(ctx)?,
+            history: self.history.iter().map(|h| h.map(|v| v.report())).collect(),
+            converged: self.converged,
+            objective: self.objective.report(),
+            _memory: self._memory,
+        })
+    }
 }
 
-trait GaugeObjective {
+struct ObjectiveSample<R: PeriodicReal> {
+    value: R,
+    record: [R; 3],
+    gradient: Vec<Matrix<R>>,
+    spread: Option<Spread<R>>,
+}
+
+trait GaugeObjective<R: PeriodicReal> {
     fn sample(
         &self,
         ctx: &Context,
-        gauge: &[Matrix],
-        reference: Option<&[[f64; 3]]>,
-    ) -> Result<ObjectiveSample>;
+        gauge: &[Matrix<R>],
+        reference: Option<&[[R; 3]]>,
+    ) -> Result<ObjectiveSample<R>>;
 }
 
-struct SpreadObjective<'a>(&'a Mesh);
-impl GaugeObjective for SpreadObjective<'_> {
+struct SpreadObjective<'a, R: PeriodicReal>(&'a Mesh<R>)
+where
+    Complex<R>: Scalar;
+impl<R: PeriodicReal> GaugeObjective<R> for SpreadObjective<'_, R>
+where
+    Complex<R>: Scalar,
+{
     fn sample(
         &self,
         ctx: &Context,
-        gauge: &[Matrix],
-        reference: Option<&[[f64; 3]]>,
-    ) -> Result<ObjectiveSample> {
+        gauge: &[Matrix<R>],
+        reference: Option<&[[R; 3]]>,
+    ) -> Result<ObjectiveSample<R>> {
         let s = spread(ctx, self.0, gauge, reference)?;
         let g = gradient(ctx, self.0, gauge, s.centers.as_slice())?.values;
         Ok(ObjectiveSample {
@@ -369,44 +503,53 @@ impl GaugeObjective for SpreadObjective<'_> {
     }
 }
 
-struct PopulationObjective<'a>(&'a populations::PopulationMesh);
-impl GaugeObjective for PopulationObjective<'_> {
+struct PopulationObjective<'a, R: PeriodicReal>(&'a populations::PopulationMesh<R>);
+impl<R: PeriodicReal> GaugeObjective<R> for PopulationObjective<'_, R>
+where
+    Complex<R>: Scalar,
+{
     fn sample(
         &self,
         ctx: &Context,
-        gauge: &[Matrix],
-        _reference: Option<&[[f64; 3]]>,
-    ) -> Result<ObjectiveSample> {
+        gauge: &[Matrix<R>],
+        _reference: Option<&[[R; 3]]>,
+    ) -> Result<ObjectiveSample<R>> {
         let (neg_pop, g) = self.0.evaluate(ctx, gauge)?;
         Ok(ObjectiveSample {
             value: neg_pop,
-            record: [-neg_pop, 0., 0.],
+            record: [-neg_pop, R::ZERO, R::ZERO],
             gradient: g,
             spread: None,
         })
     }
 }
 
-pub fn localize(
+pub fn localize<R: PeriodicReal>(
     ctx: &Context,
-    mesh: &Mesh,
-    initial: &[Matrix],
-    reference: Option<&[[f64; 3]]>,
+    mesh: &Mesh<R>,
+    initial: &[Matrix<R>],
+    reference: Option<&[[R; 3]]>,
     options: &Options,
-) -> Result<Localized> {
+) -> Result<Localized<R>>
+where
+    Complex<R>: Scalar,
+{
     localize_with_populations(ctx, mesh, None, initial, reference, options)
 }
 
 /// General localization driver shared across spread (`populations = None`) and Pipek-Mezey
 /// atomic-population (`populations = Some(...)`) objectives.
-pub fn localize_with_populations(
+pub fn localize_with_populations<R: PeriodicReal>(
     ctx: &Context,
-    mesh: &Mesh,
-    populations: Option<&populations::PopulationMesh>,
-    initial: &[Matrix],
-    reference: Option<&[[f64; 3]]>,
+    mesh: &Mesh<R>,
+    populations: Option<&populations::PopulationMesh<R>>,
+    initial: &[Matrix<R>],
+    reference: Option<&[[R; 3]]>,
     options: &Options,
-) -> Result<Localized> {
+) -> Result<Localized<R>>
+where
+    Complex<R>: Scalar,
+{
     mesh.validate(ctx)?;
     let functions = validate_gauge(mesh, initial)?;
     if options.max_iterations == 0
@@ -436,22 +579,23 @@ pub fn localize_with_populations(
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
     ctx.run(|| {
-        let scale = mesh.weights.as_slice().iter().map(|w| w.abs()).sum::<f64>();
+        let scale = running_sum(mesh.weights.as_slice().iter().map(|w| w.abs()));
         let spread_obj = SpreadObjective(mesh);
         let pop_obj = populations.map(PopulationObjective);
-        let (objective, first_step): (&dyn GaugeObjective, f64) = match &options.localization {
+        let (objective, first_step): (&dyn GaugeObjective<R>, R) = match &options.localization {
             Localization::Spread => (
                 &spread_obj,
-                options.step * mesh.points as f64 / (4. * scale),
+                R::constant(options.step * mesh.points as f64 / (4. * scale)),
             ),
             Localization::Populations { .. } => {
                 let p = pop_obj.as_ref().ok_or_else(|| {
                     invalid("population localization requires a prepared PopulationMesh")
                 })?;
-                (p, options.step * 0.5)
+                (p, R::constant(options.step * 0.5))
             }
         };
         let start = objective.sample(ctx, initial, reference)?;
+        let tolerances = Tolerances::<R>::new(options, start.value.mag());
         let mut history = vec![start.record];
         let mut steps = 0;
         let (mut gauge, mut current, mut converged) = descend(
@@ -459,6 +603,7 @@ pub fn localize_with_populations(
             objective,
             (initial.to_vec(), start),
             options,
+            &tolerances,
             first_step,
             &mut steps,
             &mut history,
@@ -469,7 +614,7 @@ pub fn localize_with_populations(
                     converged = false;
                     break;
                 }
-                let kicked = rotated_gauge(&gauge, attempt as u64, SADDLE_KICK)?;
+                let kicked = rotated_gauge(&gauge, attempt as u64, R::constant(SADDLE_KICK))?;
                 let kick_ref = current.spread.as_ref().map(|s| s.centers.as_slice());
                 let kicked_value = objective.sample(ctx, &kicked, kick_ref)?;
                 let mut trial_history = vec![];
@@ -478,19 +623,22 @@ pub fn localize_with_populations(
                     objective,
                     (kicked, kicked_value),
                     options,
+                    &tolerances,
                     first_step,
                     &mut steps,
                     &mut trial_history,
                 )?;
                 let gain = current.value - trial_value.value;
-                if gain <= options.tolerance.max(1e-9 * current.value.abs()) {
+                let floor = tolerances.change;
+                let relative = R::constant(1e-9) * current.value.mag();
+                if gain <= if floor > relative { floor } else { relative } {
                     converged = trial_converged;
                     break;
                 }
                 let floor = current.value;
                 history.extend(trial_history.into_iter().filter(|h| {
                     let val = match options.localization {
-                        Localization::Spread => h.iter().sum::<f64>(),
+                        Localization::Spread => running_sum(h.iter().copied()),
                         Localization::Populations { .. } => -h[0],
                     };
                     val < floor
@@ -538,7 +686,11 @@ const SADDLE_KICK: f64 = 1e-2;
 
 /// `U_k e^{W_k}` with `W_k` anti-Hermitian of Frobenius norm `size`, from a fixed generator seeded
 /// by `seed` and `k` (the same on every processor count and layout).
-fn rotated_gauge(gauge: &[Matrix], seed: u64, size: f64) -> Result<Vec<Matrix>> {
+fn rotated_gauge<R: PeriodicReal>(
+    gauge: &[Matrix<R>],
+    seed: u64,
+    size: R,
+) -> Result<Vec<Matrix<R>>> {
     gauge
         .iter()
         .enumerate()
@@ -551,38 +703,45 @@ fn rotated_gauge(gauge: &[Matrix], seed: u64, size: f64) -> Result<Vec<Matrix>> 
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+                R::constant((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
             };
-            let a = Matrix::from_fn(n, n, |_, _| C64::new(next(), next()));
-            let w = (&a - a.adjoint()) * C64::new(0.5, 0.);
+            let a = Matrix::<R>::from_fn(n, n, |_, _| {
+                let re = next();
+                Complex::new(re, next())
+            });
+            let w = (&a - a.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
             let norm = w.norm();
-            if norm == 0. {
+            if norm == R::ZERO {
                 return Ok(u.clone());
             }
-            Ok(u * unitary_step(&(w * C64::new(size / norm, 0.)))?)
+            Ok(u * unitary_step(&(w * Complex::new(size / norm, R::ZERO)))?)
         })
         .collect()
 }
 
 /// One conjugate-gradient descent from `gauge`, counting its steps in `steps` against
 /// `options.max_iterations` and recording each in `history`.
-fn descend(
+fn descend<R: PeriodicReal>(
     ctx: &Context,
-    objective: &dyn GaugeObjective,
-    (mut gauge, mut current): (Vec<Matrix>, ObjectiveSample),
+    objective: &dyn GaugeObjective<R>,
+    (mut gauge, mut current): (Vec<Matrix<R>>, ObjectiveSample<R>),
     options: &Options,
-    first_step: f64,
+    tolerances: &Tolerances<R>,
+    first_step: R,
     steps: &mut usize,
-    history: &mut Vec<[f64; 3]>,
-) -> Result<(Vec<Matrix>, ObjectiveSample, bool)> {
+    history: &mut Vec<[R; 3]>,
+) -> Result<(Vec<Matrix<R>>, ObjectiveSample<R>, bool)>
+where
+    Complex<R>: Scalar,
+{
     let mut g = std::mem::take(&mut current.gradient);
-    let mut change = 0f64;
+    let mut change = R::ZERO;
     let restart = 10;
-    let mut previous: Option<(Vec<Matrix>, Vec<Matrix>)> = None;
+    let mut previous: Option<(Vec<Matrix<R>>, Vec<Matrix<R>>)> = None;
     let mut since_restart = 0;
     loop {
-        let stationary = gradient_norm(&g) < options.gradient_tolerance;
-        if stationary && change < options.tolerance {
+        let stationary = gradient_norm(&g) < tolerances.gradient;
+        if stationary && change < tolerances.change {
             current.gradient = g;
             return Ok((gauge, current, true));
         }
@@ -590,16 +749,16 @@ fn descend(
             current.gradient = g;
             return Ok((gauge, current, false));
         }
-        let steepest: Vec<Matrix> = g.iter().map(|x| -x).collect();
+        let steepest: Vec<Matrix<R>> = g.iter().map(|x| -x).collect();
         let mut direction = match &previous {
             Some((old_gradient, old_direction)) if since_restart < restart => {
                 let beta =
                     (inner(&g, &g) - inner(&g, old_gradient)) / inner(old_gradient, old_gradient);
-                if beta > 0. {
+                if beta > R::ZERO {
                     steepest
                         .iter()
                         .zip(old_direction)
-                        .map(|(s, d)| s + d * C64::new(beta, 0.))
+                        .map(|(s, d)| s + d * Complex::new(beta, R::ZERO))
                         .collect()
                 } else {
                     since_restart = 0;
@@ -611,13 +770,15 @@ fn descend(
                 steepest.clone()
             }
         };
-        if inner(&g, &direction) >= 0. {
+        if inner(&g, &direction) >= R::ZERO {
             since_restart = 0;
             direction = steepest.clone();
         }
         let mut accepted = None;
         for attempt in 0..2 {
-            accepted = line_search(ctx, objective, &gauge, &current, &g, &direction, first_step)?;
+            accepted = line_search(
+                ctx, objective, &gauge, &current, &g, &direction, first_step, tolerances,
+            )?;
             if accepted.is_some() || attempt == 1 {
                 break;
             }
@@ -628,7 +789,7 @@ fn descend(
             current.gradient = g;
             return Ok((gauge, current, stationary));
         };
-        change = (point.sample.value - current.value).abs();
+        change = (point.sample.value - current.value).mag();
         let next_g = std::mem::take(&mut point.sample.gradient);
         gauge = point.gauge;
         current = point.sample;
@@ -640,33 +801,40 @@ fn descend(
 }
 
 /// A gauge along a search line, with its sampled objective and gradient.
-struct LinePoint {
-    gauge: Vec<Matrix>,
-    sample: ObjectiveSample,
+struct LinePoint<R: PeriodicReal> {
+    gauge: Vec<Matrix<R>>,
+    sample: ObjectiveSample<R>,
     /// `phi'(a) = <G(U e^{aD}), D>`.
-    slope: f64,
+    slope: R,
 }
 
-fn line_search(
+#[allow(clippy::too_many_arguments)]
+fn line_search<R: PeriodicReal>(
     ctx: &Context,
-    objective: &dyn GaugeObjective,
-    gauge: &[Matrix],
-    current: &ObjectiveSample,
-    g: &[Matrix],
-    direction: &[Matrix],
-    first: f64,
-) -> Result<Option<LinePoint>> {
+    objective: &dyn GaugeObjective<R>,
+    gauge: &[Matrix<R>],
+    current: &ObjectiveSample<R>,
+    g: &[Matrix<R>],
+    direction: &[Matrix<R>],
+    first: R,
+    tolerances: &Tolerances<R>,
+) -> Result<Option<LinePoint<R>>> {
     let start = inner(g, direction);
-    if start >= 0. {
+    if start >= R::ZERO {
         return Ok(None);
     }
-    let noise = 1e-12 * current.value.abs().max(1.);
+    let noise = tolerances.noise
+        * if current.value.mag() > R::ONE {
+            current.value.mag()
+        } else {
+            R::ONE
+        };
     let ref_centers = current.spread.as_ref().map(|s| s.centers.as_slice());
-    let at = |step: f64| -> Result<LinePoint> {
+    let at = |step: R| -> Result<LinePoint<R>> {
         let moved = gauge
             .iter()
             .zip(direction)
-            .map(|(u, d)| unitary_step(&(d * C64::new(step, 0.))).map(|e| u * e))
+            .map(|(u, d)| unitary_step(&(d * Complex::new(step, R::ZERO))).map(|e| u * e))
             .collect::<Result<Vec<_>>>()?;
         let sample = objective.sample(ctx, &moved, ref_centers)?;
         let slope = inner(&sample.gradient, direction);
@@ -676,17 +844,19 @@ fn line_search(
             slope,
         })
     };
-    let downhill = |p: &LinePoint| p.sample.value <= current.value + noise;
-    let (mut lo, mut lo_slope, mut best): (f64, f64, Option<(f64, LinePoint)>) = (0., start, None);
-    let mut hi: Option<(f64, f64, bool)> = None;
+    let downhill = |p: &LinePoint<R>| p.sample.value <= current.value + noise;
+    let positive = |x: R| if x > R::ZERO { x } else { R::ZERO };
+    let (mut lo, mut lo_slope, mut best): (R, R, Option<(R, LinePoint<R>)>) =
+        (R::ZERO, start, None);
+    let mut hi: Option<(R, R, bool)> = None;
     let mut step = first;
     for _ in 0..12 {
         let point = at(step)?;
         if !downhill(&point) {
-            hi = Some((step, point.slope.max(0.), true));
+            hi = Some((step, positive(point.slope), true));
             break;
         }
-        if point.slope >= 0. {
+        if point.slope >= R::ZERO {
             hi = Some((step, point.slope, false));
             best = Some((step, point));
             break;
@@ -694,38 +864,45 @@ fn line_search(
         lo = step;
         lo_slope = point.slope;
         best = Some((step, point));
-        step *= 2.;
+        step = step * R::constant(2.);
     }
     if let Some((mut high, mut high_slope, mut uphill)) = hi {
         for _ in 0..30 {
             if best
                 .as_ref()
-                .is_some_and(|(_, p)| p.slope.abs() <= 0.1 * start.abs())
+                .is_some_and(|(_, p)| p.slope.mag() <= R::constant(0.1) * start.mag())
             {
                 break;
             }
             let span = high - lo;
-            if span <= 1e-12 * first {
+            if span <= R::constant(1e-12) * first {
                 break;
             }
             let trial = if uphill {
-                lo + 0.25 * span
+                lo + R::constant(0.25) * span
             } else {
                 let secant = lo - lo_slope * span / (high_slope - lo_slope);
-                secant.clamp(lo + 0.1 * span, high - 0.1 * span)
+                let (low, up) = (lo + R::constant(0.1) * span, high - R::constant(0.1) * span);
+                if secant < low {
+                    low
+                } else if secant > up {
+                    up
+                } else {
+                    secant
+                }
             };
             let point = at(trial)?;
             if !downhill(&point) {
                 high = trial;
-                high_slope = point.slope.max(0.);
+                high_slope = positive(point.slope);
                 uphill = true;
-            } else if point.slope >= 0. {
+            } else if point.slope >= R::ZERO {
                 high = trial;
                 high_slope = point.slope;
                 uphill = false;
                 if best
                     .as_ref()
-                    .is_none_or(|(_, b)| point.slope.abs() < b.slope.abs())
+                    .is_none_or(|(_, b)| point.slope.mag() < b.slope.mag())
                 {
                     best = Some((trial, point));
                 }
@@ -745,7 +922,10 @@ fn line_search(
 /// from mesh point `k` to the next point along `G_j` (`None` for a direction of one point). The
 /// Chern number of every plane with at least two points along both of its directions is taken on
 /// every layer by the Berry plaquettes (`berry::links::lattice_field`).
-pub fn chern_guard(mesh: &MeshIndex, along: &[[Option<Matrix>; 3]]) -> Result<()> {
+pub fn chern_guard<R: PeriodicReal>(
+    mesh: &MeshIndex,
+    along: &[[Option<Matrix<R>>; 3]],
+) -> Result<()> {
     if along.len() != mesh.points() {
         return Err(invalid("the Chern guard needs links at every mesh point"));
     }
@@ -769,7 +949,7 @@ pub fn chern_guard(mesh: &MeshIndex, along: &[[Option<Matrix>; 3]]) -> Result<()
                         let link = along[k][direction]
                             .as_ref()
                             .ok_or_else(|| invalid("the Chern guard is missing a link"))?;
-                        out.push(links::link_phase(link, LINK_TOLERANCE)?.0);
+                        out.push(links::link_phase(link, link_tolerance::<R>())?.0);
                     }
                 }
             }

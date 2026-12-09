@@ -24,7 +24,13 @@ def test_native_precision_changes_sample_storage_and_preserves_total_energy():
             samples.append(snapshot["samples"])
             assert calc.result.success
     assert samples[1].nbytes * 2 == samples[0].nbytes
-    assert energies[1] == pytest.approx(energies[0], abs=1e-5)
+    # The energy float32 arithmetic resolves at this size: 16 float32 epsilons per unit of |E|
+    # (the float64 run keeps its own bound).
+    difference = abs(energies[1] - energies[0])
+    resolved = 16 * np.finfo(np.float32).eps * abs(energies[0])
+    print(f"float32 energy differs from float64 by {difference:.3e} eV "
+          f"(float32 resolves {resolved:.3e} eV)")
+    assert difference < max(1e-5, resolved)
     assert np.array_equal(samples[1], samples[0].astype(np.float32))
 
 
@@ -213,7 +219,13 @@ class TestQuantumStateVector:
                 atoms.calc = calc
                 target.append(atoms.get_potential_energy())
         fd_fz = -(e_plus[0] - e_minus[0]) / (2.0 * h)
-        assert abs(forces["float32"][1, 2] - fd_fz) < 5e-3
+        # The difference quotient of float32 energies carries their resolution (16 float32
+        # epsilons per unit of |E|) divided by the step: the bound of the float64 test grows by it.
+        noise = 16 * np.finfo(np.float32).eps * abs(e_plus[0]) / (2.0 * h)
+        difference = abs(forces["float32"][1, 2] - fd_fz)
+        print(f"{method}: float32 force differs from its finite difference by {difference:.3e} "
+              f"eV/A (bound {max(5e-3, noise):.3e})")
+        assert difference < max(5e-3, noise)
 
 
 @pytest.fixture(scope="module")
@@ -280,4 +292,9 @@ class TestMemoryBudget:
             self._run("float64", limit)
         energy32, peak32 = self._run("float32", limit)
         assert peak32 <= limit
-        assert energy32 == pytest.approx(energy64, abs=1e-5)
+        # The energy float32 arithmetic resolves at this size (16 units of its rounding per unit
+        # of |E|); the float64 bound is the one it always was.
+        resolved = 16 * np.finfo(np.float32).eps * abs(energy64)
+        print(f"float32 energy differs from float64 by {abs(energy32 - energy64):.3e} Ha "
+              f"(bound {max(1e-5, resolved):.3e} Ha), peak {peak32} of {limit} bytes")
+        assert abs(energy32 - energy64) < max(1e-5, resolved)

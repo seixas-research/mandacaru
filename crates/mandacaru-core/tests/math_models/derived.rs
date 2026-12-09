@@ -49,6 +49,31 @@ fn results_convert_to_user_units_with_their_sign_cells_and_additions() {
     assert!(Quantity::parse("temperature").is_err());
 }
 
+/// A conversion of float32 values is made in float32 (the factor rounded once into it): the
+/// result is the float32 product of the value and the rounded factor, and differs from the float64
+/// conversion by one rounding.
+#[test]
+fn unit_conversions_run_in_the_precision_of_the_values() {
+    let wide = units::to_user(&[0.5f64, -2.25], Quantity::Energy, false, 4).unwrap();
+    let narrow = units::to_user(&[0.5f32, -2.25], Quantity::Energy, false, 4).unwrap();
+    let factor = units::to_user(&[1f64], Quantity::Energy, false, 1).unwrap()[0] as f32;
+    let largest = narrow
+        .iter()
+        .zip(&wide)
+        .map(|(n, w)| (f64::from(*n) - w).abs() / w.abs())
+        .fold(0., f64::max);
+    println!(
+        "float32 unit conversion differs from float64 by {largest:.3e} relative (bound {:.3e})",
+        2. * f64::from(f32::EPSILON)
+    );
+    assert!(largest < 2. * f64::from(f32::EPSILON));
+    assert_eq!(narrow[0], 0.5f32 * factor * 0.25f32);
+    let total = units::to_user_total(&[1f32, 2., 0.5], Quantity::Energy, true, 1).unwrap();
+    assert_eq!(total, 3.5f32);
+    let applied = units::EnergyConversion::FromHartree(27.211386f64).apply(2f32);
+    assert_eq!(applied, 2f32 * 27.211386f32);
+}
+
 #[test]
 fn energy_conversions_keep_the_operation_of_each_direction() {
     let x = 0.123_456_789;

@@ -43,36 +43,11 @@ pub struct Device {
     pipelines: OnceLock<std::result::Result<Pipelines, String>>,
     /// The plan of each transform shape asked for; `None` for a shape the device cannot transform.
     plans: Mutex<HashMap<[usize; 3], Option<Arc<Fft3Plan>>>>,
-    /// Staging buffers kept between calls ([`Lease`]).
-    pool: Mutex<Vec<Buf>>,
     /// The matrix-product kernels made for each shape and scale pair ([`gemm::Kernels`]).
     products: gemm::Kernels,
 }
 
-use crate::{staging_bytes, POOLED_BUFFER_LIMIT, POOL_LIMIT};
-
-/// A device buffer a kernel uses for one call. A staging buffer (one made for the call, not a
-/// no-copy wrap of the caller's memory) goes back to the device's pool when the lease ends, so
-/// the next call of the same size neither allocates nor faults in fresh pages.
-pub(crate) struct Lease<'d> {
-    buffer: Buf,
-    home: Option<&'d Device>,
-}
-
-impl std::ops::Deref for Lease<'_> {
-    type Target = Buf;
-    fn deref(&self) -> &Buf {
-        &self.buffer
-    }
-}
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        if let Some(home) = self.home {
-            home.recycle(self.buffer.clone());
-        }
-    }
-}
+use crate::staging_bytes;
 
 // SAFETY: a Metal device and its command queue are thread-safe objects by Apple's contract
 // (any thread may create buffers and encode on its own command buffer), and every submission and
@@ -102,7 +77,6 @@ impl Device {
                     gate: Mutex::new(()),
                     pipelines: OnceLock::new(),
                     plans: Mutex::new(HashMap::new()),
-                    pool: Mutex::new(Vec::new()),
                     products: Mutex::default(),
                 })
             })
@@ -163,51 +137,15 @@ impl Device {
             .ok_or_else(|| Error(format!("the device refused a buffer of {bytes} bytes")))
     }
 
-    /// A shared staging buffer of at least `bytes` (at least 16), its contents unspecified: one
-    /// the pool holds when there is one of the size class, else a new one. A kernel writes every
-    /// byte it reads back.
-    pub(crate) fn empty(&self, bytes: usize) -> Result<Lease<'_>> {
-        let class = staging_bytes(bytes);
-        if class > POOLED_BUFFER_LIMIT {
-            return Ok(Lease {
-                buffer: self.fresh(class)?,
-                home: None,
-            });
-        }
-        let kept = {
-            let mut pool = self
-                .pool
-                .lock()
-                .map_err(|_| Error("the device pool lock was poisoned".into()))?;
-            let at = pool.iter().position(|buffer| buffer.length() == class);
-            at.map(|at| pool.swap_remove(at))
-        };
-        let buffer = match kept {
-            Some(buffer) => buffer,
-            None => self.fresh(class)?,
-        };
-        Ok(Lease {
-            buffer,
-            home: Some(self),
-        })
-    }
-
-    /// Keeps a staging buffer for the next call, within the pool's limits.
-    fn recycle(&self, buffer: Buf) {
-        let length = buffer.length();
-        if length > POOLED_BUFFER_LIMIT {
-            return;
-        }
-        if let Ok(mut pool) = self.pool.lock() {
-            let held: usize = pool.iter().map(|kept| kept.length()).sum();
-            if held + length <= POOL_LIMIT {
-                pool.push(buffer);
-            }
-        }
+    /// A shared staging buffer of [`staging_bytes`] of `bytes` (at least 16), zeroed. It is made
+    /// for the call and freed when its owner drops it: the device keeps no staging memory between
+    /// calls, so the bytes the caller reserves for it while the call runs are every byte held.
+    pub(crate) fn empty(&self, bytes: usize) -> Result<Buf> {
+        self.fresh(staging_bytes(bytes))
     }
 
     /// A shared buffer of at least `min_bytes` holding a copy of `values`.
-    pub(crate) fn copy_in<T: Plain>(&self, values: &[T], min_bytes: usize) -> Result<Lease<'_>> {
+    pub(crate) fn copy_in<T: Plain>(&self, values: &[T], min_bytes: usize) -> Result<Buf> {
         let bytes = std::mem::size_of_val(values);
         let buffer = self.empty(bytes.max(min_bytes))?;
         // SAFETY: the buffer holds at least `bytes` bytes of shared (CPU-visible) memory, and the
@@ -254,10 +192,10 @@ impl Device {
         &self,
         source: &Source<'_, T>,
         min_bytes: usize,
-    ) -> Result<Lease<'_>> {
+    ) -> Result<Buf> {
         if let Source::Shared(shared) = source {
             if let Some(buffer) = self.wrap(shared, min_bytes)? {
-                return Ok(Lease { buffer, home: None });
+                return Ok(buffer);
             }
         }
         self.copy_in(source.as_slice(), min_bytes)
@@ -271,10 +209,10 @@ impl Device {
         target: &Target<'_, T>,
         min_bytes: usize,
         initial: bool,
-    ) -> Result<(Lease<'_>, bool)> {
+    ) -> Result<(Buf, bool)> {
         if let Target::Shared(shared) = target {
             if let Some(buffer) = self.wrap(shared, min_bytes)? {
-                return Ok((Lease { buffer, home: None }, false));
+                return Ok((buffer, false));
             }
         }
         let buffer = if initial {

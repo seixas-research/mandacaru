@@ -1,15 +1,17 @@
 //! Unit-conversion bindings (`mandacaru_math::units`).
 use crate::arrays::error;
-use mandacaru_math::units;
+use mandacaru_math::{units, Real};
 use numpy::{IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
-/// `values` (a float, a float64 array or a complex128 array, atomic units) in user units: `quantity` is `energy`,
-/// `length`, `force`, `gradient_to_force`, `stress`, `area` or `inverse_energy`; `atomic_units` keeps atomic units; `cells`
-/// divides a supercell value per primitive cell; `plus` (user units, the shape of `values`) is
-/// added after the conversion; `total` sums `values` first and returns one float
-/// (`units::to_user_values`, `units::to_user_total`). A complex array converts its real and
-/// imaginary parts alike (the conversions are linear), without `plus` or `total`.
+/// `values` (a float, or a float32/float64/complex64/complex128 array, atomic units) in user
+/// units: `quantity` is `energy`, `length`, `force`, `gradient_to_force`, `stress`, `area` or
+/// `inverse_energy`; `atomic_units` keeps atomic units; `cells` divides a supercell value per
+/// primitive cell; `plus` (user units, the shape and dtype of `values`) is added after the
+/// conversion; `total` sums `values` first and returns one float (`units::to_user_values`,
+/// `units::to_user_total`). The conversion is made in the precision of the array, which it keeps:
+/// a float32 array stays float32. A complex array converts its real and imaginary parts alike
+/// (the conversions are linear), without `plus` or `total`.
 #[pyfunction]
 #[pyo3(signature=(values, quantity, atomic_units=false, cells=1, total=false, plus=None))]
 pub fn to_user_units<'py>(
@@ -19,28 +21,100 @@ pub fn to_user_units<'py>(
     atomic_units: bool,
     cells: u64,
     total: bool,
-    plus: Option<PyReadonlyArrayDyn<'py, f64>>,
+    plus: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let quantity = units::Quantity::parse(quantity).map_err(error)?;
-    let plus: Option<Vec<f64>> = plus.map(|p| p.as_array().iter().copied().collect());
+    let request = Request {
+        quantity,
+        atomic: atomic_units,
+        cells,
+        total,
+        plus,
+    };
     if let Ok(value) = values.extract::<f64>() {
+        let plus: Option<Vec<f64>> = plus
+            .map(|p| {
+                p.extract::<PyReadonlyArrayDyn<'py, f64>>()
+                    .map(|a| a.as_array().iter().copied().collect())
+            })
+            .transpose()?;
         let out = units::to_user_values(&[value], quantity, atomic_units, cells, plus.as_deref())
             .map_err(error)?;
         return Ok(out[0].into_pyobject(py)?.into_any());
     }
-    if let Ok(complex) = values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex64>>() {
-        if plus.is_some() || total {
+    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex64>>() {
+        return request.complex(py, array);
+    }
+    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex32>>() {
+        return request.complex(py, array);
+    }
+    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, f64>>() {
+        return request.real(py, array);
+    }
+    request.real(py, values.extract::<PyReadonlyArrayDyn<'py, f32>>()?)
+}
+
+/// What `to_user_units` was asked, apart from the values.
+struct Request<'a, 'py> {
+    quantity: units::Quantity,
+    atomic: bool,
+    cells: u64,
+    total: bool,
+    plus: Option<&'a Bound<'py, PyAny>>,
+}
+impl<'py> Request<'_, 'py> {
+    /// A real array converted in its own precision `T`.
+    fn real<T: Real + numpy::Element>(
+        &self,
+        py: Python<'py>,
+        array: PyReadonlyArrayDyn<'py, T>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let data = array.as_array().iter().copied().collect::<Vec<T>>();
+        if self.total {
+            let sum = units::to_user_total(&data, self.quantity, self.atomic, self.cells)
+                .map_err(error)?;
+            return Ok(sum.report().into_pyobject(py)?.into_any());
+        }
+        let plus: Option<Vec<T>> = self
+            .plus
+            .map(|p| {
+                p.extract::<PyReadonlyArrayDyn<'py, T>>()
+                    .map(|a| a.as_array().iter().copied().collect())
+            })
+            .transpose()?;
+        let out = units::to_user_values(
+            &data,
+            self.quantity,
+            self.atomic,
+            self.cells,
+            plus.as_deref(),
+        )
+        .map_err(error)?;
+        let result: Bound<'py, PyArrayDyn<T>> =
+            out.into_pyarray(py).reshape(array.shape().to_vec())?;
+        Ok(result.into_any())
+    }
+    /// A complex array converted in its own precision `T`, part by part.
+    fn complex<T: Real>(
+        &self,
+        py: Python<'py>,
+        array: PyReadonlyArrayDyn<'py, num_complex::Complex<T>>,
+    ) -> PyResult<Bound<'py, PyAny>>
+    where
+        num_complex::Complex<T>: numpy::Element,
+    {
+        if self.plus.is_some() || self.total {
             return Err(error(mandacaru_math::Error::Invalid(
                 "a complex array converts without plus or total".into(),
             )));
         }
-        let data: Vec<numpy::Complex64> = complex.as_array().iter().copied().collect();
-        let part = |f: fn(&numpy::Complex64) -> f64| {
+        let data: Vec<num_complex::Complex<T>> = array.as_array().iter().copied().collect();
+        let part = |f: fn(&num_complex::Complex<T>) -> T| {
             units::to_user_values(
                 &data.iter().map(f).collect::<Vec<_>>(),
-                quantity,
-                atomic_units,
-                cells,
+                self.quantity,
+                self.atomic,
+                self.cells,
                 None,
             )
         };
@@ -48,36 +122,24 @@ pub fn to_user_units<'py>(
             part(|z| z.re).map_err(error)?,
             part(|z| z.im).map_err(error)?,
         );
-        let out: Vec<numpy::Complex64> = re
+        let out: Vec<num_complex::Complex<T>> = re
             .iter()
             .zip(&im)
-            .map(|(&r, &i)| numpy::Complex64::new(r, i))
+            .map(|(&r, &i)| num_complex::Complex::new(r, i))
             .collect();
-        let result: Bound<'py, PyArrayDyn<numpy::Complex64>> =
-            out.into_pyarray(py).reshape(complex.shape().to_vec())?;
-        return Ok(result.into_any());
+        let result: Bound<'py, PyArrayDyn<num_complex::Complex<T>>> =
+            out.into_pyarray(py).reshape(array.shape().to_vec())?;
+        Ok(result.into_any())
     }
-    let array: PyReadonlyArrayDyn<'py, f64> = values.extract()?;
-    let data = array.as_array().iter().copied().collect::<Vec<_>>();
-    if total {
-        let sum = units::to_user_total(&data, quantity, atomic_units, cells).map_err(error)?;
-        return Ok(sum.into_pyobject(py)?.into_any());
-    }
-    let shape = array.shape().to_vec();
-    let out = units::to_user_values(&data, quantity, atomic_units, cells, plus.as_deref())
-        .map_err(error)?;
-    let result: Bound<'py, PyArrayDyn<f64>> = out.into_pyarray(py).reshape(shape)?;
-    Ok(result.into_any())
 }
 
-/// Apply `conversion` to a float, a complex, or a float64 / complex128 array (a complex value
-/// part by part), returning the same kind.
+/// Apply `conversion` to a float, a complex, or a float32/float64/complex64/complex128 array (a
+/// complex value part by part), returning the same kind, in the precision of the array.
 fn convert_any<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     conversion: units::EnergyConversion,
 ) -> PyResult<Bound<'py, PyAny>> {
-    use mandacaru_math::C64;
     if let Ok(value) = values.extract::<f64>() {
         return Ok(conversion.apply(value).into_pyobject(py)?.into_any());
     }
@@ -90,23 +152,52 @@ fn convert_any<'py>(
         .into_any());
     }
     if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        let shape = array.shape().to_vec();
-        let out: Vec<f64> = array
-            .as_array()
-            .iter()
-            .map(|&v| conversion.apply(v))
-            .collect();
-        let result: Bound<'py, PyArrayDyn<f64>> = out.into_pyarray(py).reshape(shape)?;
-        return Ok(result.into_any());
+        return converted(py, array, conversion);
     }
-    let array: PyReadonlyArrayDyn<'py, C64> = values.extract()?;
-    let shape = array.shape().to_vec();
-    let out: Vec<C64> = array
+    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, f32>>() {
+        return converted(py, array, conversion);
+    }
+    if let Ok(array) = values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex32>>() {
+        return converted_complex(py, array, conversion);
+    }
+    converted_complex(
+        py,
+        values.extract::<PyReadonlyArrayDyn<'py, numpy::Complex64>>()?,
+        conversion,
+    )
+}
+
+/// A real array under `conversion`, in its own precision.
+fn converted<'py, T: Real + numpy::Element>(
+    py: Python<'py>,
+    array: PyReadonlyArrayDyn<'py, T>,
+    conversion: units::EnergyConversion,
+) -> PyResult<Bound<'py, PyAny>> {
+    let out: Vec<T> = array
         .as_array()
         .iter()
-        .map(|v| C64::new(conversion.apply(v.re), conversion.apply(v.im)))
+        .map(|&v| conversion.apply(v))
         .collect();
-    let result: Bound<'py, PyArrayDyn<C64>> = out.into_pyarray(py).reshape(shape)?;
+    let result: Bound<'py, PyArrayDyn<T>> = out.into_pyarray(py).reshape(array.shape().to_vec())?;
+    Ok(result.into_any())
+}
+
+/// A complex array under `conversion`, in its own precision.
+fn converted_complex<'py, T: Real>(
+    py: Python<'py>,
+    array: PyReadonlyArrayDyn<'py, num_complex::Complex<T>>,
+    conversion: units::EnergyConversion,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    num_complex::Complex<T>: numpy::Element,
+{
+    let out: Vec<num_complex::Complex<T>> = array
+        .as_array()
+        .iter()
+        .map(|v| num_complex::Complex::new(conversion.apply(v.re), conversion.apply(v.im)))
+        .collect();
+    let result: Bound<'py, PyArrayDyn<num_complex::Complex<T>>> =
+        out.into_pyarray(py).reshape(array.shape().to_vec())?;
     Ok(result.into_any())
 }
 

@@ -271,9 +271,17 @@ class TestPrecision:
         assert narrow._amplitudes.dtype == np.complex64
         assert narrow.collapsed_state().dtype == np.complex64
         assert narrow.energy == wide.energy
-        np.testing.assert_allclose(narrow.probabilities, wide.probabilities,
-                                   atol=1e-6)
-        assert narrow.probabilities.sum() == pytest.approx(1.0, abs=1e-6)
+        # The dense diagonalization, the phases and the transform are all float32; the phase of
+        # the highest power turns an eigenvalue rounding 2^t times, so the per-type bound is
+        # four float32 epsilons per bin.
+        eps = float(np.finfo(np.float32).eps)
+        bound = 4 * 2 ** 8 * eps
+        difference = np.abs(narrow.probabilities - wide.probabilities).max()
+        total = abs(float(narrow.probabilities.sum(dtype=np.float64)) - 1.0)
+        print(f"float32 QPE probabilities: {difference:.3e}, sum {total:.3e} (bound {bound:.3e})")
+        assert narrow.probabilities.dtype == np.float32
+        assert difference < bound
+        assert total < 2 ** 8 * eps
 
     def test_float32_from_a_state_vector_and_a_preparation_tuple(self, h2_checkpoint):
         h = h2_checkpoint.hamiltonian
@@ -293,7 +301,7 @@ class TestPrecision:
         wide = qpe_memory_estimate(4, 10)
         narrow = qpe_memory_estimate(4, 10, precision="float32")
         assert narrow.statevector_bytes * 2 == wide.statevector_bytes
-        assert narrow.unitary_bytes == wide.unitary_bytes
+        assert narrow.unitary_bytes * 2 == wide.unitary_bytes
         assert QuantumPhaseEstimation(
             precision="float32").memory_estimate(4).statevector_bytes == 8 * 2 ** 12
 
@@ -325,7 +333,7 @@ def test_the_qpe_memory_report_is_the_old_estimate_with_its_totals():
         amplitude = 16 if precision == "float64" else 8
         assert report["statevector"] == amplitude * 2 ** (system + evaluation)
         assert report["working"] == 3 * report["statevector"]
-        assert report["unitary"] == (16 * 4 ** system if system <= 12 else 0)
+        assert report["unitary"] == (amplitude * 4 ** system if system <= 12 else 0)
         assert report["total"] == report["working"] + report["unitary"]
         assert report["fraction"] == report["total"] / 2 ** 33
         assert report["qubits"] == system + evaluation

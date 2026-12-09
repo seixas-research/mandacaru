@@ -21,24 +21,30 @@
 use super::active::{core_orbitals, indices, ActiveSpaceMethod};
 use super::double_factorized::Representation;
 use super::frame::clusters;
+use super::real::MolecularReal;
 use super::spinor_factorized::SpinorFactorized;
 use super::transform::{Model, OrbitalRotation};
 use super::{invalid, MeanField, MolecularIntegrals};
-use mandacaru_math::{linalg::eigen, product, Result, C64};
+use mandacaru_math::{linalg::eigen, product, raised_tolerance, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use serde_json::Value;
 use std::sync::Arc;
 
-impl MeanField {
+/// The multiples of the rounding unit of the scalar the occupation thresholds are never under
+/// (float64: the thresholds as entered).
+const OCCUPATION_UNITS: u32 = 64;
+
+impl<R: MolecularReal> MeanField<R> {
     /// The active-space model of a spinor reference for the `specification` already parsed into
     /// `spec` ([`Self::active_model_with`]).
     pub(super) fn active_spinor_model(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         spec: &Value,
         representation: Representation,
         replay: Option<&[usize]>,
-    ) -> Result<Model> {
+    ) -> Result<Model<R>> {
         let unsupported = |what: &str| {
             mandacaru_math::Error::Unsupported(format!(
                 "{what} is not available for an active space of a spinor (generalized \
@@ -118,11 +124,14 @@ impl MeanField {
         // lie between `full` and `occupied_pairs`).
         let (full, occupied_pairs) = if self.is_ensemble() {
             let occ = &self.occupations[0];
+            let negligible = raised_tolerance::<R>(1e-10, OCCUPATION_UNITS);
             let full = (0..m)
-                .filter(|&k| occ[2 * k] >= 1. - 1e-10 && occ[2 * k + 1] >= 1. - 1e-10)
+                .filter(|&k| {
+                    occ[2 * k] >= R::ONE - negligible && occ[2 * k + 1] >= R::ONE - negligible
+                })
                 .count();
             let occ_pairs = (0..m)
-                .filter(|&k| occ[2 * k] > 1e-10 || occ[2 * k + 1] > 1e-10)
+                .filter(|&k| occ[2 * k] > negligible || occ[2 * k + 1] > negligible)
                 .count();
             (full, occ_pairs)
         } else {
@@ -136,19 +145,19 @@ impl MeanField {
         if frozen.iter().any(|&k| k >= full) {
             return Err(invalid("frozen Kramers pairs must be fully occupied"));
         }
-        let mut rotation = DMatrix::<C64>::identity(n, n);
-        let mut occupations = Vec::new();
+        let mut rotation = DMatrix::<Complex<R>>::identity(n, n);
+        let mut occupations: Vec<R> = Vec::new();
         let mut correlation_energy = None;
         let mut occupied_density = None;
         if method == ActiveSpaceMethod::Mp2 {
-            let eri = integrals.eri()?;
+            let eri = R::whole_eri(integrals)?;
             let mp2 = super::correlation::spinor_natural_orbitals(
                 ctx,
                 &eri,
                 &self.model_orbitals,
                 &self.energies[0],
                 electrons,
-                integrals.exchange_madelung()?,
+                R::constant(integrals.exchange_madelung()?),
                 None,
             )?;
             rotation = mp2.rotation;
@@ -157,7 +166,7 @@ impl MeanField {
             occupied_density = Some(mp2.occupied_density);
             if let Some(t) = threshold {
                 for (k, &occ) in occupations[..full].iter().enumerate() {
-                    if 2. - occ < t && !frozen.contains(&k) {
+                    if R::constant(2.) - occ < R::constant(t) && !frozen.contains(&k) {
                         frozen.push(k);
                     }
                 }
@@ -213,7 +222,7 @@ impl MeanField {
             _ => return Err(invalid("invalid active orbital selection")),
         };
         if let Some(t) = threshold {
-            active.retain(|&k| k < occupied_pairs || occupations[k] >= t);
+            active.retain(|&k| k < occupied_pairs || occupations[k] >= R::constant(t));
         }
         if active.is_empty()
             || active.iter().any(|k| frozen.contains(k))
@@ -268,7 +277,7 @@ impl MeanField {
                         "the active space splits an exactly degenerate group of natural spinor \
                          pairs (Kramers pairs {group:?}, occupation {:.9}): choose an active space \
                          that keeps the group whole",
-                        occupations[group[0]],
+                        occupations[group[0]].report(),
                     )));
                 }
             }
@@ -291,7 +300,7 @@ impl MeanField {
                          frame fixes the spinors inside a group of more than one pair, so the model \
                          would depend on the eigensolver's choice; choose an active space that keeps \
                          the group whole",
-                        self.energies[0][group[0]],
+                        self.energies[0][group[0]].report(),
                         group
                             .iter()
                             .map(|s| s / 2)
@@ -303,14 +312,15 @@ impl MeanField {
         // With `symmetry` the frame is the reference's turned into eigenvectors of the generators of
         // the Abelian double subgroup inside each degenerate cluster (`spinor_irreps`), and the
         // spinors carry its labels; otherwise it is the reference's own (rotated by MP2 if used).
-        let irreps = symmetry
-            .then(|| self.spinor_irreps(integrals).map(Arc::new))
+        let found = symmetry
+            .then(|| self.spinor_irreps(integrals))
             .transpose()?;
-        let frame = irreps
-            .as_ref()
-            .and_then(|irreps| irreps.frame.clone())
-            .unwrap_or_else(|| &self.model_orbitals * &rotation);
-        let label = |mut model: Model| -> Result<Model> {
+        let (irreps, adapted) = match found {
+            Some((record, frame)) => (Some(Arc::new(record)), frame),
+            None => (None, None),
+        };
+        let frame = adapted.unwrap_or_else(|| &self.model_orbitals * &rotation);
+        let label = |mut model: Model<R>| -> Result<Model<R>> {
             if let Some(irreps) = &irreps {
                 model.crystal_point_symmetry =
                     irreps.point_symmetry(&model.orbital_indices, &model)?;
@@ -323,8 +333,8 @@ impl MeanField {
                     correlation_energy: energy,
                     local: None,
                     _memory: ctx.reserve(
-                        product(&[n, n, 16])?
-                            .checked_add(product(&[m, 8])?)
+                        product(&[n, n, std::mem::size_of::<Complex<R>>()])?
+                            .checked_add(product(&[m, std::mem::size_of::<R>()])?)
                             .ok_or(mandacaru_math::Error::Overflow)?,
                     )?,
                 }));
@@ -356,7 +366,7 @@ impl MeanField {
             integrals.nuclear,
             true,
         )?;
-        reference.exchange_madelung = integrals.exchange_madelung()?;
+        reference.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         let position = |k: &usize| selected.iter().position(|s| s == k).unwrap_or(0);
         let mut model = reference.reduce(
             ctx,
@@ -377,20 +387,20 @@ impl MeanField {
     }
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// The active-space model of the frozen and active Kramers pairs (`frozen`, `active`: pair
     /// indices, ascending) with its two-body part double-factorized: the leaves of the active
     /// spinors truncated at `truncation` Hartree, the frozen core folded in from the whole leaves
     /// ([`SpinorFactorized::from_eri`]). No `(2m)^4` tensor exists on this route.
     fn factorized_spinor_model(
         &self,
-        integrals: &MolecularIntegrals,
-        frame: &DMatrix<C64>,
+        integrals: &MolecularIntegrals<R>,
+        frame: &DMatrix<Complex<R>>,
         frozen: &[usize],
         active: &[usize],
         truncation: f64,
         replay: Option<&[usize]>,
-    ) -> Result<Model> {
+    ) -> Result<Model<R>> {
         let ctx = &integrals.context;
         let m = integrals.m();
         let n = 2 * m;
@@ -404,7 +414,7 @@ impl MeanField {
         let (core, kept) = (slots(frozen), slots(active));
         let columns: Vec<usize> = core.iter().chain(&kept).copied().collect();
         let orbitals = DMatrix::from_fn(n, columns.len(), |r, c| frame[(r, columns[c])]);
-        let eri = integrals.eri()?;
+        let eri = R::whole_eri(integrals)?;
         let (factorized, terms) = match replay {
             Some(kept_counts) => SpinorFactorized::from_eri_replaying(
                 ctx,
@@ -419,8 +429,8 @@ impl MeanField {
         let size = kept.len();
         let h = orbitals.adjoint() * integrals.core_operator(self.method)? * &orbitals;
         let mut constant = integrals.nuclear + terms.constant;
-        constant += (0..core.len()).map(|i| h[(i, i)].re).sum::<f64>();
-        let mut one = ctx.allocate::<C64>(product(&[size, size])?)?;
+        constant += (0..core.len()).map(|i| h[(i, i)].re).sum::<R>();
+        let mut one = ctx.allocate::<Complex<R>>(product(&[size, size])?)?;
         for p in 0..size {
             for q in 0..size {
                 one.as_mut_slice()[p * size + q] =
@@ -435,7 +445,7 @@ impl MeanField {
             factorized,
             constant,
         )?;
-        model.exchange_madelung = integrals.exchange_madelung()?;
+        model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         model.orbital_indices = kept;
         model.frozen_indices = core;
         Ok(model)

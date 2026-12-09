@@ -55,6 +55,7 @@ int main(void) {
     printf("tag_ub_key=%d\n", (int)MPI_TAG_UB);
     printf("int_size=%d\n", (int)sizeof(int));
     printf("double_size=%d\n", (int)sizeof(double));
+    printf("float_size=%d\n", (int)sizeof(float));
     printf("status_size=%d\n", (int)sizeof(MPI_Status));
     printf("status_source_offset=%d\n", (int)offsetof(MPI_Status, MPI_SOURCE));
     printf("status_tag_offset=%d\n", (int)offsetof(MPI_Status, MPI_TAG));
@@ -68,6 +69,7 @@ int main(void) {
     printf("handles_are_exported_objects=%d\n",
            (int)((void *)MPI_COMM_WORLD == (void *)&ompi_mpi_comm_world
                  && (void *)MPI_DOUBLE == (void *)&ompi_mpi_double
+                 && (void *)MPI_FLOAT == (void *)&ompi_mpi_float
                  && (void *)MPI_INFO_NULL == (void *)&ompi_mpi_info_null));
     return 0;
 }
@@ -180,8 +182,8 @@ fn check(wrapper: &str, facts: &HashMap<String, i64>) {
         ("handles_are_pointers", "its handles are not pointers"),
         (
             "handles_are_exported_objects",
-            "its MPI_COMM_WORLD, MPI_DOUBLE and MPI_INFO_NULL are not the addresses of \
-             ompi_mpi_comm_world, ompi_mpi_double and ompi_mpi_info_null",
+            "its MPI_COMM_WORLD, MPI_DOUBLE, MPI_FLOAT and MPI_INFO_NULL are not the addresses of \
+             ompi_mpi_comm_world, ompi_mpi_double, ompi_mpi_float and ompi_mpi_info_null",
         ),
         (
             "status_fields_are_int",
@@ -208,6 +210,7 @@ fn abi_source(facts: &HashMap<String, i64>) -> String {
          pub const ANY_TAG: c_int = {};\n\
          pub const TAG_UB_KEY: c_int = {};\n\
          pub const DOUBLE_SIZE: usize = {};\n\
+         pub const FLOAT_SIZE: usize = {};\n\
          pub const STATUS_SIZE: usize = {};\n\
          pub const STATUS_SOURCE_OFFSET: usize = {};\n\
          pub const STATUS_TAG_OFFSET: usize = {};\n\
@@ -218,6 +221,7 @@ fn abi_source(facts: &HashMap<String, i64>) -> String {
         get("any_tag"),
         get("tag_ub_key"),
         get("double_size"),
+        get("float_size"),
         get("status_size"),
         get("status_source_offset"),
         get("status_tag_offset"),

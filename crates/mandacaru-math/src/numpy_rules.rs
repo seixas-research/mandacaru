@@ -153,7 +153,8 @@ pub fn percentile(values: &[f64], q: f64) -> Result<f64> {
 
 /// `np.abs(z)` of a contiguous complex array of either precision: the SIMD magnitude
 /// `larger * sqrt(fma(r, r, 1))` with `r = smaller / larger`, infinite when a part is, NaN when a
-/// part is NaN.
+/// part is NaN. (`x != x` is the NaN test of a generic float.)
+#[allow(clippy::eq_op)]
 pub fn complex_abs<T: Real>(z: Complex<T>) -> T {
     let (re, im) = (z.re.mag(), z.im.mag());
     let infinite = |x: T| !x.is_finite_value() && x == x;

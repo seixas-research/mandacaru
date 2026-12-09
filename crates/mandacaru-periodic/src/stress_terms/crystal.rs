@@ -27,13 +27,15 @@ use super::{
 };
 use crate::{
     gradient::freeze_on, gradient::Frozen, gradient::Layout, gradient::State, invalid,
-    setup::projection_table::SetupTables, setup::provider::Fields, setup::provider::Inputs,
-    setup::provider::Operators, setup::provider::SetupDerivatives, setup::spheres::Projector,
-    setup::strain_provider::StrainFields, setup::strain_provider::StrainSetup,
-    setup::strain_provider::XcFields, solver, Crystal, Options,
+    real::PeriodicReal, setup::projection_table::SetupTables, setup::provider::Fields,
+    setup::provider::Inputs, setup::provider::Operators, setup::provider::SetupDerivatives,
+    setup::spheres::Projector, setup::strain_provider::StrainFields,
+    setup::strain_provider::StrainSetup, setup::strain_provider::XcFields, solver, Crystal,
+    Options,
 };
-use mandacaru_math::{Context, Error, Reservation, Result, C64};
+use mandacaru_math::{archive::Scalar, Context, Error, Real, Reservation, Result};
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// The spin-orbit union projectors (every atom's, `Projector::atom` the owner) and the radial
@@ -44,7 +46,7 @@ pub struct SpinOrbitInputs<'a> {
     pub couplings: &'a BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>,
 }
 
-fn copy(o: &Operators) -> Operators {
+fn copy<R: Real>(o: &Operators<R>) -> Operators<R> {
     Operators {
         blocks: o.blocks.clone(),
         augmentation: o.augmentation.clone(),
@@ -54,45 +56,53 @@ fn copy(o: &Operators) -> Operators {
 
 /// What [`output_data`] forms: `rho_G`, the xc energy, the gradients and the flux (a GGA) and the
 /// rVV10 kernel's strain derivative.
-struct OutputData {
-    density: Vec<C64>,
-    energy: f64,
-    gradients: Option<Vec<f64>>,
-    flux: Option<Vec<f64>>,
-    nonlocal: Option<[[f64; 3]; 3]>,
+#[doc(hidden)]
+pub struct OutputData<R: Real = f64> {
+    density: Vec<Complex<R>>,
+    energy: R,
+    gradients: Option<Vec<R>>,
+    flux: Option<Vec<R>>,
+    nonlocal: Option<[[R; 3]; 3]>,
 }
 
-/// `rho_G`, the xc energy, the gradients and the flux of the density matrices of `state`.
-fn output_data(c: &Crystal, ranks: Ranks<'_>, state: &State) -> Result<OutputData> {
+/// `rho_G`, the xc energy, the gradients and the flux of the density matrices of `state`, on the
+/// grid transform of the crystal's scalar `R`, the rVV10 kernel's wave numbers included.
+pub(crate) fn output_data_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    state: &State<R>,
+) -> Result<OutputData<R>>
+where
+    Complex<R>: Scalar,
+{
     let n = c.grid.index.points();
     let densities = crate::gradient::scf::densities(c, &state.bands)?;
     let (rho, _) = solver::density_on(c, ranks, &densities)?;
-    let mut fft = solver::GridFft::for_crystal(c)?;
+    let mut fft = mandacaru_math::fft::Fft3::<R>::new(&c.context, c.grid.index.shape())?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the force's fields are.
     let tau = if mandacaru_models::functional(&c.functional)?.requires_tau {
         Some(crate::fields::kinetic_density(c, &densities)?)
     } else {
         None
     };
-    let terms = solver::exchange_correlation(
+    let terms = solver::exchange_correlation_in(
         c,
         &mut fft,
         rho.as_slice(),
         tau.as_ref().map(|t| t.as_slice()),
     )?;
-    let mut total = vec![0.; n];
+    let mut total = vec![R::ZERO; n];
     for s in 0..c.spins {
         for (t, r) in total.iter_mut().zip(&rho.as_slice()[s * n..(s + 1) * n]) {
-            *t += r;
+            *t += *r;
         }
     }
-    let density = solver::reciprocal(c, &mut fft, &total)?;
+    let density = solver::reciprocal_in(c, &mut fft, &total)?;
     if density.as_slice().len() != n {
         return Err(invalid(
             "crystal stress: the reciprocal density has one value per node",
         ));
     }
-    // X-6: the rVV10 kernel's wave numbers, on the very fields the energy was evaluated on.
     let nonlocal = match (
         &terms.nonlocal_source,
         mandacaru_models::functional(&c.functional)?.nonlocal_b,
@@ -126,18 +136,26 @@ fn output_data(c: &Crystal, ranks: Ranks<'_>, state: &State) -> Result<OutputDat
 /// The strain provider of a crystal's geometry with the frozen output-density state of its
 /// converged bands: everything [`stress`] contracts. [`crystal_stress`] is `stress` of this; a
 /// test that damages one ingredient (the bands, a field) contracts the damaged copy itself.
-pub struct CrystalStrain<'a> {
-    pub strain: StrainSetup<'a>,
-    pub frozen: Frozen<StrainFields>,
+pub struct CrystalStrain<'a, R: PeriodicReal = f64> {
+    pub strain: StrainSetup<'a, R>,
+    pub frozen: Frozen<StrainFields<R>, R>,
     _held: Reservation,
 }
 
 /// What a stress may read from an earlier force of the same converged crystal instead of
 /// forming it again: the frozen output-density state and the quadrature of the projections.
-#[derive(Default)]
-pub struct Reuse<'s> {
-    pub frozen: Option<&'s Frozen<Fields>>,
+pub struct Reuse<'s, R: PeriodicReal = f64> {
+    pub frozen: Option<&'s Frozen<Fields<R>, R>>,
     pub projections: Option<Arc<SetupTables>>,
+}
+
+impl<R: PeriodicReal> Default for Reuse<'_, R> {
+    fn default() -> Self {
+        Self {
+            frozen: None,
+            projections: None,
+        }
+    }
 }
 
 /// [`crystal_strain_reusing`] with nothing reused.
@@ -188,16 +206,19 @@ pub fn crystal_strain_reusing<'a>(
 /// [`crystal_strain_reusing`] of a crystal split across `ranks`: `state` holds the bands of the
 /// points this rank owns, and the frozen state and the density of the strain terms are formed on
 /// the group.
-pub(crate) fn crystal_strain_reusing_on<'a>(
+pub(crate) fn crystal_strain_reusing_on<'a, R: PeriodicReal>(
     ctx: &'a Context,
     ranks: Ranks<'_>,
     inputs: Inputs<'a>,
-    (layout, operators): (Layout, Operators),
-    crystal: &'a Crystal,
-    (options, state): (&Options, &State),
+    (layout, operators): (Layout, Operators<R>),
+    crystal: &'a Crystal<R>,
+    (options, state): (&Options, &State<R>),
     spin_orbit: Option<SpinOrbitInputs<'a>>,
-    reuse: Reuse<'_>,
-) -> Result<CrystalStrain<'a>> {
+    reuse: Reuse<'_, R>,
+) -> Result<CrystalStrain<'a, R>>
+where
+    Complex<R>: Scalar,
+{
     if hybrid::is_hybrid(&layout)? {
         check_hybrid_request(&layout)?;
     } else {
@@ -220,7 +241,7 @@ pub(crate) fn crystal_strain_reusing_on<'a>(
         }));
     }
     let formed;
-    let frozen: &Frozen<Fields> = match reuse.frozen {
+    let frozen: &Frozen<Fields<R>, R> = match reuse.frozen {
         Some(frozen) => frozen,
         None => {
             let mut forces = SetupDerivatives::new(ctx, inputs, layout.clone(), copy(&operators))?;
@@ -234,8 +255,11 @@ pub(crate) fn crystal_strain_reusing_on<'a>(
     };
     let n = crystal.grid.index.points();
     // The copies the strain terms keep: the density, the xc gradients and flux (a GGA).
-    let held = ctx.reserve(mandacaru_math::product(&[n, 8 * 18])?)?;
-    let output = output_data(crystal, ranks, state)?;
+    let held = ctx.reserve(mandacaru_math::product(&[
+        n,
+        std::mem::size_of::<R>() * 18,
+    ])?)?;
+    let output = R::stress_output_data(crystal, ranks, state)?;
     let fields = StrainFields {
         local: frozen.fields.local.clone(),
         moments: frozen.fields.moments.clone(),
@@ -258,7 +282,7 @@ pub(crate) fn crystal_strain_reusing_on<'a>(
         hubbard_orthonormal: frozen.hubbard_orthonormal.clone(),
     };
     let sum_z: f64 = inputs.sites.atoms.iter().map(|a| a.charge).sum();
-    let net_charge = sum_z - crystal.electrons;
+    let net_charge = sum_z - crystal.electrons.report();
     let mut strain = StrainSetup::new(ctx, inputs, layout, operators)?
         .with_net_charge(net_charge)
         .with_point_group(
@@ -318,18 +342,22 @@ pub fn all_entries(crystal: &Crystal) -> Directions {
 /// [`crystal_stress`] along `directions` instead of the invariant ones: the nine entries of
 /// `g_ab` ([`Directions::all_entries`]) for the finite-difference tests. Not a production entry.
 #[doc(hidden)]
-pub fn crystal_stress_along<'a>(
+pub fn crystal_stress_along<'a, R: PeriodicReal>(
     ctx: &'a Context,
     inputs: Inputs<'a>,
-    (layout, operators): (Layout, Operators),
-    crystal: &'a Crystal,
-    (options, state): (&Options, &State),
+    (layout, operators): (Layout, Operators<R>),
+    crystal: &'a Crystal<R>,
+    (options, state): (&Options, &State<R>),
     (spin_orbit, directions): (Option<SpinOrbitInputs<'a>>, Option<Directions>),
-    reuse: Reuse<'_>,
-) -> Result<Stress> {
+    reuse: Reuse<'_, R>,
+) -> Result<Stress>
+where
+    Complex<R>: Scalar,
+{
     let hybrid = hybrid::is_hybrid(&layout)?;
-    let mut c = crystal_strain_reusing(
+    let mut c = crystal_strain_reusing_on(
         ctx,
+        Ranks::whole(),
         inputs,
         (layout, operators),
         crystal,

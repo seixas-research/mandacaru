@@ -13,6 +13,8 @@
 use super::periodic::{bloch_spectral, BlochSpectral};
 use super::{transform::Model, MeanField, MolecularIntegrals};
 use crate::{spectral::OccupationState, spectral::Spectral};
+use mandacaru_algebra::Scalar;
+use mandacaru_math::gemm::running_sum;
 use mandacaru_math::{Context, Result};
 use mandacaru_periodic::invalid;
 use mandacaru_periodic::{kpath::PathPoints, kpath::Zone, kpath::AUDIT_TOLERANCE};
@@ -31,10 +33,10 @@ pub struct Audit {
 }
 
 /// `A(k, omega)` at the points of a path.
-pub struct PathSpectral {
+pub struct PathSpectral<T: Scalar = f64> {
     /// One row per path point (`kpoints` are the points of the path).
-    pub spectral: BlochSpectral,
-    pub axis: Vec<f64>,
+    pub spectral: BlochSpectral<T>,
+    pub axis: Vec<T>,
     pub audit: Option<Audit>,
 }
 
@@ -42,16 +44,16 @@ fn same(a: [f64; 3], b: [f64; 3]) -> bool {
     (0..3).all(|i| ((a[i] - b[i]) - (a[i] - b[i]).round()).abs() < 1e-8)
 }
 
-impl BlochSpectral {
+impl<T: Scalar> BlochSpectral<T> {
     /// The rows `sources[i]` of `self`, one per entry, relabeled with `kpoints`.
-    pub fn gather(&self, sources: &[usize], kpoints: Vec<[f64; 3]>) -> Result<BlochSpectral> {
+    pub fn gather(&self, sources: &[usize], kpoints: Vec<[f64; 3]>) -> Result<BlochSpectral<T>> {
         if sources.len() != kpoints.len() || sources.iter().any(|&s| s >= self.kpoints.len()) {
             return Err(invalid(
                 "a gathered spectral function names a missing k-point",
             ));
         }
         let n = self.n_primitive;
-        let pick = |rows: &[[crate::spectral::Poles; 2]]| {
+        let pick = |rows: &[[crate::spectral::Poles<T>; 2]]| {
             sources
                 .iter()
                 .flat_map(|&s| rows[s * n..(s + 1) * n].iter().cloned())
@@ -74,22 +76,22 @@ impl BlochSpectral {
 /// otherwise `n_axis` points spanning the poles).
 /// Spectral broadening and Krylov parameters for Bloch-path spectral functions.
 #[derive(Clone, Copy, Debug)]
-pub struct PathSpectralOptions<'a> {
-    pub eta: f64,
-    pub axis: Option<&'a [f64]>,
+pub struct PathSpectralOptions<'a, T: Scalar = f64> {
+    pub eta: T,
+    pub axis: Option<&'a [T]>,
     pub n_axis: usize,
     pub krylov: usize,
 }
 
-pub fn bloch_path_spectral(
+pub fn bloch_path_spectral<T: Scalar>(
     ctx: &Context,
     integrals: &MolecularIntegrals,
     mean_field: &MeanField,
     model: &Model,
-    state: &OccupationState,
+    state: &OccupationState<T>,
     (path, zone): (&PathPoints, Option<&Zone>),
-    options: PathSpectralOptions<'_>,
-) -> Result<PathSpectral> {
+    options: PathSpectralOptions<'_, T>,
+) -> Result<PathSpectral<T>> {
     let PathSpectralOptions {
         eta,
         axis,
@@ -136,14 +138,14 @@ pub fn bloch_path_spectral(
     })
 }
 
-fn audit(
+fn audit<T: Scalar>(
     ctx: &Context,
     integrals: &MolecularIntegrals,
     mean_field: &MeanField,
     model: &Model,
-    state: &OccupationState,
+    state: &OccupationState<T>,
     zone: &Zone,
-    (axis, eta, krylov): (&[f64], f64, usize),
+    (axis, eta, krylov): (&[T], T, usize),
 ) -> Result<Option<Audit>> {
     let mut sizes = vec![0usize; zone.mesh.points.len()];
     for &star in &zone.mesh.mapping {
@@ -179,14 +181,9 @@ fn audit(
     )?;
     let curves = pair.broadened(axis, eta)?;
     let (first, second) = curves.split_at(axis.len());
-    let norm: f64 = first.iter().map(|v| v.abs()).sum();
-    let residual = if norm > 0. {
-        first
-            .iter()
-            .zip(second)
-            .map(|(a, b)| (a - b).abs())
-            .sum::<f64>()
-            / norm
+    let norm: T = running_sum(first.iter().map(|v| v.mag()));
+    let residual = if norm > T::ZERO {
+        (running_sum(first.iter().zip(second).map(|(&a, &b)| (a - b).mag())) / norm).report()
     } else {
         0.
     };

@@ -20,7 +20,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 from mandacaru.units import BOHR_TO_ANGSTROM, HARTREE_TO_EV
 
-OPTIONS = dict(method="vqe", basis="PAW-LCAO", grid_spacing=0.4, active_space={"orbitals": 2},
+OPTIONS = dict(method="vqe", basis="PAW-LCAO", grid_spacing=0.6, active_space={"orbitals": 2},
                trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
                parallelization={"threads": 1})
 
@@ -45,11 +45,18 @@ def state_vector_gradient(calc):
     return out["gradient"], out
 
 
+@pytest.fixture(scope="module")
+def exact_h2():
+    """The H2 run on an exact circuit device, shared by the force test and the inflection search
+    (neither changes its parameters)."""
+    return h2(execute_circuits=True)
+
+
 @pytest.mark.parametrize("taper", [False, True])
-def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force(taper):
+def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force(taper, exact_h2):
     """With ``taper=True`` the circuits, the Hessian job and the measured RDMs all live on the
     tapered register: the force is still the state-vector force of the same state."""
-    atoms = h2(execute_circuits=True, taper=taper)
+    atoms = h2(execute_circuits=True, taper=True) if taper else exact_h2
     calc = atoms.calc
     assert (calc.problem.taper is not None) == taper
     force = atoms.get_forces()
@@ -87,11 +94,11 @@ def _double_inflection(atoms):
     return double, theta
 
 
-def test_a_curvature_swamped_by_shot_noise_is_refused_before_the_rdm_job():
+def test_a_curvature_swamped_by_shot_noise_is_refused_before_the_rdm_job(exact_h2):
     """At the double excitation's inflection the true curvature is zero, so the measured one is
     shot noise: the force refuses by name with the curvature and its standard error, after the
     Hessian job and before any RDM circuit."""
-    double, theta = _double_inflection(h2(execute_circuits=True))
+    double, theta = _double_inflection(exact_h2)
     atoms = h2(shots=4000)
     calc = atoms.calc
     parameters = np.zeros(len(calc.result._raw["parameters"]))

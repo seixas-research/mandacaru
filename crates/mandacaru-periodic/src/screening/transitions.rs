@@ -9,13 +9,21 @@
 //! the smooth product on the cell grid, the compensation charge of every multipole channel `c`
 //! (shape `g_c`, moment blocks `B_c`) and the remainder the compensation leaves of the
 //! augmentation density of each atom's projector pairs (`E^A`, [`Remainder`]). Atomic units.
+use crate::real::PeriodicReal;
 use crate::{
     invalid, response::setup::Setup, setup::remainder::projector_columns,
     setup::remainder::Remainder, Crystal,
 };
-use mandacaru_math::{fft::Fft3, product, Buffer, Context, Result, SpatialGrid, C64};
+use mandacaru_math::{fft::Fft3, product, Buffer, Context, Real, Result, SpatialGrid, C64};
 use nalgebra::{Matrix3, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// A table of the geometry (float64: the compensation shapes, the remainder transforms, the
+/// phases of the grid) rounded once into the scalar `R` of the calculation.
+fn rounded<R: Real>(z: C64) -> Complex<R> {
+    Complex::new(R::constant(z.re), R::constant(z.im))
+}
 
 /// The remainder tables of every atom with projectors, built once per setup.
 pub struct Remainders {
@@ -83,21 +91,21 @@ impl Remainders {
 }
 
 /// The augmentation of the pair densities at one set of wave vectors.
-pub struct Augmentation<'a> {
-    blocks: &'a [C64],
+pub struct Augmentation<'a, R: Real = f64> {
+    blocks: &'a [Complex<R>],
     p: usize,
     count: usize,
     /// The projector columns each multipole channel's atom owns.
     own: Vec<Vec<usize>>,
     /// `shape[c * count + v]`: the compensation shape of channel `c` at `Q_v`.
-    shape: Vec<C64>,
+    shape: Vec<Complex<R>>,
     /// Per atom: its projector columns and `E_ab(Q_v)`.
-    remainders: Vec<(&'a [usize], Vec<C64>)>,
+    remainders: Vec<(&'a [usize], Vec<Complex<R>>)>,
 }
 
-impl<'a> Augmentation<'a> {
+impl<'a, R: PeriodicReal> Augmentation<'a, R> {
     pub(crate) fn new(
-        crystal: &'a Crystal,
+        crystal: &'a Crystal<R>,
         setup: &'a Setup,
         remainders: &'a Remainders,
         vectors: &[[f64; 3]],
@@ -119,22 +127,26 @@ impl<'a> Augmentation<'a> {
             p: crystal.p,
             count: vectors.len(),
             own,
-            shape,
-            remainders: remainders.tables(vectors)?,
+            shape: shape.into_iter().map(rounded::<R>).collect(),
+            remainders: remainders
+                .tables(vectors)?
+                .into_iter()
+                .map(|(columns, table)| (columns, table.into_iter().map(rounded::<R>).collect()))
+                .collect(),
         })
     }
     /// Adds the augmentation of the pair `(a, b)` with projector overlaps `pa = <psi_a|p>` and
     /// `pb = <psi_b|p>` to `out` (the smooth part is already there).
-    pub fn add(&self, pa: &[C64], pb: &[C64], out: &mut [C64]) {
+    pub fn add(&self, pa: &[Complex<R>], pb: &[Complex<R>], out: &mut [Complex<R>]) {
         let (p, count) = (self.p, self.count);
         for (c, own) in self.own.iter().enumerate() {
-            let mut charge = C64::default();
+            let mut charge = Complex::new(R::ZERO, R::ZERO);
             for &i in own {
                 for &j in own {
                     charge += pa[i] * self.blocks[(c * p + i) * p + j] * pb[j].conj();
                 }
             }
-            if charge.norm_sqr() == 0. {
+            if charge.norm_sqr() == R::ZERO {
                 continue;
             }
             let row = &self.shape[c * count..(c + 1) * count];
@@ -147,7 +159,7 @@ impl<'a> Augmentation<'a> {
             for (a, &i) in columns.iter().enumerate() {
                 for (b, &j) in columns.iter().enumerate() {
                     let pair = pa[i] * pb[j].conj();
-                    if pair.norm_sqr() == 0. {
+                    if pair.norm_sqr() == R::ZERO {
                         continue;
                     }
                     let row = &table[(a * m + b) * count..(a * m + b + 1) * count];
@@ -162,36 +174,37 @@ impl<'a> Augmentation<'a> {
 
 /// The grid values of state `a` of `bands` states of `components` components stored
 /// `[component][state][point]` (a frame's layout), one slice per component.
-pub fn components_of(
-    values: &[C64],
+pub fn components_of<R: Real>(
+    values: &[Complex<R>],
     bands: usize,
     points: usize,
     components: usize,
     a: usize,
-) -> Vec<&[C64]> {
+) -> Vec<&[Complex<R>]> {
     (0..components)
         .map(|c| &values[(c * bands + a) * points..(c * bands + a + 1) * points])
         .collect()
 }
 
 /// What one worker needs to transform a product: its own FFT plan and work array.
-pub struct Scratch {
-    fft: Fft3,
-    work: Buffer<C64>,
+pub struct Scratch<R: Real = f64> {
+    fft: Fft3<R>,
+    work: Buffer<Complex<R>>,
 }
 
 /// The smooth transition densities at the wave vectors `q + G` of a cell grid. Shared read-only
-/// by the workers, each of which owns a [`Scratch`].
-pub struct Engine {
+/// by the workers, each of which owns a [`Scratch`]. The phases and the factors of the grid are
+/// tables of the geometry (float64), rounded once into `R`.
+pub struct Engine<R: Real = f64> {
     shape: [usize; 3],
     points: usize,
-    q_phase: Vec<C64>,
+    q_phase: Vec<Complex<R>>,
     index: Vec<usize>,
-    to_g: Vec<C64>,
+    to_g: Vec<Complex<R>>,
     pub vectors: Vec<[f64; 3]>,
 }
 
-impl Engine {
+impl<R: Real> Engine<R> {
     /// `g`: integer reciprocal-lattice coordinates of the cell; `q`: Cartesian.
     pub fn new(ctx: &Context, grid: &SpatialGrid, q: [f64; 3], g: &[[i64; 3]]) -> Result<Self> {
         let shape = grid.index.shape();
@@ -218,16 +231,19 @@ impl Engine {
                 std::array::from_fn(|a| v[a].rem_euclid(shape[a] as i64) as usize);
             index.push((wrapped[0] * shape[1] + wrapped[1]) * shape[2] + wrapped[2]);
             let k = reciprocal * Vector3::new(v[0] as f64, v[1] as f64, v[2] as f64);
-            to_g.push(C64::from_polar(
+            to_g.push(rounded::<R>(C64::from_polar(
                 grid.index.dv(),
                 -(k[0] * grid.origin[0] + k[1] * grid.origin[1] + k[2] * grid.origin[2]),
-            ));
+            )));
             vectors.push([q[0] + k[0], q[1] + k[1], q[2] + k[2]]);
         }
         let q_phase = (0..points)
             .map(|x| {
                 let r = grid.point(x);
-                C64::from_polar(1., -(q[0] * r[0] + q[1] * r[1] + q[2] * r[2]))
+                rounded::<R>(C64::from_polar(
+                    1.,
+                    -(q[0] * r[0] + q[1] * r[1] + q[2] * r[2]),
+                ))
             })
             .collect();
         let _ = ctx;
@@ -241,7 +257,7 @@ impl Engine {
         })
     }
     /// One worker's scratch.
-    pub fn scratch(&self, ctx: &Context) -> Result<Scratch> {
+    pub fn scratch(&self, ctx: &Context) -> Result<Scratch<R>> {
         Ok(Scratch {
             fft: Fft3::new(ctx, self.shape)?,
             work: ctx.allocate(product(&[self.points])?)?,
@@ -250,10 +266,10 @@ impl Engine {
     /// `out[g] = dv e^{-i r0.G} DFT[psi_a^* psi_b e^{-i q.r}](G)` for the `G` of the engine.
     pub fn smooth(
         &self,
-        scratch: &mut Scratch,
-        a: &[C64],
-        b: &[C64],
-        out: &mut [C64],
+        scratch: &mut Scratch<R>,
+        a: &[Complex<R>],
+        b: &[Complex<R>],
+        out: &mut [Complex<R>],
     ) -> Result<()> {
         self.smooth_components(scratch, &[a], &[b], out)
     }
@@ -262,10 +278,10 @@ impl Engine {
     /// the components before the one transform.
     pub fn smooth_components(
         &self,
-        scratch: &mut Scratch,
-        a: &[&[C64]],
-        b: &[&[C64]],
-        out: &mut [C64],
+        scratch: &mut Scratch<R>,
+        a: &[&[Complex<R>]],
+        b: &[&[Complex<R>]],
+        out: &mut [Complex<R>],
     ) -> Result<()> {
         if a.is_empty()
             || a.len() != b.len()

@@ -67,14 +67,14 @@ def test_a_hamiltonian_over_a_multi_shell_core_carries_its_core_valence_exchange
     stored core states; it was refused for any core beyond a closed 1s shell."""
     atoms = silane()
     atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.3, active_space=active_space)
+                           grid_spacing=0.45, active_space=active_space)
     assert np.isfinite(atoms.get_potential_energy())
     assert atoms.calc.result.hamiltonian is not None
 
 
 def test_hartree_fock_runs_over_a_multi_shell_core():
     atoms = silane()
-    atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.3)
+    atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.45)
     assert np.isfinite(atoms.get_potential_energy())
 
 
@@ -83,7 +83,7 @@ def test_hybrid_runs_over_a_multi_shell_core():
     for multi-shell frozen cores (e.g. Si 1s 2s 2p), so hybrid DFT runs on SiH4 just as PBE and RHF do."""
     atoms = silane()
     atoms.calc = Mandacaru(method="dft", xc="hse06", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.3)
+                           grid_spacing=0.6)
     assert np.isfinite(atoms.get_potential_energy())
 
 
@@ -94,7 +94,7 @@ def test_collinear_hf_refuses_spin_orbit_dataset(collinear):
     atoms.calc = Mandacaru(
         method=collinear,
         basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"},
-        grid_spacing=0.35,
+        grid_spacing=0.45,
     )
     with pytest.raises(NotImplementedError, match="spin-orbit"):
         atoms.get_potential_energy()
@@ -104,13 +104,14 @@ def test_spin_orbit_ghf_and_vqe_run_with_spinor_reference():
     atoms = Atoms("HBr", positions=[[0, 0, 0], [0, 0, 1.41]], cell=[6.0, 6.0, 7.0])
     atoms.center()
     basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
-    atoms.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.35)
+    atoms.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.45)
     e_ghf = atoms.get_potential_energy()
     assert np.isfinite(e_ghf)
-    assert atoms.calc.result.hamiltonian is not None
+    model = atoms.calc.result.hamiltonian
+    assert model is not None
     for q_method in ("vqe", "adapt-vqe"):
-        atoms.calc = Mandacaru(method=q_method, basis=basis_fr, grid_spacing=0.35)
-        e_q = atoms.get_potential_energy()
+        # The same spinor model: the quantum run needs no second SCF.
+        e_q = Mandacaru(method=q_method, native_model=model, trace=False).run().optimal_energy
         assert np.isfinite(e_q)
         assert e_q < e_ghf - 0.1
 
@@ -122,7 +123,7 @@ def test_spin_orbit_ghf_force_is_the_analytic_spinor_gradient():
     atoms = Atoms("HBr", positions=[[0, 0, 0], [0.05, 0.03, 1.41]], cell=[6.0, 6.0, 7.0])
     atoms.center()
     basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
-    atoms.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.45, trace=False)
     forces = atoms.get_forces()
     assert forces.shape == (2, 3) and np.all(np.isfinite(forces))
     assert atoms.calc.result.force_details["scheme"] == "analytic"
@@ -155,7 +156,7 @@ def test_spin_orbit_variational_force_repels_a_compressed_bond(method):
     Angstrom it pushes the two atoms apart along the bond, equal and opposite."""
     basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
     atoms = _spin_orbit_hbr(-0.35)
-    atoms.calc = Mandacaru(method=method, basis=basis_fr, grid_spacing=0.35, trace=False,
+    atoms.calc = Mandacaru(method=method, basis=basis_fr, grid_spacing=0.45, trace=False,
                            convergence={"gradient": 1e-7, "energy": 1e-9}, max_iterations=80)
     forces = atoms.get_forces()
     assert atoms.calc.result.force_details["scheme"] == "analytic"
@@ -168,6 +169,6 @@ def test_spin_orbit_variational_force_repels_a_compressed_bond(method):
 def test_spin_orbit_variational_force_refuses_what_it_does_not_cover():
     basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
     atoms = _spin_orbit_hbr()
-    atoms.calc = Mandacaru(method="subspace-vqe", basis=basis_fr, grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="subspace-vqe", basis=basis_fr, grid_spacing=0.45, trace=False)
     with pytest.raises(NotImplementedError, match="spinor"):
         atoms.get_forces()

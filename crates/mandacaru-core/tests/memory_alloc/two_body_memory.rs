@@ -13,7 +13,7 @@ use crate::alloc_harness::{self, ScopedGate};
 
 use mandacaru_algebra::IrrepBlocks;
 use mandacaru_math::{Context, C64};
-use mandacaru_molecular::{integrals::Eri, transform, two_body::TwoBody};
+use mandacaru_molecular::{integrals::Eri, transform, two_body::packed_tensor_len};
 use nalgebra::DMatrix;
 
 /// Live bytes past which an allocation fails.
@@ -59,7 +59,7 @@ fn the_packed_active_tensor_allocates_inside_its_reservation() {
     let ctx = Context::new(Some(1), 16 << 20).unwrap();
     let (two, peak, _, kept) =
         alloc_harness::measured_thread(|| transform::two_electron(&ctx, &eri, &c).unwrap());
-    let packed_bytes = 8 * TwoBody::packed_len(n).unwrap();
+    let packed_bytes = 8 * packed_tensor_len(n).unwrap();
     let dense_bytes = 16 * n * n * n * n;
     eprintln!(
         "{n} orbitals: stored {} bytes (dense {dense_bytes}); reserved {}, reserved peak {}; \
@@ -118,7 +118,7 @@ fn the_blocked_active_tensor_allocates_inside_its_reservation() {
     let ((two, cut), peak, _, kept) = alloc_harness::measured_thread(|| {
         transform::two_electron_blocked(&ctx, &eri, &c, &rule).unwrap()
     });
-    let packed_bytes = 8 * TwoBody::packed_len(n).unwrap();
+    let packed_bytes = 8 * packed_tensor_len(n).unwrap();
     let dense_bytes = 16 * n * n * n * n;
     eprintln!(
         "{n} orbitals: stored {} bytes ({} numbers of {}; dense {dense_bytes}, packed \

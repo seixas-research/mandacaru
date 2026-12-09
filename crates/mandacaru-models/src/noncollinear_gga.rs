@@ -168,12 +168,19 @@
 //! there and applies the slope of the functional at zero spin density, never clamping): it is set
 //! to exactly zero and keeps its slopes and indicator one.
 
+use super::grid_xc::GridReal;
 use super::invalid;
-use super::xc::{
-    curve_function, curve_hessian, hole_kink_gradient, point_hessian, point_partials, Taylor2,
-};
-use crate::frame_clamp::{Clamp, DENSITY_NOISE};
+use super::xc::{Scalar, Taylor2};
+use crate::frame_clamp::Clamp;
+use mandacaru_math::Real as _;
 use mandacaru_math::Result;
+use nalgebra::RealField;
+
+/// The real types the reduction runs in: `f64`, and `f32` with its own thresholds
+/// ([`GridReal::FLOOR`] and the others), the point function's second partials and the series
+/// types of the second change.
+pub trait PointReal: GridReal + Scalar {}
+impl<T: GridReal + Scalar> PointReal for T {}
 
 /// The engine's total-density cutoff ([`super::grid_xc::WEIGHT_CUTOFF`]): at or below it (on the
 /// clamped sum `n_+ + n_-`) the gradients are zero.
@@ -208,13 +215,13 @@ pub(crate) const RULE: [(f64, f64); 4] = [
 /// It must have the exact swap symmetry `f(n_up, n_dn, s_uu, s_ud, s_dd) = f(n_dn, n_up, s_dd,
 /// s_ud, s_uu)` (the engine's semilocal functionals do, to round-off).
 /// Value, first partials, and second partials along a 3-point curve.
-pub type CurveHessian = ([f64; 3], [[f64; 3]; 5], [[[f64; 3]; 5]; 5]);
+pub type CurveHessian<T = f64> = ([T; 3], [[T; 3]; 5], [[[T; 3]; 5]; 5]);
 
-pub trait CollinearPoint {
+pub trait CollinearPoint<T: GridReal = f64> {
     /// The value and the five partials.
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])>;
+    fn partials(&self, x: [T; 5]) -> Result<(T, [T; 5])>;
     /// The value, the five partials and the symmetric matrix of second partials.
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])>;
+    fn hessian(&self, x: [T; 5]) -> Result<(T, [T; 5], [[T; 5]; 5])>;
     /// The slope kink of the function inside a spin channel of density `n`, as the gradient
     /// contraction at which it sits and its first two derivatives in `n`, `[s*, ds*/dn, d2s*/dn2]`
     /// (the channel is above its kink for `s > s*`), `None` where the channel has none. The default
@@ -223,19 +230,19 @@ pub trait CollinearPoint {
     /// for a smooth integrand, and the slope kink of the hybrid's hole model (`t = 1`) inside the
     /// interval was the largest error of the band [`SERIES_BELOW`] away from the mixture. The
     /// derivatives carry the kink's position into the kernel and the second change.
-    fn kink_gradient(&self, _n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, _n: T) -> Option<[T; 3]> {
         None
     }
     /// The value and the five partials along the curve `x(t)` whose argument `i` is the series
     /// `x[i][0] + x[i][1] t + x[i][2] t^2`: the series of the value and of every partial (the
     /// `t^2` coefficient of a partial carries the third derivative, for the second change).
-    fn curve(&self, _x: [[f64; 3]; 5]) -> Result<([f64; 3], [[f64; 3]; 5])> {
+    fn curve(&self, _x: [[T; 3]; 5]) -> Result<([T; 3], [[T; 3]; 5])> {
         Err(invalid("this point function has no third derivatives"))
     }
     /// The value, the partials and the second partials along the curve `x(t)` (series as in
     /// [`Self::curve`]); the `t` coefficient of a second partial is its derivative along the
     /// curve.
-    fn curve_hessian(&self, _x: [[f64; 3]; 5]) -> Result<CurveHessian> {
+    fn curve_hessian(&self, _x: [[T; 3]; 5]) -> Result<CurveHessian<T>> {
         Err(invalid("this point function has no third derivatives"))
     }
 }
@@ -268,36 +275,31 @@ impl Semilocal {
     }
 }
 
-impl CollinearPoint for Semilocal {
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
-        let (f, d) = point_partials(
+impl<T: GridReal> CollinearPoint<T> for Semilocal {
+    fn partials(&self, x: [T; 5]) -> Result<(T, [T; 5])> {
+        let (f, d) = T::point(
             self.kind,
-            [x[0], x[1], x[2], x[3], x[4], 0., 0.],
+            [x[0], x[1], x[2], x[3], x[4], T::ZERO, T::ZERO],
             self.relativistic,
         )?;
         Ok((f, [d[0], d[1], d[2], d[3], d[4]]))
     }
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
-        point_hessian(self.kind, x, self.relativistic)
+    fn hessian(&self, x: [T; 5]) -> Result<(T, [T; 5], [[T; 5]; 5])> {
+        T::point_hessian(self.kind, x, self.relativistic)
     }
     /// The hybrid's hole model bends its reduced gradient at `t = 1` with a slope jump;
     /// LDA and PBE are smooth.
-    fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, n: T) -> Option<[T; 3]> {
         if self.kind != crate::Semilocal::Hse06 {
             return None;
         }
-        hole_kink_gradient(n)
+        T::hole_kink(n)
     }
-    fn curve(&self, x: [[f64; 3]; 5]) -> Result<([f64; 3], [[f64; 3]; 5])> {
-        let (f, p) = curve_function(self.kind, x.map(Taylor2::new), self.relativistic)?;
-        Ok((f.c, p.map(|v| v.c)))
+    fn curve(&self, x: [[T; 3]; 5]) -> Result<([T; 3], [[T; 3]; 5])> {
+        T::point_curve(self.kind, x, self.relativistic)
     }
-    fn curve_hessian(
-        &self,
-        x: [[f64; 3]; 5],
-    ) -> Result<([f64; 3], [[f64; 3]; 5], [[[f64; 3]; 5]; 5])> {
-        let (f, p, h) = curve_hessian(self.kind, x.map(Taylor2::new), self.relativistic)?;
-        Ok((f.c, p.map(|v| v.c), h.map(|row| row.map(|v| v.c))))
+    fn curve_hessian(&self, x: [[T; 3]; 5]) -> Result<CurveHessian<T>> {
+        T::point_curve_hessian(self.kind, x, self.relativistic)
     }
 }
 
@@ -308,13 +310,13 @@ impl CollinearPoint for Semilocal {
 /// the same arguments, so nothing changes in value, and the arguments are the plain values of the
 /// point function, independent of the slopes the layer's arithmetic carries: the calls a
 /// [`record`]ed tape holds are the calls [`directional_replayed`] makes.
-struct Remember<'a, P> {
+struct Remember<'a, P, T> {
     point: &'a P,
-    partials: std::cell::RefCell<Option<([f64; 5], (f64, [f64; 5]))>>,
-    hessian: std::cell::RefCell<Option<([f64; 5], (f64, [f64; 5], [[f64; 5]; 5]))>>,
+    partials: std::cell::RefCell<Option<([T; 5], (T, [T; 5]))>>,
+    hessian: std::cell::RefCell<Option<([T; 5], (T, [T; 5], [[T; 5]; 5]))>>,
 }
 
-impl<'a, P> Remember<'a, P> {
+impl<'a, P, T> Remember<'a, P, T> {
     fn new(point: &'a P) -> Self {
         Self {
             point,
@@ -324,8 +326,8 @@ impl<'a, P> Remember<'a, P> {
     }
 }
 
-impl<P: CollinearPoint> CollinearPoint for Remember<'_, P> {
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+impl<T: GridReal, P: CollinearPoint<T>> CollinearPoint<T> for Remember<'_, P, T> {
+    fn partials(&self, x: [T; 5]) -> Result<(T, [T; 5])> {
         if let Some((at, value)) = self.partials.borrow().as_ref() {
             if *at == x {
                 return Ok(*value);
@@ -335,7 +337,7 @@ impl<P: CollinearPoint> CollinearPoint for Remember<'_, P> {
         *self.partials.borrow_mut() = Some((x, value));
         Ok(value)
     }
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+    fn hessian(&self, x: [T; 5]) -> Result<(T, [T; 5], [[T; 5]; 5])> {
         if let Some((at, value)) = self.hessian.borrow().as_ref() {
             if *at == x {
                 return Ok(*value);
@@ -345,16 +347,13 @@ impl<P: CollinearPoint> CollinearPoint for Remember<'_, P> {
         *self.hessian.borrow_mut() = Some((x, value));
         Ok(value)
     }
-    fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, n: T) -> Option<[T; 3]> {
         self.point.kink_gradient(n)
     }
-    fn curve(&self, x: [[f64; 3]; 5]) -> Result<([f64; 3], [[f64; 3]; 5])> {
+    fn curve(&self, x: [[T; 3]; 5]) -> Result<([T; 3], [[T; 3]; 5])> {
         self.point.curve(x)
     }
-    fn curve_hessian(
-        &self,
-        x: [[f64; 3]; 5],
-    ) -> Result<([f64; 3], [[f64; 3]; 5], [[[f64; 3]; 5]; 5])> {
+    fn curve_hessian(&self, x: [[T; 3]; 5]) -> Result<CurveHessian<T>> {
         self.point.curve_hessian(x)
     }
 }
@@ -373,21 +372,21 @@ pub enum Regime {
 
 /// The 16 Pauli quantities at a point.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fields {
+pub struct Fields<T = f64> {
     /// The charge density.
-    pub n: f64,
+    pub n: T,
     /// The magnetization.
-    pub m: [f64; 3],
+    pub m: [T; 3],
     /// `d_i n`.
-    pub grad_n: [f64; 3],
+    pub grad_n: [T; 3],
     /// `grad_m[i][a] = d_i m_a`.
-    pub grad_m: [[f64; 3]; 3],
+    pub grad_m: [[T; 3]; 3],
 }
 
-impl Fields {
+impl<T: GridReal> Fields<T> {
     /// `(n, m_a, d_i n, d_i m_a)` in this order, the `i`-major flattening of `d_i m_a`.
-    pub fn to_array(&self) -> [f64; 16] {
-        let mut out = [0.; 16];
+    pub fn to_array(&self) -> [T; 16] {
+        let mut out = [T::ZERO; 16];
         out[0] = self.n;
         out[1..4].copy_from_slice(&self.m);
         out[4..7].copy_from_slice(&self.grad_n);
@@ -396,7 +395,7 @@ impl Fields {
         }
         out
     }
-    pub fn from_array(a: [f64; 16]) -> Self {
+    pub fn from_array(a: [T; 16]) -> Self {
         Self {
             n: a[0],
             m: [a[1], a[2], a[3]],
@@ -409,17 +408,17 @@ impl Fields {
 /// The energy density per volume and its 16 partials: `n` and `m` are the potentials, `flux_n`
 /// and `flux_m` the derivatives with respect to `d_i n` and `d_i m_a` (same layout as [`Fields`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Partials {
-    pub energy: f64,
-    pub n: f64,
-    pub m: [f64; 3],
-    pub flux_n: [f64; 3],
-    pub flux_m: [[f64; 3]; 3],
+pub struct Partials<T = f64> {
+    pub energy: T,
+    pub n: T,
+    pub m: [T; 3],
+    pub flux_n: [T; 3],
+    pub flux_m: [[T; 3]; 3],
 }
 
-impl Partials {
+impl<T: GridReal> Partials<T> {
     /// The 16 partials in the order of [`Fields::to_array`] (the energy is not included).
-    pub fn to_array(&self) -> [f64; 16] {
+    pub fn to_array(&self) -> [T; 16] {
         Fields {
             n: self.n,
             m: self.m,
@@ -431,19 +430,20 @@ impl Partials {
 }
 
 mod ad;
-use ad::{Dual, Real};
+use ad::{lit, Dual, Real};
 
 fn dot<S: Real>(a: [S; 3], b: [S; 3]) -> S {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// `a^T h b`.
-fn bilinear<S: Real>(h: &[[S; 5]; 5], a: [f64; 5], b: [f64; 5]) -> S {
+fn bilinear<S: Real>(h: &[[S; 5]; 5], a: [S::Base; 5], b: [S::Base; 5]) -> S {
     let mut s = S::constant(0.);
+    let zero = S::Base::ZERO;
     for i in 0..5 {
         for j in 0..5 {
-            if a[i] != 0. && b[j] != 0. {
-                s = s + h[i][j].scale(a[i] * b[j]);
+            if a[i] != zero && b[j] != zero {
+                s = s + h[i][j].scale_by(a[i] * b[j]);
             }
         }
     }
@@ -452,13 +452,14 @@ fn bilinear<S: Real>(h: &[[S; 5]; 5], a: [f64; 5], b: [f64; 5]) -> S {
 
 /// The directions `d/dn`, `d/dmu`, `d/dg`, `d/dC`, `d/dbeta` in the five arguments of `f`
 /// (`beta` moves `s_uu` and `s_dd` by `+-1/2`), the clamp indicators on the frame densities.
-fn directions(ind: (f64, f64)) -> [[f64; 5]; 5] {
+fn directions<T: GridReal>(ind: (T, T)) -> [[T; 5]; 5] {
+    let (zero, half, quarter) = (T::ZERO, lit::<T>(0.5), lit::<T>(0.25));
     [
-        [0.5 * ind.0, 0.5 * ind.1, 0., 0., 0.],
-        [0.5 * ind.0, -0.5 * ind.1, 0., 0., 0.],
-        [0., 0., 0.25, 0.25, 0.25],
-        [0., 0., 0.25, -0.25, 0.25],
-        [0., 0., 0.5, 0., -0.5],
+        [half * ind.0, half * ind.1, zero, zero, zero],
+        [half * ind.0, -half * ind.1, zero, zero, zero],
+        [zero, zero, quarter, quarter, quarter],
+        [zero, zero, quarter, -quarter, quarter],
+        [zero, zero, half, zero, -half],
     ]
 }
 const DN: usize = 0;
@@ -475,8 +476,8 @@ struct Field<S> {
 }
 
 /// The partials in the arithmetic `S`.
-struct Out<S> {
-    energy: f64,
+struct Out<S: Real> {
+    energy: S::Base,
     n: S,
     m: [S; 3],
     flux_n: [S; 3],
@@ -484,12 +485,12 @@ struct Out<S> {
 }
 
 /// The invariants of the fields and the arguments of the two branches.
-struct Invariants<S> {
+struct Invariants<S: Real> {
     n: S,
     mu: S,
     np: S,
     nm: S,
-    ind: (f64, f64),
+    ind: (S::Base, S::Base),
     gn: [S; 3],
     gm: [[S; 3]; 3],
     g: S,
@@ -512,8 +513,8 @@ struct Invariants<S> {
 /// minority orbital): its value is exactly zero and its slopes and indicator stay, as the
 /// collinear code applies the slope at zero spin density (a positive rounding of `1e-16 n` would
 /// move the plain-PBE minority potential by 1e-3 Ha, see `frame_clamp`).
-fn frame<S: Real>(n: S, mu: S) -> (S, S, f64, f64) {
-    let noise = DENSITY_NOISE * n.re().abs();
+fn frame<S: Real>(n: S, mu: S) -> (S, S, S::Base, S::Base) {
+    let noise = S::Base::DENSITY_NOISE * n.re().mag();
     let (np, ip) = (n + mu).scale(0.5).clamp_density(noise);
     let (nm, im) = (n - mu).scale(0.5).clamp_density(noise);
     (np, nm, ip, im)
@@ -523,7 +524,7 @@ fn invariants<S: Real>(f: &Field<S>) -> Invariants<S> {
     let zero = S::constant(0.);
     let mu = S::norm3(f.m);
     let (np, nm, ip, im) = frame(f.n, mu);
-    let weighted = np.re() + nm.re() > WEIGHT_CUTOFF;
+    let weighted = np.re() + nm.re() > S::Base::WEIGHT_CUTOFF;
     let (gn, gm) = if weighted {
         (f.gn, f.gm)
     } else {
@@ -539,36 +540,37 @@ fn invariants<S: Real>(f: &Field<S>) -> Invariants<S> {
     let omega = S::norm3(w);
     let half = (g + c_tr).scale(0.25);
     let gc = (g + c_tr).re();
-    let (suu, sud, sdd) = if gc > 0. && 2. * omega.re() / gc >= FLOOR {
-        // The branch gradients as sums of squares of exact differences: `u, v = (grad n +- q) / 2`
-        // with `q_i = w^ . d_i m` are the branch's own up and down gradients, and
-        // `C_perp = sum |d_i m - w^ q_i|^2` is what the branch pair does not carry. Then
-        // `s_uu = |u|^2 + C_perp / 4`, `s_dd = |v|^2 + C_perp / 4`, `s_ud = u.v - C_perp / 4` are
-        // `(g + C) / 4 +- omega / 2` and `(g - C) / 4` without the cancellation of `g - C` and
-        // `g + C - 2 omega` (a minority gradient far below the majority's keeps its relative
-        // accuracy, which a huge partial of the point function needs).
-        let what: [S; 3] = std::array::from_fn(|a| w[a] / omega);
-        let q: [S; 3] = std::array::from_fn(|i| dot(what, gm[i]));
-        let u: [S; 3] = std::array::from_fn(|i| (gn[i] + q[i]).scale(0.5));
-        let v: [S; 3] = std::array::from_fn(|i| (gn[i] - q[i]).scale(0.5));
-        let mut perp = zero;
-        for i in 0..3 {
-            let r: [S; 3] = std::array::from_fn(|a| gm[i][a] - what[a] * q[i]);
-            perp = perp + dot(r, r);
-        }
-        let quarter = perp.scale(0.25);
-        (
-            dot(u, u) + quarter,
-            dot(u, v) - quarter,
-            dot(v, v) + quarter,
-        )
-    } else {
-        (
-            half + omega.scale(0.5),
-            (g - c_tr).scale(0.25),
-            half - omega.scale(0.5),
-        )
-    };
+    let (suu, sud, sdd) =
+        if gc > S::Base::ZERO && lit::<S::Base>(2.) * omega.re() / gc >= S::Base::FLOOR {
+            // The branch gradients as sums of squares of exact differences: `u, v = (grad n +- q) / 2`
+            // with `q_i = w^ . d_i m` are the branch's own up and down gradients, and
+            // `C_perp = sum |d_i m - w^ q_i|^2` is what the branch pair does not carry. Then
+            // `s_uu = |u|^2 + C_perp / 4`, `s_dd = |v|^2 + C_perp / 4`, `s_ud = u.v - C_perp / 4` are
+            // `(g + C) / 4 +- omega / 2` and `(g - C) / 4` without the cancellation of `g - C` and
+            // `g + C - 2 omega` (a minority gradient far below the majority's keeps its relative
+            // accuracy, which a huge partial of the point function needs).
+            let what: [S; 3] = std::array::from_fn(|a| w[a] / omega);
+            let q: [S; 3] = std::array::from_fn(|i| dot(what, gm[i]));
+            let u: [S; 3] = std::array::from_fn(|i| (gn[i] + q[i]).scale(0.5));
+            let v: [S; 3] = std::array::from_fn(|i| (gn[i] - q[i]).scale(0.5));
+            let mut perp = zero;
+            for i in 0..3 {
+                let r: [S; 3] = std::array::from_fn(|a| gm[i][a] - what[a] * q[i]);
+                perp = perp + dot(r, r);
+            }
+            let quarter = perp.scale(0.25);
+            (
+                dot(u, u) + quarter,
+                dot(u, v) - quarter,
+                dot(v, v) + quarter,
+            )
+        } else {
+            (
+                half + omega.scale(0.5),
+                (g - c_tr).scale(0.25),
+                half - omega.scale(0.5),
+            )
+        };
     let plain = gn.iter().all(|v| v.is_zero()) && gm.iter().flatten().all(|v| v.is_zero());
     Invariants {
         n: f.n,
@@ -592,21 +594,22 @@ fn invariants<S: Real>(f: &Field<S>) -> Invariants<S> {
 }
 
 /// `mu / n` and `omega~ = 2 omega / (g + C)`.
-fn ratios<S: Real>(inv: &Invariants<S>) -> (f64, f64) {
+fn ratios<S: Real>(inv: &Invariants<S>) -> (S::Base, S::Base) {
+    let zero = S::Base::ZERO;
     let (n, mu) = (inv.n.re(), inv.mu.re());
     let gc = (inv.g + inv.c_tr).re();
     (
-        if n > 0. {
+        if n > zero {
             mu / n
-        } else if mu > 0. {
-            f64::INFINITY
+        } else if mu > zero {
+            lit(f64::INFINITY)
         } else {
-            0.
+            zero
         },
-        if gc > 0. {
-            2. * inv.omega.re() / gc
+        if gc > zero {
+            lit::<S::Base>(2.) * inv.omega.re() / gc
         } else {
-            0.
+            zero
         },
     )
 }
@@ -614,25 +617,30 @@ fn ratios<S: Real>(inv: &Invariants<S>) -> (f64, f64) {
 /// The relative separation of two numbers, `|a - b| / (|a| + |b|)`; `None` when both are zero.
 /// A NaN or infinite number gives NaN, never `None`: a slot that failed must not read as a slot
 /// that agrees (or as one that is absent), since the separation picks the regime.
-fn relative_separation(a: f64, b: f64) -> Option<f64> {
-    if !(a.is_finite() && b.is_finite()) {
-        return Some(f64::NAN);
+fn relative_separation<T: GridReal>(a: T, b: T) -> Option<T> {
+    if !(a.is_finite_value() && b.is_finite_value()) {
+        return Some(lit(f64::NAN));
     }
-    let scale = a.abs() + b.abs();
-    (scale > 0.).then(|| (a - b).abs() / scale)
+    let scale = a.mag() + b.mag();
+    (scale > T::ZERO).then(|| (a - b).mag() / scale)
+}
+
+/// Whether a number is NaN.
+fn is_nan<T: GridReal>(x: T) -> bool {
+    x.partial_cmp(&x).is_none()
 }
 
 /// The largest relative separation of the slot pairs, NaN if any slot is non-finite (`f64::max`
 /// would drop it); `None` when every slot is zero on both sides.
-fn largest_separation(slots: [(f64, f64); 4]) -> Option<f64> {
+fn largest_separation<T: GridReal>(slots: [(T, T); 4]) -> Option<T> {
     slots
         .into_iter()
         .filter_map(|(a, b)| relative_separation(a, b))
         .reduce(|x, y| {
-            if x.is_nan() || y.is_nan() {
-                f64::NAN
+            if is_nan(x) || is_nan(y) {
+                lit(f64::NAN)
             } else {
-                x.max(y)
+                RealField::max(x, y)
             }
         })
 }
@@ -644,7 +652,7 @@ fn largest_separation(slots: [(f64, f64); 4]) -> Option<f64> {
 /// before the separation is read, [`finite_branch`]). The values alone are not enough: the gradient part of
 /// the energy can be a share of `1e-8` of it while the partial of a polarized point's minority
 /// channel is huge, so the energies agree where the partials differ by order one.
-fn branch_separation<S: Real>(bp: &Branch<S>, bm: &Branch<S>) -> Option<f64> {
+fn branch_separation<S: Real>(bp: &Branch<S>, bm: &Branch<S>) -> Option<S::Base> {
     largest_separation([
         (bp.h.re(), bm.h.re()),
         (bp.f3.re(), bm.f3.re()),
@@ -656,22 +664,27 @@ fn branch_separation<S: Real>(bp: &Branch<S>, bm: &Branch<S>) -> Option<f64> {
 /// `omega~` as the branches resolve it: their [`branch_separation`] over `mu~` when that is below
 /// [`NOISE_BELOW`] (the smaller of it and the ratio `om_t`), else `om_t`. A point with `mu~` below
 /// [`FLOOR`], or whose branches are zero everywhere, keeps its ratio (its `d` multiplies `m`).
-fn resolved_omega<S: Real>(mu_t: f64, om_t: f64, bp: &Branch<S>, bm: &Branch<S>) -> f64 {
-    let Some(separation) = branch_separation(bp, bm).filter(|_| mu_t >= FLOOR) else {
+fn resolved_omega<S: Real>(
+    mu_t: S::Base,
+    om_t: S::Base,
+    bp: &Branch<S>,
+    bm: &Branch<S>,
+) -> S::Base {
+    let Some(separation) = branch_separation(bp, bm).filter(|_| mu_t >= S::Base::FLOOR) else {
         return om_t;
     };
     let resolved = separation / mu_t;
-    if resolved < NOISE_BELOW {
-        om_t.min(resolved)
+    if resolved < S::Base::NOISE_BELOW {
+        RealField::min(om_t, resolved)
     } else {
         om_t
     }
 }
 
-fn select(mu_t: f64, om_t: f64) -> Regime {
-    if mu_t.max(om_t) < ORIGIN {
+fn select<T: GridReal>(mu_t: T, om_t: T) -> Regime {
+    if RealField::max(mu_t, om_t) < T::ORIGIN {
         Regime::Corner
-    } else if mu_t.min(om_t) >= SERIES_BELOW {
+    } else if RealField::min(mu_t, om_t) >= T::SERIES_BELOW {
         Regime::Mixture
     } else if mu_t <= om_t {
         Regime::SmallMu
@@ -683,20 +696,21 @@ fn select(mu_t: f64, om_t: f64) -> Regime {
 /// The root in `(-1, 1)` of a channel's kink indicator (positive above its kink), bisected to the
 /// last bit where it changes sign between the interval's ends: the indicator is monotone along the
 /// interval (the density of a channel grows, or its gradient, with the position), so there is one.
-fn kink_root(indicator: &dyn Fn(f64) -> Option<f64>) -> Option<f64> {
-    let (low, high) = (indicator(-1.)?, indicator(1.)?);
-    if (low > 0.) == (high > 0.) {
+fn kink_root<T: GridReal>(indicator: &dyn Fn(T) -> Option<T>) -> Option<T> {
+    let (zero, half) = (T::ZERO, lit::<T>(0.5));
+    let (low, high) = (indicator(-T::ONE)?, indicator(T::ONE)?);
+    if (low > zero) == (high > zero) {
         return None;
     }
-    let (mut a, mut b) = (-1., 1.);
+    let (mut a, mut b) = (-T::ONE, T::ONE);
     for _ in 0..64 {
-        let c = 0.5 * (a + b);
+        let c = half * (a + b);
         match indicator(c) {
-            Some(v) if (v > 0.) == (low > 0.) => a = c,
+            Some(v) if (v > zero) == (low > zero) => a = c,
             _ => b = c,
         }
     }
-    Some(0.5 * (a + b))
+    Some(half * (a + b))
 }
 
 /// The kinks the small-`mu` rule must be split at, as positions `tau` of `x = mu tau` in `(-1, 1)`
@@ -706,15 +720,16 @@ fn kink_root(indicator: &dyn Fn(f64) -> Option<f64>) -> Option<f64> {
 /// kernel) and series (the second change) follow from two Newton steps of that equation in the
 /// layer's arithmetic, with the kink curve expanded to second order about the root, which
 /// are exact to the order the arithmetic carries (a step doubles it).
-fn mu_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec<S> {
+fn mu_cuts<S: Real, P: CollinearPoint<S::Base>>(point: &P, inv: &Invariants<S>) -> Vec<S> {
     let (n, mu) = (inv.n.re(), inv.mu.re());
+    let (zero, half) = (S::Base::ZERO, lit::<S::Base>(0.5));
     let mut cuts: Vec<S> = Vec::new();
-    for (sign, s) in [(1., inv.suu), (-1., inv.sdd)] {
+    for (sign, s) in [(lit::<S::Base>(1.), inv.suu), (lit(-1.), inv.sdd)] {
         // The density the kink is looked up at, not a frame-density clamp: it only keeps the
         // argument of `kink_gradient` nonnegative where `n + sign mu tau` is a rounding below zero,
         // and no slope or indicator of the potential comes from it.
-        let density = |tau: f64| ((n + sign * mu * tau) * 0.5).max(0.);
-        let indicator = |tau: f64| point.kink_gradient(density(tau)).map(|k| s.re() - k[0]);
+        let density = |tau: S::Base| RealField::max((n + sign * mu * tau) * half, zero);
+        let indicator = |tau: S::Base| point.kink_gradient(density(tau)).map(|k| s.re() - k[0]);
         let Some(root) = kink_root(&indicator) else {
             continue;
         };
@@ -722,16 +737,17 @@ fn mu_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec<S>
         let Some([k0, k1, k2]) = point.kink_gradient(at) else {
             continue;
         };
-        let mut tau = S::constant(root);
+        let mut tau = S::of_base(root);
         for _ in 0..2 {
-            let delta = (inv.n + (inv.mu * tau).scale(sign)).scale(0.5) - S::constant(at);
-            let curve = S::constant(k0) + delta.scale(k1) + (delta * delta).scale(0.5 * k2);
-            let slope = (S::constant(k1) + delta.scale(k2)).scale(-0.5 * sign) * inv.mu;
+            let delta = (inv.n + (inv.mu * tau).scale_by(sign)).scale(0.5) - S::of_base(at);
+            let curve = S::of_base(k0) + delta.scale_by(k1) + (delta * delta).scale_by(half * k2);
+            let slope = (S::of_base(k1) + delta.scale_by(k2)).scale_by(lit::<S::Base>(-0.5) * sign)
+                * inv.mu;
             tau = tau - (s - curve) / slope;
         }
         cuts.push(tau);
     }
-    cuts.sort_by(|a, b| a.re().total_cmp(&b.re()));
+    cuts.sort_by(|a, b| a.re().total_order(b.re()));
     cuts
 }
 
@@ -739,28 +755,33 @@ fn mu_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec<S>
 /// `half +- y`), as in [`mu_cuts`]: the channel with `sign` has the density `n_sigma` (`n_+` or
 /// `n_-`, fixed along the interval) and sits at its kink where `half + sign omega tau / 2 =
 /// s*(n_sigma)`, which is linear in `tau`.
-fn omega_cuts<S: Real, P: CollinearPoint>(point: &P, inv: &Invariants<S>) -> Vec<S> {
-    if inv.omega.re() <= 0. {
+fn omega_cuts<S: Real, P: CollinearPoint<S::Base>>(point: &P, inv: &Invariants<S>) -> Vec<S> {
+    if inv.omega.re() <= S::Base::ZERO {
         return Vec::new();
     }
     let mut cuts: Vec<S> = Vec::new();
-    for (sign, n) in [(1., inv.np), (-1., inv.nm)] {
+    for (sign, n) in [(lit::<S::Base>(1.), inv.np), (lit(-1.), inv.nm)] {
         let Some([k0, k1, k2]) = point.kink_gradient(n.re()) else {
             continue;
         };
-        let delta = n - S::constant(n.re());
-        let curve = S::constant(k0) + delta.scale(k1) + (delta * delta).scale(0.5 * k2);
-        let tau = ((curve - inv.half) / inv.omega).scale(2. * sign);
-        if tau.re().abs() < 1. {
+        let delta = n - S::of_base(n.re());
+        let curve = S::of_base(k0)
+            + delta.scale_by(k1)
+            + (delta * delta).scale_by(lit::<S::Base>(0.5) * k2);
+        let tau = ((curve - inv.half) / inv.omega).scale_by(lit::<S::Base>(2.) * sign);
+        if tau.re().mag() < S::Base::ONE {
             cuts.push(tau);
         }
     }
-    cuts.sort_by(|a, b| a.re().total_cmp(&b.re()));
+    cuts.sort_by(|a, b| a.re().total_order(b.re()));
     cuts
 }
 
 /// The estimate [`reduce`] uses at a point.
-pub fn regime_of<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Regime> {
+pub fn regime_of<T: PointReal, P: CollinearPoint<T>>(
+    point: &P,
+    fields: &Fields<T>,
+) -> Result<Regime> {
     let inv = invariants(&plain(fields));
     let bp = branch(point, [inv.np, inv.nm, inv.suu, inv.sud, inv.sdd], inv.ind)?;
     let bm = branch(point, [inv.np, inv.nm, inv.sdd, inv.sud, inv.suu], inv.ind)?;
@@ -773,7 +794,7 @@ pub fn regime_of<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Regime
 /// One branch of the collinear function: its value, the derivatives with respect to
 /// `n, mu, g, C, beta` (the clamp indicators applied) and the partials in the gradient
 /// contractions.
-struct Branch<S> {
+struct Branch<S: Real> {
     h: S,
     n: S,
     mu: S,
@@ -785,16 +806,16 @@ struct Branch<S> {
     f5: S,
 }
 
-fn branch<S: Real, P: CollinearPoint>(
+fn branch<S: Real, P: CollinearPoint<S::Base>>(
     point: &P,
     args: [S; 5],
-    ind: (f64, f64),
+    ind: (S::Base, S::Base),
 ) -> Result<Branch<S>> {
     let (h, p) = S::lift(point, args)?;
     Ok(Branch {
         h,
-        n: (p[0].scale(ind.0) + p[1].scale(ind.1)).scale(0.5),
-        mu: (p[0].scale(ind.0) - p[1].scale(ind.1)).scale(0.5),
+        n: (p[0].scale_by(ind.0) + p[1].scale_by(ind.1)).scale(0.5),
+        mu: (p[0].scale_by(ind.0) - p[1].scale_by(ind.1)).scale(0.5),
         g: (p[2] + p[3] + p[4]).scale(0.25),
         c: (p[2] - p[3] + p[4]).scale(0.25),
         beta: (p[2] - p[4]).scale(0.5),
@@ -805,7 +826,7 @@ fn branch<S: Real, P: CollinearPoint>(
 }
 
 /// `d = (h_+ - h_-) / (2 mu omega)` in the regime `regime`.
-fn removable<S: Real, P: CollinearPoint>(
+fn removable<S: Real, P: CollinearPoint<S::Base>>(
     point: &P,
     regime: Regime,
     inv: &Invariants<S>,
@@ -815,7 +836,7 @@ fn removable<S: Real, P: CollinearPoint>(
     let (mu, omega) = (inv.mu, inv.omega);
     match regime {
         Regime::Mixture => {
-            if (mu * omega).re() <= 0. {
+            if (mu * omega).re() <= S::Base::ZERO {
                 return Err(invalid(
                     "the mixture estimate of d needs |m| and |w| nonzero",
                 ));
@@ -823,7 +844,7 @@ fn removable<S: Real, P: CollinearPoint>(
             Ok((bp.h - bm.h).scale(0.5) / (mu * omega))
         }
         Regime::SmallMu => {
-            if omega.re() <= 0. {
+            if omega.re() <= S::Base::ZERO {
                 return Err(invalid("the small-|m| estimate of d needs |w| nonzero"));
             }
             // `d = mean over [-mu, mu] of h_mu(x, +omega), over omega`; a function with a kink
@@ -833,10 +854,11 @@ fn removable<S: Real, P: CollinearPoint>(
             let cuts = mu_cuts(point, inv);
             if cuts.is_empty() {
                 for (t, weight) in RULE {
-                    let x = mu.scale(t);
+                    let (t, weight) = (lit::<S::Base>(t), lit::<S::Base>(weight));
+                    let x = mu.scale_by(t);
                     let (np, nm, ip, im) = frame(inv.n, x);
                     let node = branch(point, [np, nm, inv.suu, inv.sud, inv.sdd], (ip, im))?;
-                    sum = sum + node.mu.scale(weight);
+                    sum = sum + node.mu.scale_by(weight);
                 }
                 return Ok(sum / omega);
             }
@@ -844,17 +866,18 @@ fn removable<S: Real, P: CollinearPoint>(
             for end in cuts.into_iter().chain([S::constant(1.)]) {
                 let (middle, half) = ((start + end).scale(0.5), (end - start).scale(0.5));
                 for (t, weight) in RULE {
-                    let x = mu * (middle + half.scale(t));
+                    let (t, weight) = (lit::<S::Base>(t), lit::<S::Base>(weight));
+                    let x = mu * (middle + half.scale_by(t));
                     let (np, nm, ip, im) = frame(inv.n, x);
                     let node = branch(point, [np, nm, inv.suu, inv.sud, inv.sdd], (ip, im))?;
-                    sum = sum + (node.mu * half).scale(weight);
+                    sum = sum + (node.mu * half).scale_by(weight);
                 }
                 start = end;
             }
             Ok(sum / omega)
         }
         Regime::SmallOmega => {
-            if mu.re() <= 0. {
+            if mu.re() <= S::Base::ZERO {
                 return Err(invalid("the small-|w| estimate of d needs |m| nonzero"));
             }
             // `d = mean over [-omega, omega] of h_beta(mu, y), over mu`; split at the kinks of the
@@ -863,9 +886,10 @@ fn removable<S: Real, P: CollinearPoint>(
             let cuts = omega_cuts(point, inv);
             if cuts.is_empty() {
                 for (t, weight) in RULE {
-                    let y = omega.scale(t * 0.5);
+                    let (t, weight) = (lit::<S::Base>(t), lit::<S::Base>(weight));
+                    let y = omega.scale_by(t * lit::<S::Base>(0.5));
                     let args = [inv.np, inv.nm, inv.half + y, inv.sud, inv.half - y];
-                    sum = sum + branch(point, args, inv.ind)?.beta.scale(weight);
+                    sum = sum + branch(point, args, inv.ind)?.beta.scale_by(weight);
                 }
                 return Ok(sum / mu);
             }
@@ -873,9 +897,10 @@ fn removable<S: Real, P: CollinearPoint>(
             for end in cuts.into_iter().chain([S::constant(1.)]) {
                 let (middle, half) = ((start + end).scale(0.5), (end - start).scale(0.5));
                 for (t, weight) in RULE {
-                    let y = (omega * (middle + half.scale(t))).scale(0.5);
+                    let (t, weight) = (lit::<S::Base>(t), lit::<S::Base>(weight));
+                    let y = (omega * (middle + half.scale_by(t))).scale(0.5);
                     let args = [inv.np, inv.nm, inv.half + y, inv.sud, inv.half - y];
-                    sum = sum + (branch(point, args, inv.ind)?.beta * half).scale(weight);
+                    sum = sum + (branch(point, args, inv.ind)?.beta * half).scale_by(weight);
                 }
                 start = end;
             }
@@ -893,7 +918,7 @@ fn removable<S: Real, P: CollinearPoint>(
 /// The partials where every gradient is zero (LDA, a point under the weight cutoff): the two
 /// branches coincide and `w`, `kappa` and the fluxes vanish, so `f~ = h(n_+, n_-)` with one
 /// evaluation. The value is the general path's.
-fn gradient_free<S: Real, P: CollinearPoint>(
+fn gradient_free<S: Real, P: CollinearPoint<S::Base>>(
     point: &P,
     inv: &Invariants<S>,
     m: [S; 3],
@@ -901,7 +926,7 @@ fn gradient_free<S: Real, P: CollinearPoint>(
     let zero = S::constant(0.);
     let args = [inv.np, inv.nm, zero, zero, zero];
     let b = branch(point, args, inv.ind)?;
-    let lambda = if ratios(inv).0 < FLOOR {
+    let lambda = if ratios(inv).0 < S::Base::FLOOR {
         let (_, h) = S::hess(point, args)?;
         let dirs = directions(inv.ind);
         bilinear(&h, dirs[DMU], dirs[DMU])
@@ -932,7 +957,7 @@ fn finite_branch<S: Real>(name: &str, b: &Branch<S>) -> Result<()> {
         ("f4", b.f4),
         ("f5", b.f5),
     ];
-    match slots.iter().find(|(_, v)| !v.re().is_finite()) {
+    match slots.iter().find(|(_, v)| !v.re().is_finite_value()) {
         Some((slot, _)) => Err(invalid(format!(
             "nonfinite noncollinear GGA evaluation: the {name} branch of the point function has a \
              nonfinite {slot}"
@@ -947,7 +972,7 @@ fn finite_out<S: Real>(out: &Out<S>) -> Result<()> {
         .chain(std::iter::once(("density partial", out.n.re())))
         .chain(out.m.iter().map(|v| ("moment partial", v.re())))
         .chain(fluxes.map(|v| ("flux", v.re())));
-    match outputs.into_iter().find(|(_, v)| !v.is_finite()) {
+    match outputs.into_iter().find(|(_, v)| !v.is_finite_value()) {
         Some((what, _)) => Err(invalid(format!(
             "nonfinite noncollinear GGA evaluation: the {what} is not finite"
         ))),
@@ -960,13 +985,13 @@ fn finite_out<S: Real>(out: &Out<S>) -> Result<()> {
 /// [`second_change`] and the closed-shell fast path of [`evaluate`] (which does not pass through
 /// [`reduce`]) are checked here, on the [`Partials`] they return. Raises, naming the entry point and
 /// the number.
-fn finite_partials(entry: &str, p: &Partials) -> Result<()> {
+fn finite_partials<T: GridReal>(entry: &str, p: &Partials<T>) -> Result<()> {
     let outputs = std::iter::once(("energy", p.energy))
         .chain(std::iter::once(("density partial", p.n)))
         .chain(p.m.iter().map(|&v| ("moment partial", v)))
         .chain(p.flux_n.iter().map(|&v| ("density flux", v)))
         .chain(p.flux_m.iter().flatten().map(|&v| ("moment flux", v)));
-    match outputs.into_iter().find(|(_, v)| !v.is_finite()) {
+    match outputs.into_iter().find(|(_, v)| !v.is_finite_value()) {
         Some((what, _)) => Err(invalid(format!(
             "nonfinite noncollinear GGA evaluation: the {what} returned by {entry} is not finite"
         ))),
@@ -974,13 +999,17 @@ fn finite_partials(entry: &str, p: &Partials) -> Result<()> {
     }
 }
 
-fn reduce<S: Real, P: CollinearPoint>(point: &P, f: &Field<S>, force: Regime) -> Result<Out<S>> {
+fn reduce<S: Real, P: CollinearPoint<S::Base>>(
+    point: &P,
+    f: &Field<S>,
+    force: Regime,
+) -> Result<Out<S>> {
     let out = reduce_branches(point, f, force)?;
     finite_out(&out)?;
     Ok(out)
 }
 
-fn reduce_branches<S: Real, P: CollinearPoint>(
+fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
     point: &P,
     f: &Field<S>,
     force: Regime,
@@ -1002,7 +1031,7 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
     finite_branch("minus", &bm)?;
 
     let mu_omega = mu * omega;
-    let c = if mu_omega.re() > 0. {
+    let c = if mu_omega.re() > S::Base::ZERO {
         (kappa / mu_omega).clamp_unit()
     } else {
         zero
@@ -1019,7 +1048,7 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
         force
     };
     let d = removable(point, regime, &inv, &bp, &bm)?;
-    let (mu_floor, om_floor) = (mu_t < FLOOR, om_t < FLOOR);
+    let (mu_floor, om_floor) = (mu_t < S::Base::FLOOR, om_t < S::Base::FLOOR);
     let (gn, gm, m) = (inv.gn, inv.gm, f.m);
     let (w, dirs) = (inv.w, directions(inv.ind));
     let mut flux_n = [zero; 3];
@@ -1093,20 +1122,21 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
     let mut dhat_om = zero;
     let mut dx = [zero; 3]; // d(d)/dn, d(d)/dg, d(d)/dC
     let wanted = [DN, DG, DC];
-    if mu_floor && om_floor && inv.n.re() > 0. {
+    let one_base = S::Base::ONE;
+    if mu_floor && om_floor && inv.n.re() > S::Base::ZERO {
         // `d(0, 0) = h_mu_beta` at `n_up = n_dn = n / 2`: its derivatives multiply `kappa`, a
         // quantity of second order, so only the second change carries them.
-        let half_n = 0.5 * inv.n.re();
+        let half_n = lit::<S::Base>(0.5) * inv.n.re();
         let at = [half_n, half_n, inv.half.re(), inv.sud.re(), inv.half.re()];
-        let both = directions((1., 1.));
+        let both = directions((one_base, one_base));
         for (slot, &x) in dx.iter_mut().zip(&wanted) {
             *slot = S::third(point, at, both[x], both[DMU], both[DBETA])?;
         }
-    } else if mu_floor && !om_floor && inv.n.re() > 0. {
+    } else if mu_floor && !om_floor && inv.n.re() > S::Base::ZERO {
         // `d(0, W) = h_mu(0, +omega) / omega`, at `n_up = n_dn = n / 2`
         let half_n = inv.n.scale(0.5);
         let (p, h) = S::hess(point, [half_n, half_n, inv.suu, inv.sud, inv.sdd])?;
-        let both = directions((1., 1.));
+        let both = directions((one_base, one_base));
         let (t, t_om) = (
             (p[0] - p[1]).scale(0.5),
             bilinear(&h, both[DMU], both[DBETA]),
@@ -1123,7 +1153,7 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
             inv.sdd.re(),
         ];
         let h3 = S::third(point, at, both[DMU], both[DMU], both[DMU])?;
-        dhat_mu = h3.scale(1. / (3. * omega.re()));
+        dhat_mu = h3.scale_by(lit::<S::Base>(1.) / (lit::<S::Base>(3.) * omega.re()));
         for (slot, &x) in dx.iter_mut().zip(&wanted) {
             *slot = bilinear(&h, both[x], both[DMU]) / om;
         }
@@ -1145,7 +1175,7 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
             inv.half.re(),
         ];
         let h3 = S::third(point, at, dirs[DBETA], dirs[DBETA], dirs[DBETA])?;
-        dhat_om = h3.scale(1. / (3. * mu.re()));
+        dhat_om = h3.scale_by(lit::<S::Base>(1.) / (lit::<S::Base>(3.) * mu.re()));
         for (slot, &x) in dx.iter_mut().zip(&wanted) {
             *slot = bilinear(&h, dirs[x], dirs[DBETA]) / mv;
         }
@@ -1173,7 +1203,7 @@ fn reduce_branches<S: Real, P: CollinearPoint>(
     })
 }
 
-fn plain(fields: &Fields) -> Field<f64> {
+fn plain<T: GridReal>(fields: &Fields<T>) -> Field<T> {
     Field {
         n: fields.n,
         m: fields.m,
@@ -1182,42 +1212,47 @@ fn plain(fields: &Fields) -> Field<f64> {
     }
 }
 
-fn check(fields: &Fields) -> Result<()> {
-    if fields.to_array().iter().any(|v| !v.is_finite()) {
+fn check<T: GridReal>(fields: &Fields<T>) -> Result<()> {
+    if fields.to_array().iter().any(|v| !v.is_finite_value()) {
         return Err(invalid("the noncollinear fields must be finite"));
     }
     Ok(())
 }
 
 /// The energy density and its 16 partials at `fields` (the potentials and the fluxes).
-pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partials> {
+pub fn evaluate<T: PointReal, P: CollinearPoint<T>>(
+    point: &P,
+    fields: &Fields<T>,
+) -> Result<Partials<T>> {
     // Exact closed-shell fast path: `SpinorFields::new` scrubs `< 1e-11` round-off magnetization on
     // Kramers-unpolarized states, so `m == 0` and `grad_m == 0` needs one `partials` call and no
     // Hessian.
-    if fields.m == [0.; 3] && fields.grad_m == [[0.; 3]; 3] {
+    let zero = T::ZERO;
+    if fields.m == [zero; 3] && fields.grad_m == [[zero; 3]; 3] {
         check(fields)?;
         // Both frame densities are `n / 2`: the same rule as [`frame`] (the band is `|n|` times a
         // relative width, so it holds only an exact zero here).
-        let raw = 0.5 * fields.n;
-        let clamp = Clamp::of_density(raw, DENSITY_NOISE * fields.n.abs());
-        let n_half = if clamp == Clamp::Open { raw } else { 0. };
-        let ind = clamp.indicator();
-        let weighted = n_half + n_half > WEIGHT_CUTOFF;
-        let gn = if weighted { fields.grad_n } else { [0.; 3] };
+        let half = lit::<T>(0.5);
+        let raw = half * fields.n;
+        let clamp = Clamp::of_density(raw, T::DENSITY_NOISE * fields.n.mag());
+        let n_half = if clamp == Clamp::Open { raw } else { zero };
+        let ind = lit::<T>(clamp.indicator());
+        let weighted = n_half + n_half > T::WEIGHT_CUTOFF;
+        let gn = if weighted { fields.grad_n } else { [zero; 3] };
         let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
-        let s = 0.25 * g;
+        let s = lit::<T>(0.25) * g;
         let (energy, p) = point.partials([n_half, n_half, s, s, s])?;
-        let slope = 0.5 * (p[2] + p[3] + p[4]);
+        let slope = half * (p[2] + p[3] + p[4]);
         let partials = Partials {
             energy,
-            n: 0.5 * (p[0] + p[1]) * ind,
-            m: [0.; 3],
+            n: half * (p[0] + p[1]) * ind,
+            m: [zero; 3],
             flux_n: if weighted {
                 [slope * gn[0], slope * gn[1], slope * gn[2]]
             } else {
-                [0.; 3]
+                [zero; 3]
             },
-            flux_m: [[0.; 3]; 3],
+            flux_m: [[zero; 3]; 3],
         };
         finite_partials("evaluate", &partials)?;
         return Ok(partials);
@@ -1226,11 +1261,11 @@ pub fn evaluate<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Partial
 }
 
 /// [`evaluate`] with the estimate of `d` forced (for the gates that compare two estimates).
-pub fn evaluate_with<P: CollinearPoint>(
+pub fn evaluate_with<T: PointReal, P: CollinearPoint<T>>(
     point: &P,
-    fields: &Fields,
+    fields: &Fields<T>,
     regime: Regime,
-) -> Result<Partials> {
+) -> Result<Partials<T>> {
     check(fields)?;
     let out = reduce(point, &plain(fields), regime)?;
     Ok(Partials {
@@ -1247,15 +1282,15 @@ pub fn evaluate_with<P: CollinearPoint>(
 /// with `change` over two (the second change of the kernel). Its `energy` is not carried (zero).
 /// The partials are evaluated on second-order series in `t`, the point function through
 /// [`CollinearPoint::curve`] and [`CollinearPoint::curve_hessian`].
-pub fn second_change<P: CollinearPoint>(
+pub fn second_change<T: PointReal, P: CollinearPoint<T>>(
     point: &P,
-    fields: &Fields,
-    change: &Fields,
-) -> Result<Partials> {
+    fields: &Fields<T>,
+    change: &Fields<T>,
+) -> Result<Partials<T>> {
     check(fields)?;
     check(change)?;
     let (f, c) = (fields.to_array(), change.to_array());
-    let lifted: [Taylor2; 16] = std::array::from_fn(|k| Taylor2::new([f[k], c[k], 0.]));
+    let lifted: [Taylor2<T>; 16] = std::array::from_fn(|k| Taylor2::new([f[k], c[k], T::ZERO]));
     let field = Field {
         n: lifted[0],
         m: [lifted[1], lifted[2], lifted[3]],
@@ -1263,9 +1298,9 @@ pub fn second_change<P: CollinearPoint>(
         gm: std::array::from_fn(|i| [lifted[7 + 3 * i], lifted[8 + 3 * i], lifted[9 + 3 * i]]),
     };
     let out = reduce(point, &field, Regime::Auto)?;
-    let second = |s: Taylor2| s.c[2];
+    let second = |s: Taylor2<T>| s.c[2];
     let partials = Partials {
-        energy: 0.,
+        energy: T::ZERO,
         n: second(out.n),
         m: out.m.map(second),
         flux_n: out.flux_n.map(second),
@@ -1279,15 +1314,15 @@ pub fn second_change<P: CollinearPoint>(
 /// `(partials, d partials / dt)`, where the slope of the energy is `sum_k partial_k change_k`.
 /// This is the kernel's action on `change`, the derivative of the potentials and fluxes by
 /// construction.
-pub fn directional<P: CollinearPoint>(
+pub fn directional<T: PointReal, P: CollinearPoint<T>>(
     point: &P,
-    fields: &Fields,
-    change: &Fields,
-) -> Result<(Partials, Partials)> {
+    fields: &Fields<T>,
+    change: &Fields<T>,
+) -> Result<(Partials<T>, Partials<T>)> {
     check(fields)?;
     check(change)?;
     let (f, c) = (fields.to_array(), change.to_array());
-    let lifted: [Dual; 16] = std::array::from_fn(|k| Dual { v: f[k], t: c[k] });
+    let lifted: [Dual<T>; 16] = std::array::from_fn(|k| Dual { v: f[k], t: c[k] });
     let field = Field {
         n: lifted[0],
         m: [lifted[1], lifted[2], lifted[3]],
@@ -1303,7 +1338,7 @@ pub fn directional<P: CollinearPoint>(
         flux_m: out.flux_m.map(|r| r.map(|d| d.v)),
     };
     let slope = Partials {
-        energy: value.to_array().iter().zip(&c).map(|(p, d)| p * d).sum(),
+        energy: value.to_array().iter().zip(&c).map(|(p, d)| *p * *d).sum(),
         n: out.n.t,
         m: out.m.map(|d| d.t),
         flux_n: out.flux_n.map(|d| d.t),
@@ -1319,19 +1354,19 @@ pub fn directional<P: CollinearPoint>(
 const CALL: usize = 36;
 
 /// A point function that records every `hessian` call of [`directional`] at one reference.
-struct Record<'a, P> {
+struct Record<'a, P, T> {
     point: &'a P,
-    tape: std::cell::RefCell<Vec<f64>>,
+    tape: std::cell::RefCell<Vec<T>>,
 }
 
-impl<P: CollinearPoint> CollinearPoint for Record<'_, P> {
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+impl<T: GridReal, P: CollinearPoint<T>> CollinearPoint<T> for Record<'_, P, T> {
+    fn partials(&self, x: [T; 5]) -> Result<(T, [T; 5])> {
         self.point.partials(x)
     }
-    fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, n: T) -> Option<[T; 3]> {
         self.point.kink_gradient(n)
     }
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+    fn hessian(&self, x: [T; 5]) -> Result<(T, [T; 5], [[T; 5]; 5])> {
         let (f, p, h) = self.point.hessian(x)?;
         let mut tape = self.tape.borrow_mut();
         tape.extend_from_slice(&x);
@@ -1343,20 +1378,20 @@ impl<P: CollinearPoint> CollinearPoint for Record<'_, P> {
 }
 
 /// A point function that replays the `hessian` calls [`record`] took, in order.
-struct Replay<'a, P> {
+struct Replay<'a, P, T> {
     point: &'a P,
-    tape: &'a [f64],
+    tape: &'a [T],
     next: std::cell::Cell<usize>,
 }
 
-impl<P: CollinearPoint> CollinearPoint for Replay<'_, P> {
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+impl<T: GridReal, P: CollinearPoint<T>> CollinearPoint<T> for Replay<'_, P, T> {
+    fn partials(&self, x: [T; 5]) -> Result<(T, [T; 5])> {
         self.point.partials(x)
     }
-    fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, n: T) -> Option<[T; 3]> {
         self.point.kink_gradient(n)
     }
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+    fn hessian(&self, x: [T; 5]) -> Result<(T, [T; 5], [[T; 5]; 5])> {
         let at = self.next.get() * CALL;
         if let Some(call) = self.tape.get(at..at + CALL) {
             if call[..5] == x {
@@ -1374,23 +1409,23 @@ impl<P: CollinearPoint> CollinearPoint for Replay<'_, P> {
 /// The `hessian` calls [`directional`] makes at the reference `fields`: they depend on the
 /// reference alone, not on the change, so a kernel applied to many changes at one reference takes
 /// them once ([`directional_replayed`]).
-pub fn record<P: CollinearPoint>(point: &P, fields: &Fields) -> Result<Vec<f64>> {
+pub fn record<T: PointReal, P: CollinearPoint<T>>(point: &P, fields: &Fields<T>) -> Result<Vec<T>> {
     let recorder = Record {
         point,
         tape: std::cell::RefCell::new(vec![]),
     };
-    directional(&recorder, fields, &Fields::from_array([0.; 16]))?;
+    directional(&recorder, fields, &Fields::from_array([T::ZERO; 16]))?;
     Ok(recorder.tape.into_inner())
 }
 
 /// [`directional`] with the point function's Hessians replayed from `tape` ([`record`] at the
 /// same `fields`): the same numbers, with no evaluation of the point function's second partials.
-pub fn directional_replayed<P: CollinearPoint>(
+pub fn directional_replayed<T: PointReal, P: CollinearPoint<T>>(
     point: &P,
-    tape: &[f64],
-    fields: &Fields,
-    change: &Fields,
-) -> Result<(Partials, Partials)> {
+    tape: &[T],
+    fields: &Fields<T>,
+    change: &Fields<T>,
+) -> Result<(Partials<T>, Partials<T>)> {
     let replay = Replay {
         point,
         tape,
@@ -1793,7 +1828,7 @@ mod tests {
         // An exact zero density (`n = |m| = 0`) is the rounded branch: zero value, indicator one.
         let (np, nm, ip, im) = frame(0., 0.);
         assert_eq!((np, nm, ip, im), (0., 0., 1., 1.));
-        let (np, nm, ip, im) = frame(Dual { v: 0., t: 0.7 }, Dual { v: 0., t: 0.2 });
+        let (np, nm, ip, im) = frame(Dual::<f64> { v: 0., t: 0.7 }, Dual { v: 0., t: 0.2 });
         assert_eq!((np.v, nm.v, ip, im), (0., 0., 1., 1.));
         assert!(np.t.is_finite() && nm.t.is_finite());
     }

@@ -228,7 +228,7 @@ pub(crate) fn reciprocal(c: &Crystal, fft: &mut GridFft, input: &[f64]) -> Resul
 
 /// The reciprocal-space samples of a real field of the grid, with the crystal's phase and the
 /// volume element.
-fn reciprocal_in<R: PeriodicReal>(
+pub(crate) fn reciprocal_in<R: PeriodicReal>(
     c: &Crystal<R>,
     fft: &mut Fft3<R>,
     input: &[R],
@@ -402,7 +402,10 @@ pub(crate) fn electrostatic_energy_in<R: PeriodicReal>(
     let h = c.channels;
     let volume = R::constant(n as f64) * R::constant(c.grid.index.dv());
     let half = R::constant(0.5);
-    let mut energy = c.eion + c.ion_constant;
+    // The energy is a sum over the grid of terms of both signs with partial sums far above the
+    // result: at float32 the accumulator keeps the rounding of every addition (float64: the same
+    // bits as adding in order).
+    let mut energy = mandacaru_math::Accumulator::new(c.eion + c.ion_constant);
     let rho = reciprocal_in(c, fft, rho)?;
     let mut hats = c.context.allocate::<Complex<R>>(n)?;
     let mut staged = c.context.allocate::<Complex<R>>(n)?;
@@ -413,21 +416,25 @@ pub(crate) fn electrostatic_energy_in<R: PeriodicReal>(
         }
     }
     for k in 0..n {
-        energy += c.kernel.as_slice()[k]
-            * (half * rho.as_slice()[k].norm_sqr()
-                + (rho.as_slice()[k].conj() * (hats.as_slice()[k] + c.ion.as_slice()[k])).re)
-            / volume;
+        energy.add(
+            c.kernel.as_slice()[k]
+                * (half * rho.as_slice()[k].norm_sqr()
+                    + (rho.as_slice()[k].conj() * (hats.as_slice()[k] + c.ion.as_slice()[k])).re)
+                / volume,
+        );
     }
     for a in 0..h {
         let uq = (0..h)
             .map(|b| c.u.as_slice()[a * h + b] * q[b])
             .sum::<Complex<R>>();
-        energy += (q[a].conj().scale(half) * uq
-            + q[a].conj() * c.uion.as_slice()[a]
-            + q[a] * c.linear.as_slice()[a])
-            .re;
+        energy.add(
+            (q[a].conj().scale(half) * uq
+                + q[a].conj() * c.uion.as_slice()[a]
+                + q[a] * c.linear.as_slice()[a])
+                .re,
+        );
     }
-    Ok(energy)
+    Ok(energy.total())
 }
 
 pub(crate) fn electrostatic_energy(
@@ -586,6 +593,18 @@ pub(crate) fn exchange_correlation(
         return crate::spinor::exchange_correlation_with(c, fft.as_ref(), rho, tau);
     }
     crate::fields::evaluate_with(c, fft.as_ref(), rho, tau, c.spins)
+}
+/// [`exchange_correlation`] in the scalar `R` of the crystal.
+pub(crate) fn exchange_correlation_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    tau: Option<&[R]>,
+) -> Result<crate::fields::Terms<R>> {
+    if c.spinor {
+        return crate::spinor::exchange_correlation_in(c, fft, rho, tau);
+    }
+    crate::fields::evaluate_in(c, fft, rho, tau, c.spins)
 }
 pub(crate) struct LocalPotential<R = f64> {
     pub(crate) local: Buffer<R>,

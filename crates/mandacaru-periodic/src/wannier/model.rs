@@ -5,9 +5,12 @@ use super::{
     sampling::{self, Augmentation, Frame, Trial},
     Localization as ObjectiveMode, Localized, Matrix, Options,
 };
-use crate::{bloch_mesh::MeshIndex, Crystal, PeriodicResult};
-use mandacaru_math::{linalg::eigen, product, Buffer, Context, Result, C64};
+use crate::{bloch_mesh::MeshIndex, real::PeriodicReal, Crystal, PeriodicResult};
+use mandacaru_math::{
+    archive::Scalar, linalg::eigen, product, raised_tolerance, Buffer, Context, Real, Result, C64,
+};
 use nalgebra::{DVector, Matrix3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 pub struct Windows {
@@ -37,9 +40,9 @@ pub struct Hoppings {
     pub values: Buffer<C64>,
     pub functions: usize,
 }
-pub struct Localization<'a> {
+pub struct Localization<'a, R: PeriodicReal = f64> {
     pub size: [usize; 3],
-    pub augmentation: &'a Augmentation<'a>,
+    pub augmentation: &'a Augmentation<'a, R>,
     pub trials: &'a [Trial],
     pub windows: Option<&'a Windows>,
     /// Reciprocal lattice vectors `G_j` as columns (1/Bohr).
@@ -47,34 +50,44 @@ pub struct Localization<'a> {
     /// Refuse a subspace with a Chern number ([`super::chern_guard`]) before localizing it.
     pub chern_guard: bool,
     /// Atom partition + `(S_k, S_k^{-1/2})` metrics per mesh point when using `Populations`.
-    pub populations: Option<(&'a AtomPartition, &'a [(Matrix, Matrix)])>,
+    pub populations: Option<(&'a AtomPartition, &'a [(Matrix<R>, Matrix<R>)])>,
 }
 
 /// Rectangular polar factor, with explicit rank validation. Singular trials
 /// must be repaired by the caller rather than inventing missing columns.
-pub fn polar(a: &Matrix) -> Result<Matrix> {
+pub fn polar<R: Real>(a: &Matrix<R>) -> Result<Matrix<R>> {
     if a.nrows() < a.ncols() || a.ncols() == 0 {
         return Err(invalid("invalid Wannier trial projection shape"));
     }
     let (s, u) = eigen(a.adjoint() * a)?;
-    if s[0] <= 1e-12 * s[s.len() - 1].max(1.) {
+    // `1e-12` of the largest squared singular value at float64, raised to what the arithmetic
+    // resolves at another precision.
+    let largest = s[s.len() - 1];
+    let largest = if largest > R::ONE { largest } else { R::ONE };
+    if s[0] <= raised_tolerance::<R>(1e-12, 64) * largest {
         return Err(invalid("Wannier trial projections are rank deficient"));
     }
     Ok(a * &u
-        * Matrix::from_diagonal(&DVector::from_iterator(
+        * Matrix::<R>::from_diagonal(&DVector::from_iterator(
             s.len(),
-            s.iter().map(|x| C64::new(1. / x.sqrt(), 0.)),
+            s.iter().map(|x| Complex::new(R::ONE / x.root(), R::ZERO)),
         ))
         * u.adjoint())
 }
 
-pub fn localize_channel(
-    c: &Crystal,
-    state: &PeriodicResult,
-    frames: Vec<Frame>,
-    settings: Localization<'_>,
+/// One spin channel's localization in the scalar `R` of the calculation, stored as the float64
+/// channel the results report. The tight-binding tables built from the localized gauge
+/// (`H(R)`, `A(R)`, the interpolation model) are assembled from the reported values.
+pub fn localize_channel<R: PeriodicReal>(
+    c: &Crystal<R>,
+    state: &PeriodicResult<R>,
+    frames: Vec<Frame<R>>,
+    settings: Localization<'_, R>,
     options: &Options,
-) -> Result<Channel> {
+) -> Result<Channel>
+where
+    Complex<R>: Scalar,
+{
     let Localization {
         size,
         augmentation,
@@ -113,10 +126,10 @@ pub fn localize_channel(
             frames
                 .iter()
                 .flat_map(|f| {
-                    f.energies
-                        .as_slice()
-                        .iter()
-                        .map(move |e| u8::from(*e >= window[0] && *e <= window[1]))
+                    f.energies.as_slice().iter().map(move |e| {
+                        let e = e.report();
+                        u8::from(e >= window[0] && e <= window[1])
+                    })
                 })
                 .collect::<Vec<_>>()
         };
@@ -142,7 +155,15 @@ pub fn localize_channel(
             .zip(&projections)
             .map(|(s, a)| polar(&(s.adjoint() * a)).map(|u| s * u))
             .collect::<Result<Vec<_>>>()?;
-        (initial, selected.history.clone(), selected.converged)
+        (
+            initial,
+            selected
+                .history
+                .iter()
+                .map(|h| h.report())
+                .collect::<Vec<f64>>(),
+            selected.converged,
+        )
     } else {
         if functions != mesh.bands {
             return Err(invalid("isolated Wannier groups need one trial per selected band; use energy windows to disentangle"));
@@ -158,7 +179,7 @@ pub fn localize_channel(
         let index = MeshIndex::new(size, [0.; 3])?;
         let mut along = Vec::with_capacity(frames.len());
         for k in 0..frames.len() {
-            let mut row: [Option<Matrix>; 3] = [None, None, None];
+            let mut row: [Option<Matrix<R>>; 3] = [None, None, None];
             for (j, slot) in row.iter_mut().enumerate() {
                 if size[j] < 2 {
                     continue;
@@ -172,15 +193,18 @@ pub fn localize_channel(
         }
         super::chern_guard(&index, &along)?;
     }
-    let centers = trials.iter().map(|t| t.center).collect::<Vec<_>>();
+    let centers = trials
+        .iter()
+        .map(|t| t.center.map(R::constant))
+        .collect::<Vec<_>>();
     let pop_mesh = match options.localization {
         ObjectiveMode::Spread => None,
         ObjectiveMode::Populations { scheme, exponent } => {
             let (partition, metrics) = populations.ok_or_else(|| {
                 invalid("Pipek-Mezey localization requires AO overlaps and atom partition")
             })?;
-            let coeffs: Vec<&Matrix> = frames.iter().map(|f| &f.coefficients).collect();
-            let metric_refs: Vec<(&Matrix, &Matrix)> =
+            let coeffs: Vec<&Matrix<R>> = frames.iter().map(|f| &f.coefficients).collect();
+            let metric_refs: Vec<(&Matrix<R>, &Matrix<R>)> =
                 metrics.iter().map(|(s, lowdin)| (s, lowdin)).collect();
             Some(PopulationMesh::new(
                 size,
@@ -205,23 +229,28 @@ pub fn localize_channel(
     let mesh_vectors = mesh.vectors.as_slice().to_vec();
     let mesh_weights = mesh.weights.as_slice().to_vec();
     let _rot_work = ctx.reserve(product(&[frames.len(), nb, functions, functions, 16])?)?;
+    let widen = |m: &Matrix<R>| {
+        Matrix::<f64>::from_fn(m.nrows(), m.ncols(), |i, j| {
+            C64::new(m[(i, j)].re.report(), m[(i, j)].im.report())
+        })
+    };
     let mut rotated_links = Vec::with_capacity(frames.len() * nb);
     for k in 0..frames.len() {
         for b in 0..nb {
-            rotated_links.push(mesh.rotated(ctx, &localized.gauge, k, b)?);
+            rotated_links.push(widen(&mesh.rotated(ctx, &localized.gauge, k, b)?));
         }
     }
     drop(mesh);
     // <w_n0|g_m> = (1/N) sum_k (U_k^+ A_k)_nm, A_k the projections of the Bloch states on the
     // Bloch sums of the trials (both normalized).
-    let mut overlap = Matrix::zeros(functions, trials.len());
+    let mut overlap = Matrix::<R>::zeros(functions, trials.len());
     for (gauge, projection) in localized.gauge.iter().zip(&projections) {
         overlap += gauge.adjoint() * projection;
     }
     let trial_weights = overlap
         .transpose()
         .iter()
-        .map(|v| v.norm_sqr() / (frames.len() * frames.len()) as f64)
+        .map(|v| (v.norm_sqr() / R::constant((frames.len() * frames.len()) as f64)).report())
         .collect();
     let n = product(&size)?;
     let count = product(&[n, functions, functions])?;
@@ -229,27 +258,36 @@ pub fn localize_channel(
     let mut rho = ctx.allocate::<C64>(count)?;
     for (k, (frame, gauge)) in frames.iter().zip(&localized.gauge).enumerate() {
         let h = gauge.adjoint()
-            * Matrix::from_diagonal(&DVector::from_iterator(
+            * Matrix::<R>::from_diagonal(&DVector::from_iterator(
                 frame.energies.as_slice().len(),
-                frame.energies.as_slice().iter().map(|e| C64::new(*e, 0.)),
+                frame
+                    .energies
+                    .as_slice()
+                    .iter()
+                    .map(|e| Complex::new(*e, R::ZERO)),
             ))
             * gauge;
+        let fermi = state.fermi.report();
         let occupations = frame
             .energies
             .as_slice()
             .iter()
             .map(|e| {
-                C64::new(
-                    c.degeneracy()
-                        * state
-                            .options
-                            .smearing
-                            .occupation((*e - state.fermi) / state.options.width),
-                    0.,
+                Complex::new(
+                    R::constant(
+                        c.degeneracy()
+                            * state
+                                .options
+                                .smearing
+                                .occupation((e.report() - fermi) / state.options.width),
+                    ),
+                    R::ZERO,
                 )
             })
             .collect::<Vec<_>>();
-        let d = gauge.adjoint() * Matrix::from_diagonal(&DVector::from_vec(occupations)) * gauge;
+        let d =
+            gauge.adjoint() * Matrix::<R>::from_diagonal(&DVector::from_vec(occupations)) * gauge;
+        let (h, d) = (widen(&h), widen(&d));
         for i in 0..functions {
             for j in 0..functions {
                 hk.as_mut_slice()[(k * functions + i) * functions + j] = h[(i, j)];
@@ -257,6 +295,12 @@ pub fn localize_channel(
             }
         }
     }
+    // The localization is reported: the tables below are assembled from its float64 values.
+    let localized = localized.reported(ctx)?;
+    let frames = frames
+        .into_iter()
+        .map(|f| f.widened(ctx))
+        .collect::<Result<Vec<_>>>()?;
     let hamiltonian_bvk = fourier_blocks(ctx, size, functions, hk.as_slice())?;
     let density_bvk = fourier_blocks(ctx, size, functions, rho.as_slice())?;
     let subspace_electrons: f64 = (0..functions)
@@ -370,7 +414,7 @@ impl Hoppings {
         let _work = ctx.reserve(product(&[self.functions, self.functions, 16, 8])?)?;
         let mut out = ctx.allocate::<f64>(product(&[kpoints.len(), self.functions])?)?;
         for (k, point) in kpoints.iter().enumerate() {
-            let mut h = Matrix::zeros(self.functions, self.functions);
+            let mut h = Matrix::<f64>::zeros(self.functions, self.functions);
             for (r, vector) in self.vectors.as_slice().iter().enumerate() {
                 let phase = C64::from_polar(
                     1.,

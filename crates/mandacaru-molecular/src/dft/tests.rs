@@ -1,5 +1,5 @@
 use super::*;
-use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 #[test]
 fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
     use crate::{integrals::MolecularCorrections, integrals::PawKohnSham};
@@ -38,7 +38,7 @@ fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
             tau.as_mut_slice()[k] = 0.5 * r2 * core.as_slice()[k];
         }
         let one = DMatrix::from_row_slice(m, m, &[0.1, 0.03, 0.03, -0.2]);
-        integrals.corrections = Some(MolecularCorrections {
+        integrals.corrections = Some(Arc::new(MolecularCorrections {
             external: ctx.allocate(n).unwrap(),
             overlap: DMatrix::zeros(m, m),
             potential: DMatrix::zeros(m, m),
@@ -63,7 +63,7 @@ fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
                 relativistic_exchange: true,
                 memory: ctx.reserve(32).unwrap(),
             }),
-        });
+        }));
         let h = Matrix::from_fn(m, m, |a, b| {
             C64::new(integrals.one.as_slice()[a * m + b] + one[(a, b)], 0.)
         });

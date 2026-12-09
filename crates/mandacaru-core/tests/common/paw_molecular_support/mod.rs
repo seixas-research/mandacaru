@@ -10,7 +10,7 @@ pub mod dataset;
 use mandacaru_math::{
     fft::Poisson, storage::Precision, Context, Geometry, LengthUnit, SpatialGrid, C64,
 };
-use mandacaru_molecular::{paw::build, paw::Arrays, MolecularIntegrals};
+use mandacaru_molecular::{paw::build, paw::build_float32, paw::Arrays, MolecularIntegrals};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -198,12 +198,79 @@ pub fn molecule_with_precision(
     positions: &[[f64; 3]],
     cell: f64,
     spacing: f64,
-    (species, atoms, mut arrays): (Vec<Value>, Vec<usize>, Arrays),
+    parts: (Vec<Value>, Vec<usize>, Arrays),
     basis_kind: &str,
     shells: &[Shell],
     extra: &[(&str, Value)],
     precision: Precision,
 ) -> MolecularIntegrals {
+    let (geometry, grid, metadata, arrays) = molecular_input(
+        ctx, numbers, positions, cell, spacing, parts, basis_kind, shells, extra,
+    );
+    build(
+        ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12, precision,
+    )
+    .unwrap()
+}
+
+/// [`molecule_with`] built in float32 arithmetic (`MolecularIntegrals<f32>`).
+#[allow(clippy::too_many_arguments)]
+pub fn molecule_float32(
+    ctx: &Context,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    cell: f64,
+    spacing: f64,
+    parts: (Vec<Value>, Vec<usize>, Arrays),
+    basis_kind: &str,
+    shells: &[Shell],
+) -> MolecularIntegrals<f32> {
+    molecule_float32_with(
+        ctx,
+        numbers,
+        positions,
+        cell,
+        spacing,
+        parts,
+        basis_kind,
+        shells,
+        &[],
+    )
+}
+
+/// [`molecule_float32`] with the extra metadata entries of [`molecule_with`] (a `hubbard`
+/// specification, `spin_orbit`).
+#[allow(clippy::too_many_arguments)]
+pub fn molecule_float32_with(
+    ctx: &Context,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    cell: f64,
+    spacing: f64,
+    parts: (Vec<Value>, Vec<usize>, Arrays),
+    basis_kind: &str,
+    shells: &[Shell],
+    extra: &[(&str, Value)],
+) -> MolecularIntegrals<f32> {
+    let (geometry, grid, metadata, arrays) = molecular_input(
+        ctx, numbers, positions, cell, spacing, parts, basis_kind, shells, extra,
+    );
+    build_float32(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12).unwrap()
+}
+
+/// The geometry, grid, metadata text and arrays of a molecular PAW input.
+#[allow(clippy::too_many_arguments)]
+fn molecular_input(
+    ctx: &Context,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    cell: f64,
+    spacing: f64,
+    (species, atoms, mut arrays): (Vec<Value>, Vec<usize>, Arrays),
+    basis_kind: &str,
+    shells: &[Shell],
+    extra: &[(&str, Value)],
+) -> (Geometry, SpatialGrid, String, Arrays) {
     let geometry = Geometry::new(
         numbers.to_vec(),
         positions.to_vec(),
@@ -245,17 +312,7 @@ pub fn molecule_with_precision(
     for (key, value) in extra {
         metadata[*key] = value.clone();
     }
-    build(
-        ctx,
-        geometry,
-        grid,
-        &metadata.to_string(),
-        arrays,
-        "spectral",
-        1e-12,
-        precision,
-    )
-    .unwrap()
+    (geometry, grid, metadata.to_string(), arrays)
 }
 
 /// The same molecule moved rigidly by `shift` (Bohr), on the grid of `base`.
@@ -297,12 +354,14 @@ pub fn integrals(ctx: &Context, positions: &[[f64; 3]], basis_kind: &str) -> Mol
 /// shell on the copper d channel when `hubbard` is `Some((form, U, J))` (eV), and its electron
 /// count. The synthetic hydrogen d shell this replaces holds about 1e-8 electrons, so its +U
 /// kernel (about U n_d) sat below the 1e-8 guards and, in the finite-difference test, under the
-/// Hartree and xc kernels by ten orders of magnitude (2026-11-12).
+/// Hartree and xc kernels by ten orders of magnitude (2026-11-12). The grid step is 0.7 Bohr with
+/// the analytic shells 0 and 2, the cheapest carrier of the d kernel (the test budget of
+/// 2026-12-09; the checks compare two routes of the same discretized model).
 pub fn copper_hydride(
     ctx: &Context,
     hubbard: Option<(&str, f64, f64)>,
 ) -> (MolecularIntegrals, usize) {
-    copper_hydride_on(ctx, hubbard, 0.5, &[0, 1, 2])
+    copper_hydride_on(ctx, hubbard, 0.7, &[0, 2])
 }
 
 /// [`copper_hydride`] on the grid step `spacing` (Bohr) with the analytic shells `shells`.

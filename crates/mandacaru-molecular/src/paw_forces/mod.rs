@@ -22,7 +22,8 @@
 //! own. [`Use::MolecularForce`] owns whether a request with a hybrid reaches this contraction
 //! (`models::hubbard_request::check_scope`).
 use super::{
-    dft, forces::Gradient, integrals::laplacian_of, invalid, scf, MeanField, MolecularIntegrals,
+    dft, forces::Gradient, integrals::laplacian_of, invalid, real::MolecularReal, scf, MeanField,
+    MolecularIntegrals,
 };
 use crate::{paw::gradient::GridState, paw::gradient::Occupied};
 use mandacaru_math::fft::Poisson;
@@ -31,6 +32,7 @@ use mandacaru_models::hubbard_request::Use;
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::xc;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 mod densities;
 mod frame;
@@ -39,19 +41,21 @@ mod spinor_hartree_fock;
 mod terms;
 
 pub use densities::PreparedFixedDensity;
+pub(crate) use frame::stationarity_limit;
 
-/// The frozen description of a converged state that the force contraction consumes.
-pub(crate) struct Frozen {
+/// The frozen description of a converged state that the force contraction consumes, in the
+/// scalar of the calculation.
+pub(crate) struct Frozen<R: MolecularReal = f64> {
     pub functional: Option<String>,
     pub unrestricted: bool,
     pub hf: bool,
     /// The valence spin densities on the grid (two blocks).
-    pub valence: mandacaru_math::Buffer<f64>,
+    pub valence: mandacaru_math::Buffer<R>,
     /// The Hartree potential of their sum.
-    pub hartree: mandacaru_math::Buffer<f64>,
+    pub hartree: mandacaru_math::Buffer<R>,
     /// The exchange-correlation terms (potentials per spin channel) of a Kohn-Sham state.
-    pub xc: Option<mandacaru_models::xc::Xc>,
-    pub orbitals: Vec<Occupied>,
+    pub xc: Option<mandacaru_models::xc::Xc<R>>,
+    pub orbitals: Vec<Occupied<R>>,
     pub stationarity: f64,
     /// Whether the contraction includes the exact exchange of `orbitals` (a hybrid's, or Hartree-Fock's pairs). A spinor state
     /// contracts its own ([`MolecularIntegrals::spinor_exchange_terms`]): its pseudo-orbitals
@@ -131,8 +135,10 @@ impl MolecularIntegrals {
             self.contract_frozen(frozen, setup)
         })
     }
+}
 
-    pub(super) fn paw_gradient(&self, state: &MeanField) -> Result<Gradient> {
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    pub(super) fn paw_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         let m = self.m();
         let setup = self.paw_setup.as_ref().ok_or_else(|| {
             invalid("forces need a PAW setup that rebuilds its geometry; custom molecular corrections have none")
@@ -161,13 +167,17 @@ impl MolecularIntegrals {
         if state
             .densities
             .iter()
-            .any(|d| d.iter().any(|v| v.im.abs() > 1e-12))
+            .any(|d| d.iter().any(|v| v.im.mag() > R::constant(1e-12)))
         {
             return Err(invalid("PAW forces require real collinear densities"));
         }
         self.context.run(|| self.analytic_gradient(state, setup))
     }
-    fn analytic_gradient(&self, state: &MeanField, setup: &crate::paw::Setup) -> Result<Gradient> {
+    fn analytic_gradient(
+        &self,
+        state: &MeanField<R>,
+        setup: &crate::paw::Setup,
+    ) -> Result<Gradient<R>> {
         let stage = self.context.stage("force frozen state");
         let frozen = self.freeze(state)?;
         drop(stage);
@@ -178,7 +188,7 @@ impl MolecularIntegrals {
     /// the converged densities, its occupied orbitals (with their density and W roles) and its
     /// stationarity. A spinor state builds the same description its own way
     /// (`molecular::spinor_dft`).
-    fn freeze(&self, state: &MeanField) -> Result<Frozen> {
+    fn freeze(&self, state: &MeanField<R>) -> Result<Frozen<R>> {
         if let Some(name) = state.functional.as_deref() {
             self.require_hubbard_scope(name, Use::MolecularForce)?;
         }
@@ -187,40 +197,49 @@ impl MolecularIntegrals {
         let atoms = self.geometry.numbers().len();
         let _workspace = ctx.reserve(product(&[3 * atoms, 64])?)?;
         // The Fock matrices and grid potentials of the converged densities.
-        let (fock, valence, hartree, xc, reference) = if let Some(name) =
-            state.functional.as_deref()
-        {
-            let (fock, fields, energy) = dft::response_with_energy(self, &state.densities, name)?;
-            (
-                fock,
-                fields.valence,
-                fields.hartree,
-                Some(fields.terms),
-                energy,
-            )
-        } else {
-            let (core, fock) = self.hartree_fock_operators(state.method, &state.densities)?;
-            let energy = scf::energy(&state.densities, &fock, &core, state.method);
-            let valence = dft::grid_densities(self, &state.densities)?;
-            // Only Hartree-Fock solves here: a Kohn-Sham state's potentials come with its fields.
-            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
-            let mut source = ctx.allocate::<C64>(n)?;
-            let mut solved = ctx.allocate::<C64>(n)?;
-            for k in 0..n {
-                source.as_mut_slice()[k] =
-                    C64::new(valence.as_slice()[k] + valence.as_slice()[n + k], 0.);
-            }
-            poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
-            let mut hartree = ctx.allocate::<f64>(n)?;
-            for (to, from) in hartree.as_mut_slice().iter_mut().zip(solved.as_slice()) {
-                *to = from.re;
-            }
-            (fock, valence, hartree, None, energy)
-        };
-        if (reference - state.electronic_energy).abs() > 1e-7 {
-            return Err(invalid(
-                "the SCF state does not reproduce its energy on these integrals; it was not computed with them",
-            ));
+        let (fock, valence, hartree, xc, reference) =
+            if let Some(name) = state.functional.as_deref() {
+                let response = dft::kohn_sham_response(self, &state.densities, name)?;
+                (
+                    response.fock,
+                    response.valence,
+                    response.hartree,
+                    Some(response.terms),
+                    response.energy,
+                )
+            } else {
+                let (core, fock) = self.hartree_fock_operators(state.method, &state.densities)?;
+                let energy = scf::energy(&state.densities, &fock, &core, state.method);
+                let valence = dft::grid_densities(self, &state.densities)?;
+                // Only Hartree-Fock solves here: a Kohn-Sham state's potentials come with its fields.
+                let mut poisson = Poisson::<R>::isolated(ctx, &self.grid)?;
+                let mut source = ctx.allocate::<Complex<R>>(n)?;
+                let mut solved = ctx.allocate::<Complex<R>>(n)?;
+                for k in 0..n {
+                    source.as_mut_slice()[k] =
+                        Complex::new(valence.as_slice()[k] + valence.as_slice()[n + k], R::ZERO);
+                }
+                poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
+                let mut hartree = ctx.allocate::<R>(n)?;
+                for (to, from) in hartree.as_mut_slice().iter_mut().zip(solved.as_slice()) {
+                    *to = from.re;
+                }
+                (fock, valence, hartree, None, energy)
+            };
+        // The energy of the state is reproduced to what its precision resolves in an energy:
+        // 1e-7 Hartree, or the scalar's agreement of two evaluations of one state's energy at
+        // the size of the energy ([`MolecularReal::STATE_ENERGY_ULPS`]).
+        let agreement = R::constant(1e-7)
+            .larger(self.state_energy_resolution() * state.electronic_energy.mag().larger(R::ONE));
+        if (reference - state.electronic_energy).mag() > agreement {
+            return Err(invalid(format!(
+                "the SCF state does not reproduce its energy on these integrals; it was not \
+                 computed with them (the state's {:.10e} Ha, these integrals' {:.10e} Ha, \
+                 agreement asked {:.3e} Ha)",
+                state.electronic_energy.widen(),
+                reference.widen(),
+                agreement.widen()
+            )));
         }
         let frame = frame::occupied(self, state, &fock)?;
         Ok(Frozen {
@@ -240,9 +259,9 @@ impl MolecularIntegrals {
     /// The force contraction of a frozen description.
     pub(crate) fn contract_frozen(
         &self,
-        frozen: Frozen,
+        frozen: Frozen<R>,
         setup: &crate::paw::Setup,
-    ) -> Result<Gradient> {
+    ) -> Result<Gradient<R>> {
         self.contract_frozen_with(frozen, setup, vec![])
     }
 
@@ -250,10 +269,10 @@ impl MolecularIntegrals {
     /// state's), summed with the rest through the term loop (`terms`).
     pub(crate) fn contract_frozen_with(
         &self,
-        frozen: Frozen,
+        frozen: Frozen<R>,
         setup: &crate::paw::Setup,
-        extra: Vec<(&'static str, Vec<f64>)>,
-    ) -> Result<Gradient> {
+        extra: Vec<(&'static str, Vec<R>)>,
+    ) -> Result<Gradient<R>> {
         let ctx = &self.context;
         let n = self.grid.index.points();
         let atoms = self.geometry.numbers().len();
@@ -276,11 +295,11 @@ impl MolecularIntegrals {
             stationarity,
         };
         let nocc = frame.orbitals.len();
-        let occupied: &[Occupied] = &frame.orbitals;
+        let occupied: &[Occupied<R>] = &frame.orbitals;
         let _orbital_memory = ctx.reserve(product(&[nocc.max(1), n, 8, 2])?)?;
         let stage = ctx.stage("force orbitals on grid");
         let psi = self.on_grid(occupied)?;
-        let mut rho = ctx.allocate::<f64>(n)?;
+        let mut rho = ctx.allocate::<R>(n)?;
         for k in 0..n {
             rho.as_mut_slice()[k] = valence.as_slice()[k] + valence.as_slice()[n + k];
         }
@@ -303,8 +322,8 @@ impl MolecularIntegrals {
             .ok_or_else(|| invalid("PAW forces need the PAW corrections"))?;
         let stage = ctx.stage("force grid actions");
         let points = grid::points(self)?;
-        let mut terms: Vec<(&'static str, Vec<f64>)> = Vec::new();
-        let mut kinetic_action = ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?;
+        let mut terms: Vec<(&'static str, Vec<R>)> = Vec::new();
+        let mut kinetic_action = ctx.allocate::<R>(product(&[nocc.max(1), n])?)?;
         for i in 0..nocc {
             let lap = laplacian_of(
                 ctx,
@@ -313,7 +332,7 @@ impl MolecularIntegrals {
                 &psi.as_slice()[i * n..(i + 1) * n],
             )?;
             for k in 0..n {
-                kinetic_action.as_mut_slice()[i * n + k] = -0.5 * lap.as_slice()[k];
+                kinetic_action.as_mut_slice()[i * n + k] = R::constant(-0.5) * lap.as_slice()[k];
             }
         }
         let coulomb = response.coulomb_potential()?;
@@ -321,7 +340,7 @@ impl MolecularIntegrals {
         let mut xc_tau_action = None;
         if let Some(fields) = xc.as_ref() {
             if let Some(tau) = fields.tau_potentials.as_ref() {
-                let mut action = ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?;
+                let mut action = ctx.allocate::<R>(product(&[nocc.max(1), n])?)?;
                 kinetic_density_action(
                     self,
                     occupied,
@@ -332,7 +351,7 @@ impl MolecularIntegrals {
                 xc_tau_action = Some(action);
             }
             if let Some(flux) = fields.gradient_potentials.as_ref() {
-                let mut action = ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?;
+                let mut action = ctx.allocate::<R>(product(&[nocc.max(1), n])?)?;
                 density_gradient_action(
                     self,
                     occupied,
@@ -388,11 +407,11 @@ impl MolecularIntegrals {
             _ => None,
         };
         let mut action = if hf || hybrid.is_some() {
-            ctx.allocate::<f64>(product(&[nocc.max(1), n])?)?
+            ctx.allocate::<R>(product(&[nocc.max(1), n])?)?
         } else {
-            ctx.allocate::<f64>(0)?
+            ctx.allocate::<R>(0)?
         };
-        let contract = |name: &'static str, action: &Buffer<f64>| {
+        let contract = |name: &'static str, action: &Buffer<R>| {
             (
                 name,
                 grid::contract(self, occupied, points.as_slice(), action.as_slice()),
@@ -401,7 +420,7 @@ impl MolecularIntegrals {
         if hf && exact_exchange {
             // The solver exists only for the exact exchange of Hartree-Fock, once the grid
             // potentials of the other terms are gone.
-            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
+            let mut poisson = Poisson::<R>::isolated(ctx, &self.grid)?;
             contract_exchange(self, occupied, psi.as_slice(), &mut poisson, &mut action)?;
             terms.push(contract("exchange/basis", &action));
             let compensation = response.exchange_action()?;
@@ -411,10 +430,10 @@ impl MolecularIntegrals {
             .map(|(omega, fraction)| response.hybrid(omega, fraction, frozen_unrestricted))
             .transpose()?;
         if let (Some((omega, fraction)), Some(screened)) = (hybrid, screened.as_ref()) {
-            let mut solver = Poisson::screened(ctx, &self.grid, omega)?;
+            let mut solver = Poisson::<R>::screened(ctx, &self.grid, omega)?;
             contract_exchange(self, occupied, psi.as_slice(), &mut solver, &mut action)?;
             for v in action.as_mut_slice() {
-                *v *= fraction;
+                *v *= R::constant(fraction);
             }
             terms.push(contract("hybrid_grid/basis", &action));
             let compensation = screened.exchange_action()?;
@@ -460,7 +479,7 @@ impl MolecularIntegrals {
             },
             terms,
         )?;
-        let mut total = ctx.allocate::<f64>(3 * atoms)?;
+        let mut total = ctx.allocate::<R>(3 * atoms)?;
         let mut named = Vec::new();
         for name in order {
             let at = claimed
@@ -469,9 +488,9 @@ impl MolecularIntegrals {
                 .ok_or_else(|| invalid(format!("the force piece {name} was not emitted")))?;
             let (name, values) = claimed.remove(at);
             for (t, v) in total.as_mut_slice().iter_mut().zip(&values) {
-                *t += v;
+                *t += *v;
             }
-            let mut buffer = ctx.allocate::<f64>(3 * atoms)?;
+            let mut buffer = ctx.allocate::<R>(3 * atoms)?;
             buffer.as_mut_slice().copy_from_slice(&values);
             named.push((name, buffer));
         }
@@ -489,30 +508,33 @@ impl MolecularIntegrals {
     }
 }
 
-impl MolecularIntegrals {
-    /// The occupied orbitals on the grid, from the stored samples (`occupied.len() x n`).
-    pub(crate) fn on_grid(&self, occupied: &[Occupied]) -> Result<Buffer<f64>> {
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The occupied orbitals on the grid, from the stored samples (`occupied.len() x n`), in the
+    /// scalar of the calculation: each stored row is read as `R` once and accumulated in it.
+    pub(crate) fn on_grid(&self, occupied: &[Occupied<R>]) -> Result<Buffer<R>> {
         let (ctx, n, m) = (&self.context, self.grid.index.points(), self.m());
-        let mut psi = ctx.allocate::<f64>(product(&[occupied.len().max(1), n])?)?;
-        psi.as_mut_slice().fill(0.);
-        let mut row = ctx.allocate::<f64>(n)?;
+        let mut psi = ctx.allocate::<R>(product(&[occupied.len().max(1), n])?)?;
+        psi.as_mut_slice().fill(R::ZERO);
+        let mut row = ctx.allocate::<R>(n)?;
         for a in 0..m {
-            self.samples.widen_range(a * n, row.as_mut_slice())?;
+            self.samples.read_range(a * n, row.as_mut_slice())?;
             for (i, o) in occupied.iter().enumerate() {
                 let c = o.ao[a];
-                if c != 0. {
+                if c != R::ZERO {
                     for (to, from) in psi.as_mut_slice()[i * n..(i + 1) * n]
                         .iter_mut()
                         .zip(row.as_slice())
                     {
-                        *to += c * from;
+                        *to += c * *from;
                     }
                 }
             }
         }
         Ok(psi)
     }
+}
 
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The explicit derivative of a screened hybrid's exact exchange (`omega`, `fraction`) of a
     /// spinor state of unit occupations, `spinors[i] = [c_i,up, c_i,dn]` in the atomic-orbital
     /// basis: [`crate::paw::Setup::spinor_hybrid`] on the four real
@@ -520,10 +542,10 @@ impl MolecularIntegrals {
     pub(crate) fn spinor_exchange_terms(
         &self,
         setup: &crate::paw::Setup,
-        spinors: &[[Vec<C64>; 2]],
+        spinors: &[[Vec<Complex<R>>; 2]],
         omega: f64,
         fraction: f64,
-    ) -> Result<Vec<(&'static str, Vec<f64>)>> {
+    ) -> Result<Vec<(&'static str, Vec<R>)>> {
         self.spinor_exchange_terms_coupled(setup, spinors, omega, fraction, None)
     }
 
@@ -532,14 +554,14 @@ impl MolecularIntegrals {
     pub(crate) fn spinor_coupled_exchange_gradient(
         &self,
         setup: &crate::paw::Setup,
-        spinors: &[[Vec<C64>; 2]],
+        spinors: &[[Vec<Complex<R>>; 2]],
         couplings: &DMatrix<f64>,
         omega: f64,
         fraction: f64,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Vec<R>> {
         let terms =
             self.spinor_exchange_terms_coupled(setup, spinors, omega, fraction, Some(couplings))?;
-        let mut total = vec![0.; 3 * self.geometry.numbers().len()];
+        let mut total = vec![R::ZERO; 3 * self.geometry.numbers().len()];
         for (_, part) in terms {
             for (t, v) in total.iter_mut().zip(part) {
                 *t += v;
@@ -551,17 +573,17 @@ impl MolecularIntegrals {
     fn spinor_exchange_terms_coupled(
         &self,
         setup: &crate::paw::Setup,
-        spinors: &[[Vec<C64>; 2]],
+        spinors: &[[Vec<Complex<R>>; 2]],
         omega: f64,
         fraction: f64,
         couplings: Option<&DMatrix<f64>>,
-    ) -> Result<Vec<(&'static str, Vec<f64>)>> {
+    ) -> Result<Vec<(&'static str, Vec<R>)>> {
         use crate::paw::gradient::pseudo_index;
         let m = self.m();
         if spinors.iter().any(|c| c[0].len() != m || c[1].len() != m) {
             return Err(invalid("a spinor's components must span the basis"));
         }
-        let mut pseudo: Vec<Occupied> = Vec::with_capacity(4 * spinors.len());
+        let mut pseudo: Vec<Occupied<R>> = Vec::with_capacity(4 * spinors.len());
         for (i, spinor) in spinors.iter().enumerate() {
             for (s, component) in spinor.iter().enumerate() {
                 for part in 0..2 {
@@ -572,9 +594,9 @@ impl MolecularIntegrals {
                         .collect();
                     pseudo.push(Occupied {
                         spin: 0,
-                        weight: 1.,
-                        energy: 0.,
-                        w_weight: 0.,
+                        weight: R::ONE,
+                        energy: R::ZERO,
+                        w_weight: R::ZERO,
                         ao,
                     });
                 }
@@ -620,17 +642,13 @@ impl MolecularIntegrals {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The explicit derivative (three per atom, Hartree per Bohr) of an energy whose derivative
     /// in the grid values of the orbitals `orbitals` (coefficients over the atomic-orbital basis)
     /// is `actions` (`[orbital][point]`, `dE = sum_i int A_i dpsi_i dv`), as the basis functions
     /// move with their atoms at fixed coefficients: a grid term that is not a density functional,
     /// such as a meta-GGA's current-density term.
-    pub(crate) fn action_gradient(
-        &self,
-        orbitals: &[Vec<f64>],
-        actions: &[f64],
-    ) -> Result<Vec<f64>> {
+    pub(crate) fn action_gradient(&self, orbitals: &[Vec<R>], actions: &[R]) -> Result<Vec<R>> {
         let (m, n) = (self.m(), self.grid.index.points());
         if orbitals.iter().any(|c| c.len() != m) || actions.len() != orbitals.len() * n {
             return Err(invalid(
@@ -638,20 +656,22 @@ impl MolecularIntegrals {
             ));
         }
         // `grid::contract` weighs each action by twice the orbital's weight.
-        let pseudo: Vec<Occupied> = orbitals
+        let pseudo: Vec<Occupied<R>> = orbitals
             .iter()
             .map(|c| Occupied {
                 spin: 0,
-                weight: 0.5,
-                energy: 0.,
-                w_weight: 0.,
+                weight: R::constant(0.5),
+                energy: R::ZERO,
+                w_weight: R::ZERO,
                 ao: c.clone(),
             })
             .collect();
         let points = grid::points(self)?;
         Ok(grid::contract(self, &pseudo, points.as_slice(), actions))
     }
+}
 
+impl MolecularIntegrals {
     /// The explicit derivative (three per atom, Hartree per Bohr) of the coupled screened
     /// exchange `-(fraction/2) sum_kl c_kl (rho_kl | rho_lk)` of the complex orbitals `orbitals`
     /// (coefficients over the atomic-orbital basis) with the real symmetric `couplings`
@@ -709,25 +729,25 @@ impl MolecularIntegrals {
 
 /// `-sum_j psi_j v_ij` for every occupied orbital: the exact-exchange action,
 /// from one Poisson solve per orbital pair of the same spin.
-fn contract_exchange(
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
-    psi: &[f64],
-    poisson: &mut Poisson,
-    action: &mut Buffer<f64>,
+fn contract_exchange<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
+    psi: &[R],
+    poisson: &mut Poisson<R>,
+    action: &mut Buffer<R>,
 ) -> Result<()> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let mut source = ctx.allocate::<C64>(n)?;
-    let mut solved = ctx.allocate::<C64>(n)?;
-    action.as_mut_slice().fill(0.);
+    let mut source = ctx.allocate::<Complex<R>>(n)?;
+    let mut solved = ctx.allocate::<Complex<R>>(n)?;
+    action.as_mut_slice().fill(R::ZERO);
     for i in 0..occupied.len() {
         for j in 0..=i {
             if occupied[i].spin != occupied[j].spin {
                 continue;
             }
             for k in 0..n {
-                source.as_mut_slice()[k] = C64::new(psi[i * n + k] * psi[j * n + k], 0.);
+                source.as_mut_slice()[k] = Complex::new(psi[i * n + k] * psi[j * n + k], R::ZERO);
             }
             poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
             for k in 0..n {
@@ -742,9 +762,10 @@ fn contract_exchange(
     Ok(())
 }
 
-/// Gradient of the ion-ion repulsion of the valence charges.
-fn nuclear_gradient(
-    integrals: &MolecularIntegrals,
+/// Gradient of the ion-ion repulsion of the valence charges: the geometry's, in float64 (the
+/// term loop rounds it into the scalar of the calculation with the other pieces).
+fn nuclear_gradient<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     corrections: &super::integrals::MolecularCorrections,
 ) -> Vec<f64> {
     let positions = integrals.geometry.positions();
@@ -766,19 +787,19 @@ fn nuclear_gradient(
 /// `-1/2 D (tau_pot D psi)` for every occupied orbital: the action of the
 /// kinetic-energy-density potential of a meta-GGA, with `D` the (antisymmetric)
 /// grid derivative.
-fn kinetic_density_action(
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
-    psi: &[f64],
-    tau: &[f64],
-    action: &mut Buffer<f64>,
+fn kinetic_density_action<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
+    psi: &[R],
+    tau: &[R],
+    action: &mut Buffer<R>,
 ) -> Result<()> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let mut slope = ctx.allocate::<f64>(n)?;
-    let mut weighted = ctx.allocate::<f64>(n)?;
-    let mut derivative = ctx.allocate::<f64>(n)?;
-    action.as_mut_slice().fill(0.);
+    let mut slope = ctx.allocate::<R>(n)?;
+    let mut weighted = ctx.allocate::<R>(n)?;
+    let mut derivative = ctx.allocate::<R>(n)?;
+    action.as_mut_slice().fill(R::ZERO);
     for (i, o) in occupied.iter().enumerate() {
         for axis in 0..3 {
             xc::derivative(
@@ -797,7 +818,7 @@ fn kinetic_density_action(
                 derivative.as_mut_slice(),
             )?;
             for k in 0..n {
-                action.as_mut_slice()[i * n + k] -= 0.5 * derivative.as_slice()[k];
+                action.as_mut_slice()[i * n + k] -= R::constant(0.5) * derivative.as_slice()[k];
             }
         }
     }
@@ -806,19 +827,19 @@ fn kinetic_density_action(
 /// `w . D psi - D (w psi)` for every occupied orbital: the action of the flux
 /// `dE / d(grad rho)` of the density gradient `2 psi grad psi` that a meta-GGA
 /// takes from the orbitals' own product rule.
-fn density_gradient_action(
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
-    psi: &[f64],
-    flux: &[f64],
-    action: &mut Buffer<f64>,
+fn density_gradient_action<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
+    psi: &[R],
+    flux: &[R],
+    action: &mut Buffer<R>,
 ) -> Result<()> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let mut slope = ctx.allocate::<f64>(n)?;
-    let mut weighted = ctx.allocate::<f64>(n)?;
-    let mut divergence = ctx.allocate::<f64>(n)?;
-    action.as_mut_slice().fill(0.);
+    let mut slope = ctx.allocate::<R>(n)?;
+    let mut weighted = ctx.allocate::<R>(n)?;
+    let mut divergence = ctx.allocate::<R>(n)?;
+    action.as_mut_slice().fill(R::ZERO);
     for (i, o) in occupied.iter().enumerate() {
         for axis in 0..3 {
             let w = &flux[(o.spin * 3 + axis) * n..(o.spin * 3 + axis + 1) * n];
@@ -849,25 +870,26 @@ fn density_gradient_action(
 /// potentials of both spins, half the core each, and the divergence of the
 /// density-gradient flux through its grid derivative) and, for a meta-GGA, the
 /// kinetic-energy-density potential of both spins.
-fn core_fields(
-    integrals: &MolecularIntegrals,
-    fields: &xc::Xc,
-) -> Result<(Buffer<f64>, Option<Buffer<f64>>)> {
+fn core_fields<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    fields: &xc::Xc<R>,
+) -> Result<(Buffer<R>, Option<Buffer<R>>)> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let mut potential = ctx.allocate::<f64>(n)?;
+    let half = R::constant(0.5);
+    let mut potential = ctx.allocate::<R>(n)?;
     for k in 0..n {
         potential.as_mut_slice()[k] =
-            0.5 * (fields.potentials.as_slice()[k] + fields.potentials.as_slice()[n + k]);
+            half * (fields.potentials.as_slice()[k] + fields.potentials.as_slice()[n + k]);
     }
     if let Some(flux) = fields.gradient_potentials.as_ref() {
         // sum_k flux . D (dcore) = - sum_k (D flux) dcore, the grid derivative being antisymmetric.
-        let mut average = ctx.allocate::<f64>(n)?;
-        let mut derivative = ctx.allocate::<f64>(n)?;
+        let mut average = ctx.allocate::<R>(n)?;
+        let mut derivative = ctx.allocate::<R>(n)?;
         for axis in 0..3 {
             for k in 0..n {
                 average.as_mut_slice()[k] =
-                    0.5 * (flux.as_slice()[axis * n + k] + flux.as_slice()[(3 + axis) * n + k]);
+                    half * (flux.as_slice()[axis * n + k] + flux.as_slice()[(3 + axis) * n + k]);
             }
             xc::derivative(
                 &integrals.grid,
@@ -882,9 +904,9 @@ fn core_fields(
     }
     let tau = match fields.tau_potentials.as_ref() {
         Some(tau) => {
-            let mut out = ctx.allocate::<f64>(n)?;
+            let mut out = ctx.allocate::<R>(n)?;
             for k in 0..n {
-                out.as_mut_slice()[k] = 0.5 * (tau.as_slice()[k] + tau.as_slice()[n + k]);
+                out.as_mut_slice()[k] = half * (tau.as_slice()[k] + tau.as_slice()[n + k]);
             }
             Some(out)
         }

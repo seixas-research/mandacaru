@@ -224,8 +224,20 @@ impl PyContext {
             )
             .map_err(error)?,
         };
-        let inner = py
-            .detach(|| {
+        py.detach(|| match precision {
+            mandacaru_math::storage::Precision::Float32 => {
+                let basis = mandacaru_basis::Basis::build(&self.inner, &geometry, basis_spec)?;
+                let samples = basis.sample(&self.inner, &grid, precision)?;
+                molecular::PyIntegrals::float32(
+                    mandacaru_molecular::MolecularIntegrals::<f32>::build(
+                        &self.inner,
+                        (geometry, grid, basis),
+                        samples,
+                        (kinetic, cholesky_tolerance),
+                    )?,
+                )
+            }
+            mandacaru_math::storage::Precision::Float64 => Ok(molecular::PyIntegrals::wide(
                 mandacaru_molecular::MolecularIntegrals::new(
                     &self.inner,
                     geometry,
@@ -234,12 +246,10 @@ impl PyContext {
                     kinetic,
                     cholesky_tolerance,
                     precision,
-                )
-            })
-            .map_err(error)?;
-        Ok(molecular::PyIntegrals {
-            inner: std::sync::Arc::new(inner),
+                )?,
+            )),
         })
+        .map_err(error)
     }
 
     pub(super) fn paw_molecular_integrals_impl(
@@ -272,8 +282,19 @@ impl PyContext {
             }
         }
         let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
-        let inner = py
-            .detach(|| {
+        py.detach(|| match precision {
+            mandacaru_math::storage::Precision::Float32 => {
+                molecular::PyIntegrals::float32(mandacaru_molecular::paw::build_float32(
+                    &self.inner,
+                    geometry.inner.clone(),
+                    grid.inner.clone(),
+                    metadata,
+                    tables,
+                    kinetic,
+                    cholesky_tolerance,
+                )?)
+            }
+            mandacaru_math::storage::Precision::Float64 => Ok(molecular::PyIntegrals::wide(
                 mandacaru_molecular::paw::build(
                     &self.inner,
                     geometry.inner.clone(),
@@ -283,12 +304,10 @@ impl PyContext {
                     kinetic,
                     cholesky_tolerance,
                     precision,
-                )
-            })
-            .map_err(error)?;
-        Ok(molecular::PyIntegrals {
-            inner: Arc::new(inner),
+                )?,
+            )),
         })
+        .map_err(error)
     }
 
     pub(super) fn mp2_from_block_impl<'py>(

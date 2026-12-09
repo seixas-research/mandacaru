@@ -28,10 +28,12 @@
 //! on a 2 x 1 x 1 mesh that the magnetic group reduces to one point, on a 10^3 grid, with the
 //! default basis. It was a 2 x 2 x 2 mesh (8 -> 1 points) on a 12^3 grid and took 273 s. The
 //! shrinks that kept its gates: the mesh (2 points), the grid, a density mixing of 0.5 and SCF
-//! tolerances of 1e-7 (density) and 1e-9 Ha, still two orders of magnitude below the gates. Those
-//! that did not: a 1.2 stretch of the lattice or a basis confined by 0.5 eV, which reached another
-//! magnetic state (|dE| 1.3e-5 to 7.6e-5 Ha between the meshes) or took 250 s; a 9^3 grid, a
-//! smearing of 0.3 eV and a hydrogen or carbon second atom, which did not converge or took longer.
+//! tolerances of 3e-7 (density) and 1e-9 Ha (at 1e-6 and 1e-8 the magnetization gap was 3.6e-6
+//! against its 1e-5 gate, the energy gap 5e-13 and the force miss 2e-9). Those that did not: a 1.2 stretch of the lattice or a basis confined by 0.5 eV, which reached
+//! another magnetic state (|dE| 1.3e-5 to 7.6e-5 Ha between the meshes) or took 250 s; a 9^3 or an
+//! 8^3 grid (the SCF ran to its 300 iterations), a smearing of 0.3 eV and a hydrogen or carbon
+//! second atom, which did not converge or took longer. The cobalt gate keeps its 3 x 3 x 2 mesh:
+//! a 2 x 2 x 2 mesh misses its stress gate (2.2e-9 against 1e-9).
 //!
 //! Needs `MANDACARU_PAW_PATH`. Run: `MANDACARU_PAW_PATH=... cargo test --profile release-test -p
 //! mandacaru-core --test periodic periodic_spinor_reduced_mesh -- --nocapture --test-threads=1`.
@@ -436,7 +438,7 @@ fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
 }
 
 /// The density mixing of the HSE06 gate (the default is 0.25): the metallic hybrid SCF of this
-/// two-atom cell converges in 47 and 46 iterations at 0.5 against 60 and 76 at 0.25, and the two
+/// two-atom cell converges in 47 and 46 iterations at 0.5 against 60 and 76 at 0.25 (at tolerances 1e-7 and 1e-9), and the two
 /// meshes reach the same state at either.
 const HSE06_MIXING: f64 = 0.5;
 
@@ -458,7 +460,7 @@ fn magnetic_spinor_reduced_mesh_hse06() {
         .image_census()
         .expect("magnetic spinor HSE06 crystal has its star images");
     let mut hse_opts = metal_opts.clone();
-    hse_opts.density_tolerance = 1e-7;
+    hse_opts.density_tolerance = 3e-7;
     hse_opts.tolerance = 1e-9;
     hse_opts.mixing = HSE06_MIXING;
     let hrw = run("whole", &hse_whole, &hse_opts);

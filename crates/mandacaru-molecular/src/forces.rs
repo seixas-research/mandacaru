@@ -1,10 +1,14 @@
 //! Stationary molecular gradients. No displaced SCF or Python AD callback.
-use super::{dft, integrals::laplacian_of, invalid, MeanField, MolecularIntegrals};
+use super::{
+    dft, integrals::laplacian_of, invalid, real::MolecularReal, MeanField, MolecularIntegrals,
+};
 use mandacaru_math::fft::Poisson;
-use mandacaru_math::{product, Buffer, Result, C64};
-use mandacaru_math::{storage::RealSamples, storage::Sample, with_rows};
+use mandacaru_math::{product, Buffer, Result};
+use mandacaru_math::{storage::RealSamples, with_rows};
+use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 use mandacaru_models::{spin::SpinRep, xc};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// Nuclear gradient dE/dR in Hartree per Bohr, three components per atom.
 /// The analytic all-electron path splits it into Hellmann-Feynman and Pulay
@@ -12,53 +16,59 @@ use nalgebra::DMatrix;
 /// name being `term/part`) and the stationarity of the state it differentiated:
 /// the largest element of `(1 - D) F D` in the orthonormal frame, which is
 /// zero for a converged state and bounds the error of the envelope theorem.
-pub struct Gradient {
-    pub hellmann_feynman: Option<Buffer<f64>>,
-    pub pulay: Option<Buffer<f64>>,
-    pub total: Buffer<f64>,
+///
+/// The numbers are of the scalar of the calculation (`R`, float64 unless a float32 state was
+/// differentiated); the stationarity is a diagnostic, reported in float64.
+pub struct Gradient<R: MolecularReal = f64> {
+    pub hellmann_feynman: Option<Buffer<R>>,
+    pub pulay: Option<Buffer<R>>,
+    pub total: Buffer<R>,
     pub scheme: &'static str,
     pub stationarity: Option<f64>,
-    pub terms: Vec<(&'static str, Buffer<f64>)>,
+    pub terms: Vec<(&'static str, Buffer<R>)>,
 }
-impl MolecularIntegrals {
-    /// Analytic crystal stress per primitive cell of a converged Hartree-Fock determinant on a
-    /// PAW-LCAO supercell.
-    pub fn stress(&self, state: &MeanField) -> Result<super::periodic::paw::SupercellStress> {
-        if !state.converged {
-            return Err(invalid("crystal stress requires a converged SCF state"));
-        }
-        if self.kind() != super::periodic::paw::HamiltonianKind::PawSupercell {
-            return Err(mandacaru_math::Error::Unsupported(
-                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
-            ));
-        }
-        super::periodic::paw::mean_field_stress(self, state)
-    }
-
-    pub fn gradient(&self, state: &MeanField) -> Result<Gradient> {
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The gradient of a converged state, in the scalar of the calculation: the PAW-LCAO
+    /// collinear molecule and the all-electron basis. The spinor states and the PAW-LCAO
+    /// supercell are the scalar's own ([`MolecularReal::routed_gradient`]).
+    pub fn gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         if !state.converged {
             return Err(invalid("forces require a converged SCF state"));
         }
         if self.kind() == super::periodic::paw::HamiltonianKind::PawSupercell {
-            return super::periodic::paw::mean_field_gradient(self, state);
+            return R::routed_gradient(self, state);
         }
         if state.method == SpinRep::Spinor {
-            // A spinor Kohn-Sham state (`spinor_kohn_sham`) or a spinor Hartree-Fock state.
-            if self.corrections.is_none() {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "spinor forces need a PAW-LCAO molecule: the all-electron generalized Hartree-Fock gradient is not implemented"
-                        .into(),
-                ));
-            }
-            return if state.functional.is_some() {
-                self.spinor_gradient(state)
-            } else {
-                self.spinor_hartree_fock_gradient(state)
-            };
+            return self.spinor_state_gradient(state);
         }
         if self.corrections.is_some() {
             return self.paw_gradient(state);
         }
+        self.all_electron_gradient(state)
+    }
+
+    /// The gradient of a spinor Kohn-Sham state (`spinor_kohn_sham`) or a spinor Hartree-Fock
+    /// state, in the scalar of the calculation.
+    fn spinor_state_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
+        if self.corrections.is_none() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "spinor forces need a PAW-LCAO molecule: the all-electron generalized Hartree-Fock gradient is not implemented"
+                    .into(),
+            ));
+        }
+        if state.functional.is_some() {
+            self.spinor_gradient(state)
+        } else {
+            self.spinor_hartree_fock_gradient(state)
+        }
+    }
+
+    /// The all-electron (Hellmann-Feynman plus Pulay) gradient of a collinear state. The grid
+    /// fields, the orbitals, the actions and the sums are `R` (the sums over the grid join in runs
+    /// of [`mandacaru_models::grid_xc::GridReal::SUM_CHUNK`] points); the geometry (the points,
+    /// the nuclear charges and the bare nuclear potential) is float64, rounded once where it
+    /// meets the state.
+    fn all_electron_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         let m = self.m();
         let channels = if state.method == SpinRep::Restricted {
             1
@@ -87,18 +97,20 @@ impl MolecularIntegrals {
             let m = self.m();
             let n = self.grid.index.points();
             let dv = self.grid.index.dv();
+            let dv_r = R::constant(dv);
             let atoms = self.geometry.numbers().len();
             let _matrix_work = ctx.reserve(product(&[m, m, 8, 16])?)?;
-            let mut hf = ctx.allocate::<f64>(3 * atoms)?;
-            let mut pulay = ctx.allocate::<f64>(3 * atoms)?;
-            let mut total_gradient = ctx.allocate::<f64>(3 * atoms)?;
+            let mut hf = ctx.allocate::<R>(3 * atoms)?;
+            let mut pulay = ctx.allocate::<R>(3 * atoms)?;
+            let mut total_gradient = ctx.allocate::<R>(3 * atoms)?;
             let rho = dft::grid_densities(self, &state.densities)?;
-            let mut source = ctx.allocate::<C64>(n)?;
-            let mut potential = ctx.allocate::<C64>(n)?;
+            let mut source = ctx.allocate::<Complex<R>>(n)?;
+            let mut potential = ctx.allocate::<Complex<R>>(n)?;
             for k in 0..n {
-                source.as_mut_slice()[k] = C64::new(rho.as_slice()[k] + rho.as_slice()[n + k], 0.);
+                source.as_mut_slice()[k] =
+                    Complex::new(rho.as_slice()[k] + rho.as_slice()[n + k], R::ZERO);
             }
-            let mut poisson = Poisson::isolated(ctx, &self.grid)?;
+            let mut poisson = Poisson::<R>::isolated(ctx, &self.grid)?;
             // The registry entry is the only definition of (omega, fraction); a name outside it
             // (the Hartree-Fock label) has no screened exchange.
             let screening = state
@@ -107,7 +119,7 @@ impl MolecularIntegrals {
                 .and_then(|name| mandacaru_models::functional(name).ok())
                 .and_then(|definition| definition.screened_exchange);
             let mut screened = if let Some((omega, _)) = screening {
-                Some(Poisson::screened(ctx, &self.grid, omega)?)
+                Some(Poisson::<R>::screened(ctx, &self.grid, omega)?)
             } else {
                 None
             };
@@ -116,10 +128,14 @@ impl MolecularIntegrals {
             // gradient by the product rule, as the SCF that produced the state.
             let (kinetic, density_gradient) =
                 if matches!(state.functional.as_deref(), Some("r2scan" | "r2scan+rvv10")) {
-                    let gradients = dft::orbital_gradients(self)?;
+                    let gradients = crate::dft::orbital_gradients(self)?;
                     (
-                        Some(dft::grid_kinetic(self, &state.densities, &gradients)?),
-                        Some(dft::grid_density_gradients(
+                        Some(crate::dft::grid_kinetic(
+                            self,
+                            &state.densities,
+                            &gradients,
+                        )?),
+                        Some(crate::dft::grid_density_gradients(
                             self,
                             &state.densities,
                             &gradients,
@@ -132,7 +148,7 @@ impl MolecularIntegrals {
                 .functional
                 .as_ref()
                 .map(|name| {
-                    xc::evaluate_fields_relativistic(
+                    xc::evaluate_fields_in::<R>(
                         ctx,
                         &self.grid,
                         rho.as_slice(),
@@ -153,6 +169,7 @@ impl MolecularIntegrals {
             for a in 0..atoms {
                 let position = self.geometry.positions()[a];
                 let z = self.geometry.numbers()[a] as f64;
+                let mut grid_force: [RunningSum<R>; 3] = std::array::from_fn(|_| RunningSum::new());
                 for k in 0..n {
                     let point = self.grid.point(k);
                     let delta = std::array::from_fn::<_, 3, _>(|i| point[i] - position[i]);
@@ -160,10 +177,16 @@ impl MolecularIntegrals {
                     external.as_mut_slice()[k] -= z / r.max(softening);
                     if r > softening {
                         for (axis, delta) in delta.iter().enumerate() {
-                            hf.as_mut_slice()[3 * a + axis] -=
-                                z * delta / r.powi(3) * source.as_slice()[k].re * dv;
+                            grid_force[axis].add(
+                                -(R::constant(z * delta / r.powi(3))
+                                    * source.as_slice()[k].re
+                                    * dv_r),
+                            );
                         }
                     }
+                }
+                for (axis, sum) in grid_force.into_iter().enumerate() {
+                    hf.as_mut_slice()[3 * a + axis] = sum.value();
                 }
                 for b in 0..a {
                     let delta = std::array::from_fn::<_, 3, _>(|i| {
@@ -172,15 +195,15 @@ impl MolecularIntegrals {
                     let r = delta.iter().map(|x| x * x).sum::<f64>().sqrt();
                     let factor = z * self.geometry.numbers()[b] as f64 / r.powi(3);
                     for (axis, delta) in delta.iter().enumerate() {
-                        hf.as_mut_slice()[3 * a + axis] -= factor * delta;
-                        hf.as_mut_slice()[3 * b + axis] += factor * delta;
+                        hf.as_mut_slice()[3 * a + axis] -= R::constant(factor * delta);
+                        hf.as_mut_slice()[3 * b + axis] += R::constant(factor * delta);
                     }
                 }
             }
             // Orbital gradients are the largest stack here (3 m n values); they
             // are stored in the calculation's precision, rounded once per row.
             let mut dphi = RealSamples::zeros(ctx, self.precision(), product(&[m, 3, n])?)?;
-            let mut row = ctx.allocate::<f64>(n)?;
+            let mut row = ctx.allocate::<R>(n)?;
             {
                 let mut components = ctx.allocate::<f64>(product(&[3, n])?)?;
                 for a in 0..m {
@@ -206,19 +229,21 @@ impl MolecularIntegrals {
                     spin
                 };
                 let occ = &state.occupations[index];
-                let occ_indices: Vec<usize> = (0..m).filter(|&i| occ[i] > 1e-13).collect();
+                let occ_indices: Vec<usize> =
+                    (0..m).filter(|&i| occ[i] > R::constant(1e-13)).collect();
                 let occupied = occ_indices.len();
                 let coefficients = &state.coefficients[index];
                 let ao_re = &self.lowdin
                     * DMatrix::from_fn(m, occupied, |a, i| coefficients[(a, occ_indices[i])].re);
                 let ao_im = &self.lowdin
                     * DMatrix::from_fn(m, occupied, |a, i| coefficients[(a, occ_indices[i])].im);
-                let ao =
-                    DMatrix::from_fn(m, occupied, |a, i| C64::new(ao_re[(a, i)], ao_im[(a, i)]));
-                let mut orbitals = ctx.allocate::<C64>(product(&[occupied, n])?)?;
-                // Each stored row is widened once and accumulated in float64.
+                let ao = DMatrix::from_fn(m, occupied, |a, i| {
+                    Complex::new(ao_re[(a, i)], ao_im[(a, i)])
+                });
+                let mut orbitals = ctx.allocate::<Complex<R>>(product(&[occupied, n])?)?;
+                // Each stored row is read once as `R` and accumulated in it.
                 for a in 0..m {
-                    self.samples.widen_range(a * n, row.as_mut_slice())?;
+                    self.samples.read_range(a * n, row.as_mut_slice())?;
                     for i in 0..occupied {
                         let c = ao[(a, i)];
                         for k in 0..n {
@@ -226,11 +251,12 @@ impl MolecularIntegrals {
                         }
                     }
                 }
-                let mut psi_re = ctx.allocate::<f64>(n)?;
-                let mut psi_im = ctx.allocate::<f64>(n)?;
-                let mut exchange = ctx.allocate::<C64>(n)?;
-                let mut flux_buf = ctx.allocate::<f64>(n)?;
-                let mut deriv_buf = ctx.allocate::<f64>(n)?;
+                let mut psi_re = ctx.allocate::<R>(n)?;
+                let mut psi_im = ctx.allocate::<R>(n)?;
+                let mut exchange = ctx.allocate::<Complex<R>>(n)?;
+                let mut flux_buf = ctx.allocate::<R>(n)?;
+                let mut deriv_buf = ctx.allocate::<R>(n)?;
+                let half = R::constant(0.5);
                 for i in 0..occupied {
                     let psi = &orbitals.as_slice()[i * n..(i + 1) * n];
                     for k in 0..n {
@@ -241,15 +267,15 @@ impl MolecularIntegrals {
                         laplacian_of(ctx, &self.grid, &self.kinetic_method, psi_re.as_slice())?;
                     let lap_im =
                         laplacian_of(ctx, &self.grid, &self.kinetic_method, psi_im.as_slice())?;
-                    let mut action = ctx.allocate::<C64>(n)?;
+                    let mut action = ctx.allocate::<Complex<R>>(n)?;
                     for k in 0..n {
-                        let v_loc = external.as_slice()[k]
+                        let v_loc = R::constant(external.as_slice()[k])
                             + potential.as_slice()[k].re
                             + xc.as_ref()
-                                .map_or(0., |v| v.potentials.as_slice()[spin * n + k]);
-                        action.as_mut_slice()[k] = C64::new(
-                            -0.5 * lap_re.as_slice()[k] + v_loc * psi[k].re,
-                            -0.5 * lap_im.as_slice()[k] + v_loc * psi[k].im,
+                                .map_or(R::ZERO, |v| v.potentials.as_slice()[spin * n + k]);
+                        action.as_mut_slice()[k] = Complex::new(
+                            -half * lap_re.as_slice()[k] + v_loc * psi[k].re,
+                            -half * lap_im.as_slice()[k] + v_loc * psi[k].im,
                         );
                     }
                     if let Some(tau) = xc.as_ref().and_then(|v| v.tau_potentials.as_ref()) {
@@ -270,10 +296,10 @@ impl MolecularIntegrals {
                                 for k in 0..n {
                                     if part_im {
                                         action.as_mut_slice()[k].im -=
-                                            0.5 * deriv_buf.as_slice()[k];
+                                            half * deriv_buf.as_slice()[k];
                                     } else {
                                         action.as_mut_slice()[k].re -=
-                                            0.5 * deriv_buf.as_slice()[k];
+                                            half * deriv_buf.as_slice()[k];
                                     }
                                 }
                             }
@@ -283,7 +309,7 @@ impl MolecularIntegrals {
                         // dE/dpsi of the product-rule density gradient
                         // 2 psi grad psi: W . grad psi - div(W psi), the grid
                         // derivative being antisymmetric.
-                        let mut slope = ctx.allocate::<f64>(n)?;
+                        let mut slope = ctx.allocate::<R>(n)?;
                         for axis in 0..3 {
                             let w =
                                 &flux.as_slice()[(spin * 3 + axis) * n..(spin * 3 + axis + 1) * n];
@@ -313,7 +339,8 @@ impl MolecularIntegrals {
                         }
                     }
                     if xc.is_none() || screened.is_some() {
-                        let fraction = screening.map_or(1., |(_, fraction)| fraction);
+                        let fraction =
+                            screening.map_or(R::ONE, |(_, fraction)| R::constant(fraction));
                         let solver = screened.as_mut().unwrap_or(&mut poisson);
                         for j in 0..occupied {
                             let f_j = occ[occ_indices[j]];
@@ -324,7 +351,7 @@ impl MolecularIntegrals {
                             solver.solve_into(source.as_slice(), exchange.as_mut_slice())?;
                             for k in 0..n {
                                 action.as_mut_slice()[k] -=
-                                    fraction * f_j * psi_j[k] * exchange.as_slice()[k];
+                                    psi_j[k] * (fraction * f_j) * exchange.as_slice()[k];
                             }
                         }
                     }
@@ -333,15 +360,13 @@ impl MolecularIntegrals {
                     for a in 0..m {
                         let coeff = ao[(a, i)].conj();
                         for axis in 0..3 {
-                            let value = with_rows!(dphi.rows(), |stored| (0..n)
-                                .map(|k| {
-                                    stored[(a * 3 + axis) * n + k].widen()
-                                        * (coeff * (action.as_slice()[k] - eps * psi[k])).re
-                                })
-                                .sum::<f64>())
-                                * 2.
-                                * f_i
-                                * dv;
+                            let value =
+                                with_rows!(dphi.rows(), |stored| chunked_sum((0..n).map(|k| {
+                                    R::from_stored(stored[(a * 3 + axis) * n + k])
+                                        * (coeff * (action.as_slice()[k] - psi[k] * eps)).re
+                                }))) * R::constant(2.)
+                                    * f_i
+                                    * dv_r;
                             pulay.as_mut_slice()[3 * self.basis.orbitals[a].atom + axis] += value;
                         }
                     }
@@ -362,5 +387,25 @@ impl MolecularIntegrals {
                 terms: Vec::new(),
             })
         })
+    }
+}
+impl MolecularIntegrals {
+    /// Analytic crystal stress per primitive cell of a converged Hartree-Fock determinant on a
+    /// PAW-LCAO supercell.
+    pub fn stress(&self, state: &MeanField) -> Result<super::periodic::paw::SupercellStress> {
+        if !state.converged {
+            return Err(invalid("crystal stress requires a converged SCF state"));
+        }
+        if self.kind() != super::periodic::paw::HamiltonianKind::PawSupercell {
+            return Err(mandacaru_math::Error::Unsupported(
+                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+            ));
+        }
+        super::periodic::paw::mean_field_stress(self, state)
+    }
+
+    /// The route of [`Self::gradient`] that is float64 alone for now: the PAW-LCAO supercell.
+    pub(crate) fn float64_gradient(&self, state: &MeanField) -> Result<Gradient> {
+        super::periodic::paw::mean_field_gradient(self, state)
     }
 }

@@ -66,13 +66,15 @@
 //!
 //! Atomic units: Hartree and Hartree per Bohr.
 use super::{
-    excitations, invalid, meta, response::mo_samples, two_body, Request, Response, Spin,
+    invalid, meta, response::mo_samples, two_body, Request, Response, Spin,
     Unrestricted,
 };
 use crate::paw::gradient::Occupied;
+use crate::real::MolecularReal;
 use crate::variational_gradient::cphf::Hessian;
 use crate::{dft, forces::Gradient, paw_forces::Frozen, MeanField, MolecularIntegrals};
-use mandacaru_math::{fft::Poisson, linalg::real_eigen};
+use mandacaru_math::{fft::Poisson, gemm::raised_tolerance, linalg::real_eigen};
+use num_complex::Complex;
 use mandacaru_math::{Buffer, Result, C64};
 use mandacaru_models::realtime;
 use mandacaru_models::spin::SpinRep;
@@ -118,77 +120,82 @@ impl Track {
 /// whose functions move with their atoms, so the matrices of two neighboring geometries are
 /// compared element by element.
 #[derive(Clone, Debug)]
-pub struct Followed {
+pub struct Followed<R = f64> {
     pub root: usize,
-    pub transition: Vec<DMatrix<f64>>,
+    pub transition: Vec<DMatrix<R>>,
 }
 
 /// `|<A, B>| / (|A| |B|)` with `<A, B> = sum_s tr(A_s S B_s S)` for symmetric `A_s`, `B_s` (the
 /// spin channels) and the overlap `S`: the overlap of two transition densities in the metric of
 /// the current geometry's basis.
-fn transition_overlap(s: &DMatrix<f64>, a: &[DMatrix<f64>], b: &[DMatrix<f64>]) -> f64 {
-    let inner = |x: &[DMatrix<f64>], y: &[DMatrix<f64>]| {
+fn transition_overlap<R: MolecularReal>(
+    s: &DMatrix<R>,
+    a: &[DMatrix<R>],
+    b: &[DMatrix<R>],
+) -> R {
+    let inner = |x: &[DMatrix<R>], y: &[DMatrix<R>]| {
         x.iter()
             .zip(y)
             .map(|(x, y)| (x * s).component_mul(&(s * y)).sum())
-            .sum::<f64>()
+            .sum::<R>()
     };
     let norm = (inner(a, a) * inner(b, b)).sqrt();
-    if norm > 0. {
-        inner(a, b).abs() / norm
+    if norm > R::ZERO {
+        inner(a, b).mag() / norm
     } else {
-        0.
+        R::ZERO
     }
 }
 
-/// One excited state: its energy, excitation energy and gradient.
-pub struct ExcitedState {
+/// One excited state: its energy, excitation energy and gradient, in the scalar `R` of the
+/// calculation.
+pub struct ExcitedState<R: MolecularReal = f64> {
     /// The root (0-based, ascending) and its spin symmetry.
     pub root: usize,
     pub spin: Spin,
     /// `omega`, Hartree.
-    pub excitation: f64,
+    pub excitation: R,
     /// `E_0 + omega` with the ion-ion repulsion, Hartree (the excited state's total energy).
-    pub energy: f64,
+    pub energy: R,
     /// `dE / dR`, Hartree per Bohr, three per atom.
-    pub gradient: Gradient,
+    pub gradient: Gradient<R>,
     /// Its parts (three per atom each): the ground-state gradient, the relaxed difference
     /// density's, the transition density's and the excitation's overlap term.
-    pub parts: Vec<(&'static str, Vec<f64>)>,
+    pub parts: Vec<(&'static str, Vec<R>)>,
     /// The relaxed difference density `Delta + Z` of both spins in the orthonormal frame: the
     /// change of the one-particle density from the reference to the excited state.
-    pub relaxed: DMatrix<f64>,
+    pub relaxed: DMatrix<R>,
     /// The transition density `T` of each spin and the excitation's energy-weighted density
     /// `W` (both spins), in the orthonormal frame: the directions of the explicit derivative.
-    pub transition: [DMatrix<f64>; 2],
-    pub energy_weighted: DMatrix<f64>,
+    pub transition: [DMatrix<R>; 2],
+    pub energy_weighted: DMatrix<R>,
     /// The distance to the nearest other root of the solve, Hartree.
-    pub separation: f64,
+    pub separation: R,
     /// The Z-vector's final residual norm (relative to its right-hand side) and iterations.
-    pub z_residual: f64,
+    pub z_residual: R,
     pub z_iterations: usize,
     /// The root's residual norm from the excitation solver.
-    pub root_residual: f64,
+    pub root_residual: R,
     /// The state as the next geometry of a scan follows it.
-    pub followed: Followed,
+    pub followed: Followed<R>,
     /// The overlap with the previous geometry's state that picked this root
     /// ([`followed_excited_state`]), between 0 and 1; `None` for a root picked by index.
-    pub overlap: Option<f64>,
+    pub overlap: Option<R>,
 }
 
 /// One spin's canonical orbitals of the reference: a closed shell has one for both spins.
-struct Channel {
+struct Channel<R: MolecularReal> {
     o: usize,
-    energies: Vec<f64>,
+    energies: Vec<R>,
     /// Canonical orbitals in the orthonormal frame and in the raw atomic basis (columns).
-    frame: DMatrix<f64>,
-    raw: DMatrix<f64>,
+    frame: DMatrix<R>,
+    raw: DMatrix<R>,
     /// The canonical orbitals on the grid, `[orbital][point]` (Kohn-Sham only).
-    samples: Option<Buffer<f64>>,
+    samples: Option<Buffer<R>>,
     /// Their grid gradients, `[axis][orbital][point]` (a meta-GGA only).
-    gradients: Option<Buffer<f64>>,
+    gradients: Option<Buffer<R>>,
     /// The PAW compensation pair factors `C^T B C` (their weights are `Ground::weights`).
-    pairs: Vec<DMatrix<f64>>,
+    pairs: Vec<DMatrix<R>>,
     /// Hartree-Fock: the Coulomb pair factors `C^T L^P C` of the response's integrals (their
     /// weights are `Ground::factor_weights`); a one-center leaf stays an atom's rotated frame
     /// and its core.
@@ -209,36 +216,36 @@ pub(crate) enum Model {
 }
 
 /// A Kohn-Sham reference's semilocal kernel and ground-state XC potentials.
-struct Semilocal {
+struct Semilocal<R: MolecularReal> {
     /// The densities the XC kernel sees (valence plus half the smooth core per spin).
-    kernel_density: Buffer<f64>,
+    kernel_density: Buffer<R>,
     /// The density-only kernel (LDA, PBE, HSE06's semilocal part); `None` for a meta-GGA.
-    kernel: Option<Kernel>,
+    kernel: Option<Kernel<R>>,
     /// A meta-GGA's ground fields, kernel and current-density weights.
-    meta: Option<meta::MetaGround>,
+    meta: Option<meta::MetaGround<R>>,
     /// The rVV10 nonlocal correlation reference, when the functional carries it.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
     kind: Kind,
     relativistic: bool,
     /// The ground-state XC potentials of both spins: `[spin][point]`, or for a meta-GGA
     /// `[local 2n | tau 2n | flux 6n]` (the packing of every potential change here).
-    potentials: Buffer<f64>,
+    potentials: Buffer<R>,
     /// The Kohn-Sham Fock matrices in the orthonormal frame (per spin).
-    pub(crate) focks: Vec<DMatrix<f64>>,
+    pub(crate) focks: Vec<DMatrix<R>>,
     /// The isolated Poisson solver reused across [`Ground::fock1`] calls.
-    poisson: std::cell::RefCell<Poisson>,
+    poisson: std::cell::RefCell<Poisson<R>>,
 }
 
 /// A screened hybrid's exact exchange and spheres, in the canonical orbitals of the reference.
-struct Hybrid {
+struct Hybrid<R: MolecularReal> {
     omega: f64,
-    fraction: f64,
+    fraction: R,
     /// The screened pair factors `C^T L^P C` of each channel (their weights are `weights`): the
     /// short-range exchange with its compensation and one-center pieces, as the response has it.
     factors: Vec<Vec<Leaf>>,
-    weights: Vec<f64>,
+    weights: Vec<R>,
     /// The spheres' spin terms, their polarization kernels at the reference and its spin
-    /// densities (orthonormal frame).
+    /// densities (orthonormal frame). The spheres' polarization functional is held in float64.
     spheres: Option<(
         crate::paw::SpinTerms,
         crate::paw::SphereKernels,
@@ -247,24 +254,28 @@ struct Hybrid {
 }
 
 /// The ground-state pieces the Lagrangian reuses, in the canonical orbitals of the reference.
-pub(crate) struct Ground<'a> {
-    integrals: &'a MolecularIntegrals,
+pub(crate) struct Ground<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
     m: usize,
     /// One channel (closed shell) or alpha and beta (unrestricted).
-    channels: Vec<Channel>,
+    channels: Vec<Channel<R>>,
     /// Kohn-Sham only.
-    semilocal: Option<Semilocal>,
+    semilocal: Option<Semilocal<R>>,
     /// HSE06 only.
-    hybrid: Option<Hybrid>,
+    hybrid: Option<Hybrid<R>>,
     /// The weights of the PAW compensation pair factors (Kohn-Sham).
-    weights: Vec<f64>,
+    weights: Vec<R>,
     /// The weights of the Coulomb pair factors (Hartree-Fock).
     factor_weights: Vec<f64>,
 }
 
 /// The XC potentials of `terms` packed as [`Semilocal::potentials`]: `[spin][point]`, or with
 /// `meta` the local, kinetic and flux parts in turn.
-fn packed(ctx: &mandacaru_math::Context, terms: &xc::Xc, meta: bool) -> Result<Buffer<f64>> {
+fn packed<R: MolecularReal>(
+    ctx: &mandacaru_math::Context,
+    terms: &xc::Xc<R>,
+    meta: bool,
+) -> Result<Buffer<R>> {
     if !meta {
         return ctx.copy_slice(terms.potentials.as_slice());
     }
@@ -278,9 +289,9 @@ fn packed(ctx: &mandacaru_math::Context, terms: &xc::Xc, meta: bool) -> Result<B
 }
 
 /// Why `reference` has no excited-state gradient here, if it has none.
-pub(crate) fn check(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub(crate) fn check<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
 ) -> Result<Model> {
     let unsupported = |what: &str| Err(mandacaru_math::Error::Unsupported(what.into()));
@@ -339,24 +350,24 @@ pub(crate) fn check(
 /// terms. Both spins are always given: the flag gives +U its two occupations (it reaches nothing
 /// else without a hybrid's exchange). `hubbard` contracts the collinear +U projections of those
 /// two occupations; a spinor caller turns it off and adds the spinor +U term of its full density.
-pub(super) fn frozen_contraction(
-    integrals: &MolecularIntegrals,
+pub(super) fn frozen_contraction<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     setup: &crate::paw::Setup,
-    valence: Buffer<f64>,
-    matrices: &[(&DMatrix<f64>, &DMatrix<f64>, usize, bool)],
-    v: Option<&[f64]>,
+    valence: Buffer<R>,
+    matrices: &[(&DMatrix<R>, &DMatrix<R>, usize, bool)],
+    v: Option<&[R]>,
     hubbard: bool,
-) -> Result<Gradient> {
+) -> Result<Gradient<R>> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let mut poisson = Poisson::isolated(ctx, &integrals.grid)?;
-    let mut source = ctx.allocate::<C64>(n)?;
-    let mut solved = ctx.allocate::<C64>(n)?;
+    let mut poisson = Poisson::<R>::isolated(ctx, &integrals.grid)?;
+    let mut source = ctx.allocate::<Complex<R>>(n)?;
+    let mut solved = ctx.allocate::<Complex<R>>(n)?;
     for k in 0..n {
-        source.as_mut_slice()[k] = C64::new(valence.as_slice()[k] + valence.as_slice()[n + k], 0.);
+        source.as_mut_slice()[k] = Complex::new(valence.as_slice()[k] + valence.as_slice()[n + k], R::ZERO);
     }
     poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
-    let mut hartree = ctx.allocate::<f64>(n)?;
+    let mut hartree = ctx.allocate::<R>(n)?;
     for (to, from) in hartree.as_mut_slice().iter_mut().zip(solved.as_slice()) {
         *to = from.re;
     }
@@ -364,18 +375,20 @@ pub(super) fn frozen_contraction(
     // arrays are not needed past the Hartree potential.
     drop((poisson, source, solved));
     let mut orbitals = Vec::new();
+    let half = R::constant(0.5);
+    let cutoff = raised_tolerance::<R>(1e-14, 16);
     for &(matrix, raw, spin, energy_role) in matrices {
-        let (values, vectors) = real_eigen((matrix + matrix.transpose()) * 0.5)?;
-        let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let (values, vectors) = real_eigen((matrix + matrix.transpose()) * half)?;
+        let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
         for (j, &value) in values.iter().enumerate() {
-            if value.abs() <= 1e-14 * largest {
+            if value.mag() <= cutoff * largest {
                 continue;
             }
             orbitals.push(Occupied {
                 spin,
-                weight: if energy_role { 0. } else { value },
-                energy: 0.,
-                w_weight: if energy_role { value } else { 0. },
+                weight: if energy_role { R::ZERO } else { value },
+                energy: R::ZERO,
+                w_weight: if energy_role { value } else { R::ZERO },
                 ao: (raw * vectors.column(j)).iter().copied().collect(),
             });
         }
@@ -387,9 +400,9 @@ pub(super) fn frozen_contraction(
         valence,
         hartree,
         xc: v
-            .map(|v| -> Result<xc::Xc> {
+            .map(|v| -> Result<xc::Xc<R>> {
                 Ok(xc::Xc {
-                    energy: 0.,
+                    energy: R::ZERO,
                     potentials: ctx.copy_slice(&v[..2 * n])?,
                     tau_potentials: (v.len() > 2 * n)
                         .then(|| ctx.copy_slice(&v[2 * n..4 * n]))
@@ -408,11 +421,11 @@ pub(super) fn frozen_contraction(
     integrals.contract_frozen(frozen, setup)
 }
 
-impl<'a> Ground<'a> {
+impl<'a, R: MolecularReal> Ground<'a, R> {
     /// The pieces of a closed shell, in the canonical orbitals of its singlet response.
     pub(crate) fn closed(
-        integrals: &'a MolecularIntegrals,
-        reference: &MeanField,
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
         model: Model,
     ) -> Result<Self> {
         let singlet = Response::new(
@@ -431,9 +444,9 @@ impl<'a> Ground<'a> {
     /// `channels`: the occupied count, orbital energies and orthonormal-frame orbitals of one
     /// spin (closed shell) or of alpha and beta.
     pub(crate) fn new(
-        integrals: &'a MolecularIntegrals,
-        reference: &MeanField,
-        channels: Vec<(usize, Vec<f64>, DMatrix<f64>)>,
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+        channels: Vec<(usize, Vec<R>, DMatrix<R>)>,
         model: Model,
     ) -> Result<Self> {
         let ctx = &integrals.context;
@@ -464,7 +477,7 @@ impl<'a> Ground<'a> {
                     for s in 0..2 {
                         for k in 0..n {
                             kernel_density.as_mut_slice()[s * n + k] +=
-                                0.5 * paw.core.as_slice()[k];
+                                R::constant(0.5 * paw.core.as_slice()[k]);
                         }
                     }
                 }
@@ -519,7 +532,7 @@ impl<'a> Ground<'a> {
         };
         // Hartree-Fock: the pair factors of the integrals the response's Hessian uses.
         let hartree_fock_eri = if model == Model::HartreeFock {
-            Some(integrals.eri()?)
+            Some(R::whole_eri(integrals)?)
         } else {
             None
         };
@@ -536,7 +549,7 @@ impl<'a> Ground<'a> {
                     Some(paw) if ks => paw
                         .pairs
                         .dense()
-                        .map(|(_, b)| frame.transpose() * b * &frame)
+                        .map(|(_, b)| frame.transpose() * b.map(R::constant) * &frame)
                         .collect(),
                     _ => vec![],
                 };
@@ -576,6 +589,8 @@ impl<'a> Ground<'a> {
                             let c = &channels[s.min(channels.len() - 1)];
                             c.frame.columns(0, c.o) * c.frame.columns(0, c.o).transpose()
                         });
+                        // The spheres' polarization functional is held in float64.
+                        let ground = ground.map(|d| d.map(|v| v.report()));
                         let kernels = terms.polarization_kernel(ctx, &ground[0], &ground[1])?;
                         Some((terms, kernels, ground))
                     }
@@ -583,9 +598,9 @@ impl<'a> Ground<'a> {
                 };
                 Some(Hybrid {
                     omega,
-                    fraction: screening.fraction,
+                    fraction: R::constant(screening.fraction),
                     factors,
-                    weights,
+                    weights: weights.into_iter().map(R::constant).collect(),
                     spheres,
                 })
             }
@@ -597,7 +612,9 @@ impl<'a> Ground<'a> {
             hybrid,
             channels,
             weights: match paw {
-                Some(paw) if semilocal.is_some() => paw.pairs.weights().collect(),
+                Some(paw) if semilocal.is_some() => {
+                    paw.pairs.weights().map(R::constant).collect()
+                }
                 _ => vec![],
             },
             semilocal,
@@ -605,13 +622,13 @@ impl<'a> Ground<'a> {
         })
     }
     /// The channel of spin `s`.
-    fn channel(&self, s: usize) -> &Channel {
+    fn channel(&self, s: usize) -> &Channel<R> {
         &self.channels[s.min(self.channels.len() - 1)]
     }
     fn points(&self) -> usize {
         self.integrals.grid.index.points()
     }
-    fn semilocal(&self) -> Result<&Semilocal> {
+    fn semilocal(&self) -> Result<&Semilocal<R>> {
         self.semilocal
             .as_ref()
             .ok_or_else(|| invalid("a Hartree-Fock reference has no semilocal kernel"))
@@ -619,15 +636,16 @@ impl<'a> Ground<'a> {
     /// `sum_P w_P [c_P L^P_s - L^P_s V_s L^P_s]` of the spin changes `v` (canonical-orbital
     /// matrices, general): Hartree-Fock's first-order Fock `J - K` (with `coulomb`) or its
     /// exchange `-K` alone. Exact: the Fock matrix is linear in the density.
-    fn exchange_fock(&self, v: [&DMatrix<f64>; 2], coulomb: bool) -> [DMatrix<f64>; 2] {
+    fn exchange_fock(&self, v: [&DMatrix<R>; 2], coulomb: bool) -> [DMatrix<R>; 2] {
         let m = self.m;
         let mut out = [DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
         for (p, &w) in self.factor_weights.iter().enumerate() {
+            let w = R::constant(w);
             let l = [0, 1].map(|s| self.channel(s).factors[p].view());
             let charge = if coulomb {
                 l[0].dot(v[0]) + l[1].dot(v[1])
             } else {
-                0.
+                R::ZERO
             };
             for s in 0..2 {
                 l[s].add_scaled(&mut out[s], w * charge);
@@ -643,9 +661,9 @@ impl<'a> Ground<'a> {
     /// +U.
     fn hubbard_fock(
         &self,
-        v: [&DMatrix<f64>; 2],
+        v: [&DMatrix<R>; 2],
         imaginary: bool,
-    ) -> Result<Option<[DMatrix<f64>; 2]>> {
+    ) -> Result<Option<[DMatrix<R>; 2]>> {
         let Some(hubbard) = self
             .integrals
             .corrections
@@ -657,14 +675,15 @@ impl<'a> Ground<'a> {
         let m = self.m;
         let mut out = [DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
         for shell in &hubbard.shells {
-            let q = [0, 1].map(|s| self.channel(s).frame.transpose() * &shell.q);
-            let changes: Vec<DMatrix<C64>> = (0..2)
+            let shell_q = shell.q.map(R::constant);
+            let q = [0, 1].map(|s| self.channel(s).frame.transpose() * &shell_q);
+            let changes: Vec<DMatrix<Complex<R>>> = (0..2)
                 .map(|s| {
                     (q[s].transpose() * v[s] * &q[s]).map(|x| {
                         if imaginary {
-                            C64::new(0., x)
+                            Complex::new(R::ZERO, x)
                         } else {
-                            C64::new(x, 0.)
+                            Complex::new(x, R::ZERO)
                         }
                     })
                 })
@@ -683,7 +702,7 @@ impl<'a> Ground<'a> {
     /// screened exchange and a meta-GGA's current-density term of a Kohn-Sham reference. `None`
     /// for a density-only kernel, whose density, Hartree and XC potentials do not see an
     /// imaginary change.
-    fn imaginary_fock(&self, v: [&DMatrix<f64>; 2]) -> Result<Option<[DMatrix<f64>; 2]>> {
+    fn imaginary_fock(&self, v: [&DMatrix<R>; 2]) -> Result<Option<[DMatrix<R>; 2]>> {
         if self.semilocal.is_none() {
             return Ok(Some(self.exchange_fock(v, false)));
         }
@@ -699,9 +718,9 @@ impl<'a> Ground<'a> {
     }
     /// A meta-GGA's paramagnetic current `j_s` (`[axis][point]`) of the antisymmetric spin change
     /// `v` (canonical orbitals) of spin `s`: `D + i v` carries it.
-    fn current(&self, s: usize, v: &DMatrix<f64>) -> Result<Buffer<f64>> {
+    fn current(&self, s: usize, v: &DMatrix<R>) -> Result<Buffer<R>> {
         let (n, m) = (self.points(), self.m);
-        let mut out = self.integrals.context.allocate::<f64>(3 * n)?;
+        let mut out = self.integrals.context.allocate::<R>(3 * n)?;
         meta::current(
             self.samples(s)?,
             self.gradients(s)?,
@@ -716,17 +735,19 @@ impl<'a> Ground<'a> {
     /// (`molecular::dft`'s complex path): `sum_r (v_tau / 2 n) j[V] . (phi_p grad phi_q - phi_q
     /// grad phi_p) dv`, exact (the current is linear in `Im D`, its weight the ground state's).
     /// `None` without a meta-GGA.
-    fn current_fock(&self, v: [&DMatrix<f64>; 2]) -> Result<Option<[DMatrix<f64>; 2]>> {
+    fn current_fock(&self, v: [&DMatrix<R>; 2]) -> Result<Option<[DMatrix<R>; 2]>> {
         let Some(ground) = self.semilocal.as_ref().and_then(|s| s.meta.as_ref()) else {
             return Ok(None);
         };
-        let (n, m, dv) = (self.points(), self.m, self.integrals.grid.index.dv());
+        let (n, m) = (self.points(), self.m);
+        let dv = R::constant(self.integrals.grid.index.dv());
+        let half = R::constant(0.5);
         let mut out = [DMatrix::zeros(m, m), DMatrix::zeros(m, m)];
         for (s, f) in out.iter_mut().enumerate() {
             let mut field = self.current(s, v[s])?;
             let w = &ground.weights.as_slice()[s * n..(s + 1) * n];
             for (k, value) in field.as_mut_slice().iter_mut().enumerate() {
-                *value *= 0.5 * w[k % n];
+                *value *= half * w[k % n];
             }
             *f = meta::current_fock(
                 self.samples(s)?,
@@ -744,17 +765,18 @@ impl<'a> Ground<'a> {
     /// `v_tau / n`: `int u . dj`, `u = -2 (v_tau / n) j`. The weight's own derivative is the
     /// curvature `tau2` of [`Self::second`], contracted with the symmetric directions. `None`
     /// without a meta-GGA.
-    fn current_force(&self, v: [&DMatrix<f64>; 2]) -> Result<Option<Vec<f64>>> {
+    fn current_force(&self, v: [&DMatrix<R>; 2]) -> Result<Option<Vec<R>>> {
         let Some(ground) = self.semilocal.as_ref().and_then(|s| s.meta.as_ref()) else {
             return Ok(None);
         };
         let (n, m) = (self.points(), self.m);
-        let mut total = vec![0.; 3 * self.integrals.geometry.numbers().len()];
+        let mut total = vec![R::ZERO; 3 * self.integrals.geometry.numbers().len()];
+        let minus_two = R::constant(-2.);
         for (s, v) in v.iter().enumerate() {
             let mut u = self.current(s, v)?;
             let w = &ground.weights.as_slice()[s * n..(s + 1) * n];
             for (k, value) in u.as_mut_slice().iter_mut().enumerate() {
-                *value *= -2. * w[k % n];
+                *value *= minus_two * w[k % n];
             }
             let actions = meta::current_actions(
                 self.integrals,
@@ -765,7 +787,7 @@ impl<'a> Ground<'a> {
                 u.as_slice(),
             )?;
             let raw = &self.channel(s).raw;
-            let orbitals: Vec<Vec<f64>> = (0..m)
+            let orbitals: Vec<Vec<R>> = (0..m)
                 .map(|p| raw.column(p).iter().copied().collect())
                 .collect();
             let force = self
@@ -781,7 +803,7 @@ impl<'a> Ground<'a> {
     /// (canonical orbitals, general): its first-order Fock of a real change and the imaginary
     /// part of its Fock along `i v` (`v` antisymmetric) alike, the exchange being linear in the
     /// density. `None` without a hybrid.
-    fn screened_fock(&self, v: [&DMatrix<f64>; 2]) -> Result<Option<[DMatrix<f64>; 2]>> {
+    fn screened_fock(&self, v: [&DMatrix<R>; 2]) -> Result<Option<[DMatrix<R>; 2]>> {
         let Some(hybrid) = &self.hybrid else {
             return Ok(None);
         };
@@ -798,7 +820,7 @@ impl<'a> Ground<'a> {
     /// The second derivative of a screened hybrid's spheres' Fock matrices along the symmetric
     /// spin changes `t` (canonical orbitals): `-a` times twice the polarization's second change
     /// (its exchange is quadratic, its frozen one-body term linear). `None` without spheres.
-    fn hybrid_second(&self, t: [&DMatrix<f64>; 2]) -> Result<Option<[DMatrix<f64>; 2]>> {
+    fn hybrid_second(&self, t: [&DMatrix<R>; 2]) -> Result<Option<[DMatrix<R>; 2]>> {
         let Some((hybrid, (terms, _, ground))) = self
             .hybrid
             .as_ref()
@@ -810,25 +832,30 @@ impl<'a> Ground<'a> {
             let c = &self.channel(s).frame;
             c * t[s] * c.transpose()
         });
-        let second =
-            terms.polarization_second_change(&ground[0], &ground[1], &frame[0], &frame[1])?;
+        let wide = |x: &DMatrix<R>| x.map(|v| v.report());
+        let second = terms.polarization_second_change(
+            &ground[0],
+            &ground[1],
+            &wide(&frame[0]),
+            &wide(&frame[1]),
+        )?;
         Ok(Some([0, 1].map(|s| {
             let c = &self.channel(s).frame;
-            c.transpose() * &second[s] * c * (-2. * hybrid.fraction)
+            c.transpose() * second[s].map(R::constant) * c * (R::constant(-2.) * hybrid.fraction)
         })))
     }
     /// `n(r) = sum_pq V_pq phi_p(r) phi_q(r)` of a symmetric orbital matrix of spin `s`.
-    fn density(&self, s: usize, v: &DMatrix<f64>, out: &mut [f64]) -> Result<()> {
+    fn density(&self, s: usize, v: &DMatrix<R>, out: &mut [R]) -> Result<()> {
         let (n, m) = (self.points(), self.m);
         let phi = self.samples(s)?;
         for (k, value) in out.iter_mut().enumerate().take(n) {
-            let mut sum = 0.;
+            let mut sum = R::ZERO;
             for p in 0..m {
                 let a = phi[p * n + k];
-                if a == 0. {
+                if a == R::ZERO {
                     continue;
                 }
-                let mut row = 0.;
+                let mut row = R::ZERO;
                 for q in 0..m {
                     row += v[(p, q)] * phi[q * n + k];
                 }
@@ -839,7 +866,7 @@ impl<'a> Ground<'a> {
         Ok(())
     }
     /// The canonical orbitals of spin `s` on the grid (Kohn-Sham).
-    fn samples(&self, s: usize) -> Result<&[f64]> {
+    fn samples(&self, s: usize) -> Result<&[R]> {
         Ok(self
             .channel(s)
             .samples
@@ -848,7 +875,7 @@ impl<'a> Ground<'a> {
             .as_slice())
     }
     /// The grid gradients of the canonical orbitals of spin `s` (a meta-GGA).
-    fn gradients(&self, s: usize) -> Result<&[f64]> {
+    fn gradients(&self, s: usize) -> Result<&[R]> {
         Ok(self
             .channel(s)
             .gradients
@@ -862,14 +889,14 @@ impl<'a> Ground<'a> {
     fn xc_elements(
         &self,
         s: usize,
-        potentials: &[f64],
-        extra: Option<&[f64]>,
-    ) -> Result<DMatrix<f64>> {
+        potentials: &[R],
+        extra: Option<&[R]>,
+    ) -> Result<DMatrix<R>> {
         let n = self.points();
         let mut local = potentials[s * n..(s + 1) * n].to_vec();
         if let Some(extra) = extra {
             for (l, e) in local.iter_mut().zip(extra) {
-                *l += e;
+                *l += *e;
             }
         }
         if potentials.len() == 2 * n {
@@ -885,16 +912,16 @@ impl<'a> Ground<'a> {
             &local,
             &potentials[(2 + s) * n..(3 + s) * n],
             &potentials[(4 + 3 * s) * n..(7 + 3 * s) * n],
-            self.integrals.grid.index.dv(),
+            R::constant(self.integrals.grid.index.dv()),
         )
     }
     /// A meta-GGA's changes `(dn, dg, dtau)` of the symmetric spin changes `v`
     /// (`[spin][point]`, `[spin][axis][point]`, `[spin][point]`).
-    fn meta_changes(&self, v: [&DMatrix<f64>; 2]) -> Result<[Buffer<f64>; 3]> {
+    fn meta_changes(&self, v: [&DMatrix<R>; 2]) -> Result<[Buffer<R>; 3]> {
         let (ctx, n, m) = (&self.integrals.context, self.points(), self.m);
-        let mut density = ctx.allocate::<f64>(2 * n)?;
-        let mut gradient = ctx.allocate::<f64>(6 * n)?;
-        let mut tau = ctx.allocate::<f64>(2 * n)?;
+        let mut density = ctx.allocate::<R>(2 * n)?;
+        let mut gradient = ctx.allocate::<R>(6 * n)?;
+        let mut tau = ctx.allocate::<R>(2 * n)?;
         for (s, v) in v.iter().enumerate() {
             meta::general_changes(
                 meta::MetaBasis {
@@ -912,13 +939,13 @@ impl<'a> Ground<'a> {
         Ok([density, gradient, tau])
     }
     /// `dv sum_r phi_p(r) w(r) phi_q(r)` of a local potential in the orbitals of spin `s`.
-    fn elements(&self, s: usize, w: &[f64]) -> Result<DMatrix<f64>> {
+    fn elements(&self, s: usize, w: &[R]) -> Result<DMatrix<R>> {
         let (n, m) = (self.points(), self.m);
         let phi = self.samples(s)?;
-        let dv = self.integrals.grid.index.dv();
+        let dv = R::constant(self.integrals.grid.index.dv());
         Ok(DMatrix::from_fn(m, m, |p, q| {
             let (a, b) = (&phi[p * n..(p + 1) * n], &phi[q * n..(q + 1) * n]);
-            dv * (0..n).map(|k| a[k] * w[k] * b[k]).sum::<f64>()
+            dv * (0..n).map(|k| a[k] * w[k] * b[k]).sum::<R>()
         }))
     }
     /// The first-order Fock change `F1_s[V] = d/ds F_s[D + s V]` of the spin densities `V` (orbital
@@ -927,19 +954,19 @@ impl<'a> Ground<'a> {
     /// Hartree-Fock: `J - K` of its pair factors, and no potential change.
     pub(crate) fn fock1(
         &self,
-        v: [&DMatrix<f64>; 2],
-    ) -> Result<([DMatrix<f64>; 2], Option<Buffer<f64>>)> {
+        v: [&DMatrix<R>; 2],
+    ) -> Result<([DMatrix<R>; 2], Option<Buffer<R>>)> {
         let Some(semilocal) = self.semilocal.as_ref() else {
             return Ok((self.exchange_fock(v, true), None));
         };
         let ctx = &self.integrals.context;
         let n = self.points();
-        let mut spins = ctx.allocate::<f64>(2 * n)?;
+        let mut spins = ctx.allocate::<R>(2 * n)?;
         self.density(0, v[0], &mut spins.as_mut_slice()[..n])?;
         self.density(1, v[1], &mut spins.as_mut_slice()[n..])?;
         let mut xc_change = match (&semilocal.kernel, &semilocal.meta) {
             (Some(kernel), _) => {
-                let mut xc_change = ctx.allocate::<f64>(2 * n)?;
+                let mut xc_change = ctx.allocate::<R>(2 * n)?;
                 let mut scratch = kernel.scratch(ctx)?;
                 kernel.apply(
                     &self.integrals.grid,
@@ -951,7 +978,7 @@ impl<'a> Ground<'a> {
             }
             (None, Some(ground)) => {
                 let [_, gradient, tau] = self.meta_changes(v)?;
-                let mut xc_change = ctx.allocate::<f64>(10 * n)?;
+                let mut xc_change = ctx.allocate::<R>(10 * n)?;
                 let (local, rest) = xc_change.as_mut_slice().split_at_mut(2 * n);
                 let (kinetic, flux) = rest.split_at_mut(2 * n);
                 ground.kernel.apply(
@@ -969,9 +996,10 @@ impl<'a> Ground<'a> {
             (None, None) => return Err(invalid("a Kohn-Sham reference has no XC kernel")),
         };
         if let Some(nonlocal) = &semilocal.nonlocal {
+            // The rVV10 correlation's own fields are float64 whatever the scalar.
             let mut total = ctx.allocate::<f64>(n)?;
             for k in 0..n {
-                total.as_mut_slice()[k] = spins.as_slice()[k] + spins.as_slice()[n + k];
+                total.as_mut_slice()[k] = (spins.as_slice()[k] + spins.as_slice()[n + k]).report();
             }
             let change = nonlocal.potential_change(
                 ctx,
@@ -984,7 +1012,7 @@ impl<'a> Ground<'a> {
                     .iter_mut()
                     .zip(change.as_slice())
                 {
-                    *dst += src;
+                    *dst += R::constant(src);
                 }
             }
         }
@@ -992,22 +1020,23 @@ impl<'a> Ground<'a> {
             .poisson
             .try_borrow_mut()
             .map_err(|_| invalid("gradient Poisson solver is already borrowed"))?;
-        let mut source = ctx.allocate::<C64>(n)?;
-        let mut hartree = ctx.allocate::<C64>(n)?;
+        let mut source = ctx.allocate::<Complex<R>>(n)?;
+        let mut hartree = ctx.allocate::<Complex<R>>(n)?;
         for k in 0..n {
-            source.as_mut_slice()[k] = C64::new(spins.as_slice()[k] + spins.as_slice()[n + k], 0.);
+            source.as_mut_slice()[k] =
+                Complex::new(spins.as_slice()[k] + spins.as_slice()[n + k], R::ZERO);
         }
         poisson.solve_into(source.as_slice(), hartree.as_mut_slice())?;
         // The compensation pairs see the total density matrix: `w_k tr[B_k (D_up + D_dn)]`.
-        let charges: Vec<f64> = self
+        let charges: Vec<R> = self
             .weights
             .iter()
             .enumerate()
-            .map(|(k, w)| {
+            .map(|(k, &w)| {
                 w * (self.channel(0).pairs[k].dot(v[0]) + self.channel(1).pairs[k].dot(v[1]))
             })
             .collect();
-        let hartree: Vec<f64> = hartree.as_slice().iter().map(|z| z.re).collect();
+        let hartree: Vec<R> = hartree.as_slice().iter().map(|z| z.re).collect();
         let mut out = [DMatrix::zeros(0, 0), DMatrix::zeros(0, 0)];
         for (s, f) in out.iter_mut().enumerate() {
             *f = self.xc_elements(s, xc_change.as_slice(), Some(&hartree))?;
@@ -1029,12 +1058,12 @@ impl<'a> Ground<'a> {
             if let Some((_, kernels, _)) = &hybrid.spheres {
                 let frame = [0, 1].map(|s| {
                     let c = &self.channel(s).frame;
-                    c * v[s] * c.transpose()
+                    (c * v[s] * c.transpose()).map(|x| x.report())
                 });
                 let focks = kernels.apply(&frame[0], &frame[1])?;
                 for (s, f) in out.iter_mut().enumerate() {
                     let c = &self.channel(s).frame;
-                    *f -= c.transpose() * &focks[s] * c * hybrid.fraction;
+                    *f -= c.transpose() * focks[s].map(R::constant) * c * hybrid.fraction;
                 }
             }
         }
@@ -1047,22 +1076,22 @@ impl<'a> Ground<'a> {
     /// by `tau2 = -|j[T']|^2 / 2n` (`tau~ = tau - |j|^2 / 2n`) and whose local part adds the
     /// `1/n` of `tau~`, `-v_tau tau2 / n`. The mixed terms of the two directions are of third
     /// order, so this is the second change along `T` plus that along `i T'`.
-    fn second(&self, t: [&DMatrix<f64>; 2], imaginary: [&DMatrix<f64>; 2]) -> Result<Buffer<f64>> {
+    fn second(&self, t: [&DMatrix<R>; 2], imaginary: [&DMatrix<R>; 2]) -> Result<Buffer<R>> {
         let semilocal = self.semilocal()?;
         let ctx = &self.integrals.context;
         let n = self.points();
         if let Some(ground) = &semilocal.meta {
             let [density, gradient, tau] = self.meta_changes(t)?;
             let (rho, weights) = (ground.rho.as_slice(), ground.weights.as_slice());
-            let mut tau2 = ctx.allocate::<f64>(2 * n)?;
+            let mut tau2 = ctx.allocate::<R>(2 * n)?;
             for (s, v) in imaginary.iter().enumerate() {
                 let j = self.current(s, v)?;
                 let j = j.as_slice();
                 for k in 0..n {
                     let density = rho[s * n + k];
-                    if density > 0. {
-                        let j2: f64 = (0..3).map(|a| j[a * n + k].powi(2)).sum();
-                        tau2.as_mut_slice()[s * n + k] = -0.5 * j2 / density;
+                    if density > R::ZERO {
+                        let j2: R = (0..3).map(|a| j[a * n + k] * j[a * n + k]).sum();
+                        tau2.as_mut_slice()[s * n + k] = R::constant(-0.5) * j2 / density;
                     }
                 }
             }
@@ -1089,11 +1118,11 @@ impl<'a> Ground<'a> {
                 )?;
             }
             for v in out.as_mut_slice() {
-                *v *= 2.;
+                *v *= R::constant(2.);
             }
             return Ok(out);
         }
-        let mut spins = ctx.allocate::<f64>(2 * n)?;
+        let mut spins = ctx.allocate::<R>(2 * n)?;
         self.density(0, t[0], &mut spins.as_mut_slice()[..n])?;
         self.density(1, t[1], &mut spins.as_mut_slice()[n..])?;
         let mut out = xc_kernel::second_change(
@@ -1114,7 +1143,7 @@ impl<'a> Ground<'a> {
             )?;
         }
         for v in out.as_mut_slice() {
-            *v *= 2.;
+            *v *= R::constant(2.);
         }
         Ok(out)
     }
@@ -1124,13 +1153,14 @@ impl<'a> Ground<'a> {
         ctx: &mandacaru_math::Context,
         grid: &mandacaru_math::SpatialGrid,
         nonlocal: &mandacaru_models::nonlocal::Reference,
-        dn: &[f64],
-        out: &mut [f64],
+        dn: &[R],
+        out: &mut [R],
     ) -> Result<()> {
         let n = grid.index.points();
+        // The rVV10 correlation's own fields are float64 whatever the scalar.
         let mut total = ctx.allocate::<f64>(n)?;
         for k in 0..n {
-            total.as_mut_slice()[k] = dn[k] + dn[n + k];
+            total.as_mut_slice()[k] = (dn[k] + dn[n + k]).report();
         }
         let (_, dv2) = nonlocal.second_change(
             ctx,
@@ -1141,10 +1171,25 @@ impl<'a> Ground<'a> {
         )?;
         for s in 0..2 {
             for (dst, &src) in out[s * n..(s + 1) * n].iter_mut().zip(dv2.as_slice()) {
-                *dst += src;
+                *dst += R::constant(src);
             }
         }
         Ok(())
+    }
+    /// The integrals as float64 ones, for the pieces of a screened hybrid's gradient that are
+    /// held in float64 only (the spheres' polarization derivative and the coupled exchange); a
+    /// float32 reference is refused by name.
+    fn wide(&self) -> Result<&MolecularIntegrals<f64>> {
+        (self.integrals as &dyn std::any::Any)
+            .downcast_ref::<MolecularIntegrals<f64>>()
+            .ok_or_else(|| {
+                mandacaru_math::Error::Unsupported(
+                    "the excited-state force of a screened hybrid (xc='hse06') is float64 only: \
+                     the spheres' polarization derivative and the coupled exchange are not yet \
+                     generic in the precision"
+                        .into(),
+                )
+            })
     }
 
     /// The fixed-density gradient of the spin densities `d` (orbital matrices of each spin), with
@@ -1153,18 +1198,18 @@ impl<'a> Ground<'a> {
     /// force contraction at a given density, three per atom.
     fn fixed(
         &self,
-        d: [&DMatrix<f64>; 2],
-        w: Option<[&DMatrix<f64>; 2]>,
-        v: &[f64],
-    ) -> Result<Vec<f64>> {
+        d: [&DMatrix<R>; 2],
+        w: Option<[&DMatrix<R>; 2]>,
+        v: &[R],
+    ) -> Result<Vec<R>> {
         Ok(self.fixed_gradient(d, w, v)?.total.as_slice().to_vec())
     }
     fn fixed_gradient(
         &self,
-        d: [&DMatrix<f64>; 2],
-        w: Option<[&DMatrix<f64>; 2]>,
-        v: &[f64],
-    ) -> Result<Gradient> {
+        d: [&DMatrix<R>; 2],
+        w: Option<[&DMatrix<R>; 2]>,
+        v: &[R],
+    ) -> Result<Gradient<R>> {
         let integrals = self.integrals;
         let ctx = &integrals.context;
         let n = self.points();
@@ -1174,7 +1219,7 @@ impl<'a> Ground<'a> {
             .ok_or_else(|| invalid("excited-state forces need a PAW setup"))?;
         // The densities of `d` as they are: `dft::grid_densities` floors a density at zero, and the
         // directions `D +- P`, `D +- T` reach negative values where the virtual orbitals dominate.
-        let mut valence = ctx.allocate::<f64>(2 * n)?;
+        let mut valence = ctx.allocate::<R>(2 * n)?;
         self.density(0, d[0], &mut valence.as_mut_slice()[..n])?;
         self.density(1, d[1], &mut valence.as_mut_slice()[n..])?;
         let mut matrices = vec![
@@ -1189,36 +1234,44 @@ impl<'a> Ground<'a> {
     }
 
     /// The Kohn-Sham Fock matrices in the orthonormal frame (per spin).
-    pub(crate) fn focks(&self) -> Result<&[DMatrix<f64>]> {
+    pub(crate) fn focks(&self) -> Result<&[DMatrix<R>]> {
         Ok(&self.semilocal()?.focks)
     }
 
     /// The explicit nuclear gradient `tr(L F_KS^{(x)}[D_0])` of the symmetric orbital-response
     /// matrices `l` (in each spin's canonical orbitals) on the Kohn-Sham reference.
-    pub(crate) fn ks_orbital_gradient(&self, l: [&DMatrix<f64>; 2]) -> Result<Vec<f64>> {
+    pub(crate) fn ks_orbital_gradient(&self, l: [&DMatrix<R>; 2]) -> Result<Vec<R>> {
         let semilocal = self.semilocal()?;
         let (_, dv) = self.fock1(l)?;
         let dv = dv.ok_or_else(|| invalid("a Kohn-Sham reference has no XC potential change"))?;
         let v0 = semilocal.potentials.as_slice();
-        let along = |sign: f64| -> Vec<f64> {
+        let along = |sign: R| -> Vec<R> {
             (0..v0.len())
                 .map(|k| v0[k] + sign * dv.as_slice()[k])
                 .collect()
         };
         let d0 = [0, 1].map(|s| {
             let o = self.channel(s).o;
-            DMatrix::from_fn(self.m, self.m, |p, q| if p == q && p < o { 1. } else { 0. })
+            DMatrix::from_fn(self.m, self.m, |p, q| {
+                if p == q && p < o {
+                    R::ONE
+                } else {
+                    R::ZERO
+                }
+            })
         });
         let plus_d = [&d0[0] + l[0], &d0[1] + l[1]];
         let minus_d = [&d0[0] - l[0], &d0[1] - l[1]];
-        let plus = self.fixed([&plus_d[0], &plus_d[1]], None, &along(1.))?;
-        let minus = self.fixed([&minus_d[0], &minus_d[1]], None, &along(-1.))?;
-        let mut total: Vec<f64> = plus
+        let plus = self.fixed([&plus_d[0], &plus_d[1]], None, &along(R::ONE))?;
+        let minus = self.fixed([&minus_d[0], &minus_d[1]], None, &along(-R::ONE))?;
+        let half = R::constant(0.5);
+        let mut total: Vec<R> = plus
             .iter()
             .zip(&minus)
-            .map(|(p, m)| 0.5 * (p - m))
+            .map(|(p, m)| half * (*p - *m))
             .collect();
         if let Some(hybrid) = &self.hybrid {
+            let wide = self.wide()?;
             let setup = self
                 .integrals
                 .paw_setup
@@ -1232,30 +1285,31 @@ impl<'a> Ground<'a> {
                 DMatrix::zeros(self.channel(1).o, self.m - self.channel(1).o),
             ];
             let (orbitals, couplings) = self.coupled_directions(&p, &t, &v)?;
-            let ao = |x: [&DMatrix<f64>; 2]| {
+            let ao = |x: [&DMatrix<R>; 2]| {
                 [0, 1].map(|s| {
                     let c = &self.channel(s).raw;
-                    c * x[s] * c.transpose()
+                    (c * x[s] * c.transpose()).map(|z| z.report())
                 })
             };
             let (d0_ao, p_ao, t_ao) = (ao([&d0[0], &d0[1]]), ao(l), ao([&zero, &zero]));
+            let fraction = hybrid.fraction.report();
             let spheres = setup.hybrid_sphere_derivative(
-                self.integrals,
+                wide,
                 hybrid.omega,
-                hybrid.fraction,
+                fraction,
                 [&d0_ao[0], &d0_ao[1]],
                 [&p_ao[0], &p_ao[1]],
                 [&t_ao[0], &t_ao[1]],
             )?;
-            let exchange = self.integrals.coupled_exchange_gradient(
+            let exchange = wide.coupled_exchange_gradient(
                 setup,
                 &orbitals,
                 &couplings,
                 hybrid.omega,
-                hybrid.fraction,
+                fraction,
             )?;
             for (dst, (a, b)) in total.iter_mut().zip(spheres.iter().zip(&exchange)) {
-                *dst += a + b;
+                *dst += R::constant(a + b);
             }
         }
         Ok(total)
@@ -1271,33 +1325,39 @@ impl<'a> Ground<'a> {
     /// closed shell's one channel stands for both spins.
     fn coupled_directions(
         &self,
-        p: &[DMatrix<f64>; 2],
-        t: &[DMatrix<f64>; 2],
-        v: &[DMatrix<f64>; 2],
+        p: &[DMatrix<R>; 2],
+        t: &[DMatrix<R>; 2],
+        v: &[DMatrix<R>; 2],
     ) -> Result<(Vec<Vec<C64>>, DMatrix<f64>)> {
+        // The coupled exchange is held in float64 ([`Self::wide`]).
         let m = self.m;
         let spins = if self.channels.len() == 1 { 2. } else { 1. };
         let mut orbitals: Vec<Vec<C64>> = vec![];
         // (channel, density, weight); density 0 the occupied, 1 relaxed, 2 symmetric, 3 imaginary.
         let mut tags: Vec<(usize, usize, f64)> = vec![];
         for (s, channel) in self.channels.iter().enumerate() {
-            let (raw, o) = (&channel.raw, channel.o);
+            let (raw, o) = (channel.raw.map(|z| z.report()), channel.o);
+            let (p_s, t_s, v_s) = (
+                p[s].map(|z| z.report()),
+                t[s].map(|z| z.report()),
+                v[s].map(|z| z.report()),
+            );
             let real = |x: nalgebra::DVector<f64>| x.iter().map(|&z| C64::new(z, 0.)).collect();
             for i in 0..o {
                 orbitals.push(real(raw.column(i).into_owned()));
                 tags.push((s, 0, 1.));
             }
-            for (density, x) in [(1, &p[s]), (2, &t[s])] {
+            for (density, x) in [(1, &p_s), (2, &t_s)] {
                 let (values, vectors) = real_eigen((x + x.transpose()) * 0.5)?;
                 let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
                 for (j, &value) in values.iter().enumerate() {
                     if value.abs() > 1e-14 * largest {
-                        orbitals.push(real(raw * vectors.column(j)));
+                        orbitals.push(real(&raw * vectors.column(j)));
                         tags.push((s, density, value));
                     }
                 }
             }
-            let svd = (&v[s] * 0.5).svd(true, true);
+            let svd = (&v_s * 0.5).svd(true, true);
             let (Some(left), Some(right)) = (svd.u.as_ref(), svd.v_t.as_ref()) else {
                 return Err(invalid("the amplitudes have no singular vectors"));
             };
@@ -1347,12 +1407,12 @@ impl<'a> Ground<'a> {
     /// `m^4` tensor exists.
     fn hartree_fock_explicit(
         mut self,
-        d: &[DMatrix<f64>; 2],
-        p: &[DMatrix<f64>; 2],
-        t: &[DMatrix<f64>; 2],
-        imaginary: &[DMatrix<f64>; 2],
-        w: &[DMatrix<f64>; 2],
-    ) -> Result<Gradient> {
+        d: &[DMatrix<R>; 2],
+        p: &[DMatrix<R>; 2],
+        t: &[DMatrix<R>; 2],
+        imaginary: &[DMatrix<R>; 2],
+        w: &[DMatrix<R>; 2],
+    ) -> Result<Gradient<R>> {
         use crate::variational_gradient::FixedDensities;
         // The ground is consumed: the explicit derivative needs the orbitals and energies, not the
         // pair factors (`R m^2` numbers per channel), and holds its grid stage's arrays below.
@@ -1375,7 +1435,7 @@ impl<'a> Ground<'a> {
             two.iter().map(|f| f.u.len() + f.v.len()).sum::<usize>(),
             8,
         ])?)?;
-        let ao = |x: &[DMatrix<f64>; 2]| {
+        let ao = |x: &[DMatrix<R>; 2]| {
             [0, 1].map(|s| {
                 let c = &self.channel(s).raw;
                 c * &x[s] * c.transpose()
@@ -1388,7 +1448,7 @@ impl<'a> Ground<'a> {
                 if a == b && a < channel.o {
                     channel.energies[a]
                 } else {
-                    0.
+                    R::ZERO
                 }
             })
         });
@@ -1406,41 +1466,47 @@ impl<'a> Ground<'a> {
 
 /// The orbital Hessian `A + B` the Z-vector solves with (the one [`Hessian`] of the molecule's
 /// responses): the closed shell's singlet.
-impl Hessian for Response<'_> {
+impl<R: MolecularReal> Hessian<R> for Response<'_, R> {
     fn dimension(&self) -> usize {
         self.delta().len()
     }
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>> {
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
         let block = DMatrix::from_column_slice(z.len(), 1, z.as_slice());
         Ok(self.sum(&block)?.column(0).into_owned())
     }
-    fn energy_gaps(&self) -> DVector<f64> {
+    fn energy_gaps(&self) -> DVector<R> {
         DVector::from_column_slice(self.delta())
     }
 }
 /// The unrestricted reference's spin-conserving `A + B`.
-impl Hessian for Unrestricted<'_> {
+impl<R: MolecularReal> Hessian<R> for Unrestricted<'_, R> {
     fn dimension(&self) -> usize {
         self.delta().len()
     }
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>> {
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
         let block = DMatrix::from_column_slice(z.len(), 1, z.as_slice());
         Ok(self.sum(&block)?.column(0).into_owned())
     }
-    fn energy_gaps(&self) -> DVector<f64> {
+    fn energy_gaps(&self) -> DVector<R> {
         DVector::from_column_slice(self.delta())
     }
+}
+
+/// The relative residual the Z-vector solve is asked to reach: `1e-11` where the arithmetic
+/// resolves it (float64), 64 roundings otherwise.
+pub(super) fn z_tolerance<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-11, 64)
 }
 
 /// `A z = b` on the `A + B` of `response` by the molecule's one conjugate-gradient solve
 /// ([`crate::variational_gradient::cphf::pcg`]): the solution, the final relative residual and
 /// the iterations; a solve that does not reach `tolerance` raises.
-pub(super) fn z_vector(
-    response: &dyn Hessian,
-    b: &[f64],
-    tolerance: f64,
+pub(super) fn z_vector<R: MolecularReal>(
+    response: &dyn Hessian<R>,
+    b: &[R],
+    tolerance: R,
     max_iterations: usize,
-) -> Result<(Vec<f64>, f64, usize)> {
+) -> Result<(Vec<R>, R, usize)> {
     let solve = crate::variational_gradient::cphf::pcg(
         response,
         &DVector::from_column_slice(b),
@@ -1462,24 +1528,24 @@ pub(super) fn z_vector(
 
 /// The energy and analytic gradient of the excited state `root` (0-based) of `request`'s spin
 /// symmetry (Tamm-Dancoff or Casida, adiabatic LDA or PBE, a closed-shell PAW-LCAO molecule).
-pub fn excited_state(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub fn excited_state<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
     root: usize,
-) -> Result<ExcitedState> {
+) -> Result<ExcitedState<R>> {
     pick(integrals, reference, request, root, None)?.gradient(integrals, reference)
 }
 
 /// [`excited_state`] for the next geometry of a scan ([`Track::Overlap`]): of the lowest
 /// `previous.root + 3` roots, the one whose transition density overlaps most with
 /// `previous.transition` (in the overlap metric of this geometry's basis).
-pub fn followed_excited_state(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub fn followed_excited_state<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-    previous: &Followed,
-) -> Result<ExcitedState> {
+    previous: &Followed<R>,
+) -> Result<ExcitedState<R>> {
     pick(integrals, reference, request, previous.root, Some(previous))?
         .gradient(integrals, reference)
 }

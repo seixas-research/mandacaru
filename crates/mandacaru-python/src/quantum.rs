@@ -4,9 +4,7 @@ use mandacaru_math::{storage::Precision, Context, Real, Reservation, C64};
 use mandacaru_quantum::hva::HvaOptions;
 use mandacaru_quantum::{optimizer, GroundSolve, QuantumProblem, SolveOptions};
 use num_complex::Complex;
-use numpy::{
-    Complex32, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods,
-};
+use numpy::{Complex32, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
     prelude::*,
@@ -194,16 +192,6 @@ impl Problem {
         match self {
             Self::Float64(_) => Precision::Float64,
             Self::Float32(_) => Precision::Float32,
-        }
-    }
-    /// The float64 problem, for what the float32 calculation does not offer: the call refuses by
-    /// name rather than run another precision.
-    pub fn float64(&self, what: &str) -> PyResult<&QuantumProblem<f64>> {
-        match self {
-            Self::Float64(p) => Ok(p),
-            Self::Float32(_) => Err(PyValueError::new_err(format!(
-                "{what} is available at precision='float64' only"
-            ))),
         }
     }
 }
@@ -740,10 +728,10 @@ impl PyQuantumProblem {
         energy_ha: f64,
         status_json: &str,
         method: &str,
-        hessian: Option<PyReadonlyArray2<'_, f64>>,
+        hessian: Option<&Bound<'_, PyAny>>,
         hessian_optimizer: Option<&str>,
     ) -> PyResult<super::persistence::PySnapshot> {
-        let hessian: Option<Vec<f64>> = hessian.map(|h| h.as_array().iter().copied().collect());
+        let hessian = crate::arrays::hessian_in(hessian)?;
         if hessian.is_some() && hessian_optimizer.is_none() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "a checkpoint Hessian needs the optimizer that kept it (hessian_optimizer)",
@@ -799,10 +787,10 @@ impl PyQuantumProblem {
         weights: Vec<f64>,
         energies_ha: Vec<f64>,
         status_json: &str,
-        hessian: Option<PyReadonlyArray2<'_, f64>>,
+        hessian: Option<&Bound<'_, PyAny>>,
         hessian_optimizer: Option<&str>,
     ) -> PyResult<super::persistence::PySnapshot> {
-        let hessian: Option<Vec<f64>> = hessian.map(|h| h.as_array().iter().copied().collect());
+        let hessian = crate::arrays::hessian_in(hessian)?;
         if hessian.is_some() && hessian_optimizer.is_none() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "a checkpoint Hessian needs the optimizer that kept it (hessian_optimizer)",
@@ -1174,15 +1162,12 @@ impl PyQuantumProblem {
         limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         use mandacaru_quantum::{pool_measurement::batch_bytes, pool_measurement::PoolWalk};
-        let p = self
-            .inner
-            .float64("the measurement plan of the pool gradients of a circuit device")?;
-        let (walk, pool_size) = py
+        let (walk, pool_size) = with_problem!(&self.inner, p => py
             .detach(|| {
                 p.pool_paulis_within(batch_bytes(&p.context), limit)
                     .map(|walk| (walk, p.pool.len()))
             })
-            .map_err(error)?;
+            .map_err(error)?);
         let out = PyDict::new(py);
         out.set_item("pool_size", pool_size)?;
         match walk {
@@ -1239,12 +1224,9 @@ impl PyQuantumProblem {
         if !enabled {
             return Ok(None);
         }
-        let problem = self
-            .inner
-            .float64("the symmetry verifier of a sampling device")?;
-        let verifier = py
+        let verifier = with_problem!(&self.inner, problem => py
             .detach(|| mandacaru_quantum::verification::Verifier::find(&problem.context, problem))
-            .map_err(error)?;
+            .map_err(error)?);
         Ok(Some(crate::verification::PyVerifier::new(verifier)))
     }
     #[getter]
@@ -1259,17 +1241,16 @@ impl PyQuantumProblem {
     /// The plan that measures the spatial RDMs on a circuit device (`quantum::rdm_measurement`).
     #[pyo3(signature=(limit=None))]
     fn rdm_measurement(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<PyRdmMeasurement> {
-        let problem = self
-            .inner
-            .float64("the RDM measurement plan of a circuit device")?;
-        let inner = py
-            .detach(|| {
-                mandacaru_quantum::rdm_measurement::RdmMeasurement::of_problem(problem, limit)
+        with_problem!(&self.inner, problem => {
+            let inner = py
+                .detach(|| {
+                    mandacaru_quantum::rdm_measurement::RdmMeasurement::of_problem(problem, limit)
+                })
+                .map_err(error)?;
+            Ok(PyRdmMeasurement {
+                context: problem.context.clone(),
+                inner,
             })
-            .map_err(error)?;
-        Ok(PyRdmMeasurement {
-            context: problem.context.clone(),
-            inner,
         })
     }
     /// The (labels, angles) of the ansatz circuit at `indices` and `parameters`
@@ -1279,9 +1260,10 @@ impl PyQuantumProblem {
         indices: Vec<usize>,
         parameters: Vec<f64>,
     ) -> PyResult<(Vec<String>, Vec<f64>)> {
-        let problem = self.inner.float64("a circuit of the ansatz")?;
-        mandacaru_quantum::execution::circuit_rotations(problem, &indices, &parameters)
-            .map_err(error)
+        with_problem!(&self.inner, problem => {
+            mandacaru_quantum::execution::circuit_rotations(problem, &indices, &entered(&parameters))
+                .map_err(error)
+        })
     }
     /// The cost of the device Hessian before any job: `(rotations, energy evaluations,
     /// circuits)`, the circuits of a `sampled` device counted in the bases of the energy measured
@@ -1293,9 +1275,15 @@ impl PyQuantumProblem {
         parameters: Vec<f64>,
         sampled: bool,
     ) -> PyResult<(usize, usize, usize)> {
-        let problem = self.inner.float64("the device Hessian plan")?;
-        mandacaru_quantum::execution::device_hessian_plan(problem, &indices, &parameters, sampled)
+        with_problem!(&self.inner, problem => {
+            mandacaru_quantum::execution::device_hessian_plan(
+                problem,
+                &indices,
+                &entered(&parameters),
+                sampled,
+            )
             .map_err(error)
+        })
     }
     /// The energy, gradient and Hessian measured on the device through `executor` (one call),
     /// and the Z vector of the native truncated solve (`None` under the gradient floor). On a
@@ -1321,11 +1309,15 @@ impl PyQuantumProblem {
         parameters: Vec<f64>,
         z: Vec<f64>,
     ) -> PyResult<Vec<(Vec<String>, Vec<f64>, usize, f64)>> {
-        let problem = self
-            .inner
-            .float64("the shifted circuits of a device gradient")?;
-        mandacaru_quantum::execution::shifted_circuits(problem, &indices, &parameters, &z)
+        with_problem!(&self.inner, problem => {
+            mandacaru_quantum::execution::shifted_circuits(
+                problem,
+                &indices,
+                &entered(&parameters),
+                &z,
+            )
             .map_err(error)
+        })
     }
     #[pyo3(signature=(state,*,two_body=true))]
     fn rdms<'py>(
@@ -1463,7 +1455,7 @@ impl PyQuantumProblem {
         track_best: bool,
         initial_parameters: Option<Vec<f64>>,
         initial_indices: Option<Vec<usize>>,
-        initial_hessian: Option<PyReadonlyArray2<'_, f64>>,
+        initial_hessian: Option<&Bound<'_, PyAny>>,
         optimizer: &str,
         resume: Option<&super::persistence::PySnapshot>,
         callback: Option<Py<PyAny>>,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame_clamp::KINETIC_NOISE;
 
 /// `f = n_up tau_up + n_dn tau_dn`: `f~ = (n tau_0 + m . T) / 2` (the quotient `q2`).
 struct DensityKinetic;

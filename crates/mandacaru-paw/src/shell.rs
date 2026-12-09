@@ -18,9 +18,9 @@ use super::{
     invalid,
     onecenter::{Basis, Channel},
 };
-use mandacaru_math::{spline::simpson, Buffer, Context, Result};
+use mandacaru_math::{spline::simpson, Buffer, Context, Real, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64;
+use num_complex::Complex;
 
 /// Largest number of partial waves per channel the weights accept.
 const MAX_WAVES: usize = 8;
@@ -338,11 +338,11 @@ fn weights_parts<'a>(
 /// Hermitian occupation matrix (the caller halves `R` for a restricted run). The output
 /// is `(2l+1)^2` complex numbers, at most `17^2 * 16` bytes = 4.6 KB for `l <= MAX_L = 8`; it is
 /// small, bounded and returned to the caller, so it is not charged to a `Context`.
-pub fn occupation(
+pub fn occupation<R: Real>(
     l: usize,
     weights: &[f64],
-    projected: &DMatrix<Complex64>,
-) -> Result<DMatrix<Complex64>> {
+    projected: &DMatrix<Complex<R>>,
+) -> Result<DMatrix<Complex<R>>> {
     let p = weights.len();
     let m = 2 * l + 1;
     let max_l = mandacaru_models::atom::MAX_L;
@@ -362,15 +362,16 @@ pub fn occupation(
     }
     if projected
         .iter()
-        .any(|x| !x.re.is_finite() || !x.im.is_finite())
+        .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
     {
         return Err(invalid("PAW shell: R is not finite"));
     }
+    // The weights are a table of the dataset (float64): the product of two is rounded once.
     Ok(DMatrix::from_fn(m, m, |a, b| {
-        let mut sum = Complex64::new(0., 0.);
+        let mut sum = Complex::new(R::ZERO, R::ZERO);
         for i in 0..p {
             for j in 0..p {
-                sum += projected[(a * p + i, b * p + j)] * (weights[i] * weights[j]);
+                sum += projected[(a * p + i, b * p + j)] * R::constant(weights[i] * weights[j]);
             }
         }
         sum
@@ -447,41 +448,50 @@ impl RealOrthonormalMetric {
 /// `M = q_raw^dagger S^-1 q_raw` (`(2l+1) x (2l+1)`), together with the exact Fréchet derivative
 /// of `M^{-1/2}`.
 #[derive(Clone, Debug)]
-pub struct OrthonormalMetric {
-    pub sqrt: DMatrix<Complex64>,
-    pub inv_sqrt: DMatrix<Complex64>,
-    pub eigenvectors: DMatrix<Complex64>,
-    pub eigenvalues: Vec<f64>,
+pub struct OrthonormalMetric<R: Real = f64> {
+    pub sqrt: DMatrix<Complex<R>>,
+    pub inv_sqrt: DMatrix<Complex<R>>,
+    pub eigenvectors: DMatrix<Complex<R>>,
+    pub eigenvalues: Vec<R>,
 }
 
-impl OrthonormalMetric {
+impl<R: Real> OrthonormalMetric<R> {
     /// Builds `M^{1/2}` and `M^{-1/2}` from the `(2l+1) x (2l+1)` Hermitian Gram matrix `gram`.
-    pub fn from_gram(gram: &DMatrix<Complex64>) -> Result<Self> {
+    /// The singularity floor is [`METRIC_FLOOR`] as entered at float64 and sixteen roundings of
+    /// the Gram matrix at float32.
+    pub fn from_gram(gram: &DMatrix<Complex<R>>) -> Result<Self> {
         let p = gram.nrows();
         if p == 0
             || gram.ncols() != p
-            || gram.iter().any(|x| !x.re.is_finite() || !x.im.is_finite())
+            || gram
+                .iter()
+                .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
         {
             return Err(invalid(
                 "PAW shell: Hubbard Gram matrix must be square and finite",
             ));
         }
-        let herm = (gram + gram.adjoint()) * Complex64::new(0.5, 0.0);
+        let herm = (gram + gram.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         let (values, vectors) = mandacaru_math::linalg::eigen(herm)?;
-        if values.iter().any(|&v| !v.is_finite() || v <= METRIC_FLOOR) {
+        let floor = mandacaru_math::raised_tolerance::<R>(METRIC_FLOOR, 16);
+        if values.iter().any(|&v| !v.is_finite_value() || v <= floor) {
             return Err(invalid(format!(
                 "PAW shell: Hubbard orthonormal projector Gram matrix is singular \
                  (min eigenvalue {:e})",
-                values.first().copied().unwrap_or(0.0)
+                values.first().map_or(0.0, |v| v.report())
             )));
         }
         let sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             p,
-            values.iter().map(|v| Complex64::new(v.sqrt(), 0.0)),
+            values
+                .iter()
+                .map(|v| Complex::new(nalgebra::ComplexField::sqrt(*v), R::ZERO)),
         ));
         let inv_sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             p,
-            values.iter().map(|v| Complex64::new(1.0 / v.sqrt(), 0.0)),
+            values
+                .iter()
+                .map(|v| Complex::new(R::ONE / nalgebra::ComplexField::sqrt(*v), R::ZERO)),
         ));
         let sqrt = &vectors * sqrt_diag * vectors.adjoint();
         let inv_sqrt = &vectors * inv_sqrt_diag * vectors.adjoint();
@@ -496,22 +506,31 @@ impl OrthonormalMetric {
     /// Exact self-adjoint Fréchet derivative kernel `K = L_M(B)` such that for any Hermitian
     /// perturbation `dM`, `tr[B d(M^{-1/2})] = -tr[K dM]`:
     /// `K = U [ (U^dagger B U)_{ab} / (sqrt(lam_a) sqrt(lam_b) (sqrt(lam_a) + sqrt(lam_b))) ] U^dagger`.
-    pub fn frechet_inv_sqrt(&self, b: &DMatrix<Complex64>) -> DMatrix<Complex64> {
+    pub fn frechet_inv_sqrt(&self, b: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
         let p = self.eigenvalues.len();
         let u = &self.eigenvectors;
         let rot = u.adjoint() * b * u;
-        let s: Vec<f64> = self.eigenvalues.iter().map(|v| v.sqrt()).collect();
+        let s: Vec<R> = self
+            .eigenvalues
+            .iter()
+            .map(|v| nalgebra::ComplexField::sqrt(*v))
+            .collect();
         let scaled = DMatrix::from_fn(p, p, |a, b_idx| {
-            rot[(a, b_idx)] / (s[a] * s[b_idx] * (s[a] + s[b_idx]))
+            let denominator = s[a] * s[b_idx] * (s[a] + s[b_idx]);
+            Complex::new(
+                rot[(a, b_idx)].re / denominator,
+                rot[(a, b_idx)].im / denominator,
+            )
         });
         let k = u * scaled * u.adjoint();
-        (&k + k.adjoint()) * Complex64::new(0.5, 0.0)
+        (&k + k.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
     }
 }
 
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+    use num_complex::Complex64;
 
     #[test]
     fn real_and_complex_frechet_inv_sqrt_match_finite_difference() {

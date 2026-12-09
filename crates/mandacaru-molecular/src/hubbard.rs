@@ -1,6 +1,7 @@
 //! DFT+U on-site correction for molecular PAW-LCAO Kohn-Sham states.
 use super::invalid;
-use mandacaru_math::{Context, Result};
+use crate::real::MolecularReal;
+use mandacaru_math::{raised_tolerance, Context, Result};
 use mandacaru_models::{
     hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Projector, hubbard::Spin,
     hubbard_liechtenstein as liechtenstein_model, hubbard_slater::Basis, hubbard_slater::Ratios,
@@ -9,13 +10,30 @@ use mandacaru_models::{
 };
 use mandacaru_paw::shell::RealOrthonormalMetric;
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::{Complex, Complex64 as C64};
 
+/// The matrices of a report, always float64 (the record of a run).
 type Matrix = DMatrix<C64>;
+/// A matrix of the arithmetic `R` of the run.
+type MatrixIn<R> = DMatrix<Complex<R>>;
 
 /// Largest imaginary part of a +U potential of a real occupation matrix, relative to the
-/// largest entry (and 1): rounding of the basis change is 1e-15.
+/// largest entry (and 1): rounding of the basis change is 1e-15 at float64; at float32 it is
+/// never below this many units of the rounding of `R`.
 const POTENTIAL_IMAGINARY: f64 = 1e-10;
+const POTENTIAL_IMAGINARY_UNITS: u32 = 64;
+
+/// The table `m` (float64: a projector, a unitary) rounded once into `R`.
+fn rounded<R: MolecularReal>(m: &DMatrix<f64>) -> DMatrix<R> {
+    m.map(R::constant)
+}
+fn rounded_complex<R: MolecularReal>(m: &DMatrix<C64>) -> MatrixIn<R> {
+    m.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+}
+/// A matrix of the run widened exactly into a report's float64.
+fn reported<R: MolecularReal>(m: &MatrixIn<R>) -> Matrix {
+    m.map(|z| C64::new(z.re.report(), z.im.report()))
+}
 
 /// One correlated atomic shell of a molecule.
 #[derive(Clone)]
@@ -122,19 +140,19 @@ impl MolecularHubbard {
     /// [`unitary_real_to_complex`]; without the rotation the energy of a molecule depends on its
     /// orientation (`J != 0`). The Dudarev form is invariant under a unitary change of basis and
     /// is evaluated on the matrices as they are, so its numbers are untouched.
-    fn evaluate_real_harmonics(
+    fn evaluate_real_harmonics<R: MolecularReal>(
         &self,
         ctx: &Context,
         shell: &MolecularHubbardShell,
         spin: Spin,
-        channels: &[DMatrix<C64>],
-    ) -> Result<(f64, Vec<DMatrix<C64>>)> {
+        channels: &[MatrixIn<R>],
+    ) -> Result<(R, Vec<MatrixIn<R>>)> {
         let p = shell.size();
         let rotation = self
             .form
             .uses_slater_tensor()
-            .then(|| unitary_real_to_complex(shell.l));
-        let flat: Vec<Vec<C64>> = channels
+            .then(|| rounded_complex::<R>(&unitary_real_to_complex(shell.l)));
+        let flat: Vec<Vec<Complex<R>>> = channels
             .iter()
             .map(|n| {
                 let n = match &rotation {
@@ -144,7 +162,7 @@ impl MolecularHubbard {
                 (0..p * p).map(|i| n[(i / p, i % p)]).collect()
             })
             .collect();
-        let refs: Vec<&[C64]> = flat.iter().map(|v| v.as_slice()).collect();
+        let refs: Vec<&[Complex<R>]> = flat.iter().map(|v| v.as_slice()).collect();
         let hubbard = self.parameters(shell)?;
         let eval = match self.form {
             Form::Dudarev => model::evaluate(ctx, &hubbard, shell.l, spin, &refs)?,
@@ -175,26 +193,32 @@ impl MolecularHubbard {
     /// The energy of one shell and its per-spin potential `V^s = dE / dn^s` (real, `(2l+1)^2`)
     /// at the real occupation matrices `n` of its spins (one for a restricted state, two for an
     /// unrestricted one): the single evaluation the Fock matrix and the nuclear gradient share.
-    pub fn shell_response(
+    pub fn shell_response<R: MolecularReal>(
         &self,
         ctx: &Context,
         shell: &MolecularHubbardShell,
-        n: &[DMatrix<f64>],
-    ) -> Result<(f64, Vec<DMatrix<f64>>)> {
+        n: &[DMatrix<R>],
+    ) -> Result<(R, Vec<DMatrix<R>>)> {
         let spin = if n.len() == 1 {
             Spin::Restricted
         } else {
             Spin::Unrestricted
         };
-        let channels: Vec<DMatrix<C64>> = n.iter().map(|m| m.map(|x| C64::new(x, 0.))).collect();
+        let channels: Vec<MatrixIn<R>> = n
+            .iter()
+            .map(|m| m.map(|x| Complex::new(x, R::ZERO)))
+            .collect();
         let (energy, potentials) = self.evaluate_real_harmonics(ctx, shell, spin, &channels)?;
         // A real symmetric `n` is invariant under complex conjugation of the real orbitals, and so
         // is `E_U`: `V` is real. An imaginary part is a defect, never something to drop.
-        let scale = potentials.iter().fold(1f64, |t, v| t.max(v.camax()));
+        let scale = potentials
+            .iter()
+            .fold(R::ONE, |t, v| if v.camax() > t { v.camax() } else { t });
+        let limit = raised_tolerance::<R>(POTENTIAL_IMAGINARY, POTENTIAL_IMAGINARY_UNITS) * scale;
         let potentials = potentials
             .iter()
             .map(|v| {
-                if v.iter().any(|z| z.im.abs() > POTENTIAL_IMAGINARY * scale) {
+                if v.iter().any(|z| z.im.mag() > limit) {
                     return Err(invalid(
                         "the +U potential of a real occupation matrix has an imaginary part",
                     ));
@@ -210,18 +234,18 @@ impl MolecularHubbard {
     /// `V(changes) - V(0)`. Exact, because the energy is quadratic in the occupations (Dudarev and
     /// Liechtenstein) and the potential affine. A complex change is the antisymmetric response
     /// channel: the same expression in a Hermitian occupation matrix.
-    pub(crate) fn shell_linear(
+    pub(crate) fn shell_linear<R: MolecularReal>(
         &self,
         ctx: &Context,
         shell: &MolecularHubbardShell,
-        changes: &[DMatrix<C64>],
-    ) -> Result<Vec<DMatrix<C64>>> {
+        changes: &[MatrixIn<R>],
+    ) -> Result<Vec<MatrixIn<R>>> {
         let spin = if changes.len() == 1 {
             Spin::Restricted
         } else {
             Spin::Unrestricted
         };
-        let zeros: Vec<DMatrix<C64>> = changes
+        let zeros: Vec<MatrixIn<R>> = changes
             .iter()
             .map(|c| DMatrix::zeros(c.nrows(), c.ncols()))
             .collect();
@@ -235,28 +259,35 @@ impl MolecularHubbard {
     /// shell carries, and the potentials `V^s = dE / dn^s` come back complex Hermitian, through
     /// the same real-harmonics bridge as the SCF ([`Self::evaluate_real_harmonics`]). The energy
     /// is real for Hermitian `n`; an imaginary part is a defect and raises.
-    pub fn evaluate_complex(&self, ctx: &Context, d: &[Matrix]) -> Result<(f64, Vec<Matrix>)> {
+    pub fn evaluate_complex<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        d: &[MatrixIn<R>],
+    ) -> Result<(R, Vec<MatrixIn<R>>)> {
         let spin = if d.len() == 1 {
             Spin::Restricted
         } else {
             Spin::Unrestricted
         };
         let m = d[0].nrows();
-        let mut total = 0.;
-        let mut focks = vec![Matrix::zeros(m, m); d.len()];
+        let mut total = R::ZERO;
+        let mut focks = vec![MatrixIn::<R>::zeros(m, m); d.len()];
+        let limit = raised_tolerance::<R>(POTENTIAL_IMAGINARY, POTENTIAL_IMAGINARY_UNITS);
         for shell in &self.shells {
-            let q = shell.q.map(|v| C64::new(v, 0.));
-            let n: Vec<Matrix> = d.iter().map(|ds| q.transpose() * ds * &q).collect();
+            let q = rounded::<R>(&shell.q).map(|v| Complex::new(v, R::ZERO));
+            let n: Vec<MatrixIn<R>> = d.iter().map(|ds| q.transpose() * ds * &q).collect();
             let (energy, potentials) = self.evaluate_real_harmonics(ctx, shell, spin, &n)?;
-            if !energy.is_finite() {
+            if !energy.is_finite_value() {
                 return Err(invalid(
                     "the +U energy of a complex occupation is not finite",
                 ));
             }
             total += energy;
-            let scale = potentials.iter().fold(1f64, |t, v| t.max(v.camax()));
+            let scale = potentials
+                .iter()
+                .fold(R::ONE, |t, v| if v.camax() > t { v.camax() } else { t });
             for (fock, v) in focks.iter_mut().zip(&potentials) {
-                if (v - v.adjoint()).camax() > POTENTIAL_IMAGINARY * scale {
+                if (v - v.adjoint()).camax() > limit * scale {
                     return Err(invalid(
                         "the +U potential of a Hermitian occupation matrix is not Hermitian",
                     ));
@@ -268,37 +299,38 @@ impl MolecularHubbard {
     }
     /// Evaluates the Hubbard energy `E_U`, per-spin Fock additions `Delta F_s = Q V^s Q^T`,
     /// and per-shell report data at the orthonormal Loewdin densities `d`.
-    pub fn evaluate(
+    pub fn evaluate<R: MolecularReal>(
         &self,
         ctx: &Context,
-        d: &[Matrix],
-    ) -> Result<(f64, Vec<DMatrix<f64>>, Vec<MolecularHubbardReport>)> {
+        d: &[MatrixIn<R>],
+    ) -> Result<(R, Vec<DMatrix<R>>, Vec<MolecularHubbardReport>)> {
         let spins = d.len();
         let m = d[0].nrows();
-        let mut total_energy = 0.0;
-        let mut delta_focks = vec![DMatrix::<f64>::zeros(m, m); spins];
+        let mut total_energy = R::ZERO;
+        let mut delta_focks = vec![DMatrix::<R>::zeros(m, m); spins];
         let mut reports = Vec::with_capacity(self.shells.len());
 
         for shell in &self.shells {
             let p = shell.size();
-            let shell_n_real: Vec<DMatrix<f64>> = d
+            let q = rounded::<R>(&shell.q);
+            let shell_n_real: Vec<DMatrix<R>> = d
                 .iter()
-                .map(|ds| shell.q.transpose() * ds.map(|v| v.re) * &shell.q)
+                .map(|ds| q.transpose() * ds.map(|v| v.re) * &q)
                 .collect();
             let (energy, potentials) = self.shell_response(ctx, shell, &shell_n_real)?;
             total_energy += energy;
             for (delta, v) in delta_focks.iter_mut().zip(&potentials) {
-                *delta += &shell.q * v * shell.q.transpose();
+                *delta += &q * v * q.transpose();
             }
 
-            // Report in complex spherical harmonics
-            let u_mat = unitary_real_to_complex(shell.l);
+            // Report in complex spherical harmonics (float64: the record of the run)
+            let u_mat = rounded_complex::<R>(&unitary_real_to_complex(shell.l));
             let mut complex_n = Vec::with_capacity(spins);
             let mut traces = Vec::with_capacity(spins);
             for n_real in &shell_n_real {
-                let nc = &u_mat * n_real.map(|v| C64::new(v, 0.0)) * u_mat.adjoint();
-                traces.push((0..p).map(|i| nc[(i, i)].re).sum());
-                complex_n.push(nc);
+                let nc = &u_mat * n_real.map(|v| Complex::new(v, R::ZERO)) * u_mat.adjoint();
+                traces.push((0..p).map(|i| nc[(i, i)].re.report()).sum());
+                complex_n.push(reported(&nc));
             }
 
             reports.push(MolecularHubbardReport {
@@ -308,7 +340,7 @@ impl MolecularHubbard {
                 u_ha: shell.u,
                 j_ha: shell.j,
                 u_eff_ha: shell.u_eff(),
-                energy_ha: energy,
+                energy_ha: energy.report(),
                 trace: traces,
                 n: complex_n,
                 sphere_fraction: shell.sphere_fraction,
@@ -322,15 +354,15 @@ impl MolecularHubbard {
     /// Evaluates one spinor shell from its four `(p x p)` spin blocks `[uu, ud, du, dd]` in
     /// the real-harmonic basis (`shell.q` / `shell.q_ao`): the shared evaluator for spinor Fock
     /// matrices and analytic nuclear gradients.
-    pub fn spinor_shell_response(
+    pub fn spinor_shell_response<R: MolecularReal>(
         &self,
         ctx: &Context,
         shell: &MolecularHubbardShell,
-        blocks: &[Matrix; 4],
-    ) -> Result<spinor_model::Evaluation> {
+        blocks: &[MatrixIn<R>; 4],
+    ) -> Result<spinor_model::Evaluation<R>> {
         let p = shell.size();
         let layout = SpinorLayout::new(shell.l, true)?;
-        let flat: [Vec<C64>; 4] =
+        let flat: [Vec<Complex<R>>; 4] =
             std::array::from_fn(|k| (0..p * p).map(|i| blocks[k][(i / p, i % p)]).collect());
         let refs = [&flat[0][..], &flat[1][..], &flat[2][..], &flat[3][..]];
         let occ = SpinorOcc::from_blocks(ctx, layout, refs)?;
@@ -346,8 +378,12 @@ impl MolecularHubbard {
     /// First-order change `F_U(D + dD) - F_U(D) = F_U(dD) - F_U(0)` of the `2m x 2m` spinor
     /// Hubbard Fock matrix under a Hermitian spinor perturbation `change` (exact because both
     /// Dudarev and Liechtenstein spinor DFT+U functionals are quadratic in `n`).
-    pub fn spinor_linear(&self, ctx: &Context, change: &Matrix) -> Result<Matrix> {
-        let zeros = Matrix::zeros(change.nrows(), change.ncols());
+    pub fn spinor_linear<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        change: &MatrixIn<R>,
+    ) -> Result<MatrixIn<R>> {
+        let zeros = MatrixIn::<R>::zeros(change.nrows(), change.ncols());
         let (_, origin, _) = self.evaluate_spinor(ctx, &zeros)?;
         let (_, moved, _) = self.evaluate_spinor(ctx, change)?;
         Ok(moved - origin)
@@ -355,28 +391,28 @@ impl MolecularHubbard {
 
     /// Evaluates the Hubbard energy `E_U`, the `2m x 2m` spin-major Fock addition
     /// `Delta F = Q_2 V Q_2^T`, and per-shell report data at the orthonormal spinor density `d`.
-    pub fn evaluate_spinor(
+    pub fn evaluate_spinor<R: MolecularReal>(
         &self,
         ctx: &Context,
-        d: &Matrix,
-    ) -> Result<(f64, Matrix, Vec<MolecularHubbardReport>)> {
+        d: &MatrixIn<R>,
+    ) -> Result<(R, MatrixIn<R>, Vec<MolecularHubbardReport>)> {
         let m = d.nrows() / 2;
         if d.shape() != (2 * m, 2 * m) {
             return Err(invalid("spinor Hubbard evaluation needs a 2m x 2m density"));
         }
-        let mut total_energy = 0.0;
-        let mut delta_fock = Matrix::zeros(2 * m, 2 * m);
+        let mut total_energy = R::ZERO;
+        let mut delta_fock = MatrixIn::<R>::zeros(2 * m, 2 * m);
         let mut reports = Vec::with_capacity(self.shells.len());
 
         for shell in &self.shells {
             let p = shell.size();
-            let q = shell.q.map(|v| C64::new(v, 0.0));
-            let blocks: [Matrix; 4] = std::array::from_fn(|k| {
+            let q = rounded::<R>(&shell.q).map(|v| Complex::new(v, R::ZERO));
+            let blocks: [MatrixIn<R>; 4] = std::array::from_fn(|k| {
                 let (s, t) = (k / 2, k % 2);
                 q.transpose() * d.view((s * m, t * m), (m, m)) * &q
             });
             let eval = self.spinor_shell_response(ctx, shell, &blocks)?;
-            if !eval.energy.is_finite() {
+            if !eval.energy.is_finite_value() {
                 return Err(invalid("the spinor +U energy is not finite"));
             }
             total_energy += eval.energy;
@@ -385,20 +421,21 @@ impl MolecularHubbard {
             let side = 2 * p;
             for s in 0..2 {
                 for t in 0..2 {
-                    let v_st =
-                        Matrix::from_fn(p, p, |a, b| v_slice[(s * p + a) * side + t * p + b]);
+                    let v_st = MatrixIn::<R>::from_fn(p, p, |a, b| {
+                        v_slice[(s * p + a) * side + t * p + b]
+                    });
                     let added = &q * v_st * q.transpose();
                     let mut target = delta_fock.view_mut((s * m, t * m), (m, m));
                     target += &added;
                 }
             }
 
-            let u_mat = unitary_real_to_complex(shell.l);
+            let u_mat = rounded_complex::<R>(&unitary_real_to_complex(shell.l));
             let n_up = &u_mat * &blocks[0] * u_mat.adjoint();
             let n_dn = &u_mat * &blocks[3] * u_mat.adjoint();
             let traces = vec![
-                (0..p).map(|i| n_up[(i, i)].re).sum(),
-                (0..p).map(|i| n_dn[(i, i)].re).sum(),
+                (0..p).map(|i| n_up[(i, i)].re.report()).sum(),
+                (0..p).map(|i| n_dn[(i, i)].re.report()).sum(),
             ];
             reports.push(MolecularHubbardReport {
                 atom: shell.atom,
@@ -407,9 +444,9 @@ impl MolecularHubbard {
                 u_ha: shell.u,
                 j_ha: shell.j,
                 u_eff_ha: shell.u_eff(),
-                energy_ha: eval.energy,
+                energy_ha: eval.energy.report(),
                 trace: traces,
-                n: vec![n_up, n_dn],
+                n: vec![reported(&n_up), reported(&n_dn)],
                 sphere_fraction: shell.sphere_fraction,
                 projector: self.projector,
             });

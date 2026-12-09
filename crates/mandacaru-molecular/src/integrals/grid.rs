@@ -79,51 +79,6 @@ struct RawColumn<R: MolecularReal> {
     exchange: R,
 }
 
-/// The Poisson solver of a molecular grid: the one [`cholesky_from_grid_with_solver`] solves its
-/// pivots with and the Kohn-Sham Hartree term solves the density with.
-pub(crate) enum GridPoisson {
-    Float64(Poisson<f64>),
-    Float32(Poisson<f32>),
-}
-
-impl GridPoisson {
-    /// The isolated-molecule solver of `precision`: the float32 one transforms and convolves in
-    /// float32 (`Poisson<f32>`).
-    pub(crate) fn isolated(
-        ctx: &Context,
-        grid: &SpatialGrid,
-        precision: Precision,
-    ) -> Result<Self> {
-        Ok(match precision {
-            Precision::Float64 => Self::Float64(Poisson::isolated(ctx, grid)?),
-            Precision::Float32 => Self::Float32(Poisson::<f32>::isolated(ctx, grid)?),
-        })
-    }
-
-    /// The potential `out` of the density `rho` (both complex float64 on the grid). The float32
-    /// solver narrows the density once, solves in float32 and widens the potential once.
-    pub(crate) fn solve_into(&mut self, ctx: &Context, rho: &[C64], out: &mut [C64]) -> Result<()> {
-        match self {
-            Self::Float64(solver) => solver.solve_into(rho, out),
-            Self::Float32(solver) => {
-                if out.len() != rho.len() {
-                    return Err(invalid("Poisson output must match its density"));
-                }
-                let mut density = ctx.allocate::<num_complex::Complex32>(rho.len())?;
-                let mut potential = ctx.allocate::<num_complex::Complex32>(rho.len())?;
-                for (narrow, wide) in density.as_mut_slice().iter_mut().zip(rho) {
-                    *narrow = num_complex::Complex32::new(wide.re as f32, wide.im as f32);
-                }
-                solver.solve_into(density.as_slice(), potential.as_mut_slice())?;
-                for (wide, narrow) in out.iter_mut().zip(potential.as_slice()) {
-                    *wide = C64::new(f64::from(narrow.re), f64::from(narrow.im));
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
 /// The solver a lane transforms with: the caller's, or a fork that shares its kernel.
 enum Transform<'a, R: MolecularReal> {
     Parent(&'a mut Poisson<R>),
@@ -176,20 +131,7 @@ impl<'a, R: MolecularReal> Lane<'a, R> {
         for k in 0..g {
             density[k] = source.samples[a * g + k] * source.samples[b * g + k];
         }
-        // TEMPORARY (px87c measurement): the float32 reciprocal-space sum of `quadratic_form_real`
-        // is off by up to 1.1e-3 relative on benzene (measured against float64: 2e-4 to 1.1e-3,
-        // while a solve and a real-space sum are 1e-7), which makes the diagonal disagree with the
-        // columns; to be removed when the Poisson quadratic form sums in runs.
-        if R::SUM_CHUNK == 1 {
-            return self.transform.solver().quadratic_form_real(density);
-        }
-        if self.field.is_none() {
-            self.field = Some(source.ctx.allocate::<R>(g)?);
-        }
-        let field = self.field.as_mut().expect("allocated").as_mut_slice();
-        field.copy_from_slice(density);
-        self.transform.solver().solve_real_in_place(field)?;
-        Ok(chunked_sum((0..g).map(|k| density[k] * field[k])) * source.dv)
+        self.transform.solver().quadratic_form_real(density)
     }
 
     /// The column of the pivot `self.job`.
@@ -511,10 +453,10 @@ pub(crate) fn factorize<'a, R: MolecularReal>(
         // The diagonal needs the workspace of its lanes, a few of which a rank may lack.
         let values = ranks.together(formed)?;
         diagonal.as_mut_slice().copy_from_slice(&values);
-        // The ranks exchange float64 numbers: the messages are the one place the transport's
-        // type shows.
+        // The ranks exchange numbers of the scalar of the calculation, four bytes each at
+        // float32.
         let largest = diagonal.as_slice().iter().copied().fold(R::ZERO, R::larger);
-        max_initial_diag = R::narrow(ranks.largest(largest.widen())?);
+        max_initial_diag = ranks.largest(largest)?;
         // The pivot of a free factorization follows from the column before it: one pivot at a
         // time, on the driving thread with every worker in each solve and projection, and the
         // memory of the other lanes goes back.
@@ -533,7 +475,7 @@ pub(crate) fn factorize<'a, R: MolecularReal>(
         let pivots = ctx.allocate::<usize>(total)?;
         let group = !ranks.is_whole();
         let sent = if group {
-            Some((ctx.allocate::<f64>(n)?, ctx.allocate::<R>(n)?))
+            Some((ctx.allocate::<R>(n)?, ctx.allocate::<R>(n)?))
         } else {
             None
         };
@@ -617,7 +559,7 @@ pub(crate) fn factorize<'a, R: MolecularReal>(
                         .iter_mut()
                         .zip(factors.row(pivot - rows.start))
                     {
-                        *number = value.widen();
+                        *number = *value;
                     }
                 }
                 ranks.broadcast(owner, &mut numbers.as_mut_slice()[..count])?;
@@ -626,7 +568,7 @@ pub(crate) fn factorize<'a, R: MolecularReal>(
                     .iter_mut()
                     .zip(&numbers.as_slice()[..count])
                 {
-                    *value = R::narrow(*number);
+                    *value = *number;
                 }
                 &row.as_slice()[..count]
             }
@@ -669,7 +611,7 @@ pub(crate) fn factorize<'a, R: MolecularReal>(
     let residual = match fixed_pivots {
         None => {
             let largest = diagonal.as_slice().iter().copied().fold(R::ZERO, R::larger);
-            Some(R::narrow(ranks.largest(largest.widen())?))
+            Some(ranks.largest(largest)?)
         }
         Some(_) => None,
     };
@@ -784,6 +726,7 @@ pub(super) fn stored_kinetic<R: MolecularReal>(
         while a + 4 <= m {
             let (r0, r1, r2, r3) = (row_of(a), row_of(a + 1), row_of(a + 2), row_of(a + 3));
             let mut sums = [R::ZERO; 4];
+            let mut errors = [R::ZERO; 4];
             for start in (0..g).step_by(R::SUM_CHUNK) {
                 let end = (start + R::SUM_CHUNK).min(g);
                 let mut run = [R::ZERO; 4];
@@ -794,17 +737,17 @@ pub(super) fn stored_kinetic<R: MolecularReal>(
                     run[2] += r2[k] * l;
                     run[3] += r3[k] * l;
                 }
-                for (sum, run) in sums.iter_mut().zip(run) {
-                    *sum += run;
+                for ((sum, error), run) in sums.iter_mut().zip(errors.iter_mut()).zip(run) {
+                    super::add_compensated(sum, error, run);
                 }
             }
             for (i, sum) in sums.into_iter().enumerate() {
-                column[a + i] = half * sum * dv;
+                column[a + i] = half * (sum + errors[i]) * dv;
             }
             a += 4;
         }
         for a in a..m {
-            let mut sum = R::ZERO;
+            let (mut sum, mut error) = (R::ZERO, R::ZERO);
             let psi = row_of(a);
             for start in (0..g).step_by(R::SUM_CHUNK) {
                 let end = (start + R::SUM_CHUNK).min(g);
@@ -812,9 +755,9 @@ pub(super) fn stored_kinetic<R: MolecularReal>(
                 for k in start..end {
                     run += psi[k] * lap[k];
                 }
-                sum += run;
+                super::add_compensated(&mut sum, &mut error, run);
             }
-            column[a] = half * sum * dv;
+            column[a] = half * (sum + error) * dv;
         }
         Ok(column)
     })?;
@@ -962,7 +905,9 @@ impl<'a> ExactBlocks<'a> {
 mod tests {
     use super::*;
     use mandacaru_math::{Reservation, SpatialGrid};
-    use mandacaru_transport::{Channel, InProcess, InProcessRank, Traffic, Transport};
+    use mandacaru_transport::{
+        Channel, Dtype, InProcess, InProcessRank, Payload, Traffic, Transport, WireMut, WireRef,
+    };
     use std::cell::{Cell, RefCell};
 
     const M: usize = 50;
@@ -1106,29 +1051,29 @@ mod tests {
         fn traffic(&self) -> Traffic {
             self.inner.traffic()
         }
-        fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
-            self.inner.broadcast(root, data)
+        fn broadcast_wire(&self, root: usize, data: WireMut<'_>) -> Result<()> {
+            self.inner.broadcast_wire(root, data)
         }
-        fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+        fn all_gather_wire(&self, local: WireRef<'_>) -> Result<Vec<Payload>> {
             let gather = self.gathers.replace(self.gathers.get() + 1);
             if self.at == Some(gather) {
                 self.squeeze()?;
             }
-            self.inner.all_gather(local)
+            self.inner.all_gather_wire(local)
         }
-        fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+        fn send_on(&self, to: usize, channel: Channel, data: WireRef<'_>) -> Result<()> {
             self.inner.send_on(to, channel, data)
         }
-        fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
-            self.inner.receive_on(from, channel)
+        fn receive_on(&self, from: usize, channel: Channel, dtype: Dtype) -> Result<Payload> {
+            self.inner.receive_on(from, channel, dtype)
         }
         fn sendrecv_on(
             &self,
             to: usize,
             from: usize,
             channel: Channel,
-            data: &[f64],
-        ) -> Result<Vec<f64>> {
+            data: WireRef<'_>,
+        ) -> Result<Payload> {
             self.inner.sendrecv_on(to, from, channel, data)
         }
     }

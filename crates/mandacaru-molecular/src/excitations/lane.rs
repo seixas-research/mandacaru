@@ -5,9 +5,11 @@
 //! `(d, +-d)`: its singlet's total `d + d` is its old `2 d` exactly, its triplet takes no Hartree
 //! or rVV10 term, so the potentials are the same bit for bit.
 use super::invalid;
+use crate::real::MolecularReal;
 use crate::MolecularIntegrals;
-use mandacaru_math::{fft::Poisson, Buffer, Level, Result, C64};
+use mandacaru_math::{fft::Poisson, Buffer, Level, Result};
 use mandacaru_models::{nonlocal, xc_kernel, xc_kernel::Kernel};
+use num_complex::Complex;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, PoisonError,
@@ -61,11 +63,11 @@ impl Work {
 /// The adiabatic semilocal XC kernel of a collinear ground state with valence densities `valence`
 /// (`[spin][point]`): on the densities with the smooth core added half to each spin, the
 /// relativistic exchange where the dataset and the functional both take it.
-pub(super) fn semilocal_kernel(
-    integrals: &MolecularIntegrals,
+pub(super) fn semilocal_kernel<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     name: &str,
-    valence: &[f64],
-) -> Result<Kernel> {
+    valence: &[R],
+) -> Result<Kernel<R>> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
     let semilocal = mandacaru_models::functional(name)?.semilocal;
@@ -74,7 +76,7 @@ pub(super) fn semilocal_kernel(
     if let Some(paw) = paw {
         for s in 0..2 {
             for k in 0..n {
-                rho.as_mut_slice()[s * n + k] += 0.5 * paw.core.as_slice()[k];
+                rho.as_mut_slice()[s * n + k] += R::constant(0.5 * paw.core.as_slice()[k]);
             }
         }
     }
@@ -92,10 +94,12 @@ pub(super) fn semilocal_kernel(
 /// The rVV10 reference fields of a ground state with valence densities `valence` (`[spin][point]`)
 /// and smooth core `core`: the total density with the core added half to each spin, as the ground
 /// state's XC evaluates it (`models::xc`, for the semilocal and the meta-GGA pairing alike), and
-/// the ground state's options (`b`, the default `C`).
-pub(super) fn nonlocal_reference(
-    integrals: &MolecularIntegrals,
-    valence: &[f64],
+/// the ground state's options (`b`, the default `C`). The correlation's own fields are float64
+/// whatever the scalar of the calculation (its FFT convolution is the one the ground state's
+/// potential takes, [`mandacaru_models::grid_xc::GridReal::nonlocal`]).
+pub(super) fn nonlocal_reference<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    valence: &[R],
     core: Option<&[f64]>,
     b: f64,
 ) -> Result<nonlocal::Reference> {
@@ -108,8 +112,8 @@ pub(super) fn nonlocal_reference(
         ));
     }
     let spin = |s: usize, k: usize| match core {
-        Some(c) => valence[s * n + k] + 0.5 * c[k],
-        None => valence[s * n + k],
+        Some(c) => valence[s * n + k].report() + 0.5 * c[k],
+        None => valence[s * n + k].report(),
     };
     let mut total = ctx.allocate::<f64>(n)?;
     for (k, t) in total.as_mut_slice().iter_mut().enumerate() {
@@ -128,25 +132,25 @@ pub(super) fn nonlocal_reference(
 }
 
 /// The work arrays of one lane of a response operator.
-pub(super) struct GridLane {
-    poisson: Option<Poisson>,
-    xc: Option<xc_kernel::Scratch>,
+pub(super) struct GridLane<R: MolecularReal = f64> {
+    poisson: Option<Poisson<R>>,
+    xc: Option<xc_kernel::Scratch<R>>,
     /// The density changes of both spins (`2 n`).
-    pub(super) densities: Buffer<f64>,
+    pub(super) densities: Buffer<R>,
     /// The potential changes of both spins (`2 n`).
-    pub(super) potentials: Buffer<f64>,
-    total: Buffer<C64>,
-    hartree: Buffer<C64>,
+    pub(super) potentials: Buffer<R>,
+    total: Buffer<Complex<R>>,
+    hartree: Buffer<Complex<R>>,
     /// Meta-GGA work arrays: the changes of the gradient (`6 n`) and kinetic density (`2 n`) of
     /// both spins, and the kernel's changes of `v_tau` (`2 n`) and the flux (`6 n`).
-    pub(super) meta: Option<[Buffer<f64>; 4]>,
+    pub(super) meta: Option<[Buffer<R>; 4]>,
     work: Arc<Work>,
 }
 
 /// The kernel terms of an operator.
-pub(super) struct Kernels<'k> {
-    pub(super) xc: Option<&'k Kernel>,
-    pub(super) meta: Option<&'k xc_kernel::MetaKernel>,
+pub(super) struct Kernels<'k, R: MolecularReal = f64> {
+    pub(super) xc: Option<&'k Kernel<R>>,
+    pub(super) meta: Option<&'k xc_kernel::MetaKernel<R>>,
     pub(super) nonlocal: Option<&'k nonlocal::Reference>,
 }
 
@@ -156,13 +160,21 @@ pub(super) struct Kernels<'k> {
 /// back when the search ends (`Lanes::release`, called by `blocks::resolve` on both of its routes)
 /// or, for an operator that is only applied (the gradient's Z-vector Hessian, dropped right after
 /// its solve), when the operator is dropped with them.
-#[derive(Default)]
-pub(super) struct Lanes {
-    pool: Mutex<Vec<GridLane>>,
+pub(super) struct Lanes<R: MolecularReal = f64> {
+    pool: Mutex<Vec<GridLane<R>>>,
     work: Arc<Work>,
 }
 
-impl Lanes {
+impl<R: MolecularReal> Default for Lanes<R> {
+    fn default() -> Self {
+        Self {
+            pool: Mutex::default(),
+            work: Arc::default(),
+        }
+    }
+}
+
+impl<R: MolecularReal> Lanes<R> {
     /// The whole-grid work done so far.
     pub(super) fn work(&self) -> GridWork {
         self.work.get()
@@ -172,11 +184,11 @@ impl Lanes {
     /// (`poisson`: whether the operator has a Hartree kernel on the grid).
     pub(super) fn columns<T: Send>(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         poisson: bool,
-        kernels: &Kernels,
+        kernels: &Kernels<R>,
         count: usize,
-        kernel: impl Fn(&mut GridLane, usize) -> Result<T> + Sync,
+        kernel: impl Fn(&mut GridLane<R>, usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let ctx = &integrals.context;
         let wanted = ctx.lanes(Level::Threads, count);
@@ -205,12 +217,12 @@ impl Lanes {
     }
 }
 
-impl GridLane {
+impl<R: MolecularReal> GridLane<R> {
     /// `poisson`: whether the operator has a Hartree kernel on the grid.
     pub(super) fn new(
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         poisson: bool,
-        kernels: &Kernels,
+        kernels: &Kernels<R>,
         work: &Arc<Work>,
     ) -> Result<Self> {
         let ctx = &integrals.context;
@@ -244,8 +256,8 @@ impl GridLane {
     /// flux changes in `meta[2..]`) from the changes in `densities` (and `meta[..2]`).
     pub(super) fn potential(
         &mut self,
-        integrals: &MolecularIntegrals,
-        kernels: &Kernels,
+        integrals: &MolecularIntegrals<R>,
+        kernels: &Kernels<R>,
     ) -> Result<()> {
         let grid = &integrals.grid;
         let n = grid.index.points();
@@ -273,7 +285,7 @@ impl GridLane {
                 },
             )?;
         } else {
-            potential.fill(0.);
+            potential.fill(R::ZERO);
             if let Some(kernel) = kernels.xc {
                 let scratch = self
                     .xc
@@ -287,7 +299,7 @@ impl GridLane {
             let ctx = &integrals.context;
             let mut total = ctx.allocate::<f64>(n)?;
             for (k, t) in total.as_mut_slice().iter_mut().enumerate() {
-                *t = d[k] + d[n + k];
+                *t = (d[k] + d[n + k]).report();
             }
             let change = nonlocal.potential_change(
                 ctx,
@@ -300,14 +312,14 @@ impl GridLane {
                     .iter_mut()
                     .zip(change.as_slice())
                 {
-                    *p += c;
+                    *p += R::constant(*c);
                 }
             }
         }
         if let Some(poisson) = self.poisson.as_mut() {
             let total = self.total.as_mut_slice();
             for k in 0..n {
-                total[k] = C64::new(d[k] + d[n + k], 0.);
+                total[k] = Complex::new(d[k] + d[n + k], R::ZERO);
             }
             poisson.solve_into(self.total.as_slice(), self.hartree.as_mut_slice())?;
             for s in 0..2 {

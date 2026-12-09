@@ -8,7 +8,12 @@ use product_ansatz_support::problem;
 /// The deferred gradient of a probe, forced after the energy was read, is the evaluation's: the
 /// same energy and gradient bits for a product ansatz, and for a summed one whose derivative rows
 /// stay in the forward pass.
-fn probe_is_the_evaluation<T: Scalar>(threads: usize, modes: usize, electrons: [usize; 2], operators: usize) {
+fn probe_is_the_evaluation<T: Scalar>(
+    threads: usize,
+    modes: usize,
+    electrons: [usize; 2],
+    operators: usize,
+) {
     let (problem, indices, theta) = problem::<T>(threads, modes, electrons, operators);
     for trotter in [true, false] {
         if !trotter && modes > 12 {

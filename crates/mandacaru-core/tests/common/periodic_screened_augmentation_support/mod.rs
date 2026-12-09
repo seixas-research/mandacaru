@@ -36,9 +36,19 @@ pub fn screening(omega: f64) -> Screening {
 }
 
 /// The snapshot of the fixture crystal `name`, built by the Rust setup (it carries its `sites`).
+///
+/// The setup is deterministic and runs on one thread, so the snapshot of a name is built once per
+/// test binary and every later call takes a copy of it.
 pub fn fixture(name: &str) -> Value {
+    static BUILT: std::sync::Mutex<Vec<(String, Value)>> = std::sync::Mutex::new(Vec::new());
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, value)) = built.iter().find(|(stored, _)| stored == name) {
+        return value.clone();
+    }
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    snapshot_json(&fixture_spec(name).crystal(&ctx))
+    let value = snapshot_json(&fixture_spec(name).crystal(&ctx));
+    built.push((name.to_string(), value.clone()));
+    value
 }
 
 /// The fixture as a hybrid on a whole mesh: `gamma` keeps the first point alone (Gamma is a

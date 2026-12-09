@@ -252,8 +252,7 @@ impl<T: Scalar> QuantumProblem<T> {
                                 &self.context,
                                 group.n,
                                 vec![super::algebra::Term {
-                                    coefficient: -Complex::new(T::ZERO, T::ONE)
-                                        * term.coefficient,
+                                    coefficient: -Complex::new(T::ZERO, T::ONE) * term.coefficient,
                                     ..*term
                                 }],
                             )?;

@@ -16,11 +16,16 @@
 //! coupling strength: every entry of `B` scales with it.
 use super::Strain;
 use crate::gradient::Matrix;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 
 /// What the spin-orbit term adds at k-point `k` with `density` (the spinor `D_k`, `2m x 2m`)
 /// and its k-point `weight`, one number per strain direction of the provider.
-pub fn share_k<S: Strain>(s: &S, weight: f64, k: usize, density: &Matrix) -> Result<Vec<f64>> {
+pub fn share_k<R: Real, S: Strain<R>>(
+    s: &S,
+    weight: R,
+    k: usize,
+    density: &Matrix<R>,
+) -> Result<Vec<R>> {
     let (so, c, dc) = (
         s.spin_orbit()?,
         s.spin_orbit_projection(k)?,

@@ -177,8 +177,78 @@ fn check_force_and_stress_parity(label: &str, c64: &Crystal, c32: &Crystal) {
     // formed (a bare `forces` then `stress` would form them twice).
     let engine64 = Response::new(c64).unwrap();
     let engine32 = Response::new(c32).unwrap();
-    let f64_val = engine64.forces(c64, &s64).unwrap();
-    let f32_val = engine32.forces(c32, &s32).unwrap();
+    // The ties of the geometry to the SCF crystal against their per-type gates, measured.
+    for (precision, engine, c, s) in [
+        ("float64", &engine64, c64, &s64),
+        ("float32", &engine32, c32, &s32),
+    ] {
+        let t = engine.ties(c, s).unwrap();
+        println!(
+            "{label}: {precision} ties: ion gap {:.3e} (gate {:.3e}); spin-orbit gap {:.3e} Ha \
+             against peak {:.3e}, floor {:.3e} (relative gate {:.3e})",
+            t.ion_gap,
+            t.ion_gate,
+            t.spin_orbit_gap,
+            t.spin_orbit_peak,
+            t.spin_orbit_floor,
+            t.spin_orbit_gate
+        );
+        assert!(
+            t.ion_gap < t.ion_gate,
+            "{label}: the ion table is tied beyond its gate"
+        );
+        assert!(
+            t.spin_orbit_gap <= t.spin_orbit_gate * t.spin_orbit_peak
+                || t.spin_orbit_gap <= t.spin_orbit_floor,
+            "{label}: the spin-orbit block is tied beyond its gate"
+        );
+    }
+    let b64 = engine64.breakdown(c64, &s64).unwrap();
+    let b32 = engine32.breakdown(c32, &s32).unwrap();
+    let f64_val = b64.forces();
+    let f32_val = b32.forces();
+    // The 19 terms of dF/dtau, float32 against float64 (the float32 forces run in float32: these
+    // differ from the float64 terms at the rounding of each term, never at zero).
+    let mut worst_term = (String::new(), 0.0_f64);
+    for ((name, t64), (_, t32)) in b64.terms().iter().zip(b32.terms().iter()) {
+        let d = t64
+            .iter()
+            .zip(t32.iter())
+            .flat_map(|(a, b)| (0..3).map(move |i| (a[i] - b[i]).abs()))
+            .fold(0.0_f64, f64::max);
+        let scale = t64
+            .iter()
+            .flat_map(|a| a.iter().map(|x| x.abs()))
+            .fold(0.0_f64, f64::max);
+        println!("{label}: term {name}: max |dF| {d:.3e} (term size {scale:.3e}) Ha/Bohr");
+        if d > worst_term.1 {
+            worst_term = (name.to_string(), d);
+        }
+    }
+    println!(
+        "{label}: worst term {} at {:.3e} Ha/Bohr",
+        worst_term.0, worst_term.1
+    );
+    // Forces zero by symmetry: every atom sits on the cubic [111] axis, so its three Cartesian
+    // components are equal (the three-fold rotation permutes the axes); the spread is a pure
+    // rounding of the run's arithmetic, printed for both precisions.
+    let spread = |f: &[[f64; 3]]| {
+        f.iter()
+            .map(|a| {
+                let mean = (a[0] + a[1] + a[2]) / 3.;
+                (0..3).map(|i| (a[i] - mean).abs()).fold(0.0_f64, f64::max)
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    println!(
+        "{label}: component spread along the [111] axis: float64 {:.3e}, float32 {:.3e} Ha/Bohr",
+        spread(&f64_val),
+        spread(&f32_val)
+    );
+    assert!(
+        spread(&f32_val) < 1e-5,
+        "{label}: forces break the three-fold symmetry"
+    );
     let max_df = f64_val
         .iter()
         .zip(&f32_val)
@@ -200,8 +270,40 @@ fn check_force_and_stress_parity(label: &str, c64: &Crystal, c32: &Crystal) {
         "{label}: float32 vs float64 translational sum diff = {max_sum_diff:.3e} Ha/Bohr >= 1e-4"
     );
 
-    let st64 = engine64.stress(c64, &s64).unwrap().sigma;
-    let st32 = engine32.stress(c32, &s32).unwrap().sigma;
+    let stress64 = engine64.stress(c64, &s64).unwrap();
+    let stress32 = engine32.stress(c32, &s32).unwrap();
+    // The 20 terms of g_ab = dF/d eps_ab, float32 against float64, as the force terms above.
+    let mut worst_stress_term = (String::new(), 0.0_f64);
+    for ((name, t64), (_, t32)) in stress64
+        .breakdown
+        .terms()
+        .iter()
+        .zip(stress32.breakdown.terms().iter())
+    {
+        let d = (0..3)
+            .flat_map(|a| (0..3).map(move |b| (t64[a][b] - t32[a][b]).abs()))
+            .fold(0.0_f64, f64::max);
+        let scale = t64
+            .iter()
+            .flat_map(|row| row.iter().map(|x| x.abs()))
+            .fold(0.0_f64, f64::max);
+        println!("{label}: stress term {name}: max |dg| {d:.3e} (term size {scale:.3e}) Ha");
+        if d > worst_stress_term.1 {
+            worst_stress_term = (name.to_string(), d);
+        }
+    }
+    println!(
+        "{label}: worst stress term {} at {:.3e} Ha",
+        worst_stress_term.0, worst_stress_term.1
+    );
+    let (st64, st32) = (stress64.sigma, stress32.sigma);
+    // A symmetric stress: sigma_ab = sigma_ba (the engine symmetrizes it; the float32 one is
+    // formed from float32 terms before that).
+    let skew = (0..3)
+        .flat_map(|a| (0..3).map(move |b| (st32[a][b] - st32[b][a]).abs()))
+        .fold(0.0_f64, f64::max);
+    println!("{label}: float32 stress asymmetry {skew:.3e} Ha/Bohr^3");
+    assert!(skew < 1e-5, "{label}: float32 stress is not symmetric");
     let max_ds = (0..3)
         .flat_map(|a| (0..3).map(move |b| (st64[a][b] - st32[a][b]).abs()))
         .fold(0.0_f64, f64::max);
@@ -243,6 +345,15 @@ fn float32_spinor_crystal_forces_and_stress_match_float64() {
     check_lih_parity("spinor-lda", "lda-fr", "lda", true);
 }
 
+/// The screened exact exchange: the explicit derivative of the exchange (forces) and its strain
+/// derivative (stress) run in float32 on the float32 crystal.
+#[test]
+fn float32_hse06_crystal_forces_and_stress_match_float64() {
+    let build =
+        |precision: &str| build_silicon("pbe-sr", "hse06", precision, true, None, [0.24; 3], 1.0);
+    check_force_and_stress_parity("hse06", &build("float64"), &build("float32"));
+}
+
 #[test]
 fn float32_dft_plus_u_crystal_forces_and_stress_match_float64() {
     let hubbard = HubbardRequest::parse(r#"{"Si": {"l": "p", "U": 2.0}}"#).unwrap();
@@ -267,49 +378,9 @@ fn float32_dft_plus_u_crystal_forces_and_stress_match_float64() {
     check_force_and_stress_parity("dft+u-lda", &c64, &c32);
 }
 
-#[test]
-fn float32_crystal_forces_match_finite_difference() {
-    // Central finite difference of the float32 total energy for atom 1 along [1,1,1] in
-    // fractional coordinates. The basis keeps its default range: confined by 2 eV the analytic
-    // force and the energy slope differ by 1.1e-3 (1.9e-4 unconfined), above this gate.
-    let c0 = build_silicon("lda-sr", "lda", "float32", false, None, [0.24; 3], 1.0);
-    let s0 = c0.solve(&Options::default()).unwrap();
-    assert!(s0.converged);
-    let f0 = Response::new(&c0).unwrap().forces(&c0, &s0).unwrap();
-
-    // Displace atom 1 along +/-[1,1,1] in fractional coordinates by d_frac = 1e-3.
-    let d_frac = 1e-3;
-    let c_plus = build_silicon(
-        "lda-sr",
-        "lda",
-        "float32",
-        false,
-        None,
-        [0.24 + d_frac; 3],
-        1.0,
-    );
-    let c_minus = build_silicon(
-        "lda-sr",
-        "lda",
-        "float32",
-        false,
-        None,
-        [0.24 - d_frac; 3],
-        1.0,
-    );
-    let e_plus = c_plus.solve(&Options::default()).unwrap().energy;
-    let e_minus = c_minus.solve(&Options::default()).unwrap().energy;
-    // Displacement in Cartesian Bohr: dr = lattice^T * [d_frac, d_frac, d_frac] = [2*h*d_frac; 3].
-    let dr_comp = 2.0 * 5.13 * d_frac;
-    let fd_proj = -(e_plus - e_minus) / (2.0 * d_frac);
-    let analytic_proj: f64 = f0[1].iter().map(|&fi| fi * (dr_comp / d_frac)).sum();
-    let force_err = (analytic_proj - fd_proj).abs() / (3.0 * dr_comp / d_frac);
-    assert!(
-        force_err < 1e-3,
-        "float32 crystal force vs FD: analytic={analytic_proj:.6e}, fd={fd_proj:.6e}, err={force_err:.3e}"
-    );
-}
-
+// The float32 family's one finite-difference check is the stress below; the float32 forces
+// against the float64 ones are the `float32_*_crystal_forces_and_stress_match_float64` tests, and
+// the float64 force against its energy is in `periodic_forces`.
 #[test]
 fn float32_crystal_stress_matches_finite_difference() {
     // Central finite difference of the float32 total energy under isotropic volume strain:
@@ -533,6 +604,14 @@ fn float32_crystal_reduces_context_peak_and_matches_float64() {
         ratio <= 0.65,
         "float32 context peak ratio {ratio:.3} > 0.65 ({peak32} vs {peak64})"
     );
+    // The SCF of the float32 crystal runs in float32 arithmetic, so the energy agrees to float32
+    // rounding: the bound is 16 float32 epsilons per Hartree (measured 5.1e-8 Ha, 0.4 epsilons,
+    // with the compensated Hartree sum; the plain float32 sum gave 1.378e-5 Ha, 116 epsilons).
     let de = (e32 - e64).abs();
-    assert!(de < 1e-5, "|dE| = {de:.3e} Ha >= 1e-5");
+    let bound = 16.0 * f32::EPSILON as f64;
+    println!(
+        "float32 crystal |dE| = {de:.3e} Ha ({:.1} float32 epsilons, bound {bound:.3e} Ha)",
+        de / f32::EPSILON as f64
+    );
+    assert!(de < bound, "|dE| = {de:.3e} Ha >= {bound:.3e} Ha");
 }

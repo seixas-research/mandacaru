@@ -2,7 +2,7 @@
 //! merged terms (32 bytes each), whatever the merge needed while it ran; a builder that takes the
 //! terms one at a time gives the bits of the list it replaces and refuses what the list refuses.
 //! (The commutator test of a particle number is in `operator_algebra`.)
-use mandacaru_algebra::{Operator, OperatorBuilder, Term};
+use mandacaru_algebra::{Operator, OperatorBuilder, Term, OPERATOR_SHARDS};
 use mandacaru_math::{Context, Result, C64};
 
 fn context() -> Context {
@@ -99,8 +99,7 @@ fn a_merged_operator_holds_only_its_terms_and_a_builder_gives_the_bits_of_the_li
     // repeats: 64 distinct strings out of 200,002 terms.
     let distinct = by_list.terms.len() + 1;
     assert!(
-        by_builder_ctx.memory_peak()
-            <= 128 * (distinct + distinct / 4 + 8 * OperatorBuilder::SHARDS),
+        by_builder_ctx.memory_peak() <= 128 * (distinct + distinct / 4 + 8 * OPERATOR_SHARDS),
         "peak {} B for {distinct} strings",
         by_builder_ctx.memory_peak()
     );
@@ -115,7 +114,7 @@ fn shards_fed_in_parallel_give_the_bits_of_the_list() {
     let n = 12;
     let terms = repeating_terms(n, 60_000, 21);
     let by_list = Operator::from_terms(&context(), n, terms.clone()).unwrap();
-    let mut by_shard: Vec<Vec<Term>> = vec![Vec::new(); OperatorBuilder::SHARDS];
+    let mut by_shard: Vec<Vec<Term>> = vec![Vec::new(); OPERATOR_SHARDS];
     for t in &terms {
         by_shard[OperatorBuilder::shard_of(t)].push(*t);
     }
@@ -136,7 +135,7 @@ fn shards_fed_in_parallel_give_the_bits_of_the_list() {
     .unwrap();
     drop(lanes);
     // The sixteen shards ran as workers of the pool (whether two overlapped depends on the load).
-    assert!(ctx.workers_total() >= OperatorBuilder::SHARDS);
+    assert!(ctx.workers_total() >= OPERATOR_SHARDS);
     let by_builder = builder.finish().unwrap();
     assert_eq!(bits(&by_builder), bits(&by_list));
     assert_eq!(

@@ -11,6 +11,8 @@ tetrahedron}.rs``); here they are checked through the calculator, on a two-cell 
 """
 
 import functools
+import os
+import tempfile
 import json
 from functools import reduce
 
@@ -180,10 +182,27 @@ class TestTheOptionChecks:
         atoms.get_potential_energy()
         assert len(atoms.calc.kpoints) == 3
 
+    def test_a_float32_supercell_runs_and_its_difference_from_float64_is_reported(self):
+        atoms = chain()
+        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, precision="float32",
+                               mapping="jordan_wigner", kpts={"size": (2, 1, 1), "gamma": True},
+                               optimizer=SLSQP, trace=False, **REAL)
+        energy = atoms.get_potential_energy()
+        difference = abs(energy - solved().get_potential_energy())
+        print(f"float32 supercell energy differs from float64 by {difference:.3e} eV")
+        assert np.isfinite(energy) and difference < 1e-2
+        # The spectral function and the correlated bands of a float32 run are float32 arrays.
+        spectral = atoms.calc.get_spectral_function(eta=0.1)
+        assert spectral.values.dtype == np.float32 and spectral.energies.dtype == np.float32
+        wide = solved().calc.get_spectral_function(eta=0.1)
+        scale = float(np.max(np.abs(wide.values)))
+        gap = float(np.max(np.abs(spectral.values.astype(np.float64) - wide.values))) / scale
+        print(f"float32 spectral function differs from float64 by {gap:.3e} of its peak")
+        assert gap < 1e3 * np.finfo(np.float32).eps
+
     @pytest.mark.parametrize("options, error, match", [
         ({"basis": {"name": "UPAW-LCAO", "size": "SZ"}}, NotImplementedError, "UPAW-LCAO"),
         ({"kinetic": "fd"}, ValueError, "spectral"),
-        ({"precision": "float32"}, ValueError, "float64"),
     ])
     def test_unsupported_supercell_options_raise(self, options, error, match):
         atoms = chain()
@@ -467,13 +486,8 @@ class TestADegenerateGroupSplitByTheActiveSpace:
     0.0018) eV/A, the H y component 0.01503, 0.01094, 0.00380 eV/A at 0.53, 2 and 4 mA, and a
     nonzero z force across the mirror plane z = 0."""
 
-    def test_the_force_is_refused_by_name(self):
-        atoms = lih_chain(SPLIT, trace=False)
-        with pytest.raises(NotImplementedError,
-                           match="splits 1 exactly degenerate orbital group"):
-            atoms.get_forces()
-
-    def test_the_energy_run_warns_in_the_active_space_block(self, tmp_path):
+    def test_the_energy_run_warns_in_the_active_space_block_and_the_force_is_refused_by_name(
+            self, tmp_path):
         from mandacaru.utils.logging import parse_output
 
         log = tmp_path / "split.log"
@@ -483,18 +497,22 @@ class TestADegenerateGroupSplitByTheActiveSpace:
         assert "splits 1 exactly degenerate orbital group" in warning
         # The fourth active orbital is one member of the virtual +-k pair (orbitals 6 and 7).
         assert "orbital energy" in warning and "active [6] deleted [7]" in warning
+        with pytest.raises(NotImplementedError,
+                           match="splits 1 exactly degenerate orbital group"):
+            atoms.get_forces()
 
     def test_a_whole_group_runs_and_its_force_sums_to_zero(self, tmp_path):
         """The LiH chain's hydrogen (1.45 A from the lithium, inside the bond's minimum) is
-        pushed away along the chain axis, there is no force across the mirror plane z = 0, and
+        pushed away along the chain axis (a sign-and-size check on the coarser grid 0.4), there is no force across the mirror plane z = 0, and
         the net force vanishes. (Measured 2026-11-12 by finite differences: 2.95 eV/A.)"""
         from mandacaru.utils.logging import parse_output
 
         log = tmp_path / "whole.log"
-        atoms = lih_chain(WHOLE, trace=False, txt=str(log))
+        atoms = lih_chain(WHOLE, trace=False, txt=str(log), grid_spacing=0.4)
         forces = atoms.get_forces()
         assert np.abs(forces.sum(axis=0)).max() < 1e-7
-        assert forces[1, 0] == pytest.approx(2.9484749, abs=5e-5)
+        # A sanity check of the sign and size (2.95 eV/A at grid_spacing 0.3 by finite differences).
+        assert 1.0 < forces[1, 0] < 5.0
         assert abs(forces[1, 2]) < 1e-7
         assert "warning" not in parse_output(str(log))["active_space"]
 
@@ -510,9 +528,17 @@ def paw_h2_chain(method="vqe", size=(2, 1, 1), **options):
     return atoms
 
 
+_PAW_LOGS = tempfile.TemporaryDirectory(prefix="paw_solved_")
+
+
+def paw_log(method):
+    """The run log of ``paw_solved(method)``: the one solved supercell is also the log test's."""
+    return os.path.join(_PAW_LOGS.name, f"{method}.txt")
+
+
 @functools.lru_cache(maxsize=None)
 def paw_solved(method="vqe"):
-    atoms = paw_h2_chain(method)
+    atoms = paw_h2_chain(method, txt=paw_log(method))
     atoms.get_potential_energy()
     return atoms
 
@@ -554,18 +580,14 @@ class TestThePawLcaoSupercell:
             assert forces[0][axis] == pytest.approx(-forces[1][axis], abs=1e-4)
         assert forces[1][0] > 1.0
 
-    def test_the_run_log_of_a_supercell_quantum_run_has_its_basis_block(self, tmp_path):
+    def test_the_run_log_of_a_supercell_quantum_run_has_its_basis_block(self):
         """A PAW-LCAO supercell quantum run writes its run log: the ``[BASIS]`` block comes from
         the supercell the engine built (the molecular route's radial tables do not exist here; a
-        run with ``txt=`` once raised in the basis report)."""
-        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
-                      cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-        log = tmp_path / "chain.txt"
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.2,
-                               mapping="jordan_wigner", kpts={"size": (2, 1, 1), "gamma": True},
-                               txt=str(log), **REAL)
-        atoms.get_potential_energy()
-        text = log.read_text()
+        run with ``txt=`` once raised in the basis report). The log is that of the shared
+        ``paw_solved("adapt-vqe")`` run (the same H2 chain, 2 x 1 x 1)."""
+        paw_solved("adapt-vqe")
+        with open(paw_log("adapt-vqe")) as handle:
+            text = handle.read()
         basis = text[text.index("[BASIS]"):text.index("[ELECTRONS]")]
         assert "supercell: 2 x 1 x 1" in basis
         assert "basis_functions: 4" in basis

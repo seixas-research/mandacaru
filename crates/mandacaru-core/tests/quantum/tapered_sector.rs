@@ -265,9 +265,7 @@ fn the_tapered_sector_gives_the_untapered_densities_spin_and_transition_densitie
             - tapered.spin_squared(b.as_slice()).unwrap())
         .abs();
         let (want, got) = (
-            plain
-                .transition_rdms(a.as_slice(), a2.as_slice())
-                .unwrap(),
+            plain.transition_rdms(a.as_slice(), a2.as_slice()).unwrap(),
             tapered
                 .transition_rdms(b.as_slice(), b2.as_slice())
                 .unwrap(),

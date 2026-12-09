@@ -14,6 +14,7 @@
 //! sends block carries it out as one `MPI_Sendrecv`.
 
 use crate::transport::{payload_bytes, Channel, Traffic, Transport};
+use crate::wire::{Dtype, Payload, WireMut, WireRef};
 use mandacaru_math::{Context, Error, Result};
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -64,7 +65,7 @@ impl std::fmt::Display for Kind {
 
 struct Message {
     kind: Kind,
-    payload: Vec<f64>,
+    payload: Payload,
 }
 
 /// A group of simulated ranks and the resources each one holds.
@@ -278,15 +279,15 @@ impl InProcessRank {
     /// Copies `data` and hands it to rank `to`. The copy is reserved from this rank's budget
     /// before it is made and released when the call returns, whatever the receiver does: the
     /// peak of a rank does not depend on how the threads are scheduled.
-    fn post(&self, to: usize, kind: Kind, data: &[f64]) -> Result<()> {
-        let bytes = payload_bytes(data.len());
+    fn post(&self, to: usize, kind: Kind, data: WireRef<'_>) -> Result<()> {
+        let bytes = payload_bytes(data.len(), data.dtype());
         let _copy = self.context.reserve(bytes as usize)?;
         self.to[to]
             .as_ref()
             .expect("a channel joins every ordered pair of distinct ranks")
             .send(Message {
                 kind,
-                payload: data.to_vec(),
+                payload: data.to_payload(),
             })
             .map_err(|_| {
                 Error::Kernel(format!(
@@ -303,7 +304,7 @@ impl InProcessRank {
 
     /// The next message of rank `from`, counted, with no check of this rank's budget: the caller
     /// has reserved the room for the payload ([`Transport::sendrecv`]).
-    fn take_reserved(&self, from: usize, kind: Kind) -> Result<Vec<f64>> {
+    fn take_reserved(&self, from: usize, kind: Kind, dtype: Dtype) -> Result<Payload> {
         let message = self.from[from]
             .as_ref()
             .expect("a channel joins every ordered pair of distinct ranks")
@@ -321,19 +322,28 @@ impl InProcessRank {
                 self.rank, message.kind
             )));
         }
+        if message.payload.dtype() != dtype {
+            return Err(Error::Invalid(format!(
+                "rank {} expected {} numbers from rank {from} but received {} numbers: the ranks \
+                 called {kind} with different scalars",
+                self.rank,
+                dtype.name(),
+                message.payload.dtype().name()
+            )));
+        }
         let mut traffic = self.traffic.get();
-        traffic.bytes_received += payload_bytes(message.payload.len());
+        traffic.bytes_received += payload_bytes(message.payload.len(), dtype);
         traffic.messages_received += 1;
         self.traffic.set(traffic);
         Ok(message.payload)
     }
 
     /// The next message of rank `from`, whose payload the receiver's own budget must hold too.
-    fn take(&self, from: usize, kind: Kind) -> Result<Vec<f64>> {
-        let payload = self.take_reserved(from, kind)?;
+    fn take(&self, from: usize, kind: Kind, dtype: Dtype) -> Result<Payload> {
+        let payload = self.take_reserved(from, kind, dtype)?;
         drop(
             self.context
-                .reserve(payload_bytes(payload.len()) as usize)?,
+                .reserve(payload_bytes(payload.len(), dtype) as usize)?,
         );
         Ok(payload)
     }
@@ -356,7 +366,7 @@ impl Transport for InProcessRank {
         self.traffic.get()
     }
 
-    fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
+    fn broadcast_wire(&self, root: usize, mut data: WireMut<'_>) -> Result<()> {
         if root >= self.size {
             return Err(Error::Invalid(format!(
                 "broadcast from rank {root} of a group of {}",
@@ -366,11 +376,11 @@ impl Transport for InProcessRank {
         let kind = Kind::Broadcast(root);
         if self.rank == root {
             for to in (0..self.size).filter(|&to| to != root) {
-                self.post(to, kind, data)?;
+                self.post(to, kind, data.as_wire())?;
             }
             return Ok(());
         }
-        let payload = self.take(root, kind)?;
+        let payload = self.take(root, kind, data.dtype())?;
         if payload.len() != data.len() {
             return Err(Error::Invalid(format!(
                 "rank {} receives a broadcast of {} numbers into {}",
@@ -379,33 +389,32 @@ impl Transport for InProcessRank {
                 data.len()
             )));
         }
-        data.copy_from_slice(&payload);
-        Ok(())
+        data.fill_from(&payload)
     }
 
-    fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+    fn all_gather_wire(&self, local: WireRef<'_>) -> Result<Vec<Payload>> {
         for to in (0..self.size).filter(|&to| to != self.rank) {
             self.post(to, Kind::AllGather, local)?;
         }
         (0..self.size)
             .map(|from| {
                 if from == self.rank {
-                    Ok(local.to_vec())
+                    Ok(local.to_payload())
                 } else {
-                    self.take(from, Kind::AllGather)
+                    self.take(from, Kind::AllGather, local.dtype())
                 }
             })
             .collect()
     }
 
-    fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+    fn send_on(&self, to: usize, channel: Channel, data: WireRef<'_>) -> Result<()> {
         self.check_peer(to, "send to")?;
         self.post(to, Kind::Point(channel), data)
     }
 
-    fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
+    fn receive_on(&self, from: usize, channel: Channel, dtype: Dtype) -> Result<Payload> {
         self.check_peer(from, "receive from")?;
-        self.take(from, Kind::Point(channel))
+        self.take(from, Kind::Point(channel), dtype)
     }
 
     fn sendrecv_on(
@@ -413,11 +422,11 @@ impl Transport for InProcessRank {
         to: usize,
         from: usize,
         channel: Channel,
-        data: &[f64],
-    ) -> Result<Vec<f64>> {
+        data: WireRef<'_>,
+    ) -> Result<Payload> {
         self.check_peer(to, "send to")?;
         self.check_peer(from, "receive from")?;
         self.post(to, Kind::Point(channel), data)?;
-        self.take_reserved(from, Kind::Point(channel))
+        self.take_reserved(from, Kind::Point(channel), data.dtype())
     }
 }

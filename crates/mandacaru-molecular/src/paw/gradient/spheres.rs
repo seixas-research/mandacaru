@@ -8,9 +8,10 @@ use super::{
     radial::{core_slope, long_range_slope},
     Occupied,
 };
-use crate::MolecularIntegrals;
+use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_basis::RadialMemo;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
+use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 use nalgebra::{DMatrix, DMatrixView};
 
 /// The bytes of the list of the `reached` functions that reach a sphere (one index and one
@@ -22,8 +23,8 @@ fn list_bytes(reached: usize) -> Result<usize> {
 /// The bytes a piece of [`local_force`] holds besides its result (one force): the amplitudes of
 /// the `m` basis functions at a point and their weighted sums, and the list of the `reached`
 /// functions that reach the sphere.
-fn force_scratch(m: usize, reached: usize) -> Result<usize> {
-    product(&[m, 2, size_of::<f64>()])?
+fn force_scratch<R: MolecularReal>(m: usize, reached: usize) -> Result<usize> {
+    product(&[m, 2, size_of::<R>()])?
         .checked_add(list_bytes(reached)?)
         .ok_or(Error::Overflow)
 }
@@ -32,8 +33,8 @@ fn force_scratch(m: usize, reached: usize) -> Result<usize> {
 /// functions, which the window of the run reserves): the block of values and the three blocks of
 /// slopes of [`LOCAL_BLOCK`] points, the transposed block that each product forms, and the list
 /// of the functions that reach the sphere.
-fn pair_scratch(reached: usize) -> Result<usize> {
-    product(&[reached, LOCAL_BLOCK, 5, size_of::<f64>()])?
+fn pair_scratch<R: MolecularReal>(reached: usize) -> Result<usize> {
+    product(&[reached, LOCAL_BLOCK, 5, size_of::<R>()])?
         .checked_add(list_bytes(reached)?)
         .ok_or(Error::Overflow)
 }
@@ -41,22 +42,22 @@ fn pair_scratch(reached: usize) -> Result<usize> {
 /// The scratch of one piece of [`local_force`]: reserved from the context at [`force_scratch`]
 /// before anything is allocated, and reachable only through this type, so a piece cannot hold
 /// buffers it has not reserved. `reached` yields the functions that reach the sphere.
-struct ForceScratch {
-    phi: Vec<f64>,
-    half: Vec<f64>,
+struct ForceScratch<R: MolecularReal> {
+    phi: Vec<R>,
+    half: Vec<R>,
     active: Vec<(usize, f64)>,
     _bytes: Reservation,
 }
-impl ForceScratch {
+impl<R: MolecularReal> ForceScratch<R> {
     fn new(
         ctx: &Context,
         m: usize,
         reached: impl Iterator<Item = (usize, f64)> + Clone,
     ) -> Result<Self> {
-        let bytes = ctx.reserve(force_scratch(m, reached.clone().count())?)?;
+        let bytes = ctx.reserve(force_scratch::<R>(m, reached.clone().count())?)?;
         Ok(Self {
-            phi: vec![0.; m],
-            half: vec![0.; m],
+            phi: vec![R::ZERO; m],
+            half: vec![R::ZERO; m],
             active: reached.collect(),
             _bytes: bytes,
         })
@@ -66,45 +67,46 @@ impl ForceScratch {
 /// The scratch of one piece of [`local_pairs`], reserved at [`pair_scratch`] before it is
 /// allocated and reachable only through this type: the list of the functions that reach the
 /// sphere, the block of values and the three blocks of slopes.
-struct PairScratch {
+struct PairScratch<R: MolecularReal> {
     active: Vec<(usize, f64)>,
-    values: Vec<f64>,
-    slopes: [Vec<f64>; 3],
+    values: Vec<R>,
+    slopes: [Vec<R>; 3],
     _bytes: Reservation,
 }
-impl PairScratch {
+impl<R: MolecularReal> PairScratch<R> {
     fn new(ctx: &Context, reached: impl Iterator<Item = (usize, f64)> + Clone) -> Result<Self> {
         let count = reached.clone().count();
-        let bytes = ctx.reserve(pair_scratch(count)?)?;
+        let bytes = ctx.reserve(pair_scratch::<R>(count)?)?;
         Ok(Self {
             active: reached.collect(),
-            values: vec![0.; count * LOCAL_BLOCK],
-            slopes: [(); 3].map(|_| vec![0.; count * LOCAL_BLOCK]),
+            values: vec![R::ZERO; count * LOCAL_BLOCK],
+            slopes: [(); 3].map(|_| vec![R::ZERO; count * LOCAL_BLOCK]),
             _bytes: bytes,
         })
     }
 }
 
 /// The width of the Gaussian that splits the ionic potential in the setup.
-pub(super) fn sigma(integrals: &MolecularIntegrals) -> f64 {
+pub(super) fn sigma<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> f64 {
     1.4 * integrals.grid.spacings().into_iter().fold(0., f64::max)
 }
 
 /// The force from `sum_o f_o <o| V^sr |o>`, with `V^sr` the short-range part of
 /// the local ionic potential integrated on a sphere around each atom. Moving
 /// the atom moves the sphere and its functions together; the functions of
-/// another atom stay behind.
-pub(super) fn local_force(
+/// another atom stay behind. The setup's potential, the quadrature and the basis functions at
+/// its points are float64 tables, rounded once where they meet the orbitals.
+pub(super) fn local_force<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    occupied: &[Occupied],
-) -> Result<Vec<f64>> {
+    integrals: &MolecularIntegrals<R>,
+    occupied: &[Occupied<R>],
+) -> Result<Vec<R>> {
     let m = integrals.m();
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
     let sigma = sigma(integrals);
 
-    let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<f64>> {
+    let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
         let (radius, _) = local_sphere(species, sigma);
@@ -115,12 +117,12 @@ pub(super) fn local_force(
             mut half,
             active: active_orbitals,
             _bytes: _scratch,
-        } = ForceScratch::new(
+        } = ForceScratch::<R>::new(
             &integrals.context,
             m,
             reach(integrals, positions[a], radius),
         )?;
-        let mut local_force = vec![0.; 3 * positions.len()];
+        let mut local_force = vec![R::ZERO; 3 * positions.len()];
         let mut memo = RadialMemo::default();
         // `g(r)` is radial: formed once per radius, not once per direction.
         let mut radial = (f64::NAN, 0.);
@@ -134,20 +136,21 @@ pub(super) fn local_force(
             }
             let g = weight * g_r;
             let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
-            phi.fill(0.);
+            phi.fill(R::ZERO);
             for &(i, support2) in &active_orbitals {
                 let orbital = &integrals.basis.orbitals[i];
                 let r2 = (point[0] - orbital.center[0]).powi(2)
                     + (point[1] - orbital.center[1]).powi(2)
                     + (point[2] - orbital.center[2]).powi(2);
                 if r2 <= support2 {
-                    phi[i] = orbital.evaluate_with(point, &mut memo);
+                    phi[i] = R::constant(orbital.evaluate_with(point, &mut memo));
                 }
             }
-            half.fill(0.);
+            half.fill(R::ZERO);
             for o in occupied {
-                let amplitude: f64 = active_orbitals.iter().map(|&(i, _)| o.ao[i] * phi[i]).sum();
-                if amplitude == 0. {
+                let amplitude: R =
+                    chunked_sum(active_orbitals.iter().map(|&(i, _)| o.ao[i] * phi[i]));
+                if amplitude == R::ZERO {
                     continue;
                 }
                 for &(i, _) in &active_orbitals {
@@ -156,7 +159,7 @@ pub(super) fn local_force(
             }
             for &(i, support2) in &active_orbitals {
                 let h = half[i];
-                if h == 0. {
+                if h == R::ZERO {
                     continue;
                 }
                 let orbital = &integrals.basis.orbitals[i];
@@ -168,7 +171,7 @@ pub(super) fn local_force(
                 }
                 let gradient = orbital.gradient_with(point, &mut memo);
                 for axis in 0..3 {
-                    let value = 2. * g * h * gradient[axis];
+                    let value = R::constant(2. * g) * h * R::constant(gradient[axis]);
                     local_force[3 * a + axis] += value;
                     local_force[3 * orbital.atom + axis] -= value;
                 }
@@ -178,12 +181,12 @@ pub(super) fn local_force(
         Ok(local_force)
     };
 
-    let mut total = vec![0.; 3 * positions.len()];
+    let mut total = vec![R::ZERO; 3 * positions.len()];
     let mut running = 0;
     for a in 0..n_atoms {
         let (radius, _) = local_sphere(&setup.species[setup.atoms[a]], sigma);
         let reached = reach(integrals, positions[a], radius).count();
-        running = running.max(force_scratch(m, reached)?);
+        running = running.max(force_scratch::<R>(m, reached)?);
     }
     sphere_pieces(
         &integrals.context,
@@ -193,7 +196,7 @@ pub(super) fn local_force(
         PieceBytes {
             running,
             // A result is one force.
-            held: 8 * total.len(),
+            held: size_of::<R>() * total.len(),
         },
         |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
         compute_piece,
@@ -209,13 +212,17 @@ pub(super) fn local_force(
 
 /// The basis functions some image of which reaches the sphere of radius `radius` about `center`,
 /// each with the square of its support radius.
-fn active(integrals: &MolecularIntegrals, center: [f64; 3], radius: f64) -> Vec<(usize, f64)> {
+fn active<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    center: [f64; 3],
+    radius: f64,
+) -> Vec<(usize, f64)> {
     reach(integrals, center, radius).collect()
 }
 
 /// The functions of [`active`], one at a time: a count of them allocates nothing.
-fn reach(
-    integrals: &MolecularIntegrals,
+fn reach<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     center: [f64; 3],
     radius: f64,
 ) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
@@ -250,14 +257,14 @@ fn reach(
 /// The short-range local potential's pair integrals around one atom: the basis functions that reach
 /// its sphere (`orbitals`) and, per axis, `pairs[(s, t)] = sum_p 2 g(p) d phi_s(p) / d axis phi_t(p)`
 /// over the quadrature of the sphere. [`local_apply`] contracts it with a density matrix.
-pub(super) struct LocalPairs {
+pub(super) struct LocalPairs<R: MolecularReal = f64> {
     pub orbitals: Vec<usize>,
-    pub pairs: [DMatrix<f64>; 3],
+    pub pairs: [DMatrix<R>; 3],
 }
 
-impl LocalPairs {
+impl<R: MolecularReal> LocalPairs<R> {
     pub fn bytes(&self) -> usize {
-        8 * (self.orbitals.len() + 3 * self.pairs[0].len())
+        8 * self.orbitals.len() + size_of::<R>() * 3 * self.pairs[0].len()
     }
 }
 
@@ -266,10 +273,10 @@ const LOCAL_BLOCK: usize = 256;
 
 /// [`local_force`] split at the density: the pair integrals of every atom's sphere, which depend on
 /// the model and the geometry alone. `local_apply(.., D)` is the force of the density matrix `D`.
-pub(super) fn local_pairs(
+pub(super) fn local_pairs<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-) -> Result<Vec<LocalPairs>> {
+    integrals: &MolecularIntegrals<R>,
+) -> Result<Vec<LocalPairs<R>>> {
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
     let sigma = sigma(integrals);
@@ -283,10 +290,7 @@ pub(super) fn local_pairs(
         reach(integrals, positions[a], local_sphere(species, sigma).0)
     };
     let reached_of = |a: usize| reached_in(a).count();
-    let compute_piece = |a: usize,
-                         nodes: &SphereNodes,
-                         piece: usize|
-     -> Result<[DMatrix<f64>; 3]> {
+    let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<[DMatrix<R>; 3]> {
         let species = &setup.species[setup.atoms[a]];
         // The scratch is reserved before it is allocated; the three matrices are the result,
         // which the window of the run reserves.
@@ -295,19 +299,19 @@ pub(super) fn local_pairs(
             mut values,
             mut slopes,
             _bytes: _scratch,
-        } = PairScratch::new(&integrals.context, reached_in(a))?;
+        } = PairScratch::<R>::new(&integrals.context, reached_in(a))?;
         let na = active.len();
-        let mut pairs = [(); 3].map(|_| DMatrix::<f64>::zeros(na, na));
+        let mut pairs = [(); 3].map(|_| DMatrix::<R>::zeros(na, na));
         let mut held = 0;
         let flush =
-            |held: usize, values: &[f64], slopes: &[Vec<f64>; 3], pairs: &mut [DMatrix<f64>; 3]| {
+            |held: usize, values: &[R], slopes: &[Vec<R>; 3], pairs: &mut [DMatrix<R>; 3]| {
                 if held == 0 {
                     return;
                 }
                 let phi = DMatrixView::from_slice(&values[..na * held], na, held);
                 for (axis, pair) in pairs.iter_mut().enumerate() {
                     let gradient = DMatrixView::from_slice(&slopes[axis][..na * held], na, held);
-                    pair.gemm(1., &gradient, &phi.transpose(), 1.);
+                    pair.gemm(R::ONE, &gradient, &phi.transpose(), R::ONE);
                 }
             };
         let mut memo = RadialMemo::default();
@@ -330,15 +334,15 @@ pub(super) fn local_pairs(
                     + (point[2] - orbital.center[2]).powi(2);
                 let slot = held * na + t;
                 if r2 <= support2 {
-                    values[slot] = orbital.evaluate_with(point, &mut memo);
+                    values[slot] = R::constant(orbital.evaluate_with(point, &mut memo));
                     let gradient = orbital.gradient_with(point, &mut memo);
                     for axis in 0..3 {
-                        slopes[axis][slot] = 2. * g * gradient[axis];
+                        slopes[axis][slot] = R::constant(2. * g * gradient[axis]);
                     }
                 } else {
-                    values[slot] = 0.;
+                    values[slot] = R::ZERO;
                     for slope in &mut slopes {
-                        slope[slot] = 0.;
+                        slope[slot] = R::ZERO;
                     }
                 }
             }
@@ -353,18 +357,18 @@ pub(super) fn local_pairs(
         Ok(pairs)
     };
 
-    let mut out: Vec<LocalPairs> = (0..n_atoms)
+    let mut out: Vec<LocalPairs<R>> = (0..n_atoms)
         .map(|a| {
             let na = active_of(a).len();
             LocalPairs {
                 orbitals: active_of(a).iter().map(|&(i, _)| i).collect(),
-                pairs: [(); 3].map(|_| DMatrix::<f64>::zeros(na, na)),
+                pairs: [(); 3].map(|_| DMatrix::<R>::zeros(na, na)),
             }
         })
         .collect();
     let mut running = 0;
     for a in 0..n_atoms {
-        running = running.max(pair_scratch(reached_of(a))?);
+        running = running.max(pair_scratch::<R>(reached_of(a))?);
     }
     sphere_pieces(
         &integrals.context,
@@ -376,7 +380,7 @@ pub(super) fn local_pairs(
             // A result is three matrices of the functions that reach the sphere.
             held: out
                 .iter()
-                .map(|around| 24 * around.orbitals.len().pow(2))
+                .map(|around| 3 * size_of::<R>() * around.orbitals.len().pow(2))
                 .max()
                 .unwrap_or(0),
         },
@@ -394,21 +398,22 @@ pub(super) fn local_pairs(
 
 /// The force of [`local_force`] for the density matrix `density` (`sum_o weight_o a_o a_o^T`), from
 /// the `pairs` of [`local_pairs`].
-pub(super) fn local_apply(
-    integrals: &MolecularIntegrals,
-    pairs: &[LocalPairs],
-    density: &DMatrix<f64>,
-) -> Vec<f64> {
-    let mut force = vec![0.; 3 * integrals.geometry.positions().len()];
+pub(super) fn local_apply<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    pairs: &[LocalPairs<R>],
+    density: &DMatrix<R>,
+) -> Vec<R> {
+    let mut force = vec![R::ZERO; 3 * integrals.geometry.positions().len()];
     for (a, around) in pairs.iter().enumerate() {
         for (axis, pair) in around.pairs.iter().enumerate() {
             for (s, &i) in around.orbitals.iter().enumerate() {
-                let value: f64 = around
-                    .orbitals
-                    .iter()
-                    .enumerate()
-                    .map(|(t, &j)| density[(i, j)] * pair[(s, t)])
-                    .sum();
+                let value: R = chunked_sum(
+                    around
+                        .orbitals
+                        .iter()
+                        .enumerate()
+                        .map(|(t, &j)| density[(i, j)] * pair[(s, t)]),
+                );
                 force[3 * a + axis] += value;
                 force[3 * integrals.basis.orbitals[i].atom + axis] -= value;
             }
@@ -419,17 +424,19 @@ pub(super) fn local_apply(
 
 /// The force from moving the long-range ionic potential of each atom against
 /// the valence density `rho`.
-pub(super) fn external_force(
+pub(super) fn external_force<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    rho: &[f64],
-) -> Vec<f64> {
+    integrals: &MolecularIntegrals<R>,
+    rho: &[R],
+) -> Vec<R> {
     let positions = integrals.geometry.positions();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let sigma = sigma(integrals);
-    let mut force = vec![0.; 3 * positions.len()];
+    let mut force = (0..3 * positions.len())
+        .map(|_| RunningSum::<R>::new())
+        .collect::<Vec<_>>();
     for (k, &density) in rho.iter().enumerate() {
-        if density == 0. {
+        if density == R::ZERO {
             continue;
         }
         let point = integrals.grid.point(k);
@@ -439,27 +446,28 @@ pub(super) fn external_force(
             if d == 0. {
                 continue;
             }
-            let slope = long_range_slope(setup.species[s].charge, sigma, d);
+            let slope = R::constant(long_range_slope(setup.species[s].charge, sigma, d));
             for axis in 0..3 {
-                force[3 * a + axis] -= dv * density * slope * delta[axis] / d;
+                force[3 * a + axis]
+                    .add(-(dv * density * slope * R::constant(delta[axis]) / R::constant(d)));
             }
         }
     }
-    force
+    force.iter().map(|s| s.value()).collect()
 }
 
 /// The force from moving the partial core density of each atom against what
 /// it feels: `potential` (`n` values, half the core in each spin already
 /// folded in) and, for a meta-GGA, the kinetic-energy-density potential `tau`
 /// against the core's kinetic energy density.
-pub(super) fn core_force(
+pub(super) fn core_force<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    potential: &[f64],
-    tau: Option<&[f64]>,
-) -> Vec<f64> {
+    integrals: &MolecularIntegrals<R>,
+    potential: &[R],
+    tau: Option<&[R]>,
+) -> Vec<R> {
     let positions = integrals.geometry.positions();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let shape = integrals.grid.index.shape();
     let [_, ny, nz] = shape;
     let inv_step = integrals
@@ -472,7 +480,9 @@ pub(super) fn core_force(
         (inv_step[(1, 0)].powi(2) + inv_step[(1, 1)].powi(2) + inv_step[(1, 2)].powi(2)).sqrt(),
         (inv_step[(2, 0)].powi(2) + inv_step[(2, 1)].powi(2) + inv_step[(2, 2)].powi(2)).sqrt(),
     ];
-    let mut force = vec![0.; 3 * positions.len()];
+    let mut force = (0..3 * positions.len())
+        .map(|_| RunningSum::<R>::new())
+        .collect::<Vec<_>>();
     for (a, &s) in setup.atoms.iter().enumerate() {
         let center = positions[a];
         let r_core = *setup.species[s]
@@ -531,20 +541,23 @@ pub(super) fn core_force(
                         continue;
                     }
                     let (_, slope) = core_slope(&setup.species[s].xc_core, d);
-                    let tau_slope =
-                        tau.map_or(0., |_| core_slope(&setup.species[s].xc_core_tau, d).1);
-                    let weight = potential[k] * slope + tau.map_or(0., |t| t[k]) * tau_slope;
-                    if weight == 0. {
+                    let tau_slope = R::constant(
+                        tau.map_or(0., |_| core_slope(&setup.species[s].xc_core_tau, d).1),
+                    );
+                    let weight = potential[k] * R::constant(slope)
+                        + tau.map_or(R::ZERO, |t| t[k]) * tau_slope;
+                    if weight == R::ZERO {
                         continue;
                     }
                     for axis in 0..3 {
-                        force[3 * a + axis] -= dv * weight * delta[axis] / d;
+                        force[3 * a + axis]
+                            .add(-(dv * weight * R::constant(delta[axis]) / R::constant(d)));
                     }
                 }
             }
         }
     }
-    force
+    force.iter().map(|s| s.value()).collect()
 }
 
 #[cfg(test)]
@@ -555,12 +568,27 @@ mod tests {
     fn the_scratch_of_a_piece_is_its_blocks_and_its_list() {
         // The pair integrals: the values, three axes of slopes and the transposed values that
         // each product forms, five blocks of `reached x 256` doubles, and the list.
-        assert_eq!(pair_scratch(10).unwrap(), 5 * 10 * 256 * 8 + 10 * 16);
+        assert_eq!(pair_scratch::<f64>(10).unwrap(), 5 * 10 * 256 * 8 + 10 * 16);
         // The force: two vectors of the `m` functions, and the list.
-        assert_eq!(force_scratch(100, 10).unwrap(), 2 * 100 * 8 + 10 * 16);
-        assert_eq!(pair_scratch(0).unwrap(), 0);
-        assert!(matches!(pair_scratch(usize::MAX), Err(Error::Overflow)));
-        assert!(matches!(force_scratch(usize::MAX, 1), Err(Error::Overflow)));
+        assert_eq!(
+            force_scratch::<f64>(100, 10).unwrap(),
+            2 * 100 * 8 + 10 * 16
+        );
+        // In float32 the blocks and the vectors are half as wide, the list is the same.
+        assert_eq!(pair_scratch::<f32>(10).unwrap(), 5 * 10 * 256 * 4 + 10 * 16);
+        assert_eq!(
+            force_scratch::<f32>(100, 10).unwrap(),
+            2 * 100 * 4 + 10 * 16
+        );
+        assert_eq!(pair_scratch::<f64>(0).unwrap(), 0);
+        assert!(matches!(
+            pair_scratch::<f64>(usize::MAX),
+            Err(Error::Overflow)
+        ));
+        assert!(matches!(
+            force_scratch::<f64>(usize::MAX, 1),
+            Err(Error::Overflow)
+        ));
     }
 
     /// Ten functions that reach a sphere, as the pieces' `reach` yields them.
@@ -592,8 +620,8 @@ mod tests {
     #[test]
     fn the_scratch_of_a_piece_of_the_pairs_is_reserved_at_its_figure_before_it_is_allocated() {
         assert_reserved(
-            pair_scratch(10).unwrap(),
-            |ctx| PairScratch::new(ctx, reached()),
+            pair_scratch::<f64>(10).unwrap(),
+            |ctx| PairScratch::<f64>::new(ctx, reached()),
             |scratch| {
                 assert_eq!(scratch.active.len(), 10);
                 assert_eq!(scratch.values.len(), 10 * LOCAL_BLOCK);
@@ -605,8 +633,8 @@ mod tests {
     #[test]
     fn the_scratch_of_a_piece_of_the_force_is_reserved_at_its_figure_before_it_is_allocated() {
         assert_reserved(
-            force_scratch(100, 10).unwrap(),
-            |ctx| ForceScratch::new(ctx, 100, reached()),
+            force_scratch::<f64>(100, 10).unwrap(),
+            |ctx| ForceScratch::<f64>::new(ctx, 100, reached()),
             |scratch| {
                 assert_eq!(scratch.active.len(), 10);
                 assert_eq!((scratch.phi.len(), scratch.half.len()), (100, 100));

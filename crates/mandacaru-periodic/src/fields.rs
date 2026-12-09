@@ -7,43 +7,21 @@ use super::{
 use crate::real::PeriodicReal;
 use mandacaru_math::{
     fft::Fft3, product, projection::hermitian_density, projection::ComplexProjector, reciprocal,
-    reciprocal::BlochSymbols, storage::MatrixSource, Buffer, Result, C64,
+    reciprocal::BlochSymbols, storage::MatrixSource, Buffer, Real, Result, C64,
 };
 use mandacaru_models::{self as models, grid_xc, grid_xc::GridReal, nonlocal};
 use nalgebra::{DMatrix, RealField};
+use num_complex::Complex;
 
-/// Cartesian Bloch gradients for row-major complex128 orbital samples.
-pub fn bloch_gradients(
+/// Cartesian Bloch gradients for row-major orbital samples in the scalar `R` (the Bloch phase and
+/// the wave-vector symbols are float64 geometry, rounded once into `R`).
+pub fn bloch_gradients<R: Real>(
     ctx: &mandacaru_math::Context,
     grid: &mandacaru_math::SpatialGrid,
     k: [f64; 3],
-    samples: &[C64],
+    samples: &[Complex<R>],
     functions: usize,
-) -> Result<Buffer<C64>> {
-    bloch_gradients_typed(ctx, grid, k, samples, functions, |v| v)
-}
-
-/// As [`bloch_gradients`], promoting complex64 inputs while forming FFT rows.
-pub fn bloch_gradients_f32(
-    ctx: &mandacaru_math::Context,
-    grid: &mandacaru_math::SpatialGrid,
-    k: [f64; 3],
-    samples: &[num_complex::Complex32],
-    functions: usize,
-) -> Result<Buffer<C64>> {
-    bloch_gradients_typed(ctx, grid, k, samples, functions, |v| {
-        C64::new(v.re as f64, v.im as f64)
-    })
-}
-
-fn bloch_gradients_typed<T: Copy>(
-    ctx: &mandacaru_math::Context,
-    grid: &mandacaru_math::SpatialGrid,
-    k: [f64; 3],
-    samples: &[T],
-    functions: usize,
-    convert: impl Fn(T) -> C64,
-) -> Result<Buffer<C64>> {
+) -> Result<Buffer<Complex<R>>> {
     let n = grid.index.points();
     if functions == 0
         || samples.len() != product(&[functions, n])?
@@ -55,17 +33,17 @@ fn bloch_gradients_typed<T: Copy>(
     }
     let symbols = reciprocal::bloch(ctx, grid, k)?;
     let mut fft = Fft3::new(ctx, grid.index.shape())?;
-    let mut phase = ctx.allocate::<C64>(n)?;
+    let mut phase = ctx.allocate::<Complex<R>>(n)?;
     for (index, value) in phase.as_mut_slice().iter_mut().enumerate() {
         let r = grid.point(index);
-        *value = C64::from_polar(1., k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
+        let wide = C64::from_polar(1., k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
+        *value = Complex::new(R::constant(wide.re), R::constant(wide.im));
     }
-    let mut transformed = ctx.allocate::<C64>(n)?;
-    let mut gradients = ctx.allocate::<C64>(product(&[3, functions, n])?)?;
+    let mut transformed = ctx.allocate::<Complex<R>>(n)?;
+    let mut gradients = ctx.allocate::<Complex<R>>(product(&[3, functions, n])?)?;
     for orbital in 0..functions {
         for j in 0..n {
-            transformed.as_mut_slice()[j] =
-                convert(samples[orbital * n + j]) * phase.as_slice()[j].conj();
+            transformed.as_mut_slice()[j] = samples[orbital * n + j] * phase.as_slice()[j].conj();
         }
         fft.transform(transformed.as_mut_slice(), false)?;
         for axis in 0..3 {
@@ -73,7 +51,10 @@ fn bloch_gradients_typed<T: Copy>(
             let row = &mut gradients.as_mut_slice()[start..start + n];
             for j in 0..n {
                 row[j] = transformed.as_slice()[j]
-                    * C64::new(0., symbols.vectors.as_slice()[axis * n + j]);
+                    * Complex::new(
+                        R::ZERO,
+                        R::constant(symbols.vectors.as_slice()[axis * n + j]),
+                    );
             }
             fft.transform(row, true)?;
             for j in 0..n {
@@ -86,10 +67,10 @@ fn bloch_gradients_typed<T: Copy>(
 
 /// A kinetic-density guess from actual core-Hamiltonian Bloch orbitals.
 /// Each SCF iteration replaces it with the new occupied orbital density.
-pub(super) fn initial_kinetic_density(
-    c: &Crystal,
+pub(super) fn initial_kinetic_density<R: PeriodicReal>(
+    c: &Crystal<R>,
     options: &super::Options,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let m = c.m;
     let mut energies = Vec::new();
     let mut coefficients = Vec::new();
@@ -110,7 +91,7 @@ pub(super) fn initial_kinetic_density(
         c,
         &energies,
         options,
-        mandacaru_math::derived::level_degeneracy(c.spins, false),
+        R::constant(mandacaru_math::derived::level_degeneracy(c.spins, false)),
     )?;
     let matrices: Vec<_> = coefficients
         .iter()
@@ -119,7 +100,7 @@ pub(super) fn initial_kinetic_density(
             vectors
                 * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                     m,
-                    occs.iter().map(|f| C64::new(*f, 0.)),
+                    occs.iter().map(|f| Complex::new(*f, R::ZERO)),
                 ))
                 * vectors.adjoint()
         })
@@ -130,7 +111,7 @@ pub(super) fn initial_kinetic_density(
     }
     // A magnetic spinor starts from the unpolarized core-Hamiltonian tau in the charge channel.
     let n = c.grid.index.points();
-    let mut out = c.context.allocate::<f64>(c.field_channels() * n)?;
+    let mut out = c.context.allocate::<R>(c.field_channels() * n)?;
     out.as_mut_slice()[..n].copy_from_slice(scalar.as_slice());
     Ok(out)
 }
@@ -279,6 +260,16 @@ fn evaluate_twin(
 }
 
 /// The exchange-correlation energy of [`evaluate`], without its potentials.
+pub(super) fn energy_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    spins: usize,
+) -> Result<R> {
+    Ok(partials_in(c, fft, rho, None, spins)?.energy)
+}
+
+/// [`energy_in`] of a crystal whose grid fields are float64 buffers (the float32 twin included).
 pub(super) fn energy(
     c: &Crystal,
     fft: super::solver::GridFftRef<'_>,
@@ -286,9 +277,7 @@ pub(super) fn energy(
     spins: usize,
 ) -> Result<f64> {
     match fft {
-        super::solver::GridFftRef::Float64(fft) => {
-            Ok(partials_in(c, fft, rho, None, spins)?.energy)
-        }
+        super::solver::GridFftRef::Float64(fft) => energy_in(c, fft, rho, spins),
         mut fft @ super::solver::GridFftRef::Float32(_) => {
             Ok(partials_twin(c, &mut fft, rho, None, spins)?.energy)
         }
@@ -636,31 +625,37 @@ pub(super) fn partials_twin(
     })
 }
 
-fn orbital_gradient(
-    c: &Crystal,
-    data: &KPoint,
+/// The Cartesian gradient of every Bloch orbital of a k-point along `axis` on the grid, in the
+/// scalar `R` of the crystal.
+fn orbital_gradient_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
     axis: usize,
     symbols: &BlochSymbols,
-    fft: &mut Fft3,
-) -> Result<Buffer<C64>> {
+    fft: &mut Fft3<R>,
+) -> Result<Buffer<Complex<R>>> {
     let n = c.grid.index.points();
-    let mut gradient = c.context.allocate::<C64>(product(&[c.m, n])?)?;
-    let mut phase = c.context.allocate::<C64>(n)?;
-    let mut staged = c.context.allocate::<C64>(n)?;
+    let mut gradient = c.context.allocate::<Complex<R>>(product(&[c.m, n])?)?;
+    let mut phase = c.context.allocate::<Complex<R>>(n)?;
+    let mut staged = c.context.allocate::<Complex<R>>(n)?;
     for (k, value) in phase.as_mut_slice().iter_mut().enumerate() {
         let r = c.grid.point(k);
-        *value = C64::from_polar(1., (0..3).map(|a| data.k[a] * r[a]).sum());
+        let wide = C64::from_polar(1., (0..3).map(|a| data.k[a] * r[a]).sum());
+        *value = Complex::new(R::constant(wide.re), R::constant(wide.im));
     }
     for a in 0..c.m {
         // One orbital row at a time: a stack on disk is never read back whole.
-        let samples = data.psi.slice(a * n, staged.as_mut_slice())?;
+        let samples = R::rows(&data.psi, a * n, staged.as_mut_slice())?;
         let row = &mut gradient.as_mut_slice()[a * n..(a + 1) * n];
         for (k, value) in row.iter_mut().enumerate() {
             *value = samples[k] * phase.as_slice()[k].conj();
         }
         fft.transform(row, false)?;
         for (k, value) in row.iter_mut().enumerate() {
-            *value *= C64::new(0., symbols.vectors.as_slice()[axis * n + k]);
+            *value *= Complex::new(
+                R::ZERO,
+                R::constant(symbols.vectors.as_slice()[axis * n + k]),
+            );
         }
         fft.transform(row, true)?;
         for (k, value) in row.iter_mut().enumerate() {
@@ -787,7 +782,10 @@ pub fn sym_spinor_currents(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Resu
 /// `tau` of a spinor crystal summed over its k-points (`raw`, one block per field channel),
 /// completed by the kept operations and clamped: a time-reversal crystal keeps its charge
 /// channel, a magnetic one its four Pauli channels (an axial vector in the last three).
-pub(crate) fn complete_spinor_kinetic(c: &Crystal, raw: &[f64]) -> Result<Buffer<f64>> {
+pub(crate) fn complete_spinor_kinetic<R: PeriodicReal>(
+    c: &Crystal<R>,
+    raw: &[R],
+) -> Result<Buffer<R>> {
     let n = c.grid.index.points();
     let channels = c.field_channels();
     if raw.len() != channels * n {
@@ -795,14 +793,14 @@ pub(crate) fn complete_spinor_kinetic(c: &Crystal, raw: &[f64]) -> Result<Buffer
             "a spinor kinetic density has one block per field channel",
         ));
     }
-    let mut out = c.context.allocate::<f64>(channels * n)?;
+    let mut out = c.context.allocate::<R>(channels * n)?;
     if c.time_reversal {
         sym_field(c, &raw[..n], out.as_mut_slice());
     } else {
         super::solver::sym_pauli_fields(c, raw, out.as_mut_slice())?;
     }
     for value in &mut out.as_mut_slice()[..n] {
-        *value = value.max(0.);
+        *value = value.max(R::ZERO);
     }
     Ok(out)
 }
@@ -810,7 +808,10 @@ pub(crate) fn complete_spinor_kinetic(c: &Crystal, raw: &[f64]) -> Result<Buffer
 /// `tau` of the density matrices, one block per field channel: the spin channels of a collinear
 /// crystal, or for a spinor the Pauli channels `(tau_0, tau_x, tau_y, tau_z)` (only `tau_0` with
 /// time reversal), in the layout of [`super::spinor::density`].
-pub fn kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<Buffer<f64>> {
+pub fn kinetic_density<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    matrices: &[M],
+) -> Result<Buffer<R>> {
     if c.spinor {
         return spinor_kinetic_density(c, matrices);
     }
@@ -823,7 +824,10 @@ pub fn kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<B
 /// density, a time-reversal crystal keeps the symmetrized charge channel only, and a magnetic one
 /// keeps its four Pauli channels, completed by the kept operations ([`complete_spinor_kinetic`]:
 /// the charge channel as a scalar, the last three as an axial vector).
-fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<Buffer<f64>> {
+fn spinor_kinetic_density<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    matrices: &[M],
+) -> Result<Buffer<R>> {
     if matrices.len() != c.points.len() {
         return Err(invalid(
             "a spinor kinetic density needs one matrix per k-point",
@@ -831,8 +835,9 @@ fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Resul
     }
     let n = c.grid.index.points();
     let channels = c.field_channels();
-    let mut raw = c.context.allocate::<f64>(channels * n)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let half = R::constant(0.5);
+    let mut raw = c.context.allocate::<R>(channels * n)?;
+    let mut fft = Fft3::<R>::new(&c.context, c.grid.index.shape())?;
     for (k, data) in c.points.iter().enumerate() {
         let matrix = matrices[k].matrix(&c.context)?;
         if matrix.shape() != (2 * c.m, 2 * c.m) {
@@ -840,12 +845,12 @@ fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Resul
         }
         let symbols = reciprocal::bloch(&c.context, &c.grid, data.k)?;
         for axis in 0..3 {
-            let gradient = orbital_gradient(c, data, axis, &symbols, &mut fft)?;
+            let gradient = orbital_gradient_in(c, data, axis, &symbols, &mut fft)?;
             for a in 0..channels {
                 let d = mandacaru_models::noncollinear::component(&matrix, c.m, a);
                 let density = hermitian_density(&c.context, gradient.as_slice(), &d, n)?;
                 for i in 0..n {
-                    raw.as_mut_slice()[a * n + i] += 0.5 * data.weight * density.as_slice()[i];
+                    raw.as_mut_slice()[a * n + i] += half * data.weight * density.as_slice()[i];
                 }
             }
         }
@@ -853,50 +858,64 @@ fn spinor_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Resul
     complete_spinor_kinetic(c, raw.as_slice())
 }
 
-fn scalar_kinetic_density<M: MatrixSource>(c: &Crystal, matrices: &[M]) -> Result<Buffer<f64>> {
+fn scalar_kinetic_density<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    matrices: &[M],
+) -> Result<Buffer<R>> {
     if matrices.len() != c.spins * c.points.len() {
         return Err(invalid(
             "kinetic density needs a matrix for each spin and k-point",
         ));
     }
     let n = c.grid.index.points();
-    let mut raw = c.context.allocate::<f64>(c.spins * n)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let half = R::constant(0.5);
+    let mut raw = c.context.allocate::<R>(c.spins * n)?;
+    let mut fft = Fft3::<R>::new(&c.context, c.grid.index.shape())?;
     for (k, data) in c.points.iter().enumerate() {
         let symbols = reciprocal::bloch(&c.context, &c.grid, data.k)?;
         for axis in 0..3 {
-            let gradient = orbital_gradient(c, data, axis, &symbols, &mut fft)?;
+            let gradient = orbital_gradient_in(c, data, axis, &symbols, &mut fft)?;
             for s in 0..c.spins {
                 let matrix = matrices[s * c.points.len() + k].matrix(&c.context)?;
                 let density = hermitian_density(&c.context, gradient.as_slice(), &matrix, n)?;
                 for i in 0..n {
-                    raw.as_mut_slice()[s * n + i] += 0.5 * data.weight * density.as_slice()[i];
+                    raw.as_mut_slice()[s * n + i] += half * data.weight * density.as_slice()[i];
                 }
             }
         }
     }
-    let mut result = c.context.allocate::<f64>(c.spins * n)?;
+    let mut result = c.context.allocate::<R>(c.spins * n)?;
     sym_spin_fields(c, raw.as_slice(), result.as_mut_slice())?;
     for value in result.as_mut_slice() {
-        *value = value.max(0.);
+        *value = value.max(R::ZERO);
     }
     Ok(result)
 }
 
 pub fn kinetic_operator(c: &Crystal, data: &KPoint, potential: &[f64]) -> Result<Buffer<C64>> {
+    kinetic_operator_in(c, data, potential)
+}
+
+/// [`kinetic_operator`] in the scalar `R` of the crystal: the orbital gradients, the field and the
+/// projections are all of it (the phases and the wave vectors are geometry, rounded once).
+pub fn kinetic_operator_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    potential: &[R],
+) -> Result<Buffer<Complex<R>>> {
     let n = c.grid.index.points();
     if potential.len() != n {
         return Err(invalid("kinetic potential must match the periodic grid"));
     }
-    let mut result = c.context.allocate::<C64>(product(&[c.m, c.m])?)?;
-    let mut field = c.context.allocate::<f64>(n)?;
+    let mut result = c.context.allocate::<Complex<R>>(product(&[c.m, c.m])?)?;
+    let mut field = c.context.allocate::<R>(n)?;
     for (to, from) in field.as_mut_slice().iter_mut().zip(potential) {
-        *to = 0.5 * c.grid.index.dv() * from;
+        *to = R::constant(0.5) * R::constant(c.grid.index.dv()) * *from;
     }
     let symbols = reciprocal::bloch(&c.context, &c.grid, data.k)?;
-    let mut fft = Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut fft = Fft3::<R>::new(&c.context, c.grid.index.shape())?;
     for axis in 0..3 {
-        let gradient = orbital_gradient(c, data, axis, &symbols, &mut fft)?;
+        let gradient = orbital_gradient_in(c, data, axis, &symbols, &mut fft)?;
         let mut projector = ComplexProjector::new(&c.context, gradient.as_slice(), c.m, n)?;
         let matrix = projector.project(field.as_slice())?;
         for (to, from) in result.as_mut_slice().iter_mut().zip(matrix) {

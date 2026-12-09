@@ -30,26 +30,27 @@
 //! |m|` is zero where `|m| <= 1e-12 n_0`, and `|m|` itself is zeroed there, so a density without
 //! magnetization has `n_+ = n_- = n_0 / 2` and `P = 0`, `O = 0` exactly. The lift to the `2p x
 //! 2p` spinor operator is in `periodic::screened_onecenter`.
-use super::{Exchange, Polarization};
+use super::{lit, Exchange, Polarization};
 use crate::{invalid, onecenter_radial::gradient_first_edge, onecenter_radial::trapezoid};
 use mandacaru_math::{Context, Result};
 use mandacaru_models::{
     noncollinear_gga, noncollinear_gga::CollinearPoint, noncollinear_gga::Fields,
-    xc::exchange_hole_batch, xc::exchange_hole_hessian_batch, xc::hole_kink_gradient,
+    noncollinear_gga::PointReal, xc::exchange_hole_batch, xc::exchange_hole_hessian_batch,
+    xc::hole_kink_gradient,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
 /// What the non-collinear remainder adds to a screened hybrid's semilocal short-range term
 /// (before the `-fraction` of the hybrid).
-pub struct VectorTerms {
+pub struct VectorTerms<R: mandacaru_math::Real = f64> {
     /// `P`: zero for a density without magnetization.
-    pub energy: f64,
+    pub energy: R,
     /// `F[max(n_0, 0)]`, the unpolarized short-range exchange of the sphere's total density
     /// (all-electron minus smooth plus the smooth core).
-    pub unpolarized: f64,
+    pub unpolarized: R,
     /// `O^0, O^1, O^2, O^3 = dP / dQ^a` (real, symmetric) in the projector layout.
-    pub operators: [DMatrix<f64>; 4],
+    pub operators: [DMatrix<R>; 4],
 }
 
 /// The spin-scaled pair of the sphere's short-range exchange, `(F[2 n_up] + F[2 n_dn]) / 2` with
@@ -57,55 +58,77 @@ pub struct VectorTerms {
 /// ([`noncollinear_gga`]). It depends on `(n_up, n_dn, s_uu, s_dd)` only and has the exact swap
 /// symmetry the layer needs. The total `F[n_0]` of `P` is not part of it: it is evaluated on the
 /// charge alone, as the spin-resolved pair is not defined for it.
-struct SpinScaled<'a> {
+struct SpinScaled<'a, R> {
     ctx: &'a Context,
     omega: f64,
+    scalar: std::marker::PhantomData<R>,
 }
 
-impl SpinScaled<'_> {
+impl<R: PointReal> SpinScaled<'_, R> {
     /// The hole function's `(rho, sigma)` pairs of the two spin channels at `x`.
-    fn pairs(x: [f64; 5]) -> [f64; 4] {
-        [2. * x[0], 4. * x[2].max(0.), 2. * x[1], 4. * x[4].max(0.)]
+    fn pairs(x: [R; 5]) -> [R; 4] {
+        let floor = |v: R| nalgebra::RealField::max(v, R::ZERO);
+        [
+            lit::<R>(2.) * x[0],
+            lit::<R>(4.) * floor(x[2]),
+            lit::<R>(2.) * x[1],
+            lit::<R>(4.) * floor(x[4]),
+        ]
     }
 }
 
-impl CollinearPoint for SpinScaled<'_> {
-    fn partials(&self, x: [f64; 5]) -> Result<(f64, [f64; 5])> {
+impl<R: PointReal> CollinearPoint<R> for SpinScaled<'_, R> {
+    fn partials(&self, x: [R; 5]) -> Result<(R, [R; 5])> {
         let hole = exchange_hole_batch(self.ctx, &Self::pairs(x), self.omega)?;
         let h = hole.as_slice();
-        Ok((0.5 * (h[0] + h[3]), [h[1], h[4], 2. * h[2], 0., 2. * h[5]]))
+        Ok((
+            lit::<R>(0.5) * (h[0] + h[3]),
+            [
+                h[1],
+                h[4],
+                lit::<R>(2.) * h[2],
+                R::ZERO,
+                lit::<R>(2.) * h[5],
+            ],
+        ))
     }
 
-    fn hessian(&self, x: [f64; 5]) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+    fn hessian(&self, x: [R; 5]) -> Result<(R, [R; 5], [[R; 5]; 5])> {
         let hole = exchange_hole_hessian_batch(self.ctx, &Self::pairs(x), self.omega)?;
         // Per pair `(e, e_rho, e_sigma, e_rho_rho, e_rho_sigma, e_sigma_sigma)`; the two spin
         // channels do not couple.
         let (up, down) = (&hole.as_slice()[..6], &hole.as_slice()[6..12]);
-        let mut second = [[0.; 5]; 5];
+        let mut second = [[R::ZERO; 5]; 5];
         for (channel, density, gradient) in [(up, 0, 2), (down, 1, 4)] {
-            second[density][density] = 2. * channel[3];
-            second[density][gradient] = 4. * channel[4];
-            second[gradient][density] = 4. * channel[4];
-            second[gradient][gradient] = 8. * channel[5];
+            second[density][density] = lit::<R>(2.) * channel[3];
+            second[density][gradient] = lit::<R>(4.) * channel[4];
+            second[gradient][density] = lit::<R>(4.) * channel[4];
+            second[gradient][gradient] = lit::<R>(8.) * channel[5];
         }
         Ok((
-            0.5 * (up[0] + down[0]),
-            [up[1], down[1], 2. * up[2], 0., 2. * down[2]],
+            lit::<R>(0.5) * (up[0] + down[0]),
+            [
+                up[1],
+                down[1],
+                lit::<R>(2.) * up[2],
+                R::ZERO,
+                lit::<R>(2.) * down[2],
+            ],
             second,
         ))
     }
 
     /// The hole model's slope kink at `t = 1`, as on the grid: the sphere takes the very function
     /// of the grid, so its small-argument rules split at the same kinks.
-    fn kink_gradient(&self, n: f64) -> Option<[f64; 3]> {
+    fn kink_gradient(&self, n: R) -> Option<[R; 3]> {
         hole_kink_gradient(n)
     }
 }
 
 impl Polarization {
     /// `S^a_t`: the sum of `q[(i, j)]` over the entries `(i, j)` of each pair table.
-    fn table_sums(&self, q: &DMatrix<f64>) -> Vec<f64> {
-        let mut sums = vec![0.; self.tables.len()];
+    fn table_sums<R: PointReal>(&self, q: &DMatrix<R>) -> Vec<R> {
+        let mut sums = vec![R::ZERO; self.tables.len()];
         for e in &self.entries {
             sums[e.table] += q[(e.a, e.b)];
         }
@@ -113,19 +136,23 @@ impl Polarization {
     }
 
     /// The unclamped radial field `sum_t sums_t pair_t(r) / 4 pi`.
-    fn field(&self, sums: &[f64], smooth: bool) -> Vec<f64> {
-        let mut out = vec![0.; self.r.len()];
+    fn field<R: PointReal>(&self, sums: &[R], smooth: bool) -> Vec<R> {
+        let mut out = vec![R::ZERO; self.r.len()];
         for (sum, table) in sums.iter().zip(&self.tables) {
             let pair = if smooth { &table.ps } else { &table.ae };
             for (slot, value) in out.iter_mut().zip(pair) {
-                *slot += sum * value / (4. * PI);
+                *slot += *sum * lit::<R>(*value) / lit::<R>(4. * PI);
             }
         }
         out
     }
 
     /// The radial charge `n_0` (the core added to it) and magnetization `m_a`, unclamped.
-    fn radial_fields(&self, sums: &[Vec<f64>; 4], smooth: bool) -> (Vec<f64>, [Vec<f64>; 3]) {
+    fn radial_fields<R: PointReal>(
+        &self,
+        sums: &[Vec<R>; 4],
+        smooth: bool,
+    ) -> (Vec<R>, [Vec<R>; 3]) {
         let mut n0 = self.field(&sums[0], smooth);
         let added = if smooth {
             // The grid's smooth core is part of the charge, never of the magnetization.
@@ -134,7 +161,7 @@ impl Polarization {
             &self.core_density
         };
         for (slot, core) in n0.iter_mut().zip(added) {
-            *slot += core;
+            *slot += lit::<R>(*core);
         }
         (
             n0,
@@ -144,15 +171,18 @@ impl Polarization {
 
     /// `int r^2 [local * y + gradient * y'] dr` over the sphere, the slope being the one the
     /// density uses.
-    fn response(&self, field: &Exchange, y: &[f64]) -> Result<f64> {
+    fn response<R: PointReal>(&self, field: &Exchange<R>, y: &[R]) -> Result<R> {
         let slope = gradient_first_edge(&self.r, y)?;
-        let integrand: Vec<f64> = (0..self.inside)
-            .map(|k| (field.local[k] * y[k] + field.gradient[k] * slope[k]) * self.r[k] * self.r[k])
+        let integrand: Vec<R> = (0..self.inside)
+            .map(|k| {
+                let r = lit::<R>(self.r[k]);
+                (field.local[k] * y[k] + field.gradient[k] * slope[k]) * r * r
+            })
             .collect();
         Ok(trapezoid(&self.r[..self.inside], &integrand))
     }
 
-    fn check_components(&self, q: &[DMatrix<f64>; 4]) -> Result<()> {
+    fn check_components<R: PointReal>(&self, q: &[DMatrix<R>; 4]) -> Result<()> {
         if q.iter().any(|m| m.shape() != (self.size, self.size)) {
             return Err(invalid(
                 "a Pauli component of the projected density does not match the projector layout",
@@ -169,49 +199,52 @@ impl Polarization {
     /// density is [`Self::evaluate`] exactly, a sign change of `m(r)` inside the sphere included, and
     /// the energy depends on the state through `Q^a` alone, so the explicit operators are the whole
     /// derivative.
-    pub fn evaluate_vector_gradient(
+    pub fn evaluate_vector_gradient<R: PointReal>(
         &self,
         ctx: &Context,
-        q: &[DMatrix<f64>; 4],
-    ) -> Result<VectorTerms> {
+        q: &[DMatrix<R>; 4],
+    ) -> Result<VectorTerms<R>> {
         self.check_components(q)?;
-        let sums: [Vec<f64>; 4] = std::array::from_fn(|a| self.table_sums(&q[a]));
-        let point = SpinScaled {
+        let sums: [Vec<R>; 4] = std::array::from_fn(|a| self.table_sums(&q[a]));
+        let point = SpinScaled::<R> {
             ctx,
             omega: self.omega,
+            scalar: std::marker::PhantomData,
         };
         let nodes = self.inside;
-        let (mut energy, mut unpolarized) = (0., 0.);
-        let mut potentials = vec![vec![0.; self.tables.len()]; 4];
-        for (smooth, sign) in [(false, 1.), (true, -1.)] {
+        let zero = R::ZERO;
+        let (mut energy, mut unpolarized) = (zero, zero);
+        let mut potentials = vec![vec![zero; self.tables.len()]; 4];
+        for (smooth, sign) in [(false, R::ONE), (true, -R::ONE)] {
             let (n0, m) = self.radial_fields(&sums, smooth);
             let slope_n = gradient_first_edge(&self.r, &n0)?;
-            let slope_m: [Vec<f64>; 3] = [
+            let slope_m: [Vec<R>; 3] = [
                 gradient_first_edge(&self.r, &m[0])?,
                 gradient_first_edge(&self.r, &m[1])?,
                 gradient_first_edge(&self.r, &m[2])?,
             ];
             // `partial[0]` and `partial[a + 1]` are the derivatives of the energy density with
             // respect to `n_0` and `m_a`, `flux` those with respect to their radial slopes.
-            let mut partial = vec![vec![0.; nodes]; 4];
-            let mut flux = vec![vec![0.; nodes]; 4];
-            let mut density = vec![0.; nodes];
+            let mut partial = vec![vec![zero; nodes]; 4];
+            let mut flux = vec![vec![zero; nodes]; 4];
+            let mut density = vec![zero; nodes];
             // The nodes are independent: on the context's workers, the partials back in node order.
             let outs = ctx.map_independent(nodes, |k| {
                 let fields = Fields {
                     n: n0[k],
                     m: [m[0][k], m[1][k], m[2][k]],
-                    grad_n: [slope_n[k], 0., 0.],
+                    grad_n: [slope_n[k], zero, zero],
                     grad_m: [
                         [slope_m[0][k], slope_m[1][k], slope_m[2][k]],
-                        [0.; 3],
-                        [0.; 3],
+                        [zero; 3],
+                        [zero; 3],
                     ],
                 };
                 noncollinear_gga::evaluate(&point, &fields)
             })?;
             for (k, out) in outs.iter().enumerate() {
-                density[k] = out.energy * 4. * PI * self.r[k] * self.r[k];
+                let r = lit::<R>(self.r[k]);
+                density[k] = out.energy * lit::<R>(4.) * lit::<R>(PI) * r * r;
                 partial[0][k] = out.n;
                 flux[0][k] = out.flux_n[0];
                 for a in 0..3 {
@@ -220,8 +253,14 @@ impl Polarization {
                 }
             }
             // The total `F[max(n_0, 0)]` is unclamped in `n_0` (clamped only at the density floor).
-            let clamped: Vec<f64> = n0.iter().map(|v| v.max(0.)).collect();
-            let indicator: Vec<f64> = n0.iter().map(|v| f64::from(*v > 0.)).collect();
+            let clamped: Vec<R> = n0
+                .iter()
+                .map(|v| nalgebra::RealField::max(*v, zero))
+                .collect();
+            let indicator: Vec<R> = n0
+                .iter()
+                .map(|v| if *v > zero { R::ONE } else { zero })
+                .collect();
             let total = self.exchange(ctx, &clamped)?;
             energy += sign * (trapezoid(&self.r[..nodes], &density) - total.energy);
             unpolarized += sign * total.energy;
@@ -232,31 +271,34 @@ impl Polarization {
                     (&table.ae, &table.d_ae)
                 };
                 for (a, channel) in potentials.iter_mut().enumerate() {
-                    let integrand: Vec<f64> = (0..nodes)
+                    let integrand: Vec<R> = (0..nodes)
                         .map(|k| {
-                            (partial[a][k] * pair[k] + flux[a][k] * slope[k])
-                                * self.r[k]
-                                * self.r[k]
+                            let r = lit::<R>(self.r[k]);
+                            (partial[a][k] * lit::<R>(pair[k]) + flux[a][k] * lit::<R>(slope[k]))
+                                * r
+                                * r
                         })
                         .collect();
                     channel[t] += sign * trapezoid(&self.r[..nodes], &integrand);
                 }
-                let weighted: Vec<f64> =
-                    (0..self.r.len()).map(|k| indicator[k] * pair[k]).collect();
+                let weighted: Vec<R> = (0..self.r.len())
+                    .map(|k| indicator[k] * lit::<R>(pair[k]))
+                    .collect();
                 potentials[0][t] -= sign * self.response(&total, &weighted)?;
             }
         }
-        let matrix = |values: &[f64]| {
-            let mut out = DMatrix::zeros(self.size, self.size);
+        let matrix = |values: &[R]| {
+            let mut out = DMatrix::<R>::zeros(self.size, self.size);
             for e in &self.entries {
                 out[(e.a, e.b)] = values[e.table];
             }
             out
         };
         let core_energy = if self.has_core {
-            self.exchange(ctx, &self.core_density)?.energy
+            let core: Vec<R> = self.core_density.iter().map(|v| lit::<R>(*v)).collect();
+            self.exchange(ctx, &core)?.energy
         } else {
-            0.
+            zero
         };
         Ok(VectorTerms {
             energy,
@@ -270,24 +312,30 @@ impl Polarization {
     /// Pauli components. It is zero (to round-off) for a time-reversal-symmetric density, whatever
     /// the cross-spin blocks `Q_ud` hold: the cross block carries the spin-orbit mixing, not a
     /// moment.
-    pub fn magnetization_ratio(&self, q: &[DMatrix<f64>; 4]) -> Result<f64> {
+    pub fn magnetization_ratio<R: PointReal>(&self, q: &[DMatrix<R>; 4]) -> Result<f64> {
         self.check_components(q)?;
+        let zero = R::ZERO;
         let n0 = self.field(&self.table_sums(&q[0]), false);
-        let m: [Vec<f64>; 3] =
+        let m: [Vec<R>; 3] =
             std::array::from_fn(|a| self.field(&self.table_sums(&q[a + 1]), false));
         let nodes = &self.r[..self.inside];
-        let weight = |f: &dyn Fn(usize) -> f64| {
-            let integrand: Vec<f64> = (0..self.inside)
-                .map(|k| f(k) * self.r[k] * self.r[k])
+        let weight = |f: &dyn Fn(usize) -> R| {
+            let integrand: Vec<R> = (0..self.inside)
+                .map(|k| {
+                    let r = lit::<R>(self.r[k]);
+                    f(k) * r * r
+                })
                 .collect();
             trapezoid(nodes, &integrand)
         };
-        let moment = weight(&|k| (m[0][k].powi(2) + m[1][k].powi(2) + m[2][k].powi(2)).sqrt());
-        let charge = weight(&|k| n0[k].max(0.));
-        Ok(if moment == 0. {
+        let moment = weight(&|k| {
+            mandacaru_math::Real::root(m[0][k] * m[0][k] + m[1][k] * m[1][k] + m[2][k] * m[2][k])
+        });
+        let charge = weight(&|k| nalgebra::RealField::max(n0[k], zero));
+        Ok(if moment == zero {
             0.
-        } else if charge > 0. {
-            moment / charge
+        } else if charge > zero {
+            mandacaru_math::Real::report(moment / charge)
         } else {
             f64::INFINITY
         })

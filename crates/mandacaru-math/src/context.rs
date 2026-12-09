@@ -208,6 +208,17 @@ impl Reservation {
                 .fetch_add(self.bytes, Ordering::AcqRel);
         }
     }
+    /// The reverse of [`Reservation::make_reclaimable`]: the bytes count as used again, for a
+    /// holder that hands what it kept to a user. The bytes count as used before this returns
+    /// being free, never the other way round.
+    pub fn make_reserved(&mut self) {
+        if self.reclaimable {
+            self.reclaimable = false;
+            self.memory
+                .reclaimable_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
     /// Release unused workspace capacity while continuously accounting for
     /// storage retained by a result. This operation cannot grow a reservation.
     pub fn shrink_to(&mut self, bytes: usize) -> Result<()> {
@@ -269,21 +280,74 @@ impl Drop for Reservation {
 /// Rust-owned storage. Its budget reservation outlives the creating context.
 #[derive(Debug)]
 pub struct Buffer<T> {
-    data: Vec<T>,
-    _reservation: Reservation,
+    data: Storage<T>,
+    _reservation: Arc<Reservation>,
+}
+/// Owned by its buffer, or shared read-only by every handle made by [`Buffer::share_handle`].
+#[derive(Debug)]
+enum Storage<T> {
+    Owned(Vec<T>),
+    Shared(Arc<Vec<T>>),
 }
 impl<T> Buffer<T> {
     pub fn as_slice(&self) -> &[T] {
-        &self.data
+        match &self.data {
+            Storage::Owned(values) => values,
+            Storage::Shared(values) => values,
+        }
     }
+    /// The entries to write. A buffer made shareable ([`Buffer::make_shareable`]) is read-only:
+    /// writing to one is a bug of the caller, and raises.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.data
+        match &mut self.data {
+            Storage::Owned(values) => values,
+            Storage::Shared(_) => panic!("a shared buffer is read-only"),
+        }
+    }
+    /// Marks the buffer's bytes as kept only for reuse (`on`, [`Reservation::make_reclaimable`])
+    /// or as in use again, and returns the bytes whose mark changed. A buffer whose charge is
+    /// shared with another handle is left as it is (0): its bytes are not this holder's to give.
+    pub fn set_reclaimable(&mut self, on: bool) -> usize {
+        match Arc::get_mut(&mut self._reservation) {
+            Some(reservation) if reservation.reclaimable != on => {
+                if on {
+                    reservation.make_reclaimable();
+                } else {
+                    reservation.make_reserved();
+                }
+                reservation.bytes
+            }
+            _ => 0,
+        }
+    }
+    /// Makes the storage shareable: read-only from here on, so that [`Buffer::share_handle`]
+    /// can hand out other handles on it. The bytes stay charged once.
+    pub fn make_shareable(&mut self) {
+        if let Storage::Owned(values) = &mut self.data {
+            self.data = Storage::Shared(Arc::new(std::mem::take(values)));
+        }
+    }
+    /// Another handle on the same storage and the same budget charge, nothing copied, or `None`
+    /// for a buffer not made shareable. The storage is released, and its bytes returned to the
+    /// budget, when the last handle goes.
+    pub fn share_handle(&self) -> Option<Self> {
+        match &self.data {
+            Storage::Shared(values) => Some(Self {
+                data: Storage::Shared(values.clone()),
+                _reservation: self._reservation.clone(),
+            }),
+            Storage::Owned(_) => None,
+        }
     }
     /// The storage and its budget reservation, separated so the storage can
     /// move into an owner (an array handed to Python) without a copy while
     /// the caller keeps the bytes charged for as long as it holds the guard.
+    /// A shareable buffer cannot be taken apart.
     pub fn into_parts(self) -> (Vec<T>, Reservation) {
-        (self.data, self._reservation)
+        match (self.data, Arc::try_unwrap(self._reservation)) {
+            (Storage::Owned(values), Ok(reservation)) => (values, reservation),
+            _ => panic!("a shared buffer cannot be taken apart"),
+        }
     }
 }
 
@@ -319,8 +383,8 @@ impl<T> Lazy<T> {
         self.reservation
             .shrink_to(product(&[len, size_of::<T>()])?)?;
         Ok(Buffer {
-            data: self.data,
-            _reservation: self.reservation,
+            data: Storage::Owned(self.data),
+            _reservation: Arc::new(self.reservation),
         })
     }
 }
@@ -964,8 +1028,8 @@ impl Context {
         data.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
         data.resize(len, T::default());
         Ok(Buffer {
-            data,
-            _reservation: reservation,
+            data: Storage::Owned(data),
+            _reservation: Arc::new(reservation),
         })
     }
     /// `len` zero entries mapped but not charged ([`Lazy`]; `vec![T::default(); len]` is a zeroed

@@ -8,25 +8,26 @@
 //! added to the owner of `mu` (the rows) and subtracted from the owner of `p` (the columns).
 //! The +U operator joins `D_ion` here and nowhere else.
 use super::{invalid, spin_orbit::Gradient, Derivatives, Frozen, Matrix, Term};
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{Real, Result};
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 
 /// `dE/dtau` per atom, matrix terms only.
-pub struct Pulay {
-    pub overlap: Vec<[f64; 3]>,
-    pub kinetic: Vec<[f64; 3]>,
-    pub local: Vec<[f64; 3]>,
-    pub short_range: Vec<[f64; 3]>,
-    pub kinetic_density: Vec<[f64; 3]>,
-    pub rows: Vec<[f64; 3]>,
-    pub columns: Vec<[f64; 3]>,
+pub struct Pulay<R: Real = f64> {
+    pub overlap: Vec<[R; 3]>,
+    pub kinetic: Vec<[R; 3]>,
+    pub local: Vec<[R; 3]>,
+    pub short_range: Vec<[R; 3]>,
+    pub kinetic_density: Vec<[R; 3]>,
+    pub rows: Vec<[R; 3]>,
+    pub columns: Vec<[R; 3]>,
     /// The spin-orbit union-projector term (spinor requests; zero otherwise).
-    pub spin_orbit: Gradient,
+    pub spin_orbit: Gradient<R>,
 }
 
-impl Pulay {
+impl<R: Real> Pulay<R> {
     fn new(atoms: usize) -> Self {
-        let zero = || vec![[0.0; 3]; atoms];
+        let zero = || vec![[R::ZERO; 3]; atoms];
         Pulay {
             overlap: zero(),
             kinetic: zero(),
@@ -39,7 +40,7 @@ impl Pulay {
         }
     }
 
-    fn term(&mut self, term: Term) -> &mut Vec<[f64; 3]> {
+    fn term(&mut self, term: Term) -> &mut Vec<[R; 3]> {
         match term {
             Term::Overlap => &mut self.overlap,
             Term::Kinetic => &mut self.kinetic,
@@ -51,11 +52,11 @@ impl Pulay {
 }
 
 /// `D_ion + sum_a m_a B_a (+ O)`: the projector-space operator of one spin channel.
-pub fn projector_operator<D: Derivatives>(
+pub fn projector_operator<R: Real, D: Derivatives<R>>(
     d: &D,
     fields: &D::Fields,
-    hubbard: Option<&Matrix>,
-) -> Matrix {
+    hubbard: Option<&Matrix<R>>,
+) -> Matrix<R> {
     let mut operator = d.ion_operator().clone();
     for (block, &m) in d.blocks().iter().zip(d.moments(fields)) {
         operator += block * m;
@@ -67,9 +68,9 @@ pub fn projector_operator<D: Derivatives>(
 }
 
 /// `Re sum_{ij} left[i, j] right[j, i]` (`Re tr[left right]`), without forming the product.
-fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
+fn trace_re<R: Real>(left: &Matrix<R>, right: &Matrix<R>) -> R {
     let (n, m) = left.shape();
-    let mut sum = C64::new(0., 0.);
+    let mut sum = Complex::new(R::ZERO, R::ZERO);
     for j in 0..m {
         for i in 0..n {
             sum += left[(i, j)] * right[(j, i)];
@@ -79,35 +80,35 @@ fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
 }
 
 /// `2 Re sum_nu G[mu,nu] M[nu,mu]` for every row `mu`, scattered to the owner of `mu`.
-fn scatter_rows(
-    out: &mut [[f64; 3]],
+fn scatter_rows<R: Real>(
+    out: &mut [[R; 3]],
     owner: &[usize],
     axis: usize,
-    weight: f64,
-    g: &Matrix,
-    m: &Matrix,
+    weight: R,
+    g: &Matrix<R>,
+    m: &Matrix<R>,
 ) {
     for (mu, &atom) in owner.iter().enumerate() {
-        let row: C64 = (0..g.ncols()).map(|nu| g[(mu, nu)] * m[(nu, mu)]).sum();
-        out[atom][axis] += 2.0 * weight * row.re;
+        let row: Complex<R> = (0..g.ncols()).map(|nu| g[(mu, nu)] * m[(nu, mu)]).sum();
+        out[atom][axis] += R::constant(2.0) * weight * row.re;
     }
 }
 
 /// The derivative data of one k-point: what [`contract`] contracts, produced on a k-point lane.
-struct KData {
-    c: Matrix,
-    gc: [Matrix; 3],
+struct KData<R: Real> {
+    c: Matrix<R>,
+    gc: [Matrix<R>; 3],
     /// Per spin channel: the cross matrices of the terms, in [`Term::of`] order, and the
     /// moving spheres.
-    spins: Vec<(Vec<(Term, [Matrix; 3])>, Vec<[Matrix; 3]>)>,
-    spin_orbit: Option<(Matrix, [Matrix; 3])>,
+    spins: Vec<(Vec<(Term, [Matrix<R>; 3])>, Vec<[Matrix<R>; 3]>)>,
+    spin_orbit: Option<(Matrix<R>, [Matrix<R>; 3])>,
 }
 
-impl KData {
+impl<R: Real> KData<R> {
     /// The bytes this point's derivative data holds, from the shapes of its matrices.
     fn bytes(&self) -> usize {
-        let matrix = |m: &Matrix| m.len() * std::mem::size_of::<C64>();
-        let triple = |ms: &[Matrix; 3]| ms.iter().map(matrix).sum::<usize>();
+        let matrix = |m: &Matrix<R>| m.len() * std::mem::size_of::<Complex<R>>();
+        let triple = |ms: &[Matrix<R>; 3]| ms.iter().map(matrix).sum::<usize>();
         let spins: usize = self
             .spins
             .iter()
@@ -124,7 +125,7 @@ impl KData {
     }
 }
 
-impl super::Accumulator for Pulay {
+impl<R: Real> super::Accumulator for Pulay<R> {
     fn numbers(&self) -> usize {
         7 * self.overlap.len() * 3
     }
@@ -141,7 +142,7 @@ impl super::Accumulator for Pulay {
             &self.rows,
             &self.columns,
         ] {
-            into.extend(part.iter().flatten());
+            into.extend(part.iter().flatten().map(|x| x.report()));
         }
     }
 
@@ -162,7 +163,7 @@ impl super::Accumulator for Pulay {
         ] {
             for atom in part.iter_mut() {
                 for value in atom.iter_mut() {
-                    *value = numbers.next().unwrap_or(0.0);
+                    *value = R::constant(numbers.next().unwrap_or(0.0));
                 }
             }
         }
@@ -170,16 +171,19 @@ impl super::Accumulator for Pulay {
     }
 }
 
-pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Pulay> {
+pub fn contract<R: Real, D: Derivatives<R>>(
+    d: &D,
+    frozen: &Frozen<D::Fields, R>,
+) -> Result<Pulay<R>> {
     contract_on(d, Ranks::whole(), frozen)
 }
 
 /// [`contract`] with the k-points split across `ranks` ([`super::kpoint_fold`]).
-pub(crate) fn contract_on<D: Derivatives>(
+pub(crate) fn contract_on<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
-    frozen: &Frozen<D::Fields>,
-) -> Result<Pulay> {
+    frozen: &Frozen<D::Fields, R>,
+) -> Result<Pulay<R>> {
     let reference = d.layout().reference;
     contract_matrices_with_orthonormal(
         d,
@@ -199,23 +203,23 @@ pub(crate) fn contract_on<D: Derivatives>(
 /// bands: the relaxed densities of a correlated state are not positive), with `extra[spin]`
 /// added to the projector operator (the +U operator of the crystal; the Hartree-Fock one-center
 /// operator of the PAW-LCAO supercell).
-pub fn contract_matrices<D: Derivatives>(
+pub fn contract_matrices<R: Real, D: Derivatives<R>>(
     d: &D,
     fields: &D::Fields,
-    extra: Option<&[Matrix]>,
-    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
-) -> Result<Pulay> {
+    extra: Option<&[Matrix<R>]>,
+    matrices: impl Fn(usize, usize) -> (Matrix<R>, Matrix<R>) + Sync,
+) -> Result<Pulay<R>> {
     contract_matrices_with_orthonormal(d, Ranks::whole(), fields, extra, None, matrices)
 }
 
-fn contract_matrices_with_orthonormal<D: Derivatives>(
+fn contract_matrices_with_orthonormal<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
     fields: &D::Fields,
-    extra: Option<&[Matrix]>,
-    orthonormal: Option<&super::OrthonormalHubbard>,
-    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
-) -> Result<Pulay> {
+    extra: Option<&[Matrix<R>]>,
+    orthonormal: Option<&super::OrthonormalHubbard<R>>,
+    matrices: impl Fn(usize, usize) -> (Matrix<R>, Matrix<R>) + Sync,
+) -> Result<Pulay<R>> {
     let l = d.layout();
     if !ranks.is_whole() && (l.request.spinor || extra.is_some() || orthonormal.is_some()) {
         return Err(mandacaru_math::Error::Unsupported(
@@ -233,7 +237,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
             l.m,
         )?)
         .ok_or(mandacaru_math::Error::Overflow)?;
-    let produce = |k: usize| -> Result<KData> {
+    let produce = |k: usize| -> Result<KData<R>> {
         let c = d.projection(k)?;
         let gc = d.projection_gradient(k)?;
         let mut spins = Vec::with_capacity(l.spins);
@@ -261,7 +265,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
         })
     };
     // The contraction of each point in k order, as the serial loop ran it.
-    let consume = |out: &mut Pulay, k: usize, data: KData| -> Result<()> {
+    let consume = |out: &mut Pulay<R>, k: usize, data: KData<R>| -> Result<()> {
         let KData {
             c,
             gc,
@@ -273,12 +277,12 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
             if let Some(ortho) = orthonormal {
                 weighted -= &ortho.dw_metric[s][k];
             }
-            let w = l.degeneracy * l.weights[k];
+            let w = R::constant(l.degeneracy * l.weights[k]);
             for (term, g) in &crosses {
                 // P1 enters the energy through -W dS, every other term through D dH.
                 let (m, sign) = match term {
-                    Term::Overlap => (&weighted, -1.0),
-                    _ => (&density, 1.0),
+                    Term::Overlap => (&weighted, -R::ONE),
+                    _ => (&density, R::ONE),
                 };
                 for (axis, ga) in g.iter().enumerate() {
                     scatter_rows(out.term(*term), &l.row_owner, axis, sign * w, ga, m);
@@ -291,7 +295,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
             for (atom, g) in spheres.iter().enumerate() {
                 for (axis, ga) in g.iter().enumerate() {
                     // `Re tr[G D]` as the elementwise sum `Re sum_ij G[i, j] D[j, i]`.
-                    let t = 2.0 * w * trace_re(ga, &density);
+                    let t = R::constant(2.0) * w * trace_re(ga, &density);
                     out.short_range[atom][axis] -= t;
                 }
             }
@@ -308,7 +312,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
             for (axis, ga) in gc.iter().enumerate() {
                 for (mu, &row) in l.row_owner.iter().enumerate() {
                     for (p, &column) in l.projector_owner.iter().enumerate() {
-                        let t = 2.0 * w * (ga[(mu, p)] * z[(p, mu)]).re;
+                        let t = R::constant(2.0) * w * (ga[(mu, p)] * z[(p, mu)]).re;
                         out.rows[row][axis] += t;
                         out.columns[column][axis] -= t;
                     }
@@ -327,7 +331,7 @@ fn contract_matrices_with_orthonormal<D: Derivatives>(
             for s in 0..l.spins {
                 so.add_k(
                     &mut out.spin_orbit,
-                    l.degeneracy * l.weights[k],
+                    R::constant(l.degeneracy * l.weights[k]),
                     &c_so,
                     &g_so,
                     &matrices(s, k).0,

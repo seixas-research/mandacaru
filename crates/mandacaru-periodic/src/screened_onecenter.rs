@@ -23,12 +23,13 @@
 //! The species code works in real spherical harmonics; a crystal's projectors carry complex ones
 //! (`math::angular::complex`). `Y_lm = sum_m' S[m, m'] R_lm'` rotates the factors once,
 //! `F^c = S^* F S^T`, and `V` and `P` (both diagonal in `m`, equal for every `m`) are invariant.
-use super::screened_augmentation::{OneCenter, OneCenterTerms};
-use crate::invalid;
-use mandacaru_math::{Context, Result, C64};
+use super::screened_augmentation::{narrow, OneCenter, OneCenterTerms};
+use crate::{invalid, real::PeriodicReal};
+use mandacaru_math::{Context, Real, Result, C64};
 use mandacaru_models::noncollinear::component;
 use mandacaru_paw::{pair_tables::Projector, screened_atom::ScreenedAtom};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 type Matrix = DMatrix<C64>;
 
@@ -92,13 +93,20 @@ impl Species {
     pub fn projectors(&self) -> usize {
         self.v.nrows()
     }
-    /// `K[Q] = sum_k lambda_k F_k Q F_k`.
-    fn exchange(&self, q: &Matrix) -> Matrix {
-        let mut out = Matrix::zeros(q.nrows(), q.ncols());
+    /// `K[Q] = sum_k lambda_k F_k Q F_k`, in the scalar `R` of `q` (the factors are float64
+    /// tables, rounded once).
+    fn exchange<R: Real>(&self, q: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
+        let mut out = DMatrix::<Complex<R>>::zeros(q.nrows(), q.ncols());
         for (f, w) in self.factors.iter().zip(&self.weights) {
-            out += (f * q * f) * C64::new(*w, 0.);
+            let f = f.map(narrow::<R>);
+            out += (&f * q * &f) * Complex::new(R::constant(*w), R::ZERO);
         }
         out
+    }
+
+    /// The frozen short-range potential `V` as the scalar `R`.
+    fn potential<R: Real>(&self) -> DMatrix<Complex<R>> {
+        self.v.map(narrow::<R>)
     }
 }
 
@@ -122,10 +130,15 @@ pub struct SphereModel {
     time_reversal: bool,
 }
 
-fn block(m: &Matrix, row: usize, col: usize, n: usize) -> Matrix {
+fn block<R: Real>(
+    m: &DMatrix<Complex<R>>,
+    row: usize,
+    col: usize,
+    n: usize,
+) -> DMatrix<Complex<R>> {
     m.view((row, col), (n, n)).into_owned()
 }
-fn real(m: &Matrix) -> DMatrix<f64> {
+fn real<R: Real>(m: &DMatrix<Complex<R>>) -> DMatrix<R> {
     m.map(|z| z.re)
 }
 
@@ -174,8 +187,12 @@ impl SphereModel {
     }
 }
 
-impl OneCenter for SphereModel {
-    fn collinear(&self, ctx: &Context, projected: &[Matrix]) -> Result<OneCenterTerms> {
+impl<R: PeriodicReal> OneCenter<R> for SphereModel {
+    fn collinear(
+        &self,
+        ctx: &Context,
+        projected: &[DMatrix<Complex<R>>],
+    ) -> Result<OneCenterTerms<R>> {
         let restricted = match projected.len() {
             1 => true,
             2 => false,
@@ -184,71 +201,77 @@ impl OneCenter for SphereModel {
         if projected.iter().any(|m| m.shape() != (self.p, self.p)) {
             return Err(invalid("a projected density must be p x p"));
         }
-        let a = self.fraction;
+        let a = R::constant(self.fraction);
+        let zero = R::ZERO;
         // The projected matrix of a restricted crystal holds both spins.
         let (share, copies) = if restricted { (0.5, 2.) } else { (1., 1.) };
-        let mut operators = vec![Matrix::zeros(self.p, self.p); projected.len()];
-        let mut energy = 0.;
+        let (share, copies) = (R::constant(share), R::constant(copies));
+        let mut operators = vec![DMatrix::<Complex<R>>::zeros(self.p, self.p); projected.len()];
+        let mut energy = zero;
         for sphere in &self.spheres {
             let (species, n) = (&self.species[sphere.species], self.size(sphere));
             let at = sphere.offset;
-            let q: Vec<Matrix> = projected
+            let v = species.potential::<R>();
+            let q: Vec<DMatrix<Complex<R>>> = projected
                 .iter()
-                .map(|m| block(m, at, at, n) * C64::new(share, 0.))
+                .map(|m| block(m, at, at, n) * Complex::new(share, zero))
                 .collect();
             for (s, q) in q.iter().enumerate() {
                 let k = species.exchange(q);
-                energy -= copies * a * (0.5 * (q * &k).trace().re + (&species.v * q).trace().re);
+                energy -=
+                    copies * a * (R::constant(0.5) * (q * &k).trace().re + (&v * q).trace().re);
                 let mut view = operators[s].view_mut((at, at), (n, n));
-                view += k + &species.v;
+                view += k + &v;
             }
-            energy -= a * species.constant;
+            energy -= a * R::constant(species.constant);
             if !restricted {
-                let terms = species
-                    .atom
-                    .polarization
-                    .evaluate(ctx, &real(&q[0]), &real(&q[1]))?;
+                let terms =
+                    R::polarization(&species.atom.polarization, ctx, &real(&q[0]), &real(&q[1]))?;
                 energy -= a * terms.energy;
                 for (s, d) in [terms.up, terms.down].into_iter().enumerate() {
                     let mut view = operators[s].view_mut((at, at), (n, n));
-                    view += d.map(|x| C64::new(x, 0.));
+                    view += d.map(|x| Complex::new(x, zero));
                 }
             }
         }
         Ok(OneCenterTerms { energy, operators })
     }
 
-    fn spinor(&self, ctx: &Context, projected: &Matrix) -> Result<OneCenterTerms> {
+    fn spinor(&self, ctx: &Context, projected: &DMatrix<Complex<R>>) -> Result<OneCenterTerms<R>> {
         let p = self.p;
         if projected.shape() != (2 * p, 2 * p) {
             return Err(invalid("a projected spinor density must be 2p x 2p"));
         }
-        let a = self.fraction;
-        let mut operator = Matrix::zeros(2 * p, 2 * p);
-        let mut energy = 0.;
+        let a = R::constant(self.fraction);
+        let zero = R::ZERO;
+        let mut operator = DMatrix::<Complex<R>>::zeros(2 * p, 2 * p);
+        let mut energy = zero;
         for sphere in &self.spheres {
             let (species, n) = (&self.species[sphere.species], self.size(sphere));
             let at = sphere.offset;
+            let v = species.potential::<R>();
             let q = |s: usize, t: usize| block(projected, s * p + at, t * p + at, n);
             for s in 0..2 {
                 for t in 0..2 {
                     let k = species.exchange(&q(s, t));
-                    energy -= 0.5 * a * (q(t, s) * &k).trace().re;
+                    energy -= R::constant(0.5) * a * (q(t, s) * &k).trace().re;
                     let mut view = operator.view_mut((s * p + at, t * p + at), (n, n));
                     view += k;
                     if s == t {
-                        energy -= a * (&species.v * q(s, s)).trace().re;
-                        view += &species.v;
+                        energy -= a * (&v * q(s, s)).trace().re;
+                        view += &v;
                     }
                 }
             }
-            energy -= a * species.constant;
+            energy -= a * R::constant(species.constant);
             // The Pauli components of this sphere's projected density.
-            let whole = Matrix::from_fn(2 * n, 2 * n, |i, j| q(i / n, j / n)[(i % n, j % n)]);
-            let pauli: [DMatrix<f64>; 4] = std::array::from_fn(|c| real(&component(&whole, n, c)));
+            let whole = DMatrix::<Complex<R>>::from_fn(2 * n, 2 * n, |i, j| {
+                q(i / n, j / n)[(i % n, j % n)]
+            });
+            let pauli: [DMatrix<R>; 4] = std::array::from_fn(|c| real(&component(&whole, n, c)));
             let polarization = &species.atom.polarization;
             if self.time_reversal {
-                let ratio = polarization.magnetization_ratio(&pauli)?;
+                let ratio = R::magnetization_ratio(polarization, &pauli)?;
                 if ratio > TIME_REVERSAL_MOMENT {
                     return Err(invalid(format!(
                         "a time-reversal-symmetric spinor crystal has a sphere with a magnetization \
@@ -258,10 +281,10 @@ impl OneCenter for SphereModel {
                 }
                 continue;
             }
-            let terms = polarization.evaluate_vector_gradient(ctx, &pauli)?;
+            let terms = R::polarization_vector(polarization, ctx, &pauli)?;
             energy -= a * terms.energy;
-            let [o0, o1, o2, o3] = terms.operators.map(|o| o.map(|x| C64::new(x, 0.)));
-            let i = C64::i();
+            let [o0, o1, o2, o3] = terms.operators.map(|o| o.map(|x| Complex::new(x, zero)));
+            let i = Complex::new(zero, R::ONE);
             for (s, t, o) in [
                 (0, 0, &o0 + &o3),
                 (1, 1, &o0 - &o3),

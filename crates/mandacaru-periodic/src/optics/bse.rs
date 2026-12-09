@@ -809,12 +809,12 @@ fn paw_parts<'a>(setup: &'a Setup, remainders: &'a Remainders) -> PawParts<'a> {
     PawParts { setup, remainders }
 }
 
-/// The unscaled direct blocks `sum M_v^* W M_c` (rows `(v, c)`, columns `(v', c')`), for every
-/// pair `(k, k')` grouped by `k`: one task per mesh vector `p`, every `k` with `k' = k + p`.
-/// With `coupling`, beside each its block of `B`: `sum M_{vc'}^* W M_{cv'}` on the same rows and
 type DirectBlockEntry = (usize, DMatrix<C64>, Option<DMatrix<C64>>);
 type DirectPairContribution = (usize, usize, DMatrix<C64>, Option<DMatrix<C64>>);
 
+/// The unscaled direct blocks `sum M_v^* W M_c` (rows `(v, c)`, columns `(v', c')`), for every
+/// pair `(k, k')` grouped by `k`: one task per mesh vector `p`, every `k` with `k' = k + p`.
+/// With `coupling`, beside each its block of `B`: `sum M_{vc'}^* W M_{cv'}` on the same rows and
 /// columns.
 fn direct(
     sampler: &Sampler<'_>,

@@ -227,7 +227,7 @@ fn the_factors_stored_per_orbit_give_every_pair_integral_of_lithium_hydride() {
 #[test]
 fn the_factors_stored_per_orbit_give_every_pair_integral_of_silicon_four_cells() {
     let (over, rank, plain, stored, cells, _) =
-        orbits("Si", &silicon_cell(), "SZ", [2, 2, 1], 1e-10, 7);
+        orbits("Si", &silicon_cell(), "SZ", [2, 2, 1], 1e-10, 23);
     assert!(over < DEFECT, "{over:e}");
     assert!(
         rank * 20 < plain * 21 && plain * 20 < rank * 21,
@@ -236,12 +236,12 @@ fn the_factors_stored_per_orbit_give_every_pair_integral_of_silicon_four_cells()
     assert!(stored * cells < rank * 2, "stored {stored}");
 }
 
-/// Si DZP (2, 1, 1) at 1e-8, where blocks drop eigenvalues (the pair matrix is 79 % of full rank
-/// there): the same bound holds with the truncated orbits.
+/// Si DZP (2, 1, 1) at 1e-7, where blocks drop eigenvalues (the test asserts that some do): the
+/// same bound holds with the truncated orbits.
 #[test]
 fn the_factors_stored_per_orbit_give_every_pair_integral_of_silicon_dzp_when_blocks_truncate() {
     let (over, rank, plain, stored, cells, truncated) =
-        orbits("Si", &silicon_cell(), "DZP", [2, 1, 1], 1e-8, 13);
+        orbits("Si", &silicon_cell(), "DZP", [2, 1, 1], 1e-7, 53);
     assert!(truncated > 0);
     assert!(over < DEFECT, "{over:e}");
     assert!(

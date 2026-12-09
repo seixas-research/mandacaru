@@ -118,6 +118,129 @@ fn molecular_transfer_tracks_orbital_signs_and_preserves_the_physical_density() 
     assert_eq!(context.memory_used(), 0);
 }
 
+/// The handover of a float32 problem holds its angles and Hessian in float32 and carries them
+/// under an orbital sign flip: the carried angle is the negated one exactly (a weight of one
+/// times the angle), and the carried Hessian is the captured one under the same signs.
+#[test]
+fn a_float32_handover_carries_float32_angles_and_hessian_through_a_sign_flip() {
+    use mandacaru_quantum::solver::Space;
+    let context = Context::new(Some(1), 64 << 20).unwrap();
+    {
+        let geometry = Geometry::new(
+            vec![1, 1],
+            vec![[4., 4., 3.3], [4., 4., 4.7]],
+            [[8., 0., 0.], [0., 8., 0.], [0., 0., 8.]],
+            [false; 3],
+            LengthUnit::Bohr,
+        )
+        .unwrap();
+        let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
+        let integrals = MolecularIntegrals::new(
+            &context,
+            geometry,
+            grid,
+            r#"{"name":"HAO"}"#,
+            "spectral",
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let old = integrals
+            .mean_field("rhf", [1, 1], &Default::default())
+            .unwrap();
+        let mut new = integrals
+            .mean_field("rhf", [1, 1], &Default::default())
+            .unwrap();
+        new.model_orbitals.column_mut(1).scale_mut(-1.);
+        let old_model = old.model(&integrals).unwrap();
+        let new_model = new.model(&integrals).unwrap();
+        let old_problem = old_model
+            .problem_in_as::<f32>(&context, "jordan_wigner", Space::Sector, false, true)
+            .unwrap();
+        let new_problem = new_model
+            .problem_in_as::<f32>(&context, "jordan_wigner", Space::Sector, false, true)
+            .unwrap();
+        let index = old_problem
+            .pool
+            .iter()
+            .position(|g| g.label == "S(0->1)")
+            .unwrap();
+        let parameters = [0.17f32];
+        let captured = transfer::capture(
+            Frame {
+                integrals: &integrals,
+                reference: &old,
+                model: &old_model,
+                problem: &old_problem,
+            },
+            &[index],
+            &parameters,
+        )
+        .unwrap()
+        .with_hessian(vec![2.5f32])
+        .unwrap();
+        let seed = transfer::carry(
+            &captured,
+            Frame {
+                integrals: &integrals,
+                reference: &new,
+                model: &new_model,
+                problem: &new_problem,
+            },
+            0.9,
+        )
+        .unwrap();
+        assert!(seed.accepted);
+        let angle: f32 = seed.parameters[0];
+        let hessian: f32 = seed.hessian.as_ref().unwrap()[0];
+        let weight_error = (f64::from(angle) + f64::from(parameters[0])).abs();
+        let hessian_error = (f64::from(hessian) - 2.5).abs();
+        let bound = 16. * f64::from(f32::EPSILON);
+        println!("float32 handover: angle {weight_error:.3e}, Hessian {hessian_error:.3e} (bound {bound:.3e} per unit)");
+        assert!(weight_error < bound * 0.17 && hessian_error < bound * 2.5);
+        // The orbital overlaps are formed in float32 (sampled on the grid, normalized, matched):
+        // the confidence of a pure sign flip is one to a few float32 roundings of the sampled sums.
+        let confidence_error = (seed.confidence - 1.).abs();
+        let confidence_bound = 256. * f64::from(f32::EPSILON);
+        println!(
+            "float32 handover: confidence {confidence_error:.3e} (bound {confidence_bound:.3e})"
+        );
+        assert!(confidence_error < confidence_bound);
+        // A float64 donor seeds a float32 frame: each number is rounded once into float32.
+        let wide_problem = old_model
+            .problem_in_as::<f64>(&context, "jordan_wigner", Space::Sector, false, true)
+            .unwrap();
+        let wide = transfer::capture(
+            Frame {
+                integrals: &integrals,
+                reference: &old,
+                model: &old_model,
+                problem: &wide_problem,
+            },
+            &[index],
+            &[0.17f64],
+        )
+        .unwrap()
+        .with_hessian(vec![2.5f64])
+        .unwrap();
+        let across = transfer::carry(
+            &wide,
+            Frame {
+                integrals: &integrals,
+                reference: &new,
+                model: &new_model,
+                problem: &new_problem,
+            },
+            0.9,
+        )
+        .unwrap();
+        assert!(across.accepted);
+        assert_eq!(across.parameters[0], -0.17f64 as f32);
+        assert_eq!(across.hessian.as_ref().unwrap()[0], 2.5f32);
+    }
+    assert_eq!(context.memory_used(), 0);
+}
+
 #[test]
 fn a_coupled_exchange_ansatz_follows_orbital_sign_flips() {
     // The default ADAPT pool is `ceo`: its handover must survive the arbitrary signs of the

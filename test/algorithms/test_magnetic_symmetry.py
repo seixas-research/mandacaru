@@ -28,18 +28,24 @@ SCF = {"max_iterations": 300, "tolerance": 1e-10, "density_tolerance": 5e-10, "m
 SMEARING = {"method": "fermi-dirac", "width": 0.05}
 
 
+#: One iteration: the group and the mesh a run keeps are fixed by its setup, so the tests that read them
+#: stop after the first step instead of converging.
+SETUP_ONLY = {"max_iterations": 1}
+
+
 def calculator(symmetry, mesh, grid_spacing, **options):
+    options.setdefault("periodic_scf_options", SCF)
     return Mandacaru(method="dft", xc="lda", basis=SZ, trace=False, grid_spacing=grid_spacing, smearing=SMEARING,
-                     kpts={"size": mesh, "gamma": True}, symmetry=symmetry, periodic_scf_options=SCF, **options)
+                     kpts={"size": mesh, "gamma": True}, symmetry=symmetry, **options)
 
 
-def triangle(symmetry, moments=(0.5, 0.5, 0.5), mesh=(2, 2, 1)):
+def triangle(symmetry, moments=(0.5, 0.5, 0.5), mesh=(2, 2, 1), **options):
     """Three Ni around a threefold axis (D3h), plain DFT: the quadrature is exactly invariant under its operations."""
     a, c, x = 5.0, 3.9, 0.28
     atoms = Atoms("Ni3", cell=[[a, 0, 0], [-a / 2, a * np.sqrt(3) / 2, 0], [0, 0, c]], pbc=True,
                   scaled_positions=[[x, 0, 0], [0, x, 0], [-x, -x, 0]])
     atoms.set_initial_magnetic_moments(list(moments))
-    atoms.calc = calculator(symmetry, mesh, 0.42)
+    atoms.calc = calculator(symmetry, mesh, 0.42, **options)
     return atoms
 
 
@@ -88,14 +94,14 @@ def test_a_moment_pattern_keeps_only_the_operations_that_preserve_it():
     the atoms): the group follows the moments, not the geometry."""
     counts = {}
     for name, moments in (("ferro", (0.5, 0.5, 0.5)), ("flipped", (0.5, 0.5, -0.5)), ("none", (0.0, 0.0, 0.0))):
-        atoms = triangle(True, moments)
+        atoms = triangle(True, moments, periodic_scf_options=SETUP_ONLY)
         atoms.get_potential_energy()
         counts[name] = operations(atoms)
     assert counts == {"ferro": 12, "flipped": 4, "none": 12}
 
 
 def test_a_magnetic_crystal_with_symmetry_off_keeps_the_whole_mesh():
-    whole = triangle(False)
+    whole = triangle(False, periodic_scf_options=SETUP_ONLY)
     whole.get_potential_energy()
     assert operations(whole) == 0 and kpoints(whole) == 4
 

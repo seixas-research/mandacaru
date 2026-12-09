@@ -4,9 +4,27 @@
 //! using the full PAW AO overlap matrix `S(k)` (`KPoint::overlap`, `KPoint::lowdin`).
 use super::{invalid, Matrix};
 use crate::{bloch_mesh::MeshIndex, setup::PeriodicSetup};
-use mandacaru_math::{product, Context, Result, C64};
-use nalgebra::Vector3;
+use mandacaru_math::{product, Context, Real, Result, C64};
+use nalgebra::{ComplexField, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// `x^n` for a positive integer `n` by repeated squaring, in the order of the standard library's
+/// `powi` (so the float64 value is its bits).
+fn power<R: Real>(x: R, n: u32) -> R {
+    let (mut base, mut rest) = (x, n);
+    let mut result = if rest & 1 == 1 { base } else { R::ONE };
+    loop {
+        rest >>= 1;
+        if rest == 0 {
+            return result;
+        }
+        base = base * base;
+        if rest & 1 == 1 {
+            result = result * base;
+        }
+    }
+}
 
 /// Atomic population partitioning scheme for periodic Pipek-Mezey localization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,9 +119,14 @@ impl AtomPartition {
 }
 
 /// Apply `(I_{components} kron op)` to a `(components * m) x bands` coefficient matrix.
-fn apply_block_op(op: &Matrix, c: &Matrix, m: usize, components: usize) -> Matrix {
+fn apply_block_op<R: Real>(
+    op: &Matrix<R>,
+    c: &Matrix<R>,
+    m: usize,
+    components: usize,
+) -> Matrix<R> {
     let bands = c.ncols();
-    let mut out = Matrix::zeros(components * m, bands);
+    let mut out = Matrix::<R>::zeros(components * m, bands);
     for s in 0..components {
         let block = op * c.rows(s * m, m);
         out.rows_mut(s * m, m).copy_from(&block);
@@ -112,7 +135,7 @@ fn apply_block_op(op: &Matrix, c: &Matrix, m: usize, components: usize) -> Matri
 }
 
 /// Prepared k-mesh population operators across the Born-von Karman supercell.
-pub struct PopulationMesh {
+pub struct PopulationMesh<R: Real = f64> {
     pub size: [usize; 3],
     pub points: usize,
     pub bands: usize,
@@ -124,19 +147,19 @@ pub struct PopulationMesh {
     /// `left[k]` and `right[k]` each have shape `(components * ao_count, bands)`.
     /// Mulliken: `left = C_k`, `right = S_k C_k`.
     /// Lowdin:   `left = right = S_k^{1/2} C_k` (`S_k * S_k^{-1/2}`).
-    left: Vec<Matrix>,
-    right: Vec<Matrix>,
+    left: Vec<Matrix<R>>,
+    right: Vec<Matrix<R>>,
     symmetric: bool,
 }
 
-impl PopulationMesh {
+impl<R: Real> PopulationMesh<R> {
     /// Build from frame AO coefficients `coefficients[k]` (`(components * m) x bands`) and per-point
     /// `(overlap, lowdin)` (`m x m` Hermitian `S_k`, `S_k^{-1/2}`).
     pub fn new(
         size: [usize; 3],
         components: usize,
-        coefficients: &[&Matrix],
-        metrics: &[(&Matrix, &Matrix)],
+        coefficients: &[&Matrix<R>],
+        metrics: &[(&Matrix<R>, &Matrix<R>)],
         partition: AtomPartition,
         scheme: PopulationScheme,
         exponent: usize,
@@ -174,8 +197,8 @@ impl PopulationMesh {
                 }
                 PopulationScheme::Lowdin => {
                     // S^{1/2} = S * S^{-1/2}.
-                    let s_half =
-                        (s_k * s_inv_sqrt_k + (s_k * s_inv_sqrt_k).adjoint()) * C64::new(0.5, 0.);
+                    let s_half = (s_k * s_inv_sqrt_k + (s_k * s_inv_sqrt_k).adjoint())
+                        * Complex::new(R::constant(0.5), R::ZERO);
                     let w = apply_block_op(&s_half, c_k, m, components);
                     left.push(w.clone());
                     right.push(w);
@@ -199,8 +222,8 @@ impl PopulationMesh {
 
     /// Evaluate the minimization objective `-P(U) = -sum_{n, A, R} (q^{A,R}_{nn})^p` and its
     /// exact anti-Hermitian Riemannian gradient `G_k` at every mesh point (`U_k -> U_k exp(W_k)`).
-    pub fn evaluate(&self, ctx: &Context, gauge: &[Matrix]) -> Result<(f64, Vec<Matrix>)> {
-        let functions = gauge.first().map_or(0, Matrix::ncols);
+    pub fn evaluate(&self, ctx: &Context, gauge: &[Matrix<R>]) -> Result<(R, Vec<Matrix<R>>)> {
+        let functions = gauge.first().map_or(0, |u| u.ncols());
         if gauge.len() != self.points
             || functions == 0
             || functions > self.bands
@@ -213,10 +236,12 @@ impl PopulationMesh {
         let n_f = self.points as f64;
         let inv_n = 1. / n_f;
         let mesh = MeshIndex::new(self.size, [0.; 3])?;
+        // A Fourier phase is geometry: formed in float64 and rounded once.
+        let rounded = |z: C64| Complex::new(R::constant(z.re), R::constant(z.im));
 
         // 1. Transform Bloch states into the Wannier gauge at each mesh point.
-        let wk: Vec<Matrix> = self.left.iter().zip(gauge).map(|(l, u)| l * u).collect();
-        let zk: Vec<Matrix> = if self.symmetric {
+        let wk: Vec<Matrix<R>> = self.left.iter().zip(gauge).map(|(l, u)| l * u).collect();
+        let zk: Vec<Matrix<R>> = if self.symmetric {
             Vec::new()
         } else {
             self.right.iter().zip(gauge).map(|(r, u)| r * u).collect()
@@ -226,28 +251,28 @@ impl PopulationMesh {
         let idx_r: Vec<[usize; 3]> = (0..self.points).map(|r| mesh.indices(r)).collect();
 
         // 2. Supercell Fourier transform to W_R, Z_R and accumulate -P(U) and real-space forces.
-        let p_exp = self.exponent as i32;
-        let p_f = self.exponent as f64;
-        let mut total_pop = 0.;
-        let mut gw_r = vec![Matrix::zeros(rows, functions); self.points];
+        let p_exp = self.exponent as u32;
+        let p_f = R::constant(self.exponent as f64);
+        let mut total_pop = R::ZERO;
+        let mut gw_r = vec![Matrix::<R>::zeros(rows, functions); self.points];
         let mut gz_r = if self.symmetric {
             Vec::new()
         } else {
-            vec![Matrix::zeros(rows, functions); self.points]
+            vec![Matrix::<R>::zeros(rows, functions); self.points]
         };
 
         for r in 0..self.points {
             let rv = idx_r[r];
-            let mut wr = Matrix::zeros(rows, functions);
-            let mut zr = Matrix::zeros(rows, functions);
+            let mut wr = Matrix::<R>::zeros(rows, functions);
+            let mut zr = Matrix::<R>::zeros(rows, functions);
             for k in 0..self.points {
-                let phase = C64::from_polar(
+                let phase = rounded(C64::from_polar(
                     inv_n,
                     -2. * PI
                         * (frac_k[k][0] * rv[0] as f64
                             + frac_k[k][1] * rv[1] as f64
                             + frac_k[k][2] * rv[2] as f64),
-                );
+                ));
                 wr += &wk[k] * phase;
                 if !self.symmetric {
                     zr += &zk[k] * phase;
@@ -260,19 +285,19 @@ impl PopulationMesh {
                     continue;
                 }
                 for n in 0..functions {
-                    let mut q_nn = 0.;
+                    let mut q_nn = R::ZERO;
                     for s in 0..self.components {
                         let base = s * self.ao_count;
                         for &mu in atom_aos {
                             let idx = base + mu;
-                            q_nn += (wr[(idx, n)].conj() * z_ref[(idx, n)]).re;
+                            q_nn += (wr[(idx, n)].conjugate() * z_ref[(idx, n)]).re;
                         }
                     }
-                    total_pop += q_nn.powi(p_exp);
-                    let d_n = -p_f * q_nn.powi(p_exp - 1);
-                    let half_d = C64::new(0.5 * d_n, 0.);
+                    total_pop += power(q_nn, p_exp);
+                    let d_n = -p_f * power(q_nn, p_exp - 1);
+                    let half_d = Complex::new(R::constant(0.5) * d_n, R::ZERO);
                     if self.symmetric {
-                        let full_d = C64::new(d_n, 0.);
+                        let full_d = Complex::new(d_n, R::ZERO);
                         for s in 0..self.components {
                             let base = s * self.ao_count;
                             for &mu in atom_aos {
@@ -298,26 +323,27 @@ impl PopulationMesh {
         let mut grad = Vec::with_capacity(self.points);
         for k in 0..self.points {
             let kf = frac_k[k];
-            let mut gwk = Matrix::zeros(rows, functions);
-            let mut gzk = Matrix::zeros(rows, functions);
+            let mut gwk = Matrix::<R>::zeros(rows, functions);
+            let mut gzk = Matrix::<R>::zeros(rows, functions);
             for r in 0..self.points {
                 let rv = idx_r[r];
-                let phase = C64::from_polar(
+                let phase = rounded(C64::from_polar(
                     1.,
                     2. * PI * (kf[0] * rv[0] as f64 + kf[1] * rv[1] as f64 + kf[2] * rv[2] as f64),
-                );
+                ));
                 gwk += &gw_r[r] * phase;
                 if !self.symmetric {
                     gzk += &gz_r[r] * phase;
                 }
             }
+            let scale = Complex::new(R::constant(inv_n), R::ZERO);
             let raw_f = if self.symmetric {
                 // symmetric Lowdin already doubled gw_r by using `full_d` instead of `2 * half_d`:
-                gauge[k].adjoint() * (self.left[k].adjoint() * &gwk) * C64::new(inv_n, 0.)
+                gauge[k].adjoint() * (self.left[k].adjoint() * &gwk) * scale
             } else {
                 gauge[k].adjoint()
                     * (self.left[k].adjoint() * &gwk + self.right[k].adjoint() * &gzk)
-                    * C64::new(inv_n, 0.)
+                    * scale
             };
             grad.push(&raw_f - raw_f.adjoint());
         }

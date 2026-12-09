@@ -630,6 +630,27 @@ fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
         max_shift > 1e-4,
         "expected non-zero correlation shift, got {max_shift}"
     );
+    // The same state (each amplitude rounded once) through the float32 Lehmann sum and the float32
+    // interpolation: the bands are float32 numbers and differ from the float64 ones by the
+    // rounding of the float32 sums, far below the correlation shift they interpolate.
+    let narrow_state: Vec<(u64, nalgebra::Complex<f32>)> = occ_state
+        .iter()
+        .map(|&(ket, c)| (ket, nalgebra::Complex::new(c.re as f32, c.im as f32)))
+        .collect();
+    let narrow =
+        correlated_bands(&ctx, &integrals, &rhf, &model, &narrow_state, &path_k, 64).unwrap();
+    let difference = narrow
+        .eigenvalues
+        .iter()
+        .zip(&bands_path.eigenvalues)
+        .map(|(a, b)| (f64::from(*a) - b).abs())
+        .fold(0.0_f64, f64::max);
+    let bound = 64. * f64::from(f32::EPSILON) * max_shift.max(1.);
+    println!("float32 correlated bands differ from float64 by {difference:.3e} Ha (bound {bound:.3e}; shift {max_shift:.3e})");
+    assert!(difference < bound);
+    let gap = (narrow.chemical_potential as f64 - bands_path.chemical_potential).abs();
+    println!("float32 chemical potential differs from float64 by {gap:.3e} Ha");
+    assert!(gap < bound);
 }
 
 #[test]

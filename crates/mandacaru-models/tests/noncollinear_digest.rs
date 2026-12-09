@@ -7,6 +7,11 @@ use mandacaru_models::noncollinear_xc::{evaluate_meta_on, evaluate_on};
 
 const SHAPE: [usize; 3] = [10, 9, 8];
 
+/// The seven-digit value of 2 pi the pinned digests were recorded with. It is deliberately not
+/// `TAU`: the fields are fixtures whose bits the digests fix, so the literal must not change.
+#[allow(clippy::approx_constant)]
+const TWO_PI_FIXTURE: f64 = 6.2831853;
+
 /// Smooth fields `[n | m_x | m_y | m_z]` with a magnetization that exceeds the charge in places
 /// (so a frame density clamps) and a charge that is nowhere negative.
 fn pauli() -> Vec<f64> {
@@ -19,11 +24,11 @@ fn pauli() -> Vec<f64> {
             k % SHAPE[2],
         );
         let (x, y, z) = (i as f64 / 10., j as f64 / 9., l as f64 / 8.);
-        let phase = 6.2831853 * (x + 0.7 * y - 0.3 * z);
-        out[k] = 0.06 * (1.2 + phase.sin() * (6.2831853 * y).cos());
+        let phase = TWO_PI_FIXTURE * (x + 0.7 * y - 0.3 * z);
+        out[k] = 0.06 * (1.2 + phase.sin() * (TWO_PI_FIXTURE * y).cos());
         out[n + k] = 0.05 * (phase + 0.4).cos();
-        out[2 * n + k] = 0.04 * (6.2831853 * (z + x)).sin();
-        out[3 * n + k] = 0.03 * (1. + (6.2831853 * y).sin());
+        out[2 * n + k] = 0.04 * (TWO_PI_FIXTURE * (z + x)).sin();
+        out[3 * n + k] = 0.03 * (1. + (TWO_PI_FIXTURE * y).sin());
     }
     out
 }

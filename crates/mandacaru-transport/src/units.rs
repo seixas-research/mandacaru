@@ -13,6 +13,7 @@
 //!
 //! Which rank computed which unit never enters, so the sum is the same bits at every rank count.
 
+use crate::wire::Wire;
 use mandacaru_math::{Error, Result};
 use std::ops::Range;
 
@@ -27,7 +28,7 @@ pub fn unit_range(units: usize, rank: usize, size: usize) -> Range<usize> {
 }
 
 /// Checks that `values` is exactly `units` vectors of `len` numbers.
-fn check_shape(units: usize, len: usize, values: &[f64]) -> Result<()> {
+fn check_shape<T>(units: usize, len: usize, values: &[T]) -> Result<()> {
     if units == 0 {
         return Err(Error::Invalid(
             "a reduction needs at least one partial-sum unit".into(),
@@ -44,25 +45,25 @@ fn check_shape(units: usize, len: usize, values: &[f64]) -> Result<()> {
 }
 
 /// The sum of `units` partial-sum vectors of `len` numbers, `values` holding unit 0 first, in the
-/// fixed tree of the module documentation. Every rank of a distributed reduction calls this on
-/// the gathered units, so all of them hold the same bits.
-pub fn tree_sum(units: usize, len: usize, values: &[f64]) -> Result<Vec<f64>> {
+/// fixed tree of the module documentation, added in the scalar `T` of the units. Every rank of a
+/// distributed reduction calls this on the gathered units, so all of them hold the same bits.
+pub fn tree_sum<T: Wire>(units: usize, len: usize, values: &[T]) -> Result<Vec<T>> {
     check_shape(units, len, values)?;
-    let mut out = vec![0.0; len];
+    let mut out = T::wire_zeros(len);
     // One scratch vector per depth holds the right child while the left one sits in `out`.
     let depth = usize::BITS as usize - (units - 1).leading_zeros() as usize;
-    let mut scratch = vec![vec![0.0; len]; depth];
+    let mut scratch = vec![T::wire_zeros(len); depth];
     node(values, len, 0, units, &mut out, &mut scratch);
     Ok(out)
 }
 
-fn node(
-    values: &[f64],
+fn node<T: Wire>(
+    values: &[T],
     len: usize,
     lo: usize,
     hi: usize,
-    out: &mut [f64],
-    scratch: &mut [Vec<f64>],
+    out: &mut [T],
+    scratch: &mut [Vec<T>],
 ) {
     if hi - lo == 1 {
         out.copy_from_slice(&values[lo * len..(lo + 1) * len]);
@@ -75,6 +76,6 @@ fn node(
     node(values, len, lo, mid, out, deeper);
     node(values, len, mid, hi, right, deeper);
     for (sum, part) in out.iter_mut().zip(right.iter()) {
-        *sum += *part;
+        *sum = *sum + *part;
     }
 }

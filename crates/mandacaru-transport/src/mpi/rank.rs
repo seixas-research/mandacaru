@@ -9,7 +9,8 @@
 
 use super::ffi;
 use crate::in_process::rank_memory;
-use crate::transport::{payload_bytes, Channel, Received, Traffic, Transport};
+use crate::transport::{payload_bytes, Channel, Traffic, Transport};
+use crate::wire::{Dtype, Payload, WireMut, WireRef};
 use mandacaru_math::{Context, Error, Result};
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
@@ -47,6 +48,38 @@ fn small(numbers: usize, what: &str) -> Result<c_int> {
             c_int::MAX
         ))
     })
+}
+
+/// The address, the count and the MPI datatype of numbers to send.
+fn outgoing(data: WireRef<'_>) -> (*const c_void, usize, *mut ffi::Datatype) {
+    match data {
+        WireRef::F32(values) => (values.as_ptr().cast(), values.len(), ffi::float()),
+        WireRef::F64(values) => (values.as_ptr().cast(), values.len(), ffi::double()),
+    }
+}
+
+/// The address, the count and the MPI datatype of numbers to receive into.
+fn incoming(data: &mut WireMut<'_>) -> (*mut c_void, usize, *mut ffi::Datatype) {
+    match data {
+        WireMut::F32(values) => (values.as_mut_ptr().cast(), values.len(), ffi::float()),
+        WireMut::F64(values) => (values.as_mut_ptr().cast(), values.len(), ffi::double()),
+    }
+}
+
+/// `len` zeros of the scalar `dtype`, to be received into.
+fn zeros(dtype: Dtype, len: usize) -> Payload {
+    match dtype {
+        Dtype::F32 => Payload::F32(vec![0.0; len]),
+        Dtype::F64 => Payload::F64(vec![0.0; len]),
+    }
+}
+
+/// The scalar of a message as the number the length exchange carries it as.
+fn dtype_code(dtype: Dtype) -> f64 {
+    match dtype {
+        Dtype::F32 => 32.,
+        Dtype::F64 => 64.,
+    }
 }
 
 /// A length that travelled as a number.
@@ -276,26 +309,26 @@ impl MpiRank {
         Ok(())
     }
 
-    fn sent(&self, numbers: usize, messages: usize) {
+    fn sent(&self, numbers: usize, dtype: Dtype, messages: usize) {
         let mut traffic = self.traffic.get();
-        traffic.bytes_sent += payload_bytes(numbers);
+        traffic.bytes_sent += payload_bytes(numbers, dtype);
         traffic.messages_sent += messages as u64;
         self.traffic.set(traffic);
     }
 
-    fn received(&self, numbers: usize, messages: usize) {
+    fn received(&self, numbers: usize, dtype: Dtype, messages: usize) {
         let mut traffic = self.traffic.get();
-        traffic.bytes_received += payload_bytes(numbers);
+        traffic.bytes_received += payload_bytes(numbers, dtype);
         traffic.messages_received += messages as u64;
         self.traffic.set(traffic);
     }
 
-    /// The number of numbers a completed receive delivered.
-    fn delivered(&self, status: &ffi::Status) -> Result<usize> {
+    /// The number of numbers of the scalar `dtype` a completed receive delivered.
+    fn delivered(&self, status: &ffi::Status, dtype: Dtype) -> Result<usize> {
         let mut count: c_int = -1;
         // SAFETY (SAFETY.md, MPI backend: Status, Buffers): `status` was filled by a completed
         // call of this rank; `count` is a live `int`.
-        let code = unsafe { ffi::MPI_Get_count(status, ffi::double(), &mut count) };
+        let code = unsafe { ffi::MPI_Get_count(status, ffi::datatype(dtype), &mut count) };
         self.check("MPI_Get_count", code)?;
         usize::try_from(count).map_err(|_| Error::Kernel("a message of undefined length".into()))
     }
@@ -322,26 +355,29 @@ impl MpiRank {
         to: usize,
         from: usize,
         tag: c_int,
-        send: &[f64],
-        receive: &mut [f64],
+        send: WireRef<'_>,
+        receive: &mut WireMut<'_>,
     ) -> Result<()> {
-        let send_count = small(send.len(), "a paired exchange")?;
-        let receive_count = small(receive.len(), "a paired exchange")?;
+        let (send_address, send_len, send_type) = outgoing(send);
+        let (receive_address, receive_len, receive_type) = incoming(receive);
+        let send_count = small(send_len, "a paired exchange")?;
+        let receive_count = small(receive_len, "a paired exchange")?;
         let mut status = ffi::Status::default();
         // SAFETY (SAFETY.md, MPI backend: Buffers, Status, Handles): `send` and `receive` are
-        // distinct live slices of `send_count` and `receive_count` numbers for the whole blocking
-        // call; the peers are valid ranks of the world; the receive tag is the wildcard, checked
-        // below; `status` is a live status object.
+        // distinct live slices of `send_count` and `receive_count` numbers of the datatypes
+        // given (each the scalar of its slice) for the whole blocking call; the peers are valid
+        // ranks of the world; the receive tag is the wildcard, checked below; `status` is a
+        // live status object.
         let code = unsafe {
             ffi::MPI_Sendrecv(
-                send.as_ptr().cast(),
+                send_address,
                 send_count,
-                ffi::double(),
+                send_type,
                 to as c_int,
                 tag,
-                receive.as_mut_ptr().cast(),
+                receive_address,
                 receive_count,
-                ffi::double(),
+                receive_type,
                 from as c_int,
                 ffi::ANY_TAG,
                 self.comm,
@@ -350,43 +386,52 @@ impl MpiRank {
         };
         self.check("MPI_Sendrecv", code)?;
         self.expect_tag(from, tag, &status)?;
-        let delivered = self.delivered(&status)?;
-        if delivered != receive.len() {
+        let delivered = self.delivered(&status, receive.dtype())?;
+        if delivered != receive_len {
             return Err(Error::Invalid(format!(
-                "rank {from} sent {delivered} numbers to rank {}; {} expected",
-                self.rank,
-                receive.len()
+                "rank {from} sent {delivered} numbers to rank {}; {receive_len} expected",
+                self.rank
             )));
         }
         Ok(())
     }
 
-    /// The length of every rank's `local`, by an `MPI_Allgatherv` of one number each.
-    fn lengths(&self, local: usize) -> Result<Vec<usize>> {
-        let own = [local as f64];
-        let mut all = vec![0.0; self.size];
-        let ones = vec![1 as c_int; self.size];
-        let at: Vec<c_int> = (0..self.size as c_int).collect();
-        // SAFETY (SAFETY.md, MPI backend: Buffers, Handles): `own` holds the one number sent;
-        // `all` has room for `size` numbers and `ones`/`at` are `size` counts and offsets that
-        // place one number per rank inside it.
+    /// The length of every rank's `local`, by an `MPI_Allgatherv` of two numbers each: the length
+    /// and the scalar of the numbers, so that ranks that call the operation with different
+    /// scalars all raise, naming both.
+    fn lengths(&self, local: usize, dtype: Dtype) -> Result<Vec<usize>> {
+        let own = [local as f64, dtype_code(dtype)];
+        let mut all = vec![0.0; 2 * self.size];
+        let twos = vec![2 as c_int; self.size];
+        let at: Vec<c_int> = (0..self.size as c_int).map(|r| 2 * r).collect();
+        // SAFETY (SAFETY.md, MPI backend: Buffers, Handles): `own` holds the two numbers sent;
+        // `all` has room for `2 size` numbers and `twos`/`at` are `size` counts and offsets that
+        // place two numbers per rank inside it.
         let code = unsafe {
             ffi::MPI_Allgatherv(
                 own.as_ptr().cast(),
-                1,
+                2,
                 ffi::double(),
                 all.as_mut_ptr().cast(),
-                ones.as_ptr(),
+                twos.as_ptr(),
                 at.as_ptr(),
                 ffi::double(),
                 self.comm,
             )
         };
         self.check("MPI_Allgatherv", code)?;
-        all.into_iter().map(whole_number).collect()
+        if let Some(rank) = (0..self.size).find(|&r| all[2 * r + 1] != own[1]) {
+            return Err(Error::Invalid(format!(
+                "rank {rank} gathers numbers of another scalar than rank {}'s {}: the ranks \
+                 called an all-gather with different scalars",
+                self.rank,
+                dtype.name()
+            )));
+        }
+        (0..self.size).map(|r| whole_number(all[2 * r])).collect()
     }
 
-    fn broadcast_checked(&self, root: usize, data: &mut [f64]) -> Result<()> {
+    fn broadcast_checked(&self, root: usize, mut data: WireMut<'_>) -> Result<()> {
         if root >= self.size {
             return Err(Error::Invalid(format!(
                 "broadcast from rank {root} of a group of {}",
@@ -396,34 +441,29 @@ impl MpiRank {
         if self.size == 1 {
             return Ok(());
         }
-        let count = small(data.len(), "a broadcast")?;
+        let dtype = data.dtype();
+        let (address, len, datatype) = incoming(&mut data);
+        let count = small(len, "a broadcast")?;
         // SAFETY (SAFETY.md, MPI backend: Buffers, Handles): `data` is a live slice of `count`
-        // numbers for the whole call; `root` is a valid rank; every rank passes the same root
-        // and count (the caller's contract).
-        let code = unsafe {
-            ffi::MPI_Bcast(
-                data.as_mut_ptr().cast(),
-                count,
-                ffi::double(),
-                root as c_int,
-                self.comm,
-            )
-        };
+        // numbers of the datatype given (the scalar of the slice) for the whole call; `root` is a
+        // valid rank; every rank passes the same root, count and scalar (the caller's contract).
+        let code = unsafe { ffi::MPI_Bcast(address, count, datatype, root as c_int, self.comm) };
         self.check("MPI_Bcast", code)?;
         if self.rank == root {
-            self.sent(data.len() * (self.size - 1), self.size - 1);
+            self.sent(len * (self.size - 1), dtype, self.size - 1);
         } else {
-            self.received(data.len(), 1);
+            self.received(len, dtype, 1);
         }
         Ok(())
     }
 
-    fn all_gather_checked(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+    fn all_gather_checked(&self, local: WireRef<'_>) -> Result<Vec<Payload>> {
         if self.size == 1 {
-            return Ok(vec![local.to_vec()]);
+            return Ok(vec![local.to_payload()]);
         }
+        let dtype = local.dtype();
         small(local.len(), "an all-gather")?;
-        let lengths = self.lengths(local.len())?;
+        let lengths = self.lengths(local.len(), dtype)?;
         let total = lengths
             .iter()
             .try_fold(0usize, |sum, &n| sum.checked_add(n))
@@ -436,7 +476,10 @@ impl MpiRank {
         // the gather (the sum of the parts, once) is the caller's to reserve with the gathered
         // result, as `sum_units` and `gather_units` do.
         let largest = lengths.iter().copied().max().unwrap_or(0);
-        drop(self.context.reserve(payload_bytes(largest) as usize)?);
+        drop(
+            self.context
+                .reserve(payload_bytes(largest, dtype) as usize)?,
+        );
         let counts: Vec<c_int> = lengths.iter().map(|&n| n as c_int).collect();
         let offsets: Vec<c_int> = lengths
             .iter()
@@ -446,57 +489,68 @@ impl MpiRank {
                 Some(here as c_int)
             })
             .collect();
-        let mut flat = vec![0.0; total];
+        let mut flat = zeros(dtype, total);
+        let (send_address, send_len, datatype) = outgoing(local);
+        let mut gathered = match &mut flat {
+            Payload::F32(values) => WireMut::F32(values),
+            Payload::F64(values) => WireMut::F64(values),
+        };
+        let (receive_address, _, _) = incoming(&mut gathered);
         // SAFETY (SAFETY.md, MPI backend: Buffers, Handles): `local` is a live slice of the
-        // counted length; `flat` has room for `total` numbers, `counts` and `offsets` are `size`
-        // entries that tile it exactly (every count is at most `total`, which fits an `int`).
+        // counted length; `flat` has room for `total` numbers of the same datatype, `counts` and
+        // `offsets` are `size` entries that tile it exactly (every count is at most `total`,
+        // which fits an `int`).
         let code = unsafe {
             ffi::MPI_Allgatherv(
-                local.as_ptr().cast(),
-                local.len() as c_int,
-                ffi::double(),
-                flat.as_mut_ptr().cast(),
+                send_address,
+                send_len as c_int,
+                datatype,
+                receive_address,
                 counts.as_ptr(),
                 offsets.as_ptr(),
-                ffi::double(),
+                datatype,
                 self.comm,
             )
         };
         self.check("MPI_Allgatherv", code)?;
         let peers = self.size - 1;
-        self.sent(local.len() * peers, peers);
-        self.received(total - local.len(), peers);
+        self.sent(local.len() * peers, dtype, peers);
+        self.received(total - local.len(), dtype, peers);
         let mut parts = Vec::with_capacity(self.size);
         let mut at = 0;
         for &n in &lengths {
-            parts.push(flat[at..at + n].to_vec());
+            parts.push(match &flat {
+                Payload::F32(values) => Payload::F32(values[at..at + n].to_vec()),
+                Payload::F64(values) => Payload::F64(values[at..at + n].to_vec()),
+            });
             at += n;
         }
         Ok(parts)
     }
 
-    fn send_checked(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+    fn send_checked(&self, to: usize, channel: Channel, data: WireRef<'_>) -> Result<()> {
         self.check_peer(to, "send to")?;
-        let count = small(data.len(), "a message")?;
+        let (address, len, datatype) = outgoing(data);
+        let count = small(len, "a message")?;
         // SAFETY (SAFETY.md, MPI backend: Buffers, Handles): `data` is a live slice of `count`
-        // numbers for the whole blocking call, which returns when the buffer may be reused; `to`
-        // is a valid rank other than this one.
+        // numbers of the datatype given (the scalar of the slice) for the whole blocking call,
+        // which returns when the buffer may be reused; `to` is a valid rank other than this one.
         let code = unsafe {
             ffi::MPI_Send(
-                data.as_ptr().cast(),
+                address,
                 count,
-                ffi::double(),
+                datatype,
                 to as c_int,
                 wire_tag(channel),
                 self.comm,
             )
         };
         self.check("MPI_Send", code)?;
-        self.sent(data.len(), 1);
+        self.sent(len, data.dtype(), 1);
         Ok(())
     }
 
-    fn receive_checked(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
+    fn receive_checked(&self, from: usize, channel: Channel, dtype: Dtype) -> Result<Payload> {
         self.check_peer(from, "receive from")?;
         let tag = wire_tag(channel);
         // The next message of `from` is looked at before it is taken: its tag says whether it is
@@ -507,19 +561,27 @@ impl MpiRank {
         let code = unsafe { ffi::MPI_Probe(from as c_int, ffi::ANY_TAG, self.comm, &mut probed) };
         self.check("MPI_Probe", code)?;
         self.expect_tag(from, tag, &probed)?;
-        let numbers = self.delivered(&probed)?;
-        let _held = self.context.reserve(payload_bytes(numbers) as usize)?;
-        let mut payload = vec![0.0; numbers];
+        let numbers = self.delivered(&probed, dtype)?;
+        let _held = self
+            .context
+            .reserve(payload_bytes(numbers, dtype) as usize)?;
+        let mut payload = zeros(dtype, numbers);
+        let mut buffer = match &mut payload {
+            Payload::F32(values) => WireMut::F32(values),
+            Payload::F64(values) => WireMut::F64(values),
+        };
+        let (address, _, datatype) = incoming(&mut buffer);
         let mut taken = ffi::Status::default();
         // SAFETY (SAFETY.md, MPI backend: Buffers, Status, Handles): `payload` is a live slice of
-        // exactly the `numbers` the probed message holds; the source and tag are those probed, so
-        // the call takes that very message (messages between two ranks do not overtake each
-        // other); `taken` is a live status object (the status is never null).
+        // exactly the `numbers` the probed message holds, of the datatype given (the scalar the
+        // caller expects); the source and tag are those probed, so the call takes that very
+        // message (messages between two ranks do not overtake each other); `taken` is a live
+        // status object (the status is never null).
         let code = unsafe {
             ffi::MPI_Recv(
-                payload.as_mut_ptr().cast(),
+                address,
                 numbers as c_int,
-                ffi::double(),
+                datatype,
                 from as c_int,
                 tag,
                 self.comm,
@@ -527,7 +589,7 @@ impl MpiRank {
             )
         };
         self.check("MPI_Recv", code)?;
-        self.received(numbers, 1);
+        self.received(numbers, dtype, 1);
         Ok(payload)
     }
 }
@@ -549,12 +611,12 @@ impl Transport for MpiRank {
         self.traffic.get()
     }
 
-    fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
+    fn broadcast_wire(&self, root: usize, data: WireMut<'_>) -> Result<()> {
         self.guard("a broadcast", || self.broadcast_checked(root, data));
         Ok(())
     }
 
-    fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+    fn all_gather_wire(&self, local: WireRef<'_>) -> Result<Vec<Payload>> {
         Ok(self.guard("an all-gather", || self.all_gather_checked(local)))
     }
 
@@ -562,65 +624,79 @@ impl Transport for MpiRank {
     /// receiver has begun to take it. A caller therefore never sends to a rank that is not going
     /// to receive without sending first (the ordered fold hands its accumulator to a rank
     /// waiting for it).
-    fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+    fn send_on(&self, to: usize, channel: Channel, data: WireRef<'_>) -> Result<()> {
         self.guard("a send", || self.send_checked(to, channel, data));
         Ok(())
     }
 
-    fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
-        Ok(self.guard("a receive", || self.receive_checked(from, channel)))
+    fn receive_on(&self, from: usize, channel: Channel, dtype: Dtype) -> Result<Payload> {
+        Ok(self.guard("a receive", || self.receive_checked(from, channel, dtype)))
     }
 
     /// The reply length is not known to this call, so the lengths are exchanged first by an
     /// `MPI_Sendrecv` of their own and then the numbers by another; the room for the reply is
     /// reserved from this rank's budget once the peer has declared its length, before anything is
-    /// allocated for it. [`Transport::sendrecv`], which every caller uses and which knows the
-    /// length, is a single `MPI_Sendrecv`.
+    /// allocated for it. [`Transport::sendrecv_exact`], which the callers of
+    /// [`crate::TransportExt::sendrecv_as`] reach and which knows the length, is a single
+    /// `MPI_Sendrecv`.
     fn sendrecv_on(
         &self,
         to: usize,
         from: usize,
         channel: Channel,
-        data: &[f64],
-    ) -> Result<Vec<f64>> {
+        data: WireRef<'_>,
+    ) -> Result<Payload> {
         Ok(self.guard("a paired exchange", || {
             self.check_peer(to, "send to")?;
             self.check_peer(from, "receive from")?;
             let tag = wire_tag(channel);
+            let dtype = data.dtype();
+            // The lengths are counts: they travel as float64, whatever the scalar of the numbers.
             let mut length = [0.0];
-            self.paired(to, from, tag, &[data.len() as f64], &mut length)?;
-            let incoming = whole_number(length[0])?;
-            let _held = self.context.reserve(payload_bytes(incoming) as usize)?;
-            let mut payload = vec![0.0; incoming];
-            self.paired(to, from, tag, data, &mut payload)?;
-            self.sent(data.len(), 1);
-            self.received(payload.len(), 1);
+            self.paired(
+                to,
+                from,
+                tag,
+                WireRef::F64(&[data.len() as f64]),
+                &mut WireMut::F64(&mut length),
+            )?;
+            let count = whole_number(length[0])?;
+            let _held = self.context.reserve(payload_bytes(count, dtype) as usize)?;
+            let mut payload = zeros(dtype, count);
+            let mut buffer = match &mut payload {
+                Payload::F32(values) => WireMut::F32(values),
+                Payload::F64(values) => WireMut::F64(values),
+            };
+            self.paired(to, from, tag, data, &mut buffer)?;
+            self.sent(data.len(), dtype, 1);
+            self.received(count, dtype, 1);
             Ok(payload)
         }))
     }
 
-    /// One `MPI_Sendrecv` of the numbers: the reply length is `incoming`, reserved from this
-    /// rank's budget before anything is sent.
-    fn sendrecv(
+    /// One `MPI_Sendrecv` of the numbers: the reply length is `incoming`, whose room the caller
+    /// has reserved from this rank's budget before anything is sent.
+    fn sendrecv_exact(
         &self,
         to: usize,
         from: usize,
-        tag: u32,
-        data: &[f64],
+        channel: Channel,
+        data: WireRef<'_>,
         incoming: usize,
-    ) -> Result<Received> {
+    ) -> Result<Payload> {
         Ok(self.guard("a paired exchange", || {
             self.check_peer(to, "send to")?;
             self.check_peer(from, "receive from")?;
-            let bytes = incoming
-                .checked_mul(std::mem::size_of::<f64>())
-                .ok_or(Error::Overflow)?;
-            let held = self.context.reserve(bytes)?;
-            let mut payload = vec![0.0; incoming];
-            self.paired(to, from, wire_tag(Channel::Tag(tag)), data, &mut payload)?;
-            self.sent(data.len(), 1);
-            self.received(incoming, 1);
-            Ok(Received::new(payload, held))
+            let dtype = data.dtype();
+            let mut payload = zeros(dtype, incoming);
+            let mut buffer = match &mut payload {
+                Payload::F32(values) => WireMut::F32(values),
+                Payload::F64(values) => WireMut::F64(values),
+            };
+            self.paired(to, from, wire_tag(channel), data, &mut buffer)?;
+            self.sent(data.len(), dtype, 1);
+            self.received(incoming, dtype, 1);
+            Ok(payload)
         }))
     }
 }

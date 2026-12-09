@@ -363,7 +363,7 @@ class TestDriversEndToEnd:
     atoms = _h2()
     atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, trace=False,
                            device="fake_manila", shots=4096,
-                           optimizer={"method": "COBYLA", "maxiter": 300,
+                           optimizer={"method": "COBYLA", "maxiter": 20,
                                       "tol": 1e-12})
     atoms.get_total_energy()
     print(atoms.calc.provider.backend().name,

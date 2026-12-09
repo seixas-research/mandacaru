@@ -94,12 +94,45 @@ pub trait Real:
     /// keeps the absolute allowance alone).
     const CAPACITY_SLACK: Self;
     /// The least norm, relative to a unit vector, that a correction keeps after it is
-    /// orthogonalized against a search subspace for it to be a new direction (about the square
-    /// root of the machine epsilon: a smaller remainder is the rounding of the subtraction).
+    /// orthogonalized against a search subspace for it to be a new direction. The correction is
+    /// orthogonalized twice, so a remainder the size of the rounding of the subtraction is a few
+    /// epsilons times the square root of the subspace size (about 1e-6 for a 14-vector float32
+    /// subspace, 8e-7 for 48); the float32 value is 1e-5, which a correction of 2.5e-4 that a
+    /// float32 UHF search needed (a root at a residual of 2.6e-5) clears. Float64 keeps 1e-8.
     const NEW_DIRECTION: Self;
     /// The most a matrix may differ from its adjoint, relative to its largest entry (at least
     /// one), and still be taken as Hermitian: the rounding of the arithmetic that formed it.
     const ADJOINT_TOLERANCE: Self;
+    /// The most the weights of a discrete probability distribution may sum away from one (the
+    /// rounding of its normalization) and still be taken as normalized.
+    const NORMALIZATION_TOLERANCE: Self;
+    /// The most `1 - |<a|b>|` may be for two normalized state vectors to be taken as the same
+    /// state up to a phase (the rounding of the arithmetic that prepared them).
+    const STATE_OVERLAP_TOLERANCE: Self;
+    /// The unit a tolerance a caller enters is raised to when it lies below the rounding of the
+    /// quantity it bounds: a tolerance of `k` units is never below `k` of these. Zero at float64,
+    /// where no tolerance is raised (the entered value is used as given); one machine epsilon at
+    /// float32, where a tolerance under a few epsilons asks for what the arithmetic cannot give.
+    const TOLERANCE_UNIT: Self;
+    /// Whether a long series of small terms added to a running sum (the Taylor series of an
+    /// exponential action) keeps its rounding error in a compensation term (Neumaier). True at
+    /// float32, where each addition loses a sixth of a digit in a million; false at float64,
+    /// whose sums are the plain ones, bit for bit.
+    const COMPENSATED_SERIES: bool;
+    /// Whether the Pulay weights of an extrapolation are the minimum-norm solve of the
+    /// normalized, bordered system or the plain LU solve of the bordered Gram system
+    /// ([`crate::pulay::pulay_weights`]). The float64 solvers keep the LU solve they had, so
+    /// their iterations are unchanged to the bit; a scalar that cannot trust an LU solve of a
+    /// Gram matrix of squared errors takes the minimum-norm one.
+    const PULAY_MINIMUM_NORM: bool;
+    /// The relative size below which a mode of the normalized Pulay system is dropped from its
+    /// solution: a mode of relative size `t` is known to the rounding unit of the Gram matrix
+    /// divided by `t`, so the cutoff is the same fraction of that unit, whatever the scalar.
+    const PULAY_TRUNCATION: Self;
+    /// The relative margin on the squared norm of the smallest stored error within which the
+    /// extrapolated error of a Pulay solve still counts as minimal (the rounding of the equality
+    /// case). The one definition of the molecular and the periodic mixers.
+    const PULAY_MARGIN: Self;
     /// A literal of an algorithm, rounded once to this type.
     fn constant(value: f64) -> Self;
     /// The value as the `f64` an outside format holds (a Python `float`, a JSON number): the one
@@ -115,6 +148,9 @@ pub trait Real:
     fn copy_sign(self, sign: Self) -> Self;
     /// One with the sign of `self` (`-1` for a negative zero).
     fn sgn(self) -> Self;
+    /// The Euclidean remainder: `self` modulo `modulus`, on `[0, |modulus|)` (the exact `fmod`
+    /// of the standard library, shifted into range).
+    fn rem_euclid(self, modulus: Self) -> Self;
     /// The IEEE total order.
     fn total_order(self, other: Self) -> std::cmp::Ordering;
     /// Whether the value is neither infinite nor NaN.
@@ -137,9 +173,27 @@ pub trait Real:
     fn solve_on_device(
         ctx: &Context,
         shape: [usize; 3],
-        workspace: &mut [Complex<Self>],
-        kernel: &[Complex<Self>],
+        workspace: &mut crate::plane::Plane<Self>,
+        kernel: &crate::plane::Plane<Self>,
     ) -> Result<bool>;
+    /// An array of the points of `shape` in page-aligned memory the device reads and writes with
+    /// no copy, when this precision has a device the context holds and the shape rule sends a
+    /// transform of that extent to it; `None` for the host's array.
+    #[doc(hidden)]
+    fn pages_on_device(
+        ctx: &Context,
+        shape: [usize; 3],
+    ) -> Result<Option<crate::plane::Pages<Self>>>;
+    /// The bytes [`Real::pages_on_device`] reserves, `None` when it makes no array.
+    #[doc(hidden)]
+    fn pages_bytes(ctx: &Context, shape: [usize; 3]) -> Option<usize>;
+    /// The numbers of a page-aligned float32 array as this precision's (`None` but at float32).
+    #[doc(hidden)]
+    fn page_view(shared: &mandacaru_gpu::Shared<Complex32>) -> Option<&[Complex<Self>]>;
+    /// [`Real::page_view`], mutably.
+    #[doc(hidden)]
+    fn page_view_mut(shared: &mut mandacaru_gpu::Shared<Complex32>)
+        -> Option<&mut [Complex<Self>]>;
     #[doc(hidden)]
     fn multiply_on_device(
         ctx: &Context,
@@ -160,6 +214,66 @@ pub trait Real:
         beta: Self,
     );
 }
+/// The terms added in order from `-0`, the start of the standard library's `sum` of floats (so a
+/// sum of no terms, or of negative zeros, is the bit pattern `Iterator::sum` gives): the one
+/// plain left-to-right sum, in either precision.
+pub fn running_sum<T: Real>(terms: impl IntoIterator<Item = T>) -> T {
+    terms.into_iter().fold(-T::ZERO, |sum, term| sum + term)
+}
+/// A running sum over many terms of mixed sign and large partial sums (an energy over a grid): at
+/// float64 each term is added to the sum in order, the bits of `energy += term`; at float32 the
+/// rounding of every addition is kept in a compensation (Neumaier), so the sum is the float32
+/// rounding of the exact sum of the terms, not of a few thousand roundings of partial sums.
+#[derive(Clone, Copy, Debug)]
+pub struct Accumulator<T: Real> {
+    sum: T,
+    compensation: T,
+}
+impl<T: Real> Accumulator<T> {
+    /// A sum that starts at `start`.
+    pub fn new(start: T) -> Self {
+        Self {
+            sum: start,
+            compensation: T::ZERO,
+        }
+    }
+    /// Adds `term`.
+    pub fn add(&mut self, term: T) {
+        if T::PRECISION == crate::storage::Precision::Float64 {
+            self.sum += term;
+            return;
+        }
+        let next = self.sum + term;
+        self.compensation += if self.sum.mag() >= term.mag() {
+            (self.sum - next) + term
+        } else {
+            (term - next) + self.sum
+        };
+        self.sum = next;
+    }
+    /// The sum of every term added.
+    pub fn total(&self) -> T {
+        if T::PRECISION == crate::storage::Precision::Float64 {
+            self.sum
+        } else {
+            self.sum + self.compensation
+        }
+    }
+}
+/// A tolerance a caller entered (`f64`) in the precision `T` of the run: rounded once, and never
+/// below `multiple` [`Real::TOLERANCE_UNIT`]s, the rounding of the quantity it bounds (at `f64`,
+/// whose unit is zero, the value as entered).
+pub fn raised_tolerance<T: Real>(requested: f64, multiple: u32) -> T {
+    let (asked, least) = (
+        T::constant(requested),
+        T::constant(f64::from(multiple)) * T::TOLERANCE_UNIT,
+    );
+    if asked < least {
+        least
+    } else {
+        asked
+    }
+}
 mod sealed {
     pub trait Sealed {}
 }
@@ -167,8 +281,10 @@ macro_rules! real_scalar {
     ($t:ident, $accelerate:ident, $precision:ident, $jacobi_stop:expr, $jacobi_skip:expr,
      $qr_tolerance:expr, $accept:expr, $psd_absolute:expr, $psd_relative:expr,
      $cholesky_floor:expr, $bisection_stop:expr, $capacity_slack:expr, $new_direction:expr,
-     $hermitian:expr, $device:ident,
-     $transform:path, $solve:path) => {
+     $hermitian:expr, $normalized:expr, $overlap:expr, $unit:expr, $compensated:expr,
+     $pulay_minimum_norm:expr, $pulay_truncation:expr, $pulay_margin:expr, $device:ident,
+     $transform:path, $solve:path, $pages:path, $pages_bytes:path, $view:path,
+     $view_mut:path) => {
         impl sealed::Sealed for $t {}
         impl Real for $t {
             const ZERO: Self = 0.;
@@ -187,6 +303,13 @@ macro_rules! real_scalar {
             const CAPACITY_SLACK: Self = $capacity_slack;
             const NEW_DIRECTION: Self = $new_direction;
             const ADJOINT_TOLERANCE: Self = $hermitian;
+            const NORMALIZATION_TOLERANCE: Self = $normalized;
+            const STATE_OVERLAP_TOLERANCE: Self = $overlap;
+            const TOLERANCE_UNIT: Self = $unit;
+            const COMPENSATED_SERIES: bool = $compensated;
+            const PULAY_MINIMUM_NORM: bool = $pulay_minimum_norm;
+            const PULAY_TRUNCATION: Self = $pulay_truncation;
+            const PULAY_MARGIN: Self = $pulay_margin;
             fn constant(value: f64) -> Self {
                 value as $t
             }
@@ -207,6 +330,9 @@ macro_rules! real_scalar {
             }
             fn sgn(self) -> Self {
                 $t::signum(self)
+            }
+            fn rem_euclid(self, modulus: Self) -> Self {
+                $t::rem_euclid(self, modulus)
             }
             fn total_order(self, other: Self) -> std::cmp::Ordering {
                 $t::total_cmp(&self, &other)
@@ -236,10 +362,27 @@ macro_rules! real_scalar {
             fn solve_on_device(
                 ctx: &Context,
                 shape: [usize; 3],
-                workspace: &mut [Complex<Self>],
-                kernel: &[Complex<Self>],
+                workspace: &mut crate::plane::Plane<Self>,
+                kernel: &crate::plane::Plane<Self>,
             ) -> Result<bool> {
                 $solve(ctx, shape, workspace, kernel)
+            }
+            fn pages_on_device(
+                ctx: &Context,
+                shape: [usize; 3],
+            ) -> Result<Option<crate::plane::Pages<Self>>> {
+                $pages(ctx, shape)
+            }
+            fn pages_bytes(ctx: &Context, shape: [usize; 3]) -> Option<usize> {
+                $pages_bytes(ctx, shape)
+            }
+            fn page_view(shared: &mandacaru_gpu::Shared<Complex32>) -> Option<&[Complex<Self>]> {
+                $view(shared)
+            }
+            fn page_view_mut(
+                shared: &mut mandacaru_gpu::Shared<Complex32>,
+            ) -> Option<&mut [Complex<Self>]> {
+                $view_mut(shared)
             }
             fn multiply_platform(
                 transpose_a: bool,
@@ -288,9 +431,20 @@ real_scalar!(
     0.,
     1e-8,
     1e-10,
+    1e-9,
+    1e-8,
+    0.,
+    false,
+    false,
+    1e-12,
+    1e-6,
     no_device,
     crate::device::no_transform,
-    crate::device::no_solve
+    crate::device::no_solve,
+    crate::device::no_pages,
+    crate::device::no_pages_bytes,
+    crate::device::no_view,
+    crate::device::no_view_mut
 );
 real_scalar!(
     f32,
@@ -305,11 +459,22 @@ real_scalar!(
     1e-5,
     1e-6,
     16. * f32::EPSILON,
-    3e-4,
+    1e-5,
+    1e-4,
+    1e-4,
+    1e-5,
+    f32::EPSILON,
+    true,
+    true,
+    1e-4,
     1e-4,
     float32_on_device,
     crate::device::float32_transform,
-    crate::device::float32_solve
+    crate::device::float32_solve,
+    crate::device::float32_pages,
+    crate::device::float32_pages_bytes,
+    crate::device::float32_view,
+    crate::device::float32_view_mut
 );
 
 /// The precisions with no device (float64: the device computes in float32 at best) run every

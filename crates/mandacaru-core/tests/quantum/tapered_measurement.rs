@@ -50,10 +50,7 @@ fn states(plain: &QuantumProblem, tapered: &QuantumProblem) -> (Vec<C64>, Vec<C6
     let local: Vec<usize> = (0..count).collect();
     let a = plain.evaluate(&kept[..count], &theta, true).unwrap().state;
     let b = tapered.evaluate(&local, &theta, true).unwrap().state;
-    (
-        a.as_slice().to_vec(),
-        b.as_slice().to_vec(),
-    )
+    (a.as_slice().to_vec(), b.as_slice().to_vec())
 }
 
 /// `<psi|operator|psi>` on the problem's own basis, the real part.

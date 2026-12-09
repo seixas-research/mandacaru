@@ -24,20 +24,23 @@ pub mod strings;
 pub mod topology;
 pub mod weighted;
 
-use super::{
-    bloch_mesh::{MeshIndex, SEPARATION},
-    invalid,
-    wannier::sampling::Frame,
-};
-use mandacaru_math::{Error, Result, C64};
+use super::{bloch_mesh::MeshIndex, invalid, wannier::sampling::Frame};
+use crate::real::PeriodicReal;
+use mandacaru_math::{raised_tolerance, Error, Real, Result};
 use nalgebra::{DMatrix, Vector3};
+use num_complex::Complex;
 
 use super::bloch_mesh::Sampler;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// A link whose smallest singular value is below this raises: its phase is undefined.
 pub const LINK_TOLERANCE: f64 = 1e-6;
+/// [`LINK_TOLERANCE`] in the scalar `R`, raised to the rounding of a singular value of a link
+/// where that is larger (float64 keeps `1e-6`).
+pub fn link_tolerance<R: Real>() -> R {
+    raised_tolerance::<R>(LINK_TOLERANCE, 64)
+}
 /// An occupation within this fraction of empty or full counts as that (an insulator).
 pub const OCCUPATION_TOLERANCE: f64 = 1e-4;
 
@@ -97,14 +100,14 @@ impl Manifold {
 }
 
 /// The frames of a mesh, per channel.
-pub struct Lattice {
+pub struct Lattice<R: PeriodicReal = f64> {
     pub mesh: MeshIndex,
     /// Frames of each channel in C order of the mesh; empty for an empty channel.
-    pub frames: Vec<Vec<Frame>>,
+    pub frames: Vec<Vec<Frame<R>>>,
     pub ranges: Vec<(usize, usize)>,
 }
 
-impl Lattice {
+impl<R: PeriodicReal> Lattice<R> {
     /// The bands of `channel`.
     pub fn bands(&self, channel: usize) -> usize {
         let (lo, hi) = self.ranges[channel];
@@ -112,7 +115,10 @@ impl Lattice {
     }
 }
 
-impl Sampler<'_> {
+impl<R: PeriodicReal> Sampler<'_, R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The occupied bands of an insulator, from the SCF occupations: every one empty or full
     /// within [`OCCUPATION_TOLERANCE`], one count per channel at every SCF point, and the counts
     /// holding the cell's electrons.
@@ -135,7 +141,7 @@ impl Sampler<'_> {
                 })
             }
             Bands::Occupied => {
-                let full = self.degeneracy();
+                let full = R::constant(self.degeneracy());
                 let nk = c.points.len();
                 if self.state.occupations.len() != channels * nk {
                     return Err(invalid("the crystal occupations do not match its k-points"));
@@ -146,17 +152,19 @@ impl Sampler<'_> {
                     for (k, point) in c.points.iter().enumerate() {
                         let row = &self.state.occupations[s * nk + k];
                         if let Some((n, f)) = row.iter().enumerate().find(|(_, f)| {
-                            **f > OCCUPATION_TOLERANCE * full
-                                && **f < (1. - OCCUPATION_TOLERANCE) * full
+                            **f > R::constant(OCCUPATION_TOLERANCE) * full
+                                && **f < R::constant(1. - OCCUPATION_TOLERANCE) * full
                         }) {
                             return Err(metal.error(format!(
-                                "band {n} of channel {s} at the SCF k-point {:?} holds {f:.6} of \
-                                 {full} electrons (a metal, or a smearing wider than the gap: \
+                                "band {n} of channel {s} at the SCF k-point {:?} holds {:.6} of \
+                                 {} electrons (a metal, or a smearing wider than the gap: \
                                  narrow the smearing width)",
-                                point.fractional
+                                point.fractional,
+                                f.report(),
+                                full.report()
                             )));
                         }
-                        let here = row.iter().filter(|f| **f > 0.5 * full).count();
+                        let here = row.iter().filter(|f| **f > R::constant(0.5) * full).count();
                         if count.is_some_and(|n| n != here) {
                             return Err(metal.error(format!(
                                 "channel {s} has a different number of occupied bands at the SCF \
@@ -168,11 +176,12 @@ impl Sampler<'_> {
                     }
                     counts.push(count.unwrap_or(0));
                 }
-                let held = counts.iter().sum::<usize>() as f64 * full;
-                if (held - c.electrons).abs() > 1e-6 {
+                let held = R::constant(counts.iter().sum::<usize>() as f64) * full;
+                if (held - c.electrons).mag() > raised_tolerance::<R>(1e-6, 64) {
                     return Err(metal.error(format!(
-                        "the occupied bands hold {held} electrons and the cell {}",
-                        c.electrons
+                        "the occupied bands hold {} electrons and the cell {}",
+                        held.report(),
+                        c.electrons.report()
                     )));
                 }
                 Ok(Manifold {
@@ -195,14 +204,14 @@ impl Sampler<'_> {
         size: [usize; 3],
         origin: [f64; 3],
         manifold: &Manifold,
-    ) -> Result<Lattice> {
+    ) -> Result<Lattice<R>> {
         let mesh = MeshIndex::new(size, origin)?;
         if manifold.ranges.len() != self.channels() {
             return Err(invalid("the Berry manifold must name every spin channel"));
         }
         // The highest occupied and lowest empty level over every channel and point: an
         // insulator keeps them apart (a semimetal overlaps them with a direct gap everywhere).
-        let (mut top, mut bottom) = (f64::NEG_INFINITY, f64::INFINITY);
+        let (mut top, mut bottom) = (R::constant(f64::NEG_INFINITY), R::constant(f64::INFINITY));
         let bands: Vec<Vec<usize>> = manifold
             .ranges
             .iter()
@@ -212,16 +221,22 @@ impl Sampler<'_> {
             let (lo, hi) = manifold.ranges[s];
             Self::check_point(frame, s, lo, hi, manifold)?;
             let levels = frame.levels.as_slice();
-            top = top.max(levels[hi - 1]);
+            if levels[hi - 1] > top {
+                top = levels[hi - 1];
+            }
             if let Some(empty) = levels.get(hi) {
-                bottom = bottom.min(*empty);
+                if *empty < bottom {
+                    bottom = *empty;
+                }
             }
             Ok(())
         })?;
-        if manifold.occupied && bottom - top <= SEPARATION {
+        if manifold.occupied && bottom - top <= crate::bloch_mesh::separation::<R>() {
             return Err(manifold.metal.error(format!(
-                "the highest occupied level of the mesh ({top:.6} Ha) is not below its \
-                 lowest empty level ({bottom:.6} Ha): the bands overlap (a metal or semimetal)"
+                "the highest occupied level of the mesh ({:.6} Ha) is not below its \
+                 lowest empty level ({:.6} Ha): the bands overlap (a metal or semimetal)",
+                top.report(),
+                bottom.report()
             )));
         }
         Ok(Lattice {
@@ -234,7 +249,7 @@ impl Sampler<'_> {
     /// The band group `lo..hi` of `channel` is separated from its neighbors at this point by more
     /// than [`SEPARATION`]; for the occupied manifold a touching gap is a metal.
     fn check_point(
-        frame: &Frame,
+        frame: &Frame<R>,
         channel: usize,
         lo: usize,
         hi: usize,
@@ -243,7 +258,9 @@ impl Sampler<'_> {
         let levels = frame.levels.as_slice();
         let at = frame.fractional;
         if manifold.occupied {
-            if hi < levels.len() && levels[hi] - levels[hi - 1] <= SEPARATION {
+            if hi < levels.len()
+                && levels[hi] - levels[hi - 1] <= crate::bloch_mesh::separation::<R>()
+            {
                 return Err(manifold.metal.error(format!(
                     "the occupied band {} of channel {channel} touches band {hi} at k = {at:?} \
                      (a metal)",
@@ -263,11 +280,11 @@ impl Sampler<'_> {
     /// `direction`, for `channel`'s bands.
     pub fn link(
         &self,
-        lattice: &Lattice,
+        lattice: &Lattice<R>,
         channel: usize,
         index: usize,
         direction: usize,
-    ) -> Result<Matrix> {
+    ) -> Result<Matrix<R>> {
         self.link_stride(lattice, channel, index, direction, 1)
     }
 
@@ -275,12 +292,12 @@ impl Sampler<'_> {
     /// `stride G_j / n_j` (a coarser sub-mesh of the same states).
     pub fn link_stride(
         &self,
-        lattice: &Lattice,
+        lattice: &Lattice<R>,
         channel: usize,
         index: usize,
         direction: usize,
         stride: usize,
-    ) -> Result<Matrix> {
+    ) -> Result<Matrix<R>> {
         if direction > 2
             || channel >= lattice.frames.len()
             || index >= lattice.mesh.points()

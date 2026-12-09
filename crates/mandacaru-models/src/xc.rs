@@ -14,12 +14,13 @@ const POINT_TASK: usize = 2048;
 mod ad;
 mod hybrid;
 
-pub(crate) use ad::{Jet, Scalar, Taylor2};
+pub use ad::Scalar;
+pub(crate) use ad::{Jet, Taylor2};
 pub use hybrid::{
     exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch, hole_kink_gradient,
     hybrid_batch, point_batch,
 };
-use hybrid::{hse_partials, hybrid_eval};
+use hybrid::{hole_kink_gradient_as, hse_partials, hybrid_eval};
 
 /// The LDA or PBE point function of `name`: the two functionals of the atomic and radial
 /// solvers.
@@ -222,18 +223,11 @@ pub(crate) fn point_hessian_as<T: Scalar>(
     }
     Ok((f.v.v, first, second))
 }
-/// The five partials of LDA, PBE or the HSE06 semilocal part along the curve `values(t)` (each variable a [`Taylor2`]),
-/// from the same expression as [`partials_relativistic`] with the same floors and branches (the
-/// branch the value at `t = 0` takes). Their `t` and `t^2` coefficients are the kernel and half
-/// the third derivative contracted with the curve.
-pub(crate) fn curve_partials<T: Scalar>(
-    kind: Semilocal,
-    values: [Taylor2<T>; 5],
-    relativistic: bool,
-) -> Result<[Taylor2<T>; 5]> {
-    Ok(curve_function(kind, values, relativistic)?.1)
-}
-/// [`curve_partials`] with the value of the energy per volume along the curve.
+/// The value of the energy per volume and its five partials (LDA, PBE or the HSE06 semilocal
+/// part) along the curve `values(t)` (each variable a [`Taylor2`]), from the same expression as
+/// [`partials_relativistic`] with the same floors and branches (the branch the value at `t = 0`
+/// takes). The `t` and `t^2` coefficients of the partials are the kernel and half the third
+/// derivative contracted with the curve.
 pub(crate) fn curve_function<T: Scalar>(
     kind: Semilocal,
     values: [Taylor2<T>; 5],
@@ -432,34 +426,46 @@ pub fn point_hessian_meta_relativistic(
     values: [f64; 7],
     relativistic: bool,
 ) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
-    if values.iter().any(|v| !v.is_finite()) || [0, 1, 2, 4, 5, 6].iter().any(|&i| values[i] < 0.) {
+    point_hessian_meta_as(values, relativistic)
+}
+
+/// [`point_hessian_meta_relativistic`] in the arithmetic of `S` (the point, the value and the
+/// partials are numbers of `S`; the floors and the branches are those of `S`).
+pub(crate) fn point_hessian_meta_as<S: Scalar>(
+    values: [S; 7],
+    relativistic: bool,
+) -> Result<(S, [S; 7], [[S; 7]; 7])> {
+    if values.iter().any(|v| !v.re().is_finite())
+        || [0, 1, 2, 4, 5, 6].iter().any(|&i| values[i].re() < 0.)
+    {
         return Err(invalid(
             "point XC requires finite physical densities, diagonal contractions and kinetic densities",
         ));
     }
-    let variables = std::array::from_fn(|i| Jet::variable(Jet::<f64>::variable(values[i], i), i));
+    let variables = std::array::from_fn(|i| Jet::variable(Jet::<S>::variable(values[i], i), i));
     let f = meta(variables, relativistic)?;
-    let first: [f64; 7] = std::array::from_fn(|i| f.d[i].v);
-    let mut second = [[0.; 7]; 7];
+    let first: [S; 7] = std::array::from_fn(|i| f.d[i].v);
+    let half = S::constant(0.5);
+    let mut second = [[S::constant(0.); 7]; 7];
     for (i, row) in second.iter_mut().enumerate() {
         for (j, value) in row.iter_mut().enumerate() {
-            *value = 0.5 * (f.d[i].d[j] + f.d[j].d[i]);
+            *value = half * (f.d[i].d[j] + f.d[j].d[i]);
         }
     }
-    if !f.v.v.is_finite()
-        || first.iter().any(|v| !v.is_finite())
-        || second.iter().flatten().any(|v| !v.is_finite())
+    if !f.v.v.re().is_finite()
+        || first.iter().any(|v| !v.re().is_finite())
+        || second.iter().flatten().any(|v| !v.re().is_finite())
     {
         return Err(invalid("nonfinite meta-GGA kernel evaluation"));
     }
     Ok((f.v.v, first, second))
 }
 
+/// Value, first, second, and third partials of a 7-variable meta-GGA point function.
+pub type MetaThirdPartials<T = f64> = (T, [T; 7], [[T; 7]; 7], [[[T; 7]; 7]; 7]);
+
 /// The r2SCAN value, partials, second partials and third partials at `values` (`T[i][j][k]`),
 /// forward over forward over forward, with the floors and branches of [`point_hessian_meta`] (the
-/// Value, first, second, and third partials of a 7-variable meta-GGA point function.
-pub type MetaThirdPartials = (f64, [f64; 7], [[f64; 7]; 7], [[[f64; 7]; 7]; 7]);
-
 /// branch the value takes).
 pub fn point_third_meta(values: [f64; 7]) -> Result<MetaThirdPartials> {
     point_third_meta_relativistic(values, false)
@@ -469,19 +475,31 @@ pub fn point_third_meta_relativistic(
     values: [f64; 7],
     relativistic: bool,
 ) -> Result<MetaThirdPartials> {
-    if values.iter().any(|v| !v.is_finite()) || [0, 1, 2, 4, 5, 6].iter().any(|&i| values[i] < 0.) {
+    point_third_meta_as(values, relativistic)
+}
+
+/// [`point_third_meta_relativistic`] in the arithmetic of `S`.
+pub(crate) fn point_third_meta_as<S: Scalar>(
+    values: [S; 7],
+    relativistic: bool,
+) -> Result<MetaThirdPartials<S>> {
+    if values.iter().any(|v| !v.re().is_finite())
+        || [0, 1, 2, 4, 5, 6].iter().any(|&i| values[i].re() < 0.)
+    {
         return Err(invalid(
             "point XC requires finite physical densities, diagonal contractions and kinetic densities",
         ));
     }
     let variables = std::array::from_fn(|i| {
-        Jet::variable(Jet::variable(Jet::<f64>::variable(values[i], i), i), i)
+        Jet::variable(Jet::variable(Jet::<S>::variable(values[i], i), i), i)
     });
     let f = meta(variables, relativistic)?;
-    let first: [f64; 7] = std::array::from_fn(|i| f.d[i].v.v);
-    let second: [[f64; 7]; 7] =
-        std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (f.d[i].d[j].v + f.d[j].d[i].v)));
-    let third: [[[f64; 7]; 7]; 7] = std::array::from_fn(|i| {
+    let half = S::constant(0.5);
+    let sixth = S::constant(6.);
+    let first: [S; 7] = std::array::from_fn(|i| f.d[i].v.v);
+    let second: [[S; 7]; 7] =
+        std::array::from_fn(|i| std::array::from_fn(|j| half * (f.d[i].d[j].v + f.d[j].d[i].v)));
+    let third: [[[S; 7]; 7]; 7] = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             std::array::from_fn(|k| {
                 (f.d[i].d[j].d[k]
@@ -490,16 +508,16 @@ pub fn point_third_meta_relativistic(
                     + f.d[j].d[k].d[i]
                     + f.d[k].d[i].d[j]
                     + f.d[k].d[j].d[i])
-                    / 6.
+                    / sixth
             })
         })
     });
-    if !f.v.v.v.is_finite()
+    if !f.v.v.v.re().is_finite()
         || first
             .iter()
             .chain(second.iter().flatten())
             .chain(third.iter().flatten().flatten())
-            .any(|v| !v.is_finite())
+            .any(|v| !v.re().is_finite())
     {
         return Err(invalid("nonfinite third-order meta-GGA evaluation"));
     }
@@ -510,11 +528,11 @@ pub fn point_third_meta_relativistic(
 /// tau_down)` (each a [`Taylor2`]), from the same expression as [`point_partials`] with the same
 /// floors and branches (the branch the value at `t = 0` takes): their `t` and `t^2` coefficients
 /// are the meta-GGA kernel and half its third derivative contracted with the curve.
-pub(crate) fn curve_partials_meta_relativistic(
-    values: [Taylor2; 7],
+pub(crate) fn curve_partials_meta_relativistic<T: Scalar>(
+    values: [Taylor2<T>; 7],
     relativistic: bool,
-) -> Result<[Taylor2; 7]> {
-    let start = values.map(|v| v.c[0]);
+) -> Result<[Taylor2<T>; 7]> {
+    let start = values.map(|v| v.c[0].re());
     if start.iter().any(|v| !v.is_finite()) || [0, 1, 2, 4, 5, 6].iter().any(|&i| start[i] < 0.) {
         return Err(invalid(
             "point XC requires finite physical densities, diagonal contractions and kinetic densities",
@@ -524,10 +542,17 @@ pub(crate) fn curve_partials_meta_relativistic(
         std::array::from_fn(|i| Jet::variable(values[i], i)),
         relativistic,
     )?;
-    if f.d.iter().flat_map(|d| d.c).any(|v| !v.is_finite()) {
+    if f.d.iter().flat_map(|d| d.c).any(|v| !v.re().is_finite()) {
         return Err(invalid("nonfinite third-order meta-GGA evaluation"));
     }
     Ok(f.d)
+}
+/// [`curve_partials_meta_relativistic`] on plain coefficient arrays.
+fn curve_meta_series<T: Scalar>(
+    values: [[T; 3]; 7],
+    relativistic: bool,
+) -> Result<[[T; 3]; 7]> {
+    Ok(curve_partials_meta_relativistic(values.map(Taylor2::new), relativistic)?.map(|v| v.c))
 }
 
 const R2_CX: [f64; 8] = [
@@ -678,9 +703,76 @@ pub struct Xc<T = f64> {
     /// matrix, and `potentials` leaves out the divergence of the flux.
     pub gradient_potentials: Option<Buffer<T>>,
 }
+/// [`curve_function`] on plain coefficient arrays.
+fn curve_series<T: Scalar>(
+    kind: Semilocal,
+    values: [[T; 3]; 5],
+    relativistic: bool,
+) -> Result<([T; 3], [[T; 3]; 5])> {
+    let (f, p) = curve_function(kind, values.map(Taylor2::new), relativistic)?;
+    Ok((f.c, p.map(|v| v.c)))
+}
+/// [`curve_hessian`] on plain coefficient arrays.
+#[allow(clippy::type_complexity)]
+fn curve_hessian_series<T: Scalar>(
+    kind: Semilocal,
+    values: [[T; 3]; 5],
+    relativistic: bool,
+) -> Result<([T; 3], [[T; 3]; 5], [[[T; 3]; 5]; 5])> {
+    let (f, p, h) = curve_hessian(kind, values.map(Taylor2::new), relativistic)?;
+    Ok((f.c, p.map(|v| v.c), h.map(|row| row.map(|v| v.c))))
+}
 impl GridReal for f64 {
     const WEIGHT_CUTOFF: Self = grid_xc::WEIGHT_CUTOFF;
     const SUM_CHUNK: usize = 1;
+    const SERIES_BELOW: Self = super::noncollinear_gga::SERIES_BELOW;
+    const FLOOR: Self = super::noncollinear_gga::FLOOR;
+    const NOISE_BELOW: Self = super::noncollinear_gga::NOISE_BELOW;
+    const ORIGIN: Self = super::noncollinear_gga::ORIGIN;
+    const DENSITY_NOISE: Self = crate::frame_clamp::DENSITY_NOISE;
+    const KINETIC_NOISE: Self = crate::frame_clamp::KINETIC_NOISE;
+    const META_SERIES: Self = super::noncollinear_meta::SERIES_META;
+    const META_GRADIENT_NOISE: Self = super::noncollinear_meta::GRADIENT_NOISE;
+    const META_FLOOR: Self = super::noncollinear_meta::FLOOR;
+    const META_SHIFT: Self = super::noncollinear_meta::SHIFT;
+    const META_UNPOLARIZED: Self = super::noncollinear_meta::UNPOLARIZED;
+    const META_STEP: Self = 1e-4;
+    fn point_hessian_meta(
+        values: [f64; 7],
+        relativistic: bool,
+    ) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
+        point_hessian_meta_as(values, relativistic)
+    }
+    fn point_third_meta(values: [f64; 7], relativistic: bool) -> Result<MetaThirdPartials<f64>> {
+        point_third_meta_as(values, relativistic)
+    }
+    fn point_hessian(
+        kind: Semilocal,
+        values: [f64; 5],
+        relativistic: bool,
+    ) -> Result<(f64, [f64; 5], [[f64; 5]; 5])> {
+        point_hessian_as(kind, values, relativistic)
+    }
+    fn point_curve(
+        kind: Semilocal,
+        values: [[f64; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([f64; 3], [[f64; 3]; 5])> {
+        curve_series(kind, values, relativistic)
+    }
+    fn point_curve_hessian(
+        kind: Semilocal,
+        values: [[f64; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([f64; 3], [[f64; 3]; 5], [[[f64; 3]; 5]; 5])> {
+        curve_hessian_series(kind, values, relativistic)
+    }
+    fn point_curve_meta(values: [[f64; 3]; 7], relativistic: bool) -> Result<[[f64; 3]; 7]> {
+        curve_meta_series(values, relativistic)
+    }
+    fn hole_kink(n: f64) -> Option<[f64; 3]> {
+        hole_kink_gradient_as(n)
+    }
     fn point(kind: Semilocal, values: [f64; 7], relativistic: bool) -> Result<(f64, [f64; 7])> {
         point_partials_as(kind, values, relativistic)
     }
@@ -706,12 +798,78 @@ impl GridReal for f64 {
 impl GridReal for f32 {
     const WEIGHT_CUTOFF: Self = 1e-10;
     const SUM_CHUNK: usize = 256;
+    // The float32 thresholds of the noncollinear reduction, scanned against float64 over
+    // `mu / n` from 1e-7 to 1e-1 and `omega~` from 1e-6 to 1e-1 (`noncollinear_point_f32.rs`):
+    // the branches that divide twice by `mu` or `omega` carry `eps / floor^2` of noise, against
+    // the series' `floor^2`, which puts the floor near the cube root of the rounding (1e-2, where
+    // float64's 2e-8 is its square root); the Gauss rule is taken up to a wide ratio and the
+    // branch-separation band is wide because float32 branches agree only to its rounding. The
+    // frame band is a hundred roundings.
+    const SERIES_BELOW: Self = 0.3;
+    const FLOOR: Self = 1e-2;
+    const NOISE_BELOW: Self = 5e-2;
+    const ORIGIN: Self = 1.5e-2;
+    const DENSITY_NOISE: Self = 1e-5;
+    const KINETIC_NOISE: Self = 1e-5;
+    // The float32 thresholds of the noncollinear meta-GGA, set from the same reasoning as the
+    // gradient layer's: the quotients carry `eps / ratio` of rounding, so the quotient of branch
+    // values is taken down to a hundred roundings' ratio; the gradients are round-off below a
+    // hundred roundings of `n^(4/3)`; the kernel's shifted mean sits two decades above its floor;
+    // the floor is 1e-4 of the scale (1e-6 gave 12 of 60 points above a hundredth of the largest
+    // kernel entry, 1e-4 gave 6, and the worst entry above 1e-2 is the `tau`-`T` coupling, 1.2 mu
+    // in float64, which the shifted mean averages to zero where `|T|` is below the floor); every
+    // spin quantity below ten roundings is zero; the central difference steps by a twentieth
+    // (5e-2 gave the smaller distance from float64 than 1e-2). `noncollinear_meta_f32.rs`
+    // measures each against float64: the kernel holds to 5e-2 of its largest entry, and the second
+    // change at a magnetized point, the central difference of that kernel, stays far from float64
+    // (printed there; `SpinorMetaKernel`, its only consumer, runs in float64).
+    const META_SERIES: Self = 1e-2;
+    const META_GRADIENT_NOISE: Self = 1e-5;
+    const META_FLOOR: Self = 1e-4;
+    const META_SHIFT: Self = 2e-2;
+    const META_UNPOLARIZED: Self = 1e-6;
+    const META_STEP: Self = 5e-2;
+    fn point_hessian_meta(
+        values: [f32; 7],
+        relativistic: bool,
+    ) -> Result<(f32, [f32; 7], [[f32; 7]; 7])> {
+        point_hessian_meta_as(values, relativistic)
+    }
+    fn point_third_meta(values: [f32; 7], relativistic: bool) -> Result<MetaThirdPartials<f32>> {
+        point_third_meta_as(values, relativistic)
+    }
+    fn point_hessian(
+        kind: Semilocal,
+        values: [f32; 5],
+        relativistic: bool,
+    ) -> Result<(f32, [f32; 5], [[f32; 5]; 5])> {
+        point_hessian_as(kind, values, relativistic)
+    }
+    fn point_curve(
+        kind: Semilocal,
+        values: [[f32; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([f32; 3], [[f32; 3]; 5])> {
+        curve_series(kind, values, relativistic)
+    }
+    fn point_curve_hessian(
+        kind: Semilocal,
+        values: [[f32; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([f32; 3], [[f32; 3]; 5], [[[f32; 3]; 5]; 5])> {
+        curve_hessian_series(kind, values, relativistic)
+    }
+    fn point_curve_meta(values: [[f32; 3]; 7], relativistic: bool) -> Result<[[f32; 3]; 7]> {
+        curve_meta_series(values, relativistic)
+    }
+    fn hole_kink(n: f32) -> Option<[f32; 3]> {
+        hole_kink_gradient_as(n)
+    }
     fn point(kind: Semilocal, values: [f32; 7], relativistic: bool) -> Result<(f32, [f32; 7])> {
         point_partials_as(kind, values, relativistic)
     }
-    /// The rVV10 kernel is not yet written over the real type: until it is, it runs on float64
-    /// copies of the two fields and its three results are narrowed, so this one route still
-    /// computes in float64 under float32 (an island to remove, not a design).
+    /// The rVV10 kernel in float32: the local functions, the transforms, the kernel table and the
+    /// convolution all run in `f32` ([`super::nonlocal::evaluate`] over the scalar).
     fn nonlocal(
         ctx: &Context,
         grid: &SpatialGrid,
@@ -719,35 +877,16 @@ impl GridReal for f32 {
         sigma: &[f32],
         b: f64,
     ) -> Result<super::nonlocal::TermsOf<f32>> {
-        let widen = |values: &[f32]| -> Result<Buffer<f64>> {
-            let mut out = ctx.allocate::<f64>(values.len())?;
-            for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
-                *target = f64::from(*source);
-            }
-            Ok(out)
-        };
-        let terms = super::nonlocal::evaluate(
+        super::nonlocal::evaluate(
             ctx,
             grid,
-            widen(total)?.as_slice(),
-            widen(sigma)?.as_slice(),
+            total,
+            sigma,
             super::nonlocal::Options {
                 b,
                 ..Default::default()
             },
-        )?;
-        let narrow = |values: &Buffer<f64>| -> Result<Buffer<f32>> {
-            let mut out = ctx.allocate::<f32>(values.as_slice().len())?;
-            for (target, source) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
-                *target = *source as f32;
-            }
-            Ok(out)
-        };
-        Ok(super::nonlocal::TermsOf {
-            energy: terms.energy as f32,
-            density: narrow(&terms.density)?,
-            sigma: narrow(&terms.sigma)?,
-        })
+        )
     }
 }
 pub fn evaluate(ctx: &Context, grid: &SpatialGrid, densities: &[f64], name: &str) -> Result<Xc> {

@@ -301,7 +301,7 @@ def test_h2_force_curve_follows_the_plane_wave_reference():
 
 def test_lih_force_curve_follows_the_plane_wave_reference():
     for distance, reference in PLANE_WAVE_LIH.items():
-        atoms = dimer("LiH", distance, 10.0)
+        atoms = dimer("LiH", distance, 8.0)
         atoms.calc = calculator(grid_spacing=0.25)
         force = bond_force(atoms.get_forces())
         assert force == pytest.approx(reference, rel=0.25), distance

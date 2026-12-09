@@ -1,9 +1,13 @@
+use super::real::MolecularReal;
 use super::two_body::{BlockCut, DenseView, PackedBuilder, TwoBody};
 use super::{integrals::Eri, invalid};
-use mandacaru_algebra::{BlockRule, Encoding, Monomials, Operator, OperatorBuilder, Term};
+use mandacaru_algebra::{
+    BlockRule, Encoding, Monomials, Operator, OperatorBuilder, Term, OPERATOR_SHARDS,
+};
 use mandacaru_math::C64;
-use mandacaru_math::{product, Buffer, Context, Level, Reservation, Result};
+use mandacaru_math::{product, raised_tolerance, Buffer, Context, Level, Reservation, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// The rows of the dense visit each lane forms in one window ([`Model::feed`]): the lanes map a
 /// window of rows, then the shards of the builders take their terms from it on lanes of their
@@ -14,22 +18,37 @@ const WINDOW_ROWS_PER_LANE: usize = 4;
 /// The Pauli terms of one row of the dense visit, each marked with whether its fermion term is
 /// one-body, grouped by the shard of the builder their string belongs to (the order of the visit
 /// kept inside a group), and the bytes they hold.
-struct MappedRow {
-    terms: Vec<(Term, bool)>,
+struct MappedRow<R: MolecularReal> {
+    terms: Vec<(Term<R>, bool)>,
     /// `starts[s]..starts[s + 1]` are the terms of shard `s`.
     starts: Vec<usize>,
     _memory: Reservation,
 }
 
-impl MappedRow {
+impl<R: MolecularReal> MappedRow<R> {
     /// The terms of shard `shard`, in the order of the visit.
-    fn shard(&self, shard: usize) -> &[(Term, bool)] {
+    fn shard(&self, shard: usize) -> &[(Term<R>, bool)] {
         &self.terms[self.starts[shard]..self.starts[shard + 1]]
     }
 }
 
-pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Result<Buffer<C64>> {
+pub fn four<R: MolecularReal>(
+    ctx: &Context,
+    eri: &Eri<R>,
+    coefficients: [&DMatrix<Complex<R>>; 4],
+) -> Result<Buffer<Complex<R>>> {
     four_with(ctx, eri, coefficients, None)
+}
+
+/// The augmentation tables of a PAW setup are float64 data: a rotation `c` is widened exactly to
+/// meet them, and the block they give is rounded once into the scalar of the calculation.
+fn widened<R: MolecularReal>(c: &DMatrix<Complex<R>>) -> DMatrix<C64> {
+    c.map(|v| C64::new(v.re.report(), v.im.report()))
+}
+
+/// [`widened`]'s block rounded once into `R`.
+fn rounded<R: MolecularReal>(block: DMatrix<C64>) -> DMatrix<Complex<R>> {
+    block.map(|v| Complex::new(R::constant(v.re), R::constant(v.im)))
 }
 
 /// [`four`] of one orbital set (`coefficients` all over the `blocks.orbitals()` orbitals the
@@ -39,21 +58,21 @@ pub fn four(ctx: &Context, eri: &Eri, coefficients: [&DMatrix<C64>; 4]) -> Resul
 /// the same order); every other element is zero where [`four`] has the round-off of a Coulomb
 /// factorization that is not exactly symmetric. Refuses a packed (non-factorized)
 /// Coulomb tensor, which it cannot restrict, by name.
-pub(crate) fn four_in_blocks(
+pub(crate) fn four_in_blocks<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    coefficients: [&DMatrix<C64>; 4],
+    eri: &Eri<R>,
+    coefficients: [&DMatrix<Complex<R>>; 4],
     blocks: &dyn BlockRule,
-) -> Result<Buffer<C64>> {
+) -> Result<Buffer<Complex<R>>> {
     four_with(ctx, eri, coefficients, Some(blocks))
 }
 
 /// `out[p, q, r, s] += term(p, q, r, s)` over every element, or over those `blocks` allows.
-fn accumulate(
-    out: &mut [C64],
+fn accumulate<R: MolecularReal>(
+    out: &mut [Complex<R>],
     sizes: [usize; 4],
     blocks: Option<&dyn BlockRule>,
-    mut term: impl FnMut(usize, usize, usize, usize) -> C64,
+    mut term: impl FnMut(usize, usize, usize, usize) -> Complex<R>,
 ) {
     let [np, nq, nr, ns] = sizes;
     let mut targets = Vec::new();
@@ -79,12 +98,12 @@ fn accumulate(
     }
 }
 
-fn four_with(
+fn four_with<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    coefficients: [&DMatrix<C64>; 4],
+    eri: &Eri<R>,
+    coefficients: [&DMatrix<Complex<R>>; 4],
     blocks: Option<&dyn BlockRule>,
-) -> Result<Buffer<C64>> {
+) -> Result<Buffer<Complex<R>>> {
     let m = eri.m();
     let sizes = coefficients.map(DMatrix::ncols);
     let [np, nq, nr, ns] = sizes;
@@ -113,20 +132,22 @@ fn four_with(
     {
         let mut out = four_with(ctx, base, coefficients, blocks)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
+        let wide = coefficients.map(widened);
         for (weight, factor) in correction.iter() {
-            let left = factor.block(coefficients[0], coefficients[2]);
-            let right = factor.block(coefficients[1], coefficients[3]);
+            let weight = R::constant(weight);
+            let left = rounded::<R>(factor.block(&wide[0], &wide[2]));
+            let right = rounded::<R>(factor.block(&wide[1], &wide[3]));
             accumulate(out.as_mut_slice(), sizes, blocks, |p, q, r, s| {
-                weight * left[(p, r)] * right[(q, s)]
+                left[(p, r)] * weight * right[(q, s)]
             });
         }
         return Ok(out);
     }
     if let Some(rank) = eri.factor_count() {
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
-        let mut out = ctx.allocate::<C64>(product(&sizes)?)?;
+        let mut out = ctx.allocate::<Complex<R>>(product(&sizes)?)?;
         for column in 0..rank {
-            let b = eri.factor(column).map(|v| C64::new(v, 0.));
+            let b = eri.factor(column).map(|v| Complex::new(v, R::ZERO));
             let left = coefficients[0].adjoint() * &b * coefficients[2];
             let right = coefficients[1].adjoint() * b * coefficients[3];
             accumulate(out.as_mut_slice(), sizes, blocks, |p, q, r, s| {
@@ -135,7 +156,7 @@ fn four_with(
         }
         return Ok(out);
     }
-    let mut current = ctx.allocate::<C64>(product(&[np, m, m, m])?)?;
+    let mut current = ctx.allocate::<Complex<R>>(product(&[np, m, m, m])?)?;
     for p in 0..np {
         for b in 0..m {
             for c in 0..m {
@@ -151,7 +172,7 @@ fn four_with(
     for axis in 1..4 {
         let old = shapes[axis - 1];
         let new = shapes[axis];
-        let mut next = ctx.allocate::<C64>(product(&new)?)?;
+        let mut next = ctx.allocate::<Complex<R>>(product(&new)?)?;
         for flat in 0..next.as_slice().len() {
             let mut index = [0; 4];
             let mut cursor = flat;
@@ -160,7 +181,7 @@ fn four_with(
                 cursor /= new[a];
             }
             let target = index[axis];
-            let mut value = C64::default();
+            let mut value = Complex::<R>::default();
             for source in 0..m {
                 index[axis] = source;
                 let old_flat =
@@ -188,8 +209,24 @@ pub const PACK_ASYMMETRY: f64 = 1e-12;
 /// orbital set keeps the dense `n^4` tensor of [`four`]. The packed element of an orbit is the
 /// value [`four`] computes at the orbit's representative, bit for bit. Every route refuses, by
 /// name, a factor that breaks the symmetry the packing assumes ([`PACK_ASYMMETRY`]).
-pub fn two_electron(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<TwoBody> {
+pub fn two_electron<R: MolecularReal>(
+    ctx: &Context,
+    eri: &Eri<R>,
+    c: &DMatrix<Complex<R>>,
+) -> Result<TwoBody<R>> {
     two_electron_with(ctx, eri, c, None)
+}
+
+/// The size below which a matrix element of a model is no fermion term: 1e-12 Hartree as entered,
+/// and at float32 never below 16 rounding units of the matrix it came from.
+fn negligible_term<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-12, 16)
+}
+
+/// The packing bound of a tensor of scalar `R`: [`PACK_ASYMMETRY`] as entered at float64, and at
+/// float32 never below 64 rounding units, the asymmetry of a transform in that arithmetic.
+fn packing_bound<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(PACK_ASYMMETRY, 64)
 }
 
 /// [`two_electron`] of orbitals labeled by a symmetry, computing only the elements `blocks`
@@ -200,12 +237,12 @@ pub fn two_electron(ctx: &Context, eri: &Eri, c: &DMatrix<C64>) -> Result<TwoBod
 /// to stand for the whole orbit ([`BlockRule::orbit_refusal`]: every orbital's momentum its own
 /// negative) and refuses the selection by name otherwise. The tensor keeps the whole packed
 /// layout; [`two_electron_blocked`] stores only the allowed numbers.
-pub fn two_electron_in_blocks(
+pub fn two_electron_in_blocks<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    c: &DMatrix<C64>,
+    eri: &Eri<R>,
+    c: &DMatrix<Complex<R>>,
     blocks: &dyn BlockRule,
-) -> Result<TwoBody> {
+) -> Result<TwoBody<R>> {
     two_electron_with(ctx, eri, c, Some(blocks))
 }
 
@@ -217,13 +254,13 @@ pub fn two_electron_in_blocks(
 /// is the one measurement of the symmetry the integrals really have: the caller refuses the tensor
 /// when it is not below its bound. Refuses, by name, complex orbitals and a packed Coulomb tensor
 /// (no factors to restrict).
-pub fn two_electron_blocked(
+pub fn two_electron_blocked<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    c: &DMatrix<C64>,
+    eri: &Eri<R>,
+    c: &DMatrix<Complex<R>>,
     blocks: &dyn BlockRule,
-) -> Result<(TwoBody, BlockCut)> {
-    if c.iter().any(|v| v.im != 0.) {
+) -> Result<(TwoBody<R>, BlockCut)> {
+    if c.iter().any(|v| v.im != R::ZERO) {
         return Err(mandacaru_math::Error::Unsupported(format!(
             "a {}-blocked tensor is stored for real orbitals; these orbitals are complex",
             blocks.noun()
@@ -236,13 +273,13 @@ pub fn two_electron_blocked(
     Ok((builder.finish(), cut))
 }
 
-fn two_electron_with(
+fn two_electron_with<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    c: &DMatrix<C64>,
+    eri: &Eri<R>,
+    c: &DMatrix<Complex<R>>,
     blocks: Option<&dyn BlockRule>,
-) -> Result<TwoBody> {
-    if c.iter().any(|v| v.im != 0.) {
+) -> Result<TwoBody<R>> {
+    if c.iter().any(|v| v.im != R::ZERO) {
         return TwoBody::from_dense(c.ncols(), four_with(ctx, eri, [c; 4], blocks)?);
     }
     Ok(real_packed(ctx, eri, c, blocks, false)?.finish())
@@ -253,19 +290,22 @@ fn two_electron_with(
 /// only when `(pr|qs)` is symmetric in `p, r` (and in `q, s`) as the factor is. The asymmetry is
 /// measured, as for a dense tensor, relative to the larger of 1 and the largest element of the
 /// block, against [`PACK_ASYMMETRY`].
-fn require_symmetric(block: &DMatrix<C64>, what: &str) -> Result<()> {
-    let scale = block.iter().fold(1f64, |a, v| a.max(v.norm()));
-    let mut asymmetry = 0f64;
+fn require_symmetric<R: MolecularReal>(block: &DMatrix<Complex<R>>, what: &str) -> Result<()> {
+    let scale = block.iter().fold(R::ONE, |a, v| a.larger(v.re.hyp(v.im)));
+    let mut asymmetry = R::ZERO;
     for p in 0..block.nrows() {
         for r in 0..p {
-            asymmetry = asymmetry.max((block[(p, r)] - block[(r, p)]).norm());
+            let difference = block[(p, r)] - block[(r, p)];
+            asymmetry = asymmetry.larger(difference.re.hyp(difference.im));
         }
     }
-    if asymmetry > PACK_ASYMMETRY * scale {
+    let bound = packing_bound::<R>() * scale;
+    if asymmetry > bound {
         return Err(invalid(format!(
-            "{what} of real orbitals is not symmetric in its two orbitals ({asymmetry:.3e}, \
+            "{what} of real orbitals is not symmetric in its two orbitals ({:.3e}, \
              above the packing bound {:.3e}); the two-body tensor cannot be packed",
-            PACK_ASYMMETRY * scale
+            asymmetry.report(),
+            bound.report()
         )));
     }
     Ok(())
@@ -273,13 +313,13 @@ fn require_symmetric(block: &DMatrix<C64>, what: &str) -> Result<()> {
 
 /// The packed builder of the real orbitals `c` over the factors of `eri`: the whole packed layout,
 /// or (`compact`, which takes `blocks`) one triangle per pair class of `blocks`.
-fn real_packed(
+fn real_packed<R: MolecularReal>(
     ctx: &Context,
-    eri: &Eri,
-    c: &DMatrix<C64>,
+    eri: &Eri<R>,
+    c: &DMatrix<Complex<R>>,
     blocks: Option<&dyn BlockRule>,
     compact: bool,
-) -> Result<PackedBuilder> {
+) -> Result<PackedBuilder<R>> {
     let (m, n) = (eri.m(), c.ncols());
     if c.nrows() != m {
         return Err(invalid("MO transformation dimensions disagree"));
@@ -311,12 +351,14 @@ fn real_packed(
     {
         let mut out = real_packed(ctx, base, c, blocks, compact)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
+        let wide = widened(c);
         for (weight, factor) in correction.iter() {
-            let left = factor.block(c, c);
+            let weight = R::constant(weight);
+            let left = rounded::<R>(factor.block(&wide, &wide));
             require_symmetric(&left, "an augmentation factor")?;
-            let right = factor.block(c, c);
+            let right = rounded::<R>(factor.block(&wide, &wide));
             out.add_selected(rule, |p, q, r, s| {
-                (weight * left[(p, r)] * right[(q, s)]).re
+                (left[(p, r)] * weight * right[(q, s)]).re
             });
         }
         return Ok(out);
@@ -325,7 +367,7 @@ fn real_packed(
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
         let mut out = builder(ctx)?;
         for column in 0..rank {
-            let b = eri.factor(column).map(|v| C64::new(v, 0.));
+            let b = eri.factor(column).map(|v| Complex::new(v, R::ZERO));
             let left = c.adjoint() * &b * c;
             require_symmetric(&left, "a Cholesky factor")?;
             let right = c.adjoint() * b * c;
@@ -334,26 +376,31 @@ fn real_packed(
         return Ok(out);
     }
     let dense = four_with(ctx, eri, [c; 4], blocks)?;
-    let scale = dense.as_slice().iter().fold(1f64, |a, v| a.max(v.norm()));
-    PackedBuilder::from_dense(ctx, n, dense.as_slice(), PACK_ASYMMETRY * scale)
+    let scale = dense
+        .as_slice()
+        .iter()
+        .fold(R::ONE, |a, v| a.larger(v.re.hyp(v.im)));
+    PackedBuilder::from_dense(ctx, n, dense.as_slice(), packing_bound::<R>() * scale)
 }
 
-pub struct Model {
+/// The second-quantized model of a molecular reference: every number it holds is of the scalar
+/// `R` of the calculation that built it.
+pub struct Model<R: MolecularReal = f64> {
     pub m: usize,
     pub particles: [usize; 2],
-    pub one: Buffer<C64>,
+    pub one: Buffer<Complex<R>>,
     /// The two-body tensor `<pq|rs>`, packed for real orbitals ([`TwoBody`]); readers go through
     /// [`Model::two_body`], which also refuses a factorized model.
-    pub two: TwoBody,
-    pub constant: f64,
+    pub two: TwoBody<R>,
+    pub constant: R,
     pub spinor: bool,
     pub orbital_indices: Vec<usize>,
     pub frozen_indices: Vec<usize>,
     /// Full source-MO rotation, shared by reduced models and density views.
-    pub orbital_rotation: Option<std::sync::Arc<OrbitalRotation>>,
+    pub orbital_rotation: Option<std::sync::Arc<OrbitalRotation<R>>>,
     /// Complex crystal-momentum Bloch orbitals (`m_full x m_full` or `m_full x active`)
     /// when built with `crystal_orbitals="k-space"`.
-    pub bloch_orbitals: Option<DMatrix<C64>>,
+    pub bloch_orbitals: Option<DMatrix<Complex<R>>>,
     pub orbital_symmetry_sets: Vec<Vec<usize>>,
     /// Verified Abelian point-/space-group orbital characters of the active orbitals (one per
     /// orbital of this model; [`Self::reduce`] keeps the active ones). A crystal reads them with
@@ -376,30 +423,30 @@ pub struct Model {
     /// The double-factorized two-body representation, when the model holds one instead of the
     /// dense tensor; `two` is then empty and every reader of it goes through
     /// [`Model::dense_two`], which refuses by name.
-    pub factorized: Option<std::sync::Arc<super::double_factorized::DoubleFactorized>>,
+    pub factorized: Option<std::sync::Arc<super::double_factorized::DoubleFactorized<R>>>,
     /// The double-factorized two-body representation of a spinor model
     /// ([`super::spinor_factorized`]), held instead of the dense `(2m)^4` tensor; `two` is then
     /// empty and every reader of it goes through [`Model::dense_two`].
-    pub spinor_factorized: Option<std::sync::Arc<super::spinor_factorized::SpinorFactorized>>,
+    pub spinor_factorized: Option<std::sync::Arc<super::spinor_factorized::SpinorFactorized<R>>>,
     /// `v_M` (Hartree) of the Hamiltonian the model was built from
     /// ([`super::MolecularIntegrals::exchange_madelung`]): added to the occupied levels of the
     /// model's MP2 denominators; zero for a molecule.
-    pub exchange_madelung: f64,
+    pub exchange_madelung: R,
     /// What the build of an active space with `symmetry` on did about storing the two-body tensor
     /// per point-group irrep ([`super::two_body::TwoBodyBlocking`]); `None` when it was not asked
     /// (symmetry off, a periodic supercell, a model that was not built from integrals).
     pub two_body_blocking: Option<super::two_body::TwoBodyBlocking>,
     _memory: Reservation,
 }
-pub struct OrbitalRotation {
-    pub matrix: DMatrix<C64>,
-    pub occupations: Vec<f64>,
-    pub correlation_energy: f64,
+pub struct OrbitalRotation<R: MolecularReal = f64> {
+    pub matrix: DMatrix<Complex<R>>,
+    pub occupations: Vec<R>,
+    pub correlation_energy: R,
     /// How a local (DLPNO) selection was made; `None` for canonical MP2.
     pub local: Option<super::local_correlation::Selection>,
     pub(crate) _memory: Reservation,
 }
-impl Model {
+impl<R: MolecularReal> Model<R> {
     /// Refuse `what` on a spinor model whose spinors are labeled by the double group. The labels
     /// are read in a frame turned inside the degenerate clusters of the reference: a molecule's
     /// active space built with `symmetry` on carries that frame in its irreps, and a spinor
@@ -412,7 +459,7 @@ impl Model {
         let turned = self
             .orbital_irreps
             .as_ref()
-            .is_some_and(|irreps| irreps.frame.is_some())
+            .is_some_and(|irreps| irreps.spinors)
             || (self.spinor
                 && self
                     .crystal_point_symmetry
@@ -434,9 +481,9 @@ impl Model {
         ctx: &Context,
         m: usize,
         particles: [usize; 2],
-        one: Buffer<C64>,
-        two: Buffer<C64>,
-        constant: f64,
+        one: Buffer<Complex<R>>,
+        two: Buffer<Complex<R>>,
+        constant: R,
         spinor: bool,
     ) -> Result<Self> {
         let n = if spinor { 2 * m } else { m };
@@ -459,9 +506,9 @@ impl Model {
         ctx: &Context,
         m: usize,
         particles: [usize; 2],
-        one: Buffer<C64>,
-        two: TwoBody,
-        constant: f64,
+        one: Buffer<Complex<R>>,
+        two: TwoBody<R>,
+        constant: R,
         spinor: bool,
     ) -> Result<Self> {
         let n = if spinor { 2 * m } else { m };
@@ -469,7 +516,7 @@ impl Model {
             || two.n() != n
             || (spinor && two.is_packed())
             || particles.iter().any(|p| *p > m)
-            || !constant.is_finite()
+            || !constant.is_finite_value()
         {
             return Err(invalid("invalid molecular model dimensions or occupation"));
         }
@@ -490,7 +537,7 @@ impl Model {
             frame_adapted: false,
             factorized: None,
             spinor_factorized: None,
-            exchange_madelung: 0.,
+            exchange_madelung: R::ZERO,
             two_body_blocking: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
@@ -500,14 +547,14 @@ impl Model {
     pub fn double_factorized(
         ctx: &Context,
         particles: [usize; 2],
-        one: Buffer<C64>,
-        factorized: super::double_factorized::DoubleFactorized,
-        constant: f64,
+        one: Buffer<Complex<R>>,
+        factorized: super::double_factorized::DoubleFactorized<R>,
+        constant: R,
     ) -> Result<Self> {
         let m = factorized.n;
         if one.as_slice().len() != product(&[m, m])?
             || particles.iter().any(|p| *p > m)
-            || !constant.is_finite()
+            || !constant.is_finite_value()
         {
             return Err(invalid("invalid molecular model dimensions or occupation"));
         }
@@ -528,7 +575,7 @@ impl Model {
             frame_adapted: false,
             factorized: Some(std::sync::Arc::new(factorized)),
             spinor_factorized: None,
-            exchange_madelung: 0.,
+            exchange_madelung: R::ZERO,
             two_body_blocking: None,
             _memory: ctx.reserve(product(&[m, m, 64])?)?,
         })
@@ -538,15 +585,15 @@ impl Model {
     pub fn spinor_double_factorized(
         ctx: &Context,
         particles: [usize; 2],
-        one: Buffer<C64>,
-        factorized: super::spinor_factorized::SpinorFactorized,
-        constant: f64,
+        one: Buffer<Complex<R>>,
+        factorized: super::spinor_factorized::SpinorFactorized<R>,
+        constant: R,
     ) -> Result<Self> {
         let n = factorized.n;
         if n % 2 != 0
             || one.as_slice().len() != product(&[n, n])?
             || particles.iter().any(|p| *p > n / 2)
-            || !constant.is_finite()
+            || !constant.is_finite_value()
         {
             return Err(invalid("invalid molecular model dimensions or occupation"));
         }
@@ -567,7 +614,7 @@ impl Model {
             frame_adapted: false,
             factorized: None,
             spinor_factorized: Some(std::sync::Arc::new(factorized)),
-            exchange_madelung: 0.,
+            exchange_madelung: R::ZERO,
             two_body_blocking: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
@@ -583,7 +630,7 @@ impl Model {
         Some(serde_json::json!({
             "representation": "double-factorized",
             "truncation_ev": truncation * mandacaru_math::units::HARTREE_TO_EV,
-            "error_bound_ev": bound * mandacaru_math::units::HARTREE_TO_EV,
+            "error_bound_ev": bound.report() * mandacaru_math::units::HARTREE_TO_EV,
         }))
     }
     /// The name of the two-body representation: `"dense"` or `"double-factorized"`.
@@ -614,13 +661,13 @@ impl Model {
     }
     /// The two-body tensor, for a reader that needs its elements ([`TwoBody::get`],
     /// [`TwoBody::dense`]); refuses a double-factorized model by name rather than densifying it.
-    pub fn two_body(&self, what: &str) -> Result<&TwoBody> {
+    pub fn two_body(&self, what: &str) -> Result<&TwoBody<R>> {
         self.require_dense(what)?;
         Ok(&self.two)
     }
     /// The dense `n^4` tensor as a slice, for a reader that needs one (expanded under a `ctx`
     /// reservation when the tensor is packed); refuses a double-factorized model by name.
-    pub fn dense_two(&self, ctx: &Context, what: &str) -> Result<DenseView<'_>> {
+    pub fn dense_two(&self, ctx: &Context, what: &str) -> Result<DenseView<'_, R>> {
         self.two_body(what)?.dense(ctx)
     }
     /// Frozen core and active subspace of a spinor model by Kramers pairs: pair `k` is the model
@@ -676,13 +723,13 @@ impl Model {
         let mut result = if let Some(factorized) = &self.spinor_factorized {
             for part in factorized.pairings() {
                 let leaf = &part.matrix;
-                let trace: f64 = core.iter().map(|&i| leaf[(i, i)].re).sum();
-                let exchange: f64 = core
+                let trace: R = core.iter().map(|&i| leaf[(i, i)].re).sum();
+                let exchange: R = core
                     .iter()
                     .flat_map(|&i| core.iter().map(move |&j| (i, j)))
                     .map(|(i, j)| leaf[(i, j)].norm_sqr())
                     .sum();
-                constant += 0.5 * part.sign * (trace * trace - exchange);
+                constant += R::constant(0.5) * part.sign * (trace * trace - exchange);
                 for (a, &p) in slots.iter().enumerate() {
                     for (b, &q) in slots.iter().enumerate() {
                         let mut value = leaf[(p, q)] * trace;
@@ -706,7 +753,7 @@ impl Model {
             let g = |p: usize, q: usize, r: usize, s: usize| two.get(p, q, r, s);
             for &i in &core {
                 for &j in &core {
-                    constant += 0.5 * (g(i, j, i, j) - g(i, j, j, i)).re;
+                    constant += R::constant(0.5) * (g(i, j, i, j) - g(i, j, j, i)).re;
                 }
             }
             for (a, &p) in slots.iter().enumerate() {
@@ -714,7 +761,7 @@ impl Model {
                     one.as_mut_slice()[a * size + b] += core
                         .iter()
                         .map(|&i| g(p, i, q, i) - g(p, i, i, q))
-                        .sum::<C64>();
+                        .sum::<Complex<R>>();
                 }
             }
             let reduced = two.select(ctx, &slots)?;
@@ -775,10 +822,11 @@ impl Model {
         let h = |p, q| self.one.as_slice()[p * m + q];
         let g = |p, q, r, s| two.get(p, q, r, s);
         let mut constant = self.constant;
+        let two_electrons = R::constant(2.);
         for &i in frozen {
-            constant += 2. * h(i, i).re;
+            constant += two_electrons * h(i, i).re;
             for &j in frozen {
-                constant += (2. * g(i, j, i, j) - g(i, j, j, i)).re;
+                constant += (g(i, j, i, j) * two_electrons - g(i, j, j, i)).re;
             }
         }
         let mut one = ctx.allocate(product(&[n, n])?)?;
@@ -787,8 +835,8 @@ impl Model {
                 one.as_mut_slice()[a * n + b] = h(p, q)
                     + frozen
                         .iter()
-                        .map(|&i| 2. * g(p, i, q, i) - g(p, i, i, q))
-                        .sum::<C64>();
+                        .map(|&i| g(p, i, q, i) * two_electrons - g(p, i, i, q))
+                        .sum::<Complex<R>>();
             }
         }
         let reduced = two.select(ctx, active)?;
@@ -848,7 +896,7 @@ impl Model {
             particles,
             one: ctx.allocate(0)?,
             two: TwoBody::empty(ctx)?,
-            constant: 0.,
+            constant: R::ZERO,
             spinor: false,
             orbital_indices: (0..m).collect(),
             frozen_indices: vec![],
@@ -860,13 +908,13 @@ impl Model {
             frame_adapted: false,
             factorized: None,
             spinor_factorized: None,
-            exchange_madelung: 0.,
+            exchange_madelung: R::ZERO,
             two_body_blocking: None,
             _memory: ctx.reserve(64)?,
         })
     }
     /// The second-quantized terms of the model, as a list ([`Self::visit_fermion_terms`] collected).
-    pub fn fermion_terms(&self) -> Result<Vec<(Vec<(usize, bool)>, C64)>> {
+    pub fn fermion_terms(&self) -> Result<Vec<(Vec<(usize, bool)>, Complex<R>)>> {
         let mut out = Vec::new();
         self.visit_fermion_terms(|ladders, coefficient| {
             out.push((ladders.to_vec(), coefficient));
@@ -881,26 +929,28 @@ impl Model {
     /// only the distinct Pauli strings. A refusal of `visit` ends the walk.
     pub fn visit_fermion_terms(
         &self,
-        mut visit: impl FnMut(&[(usize, bool)], C64) -> Result<()>,
+        mut visit: impl FnMut(&[(usize, bool)], Complex<R>) -> Result<()>,
     ) -> Result<()> {
         if let Some(factorized) = &self.spinor_factorized {
-            visit(&[], C64::new(self.constant, 0.))?;
+            visit(&[], Complex::new(self.constant, R::ZERO))?;
             let n = 2 * self.m;
             let pairings: Vec<_> = factorized.pairings().collect();
+            let negligible = negligible_term::<R>();
+            let half = R::constant(0.5);
             for p in 0..n {
                 for q in 0..n {
                     let h = self.one.as_slice()[p * n + q];
-                    if h.norm() > 1e-12 {
+                    if h.re.hyp(h.im) > negligible {
                         visit(&[(p, true), (q, false)], h)?;
                     }
                     for r in 0..n {
                         for s in 0..n {
-                            let g: C64 = pairings
+                            let g: Complex<R> = pairings
                                 .iter()
                                 .map(|part| part.matrix[(p, r)] * part.matrix[(q, s)] * part.sign)
                                 .sum();
-                            if g.norm() > 1e-12 {
-                                visit(&[(p, true), (q, true), (s, false), (r, false)], 0.5 * g)?;
+                            if g.re.hyp(g.im) > negligible {
+                                visit(&[(p, true), (q, true), (s, false), (r, false)], g * half)?;
                             }
                         }
                     }
@@ -935,17 +985,18 @@ impl Model {
     /// `(p, q)` and the two-body terms `(p, q, r, s)` over `r` and `s`.
     fn visit_dense_row(
         &self,
-        two: &TwoBody,
+        two: &TwoBody<R>,
         row: usize,
-        visit: &mut impl FnMut(&[(usize, bool)], C64) -> Result<()>,
+        visit: &mut impl FnMut(&[(usize, bool)], Complex<R>) -> Result<()>,
     ) -> Result<()> {
         if row == 0 {
-            return visit(&[], C64::new(self.constant, 0.));
+            return visit(&[], Complex::new(self.constant, R::ZERO));
         }
         let n = if self.spinor { 2 * self.m } else { self.m };
         let (p, q) = ((row - 1) / n, (row - 1) % n);
+        let negligible = negligible_term::<R>();
         let h = self.one.as_slice()[p * n + q];
-        if h.norm() > 1e-12 {
+        if h.re.hyp(h.im) > negligible {
             for spin in 0..if self.spinor { 1 } else { 2 } {
                 visit(&[(p + spin * n, true), (q + spin * n, false)], h)?;
             }
@@ -953,7 +1004,7 @@ impl Model {
         for r in 0..n {
             for s in 0..n {
                 let g = two.get(p, q, r, s);
-                if g.norm() > 1e-12 {
+                if g.re.hyp(g.im) > negligible {
                     for alpha in 0..if self.spinor { 1 } else { 2 } {
                         for beta in 0..if self.spinor { 1 } else { 2 } {
                             visit(
@@ -963,7 +1014,7 @@ impl Model {
                                     (s + beta * n, false),
                                     (r + alpha * n, false),
                                 ],
-                                0.5 * g,
+                                g * R::constant(0.5),
                             )?;
                         }
                     }
@@ -972,7 +1023,7 @@ impl Model {
         }
         Ok(())
     }
-    pub fn operator(&self, ctx: &Context, mapping: &str) -> Result<Operator> {
+    pub fn operator(&self, ctx: &Context, mapping: &str) -> Result<Operator<R>> {
         if self.spinor && mapping == "parity_reduced" {
             return Err(invalid("GHF spinors do not have a fixed alpha parity"));
         }
@@ -993,10 +1044,10 @@ impl Model {
         // context's lanes and feeds the shards of the builders on lanes, each shard the terms of
         // its strings in the order of the rows ([`Self::feed`]).
         let n = encoding.n_qubits();
-        let monomials = encoding.monomials(ctx)?;
+        let monomials = encoding.monomials::<R>(ctx)?;
         let two = self.two_body("the fermion term list")?;
-        let mut whole = OperatorBuilder::new(ctx, n)?;
-        let mut one_body = OperatorBuilder::new(ctx, n)?;
+        let mut whole = OperatorBuilder::<R>::new(ctx, n)?;
+        let mut one_body = OperatorBuilder::<R>::new(ctx, n)?;
         let mut shards: Vec<_> = whole
             .shards_mut()
             .iter_mut()
@@ -1024,7 +1075,7 @@ impl Model {
         let mut operator = whole.finish()?;
         let one_body = one_body.finish()?;
         drop(merging);
-        let mut two_body = OperatorBuilder::new(ctx, n)?;
+        let mut two_body = OperatorBuilder::<R>::new(ctx, n)?;
         let mut shards: Vec<_> = two_body.shards_mut().iter_mut().collect();
         self.feed(
             ctx,
@@ -1064,14 +1115,14 @@ impl Model {
     fn feed<S: Send>(
         &self,
         ctx: &Context,
-        two: &TwoBody,
-        monomials: &Monomials<'_>,
+        two: &TwoBody<R>,
+        monomials: &Monomials<'_, R>,
         two_body_only: bool,
         shards: &mut [S],
         index: impl Fn(&S) -> usize + Sync,
-        take: impl Fn(&mut S, &[(Term, bool)]) -> Result<()> + Sync,
+        take: impl Fn(&mut S, &[(Term<R>, bool)]) -> Result<()> + Sync,
     ) -> Result<()> {
-        let mut named = [false; OperatorBuilder::SHARDS];
+        let mut named = [false; OPERATOR_SHARDS];
         for state in shards.iter() {
             match named.get_mut(index(state)) {
                 Some(seen) if !*seen => *seen = true,
@@ -1083,7 +1134,7 @@ impl Model {
         }
         let rows = self.dense_rows();
         let widest = (0..rows).map(|row| self.dense_row_terms(row)).max();
-        let per_row = product(&[widest.unwrap_or(1), size_of::<(Term, bool)>()])?;
+        let per_row = product(&[widest.unwrap_or(1), size_of::<(Term<R>, bool)>()])?;
         let mut next = 0;
         while next < rows {
             let left = rows - next;
@@ -1115,13 +1166,13 @@ impl Model {
     fn map_row(
         &self,
         ctx: &Context,
-        two: &TwoBody,
-        monomials: &Monomials<'_>,
+        two: &TwoBody<R>,
+        monomials: &Monomials<'_, R>,
         row: usize,
         two_body_only: bool,
-    ) -> Result<MappedRow> {
+    ) -> Result<MappedRow<R>> {
         let bound = self.dense_row_terms(row);
-        let mut memory = ctx.reserve(product(&[bound, size_of::<(Term, bool)>()])?)?;
+        let mut memory = ctx.reserve(product(&[bound, size_of::<(Term<R>, bool)>()])?)?;
         let mut terms = Vec::new();
         terms
             .try_reserve_exact(bound)
@@ -1152,10 +1203,10 @@ impl Model {
             Ok(())
         })?;
         terms.shrink_to_fit();
-        let bytes = product(&[terms.len(), size_of::<(Term, bool)>()])?;
+        let bytes = product(&[terms.len(), size_of::<(Term<R>, bool)>()])?;
         memory.shrink_to(bytes)?;
         // Grouped by shard, stably: the order of the visit inside a shard is what fixes the sums.
-        let shards = OperatorBuilder::SHARDS;
+        let shards = OPERATOR_SHARDS;
         let mut starts = vec![0usize; shards + 1];
         for (term, _) in &terms {
             starts[OperatorBuilder::shard_of(term) + 1] += 1;
@@ -1198,17 +1249,28 @@ impl Model {
         if chars.len() != m {
             return false;
         }
+        // The characters are a label table of the point group, rounded once into the scalar of
+        // the model; an element counts as nonzero above 1e-8 Hartree as entered, and never below
+        // 64 rounding units of the scalar.
+        let chars: Vec<Complex<R>> = chars
+            .iter()
+            .map(|c| Complex::new(R::constant(c.re), R::constant(c.im)))
+            .collect();
+        let element = raised_tolerance::<R>(1e-8, 64);
+        let character = R::constant(1e-4);
+        let unity = Complex::new(R::ONE, R::ZERO);
+        let magnitude = |v: Complex<R>| v.re.hyp(v.im);
         let one = self.one.as_slice();
         for p in 0..m {
             for q in 0..m {
-                if one[p * m + q].norm() > 1e-8
-                    && (chars[p].conj() * chars[q] - C64::new(1., 0.)).norm() > 1e-4
+                if magnitude(one[p * m + q]) > element
+                    && magnitude(chars[p].conj() * chars[q] - unity) > character
                 {
                     return false;
                 }
             }
         }
-        let leaves: Option<Vec<(f64, DMatrix<C64>)>> = if let Some(df) = &self.factorized {
+        let leaves: Option<Vec<(R, DMatrix<Complex<R>>)>> = if let Some(df) = &self.factorized {
             Some(df.pairings().map(|p| (p.sign, p.matrix)).collect())
         } else {
             self.spinor_factorized
@@ -1220,15 +1282,14 @@ impl Model {
                 for r in 0..m {
                     for q in 0..m {
                         for s in 0..m {
-                            let val: C64 = leaves
+                            let val: Complex<R> = leaves
                                 .iter()
                                 .map(|(sign, mat)| mat[(p, r)] * mat[(q, s)] * *sign)
                                 .sum();
-                            if val.norm() > 1e-8
-                                && (chars[p].conj() * chars[q].conj() * chars[r] * chars[s]
-                                    - C64::new(1., 0.))
-                                .norm()
-                                    > 1e-4
+                            if magnitude(val) > element
+                                && magnitude(
+                                    chars[p].conj() * chars[q].conj() * chars[r] * chars[s] - unity,
+                                ) > character
                             {
                                 return false;
                             }
@@ -1246,11 +1307,10 @@ impl Model {
             for q in 0..m {
                 for r in 0..m {
                     for s in 0..m {
-                        if two.get(p, q, r, s).norm() > 1e-8
-                            && (chars[p].conj() * chars[q].conj() * chars[r] * chars[s]
-                                - C64::new(1., 0.))
-                            .norm()
-                                > 1e-4
+                        if magnitude(two.get(p, q, r, s)) > element
+                            && magnitude(
+                                chars[p].conj() * chars[q].conj() * chars[r] * chars[s] - unity,
+                            ) > character
                         {
                             return false;
                         }

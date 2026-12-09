@@ -31,9 +31,11 @@ pub mod numpy_rules;
 pub mod partial_charges;
 pub mod peaks;
 pub mod pivoted_cholesky;
+#[doc(hidden)]
+pub mod plane;
 pub mod projection;
-mod projection_f32;
 pub mod propagator;
+pub mod pulay;
 pub mod radial;
 pub mod random;
 pub mod reciprocal;
@@ -67,7 +69,7 @@ pub use context::{
     default_threads, hardware_threads, share_node_threads, worker_threads, Buffer, Context, Layout,
     Lazy, Level, Reclaim, Reservation,
 };
-pub use gemm::Real;
+pub use gemm::{raised_tolerance, running_sum, Accumulator, Real};
 pub use geometry::Geometry;
 pub use index::Grid;
 /// The float32 accelerator (Metal), whose device the [`Context`] hands to the kernels above.

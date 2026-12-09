@@ -16,7 +16,7 @@ def hydrogen(tmp_path=None, **options):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
     atoms.center()
     settings = dict(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "DZP"},
-                    grid_spacing=0.3)
+                    grid_spacing=0.4)
     settings.update(options)
     if tmp_path is not None:
         settings["txt"] = str(tmp_path / "run.log")
@@ -24,8 +24,16 @@ def hydrogen(tmp_path=None, **options):
     return atoms
 
 
-def test_singlets_triplets_and_both_approximations():
+@pytest.fixture(scope="module")
+def h2_lda():
+    """One H2 LDA calculation on PAW-LCAO DZP, whose SCF the plain-run tests below share."""
     atoms = hydrogen()
+    atoms.get_potential_energy()
+    return atoms
+
+
+def test_singlets_triplets_and_both_approximations(h2_lda):
+    atoms = h2_lda
     singlets = atoms.calc.get_excitations(3)
     assert len(singlets) >= 3 and singlets.requested == 3
     assert np.all(np.diff(singlets.energies) >= 0) and singlets.energies[0] > 0
@@ -41,16 +49,16 @@ def test_singlets_triplets_and_both_approximations():
     assert abs(float(np.sum(plus * minus)) - 1) < 1e-10
 
 
-def test_the_independent_kernel_gives_the_orbital_energy_differences():
-    atoms = hydrogen()
+def test_the_independent_kernel_gives_the_orbital_energy_differences(h2_lda):
+    atoms = h2_lda
     bare = atoms.calc.get_excitations(1, kernel="independent")
     levels = atoms.calc.get_eigenvalues()
     occupied = bare.occupied[0]
     assert abs(bare.energies[0] - (levels[occupied] - levels[occupied - 1])) < 1e-8
 
 
-def test_unknown_names_raise_value_errors_listing_the_choices():
-    atoms = hydrogen()
+def test_unknown_names_raise_value_errors_listing_the_choices(h2_lda):
+    atoms = h2_lda
     with pytest.raises(ValueError, match="casida"):
         atoms.calc.get_excitations(1, approximation="rpa")
     with pytest.raises(ValueError, match="triplet"):
@@ -88,16 +96,13 @@ def test_spinor_rvv10_excitations_run_and_match_collinear_roots():
     ).calc.get_excitations(4, approximation="casida")
     assert spinor.spin == "spinor" and spinor.functional == "pbe+rvv10"
     assert len(spinor) >= 4 and spinor.energies[0] > 0
-    singlet = hydrogen(
+    collinear = hydrogen(
         xc="pbe+rvv10",
         paw_dataset="pbe-sr",
         basis={"name": "PAW-LCAO", "size": "SZ"},
-    ).calc.get_excitations(1, approximation="casida", spin="singlet")
-    triplet = hydrogen(
-        xc="pbe+rvv10",
-        paw_dataset="pbe-sr",
-        basis={"name": "PAW-LCAO", "size": "SZ"},
-    ).calc.get_excitations(1, approximation="casida", spin="triplet")
+    ).calc
+    singlet = collinear.get_excitations(1, approximation="casida", spin="singlet")
+    triplet = collinear.get_excitations(1, approximation="casida", spin="triplet")
     # pbe-fr vs pbe-sr on H2 differs by ~2 meV from scalar- vs Dirac-relativistic H datasets
     # (exact same-dataset spinor == collinear kernel parity to 1e-11 is gated in mandacaru-models).
     assert abs(spinor.energies[0] - triplet.energies[0]) < 5e-3
@@ -115,16 +120,13 @@ def test_spinor_r2scan_excitations_run_and_match_collinear_roots():
     assert spinor.spin == "spinor" and spinor.functional == "r2scan"
     assert len(spinor) >= 4 and spinor.energies[0] > 0
     assert np.ptp(spinor.energies[:3]) < 1e-5
-    singlet = hydrogen(
+    collinear = hydrogen(
         xc="r2scan",
         paw_dataset="pbe-sr",
         basis={"name": "PAW-LCAO", "size": "SZ"},
-    ).calc.get_excitations(1, approximation="casida", spin="singlet")
-    triplet = hydrogen(
-        xc="r2scan",
-        paw_dataset="pbe-sr",
-        basis={"name": "PAW-LCAO", "size": "SZ"},
-    ).calc.get_excitations(1, approximation="casida", spin="triplet")
+    ).calc
+    singlet = collinear.get_excitations(1, approximation="casida", spin="singlet")
+    triplet = collinear.get_excitations(1, approximation="casida", spin="triplet")
     assert abs(spinor.energies[0] - triplet.energies[0]) < 5e-3
     assert abs(spinor.energies[3] - singlet.energies[0]) < 5e-3
 
@@ -166,11 +168,6 @@ def test_an_open_shell_gives_spin_conserving_roots_with_their_spin_contamination
     assert occupied.shape == empty.shape
 
 
-def test_the_meta_gga_runs_through_the_same_request():
-    found = hydrogen(xc="r2scan").calc.get_excitations(2, approximation="casida")
-    assert found.energies[0] > 0 and found.functional == "r2scan"
-
-
 def test_kohn_sham_and_hartree_fock_run_on_an_element_beyond_neon():
     """Sodium's frozen core is a closed 1s shell, but of an element past Z = 10: its Hartree-Fock
     exchange with the valence comes from the dataset's stored core states, so
@@ -198,7 +195,7 @@ def test_a_crystal_has_bethe_salpeter_excitons(tmp_path):
                                    [3.7 * bohr, 4.0 * bohr, 4.0 * bohr]],
                   cell=[6.0 * bohr, 8.0 * bohr, 8.0 * bohr], pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.4 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
+                           grid_spacing=0.8 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
                            smearing={"method": "fermi-dirac", "width": 0.01}, trace=False,
                            txt=str(tmp_path / "run.log"))
     view = atoms.calc.get_excitations(1)  # SZ H2 has two bands: one transition
@@ -235,7 +232,7 @@ def test_a_spin_polarized_crystal_has_the_singlet_and_the_triplet_exciton():
                                        [3.7 * bohr, 4.0 * bohr, 4.0 * bohr]],
                       cell=[6.0 * bohr, 8.0 * bohr, 8.0 * bohr], pbc=True)
         atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                               grid_spacing=0.4 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
+                               grid_spacing=0.8 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
                                smearing={"method": "fermi-dirac", "width": 0.01}, trace=False,
                                **options)
         return atoms
@@ -261,7 +258,7 @@ def test_a_crystal_has_the_coupling_form_of_the_bethe_salpeter_equation():
                                    [3.7 * bohr, 4.0 * bohr, 4.0 * bohr]],
                   cell=[6.0 * bohr, 8.0 * bohr, 8.0 * bohr], pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.4 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
+                           grid_spacing=0.8 * bohr, kpts={"size": (1, 1, 1), "gamma": True},
                            smearing={"method": "fermi-dirac", "width": 0.01}, trace=False)
     tda = atoms.calc.get_excitations(1)
     full = atoms.calc.get_excitations(1, approximation="casida")
@@ -348,15 +345,12 @@ def test_a_hartree_fock_reference_has_cis_and_tdhf_excited_states(tmp_path):
 
 def test_hubbard_u_reaches_the_excited_state():
     """hubbard_u on method="dft": the excited state is the +U reference's, and its
-    forces run (gated in Rust on copper's 3d shell)."""
-    hydride = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3)
-    hydride.center()
-    settings = dict(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                    grid_spacing=0.4, hubbard_u={"Cu": {"l": "d", "U": 4.0, "J": 1.0}})
-    ground = hydride.copy()
-    ground.calc = Mandacaru(**settings)
+    forces run (gated in Rust on copper's 3d shell). The carrier of the route is the 1s shell
+    of H2, the cheapest shell the option takes (CuH cost 3.7 s of this test)."""
+    settings = dict(hubbard_u={"H": {"l": "s", "U": 2.0}})
+    ground = hydrogen(**settings)
     omega = ground.calc.get_excitations(1, tolerance=1e-9).energies[0]
-    hydride.calc = Mandacaru(**settings, excited_state={"root": 0})
+    hydride = hydrogen(**settings, excited_state={"root": 0})
     assert abs(hydride.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-6
     assert hydride.get_forces().shape == (2, 3)
 
@@ -366,7 +360,9 @@ def test_r2scan_reaches_the_excited_state():
     the bond, the lowest singlet of H2 being antibonding (the force is gated against the energy
     in Rust on the library's LiH, the current-density term included)."""
     ground = hydrogen(xc="r2scan")
-    omega = ground.calc.get_excitations(1, tolerance=1e-9).energies[0]
+    roots = ground.calc.get_excitations(1, tolerance=1e-9)
+    assert roots.functional == "r2scan"
+    omega = roots.energies[0]
     excited = hydrogen(xc="r2scan", excited_state={"root": 0})
     assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-6
     assert excited.get_forces()[1, 2] > 1.0
@@ -425,7 +421,7 @@ def test_a_spin_orbit_dataset_reaches_the_excited_state():
 def test_spinor_rvv10_and_r2scan_have_excited_state_forces(xc):
     """Spinor ``excited_state=`` forces run cleanly for ``pbe+rvv10`` and ``r2scan``,
     giving finite, antisymmetric dimer forces with positive excitation energy."""
-    excited = hydrogen(xc=xc, paw_dataset="pbe-fr", grid_spacing=0.5,
+    excited = hydrogen(xc=xc, paw_dataset="pbe-fr", grid_spacing=0.7,
                        excited_state={"root": 3})
     energy = excited.get_potential_energy()
     assert np.isfinite(energy)

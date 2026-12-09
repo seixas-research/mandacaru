@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn solution_dict<'py, T: Scalar>(
+pub(super) fn solution_dict<'py, T: Scalar + numpy::Element>(
     py: Python<'py>,
     result: mandacaru_quantum::SolveResult<T>,
 ) -> PyResult<Bound<'py, PyDict>>
@@ -28,7 +28,7 @@ where
     out.set_item(
         "hessian",
         match result.hessian {
-            Some(h) => Some(array(py, &[operators, operators], reported(&h))?),
+            Some(h) => Some(array(py, &[operators, operators], h)?),
             None => None,
         },
     )?;

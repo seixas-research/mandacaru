@@ -11,16 +11,18 @@ use super::{
     meta,
     response::stationary_eigenstates_complex,
     response::stationary_eigenstates_real,
+    response::{rounded, widened},
     spinor::Spinors,
     Channel, ExcitationSymmetry, Excitations, Operator, Request, Spin, Transition,
 };
+use crate::real::MolecularReal;
 use crate::{
     dft,
     integrals::Eri,
     multipoles::{gradient_integrals, position_integrals},
     scf, spinor_dft, MeanField, MolecularIntegrals,
 };
-use mandacaru_math::{fft::Poisson, product, Buffer, Result, C64};
+use mandacaru_math::{fft::Poisson, product, raised_tolerance, Buffer, Result, C64};
 use mandacaru_models::{
     noncollinear,
     noncollinear_xc::SpinorMetaKernel,
@@ -30,30 +32,35 @@ use mandacaru_models::{
     xc_kernel::{Kernel as SemilocalKernel, NoncollinearKernel},
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 const OCC_DIFF_TOL: f64 = 1e-12;
 const GAP_TOL: f64 = 1e-6;
 
 #[derive(Clone, Copy)]
-struct Pair {
+struct Pair<R = f64> {
     i: usize,
     a: usize,
-    weight: f64,
-    gap: f64,
+    weight: R,
+    gap: R,
 }
 
-fn collect_pairs(energies: &[f64], occs: &[f64]) -> Vec<Pair> {
+fn collect_pairs<R: MolecularReal>(energies: &[R], occs: &[R]) -> Vec<Pair<R>> {
     let m = energies.len();
     let mut pairs = Vec::new();
+    let (occupation_floor, gap_floor) = (
+        R::constant(OCC_DIFF_TOL),
+        raised_tolerance::<R>(GAP_TOL, 64),
+    );
     for i in 0..m {
         for a in 0..m {
             let df = occs[i] - occs[a];
             let gap = energies[a] - energies[i];
-            if df > OCC_DIFF_TOL && gap > GAP_TOL {
+            if df > occupation_floor && gap > gap_floor {
                 pairs.push(Pair {
                     i,
                     a,
-                    weight: df.sqrt(),
+                    weight: df.root(),
                     gap,
                 });
             }
@@ -62,38 +69,38 @@ fn collect_pairs(energies: &[f64], occs: &[f64]) -> Vec<Pair> {
     pairs
 }
 
-struct CollinearChannel {
-    orbitals: DMatrix<f64>,
-    energies: Vec<f64>,
-    pairs: Vec<Pair>,
+struct CollinearChannel<R: MolecularReal = f64> {
+    orbitals: DMatrix<R>,
+    energies: Vec<R>,
+    pairs: Vec<Pair<R>>,
     offset: usize,
-    samples: Option<Buffer<f64>>,
-    gradients: Option<Buffer<f64>>,
+    samples: Option<Buffer<R>>,
+    gradients: Option<Buffer<R>>,
 }
 
-struct EnsembleCollinear<'a> {
-    integrals: &'a MolecularIntegrals,
+struct EnsembleCollinear<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
     spin: Spin,
     coupling: Coupling,
-    channels: Vec<CollinearChannel>,
-    delta: Vec<f64>,
+    channels: Vec<CollinearChannel<R>>,
+    delta: Vec<R>,
     poisson: bool,
-    xc: Option<SemilocalKernel>,
+    xc: Option<SemilocalKernel<R>>,
     nonlocal: Option<nonlocal::Reference>,
-    meta_kernel: Option<mandacaru_models::xc_kernel::MetaKernel>,
-    eri: Option<std::sync::Arc<Eri>>,
+    meta_kernel: Option<mandacaru_models::xc_kernel::MetaKernel<R>>,
+    eri: Option<std::sync::Arc<Eri<R>>>,
     factor_coulomb: bool,
-    exchange: f64,
+    exchange: R,
     polarization: Option<crate::paw::SphereKernels>,
-    pairs: Vec<(f64, DMatrix<f64>)>,
-    ao_samples: Option<Buffer<f64>>,
-    lanes: Lanes,
+    pairs: Vec<(f64, DMatrix<R>)>,
+    ao_samples: Option<Buffer<R>>,
+    lanes: Lanes<R>,
 }
 
-impl<'a> EnsembleCollinear<'a> {
+impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
     fn new(
-        integrals: &'a MolecularIntegrals,
-        reference: &MeanField,
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
         request: &Request,
     ) -> Result<Self> {
         let unrestricted = reference.method == SpinRep::Unrestricted;
@@ -189,7 +196,7 @@ impl<'a> EnsembleCollinear<'a> {
         let mut meta_kernel = None;
         let mut eri = None;
         let mut factor_coulomb = false;
-        let mut exchange = 0.;
+        let mut exchange = R::ZERO;
         let mut polarization = None;
         let singlet = spin == Spin::Singlet;
         let poisson = request.coupling != Coupling::Independent && (singlet || unrestricted);
@@ -229,18 +236,19 @@ impl<'a> EnsembleCollinear<'a> {
                         }
                         if let Some(scr) = screening.take() {
                             eri = Some(scr.eri.clone());
-                            exchange = scr.fraction;
+                            exchange = R::constant(scr.fraction);
                             if let Some(terms) = scr.spin.as_ref() {
+                                // The spheres' polarization functional is held in float64.
                                 if unrestricted {
-                                    let d0 = reference.densities[0].map(|z| z.re);
-                                    let d1 = reference.densities[1].map(|z| z.re);
+                                    let d0 = reference.densities[0].map(|z| z.re.report());
+                                    let d1 = reference.densities[1].map(|z| z.re.report());
                                     polarization = Some(terms.polarization_kernel(
                                         &integrals.context,
                                         &d0,
                                         &d1,
                                     )?);
                                 } else if !singlet {
-                                    let d = reference.densities[0].map(|z| z.re);
+                                    let d = reference.densities[0].map(|z| z.re.report());
                                     polarization = Some(terms.polarization_kernel(
                                         &integrals.context,
                                         &d,
@@ -258,12 +266,12 @@ impl<'a> EnsembleCollinear<'a> {
                     }
                 }
                 (None, _) => {
-                    eri = Some(integrals.eri()?);
+                    eri = Some(R::whole_eri(integrals)?);
                     factor_coulomb = singlet || unrestricted;
                     exchange = if request.coupling == Coupling::Adiabatic {
-                        1.
+                        R::ONE
                     } else {
-                        0.
+                        R::ZERO
                     };
                 }
                 _ => return Err(invalid("a Kohn-Sham reference returned no grid fields")),
@@ -283,7 +291,7 @@ impl<'a> EnsembleCollinear<'a> {
                 let id = DMatrix::identity(m, m);
                 paw.pairs
                     .iter()
-                    .map(|(w, b)| (w, b.block(&id, &id)))
+                    .map(|(w, b)| (w, rounded::<R>(b.block(&id, &id))))
                     .collect()
             } else {
                 vec![]
@@ -312,7 +320,7 @@ impl<'a> EnsembleCollinear<'a> {
         })
     }
 
-    fn ao_density_change(&self, col: &[f64], s: usize, antisymmetric: bool) -> DMatrix<f64> {
+    fn ao_density_change(&self, col: &[R], s: usize, antisymmetric: bool) -> DMatrix<R> {
         let ch = &self.channels[s];
         let m = ch.orbitals.nrows();
         let mut y_mo = DMatrix::zeros(m, m);
@@ -329,22 +337,26 @@ impl<'a> EnsembleCollinear<'a> {
 
     fn grid_fock_change(
         &self,
-        dd: &[DMatrix<f64>],
-        lane: &mut GridLane,
-    ) -> Result<Vec<DMatrix<f64>>> {
+        dd: &[DMatrix<R>],
+        lane: &mut GridLane<R>,
+    ) -> Result<Vec<DMatrix<R>>> {
         let m = self.integrals.m();
         let n = self.integrals.grid.index.points();
-        let dv = self.integrals.grid.index.dv();
+        let dv = R::constant(self.integrals.grid.index.dv());
         let ao_samples = self
             .ao_samples
             .as_ref()
             .ok_or_else(|| invalid("missing AO samples for grid kernel"))?;
         let (up, down) = lane.densities.as_mut_slice().split_at_mut(n);
         if dd.len() == 1 {
-            let sign = if self.spin == Spin::Singlet { 1. } else { -1. };
+            let sign = if self.spin == Spin::Singlet {
+                R::ONE
+            } else {
+                -R::ONE
+            };
             fill_grid_density(ao_samples.as_slice(), n, m, &dd[0], up);
             for (d, u) in down.iter_mut().zip(up.iter()) {
-                *d = sign * u;
+                *d = sign * *u;
             }
         } else {
             fill_grid_density(ao_samples.as_slice(), n, m, &dd[0], up);
@@ -364,7 +376,7 @@ impl<'a> EnsembleCollinear<'a> {
         Ok(out)
     }
 
-    fn apply_symmetric(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply_symmetric(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
         if self.coupling == Coupling::Independent {
             return Ok(out);
@@ -377,10 +389,10 @@ impl<'a> EnsembleCollinear<'a> {
         };
         for c in 0..block.ncols() {
             let col = block.column(c);
-            let dd: Vec<DMatrix<f64>> = (0..self.channels.len())
+            let dd: Vec<DMatrix<R>> = (0..self.channels.len())
                 .map(|s| self.ao_density_change(col.as_slice(), s, false))
                 .collect();
-            let mut f1 = vec![DMatrix::<f64>::zeros(m, m); self.channels.len()];
+            let mut f1 = vec![DMatrix::<R>::zeros(m, m); self.channels.len()];
             if self.poisson || self.xc.is_some() || self.meta_kernel.is_some() {
                 let grid_f1 =
                     self.lanes
@@ -396,21 +408,21 @@ impl<'a> EnsembleCollinear<'a> {
             }
             if self.poisson && !self.pairs.is_empty() {
                 let tot = if dd.len() == 1 {
-                    &dd[0] * 2.
+                    &dd[0] * R::constant(2.)
                 } else {
                     &dd[0] + &dd[1]
                 };
                 for (w, mat) in &self.pairs {
                     let val = mat.dot(&tot);
                     for f in &mut f1 {
-                        *f += mat * (*w * val);
+                        *f += mat * (R::constant(*w) * val);
                     }
                 }
             }
             if let Some(eri) = &self.eri {
                 let tot = if dd.len() == 1 {
                     if self.spin == Spin::Singlet {
-                        &dd[0] * 2.
+                        &dd[0] * R::constant(2.)
                     } else {
                         DMatrix::zeros(m, m)
                     }
@@ -418,16 +430,16 @@ impl<'a> EnsembleCollinear<'a> {
                     &dd[0] + &dd[1]
                 };
                 if self.factor_coulomb {
-                    let tot_c = tot.map(|v| C64::new(v, 0.));
+                    let tot_c = tot.map(|v| Complex::new(v, R::ZERO));
                     let (j, _) = scf::jk(eri, m, &tot_c);
                     let jr = j.map(|v| v.re);
                     for f in &mut f1 {
                         *f += &jr;
                     }
                 }
-                if self.exchange != 0. {
+                if self.exchange != R::ZERO {
                     for (s, d) in dd.iter().enumerate() {
-                        let dc = d.map(|v| C64::new(v, 0.));
+                        let dc = d.map(|v| Complex::new(v, R::ZERO));
                         let (_, k) = scf::jk(eri, m, &dc);
                         f1[s] -= k.map(|v| v.re * self.exchange);
                     }
@@ -439,10 +451,11 @@ impl<'a> EnsembleCollinear<'a> {
                 } else {
                     (dd[0].clone(), dd[1].clone())
                 };
-                let [u0, u1] = pol.apply(&d0, &d1)?;
-                f1[0] -= u0 * self.exchange;
+                // The spheres' polarization functional is held in float64.
+                let [u0, u1] = pol.apply(&widened(&d0), &widened(&d1))?;
+                f1[0] -= rounded::<R>(u0) * self.exchange;
                 if dd.len() == 2 {
-                    f1[1] -= u1 * self.exchange;
+                    f1[1] -= rounded::<R>(u1) * self.exchange;
                 }
             }
             for (s, ch) in self.channels.iter().enumerate() {
@@ -455,9 +468,9 @@ impl<'a> EnsembleCollinear<'a> {
         Ok(out)
     }
 
-    fn apply_antisymmetric(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply_antisymmetric(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
-        if self.coupling != Coupling::Adiabatic || self.exchange == 0. {
+        if self.coupling != Coupling::Adiabatic || self.exchange == R::ZERO {
             return Ok(out);
         }
         let m = self.integrals.m();
@@ -466,7 +479,7 @@ impl<'a> EnsembleCollinear<'a> {
                 let col = block.column(c);
                 for (s, ch) in self.channels.iter().enumerate() {
                     let dd_anti = self.ao_density_change(col.as_slice(), s, true);
-                    let dc = dd_anti.map(|v| C64::new(v, 0.));
+                    let dc = dd_anti.map(|v| Complex::new(v, R::ZERO));
                     let (_, k) = scf::jk(eri, m, &dc);
                     let f1 = k.map(|v| -v.re * self.exchange);
                     let mo = ch.orbitals.transpose() * f1 * &ch.orbitals;
@@ -480,50 +493,61 @@ impl<'a> EnsembleCollinear<'a> {
     }
 }
 
-impl Operator for EnsembleCollinear<'_> {
+impl<R: MolecularReal> Operator<R> for EnsembleCollinear<'_, R> {
     fn dimension(&self) -> usize {
         self.delta.len()
     }
-    fn delta(&self) -> &[f64] {
+    fn delta(&self) -> &[R] {
         &self.delta
     }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
             self.apply_symmetric(block)?,
         ))
     }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
             self.apply_antisymmetric(block)?,
         ))
     }
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let sym = self.apply_symmetric(block)?;
         let anti = self.apply_antisymmetric(block)?;
-        Ok(super::with_gaps(&self.delta, block, (sym + anti) * 0.5))
+        Ok(super::with_gaps(
+            &self.delta,
+            block,
+            (sym + anti) * R::constant(0.5),
+        ))
     }
     fn spin(&self) -> Spin {
         self.spin
     }
 }
 
-fn fill_grid_density(ao_samples: &[f64], n: usize, m: usize, d: &DMatrix<f64>, out: &mut [f64]) {
-    out.fill(0.);
+fn fill_grid_density<R: MolecularReal>(
+    ao_samples: &[R],
+    n: usize,
+    m: usize,
+    d: &DMatrix<R>,
+    out: &mut [R],
+) {
+    let skip = R::constant(1e-16);
+    out.fill(R::ZERO);
     for a in 0..m {
         let sa = &ao_samples[a * n..(a + 1) * n];
         let diag = d[(a, a)];
-        if diag.abs() > 1e-16 {
+        if diag.mag() > skip {
             for k in 0..n {
                 out[k] += diag * sa[k] * sa[k];
             }
         }
         for b in (a + 1)..m {
             let w = d[(a, b)] + d[(b, a)];
-            if w.abs() > 1e-16 {
+            if w.mag() > skip {
                 let sb = &ao_samples[b * n..(b + 1) * n];
                 for k in 0..n {
                     out[k] += w * sa[k] * sb[k];
@@ -533,19 +557,19 @@ fn fill_grid_density(ao_samples: &[f64], n: usize, m: usize, d: &DMatrix<f64>, o
     }
 }
 
-fn integrate_ao_potential(
-    ao_samples: &[f64],
+fn integrate_ao_potential<R: MolecularReal>(
+    ao_samples: &[R],
     n: usize,
     m: usize,
-    pot: &[f64],
-    dv: f64,
-) -> DMatrix<f64> {
+    pot: &[R],
+    dv: R,
+) -> DMatrix<R> {
     let mut out = DMatrix::zeros(m, m);
     for a in 0..m {
         let sa = &ao_samples[a * n..(a + 1) * n];
         for b in a..m {
             let sb = &ao_samples[b * n..(b + 1) * n];
-            let val: f64 = (0..n).map(|k| sa[k] * pot[k] * sb[k]).sum::<f64>() * dv;
+            let val: R = (0..n).map(|k| sa[k] * pot[k] * sb[k]).sum::<R>() * dv;
             out[(a, b)] = val;
             out[(b, a)] = val;
         }
@@ -553,11 +577,11 @@ fn integrate_ao_potential(
     out
 }
 
-pub(super) fn excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    request: &Request,
-) -> Result<Excitations> {
+/// What an ensemble's excitations need of the reference and the molecule, spinor or collinear.
+fn check_ensemble<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<()> {
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Err(invalid(
             "molecular linear response needs an isolated molecule, not a periodic supercell",
@@ -572,10 +596,26 @@ pub(super) fn excitations(
         integrals
             .require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Excitation)?;
     }
-    if reference.method == SpinRep::Spinor {
-        return spinor_ensemble_excitations(integrals, reference, request);
-    }
+    Ok(())
+}
 
+/// The excitations of a spinor ensemble (`f64`: the noncollinear kernels are not yet generic in
+/// the precision).
+pub(super) fn spinor_excitations(
+    integrals: &MolecularIntegrals,
+    reference: &MeanField,
+    request: &Request,
+) -> Result<Excitations> {
+    check_ensemble(integrals, reference)?;
+    spinor_ensemble_excitations(integrals, reference, request)
+}
+
+pub(super) fn excitations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    request: &Request,
+) -> Result<Excitations<R>> {
+    check_ensemble(integrals, reference)?;
     let op = EnsembleCollinear::new(integrals, reference, request)?;
     let (solved, count) = super::roots(&op, request)?;
     let unrestricted = reference.method == SpinRep::Unrestricted;
@@ -591,11 +631,12 @@ pub(super) fn excitations(
     let mut transitions = Vec::with_capacity(count);
 
     let factor = if unrestricted {
-        1.
+        R::ONE
     } else {
-        std::f64::consts::SQRT_2
+        R::constant(std::f64::consts::SQRT_2)
     };
-    let r_mo: Vec<[DMatrix<f64>; 3]> = op
+    let (two_thirds, listed) = (R::constant(2. / 3.), R::constant(0.01));
+    let r_mo: Vec<[DMatrix<R>; 3]> = op
         .channels
         .iter()
         .map(|ch| {
@@ -603,7 +644,7 @@ pub(super) fn excitations(
                 .map(|m_r| ch.orbitals.transpose() * m_r * &ch.orbitals)
         })
         .collect();
-    let g_mo: Vec<[DMatrix<f64>; 3]> = op
+    let g_mo: Vec<[DMatrix<R>; 3]> = op
         .channels
         .iter()
         .map(|ch| {
@@ -616,8 +657,8 @@ pub(super) fn excitations(
         let omega = solved.values[root];
         let plus = solved.plus.column(root);
         let minus = solved.minus.column(root);
-        let mut mu = [0.; 3];
-        let mut vel = [0.; 3];
+        let mut mu = [R::ZERO; 3];
+        let mut vel = [R::ZERO; 3];
         let mut root_trans = Vec::new();
         for (s, ch) in op.channels.iter().enumerate() {
             for (idx, p) in ch.pairs.iter().enumerate() {
@@ -631,7 +672,7 @@ pub(super) fn excitations(
                     }
                 }
                 let weight = vp * vm;
-                if weight.abs() > 0.01 {
+                if weight.mag() > listed {
                     root_trans.push(Transition {
                         channel: s,
                         occupied: p.i,
@@ -641,12 +682,12 @@ pub(super) fn excitations(
                 }
             }
         }
-        root_trans.sort_by(|a, b| b.weight.abs().total_cmp(&a.weight.abs()));
+        root_trans.sort_by(|a, b| b.weight.mag().total_order(a.weight.mag()));
         energies.push(omega);
-        oscillator_strengths.push(2. / 3. * omega * mu.iter().map(|x| x * x).sum::<f64>());
+        oscillator_strengths.push(two_thirds * omega * mu.iter().map(|&x| x * x).sum::<R>());
         transition_dipoles.push(mu);
         velocity_oscillator_strengths
-            .push(2. / 3. * vel.iter().map(|x| x * x).sum::<f64>() / omega);
+            .push(two_thirds * vel.iter().map(|&x| x * x).sum::<R>() / omega);
         transition_velocities.push(vel);
         transitions.push(root_trans);
     }

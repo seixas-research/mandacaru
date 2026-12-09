@@ -10,7 +10,7 @@ use crate::{integrals::MolecularCorrections, integrals::PawKohnSham, MolecularIn
 use mandacaru_basis::{Basis, Orbital, Radial, RadialMemo};
 use mandacaru_math::{
     linalg::real_eigen, product, projection::PointAccumulator, spline::Cubic, storage::Precision,
-    storage::Sample, Context, Geometry, Result, SpatialGrid,
+    storage::RealSamples, storage::Sample, Context, Geometry, Result, SpatialGrid,
 };
 use mandacaru_paw::atom_terms;
 pub use mandacaru_paw::data::Arrays;
@@ -465,14 +465,15 @@ impl Setup {
             })
             .collect()
     }
-    pub fn spin_orbit_gradient(
+    pub fn spin_orbit_gradient<R: crate::real::MolecularReal>(
         &self,
         ctx: &Context,
         positions: &[[f64; 3]],
-        d_ao: &DMatrix<num_complex::Complex64>,
-    ) -> Result<Vec<[f64; 3]>> {
+        d_ao: &DMatrix<num_complex::Complex<R>>,
+    ) -> Result<Vec<[R; 3]>> {
         use mandacaru_models::{spin_orbit::channels, spin_orbit::pair, spin_orbit::Projectors};
-        use num_complex::Complex64 as C64;
+        use num_complex::Complex;
+        let zero = Complex::new(R::ZERO, R::ZERO);
         let (m, atoms) = (self.basis.orbitals.len(), self.atoms.len());
         if positions.len() != atoms || d_ao.shape() != (2 * m, 2 * m) {
             return Err(invalid(
@@ -480,7 +481,7 @@ impl Setup {
             ));
         }
         let basis = self.basis_at(ctx, positions)?;
-        let mut out = vec![[0.; 3]; atoms];
+        let mut out = vec![[R::ZERO; 3]; atoms];
         let (mut values, mut slopes, mut labels, mut owners, mut couplings) = (
             Vec::new(),
             Vec::new(),
@@ -518,13 +519,14 @@ impl Setup {
             return Ok(out);
         }
         let count = labels.len();
-        let stack = |blocks: &[DMatrix<f64>]| -> Vec<C64> {
-            let mut c = vec![C64::new(0., 0.); m * count];
+        let stack = |blocks: &[DMatrix<f64>]| -> Vec<Complex<R>> {
+            let mut c = vec![zero; m * count];
             let mut column = 0;
             for block in blocks {
                 for j in 0..block.ncols() {
                     for i in 0..m {
-                        c[i * count + column + j] = C64::new(block[(i, j)], 0.);
+                        c[i * count + column + j] =
+                            Complex::new(R::constant(block[(i, j)]), R::ZERO);
                     }
                 }
                 column += block.ncols();
@@ -539,17 +541,17 @@ impl Setup {
             let g = stack(&g);
             for x in 0..atoms {
                 // dC_X = (columns of X's projectors) G - (rows of X's functions) G.
-                let mut dc = vec![C64::new(0., 0.); m * count];
+                let mut dc = vec![zero; m * count];
                 for mu in 0..m {
                     for p in 0..count {
                         let sign = f64::from(u8::from(owners[p] == x))
                             - f64::from(u8::from(row_owner[mu] == x));
                         if sign != 0. {
-                            dc[mu * count + p] = g[mu * count + p] * sign;
+                            dc[mu * count + p] = g[mu * count + p] * R::constant(sign);
                         }
                     }
                 }
-                if dc.iter().all(|v| *v == C64::new(0., 0.)) {
+                if dc.iter().all(|v| *v == zero) {
                     continue;
                 }
                 let x_matrix = pair(
@@ -565,7 +567,7 @@ impl Setup {
                     false,
                 )?;
                 let x_matrix = DMatrix::from_row_slice(2 * m, 2 * m, x_matrix.as_slice());
-                out[x][axis] = 2. * (d_ao * x_matrix).trace().re;
+                out[x][axis] = R::constant(2.) * (d_ao * x_matrix).trace().re;
             }
         }
         Ok(out)
@@ -591,11 +593,11 @@ impl Setup {
     /// first) in the basis of the setup's functions: `models::spin_orbit::pair` on the projections
     /// of the basis on every atom's spin-orbit projectors, real harmonics. `None` when no species
     /// carries a spin-orbit term (a scalar-relativistic molecule, or one built without spin-orbit).
-    pub fn spin_orbit(
+    pub fn spin_orbit<R: crate::real::MolecularReal>(
         &self,
         ctx: &Context,
         positions: &[[f64; 3]],
-    ) -> Result<Option<DMatrix<num_complex::Complex64>>> {
+    ) -> Result<Option<DMatrix<num_complex::Complex<R>>>> {
         use mandacaru_models::{spin_orbit::channels, spin_orbit::pair, spin_orbit::Projectors};
         if positions.len() != self.atoms.len() {
             return Err(invalid("one position per atom of the setup"));
@@ -625,13 +627,13 @@ impl Setup {
             return Ok(None);
         }
         let count = labels.len();
-        let mut c = ctx.allocate::<num_complex::Complex64>(product(&[m, count])?)?;
+        let mut c = ctx.allocate::<num_complex::Complex<R>>(product(&[m, count])?)?;
         let mut column = 0;
         for block in &blocks {
             for j in 0..block.ncols() {
                 for i in 0..m {
                     c.as_mut_slice()[i * count + column + j] =
-                        num_complex::Complex64::new(block[(i, j)], 0.);
+                        num_complex::Complex::new(R::constant(block[(i, j)]), R::ZERO);
                 }
             }
             column += block.ncols();
@@ -659,11 +661,38 @@ pub fn build(
     geometry: Geometry,
     grid: SpatialGrid,
     metadata: &str,
-    mut arrays: Arrays,
+    arrays: Arrays,
     kinetic: &str,
     tolerance: f64,
     precision: Precision,
 ) -> Result<MolecularIntegrals> {
+    let (setup, geometry) = parse_setup(ctx, geometry, &grid, metadata, arrays)?;
+    setup.at_geometry(ctx, geometry, grid, kinetic, tolerance, precision)
+}
+/// [`build`] in float32 arithmetic: the integrals of the generic scalar `f32`, whose orbital
+/// samples, one-body matrices and Cholesky factors are float32 (the one-center terms of the setup
+/// stay float64 data).
+#[allow(clippy::too_many_arguments)]
+pub fn build_float32(
+    ctx: &Context,
+    geometry: Geometry,
+    grid: SpatialGrid,
+    metadata: &str,
+    arrays: Arrays,
+    kinetic: &str,
+    tolerance: f64,
+) -> Result<MolecularIntegrals<f32>> {
+    let (setup, geometry) = parse_setup(ctx, geometry, &grid, metadata, arrays)?;
+    setup.at_geometry_float32(ctx, geometry, grid, kinetic, tolerance)
+}
+/// The setup of a molecular PAW input, and the geometry it was read against.
+fn parse_setup(
+    ctx: &Context,
+    geometry: Geometry,
+    grid: &SpatialGrid,
+    metadata: &str,
+    mut arrays: Arrays,
+) -> Result<(Arc<Setup>, Geometry)> {
     let metadata: serde_json::Value =
         serde_json::from_str(metadata).map_err(|e| invalid(e.to_string()))?;
     if metadata["format"] != "molecular-paw-input" || metadata["version"] != 1 {
@@ -807,7 +836,7 @@ pub fn build(
         hubbard,
         diffuse,
     });
-    setup.at_geometry(ctx, geometry, grid, kinetic, tolerance, precision)
+    Ok((setup, geometry))
 }
 impl Setup {
     pub fn at_geometry(
@@ -819,6 +848,57 @@ impl Setup {
         tolerance: f64,
         precision: Precision,
     ) -> Result<MolecularIntegrals> {
+        let (geometry, grid, basis, samples, corrections) =
+            self.corrections_at(ctx, geometry, grid, precision)?;
+        let mut integrals = MolecularIntegrals::from_basis(
+            ctx,
+            geometry,
+            grid,
+            basis,
+            samples,
+            kinetic,
+            Some(tolerance),
+            Some(corrections),
+        )?;
+        integrals.paw_setup = Some(self.clone());
+        Ok(integrals)
+    }
+    /// [`Self::at_geometry`] in float32 arithmetic ([`build_float32`]).
+    pub fn at_geometry_float32(
+        self: &Arc<Self>,
+        ctx: &Context,
+        geometry: Geometry,
+        grid: SpatialGrid,
+        kinetic: &str,
+        tolerance: f64,
+    ) -> Result<MolecularIntegrals<f32>> {
+        let (geometry, grid, basis, samples, corrections) =
+            self.corrections_at(ctx, geometry, grid, Precision::Float32)?;
+        let mut integrals = MolecularIntegrals::<f32>::build_with(
+            ctx,
+            (geometry, grid, basis),
+            samples,
+            (kinetic, Some(tolerance)),
+            Some(corrections),
+        )?;
+        integrals.paw_setup = Some(self.clone());
+        Ok(integrals)
+    }
+    /// The basis at the geometry, its orbital samples on the grid in `precision`, and the
+    /// one-center corrections of the setup: what both assemblies of the integrals take.
+    fn corrections_at(
+        self: &Arc<Self>,
+        ctx: &Context,
+        geometry: Geometry,
+        grid: SpatialGrid,
+        precision: Precision,
+    ) -> Result<(
+        Geometry,
+        SpatialGrid,
+        Basis,
+        RealSamples,
+        MolecularCorrections,
+    )> {
         if geometry.numbers().len() != self.atoms.len()
             || self
                 .atoms
@@ -1374,17 +1454,6 @@ impl Setup {
             electrostatic: Some(u),
             ionic: Some(total_ionic),
         };
-        let mut integrals = MolecularIntegrals::from_basis(
-            ctx,
-            geometry,
-            grid,
-            basis,
-            samples,
-            kinetic,
-            Some(tolerance),
-            Some(corrections),
-        )?;
-        integrals.paw_setup = Some(self.clone());
-        Ok(integrals)
+        Ok((geometry, grid, basis, samples, corrections))
     }
 }

@@ -154,7 +154,7 @@ pub(crate) const MERGE_BYTES_PER_STRING: usize = 128;
 /// what is held, so the reservations of a large operator are logarithmic in its size.
 const FIRST_STEP: usize = 8;
 
-/// An [`Operator`] built term by term. The sum is kept in [`OperatorBuilder::SHARDS`] shards, the
+/// An [`Operator`] built term by term. The sum is kept in [`OPERATOR_SHARDS`] shards, the
 /// shard of a term a fixed function of its string ([`OperatorBuilder::shard_of`]), so a string
 /// is summed in one shard alone and the shards are independent sums: a caller with several
 /// threads feeds each shard its own terms ([`OperatorBuilder::shards_mut`]) and every string is
@@ -212,11 +212,6 @@ const SHARD_SHIFT: u32 = {
     assert!(OPERATOR_SHARDS.is_power_of_two() && OPERATOR_SHARDS > 1);
     u64::BITS - OPERATOR_SHARDS.trailing_zeros()
 };
-
-impl OperatorBuilder<'_, f64> {
-    /// [`OPERATOR_SHARDS`], for the callers that name it through the float64 builder.
-    pub const SHARDS: usize = OPERATOR_SHARDS;
-}
 
 impl<'a, T: Scalar> OperatorBuilder<'a, T> {
     /// The shard of the string of `term`: a multiplicative hash of its two masks.

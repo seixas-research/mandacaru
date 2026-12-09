@@ -113,8 +113,10 @@ class TestOption:
         assert parity.factorized_measurement is not None
 
 
-@pytest.mark.parametrize("name", ["H2", "LiH"])
+@pytest.mark.parametrize("name", ["H2"])
 def test_the_factorized_energy_is_the_commuting_group_and_the_exact_energy(models, name):
+    """H2 through ``Mandacaru``; the LiH identity (and H2's) is gated in Rust by
+    ``quantum/factorized_measurement.rs::factorized_energy_equals_the_exact_energy_and_the_commuting_path``."""
     model = models[name]
     parameters = trial_parameters(model)
     qwc, qwc_result = circuit_run(model, parameters=parameters)

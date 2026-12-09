@@ -27,12 +27,38 @@
 //! of the channels run on lanes (one serial computation per channel, the results read in channel
 //! order) and the step's first matrix is diagonalized once for all of its exponentials, so the
 //! trajectory depends only on the map's values, never on the processor count.
+//!
+//! The orbitals, the matrices and the occupations are `R` (`f64` or `f32`); the controls of
+//! [`Options`] and the reports of [`Step`] and [`Trace`] are `f64`, as entered and as read. A
+//! tolerance of the run is the one entered, never below a few units of the rounding of `R`
+//! ([`raised_tolerance`]): the value as entered at float64.
 use super::{invalid, linalg::eigen};
-use crate::{Context, Reservation, Result};
+use crate::{raised_tolerance, Context, Real, Reservation, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The units of the rounding of `R` below which the largest `abs(C^dagger C - 1)` is never set:
+/// `NORM_UNITS` for the orbitals the run starts from, and `NORM_UNITS_PER_STEP` more for every step
+/// taken, because each unitary step adds its rounding to the orthonormality of the orbitals.
+/// Measured at float32 (H2, 10 steps): 66 units, 6.6 per step; the allowance is 2.4 times that.
+const NORM_UNITS: u32 = 64;
+const NORM_UNITS_PER_STEP: u32 = 16;
+
+/// The bound on `abs(C^dagger C - 1)` after `steps` steps: the one entered, never below the
+/// rounding the steps leave (the value as entered at float64, whose rounding unit is zero).
+fn norm_bound<R: Real>(entered: f64, steps: usize) -> R {
+    let steps = u32::try_from(steps).unwrap_or(u32::MAX);
+    raised_tolerance::<R>(
+        entered,
+        NORM_UNITS.saturating_add(NORM_UNITS_PER_STEP.saturating_mul(steps)),
+    )
+}
+/// The same for the density change that ends the ETRS corrector.
+const CORRECTOR_UNITS: u32 = 16;
+/// The same for the anti-Hermitian part of a matrix the map returns.
+const HERMITIAN_UNITS: u32 = 64;
 
 /// The stepping rule of a [`Propagator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,15 +103,15 @@ impl Scheme {
 /// What a [`FockMap`] returns: one Hermitian matrix per channel, in the orthonormal frame of the
 /// orbitals, and the energy of the state.
 #[derive(Clone, Debug)]
-pub struct Evaluation {
-    pub matrices: Vec<Matrix>,
-    pub energy: f64,
+pub struct Evaluation<R: Real = f64> {
+    pub matrices: Vec<Matrix<R>>,
+    pub energy: R,
 }
 
 /// The state-dependent Hermitian matrix of the equation of motion.
-pub trait FockMap {
+pub trait FockMap<R: Real = f64> {
     /// The matrices and the energy at `time` for the channel densities `D = C f C^dagger`.
-    fn evaluate(&mut self, time: f64, densities: &[Matrix]) -> Result<Evaluation>;
+    fn evaluate(&mut self, time: f64, densities: &[Matrix<R>]) -> Result<Evaluation<R>>;
 }
 
 /// The controls of a [`Propagator`].
@@ -135,13 +161,13 @@ impl Options {
 
 /// The orbitals of one channel: `m x n` columns, orthonormal, with their occupations.
 #[derive(Clone, Debug)]
-pub struct Channel {
-    pub orbitals: Matrix,
-    pub occupations: Vec<f64>,
+pub struct Channel<R: Real = f64> {
+    pub orbitals: Matrix<R>,
+    pub occupations: Vec<R>,
 }
-impl Channel {
+impl<R: Real> Channel<R> {
     /// `D = C f C^dagger`.
-    pub fn density(&self) -> Matrix {
+    pub fn density(&self) -> Matrix<R> {
         let mut weighted = self.orbitals.clone();
         for (j, &f) in self.occupations.iter().enumerate() {
             weighted.column_mut(j).scale_mut(f);
@@ -149,14 +175,18 @@ impl Channel {
         &weighted * self.orbitals.adjoint()
     }
     /// `max abs(C^dagger C - 1)`.
-    pub fn norm_error(&self) -> f64 {
+    pub fn norm_error(&self) -> R {
         let overlap = self.orbitals.adjoint() * &self.orbitals;
         let n = overlap.nrows();
-        let mut worst = 0f64;
+        let mut worst = R::ZERO;
         for j in 0..n {
             for i in 0..n {
-                let target = if i == j { 1. } else { 0. };
-                worst = worst.max((overlap[(i, j)] - target).norm());
+                let target = if i == j { R::ONE } else { R::ZERO };
+                let d = overlap[(i, j)] - target;
+                let value = d.re.hyp(d.im);
+                if value > worst {
+                    worst = value;
+                }
             }
         }
         worst
@@ -186,67 +216,78 @@ pub struct Step {
 
 /// The Hermitian part `(H + H^dagger) / 2`, refused when the anti-Hermitian part exceeds
 /// `tolerance` times the largest element (at least 1).
-pub fn hermitian_part(matrix: &Matrix, tolerance: f64) -> Result<Matrix> {
+pub fn hermitian_part<R: Real>(matrix: &Matrix<R>, tolerance: f64) -> Result<Matrix<R>> {
     let n = matrix.nrows();
     if matrix.ncols() != n {
         return Err(invalid("a Hermitian matrix must be square"));
     }
-    let mut scale = 1f64;
-    let mut defect = 0f64;
+    let mut scale = R::ONE;
+    let mut defect = R::ZERO;
     for j in 0..n {
         for i in 0..n {
             let value = matrix[(i, j)];
-            if !value.re.is_finite() || !value.im.is_finite() {
+            if !value.re.is_finite_value() || !value.im.is_finite_value() {
                 return Err(invalid("nonfinite matrix in the equation of motion"));
             }
-            scale = scale.max(value.norm());
-            defect = defect.max((value - matrix[(j, i)].conj()).norm());
+            let size = value.re.hyp(value.im);
+            if size > scale {
+                scale = size;
+            }
+            let gap = value - matrix[(j, i)].conj();
+            let gap = gap.re.hyp(gap.im);
+            if gap > defect {
+                defect = gap;
+            }
         }
     }
-    if defect > tolerance * scale {
+    if defect.report() > tolerance * scale.report() {
         return Err(invalid(format!(
-            "the matrix of the equation of motion is not Hermitian: anti-Hermitian part {defect:.3e} \
-             against a largest element {scale:.3e}"
+            "the matrix of the equation of motion is not Hermitian: anti-Hermitian part {:.3e} \
+             against a largest element {:.3e}",
+            defect.report(),
+            scale.report()
         )));
     }
-    let mut out = (matrix + matrix.adjoint()) * C64::new(0.5, 0.);
+    let mut out = (matrix + matrix.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
     for i in 0..n {
-        out[(i, i)].im = 0.;
+        out[(i, i)].im = R::ZERO;
     }
     Ok(out)
 }
 
 /// The eigendecomposition of a Hermitian matrix (already Hermitized): what every exponential of
 /// it needs, taken once for as many durations and blocks as a step asks.
-struct Spectrum {
-    values: Vec<f64>,
-    vectors: Matrix,
+struct Spectrum<R: Real> {
+    values: Vec<R>,
+    vectors: Matrix<R>,
 }
 
-impl Spectrum {
-    fn of(hamiltonian: &Matrix) -> Result<Self> {
+impl<R: Real> Spectrum<R> {
+    fn of(hamiltonian: &Matrix<R>) -> Result<Self> {
         let (values, vectors) = eigen(hamiltonian.clone())?;
         Ok(Self { values, vectors })
     }
 
     /// The width `e_max - e_min` of the matrix.
-    fn width(&self) -> f64 {
+    fn width(&self) -> R {
         match (self.values.first(), self.values.last()) {
-            (Some(low), Some(high)) => high - low,
-            _ => 0.,
+            (Some(low), Some(high)) => *high - *low,
+            _ => R::ZERO,
         }
     }
 
     /// `exp(-i duration H) block`; exact for any `duration`.
-    fn evolve(&self, duration: f64, block: &Matrix) -> Result<Matrix> {
+    fn evolve(&self, duration: f64, block: &Matrix<R>) -> Result<Matrix<R>> {
         if block.nrows() != self.vectors.nrows() {
             return Err(invalid(
                 "the orbitals and the matrix have different dimensions",
             ));
         }
+        let duration = R::constant(duration);
         let mut projected = self.vectors.adjoint() * block;
         for (i, &e) in self.values.iter().enumerate() {
-            let phase = C64::from_polar(1., -duration * e);
+            let (sin, cos) = (-duration * e).sin_cos();
+            let phase = Complex::new(cos, sin);
             for j in 0..projected.ncols() {
                 projected[(i, j)] *= phase;
             }
@@ -257,38 +298,42 @@ impl Spectrum {
 
 /// `exp(-i duration H) block` for a Hermitian `H` (already Hermitized), and the width
 /// `e_max - e_min` of `H`. One eigendecomposition; exact for any `duration`.
-pub fn evolve(hamiltonian: &Matrix, duration: f64, block: &Matrix) -> Result<(Matrix, f64)> {
+pub fn evolve<R: Real>(
+    hamiltonian: &Matrix<R>,
+    duration: f64,
+    block: &Matrix<R>,
+) -> Result<(Matrix<R>, f64)> {
     if block.nrows() != hamiltonian.nrows() {
         return Err(invalid(
             "the orbitals and the matrix have different dimensions",
         ));
     }
     let spectrum = Spectrum::of(hamiltonian)?;
-    Ok((spectrum.evolve(duration, block)?, spectrum.width()))
+    Ok((spectrum.evolve(duration, block)?, spectrum.width().report()))
 }
 
 /// Propagates the channels of a state under a [`FockMap`].
-pub struct Propagator<M: FockMap> {
+pub struct Propagator<M: FockMap<R>, R: Real = f64> {
     map: M,
     options: Options,
-    channels: Vec<Channel>,
+    channels: Vec<Channel<R>>,
     time: f64,
     steps: usize,
     builds: usize,
-    energy: f64,
-    current: Vec<Matrix>,
-    previous: Option<Vec<Matrix>>,
+    energy: R,
+    current: Vec<Matrix<R>>,
+    previous: Option<Vec<Matrix<R>>>,
     _workspace: Reservation,
     context: Context,
 }
 
-impl<M: FockMap> Propagator<M> {
+impl<M: FockMap<R>, R: Real> Propagator<M, R> {
     /// Starts at `time` from `channels` (orthonormal columns, one occupation per column) and builds
     /// the matrices of the initial state.
     pub fn new(
         ctx: &Context,
         mut map: M,
-        channels: Vec<Channel>,
+        channels: Vec<Channel<R>>,
         time: f64,
         options: Options,
     ) -> Result<Self> {
@@ -298,6 +343,7 @@ impl<M: FockMap> Propagator<M> {
                 "a propagation needs at least one channel and a finite start",
             ));
         }
+        let norm_limit = norm_bound::<R>(options.max_norm_error, 0);
         let mut bytes = 0usize;
         for channel in &channels {
             let (m, n) = channel.orbitals.shape();
@@ -310,21 +356,22 @@ impl<M: FockMap> Propagator<M> {
             if channel
                 .occupations
                 .iter()
-                .any(|f| !f.is_finite() || *f < 0.)
+                .any(|f| !f.is_finite_value() || *f < R::ZERO)
             {
                 return Err(invalid("occupations must be finite and nonnegative"));
             }
             if channel
                 .orbitals
                 .iter()
-                .any(|v| !v.re.is_finite() || !v.im.is_finite())
+                .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
             {
                 return Err(invalid("nonfinite orbitals"));
             }
             let norm = channel.norm_error();
-            if norm > options.max_norm_error {
+            if norm > norm_limit {
                 return Err(invalid(format!(
-                    "the initial orbitals are not orthonormal: max |C^dagger C - 1| = {norm:.3e}"
+                    "the initial orbitals are not orthonormal: max |C^dagger C - 1| = {:.3e}",
+                    norm.report()
                 )));
             }
             // The two stored matrices, the density, three exponential workspaces (the matrix and
@@ -334,14 +381,18 @@ impl<M: FockMap> Propagator<M> {
                 .checked_add(crate::product(&[m, n, 2])?)
                 .ok_or(crate::Error::Overflow)?;
             bytes = bytes
-                .checked_add(crate::product(&[per, std::mem::size_of::<C64>()])?)
+                .checked_add(crate::product(&[per, std::mem::size_of::<Complex<R>>()])?)
                 .ok_or(crate::Error::Overflow)?;
         }
         let workspace = ctx.reserve(bytes)?;
         let densities: Vec<_> = channels.iter().map(Channel::density).collect();
         let evaluation = map.evaluate(time, &densities)?;
-        let current = Self::checked(&channels, evaluation.matrices, options.hermitian_tolerance)?;
-        if !evaluation.energy.is_finite() {
+        let current = Self::checked(
+            &channels,
+            evaluation.matrices,
+            Self::hermitian_limit(&options),
+        )?;
+        if !evaluation.energy.is_finite_value() {
             return Err(invalid("the map returned a nonfinite energy"));
         }
         Ok(Self {
@@ -359,7 +410,17 @@ impl<M: FockMap> Propagator<M> {
         })
     }
 
-    fn checked(channels: &[Channel], matrices: Vec<Matrix>, tolerance: f64) -> Result<Vec<Matrix>> {
+    /// The anti-Hermitian part a returned matrix may carry, relative to its largest element: the
+    /// one entered, never below a few units of the rounding of `R`.
+    fn hermitian_limit(options: &Options) -> f64 {
+        raised_tolerance::<R>(options.hermitian_tolerance, HERMITIAN_UNITS).report()
+    }
+
+    fn checked(
+        channels: &[Channel<R>],
+        matrices: Vec<Matrix<R>>,
+        tolerance: f64,
+    ) -> Result<Vec<Matrix<R>>> {
         if matrices.len() != channels.len() {
             return Err(invalid(
                 "the map returned a matrix count unlike the channel count",
@@ -377,17 +438,17 @@ impl<M: FockMap> Propagator<M> {
             .collect()
     }
 
-    fn build(&mut self, time: f64, channels: &[Channel]) -> Result<(Vec<Matrix>, f64)> {
+    fn build(&mut self, time: f64, channels: &[Channel<R>]) -> Result<(Vec<Matrix<R>>, R)> {
         let densities: Vec<_> = channels.iter().map(Channel::density).collect();
         let evaluation = self.map.evaluate(time, &densities)?;
         self.builds += 1;
-        if !evaluation.energy.is_finite() {
+        if !evaluation.energy.is_finite_value() {
             return Err(invalid("the map returned a nonfinite energy"));
         }
         let matrices = Self::checked(
             channels,
             evaluation.matrices,
-            self.options.hermitian_tolerance,
+            Self::hermitian_limit(&self.options),
         )?;
         Ok((matrices, evaluation.energy))
     }
@@ -396,7 +457,7 @@ impl<M: FockMap> Propagator<M> {
     /// matrix more than once (the ETRS corrector does, with its first matrix). The channels are
     /// independent, so each is one serial eigendecomposition on a lane
     /// ([`Context::map_independent`]), whose workspace [`Propagator::new`] holds.
-    fn spectra(&self, matrices: &[Matrix]) -> Result<Vec<Spectrum>> {
+    fn spectra(&self, matrices: &[Matrix<R>]) -> Result<Vec<Spectrum<R>>> {
         let _stage = self.context.stage("real-time propagator");
         self.context
             .map_independent(matrices.len(), |s| Spectrum::of(&matrices[s]))
@@ -410,21 +471,21 @@ impl<M: FockMap> Propagator<M> {
     /// the propagator did not reserve.
     fn apply(
         &self,
-        first: &[Spectrum],
-        second: Option<&[Matrix]>,
+        first: &[Spectrum<R>],
+        second: Option<&[Matrix<R>]>,
         tau: f64,
         width: &mut f64,
-    ) -> Result<Vec<Channel>> {
+    ) -> Result<Vec<Channel<R>>> {
         let _stage = self.context.stage("real-time propagator");
         let channels = &self.channels;
         let evolved = self.context.map_independent(channels.len(), |s| {
             let channel = &channels[s];
             let mut orbitals = first[s].evolve(tau, &channel.orbitals)?;
-            let mut widest = first[s].width();
+            let mut widest = first[s].width().report();
             if let Some(second) = second {
                 let spectrum = Spectrum::of(&second[s])?;
                 orbitals = spectrum.evolve(tau, &orbitals)?;
-                widest = widest.max(spectrum.width());
+                widest = widest.max(spectrum.width().report());
             }
             Ok((
                 Channel {
@@ -442,23 +503,25 @@ impl<M: FockMap> Propagator<M> {
         Ok(out)
     }
 
-    fn combine(a: &[Matrix], wa: f64, b: &[Matrix], wb: f64) -> Vec<Matrix> {
-        a.iter()
-            .zip(b)
-            .map(|(a, b)| a * C64::new(wa, 0.) + b * C64::new(wb, 0.))
-            .collect()
+    fn combine(a: &[Matrix<R>], wa: f64, b: &[Matrix<R>], wb: f64) -> Vec<Matrix<R>> {
+        let (wa, wb) = (
+            Complex::new(R::constant(wa), R::ZERO),
+            Complex::new(R::constant(wb), R::ZERO),
+        );
+        a.iter().zip(b).map(|(a, b)| a * wa + b * wb).collect()
     }
 
-    fn density_change(a: &[Channel], b: &[Channel]) -> f64 {
-        a.iter()
-            .zip(b)
-            .map(|(a, b)| {
-                (a.density() - b.density())
-                    .iter()
-                    .map(|v| v.norm())
-                    .fold(0., f64::max)
-            })
-            .fold(0., f64::max)
+    fn density_change(a: &[Channel<R>], b: &[Channel<R>]) -> R {
+        let mut worst = R::ZERO;
+        for (a, b) in a.iter().zip(b) {
+            for v in (a.density() - b.density()).iter() {
+                let value = v.re.hyp(v.im);
+                if value > worst {
+                    worst = value;
+                }
+            }
+        }
+        worst
     }
 
     /// One step, recorded; a corrector that misses its tolerance is reported in
@@ -471,6 +534,9 @@ impl<M: FockMap> Propagator<M> {
         let tau = 0.5 * dt;
         let next_time = self.time + dt;
         let builds_before = self.builds;
+        let corrector_limit =
+            raised_tolerance::<R>(self.options.corrector_tolerance, CORRECTOR_UNITS);
+        let norm_limit = norm_bound::<R>(self.options.max_norm_error, self.steps + 1);
         let mut width = 0f64;
         let current = self.current.clone();
         let previous = self.previous.clone();
@@ -480,14 +546,14 @@ impl<M: FockMap> Propagator<M> {
                     let middle = Self::combine(&current, 1.5, previous, -0.5);
                     let channels = self.apply(&self.spectra(&middle)?, None, dt, &mut width)?;
                     let (matrices, energy) = self.build(next_time, &channels)?;
-                    (channels, matrices, energy, 0, 0., true)
+                    (channels, matrices, energy, 0, R::ZERO, true)
                 }
                 (Scheme::Aetrs, Some(previous)) => {
                     let predicted = Self::combine(&current, 2., previous, -1.);
                     let first = self.spectra(&current)?;
                     let channels = self.apply(&first, Some(&predicted), tau, &mut width)?;
                     let (matrices, energy) = self.build(next_time, &channels)?;
-                    (channels, matrices, energy, 0, 0., true)
+                    (channels, matrices, energy, 0, R::ZERO, true)
                 }
                 (scheme, previous) => {
                     // ETRS, or the start of any scheme: predict with the extrapolated (or the
@@ -507,7 +573,7 @@ impl<M: FockMap> Propagator<M> {
                         1
                     };
                     let mut iterations = 0;
-                    let mut change = f64::INFINITY;
+                    let mut change = R::constant(f64::INFINITY);
                     while iterations < limit {
                         let next = match scheme {
                             Scheme::Midpoint if previous.is_none() => {
@@ -520,22 +586,25 @@ impl<M: FockMap> Propagator<M> {
                         change = Self::density_change(&next, &channels);
                         channels = next;
                         (matrices, energy) = self.build(next_time, &channels)?;
-                        if change < self.options.corrector_tolerance {
+                        if change < corrector_limit {
                             break;
                         }
                     }
-                    let converged =
-                        scheme != Scheme::Etrs || change < self.options.corrector_tolerance;
+                    let converged = scheme != Scheme::Etrs || change < corrector_limit;
                     (channels, matrices, energy, iterations, change, converged)
                 }
             };
-        let norm_error = corrected.iter().map(Channel::norm_error).fold(0., f64::max);
-        if norm_error > self.options.max_norm_error {
+        let norm_error = corrected
+            .iter()
+            .map(Channel::norm_error)
+            .fold(R::ZERO, |worst, e| if e > worst { e } else { worst });
+        if norm_error > norm_limit {
             return Err(crate::Error::Kernel(format!(
-                "the orbitals lost orthonormality: max |C^dagger C - 1| = {norm_error:.3e} after \
+                "the orbitals lost orthonormality: max |C^dagger C - 1| = {:.3e} after \
                  step {} (bound {:.1e})",
+                norm_error.report(),
                 self.steps + 1,
-                self.options.max_norm_error
+                norm_limit.report()
             )));
         }
         self.channels = corrected;
@@ -545,12 +614,12 @@ impl<M: FockMap> Propagator<M> {
         self.energy = energy;
         Ok(Step {
             time: next_time,
-            energy,
-            norm_error,
+            energy: energy.report(),
+            norm_error: norm_error.report(),
             width,
             builds: self.builds - builds_before,
             corrector_iterations: iterations,
-            corrector_change: if iterations == 0 { 0. } else { change },
+            corrector_change: if iterations == 0 { 0. } else { change.report() },
             converged,
         })
     }
@@ -562,7 +631,7 @@ impl<M: FockMap> Propagator<M> {
             return Err(crate::Error::Kernel(format!(
                 "the ETRS corrector did not reach corrector_tolerance = {:.1e} in {} iterations at \
                  t = {} (last density change {:.3e}); lower time_step or raise the tolerance",
-                self.options.corrector_tolerance,
+                raised_tolerance::<R>(self.options.corrector_tolerance, CORRECTOR_UNITS).report(),
                 step.corrector_iterations,
                 step.time,
                 step.corrector_change
@@ -577,21 +646,22 @@ impl<M: FockMap> Propagator<M> {
         self.previous = None;
     }
 
-    pub fn channels(&self) -> &[Channel] {
+    pub fn channels(&self) -> &[Channel<R>] {
         &self.channels
     }
-    pub fn densities(&self) -> Vec<Matrix> {
+    pub fn densities(&self) -> Vec<Matrix<R>> {
         self.channels.iter().map(Channel::density).collect()
     }
     /// The matrices at the current state.
-    pub fn matrices(&self) -> &[Matrix] {
+    pub fn matrices(&self) -> &[Matrix<R>] {
         &self.current
     }
     pub fn time(&self) -> f64 {
         self.time
     }
+    /// The energy at the current state, as an `f64` report.
     pub fn energy(&self) -> f64 {
-        self.energy
+        self.energy.report()
     }
     pub fn steps(&self) -> usize {
         self.steps
@@ -624,17 +694,31 @@ pub struct Trace<O> {
     pub corrector_iterations: usize,
 }
 
+/// The energy (Hartree) a run of `precision` resolves at the total energy `energy`: 16 units of
+/// the rounding of its arithmetic per unit of `|energy|` at float32, none at float64. A drift of
+/// the energy below it is rounding, not a defect of the propagation.
+pub fn energy_resolution(precision: crate::storage::Precision, energy: f64) -> f64 {
+    match precision {
+        crate::storage::Precision::Float64 => 0.,
+        crate::storage::Precision::Float32 => 16. * f64::from(f32::EPSILON) * energy.abs(),
+    }
+}
+
 /// The real-time driver both engines run: `steps` steps of `propagator` from the
 /// kicked state, `observe` read at the start and after every step at the state of the last build;
 /// with `check_drift` the run raises once the energy moves from its value after the kick by more
-/// than `max_energy_drift` kick energies (`kick_energy = E(0) - ground_energy`).
-pub fn drive<M: FockMap, O>(
-    propagator: &mut Propagator<M>,
+/// than `max_energy_drift` kick energies (`kick_energy = E(0) - ground_energy`), the part of the
+/// move below `energy_resolution` ([`energy_resolution`], plus half of it more per step
+/// taken) not counted.
+#[allow(clippy::too_many_arguments)]
+pub fn drive<M: FockMap<R>, R: Real, O>(
+    propagator: &mut Propagator<M, R>,
     steps: usize,
     ground_energy: f64,
+    energy_resolution: f64,
     check_drift: bool,
     max_energy_drift: Option<f64>,
-    mut observe: impl FnMut(&Propagator<M>, f64) -> O,
+    mut observe: impl FnMut(&Propagator<M, R>, f64) -> O,
 ) -> Result<Trace<O>> {
     let initial = propagator.energy();
     let kick_energy = initial - ground_energy;
@@ -645,7 +729,7 @@ pub fn drive<M: FockMap, O>(
         norm_error: vec![propagator
             .channels()
             .iter()
-            .map(Channel::norm_error)
+            .map(|c| c.norm_error().report())
             .fold(0., f64::max)],
         kick_energy,
         energy_drift: 0.,
@@ -653,8 +737,12 @@ pub fn drive<M: FockMap, O>(
         worst_norm_error: 0.,
         corrector_iterations: 0,
     };
-    for _ in 0..steps {
+    for taken in 1..=steps {
         let step = propagator.step()?;
+        // The rounding of the energy accumulates with the steps: the allowance grows by half its
+        // base per step (measured at float32, H2, 10 steps: 47 units of the rounding against a
+        // base of 16, which this gives 96 at the tenth step). Zero at float64.
+        let resolution = energy_resolution * (1. + 0.5 * taken as f64);
         trace.largest_width = trace.largest_width.max(step.width);
         trace.corrector_iterations = trace.corrector_iterations.max(step.corrector_iterations);
         trace.times.push(step.time);
@@ -664,7 +752,7 @@ pub fn drive<M: FockMap, O>(
         if check_drift && kick_energy > 0. {
             trace.energy_drift = trace
                 .energy_drift
-                .max((step.energy - initial).abs() / kick_energy);
+                .max(((step.energy - initial).abs() - resolution).max(0.) / kick_energy);
             if let Some(limit) = max_energy_drift {
                 if trace.energy_drift > limit {
                     return Err(crate::Error::Kernel(format!(

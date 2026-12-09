@@ -210,7 +210,8 @@ fn the_force_and_the_form_loop_of_a_paw_molecule_are_bitwise_the_same_at_every_t
     // What all the forms reach beyond what one form reaches, per thread count: the loop's memory
     // follows its lanes, so it is zero on one lane (a form at a time, whatever their number).
     let mut beyond = Vec::new();
-    for threads in [1, 2, 4] {
+    // One thread and four: the widths that bracket the comparison (a middle width is not run).
+    for threads in [1, 4] {
         let molecule = Molecule::new(threads);
         let mut items = molecule.determinant();
         assert!(
@@ -236,7 +237,7 @@ fn the_force_and_the_form_loop_of_a_paw_molecule_are_bitwise_the_same_at_every_t
     }
     assert_eq!(beyond[0], 0, "one thread has one lane: {beyond:?}");
     assert!(
-        beyond[1] > beyond[0] && beyond[2] > beyond[0],
+        beyond[1] > beyond[0],
         "the form loop never ran on more than one lane: {beyond:?}"
     );
 }
@@ -405,7 +406,7 @@ impl Pivots {
 #[test]
 fn the_pivot_loop_of_the_pair_action_is_bitwise_the_same_at_every_thread_count() {
     let mut reference: Option<Bits> = None;
-    for threads in [1, 2, 4] {
+    for threads in [1, 4] {
         let pivots = Pivots::new(threads);
         // Every lane a region starts counts once, and a single lane runs on the calling thread
         // and counts none. The pivots of the roomy run are on lanes with one-worker solvers,

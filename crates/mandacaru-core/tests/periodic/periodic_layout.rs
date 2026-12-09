@@ -142,14 +142,16 @@ fn options() -> Options {
 #[test]
 fn unpolarized_spin_polarized_and_spinor_snapshots_are_the_same_on_every_layout() {
     // si_crystal: 3 k-point tasks; h_spin_lda: 2 k-points x 2 spin channels; si_so: 2 spinor
-    // k-points. Equal processor counts (3 and 6, 4, 2), then every other count against them.
+    // k-points. Equal processor counts (3 and 4, with their k-point lanes against their threads),
+    // then another count against them; the six-thread and two-by-three layouts were cut down to
+    // one mixed layout each (2026-12-08, the harness time budget).
     same_on(
-        &[(1, 3), (3, 1), (1, 6), (3, 2), (1, 1), (2, 1), (2, 3)],
+        &[(1, 3), (3, 1), (1, 1), (2, 3)],
         |ctx| snapshot(ctx, "si_crystal"),
         &options(),
     );
     same_on(
-        &[(1, 4), (4, 1), (2, 2), (1, 1), (3, 1), (2, 3)],
+        &[(1, 4), (4, 1), (1, 1), (2, 3)],
         |ctx| snapshot(ctx, "h_spin_lda"),
         &options(),
     );
@@ -380,8 +382,8 @@ fn off_mesh_bands_same_on(layouts: &[(usize, usize)], cell: &Cell) {
 
 #[test]
 fn off_mesh_bands_are_the_same_on_every_k_point_layout() {
-    off_mesh_bands_same_on(&[(1, 1), (2, 1), (2, 2)], &silicon(false, "lda", "lda-sr"));
-    off_mesh_bands_same_on(&[(1, 1), (4, 1), (2, 1)], &silicon(true, "lda", "lda-sr"));
+    off_mesh_bands_same_on(&[(1, 1), (2, 2)], &silicon(false, "lda", "lda-sr"));
+    off_mesh_bands_same_on(&[(1, 1), (4, 1)], &silicon(true, "lda", "lda-sr"));
 }
 
 #[test]
@@ -393,7 +395,7 @@ fn a_meta_gga_built_crystal_is_the_same_on_every_layout() {
 #[test]
 fn a_dft_plus_u_crystal_is_the_same_on_every_layout() {
     same_on(
-        &[(1, 2), (2, 1), (1, 1), (2, 2)],
+        &[(1, 2), (2, 1), (1, 1)],
         |ctx| {
             let mut c = hubbard_support::load(ctx, "cuh_7_spin");
             c.hubbard
@@ -429,9 +431,9 @@ fn hybrid_options() -> Options {
 
 #[test]
 fn a_gamma_hybrid_is_the_same_on_every_band_layout() {
-    // Silicon at Gamma: four occupied states, on two and four band lanes and on one.
+    // Silicon at Gamma: four occupied states, on two band lanes with two threads each and on one.
     same_on_layouts(
-        &[(1, 2, 2), (1, 4, 1), (1, 1, 1)],
+        &[(1, 2, 2), (1, 1, 1)],
         |ctx| gamma_hybrid(ctx, "si_crystal.json"),
         &hybrid_options(),
     );

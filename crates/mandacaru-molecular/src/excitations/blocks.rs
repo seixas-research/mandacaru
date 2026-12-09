@@ -27,9 +27,10 @@
 //! being unreadable: a memory budget with no room for them and a refusal of the geometry come
 //! back as unlabeled roots, with the reason in the record. An interruption, an allocation failure
 //! or a kernel fault is not a property of the labels and propagates ([`partition`]).
-use super::packed::{Group, Packed, PACK_LEAKAGE};
+use super::packed::{leakage_limit, Group, Packed};
 use super::restricted::Part;
 use super::{check_count, Blocking, Operator, Request, Solved};
+use crate::real::MolecularReal;
 use crate::{irreps::OrbitalIrreps, MolecularIntegrals};
 use mandacaru_math::{Error, Result};
 use nalgebra::DMatrix;
@@ -131,8 +132,8 @@ impl ExcitationSymmetry {
 /// The occupied and empty orbitals of one spin channel of a response operator: the canonical
 /// orbitals (columns, orthonormal frame, ascending energy) and their counts. The operator's
 /// transitions run over its frames in order, each `i * empty + a`.
-pub(crate) struct Frame<'a> {
-    pub(crate) orbitals: &'a DMatrix<f64>,
+pub(crate) struct Frame<'a, R: MolecularReal = f64> {
+    pub(crate) orbitals: &'a DMatrix<R>,
     pub(crate) occupied: usize,
     pub(crate) empty: usize,
 }
@@ -184,8 +185,8 @@ fn reason_of(error: Error) -> Result<String> {
 /// is a reason ([`reason_of`]) and the caller decides whether the request can go on without them;
 /// an error that is not a property of the labels (an interruption, an allocation or kernel
 /// failure) is the outer `Err`.
-pub(super) fn partition<O: Operator>(
-    integrals: &MolecularIntegrals,
+pub(super) fn partition<R: MolecularReal, O: Operator<R>>(
+    integrals: &MolecularIntegrals<R>,
     operator: &O,
 ) -> Result<std::result::Result<Partition, String>> {
     let frames = operator.frames();
@@ -196,7 +197,7 @@ pub(super) fn partition<O: Operator>(
                 .into(),
         ));
     }
-    let orbitals: Vec<&DMatrix<f64>> = frames.iter().map(|f| f.orbitals).collect();
+    let orbitals: Vec<&DMatrix<R>> = frames.iter().map(|f| f.orbitals).collect();
     let irreps = match OrbitalIrreps::of_frames(integrals, &orbitals) {
         Ok(Some(irreps)) => irreps,
         Ok(None) => {
@@ -248,9 +249,9 @@ pub(super) fn partition<O: Operator>(
 
 /// The record of a solve: the labels of the first `count` roots of `solved` over the irreps of
 /// `partition`, and `not_blocked`, the reason the solve was not by irrep (`None` when it was).
-fn record(
+fn record<R: MolecularReal>(
     partition: &Partition,
-    solved: &Solved,
+    solved: &Solved<R>,
     count: usize,
     not_blocked: Option<String>,
 ) -> ExcitationSymmetry {
@@ -258,33 +259,33 @@ fn record(
     let mut labels = Vec::with_capacity(count);
     let mut impurity = Vec::with_capacity(count);
     for root in 0..count {
-        let weights: Vec<f64> = groups
+        let weights: Vec<R> = groups
             .iter()
             .map(|(_, members)| {
                 members
                     .iter()
                     .map(|&t| solved.plus[(t, root)] * solved.minus[(t, root)])
-                    .sum::<f64>()
-                    .abs()
+                    .sum::<R>()
+                    .mag()
             })
             .collect();
-        let total: f64 = weights.iter().sum();
+        let total: R = weights.iter().copied().sum();
         let best = weights
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            .max_by(|a, b| a.1.total_order(*b.1).then(b.0.cmp(&a.0)))
             .map_or(0, |(b, _)| b);
-        let off = if total > 0. {
+        let off = if total > R::ZERO {
             (total - weights[best]) / total
         } else {
-            1.
+            R::ONE
         };
-        labels.push(if off <= IRREP_PURITY {
+        labels.push(if off.report() <= IRREP_PURITY {
             partition.names[groups[best].0].clone()
         } else {
             MIXED.to_string()
         });
-        impurity.push(off);
+        impurity.push(off.report());
     }
     ExcitationSymmetry {
         subgroup: partition.subgroup.clone(),
@@ -310,15 +311,15 @@ fn record(
 /// the labels is a reason in the record, not a failure of the request (an interruption or a
 /// kernel fault is an error: [`partition`]). `Solved::products` and `Solved::work` are the
 /// operator's over the whole of it, the probes that measure the coupling included.
-pub(super) fn resolve<O: Group>(
+pub(super) fn resolve<R: MolecularReal, O: Group<R>>(
     operator: &O,
     request: &Request,
     plan: std::result::Result<Partition, String>,
-) -> Result<(Solved, usize, ExcitationSymmetry)> {
+) -> Result<(Solved<R>, usize, ExcitationSymmetry)> {
     let start = operator.products();
     let work_start = operator.work();
     let whole =
-        |plan: Option<&Partition>, why: String| -> Result<(Solved, usize, ExcitationSymmetry)> {
+        |plan: Option<&Partition>, why: String| -> Result<(Solved<R>, usize, ExcitationSymmetry)> {
             let (mut solved, count) = super::roots(operator, request)?;
             solved.products = operator.products() - start;
             solved.work = operator.work().since(work_start);
@@ -356,12 +357,13 @@ pub(super) fn resolve<O: Group>(
         super::Approximation::Casida => &[Part::Sum, Part::Difference],
     };
     let leak = packed.leakage(parts)?;
-    if leak > PACK_LEAKAGE {
+    let limit = leakage_limit::<R>();
+    if leak > limit {
         return whole(
             Some(&plan),
             format!(
                 "the response operator couples the irreps: its applications by irrep differ from \
-                 the whole operator's by {leak:.1e} of its norm (above {PACK_LEAKAGE:.0e})"
+                 the whole operator's by {leak:.1e} of its norm (above {limit:.0e})"
             ),
         );
     }
@@ -370,17 +372,17 @@ pub(super) fn resolve<O: Group>(
     solved.work = operator.work().since(work_start);
     operator.release();
     let mut symmetry = record(&plan, &solved, count, None);
-    symmetry.leakage = Some(leak);
+    symmetry.leakage = Some(leak.report());
     Ok((solved, count, symmetry))
 }
 
 /// The roots of `operator` for `request` and their record: the irreps of its transitions
 /// ([`partition`]) and [`resolve`].
-pub(super) fn roots_by_irrep<O: Group>(
-    integrals: &MolecularIntegrals,
+pub(super) fn roots_by_irrep<R: MolecularReal, O: Group<R>>(
+    integrals: &MolecularIntegrals<R>,
     operator: &O,
     request: &Request,
-) -> Result<(Solved, usize, ExcitationSymmetry)> {
+) -> Result<(Solved<R>, usize, ExcitationSymmetry)> {
     resolve(operator, request, partition(integrals, operator)?)
 }
 

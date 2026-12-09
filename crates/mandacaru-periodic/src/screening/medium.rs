@@ -15,25 +15,39 @@ use super::{
     transitions::{components_of, Augmentation, Engine, Remainders, Scratch},
     Options, Polarizability, State,
 };
-use crate::{invalid, response::setup::Setup, spectrum::Smearing, Crystal};
+use crate::{
+    invalid,
+    real::{read_samples, PeriodicReal},
+    response::setup::Setup,
+    spectrum::Smearing,
+    Crystal,
+};
 use mandacaru_math::{product, Context, Reservation, Result, SpatialGrid, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use std::mem::size_of;
 
 /// Transition densities computed per dispatch to the pool.
 const BATCH: usize = 256;
 
 /// The PAW data the transition densities of a crystal are augmented with.
-#[derive(Clone, Copy)]
-pub struct Paw<'a> {
-    pub(crate) crystal: &'a Crystal,
+pub struct Paw<'a, R: PeriodicReal = f64> {
+    pub(crate) crystal: &'a Crystal<R>,
     pub(crate) setup: &'a Setup,
     pub(crate) remainders: &'a Remainders,
 }
 
+impl<R: PeriodicReal> Clone for Paw<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<R: PeriodicReal> Copy for Paw<'_, R> {}
+
 /// What the response of a crystal's electrons needs besides its states.
-pub struct Medium<'a> {
+pub struct Medium<'a, R: PeriodicReal = f64> {
     pub ctx: &'a Context,
     pub grid: &'a SpatialGrid,
     /// The cell volume (Bohr^3).
@@ -44,14 +58,14 @@ pub struct Medium<'a> {
     pub smearing: Smearing,
     /// Remove the transitions inside the target subspace (`1 - p_a p_b`).
     pub constrained: bool,
-    pub paw: Option<Paw<'a>>,
+    pub paw: Option<Paw<'a, R>>,
     /// Workers of the context's pool a polarizability uses for its transition loop, and the most
     /// lanes a loop over wave vectors runs on; `None`: all of them. The result does not depend
     /// on it.
     pub workers: Option<usize>,
 }
 
-impl<'a> Medium<'a> {
+impl<'a, R: PeriodicReal> Medium<'a, R> {
     /// The workers of the context's pool a parallel region uses: `workers` capped at the pool,
     /// one without a pool.
     pub fn workers(&self) -> usize {
@@ -73,15 +87,18 @@ impl<'a> Medium<'a> {
     /// (the plane-wave phases over the cell grid, the vector lists) and the augmentation's (the
     /// compensation shapes and every atom's remainder transforms).
     pub(crate) fn tables_bytes(&self, vectors: usize) -> usize {
+        let complex = size_of::<Complex<R>>();
+        // The compensation shapes and the remainder transforms are built in float64 and rounded
+        // once into `R`: their float64 size is the peak.
         let per_vector = 8
-            + 16
+            + complex
             + 24
             + self.paw.map_or(0, |paw| {
                 16 * (paw.crystal.channels + paw.remainders.entries())
             });
         vectors
             .saturating_mul(per_vector)
-            .saturating_add(self.grid.index.points().saturating_mul(16))
+            .saturating_add(self.grid.index.points().saturating_mul(complex))
     }
     /// The bytes one wave vector's polarizability and Dyson solve hold at `vectors` plane waves,
     /// the most a lane of a loop over wave vectors needs at once: the engine's and
@@ -92,9 +109,11 @@ impl<'a> Medium<'a> {
     /// solve's matrices (counted as `14` complex `vectors x vectors` matrices). A bound for
     /// sizing the lanes; each allocation is reserved from the `Context` on its own.
     pub(crate) fn lane_bytes(&self, vectors: usize, frames: usize) -> usize {
-        let blocks = vectors.saturating_mul(BATCH * 16 + 128 * (16 + 8 + 8 + 16));
-        let matrices = vectors.saturating_mul(vectors).saturating_mul(14 * 16);
-        let scratch = self.grid.index.points().saturating_mul(2 * 16);
+        let (complex, real) = (size_of::<Complex<R>>(), size_of::<R>());
+        let blocks =
+            vectors.saturating_mul(BATCH * complex + 128 * (complex + real + real + complex));
+        let matrices = vectors.saturating_mul(vectors).saturating_mul(14 * complex);
+        let scratch = self.grid.index.points().saturating_mul(2 * complex);
         self.tables_bytes(vectors)
             .saturating_add(blocks)
             .saturating_add(matrices)
@@ -108,9 +127,9 @@ impl<'a> Medium<'a> {
         &self,
         q: [f64; 3],
         g: &[[i64; 3]],
-        pairs: &[(&Bloch<'_>, &Bloch<'_>)],
+        pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
-    ) -> Result<(DMatrix<C64>, Vec<[f64; 3]>)> {
+    ) -> Result<(DMatrix<Complex<R>>, Vec<[f64; 3]>)> {
         let Held { chi, vectors, .. } = self.polarizability_held(q, g.to_vec(), pairs, mesh)?;
         Ok((chi, vectors))
     }
@@ -121,9 +140,9 @@ impl<'a> Medium<'a> {
         &self,
         q: [f64; 3],
         g: Vec<[i64; 3]>,
-        pairs: &[(&Bloch<'_>, &Bloch<'_>)],
+        pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
-    ) -> Result<Held> {
+    ) -> Result<Held<R>> {
         let ctx = self.ctx;
         if mesh == 0 || g.is_empty() {
             return Err(invalid(
@@ -132,12 +151,12 @@ impl<'a> Medium<'a> {
         }
         let setup_stage = ctx.stage("response setup");
         let mut tables = ctx.reserve(self.tables_bytes(g.len()))?;
-        let engine = Engine::new(ctx, self.grid, q, &g)?;
+        let engine = Engine::<R>::new(ctx, self.grid, q, &g)?;
         let augmentation = self
             .paw
             .map(|p| Augmentation::new(p.crystal, p.setup, p.remainders, &engine.vectors))
             .transpose()?;
-        let mut accumulator = Polarizability::new(
+        let mut accumulator = Polarizability::<R>::new(
             ctx,
             g.len(),
             Options {
@@ -159,7 +178,7 @@ impl<'a> Medium<'a> {
             .map(|_| engine.scratch(ctx))
             .collect::<Result<Vec<_>>>()?;
         let nv = g.len();
-        let mut batch = ctx.allocate::<C64>(product(&[BATCH, nv])?)?;
+        let mut batch = ctx.allocate::<Complex<R>>(product(&[BATCH, nv])?)?;
         drop(setup_stage);
         for (left, right) in pairs {
             left.check()?;
@@ -170,14 +189,10 @@ impl<'a> Medium<'a> {
                 ));
             }
             let (n, components) = (left.points, left.components);
-            let l = left
-                .samples
-                .read_range(ctx, 0, components * left.bands() * n)?;
-            let r = right
-                .samples
-                .read_range(ctx, 0, components * right.bands() * n)?;
+            let l = read_samples::<R>(ctx, left.samples, 0, components * left.bands() * n)?;
+            let r = read_samples::<R>(ctx, right.samples, 0, components * right.bands() * n)?;
             let (lb, rb) = (left.bands(), right.bands());
-            let state = |bloch: &Bloch<'_>, a: usize| State {
+            let state = |bloch: &Bloch<'_, R>, a: usize| State {
                 energy: bloch.energies[a],
                 target: bloch.target[a],
             };
@@ -186,8 +201,8 @@ impl<'a> Medium<'a> {
                 for b in 0..right.bands() {
                     if accumulator
                         .transition_weight(state(left, a), state(right, b))?
-                        .abs()
-                        > 1e-12
+                        .mag()
+                        > R::constant(1e-12)
                     {
                         todo.push((a, b));
                     }
@@ -197,8 +212,8 @@ impl<'a> Medium<'a> {
                 let share = chunk.len().div_ceil(workers);
                 let out = &mut batch.as_mut_slice()[..chunk.len() * nv];
                 let densities_stage = ctx.stage("transition densities");
-                let compute = |(pieces, own): (&[(usize, usize)], &mut Scratch),
-                               rows: &mut [C64]|
+                let compute = |(pieces, own): (&[(usize, usize)], &mut Scratch<R>),
+                               rows: &mut [Complex<R>]|
                  -> Result<()> {
                     for (&(a, b), row) in pieces.iter().zip(rows.chunks_mut(nv)) {
                         engine.smooth_components(
@@ -254,8 +269,8 @@ impl<'a> Medium<'a> {
 
 /// A polarizability with the vectors it is on and the memory that covers them (see
 /// [`Medium::polarizability_held`]): the reservations end when the value does.
-pub(crate) struct Held {
-    pub chi: DMatrix<C64>,
+pub(crate) struct Held<R: PeriodicReal = f64> {
+    pub chi: DMatrix<Complex<R>>,
     /// `Q = q + G`.
     pub vectors: Vec<[f64; 3]>,
     /// The integer cell coordinates `G`.
@@ -265,9 +280,11 @@ pub(crate) struct Held {
 }
 
 /// The bytes the two frames of a transition pair may be read into: a frame held archived or in
-/// single precision is read into a complex double array of its own (`components * bands *
-/// points` elements), so the widest frame of `states` twice.
-pub(crate) fn frames_bytes<'a, 'b: 'a>(states: impl IntoIterator<Item = &'a Bloch<'b>>) -> usize {
+/// the other precision is read into a complex array of the scalar of its own (`components *
+/// bands * points` elements), so the widest frame of `states` twice.
+pub(crate) fn frames_bytes<'a, 'b: 'a, R: PeriodicReal>(
+    states: impl IntoIterator<Item = &'a Bloch<'b, R>>,
+) -> usize {
     states
         .into_iter()
         .map(|state| {
@@ -275,7 +292,7 @@ pub(crate) fn frames_bytes<'a, 'b: 'a>(states: impl IntoIterator<Item = &'a Bloc
                 .components
                 .saturating_mul(state.bands())
                 .saturating_mul(state.points)
-                .saturating_mul(16)
+                .saturating_mul(size_of::<Complex<R>>())
         })
         .max()
         .unwrap_or(0)
@@ -387,7 +404,7 @@ pub fn gamma_polarizability(
         components: frame.components,
     };
     let lattice = crate::wannier::sampling::lattice(&crystal.grid);
-    let medium = Medium {
+    let medium = Medium::<f64> {
         ctx,
         grid: &crystal.grid,
         volume: lattice.determinant().abs(),

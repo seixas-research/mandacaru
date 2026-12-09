@@ -178,7 +178,8 @@ impl<T: Scalar> QuantumProblem<T> {
                             final_energy = inner(psi.as_slice(), action.as_slice()).re;
                             final_state = psi;
                             if let Some(pe) = prev_energy {
-                                if energy_threshold.is_some_and(|tol| (pe - final_energy).mag() < tol)
+                                if energy_threshold
+                                    .is_some_and(|tol| (pe - final_energy).mag() < tol)
                                 {
                                     converged = true;
                                     msg = "energy tolerance reached".to_owned();
@@ -190,9 +191,10 @@ impl<T: Scalar> QuantumProblem<T> {
                                 final_state.as_slice(),
                                 action.as_slice(),
                             )?;
-                            let best_op = indices.iter().copied().max_by(|&a, &b| {
-                                grads[a].mag().total_order(grads[b].mag())
-                            });
+                            let best_op = indices
+                                .iter()
+                                .copied()
+                                .max_by(|&a, &b| grads[a].mag().total_order(grads[b].mag()));
                             let max_grad = best_op.map_or(T::ZERO, |op| grads[op].mag());
                             if gradient_threshold.is_some_and(|tol| max_grad < tol)
                                 || best_op.is_none()
@@ -236,7 +238,8 @@ impl<T: Scalar> QuantumProblem<T> {
                             })
                             .collect();
                         let out = optimize_ansatz(&indices, &initial, options.trotter)?;
-                        let state = self.prepare_buffer(&indices, &out.parameters, options.trotter)?;
+                        let state =
+                            self.prepare_buffer(&indices, &out.parameters, options.trotter)?;
                         (out, state)
                     };
                     evaluations += out.history.len();

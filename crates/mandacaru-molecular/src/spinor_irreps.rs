@@ -33,10 +33,16 @@ use super::symmetry::ao_representations_of;
 use super::{invalid, MeanField, MolecularIntegrals};
 use crate::frame::clusters;
 use crate::periodic::symmetry::symmetrize_degenerate_blocks;
-use mandacaru_math::{product, Result, C64};
+use crate::real::MolecularReal;
+use mandacaru_math::{product, raised_tolerance, Result};
 use mandacaru_periodic::description::Operations;
 use mandacaru_periodic::space_group::double_group::{su2, DoubleGroup};
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
+
+/// The multiples of the rounding unit of the scalar the signature tolerance is never under
+/// (float64: the tolerance as entered).
+const SIGNATURE_UNITS: u32 = 64;
 
 /// The kind of a generator, from its matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,14 +188,18 @@ fn irrep_name(kinds: &[Kind], bits: usize) -> String {
     }
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// The double-group irreps of the spinors of this generalized Hartree-Fock reference, with the
-    /// frame they were found in ([`OrbitalIrreps::frame`]): each exactly degenerate cluster of
-    /// occupied or of empty spinors turned into eigenvectors of the generators of the Abelian double
-    /// subgroup ([`double_subgroup`]). The record is [`OrbitalIrreps::unavailable`], carrying the
-    /// reason, for a molecule whose symmetry operations are not a group and for one with no half
-    /// turn, mirror or inversion.
-    pub(crate) fn spinor_irreps(&self, integrals: &MolecularIntegrals) -> Result<OrbitalIrreps> {
+    /// frame they were found in (returned beside the record, in the scalar of the calculation, and
+    /// `None` when the record is [`OrbitalIrreps::unavailable`]): each exactly degenerate cluster
+    /// of occupied or of empty spinors turned into eigenvectors of the generators of the Abelian
+    /// double subgroup ([`double_subgroup`]). The record is [`OrbitalIrreps::unavailable`],
+    /// carrying the reason, for a molecule whose symmetry operations are not a group and for one
+    /// with no half turn, mirror or inversion.
+    pub(crate) fn spinor_irreps(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> Result<(OrbitalIrreps, Option<DMatrix<Complex<R>>>)> {
         let m = integrals.m();
         let n = 2 * m;
         if self.model_orbitals.shape() != (n, n)
@@ -199,31 +209,41 @@ impl MeanField {
         }
         let group = match detect_group(integrals)? {
             Ok(group) => group,
-            Err(reason) => return Ok(OrbitalIrreps::unavailable(reason)),
+            Err(reason) => return Ok((OrbitalIrreps::unavailable(reason), None)),
         };
         let Some(subgroup) = double_subgroup(&group)? else {
-            return Ok(OrbitalIrreps::unavailable(
-                "the point group of the molecule has no half turn, mirror or inversion",
+            return Ok((
+                OrbitalIrreps::unavailable(
+                    "the point group of the molecule has no half turn, mirror or inversion",
+                ),
+                None,
             ));
         };
-        let _memory =
-            integrals
-                .context
-                .reserve(product(&[2 * subgroup.generators.len() + 2, n, n, 16])?)?;
-        // The lift of each generator on the spin-blocked Loewdin functions, `u_st x U`.
-        let lowdin = integrals.lowdin.map(|v| C64::new(v, 0.));
+        let _memory = integrals.context.reserve(product(&[
+            2 * subgroup.generators.len() + 2,
+            n,
+            n,
+            std::mem::size_of::<Complex<R>>(),
+        ])?)?;
+        // The lift of each generator on the spin-blocked Loewdin functions, `u_st x U`: the spin
+        // matrices and the operations are float64 tables, rounded once into `R`.
+        let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
         let sampler = ao_representations_of(integrals, lowdin)?;
-        let lifts: Vec<DMatrix<C64>> = subgroup
+        let center = group.center.map(R::constant);
+        let lifts: Vec<DMatrix<Complex<R>>> = subgroup
             .generators
             .iter()
             .map(|&g| {
                 let operation = &group.operations[g];
-                let spatial = sampler.representation(&group.center, operation);
+                let spatial = sampler.representation(&center, &operation.map(R::constant));
                 let spin = su2(operation);
-                DMatrix::from_fn(n, n, |r, c| spin[r / m][c / m] * spatial[(r % m, c % m)])
+                DMatrix::from_fn(n, n, |r, c| {
+                    let s = spin[r / m][c / m];
+                    Complex::new(R::constant(s.re), R::constant(s.im)) * spatial[(r % m, c % m)]
+                })
             })
             .collect();
-        let in_frame = |frame: &DMatrix<C64>| -> Vec<DMatrix<C64>> {
+        let in_frame = |frame: &DMatrix<Complex<R>>| -> Vec<DMatrix<Complex<R>>> {
             lifts.iter().map(|u| frame.adjoint() * u * frame).collect()
         };
 
@@ -249,12 +269,12 @@ impl MeanField {
         }
         let reference = &self.model_orbitals;
         let mut sorted = DMatrix::from_fn(n, n, |r, c| reference[(r, order[c])]);
-        let matrices: Vec<DMatrix<C64>> = in_frame(reference)
+        let matrices: Vec<DMatrix<Complex<R>>> = in_frame(reference)
             .iter()
             .map(|u| DMatrix::from_fn(n, n, |a, b| u[(order[a], order[b])]))
             .collect();
         symmetrize_degenerate_blocks(&label, None, &mut sorted, &matrices)?;
-        let mut frame = DMatrix::<C64>::zeros(n, n);
+        let mut frame = DMatrix::<Complex<R>>::zeros(n, n);
         for (a, &c) in order.iter().enumerate() {
             frame.set_column(c, &sorted.column(a));
         }
@@ -262,41 +282,47 @@ impl MeanField {
         // The signatures: a spinor has one when it is an eigenvector of every generator.
         let reps = in_frame(&frame);
         let double_valued: Vec<bool> = subgroup.kinds.iter().map(|k| k.double_valued()).collect();
+        let signature_tolerance = raised_tolerance::<R>(SIGNATURE_TOLERANCE, SIGNATURE_UNITS);
         let mut orbital = Vec::with_capacity(n);
         for p in 0..n {
             let mut signs = Vec::with_capacity(reps.len());
             for (rep, &double) in reps.iter().zip(&double_valued) {
                 let eigenvalue = rep[(p, p)];
                 let sign = if double { eigenvalue.im } else { eigenvalue.re };
-                let sign = if sign >= 0. { 1. } else { -1. };
+                let sign = if sign >= R::ZERO { R::ONE } else { -R::ONE };
                 let target = if double {
-                    C64::new(0., sign)
+                    Complex::new(R::ZERO, sign)
                 } else {
-                    C64::new(sign, 0.)
+                    Complex::new(sign, R::ZERO)
                 };
                 let defect = (0..n)
                     .map(|q| {
-                        let expected = if q == p { target } else { C64::new(0., 0.) };
+                        let expected = if q == p {
+                            target
+                        } else {
+                            Complex::new(R::ZERO, R::ZERO)
+                        };
                         (rep[(q, p)] - expected).norm_sqr()
                     })
-                    .sum::<f64>()
-                    .sqrt();
-                if defect > SIGNATURE_TOLERANCE {
+                    .sum::<R>()
+                    .root();
+                if defect > signature_tolerance {
                     break;
                 }
-                signs.push(sign as i8);
+                signs.push(if sign > R::ZERO { 1i8 } else { -1i8 });
             }
             orbital.push((signs.len() == reps.len()).then_some(Signature(signs)));
         }
         let violation = reps
             .iter()
             .map(|u| {
-                (u * u.adjoint() - DMatrix::<C64>::identity(n, n))
+                (u * u.adjoint() - DMatrix::<Complex<R>>::identity(n, n))
                     .iter()
-                    .map(|v| v.norm())
-                    .fold(0., f64::max)
+                    .map(|v| v.re.hyp(v.im))
+                    .fold(R::ZERO, R::larger)
             })
-            .fold(0., f64::max);
+            .fold(R::ZERO, R::larger)
+            .report();
 
         let mut sets: Vec<Vec<usize>> = Vec::new();
         let mut set_of = vec![usize::MAX; n];
@@ -326,7 +352,7 @@ impl MeanField {
                 None => format!("{}-fold, no signature", sets[set_of[p]].len()),
             })
             .collect();
-        Ok(OrbitalIrreps {
+        let record = OrbitalIrreps {
             group: group.label.clone(),
             subgroup: format!("{} double group", subgroup.name),
             generators: subgroup
@@ -351,7 +377,8 @@ impl MeanField {
                 .collect(),
             reason: None,
             double_valued,
-            frame: Some(frame),
-        })
+            spinors: true,
+        };
+        Ok((record, Some(frame)))
     }
 }

@@ -48,19 +48,20 @@
 //! truncating the eigenpairs of a part would give back a leaf with the other transfers. The
 //! masked operator is the translation average (a contraction in the operator norm) of the
 //! truncated one, so the bound above covers it.
-use super::{integrals::Eri, invalid};
+use super::{integrals::Eri, invalid, real::MolecularReal};
 use mandacaru_algebra::{Encoding, MomentumBlocks, Operator, Term};
 use mandacaru_math::linalg::real_eigen;
-use mandacaru_math::C64;
-use mandacaru_math::{product, Context, Error, Reservation, Result};
+use mandacaru_math::{product, raised_tolerance, Context, Error, Reservation, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Eigenpair weights `lambda^2` at or below this (Hartree; `|lambda| <= 1e-12`) are roundoff and
 /// are dropped whatever the truncation, so that `truncation = 0` keeps every eigenpair that
-/// carries a number. They enter the error bound like any other dropped pair.
-pub const WEIGHT_FLOOR: f64 = 1e-24;
+/// carries a number. They enter the error bound like any other dropped pair. The float64 value of
+/// [`MolecularReal::FACTOR_WEIGHT_FLOOR`].
+pub const WEIGHT_FLOOR: f64 = <f64 as MolecularReal>::FACTOR_WEIGHT_FLOOR;
 /// Two-body Pauli coefficients at or below this (Hartree) are dropped from the operator: the
 /// residue of strings the dense tensor has as exact zeros, at the level the dense route drops
 /// tensor elements.
@@ -110,12 +111,12 @@ impl Representation {
 /// eigenvalue of one magnitude swap in the replay). `None` when the leaf keeps nothing or drops
 /// nothing. The one definition of the gap: the model records it ([`CutGap`]), the Frechet map and
 /// the crossing probes read it.
-pub fn straddling_gap(values: &[f64], kept: &[bool]) -> Option<(usize, usize, f64)> {
-    let mut nearest: Option<(usize, usize, f64)> = None;
+pub fn straddling_gap<R: MolecularReal>(values: &[R], kept: &[bool]) -> Option<(usize, usize, R)> {
+    let mut nearest: Option<(usize, usize, R)> = None;
     for (t, _) in kept.iter().enumerate().filter(|(_, &k)| k) {
         for (s, _) in kept.iter().enumerate().filter(|(_, &k)| !k) {
-            let kept_size = values[t].abs();
-            let gap = (kept_size - values[s].abs()).abs() / kept_size.max(f64::MIN_POSITIVE);
+            let kept_size = values[t].mag();
+            let gap = (kept_size - values[s].mag()).mag() / kept_size.larger(R::TINY);
             if nearest.is_none_or(|(_, _, best)| gap < best) {
                 nearest = Some((t, s, gap));
             }
@@ -127,11 +128,11 @@ pub fn straddling_gap(values: &[f64], kept: &[bool]) -> Option<(usize, usize, f6
 /// The smallest relative magnitude gap between a kept and a dropped eigenvalue over the Cholesky
 /// leaves of a truncated model ([`straddling_gap`]), and where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CutGap {
+pub struct CutGap<R = f64> {
     /// The Cholesky leaf (its pivot).
     pub leaf: usize,
     /// The gap, relative to the kept eigenvalue.
-    pub relative: f64,
+    pub relative: R,
 }
 
 /// How near the cut leaf of the smallest gap is to a crossing along the geometry, as one analytic
@@ -152,14 +153,14 @@ pub struct Crossing {
 
 /// One leaf after its second factorization: the kept eigenvalues (square root of Hartree) and
 /// their eigenvectors (`n x kept`, columns), with the sign of the leaf.
-pub struct Leaf {
-    pub sign: f64,
-    pub values: Vec<f64>,
-    pub vectors: DMatrix<f64>,
+pub struct Leaf<R = f64> {
+    pub sign: R,
+    pub values: Vec<R>,
+    pub vectors: DMatrix<R>,
 }
-impl Leaf {
+impl<R: MolecularReal> Leaf<R> {
     /// `sum_t lambda_t u_t u_t^T`, the truncated leaf (`n x n`).
-    pub fn matrix(&self) -> DMatrix<f64> {
+    pub fn matrix(&self) -> DMatrix<R> {
         let scaled = DMatrix::from_fn(self.vectors.nrows(), self.vectors.ncols(), |i, t| {
             self.vectors[(i, t)] * self.values[t]
         });
@@ -170,10 +171,10 @@ impl Leaf {
 /// One Hermitian part of a leaf as the two-body operator pairs it with itself: the leaf itself
 /// (`transfer` is `None`), or its part at the momentum transfer of mesh point `transfer` (the
 /// smaller point of a pair `+-Q`), over Bloch orbitals ([`momentum_pairings`]).
-pub struct Pairing {
-    pub sign: f64,
+pub struct Pairing<R = f64> {
+    pub sign: R,
     pub transfer: Option<usize>,
-    pub matrix: DMatrix<C64>,
+    pub matrix: DMatrix<Complex<R>>,
 }
 
 /// The parts of the Hermitian leaf `leaf` (`n x n`, over the orbitals `blocks` describes) that the
@@ -181,11 +182,11 @@ pub struct Pairing {
 /// [`MomentumBlocks::allows`] `(p, q, r, s)` and zero elsewhere. Without `blocks` the leaf is its
 /// own and only part. A transfer with no element contributes none. No element is dropped: each
 /// lies in exactly one transfer, and a pair `+-Q` combines its two parts with `1 / sqrt 2`.
-pub fn momentum_pairings(
+pub fn momentum_pairings<R: MolecularReal>(
     blocks: Option<&MomentumBlocks>,
-    sign: f64,
-    leaf: DMatrix<C64>,
-) -> Vec<Pairing> {
+    sign: R,
+    leaf: DMatrix<Complex<R>>,
+) -> Vec<Pairing<R>> {
     let Some(blocks) = blocks else {
         return vec![Pairing {
             sign,
@@ -194,17 +195,17 @@ pub fn momentum_pairings(
         }];
     };
     let n = leaf.nrows();
-    let mut by_transfer: Vec<Option<DMatrix<C64>>> = vec![None; blocks.points()];
+    let mut by_transfer: Vec<Option<DMatrix<Complex<R>>>> = vec![None; blocks.points()];
     for p in 0..n {
         for r in 0..n {
             let value = leaf[(p, r)];
-            if value != C64::default() {
+            if value != Complex::default() {
                 by_transfer[blocks.transfer(p, r)].get_or_insert_with(|| DMatrix::zeros(n, n))
                     [(p, r)] = value;
             }
         }
     }
-    let scale = std::f64::consts::FRAC_1_SQRT_2;
+    let scale = R::constant(std::f64::consts::FRAC_1_SQRT_2);
     let mut parts = Vec::new();
     for point in 0..by_transfer.len() {
         let opposite = blocks.opposite(point);
@@ -229,12 +230,12 @@ pub fn momentum_pairings(
         parts.push(Pairing {
             sign,
             transfer: Some(point),
-            matrix: (&forward + &backward) * C64::new(scale, 0.),
+            matrix: (&forward + &backward) * Complex::new(scale, R::ZERO),
         });
         parts.push(Pairing {
             sign,
             transfer: Some(point),
-            matrix: (&forward - &backward) * C64::new(0., scale),
+            matrix: (&forward - &backward) * Complex::new(R::ZERO, scale),
         });
     }
     parts
@@ -254,30 +255,30 @@ pub struct Replay {
 
 /// One first-factorization leaf with every eigenpair, kept or dropped: the rotated leaf
 /// `A = V diag(values) V^T` (`n x n`) and whether the model keeps pair `t` (`kept[t]`).
-pub struct LeafSplit {
-    pub sign: f64,
+pub struct LeafSplit<R = f64> {
+    pub sign: R,
     /// An augmentation factor (kept whole, whatever the truncation) rather than a Cholesky vector.
     pub augmentation: bool,
-    pub values: Vec<f64>,
-    pub vectors: DMatrix<f64>,
+    pub values: Vec<R>,
+    pub vectors: DMatrix<R>,
     pub kept: Vec<bool>,
 }
-impl LeafSplit {
+impl<R: MolecularReal> LeafSplit<R> {
     /// The rotated leaf `A = V diag(values) V^T`, every eigenpair.
-    pub fn full(&self) -> DMatrix<f64> {
+    pub fn full(&self) -> DMatrix<R> {
         self.rebuild(|_| true)
     }
     /// The truncated leaf: the kept eigenpairs only.
-    pub fn truncated(&self) -> DMatrix<f64> {
+    pub fn truncated(&self) -> DMatrix<R> {
         self.rebuild(|t| self.kept[t])
     }
-    fn rebuild(&self, keep: impl Fn(usize) -> bool) -> DMatrix<f64> {
+    fn rebuild(&self, keep: impl Fn(usize) -> bool) -> DMatrix<R> {
         let n = self.values.len();
         let scaled = DMatrix::from_fn(n, n, |i, t| {
             if keep(t) {
                 self.vectors[(i, t)] * self.values[t]
             } else {
-                0.
+                R::ZERO
             }
         });
         &scaled * self.vectors.transpose()
@@ -285,12 +286,12 @@ impl LeafSplit {
 }
 
 /// The truncated double factorization of an active-space two-electron tensor.
-pub struct DoubleFactorized {
+pub struct DoubleFactorized<R: MolecularReal = f64> {
     /// Active spatial orbitals.
     pub n: usize,
     /// The bound on the change of any energy, Hartree.
     pub truncation: f64,
-    pub leaves: Vec<Leaf>,
+    pub leaves: Vec<Leaf<R>>,
     /// First-factorization vectors considered (Cholesky rank plus augmentation factors).
     pub candidates: usize,
     /// Eigenpairs before the truncation, `n * candidates`.
@@ -301,7 +302,7 @@ pub struct DoubleFactorized {
     /// that of its kept ones: a bound on the operator norm of the change of the two-body
     /// Hamiltonian, hence on the change of any energy. At most the truncation, plus the roundoff
     /// below [`WEIGHT_FLOOR`].
-    pub error_bound: f64,
+    pub error_bound: R,
     /// The eigenpairs kept of each first-factorization leaf, in the order the leaves are
     /// visited (the Cholesky vectors, then the augmentation factors) and zeros included: a leaf
     /// left with no eigenpair is absent from `leaves` and present here. It is the plan
@@ -317,7 +318,7 @@ pub struct DoubleFactorized {
     pub cut: bool,
     /// The smallest kept/dropped gap of the Cholesky leaves; `None` while no leaf drops a pair
     /// that carries weight ([`Self::cut`] is false).
-    pub truncation_gap: Option<CutGap>,
+    pub truncation_gap: Option<CutGap<R>>,
     /// The crossing distance of the last analytic force on this model, written by the force
     /// ([`Self::crossing`]).
     crossing: Arc<Mutex<Option<Crossing>>>,
@@ -326,7 +327,7 @@ pub struct DoubleFactorized {
     _memory: Reservation,
 }
 
-impl DoubleFactorized {
+impl<R: MolecularReal> DoubleFactorized<R> {
     /// The representation of `eri` in the active orbitals `orbitals` (`m x n`, columns over the
     /// orthonormal basis), truncated at `truncation` Hartree. Refuses complex orbitals and a
     /// packed (non-factorized) tensor by name rather than densifying it.
@@ -338,31 +339,12 @@ impl DoubleFactorized {
     /// one leaf cross. A count list that does not match the leaves raises by name.
     pub fn from_eri(
         ctx: &Context,
-        eri: &Eri,
-        orbitals: &DMatrix<C64>,
+        eri: &Eri<R>,
+        orbitals: &DMatrix<Complex<R>>,
         truncation: f64,
         replay: Option<&[usize]>,
     ) -> Result<Self> {
         Self::build(ctx, eri, orbitals, truncation, replay, None)
-    }
-
-    /// [`Self::from_eri`] over Bloch orbitals whose momenta `blocks` gives (one mesh point per
-    /// column of `orbitals`): the leaves are the same, and the operator pairs them only where the
-    /// momentum rule allows ([`Self::pairings`]). The orbitals must still be real (a mesh of
-    /// extent two or less); a complex Bloch orbital is refused by name, as without the rule.
-    pub fn from_eri_in_blocks(
-        ctx: &Context,
-        eri: &Eri,
-        orbitals: &DMatrix<C64>,
-        truncation: f64,
-        blocks: &MomentumBlocks,
-    ) -> Result<Self> {
-        if blocks.orbitals() != orbitals.ncols() {
-            return Err(invalid(
-                "the momentum rule does not describe the active orbitals",
-            ));
-        }
-        Self::build(ctx, eri, orbitals, truncation, None, Some(blocks.clone()))
     }
 
     /// The momentum rule of the model's orbitals, when they are Bloch orbitals.
@@ -370,24 +352,10 @@ impl DoubleFactorized {
         self.blocks.as_ref()
     }
 
-    /// The Hermitian parts the two-body operator pairs with themselves: each kept leaf, or, over
-    /// Bloch orbitals, its parts by momentum transfer ([`momentum_pairings`]). The one way the
-    /// leaves are read for the operator and for the momentum characters of the tensor they
-    /// represent.
-    pub fn pairings(&self) -> impl Iterator<Item = Pairing> + '_ {
-        self.leaves.iter().flat_map(move |leaf| {
-            momentum_pairings(
-                self.blocks.as_ref(),
-                leaf.sign,
-                leaf.matrix().map(|v| C64::new(v, 0.)),
-            )
-        })
-    }
-
     fn build(
         ctx: &Context,
-        eri: &Eri,
-        orbitals: &DMatrix<C64>,
+        eri: &Eri<R>,
+        orbitals: &DMatrix<Complex<R>>,
         truncation: f64,
         replay: Option<&[usize]>,
         blocks: Option<MomentumBlocks>,
@@ -403,8 +371,13 @@ impl DoubleFactorized {
                 "the active orbitals do not match the two-electron factors",
             ));
         }
-        let scale = orbitals.iter().fold(1., |a: f64, v| a.max(v.norm()));
-        if orbitals.iter().any(|v| v.im.abs() > 1e-10 * scale) {
+        let scale = orbitals
+            .iter()
+            .fold(R::ONE, |a: R, v| a.larger(v.re.hyp(v.im)));
+        if orbitals
+            .iter()
+            .any(|v| v.im.mag() > R::IMAGINARY_TOLERANCE * scale)
+        {
             return Err(Error::Unsupported(
                 "the double-factorized two-body representation needs real active orbitals; \
                  these are complex: use representation 'dense'"
@@ -424,23 +397,25 @@ impl DoubleFactorized {
                 )));
             }
         }
-        let _work = ctx.reserve(product(&[candidates.max(1), n, n + 1, 8])?)?;
-        let mut order: Vec<(f64, usize, usize)> = decomposed
+        let word = std::mem::size_of::<R>();
+        let _work = ctx.reserve(product(&[candidates.max(1), n, n + 1, word])?)?;
+        let mut order: Vec<(R, usize, usize)> = decomposed
             .iter()
             .enumerate()
             .flat_map(|(l, (_, values, _, _))| {
-                values.iter().enumerate().map(move |(t, v)| (v * v, l, t))
+                values.iter().enumerate().map(move |(t, v)| (*v * *v, l, t))
             })
             .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        order.sort_by(|a, b| a.0.total_order(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         // The bound 2 sum_l (S_l^2 - R_l^2), S_l = sum_t |lambda_t| and R_l over the kept ones:
         // dropping `t` from leaf `l` raises it by 2 |lambda_t| (2 R_l - |lambda_t|).
-        let mut retained: Vec<f64> = decomposed
+        let mut retained: Vec<R> = decomposed
             .iter()
-            .map(|(_, values, _, _)| values.iter().map(|v| v.abs()).sum())
+            .map(|(_, values, _, _)| values.iter().map(|v| v.mag()).sum())
             .collect();
         let mut dropped = vec![vec![false; n]; candidates];
-        let mut bound = 0f64;
+        let mut bound = R::ZERO;
+        let (two, request) = (R::constant(2.), R::constant(truncation));
         // A leaf drops a prefix of its ascending order (the cost of a drop grows with its size at
         // a fixed retained sum), so a replay drops the first `n - kept` of each
         // ([`dropped_prefix`]).
@@ -452,11 +427,13 @@ impl DoubleFactorized {
                 .collect()
         });
         for &(w, l, t) in &order {
-            let size = w.sqrt();
-            let cost = 2. * size * (2. * retained[l] - size);
+            let size = w.root();
+            let cost = two * size * (two * retained[l] - size);
             let drop = match &replayed {
                 Some(mask) => mask[l][t],
-                None => w <= WEIGHT_FLOOR || (!decomposed[l].3 && bound + cost <= truncation),
+                None => {
+                    w <= R::FACTOR_WEIGHT_FLOOR || (!decomposed[l].3 && bound + cost <= request)
+                }
             };
             if drop {
                 bound += cost;
@@ -473,7 +450,7 @@ impl DoubleFactorized {
                     && values
                         .iter()
                         .zip(d)
-                        .any(|(v, &dropped)| dropped && v * v > WEIGHT_FLOOR)
+                        .any(|(v, &dropped)| dropped && *v * *v > R::FACTOR_WEIGHT_FLOOR)
             });
         let kept_counts: Vec<usize> = dropped
             .iter()
@@ -489,7 +466,7 @@ impl DoubleFactorized {
                     let kept: Vec<bool> = d.iter().map(|&dropped| !dropped).collect();
                     straddling_gap(values, &kept).map(|(_, _, relative)| CutGap { leaf, relative })
                 })
-                .min_by(|a, b| a.relative.total_cmp(&b.relative))
+                .min_by(|a, b| a.relative.total_order(b.relative))
         } else {
             None
         };
@@ -510,7 +487,7 @@ impl DoubleFactorized {
             .iter()
             .map(|l| l.values.len() * (n + 1))
             .sum::<usize>();
-        let memory = ctx.reserve(product(&[stored.max(1), 8])?)?;
+        let memory = ctx.reserve(product(&[stored.max(1), word])?)?;
         Ok(Self {
             n,
             truncation,
@@ -549,7 +526,7 @@ impl DoubleFactorized {
     /// which equals the model's own because a leaf drops a prefix of its ascending order. The
     /// kept eigenpairs are checked against the model's stored leaves, so orbitals or integrals the
     /// model was not built on are refused rather than differentiated.
-    pub fn split_leaves(&self, eri: &Eri, orbitals: &DMatrix<f64>) -> Result<Vec<LeafSplit>> {
+    pub fn split_leaves(&self, eri: &Eri<R>, orbitals: &DMatrix<R>) -> Result<Vec<LeafSplit<R>>> {
         let n = self.n;
         if orbitals.ncols() != n || orbitals.nrows() != eri.m() {
             return Err(invalid(
@@ -564,7 +541,7 @@ impl DoubleFactorized {
         }
         let mut stored = self.leaves.iter();
         let mut out = Vec::with_capacity(decomposed.len());
-        let mut worst = 0f64;
+        let mut worst = R::ZERO;
         for ((sign, values, vectors, augmentation), &keep) in
             decomposed.into_iter().zip(&self.kept_counts)
         {
@@ -580,11 +557,13 @@ impl DoubleFactorized {
                 let leaf = stored.next().ok_or_else(|| {
                     invalid("the double-factorized model has fewer leaves than its counts")
                 })?;
-                worst = worst.max((split.truncated() - leaf.matrix()).amax());
+                worst = (split.truncated() - leaf.matrix())
+                    .iter()
+                    .fold(worst, |a, v| a.larger(v.mag()));
             }
             out.push(split);
         }
-        if worst > 1e-8 {
+        if worst > R::LEAF_MATCH_TOLERANCE {
             return Err(invalid(format!(
                 "the leaves of the active orbitals differ from the double-factorized model's by \
                  {worst:.2e}: the force needs the orbitals and integrals the model was built on"
@@ -605,6 +584,41 @@ impl DoubleFactorized {
     pub fn stored_numbers(&self) -> usize {
         self.kept * (self.n + 1)
     }
+}
+
+impl<R: MolecularReal> DoubleFactorized<R> {
+    /// [`Self::from_eri`] over Bloch orbitals whose momenta `blocks` gives (one mesh point per
+    /// column of `orbitals`): the leaves are the same, and the operator pairs them only where the
+    /// momentum rule allows ([`Self::pairings`]). The orbitals must still be real (a mesh of
+    /// extent two or less); a complex Bloch orbital is refused by name, as without the rule.
+    pub fn from_eri_in_blocks(
+        ctx: &Context,
+        eri: &Eri<R>,
+        orbitals: &DMatrix<Complex<R>>,
+        truncation: f64,
+        blocks: &MomentumBlocks,
+    ) -> Result<Self> {
+        if blocks.orbitals() != orbitals.ncols() {
+            return Err(invalid(
+                "the momentum rule does not describe the active orbitals",
+            ));
+        }
+        Self::build(ctx, eri, orbitals, truncation, None, Some(blocks.clone()))
+    }
+
+    /// The Hermitian parts the two-body operator pairs with themselves: each kept leaf, or, over
+    /// Bloch orbitals, its parts by momentum transfer ([`momentum_pairings`]). The one way the
+    /// leaves are read for the operator and for the momentum characters of the tensor they
+    /// represent.
+    pub fn pairings(&self) -> impl Iterator<Item = Pairing<R>> + '_ {
+        self.leaves.iter().flat_map(move |leaf| {
+            momentum_pairings(
+                self.blocks.as_ref(),
+                leaf.sign,
+                leaf.matrix().map(|v| Complex::new(v, R::ZERO)),
+            )
+        })
+    }
 
     /// The qubit operator `constant + sum h_pq E_pq + (1/2) sum_l s_l (O_l^2 - Q_l)` in
     /// `encoding` (spin-block modes `p + sigma n`), with the dense route's decomposition: the
@@ -613,9 +627,9 @@ impl DoubleFactorized {
         &self,
         ctx: &Context,
         encoding: &Encoding,
-        one: &[C64],
-        constant: f64,
-    ) -> Result<Operator> {
+        one: &[Complex<R>],
+        constant: R,
+    ) -> Result<Operator<R>> {
         let n = self.n;
         if one.len() != n * n || encoding.modes != 2 * n {
             return Err(invalid(
@@ -624,24 +638,24 @@ impl DoubleFactorized {
         }
         // The mapped excitation E^sigma_pr for every pair, once.
         let _excitations = ctx.reserve(product(&[2 * n, 2 * n, 4 * 32])?)?;
-        let mut excitations = Vec::with_capacity(2 * n * n);
+        let mut excitations: Vec<Vec<Term<R>>> = Vec::with_capacity(2 * n * n);
         for spin in 0..2 {
             for p in 0..n {
                 for r in 0..n {
-                    let mapped =
-                        encoding.monomial(ctx, &[(p + spin * n, true), (r + spin * n, false)])?;
+                    let mapped = encoding
+                        .monomial::<R>(ctx, &[(p + spin * n, true), (r + spin * n, false)])?;
                     excitations.push(mapped.terms.clone());
                 }
             }
         }
         let excitation = |spin: usize, p: usize, r: usize| &excitations[(spin * n + p) * n + r];
-        let one_body = |matrix: &dyn Fn(usize, usize) -> C64, floor: f64| -> Vec<Term> {
+        let one_body = |matrix: &dyn Fn(usize, usize) -> Complex<R>, floor: R| -> Vec<Term<R>> {
             let mut out = Vec::new();
             for spin in 0..2 {
                 for p in 0..n {
                     for r in 0..n {
                         let h = matrix(p, r);
-                        if h.norm() > floor {
+                        if h.re.hyp(h.im) > floor {
                             out.extend(excitation(spin, p, r).iter().map(|t| Term {
                                 coefficient: t.coefficient * h,
                                 ..*t
@@ -652,19 +666,23 @@ impl DoubleFactorized {
             }
             out
         };
-        let first = one_body(&|p, r| one[p * n + r], ONE_BODY_FLOOR);
+        let first = one_body(
+            &|p, r| one[p * n + r],
+            raised_tolerance::<R>(ONE_BODY_FLOOR, 16),
+        );
         // The two-body accumulator: one entry per Pauli string, bounded by the dense route's
         // count of distinct spin-orbital quartets.
         let _accumulator = ctx.reserve(product(&[2 * n, 2 * n, 2 * n, 2 * n, 16])?)?;
         let two = accumulate_leaves(self.pairings().map(|p| (p.sign, p.matrix)), &one_body);
-        let second: Vec<Term> = two
+        let pauli_floor = raised_tolerance::<R>(PAULI_FLOOR, 16);
+        let second: Vec<Term<R>> = two
             .into_iter()
-            .filter(|(_, c)| c.norm() > PAULI_FLOOR)
+            .filter(|(_, c)| c.re.hyp(c.im) > pauli_floor)
             .map(|((x, z), coefficient)| Term { x, z, coefficient })
             .collect();
         let qubits = encoding.n_qubits();
-        let identity = encoding.monomial(ctx, &[])?;
-        let mut terms: Vec<Term> = identity
+        let identity = encoding.monomial::<R>(ctx, &[])?;
+        let mut terms: Vec<Term<R>> = identity
             .terms
             .iter()
             .map(|t| Term {
@@ -687,34 +705,36 @@ impl DoubleFactorized {
 
 /// The mapped one-body operator of a matrix: `sum_pr matrix(p, r) E_pr` over the entries above
 /// the floor, as Pauli terms.
-pub(super) type OneBody<'a> = &'a dyn Fn(&dyn Fn(usize, usize) -> C64, f64) -> Vec<Term>;
+pub(super) type OneBody<'a, R> = &'a dyn Fn(&dyn Fn(usize, usize) -> Complex<R>, R) -> Vec<Term<R>>;
 
 /// The two-body Pauli terms `(1/2) sum_l s_l (O_l^2 - Q_l)` of the leaves `(s_l, L_l)` (Hermitian
 /// matrices over the modes `one_body` maps): `O_l` is the mapped one-body operator of the leaf and
 /// `Q_l` that of its square. One entry per Pauli string `(x, z)`; the spin-free route passes real
 /// leaves over its spatial orbitals (one-body operator summed over both spins), the spinor route
 /// complex ones over its spinors.
-pub(super) fn accumulate_leaves(
-    leaves: impl Iterator<Item = (f64, DMatrix<C64>)>,
-    one_body: OneBody,
-) -> HashMap<(u64, u64), C64> {
-    let mut two: HashMap<(u64, u64), C64> = HashMap::new();
+pub(super) fn accumulate_leaves<R: MolecularReal>(
+    leaves: impl Iterator<Item = (R, DMatrix<Complex<R>>)>,
+    one_body: OneBody<R>,
+) -> HashMap<(u64, u64), Complex<R>> {
+    let mut two: HashMap<(u64, u64), Complex<R>> = HashMap::new();
+    let cancelled = raised_tolerance::<R>(1e-14, 16);
     for (sign, l) in leaves {
         let square = &l * &l;
-        let mut strings: HashMap<(u64, u64), C64> = HashMap::new();
-        for t in one_body(&|p, r| l[(p, r)], 0.) {
+        let mut strings: HashMap<(u64, u64), Complex<R>> = HashMap::new();
+        for t in one_body(&|p, r| l[(p, r)], R::ZERO) {
             *strings.entry((t.x, t.z)).or_default() += t.coefficient;
         }
-        let mut strings: Vec<Term> = strings
+        let mut strings: Vec<Term<R>> = strings
             .into_iter()
-            .filter(|(_, c)| c.norm() > 1e-14)
+            .filter(|(_, c)| c.re.hyp(c.im) > cancelled)
             .map(|((x, z), coefficient)| Term { x, z, coefficient })
             .collect();
         strings.sort_unstable_by_key(|t| (t.x, t.z));
-        let half = 0.5 * sign;
+        let half = R::constant(0.5) * sign;
+        let twice = R::constant(2.) * half;
         // O^2 = sum_i c_i^2 + sum_{i<j} c_i c_j {S_i, S_j}; anticommuting pairs cancel.
         for (i, a) in strings.iter().enumerate() {
-            *two.entry((0, 0)).or_default() += half * a.coefficient * a.coefficient;
+            *two.entry((0, 0)).or_default() += a.coefficient * half * a.coefficient;
             for b in &strings[i + 1..] {
                 if ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1 {
                     continue;
@@ -724,11 +744,11 @@ pub(super) fn accumulate_leaves(
                     - (x & z).count_ones() as i32
                     + 2 * (a.z & b.x).count_ones() as i32;
                 *two.entry((x, z)).or_default() +=
-                    2. * half * a.coefficient * b.coefficient * phase(exponent);
+                    a.coefficient * twice * b.coefficient * phase(exponent);
             }
         }
-        for t in one_body(&|p, s| square[(p, s)], 0.) {
-            *two.entry((t.x, t.z)).or_default() -= half * t.coefficient;
+        for t in one_body(&|p, s| square[(p, s)], R::ZERO) {
+            *two.entry((t.x, t.z)).or_default() -= t.coefficient * half;
         }
     }
     two
@@ -738,14 +758,17 @@ pub(super) fn accumulate_leaves(
 /// numbers per leaf, the size of the rotated factors). The verified solver: the tridiagonal QR
 /// iteration alone can stop at a wrong decomposition of a clustered spectrum (a PAW leaf of H2O
 /// was off by 1e-4).
-fn decompose(eri: &Eri, c: &DMatrix<f64>) -> Result<Vec<(f64, Vec<f64>, DMatrix<f64>, bool)>> {
+fn decompose<R: MolecularReal>(
+    eri: &Eri<R>,
+    c: &DMatrix<R>,
+) -> Result<Vec<(R, Vec<R>, DMatrix<R>, bool)>> {
     let mut decomposed = Vec::new();
     let mut failure = None;
     visit(eri, c, &mut |rotated, sign, correction| {
         if failure.is_some() {
             return;
         }
-        match real_eigen(0.5 * (&rotated + rotated.transpose())) {
+        match real_eigen((&rotated + rotated.transpose()) * R::constant(0.5)) {
             Ok((values, vectors)) => decomposed.push((sign, values, vectors, correction)),
             Err(e) => failure = Some(e),
         }
@@ -758,12 +781,12 @@ fn decompose(eri: &Eri, c: &DMatrix<f64>) -> Result<Vec<(f64, Vec<f64>, DMatrix<
 
 /// The eigenpairs of a leaf with eigenvalues `values` that a kept count `keep` drops: the
 /// `values.len() - keep` smallest in magnitude, ties by index (the order `from_eri` drops in).
-pub(crate) fn dropped_prefix(values: &[f64], keep: usize) -> Vec<bool> {
+pub(crate) fn dropped_prefix<R: MolecularReal>(values: &[R], keep: usize) -> Vec<bool> {
     let n = values.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
         (values[a] * values[a])
-            .total_cmp(&(values[b] * values[b]))
+            .total_order(values[b] * values[b])
             .then(a.cmp(&b))
     });
     let mut dropped = vec![false; n];
@@ -773,22 +796,26 @@ pub(crate) fn dropped_prefix(values: &[f64], keep: usize) -> Vec<bool> {
     dropped
 }
 
-fn phase(n: i32) -> C64 {
+fn phase<R: MolecularReal>(n: i32) -> Complex<R> {
     match n.rem_euclid(4) {
-        0 => C64::new(1., 0.),
-        1 => C64::new(0., 1.),
-        2 => C64::new(-1., 0.),
-        _ => C64::new(0., -1.),
+        0 => Complex::new(R::ONE, R::ZERO),
+        1 => Complex::new(R::ZERO, R::ONE),
+        2 => Complex::new(-R::ONE, R::ZERO),
+        _ => Complex::new(R::ZERO, -R::ONE),
     }
 }
 
 /// Every first-factorization leaf of `eri` rotated into `c` (`m x n`), with its sign and whether it
 /// is an augmentation factor (the last ones) rather than a Cholesky vector.
-fn visit(eri: &Eri, c: &DMatrix<f64>, push: &mut dyn FnMut(DMatrix<f64>, f64, bool)) -> Result<()> {
+fn visit<R: MolecularReal>(
+    eri: &Eri<R>,
+    c: &DMatrix<R>,
+    push: &mut dyn FnMut(DMatrix<R>, R, bool),
+) -> Result<()> {
     match eri {
         Eri::Cholesky { .. } | Eri::Translated { .. } => {
             for column in 0..eri.factor_count().unwrap_or(0) {
-                push(c.transpose() * eri.factor(column) * c, 1., false);
+                push(c.transpose() * eri.factor(column) * c, R::ONE, false);
             }
             Ok(())
         }
@@ -796,13 +823,14 @@ fn visit(eri: &Eri, c: &DMatrix<f64>, push: &mut dyn FnMut(DMatrix<f64>, f64, bo
             base, correction, ..
         } => {
             visit(base, c, push)?;
+            // The augmentation's tables are float64 data of the setup: the leaf block of the
+            // (small) rotation is formed on its widened copy and rounded once, as the
+            // augmentation's Coulomb and exchange sums of the SCF are.
+            let wide = c.map(|v| v.report());
             for (weight, factor) in correction.iter() {
                 if weight != 0. {
-                    push(
-                        factor.block(c, c) * weight.abs().sqrt(),
-                        weight.signum(),
-                        true,
-                    );
+                    let block = factor.block(&wide, &wide) * weight.abs().sqrt();
+                    push(block.map(R::constant), R::constant(weight.signum()), true);
                 }
             }
             Ok(())

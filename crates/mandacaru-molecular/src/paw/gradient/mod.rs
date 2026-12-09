@@ -27,7 +27,7 @@ pub use screened::HybridResponse;
 pub use spinor_screened::{pseudo_index, SpinorExchange};
 
 use super::Setup;
-use crate::MolecularIntegrals;
+use crate::{real::MolecularReal, MolecularIntegrals};
 use compensation::{Channel, Moments};
 use mandacaru_math::{Buffer, Result};
 use nalgebra::DVector;
@@ -41,56 +41,56 @@ use nalgebra::DVector;
 /// spinor state's pseudo-orbitals carry the two roles in separate entries
 /// (`w_weight = 0` for a density orbital, `weight = 0` for a `W` orbital),
 /// because its `W` is not diagonal in the eigenbasis of its density.
-pub struct Occupied {
+pub struct Occupied<R = f64> {
     pub spin: usize,
-    pub weight: f64,
-    pub energy: f64,
-    pub w_weight: f64,
-    pub ao: Vec<f64>,
+    pub weight: R,
+    pub energy: R,
+    pub w_weight: R,
+    pub ao: Vec<R>,
 }
 /// The occupied orbitals and the valence density on the grid, as the energy
 /// builds them.
-pub struct GridState<'a> {
+pub struct GridState<'a, R = f64> {
     /// `psi[i * n + k]`: orbital `i` at grid point `k`.
-    pub psi: &'a [f64],
+    pub psi: &'a [R],
     /// The valence density of both spins at each grid point.
-    pub rho: &'a [f64],
+    pub rho: &'a [R],
 }
 /// One named part of the nuclear gradient, `3 * atoms` values in Ha/Bohr.
 /// The name is `term/part`; the term is the energy term the part belongs to.
-pub struct Contribution {
+pub struct Contribution<R = f64> {
     pub name: &'static str,
-    pub gradient: Vec<f64>,
+    pub gradient: Vec<R>,
 }
 
 /// The state-dependent quantities of the PAW terms, built once per gradient.
-pub struct Response<'a> {
+pub struct Response<'a, R: MolecularReal = f64> {
     setup: &'a Setup,
-    integrals: &'a MolecularIntegrals,
-    occupied: &'a [Occupied],
-    grid: GridState<'a>,
+    integrals: &'a MolecularIntegrals<R>,
+    occupied: &'a [Occupied<R>],
+    grid: GridState<'a, R>,
     hf: bool,
     /// Whether the exchange pairs of the occupied orbitals themselves belong to the contraction
     /// (Hartree-Fock only; a spinor state contracts its own).
     pair_exchange: bool,
     unrestricted: bool,
-    channels: Vec<Channel<'a>>,
-    projected: Vec<Vec<DVector<f64>>>,
-    moments: Moments,
+    channels: Vec<Channel<'a, R>>,
+    projected: Vec<Vec<DVector<R>>>,
+    moments: Moments<R>,
 }
 impl Setup {
     /// `hf` selects the Hartree-Fock model (frozen-core exchange and one-center
     /// tensor in the model, exact exchange in the pairs when `pair_exchange`); otherwise the
     /// Kohn-Sham model. `unrestricted` is whether the state carries two spin channels.
-    pub fn response<'a>(
+    pub fn response<'a, R: MolecularReal>(
         &'a self,
-        integrals: &'a MolecularIntegrals,
-        occupied: &'a [Occupied],
-        grid: GridState<'a>,
+        integrals: &'a MolecularIntegrals<R>,
+        occupied: &'a [Occupied<R>],
+        grid: GridState<'a, R>,
         hf: bool,
         unrestricted: bool,
         pair_exchange: bool,
-    ) -> Result<Response<'a>> {
+    ) -> Result<Response<'a, R>> {
         let pair_exchange = hf && pair_exchange;
         if hf
             && integrals
@@ -114,7 +114,7 @@ impl Setup {
                 "the occupied orbitals and the density must match the molecular grid",
             ));
         }
-        let channels = compensation::channels(self);
+        let channels = compensation::channels::<R>(self);
         let stage = integrals.context.stage("force projections");
         let (_, projected) = projections::project(self, integrals, occupied)?;
         drop(stage);
@@ -146,15 +146,15 @@ impl Setup {
         })
     }
 }
-impl Response<'_> {
+impl<R: MolecularReal> Response<'_, R> {
     fn atoms(&self) -> usize {
         self.integrals.geometry.numbers().len()
     }
     /// The potential `sum_A q[A] phi_A(r)` of the compensation charges that the
     /// valence density feels, on the grid (the Coulomb action's local part).
-    pub fn coulomb_potential(&self) -> Result<Buffer<f64>> {
+    pub fn coulomb_potential(&self) -> Result<Buffer<R>> {
         let n = self.integrals.grid.index.points();
-        let mut out = self.integrals.context.allocate::<f64>(n)?;
+        let mut out = self.integrals.context.allocate::<R>(n)?;
         compensation::grid_actions(
             self.integrals,
             &self.channels,
@@ -168,7 +168,7 @@ impl Response<'_> {
     }
     /// The compensation part of the exact-exchange action on every occupied
     /// orbital, `nocc * n` values (Hartree-Fock only).
-    pub fn exchange_action(&self) -> Result<Buffer<f64>> {
+    pub fn exchange_action(&self) -> Result<Buffer<R>> {
         debug_assert!(
             self.pair_exchange,
             "the exchange action needs the exchange pairs"
@@ -177,8 +177,8 @@ impl Response<'_> {
         let mut out = self
             .integrals
             .context
-            .allocate::<f64>(self.occupied.len() * n)?;
-        let mut scratch = self.integrals.context.allocate::<f64>(n)?;
+            .allocate::<R>(self.occupied.len() * n)?;
+        let mut scratch = self.integrals.context.allocate::<R>(n)?;
         compensation::grid_actions(
             self.integrals,
             &self.channels,
@@ -198,9 +198,9 @@ impl Response<'_> {
     /// term itself via [`hubbard_spinor_force`]).
     pub fn contributions(
         &self,
-        core: Option<(&[f64], Option<&[f64]>)>,
+        core: Option<(&[R], Option<&[R]>)>,
         include_hubbard: bool,
-    ) -> Result<Vec<Contribution>> {
+    ) -> Result<Vec<Contribution<R>>> {
         let (setup, integrals) = (self.setup, self.integrals);
         let nocc = self.occupied.len();
         let n = integrals.grid.index.points();
@@ -246,9 +246,8 @@ impl Response<'_> {
             self.hf,
             self.pair_exchange,
         );
-        let contract = |pi: &Vec<Vec<DVector<f64>>>| {
-            projections::force(integrals, self.occupied, &samples, pi)
-        };
+        let contract =
+            |pi: &Vec<Vec<DVector<R>>>| projections::force(integrals, self.occupied, &samples, pi);
         out.push(Contribution {
             name: "projector_potential/projection",
             gradient: contract(&pi.potential),
@@ -343,7 +342,7 @@ impl Response<'_> {
             out.push(Contribution {
                 name: "pairs_exchange/compensation_center",
                 gradient: compensation::field_force(integrals, &self.channels, |a, k| {
-                    let mut sum = 0.;
+                    let mut sum = R::ZERO;
                     for i in 0..nocc {
                         for j in 0..nocc {
                             if occupied[i].spin == occupied[j].spin {

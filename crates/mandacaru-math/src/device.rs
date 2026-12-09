@@ -4,10 +4,17 @@
 //!
 //! A route is a function of the shape: at least [`TRANSFORM_POINTS`] points, an extent the device
 //! can transform, and a context with a device. Never the thread count, the lane or the free
-//! memory. The device's staging copies are reserved in the context's budget for the call (a
-//! budget that cannot hold them is an error of the call, as for any other allocation).
+//! memory.
+//!
+//! The device keeps no memory between calls, and every byte it holds during one is charged to the
+//! context's budget while the call runs (a budget that cannot hold them is an error of the call,
+//! as for any other allocation): the staging buffers a call makes, reserved at their
+//! [`mandacaru_gpu::staging_bytes`] before the call and released when it returns, and the
+//! page-aligned arrays of a solver ([`crate::plane`]), reserved for as long as the solver holds
+//! them. A solve whose workspace and kernel are page-aligned stages only its output.
+use crate::plane::{Pages, Plane};
 use crate::{Context, Error, Real, Result};
-use mandacaru_gpu::{Source, Target};
+use mandacaru_gpu::{Shared, Target};
 use num_complex::Complex;
 use num_complex::Complex32;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,8 +46,7 @@ impl DeviceUse {
 }
 
 /// Points of a float32 transform from which it runs on the device (`32^3`): the floor under
-/// which the fixed cost of a launch is the whole transform. The measured host and device times at
-/// and above it are in `dev_plan/LOG/PARALLEL_LOG.md`, PX-8.7.
+/// which the fixed cost of a launch is the whole transform.
 pub const TRANSFORM_POINTS: usize = 32 * 32 * 32;
 
 /// The precisions with no device (float64: the device computes in float32 at best) transform on
@@ -58,10 +64,60 @@ pub(crate) fn no_transform<T: Real>(
 pub(crate) fn no_solve<T: Real>(
     _ctx: &Context,
     _shape: [usize; 3],
-    _workspace: &mut [Complex<T>],
-    _kernel: &[Complex<T>],
+    _workspace: &mut Plane<T>,
+    _kernel: &Plane<T>,
 ) -> Result<bool> {
     Ok(false)
+}
+
+/// The precisions with no device make no page-aligned array.
+pub(crate) fn no_pages<T: Real>(_ctx: &Context, _shape: [usize; 3]) -> Result<Option<Pages<T>>> {
+    Ok(None)
+}
+
+/// See [`no_pages`].
+pub(crate) fn no_pages_bytes(_ctx: &Context, _shape: [usize; 3]) -> Option<usize> {
+    None
+}
+
+/// See [`no_pages`]: no page-aligned array exists to view.
+pub(crate) fn no_view<T: Real>(_shared: &Shared<Complex32>) -> Option<&[Complex<T>]> {
+    None
+}
+
+/// See [`no_view`].
+pub(crate) fn no_view_mut<T: Real>(_shared: &mut Shared<Complex32>) -> Option<&mut [Complex<T>]> {
+    None
+}
+
+/// Whether an array of the points of `shape` is page-aligned for the device: the context has a
+/// device and the shape rule sends a transform of this extent to it.
+fn paged(ctx: &Context, shape: [usize; 3]) -> Option<usize> {
+    ctx.device()?;
+    let points = shape.iter().try_fold(1usize, |p, &n| p.checked_mul(n))?;
+    (points >= TRANSFORM_POINTS).then_some(points)
+}
+
+/// The float32 array of `shape` in pages for the device (see [`no_pages`]).
+pub(crate) fn float32_pages(ctx: &Context, shape: [usize; 3]) -> Result<Option<Pages<f32>>> {
+    paged(ctx, shape)
+        .map(|points| Pages::allocate(ctx, points))
+        .transpose()
+}
+
+/// The bytes [`float32_pages`] reserves.
+pub(crate) fn float32_pages_bytes(ctx: &Context, shape: [usize; 3]) -> Option<usize> {
+    paged(ctx, shape).and_then(Shared::<Complex32>::capacity_for)
+}
+
+/// The numbers of a float32 page-aligned array.
+pub(crate) fn float32_view(shared: &Shared<Complex32>) -> Option<&[Complex32]> {
+    Some(shared.as_slice())
+}
+
+/// See [`float32_view`].
+pub(crate) fn float32_view_mut(shared: &mut Shared<Complex32>) -> Option<&mut [Complex32]> {
+    Some(shared.as_mut_slice())
 }
 
 /// The plan of `shape` when the shape rule sends a transform of `len` numbers to the device.
@@ -98,10 +154,9 @@ pub(crate) fn float32_transform(
     let Some((device, plan)) = plan(ctx, shape, values.len())? else {
         return Ok(false);
     };
-    // The input copy and the output of the graph, each a staging buffer of its class.
-    let _staging = ctx.reserve(
-        mandacaru_gpu::staging_bytes(values.len().saturating_mul(8)).saturating_mul(2),
-    )?;
+    // The input copy and the output of the graph, each a staging buffer, reserved for the call.
+    let _staging = ctx
+        .reserve(mandacaru_gpu::staging_bytes(values.len().saturating_mul(8)).saturating_mul(2))?;
     device
         .fft3(&plan, Target::Host(values), inverse)
         .map_err(|e| Error::Kernel(e.to_string()))?;
@@ -113,21 +168,23 @@ pub(crate) fn float32_transform(
 pub(crate) fn float32_solve(
     ctx: &Context,
     shape: [usize; 3],
-    workspace: &mut [Complex32],
-    kernel: &[Complex32],
+    workspace: &mut Plane<f32>,
+    kernel: &Plane<f32>,
 ) -> Result<bool> {
-    if kernel.len() != workspace.len() {
+    let len = workspace.as_slice().len();
+    if kernel.as_slice().len() != len {
         return Ok(false);
     }
-    let Some((device, plan)) = plan(ctx, shape, workspace.len())? else {
+    let Some((device, plan)) = plan(ctx, shape, len)? else {
         return Ok(false);
     };
-    // The input copy, the output and the kernel copy, each a staging buffer of its class.
-    let _staging = ctx.reserve(
-        mandacaru_gpu::staging_bytes(workspace.len().saturating_mul(8)).saturating_mul(3),
-    )?;
+    // The output of the graph is a staging buffer; so is a copy of each array that is not in
+    // pages. All are reserved for the call.
+    let staged = 1 + usize::from(!workspace.in_pages()) + usize::from(!kernel.in_pages());
+    let _staging =
+        ctx.reserve(mandacaru_gpu::staging_bytes(len.saturating_mul(8)).saturating_mul(staged))?;
     device
-        .poisson(&plan, Target::Host(workspace), Source::Host(kernel))
+        .poisson(&plan, workspace.target(), kernel.source())
         .map_err(|e| Error::Kernel(e.to_string()))?;
     ctx.note_device(Kernel::Solve);
     Ok(true)

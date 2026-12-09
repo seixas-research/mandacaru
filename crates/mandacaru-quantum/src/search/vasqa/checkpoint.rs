@@ -1,13 +1,25 @@
 use super::{invalid, Schedule};
 use crate::solver::SolveResult;
-use mandacaru_algebra::{amplitude::State, Generator};
+use mandacaru_algebra::{amplitude::State, Generator, Scalar};
 use mandacaru_math::{sha256::sha256, Reservation, Result};
 use serde_json::{json, Value};
+
+/// The angles of a chain as the `f64` numbers a checkpoint file holds (an outside interface); the
+/// widening is exact.
+pub(super) fn widen<T: Scalar>(parameters: &[T]) -> Vec<f64> {
+    parameters.iter().map(|p| p.report()).collect()
+}
+/// The angles of a checkpoint in the precision of the run that resumes it: each rounded once,
+/// as every number a run is given (a float64 checkpoint resumes at float32, a float32 one at
+/// float64 exactly).
+pub(super) fn narrow<T: Scalar>(parameters: &[f64]) -> Vec<T> {
+    parameters.iter().map(|&p| T::constant(p)).collect()
+}
 
 /// The record of an operator pool a chain was written on: the pool size and the SHA-256 of its
 /// generator labels in order. A chain holds raw pool indices, so a pool of another order or
 /// content (a point-group pruning, another pool name) would read them as other operators.
-pub(super) fn pool_record(pool: &[Generator]) -> String {
+pub(super) fn pool_record<T: Scalar>(pool: &[Generator<T>]) -> String {
     let labels: Vec<&str> = pool.iter().map(|g| g.label.as_str()).collect();
     format!("{}:{}", pool.len(), sha256(labels.join("\n").as_bytes()))
 }
@@ -44,7 +56,7 @@ pub struct SearchCheckpoint {
 impl SearchCheckpoint {
     /// Refuses a resume on a pool other than the one the chain was written on, naming both
     /// records: its sequences are raw indices into that pool.
-    pub fn require_pool(&self, pool: &[Generator]) -> Result<()> {
+    pub fn require_pool<T: Scalar>(&self, pool: &[Generator<T>]) -> Result<()> {
         let current = pool_record(pool);
         if self.pool != current {
             return Err(invalid(&format!(
@@ -191,18 +203,18 @@ impl SearchCheckpoint {
         })
     }
 }
-pub struct SearchResult {
-    pub solution: SolveResult,
+pub struct SearchResult<T: Scalar = f64> {
+    pub solution: SolveResult<T>,
     pub records: Vec<Value>,
     pub steps: Vec<Value>,
     pub acceptance: [(usize, usize); 3],
-    pub optimal_cost: f64,
-    pub best_energy: f64,
+    pub optimal_cost: T,
+    pub best_energy: T,
     pub best_energy_indices: Vec<usize>,
-    pub best_energy_parameters: Vec<f64>,
-    pub final_energy: f64,
+    pub best_energy_parameters: Vec<T>,
+    pub final_energy: T,
     pub final_indices: Vec<usize>,
-    pub final_parameters: Vec<f64>,
+    pub final_parameters: Vec<T>,
     pub num_architectures: usize,
     pub num_screenings: usize,
     /// Gradients the optimizer asked for: the others of the `history` entries (one energy per
@@ -227,26 +239,26 @@ pub struct SearchResult {
 /// `solution.energy` holds $E_0$ and `solution.state` holds the corresponding rotated ground
 /// eigenstate; `best_energy` and `optimal_cost` record the weighted ensemble energy and cost
 /// optimized by the search.
-pub struct SubspaceSearchResult {
-    pub solution: SolveResult,
+pub struct SubspaceSearchResult<T: Scalar = f64> {
+    pub solution: SolveResult<T>,
     /// Rayleigh–Ritz sorted eigenstate energies $E_0 \le E_1 \le \dots \le E_{K-1}$.
-    pub energies: Vec<f64>,
+    pub energies: Vec<T>,
     /// Bare expectation energies $\langle \psi_j | H | \psi_j \rangle$ prior to subspace rotation.
-    pub ensemble_energies: Vec<f64>,
+    pub ensemble_energies: Vec<T>,
     /// Orthonormal rotated eigenstates stacked row-major (`k x d`).
-    pub states: State,
+    pub states: State<T>,
     /// Ordering of the reference determinants sorted by bare expectation energy.
     pub reference_indices: Vec<usize>,
     pub records: Vec<Value>,
     pub steps: Vec<Value>,
     pub acceptance: [(usize, usize); 3],
-    pub optimal_cost: f64,
-    pub best_energy: f64,
+    pub optimal_cost: T,
+    pub best_energy: T,
     pub best_energy_indices: Vec<usize>,
-    pub best_energy_parameters: Vec<f64>,
-    pub final_energy: f64,
+    pub best_energy_parameters: Vec<T>,
+    pub final_energy: T,
     pub final_indices: Vec<usize>,
-    pub final_parameters: Vec<f64>,
+    pub final_parameters: Vec<T>,
     pub num_architectures: usize,
     pub num_screenings: usize,
     pub num_gradient_evaluations: usize,

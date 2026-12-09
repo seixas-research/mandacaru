@@ -7,38 +7,47 @@
 //! contractions with `rho` belong to the provider (`hat_overlap`, `ion_overlap`); the dense
 //! contractions with `q` are done here, with the formulas of the solver's energy.
 use super::{Derivatives, Frozen};
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{Real, Result};
+use num_complex::Complex;
 
 /// `dE/dtau` per atom of E1-E4.
-pub struct Electrostatic {
-    pub hats: Vec<[f64; 3]>,
-    pub ion: Vec<[f64; 3]>,
-    pub dense: Vec<[f64; 3]>,
-    pub constants: Vec<[f64; 3]>,
+pub struct Electrostatic<R: Real = f64> {
+    pub hats: Vec<[R; 3]>,
+    pub ion: Vec<[R; 3]>,
+    pub dense: Vec<[R; 3]>,
+    pub constants: Vec<[R; 3]>,
 }
 
 /// `Re (q^+ dU q / 2 + q^+ d u_ion + q d linear)`.
-fn dense_term<D: Derivatives>(d: &D, q: &[C64], atom: usize, axis: usize) -> Result<f64> {
+fn dense_term<R: Real, D: Derivatives<R>>(
+    d: &D,
+    q: &[Complex<R>],
+    atom: usize,
+    axis: usize,
+) -> Result<R> {
     let dense = d.dense(atom, axis)?;
-    let mut sum = C64::new(0.0, 0.0);
+    let mut sum = Complex::new(R::ZERO, R::ZERO);
     for (a, qa) in q.iter().enumerate() {
-        let uq: C64 = q
+        let uq: Complex<R> = q
             .iter()
             .enumerate()
             .map(|(b, qb)| dense.u[(a, b)] * qb)
             .sum();
-        sum += 0.5 * qa.conj() * uq + qa.conj() * dense.uion[a] + qa * dense.linear[a];
+        sum += qa.conj() * R::constant(0.5) * uq + qa.conj() * dense.uion[a] + qa * dense.linear[a];
     }
     Ok(sum.re)
 }
 
-pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Electrostatic> {
+pub fn contract<R: Real, D: Derivatives<R>>(
+    d: &D,
+    frozen: &Frozen<D::Fields, R>,
+) -> Result<Electrostatic<R>> {
     let atoms = d.layout().atoms;
     let mut out = Electrostatic {
-        hats: vec![[0.0; 3]; atoms],
-        ion: vec![[0.0; 3]; atoms],
-        dense: vec![[0.0; 3]; atoms],
-        constants: vec![[0.0; 3]; atoms],
+        hats: vec![[R::ZERO; 3]; atoms],
+        ion: vec![[R::ZERO; 3]; atoms],
+        dense: vec![[R::ZERO; 3]; atoms],
+        constants: vec![[R::ZERO; 3]; atoms],
     };
     for atom in 0..atoms {
         for axis in 0..3 {
@@ -48,7 +57,8 @@ pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Ele
                 .iter()
                 .zip(&overlaps)
                 .map(|(q, o)| (q * o).re)
-                .sum();
+                // The sum of `f64` starts at negative zero; so does this one.
+                .fold(-R::ZERO, |sum, x| sum + x);
             out.ion[atom][axis] =
                 d.ion_overlap(&frozen.fields, atom, axis)? + d.ion_energy(atom, axis)?;
             out.dense[atom][axis] = dense_term(d, &frozen.q, atom, axis)?;

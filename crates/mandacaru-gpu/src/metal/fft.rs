@@ -217,7 +217,7 @@ impl Device {
         };
         let input_data = tensor_data(&input);
         let output_data = tensor_data(&output);
-        let kernel_data = kernel_buffer.as_ref().map(|buffer| tensor_data(buffer));
+        let kernel_data = kernel_buffer.as_ref().map(tensor_data);
         let target = match which {
             Which::Forward => &plan.forward,
             Which::Inverse => &plan.inverse,

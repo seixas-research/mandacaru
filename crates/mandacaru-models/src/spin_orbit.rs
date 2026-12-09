@@ -1,8 +1,8 @@
 //! Angular L.S operators and their separable radial-projector contractions.
 use super::invalid;
-use mandacaru_math::{product, Buffer, Context, Result};
+use mandacaru_math::{gemm::Real, product, Buffer, Context, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::{Complex, Complex64 as C64};
 use std::collections::BTreeMap;
 
 pub fn angular(ctx: &Context, l: usize, real: bool) -> Result<Buffer<C64>> {
@@ -62,19 +62,22 @@ pub struct Channel {
     pub coupling: Buffer<C64>,
 }
 
-pub struct Projectors<'a> {
-    pub left: &'a [C64],
-    pub right: &'a [C64],
+/// The projections of the basis on the projectors of a term, `left` and `right`, in the scalar `R`
+/// of the calculation (the channels' angular and radial tables stay float64 and round once where
+/// they meet them).
+pub struct Projectors<'a, R = f64> {
+    pub left: &'a [Complex<R>],
+    pub right: &'a [Complex<R>],
     pub rows: usize,
     pub columns: usize,
     pub count: usize,
 }
-pub fn pair(
+pub fn pair<R: Real>(
     ctx: &Context,
-    projections: Projectors<'_>,
+    projections: Projectors<'_, R>,
     channels: &[Channel],
     hermitian: bool,
-) -> Result<Buffer<C64>> {
+) -> Result<Buffer<Complex<R>>> {
     let Projectors {
         left,
         right,
@@ -87,14 +90,15 @@ pub fn pair(
         || left
             .iter()
             .chain(right)
-            .any(|v| !v.re.is_finite() || !v.im.is_finite())
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         || (hermitian && (rows != columns || left != right))
     {
         return Err(invalid(
             "invalid spin-orbit projection dimensions, values or Hermitian request",
         ));
     }
-    let mut out = ctx.allocate::<C64>(product(&[2, rows, 2, columns])?)?;
+    let round = |v: C64| Complex::new(R::constant(v.re), R::constant(v.im));
+    let mut out = ctx.allocate::<Complex<R>>(product(&[2, rows, 2, columns])?)?;
     ctx.run(|| {
         for channel in channels {
             if channel.l > 16
@@ -129,14 +133,17 @@ pub fn pair(
             });
             for sigma in 0..2 {
                 for tau in 0..2 {
+                    // The angular and radial tables multiply in float64 and round once.
                     let block = DMatrix::from_fn(count, count, |i, j| {
                         let angular =
                             angular.as_slice()[(sigma * width + i / channel.radial) * 2 * width
                                 + tau * width
                                 + j / channel.radial];
-                        angular
-                            * channel.coupling.as_slice()
-                                [(i % channel.radial) * channel.radial + j % channel.radial]
+                        round(
+                            angular
+                                * channel.coupling.as_slice()
+                                    [(i % channel.radial) * channel.radial + j % channel.radial],
+                        )
                     });
                     let value = &l * block * r.adjoint();
                     for i in 0..rows {
@@ -151,10 +158,11 @@ pub fn pair(
         }
         if hermitian {
             let size = 2 * rows;
+            let half = R::constant(0.5);
             for i in 0..size {
                 for j in 0..=i {
                     let value =
-                        (out.as_slice()[i * size + j] + out.as_slice()[j * size + i].conj()) * 0.5;
+                        (out.as_slice()[i * size + j] + out.as_slice()[j * size + i].conj()) * half;
                     out.as_mut_slice()[i * size + j] = value;
                     out.as_mut_slice()[j * size + i] = value.conj();
                 }

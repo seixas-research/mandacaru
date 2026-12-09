@@ -16,22 +16,28 @@
 //! Eigenvalues are returned shifted by `Crystal::reference`, as `solve()` returns them; the
 //! engine removes it again through `Layout::reference`. Occupations are per spin channel
 //! (`0..=1`); the solver's own occupations carry the degeneracy.
-use super::{Bands, Matrix, Request};
-use crate::{invalid, screened_exchange::ExxDivTreatment, solver, solver::Options, Crystal};
-use mandacaru_math::{storage::StoredMatrix, Buffer, Error, Result, C64};
+use super::{ordered_sum, Bands, Matrix, Request};
+use crate::{
+    invalid, real::PeriodicReal, screened_exchange::ExxDivTreatment, solver, solver::Options,
+    Crystal,
+};
+use mandacaru_math::{
+    archive::Scalar, fft::Fft3, storage::StoredMatrix, Buffer, Error, Real, Result,
+};
 use mandacaru_models::term::EnergySlot;
 use mandacaru_models::{
     self as models, hubbard_request::check_crystal_case, hubbard_request::check_scope,
     hubbard_request::Use,
 };
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 
 /// The scope of an active DFT+U table on a screened hybrid for the consumer `scope`
 /// ([`Use::CrystalForce`] or [`Use::CrystalStress`]): the table of
 /// [`models::hubbard_request`] and the case its hybrid arm leaves out, which the setup and the
 /// snapshot loader refuse by the same name (a spinor). Without an active table or a hybrid there
 /// is nothing to refuse here: an inert table is the plain hybrid.
-pub fn require_hubbard_hybrid_scope(c: &Crystal, scope: Use) -> Result<()> {
+pub fn require_hubbard_hybrid_scope<R: Real>(c: &Crystal<R>, scope: Use) -> Result<()> {
     if c.hubbard.as_ref().is_some_and(|h| h.is_active()) && c.screened_exchange()?.is_some() {
         check_scope(&c.functional, c.precision.name(), scope)?;
         check_crystal_case(&c.functional, c.spinor)?;
@@ -41,14 +47,14 @@ pub fn require_hubbard_hybrid_scope(c: &Crystal, scope: Use) -> Result<()> {
 
 /// Whether the crystal's mesh is reduced by space-group operations: it carries node
 /// permutations or a k-point symmetrizer other than the identity.
-pub fn is_reduced(c: &Crystal) -> bool {
+pub fn is_reduced<R: Real>(c: &Crystal<R>) -> bool {
     let identity = c.qsym.as_slice().iter().enumerate().all(|(i, v)| {
         let want = if i / c.channels == i % c.channels {
-            1.
+            R::ONE
         } else {
-            0.
+            R::ZERO
         };
-        (v - C64::new(want, 0.)).norm() < 1e-12
+        (v - Complex::new(want, R::ZERO)).norm_sqr().report().sqrt() < 1e-12
     });
     !c.permutations.is_empty() || !identity
 }
@@ -60,7 +66,7 @@ pub fn is_reduced(c: &Crystal) -> bool {
 /// spin rotation of every operation). A hybrid is:
 /// its exact exchange rotates the states of the listed points, with the SU(2) factor of every
 /// operation for a spinor ([`crate::star`]). The cause names what to do.
-pub fn reduced_mesh(c: &Crystal) -> std::result::Result<(), String> {
+pub fn reduced_mesh<R: Real>(c: &Crystal<R>) -> std::result::Result<(), String> {
     if let Some(note) = &c.description_unavailable {
         return Err(format!(
             "a k mesh reduced by space-group symmetry whose symmetry operations are unavailable ({note})"
@@ -96,11 +102,10 @@ pub fn reduced_mesh(c: &Crystal) -> std::result::Result<(), String> {
 }
 
 /// The request the engine refuses by: what the crystal is.
-pub fn request(c: &Crystal) -> Request {
+pub fn request<R: Real>(c: &Crystal<R>) -> Request {
     Request {
         functional: c.functional.clone(),
         spinor: c.spinor,
-        single_precision: c.precision.name() != "float64",
     }
 }
 
@@ -168,11 +173,14 @@ pub fn hybrid_state_energy(
 /// The exact-exchange matrices `K_s(k)` (`spin * nk + k`) of the density matrices `densities`,
 /// the operators `-fraction K` is subtracted with in the Hamiltonian; empty for a semilocal
 /// crystal.
-pub fn exchange_operators(
-    c: &Crystal,
-    densities: &[StoredMatrix],
+pub fn exchange_operators<R: PeriodicReal>(
+    c: &Crystal<R>,
+    densities: &[StoredMatrix<R>],
     exxdiv: ExxDivTreatment,
-) -> Result<Vec<Matrix>> {
+) -> Result<Vec<Matrix<R>>>
+where
+    Complex<R>: Scalar,
+{
     if c.screened_exchange()?.is_none() {
         return Ok(Vec::new());
     }
@@ -181,7 +189,13 @@ pub fn exchange_operators(
 
 /// The +U operators `O_s` (`p x p`, one per spin channel) of the density matrices `densities`;
 /// empty when the crystal has no active +U shells.
-pub fn hubbard_operators(c: &Crystal, densities: &[StoredMatrix]) -> Result<Vec<Matrix>> {
+pub fn hubbard_operators<R: PeriodicReal>(
+    c: &Crystal<R>,
+    densities: &[StoredMatrix<R>],
+) -> Result<Vec<Matrix<R>>>
+where
+    Complex<R>: Scalar,
+{
     match &c.hubbard {
         Some(h) if h.is_active() => {
             let n = h.occupations(c, densities)?;
@@ -193,10 +207,13 @@ pub fn hubbard_operators(c: &Crystal, densities: &[StoredMatrix]) -> Result<Vec<
 
 /// Per-(spin, k) +U operators `O_s(k)` (`[spin][k]`) of the density matrices `densities`;
 /// empty when the crystal has no active +U shells.
-pub fn hubbard_operators_per_k(
-    c: &Crystal,
-    densities: &[StoredMatrix],
-) -> Result<Vec<Vec<Matrix>>> {
+pub fn hubbard_operators_per_k<R: PeriodicReal>(
+    c: &Crystal<R>,
+    densities: &[StoredMatrix<R>],
+) -> Result<Vec<Vec<Matrix<R>>>>
+where
+    Complex<R>: Scalar,
+{
     match &c.hubbard {
         Some(h) if h.is_active() => {
             let n = h.occupations(c, densities)?;
@@ -207,45 +224,68 @@ pub fn hubbard_operators_per_k(
 }
 
 /// The fields of an output density, on the mesh.
-pub struct OutputFields {
+pub struct OutputFields<R: Real = f64> {
     /// `v_ee + v_xc` the basis sees, one block of `n` per spin channel.
-    pub local: Buffer<f64>,
+    pub local: Buffer<R>,
     /// The channel potentials `m_a`.
-    pub moments: Buffer<C64>,
+    pub moments: Buffer<Complex<R>>,
     /// `v_xc` alone, spin-averaged (`(v_up + v_dn) / 2` of a polarized run): the potential the
     /// partial core is differentiated against. The core is split in halves between the spin
     /// densities, so `dE_xc / d core = 1/2 (v_up + v_dn)`; `v_up` alone would be wrong by the
     /// half difference of the two potentials. A spinor meta-GGA's is the frame's, before the
     /// unrotation ([`CoreSources`](super::super::fields::CoreSources)).
-    pub xc: Buffer<f64>,
+    pub xc: Buffer<R>,
     /// A meta-GGA's `dE_xc / d tau_core`, the spin average `(v_tau,up + v_tau,dn) / 2` of the
     /// frame's kinetic potentials (the core tau is split in halves between the spins, as the core
     /// density is); `None` for every other functional.
-    pub core_kinetic: Option<Buffer<f64>>,
+    pub core_kinetic: Option<Buffer<R>>,
     /// `K rho^* / V`, the reciprocal weights of the hats and ions.
-    pub weights: Buffer<C64>,
+    pub weights: Buffer<Complex<R>>,
     /// A meta-GGA's `v_tau = dE_xc / d tau`, one block of `n` per spin channel, evaluated on the
     /// output density's own `tau`; `None` for every other functional.
-    pub kinetic: Option<Buffer<f64>>,
+    pub kinetic: Option<Buffer<R>>,
 }
 
 /// The potentials of the density of `densities` with the channel moments `q`.
-pub fn output_fields(c: &Crystal, densities: &[StoredMatrix], q: &[C64]) -> Result<OutputFields> {
+pub fn output_fields<R: PeriodicReal>(
+    c: &Crystal<R>,
+    densities: &[StoredMatrix<R>],
+    q: &[Complex<R>],
+) -> Result<OutputFields<R>>
+where
+    Complex<R>: Scalar,
+{
     output_fields_on(c, Ranks::whole(), densities, q)
 }
 
 /// [`output_fields`] of a crystal split across `ranks`: `densities` holds the density matrices of
 /// the points this rank owns, and the density on the grid is the sum over all of them, in the
 /// order of the points ([`solver::density_on`]).
-pub(crate) fn output_fields_on(
-    c: &Crystal,
+pub(crate) fn output_fields_on<R: PeriodicReal>(
+    c: &Crystal<R>,
     ranks: Ranks<'_>,
-    densities: &[StoredMatrix],
-    q: &[C64],
-) -> Result<OutputFields> {
+    densities: &[StoredMatrix<R>],
+    q: &[Complex<R>],
+) -> Result<OutputFields<R>>
+where
+    Complex<R>: Scalar,
+{
+    R::output_fields_on(c, ranks, densities, q)
+}
+
+/// [`output_fields_on`] in the scalar `R` of the crystal: every field on a grid transform of `R`.
+pub(crate) fn output_fields_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    densities: &[StoredMatrix<R>],
+    q: &[Complex<R>],
+) -> Result<OutputFields<R>>
+where
+    Complex<R>: Scalar,
+{
     let n = c.grid.index.points();
     let (rho, _) = solver::density_on(c, ranks, densities)?;
-    let mut fft = solver::GridFft::for_crystal(c)?;
+    let mut fft = Fft3::<R>::new(&c.context, c.grid.index.shape())?;
     // A meta-GGA is evaluated on the output density's own kinetic density, as the SCF does,
     // in the local potential and in the xc terms alike.
     let tau = if mandacaru_models::functional(&c.functional)?.requires_tau {
@@ -253,18 +293,19 @@ pub(crate) fn output_fields_on(
     } else {
         None
     };
-    let potential = solver::local_potential(
+    let tau = tau.as_ref().map(|t| t.as_slice());
+    let terms = solver::exchange_correlation_in(c, &mut fft, rho.as_slice(), tau)?;
+    let potential = solver::local_potential_in(
         c,
         &mut fft,
         rho.as_slice(),
         q,
-        tau.as_ref().map(|t| t.as_slice()),
-    )?;
-    let terms = solver::exchange_correlation(
-        c,
-        &mut fft,
-        rho.as_slice(),
-        tau.as_ref().map(|t| t.as_slice()),
+        c.context.copy_slice(terms.potential.as_slice())?,
+        terms
+            .kinetic_potential
+            .as_ref()
+            .map(|v| c.context.copy_slice(v.as_slice()))
+            .transpose()?,
     )?;
     // One block of `n` per field channel. The unpolarized partial core is differentiated against
     // the first `c.spins` blocks: the spin average of a collinear run, the Pauli charge channel
@@ -273,20 +314,17 @@ pub(crate) fn output_fields_on(
     if terms.potential.as_slice().len() != c.field_channels() * n {
         return Err(invalid("one xc potential block per field channel"));
     }
+    let spins = R::constant(c.spins as f64);
     let (xc, core_kinetic) = {
-        let mut xc = c.context.allocate::<f64>(n)?;
+        let mut xc = c.context.allocate::<R>(n)?;
         for (k, to) in xc.as_mut_slice().iter_mut().enumerate() {
-            *to = (0..c.spins)
-                .map(|s| terms.potential.as_slice()[s * n + k])
-                .sum::<f64>()
-                / c.spins as f64;
+            *to = ordered_sum((0..c.spins).map(|s| terms.potential.as_slice()[s * n + k])) / spins;
         }
         let average = match terms.kinetic_potential.as_ref() {
             Some(v) => {
-                let mut average = c.context.allocate::<f64>(n)?;
+                let mut average = c.context.allocate::<R>(n)?;
                 for (k, to) in average.as_mut_slice().iter_mut().enumerate() {
-                    *to =
-                        (0..c.spins).map(|s| v.as_slice()[s * n + k]).sum::<f64>() / c.spins as f64;
+                    *to = ordered_sum((0..c.spins).map(|s| v.as_slice()[s * n + k])) / spins;
                 }
                 Some(average)
             }
@@ -294,14 +332,14 @@ pub(crate) fn output_fields_on(
         };
         (xc, average)
     };
-    let mut total = c.context.allocate::<f64>(n)?;
+    let mut total = c.context.allocate::<R>(n)?;
     for (k, to) in total.as_mut_slice().iter_mut().enumerate() {
-        *to = (0..c.spins).map(|s| rho.as_slice()[s * n + k]).sum();
+        *to = ordered_sum((0..c.spins).map(|s| rho.as_slice()[s * n + k]));
     }
-    let mut weights = solver::reciprocal(c, &mut fft, total.as_slice())?;
-    let volume = n as f64 * c.grid.index.dv();
+    let mut weights = solver::reciprocal_in(c, &mut fft, total.as_slice())?;
+    let volume = R::constant(n as f64 * c.grid.index.dv());
     for (w, kernel) in weights.as_mut_slice().iter_mut().zip(c.kernel.as_slice()) {
-        *w = w.conj() * (kernel / volume);
+        *w = w.conj() * (*kernel / volume);
     }
     Ok(OutputFields {
         local: potential.local,
@@ -327,40 +365,49 @@ pub(crate) fn output_fields_on(
 /// The returned bands hold `spins * nk * (16 m^2 + 16 m)` bytes (coefficients, eigenvalues,
 /// occupations) outside the `Context`'s buffers; the caller that keeps them reserves that size
 /// from the `Context` first (`SetupDerivatives::fields` does, before this call).
-pub fn rediagonalize(
-    c: &Crystal,
-    fields: &OutputFields,
+pub fn rediagonalize<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &OutputFields<R>,
     options: &Options,
-    exchange: &[Matrix],
-    hubbard: &[Matrix],
-) -> Result<Vec<Vec<Bands>>> {
+    exchange: &[Matrix<R>],
+    hubbard: &[Matrix<R>],
+) -> Result<Vec<Vec<Bands<R>>>>
+where
+    Complex<R>: Scalar,
+{
     let nk = c.points.len();
-    let per_k: Vec<Vec<Matrix>> = hubbard.iter().map(|o| vec![o.clone(); nk]).collect();
+    let per_k: Vec<Vec<Matrix<R>>> = hubbard.iter().map(|o| vec![o.clone(); nk]).collect();
     rediagonalize_per_k(c, fields, options, exchange, &per_k)
 }
 
 /// [`rediagonalize`] with per-(spin, k) +U operators (`[spin][k]`) for `Projector::Orthonormal`.
-pub fn rediagonalize_per_k(
-    c: &Crystal,
-    fields: &OutputFields,
+pub fn rediagonalize_per_k<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &OutputFields<R>,
     options: &Options,
-    exchange: &[Matrix],
-    hubbard: &[Vec<Matrix>],
-) -> Result<Vec<Vec<Bands>>> {
+    exchange: &[Matrix<R>],
+    hubbard: &[Vec<Matrix<R>>],
+) -> Result<Vec<Vec<Bands<R>>>>
+where
+    Complex<R>: Scalar,
+{
     rediagonalize_per_k_on(c, Ranks::whole(), fields, options, exchange, hubbard)
 }
 
 /// [`rediagonalize_per_k`] of a crystal split across `ranks`: every rank diagonalizes the points
 /// it owns, the eigenvalues of all of them are gathered for the Fermi level, and the bands of the
 /// points of other ranks are empty ([`Bands::elsewhere`]).
-pub(crate) fn rediagonalize_per_k_on(
-    c: &Crystal,
+pub(crate) fn rediagonalize_per_k_on<R: PeriodicReal>(
+    c: &Crystal<R>,
     ranks: Ranks<'_>,
-    fields: &OutputFields,
+    fields: &OutputFields<R>,
     options: &Options,
-    exchange: &[Matrix],
-    hubbard: &[Vec<Matrix>],
-) -> Result<Vec<Vec<Bands>>> {
+    exchange: &[Matrix<R>],
+    hubbard: &[Vec<Matrix<R>>],
+) -> Result<Vec<Vec<Bands<R>>>>
+where
+    Complex<R>: Scalar,
+{
     c.agree(ranks)?;
     let n = c.grid.index.points();
     let hybrid = c.screened_exchange()?.is_some();
@@ -414,20 +461,30 @@ pub(crate) fn rediagonalize_per_k_on(
                         &v.as_slice()[s * n..(s + 1) * n]
                     }
                 });
-                let (eps, coefficient, _) = solver::diagonalize_with_exchange(
+                let (eps, coefficient, _, _) = solver::diagonalize_point(
                     c,
                     &c.points[k],
-                    local,
-                    fields.moments.as_slice(),
-                    kinetic,
-                    hubbard.get(s).and_then(|per_k| per_k.get(k)),
-                    exchange.get(idx),
+                    crate::terms::Potentials {
+                        local,
+                        moments: fields.moments.as_slice(),
+                        kinetic,
+                        hubbard: hubbard.get(s).and_then(|per_k| per_k.get(k)),
+                        exchange: exchange.get(idx),
+                    },
+                    solver::scalar::DiagOptions {
+                        eigensolver: solver::Eigensolver::Direct,
+                        switch_tolerance: 1e-2,
+                        current_residual: 0.0,
+                        previous_y: None,
+                        irrep_projectors: None,
+                    },
+                    None,
                 )?;
                 Ok((eps, coefficient))
             })?;
     // The eigenvalues of every task for the Fermi level: this rank's own, and the other ranks'
     // gathered in the order of the whole crystal's.
-    let mut eigenvalues: Vec<Vec<f64>> = vec![Vec::new(); c.spins * nk];
+    let mut eigenvalues: Vec<Vec<R>> = vec![Vec::new(); c.spins * nk];
     for (&idx, (eps, _)) in owned_tasks.iter().zip(&solved) {
         eigenvalues[idx] = eps.clone();
     }
@@ -438,17 +495,20 @@ pub(crate) fn rediagonalize_per_k_on(
             if eigenvalues[idx].len() != bands {
                 return Err(invalid("a k-point returned the wrong number of bands"));
             }
-            own.extend_from_slice(&eigenvalues[idx]);
+            own.extend(eigenvalues[idx].iter().map(|x| x.report()));
         }
         let all = ranks.gather_sets(c.share.total, c.spins, bands, &own)?;
         for (idx, eps) in eigenvalues.iter_mut().enumerate() {
             if !c.share.owns(idx % nk) {
-                *eps = all[idx * bands..(idx + 1) * bands].to_vec();
+                *eps = all[idx * bands..(idx + 1) * bands]
+                    .iter()
+                    .map(|&x| R::constant(x))
+                    .collect();
             }
         }
     }
     let (_, occupations, _) = crate::solver::compute_occupations(c, &eigenvalues, options)?;
-    let deg = c.degeneracy();
+    let deg = R::constant(c.degeneracy());
     let mut flat = solved.into_iter();
     (0..c.spins)
         .map(|s| {
@@ -457,7 +517,7 @@ pub(crate) fn rediagonalize_per_k_on(
                     if !c.share.owns(k) {
                         return Ok(Bands::elsewhere(c.m));
                     }
-                    let (eps, coefficients): (Vec<f64>, Matrix) = flat
+                    let (eps, coefficients): (Vec<R>, Matrix<R>) = flat
                         .next()
                         .ok_or_else(|| invalid("missing eigensystem entry for (s, k)"))?;
                     Ok(Bands {
@@ -465,7 +525,7 @@ pub(crate) fn rediagonalize_per_k_on(
                             .iter()
                             .map(|&f| f / deg)
                             .collect(),
-                        eigenvalues: eps.iter().map(|e| e + c.reference).collect(),
+                        eigenvalues: eps.iter().map(|e| *e + c.reference).collect(),
                         coefficients,
                     })
                 })
@@ -476,14 +536,20 @@ pub(crate) fn rediagonalize_per_k_on(
 
 /// The density matrices `C (deg f) C^+` of engine bands, in the solver's layout and
 /// normalization (`spin * nk + k`).
-pub fn densities(c: &Crystal, bands: &[Vec<Bands>]) -> Result<Vec<StoredMatrix>> {
+pub fn densities<R: PeriodicReal>(
+    c: &Crystal<R>,
+    bands: &[Vec<Bands<R>>],
+) -> Result<Vec<StoredMatrix<R>>>
+where
+    Complex<R>: Scalar,
+{
     // The points this rank does not own get no matrix below: a share that counts another list
     // would drop owned points without any other symptom.
     c.require_listed_share()?;
     if bands.len() != c.spins || bands.iter().any(|s| s.len() != c.points.len()) {
         return Err(invalid("one set of bands per spin and k-point"));
     }
-    let degeneracy = C64::new(c.degeneracy(), 0.);
+    let degeneracy = Complex::new(R::constant(c.degeneracy()), R::ZERO);
     let nk = c.points.len();
     bands
         .iter()
@@ -494,23 +560,26 @@ pub fn densities(c: &Crystal, bands: &[Vec<Bands>]) -> Result<Vec<StoredMatrix>>
             if c.share.owns(i % nk) {
                 StoredMatrix::new(&c.context, b.density() * degeneracy, false)
             } else {
-                StoredMatrix::new(&c.context, Matrix::zeros(0, 0), false)
+                StoredMatrix::new(&c.context, Matrix::<R>::zeros(0, 0), false)
             }
         })
         .collect()
 }
 
-impl super::Hubbard for Crystal {
-    fn operators(&self, state: &super::State) -> Result<Vec<Matrix>> {
+impl<R: PeriodicReal> super::Hubbard<R> for Crystal<R>
+where
+    Complex<R>: Scalar,
+{
+    fn operators(&self, state: &super::State<R>) -> Result<Vec<Matrix<R>>> {
         let densities = densities(self, &state.bands)?;
         hubbard_operators(self, &densities)
     }
 
     fn orthonormal(
         &self,
-        input: &super::State,
-        bands_state: &super::State,
-    ) -> Result<Option<super::OrthonormalHubbard>> {
+        input: &super::State<R>,
+        bands_state: &super::State<R>,
+    ) -> Result<Option<super::OrthonormalHubbard<R>>> {
         let Some(h) = self.hubbard.as_ref().filter(|h| {
             h.is_active() && h.projector == mandacaru_models::hubbard::Projector::Orthonormal
         }) else {
@@ -522,13 +591,16 @@ impl super::Hubbard for Crystal {
     }
 }
 
-impl Crystal {
+impl<R: PeriodicReal> Crystal<R>
+where
+    Complex<R>: Scalar,
+{
     /// The +U hook of this crystal, `None` when the crystal carries no active DFT+U. The hook is
     /// the operator `O_s` of the density of a state whatever the functional: a hybrid crystal's
     /// exact exchange is a separate operator of the same density
     /// ([`exchange_operators`]), so the provider re-diagonalizes with both and the hook adds
     /// nothing of its own to the exchange.
-    pub fn hubbard_hook(&self) -> Option<&dyn super::Hubbard> {
+    pub fn hubbard_hook(&self) -> Option<&dyn super::Hubbard<R>> {
         if self.hubbard.as_ref().is_some_and(|h| h.is_active()) {
             Some(self)
         } else {

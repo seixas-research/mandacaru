@@ -25,13 +25,14 @@ use super::{
     medium::{frames_bytes, within, Held, Medium},
     ScreenedInteraction,
 };
-use crate::{bloch_mesh::MeshIndex, invalid};
-use mandacaru_math::{Result, C64};
+use crate::{bloch_mesh::MeshIndex, invalid, real::PeriodicReal};
+use mandacaru_math::Result;
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// `W(q)` on the vectors of one mesh vector.
-pub struct Block {
+pub struct Block<R: PeriodicReal = f64> {
     /// The mesh vector in integer mesh steps, folded to the Gamma-centered cell.
     pub steps: [i32; 3],
     /// `q` (Cartesian, Bohr^-1).
@@ -41,7 +42,7 @@ pub struct Block {
     /// `q + G` (Cartesian, Bohr^-1).
     pub vectors: Vec<[f64; 3]>,
     /// `W_{GG'}(q)` (Hartree Bohr^3).
-    pub screened: DMatrix<C64>,
+    pub screened: DMatrix<Complex<R>>,
 }
 
 /// The mesh steps of point `index` folded to the Gamma-centered cell (`-N/2 < i <= N/2`).
@@ -70,8 +71,8 @@ pub fn vector(reciprocal: &Matrix3<f64>, mesh: &MeshIndex, steps: [i32; 3]) -> [
 /// calling thread, outside `Context::run`, as the loop over one polarizability always did: the
 /// polarizability opens regions of the pool itself, whose workers call back into the context,
 /// and a region that holds the calculation while they wait for it never ends.
-pub(crate) fn over_mesh<T: Send>(
-    medium: &Medium<'_>,
+pub(crate) fn over_mesh<T: Send, R: PeriodicReal>(
+    medium: &Medium<'_, R>,
     count: usize,
     lane_bytes: usize,
     task: impl Fn(usize) -> Result<T> + Sync,
@@ -90,13 +91,13 @@ pub(crate) fn over_mesh<T: Send>(
 /// done, and `finish(t, solution, q + G, G)` keeps what the caller needs of its solution.
 /// `vectors` is the most plane waves any vector has and `frames` the bytes of the frames a
 /// transition reads ([`frames_bytes`]), for the memory each lane holds.
-pub(crate) fn solve<T: Send>(
-    medium: &Medium<'_>,
+pub(crate) fn solve<T: Send, R: PeriodicReal>(
+    medium: &Medium<'_, R>,
     count: usize,
     vectors: usize,
     frames: usize,
-    polarizability: impl Fn(usize) -> Result<Held> + Sync,
-    finish: impl Fn(usize, ScreenedInteraction, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
+    polarizability: impl Fn(usize) -> Result<Held<R>> + Sync,
+    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     over_mesh(medium, count, medium.lane_bytes(vectors, frames), |t| {
         let held = polarizability(t)?;
@@ -108,12 +109,12 @@ pub(crate) fn solve<T: Send>(
 /// Reindex `chi(-q)` to `chi(q)` using time-reversal symmetry `chi_{GG'}(q) = chi_{-G,-G'}(-q)^*`
 /// where `G' = -G - g_shift` accounts for reciprocal-lattice folding between `-q` and `q(-t)`.
 /// Returns `None` if the reciprocal sets do not match bijectively.
-pub(crate) fn conjugate_polarizability(
-    chi: &DMatrix<C64>,
+pub(crate) fn conjugate_polarizability<R: PeriodicReal>(
+    chi: &DMatrix<Complex<R>>,
     from_g: &[[i64; 3]],
     to_g: &[[i64; 3]],
     g_shift: [i64; 3],
-) -> Option<DMatrix<C64>> {
+) -> Option<DMatrix<Complex<R>>> {
     if from_g.len() != to_g.len() {
         return None;
     }
@@ -133,14 +134,14 @@ pub(crate) fn conjugate_polarizability(
 
 /// `W(q)` of every mesh vector, in mesh order, from `states[s][k]` (channel `s`, mesh point `k`
 /// of `mesh`, Gamma-anchored), the cell `lattice` (columns, Bohr) and its `reciprocal`.
-pub fn screened(
-    medium: &Medium<'_>,
-    states: &[Vec<Bloch<'_>>],
+pub fn screened<R: PeriodicReal>(
+    medium: &Medium<'_, R>,
+    states: &[Vec<Bloch<'_, R>>],
     mesh: &MeshIndex,
     lattice: &Matrix3<f64>,
     reciprocal: &Matrix3<f64>,
     cutoff: f64,
-) -> Result<Vec<Block>> {
+) -> Result<Vec<Block<R>>> {
     if !(cutoff.is_finite() && cutoff > 0.) {
         return Err(invalid("the screening cutoff must be finite and positive"));
     }
@@ -155,11 +156,11 @@ pub fn screened(
             "the screened interaction needs the states of every mesh point",
         ));
     }
-    let response = |t: usize| -> Result<Held> {
+    let response = |t: usize| -> Result<Held<R>> {
         let steps = folded(mesh, t);
         let q = vector(reciprocal, mesh, steps);
         let g = within(lattice, q, cutoff);
-        let mut pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = Vec::with_capacity(states.len() * n);
+        let mut pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> = Vec::with_capacity(states.len() * n);
         for channel in states {
             for k in 0..n {
                 pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
@@ -168,26 +169,26 @@ pub fn screened(
         medium.polarizability_held(q, g, &pairs, n)
     };
     let block = |t: usize,
-                 solved: ScreenedInteraction,
+                 solved: ScreenedInteraction<R>,
                  vectors: Vec<[f64; 3]>,
                  g: Vec<[i64; 3]>|
-     -> Result<Block> {
+     -> Result<Block<R>> {
         let steps = folded(mesh, t);
         let q = vector(reciprocal, mesh, steps);
         let inverse = solved.inverse_dielectric;
-        let root: Vec<f64> = vectors
+        let root: Vec<R> = vectors
             .iter()
             .map(|v| {
                 let q2 = v.iter().map(|x| x * x).sum::<f64>();
-                if q2 < 1e-14 {
+                R::constant(if q2 < 1e-14 {
                     0.
                 } else {
                     (4. * PI / q2).sqrt()
-                }
+                })
             })
             .collect();
         let mut screened =
-            DMatrix::from_fn(g.len(), g.len(), |i, j| root[i] * inverse[(i, j)] * root[j]);
+            DMatrix::from_fn(g.len(), g.len(), |i, j| inverse[(i, j)] * root[i] * root[j]);
         // Each diagonal element stands for its mini-zone cell: eps^-1_GG(q) times the cell's mean
         // of 4 pi / |q + G|^2 (smooth away from q + G = 0; the q = 0, G = 0 head is the
         // caller's). Every vector of the block is averaged alike, so the block of a zone-boundary
@@ -199,7 +200,7 @@ pub fn screened(
                 continue;
             }
             let average = cell_average(reciprocal, mesh, centre, &Matrix3::identity(), 8)?;
-            screened[(i, i)] = inverse[(i, i)] * average;
+            screened[(i, i)] = inverse[(i, i)] * R::constant(average);
         }
         Ok(Block {
             steps,

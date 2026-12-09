@@ -419,7 +419,7 @@ fn a_message_to_one_rank_arrives_whole_and_in_order_and_a_wrong_length_raises() 
                 ranks.send(0, 6, &[1.0, 2.0])?;
                 return Ok(String::new());
             }
-            Ok(ranks.receive(1, 6, 3).err().unwrap().to_string())
+            Ok(ranks.receive::<f64>(1, 6, 3).err().unwrap().to_string())
         })
         .unwrap();
     assert!(refused[0].contains("2 numbers"), "{}", refused[0]);
@@ -428,7 +428,7 @@ fn a_message_to_one_rank_arrives_whole_and_in_order_and_a_wrong_length_raises() 
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        Ranks::whole().receive(1, 5, 1),
+        Ranks::whole().receive::<f64>(1, 5, 1),
         Err(Error::Invalid(_))
     ));
 }

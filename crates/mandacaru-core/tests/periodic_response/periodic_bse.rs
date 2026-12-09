@@ -42,7 +42,7 @@ fn worst(a: &[[[C64; 3]; 3]], b: &[[[C64; 3]; 3]]) -> f64 {
 #[test]
 fn without_a_kernel_the_excitons_are_the_independent_transitions() {
     // E0: H = D, so every exciton is one transition and the tensor is T5a's independent one.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let op = operator(
@@ -83,7 +83,7 @@ fn the_coupled_exchange_equation_is_the_local_field_dyson_equation() {
     // E1: the full (resonant and antiresonant, coupled) equation with the exchange alone is T5a's
     // Dyson equation on the same columns, by the Woodbury identity; the Tamm-Dancoff tensor of the
     // operator differs from it by the coupling only (recorded).
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let mut optical = Optical::new(vec![0., 0.1, 0.25, 0.4], 0.05, Kernel::Hartree);
@@ -127,7 +127,7 @@ fn the_coupling_form_with_the_exchange_alone_is_the_dyson_equation() {
     // E1 for the production coupling form: with the exchange alone its tensor, summed over every
     // eigenpair of `L^dagger diag(1, -1) L`, is T5a's Dyson equation with local fields and the
     // Woodbury oracle `coupled_tensor`; its lowest root lies at or below the Tamm-Dancoff one.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let mut optical = Optical::new(vec![0., 0.1, 0.25, 0.4], 0.05, Kernel::Hartree);
@@ -178,7 +178,7 @@ fn the_coupling_form_with_the_direct_term_is_its_resolvent() {
     // or below the Tamm-Dancoff one. LiH SZ on 2 x 1 x 1 (two mesh points, so `B` reads the
     // direct term across `k' != k`): `B` symmetric, and since its coarse-mesh head gives a
     // negative Tamm-Dancoff root, `M` is not positive definite and refuses by name.
-    let unstable = solve(&lih("lda-sr"));
+    let unstable = lih_solved();
     let mut request = Request::new(Kernel::Bse, Spin::Singlet);
     request.cutoff = 2.;
     request.coupling = true;
@@ -575,7 +575,7 @@ fn the_operator_is_hermitian_and_its_solvers_agree() {
     // E6 on LiH 2 x 1 x 1 with every band and the direct term: H Hermitian to round-off,
     // Davidson on the real form equal to the dense roots, the Haydock spectrum (the whole Krylov
     // space) equal to the eigenvector sum.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let mut request = Request::new(Kernel::Bse, Spin::Singlet);
@@ -799,7 +799,7 @@ fn a_spinor_crystal_without_spin_orbit_coupling_has_the_collinear_excitons() {
 /// roots and the singlets' excitonic tensor; `spin='triplet'` refuses by name.
 #[test]
 fn a_spin_polarized_crystal_has_the_singlets_and_the_triplets() {
-    let closed = solve(&lih("lda-sr"));
+    let closed = lih_solved();
     let polarized = solve(&Cell {
         spin: true,
         ..lih("lda-sr")

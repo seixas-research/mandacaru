@@ -1,7 +1,7 @@
 //! Owned periodic inputs and results. Numerical loops run detached in Rust.
 use super::{array, copy, error, Array, PyContext};
 use mandacaru_math::{product, storage::MatrixSource, C64};
-use mandacaru_periodic::{spectrum, spectrum::Smearing, Crystal, KPoint, Options, PeriodicResult};
+use mandacaru_periodic::{spectrum::Smearing, Crystal, KPoint, Options, PeriodicResult};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::{prelude::*, types::PyDict};
 use std::sync::Arc;
@@ -1030,25 +1030,12 @@ impl PyPeriodicResult {
         let (energies, _memory) = copy(&c.context, &energies_ha)?;
         let out = py
             .detach(|| {
-                let weights = (0..c.spins)
-                    .flat_map(|_| c.points.iter().map(|p| p.weight))
-                    .collect::<Vec<_>>();
-                if projected {
-                    return mandacaru_periodic::analysis::projected_dos(
-                        c,
-                        &self.inner,
-                        &energies,
-                        width_ha,
-                    );
-                }
-                spectrum::broaden(
-                    &c.context,
+                mandacaru_periodic::analysis::density_of_states(
+                    c,
+                    &self.inner,
                     &energies,
-                    &self.inner.eigenvalues,
-                    &weights,
                     width_ha,
-                    c.degeneracy(),
-                    None,
+                    projected,
                 )
             })
             .map_err(error)?;
@@ -1098,7 +1085,7 @@ impl PyPeriodicResult {
                         "unreferenced band input arrays".into(),
                     ));
                 }
-                let bands = mandacaru_periodic::analysis::bands_of_points(c, &self.inner, &points)?;
+                let bands = mandacaru_periodic::analysis::bands_of_points(c, &self.inner, points)?;
                 Ok::<_, mandacaru_math::Error>((bands.eigenvalues, bands.projections))
             })
             .map_err(error)?;

@@ -1,17 +1,24 @@
 //! The crystal point-group representations of a Born-von Karman supercell: the space-group
 //! operations acting on the orthonormal supercell orbitals, the degenerate-block rotation that
 //! makes each orbital an eigenmode of them, and the Abelian characters a quantum model keeps.
+use crate::real::MolecularReal;
 use crate::symmetry::{finalize_orbital_symmetry, OrbitalSymmetry};
 use crate::{invalid, MolecularIntegrals};
 use mandacaru_algebra::CrystalPointSymmetry;
-use mandacaru_math::{angular, product, Error, Result, C64};
+use mandacaru_math::{angular, product, raised_tolerance, Error, Result, C64};
 use mandacaru_periodic::space_group::{
     detect, double_group::su2, Detection, Magnetism, Structure, Tolerances,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
-pub struct PeriodicRepresentations {
+use num_complex::Complex;
+
+/// The multiples of the rounding unit of the scalar the unitarity bound of a representation is
+/// never under (float64: the bound as entered).
+const UNITARITY_UNITS: u32 = 64;
+
+pub struct PeriodicRepresentations<R = f64> {
     pub labels: Vec<String>,
-    pub matrices: Vec<DMatrix<C64>>,
+    pub matrices: Vec<DMatrix<Complex<R>>>,
     pub orbital_symmetry: OrbitalSymmetry,
     /// Operations the detection found.
     pub found: usize,
@@ -24,7 +31,9 @@ const TOLERANCES: Tolerances = Tolerances::DEFAULT;
 
 /// The supercell's structure (Bohr), read from the integrals' geometry: the one place the
 /// geometry's row lattice enters the detection.
-fn supercell_structure(integrals: &MolecularIntegrals) -> Result<Structure<'static>> {
+fn supercell_structure<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<Structure<'static>> {
     let geom = &integrals.geometry;
     let species: Vec<u32> = geom.numbers().iter().map(|&z| u32::from(z)).collect();
     Structure::from_positions(*geom.cell(), geom.positions(), &species)
@@ -39,7 +48,9 @@ fn supercell_structure(integrals: &MolecularIntegrals) -> Result<Structure<'stat
 /// tolerance), so none is turned into "no symmetry": a refused structure raises, naming the
 /// supercell, as the crystal setup's own detection does for the same structure. A memory budget
 /// error propagates as it is.
-pub fn supercell_detection(integrals: &MolecularIntegrals) -> Result<Detection> {
+pub fn supercell_detection<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<Detection> {
     let structure = supercell_structure(integrals)?;
     match detect(&integrals.context, &structure, &Magnetism::None, TOLERANCES) {
         Ok(detection) => Ok(detection),
@@ -109,8 +120,8 @@ fn harmonic_rotation_block(
     btb.try_inverse()
         .map_or_else(|| DMatrix::identity(k, k), |inv| inv * b.transpose() * a)
 }
-fn group_atom_shells(
-    integrals: &MolecularIntegrals,
+fn group_atom_shells<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     n_atoms: usize,
 ) -> Vec<Vec<(usize, Vec<(usize, i32)>)>> {
     let mut by_atom: Vec<Vec<(usize, Vec<(usize, i32)>)>> = vec![Vec::new(); n_atoms];
@@ -223,8 +234,8 @@ struct SupercellOperation {
 /// The operations of `detection` the supercell's atoms and atomic orbitals are closed under, and
 /// how many the detection found: the one place a spin-free or a spinor representation takes
 /// them from.
-fn supercell_operations(
-    integrals: &MolecularIntegrals,
+fn supercell_operations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     detection: &Detection,
 ) -> Result<(Vec<SupercellOperation>, usize)> {
     let supercell = integrals
@@ -241,7 +252,11 @@ fn supercell_operations(
     let n_atoms = geom.positions().len();
     let pbc = supercell.primitive.pbc();
     let shells = group_atom_shells(integrals, n_atoms);
-    let overlap_f = DMatrix::from_fn(m, m, |i, j| integrals.overlap.as_slice()[i * m + j]);
+    // The operation tables are float64 geometry tables; the overlap they are checked against is
+    // the state's, reported once.
+    let overlap_f = DMatrix::from_fn(m, m, |i, j| {
+        integrals.overlap.as_slice()[i * m + j].report()
+    });
     let mut operations = Vec::new();
     let ops = &detection.operations;
     let found = ops.len();
@@ -315,11 +330,11 @@ fn supercell_operations(
 
 /// Compute space-group representation matrices in the orthonormal supercell MO basis `coefficients`
 /// (`m x ncols`, Lowdin AO representation) for periodic crystals (`integrals.supercell.is_some()`).
-pub fn periodic_representations(
-    integrals: &MolecularIntegrals,
+pub fn periodic_representations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     detection: &Detection,
-    coefficients: &DMatrix<C64>,
-) -> Result<PeriodicRepresentations> {
+    coefficients: &DMatrix<Complex<R>>,
+) -> Result<PeriodicRepresentations<R>> {
     let m = integrals.m();
     if coefficients.nrows() != m {
         return Err(invalid(
@@ -327,12 +342,18 @@ pub fn periodic_representations(
         ));
     }
     let overlap = DMatrix::from_fn(m, m, |i, j| {
-        C64::new(integrals.overlap.as_slice()[i * m + j], 0.)
+        Complex::new(integrals.overlap.as_slice()[i * m + j], R::ZERO)
     });
-    let lowdin = integrals.lowdin.map(|v| C64::new(v, 0.));
+    let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
     let ao_coeffs = &lowdin * coefficients;
+    // The operation tables are float64, rounded once into the scalar of the orbitals.
     representations_of(integrals, detection, coefficients.ncols(), |operation| {
-        ao_coeffs.adjoint() * &overlap * operation.d_ao.map(|v| C64::new(v, 0.)) * &ao_coeffs
+        ao_coeffs.adjoint()
+            * &overlap
+            * operation
+                .d_ao
+                .map(|v| Complex::new(R::constant(v), R::ZERO))
+            * &ao_coeffs
     })
 }
 
@@ -341,26 +362,27 @@ pub fn periodic_representations(
 /// acts as `U(R) x D`, the SU(2) lift of its rotation on the spin and its matrix on the
 /// functions ([`mandacaru_periodic::space_group::double_group::su2`]). A half turn squares to
 /// `-1` on it: the matrices are those of the double group.
-pub fn spinor_periodic_representations(
-    integrals: &MolecularIntegrals,
+pub fn spinor_periodic_representations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     detection: &Detection,
-    coefficients: &DMatrix<C64>,
-) -> Result<PeriodicRepresentations> {
+    coefficients: &DMatrix<Complex<R>>,
+) -> Result<PeriodicRepresentations<R>> {
     let m = integrals.m();
     if coefficients.nrows() != 2 * m {
         return Err(invalid(
             "spinor coefficients disagree with the doubled supercell orbital dimension",
         ));
     }
+    let zero = Complex::new(R::ZERO, R::ZERO);
     let overlap = DMatrix::from_fn(m, m, |i, j| {
-        C64::new(integrals.overlap.as_slice()[i * m + j], 0.)
+        Complex::new(integrals.overlap.as_slice()[i * m + j], R::ZERO)
     });
-    let lowdin = integrals.lowdin.map(|v| C64::new(v, 0.));
+    let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
     let frame = DMatrix::from_fn(2 * m, 2 * m, |r, c| {
         if r / m == c / m {
             lowdin[(r % m, c % m)]
         } else {
-            C64::new(0., 0.)
+            zero
         }
     });
     let ao_coeffs = &frame * coefficients;
@@ -368,13 +390,16 @@ pub fn spinor_periodic_representations(
         if r / m == c / m {
             overlap[(r % m, c % m)]
         } else {
-            C64::new(0., 0.)
+            zero
         }
     });
     representations_of(integrals, detection, coefficients.ncols(), |operation| {
+        // The spin lift and the operation are float64 tables, rounded once into `R`.
         let spin = su2(&operation.r_cart);
         let lifted = DMatrix::from_fn(2 * m, 2 * m, |r, c| {
-            spin[r / m][c / m] * operation.d_ao[(r % m, c % m)]
+            let s = spin[r / m][c / m];
+            Complex::new(R::constant(s.re), R::constant(s.im))
+                * R::constant(operation.d_ao[(r % m, c % m)])
         });
         ao_coeffs.adjoint() * &doubled_overlap * lifted * &ao_coeffs
     })
@@ -382,23 +407,24 @@ pub fn spinor_periodic_representations(
 
 /// The matrices `project` gives for each operation of the supercell, those that stay unitary in
 /// the `ncols` orbitals, with their labels and the multiplets they make.
-fn representations_of(
-    integrals: &MolecularIntegrals,
+fn representations_of<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     detection: &Detection,
     ncols: usize,
-    project: impl Fn(&SupercellOperation) -> DMatrix<C64>,
-) -> Result<PeriodicRepresentations> {
+    project: impl Fn(&SupercellOperation) -> DMatrix<Complex<R>>,
+) -> Result<PeriodicRepresentations<R>> {
     let ctx = &integrals.context;
     let (operations, found) = supercell_operations(integrals, detection)?;
     let mut matrices = Vec::new();
     let mut sym_labels = Vec::new();
+    let unitary = raised_tolerance::<R>(1e-3, UNITARITY_UNITS);
     for operation in &operations {
         let u = project(operation);
-        if (&u * u.adjoint() - DMatrix::<C64>::identity(ncols, ncols))
+        if (&u * u.adjoint() - DMatrix::<Complex<R>>::identity(ncols, ncols))
             .iter()
-            .map(|c| c.norm())
-            .fold(0., f64::max)
-            <= 1e-3
+            .map(|c| c.re.hyp(c.im))
+            .fold(R::ZERO, R::larger)
+            <= unitary
         {
             sym_labels.push(operation.label.clone());
             matrices.push(u);
@@ -406,9 +432,14 @@ fn representations_of(
     }
     if matrices.is_empty() {
         sym_labels.push("E".into());
-        matrices.push(DMatrix::<C64>::identity(ncols, ncols));
+        matrices.push(DMatrix::<Complex<R>>::identity(ncols, ncols));
     }
-    let memory = ctx.reserve(product(&[matrices.len(), ncols, ncols, 16])?)?;
+    let memory = ctx.reserve(product(&[
+        matrices.len(),
+        ncols,
+        ncols,
+        std::mem::size_of::<Complex<R>>(),
+    ])?)?;
     let orbital_symmetry = finalize_orbital_symmetry(ncols, &matrices, memory);
     Ok(PeriodicRepresentations {
         labels: sym_labels,
@@ -446,17 +477,19 @@ pub(crate) fn operations_keeping_every_momentum(
 /// the operations is held to): the same operation up to a phase, as a mirror and its image by a
 /// second mirror (`-1`), or an operation and its copy composed with a translation (a phase on one
 /// momentum).
-fn is_phase_multiple(a: &DMatrix<C64>, b: &DMatrix<C64>) -> bool {
-    let overlap = (a.adjoint() * b).trace() / a.nrows() as f64;
-    if (overlap.norm() - 1.).abs() > 1e-4 {
+fn is_phase_multiple<R: MolecularReal>(a: &DMatrix<Complex<R>>, b: &DMatrix<Complex<R>>) -> bool {
+    let commutation = raised_tolerance::<R>(1e-4, UNITARITY_UNITS);
+    let overlap = (a.adjoint() * b).trace() / R::constant(a.nrows() as f64);
+    let norm = overlap.re.hyp(overlap.im);
+    if (norm - R::ONE).mag() > commutation {
         return false;
     }
-    let phase = overlap / overlap.norm();
+    let phase = overlap / norm;
     (b - a.map(|v| v * phase))
         .iter()
-        .map(|c| c.norm())
-        .fold(0., f64::max)
-        < 1e-4
+        .map(|c| c.re.hyp(c.im))
+        .fold(R::ZERO, R::larger)
+        < commutation
 }
 
 /// The Hermitian matrix whose eigenvectors are the common eigenvectors of the commuting unitary
@@ -469,22 +502,23 @@ fn is_phase_multiple(a: &DMatrix<C64>, b: &DMatrix<C64>) -> bool {
 /// second mirror, each with the three phases of its translation copies, sum to a multiple of the
 /// identity, and the eigenvectors of that are the round-off of the operations, not the
 /// eigenvectors of `M`.
-fn splitting_operator(blocks: &[DMatrix<C64>]) -> DMatrix<C64> {
+fn splitting_operator<R: MolecularReal>(blocks: &[DMatrix<Complex<R>>]) -> DMatrix<Complex<R>> {
     let d = blocks[0].nrows();
-    let mut comb = DMatrix::<C64>::zeros(d, d);
-    let mut summed: Vec<&DMatrix<C64>> = Vec::new();
+    let mut comb = DMatrix::<Complex<R>>::zeros(d, d);
+    let mut summed: Vec<&DMatrix<Complex<R>>> = Vec::new();
     for (k, op) in blocks.iter().enumerate() {
         if summed.iter().any(|earlier| is_phase_multiple(earlier, op)) {
             continue;
         }
         summed.push(op);
+        // The weights are float64 constants of the position, rounded once.
         let w1 = ((k + 1) as f64) * 0.618_033_988_7 + 0.13;
         let w2 = ((k + 1) as f64) * 0.381_966_011_3 + 0.07;
-        let herm = (op + op.adjoint()) * C64::new(0.5 * w1, 0.);
-        let skew = (op - op.adjoint()) * C64::new(0., 0.5 * w2);
+        let herm = (op + op.adjoint()) * Complex::new(R::constant(0.5 * w1), R::ZERO);
+        let skew = (op - op.adjoint()) * Complex::new(R::ZERO, R::constant(0.5 * w2));
         comb += herm + skew;
     }
-    (&comb + comb.adjoint()) * C64::new(0.5, 0.)
+    (&comb + comb.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
 }
 /// Resolve degeneracies among MOs in `coefficients` (grouped by equal energy/value clusters) so
 /// each orbital becomes an eigenmode of commuting unitary symmetry operators in `matrices`.
@@ -497,12 +531,16 @@ fn splitting_operator(blocks: &[DMatrix<C64>]) -> DMatrix<C64> {
 /// make standing waves of both momenta, whose label names one of the two. Every orbital keeps
 /// the momentum it was taken at, so its label is true, and the characters it can carry are those
 /// of the little group.
-pub fn symmetrize_degenerate_blocks(
+pub fn symmetrize_degenerate_blocks<R: MolecularReal>(
     values: &[f64],
     momenta: Option<&[[i64; 3]]>,
-    coefficients: &mut DMatrix<C64>,
-    matrices: &[DMatrix<C64>],
+    coefficients: &mut DMatrix<Complex<R>>,
+    matrices: &[DMatrix<Complex<R>>],
 ) -> Result<()> {
+    let commutation = raised_tolerance::<R>(1e-4, UNITARITY_UNITS);
+    // Two values are one cluster within 1e-8 as entered, and never within less than the rounding
+    // of the scalar that made them.
+    let same_value = raised_tolerance::<R>(1e-8, UNITARITY_UNITS).report();
     let m = values.len();
     if m == 0 || coefficients.ncols() != m || matrices.is_empty() {
         return Ok(());
@@ -514,26 +552,26 @@ pub fn symmetrize_degenerate_blocks(
     let mut start = 0;
     while start < m {
         let mut end = start + 1;
-        while end < m && (values[end] - values[start]).abs() <= 1e-8 {
+        while end < m && (values[end] - values[start]).abs() <= same_value {
             end += 1;
         }
         let d = end - start;
         if d > 1 {
-            let mut sub_ops: Vec<DMatrix<C64>> = Vec::new();
+            let mut sub_ops: Vec<DMatrix<Complex<R>>> = Vec::new();
             for op in matrices {
                 let block = op.view((start, start), (d, d)).into_owned();
-                let leak: f64 = (0..m)
+                let leak: R = (0..m)
                     .flat_map(|r| (start..end).map(move |c| (r, c)))
                     .filter(|&(r, _)| r < start || r >= end)
-                    .map(|(r, c)| op[(r, c)].norm())
-                    .fold(0., f64::max);
-                if leak > 1e-4 {
+                    .map(|(r, c)| op[(r, c)].re.hyp(op[(r, c)].im))
+                    .fold(R::ZERO, R::larger);
+                if leak > commutation {
                     continue;
                 }
                 let moves_momentum = (0..d).any(|r| {
                     (0..d).any(|c| {
                         momentum_of(start + r) != momentum_of(start + c)
-                            && block[(r, c)].norm() > 1e-4
+                            && block[(r, c)].re.hyp(block[(r, c)].im) > commutation
                     })
                 });
                 if moves_momentum {
@@ -541,7 +579,7 @@ pub fn symmetrize_degenerate_blocks(
                 }
                 let commutes = sub_ops.iter().all(|prev| {
                     let diff = prev * &block - &block * prev;
-                    diff.iter().map(|c| c.norm()).fold(0., f64::max) < 1e-4
+                    diff.iter().map(|c| c.re.hyp(c.im)).fold(R::ZERO, R::larger) < commutation
                 });
                 if commutes {
                     sub_ops.push(block);
@@ -561,7 +599,7 @@ pub fn symmetrize_degenerate_blocks(
                     }
                 }
                 for (_, columns) in groups.iter().filter(|(_, columns)| columns.len() > 1) {
-                    let blocks: Vec<DMatrix<C64>> = sub_ops
+                    let blocks: Vec<DMatrix<Complex<R>>> = sub_ops
                         .iter()
                         .map(|op| op.select_rows(columns).select_columns(columns))
                         .collect();

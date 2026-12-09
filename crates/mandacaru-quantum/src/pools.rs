@@ -3,8 +3,8 @@
 use super::algebra::{excitation_pool_filtered, Generator, Term};
 use super::{Encoding, Operator};
 use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Scalar};
-use num_complex::Complex;
 use mandacaru_math::{product, Context, Error, Reservation, Result};
+use num_complex::Complex;
 use std::collections::BTreeSet;
 
 fn label_matches_excitation(

@@ -17,7 +17,9 @@ use super::{
     topology::{self, Adaptive, Flow, Z2},
     Bands, Manifold, Metal, Sampler,
 };
-use mandacaru_math::{Error, Result};
+use crate::real::PeriodicReal;
+use mandacaru_math::{archive::Scalar, Error, Result};
+use num_complex::Complex;
 
 /// Halvings of a transverse interval before a flow gives up.
 pub const DEPTH: u32 = 6;
@@ -74,7 +76,7 @@ pub struct PlaneFlow {
 
 /// The crystal is time-reversal invariant: a spinor with a time-reversal-invariant density and no
 /// magnetic moment, or an unpolarized scalar-relativistic one (spin degenerate by construction).
-pub fn time_reversal_invariant(c: &crate::Crystal) -> bool {
+pub fn time_reversal_invariant<R: PeriodicReal>(c: &crate::Crystal<R>) -> bool {
     if c.spinor {
         c.time_reversal
     } else {
@@ -87,14 +89,17 @@ fn trim(offset: f64) -> bool {
 }
 
 /// The sorted centers of one string and the smallest singular value of its links.
-fn string(
-    sampler: &Sampler,
+fn string<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     manifold: &Manifold,
     direction: usize,
     length: usize,
     origin: [f64; 3],
     channel: usize,
-) -> Result<(Vec<f64>, f64)> {
+) -> Result<(Vec<f64>, f64)>
+where
+    Complex<R>: Scalar,
+{
     let mut size = [1; 3];
     size[direction] = length;
     let lattice = sampler.lattice(size, origin, manifold)?;
@@ -106,14 +111,17 @@ fn string(
 /// points along `G_direction`, and `size[transverse]` equal transverse intervals over the period
 /// (half of them, rounded up, over the half period of a time-reversal-invariant plane), each
 /// bisected to a depth of [`DEPTH`].
-pub fn plane_flow(
-    sampler: &Sampler,
+pub fn plane_flow<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     normal: usize,
     direction: usize,
     size: [usize; 3],
     offset: f64,
     bands: Bands,
-) -> Result<PlaneFlow> {
+) -> Result<PlaneFlow>
+where
+    Complex<R>: Scalar,
+{
     let axes = plane_axes(normal)?;
     let transverse = if direction == axes[0] {
         axes[1]
@@ -267,7 +275,10 @@ pub struct Indices {
 /// `(nu_0; nu_1 nu_2 nu_3)` from the flows of the six planes. `nu_j` is the Z2 index of the plane
 /// `k_j = 1/2` and `nu_0` that of `k_j = 0` plus it, mod 2, which must agree for the three `j`.
 /// Strings run along `G_{(c+1) mod 3}` of the mesh `size`.
-pub fn indices(sampler: &Sampler, size: [usize; 3]) -> Result<Indices> {
+pub fn indices<R: PeriodicReal>(sampler: &Sampler<'_, R>, size: [usize; 3]) -> Result<Indices>
+where
+    Complex<R>: Scalar,
+{
     if !time_reversal_invariant(sampler.crystal) {
         return Err(Error::Unsupported(
             "the Z2 indices need a time-reversal-invariant crystal; a collinear spin-polarized or \

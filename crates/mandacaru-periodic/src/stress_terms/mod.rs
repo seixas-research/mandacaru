@@ -58,7 +58,7 @@
 //! (`n_up/dn = (n +- |m|)/2`): the pointwise rotation holds the node values fixed, and the
 //! spectral gradient strain acts after it. The strain acts on space only (`T (x) I2`).
 //!
-//! [`stress`] raises `Unsupported` for hybrids (they go through [`stress_hybrid`]), float32 and
+//! [`stress`] raises `Unsupported` for hybrids (they go through [`stress_hybrid`]) and
 //! more than two spin channels (the rVV10 forms of PBE and r2SCAN are differentiated: X-6); a
 //! missing term would give a silently wrong stress, so a provider that cannot supply a term
 //! raises, it never returns zero.
@@ -76,20 +76,21 @@ use super::{
     gradient::{Frozen, Layout, Matrix, SpinOrbit, Term},
     invalid,
 };
-use mandacaru_math::{Error, Result, C64};
+use mandacaru_math::{Error, Real, Result};
 use mandacaru_models as models;
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 
 /// `[a][b]`: the derivative with respect to the strain entry `eps_ab`.
 pub type Tensor<T> = [[T; 3]; 3];
 
 /// The dense channel arrays differentiated (E-5, E-6): `U` (`channels x channels`), `u_ion`,
 /// `linear` (per channel), and `E_ion`.
-pub struct Dense {
-    pub u: Tensor<Matrix>,
-    pub u_ion: Tensor<Vec<C64>>,
-    pub linear: Tensor<Vec<C64>>,
-    pub e_ion: Tensor<f64>,
+pub struct Dense<R: Real = f64> {
+    pub u: Tensor<Matrix<R>>,
+    pub u_ion: Tensor<Vec<Complex<R>>>,
+    pub linear: Tensor<Vec<Complex<R>>>,
+    pub e_ion: Tensor<R>,
 }
 
 /// A geometry provider for the strain: everything the stress needs that is not the converged
@@ -97,7 +98,7 @@ pub struct Dense {
 /// `eps_ab` (energies, never a stress) at the pins of the module documentation.
 /// A provider and its fields are `Sync`: the matrix terms produce their per-k-point derivatives on
 /// k-point lanes, different k-points at once.
-pub trait Strain: Sync {
+pub trait Strain<R: Real = f64>: Sync {
     /// The potentials, moments and output-density data (opaque to the engine).
     type Fields: Sync;
 
@@ -123,18 +124,18 @@ pub trait Strain: Sync {
     /// provider's working arrays; [`pulay::contract`] adds `C` and the `dC` of every direction).
     fn lane_bytes(&self, terms: usize) -> Result<usize>;
     /// The channel blocks `B_a` (`p x p`, strain independent).
-    fn blocks(&self) -> &[Matrix];
+    fn blocks(&self) -> &[Matrix<R>];
     /// `q` with `S = S_grid + C q C^+`.
-    fn augmentation(&self) -> &Matrix;
+    fn augmentation(&self) -> &Matrix<R>;
     /// `D_ion`.
-    fn ion_operator(&self) -> &Matrix;
+    fn ion_operator(&self) -> &Matrix<R>;
     /// The cell volume (Bohr^3).
     fn volume(&self) -> f64;
     /// `C_k` (`m x p`).
-    fn projection(&self, k: usize) -> Result<Matrix>;
+    fn projection(&self, k: usize) -> Result<Matrix<R>>;
     /// `sum_ab E_ab dC_ab` (`m x p`) for each direction `E`, the quadrature spheres rigid about
     /// their atoms.
-    fn projection_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Matrix>>;
+    fn projection_strain(&self, k: usize, directions: &[Direction]) -> Result<Vec<Matrix<R>>>;
     /// `Re tr[M_t dM_t(E)]` of every term `t` of `terms` for every spin channel and direction
     /// `E`, at k-point `k` with the potentials of `fields` held fixed: `[spin][term][direction]`.
     /// `M_t` is the energy-weighted density `W` of [`Term::Overlap`] and the density `D` of the
@@ -147,34 +148,35 @@ pub trait Strain: Sync {
         &self,
         k: usize,
         fields: &Self::Fields,
-        matrices: &[SpinMatrices],
+        matrices: &[SpinMatrices<R>],
         terms: &[Term],
         directions: &[Direction],
-    ) -> Result<Vec<Vec<Vec<f64>>>>;
+    ) -> Result<Vec<Vec<Vec<R>>>>;
     /// The channel potentials `m_a`.
-    fn moments<'a>(&self, fields: &'a Self::Fields) -> &'a [C64];
+    fn moments<'a>(&self, fields: &'a Self::Fields) -> &'a [Complex<R>];
     /// E-1..E-4 at the output density of `fields` and the moments `q`.
-    fn hartree(&self, fields: &Self::Fields, q: &[C64]) -> Result<electrostatic::Hartree>;
+    fn hartree(&self, fields: &Self::Fields, q: &[Complex<R>])
+        -> Result<electrostatic::Hartree<R>>;
     /// E-5 and E-6.
-    fn dense(&self) -> Result<Dense>;
+    fn dense(&self) -> Result<Dense<R>>;
     /// E-7.
-    fn constants(&self) -> Result<Tensor<f64>>;
+    fn constants(&self) -> Result<Tensor<R>>;
     /// X-1, X-3, X-4, X-5.
-    fn xc(&self, fields: &Self::Fields) -> Result<xc::Terms>;
+    fn xc(&self, fields: &Self::Fields) -> Result<xc::Terms<R>>;
 
     /// The spin-orbit operator `B` of a spinor crystal ([`SpinOrbit`]). A provider without
     /// spin-orbit data raises `Unsupported` (never an empty operator).
-    fn spin_orbit(&self) -> Result<&SpinOrbit> {
+    fn spin_orbit(&self) -> Result<&SpinOrbit<R>> {
         Err(no_spin_orbit())
     }
     /// `C^SO_k` (`m x p_so`): the projections of the Bloch sums on the spin-orbit union
     /// projectors, in the scalar frame.
-    fn spin_orbit_projection(&self, _k: usize) -> Result<Matrix> {
+    fn spin_orbit_projection(&self, _k: usize) -> Result<Matrix<R>> {
         Err(no_spin_orbit())
     }
     /// `sum_ab E_ab dC^SO_ab` (`m x p_so`) per direction, the quadrature spheres rigid about
     /// their atoms.
-    fn spin_orbit_strain(&self, _k: usize, _directions: &[Direction]) -> Result<Vec<Matrix>> {
+    fn spin_orbit_strain(&self, _k: usize, _directions: &[Direction]) -> Result<Vec<Matrix<R>>> {
         Err(no_spin_orbit())
     }
 }
@@ -185,9 +187,9 @@ fn no_spin_orbit() -> Error {
 
 /// The density `D` and the energy-weighted density `W` of one spin channel at one k-point, as the
 /// contraction of the matrix terms reads them.
-pub struct SpinMatrices {
-    pub density: Matrix,
-    pub weighted: Matrix,
+pub struct SpinMatrices<R: Real = f64> {
+    pub density: Matrix<R>,
+    pub weighted: Matrix<R>,
 }
 
 /// `dF/d eps_ab` term by term, so a caller can report, gate or damage one term.
@@ -342,7 +344,7 @@ fn check(layout: &Layout, hybrid: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<()> {
+fn validate<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<()> {
     let l = s.layout();
     let fine = l.degeneracy > 0.0
         && l.degeneracy.is_finite()
@@ -370,7 +372,7 @@ fn validate<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<()> {
             && b.eigenvalues.len() == nb
             && b.occupations.len() == nb
             && b.eigenvalues.iter().all(|x| x.is_finite())
-            && b.occupations.iter().all(|f| f.is_finite() && *f >= 0.)
+            && b.occupations.iter().all(|f| f.is_finite() && *f >= R::ZERO)
     });
     if !consistent {
         return Err(invalid("crystal stress: inconsistent bands"));
@@ -385,18 +387,18 @@ fn validate<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<()> {
 
 /// The stress of a consistent frozen state (no re-diagonalization): refuses what is not
 /// differentiated, contracts every term.
-pub fn stress<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Stress> {
+pub fn stress<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<Stress> {
     stress_on(s, Ranks::whole(), frozen)
 }
 
 /// [`stress`] with the k-points split across `ranks`.
-pub(crate) fn stress_on<S: Strain>(
+pub(crate) fn stress_on<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
-    frozen: &Frozen<S::Fields>,
+    frozen: &Frozen<S::Fields, R>,
 ) -> Result<Stress> {
     check_request(s.layout())?;
-    validate(s, frozen)?;
+    validate::<R, S>(s, frozen)?;
     Ok(Stress::new(
         contract_on(s, ranks, frozen)?,
         s.volume(),
@@ -407,13 +409,13 @@ pub(crate) fn stress_on<S: Strain>(
 /// The stress of a scalar collinear HYBRID crystal: every semilocal term of [`contract`]
 /// (with `W` built from the bands of the hybrid Hamiltonian, which is the frozen state's job)
 /// plus the explicit derivative of the screened exact exchange, [`hybrid::exchange_terms`].
-pub fn stress_hybrid<S: Strain>(
+pub fn stress_hybrid<R: Real, S: Strain<R>>(
     s: &S,
-    frozen: &Frozen<S::Fields>,
+    frozen: &Frozen<S::Fields, R>,
     exchange: hybrid::Terms,
 ) -> Result<Stress> {
     check_hybrid_request(s.layout())?;
-    validate(s, frozen)?;
+    validate::<R, S>(s, frozen)?;
     let mut breakdown = contract(s, frozen)?;
     breakdown.exchange = exchange.total();
     breakdown.exchange_parts = Some(exchange);
@@ -425,17 +427,17 @@ pub fn stress_hybrid<S: Strain>(
 }
 
 /// The term-by-term contraction on a consistent frozen state.
-pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Breakdown> {
+pub fn contract<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<Breakdown> {
     contract_on(s, Ranks::whole(), frozen)
 }
 
 /// [`contract`] with the k-points split across `ranks` ([`pulay::contract_on`]).
-pub(crate) fn contract_on<S: Strain>(
+pub(crate) fn contract_on<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
-    frozen: &Frozen<S::Fields>,
+    frozen: &Frozen<S::Fields, R>,
 ) -> Result<Breakdown> {
-    validate(s, frozen)?;
+    validate::<R, S>(s, frozen)?;
     // The term loop of the strain derivative (`derivative_terms`).
     crate::derivative_terms::stress(s, ranks, frozen)
 }

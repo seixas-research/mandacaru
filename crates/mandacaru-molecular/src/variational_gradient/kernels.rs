@@ -5,23 +5,28 @@
 //! leaves are applied in their factored form (an atom's `m x r` frame and a small core), so
 //! nothing larger than the `m x m` matrices of one column and the result itself exists: the dense
 //! `m^4` tensor of the canonical frame is never formed.
+//!
+//! The kernels are generic in the scalar `R` of the calculation: a float32 column is held as the
+//! exact float64 widening the pair-factor operations take, and every contraction runs at `R`
+//! (the leaves and weights of a correction, tables built once at float64, are rounded once).
 use crate::integrals::Eri;
+use crate::real::MolecularReal;
 use mandacaru_math::{Error, Result};
 use mandacaru_paw::{pair_leaves::PairCorrection, pair_leaves::PairFactor};
 use nalgebra::DMatrix;
 
 /// The signed factors of a Coulomb pair matrix, read one at a time.
-pub struct Factors<'a> {
-    base: &'a Eri,
+pub struct Factors<'a, R: MolecularReal = f64> {
+    base: &'a Eri<R>,
     correction: Option<&'a PairCorrection>,
     m: usize,
     count: usize,
 }
 
-impl<'a> Factors<'a> {
+impl<'a, R: MolecularReal> Factors<'a, R> {
     /// The factors of `eri`: a Cholesky or translated base, with its separable corrections when
     /// it is augmented. A packed table has no factors and raises.
-    pub fn new(eri: &'a Eri) -> Result<Self> {
+    pub fn new(eri: &'a Eri<R>) -> Result<Self> {
         let (base, correction) = match eri {
             Eri::Augmented {
                 base, correction, ..
@@ -49,14 +54,14 @@ impl<'a> Factors<'a> {
 
     /// Calls `visit(w, B)` for every factor: a Cholesky column as one transient `m x m` matrix, a
     /// stored leaf as it is held.
-    pub fn for_each(&self, mut visit: impl FnMut(f64, PairFactor<'_>)) {
+    pub fn for_each(&self, mut visit: impl FnMut(R, PairFactor<'_>)) {
         for column in 0..self.count {
-            let factor = self.base.factor(column);
-            visit(1., PairFactor::Dense(&factor));
+            let factor = self.base.factor(column).map(|v| v.widen());
+            visit(R::ONE, PairFactor::Dense(&factor));
         }
         if let Some(correction) = self.correction {
             for (weight, factor) in correction.iter() {
-                visit(weight, factor);
+                visit(R::constant(weight), factor);
             }
         }
     }
@@ -66,10 +71,10 @@ impl<'a> Factors<'a> {
     /// blocks only, `(n_L x n_R)` each.
     pub fn blocks(
         &self,
-        pairs: &[(&DMatrix<f64>, &DMatrix<f64>)],
-        mut visit: impl FnMut(f64, &[DMatrix<f64>]),
+        pairs: &[(&DMatrix<R>, &DMatrix<R>)],
+        mut visit: impl FnMut(R, &[DMatrix<R>]),
     ) {
-        let mut blocks: Vec<DMatrix<f64>> = pairs
+        let mut blocks: Vec<DMatrix<R>> = pairs
             .iter()
             .map(|(l, r)| DMatrix::zeros(l.ncols(), r.ncols()))
             .collect();
@@ -82,7 +87,7 @@ impl<'a> Factors<'a> {
     }
 
     /// `J(d)_pq = sum_rs d_rs (pq|rs)` of a symmetric `d` (orthonormal basis).
-    pub fn coulomb(&self, d: &DMatrix<f64>) -> DMatrix<f64> {
+    pub fn coulomb(&self, d: &DMatrix<R>) -> DMatrix<R> {
         let mut j = DMatrix::zeros(self.m, self.m);
         self.for_each(|weight, factor| {
             let charge = factor.trace_with(d);
@@ -94,15 +99,15 @@ impl<'a> Factors<'a> {
     /// `(r c | b d)` of the canonical orbitals `c` (all `m`, rows `r`) against the model
     /// orbitals `ct` (`m x t`, columns `c`, `b`, `d`): the `m t^3` block, row-major
     /// `[r][c][b][d]`, the only integrals the model block of the two-body density meets.
-    pub fn model_block(&self, c: &DMatrix<f64>, ct: &DMatrix<f64>) -> Vec<f64> {
+    pub fn model_block(&self, c: &DMatrix<R>, ct: &DMatrix<R>) -> Vec<R> {
         let (m, t) = (c.ncols(), ct.ncols());
-        let mut tensor = vec![0.; m * t * t * t];
+        let mut tensor = vec![R::ZERO; m * t * t * t];
         self.blocks(&[(c, ct), (ct, ct)], |weight, blocks| {
             let (left, right) = (&blocks[0], &blocks[1]);
             for r in 0..m {
                 for k in 0..t {
                     let head = weight * left[(r, k)];
-                    if head == 0. {
+                    if head == R::ZERO {
                         continue;
                     }
                     let base = (r * t + k) * t * t;
@@ -119,16 +124,16 @@ impl<'a> Factors<'a> {
 
     /// The occupied-virtual integrals `(ia|jb)` of the sets `(co, cv)`, row-major
     /// `[(i, a)][(j, b)]`.
-    pub fn ov_matrix(&self, co: &DMatrix<f64>, cv: &DMatrix<f64>) -> DMatrix<f64> {
+    pub fn ov_matrix(&self, co: &DMatrix<R>, cv: &DMatrix<R>) -> DMatrix<R> {
         self.cross_matrix((co, cv), (co, cv))
     }
 
     /// `(i a | j b)` of two sets of orbital pairs `(L, R)`: `[(i, a)][(j, b)]`.
     pub fn cross_matrix(
         &self,
-        first: (&DMatrix<f64>, &DMatrix<f64>),
-        second: (&DMatrix<f64>, &DMatrix<f64>),
-    ) -> DMatrix<f64> {
+        first: (&DMatrix<R>, &DMatrix<R>),
+        second: (&DMatrix<R>, &DMatrix<R>),
+    ) -> DMatrix<R> {
         let (n1, n2) = (
             first.0.ncols() * first.1.ncols(),
             second.0.ncols() * second.1.ncols(),
@@ -141,7 +146,7 @@ impl<'a> Factors<'a> {
             let (a, b) = (a.as_slice(), b.as_slice());
             for (j, &y) in b.iter().enumerate() {
                 let y = weight * y;
-                if y == 0. {
+                if y == R::ZERO {
                     continue;
                 }
                 let mut column = out.column_mut(j);
@@ -156,18 +161,18 @@ impl<'a> Factors<'a> {
 
 /// `(J, K)` of `x` in the orbital basis `c`: `J_pq = sum_rs x_rs (pq|rs)`, `K_pq = sum_rs x_rs
 /// (pr|sq)` for `x` over the orbitals (columns of `c`, orthonormal-basis coefficients).
-pub fn coulomb_exchange(
-    eri: &Eri,
-    c: &DMatrix<f64>,
-    x: &DMatrix<f64>,
-) -> (DMatrix<f64>, DMatrix<f64>) {
+pub fn coulomb_exchange<R: MolecularReal>(
+    eri: &Eri<R>,
+    c: &DMatrix<R>,
+    x: &DMatrix<R>,
+) -> (DMatrix<R>, DMatrix<R>) {
     let ortho = c * x * c.transpose();
     let (j, k) = crate::scf::real_jk(eri, eri.m(), &ortho);
     (c.tr_mul(&j) * c, c.tr_mul(&k) * c)
 }
 
 /// `(J - K/2)(x)` in the orbital basis `c`.
-pub fn fock_response(eri: &Eri, c: &DMatrix<f64>, x: &DMatrix<f64>) -> DMatrix<f64> {
+pub fn fock_response<R: MolecularReal>(eri: &Eri<R>, c: &DMatrix<R>, x: &DMatrix<R>) -> DMatrix<R> {
     let (j, k) = coulomb_exchange(eri, c, x);
-    j - k * 0.5
+    j - k * R::constant(0.5)
 }

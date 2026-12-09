@@ -27,6 +27,51 @@ pub trait GridReal: Real + Sum {
     /// over a few hundred thousand points adds in runs, so that the running total never absorbs
     /// terms below its own rounding ([`RunningSum`], [`chunked_sum`]).
     const SUM_CHUNK: usize;
+    /// `mu / n` or `omega~` below which the noncollinear gradient reduction takes a Gauss-rule
+    /// estimate of the removable quotient `d`
+    /// ([`noncollinear_gga::SERIES_BELOW`](super::noncollinear_gga::SERIES_BELOW) is the float64 value).
+    const SERIES_BELOW: Self;
+    /// `mu / n` or `omega~` below which the quantities that carry `1 / mu` or `1 / omega` come
+    /// from the point Hessian: about the square root of the rounding, where the quotient's error
+    /// and the series' truncation meet.
+    const FLOOR: Self;
+    /// The resolved `omega~` below which `omega` is taken as small whatever the ratio says: the
+    /// mixture quotient carries `eps / (mu~ NOISE_BELOW)` of relative error at best.
+    const NOISE_BELOW: Self;
+    /// `mu / n` and `omega~` both below which `d` is the Hessian's mixed derivative.
+    const ORIGIN: Self;
+    /// The relative size of a frame density `(n -+ |m|) / 2` around zero that is the rounding of a
+    /// difference of two numbers of size `n` ([`crate::frame_clamp::DENSITY_NOISE`] is the
+    /// float64 value).
+    const DENSITY_NOISE: Self;
+    /// The relative size of a kinetic frame density below zero that is the same rounding.
+    const KINETIC_NOISE: Self;
+    /// The energy per volume of `kind`, its five partials and their symmetric second partials at
+    /// `(up, down, uu, ud, dd)` ([`xc::point_hessian_as`]).
+    fn point_hessian(
+        kind: super::Semilocal,
+        values: [Self; 5],
+        relativistic: bool,
+    ) -> Result<(Self, [Self; 5], [[Self; 5]; 5])>;
+    /// The value and the five partials along a curve whose arguments are series to second order
+    /// ([`xc::curve_function`]).
+    fn point_curve(
+        kind: super::Semilocal,
+        values: [[Self; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([Self; 3], [[Self; 3]; 5])>;
+    /// The value, partials and second partials along such a curve ([`xc::curve_hessian`]).
+    fn point_curve_hessian(
+        kind: super::Semilocal,
+        values: [[Self; 3]; 5],
+        relativistic: bool,
+    ) -> Result<([Self; 3], [[Self; 3]; 5], [[[Self; 3]; 5]; 5])>;
+    /// The seven partials of r2SCAN along a curve whose arguments are series to second order
+    /// ([`xc::curve_partials_meta_relativistic`]).
+    fn point_curve_meta(values: [[Self; 3]; 7], relativistic: bool) -> Result<[[Self; 3]; 7]>;
+    /// The slope kink of the exchange hole inside a spin channel of density `n`
+    /// ([`xc::hole_kink_gradient_as`]).
+    fn hole_kink(n: Self) -> Option<[Self; 3]>;
     /// The energy per volume and seven partials of `kind` at one point
     /// ([`xc::point_partials_as`]).
     fn point(
@@ -34,6 +79,37 @@ pub trait GridReal: Real + Sum {
         values: [Self; 7],
         relativistic: bool,
     ) -> Result<(Self, [Self; 7])>;
+    /// The relative size (`mu / n`, `2 omega / (g + C)`, `|T| / tau_0`) below which a quotient of
+    /// the noncollinear meta-GGA takes the Gauss mean along that variable
+    /// ([`noncollinear_meta::SERIES_META`](super::noncollinear_meta::SERIES_META) is the float64
+    /// value).
+    const META_SERIES: Self;
+    /// `sqrt(g + C) <= META_GRADIENT_NOISE n^(4/3)`: the gradients of the meta-GGA point are
+    /// round-off ([`noncollinear_meta::GRADIENT_NOISE`](super::noncollinear_meta::GRADIENT_NOISE)).
+    const META_GRADIENT_NOISE: Self;
+    /// The relative size of `mu`, `omega` or `|T|` below which the meta-GGA kernel takes the
+    /// shifted mean ([`noncollinear_meta::FLOOR`](super::noncollinear_meta::FLOOR)).
+    const META_FLOOR: Self;
+    /// The relative shift of that mean ([`noncollinear_meta::SHIFT`](super::noncollinear_meta::SHIFT)).
+    const META_SHIFT: Self;
+    /// The relative size of every spin quantity below which a point is unpolarized for the
+    /// meta-GGA kernel ([`noncollinear_meta::UNPOLARIZED`](super::noncollinear_meta::UNPOLARIZED)).
+    const META_UNPOLARIZED: Self;
+    /// The relative step of the central difference of the meta-GGA kernel along a change (its
+    /// second change at a magnetized point).
+    const META_STEP: Self;
+    /// The energy per volume of r2SCAN, its seven partials and their second partials at one
+    /// point ([`xc::point_hessian_meta_as`]).
+    #[allow(clippy::type_complexity)]
+    fn point_hessian_meta(
+        values: [Self; 7],
+        relativistic: bool,
+    ) -> Result<(Self, [Self; 7], [[Self; 7]; 7])>;
+    /// The same with the third partials ([`xc::point_third_meta_as`]).
+    fn point_third_meta(
+        values: [Self; 7],
+        relativistic: bool,
+    ) -> Result<xc::MetaThirdPartials<Self>>;
     /// The nonlocal correlation of a total density and its gradient contraction.
     fn nonlocal(
         ctx: &Context,

@@ -47,8 +47,8 @@ fn graph_descriptors_match_reference_occupations_and_weighted_pauli_supports() {
                 .sum::<f64>();
             assert!((weight - 1.).abs() < 1e-14);
         }
-        let rows =
-            Candidates::new(&context, &graph, &[1, 0, 0], &[0, 1], &[0.3, 0.7], 0.1).unwrap();
+        let rows = Candidates::<f64>::new(&context, &graph, &[1, 0, 0], &[0, 1], &[0.3, 0.7], 0.1)
+            .unwrap();
         assert_eq!(rows.occupancy.shape(), (1, 2));
         assert!((rows.occupancy[(0, 0)] - 2. / 3.).abs() < 1e-14);
         assert!((rows.positional[(0, 0)] - 5. / 6.).abs() < 1e-14);
@@ -199,8 +199,8 @@ fn bipartite_graph_overlap_and_sequence_overlap_capture_anticommuting_support() 
     assert!((bg.overlap[(2, 0)] - 1.).abs() < 1e-14);
     assert!((bg.overlap[(1, 2)] - 0.).abs() < 1e-14);
 
-    let early = Candidates::new(&context, &bg, &[0, 1], &[2], &[0., 0., 0.1], 0.01).unwrap();
-    let late = Candidates::new(&context, &bg, &[1, 0], &[2], &[0., 0., 0.1], 0.01).unwrap();
+    let early = Candidates::<f64>::new(&context, &bg, &[0, 1], &[2], &[0., 0., 0.1], 0.01).unwrap();
+    let late = Candidates::<f64>::new(&context, &bg, &[1, 0], &[2], &[0., 0., 0.1], 0.01).unwrap();
     assert!((early.sequence_overlap[0] - 1. / 3.).abs() < 1e-14);
     assert!((late.sequence_overlap[0] - 2. / 3.).abs() < 1e-14);
 }

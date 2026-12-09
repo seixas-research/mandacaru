@@ -10,15 +10,16 @@ use std::borrow::Cow;
 
 use super::extended_rdms;
 use crate::invalid;
+use crate::real::MolecularReal;
 use mandacaru_math::Result;
 
 /// `(gamma, Gamma)` over `frozen + na` orbitals as [`super::extended_rdms`] returns them, the
 /// two-body part borrowed from `active_two` when `frozen = 0`.
-pub(super) fn extended_densities<'a>(
+pub(super) fn extended_densities<'a, R: MolecularReal>(
     frozen: usize,
-    active_one: &[f64],
-    active_two: &'a [f64],
-) -> Result<(Vec<f64>, Cow<'a, [f64]>)> {
+    active_one: &[R],
+    active_two: &'a [R],
+) -> Result<(Vec<R>, Cow<'a, [R]>)> {
     if frozen > 0 {
         let (one, two) = extended_rdms(frozen, active_one, active_two)?;
         return Ok((one, Cow::Owned(two)));

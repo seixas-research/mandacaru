@@ -7,7 +7,7 @@
 //! commutator. Neither needs more than one batch of commutators alive, so the pool is walked
 //! twice, forming each commutator again instead of keeping it: memory is the distinct strings
 //! (16 bytes each) plus one batch, whatever the pool's size.
-use super::{algebra::Term, Operator, QuantumProblem, C64};
+use super::{algebra::Term, Operator, QuantumProblem, Scalar, C64};
 use mandacaru_math::{Context, Reservation, Result};
 use std::ops::ControlFlow;
 
@@ -44,10 +44,10 @@ impl PauliSet {
     }
     /// Add the strings of `operators`; the set stays sorted and free of repeats, and its
     /// accounted size (the strings, plus the room to merge a batch in) is reserved from `ctx`.
-    pub fn insert<'a>(
+    pub fn insert<'a, T: Scalar>(
         &mut self,
         ctx: &Context,
-        operators: impl IntoIterator<Item = &'a Operator>,
+        operators: impl IntoIterator<Item = &'a Operator<T>>,
     ) -> Result<()> {
         let operators: Vec<_> = operators.into_iter().collect();
         let incoming: usize = operators.iter().map(|o| o.terms.len()).sum();
@@ -89,7 +89,7 @@ impl PauliSet {
     }
     /// Where a term's string sits in [`PauliSet::labels`]; `None` for the identity and for a
     /// string the set does not hold.
-    pub fn position(&self, term: &Term) -> Option<usize> {
+    pub fn position<T: Scalar>(&self, term: &Term<T>) -> Option<usize> {
         self.keys.binary_search(&(term.x, term.z)).ok()
     }
     /// The accounted bytes a request carrying these strings holds while it is in flight.
@@ -115,14 +115,14 @@ pub enum PoolWalk {
     Over { distinct: usize, generators: usize },
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     /// Form each `[H, A_k]` in pool order and hand them to `visit` in batches whose accounted
     /// size is about `bound` bytes (a batch holds at least one commutator). A batch is dropped
     /// before the next is formed.
     pub fn for_each_pool_commutator_batch(
         &self,
         bound: usize,
-        mut visit: impl FnMut(&[Operator]) -> Result<()>,
+        mut visit: impl FnMut(&[Operator<T>]) -> Result<()>,
     ) -> Result<()> {
         self.walk_pool_commutator_batches(bound, |batch| {
             visit(batch)?;
@@ -135,9 +135,9 @@ impl QuantumProblem {
     fn walk_pool_commutator_batches(
         &self,
         bound: usize,
-        mut visit: impl FnMut(&[Operator]) -> Result<ControlFlow<()>>,
+        mut visit: impl FnMut(&[Operator<T>]) -> Result<ControlFlow<()>>,
     ) -> Result<bool> {
-        let mut batch: Vec<Operator> = Vec::new();
+        let mut batch: Vec<Operator<T>> = Vec::new();
         let mut held = 0;
         // Forming the commutators of a batch is one stage; the visit (the caller's work) is not.
         let mut forming = Some(self.context.stage("pool commutators"));

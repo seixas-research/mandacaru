@@ -1,9 +1,11 @@
 //! Berry phases and Wilson loops of the closed strings of a mesh along one reciprocal vector.
 use super::{
-    invalid, links, transverse_axes, Bands, Lattice, Manifold, Metal, Sampler, LINK_TOLERANCE,
+    invalid, link_tolerance, links, transverse_axes, Bands, Lattice, Manifold, Metal, Sampler,
 };
-use mandacaru_math::Result;
+use crate::real::PeriodicReal;
+use mandacaru_math::{archive::Scalar, Result};
 use nalgebra::Vector3;
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// The strings along `G_direction` of a mesh, per channel. Strings are ordered in C order of the
@@ -32,12 +34,15 @@ pub struct Strings {
 }
 
 /// Berry phases of `bands` along `direction` on the Gamma-anchored mesh `size`.
-pub fn berry_phase(
-    sampler: &Sampler,
+pub fn berry_phase<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     direction: usize,
     size: [usize; 3],
     bands: Bands,
-) -> Result<Strings> {
+) -> Result<Strings>
+where
+    Complex<R>: Scalar,
+{
     transverse_axes(direction)?;
     if size[direction] < 2 {
         return Err(invalid(format!(
@@ -50,7 +55,14 @@ pub fn berry_phase(
 }
 
 /// The strings along `direction` of a mesh of frames.
-pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result<Strings> {
+pub fn strings<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    lattice: &Lattice<R>,
+    direction: usize,
+) -> Result<Strings>
+where
+    Complex<R>: Scalar,
+{
     let [t0, t1] = transverse_axes(direction)?;
     let size = lattice.mesh.size;
     let length = Vector3::from(sampler.reciprocal_vector(direction)).norm();
@@ -68,6 +80,8 @@ pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result
         ranges: lattice.ranges.clone(),
         minimum: f64::INFINITY,
     };
+    // The phases of each channel in the scalar of the calculation, averaged there and reported.
+    let mut phases: Vec<Vec<R>> = vec![Vec::with_capacity(count); channels];
     // The links of every string, one task per string and channel (on the layout's lanes);
     // the phases and centers below read them in the old order.
     let start = |i: usize, j: usize| {
@@ -102,6 +116,7 @@ pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result
             for s in 0..channels {
                 if lattice.bands(s) == 0 {
                     out.phases[s].push(0.);
+                    phases[s].push(R::ZERO);
                     out.centers[s].push(vec![]);
                     out.connection[s].push(vec![]);
                     continue;
@@ -109,25 +124,31 @@ pub fn strings(sampler: &Sampler, lattice: &Lattice, direction: usize) -> Result
                 let links = links_of[(i * size[t1] + j) * channels + s]
                     .take()
                     .ok_or_else(|| invalid("missing Berry string links"))?;
-                let (phase, smallest) = links::string_phase(&links, LINK_TOLERANCE)?;
-                let centers = links::wannier_centers(&links, LINK_TOLERANCE)?;
-                out.minimum = out.minimum.min(smallest);
+                let (phase, smallest) = links::string_phase(&links, link_tolerance::<R>())?;
+                let centers = links::wannier_centers(&links, link_tolerance::<R>())?;
+                out.minimum = out.minimum.min(smallest.report());
                 out.connection[s].push(
                     centers
                         .iter()
                         .map(|x| {
-                            let centered = if *x > 0.5 { x - 1. } else { *x };
-                            2. * PI * centered / length
+                            let centered = if *x > R::constant(0.5) {
+                                *x - R::ONE
+                            } else {
+                                *x
+                            };
+                            (R::constant(2. * PI) * centered / R::constant(length)).report()
                         })
                         .collect(),
                 );
-                out.phases[s].push(phase);
-                out.centers[s].push(centers);
+                out.phases[s].push(phase.report());
+                phases[s].push(phase);
+                out.centers[s].push(centers.iter().map(|x| x.report()).collect());
             }
         }
     }
     for s in 0..channels {
-        (out.mean[s], out.spread[s]) = links::circular_average(&out.phases[s])?;
+        let (mean, spread) = links::circular_average(&phases[s])?;
+        (out.mean[s], out.spread[s]) = (mean.report(), spread.report());
     }
     Ok(out)
 }

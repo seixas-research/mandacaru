@@ -1,19 +1,27 @@
 //! Real, closed-shell MP2 and frozen virtual natural orbitals (physicists' ERIs).
 use super::invalid;
-use mandacaru_math::{product, Buffer, Context, Result, C64};
+use crate::real::{ordered_sum, MolecularReal};
+use mandacaru_math::{product, raised_tolerance, Buffer, Context, Result, C64};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-pub struct Mp2Result {
-    pub correlation_energy: f64,
-    pub occupied_occupations: Buffer<f64>,
-    pub virtual_occupations: Buffer<f64>,
-    pub rotation: Buffer<f64>,
-    pub occupied_density: Buffer<f64>,
+/// The multiples of the rounding unit of the scalar that the tolerances below are never under
+/// (float64: the values as entered, whose unit is zero).
+const TOLERANCE_UNITS: u32 = 64;
+
+/// The MP2 energy and natural orbitals, every number of the scalar `R` of the calculation.
+pub struct Mp2Result<R: MolecularReal = f64> {
+    pub correlation_energy: R,
+    pub occupied_occupations: Buffer<R>,
+    pub virtual_occupations: Buffer<R>,
+    pub rotation: Buffer<R>,
+    pub occupied_density: Buffer<R>,
 }
-fn real(values: &[C64]) -> Result<()> {
+fn real<R: MolecularReal>(values: &[Complex<R>]) -> Result<()> {
+    let tolerance = raised_tolerance::<R>(1e-8, TOLERANCE_UNITS);
     if values
         .iter()
-        .any(|c| !c.re.is_finite() || !c.im.is_finite() || c.im.abs() > 1e-8)
+        .any(|c| !c.re.is_finite_value() || !c.im.is_finite_value() || c.im.mag() > tolerance)
     {
         return Err(invalid(
             "MP2 requires finite real integrals (imaginary tolerance 1e-8)",
@@ -24,54 +32,64 @@ fn real(values: &[C64]) -> Result<()> {
 /// Ascending eigenpairs from the verified solver: the natural orbitals must diagonalize their
 /// density to roundoff, or the active space (and the response of its force) is not the one the
 /// occupations describe.
-fn eigen(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>)> {
-    mandacaru_math::linalg::real_eigen((&matrix + matrix.transpose()) * 0.5)
+fn eigen<R: MolecularReal>(matrix: DMatrix<R>) -> Result<(Vec<R>, DMatrix<R>)> {
+    mandacaru_math::linalg::real_eigen((&matrix + matrix.transpose()) * R::constant(0.5))
 }
 /// The levels of MP-type denominators: `energies` with `occupied_shift` added to the first
 /// `occupied` (the exchange Madelung term `v_M` of a periodic Hamiltonian,
 /// [`super::MolecularIntegrals::exchange_madelung`]; zero for a molecule, which leaves the levels
 /// bit for bit).
-pub fn denominator_levels(energies: &[f64], occupied: usize, occupied_shift: f64) -> Vec<f64> {
+pub fn denominator_levels<R: MolecularReal>(
+    energies: &[R],
+    occupied: usize,
+    occupied_shift: R,
+) -> Vec<R> {
     energies
         .iter()
         .enumerate()
-        .map(|(p, e)| if p < occupied { e + occupied_shift } else { *e })
+        .map(|(p, e)| {
+            if p < occupied {
+                *e + occupied_shift
+            } else {
+                *e
+            }
+        })
         .collect()
 }
 /// Closed-shell MP2 natural orbitals of the spatial integrals `one`, `two` with `occupied`
 /// doubly occupied orbitals: the Fock is rebuilt from the integrals, and `occupied_shift`
 /// (Hartree) is added to its occupied levels in the denominators only ([`denominator_levels`]).
-pub fn natural_orbitals(
+pub fn natural_orbitals<R: MolecularReal>(
     ctx: &Context,
     m: usize,
-    one: &[C64],
-    two: &[C64],
+    one: &[Complex<R>],
+    two: &[Complex<R>],
     occupied: usize,
-    occupied_shift: f64,
-) -> Result<Mp2Result> {
+    occupied_shift: R,
+) -> Result<Mp2Result<R>> {
     ctx.run(|| {
-        if occupied==0 || occupied>=m || one.len()!=product(&[m,m])? || two.len()!=product(&[m,m,m,m])? || !occupied_shift.is_finite() {
+        if occupied==0 || occupied>=m || one.len()!=product(&[m,m])? || two.len()!=product(&[m,m,m,m])? || !occupied_shift.is_finite_value() {
             return Err(invalid("MP2 needs matching spatial integrals, at least one occupied and one virtual orbital, and a finite occupied shift"));
         }
         real(one)?; real(two)?;
         let _workspace=ctx.reserve(product(&[m,m,8,16])?)?;
         let idx=|p:usize,q:usize,r:usize,s:usize| ((p*m+q)*m+r)*m+s;
         let fock=DMatrix::from_fn(m,m,|p,q| {
-            let entry=|p:usize,q:usize| one[p*m+q].re+(0..occupied).map(|i| 2.*two[idx(p,i,q,i)].re-two[idx(p,i,i,q)].re).sum::<f64>();
-            0.5*(entry(p,q)+entry(q,p))
+            let entry=|p:usize,q:usize| one[p*m+q].re+ordered_sum((0..occupied).map(|i| R::constant(2.)*two[idx(p,i,q,i)].re-two[idx(p,i,i,q)].re));
+            R::constant(0.5)*(entry(p,q)+entry(q,p))
         });
-        let mut canonical=DMatrix::<f64>::identity(m,m);
+        let mut canonical=DMatrix::<R>::identity(m,m);
         let mut energies:Vec<_>=(0..m).map(|i| fock[(i,i)]).collect();
-        let mut off=0f64;
+        let mut off=R::ZERO;
         for (start,end) in [(0,occupied),(occupied,m)] {
-            for p in start..end { for q in start..end { if p!=q { off=off.max(fock[(p,q)].abs()); } } }
+            for p in start..end { for q in start..end { if p!=q { let entry=fock[(p,q)].mag(); if entry>off { off=entry; } } } }
         }
-        if off>1e-4 {
+        if off>R::constant(1e-4) {
             for (start,end) in [(0,occupied),(occupied,m)] {
                 let size=end-start;
                 let (e,mut vectors)=eigen(fock.view((start,start),(size,size)).into_owned())?;
                 for j in 0..size {
-                    if vectors[(j,j)]<0. { for i in 0..size { vectors[(i,j)] *= -1.; } }
+                    if vectors[(j,j)]<R::ZERO { for i in 0..size { vectors[(i,j)] *= -R::ONE; } }
                     energies[start+j]=e[j];
                     for i in 0..size { canonical[(start+i,start+j)]=vectors[(i,j)]; }
                 }
@@ -81,10 +99,10 @@ pub fn natural_orbitals(
         let virtuals=m-occupied;
         let target=[occupied,occupied,virtuals,virtuals];
         let mut shape=[m;4];
-        let mut current:Option<Buffer<f64>>=None;
+        let mut current:Option<Buffer<R>>=None;
         for axis in 0..4 {
             let old=shape; shape[axis]=target[axis];
-            let mut next=ctx.allocate::<f64>(product(&shape)?)?;
+            let mut next=ctx.allocate::<R>(product(&shape)?)?;
             for (flat,out) in next.as_mut_slice().iter_mut().enumerate() {
                 let mut rest=flat; let mut indices=[0;4];
                 for a in (0..4).rev() { indices[a]=rest%shape[a]; rest/=shape[a]; }
@@ -103,47 +121,49 @@ pub fn natural_orbitals(
         from_block_inner(ctx,block.as_slice(),&energies,occupied,&canonical)
     })
 }
-pub fn from_block(
+pub fn from_block<R: MolecularReal>(
     ctx: &Context,
-    block: &[f64],
-    energies: &[f64],
+    block: &[R],
+    energies: &[R],
     occupied: usize,
-    canonical: &[f64],
-) -> Result<Mp2Result> {
+    canonical: &[R],
+) -> Result<Mp2Result<R>> {
     ctx.run(|| {
         let m=energies.len();
-        if occupied==0 || occupied>=m || canonical.len()!=product(&[m,m])? || block.len()!=product(&[occupied,occupied,m-occupied,m-occupied])? || block.iter().chain(energies).chain(canonical).any(|v| !v.is_finite()) {
+        if occupied==0 || occupied>=m || canonical.len()!=product(&[m,m])? || block.len()!=product(&[occupied,occupied,m-occupied,m-occupied])? || block.iter().chain(energies).chain(canonical).any(|v| !v.is_finite_value()) {
             return Err(invalid("finite MP2 block, energies and square canonical rotation must have consistent dimensions"));
         }
         let _workspace=ctx.reserve(product(&[m,m,8,16])?)?;
         let rotation=DMatrix::from_row_slice(m,m,canonical);
+        let tolerance=raised_tolerance::<R>(1e-9,TOLERANCE_UNITS);
         for i in 0..m { for j in 0..m {
-            let dot=(0..m).map(|k| rotation[(k,i)]*rotation[(k,j)]).sum::<f64>();
-            if (dot-if i==j {1.} else {0.}).abs()>1e-9 || ((i<occupied)!=(j<occupied) && rotation[(i,j)].abs()>1e-9) {
+            let dot=ordered_sum((0..m).map(|k| rotation[(k,i)]*rotation[(k,j)]));
+            if (dot-if i==j {R::ONE} else {R::ZERO}).mag()>tolerance || ((i<occupied)!=(j<occupied) && rotation[(i,j)].mag()>tolerance) {
                 return Err(invalid("canonical rotation must be orthogonal and preserve occupied/virtual blocks"));
             }
         } }
         from_block_inner(ctx,block,energies,occupied,&rotation)
     })
 }
-fn from_block_inner(
+fn from_block_inner<R: MolecularReal>(
     ctx: &Context,
-    block: &[f64],
-    energies: &[f64],
+    block: &[R],
+    energies: &[R],
     o: usize,
-    canonical: &DMatrix<f64>,
-) -> Result<Mp2Result> {
+    canonical: &DMatrix<R>,
+) -> Result<Mp2Result<R>> {
     let m = energies.len();
     let v = m - o;
     let idx = |i: usize, j: usize, a: usize, b: usize| ((i * o + j) * v + a) * v + b;
-    let mut t = ctx.allocate::<f64>(product(&[o, o, v, v])?)?;
-    let mut energy = 0.;
+    let mut t = ctx.allocate::<R>(product(&[o, o, v, v])?)?;
+    let mut energy = R::ZERO;
+    let smallest = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
     for i in 0..o {
         for j in 0..o {
             for a in 0..v {
                 for b in 0..v {
                     let denominator = energies[i] + energies[j] - energies[o + a] - energies[o + b];
-                    if !denominator.is_finite() || denominator.abs() < 1e-6 {
+                    if !denominator.is_finite_value() || denominator.mag() < smallest {
                         return Err(invalid("MP2 denominator is below 1e-6 Ha or overflows; choose a multireference active space"));
                     }
                     t.as_mut_slice()[idx(i, j, a, b)] = block[idx(i, j, a, b)] / denominator;
@@ -151,7 +171,8 @@ fn from_block_inner(
             }
         }
     }
-    let tilde = |i, j, a, b| 2. * t.as_slice()[idx(i, j, a, b)] - t.as_slice()[idx(i, j, b, a)];
+    let two = R::constant(2.);
+    let tilde = |i, j, a, b| two * t.as_slice()[idx(i, j, a, b)] - t.as_slice()[idx(i, j, b, a)];
     for i in 0..o {
         for j in 0..o {
             for a in 0..v {
@@ -161,10 +182,10 @@ fn from_block_inner(
             }
         }
     }
-    let mut occupied_density = ctx.allocate::<f64>(product(&[o, o])?)?;
+    let mut occupied_density = ctx.allocate::<R>(product(&[o, o])?)?;
     for i in 0..o {
         for j in 0..o {
-            let mut value = 0.;
+            let mut value = R::ZERO;
             for k in 0..o {
                 for a in 0..v {
                     for b in 0..v {
@@ -173,10 +194,10 @@ fn from_block_inner(
                     }
                 }
             }
-            occupied_density.as_mut_slice()[i * o + j] = value + if i == j { 2. } else { 0. };
+            occupied_density.as_mut_slice()[i * o + j] = value + if i == j { two } else { R::ZERO };
         }
     }
-    let mut dvv = DMatrix::<f64>::zeros(v, v);
+    let mut dvv = DMatrix::<R>::zeros(v, v);
     for a in 0..v {
         for b in 0..v {
             for i in 0..o {
@@ -189,19 +210,19 @@ fn from_block_inner(
             }
         }
     }
-    if !energy.is_finite()
+    if !energy.is_finite_value()
         || occupied_density
             .as_slice()
             .iter()
             .chain(dvv.iter())
-            .any(|x| !x.is_finite())
+            .any(|x| !x.is_finite_value())
     {
         return Err(invalid("MP2 density or correlation energy overflows"));
     }
     let (values, vectors) = eigen(dvv)?;
-    let mut virtual_occupations = ctx.allocate::<f64>(v)?;
-    let mut occupied_occupations = ctx.allocate::<f64>(o)?;
-    let mut rotation = ctx.allocate::<f64>(product(&[m, m])?)?;
+    let mut virtual_occupations = ctx.allocate::<R>(v)?;
+    let mut occupied_occupations = ctx.allocate::<R>(o)?;
+    let mut rotation = ctx.allocate::<R>(product(&[m, m])?)?;
     for i in 0..o {
         occupied_occupations.as_mut_slice()[i] = occupied_density.as_slice()[i * o + i];
     }
@@ -213,9 +234,7 @@ fn from_block_inner(
             rotation.as_mut_slice()[p * m + q] = if q < o {
                 canonical[(p, q)]
             } else {
-                (0..v)
-                    .map(|a| canonical[(p, o + a)] * vectors[(a, v - 1 - (q - o))])
-                    .sum()
+                ordered_sum((0..v).map(|a| canonical[(p, o + a)] * vectors[(a, v - 1 - (q - o))]))
             };
         }
     }
@@ -230,13 +249,13 @@ fn from_block_inner(
 
 /// One spin channel of open-shell MP2: its semicanonical orbitals (columns over the incoming
 /// model orbitals, occupied then virtual), their energies, and the singles.
-struct SpinBlock {
-    occupied: DMatrix<f64>,
-    virtuals: DMatrix<f64>,
-    eps_occupied: Vec<f64>,
-    eps_virtual: Vec<f64>,
-    f_ov: DMatrix<f64>,
-    t1: DMatrix<f64>,
+struct SpinBlock<R: MolecularReal> {
+    occupied: DMatrix<R>,
+    virtuals: DMatrix<R>,
+    eps_occupied: Vec<R>,
+    eps_virtual: Vec<R>,
+    f_ov: DMatrix<R>,
+    t1: DMatrix<R>,
 }
 
 /// Open-shell MP2 and the frozen natural orbitals of its spin-summed virtual density.
@@ -258,12 +277,12 @@ struct SpinBlock {
 /// the rotation is the identity on every occupied orbital, which keeps the reference determinant.
 /// `occupied_occupations` are the reference occupation (2 or 1) plus the density's diagonal,
 /// `occupied_density` the occupied block (reference plus second order).
-pub fn open_shell_natural_orbitals(
-    integrals: &super::MolecularIntegrals,
-    model: &DMatrix<C64>,
+pub fn open_shell_natural_orbitals<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    model: &DMatrix<Complex<R>>,
     n_alpha: usize,
     n_beta: usize,
-) -> Result<Mp2Result> {
+) -> Result<Mp2Result<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let (high, low) = (n_alpha.max(n_beta), n_alpha.min(n_beta));
@@ -272,15 +291,16 @@ pub fn open_shell_natural_orbitals(
             "open-shell MP2 needs an occupied and a virtual orbital in each spin and the model orbitals",
         ));
     }
-    if model.iter().any(|v| v.im.abs() > 1e-10) {
+    let imaginary = raised_tolerance::<R>(1e-10, TOLERANCE_UNITS);
+    if model.iter().any(|v| v.im.mag() > imaginary) {
         return Err(invalid("open-shell MP2 requires real reference orbitals"));
     }
-    let shift = integrals.exchange_madelung()?;
+    let shift = R::constant(integrals.exchange_madelung()?);
     ctx.run(|| {
         let _workspace = ctx.reserve(product(&[m, m, 8, 32])?)?;
-        let eri = integrals.eri()?;
+        let eri = R::whole_eri(integrals)?;
         let h = DMatrix::from_fn(m, m, |i, j| {
-            C64::new(integrals.one.as_slice()[i * m + j], 0.)
+            Complex::new(integrals.one.as_slice()[i * m + j], R::ZERO)
         });
         let density = |n: usize| {
             let c = model.columns(0, n);
@@ -293,9 +313,9 @@ pub fn open_shell_natural_orbitals(
             let (_, exchange) = super::scf::jk(&eri, m, d);
             let fock_ao = &h + &coulomb - exchange;
             let fock = (model.adjoint() * fock_ao * model).map(|v| v.re);
-            let fock = (&fock + fock.transpose()) * 0.5;
-            let mut rotation = DMatrix::<f64>::zeros(m, m);
-            let mut energies = vec![0.; m];
+            let fock = (&fock + fock.transpose()) * R::constant(0.5);
+            let mut rotation = DMatrix::<R>::zeros(m, m);
+            let mut energies = vec![R::ZERO; m];
             for (start, size) in [(0, n), (n, m - n)] {
                 if size == 0 {
                     continue;
@@ -325,14 +345,14 @@ pub fn open_shell_natural_orbitals(
             });
         }
         // <ij|ab> over semicanonical orbitals given as columns over the model orbitals.
-        let block = |ci: &DMatrix<f64>, cj: &DMatrix<f64>, ca: &DMatrix<f64>, cb: &DMatrix<f64>| {
-            let lift = |c: &DMatrix<f64>| model * c.map(|v| C64::new(v, 0.));
+        let block = |ci: &DMatrix<R>, cj: &DMatrix<R>, ca: &DMatrix<R>, cb: &DMatrix<R>| {
+            let lift = |c: &DMatrix<R>| model * c.map(|v| Complex::new(v, R::ZERO));
             let values =
                 super::transform::four(ctx, &eri, [&lift(ci), &lift(cj), &lift(ca), &lift(cb)])?;
             real(values.as_slice())?;
-            Ok::<Vec<f64>, mandacaru_math::Error>(values.as_slice().iter().map(|v| v.re).collect())
+            Ok::<Vec<R>, mandacaru_math::Error>(values.as_slice().iter().map(|v| v.re).collect())
         };
-        let mut correlation = 0.;
+        let mut correlation = R::ZERO;
         let mut d_vir = Vec::new();
         let mut d_occ = Vec::new();
         let mut same = Vec::new();
@@ -341,7 +361,7 @@ pub fn open_shell_natural_orbitals(
             correlation += s.f_ov.component_mul(&s.t1).sum();
             let g = block(&s.occupied, &s.occupied, &s.virtuals, &s.virtuals)?;
             let at = |i: usize, j: usize, a: usize, b: usize| ((i * o + j) * v + a) * v + b;
-            let mut t = vec![0.; g.len()];
+            let mut t = vec![R::ZERO; g.len()];
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
@@ -352,7 +372,7 @@ pub fn open_shell_natural_orbitals(
                                     - s.eps_virtual[a]
                                     - s.eps_virtual[b]);
                             t[at(i, j, a, b)] = value;
-                            correlation += 0.25 * anti * value;
+                            correlation += R::constant(0.25) * anti * value;
                         }
                     }
                 }
@@ -377,7 +397,7 @@ pub fn open_shell_natural_orbitals(
             vec![]
         };
         let ab = |i: usize, j: usize, a: usize, b: usize| ((i * ob + j) * va + a) * vb + b;
-        let mut t_ab = vec![0.; g_ab.len()];
+        let mut t_ab = vec![R::ZERO; g_ab.len()];
         for i in 0..oa {
             for j in 0..ob {
                 for a in 0..va {
@@ -401,11 +421,11 @@ pub fn open_shell_natural_orbitals(
             let mut occ = -(&s.t1 * s.t1.transpose());
             for a in 0..v {
                 for b in 0..v {
-                    let mut sum = 0.;
+                    let mut sum = R::ZERO;
                     for i in 0..o {
                         for j in 0..o {
                             for c in 0..v {
-                                sum += 0.5 * t[at(i, j, a, c)] * t[at(i, j, b, c)];
+                                sum += R::constant(0.5) * t[at(i, j, a, c)] * t[at(i, j, b, c)];
                             }
                         }
                     }
@@ -432,11 +452,11 @@ pub fn open_shell_natural_orbitals(
             }
             for i in 0..o {
                 for j in 0..o {
-                    let mut sum = 0.;
+                    let mut sum = R::ZERO;
                     for k in 0..o {
                         for a in 0..v {
                             for b in 0..v {
-                                sum += 0.5 * t[at(i, k, a, b)] * t[at(j, k, a, b)];
+                                sum += R::constant(0.5) * t[at(i, k, a, b)] * t[at(j, k, a, b)];
                             }
                         }
                     }
@@ -463,21 +483,21 @@ pub fn open_shell_natural_orbitals(
             d_vir.push(vir);
             d_occ.push(occ);
         }
-        let mut gamma = DMatrix::<f64>::zeros(m, m);
+        let mut gamma = DMatrix::<R>::zeros(m, m);
         for (s, (oo, vv)) in blocks.iter().zip(d_occ.iter().zip(&d_vir)) {
             gamma += &s.occupied * oo * s.occupied.transpose()
                 + &s.virtuals * vv * s.virtuals.transpose();
         }
-        let gamma = (&gamma + gamma.transpose()) * 0.5;
-        if !correlation.is_finite() || gamma.iter().any(|v| !v.is_finite()) {
+        let gamma = (&gamma + gamma.transpose()) * R::constant(0.5);
+        if !correlation.is_finite_value() || gamma.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid(
                 "open-shell MP2 met a vanishing orbital-energy denominator (a degenerate frontier)",
             ));
         }
         let (values, vectors) = eigen(gamma.view((high, high), (m - high, m - high)).into_owned())?;
-        let mut rotation = ctx.allocate::<f64>(product(&[m, m])?)?;
+        let mut rotation = ctx.allocate::<R>(product(&[m, m])?)?;
         for p in 0..high {
-            rotation.as_mut_slice()[p * m + p] = 1.;
+            rotation.as_mut_slice()[p * m + p] = R::ONE;
         }
         let v = m - high;
         for i in 0..v {
@@ -486,17 +506,17 @@ pub fn open_shell_natural_orbitals(
                 rotation.as_mut_slice()[(high + i) * m + high + j] = vectors[(i, v - 1 - j)];
             }
         }
-        let mut occupied_occupations = ctx.allocate::<f64>(high)?;
-        let mut occupied_density = ctx.allocate::<f64>(product(&[high, high])?)?;
+        let mut occupied_occupations = ctx.allocate::<R>(high)?;
+        let mut occupied_density = ctx.allocate::<R>(product(&[high, high])?)?;
         for p in 0..high {
-            let reference = if p < low { 2. } else { 1. };
+            let reference = if p < low { R::constant(2.) } else { R::ONE };
             occupied_occupations.as_mut_slice()[p] = reference + gamma[(p, p)];
             for q in 0..high {
                 occupied_density.as_mut_slice()[p * high + q] =
-                    gamma[(p, q)] + if p == q { reference } else { 0. };
+                    gamma[(p, q)] + if p == q { reference } else { R::ZERO };
             }
         }
-        let mut virtual_occupations = ctx.allocate::<f64>(v)?;
+        let mut virtual_occupations = ctx.allocate::<R>(v)?;
         for j in 0..v {
             virtual_occupations.as_mut_slice()[j] = values[v - 1 - j];
         }
@@ -511,9 +531,9 @@ pub fn open_shell_natural_orbitals(
 }
 
 /// An orbital-energy denominator, refused when it vanishes.
-fn gap(value: f64) -> f64 {
-    if value.abs() < 1e-10 {
-        f64::NAN
+fn gap<R: MolecularReal>(value: R) -> R {
+    if value.mag() < raised_tolerance::<R>(1e-10, TOLERANCE_UNITS) {
+        R::constant(f64::NAN)
     } else {
         value
     }
@@ -721,14 +741,14 @@ pub fn complex_natural_orbitals(
 }
 
 /// Kramers-paired spinor MP2 natural orbitals.
-pub struct SpinorMp2Result {
-    pub correlation_energy: f64,
+pub struct SpinorMp2Result<R: MolecularReal = f64> {
+    pub correlation_energy: R,
     /// Pair natural occupations (length `m`, each in `[0, 2]`).
-    pub pair_occupations: Vec<f64>,
+    pub pair_occupations: Vec<R>,
     /// Unitary `2m x 2m` rotation matrix from `orbitals` to the natural spinor orbitals.
-    pub rotation: DMatrix<C64>,
+    pub rotation: DMatrix<Complex<R>>,
     /// Occupied spinor 1-RDM in the canonical occupied slots `occ_slots` (`no x no`).
-    pub occupied_density: DMatrix<C64>,
+    pub occupied_density: DMatrix<Complex<R>>,
     /// Occupied slot indices in `0..2m` corresponding to `occupied_density`.
     pub occ_slots: Vec<usize>,
     /// Momentum label of each slot `0..2m` after rotation, when `momenta` is provided.
@@ -737,15 +757,15 @@ pub struct SpinorMp2Result {
 
 /// Computes Kramers-paired spinor MP2 natural orbitals from `orbitals` (`2m x 2m`, canonical
 /// spinor slot layout `k` and `m + k`) and `energies` (`2m`, ordered `2k, 2k + 1` per pair `k`).
-pub fn spinor_natural_orbitals(
+pub fn spinor_natural_orbitals<R: MolecularReal>(
     ctx: &Context,
-    eri: &super::integrals::Eri,
-    orbitals: &DMatrix<C64>,
-    energies: &[f64],
+    eri: &super::integrals::Eri<R>,
+    orbitals: &DMatrix<Complex<R>>,
+    energies: &[R],
     electrons: usize,
-    occupied_shift: f64,
+    occupied_shift: R,
     momenta: Option<([usize; 3], &[[i64; 3]])>,
-) -> Result<SpinorMp2Result> {
+) -> Result<SpinorMp2Result<R>> {
     let n = orbitals.ncols();
     if n % 2 != 0 || orbitals.nrows() != n || energies.len() != n {
         return Err(invalid(
@@ -783,7 +803,8 @@ pub fn spinor_natural_orbitals(
         let (no, nv) = (occ_slots.len(), vir_slots.len());
         let v_occ = DMatrix::from_fn(n, no, |r, c| orbitals[(r, occ_slots[c])]);
         let v_vir = DMatrix::from_fn(n, nv, |r, c| orbitals[(r, vir_slots[c])]);
-        let mut g = vec![C64::default(); product(&[no, no, nv, nv])?];
+        let smallest = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
+        let mut g = vec![Complex::<R>::default(); product(&[no, no, nv, nv])?];
         for alpha in 0..2 {
             for beta in 0..2 {
                 let ci = v_occ.rows(alpha * m, m).into_owned();
@@ -797,8 +818,9 @@ pub fn spinor_natural_orbitals(
             }
         }
         let at = |i: usize, j: usize, a: usize, b: usize| ((i * no + j) * nv + a) * nv + b;
-        let mut t = vec![C64::default(); g.len()];
-        let mut correlation = 0f64;
+        let mut t = vec![Complex::<R>::default(); g.len()];
+        let mut correlation = R::ZERO;
+        let quarter = R::constant(0.25);
         for i in 0..no {
             for j in 0..no {
                 for a in 0..nv {
@@ -815,7 +837,7 @@ pub fn spinor_natural_orbitals(
                             }
                         }
                         let denom = eps_occ[i] + eps_occ[j] - eps_vir[a] - eps_vir[b];
-                        if !denom.is_finite() || denom.abs() < 1e-6 {
+                        if !denom.is_finite_value() || denom.mag() < smallest {
                             return Err(invalid(
                                 "MP2 denominator is below 1e-6 Ha or overflows; choose a multireference active space",
                             ));
@@ -823,15 +845,16 @@ pub fn spinor_natural_orbitals(
                         let anti = g[at(i, j, a, b)] - g[at(i, j, b, a)];
                         let amp = anti / denom;
                         t[at(i, j, a, b)] = amp;
-                        correlation += 0.25 * (anti.conj() * amp).re;
+                        correlation += quarter * (anti.conj() * amp).re;
                     }
                 }
             }
         }
-        let mut occupied_density = DMatrix::<C64>::zeros(no, no);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let mut occupied_density = DMatrix::<Complex<R>>::zeros(no, no);
         for i in 0..no {
             for j in 0..no {
-                let mut val = C64::default();
+                let mut val = Complex::<R>::default();
                 for k in 0..no {
                     for a in 0..nv {
                         for b in 0..nv {
@@ -839,15 +862,19 @@ pub fn spinor_natural_orbitals(
                         }
                     }
                 }
-                occupied_density[(i, j)] =
-                    val * 0.5 + if i == j { C64::new(1., 0.) } else { C64::default() };
+                occupied_density[(i, j)] = val * half
+                    + if i == j {
+                        Complex::new(R::ONE, R::ZERO)
+                    } else {
+                        Complex::<R>::default()
+                    };
             }
         }
-        occupied_density = (&occupied_density + occupied_density.adjoint()) * C64::new(0.5, 0.);
-        let mut dvv = DMatrix::<C64>::zeros(nv, nv);
+        occupied_density = (&occupied_density + occupied_density.adjoint()) * half;
+        let mut dvv = DMatrix::<Complex<R>>::zeros(nv, nv);
         for a in 0..nv {
             for b in 0..nv {
-                let mut val = C64::default();
+                let mut val = Complex::<R>::default();
                 for i in 0..no {
                     for j in 0..no {
                         for c in 0..nv {
@@ -855,19 +882,19 @@ pub fn spinor_natural_orbitals(
                         }
                     }
                 }
-                dvv[(a, b)] = val * 0.5;
+                dvv[(a, b)] = val * half;
             }
         }
-        dvv = (&dvv + dvv.adjoint()) * C64::new(0.5, 0.);
-        if !correlation.is_finite()
+        dvv = (&dvv + dvv.adjoint()) * half;
+        if !correlation.is_finite_value()
             || occupied_density
                 .iter()
                 .chain(dvv.iter())
-                .any(|x| !x.re.is_finite() || !x.im.is_finite())
+                .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
         {
             return Err(invalid("spinor MP2 density or correlation energy overflows"));
         }
-        let mut pair_occupations = vec![0f64; m];
+        let mut pair_occupations = vec![R::ZERO; m];
         for k in 0..full {
             pair_occupations[k] =
                 occupied_density[(k, k)].re + occupied_density[(occupied_pairs + k, occupied_pairs + k)].re;
@@ -877,7 +904,7 @@ pub fn spinor_natural_orbitals(
             pair_occupations[full] =
                 occupied_density[(full, full)].re + dvv[(half_vir, half_vir)].re;
         }
-        let mut rotation = DMatrix::<C64>::identity(n, n);
+        let mut rotation = DMatrix::<Complex<R>>::identity(n, n);
         let mut rotated_momenta = momenta.map(|(_, ks)| ks.to_vec());
         // True virtual spinors (excluding the half-filled pair's virtual partner if odd electrons).
         let nv_pairs = m - occupied_pairs;
@@ -892,7 +919,7 @@ pub fn spinor_natural_orbitals(
                 for &idx in &true_vir {
                     by_k.entry(ks[vir_slots[idx]]).or_default().push(idx);
                 }
-                let mut entries: Vec<(f64, [i64; 3], [i64; 3], usize, Vec<C64>)> =
+                let mut entries: Vec<(R, [i64; 3], [i64; 3], usize, Vec<Complex<R>>)> =
                     Vec::with_capacity(nv_true);
                 for (k, indices) in by_k {
                     let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
@@ -901,7 +928,7 @@ pub fn spinor_natural_orbitals(
                     let (vals, vecs) = mandacaru_math::linalg::eigen(sub)?;
                     let ck = canonical_k(mesh, k);
                     for col in 0..indices.len() {
-                        let mut full_vec = vec![C64::default(); nv];
+                        let mut full_vec = vec![Complex::<R>::default(); nv];
                         for (r, &orig) in indices.iter().enumerate() {
                             full_vec[orig] = vecs[(r, col)];
                         }
@@ -909,7 +936,7 @@ pub fn spinor_natural_orbitals(
                     }
                 }
                 entries.sort_by(|a, b| {
-                    b.0.total_cmp(&a.0)
+                    b.0.total_order(a.0)
                         .then_with(|| a.1.cmp(&b.1))
                         .then_with(|| a.2.cmp(&b.2))
                         .then_with(|| a.3.cmp(&b.3))

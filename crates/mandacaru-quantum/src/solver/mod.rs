@@ -153,8 +153,9 @@ pub type GrowthObserver<'a, T = f64> = dyn FnMut(&[usize], &[T], T) -> Result<()
 
 /// External circuit execution. Optimization and operator construction stay native. A circuit
 /// executor is an outside interface that works in float64 (the SDKs of the hardware and the
-/// simulators): the executors that exist implement `Execution<f64>` only, so a float32
-/// problem cannot be handed to one, by type.
+/// simulators): [`crate::execution::CircuitExecution`] serves a problem of any precision `T` and
+/// meets that interface at one place, widening the angles exactly on the way out and rounding the
+/// energies, gradients and states it reads once into `T` on the way in.
 pub trait Execution<T: Scalar = f64> {
     fn evaluate(
         &mut self,
@@ -200,8 +201,8 @@ pub struct QuantumProblem<T: Scalar = f64> {
     /// `hamiltonian`, `pool` and `basis` live on the tapered register while `encoding` still
     /// describes the fermionic problem.
     pub taper: Option<Taper>,
-    // `factorized` below is a measurement plan for a circuit executor (float64 by contract): a
-    // problem of `f32` holds none.
+    // `factorized` below is a measurement plan for a circuit executor (a float64 outside
+    // interface by contract), held by a problem of any precision.
     /// The pool generators dropped as symmetry-changing by `taper`: their index in the pool as
     /// built, and their label.
     pub dropped: Vec<(usize, String)>,

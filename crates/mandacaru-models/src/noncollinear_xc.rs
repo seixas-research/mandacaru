@@ -164,7 +164,6 @@ fn rvv10_block<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ))
 }
 
-/// The gradients and fluxes a caller keeps (four Pauli channels, the rVV10 total density a fifth)
 /// First-order spinor meta-GGA kernel response `(potentials, tau_potentials, flux)`.
 pub type SpinorMetaResponse = (Buffer<f64>, Buffer<f64>, Buffer<f64>);
 
@@ -175,6 +174,7 @@ type PackagedFields<T = f64> = (
     Option<nonlocal::Source<T>>,
 );
 
+/// The gradients and fluxes a caller keeps (four Pauli channels, the rVV10 total density a fifth)
 /// and the rVV10 source.
 fn package<T: GridReal>(
     ctx: &Context,
@@ -416,7 +416,7 @@ pub struct MetaLifted<T = f64> {
 /// GGA lift's: the total density, its gradient and divergence by `op`.
 ///
 /// Written over the real type `T` as [`evaluate_on`] is; the four-branch point reduction
-/// (`noncollinear_meta::evaluate`) is a float64 island of the float32 instance.
+/// (`noncollinear_meta::evaluate`) runs in `T` as well.
 pub fn evaluate_meta_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -468,17 +468,17 @@ pub fn evaluate_meta_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
         })?;
         // In point order, as the serial loop: the energy is the same sum whatever the workers.
         for (k, out) in (first..last).zip(&outs) {
-            sum.add(T::constant(out.energy));
-            potentials.as_mut_slice()[k] = T::constant(out.n);
-            kinetic.as_mut_slice()[k] = T::constant(out.tau);
+            sum.add(out.energy);
+            potentials.as_mut_slice()[k] = out.n;
+            kinetic.as_mut_slice()[k] = out.tau;
             for a in 0..3 {
-                potentials.as_mut_slice()[(a + 1) * n + k] = T::constant(out.m[a]);
-                kinetic.as_mut_slice()[(a + 1) * n + k] = T::constant(out.t[a]);
+                potentials.as_mut_slice()[(a + 1) * n + k] = out.m[a];
+                kinetic.as_mut_slice()[(a + 1) * n + k] = out.t[a];
             }
             for i in 0..3 {
-                flux.as_mut_slice()[i * n + k] = T::constant(out.flux_n[i]);
+                flux.as_mut_slice()[i * n + k] = out.flux_n[i];
                 for a in 0..3 {
-                    flux.as_mut_slice()[((a + 1) * 3 + i) * n + k] = T::constant(out.flux_m[i][a]);
+                    flux.as_mut_slice()[((a + 1) * 3 + i) * n + k] = out.flux_m[i][a];
                 }
             }
         }
@@ -752,15 +752,15 @@ fn meta_point<T: GridReal>(
     slopes: &[T],
     n: usize,
     k: usize,
-) -> super::noncollinear_meta::MetaFields {
-    let at = |c: usize, i: usize| slopes[(c * 3 + i) * n + k].report();
+) -> super::noncollinear_meta::MetaFields<T> {
+    let at = |c: usize, i: usize| slopes[(c * 3 + i) * n + k];
     super::noncollinear_meta::MetaFields {
-        n: fields[k].report(),
-        m: std::array::from_fn(|a| fields[(a + 1) * n + k].report()),
+        n: fields[k],
+        m: std::array::from_fn(|a| fields[(a + 1) * n + k]),
         grad_n: std::array::from_fn(|i| at(0, i)),
         grad_m: std::array::from_fn(|i| std::array::from_fn(|a| at(a + 1, i))),
-        tau: tau[k].report(),
-        t: std::array::from_fn(|a| tau[(a + 1) * n + k].report()),
+        tau: tau[k],
+        t: std::array::from_fn(|a| tau[(a + 1) * n + k]),
     }
 }
 

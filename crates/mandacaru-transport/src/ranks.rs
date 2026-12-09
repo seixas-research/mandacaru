@@ -9,20 +9,21 @@
 //!
 //! What a unit is (a k-point, a packed pair, a chunk of a table) is the caller's: nothing here
 //! knows a physical model.
-use crate::{unit_range, Received, Transport};
+use crate::wire::Wire;
+use crate::{unit_range, Received, Transport, TransportExt};
 use mandacaru_math::{Context, Error, Reservation, Result};
 use std::ops::Range;
 
 /// What every rank of a group formed in a window of a run of units, in rank order, and the
 /// reservation that holds it ([`Ranks::exchange`]).
-pub struct Exchanged {
-    parts: Vec<Vec<f64>>,
+pub struct Exchanged<T: Wire = f64> {
+    parts: Vec<Vec<T>>,
     _held: Reservation,
 }
 
-impl Exchanged {
+impl<T: Wire> Exchanged<T> {
     /// The ranks' numbers in rank order, so in the order of the units they formed.
-    pub fn parts(&self) -> &[Vec<f64>] {
+    pub fn parts(&self) -> &[Vec<T>] {
         &self.parts
     }
 }
@@ -81,14 +82,19 @@ impl<'a> Ranks<'a> {
         units.start + part.start..units.start + part.end
     }
 
-    /// Holds `numbers` numbers of a payload this rank is about to build or receive (a packed
-    /// accumulator, a gathered list) from its own context; `None` for one process, which holds
-    /// no payload.
+    /// Holds `numbers` float64 numbers of a payload this rank is about to build or receive (a
+    /// packed accumulator, a gathered list) from its own context; `None` for one process, which
+    /// holds no payload.
     pub fn hold(&self, numbers: usize) -> Result<Option<Reservation>> {
+        self.hold_as::<f64>(numbers)
+    }
+
+    /// [`Ranks::hold`] for `numbers` numbers of the scalar `T`: four bytes each for float32.
+    pub fn hold_as<T: Wire>(&self, numbers: usize) -> Result<Option<Reservation>> {
         match self.group.filter(|g| g.size() > 1) {
             Some(group) => {
                 let bytes = numbers
-                    .checked_mul(std::mem::size_of::<f64>())
+                    .checked_mul(T::DTYPE.bytes())
                     .ok_or(Error::Overflow)?;
                 Ok(Some(group.context().reserve(bytes)?))
             }
@@ -191,88 +197,97 @@ impl<'a> Ranks<'a> {
 
     /// Collective: the largest of the `value`s the ranks pass, which the order of the ranks does
     /// not change.
-    pub fn largest(&self, value: f64) -> Result<f64> {
+    pub fn largest<T: Wire>(&self, value: T) -> Result<T> {
         let Some(group) = self.group.filter(|g| g.size() > 1) else {
             return Ok(value);
         };
-        let all = group.all_gather(&[value])?;
+        let all = group.all_gather_as(&[value])?;
         Ok(all
             .iter()
             .filter_map(|v| v.first().copied())
-            .fold(value, f64::max))
+            .fold(value, T::wire_max))
     }
 
     /// Collective: the candidate `(value, index)` every rank holds, the largest by
     /// [`f64::total_cmp`] and, among equal values, the one of the highest rank: the element a
     /// serial `max_by` over the ranks' blocks in order returns (the last of the largest), so the
     /// choice is the one a single process takes. Returns the winning value and index and the
-    /// rank that holds it.
-    pub fn largest_candidate(&self, value: f64, index: usize) -> Result<(f64, usize, usize)> {
+    /// rank that holds it. The index travels in the scalar of the value, which holds it exactly
+    /// below its mantissa (float32: 2^24); a larger index raises.
+    pub fn largest_candidate<T: Wire>(&self, value: T, index: usize) -> Result<(T, usize, usize)> {
         let Some(group) = self.group.filter(|g| g.size() > 1) else {
             return Ok((value, index, 0));
         };
-        let all = group.all_gather(&[value, index as f64])?;
+        let carried = T::wire_exact(index).ok_or_else(|| {
+            Error::Invalid(format!(
+                "the index {index} of a candidate is beyond what {} numbers hold exactly",
+                T::DTYPE.name()
+            ))
+        })?;
+        let all = group.all_gather_as(&[value, carried])?;
         let (rank, best) = all
             .iter()
             .enumerate()
             .filter(|(_, c)| c.len() == 2)
-            .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .max_by(|a, b| a.1[0].wire_total(&b.1[0]))
             .ok_or_else(|| Error::Invalid("no rank offered a candidate".into()))?;
-        Ok((best[0], best[1] as usize, rank))
+        Ok((best[0], best[1].wire_index(), rank))
     }
 
     /// Collective: `data` on rank `root` copied to every rank (one process: nothing to do).
-    pub fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
+    pub fn broadcast<T: Wire>(&self, root: usize, data: &mut [T]) -> Result<()> {
         match self.group.filter(|g| g.size() > 1) {
-            Some(group) => group.broadcast(root, data),
+            Some(group) => group.broadcast_as(root, data),
             None => Ok(()),
         }
     }
 
-    /// Paired exchange ([`Transport::sendrecv`]): `data` to rank `to` under `tag`, and the
+    /// Paired exchange ([`TransportExt::sendrecv_as`]): `data` to rank `to` under `tag`, and the
     /// `incoming` numbers of rank `from`, whose room is reserved from this rank's context before
     /// anything is sent and held by the reply. A swap of two ranks has `to == from`; the shifts
     /// of a ring have two. One process has no other rank and raises.
-    pub fn sendrecv(
+    pub fn sendrecv<T: Wire>(
         &self,
         to: usize,
         from: usize,
         tag: u32,
-        data: &[f64],
+        data: &[T],
         incoming: usize,
-    ) -> Result<Received> {
+    ) -> Result<Received<T>> {
         match self.group {
-            Some(group) => group.sendrecv(to, from, tag, data, incoming),
+            Some(group) => group.sendrecv_as(to, from, tag, data, incoming),
             None => Err(Error::Invalid(
                 "one process has no other rank to exchange with".into(),
             )),
         }
     }
 
-    /// Hands `data` to rank `to` under `tag` ([`Transport::send`]); the pair of
+    /// Hands `data` to rank `to` under `tag` ([`TransportExt::send_as`]); the pair of
     /// [`Ranks::receive`]. One process has no other rank and raises.
-    pub fn send(&self, to: usize, tag: u32, data: &[f64]) -> Result<()> {
+    pub fn send<T: Wire>(&self, to: usize, tag: u32, data: &[T]) -> Result<()> {
         match self.group {
-            Some(group) => group.send(to, tag, data),
+            Some(group) => group.send_as(to, tag, data),
             None => Err(Error::Invalid(
                 "one process has no other rank to send to".into(),
             )),
         }
     }
 
-    /// The next message of rank `from` under `tag`, which must hold exactly `incoming` numbers:
-    /// their room is reserved from this rank's context before the message is taken and held by
-    /// the reply. One process has no other rank and raises.
-    pub fn receive(&self, from: usize, tag: u32, incoming: usize) -> Result<Received> {
+    /// The next message of rank `from` under `tag`, which must hold exactly `incoming` numbers
+    /// of the scalar `T`: their room is reserved from this rank's context before the message is
+    /// taken and held by the reply. One process has no other rank and raises.
+    pub fn receive<T: Wire>(&self, from: usize, tag: u32, incoming: usize) -> Result<Received<T>> {
         let Some(group) = self.group else {
             return Err(Error::Invalid(
                 "one process has no other rank to receive from".into(),
             ));
         };
-        let held = group
-            .context()
-            .reserve(incoming.checked_mul(8).ok_or(Error::Overflow)?)?;
-        let payload = group.receive(from, tag)?;
+        let held = group.context().reserve(
+            incoming
+                .checked_mul(T::DTYPE.bytes())
+                .ok_or(Error::Overflow)?,
+        )?;
+        let payload = group.receive_as::<T>(from, tag)?;
         if payload.len() != incoming {
             return Err(Error::Invalid(format!(
                 "rank {from} sent {} numbers to rank {}; {incoming} expected",
@@ -288,12 +303,13 @@ impl<'a> Ranks<'a> {
     /// contiguous ([`Ranks::block`]), so the concatenation is in unit order and the caller folds
     /// it as the serial loop does, whatever the number of ranks. What the gather holds is
     /// reserved from this rank's context before it is received, at the sizes the ranks announce.
-    pub fn exchange(&self, own: &[f64]) -> Result<Exchanged> {
+    pub fn exchange<T: Wire>(&self, own: &[T]) -> Result<Exchanged<T>> {
         let Some(group) = self.group.filter(|g| g.size() > 1) else {
             return Err(Error::Invalid(
                 "one process has no ranks to exchange numbers with".into(),
             ));
         };
+        // The lengths are counts: they travel as float64, whatever the scalar of the numbers.
         let sizes = group.all_gather(&[own.len() as f64])?;
         let total = sizes
             .iter()
@@ -302,8 +318,8 @@ impl<'a> Ranks<'a> {
             .ok_or(Error::Overflow)?;
         let held = group
             .context()
-            .reserve(total.checked_mul(8).ok_or(Error::Overflow)?)?;
-        let parts = group.all_gather(own)?;
+            .reserve(total.checked_mul(T::DTYPE.bytes()).ok_or(Error::Overflow)?)?;
+        let parts = group.all_gather_as(own)?;
         for (rank, (part, size)) in parts.iter().zip(&sizes).enumerate() {
             if size.first().map(|n| *n as usize) != Some(part.len()) {
                 return Err(Error::Invalid(format!(
@@ -317,14 +333,14 @@ impl<'a> Ranks<'a> {
     }
 
     /// `work` runs on one accumulator rank after rank, in rank order, and every rank ends with the
-    /// final accumulator ([`Transport::fold_in_rank_order`]); one process runs `work` once.
-    pub fn fold(
+    /// final accumulator ([`TransportExt::fold_in_rank_order_as`]); one process runs `work` once.
+    pub fn fold<T: Wire>(
         &self,
-        state: &mut [f64],
-        work: &mut dyn FnMut(&mut [f64]) -> Result<()>,
+        state: &mut [T],
+        work: &mut dyn FnMut(&mut [T]) -> Result<()>,
     ) -> Result<()> {
         match self.group.filter(|g| g.size() > 1) {
-            Some(group) => group.fold_in_rank_order(state, work),
+            Some(group) => group.fold_in_rank_order_as(state, work),
             None => work(state),
         }
     }
@@ -332,9 +348,9 @@ impl<'a> Ranks<'a> {
     /// The `units` units of `len` numbers of every rank, in unit order, on every rank, from this
     /// rank's own `local` (its block of the units, [`Ranks::block`]). The caller folds them in
     /// that order.
-    pub fn gather(&self, units: usize, len: usize, local: &[f64]) -> Result<Vec<f64>> {
+    pub fn gather<T: Wire>(&self, units: usize, len: usize, local: &[T]) -> Result<Vec<T>> {
         match self.group.filter(|g| g.size() > 1) {
-            Some(group) => group.gather_units(units, len, local),
+            Some(group) => group.gather_units_as(units, len, local),
             None => {
                 if units.checked_mul(len) != Some(local.len()) {
                     return Err(Error::Invalid(format!(
@@ -351,13 +367,13 @@ impl<'a> Ranks<'a> {
     /// (`own`: set-major, its block of the `units` within a set), as the `sets * units` tasks
     /// of the whole run in the order `set * units + unit`. A copy of the whole list, on every
     /// rank.
-    pub fn gather_sets(
+    pub fn gather_sets<T: Wire>(
         &self,
         units: usize,
         sets: usize,
         len: usize,
-        own: &[f64],
-    ) -> Result<Vec<f64>> {
+        own: &[T],
+    ) -> Result<Vec<T>> {
         let own_tasks = sets * self.block(0..units).len();
         if own.len() != own_tasks * len {
             return Err(Error::Invalid(format!(
@@ -371,9 +387,9 @@ impl<'a> Ranks<'a> {
         };
         let _held = group
             .context()
-            .reserve((2 * sets * units * len).saturating_mul(std::mem::size_of::<f64>()))?;
-        let parts = group.all_gather(own)?;
-        let mut all = vec![0.0; sets * units * len];
+            .reserve((2 * sets * units * len).saturating_mul(T::DTYPE.bytes()))?;
+        let parts = group.all_gather_as(own)?;
+        let mut all = T::wire_zeros(sets * units * len);
         for (rank, part) in parts.iter().enumerate() {
             let block = self.block_of(0..units, rank);
             if part.len() != sets * block.len() * len {

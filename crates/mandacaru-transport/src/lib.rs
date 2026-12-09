@@ -6,6 +6,15 @@
 //! only (its `Context` budget and `Error`), so a molecular, crystal or quantum crate can take a
 //! `&dyn Transport` without a dependency on a backend.
 //!
+//! # What a message carries
+//!
+//! Numbers travel as the scalar they are, float32 or float64 ([`Wire`], sealed): a float32
+//! calculation sends four bytes per number and adds its partial sums in float32, never in a
+//! wider scalar. The trait takes the three enums [`WireRef`], [`WireMut`] and [`Payload`] (it
+//! must stay object safe); [`TransportExt`] and [`Ranks`] put the type parameter back. A rank
+//! that sends one scalar to a rank that expects the other gets an `Error::Invalid` naming both
+//! (in process; over MPI the lengths exchanged first carry the scalar).
+//!
 //! # What every backend guarantees
 //!
 //! - **Results do not depend on the rank count.** A distributed sum is [`Transport::sum_units`]:
@@ -103,13 +112,15 @@ pub mod mpi;
 mod ranks;
 mod transport;
 pub mod units;
+mod wire;
 
 pub use in_process::{rank_memory, InProcess, InProcessRank, MAX_RANKS};
 #[cfg(feature = "mpi")]
 pub use mpi::{Mpi, MpiRank};
-pub use ranks::Ranks;
-pub use transport::{Channel, Received, Traffic, Transport};
+pub use ranks::{Exchanged, Ranks};
+pub use transport::{Channel, Received, Traffic, Transport, TransportExt};
 pub use units::{tree_sum, unit_range};
+pub use wire::{Dtype, Payload, Wire, WireMut, WireRef};
 
 #[cfg(test)]
 mod tests;

@@ -1,5 +1,5 @@
 //! The generic driver on a group of simulated ranks (`MolecularIntegrals::<f32>::cholesky_on` and
-//! `mean_field_generic_on`): the Hartree-Fock SCF of water in float32 on the Cholesky vectors
+//! `mean_field_on`): the Hartree-Fock SCF of water in float32 on the Cholesky vectors
 //! split across 1, 2 and 3 ranks gives the single process's state bit for bit, and the vectors
 //! are the float32 ones (the factorization is not refused for its precision).
 use mandacaru_basis::Basis;
@@ -43,7 +43,7 @@ fn a_float32_scf_on_ranks_is_the_single_process_one_bit_for_bit() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let reference = {
         let single = integrals::<f32>(&ctx)
-            .mean_field_generic("rhf", [4, 4], &options)
+            .mean_field("rhf", [4, 4], &options)
             .unwrap();
         assert!(single.converged);
         bits(single.electronic_energy, &single.energies[0])
@@ -57,7 +57,7 @@ fn a_float32_scf_on_ranks_is_the_single_process_one_bit_for_bit() {
             .run(|rank| {
                 let integrals = integrals::<f32>(rank.context());
                 let shared = integrals.cholesky_on(Ranks::on(rank))?;
-                let state = integrals.mean_field_generic_on(
+                let state = integrals.mean_field_on(
                     &shared,
                     Ranks::on(rank),
                     "rhf",

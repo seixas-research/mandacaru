@@ -14,7 +14,7 @@
 //! classical limit) leaves the plan without products and its energies without an error, with
 //! the reason in [`Plan::unavailable`]: the run itself measures what it measured before.
 use super::measurement::qwc;
-use super::{algebra::Term, Operator, C64};
+use super::{algebra::Term, Operator, Scalar, C64};
 use mandacaru_math::{Context, Error, Result};
 use std::collections::HashMap;
 
@@ -96,7 +96,7 @@ fn all_products(bases: &mut [Basis]) -> Option<String> {
 impl Plan {
     /// The plan of `hamiltonian` measured in its qubit-wise commuting bases
     /// (`measurement::qwc`, the grouping the measurement cost already counts).
-    pub fn commuting(ctx: &Context, hamiltonian: &Operator) -> Result<Self> {
+    pub fn commuting<T: Scalar>(ctx: &Context, hamiltonian: &Operator<T>) -> Result<Self> {
         if !hamiltonian.is_hermitian() {
             return Err(Error::Invalid(
                 "a measured Hamiltonian must be Hermitian".into(),
@@ -104,12 +104,12 @@ impl Plan {
         }
         let n = hamiltonian.n;
         let mut constant = 0.;
-        let terms: Vec<&Term> = hamiltonian
+        let terms: Vec<&Term<T>> = hamiltonian
             .terms
             .iter()
             .filter(|t| {
                 if (t.x, t.z) == (0, 0) {
-                    constant += t.coefficient.re;
+                    constant += t.coefficient.re.report();
                     false
                 } else {
                     true
@@ -136,7 +136,7 @@ impl Plan {
             }
             let strings: Vec<(u64, f64)> = members
                 .iter()
-                .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re))
+                .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re.report()))
                 .collect();
             let products = Vec::new();
             bases.push(Basis {

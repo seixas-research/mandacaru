@@ -20,12 +20,14 @@
 //! `M = C^+ S P C` (`S` the PAW overlap) is Hermitian with eigenvalues `+-1`; anything else raises
 //! (the crystal is not inversion-symmetric about `O`, or a band group is split).
 use super::{invalid, Bands, Metal, Sampler};
+use crate::real::PeriodicReal;
 use crate::wannier::sampling::Frame;
-use mandacaru_math::{linalg::eigen, Error, Result, C64};
+use mandacaru_math::{archive::Scalar, linalg::eigen, raised_tolerance, Error, Real, Result, C64};
 use nalgebra::{DMatrix, Vector3};
+use num_complex::Complex;
 use std::sync::Arc;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
 
 /// The anti-Hermitian part of `M` and the deviation of its eigenvalues from +-1 above this raise.
 pub const PARITY_TOLERANCE: f64 = 1e-6;
@@ -52,7 +54,10 @@ impl Inversion {
     /// atom's site if there is one; the others differ by half lattice vectors `t`, which multiply the
     /// eigenvalue at a TRIM `k` by `e^{ik.t} = +-1` and leave the product over the eight points
     /// alone).
-    pub fn find(sampler: &Sampler) -> Result<Self> {
+    pub fn find<R: PeriodicReal>(sampler: &Sampler<'_, R>) -> Result<Self>
+    where
+        Complex<R>: Scalar,
+    {
         let setup = sampler.setup;
         let lattice = sampler.lattice;
         let inverse = lattice
@@ -138,13 +143,15 @@ impl Inversion {
     }
 
     /// `P c` for the coefficient columns `c` (`components * m` rows) at the Cartesian `k`.
-    fn apply(&self, c: &Matrix, k: &Vector3<f64>, components: usize) -> Matrix {
+    fn apply<R: Real>(&self, c: &Matrix<R>, k: &Vector3<f64>, components: usize) -> Matrix<R> {
         let m = self.image.len();
-        let mut out = Matrix::zeros(c.nrows(), c.ncols());
+        let mut out = Matrix::<R>::zeros(c.nrows(), c.ncols());
         for component in 0..components {
             for a in 0..m {
                 let angle = k.dot(&self.shift[a]);
-                let factor = C64::from_polar(self.sign[a], angle);
+                // The phase of a basis function's image is geometry: float64, rounded once.
+                let phase = C64::from_polar(self.sign[a], angle);
+                let factor = Complex::new(R::constant(phase.re), R::constant(phase.im));
                 for col in 0..c.ncols() {
                     out[(component * m + self.image[a], col)] =
                         factor * c[(component * m + a, col)];
@@ -202,7 +209,10 @@ fn exponent(delta: i8) -> u8 {
 }
 
 /// The parity criterion of the converged crystal's occupied bands (an insulator, checked).
-pub fn parity(sampler: &Sampler) -> Result<Parity> {
+pub fn parity<R: PeriodicReal>(sampler: &Sampler<'_, R>) -> Result<Parity>
+where
+    Complex<R>: Scalar,
+{
     let c = sampler.crystal;
     if c.spins != 1 || !super::flow::time_reversal_invariant(c) {
         return Err(Error::Unsupported(
@@ -225,23 +235,28 @@ pub fn parity(sampler: &Sampler) -> Result<Parity> {
             .setup
             .matrices_at(ctx, &[fractional], &[1.])?
             .pop()
-            .ok_or_else(|| invalid("the setup made no k-point"))?;
+            .ok_or_else(|| invalid("the setup made no k-point"))?
+            .in_scalar::<R>();
         // The occupied bands and the lowest empty ones, cut where no multiplet is split.
         let all = c.bands();
         let mut selected = (occupied + EMPTY_LEVELS).min(all);
         let bands: Vec<usize> = (0..selected).collect();
         let frame = Frame::from_point(c, sampler.state, &point, 0, &bands)?;
         let energies = frame.levels.as_slice();
+        let (degeneracy, tolerance) = (
+            raised_tolerance::<R>(DEGENERACY, 64),
+            raised_tolerance::<R>(PARITY_TOLERANCE, 64),
+        );
         while selected > occupied
             && selected < energies.len()
-            && energies[selected] - energies[selected - 1] < DEGENERACY
+            && energies[selected] - energies[selected - 1] < degeneracy
         {
             selected -= 1;
         }
         let k = Vector3::from(point.k);
         let coefficients = frame.coefficients.columns(0, selected).into_owned();
         let pc = inversion.apply(&coefficients, &k, components);
-        let mut m_matrix = Matrix::zeros(selected, selected);
+        let mut m_matrix = Matrix::<R>::zeros(selected, selected);
         for component in 0..components {
             let left = coefficients.rows(component * c.m, c.m);
             let right = pc.rows(component * c.m, c.m);
@@ -251,11 +266,11 @@ pub fn parity(sampler: &Sampler) -> Result<Parity> {
         // clusters must be exact (+-1 and closed under P); an empty cluster that is not ends the
         // list of empty levels.
         let mut list = Vec::with_capacity(selected);
-        let mut residual = 0f64;
+        let mut residual = R::ZERO;
         let mut start = 0;
         while start < selected {
             let mut end = start + 1;
-            while end < selected && energies[end] - energies[end - 1] < DEGENERACY {
+            while end < selected && energies[end] - energies[end - 1] < degeneracy {
                 end += 1;
             }
             let block = m_matrix
@@ -263,30 +278,35 @@ pub fn parity(sampler: &Sampler) -> Result<Parity> {
                 .into_owned();
             // The columns of the cluster against every selected row: a state P maps out of the
             // cluster is a symmetry that is not there.
-            let leak = (1.
-                - (m_matrix.columns(start, end - start).norm_squared() / (end - start) as f64)
-                    .sqrt())
-            .abs();
-            let hermitian = (&block + block.adjoint()) * C64::new(0.5, 0.);
+            let leak = (R::ONE
+                - (m_matrix.columns(start, end - start).norm_squared()
+                    / R::constant((end - start) as f64))
+                .root())
+            .mag();
+            let hermitian = (&block + block.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
             let (values, _) = eigen(hermitian)?;
-            let deviation = values
-                .iter()
-                .map(|v| (v.abs() - 1.).abs())
-                .fold((&block - block.adjoint()).norm().max(leak), f64::max);
-            if start >= occupied && deviation > PARITY_TOLERANCE {
+            let anti = (&block - block.adjoint()).norm();
+            let deviation = values.iter().map(|v| (v.mag() - R::ONE).mag()).fold(
+                if leak > anti { leak } else { anti },
+                |m, v| if v > m { v } else { m },
+            );
+            if start >= occupied && deviation > tolerance {
                 break;
             }
-            residual = residual.max(deviation);
+            if deviation > residual {
+                residual = deviation;
+            }
             for v in values {
-                list.push((energies[start], if v > 0. { 1i8 } else { -1i8 }));
+                list.push((energies[start], if v > R::ZERO { 1i8 } else { -1i8 }));
             }
             start = end;
         }
-        if residual > PARITY_TOLERANCE || list.len() < occupied {
+        if residual > tolerance || list.len() < occupied {
             return Err(invalid(format!(
                 "the inversion eigenvalues at the TRIM {fractional:?} are not +-1 (deviation \
-                 {residual:.2e}): the crystal is not inversion-symmetric about {:?}, or its \
+                 {:.2e}): the crystal is not inversion-symmetric about {:?}, or its \
                  occupied states are not those of a symmetric Hamiltonian",
+                residual.report(),
                 inversion.center
             )));
         }
@@ -315,14 +335,14 @@ pub fn parity(sampler: &Sampler) -> Result<Parity> {
             levels: list
                 .iter()
                 .map(|(energy, parity)| Level {
-                    energy: *energy,
+                    energy: energy.report(),
                     parity: *parity,
                 })
                 .collect(),
             occupied,
             minus,
             delta,
-            residual,
+            residual: residual.report(),
         });
     }
     let plane = |axis: usize, half: usize| -> u8 {

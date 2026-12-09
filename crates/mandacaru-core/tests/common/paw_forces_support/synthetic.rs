@@ -5,7 +5,9 @@
 //! (partial core, closed-1s core exchange) are covered in `paw_forces_dataset`.
 #![allow(dead_code)]
 use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
-use mandacaru_molecular::{paw::build, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_molecular::{
+    paw::build, paw::build_float32, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions,
+};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -170,6 +172,31 @@ pub fn try_integrals_with_metadata(
     lmax: usize,
     hubbard: Option<Value>,
 ) -> mandacaru_math::Result<MolecularIntegrals> {
+    let (geometry, grid, metadata, arrays) =
+        synthetic_input(ctx, positions, functional, lmax, hubbard);
+    build(
+        ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12, precision,
+    )
+}
+/// [`integrals_with`] built in float32 arithmetic (`MolecularIntegrals<f32>`).
+pub fn integrals_float32(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    lmax: usize,
+) -> MolecularIntegrals<f32> {
+    let (geometry, grid, metadata, arrays) =
+        synthetic_input(ctx, positions, functional, lmax, None);
+    build_float32(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12).unwrap()
+}
+/// The geometry, grid, metadata text and arrays of the synthetic molecule.
+fn synthetic_input(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    lmax: usize,
+    hubbard: Option<Value>,
+) -> (Geometry, SpatialGrid, String, Arrays) {
     let geometry = Geometry::new(
         vec![1; positions.len()],
         positions.to_vec(),
@@ -224,16 +251,7 @@ pub fn try_integrals_with_metadata(
     if let Some(value) = hubbard {
         metadata["hubbard"] = value;
     }
-    build(
-        ctx,
-        geometry,
-        grid,
-        &metadata.to_string(),
-        arrays,
-        "spectral",
-        1e-12,
-        precision,
-    )
+    (geometry, grid, metadata.to_string(), arrays)
 }
 pub fn options() -> ScfOptions {
     ScfOptions {

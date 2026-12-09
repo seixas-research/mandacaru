@@ -8,11 +8,13 @@ use super::space_group::{
 };
 use super::wannier::sampling::lattice as crystal_lattice;
 use super::{invalid, solver, Crystal, KPoint, PeriodicResult};
+use crate::real::PeriodicReal;
 use mandacaru_math::linalg::eigen;
 use mandacaru_math::storage::MatrixSource;
 use mandacaru_math::C64;
-use mandacaru_math::{product, Context, Reservation, Result};
+use mandacaru_math::{product, raised_tolerance, Context, Real, Reservation, Result};
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -41,6 +43,13 @@ pub const MAX_LITTLE_GROUP: usize = 96;
 /// peak, the two of the blocks included, for silicon at `n` = 8 and `n` = 16 (little group of 96
 /// elements).
 const CONSTRUCTION_MATRICES: usize = 24;
+
+/// A tolerance of this file as the scalar `R` resolves it: as entered at float64, and never below
+/// 64 roundings of the quantity it bounds (a sum over the basis of products of entries of order
+/// one) at float32.
+fn bound<R: Real>(tolerance: f64) -> f64 {
+    raised_tolerance::<R>(tolerance, 64).report()
+}
 
 /// The bytes the tables of `group` hold: the elements, the products and the lattice phases of
 /// every pair, the inverses and the characters.
@@ -144,13 +153,13 @@ pub enum PointBlocking {
 
 /// How one `k`-point of a crystal is diagonalized: block by block, or whole with the reason.
 #[derive(Clone, Debug)]
-pub enum KBlocking {
-    Blocked(IrrepProjectors),
+pub enum KBlocking<R: Real = f64> {
+    Blocked(IrrepProjectors<R>),
     Whole(WholeReason),
 }
 
-impl KBlocking {
-    pub fn projectors(&self) -> Option<&IrrepProjectors> {
+impl<R: Real> KBlocking<R> {
+    pub fn projectors(&self) -> Option<&IrrepProjectors<R>> {
         match self {
             Self::Blocked(projectors) => Some(projectors),
             Self::Whole(_) => None,
@@ -174,7 +183,8 @@ impl KBlocking {
 /// What a block solve of one Hamiltonian gives: `Ok((eigenvalues, AO eigenvectors, Lowdin
 /// eigenvectors))`, or `Err(coupling)` when the Hamiltonian has that part (Hartree) between the
 /// blocks and must be solved whole.
-pub(super) type ExactSolve = std::result::Result<(Vec<f64>, DMatrix<C64>, DMatrix<C64>), f64>;
+pub(super) type ExactSolve<R> =
+    std::result::Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>), f64>;
 
 /// One degenerate band cluster at `k` classified under [`DoubleGroup`].
 #[derive(Clone, Debug)]
@@ -197,33 +207,34 @@ pub struct BandIrreps {
 /// Output of [`IrrepProjectors::solve_hamiltonian`]: sorted eigenvalues, AO eigenvectors, Loewdin
 /// eigenvectors, and per-band irrep index.
 #[derive(Clone, Debug)]
-pub struct IrrepSolved {
-    pub eigenvalues: Vec<f64>,
-    pub eigenvectors: DMatrix<C64>,
-    pub lowdin_eigenvectors: DMatrix<C64>,
+pub struct IrrepSolved<R: Real = f64> {
+    pub eigenvalues: Vec<R>,
+    pub eigenvectors: DMatrix<Complex<R>>,
+    pub lowdin_eigenvectors: DMatrix<Complex<R>>,
     pub band_irreps: Vec<usize>,
-    /// The largest entry of `H` between two blocks, which the block solve dropped.
+    /// The largest entry of `H` between two blocks, which the block solve dropped (reported in
+    /// float64).
     pub coupling: f64,
 }
 
 /// One invariant double-group irrep subspace for a single `k`-point (`q_ao = S^{-1/2} q_low`).
 #[derive(Clone, Debug)]
-pub struct IrrepBlock {
+pub struct IrrepBlock<R: Real = f64> {
     pub irrep: usize,
-    pub q_low: DMatrix<C64>,
-    pub q_ao: DMatrix<C64>,
+    pub q_low: DMatrix<Complex<R>>,
+    pub q_ao: DMatrix<Complex<R>>,
 }
 
 /// Precomputed Loewdin-orthonormal symmetry projectors reused across SCF iterations to
 /// block-diagonalize `H(k)` under `DoubleGroup`.
 #[derive(Clone, Debug)]
-pub struct IrrepProjectors {
+pub struct IrrepProjectors<R: Real = f64> {
     pub double_group: DoubleGroup,
-    pub blocks: Vec<IrrepBlock>,
+    pub blocks: Vec<IrrepBlock<R>>,
     pub basis_dim: usize,
 }
 
-impl IrrepProjectors {
+impl<R: Real> IrrepProjectors<R> {
     /// The projectors of the little group `dg_k` on the basis of `overlap`, with the matrix of
     /// each element produced on demand by `action(dg_k, g)` (element `g` of `dg_k.unitary`), so
     /// that no more than one of them is alive at a time: the construction holds about
@@ -237,8 +248,8 @@ impl IrrepProjectors {
     pub fn from_source(
         ctx: &Context,
         dg_k: DoubleGroup,
-        overlap: &DMatrix<C64>,
-        action: impl Fn(&DoubleGroup, usize) -> Result<DMatrix<C64>>,
+        overlap: &DMatrix<Complex<R>>,
+        action: impl Fn(&DoubleGroup, usize) -> Result<DMatrix<Complex<R>>>,
     ) -> Result<std::result::Result<Self, WholeReason>> {
         let n = overlap.nrows();
         if overlap.ncols() != n {
@@ -246,9 +257,14 @@ impl IrrepProjectors {
                 "irrep-projector construction dimensions do not match",
             ));
         }
-        let bytes = product(&[CONSTRUCTION_MATRICES + 2, n, n, 16])?
-            .checked_add(group_bytes(&dg_k))
-            .ok_or(mandacaru_math::Error::Overflow)?;
+        let bytes = product(&[
+            CONSTRUCTION_MATRICES + 2,
+            n,
+            n,
+            2 * std::mem::size_of::<R>(),
+        ])?
+        .checked_add(group_bytes(&dg_k))
+        .ok_or(mandacaru_math::Error::Overflow)?;
         let _held = match ctx.reserve(bytes) {
             Ok(held) => held,
             Err(mandacaru_math::Error::Budget { .. }) => return Ok(Err(WholeReason::Budget)),
@@ -264,7 +280,7 @@ impl IrrepProjectors {
             }
             residual = residual.max(overlap_defect(overlap, &d));
         }
-        if residual > OVERLAP_TOLERANCE {
+        if residual > bound::<R>(OVERLAP_TOLERANCE) {
             return Ok(Err(WholeReason::OverlapNotInvariant { residual }));
         }
         let blocks = Self::assemble(&dg_k, overlap, &mut |g| action(&dg_k, g))?;
@@ -281,18 +297,21 @@ impl IrrepProjectors {
     /// the projector and the eigensolve), not the group's order.
     fn assemble(
         dg_k: &DoubleGroup,
-        overlap: &DMatrix<C64>,
-        action: &mut dyn FnMut(usize) -> Result<DMatrix<C64>>,
-    ) -> Result<Vec<IrrepBlock>> {
+        overlap: &DMatrix<Complex<R>>,
+        action: &mut dyn FnMut(usize) -> Result<DMatrix<Complex<R>>>,
+    ) -> Result<Vec<IrrepBlock<R>>> {
         let n = overlap.nrows();
-        let s_herm = (overlap + overlap.adjoint()) * C64::new(0.5, 0.);
+        let one = |x: R| Complex::new(x, R::ZERO);
+        let s_herm = (overlap + overlap.adjoint()) * one(R::constant(0.5));
         let (s_vals, s_vecs) = eigen(s_herm)?;
-        if s_vals.iter().any(|&v| v <= 1e-10) {
+        if s_vals.iter().any(|&v| v <= R::constant(1e-10)) {
             return Err(invalid("overlap matrix is singular in irrep projectors"));
         }
         let inv_sqrt = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             n,
-            s_vals.iter().map(|&v| C64::new(1. / v.sqrt(), 0.)),
+            s_vals
+                .iter()
+                .map(|&v| one(R::ONE / nalgebra::ComplexField::sqrt(v))),
         ));
         let lowdin = &s_vecs * inv_sqrt * s_vecs.adjoint();
         drop(s_vecs);
@@ -304,7 +323,7 @@ impl IrrepProjectors {
         let mut total_cols = 0usize;
         for irrep in &dg_k.irreps {
             let scale = irrep.dimension as f64 * inv_order;
-            let mut summed = DMatrix::<C64>::zeros(n, n);
+            let mut summed = DMatrix::<Complex<R>>::zeros(n, n);
             for (g, &chi) in irrep.characters.iter().enumerate().take(dg_k.unitary.len()) {
                 let d = action(g)?;
                 if d.shape() != (n, n) {
@@ -312,30 +331,40 @@ impl IrrepProjectors {
                         "irrep-projector construction dimensions do not match",
                     ));
                 }
-                let chi = chi.conj();
+                // A character of the group's table, rounded once to the scalar of the run.
+                let chi = Complex::new(R::constant(chi.re), R::constant(-chi.im));
                 for (sum, value) in summed.iter_mut().zip(d.iter()) {
                     *sum += *value * chi;
                 }
             }
             // The projector of an irrep the basis does not carry is zero (the spinor irreps of a
             // scalar basis, on which `bar_E` acts as the identity); a nonzero one has norm >= 1.
-            if summed.norm() * scale < 1e-6 {
+            if summed.norm() * R::constant(scale) < R::constant(1e-6) {
                 continue;
             }
-            let p_alpha = &lowdin_overlap * summed * &lowdin * C64::new(scale, 0.);
-            let p_alpha = (&p_alpha + p_alpha.adjoint()) * C64::new(0.5, 0.);
+            let p_alpha = &lowdin_overlap * summed * &lowdin * one(R::constant(scale));
+            let p_alpha = (&p_alpha + p_alpha.adjoint()) * one(R::constant(0.5));
             let (p_vals, p_vecs) = eigen(p_alpha)?;
+            let half = R::constant(0.5);
             let deviation = p_vals
                 .iter()
-                .map(|&v| v.abs().min((v - 1.0).abs()))
-                .fold(0., f64::max);
-            if deviation > PROJECTOR_TOLERANCE {
+                .map(|&v| {
+                    let (from_zero, from_one) = (v.mag(), (v - R::ONE).mag());
+                    if from_zero < from_one {
+                        from_zero
+                    } else {
+                        from_one
+                    }
+                })
+                .fold(R::ZERO, |m, v| if v > m { v } else { m })
+                .report();
+            if deviation > bound::<R>(PROJECTOR_TOLERANCE) {
                 return Err(invalid(format!(
                     "irrep projector eigenvalues are {deviation:.2e} from 0 and 1; the basis \
                      actions do not close to the projective product of the little group"
                 )));
             }
-            let cols: Vec<usize> = (0..n).filter(|&i| p_vals[i] > 0.5).collect();
+            let cols: Vec<usize> = (0..n).filter(|&i| p_vals[i] > half).collect();
             if cols.is_empty() {
                 continue;
             }
@@ -362,11 +391,13 @@ impl IrrepProjectors {
         let blocks: usize = self
             .blocks
             .iter()
-            .map(|b| 2 * b.q_low.len() * std::mem::size_of::<C64>())
+            .map(|b| 2 * b.q_low.len() * 2 * std::mem::size_of::<R>())
             .sum();
         blocks + group_bytes(&self.double_group)
     }
+}
 
+impl<R: PeriodicReal> IrrepProjectors<R> {
     /// How `point` of the crystal `c` is diagonalized, scalar or spinor: block by block when its
     /// little group (the operations that keep every moment; `R k = k` up to a reciprocal lattice
     /// vector) has more than the identity, the Bloch basis is mapped onto itself and the
@@ -374,7 +405,7 @@ impl IrrepProjectors {
     /// whole at every point (its exact-exchange operator is not symmetrized, and the hybrid work is
     /// held where it is). A refusal of the group algebra or of the projectors is a reason, never
     /// an error of the run (the whole solve is exact); only a resource error propagates.
-    pub fn for_crystal_point(c: &Crystal, point: &KPoint) -> Result<KBlocking> {
+    pub fn for_crystal_point(c: &Crystal<R>, point: &KPoint<R>) -> Result<KBlocking<R>> {
         if c.screened_exchange()?.is_some() {
             return Ok(KBlocking::Whole(WholeReason::Hybrid));
         }
@@ -396,8 +427,8 @@ impl IrrepProjectors {
     }
 
     fn build(
-        c: &Crystal,
-        point: &KPoint,
+        c: &Crystal<R>,
+        point: &KPoint<R>,
         ops: &crate::description::Operations,
     ) -> Result<std::result::Result<Self, WholeReason>> {
         let lattice = crystal_lattice(&c.grid);
@@ -418,8 +449,11 @@ impl IrrepProjectors {
         let dg_k = DoubleGroup::from_description(ops, &lattice, Some(point.fractional))?;
         let layout = crystal_ao_layout(c)?;
         let overlap = full_overlap(c, point);
+        // The matrices of the operations on the basis are geometry (float64 tables): rounded
+        // once to the scalar of the crystal.
         let projectors = match Self::from_source(&c.context, dg_k, &overlap, |dg, g| {
-            layout.action(dg, &dg.unitary[g])
+            let exact = layout.action(dg, &dg.unitary[g])?;
+            Ok(exact.map(|z| Complex::new(R::constant(z.re), R::constant(z.im))))
         })? {
             Ok(projectors) => projectors,
             Err(reason) => return Ok(Err(reason)),
@@ -428,26 +462,32 @@ impl IrrepProjectors {
         // The density-independent operator (kinetic, ions, spin-orbit) must not couple the blocks:
         // its copy and the products of the coupling are a few matrices of the basis dimension.
         let n = overlap.nrows();
-        let _held = match c.context.reserve(product(&[4, n, n, 16])?) {
+        let _held = match c
+            .context
+            .reserve(product(&[4, n, n, 2 * std::mem::size_of::<R>()])?)
+        {
             Ok(held) => held,
             Err(mandacaru_math::Error::Budget { .. }) => return Ok(Err(WholeReason::Budget)),
             Err(error) => return Err(error),
         };
         let coupling = projectors.coupling(&bare_operator(c, point));
-        if coupling > COUPLING_TOLERANCE {
+        if coupling > bound::<R>(COUPLING_TOLERANCE) {
             return Ok(Err(WholeReason::BareOperatorCoupled { coupling }));
         }
         Ok(Ok(projectors))
     }
 
     /// The largest entry of `hamiltonian` between two blocks (Hartree): what a block solve drops.
-    pub fn coupling(&self, hamiltonian: &DMatrix<C64>) -> f64 {
+    pub fn coupling(&self, hamiltonian: &DMatrix<Complex<R>>) -> f64 {
         let mut coupling = 0.0_f64;
         for (position, block) in self.blocks.iter().enumerate() {
             let h_q = hamiltonian * &block.q_ao;
             for later in &self.blocks[position + 1..] {
                 let between = later.q_ao.adjoint() * &h_q;
-                coupling = between.iter().map(|v| v.norm()).fold(coupling, f64::max);
+                coupling = between
+                    .iter()
+                    .map(|v| nalgebra::ComplexField::modulus(*v).report())
+                    .fold(coupling, f64::max);
             }
         }
         coupling
@@ -461,9 +501,9 @@ impl IrrepProjectors {
     /// eigensolvers (Davidson, RMM-DIIS) of the whole solve both end in a Rayleigh-Ritz step over
     /// the full `n`-dimensional space, which is one dense `n x n` eigenproblem, so they return the
     /// dense spectrum (to rounding) at no lower cost than `sum n_i^3` of the blocks.
-    pub(super) fn solve_exact(&self, hamiltonian: &DMatrix<C64>) -> Result<ExactSolve> {
+    pub(super) fn solve_exact(&self, hamiltonian: &DMatrix<Complex<R>>) -> Result<ExactSolve<R>> {
         let solved = self.solve_hamiltonian(hamiltonian)?;
-        Ok(if solved.coupling <= COUPLING_TOLERANCE {
+        Ok(if solved.coupling <= bound::<R>(COUPLING_TOLERANCE) {
             Ok((
                 solved.eigenvalues,
                 solved.eigenvectors,
@@ -477,36 +517,40 @@ impl IrrepProjectors {
     /// Block-diagonalize `hamiltonian` in the precomputed invariant irrep subspaces and reconstruct
     /// energy-sorted AO and Loewdin eigenvectors. `coupling` reports the part of `hamiltonian`
     /// between the blocks, which this solve drops.
-    pub fn solve_hamiltonian(&self, hamiltonian: &DMatrix<C64>) -> Result<IrrepSolved> {
+    pub fn solve_hamiltonian(&self, hamiltonian: &DMatrix<Complex<R>>) -> Result<IrrepSolved<R>> {
         let n = self.basis_dim;
         if hamiltonian.shape() != (n, n) {
             return Err(invalid(
                 "Hamiltonian dimension mismatch in IrrepProjectors::solve_hamiltonian",
             ));
         }
-        let mut collected: Vec<(f64, Vec<C64>, Vec<C64>, usize)> = Vec::with_capacity(n);
+        let mut collected: Vec<(R, Vec<Complex<R>>, Vec<Complex<R>>, usize)> =
+            Vec::with_capacity(n);
         let mut coupling = 0.0_f64;
         for (position, block) in self.blocks.iter().enumerate() {
             let h_q = hamiltonian * &block.q_ao;
             let h_sub = block.q_ao.adjoint() * &h_q;
             for later in &self.blocks[position + 1..] {
                 let between = later.q_ao.adjoint() * &h_q;
-                coupling = between.iter().map(|v| v.norm()).fold(coupling, f64::max);
+                coupling = between
+                    .iter()
+                    .map(|v| nalgebra::ComplexField::modulus(*v).report())
+                    .fold(coupling, f64::max);
             }
-            let h_sub = (&h_sub + h_sub.adjoint()) * C64::new(0.5, 0.);
+            let h_sub = (&h_sub + h_sub.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
             let (vals, vecs) = eigen(h_sub)?;
             let ao_vecs = &block.q_ao * &vecs;
             let low_vecs = &block.q_low * &vecs;
             for b in 0..vals.len() {
-                let ao_col: Vec<C64> = (0..n).map(|r| ao_vecs[(r, b)]).collect();
-                let low_col: Vec<C64> = (0..n).map(|r| low_vecs[(r, b)]).collect();
+                let ao_col: Vec<Complex<R>> = (0..n).map(|r| ao_vecs[(r, b)]).collect();
+                let low_col: Vec<Complex<R>> = (0..n).map(|r| low_vecs[(r, b)]).collect();
                 collected.push((vals[b], ao_col, low_col, block.irrep));
             }
         }
-        collected.sort_by(|a, b| a.0.total_cmp(&b.0));
+        collected.sort_by(|a, b| a.0.total_order(b.0));
         let mut eigenvalues = Vec::with_capacity(n);
-        let mut eigenvectors = DMatrix::<C64>::zeros(n, n);
-        let mut lowdin_eigenvectors = DMatrix::<C64>::zeros(n, n);
+        let mut eigenvectors = DMatrix::<Complex<R>>::zeros(n, n);
+        let mut lowdin_eigenvectors = DMatrix::<Complex<R>>::zeros(n, n);
         let mut band_irreps = Vec::with_capacity(n);
         for (col_idx, (e, ao_col, low_col, irr)) in collected.into_iter().enumerate() {
             eigenvalues.push(e);
@@ -531,16 +575,18 @@ impl IrrepProjectors {
 /// A blocked point's projectors are reserved from the context as soon as they are built, and the
 /// reservations are returned with the record (hold them as long as the blocks are used); a point
 /// whose projectors do not fit in what the budget has left is whole, [`WholeReason::Budget`].
-pub fn irrep_blocking(c: &Crystal) -> Result<(Vec<KBlocking>, Vec<Reservation>)> {
+pub fn irrep_blocking<R: PeriodicReal>(
+    c: &Crystal<R>,
+) -> Result<(Vec<KBlocking<R>>, Vec<Reservation>)> {
     irrep_blocking_among(c, 0..c.points.len())
 }
 
 /// [`irrep_blocking`] of the points `owned` of a crystal split across ranks: the other points are
 /// [`WholeReason::OtherRank`], with no projectors. `owned` is within the crystal's share.
-pub(crate) fn irrep_blocking_among(
-    c: &Crystal,
+pub(crate) fn irrep_blocking_among<R: PeriodicReal>(
+    c: &Crystal<R>,
     owned: std::ops::Range<usize>,
-) -> Result<(Vec<KBlocking>, Vec<Reservation>)> {
+) -> Result<(Vec<KBlocking<R>>, Vec<Reservation>)> {
     c.require_listed_share()?;
     if owned.start > owned.end || owned.end > c.points.len() {
         return Err(invalid(format!(
@@ -714,12 +760,12 @@ pub struct CrystalBandIrreps {
 
 /// Full `(n_basis, n_basis)` Bloch overlap matrix (`I_2 \otimes S` for spinor crystals,
 /// `S` for scalar crystals).
-pub fn full_overlap(c: &Crystal, point: &KPoint) -> DMatrix<C64> {
+pub fn full_overlap<R: PeriodicReal>(c: &Crystal<R>, point: &KPoint<R>) -> DMatrix<Complex<R>> {
     if !c.spinor {
         return point.overlap.clone();
     }
     let m = c.m;
-    let mut s_full = DMatrix::<C64>::zeros(2 * m, 2 * m);
+    let mut s_full = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
     for s in 0..2 {
         s_full
             .view_mut((s * m, s * m), (m, m))
@@ -728,8 +774,12 @@ pub fn full_overlap(c: &Crystal, point: &KPoint) -> DMatrix<C64> {
     s_full
 }
 
-/// Maximum `||D_ao[g]^H S D_ao[g] - S||_inf` across all unitary little-group operations `g`.
-pub fn paw_overlap_residual(overlap: &DMatrix<C64>, ao_actions: &[DMatrix<C64>]) -> f64 {
+/// Maximum `||D_ao[g]^H S D_ao[g] - S||_inf` across all unitary little-group operations `g`
+/// (reported in float64 whatever the scalar of the matrices).
+pub fn paw_overlap_residual<R: Real>(
+    overlap: &DMatrix<Complex<R>>,
+    ao_actions: &[DMatrix<Complex<R>>],
+) -> f64 {
     ao_actions
         .iter()
         .map(|d| overlap_defect(overlap, d))
@@ -737,21 +787,21 @@ pub fn paw_overlap_residual(overlap: &DMatrix<C64>, ao_actions: &[DMatrix<C64>])
 }
 
 /// `max |D^H S D - S|` of one operation.
-fn overlap_defect(overlap: &DMatrix<C64>, d: &DMatrix<C64>) -> f64 {
+fn overlap_defect<R: Real>(overlap: &DMatrix<Complex<R>>, d: &DMatrix<Complex<R>>) -> f64 {
     (d.adjoint() * overlap * d - overlap)
         .iter()
-        .map(|c| c.norm())
+        .map(|c| nalgebra::ComplexField::modulus(*c).report())
         .fold(0.0_f64, f64::max)
 }
 
 /// The density-independent one-body operator at `point`: `fixed(k)` (once per spin block for a
 /// spinor) and the spin-orbit term.
-fn bare_operator(c: &Crystal, point: &KPoint) -> DMatrix<C64> {
+fn bare_operator<R: PeriodicReal>(c: &Crystal<R>, point: &KPoint<R>) -> DMatrix<Complex<R>> {
     if !c.spinor {
         return point.fixed.clone();
     }
     let m = c.m;
-    let mut bare = DMatrix::<C64>::zeros(2 * m, 2 * m);
+    let mut bare = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
     for spin in 0..2 {
         bare.view_mut((spin * m, spin * m), (m, m))
             .copy_from(&point.fixed);
@@ -769,7 +819,9 @@ fn bare_operator(c: &Crystal, point: &KPoint) -> DMatrix<C64> {
 /// The operations the crystal's fields are symmetrized with, which keep every moment: a band of
 /// one spin channel is not an eigenvector of an operation that exchanges the channels. `None`
 /// when the crystal kept no operation.
-fn kept_operations(c: &Crystal) -> Result<Option<crate::description::Operations>> {
+fn kept_operations<R: PeriodicReal>(
+    c: &Crystal<R>,
+) -> Result<Option<crate::description::Operations>> {
     let Some(ops) = c.description.as_ref().and_then(|d| d.operations.as_ref()) else {
         return Ok(None);
     };
@@ -998,7 +1050,7 @@ impl AoLayout {
 }
 
 /// The [`AoLayout`] of a [`Crystal`], read from its `Description`.
-pub fn crystal_ao_layout(c: &Crystal) -> Result<AoLayout> {
+pub fn crystal_ao_layout<R: PeriodicReal>(c: &Crystal<R>) -> Result<AoLayout> {
     let desc = c
         .description
         .as_ref()

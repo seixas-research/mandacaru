@@ -15,38 +15,38 @@
 //! scatters.
 use super::{StrainFields, StrainSetup};
 use crate::{
-    gradient::Term, invalid, setup::basis_gradient::ShortRange, setup::projection_table::Formation,
-    setup::pulay::block_len, setup::pulay::block_samples, setup::pulay::kinetic_setup,
-    setup::pulay::KineticSetup, setup::pulay::Matrix, setup::shells::Sampling,
-    setup::sphere_table::SphereTable, setup::strain_grid::VOIGT, setup::strain_pulay::bloch_values,
-    setup::strain_pulay::dotc, setup::strain_pulay::hermitian, setup::strain_pulay::tau_strain,
-    setup::strain_samples::weighted_derivatives_along, setup::strain_samples::StrainSamples,
-    stress_terms::Direction, stress_terms::SpinMatrices,
+    gradient::Matrix, gradient::Term, invalid, real::PeriodicReal,
+    setup::basis_gradient::ShortRange, setup::projection_table::Formation, setup::pulay::block_len,
+    setup::pulay::block_samples, setup::pulay::kinetic_setup, setup::pulay::KineticSetup,
+    setup::shells::Sampling, setup::sphere_table::SphereTable, setup::strain_grid::VOIGT,
+    setup::strain_pulay::bloch_values, setup::strain_pulay::dotc, setup::strain_pulay::hermitian,
+    setup::strain_pulay::tau_strain, setup::strain_samples::weighted_derivatives_along,
+    setup::strain_samples::StrainSamples, stress_terms::Direction, stress_terms::SpinMatrices,
 };
-use mandacaru_math::{gemm::complex_product, product, Result, C64};
-use nalgebra::DMatrixView;
-use num_complex::Complex64;
+use mandacaru_math::{gemm::complex_product, product, Result};
+use nalgebra::{DMatrix, DMatrixView};
+use num_complex::Complex;
 
 /// What one term contracts: its form and the scalar-frame matrix against it.
 #[derive(Clone, Copy)]
-enum Form<'f> {
+enum Form<'f, R> {
     Overlap,
-    Local(&'f [f64]),
+    Local(&'f [R]),
     Kinetic,
     ShortRange,
-    Tau(&'f [f64]),
+    Tau(&'f [R]),
 }
 
-struct Item<'f> {
+struct Item<'f, R: PeriodicReal> {
     spin: usize,
     term: usize,
-    form: Form<'f>,
-    matrix: Matrix,
+    form: Form<'f, R>,
+    matrix: Matrix<R>,
 }
 
-fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
+fn trace_re<R: PeriodicReal>(left: &Matrix<R>, right: &Matrix<R>) -> R {
     let (n, m) = left.shape();
-    let mut sum = C64::new(0., 0.);
+    let mut sum = Complex::new(R::ZERO, R::ZERO);
     for j in 0..m {
         for i in 0..n {
             sum += left[(i, j)] * right[(j, i)];
@@ -55,7 +55,7 @@ fn trace_re(left: &Matrix, right: &Matrix) -> f64 {
     sum.re
 }
 
-impl StrainSetup<'_> {
+impl<R: PeriodicReal> StrainSetup<'_, R> {
     /// The image-resolved short-range sphere tables of every atom, formed on first use.
     pub(super) fn sphere_tables(&self) -> Result<&[SphereTable]> {
         self.sphere_tables_as(Formation::Lazy)
@@ -87,9 +87,9 @@ impl StrainSetup<'_> {
         &self,
         term: Term,
         spin: usize,
-        fields: &'f StrainFields,
-        matrices: &[SpinMatrices],
-    ) -> Result<Vec<(Option<&'f [f64]>, Matrix)>> {
+        fields: &'f StrainFields<R>,
+        matrices: &[SpinMatrices<R>],
+    ) -> Result<Vec<(Option<&'f [R]>, Matrix<R>)>> {
         let m = self.functions;
         let source = matrices
             .get(spin)
@@ -99,7 +99,7 @@ impl StrainSetup<'_> {
         } else {
             &source.density
         };
-        let potential: Option<&'f [Vec<f64>]> = match term {
+        let potential: Option<&'f [Vec<R>]> = match term {
             Term::Local => Some(&fields.local),
             Term::KineticDensity => Some(
                 fields
@@ -132,7 +132,7 @@ impl StrainSetup<'_> {
         }
         let block = |r: usize, c: usize| full.view((r * m, c * m), (m, m)).into_owned();
         let (aa, bb, ab, ba) = (block(0, 0), block(1, 1), block(0, 1), block(1, 0));
-        let i = C64::i();
+        let i = Complex::new(R::ZERO, R::ONE);
         let parts = vec![&aa + &bb, &ba + &ab, (&ab - &ba) * i, &aa - &bb];
         Ok(match potential {
             None => vec![(None, parts[0].clone())],
@@ -156,17 +156,17 @@ impl StrainSetup<'_> {
     pub(super) fn matrix_terms(
         &self,
         k: usize,
-        fields: &StrainFields,
-        matrices: &[SpinMatrices],
+        fields: &StrainFields<R>,
+        matrices: &[SpinMatrices<R>],
         terms: &[Term],
         directions: &[Direction],
-    ) -> Result<Vec<Vec<Vec<f64>>>> {
+    ) -> Result<Vec<Vec<Vec<R>>>> {
         self.check_fields(fields)?;
         if matrices.len() != self.layout.spins {
             return Err(invalid("crystal stress: one density per spin channel"));
         }
         let (ctx, shells, kpoint) = (self.ctx, self.inputs.shells, self.kpoint(k)?);
-        let mut items: Vec<Item> = Vec::new();
+        let mut items: Vec<Item<R>> = Vec::new();
         for spin in 0..self.layout.spins {
             for (index, &term) in terms.iter().enumerate() {
                 for (channel, matrix) in self.components(term, spin, fields, matrices)? {
@@ -187,7 +187,7 @@ impl StrainSetup<'_> {
                 }
             }
         }
-        let mut out = vec![vec![vec![0.; directions.len()]; terms.len()]; self.layout.spins];
+        let mut out = vec![vec![vec![R::ZERO; directions.len()]; terms.len()]; self.layout.spins];
         let strain = StrainSamples::new(shells, self.lattice(), &self.mesh, kpoint);
         // The grid forms and the kinetic forms are streamed over blocks of mesh points: the Bloch
         // sums and the tangent of each direction exist for one block at a time, and the kinetic
@@ -220,13 +220,19 @@ impl StrainSetup<'_> {
             };
             // The tangent-independent parts: `tr(E) Re tr[H F]` of the forms with their own `dv`,
             // and the kinetic symbol terms.
-            let mut base = vec![0.; items.len()];
-            let mut symbol = vec![vec![0.; directions.len()]; items.len()];
+            let mut base = vec![R::ZERO; items.len()];
+            let mut symbol = vec![vec![R::ZERO; directions.len()]; items.len()];
             if let Some(KineticSetup {
                 moments: Some((t, symbols)),
                 ..
             }) = &kinetic
             {
+                // The kinetic moments are float64 geometry tables, rounded once into `R`.
+                let t = &R::from_geometry(t.clone());
+                let symbols: Vec<Matrix<R>> = symbols
+                    .iter()
+                    .map(|x| R::from_geometry(x.clone()))
+                    .collect();
                 for &at in &grid_items {
                     if !matches!(items[at].form, Form::Kinetic) {
                         continue;
@@ -241,7 +247,8 @@ impl StrainSetup<'_> {
                                         .iter()
                                         .position(|&(p, q)| (p, q) == (a, b) || (q, p) == (a, b))
                                         .ok_or_else(|| invalid("invalid Voigt axis pair"))?;
-                                    symbol[at][d] -= weight * trace_re(h, &symbols[pair]);
+                                    symbol[at][d] -=
+                                        R::constant(weight) * trace_re(h, &symbols[pair]);
                                 }
                             }
                         }
@@ -262,10 +269,13 @@ impl StrainSetup<'_> {
                     &range,
                     false,
                 )?;
-                let _held = ctx.reserve(product(&[m, nb, 16, grid_items.len() + 2])?)?;
-                let chi = DMatrixView::from_slice(values.as_slice(), nb, m);
+                let element = std::mem::size_of::<Complex<R>>();
+                let _held = ctx.reserve(product(&[m, nb, element, grid_items.len() + 2])?)?;
+                let mut chi_scratch = Vec::new();
+                let chi_rows = R::geometry(values.as_slice(), &mut chi_scratch);
+                let chi = DMatrixView::from_slice(chi_rows, nb, m);
                 // `Y = ket H` for each form on this block, `(point, function)`.
-                let mut ys: Vec<Matrix> = Vec::with_capacity(grid_items.len());
+                let mut ys: Vec<Matrix<R>> = Vec::with_capacity(grid_items.len());
                 for &at in &grid_items {
                     let h = &items[at].matrix;
                     let y = match items[at].form {
@@ -274,11 +284,9 @@ impl StrainSetup<'_> {
                                 .as_ref()
                                 .ok_or_else(|| invalid("kinetic ket was not prepared"))?
                                 .ket;
-                            complex_product(
-                                ket.view((range.start, 0), (nb, m)),
-                                false,
-                                h.as_view(),
-                            )?
+                            let mut rows = DMatrix::<Complex<R>>::zeros(0, 0);
+                            let view = R::geometry_rows(ket, range.clone(), &mut rows);
+                            complex_product(view, false, h.as_view())?
                         }
                         Form::Overlap | Form::Local(_) => {
                             let mut y = complex_product(chi, false, h.as_view())?;
@@ -286,14 +294,14 @@ impl StrainSetup<'_> {
                                 for (x, value) in column.into_iter().enumerate() {
                                     let potential = match items[at].form {
                                         Form::Local(v) => v[range.start + x],
-                                        _ => 1.,
+                                        _ => R::ONE,
                                     };
-                                    *value *= self.mesh.dv * potential;
+                                    *value *= R::constant(self.mesh.dv) * potential;
                                 }
                             }
                             // The `dv` form's own Jacobian base `Re tr[H F]`.
                             if matches!(items[at].form, Form::Overlap) {
-                                base[at] += dotc(values.as_slice(), y.as_slice()).re;
+                                base[at] += dotc(chi_rows, y.as_slice()).re;
                             }
                             y
                         }
@@ -302,7 +310,7 @@ impl StrainSetup<'_> {
                     ys.push(y);
                 }
                 for (d, e) in directions.iter().enumerate() {
-                    let tangent = ctx.allocate::<Complex64>(product(&[m, nb])?)?;
+                    let tangent = ctx.allocate::<num_complex::Complex64>(product(&[m, nb])?)?;
                     let mut tangent = tangent;
                     let all = self.mesh.points();
                     weighted_derivatives_along(
@@ -321,9 +329,12 @@ impl StrainSetup<'_> {
                         e,
                         tangent.as_mut_slice(),
                     )?;
+                    // The tangent is a float64 geometry table, rounded once into `R`.
+                    let mut tangent_scratch = Vec::new();
+                    let tangent_rows = R::geometry(tangent.as_slice(), &mut tangent_scratch);
                     for (&at, y) in grid_items.iter().zip(&ys) {
                         out[items[at].spin][items[at].term][d] +=
-                            2. * dotc(tangent.as_slice(), y.as_slice()).re;
+                            R::constant(2.) * dotc(tangent_rows, y.as_slice()).re;
                     }
                 }
                 start = range.end;
@@ -332,8 +343,8 @@ impl StrainSetup<'_> {
                 for (d, e) in directions.iter().enumerate() {
                     let trace = e[0][0] + e[1][1] + e[2][2];
                     let jacobian = match items[at].form {
-                        Form::Local(_) => 0.,
-                        _ => trace * base[at],
+                        Form::Local(_) => R::ZERO,
+                        _ => R::constant(trace) * base[at],
                     };
                     out[items[at].spin][items[at].term][d] += jacobian + symbol[at][d];
                 }
@@ -344,12 +355,12 @@ impl StrainSetup<'_> {
             .filter(|&i| matches!(items[i].form, Form::ShortRange))
             .collect();
         if !sphere_items.is_empty() {
-            let held: Vec<Matrix> = sphere_items
+            let held: Vec<Matrix<R>> = sphere_items
                 .iter()
                 .map(|&i| items[i].matrix.clone())
                 .collect();
             let tables = self.sphere_tables()?;
-            let mut values = vec![vec![0.; directions.len()]; held.len()];
+            let mut values = vec![vec![R::ZERO; directions.len()]; held.len()];
             for table in tables {
                 for (to, from) in values
                     .iter_mut()

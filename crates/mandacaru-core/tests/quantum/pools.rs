@@ -51,7 +51,8 @@ fn spin_orbit_rotations_conserve_total_number_and_include_complex_spin_flips() {
         assert_eq!(pool.operators.len(), 10);
         // Generalized over the four slots: six pairs of singles and the three pairings of the one
         // quadruple, each a real and an imaginary generator.
-        let generalized = pools::build::<f64>(&ctx, &encoding, "spin-orbit-generalized", true).unwrap();
+        let generalized =
+            pools::build::<f64>(&ctx, &encoding, "spin-orbit-generalized", true).unwrap();
         assert_eq!(generalized.operators.len(), 2 * 6 + 2 * 3);
         assert!(generalized
             .operators
@@ -632,7 +633,11 @@ fn the_singlet_pool_refuses_a_spinor_model_an_open_shell_reference_and_excited_l
 
     // An open-shell reference has no singlet.
     let open = Encoding::new("jordan_wigner", 8, [2, 1]).unwrap();
-    let message = refusal(pools::build::<f64>(&ctx, &open, "singlet", true).err().unwrap());
+    let message = refusal(
+        pools::build::<f64>(&ctx, &open, "singlet", true)
+            .err()
+            .unwrap(),
+    );
     assert!(message.contains("closed-shell"), "{message}");
 
     // A subspace calculation and a deflation would leave the singlets out or mix the spins.

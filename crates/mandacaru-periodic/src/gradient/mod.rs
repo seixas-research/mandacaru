@@ -59,10 +59,9 @@
 //! Atomic units; derivatives and the [`Breakdown`] are `dE/dtau` (the force is the negative);
 //! every contraction is per spin channel times `Layout::degeneracy`. The collinear
 //! scalar-relativistic case (restricted or collinear spin-polarized) and the spinor (spin-orbit)
-//! case are supported for LDA, PBE, r2SCAN, their rVV10 forms and HSE06 with float64 data (a
+//! case are supported for LDA, PBE, r2SCAN, their rVV10 forms and HSE06 at either precision (a
 //! spinor hybrid only for the time-reversal-symmetric crystal
-//! [`Crystal`](crate::Crystal) can build); [`gradient`] raises `Unsupported` for
-//! float32 requests. Derivative data are requested one k-point at a time and dropped after use.
+//! [`Crystal`](crate::Crystal) can build). Derivative data are requested one k-point at a time and dropped after use.
 //!
 //! # The spinor frame (the contract of a spinor provider)
 //!
@@ -78,7 +77,7 @@
 //! (`Breakdown::spin_orbit_rows` / `spin_orbit_columns`). A provider without spin-orbit data
 //! raises `Unsupported`, never a zero term. [`gradient`] differentiates the spinor of every
 //! supported functional, with the +U operator of the [`Hubbard`] hook included (a hybrid with +U
-//! that this table leaves out raises with its cause, and so does float32). The exact-exchange response of
+//! that this table leaves out raises with its cause). The exact-exchange response of
 //! a spinor is in the scalar frame of one spin block ([`exchange`]).
 pub mod core;
 pub mod electrostatic;
@@ -91,24 +90,43 @@ pub mod spinor;
 pub mod state;
 
 use super::{hybrid_gradient, invalid, point_group::PointGroup};
-use mandacaru_math::{product, Context, Error, Level, Reservation, Result, C64};
+use mandacaru_math::{product, Context, Error, Level, Real, Reservation, Result, C64};
 use mandacaru_models as models;
 use mandacaru_transport::Ranks;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::ops::Range;
 
 pub use spin_orbit::SpinOrbit;
 pub(crate) use state::freeze_on;
 pub use state::{freeze, Bands, Frozen, OrthonormalHubbard, State};
 
-pub type Matrix = DMatrix<C64>;
+/// A complex matrix at the scalar `R` the state-dependent part of the engine runs in (float64 by
+/// default: every caller that names no scalar is the float64 engine).
+pub type Matrix<R = f64> = DMatrix<Complex<R>>;
+
+/// A float64 table value as `R`, rounded once: the way the geometry tables, built in float64,
+/// enter a calculation in `R`.
+pub fn complex_at<R: Real>(z: C64) -> Complex<R> {
+    Complex::new(R::constant(z.re), R::constant(z.im))
+}
+
+/// [`complex_at`] for a matrix.
+pub fn matrix_at<R: Real>(m: &Matrix) -> Matrix<R> {
+    m.map(complex_at::<R>)
+}
+
+/// The sum of `values` from negative zero, as `Iterator::sum` of `f64` adds them: a float64 sum is the
+/// same bits through it.
+pub fn ordered_sum<R: Real>(values: impl Iterator<Item = R>) -> R {
+    values.fold(-R::ZERO, |sum, x| sum + x)
+}
 
 /// What the caller asked for, as far as the engine can refuse it.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub functional: String,
     pub spinor: bool,
-    pub single_precision: bool,
 }
 
 /// Sizes, ownership and conventions of the crystal behind a [`Derivatives`].
@@ -162,11 +180,11 @@ impl Term {
 }
 
 /// The derivative of the dense channel arrays with respect to one coordinate of one atom.
-pub struct Dense {
+pub struct Dense<R: Real = f64> {
     /// `dU`, `channels x channels`.
-    pub u: Matrix,
-    pub uion: Vec<C64>,
-    pub linear: Vec<C64>,
+    pub u: Matrix<R>,
+    pub uion: Vec<Complex<R>>,
+    pub linear: Vec<Complex<R>>,
 }
 
 /// A geometry provider: everything the force needs that is not the converged state.
@@ -178,7 +196,7 @@ pub struct Dense {
 /// [`exchange::contract`] on the k-point lanes of the provider's [`Derivatives::context`], so a
 /// provider and its fields are `Sync`, and a per-k-point method may run for different k-points
 /// at once (on different threads).
-pub trait Derivatives: Sync {
+pub trait Derivatives<R: Real = f64>: Sync {
     /// The potentials and moments of the output density (opaque to the engine).
     type Fields: Sync;
 
@@ -200,15 +218,15 @@ pub trait Derivatives: Sync {
         Ok(())
     }
     /// The channel blocks `B_a` (`p x p`, position independent).
-    fn blocks(&self) -> &[Matrix];
+    fn blocks(&self) -> &[Matrix<R>];
     /// `q` with `S = S_grid + C q C^+`.
-    fn augmentation(&self) -> &Matrix;
+    fn augmentation(&self) -> &Matrix<R>;
     /// `D_ion`, the position-independent part of the projector operator of `H`.
-    fn ion_operator(&self) -> &Matrix;
+    fn ion_operator(&self) -> &Matrix<R>;
     /// `C_k` (`m x p`).
-    fn projection(&self, k: usize) -> Result<Matrix>;
+    fn projection(&self, k: usize) -> Result<Matrix<R>>;
     /// `G_C^a(k)`: the derivative of `C_k` with respect to the center of the ROW function.
-    fn projection_gradient(&self, k: usize) -> Result<[Matrix; 3]>;
+    fn projection_gradient(&self, k: usize) -> Result<[Matrix<R>; 3]>;
     /// The row-center derivative of one matrix term for `spin` at k-point `k`, per axis (`m x m`).
     fn cross(
         &self,
@@ -216,7 +234,7 @@ pub trait Derivatives: Sync {
         k: usize,
         term: Term,
         fields: &Self::Fields,
-    ) -> Result<[Matrix; 3]>;
+    ) -> Result<[Matrix<R>; 3]>;
     /// P4's third center. The short-range matrix of the sphere about atom `A` moves with `A`
     /// itself; by translation invariance of the sphere rule that equals moving EVERY function
     /// the opposite way with the sphere fixed. A provider whose short-range term has such
@@ -230,11 +248,11 @@ pub trait Derivatives: Sync {
         spin: usize,
         k: usize,
         fields: &Self::Fields,
-    ) -> Result<Vec<[Matrix; 3]>>;
+    ) -> Result<Vec<[Matrix<R>; 3]>>;
 
     /// Potentials and channel potentials `m_a` built from the density of `state` (and its `q`).
-    fn fields(&self, state: &State, q: &[C64]) -> Result<Self::Fields>;
-    fn moments<'a>(&self, fields: &'a Self::Fields) -> &'a [C64];
+    fn fields(&self, state: &State<R>, q: &[Complex<R>]) -> Result<Self::Fields>;
+    fn moments<'a>(&self, fields: &'a Self::Fields) -> &'a [Complex<R>];
     /// Diagonalizes `H_k` for `spin` with these fields, plus the +U operator when there is one.
     /// The eigenvalues are returned as the solver returns them (shifted by the reference).
     fn bands(
@@ -242,21 +260,26 @@ pub trait Derivatives: Sync {
         spin: usize,
         k: usize,
         fields: &Self::Fields,
-        hubbard: Option<&Matrix>,
-    ) -> Result<Bands>;
+        hubbard: Option<&Matrix<R>>,
+    ) -> Result<Bands<R>>;
 
     /// E1: `<K rho | d hat_a>` per channel (`rho` the output density).
-    fn hat_overlap(&self, fields: &Self::Fields, atom: usize, axis: usize) -> Result<Vec<C64>>;
+    fn hat_overlap(
+        &self,
+        fields: &Self::Fields,
+        atom: usize,
+        axis: usize,
+    ) -> Result<Vec<Complex<R>>>;
     /// E2: `<K rho | d ion>`.
-    fn ion_overlap(&self, fields: &Self::Fields, atom: usize, axis: usize) -> Result<f64>;
+    fn ion_overlap(&self, fields: &Self::Fields, atom: usize, axis: usize) -> Result<R>;
     /// E2: the derivative of the dense `E_ion`.
-    fn ion_energy(&self, atom: usize, axis: usize) -> Result<f64>;
+    fn ion_energy(&self, atom: usize, axis: usize) -> Result<R>;
     /// E3.
-    fn dense(&self, atom: usize, axis: usize) -> Result<Dense>;
+    fn dense(&self, atom: usize, axis: usize) -> Result<Dense<R>>;
     /// E4: the derivative of the ion constants.
-    fn constant(&self, atom: usize, axis: usize) -> Result<f64>;
+    fn constant(&self, atom: usize, axis: usize) -> Result<R>;
     /// E5: `<v_xc | d rho_core>`.
-    fn core_overlap(&self, fields: &Self::Fields, atom: usize, axis: usize) -> Result<f64>;
+    fn core_overlap(&self, fields: &Self::Fields, atom: usize, axis: usize) -> Result<R>;
     /// E6, a meta-GGA only: `<v_tau | d tau_core>`, the partial core's kinetic density moving
     /// with its atom. A provider that does not implement it raises; it never returns a zero.
     fn core_kinetic_overlap(
@@ -264,7 +287,7 @@ pub trait Derivatives: Sync {
         _fields: &Self::Fields,
         _atom: usize,
         _axis: usize,
-    ) -> Result<f64> {
+    ) -> Result<R> {
         Err(Error::Unsupported(
             "this geometry provider has no meta-GGA core kinetic-density term".into(),
         ))
@@ -273,16 +296,16 @@ pub trait Derivatives: Sync {
     /// The spin-orbit operator `B` of a spinor crystal with the owners of the basis functions and of
     /// the union projectors ([`SpinOrbit`]). A provider without spin-orbit data raises
     /// `Unsupported` (never an empty operator).
-    fn spin_orbit(&self) -> Result<&SpinOrbit> {
+    fn spin_orbit(&self) -> Result<&SpinOrbit<R>> {
         Err(no_spin_orbit())
     }
     /// `C^SO_k` (`m x p_so`): the projections of the Bloch sums on the spin-orbit union
     /// projectors, in the scalar frame (`m` basis functions, not `2m`).
-    fn spin_orbit_projection(&self, _k: usize) -> Result<Matrix> {
+    fn spin_orbit_projection(&self, _k: usize) -> Result<Matrix<R>> {
         Err(no_spin_orbit())
     }
     /// `G^SO_k`: the derivative of `C^SO_k` with respect to the center of the ROW function.
-    fn spin_orbit_projection_gradient(&self, _k: usize) -> Result<[Matrix; 3]> {
+    fn spin_orbit_projection_gradient(&self, _k: usize) -> Result<[Matrix<R>; 3]> {
         Err(no_spin_orbit())
     }
 
@@ -298,7 +321,7 @@ pub trait Derivatives: Sync {
     /// it builds a potential from them. The default leaves them (a whole mesh). A provider whose
     /// symmetrization does not fit the moments it is handed raises: a length that disagrees is a
     /// different crystal, never a silent no-op.
-    fn symmetrize_moments(&self, _q: &mut [C64]) -> Result<()> {
+    fn symmetrize_moments(&self, _q: &mut [Complex<R>]) -> Result<()> {
         Ok(())
     }
 
@@ -307,21 +330,26 @@ pub trait Derivatives: Sync {
     /// [`Gradient::functions`](hybrid_gradient::Gradient::functions) present, for a hybrid
     /// request. A provider without the screened exchange raises `Unsupported` (never an empty
     /// term).
-    fn exchange_gradient(&self, _state: &State) -> Result<hybrid_gradient::Gradient> {
+    fn exchange_gradient(&self, _state: &State<R>) -> Result<hybrid_gradient::Gradient<R>> {
         Err(Error::Unsupported(
             "this geometry provider carries no screened exact exchange".into(),
         ))
     }
 
     /// The +U hook of this geometry provider, `None` when the provider carries no active DFT+U.
-    fn hubbard(&self) -> Option<&dyn Hubbard> {
+    fn hubbard(&self) -> Option<&dyn Hubbard<R>> {
         None
     }
 
     /// [`Derivatives::fields`] and the re-diagonalized bands of the k-points this rank owns, for
     /// a crystal split across `ranks` (`state` holds the bands of those points, empty ones for
     /// the others). A provider that does not split its k-points raises on a group of ranks.
-    fn fields_on(&self, ranks: Ranks<'_>, state: &State, q: &[C64]) -> Result<Self::Fields> {
+    fn fields_on(
+        &self,
+        ranks: Ranks<'_>,
+        state: &State<R>,
+        q: &[Complex<R>],
+    ) -> Result<Self::Fields> {
         if !ranks.is_whole() {
             return Err(Error::Unsupported(
                 "this geometry provider does not split its k-points across ranks".into(),
@@ -337,16 +365,16 @@ fn no_spin_orbit() -> Error {
 
 /// The +U hook: the operator `O_s = W V W^T` (`p x p`, one per spin channel, the complete
 /// `V = V_Hub - V_dc`) of the density of `state`.
-pub trait Hubbard {
-    fn operators(&self, state: &State) -> Result<Vec<Matrix>>;
+pub trait Hubbard<R: Real = f64> {
+    fn operators(&self, state: &State<R>) -> Result<Vec<Matrix<R>>>;
     /// Per-(spin, k) orthonormal-projector +U derivative terms, when `projector == Orthonormal`.
     /// `input` provides the frozen potentials `V(n_out)`; `bands_state` provides the re-diagonalized
     /// bands `D_k`.
     fn orthonormal(
         &self,
-        _input: &State,
-        _bands_state: &State,
-    ) -> Result<Option<OrthonormalHubbard>> {
+        _input: &State<R>,
+        _bands_state: &State<R>,
+    ) -> Result<Option<OrthonormalHubbard<R>>> {
         Ok(None)
     }
 }
@@ -470,7 +498,7 @@ pub(crate) fn is_hybrid(request: &Request) -> Result<bool> {
         .is_some())
 }
 
-pub(super) fn validate<D: Derivatives>(d: &D) -> Result<()> {
+pub(super) fn validate<R: Real, D: Derivatives<R>>(d: &D) -> Result<()> {
     let l = d.layout();
     let fine = l.degeneracy > 0.0
         && l.degeneracy.is_finite()
@@ -492,31 +520,34 @@ pub(super) fn validate<D: Derivatives>(d: &D) -> Result<()> {
 }
 
 /// The force engine: the output-density state, the contraction, the explicit terms.
-pub fn gradient<D: Derivatives>(
+pub fn gradient<R: Real, D: Derivatives<R>>(
     d: &D,
-    input: &State,
-    hubbard: Option<&dyn Hubbard>,
+    input: &State<R>,
+    hubbard: Option<&dyn Hubbard<R>>,
 ) -> Result<Breakdown> {
     crate::scope::check_request(&d.layout().request, crate::scope::Derivative::Force)?;
-    validate(d)?;
+    validate::<R, D>(d)?;
     let hubbard = hubbard.or_else(|| d.hubbard());
     contract(d, &freeze(d, input, hubbard)?)
 }
 
 /// The contraction algebra on a consistent frozen state (no re-diagonalization).
-pub fn contract<D: Derivatives>(d: &D, frozen: &Frozen<D::Fields>) -> Result<Breakdown> {
+pub fn contract<R: Real, D: Derivatives<R>>(
+    d: &D,
+    frozen: &Frozen<D::Fields, R>,
+) -> Result<Breakdown> {
     contract_on(d, Ranks::whole(), frozen)
 }
 
 /// [`contract`] with the k-points split across `ranks`: each rank contracts the points it owns,
 /// and the running sums of the matrix terms pass from rank to rank in rank order, so that every
 /// addition happens in the order of the points, as on one process.
-pub(crate) fn contract_on<D: Derivatives>(
+pub(crate) fn contract_on<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
-    frozen: &Frozen<D::Fields>,
+    frozen: &Frozen<D::Fields, R>,
 ) -> Result<Breakdown> {
-    validate(d)?;
+    validate::<R, D>(d)?;
     frozen.state.check(d)?;
     // The term loop of the force (`derivative_terms`): the shared passes once, each term's pieces.
     let mut breakdown = crate::derivative_terms::forces(d, ranks, frozen)?;

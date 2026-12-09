@@ -23,7 +23,7 @@
 //! gradients times one `Q`.
 use super::{invalid, Augmentation, Crystal};
 use crate::setup::shapes::Transient;
-use mandacaru_math::{reciprocal, Buffer, Context, Result, C64};
+use mandacaru_math::{reciprocal, Buffer, Context, Real, Result, C64};
 use nalgebra::Vector3;
 
 /// The gradients of the pair shapes in `Q` and the wrapped `Q` they are taken at, for one
@@ -75,11 +75,11 @@ impl ShapeStrain {
     }
 }
 
-impl Augmentation<'_> {
+impl<R: Real> Augmentation<'_, R> {
     /// The pieces of the strain derivative of [`Augmentation::pair_shapes`] for the pairs of two
     /// points whose wave vectors differ by `k_diff = q - k`: the wrapped `Q` of
     /// [`Augmentation::pair_shapes`] and the gradients of its shapes (see the module).
-    pub fn pair_shape_strain(&self, c: &Crystal, k_diff: [f64; 3]) -> Result<ShapeStrain> {
+    pub fn pair_shape_strain(&self, c: &Crystal<R>, k_diff: [f64; 3]) -> Result<ShapeStrain> {
         let rows = self.sites.channels.len();
         let n = c.grid.index.points();
         let dv = c.grid.index.dv();

@@ -17,7 +17,7 @@ use mandacaru_periodic::berry::hall;
 
 #[test]
 fn the_intrinsic_formula_on_an_insulator_is_the_chern_result() {
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let quantized = hall::anomalous_hall(&sampler, [2, 2, 2]).unwrap();
     let weighted = hall::intrinsic(&sampler, [2, 2, 2]).unwrap();

@@ -748,9 +748,7 @@ pub(crate) fn converged<T: Scalar>(
     largest: T,
     delta: Option<T>,
 ) -> bool {
-    let gradient_ok = options
-        .gradient_threshold()
-        .is_none_or(|t| largest < t);
+    let gradient_ok = options.gradient_threshold().is_none_or(|t| largest < t);
     let energy_ok = options
         .energy_threshold()
         .is_none_or(|t| delta.is_some_and(|d| d.mag() < t));

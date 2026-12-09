@@ -27,14 +27,20 @@ use super::{
     onecenter_terms::nodes_inside,
     pair_tables::{check, Projector, SpeciesView},
 };
-use mandacaru_math::{Context, Result};
+use mandacaru_math::{Context, Real, Result};
 use mandacaru_models::{
-    xc::exchange_hole_batch, xc::exchange_hole_curve, xc::exchange_hole_hessian_batch,
+    xc::exchange_hole_batch, xc::exchange_hole_curve, xc::exchange_hole_hessian_batch, xc::Scalar,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
 pub mod vector;
+
+/// A float64 table value or constant rounded once into the scalar `R`. (A function of its own:
+/// the scalars that also carry the hole model's `Scalar` have two `constant`s.)
+fn lit<R: Real>(value: f64) -> R {
+    R::constant(value)
+}
 
 /// The product of two partial waves of one channel, all-electron and smooth,
 /// with the radial derivative of each.
@@ -73,24 +79,24 @@ pub struct Polarization {
 
 /// What the polarization of one sphere adds to a screened hybrid's semilocal
 /// short-range term (before the `-fraction` of the hybrid).
-pub struct PolarizationTerms {
+pub struct PolarizationTerms<R: Real = f64> {
     /// `P(D_up, D_dn)`: zero for equal spin densities.
-    pub energy: f64,
+    pub energy: R,
     /// `F[n_up + n_dn]`, the unpolarized short-range exchange of the sphere's
     /// current total density (all-electron minus smooth), for comparison with the
     /// frozen linearization.
-    pub unpolarized: f64,
+    pub unpolarized: R,
     /// `dP/dD_up` and `dP/dD_dn` in the projector layout.
-    pub up: DMatrix<f64>,
-    pub down: DMatrix<f64>,
+    pub up: DMatrix<R>,
+    pub down: DMatrix<R>,
 }
 
 /// A radial field and its short-range hole-model exchange: energy and the
 /// two potential pieces (`d/dn` and `2 d/dsigma . n'`).
-struct Exchange {
-    energy: f64,
-    local: Vec<f64>,
-    gradient: Vec<f64>,
+struct Exchange<R: Real = f64> {
+    energy: R,
+    local: Vec<R>,
+    gradient: Vec<R>,
 }
 
 /// The hole-exchange second derivatives of one radial field and its slope.
@@ -179,26 +185,27 @@ impl Polarization {
     /// The spherical-average spin density `sum_ij (sum_m D_ij) w_i w_j / 4 pi` of
     /// the sphere, all-electron or smooth (plus half the smooth core), from `d` in the
     /// projector layout.
-    fn density(&self, d: &DMatrix<f64>, smooth: bool) -> Vec<f64> {
+    fn density<R: Real>(&self, d: &DMatrix<R>, smooth: bool) -> Vec<R> {
         let mut out = self.unclamped(d, smooth, true);
         for value in &mut out {
-            *value = value.max(0.);
+            *value = nalgebra::RealField::max(*value, R::ZERO);
         }
         out
     }
 
     /// [`Self::density`] before the floor at zero; `core` adds half the smooth core to a
-    /// smooth density (a density change has none).
-    fn unclamped(&self, d: &DMatrix<f64>, smooth: bool, core: bool) -> Vec<f64> {
-        let mut sums = vec![0.; self.tables.len()];
+    /// smooth density (a density change has none). The tables are geometry (float64), rounded
+    /// once into the scalar `R` of the density.
+    fn unclamped<R: Real>(&self, d: &DMatrix<R>, smooth: bool, core: bool) -> Vec<R> {
+        let mut sums = vec![R::ZERO; self.tables.len()];
         for e in &self.entries {
             sums[e.table] += d[(e.a, e.b)];
         }
-        let mut out = vec![0.; self.r.len()];
+        let mut out = vec![R::ZERO; self.r.len()];
         for (sum, table) in sums.iter().zip(&self.tables) {
             let pair = if smooth { &table.ps } else { &table.ae };
             for (slot, value) in out.iter_mut().zip(pair) {
-                *slot += sum * value / (4. * PI);
+                *slot += *sum * lit::<R>(*value) / lit::<R>(4. * PI);
             }
         }
         if core {
@@ -208,7 +215,7 @@ impl Polarization {
                 &self.core_density
             };
             for (slot, core) in out.iter_mut().zip(added) {
-                *slot += 0.5 * core;
+                *slot += lit::<R>(0.5) * lit::<R>(*core);
             }
         }
         out
@@ -457,53 +464,65 @@ impl Polarization {
         Ok([matrix(&potentials[0]), matrix(&potentials[1])])
     }
 
-    fn exchange(&self, ctx: &Context, density: &[f64]) -> Result<Exchange> {
+    fn exchange<R: Real + Scalar>(&self, ctx: &Context, density: &[R]) -> Result<Exchange<R>> {
         let slope = gradient_first_edge(&self.r, density)?;
-        let values: Vec<f64> = density
+        let values: Vec<R> = density
             .iter()
             .zip(&slope)
-            .flat_map(|(n, s)| [*n, s * s])
+            .flat_map(|(n, s)| [*n, *s * *s])
             .collect();
         let hole = exchange_hole_batch(ctx, &values, self.omega)?;
         let hole = hole.as_slice();
         let n = self.inside;
-        let integrand: Vec<f64> = (0..n)
-            .map(|k| hole[3 * k] * 4. * PI * self.r[k] * self.r[k])
+        let integrand: Vec<R> = (0..n)
+            .map(|k| {
+                let r = lit::<R>(self.r[k]);
+                hole[3 * k] * lit::<R>(4.) * lit::<R>(PI) * r * r
+            })
             .collect();
         Ok(Exchange {
             energy: trapezoid(&self.r[..n], &integrand),
             local: (0..n).map(|k| hole[3 * k + 1]).collect(),
-            gradient: (0..n).map(|k| 2. * hole[3 * k + 2] * slope[k]).collect(),
+            gradient: (0..n)
+                .map(|k| lit::<R>(2.) * hole[3 * k + 2] * slope[k])
+                .collect(),
         })
     }
 
     /// `P`, `F[n_up + n_dn]` and the derivatives of `P` for the spin density
     /// matrices `up` and `down` in the projector layout (the electrons of each
     /// spin, summed over `m` and over the sphere's channels).
-    pub fn evaluate(
+    ///
+    /// The tables are geometry (float64) and enter the arithmetic of the scalar `R` of the
+    /// densities rounded once.
+    pub fn evaluate<R: Real + Scalar>(
         &self,
         ctx: &Context,
-        up: &DMatrix<f64>,
-        down: &DMatrix<f64>,
-    ) -> Result<PolarizationTerms> {
+        up: &DMatrix<R>,
+        down: &DMatrix<R>,
+    ) -> Result<PolarizationTerms<R>> {
         if up.shape() != (self.size, self.size) || down.shape() != (self.size, self.size) {
             return Err(invalid(
                 "a spin density does not match the projector layout",
             ));
         }
-        let mut energy = 0.;
-        let mut unpolarized = 0.;
-        let mut potentials = [vec![0.; self.tables.len()], vec![0.; self.tables.len()]];
-        for (smooth, sign) in [(false, 1.), (true, -1.)] {
+        let mut energy = R::ZERO;
+        let mut unpolarized = R::ZERO;
+        let mut potentials = [
+            vec![R::ZERO; self.tables.len()],
+            vec![R::ZERO; self.tables.len()],
+        ];
+        for (smooth, sign) in [(false, R::ONE), (true, -R::ONE)] {
             let (n_up, n_down) = (self.density(up, smooth), self.density(down, smooth));
-            let doubled = |n: &[f64]| n.iter().map(|v| 2. * v).collect::<Vec<_>>();
-            let total: Vec<f64> = n_up.iter().zip(&n_down).map(|(a, b)| a + b).collect();
+            let doubled = |n: &[R]| n.iter().map(|v| lit::<R>(2.) * *v).collect::<Vec<_>>();
+            let total: Vec<R> = n_up.iter().zip(&n_down).map(|(a, b)| *a + *b).collect();
             let fields = [
                 self.exchange(ctx, &doubled(&n_up))?,
                 self.exchange(ctx, &doubled(&n_down))?,
                 self.exchange(ctx, &total)?,
             ];
-            energy += sign * (0.5 * (fields[0].energy + fields[1].energy) - fields[2].energy);
+            energy +=
+                sign * (lit::<R>(0.5) * (fields[0].energy + fields[1].energy) - fields[2].energy);
             unpolarized += sign * fields[2].energy;
             for spin in 0..2 {
                 let (scaled, whole) = (&fields[spin], &fields[2]);
@@ -513,29 +532,31 @@ impl Polarization {
                     } else {
                         (&table.ae, &table.d_ae)
                     };
-                    let integrand: Vec<f64> = (0..self.inside)
+                    let integrand: Vec<R> = (0..self.inside)
                         .map(|k| {
-                            ((scaled.local[k] - whole.local[k]) * pair[k]
-                                + (scaled.gradient[k] - whole.gradient[k]) * slope[k])
-                                * self.r[k]
-                                * self.r[k]
+                            let r = lit::<R>(self.r[k]);
+                            ((scaled.local[k] - whole.local[k]) * lit::<R>(pair[k])
+                                + (scaled.gradient[k] - whole.gradient[k]) * lit::<R>(slope[k]))
+                                * r
+                                * r
                         })
                         .collect();
                     *value += sign * trapezoid(&self.r[..self.inside], &integrand);
                 }
             }
         }
-        let matrix = |values: &[f64]| {
-            let mut out = DMatrix::zeros(self.size, self.size);
+        let matrix = |values: &[R]| {
+            let mut out = DMatrix::<R>::zeros(self.size, self.size);
             for e in &self.entries {
                 out[(e.a, e.b)] = values[e.table];
             }
             out
         };
         let core_energy = if self.has_core {
-            self.exchange(ctx, &self.core_density)?.energy
+            let core: Vec<R> = self.core_density.iter().map(|v| lit::<R>(*v)).collect();
+            self.exchange(ctx, &core)?.energy
         } else {
-            0.
+            R::ZERO
         };
         Ok(PolarizationTerms {
             energy,

@@ -554,7 +554,7 @@ fn the_occupation_matrix_is_w_transpose_r_w() {
         .sum();
     assert!((n.trace().re - trace).abs() < 1e-14);
     // Refusals.
-    assert!(occupation(1, &weights, &DMatrix::zeros(5, 5)).is_err());
-    assert!(occupation(1, &[], &DMatrix::zeros(0, 0)).is_err());
+    assert!(occupation::<f64>(1, &weights, &DMatrix::zeros(5, 5)).is_err());
+    assert!(occupation::<f64>(1, &[], &DMatrix::zeros(0, 0)).is_err());
     assert!(occupation(1, &[f64::NAN, 1.], &r).is_err());
 }

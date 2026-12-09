@@ -3,7 +3,7 @@
 use super::real::MolecularReal;
 use super::{invalid, MeanField, MolecularIntegrals};
 use mandacaru_math::storage::Sample;
-use mandacaru_math::{product, symmetry, Reservation, Result, C64};
+use mandacaru_math::{product, symmetry, Reservation, Result};
 use nalgebra::{ComplexField, DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
 pub struct OrbitalSymmetry {
@@ -96,10 +96,10 @@ pub(crate) fn finalize_orbital_symmetry<R: MolecularReal>(
         _memory: memory,
     }
 }
-pub fn orbitals(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    rotation: &DMatrix<C64>,
+pub fn orbitals<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    rotation: &DMatrix<Complex<R>>,
 ) -> Result<OrbitalSymmetry> {
     if integrals.supercell.is_some() {
         let c = &reference.model_orbitals * rotation;
@@ -128,7 +128,9 @@ pub fn orbitals(
     let sampler = ao_representations(integrals, reference, rotation)?;
     let mut representations = Vec::new();
     for operation in &operations {
-        representations.push(sampler.representation(&found.center, operation));
+        representations.push(
+            sampler.representation(&found.center.map(R::constant), &operation.map(R::constant)),
+        );
     }
     Ok(finalize_orbital_symmetry(m, &representations, memory))
 }
@@ -149,13 +151,13 @@ pub(crate) struct AoRepresentations<'a, R: MolecularReal = f64> {
 
 /// The sampler of the representations in the orbital basis `lowdin * reference.model_orbitals *
 /// rotation` (its transient memory is reserved from the context, and held until it is dropped).
-pub(crate) fn ao_representations<'a>(
-    integrals: &'a MolecularIntegrals,
-    reference: &MeanField,
-    rotation: &DMatrix<C64>,
-) -> Result<AoRepresentations<'a>> {
+pub(crate) fn ao_representations<'a, R: MolecularReal>(
+    integrals: &'a MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    rotation: &DMatrix<Complex<R>>,
+) -> Result<AoRepresentations<'a, R>> {
     let coefficients =
-        integrals.lowdin.map(|v| C64::new(v, 0.)) * &reference.model_orbitals * rotation;
+        integrals.lowdin.map(|v| Complex::new(v, R::ZERO)) * &reference.model_orbitals * rotation;
     ao_representations_of(integrals, coefficients)
 }
 
@@ -252,13 +254,13 @@ impl<R: MolecularReal> AoRepresentations<'_, R> {
     }
 }
 impl OrbitalSymmetry {
-    pub fn select(
+    pub fn select<R: MolecularReal>(
         &self,
         occupied: usize,
         doubly: usize,
         frozen: &[usize],
         plain: &[usize],
-        occupations: &[f64],
+        occupations: &[R],
         threshold: Option<f64>,
     ) -> Result<Vec<usize>> {
         for set in &self.sets {
@@ -277,7 +279,9 @@ impl OrbitalSymmetry {
             .iter()
             .enumerate()
             .filter(|(_, set)| set.iter().all(|&i| i >= occupied))
-            .filter(|(_, set)| threshold.is_none_or(|t| set.iter().any(|&i| occupations[i] >= t)))
+            .filter(|(_, set)| {
+                threshold.is_none_or(|t| set.iter().any(|&i| occupations[i] >= R::constant(t)))
+            })
             .collect();
         let reaches = |a: usize| {
             self.sets

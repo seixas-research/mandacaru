@@ -99,7 +99,7 @@ fn a_spin_polarized_crystal_with_zero_moments_equals_the_unpolarized_one() {
 
 #[test]
 fn strip_fluxes_of_dft_links_are_differences_of_adjacent_string_phases() {
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined).unwrap();
     let lattice = sampler.lattice([3, 3, 1], [0.; 3], &manifold).unwrap();
@@ -116,7 +116,7 @@ fn strip_fluxes_of_dft_links_are_differences_of_adjacent_string_phases() {
 
 #[test]
 fn random_gauges_on_dft_links_change_no_phase_center_or_flux() {
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined).unwrap();
     let lattice = sampler

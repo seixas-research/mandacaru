@@ -13,13 +13,13 @@ use super::{
     shapes::{visit_lattice, Shapes, Sites, Transient, Units},
 };
 use crate::invalid;
-use mandacaru_math::{angular, reciprocal, Context, Result, SpatialGrid};
+use mandacaru_math::{angular, reciprocal, Context, Real, Result, SpatialGrid};
 use mandacaru_paw::{
     local_split::lattice_angular_rule, local_split::radial_rule,
     local_split::short_range_potential_derivative, multipole::shape_function,
 };
 use nalgebra::{Matrix3, Vector3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::f64::consts::PI;
 
 const ZERO: Complex64 = Complex64::new(0., 0.);
@@ -397,18 +397,18 @@ pub fn dense_gradients(
 /// on the grid's reciprocal set with each frequency the mean over its aliases: the derivative
 /// of an alias-averaged phase `f ~ exp(-i G.R)` carries the alias' own `G`. `evaluate` fills
 /// `f[row * count + v]` for a block of vectors.
-fn derivative_sum(
+fn derivative_sum<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
-    weights: &[Complex64],
+    weights: &[Complex<R>],
     rows: usize,
     evaluate: &dyn Fn(&[[f64; 3]], &mut [Complex64]) -> Result<()>,
-) -> Result<Vec<[Complex64; 3]>> {
+) -> Result<Vec<[Complex<R>; 3]>> {
     let n = grid.index.points();
     if weights.len() != n {
         return Err(invalid("one weight per grid point"));
     }
-    let mut out = vec![[ZERO; 3]; rows];
+    let mut out = vec![[Complex::new(R::ZERO, R::ZERO); 3]; rows];
     if rows == 0 {
         return Ok(out);
     }
@@ -422,13 +422,16 @@ fn derivative_sum(
     let _scratch = ctx.reserve(mandacaru_math::product(&[block, per_vector])?)?;
     let mut f = vec![ZERO; rows * block];
     let mut accumulate =
-        |vectors: &[[f64; 3]], values: &[Complex64], weight: &[Complex64], sign: f64| {
+        |vectors: &[[f64; 3]], values: &[Complex64], weight: &[Complex<R>], sign: f64| {
             let m = vectors.len();
+            let minus_i = Complex::new(R::ZERO, -R::ONE);
             for row in 0..rows {
                 for (v, g) in vectors.iter().enumerate() {
-                    let value = values[row * m + v] * weight[v] * sign;
+                    let value = crate::gradient::complex_at::<R>(values[row * m + v])
+                        * weight[v]
+                        * R::constant(sign);
                     for axis in 0..3 {
-                        out[row][axis] += MINUS_I * g[axis] * value;
+                        out[row][axis] += minus_i * R::constant(g[axis]) * value;
                     }
                 }
             }
@@ -450,9 +453,9 @@ fn derivative_sum(
             for first in (range.start..range.end).step_by(block) {
                 let piece = first..(first + block).min(range.end);
                 let m = piece.len();
-                let scaled: Vec<Complex64> = piece
+                let scaled: Vec<Complex<R>> = piece
                     .clone()
-                    .map(|e| weights[table.index[e]] * table.weights[e])
+                    .map(|e| weights[table.index[e]] * R::constant(table.weights[e]))
                     .collect();
                 if sign > 0. {
                     let aliased = &table.vectors[piece];
@@ -474,13 +477,13 @@ fn derivative_sum(
 /// E1: per channel and axis, `sum_G weights(G) d hat_a(G) / d R_owner(a)^axis` (a channel does
 /// not move with any other atom). With `weights = K rho^* / V`, `Re sum_a q_a out[a]` is the
 /// derivative of the hats' share of the electrostatic energy.
-pub fn hat_overlaps(
+pub fn hat_overlaps<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
     shapes: &Shapes,
     sites: &Sites,
-    weights: &[Complex64],
-) -> Result<Vec<[Complex64; 3]>> {
+    weights: &[Complex<R>],
+) -> Result<Vec<[Complex<R>; 3]>> {
     sites.check()?;
     derivative_sum(ctx, grid, weights, sites.channels.len(), &|vectors, out| {
         shapes.transforms(sites, vectors, out, vectors.len())
@@ -489,12 +492,12 @@ pub fn hat_overlaps(
 
 /// E2: per atom and axis, `sum_G weights(G) d ion_A(G) / d R_A^axis` of the Gaussian ions
 /// (electron sign, `ion_A = -Z_A exp(-sigma^2 G^2 / 2) exp(-i G.R_A)`).
-pub fn ion_overlaps(
+pub fn ion_overlaps<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
     sites: &Sites,
-    weights: &[Complex64],
-) -> Result<Vec<[Complex64; 3]>> {
+    weights: &[Complex<R>],
+) -> Result<Vec<[Complex<R>; 3]>> {
     sites.check()?;
     derivative_sum(ctx, grid, weights, sites.atoms.len(), &|vectors, out| {
         let m = vectors.len();

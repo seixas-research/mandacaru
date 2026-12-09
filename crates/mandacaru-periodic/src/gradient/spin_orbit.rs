@@ -34,11 +34,12 @@
 //! gradient: the same `projection(_gradient)` code with the SO projector list). The term needs no
 //! `dS`, hat or `W`. `D_k` and the owners of the basis functions are in the provider's frame.
 use crate::invalid;
-use mandacaru_math::{Context, Result, C64};
+use mandacaru_math::{Context, Real, Result, C64};
 use mandacaru_models::{spin_orbit::pair, spin_orbit::Channel, spin_orbit::Projectors};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// The constant `B` of the spin-orbit operator over `count` union projectors: `(2 count, 2 count)`,
 /// spin major (`alpha` block first), through [`pair`] with the identity as both projections.
@@ -65,20 +66,20 @@ pub fn operator(ctx: &Context, count: usize, channels: &[Channel]) -> Result<Mat
 /// `dE_SO/dtau` per atom, split by who moves: the basis functions (rows of `C`) or the
 /// projectors (its columns).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Gradient {
-    pub rows: Vec<[f64; 3]>,
-    pub columns: Vec<[f64; 3]>,
+pub struct Gradient<R: Real = f64> {
+    pub rows: Vec<[R; 3]>,
+    pub columns: Vec<[R; 3]>,
 }
 
-impl Gradient {
+impl<R: Real> Gradient<R> {
     pub fn new(atoms: usize) -> Self {
         Gradient {
-            rows: vec![[0.; 3]; atoms],
-            columns: vec![[0.; 3]; atoms],
+            rows: vec![[R::ZERO; 3]; atoms],
+            columns: vec![[R::ZERO; 3]; atoms],
         }
     }
     /// `dE_SO/dtau` per atom.
-    pub fn total(&self) -> Vec<[f64; 3]> {
+    pub fn total(&self) -> Vec<[R; 3]> {
         self.rows
             .iter()
             .zip(&self.columns)
@@ -90,18 +91,18 @@ impl Gradient {
 /// The spin-orbit operator of a crystal: `B` and who owns the basis functions and the union
 /// projectors.
 #[derive(Clone, Debug)]
-pub struct SpinOrbit {
-    operator: Matrix,
+pub struct SpinOrbit<R: Real = f64> {
+    operator: Matrix<R>,
     row_owner: Vec<usize>,
     projector_owner: Vec<usize>,
     atoms: usize,
 }
 
-impl SpinOrbit {
+impl<R: Real> SpinOrbit<R> {
     /// `operator` is `B` (`2p x 2p`); `row_owner` / `projector_owner` give the atom of each
     /// basis function / union projector.
     pub fn new(
-        operator: Matrix,
+        operator: Matrix<R>,
         row_owner: Vec<usize>,
         projector_owner: Vec<usize>,
         atoms: usize,
@@ -128,11 +129,11 @@ impl SpinOrbit {
         })
     }
 
-    pub fn operator(&self) -> &Matrix {
+    pub fn operator(&self) -> &Matrix<R> {
         &self.operator
     }
 
-    fn check(&self, c: &Matrix, density: &Matrix) -> Result<(usize, usize)> {
+    fn check(&self, c: &Matrix<R>, density: &Matrix<R>) -> Result<(usize, usize)> {
         let (m, p) = (self.row_owner.len(), self.projector_owner.len());
         if c.shape() != (m, p) || density.shape() != (2 * m, 2 * m) {
             return Err(invalid(
@@ -143,26 +144,26 @@ impl SpinOrbit {
     }
 
     /// `h^SO = (I2 x C) B (I2 x C)^+` for the projections `c` (`m x p`).
-    pub fn matrix(&self, c: &Matrix) -> Matrix {
+    pub fn matrix(&self, c: &Matrix<R>) -> Matrix<R> {
         let (m, p) = (c.nrows(), c.ncols());
         let wide = Matrix::from_fn(2 * m, 2 * p, |i, j| {
             if i / m == j / p {
                 c[(i % m, j % p)]
             } else {
-                C64::default()
+                Complex::new(R::ZERO, R::ZERO)
             }
         });
         &wide * &self.operator * wide.adjoint()
     }
 
     /// `w Re tr[D h^SO]`: this k-point's share of `E_SO`.
-    pub fn energy(&self, weight: f64, c: &Matrix, density: &Matrix) -> Result<f64> {
+    pub fn energy(&self, weight: R, c: &Matrix<R>, density: &Matrix<R>) -> Result<R> {
         self.check(c, density)?;
         Ok(weight * (density * self.matrix(c)).trace().re)
     }
 
     /// `Z = sum_s [B (I2 x C)^+ D]_{(s,p),(s,mu)}`, `p x m`.
-    fn z(&self, c: &Matrix, density: &Matrix) -> Matrix {
+    fn z(&self, c: &Matrix<R>, density: &Matrix<R>) -> Matrix<R> {
         let (m, p) = (c.nrows(), c.ncols());
         let adjoint = c.adjoint();
         // (I2 x C)^+ D: block (t, s) is C^+ D_{ts}.
@@ -181,11 +182,11 @@ impl SpinOrbit {
     /// that `Re tr[D h]` sees.
     pub fn add_k(
         &self,
-        out: &mut Gradient,
-        weight: f64,
-        c: &Matrix,
-        gc: &[Matrix; 3],
-        density: &Matrix,
+        out: &mut Gradient<R>,
+        weight: R,
+        c: &Matrix<R>,
+        gc: &[Matrix<R>; 3],
+        density: &Matrix<R>,
     ) -> Result<()> {
         let (m, p) = self.check(c, density)?;
         if gc.iter().any(|g| g.shape() != (m, p))
@@ -197,12 +198,12 @@ impl SpinOrbit {
                  in both shares",
             ));
         }
-        let hermitian = (density + density.adjoint()) * C64::new(0.5, 0.);
+        let hermitian = (density + density.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         let z = self.z(c, &hermitian);
         for (axis, g) in gc.iter().enumerate() {
             for mu in 0..m {
                 for q in 0..p {
-                    let t = 2. * weight * (g[(mu, q)] * z[(q, mu)]).re;
+                    let t = R::constant(2.) * weight * (g[(mu, q)] * z[(q, mu)]).re;
                     out.rows[self.row_owner[mu]][axis] += t;
                     out.columns[self.projector_owner[q]][axis] -= t;
                 }
@@ -218,29 +219,29 @@ impl SpinOrbit {
     /// and no `W`.
     pub fn strain_k(
         &self,
-        weight: f64,
-        c: &Matrix,
-        dc: &[Matrix],
-        density: &Matrix,
-    ) -> Result<Vec<f64>> {
+        weight: R,
+        c: &Matrix<R>,
+        dc: &[Matrix<R>],
+        density: &Matrix<R>,
+    ) -> Result<Vec<R>> {
         let (m, p) = self.check(c, density)?;
         if dc.iter().any(|g| g.shape() != (m, p)) {
             return Err(invalid(
                 "spin-orbit stress: dC must be m x p for each strain direction",
             ));
         }
-        let hermitian = (density + density.adjoint()) * C64::new(0.5, 0.);
+        let hermitian = (density + density.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         let z = self.z(c, &hermitian);
         Ok(dc
             .iter()
             .map(|dc| {
-                let mut sum = 0.;
+                let mut sum = R::ZERO;
                 for mu in 0..m {
                     for q in 0..p {
                         sum += (dc[(mu, q)] * z[(q, mu)]).re;
                     }
                 }
-                2. * weight * sum
+                R::constant(2.) * weight * sum
             })
             .collect())
     }

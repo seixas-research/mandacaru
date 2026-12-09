@@ -17,13 +17,15 @@ use super::{
     star::{self, Image, Reduction},
     Crystal, KPoint,
 };
+use crate::real::PeriodicReal;
 use mandacaru_math::{
-    fft::Fft3, product, reciprocal, storage::MatrixSource, Buffer, Level, Result, C64,
+    fft::Fft3, product, raised_tolerance, reciprocal, storage::MatrixSource, Buffer, Level, Real,
+    Result, C64,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::f64::consts::PI;
-
-type Matrix = DMatrix<C64>;
+use std::mem::size_of;
 
 /// Divergence treatment scheme for periodic exact exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -113,17 +115,17 @@ pub struct Screening {
 }
 
 impl Screening {
-    pub fn of(c: &Crystal) -> Result<Self> {
+    pub fn of<R: Real>(c: &Crystal<R>) -> Result<Self> {
         let (omega, fraction) = c.require_screened_exchange()?;
         Ok(Self { omega, fraction })
     }
 }
 
 /// The exchange matrices of every (spin channel, k-point) of the mesh and the exact exchange
-/// energy `E_x = -1/2 fraction sum_k w_k tr(D_k K_k)`.
-pub struct Exchange {
-    pub operators: Vec<Matrix>,
-    pub energy: f64,
+/// energy `E_x = -1/2 fraction sum_k w_k tr(D_k K_k)`, in the scalar of the crystal.
+pub struct Exchange<R: Real = f64> {
+    pub operators: Vec<DMatrix<Complex<R>>>,
+    pub energy: R,
 }
 
 /// The pieces of the exchange energy of an augmented pair density `rho = rho_grid + rho_comp`:
@@ -153,11 +155,11 @@ pub(super) enum Part {
     Both,
 }
 
-pub(super) type Stage<'a> = Option<(&'a Augmentation<'a>, Part)>;
+pub(super) type Stage<'a, R = f64> = Option<(&'a Augmentation<'a, R>, Part)>;
 
 /// Occupied Bloch states at a given q-point for one spin channel or spinor.
-pub(super) struct OccupiedStates {
-    pub(super) weight: f64,
+pub(super) struct OccupiedStates<R: Real = f64> {
+    pub(super) weight: R,
     /// The wave vector of the source point (a time-reversal partner's is `-k` of the listed one).
     pub(super) k: [f64; 3],
     /// The listed point the states come from, and whether they are its time-reversal partner's
@@ -168,62 +170,100 @@ pub(super) struct OccupiedStates {
     /// listed point's states here ([`star`]). Its `coefficients` stay those of the listed point.
     pub(super) rotation: Option<Image>,
     // For each occupied state: [up] for collinear, [up, down] for spinor
-    pub(super) wavefunctions: Vec<Vec<Buffer<C64>>>,
+    pub(super) wavefunctions: Vec<Vec<Buffer<Complex<R>>>>,
     // For each occupied state: its coefficients over the basis, the square root of the
     // occupation folded in (`components * m`).
-    pub(super) coefficients: Vec<Vec<C64>>,
+    pub(super) coefficients: Vec<Vec<Complex<R>>>,
     // For each occupied state: `<p_j | psi>` per component, filled only for an augmented build.
-    pub(super) projected: Vec<Vec<C64>>,
+    pub(super) projected: Vec<Vec<Complex<R>>>,
+}
+
+/// The `rows x points` stored Bloch samples of a k-point read in the scalar `R` (the rows the
+/// table holds in `R`, otherwise the rows converted: a float64 table is never read by a float32
+/// crystal).
+pub(super) enum Samples<'a, R: Real> {
+    Resident(&'a [Complex<R>]),
+    Read(Buffer<Complex<R>>),
+}
+
+impl<R: Real> Samples<'_, R> {
+    pub(super) fn as_slice(&self) -> &[Complex<R>] {
+        match self {
+            Self::Resident(values) => values,
+            Self::Read(values) => values.as_slice(),
+        }
+    }
+}
+
+pub(super) fn read_samples<'a, R: PeriodicReal>(
+    c: &Crystal<R>,
+    psi: &'a mandacaru_math::storage::ComplexSamples,
+) -> Result<Samples<'a, R>> {
+    if let Some(values) = R::resident(psi) {
+        return Ok(Samples::Resident(values));
+    }
+    let mut out = c
+        .context
+        .allocate::<Complex<R>>(c.m * c.grid.index.points())?;
+    R::rows(psi, 0, out.as_mut_slice())?;
+    Ok(Samples::Read(out))
+}
+
+/// The occupation eigenvalues of a density matrix below this are empty states: noise at float32.
+fn empty_occupation<R: Real>() -> R {
+    raised_tolerance::<R>(1e-10, 16)
 }
 
 /// Extracts occupied Bloch wavefunctions on the real-space grid for a k-point q.
-fn extract_occupied(
-    c: &Crystal,
+fn extract_occupied<R: PeriodicReal>(
+    c: &Crystal<R>,
     q_idx: usize,
-    d_mat: &Matrix,
+    d_mat: &DMatrix<Complex<R>>,
     spin_scale: f64,
-) -> Result<OccupiedStates> {
+) -> Result<OccupiedStates<R>> {
     let m = c.m;
     let n = c.grid.index.points();
     let point = &c.points[q_idx];
     let spinor = c.spinor;
 
     // Scale density matrix by spin_scale (0.5 for closed shell, 1.0 for unrestricted or spinor)
-    let d_spin = d_mat * C64::new(spin_scale, 0.);
+    let d_spin = d_mat * Complex::new(R::constant(spin_scale), R::ZERO);
     let (eigenvals, eigenvecs) = mandacaru_math::linalg::eigen(d_spin)?;
 
     // Read basis samples at point q
-    let q_samples = point.psi.read(&c.context)?;
+    let q_samples = read_samples(c, &point.psi)?;
 
-    // Precompute phase array: exp(-i q . r)
-    let mut phase = c.context.allocate::<C64>(n)?;
+    // Precompute phase array: exp(-i q . r), a table of the geometry rounded once
+    let mut phase = c.context.allocate::<Complex<R>>(n)?;
     for (k, val) in phase.as_mut_slice().iter_mut().enumerate() {
         let r = c.grid.point(k);
         let phase_arg = -(0..3).map(|a| point.k[a] * r[a]).sum::<f64>();
-        *val = C64::from_polar(1.0, phase_arg);
+        *val = super::screened_augmentation::narrow(C64::from_polar(1.0, phase_arg));
     }
 
     let mut wavefunctions = Vec::new();
     let mut coefficients = Vec::new();
     let n_spin_components = if spinor { 2 } else { 1 };
+    let floor = empty_occupation::<R>();
+    let tiny = R::constant(1e-24);
 
     for (j, &val) in eigenvals.iter().enumerate() {
-        if val <= 1e-10 {
+        if val <= floor {
             continue;
         }
-        let occ_sqrt = val.sqrt();
+        let occ_sqrt = nalgebra::ComplexField::sqrt(val);
         let mut components = Vec::with_capacity(n_spin_components);
         let mut folded = Vec::with_capacity(n_spin_components * m);
 
         for comp in 0..n_spin_components {
-            let mut psi = c.context.allocate::<C64>(n)?;
+            let mut psi = c.context.allocate::<Complex<R>>(n)?;
             for mu in 0..m {
-                let coeff = eigenvecs[(comp * m + mu, j)] * C64::new(occ_sqrt, 0.);
+                let coeff = eigenvecs[(comp * m + mu, j)] * Complex::new(occ_sqrt, R::ZERO);
                 folded.push(coeff);
-                if coeff.norm_sqr() < 1e-24 {
+                if coeff.norm_sqr() < tiny {
                     continue;
                 }
-                let row = &q_samples[mu * n..(mu + 1) * n];
+                let row = &q_samples.as_slice()[mu * n..(mu + 1) * n];
                 for k in 0..n {
                     psi.as_mut_slice()[k] += coeff * row[k] * phase.as_slice()[k];
                 }
@@ -248,13 +288,13 @@ fn extract_occupied(
 
 /// The occupied states of every k-point of one spin channel, with their projections when the
 /// build is augmented.
-pub(super) fn occupied_states<M: MatrixSource>(
-    c: &Crystal,
+pub(super) fn occupied_states<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
     spin: usize,
     spin_scale: f64,
-    stage: Stage,
-) -> Result<Vec<OccupiedStates>> {
+    stage: Stage<'_, R>,
+) -> Result<Vec<OccupiedStates<R>>> {
     let nk = c.points.len();
     let mut all = Vec::with_capacity(nk);
     // A mesh reduced by space-group operations lists one point per star: the states of its other
@@ -281,7 +321,7 @@ pub(super) fn occupied_states<M: MatrixSource>(
         if has_partner(&c.points, q) {
             all.push(occ);
         } else {
-            occ.weight *= 0.5;
+            occ.weight *= R::constant(0.5);
             let partner = reversed_states(c, &occ, stage)?;
             all.push(occ);
             all.push(partner);
@@ -294,16 +334,16 @@ pub(super) fn occupied_states<M: MatrixSource>(
 /// rotated on the grid (and conjugated when time reversed), the projections through the rotation of
 /// the projectors ([`Reduction`]), the weight of one whole-mesh point. The coefficients stay the
 /// listed point's: the derivative passes differentiate through the rotation.
-fn image_states(
-    c: &Crystal,
+fn image_states<R: PeriodicReal>(
+    c: &Crystal<R>,
     reduction: &Reduction,
-    occ: &OccupiedStates,
+    occ: &OccupiedStates<R>,
     image: &Image,
-    stage: Stage,
-) -> Result<OccupiedStates> {
+    stage: Stage<'_, R>,
+) -> Result<OccupiedStates<R>> {
     let mut wavefunctions = Vec::with_capacity(occ.wavefunctions.len());
     for components in &occ.wavefunctions {
-        let input: Vec<&[C64]> = components.iter().map(|psi| psi.as_slice()).collect();
+        let input: Vec<&[Complex<R>]> = components.iter().map(|psi| psi.as_slice()).collect();
         wavefunctions.push(reduction.grid_states(c, occ.k, image, &input)?);
     }
     let projected = match stage {
@@ -331,7 +371,11 @@ fn image_states(
 /// `(up, down) -> (down^*, -up^*)`), their projections through [`Augmentation::reversed`] (the
 /// projectors are complex harmonics), the same weight. `coefficients` are those over the
 /// conjugated Bloch sums of `q` (the derivative passes, which would read them, refuse a partner).
-fn reversed_states(c: &Crystal, occ: &OccupiedStates, stage: Stage) -> Result<OccupiedStates> {
+fn reversed_states<R: PeriodicReal>(
+    c: &Crystal<R>,
+    occ: &OccupiedStates<R>,
+    stage: Stage<'_, R>,
+) -> Result<OccupiedStates<R>> {
     if c.spinor && !c.time_reversal {
         return Err(mandacaru_math::Error::Unsupported(
             "a magnetic spinor crystal has no time-reversal partner states: its hybrid exchange \
@@ -350,22 +394,24 @@ fn reversed_states(c: &Crystal, occ: &OccupiedStates, stage: Stage) -> Result<Oc
         let mut parts = Vec::with_capacity(order.len());
         for &(source, sign) in order {
             let psi = components[source].as_slice();
-            let mut out = c.context.allocate::<C64>(psi.len())?;
+            let mut out = c.context.allocate::<Complex<R>>(psi.len())?;
             for (o, v) in out.as_mut_slice().iter_mut().zip(psi) {
-                *o = v.conj() * sign;
+                *o = v.conj() * R::constant(sign);
             }
             parts.push(out);
         }
         wavefunctions.push(parts);
     }
     // The same on a vector of `order.len()` components of `size` entries, `reverse` per component.
-    let reorder = |v: &[C64], size: usize, reverse: &dyn Fn(&[C64]) -> Result<Vec<C64>>| {
+    let reorder = |v: &[Complex<R>],
+                   size: usize,
+                   reverse: &dyn Fn(&[Complex<R>]) -> Result<Vec<Complex<R>>>| {
         let mut out = Vec::with_capacity(v.len());
         for &(source, sign) in order {
             out.extend(
                 reverse(&v[source * size..(source + 1) * size])?
                     .into_iter()
-                    .map(|x| x * sign),
+                    .map(|x| x * R::constant(sign)),
             );
         }
         Ok::<_, mandacaru_math::Error>(out)
@@ -400,23 +446,25 @@ fn reversed_states(c: &Crystal, occ: &OccupiedStates, stage: Stage) -> Result<Oc
 }
 
 /// Whether the listed mesh is a time-reversal-halved one (some point lacks its `-k` partner).
-pub(super) fn halved(c: &Crystal) -> bool {
+pub(super) fn halved<R: Real>(c: &Crystal<R>) -> bool {
     (0..c.points.len()).any(|q| !has_partner(&c.points, q))
 }
 
-/// The Coulomb weight of one (k, q) pair on the grid: `sqrt(w_q dv / N v^omega(Q))`.
-pub(super) fn kernel_weights(
-    c: &Crystal,
+/// The Coulomb weight of one (k, q) pair on the grid: `sqrt(w_q dv / N v^omega(Q))`. The kernel is
+/// a table of the geometry: built in float64 from the weight (widened exactly) and rounded once.
+pub(super) fn kernel_weights<R: Real>(
+    c: &Crystal<R>,
     k_diff: [f64; 3],
-    w_q: f64,
+    w_q: R,
     omega: f64,
     exxdiv: ExxDivTreatment,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
+    let w_q = w_q.report();
     let n = c.grid.index.points();
     let dv = c.grid.index.dv();
     let cell_volume = dv * n as f64;
     let symbols = reciprocal::bloch(&c.context, &c.grid, k_diff)?;
-    let mut sqrt_kernel_weight = c.context.allocate::<f64>(n)?;
+    let mut sqrt_kernel_weight = c.context.allocate::<R>(n)?;
     for at in 0..n {
         let q2 = symbols.squares.as_slice()[at];
         let v = if q2 > 1e-12 {
@@ -431,19 +479,25 @@ pub(super) fn kernel_weights(
             }
         };
         let factor = (w_q * dv / n as f64) * v;
-        sqrt_kernel_weight.as_mut_slice()[at] = factor.max(0.0).sqrt();
+        sqrt_kernel_weight.as_mut_slice()[at] = R::constant(factor.max(0.0).sqrt());
     }
     Ok(sqrt_kernel_weight)
 }
 
 /// The periodic parts `u_mu(r) = chi_mu(r) exp(-i k.r)` of Bloch sums `samples` (`m * n`,
-/// function-major) at wave vector `k`, written to `out`.
-pub(super) fn periodic_part(c: &Crystal, k: [f64; 3], samples: &[C64], out: &mut [C64]) {
+/// function-major) at wave vector `k`, written to `out`. The phase is a table of the geometry,
+/// rounded once.
+pub(super) fn periodic_part<R: Real>(
+    c: &Crystal<R>,
+    k: [f64; 3],
+    samples: &[Complex<R>],
+    out: &mut [Complex<R>],
+) {
     let n = c.grid.index.points();
     for r_idx in 0..n {
         let r = c.grid.point(r_idx);
         let phase_arg = -(0..3).map(|a| k[a] * r[a]).sum::<f64>();
-        let phase = C64::from_polar(1.0, phase_arg);
+        let phase = super::screened_augmentation::narrow::<R>(C64::from_polar(1.0, phase_arg));
         for mu in 0..out.len() / n {
             out[mu * n + r_idx] = samples[mu * n + r_idx] * phase;
         }
@@ -454,30 +508,30 @@ pub(super) fn periodic_part(c: &Crystal, k: [f64; 3], samples: &[C64], out: &mut
 /// point: the periodic parts `u` of the target basis, the state's wave function `psi` per
 /// spin component and, for an augmented build, its `moments` (`n_basis x channels`) against the
 /// pair `shapes` (`channels x n`).
-pub(super) struct PairInputs<'a> {
-    pub u_k: &'a [C64],
-    pub psi: &'a [Buffer<C64>],
-    pub moments: Option<&'a DMatrix<C64>>,
-    pub shapes: Option<&'a [C64]>,
-    pub kernel: &'a [f64],
+pub(super) struct PairInputs<'a, R: Real = f64> {
+    pub u_k: &'a [Complex<R>],
+    pub psi: &'a [Buffer<Complex<R>>],
+    pub moments: Option<&'a DMatrix<Complex<R>>>,
+    pub shapes: Option<&'a [Complex<R>]>,
+    pub kernel: &'a [R],
     pub part: Part,
 }
 
 /// `W_i = sqrt(kernel) (FFT[conj(u_i) psi] + sum_a moments[i, a] shapes[a])` for every basis
 /// function `i` of the target (`n_basis * n`, row-major), the one assembly of the exchange
 /// matrix and of its derivatives (the gradient calls it with tangent inputs).
-pub(super) fn weighted_pairs(
-    c: &Crystal,
-    fft: &mut Fft3,
-    pair_buf: &mut Buffer<C64>,
-    input: &PairInputs,
-    out: &mut [C64],
+pub(super) fn weighted_pairs<R: Real>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    pair_buf: &mut Buffer<Complex<R>>,
+    input: &PairInputs<R>,
+    out: &mut [Complex<R>],
 ) -> Result<()> {
     let (m, n) = (c.m, c.grid.index.points());
     for i in 0..out.len() / n {
         let (comp, mu) = (i / m, i % m);
         if input.part == Part::Compensation {
-            pair_buf.as_mut_slice().fill(C64::default());
+            pair_buf.as_mut_slice().fill(Complex::new(R::ZERO, R::ZERO));
         } else {
             let u_mu = &input.u_k[mu * n..(mu + 1) * n];
             let psi_comp = input.psi[comp].as_slice();
@@ -488,7 +542,7 @@ pub(super) fn weighted_pairs(
         }
         if let (Some(moments), Some(shapes)) = (input.moments, input.shapes) {
             if input.part != Part::Pseudo {
-                let row: Vec<C64> = moments.row(i).iter().copied().collect();
+                let row: Vec<Complex<R>> = moments.row(i).iter().copied().collect();
                 add_compensation(pair_buf.as_mut_slice(), &row, shapes);
             }
         }
@@ -502,19 +556,27 @@ pub(super) fn weighted_pairs(
 /// What one band lane of the exchange keeps from one state to the next: its transform and its
 /// pair row, made on the lane's own thread the first time it is needed (so the transform takes
 /// the lane's share of the workers).
-#[derive(Default)]
-pub(super) struct BandLane {
-    fft: Option<Fft3>,
-    pair: Option<Buffer<C64>>,
+pub(super) struct BandLane<R: Real = f64> {
+    fft: Option<Fft3<R>>,
+    pair: Option<Buffer<Complex<R>>>,
+}
+
+impl<R: Real> Default for BandLane<R> {
+    fn default() -> Self {
+        Self {
+            fft: None,
+            pair: None,
+        }
+    }
 }
 
 /// The band lanes one target task of the exchange runs its occupied states on.
-pub(super) struct TargetLane {
-    bands: Vec<BandLane>,
+pub(super) struct TargetLane<R: Real = f64> {
+    bands: Vec<BandLane<R>>,
 }
 
-impl TargetLane {
-    pub(super) fn new(c: &Crystal) -> Self {
+impl<R: Real> TargetLane<R> {
+    pub(super) fn new(c: &Crystal<R>) -> Self {
         let lanes = c.context.lanes(Level::Bands, usize::MAX);
         Self {
             bands: (0..lanes).map(|_| BandLane::default()).collect(),
@@ -525,16 +587,17 @@ impl TargetLane {
 /// The bytes one band lane holds while it assembles the pairs of one state: the weighted pairs
 /// of the target basis, the pair row, the transform (plans, lines and scratch of its share of the
 /// workers) and the state's lower-triangle Gram matrix.
-fn band_lane_bytes(c: &Crystal, workers: usize) -> Result<usize> {
+fn band_lane_bytes<R: Real>(c: &Crystal<R>, workers: usize) -> Result<usize> {
     let n = c.grid.index.points();
     let n_basis = c.bands();
     let line = *c.grid.index.shape().iter().max().unwrap_or(&1);
+    let complex = size_of::<Complex<R>>();
     [
-        product(&[n_basis, n, 16])?,
-        product(&[n, 16])?,
+        product(&[n_basis, n, complex])?,
+        product(&[n, complex])?,
         product(&[line, 4096])?,
         product(&[workers.max(1), line, 96])?,
-        product(&[n_basis, n_basis, 16])?,
+        product(&[n_basis, n_basis, complex])?,
     ]
     .into_iter()
     .try_fold(0usize, |total, bytes| {
@@ -546,14 +609,14 @@ fn band_lane_bytes(c: &Crystal, workers: usize) -> Result<usize> {
 
 /// The lower triangle `G_ij = sum_Q W_i(Q) W_j(Q)^*` (`j <= i`, row by row) of one occupied
 /// state `psi_j` at a source point against the target basis: the work one band lane does.
-fn state_gram(
-    c: &Crystal,
-    lane: &mut BandLane,
-    (target_point, u_k): (&KPoint, &[C64]),
-    (occ_q, state): (&OccupiedStates, usize),
-    (kernel, shapes): (&[f64], Option<&[C64]>),
-    stage: Stage,
-) -> Result<Vec<C64>> {
+fn state_gram<R: Real>(
+    c: &Crystal<R>,
+    lane: &mut BandLane<R>,
+    (target_point, u_k): (&KPoint<R>, &[Complex<R>]),
+    (occ_q, state): (&OccupiedStates<R>, usize),
+    (kernel, shapes): (&[R], Option<&[Complex<R>]>),
+    stage: Stage<'_, R>,
+) -> Result<Vec<Complex<R>>> {
     let n = c.grid.index.points();
     let n_basis = c.bands();
     let part = stage.map_or(Part::Pseudo, |(_, part)| part);
@@ -561,12 +624,12 @@ fn state_gram(
         lane.fft = Some(Fft3::new(&c.context, c.grid.index.shape())?);
     }
     if lane.pair.is_none() {
-        lane.pair = Some(c.context.allocate::<C64>(n)?);
+        lane.pair = Some(c.context.allocate::<Complex<R>>(n)?);
     }
     let (Some(fft), Some(pair_buf)) = (lane.fft.as_mut(), lane.pair.as_mut()) else {
         unreachable!()
     };
-    let mut transformed_pairs = c.context.allocate::<C64>(n_basis * n)?;
+    let mut transformed_pairs = c.context.allocate::<Complex<R>>(n_basis * n)?;
     let moments = stage
         .map(|(augmentation, _)| augmentation.moments(c, target_point, &occ_q.projected[state]));
     let input = PairInputs {
@@ -583,7 +646,11 @@ fn state_gram(
         let w_i = &transformed_pairs.as_slice()[i * n..(i + 1) * n];
         for j in 0..=i {
             let w_j = &transformed_pairs.as_slice()[j * n..(j + 1) * n];
-            gram.push((0..n).map(|at| w_i[at] * w_j[at].conj()).sum::<C64>());
+            gram.push(
+                (0..n)
+                    .map(|at| w_i[at] * w_j[at].conj())
+                    .sum::<Complex<R>>(),
+            );
         }
     }
     Ok(gram)
@@ -596,15 +663,15 @@ fn state_gram(
 /// layout), a window of one state per lane at a time, each its own serial Gram matrix; the
 /// matrices are added to `K` in the order of the points and states, the additions of the
 /// serial sum. So `K` is the same, bit for bit, on every number of band lanes and threads.
-fn target_matrix(
-    c: &Crystal,
-    occupied: &[OccupiedStates],
-    target_point: &KPoint,
+fn target_matrix<R: PeriodicReal>(
+    c: &Crystal<R>,
+    occupied: &[OccupiedStates<R>],
+    target_point: &KPoint<R>,
     omega: f64,
     exxdiv: ExxDivTreatment,
-    lane: &mut TargetLane,
-    stage: Stage,
-) -> Result<Matrix> {
+    lane: &mut TargetLane<R>,
+    stage: Stage<'_, R>,
+) -> Result<DMatrix<Complex<R>>> {
     let m = c.m;
     let n = c.grid.index.points();
     let spinor = c.spinor;
@@ -612,13 +679,13 @@ fn target_matrix(
     let part = stage.map_or(Part::Pseudo, |(_, part)| part);
 
     // Periodic basis functions u_{mu, k}(r) = psi_{mu, k}(r) * exp(-i k . r)
-    let mut u_k = c.context.allocate::<C64>(m * n)?;
+    let mut u_k = c.context.allocate::<Complex<R>>(m * n)?;
     if part != Part::Compensation {
-        let k_samples = target_point.psi.read(&c.context)?;
-        periodic_part(c, target_point.k, &k_samples, u_k.as_mut_slice());
+        let k_samples = read_samples(c, &target_point.psi)?;
+        periodic_part(c, target_point.k, k_samples.as_slice(), u_k.as_mut_slice());
     }
 
-    let mut k_mat = Matrix::zeros(n_basis, n_basis);
+    let mut k_mat = DMatrix::<Complex<R>>::zeros(n_basis, n_basis);
     let lanes = lane.bands.len().max(1);
 
     // Loop over source q-points
@@ -676,20 +743,20 @@ fn target_matrix(
     }
 
     // Symmetrize K to ensure strict hermiticity
-    Ok((&k_mat + k_mat.adjoint()) * C64::new(0.5, 0.0))
+    Ok((&k_mat + k_mat.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))
 }
 
 /// The lanes of the exchange of one spin channel: `kpts` target lanes (at most the `nk` targets),
 /// each with `bands` band lanes. Refused when they do not fit in the free budget, naming the
 /// largest `bands`, then the largest `kpts`, that does.
-fn exchange_lanes(c: &Crystal, nk: usize) -> Result<Vec<TargetLane>> {
+fn exchange_lanes<R: Real>(c: &Crystal<R>, nk: usize) -> Result<Vec<TargetLane<R>>> {
     let ctx = &c.context;
     let k_lanes = ctx.lanes(Level::Kpts, nk);
     let b_lanes = ctx.lanes(Level::Bands, usize::MAX);
     let layout = ctx.layout();
     let band_bytes = band_lane_bytes(c, layout.threads)?;
     ctx.check_lanes(Level::Bands, b_lanes, band_bytes)?;
-    let target_bytes = product(&[c.m, c.grid.index.points(), 16])?
+    let target_bytes = product(&[c.m, c.grid.index.points(), size_of::<Complex<R>>()])?
         .checked_add(product(&[b_lanes, band_bytes])?)
         .ok_or(mandacaru_math::Error::Overflow)?;
     let k_lanes = ctx.fit_lanes(Level::Kpts, k_lanes, target_bytes)?;
@@ -700,13 +767,13 @@ fn exchange_lanes(c: &Crystal, nk: usize) -> Result<Vec<TargetLane>> {
 /// points run on the `kpts` lanes of the layout (one task per point), each target's states on
 /// its `bands` lanes; the matrices come back in point order and the energy is summed in that
 /// order, so both are the same on every layout.
-fn build<M: MatrixSource>(
-    c: &Crystal,
+fn build<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    stage: Stage,
-) -> Result<Exchange> {
+    stage: Stage<'_, R>,
+) -> Result<Exchange<R>> {
     let nk = c.points.len();
     let spinor = c.spinor;
     let n_spin_channels = if spinor { 1 } else { c.spins };
@@ -714,7 +781,7 @@ fn build<M: MatrixSource>(
     let mut lanes = exchange_lanes(c, nk)?;
 
     let mut operators = Vec::with_capacity(n_spin_channels * nk);
-    let mut total_exchange_energy = 0.0;
+    let mut total_exchange_energy = R::ZERO;
 
     for s in 0..n_spin_channels {
         // 1. Extract occupied wavefunctions for all q-points
@@ -739,10 +806,13 @@ fn build<M: MatrixSource>(
             let target_point = &c.points[k];
             // Exact exchange energy contribution
             let d_mat = matrices[s * nk + k].matrix(&c.context)?;
-            let d_spin = &*d_mat * C64::new(spin_scale, 0.);
+            let d_spin = &*d_mat * Complex::new(R::constant(spin_scale), R::ZERO);
             let tr = (d_spin * &k_herm).trace().re;
             let mult = if !spinor && c.spins == 1 { 2.0 } else { 1.0 };
-            total_exchange_energy -= 0.5 * screening.fraction * target_point.weight * tr * mult;
+            total_exchange_energy -= R::constant(0.5 * screening.fraction)
+                * target_point.weight
+                * tr
+                * R::constant(mult);
 
             operators.push(k_herm);
         }
@@ -756,22 +826,27 @@ fn build<M: MatrixSource>(
 
 /// The one-center model's terms for the density `matrices`: the projected density
 /// `P_s = sum_k w_k C(k)^+ D_s(k) C(k)` (the four spin blocks for a spinor) handed to the model.
-pub(super) fn one_center<M: MatrixSource>(
-    c: &Crystal,
+///
+/// The projected density is formed in the scalar of the crystal, and the model (the on-site
+/// tables of the PAW spheres, float64 geometry rounded once) works in that scalar.
+pub(super) fn one_center<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
-    model: &dyn OneCenter,
+    model: &dyn OneCenter<R>,
     reversal: Option<&[(usize, usize, f64)]>,
-) -> Result<OneCenterTerms> {
+) -> Result<OneCenterTerms<R>> {
+    type Mat<R> = DMatrix<Complex<R>>;
     let (nk, p, m) = (c.points.len(), c.p, c.m);
+    let (zero, half) = (R::ZERO, R::constant(0.5));
     if star::reduced(c) {
         // The projected density of the whole mesh: every listed point's, moved to each point of its
         // star (`M P M^+`, `Pi conj(M P M^+) Pi^T` when time reversed), at the weight of a point.
         let reduction = Reduction::new(c)?;
         if c.spinor {
-            let mut projected = Matrix::zeros(2 * p, 2 * p);
+            let mut projected = Mat::<R>::zeros(2 * p, 2 * p);
             for (k, point) in c.points.iter().enumerate() {
                 let d = matrices[k].matrix(&c.context)?;
-                let mut own = Matrix::zeros(2 * p, 2 * p);
+                let mut own = Mat::<R>::zeros(2 * p, 2 * p);
                 for s in 0..2 {
                     for t in 0..2 {
                         let block = point.projections.adjoint()
@@ -782,26 +857,26 @@ pub(super) fn one_center<M: MatrixSource>(
                 }
                 for image in &reduction.stars[k] {
                     projected += reduction.density(c, reversal, point.k, image, &own)?
-                        * C64::new(reduction.weight(c, k), 0.);
+                        * Complex::new(reduction.weight(c, k), zero);
                 }
             }
             return model.spinor(&c.context, &projected);
         }
-        let mut projected = vec![Matrix::zeros(p, p); c.spins];
+        let mut projected = vec![Mat::<R>::zeros(p, p); c.spins];
         for (s, total) in projected.iter_mut().enumerate() {
             for (k, point) in c.points.iter().enumerate() {
                 let d = matrices[s * nk + k].matrix(&c.context)?;
                 let own = point.projections.adjoint() * &*d * &point.projections;
                 for image in &reduction.stars[k] {
                     *total += reduction.density(c, reversal, point.k, image, &own)?
-                        * C64::new(reduction.weight(c, k), 0.);
+                        * Complex::new(reduction.weight(c, k), zero);
                 }
             }
         }
         return model.collinear(&c.context, &projected);
     }
     if c.spinor {
-        let mut projected = Matrix::zeros(2 * p, 2 * p);
+        let mut projected = Mat::<R>::zeros(2 * p, 2 * p);
         for (k, point) in c.points.iter().enumerate() {
             let d = matrices[k].matrix(&c.context)?;
             for s in 0..2 {
@@ -809,7 +884,7 @@ pub(super) fn one_center<M: MatrixSource>(
                     let block = point.projections.adjoint()
                         * d.view((s * m, t * m), (m, m))
                         * &point.projections
-                        * C64::new(point.weight, 0.);
+                        * Complex::new(point.weight, zero);
                     let mut view = projected.view_mut((s * p, t * p), (p, p));
                     view += block;
                 }
@@ -821,7 +896,7 @@ pub(super) fn one_center<M: MatrixSource>(
             let map = reversal.ok_or_else(|| {
                 invalid("a time-reversal-halved mesh needs the time reversal of the projectors")
             })?;
-            let mut mirrored = Matrix::zeros(2 * p, 2 * p);
+            let mut mirrored = Mat::<R>::zeros(2 * p, 2 * p);
             for s in 0..2 {
                 for t in 0..2 {
                     let sign = if s == t { 1. } else { -1. };
@@ -829,21 +904,23 @@ pub(super) fn one_center<M: MatrixSource>(
                         for &(j, b, sj) in map {
                             mirrored[(s * p + i, t * p + j)] =
                                 projected[((1 - s) * p + a, (1 - t) * p + b)].conj()
-                                    * (sign * si * sj);
+                                    * R::constant(sign * si * sj);
                         }
                     }
                 }
             }
-            projected = (&projected + mirrored) * C64::new(0.5, 0.);
+            projected = (&projected + mirrored) * Complex::new(half, zero);
         }
         return model.spinor(&c.context, &projected);
     }
-    let mut projected = vec![Matrix::zeros(p, p); c.spins];
+    let mut projected = vec![Mat::<R>::zeros(p, p); c.spins];
     for (s, total) in projected.iter_mut().enumerate() {
         for (k, point) in c.points.iter().enumerate() {
             let d = matrices[s * nk + k].matrix(&c.context)?;
-            *total +=
-                point.projections.adjoint() * &*d * &point.projections * C64::new(point.weight, 0.);
+            *total += point.projections.adjoint()
+                * &*d
+                * &point.projections
+                * Complex::new(point.weight, zero);
         }
     }
     // On a time-reversal-halved mesh each listed point stands for itself and its partner at
@@ -854,25 +931,29 @@ pub(super) fn one_center<M: MatrixSource>(
             invalid("a time-reversal-halved mesh needs the time reversal of the projectors")
         })?;
         for total in &mut projected {
-            let mut mirrored = Matrix::zeros(p, p);
+            let mut mirrored = Mat::<R>::zeros(p, p);
             for &(i, a, si) in map {
                 for &(j, b, sj) in map {
-                    mirrored[(i, j)] = total[(a, b)].conj() * (si * sj);
+                    mirrored[(i, j)] = total[(a, b)].conj() * R::constant(si * sj);
                 }
             }
-            *total = (&*total + mirrored) * C64::new(0.5, 0.);
+            *total = (&*total + mirrored) * Complex::new(half, zero);
         }
     }
     model.collinear(&c.context, &projected)
 }
 
 /// `C(k) O C(k)^+`, with `O` of a spin channel (`p x p`) or of a spinor (`2p x 2p`, block by block).
-pub(super) fn lift(c: &Crystal, point: &KPoint, operator: &Matrix) -> Matrix {
+pub(super) fn lift<R: Real>(
+    c: &Crystal<R>,
+    point: &KPoint<R>,
+    operator: &DMatrix<Complex<R>>,
+) -> DMatrix<Complex<R>> {
     if !c.spinor {
         return &point.projections * operator * point.projections.adjoint();
     }
     let (m, p) = (c.m, c.p);
-    let mut out = Matrix::zeros(2 * m, 2 * m);
+    let mut out = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
     for s in 0..2 {
         for t in 0..2 {
             let block = &point.projections
@@ -888,13 +969,13 @@ pub(super) fn lift(c: &Crystal, point: &KPoint, operator: &Matrix) -> Matrix {
 /// energy, with the compensation charges of `augmentation` in the pair densities. `None` keeps
 /// the smooth pair densities alone (the operator before the augmentation existed). An attached
 /// [`OneCenter`] model adds `C(k) O C(k)^+` to each matrix and its energy to the total.
-pub fn exchange_operators_with<M: MatrixSource>(
-    c: &Crystal,
+pub fn exchange_operators_with<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    augmentation: Option<&Augmentation>,
-) -> Result<Exchange> {
+    augmentation: Option<&Augmentation<'_, R>>,
+) -> Result<Exchange<R>> {
     let mut out = build(
         c,
         matrices,
@@ -944,15 +1025,15 @@ pub fn energy_parts<M: MatrixSource>(
 
 /// Evaluates the screened exact exchange matrix K(k_path) at an arbitrary off-mesh k-point
 /// using converged SCF density matrices, with the compensation charges of `augmentation`.
-pub fn exchange_operator_at_k_with<M: MatrixSource>(
-    c: &Crystal,
+pub fn exchange_operator_at_k_with<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
-    target_point: &KPoint,
+    target_point: &KPoint<R>,
     spin: usize,
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    augmentation: Option<&Augmentation>,
-) -> Result<Matrix> {
+    augmentation: Option<&Augmentation<'_, R>>,
+) -> Result<DMatrix<Complex<R>>> {
     let spin_scale = if !c.spinor && c.spins == 1 { 0.5 } else { 1.0 };
     let stage = augmentation.map(|a| (a, Part::Both));
     let all_occupied = occupied_states(c, matrices, spin, spin_scale, stage)?;

@@ -3,10 +3,15 @@
 //! occupation change to the potential change (`MolecularHubbard::shell_linear`), carried to the
 //! occupied-empty blocks by the shell projections of each spin's canonical orbitals. The
 //! antisymmetric (`A - B`) channel is the same map at an imaginary Hermitian occupation change.
+//!
+//! The projections, the shell occupation changes (`shell_linear`, whose real-harmonics algebra is
+//! the generic `mandacaru_models::hubbard`) and their products all run in `R`.
 use super::invalid;
 use crate::hubbard::MolecularHubbard;
-use mandacaru_math::{Context, Result, C64};
+use crate::real::MolecularReal;
+use mandacaru_math::{Context, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// How the spin channels of a trial vector map onto the shell occupations.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,29 +25,29 @@ pub(super) enum Mode {
 }
 
 /// The shell projections of one spin channel: `C_o^T Q` and `C_v^T Q` per shell.
-struct Projections {
-    shells: Vec<(DMatrix<f64>, DMatrix<f64>)>,
+struct Projections<R: MolecularReal> {
+    shells: Vec<(DMatrix<R>, DMatrix<R>)>,
 }
 
-pub(super) struct HubbardKernel {
+pub(super) struct HubbardKernel<R: MolecularReal = f64> {
     model: MolecularHubbard,
     /// One per channel of the trial vector (one for a closed shell, two unrestricted).
-    channels: Vec<Projections>,
+    channels: Vec<Projections<R>>,
 }
 
-impl HubbardKernel {
+impl<R: MolecularReal> HubbardKernel<R> {
     /// The kernel for the canonical orbitals `orbitals` (orthonormal frame) of each channel, with
     /// `o` occupied orbitals each.
-    pub(super) fn new(model: &MolecularHubbard, channels: &[(&DMatrix<f64>, usize)]) -> Self {
+    pub(super) fn new(model: &MolecularHubbard, channels: &[(&DMatrix<R>, usize)]) -> Self {
+        let shells: Vec<DMatrix<R>> = model.shells.iter().map(|s| s.q.map(R::constant)).collect();
         let channels = channels
             .iter()
             .map(|(c, o)| {
                 let (co, cv) = (c.columns(0, *o), c.columns(*o, c.ncols() - *o));
                 Projections {
-                    shells: model
-                        .shells
+                    shells: shells
                         .iter()
-                        .map(|shell| (co.transpose() * &shell.q, cv.transpose() * &shell.q))
+                        .map(|q| (co.transpose() * q, cv.transpose() * q))
                         .collect(),
                 }
             })
@@ -58,24 +63,24 @@ impl HubbardKernel {
         &self,
         ctx: &Context,
         mode: Mode,
-        ys: &[DMatrix<f64>],
+        ys: &[DMatrix<R>],
         antisymmetric: bool,
-    ) -> Result<Vec<DMatrix<f64>>> {
+    ) -> Result<Vec<DMatrix<R>>> {
         let wanted = if mode == Mode::Unrestricted { 2 } else { 1 };
         if ys.len() != wanted || self.channels.len() != wanted {
             return Err(invalid("the +U kernel and its trial blocks disagree"));
         }
-        let mut out: Vec<DMatrix<f64>> = ys
+        let mut out: Vec<DMatrix<R>> = ys
             .iter()
             .map(|y| DMatrix::zeros(y.nrows(), y.ncols()))
             .collect();
-        let sign = if antisymmetric { -1. } else { 1. };
-        let lift = |x: &DMatrix<f64>| {
+        let sign = if antisymmetric { -R::ONE } else { R::ONE };
+        let lift = |x: &DMatrix<R>| {
             x.map(|v| {
                 if antisymmetric {
-                    C64::new(0., v)
+                    Complex::new(R::ZERO, v)
                 } else {
-                    C64::new(v, 0.)
+                    Complex::new(v, R::ZERO)
                 }
             })
         };
@@ -85,7 +90,7 @@ impl HubbardKernel {
                 let d = po.transpose() * &ys[c] * pv;
                 &d + d.transpose() * sign
             };
-            let changes: Vec<DMatrix<C64>> = match mode {
+            let changes: Vec<DMatrix<Complex<R>>> = match mode {
                 Mode::Singlet => vec![lift(&change(0))],
                 Mode::Triplet => {
                     let d = change(0);

@@ -370,7 +370,10 @@ impl RdmMeasurement {
 
     /// The measurement of `problem`'s RDMs on its register: the tapered one when the problem is
     /// tapered, where its circuits live.
-    pub fn of_problem(problem: &super::QuantumProblem, limit: Option<usize>) -> Result<Self> {
+    pub fn of_problem<T: super::Scalar>(
+        problem: &super::QuantumProblem<T>,
+        limit: Option<usize>,
+    ) -> Result<Self> {
         Self::new(
             &problem.context,
             &problem.encoding,

@@ -9,6 +9,7 @@ mod mpi_tags;
 mod ordered;
 mod ranks;
 mod reduction;
+mod scalar;
 
 use crate::InProcess;
 

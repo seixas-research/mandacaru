@@ -2,8 +2,10 @@
 //! Berry phases along the three reciprocal vectors plus the ions' valence charges at their
 //! positions, on the branch nearest zero, with its quantum. Atomic units (e/Bohr^2).
 use super::{invalid, strings, Bands, Metal, Sampler};
-use mandacaru_math::Result;
+use crate::real::PeriodicReal;
+use mandacaru_math::{archive::Scalar, Result};
 use nalgebra::{Matrix3, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// A string-phase spread (radians) above this is reported as a warning:
@@ -149,7 +151,13 @@ pub fn assemble(
 }
 
 /// The polarization of an insulating crystal from strings cut from the mesh `size`.
-pub fn polarization(sampler: &Sampler, size: [usize; 3]) -> Result<Polarization> {
+pub fn polarization<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    size: [usize; 3],
+) -> Result<Polarization>
+where
+    Complex<R>: Scalar,
+{
     if size.iter().any(|n| *n < 2) {
         return Err(invalid(format!(
             "the polarization needs at least 2 k-points per string in every direction; the mesh \

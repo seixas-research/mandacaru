@@ -9,11 +9,12 @@ use super::{
     hubbard::MolecularHubbard,
     integrals::MolecularIntegrals,
     invalid, occupation,
+    real::MolecularReal,
     scf::{MeanField, ScfOptions},
 };
 use mandacaru_math::smearing::Smearing;
-use mandacaru_math::Result;
 use mandacaru_math::C64;
+use mandacaru_math::{raised_tolerance, Result};
 use mandacaru_models::{
     hubbard::Form, hubbard_response as model_hr, hubbard_response::sum_over_states,
     hubbard_response::Fit, hubbard_response::Group, hubbard_response::Kernel,
@@ -22,13 +23,26 @@ use mandacaru_models::{
     spin::SpinRep,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+mod analytic;
 
-/// Returns `(is_spinor, channels_per_shell, degeneracy, shell_spin_axes)`.
-fn response_layout(
+type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The multiples of the rounding unit the spin-axis threshold of a spinor reference is never
+/// under (float64: the threshold as entered).
+const AXIS_UNITS: u32 = 64;
+
+/// The shell projector `q` (a float64 table of the Loewdin basis) rounded once into `R`.
+fn projector<R: MolecularReal>(q: &DMatrix<f64>) -> Matrix<R> {
+    q.map(|v| Complex::new(R::constant(v), R::ZERO))
+}
+
+/// Returns `(is_spinor, channels_per_shell, degeneracy, shell_spin_axes)`; the axes are reported
+/// (float64) from the state's density at `R`.
+fn response_layout<R: MolecularReal>(
     hub: &MolecularHubbard,
-    gs: &MeanField,
+    gs: &MeanField<R>,
     m: usize,
 ) -> (bool, usize, f64, Vec<[f64; 3]>) {
     let spinor = gs.method == SpinRep::Spinor;
@@ -45,18 +59,22 @@ fn response_layout(
     let mut axes = Vec::with_capacity(hub.shells.len());
     let mut magnetic = false;
     for shell in &hub.shells {
-        let q = shell.q.map(|v| C64::new(v, 0.));
+        let q = projector::<R>(&shell.q);
         let uu = (&q.transpose() * d.view((0, 0), (m, m)) * &q).trace().re;
         let dd = (&q.transpose() * d.view((m, m), (m, m)) * &q).trace().re;
         let ud = (&q.transpose() * d.view((0, m), (m, m)) * &q).trace();
         let du = (&q.transpose() * d.view((m, 0), (m, m)) * &q).trace();
         let mx = (ud + du).re;
-        let my = (C64::new(0., 1.) * (ud - du)).re;
+        let my = (Complex::new(R::ZERO, R::ONE) * (ud - du)).re;
         let mz = uu - dd;
-        let norm = (mx * mx + my * my + mz * mz).sqrt();
-        if norm > 1e-4 {
+        let norm = (mx * mx + my * my + mz * mz).root();
+        if norm > raised_tolerance::<R>(1e-4, AXIS_UNITS) {
             magnetic = true;
-            axes.push([mx / norm, my / norm, mz / norm]);
+            axes.push([
+                (mx / norm).report(),
+                (my / norm).report(),
+                (mz / norm).report(),
+            ]);
         } else {
             axes.push([0., 0., 1.]);
         }
@@ -65,25 +83,27 @@ fn response_layout(
     (true, channels, 1.0, axes)
 }
 
-fn build_shift_matrices(
+fn build_shift_matrices<R: MolecularReal>(
     hub: &MolecularHubbard,
     m: usize,
     spinor: bool,
     channels: usize,
     axes: &[[f64; 3]],
     shifts: &[f64],
-) -> Vec<Matrix> {
+) -> Vec<Matrix<R>> {
+    // The shifts and axes are float64 inputs of the finite difference, rounded once.
+    let c = |re: f64, im: f64| Complex::new(R::constant(re), R::constant(im));
     if spinor {
-        let mut op = Matrix::zeros(2 * m, 2 * m);
+        let mut op = Matrix::<R>::zeros(2 * m, 2 * m);
         for (i, shell) in hub.shells.iter().enumerate() {
-            let q = shell.q.map(|v| C64::new(v, 0.));
+            let q = projector::<R>(&shell.q);
             let proj = &q * q.transpose();
-            let add_block = |op: &mut Matrix, r0: usize, c0: usize, s: C64| {
+            let add_block = |op: &mut Matrix<R>, r0: usize, c0: usize, s: Complex<R>| {
                 let mut block = op.view_mut((r0, c0), (m, m));
                 block += &proj * s;
             };
             if channels == 1 {
-                let a = C64::new(shifts[i], 0.);
+                let a = c(shifts[i], 0.);
                 add_block(&mut op, 0, 0, a);
                 add_block(&mut op, m, m, a);
             } else {
@@ -91,31 +111,31 @@ fn build_shift_matrices(
                 let avg = 0.5 * (ap + am);
                 let diff = 0.5 * (ap - am);
                 let [mx, my, mz] = axes[i];
-                add_block(&mut op, 0, 0, C64::new(avg + diff * mz, 0.));
-                add_block(&mut op, m, m, C64::new(avg - diff * mz, 0.));
-                add_block(&mut op, 0, m, C64::new(diff * mx, -diff * my));
-                add_block(&mut op, m, 0, C64::new(diff * mx, diff * my));
+                add_block(&mut op, 0, 0, c(avg + diff * mz, 0.));
+                add_block(&mut op, m, m, c(avg - diff * mz, 0.));
+                add_block(&mut op, 0, m, c(diff * mx, -diff * my));
+                add_block(&mut op, m, 0, c(diff * mx, diff * my));
             }
         }
         return vec![op];
     }
-    let mut ops = vec![Matrix::zeros(m, m); channels];
+    let mut ops = vec![Matrix::<R>::zeros(m, m); channels];
     for (i, shell) in hub.shells.iter().enumerate() {
-        let q = shell.q.map(|v| C64::new(v, 0.));
+        let q = projector::<R>(&shell.q);
         let proj = &q * q.transpose();
         for s in 0..channels {
             let alpha = shifts[i * channels + s];
             if alpha != 0. {
-                ops[s] += &proj * C64::new(alpha, 0.);
+                ops[s] += &proj * c(alpha, 0.);
             }
         }
     }
     ops
 }
 
-fn extract_shell_occupations(
+fn extract_shell_occupations<R: MolecularReal>(
     hub: &MolecularHubbard,
-    d: &[Matrix],
+    d: &[Matrix<R>],
     m: usize,
     spinor: bool,
     channels: usize,
@@ -126,39 +146,42 @@ fn extract_shell_occupations(
     if spinor {
         let dm = &d[0];
         for (i, shell) in hub.shells.iter().enumerate() {
-            let q = shell.q.map(|v| C64::new(v, 0.));
+            let q = projector::<R>(&shell.q);
             let uu = (&q.transpose() * dm.view((0, 0), (m, m)) * &q).trace().re;
             let dd = (&q.transpose() * dm.view((m, m), (m, m)) * &q).trace().re;
             if channels == 1 {
-                out.push(uu + dd);
+                out.push((uu + dd).report());
             } else {
                 let ud = (&q.transpose() * dm.view((0, m), (m, m)) * &q).trace();
                 let du = (&q.transpose() * dm.view((m, 0), (m, m)) * &q).trace();
                 let mx = (ud + du).re;
-                let my = (C64::new(0., 1.) * (ud - du)).re;
+                let my = (Complex::new(R::ZERO, R::ONE) * (ud - du)).re;
                 let mz = uu - dd;
                 let n_tot = uu + dd;
-                let [hx, hy, hz] = axes[i];
+                let [hx, hy, hz] = axes[i].map(R::constant);
                 let m_proj = hx * mx + hy * my + hz * mz;
-                out.push(0.5 * (n_tot + m_proj));
-                out.push(0.5 * (n_tot - m_proj));
+                let half = R::constant(0.5);
+                out.push((half * (n_tot + m_proj)).report());
+                out.push((half * (n_tot - m_proj)).report());
             }
         }
         return out;
     }
     for shell in &hub.shells {
-        let q = shell.q.map(|v| C64::new(v, 0.));
+        let q = projector::<R>(&shell.q);
         for ds in d.iter().take(channels) {
-            out.push(degen * (&q.transpose() * ds * &q).trace().re);
+            out.push((R::constant(degen) * (&q.transpose() * ds * &q).trace().re).report());
         }
     }
     out
 }
 
-/// A linear-response probe measuring molecular Hubbard shell occupations under shifts.
-pub struct MolecularProbe<'a> {
-    pub integrals: &'a MolecularIntegrals,
-    pub ground_state: &'a MeanField,
+/// A linear-response probe measuring molecular Hubbard shell occupations under shifts. The
+/// reference, the shifted Fock matrices, the densities and the SCF are `R`; the shifts, the
+/// occupations it reports and the response it measures are float64 reports.
+pub struct MolecularProbe<'a, R: MolecularReal = f64> {
+    pub integrals: &'a MolecularIntegrals<R>,
+    pub ground_state: &'a MeanField<R>,
     pub functional: &'a str,
     pub width: f64,
     pub options: ScfOptions,
@@ -166,14 +189,14 @@ pub struct MolecularProbe<'a> {
     channels: usize,
     degen: f64,
     axes: Vec<[f64; 3]>,
-    ground_fock: Vec<Matrix>,
+    ground_fock: Vec<Matrix<R>>,
     ground_integer: bool,
 }
 
-impl<'a> MolecularProbe<'a> {
+impl<'a, R: MolecularReal> MolecularProbe<'a, R> {
     pub fn new(
-        integrals: &'a MolecularIntegrals,
-        ground_state: &'a MeanField,
+        integrals: &'a MolecularIntegrals<R>,
+        ground_state: &'a MeanField<R>,
         functional: &'a str,
     ) -> Result<Self> {
         let hub = integrals
@@ -206,7 +229,7 @@ impl<'a> MolecularProbe<'a> {
         };
         let width = ground_state
             .smearing_width
-            .unwrap_or(occupation::DEFAULT_WIDTH);
+            .map_or(occupation::DEFAULT_WIDTH, |w| w.report());
         let ground_integer = ground_state
             .occupations
             .iter()
@@ -231,7 +254,7 @@ impl<'a> MolecularProbe<'a> {
     }
 }
 
-impl<'a> Probe for MolecularProbe<'a> {
+impl<'a, R: MolecularReal> Probe for MolecularProbe<'a, R> {
     fn shells(&self) -> usize {
         self.integrals
             .corrections
@@ -252,7 +275,8 @@ impl<'a> Probe for MolecularProbe<'a> {
             .and_then(|c| c.hubbard.as_ref())
             .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
-        let s_ops = build_shift_matrices(hub, m, self.spinor, self.channels, &self.axes, shifts);
+        let s_ops =
+            build_shift_matrices::<R>(hub, m, self.spinor, self.channels, &self.axes, shifts);
         let occ_counts: Vec<usize> = if self.spinor {
             vec![self.ground_state.particles[0] + self.ground_state.particles[1]]
         } else if self.channels == 1 {
@@ -263,7 +287,7 @@ impl<'a> Probe for MolecularProbe<'a> {
         let mut densities = Vec::with_capacity(self.ground_fock.len());
         for ((f0, sh), &n) in self.ground_fock.iter().zip(&s_ops).zip(&occ_counts) {
             let (levels, coeff) = mandacaru_math::linalg::eigen(f0 + sh)?;
-            let occ = occupation::fermi_dirac(&levels, n, self.width)?;
+            let occ = occupation::fermi_dirac(&levels, n, R::constant(self.width))?;
             densities.push(occupation::density(&coeff, &occ));
         }
         Ok(extract_shell_occupations(
@@ -285,7 +309,8 @@ impl<'a> Probe for MolecularProbe<'a> {
             .and_then(|c| c.hubbard.as_ref())
             .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
-        let s_ops = build_shift_matrices(hub, m, self.spinor, self.channels, &self.axes, shifts);
+        let s_ops =
+            build_shift_matrices::<R>(hub, m, self.spinor, self.channels, &self.axes, shifts);
         let res = if self.spinor {
             self.integrals.spinor_kohn_sham_shifted(
                 self.functional,
@@ -393,10 +418,20 @@ impl ResponseResult {
     }
 }
 
-/// Analytic non-interacting response $\chi^0$ via sum-over-states (`StateBlock`) on a molecule.
-pub fn sum_over_states_chi0(
-    integrals: &MolecularIntegrals,
-    ground_state: &MeanField,
+/// The elements of a shell's matrix over the states, row-major, as reported complex numbers.
+fn reported_elements<R: MolecularReal>(matrix: &Matrix<R>, n_orb: usize) -> Vec<C64> {
+    (0..n_orb)
+        .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
+        .map(|(r, s)| C64::new(matrix[(r, s)].re.report(), matrix[(r, s)].im.report()))
+        .collect()
+}
+
+/// Analytic non-interacting response $\chi^0$ via sum-over-states (`StateBlock`) on a molecule:
+/// the shell matrices over the states are formed at `R` from the state's orbitals, and the
+/// states, levels and occupations enter the sum over states as float64 reports.
+pub fn sum_over_states_chi0<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    ground_state: &MeanField<R>,
     width: f64,
 ) -> Result<DMatrix<f64>> {
     let hub = integrals
@@ -424,11 +459,15 @@ pub fn sum_over_states_chi0(
         }
     };
 
+    let report_all = |values: &[R]| -> Vec<f64> { values.iter().map(|v| v.report()).collect() };
+    let c64 = |re: f64, im: f64| Complex::new(R::constant(re), R::constant(im));
     if ground_state.densities.len() == 1 {
         let c = &ground_state.coefficients[0];
-        let levels = &ground_state.energies[0];
+        let levels = report_all(&ground_state.energies[0]);
+        let levels = &levels;
         let n_orb = levels.len();
-        let occ = &ground_state.occupations[0];
+        let occ = report_all(&ground_state.occupations[0]);
+        let occ = &occ;
         let mu = mu_fermi(levels, occ);
         let slopes: Vec<f64> = levels
             .iter()
@@ -436,16 +475,11 @@ pub fn sum_over_states_chi0(
             .collect();
         let mut matrices = Vec::with_capacity(shells * channels);
         for (i, shell) in hub.shells.iter().enumerate() {
-            let q = shell.q.map(|v| C64::new(v, 0.));
+            let q = projector::<R>(&shell.q);
             if !spinor {
                 let a = c.adjoint() * &q;
                 let mat = &a * a.adjoint();
-                matrices.push(
-                    (0..n_orb)
-                        .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
-                        .map(|(r, s)| mat[(r, s)])
-                        .collect(),
-                );
+                matrices.push(reported_elements(&mat, n_orb));
             } else {
                 let u_a = c.rows(0, m).adjoint() * &q;
                 let d_a = c.rows(m, m).adjoint() * &q;
@@ -453,28 +487,18 @@ pub fn sum_over_states_chi0(
                 let dd = &d_a * d_a.adjoint();
                 if channels == 1 {
                     let mat = &uu + &dd;
-                    matrices.push(
-                        (0..n_orb)
-                            .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
-                            .map(|(r, s)| mat[(r, s)])
-                            .collect(),
-                    );
+                    matrices.push(reported_elements(&mat, n_orb));
                 } else {
                     let ud = &u_a * d_a.adjoint();
                     let du = &d_a * u_a.adjoint();
                     let [mx, my, mz] = axes[i];
                     for ch in 0..2 {
                         let sgn = if ch == 0 { 1.0 } else { -1.0 };
-                        let mat = (&uu + &dd) * C64::new(0.5, 0.0)
-                            + (&uu - &dd) * C64::new(0.5 * sgn * mz, 0.0)
-                            + &ud * C64::new(0.5 * sgn * mx, -0.5 * sgn * my)
-                            + &du * C64::new(0.5 * sgn * mx, 0.5 * sgn * my);
-                        matrices.push(
-                            (0..n_orb)
-                                .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
-                                .map(|(r, s)| mat[(r, s)])
-                                .collect(),
-                        );
+                        let mat = (&uu + &dd) * c64(0.5, 0.0)
+                            + (&uu - &dd) * c64(0.5 * sgn * mz, 0.0)
+                            + &ud * c64(0.5 * sgn * mx, -0.5 * sgn * my)
+                            + &du * c64(0.5 * sgn * mx, 0.5 * sgn * my);
+                        matrices.push(reported_elements(&mat, n_orb));
                     }
                 }
             }
@@ -498,9 +522,11 @@ pub fn sum_over_states_chi0(
     let mut chi0 = DMatrix::zeros(shells * 2, shells * 2);
     for spin in 0..2 {
         let c = &ground_state.coefficients[spin];
-        let levels = &ground_state.energies[spin];
+        let levels = report_all(&ground_state.energies[spin]);
+        let levels = &levels;
         let n_orb = levels.len();
-        let occ = &ground_state.occupations[spin];
+        let occ = report_all(&ground_state.occupations[spin]);
+        let occ = &occ;
         let mu = mu_fermi(levels, occ);
         let slopes: Vec<f64> = levels
             .iter()
@@ -508,15 +534,10 @@ pub fn sum_over_states_chi0(
             .collect();
         let mut matrices = Vec::with_capacity(shells);
         for shell in &hub.shells {
-            let q = shell.q.map(|v| C64::new(v, 0.));
+            let q = projector::<R>(&shell.q);
             let a = c.adjoint() * &q;
             let mat = &a * a.adjoint();
-            matrices.push(
-                (0..n_orb)
-                    .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
-                    .map(|(r, s)| mat[(r, s)])
-                    .collect::<Vec<_>>(),
-            );
+            matrices.push(reported_elements(&mat, n_orb));
         }
         let slices: Vec<&[C64]> = matrices.iter().map(Vec::as_slice).collect();
         let blocks = [StateBlock {
@@ -538,12 +559,18 @@ pub fn sum_over_states_chi0(
 }
 
 /// Evaluates molecular linear-response Hubbard `U` parameters with default fit options.
-pub fn hubbard_response(
-    integrals: &MolecularIntegrals,
-    ground_state: &MeanField,
+pub fn hubbard_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    ground_state: &MeanField<R>,
     functional: &str,
     alphas: &[f64],
 ) -> Result<ResponseResult> {
+    let options = default_options(alphas)?;
+    hubbard_response_with_options(integrals, ground_state, functional, &options)
+}
+
+/// The fit of a list of shifts: a central difference of one, Richardson over several.
+fn default_options(alphas: &[f64]) -> Result<Options> {
     if alphas.is_empty() {
         return Err(invalid("alphas cannot be empty"));
     }
@@ -552,19 +579,69 @@ pub fn hubbard_response(
     } else {
         Fit::Central
     };
-    let options = Options::new(alphas, fit)?;
-    hubbard_response_with_options(integrals, ground_state, functional, &options)
+    Options::new(alphas, fit)
 }
 
-/// Evaluates molecular linear-response Hubbard `U` parameters with custom response options.
-pub fn hubbard_response_with_options(
-    integrals: &MolecularIntegrals,
-    ground_state: &MeanField,
+/// Evaluates molecular linear-response Hubbard `U` parameters with custom response options. A
+/// float32 reference the analytic route covers ([`hubbard_response_analytic`]) is solved by it;
+/// every other reference measures the response by the finite difference of shifted SCFs.
+pub fn hubbard_response_with_options<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    ground_state: &MeanField<R>,
     functional: &str,
     options: &Options,
 ) -> Result<ResponseResult> {
+    if R::ANALYTIC_HUBBARD_RESPONSE
+        && analytic::refusal(integrals, ground_state, functional).is_none()
+    {
+        return analytic_with_options(integrals, ground_state, functional, options);
+    }
     let mut probe = MolecularProbe::new(integrals, ground_state, functional)?;
     let response = model_hr::measure(&integrals.context, &mut probe, options)?;
+    finish(integrals, response, options)
+}
+
+/// The linear-response Hubbard `U` parameters from the analytic coupled-perturbed response
+/// (`analytic`), at any precision; the reference is refused, by the reason, when the route does
+/// not cover it. The shifts only select the fit: the response of a linear probe does not depend
+/// on them.
+pub fn hubbard_response_analytic<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    ground_state: &MeanField<R>,
+    functional: &str,
+    alphas: &[f64],
+) -> Result<ResponseResult> {
+    let options = default_options(alphas)?;
+    analytic_with_options(integrals, ground_state, functional, &options)
+}
+
+fn analytic_with_options<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    ground_state: &MeanField<R>,
+    functional: &str,
+    options: &Options,
+) -> Result<ResponseResult> {
+    if !ground_state.converged {
+        return Err(invalid(
+            "molecular hubbard_response requires a converged SCF reference",
+        ));
+    }
+    integrals
+        .require_hubbard_scope(functional, mandacaru_models::hubbard_request::Use::Response)?;
+    if let Some(reason) = analytic::refusal(integrals, ground_state, functional) {
+        return Err(analytic::refused(reason));
+    }
+    let mut probe = analytic::linearize(integrals, ground_state)?;
+    let response = model_hr::measure(&integrals.context, &mut probe, options)?;
+    finish(integrals, response, options)
+}
+
+/// The result of a measured response: the kernels and the symbols of the shells.
+fn finish<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    response: Response,
+    options: &Options,
+) -> Result<ResponseResult> {
     let u_charge = if response.channels == 1 {
         response.kernel(Kernel::SpinSummed)?
     } else {

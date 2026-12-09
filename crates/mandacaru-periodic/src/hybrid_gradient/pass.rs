@@ -12,68 +12,76 @@
 //! function per component; the projections `C(k)` act identically on both components, so the
 //! response `Z` stays `p x m` and sums the two components (`dC` is spin diagonal).
 use super::{Component, Matrix, Motion};
+use crate::real::PeriodicReal;
 use crate::{
     screened_augmentation::Augmentation, screened_exchange::kernel_weights,
     screened_exchange::occupied_states, screened_exchange::periodic_part,
-    screened_exchange::weighted_pairs, screened_exchange::ExxDivTreatment,
-    screened_exchange::OccupiedStates, screened_exchange::PairInputs, screened_exchange::Part,
-    screened_exchange::Screening, star, star::Reduction, Crystal, KPoint,
+    screened_exchange::read_samples, screened_exchange::weighted_pairs,
+    screened_exchange::ExxDivTreatment, screened_exchange::OccupiedStates,
+    screened_exchange::PairInputs, screened_exchange::Part, screened_exchange::Screening, star,
+    star::Reduction, Crystal, KPoint,
 };
-use mandacaru_math::{fft::Fft3, storage::MatrixSource, Buffer, Level, Result, C64};
+use mandacaru_math::{
+    archive::Scalar, fft::Fft3, storage::MatrixSource, Buffer, Level, Real, Result,
+};
+use num_complex::Complex;
 
-pub(super) struct Pass {
-    pub energy: f64,
+pub(super) struct Pass<R: Real = f64> {
+    pub energy: R,
     /// One entry per spin component of the rows (one, or two for a spinor): the terms that the
     /// rows of that component contribute. Their sum is the term.
-    pub components: Vec<Component>,
+    pub components: Vec<Component<R>>,
 }
 
 /// What is fixed while one target point is swept against the sources.
-struct Target<'a> {
-    point: &'a KPoint,
+struct Target<'a, R: Real> {
+    point: &'a KPoint<R>,
     /// `D_spin(k)`.
-    d: Matrix,
-    scale: f64,
+    d: Matrix<R>,
+    scale: R,
     /// `z` index of this point.
     at: usize,
-    u: Buffer<C64>,
+    u: Buffer<Complex<R>>,
     /// Periodic parts of the center derivatives of its basis.
-    du: Option<[Buffer<C64>; 3]>,
+    du: Option<[Buffer<Complex<R>>; 3]>,
 }
 
 /// One addition to the [`Pass`], recorded by a state and replayed in the order of the serial
 /// sweep: an entry can receive several additions from one state (the channels of an atom, the
 /// rows it owns, the target and the source part of `Z` when `q = k`), so a state's share is the
 /// list of its additions, not their sum.
-enum Add {
-    Energy(f64),
+enum Add<R: Real> {
+    Energy(R),
     Phase {
         component: usize,
         atom: usize,
         axis: usize,
-        value: f64,
+        value: R,
     },
     Bra {
         component: usize,
         atom: usize,
         axis: usize,
-        value: f64,
+        value: R,
     },
     Ket {
         component: usize,
         atom: usize,
         axis: usize,
-        value: f64,
+        value: R,
     },
     /// `compensation[at] += matrix` (`p x m`), every entry once.
     Compensation {
         component: usize,
         at: usize,
-        matrix: Matrix,
+        matrix: Matrix<R>,
     },
 }
 
-fn apply(out: &mut Pass, adds: Vec<Add>) {
+fn apply<R: Real>(out: &mut Pass<R>, adds: Vec<Add<R>>)
+where
+    Complex<R>: Scalar,
+{
     for add in adds {
         match add {
             Add::Energy(value) => out.energy += value,
@@ -106,14 +114,22 @@ fn apply(out: &mut Pass, adds: Vec<Add>) {
 
 /// What a state lane keeps from one state to the next: its transform and pair row, made on the
 /// lane's own thread the first time (so the transform takes the lane's share of the workers).
-#[derive(Default)]
-struct StateLane {
-    fft: Option<Fft3>,
-    pair: Option<Buffer<C64>>,
+struct StateLane<R: Real> {
+    fft: Option<Fft3<R>>,
+    pair: Option<Buffer<Complex<R>>>,
+}
+
+impl<R: Real> Default for StateLane<R> {
+    fn default() -> Self {
+        Self {
+            fft: None,
+            pair: None,
+        }
+    }
 }
 
 /// Spin components of a state's wave function: 2 for a spinor, 1 otherwise.
-fn components(c: &Crystal) -> usize {
+fn components<R: Real>(c: &Crystal<R>) -> usize {
     if c.spinor {
         2
     } else {
@@ -121,13 +137,20 @@ fn components(c: &Crystal) -> usize {
     }
 }
 
-fn slopes(c: &Crystal, motion: &dyn Motion, k: usize) -> Result<[Buffer<C64>; 3]> {
+fn slopes<R: PeriodicReal>(
+    c: &Crystal<R>,
+    motion: &dyn Motion<R>,
+    k: usize,
+) -> Result<[Buffer<Complex<R>>; 3]>
+where
+    Complex<R>: Scalar,
+{
     let derivative = motion.center_derivative(c, k)?;
     let n = c.grid.index.points();
     let mut out = [
-        c.context.allocate::<C64>(c.m * n)?,
-        c.context.allocate::<C64>(c.m * n)?,
-        c.context.allocate::<C64>(c.m * n)?,
+        c.context.allocate::<Complex<R>>(c.m * n)?,
+        c.context.allocate::<Complex<R>>(c.m * n)?,
+        c.context.allocate::<Complex<R>>(c.m * n)?,
     ];
     for (to, from) in out.iter_mut().zip(&derivative) {
         if from.as_slice().len() != c.m * n {
@@ -141,26 +164,41 @@ fn slopes(c: &Crystal, motion: &dyn Motion, k: usize) -> Result<[Buffer<C64>; 3]
 }
 
 /// `Phi[i, a] = sum_at kernel[at] shapes[a, at] conj(v[i, at])`, `m x channels`.
-fn response_of(v: &[C64], kernel: &[f64], shapes: &[C64], m: usize, channels: usize) -> Matrix {
+fn response_of<R: Real>(
+    v: &[Complex<R>],
+    kernel: &[R],
+    shapes: &[Complex<R>],
+    m: usize,
+    channels: usize,
+) -> Matrix<R> {
     let n = kernel.len();
     Matrix::from_fn(m, channels, |i, a| {
         let (v, s) = (&v[i * n..(i + 1) * n], &shapes[a * n..(a + 1) * n]);
-        (0..n).map(|at| s[at] * v[at].conj() * kernel[at]).sum()
+        complex_sum((0..n).map(|at| (s[at] * v[at].conj()).scale(kernel[at])))
     })
 }
 
+/// The sum of `values` from zero, as `Iterator::sum` of complex numbers adds them.
+fn complex_sum<R: Real>(values: impl Iterator<Item = Complex<R>>) -> Complex<R> {
+    values.fold(Complex::new(R::ZERO, R::ZERO), |sum, x| sum + x)
+}
+
 /// `sum_{i, at} w[i, at] conj(v[i, at])` per row `i`.
-fn rows_dot<'a>(w: &'a [C64], v: &'a [C64], n: usize) -> impl Iterator<Item = C64> + 'a {
+fn rows_dot<'a, R: Real>(
+    w: &'a [Complex<R>],
+    v: &'a [Complex<R>],
+    n: usize,
+) -> impl Iterator<Item = Complex<R>> + 'a {
     w.chunks(n)
         .zip(v.chunks(n))
-        .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y.conj()).sum())
+        .map(|(a, b)| complex_sum(a.iter().zip(b).map(|(x, y)| x * y.conj())))
 }
 
 /// What the pass shares with every state of every target.
-struct Sweep<'a> {
-    c: &'a Crystal,
-    aug: &'a Augmentation<'a>,
-    motion: Option<&'a dyn Motion>,
+struct Sweep<'a, R: Real> {
+    c: &'a Crystal<R>,
+    aug: &'a Augmentation<'a, R>,
+    motion: Option<&'a dyn Motion<R>>,
     channel_owner: Vec<usize>,
     /// The rotation of the states of a mesh reduced by space-group operations, `None` on a whole or
     /// time-reversal-halved mesh. The sources are then the images of the listed points: what a
@@ -170,14 +208,17 @@ struct Sweep<'a> {
     reduction: Option<Reduction>,
 }
 
-pub(super) fn run<M: MatrixSource + Sync>(
-    c: &Crystal,
+pub(super) fn run<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    aug: &Augmentation,
-    motion: Option<&dyn Motion>,
-) -> Result<Pass> {
+    aug: &Augmentation<'_, R>,
+    motion: Option<&dyn Motion<R>>,
+) -> Result<Pass<R>>
+where
+    Complex<R>: Scalar,
+{
     let (nk, n) = (c.points.len(), c.grid.index.points());
     let atoms = aug.sites().atoms.len();
     // The matrices this pass keeps outside the `Context`'s buffers: `Z` per (spin, k), the scaled
@@ -207,13 +248,13 @@ pub(super) fn run<M: MatrixSource + Sync>(
         reduction: star::reduced(c).then(|| Reduction::new(c)).transpose()?,
     };
     let mut out = Pass {
-        energy: 0.,
+        energy: R::ZERO,
         components: (0..components(c))
             .map(|_| Component {
-                phase: vec![[0.; 3]; atoms],
-                bra: vec![[0.; 3]; atoms],
-                ket: vec![[0.; 3]; atoms],
-                compensation: vec![Matrix::zeros(c.p, c.m); c.spins * nk],
+                phase: vec![[R::ZERO; 3]; atoms],
+                bra: vec![[R::ZERO; 3]; atoms],
+                ket: vec![[R::ZERO; 3]; atoms],
+                compensation: vec![Matrix::<R>::zeros(c.p, c.m); c.spins * nk],
             })
             .collect(),
     };
@@ -237,7 +278,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
             .checked_add(mandacaru_math::product(&[b_lanes, lane_bytes])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let mut targets: Vec<Vec<StateLane>> = (0..k_lanes)
+    let mut targets: Vec<Vec<StateLane<R>>> = (0..k_lanes)
         .map(|_| (0..b_lanes).map(|_| StateLane::default()).collect())
         .collect();
     // A spinor has one channel (`spins = 1`) whose matrices are `2m x 2m`.
@@ -249,12 +290,19 @@ pub(super) fn run<M: MatrixSource + Sync>(
                 let k = first + i;
                 let point = &c.points[k];
                 let d = matrices[s * nk + k].matrix(&c.context)?;
-                let mut u = c.context.allocate::<C64>(c.m * n)?;
-                periodic_part(c, point.k, &point.psi.read(&c.context)?, u.as_mut_slice());
+                let mut u = c.context.allocate::<Complex<R>>(c.m * n)?;
+                periodic_part(
+                    c,
+                    point.k,
+                    read_samples(c, &point.psi)?.as_slice(),
+                    u.as_mut_slice(),
+                );
                 let target = Target {
                     point,
-                    d: &*d * C64::new(spin_scale, 0.),
-                    scale: -0.5 * screening.fraction * mult * point.weight,
+                    d: &*d * Complex::new(R::constant(spin_scale), R::ZERO),
+                    scale: R::constant(-0.5 * screening.fraction)
+                        * R::constant(mult)
+                        * point.weight,
                     at: s * nk + k,
                     u,
                     du: motion.map(|mo| slopes(c, mo, k)).transpose()?,
@@ -281,14 +329,17 @@ pub(super) fn run<M: MatrixSource + Sync>(
     Ok(out)
 }
 
-impl Sweep<'_> {
+impl<R: PeriodicReal> Sweep<'_, R>
+where
+    Complex<R>: Scalar,
+{
     fn source(
         &self,
-        lanes: &mut [StateLane],
-        t: &Target,
-        (z_source, source): (usize, &OccupiedStates),
+        lanes: &mut [StateLane<R>],
+        t: &Target<R>,
+        (z_source, source): (usize, &OccupiedStates<R>),
         (screening, exxdiv): (Screening, ExxDivTreatment),
-        adds: &mut Vec<Add>,
+        adds: &mut Vec<Add<R>>,
     ) -> Result<()> {
         let c = self.c;
         let k_diff = std::array::from_fn(|a| source.k[a] - t.point.k[a]);
@@ -335,18 +386,18 @@ impl Sweep<'_> {
     /// The additions of one occupied state against the target.
     fn state(
         &self,
-        lane: &mut StateLane,
-        t: &Target,
-        (z_source, source, state): (usize, &OccupiedStates, usize),
-        (kernel, shapes, dshapes): (&[f64], &[C64], &[Buffer<C64>; 3]),
-        du_source: Option<&[Buffer<C64>; 3]>,
-    ) -> Result<Vec<Add>> {
+        lane: &mut StateLane<R>,
+        t: &Target<R>,
+        (z_source, source, state): (usize, &OccupiedStates<R>, usize),
+        (kernel, shapes, dshapes): (&[R], &[Complex<R>], &[Buffer<Complex<R>>; 3]),
+        du_source: Option<&[Buffer<Complex<R>>; 3]>,
+    ) -> Result<Vec<Add<R>>> {
         let c = self.c;
         if lane.fft.is_none() {
             lane.fft = Some(Fft3::new(&c.context, c.grid.index.shape())?);
         }
         if lane.pair.is_none() {
-            lane.pair = Some(c.context.allocate::<C64>(c.grid.index.points())?);
+            lane.pair = Some(c.context.allocate::<Complex<R>>(c.grid.index.points())?);
         }
         let (Some(fft), Some(pair)) = (lane.fft.as_mut(), lane.pair.as_mut()) else {
             unreachable!()
@@ -357,7 +408,7 @@ impl Sweep<'_> {
         let n = c.grid.index.points();
         let rows = components(c) * c.m;
         debug_assert_eq!(moments.nrows(), rows);
-        let mut w = c.context.allocate::<C64>(rows * n)?;
+        let mut w = c.context.allocate::<Complex<R>>(rows * n)?;
         let input = PairInputs {
             u_k: t.u.as_slice(),
             psi,
@@ -368,7 +419,7 @@ impl Sweep<'_> {
         };
         weighted_pairs(c, fft, pair, &input, w.as_mut_slice())?;
         // V = D W
-        let mut v = c.context.allocate::<C64>(rows * n)?;
+        let mut v = c.context.allocate::<Complex<R>>(rows * n)?;
         for i in 0..rows {
             for j in 0..rows {
                 let dij = t.d[(i, j)];
@@ -379,9 +430,9 @@ impl Sweep<'_> {
         }
         adds.push(Add::Energy(
             t.scale
-                * rows_dot(w.as_slice(), v.as_slice(), n)
-                    .map(|x| x.re)
-                    .sum::<f64>(),
+                * crate::gradient::ordered_sum(
+                    rows_dot(w.as_slice(), v.as_slice(), n).map(|x| x.re),
+                ),
         ));
         let args = State {
             t,
@@ -403,7 +454,12 @@ impl Sweep<'_> {
 
     /// The phase of the shapes and the response `Z` of the projections. The rows of `moments` and
     /// of `V` run over `(component, mu)`; `Z` sums the components.
-    fn compensation(&self, a: &State, moments: &Matrix, adds: &mut Vec<Add>) -> Result<()> {
+    fn compensation(
+        &self,
+        a: &State<R>,
+        moments: &Matrix<R>,
+        adds: &mut Vec<Add<R>>,
+    ) -> Result<()> {
         let (c, t) = (self.c, a.t);
         let (m, p, channels) = (c.m, c.p, self.channel_owner.len());
         let rows = moments.nrows();
@@ -412,29 +468,29 @@ impl Sweep<'_> {
             let phi_axis = response_of(a.v, a.kernel, a.dshapes[axis].as_slice(), rows, channels);
             for (channel, &atom) in self.channel_owner.iter().enumerate() {
                 for component in 0..rows / m {
-                    let sum: C64 = (component * m..(component + 1) * m)
+                    let sum: Complex<R> = (component * m..(component + 1) * m)
                         .map(|i| moments[(i, channel)] * phi_axis[(i, channel)])
                         .sum();
                     adds.push(Add::Phase {
                         component,
                         atom,
                         axis,
-                        value: 2.0 * t.scale * sum.re,
+                        value: R::constant(2.0) * t.scale * sum.re,
                     });
                 }
             }
         }
-        let scale = C64::new(t.scale, 0.);
+        let scale = Complex::new(t.scale, R::ZERO);
         let projected = &a.source.projected[a.state];
         let coefficients = &a.source.coefficients[a.state];
         // The responses of an image's projections, per component (the source part of an image is
         // formed from all of them at once, below).
-        let mut gammas: Vec<Vec<C64>> = Vec::new();
+        let mut gammas: Vec<Vec<Complex<R>>> = Vec::new();
         for component in 0..rows / m {
             // The component's rows of `Phi` (`m x channels`) and its projections `a_{n, sigma}`.
             let phi = phi.rows(component * m, m).into_owned();
             // b_a = B_a a_n, as `Augmentation::moments` forms it.
-            let mut b = Matrix::zeros(p, channels);
+            let mut b = Matrix::<R>::zeros(p, channels);
             for channel in 0..channels {
                 let block = &c.blocks.as_slice()[channel * p * p..(channel + 1) * p * p];
                 for j in 0..p {
@@ -450,13 +506,13 @@ impl Sweep<'_> {
             });
             // Gamma[p'] = sum_{a, p} (Phi^T C)[a, p] B_a[p, p']
             let weighted = phi.transpose() * &t.point.projections;
-            let mut gamma = vec![C64::default(); p];
+            let mut gamma = vec![Complex::<R>::default(); p];
             for channel in 0..channels {
                 let block = &c.blocks.as_slice()[channel * p * p..(channel + 1) * p * p];
                 for (pp, g) in gamma.iter_mut().enumerate() {
                     *g += (0..p)
                         .map(|j| weighted[(channel, j)] * block[j * p + pp])
-                        .sum::<C64>();
+                        .sum::<Complex<R>>();
                 }
             }
             // The source part of both components lands in the same `p x m` matrix: every entry
@@ -471,7 +527,7 @@ impl Sweep<'_> {
                 gammas.push(gamma);
                 continue;
             }
-            let mut source = Matrix::zeros(p, m);
+            let mut source = Matrix::<R>::zeros(p, m);
             if a.source.partner {
                 let map = self.aug.reversal().ok_or_else(|| {
                     crate::invalid(
@@ -481,7 +537,8 @@ impl Sweep<'_> {
                 for nu in 0..m {
                     let coefficient = coefficients[component * m + nu];
                     for &(target, from, sign) in map {
-                        source[(from, nu)] = gamma[target] * coefficient * (sign * t.scale);
+                        source[(from, nu)] =
+                            gamma[target] * coefficient * (R::constant(sign) * t.scale);
                     }
                 }
             } else {
@@ -504,7 +561,7 @@ impl Sweep<'_> {
         if let (Some(image), Some(reduction)) =
             (a.source.rotation.as_ref(), self.reduction.as_ref())
         {
-            let flat: Vec<C64> = gammas.into_iter().flatten().collect();
+            let flat: Vec<Complex<R>> = gammas.into_iter().flatten().collect();
             let back = reduction.pull_back(
                 c,
                 self.aug.reversal(),
@@ -513,7 +570,7 @@ impl Sweep<'_> {
                 &flat,
             )?;
             for component in 0..rows / m {
-                let mut source = Matrix::zeros(p, m);
+                let mut source = Matrix::<R>::zeros(p, m);
                 for nu in 0..m {
                     let coefficient = coefficients[component * m + nu];
                     for pp in 0..p {
@@ -535,11 +592,11 @@ impl Sweep<'_> {
     /// own functions, one moved function per component), each explicitly.
     fn functions(
         &self,
-        fft: &mut Fft3,
-        pair: &mut Buffer<C64>,
-        a: &State,
-        du_source: &[Buffer<C64>; 3],
-        adds: &mut Vec<Add>,
+        fft: &mut Fft3<R>,
+        pair: &mut Buffer<Complex<R>>,
+        a: &State<R>,
+        du_source: &[Buffer<Complex<R>>; 3],
+        adds: &mut Vec<Add<R>>,
     ) -> Result<()> {
         let (c, t) = (self.c, a.t);
         let (m, n) = (c.m, c.grid.index.points());
@@ -550,7 +607,7 @@ impl Sweep<'_> {
         let coefficients = &a.source.coefficients[a.state];
         let components = components(c);
         let atoms = self.aug.sites().atoms.len();
-        let mut rows = c.context.allocate::<C64>(components * m * n)?;
+        let mut rows = c.context.allocate::<Complex<R>>(components * m * n)?;
         for axis in 0..3 {
             let bra = PairInputs {
                 u_k: du[axis].as_slice(),
@@ -561,13 +618,13 @@ impl Sweep<'_> {
                 part: Part::Pseudo,
             };
             weighted_pairs(c, fft, pair, &bra, rows.as_mut_slice())?;
-            let dots: Vec<C64> = rows_dot(rows.as_slice(), a.v, n).collect();
+            let dots: Vec<Complex<R>> = rows_dot(rows.as_slice(), a.v, n).collect();
             for (i, dot) in dots.iter().enumerate() {
                 adds.push(Add::Bra {
                     component: i / m,
                     atom: owner[i % m],
                     axis,
-                    value: 2.0 * t.scale * dot.re,
+                    value: R::constant(2.0) * t.scale * dot.re,
                 });
             }
             for atom in 0..atoms {
@@ -576,7 +633,7 @@ impl Sweep<'_> {
                 }
                 let mut moved = Vec::with_capacity(components);
                 for component in 0..components {
-                    let mut buffer = c.context.allocate::<C64>(n)?;
+                    let mut buffer = c.context.allocate::<Complex<R>>(n)?;
                     for mu in (0..m).filter(|&mu| owner[mu] == atom) {
                         let coefficient = coefficients[component * m + mu];
                         let row = &du_source[axis].as_slice()[mu * n..(mu + 1) * n];
@@ -591,7 +648,7 @@ impl Sweep<'_> {
                 if let (Some(image), Some(reduction)) =
                     (a.source.rotation.as_ref(), self.reduction.as_ref())
                 {
-                    let input: Vec<&[C64]> = moved.iter().map(|b| b.as_slice()).collect();
+                    let input: Vec<&[Complex<R>]> = moved.iter().map(|b| b.as_slice()).collect();
                     moved = reduction.grid_states(c, c.points[a.source.point].k, image, &input)?;
                 }
                 let ket = PairInputs {
@@ -609,7 +666,7 @@ impl Sweep<'_> {
                         component: i / m,
                         atom,
                         axis,
-                        value: 2.0 * t.scale * dot.re,
+                        value: R::constant(2.0) * t.scale * dot.re,
                     });
                 }
             }
@@ -619,14 +676,14 @@ impl Sweep<'_> {
 }
 
 /// One occupied state against one target point.
-struct State<'a> {
-    t: &'a Target<'a>,
+struct State<'a, R: Real> {
+    t: &'a Target<'a, R>,
     z_source: usize,
-    source: &'a OccupiedStates,
+    source: &'a OccupiedStates<R>,
     state: usize,
-    kernel: &'a [f64],
-    shapes: &'a [C64],
-    dshapes: &'a [Buffer<C64>; 3],
-    v: &'a [C64],
-    psi: &'a [Buffer<C64>],
+    kernel: &'a [R],
+    shapes: &'a [Complex<R>],
+    dshapes: &'a [Buffer<Complex<R>>; 3],
+    v: &'a [Complex<R>],
+    psi: &'a [Buffer<Complex<R>>],
 }

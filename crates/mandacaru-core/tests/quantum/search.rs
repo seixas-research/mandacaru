@@ -196,11 +196,9 @@ fn native_search_reaches_the_independent_ground_state_and_screening_preserves_ch
                 first.solution.state.as_slice(),
             )
             .unwrap();
-        let expected = mandacaru_quantum::evolution::inner(
-            first.solution.state.as_slice(),
-            action.as_slice(),
-        )
-        .re;
+        let expected =
+            mandacaru_quantum::evolution::inner(first.solution.state.as_slice(), action.as_slice())
+                .re;
         assert!((expected - first.solution.energy).abs() < 1e-12);
         options.record = true;
         options.screen_insertions = 1;

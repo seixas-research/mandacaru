@@ -21,9 +21,8 @@ use super::{
     input::{count, number},
     invalid, Crystal,
 };
-use mandacaru_math::{
-    product, storage::MatrixSource, storage::Precision, storage::StoredMatrix, Result, C64,
-};
+use crate::real::PeriodicReal;
+use mandacaru_math::{product, storage::MatrixSource, storage::Precision, Real, Result, C64};
 use mandacaru_models::{
     hubbard as model, hubbard::Form, hubbard::Hubbard, hubbard::Projector, hubbard::Spin,
     hubbard_liechtenstein as liechtenstein_model, hubbard_slater::Basis, hubbard_slater::Ratios,
@@ -32,10 +31,24 @@ use mandacaru_models::{
 };
 use mandacaru_paw::shell::{self, OrthonormalMetric};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use serde_json::{json, Value};
 use std::mem::size_of;
 
 type Matrix = DMatrix<C64>;
+
+/// A float64 table of the run (a seed) rounded once to the scalar `R` of the SCF that starts
+/// from it: the identity at float64.
+pub fn round<R: Real>(table: &[Vec<C64>]) -> Vec<Vec<Complex<R>>> {
+    table
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+                .collect()
+        })
+        .collect()
+}
 pub const MAX_SHELLS: usize = 4096;
 const MAX_WEIGHTS: usize = 8;
 /// Most integer starts [`Spec::integer_starts`] offers a stalled run.
@@ -249,14 +262,32 @@ pub struct Spec {
 }
 
 /// Occupations and the converged per-spin operators, as the SCF leaves them.
-pub struct Report {
+pub struct Report<R: Real = f64> {
     pub shells: usize,
     /// `[spin * shells + shell]`, each `(2l+1)^2` row-major and Hermitian.
-    pub occupations: Vec<Vec<C64>>,
+    pub occupations: Vec<Vec<Complex<R>>>,
     /// The `p x p` operator of each spin channel that the last diagonalization used.
-    pub operators: Vec<Matrix>,
+    pub operators: Vec<DMatrix<Complex<R>>>,
 }
 
+impl<R: Real> Report<R> {
+    /// The report in the scalar `S`, each value widened exactly and rounded once.
+    pub fn converted<S: Real>(&self) -> Report<S> {
+        let one =
+            |z: &Complex<R>| Complex::new(S::constant(z.re.report()), S::constant(z.im.report()));
+        Report {
+            shells: self.shells,
+            occupations: self
+                .occupations
+                .iter()
+                .map(|row| row.iter().map(one).collect())
+                .collect(),
+            operators: self.operators.iter().map(|m| m.map(|z| one(&z))).collect(),
+        }
+    }
+}
+
+/// The explicit seed of a table is read in float64: the tolerance is the model's as entered.
 fn validate_occupation(l: usize, spinor: bool, n: &[C64]) -> Result<()> {
     if !spinor {
         return model::validate(l, n).map(|_| ());
@@ -286,17 +317,19 @@ fn validate_occupation(l: usize, spinor: bool, n: &[C64]) -> Result<()> {
     Ok(())
 }
 
-impl Report {
-    pub fn occupation(&self, spin: usize, shell: usize) -> &[C64] {
+impl<R: Real> Report<R> {
+    pub fn occupation(&self, spin: usize, shell: usize) -> &[Complex<R>] {
         &self.occupations[spin * self.shells + shell]
     }
     /// The trace of the occupation matrix of `shell` (`p x p`, or `2p x 2p` for a spinor,
     /// row-major) in `spin`.
-    pub fn occupation_trace(&self, spin: usize, shell: usize, p: usize) -> f64 {
+    pub fn occupation_trace(&self, spin: usize, shell: usize, p: usize) -> R {
         let n = self.occupation(spin, shell);
         let d = (n.len() as f64).sqrt().round() as usize;
         debug_assert!(d == p || d == 2 * p);
-        (0..d).map(|a| n[a * d + a].re).sum::<f64>()
+        (0..d)
+            .map(|a| n[a * d + a].re)
+            .fold(-R::ZERO, |sum, x| sum + x)
     }
 }
 
@@ -417,15 +450,16 @@ impl Spec {
         }
     }
     /// Bytes of the occupations and operators held during the SCF.
-    pub fn bytes(&self, c: &Crystal) -> Result<usize> {
+    pub fn bytes<R: Real>(&self, c: &Crystal<R>) -> Result<usize> {
         let factor = if c.spinor { 4 } else { 1 };
+        let complex = size_of::<Complex<R>>();
         let numbers: usize = self
             .shells
             .iter()
             .map(|s| factor * s.size() * s.size())
             .sum();
-        product(&[c.spins, numbers, 16, 4])?
-            .checked_add(product(&[c.spins, factor, c.p, c.p, 16, 3])?)
+        product(&[c.spins, numbers, complex, 4])?
+            .checked_add(product(&[c.spins, factor, c.p, c.p, complex, 3])?)
             .ok_or(mandacaru_math::Error::Overflow)
     }
     /// The starting occupations, `[spin * shells + shell]` (`p x p` collinear, `2p x 2p` spinor).
@@ -499,7 +533,7 @@ impl Spec {
     }
     /// Integer diagonal starts for a run that the moment seed leaves unconverged, in
     /// `[spin * shells + shell]` layout like [`Spec::seed`] (`2p x 2p` spin-diagonal for spinors).
-    pub fn integer_starts(&self, c: &Crystal) -> Result<Vec<Vec<Vec<C64>>>> {
+    pub fn integer_starts<R: Real>(&self, c: &Crystal<R>) -> Result<Vec<Vec<Vec<C64>>>> {
         let (effective_spins, k) = (if c.spinor { 2 } else { c.spins }, self.shells.len());
         let mut counts = vec![0usize; effective_spins * k];
         // (element, l, electrons, the orbital choices of that class)
@@ -609,16 +643,21 @@ impl Spec {
     }
     /// [`Spec::seed`] of the crystal's spin channels, refused when it breaks the symmetry the
     /// crystal's mesh was reduced with ([`super::hubbard_symmetry::check_seed`]).
-    pub fn start(&self, c: &Crystal) -> Result<Vec<Vec<C64>>> {
+    /// The seed is a float64 table of the run, rounded once to the scalar of the crystal.
+    pub fn start<R: Real>(&self, c: &Crystal<R>) -> Result<Vec<Vec<Complex<R>>>> {
         let seed = self.seed_for(c.spins, c.spinor)?;
         super::hubbard_symmetry::check_seed(self, c, &seed)?;
-        Ok(seed)
+        Ok(round(&seed))
     }
     /// `n^sigma = W^T R^sigma W` of every shell from the band density matrices (`[spin * shells + shell]`
     /// for collinear, or `[shell]` with `2p x 2p` spin-major matrices for spinor).
     /// On a mesh reduced by symmetry or time reversal the sum over the wedge is completed first
     /// ([`super::hubbard_symmetry`]).
-    pub fn occupations(&self, c: &Crystal, matrices: &[StoredMatrix]) -> Result<Vec<Vec<C64>>> {
+    pub fn occupations<R: PeriodicReal, M: MatrixSource<R>>(
+        &self,
+        c: &Crystal<R>,
+        matrices: &[M],
+    ) -> Result<Vec<Vec<Complex<R>>>> {
         let mut out = self.raw_occupations(c, matrices)?;
         // The wedge sum visits one point of every star: complete it over the kept operations and
         // time reversal, so `n` is symmetric exactly when the density is.
@@ -628,14 +667,18 @@ impl Spec {
         Ok(out)
     }
     /// Raw shell projector `q_raw(k) = C_shell(k) W` (`m x (2l+1)`) from the k-point's projections.
-    pub fn shell_q_raw(shell: &Shell, projections: &Matrix) -> Matrix {
+    pub fn shell_q_raw<R: Real>(
+        shell: &Shell,
+        projections: &DMatrix<Complex<R>>,
+    ) -> DMatrix<Complex<R>> {
         let m = projections.nrows();
         let p = shell.size();
         let w = shell.weights.len();
-        Matrix::from_fn(m, p, |mu, a| {
-            let mut sum = C64::default();
+        DMatrix::from_fn(m, p, |mu, a| {
+            let mut sum = Complex::new(R::ZERO, R::ZERO);
             for i in 0..w {
-                sum += projections[(mu, shell.projectors[a * w + i])] * shell.weights[i];
+                sum +=
+                    projections[(mu, shell.projectors[a * w + i])] * R::constant(shell.weights[i]);
             }
             sum
         })
@@ -643,11 +686,11 @@ impl Spec {
 
     /// Löwdin orthonormalization metric `M(k) = q_raw(k)^dagger S(k)^{-1} q_raw(k)` (`(2l+1) x (2l+1)`)
     /// from the k-point's projections `C(k)` and Löwdin matrix `X(k) = S(k)^{-1/2}`.
-    pub fn shell_metric_from_matrices(
+    pub fn shell_metric_from_matrices<R: Real>(
         shell: &Shell,
-        projections: &Matrix,
-        lowdin: &Matrix,
-    ) -> Result<OrthonormalMetric> {
+        projections: &DMatrix<Complex<R>>,
+        lowdin: &DMatrix<Complex<R>>,
+    ) -> Result<OrthonormalMetric<R>> {
         let q_raw = Self::shell_q_raw(shell, projections);
         let q_ortho_basis = lowdin.adjoint() * &q_raw;
         let gram = q_ortho_basis.adjoint() * &q_ortho_basis;
@@ -655,15 +698,24 @@ impl Spec {
     }
 
     /// Löwdin orthonormalization metric `M(k)` of `shell` at k-point `point`.
-    pub fn shell_metric(shell: &Shell, point: &super::input::KPoint) -> Result<OrthonormalMetric> {
+    pub fn shell_metric<R: Real>(
+        shell: &Shell,
+        point: &super::input::KPoint<R>,
+    ) -> Result<OrthonormalMetric<R>> {
         Self::shell_metric_from_matrices(shell, &point.projections, &point.lowdin)
     }
 
     /// Unsymmetrized shell occupations `n^sigma` summed directly over `c.points`
     /// with no point-group or time-reversal averaging; for full-BZ propagations where an external
     /// field breaks time reversal (such as the moved-basis `k + A` mesh).
-    pub fn raw_occupations(&self, c: &Crystal, matrices: &[StoredMatrix]) -> Result<Vec<Vec<C64>>> {
+    pub fn raw_occupations<R: PeriodicReal, M: MatrixSource<R>>(
+        &self,
+        c: &Crystal<R>,
+        matrices: &[M],
+    ) -> Result<Vec<Vec<Complex<R>>>> {
+        type Mat<R> = DMatrix<Complex<R>>;
         let (ctx, nk, k) = (&c.context, c.points.len(), self.shells.len());
+        let czero = Complex::new(R::ZERO, R::ZERO);
         let widest = self
             .shells
             .iter()
@@ -673,26 +725,26 @@ impl Spec {
         let _work = ctx.reserve(product(&[
             c.bands(),
             widest,
-            16,
+            size_of::<Complex<R>>(),
             if c.spinor { 12 } else { 6 },
         ])?)?;
         let mut out = if self.projector == Projector::Orthonormal {
             self.raw_occupations_orthonormal(c, matrices)?
         } else if c.spinor {
-            let mut projected: Vec<[Matrix; 4]> = self
+            let mut projected: Vec<[Mat<R>; 4]> = self
                 .shells
                 .iter()
                 .map(|s| {
-                    std::array::from_fn(|_| Matrix::zeros(s.projectors.len(), s.projectors.len()))
+                    std::array::from_fn(|_| Mat::<R>::zeros(s.projectors.len(), s.projectors.len()))
                 })
                 .collect();
             for (index, data) in c.points.iter().enumerate() {
                 let d = matrices[index].matrix(ctx)?;
                 for (shell, blocks) in self.shells.iter().zip(&mut projected) {
-                    let columns = Matrix::from_fn(c.m, shell.projectors.len(), |a, b| {
+                    let columns = Mat::<R>::from_fn(c.m, shell.projectors.len(), |a, b| {
                         data.projections[(a, shell.projectors[b])]
                     });
-                    let weight = C64::new(data.weight, 0.);
+                    let weight = Complex::new(data.weight, R::ZERO);
                     for st in 0..4 {
                         let (s, t) = (st / 2, st % 2);
                         let sub = d.view((s * c.m, t * c.m), (c.m, c.m));
@@ -704,7 +756,7 @@ impl Spec {
             for (shell, blocks) in self.shells.iter().zip(&projected) {
                 let p = shell.size();
                 let dim = 2 * p;
-                let mut flat = vec![C64::default(); dim * dim];
+                let mut flat = vec![czero; dim * dim];
                 for st in 0..4 {
                     let (s, t) = (st / 2, st % 2);
                     let n_st = shell::occupation(shell.l, &shell.weights, &blocks[st])?;
@@ -720,19 +772,20 @@ impl Spec {
         } else {
             let mut col_out = Vec::with_capacity(c.spins * k);
             for spin in 0..c.spins {
-                let mut projected: Vec<Matrix> = self
+                let mut projected: Vec<Mat<R>> = self
                     .shells
                     .iter()
-                    .map(|s| Matrix::zeros(s.projectors.len(), s.projectors.len()))
+                    .map(|s| Mat::<R>::zeros(s.projectors.len(), s.projectors.len()))
                     .collect();
                 for (index, data) in c.points.iter().enumerate() {
                     let d = matrices[spin * nk + index].matrix(ctx)?;
                     for (shell, sum) in self.shells.iter().zip(&mut projected) {
-                        let columns = Matrix::from_fn(c.m, shell.projectors.len(), |a, b| {
+                        let columns = Mat::<R>::from_fn(c.m, shell.projectors.len(), |a, b| {
                             data.projections[(a, shell.projectors[b])]
                         });
                         // The restricted density holds both spins: each channel gets half.
-                        let weight = C64::new(data.weight / c.degeneracy(), 0.);
+                        let weight =
+                            Complex::new(data.weight / R::constant(c.degeneracy()), R::ZERO);
                         *sum += columns.adjoint() * (&*d * &columns) * weight;
                     }
                 }
@@ -744,19 +797,26 @@ impl Spec {
             }
             col_out
         };
+        let half = R::constant(0.5);
         for matrix in &mut out {
             let p = (matrix.len() as f64).sqrt().round() as usize;
             let raw = matrix.clone();
             for (i, to) in matrix.iter_mut().enumerate() {
-                *to = 0.5 * (raw[i] + raw[(i % p) * p + i / p].conj());
+                let sum = raw[i] + raw[(i % p) * p + i / p].conj();
+                *to = Complex::new(half * sum.re, half * sum.im);
             }
         }
         Ok(out)
     }
-    fn evaluate(&self, c: &Crystal, n: &[Vec<C64>], shell: usize) -> Result<model::Evaluation> {
+    fn evaluate<R: Real>(
+        &self,
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
+        shell: usize,
+    ) -> Result<model::Evaluation<R>> {
         let k = self.shells.len();
         let s = &self.shells[shell];
-        let (spin, channels): (_, Vec<&[C64]>) = if c.spins == 1 {
+        let (spin, channels): (_, Vec<&[Complex<R>]>) = if c.spins == 1 {
             (Spin::Restricted, vec![&n[shell]])
         } else {
             (Spin::Unrestricted, vec![&n[shell], &n[k + shell]])
@@ -775,12 +835,12 @@ impl Spec {
             ),
         }
     }
-    fn evaluate_spinor(
+    fn evaluate_spinor<R: Real>(
         &self,
-        c: &Crystal,
-        n: &[Vec<C64>],
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
         shell: usize,
-    ) -> Result<spinor_model::Evaluation> {
+    ) -> Result<spinor_model::Evaluation<R>> {
         let s = &self.shells[shell];
         let layout = SpinorLayout::new(s.l, false)?;
         let occ = SpinorOcc::new(&c.context, layout, &n[shell])?;
@@ -793,11 +853,14 @@ impl Spec {
         }
     }
     /// `E_U` (Hartree) of the occupations `n`.
-    pub fn energy(&self, c: &Crystal, n: &[Vec<C64>]) -> Result<f64> {
-        Ok(self.shell_energies(c, n)?.iter().sum())
+    pub fn energy<R: Real>(&self, c: &Crystal<R>, n: &[Vec<Complex<R>>]) -> Result<R> {
+        Ok(self
+            .shell_energies(c, n)?
+            .iter()
+            .fold(-R::ZERO, |sum, x| sum + *x))
     }
     /// `E_U` (Hartree) of each shell, in table order; their sum is [`Spec::energy`].
-    pub fn shell_energies(&self, c: &Crystal, n: &[Vec<C64>]) -> Result<Vec<f64>> {
+    pub fn shell_energies<R: Real>(&self, c: &Crystal<R>, n: &[Vec<Complex<R>>]) -> Result<Vec<R>> {
         if c.spinor {
             return (0..self.shells.len())
                 .map(|shell| Ok(self.evaluate_spinor(c, n, shell)?.energy))
@@ -809,9 +872,14 @@ impl Spec {
     }
     /// The `p x p` operator `O^sigma = sum_shells W V^sigma W^T` per spin channel, or a single
     /// spin-major `2p x 2p` operator for a spinor crystal.
-    pub fn operators(&self, c: &Crystal, n: &[Vec<C64>]) -> Result<Vec<Matrix>> {
+    pub fn operators<R: Real>(
+        &self,
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
+    ) -> Result<Vec<DMatrix<Complex<R>>>> {
+        type Mat<R> = DMatrix<Complex<R>>;
         if c.spinor {
-            let mut op = Matrix::zeros(2 * c.p, 2 * c.p);
+            let mut op = Mat::<R>::zeros(2 * c.p, 2 * c.p);
             for (index, shell) in self.shells.iter().enumerate() {
                 let evaluation = self.evaluate_spinor(c, n, index)?;
                 let (p, w) = (shell.size(), shell.weights.len());
@@ -825,7 +893,7 @@ impl Spec {
                                 op[(
                                     s * c.p + shell.projectors[a * w + i],
                                     t * c.p + shell.projectors[b * w + j],
-                                )] += val * (shell.weights[i] * shell.weights[j]);
+                                )] += val * R::constant(shell.weights[i] * shell.weights[j]);
                             }
                         }
                     }
@@ -833,7 +901,7 @@ impl Spec {
             }
             return Ok(vec![op]);
         }
-        let mut out: Vec<Matrix> = (0..c.spins).map(|_| Matrix::zeros(c.p, c.p)).collect();
+        let mut out: Vec<Mat<R>> = (0..c.spins).map(|_| Mat::<R>::zeros(c.p, c.p)).collect();
         for (index, shell) in self.shells.iter().enumerate() {
             let evaluation = self.evaluate(c, n, index)?;
             let (p, w) = (shell.size(), shell.weights.len());
@@ -842,7 +910,7 @@ impl Spec {
                 for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
                     for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
                         operator[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
-                            v[a * p + b] * (shell.weights[i] * shell.weights[j]);
+                            v[a * p + b] * R::constant(shell.weights[i] * shell.weights[j]);
                     }
                 }
             }
@@ -850,21 +918,23 @@ impl Spec {
         Ok(out)
     }
 
-    fn raw_occupations_orthonormal(
+    fn raw_occupations_orthonormal<R: PeriodicReal, M: MatrixSource<R>>(
         &self,
-        c: &Crystal,
-        matrices: &[StoredMatrix],
-    ) -> Result<Vec<Vec<C64>>> {
+        c: &Crystal<R>,
+        matrices: &[M],
+    ) -> Result<Vec<Vec<Complex<R>>>> {
+        type Mat<R> = DMatrix<Complex<R>>;
         let (ctx, nk, k) = (&c.context, c.points.len(), self.shells.len());
+        let czero = Complex::new(R::ZERO, R::ZERO);
         if c.spinor {
-            let mut accum: Vec<[Matrix; 4]> = self
+            let mut accum: Vec<[Mat<R>; 4]> = self
                 .shells
                 .iter()
-                .map(|s| std::array::from_fn(|_| Matrix::zeros(s.size(), s.size())))
+                .map(|s| std::array::from_fn(|_| Mat::<R>::zeros(s.size(), s.size())))
                 .collect();
             for (index, data) in c.points.iter().enumerate() {
                 let d = matrices[index].matrix(ctx)?;
-                let weight = C64::new(data.weight, 0.);
+                let weight = Complex::new(data.weight, R::ZERO);
                 for (shell, blocks) in self.shells.iter().zip(&mut accum) {
                     let q_raw = Self::shell_q_raw(shell, &data.projections);
                     let metric = Self::shell_metric(shell, data)?;
@@ -880,7 +950,7 @@ impl Spec {
             for (shell, blocks) in self.shells.iter().zip(&accum) {
                 let p = shell.size();
                 let dim = 2 * p;
-                let mut flat = vec![C64::default(); dim * dim];
+                let mut flat = vec![czero; dim * dim];
                 for st in 0..4 {
                     let (s, t) = (st / 2, st % 2);
                     for a in 0..p {
@@ -895,14 +965,14 @@ impl Spec {
         }
         let mut col_out = Vec::with_capacity(c.spins * k);
         for spin in 0..c.spins {
-            let mut accum: Vec<Matrix> = self
+            let mut accum: Vec<Mat<R>> = self
                 .shells
                 .iter()
-                .map(|s| Matrix::zeros(s.size(), s.size()))
+                .map(|s| Mat::<R>::zeros(s.size(), s.size()))
                 .collect();
             for (index, data) in c.points.iter().enumerate() {
                 let d = matrices[spin * nk + index].matrix(ctx)?;
-                let weight = C64::new(data.weight / c.degeneracy(), 0.);
+                let weight = Complex::new(data.weight / R::constant(c.degeneracy()), R::ZERO);
                 for (shell, sum) in self.shells.iter().zip(&mut accum) {
                     let q_raw = Self::shell_q_raw(shell, &data.projections);
                     let metric = Self::shell_metric(shell, data)?;
@@ -921,19 +991,24 @@ impl Spec {
     /// Per-k-point `+U` projector operators `O^sigma(k)` (`[spin][k]`) for
     /// `Projector::Orthonormal`: `W (M(k)^{-1/2} V^sigma M(k)^{-1/2}) W^T`. For `Projector::Raw`,
     /// every k-point shares the k-independent `self.operators(c, n)`.
-    pub fn operators_per_k(&self, c: &Crystal, n: &[Vec<C64>]) -> Result<Vec<Vec<Matrix>>> {
+    pub fn operators_per_k<R: Real>(
+        &self,
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
+    ) -> Result<Vec<Vec<DMatrix<Complex<R>>>>> {
+        type Mat<R> = DMatrix<Complex<R>>;
         let nk = c.points.len();
         if self.projector == Projector::Raw {
             let base = self.operators(c, n)?;
             return Ok(base.into_iter().map(|o| vec![o; nk]).collect());
         }
         if c.spinor {
-            let evals: Vec<spinor_model::Evaluation> = (0..self.shells.len())
+            let evals: Vec<spinor_model::Evaluation<R>> = (0..self.shells.len())
                 .map(|i| self.evaluate_spinor(c, n, i))
                 .collect::<Result<Vec<_>>>()?;
             let mut per_k = Vec::with_capacity(nk);
             for point in &c.points {
-                let mut op = Matrix::zeros(2 * c.p, 2 * c.p);
+                let mut op = Mat::<R>::zeros(2 * c.p, 2 * c.p);
                 for (index, shell) in self.shells.iter().enumerate() {
                     let metric = Self::shell_metric(shell, point)?;
                     let (p, w) = (shell.size(), shell.weights.len());
@@ -941,7 +1016,7 @@ impl Spec {
                     let v_slice = evals[index].potential.as_slice();
                     for s in 0..2 {
                         for t in 0..2 {
-                            let v_st = Matrix::from_fn(p, p, |a, b| {
+                            let v_st = Mat::<R>::from_fn(p, p, |a, b| {
                                 v_slice[(s * p + a) * d + (t * p + b)]
                             });
                             let v_eff = &metric.inv_sqrt * &v_st * &metric.inv_sqrt;
@@ -951,7 +1026,7 @@ impl Spec {
                                     op[(
                                         s * c.p + shell.projectors[a * w + i],
                                         t * c.p + shell.projectors[b * w + j],
-                                    )] += val * (shell.weights[i] * shell.weights[j]);
+                                    )] += val * R::constant(shell.weights[i] * shell.weights[j]);
                                 }
                             }
                         }
@@ -961,11 +1036,11 @@ impl Spec {
             }
             return Ok(vec![per_k]);
         }
-        let evals: Vec<model::Evaluation> = (0..self.shells.len())
+        let evals: Vec<model::Evaluation<R>> = (0..self.shells.len())
             .map(|i| self.evaluate(c, n, i))
             .collect::<Result<Vec<_>>>()?;
-        let mut out: Vec<Vec<Matrix>> = (0..c.spins)
-            .map(|_| (0..nk).map(|_| Matrix::zeros(c.p, c.p)).collect())
+        let mut out: Vec<Vec<Mat<R>>> = (0..c.spins)
+            .map(|_| (0..nk).map(|_| Mat::<R>::zeros(c.p, c.p)).collect())
             .collect();
         for (k_idx, point) in c.points.iter().enumerate() {
             for (index, shell) in self.shells.iter().enumerate() {
@@ -973,14 +1048,14 @@ impl Spec {
                 let (p, w) = (shell.size(), shell.weights.len());
                 for (spin, spin_ops) in out.iter_mut().enumerate() {
                     let v_slice = evals[index].potentials[spin].as_slice();
-                    let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+                    let v_mat = Mat::<R>::from_fn(p, p, |a, b| v_slice[a * p + b]);
                     let v_eff = &metric.inv_sqrt * &v_mat * &metric.inv_sqrt;
                     let operator = &mut spin_ops[k_idx];
                     for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
                         let val = v_eff[(a, b)];
                         for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
                             operator[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
-                                val * (shell.weights[i] * shell.weights[j]);
+                                val * R::constant(shell.weights[i] * shell.weights[j]);
                         }
                     }
                 }
@@ -991,21 +1066,22 @@ impl Spec {
 
     /// Operator `O_eff(k)` at an arbitrary k-point given its projections `C(k)` and Löwdin matrix
     /// `X(k)` (for `optics/momentum.rs` and band/frame postprocessing).
-    pub fn operator_at_matrices(
+    pub fn operator_at_matrices<R: Real>(
         &self,
-        c: &Crystal,
-        n: &[Vec<C64>],
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
         spin: usize,
-        projections: &Matrix,
-        lowdin: &Matrix,
-    ) -> Result<Matrix> {
+        projections: &DMatrix<Complex<R>>,
+        lowdin: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
+        type Matrix<R> = DMatrix<Complex<R>>;
         if self.projector == Projector::Raw {
             let ops = self.operators(c, n)?;
             let idx = if c.spinor { 0 } else { spin };
             return Ok(ops[idx].clone());
         }
         if c.spinor {
-            let mut op = Matrix::zeros(2 * c.p, 2 * c.p);
+            let mut op = Matrix::<R>::zeros(2 * c.p, 2 * c.p);
             for (index, shell) in self.shells.iter().enumerate() {
                 let metric = Self::shell_metric_from_matrices(shell, projections, lowdin)?;
                 let eval = self.evaluate_spinor(c, n, index)?;
@@ -1014,8 +1090,9 @@ impl Spec {
                 let v_slice = eval.potential.as_slice();
                 for s in 0..2 {
                     for t in 0..2 {
-                        let v_st =
-                            Matrix::from_fn(p, p, |a, b| v_slice[(s * p + a) * d + (t * p + b)]);
+                        let v_st = Matrix::<R>::from_fn(p, p, |a, b| {
+                            v_slice[(s * p + a) * d + (t * p + b)]
+                        });
                         let v_eff = &metric.inv_sqrt * &v_st * &metric.inv_sqrt;
                         for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
                             let val = v_eff[(a, b)];
@@ -1023,7 +1100,7 @@ impl Spec {
                                 op[(
                                     s * c.p + shell.projectors[a * w + i],
                                     t * c.p + shell.projectors[b * w + j],
-                                )] += val * (shell.weights[i] * shell.weights[j]);
+                                )] += val * R::constant(shell.weights[i] * shell.weights[j]);
                             }
                         }
                     }
@@ -1031,19 +1108,19 @@ impl Spec {
             }
             return Ok(op);
         }
-        let mut operator = Matrix::zeros(c.p, c.p);
+        let mut operator = Matrix::<R>::zeros(c.p, c.p);
         for (index, shell) in self.shells.iter().enumerate() {
             let metric = Self::shell_metric_from_matrices(shell, projections, lowdin)?;
             let eval = self.evaluate(c, n, index)?;
             let (p, w) = (shell.size(), shell.weights.len());
             let v_slice = eval.potentials[spin].as_slice();
-            let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+            let v_mat = Matrix::<R>::from_fn(p, p, |a, b| v_slice[a * p + b]);
             let v_eff = &metric.inv_sqrt * &v_mat * &metric.inv_sqrt;
             for (a, b) in (0..p).flat_map(|a| (0..p).map(move |b| (a, b))) {
                 let val = v_eff[(a, b)];
                 for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
                     operator[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
-                        val * (shell.weights[i] * shell.weights[j]);
+                        val * R::constant(shell.weights[i] * shell.weights[j]);
                 }
             }
         }
@@ -1052,16 +1129,16 @@ impl Spec {
 
     /// Exact per-(spin, k) derivative data (`o_eff`, `z_metric`, `dw_metric`) for crystal forces
     /// and crystal stress when `self.projector == Projector::Orthonormal`.
-    pub fn orthonormal_gradient_terms(
+    pub fn orthonormal_gradient_terms<R: Real>(
         &self,
-        c: &Crystal,
-        n: &[Vec<C64>],
-        state: &crate::gradient::State,
-    ) -> Result<crate::gradient::OrthonormalHubbard> {
+        c: &Crystal<R>,
+        n: &[Vec<Complex<R>>],
+        state: &crate::gradient::State<R>,
+    ) -> Result<crate::gradient::OrthonormalHubbard<R>> {
         let nk = c.points.len();
         let operators = self.operators_per_k(c, n)?;
         if c.spinor {
-            let evals: Vec<spinor_model::Evaluation> = (0..self.shells.len())
+            let evals: Vec<spinor_model::Evaluation<R>> = (0..self.shells.len())
                 .map(|i| self.evaluate_spinor(c, n, i))
                 .collect::<Result<Vec<_>>>()?;
             let mut z_k = Vec::with_capacity(nk);
@@ -1069,8 +1146,8 @@ impl Spec {
             for (k_idx, point) in c.points.iter().enumerate() {
                 let d_full = state.bands[0][k_idx].density();
                 let s_inv = &point.lowdin * point.lowdin.adjoint();
-                let mut o_k_scalar = Matrix::zeros(c.p, c.p);
-                let mut dw_scalar = Matrix::zeros(c.m, c.m);
+                let mut o_k_scalar = DMatrix::<Complex<R>>::zeros(c.p, c.p);
+                let mut dw_scalar = DMatrix::<Complex<R>>::zeros(c.m, c.m);
                 for (index, shell) in self.shells.iter().enumerate() {
                     let metric = Self::shell_metric(shell, point)?;
                     let q_raw = Self::shell_q_raw(shell, &point.projections);
@@ -1078,10 +1155,10 @@ impl Spec {
                     let (p, w) = (shell.size(), shell.weights.len());
                     let d = 2 * p;
                     let v_slice = evals[index].potential.as_slice();
-                    let mut a_mat = Matrix::zeros(p, p);
+                    let mut a_mat = DMatrix::<Complex<R>>::zeros(p, p);
                     for s in 0..2 {
                         for t in 0..2 {
-                            let v_st = Matrix::from_fn(p, p, |a, b| {
+                            let v_st = DMatrix::<Complex<R>>::from_fn(p, p, |a, b| {
                                 v_slice[(s * p + a) * d + (t * p + b)]
                             });
                             let d_ts = d_full.view((t * c.m, s * c.m), (c.m, c.m));
@@ -1096,16 +1173,16 @@ impl Spec {
                         for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
                             o_k_scalar
                                 [(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
-                                val * (shell.weights[i] * shell.weights[j]);
+                                val * R::constant(shell.weights[i] * shell.weights[j]);
                         }
                     }
                     let y = &s_inv * &q_raw;
                     dw_scalar += &y * &k_mat * y.adjoint();
                 }
                 let z_scalar = -(&o_k_scalar * point.projections.adjoint() * &s_inv);
-                let mut z_2 = Matrix::zeros(2 * c.p, 2 * c.m);
-                let mut dw_2 = Matrix::zeros(2 * c.m, 2 * c.m);
-                let half = C64::new(0.5, 0.0);
+                let mut z_2 = DMatrix::<Complex<R>>::zeros(2 * c.p, 2 * c.m);
+                let mut dw_2 = DMatrix::<Complex<R>>::zeros(2 * c.m, 2 * c.m);
+                let half = Complex::new(R::constant(0.5), R::ZERO);
                 for s in 0..2 {
                     z_2.view_mut((s * c.p, s * c.m), (c.p, c.m))
                         .copy_from(&(&z_scalar * half));
@@ -1121,7 +1198,7 @@ impl Spec {
                 dw_metric: vec![dw_k],
             });
         }
-        let evals: Vec<model::Evaluation> = (0..self.shells.len())
+        let evals: Vec<model::Evaluation<R>> = (0..self.shells.len())
             .map(|i| self.evaluate(c, n, i))
             .collect::<Result<Vec<_>>>()?;
         let mut z_all = Vec::with_capacity(c.spins);
@@ -1132,15 +1209,15 @@ impl Spec {
             for (k_idx, point) in c.points.iter().enumerate() {
                 let d_mat = state.bands[spin][k_idx].density();
                 let s_inv = &point.lowdin * point.lowdin.adjoint();
-                let mut o_k = Matrix::zeros(c.p, c.p);
-                let mut dw = Matrix::zeros(c.m, c.m);
+                let mut o_k = DMatrix::<Complex<R>>::zeros(c.p, c.p);
+                let mut dw = DMatrix::<Complex<R>>::zeros(c.m, c.m);
                 for (index, shell) in self.shells.iter().enumerate() {
                     let metric = Self::shell_metric(shell, point)?;
                     let q_raw = Self::shell_q_raw(shell, &point.projections);
                     let q_eff = &q_raw * &metric.inv_sqrt;
                     let (p, w) = (shell.size(), shell.weights.len());
                     let v_slice = evals[index].potentials[spin].as_slice();
-                    let v_mat = Matrix::from_fn(p, p, |a, b| v_slice[a * p + b]);
+                    let v_mat = DMatrix::<Complex<R>>::from_fn(p, p, |a, b| v_slice[a * p + b]);
                     let n_k = q_eff.adjoint() * (&d_mat * &q_eff);
                     let a_mat = &v_mat * &n_k * &metric.sqrt;
                     let b_mat = &a_mat + a_mat.adjoint();
@@ -1149,7 +1226,7 @@ impl Spec {
                         let val = k_mat[(a, b)];
                         for (i, j) in (0..w).flat_map(|i| (0..w).map(move |j| (i, j))) {
                             o_k[(shell.projectors[a * w + i], shell.projectors[b * w + j])] +=
-                                val * (shell.weights[i] * shell.weights[j]);
+                                val * R::constant(shell.weights[i] * shell.weights[j]);
                         }
                     }
                     let y = &s_inv * &q_raw;
@@ -1168,7 +1245,11 @@ impl Spec {
             dw_metric: dw_all,
         })
     }
-    pub fn report(&self, occupations: Vec<Vec<C64>>, operators: Vec<Matrix>) -> Report {
+    pub fn report<R: Real>(
+        &self,
+        occupations: Vec<Vec<Complex<R>>>,
+        operators: Vec<DMatrix<Complex<R>>>,
+    ) -> Report<R> {
         Report {
             shells: self.shells.len(),
             occupations,
@@ -1434,18 +1515,20 @@ impl OpticalKernel {
 }
 
 /// The occupations as one vector, for the mixer.
-pub fn flatten(n: &[Vec<C64>]) -> Vec<C64> {
+pub fn flatten<R: Real>(n: &[Vec<Complex<R>>]) -> Vec<Complex<R>> {
     n.iter().flatten().copied().collect()
 }
 
 /// Inverse of [`flatten`]; the matrices are made exactly Hermitian.
-pub fn restore(n: &mut [Vec<C64>], flat: &[C64]) {
+pub fn restore<R: Real>(n: &mut [Vec<Complex<R>>], flat: &[Complex<R>]) {
+    let half = R::constant(0.5);
     let mut at = 0;
     for matrix in n.iter_mut() {
         let p = (matrix.len() as f64).sqrt().round() as usize;
         let raw = &flat[at..at + p * p];
         for (i, to) in matrix.iter_mut().enumerate() {
-            *to = 0.5 * (raw[i] + raw[(i % p) * p + i / p].conj());
+            let sum = raw[i] + raw[(i % p) * p + i / p].conj();
+            *to = Complex::new(half * sum.re, half * sum.im);
         }
         at += p * p;
     }

@@ -14,8 +14,9 @@ use super::{
     radial::{local_slope, potential_slope, radial_gradient},
     Occupied,
 };
-use crate::MolecularIntegrals;
+use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_math::{product, spline::Cubic, storage::SampleBlocks, Result};
+use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 use mandacaru_paw::{
     multipole::shape_at, multipole::shape_potential_at, onecenter_radial::long_range_shape_spline,
 };
@@ -25,16 +26,21 @@ use std::sync::Arc;
 /// One compensation multipole `(l, m)` of an atom and its `p x p` block. A
 /// screened channel carries the spline of the potential's long-range part and
 /// has the short-range potential (bare minus long range) of a screened hybrid.
-pub(super) struct Channel<'a> {
+///
+/// The setup's tables (the block, the radius, the potential) are float64 and the field a channel
+/// evaluates is geometry, so it is float64 too; `lifted` is the block as the calculation's scalar
+/// reads it, rounded once.
+pub(super) struct Channel<'a, R: MolecularReal = f64> {
     pub atom: usize,
     pub l: usize,
     pub m: i32,
     pub radius: f64,
     pub block: &'a DMatrix<f64>,
+    pub lifted: DMatrix<R>,
     pub long_range: Option<Arc<Cubic>>,
 }
 /// The channels in the order the setup assembles its multipoles.
-pub(super) fn channels(setup: &Setup) -> Vec<Channel<'_>> {
+pub(super) fn channels<R: MolecularReal>(setup: &Setup) -> Vec<Channel<'_, R>> {
     let mut out = Vec::new();
     for (atom, &s) in setup.atoms.iter().enumerate() {
         for Multipole { l, m, block } in &setup.species_terms[s].multipoles {
@@ -44,6 +50,7 @@ pub(super) fn channels(setup: &Setup) -> Vec<Channel<'_>> {
                 m: *m,
                 radius: setup.species[s].compensation_radius,
                 block,
+                lifted: block.map(R::constant),
                 long_range: None,
             });
         }
@@ -51,11 +58,11 @@ pub(super) fn channels(setup: &Setup) -> Vec<Channel<'_>> {
     out
 }
 /// The channels of a screened hybrid: the shape potentials under `erfc(omega r) / r`.
-pub(super) fn screened_channels<'a>(
+pub(super) fn screened_channels<'a, R: MolecularReal>(
     setup: &'a Setup,
-    integrals: &MolecularIntegrals,
+    integrals: &MolecularIntegrals<R>,
     omega: f64,
-) -> Result<Vec<Channel<'a>>> {
+) -> Result<Vec<Channel<'a, R>>> {
     let mut out = channels(setup);
     let positions = integrals.geometry.positions();
     // The table reaches the farthest grid point of any atom, as the setup's own
@@ -98,7 +105,7 @@ pub(super) fn screened_channels<'a>(
     }
     Ok(out)
 }
-impl Channel<'_> {
+impl<R: MolecularReal> Channel<'_, R> {
     /// `(value, slope)` of the radial potential at `r`.
     fn radial(&self, r: f64) -> (f64, f64) {
         let (value, slope) = potential_slope(r, self.radius, self.l);
@@ -127,55 +134,63 @@ impl Channel<'_> {
 }
 
 /// Moments and pair quadratures of the occupied orbitals.
-pub(super) struct Moments {
+pub(super) struct Moments<R: MolecularReal = f64> {
     /// `q[A]`: the moment of multipole `A` in the projections of all orbitals.
-    pub q: Vec<f64>,
+    pub q: Vec<R>,
     /// `w[A]`: the moment of the grid density with the potential of `A`.
-    pub w: Vec<f64>,
+    pub w: Vec<R>,
     /// `xq[(A * n + i) * n + j]`: the matrix element of `A` between the
     /// projections of orbitals `i` and `j`.
-    pub xq: Vec<f64>,
+    pub xq: Vec<R>,
     /// The same element of the grid pair density (exchange only, else empty).
-    pub xw: Vec<f64>,
+    pub xw: Vec<R>,
     /// The symmetrized Coulomb coupling of two multipoles.
-    pub usym: DMatrix<f64>,
-    pub ionic: Vec<f64>,
+    pub usym: DMatrix<R>,
+    pub ionic: Vec<R>,
 }
-impl Moments {
+impl<R: MolecularReal> Moments<R> {
     pub fn n(&self) -> usize {
         self.q.len()
     }
 }
 
 /// Orbital `i`'s projection onto the projectors of the atom of multipole `A`.
-pub(super) fn matrix_element(
-    channel: &Channel<'_>,
-    left: &DVector<f64>,
-    right: &DVector<f64>,
-) -> f64 {
-    left.dot(&(channel.block * right))
+pub(super) fn matrix_element<R: MolecularReal>(
+    channel: &Channel<'_, R>,
+    left: &DVector<R>,
+    right: &DVector<R>,
+) -> R {
+    left.dot(&(&channel.lifted * right))
 }
 
 /// The field of multipole `A` on the grid, without the volume element.
-pub(super) fn grid_field(integrals: &MolecularIntegrals, channel: &Channel<'_>, out: &mut [f64]) {
+pub(super) fn grid_field<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channel: &Channel<'_, R>,
+    out: &mut [R],
+) {
     let center = integrals.geometry.positions()[channel.atom];
     for (k, value) in out.iter_mut().enumerate() {
         let point = integrals.grid.point(k);
-        *value = channel.field(std::array::from_fn(|i| point[i] - center[i]));
+        *value = R::constant(channel.field(std::array::from_fn(|i| point[i] - center[i])));
     }
 }
 
 /// The Coulomb coupling `U` of two multipoles (the setup's electrostatic matrix) and the local
 /// potentials `ionic` of the other atoms in a compensation sphere: `electrostatics` when the
-/// caller has them (see [`moments`]), else evaluated on the compensation spheres.
-pub(super) fn coupling(
+/// caller has them (see [`moments`]), else evaluated on the compensation spheres. Both are the
+/// setup's geometry (tables and quadrature, float64), rounded once to the calculation's scalar.
+pub(super) fn coupling<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
     electrostatics: Option<(&DMatrix<f64>, &[f64])>,
-) -> Result<(DMatrix<f64>, Vec<f64>)> {
+) -> Result<(DMatrix<R>, Vec<R>)> {
     if let Some((u, ionic)) = electrostatics {
-        return Ok((u.clone(), ionic.to_vec()));
+        return Ok((
+            u.map(R::constant),
+            ionic.iter().map(|&v| R::constant(v)).collect(),
+        ));
     }
     let nch = channels.len();
     let positions = integrals.geometry.positions();
@@ -224,36 +239,45 @@ pub(super) fn coupling(
             },
         )?;
     }
-    Ok((u, ionic))
+    Ok((
+        u.map(R::constant),
+        ionic.into_iter().map(R::constant).collect(),
+    ))
 }
 
 /// `electrostatics` is the setup's own `(U, ionic)` for these `channels`, when the caller has it:
 /// the bare channels may pass the calculation's cached matrices, while screened channels
 /// (`screened_channels`) pass `None`, because a cached matrix holds the bare `1/r` coupling,
 /// not the `erfc(omega r)/r` one.
-pub(super) fn moments(
+pub(super) fn moments<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
     electrostatics: Option<(&DMatrix<f64>, &[f64])>,
-    (occupied, projected): (&[Occupied], &[Vec<DVector<f64>>]),
-    (psi, rho, hf): (&[f64], &[f64], bool),
-) -> Result<Moments> {
+    (occupied, projected): (&[Occupied<R>], &[Vec<DVector<R>>]),
+    (psi, rho, hf): (&[R], &[R], bool),
+) -> Result<Moments<R>> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let nocc = occupied.len();
     let nch = channels.len();
-    let _memory = ctx.reserve(product(&[nch.max(1), nocc.max(1), nocc.max(1), 8, 2])?)?;
-    let mut q = vec![0.; nch];
-    let mut w = vec![0.; nch];
-    let mut xq = vec![0.; nch * nocc * nocc];
+    let _memory = ctx.reserve(product(&[
+        nch.max(1),
+        nocc.max(1),
+        nocc.max(1),
+        std::mem::size_of::<R>(),
+        2,
+    ])?)?;
+    let mut q = vec![R::ZERO; nch];
+    let mut w = vec![R::ZERO; nch];
+    let mut xq = vec![R::ZERO; nch * nocc * nocc];
     let mut xw = if hf {
-        vec![0.; nch * nocc * nocc]
+        vec![R::ZERO; nch * nocc * nocc]
     } else {
         Vec::new()
     };
-    let mut field = ctx.allocate::<f64>(n)?;
+    let mut field = ctx.allocate::<R>(n)?;
     for (a, channel) in channels.iter().enumerate() {
         for i in 0..nocc {
             for j in 0..nocc {
@@ -266,12 +290,7 @@ pub(super) fn moments(
             q[a] += occupied[i].weight * xq[(a * nocc + i) * nocc + i];
         }
         grid_field(integrals, channel, field.as_mut_slice());
-        w[a] = dv
-            * rho
-                .iter()
-                .zip(field.as_slice())
-                .map(|(r, f)| r * f)
-                .sum::<f64>();
+        w[a] = dv * chunked_sum(rho.iter().zip(field.as_slice()).map(|(r, f)| *r * *f));
         if hf {
             for i in 0..nocc {
                 for j in 0..=i {
@@ -279,9 +298,9 @@ pub(super) fn moments(
                         continue;
                     }
                     let value = dv
-                        * (0..n)
-                            .map(|k| psi[i * n + k] * psi[j * n + k] * field.as_slice()[k])
-                            .sum::<f64>();
+                        * chunked_sum(
+                            (0..n).map(|k| psi[i * n + k] * psi[j * n + k] * field.as_slice()[k]),
+                        );
                     xw[(a * nocc + i) * nocc + j] = value;
                     xw[(a * nocc + j) * nocc + i] = value;
                 }
@@ -289,7 +308,7 @@ pub(super) fn moments(
         }
     }
     let (u, ionic) = coupling(setup, integrals, channels, electrostatics)?;
-    let usym = (&u + u.transpose()) * 0.5;
+    let usym = (&u + u.transpose()) * R::constant(0.5);
     Ok(Moments {
         q,
         w,
@@ -302,17 +321,22 @@ pub(super) fn moments(
 
 /// Weights of the pair quadratures in the gradient: `energy[A][B] =
 /// d E / d u_AB` of the Coulomb form (`coulomb`) and of the exchange form.
-pub(super) struct PairWeights {
-    pub coulomb: DMatrix<f64>,
-    pub exchange: DMatrix<f64>,
+pub(super) struct PairWeights<R: MolecularReal = f64> {
+    pub coulomb: DMatrix<R>,
+    pub exchange: DMatrix<R>,
 }
-pub(super) fn pair_weights(moments: &Moments, occupied: &[Occupied], hf: bool) -> PairWeights {
+pub(super) fn pair_weights<R: MolecularReal>(
+    moments: &Moments<R>,
+    occupied: &[Occupied<R>],
+    hf: bool,
+) -> PairWeights<R> {
     let nch = moments.n();
     let nocc = occupied.len();
-    let coulomb = DMatrix::from_fn(nch, nch, |a, b| 0.5 * moments.q[a] * moments.q[b]);
+    let half = R::constant(0.5);
+    let coulomb = DMatrix::from_fn(nch, nch, |a, b| half * moments.q[a] * moments.q[b]);
     let exchange = if hf {
         DMatrix::from_fn(nch, nch, |a, b| {
-            let mut sum = 0.;
+            let mut sum = R::ZERO;
             for i in 0..nocc {
                 for j in 0..nocc {
                     if occupied[i].spin == occupied[j].spin {
@@ -322,7 +346,7 @@ pub(super) fn pair_weights(moments: &Moments, occupied: &[Occupied], hf: bool) -
                     }
                 }
             }
-            -0.5 * sum
+            -half * sum
         })
     } else {
         DMatrix::zeros(nch, nch)
@@ -333,19 +357,19 @@ pub(super) fn pair_weights(moments: &Moments, occupied: &[Occupied], hf: bool) -
 /// `d E / d u` contracted with the derivative of the quadrature: the force on
 /// every atom from one weight matrix. Points of the sphere of atom `b` move
 /// with `b`, so a multipole on `b` does not move relative to its own sphere.
-pub(super) fn electrostatic_force(
+pub(super) fn electrostatic_force<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-    weights: &DMatrix<f64>,
-) -> Result<Vec<f64>> {
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+    weights: &DMatrix<R>,
+) -> Result<Vec<R>> {
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
 
-    let compute_atom = |b: usize| -> Result<Vec<f64>> {
+    let compute_atom = |b: usize| -> Result<Vec<R>> {
         let s = setup.atoms[b];
         let radius = setup.species[s].compensation_radius;
-        let mut force = vec![0.; 3 * positions.len()];
+        let mut force = vec![R::ZERO; 3 * positions.len()];
         let b_channels: Vec<(usize, usize, i32)> = channels
             .iter()
             .enumerate()
@@ -364,8 +388,8 @@ pub(super) fn electrostatic_force(
         if other_channels.is_empty() {
             return Ok(force);
         }
-        let mut a_j = vec![0.; b_channels.len()];
-        let mut source = vec![0.; channels.len()];
+        let mut a_j = vec![R::ZERO; b_channels.len()];
+        let mut source = vec![R::ZERO; channels.len()];
 
         sphere(
             radius,
@@ -377,7 +401,7 @@ pub(super) fn electrostatic_force(
                 let mut any_non_zero = false;
                 for (idx, &(_, l, m)) in b_channels.iter().enumerate() {
                     let val = shape_at(r, radius, l) * harmonic(l, m, offset) * weight;
-                    a_j[idx] = val;
+                    a_j[idx] = R::constant(val);
                     if val != 0. {
                         any_non_zero = true;
                     }
@@ -387,10 +411,10 @@ pub(super) fn electrostatic_force(
                 }
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
                 for &i in &other_channels {
-                    let mut s = 0.;
+                    let mut s = R::ZERO;
                     for (idx, &(j, _, _)) in b_channels.iter().enumerate() {
                         let w = weights[(i, j)];
-                        if w != 0. {
+                        if w != R::ZERO {
                             s += w * a_j[idx];
                         }
                     }
@@ -398,14 +422,14 @@ pub(super) fn electrostatic_force(
                 }
                 for &i in &other_channels {
                     let src = source[i];
-                    if src == 0. {
+                    if src == R::ZERO {
                         continue;
                     }
                     let ci = &channels[i];
                     let delta = std::array::from_fn(|k| point[k] - positions[ci.atom][k]);
                     let gradient = ci.gradient(delta);
                     for axis in 0..3 {
-                        let value = gradient[axis] * src;
+                        let value = R::constant(gradient[axis]) * src;
                         force[3 * ci.atom + axis] -= value;
                         force[3 * b + axis] += value;
                     }
@@ -416,7 +440,7 @@ pub(super) fn electrostatic_force(
         Ok(force)
     };
 
-    let mut total_force = vec![0.; 3 * positions.len()];
+    let mut total_force = vec![R::ZERO; 3 * positions.len()];
     // One task per atom on the context's workers, the parts added in atom order.
     let parts = integrals.context.run(|| {
         mandacaru_kernels::runtime::run_tasks((0..n_atoms).map(|b| move || compute_atom(b)))
@@ -432,14 +456,14 @@ pub(super) fn electrostatic_force(
 }
 
 /// The force on the atoms from `sum_A coefficient[A] ionic[A]`.
-pub(super) fn ionic_force(
+pub(super) fn ionic_force<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-    coefficient: &[f64],
-) -> Result<Vec<f64>> {
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+    coefficient: &[R],
+) -> Result<Vec<R>> {
     let positions = integrals.geometry.positions();
-    let mut force = vec![0.; 3 * positions.len()];
+    let mut force = vec![R::ZERO; 3 * positions.len()];
     for (b, &s) in setup.atoms.iter().enumerate() {
         let radius = setup.species[s].compensation_radius;
         sphere(
@@ -450,26 +474,27 @@ pub(super) fn ionic_force(
             IONIC[2],
             |offset, r, weight| {
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
-                let source: f64 = channels
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.atom == b)
-                    .map(|(i, c)| {
-                        coefficient[i]
-                            * shape_at(r, radius, c.l)
-                            * harmonic(c.l, c.m, offset)
-                            * weight
-                    })
-                    .sum();
-                if source == 0. {
+                let source: R = chunked_sum(
+                    channels
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.atom == b)
+                        .map(|(i, c)| {
+                            coefficient[i]
+                                * R::constant(shape_at(r, radius, c.l))
+                                * R::constant(harmonic(c.l, c.m, offset))
+                                * R::constant(weight)
+                        }),
+                );
+                if source == R::ZERO {
                     return Ok(());
                 }
                 for (a, &sa) in setup.atoms.iter().enumerate().filter(|(a, _)| *a != b) {
                     let delta: [f64; 3] = std::array::from_fn(|k| point[k] - positions[a][k]);
                     let d = distance(delta, [0.; 3]);
-                    let slope = local_slope(&setup.species[sa], d);
+                    let slope = R::constant(local_slope(&setup.species[sa], d));
                     for axis in 0..3 {
-                        let value = source * slope * delta[axis] / d;
+                        let value = source * slope * R::constant(delta[axis]) / R::constant(d);
                         force[3 * a + axis] -= value;
                         force[3 * b + axis] += value;
                     }
@@ -483,38 +508,38 @@ pub(super) fn ionic_force(
 
 /// The force on the multipole atoms from `sum_k weight[A][k] dphi_A(k)/dR`, the
 /// field of multipole `A` summed against a grid weight per multipole.
-pub(super) fn field_force(
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-    weight: impl Fn(usize, usize) -> f64 + Sync,
-) -> Result<Vec<f64>> {
+pub(super) fn field_force<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+    weight: impl Fn(usize, usize) -> R + Sync,
+) -> Result<Vec<R>> {
     let positions = integrals.geometry.positions();
     let n = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let nch = channels.len();
 
-    let compute_channel = |a: usize| -> [f64; 3] {
+    let compute_channel = |a: usize| -> [R; 3] {
         let channel = &channels[a];
         let center = positions[channel.atom];
-        let mut sum = [0.; 3];
+        let mut sum = [(); 3].map(|_| RunningSum::<R>::new());
         for k in 0..n {
             let w = weight(a, k);
-            if w == 0. {
+            if w == R::ZERO {
                 continue;
             }
             let point = integrals.grid.point(k);
             let delta = std::array::from_fn(|i| point[i] - center[i]);
             let gradient = channel.gradient(delta);
             for axis in 0..3 {
-                sum[axis] -= w * gradient[axis];
+                sum[axis].add(-(w * R::constant(gradient[axis])));
             }
         }
-        sum
+        sum.map(|s| s.value())
     };
 
-    let mut force = vec![0.; 3 * positions.len()];
+    let mut force = vec![R::ZERO; 3 * positions.len()];
     // One task per multipole channel on the context's workers, the sums added in channel order.
-    let sums: Vec<[f64; 3]> = integrals.context.run(|| {
+    let sums: Vec<[R; 3]> = integrals.context.run(|| {
         mandacaru_kernels::runtime::run_tasks((0..nch).map(|a| move || compute_channel(a)))
     });
     for (channel, sum) in channels.iter().zip(sums) {
@@ -532,10 +557,10 @@ const ELECTROSTATIC_BLOCK: usize = 256;
 /// over the quadrature of the compensation sphere of the atom of multipole `j`, for every multipole
 /// `i` of another atom, the entry of the pair `i < j` is `P_ij - P_ji`. It depends on the model and
 /// the geometry alone; [`electrostatic_apply`] contracts it with a symmetric weight matrix.
-pub(super) fn electrostatic_pairs(
+pub(super) fn electrostatic_pairs<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
 ) -> Result<Vec<f64>> {
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
@@ -634,13 +659,13 @@ pub(super) fn electrostatic_pairs(
 
 /// The force of [`electrostatic_force`] for the symmetric `weights`, from the `pairs` of
 /// [`electrostatic_pairs`].
-pub(super) fn electrostatic_apply(
-    channels: &[Channel<'_>],
+pub(super) fn electrostatic_apply<R: MolecularReal>(
+    channels: &[Channel<'_, R>],
     pairs: &[f64],
-    weights: &DMatrix<f64>,
+    weights: &DMatrix<R>,
     atoms: usize,
-) -> Vec<f64> {
-    let mut force = vec![0.; 3 * atoms];
+) -> Vec<R> {
+    let mut force = vec![R::ZERO; 3 * atoms];
     let mut entries = pairs.chunks_exact(3);
     for (i, ci) in channels.iter().enumerate() {
         for (j, cj) in channels.iter().enumerate().skip(i + 1) {
@@ -648,11 +673,11 @@ pub(super) fn electrostatic_apply(
                 return force;
             };
             let w = weights[(i, j)];
-            if w == 0. || ci.atom == cj.atom {
+            if w == R::ZERO || ci.atom == cj.atom {
                 continue;
             }
             for (axis, e) in entry.iter().enumerate() {
-                let value = w * e;
+                let value = w * R::constant(*e);
                 force[3 * ci.atom + axis] -= value;
                 force[3 * cj.atom + axis] += value;
             }
@@ -665,10 +690,10 @@ pub(super) fn electrostatic_apply(
 /// sum of `shape_i harmonic_i weight` against the slope of the local potential of atom `a` (not
 /// the atom of multipole `i`) along `axis`. It depends on the model and the geometry alone;
 /// [`ionic_apply`] contracts it with the coefficient of every multipole.
-pub(super) fn ionic_pairs(
+pub(super) fn ionic_pairs<R: MolecularReal>(
     setup: &Setup,
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
 ) -> Result<Vec<f64>> {
     let positions = integrals.geometry.positions();
     let atoms = setup.atoms.len();
@@ -717,20 +742,20 @@ pub(super) fn ionic_pairs(
 }
 
 /// The force of [`ionic_force`] for `coefficient`, from the `pairs` of [`ionic_pairs`].
-pub(super) fn ionic_apply(
-    channels: &[Channel<'_>],
+pub(super) fn ionic_apply<R: MolecularReal>(
+    channels: &[Channel<'_, R>],
     pairs: &[f64],
-    coefficient: &[f64],
+    coefficient: &[R],
     atoms: usize,
-) -> Vec<f64> {
-    let mut force = vec![0.; 3 * atoms];
+) -> Vec<R> {
+    let mut force = vec![R::ZERO; 3 * atoms];
     for (i, c) in channels.iter().enumerate() {
-        if coefficient[i] == 0. {
+        if coefficient[i] == R::ZERO {
             continue;
         }
         for a in (0..atoms).filter(|&a| a != c.atom) {
             for axis in 0..3 {
-                let value = coefficient[i] * pairs[(i * atoms + a) * 3 + axis];
+                let value = coefficient[i] * R::constant(pairs[(i * atoms + a) * 3 + axis]);
                 force[3 * a + axis] -= value;
                 force[3 * c.atom + axis] += value;
             }
@@ -747,41 +772,41 @@ pub(super) fn ionic_apply(
 /// workers (each with a `block x m` scratch). The matrices are symmetric, so each is kept as its
 /// upper triangle, column by column, with the off-diagonal entries doubled. It depends on the
 /// model and the geometry alone; [`field_apply`] contracts it with symmetric pair matrices.
-pub(super) fn field_pairs(
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-) -> Result<Vec<[Vec<f64>; 3]>> {
+pub(super) fn field_pairs<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+) -> Result<Vec<[Vec<R>; 3]>> {
     let ctx = &integrals.context;
     let positions = integrals.geometry.positions();
     let (n, m, nch) = (integrals.grid.index.points(), integrals.m(), channels.len());
-    let mut pairs: Vec<[Vec<f64>; 3]> = (0..nch)
-        .map(|_| [(); 3].map(|_| vec![0.; m * (m + 1) / 2]))
+    let mut pairs: Vec<[Vec<R>; 3]> = (0..nch)
+        .map(|_| [(); 3].map(|_| vec![R::ZERO; m * (m + 1) / 2]))
         .collect();
-    let mut samples = SampleBlocks::new(ctx, &integrals.samples, m, n)?;
+    let mut samples = SampleBlocks::<R>::new_in(ctx, &integrals.samples, m, n)?;
     let stride = samples.block();
     let workers = ctx.width().max(1).min(nch.max(1));
     let share = nch.div_ceil(workers).max(1);
     let mut scratch = Vec::with_capacity(workers);
     for _ in 0..workers {
-        scratch.push(ctx.allocate::<f64>(product(&[stride, m])?)?);
+        scratch.push(ctx.allocate::<R>(product(&[stride, m])?)?);
     }
     for start in (0..n).step_by(stride) {
         let width = samples.load(start)?;
         let chi = DMatrixView::from_slice(samples.values(), stride, m);
         let chi = chi.rows(0, width);
         let chi_t = chi.transpose();
-        let advance = |first: usize, group: &mut [[Vec<f64>; 3]], scratch: &mut [f64]| {
-            let mut block = DMatrix::<f64>::zeros(m, m);
+        let advance = |first: usize, group: &mut [[Vec<R>; 3]], scratch: &mut [R]| {
+            let mut block = DMatrix::<R>::zeros(m, m);
             for (offset, trio) in group.iter_mut().enumerate() {
                 let a = first + offset;
                 let center = positions[channels[a].atom];
-                let mut gradient = [(); 3].map(|_| vec![0.; width]);
+                let mut gradient = [(); 3].map(|_| vec![R::ZERO; width]);
                 for k in 0..width {
                     let point = integrals.grid.point(start + k);
                     let delta = std::array::from_fn(|i| point[i] - center[i]);
                     let g = channels[a].gradient(delta);
                     for axis in 0..3 {
-                        gradient[axis][k] = g[axis];
+                        gradient[axis][k] = R::constant(g[axis]);
                     }
                 }
                 for (axis, weights) in gradient.iter().enumerate() {
@@ -794,15 +819,16 @@ pub(super) fn field_pairs(
                             .zip(chi.column(b).iter())
                             .zip(weights)
                         {
-                            *v = c * w;
+                            *v = *c * *w;
                         }
                     }
-                    block.gemm(1., &chi_t, &y, 0.);
+                    block.gemm(R::ONE, &chi_t, &y, R::ZERO);
                     let mut packed = trio[axis].iter_mut();
                     for c in 0..m {
                         for b in 0..=c {
                             if let Some(entry) = packed.next() {
-                                *entry += block[(b, c)] * if b == c { 1. } else { 2. };
+                                *entry +=
+                                    block[(b, c)] * if b == c { R::ONE } else { R::constant(2.) };
                             }
                         }
                     }
@@ -825,22 +851,22 @@ pub(super) fn field_pairs(
 
 /// The force of the field gradient for the pair matrices `centers` (one per multipole), from the
 /// `pairs` of [`field_pairs`].
-pub(super) fn field_apply(
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-    pairs: &[[Vec<f64>; 3]],
-    centers: &[DMatrix<f64>],
-) -> Vec<f64> {
-    let dv = integrals.grid.index.dv();
-    let mut force = vec![0.; 3 * integrals.geometry.positions().len()];
+pub(super) fn field_apply<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+    pairs: &[[Vec<R>; 3]],
+    centers: &[DMatrix<R>],
+) -> Vec<R> {
+    let dv = R::constant(integrals.grid.index.dv());
+    let mut force = vec![R::ZERO; 3 * integrals.geometry.positions().len()];
     for ((channel, trio), center) in channels.iter().zip(pairs).zip(centers) {
         for (axis, pair) in trio.iter().enumerate() {
             let mut packed = pair.iter();
-            let mut sum = 0.;
+            let mut sum = R::ZERO;
             for c in 0..center.ncols() {
                 for b in 0..=c {
                     if let Some(entry) = packed.next() {
-                        sum += center[(b, c)] * entry;
+                        sum += center[(b, c)] * *entry;
                     }
                 }
             }
@@ -853,23 +879,23 @@ pub(super) fn field_apply(
 /// Fill `out` (`n` values per row) with `-sum_A phi_A(k) sum_j xq[A][i][j] psi_j(k)`,
 /// the compensation part of the exchange action on every occupied orbital, and
 /// the Coulomb potential `sum_A q[A] phi_A(k)` of the compensation charges.
-pub(super) fn grid_actions(
-    integrals: &MolecularIntegrals,
-    channels: &[Channel<'_>],
-    moments: &Moments,
-    occupied: &[Occupied],
-    psi: &[f64],
-    exchange: Option<&mut [f64]>,
-    coulomb: &mut [f64],
+pub(super) fn grid_actions<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channels: &[Channel<'_, R>],
+    moments: &Moments<R>,
+    occupied: &[Occupied<R>],
+    psi: &[R],
+    exchange: Option<&mut [R]>,
+    coulomb: &mut [R],
 ) -> Result<()> {
     let n = integrals.grid.index.points();
     let nocc = occupied.len();
-    let mut field = integrals.context.allocate::<f64>(n)?;
+    let mut field = integrals.context.allocate::<R>(n)?;
     let mut exchange = exchange;
     for (a, channel) in channels.iter().enumerate() {
         grid_field(integrals, channel, field.as_mut_slice());
         for (c, f) in coulomb.iter_mut().zip(field.as_slice()) {
-            *c += moments.q[a] * f;
+            *c += moments.q[a] * *f;
         }
         if let Some(action) = exchange.as_deref_mut() {
             for i in 0..nocc {
@@ -878,7 +904,7 @@ pub(super) fn grid_actions(
                         continue;
                     }
                     let element = moments.xq[(a * nocc + i) * nocc + j];
-                    if element == 0. {
+                    if element == R::ZERO {
                         continue;
                     }
                     for k in 0..n {

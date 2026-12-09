@@ -267,10 +267,10 @@ fn h2_document(ctx: &Context) -> Document {
 fn a_register_free_solve_asks_the_device_what_the_register_solve_asks() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     let document = h2_document(&ctx);
-    let with = document
+    let with: mandacaru_quantum::QuantumProblem<f64> = document
         .problem_in(&ctx, Space::Sector, false, true)
         .unwrap();
-    let without = document
+    let without: mandacaru_quantum::QuantumProblem<f64> = document
         .problem_in(
             &ctx,
             Space::Pauli {

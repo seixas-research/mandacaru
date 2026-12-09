@@ -5,10 +5,22 @@
 //! isolated molecular boxes and arbitrary periodic unit cells) and include any PAW on-site
 //! augmentation charge centered on each atom so total electron populations and net charges
 //! are conserved identically across DFT, Hartree-Fock, GHF, and variational quantum solvers.
+//!
+//! The density is the state: it is held, traced, upsampled and summed in the scalar `R` of the
+//! calculation (float64 and float32 are the two scalars), and the populations leave as the
+//! float64 numbers a report holds. The geometry (the atoms' positions, the distances to them,
+//! the proatomic tables, the grid's steps and weights) is a table of the setup, built in float64
+//! and rounded once into `R` where it meets the density. Float64 is the default scalar of
+//! every caller that holds a float64 density, and its arithmetic is the order it always had.
 use super::{invalid, lattice::selling_reduce, SpatialGrid};
-use crate::{finite, product, Context, Result};
+use crate::{finite, product, raised_tolerance, Context, Real, Result};
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
+use std::iter::Sum;
+
+/// The multiples of the rounding unit of the scalar the tie tolerances of the tracing are never
+/// under (float64: the tolerances as entered).
+const TIE_UNITS: u32 = 64;
 
 /// Spherically symmetric neutral proatomic radial density table $\rho^0_A(r)$ for Hirshfeld partitioning.
 #[derive(Clone, Debug)]
@@ -98,6 +110,27 @@ const DIST_TIE_TOL: f64 = 1e-12;
 const DENSITY_TIE_TOL: f64 = 1e-12;
 const PROATOMIC_FLOOR: f64 = 1e-30;
 
+/// The larger of two values of the scalar (`a.max(b)` is ambiguous between the traits a generic
+/// scalar carries).
+fn at_least<R: Real>(a: R, b: R) -> R {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+/// Whether every value of the density is a number, as [`finite`] for a float64 list.
+fn finite_values<R: Real>(values: &[R], name: &str) -> Result<()> {
+    if values.iter().all(|v| v.is_finite_value()) {
+        Ok(())
+    } else {
+        Err(crate::Error::Invalid(format!(
+            "{name} must contain only finite values"
+        )))
+    }
+}
+
 /// Periodic lattice vectors (as columns) and integer image shifts covering Wigner-Seitz Voronoi cells.
 struct DistanceKernel {
     periodic: bool,
@@ -181,20 +214,20 @@ fn nearest_weights(
     count
 }
 
-fn accumulate_voronoi(
+fn accumulate_voronoi<R: Real>(
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
-    density: &[f64],
+    density: &[R],
     centers: &[Vector3<f64>],
-) -> Vec<f64> {
+) -> Vec<R> {
     let n_atoms = centers.len();
-    let dv = grid.index.dv();
-    let mut pops = vec![0.; n_atoms];
+    let dv = R::constant(grid.index.dv());
+    let mut pops = vec![R::ZERO; n_atoms];
     let mut scratch = vec![(0usize, 0.); n_atoms];
     for (k, &rho) in density.iter().enumerate() {
         let p = Vector3::from(grid.point(k));
         let ties = nearest_weights(kernel, p, centers, &mut scratch);
-        let share = rho * dv / ties as f64;
+        let share = rho * dv / R::constant(ties as f64);
         for &(atom, _) in &scratch[..ties] {
             pops[atom] += share;
         }
@@ -202,16 +235,16 @@ fn accumulate_voronoi(
     pops
 }
 
-fn accumulate_hirshfeld(
+fn accumulate_hirshfeld<R: Real>(
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
-    density: &[f64],
+    density: &[R],
     centers: &[Vector3<f64>],
     proatomic: &[ProatomicRadial],
-) -> Vec<f64> {
+) -> Vec<R> {
     let n_atoms = centers.len();
-    let dv = grid.index.dv();
-    let mut pops = vec![0.; n_atoms];
+    let dv = R::constant(grid.index.dv());
+    let mut pops = vec![R::ZERO; n_atoms];
     let mut weights = vec![0.; n_atoms];
     let mut scratch = vec![(0usize, 0.); n_atoms];
     for (k, &rho) in density.iter().enumerate() {
@@ -224,13 +257,13 @@ fn accumulate_hirshfeld(
             total += w;
         }
         if total > PROATOMIC_FLOOR {
-            let scale = rho * dv / total;
+            let scale = rho * dv / R::constant(total);
             for a in 0..n_atoms {
-                pops[a] += weights[a] * scale;
+                pops[a] += R::constant(weights[a]) * scale;
             }
         } else {
             let ties = nearest_weights(kernel, p, centers, &mut scratch);
-            let share = rho * dv / ties as f64;
+            let share = rho * dv / R::constant(ties as f64);
             for &(atom, _) in &scratch[..ties] {
                 pops[atom] += share;
             }
@@ -276,13 +309,13 @@ fn resolve_neighbor(
 /// Build tracing density $\rho_{\text{trace}} = \max(\rho, 0) + \sum_A n^{\text{core}}_A$ so
 /// PAW smooth densities with hollowed core regions (where valence bond charge exceeds the
 /// pseudo-density at the nucleus) still recover nuclear attractors cleanly.
-fn bader_tracing_density(
+fn bader_tracing_density<R: Real>(
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
-    density: &[f64],
+    density: &[R],
     centers: &[Vector3<f64>],
     augmentation: &[f64],
-) -> Vec<f64> {
+) -> Vec<R> {
     let n_atoms = centers.len();
     let max_step = (0..3)
         .map(|a| grid.step.column(a).norm())
@@ -298,11 +331,11 @@ fn bader_tracing_density(
     }
     let core_probe = (1.15 * max_step).min(0.42 * min_nn).max(0.25);
     let ring_probe = (0.48 * min_nn).max(core_probe);
-    let mut center_max = vec![0.0f64; n_atoms];
-    let mut ring_max = vec![0.0f64; n_atoms];
-    let mut global_max = 0.0f64;
+    let mut center_max = vec![R::ZERO; n_atoms];
+    let mut ring_max = vec![R::ZERO; n_atoms];
+    let mut global_max = R::ZERO;
     for (k, &v) in density.iter().enumerate() {
-        let rho = v.max(0.);
+        let rho = at_least(v, R::ZERO);
         if rho > global_max {
             global_max = rho;
         }
@@ -323,25 +356,29 @@ fn bader_tracing_density(
     let r_exp = (0.15 * min_nn).clamp(0.32, 0.65);
     let exp_cutoff = (0.65 * min_nn).max(3.0 * r_exp);
     let hollow: Vec<bool> = (0..n_atoms)
-        .map(|a| center_max[a] < 0.9 * ring_max[a])
+        .map(|a| center_max[a] < R::constant(0.9) * ring_max[a])
         .collect();
 
-    let mut trace = density.iter().map(|&v| v.max(0.)).collect::<Vec<_>>();
+    let mut trace = density
+        .iter()
+        .map(|&v| at_least(v, R::ZERO))
+        .collect::<Vec<_>>();
     for (k, t) in trace.iter_mut().enumerate() {
         let p = Vector3::from(grid.point(k));
         for a in 0..n_atoms {
             let d = kernel.distance(p, centers[a]);
             if hollow[a] {
                 if d < exp_cutoff {
-                    *t += (20.0 * global_max.max(0.05)) * (-d / r_exp).exp();
+                    *t += (R::constant(20.0) * at_least(global_max, R::constant(0.05)))
+                        * R::constant((-d / r_exp).exp());
                 }
             } else if d < gauss_cutoff {
                 let amp = if augmentation[a].abs() > 0.05 {
-                    0.5 * global_max.max(0.1)
+                    R::constant(0.5) * at_least(global_max, R::constant(0.1))
                 } else {
-                    0.02
+                    R::constant(0.02)
                 };
-                *t += amp * (-0.5 * (d / sigma).powi(2)).exp();
+                *t += amp * R::constant((-0.5 * (d / sigma).powi(2)).exp());
             }
         }
     }
@@ -356,18 +393,19 @@ enum BaderStep {
 
 /// Choose next neighbor(s) by metric-weighted steepest ascent (`(trace[n] - trace[curr]) / |step|`),
 /// keeping all symmetry-tied maxima so zero-flux planes split deterministically and order-independently.
-fn bader_step(
+fn bader_step<R: Real>(
     idx: usize,
     shape: [usize; 3],
     periodic: bool,
-    step_lengths: &[f64; 27],
-    trace: &[f64],
+    step_lengths: &[R; 27],
+    trace: &[R],
 ) -> BaderStep {
     let coords = to_coords(idx, shape);
     let center_val = trace[idx];
-    let tie_eps = DENSITY_TIE_TOL * center_val.abs().max(1e-12);
-    let mut slopes: Vec<(f64, usize)> = Vec::with_capacity(26);
-    let mut best_slope = 0.;
+    let tie_eps = raised_tolerance::<R>(DENSITY_TIE_TOL, TIE_UNITS)
+        * at_least(center_val.mag(), R::constant(1e-12));
+    let mut slopes: Vec<(R, usize)> = Vec::with_capacity(26);
+    let mut best_slope = R::ZERO;
     for dx in -1isize..=1 {
         for dy in -1isize..=1 {
             for dz in -1isize..=1 {
@@ -392,7 +430,7 @@ fn bader_step(
     if slopes.is_empty() {
         return BaderStep::Maximum;
     }
-    let cutoff = best_slope * (1. - 1e-8);
+    let cutoff = best_slope * (R::ONE - raised_tolerance::<R>(1e-8, TIE_UNITS));
     let tied: Vec<usize> = slopes
         .into_iter()
         .filter(|&(slope, _)| slope >= cutoff)
@@ -405,16 +443,16 @@ fn bader_step(
     }
 }
 
-fn add_voxel_weights(
+fn add_voxel_weights<R: Real>(
     idx: usize,
-    weight: f64,
+    weight: R,
     basin: &[usize],
     tied: &[Option<Vec<usize>>],
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
     centers: &[Vector3<f64>],
     scratch: &mut [(usize, f64)],
-    pops: &mut [f64],
+    pops: &mut [R],
     visited: &mut Vec<usize>,
 ) {
     let target = basin[idx];
@@ -422,7 +460,7 @@ fn add_voxel_weights(
         if visited.contains(&idx) {
             let max_point = Vector3::from(grid.point(idx));
             let ties = nearest_weights(kernel, max_point, centers, scratch);
-            let share = weight / ties as f64;
+            let share = weight / R::constant(ties as f64);
             for &(atom, _) in &scratch[..ties] {
                 pops[atom] += share;
             }
@@ -430,7 +468,7 @@ fn add_voxel_weights(
         }
         visited.push(idx);
         if let Some(branches) = &tied[idx] {
-            let sub_w = weight / branches.len() as f64;
+            let sub_w = weight / R::constant(branches.len() as f64);
             for &b in branches {
                 add_voxel_weights(
                     b, sub_w, basin, tied, grid, kernel, centers, scratch, pops, visited,
@@ -442,34 +480,34 @@ fn add_voxel_weights(
     }
     let max_point = Vector3::from(grid.point(target));
     let ties = nearest_weights(kernel, max_point, centers, scratch);
-    let share = weight / ties as f64;
+    let share = weight / R::constant(ties as f64);
     for &(atom, _) in &scratch[..ties] {
         pops[atom] += share;
     }
 }
 
-fn accumulate_bader(
+fn accumulate_bader<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
-    density: &[f64],
+    density: &[R],
     centers: &[Vector3<f64>],
     augmentation: &[f64],
-) -> Result<Vec<f64>> {
+) -> Result<Vec<R>> {
     const TIED_MARKER: usize = usize::MAX - 1;
     let shape = grid.index.shape();
     let n_pts = density.len();
     let n_atoms = centers.len();
     let _work = ctx.reserve(product(&[n_pts, 32])?)?;
     let trace = bader_tracing_density(grid, kernel, density, centers, augmentation);
-    let mut step_lengths = [1.; 27];
+    let mut step_lengths = [R::ONE; 27];
     for dx in -1isize..=1 {
         for dy in -1isize..=1 {
             for dz in -1isize..=1 {
                 if (dx, dy, dz) != (0, 0, 0) {
                     let v = grid.step * Vector3::new(dx as f64, dy as f64, dz as f64);
                     let id = ((dx + 1) * 9 + (dy + 1) * 3 + (dz + 1)) as usize;
-                    step_lengths[id] = v.norm().max(1e-12);
+                    step_lengths[id] = R::constant(v.norm().max(1e-12));
                 }
             }
         }
@@ -512,8 +550,8 @@ fn accumulate_bader(
         }
     }
     // Map each resolved basin (or symmetrically split saddle branch) to atom populations.
-    let dv = grid.index.dv();
-    let mut pops = vec![0.; n_atoms];
+    let dv = R::constant(grid.index.dv());
+    let mut pops = vec![R::ZERO; n_atoms];
     let mut scratch = vec![(0usize, 0.); n_atoms];
     let mut visited = Vec::with_capacity(16);
     for (k, &rho) in density.iter().enumerate() {
@@ -534,46 +572,46 @@ fn accumulate_bader(
     Ok(pops)
 }
 
-struct SplineScratch {
-    rhs: Vec<f64>,
-    upper: Vec<f64>,
-    z: Vec<f64>,
-    q: Vec<f64>,
-    second: Vec<f64>,
+struct SplineScratch<R> {
+    rhs: Vec<R>,
+    upper: Vec<R>,
+    z: Vec<R>,
+    q: Vec<R>,
+    second: Vec<R>,
 }
 
-impl SplineScratch {
+impl<R: Real> SplineScratch<R> {
     fn ensure(&mut self, n: usize) {
         if self.rhs.len() < n {
-            self.rhs.resize(n, 0.);
-            self.upper.resize(n, 0.);
-            self.z.resize(n, 0.);
-            self.q.resize(n, 0.);
-            self.second.resize(n, 0.);
+            self.rhs.resize(n, R::ZERO);
+            self.upper.resize(n, R::ZERO);
+            self.z.resize(n, R::ZERO);
+            self.q.resize(n, R::ZERO);
+            self.second.resize(n, R::ZERO);
         }
     }
 }
 
 /// Natural ($M_0 = M_{n-1} = 0$) cubic spline second derivatives on unit-spaced knots.
-fn natural_cubic_second_derivatives(y: &[f64], s: &mut SplineScratch) {
+fn natural_cubic_second_derivatives<R: Real>(y: &[R], s: &mut SplineScratch<R>) {
     let n = y.len();
     s.ensure(n);
-    s.second[0] = 0.;
-    s.second[n - 1] = 0.;
+    s.second[0] = R::ZERO;
+    s.second[n - 1] = R::ZERO;
     if n < 4 {
         for i in 1..n - 1 {
-            s.second[i] = 0.;
+            s.second[i] = R::ZERO;
         }
         return;
     }
     // Interior system m_{i-1} + 4 m_i + m_{i+1} = 6 (y_{i-1} - 2 y_i + y_{i+1}) for i = 1..n-1.
     for i in 1..n - 1 {
-        s.rhs[i] = 6. * (y[i - 1] - 2. * y[i] + y[i + 1]);
+        s.rhs[i] = R::constant(6.) * (y[i - 1] - R::constant(2.) * y[i] + y[i + 1]);
     }
-    s.upper[1] = 0.25;
-    s.z[1] = 0.25 * s.rhs[1];
+    s.upper[1] = R::constant(0.25);
+    s.z[1] = R::constant(0.25) * s.rhs[1];
     for i in 2..n - 1 {
-        let inv = 1. / (4. - s.upper[i - 1]);
+        let inv = R::ONE / (R::constant(4.) - s.upper[i - 1]);
         s.upper[i] = inv;
         s.z[i] = (s.rhs[i] - s.z[i - 1]) * inv;
     }
@@ -584,48 +622,50 @@ fn natural_cubic_second_derivatives(y: &[f64], s: &mut SplineScratch) {
 }
 
 /// Cyclic tridiagonal cubic spline second derivatives on unit-spaced periodic knots ($n \ge 3$).
-fn periodic_cubic_second_derivatives(y: &[f64], s: &mut SplineScratch) {
+fn periodic_cubic_second_derivatives<R: Real>(y: &[R], s: &mut SplineScratch<R>) {
     let n = y.len();
     s.ensure(n);
     for i in 0..n {
         let prev = if i == 0 { n - 1 } else { i - 1 };
         let next = if i + 1 == n { 0 } else { i + 1 };
-        s.rhs[i] = 6. * (y[prev] - 2. * y[i] + y[next]);
+        s.rhs[i] = R::constant(6.) * (y[prev] - R::constant(2.) * y[i] + y[next]);
     }
     // Solve A m = rhs where A = B + u v^T with gamma = -2:
     // u = [-2, 0, ..., 0, 1]^T, v = [1, 0, ..., 0, -0.5]^T => B_diag = [6, 4, ..., 4, 4.5].
-    let gamma = -2.0;
-    s.upper[0] = 1. / (4. - gamma);
-    s.z[0] = s.rhs[0] / (4. - gamma);
-    s.q[0] = gamma / (4. - gamma);
+    let four = R::constant(4.);
+    let gamma = R::constant(-2.0);
+    s.upper[0] = R::ONE / (four - gamma);
+    s.z[0] = s.rhs[0] / (four - gamma);
+    s.q[0] = gamma / (four - gamma);
     for i in 1..n - 1 {
-        let inv = 1. / (4. - s.upper[i - 1]);
+        let inv = R::ONE / (four - s.upper[i - 1]);
         s.upper[i] = inv;
         s.z[i] = (s.rhs[i] - s.z[i - 1]) * inv;
-        let u_i = 0.0;
+        let u_i = R::ZERO;
         s.q[i] = (u_i - s.q[i - 1]) * inv;
     }
-    let last_diag = 4. - 1. / gamma;
-    let inv_last = 1. / (last_diag - s.upper[n - 2]);
+    let last_diag = four - R::ONE / gamma;
+    let inv_last = R::ONE / (last_diag - s.upper[n - 2]);
     s.z[n - 1] = (s.rhs[n - 1] - s.z[n - 2]) * inv_last;
-    s.q[n - 1] = (1. - s.q[n - 2]) * inv_last;
+    s.q[n - 1] = (R::ONE - s.q[n - 2]) * inv_last;
     for i in (0..n - 1).rev() {
-        s.z[i] -= s.upper[i] * s.z[i + 1];
-        s.q[i] -= s.upper[i] * s.q[i + 1];
+        let (z_next, q_next) = (s.z[i + 1], s.q[i + 1]);
+        s.z[i] -= s.upper[i] * z_next;
+        s.q[i] -= s.upper[i] * q_next;
     }
-    let factor = (s.z[0] + s.z[n - 1] / gamma) / (1. + s.q[0] + s.q[n - 1] / gamma);
+    let factor = (s.z[0] + s.z[n - 1] / gamma) / (R::ONE + s.q[0] + s.q[n - 1] / gamma);
     for i in 0..n {
         s.second[i] = s.z[i] - factor * s.q[i];
     }
 }
 
-fn upsample_line_and_scatter(
-    line: &[f64],
+fn upsample_line_and_scatter<R: Real>(
+    line: &[R],
     periodic: bool,
-    scratch: &mut SplineScratch,
+    scratch: &mut SplineScratch<R>,
     out_stride: usize,
     out_offset: usize,
-    out: &mut [f64],
+    out: &mut [R],
 ) {
     let n = line.len();
     if n <= 1 {
@@ -644,11 +684,11 @@ fn upsample_line_and_scatter(
     for k in 0..intervals {
         let next = if k + 1 == n { 0 } else { k + 1 };
         out[out_offset + (2 * k) * out_stride] = line[k];
-        let mid = 0.5 * (line[k] + line[next])
+        let mid = R::constant(0.5) * (line[k] + line[next])
             - if use_cubic {
-                (scratch.second[k] + scratch.second[next]) / 16.
+                (scratch.second[k] + scratch.second[next]) / R::constant(16.)
             } else {
-                0.
+                R::ZERO
             };
         out[out_offset + (2 * k + 1) * out_stride] = mid;
     }
@@ -657,12 +697,12 @@ fn upsample_line_and_scatter(
     }
 }
 
-fn upsample_last_axis_and_rotate(
-    src: &[f64],
+fn upsample_last_axis_and_rotate<R: Real>(
+    src: &[R],
     shape: [usize; 3],
     periodic: bool,
-    scratch: &mut SplineScratch,
-) -> (Vec<f64>, [usize; 3]) {
+    scratch: &mut SplineScratch<R>,
+) -> (Vec<R>, [usize; 3]) {
     let [d0, d1, d2] = shape;
     let f2 = if d2 <= 1 {
         d2
@@ -671,7 +711,7 @@ fn upsample_last_axis_and_rotate(
     } else {
         2 * d2 - 1
     };
-    let mut dst = vec![0.; d0 * d1 * f2];
+    let mut dst = vec![R::ZERO; d0 * d1 * f2];
     // Upsample contiguous lines along axis 2, scattering directly to rotated shape [f2, d0, d1].
     let stride_rotated = d0 * d1;
     for i0 in 0..d0 {
@@ -692,11 +732,11 @@ fn upsample_last_axis_and_rotate(
 }
 
 /// Upsample a 3D electron density by factor 2 along each grid axis using separable C^2 cubic splines.
-fn refine_density_cubic_spline(
+fn refine_density_cubic_spline<R: Real + Sum>(
     ctx: &Context,
     grid: &SpatialGrid,
-    density: &[f64],
-) -> Result<(SpatialGrid, Vec<f64>)> {
+    density: &[R],
+) -> Result<(SpatialGrid, Vec<R>)> {
     let orig_shape = grid.index.shape();
     let fine_shape = orig_shape.map(|n| {
         if n <= 1 {
@@ -710,7 +750,7 @@ fn refine_density_cubic_spline(
     let fine_pts = product(&fine_shape)?;
     let _budget = ctx.reserve(
         fine_pts
-            .checked_mul(std::mem::size_of::<f64>())
+            .checked_mul(std::mem::size_of::<R>())
             .ok_or(crate::Error::Overflow)?,
     )?;
     let mut scratch = SplineScratch {
@@ -739,9 +779,11 @@ fn refine_density_cubic_spline(
 
     // Preserve exact grid-integrated smooth electron count after finite-domain spline interpolation.
     if !grid.periodic {
-        let q_coarse: f64 = density.iter().sum::<f64>() * grid.index.dv();
-        let q_fine: f64 = fine_rho.iter().sum::<f64>() * fine_grid.index.dv();
-        if q_fine.abs() > 1e-12 && (q_fine - q_coarse).abs() > 1e-14 {
+        let q_coarse: R = density.iter().copied().sum::<R>() * R::constant(grid.index.dv());
+        let q_fine: R = fine_rho.iter().copied().sum::<R>() * R::constant(fine_grid.index.dv());
+        if q_fine.mag() > raised_tolerance::<R>(1e-12, TIE_UNITS)
+            && (q_fine - q_coarse).mag() > raised_tolerance::<R>(1e-14, TIE_UNITS)
+        {
             let scale = q_coarse / q_fine;
             for v in &mut fine_rho {
                 *v *= scale;
@@ -763,11 +805,11 @@ pub struct AtomicChargeInputs<'a> {
     pub proatomic: Option<&'a [ProatomicRadial]>,
 }
 
-pub fn compute_partial_charges(
+pub fn compute_partial_charges<R: Real + Sum>(
     ctx: &Context,
     method: &str,
     grid: &SpatialGrid,
-    density: &[f64],
+    density: &[R],
     atoms: AtomicChargeInputs<'_>,
     interpolate: bool,
 ) -> Result<PartialCharges> {
@@ -796,7 +838,7 @@ pub fn compute_partial_charges(
             "positions, valence_charges, and augmentation must be nonempty and match atom count",
         ));
     }
-    finite(density, "electron density")?;
+    finite_values(density, "electron density")?;
     finite(valence_charges, "valence charges")?;
     finite(augmentation, "PAW augmentation charges")?;
     for p in positions {
@@ -812,7 +854,7 @@ pub fn compute_partial_charges(
     } else {
         None
     };
-    let (work_grid, work_density): (&SpatialGrid, &[f64]) = match &refined {
+    let (work_grid, work_density): (&SpatialGrid, &[R]) = match &refined {
         Some((fg, fd)) => (fg, fd.as_slice()),
         None => (grid, density),
     };
@@ -851,14 +893,15 @@ pub fn compute_partial_charges(
     let populations: Vec<f64> = smooth_pops
         .into_iter()
         .zip(augmentation)
-        .map(|(s, &aug)| s + aug)
+        .map(|(s, &aug)| s.report() + aug)
         .collect();
     let charges: Vec<f64> = valence_charges
         .iter()
         .zip(&populations)
         .map(|(&z, &pop)| z - pop)
         .collect();
-    let grid_electrons = work_density.iter().sum::<f64>() * work_grid.index.dv();
+    let grid_electrons =
+        (work_density.iter().copied().sum::<R>() * R::constant(work_grid.index.dv())).report();
     let total_electrons = populations.iter().sum();
     let net_charge = charges.iter().sum();
     Ok(PartialCharges {
@@ -876,9 +919,9 @@ pub fn compute_partial_charges(
 /// Partition spin-density components (`[m_z]` for collinear or `[m_x, m_y, m_z]` for spinor)
 /// into per-atom scalar magnetic moments using Hirshfeld proatomic weights plus PAW on-site
 /// spin augmentation moments.
-pub fn compute_magnetic_moments(
+pub fn compute_magnetic_moments<R: Real + Sum>(
     grid: &SpatialGrid,
-    spin_densities: &[&[f64]],
+    spin_densities: &[&[R]],
     positions: &[[f64; 3]],
     augmentation: &[Vec<f64>],
     proatomic: &[ProatomicRadial],
@@ -900,14 +943,14 @@ pub fn compute_magnetic_moments(
         if s.len() != n_pts {
             return Err(invalid("spin density length must match grid points"));
         }
-        finite(s, "spin density")?;
+        finite_values(s, "spin density")?;
     }
     for p in positions {
         finite(p, "atom position")?;
     }
     let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
     let kernel = DistanceKernel::new(grid)?;
-    let mut comp_moments = Vec::with_capacity(spin_densities.len());
+    let mut comp_moments: Vec<Vec<R>> = Vec::with_capacity(spin_densities.len());
     for (s, aug) in spin_densities.iter().zip(augmentation) {
         if aug.len() != n_atoms {
             return Err(invalid(
@@ -917,42 +960,47 @@ pub fn compute_magnetic_moments(
         finite(aug, "PAW spin augmentation")?;
         let mut pops = accumulate_hirshfeld(grid, &kernel, s, &centers, proatomic);
         for (p, &a) in pops.iter_mut().zip(aug) {
-            *p += a;
+            *p += R::constant(a);
         }
         comp_moments.push(pops);
     }
     if comp_moments.len() == 1 {
-        return Ok(comp_moments.remove(0));
+        return Ok(comp_moments
+            .remove(0)
+            .into_iter()
+            .map(|p| p.report())
+            .collect());
     }
     if comp_moments.len() != 3 {
         return Err(invalid(
             "spinor magnetic moments require 3 Pauli components",
         ));
     }
+    let negligible = raised_tolerance::<R>(1e-10, TIE_UNITS);
     let total = [
-        comp_moments[0].iter().sum::<f64>(),
-        comp_moments[1].iter().sum::<f64>(),
-        comp_moments[2].iter().sum::<f64>(),
+        comp_moments[0].iter().copied().sum::<R>(),
+        comp_moments[1].iter().copied().sum::<R>(),
+        comp_moments[2].iter().copied().sum::<R>(),
     ];
-    let total_norm = (total[0] * total[0] + total[1] * total[1] + total[2] * total[2]).sqrt();
-    let axis = if total_norm > 1e-10 {
+    let total_norm = (total[0] * total[0] + total[1] * total[1] + total[2] * total[2]).root();
+    let axis = if total_norm > negligible {
         [
             total[0] / total_norm,
             total[1] / total_norm,
             total[2] / total_norm,
         ]
     } else {
-        let mut best_norm = 0.0;
-        let mut best_vec = [0.0; 3];
+        let mut best_norm = R::ZERO;
+        let mut best_vec = [R::ZERO; 3];
         for a in 0..n_atoms {
             let v = [comp_moments[0][a], comp_moments[1][a], comp_moments[2][a]];
-            let nrm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let nrm = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).root();
             if nrm > best_norm {
                 best_norm = nrm;
                 best_vec = v;
             }
         }
-        if best_norm <= 1e-10 {
+        if best_norm <= negligible {
             return Ok(vec![0.0; n_atoms]);
         }
         [
@@ -963,9 +1011,10 @@ pub fn compute_magnetic_moments(
     };
     Ok((0..n_atoms)
         .map(|a| {
-            comp_moments[0][a] * axis[0]
+            (comp_moments[0][a] * axis[0]
                 + comp_moments[1][a] * axis[1]
-                + comp_moments[2][a] * axis[2]
+                + comp_moments[2][a] * axis[2])
+                .report()
         })
         .collect())
 }
@@ -974,9 +1023,9 @@ pub fn compute_magnetic_moments(
 /// $v_i = V_i^{\text{AIM}} / V_i^{\text{free}}$ on `grid` from smooth electron `density`:
 /// $$V_i^{\text{AIM}} = \int r_i^3 w_i(\mathbf{r}) \rho(\mathbf{r})\,d^3r, \qquad
 ///   w_i(\mathbf{r}) = \frac{\rho_i^0(r_i)}{\sum_j \rho_j^0(r_j)}.$$
-pub fn compute_hirshfeld_volume_ratios(
+pub fn compute_hirshfeld_volume_ratios<R: Real>(
     grid: &SpatialGrid,
-    density: &[f64],
+    density: &[R],
     positions: &[[f64; 3]],
     proatomic: &[ProatomicRadial],
 ) -> Result<Vec<f64>> {
@@ -993,14 +1042,14 @@ pub fn compute_hirshfeld_volume_ratios(
             "positions and proatomic densities must be nonempty and match atom count",
         ));
     }
-    finite(density, "electron density")?;
+    finite_values(density, "electron density")?;
     for p in positions {
         finite(p, "atom position")?;
     }
     let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
     let kernel = DistanceKernel::new(grid)?;
-    let dv = grid.index.dv();
-    let mut aim_volumes = vec![0.0f64; n_atoms];
+    let dv = R::constant(grid.index.dv());
+    let mut aim_volumes = vec![R::ZERO; n_atoms];
     let mut dists = vec![0.0f64; n_atoms];
     let mut weights = vec![0.0f64; n_atoms];
     let mut scratch = vec![(0usize, 0.0f64); n_atoms];
@@ -1016,16 +1065,16 @@ pub fn compute_hirshfeld_volume_ratios(
             total += w;
         }
         if total > PROATOMIC_FLOOR {
-            let scale = rho * dv / total;
+            let scale = rho * dv / R::constant(total);
             for a in 0..n_atoms {
                 let d = dists[a];
-                aim_volumes[a] += d * d * d * weights[a] * scale;
+                aim_volumes[a] += R::constant(d * d * d * weights[a]) * scale;
             }
         } else {
             let ties = nearest_weights(&kernel, p, &centers, &mut scratch);
-            let share = rho * dv / ties as f64;
+            let share = rho * dv / R::constant(ties as f64);
             for &(atom, d) in &scratch[..ties] {
-                aim_volumes[atom] += d * d * d * share;
+                aim_volumes[atom] += R::constant(d * d * d) * share;
             }
         }
     }
@@ -1038,7 +1087,7 @@ pub fn compute_hirshfeld_volume_ratios(
                 "free-atom Hirshfeld volume must be finite and positive for atom {a}, got {v_free}"
             )));
         }
-        ratios.push(aim_volumes[a] / v_free);
+        ratios.push((aim_volumes[a] / R::constant(v_free)).report());
     }
     Ok(ratios)
 }

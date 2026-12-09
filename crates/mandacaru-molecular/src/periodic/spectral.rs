@@ -1,14 +1,24 @@
 use super::momentum::BlochBasis;
 use super::*;
+use mandacaru_algebra::Scalar;
+use num_complex::Complex;
 
 /// The Lehmann spectral function of a correlated supercell state at the mesh points:
 /// `A_{nu nu}(k, omega)` for every primitive orbital `nu` (the diagonal of the spectral
 /// matrix in the Lowdin orbitals of the primitive cell), both spins.
-pub struct BlochSpectral {
+///
+/// The poles and weights are of the run's real scalar `T`; the k-points are fractional
+/// coordinates of the geometry and stay `f64`.
+pub struct BlochSpectral<T: Scalar = f64> {
     pub kpoints: Vec<[f64; 3]>,
     pub n_primitive: usize,
     /// `parts[k * n_primitive + nu]`.
-    pub parts: crate::spectral::Spectral,
+    pub parts: crate::spectral::Spectral<T>,
+}
+
+/// A 64-bit coefficient of a Bloch operator (geometry data) rounded once into the run's type.
+fn entered<T: Scalar>(value: C64) -> Complex<T> {
+    Complex::new(T::constant(value.re), T::constant(value.im))
 }
 
 /// `A(k, omega)` of `state` (occupation form, the model's spin-orbital order) in the supercell
@@ -16,15 +26,15 @@ pub struct BlochSpectral {
 /// orbital with no frozen core and no rotation, since the Bloch operators are expansions over
 /// all of them; `kpoints` must be mesh points (the commensurate ones are the only ones a
 /// supercell state resolves).
-pub fn bloch_spectral(
+pub fn bloch_spectral<T: Scalar>(
     ctx: &Context,
     integrals: &MolecularIntegrals,
     mean_field: &crate::MeanField,
     model: &crate::transform::Model,
-    state: &crate::spectral::OccupationState,
+    state: &crate::spectral::OccupationState<T>,
     kpoints: &[[f64; 3]],
     krylov: usize,
-) -> Result<BlochSpectral> {
+) -> Result<BlochSpectral<T>> {
     let supercell = integrals.supercell.as_ref().ok_or_else(|| {
         invalid("a spectral function on the Brillouin zone needs a periodic supercell calculation")
     })?;
@@ -75,7 +85,7 @@ pub fn bloch_spectral(
             for nu in 0..cells.n_primitive {
                 let row = |s: usize| {
                     (0..2 * m)
-                        .map(|p| blocks[s][k][(nu, p)])
+                        .map(|p| entered(blocks[s][k][(nu, p)]))
                         .collect::<Vec<_>>()
                 };
                 rows.push([row(0), row(1)]);
@@ -98,7 +108,7 @@ pub fn bloch_spectral(
     let mut rows = Vec::with_capacity(kpoints.len() * cells.n_primitive);
     for w in &operators {
         for nu in 0..cells.n_primitive {
-            rows.push((0..m).map(|p| w[(nu, p)]).collect::<Vec<_>>());
+            rows.push((0..m).map(|p| entered(w[(nu, p)])).collect::<Vec<_>>());
         }
     }
     let parts =
@@ -110,18 +120,18 @@ pub fn bloch_spectral(
     })
 }
 
-impl BlochSpectral {
+impl<T: Scalar> BlochSpectral<T> {
     /// Per `(k, nu, spin)`, first axis slowest: the energy and weight of the strongest pole of
     /// `A_{nu nu}(k, omega)` (addition and removal together), and the total weight, which is
     /// 1 by the sum rule.
-    pub fn summary(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    pub fn summary(&self) -> (Vec<T>, Vec<T>, Vec<T>) {
         let rows = self.parts.addition.len();
         let mut energy = Vec::with_capacity(rows * 2);
         let mut weight = Vec::with_capacity(rows * 2);
         let mut total = Vec::with_capacity(rows * 2);
         for (add, remove) in self.parts.addition.iter().zip(&self.parts.removal) {
             for s in 0..2 {
-                let mut best = (f64::NAN, 0f64);
+                let mut best = (T::constant(f64::NAN), T::ZERO);
                 for poles in [&add[s], &remove[s]] {
                     for (e, w) in poles.energies.iter().zip(&poles.weights) {
                         if *w > best.1 {
@@ -138,23 +148,24 @@ impl BlochSpectral {
     }
 }
 
-impl BlochSpectral {
+impl<T: Scalar> BlochSpectral<T> {
     /// The highest removal pole and the lowest addition pole carrying weight above
     /// `threshold`, over every k, orbital and spin: `-IP` and `-EA` relative to `E0`. Their
     /// midpoint is the chemical potential of the state.
-    pub fn edges(&self, threshold: f64) -> (f64, f64) {
-        let mut removal = f64::NEG_INFINITY;
-        let mut addition = f64::INFINITY;
+    pub fn edges(&self, threshold: f64) -> (T, T) {
+        let threshold = T::constant(threshold);
+        let mut removal = T::constant(f64::NEG_INFINITY);
+        let mut addition = T::constant(f64::INFINITY);
         for (add, remove) in self.parts.addition.iter().zip(&self.parts.removal) {
             for s in 0..2 {
                 for (e, w) in remove[s].energies.iter().zip(&remove[s].weights) {
-                    if *w > threshold {
-                        removal = removal.max(*e);
+                    if *w > threshold && *e > removal {
+                        removal = *e;
                     }
                 }
                 for (e, w) in add[s].energies.iter().zip(&add[s].weights) {
-                    if *w > threshold {
-                        addition = addition.min(*e);
+                    if *w > threshold && *e < addition {
+                        addition = *e;
                     }
                 }
             }
@@ -163,47 +174,53 @@ impl BlochSpectral {
     }
 
     /// The chemical potential of the state: the midpoint of the two [`edges`](Self::edges).
-    pub fn chemical_potential(&self, threshold: f64) -> f64 {
+    pub fn chemical_potential(&self, threshold: f64) -> T {
         let (removal, addition) = self.edges(threshold);
-        0.5 * (removal + addition)
+        T::constant(0.5) * (removal + addition)
     }
 
     /// The fundamental gap of the state: the lowest addition pole minus the highest removal pole.
-    pub fn gap(&self, threshold: f64) -> f64 {
+    pub fn gap(&self, threshold: f64) -> T {
         let (removal, addition) = self.edges(threshold);
         addition - removal
     }
 }
 
-impl BlochSpectral {
+impl<T: Scalar> BlochSpectral<T> {
     /// `points` energies spanning every pole with `8 eta` of margin on each side.
-    pub fn default_axis(&self, eta: f64, points: usize) -> Result<Vec<f64>> {
-        if !eta.is_finite() || eta <= 0. || points < 2 {
+    pub fn default_axis(&self, eta: T, points: usize) -> Result<Vec<T>> {
+        if !eta.is_finite_value() || eta <= T::ZERO || points < 2 {
             return Err(invalid(
                 "the axis needs a positive broadening and at least two points",
             ));
         }
-        let mut low = f64::INFINITY;
-        let mut high = f64::NEG_INFINITY;
+        let mut low = T::constant(f64::INFINITY);
+        let mut high = T::constant(f64::NEG_INFINITY);
         for part in self.parts.addition.iter().chain(&self.parts.removal) {
             for poles in part {
                 for e in &poles.energies {
-                    low = low.min(*e);
-                    high = high.max(*e);
+                    if *e < low {
+                        low = *e;
+                    }
+                    if *e > high {
+                        high = *e;
+                    }
                 }
             }
         }
-        if !low.is_finite() {
+        if !low.is_finite_value() {
             return Err(invalid("the spectral function has no poles"));
         }
-        let (low, high) = (low - 8. * eta, high + 8. * eta);
+        let margin = T::constant(8.) * eta;
+        let (low, high) = (low - margin, high + margin);
+        let last = T::constant((points - 1) as f64);
         Ok((0..points)
-            .map(|i| low + (high - low) * i as f64 / (points - 1) as f64)
+            .map(|i| low + (high - low) * T::constant(i as f64) / last)
             .collect())
     }
     /// `(nk, axis)`: the trace of `A(k, omega)` over orbitals and spins, Lorentzian of
     /// half-width `eta` (per energy unit, per cell).
-    pub fn broadened(&self, axis: &[f64], eta: f64) -> Result<Vec<f64>> {
+    pub fn broadened(&self, axis: &[T], eta: T) -> Result<Vec<T>> {
         let n = self.n_primitive;
         let mut out = Vec::with_capacity(self.kpoints.len() * axis.len());
         for k in 0..self.kpoints.len() {
@@ -1266,26 +1283,30 @@ impl crate::MeanField {
 /// `Delta_eps(k_mesh) = E^QP(k_mesh) - eps^MF(k_mesh)` over the minimum-image Wigner-Seitz
 /// supercell vectors `R` and adding it onto the unfolded mean-field bands `eps^MF(k)`
 /// (Decision 2: no clipping, no gap floor).
-pub struct CorrelatedBands {
-    pub eigenvalues: Vec<f64>,
+pub struct CorrelatedBands<T: Scalar = f64> {
+    pub eigenvalues: Vec<T>,
     pub spins: usize,
     pub bands: usize,
-    pub chemical_potential: f64,
-    pub removal_edge: f64,
-    pub addition_edge: f64,
+    pub chemical_potential: T,
+    pub removal_edge: T,
+    pub addition_edge: T,
 }
 
 /// Interpolate the correlated quasiparticle bands onto `kpoints` (fractional, primitive
-/// reciprocal lattice) from the Lehmann spectral function on the commensurate mesh.
-pub fn correlated_bands(
+/// reciprocal lattice) from the Lehmann spectral function on the commensurate mesh. The
+/// spectral function, the shift of the quasiparticle energies off the mean-field bands, its
+/// Fourier interpolation and the bands are numbers of the run's type `T`; the mean-field bands of
+/// the molecular engine (64-bit data of the reference) and the phases of the lattice vectors
+/// (geometry) are rounded once into it as they enter.
+pub fn correlated_bands<T: Scalar>(
     ctx: &Context,
     integrals: &MolecularIntegrals,
     mean_field: &crate::MeanField,
     model: &crate::transform::Model,
-    state: &crate::spectral::OccupationState,
+    state: &crate::spectral::OccupationState<T>,
     kpoints: &[[f64; 3]],
     krylov: usize,
-) -> Result<CorrelatedBands> {
+) -> Result<CorrelatedBands<T>> {
     if kpoints.is_empty() {
         return Err(invalid("kpoints cannot be empty"));
     }
@@ -1308,7 +1329,7 @@ pub fn correlated_bands(
     let mf_target = crate::periodic::mean_field_bands(integrals, mean_field, kpoints)?;
     let (qp_energy, _, _) = spectral.summary();
     let (spins, bands, n_prim) = (mf_target.spins, mf_target.bands, spectral.n_primitive);
-    let mut delta_mesh = vec![0.0; spins * nk_mesh * bands];
+    let mut delta_mesh = vec![T::ZERO; spins * nk_mesh * bands];
     for s in 0..spins {
         for k_idx in 0..nk_mesh {
             let mut qp_at_k = Vec::with_capacity(bands);
@@ -1323,33 +1344,57 @@ pub fn correlated_bands(
                     qp_at_k.push(qp_energy[(k_idx * n_prim + nu) * 2 + s]);
                 }
             }
-            qp_at_k.sort_by(f64::total_cmp);
+            qp_at_k.sort_by(|a, b| a.total_order(*b));
             for b in 0..bands {
                 let idx = (s * nk_mesh + k_idx) * bands + b;
-                delta_mesh[idx] = qp_at_k[b] - mf_mesh.eigenvalues[idx];
+                delta_mesh[idx] = qp_at_k[b] - T::constant(mf_mesh.eigenvalues[idx]);
             }
         }
     }
     let ws = supercell.wigner_seitz_vectors();
-    let inv_nk = 1.0 / (nk_mesh as f64);
-    let mut eigenvalues = mf_target.eigenvalues;
+    let inv_nk = T::ONE / T::constant(nk_mesh as f64);
+    let mut eigenvalues: Vec<T> = mf_target
+        .eigenvalues
+        .iter()
+        .map(|&e| T::constant(e))
+        .collect();
+    // The phases of the lattice vectors at the mesh and at the target points (geometry, rounded
+    // once into `T`), the same for every band.
+    let phase = |k: &[f64; 3], r: &[f64; 3], sign: f64| -> Complex<T> {
+        entered(C64::from_polar(
+            1.,
+            sign * 2.0 * PI * (k[0] * r[0] + k[1] * r[1] + k[2] * r[2]),
+        ))
+    };
+    let _phases = ctx.reserve(product(&[
+        ws.len(),
+        nk_mesh + nk_target,
+        size_of::<Complex<T>>(),
+    ])?)?;
+    let on_mesh: Vec<Vec<Complex<T>>> = ws
+        .iter()
+        .map(|(r, _)| mesh_kpoints.iter().map(|km| phase(km, r, -1.)).collect())
+        .collect();
+    let on_target: Vec<Vec<Complex<T>>> = ws
+        .iter()
+        .map(|(r, _)| kpoints.iter().map(|kt| phase(kt, r, 1.)).collect())
+        .collect();
     for s in 0..spins {
         for b in 0..bands {
             let mut delta_r = Vec::with_capacity(ws.len());
-            for &(r, weight) in &ws {
-                let mut sum = C64::new(0., 0.);
-                for (k_idx, km) in mesh_kpoints.iter().enumerate() {
-                    let phase = -2.0 * PI * (km[0] * r[0] + km[1] * r[1] + km[2] * r[2]);
+            for (w, &(r, weight)) in ws.iter().enumerate() {
+                let mut sum = Complex::new(T::ZERO, T::ZERO);
+                for k_idx in 0..nk_mesh {
                     let d = delta_mesh[(s * nk_mesh + k_idx) * bands + b];
-                    sum += C64::from_polar(d, phase);
+                    let unit = on_mesh[w][k_idx];
+                    sum += Complex::new(d * unit.re, d * unit.im);
                 }
                 delta_r.push((r, weight, sum * inv_nk));
             }
-            for (k_idx, kt) in kpoints.iter().enumerate() {
-                let mut shift = 0.0;
-                for &(r, weight, dr) in &delta_r {
-                    let phase = 2.0 * PI * (kt[0] * r[0] + kt[1] * r[1] + kt[2] * r[2]);
-                    shift += weight * (dr * C64::from_polar(1., phase)).re;
+            for k_idx in 0..nk_target {
+                let mut shift = T::ZERO;
+                for (w, &(_, weight, dr)) in delta_r.iter().enumerate() {
+                    shift += T::constant(weight) * (dr * on_target[w][k_idx]).re;
                 }
                 eigenvalues[(s * nk_target + k_idx) * bands + b] += shift;
             }

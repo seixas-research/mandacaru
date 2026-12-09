@@ -304,7 +304,11 @@ impl Taper {
 
     /// `operator` reduced to the tapered register. Refuses an operator with a term that does not
     /// commute with the symmetries, which tapering would silently replace by its projection.
-    pub fn operator<T: Scalar>(&self, ctx: &Context, operator: &Operator<T>) -> Result<Operator<T>> {
+    pub fn operator<T: Scalar>(
+        &self,
+        ctx: &Context,
+        operator: &Operator<T>,
+    ) -> Result<Operator<T>> {
         self.check_symmetric(operator, 0.)?;
         Ok(self.reduce(ctx, operator, Leaks::Refuse)?.0)
     }
@@ -376,10 +380,12 @@ impl Taper {
     fn check_dropped<T: Scalar>(&self, dropped: Dropped<T>) -> Result<()> {
         let count = self.report.dropped;
         let norm = T::constant(self.report.norm);
-        let larger = if dropped.norm > norm { dropped.norm } else { norm };
-        if dropped.count != count
-            || (dropped.norm - norm).mag() > T::OPTIMIZER_TOLERANCE * larger
-        {
+        let larger = if dropped.norm > norm {
+            dropped.norm
+        } else {
+            norm
+        };
+        if dropped.count != count || (dropped.norm - norm).mag() > T::OPTIMIZER_TOLERANCE * larger {
             return Err(Error::Invalid(
                 "the operator is not the Hamiltonian the symmetries were found on: it drops a \
                  different set of terms than the symmetry report counted"

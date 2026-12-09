@@ -335,6 +335,11 @@ fn the_branch_levels_of_a_generated_dataset_are_the_recorded_ones_at_full_resolu
     assert!(worst <= FULL_RESOLUTION_GATE, "{worst:e}");
 }
 
+/// The branch phases are what `with_branch_phases` adds to a diagnosis, whatever the diagnosis
+/// held before and whatever it holds after; this starts from an empty one and asserts only the
+/// branch phases, so the `j`-averaged checks and the branch ghosts, which it never read, are not
+/// computed for nothing. The chain `Diagnosis::run`, `with_branches`, `with_branch_phases` on one
+/// shared cache is exercised by `paw_generate_build::dirac_build_reports_j_branch_phases_in_diagnosis_and_g3`.
 #[test]
 fn diagnosis_branch_phases_populate_for_dirac_datasets() {
     use mandacaru_paw::diagnose::Diagnosis;
@@ -353,10 +358,7 @@ fn diagnosis_branch_phases_populate_for_dirac_datasets() {
             &smooth.semicore,
         );
         let mut cache = AeLogs::new();
-        let diag = Diagnosis::run(&ctx, &smooth, &ae, &mut cache)
-            .unwrap()
-            .with_branches(&ctx, &ds)
-            .unwrap()
+        let diag = Diagnosis::default()
             .with_branch_phases(&ctx, &ds, &ae, &mut cache)
             .unwrap();
         let branch = diag.branch_phases();

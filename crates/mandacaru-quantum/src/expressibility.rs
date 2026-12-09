@@ -23,12 +23,7 @@ pub fn dimension(qubits: usize, particles: Option<[usize; 2]>) -> Result<usize> 
 }
 /// The binned KL divergence of `fidelities` from the Haar distribution of `dimension`, in the
 /// precision of the fidelities.
-pub fn kl<T: Scalar>(
-    ctx: &Context,
-    fidelities: &[T],
-    bins: usize,
-    dimension: usize,
-) -> Result<T> {
+pub fn kl<T: Scalar>(ctx: &Context, fidelities: &[T], bins: usize, dimension: usize) -> Result<T> {
     let (zero, one) = (T::ZERO, T::ONE);
     let slack = T::constant(1e-12);
     if fidelities.is_empty()
@@ -111,8 +106,7 @@ impl<T: Scalar> QuantumProblem<T> {
                     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
                     z ^= z >> 31;
                     // The angle `2 pi u`, `u` the 53 high bits as a number of `[0, 1)`.
-                    *theta = T::constant(2. * std::f64::consts::PI)
-                        * T::constant((z >> 11) as f64)
+                    *theta = T::constant(2. * std::f64::consts::PI) * T::constant((z >> 11) as f64)
                         / T::constant((1u64 << 53) as f64);
                 }
                 self.prepare_state(indices, &parameters, product_form)

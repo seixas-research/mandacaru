@@ -36,10 +36,15 @@ def _quiet(call, *args, **options):
         return call(*args, **options)
 
 
+# Which channels a recipe builds for silicon does not depend on the radial grid of its reference
+# atom, and the default grid costs six times as much.
+SILICON_GRID = {"points": 3000}
+
+
 @pytest.fixture(scope="module")
 def upaw_silicon():
     """The UPAW-LCAO silicon of its recipe, generated once for the tests that read it."""
-    return _quiet(generate_upaw, "Si", ghosts="keep")
+    return _quiet(generate_upaw, "Si", ghosts="keep", **SILICON_GRID)
 
 
 class TestBoundary:
@@ -47,13 +52,15 @@ class TestBoundary:
         assert _channels(upaw_silicon) == [0, 1, 2]
 
     def test_paw_does_not(self):
-        assert _channels(_quiet(generate_paw, "Si", ghosts="keep")) == [0, 1]
+        assert _channels(_quiet(generate_paw, "Si", ghosts="keep", **SILICON_GRID)) == [0, 1]
 
     def test_the_callers_options_win(self):
-        assert _channels(_quiet(generate_upaw, "Si", ghosts="keep", extra_l=0)) == [0, 1]
+        assert _channels(_quiet(generate_upaw, "Si", ghosts="keep", extra_l=0,
+                                **SILICON_GRID)) == [0, 1]
 
     def test_another_functional_is_left_alone(self):
-        assert _channels(_quiet(generate_upaw, "Si", xc="pbe", ghosts="keep")) == [0, 1]
+        assert _channels(_quiet(generate_upaw, "Si", xc="pbe", ghosts="keep",
+                                **SILICON_GRID)) == [0, 1]
 
     def test_the_family_is_still_unitary_and_named(self, upaw_silicon):
         dataset = upaw_silicon

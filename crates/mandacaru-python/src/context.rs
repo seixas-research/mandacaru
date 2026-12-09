@@ -28,6 +28,39 @@ pub(crate) struct PyContext {
     pub(crate) inner: Context,
 }
 
+/// The settings of a proposal-model training a caller enters as `f64`: each is rounded once into
+/// the precision the training runs in.
+struct ProposalTraining {
+    fractions: Vec<f64>,
+    seed: u64,
+    folds: Option<usize>,
+    epochs: usize,
+    mixing: f64,
+    temperature: f64,
+    kinds: Vec<mandacaru_quantum::search::learning::training::Kind>,
+}
+impl ProposalTraining {
+    fn fit_json<T: mandacaru_math::Real>(
+        &self,
+        context: &Context,
+        data: &str,
+        group_by: &str,
+    ) -> mandacaru_math::Result<String> {
+        use mandacaru_quantum::search::learning::training::{self, Options};
+        let options = Options::<T> {
+            fractions: quantum::entered(&self.fractions),
+            seed: self.seed,
+            folds: self.folds,
+            epochs: self.epochs,
+            mixing: T::constant(self.mixing),
+            temperature: T::constant(self.temperature),
+            kinds: self.kinds.clone(),
+            ..Default::default()
+        };
+        training::fit_json(context, data, group_by, &options)
+    }
+}
+
 /// The memory budget of a binding call that is handed no `Context` of its own: one gigabyte, a
 /// ceiling and not an allocation (a call reserves only what it uses). Symmetry detection, the
 /// finite-size grid kernels and the Fourier spectrum share it. An address-space bound such as
@@ -146,7 +179,9 @@ impl PyContext {
             .map_err(error)?;
         array(py, &[atoms, 3], projected.as_slice().to_vec())
     }
-    #[pyo3(signature=(data,*,group_by="molecule",fractions=vec![0.25,0.5,1.0],seed=0,folds=None,gnn_epochs=100,mixing=0.3,temperature=1.0,kinds=vec!["graph".to_string()]))]
+    /// Trains the proposal models on recorded edits in the precision of the run: the records are
+    /// rounded once into it and the training runs in it; the model file holds its numbers.
+    #[pyo3(signature=(data,*,group_by="molecule",fractions=vec![0.25,0.5,1.0],seed=0,folds=None,gnn_epochs=100,mixing=0.3,temperature=1.0,kinds=vec!["graph".to_string()],precision="float64"))]
     fn fit_proposal(
         &self,
         py: Python<'_>,
@@ -159,32 +194,33 @@ impl PyContext {
         mixing: f64,
         temperature: f64,
         kinds: Vec<String>,
+        precision: &str,
     ) -> PyResult<String> {
-        use mandacaru_quantum::{
-            search::learning::training, search::learning::training::Kind,
-            search::learning::training::Options,
-        };
+        use mandacaru_math::storage::Precision;
+        use mandacaru_quantum::search::learning::training::Kind;
         let kinds = kinds
             .iter()
             .map(|k| Kind::parse(k))
             .collect::<mandacaru_math::Result<Vec<_>>>()
             .map_err(error)?;
-        py.detach(|| {
-            let options = Options {
-                fractions,
-                seed,
-                folds,
-                epochs: gnn_epochs,
-                mixing,
-                temperature,
-                kinds,
-                ..Default::default()
-            };
-            training::fit_json(&self.inner, data, group_by, &options)
+        let precision = quantum::parse_precision(precision)?;
+        let request = ProposalTraining {
+            fractions,
+            seed,
+            folds,
+            epochs: gnn_epochs,
+            mixing,
+            temperature,
+            kinds,
+        };
+        py.detach(|| match precision {
+            Precision::Float64 => request.fit_json::<f64>(&self.inner, data, group_by),
+            Precision::Float32 => request.fit_json::<f32>(&self.inner, data, group_by),
         })
         .map_err(error)
     }
-    #[pyo3(signature=(data,*,group_by="molecule",l2=1e-2,moves=vec!["insert".to_string(),"delete".to_string(),"replace".to_string()]))]
+    /// Fits the multi-move edit rankers in the precision of the run (as [`Self::fit_proposal`]).
+    #[pyo3(signature=(data,*,group_by="molecule",l2=1e-2,moves=vec!["insert".to_string(),"delete".to_string(),"replace".to_string()],precision="float64"))]
     fn fit_edit_proposal(
         &self,
         py: Python<'_>,
@@ -192,15 +228,33 @@ impl PyContext {
         group_by: &str,
         l2: f64,
         moves: Vec<String>,
+        precision: &str,
     ) -> PyResult<String> {
+        use mandacaru_math::{storage::Precision, Real};
         use mandacaru_quantum::{search::learning::data::EditKind, search::learning::training};
         let moves = moves
             .iter()
             .map(|m| EditKind::parse(m))
             .collect::<mandacaru_math::Result<Vec<_>>>()
             .map_err(error)?;
-        py.detach(|| training::fit_edit_json(&self.inner, data, group_by, l2, &moves))
-            .map_err(error)
+        let precision = quantum::parse_precision(precision)?;
+        py.detach(|| match precision {
+            Precision::Float64 => training::fit_edit_json(
+                &self.inner,
+                data,
+                group_by,
+                <f64 as Real>::constant(l2),
+                &moves,
+            ),
+            Precision::Float32 => training::fit_edit_json(
+                &self.inner,
+                data,
+                group_by,
+                <f32 as Real>::constant(l2),
+                &moves,
+            ),
+        })
+        .map_err(error)
     }
     #[pyo3(signature=(qubits,num_particles=None))]
     fn active_space_dimension(

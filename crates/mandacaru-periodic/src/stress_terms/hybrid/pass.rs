@@ -26,15 +26,19 @@
 use super::{Sources, Tangents, Terms};
 use crate::stress_terms::Directions;
 use crate::{
-    input::has_partner, invalid, screened_augmentation::Augmentation,
+    gradient::ordered_sum, input::has_partner, invalid, screened_augmentation::Augmentation,
     screened_exchange::kernel_weights, screened_exchange::occupied_states,
     screened_exchange::periodic_part, screened_exchange::weighted_pairs,
     screened_exchange::ExxDivTreatment, screened_exchange::OccupiedStates,
     screened_exchange::PairInputs, screened_exchange::Part, screened_exchange::Screening,
     setup::strain_grid::VOIGT, star, star::Reduction, Crystal,
 };
-use mandacaru_math::{fft::Fft3, product, storage::MatrixSource, Buffer, Level, Result, C64};
+use crate::{real::PeriodicReal, screened_exchange::read_samples};
+use mandacaru_math::{
+    archive::Scalar, fft::Fft3, product, storage::MatrixSource, Buffer, Level, Real, Result,
+};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// The Voigt row (xx, yy, zz, yz, xz, xy) of the symmetric pair `(a, b)`.
 fn row(a: usize, b: usize) -> usize {
@@ -45,37 +49,35 @@ fn row(a: usize, b: usize) -> usize {
 }
 
 /// `sum_i sum_G kw(G) Re rows_i(G) conj(v_i(G))`.
-fn dot(rows: &[C64], v: &[C64], kw: &[f64]) -> f64 {
+fn dot<R: Real>(rows: &[Complex<R>], v: &[Complex<R>], kw: &[R]) -> R {
     let n = kw.len();
-    rows.chunks(n)
-        .zip(v.chunks(n))
-        .map(|(x, y)| {
+    ordered_sum(rows.chunks(n).zip(v.chunks(n)).map(|(x, y)| {
+        ordered_sum(
             x.iter()
                 .zip(y)
                 .zip(kw)
-                .map(|((x, y), w)| w * (x * y.conj()).re)
-                .sum::<f64>()
-        })
-        .sum()
+                .map(|((x, y), w)| *w * (x * y.conj()).re),
+        )
+    }))
 }
 
 /// The terms of one share or of the sum, one number per strain direction.
-#[derive(Clone, Default)]
-struct Shares {
-    energy: f64,
-    jacobian: Vec<f64>,
-    kernel: Vec<f64>,
-    shape_volume: Vec<f64>,
-    shape_form: Vec<f64>,
-    bra: Vec<f64>,
-    ket: Vec<f64>,
+#[derive(Clone)]
+struct Shares<R: Real> {
+    energy: R,
+    jacobian: Vec<R>,
+    kernel: Vec<R>,
+    shape_volume: Vec<R>,
+    shape_form: Vec<R>,
+    bra: Vec<R>,
+    ket: Vec<R>,
 }
 
-impl Shares {
+impl<R: Real> Shares<R> {
     fn new(directions: usize) -> Self {
-        let zero = || vec![0.; directions];
+        let zero = || vec![R::ZERO; directions];
         Self {
-            energy: 0.,
+            energy: R::ZERO,
             jacobian: zero(),
             kernel: zero(),
             shape_volume: zero(),
@@ -90,16 +92,19 @@ fn trace(e: &[[f64; 3]; 3]) -> f64 {
     e[0][0] + e[1][1] + e[2][2]
 }
 
-pub(super) fn run<M: MatrixSource + Sync>(
-    c: &Crystal,
+pub(super) fn run<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    aug: &Augmentation,
+    aug: &Augmentation<'_, R>,
     tangents: &Tangents,
-    sources: &dyn Sources,
+    sources: &dyn Sources<R>,
     directions: &Directions,
-) -> Result<Terms> {
+) -> Result<Terms>
+where
+    Complex<R>: Scalar,
+{
     let dirs = directions.as_slice();
     let (nk, n, m) = (c.points.len(), c.grid.index.points(), c.m);
     // Rows of the pair buffers and size of the density matrices: `(sigma, mu)` for a spinor.
@@ -108,7 +113,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
     let dv = c.grid.index.dv();
     // The periodic parts of the strain tangents of every k-point and every direction: one
     // `m x N` array per direction and point, charged to the context.
-    let mut tangent: Vec<Vec<Buffer<C64>>> = Vec::with_capacity(nk);
+    let mut tangent: Vec<Vec<Buffer<Complex<R>>>> = Vec::with_capacity(nk);
     for (k, point) in c.points.iter().enumerate() {
         let mut per_pair = Vec::with_capacity(dirs.len());
         for e in dirs {
@@ -116,8 +121,15 @@ pub(super) fn run<M: MatrixSource + Sync>(
             if samples.as_slice().len() != m * n {
                 return Err(invalid("a strain tangent must hold m x N samples"));
             }
-            let mut u = c.context.allocate::<C64>(product(&[m, n])?)?;
-            periodic_part(c, point.k, samples.as_slice(), u.as_mut_slice());
+            let mut u = c.context.allocate::<Complex<R>>(product(&[m, n])?)?;
+            // The tangents of the basis are float64 geometry, rounded once.
+            let mut scratch = Vec::new();
+            periodic_part(
+                c,
+                point.k,
+                R::geometry(samples.as_slice(), &mut scratch),
+                u.as_mut_slice(),
+            );
             per_pair.push(u);
         }
         tangent.push(per_pair);
@@ -129,7 +141,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
     // same strain direction (the directions of a reduced mesh are invariant under its operations, or
     // averaged over them afterwards), so no partner tangents are needed.
     let reduction = star::reduced(c).then(|| Reduction::new(c)).transpose()?;
-    let reversed: Vec<Option<Vec<Buffer<C64>>>> = (0..nk)
+    let reversed: Vec<Option<Vec<Buffer<Complex<R>>>>> = (0..nk)
         .map(|k| {
             if reduction.is_some() || has_partner(&c.points, k) {
                 return Ok(None);
@@ -137,7 +149,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
             tangent[k]
                 .iter()
                 .map(|u| {
-                    let mut out = c.context.allocate::<C64>(u.as_slice().len())?;
+                    let mut out = c.context.allocate::<Complex<R>>(u.as_slice().len())?;
                     for (o, v) in out.as_mut_slice().iter_mut().zip(u.as_slice()) {
                         *o = v.conj();
                     }
@@ -175,7 +187,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
             .checked_add(product(&[b_lanes, lane_bytes])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let mut targets: Vec<Vec<StateLane>> = (0..k_lanes)
+    let mut targets: Vec<Vec<StateLane<R>>> = (0..k_lanes)
         .map(|_| (0..b_lanes).map(|_| StateLane::default()).collect())
         .collect();
     let mut out = Shares::new(dirs.len());
@@ -184,10 +196,15 @@ pub(super) fn run<M: MatrixSource + Sync>(
         let deltas = ctx.map_tasks(Level::Kpts, &mut targets, nk, |lanes, k| {
             let point = &c.points[k];
             let d = matrices[s * nk + k].matrix(&c.context)?;
-            let d = &*d * C64::new(spin_scale, 0.);
-            let mut u = c.context.allocate::<C64>(m * n)?;
-            periodic_part(c, point.k, &point.psi.read(&c.context)?, u.as_mut_slice());
-            let scale = -0.5 * screening.fraction * mult * point.weight;
+            let d = &*d * Complex::new(R::constant(spin_scale), R::ZERO);
+            let mut u = c.context.allocate::<Complex<R>>(m * n)?;
+            periodic_part(
+                c,
+                point.k,
+                read_samples(c, &point.psi)?.as_slice(),
+                u.as_mut_slice(),
+            );
+            let scale = R::constant(-0.5 * screening.fraction) * R::constant(mult) * point.weight;
             let mut shares = Vec::new();
             for source in &occupied {
                 if source.wavefunctions.is_empty() {
@@ -195,9 +212,10 @@ pub(super) fn run<M: MatrixSource + Sync>(
                 }
                 let k_diff = std::array::from_fn(|a| source.k[a] - point.k[a]);
                 let root = kernel_weights(c, k_diff, source.weight, screening.omega, exxdiv)?;
-                let kw: Vec<f64> = root.as_slice().iter().map(|x| x * x).collect();
+                let kw: Vec<R> = root.as_slice().iter().map(|x| *x * *x).collect();
                 let shapes = aug.pair_shapes(c, k_diff)?;
-                let dkernel = sources.kernel(c, k_diff, source.weight, screening.omega, exxdiv)?;
+                let dkernel =
+                    sources.kernel(c, k_diff, source.weight.report(), screening.omega, exxdiv)?;
                 if dkernel.as_slice().len() != 6 * n {
                     return Err(invalid("the kernel strain must hold six rows of N values"));
                 }
@@ -206,7 +224,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
                     .iter()
                     .map(|e| {
                         // The form factor part is linear in the strain: `sum_ab E_ab form(a, b)`.
-                        let mut combined: Option<Buffer<C64>> = None;
+                        let mut combined: Option<Buffer<Complex<R>>> = None;
                         for a in 0..3 {
                             for b in 0..3 {
                                 if e[a][b] == 0. {
@@ -215,12 +233,16 @@ pub(super) fn run<M: MatrixSource + Sync>(
                                 let form = strain.form(&c.context, a, b)?;
                                 let sum = match combined.as_mut() {
                                     Some(sum) => sum,
-                                    None => combined
-                                        .insert(c.context.allocate::<C64>(form.as_slice().len())?),
+                                    None => combined.insert(
+                                        c.context.allocate::<Complex<R>>(form.as_slice().len())?,
+                                    ),
                                 };
+                                // The shape gradients are float64 geometry: each term is formed
+                                // there and rounded once into the sum.
                                 for (to, from) in sum.as_mut_slice().iter_mut().zip(form.as_slice())
                                 {
-                                    *to += from * e[a][b];
+                                    let term = from * e[a][b];
+                                    *to += Complex::new(R::constant(term.re), R::constant(term.im));
                                 }
                             }
                         }
@@ -237,7 +259,7 @@ pub(super) fn run<M: MatrixSource + Sync>(
                     shapes: shapes.as_slice(),
                     dkernel: dkernel.as_slice(),
                     forms: &forms,
-                    prefactor: source.weight * dv / n as f64,
+                    prefactor: source.weight * R::constant(dv) / R::constant(n as f64),
                     source,
                     reduction: reduction.as_ref(),
                     bra_tangents: &tangent[k],
@@ -268,49 +290,59 @@ pub(super) fn run<M: MatrixSource + Sync>(
             add(&mut out, &share);
         }
     }
+    // The terms are presented in float64: each number is formed in the crystal's scalar.
+    let report = |values: &[R]| values.iter().map(|v| v.report()).collect::<Vec<f64>>();
     Ok(Terms {
-        energy: out.energy,
-        jacobian: directions.assemble(&out.jacobian),
-        kernel: directions.assemble(&out.kernel),
-        shape_volume: directions.assemble(&out.shape_volume),
-        shape_form: directions.assemble(&out.shape_form),
-        bra: directions.assemble(&out.bra),
-        ket: directions.assemble(&out.ket),
+        energy: out.energy.report(),
+        jacobian: directions.assemble(&report(&out.jacobian)),
+        kernel: directions.assemble(&report(&out.kernel)),
+        shape_volume: directions.assemble(&report(&out.shape_volume)),
+        shape_form: directions.assemble(&report(&out.shape_form)),
+        bra: directions.assemble(&report(&out.bra)),
+        ket: directions.assemble(&report(&out.ket)),
         ..Terms::default()
     })
 }
 
 /// What a state lane keeps from one state to the next: its transform and its pair buffers, made on
 /// the lane's own thread the first time (so the transform takes the lane's share of the workers).
-#[derive(Default)]
-struct StateLane {
-    fft: Option<Fft3>,
-    buffers: Option<[Buffer<C64>; 4]>,
+struct StateLane<R: Real> {
+    fft: Option<Fft3<R>>,
+    buffers: Option<[Buffer<Complex<R>>; 4]>,
+}
+
+impl<R: Real> Default for StateLane<R> {
+    fn default() -> Self {
+        Self {
+            fft: None,
+            buffers: None,
+        }
+    }
 }
 
 /// What the states of one (target, source) pair share.
-struct PairData<'a> {
-    aug: &'a Augmentation<'a>,
-    point: &'a crate::KPoint,
-    u: &'a [C64],
-    d: &'a DMatrix<C64>,
-    scale: f64,
-    kw: &'a [f64],
-    shapes: &'a [C64],
+struct PairData<'a, R: Real> {
+    aug: &'a Augmentation<'a, R>,
+    point: &'a crate::KPoint<R>,
+    u: &'a [Complex<R>],
+    d: &'a DMatrix<Complex<R>>,
+    scale: R,
+    kw: &'a [R],
+    shapes: &'a [Complex<R>],
     dkernel: &'a [f64],
-    forms: &'a [Buffer<C64>],
-    prefactor: f64,
-    source: &'a OccupiedStates,
+    forms: &'a [Buffer<Complex<R>>],
+    prefactor: R,
+    source: &'a OccupiedStates<R>,
     /// The rotation of the states of a reduced mesh, `None` on a whole or halved one.
     reduction: Option<&'a Reduction>,
-    bra_tangents: &'a [Buffer<C64>],
-    ket_tangents: &'a [Buffer<C64>],
+    bra_tangents: &'a [Buffer<Complex<R>>],
+    ket_tangents: &'a [Buffer<Complex<R>>],
     directions: &'a [[[f64; 3]; 3]],
 }
 
 /// `out += share`, every entry: a share holds one value per entry the state touched and zeros
 /// elsewhere (`out` is never a negative zero, so adding `+0` leaves it as it is).
-fn add(out: &mut Shares, share: &Shares) {
+fn add<R: Real>(out: &mut Shares<R>, share: &Shares<R>) {
     out.energy += share.energy;
     for (to, from) in [
         (&mut out.jacobian, &share.jacobian),
@@ -321,13 +353,21 @@ fn add(out: &mut Shares, share: &Shares) {
         (&mut out.ket, &share.ket),
     ] {
         for (t, f) in to.iter_mut().zip(from) {
-            *t += f;
+            *t += *f;
         }
     }
 }
 
 /// H-1..H-4 of one occupied state of a (target, source) pair, as a delta of the terms.
-fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -> Result<Shares> {
+fn state_terms<R: PeriodicReal>(
+    c: &Crystal<R>,
+    lane: &mut StateLane<R>,
+    pd: &PairData<R>,
+    state: usize,
+) -> Result<Shares<R>>
+where
+    Complex<R>: Scalar,
+{
     let (n, m) = (c.grid.index.points(), c.m);
     let components = if c.spinor { 2 } else { 1 };
     let rows = components * m;
@@ -336,10 +376,10 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
     }
     if lane.buffers.is_none() {
         lane.buffers = Some([
-            c.context.allocate::<C64>(n)?,
-            c.context.allocate::<C64>(rows * n)?,
-            c.context.allocate::<C64>(rows * n)?,
-            c.context.allocate::<C64>(rows * n)?,
+            c.context.allocate::<Complex<R>>(n)?,
+            c.context.allocate::<Complex<R>>(rows * n)?,
+            c.context.allocate::<Complex<R>>(rows * n)?,
+            c.context.allocate::<Complex<R>>(rows * n)?,
         ]);
     }
     let (Some(fft), Some([pair, raw, v, work])) = (lane.fft.as_mut(), lane.buffers.as_mut()) else {
@@ -348,8 +388,8 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
     let (point, source, scale, kw) = (pd.point, pd.source, pd.scale, pd.kw);
     let psi = &source.wavefunctions[state];
     let mut out = Shares::new(pd.directions.len());
-    let mut density = vec![0.; n];
-    let unit = vec![1.; n];
+    let mut density = vec![R::ZERO; n];
+    let unit = vec![R::ONE; n];
     let moments = pd.aug.moments(c, point, &source.projected[state]);
     let both = PairInputs {
         u_k: pd.u,
@@ -360,7 +400,7 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
         part: Part::Both,
     };
     weighted_pairs(c, fft, pair, &both, raw.as_mut_slice())?;
-    v.as_mut_slice().fill(C64::default());
+    v.as_mut_slice().fill(Complex::<R>::default());
     for i in 0..rows {
         for j in 0..rows {
             let dij = pd.d[(i, j)];
@@ -374,20 +414,23 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
             density[at] += (raw.as_slice()[i * n + at] * v.as_slice()[i * n + at].conj()).re;
         }
     }
-    let energy: f64 = scale * kw.iter().zip(&density).map(|(w, r)| w * r).sum::<f64>();
+    let energy: R = scale * ordered_sum(kw.iter().zip(&density).map(|(w, r)| *w * *r));
     out.energy += energy;
     // The kernel's derivative against the pair density, for the six symmetric pairs.
-    let kernel_rows: Vec<f64> = (0..6)
+    let kernel_rows: Vec<R> = (0..6)
         .map(|r| {
+            // The kernel's strain derivative is float64 geometry, rounded once.
             let line = &pd.dkernel[r * n..(r + 1) * n];
-            scale * pd.prefactor * line.iter().zip(&density).map(|(x, r)| x * r).sum::<f64>()
+            scale
+                * pd.prefactor
+                * ordered_sum(line.iter().zip(&density).map(|(x, r)| R::constant(*x) * *r))
         })
         .collect();
     for (d, e) in pd.directions.iter().enumerate() {
-        out.jacobian[d] += trace(e) * energy;
+        out.jacobian[d] += R::constant(trace(e)) * energy;
         for a in 0..3 {
             for b in 0..3 {
-                out.kernel[d] += e[a][b] * kernel_rows[row(a, b)];
+                out.kernel[d] += R::constant(e[a][b]) * kernel_rows[row(a, b)];
             }
         }
     }
@@ -401,9 +444,9 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
         part: Part::Compensation,
     };
     weighted_pairs(c, fft, pair, &comp, work.as_mut_slice())?;
-    let volume = 2. * scale * dot(work.as_slice(), v.as_slice(), kw);
+    let volume = R::constant(2.) * scale * dot(work.as_slice(), v.as_slice(), kw);
     for (d, e) in pd.directions.iter().enumerate() {
-        out.shape_volume[d] -= trace(e) * volume;
+        out.shape_volume[d] -= R::constant(trace(e)) * volume;
     }
     // ... and the form factors.
     for (d, form) in pd.forms.iter().enumerate() {
@@ -416,7 +459,7 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
             part: Part::Compensation,
         };
         weighted_pairs(c, fft, pair, &input, work.as_mut_slice())?;
-        out.shape_form[d] += 2. * scale * dot(work.as_slice(), v.as_slice(), kw);
+        out.shape_form[d] += R::constant(2.) * scale * dot(work.as_slice(), v.as_slice(), kw);
     }
     // H-4: the bra slot (the target's functions) and the ket slot (the state).
     for index in 0..pd.directions.len() {
@@ -429,11 +472,11 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
             part: Part::Pseudo,
         };
         weighted_pairs(c, fft, pair, &bra, work.as_mut_slice())?;
-        out.bra[index] += 2. * scale * dot(work.as_slice(), v.as_slice(), kw);
+        out.bra[index] += R::constant(2.) * scale * dot(work.as_slice(), v.as_slice(), kw);
         // The moved state: one function per spin component.
         let mut moved = Vec::with_capacity(components);
         for component in 0..components {
-            let mut buffer = c.context.allocate::<C64>(n)?;
+            let mut buffer = c.context.allocate::<Complex<R>>(n)?;
             for mu in 0..m {
                 let coefficient = source.coefficients[state][component * m + mu];
                 let slice = &pd.ket_tangents[index].as_slice()[mu * n..(mu + 1) * n];
@@ -444,7 +487,7 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
             moved.push(buffer);
         }
         if let (Some(image), Some(reduction)) = (source.rotation.as_ref(), pd.reduction) {
-            let input: Vec<&[C64]> = moved.iter().map(|b| b.as_slice()).collect();
+            let input: Vec<&[Complex<R>]> = moved.iter().map(|b| b.as_slice()).collect();
             moved = reduction.grid_states(c, c.points[source.point].k, image, &input)?;
         }
         let ket = PairInputs {
@@ -456,7 +499,7 @@ fn state_terms(c: &Crystal, lane: &mut StateLane, pd: &PairData, state: usize) -
             part: Part::Pseudo,
         };
         weighted_pairs(c, fft, pair, &ket, work.as_mut_slice())?;
-        out.ket[index] += 2. * scale * dot(work.as_slice(), v.as_slice(), kw);
+        out.ket[index] += R::constant(2.) * scale * dot(work.as_slice(), v.as_slice(), kw);
     }
     Ok(out)
 }

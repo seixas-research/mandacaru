@@ -544,12 +544,13 @@ fn halved_against_whole(
 
 /// The contraction over one point of each pair (weights `2/N` and `1/N`, the moments of the
 /// compensation charge completed with the conjugate partner) equals the contraction over every
-/// point, term by term, on an H2 chain at (3,1,1) and (3,3,1).
+/// point, term by term, on an H2 chain at (3,3,1) (the (3,1,1) mesh of the same chain is the
+/// listed-crystal and one-body tests below and the p-function test).
 #[test]
 fn the_force_contraction_over_the_pairs_equals_the_whole_contraction_for_s_functions() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let make = || cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    for (mesh, visited) in [([3, 1, 1], 2), ([3, 3, 1], 5)] {
+    for (mesh, visited) in [([3, 3, 1], 5)] {
         let out = halved_against_whole(&ctx, &make, mesh);
         println!(
             "H2 chain {mesh:?}: visited {} before, {} after; largest term {:.3e}, dense {:.3e}; miss: production route {:.2e}, engine on a whole crystal {:.2e} Ha/Bohr; contraction seconds, whole {:.3}, pairs {:.3}",

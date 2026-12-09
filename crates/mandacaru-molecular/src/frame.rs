@@ -24,14 +24,14 @@ use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 /// are one exactly degenerate cluster, inside which the SCF fixes no frame.
 pub const DEGENERACY_TOLERANCE: f64 = 1e-8;
 use mandacaru_math::{linalg::real_eigen, storage::Precision, storage::SampleBlocks};
-use mandacaru_math::{product, Result, C64};
+use mandacaru_math::{product, Result};
 use mandacaru_models::spin::SpinRep;
 use nalgebra::{ComplexField, DMatrix, DVector, Matrix3};
 use num_complex::Complex;
 
 /// [`DEGENERACY_TOLERANCE`] in the scalar of the calculation, or the label difference its
 /// eigensolver resolves ([`MolecularReal::FRAME_NOISE`]) when that is larger.
-fn degeneracy_tolerance<R: MolecularReal>() -> R {
+pub(crate) fn degeneracy_tolerance<R: MolecularReal>() -> R {
     R::constant(DEGENERACY_TOLERANCE).larger(R::FRAME_NOISE)
 }
 
@@ -325,7 +325,7 @@ fn operator_gradient(level: usize, u: [f64; 3]) -> [f64; 3] {
 
 /// The nuclear charge centroid of the molecule and the weight `Z_A / Z` with which it moves with
 /// each atom.
-fn charge_centroid(integrals: &MolecularIntegrals) -> ([f64; 3], Vec<f64>) {
+fn charge_centroid<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> ([f64; 3], Vec<f64>) {
     let numbers = integrals.geometry.numbers();
     let charge: f64 = numbers.iter().map(|&z| f64::from(z)).sum();
     let mut center = [0.; 3];
@@ -343,16 +343,17 @@ fn charge_centroid(integrals: &MolecularIntegrals) -> ([f64; 3], Vec<f64>) {
 /// `sum D_ab d W_ab / dR` (Hartree-free units of the operator, per Bohr, three per atom) of the
 /// raw atomic-orbital matrix `W_ab = sum_g chi_a chi_b w_level(r_g - c) dv` of a lab-frame
 /// operator: the basis functions moving through the fixed field, and the field moving with the
-/// nuclear charge centroid `c`.
-pub(super) fn moment_gradient(
-    integrals: &MolecularIntegrals,
+/// nuclear charge centroid `c`. The operator and its gradient are float64 tables of the
+/// position, rounded where they meet the density; the contractions are `R`.
+pub(super) fn moment_gradient<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     level: usize,
-    d: &DMatrix<f64>,
-) -> Result<Vec<f64>> {
+    d: &DMatrix<R>,
+) -> Result<Vec<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let points = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let (center, shares) = charge_centroid(integrals);
     let offset = |g: usize| {
         let p = integrals.grid.point(g);
@@ -361,10 +362,10 @@ pub(super) fn moment_gradient(
     let field: Vec<f64> = (0..points).map(|g| operators(offset(g))[level]).collect();
     let mut out = integrals.grid_operator_gradient(d, &field)?;
     // The centroid: d w(r - c) / dR_A = -grad w . Z_A / Z, against rho_D = sum D_ab chi_a chi_b.
-    let mut blocks = SampleBlocks::new(ctx, &integrals.samples, m, points)?;
+    let mut blocks = SampleBlocks::<R>::new_in(ctx, &integrals.samples, m, points)?;
     let stride = blocks.stride();
-    let _work = ctx.reserve(product(&[stride, m + 4, 8])?)?;
-    let mut pull = [0f64; 3];
+    let _work = ctx.reserve(product(&[stride, m + 4, std::mem::size_of::<R>()])?)?;
+    let mut pull = [R::ZERO; 3];
     for start in (0..points).step_by(stride) {
         let count = blocks.load(start)?;
         let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
@@ -374,34 +375,34 @@ pub(super) fn moment_gradient(
             nalgebra::Const::<1>,
             nalgebra::Dyn(stride),
         );
-        let weighted: DMatrix<f64> = samples * d;
+        let weighted: DMatrix<R> = samples * d;
         for i in 0..count {
-            let rho: f64 = (0..m).map(|a| weighted[(i, a)] * samples[(i, a)]).sum();
+            let rho: R = (0..m).map(|a| weighted[(i, a)] * samples[(i, a)]).sum();
             let grad = operator_gradient(level, offset(start + i));
             for axis in 0..3 {
-                pull[axis] += rho * grad[axis] * dv;
+                pull[axis] += rho * R::constant(grad[axis]) * dv;
             }
         }
     }
     for (atom, share) in shares.iter().enumerate() {
         for axis in 0..3 {
-            out[3 * atom + axis] -= share * pull[axis];
+            out[3 * atom + axis] -= R::constant(*share) * pull[axis];
         }
     }
     Ok(out)
 }
 
 /// What the deterministic frame of the exactly degenerate clusters adds to an analytic force.
-pub(super) struct FrameResponse {
+pub struct FrameResponse<R: MolecularReal = f64> {
     /// Added to the antisymmetric generalized-Fock matrix `A = G - G^T` of the frame `V` on the
     /// pairs (outside a cluster, inside it): the cluster orbitals' rotation through the off-cluster
     /// rotations.
-    pub antisymmetric: DMatrix<f64>,
+    pub antisymmetric: DMatrix<R>,
     /// `M` of a contribution `sum M_mn dS_mn` (raw atomic-orbital basis): the Lowdin frame's motion
     /// inside the operators.
-    pub overlap: DMatrix<f64>,
+    pub overlap: DMatrix<R>,
     /// The operators' own motion (three per atom).
-    pub explicit: Vec<f64>,
+    pub explicit: Vec<R>,
 }
 
 /// The response of the deterministic cluster frame ([`fix_cluster_gauge`]) of `reference` to a
@@ -413,12 +414,12 @@ pub(super) struct FrameResponse {
 /// three pieces: through the off-cluster rotations (`antisymmetric`), through the Lowdin frame of
 /// `W = X W_ao X` (`overlap`), and through `W_ao` itself (`explicit`). The parallel-transport
 /// part (a cluster's rotation at fixed orthonormal coefficients) is the caller's.
-pub(super) fn frame_response(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    v: &DMatrix<f64>,
-    antisymmetric: &DMatrix<f64>,
-) -> Result<Option<FrameResponse>> {
+pub fn frame_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    v: &DMatrix<R>,
+    antisymmetric: &DMatrix<R>,
+) -> Result<Option<FrameResponse<R>>> {
     let m = v.nrows();
     if !reference.frame_covered(integrals) || v.ncols() != m || antisymmetric.shape() != (m, m) {
         return Ok(None);
@@ -432,10 +433,10 @@ pub(super) fn frame_response(
     let mut response = FrameResponse {
         antisymmetric: DMatrix::zeros(m, m),
         overlap: DMatrix::zeros(m, m),
-        explicit: vec![0.; 3 * integrals.geometry.numbers().len()],
+        explicit: vec![R::ZERO; 3 * integrals.geometry.numbers().len()],
     };
     // B_l: 1/2 A_ji / (w_i - w_j) on the pairs operator l separated (symmetric).
-    let mut b = vec![DMatrix::<f64>::zeros(m, m); moments.operators.len()];
+    let mut b = vec![DMatrix::<R>::zeros(m, m); moments.operators.len()];
     let mut separated = false;
     for cluster in &found {
         let mut groups: Vec<Vec<usize>> = vec![cluster.clone()];
@@ -443,7 +444,7 @@ pub(super) fn frame_response(
             let scale = cluster
                 .iter()
                 .flat_map(|&i| cluster.iter().map(move |&j| (i, j)))
-                .fold(1f64, |a, (i, j)| a.max(q[(i, j)].abs()));
+                .fold(R::ONE, |a, (i, j)| a.larger(q[(i, j)].mag()));
             let gap = moments.resolution * scale;
             let mut next = Vec::new();
             for group in groups {
@@ -452,7 +453,7 @@ pub(super) fn frame_response(
                     continue;
                 }
                 let mut order = group.clone();
-                order.sort_by(|&i, &j| q[(i, i)].total_cmp(&q[(j, j)]));
+                order.sort_by(|&i, &j| q[(i, i)].total_order(q[(j, j)]));
                 let mut parts: Vec<Vec<usize>> = vec![vec![order[0]]];
                 for w in order.windows(2) {
                     if q[(w[1], w[1])] - q[(w[0], w[0])] >= gap {
@@ -465,10 +466,11 @@ pub(super) fn frame_response(
                     for c in &parts[pa + 1..] {
                         for &i in a {
                             for &j in c {
-                                let value = 0.5 * antisymmetric[(j, i)] / (q[(i, i)] - q[(j, j)]);
+                                let value = R::constant(0.5) * antisymmetric[(j, i)]
+                                    / (q[(i, i)] - q[(j, j)]);
                                 b[level][(j, i)] = value;
                                 b[level][(i, j)] = value;
-                                separated |= value != 0.;
+                                separated |= value != R::ZERO;
                             }
                         }
                     }
@@ -488,12 +490,12 @@ pub(super) fn frame_response(
     }
     let in_cluster = |i: usize| found.iter().position(|c| c.contains(&i));
     let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) = real_eigen((&s + s.transpose()) * 0.5)?;
-    let root: Vec<f64> = values.iter().map(|x| x.sqrt()).collect();
+    let (values, u) = real_eigen((&s + s.transpose()) * R::constant(0.5))?;
+    let root: Vec<R> = values.iter().map(|x| x.root()).collect();
     let half = &u * DMatrix::from_diagonal(&DVector::from_vec(root.clone())) * u.transpose();
     for (level, q) in moments.operators.iter().enumerate() {
         let bl = &b[level];
-        if bl.iter().all(|x| *x == 0.) {
+        if bl.iter().all(|x| *x == R::ZERO) {
             continue;
         }
         // Through the off-cluster rotations: 2 sum_{x,i} kappa_xi C_xi, C_xi = sum_j B_ij Q_xj.
@@ -503,9 +505,9 @@ pub(super) fn frame_response(
                 if in_cluster(x) == Some(ci) {
                     continue;
                 }
-                let c: f64 = (0..m).map(|j| bl[(i, j)] * q[(x, j)]).sum();
-                response.antisymmetric[(x, i)] += 2. * c;
-                response.antisymmetric[(i, x)] -= 2. * c;
+                let c: R = (0..m).map(|j| bl[(i, j)] * q[(x, j)]).sum();
+                response.antisymmetric[(x, i)] += R::constant(2.) * c;
+                response.antisymmetric[(i, x)] -= R::constant(2.) * c;
             }
         }
         // sum B_ji dW_ji = tr(B' dW), B' = V B V^T, W = X W_ao X (orthonormal frame).
@@ -513,19 +515,20 @@ pub(super) fn frame_response(
         let w = v * q * v.transpose();
         // The Lowdin frame: 2 tr(B' W S^{1/2} dX), dX = d S^{-1/2}.
         let f = u.transpose() * (&bp * &w * &half) * &u;
-        let mut prime = DMatrix::<f64>::zeros(m, m);
+        let mut prime = DMatrix::<R>::zeros(m, m);
         for i in 0..m {
             for j in 0..m {
-                prime[(i, j)] = -2. * f[(j, i)] / (root[i] * root[j] * (root[i] + root[j]));
+                prime[(i, j)] =
+                    -R::constant(2.) * f[(j, i)] / (root[i] * root[j] * (root[i] + root[j]));
             }
         }
-        response.overlap += &u * ((&prime + prime.transpose()) * 0.5) * u.transpose();
+        response.overlap += &u * ((&prime + prime.transpose()) * R::constant(0.5)) * u.transpose();
         // The operator itself: tr(X B' X dW_ao).
         let d = &integrals.lowdin * &bp * integrals.lowdin.transpose();
         for (t, g) in response.explicit.iter_mut().zip(moment_gradient(
             integrals,
             level,
-            &((&d + d.transpose()) * 0.5),
+            &((&d + d.transpose()) * R::constant(0.5)),
         )?) {
             *t += g;
         }
@@ -619,10 +622,22 @@ pub fn frame_moments<'a, R: MolecularReal>(
         }
         let points = integrals.grid.index.points();
         let dv = R::constant(integrals.grid.index.dv());
-        let stack = R::view(&integrals.orthonormal_samples).ok_or_else(|| {
-            invalid("the orthonormal samples are not stored in the calculation's scalar")
-        })?;
-        let stride = points.min(SampleBlocks::BLOCK);
+        // The rows as the calculation's scalar where they are stored so; float32 rows under a
+        // float64 calculation (the stored precision of the float32 entry route) are read in
+        // blocks, widened as they are loaded.
+        let stack = R::view(&integrals.orthonormal_samples);
+        let mut widened = match stack {
+            Some(_) => None,
+            None => Some(SampleBlocks::new(
+                ctx,
+                &integrals.orthonormal_samples,
+                m,
+                points,
+            )?),
+        };
+        let stride = widened
+            .as_ref()
+            .map_or(points.min(SampleBlocks::BLOCK), SampleBlocks::stride);
         let _work = ctx.reserve(product(&[stride, k + 16, std::mem::size_of::<R>()])?)?;
         let mut operator_sums = vec![DMatrix::<R>::zeros(k, k); 4 * usize::from(with_operators)];
         let mut functional_sums = vec![DVector::<R>::zeros(k); 3];
@@ -640,14 +655,30 @@ pub fn frame_moments<'a, R: MolecularReal>(
         ];
         for start in (0..points).step_by(stride) {
             let count = stride.min(points - start);
-            let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
-                &stack[start..],
-                nalgebra::Dyn(count),
-                nalgebra::Dyn(m),
-                nalgebra::Const::<1>,
-                nalgebra::Dyn(points),
-            );
-            let psi: DMatrix<R> = samples * orbitals;
+            let psi: DMatrix<R> = match (&stack, widened.as_mut()) {
+                (Some(rows), _) => {
+                    let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
+                        &rows[start..],
+                        nalgebra::Dyn(count),
+                        nalgebra::Dyn(m),
+                        nalgebra::Const::<1>,
+                        nalgebra::Dyn(points),
+                    );
+                    samples * orbitals
+                }
+                (None, Some(blocks)) => {
+                    let count = blocks.load(start)?;
+                    let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
+                        blocks.values(),
+                        nalgebra::Dyn(count),
+                        nalgebra::Dyn(m),
+                        nalgebra::Const::<1>,
+                        nalgebra::Dyn(stride),
+                    );
+                    samples.map(R::narrow) * orbitals
+                }
+                (None, None) => unreachable!("rows are viewed or widened"),
+            };
             for i in 0..count {
                 let p = integrals.grid.point(start + i);
                 let mut u = [
@@ -695,7 +726,7 @@ pub fn frame_moments<'a, R: MolecularReal>(
                 .zip(functional_norms)
                 .map(|(f, n)| (f * dv, (n.value() * dv).root()))
                 .collect(),
-            resolution: match R::precision() {
+            resolution: match integrals.samples.precision() {
                 Precision::Float64 => R::constant(1e-6),
                 Precision::Float32 => R::constant(1e-3),
             },
@@ -799,7 +830,7 @@ impl<R: MolecularReal> MeanField<R> {
         }
     }
 }
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// The model orbitals in the frame adapted to the point group of `irreps`, returned and
     /// never stored: no model, selection or force reads it yet (`fix_frame` is untouched).
     ///
@@ -818,9 +849,9 @@ impl MeanField {
     /// cluster stay degenerate under every operator tried (a tie the group frame does not break).
     pub fn adapted_orbitals(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         irreps: &OrbitalIrreps,
-    ) -> Result<DMatrix<C64>> {
+    ) -> Result<DMatrix<Complex<R>>> {
         let unsupported = |reason: String| mandacaru_math::Error::Unsupported(reason);
         if let Some(reason) = &irreps.reason {
             return Err(unsupported(format!(
@@ -837,33 +868,37 @@ impl MeanField {
         let (labels, domains) = self.frame_labels()?;
         let mut orbitals = self.model_orbitals.clone();
         let m = orbitals.ncols();
-        let sampler =
-            super::symmetry::ao_representations(integrals, self, &DMatrix::<C64>::identity(m, m))?;
+        let sampler = super::symmetry::ao_representations(
+            integrals,
+            self,
+            &DMatrix::<Complex<R>>::identity(m, m),
+        )?;
         // The generators in the basis of the model orbitals, and the axes weights that make the
         // signature operator tell every sign pattern apart.
-        let generators: Vec<DMatrix<C64>> = irreps
+        let center = irreps.center.map(R::constant);
+        let generators: Vec<DMatrix<Complex<R>>> = irreps
             .generator_operations
             .iter()
-            .map(|operation| sampler.representation(&irreps.center, operation))
+            .map(|operation| sampler.representation(&center, &operation.map(R::constant)))
             .collect();
         drop(sampler);
         let basis = self.model_orbitals.clone();
         let mut base = frame_moments(integrals, &irreps.axes);
-        let mut provider = |block: &DMatrix<f64>, with_operators: bool| -> Result<Moments> {
+        let mut provider = |block: &DMatrix<R>, with_operators: bool| -> Result<Moments<R>> {
             let mut moments = base(block, with_operators)?;
             if with_operators {
                 // Square roots of primes: two sign patterns of three generators never share a sum.
                 let weights = [2f64.sqrt(), 3f64.sqrt(), 5f64.sqrt()];
                 let k = block.ncols();
-                let w = basis.adjoint() * block.map(|v| C64::new(v, 0.));
-                let mut signature = DMatrix::<f64>::zeros(k, k);
+                let w = basis.adjoint() * block.map(|v| Complex::new(v, R::ZERO));
+                let mut signature = DMatrix::<R>::zeros(k, k);
                 for (j, u) in generators.iter().enumerate() {
                     let u_block = w.adjoint() * u * &w;
                     let leak = (u * &w - &w * &u_block)
                         .iter()
-                        .map(|v| v.norm())
-                        .fold(0., f64::max);
-                    if leak > CLUSTER_INVARIANCE {
+                        .map(|v| v.re.hyp(v.im))
+                        .fold(R::ZERO, R::larger);
+                    if leak > R::constant(CLUSTER_INVARIANCE) {
                         return Err(mandacaru_math::Error::Unsupported(format!(
                             "a degenerate cluster of {k} orbitals is not invariant under the \
                              generator {} of the subgroup {} of {} (it leaks {leak:.1e}): the \
@@ -873,7 +908,8 @@ impl MeanField {
                         )));
                     }
                     let real = u_block.map(|v| v.re);
-                    signature += (&real + real.transpose()) * (0.5 * weights[j % weights.len()]);
+                    signature +=
+                        (&real + real.transpose()) * R::constant(0.5 * weights[j % weights.len()]);
                 }
                 moments.operators.insert(1, signature);
             }
@@ -892,7 +928,7 @@ impl MeanField {
     /// ([`super::transform::Model::frame_adapted`]): the analytic frame response
     /// ([`frame_response`]) differentiates the lab-frame operators only, so the force of the
     /// adapted frame would miss its own frame term.
-    pub fn require_lab_frame(&self, model: &super::transform::Model, what: &str) -> Result<()> {
+    pub fn require_lab_frame(&self, model: &super::transform::Model<R>, what: &str) -> Result<()> {
         if model.frame_adapted {
             return Err(mandacaru_math::Error::Unsupported(format!(
                 "{what} is refused: the model's orbitals are in the point-group frame, and the \
@@ -914,8 +950,8 @@ impl MeanField {
     /// an MP2 selection, or in the reference's labels for an energy selection.
     pub fn split_groups(
         &self,
-        integrals: &MolecularIntegrals,
-        model: &super::transform::Model,
+        integrals: &MolecularIntegrals<R>,
+        model: &super::transform::Model<R>,
     ) -> Result<Vec<SplitGroup>> {
         if self.frame_covered(integrals) || self.method == SpinRep::Spinor {
             return Ok(Vec::new());
@@ -951,20 +987,20 @@ impl MeanField {
                     .map(|d| d.iter().copied().filter(|&i| i < occupied).collect())
                     .collect();
                 for group in clusters(&labels, &occupied_domains)? {
-                    groups.push((kind, labels[group[0]], group));
+                    groups.push((kind, labels[group[0]].report(), group));
                 }
                 let virtuals: Vec<usize> = (occupied..m).collect();
                 for group in clusters(&rotation.occupations, &[virtuals])? {
                     groups.push((
                         "MP2 natural occupation",
-                        rotation.occupations[group[0]],
+                        rotation.occupations[group[0]].report(),
                         group,
                     ));
                 }
             }
             None => {
                 for group in clusters(&labels, &domains)? {
-                    groups.push((kind, labels[group[0]], group));
+                    groups.push((kind, labels[group[0]].report(), group));
                 }
             }
         }
@@ -1001,8 +1037,8 @@ impl MeanField {
     /// sum to zero).
     pub fn require_unsplit(
         &self,
-        integrals: &MolecularIntegrals,
-        model: &super::transform::Model,
+        integrals: &MolecularIntegrals<R>,
+        model: &super::transform::Model<R>,
         what: &str,
     ) -> Result<()> {
         let groups = self.split_groups(integrals, model)?;

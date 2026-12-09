@@ -125,7 +125,7 @@ fn tiles_cover_the_stack_and_refuse_what_is_outside_it() {
     }
     assert!(archived.tile(m, n, 650, 100, &mut scratch).is_err());
     assert!(archived.tile(m + 1, n, 0, 10, &mut scratch).is_err());
-    assert!(ComplexProjector::streaming(&ctx, &archived, m, n + 1).is_err());
+    assert!(ComplexProjector::<_, f64>::streaming(&ctx, &archived, m, n + 1).is_err());
     let mut short = vec![C64::default(); m * 299];
     assert!(archived.tile(m, n, 0, 300, &mut short).is_err());
 }

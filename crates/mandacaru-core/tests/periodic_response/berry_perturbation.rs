@@ -465,8 +465,11 @@ fn relaxed_ion_piezoelectric_of_the_polar_lih_chain_refuses_its_soft_rotational_
     assert!(soft_err.contains("soft or unstable mode"), "{soft_err}");
 }
 
+/// A float32 crystal runs the finite differences of `P`: the charges are finite and their
+/// difference from float64 is reported (the H2 chain's charges are zero by symmetry, so the
+/// difference is the noise of the float32 polarization over the step).
 #[test]
-fn float32_crystal_is_refused() {
+fn float32_crystal_born_charges_run_and_are_compared_with_float64() {
     let cell = berry_support::h2_chain("lda-sr", "lda");
     let base = berry_support::solve(&cell);
     let mut f32_recipe = base.setup.recipe.clone().unwrap();
@@ -479,20 +482,35 @@ fn float32_crystal_is_refused() {
             ..Options::default()
         })
         .unwrap();
-    let f32_perturber = SetupPerturber { setup: &f32_setup };
-    let f32_sampler = Sampler::new(&f32_crystal, &f32_state, &f32_setup).unwrap();
-    let f32_err = born_effective_charges_with(
-        &base.ctx,
-        &f32_sampler,
-        &f32_perturber,
-        [3, 2, 2],
-        0.02,
-        false,
-        false,
-        true,
-    )
-    .err()
-    .expect("float32 must be refused for finite-difference Z*")
-    .to_string();
-    assert!(f32_err.contains("float64"), "{f32_err}");
+    let born = |sampler: &Sampler, perturber: &dyn Perturber| {
+        born_effective_charges_with(
+            &base.ctx,
+            sampler,
+            perturber,
+            [3, 2, 2],
+            0.02,
+            false,
+            false,
+            true,
+        )
+        .unwrap()
+    };
+    let wide = born(
+        &Sampler::new(&base.crystal, &base.state, &base.setup).unwrap(),
+        &SetupPerturber { setup: &base.setup },
+    );
+    let narrow = born(
+        &Sampler::new(&f32_crystal, &f32_state, &f32_setup).unwrap(),
+        &SetupPerturber { setup: &f32_setup },
+    );
+    let mut worst = 0f64;
+    for a in 0..2 {
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!(narrow.charges[a][i][j].is_finite());
+                worst = worst.max((narrow.charges[a][i][j] - wide.charges[a][i][j]).abs());
+            }
+        }
+    }
+    println!("float32 Born charges differ from float64 by at most {worst:.3e} e");
 }

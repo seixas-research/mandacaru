@@ -16,7 +16,7 @@ from mandacaru import Mandacaru, _native
 from mandacaru.integrations.transfer import record
 from mandacaru.utils.logging import parse_output
 
-SETTINGS = dict(method="vasqa", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.25, pool="qeb",
+SETTINGS = dict(method="vasqa", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4, pool="qeb",
                 max_steps=20, seed=7, record=False, profile=False, atomic_units=True,
                 parallelization={"threads": 1})
 
@@ -63,6 +63,26 @@ def test_a_frozen_architecture_re_relaxes_its_angles_and_never_changes():
         assert result.transfer["accepted"] and result.transfer["indices"] == first._raw["indices"]
         assert result._raw["indices"] == first._raw["indices"]
         assert len(result.steps) == 0
+
+
+def test_a_float32_frozen_architecture_carries_its_angles_and_hessian_along_the_trajectory():
+    atoms = bond(.74)
+    settings = dict(SETTINGS, precision="float32", carry_hessian=True)
+    with Mandacaru(atoms=atoms, transfer=True, transfer_steps=0, **settings) as calc:
+        results = []
+        for length in (.74, .75, .76):
+            stretch(atoms, length)
+            results.append(calc.result)
+    first, *later = results
+    assert first._raw["indices"], "the first chain must end on a non-empty ansatz"
+    for result in later:
+        assert result.transfer["accepted"] and result.transfer["indices"] == first._raw["indices"]
+        assert result._raw["indices"] == first._raw["indices"]
+        # The float32 per-type slack: sixteen epsilons per unit of the reference energy.
+        slack = 16 * np.finfo(np.float32).eps * max(1., abs(result.reference_energy))
+        assert result.energy_hartree <= result.reference_energy + slack
+        # The Hessian leaves a float32 run as a float32 array, and a float32 seed re-enters it.
+        assert result._raw["hessian"] is None or result._raw["hessian"].dtype == np.float32
 
 
 def test_a_run_that_fails_before_it_starts_leaves_no_stale_seed_for_the_next_geometry():
@@ -196,7 +216,7 @@ def test_a_malformed_transfer_temperature_raises(value, error):
 def test_the_transfer_temperature_needs_a_transfer_and_a_search():
     with pytest.raises(ValueError, match="transfer_temperature requires transfer=True"):
         Mandacaru(atoms=bond(.74), transfer_temperature=SEEDED, **SETTINGS)
-    options = dict(atoms=bond(.74), basis={"name": "PAW-LCAO", "size": "SZ"}, transfer=True, grid_spacing=.25,
+    options = dict(atoms=bond(.74), basis={"name": "PAW-LCAO", "size": "SZ"}, transfer=True, grid_spacing=.4,
                    parallelization={"threads": 1})
     with pytest.raises(ValueError, match="does not use: transfer_temperature"):
         Mandacaru(method="adapt-vqe", transfer_temperature=SEEDED, **options)
@@ -365,5 +385,5 @@ def test_the_images_of_a_band_start_each_from_its_neighbor_and_the_band_has_a_ba
 
 def test_a_non_search_method_does_not_take_a_donor(donor):
     with pytest.raises(ValueError, match="does not use: transfer_from"):
-        Mandacaru(method="adapt-vqe", atoms=bond(.75), basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.25,
+        Mandacaru(method="adapt-vqe", atoms=bond(.75), basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4,
                   transfer=True, transfer_from=donor, parallelization={"threads": 1})

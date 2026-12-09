@@ -247,7 +247,7 @@ fn the_double_group_prunes_the_pool_of_a_spin_orbit_molecule_and_unlabeled_spino
         assert!(plain.orbital_irreps.is_none() && plain.crystal_point_symmetry.is_none());
         let irreps = model.orbital_irreps.as_ref().expect("symmetry is on");
         assert!(irreps.reason.is_none(), "{:?}", irreps.reason);
-        assert!(irreps.frame.is_some());
+        assert!(irreps.spinors);
         assert_eq!(irreps.generators, ["C2"]);
         assert_eq!(irreps.subgroup, "C2 double group");
         assert_eq!(model.orbital_indices.len(), 6);

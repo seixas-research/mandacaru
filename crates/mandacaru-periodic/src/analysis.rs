@@ -1,35 +1,92 @@
 //! Gauge-invariant subspace projection and projected densities of states (Berry phases and
 //! Wilson loops are `periodic::berry`).
-use super::{invalid, Crystal, PeriodicResult};
+use super::{invalid, real::PeriodicReal, Crystal, PeriodicResult};
 use mandacaru_math::{
+    archive::Scalar,
     linalg::eigen,
-    product,
+    product, raised_tolerance, running_sum,
     storage::{MatrixSource, Precision},
-    Buffer, Result, C64,
+    Buffer, Real, Result, C64,
 };
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 pub struct Projection {
     pub weights: Buffer<f64>,
     pub hamiltonians: Buffer<C64>,
 }
-/// Projected DOS streams a single k-point's orbitals. The retained result
-/// need not carry a dense (spin,k,basis,band) probability tensor.
-pub fn projected_dos(
+/// The Gaussian-broadened density of states of the converged bands on `axis` (Hartree), one
+/// column, or with `projected` one per band (the weight of the band's orthogonalized orbitals,
+/// streamed one `k`-point at a time: the result need not carry a dense (spin,k,basis,band)
+/// probability tensor). A float32 crystal is read in float32: narrowed once, exactly. Values come
+/// back as the `f64` of the interface.
+pub fn density_of_states(
     c: &Crystal,
     result: &PeriodicResult,
     axis: &[f64],
     width: f64,
+    projected: bool,
 ) -> Result<Buffer<f64>> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        let axis: Vec<f32> = axis.iter().map(|x| f32::constant(*x)).collect();
+        let out = density_in(&narrow, &state, &axis, f32::constant(width), projected)?;
+        let mut wide = c.context.allocate::<f64>(out.as_slice().len())?;
+        for (to, from) in wide.as_mut_slice().iter_mut().zip(out.as_slice()) {
+            *to = from.report();
+        }
+        return Ok(wide);
+    }
+    density_in(c, result, axis, width, projected)
+}
+
+/// [`density_of_states`] in the scalar `R` of the crystal.
+fn density_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    axis: &[R],
+    width: R,
+    projected: bool,
+) -> Result<Buffer<R>>
+where
+    Complex<R>: Scalar,
+{
+    if projected {
+        return projected_dos(c, result, axis, width);
+    }
+    let weights = (0..c.spins)
+        .flat_map(|_| c.points.iter().map(|p| p.weight))
+        .collect::<Vec<_>>();
+    super::spectrum::broaden(
+        &c.context,
+        axis,
+        &result.eigenvalues,
+        &weights,
+        width,
+        R::constant(c.degeneracy()),
+        None,
+    )
+}
+
+fn projected_dos<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    axis: &[R],
+    width: R,
+) -> Result<Buffer<R>>
+where
+    Complex<R>: Scalar,
+{
     let ctx = &c.context;
     let m = c.bands();
-    let mut out = ctx.allocate::<f64>(product(&[axis.len(), m])?)?;
+    let mut out = ctx.allocate::<R>(product(&[axis.len(), m])?)?;
     let _work = ctx.reserve(product(&[m, m, 16, 8])?)?;
     for spin in 0..c.spins {
         for (k, point) in c.points.iter().enumerate() {
             let coefficients = result.coefficients[spin * c.points.len() + k].matrix(ctx)?;
             let transform = &point.lowdin * &point.overlap;
             let vectors = if c.spinor {
-                let mut vectors = DMatrix::<C64>::zeros(m, m);
+                let mut vectors = DMatrix::<Complex<R>>::zeros(m, m);
                 for s in 0..2 {
                     let block = &transform * coefficients.rows(s * c.m, c.m);
                     vectors.view_mut((s * c.m, 0), (c.m, m)).copy_from(&block);
@@ -50,22 +107,43 @@ pub fn projected_dos(
                 std::slice::from_ref(&result.eigenvalues[spin * c.points.len() + k]),
                 &[point.weight],
                 width,
-                c.degeneracy(),
+                R::constant(c.degeneracy()),
                 Some((&weights, m)),
             )?;
             for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
-                *to += from;
+                *to += *from;
             }
         }
     }
     Ok(out)
 }
+/// The weight of every band on the span of the trial functions `trials` (row-major `bands x
+/// targets`) and the Hamiltonian in that span, per spin and k-point. A float32 crystal is read in
+/// float32: narrowed once, exactly. Values come back as the `f64` of the interface.
 pub fn projectability(
     c: &Crystal,
     result: &PeriodicResult,
     trials: &[C64],
     targets: usize,
 ) -> Result<Projection> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        return projection_in(&narrow, &state, trials, targets);
+    }
+    projection_in(c, result, trials, targets)
+}
+
+/// [`projectability`] in the scalar `R` of the crystal; the trial functions are rounded once.
+fn projection_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    trials: &[C64],
+    targets: usize,
+) -> Result<Projection>
+where
+    Complex<R>: Scalar,
+{
     let m = c.bands();
     if targets == 0
         || targets > m
@@ -78,17 +156,24 @@ pub fn projectability(
     }
     let ctx = &c.context;
     let _memory = ctx.reserve(product(&[m, m, 16, 16])?)?;
-    let t = DMatrix::from_row_slice(m, targets, trials);
+    let rounded: Vec<Complex<R>> = trials
+        .iter()
+        .map(|v| Complex::new(R::constant(v.re), R::constant(v.im)))
+        .collect();
+    let t = DMatrix::from_row_slice(m, targets, &rounded);
     let nk = c.points.len();
     let mut weights = ctx.allocate::<f64>(product(&[c.spins, nk, m])?)?;
     let mut hamiltonians = ctx.allocate::<C64>(product(&[c.spins, nk, targets, targets])?)?;
+    // The smallest eigenvalue of the trial Gram matrix below which the trials are dependent:
+    // `1e-10` at float64, raised to what the arithmetic resolves at another precision.
+    let dependent = raised_tolerance::<R>(1e-10, 64);
     for (k, point) in c.points.iter().enumerate() {
         let overlap = if c.spinor {
             DMatrix::from_fn(m, m, |i, j| {
                 if i / c.m == j / c.m {
                     point.overlap[(i % c.m, j % c.m)]
                 } else {
-                    C64::default()
+                    Complex::new(R::ZERO, R::ZERO)
                 }
             })
         } else {
@@ -96,7 +181,7 @@ pub fn projectability(
         };
         let gram = t.adjoint() * &overlap * &t;
         let (s, u) = eigen(gram)?;
-        if s[0] <= 1e-10 {
+        if s[0] <= dependent {
             return Err(invalid(
                 "periodic trial functions are linearly dependent in the overlap metric",
             ));
@@ -105,7 +190,7 @@ pub fn projectability(
             * &u
             * DMatrix::from_diagonal(&DVector::from_iterator(
                 targets,
-                s.iter().map(|s| C64::new(1. / s.sqrt(), 0.)),
+                s.iter().map(|s| Complex::new(R::ONE / s.root(), R::ZERO)),
             ))
             * u.adjoint();
         for spin in 0..c.spins {
@@ -113,20 +198,20 @@ pub fn projectability(
                 result.coefficients[spin * nk + k].matrix(ctx)?.adjoint() * &overlap * &normalized;
             for b in 0..m {
                 weights.as_mut_slice()[(spin * nk + k) * m + b] =
-                    (0..targets).map(|j| a[(b, j)].norm_sqr()).sum();
+                    running_sum((0..targets).map(|j| a[(b, j)].norm_sqr())).report();
             }
             let h = a.adjoint()
                 * DMatrix::from_diagonal(&DVector::from_iterator(
                     m,
                     result.eigenvalues[spin * nk + k]
                         .iter()
-                        .map(|e| C64::new(*e, 0.)),
+                        .map(|e| Complex::new(*e, R::ZERO)),
                 ))
                 * &a;
             for i in 0..targets {
                 for j in 0..targets {
                     hamiltonians.as_mut_slice()[((spin * nk + k) * targets + i) * targets + j] =
-                        h[(i, j)];
+                        C64::new(h[(i, j)].re.report(), h[(i, j)].im.report());
                 }
             }
         }
@@ -158,9 +243,9 @@ pub struct OffMeshBands {
 /// `periodic_kept_bands` cover silicon in LDA, spin-polarized LDA and PBE). Any other (a meta
 /// functional, a Hubbard shell, single precision) forms the list as before, and its repeated
 /// lists are still read from the kept bands.
-fn holds_the_points_of(
-    c: &Crystal,
-    result: &PeriodicResult,
+fn holds_the_points_of<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     fractional_k: &[[f64; 3]],
 ) -> Result<bool> {
     Ok(!c.spinor
@@ -211,27 +296,74 @@ pub fn bands_at(
     if let Some(bands) = read {
         return Ok(bands);
     }
-    let bands = if holds_the_points_of(c, result, fractional_k)? {
-        bands_of_points(c, result, &c.points)?
+    let bands = if c.precision == Precision::Float32 {
+        // A float32 crystal is read in float32: narrowed once, exactly (it holds float32 values).
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(ctx)?;
+        bands_formed(&narrow, setup, &state, fractional_k)?
     } else {
-        let weights = vec![1.0 / n_k as f64; n_k];
-        let points = {
-            let _clock = ctx.stage("bands matrices");
-            setup.matrices_at(ctx, fractional_k, &weights)?
-        };
-        bands_of_points(c, result, &points)?
+        bands_formed(c, setup, result, fractional_k)?
     };
     let _clock = ctx.stage("bands kept store");
     result.kept_bands.keep(ctx, owner, fractional_k, &bands)?;
     Ok(bands)
 }
 
-/// [`bands_at`] at k-points whose matrices are already assembled (`points`, in that order).
+/// The bands of `result` at `fractional_k` in the scalar of the crystal: its own points when it
+/// holds exactly the list, the list formed by the setup otherwise.
+fn bands_formed<R: PeriodicReal>(
+    c: &Crystal<R>,
+    setup: &super::setup::PeriodicSetup,
+    result: &PeriodicResult<R>,
+    fractional_k: &[[f64; 3]],
+) -> Result<OffMeshBands>
+where
+    Complex<R>: Scalar,
+{
+    let ctx = &c.context;
+    if holds_the_points_of(c, result, fractional_k)? {
+        return bands_of_points_in(c, result, &c.points);
+    }
+    let weights = vec![1.0 / fractional_k.len() as f64; fractional_k.len()];
+    let points = {
+        let _clock = ctx.stage("bands matrices");
+        setup
+            .matrices_at(ctx, fractional_k, &weights)?
+            .into_iter()
+            .map(|point| point.in_scalar::<R>())
+            .collect::<Vec<_>>()
+    };
+    bands_of_points_in(c, result, &points)
+}
+
+/// [`bands_at`] at k-points whose matrices are already assembled (`points`, in that order). A
+/// float32 crystal is read in float32: crystal, result and points are narrowed once, exactly.
 pub fn bands_of_points(
     c: &Crystal,
     result: &PeriodicResult,
-    points: &[super::KPoint],
+    points: Vec<super::KPoint>,
 ) -> Result<OffMeshBands> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        let points: Vec<_> = points
+            .into_iter()
+            .map(|point| point.in_scalar::<f32>())
+            .collect();
+        return bands_of_points_in(&narrow, &state, &points);
+    }
+    bands_of_points_in(c, result, &points)
+}
+
+/// [`bands_of_points`] in the scalar `R` of the crystal.
+fn bands_of_points_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    points: &[super::KPoint<R>],
+) -> Result<OffMeshBands>
+where
+    Complex<R>: Scalar,
+{
     let ctx = &c.context;
     let n_k = points.len();
     if n_k == 0 {
@@ -275,10 +407,10 @@ pub fn bands_of_points(
             result.hubbard.as_ref().map(|h| &h.operators[s]),
             exchange.as_ref(),
         )?;
-        let eigenvalues: Vec<f64> = e.iter().map(|e| e + c.reference).collect();
+        let eigenvalues: Vec<f64> = e.iter().map(|e| (*e + c.reference).report()).collect();
         let projections: Vec<f64> = (0..m)
             .flat_map(|a| (0..m).map(move |b| (a, b)))
-            .map(|(a, b)| y[(a, b)].norm_sqr())
+            .map(|(a, b)| y[(a, b)].norm_sqr().report())
             .collect();
         Ok((eigenvalues, projections))
     };
@@ -303,8 +435,8 @@ pub fn bands_of_points(
     })
 }
 
-fn resolve_centers_and_valences(
-    c: &Crystal,
+fn resolve_centers_and_valences<R: PeriodicReal>(
+    c: &Crystal<R>,
     numbers: &[u8],
     positions: Option<&[[f64; 3]]>,
     valence_charges: Option<&[f64]>,
@@ -334,8 +466,8 @@ fn resolve_centers_and_valences(
     Ok((centers, valences))
 }
 
-fn hirshfeld_proatomic(
-    c: &Crystal,
+fn hirshfeld_proatomic<R: PeriodicReal>(
+    c: &Crystal<R>,
     numbers: &[u8],
     valences: &[f64],
 ) -> Vec<mandacaru_math::partial_charges::ProatomicRadial> {
@@ -358,10 +490,45 @@ fn hirshfeld_proatomic(
 }
 
 /// Partition periodic crystal smooth electron density plus PAW on-site augmentation charges into
-/// atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`).
+/// atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`). A float32 crystal is read
+/// in float32: narrowed once, exactly. The charges come back as the `f64` of the interface.
 pub fn partial_charges(
     c: &Crystal,
     result: &PeriodicResult,
+    method: &str,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+    interpolate: bool,
+) -> Result<mandacaru_math::partial_charges::PartialCharges> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        return charges_in(
+            &narrow,
+            &state,
+            method,
+            numbers,
+            positions,
+            valence_charges,
+            interpolate,
+        );
+    }
+    charges_in(
+        c,
+        result,
+        method,
+        numbers,
+        positions,
+        valence_charges,
+        interpolate,
+    )
+}
+
+/// [`partial_charges`] in the scalar `R` of the crystal.
+fn charges_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     method: &str,
     numbers: &[u8],
     positions: Option<&[[f64; 3]]>,
@@ -373,20 +540,21 @@ pub fn partial_charges(
     let n_atoms = centers.len();
     let n = c.grid.index.points();
     let rho_slice = result.density.as_slice();
-    let total_rho: Vec<f64> = if c.spinor || c.spins == 1 {
+    let total_rho: Vec<R> = if c.spinor || c.spins == 1 {
         rho_slice[..n].to_vec()
     } else {
         (0..n).map(|k| rho_slice[k] + rho_slice[n + k]).collect()
     };
-    let mut augmentation = vec![0.; n_atoms];
+    let mut augmentation = vec![R::ZERO; n_atoms];
     if let Some(desc) = &c.description {
-        let sqrt_4pi = (4. * PI).sqrt();
+        let sqrt_4pi = R::constant((4. * PI).sqrt());
         for (idx, &(atom, l, m)) in desc.channels.iter().enumerate() {
             if l == 0 && m == 0 && atom < n_atoms && idx < result.moments.as_slice().len() {
                 augmentation[atom] += sqrt_4pi * result.moments.as_slice()[idx].re;
             }
         }
     }
+    let augmentation: Vec<f64> = augmentation.iter().map(|x| x.report()).collect();
     let proatomic = if method.eq_ignore_ascii_case("hirshfeld") {
         Some(hirshfeld_proatomic(c, numbers, &valences))
     } else {
@@ -416,10 +584,26 @@ pub fn hirshfeld_volume_ratios(
     positions: Option<&[[f64; 3]]>,
     valence_charges: Option<&[f64]>,
 ) -> Result<Vec<f64>> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        return ratios_in(&narrow, &state, numbers, positions, valence_charges);
+    }
+    ratios_in(c, result, numbers, positions, valence_charges)
+}
+
+/// [`hirshfeld_volume_ratios`] in the scalar `R` of the crystal.
+fn ratios_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+) -> Result<Vec<f64>> {
     let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
     let n = c.grid.index.points();
     let rho_slice = result.density.as_slice();
-    let total_rho: Vec<f64> = if c.spinor || c.spins == 1 {
+    let total_rho: Vec<R> = if c.spinor || c.spins == 1 {
         rho_slice[..n].to_vec()
     } else {
         (0..n).map(|k| rho_slice[k] + rho_slice[n + k]).collect()
@@ -430,37 +614,36 @@ pub fn hirshfeld_volume_ratios(
     )
 }
 
-fn periodic_spin_augmentation(
-    c: &Crystal,
-    matrices: &[nalgebra::DMatrix<mandacaru_math::C64>],
+fn periodic_spin_augmentation<R: PeriodicReal>(
+    c: &Crystal<R>,
+    matrices: &[DMatrix<Complex<R>>],
     n_atoms: usize,
 ) -> Vec<f64> {
-    use mandacaru_math::C64;
     use std::f64::consts::PI;
-    let mut aug = vec![0.0; n_atoms];
+    let mut aug = vec![R::ZERO; n_atoms];
     let Some(desc) = &c.description else {
-        return aug;
+        return vec![0.0; n_atoms];
     };
     let p = c.p;
     if p == 0 || c.channels == 0 {
-        return aug;
+        return vec![0.0; n_atoms];
     }
-    let mut projected = nalgebra::DMatrix::<C64>::zeros(p, p);
+    let mut projected = DMatrix::<Complex<R>>::zeros(p, p);
     for (point, d) in c.points.iter().zip(matrices) {
         let pd = &point.projections * d * point.projections.adjoint();
-        projected += pd * C64::new(point.weight, 0.0);
+        projected += pd * Complex::new(point.weight, R::ZERO);
     }
-    let mut raw = vec![C64::new(0.0, 0.0); c.channels];
+    let mut raw = vec![Complex::new(R::ZERO, R::ZERO); c.channels];
     for (a, slot) in raw.iter_mut().enumerate() {
         *slot = (0..p)
             .flat_map(|i| (0..p).map(move |j| (i, j)))
             .map(|(i, j)| projected[(i, j)] * c.blocks.as_slice()[(a * p + j) * p + i])
             .sum();
     }
-    let sqrt_4pi = (4. * PI).sqrt();
+    let sqrt_4pi = R::constant((4. * PI).sqrt());
     for (idx, &(atom, l, m)) in desc.channels.iter().enumerate() {
         if l == 0 && m == 0 && atom < n_atoms && idx < c.channels {
-            let val: C64 = if c.qsym.as_slice().len() == c.channels * c.channels {
+            let val: Complex<R> = if c.qsym.as_slice().len() == c.channels * c.channels {
                 (0..c.channels)
                     .map(|b| c.qsym.as_slice()[idx * c.channels + b] * raw[b])
                     .sum()
@@ -470,7 +653,7 @@ fn periodic_spin_augmentation(
             aug[atom] += sqrt_4pi * val.re;
         }
     }
-    aug
+    aug.iter().map(|x| x.report()).collect()
 }
 
 /// Per-atom magnetic moments (in Bohr magnetons) of a periodic crystal from Hirshfeld partitioning
@@ -482,7 +665,25 @@ pub fn magnetic_moments(
     positions: Option<&[[f64; 3]]>,
     valence_charges: Option<&[f64]>,
 ) -> Result<Vec<f64>> {
-    use mandacaru_math::storage::MatrixSource;
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        return moments_in(&narrow, &state, numbers, positions, valence_charges);
+    }
+    moments_in(c, result, numbers, positions, valence_charges)
+}
+
+/// [`magnetic_moments`] in the scalar `R` of the crystal.
+fn moments_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+) -> Result<Vec<f64>>
+where
+    Complex<R>: Scalar,
+{
     let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
     let n_atoms = centers.len();
     if (!c.spinor && c.spins == 1) || c.time_reversal {
@@ -496,7 +697,7 @@ pub fn magnetic_moments(
         if rho_slice.len() < 2 * n || result.matrices.len() < 2 * nk {
             return Ok(vec![0.0; n_atoms]);
         }
-        let spin_rho: Vec<f64> = (0..n).map(|k| rho_slice[k] - rho_slice[n + k]).collect();
+        let spin_rho: Vec<R> = (0..n).map(|k| rho_slice[k] - rho_slice[n + k]).collect();
         let mut diff_mats = Vec::with_capacity(nk);
         for k in 0..nk {
             let up = result.matrices[k].matrix(&c.context)?;

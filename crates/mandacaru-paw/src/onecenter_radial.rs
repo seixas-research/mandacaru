@@ -5,7 +5,8 @@
 //! squared 3j symbol).
 use super::{invalid, multipole::shape_function};
 use mandacaru_math::{
-    radial::gauss_legendre, spline::simpson_weights, spline::Cubic, Context, Result,
+    radial::gauss_legendre, spline::simpson_weights, spline::Cubic, Accumulator, Context, Real,
+    Result,
 };
 use std::f64::consts::PI;
 
@@ -277,34 +278,39 @@ pub fn long_range_shape_spline(
 }
 
 /// `np.gradient(f, x)` with the default first-order edges.
-pub fn gradient_first_edge(x: &[f64], f: &[f64]) -> Result<Vec<f64>> {
+/// The radial nodes `x` are geometry (float64) and the values `f` are in the scalar `R` of the
+/// calculation: each step and weight is formed in float64 and rounded once.
+pub fn gradient_first_edge<R: Real>(x: &[f64], f: &[R]) -> Result<Vec<R>> {
     let n = x.len();
     if n < 2 || f.len() != n {
         return Err(invalid("a gradient needs matching arrays of two points"));
     }
     let steps = x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
     let uniform = steps.iter().all(|s| *s == steps[0]);
-    let mut out = vec![0.; n];
-    out[0] = (f[1] - f[0]) / steps[0];
-    out[n - 1] = (f[n - 1] - f[n - 2]) / steps[n - 2];
+    let mut out = vec![R::ZERO; n];
+    out[0] = (f[1] - f[0]) / R::constant(steps[0]);
+    out[n - 1] = (f[n - 1] - f[n - 2]) / R::constant(steps[n - 2]);
     for i in 1..n.saturating_sub(1) {
         out[i] = if uniform {
-            (f[i + 1] - f[i - 1]) / (2. * steps[0])
+            (f[i + 1] - f[i - 1]) / R::constant(2. * steps[0])
         } else {
             let (hs, hd) = (steps[i - 1], steps[i]);
-            (hs * hs * f[i + 1] - hd * hd * f[i - 1] + (hd * hd - hs * hs) * f[i])
-                / (hs * hd * (hd + hs))
+            (R::constant(hs * hs) * f[i + 1] - R::constant(hd * hd) * f[i - 1]
+                + R::constant(hd * hd - hs * hs) * f[i])
+                / R::constant(hs * hd * (hd + hs))
         };
     }
     Ok(out)
 }
 
-/// Composite trapezoid (`np.trapezoid`).
-pub fn trapezoid(x: &[f64], y: &[f64]) -> f64 {
-    x.windows(2)
-        .zip(y.windows(2))
-        .map(|(x, y)| 0.5 * (x[1] - x[0]) * (y[0] + y[1]))
-        .sum()
+/// Composite trapezoid (`np.trapezoid`) of values in the scalar `R` over float64 nodes, summed
+/// with the compensation of the scalar (the plain sum at float64).
+pub fn trapezoid<R: Real>(x: &[f64], y: &[R]) -> R {
+    let mut sum = Accumulator::new(-R::ZERO);
+    for (x, y) in x.windows(2).zip(y.windows(2)) {
+        sum.add(R::constant(0.5 * (x[1] - x[0])) * (y[0] + y[1]));
+    }
+    sum.total()
 }
 
 /// The largest `a`, `b` or `c` [`three_j_squared`] accepts. The formula below is

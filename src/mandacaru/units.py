@@ -61,10 +61,13 @@ DEFAULT_GRID_SPACING = 0.20
 
 
 def _numeric(value):
-    """``value`` as the native conversions take it: a float, a complex or a float/complex array."""
+    """``value`` as the native conversions take it: a float, a complex or a float/complex array
+    (a float32 or complex64 array keeps its precision, any other array is float64 / complex128)."""
     if isinstance(value, (bool, int, float, complex, np.floating, np.complexfloating)):
         return value if isinstance(value, (complex, np.complexfloating)) else float(value)
     array = np.asarray(value)
+    if array.dtype in (np.float32, np.complex64):
+        return np.ascontiguousarray(array)
     return np.ascontiguousarray(array, dtype=complex if array.dtype.kind == "c" else float)
 
 
@@ -77,9 +80,7 @@ def to_bohr(length, units: str = "angstrom"):
 def to_angstrom(length_bohr):
     """Convert a length (float or float array) in Bohr to Angstrom."""
     from ._native import to_user_units
-    if isinstance(length_bohr, (bool, int, float, np.floating)):
-        return to_user_units(float(length_bohr), "length")
-    return to_user_units(np.ascontiguousarray(length_bohr, dtype=float), "length")
+    return to_user_units(_numeric(length_bohr), "length")
 
 
 def _energy_factor(units: str) -> float:

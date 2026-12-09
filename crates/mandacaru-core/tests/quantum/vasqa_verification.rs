@@ -1438,25 +1438,17 @@ fn spin_squared_and_transition_dipoles_distinguish_subspace_vasqa_singlet_and_tr
             None,
         )
         .unwrap();
-    let su = p_untap
-        .spin_squared(r_u.state.as_slice())
-        .unwrap();
+    let su = p_untap.spin_squared(r_u.state.as_slice()).unwrap();
     let st = p_tap.spin_squared(r_t.state.as_slice()).unwrap();
     assert!(
         (su - st).abs() < 1e-11 && su.abs() < 1e-11,
         "su={su} st={st}"
     );
     let tu = p_untap
-        .transition_rdms(
-            r_u.state.as_slice(),
-            r_u.state.as_slice(),
-        )
+        .transition_rdms(r_u.state.as_slice(), r_u.state.as_slice())
         .unwrap();
     let tt = p_tap
-        .transition_rdms(
-            r_t.state.as_slice(),
-            r_t.state.as_slice(),
-        )
+        .transition_rdms(r_t.state.as_slice(), r_t.state.as_slice())
         .unwrap();
     for (a, b) in tu.one.as_slice().iter().zip(tt.one.as_slice()) {
         assert!((*a - *b).norm() < 1e-11);

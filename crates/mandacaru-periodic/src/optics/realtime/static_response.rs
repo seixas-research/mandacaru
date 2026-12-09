@@ -475,6 +475,7 @@ impl Prepared {
             &mut propagator,
             request.steps,
             ground_energy,
+            mandacaru_math::propagator::energy_resolution(c.precision, ground_energy),
             request.field == Field::Kick,
             request.max_energy_drift,
             |propagator, time| observe(propagator, time),

@@ -5,9 +5,7 @@ use mandacaru_math::{
         complex_gram, complex_gram_f32, complex_product, multiply, multiply_f32,
         multiply_transposed, real_product, MatrixMut, MatrixRef,
     },
-    projection::{
-        ComplexProjector, ComplexProjectorF32, PointAccumulatorF32, RealProjector, RealProjectorF32,
-    },
+    projection::{ComplexProjector, PointAccumulatorF32, RealProjector, RealProjectorF32},
     Context, C64,
 };
 use nalgebra::DMatrix;
@@ -187,7 +185,7 @@ fn float32_projectors_match_float64_and_ignore_the_thread_count() {
         .collect();
     let field64: Vec<f64> = (0..points).map(|i| sample(i, 6.0)).collect();
     let field32: Vec<f32> = field64.iter().map(|&v| v as f32).collect();
-    let mut projector = ComplexProjectorF32::new(&ctx, &complex32, orbitals, points).unwrap();
+    let mut projector = ComplexProjector::new(&ctx, &complex32, orbitals, points).unwrap();
     let got = projector.project(&field32).unwrap().to_vec();
     let mut reference = ComplexProjector::new(&ctx, &complex64, orbitals, points).unwrap();
     for (g, e) in got.iter().zip(reference.project(&field64).unwrap()) {
@@ -234,16 +232,8 @@ fn float32_hermitian_density_matches_float64_and_splits_by_tiles() {
     let expected = hermitian_density_tiles(&ctx, wide.as_slice(), &hermitian64, points).unwrap();
     let stack = ComplexSamples::copy_float32(&ctx, &narrow, Precision::Float32, false).unwrap();
     let mut whole = vec![0f32; points];
-    hermitian_density_tiles_accumulate_range(
-        &ctx,
-        &stack,
-        &hermitian32,
-        points,
-        1.,
-        0,
-        &mut whole,
-    )
-    .unwrap();
+    hermitian_density_tiles_accumulate_range(&ctx, &stack, &hermitian32, points, 1., 0, &mut whole)
+        .unwrap();
     for (a, b) in whole.iter().zip(expected.as_slice()) {
         assert!((f64::from(*a) - b).abs() < 2e-5 * (1. + b.abs()), "{a} {b}");
     }
@@ -253,16 +243,8 @@ fn float32_hermitian_density_matches_float64_and_splits_by_tiles() {
     let (head, tail) = split.split_at_mut(tile);
     hermitian_density_tiles_accumulate_range(&ctx, &stack, &hermitian32, points, 1., 0, head)
         .unwrap();
-    hermitian_density_tiles_accumulate_range(
-        &ctx,
-        &stack,
-        &hermitian32,
-        points,
-        1.,
-        tile,
-        tail,
-    )
-    .unwrap();
+    hermitian_density_tiles_accumulate_range(&ctx, &stack, &hermitian32, points, 1., tile, tail)
+        .unwrap();
     assert_eq!(split, whole);
     // A float64 stack is refused by a float32 calculation, never narrowed on read.
     let wide_stack = ComplexSamples::copy(&ctx, &wide, Precision::Float64).unwrap();

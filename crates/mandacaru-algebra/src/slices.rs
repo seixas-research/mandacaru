@@ -92,12 +92,8 @@ pub trait Peers<T: Scalar = f64> {
     fn swap(&mut self, offset: usize, own: &[Complex<T>], out: &mut [Complex<T>]) -> Result<()>;
     /// Hands the slice of rank `owner` to every rank: `owner` passes its slice as `own`, the
     /// others receive it into `out`.
-    fn broadcast(
-        &mut self,
-        owner: usize,
-        own: &[Complex<T>],
-        out: &mut [Complex<T>],
-    ) -> Result<()>;
+    fn broadcast(&mut self, owner: usize, own: &[Complex<T>], out: &mut [Complex<T>])
+        -> Result<()>;
     /// The sum over the ranks of `local`.
     fn total(&mut self, local: usize) -> Result<usize>;
 }
@@ -219,7 +215,8 @@ impl<T: Scalar> Operator<T> {
         let scale = Complex::new(T::ONE, T::ZERO);
         let rows = slice.rows();
         let gather = rows.saturating_mul(terms.len()) >= parallel::PARALLEL_WORK && {
-            let nonzero = peers.total(input.iter().filter(|a| **a != Complex::default()).count())?;
+            let nonzero =
+                peers.total(input.iter().filter(|a| **a != Complex::default()).count())?;
             Self::gathers(rows, terms.len(), nonzero)
         };
         let first = slice.first();

@@ -253,7 +253,7 @@ fn a_batch_equals_its_products_one_by_one() {
 }
 
 #[test]
-fn a_staging_buffer_kept_for_reuse_never_leaks_into_a_product_or_its_surroundings() {
+fn a_staging_buffer_never_leaks_into_a_product_or_its_surroundings() {
     let Some(device) = device() else { return };
     let (m, k, n, ldc) = (97, 64, 53, 100);
     let mut draw = Draw::new(21);
@@ -290,7 +290,8 @@ fn a_staging_buffer_kept_for_reuse_never_leaks_into_a_product_or_its_surrounding
         padded_a[l * lda..l * lda + m].copy_from_slice(&a[l * m..(l + 1) * m]);
     }
     padded_b.copy_from_slice(&b);
-    // Poison the buffers of this size class, then run a finite product after them.
+    // A product of NaN first (the device keeps no buffer for the next call to read), then a
+    // finite product after it.
     let mut scratch = vec![0f32; ldc * n];
     product(
         &vec![f32::NAN; lda * k],

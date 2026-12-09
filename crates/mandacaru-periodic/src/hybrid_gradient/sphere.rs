@@ -10,18 +10,22 @@
 //! `dE_oc = -a sum_{s,t} tr(O_ts dP_st)` and `Z = -a w_k sum_{s,t} O_st C^+ D_ts` (`p x m`).
 use super::Matrix;
 use crate::{
-    invalid, screened_augmentation::Augmentation, screened_exchange::one_center,
-    screened_exchange::Screening, Crystal,
+    invalid, real::PeriodicReal, screened_augmentation::Augmentation,
+    screened_exchange::one_center, screened_exchange::Screening, Crystal,
 };
-use mandacaru_math::{storage::MatrixSource, Result, C64};
+use mandacaru_math::{archive::Scalar, storage::MatrixSource, Result};
+use num_complex::Complex;
 
 /// `(Z per (spin, k), E_oc)`; empty and zero for an augmentation without a model.
-pub(super) fn response<M: MatrixSource>(
-    c: &Crystal,
+pub(super) fn response<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
-    augmentation: &Augmentation,
-) -> Result<(Vec<Matrix>, f64)> {
+    augmentation: &Augmentation<'_, R>,
+) -> Result<(Vec<Matrix<R>>, R)>
+where
+    Complex<R>: Scalar,
+{
     let nk = c.points.len();
     // The matrices this response holds outside the `Context`'s buffers: `Z` per (spin, k) and one
     // scratch, the projected density and the operator of the model (`2p x 2p` for a spinor).
@@ -29,9 +33,9 @@ pub(super) fn response<M: MatrixSource>(
         16,
         2 * c.spins * nk * c.p * c.m + 16 * c.p * c.p,
     ])?)?;
-    let zero = || vec![Matrix::zeros(c.p, c.m); c.spins * nk];
+    let zero = || vec![Matrix::<R>::zeros(c.p, c.m); c.spins * nk];
     let Some(model) = augmentation.one_center() else {
-        return Ok((zero(), 0.));
+        return Ok((zero(), R::ZERO));
     };
     let terms = one_center(c, matrices, model, augmentation.reversal())?;
     if terms.operators.len() != if c.spinor { 1 } else { c.spins } {
@@ -48,7 +52,7 @@ pub(super) fn response<M: MatrixSource>(
         }
         for (k, point) in c.points.iter().enumerate() {
             let d = matrices[k].matrix(&c.context)?;
-            let mut z = Matrix::zeros(p, m);
+            let mut z = Matrix::<R>::zeros(p, m);
             for s in 0..2 {
                 for t in 0..2 {
                     z += operator.view((s * p, t * p), (p, p))
@@ -56,7 +60,7 @@ pub(super) fn response<M: MatrixSource>(
                         * d.view((t * m, s * m), (m, m));
                 }
             }
-            out[k] = z * C64::new(-screening.fraction * point.weight, 0.);
+            out[k] = z * Complex::new(R::constant(-screening.fraction) * point.weight, R::ZERO);
         }
         return Ok((out, terms.energy));
     }
@@ -66,7 +70,7 @@ pub(super) fn response<M: MatrixSource>(
             out[s * nk + k] = operator
                 * point.projections.adjoint()
                 * &*d
-                * C64::new(-screening.fraction * point.weight, 0.);
+                * Complex::new(R::constant(-screening.fraction) * point.weight, R::ZERO);
         }
     }
     Ok((out, terms.energy))

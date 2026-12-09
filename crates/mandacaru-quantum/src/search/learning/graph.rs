@@ -1,7 +1,7 @@
 //! Hamiltonian factor-graph and excitation descriptors for learned proposals.
 use crate::QuantumProblem;
-use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Encoding, PointGroupKind};
-use mandacaru_math::{product, Context, Error, Reservation, Result, C64};
+use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Encoding, PointGroupKind, Scalar};
+use mandacaru_math::{product, Context, Error, Real, Reservation, Result, C64};
 use nalgebra::DMatrix;
 use serde_json::Value;
 pub type Matrix = DMatrix<f64>;
@@ -130,7 +130,10 @@ impl BipartiteGraph {
         }
         Ok(graph)
     }
-    pub fn from_problem(problem: &QuantumProblem) -> Result<Self> {
+    /// The graph of a problem of either precision. It is setup data read once from the problem's
+    /// operators (their coefficients widened exactly to `f64`, the format the stored models and
+    /// the graph's own features have), not a quantity of the calculation.
+    pub fn from_problem<T: Scalar>(problem: &QuantumProblem<T>) -> Result<Self> {
         let _temporary = problem.context.reserve(product(&[
             problem.hamiltonian.terms.len()
                 + problem
@@ -140,16 +143,22 @@ impl BipartiteGraph {
                     .sum::<usize>(),
             problem.hamiltonian.n + 64,
         ])?)?;
+        let widened = |labels: Vec<(String, num_complex::Complex<T>)>| -> Vec<(String, C64)> {
+            labels
+                .into_iter()
+                .map(|(label, c)| (label, C64::new(c.re.report(), c.im.report())))
+                .collect()
+        };
         let pool = problem
             .pool
             .iter()
-            .map(|g| g.operator.labels())
+            .map(|g| widened(g.operator.labels()))
             .collect::<Vec<_>>();
         let mut graph = Self::new(
             &problem.context,
             problem.hamiltonian.n,
             problem.encoding.reference(),
-            &problem.hamiltonian.labels(),
+            &widened(problem.hamiltonian.labels()),
             &pool,
         )?;
         if let Some(momentum) = &problem.momentum {
@@ -385,33 +394,35 @@ impl BipartiteGraph {
         })
     }
 }
-pub fn compress(value: f64) -> f64 {
-    value.signum() * (value.abs() / 1e-5).ln_1p()
+pub fn compress<T: Real>(value: T) -> T {
+    value.sgn() * (value.mag() / T::constant(1e-5)).ln_1p()
 }
-pub struct Candidates {
-    pub occupancy: Matrix,
-    pub positional: Matrix,
+/// The features of the insertion candidates at one state, in the precision `T` of the calculation
+/// that produced the gradients (the graph, set up from the problem's metadata, is `f64`).
+pub struct Candidates<T: Real = f64> {
+    pub occupancy: DMatrix<T>,
+    pub positional: DMatrix<T>,
     pub operators: Vec<usize>,
-    pub descriptors: Matrix,
+    pub descriptors: DMatrix<T>,
     /// Depth-weighted non-commuting overlap of each candidate with the active circuit `sequence` (`BG3`).
-    pub sequence_overlap: Vec<f64>,
+    pub sequence_overlap: Vec<T>,
     _memory: Reservation,
 }
-impl Candidates {
+impl<T: Real> Candidates<T> {
     pub fn new(
         context: &Context,
         graph: &BipartiteGraph,
         sequence: &[usize],
         operators: &[usize],
-        gradients: &[f64],
-        energy_above_reference: f64,
+        gradients: &[T],
+        energy_above_reference: T,
     ) -> Result<Self> {
         let pool = graph.descriptors.nrows();
         let rows = operators.len();
         if gradients.len() != pool
             || sequence.iter().chain(operators).any(|&i| i >= pool)
-            || gradients.iter().any(|g| !g.is_finite())
-            || !energy_above_reference.is_finite()
+            || gradients.iter().any(|g| !g.is_finite_value())
+            || !energy_above_reference.is_finite_value()
         {
             return Err(invalid(
                 "candidate descriptors must match the excitation pool",
@@ -422,35 +433,47 @@ impl Candidates {
                 .and_then(|v| v.checked_add(rows.checked_mul(104)?))
                 .ok_or(Error::Overflow)?,
         )?;
-        let mut occupancy = Matrix::zeros(1, pool);
-        let mut positional = Matrix::zeros(1, pool);
-        let mut descriptors = Matrix::zeros(rows, 9);
-        let mut sequence_overlap = vec![0.; rows];
-        let maximum = gradients.iter().map(|g| g.abs()).fold(0., f64::max);
+        let mut occupancy = DMatrix::<T>::zeros(1, pool);
+        let mut positional = DMatrix::<T>::zeros(1, pool);
+        let mut descriptors = DMatrix::<T>::zeros(rows, 9);
+        let mut sequence_overlap = vec![T::ZERO; rows];
+        let maximum =
+            gradients
+                .iter()
+                .map(|g| g.mag())
+                .fold(T::ZERO, |most, g| if g > most { g } else { most });
         let length = sequence.len();
-        let sum_positions = (length as f64) * (length + 1) as f64 / 2.;
+        let sum_positions =
+            T::constant(length as f64) * T::constant((length + 1) as f64) / T::constant(2.);
+        let one = T::ONE;
         for (position, &op) in sequence.iter().enumerate() {
-            occupancy[(0, op)] += 1. / length.max(1) as f64;
-            positional[(0, op)] += (position + 1) as f64 / sum_positions.max(1.);
+            occupancy[(0, op)] += one / T::constant(length.max(1) as f64);
+            positional[(0, op)] += T::constant((position + 1) as f64)
+                / if sum_positions > one {
+                    sum_positions
+                } else {
+                    one
+                };
         }
         for r in 0..rows {
             let mu = operators[r];
             for column in 0..4 {
-                descriptors[(r, column)] = graph.descriptors[(mu, column)];
+                descriptors[(r, column)] = T::constant(graph.descriptors[(mu, column)]);
             }
-            descriptors[(r, 4)] = if maximum > 0. {
-                gradients[mu].abs() / maximum
+            descriptors[(r, 4)] = if maximum > T::ZERO {
+                gradients[mu].mag() / maximum
             } else {
-                0.
+                T::ZERO
             };
-            descriptors[(r, 5)] = compress(gradients[mu].abs());
+            descriptors[(r, 5)] = compress(gradients[mu].mag());
             descriptors[(r, 6)] = compress(energy_above_reference);
-            descriptors[(r, 7)] = sequence.iter().filter(|&&i| i == mu).count() as f64;
-            descriptors[(r, 8)] = length as f64;
+            descriptors[(r, 7)] = T::constant(sequence.iter().filter(|&&i| i == mu).count() as f64);
+            descriptors[(r, 8)] = T::constant(length as f64);
             if length > 0 {
-                let mut acc = 0.;
+                let mut acc = T::ZERO;
                 for (position, &op) in sequence.iter().enumerate() {
-                    acc += ((position + 1) as f64 / sum_positions) * graph.overlap[(mu, op)];
+                    acc += (T::constant((position + 1) as f64) / sum_positions)
+                        * T::constant(graph.overlap[(mu, op)]);
                 }
                 sequence_overlap[r] = acc;
             }
@@ -468,14 +491,21 @@ impl Candidates {
     /// Unified 12-feature candidate rows: `[descriptors(9), sequence_overlap, compressed_curvature, norm_pos]`.
     pub fn edit_features(
         &self,
-        curvatures: Option<&[f64]>,
+        curvatures: Option<&[T]>,
         positions: Option<&[usize]>,
-    ) -> Vec<[f64; 12]> {
+    ) -> Vec<[T; 12]> {
         let n_rows = self.operators.len();
-        let length = self.descriptors.get((0, 8)).copied().unwrap_or(0.).max(1.);
+        let length = {
+            let first = self.descriptors.get((0, 8)).copied().unwrap_or(T::ZERO);
+            if first > T::ONE {
+                first
+            } else {
+                T::ONE
+            }
+        };
         (0..n_rows)
             .map(|r| {
-                let mut row = [0.; 12];
+                let mut row = [T::ZERO; 12];
                 for c in 0..9 {
                     row[c] = self.descriptors[(r, c)];
                 }
@@ -483,10 +513,13 @@ impl Candidates {
                 row[10] = curvatures
                     .and_then(|c| c.get(self.operators[r]).copied())
                     .map(compress)
-                    .unwrap_or(0.);
-                let pos = positions
-                    .and_then(|p| p.get(r).copied())
-                    .unwrap_or(self.descriptors[(r, 8)] as usize) as f64;
+                    .unwrap_or(T::ZERO);
+                let pos = T::constant(
+                    positions
+                        .and_then(|p| p.get(r).copied())
+                        .unwrap_or(self.descriptors[(r, 8)].report() as usize)
+                        as f64,
+                );
                 row[11] = pos / length;
                 row
             })

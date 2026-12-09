@@ -84,10 +84,11 @@ fn single_transform_kinetic_matches_general_form_and_uses_less_workspace() {
             )
             .unwrap();
             let narrow_result = kinetic_grid_f32(&direct_ctx, &fx.grid, k, &narrow, m).unwrap();
-            assert!(
-                gap(&narrow_result, &reference) < 1e-12,
-                "{name}: float32 kinetic mismatch"
-            );
+            // The float32 kinetic form runs its phase, transform and weights in float32: it
+            // differs from the float64 form of the same samples by float32 rounding.
+            let float32_gap = gap(&narrow_result, &reference);
+            println!("{name}: float32 kinetic relative error {float32_gap:.3e}");
+            assert!(float32_gap < 1e-4, "{name}: float32 kinetic mismatch");
         }
     }
 }

@@ -1,5 +1,8 @@
 //! Static independent-particle response and the symmetric RPA Dyson equation.
-//! Transition densities include the caller's complete PAW augmentation.
+//! Transition densities include the caller's complete PAW augmentation. The response is held in
+//! the scalar `R` of the calculation: the states, the transition densities, the polarizability
+//! and its Dyson solution; the options of the caller (the Fermi level, the width, the cell) are
+//! float64 numbers rounded once, and so are the Coulomb factors of the reciprocal vectors.
 pub mod bloch;
 pub mod interaction;
 pub mod medium;
@@ -7,15 +10,22 @@ pub mod transitions;
 
 use super::{invalid, spectrum::Smearing};
 use mandacaru_math::{
-    gemm, gemm::MatrixMut, gemm::MatrixRef, linalg::eigen, product, Buffer, Context, Reservation,
-    Result, C64,
+    gemm, gemm::raised_tolerance, gemm::MatrixMut, gemm::MatrixRef, linalg::eigen, product,
+    smearing::Erfc, Buffer, Context, Reservation, Result,
 };
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use std::mem::size_of;
 
 /// Columns of the polarizability one product computes.
 const COLUMN_BLOCK: usize = 24;
+
+/// Two states whose energies differ by less than this (Hartree, `1e-9` at float64, never below
+/// this many roundings of an energy at float32) are a degenerate pair, which takes the slope of
+/// the smearing.
+const DEGENERATE_UNITS: u32 = 1024;
 
 pub struct Options {
     pub cell_volume: f64,
@@ -28,29 +38,35 @@ pub struct Options {
 }
 /// Energy and fractional target-space weight of a single Kohn-Sham state.
 #[derive(Clone, Copy)]
-pub struct State {
-    pub energy: f64,
-    pub target: f64,
+pub struct State<R: Erfc = f64> {
+    pub energy: R,
+    pub target: R,
 }
-pub struct Polarizability {
+pub struct Polarizability<R: Erfc = f64> {
     context: Context,
     options: Options,
+    /// The options that enter a weight, rounded once into `R`.
+    fermi: R,
+    width: R,
+    degeneracy: R,
+    /// `kpoints * cell_volume`.
+    norm: R,
     vectors: usize,
     count: usize,
-    densities: Buffer<C64>,
-    weights: Buffer<f64>,
-    left: Buffer<f64>,
-    right: Buffer<f64>,
-    real: Buffer<f64>,
-    imaginary: Buffer<f64>,
+    densities: Buffer<Complex<R>>,
+    weights: Buffer<R>,
+    left: Buffer<R>,
+    right: Buffer<R>,
+    real: Buffer<R>,
+    imaginary: Buffer<R>,
     _packing: Reservation,
 }
-pub struct ScreenedInteraction {
-    pub inverse_dielectric: DMatrix<C64>,
-    pub correction: DMatrix<C64>,
+pub struct ScreenedInteraction<R: Erfc = f64> {
+    pub inverse_dielectric: DMatrix<Complex<R>>,
+    pub correction: DMatrix<Complex<R>>,
     _memory: Reservation,
 }
-impl Polarizability {
+impl<R: Erfc> Polarizability<R> {
     pub fn new(ctx: &Context, vectors: usize, options: Options) -> Result<Self> {
         if vectors == 0
             || options.kpoints == 0
@@ -67,6 +83,10 @@ impl Polarizability {
         let batch = 128;
         Ok(Self {
             context: ctx.clone(),
+            fermi: R::constant(options.fermi),
+            width: R::constant(options.width),
+            degeneracy: R::constant(options.degeneracy),
+            norm: R::constant(options.kpoints as f64 * options.cell_volume),
             options,
             vectors,
             count: 0,
@@ -76,7 +96,7 @@ impl Polarizability {
             right: ctx.allocate(product(&[batch, vectors])?)?,
             real: ctx.allocate(product(&[vectors, vectors])?)?,
             imaginary: ctx.allocate(product(&[vectors, vectors])?)?,
-            _packing: ctx.reserve(product(&[batch, vectors, 16])?)?,
+            _packing: ctx.reserve(product(&[batch, vectors, size_of::<Complex<R>>()])?)?,
         })
     }
     /// The static weight of the transition `first -> second` before the mesh and cell
@@ -84,12 +104,13 @@ impl Polarizability {
     /// degenerate pair, which includes the intraband response), times `1 - p_1 p_2` for
     /// constrained RPA. Zero (or below `1e-12`) means the transition does not screen and its
     /// density need not be computed.
-    pub fn transition_weight(&self, first: State, second: State) -> Result<f64> {
+    pub fn transition_weight(&self, first: State<R>, second: State<R>) -> Result<R> {
+        let slack = R::constant(1e-10);
         for state in [first, second] {
-            if !state.energy.is_finite()
-                || !state.target.is_finite()
-                || state.target < -1e-10
-                || state.target > 1. + 1e-10
+            if !state.energy.is_finite_value()
+                || !state.target.is_finite_value()
+                || state.target < -slack
+                || state.target > R::ONE + slack
             {
                 return Err(invalid(
                     "invalid static response energy or target-space weight",
@@ -98,26 +119,36 @@ impl Polarizability {
         }
         let options = &self.options;
         let delta = first.energy - second.energy;
-        let mut weight = if delta.abs() < 1e-9 {
-            options.degeneracy
-                * options.smearing.slope(
-                    (0.5 * first.energy + 0.5 * second.energy - options.fermi) / options.width,
-                )
-                / options.width
+        let half = R::constant(0.5);
+        let mut weight = if delta.mag() < raised_tolerance::<R>(1e-9, DEGENERATE_UNITS) {
+            self.degeneracy
+                * options
+                    .smearing
+                    .slope((half * first.energy + half * second.energy - self.fermi) / self.width)
+                / self.width
         } else {
-            options.degeneracy
+            self.degeneracy
                 * (options
                     .smearing
-                    .occupation((first.energy - options.fermi) / options.width)
+                    .occupation((first.energy - self.fermi) / self.width)
                     - options
                         .smearing
-                        .occupation((second.energy - options.fermi) / options.width))
+                        .occupation((second.energy - self.fermi) / self.width))
                 / delta
         };
         if options.constrained {
-            weight *= 1. - first.target.clamp(0., 1.) * second.target.clamp(0., 1.);
+            let clamped = |p: R| {
+                if p < R::ZERO {
+                    R::ZERO
+                } else if p > R::ONE {
+                    R::ONE
+                } else {
+                    p
+                }
+            };
+            weight *= R::ONE - clamped(first.target) * clamped(second.target);
         }
-        if !weight.is_finite() {
+        if !weight.is_finite_value() {
             return Err(invalid("nonfinite static response transition weight"));
         }
         Ok(weight)
@@ -125,25 +156,23 @@ impl Polarizability {
     /// Both directions of the band-pair sum must be supplied. Degenerate
     /// transitions take the analytic smearing derivative, including intraband
     /// response; constrained RPA removes the product of target weights.
-    pub fn add(&mut self, first: State, second: State, density: &[C64]) -> Result<()> {
+    pub fn add(&mut self, first: State<R>, second: State<R>, density: &[Complex<R>]) -> Result<()> {
         let weight = self.transition_weight(first, second)?;
         if density.len() != self.vectors
             || density
                 .iter()
-                .any(|v| !v.re.is_finite() || !v.im.is_finite())
+                .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
         {
             return Err(invalid(
                 "transition density must match the response reciprocal space",
             ));
         }
-        let options = &self.options;
-        if weight.abs() <= 1e-12 {
+        if weight.mag() <= R::constant(1e-12) {
             return Ok(());
         }
         let start = self.count * self.vectors;
         self.densities.as_mut_slice()[start..start + self.vectors].copy_from_slice(density);
-        self.weights.as_mut_slice()[self.count] =
-            weight / (options.kpoints as f64 * options.cell_volume);
+        self.weights.as_mut_slice()[self.count] = weight / self.norm;
         self.count += 1;
         if self.count == self.weights.as_slice().len() {
             self.flush()?;
@@ -157,10 +186,10 @@ impl Polarizability {
         let n = self.vectors;
         let batch = self.weights.as_slice().len();
         for (left_imag, right_imag, imaginary, sign) in [
-            (false, false, false, 1.),
-            (true, true, false, 1.),
-            (true, false, true, 1.),
-            (false, true, true, -1.),
+            (false, false, false, R::ONE),
+            (true, true, false, R::ONE),
+            (true, false, true, R::ONE),
+            (false, true, true, -R::ONE),
         ] {
             for t in 0..self.count {
                 for g in 0..n {
@@ -179,7 +208,7 @@ impl Polarizability {
             // block is one product on one worker, so the bits do not depend on how many workers
             // share them.
             let (left, right, count) = (self.left.as_slice(), self.right.as_slice(), self.count);
-            let block = |first: usize, out: &mut [f64]| -> Result<()> {
+            let block = |first: usize, out: &mut [R]| -> Result<()> {
                 let columns = out.len() / n;
                 gemm::multiply(
                     MatrixRef {
@@ -201,7 +230,7 @@ impl Polarizability {
                         leading: n,
                     },
                     sign,
-                    1.,
+                    R::ONE,
                 )
             };
             let width = COLUMN_BLOCK * n;
@@ -223,13 +252,15 @@ impl Polarizability {
         self.count = 0;
         Ok(())
     }
-    pub fn finish(mut self) -> Result<(DMatrix<C64>, Reservation)> {
+    pub fn finish(mut self) -> Result<(DMatrix<Complex<R>>, Reservation)> {
         self.flush()?;
-        let memory = self
-            .context
-            .reserve(product(&[self.vectors, self.vectors, 16])?)?;
+        let memory = self.context.reserve(product(&[
+            self.vectors,
+            self.vectors,
+            size_of::<Complex<R>>(),
+        ])?)?;
         let values = DMatrix::from_fn(self.vectors, self.vectors, |i, j| {
-            C64::new(
+            Complex::new(
                 self.real.as_slice()[i + j * self.vectors],
                 self.imaginary.as_slice()[i + j * self.vectors],
             )
@@ -240,42 +271,53 @@ impl Polarizability {
 
 /// The G=0 periodic Coulomb component is excluded here. A truncated fragment
 /// interaction's head is determined separately from small nonzero q states.
-pub fn dyson(
+pub fn dyson<R: Erfc>(
     ctx: &Context,
-    chi: &DMatrix<C64>,
+    chi: &DMatrix<Complex<R>>,
     wavevectors: &[[f64; 3]],
-) -> Result<ScreenedInteraction> {
+) -> Result<ScreenedInteraction<R>> {
     let n = wavevectors.len();
+    let larger = |a: R, b: R| if a > b { a } else { b };
+    let deviation: R = if chi.shape() == (n, n) {
+        (chi - chi.adjoint()).norm()
+    } else {
+        R::ZERO
+    };
     if n == 0
         || chi.shape() != (n, n)
         || wavevectors.iter().flatten().any(|v| !v.is_finite())
-        || chi.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
-        || (chi - chi.adjoint()).norm() > 1e-9 * chi.norm().max(1.)
+        || chi
+            .iter()
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
+        || deviation > raised_tolerance::<R>(1e-9, 64) * larger(chi.norm(), R::ONE)
     {
         return Err(invalid(
             "static response must be finite and Hermitian on its reciprocal vectors",
         ));
     }
     let _stage = ctx.stage("screened Dyson solve");
-    let memory = ctx.reserve(product(&[n, n, 16, 2])?)?;
-    let _work = ctx.reserve(product(&[n, n, 16, 10])?)?;
+    let complex = size_of::<Complex<R>>();
+    let memory = ctx.reserve(product(&[n, n, complex, 2])?)?;
+    let _work = ctx.reserve(product(&[n, n, complex, 10])?)?;
     ctx.run(|| {
-        let coulomb: Vec<_> = wavevectors
+        let coulomb: Vec<R> = wavevectors
             .iter()
             .map(|v| {
                 let q2 = v.iter().map(|x| x * x).sum::<f64>();
-                if q2 < 1e-14 {
+                R::constant(if q2 < 1e-14 {
                     0.
                 } else {
                     (4. * PI / q2).sqrt()
-                }
+                })
             })
             .collect();
+        let identity =
+            |i: usize, j: usize| Complex::new(if i == j { R::ONE } else { R::ZERO }, R::ZERO);
         let dielectric = DMatrix::from_fn(n, n, |i, j| {
-            C64::new(f64::from(i == j), 0.) - coulomb[i] * chi[(i, j)] * coulomb[j]
+            identity(i, j) - chi[(i, j)] * coulomb[i] * coulomb[j]
         });
         let (e, u) = eigen(dielectric)?;
-        if e[0] <= 1e-12 {
+        if e[0] <= raised_tolerance::<R>(1e-12, 64) {
             return Err(invalid(
                 "static dielectric response is singular or unstable",
             ));
@@ -283,10 +325,10 @@ pub fn dyson(
         let inverse =
             &u * DMatrix::from_diagonal(&DVector::from_iterator(
                 n,
-                e.iter().map(|v| C64::new(1. / v, 0.)),
+                e.iter().map(|v| Complex::new(R::ONE / *v, R::ZERO)),
             )) * u.adjoint();
         let correction = DMatrix::from_fn(n, n, |i, j| {
-            coulomb[i] * (inverse[(i, j)] - C64::new(f64::from(i == j), 0.)) * coulomb[j]
+            (inverse[(i, j)] - identity(i, j)) * coulomb[i] * coulomb[j]
         });
         Ok(ScreenedInteraction {
             inverse_dielectric: inverse,

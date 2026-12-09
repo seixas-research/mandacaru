@@ -153,6 +153,80 @@ fn bader_hirshfeld_and_voronoi_conserve_charge_and_reproduce_symmetry_and_polari
     }
 }
 
+/// The partitions of one density held in float32 against the same density in float64, in float32
+/// epsilons of the largest float64 population. The density is rounded once to float32 and the
+/// partition (the tracing function, the spline upsampling, the per-atom sums) runs in float32.
+/// Measured: at most 449 epsilons (the crystal's interpolated Hirshfeld populations), 232 on the
+/// molecule; the bound is about four times the largest.
+const PARTITION_ULPS: f64 = 2048.;
+
+#[test]
+fn float32_partitions_are_the_float64_partitions_of_the_same_density_to_float32_accuracy() {
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let molecule = SpatialGrid::new(
+        [28, 28, 36],
+        [-3.375, -3.375, -4.375],
+        [0.25, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.25],
+        false,
+    )
+    .unwrap();
+    let step = [0.28, 0.08, 0.0, 0.0, 0.28, 0.06, 0.0, 0.0, 0.28];
+    let crystal = SpatialGrid::new([20, 20, 20], [0.; 3], step, true).unwrap();
+    let (a1, a2, a3) = (
+        crystal.step.column(0) * 20.,
+        crystal.step.column(1) * 20.,
+        crystal.step.column(2) * 20.,
+    );
+    let skewed: [[f64; 3]; 2] = [
+        (a1 * 0.25 + a2 * 0.25 + a3 * 0.25).into(),
+        (a1 * 0.75 + a2 * 0.75 + a3 * 0.75).into(),
+    ];
+    let dimer = [[0.0, 0.0, -1.2], [0.0, 0.0, 1.2]];
+    let cases = [
+        ("molecule", &molecule, dimer, 1.2, [0.55, 1.45], [0., 0.]),
+        ("crystal", &crystal, skewed, 1.1, [0.7, 1.3], [0.05, 0.05]),
+    ];
+    for (name, grid, centers, alpha, weights, aug) in cases {
+        let rho = gaussian_grid_density(grid, &centers, &weights, alpha);
+        let rho32: Vec<f32> = rho.iter().map(|&v| v as f32).collect();
+        let radial = vec![gaussian_radial(1.0, alpha), gaussian_radial(1.0, alpha)];
+        let inputs = mandacaru_math::partial_charges::AtomicChargeInputs {
+            positions: &centers,
+            valence_charges: &[1.0, 1.0],
+            augmentation: &aug,
+            proatomic: Some(&radial),
+        };
+        for method in ["voronoi", "hirshfeld", "bader"] {
+            for interpolate in [false, true] {
+                let wide =
+                    compute_partial_charges(&ctx, method, grid, &rho, inputs, interpolate).unwrap();
+                let narrow =
+                    compute_partial_charges(&ctx, method, grid, &rho32, inputs, interpolate)
+                        .unwrap();
+                let scale = wide.populations.iter().fold(0f64, |s, v| s.max(v.abs()));
+                let worst = wide
+                    .populations
+                    .iter()
+                    .zip(&narrow.populations)
+                    .fold(0f64, |d, (x, y)| d.max((x - y).abs()));
+                let grid_diff = (wide.grid_electrons - narrow.grid_electrons).abs();
+                let limit = PARTITION_ULPS * f64::from(f32::EPSILON) * scale;
+                println!(
+                    "float32 against float64 {name} {method} interpolate {interpolate}: \
+                     populations {worst:.3e} over {scale:.3e} ({:.1} epsilons), grid electrons \
+                     {grid_diff:.3e}, bound {limit:.3e} ({PARTITION_ULPS} epsilons)",
+                    worst / (f64::from(f32::EPSILON) * scale)
+                );
+                assert!(worst <= limit, "{name} {method}: {worst:e} > {limit:e}");
+                assert!(
+                    grid_diff <= limit,
+                    "{name} {method}: {grid_diff:e} > {limit:e}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn periodic_skewed_cell_bader_hirshfeld_voronoi_conserve_electrons() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
@@ -227,9 +301,7 @@ fn molecular_hf_and_vqe_partial_charges_match_symmetry() {
         .problem(&ctx, "jordan_wigner", false, false, false)
         .unwrap();
     let ans = problem.solve(&SolveOptions::default(), None).unwrap();
-    let rdms = problem
-        .rdms(ans.state.as_slice(), false)
-        .unwrap();
+    let rdms = problem.rdms(ans.state.as_slice(), false).unwrap();
     let gamma = rdms.one.as_slice();
 
     for method in ["voronoi", "hirshfeld", "bader"] {

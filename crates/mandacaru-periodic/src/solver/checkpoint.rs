@@ -21,6 +21,7 @@
 use super::*;
 use mandacaru_math::checkpoint::{write, Reader, Schedule, Section};
 use mandacaru_math::sha256::{sha256, Hasher};
+use mandacaru_math::Real;
 
 /// The kind of calculation the file belongs to.
 const KIND: &str = "crystal-scf";
@@ -43,14 +44,23 @@ fn feed(hash: &mut Hasher, values: &[f64]) {
     }
 }
 
-fn flat<'a>(values: impl Iterator<Item = &'a C64>) -> Vec<f64> {
-    values.flat_map(|z| [z.re, z.im]).collect()
+/// The words of the file are float64, the format of every checkpoint: a value of the scalar of the
+/// run is widened exactly on the way out (`Real::report`) and rounded back on the way in, where
+/// it is again the value it was (a float32 value has the same float32 after the round trip).
+fn flat<'a, R: Real + 'a>(values: impl Iterator<Item = &'a Complex<R>>) -> Vec<f64> {
+    values
+        .flat_map(|z| [z.re.report(), z.im.report()])
+        .collect()
 }
 
-fn complex(values: &[f64]) -> Vec<C64> {
+fn reals<R: Real>(values: &[R]) -> Vec<f64> {
+    values.iter().map(|v| v.report()).collect()
+}
+
+fn complex<R: Real>(values: &[f64]) -> Vec<Complex<R>> {
     values
         .chunks_exact(2)
-        .map(|pair| C64::new(pair[0], pair[1]))
+        .map(|pair| Complex::new(R::constant(pair[0]), R::constant(pair[1])))
         .collect()
 }
 
@@ -66,8 +76,8 @@ impl<'a> Plan<'a> {
     /// The plan of `schedule` for the SCF of `c` with `options`. A crystal with a feature the
     /// loop state of this file does not carry (`features`), or a run that starts from a given
     /// state (`custom_start`), is refused by name.
-    pub(super) fn new(
-        c: &Crystal,
+    pub(super) fn new<R: Scf>(
+        c: &Crystal<R>,
         options: &Options,
         schedule: &'a Schedule,
         features: Features,
@@ -95,20 +105,20 @@ impl<'a> Plan<'a> {
                 c.m as f64,
                 c.p as f64,
                 c.channels as f64,
-                c.reference,
-                c.electrons,
-                c.constant,
-                c.eion,
+                c.reference.report(),
+                c.electrons.report(),
+                c.constant.report(),
+                c.eion.report(),
             ],
         );
-        feed(&mut hash, c.initial.as_slice());
-        feed(&mut hash, c.initial_m.as_slice());
+        feed(&mut hash, &reals(c.initial.as_slice()));
+        feed(&mut hash, &reals(c.initial_m.as_slice()));
         feed(&mut hash, &flat(c.initial_q.as_slice().iter()));
-        feed(&mut hash, c.kerker.as_slice());
+        feed(&mut hash, &reals(c.kerker.as_slice()));
         for point in &c.points {
             feed(&mut hash, &point.k);
             feed(&mut hash, &point.fractional);
-            feed(&mut hash, &[point.weight]);
+            feed(&mut hash, &[point.weight.report()]);
         }
         Ok(Self {
             schedule,
@@ -129,15 +139,18 @@ impl<'a> Plan<'a> {
     /// The checkpoint after the completed iteration `iteration`, if one is due: a collective, in
     /// which every rank takes part. Rank 0 writes the file; the others send it the eigenvectors
     /// of their points, one point after another, and write nothing.
-    pub(super) fn step(
+    pub(super) fn step<R: Scf>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         ranks: Ranks<'_>,
         iteration: usize,
-        (rho, q, history, mixer): (&[f64], &[C64], &[Iteration], &Mixer),
+        (rho, q, history, mixer): (&[R], &[Complex<R>], &[Iteration], &Mixer<R>),
         owned_tasks: &[usize],
-        previous_y: &[Option<Matrix>],
-    ) -> Result<()> {
+        previous_y: &[Option<DMatrix<Complex<R>>>],
+    ) -> Result<()>
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+    {
         let Some(path) = self.schedule.due(iteration) else {
             return Ok(());
         };
@@ -183,11 +196,11 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let gram: Vec<f64> = std::iter::once(pairs as f64)
-            .chain(mixer.gram.iter().flatten().copied())
+            .chain(mixer.gram.iter().flatten().map(|g| g.report()))
             .collect();
         write(path, KIND, &self.identity(), sections, |file| {
             file.put("step", &[iteration as f64])?;
-            file.put("rho", rho)?;
+            file.put("rho", &reals(rho))?;
             file.put("q", &flat(q.iter()))?;
             file.put("record", &record)?;
             file.put("gram", &gram)?;
@@ -232,9 +245,9 @@ impl<'a> Plan<'a> {
     /// The state to continue from, when the schedule names a file to resume: read by every rank
     /// (the eigenvectors of the points it owns and the replicated part whole), and a failure on
     /// any rank is a failure on all.
-    pub(super) fn resume(
+    pub(super) fn resume<R: Scf>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         ranks: Ranks<'_>,
         options: &Options,
         owned_tasks: &[usize],
@@ -246,9 +259,9 @@ impl<'a> Plan<'a> {
         ranks.together(local).map(Some)
     }
 
-    fn read(
+    fn read<R: Scf>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         path: &std::path::Path,
         options: &Options,
         owned_tasks: &[usize],
@@ -354,35 +367,44 @@ pub(super) struct Resumed {
 impl Resumed {
     /// Puts the state into the loop's variables; the completed iteration and the record of the
     /// iterations come back.
-    pub(super) fn apply(
+    pub(super) fn apply<R: Scf>(
         self,
-        c: &Crystal,
+        c: &Crystal<R>,
         options: &Options,
-        rho: &mut [f64],
-        q: &mut [C64],
-        mixer: &mut Mixer,
-        previous_y: &mut [Option<Matrix>],
-    ) -> Result<(usize, Vec<Iteration>)> {
+        rho: &mut [R],
+        q: &mut [Complex<R>],
+        mixer: &mut Mixer<R>,
+        previous_y: &mut [Option<DMatrix<Complex<R>>>],
+    ) -> Result<(usize, Vec<Iteration>)>
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+    {
         let ctx = &c.context;
-        rho.copy_from_slice(&self.rho);
-        for (to, from) in q.iter_mut().zip(complex(&self.q)) {
+        for (to, from) in rho.iter_mut().zip(self.rho.iter()) {
+            *to = R::constant(*from);
+        }
+        for (to, from) in q.iter_mut().zip(complex::<R>(&self.q)) {
             *to = from;
         }
         let length = c.field_channels() * c.grid.index.points() + c.channels;
         let archive = ctx.offloads(product(&[length, 16, 2, options.history])?);
         let mut history = Vec::with_capacity(self.mixer.len());
         for (input, residual) in &self.mixer {
-            let column = |values: &[f64]| Matrix::from_vec(length, 1, complex(values));
+            let column = |values: &[f64]| DMatrix::from_vec(length, 1, complex::<R>(values));
             history.push((
-                StoredMatrix::new(ctx, column(input), archive)?,
-                StoredMatrix::new(ctx, column(residual), archive)?,
+                StoredMatrix::<R>::new(ctx, column(input), archive)?,
+                StoredMatrix::<R>::new(ctx, column(residual), archive)?,
             ));
         }
         mixer.history = history;
-        mixer.gram = self.gram;
+        mixer.gram = self
+            .gram
+            .iter()
+            .map(|row| row.iter().map(|g| R::constant(*g)).collect())
+            .collect();
         for (idx, y) in &self.tasks {
             let (rows, columns) = (y[0] as usize, y[1] as usize);
-            previous_y[*idx] = Some(Matrix::from_vec(rows, columns, complex(&y[2..])));
+            previous_y[*idx] = Some(DMatrix::from_vec(rows, columns, complex::<R>(&y[2..])));
         }
         Ok((self.iteration, self.history))
     }

@@ -18,7 +18,6 @@ mod types;
 pub use shared::{Plain, Shared, Source, Target, ALIGNMENT};
 pub use types::{
     staging_bytes, GemmJob, GemmOperand, GemmResult, Rotation, MAX_STRINGS, OVERLAP_BLOCK,
-    POOLED_BUFFER_LIMIT, POOL_LIMIT,
 };
 
 /// A device failure: what the system reported, or why a request cannot run on the device.

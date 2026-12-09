@@ -72,7 +72,9 @@ fn matrix_reverse_derivatives_match_independent_parameter_displacements() {
     }
     assert_eq!(context.memory_used(), 0);
     let small = Context::new(Some(1), 64).unwrap();
-    assert!(Tape::new(&small).leaf(&DMatrix::zeros(10, 10)).is_err());
+    assert!(Tape::<f64>::new(&small)
+        .leaf(&DMatrix::zeros(10, 10))
+        .is_err());
     assert_eq!(small.memory_used(), 0);
 }
 

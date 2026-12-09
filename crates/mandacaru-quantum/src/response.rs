@@ -6,14 +6,15 @@
 //! finite difference: the route it replaced is a test oracle (`tests/variational_forces_support`).
 use crate::{
     lagrangian, lagrangian::Ansatz, lagrangian::Residual, lagrangian::SubspaceResidual,
-    lagrangian::Verdict, properties, QuantumProblem,
+    lagrangian::Verdict, properties, QuantumProblem, Scalar,
 };
-use mandacaru_math::{assignment, product, rigid, Buffer, Result, C64};
+use mandacaru_math::{assignment, product, rigid, running_sum, Buffer, Real, Result, C64};
 use mandacaru_molecular::{
     cholesky_force::PreparedPairAction, invalid, paw_forces::PreparedFixedDensity,
     transform::Model, variational_gradient, MeanField, MolecularIntegrals,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 type Matrix = DMatrix<C64>;
 
 /// What the response knows about the parameter stationarity of the state it differentiated.
@@ -70,9 +71,9 @@ pub struct Stress {
     pub polish_skipped: Option<lagrangian::Skip>,
 }
 #[derive(Default)]
-pub struct Options<'a> {
+pub struct Options<'a, T: Scalar = f64> {
     /// The optimized ansatz of the state; `None` takes the state as exactly stationary.
-    pub ansatz: Option<Ansatz<'a>>,
+    pub ansatz: Option<Ansatz<'a, T>>,
     pub lagrangian: lagrangian::Options,
     /// Project onto the internal (non-rigid) molecular directions.
     pub internal: bool,
@@ -98,14 +99,19 @@ pub fn orbitals(reference: &MeanField, model: &Model) -> Result<Matrix> {
 /// Match the same occupied/singly-occupied/virtual orbital domains and phases.
 /// This removes eigenvector gauge changes, while retaining continuous SCF and
 /// selector rotation response in the displaced Hamiltonian.
-pub fn match_orbitals(
+///
+/// The overlaps, the assignment and the phases are formed in the precision `T` of the frames.
+pub fn match_orbitals<T: Real>(
     context: &mandacaru_math::Context,
-    old: &Matrix,
-    new: &Matrix,
+    old: &DMatrix<Complex<T>>,
+    new: &DMatrix<Complex<T>>,
     particles: [usize; 2],
-    threshold: f64,
-) -> Result<(Vec<usize>, Vec<C64>)> {
-    if old.shape() != new.shape() || !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
+    threshold: T,
+) -> Result<(Vec<usize>, Vec<Complex<T>>)> {
+    if old.shape() != new.shape()
+        || !threshold.is_finite_value()
+        || !(T::ZERO..=T::ONE).contains(&threshold)
+    {
         return Err(invalid(
             "orbital matching needs equally sized orbital frames and an overlap threshold in [0,1]",
         ));
@@ -114,7 +120,7 @@ pub fn match_orbitals(
     if particles.iter().any(|p| *p > n) {
         return Err(invalid("orbital occupations exceed their frame"));
     }
-    let _memory = context.reserve(product(&[n, n, 32])?)?;
+    let _memory = context.reserve(product(&[n, n, 2 * size_of::<Complex<T>>()])?)?;
     let overlap = old.adjoint() * new;
     let domain = |i| {
         if i < particles[0].min(particles[1]) {
@@ -129,31 +135,36 @@ pub fn match_orbitals(
         if domain(i) == domain(j) {
             -overlap[(i, j)].norm_sqr()
         } else {
-            1e6
+            T::constant(1e6)
         }
     });
     let assignment = assignment::minimum(context, &cost)?;
     let mut phases = Vec::with_capacity(n);
     for (i, &j) in assignment.iter().enumerate() {
         let value = overlap[(i, j)];
-        if domain(i) != domain(j) || value.norm() < threshold || value.norm() == 0. {
+        let norm = value.re.hyp(value.im);
+        if domain(i) != domain(j) || norm < threshold || norm == T::ZERO {
             return Err(invalid("a geometry displacement cannot follow an orbital through its occupation domain; reduce the step or resolve the crossing"));
         }
-        phases.push(value.conj() / value.norm());
+        phases.push(value.conj() / norm);
     }
     Ok((assignment, phases))
 }
 
 /// Match occupied and virtual spinor orbitals (`0..particles[0]` and `m..m+particles[1]` occupied,
-/// `m = n / 2`) between two spinor frames, returning the permutation and unit complex phases.
-pub fn match_spinor_orbitals(
+/// `m = n / 2`) between two spinor frames, returning the permutation and unit complex phases (in
+/// the precision `T` of the frames).
+pub fn match_spinor_orbitals<T: Real>(
     context: &mandacaru_math::Context,
-    old: &Matrix,
-    new: &Matrix,
+    old: &DMatrix<Complex<T>>,
+    new: &DMatrix<Complex<T>>,
     particles: [usize; 2],
-    threshold: f64,
-) -> Result<(Vec<usize>, Vec<C64>)> {
-    if old.shape() != new.shape() || !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {
+    threshold: T,
+) -> Result<(Vec<usize>, Vec<Complex<T>>)> {
+    if old.shape() != new.shape()
+        || !threshold.is_finite_value()
+        || !(T::ZERO..=T::ONE).contains(&threshold)
+    {
         return Err(invalid(
             "spinor orbital matching needs equally sized orbital frames and an overlap threshold in [0,1]",
         ));
@@ -163,26 +174,27 @@ pub fn match_spinor_orbitals(
     if n % 2 != 0 || particles[0] > m || particles[1] > m {
         return Err(invalid("spinor orbital occupations exceed their frame"));
     }
-    let _memory = context.reserve(product(&[n, n, 32])?)?;
+    let _memory = context.reserve(product(&[n, n, 2 * size_of::<Complex<T>>()])?)?;
     let overlap = old.adjoint() * new;
     let is_occupied = |i: usize| i < particles[0] || (i >= m && i < m + particles[1]);
     let cost = DMatrix::from_fn(n, n, |i, j| {
         if is_occupied(i) == is_occupied(j) {
             -overlap[(i, j)].norm_sqr()
         } else {
-            1e6
+            T::constant(1e6)
         }
     });
     let assignment = assignment::minimum(context, &cost)?;
     let mut phases = Vec::with_capacity(n);
     for (i, &j) in assignment.iter().enumerate() {
         let value = overlap[(i, j)];
-        if is_occupied(i) != is_occupied(j) || value.norm() < threshold || value.norm() == 0. {
+        let norm = value.re.hyp(value.im);
+        if is_occupied(i) != is_occupied(j) || norm < threshold || norm == T::ZERO {
             return Err(invalid(
                 "a geometry displacement cannot follow a spinor orbital through its occupation domain; reduce the step or resolve the crossing",
             ));
         }
-        phases.push(value.conj() / value.norm());
+        phases.push(value.conj() / norm);
     }
     Ok((assignment, phases))
 }
@@ -219,9 +231,9 @@ fn require_analytic_forces(integrals: &MolecularIntegrals) -> Result<()> {
 /// Options for [`subspace_gradient`] computing the analytic force of any Rayleigh–Ritz eigenstate
 /// of a weighted subspace optimization (`Subspace-VQE`, `Subspace-ADAPT`, `Subspace-VASQA`,
 /// `Subspace-VALSQA`).
-pub struct SubspaceOptions<'a> {
+pub struct SubspaceOptions<'a, T: Scalar = f64> {
     pub weights: &'a [f64],
-    pub ansatz: Option<Ansatz<'a>>,
+    pub ansatz: Option<Ansatz<'a, T>>,
     pub lagrangian: lagrangian::Options,
     pub internal: bool,
 }
@@ -230,12 +242,12 @@ pub struct SubspaceOptions<'a> {
 /// sector, or either of them tapered: the densities are read through
 /// [`QuantumProblem::transition_rdms`], which lifts a tapered state). Returns whether the model
 /// is a supercell and the energy of `state`.
-fn validate_response_setup(
+fn validate_response_setup<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    state: &[C64],
+    problem: &QuantumProblem<T>,
+    state: &[Complex<T>],
     internal: bool,
 ) -> Result<(bool, f64)> {
     require_analytic_forces(integrals)?;
@@ -262,14 +274,16 @@ fn validate_response_setup(
         ));
     }
     let basis = problem.register("variational geometry response")?;
-    let norm = state.iter().map(|v| v.norm_sqr()).sum::<f64>();
-    if (norm - 1.).abs() > 1e-9 {
+    let norm = running_sum(state.iter().map(|v| v.norm_sqr()));
+    if (norm - T::ONE).mag() > T::NORMALIZATION_TOLERANCE {
         return Err(invalid("variational forces require a normalized state"));
     }
     let action = problem
         .hamiltonian
         .apply(&integrals.context, basis, state)?;
-    let energy = crate::evolution::inner(state, action.as_slice()).re;
+    let energy = crate::evolution::inner(state, action.as_slice())
+        .re
+        .report();
     Ok((supercell, energy))
 }
 
@@ -791,7 +805,15 @@ fn relax_analytic_densities(
         let two = real(&hermitian_two(), "two-body density matrices")?;
         variational_gradient::relaxed_densities(integrals, reference, model, &one, &two)?
     };
-    if (relaxed.energy - expected).abs() > 1e-7 {
+    // The identity holds to the arithmetic of the integrals: 1e-7 Ha in float64, and in float32
+    // sixteen float32 epsilons per unit of the energy (the resolution of its SCF).
+    let tolerance = match integrals.precision() {
+        mandacaru_math::storage::Precision::Float64 => 1e-7,
+        mandacaru_math::storage::Precision::Float32 => {
+            1e-7_f64.max(16. * f64::from(f32::EPSILON) * expected.abs())
+        }
+    };
+    if (relaxed.energy - expected).abs() > tolerance {
         return Err(invalid(format!(
             "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian \
              energy (relaxed {:.10e} vs expected {:.10e})",
@@ -890,13 +912,13 @@ struct PreparedVariational {
     polish_skipped: Option<lagrangian::Skip>,
 }
 
-fn prepare_variational(
+fn prepare_variational<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    state: &[C64],
-    options: &Options<'_>,
+    problem: &QuantumProblem<T>,
+    state: &[Complex<T>],
+    options: &Options<'_, T>,
 ) -> Result<PreparedVariational> {
     let ctx = &integrals.context;
     let (supercell, energy) = validate_response_setup(
@@ -919,14 +941,14 @@ fn prepare_variational(
     let (state, energy, ansatz) = match (&polished, options.ansatz) {
         (Some(p), Some(ansatz)) => (
             p.state.copy(ctx)?,
-            p.energy,
+            p.energy.report(),
             Some(Ansatz {
                 parameters: &p.parameters,
                 ..ansatz
             }),
         ),
         (_, ansatz) => {
-            let mut buf = ctx.allocate::<C64>(state.len())?;
+            let mut buf = ctx.allocate::<Complex<T>>(state.len())?;
             buf.as_mut_slice().copy_from_slice(state);
             (buf, energy, ansatz)
         }
@@ -938,7 +960,7 @@ fn prepare_variational(
     let (chi, expected) = match &residual {
         Some(Residual::Corrected { z, .. }) => {
             let (plus, minus) = (z.plus.copy(ctx)?, z.minus.copy(ctx)?);
-            let mut chi = ctx.allocate::<C64>(state.len())?;
+            let mut chi = ctx.allocate::<Complex<T>>(state.len())?;
             for (((c, s), p), m) in chi
                 .as_mut_slice()
                 .iter_mut()
@@ -948,7 +970,7 @@ fn prepare_variational(
             {
                 *c = s - (p - m) / z.scale;
             }
-            (Some(chi), energy - z.z_dot_g)
+            (Some(chi), energy - z.z_dot_g.report())
         }
         _ => (None, energy),
     };
@@ -961,17 +983,16 @@ fn prepare_variational(
         ket,
         "variational geometry response",
     )?;
-    let t1 = rdm_one.as_slice().to_vec();
-    let t2 = rdm_two.as_slice().to_vec();
+    let (t1, t2) = (rdm_one, rdm_two);
     drop(chi);
     let stationarity = match &residual {
         None => Stationarity::Assumed,
         Some(Residual::Stationary { gradient_norm }) => Stationarity::Stationary {
-            gradient_norm: *gradient_norm,
+            gradient_norm: gradient_norm.report(),
         },
         Some(Residual::Corrected { gradient_norm, z }) => Stationarity::Lagrangian {
-            gradient_norm: *gradient_norm,
-            z_norm: z.z_norm,
+            gradient_norm: gradient_norm.report(),
+            z_norm: z.z_norm.report(),
             solve: z.solve.clone(),
         },
     };
@@ -990,13 +1011,13 @@ fn prepare_variational(
 
 /// The analytic gradient (Hartree per Bohr) of the state `state` of `problem`, built on
 /// `model` of `reference`. PAW-LCAO only: the all-electron basis raises by name.
-pub fn gradient(
+pub fn gradient<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    state: &[C64],
-    options: &Options<'_>,
+    problem: &QuantumProblem<T>,
+    state: &[Complex<T>],
+    options: &Options<'_, T>,
 ) -> Result<Gradient> {
     integrals.context.run(|| {
         let prep = prepare_variational(integrals, reference, model, problem, state, options)?;
@@ -1022,13 +1043,13 @@ pub fn gradient(
 }
 
 /// The analytic crystal stress of the state `state` of `problem` on a PAW-LCAO supercell.
-pub fn stress(
+pub fn stress<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    state: &[C64],
-    options: &Options<'_>,
+    problem: &QuantumProblem<T>,
+    state: &[Complex<T>],
+    options: &Options<'_, T>,
 ) -> Result<Stress> {
     if options.internal {
         return Err(mandacaru_math::Error::Unsupported(
@@ -1058,14 +1079,23 @@ pub fn stress(
     })
 }
 
-fn transition_rdms(
+/// The densities of a transition between two states of the problem's precision, widened exactly
+/// to the `f64` of the molecular integrals they are contracted with (the interface where the
+/// calculation's precision meets them).
+fn transition_rdms<T: Scalar>(
     ctx: &mandacaru_math::Context,
-    problem: &QuantumProblem,
+    problem: &QuantumProblem<T>,
     model: &Model,
-    bra: &[C64],
-    ket: &[C64],
+    bra: &[Complex<T>],
+    ket: &[Complex<T>],
     what: &str,
-) -> Result<(usize, Buffer<C64>, Buffer<C64>)> {
+) -> Result<(usize, Vec<C64>, Vec<C64>)> {
+    let widen = |values: &[Complex<T>]| -> Vec<C64> {
+        values
+            .iter()
+            .map(|c| C64::new(c.re.report(), c.im.report()))
+            .collect()
+    };
     if model.spinor {
         let rdm = properties::spin_orbital_transition_rdms(
             ctx,
@@ -1077,20 +1107,24 @@ fn transition_rdms(
         let two = rdm
             .two
             .ok_or_else(|| invalid("the spinor transition densities have no two-body part"))?;
-        Ok((problem.encoding.modes, rdm.one, two))
+        Ok((
+            problem.encoding.modes,
+            widen(rdm.one.as_slice()),
+            widen(two.as_slice()),
+        ))
     } else {
         let rdm = problem.transition_rdms(bra, ket)?;
-        Ok((rdm.m, rdm.one, rdm.two))
+        Ok((rdm.m, widen(rdm.one.as_slice()), widen(rdm.two.as_slice())))
     }
 }
 
-fn prepare_subspace(
+fn prepare_subspace<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    eigenstate: &[C64],
-    options: &SubspaceOptions<'_>,
+    problem: &QuantumProblem<T>,
+    eigenstate: &[Complex<T>],
+    options: &SubspaceOptions<'_, T>,
 ) -> Result<PreparedVariational> {
     let ctx = &integrals.context;
     let (supercell, energy) = validate_response_setup(
@@ -1118,14 +1152,14 @@ fn prepare_subspace(
     let (eigenstate, energy, ansatz) = match (&polished, options.ansatz) {
         (Some(p), Some(ansatz)) => (
             p.state.copy(ctx)?,
-            p.energy,
+            p.energy.report(),
             Some(Ansatz {
                 parameters: &p.parameters,
                 ..ansatz
             }),
         ),
         (_, ansatz) => {
-            let mut buf = ctx.allocate::<C64>(eigenstate.len())?;
+            let mut buf = ctx.allocate::<Complex<T>>(eigenstate.len())?;
             buf.as_mut_slice().copy_from_slice(eigenstate);
             (buf, energy, ansatz)
         }
@@ -1139,10 +1173,7 @@ fn prepare_subspace(
         eigenstate,
         "subspace variational geometry response",
     )?;
-    let mut t1 = rdm_one.as_slice().to_vec();
-    let mut t2 = rdm_two.as_slice().to_vec();
-    drop(rdm_one);
-    drop(rdm_two);
+    let (mut t1, mut t2) = (rdm_one, rdm_two);
     let residual = ansatz
         .map(|ansatz| {
             problem.subspace_lagrangian(&ansatz, options.weights, eigenstate, &options.lagrangian)
@@ -1153,7 +1184,7 @@ fn prepare_subspace(
         Some(SubspaceResidual::Stationary { gradient_norm }) => (
             energy,
             Stationarity::Stationary {
-                gradient_norm: *gradient_norm,
+                gradient_norm: gradient_norm.report(),
             },
         ),
         Some(SubspaceResidual::Corrected {
@@ -1164,9 +1195,9 @@ fn prepare_subspace(
             terms,
             ..
         }) => {
-            let mut ket = ctx.allocate::<C64>(eigenstate.len())?;
+            let mut ket = ctx.allocate::<Complex<T>>(eigenstate.len())?;
             for term in terms {
-                if term.scale == 0. {
+                if term.scale == T::ZERO {
                     continue;
                 }
                 let (plus, minus) = (term.plus.copy(ctx)?, term.minus.copy(ctx)?);
@@ -1188,18 +1219,18 @@ fn prepare_subspace(
                     ket.as_slice(),
                     "subspace variational geometry response",
                 )?;
-                for (acc, &val) in t1.iter_mut().zip(corr_one.as_slice()) {
+                for (acc, &val) in t1.iter_mut().zip(&corr_one) {
                     *acc += val;
                 }
-                for (acc, &val) in t2.iter_mut().zip(corr_two.as_slice()) {
+                for (acc, &val) in t2.iter_mut().zip(&corr_two) {
                     *acc += val;
                 }
             }
             (
-                energy - z_dot_g_ens,
+                energy - z_dot_g_ens.report(),
                 Stationarity::Lagrangian {
-                    gradient_norm: *gradient_norm,
-                    z_norm: *z_norm,
+                    gradient_norm: gradient_norm.report(),
+                    z_norm: z_norm.report(),
                     solve: solve.clone(),
                 },
             )
@@ -1221,13 +1252,13 @@ fn prepare_subspace(
 /// The analytic nuclear gradient (Hartree per Bohr) of any Rayleigh–Ritz eigenstate
 /// `eigenstate` obtained from a subspace variational calculation (`Subspace-VQE`,
 /// `Subspace-ADAPT-VQE`, `Subspace-VASQA`, `Subspace-VALSQA`).
-pub fn subspace_gradient(
+pub fn subspace_gradient<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    eigenstate: &[C64],
-    options: &SubspaceOptions<'_>,
+    problem: &QuantumProblem<T>,
+    eigenstate: &[Complex<T>],
+    options: &SubspaceOptions<'_, T>,
 ) -> Result<Gradient> {
     integrals.context.run(|| {
         let prep = prepare_subspace(integrals, reference, model, problem, eigenstate, options)?;
@@ -1253,13 +1284,13 @@ pub fn subspace_gradient(
 }
 
 /// The analytic crystal stress of a subspace variational eigenstate on a PAW-LCAO supercell.
-pub fn subspace_stress(
+pub fn subspace_stress<T: Scalar>(
     integrals: &MolecularIntegrals,
     reference: &MeanField,
     model: &Model,
-    problem: &QuantumProblem,
-    eigenstate: &[C64],
-    options: &SubspaceOptions<'_>,
+    problem: &QuantumProblem<T>,
+    eigenstate: &[Complex<T>],
+    options: &SubspaceOptions<'_, T>,
 ) -> Result<Stress> {
     if options.internal {
         return Err(mandacaru_math::Error::Unsupported(

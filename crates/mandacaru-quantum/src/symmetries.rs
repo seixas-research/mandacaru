@@ -318,9 +318,7 @@ impl<T: Scalar> QuantumProblem<T> {
                                 );
                                 scratch
                                     .iter()
-                                    .filter(|&&(_, amp)| {
-                                        amp.re.hyp(amp.im) > T::ZERO_COEFFICIENT
-                                    })
+                                    .filter(|&&(_, amp)| amp.re.hyp(amp.im) > T::ZERO_COEFFICIENT)
                                     .all(|&(out_row, _)| same_charge(ch_in, &charges[out_row]))
                             })
                         } else {

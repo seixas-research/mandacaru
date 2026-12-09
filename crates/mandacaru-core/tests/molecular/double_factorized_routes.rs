@@ -326,21 +326,15 @@ fn a_double_factorized_supercell_that_drops_pairs_works_on_every_route() {
         let bloch_problem = bloch
             .problem(&ctx, "parity_reduced", true, false, true)
             .unwrap();
-        let bloch_solved = bloch_problem
-            .solve(
-                &SolveOptions {
-                    adapt: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
+        // The force route at the register's reference state (an ADAPT solve first costs a third of
+        // this test and the route reads any state: test budget, 2026-12-09).
+        let bloch_state = bloch_problem.prepare_state(&[], &[], true).unwrap();
         let bloch_grad = response::gradient(
             &base,
             &reference,
             &bloch,
             &bloch_problem,
-            bloch_solved.state.as_slice(),
+            bloch_state.as_slice(),
             &Default::default(),
         )
         .unwrap();

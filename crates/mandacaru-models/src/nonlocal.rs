@@ -7,8 +7,8 @@
 use super::invalid;
 use mandacaru_math::SpatialGrid;
 use mandacaru_math::{fft::fast_len, fft::wave_squared, fft::Fft3};
-use mandacaru_math::{finite, product, Buffer, Context, Result};
-use num_complex::Complex64 as C64;
+use mandacaru_math::{finite, product, running_sum, Buffer, Context, Real as Scalar, Result};
+use num_complex::{Complex, Complex64 as C64};
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy)]
@@ -114,66 +114,80 @@ impl Cardinals {
             second,
         })
     }
-    fn value(&self, q: f64, column: usize) -> (f64, f64) {
-        let clipped = q.clamp(self.lo, self.hi);
-        let x = (clipped.ln() - self.lo.ln()) / self.step;
-        let i = (x.floor() as usize).min(self.nodes - 2);
-        let t = x - i as f64;
-        let a = 1. - t;
-        let yi = f64::from(i == column);
-        let yj = f64::from(i + 1 == column);
-        let mi = self.second.as_slice()[i * self.nodes + column];
-        let mj = self.second.as_slice()[(i + 1) * self.nodes + column];
+    /// The cardinal function of `column` and its slope at `q`, in the scalar `S` (the mesh and the
+    /// curvatures are float64 tables, rounded once where they are read).
+    fn value<S: Scalar>(&self, q: S, column: usize) -> (S, S) {
+        let (lo, hi, step) = (
+            S::constant(self.lo),
+            S::constant(self.hi),
+            S::constant(self.step),
+        );
+        let clipped = q.clamp(lo, hi);
+        let x = (clipped.ln() - S::constant(self.lo.ln())) / step;
+        let i = (x.floor().report() as usize).min(self.nodes - 2);
+        let t = x - S::constant(i as f64);
+        let a = S::ONE - t;
+        let yi = S::constant(f64::from(i == column));
+        let yj = S::constant(f64::from(i + 1 == column));
+        let mi = S::constant(self.second.as_slice()[i * self.nodes + column]);
+        let mj = S::constant(self.second.as_slice()[(i + 1) * self.nodes + column]);
         let value = a * yi
             + t * yj
-            + ((a.powi(3) - a) * mi + (t.powi(3) - t) * mj) * self.step.powi(2) / 6.;
-        let derivative = if q <= self.lo || q > self.hi {
-            0.
+            + ((a.powi(3) - a) * mi + (t.powi(3) - t) * mj) * step.powi(2) / S::constant(6.);
+        let derivative = if q <= lo || q > hi {
+            S::ZERO
         } else {
-            ((yj - yi) / self.step
-                + ((-3. * a * a + 1.) * mi + (3. * t * t - 1.) * mj) * self.step / 6.)
+            ((yj - yi) / step
+                + ((S::constant(-3.) * a * a + S::ONE) * mi
+                    + (S::constant(3.) * t * t - S::ONE) * mj)
+                    * step
+                    / S::constant(6.))
                 / clipped
         };
         (value, derivative)
     }
 }
-fn saturation(q: f64, cut: f64) -> (f64, f64) {
+fn saturation<S: Scalar>(q: S, cut: f64) -> (S, S) {
     // Above 2 q_c exp(-sum x^m/m) underflows; skip powers which could overflow.
-    if q >= 2. * cut {
-        return (cut, 0.);
+    let cut_s = S::constant(cut);
+    if q >= S::constant(2. * cut) {
+        return (cut_s, S::ZERO);
     }
-    let x = q / cut;
-    let (mut sum, mut slope, mut power) = (0., 0., 1.);
+    let x = q / cut_s;
+    let (mut sum, mut slope, mut power) = (S::ZERO, S::ZERO, S::ONE);
     for m in 1..=12 {
         slope += power;
         power *= x;
-        sum += power / m as f64;
+        sum += power / S::constant(m as f64);
     }
     let damping = (-sum).exp();
-    (-cut * (-sum).exp_m1(), damping * slope)
+    (-cut_s * (-sum).exp_m1(), damping * slope)
 }
-fn local(
-    n: f64,
-    sigma: f64,
+fn local<S: Scalar>(
+    n: S,
+    sigma: S,
     options: &Options,
     splines: &Cardinals,
     column: usize,
-) -> (f64, f64, f64) {
-    if n <= 1e-12 {
-        return (0., 0., 0.);
+) -> (S, S, S) {
+    if n <= S::constant(1e-12) {
+        return (S::ZERO, S::ZERO, S::ZERO);
     }
-    let kappa = options.b * 1.5 * PI * (9. * PI).powf(-1. / 6.) * n.powf(1. / 6.);
-    let gap2 = options.c * (sigma / (n * n)).powi(2);
-    let omega = (gap2 + 4. * PI * n / 3.).sqrt();
+    let kappa =
+        S::constant(options.b * 1.5 * PI * (9. * PI).powf(-1. / 6.)) * n.powf(S::constant(1. / 6.));
+    let gap2 = S::constant(options.c) * (sigma / (n * n)).powi(2);
+    let omega = (gap2 + S::constant(4. * PI) * n / S::constant(3.)).sqrt();
     let q = omega / kappa;
-    let dqdn = (-4. * gap2 / n + 4. * PI / 3.) / (2. * omega * kappa) - q / (6. * n);
-    let dqds = options.c * sigma / (n.powi(4) * omega * kappa);
+    let dqdn = (S::constant(-4.) * gap2 / n + S::constant(4. * PI / 3.))
+        / (S::constant(2.) * omega * kappa)
+        - q / (S::constant(6.) * n);
+    let dqds = S::constant(options.c) * sigma / (n.powi(4) * omega * kappa);
     let (h, dh) = saturation(q, options.q_cut);
     let (p, dp) = splines.value(h, column);
-    let weight = n * kappa.powf(-1.5);
+    let weight = n * kappa.powf(S::constant(-1.5));
     (
         weight * p,
-        0.75 * weight / n * p + weight * dp * dh * dqdn,
+        S::constant(0.75) * weight / n * p + weight * dp * dh * dqdn,
         weight * dp * dh * dqds,
     )
 }
@@ -197,7 +211,7 @@ pub struct Source<T = f64> {
 
 /// What the energy and its strain derivative share: the interpolation mesh, the FFTs of the local
 /// functions `theta_a` (half spectrum along z) and the wave number of each stored frequency.
-struct Spectra {
+struct Spectra<S: Scalar = f64> {
     shape: [usize; 3],
     padded: [usize; 3],
     half: usize,
@@ -205,24 +219,25 @@ struct Spectra {
     nodes: usize,
     splines: Cardinals,
     mesh: Buffer<f64>,
-    transforms: Buffer<C64>,
-    wave: Buffer<f64>,
-    fft: Fft3,
-    work: Buffer<C64>,
+    transforms: Buffer<Complex<S>>,
+    wave: Buffer<S>,
+    fft: Fft3<S>,
+    work: Buffer<Complex<S>>,
 }
 
-fn spectra(
+fn spectra<S: Scalar>(
     ctx: &Context,
     grid: &SpatialGrid,
-    density: &[f64],
-    sigma: &[f64],
+    density: &[S],
+    sigma: &[S],
     options: &Options,
-) -> Result<Spectra> {
+) -> Result<Spectra<S>> {
     let shape = grid.index.shape();
     let n = grid.index.points();
-    finite(density, "nonlocal density")?;
-    finite(sigma, "nonlocal gradient contraction")?;
-    if density.len() != n || sigma.len() != n || density.iter().chain(sigma).any(|v| *v < 0.) {
+    let widen = |values: &[S]| values.iter().map(|v| v.report()).collect::<Vec<f64>>();
+    finite(&widen(density), "nonlocal density")?;
+    finite(&widen(sigma), "nonlocal gradient contraction")?;
+    if density.len() != n || sigma.len() != n || density.iter().chain(sigma).any(|v| *v < S::ZERO) {
         return Err(invalid(
             "nonlocal fields must be nonnegative and match the grid",
         ));
@@ -264,10 +279,10 @@ fn spectra(
     for a in 0..nodes {
         mesh.as_mut_slice()[a] = (options.q_min.ln() + a as f64 * splines.step).exp();
     }
-    let mut transforms = ctx.allocate::<C64>(product(&[nodes, spectrum])?)?;
-    let mut fft = Fft3::new(ctx, padded)?;
-    let mut work = ctx.allocate::<C64>(size)?;
-    let mut wave = ctx.allocate::<f64>(spectrum)?;
+    let mut transforms = ctx.allocate::<Complex<S>>(product(&[nodes, spectrum])?)?;
+    let mut fft = Fft3::<S>::new(ctx, padded)?;
+    let mut work = ctx.allocate::<Complex<S>>(size)?;
+    let mut wave = ctx.allocate::<S>(spectrum)?;
     {
         let periodic = if grid.periodic {
             Some(mandacaru_math::reciprocal::norms(ctx, grid)?)
@@ -277,24 +292,25 @@ fn spectra(
         for i in 0..padded[0] {
             for j in 0..padded[1] {
                 for k in 0..half {
+                    // The wave numbers are float64 geometry, rounded once into `S`.
                     wave.as_mut_slice()[(i * padded[1] + j) * half + k] =
-                        if let Some(ref norms) = periodic {
+                        S::constant(if let Some(ref norms) = periodic {
                             norms.as_slice()[(i * padded[1] + j) * padded[2] + k]
                         } else {
                             wave_squared(padded, &grid.step, [i, j, k], false).sqrt()
-                        };
+                        });
                 }
             }
         }
     }
     for a in 0..nodes {
-        work.as_mut_slice().fill(C64::default());
+        work.as_mut_slice().fill(Complex::<S>::default());
         for i in 0..shape[0] {
             for j in 0..shape[1] {
                 for k in 0..shape[2] {
                     let g = (i * shape[1] + j) * shape[2] + k;
                     work.as_mut_slice()[(i * padded[1] + j) * padded[2] + k] =
-                        C64::new(local(density[g], sigma[g], options, &splines, a).0, 0.);
+                        Complex::new(local(density[g], sigma[g], options, &splines, a).0, S::ZERO);
                 }
             }
         }
@@ -323,25 +339,27 @@ fn spectra(
 /// The same table, interpolated linearly, is used in the energy, the response and the strain.
 const TABLE_SCALE: f64 = 800.;
 
-struct Table {
-    values: Buffer<f64>,
+struct Table<S: Scalar = f64> {
+    values: Buffer<S>,
     count: usize,
     nodes: usize,
 }
-impl Table {
-    fn new(ctx: &Context, mesh: &[f64], wave: &[f64]) -> Result<Self> {
+impl<S: Scalar> Table<S> {
+    /// The table is the analytic float64 transform sampled on its grid, each value rounded once.
+    fn new(ctx: &Context, mesh: &[f64], wave: &[S]) -> Result<Self> {
         let nodes = mesh.len();
-        let maximum = wave.iter().copied().fold(0f64, f64::max);
+        let maximum = wave.iter().map(|k| k.report()).fold(0f64, f64::max);
         let count_float = (maximum * TABLE_SCALE).ceil() + 2.;
         if count_float > usize::MAX as f64 {
             return Err(mandacaru_math::Error::Overflow);
         }
         let count = count_float as usize;
-        let mut values = ctx.allocate::<f64>(product(&[nodes, nodes, count])?)?;
+        let mut values = ctx.allocate::<S>(product(&[nodes, nodes, count])?)?;
         for a in 0..nodes {
             for b in a..nodes {
                 for k in 0..count {
-                    let value = kernel_transform(mesh[a], mesh[b], k as f64 / TABLE_SCALE)?;
+                    let value =
+                        S::constant(kernel_transform(mesh[a], mesh[b], k as f64 / TABLE_SCALE)?);
                     values.as_mut_slice()[(a * nodes + b) * count + k] = value;
                     values.as_mut_slice()[(b * nodes + a) * count + k] = value;
                 }
@@ -355,36 +373,37 @@ impl Table {
     }
     /// The kernel of the mesh pair `(a, b)` at wave number `k`, and the slope in `k` of the
     /// chord it is interpolated on (the derivative of the energy as discretized).
-    fn kernel(&self, a: usize, b: usize, k: f64) -> (f64, f64) {
-        let position = k * TABLE_SCALE;
-        let index = position as usize;
-        let fraction = position - index as f64;
+    fn kernel(&self, a: usize, b: usize, k: S) -> (S, S) {
+        let position = k * S::constant(TABLE_SCALE);
+        let index = position.report() as usize;
+        let fraction = position - S::constant(index as f64);
         let row = (a * self.nodes + b) * self.count;
         let low = self.values.as_slice()[row + index];
         let high = self.values.as_slice()[row + index + 1];
         (
-            low * (1. - fraction) + high * fraction,
-            (high - low) * TABLE_SCALE,
+            low * (S::ONE - fraction) + high * fraction,
+            (high - low) * S::constant(TABLE_SCALE),
         )
     }
 }
 
-pub fn evaluate(
+pub fn evaluate<S: Scalar>(
     ctx: &Context,
     grid: &SpatialGrid,
-    density: &[f64],
-    sigma: &[f64],
+    density: &[S],
+    sigma: &[S],
     options: Options,
-) -> Result<Terms> {
+) -> Result<TermsOf<S>> {
     let n = grid.index.points();
     let mut s = spectra(ctx, grid, density, sigma, &options)?;
     let (shape, padded, nodes) = (s.shape, s.padded, s.nodes);
     let table = Table::new(ctx, s.mesh.as_slice(), s.wave.as_slice())?;
-    let correction = beta(options.b);
-    let mut result = Terms {
-        energy: correction * density.iter().sum::<f64>() * grid.index.dv(),
-        density: ctx.allocate::<f64>(n)?,
-        sigma: ctx.allocate::<f64>(n)?,
+    let correction = S::constant(beta(options.b));
+    let dv = S::constant(grid.index.dv());
+    let mut result = TermsOf {
+        energy: correction * running_sum(density.iter().copied()) * dv,
+        density: ctx.allocate::<S>(n)?,
+        sigma: ctx.allocate::<S>(n)?,
     };
     result.density.as_mut_slice().fill(correction);
     for a in 0..nodes {
@@ -395,20 +414,20 @@ pub fn evaluate(
                     let g = (i * shape[1] + j) * shape[2] + k;
                     let u = s.work.as_slice()[(i * padded[1] + j) * padded[2] + k].re;
                     let (theta, dn, ds) = local(density[g], sigma[g], &options, &s.splines, a);
-                    result.energy -= 0.75 * theta * u * grid.index.dv();
-                    result.density.as_mut_slice()[g] -= 1.5 * u * dn;
-                    result.sigma.as_mut_slice()[g] -= 1.5 * u * ds;
+                    result.energy -= S::constant(0.75) * theta * u * dv;
+                    result.density.as_mut_slice()[g] -= S::constant(1.5) * u * dn;
+                    result.sigma.as_mut_slice()[g] -= S::constant(1.5) * u * ds;
                 }
             }
         }
     }
-    if !result.energy.is_finite()
+    if !result.energy.report().is_finite()
         || result
             .density
             .as_slice()
             .iter()
             .chain(result.sigma.as_slice())
-            .any(|v| !v.is_finite())
+            .any(|v| !v.report().is_finite())
     {
         return Err(invalid("nonfinite nonlocal correlation result"));
     }
@@ -418,9 +437,14 @@ pub fn evaluate(
 /// `u_a = sum_b Phi_ab * f_b` of mesh node `a` into `s.work` (real space, the padded grid): the
 /// convolution of the local functions' transforms `f_b` (`s.transforms` when `source` is `None`)
 /// with the tabulated kernel, the negative z frequencies rebuilt from Hermitian symmetry.
-fn convolve(s: &mut Spectra, table: &Table, source: Option<&[C64]>, a: usize) -> Result<()> {
+fn convolve<S: Scalar>(
+    s: &mut Spectra<S>,
+    table: &Table<S>,
+    source: Option<&[Complex<S>]>,
+    a: usize,
+) -> Result<()> {
     let (padded, half, spectrum, nodes) = (s.padded, s.half, s.spectrum, s.nodes);
-    s.work.as_mut_slice().fill(C64::default());
+    s.work.as_mut_slice().fill(Complex::<S>::default());
     for b in 0..nodes {
         for g in 0..spectrum {
             let kernel = table.kernel(a, b, s.wave.as_slice()[g]).0;
@@ -429,7 +453,7 @@ fn convolve(s: &mut Spectra, table: &Table, source: Option<&[C64]>, a: usize) ->
                 Some(f) => f[b * spectrum + g],
                 None => s.transforms.as_slice()[b * spectrum + g],
             };
-            s.work.as_mut_slice()[full_index] += kernel * value;
+            s.work.as_mut_slice()[full_index] += value * kernel;
         }
     }
     // Reconstruct negative z frequencies from Hermitian symmetry. Real
@@ -1162,13 +1186,13 @@ pub fn response(
 /// number moves, `d |G| / d eps_ab = -G_a G_b / |G|` per alias vector, through the chord of the
 /// interpolation table the energy uses:
 /// `g_ab = +3/4 (dv / N) sum_G w_G sum_ab Phi'_ab(|G|) Re[...] G_a G_b / |G|`.
-pub fn strain(
+pub fn strain<S: Scalar>(
     ctx: &Context,
     grid: &SpatialGrid,
-    density: &[f64],
-    sigma: &[f64],
+    density: &[S],
+    sigma: &[S],
     options: Options,
-) -> Result<[[f64; 3]; 3]> {
+) -> Result<[[S; 3]; 3]> {
     ctx.run(|| {
         if !grid.periodic {
             return Err(invalid(
@@ -1178,18 +1202,20 @@ pub fn strain(
         let s = spectra(ctx, grid, density, sigma, &options)?;
         let table = Table::new(ctx, s.mesh.as_slice(), s.wave.as_slice())?;
         let n = grid.index.points();
-        let prefactor = -0.75 * grid.index.dv() / n as f64;
-        let mut weights = ctx.allocate::<f64>(n)?;
+        let prefactor = S::constant(-0.75 * grid.index.dv() / n as f64);
+        let mut weights = ctx.allocate::<S>(n)?;
         for row in 0..s.padded[0] * s.padded[1] {
             for k in 0..s.half {
                 let g = row * s.half + k;
                 // Planes that are their own Hermitian mirror count once.
-                let multiplicity = if k == 0 || (s.padded[2] % 2 == 0 && k == s.padded[2] / 2) {
-                    1.
-                } else {
-                    2.
-                };
-                let mut sum = 0.;
+                let multiplicity = S::constant(
+                    if k == 0 || (s.padded[2] % 2 == 0 && k == s.padded[2] / 2) {
+                        1.
+                    } else {
+                        2.
+                    },
+                );
+                let mut sum = S::ZERO;
                 for a in 0..s.nodes {
                     let ta = s.transforms.as_slice()[a * s.spectrum + g];
                     for b in 0..s.nodes {
@@ -1265,10 +1291,10 @@ mod tests {
         assert_eq!(ctx.memory_used(), 0);
     }
 
-    /// A periodic 8^3 grid of 0.45 Bohr, a smooth density with a floor (no point is cut), an
     type FieldPerturbation = (Vec<f64>, Vec<f64>);
     type TestFields = (SpatialGrid, Vec<f64>, Vec<f64>, [FieldPerturbation; 2]);
 
+    /// A periodic 8^3 grid of 0.45 Bohr, a smooth density with a floor (no point is cut), an
     /// independent `sigma` field, and two changes of both.
     fn fields() -> TestFields {
         let shape = [8, 8, 8];

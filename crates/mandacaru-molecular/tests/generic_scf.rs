@@ -1,4 +1,4 @@
-//! The Hartree-Fock SCF of the generic driver (`MolecularIntegrals::<f32>::mean_field_generic`)
+//! The Hartree-Fock SCF of the generic driver (`MolecularIntegrals::<f32>::mean_field`)
 //! on water, against the float64 driver: every method and the projection onto the point group
 //! must run to a converged, finite state in float32. The tests print the measured differences
 //! from float64 and fail only on a crash, a non-finite number or a state that did not converge.
@@ -65,7 +65,7 @@ fn runs_at_float32(method: &str, particles: [usize; 2], symmetrize: bool) {
             .mean_field(method, particles, &options(symmetrize))
             .unwrap();
         let narrow = generic::<f32>(&ctx)
-            .mean_field_generic(method, particles, &options(symmetrize))
+            .mean_field(method, particles, &options(symmetrize))
             .unwrap();
         let difference = (f64::from(narrow.electronic_energy) - wide.electronic_energy).abs();
         println!(
@@ -160,7 +160,7 @@ fn benzene_in<R: mandacaru_molecular::real::MolecularReal>(
         MolecularIntegrals::<R>::build(ctx, (geometry, grid, basis), samples, ("spectral", None))
             .unwrap();
     let state = integrals
-        .mean_field_generic("rhf", [21, 21], &ScfOptions::default())
+        .mean_field("rhf", [21, 21], &ScfOptions::default())
         .unwrap_or_else(|error| panic!("benzene RHF in {}: {error}", std::any::type_name::<R>()));
     (state, integrals, start.elapsed().as_secs_f64())
 }

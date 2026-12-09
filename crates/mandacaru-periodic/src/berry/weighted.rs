@@ -12,12 +12,14 @@
 //!   plaquette center, which keeps every link large and carries pi at any mesh), merges with its
 //!   neighbor; only a group spanning every linked band can still alias, and that raises.
 //! - A group's weight is the mean occupation of its members over the four corners.
-use super::{links, SEPARATION};
+use super::{link_tolerance, links};
+use crate::bloch_mesh::separation;
 use crate::invalid;
-use mandacaru_math::{Result, C64};
-use nalgebra::DMatrix;
+use mandacaru_math::{running_sum, Real, Result};
+use nalgebra::{ComplexField, DMatrix};
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
 
 /// A band holding less than this fraction of a full band counts as empty, more than one minus it
 /// as full.
@@ -41,16 +43,17 @@ pub struct WeightedField {
 }
 
 /// The dimensionless smearing argument beyond which `occupation` stays below [`EMPTY`].
-pub fn occupation_window(occupation: impl Fn(f64) -> f64) -> f64 {
-    let mut last = 0.;
-    let mut x = 0.;
-    while x < 200. {
-        if occupation(x).abs() > EMPTY {
+pub fn occupation_window<R: Real>(occupation: impl Fn(R) -> R) -> R {
+    let (step, empty) = (R::constant(0.05), R::constant(EMPTY));
+    let mut last = R::ZERO;
+    let mut x = R::ZERO;
+    while x < R::constant(200.) {
+        if occupation(x).mag() > empty {
             last = x;
         }
-        x += 0.05;
+        x += step;
     }
-    last + 0.05
+    last + step
 }
 
 #[derive(Clone, Copy)]
@@ -62,13 +65,13 @@ struct Group {
 /// The plaquette fluxes of the plane `size = (n_a, n_b)`: `levels[p]` and `occupations[p]` (at
 /// least `cap` values, occupations in electrons with `full` per band) and the `cap x cap` links
 /// `along_a[p]`, `along_b[p]` from point `p = i * n_b + j` to its next point along `a` and `b`.
-pub fn weighted_field(
-    levels: &[Vec<f64>],
-    occupations: &[Vec<f64>],
-    along_a: &[Matrix],
-    along_b: &[Matrix],
+pub fn weighted_field<R: Real>(
+    levels: &[Vec<R>],
+    occupations: &[Vec<R>],
+    along_a: &[Matrix<R>],
+    along_b: &[Matrix<R>],
     size: [usize; 2],
-    full: f64,
+    full: R,
 ) -> Result<WeightedField> {
     let [na, nb] = size;
     let count = na
@@ -78,7 +81,7 @@ pub fn weighted_field(
     if na < 2
         || nb < 2
         || cap == 0
-        || !(full > 0.)
+        || !(full > R::ZERO)
         || [
             levels.len(),
             occupations.len(),
@@ -94,7 +97,7 @@ pub fn weighted_field(
         || levels
             .iter()
             .chain(occupations)
-            .any(|v| v.len() < cap || v.iter().any(|x| !x.is_finite()))
+            .any(|v| v.len() < cap || v.iter().any(|x| !x.is_finite_value()))
     {
         return Err(invalid(
             "a weighted lattice field needs levels, occupations and cap x cap links at every \
@@ -102,6 +105,9 @@ pub fn weighted_field(
         ));
     }
     let at = |i: usize, j: usize| (i % na) * nb + j % nb;
+    let (empty_fraction, gap) = (R::constant(EMPTY), separation::<R>());
+    let mut number = R::ZERO;
+    let mut max_flux = R::ZERO;
     let mut out = WeightedField {
         plaquettes: count,
         flux: Vec::with_capacity(count),
@@ -122,9 +128,13 @@ pub fn weighted_field(
             let full_band = |n: usize| {
                 corners
                     .iter()
-                    .all(|c| occupations[*c][n] >= (1. - EMPTY) * full)
+                    .all(|c| occupations[*c][n] >= (R::ONE - empty_fraction) * full)
             };
-            let empty_band = |n: usize| corners.iter().all(|c| occupations[*c][n] <= EMPTY * full);
+            let empty_band = |n: usize| {
+                corners
+                    .iter()
+                    .all(|c| occupations[*c][n] <= empty_fraction * full)
+            };
             let cut = |n: usize| {
                 corners
                     .iter()
@@ -132,7 +142,7 @@ pub fn weighted_field(
                     .all(|c| {
                         levels[*c]
                             .get(n)
-                            .is_none_or(|e| e - levels[*c][n - 1] > SEPARATION)
+                            .is_none_or(|e| *e - levels[*c][n - 1] > gap)
                     })
             };
             // Groups between allowed cuts; full neighbors merge into the sea.
@@ -163,7 +173,7 @@ pub fn weighted_field(
             // the links stay large and the flux is pi, with no mesh at which it resolves).
             let mut merged_here = false;
             let fluxes = loop {
-                let mut fluxes: Vec<Option<f64>> = Vec::with_capacity(groups.len());
+                let mut fluxes: Vec<Option<R>> = Vec::with_capacity(groups.len());
                 let mut merge = None;
                 for (g, group) in groups.iter().enumerate() {
                     if empty(group) {
@@ -171,32 +181,34 @@ pub fn weighted_field(
                         continue;
                     }
                     let m = group.hi - group.lo;
-                    let mut d = [C64::default(); 4];
-                    let mut smallest = f64::INFINITY;
+                    let mut d = [Complex::new(R::ZERO, R::ZERO); 4];
+                    let mut smallest = R::constant(f64::INFINITY);
                     for (e, edge) in edges.iter().enumerate() {
                         let block = edge.view((group.lo, group.lo), (m, m)).into_owned();
                         let (unitary, s) = links::unitarize(&block)?;
                         let det = unitary.lu().determinant();
-                        d[e] = det / det.norm();
-                        smallest = smallest.min(s);
+                        d[e] = det.unscale(det.modulus());
+                        smallest = if s < smallest { s } else { smallest };
                     }
                     let phi = links::plaquette_flux(d[0], d[1], d[2], d[3]);
-                    if (smallest < MERGE || phi.abs() > links::ALIASING) && groups.len() > 1 {
+                    if (smallest < R::constant(MERGE) || phi.mag() > R::constant(links::ALIASING))
+                        && groups.len() > 1
+                    {
                         merge = Some(g);
                         break;
                     }
-                    if !smallest.is_finite() || smallest < super::LINK_TOLERANCE {
+                    if !smallest.is_finite_value() || smallest < link_tolerance::<R>() {
                         return Err(invalid(
                             "a singular band-group link in the weighted lattice field: refine the \
                              k mesh",
                         ));
                     }
-                    if phi.abs() > links::ALIASING {
+                    if phi.mag() > R::constant(links::ALIASING) {
                         return Err(invalid(format!(
                             "the band group of a Berry plaquette that spans every linked band \
                              carries a flux of {:.3} rad, near pi, where the lattice field \
                              aliases: refine the k mesh",
-                            phi.abs()
+                            phi.mag().report()
                         )));
                     }
                     fluxes.push(Some(phi));
@@ -211,22 +223,25 @@ pub fn weighted_field(
             if merged_here {
                 out.merged += 1;
             }
-            let mut flux = 0.;
+            let mut flux = R::ZERO;
             for (group, phi) in groups.iter().zip(&fluxes) {
                 let Some(phi) = *phi else { continue };
-                out.max_flux = out.max_flux.max(phi.abs());
-                let members = (group.hi - group.lo) as f64;
+                if phi.mag() > max_flux {
+                    max_flux = phi.mag();
+                }
+                let members = R::constant((group.hi - group.lo) as f64);
                 let weight = corners
                     .iter()
-                    .map(|c| occupations[*c][group.lo..group.hi].iter().sum::<f64>())
-                    .sum::<f64>()
-                    / (4. * members);
+                    .map(|c| running_sum(occupations[*c][group.lo..group.hi].iter().copied()))
+                    .fold(-R::ZERO, |sum, term| sum + term)
+                    / (R::constant(4.) * members);
                 flux += weight * phi;
             }
-            out.number += flux;
-            out.flux.push(flux);
+            number += flux;
+            out.flux.push(flux.report());
         }
     }
-    out.number /= 2. * std::f64::consts::PI;
+    out.number = (number / R::constant(2. * std::f64::consts::PI)).report();
+    out.max_flux = max_flux.report();
     Ok(out)
 }

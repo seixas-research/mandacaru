@@ -15,8 +15,20 @@ fn floats(input: &PyReadonlyArray1<'_, f64>) -> PyResult<Vec<f64>> {
     Ok(input.as_slice()?.to_vec())
 }
 
-/// Convert an engine `SpectrumView` into a Python dict with owned NumPy arrays.
-pub(crate) fn spectrum_view_dict<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+/// A run type whose series reach Python as NumPy arrays of the run's own precision: float64 and
+/// complex128 at float64, float32 and complex64 at float32. The scalars a spectrum reports
+/// (`resolution`, `nyquist`, the elastic part) are Python floats.
+pub(crate) trait Series: mandacaru_algebra::Scalar + numpy::Element
+where
+    num_complex::Complex<Self>: numpy::Element,
+{
+}
+impl Series for f64 {}
+impl Series for f32 {}
+
+/// Convert an engine `SpectrumView` into a Python dict with owned NumPy arrays of the run's
+/// precision (float64 and complex128, or float32 and complex64).
+pub(crate) fn spectrum_view_dict<'py, T: Series>(
     py: Python<'py>,
     view: engine_workflows::SpectrumView<T>,
 ) -> PyResult<Bound<'py, PyDict>>
@@ -25,7 +37,7 @@ where
 {
     let out = PyDict::new(py);
     out.set_item("energies", view.energies.into_pyarray(py))?;
-    out.set_item("amplitudes", numpy::PyArray1::from_vec(py, view.amplitudes))?;
+    out.set_item("amplitudes", view.amplitudes.into_pyarray(py))?;
     out.set_item("intensities", view.intensities.into_pyarray(py))?;
     out.set_item("times", view.times.into_pyarray(py))?;
     out.set_item("resolution", view.resolution.report())?;

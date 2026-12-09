@@ -1,23 +1,17 @@
 //! The request types of the device kernels: plain data, the same on every platform.
-use crate::shared::{Source, Target};
+use crate::shared::{Source, Target, ALIGNMENT};
 
-/// The largest staging buffer the device keeps for reuse; a larger one is made to the size asked
-/// and freed when its call ends.
-pub const POOLED_BUFFER_LIMIT: usize = 64 << 20;
-/// The most bytes of staging buffers the device keeps for reuse.
-pub const POOL_LIMIT: usize = 256 << 20;
-
-/// The bytes of the staging buffer a request of `bytes` takes: at least 16, a power of two up to
-/// [`POOLED_BUFFER_LIMIT`] (so that a kept buffer of the class is found at once) and the size
-/// asked above it. A caller reserves this much of its memory budget for each buffer it stages,
-/// before the call that acquires it, and releases it when the call returns.
+/// The bytes of the staging buffer a request of `bytes` takes: at least 16, in whole pages of
+/// [`ALIGNMENT`] bytes (what the system gives a buffer). The device keeps no staging memory
+/// between calls: a buffer is made for its call and freed when the call returns, so a caller that
+/// reserves this much of its memory budget for each buffer it stages, before the call that makes
+/// it, and releases it when the call returns, has charged every byte the device holds. A request
+/// whose arrays are [`Shared`](crate::Shared) allocations stages nothing for them.
 pub fn staging_bytes(bytes: usize) -> usize {
-    let wanted = bytes.max(16);
-    if wanted > POOLED_BUFFER_LIMIT {
-        wanted
-    } else {
-        wanted.next_power_of_two()
-    }
+    bytes
+        .max(16)
+        .checked_next_multiple_of(ALIGNMENT)
+        .unwrap_or(usize::MAX)
 }
 
 /// A column-major float32 matrix read by a product: `rows x columns`, `leading` entries between

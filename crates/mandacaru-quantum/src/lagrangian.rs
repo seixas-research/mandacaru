@@ -41,14 +41,16 @@
 //! 013129 (2020).
 use super::amplitude::{inner, stack};
 use super::evolution::exponential;
-use super::{optimizer, solver::QuantumProblem, Basis, Operator, State};
-use mandacaru_math::{symmetric_solve, Error, Result, C64};
+use super::{optimizer, solver::QuantumProblem, Basis, Operator, Scalar, State};
+use mandacaru_math::{raised_tolerance, running_sum, symmetric_solve, Error, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-// The Lagrangian forces of a variational state are formed in float64: the force-grade gradient
-// they polish to (`Polishing`) lies below the floor of a float32 state, and the objects they hold
-// (`QuantumProblem`, `Operator`, `State`) are the float64 ones. A float32 problem has no
-// Lagrangian: the callers refuse it by name.
+// The Lagrangian of a variational state is formed in the precision `T` of its problem. The
+// numbers a caller enters (`Options`, `Polishing`, the weights of an ensemble) are `f64` and are
+// rounded once to `T` where they are used; the numbers that leave (`Polish`, `Solve`) are the
+// run log's `f64`, widened exactly. A tolerance below the rounding of `T` is raised to it
+// (`polish_tolerance`), never an error.
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -57,9 +59,9 @@ fn invalid(message: impl Into<String>) -> Error {
 /// The optimized ansatz a state came from: the operator sequence, its parameters, and whether
 /// the state was prepared in product form (every ADAPT-VQE state and every Trotterized one).
 #[derive(Clone, Copy, Debug)]
-pub struct Ansatz<'a> {
+pub struct Ansatz<'a, T: Scalar = f64> {
     pub indices: &'a [usize],
-    pub parameters: &'a [f64],
+    pub parameters: &'a [T],
     pub product_form: bool,
 }
 
@@ -180,10 +182,10 @@ impl Polish {
 
 /// A polished state: its parameters, the state they prepare and its energy (a subspace root:
 /// the eigenstate the force differentiates and its energy).
-pub struct Polished {
-    pub parameters: Vec<f64>,
-    pub state: State,
-    pub energy: f64,
+pub struct Polished<T: Scalar = f64> {
+    pub parameters: Vec<T>,
+    pub state: State<T>,
+    pub energy: T,
     pub report: Polish,
 }
 
@@ -201,31 +203,31 @@ pub enum Skip {
 }
 
 /// What [`QuantumProblem::polish_verdict`] did with a state.
-pub enum Verdict {
+pub enum Verdict<T: Scalar = f64> {
     Skipped(Skip),
-    Polished(Polished),
+    Polished(Polished<T>),
 }
 
 /// One point of the objective a polish minimizes: its energy, its gradient and what the caller
 /// keeps of it (the prepared state).
-struct Point<T> {
-    energy: f64,
-    gradient: Vec<f64>,
-    kept: T,
+struct Point<K, T: Scalar> {
+    energy: T,
+    gradient: Vec<T>,
+    kept: K,
 }
 
 /// The result of [`QuantumProblem::continue_polish`]: the parameters and point it ended on
 /// (the held ones when the continued point did not lower `|g|`: `kept` false) and its report.
-struct Continued<T> {
-    parameters: Vec<f64>,
-    point: Point<T>,
+struct Continued<K, T: Scalar> {
+    parameters: Vec<T>,
+    point: Point<K, T>,
     report: Polish,
     kept: bool,
 }
 
-enum Run<T> {
+enum Run<K, T: Scalar> {
     Skipped(Skip),
-    Continued(Continued<T>),
+    Continued(Continued<K, T>),
 }
 
 /// How the Hessian was built and inverted: its spectrum, the noise that limits it and what was
@@ -255,32 +257,32 @@ pub struct Solve {
 }
 
 /// The solved Z vector and the two states whose energy difference is `z . g`.
-pub struct ZVector {
-    pub z: Vec<f64>,
-    pub z_norm: f64,
+pub struct ZVector<T: Scalar = f64> {
+    pub z: Vec<T>,
+    pub z_norm: T,
     /// `z . g`, the first-order energy lowering a Newton step would bring.
-    pub z_dot_g: f64,
+    pub z_dot_g: T,
     pub solve: Solve,
     /// `phi± = psi ± scale psi'`, `psi'` the exact tangent along `z` (not normalized).
-    pub scale: f64,
-    pub plus: State,
-    pub minus: State,
+    pub scale: T,
+    pub plus: State<T>,
+    pub minus: State<T>,
 }
 
 // Built once per run and matched in place; boxing the large variant buys nothing.
 #[allow(clippy::large_enum_variant)]
-pub enum Residual {
+pub enum Residual<T: Scalar = f64> {
     /// `|g|` is under the floor: the state is stationary and the correction is skipped.
     Stationary {
-        gradient_norm: f64,
+        gradient_norm: T,
     },
     Corrected {
-        gradient_norm: f64,
-        z: ZVector,
+        gradient_norm: T,
+        z: ZVector<T>,
     },
 }
-impl Residual {
-    pub fn gradient_norm(&self) -> f64 {
+impl<T: Scalar> Residual<T> {
+    pub fn gradient_norm(&self) -> T {
         match self {
             Self::Stationary { gradient_norm } | Self::Corrected { gradient_norm, .. } => {
                 *gradient_norm
@@ -290,26 +292,26 @@ impl Residual {
 }
 
 /// Shifted states for one ensemble weight `w_j` in [`SubspaceResidual::Corrected`].
-pub struct SubspaceTerm {
-    pub weight: f64,
-    pub state: State,
-    pub plus: State,
-    pub minus: State,
-    pub scale: f64,
+pub struct SubspaceTerm<T: Scalar = f64> {
+    pub weight: T,
+    pub state: State<T>,
+    pub plus: State<T>,
+    pub minus: State<T>,
+    pub scale: T,
 }
 
 /// Weighted subspace Lagrangian correction solving `H_ens z_n = grad <psi_n | H | psi_n>`.
-pub enum SubspaceResidual {
+pub enum SubspaceResidual<T: Scalar = f64> {
     Stationary {
-        gradient_norm: f64,
+        gradient_norm: T,
     },
     Corrected {
-        gradient_norm: f64,
-        z: Vec<f64>,
-        z_norm: f64,
-        z_dot_g_ens: f64,
+        gradient_norm: T,
+        z: Vec<T>,
+        z_norm: T,
+        z_dot_g_ens: T,
         solve: Solve,
-        terms: Vec<SubspaceTerm>,
+        terms: Vec<SubspaceTerm<T>>,
     },
 }
 
@@ -322,56 +324,93 @@ const SADDLE: &str =
 
 /// The coefficients `<prepared_j|eigenstate>` of an eigenstate over the prepared states that must
 /// span it (to `1e-8` in the squared norm).
-fn subspace_coefficients(prepared: &[&[C64]], eigenstate: &[C64]) -> Result<Vec<C64>> {
-    let coeffs: Vec<C64> = prepared.iter().map(|p| inner(p, eigenstate)).collect();
-    let proj_sq: f64 = coeffs.iter().map(|c| c.norm_sqr()).sum();
-    if (1. - proj_sq).abs() > 1e-8 {
+fn subspace_coefficients<T: Scalar>(
+    prepared: &[&[Complex<T>]],
+    eigenstate: &[Complex<T>],
+) -> Result<Vec<Complex<T>>> {
+    let coeffs: Vec<Complex<T>> = prepared.iter().map(|p| inner(p, eigenstate)).collect();
+    let proj_sq: T = running_sum(coeffs.iter().map(|c| c.norm_sqr()));
+    if (T::ONE - proj_sq).mag() > T::STATE_OVERLAP_TOLERANCE {
         return Err(invalid(format!(
-            "eigenstate lies outside the prepared subspace span (projection norm^2 = {proj_sq:.6e})"
+            "eigenstate lies outside the prepared subspace span (projection norm^2 = {:.6e})",
+            proj_sq.report()
         )));
     }
     Ok(coeffs)
 }
 
 /// `state` must be the state `prepared` (the ansatz's own), to a global phase.
-fn check_prepared(prepared: &[C64], state: &[C64]) -> Result<()> {
+fn check_prepared<T: Scalar>(prepared: &[Complex<T>], state: &[Complex<T>]) -> Result<()> {
     if prepared.len() != state.len() {
         return Err(invalid(
             "the state and the ansatz live in different registers",
         ));
     }
-    let tol = 1e-8;
-    let overlap: C64 = prepared.iter().zip(state).map(|(a, b)| a.conj() * b).sum();
-    if (1. - overlap.norm()).abs() > tol {
+    let overlap: Complex<T> = inner(prepared, state);
+    if (T::ONE - overlap.re.hyp(overlap.im)).mag() > T::STATE_OVERLAP_TOLERANCE {
         return Err(invalid(format!(
             "the state is not the one the operator sequence and parameters prepare (overlap {:.3e}): \
              the Lagrangian correction needs the optimized ansatz it differentiates",
-            overlap.norm()
+            overlap.re.hyp(overlap.im).report()
         )));
     }
     Ok(())
 }
 
-fn norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+fn norm<T: Scalar>(v: &[T]) -> T {
+    running_sum(v.iter().map(|&x| x * x)).root()
+}
+/// The largest magnitude of a vector (zero for none).
+fn largest_of<T: Scalar>(v: &[T]) -> T {
+    v.iter()
+        .fold(T::ZERO, |m, g| if g.mag() > m { g.mag() } else { m })
+}
+
+/// The report of a solve for the run log (`f64`, the widening exact).
+fn solve_report<T: Scalar>(
+    solution: &symmetric_solve::Solution<T>,
+    n: usize,
+    exact: bool,
+    gradient_evaluations: usize,
+    hamiltonian_actions: usize,
+) -> Solve {
+    Solve {
+        parameters: n,
+        exact,
+        gradient_evaluations,
+        hamiltonian_actions,
+        noise: solution.noise.report(),
+        cutoff: solution.cutoff.report(),
+        lowest: solution.eigenvalues[0].report(),
+        highest: solution.eigenvalues[n - 1].report(),
+        smallest_kept: solution.smallest_kept.map(|v| v.report()),
+        dropped: solution.dropped,
+        dropped_gradient: solution.dropped_rhs.report(),
+        neglected_scale: solution.neglected_scale().report(),
+    }
 }
 
 /// The generators and angles a product-form state applies, in order, and how each angle
 /// derives from the parameters (`links[j] = (parameter, weight)`; one to one without a
 /// Hamiltonian-variational expansion).
-struct Product<'a> {
-    ops: Vec<&'a Operator>,
-    angles: Vec<f64>,
-    links: Vec<(usize, f64)>,
+struct Product<'a, T: Scalar> {
+    ops: Vec<&'a Operator<T>>,
+    angles: Vec<T>,
+    links: Vec<(usize, T)>,
 }
 
 /// `out = G input` for one generator.
-fn act(generator: &Operator, basis: &Basis, input: &[C64], out: &mut [C64]) {
+fn act<T: Scalar>(
+    generator: &Operator<T>,
+    basis: &Basis,
+    input: &[Complex<T>],
+    out: &mut [Complex<T>],
+) {
     generator.apply_into(basis, input, out);
 }
 
-impl QuantumProblem {
-    fn product<'a>(&'a self, indices: &[usize], parameters: &[f64]) -> Result<Product<'a>> {
+impl<T: Scalar> QuantumProblem<T> {
+    fn product<'a>(&'a self, indices: &[usize], parameters: &[T]) -> Result<Product<'a, T>> {
         if let Some(hva) = &self.hva {
             let expanded = hva.expand(&self.pool, indices, parameters)?;
             return Ok(Product {
@@ -392,21 +431,21 @@ impl QuantumProblem {
         Ok(Product {
             ops,
             angles: parameters.to_vec(),
-            links: (0..parameters.len()).map(|i| (i, 1.)).collect(),
+            links: (0..parameters.len()).map(|i| (i, T::ONE)).collect(),
         })
     }
 
-    /// `out = H input` in float64.
-    fn hamiltonian_into(&self, basis: &Basis, input: &[C64], out: &mut [C64]) {
+    /// `out = H input`.
+    fn hamiltonian_into(&self, basis: &Basis, input: &[Complex<T>], out: &mut [Complex<T>]) {
         match &self.sparse {
             Some(sparse) => sparse.apply_into(input, out),
             None => self.hamiltonian.apply_into(basis, input, out),
         }
     }
 
-    fn reference_vector(&self, basis: &Basis) -> Result<mandacaru_math::Buffer<C64>> {
-        let mut out = self.context.allocate::<C64>(basis.len())?;
-        out.as_mut_slice()[basis.reference] = C64::new(1., 0.);
+    fn reference_vector(&self, basis: &Basis) -> Result<mandacaru_math::Buffer<Complex<T>>> {
+        let mut out = self.context.allocate::<Complex<T>>(basis.len())?;
+        out.as_mut_slice()[basis.reference] = Complex::new(T::ONE, T::ZERO);
         Ok(out)
     }
 
@@ -415,15 +454,15 @@ impl QuantumProblem {
     fn forward_tangent_from(
         &self,
         basis: &Basis,
-        product: &Product<'_>,
-        initial: &[C64],
-        v: &[f64],
-    ) -> Result<mandacaru_math::Buffer<C64>> {
+        product: &Product<'_, T>,
+        initial: &[Complex<T>],
+        v: &[T],
+    ) -> Result<mandacaru_math::Buffer<Complex<T>>> {
         let ctx = &self.context;
         let d = basis.len();
-        let mut rows = stack::<f64>(ctx, 2, d)?;
+        let mut rows = stack::<T>(ctx, 2, d)?;
         rows.as_mut_slice()[..d].copy_from_slice(initial);
-        let mut action = ctx.allocate::<C64>(d)?;
+        let mut action = ctx.allocate::<Complex<T>>(d)?;
         for (j, (g, &angle)) in product.ops.iter().zip(&product.angles).enumerate() {
             exponential(
                 ctx,
@@ -435,7 +474,7 @@ impl QuantumProblem {
             )?;
             let (i, w) = product.links[j];
             let direction = w * v[i];
-            if direction != 0. {
+            if direction != T::ZERO {
                 let (psi, tangent) = rows.as_mut_slice().split_at_mut(d);
                 act(g, basis, psi, action.as_mut_slice());
                 for (t, a) in tangent.iter_mut().zip(action.as_slice()) {
@@ -449,25 +488,25 @@ impl QuantumProblem {
     fn exact_angle_hessian_from(
         &self,
         basis: &Basis,
-        product: &Product<'_>,
-        initial: &[C64],
-    ) -> Result<DMatrix<f64>> {
+        product: &Product<'_, T>,
+        initial: &[Complex<T>],
+    ) -> Result<DMatrix<T>> {
         let ctx = &self.context;
         let d = basis.len();
         let n = product.ops.len();
-        let mut states = stack::<f64>(ctx, n.max(1), d)?;
-        let mut adjoints = stack::<f64>(ctx, n.max(1), d)?;
-        let mut row = ctx.allocate::<C64>(d)?;
+        let mut states = stack::<T>(ctx, n.max(1), d)?;
+        let mut adjoints = stack::<T>(ctx, n.max(1), d)?;
+        let mut row = ctx.allocate::<Complex<T>>(d)?;
         row.as_mut_slice().copy_from_slice(initial);
         for (j, (g, &angle)) in product.ops.iter().zip(&product.angles).enumerate() {
             exponential(ctx, basis, (&[*g], &[angle]), row.as_mut_slice(), 1, &[])?;
             states.as_mut_slice()[j * d..(j + 1) * d].copy_from_slice(row.as_slice());
         }
-        let mut lambda = ctx.allocate::<C64>(d)?;
+        let mut lambda = ctx.allocate::<Complex<T>>(d)?;
         self.hamiltonian_into(basis, row.as_slice(), lambda.as_mut_slice());
         let energy = inner(row.as_slice(), lambda.as_slice()).re;
         for (l, p) in lambda.as_mut_slice().iter_mut().zip(row.as_slice()) {
-            *l -= energy * p;
+            *l -= *p * energy;
         }
         for k in (0..n).rev() {
             let target = &mut adjoints.as_mut_slice()[k * d..(k + 1) * d];
@@ -487,7 +526,7 @@ impl QuantumProblem {
             }
         }
         drop(lambda);
-        let mut second = DMatrix::<f64>::zeros(n, n);
+        let mut second = DMatrix::<T>::zeros(n, n);
         for j in 0..n {
             act(
                 product.ops[j],
@@ -515,10 +554,10 @@ impl QuantumProblem {
         // <d_j psi|(H - E)|d_k psi>: the n independent actions on the derivative states, one per
         // worker (`Operator::apply_each`, `parallel::parallel_each`; each the single action's bits).
         let all = states.as_slice();
-        let derivatives: Vec<&[C64]> = (0..n).map(|k| &all[k * d..(k + 1) * d]).collect();
-        let finish = |k: usize, row: &mut [C64]| -> Vec<f64> {
+        let derivatives: Vec<&[Complex<T>]> = (0..n).map(|k| &all[k * d..(k + 1) * d]).collect();
+        let finish = |k: usize, row: &mut [Complex<T>]| -> Vec<T> {
             for (r, p) in row.iter_mut().zip(derivatives[k]) {
-                *r -= energy * p;
+                *r -= *p * energy;
             }
             (0..n).map(|j| inner(derivatives[j], row).re).collect()
         };
@@ -539,8 +578,8 @@ impl QuantumProblem {
         };
         let first = DMatrix::from_fn(n, n, |j, k| columns[k][j]);
         drop(row);
-        let hessian = (first + second) * 2.;
-        if hessian.iter().any(|v| !v.is_finite()) {
+        let hessian = (first + second) * T::constant(2.);
+        if hessian.iter().any(|v| !v.is_finite_value()) {
             return Err(Error::Kernel("nonfinite parameter Hessian".into()));
         }
         Ok(hessian)
@@ -552,18 +591,18 @@ impl QuantumProblem {
     /// of the analytic gradients for the summed exponential.
     pub fn parameter_hessian(
         &self,
-        ansatz: &Ansatz<'_>,
+        ansatz: &Ansatz<'_, T>,
         options: &Options,
-    ) -> Result<(DMatrix<f64>, usize, usize)> {
+    ) -> Result<(DMatrix<T>, usize, usize)> {
         self.parameter_hessian_from(ansatz, None, options)
     }
 
     fn parameter_hessian_from(
         &self,
-        ansatz: &Ansatz<'_>,
-        initial: Option<&[C64]>,
+        ansatz: &Ansatz<'_, T>,
+        initial: Option<&[Complex<T>]>,
         options: &Options,
-    ) -> Result<(DMatrix<f64>, usize, usize)> {
+    ) -> Result<(DMatrix<T>, usize, usize)> {
         let basis = self.register("the parameter Hessian")?;
         let n = ansatz.parameters.len();
         if ansatz.product_form {
@@ -577,7 +616,7 @@ impl QuantumProblem {
             };
             let product = self.product(ansatz.indices, ansatz.parameters)?;
             let angles = self.exact_angle_hessian_from(basis, &product, seed)?;
-            let mut hessian = DMatrix::<f64>::zeros(n, n);
+            let mut hessian = DMatrix::<T>::zeros(n, n);
             for (a, &(i, wi)) in product.links.iter().enumerate() {
                 for (b, &(k, wk)) in product.links.iter().enumerate() {
                     hessian[(i, k)] += wi * wk * angles[(a, b)];
@@ -585,11 +624,12 @@ impl QuantumProblem {
             }
             return Ok((hessian, 0, product.ops.len() + 1));
         }
-        let mut hessian = DMatrix::<f64>::zeros(n, n);
+        let mut hessian = DMatrix::<T>::zeros(n, n);
+        let step = T::constant(options.hessian_step);
         for column in 0..n {
-            let shifted = |sign: f64| -> Result<Vec<f64>> {
+            let shifted = |sign: T| -> Result<Vec<T>> {
                 let mut theta = ansatz.parameters.to_vec();
-                theta[column] += sign * options.hessian_step;
+                theta[column] += sign * step;
                 match initial {
                     Some(state) => Ok(self
                         .evaluate_from_state(ansatz.indices, &theta, false, state)?
@@ -597,9 +637,9 @@ impl QuantumProblem {
                     None => Ok(self.evaluate(ansatz.indices, &theta, false)?.gradient),
                 }
             };
-            let (up, down) = (shifted(1.)?, shifted(-1.)?);
+            let (up, down) = (shifted(T::ONE)?, shifted(-T::ONE)?);
             for row in 0..n {
-                hessian[(row, column)] = (up[row] - down[row]) / (2. * options.hessian_step);
+                hessian[(row, column)] = (up[row] - down[row]) / (T::constant(2.) * step);
             }
         }
         Ok((hessian, 2 * n, 2 * n))
@@ -609,14 +649,14 @@ impl QuantumProblem {
     /// (`basis.reference` when `None`).
     fn tangent_from(
         &self,
-        ansatz: &Ansatz<'_>,
-        initial: Option<&[C64]>,
-        z: &[f64],
-    ) -> Result<mandacaru_math::Buffer<C64>> {
+        ansatz: &Ansatz<'_, T>,
+        initial: Option<&[Complex<T>]>,
+        z: &[T],
+    ) -> Result<mandacaru_math::Buffer<Complex<T>>> {
         let ctx = &self.context;
         let basis = self.register("the Lagrangian tangent state")?;
         let d = basis.len();
-        let mut out = ctx.allocate::<C64>(d)?;
+        let mut out = ctx.allocate::<Complex<T>>(d)?;
         if ansatz.product_form {
             let owned;
             let seed = match initial {
@@ -632,7 +672,7 @@ impl QuantumProblem {
             return Ok(out);
         }
         let product = self.product(ansatz.indices, ansatz.parameters)?;
-        let rows = super::evolution::state_from::<f64>(
+        let rows = super::evolution::state_from::<T>(
             ctx,
             basis,
             &product.ops,
@@ -654,7 +694,11 @@ impl QuantumProblem {
         Ok(out)
     }
 
-    fn tangent(&self, ansatz: &Ansatz<'_>, z: &[f64]) -> Result<mandacaru_math::Buffer<C64>> {
+    fn tangent(
+        &self,
+        ansatz: &Ansatz<'_, T>,
+        z: &[T],
+    ) -> Result<mandacaru_math::Buffer<Complex<T>>> {
         self.tangent_from(ansatz, None, z)
     }
 
@@ -667,13 +711,13 @@ impl QuantumProblem {
     /// its `|g|` is below the start's, otherwise the held parameters come back (`converged`
     /// false). `check_held` validates what the held point kept (that it is the state the caller
     /// holds).
-    fn continue_polish<T>(
+    fn continue_polish<K>(
         &self,
         options: &Options,
-        parameters: &[f64],
-        evaluate: impl Fn(&[f64]) -> Result<Point<T>>,
-        check_held: impl FnOnce(&T) -> Result<()>,
-    ) -> Result<Run<T>> {
+        parameters: &[T],
+        evaluate: impl Fn(&[T]) -> Result<Point<K, T>>,
+        check_held: impl FnOnce(&K) -> Result<()>,
+    ) -> Result<Run<K, T>> {
         let Some(polishing) = options.polish else {
             return Ok(Run::Skipped(Skip::Off));
         };
@@ -685,17 +729,22 @@ impl QuantumProblem {
                 "the force-grade polish needs a positive tolerance, a nonnegative ceiling and an iteration budget",
             ));
         }
+        let (tolerance, ceiling, floor) = (
+            raised_tolerance(polishing.tolerance, 32),
+            raised_tolerance(polishing.ceiling, 1024),
+            raised_tolerance(options.floor, 32),
+        );
         self.context.run(|| {
             let held = evaluate(parameters)?;
             check_held(&held.kept)?;
             let before = norm(&held.gradient);
-            let largest = held.gradient.iter().fold(0f64, |m, g| m.max(g.abs()));
+            let largest = largest_of(&held.gradient);
             // A nonfinite gradient is the Lagrangian correction's to refuse by name.
-            let skip = if !before.is_finite() || before > polishing.ceiling {
+            let skip = if !before.is_finite_value() || before > ceiling {
                 Some(Skip::Displaced)
-            } else if before <= options.floor {
+            } else if before <= floor {
                 Some(Skip::Stationary)
-            } else if largest <= polishing.tolerance {
+            } else if largest <= tolerance {
                 Some(Skip::ForceGrade)
             } else {
                 None
@@ -705,7 +754,7 @@ impl QuantumProblem {
             }
             let bfgs = optimizer::Options {
                 method: optimizer::Method::Bfgs,
-                tolerance: Some(polishing.tolerance),
+                tolerance: Some(tolerance.report()),
                 max_iterations: polishing.max_iterations,
                 max_evaluations: 10 * polishing.max_iterations,
                 ..Default::default()
@@ -716,12 +765,24 @@ impl QuantumProblem {
             })?;
             let after = evaluate(&outcome.parameters)?;
             let after_norm = norm(&after.gradient);
-            let max_after = after.gradient.iter().fold(0f64, |m, g| m.max(g.abs()));
+            let max_after = largest_of(&after.gradient);
             let report = |kept: bool| Polish {
-                gradient_before: before,
-                gradient_after: if kept { after_norm } else { before },
-                max_gradient_after: if kept { max_after } else { largest },
-                energy_change: if kept { after.energy - held.energy } else { 0. },
+                gradient_before: before.report(),
+                gradient_after: if kept {
+                    after_norm.report()
+                } else {
+                    before.report()
+                },
+                max_gradient_after: if kept {
+                    max_after.report()
+                } else {
+                    largest.report()
+                },
+                energy_change: if kept {
+                    (after.energy - held.energy).report()
+                } else {
+                    0.
+                },
                 ensemble_change: None,
                 distance: if kept {
                     norm(
@@ -729,20 +790,21 @@ impl QuantumProblem {
                             .parameters
                             .iter()
                             .zip(parameters)
-                            .map(|(a, b)| a - b)
+                            .map(|(&a, &b)| a - b)
                             .collect::<Vec<_>>(),
                     )
+                    .report()
                 } else {
                     0.
                 },
                 steps: outcome.steps,
                 evaluations: outcome.history.len(),
                 kept,
-                converged: kept && max_after <= polishing.tolerance,
+                converged: kept && max_after <= tolerance,
                 message: outcome.message.clone(),
             };
             Ok(Run::Continued(
-                if after_norm.is_finite() && after_norm < before {
+                if after_norm.is_finite_value() && after_norm < before {
                     Continued {
                         report: report(true),
                         parameters: outcome.parameters,
@@ -765,10 +827,10 @@ impl QuantumProblem {
     /// `options.polish`, or the reason it was left as it was (see [`Self::continue_polish`]).
     pub fn polish_verdict(
         &self,
-        ansatz: &Ansatz<'_>,
-        state: &[C64],
+        ansatz: &Ansatz<'_, T>,
+        state: &[Complex<T>],
         options: &Options,
-    ) -> Result<Verdict> {
+    ) -> Result<Verdict<T>> {
         let Ansatz {
             indices,
             parameters,
@@ -801,10 +863,10 @@ impl QuantumProblem {
     /// [`Self::polish_verdict`] as the polished state, `None` when it was left as it was.
     pub fn polish(
         &self,
-        ansatz: &Ansatz<'_>,
-        state: &[C64],
+        ansatz: &Ansatz<'_, T>,
+        state: &[Complex<T>],
         options: &Options,
-    ) -> Result<Option<Polished>> {
+    ) -> Result<Option<Polished<T>>> {
         Ok(match self.polish_verdict(ansatz, state, options)? {
             Verdict::Polished(polished) => Some(polished),
             Verdict::Skipped(_) => None,
@@ -822,11 +884,11 @@ impl QuantumProblem {
     /// as only the ensemble is stationary); `Polish::ensemble_change` is the objective's.
     pub fn subspace_polish_verdict(
         &self,
-        ansatz: &Ansatz<'_>,
+        ansatz: &Ansatz<'_, T>,
         weights: &[f64],
-        eigenstate: &[C64],
+        eigenstate: &[Complex<T>],
         options: &Options,
-    ) -> Result<Verdict> {
+    ) -> Result<Verdict<T>> {
         if options.polish.is_none() {
             return Ok(Verdict::Skipped(Skip::Off));
         }
@@ -853,10 +915,11 @@ impl QuantumProblem {
                 options,
                 parameters,
                 |theta| {
-                    let mut energy = 0.;
-                    let mut gradient = vec![0.; theta.len()];
+                    let mut energy = T::ZERO;
+                    let mut gradient = vec![T::ZERO; theta.len()];
                     let mut prepared = Vec::with_capacity(weights.len());
                     for (&w, seed) in weights.iter().zip(&seeds) {
+                        let w = T::constant(w);
                         let at = self.evaluate_from_state(
                             indices,
                             theta,
@@ -865,7 +928,7 @@ impl QuantumProblem {
                         )?;
                         energy += w * at.energy;
                         for (g, x) in gradient.iter_mut().zip(&at.gradient) {
-                            *g += w * x;
+                            *g += w * *x;
                         }
                         prepared.push(at.state);
                     }
@@ -886,7 +949,7 @@ impl QuantumProblem {
                 Run::Continued(c) => c,
             };
             let held_energy = self.expectation(basis, eigenstate)?;
-            let mut buffer = self.context.allocate::<C64>(d)?;
+            let mut buffer = self.context.allocate::<Complex<T>>(d)?;
             if c.kept {
                 let polished = c
                     .point
@@ -899,7 +962,7 @@ impl QuantumProblem {
                         .iter()
                         .zip(&polished)
                         .map(|(&coefficient, state)| coefficient * state[i])
-                        .sum();
+                        .fold(Complex::new(T::ZERO, T::ZERO), |a, b| a + b);
                 }
             } else {
                 buffer.as_mut_slice().copy_from_slice(eigenstate);
@@ -911,7 +974,7 @@ impl QuantumProblem {
             };
             let mut report = c.report;
             report.ensemble_change = Some(report.energy_change);
-            report.energy_change = energy - held_energy;
+            report.energy_change = (energy - held_energy).report();
             let parameters = c.parameters;
             Ok(Verdict::Polished(Polished {
                 parameters,
@@ -922,9 +985,9 @@ impl QuantumProblem {
         })
     }
 
-    /// `<state|H|state>` (float64).
-    fn expectation(&self, basis: &Basis, state: &[C64]) -> Result<f64> {
-        let mut out = self.context.allocate::<C64>(state.len())?;
+    /// `<state|H|state>`.
+    fn expectation(&self, basis: &Basis, state: &[Complex<T>]) -> Result<T> {
+        let mut out = self.context.allocate::<Complex<T>>(state.len())?;
         self.hamiltonian_into(basis, state, out.as_mut_slice());
         Ok(inner(state, out.as_slice()).re)
     }
@@ -935,13 +998,13 @@ impl QuantumProblem {
         &self,
         d: usize,
         count: usize,
-    ) -> Result<(Vec<usize>, Vec<mandacaru_math::Buffer<C64>>)> {
+    ) -> Result<(Vec<usize>, Vec<mandacaru_math::Buffer<Complex<T>>>)> {
         let rows = self.subspace_ref_rows(count)?;
         let seeds = rows
             .iter()
             .map(|&row| {
-                let mut seed = self.context.allocate::<C64>(d)?;
-                seed.as_mut_slice()[row] = C64::new(1., 0.);
+                let mut seed = self.context.allocate::<Complex<T>>(d)?;
+                seed.as_mut_slice()[row] = Complex::new(T::ONE, T::ZERO);
                 Ok(seed)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -952,16 +1015,16 @@ impl QuantumProblem {
     /// solution of `H z = g` with the states `psi ± s psi'`.
     pub fn lagrangian(
         &self,
-        ansatz: &Ansatz<'_>,
-        state: &[C64],
+        ansatz: &Ansatz<'_, T>,
+        state: &[Complex<T>],
         options: &Options,
-    ) -> Result<Residual> {
+    ) -> Result<Residual<T>> {
         let Ansatz {
             indices,
             parameters,
             product_form,
         } = *ansatz;
-        if parameters.iter().any(|v| !v.is_finite())
+        if parameters.iter().any(|v| !v.is_finite_value())
             || !(options.floor >= 0.)
             || !(options.hessian_step > 0.)
         {
@@ -972,10 +1035,10 @@ impl QuantumProblem {
             check_prepared(at.state.as_slice(), state)?;
             let gradient = at.gradient;
             let gradient_norm = norm(&gradient);
-            if gradient.len() != parameters.len() || !gradient_norm.is_finite() {
+            if gradient.len() != parameters.len() || !gradient_norm.is_finite_value() {
                 return Err(invalid("the parameter gradient is nonfinite or mis-sized"));
             }
-            if gradient_norm <= options.floor {
+            if gradient_norm <= raised_tolerance::<T>(options.floor, 32) {
                 return Ok(Residual::Stationary { gradient_norm });
             }
             let n = parameters.len();
@@ -995,40 +1058,29 @@ impl QuantumProblem {
                 };
                 invalid(format!(
                     "the parameter Hessian cannot be inverted for the Lagrangian force correction \
-                     (|g| = {gradient_norm:.3e}): {e}{saddle}"
+                     (|g| = {:.3e}): {e}{saddle}",
+                    gradient_norm.report()
                 ))
             })?;
             let z_norm = norm(&solution.x);
-            if !(z_norm > 0.) || !z_norm.is_finite() {
+            if !(z_norm > T::ZERO) || !z_norm.is_finite_value() {
                 return Err(invalid(format!(
-                    "every direction of the parameter Hessian lies below its noise cutoff {:.3e} (|g| = {gradient_norm:.3e}): \
+                    "every direction of the parameter Hessian lies below its noise cutoff {:.3e} (|g| = {:.3e}): \
                      there is no curvature to build the Lagrangian force correction from",
-                    solution.cutoff
+                    solution.cutoff.report(),
+                    gradient_norm.report()
                 )));
             }
-            let z_dot_g = solution.x.iter().zip(&gradient).map(|(z, g)| z * g).sum();
-            let solve = Solve {
-                parameters: n,
-                exact: product_form,
-                gradient_evaluations,
-                hamiltonian_actions,
-                noise: solution.noise,
-                cutoff: solution.cutoff,
-                lowest: solution.eigenvalues[0],
-                highest: solution.eigenvalues[n - 1],
-                smallest_kept: solution.smallest_kept,
-                dropped: solution.dropped,
-                dropped_gradient: solution.dropped_rhs,
-                neglected_scale: solution.neglected_scale(),
-            };
+            let z_dot_g = running_sum(solution.x.iter().zip(&gradient).map(|(&z, &g)| z * g));
+            let solve = solve_report(&solution, n, product_form, gradient_evaluations, hamiltonian_actions);
             let tangent = self.tangent(ansatz, &solution.x)?;
-            let tangent_norm = inner(tangent.as_slice(), tangent.as_slice()).re.sqrt();
-            if !(tangent_norm > 0.) || !tangent_norm.is_finite() {
+            let tangent_norm = inner(tangent.as_slice(), tangent.as_slice()).re.root();
+            if !(tangent_norm > T::ZERO) || !tangent_norm.is_finite_value() {
                 return Err(invalid("the tangent of the ansatz along z vanishes: z lies in the redundant parameter directions"));
             }
-            let scale = 1. / tangent_norm;
-            let shifted = |sign: f64| -> Result<State> {
-                let mut buffer = self.context.allocate::<C64>(state.len())?;
+            let scale = T::ONE / tangent_norm;
+            let shifted = |sign: T| -> Result<State<T>> {
+                let mut buffer = self.context.allocate::<Complex<T>>(state.len())?;
                 for ((o, p), t) in buffer
                     .as_mut_slice()
                     .iter_mut()
@@ -1039,7 +1091,7 @@ impl QuantumProblem {
                 }
                 Ok(State::new(buffer))
             };
-            let (plus, minus) = (shifted(1.)?, shifted(-1.)?);
+            let (plus, minus) = (shifted(T::ONE)?, shifted(-T::ONE)?);
             Ok(Residual::Corrected {
                 gradient_norm,
                 z: ZVector {
@@ -1060,18 +1112,18 @@ impl QuantumProblem {
     /// returning per-weight shifted states `tilde_phi_j ± s * tilde_phi_j'` and `z_n . g_ens`.
     pub fn subspace_lagrangian(
         &self,
-        ansatz: &Ansatz<'_>,
+        ansatz: &Ansatz<'_, T>,
         weights: &[f64],
-        eigenstate: &[C64],
+        eigenstate: &[Complex<T>],
         options: &Options,
-    ) -> Result<SubspaceResidual> {
+    ) -> Result<SubspaceResidual<T>> {
         super::subspace::validate_subspace_weights(weights)?;
         let Ansatz {
             indices,
             parameters,
             product_form,
         } = *ansatz;
-        if parameters.iter().any(|v| !v.is_finite())
+        if parameters.iter().any(|v| !v.is_finite_value())
             || !(options.floor >= 0.)
             || !(options.hessian_step > 0.)
         {
@@ -1095,9 +1147,9 @@ impl QuantumProblem {
                     seed.as_slice(),
                 )?);
             }
-            let views: Vec<&[C64]> = evals.iter().map(|e| e.state.as_slice()).collect();
+            let views: Vec<&[Complex<T>]> = evals.iter().map(|e| e.state.as_slice()).collect();
             let coeffs = subspace_coefficients(&views, eigenstate)?;
-            let mut chi0 = self.context.allocate::<C64>(d)?;
+            let mut chi0 = self.context.allocate::<Complex<T>>(d)?;
             for (&row, &c) in ref_rows.iter().zip(&coeffs) {
                 chi0.as_mut_slice()[row] = c;
             }
@@ -1105,10 +1157,10 @@ impl QuantumProblem {
                 self.evaluate_from_state(indices, parameters, product_form, chi0.as_slice())?;
             let gradient = eval_n.gradient;
             let gradient_norm = norm(&gradient);
-            if gradient.len() != parameters.len() || !gradient_norm.is_finite() {
+            if gradient.len() != parameters.len() || !gradient_norm.is_finite_value() {
                 return Err(invalid("the eigenstate parameter gradient is nonfinite or mis-sized"));
             }
-            if parameters.is_empty() || gradient_norm <= options.floor {
+            if parameters.is_empty() || gradient_norm <= raised_tolerance::<T>(options.floor, 32) {
                 return Ok(SubspaceResidual::Stationary { gradient_norm });
             }
             let n = parameters.len();
@@ -1118,7 +1170,8 @@ impl QuantumProblem {
                     options.max_parameters
                 )));
             }
-            let mut hessian = DMatrix::<f64>::zeros(n, n);
+            let weights: Vec<T> = weights.iter().map(|&w| T::constant(w)).collect();
+            let mut hessian = DMatrix::<T>::zeros(n, n);
             let mut gradient_evaluations = 0;
             let mut hamiltonian_actions = 0;
             for (j, &w) in weights.iter().enumerate() {
@@ -1140,50 +1193,37 @@ impl QuantumProblem {
                     };
                     invalid(format!(
                         "the subspace parameter Hessian cannot be inverted for the Lagrangian force correction \
-                         (|g| = {gradient_norm:.3e}): {e}{saddle}"
+                         (|g| = {:.3e}): {e}{saddle}",
+                        gradient_norm.report()
                     ))
                 },
             )?;
             let z_norm = norm(&solution.x);
-            if !(z_norm > 0.) || !z_norm.is_finite() {
+            if !(z_norm > T::ZERO) || !z_norm.is_finite_value() {
                 return Err(invalid(format!(
-                    "every direction of the subspace Hessian lies below its noise cutoff {:.3e} (|g| = {gradient_norm:.3e})",
-                    solution.cutoff
+                    "every direction of the subspace Hessian lies below its noise cutoff {:.3e} (|g| = {:.3e})",
+                    solution.cutoff.report(),
+                    gradient_norm.report()
                 )));
             }
-            let z_dot_g_ens: f64 = weights
-                .iter()
-                .zip(&evals)
-                .map(|(&w, ev)| w * solution.x.iter().zip(&ev.gradient).map(|(a, b)| a * b).sum::<f64>())
-                .sum();
-            let solve = Solve {
-                parameters: n,
-                exact: product_form,
-                gradient_evaluations,
-                hamiltonian_actions,
-                noise: solution.noise,
-                cutoff: solution.cutoff,
-                lowest: solution.eigenvalues[0],
-                highest: solution.eigenvalues[n - 1],
-                smallest_kept: solution.smallest_kept,
-                dropped: solution.dropped,
-                dropped_gradient: solution.dropped_rhs,
-                neglected_scale: solution.neglected_scale(),
-            };
-            let mut weighted_tangent_sq = 0.;
+            let z_dot_g_ens: T = running_sum(weights.iter().zip(&evals).map(|(&w, ev)| {
+                w * running_sum(solution.x.iter().zip(&ev.gradient).map(|(&a, &b)| a * b))
+            }));
+            let solve = solve_report(&solution, n, product_form, gradient_evaluations, hamiltonian_actions);
+            let mut weighted_tangent_sq = T::ZERO;
             let mut terms = Vec::with_capacity(weights.len());
             for (j, &w) in weights.iter().enumerate() {
                 let tangent =
                     self.tangent_from(ansatz, Some(ref_states[j].as_slice()), &solution.x)?;
                 let t_norm = inner(tangent.as_slice(), tangent.as_slice())
                     .re
-                    .sqrt();
+                    .root();
                 weighted_tangent_sq += w * t_norm * t_norm;
                 let prepared = &evals[j].state;
-                let (scale, plus, minus) = if t_norm > 0. {
-                    let s = 1. / t_norm;
-                    let mut p = self.context.allocate::<C64>(d)?;
-                    let mut m = self.context.allocate::<C64>(d)?;
+                let (scale, plus, minus) = if t_norm > T::ZERO {
+                    let s = T::ONE / t_norm;
+                    let mut p = self.context.allocate::<Complex<T>>(d)?;
+                    let mut m = self.context.allocate::<Complex<T>>(d)?;
                     for ((po, mo), (&pr, &tg)) in p
                         .as_mut_slice()
                         .iter_mut()
@@ -1196,15 +1236,15 @@ impl QuantumProblem {
                     (s, State::new(p), State::new(m))
                 } else {
                     (
-                        0.,
-                        State::new(self.context.allocate::<C64>(d)?),
-                        State::new(self.context.allocate::<C64>(d)?),
+                        T::ZERO,
+                        State::new(self.context.allocate::<Complex<T>>(d)?),
+                        State::new(self.context.allocate::<Complex<T>>(d)?),
                     )
                 };
                 terms.push(SubspaceTerm {
                     weight: w,
                     state: State::new({
-                        let mut buf = self.context.allocate::<C64>(d)?;
+                        let mut buf = self.context.allocate::<Complex<T>>(d)?;
                         buf.as_mut_slice().copy_from_slice(prepared.as_slice());
                         buf
                     }),
@@ -1213,7 +1253,7 @@ impl QuantumProblem {
                     scale,
                 });
             }
-            if !(weighted_tangent_sq > 0.) || !weighted_tangent_sq.is_finite() {
+            if !(weighted_tangent_sq > T::ZERO) || !weighted_tangent_sq.is_finite_value() {
                 return Err(invalid(
                     "every subspace tangent along z vanishes: z lies in redundant directions",
                 ));

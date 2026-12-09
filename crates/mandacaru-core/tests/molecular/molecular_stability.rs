@@ -11,14 +11,17 @@ use paw_supercell_support::{cells_with_basis, molecular_integrals, molecule_in_a
 
 /// The molecular PAW-LCAO Hamiltonian of an isolated `symbol` atom in the cubic box with `size`
 /// basis (`"SZ"`, `"DZP"`, etc.).
-fn isolated_atom(
+/// The box is `side` Bohr with `nodes` grid nodes per axis.
+fn isolated_atom_in_box(
     ctx: &Context,
     symbol: &'static str,
     basis_size: &'static str,
+    side: f64,
+    nodes: usize,
 ) -> MolecularIntegrals {
     let cell = Primitive {
-        lattice: Matrix3::from_diagonal_element(SIDE),
-        shape: [NODES; 3],
+        lattice: Matrix3::from_diagonal_element(side),
+        shape: [nodes; 3],
         atoms: vec![(symbol, [0.5; 3])],
     };
     let setup = cells_with_basis(ctx, "lda-sr", false, &cell, 1, [0.; 3], basis_size);
@@ -76,7 +79,7 @@ fn options() -> ScfOptions {
 /// state is followed to the minimum below.
 #[test]
 fn stretched_nitrogen_is_not_returned_converged_on_a_saddle() {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let integrals = diatomic(&ctx, "N", "N", 3.4);
     let n = integrals.neutral_electrons() / 2;
     let rhf = integrals.mean_field("rhf", [n, n], &options()).unwrap();
@@ -116,7 +119,7 @@ fn stretched_nitrogen_is_not_returned_converged_on_a_saddle() {
 /// state is never above the RHF one, and the UHF normalization (curvature = 2 root) is pinned.
 #[test]
 fn singlet_oxygen_uhf_is_followed_below_the_rhf() {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let integrals = diatomic(&ctx, "O", "O", 2.28);
     let n = integrals.neutral_electrons() / 2;
     let rhf = integrals.mean_field("rhf", [n, n], &options()).unwrap();
@@ -146,7 +149,7 @@ fn singlet_oxygen_uhf_is_followed_below_the_rhf() {
 /// unchanged), so the state is neither followed along them nor rejected; it is not above UHF.
 #[test]
 fn triplet_oxygen_ghf_projects_its_spin_rotations() {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let integrals = diatomic(&ctx, "O", "O", 2.28);
     let n = integrals.neutral_electrons() / 2;
     let uhf = integrals
@@ -173,7 +176,7 @@ fn triplet_oxygen_ghf_projects_its_spin_rotations() {
 #[test]
 fn a_channel_without_occupied_orbitals_has_no_rotation() {
     use mandacaru_math::davidson::Symmetric;
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let ion = diatomic(&ctx, "H", "H", 2.0);
     let uhf = ion.mean_field("uhf", [1, 0], &options()).unwrap();
     let hessian = ion.orbital_hessian(&uhf).unwrap().unwrap();
@@ -201,7 +204,7 @@ fn a_channel_without_occupied_orbitals_has_no_rotation() {
 /// cold start finds (same energy, lowest root of the orbital Hessian above the tolerance).
 #[test]
 fn a_converged_continued_state_is_the_cold_started_minimum() {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let near = diatomic(&ctx, "N", "N", 2.08);
     let n = near.neutral_electrons() / 2;
     let start = near.mean_field("rhf", [n, n], &options()).unwrap();
@@ -232,7 +235,7 @@ fn a_converged_continued_state_is_the_cold_started_minimum() {
 #[test]
 fn a_frustrated_triangle_is_followed_off_its_collinear_ghf_saddle() {
     use mandacaru_math::davidson::Symmetric;
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let side = 3.0;
     let radius = side / 3f64.sqrt();
     let atoms: Vec<(&'static str, [f64; 3])> = (0..3)
@@ -260,38 +263,41 @@ fn a_frustrated_triangle_is_followed_off_its_collinear_ghf_saddle() {
 }
 
 /// Following above [`DENSE_HESSIAN_LIMIT`] rotations, end to end (the seeded Davidson root, not
-/// the dense one): a stretched 4 x 4 x 2 lattice of hydrogen atoms (2.6 Bohr apart, 32 SZ
-/// functions, UHF `[16, 16]`: 512 rotations), whose spin-restricted solution is a saddle of the
+/// the dense one): a stretched 4 x 3 x 2 lattice of hydrogen atoms (2.6 Bohr apart, 24 SZ
+/// functions, UHF `[12, 12]`: 288 rotations, just above the dense limit of 256; the 4 x 4 x 2
+/// lattice of 512 rotations took 140.6 s), whose spin-restricted solution is a saddle of the
 /// UHF surface. UHF comes back converged below RHF with no negative root, and the Davidson root
 /// of the result equals the dense one.
 #[test]
 fn a_stretched_hydrogen_lattice_is_followed_above_the_dense_limit() {
     use mandacaru_math::davidson::Symmetric;
     use mandacaru_molecular::scf::DENSE_HESSIAN_LIMIT;
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let spacing = 2.6;
     let mut atoms: Vec<(&'static str, [f64; 3])> = Vec::new();
     for i in 0..4 {
-        for j in 0..4 {
+        for j in 0..3 {
             for k in 0..2 {
                 atoms.push((
                     "H",
                     [
                         (i as f64 - 1.5) * spacing,
-                        (j as f64 - 1.5) * spacing,
+                        (j as f64 - 1.0) * spacing,
                         (k as f64 - 0.5) * spacing,
                     ],
                 ));
             }
         }
     }
-    let integrals = molecular_integrals(&ctx, &molecule_in_a_box(&ctx, &atoms, SIDE, NODES));
-    let rhf = integrals.mean_field("rhf", [16, 16], &options()).unwrap();
-    let uhf = integrals.mean_field("uhf", [16, 16], &options()).unwrap();
+    // 27 nodes in the 8 A box (0.3 A: the coarse grid of a test that compares two routes of one
+    // model; 32 nodes took 16 s).
+    let integrals = molecular_integrals(&ctx, &molecule_in_a_box(&ctx, &atoms, SIDE, 27));
+    let rhf = integrals.mean_field("rhf", [12, 12], &options()).unwrap();
+    let uhf = integrals.mean_field("uhf", [12, 12], &options()).unwrap();
     let hessian = integrals.orbital_hessian(&uhf).unwrap().unwrap();
     let (dense, davidson) = roots(&integrals, &uhf);
     println!(
-        "H32 lattice {spacing} Bohr: RHF {:.10} ({}), UHF {:.10} ({}, {} iterations), UHF below RHF by {:.3e}; {} rotations; lowest root dense {dense:.6e}, seeded Davidson {davidson:.6e}",
+        "H24 lattice {spacing} Bohr: RHF {:.10} ({}), UHF {:.10} ({}, {} iterations), UHF below RHF by {:.3e}; {} rotations; lowest root dense {dense:.6e}, seeded Davidson {davidson:.6e}",
         rhf.electronic_energy, rhf.converged, uhf.electronic_energy, uhf.converged, uhf.iterations.len(),
         rhf.electronic_energy - uhf.electronic_energy, hessian.dimension()
     );
@@ -302,11 +308,19 @@ fn a_stretched_hydrogen_lattice_is_followed_above_the_dense_limit() {
 }
 
 fn check_open_shell_atoms(cases: &[(&'static str, &'static str, f64)]) {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+    check_open_shell_atoms_in_box(cases, SIDE, NODES);
+}
+
+fn check_open_shell_atoms_in_box(
+    cases: &[(&'static str, &'static str, f64)],
+    side: f64,
+    nodes: usize,
+) {
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let opts = ScfOptions::default();
     let mut failures = Vec::new();
     for &(symbol, size, moment) in cases {
-        let integrals = isolated_atom(&ctx, symbol, size);
+        let integrals = isolated_atom_in_box(&ctx, symbol, size, side, nodes);
         let particles = integrals
             .particles_from_moments(0, &[moment], None)
             .unwrap();
@@ -324,12 +338,16 @@ fn check_open_shell_atoms(cases: &[(&'static str, &'static str, f64)]) {
 }
 
 /// Wave E1 regression gate: representative open-shell isolated atoms across 2p (`C DZP`),
-/// 3p on a centered `[33; 3]` grid (`Al pbe-sr DZP`), 3d (`Ni SZ`), 4d (`Nb SZ`, `Ru SZ`), and
-/// 4f (`Gd SZ`) shells converge under default UHF options to stable determinants (not trapped on
-/// DIIS excited saddles or stalled in soft/quartic rotational valleys).
+/// 3p on a centered `[27; 3]` grid (`Al pbe-sr DZP`, 0.3 A: was 33 nodes, 0.25 A, until the test
+/// budget of 2026-12-09), 3d (`Ni SZ`), 4d (`Nb SZ`, `Ru SZ`) and 4f
+/// (`Gd SZ`) shells converge under default UHF options to stable determinants (not trapped on DIIS excited
+/// saddles or stalled in soft/quartic rotational valleys). One test per atom, so each runs inside
+/// the per-test time limit. The 4f case, `Gd SZ`, runs in a 5 A box on 20 nodes (the same 0.25 A
+/// spacing), so that the PAW pair terms of its f channels fit the limit (13.1 s measured in a
+/// two-thread partition on 2026-12-09).
 #[test]
-fn open_shell_atoms_converge_to_stable_uhf_states() {
-    let ctx = Context::new(Some(4), 1800 << 20).unwrap();
+fn open_shell_aluminium_converges_to_a_stable_uhf_state() {
+    let ctx = Context::new(Some(2), 1800 << 20).unwrap();
     let opts = ScfOptions::default();
     let al_setup = cells_with_basis(
         &ctx,
@@ -337,8 +355,8 @@ fn open_shell_atoms_converge_to_stable_uhf_states() {
         false,
         &Primitive {
             lattice: Matrix3::from_diagonal_element(SIDE),
-            shape: [33; 3],
-            atoms: vec![("Al", [16.0 / 33.0; 3])],
+            shape: [27; 3],
+            atoms: vec![("Al", [13.0 / 27.0; 3])],
         },
         1,
         [0.; 3],
@@ -350,14 +368,33 @@ fn open_shell_atoms_converge_to_stable_uhf_states() {
     let al_root = al.stability(&al_state).unwrap();
     assert!(
         al_state.converged && al_root.is_some_and(|r| r >= -STABILITY_TOLERANCE),
-        "Al pbe-sr DZP (33): converged={}, root={al_root:?}",
+        "Al pbe-sr DZP (27): converged={}, root={al_root:?}",
         al_state.converged
     );
-    check_open_shell_atoms(&[
-        ("Ni", "SZ", 2.0),
-        ("Nb", "SZ", 5.0),
-        ("Ru", "SZ", 4.0),
-        ("Gd", "SZ", 8.0),
-        ("C", "DZP", 2.0),
-    ]);
+}
+
+#[test]
+fn open_shell_nickel_converges_to_a_stable_uhf_state() {
+    check_open_shell_atoms(&[("Ni", "SZ", 2.0)]);
+}
+
+#[test]
+fn open_shell_niobium_converges_to_a_stable_uhf_state() {
+    check_open_shell_atoms(&[("Nb", "SZ", 5.0)]);
+}
+
+#[test]
+fn open_shell_ruthenium_converges_to_a_stable_uhf_state() {
+    check_open_shell_atoms(&[("Ru", "SZ", 4.0)]);
+}
+
+#[test]
+fn open_shell_gadolinium_converges_to_a_stable_uhf_state() {
+    // A 5 A box on 20 nodes (the same 0.25 A spacing; 24 nodes in 6 A took 24 s).
+    check_open_shell_atoms_in_box(&[("Gd", "SZ", 8.0)], 5. / 0.529_177_210_903, 20);
+}
+
+#[test]
+fn open_shell_carbon_converges_to_a_stable_uhf_state() {
+    check_open_shell_atoms(&[("C", "DZP", 2.0)]);
 }

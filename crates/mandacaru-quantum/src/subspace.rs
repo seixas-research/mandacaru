@@ -272,10 +272,7 @@ impl<T: Scalar> QuantumProblem<T> {
     }
     /// Rayleigh-Ritz diagonalization of `<psi_a | H | psi_b>` inside `span(states)`, returning
     /// sorted variational eigenvalues and rotated orthogonal eigenvectors (`k x d` stacked [`State`]).
-    pub(super) fn diagonalize_subspace(
-        &self,
-        states: &[State<T>],
-    ) -> Result<(Vec<T>, State<T>)> {
+    pub(super) fn diagonalize_subspace(&self, states: &[State<T>]) -> Result<(Vec<T>, State<T>)> {
         let basis = self.register("a subspace diagonalization")?;
         let d = basis.len();
         let k = states.len();
@@ -297,9 +294,7 @@ impl<T: Scalar> QuantumProblem<T> {
         }
         let eigen = h_mat.symmetric_eigen();
         let mut order: Vec<usize> = (0..k).collect();
-        order.sort_by(|&a, &b| {
-            eigen.eigenvalues[a].total_order(eigen.eigenvalues[b])
-        });
+        order.sort_by(|&a, &b| eigen.eigenvalues[a].total_order(eigen.eigenvalues[b]));
         let energies = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
 
         let mut out = stack::<T>(ctx, k, d)?;

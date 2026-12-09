@@ -402,7 +402,7 @@ class TestMolecule:
             atoms = h2(15.4)
             atoms.calc = Mandacaru(
                 method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "DZP", "diffuse": True},
-                active_space=active_space, grid_spacing=0.35, pool="fermionic",
+                active_space=active_space, grid_spacing=0.5, pool="fermionic",
                 max_iterations=1, profile=False, trace=False)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")

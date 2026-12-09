@@ -98,17 +98,11 @@ impl PyIntegralsF32 {
                 if distributed {
                     crate::group::with_ranks(|ranks| {
                         let shared = self.inner.cholesky_on(ranks)?;
-                        self.inner.mean_field_generic_on(
-                            &shared,
-                            ranks,
-                            method,
-                            num_particles,
-                            &options,
-                        )
+                        self.inner
+                            .mean_field_on(&shared, ranks, method, num_particles, &options)
                     })
                 } else {
-                    self.inner
-                        .mean_field_generic(method, num_particles, &options)
+                    self.inner.mean_field(method, num_particles, &options)
                 }
             })
             .map_err(error)?;

@@ -7,25 +7,26 @@
 //! in `W`). [`freeze`] recomputes `q`, the potentials and the +U operator from the density the
 //! last diagonalization produced, re-diagonalizes with them, and keeps the new bands.
 use super::{invalid, Derivatives, Hubbard, Matrix};
-use mandacaru_math::{Error, Result, C64};
+use mandacaru_math::{Error, Real, Result};
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 
 /// The occupied (and partly occupied) orbitals of one spin and k-point.
 #[derive(Clone, Debug)]
-pub struct Bands {
+pub struct Bands<R: Real = f64> {
     /// `m x nb`, `c^+ S c = 1`.
-    pub coefficients: Matrix,
+    pub coefficients: Matrix<R>,
     /// As the solver returns them: shifted by the reference.
-    pub eigenvalues: Vec<f64>,
+    pub eigenvalues: Vec<R>,
     /// Occupation of each band, `0..=1` per spin channel.
-    pub occupations: Vec<f64>,
+    pub occupations: Vec<R>,
 }
 
-impl Bands {
+impl<R: Real> Bands<R> {
     /// The bands of a point another rank owns: no band, `m` rows.
     pub(crate) fn elsewhere(m: usize) -> Self {
         Self {
-            coefficients: Matrix::zeros(m, 0),
+            coefficients: Matrix::<R>::zeros(m, 0),
             eigenvalues: Vec::new(),
             occupations: Vec::new(),
         }
@@ -37,7 +38,10 @@ impl Bands {
             || self.eigenvalues.len() != nb
             || self.occupations.len() != nb
             || self.eigenvalues.iter().any(|x| !x.is_finite())
-            || self.occupations.iter().any(|f| !f.is_finite() || *f < 0.0)
+            || self
+                .occupations
+                .iter()
+                .any(|f| !f.is_finite() || *f < R::ZERO)
         {
             return Err(invalid("crystal gradient: inconsistent bands"));
         }
@@ -45,7 +49,7 @@ impl Bands {
     }
 
     /// `sum_i f_i s_i c_i c_i^+`.
-    fn weighted_sum(&self, scale: impl Fn(usize) -> f64) -> Matrix {
+    fn weighted_sum(&self, scale: impl Fn(usize) -> R) -> Matrix<R> {
         let c = &self.coefficients;
         let scaled = Matrix::from_fn(c.nrows(), c.ncols(), |i, j| {
             c[(i, j)] * (self.occupations[j] * scale(j))
@@ -54,24 +58,25 @@ impl Bands {
     }
 
     /// `D = C f C^+`.
-    pub fn density(&self) -> Matrix {
-        self.weighted_sum(|_| 1.0)
+    pub fn density(&self) -> Matrix<R> {
+        self.weighted_sum(|_| R::ONE)
     }
 
     /// `W = C f (eps - reference) C^+`: the eigenvalues are the UNSHIFTED ones.
-    pub fn weighted(&self, reference: f64) -> Matrix {
+    pub fn weighted(&self, reference: f64) -> Matrix<R> {
+        let reference = R::constant(reference);
         self.weighted_sum(|j| self.eigenvalues[j] - reference)
     }
 }
 
 /// `bands[spin][k]`.
 #[derive(Clone, Debug)]
-pub struct State {
-    pub bands: Vec<Vec<Bands>>,
+pub struct State<R: Real = f64> {
+    pub bands: Vec<Vec<Bands<R>>>,
 }
 
-impl State {
-    pub fn check<D: Derivatives>(&self, d: &D) -> Result<()> {
+impl<R: Real> State<R> {
+    pub fn check<D: Derivatives<R>>(&self, d: &D) -> Result<()> {
         let l = d.layout();
         if self.bands.len() != l.spins || self.bands.iter().any(|s| s.len() != l.weights.len()) {
             return Err(invalid(
@@ -83,32 +88,32 @@ impl State {
 }
 
 /// `q_a = deg sum_{s,k} w_k tr[B_a C^+ D C]`, the channel moments of the density of `state`.
-pub fn moments<D: Derivatives>(d: &D, state: &State) -> Result<Vec<C64>> {
+pub fn moments<R: Real, D: Derivatives<R>>(d: &D, state: &State<R>) -> Result<Vec<Complex<R>>> {
     moments_on(d, Ranks::whole(), state)
 }
 
 /// [`moments`] with the k-points split across `ranks`: the running sum passes from rank to rank
 /// in rank order, each rank adding the points it owns, so the sum is taken in the order of the
 /// points and every rank ends with it.
-pub(crate) fn moments_on<D: Derivatives>(
+pub(crate) fn moments_on<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
-    state: &State,
-) -> Result<Vec<C64>> {
+    state: &State<R>,
+) -> Result<Vec<Complex<R>>> {
     let l = d.layout();
-    let mut q = vec![C64::new(0.0, 0.0); d.blocks().len()];
+    let mut q = vec![Complex::new(R::ZERO, R::ZERO); d.blocks().len()];
     let owned = ranks.block(0..l.weights.len());
-    let add = |q: &mut [C64]| -> Result<()> {
+    let add = |q: &mut [Complex<R>]| -> Result<()> {
         for k in owned.clone() {
             let c = d.projection(k)?;
             for s in 0..l.spins {
                 let r = c.adjoint() * state.bands[s][k].density() * &c;
                 for (qa, block) in q.iter_mut().zip(d.blocks()) {
-                    let trace: C64 = (0..l.p)
+                    let trace: Complex<R> = (0..l.p)
                         .flat_map(|i| (0..l.p).map(move |j| (i, j)))
                         .map(|(i, j)| block[(i, j)] * r[(j, i)])
                         .sum();
-                    *qa += trace * (l.degeneracy * l.weights[k]);
+                    *qa += trace * R::constant(l.degeneracy * l.weights[k]);
                 }
             }
         }
@@ -119,20 +124,23 @@ pub(crate) fn moments_on<D: Derivatives>(
     } else {
         // The accumulator, as numbers, for the hand-over (two per moment).
         let _payload = ranks.hold(2 * q.len())?;
-        let mut numbers: Vec<f64> = q.iter().flat_map(|z| [z.re, z.im]).collect();
+        let mut numbers: Vec<f64> = q
+            .iter()
+            .flat_map(|z| [z.re.report(), z.im.report()])
+            .collect();
         ranks.fold(&mut numbers, &mut |numbers| {
             for (z, pair) in q.iter_mut().zip(numbers.chunks(2)) {
-                *z = C64::new(pair[0], pair[1]);
+                *z = Complex::new(R::constant(pair[0]), R::constant(pair[1]));
             }
             add(&mut q)?;
             for (z, pair) in q.iter().zip(numbers.chunks_mut(2)) {
-                pair[0] = z.re;
-                pair[1] = z.im;
+                pair[0] = z.re.report();
+                pair[1] = z.im.report();
             }
             Ok(())
         })?;
         for (z, pair) in q.iter_mut().zip(numbers.chunks(2)) {
-            *z = C64::new(pair[0], pair[1]);
+            *z = Complex::new(R::constant(pair[0]), R::constant(pair[1]));
         }
     }
     // The k-sum visited one point per star: the moments the potentials are made of are the group average.
@@ -142,44 +150,44 @@ pub(crate) fn moments_on<D: Derivatives>(
 
 /// Per-(spin, k) orthonormal-projector +U terms for forces and stress (`Projector::Orthonormal`).
 #[derive(Clone, Debug)]
-pub struct OrthonormalHubbard {
+pub struct OrthonormalHubbard<R: Real = f64> {
     /// `[spin][k]`: effective projector operator `O_eff(s, k)` (`p x p` or `2p x 2p`).
-    pub operators: Vec<Vec<Matrix>>,
+    pub operators: Vec<Vec<Matrix<R>>>,
     /// `[spin][k]`: metric projection term `-O_K(s, k) C_k^\dagger S_k^{-1}` added to `Z`.
-    pub z_metric: Vec<Vec<Matrix>>,
+    pub z_metric: Vec<Vec<Matrix<R>>>,
     /// `[spin][k]`: metric overlap term `S_k^{-1} q_k K_{s,k} q_k^\dagger S_k^{-1}` subtracted from `W`.
-    pub dw_metric: Vec<Vec<Matrix>>,
+    pub dw_metric: Vec<Vec<Matrix<R>>>,
 }
 
 /// A consistent state for the contraction: bands, the fields and `q` of the density the bands
 /// were re-diagonalized for, and the +U operator of the same density.
-pub struct Frozen<F> {
-    pub state: State,
+pub struct Frozen<F, R: Real = f64> {
+    pub state: State<R>,
     pub fields: F,
-    pub q: Vec<C64>,
+    pub q: Vec<Complex<R>>,
     /// `O_s` per spin channel, `None` without +U.
-    pub hubbard: Option<Vec<Matrix>>,
+    pub hubbard: Option<Vec<Matrix<R>>>,
     /// Per-(spin, k) orthonormal +U derivative terms, `Some` only for `Projector::Orthonormal`.
-    pub hubbard_orthonormal: Option<OrthonormalHubbard>,
+    pub hubbard_orthonormal: Option<OrthonormalHubbard<R>>,
 }
 
 /// Recomputes everything from the OUTPUT density of `input`, then re-diagonalizes.
-pub fn freeze<D: Derivatives>(
+pub fn freeze<R: Real, D: Derivatives<R>>(
     d: &D,
-    input: &State,
-    hubbard: Option<&dyn Hubbard>,
-) -> Result<Frozen<D::Fields>> {
+    input: &State<R>,
+    hubbard: Option<&dyn Hubbard<R>>,
+) -> Result<Frozen<D::Fields, R>> {
     freeze_on(d, Ranks::whole(), input, hubbard)
 }
 
 /// [`freeze`] with the k-points split across `ranks`: `input` holds the bands of the points this
 /// rank owns, and so does the frozen state (empty bands for the others').
-pub(crate) fn freeze_on<D: Derivatives>(
+pub(crate) fn freeze_on<R: Real, D: Derivatives<R>>(
     d: &D,
     ranks: Ranks<'_>,
-    input: &State,
-    hubbard: Option<&dyn Hubbard>,
-) -> Result<Frozen<D::Fields>> {
+    input: &State<R>,
+    hubbard: Option<&dyn Hubbard<R>>,
+) -> Result<Frozen<D::Fields, R>> {
     let _stage = d.context().map(|c| c.stage("force state"));
     let hubbard_hook = hubbard.or_else(|| d.hubbard());
     if !ranks.is_whole() && hubbard_hook.is_some() {
@@ -209,7 +217,7 @@ pub(crate) fn freeze_on<D: Derivatives>(
                     if owned.contains(&k) {
                         d.bands(s, k, &fields, hubbard.as_ref().map(|o| &o[s]))
                     } else {
-                        Ok(Bands::elsewhere(l.m))
+                        Ok(Bands::<R>::elsewhere(l.m))
                     }
                 })
                 .collect::<Result<Vec<_>>>()

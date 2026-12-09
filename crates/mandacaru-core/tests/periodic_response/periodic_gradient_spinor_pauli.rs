@@ -160,7 +160,6 @@ fn the_doubled_frame_repeats_the_scalar_blocks() {
         request: Request {
             functional: "lda".into(),
             spinor: true,
-            single_precision: false,
         },
     };
     let wide = doubled_layout(&layout).unwrap();

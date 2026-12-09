@@ -171,23 +171,26 @@ impl RealSamples {
             Self::Float32(v) => Rows::Float32(v.as_slice()),
         }
     }
-    /// Round `values` once into the stack starting at `offset`. A value that
+    /// Round `values` once into the stack starting at `offset` (a value of the stored type is
+    /// copied, one of the wider type rounded, one of the narrower widened exactly). A value that
     /// is not finite, or leaves the finite range of float32, is refused.
-    pub fn fill_range(&mut self, offset: usize, values: &[f64]) -> Result<()> {
+    pub fn fill_range<T: Real>(&mut self, offset: usize, values: &[T]) -> Result<()> {
         let end = offset
             .checked_add(values.len())
             .filter(|end| *end <= self.len())
             .ok_or_else(|| Error::Invalid("sample range is out of bounds".into()))?;
         match self {
             Self::Float64(to) => {
-                if values.iter().any(|v| !v.is_finite()) {
+                if values.iter().any(|v| !v.is_finite_value()) {
                     return Err(Error::Invalid("orbital samples must be finite".into()));
                 }
-                to.as_mut_slice()[offset..end].copy_from_slice(values);
+                for (to, &from) in to.as_mut_slice()[offset..end].iter_mut().zip(values) {
+                    *to = from.report();
+                }
             }
             Self::Float32(to) => {
                 for (to, &from) in to.as_mut_slice()[offset..end].iter_mut().zip(values) {
-                    *to = from as f32;
+                    *to = from.report() as f32;
                     if !to.is_finite() {
                         return Err(Error::Invalid(
                             "orbital samples exceed the finite range of float32".into(),
@@ -199,7 +202,7 @@ impl RealSamples {
         Ok(())
     }
     /// Row `row` of a stack with `points` values per row.
-    pub fn fill_row(&mut self, row: usize, points: usize, values: &[f64]) -> Result<()> {
+    pub fn fill_row<T: Real>(&mut self, row: usize, points: usize, values: &[T]) -> Result<()> {
         if values.len() != points {
             return Err(Error::Invalid(
                 "a sample row must hold one value per grid point".into(),
@@ -209,15 +212,25 @@ impl RealSamples {
     }
     /// Widen `out.len()` values starting at `offset` into float64.
     pub fn widen_range(&self, offset: usize, out: &mut [f64]) -> Result<()> {
+        self.read_range(offset, out)
+    }
+    /// Read `out.len()` values starting at `offset` as numbers of `T`: the stored values widened
+    /// exactly when `T` is the wider type, rounded once when it is the narrower, and copied when
+    /// it is the stored one.
+    pub fn read_range<T: Real>(&self, offset: usize, out: &mut [T]) -> Result<()> {
         let end = offset
             .checked_add(out.len())
             .filter(|end| *end <= self.len())
             .ok_or_else(|| Error::Invalid("sample range is out of bounds".into()))?;
         match self {
-            Self::Float64(from) => out.copy_from_slice(&from.as_slice()[offset..end]),
+            Self::Float64(from) => {
+                for (to, &from) in out.iter_mut().zip(&from.as_slice()[offset..end]) {
+                    *to = T::constant(from);
+                }
+            }
             Self::Float32(from) => {
                 for (to, &from) in out.iter_mut().zip(&from.as_slice()[offset..end]) {
-                    *to = f64::from(from);
+                    *to = T::constant(f64::from(from));
                 }
             }
         }
@@ -225,21 +238,38 @@ impl RealSamples {
     }
 }
 
+/// Points per block of a [`SampleBlocks`] reader.
+const BLOCK_POINTS: usize = 2048;
+
 /// Point-block reader of a stack of `rows` rows with `points` values each. It
-/// widens one block of every row into a float64 buffer of `rows x block`
-/// values (row `r` at `r * stride()`), which is all an accumulation needs: the
-/// stack itself is never expanded.
-pub struct SampleBlocks<'a> {
+/// reads one block of every row into a buffer of `rows x block` numbers of `T`
+/// (row `r` at `r * stride()`; float64 by default, the widening of a float32
+/// stack), which is all an accumulation needs: the stack itself is never
+/// expanded.
+pub struct SampleBlocks<'a, T: Real = f64> {
     source: &'a RealSamples,
     rows: usize,
     points: usize,
     block: usize,
     count: usize,
-    values: Buffer<f64>,
+    values: Buffer<T>,
 }
-impl<'a> SampleBlocks<'a> {
-    pub const BLOCK: usize = 2048;
+impl<'a> SampleBlocks<'a, f64> {
+    pub const BLOCK: usize = BLOCK_POINTS;
+    /// The reader in float64 (the widening of a float32 stack is exact).
     pub fn new(ctx: &Context, source: &'a RealSamples, rows: usize, points: usize) -> Result<Self> {
+        Self::new_in(ctx, source, rows, points)
+    }
+}
+impl<'a, T: Real> SampleBlocks<'a, T> {
+    /// The reader in the precision `T`: a stack of the other precision is widened exactly or
+    /// rounded once, block by block.
+    pub fn new_in(
+        ctx: &Context,
+        source: &'a RealSamples,
+        rows: usize,
+        points: usize,
+    ) -> Result<Self> {
         if rows == 0
             || points == 0
             || source.len() != rows.checked_mul(points).ok_or(Error::Overflow)?
@@ -248,7 +278,7 @@ impl<'a> SampleBlocks<'a> {
                 "sample stack does not match the block reader dimensions".into(),
             ));
         }
-        let block = points.min(Self::BLOCK);
+        let block = points.min(BLOCK_POINTS);
         Ok(Self {
             source,
             rows,
@@ -265,14 +295,14 @@ impl<'a> SampleBlocks<'a> {
     pub fn stride(&self) -> usize {
         self.block
     }
-    /// Widen points `start..start + count` of every row; returns `count`.
+    /// Read points `start..start + count` of every row; returns `count`.
     pub fn load(&mut self, start: usize) -> Result<usize> {
         if start >= self.points {
             return Err(Error::Invalid("sample block starts past the grid".into()));
         }
         let count = self.block.min(self.points - start);
         for row in 0..self.rows {
-            self.source.widen_range(
+            self.source.read_range(
                 row * self.points + start,
                 &mut self.values.as_mut_slice()[row * self.block..row * self.block + count],
             )?;
@@ -281,10 +311,10 @@ impl<'a> SampleBlocks<'a> {
         Ok(count)
     }
     /// All rows of the loaded block, row `r` at `r * stride()`.
-    pub fn values(&self) -> &[f64] {
+    pub fn values(&self) -> &[T] {
         self.values.as_slice()
     }
-    pub fn row(&self, row: usize) -> &[f64] {
+    pub fn row(&self, row: usize) -> &[T] {
         &self.values.as_slice()[row * self.block..row * self.block + self.count]
     }
 }
@@ -568,6 +598,39 @@ impl ComplexSamples {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Makes a resident stack shareable: read-only from here on, so that [`Self::share_handle`]
+    /// can hand out another handle on it. A stack on disk is already immutable and is not shared
+    /// (a second reader would read its file anew): it is copied by whoever needs another.
+    pub fn make_shareable(&mut self) {
+        match self {
+            Self::Float64(values) => values.make_shareable(),
+            Self::Float32(values) => values.make_shareable(),
+            Self::ArchivedFloat64(_) | Self::ArchivedFloat32(_) => {}
+        }
+    }
+    /// Another handle on the same resident storage and the same budget charge, nothing copied;
+    /// `None` for a stack that is not shareable (see [`Self::make_shareable`]).
+    pub fn share_handle(&self) -> Option<Self> {
+        match self {
+            Self::Float64(values) => values.share_handle().map(Self::Float64),
+            Self::Float32(values) => values.share_handle().map(Self::Float32),
+            Self::ArchivedFloat64(_) | Self::ArchivedFloat32(_) => None,
+        }
+    }
+    /// This stack as another one: a shared handle where the storage is shareable, a copy
+    /// (resident, or on disk again) where it is not.
+    pub fn share_or_copy(&self, ctx: &Context) -> Result<Self> {
+        if let Some(handle) = self.share_handle() {
+            return Ok(handle);
+        }
+        match self {
+            Self::Float64(values) => Ok(Self::Float64(ctx.copy_slice(values.as_slice())?)),
+            Self::Float32(values) => Ok(Self::Float32(ctx.copy_slice(values.as_slice())?)),
+            Self::ArchivedFloat64(_) | Self::ArchivedFloat32(_) => {
+                Self::archived_copy(ctx, &self.read(ctx)?, self.precision())
+            }
+        }
     }
     pub fn precision(&self) -> Precision {
         match self {
@@ -923,11 +986,7 @@ impl<T: Real> StoredMatrix<T>
 where
     Complex<T>: super::archive::Scalar,
 {
-    pub fn new(
-        ctx: &Context,
-        value: nalgebra::DMatrix<Complex<T>>,
-        archive: bool,
-    ) -> Result<Self> {
+    pub fn new(ctx: &Context, value: nalgebra::DMatrix<Complex<T>>, archive: bool) -> Result<Self> {
         if archive {
             Ok(Self::Archived {
                 rows: value.nrows(),

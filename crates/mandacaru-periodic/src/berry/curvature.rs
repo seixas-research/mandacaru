@@ -1,8 +1,10 @@
 //! Berry curvature and Chern number of a k plane (Fukui, Hatsugai and Suzuki): the lattice field
 //! strength of the link determinants of a band group, non-Abelian through the determinant.
-use super::{invalid, links, plane_axes, Bands, Lattice, Metal, Sampler, LINK_TOLERANCE};
-use mandacaru_math::{Result, C64};
+use super::{invalid, link_tolerance, links, plane_axes, Bands, Lattice, Metal, Sampler};
+use crate::real::PeriodicReal;
+use mandacaru_math::{archive::Scalar, Result};
 use nalgebra::Vector3;
+use num_complex::Complex;
 
 /// The Berry curvature of one k plane, per channel.
 pub struct Plane {
@@ -61,13 +63,16 @@ pub fn plane_mesh(normal: usize, size: [usize; 2], offset: f64) -> Result<([usiz
 
 /// The Berry curvature of `bands` on the plane normal to `G_normal` (`size` points along its two
 /// in-plane directions) at the fractional `offset` along the normal.
-pub fn berry_curvature(
-    sampler: &Sampler,
+pub fn berry_curvature<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     normal: usize,
     size: [usize; 2],
     offset: f64,
     bands: Bands,
-) -> Result<Plane> {
+) -> Result<Plane>
+where
+    Complex<R>: Scalar,
+{
     let (mesh, origin) = plane_mesh(normal, size, offset)?;
     let manifold = sampler.manifold(bands, Metal::Undefined)?;
     let lattice = sampler.lattice(mesh, origin, &manifold)?;
@@ -75,7 +80,15 @@ pub fn berry_curvature(
 }
 
 /// The plane normal to `normal` through layer `layer` (its index along the normal) of a mesh.
-pub fn plane(sampler: &Sampler, lattice: &Lattice, normal: usize, layer: usize) -> Result<Plane> {
+pub fn plane<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    lattice: &Lattice<R>,
+    normal: usize,
+    layer: usize,
+) -> Result<Plane>
+where
+    Complex<R>: Scalar,
+{
     let [a, b] = plane_axes(normal)?;
     let size = [lattice.mesh.size[a], lattice.mesh.size[b]];
     if size.iter().any(|n| *n < 2) || layer >= lattice.mesh.size[normal] {
@@ -136,8 +149,8 @@ pub fn plane(sampler: &Sampler, lattice: &Lattice, normal: usize, layer: usize) 
         }
         // The unit-modulus link determinants along a and b at every point of the plane.
         let mut along = [
-            vec![C64::default(); size[0] * size[1]],
-            vec![C64::default(); size[0] * size[1]],
+            vec![Complex::new(R::ZERO, R::ZERO); size[0] * size[1]],
+            vec![Complex::new(R::ZERO, R::ZERO); size[0] * size[1]],
         ];
         // One task per plaquette corner (on the layout's lanes), read back in the old order.
         let phases = sampler
@@ -150,21 +163,21 @@ pub fn plane(sampler: &Sampler, lattice: &Lattice, normal: usize, layer: usize) 
                     .map(|direction| {
                         links::link_phase(
                             &sampler.link(lattice, s, at(i, j), direction)?,
-                            LINK_TOLERANCE,
+                            link_tolerance::<R>(),
                         )
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
         for (point, pair) in phases.into_iter().enumerate() {
             for (d, (det, smallest)) in pair.into_iter().enumerate() {
-                out.minimum = out.minimum.min(smallest);
+                out.minimum = out.minimum.min(smallest.report());
                 along[d][point] = det;
             }
         }
         let field = links::lattice_field(&along[0], &along[1], size)?;
-        out.max_flux = out.max_flux.max(field.max_flux);
-        out.curvature[s] = field.flux.iter().map(|phi| phi / area).collect();
-        out.flux[s] = field.flux;
+        out.max_flux = out.max_flux.max(field.max_flux.report());
+        out.flux[s] = field.flux.iter().map(|phi| phi.report()).collect();
+        out.curvature[s] = out.flux[s].iter().map(|phi| phi / area).collect();
         out.chern[s] = field.chern;
     }
     Ok(out)

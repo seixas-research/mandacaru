@@ -7,8 +7,14 @@
 //! it the system is solved by preconditioned conjugate gradients on products `A z` built with the
 //! Coulomb and exchange matrices of the factors, and `(ov)^2` is never stored. A matrix-free
 //! solve that meets a Hessian that is not positive definite, or does not converge, raises.
+//!
+//! The solve is generic in the scalar `R` of the calculation: the tolerances a caller enters are
+//! `f64` and are met at `R` where its rounding allows (`raised_tolerance`), and at `f64` they are
+//! the values as entered.
 use super::kernels::{coulomb_exchange, Factors};
+use crate::real::MolecularReal;
 use crate::{integrals::Eri, invalid};
+use mandacaru_math::gemm::raised_tolerance;
 use mandacaru_math::Result;
 use nalgebra::{DMatrix, DVector};
 
@@ -23,20 +29,20 @@ const MAX_ITERATIONS: usize = 300;
 /// the CPHF of the variational gradients ([`Closed`], [`Open`], the spinor's) and
 /// the Z-vector of the excited-state gradients (the singlet `A + B` of a closed shell, the
 /// spin-conserving one of an unrestricted reference, the spinor's).
-pub trait Hessian {
+pub trait Hessian<R: MolecularReal = f64> {
     fn dimension(&self) -> usize;
     /// `H z`.
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>>;
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>>;
     /// The orbital-energy differences, the preconditioner and the check of the diagonal.
-    fn energy_gaps(&self) -> DVector<f64>;
+    fn energy_gaps(&self) -> DVector<R>;
     /// The dense `H` (`dimension^2` numbers): column by column from [`Hessian::apply`] unless the
     /// Hessian assembles it cheaper.
-    fn dense(&self) -> Result<DMatrix<f64>> {
+    fn dense(&self) -> Result<DMatrix<R>> {
         let size = self.dimension();
-        let mut h = DMatrix::<f64>::zeros(size, size);
+        let mut h = DMatrix::<R>::zeros(size, size);
         for column in 0..size {
             let mut unit = DVector::zeros(size);
-            unit[column] = 1.;
+            unit[column] = R::ONE;
             h.set_column(column, &self.apply(&unit)?);
         }
         Ok(h)
@@ -45,18 +51,18 @@ pub trait Hessian {
 
 /// The solution of `H z = rhs` and the norm of its residual: dense LU up to
 /// `matrix_free_above` pairs, conjugate gradients above.
-pub fn solve(
-    hessian: &dyn Hessian,
-    rhs: &DVector<f64>,
+pub fn solve<R: MolecularReal>(
+    hessian: &dyn Hessian<R>,
+    rhs: &DVector<R>,
     matrix_free_above: usize,
-) -> Result<(DVector<f64>, f64)> {
+) -> Result<(DVector<R>, R)> {
     let size = hessian.dimension();
     if size == 0 {
-        return Ok((DVector::zeros(0), 0.));
+        return Ok((DVector::zeros(0), R::ZERO));
     }
     if size <= matrix_free_above {
         let dense = hessian.dense()?;
-        let symmetric = (&dense + dense.transpose()) * 0.5;
+        let symmetric = (&dense + dense.transpose()) * R::constant(0.5);
         let z = symmetric
             .clone()
             .lu()
@@ -70,9 +76,9 @@ pub fn solve(
 
 /// What [`pcg`] reached: the solution, the relative residual `|r| / |rhs|` of the recurrence,
 /// the products `H p` taken, and whether the residual met the tolerance.
-pub struct Solve {
-    pub solution: DVector<f64>,
-    pub residual: f64,
+pub struct Solve<R = f64> {
+    pub solution: DVector<R>,
+    pub residual: R,
     pub iterations: usize,
     pub converged: bool,
 }
@@ -83,14 +89,14 @@ pub struct Solve {
 /// gradients and the Z-vector of the excited states both run it. Non-positive orbital-energy
 /// differences, or a Hessian that is not positive along a search direction (an unstable
 /// reference), raise; the caller decides what an unconverged solve means.
-pub fn pcg(
-    hessian: &dyn Hessian,
-    rhs: &DVector<f64>,
-    tolerance: f64,
+pub fn pcg<R: MolecularReal>(
+    hessian: &dyn Hessian<R>,
+    rhs: &DVector<R>,
+    tolerance: R,
     max_iterations: usize,
-) -> Result<Solve> {
+) -> Result<Solve<R>> {
     let gaps = hessian.energy_gaps();
-    if gaps.iter().any(|g| !(*g > 0.)) {
+    if gaps.iter().any(|g| !(*g > R::ZERO)) {
         return Err(invalid(
             "an orbital response needs positive orbital-energy differences (an occupied level \
              at or above a virtual one)",
@@ -98,10 +104,10 @@ pub fn pcg(
     }
     let scale = rhs.norm();
     let mut z = DVector::zeros(rhs.len());
-    if scale == 0. {
+    if scale == R::ZERO {
         return Ok(Solve {
             solution: z,
-            residual: 0.,
+            residual: R::ZERO,
             iterations: 0,
             converged: true,
         });
@@ -110,11 +116,11 @@ pub fn pcg(
     let mut y = r.component_div(&gaps);
     let mut p = y.clone();
     let mut ry = r.dot(&y);
-    let mut residual = 1.;
+    let mut residual = R::ONE;
     for iteration in 1..=max_iterations {
         let hp = hessian.apply(&p)?;
         let curvature = p.dot(&hp);
-        if !(curvature > 0.) {
+        if !(curvature > R::ZERO) {
             return Err(invalid(
                 "the orbital Hessian is not positive definite: the response needs a stable reference",
             ));
@@ -145,18 +151,25 @@ pub fn pcg(
     })
 }
 
-/// Preconditioned conjugate gradients ([`pcg`] to `1e-14` relative), the true residual checked.
-pub fn conjugate_gradients(
-    hessian: &dyn Hessian,
-    rhs: &DVector<f64>,
-) -> Result<(DVector<f64>, f64)> {
+/// Preconditioned conjugate gradients ([`pcg`] to `1e-14` relative, no lower than the rounding of
+/// `R` allows), the true residual checked against `1e-11` of the right-hand side (the same).
+pub fn conjugate_gradients<R: MolecularReal>(
+    hessian: &dyn Hessian<R>,
+    rhs: &DVector<R>,
+) -> Result<(DVector<R>, R)> {
     let scale = rhs.norm();
-    let z = pcg(hessian, rhs, 1e-14, MAX_ITERATIONS)?.solution;
-    if scale == 0. {
-        return Ok((z, 0.));
+    let z = pcg(
+        hessian,
+        rhs,
+        raised_tolerance::<R>(1e-14, 64),
+        MAX_ITERATIONS,
+    )?
+    .solution;
+    if scale == R::ZERO {
+        return Ok((z, R::ZERO));
     }
     let residual = (hessian.apply(&z)? - rhs).norm();
-    if residual > 1e-11 * scale {
+    if residual > raised_tolerance::<R>(1e-11, 512) * scale {
         return Err(invalid(format!(
             "the matrix-free CPHF solve did not converge in {MAX_ITERATIONS} products: residual {residual:.2e} \
              against a right-hand side of {scale:.2e}"
@@ -167,50 +180,50 @@ pub fn conjugate_gradients(
 
 /// The orbital Hessian of a closed-shell reference (pairs `a o + i`, spin-summed), over the
 /// canonical orbitals `c` (`m x m`, orthonormal-basis coefficients) of which `o` are occupied.
-pub struct Closed<'a> {
-    pub eri: &'a Eri,
-    pub c: &'a DMatrix<f64>,
+pub struct Closed<'a, R: MolecularReal = f64> {
+    pub eri: &'a Eri<R>,
+    pub c: &'a DMatrix<R>,
     pub o: usize,
-    pub energies: &'a [f64],
+    pub energies: &'a [R],
 }
 
-impl Hessian for Closed<'_> {
+impl<R: MolecularReal> Hessian<R> for Closed<'_, R> {
     fn dimension(&self) -> usize {
         self.o * (self.c.ncols() - self.o)
     }
 
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>> {
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
         let (m, o) = (self.c.ncols(), self.o);
         let v = m - o;
-        let mut unit = DMatrix::<f64>::zeros(m, m);
+        let mut unit = DMatrix::<R>::zeros(m, m);
         for a in 0..v {
             for i in 0..o {
-                unit[(o + a, i)] = 2. * z[a * o + i];
-                unit[(i, o + a)] = 2. * z[a * o + i];
+                unit[(o + a, i)] = R::constant(2.) * z[a * o + i];
+                unit[(i, o + a)] = R::constant(2.) * z[a * o + i];
             }
         }
         let (j, k) = coulomb_exchange(self.eri, self.c, &unit);
-        let response = j - k * 0.5;
+        let response = j - k * R::constant(0.5);
         Ok(DVector::from_fn(o * v, |ai, _| {
             let (a, i) = (ai / o, ai % o);
             response[(o + a, i)] + (self.energies[o + a] - self.energies[i]) * z[ai]
         }))
     }
 
-    fn energy_gaps(&self) -> DVector<f64> {
+    fn energy_gaps(&self) -> DVector<R> {
         let (m, o) = (self.c.ncols(), self.o);
         DVector::from_fn(o * (m - o), |ai, _| {
             self.energies[o + ai / o] - self.energies[ai % o]
         })
     }
 
-    fn dense(&self) -> Result<DMatrix<f64>> {
+    fn dense(&self) -> Result<DMatrix<R>> {
         let (m, o) = (self.c.ncols(), self.o);
         let v = m - o;
         let co = self.c.columns(0, o).into_owned();
         let cv = self.c.columns(o, v).into_owned();
         let factors = Factors::new(self.eri)?;
-        let mut h = DMatrix::<f64>::zeros(o * v, o * v);
+        let mut h = DMatrix::<R>::zeros(o * v, o * v);
         // H[(a i), (b j)] = 4 (ai|bj) - (ab|ij) - (aj|ib), per factor from its blocks.
         factors.blocks(&[(&co, &cv), (&cv, &cv), (&co, &co)], |weight, blocks| {
             let (ov, vv, oo) = (&blocks[0], &blocks[1], &blocks[2]);
@@ -220,7 +233,7 @@ impl Hessian for Closed<'_> {
                     for a in 0..v {
                         for i in 0..o {
                             h[(a * o + i, column)] += weight
-                                * (4. * ov[(i, a)] * ov[(j, b)]
+                                * (R::constant(4.) * ov[(i, a)] * ov[(j, b)]
                                     - vv[(a, b)] * oo[(i, j)]
                                     - ov[(j, a)] * ov[(i, b)]);
                         }
@@ -240,14 +253,14 @@ impl Hessian for Closed<'_> {
 /// The orbital Hessian of an unrestricted reference over both spins' occupied-virtual rotations:
 /// pairs `(s, a, i)` ordered by spin, then virtual `a` (from `nocc[s]`), then occupied `i`.
 /// `c[s]` are the spin orbitals (`m x m`, orthonormal-basis coefficients), `energies[s]` theirs.
-pub struct Open<'a> {
-    pub eri: &'a Eri,
-    pub c: [&'a DMatrix<f64>; 2],
+pub struct Open<'a, R: MolecularReal = f64> {
+    pub eri: &'a Eri<R>,
+    pub c: [&'a DMatrix<R>; 2],
     pub nocc: [usize; 2],
-    pub energies: [&'a [f64]; 2],
+    pub energies: [&'a [R]; 2],
 }
 
-impl Open<'_> {
+impl<R: MolecularReal> Open<'_, R> {
     fn m(&self) -> usize {
         self.c[0].ncols()
     }
@@ -263,30 +276,30 @@ impl Open<'_> {
     }
 }
 
-impl Hessian for Open<'_> {
+impl<R: MolecularReal> Hessian<R> for Open<'_, R> {
     fn dimension(&self) -> usize {
         (0..2)
             .map(|s| self.nocc[s] * (self.m() - self.nocc[s]))
             .sum()
     }
 
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>> {
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
         let m = self.m();
         let pairs = self.pairs();
-        let mut delta = [DMatrix::<f64>::zeros(m, m), DMatrix::<f64>::zeros(m, m)];
+        let mut delta = [DMatrix::<R>::zeros(m, m), DMatrix::<R>::zeros(m, m)];
         for (row, &(s, a, i)) in pairs.iter().enumerate() {
             delta[s][(a, i)] = z[row];
             delta[s][(i, a)] = z[row];
         }
-        let responses: Vec<(DMatrix<f64>, DMatrix<f64>)> = (0..2)
+        let responses: Vec<(DMatrix<R>, DMatrix<R>)> = (0..2)
             .map(|s| coulomb_exchange(self.eri, self.c[s], &delta[s]))
             .collect();
         // J(D_a + D_b) in the orthonormal basis: each spin's J is in its own orbital basis.
-        let mut coulomb = DMatrix::<f64>::zeros(m, m);
+        let mut coulomb = DMatrix::<R>::zeros(m, m);
         for s in 0..2 {
             coulomb += self.c[s] * &responses[s].0 * self.c[s].transpose();
         }
-        let local: Vec<DMatrix<f64>> = (0..2)
+        let local: Vec<DMatrix<R>> = (0..2)
             .map(|s| self.c[s].tr_mul(&coulomb) * self.c[s] - &responses[s].1)
             .collect();
         Ok(DVector::from_fn(pairs.len(), |row, _| {
@@ -295,7 +308,7 @@ impl Hessian for Open<'_> {
         }))
     }
 
-    fn energy_gaps(&self) -> DVector<f64> {
+    fn energy_gaps(&self) -> DVector<R> {
         let pairs = self.pairs();
         DVector::from_fn(pairs.len(), |row, _| {
             let (s, a, i) = pairs[row];
@@ -303,12 +316,12 @@ impl Hessian for Open<'_> {
         })
     }
 
-    fn dense(&self) -> Result<DMatrix<f64>> {
+    fn dense(&self) -> Result<DMatrix<R>> {
         let m = self.m();
         let pairs = self.pairs();
         let size = pairs.len();
         let offsets = [0, self.nocc[0] * (m - self.nocc[0])];
-        let sets: Vec<(DMatrix<f64>, DMatrix<f64>)> = (0..2)
+        let sets: Vec<(DMatrix<R>, DMatrix<R>)> = (0..2)
             .map(|s| {
                 (
                     self.c[s].columns(0, self.nocc[s]).into_owned(),
@@ -319,7 +332,7 @@ impl Hessian for Open<'_> {
             })
             .collect();
         let factors = Factors::new(self.eri)?;
-        let mut h = DMatrix::<f64>::zeros(size, size);
+        let mut h = DMatrix::<R>::zeros(size, size);
         let layout =
             |s: usize, a: usize, i: usize| offsets[s] + (a - self.nocc[s]) * self.nocc[s] + i;
         let blocks = [
@@ -344,7 +357,8 @@ impl Hessian for Open<'_> {
                             for bb in self.nocc[t]..m {
                                 for j in 0..self.nocc[t] {
                                     let (ub, uj) = (bb - self.nocc[t], j);
-                                    let mut value = 2. * ov[s][(ui, ua)] * ov[t][(uj, ub)];
+                                    let mut value =
+                                        R::constant(2.) * ov[s][(ui, ua)] * ov[t][(uj, ub)];
                                     if s == t {
                                         value -= vv[s][(ua, ub)] * oo[s][(ui, uj)]
                                             + ov[s][(uj, ua)] * ov[s][(ui, ub)];

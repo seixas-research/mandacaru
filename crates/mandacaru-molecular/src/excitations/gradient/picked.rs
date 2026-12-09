@@ -3,8 +3,8 @@ use super::*;
 /// One excited state picked for its energy: the excitation solve and the choice of the root.
 /// [`Picked::gradient`] adds the gradient (the Z-vector and the explicit derivative), several
 /// times the solve's cost (6.7 times on water, PBE DZP, grid 0.2 A), so an energy needs no more.
-pub struct Picked {
-    found: crate::excitations::Excitations,
+pub struct Picked<R: MolecularReal = f64> {
+    found: crate::excitations::Excitations<R>,
     model: Model,
     /// The roots degenerate with `root` (within [`DEGENERATE`]), `root` included: one root, or
     /// a spinor group whose state-averaged energy and gradient this state carries.
@@ -12,45 +12,49 @@ pub struct Picked {
     pub root: usize,
     pub spin: Spin,
     /// `omega` and `E_0 + omega` with the ion-ion repulsion, Hartree.
-    pub excitation: f64,
-    pub energy: f64,
+    pub excitation: R,
+    pub energy: R,
     /// The distance to the nearest other root of the solve, Hartree.
-    pub separation: f64,
-    pub root_residual: f64,
+    pub separation: R,
+    pub root_residual: R,
     /// The state as the next geometry of a scan follows it.
-    pub followed: Followed,
+    pub followed: Followed<R>,
     /// The overlap with the previous geometry's state that picked this root, between 0 and 1;
     /// `None` for a root picked by index.
-    pub overlap: Option<f64>,
+    pub overlap: Option<R>,
 }
 
 /// The root `root` of `request` ([`excited_state`]) or, given `previous`, the one that follows it
 /// ([`followed_excited_state`]), without its gradient.
-pub fn pick(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub fn pick<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
     root: usize,
-    previous: Option<&Followed>,
-) -> Result<Picked> {
+    previous: Option<&Followed<R>>,
+) -> Result<Picked<R>> {
     let model = check(integrals, reference, request)?;
     let mut solve = request.clone();
     solve.num_states = solve
         .num_states
         .max(root + if previous.is_some() { 3 } else { 2 });
-    let found = excitations(integrals, reference, &solve)?;
+    let found = crate::excitations::excitations_of(integrals, reference, &solve)?;
     let spin = found.spin;
     let count = found.energies.len();
     // A spinor state is followed by its complex half transition density (real and imaginary
-    // parts), with a phase-invariant overlap.
+    // parts), with a phase-invariant overlap. The spinor lane is float64 (a float32 spinor
+    // reference is refused by `excitations_of`).
     let spinor = found.spinor.as_ref();
-    let densities = |j: usize| -> Result<Vec<DMatrix<f64>>> {
+    let densities = |j: usize| -> Result<Vec<DMatrix<R>>> {
         if let Some(spinors) = spinor {
             return Ok(crate::excitations::spinor::gradient::followed_transition(
                 spinors,
                 found.channels[0].occupied,
                 j,
-            ));
+            )
+            .into_iter()
+            .map(|d| d.map(R::constant))
+            .collect());
         }
         (0..found.channels.len())
             .map(|c| found.transition_density(j, c))
@@ -75,15 +79,20 @@ pub fn pick(
                 ));
             }
             let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-            let mut best = (0, -1.);
+            let mut best = (0, -R::ONE);
             for j in 0..count {
                 let current = densities(j)?;
                 let value = match spinor {
-                    Some(_) => crate::excitations::spinor::gradient::transition_overlap(
-                        &s,
-                        &previous.transition,
-                        &current,
-                    ),
+                    Some(_) => {
+                        let wide = |x: &[DMatrix<R>]| -> Vec<DMatrix<f64>> {
+                            x.iter().map(|d| d.map(|v| v.report())).collect()
+                        };
+                        R::constant(crate::excitations::spinor::gradient::transition_overlap(
+                            &s.map(|v| v.report()),
+                            &wide(&previous.transition),
+                            &wide(&current),
+                        ))
+                    }
                     None => transition_overlap(&s, &previous.transition, &current),
                 };
                 if value > best.1 {
@@ -105,21 +114,25 @@ pub fn pick(
     // A spinor group of degenerate roots (an |Omega| >= 1 pair) has no gradient of one member,
     // but the mean of its energies is smooth and its gradient is the mean of the members'
     // (invariant under turns within the group): the state-averaged energy and gradient.
+    let degenerate = R::constant(DEGENERATE);
     let group: Vec<usize> = (0..count)
-        .filter(|&j| (found.energies[j] - found.energies[root]).abs() < DEGENERATE)
+        .filter(|&j| (found.energies[j] - found.energies[root]).mag() < degenerate)
         .collect();
-    let omega = group.iter().map(|&j| found.energies[j]).sum::<f64>() / group.len() as f64;
+    let omega = group.iter().map(|&j| found.energies[j]).sum::<R>() / R::constant(group.len() as f64);
     let separation = (0..count)
         .filter(|j| !group.contains(j))
-        .map(|j| (found.energies[j] - omega).abs())
-        .fold(f64::INFINITY, f64::min);
+        .map(|j| (found.energies[j] - omega).mag())
+        .fold(R::constant(f64::INFINITY), |a, b| a.smaller(b));
     if group.len() > 1 && model != Model::Spinor {
         return Err(mandacaru_math::Error::Unsupported(format!(
             "root {root} is degenerate with another root (within {DEGENERATE:.0e} Ha): a multiplet has no single gradient"
         )));
     }
     Ok(Picked {
-        root_residual: group.iter().map(|&j| found.residuals[j]).fold(0., f64::max),
+        root_residual: group
+            .iter()
+            .map(|&j| found.residuals[j])
+            .fold(R::ZERO, |a, b| a.larger(b)),
         found,
         model,
         group,
@@ -133,17 +146,32 @@ pub fn pick(
     })
 }
 
-impl Picked {
-    /// The excited state with its analytic gradient (`integrals` and `reference` those it was
-    /// picked from).
-    pub fn gradient(
+impl<R: MolecularReal> Picked<R> {
+    /// The state-averaged gradient of a spinor reference's group of degenerate roots. The spinor
+    /// lane is float64 (its kernels belong to the noncollinear models), so a float32 state is
+    /// refused by name.
+    fn spinor_gradient(
         &self,
-        integrals: &MolecularIntegrals,
-        reference: &MeanField,
-    ) -> Result<ExcitedState> {
-        let (found, model, root, spin) = (&self.found, self.model, self.root, self.spin);
-        let (omega, separation) = (self.excitation, self.separation);
-        if model == Model::Spinor {
+        integrals: &MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+    ) -> Result<ExcitedState<R>> {
+        let refused = || {
+            mandacaru_math::Error::Unsupported(
+                "the excited-state force of a spinor reference is float64 only: the noncollinear \
+                 kernels are not yet generic in the precision"
+                    .into(),
+            )
+        };
+        let (Some(integrals), Some(reference), Some(found)) = (
+            (integrals as &dyn std::any::Any).downcast_ref::<MolecularIntegrals<f64>>(),
+            (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
+            (&self.found as &dyn std::any::Any).downcast_ref::<crate::excitations::Excitations<f64>>(),
+        ) else {
+            return Err(refused());
+        };
+        let (root, spin) = (self.root, self.spin);
+        let (omega, separation) = (self.excitation.report(), self.separation.report());
+        {
             let mut state = crate::excitations::spinor::gradient::state_gradient(
                 integrals,
                 reference,
@@ -188,11 +216,11 @@ impl Picked {
                 state.transition.iter_mut().for_each(|a| *a *= share);
                 state.energy_weighted *= share;
             }
-            return Ok(ExcitedState {
+            let state = ExcitedState::<f64> {
                 root,
                 spin,
                 excitation: omega,
-                energy: self.energy,
+                energy: self.energy.report(),
                 gradient: state.gradient,
                 parts: state.parts,
                 relaxed: state.relaxed,
@@ -201,10 +229,36 @@ impl Picked {
                 separation,
                 z_residual: state.z_residual,
                 z_iterations: state.z_iterations,
-                root_residual: self.root_residual,
-                followed: self.followed.clone(),
-                overlap: self.overlap,
-            });
+                root_residual: self.root_residual.report(),
+                followed: Followed {
+                    root: self.followed.root,
+                    transition: self
+                        .followed
+                        .transition
+                        .iter()
+                        .map(|d| d.map(|v| v.report()))
+                        .collect(),
+                },
+                overlap: self.overlap.map(|v| v.report()),
+            };
+            (Box::new(state) as Box<dyn std::any::Any>)
+                .downcast::<ExcitedState<R>>()
+                .map(|state| *state)
+                .map_err(|_| refused())
+        }
+    }
+
+    /// The excited state with its analytic gradient (`integrals` and `reference` those it was
+    /// picked from).
+    pub fn gradient(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+    ) -> Result<ExcitedState<R>> {
+        let (found, model, root, spin) = (&self.found, self.model, self.root, self.spin);
+        let (omega, separation) = (self.excitation, self.separation);
+        if model == Model::Spinor {
+            return self.spinor_gradient(integrals, reference);
         }
         integrals.context.run(|| {
             // A closed shell's Z-vector solves with the singlet Hessian whatever the root's
@@ -212,7 +266,7 @@ impl Picked {
             let unrestricted = spin == Spin::Unrestricted;
             // The Hessian holds the response's grid and factor arrays: it is dropped after the
             // Z-vector, before the explicit derivative's grid stage.
-            let (ground, hessian): (Ground, Box<dyn Hessian + '_>) = if unrestricted {
+            let (ground, hessian): (Ground<R>, Box<dyn Hessian<R> + '_>) = if unrestricted {
                 let open = Unrestricted::new(integrals, reference, realtime::Kernel::Adiabatic)?;
                 let channels = (0..2)
                     .map(|s| {
@@ -247,7 +301,7 @@ impl Picked {
             for (s, channel) in ground.channels.iter().enumerate() {
                 let c = &found.channels[s];
                 if c.occupied + c.virtual_orbitals != ground.m
-                    || (&c.atomic_orbitals - &channel.raw).amax() > 1e-10
+                    || (&c.atomic_orbitals - &channel.raw).amax() > raised_tolerance::<R>(1e-10, 64)
                 {
                     return Err(invalid(
                         "the excitation and the gradient see different canonical orbitals",
@@ -258,28 +312,35 @@ impl Picked {
             let sizes = [0, 1].map(|s| (ground.channel(s).o, m - ground.channel(s).o));
             // Spin-orbital amplitudes of each spin: U = X + Y (the kernel's), V = X - Y. A closed
             // shell's spin-adapted root is 1/sqrt(2) of each spin, with the triplet's sign.
-            let (us, vs): ([DMatrix<f64>; 2], [DMatrix<f64>; 2]) = if unrestricted {
+            let half = R::constant(0.5);
+            let two = R::constant(2.);
+            let (us, vs): ([DMatrix<R>; 2], [DMatrix<R>; 2]) = if unrestricted {
                 (
                     [found.plus[root][0].clone(), found.plus[root][1].clone()],
                     [found.minus[root][0].clone(), found.minus[root][1].clone()],
                 )
             } else {
-                let x = &found.plus[root][0] * std::f64::consts::FRAC_1_SQRT_2;
-                let y = &found.minus[root][0] * std::f64::consts::FRAC_1_SQRT_2;
-                let sign = if spin == Spin::Triplet { -1. } else { 1. };
+                let root_half = R::constant(std::f64::consts::FRAC_1_SQRT_2);
+                let x = &found.plus[root][0] * root_half;
+                let y = &found.minus[root][0] * root_half;
+                let sign = if spin == Spin::Triplet {
+                    -R::ONE
+                } else {
+                    R::ONE
+                };
                 ([x.clone(), &x * sign], [y.clone(), &y * sign])
             };
             let xs = &us;
             let qvv =
-                [0, 1].map(|s| (us[s].transpose() * &us[s] + vs[s].transpose() * &vs[s]) * 0.5);
+                [0, 1].map(|s| (us[s].transpose() * &us[s] + vs[s].transpose() * &vs[s]) * half);
             let qoo =
-                [0, 1].map(|s| (&us[s] * us[s].transpose() + &vs[s] * vs[s].transpose()) * 0.5);
+                [0, 1].map(|s| (&us[s] * us[s].transpose() + &vs[s] * vs[s].transpose()) * half);
             // The transition and unrelaxed difference densities of each spin (orbital matrices).
-            let ov_symmetric = |s: usize, a: &DMatrix<f64>| {
+            let ov_symmetric = |s: usize, a: &DMatrix<R>| {
                 let (o, v) = sizes[s];
                 let mut t = DMatrix::zeros(m, m);
-                t.view_mut((0, o), (o, v)).copy_from(&(a * 0.5));
-                t.view_mut((o, 0), (v, o)).copy_from(&(a.transpose() * 0.5));
+                t.view_mut((0, o), (o, v)).copy_from(&(a * half));
+                t.view_mut((o, 0), (v, o)).copy_from(&(a.transpose() * half));
                 t
             };
             let t = [0, 1].map(|s| ov_symmetric(s, &xs[s]));
@@ -298,9 +359,9 @@ impl Picked {
             let imaginary = [0, 1].map(|s| {
                 let (o, v) = sizes[s];
                 let mut t = DMatrix::zeros(m, m);
-                t.view_mut((0, o), (o, v)).copy_from(&(&vs[s] * 0.5));
+                t.view_mut((0, o), (o, v)).copy_from(&(&vs[s] * half));
                 t.view_mut((o, 0), (v, o))
-                    .copy_from(&(vs[s].transpose() * -0.5));
+                    .copy_from(&(vs[s].transpose() * -half));
                 t
             });
             let ki = ground.imaginary_fock([&imaginary[0], &imaginary[1]])?;
@@ -321,25 +382,25 @@ impl Picked {
                     *g += x;
                 }
             }
-            let block = |a: &DMatrix<f64>, r: usize, c: usize, nr: usize, nc: usize| {
+            let block = |a: &DMatrix<R>, r: usize, c: usize, nr: usize, nc: usize| {
                 a.view((r, c), (nr, nc)).into_owned()
             };
             // The orbital gradient R of each spin (a closed shell's down spin equals its up spin
             // for a singlet and a triplet alike, and its Hessian acts on the up block).
             let r = [0, 1].map(|s| {
                 let (o, v) = sizes[s];
-                let mut r = (block(&kd[s], 0, o, o, v) * 2.)
-                    + (&xs[s] * block(&kt[s], o, o, v, v)) * 2.
-                    - (block(&kt[s], 0, 0, o, o) * &xs[s]) * 2.
-                    + block(&g[s], 0, o, o, v) * 2.;
+                let mut r = (block(&kd[s], 0, o, o, v) * two)
+                    + (&xs[s] * block(&kt[s], o, o, v, v)) * two
+                    - (block(&kt[s], 0, 0, o, o) * &xs[s]) * two
+                    + block(&g[s], 0, o, o, v) * two;
                 if let Some(ki) = &ki {
-                    r += (block(&ki[s], 0, 0, o, o) * &vs[s]) * 2.
-                        - (&vs[s] * block(&ki[s], o, o, v, v)) * 2.;
+                    r += (block(&ki[s], 0, 0, o, o) * &vs[s]) * two
+                        - (&vs[s] * block(&ki[s], o, o, v, v)) * two;
                 }
                 r
             });
             let spins: &[usize] = if unrestricted { &[0, 1] } else { &[0] };
-            let rhs: Vec<f64> = spins
+            let rhs: Vec<R> = spins
                 .iter()
                 .flat_map(|&s| {
                     let (o, v) = sizes[s];
@@ -347,7 +408,7 @@ impl Picked {
                     (0..o).flat_map(move |i| (0..v).map(move |a| -r[(i, a)]))
                 })
                 .collect();
-            let (z, z_residual, z_iterations) = z_vector(&*hessian, &rhs, 1e-11, 500)?;
+            let (z, z_residual, z_iterations) = z_vector(&*hessian, &rhs, z_tolerance::<R>(), 500)?;
             drop(hessian);
             let z = {
                 let (oa, va) = sizes[0];
@@ -371,28 +432,28 @@ impl Picked {
                 let mut oo = block(&kd[s], 0, 0, o, o)
                     + block(&kz[s], 0, 0, o, o)
                     + block(&g[s], 0, 0, o, o)
-                    + (xs * mt.transpose() + &mt * xs.transpose()) * 0.5;
+                    + (xs * mt.transpose() + &mt * xs.transpose()) * half;
                 for i in 0..o {
                     for j in 0..o {
-                        oo[(i, j)] -= 0.5 * (eps[i] + eps[j]) * qoo[s][(i, j)];
+                        oo[(i, j)] -= half * (eps[i] + eps[j]) * qoo[s][(i, j)];
                     }
                 }
-                let mut vv = (xs.transpose() * &mt + mt.transpose() * xs) * 0.5;
+                let mut vv = (xs.transpose() * &mt + mt.transpose() * xs) * half;
                 for a in 0..v {
                     for b in 0..v {
-                        vv[(a, b)] += 0.5 * (eps[o + a] + eps[o + b]) * qvv[s][(a, b)];
+                        vv[(a, b)] += half * (eps[o + a] + eps[o + b]) * qvv[s][(a, b)];
                     }
                 }
                 let mut ov = block(&kt[s], 0, 0, o, o) * xs;
                 for i in 0..o {
                     for a in 0..v {
-                        ov[(i, a)] += 0.5 * eps[i] * z[s][(i, a)];
+                        ov[(i, a)] += half * eps[i] * z[s][(i, a)];
                     }
                 }
                 if let Some(ki) = &ki {
                     let (vs, mi) = (&vs[s], block(&ki[s], 0, o, o, v));
-                    oo += (&mi * vs.transpose() + vs * mi.transpose()) * 0.5;
-                    vv += (mi.transpose() * vs + vs.transpose() * &mi) * 0.5;
+                    oo += (&mi * vs.transpose() + vs * mi.transpose()) * half;
+                    vv += (mi.transpose() * vs + vs.transpose() * &mi) * half;
                     ov -= block(&ki[s], 0, 0, o, o) * vs;
                 }
                 let mut ws = DMatrix::zeros(m, m);
@@ -415,17 +476,17 @@ impl Picked {
             // The orthonormal frames of the two channels, for the result's matrices.
             let frames = [0, 1].map(|s| ground.channel(s).frame.clone());
             // The state from the ground gradient and the parts of the excitation's.
-            let finish = |mut gradient: Gradient, parts: Vec<(&'static str, Vec<f64>)>| {
-                let total: Vec<f64> = (0..size)
+            let finish = |mut gradient: Gradient<R>, parts: Vec<(&'static str, Vec<R>)>| {
+                let total: Vec<R> = (0..size)
                     .map(|k| parts.iter().map(|(_, v)| v[k]).sum())
                     .collect();
-                if total.iter().any(|v| !v.is_finite()) {
+                if total.iter().any(|v| !v.is_finite_value()) {
                     return Err(invalid("nonfinite excited-state gradient"));
                 }
                 gradient.total.as_mut_slice().copy_from_slice(&total);
                 gradient.terms.clear();
                 // Orbital matrices of each spin to the orthonormal frame.
-                let framed = |s: usize, a: &DMatrix<f64>| {
+                let framed = |s: usize, a: &DMatrix<R>| {
                     let frame = &frames[s];
                     frame * a * frame.transpose()
                 };
@@ -467,36 +528,37 @@ impl Picked {
             let v0 = semilocal.potentials.as_slice();
             let sec = second.as_slice();
             let (dt, dp) = (dv_t.as_slice(), (dv_d.as_slice(), dv_z.as_slice()));
-            let along = |sign: f64| -> Vec<f64> {
+            let along = |sign: R| -> Vec<R> {
                 (0..v0.len())
                     .map(|k| v0[k] + sign * (dp.0[k] + dp.1[k]))
                     .collect()
             };
-            let across = |sign: f64| -> Vec<f64> {
+            let across = |sign: R| -> Vec<R> {
                 (0..v0.len())
-                    .map(|k| v0[k] + sign * dt[k] + 0.5 * sec[k])
+                    .map(|k| v0[k] + sign * dt[k] + half * sec[k])
                     .collect()
             };
-            let shifted = |a: &[DMatrix<f64>; 2], sign: f64| [0, 1].map(|s| &d0[s] + &a[s] * sign);
-            let (pp, pm) = (shifted(&p, 1.), shifted(&p, -1.));
-            let (tp, tm) = (shifted(&t, 1.), shifted(&t, -1.));
-            let plus = ground.fixed([&pp[0], &pp[1]], None, &along(1.))?;
-            let minus = ground.fixed([&pm[0], &pm[1]], None, &along(-1.))?;
-            let up = ground.fixed([&tp[0], &tp[1]], None, &across(1.))?;
-            let down = ground.fixed([&tm[0], &tm[1]], None, &across(-1.))?;
+            let one = R::ONE;
+            let shifted = |a: &[DMatrix<R>; 2], sign: R| [0, 1].map(|s| &d0[s] + &a[s] * sign);
+            let (pp, pm) = (shifted(&p, one), shifted(&p, -one));
+            let (tp, tm) = (shifted(&t, one), shifted(&t, -one));
+            let plus = ground.fixed([&pp[0], &pp[1]], None, &along(one))?;
+            let minus = ground.fixed([&pm[0], &pm[1]], None, &along(-one))?;
+            let up = ground.fixed([&tp[0], &tp[1]], None, &across(one))?;
+            let down = ground.fixed([&tm[0], &tm[1]], None, &across(-one))?;
             let middle = ground.fixed([&d0[0], &d0[1]], None, v0)?;
             // The overlap term: the same contraction with and without `W`.
             let weighted = ground.fixed([&d0[0], &d0[1]], Some([&w[0], &w[1]]), v0)?;
-            let mut parts: Vec<(&'static str, Vec<f64>)> = vec![
+            let mut parts: Vec<(&'static str, Vec<R>)> = vec![
                 ("ground", gradient.total.as_slice().to_vec()),
                 (
                     "relaxed",
-                    (0..size).map(|k| 0.5 * (plus[k] - minus[k])).collect(),
+                    (0..size).map(|k| half * (plus[k] - minus[k])).collect(),
                 ),
                 (
                     "transition",
                     (0..size)
-                        .map(|k| up[k] + down[k] - 2. * middle[k])
+                        .map(|k| up[k] + down[k] - two * middle[k])
                         .collect(),
                 ),
                 (
@@ -523,34 +585,37 @@ impl Picked {
                 parts.push(("current", force));
             }
             if let Some(hybrid) = &ground.hybrid {
+                let wide = ground.wide()?;
                 let (orbitals, couplings) = ground.coupled_directions(&p, &t, &vs)?;
-                let ao = |x: &[DMatrix<f64>; 2]| {
+                let ao = |x: &[DMatrix<R>; 2]| {
                     [0, 1].map(|s| {
                         let c = &ground.channel(s).raw;
-                        c * &x[s] * c.transpose()
+                        (c * &x[s] * c.transpose()).map(|z| z.report())
                     })
                 };
                 let (d0, p, t) = (ao(&d0), ao(&p), ao(&t));
+                let fraction = hybrid.fraction.report();
+                let narrowed = |x: Vec<f64>| x.into_iter().map(R::constant).collect::<Vec<R>>();
                 parts.push((
                     "hybrid_spheres",
-                    setup.hybrid_sphere_derivative(
-                        integrals,
+                    narrowed(setup.hybrid_sphere_derivative(
+                        wide,
                         hybrid.omega,
-                        hybrid.fraction,
+                        fraction,
                         [&d0[0], &d0[1]],
                         [&p[0], &p[1]],
                         [&t[0], &t[1]],
-                    )?,
+                    )?),
                 ));
                 parts.push((
                     "hybrid_exchange",
-                    integrals.coupled_exchange_gradient(
+                    narrowed(wide.coupled_exchange_gradient(
                         setup,
                         &orbitals,
                         &couplings,
                         hybrid.omega,
-                        hybrid.fraction,
-                    )?,
+                        fraction,
+                    )?),
                 ));
             }
             finish(gradient, parts)

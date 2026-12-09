@@ -137,7 +137,7 @@ pub(super) fn exponential<T: Scalar>(
                         for ((value, &a), &b) in
                             row.iter_mut().zip(first.as_slice()).zip(second.as_slice())
                         {
-                            *value = *value + (a * linear + b * quadratic);
+                            *value += a * linear + b * quadratic;
                         }
                     }
                 }
@@ -149,7 +149,7 @@ pub(super) fn exponential<T: Scalar>(
                                 .iter_mut()
                                 .zip(first.as_slice())
                             {
-                                *value = *value + derivative;
+                                *value += derivative;
                             }
                         }
                     }
@@ -184,7 +184,7 @@ pub(super) fn exponential<T: Scalar>(
                         .iter_mut()
                         .zip(action.as_slice())
                     {
-                        *out = *out + applied;
+                        *out += applied;
                     }
                 }
             }
@@ -212,6 +212,8 @@ pub(super) fn exponential<T: Scalar>(
     let scale = T::ONE / T::constant(steps as f64);
     let mut term = stack::<T>(ctx, rows, d)?;
     let mut next = stack::<T>(ctx, rows, d)?;
+    // The rounding error of the running sum, kept where the precision asks for it.
+    let mut lost = stack::<T>(ctx, if T::COMPENSATED_SERIES { rows } else { 0 }, d)?;
     for _ in 0..steps {
         term.as_mut_slice().copy_from_slice(data);
         let mut converged = false;
@@ -230,15 +232,32 @@ pub(super) fn exponential<T: Scalar>(
                 }
             }
             let factor = scale / T::constant(order as f64);
-            for (v, delta) in data.iter_mut().zip(next.as_mut_slice()) {
-                *delta = *delta * factor;
-                *v = *v + *delta;
+            if T::COMPENSATED_SERIES {
+                for ((v, delta), lost) in data
+                    .iter_mut()
+                    .zip(next.as_mut_slice())
+                    .zip(lost.as_mut_slice())
+                {
+                    *delta *= factor;
+                    add_compensated(v, lost, *delta);
+                }
+            } else {
+                for (v, delta) in data.iter_mut().zip(next.as_mut_slice()) {
+                    *delta *= factor;
+                    *v += *delta;
+                }
             }
             if norm(next.as_slice()) < T::TAYLOR_STOP * at_least_one(norm(data)) {
                 converged = true;
                 break;
             }
             std::mem::swap(&mut term, &mut next);
+        }
+        if T::COMPENSATED_SERIES {
+            for (v, lost) in data.iter_mut().zip(lost.as_mut_slice()) {
+                *v += *lost;
+                *lost = Complex::default();
+            }
         }
         if !converged || !finite(data) {
             return Err(Error::Kernel(
@@ -247,6 +266,21 @@ pub(super) fn exponential<T: Scalar>(
         }
     }
     Ok(())
+}
+/// `sum += value`, the rounding error of the addition added to `lost` (Neumaier): the sum and
+/// its error are read together as `sum + lost`.
+fn add_compensated<T: Scalar>(sum: &mut Complex<T>, lost: &mut Complex<T>, value: Complex<T>) {
+    fn part<T: Scalar>(sum: &mut T, lost: &mut T, value: T) {
+        let total = *sum + value;
+        *lost += if sum.mag() >= value.mag() {
+            (*sum - total) + value
+        } else {
+            (value - total) + *sum
+        };
+        *sum = total;
+    }
+    part(&mut sum.re, &mut lost.re, value.re);
+    part(&mut sum.im, &mut lost.im, value.im);
 }
 
 /// The ordered product `exp(theta_k G_k) ... exp(theta_0 G_0)` applied to `data` (`rows` rows: the
@@ -1049,7 +1083,12 @@ pub(super) fn forward_from_row<'h, T: Scalar>(
         ));
     }
     let identity = h.identity();
-    if sparse_kernels && trotter && initial.is_none() && dense.is_none() && d >= 1024 && can_tangent(ops)
+    if sparse_kernels
+        && trotter
+        && initial.is_none()
+        && dense.is_none()
+        && d >= 1024
+        && can_tangent(ops)
     {
         if ops.len() != theta.len()
             || theta.iter().any(|t| !t.is_finite_value())

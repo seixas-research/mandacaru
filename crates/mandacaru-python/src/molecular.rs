@@ -2,6 +2,7 @@
 use super::excitations::{excited_gradient, snapshot_excited, Excited, PyExcitedStateTarget};
 use super::quantum::{PyOperator, PyQuantumProblem};
 use super::{array, copy, error, Array, PySpatialGrid};
+use mandacaru_algebra::Scalar;
 use mandacaru_algebra::{Basis, Encoding};
 use mandacaru_core::persistence::ModelDocument;
 use mandacaru_math::{Context, C64};
@@ -11,15 +12,17 @@ use mandacaru_molecular::{
 };
 use mandacaru_quantum::model::{Measurement, ProblemOptions};
 use mandacaru_quantum::ModelProblem;
+use mandacaru_quantum::QuantumProblem;
+use num_complex::Complex;
 use numpy::{Complex64, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::sync::Arc;
 
-type VariationalAnsatz = (Vec<usize>, Vec<f64>, mandacaru_math::Reservation);
-type VariationalInputs = (
-    Vec<C64>,
+type VariationalAnsatz<T> = (Vec<usize>, Vec<T>, mandacaru_math::Reservation);
+type VariationalInputs<T> = (
+    Vec<Complex<T>>,
     mandacaru_math::Reservation,
-    Option<VariationalAnsatz>,
+    Option<VariationalAnsatz<T>>,
     mandacaru_quantum::lagrangian::Options,
 );
 type ShiftedDeviceDensity<'py> = (
@@ -52,7 +55,90 @@ pub use single::{PyIntegralsF32, PyMeanFieldF32};
 
 #[pyclass(name = "MolecularHandover", module = "mandacaru._native", frozen)]
 pub struct PyHandover {
-    inner: mandacaru_quantum::transfer::Handover,
+    inner: HandoverIn,
+}
+
+/// A captured handover at the precision of the problem it was captured from.
+enum HandoverIn {
+    Float64(mandacaru_quantum::transfer::Handover<f64>),
+    Float32(mandacaru_quantum::transfer::Handover<f32>),
+}
+
+/// The handover of the angles `parameters` (and the Hessian) of `problem`, the numbers rounded
+/// once into the run's type.
+fn capture_in<T: Scalar>(
+    py: Python<'_>,
+    mean_field: &PyMeanField,
+    model: &PyModel,
+    problem: &mandacaru_quantum::QuantumProblem<T>,
+    indices: &[usize],
+    parameters: &[f64],
+    hessian: Option<Vec<f64>>,
+) -> PyResult<mandacaru_quantum::transfer::Handover<T>> {
+    use mandacaru_quantum::transfer::{self, Frame};
+    let parameters = crate::quantum::entered::<T>(parameters);
+    let hessian = hessian.map(|h| crate::quantum::entered::<T>(&h));
+    py.detach(|| {
+        transfer::capture(
+            Frame {
+                integrals: &mean_field.integrals,
+                reference: &mean_field.inner,
+                model: model.inner(),
+                problem,
+            },
+            indices,
+            &parameters,
+        )
+        .and_then(|handover| match hessian {
+            Some(h) => handover.with_hessian(h),
+            None => Ok(handover),
+        })
+    })
+    .map_err(error)
+}
+
+/// The seed `previous` (of any precision) gives the frame of `problem`, as the dict the interface
+/// returns: the angles as Python floats and the Hessian as an array of the problem's precision
+/// (`float32` at float32), as every other Hessian leaves the binding.
+fn carry_in<'py, T: Scalar + numpy::Element, P: Scalar>(
+    py: Python<'py>,
+    mean_field: &PyMeanField,
+    previous: &mandacaru_quantum::transfer::Handover<P>,
+    model: &PyModel,
+    problem: &mandacaru_quantum::QuantumProblem<T>,
+    threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_quantum::transfer::{self, Frame};
+    let seed = py
+        .detach(|| {
+            transfer::carry(
+                previous,
+                Frame {
+                    integrals: &mean_field.integrals,
+                    reference: &mean_field.inner,
+                    model: model.inner(),
+                    problem,
+                },
+                threshold,
+            )
+        })
+        .map_err(error)?;
+    let out = PyDict::new(py);
+    let carried = seed.indices.len();
+    out.set_item("indices", seed.indices)?;
+    out.set_item("parameters", crate::quantum::reported(&seed.parameters))?;
+    out.set_item(
+        "hessian",
+        match seed.hessian {
+            Some(h) => Some(array(py, &[carried, carried], h)?),
+            None => None,
+        },
+    )?;
+    out.set_item("accepted", seed.accepted)?;
+    out.set_item("confidence", seed.confidence)?;
+    out.set_item("reason", seed.reason)?;
+    out.set_item("incompatible", seed.incompatible)?;
+    Ok(out)
 }
 
 #[pyclass(name = "MeanField", module = "mandacaru._native", frozen)]
@@ -208,23 +294,43 @@ fn quantum_stress_dict<'py>(
     Ok(out)
 }
 
-fn copy_complex_state<'py>(
+/// The state of a variational calculation in the precision of its problem: a state of that
+/// precision is copied, a state of the other one (complex64 or complex128) is rounded once into it.
+fn copy_complex_state<'py, T: Scalar>(
     ctx: &mandacaru_math::Context,
     state: &Bound<'py, PyAny>,
-) -> PyResult<(Vec<C64>, mandacaru_math::Reservation)> {
-    if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, C64>>() {
-        copy(ctx, &arr)
-    } else if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, numpy::Complex32>>() {
+) -> PyResult<(Vec<Complex<T>>, mandacaru_math::Reservation)>
+where
+    Complex<T>: numpy::Element,
+{
+    if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, Complex<T>>>() {
+        return copy(ctx, &arr);
+    }
+    let rounded = |parts: Vec<(f64, f64)>| -> PyResult<_> {
+        let reservation = ctx
+            .reserve(parts.len() * std::mem::size_of::<Complex<T>>())
+            .map_err(error)?;
+        let values = parts
+            .into_iter()
+            .map(|(re, im)| Complex::new(T::constant(re), T::constant(im)))
+            .collect();
+        Ok((values, reservation))
+    };
+    if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, numpy::Complex32>>() {
         let slice = arr
             .as_slice()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bytes = slice.len() * std::mem::size_of::<C64>();
-        let reservation = ctx.reserve(bytes).map_err(error)?;
-        let values = slice
-            .iter()
-            .map(|v| C64::new(f64::from(v.re), f64::from(v.im)))
-            .collect();
-        Ok((values, reservation))
+        rounded(
+            slice
+                .iter()
+                .map(|v| (f64::from(v.re), f64::from(v.im)))
+                .collect(),
+        )
+    } else if let Ok(arr) = state.extract::<PyReadonlyArray1<'py, C64>>() {
+        let slice = arr
+            .as_slice()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        rounded(slice.iter().map(|v| (v.re, v.im)).collect())
     } else {
         Err(PyValueError::new_err(
             "state must be a one-dimensional complex64 or complex128 array",
@@ -232,19 +338,22 @@ fn copy_complex_state<'py>(
     }
 }
 
-fn prepare_variational_inputs<'py>(
+fn prepare_variational_inputs<'py, T: Scalar>(
     integrals: &mandacaru_molecular::MolecularIntegrals,
-    _problem: &PyQuantumProblem,
+    _problem: &QuantumProblem<T>,
     state: &Bound<'py, PyAny>,
     indices: &Option<Vec<usize>>,
     parameters: &Option<PyReadonlyArray1<'py, f64>>,
     gradient_floor: Option<f64>,
-) -> PyResult<VariationalInputs> {
-    let (values, mem) = copy_complex_state(&integrals.context, state)?;
+) -> PyResult<VariationalInputs<T>>
+where
+    Complex<T>: numpy::Element,
+{
+    let (values, mem) = copy_complex_state::<T>(&integrals.context, state)?;
     let ansatz_inputs = match (indices, parameters) {
         (Some(indices), Some(parameters)) => {
             let (copied, memory) = copy(&integrals.context, parameters)?;
-            Some((indices.clone(), copied, memory))
+            Some((indices.clone(), crate::quantum::entered::<T>(&copied), memory))
         }
         (None, None) => None,
         _ => {
@@ -270,31 +379,30 @@ impl PyMeanField {
         problem: &PyQuantumProblem,
         indices: Vec<usize>,
         parameters: Vec<f64>,
-        hessian: Option<PyReadonlyArray2<'_, f64>>,
+        hessian: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyHandover> {
-        use mandacaru_quantum::{transfer, transfer::Frame};
-        let problem_f64 = problem
-            .inner
-            .float64("the handover of an ansatz to another geometry")?;
-        let hessian: Option<Vec<f64>> = hessian.map(|h| h.as_array().iter().copied().collect());
-        let inner = py
-            .detach(|| {
-                transfer::capture(
-                    Frame {
-                        integrals: &self.integrals,
-                        reference: &self.inner,
-                        model: model.inner(),
-                        problem: problem_f64,
-                    },
-                    &indices,
-                    &parameters,
-                )
-                .and_then(|handover| match hessian {
-                    Some(h) => handover.with_hessian(h),
-                    None => Ok(handover),
-                })
-            })
-            .map_err(error)?;
+        use crate::quantum::Problem;
+        let hessian = crate::arrays::hessian_in(hessian)?;
+        let inner = match &problem.inner {
+            Problem::Float64(p) => HandoverIn::Float64(capture_in(
+                py,
+                self,
+                model,
+                p,
+                &indices,
+                &parameters,
+                hessian,
+            )?),
+            Problem::Float32(p) => HandoverIn::Float32(capture_in(
+                py,
+                self,
+                model,
+                p,
+                &indices,
+                &parameters,
+                hessian,
+            )?),
+        };
         Ok(PyHandover { inner })
     }
     #[pyo3(signature=(previous,model,problem,*,threshold=0.9))]
@@ -306,40 +414,21 @@ impl PyMeanField {
         problem: &PyQuantumProblem,
         threshold: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use mandacaru_quantum::{transfer, transfer::Frame};
-        let problem_f64 = problem
-            .inner
-            .float64("the handover of an ansatz to another geometry")?;
-        let seed = py
-            .detach(|| {
-                transfer::carry(
-                    &previous.inner,
-                    Frame {
-                        integrals: &self.integrals,
-                        reference: &self.inner,
-                        model: model.inner(),
-                        problem: problem_f64,
-                    },
-                    threshold,
-                )
-            })
-            .map_err(error)?;
-        let out = PyDict::new(py);
-        let carried = seed.indices.len();
-        out.set_item("indices", seed.indices)?;
-        out.set_item("parameters", seed.parameters)?;
-        out.set_item(
-            "hessian",
-            match seed.hessian {
-                Some(h) => Some(array(py, &[carried, carried], h)?),
-                None => None,
-            },
-        )?;
-        out.set_item("accepted", seed.accepted)?;
-        out.set_item("confidence", seed.confidence)?;
-        out.set_item("reason", seed.reason)?;
-        out.set_item("incompatible", seed.incompatible)?;
-        Ok(out)
+        use crate::quantum::Problem;
+        match (&previous.inner, &problem.inner) {
+            (HandoverIn::Float64(h), Problem::Float64(p)) => {
+                carry_in(py, self, h, model, p, threshold)
+            }
+            (HandoverIn::Float64(h), Problem::Float32(p)) => {
+                carry_in(py, self, h, model, p, threshold)
+            }
+            (HandoverIn::Float32(h), Problem::Float64(p)) => {
+                carry_in(py, self, h, model, p, threshold)
+            }
+            (HandoverIn::Float32(h), Problem::Float32(p)) => {
+                carry_in(py, self, h, model, p, threshold)
+            }
+        }
     }
 
     #[pyo3(signature=(problem,model,state,*,internal=false,indices=None,parameters=None,product_form=false,gradient_floor=None))]
@@ -356,12 +445,10 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let problem_f64 = problem
-            .inner
-            .float64("the Lagrangian force and stress of a variational state")?;
+        crate::quantum::with_problem!(&problem.inner, problem_f64 => {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
-            problem,
+            problem_f64,
             &state,
             &indices,
             &parameters,
@@ -392,6 +479,7 @@ impl PyMeanField {
             })
             .map_err(error)?;
         quantum_gradient_dict(py, response)
+        })
     }
 
     #[pyo3(signature=(problem,model,state,*,indices=None,parameters=None,product_form=false,gradient_floor=None))]
@@ -407,12 +495,10 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let problem_f64 = problem
-            .inner
-            .float64("the Lagrangian force and stress of a variational state")?;
+        crate::quantum::with_problem!(&problem.inner, problem_f64 => {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
-            problem,
+            problem_f64,
             &state,
             &indices,
             &parameters,
@@ -443,6 +529,7 @@ impl PyMeanField {
             })
             .map_err(error)?;
         quantum_stress_dict(py, response)
+        })
     }
 
     #[pyo3(signature=(problem,model,weights,eigenstate,*,internal=false,indices=None,parameters=None,product_form=false,gradient_floor=None))]
@@ -460,12 +547,10 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let problem_f64 = problem
-            .inner
-            .float64("the Lagrangian force and stress of a variational state")?;
+        crate::quantum::with_problem!(&problem.inner, problem_f64 => {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
-            problem,
+            problem_f64,
             &eigenstate,
             &indices,
             &parameters,
@@ -497,6 +582,7 @@ impl PyMeanField {
             })
             .map_err(error)?;
         quantum_gradient_dict(py, response)
+        })
     }
 
     #[pyo3(signature=(problem,model,weights,eigenstate,*,indices=None,parameters=None,product_form=false,gradient_floor=None))]
@@ -513,12 +599,10 @@ impl PyMeanField {
         product_form: bool,
         gradient_floor: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let problem_f64 = problem
-            .inner
-            .float64("the Lagrangian force and stress of a variational state")?;
+        crate::quantum::with_problem!(&problem.inner, problem_f64 => {
         let (values, _memory, ansatz_inputs, lagrangian) = prepare_variational_inputs(
             &self.integrals,
-            problem,
+            problem_f64,
             &eigenstate,
             &indices,
             &parameters,
@@ -550,6 +634,7 @@ impl PyMeanField {
             })
             .map_err(error)?;
         quantum_stress_dict(py, response)
+        })
     }
     /// The analytic force of density matrices measured on a device (flattened `m^2` and `m^4`,
     /// with their standard errors) and of the shifted circuits `(parameter, coefficient, one,

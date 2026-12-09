@@ -28,24 +28,37 @@ use super::restricted::{
     Selection,
 };
 use super::{invalid, Spin};
+use crate::real::MolecularReal;
 use crate::{dft, integrals::Eri, MeanField, MolecularIntegrals};
-use mandacaru_math::{linalg::real_eigen, product, storage::SampleBlocks, Buffer, Result};
+use mandacaru_math::{
+    linalg::real_eigen, product, raised_tolerance, storage::SampleBlocks, Buffer, Result,
+};
 use mandacaru_models::realtime;
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::{xc_kernel, xc_kernel::Kernel};
 use mandacaru_paw::{pair_leaves::Leaf, pair_leaves::PairCorrection, pair_leaves::PairFactor};
 use nalgebra::{Const, DMatrix, DMatrixView, Dyn};
+use num_complex::Complex;
 
 /// Points per block of the grid passes.
 const BLOCK: usize = 2048;
 
+/// The matrix `m` widened to float64 (exact), for the PAW tables that are held in float64.
+pub(super) fn widened<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<f64> {
+    m.map(|v| v.report())
+}
+/// The float64 matrix `m` rounded once into `R`.
+pub(super) fn rounded<R: MolecularReal>(m: DMatrix<f64>) -> DMatrix<R> {
+    m.map(R::constant)
+}
+
 /// The parts of the pair factors of `eri`, in the order every walker below visits them: the
 /// corrections of an augmentation, then the Cholesky columns of its base.
-enum Part<'a> {
+enum Part<'a, R: MolecularReal = f64> {
     Corrections(&'a PairCorrection),
-    Columns(&'a Eri),
+    Columns(&'a Eri<R>),
 }
-fn parts(eri: &Eri) -> Result<Vec<Part<'_>>> {
+fn parts<R: MolecularReal>(eri: &Eri<R>) -> Result<Vec<Part<'_, R>>> {
     let mut out = Vec::new();
     let mut stack = vec![eri];
     while let Some(eri) = stack.pop() {
@@ -75,18 +88,38 @@ pub(super) fn each_factor(
     m: usize,
     mut visit: impl FnMut(f64, PairFactor<'_>),
 ) -> Result<()> {
+    each_factor_in(eri, m, |w, factor| match factor {
+        Factor::Correction(factor) => visit(w, factor),
+        Factor::Column(b) => visit(w, PairFactor::Dense(&b)),
+    })
+}
+
+/// A pair factor as [`each_factor_in`] hands it over: a PAW correction (held in float64) or a
+/// Cholesky column (in the scalar of the integrals).
+pub(super) enum Factor<'a, R: MolecularReal> {
+    Correction(PairFactor<'a>),
+    Column(DMatrix<R>),
+}
+
+/// [`each_factor`] over the integrals of the scalar `R`: the corrections as they are, a column as
+/// one transient matrix of `R`.
+pub(super) fn each_factor_in<R: MolecularReal>(
+    eri: &Eri<R>,
+    m: usize,
+    mut visit: impl FnMut(f64, Factor<'_, R>),
+) -> Result<()> {
     for part in parts(eri)? {
         match part {
             Part::Corrections(correction) => {
                 for (w, factor) in correction.iter() {
-                    visit(w, factor);
+                    visit(w, Factor::Correction(factor));
                 }
             }
             Part::Columns(eri) => {
                 for column in 0..eri.factor_count().unwrap_or(0) {
                     let b = eri.factor(column);
                     debug_assert_eq!(b.nrows(), m);
-                    visit(1., PairFactor::Dense(&b));
+                    visit(1., Factor::Column(b));
                 }
             }
         }
@@ -95,7 +128,7 @@ pub(super) fn each_factor(
 }
 
 /// The weights of [`each_factor`]'s factors, in its order.
-pub(super) fn factor_weights(eri: &Eri) -> Result<Vec<f64>> {
+pub(super) fn factor_weights<R: MolecularReal>(eri: &Eri<R>) -> Result<Vec<f64>> {
     let mut out = Vec::new();
     for part in parts(eri)? {
         match part {
@@ -109,16 +142,24 @@ pub(super) fn factor_weights(eri: &Eri) -> Result<Vec<f64>> {
 /// The factors of [`each_factor`] in the basis of the columns of `frame` (`C^T L C`), in its
 /// order: a Cholesky column becomes an `n x n` matrix, a one-center leaf stays an atom's rotated
 /// frame (`C^T F`, held once per atom) and its core.
-pub(super) fn rotated_factors(eri: &Eri, frame: &DMatrix<f64>) -> Result<Vec<Leaf>> {
+pub(super) fn rotated_factors<R: MolecularReal>(
+    eri: &Eri<R>,
+    frame: &DMatrix<R>,
+) -> Result<Vec<Leaf>> {
     let mut out = Vec::new();
+    // The leaves are float64 tables: a PAW correction rotates by the exactly widened frame, a
+    // Cholesky column is rotated in `R` and held widened (exact).
+    let wide = frame.map(|v| v.report());
     for part in parts(eri)? {
         match part {
             Part::Corrections(correction) => {
-                out.extend(correction.rotated(frame).into_iter().map(|(_, leaf)| leaf))
+                out.extend(correction.rotated(&wide).into_iter().map(|(_, leaf)| leaf))
             }
             Part::Columns(eri) => {
                 for column in 0..eri.factor_count().unwrap_or(0) {
-                    out.push(Leaf::dense(frame.transpose() * eri.factor(column) * frame));
+                    out.push(Leaf::dense(
+                        (frame.transpose() * eri.factor(column) * frame).map(|v| v.report()),
+                    ));
                 }
             }
         }
@@ -127,17 +168,19 @@ pub(super) fn rotated_factors(eri: &Eri, frame: &DMatrix<f64>) -> Result<Vec<Lea
 }
 
 /// Pair factors `(pq|rs) = sum_P w_P L^P_pq L^P_rs` in the canonical orbitals.
-pub(super) struct Factors {
-    pub(super) weights: Vec<f64>,
-    pub(super) ov: Vec<DMatrix<f64>>,
-    pub(super) oo: Vec<DMatrix<f64>>,
-    pub(super) vv: Vec<DMatrix<f64>>,
+pub(super) struct Factors<R: MolecularReal = f64> {
+    pub(super) weights: Vec<R>,
+    pub(super) ov: Vec<DMatrix<R>>,
+    pub(super) oo: Vec<DMatrix<R>>,
+    pub(super) vv: Vec<DMatrix<R>>,
 }
-impl Factors {
-    /// The factors of `eri` (and their `oo`, `vv` blocks when `exchange`), in `orbitals`.
+impl<R: MolecularReal> Factors<R> {
+    /// The factors of `eri` (and their `oo`, `vv` blocks when `exchange`), in `orbitals`. A
+    /// Cholesky column is transformed in `R`; a PAW correction (a float64 table) is applied to
+    /// the orbitals widened exactly and rounded once.
     pub(super) fn new(
-        eri: &Eri,
-        orbitals: &DMatrix<f64>,
+        eri: &Eri<R>,
+        orbitals: &DMatrix<R>,
         o: usize,
         exchange: bool,
     ) -> Result<Self> {
@@ -146,24 +189,36 @@ impl Factors {
             orbitals.columns(0, o).into_owned(),
             orbitals.columns(o, m - o).into_owned(),
         );
+        let (co_wide, cv_wide) = (widened(&co), widened(&cv));
         let mut out = Self {
             weights: vec![],
             ov: vec![],
             oo: vec![],
             vv: vec![],
         };
-        each_factor(eri, m, |weight, factor| {
-            out.weights.push(weight);
-            out.ov.push(factor.block(&co, &cv));
-            if exchange {
-                out.oo.push(factor.block(&co, &co));
-                out.vv.push(factor.block(&cv, &cv));
+        each_factor_in(eri, m, |weight, factor| {
+            out.weights.push(R::constant(weight));
+            match factor {
+                Factor::Correction(factor) => {
+                    out.ov.push(rounded(factor.block(&co_wide, &cv_wide)));
+                    if exchange {
+                        out.oo.push(rounded(factor.block(&co_wide, &co_wide)));
+                        out.vv.push(rounded(factor.block(&cv_wide, &cv_wide)));
+                    }
+                }
+                Factor::Column(b) => {
+                    out.ov.push(co.transpose() * &b * &cv);
+                    if exchange {
+                        out.oo.push(co.transpose() * &b * &co);
+                        out.vv.push(cv.transpose() * &b * &cv);
+                    }
+                }
             }
         })?;
         Ok(out)
     }
     /// `sum_P w_P (L^P . y) L^P` over the occupied-virtual blocks: `sum_jb (ia|jb) y_jb`.
-    pub(super) fn coulomb(&self, y: &DMatrix<f64>) -> DMatrix<f64> {
+    pub(super) fn coulomb(&self, y: &DMatrix<R>) -> DMatrix<R> {
         let mut out = DMatrix::zeros(y.nrows(), y.ncols());
         for (l, &w) in self.ov.iter().zip(&self.weights) {
             out += l * (w * l.dot(y));
@@ -171,7 +226,7 @@ impl Factors {
         out
     }
     /// `sum_jb [(ij|ab) + sign (ib|ja)] y_jb`.
-    pub(super) fn exchange(&self, y: &DMatrix<f64>, sign: f64) -> DMatrix<f64> {
+    pub(super) fn exchange(&self, y: &DMatrix<R>, sign: R) -> DMatrix<R> {
         let mut out = DMatrix::zeros(y.nrows(), y.ncols());
         for (((oo, vv), ov), &w) in self
             .oo
@@ -187,45 +242,48 @@ impl Factors {
 }
 
 /// The closed-shell response operator of one spin symmetry and kernel.
-pub struct Response<'a> {
-    integrals: &'a MolecularIntegrals,
+pub struct Response<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
     spin: Spin,
     o: usize,
     v: usize,
-    orbitals: DMatrix<f64>,
-    energies: Vec<f64>,
-    delta: Vec<f64>,
+    orbitals: DMatrix<R>,
+    energies: Vec<R>,
+    delta: Vec<R>,
     /// Canonical orbitals on the grid, `[orbital][point]` (Kohn-Sham with a kernel only).
-    samples: Option<Buffer<f64>>,
+    samples: Option<Buffer<R>>,
     poisson: bool,
-    pairs: Vec<(f64, DMatrix<f64>)>,
-    xc: Option<Kernel>,
-    factors: Option<Factors>,
+    pairs: Vec<(f64, DMatrix<R>)>,
+    xc: Option<Kernel<R>>,
+    factors: Option<Factors<R>>,
     /// Whether `factors` also carry the Coulomb kernel (Hartree-Fock; Kohn-Sham takes it from the
     /// grid).
     factor_coulomb: bool,
     /// The exact-exchange fraction of the factors' exchange kernel (1 for Hartree-Fock, the
     /// screened fraction for HSE06, 0 without).
-    exchange: f64,
+    exchange: R,
     /// A screened hybrid's spheres and the ground-state density, for the spin-polarizing
     /// (triplet) part of their semilocal short-range exchange.
     polarization: Option<crate::paw::SphereKernels>,
     /// The r2SCAN kernel, the gradients of the canonical orbitals (`[axis][orbital][point]`) and
     /// the weights `v_tau / n` of the current-density term of `A - B` (`[spin][point]`).
-    meta: Option<(xc_kernel::MetaKernel, Buffer<f64>, Buffer<f64>)>,
+    meta: Option<(xc_kernel::MetaKernel<R>, Buffer<R>, Buffer<R>)>,
     /// The +U kernel.
-    hubbard: Option<super::hubbard::HubbardKernel>,
+    hubbard: Option<super::hubbard::HubbardKernel<R>>,
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density, so on the singlet only.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
     /// The orbital-pair products applied so far (`super::restricted`).
     products: Products,
     /// The grid lanes of the operator and the whole-grid work they have done (`super::lane`).
-    lanes: Lanes,
+    lanes: Lanes<R>,
 }
 
 /// What a collinear reference needs to be for this module, or the reason it is refused.
-pub(super) fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
+pub(super) fn check_reference<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<()> {
     if reference.method == SpinRep::Spinor {
         return Err(invalid(
             "a spinor reference takes the two-component response (`excitations` routes it), not \
@@ -238,32 +296,35 @@ pub(super) fn check_reference(integrals: &MolecularIntegrals, reference: &MeanFi
 /// Check `[F, D] = 0` for a real symmetric Fock matrix `fock` and density `density`, then return
 /// Fock eigenvalues, simultaneous `(F, D)` eigenvectors (sorted by energy), and orbital
 /// occupations `f_k in [0, 1]`.
-pub(crate) fn stationary_eigenstates_real(
-    fock: &DMatrix<f64>,
-    density: &DMatrix<f64>,
+pub(crate) fn stationary_eigenstates_real<R: MolecularReal>(
+    fock: &DMatrix<R>,
+    density: &DMatrix<R>,
     label: &str,
-) -> Result<(Vec<f64>, DMatrix<f64>, Vec<f64>)> {
-    let f_sym = (fock + fock.transpose()) * 0.5;
-    let d_sym = (density + density.transpose()) * 0.5;
+) -> Result<(Vec<R>, DMatrix<R>, Vec<R>)> {
+    let half = R::constant(0.5);
+    let f_sym = (fock + fock.transpose()) * half;
+    let d_sym = (density + density.transpose()) * half;
     let stationarity = (&f_sym * &d_sym - &d_sym * &f_sym).amax();
-    if stationarity > 1e-6 {
+    if stationarity > stationary_limit::<R>() {
         return Err(invalid(format!(
             "the reference is not stationary: {label} Fock-density commutator reaches \
-             {stationarity:.2e} (above 1e-6)"
+             {stationarity:.2e} (above {:.0e})",
+            stationary_limit::<R>()
         )));
     }
     let m = f_sym.nrows();
     let (evals, mut vecs) = real_eigen(f_sym)?;
+    let degenerate = degenerate_levels::<R>();
     let mut start = 0;
     while start < m {
         let mut end = start + 1;
-        while end < m && (evals[end] - evals[start]).abs() <= 1e-10 {
+        while end < m && (evals[end] - evals[start]).mag() <= degenerate {
             end += 1;
         }
         if end - start > 1 {
             let sub = vecs.columns(start, end - start).into_owned();
             let block = sub.transpose() * &d_sym * &sub;
-            let (_, rot) = real_eigen((&block + block.transpose()) * 0.5)?;
+            let (_, rot) = real_eigen((&block + block.transpose()) * half)?;
             let rotated = sub * rot;
             for (k, col_idx) in (start..end).enumerate() {
                 vecs.column_mut(col_idx).copy_from(&rotated.column(k));
@@ -271,47 +332,69 @@ pub(crate) fn stationary_eigenstates_real(
         }
         start = end;
     }
-    let occs: Vec<f64> = (0..m)
+    let occs: Vec<R> = (0..m)
         .map(|k| {
             let col = vecs.column(k);
-            col.dot(&(&d_sym * col)).clamp(0., 1.)
+            unit_interval(col.dot(&(&d_sym * col)))
         })
         .collect();
     Ok((evals, vecs, occs))
 }
 
+/// The commutator of a Fock matrix and its density above which a reference is not stationary:
+/// 1e-6 Hartree as entered, and never below a thousand units of the scalar's rounding (the
+/// commutator of two matrices of size about one carries a few rounding units per row).
+fn stationary_limit<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-6, 1024)
+}
+
+/// Eigenvalues closer than this are one degenerate level (1e-10 Hartree as entered, never below
+/// sixteen units of the rounding).
+fn degenerate_levels<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-10, 16)
+}
+
+/// `value` clamped to `[0, 1]`.
+fn unit_interval<R: MolecularReal>(value: R) -> R {
+    if value < R::ZERO {
+        R::ZERO
+    } else if value > R::ONE {
+        R::ONE
+    } else {
+        value
+    }
+}
+
 /// Complex Hermitian counterpart to [`stationary_eigenstates_real`].
-pub(crate) fn stationary_eigenstates_complex(
-    fock: &DMatrix<mandacaru_math::C64>,
-    density: &DMatrix<mandacaru_math::C64>,
+pub(crate) fn stationary_eigenstates_complex<R: MolecularReal>(
+    fock: &DMatrix<Complex<R>>,
+    density: &DMatrix<Complex<R>>,
     label: &str,
-) -> Result<(Vec<f64>, DMatrix<mandacaru_math::C64>, Vec<f64>)> {
-    use mandacaru_math::C64;
-    let f_herm = (fock + fock.adjoint()) * C64::new(0.5, 0.);
-    let d_herm = (density + density.adjoint()) * C64::new(0.5, 0.);
-    let stationarity = (&f_herm * &d_herm - &d_herm * &f_herm)
-        .iter()
-        .map(|z| z.norm())
-        .fold(0f64, f64::max);
-    if stationarity > 1e-6 {
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, Vec<R>)> {
+    let half = Complex::new(R::constant(0.5), R::ZERO);
+    let f_herm = (fock + fock.adjoint()) * half;
+    let d_herm = (density + density.adjoint()) * half;
+    let stationarity = largest_modulus(&(&f_herm * &d_herm - &d_herm * &f_herm));
+    if stationarity > stationary_limit::<R>() {
         return Err(invalid(format!(
             "the reference is not stationary: {label} Fock-density commutator reaches \
-             {stationarity:.2e} (above 1e-6)"
+             {stationarity:.2e} (above {:.0e})",
+            stationary_limit::<R>()
         )));
     }
     let m = f_herm.nrows();
     let (evals, mut vecs) = mandacaru_math::linalg::eigen(f_herm)?;
+    let degenerate = degenerate_levels::<R>();
     let mut start = 0;
     while start < m {
         let mut end = start + 1;
-        while end < m && (evals[end] - evals[start]).abs() <= 1e-10 {
+        while end < m && (evals[end] - evals[start]).mag() <= degenerate {
             end += 1;
         }
         if end - start > 1 {
             let sub = vecs.columns(start, end - start).into_owned();
             let block = sub.adjoint() * &d_herm * &sub;
-            let (_, rot) =
-                mandacaru_math::linalg::eigen((&block + block.adjoint()) * C64::new(0.5, 0.))?;
+            let (_, rot) = mandacaru_math::linalg::eigen((&block + block.adjoint()) * half)?;
             let rotated = sub * rot;
             for (k, col_idx) in (start..end).enumerate() {
                 vecs.column_mut(col_idx).copy_from(&rotated.column(k));
@@ -319,31 +402,44 @@ pub(crate) fn stationary_eigenstates_complex(
         }
         start = end;
     }
-    let occs: Vec<f64> = (0..m)
+    let occs: Vec<R> = (0..m)
         .map(|k| {
             let col = vecs.column(k);
             let d_col = &d_herm * col;
-            col.dotc(&d_col).re.clamp(0., 1.)
+            unit_interval(col.dotc(&d_col).re)
         })
         .collect();
     Ok((evals, vecs, occs))
 }
 
+/// The largest modulus of the elements of `m`.
+fn largest_modulus<R: MolecularReal>(m: &DMatrix<Complex<R>>) -> R {
+    m.iter().fold(R::ZERO, |acc, z| {
+        let modulus = z.re.hyp(z.im);
+        if modulus > acc {
+            modulus
+        } else {
+            acc
+        }
+    })
+}
+
 /// Check `[F, P] = 0` for a real symmetric Fock matrix `fock` and idempotent projector
 /// `projector` of rank `o`, then partition the Fock eigenvectors into occupied (`0..o`) and
 /// virtual (`o..m`) blocks (supporting non-aufbau stationary determinants).
-pub(crate) fn partition_stationary_real(
-    fock: &DMatrix<f64>,
-    projector: &DMatrix<f64>,
+pub(crate) fn partition_stationary_real<R: MolecularReal>(
+    fock: &DMatrix<R>,
+    projector: &DMatrix<R>,
     o: usize,
     label: &str,
-) -> Result<(Vec<f64>, DMatrix<f64>)> {
-    let f_sym = (fock + fock.transpose()) * 0.5;
+) -> Result<(Vec<R>, DMatrix<R>)> {
+    let f_sym = (fock + fock.transpose()) * R::constant(0.5);
     let stationarity = (&f_sym * projector - projector * &f_sym).amax();
-    if stationarity > 1e-6 {
+    if stationarity > stationary_limit::<R>() {
         return Err(invalid(format!(
             "the reference is not stationary: {label} Fock-density commutator reaches \
-             {stationarity:.2e} (above 1e-6)"
+             {stationarity:.2e} (above {:.0e})",
+            stationary_limit::<R>()
         )));
     }
     let m = f_sym.nrows();
@@ -352,7 +448,7 @@ pub(crate) fn partition_stationary_real(
         .map(|k| {
             let col = vecs.column(k);
             let weight = col.dot(&(projector * col));
-            (weight > 0.5, k)
+            (weight > R::constant(0.5), k)
         })
         .collect();
     order.sort_by_key(|&(occ, k)| (!occ, k));
@@ -373,22 +469,19 @@ pub(crate) fn partition_stationary_real(
 }
 
 /// Complex Hermitian counterpart to [`partition_stationary_real`].
-pub(crate) fn partition_stationary_complex(
-    fock: &DMatrix<mandacaru_math::C64>,
-    projector: &DMatrix<mandacaru_math::C64>,
+pub(crate) fn partition_stationary_complex<R: MolecularReal>(
+    fock: &DMatrix<Complex<R>>,
+    projector: &DMatrix<Complex<R>>,
     o: usize,
     label: &str,
-) -> Result<(Vec<f64>, DMatrix<mandacaru_math::C64>)> {
-    use mandacaru_math::C64;
-    let f_herm = (fock + fock.adjoint()) * C64::new(0.5, 0.);
-    let stationarity = (&f_herm * projector - projector * &f_herm)
-        .iter()
-        .map(|z| z.norm())
-        .fold(0f64, f64::max);
-    if stationarity > 1e-6 {
+) -> Result<(Vec<R>, DMatrix<Complex<R>>)> {
+    let f_herm = (fock + fock.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
+    let stationarity = largest_modulus(&(&f_herm * projector - projector * &f_herm));
+    if stationarity > stationary_limit::<R>() {
         return Err(invalid(format!(
             "the reference is not stationary: {label} Fock-density commutator reaches \
-             {stationarity:.2e} (above 1e-6)"
+             {stationarity:.2e} (above {:.0e})",
+            stationary_limit::<R>()
         )));
     }
     let m = f_herm.nrows();
@@ -398,7 +491,7 @@ pub(crate) fn partition_stationary_complex(
             let col = vecs.column(k);
             let p_col = projector * col;
             let weight = col.dotc(&p_col).re;
-            (weight > 0.5, k)
+            (weight > R::constant(0.5), k)
         })
         .collect();
     order.sort_by_key(|&(occ, k)| (!occ, k));
@@ -420,7 +513,10 @@ pub(crate) fn partition_stationary_complex(
 
 /// What every reference of this module needs to be (collinear or spinor), or the reason it is
 /// refused.
-pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
+pub(super) fn check_common<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<()> {
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Err(invalid(
             "molecular linear response needs an isolated molecule, not a periodic supercell",
@@ -439,12 +535,12 @@ pub(super) fn check_common(integrals: &MolecularIntegrals, reference: &MeanField
     Ok(())
 }
 
-impl<'a> Response<'a> {
+impl<'a, R: MolecularReal> Response<'a, R> {
     /// The operator of `reference` (a converged closed-shell RHF or restricted Kohn-Sham state of
     /// `integrals`) for `spin` and `coupling`.
     pub fn new(
-        integrals: &'a MolecularIntegrals,
-        reference: &MeanField,
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
         spin: Spin,
         coupling: realtime::Kernel,
     ) -> Result<Self> {
@@ -472,7 +568,11 @@ impl<'a> Response<'a> {
         }
         let v = m - o;
         let density = &reference.densities[0];
-        if density.shape() != (m, m) || density.iter().any(|z| z.im.abs() > 1e-12) {
+        if density.shape() != (m, m)
+            || density
+                .iter()
+                .any(|z| z.im.mag() > raised_tolerance::<R>(1e-12, 16))
+        {
             return Err(invalid(
                 "linear response needs a real restricted density matrix",
             ));
@@ -511,9 +611,15 @@ impl<'a> Response<'a> {
             partition_stationary_real(&fock, &density.map(|z| z.re), o, "its")?;
         let energies_ref = &energies;
         let min_gap = (0..o)
-            .flat_map(|i| (o..m).map(move |a| (energies_ref[a] - energies_ref[i]).abs()))
-            .fold(f64::INFINITY, f64::min);
-        if min_gap <= 1e-6 {
+            .flat_map(|i| (o..m).map(move |a| (energies_ref[a] - energies_ref[i]).mag()))
+            .fold(R::constant(f64::INFINITY), |least, gap| {
+                if gap < least {
+                    gap
+                } else {
+                    least
+                }
+            });
+        if min_gap <= raised_tolerance::<R>(1e-6, 64) {
             return Err(invalid(
                 "linear response needs a gap between the occupied and empty orbitals of the \
                  reference",
@@ -537,7 +643,7 @@ impl<'a> Response<'a> {
             xc: None,
             factors: None,
             factor_coulomb: false,
-            exchange: 0.,
+            exchange: R::ZERO,
             polarization: None,
             meta: None,
             hubbard: None,
@@ -555,12 +661,12 @@ impl<'a> Response<'a> {
                 response.poisson = singlet;
                 if singlet {
                     if let Some(paw) = paw {
-                        let co = response.orbitals.columns(0, o).into_owned();
-                        let cv = response.orbitals.columns(o, v).into_owned();
+                        let co = widened(&response.orbitals.columns(0, o).into_owned());
+                        let cv = widened(&response.orbitals.columns(o, v).into_owned());
                         response.pairs = paw
                             .pairs
                             .iter()
-                            .map(|(w, b)| (w, b.block(&co, &cv)))
+                            .map(|(w, b)| (w, rounded(b.block(&co, &cv))))
                             .collect();
                     }
                 }
@@ -625,10 +731,11 @@ impl<'a> Response<'a> {
                         let _memory = ctx.reserve(reserve)?;
                         response.factors =
                             Some(Factors::new(&screening.eri, &response.orbitals, o, true)?);
-                        response.exchange = screening.fraction;
+                        response.exchange = R::constant(screening.fraction);
                         if !singlet {
                             if let Some(terms) = screening.spin.as_ref() {
-                                let d = density.map(|z| z.re);
+                                // The spheres' polarization functional is held in float64.
+                                let d = density.map(|z| z.re.report());
                                 response.polarization =
                                     Some(terms.polarization_kernel(ctx, &d, &d)?);
                             }
@@ -638,12 +745,12 @@ impl<'a> Response<'a> {
             }
             (None, _) => {
                 let exchange = coupling == realtime::Kernel::Adiabatic;
-                let eri = integrals.eri()?;
+                let eri = R::whole_eri(integrals)?;
                 let reserve = product(&[eri.m(), eri.m(), 8, 4])?;
                 let _memory = ctx.reserve(reserve)?;
                 response.factors = Some(Factors::new(&eri, &response.orbitals, o, exchange)?);
                 response.factor_coulomb = true;
-                response.exchange = if exchange { 1. } else { 0. };
+                response.exchange = if exchange { R::ONE } else { R::ZERO };
             }
             _ => return Err(invalid("a Kohn-Sham reference returned no grid fields")),
         }
@@ -659,31 +766,31 @@ impl<'a> Response<'a> {
         self.v
     }
     /// Canonical orbitals of the reference in the orthonormal frame (columns, ascending energy).
-    pub fn orbitals(&self) -> &DMatrix<f64> {
+    pub fn orbitals(&self) -> &DMatrix<R> {
         &self.orbitals
     }
-    pub fn orbital_energies(&self) -> &[f64] {
+    pub fn orbital_energies(&self) -> &[R] {
         &self.energies
     }
     /// `e_a - e_i`, index `i * v + a`.
-    pub fn delta(&self) -> &[f64] {
+    pub fn delta(&self) -> &[R] {
         &self.delta
     }
     pub fn spin(&self) -> Spin {
         self.spin
     }
     /// The trial vector `y` (index `i * v + a`) as an occupied x virtual matrix.
-    pub fn matrix(&self, y: &[f64]) -> DMatrix<f64> {
+    pub fn matrix(&self, y: &[R]) -> DMatrix<R> {
         DMatrix::from_row_slice(self.o, self.v, y)
     }
-    fn flat(&self, k: &DMatrix<f64>) -> Vec<f64> {
+    fn flat(&self, k: &DMatrix<R>) -> Vec<R> {
         (0..self.o)
             .flat_map(|i| (0..self.v).map(move |a| (i, a)))
             .map(|(i, a)| k[(i, a)])
             .collect()
     }
     /// `<i| F1[dD_sym(y)] |a>` of every column: `(A + B) y - (e_a - e_i) y`.
-    pub fn symmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    pub fn symmetric_kernel(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let count = block.ncols();
         let mut out = DMatrix::zeros(self.dimension(), count);
         if block.nrows() != self.dimension() {
@@ -692,10 +799,10 @@ impl<'a> Response<'a> {
             ));
         }
         let singlet = self.spin == Spin::Singlet;
-        let ys: Vec<DMatrix<f64>> = (0..count)
+        let ys: Vec<DMatrix<R>> = (0..count)
             .map(|c| self.matrix(block.column(c).as_slice()))
             .collect();
-        let mut kernels: Vec<DMatrix<f64>> = vec![DMatrix::zeros(self.o, self.v); count];
+        let mut kernels: Vec<DMatrix<R>> = vec![DMatrix::zeros(self.o, self.v); count];
         if self.samples.is_some() {
             let grid = self.lanes.columns(
                 self.integrals,
@@ -711,15 +818,15 @@ impl<'a> Response<'a> {
         for (k, y) in kernels.iter_mut().zip(&ys) {
             if singlet {
                 for (w, b) in &self.pairs {
-                    *k += b * (4. * w * b.dot(y));
+                    *k += b * (R::constant(4. * w) * b.dot(y));
                 }
             }
             if let Some(factors) = &self.factors {
                 if singlet && self.factor_coulomb {
-                    *k += factors.coulomb(y) * 4.;
+                    *k += factors.coulomb(y) * R::constant(4.);
                 }
-                if self.exchange != 0. {
-                    *k -= factors.exchange(y, 1.) * self.exchange;
+                if self.exchange != R::ZERO {
+                    *k -= factors.exchange(y, R::ONE) * self.exchange;
                 }
             }
             if let Some(hubbard) = &self.hubbard {
@@ -732,9 +839,9 @@ impl<'a> Response<'a> {
                 let c = &self.orbitals;
                 let (co, cv) = (c.columns(0, self.o), c.columns(self.o, self.v));
                 let change = co * y * cv.transpose();
-                let change = &change + change.transpose();
+                let change = widened(&(&change + change.transpose()));
                 let [up, _] = kernels.apply(&change, &(-&change))?;
-                *k -= co.transpose() * up * cv * self.exchange;
+                *k -= co.transpose() * rounded::<R>(up) * cv * self.exchange;
             }
         }
         let pairs = self.o * self.v;
@@ -750,7 +857,7 @@ impl<'a> Response<'a> {
             if singlet && self.factor_coulomb {
                 self.products.add(count * 2 * pairs * factor_count);
             }
-            if self.exchange != 0. {
+            if self.exchange != R::ZERO {
                 self.products
                     .add(count * exchange_products(factor_count, pairs, self.o, self.v));
             }
@@ -761,17 +868,17 @@ impl<'a> Response<'a> {
         Ok(out)
     }
     /// `<i| F1[dD_anti(y)] |a>` of every column: `(A - B) y - (e_a - e_i) y`.
-    pub fn antisymmetric_kernel(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    pub fn antisymmetric_kernel(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
         if block.nrows() != self.dimension() {
             return Err(invalid(
                 "a trial block does not match the response dimension",
             ));
         }
-        if let (Some(factors), true) = (&self.factors, self.exchange != 0.) {
+        if let (Some(factors), true) = (&self.factors, self.exchange != R::ZERO) {
             for c in 0..block.ncols() {
                 let y = self.matrix(block.column(c).as_slice());
-                let k = factors.exchange(&y, -1.) * -self.exchange;
+                let k = factors.exchange(&y, -R::ONE) * -self.exchange;
                 out.set_column(c, &nalgebra::DVector::from_vec(self.flat(&k)));
             }
             self.products.add(
@@ -804,7 +911,7 @@ impl<'a> Response<'a> {
                     self.o,
                     &y,
                     &weights.as_slice()[..n],
-                    self.integrals.grid.index.dv(),
+                    R::constant(self.integrals.grid.index.dv()),
                 )?;
                 let column = nalgebra::DVector::from_vec(self.flat(&k));
                 let total = out.column(c) + column;
@@ -821,7 +928,7 @@ impl<'a> Response<'a> {
         }
     }
     /// `(A + B) block`.
-    pub fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    pub fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
@@ -829,7 +936,7 @@ impl<'a> Response<'a> {
         ))
     }
     /// `(A - B) block`.
-    pub fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    pub fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
@@ -837,17 +944,17 @@ impl<'a> Response<'a> {
         ))
     }
     /// `A block` (the Tamm-Dancoff operator).
-    pub fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    pub fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let symmetric = self.symmetric_kernel(block)?;
         let antisymmetric = self.antisymmetric_kernel(block)?;
         Ok(super::with_gaps(
             &self.delta,
             block,
-            (symmetric + antisymmetric) * 0.5,
+            (symmetric + antisymmetric) * R::constant(0.5),
         ))
     }
     /// The kernel terms of the shared grid pipeline (`super::lane`).
-    fn kernels(&self) -> Kernels<'_> {
+    fn kernels(&self) -> Kernels<'_, R> {
         Kernels {
             xc: self.xc.as_ref(),
             meta: self.meta.as_ref().map(|(kernel, _, _)| kernel),
@@ -855,16 +962,16 @@ impl<'a> Response<'a> {
         }
     }
     /// The sign of the second spin's change: equal (singlet) or opposite (triplet).
-    fn sign(&self) -> f64 {
+    fn sign(&self) -> R {
         if self.spin == Spin::Singlet {
-            1.
+            R::ONE
         } else {
-            -1.
+            -R::ONE
         }
     }
     /// The grid part of the kernel of one trial matrix: Hartree and XC, the shared pipeline on
     /// the spin changes `(d, +-d)`.
-    fn grid_kernel(&self, y: &DMatrix<f64>, lane: &mut GridLane) -> Result<DMatrix<f64>> {
+    fn grid_kernel(&self, y: &DMatrix<R>, lane: &mut GridLane<R>) -> Result<DMatrix<R>> {
         if self.meta.is_some() {
             return self.meta_grid_kernel(y, lane);
         }
@@ -873,14 +980,14 @@ impl<'a> Response<'a> {
         let (up, down) = lane.densities.as_mut_slice().split_at_mut(n);
         self.density(y, up)?;
         for (d, u) in down.iter_mut().zip(up.iter()) {
-            *d = sign * u;
+            *d = sign * *u;
         }
         lane.potential(self.integrals, &self.kernels())?;
         self.elements(&lane.potentials.as_slice()[..n])
     }
     /// The grid part of the kernel of one trial matrix for r2SCAN: Hartree and the meta-GGA
     /// kernel of the density, gradient and kinetic-density changes (`super::meta`).
-    fn meta_grid_kernel(&self, y: &DMatrix<f64>, lane: &mut GridLane) -> Result<DMatrix<f64>> {
+    fn meta_grid_kernel(&self, y: &DMatrix<R>, lane: &mut GridLane<R>) -> Result<DMatrix<R>> {
         let grid = &self.integrals.grid;
         let n = grid.index.points();
         let m = self.o + self.v;
@@ -914,7 +1021,7 @@ impl<'a> Response<'a> {
             )?;
             let sign = self.sign();
             for (d, u) in down.iter_mut().zip(up.iter()) {
-                *d = sign * u;
+                *d = sign * *u;
             }
             let g = d_gradient.as_mut_slice();
             for k in 0..3 * n {
@@ -941,11 +1048,11 @@ impl<'a> Response<'a> {
             &lane.potentials.as_slice()[..n],
             &tau_out.as_slice()[..n],
             &flux.as_slice()[..3 * n],
-            grid.index.dv(),
+            R::constant(grid.index.dv()),
         )
     }
     /// `dn(r) = 2 sum_ia y_ia phi_i(r) phi_a(r)`, the density change of one spin.
-    pub(super) fn density(&self, y: &DMatrix<f64>, out: &mut [f64]) -> Result<()> {
+    pub(super) fn density(&self, y: &DMatrix<R>, out: &mut [R]) -> Result<()> {
         let samples = self
             .samples
             .as_ref()
@@ -961,37 +1068,44 @@ impl<'a> Response<'a> {
         )
     }
     /// `<i| w |a> = dv sum_r phi_i(r) w(r) phi_a(r)` of a local potential `w`.
-    fn elements(&self, potential: &[f64]) -> Result<DMatrix<f64>> {
+    fn elements(&self, potential: &[R]) -> Result<DMatrix<R>> {
         let samples = self
             .samples
             .as_ref()
             .ok_or_else(|| invalid("this response has no orbital samples"))?
             .as_slice();
         let grid = &self.integrals.grid.index;
-        local_elements(samples, grid.points(), self.o, self.v, potential, grid.dv())
+        local_elements(
+            samples,
+            grid.points(),
+            self.o,
+            self.v,
+            potential,
+            R::constant(grid.dv()),
+        )
     }
 }
 
-impl super::Operator for Response<'_> {
+impl<R: MolecularReal> super::Operator<R> for Response<'_, R> {
     fn dimension(&self) -> usize {
         Response::dimension(self)
     }
-    fn delta(&self) -> &[f64] {
+    fn delta(&self) -> &[R] {
         Response::delta(self)
     }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Response::sum(self, block)
     }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Response::difference(self, block)
     }
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Response::resonant(self, block)
     }
     fn spin(&self) -> Spin {
         self.spin
     }
-    fn frames(&self) -> Vec<super::blocks::Frame<'_>> {
+    fn frames(&self) -> Vec<super::blocks::Frame<'_, R>> {
         vec![super::blocks::Frame {
             orbitals: &self.orbitals,
             occupied: self.o,
@@ -1009,9 +1123,9 @@ impl super::Operator for Response<'_> {
     }
 }
 
-impl<'a> Group for Response<'a> {
+impl<'a, R: MolecularReal> Group<R> for Response<'a, R> {
     type View<'s>
-        = ResponseView<'s, 'a>
+        = ResponseView<'s, 'a, R>
     where
         Self: 's;
     fn view<'s>(&'s self, members: &[usize]) -> Result<Self::View<'s>> {
@@ -1030,7 +1144,7 @@ impl<'a> Group for Response<'a> {
         if self.polarization.is_some() {
             return refuse("spin-polarization of a screened hybrid");
         }
-        if self.factors.is_some() && !self.factor_coulomb && self.exchange != 0. {
+        if self.factors.is_some() && !self.factor_coulomb && self.exchange != R::ZERO {
             return refuse("screened-hybrid exchange");
         }
         // Checked once here: a view's applications return plain vectors and cannot refuse, so a
@@ -1046,7 +1160,7 @@ impl<'a> Group for Response<'a> {
             selection: Selection::new(self.o, self.v, members.iter().copied()),
         })
     }
-    fn grid(&self) -> Option<GridUse<'_>> {
+    fn grid(&self) -> Option<GridUse<'_, R>> {
         self.samples.as_ref().map(|_| GridUse {
             integrals: self.integrals,
             poisson: self.poisson,
@@ -1060,21 +1174,22 @@ impl<'a> Group for Response<'a> {
 /// The closed-shell response kernel over the orbital pairs of one irrep's transitions: the same
 /// terms as [`Response`], each over only those pairs (`super::restricted`), on vectors of their
 /// number.
-pub struct ResponseView<'s, 'a> {
-    parent: &'s Response<'a>,
+pub struct ResponseView<'s, 'a, R: MolecularReal = f64> {
+    parent: &'s Response<'a, R>,
     selection: Selection,
 }
 
-impl View for ResponseView<'_, '_> {
-    fn symmetric(&self, y: &[f64]) -> Vec<f64> {
+impl<R: MolecularReal> View<R> for ResponseView<'_, '_, R> {
+    fn symmetric(&self, y: &[R]) -> Vec<R> {
         let (p, selection) = (self.parent, &self.selection);
         let size = selection.pairs.len();
         let singlet = p.spin == Spin::Singlet;
-        let mut k = vec![0.; size];
+        let mut k = vec![R::ZERO; size];
+        let four = R::constant(4.);
         if singlet {
             for (w, b) in &p.pairs {
                 let moment = contract(b, selection, y);
-                spread(b, selection, 4. * w * moment, &mut k);
+                spread(b, selection, R::constant(4. * w) * moment, &mut k);
             }
             p.products.add(2 * size * p.pairs.len());
         }
@@ -1082,12 +1197,12 @@ impl View for ResponseView<'_, '_> {
             let factor_count = factors.weights.len();
             if singlet && p.factor_coulomb {
                 for (l, &w) in factors.ov.iter().zip(&factors.weights) {
-                    spread(l, selection, 4. * w * contract(l, selection, y), &mut k);
+                    spread(l, selection, four * w * contract(l, selection, y), &mut k);
                 }
                 p.products.add(2 * size * factor_count);
             }
-            if p.exchange != 0. {
-                for (x, e) in k.iter_mut().zip(factors.exchange_on(selection, y, 1.)) {
+            if p.exchange != R::ZERO {
+                for (x, e) in k.iter_mut().zip(factors.exchange_on(selection, y, R::ONE)) {
                     *x -= e * p.exchange;
                 }
                 p.products.add(exchange_products(
@@ -1100,11 +1215,14 @@ impl View for ResponseView<'_, '_> {
         }
         k
     }
-    fn antisymmetric(&self, y: &[f64]) -> Vec<f64> {
+    fn antisymmetric(&self, y: &[R]) -> Vec<R> {
         let (p, selection) = (self.parent, &self.selection);
-        let mut out = vec![0.; selection.pairs.len()];
-        if let (Some(factors), true) = (&p.factors, p.exchange != 0.) {
-            for (x, e) in out.iter_mut().zip(factors.exchange_on(selection, y, -1.)) {
+        let mut out = vec![R::ZERO; selection.pairs.len()];
+        if let (Some(factors), true) = (&p.factors, p.exchange != R::ZERO) {
+            for (x, e) in out
+                .iter_mut()
+                .zip(factors.exchange_on(selection, y, -R::ONE))
+            {
                 *x = e * -p.exchange;
             }
             p.products.add(exchange_products(
@@ -1116,7 +1234,7 @@ impl View for ResponseView<'_, '_> {
         }
         out
     }
-    fn put_density(&self, y: &[f64], densities: &mut [f64]) -> Result<()> {
+    fn put_density(&self, y: &[R], densities: &mut [R]) -> Result<()> {
         let p = self.parent;
         let samples = p
             .samples
@@ -1128,7 +1246,7 @@ impl View for ResponseView<'_, '_> {
         p.products.add(self.selection.pairs.len() * n);
         Ok(())
     }
-    fn take_elements(&self, potentials: &[f64]) -> Result<Vec<f64>> {
+    fn take_elements(&self, potentials: &[R]) -> Result<Vec<R>> {
         let p = self.parent;
         let samples = p
             .samples
@@ -1144,32 +1262,33 @@ impl View for ResponseView<'_, '_> {
             p.o,
             &self.selection,
             &potentials[..n],
-            grid.dv(),
+            R::constant(grid.dv()),
         )
     }
 }
 
 /// `dn(r) = 2 sum_ia y_ia phi_i(r) phi_a(r)` of one spin, from the orbital samples
 /// `[orbital][point]` of `n` points (occupied first).
-pub(super) fn pair_density(
-    samples: &[f64],
+pub(super) fn pair_density<R: MolecularReal>(
+    samples: &[R],
     n: usize,
     o: usize,
     v: usize,
-    y: &DMatrix<f64>,
-    out: &mut [f64],
+    y: &DMatrix<R>,
+    out: &mut [R],
 ) -> Result<()> {
     if out.len() != n || y.shape() != (o, v) {
         return Err(invalid("a transition density does not match the grid"));
     }
     let yt = y.transpose();
+    let two = R::constant(2.);
     for start in (0..n).step_by(BLOCK) {
         let count = BLOCK.min(n - start);
         let po = view(samples, start, count, o, n);
         let pv = view(samples, o * n + start, count, v, n);
         let t = pv * &yt;
         for i in 0..count {
-            out[start + i] = 2. * (0..o).map(|j| po[(i, j)] * t[(i, j)]).sum::<f64>();
+            out[start + i] = two * (0..o).map(|j| po[(i, j)] * t[(i, j)]).sum::<R>();
         }
     }
     Ok(())
@@ -1177,14 +1296,14 @@ pub(super) fn pair_density(
 
 /// `<i| w |a> = dv sum_r phi_i(r) w(r) phi_a(r)` of a local potential `w`, from the orbital
 /// samples `[orbital][point]` of `n` points (occupied first).
-pub(super) fn local_elements(
-    samples: &[f64],
+pub(super) fn local_elements<R: MolecularReal>(
+    samples: &[R],
     n: usize,
     o: usize,
     v: usize,
-    potential: &[f64],
-    dv: f64,
-) -> Result<DMatrix<f64>> {
+    potential: &[R],
+    dv: R,
+) -> Result<DMatrix<R>> {
     let mut out = DMatrix::zeros(o, v);
     for start in (0..n).step_by(BLOCK) {
         let count = BLOCK.min(n - start);
@@ -1196,13 +1315,13 @@ pub(super) fn local_elements(
     Ok(out * dv)
 }
 
-pub(super) fn view(
-    samples: &[f64],
+pub(super) fn view<R: MolecularReal>(
+    samples: &[R],
     offset: usize,
     rows: usize,
     columns: usize,
     leading: usize,
-) -> DMatrixView<'_, f64> {
+) -> DMatrixView<'_, R> {
     DMatrixView::from_slice_with_strides_generic(
         &samples[offset..],
         Dyn(rows),
@@ -1213,15 +1332,15 @@ pub(super) fn view(
 }
 
 /// The canonical orbitals on the grid, `[orbital][point]`.
-pub(super) fn mo_samples(
-    integrals: &MolecularIntegrals,
-    orbitals: &DMatrix<f64>,
-) -> Result<Buffer<f64>> {
+pub(super) fn mo_samples<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    orbitals: &DMatrix<R>,
+) -> Result<Buffer<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let n = integrals.grid.index.points();
-    let mut out = ctx.allocate::<f64>(product(&[n, m])?)?;
-    let mut blocks = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
+    let mut out = ctx.allocate::<R>(product(&[n, m])?)?;
+    let mut blocks = SampleBlocks::<R>::new_in(ctx, &integrals.orthonormal_samples, m, n)?;
     let stride = blocks.stride();
     for start in (0..n).step_by(stride) {
         let count = blocks.load(start)?;

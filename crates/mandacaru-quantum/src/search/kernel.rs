@@ -9,7 +9,9 @@
 //! weights; both are taken explicitly, so a learned proposal can supply them. The weights of the
 //! positional prior depend on the length alone, so the reverse move's probability is exact and the
 //! Metropolis-Hastings test stays exact.
-use mandacaru_math::{product, random::Rng, Context, Error, Reservation, Result};
+use mandacaru_math::{
+    product, random::Rng, running_sum, Context, Error, Real, Reservation, Result,
+};
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
@@ -53,16 +55,16 @@ impl Action {
         }
         result
     }
-    pub fn transfer(self, parameters: &[f64], inherit: bool) -> Vec<f64> {
+    pub fn transfer<T: Real>(self, parameters: &[T], inherit: bool) -> Vec<T> {
         let mut result = parameters.to_vec();
         match self.kind {
-            Move::Insert => result.insert(self.position, 0.),
+            Move::Insert => result.insert(self.position, T::ZERO),
             Move::Delete => {
                 result.remove(self.position);
             }
             Move::Replace => {
                 if !inherit {
-                    result[self.position] = 0.;
+                    result[self.position] = T::ZERO;
                 }
             }
         }
@@ -93,8 +95,8 @@ impl Action {
         }
     }
 }
-pub struct Actions {
-    pub items: Vec<(Action, f64)>,
+pub struct Actions<T: Real = f64> {
+    pub items: Vec<(Action, T)>,
     _memory: Reservation,
 }
 /// Bounded reversible Metropolis–Hastings proposal kernel over operator sequences $C \in \mathcal{P}^L$
@@ -120,19 +122,19 @@ pub struct Actions {
 ///     .unwrap();
 /// assert!(log_q.is_finite());
 /// ```
-pub struct Kernel {
+pub struct Kernel<T: Real = f64> {
     pub pool: usize,
     pub max_length: usize,
-    pub weights: [f64; 3],
+    pub weights: [T; 3],
 }
-impl Kernel {
-    pub fn new(pool: usize, max_length: usize, weights: [f64; 3]) -> Result<Self> {
+impl<T: Real> Kernel<T> {
+    pub fn new(pool: usize, max_length: usize, weights: [T; 3]) -> Result<Self> {
         if pool == 0
             || max_length == 0
-            || weights.iter().any(|w| !w.is_finite() || *w < 0.)
-            || !weights.iter().sum::<f64>().is_finite()
-            || weights[0] <= 0.
-            || weights[1] <= 0.
+            || weights.iter().any(|w| !w.is_finite_value() || *w < T::ZERO)
+            || !running_sum(weights.iter().copied()).is_finite_value()
+            || weights[0] <= T::ZERO
+            || weights[1] <= T::ZERO
         {
             return Err(invalid("architecture search needs a nonempty pool, positive length bound, and reversible insertion/deletion weights"));
         }
@@ -145,32 +147,36 @@ impl Kernel {
     /// The probability mass of each move kind at a sequence of `length` operators: its weight over
     /// the weights of the kinds that are possible there (insertion needs room, deletion a
     /// nonempty sequence, replacement a nonempty sequence and a second operator).
-    fn masses(&self, length: usize) -> [f64; 3] {
+    fn masses(&self, length: usize) -> [T; 3] {
         let valid = [
             length < self.max_length,
             length > 0,
             length > 0 && self.pool > 1,
         ];
-        let normalization = self
-            .weights
-            .iter()
-            .zip(valid)
-            .filter(|(_, v)| *v)
-            .map(|(w, _)| w)
-            .sum::<f64>();
+        let normalization = running_sum(
+            self.weights
+                .iter()
+                .zip(valid)
+                .filter(|(_, v)| *v)
+                .map(|(w, _)| *w),
+        );
         let mass = |kind: Move| {
             if valid[kind.index()] {
                 self.weights[kind.index()] / normalization
             } else {
-                0.
+                T::ZERO
             }
         };
         [mass(Move::Insert), mass(Move::Delete), mass(Move::Replace)]
     }
-    fn check_removal(&self, length: usize, removal: &[f64]) -> Result<()> {
+    fn check_removal(&self, length: usize, removal: &[T]) -> Result<()> {
         if removal.len() != length
-            || removal.iter().any(|p| !p.is_finite() || *p <= 0.)
-            || (length > 0 && (removal.iter().sum::<f64>() - 1.).abs() > 1e-9)
+            || removal
+                .iter()
+                .any(|p| !p.is_finite_value() || *p <= T::ZERO)
+            || (length > 0
+                && (running_sum(removal.iter().copied()) - T::ONE).mag()
+                    > T::NORMALIZATION_TOLERANCE)
         {
             return Err(invalid(
                 "removal weights must be positive, normalized and one per operator",
@@ -178,10 +184,12 @@ impl Kernel {
         }
         Ok(())
     }
-    fn check_insertion(&self, length: usize, insertion: &[f64]) -> Result<()> {
+    fn check_insertion(&self, length: usize, insertion: &[T]) -> Result<()> {
         if insertion.len() != length + 1
-            || insertion.iter().any(|p| !p.is_finite() || *p <= 0.)
-            || (insertion.iter().sum::<f64>() - 1.).abs() > 1e-9
+            || insertion
+                .iter()
+                .any(|p| !p.is_finite_value() || *p <= T::ZERO)
+            || (running_sum(insertion.iter().copied()) - T::ONE).mag() > T::NORMALIZATION_TOLERANCE
         {
             return Err(invalid(
                 "insertion weights must be positive, normalized and one per slot",
@@ -197,10 +205,13 @@ impl Kernel {
         }
         Ok(())
     }
-    fn check_probabilities(&self, probabilities: &[f64]) -> Result<()> {
+    fn check_probabilities(&self, probabilities: &[T]) -> Result<()> {
         if probabilities.len() != self.pool
-            || probabilities.iter().any(|p| !p.is_finite() || *p <= 0.)
-            || (probabilities.iter().sum::<f64>() - 1.).abs() > 1e-9
+            || probabilities
+                .iter()
+                .any(|p| !p.is_finite_value() || *p <= T::ZERO)
+            || (running_sum(probabilities.iter().copied()) - T::ONE).mag()
+                > T::NORMALIZATION_TOLERANCE
         {
             return Err(invalid(
                 "architecture indices and positive normalized proposal weights must match the pool",
@@ -212,10 +223,10 @@ impl Kernel {
         &self,
         context: &Context,
         source: &[usize],
-        probabilities: &[f64],
-        insertion: &[f64],
-        removal: &[f64],
-    ) -> Result<Actions> {
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
+    ) -> Result<Actions<T>> {
         let length = source.len();
         self.check_insertion(length, insertion)?;
         self.check_removal(length, removal)?;
@@ -228,7 +239,7 @@ impl Kernel {
             .ok_or(Error::Overflow)?;
         let memory = context.reserve(product(&[capacity, 64])?)?;
         let mut items = Vec::with_capacity(capacity);
-        if mass(Move::Insert) > 0. {
+        if mass(Move::Insert) > T::ZERO {
             for position in 0..=length {
                 for (operator, &p) in probabilities.iter().enumerate() {
                     items.push((
@@ -242,7 +253,7 @@ impl Kernel {
                 }
             }
         }
-        if mass(Move::Delete) > 0. {
+        if mass(Move::Delete) > T::ZERO {
             for position in 0..length {
                 items.push((
                     Action {
@@ -254,14 +265,15 @@ impl Kernel {
                 ));
             }
         }
-        if mass(Move::Replace) > 0. {
+        if mass(Move::Replace) > T::ZERO {
             for (position, &current) in source.iter().enumerate() {
-                let remaining = probabilities
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != current)
-                    .map(|(_, p)| p)
-                    .sum::<f64>();
+                let remaining = running_sum(
+                    probabilities
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != current)
+                        .map(|(_, p)| *p),
+                );
                 for (operator, &p) in probabilities
                     .iter()
                     .enumerate()
@@ -287,16 +299,16 @@ impl Kernel {
         &self,
         context: &Context,
         source: &[usize],
-        probabilities: &[f64],
-        insertion: &[f64],
-        removal: &[f64],
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
         random: &mut Rng,
     ) -> Result<Action> {
         let actions = self.actions(context, source, probabilities, insertion, removal)?;
-        let mut draw = random.uniform();
+        let mut draw = T::constant(random.uniform());
         for (action, p) in &actions.items {
-            draw -= p;
-            if draw < 0. {
+            draw -= *p;
+            if draw < T::ZERO {
                 return Ok(*action);
             }
         }
@@ -311,18 +323,18 @@ impl Kernel {
         context: &Context,
         target: &[usize],
         source: &[usize],
-        probabilities: &[f64],
-        insertion: &[f64],
-        removal: &[f64],
-    ) -> Result<f64> {
-        Ok(self
-            .actions(context, source, probabilities, insertion, removal)?
-            .items
-            .iter()
-            .filter(|(a, _)| a.matches(source, target))
-            .map(|(_, p)| p)
-            .sum::<f64>()
-            .ln())
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
+    ) -> Result<T> {
+        Ok(running_sum(
+            self.actions(context, source, probabilities, insertion, removal)?
+                .items
+                .iter()
+                .filter(|(a, _)| a.matches(source, target))
+                .map(|(_, p)| *p),
+        )
+        .ln())
     }
     /// [`Self::log_q`] for the one move kind that connects `source` to `target`, reading only the
     /// weights of that kind: an insertion reads the operator `probabilities` and the `insertion`
@@ -335,10 +347,10 @@ impl Kernel {
         &self,
         target: &[usize],
         source: &[usize],
-        probabilities: Option<&[f64]>,
-        insertion: Option<&[f64]>,
-        removal: Option<&[f64]>,
-    ) -> Result<f64> {
+        probabilities: Option<&[T]>,
+        insertion: Option<&[T]>,
+        removal: Option<&[T]>,
+    ) -> Result<T> {
         let length = source.len();
         self.check_sequence(source)?;
         let missing = |what: &str| {
@@ -360,7 +372,8 @@ impl Kernel {
                         position,
                         operator,
                     };
-                    if masses[0] > 0. && operator < self.pool && action.matches(source, target) {
+                    if masses[0] > T::ZERO && operator < self.pool && action.matches(source, target)
+                    {
                         terms.push(masses[0] * probabilities[operator] * insertion[position]);
                     }
                 }
@@ -374,7 +387,7 @@ impl Kernel {
                     position,
                     operator: 0,
                 };
-                if masses[1] > 0. && action.matches(source, target) {
+                if masses[1] > T::ZERO && action.matches(source, target) {
                     terms.push(masses[1] * removal[position]);
                 }
             }
@@ -390,22 +403,23 @@ impl Kernel {
                     position,
                     operator,
                 };
-                if masses[2] > 0.
+                if masses[2] > T::ZERO
                     && operator != current
                     && operator < self.pool
                     && action.matches(source, target)
                 {
-                    let remaining = probabilities
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != current)
-                        .map(|(_, p)| p)
-                        .sum::<f64>();
+                    let remaining = running_sum(
+                        probabilities
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != current)
+                            .map(|(_, p)| *p),
+                    );
                     terms.push(masses[2] * removal[position] * probabilities[operator] / remaining);
                 }
             }
         }
-        Ok(terms.iter().sum::<f64>().ln())
+        Ok(running_sum(terms.iter().copied()).ln())
     }
 }
 /// The positional weights of a sequence of `length` operators. Position $i = 1, \dots, L$ has
@@ -418,22 +432,22 @@ impl Kernel {
 /// computed as $\exp(-(I_i - I_L) / \tau_p)$ over their sum, the same ratios without the
 /// underflow of a small $\tau_p$. An empty sequence has no weights; a weight that underflows to
 /// zero is an error, since the reverse move would lose its support.
-pub fn position_weights(length: usize, position_temperature: f64) -> Result<Vec<f64>> {
-    if !position_temperature.is_finite() || position_temperature <= 0. {
+pub fn position_weights<T: Real>(length: usize, position_temperature: T) -> Result<Vec<T>> {
+    if !position_temperature.is_finite_value() || position_temperature <= T::ZERO {
         return Err(invalid(
             "position weights need a positive finite position temperature",
         ));
     }
-    let length_f = length as f64;
-    let mut weights: Vec<f64> = (1..=length)
-        .map(|i| (-((length - i) as f64 / length_f) / position_temperature).exp())
+    let length_f = T::constant(length as f64);
+    let mut weights: Vec<T> = (1..=length)
+        .map(|i| (-(T::constant((length - i) as f64) / length_f) / position_temperature).exp())
         .collect();
-    if weights.contains(&0.) {
+    if weights.contains(&T::ZERO) {
         return Err(invalid(
             "position temperature loses representable reverse support",
         ));
     }
-    let total = weights.iter().sum::<f64>();
+    let total = running_sum(weights.iter().copied());
     for w in &mut weights {
         *w /= total;
     }
@@ -442,8 +456,11 @@ pub fn position_weights(length: usize, position_temperature: f64) -> Result<Vec<
 /// Operator insertion proposal distribution:
 /// $p_\mu \propto \exp\!\big((|g_\mu| / \max_\nu |g_\nu| - 1) / \tau\big)$ (uniform when every
 /// pool gradient is zero).
-pub fn softmax(gradients: &[f64], temperature: f64) -> Result<Vec<f64>> {
-    if !temperature.is_finite() || temperature <= 0. || gradients.iter().any(|g| !g.is_finite()) {
+pub fn softmax<T: Real>(gradients: &[T], temperature: T) -> Result<Vec<T>> {
+    if !temperature.is_finite_value()
+        || temperature <= T::ZERO
+        || gradients.iter().any(|g| !g.is_finite_value())
+    {
         return Err(invalid(
             "gradient softmax needs finite gradients and positive temperature",
         ));
@@ -451,20 +468,26 @@ pub fn softmax(gradients: &[f64], temperature: f64) -> Result<Vec<f64>> {
     if gradients.is_empty() {
         return Ok(vec![]);
     }
-    let scale = gradients.iter().map(|g| g.abs()).fold(0., f64::max);
-    if scale == 0. {
-        return Ok(vec![1. / gradients.len() as f64; gradients.len()]);
+    let scale = gradients
+        .iter()
+        .map(|g| g.mag())
+        .fold(T::ZERO, |most, g| if g > most { g } else { most });
+    if scale == T::ZERO {
+        return Ok(vec![
+            T::ONE / T::constant(gradients.len() as f64);
+            gradients.len()
+        ]);
     }
     let mut weights: Vec<_> = gradients
         .iter()
-        .map(|g| ((g.abs() / scale - 1.) / temperature).exp())
+        .map(|g| ((g.mag() / scale - T::ONE) / temperature).exp())
         .collect();
-    if weights.contains(&0.) {
+    if weights.contains(&T::ZERO) {
         return Err(invalid(
             "proposal temperature loses representable reverse support",
         ));
     }
-    let total = weights.iter().sum::<f64>();
+    let total = running_sum(weights.iter().copied());
     for w in &mut weights {
         *w /= total;
     }
@@ -474,21 +497,22 @@ pub fn softmax(gradients: &[f64], temperature: f64) -> Result<Vec<f64>> {
 /// $\ln \alpha(C \to C') = -(F(C') - F(C)) / T + \ln q(C \mid C') - \ln q(C' \mid C)$.
 /// Returns $-\infty$ when `proposed` is non-finite or `reverse` has zero support, and handles
 /// the zero-temperature greedy limit ($T = 0$).
-pub fn log_acceptance(
-    temperature: f64,
-    current: f64,
-    proposed: f64,
-    forward: f64,
-    reverse: f64,
-) -> f64 {
-    if !proposed.is_finite() || reverse == f64::NEG_INFINITY {
-        return f64::NEG_INFINITY;
+pub fn log_acceptance<T: Real>(
+    temperature: T,
+    current: T,
+    proposed: T,
+    forward: T,
+    reverse: T,
+) -> T {
+    let infinity = T::constant(f64::INFINITY);
+    if !proposed.is_finite_value() || reverse == -infinity {
+        return -infinity;
     }
-    if temperature == 0. {
+    if temperature == T::ZERO {
         return if proposed < current {
-            f64::INFINITY
+            infinity
         } else if proposed > current {
-            f64::NEG_INFINITY
+            -infinity
         } else {
             reverse - forward
         };

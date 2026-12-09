@@ -5,9 +5,10 @@ use super::{
     factorized_measurement::FactorizedMeasurement, solver::Register, symmetries::PoolPruning,
     QuantumProblem, Space,
 };
-use mandacaru_algebra::{CrystalMomentum, Encoding, PointGroupKind};
+use mandacaru_algebra::{CrystalMomentum, Encoding, Operator, PointGroupKind, Scalar};
 use mandacaru_math::{storage::Precision, Context, Error, Result};
 use mandacaru_molecular::transform::Model;
+use std::any::Any;
 
 /// What the quantum layer builds from a molecular [`Model`].
 pub trait ModelProblem {
@@ -35,7 +36,41 @@ pub trait ModelProblem {
     /// precision, the pool, the factorized measurement, the crystal momentum (with the model's
     /// point symmetry), the tapering, the symmetry sector (the basis, built last and counted
     /// before it is listed: `ProblemOptions::symmetry_sector`) and the sparse matrix.
-    fn problem_with(&self, ctx: &Context, options: &ProblemOptions) -> Result<QuantumProblem>;
+    fn problem_with(&self, ctx: &Context, options: &ProblemOptions) -> Result<QuantumProblem> {
+        self.problem_with_as::<f64>(ctx, options)
+    }
+    /// [`Self::problem_with`] at the precision `T`, which `options.precision` must name: the
+    /// Hamiltonian of the model is formed from the model's float64 integrals and each Pauli
+    /// coefficient is rounded once into `T`, so a float32 problem holds no float64 from its
+    /// operator on.
+    fn problem_with_as<T: Scalar>(
+        &self,
+        ctx: &Context,
+        options: &ProblemOptions,
+    ) -> Result<QuantumProblem<T>>;
+    /// [`Self::problem_in`] at the precision `T`.
+    fn problem_in_as<T: Scalar>(
+        &self,
+        ctx: &Context,
+        mapping: &str,
+        space: Space,
+        dense: bool,
+        singles: bool,
+    ) -> Result<QuantumProblem<T>>;
+}
+
+/// The Hamiltonian of `model` as an operator over `T`: the model's float64 operator with every
+/// Pauli coefficient rounded once into `T` (the operator itself, unmoved, for float64).
+fn operator_as<T: Scalar>(model: &Model, ctx: &Context, mapping: &str) -> Result<Operator<T>> {
+    let wide = model.operator(ctx, mapping)?;
+    let any: Box<dyn Any> = Box::new(wide);
+    match any.downcast::<Operator<T>>() {
+        Ok(same) => Ok(*same),
+        Err(other) => match other.downcast::<Operator>() {
+            Ok(wide) => wide.rounded(ctx),
+            Err(_) => unreachable!("the operator is over float64"),
+        },
+    }
 }
 
 impl ModelProblem for Model {
@@ -127,6 +162,16 @@ impl ModelProblem for Model {
         dense: bool,
         singles: bool,
     ) -> Result<QuantumProblem> {
+        self.problem_in_as::<f64>(ctx, mapping, space, dense, singles)
+    }
+    fn problem_in_as<T: Scalar>(
+        &self,
+        ctx: &Context,
+        mapping: &str,
+        space: Space,
+        dense: bool,
+        singles: bool,
+    ) -> Result<QuantumProblem<T>> {
         if self.spinor {
             if mapping == "parity_reduced" {
                 return Err(Error::Invalid(
@@ -134,27 +179,28 @@ impl ModelProblem for Model {
                 ));
             }
             let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
-            let h = self.operator(ctx, mapping)?;
+            let h = operator_as::<T>(self, ctx, mapping)?;
             // The characters of a spinor model, a molecule's or a crystal's, prune in
             // `problem_with`, which asks the method whether its pool stays whole: pruning them
             // here would prune the problem of every method, `problem` included.
             return QuantumProblem::spinor_in(ctx, encoding, h, space, dense, singles);
         }
         let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
-        let h = self.operator(ctx, mapping)?;
+        let h = operator_as::<T>(self, ctx, mapping)?;
         QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
     }
-    fn problem_with(&self, ctx: &Context, options: &ProblemOptions) -> Result<QuantumProblem> {
-        // The Hamiltonian of a model is formed by the molecular layer in float64 until
-        // `Model::operator` is generic over the precision: a float32 problem has no operator to
-        // be built from, and none is narrowed from a float64 one.
-        if options.precision == Precision::Float32 {
-            return Err(Error::Unsupported(
-                "a float32 quantum problem needs the model's Hamiltonian formed in float32 \
-                 (`Model::operator` generic over the precision), which the molecular layer does \
-                 not provide yet"
-                    .into(),
-            ));
+    fn problem_with_as<T: Scalar>(
+        &self,
+        ctx: &Context,
+        options: &ProblemOptions,
+    ) -> Result<QuantumProblem<T>> {
+        let precision = <T as mandacaru_math::Real>::PRECISION;
+        if options.precision != precision {
+            return Err(Error::Invalid(format!(
+                "the problem options ask for precision {} but the problem is built in {}",
+                options.precision.name(),
+                precision.name()
+            )));
         }
         if options.sparse && options.dense {
             return Err(Error::Invalid(
@@ -173,14 +219,13 @@ impl ModelProblem for Model {
             options.sector,
             options.symmetry_sector,
         )?;
-        let mut problem = self
-            .problem_in(
-                ctx,
-                &options.mapping,
-                space,
-                options.dense && !options.symmetry_sector,
-                options.include_singles,
-            )?;
+        let mut problem = self.problem_in_as::<T>(
+            ctx,
+            &options.mapping,
+            space,
+            options.dense && !options.symmetry_sector,
+            options.include_singles,
+        )?;
         // The model's own pool (the collinear fermionic one, or the spinor model's spin-orbit one)
         // stays as built; any other name replaces it, and a spinor model refuses the names that
         // keep the spin of an excitation.
@@ -244,9 +289,9 @@ impl ModelProblem for Model {
 /// lifted half turn or mirror are `+-i`, and the same routine prunes. A model without irreps
 /// (symmetry off, a crystal) is left to its own routes. With `whole_pool` (the method's reason to
 /// keep the pool whole) the pool stays whole and the record says why.
-fn prune_by_point_group(
+fn prune_by_point_group<T: Scalar>(
     model: &Model,
-    problem: &mut QuantumProblem,
+    problem: &mut QuantumProblem<T>,
     whole_pool: Option<&str>,
 ) -> Result<()> {
     let Some(irreps) = &model.orbital_irreps else {

@@ -231,7 +231,7 @@ fn mp2_known_amplitude_density_and_degenerate_rejection() {
     let ctx = context();
     {
         let result =
-            correlation::from_block(&ctx, &[0.2], &[-1., 1.], 1, &[1., 0., 0., 1.]).unwrap();
+            correlation::from_block::<f64>(&ctx, &[0.2], &[-1., 1.], 1, &[1., 0., 0., 1.]).unwrap();
         assert!((result.correlation_energy + 0.01).abs() < 1e-15);
         assert!((result.occupied_occupations.as_slice()[0] - 1.995).abs() < 1e-15);
         assert!((result.virtual_occupations.as_slice()[0] - 0.005).abs() < 1e-15);

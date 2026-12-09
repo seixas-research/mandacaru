@@ -26,7 +26,7 @@ def chain_calc():
                                    [3.7 * BOHR, 4.0 * BOHR, 4.0 * BOHR]],
                   cell=CELL, pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.4 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
+                           grid_spacing=0.8 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
                            parallelization={"threads": 2})
     atoms.get_potential_energy()
     return atoms.calc
@@ -226,7 +226,7 @@ def test_snapshot_loaded_crystal_supports_wannier_and_crpa_downfold(chain, tmp_p
                                    [3.7 * BOHR, 4.0 * BOHR, 4.0 * BOHR]],
                   cell=CELL, pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
-                           grid_spacing=0.4 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
+                           grid_spacing=0.8 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
                            save_crystal=snapshot_path, trace=False,
                            parallelization={"threads": 2})
     atoms.get_potential_energy()
@@ -249,7 +249,7 @@ def test_spinor_wannier_downfold_and_quantum_problem():
                   cell=CELL, pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda",
                            basis={"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "lda-fr"},
-                           grid_spacing=0.4 * BOHR,
+                           grid_spacing=0.8 * BOHR,
                            kpts={"size": (1, 1, 1), "gamma": True}, trace=False,
                            parallelization={"threads": 2})
     atoms.get_potential_energy()

@@ -1,19 +1,21 @@
 use super::*;
 
 /// Orbital gradients `[axis][orbital][point]`, stored in the calculation's
-/// precision. Each row is differentiated in float64 from the widened stored
-/// orbital and rounded once.
-pub(crate) fn orbital_gradients(integrals: &MolecularIntegrals) -> Result<RealSamples> {
+/// precision. Each row is differentiated in the scalar of the calculation from the stored
+/// orbital and stored.
+pub(crate) fn orbital_gradients<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<RealSamples> {
     let m = integrals.m();
     let n = integrals.grid.index.points();
     let ctx = &integrals.context;
     let mut gradients = RealSamples::zeros(ctx, integrals.precision(), product(&[3, m, n])?)?;
-    let mut phi = ctx.allocate::<f64>(n)?;
-    let mut row = ctx.allocate::<f64>(n)?;
+    let mut phi = ctx.allocate::<R>(n)?;
+    let mut row = ctx.allocate::<R>(n)?;
     for a in 0..m {
         integrals
             .orthonormal_samples
-            .widen_range(a * n, phi.as_mut_slice())?;
+            .read_range(a * n, phi.as_mut_slice())?;
         for axis in 0..3 {
             xc::derivative(&integrals.grid, phi.as_slice(), axis, row.as_mut_slice())?;
             gradients.fill_row(axis * m + a, n, row.as_slice())?;
@@ -22,12 +24,12 @@ pub(crate) fn orbital_gradients(integrals: &MolecularIntegrals) -> Result<RealSa
     Ok(gradients)
 }
 /// The real parts of `d`, column-major, one `m x m` block each.
-pub(super) fn column_major(
+pub(super) fn column_major<R: MolecularReal>(
     ctx: &mandacaru_math::Context,
-    d: &[Matrix],
+    d: &[DMatrix<Complex<R>>],
     m: usize,
-) -> Result<Buffer<f64>> {
-    let mut out = ctx.allocate::<f64>(product(&[m, m, d.len()])?)?;
+) -> Result<Buffer<R>> {
+    let mut out = ctx.allocate::<R>(product(&[m, m, d.len()])?)?;
     for (c, matrix) in d.iter().enumerate() {
         for b in 0..m {
             for a in 0..m {
@@ -39,14 +41,14 @@ pub(super) fn column_major(
 }
 /// `out(i, b) = sum_a left(i, a) matrix(a, b)` for the `width` points of a tile: `left` holds
 /// `m` sample rows of stride `w`, `matrix` is column-major and `out` has the leading stride `tile`.
-pub(super) fn tile_product(
-    left: &[f64],
+pub(super) fn tile_product<R: MolecularReal>(
+    left: &[R],
     w: usize,
     width: usize,
     m: usize,
-    matrix: &[f64],
+    matrix: &[R],
     tile: usize,
-    out: &mut [f64],
+    out: &mut [R],
 ) -> Result<()> {
     gemm::multiply(
         MatrixRef {
@@ -67,39 +69,41 @@ pub(super) fn tile_product(
             columns: m,
             leading: tile,
         },
-        1.,
-        0.,
+        R::ONE,
+        R::ZERO,
     )
 }
-pub(crate) fn grid_kinetic(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(crate) fn grid_kinetic<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
     gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let spins = [&d[0], &d[if d.len() == 1 { 0 } else { 1 }]].map(|m| m.clone());
     let mut tau = kinetic_channels(integrals, &spins, gradients)?;
     for value in tau.as_mut_slice() {
-        *value = value.max(0.);
+        if !(*value > R::ZERO) {
+            *value = R::ZERO;
+        }
     }
     Ok(tau)
 }
 /// `tau_c = 1/2 sum_ab Re M_c[a, b] grad phi_a . grad phi_b` of each matrix of `d`, one block of the
 /// grid each, unclamped (a spinor's magnetization channels take either sign).
-pub(crate) fn kinetic_channels(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(crate) fn kinetic_channels<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
     gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let m = integrals.m();
     let n = integrals.grid.index.points();
     if gradients.len() != product(&[3, m, n])? {
         return Err(invalid("orbital gradients have inconsistent dimensions"));
     }
     let ctx = &integrals.context;
-    let mut tau = ctx.allocate::<f64>(product(&[d.len(), n])?)?;
-    let mut blocks = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
+    let mut tau = ctx.allocate::<R>(product(&[d.len(), n])?)?;
+    let mut blocks = SampleBlocks::<R>::new_in(ctx, gradients, 3 * m, n)?;
     let tile = 256.min(blocks.block());
-    let mut contracted = ctx.allocate::<f64>(product(&[tile, m])?)?;
+    let mut contracted = ctx.allocate::<R>(product(&[tile, m])?)?;
     let matrices = column_major(ctx, d, m)?;
     for start in (0..n).step_by(blocks.block()) {
         let count = blocks.load(start)?;
@@ -110,16 +114,16 @@ pub(crate) fn kinetic_channels(
                 let width = tile.min(count - offset);
                 let out =
                     &mut tau.as_mut_slice()[c * n + start + offset..c * n + start + offset + width];
-                out.fill(0.);
+                out.fill(R::ZERO);
                 for axis in 0..3 {
                     let slope = &gradients[axis * m * w + offset..];
                     // `(G D)(i, b)` for the tile, then `1/2 sum_b G(i, b) (G D)(i, b)`.
                     tile_product(slope, w, width, m, matrix, tile, contracted.as_mut_slice())?;
                     for (i, out) in out.iter_mut().enumerate() {
-                        *out += 0.5
+                        *out += R::constant(0.5)
                             * (0..m)
                                 .map(|b| slope[b * w + i] * contracted.as_slice()[b * tile + i])
-                                .sum::<f64>();
+                                .sum::<R>();
                     }
                 }
             }
@@ -133,22 +137,22 @@ pub(crate) fn kinetic_channels(
 /// `tau` of `grid_kinetic`. The grid derivative of the sampled density does not
 /// obey the product rule where the density is not resolved, and the mismatch
 /// drives the iso-orbital indicator of a meta-GGA negative.
-pub(crate) fn grid_density_gradients(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(crate) fn grid_density_gradients<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
     gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let m = integrals.m();
     let n = integrals.grid.index.points();
     if gradients.len() != product(&[3, m, n])? {
         return Err(invalid("orbital gradients have inconsistent dimensions"));
     }
     let ctx = &integrals.context;
-    let mut field = ctx.allocate::<f64>(product(&[6, n])?)?;
-    let mut orbitals = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
-    let mut slopes = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
+    let mut field = ctx.allocate::<R>(product(&[6, n])?)?;
+    let mut orbitals = SampleBlocks::<R>::new_in(ctx, &integrals.orthonormal_samples, m, n)?;
+    let mut slopes = SampleBlocks::<R>::new_in(ctx, gradients, 3 * m, n)?;
     let tile = 256.min(orbitals.block());
-    let mut contracted = ctx.allocate::<f64>(product(&[tile, m])?)?;
+    let mut contracted = ctx.allocate::<R>(product(&[tile, m])?)?;
     let matrices = column_major(ctx, d, m)?;
     for start in (0..n).step_by(orbitals.block()) {
         let count = orbitals.load(start)?;
@@ -173,10 +177,10 @@ pub(crate) fn grid_density_gradients(
                     let slope = &gradients[axis * m * w + offset..];
                     let at = (spin * 3 + axis) * n + start + offset;
                     for (i, out) in field.as_mut_slice()[at..at + width].iter_mut().enumerate() {
-                        *out = 2.
+                        *out = R::constant(2.)
                             * (0..m)
                                 .map(|b| slope[b * w + i] * contracted.as_slice()[b * tile + i])
-                                .sum::<f64>();
+                                .sum::<R>();
                     }
                 }
             }
@@ -188,33 +192,42 @@ pub(crate) fn grid_density_gradients(
 /// to the kinetic densities `tau` (`[spin][point]`): what the functional reads besides the
 /// valence. Shared by the builder and [`kinetic_fields`], so the diagnostic reads the builder's
 /// `n_s` in `tau~`.
-pub(crate) fn add_partial_core(
+pub(crate) fn add_partial_core<R: MolecularReal>(
     paw: &crate::integrals::PawKohnSham,
-    rho: &mut [f64],
-    mut tau: Option<&mut [f64]>,
+    rho: &mut [R],
+    mut tau: Option<&mut [R]>,
     n: usize,
 ) {
     for s in 0..2 {
         for k in 0..n {
-            rho[s * n + k] += 0.5 * paw.core.as_slice()[k];
+            rho[s * n + k] += R::constant(0.5 * paw.core.as_slice()[k]);
             if let Some(tau) = tau.as_mut() {
-                tau[s * n + k] += 0.5 * paw.core_tau.as_slice()[k];
+                tau[s * n + k] += R::constant(0.5 * paw.core_tau.as_slice()[k]);
             }
         }
     }
 }
 /// `tau_s - |j_s|^2 / (2 n_s)` in place of `tau` (`[spin][point]`, clamped at zero after) where
 /// `n_s` (`density`, the partial core included) is positive; `current` is `[spin][axis][point]`.
-pub(crate) fn subtract_current(density: &[f64], current: &[f64], tau: &mut [f64], n: usize) {
+pub(crate) fn subtract_current<R: MolecularReal>(
+    density: &[R],
+    current: &[R],
+    tau: &mut [R],
+    n: usize,
+) {
     for s in 0..2 {
         for k in 0..n {
             let rho = density[s * n + k];
-            if rho > 0. {
-                let j2: f64 = (0..3)
-                    .map(|axis| current[(s * 3 + axis) * n + k].powi(2))
+            if rho > R::ZERO {
+                let j2: R = (0..3)
+                    .map(|axis| {
+                        let j = current[(s * 3 + axis) * n + k];
+                        j * j
+                    })
                     .sum();
                 let value = &mut tau[s * n + k];
-                *value = (*value - 0.5 * j2 / rho).max(0.);
+                let moved = *value - R::constant(0.5) * j2 / rho;
+                *value = if moved > R::ZERO { moved } else { R::ZERO };
             }
         }
     }
@@ -225,24 +238,25 @@ pub(crate) fn subtract_current(density: &[f64], current: &[f64], tau: &mut [f64]
 /// `j_s + n_v,s A`, `n_v,s` the valence density `valence`. The frozen core carries no current, as
 /// after a length kick; so with a partial core `tau~` keeps the core's share
 /// `(1 - n_v / n) (A . j + n_v A^2 / 2)`, which the paramagnetic fields would miss.
-pub(crate) fn add_vector_potential(
-    valence: &[f64],
+pub(crate) fn add_vector_potential<R: MolecularReal>(
+    valence: &[R],
     field: [f64; 3],
-    tau: &mut [f64],
-    current: &mut [f64],
+    tau: &mut [R],
+    current: &mut [R],
     n: usize,
 ) {
-    let square: f64 = field.iter().map(|a| a * a).sum();
+    let square = R::constant(field.iter().map(|a| a * a).sum::<f64>());
+    let field = field.map(R::constant);
     for s in 0..2 {
         for k in 0..n {
             let rho = valence[s * n + k];
-            let mut dot = 0.;
+            let mut dot = R::ZERO;
             for (axis, a) in field.iter().enumerate() {
                 let j = &mut current[(s * 3 + axis) * n + k];
-                dot += a * *j;
-                *j += rho * a;
+                dot += *a * *j;
+                *j += rho * *a;
             }
-            tau[s * n + k] += dot + 0.5 * rho * square;
+            tau[s * n + k] += dot + R::constant(0.5) * rho * square;
         }
     }
 }
@@ -321,18 +335,18 @@ pub fn kinetic_fields(
 /// The paramagnetic current `j_s = sum_ab Im(D_ba) phi_a grad phi_b` of both spin channels
 /// (`[spin][axis][point]`), from the orbitals' own gradients: half the product-rule gradient of
 /// [`grid_density_gradients`] of the real matrices `Im(D)^T`, so the two share one contraction.
-pub(crate) fn grid_currents(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(crate) fn grid_currents<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
     gradients: &RealSamples,
-) -> Result<Buffer<f64>> {
-    let flipped: Vec<Matrix> = d
+) -> Result<Buffer<R>> {
+    let flipped: Vec<DMatrix<Complex<R>>> = d
         .iter()
-        .map(|matrix| matrix.transpose().map(|z| C64::new(z.im, 0.)))
+        .map(|matrix| matrix.transpose().map(|z| Complex::new(z.im, R::ZERO)))
         .collect();
     let mut current = grid_density_gradients(integrals, &flipped, gradients)?;
     for value in current.as_mut_slice() {
-        *value *= 0.5;
+        *value *= R::constant(0.5);
     }
     Ok(current)
 }

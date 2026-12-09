@@ -70,7 +70,7 @@ zero_sloc = 3098
 "integrations/basis_recipe.py" = { cmp = 1, sloc = 73 }
 "integrations/basis_report.py" = { bi = 7, sloc = 152 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 194 }
-"integrations/bloch.py" = { cmp = 4, sloc = 183 }
+"integrations/bloch.py" = { cmp = 4, sloc = 181 }
 "integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 252 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/excitations.py" = { sloc = 41 }

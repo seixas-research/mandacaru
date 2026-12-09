@@ -228,22 +228,6 @@ class TestPAWLCAO:
         assert energies["functional"] == "hse06"
         assert energies["xc_energy"] < 0.0 < energies["hartree_energy"]
 
-    def test_a_paw_hybrid_on_water_adds_the_short_range_one_center_exchange(self):
-        """HSE06 - PBE on water (PAW-LCAO SZ, h 0.3) is +19.6 mHa: the spheres'
-        short-range exchange and the semilocal exchange it replaces enter with
-        the screened kernel, and the oxygen 1s core exchanges with the valence
-        under the same kernel (+16.4 mHa before that term entered). Bare
-        one-center factors and no frozen semilocal term gave -180 mHa."""
-        from ase.build import molecule
-        energy = {}
-        for xc in ("pbe", "hse06"):
-            atoms = molecule("H2O")
-            atoms.center(vacuum=2.5)
-            energy[xc] = _run(atoms, xc=xc, grid_spacing=0.3,
-                              basis={"name": "PAW-LCAO", "size": "SZ"})
-        difference = to_hartree(energy["hse06"] - energy["pbe"], "eV")
-        assert difference == pytest.approx(0.0196, abs=5e-4)
-
     def test_a_paw_hybrid_on_the_hydrogen_atom_follows_the_spin_scaling(self):
         """HSE06 - PBE of the spin-polarized H atom (PAW-LCAO DZP, h 0.25, 9
         Angstrom box): the spheres' semilocal short-range exchange is evaluated
@@ -280,7 +264,9 @@ class TestPAWLCAO:
         development log attributes it: the exact exchange is right,
         the grid converges slowly for hard p shells, and the spheres carry no
         one-center correction of the full-range hole(0) term). Do not tighten
-        this pin toward 20.98: it guards against regressions, not accuracy."""
+        this pin toward 20.98: it guards against regressions, not accuracy. The water
+        case also decides the one-center short-range exchange of the spheres (an SZ water at
+        h 0.3 gave +19.6 mHa and was a test of its own until 2026-12-08)."""
         geometry = {
             "H2O": ("OHH", [[0, 0, 0.1173], [0, 0.7572, -0.4692],
                             [0, -0.7572, -0.4692]]),
@@ -327,7 +313,8 @@ def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semil
     runs on the all-electron NAO basis: H2 squeezed to 0.54 Angstrom is pushed
     apart along the bond, with equal and opposite forces, and the nonlocal
     term moves the semilocal force only slightly (it is a small correlation
-    correction)."""
+    correction). The ``r2scan`` case is also the meta-GGA force of a compressed bond: finite,
+    equal and opposite and repulsive."""
     force = {}
     for xc in (semilocal, f"{semilocal}+rvv10"):
         atoms = h2()
@@ -337,6 +324,7 @@ def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semil
                                project_translation=False)
         forces = atoms.get_forces()
         assert atoms.calc.xc == xc
+        assert np.all(np.isfinite(forces))
         assert forces[1, 2] == pytest.approx(-forces[0, 2])
         force[xc] = forces[1, 2]
     assert force[semilocal] > 1.0 and force[f"{semilocal}+rvv10"] > 1.0
@@ -384,19 +372,6 @@ class TestForces:
         charges' scalars: the SCF's Poisson route is all the gradient reads."""
         atoms, _forces, _raw, _result = lih_forces
         assert not atoms.calc.integrals.has_eri
-
-    def test_a_meta_gga_force_repels_a_compressed_bond(self):
-        """r2SCAN on H2 squeezed to 0.54 Angstrom (the minimum is near 0.75):
-        the two atoms push each other apart with equal and opposite forces."""
-        atoms = h2()
-        atoms.positions[1, 2] = 0.54
-        atoms.calc = Mandacaru(method="dft", xc="r2scan", grid_spacing=0.3,
-                               basis=NAO_DZ, kinetic="spectral", trace=False,
-                               project_translation=False)
-        forces = atoms.get_forces()
-        assert np.all(np.isfinite(forces))
-        assert forces[1, 2] == pytest.approx(-forces[0, 2])
-        assert forces[1, 2] > 1.0                    # a real, repulsive force
 
     def test_a_finite_difference_kinetic_operator_has_no_forces(self):
         """Forces differentiate the spectral kinetic operator only."""
@@ -810,17 +785,29 @@ def h2_hybrid():
     return atoms
 
 
-def _silicon_hybrid(mesh, **scf):
-    """Diamond silicon with HSE06 on a Gamma-centered whole mesh, one thread, a coarse grid."""
-    from ase.build import bulk
-
-    atoms = bulk("Si", "diamond", a=5.43)
-    atoms.calc = Mandacaru(
-        method="dft", xc="hse06", grid_spacing=0.8,
-        kpts={"size": mesh, "gamma": True}, symmetry=False,
+def _chain(mesh, moments=(0.0, 0.0), bond=0.74, **options):
+    """An H2 chain (bond 0.74 Angstrom unless ``bond`` says otherwise, period 3 Angstrom, 5
+    Angstrom of vacuum around it) on a Gamma-centered mesh along the chain, one thread, a coarse
+    grid: the smallest crystal whose exchange needs a k-point mesh. A bond of 1.5 Angstrom puts
+    the two atoms at equal spacing: every site is a center of reflection."""
+    atoms = Atoms("H2", positions=[[0.0, 2.5, 2.5], [bond, 2.5, 2.5]], cell=[3.0, 5.0, 5.0],
+                  pbc=True)
+    atoms.set_initial_magnetic_moments(list(moments))
+    settings = dict(
+        method="dft", xc="hse06", grid_spacing=0.8, kpts={"size": mesh, "gamma": True},
         basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-        parallelization={"threads": 1}, periodic_scf_options=scf, trace=False)
-    return atoms, atoms.calc
+        parallelization={"threads": 1}, trace=False)
+    settings.update(options)
+    atoms.calc = Mandacaru(**settings)
+    return atoms
+
+
+@pytest.fixture(scope="module")
+def chain_hybrid():
+    """The H2 chain on HSE06 at Gamma, converged once."""
+    atoms = _chain((1, 1, 1), symmetry=False, exxdiv_treatment="gygi-baldereschi")
+    atoms.get_potential_energy()
+    return atoms
 
 
 class TestHybrid:
@@ -864,16 +851,20 @@ class TestHybrid:
         assert forces[1, 2] > 1.0
         assert forces[1] == pytest.approx(-forces[0], abs=1e-2)
 
-    def test_periodic_hse06_forces_and_stress_on_crystal(self):
-        """Periodic crystal forces and stress tensor with HSE06 on bulk diamond Silicon
-        (symmetry=False: a hybrid derivative sums the whole mesh): the force on a site of the
-        perfect crystal vanishes (1e-4 eV/A, the tolerance of the central difference this test
-        used to take) and its stress is the isotropic tensor of the cubic cell. The derivatives
-        against the energy (pressure and force differences) are gated in Rust,
-        ``periodic_hybrid_gradient.rs``."""
-        from ase.build import bulk
+    def test_periodic_hse06_forces_and_stress_are_cubic_on_a_cubic_crystal(self):
+        """The same derivatives on a cubic crystal (body-centred helium: two atoms in the cubic
+        cell, Gamma only, SZ, symmetry=False: a hybrid derivative sums the whole mesh): the force
+        on a site of the perfect crystal vanishes (1e-4 eV/A, the tolerance of the central
+        difference this test used to take) and its stress is the isotropic tensor of the cubic
+        cell, the three diagonal entries equal and no shear (2e-4). This is the one Python check
+        of the hybrid crystal's derivatives; the chain of equal spacing that stood beside it until
+        2026-12-08 is decided by the derivatives gated in Rust,
+        ``periodic_hybrid_gradient.rs``. The carrier was diamond silicon (7 s) until 2026-12-09:
+        the symmetry argument does not need eight electrons."""
+        from ase import Atoms
 
-        atoms = bulk("Si", "diamond", a=5.43)
+        atoms = Atoms("He2", cell=[2.8] * 3, pbc=True,
+                      scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]])
         atoms.calc = Mandacaru(
             method="dft", xc="hse06", grid_spacing=0.34,
             kpts={"size": (1, 1, 1), "gamma": True},
@@ -890,44 +881,21 @@ class TestHybrid:
         assert "forces" in atoms.calc.implemented_properties
         assert "stress" in atoms.calc.implemented_properties
 
-    def test_periodic_hse06_gygi_baldereschi(self):
-        """HSE06 with Gygi-Baldereschi divergence treatment on periodic diamond Si.
+    def test_periodic_hse06_gygi_baldereschi(self, chain_hybrid):
+        """HSE06 with Gygi-Baldereschi divergence treatment on a periodic H2 chain.
 
         The Gamma-only mesh is the whole mesh, so ``symmetry=False`` keeps it, as
         a hybrid crystal needs. The shorthand ``gygi_baldereschi=True`` is the same
-        treatment by name (``test_the_shorthand_and_the_name_agree``)."""
-        from ase.build import bulk
-
-        def hybrid(treatment):
-            atoms = bulk("Si", "diamond", a=5.43)
-            atoms.calc = Mandacaru(
-                method="dft",
-                xc="hse06",
-                grid_spacing=0.8,
-                kpts={"size": (1, 1, 1), "gamma": True},
-                symmetry=False,
-                basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-                exxdiv_treatment=treatment,
-                parallelization={"threads": 1},
-                trace=False,
-            )
-            return atoms, atoms.get_potential_energy()
-
-        atoms_gb, e_gb = hybrid("gygi-baldereschi")
+        treatment by name (``test_the_shorthand_and_the_name_agree``, which compares the
+        options the two spellings hand to the engine)."""
+        atoms_gb = chain_hybrid
+        e_gb = atoms_gb.get_potential_energy()
         assert atoms_gb.calc.result.exxdiv_treatment == "gygi-baldereschi"
         assert atoms_gb.calc.result.snapshot()["exxdiv_treatment"] == "gygi-baldereschi"
 
-        # gygi_baldereschi=True, the one documented shorthand, is the same treatment
-        atoms_syn = bulk("Si", "diamond", a=5.43)
-        atoms_syn.calc = Mandacaru(
-            method="dft", xc="hse06", grid_spacing=0.8, kpts={"size": (1, 1, 1), "gamma": True},
-            symmetry=False, basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-            gygi_baldereschi=True, parallelization={"threads": 1}, trace=False,
-        )
-        assert atoms_syn.get_potential_energy() == pytest.approx(e_gb, abs=1e-10)
-
         # Baseline exxdiv_treatment="none"
-        atoms_none, e_none = hybrid("none")
+        atoms_none = _chain((1, 1, 1), symmetry=False, exxdiv_treatment="none")
+        e_none = atoms_none.get_potential_energy()
         assert atoms_none.calc.result.exxdiv_treatment == "none"
         assert atoms_none.calc.result.snapshot()["exxdiv_treatment"] == "none"
 
@@ -935,8 +903,8 @@ class TestHybrid:
         assert e_gb > e_none
 
         # Verify band structure with Gygi-Baldereschi
-        bs = atoms_gb.calc.band_structure("GX", npoints=3)
-        assert bs.energies.shape == (1, 3, 8)
+        bs = atoms_gb.calc.band_structure([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], npoints=3)
+        assert bs.energies.shape == (1, 3, 2)
 
         # An unknown divergence treatment is refused by the constructor, before any run.
         with pytest.raises(ValueError, match="exxdiv_treatment"):
@@ -955,18 +923,12 @@ class TestHybrid:
         partial sums in order of arrival, so the last bits changed from run to run unless
         ``OMP_NUM_THREADS=1`` was exported). More groups than tasks are refused, naming
         the largest."""
-        from ase.build import bulk
-
         for name in ("OMP_NUM_THREADS", "MANDACARU_NUM_THREADS", "RAYON_NUM_THREADS"):
             monkeypatch.delenv(name, raising=False)
 
         def run(layout):
-            atoms = bulk("Si", "diamond", a=5.43)
-            atoms.calc = Mandacaru(
-                method="dft", grid_spacing=0.8, kpts={"size": (2, 1, 1), "gamma": True},
-                smearing={"method": "fermi-dirac", "width": 0.01},
-                basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-                trace=False, parallelization=layout)
+            atoms = _chain((2, 1, 1), xc="lda", smearing={"method": "fermi-dirac", "width": 0.01},
+                           parallelization=layout)
             energy = atoms.get_potential_energy()
             snapshot = atoms.calc.result.snapshot()
             return energy, snapshot["eigenvalues"], snapshot["n_iterations"]
@@ -983,21 +945,13 @@ class TestHybrid:
         """The periodic exact exchange sums over the listed k-points, so the setup never
         reduces a hybrid crystal's mesh: with the default symmetry=True a 2x1x1 mesh keeps
         both of its points, with the weights of the whole mesh."""
-        from ase.build import bulk
-
-        atoms = bulk("Si", "diamond", a=5.43)
-        atoms.calc = Mandacaru(
-            method="dft", xc="hse06", grid_spacing=0.8,
-            kpts={"size": (2, 1, 1), "gamma": True},
-            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-            parallelization={"threads": 1}, trace=False,
-        )
+        atoms = _chain((2, 1, 1))
         assert np.isfinite(atoms.get_potential_energy())
         weights = atoms.calc.periodic_problem.weights
         assert len(weights) == 2 and np.allclose(weights, 0.5)
 
-    def test_a_periodic_hybrid_scf_stops_only_when_its_exchange_operator_has_stopped(self):
-        mesh = (1, 1, 1)
+    def test_a_periodic_hybrid_scf_stops_only_when_its_exchange_operator_has_stopped(
+            self, chain_hybrid):
         """The exact exchange that defines the next diagonalization is mixed with the density and
         part of the stopping rule: the last exchange change is below ``tolerance`` (Hartree), so the
         SCF eigenvalues are the bands of the converged density (rebuilt by ``_bands_at``), and the
@@ -1005,8 +959,7 @@ class TestHybrid:
         was a lagging, unmixed copy)."""
         from mandacaru.units import HARTREE_TO_EV
 
-        atoms, calc = _silicon_hybrid(mesh)
-        atoms.get_potential_energy()
+        calc = chain_hybrid.calc
         snapshot = calc.result.snapshot()
         assert snapshot["converged"] and snapshot["n_iterations"] <= 30
         residuals = snapshot["exchange_residuals"]
@@ -1027,17 +980,8 @@ class TestHybrid:
         with no space-group operation used (``symmetry=False``) all three points
         stay. With the symmetry on, the operations of the antiferromagnetic
         cell reduce the mesh to two points by themselves."""
-        from ase.build import bulk
-
         def hybrid(moments, **options):
-            atoms = bulk("Si", "diamond", a=5.43)
-            atoms.set_initial_magnetic_moments(moments)
-            atoms.calc = Mandacaru(
-                method="dft", xc="hse06", grid_spacing=0.8,
-                kpts={"size": (3, 1, 1), "gamma": True},
-                basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
-                parallelization={"threads": 1}, trace=False, **options,
-            )
+            atoms = _chain((3, 1, 1), moments, **options)
             assert np.isfinite(atoms.get_potential_energy())
             return atoms.calc.periodic_problem.weights
 
@@ -1114,7 +1058,6 @@ SPECTRAL_FORCE_CASES = {
     "lda/upaw-lcao": (_tilted_h2, dict(xc="lda", grid_spacing=0.25,
                                        basis={"name": "UPAW-LCAO",
                                               "size": "SZ"})),
-    "hse06/nao": (_tilted_h2, dict(xc="hse06", grid_spacing=0.3, basis=NAO_DZ)),
     "r2scan/paw-lcao": (lih, dict(xc="r2scan", grid_spacing=0.3,
                                   basis=PAW_SZP)),
     "uks-lda/paw-lcao": (_oh_radical, dict(xc="lda", grid_spacing=0.3,
@@ -1127,7 +1070,9 @@ class TestSpectralKineticForces:
     """``kinetic="spectral"`` forces (Phase N): the Pulay term contracts the
     moved basis functions against the FFT Laplacian of the unmoved ones.
     Every route squeezes its bond by 0.2 Angstrom, well inside the minimum,
-    and the upper atom is pushed away from the lower one."""
+    and the upper atom is pushed away from the lower one. The screened hybrid in an
+    all-electron basis is ``TestHybrid::test_forces_repel_a_compressed_bond`` (the same
+    squeezed, tilted H2)."""
 
     @pytest.mark.parametrize("case", sorted(SPECTRAL_FORCE_CASES))
     def test_a_squeezed_bond_is_pushed_apart(self, case):

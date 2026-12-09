@@ -4,7 +4,8 @@
 use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator, Scalar};
 use mandacaru_math::{storage::Precision, Context, C64};
 use mandacaru_quantum::{
-    dynamics::qpe, dynamics::Propagator, optimizer, QuantumProblem, SolveOptions,
+    dynamics::qpe, dynamics::Propagator, optimizer, search::vasqa::SearchOptions, QuantumProblem,
+    SolveOptions,
 };
 use num_complex::Complex;
 
@@ -20,9 +21,7 @@ fn hubbard<T: Scalar>(ctx: &Context, n: usize, sector: bool) -> QuantumProblem<T
     let mut h = Operator::<T>::new(ctx, 2 * n, &[]).unwrap();
     let mut add = |ladders: &[(usize, bool)], value: f64| {
         let term = encoding.monomial::<T>(ctx, ladders).unwrap();
-        h = h
-            .add(ctx, &term, entered(C64::new(value, 0.)))
-            .unwrap();
+        h = h.add(ctx, &term, entered(C64::new(value, 0.))).unwrap();
     };
     for spin in 0..2 {
         for i in 0..n - 1 {
@@ -220,15 +219,59 @@ fn propagation_and_phase_estimation_agree_in_float32() {
         let h_narrow = Operator::new(&ctx, 3, &narrow_terms).unwrap();
         let reference = qpe(&ctx, &h, &state, 4, [-1.5, 1.5], true).unwrap();
         let low = qpe(&ctx, &h_narrow, &narrow, 4, [-1.5f32, 1.5], true).unwrap();
-        for (a, b) in reference
+        // The dense diagonalization, the phases and the transform are all float32: the bound is
+        // the per-type one, `2^t` revolutions of the phase times sixteen epsilons.
+        let bound = f64::from(16u32) * 16. * f64::from(f32::EPSILON);
+        let difference = reference
             .probabilities
             .as_slice()
             .iter()
             .zip(low.probabilities.as_slice())
-        {
-            assert!((a - f64::from(*b)).abs() < 5e-5);
-        }
+            .map(|(a, b)| (a - f64::from(*b)).abs())
+            .fold(0f64, f64::max);
+        let energies = reference.exact_energies.as_ref().unwrap();
+        let energy_difference = energies
+            .iter()
+            .zip(low.exact_energies.as_ref().unwrap())
+            .map(|(a, b)| (a - f64::from(*b)).abs())
+            .fold(0f64, f64::max);
+        println!(
+            "float32 QPE: probabilities {difference:.3e}, exact energies {energy_difference:.3e} (bound {bound:.3e})"
+        );
+        assert!(difference < bound && energy_difference < bound);
         assert_eq!(low.amplitudes.unwrap().precision(), Precision::Float32);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The architecture search of VASQA runs in float32 and finds the ground state of the half-filled
+/// Hubbard dimer (t = 1, U = 2: `1 - sqrt(5)`) to float32 rounding; its state is float32. (A
+/// search is stochastic and its path depends on rounding, so it is compared with the exact
+/// energy, not with the float64 search of the same seed, which stops higher on this fixture.)
+#[test]
+fn a_float32_vasqa_search_finds_the_exact_ground_state() {
+    let ctx = context(256);
+    {
+        let opts = SearchOptions {
+            max_steps: 30,
+            max_length: 3,
+            seed: 11,
+            ..Default::default()
+        };
+        let exact = 1. - 5f64.sqrt();
+        let narrow = hubbard::<f32>(&ctx, 2, true);
+        let found = narrow.search(&opts, &[], &[]).unwrap();
+        let difference = f64::from(found.solution.energy) - exact;
+        println!(
+            "float32 VASQA energy {} against the exact {exact}: {difference:e}",
+            found.solution.energy
+        );
+        assert!(
+            difference > -1e-5,
+            "variational to float32 rounding: {difference:e}"
+        );
+        assert!(difference < 1e-4, "{difference:e}");
+        assert_eq!(found.solution.state.precision(), Precision::Float32);
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -244,7 +287,9 @@ fn the_action_of_the_hamiltonian_is_one_definition_for_both_precisions() {
         let state: Vec<C64> = (0..basis.len())
             .map(|k| C64::new(((k * 5 + 1) % 7) as f64 - 3., ((k * 3) % 5) as f64 - 2.))
             .collect();
-        let norm = mandacaru_algebra::amplitude::inner(&state, &state).re.sqrt();
+        let norm = mandacaru_algebra::amplitude::inner(&state, &state)
+            .re
+            .sqrt();
         let state: Vec<C64> = state.iter().map(|c| c / norm).collect();
         let narrow: Vec<Complex<f32>> = state.iter().map(|c| entered(*c)).collect();
         let mut wide = vec![C64::default(); basis.len()];

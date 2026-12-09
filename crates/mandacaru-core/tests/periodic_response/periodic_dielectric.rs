@@ -55,7 +55,7 @@ fn closed_form(sampler: &Sampler<'_>, mesh: &MeshIndex, z: C64) -> [[C64; 3]; 3]
 fn the_independent_tensor_is_the_closed_form_of_the_band_sum() {
     // E0, the closed-form half: the same P and the same gaps as `momentum::transitions`, so the
     // tensor and the first moment are the band sum's to round-off.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let frequencies = vec![0., 0.1, 0.25, 0.4];
@@ -156,7 +156,7 @@ fn the_static_local_field_block_is_the_screening_polarizability() {
 /// thousand frequencies, each a product over every transition (and an inversion with local
 /// fields).
 fn check_first_moment_and_kramers_kronig(kernel: Kernel) {
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let request = Request::new(vec![0.], 0., kernel);
@@ -170,7 +170,7 @@ fn check_first_moment_and_kramers_kronig(kernel: Kernel) {
     // Kramers-Kronig holds on every line `Im z = eta > 0`; the quadrature error depends on
     // `eta / step` (12.5 here) and on the tail beyond `last`, so a larger `eta` and `step` check
     // the same transform at the same frequencies with half the evaluations.
-    let (damping, step, last) = (0.1, 0.008, 24.);
+    let (damping, step, last) = (0.2, 0.016, 24.);
     let frequencies: Vec<f64> = (1..=(last / step) as usize)
         .map(|i| i as f64 * step)
         .collect();
@@ -180,7 +180,7 @@ fn check_first_moment_and_kramers_kronig(kernel: Kernel) {
         .collect();
     let mut worst = 0f64;
     let mut largest = 0f64;
-    for i in (50..frequencies.len() / 4).step_by(25) {
+    for i in (25..frequencies.len() / 4).step_by(13) {
         let omega = frequencies[i] + 0.5 * step;
         let direct = 0.5 * (line[i].re + line[i + 1].re) - 1.;
         let transformed: f64 = frequencies
@@ -228,7 +228,7 @@ fn local_fields_lower_the_static_dielectric_constant() {
     // Local fields (the induced microscopic fields) screen the macroscopic one less: on LiH the
     // RPA eps_M(0) lies below the independent-particle one, and the two approach as the
     // local-field cutoff shrinks to nothing.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let independent = dielectric(
@@ -257,7 +257,7 @@ fn the_long_range_kernel_reduces_to_the_local_fields_and_raises_epsilon() {
     // T5c: alpha = 0 is the local-field tensor bit for bit; the fitted alpha is
     // 4.615 / eps_inf - 0.213 of the local-field static tensor; alpha > 0 raises eps_M(0); alpha
     // with another kernel, and alpha >= 4 pi, raise.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let frequencies = vec![0.05, 0.2];
@@ -388,7 +388,7 @@ fn the_independent_tensor_is_the_real_time_spectrum() {
     // E0 (R10), the cross-engine half: the real-time run with the Hamiltonian frozen, in the
     // linear limit, transformed with the exponential window, is the independent-particle
     // eps(omega + i gamma) of the same P. 600 a.u. at gamma = 0.05 leaves a tail of e^-30.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let damping = 0.05;
@@ -423,7 +423,7 @@ fn the_independent_tensor_is_the_real_time_spectrum() {
 fn unsupported_requests_are_refused_by_name() {
     let error = Kernel::parse("rpa").unwrap_err().to_string();
     assert!(error.contains("hartree"), "rpa: {error}");
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let mut request = Request::new(vec![0.], 0.05, Kernel::Independent);
@@ -456,7 +456,7 @@ fn unsupported_requests_are_refused_by_name() {
 fn a_scissor_moves_the_poles_and_keeps_the_dipoles() {
     // The scissor shifts every transition by the same energy and keeps P / (e_c - e_v): the
     // first moment scales each line by D / (e_c - e_v), and the independent eps_2 moves rigidly.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let shift = 0.05;
@@ -924,6 +924,9 @@ fn the_dielectric_function_runs_for_meta_gga_crystals_with_every_kernel() {
         let mut c = lih(dataset);
         c.functional = functional;
         c.spinor = spinor;
+        // A coarser grid than the shared cell's: the check is that every kernel runs and gives a
+        // finite static tensor above one.
+        c.grid = [16, 15, 18];
         let s = solve(&c);
         for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::LongRange] {
             let out =
@@ -1007,18 +1010,19 @@ fn adiabatic_kernel_differs_from_the_rpa_by_the_exchange_correlation_contributio
 
 #[test]
 fn adiabatic_kernel_matches_real_time_in_the_weak_kick_limit() {
-    let damping = 0.08;
+    let damping = 0.12;
     let frequencies = [0.02, 0.1, 0.2, 0.3, 0.5];
     let (solved, adiabatic) = adiabatic_against_hartree("lda", &frequencies, damping);
     let sampler = solved.sampler();
-    // The signal is windowed by exp(-damping t): a run of 800 steps of 0.15 ends at
-    // exp(-0.08 * 120) = 7e-5 of its start, far below the 1e-2 gate. The difference it reads
-    // (1.67e-3) is the one the 2000 steps this test had read (1.62e-3), to the truncation.
+    // The signal is windowed by exp(-damping t): a run of 500 steps of 0.15 ends at
+    // exp(-0.12 * 75) = 1.2e-4 of its start, far below the 1e-2 gate (the frequency-domain side
+    // takes the same damping, so the comparison is of one broadened function). The difference at
+    // damping 0.08 and 800 steps was 1.67e-3, the one of 2000 steps (1.62e-3), to the truncation.
     let time = real_time_epsilon(
         &sampler,
         mandacaru_models::realtime::Kernel::Adiabatic,
         0.15,
-        800,
+        500,
         &frequencies,
         damping,
     );

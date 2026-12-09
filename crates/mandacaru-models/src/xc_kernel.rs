@@ -11,8 +11,8 @@
 //! The perturbation `dn` is the valence response; the smooth core in `densities` is frozen.
 //!
 //! Atomic units: densities in Bohr^-3, potentials in Hartree.
-use super::grid_xc::{self, Stencil};
-use super::{invalid, xc, Semilocal};
+use super::grid_xc::{self, GridReal, Stencil};
+use super::{invalid, Semilocal};
 use mandacaru_math::{product, Buffer, Context, Result, SpatialGrid};
 
 /// The packed upper triangle of a symmetric 5 x 5 matrix.
@@ -22,26 +22,26 @@ fn packed(i: usize, j: usize) -> usize {
     a * 5 - a * (a + 1) / 2 + b
 }
 
-/// The point kernels of one ground-state density.
-pub struct Kernel {
+/// The point kernels of one ground-state density, formed and held in the real type `R`.
+pub struct Kernel<R: GridReal = f64> {
     gradient: bool,
     points: usize,
     /// `[point][15]`: the second partials in `(n_up, n_dn, s_uu, s_ud, s_dd)`.
-    second: Buffer<f64>,
+    second: Buffer<R>,
     /// `[point][3]`: `df/ds_uu`, `df/ds_ud`, `df/ds_dd` (gradient functionals only).
-    first: Buffer<f64>,
+    first: Buffer<R>,
     /// `[spin][axis][point]`: the ground-state density gradients (gradient functionals only).
-    slopes: Buffer<f64>,
+    slopes: Buffer<R>,
 }
 
 /// The work arrays of one [`Kernel::apply`]; one per lane.
-pub struct Scratch {
-    slopes: Buffer<f64>,
-    flux: Buffer<f64>,
-    work: Buffer<f64>,
+pub struct Scratch<R: GridReal = f64> {
+    slopes: Buffer<R>,
+    flux: Buffer<R>,
+    work: Buffer<R>,
 }
 
-impl Kernel {
+impl<R: GridReal> Kernel<R> {
     /// The kernel of the semilocal functional `name` (`"lda"`, `"pbe"` or `"hse06"`, the
     /// semilocal part of the screened hybrid) at the two spin
     /// densities `densities` (`[spin][point]`, the smooth core included exactly as the
@@ -49,7 +49,7 @@ impl Kernel {
     pub fn new(
         ctx: &Context,
         grid: &SpatialGrid,
-        densities: &[f64],
+        densities: &[R],
         kind: Semilocal,
         relativistic: bool,
     ) -> Result<Self> {
@@ -57,26 +57,26 @@ impl Kernel {
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"));
         }
         let n = grid.index.points();
-        if densities.len() != product(&[2, n])? || densities.iter().any(|v| !v.is_finite()) {
+        if densities.len() != product(&[2, n])? || densities.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid("the XC kernel needs two finite grid densities"));
         }
         let gradient = kind.gradient();
-        let mut second = ctx.allocate::<f64>(product(&[n, PACKED])?)?;
-        let mut first = ctx.allocate::<f64>(if gradient { product(&[n, 3])? } else { 0 })?;
-        let mut slopes = ctx.allocate::<f64>(if gradient { product(&[6, n])? } else { 0 })?;
+        let mut second = ctx.allocate::<R>(product(&[n, PACKED])?)?;
+        let mut first = ctx.allocate::<R>(if gradient { product(&[n, 3])? } else { 0 })?;
+        let mut slopes = ctx.allocate::<R>(if gradient { product(&[6, n])? } else { 0 })?;
         if gradient {
             grid_xc::field_gradients(&mut Stencil(grid), densities, 2, n, slopes.as_mut_slice())?;
         }
         for k in 0..n {
             // The potential gives a point below the weight threshold no gradient
             // contraction, so its kernel has no gradient part there either.
-            let weighted = densities[k] + densities[n + k] > grid_xc::WEIGHT_CUTOFF;
+            let weighted = densities[k] + densities[n + k] > R::WEIGHT_CUTOFF;
             let sigma = if gradient && weighted {
                 grid_xc::contractions(slopes.as_slice(), n, k)
             } else {
-                [0.; 3]
+                [R::ZERO; 3]
             };
-            let (_, partials, hessian) = xc::point_hessian(
+            let (_, partials, hessian) = R::point_hessian(
                 kind,
                 [densities[k], densities[n + k], sigma[0], sigma[1], sigma[2]],
                 relativistic,
@@ -85,7 +85,7 @@ impl Kernel {
             for i in 0..5 {
                 for j in i..5 {
                     let keep = (i < 2 && j < 2) || (gradient && weighted);
-                    row[packed(i, j)] = if keep { hessian[i][j] } else { 0. };
+                    row[packed(i, j)] = if keep { hessian[i][j] } else { R::ZERO };
                 }
             }
             if gradient && weighted {
@@ -104,7 +104,7 @@ impl Kernel {
         self.points
     }
     /// Work arrays for [`Self::apply`].
-    pub fn scratch(&self, ctx: &Context) -> Result<Scratch> {
+    pub fn scratch(&self, ctx: &Context) -> Result<Scratch<R>> {
         let n = self.points;
         let size = if self.gradient { product(&[6, n])? } else { 0 };
         Ok(Scratch {
@@ -118,11 +118,12 @@ impl Kernel {
     pub fn apply(
         &self,
         grid: &SpatialGrid,
-        delta: &[f64],
-        out: &mut [f64],
-        scratch: &mut Scratch,
+        delta: &[R],
+        out: &mut [R],
+        scratch: &mut Scratch<R>,
     ) -> Result<()> {
         let n = self.points;
+        let two = R::constant(2.);
         if grid.index.points() != n || delta.len() != 2 * n || out.len() != 2 * n {
             return Err(invalid(
                 "the XC kernel and its density change disagree in size",
@@ -142,17 +143,17 @@ impl Kernel {
         let flux = scratch.flux.as_mut_slice();
         for k in 0..n {
             let h = &self.second.as_slice()[k * PACKED..(k + 1) * PACKED];
-            let mut dx = [delta[k], delta[n + k], 0., 0., 0.];
+            let mut dx = [delta[k], delta[n + k], R::ZERO, R::ZERO, R::ZERO];
             if self.gradient {
                 for a in 0..3 {
                     let (u, d) = (g[a * n + k], g[(3 + a) * n + k]);
                     let (du, dd) = (dg[a * n + k], dg[(3 + a) * n + k]);
-                    dx[2] += 2. * u * du;
+                    dx[2] += two * u * du;
                     dx[3] += u * dd + d * du;
-                    dx[4] += 2. * d * dd;
+                    dx[4] += two * d * dd;
                 }
             }
-            let response: [f64; 5] =
+            let response: [R; 5] =
                 std::array::from_fn(|i| (0..5).map(|j| h[packed(i, j)] * dx[j]).sum());
             out[k] = response[0];
             out[n + k] = response[1];
@@ -162,9 +163,9 @@ impl Kernel {
                     let (u, d) = (g[a * n + k], g[(3 + a) * n + k]);
                     let (du, dd) = (dg[a * n + k], dg[(3 + a) * n + k]);
                     flux[a * n + k] =
-                        2. * response[2] * u + 2. * f[0] * du + response[3] * d + f[1] * dd;
+                        two * response[2] * u + two * f[0] * du + response[3] * d + f[1] * dd;
                     flux[(3 + a) * n + k] =
-                        2. * response[4] * d + 2. * f[2] * dd + response[3] * u + f[1] * du;
+                        two * response[4] * d + two * f[2] * dd + response[3] * u + f[1] * du;
                 }
             }
         }
@@ -176,21 +177,33 @@ impl Kernel {
     }
 }
 
+/// The sum of two series to second order, `c0 + c1 t + c2 t^2`.
+fn series_add<R: GridReal>(a: [R; 3], b: [R; 3]) -> [R; 3] {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+/// The product of two series to second order.
+fn series_mul<R: GridReal>(a: [R; 3], b: [R; 3]) -> [R; 3] {
+    [
+        a[0] * b[0],
+        a[0] * b[1] + a[1] * b[0],
+        a[0] * b[2] + a[1] * b[1] + a[2] * b[0],
+    ]
+}
+
 /// Half the second change of the LDA, PBE or HSE06 semilocal potential of each spin along a density change:
 /// `out[spin][point]` is the `t^2` coefficient of `v_s(n + t delta)`, the third derivative of
 /// the energy contracted twice with `delta` over two (`d^2 v / dt^2 = 2 out`). It is the
 /// derivative of [`Kernel::apply`] along `delta` (`densities` as in [`Kernel::new`], the smooth
 /// core included), with the same stencil, threshold and divergence: the third-order term of the
 /// excited-state gradient.
-pub fn second_change(
+pub fn second_change<R: GridReal>(
     ctx: &Context,
     grid: &SpatialGrid,
-    densities: &[f64],
+    densities: &[R],
     kind: Semilocal,
     relativistic: bool,
-    delta: &[f64],
-) -> Result<Buffer<f64>> {
-    use xc::Taylor2;
+    delta: &[R],
+) -> Result<Buffer<R>> {
     if kind == Semilocal::R2scan {
         return Err(invalid(
             "the third-order XC kernel is defined for lda, pbe and hse06",
@@ -200,7 +213,7 @@ pub fn second_change(
     let n = grid.index.points();
     if densities.len() != product(&[2, n])?
         || delta.len() != 2 * n
-        || densities.iter().chain(delta).any(|v| !v.is_finite())
+        || densities.iter().chain(delta).any(|v| !v.is_finite_value())
     {
         return Err(invalid(
             "the third-order XC kernel needs two finite densities and changes",
@@ -208,56 +221,57 @@ pub fn second_change(
     }
     let size = if gradient { product(&[6, n])? } else { 0 };
     let (mut g, mut dg, mut flux) = (
-        ctx.allocate::<f64>(size)?,
-        ctx.allocate::<f64>(size)?,
-        ctx.allocate::<f64>(size)?,
+        ctx.allocate::<R>(size)?,
+        ctx.allocate::<R>(size)?,
+        ctx.allocate::<R>(size)?,
     );
     if gradient {
         grid_xc::field_gradients(&mut Stencil(grid), densities, 2, n, g.as_mut_slice())?;
         grid_xc::field_gradients(&mut Stencil(grid), delta, 2, n, dg.as_mut_slice())?;
     }
-    let mut out = ctx.allocate::<f64>(2 * n)?;
+    let mut out = ctx.allocate::<R>(2 * n)?;
     let (g, dg) = (g.as_slice(), dg.as_slice());
+    let two_of = R::constant(2.);
     for k in 0..n {
-        let weighted = densities[k] + densities[n + k] > grid_xc::WEIGHT_CUTOFF;
-        let mut sigma = [Taylor2::new([0.; 3]); 3];
+        let weighted = densities[k] + densities[n + k] > R::WEIGHT_CUTOFF;
+        let mut sigma = [[R::ZERO; 3]; 3];
         if gradient && weighted {
             for a in 0..3 {
-                let u = Taylor2::new([g[a * n + k], dg[a * n + k], 0.]);
-                let d = Taylor2::new([g[(3 + a) * n + k], dg[(3 + a) * n + k], 0.]);
-                sigma[0] = sigma[0] + u * u;
-                sigma[1] = sigma[1] + u * d;
-                sigma[2] = sigma[2] + d * d;
+                let u = [g[a * n + k], dg[a * n + k], R::ZERO];
+                let d = [g[(3 + a) * n + k], dg[(3 + a) * n + k], R::ZERO];
+                sigma[0] = series_add(sigma[0], series_mul(u, u));
+                sigma[1] = series_add(sigma[1], series_mul(u, d));
+                sigma[2] = series_add(sigma[2], series_mul(d, d));
             }
         }
-        let p = xc::curve_partials(
+        let (_, p) = R::point_curve(
             kind,
             [
-                Taylor2::new([densities[k], delta[k], 0.]),
-                Taylor2::new([densities[n + k], delta[n + k], 0.]),
+                [densities[k], delta[k], R::ZERO],
+                [densities[n + k], delta[n + k], R::ZERO],
                 sigma[0],
                 sigma[1],
                 sigma[2],
             ],
             relativistic,
         )?;
-        out.as_mut_slice()[k] = p[0].c[2];
-        out.as_mut_slice()[n + k] = p[1].c[2];
+        out.as_mut_slice()[k] = p[0][2];
+        out.as_mut_slice()[n + k] = p[1][2];
         if gradient && weighted {
             // flux_up = 2 f_uu grad n_up + f_ud grad n_dn (and its mirror), each factor along the
             // curve; the t^2 coefficient of the product.
-            let two = |f: Taylor2, x: f64, dx: f64| f.c[2] * x + f.c[1] * dx;
+            let two = |f: [R; 3], x: R, dx: R| f[2] * x + f[1] * dx;
             let flux = flux.as_mut_slice();
             for a in 0..3 {
                 let (u, d) = (g[a * n + k], g[(3 + a) * n + k]);
                 let (du, dd) = (dg[a * n + k], dg[(3 + a) * n + k]);
-                flux[a * n + k] = 2. * two(p[2], u, du) + two(p[3], d, dd);
-                flux[(3 + a) * n + k] = 2. * two(p[4], d, dd) + two(p[3], u, du);
+                flux[a * n + k] = two_of * two(p[2], u, du) + two(p[3], d, dd);
+                flux[(3 + a) * n + k] = two_of * two(p[4], d, dd) + two(p[3], u, du);
             }
         }
     }
     if gradient {
-        let mut work = ctx.allocate::<f64>(n)?;
+        let mut work = ctx.allocate::<R>(n)?;
         grid_xc::subtract_divergence(
             &mut Stencil(grid),
             flux.as_slice(),
@@ -283,42 +297,37 @@ fn packed_meta(i: usize, j: usize) -> usize {
 /// gradient is the flux `df / d(grad n_s)`, contracted by the caller with the orbital products.
 /// [`MetaKernel::apply`] is the exact derivative of `(dE/dn, dE/dtau, flux)` along a change of the
 /// three inputs.
-pub struct MetaKernel {
+pub struct MetaKernel<R: GridReal = f64> {
     points: usize,
     /// `[point][28]`: second partials in `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)`.
-    second: Buffer<f64>,
+    second: Buffer<R>,
     /// `[point][3]`: `df/ds_uu`, `df/ds_ud`, `df/ds_dd`.
-    first: Buffer<f64>,
+    first: Buffer<R>,
     /// `[spin][axis][point]`: the ground-state density gradients the potential saw.
-    gradients: Buffer<f64>,
+    gradients: Buffer<R>,
 }
 
 /// What [`MetaKernel::apply`] returns per spin: the changes of `dE/dn` (`local`), of `dE/dtau`
 /// (`tau`) and of the flux (`flux`, `[spin][axis][point]`).
-pub struct MetaChange<'a> {
-    pub local: &'a mut [f64],
-    pub tau: &'a mut [f64],
-    pub flux: &'a mut [f64],
+pub struct MetaChange<'a, R = f64> {
+    pub local: &'a mut [R],
+    pub tau: &'a mut [R],
+    pub flux: &'a mut [R],
 }
 
-impl MetaKernel {
+impl<R: GridReal> MetaKernel<R> {
     /// The r2SCAN kernel at the spin densities `densities` (`[spin][point]`), kinetic densities
     /// `kinetic` (`[spin][point]`) and density gradients `gradients` (`[spin][axis][point]`), each
     /// exactly as the potential sees them (the smooth core included).
-    pub fn new(
-        ctx: &Context,
-        densities: &[f64],
-        kinetic: &[f64],
-        gradients: &[f64],
-    ) -> Result<Self> {
+    pub fn new(ctx: &Context, densities: &[R], kinetic: &[R], gradients: &[R]) -> Result<Self> {
         Self::new_relativistic(ctx, densities, kinetic, gradients, false)
     }
 
     pub fn new_relativistic(
         ctx: &Context,
-        densities: &[f64],
-        kinetic: &[f64],
-        gradients: &[f64],
+        densities: &[R],
+        kinetic: &[R],
+        gradients: &[R],
         relativistic: bool,
     ) -> Result<Self> {
         let n = densities.len() / 2;
@@ -329,20 +338,20 @@ impl MetaKernel {
                 .iter()
                 .chain(kinetic)
                 .chain(gradients)
-                .any(|v| !v.is_finite())
+                .any(|v| !v.is_finite_value())
         {
             return Err(invalid(
                 "the meta-GGA kernel needs finite densities, kinetic densities and gradients",
             ));
         }
-        let mut second = ctx.allocate::<f64>(product(&[n, PACKED_META])?)?;
-        let mut first = ctx.allocate::<f64>(product(&[n, 3])?)?;
+        let mut second = ctx.allocate::<R>(product(&[n, PACKED_META])?)?;
+        let mut first = ctx.allocate::<R>(product(&[n, 3])?)?;
         for k in 0..n {
             // The potential gives a point below the weight threshold nothing at all.
-            if densities[k] + densities[n + k] <= 1e-10 {
+            if densities[k] + densities[n + k] <= R::constant(1e-10) {
                 continue;
             }
-            let mut sigma = [0.; 3];
+            let mut sigma = [R::ZERO; 3];
             for a in 0..3 {
                 let u = gradients[a * n + k];
                 let d = gradients[(3 + a) * n + k];
@@ -350,7 +359,7 @@ impl MetaKernel {
                 sigma[1] += u * d;
                 sigma[2] += d * d;
             }
-            let (_, partials, hessian) = xc::point_hessian_meta_relativistic(
+            let (_, partials, hessian) = R::point_hessian_meta(
                 [
                     densities[k],
                     densities[n + k],
@@ -384,12 +393,13 @@ impl MetaKernel {
     /// (`[spin][point]`), `gradient` (`[spin][axis][point]`) and `tau` (`[spin][point]`).
     pub fn apply(
         &self,
-        density: &[f64],
-        gradient: &[f64],
-        tau: &[f64],
-        out: MetaChange<'_>,
+        density: &[R],
+        gradient: &[R],
+        tau: &[R],
+        out: MetaChange<'_, R>,
     ) -> Result<()> {
         let n = self.points;
+        let two = R::constant(2.);
         if density.len() != 2 * n
             || tau.len() != 2 * n
             || gradient.len() != 6 * n
@@ -404,15 +414,23 @@ impl MetaKernel {
         let g = self.gradients.as_slice();
         for k in 0..n {
             let h = &self.second.as_slice()[k * PACKED_META..(k + 1) * PACKED_META];
-            let mut dx = [density[k], density[n + k], 0., 0., 0., tau[k], tau[n + k]];
+            let mut dx = [
+                density[k],
+                density[n + k],
+                R::ZERO,
+                R::ZERO,
+                R::ZERO,
+                tau[k],
+                tau[n + k],
+            ];
             for a in 0..3 {
                 let (u, d) = (g[a * n + k], g[(3 + a) * n + k]);
                 let (du, dd) = (gradient[a * n + k], gradient[(3 + a) * n + k]);
-                dx[2] += 2. * u * du;
+                dx[2] += two * u * du;
                 dx[3] += u * dd + d * du;
-                dx[4] += 2. * d * dd;
+                dx[4] += two * d * dd;
             }
-            let response: [f64; 7] =
+            let response: [R; 7] =
                 std::array::from_fn(|i| (0..7).map(|j| h[packed_meta(i, j)] * dx[j]).sum());
             out.local[k] = response[0];
             out.local[n + k] = response[1];
@@ -423,9 +441,9 @@ impl MetaKernel {
                 let (u, d) = (g[a * n + k], g[(3 + a) * n + k]);
                 let (du, dd) = (gradient[a * n + k], gradient[(3 + a) * n + k]);
                 out.flux[a * n + k] =
-                    2. * response[2] * u + 2. * f[0] * du + response[3] * d + f[1] * dd;
+                    two * response[2] * u + two * f[0] * du + response[3] * d + f[1] * dd;
                 out.flux[(3 + a) * n + k] =
-                    2. * response[4] * d + 2. * f[2] * dd + response[3] * u + f[1] * du;
+                    two * response[4] * d + two * f[2] * dd + response[3] * u + f[1] * du;
             }
         }
         Ok(())
@@ -439,11 +457,11 @@ impl MetaKernel {
 /// gauge-invariant kinetic density along an imaginary density change, or zero). The ground fields
 /// are those of [`MetaKernel::new`]; the curve's `t` coefficients reproduce [`MetaKernel::apply`],
 /// so this is the third-order term of the excited-state gradient.
-pub fn second_change_meta(
+pub fn second_change_meta<R: GridReal>(
     ctx: &Context,
-    (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),
-    (density, gradient, tau, tau2): (&[f64], &[f64], &[f64], &[f64]),
-) -> Result<Buffer<f64>> {
+    (densities, kinetic, gradients): (&[R], &[R], &[R]),
+    (density, gradient, tau, tau2): (&[R], &[R], &[R], &[R]),
+) -> Result<Buffer<R>> {
     second_change_meta_relativistic(
         ctx,
         (densities, kinetic, gradients),
@@ -452,13 +470,12 @@ pub fn second_change_meta(
     )
 }
 
-pub fn second_change_meta_relativistic(
+pub fn second_change_meta_relativistic<R: GridReal>(
     ctx: &Context,
-    (densities, kinetic, gradients): (&[f64], &[f64], &[f64]),
-    (density, gradient, tau, tau2): (&[f64], &[f64], &[f64], &[f64]),
+    (densities, kinetic, gradients): (&[R], &[R], &[R]),
+    (density, gradient, tau, tau2): (&[R], &[R], &[R], &[R]),
     relativistic: bool,
-) -> Result<Buffer<f64>> {
-    use xc::Taylor2;
+) -> Result<Buffer<R>> {
     let n = densities.len() / 2;
     if densities.len() != 2 * n
         || [kinetic, density, tau, tau2]
@@ -467,55 +484,54 @@ pub fn second_change_meta_relativistic(
         || [gradients, gradient].iter().any(|v| v.len() != 6 * n)
         || [densities, kinetic, gradients, density, gradient, tau, tau2]
             .iter()
-            .any(|v| v.iter().any(|x| !x.is_finite()))
+            .any(|v| v.iter().any(|x| !x.is_finite_value()))
     {
         return Err(invalid(
             "the third-order meta-GGA kernel needs finite fields and changes of one grid",
         ));
     }
-    let mut buffer = ctx.allocate::<f64>(product(&[10, n])?)?;
+    let mut buffer = ctx.allocate::<R>(product(&[10, n])?)?;
     let (local, rest) = buffer.as_mut_slice().split_at_mut(2 * n);
     let (kinetic_out, flux) = rest.split_at_mut(2 * n);
+    let two_of = R::constant(2.);
     for k in 0..n {
         // The potential gives a point below the weight threshold nothing at all.
-        if densities[k] + densities[n + k] <= 1e-10 {
+        if densities[k] + densities[n + k] <= R::WEIGHT_CUTOFF {
             continue;
         }
-        let mut sigma = [Taylor2::new([0.; 3]); 3];
+        let mut sigma = [[R::ZERO; 3]; 3];
         for a in 0..3 {
-            let u = Taylor2::new([gradients[a * n + k], gradient[a * n + k], 0.]);
-            let d = Taylor2::new([gradients[(3 + a) * n + k], gradient[(3 + a) * n + k], 0.]);
-            sigma[0] = sigma[0] + u * u;
-            sigma[1] = sigma[1] + u * d;
-            sigma[2] = sigma[2] + d * d;
+            let u = [gradients[a * n + k], gradient[a * n + k], R::ZERO];
+            let d = [gradients[(3 + a) * n + k], gradient[(3 + a) * n + k], R::ZERO];
+            sigma[0] = series_add(sigma[0], series_mul(u, u));
+            sigma[1] = series_add(sigma[1], series_mul(u, d));
+            sigma[2] = series_add(sigma[2], series_mul(d, d));
         }
-        let line = |base: &[f64], change: &[f64], s: usize| {
-            Taylor2::new([base[s * n + k], change[s * n + k], 0.])
-        };
-        let p = xc::curve_partials_meta_relativistic(
+        let line = |base: &[R], change: &[R], s: usize| [base[s * n + k], change[s * n + k], R::ZERO];
+        let p = R::point_curve_meta(
             [
                 line(densities, density, 0),
                 line(densities, density, 1),
                 sigma[0],
                 sigma[1],
                 sigma[2],
-                Taylor2::new([kinetic[k], tau[k], tau2[k]]),
-                Taylor2::new([kinetic[n + k], tau[n + k], tau2[n + k]]),
+                [kinetic[k], tau[k], tau2[k]],
+                [kinetic[n + k], tau[n + k], tau2[n + k]],
             ],
             relativistic,
         )?;
-        local[k] = p[0].c[2];
-        local[n + k] = p[1].c[2];
-        kinetic_out[k] = p[5].c[2];
-        kinetic_out[n + k] = p[6].c[2];
+        local[k] = p[0][2];
+        local[n + k] = p[1][2];
+        kinetic_out[k] = p[5][2];
+        kinetic_out[n + k] = p[6][2];
         // flux_up = 2 f_uu g_up + f_ud g_dn (and its mirror), each factor along the curve; the
         // t^2 coefficient of the product.
-        let two = |f: Taylor2, x: f64, dx: f64| f.c[2] * x + f.c[1] * dx;
+        let two = |f: [R; 3], x: R, dx: R| f[2] * x + f[1] * dx;
         for a in 0..3 {
             let (u, d) = (gradients[a * n + k], gradients[(3 + a) * n + k]);
             let (du, dd) = (gradient[a * n + k], gradient[(3 + a) * n + k]);
-            flux[a * n + k] = 2. * two(p[2], u, du) + two(p[3], d, dd);
-            flux[(3 + a) * n + k] = 2. * two(p[4], d, dd) + two(p[3], u, du);
+            flux[a * n + k] = two_of * two(p[2], u, du) + two(p[3], d, dd);
+            flux[(3 + a) * n + k] = two_of * two(p[4], d, dd) + two(p[3], u, du);
         }
     }
     Ok(buffer)

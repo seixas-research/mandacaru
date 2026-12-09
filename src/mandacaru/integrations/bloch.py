@@ -26,8 +26,6 @@ def _check_supercell_options(calculation):
         raise ValueError("the periodic supercell builds its own grid, commensurate with the primitive cell: set grid_spacing instead of grid")
     if calculation._kinetic != "spectral":
         raise ValueError("the periodic supercell Hamiltonian uses the spectral kinetic operator, which is periodic on the cell: use kinetic='spectral'")
-    if calculation._precision != "float64":
-        raise ValueError("the periodic supercell Hamiltonian is built in float64 only: use precision='float64'")
 
 
 def check_geometry(calculation, geometry):
@@ -191,7 +189,9 @@ def _extract_bloch_state(calculation, *, krylov=200, root=0):
     reference = getattr(calculation, "_bloch_reference", None)
     if calculation.problem is None or raw_state is None or reference is None:
         raise ValueError("invalid excited root, missing variational eigenstate, or missing Bloch reference")
-    return cell, calculation.problem, reference, np.ascontiguousarray(raw_state, dtype=np.complex128)
+    # The state keeps the dtype of the run (complex128 at float64, complex64 at float32): the
+    # Lehmann sum runs in the precision of the problem and takes no other.
+    return cell, calculation.problem, reference, np.ascontiguousarray(raw_state)
 
 
 def correlated_bands_at(calculation, fractional, *, krylov=200, root=0):
@@ -235,13 +235,13 @@ def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, kryl
         warnings.warn(f"the band path does not pass through {', '.join(kpath.missing)} on this k-mesh: the spectral function is resolved at the mesh points on the path only (use a mesh that contains them)", RuntimeWarning, stacklevel=3)
     if audit is not None and not audit["symmetric"]:
         warnings.warn(f"the state is not symmetric under the point group of the crystal: its spectral function at k = {audit['image']} differs from that of the irreducible point {audit['representative']} by {audit['residual']:.3g} (relative L1 over the axis), yet irreducible=True gave the irreducible point's spectrum to all of its star; resolve the full path with irreducible=False", RuntimeWarning, stacklevel=3)
-    poles = {k: (np.asarray(raw[k]) if k not in ("energies",) else _native.to_user_units(np.ascontiguousarray(raw["energies"], dtype=float), "energy")) for k in ("energies", "weights", "k", "orbital", "spin", "addition")}
+    poles = {k: (np.asarray(raw[k]) if k not in ("energies",) else _native.to_user_units(np.ascontiguousarray(raw["energies"]), "energy")) for k in ("energies", "weights", "k", "orbital", "spin", "addition")}
     return SpectralFunction(
         kpoints=np.asarray(raw["kpoints"]),
-        energies=_native.to_user_units(np.ascontiguousarray(raw["axis_ha"], dtype=float), "energy"),
-        values=_native.energy_to_hartree(np.ascontiguousarray(raw["values"], dtype=float), "eV"),
+        energies=_native.to_user_units(np.ascontiguousarray(raw["axis_ha"]), "energy"),
+        values=_native.energy_to_hartree(np.ascontiguousarray(raw["values"]), "eV"),
         eta=float(eta), poles=poles, sum_rule=np.asarray(raw["sum_rule"]),
-        dominant_energies=_native.to_user_units(np.ascontiguousarray(raw["dominant_energy"], dtype=float), "energy"),
+        dominant_energies=_native.to_user_units(np.ascontiguousarray(raw["dominant_energy"]), "energy"),
         dominant_weights=np.asarray(raw["dominant_weight"]),
         removal_edge=_native.to_user_units(float(raw["removal_edge_ha"]), "energy"),
         addition_edge=_native.to_user_units(float(raw["addition_edge_ha"]), "energy"),

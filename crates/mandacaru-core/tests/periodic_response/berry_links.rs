@@ -294,10 +294,10 @@ fn string_phases_average_on_the_branch_of_their_circular_mean() {
     let (mean, spread) = links::circular_average(&[PI - 0.01, -PI + 0.01]).unwrap();
     assert!(links::wrap(mean - PI).abs() < 1e-12, "{mean}");
     assert!((spread - 0.01).abs() < 1e-12);
-    let (mean, _) = links::circular_average(&[0.2, 0.4]).unwrap();
+    let (mean, _) = links::circular_average(&[0.2f64, 0.4]).unwrap();
     assert!((mean - 0.3).abs() < 1e-12);
     assert!((links::wrap(-PI) - PI).abs() < 1e-15);
-    assert!(links::circular_average(&[]).is_err());
+    assert!(links::circular_average::<f64>(&[]).is_err());
 }
 
 #[test]

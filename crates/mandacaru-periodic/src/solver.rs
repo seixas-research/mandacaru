@@ -2,18 +2,20 @@
 use super::{
     invalid,
     ranks::{refuse_on_group, Features},
+    real::PeriodicReal,
     spectrum::{self, Smearing},
     Crystal, KPoint,
 };
 use mandacaru_math::checkpoint::Schedule;
 use mandacaru_math::{
-    fft::Fft3, linalg::davidson, linalg::eigen, linalg::rmm_diis, product, storage::MatrixSource,
-    storage::StoredMatrix, Buffer, Error, Level, Reservation, Result, C64,
+    fft::Fft3, linalg::davidson, linalg::eigen, linalg::rmm_diis, product, running_sum,
+    storage::MatrixSource, storage::StoredMatrix, Buffer, Error, Level, Reservation, Result, C64,
 };
 use mandacaru_models::grid_xc::GradientOperator;
 use mandacaru_models::term::{Energies, EnergySlot};
 use mandacaru_transport::Ranks;
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 type Matrix = DMatrix<C64>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScfAlgorithm {
@@ -130,30 +132,32 @@ impl Iteration {
             && self.exchange_residual.is_none_or(|r| r < options.tolerance)
     }
 }
-pub struct PeriodicResult {
-    pub energy: f64,
-    pub free_energy: f64,
-    pub extrapolated_energy: f64,
-    pub fermi: f64,
+/// The state an SCF ended in, in the scalar `R` it was solved in (the iteration record, the
+/// options and the reports of the float64-only features are float64).
+pub struct PeriodicResult<R: PeriodicReal = f64> {
+    pub energy: R,
+    pub free_energy: R,
+    pub extrapolated_energy: R,
+    pub fermi: R,
     pub converged: bool,
     pub history: Vec<Iteration>,
-    pub eigenvalues: Vec<Vec<f64>>,
-    pub occupations: Vec<Vec<f64>>,
-    pub coefficients: Vec<StoredMatrix>,
-    pub matrices: Vec<StoredMatrix>,
-    pub density: Buffer<f64>,
-    pub moments: Buffer<C64>,
-    pub potential: Buffer<f64>,
-    pub moment_potential: Buffer<C64>,
-    pub kinetic_density: Option<Buffer<f64>>,
-    pub kinetic_potential: Option<Buffer<f64>>,
-    pub terms: [f64; 5],
-    pub magnetization: f64,
-    pub spin_orbit_energy: Option<f64>,
+    pub eigenvalues: Vec<Vec<R>>,
+    pub occupations: Vec<Vec<R>>,
+    pub coefficients: Vec<StoredMatrix<R>>,
+    pub matrices: Vec<StoredMatrix<R>>,
+    pub density: Buffer<R>,
+    pub moments: Buffer<Complex<R>>,
+    pub potential: Buffer<R>,
+    pub moment_potential: Buffer<Complex<R>>,
+    pub kinetic_density: Option<Buffer<R>>,
+    pub kinetic_potential: Option<Buffer<R>>,
+    pub terms: [R; 5],
+    pub magnetization: R,
+    pub spin_orbit_energy: Option<R>,
     /// `E_U` (Hartree, already inside `energy`); `Some` only when the snapshot has a `hubbard` object.
-    pub hubbard_energy: Option<f64>,
+    pub hubbard_energy: Option<R>,
     /// Shell occupations and operators of a DFT+U run.
-    pub hubbard: Option<super::hubbard::Report>,
+    pub hubbard: Option<super::hubbard::Report<R>>,
     pub options: Options,
     /// How each `k`-point of the crystal (in the order of `Crystal::points`) was diagonalized in
     /// the last iteration: by irrep blocks, or whole with the reason (`irreps::irrep_blocking`
@@ -188,24 +192,96 @@ impl PeriodicResult {
         })
     }
 }
+impl<R: PeriodicReal> PeriodicResult<R> {
+    /// The result in the scalar `S`: every value widened exactly and rounded once. A float32 SCF
+    /// is handed to the float64 readers (forces, stress, bands, ...) this way, and a float64
+    /// start to a float32 SCF. The matrices keep how they are held (resident or on disk).
+    pub fn converted<S: PeriodicReal>(
+        &self,
+        ctx: &mandacaru_math::Context,
+    ) -> Result<PeriodicResult<S>>
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+        Complex<S>: mandacaru_math::archive::Scalar,
+    {
+        let one = |x: R| S::constant(x.report());
+        let ones = |values: &[R]| -> Vec<S> { values.iter().map(|x| one(*x)).collect() };
+        let real = |buffer: &Buffer<R>| -> Result<Buffer<S>> {
+            let mut out = ctx.allocate::<S>(buffer.as_slice().len())?;
+            for (to, from) in out.as_mut_slice().iter_mut().zip(buffer.as_slice()) {
+                *to = one(*from);
+            }
+            Ok(out)
+        };
+        let complex = |buffer: &Buffer<Complex<R>>| -> Result<Buffer<Complex<S>>> {
+            let mut out = ctx.allocate::<Complex<S>>(buffer.as_slice().len())?;
+            for (to, from) in out.as_mut_slice().iter_mut().zip(buffer.as_slice()) {
+                *to = Complex::new(one(from.re), one(from.im));
+            }
+            Ok(out)
+        };
+        let stored = |matrices: &[StoredMatrix<R>]| -> Result<Vec<StoredMatrix<S>>> {
+            matrices
+                .iter()
+                .map(|stored| {
+                    let archived = matches!(stored, StoredMatrix::Archived { .. });
+                    let read = stored.matrix(ctx)?;
+                    let value = read.map(|z| Complex::new(one(z.re), one(z.im)));
+                    StoredMatrix::new(ctx, value, archived)
+                })
+                .collect()
+        };
+        Ok(PeriodicResult {
+            energy: one(self.energy),
+            free_energy: one(self.free_energy),
+            extrapolated_energy: one(self.extrapolated_energy),
+            fermi: one(self.fermi),
+            converged: self.converged,
+            history: self.history.clone(),
+            eigenvalues: self.eigenvalues.iter().map(|row| ones(row)).collect(),
+            occupations: self.occupations.iter().map(|row| ones(row)).collect(),
+            coefficients: stored(&self.coefficients)?,
+            matrices: stored(&self.matrices)?,
+            density: real(&self.density)?,
+            moments: complex(&self.moments)?,
+            potential: real(&self.potential)?,
+            moment_potential: complex(&self.moment_potential)?,
+            kinetic_density: self.kinetic_density.as_ref().map(real).transpose()?,
+            kinetic_potential: self.kinetic_potential.as_ref().map(real).transpose()?,
+            terms: self.terms.map(one),
+            magnetization: one(self.magnetization),
+            spin_orbit_energy: self.spin_orbit_energy.map(one),
+            hubbard_energy: self.hubbard_energy.map(one),
+            hubbard: self.hubbard.as_ref().map(|report| report.converted()),
+            options: self.options.clone(),
+            irrep_blocking: self.irrep_blocking.clone(),
+            kept_bands: Default::default(),
+            _memory: ctx.reserve(self._memory.bytes())?,
+        })
+    }
+}
+
 mod checkpoint;
 mod fields;
 mod mixer;
+pub(crate) mod scalar;
 use fields::electrostatic;
 pub(super) use fields::{
-    electrostatic_energy, exchange_correlation, local_potential, local_potential_with,
-    magnetic_axial_rotations, reciprocal, spin_flips, star_average, sym_field, sym_pauli_fields,
-    sym_spin_fields, sym_vector, GridFft, GridFftRef, LocalPotential, Spectral, SpectralIn,
+    electrostatic_energy, exchange_correlation, exchange_correlation_in, local_potential,
+    local_potential_in, local_potential_with, magnetic_axial_rotations, reciprocal, reciprocal_in,
+    spin_flips, star_average, sym_field, sym_pauli_fields, sym_spin_fields, sym_vector, GridFft,
+    GridFftRef, LocalPotential, Spectral, SpectralIn,
 };
 use mixer::{pack, unpack, Mixer, MIXER_RESTART};
+use scalar::Scf;
 
-pub fn diagonalize(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+pub fn diagonalize<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     // A DFT+U operator is not part of (v, w): this entry point would silently drop it.
     if c.hubbard.as_ref().is_some_and(|h| h.is_active()) {
         return Err(invalid(
@@ -216,14 +292,14 @@ pub fn diagonalize(
 }
 /// [`diagonalize`] with the optional `p x p` DFT+U operator of this spin channel, added to the
 /// moment operator before the `C O C^dagger` product.
-pub fn diagonalize_with(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+pub fn diagonalize_with<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     // The exact exchange K(k) of a hybrid is not part of (v, w) either: this entry point would
     // silently diagonalize a different Hamiltonian.
     if c.screened_exchange()?.is_some() {
@@ -236,15 +312,15 @@ pub fn diagonalize_with(
 }
 
 /// [`diagonalize_with`] with an optional exact exchange matrix K(k), added as -fraction K(k).
-pub fn diagonalize_with_exchange(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+pub fn diagonalize_with_exchange<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     diagonalize_with_solver(
         c,
         data,
@@ -260,19 +336,19 @@ pub fn diagonalize_with_exchange(
     )
 }
 
-pub fn diagonalize_with_solver(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
+pub fn diagonalize_with_solver<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
     eigensolver: Eigensolver,
     switch_tolerance: f64,
     current_residual: f64,
-    previous_y: Option<&Matrix>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+    previous_y: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     diagonalize_with_solver_ws(
         c,
         data,
@@ -289,31 +365,31 @@ pub fn diagonalize_with_solver(
     )
 }
 
-pub fn diagonalize_with_solver_ws(
-    c: &Crystal,
-    data: &KPoint,
-    v: &[f64],
-    w: &[C64],
-    kinetic_potential: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
+pub fn diagonalize_with_solver_ws<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
     eigensolver: Eigensolver,
     switch_tolerance: f64,
     current_residual: f64,
-    previous_y: Option<&Matrix>,
-    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
-    let (eigenvalues, coefficients, ortho, _) = diagonalize_with_solver_ws_irreps(
+    previous_y: Option<&DMatrix<Complex<R>>>,
+    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace<R>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
+    let (eigenvalues, coefficients, ortho, _) = diagonalize_point(
         c,
         data,
-        super::spinor::SpinorPotential {
-            fields: v,
+        super::terms::Potentials {
+            local: v,
             moments: w,
             kinetic: kinetic_potential,
             hubbard,
             exchange,
         },
-        super::spinor::SpinorDiagOptions {
+        scalar::DiagOptions {
             eigensolver,
             switch_tolerance,
             current_residual,
@@ -325,47 +401,70 @@ pub fn diagonalize_with_solver_ws(
     Ok((eigenvalues, coefficients, ortho))
 }
 
-/// The eigenvalues, the AO and the Lowdin eigenvectors of one `k`-point, and the part of its
-/// Hamiltonian between the irrep blocks when the blocks were offered but the Hamiltonian coupled
-/// them (the point was then solved whole).
-fn diagonalize_with_solver_ws_irreps(
-    c: &Crystal,
-    data: &KPoint,
-    potential: super::spinor::SpinorPotential<'_>,
-    diag: super::spinor::SpinorDiagOptions<'_>,
-    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace>,
-) -> Result<(Vec<f64>, Matrix, Matrix, Option<f64>)> {
-    if c.spinor {
-        return super::spinor::diagonalize_with_solver_and_irreps(c, data, potential, diag);
+/// [`diagonalize`] in the scalar `R` the crystal is solved in: the eigenvalues, the AO and the
+/// Lowdin eigenvectors of one `k`-point of a crystal whose Hamiltonian is the fixed part, the
+/// compensation moments `w`, the local potential `v` and a meta-GGA's kinetic potential (a
+/// spinor crystal's `v` and `w` are its Pauli channels). A DFT+U or a hybrid crystal is refused
+/// by name: their operators are not among these arguments, and are never dropped.
+pub fn diagonalize_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    eigensolver: Eigensolver,
+    previous_y: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
+    if c.hubbard.as_ref().is_some_and(|h| h.is_active()) {
+        return Err(invalid(
+            "the scalar-generic diagonalization has no DFT+U operator argument",
+        ));
     }
-    let super::spinor::SpinorPotential {
-        fields: v,
-        moments: w,
-        kinetic: kinetic_potential,
-        hubbard,
-        exchange,
-    } = potential;
-    let super::spinor::SpinorDiagOptions {
-        eigensolver,
-        switch_tolerance,
-        current_residual,
-        previous_y,
-        irrep_projectors,
-    } = diag;
-    let h = super::terms::hamiltonian(
+    if c.screened_exchange()?.is_some() {
+        return Err(invalid(
+            "the scalar-generic diagonalization has no exact exchange argument",
+        ));
+    }
+    let (eigenvalues, coefficients, ortho, _) = diagonalize_point(
         c,
         data,
-        &super::terms::Potentials {
+        super::terms::Potentials {
             local: v,
             moments: w,
             kinetic: kinetic_potential,
-            hubbard,
-            exchange,
+            hubbard: None,
+            exchange: None,
         },
-        projector_ws,
+        scalar::DiagOptions {
+            eigensolver,
+            switch_tolerance: 1e-2,
+            current_residual: 0.0,
+            previous_y,
+            irrep_projectors: None,
+        },
+        None,
     )?;
+    Ok((eigenvalues, coefficients, ortho))
+}
+
+/// The eigenvalues, the AO coefficients and the Lowdin eigenvectors of one `k`-point (a spinor's
+/// `2m x 2m`, spin-major), in the scalar `R` of the crystal, and the part of its Hamiltonian
+/// between the irrep blocks when the blocks were offered but the Hamiltonian coupled them (the
+/// point was then solved whole).
+pub(crate) fn diagonalize_point<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    potential: super::terms::Potentials<'_, R>,
+    diag: scalar::DiagOptions<'_, R>,
+    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace<R>>,
+) -> Result<scalar::Diagonalized<R>> {
+    let h = if c.spinor {
+        super::terms::spinor_hamiltonian(c, data, &potential)?
+    } else {
+        super::terms::hamiltonian(c, data, &potential, projector_ws)?
+    };
     let mut coupled = None;
-    if let Some(projectors) = irrep_projectors {
+    if let Some(projectors) = diag.irrep_projectors {
         match projectors.solve_exact(&h)? {
             Ok((eigenvalues, coefficients, ortho)) => {
                 return Ok((eigenvalues, coefficients, ortho, None));
@@ -373,15 +472,48 @@ fn diagonalize_with_solver_ws_irreps(
             Err(coupling) => coupled = Some(coupling),
         }
     }
-    let h_ortho = data.lowdin.adjoint() * h * &data.lowdin;
-    let h_ortho = (&h_ortho + h_ortho.adjoint()) * C64::new(0.5, 0.);
+    // A spinor's Lowdin matrix is the point's, block diagonal in spin; a collinear point's is
+    // borrowed as it is.
+    let spinor_lowdin;
+    let lowdin = if c.spinor {
+        spinor_lowdin = super::spinor::lowdin_block(data, c.m, true);
+        &spinor_lowdin
+    } else {
+        &data.lowdin
+    };
+    let (eps, coefficients, y) = solve_in_basis(
+        lowdin,
+        h,
+        diag.eigensolver,
+        diag.switch_tolerance,
+        diag.current_residual,
+        diag.previous_y,
+    )?;
+    Ok((eps, coefficients, y, coupled))
+}
 
+/// The eigenvalues, the AO coefficients and the Lowdin eigenvectors of the Hamiltonian `h` of one
+/// `k`-point (the non-orthogonal Bloch basis, `lowdin` its Lowdin matrix: a spinor's is block
+/// diagonal), in the scalar `R` of the crystal. The iterative solvers stop at `1e-6` Hartree,
+/// raised to thirty-two roundings where that is below what the arithmetic gives (float32; at
+/// float64 as entered).
+fn solve_in_basis<R: PeriodicReal>(
+    lowdin: &DMatrix<Complex<R>>,
+    h: DMatrix<Complex<R>>,
+    eigensolver: Eigensolver,
+    switch_tolerance: f64,
+    current_residual: f64,
+    previous_y: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
+    let h_ortho = lowdin.adjoint() * h * lowdin;
+    let h_ortho = (&h_ortho + h_ortho.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
+    let tolerance = mandacaru_math::raised_tolerance::<R>(1e-6, 32);
     let (eps, y) = match eigensolver {
         Eigensolver::Direct => eigen(h_ortho)?,
-        Eigensolver::Davidson => davidson(&h_ortho, previous_y, 1e-6, 4)?,
+        Eigensolver::Davidson => davidson(&h_ortho, previous_y, tolerance, 4)?,
         Eigensolver::RmmDiis => {
             if let Some(y_prev) = previous_y {
-                rmm_diis(&h_ortho, y_prev, 1e-6, 3)?
+                rmm_diis(&h_ortho, y_prev, tolerance, 3)?
             } else {
                 eigen(h_ortho)?
             }
@@ -389,16 +521,16 @@ fn diagonalize_with_solver_ws_irreps(
         Eigensolver::Mixed => {
             if current_residual < switch_tolerance {
                 if let Some(y_prev) = previous_y {
-                    rmm_diis(&h_ortho, y_prev, 1e-6, 3)?
+                    rmm_diis(&h_ortho, y_prev, tolerance, 3)?
                 } else {
-                    davidson(&h_ortho, previous_y, 1e-6, 4)?
+                    davidson(&h_ortho, previous_y, tolerance, 4)?
                 }
             } else {
-                davidson(&h_ortho, previous_y, 1e-6, 4)?
+                davidson(&h_ortho, previous_y, tolerance, 4)?
             }
         }
     };
-    Ok((eps, &data.lowdin * &y, y, coupled))
+    Ok((eps, lowdin * &y, y))
 }
 /// The fields of [`bare_hamiltonian`]: the electrostatic potential on the grid and the channel
 /// potentials of zero electron density (the Gaussian ions' field, `conj(u_ion) + linear`).
@@ -469,7 +601,7 @@ pub fn hartree_energy(
 
 /// The lanes of a crystal's spin channel and k-point tasks: the layout's `kpts`, refused when it
 /// exceeds the `tasks` the crystal has (a layout never leaves lanes idle).
-pub(super) fn kpoint_lanes(c: &Crystal, tasks: usize) -> Result<usize> {
+pub(super) fn kpoint_lanes<R: PeriodicReal>(c: &Crystal<R>, tasks: usize) -> Result<usize> {
     let kpts = c.context.layout().kpts;
     if kpts > tasks && !c.context.auto_layout() {
         return Err(invalid(format!(
@@ -488,15 +620,13 @@ pub(super) fn kpoint_lanes(c: &Crystal, tasks: usize) -> Result<usize> {
 /// width, and every lane adds the terms in order on its range: each point receives the same
 /// additions in the same order whatever the split, so the field does not depend on the processor
 /// count or the layout. Each lane reads the matrices itself, one at a time.
-pub(super) fn accumulate_densities<'a>(
-    c: &'a Crystal,
+pub(super) fn accumulate_densities<'a, R: PeriodicReal>(
+    c: &'a Crystal<R>,
     terms: usize,
-    term: impl Fn(usize) -> Result<(&'a KPoint, Matrix, f64, usize)> + Sync,
-    out: &mut [f64],
+    term: impl Fn(usize) -> Result<(&'a KPoint<R>, DMatrix<Complex<R>>, R, usize)> + Sync,
+    out: &mut [R],
 ) -> Result<()> {
-    use mandacaru_math::{
-        projection::density_tile, projection::hermitian_density_tiles_accumulate_range,
-    };
+    use mandacaru_math::projection::density_tile;
     let n = c.grid.index.points();
     let tile = density_tile(n);
     let tiles = n.div_ceil(tile);
@@ -505,7 +635,7 @@ pub(super) fn accumulate_densities<'a>(
         .map(|l| (l * tiles / lanes * tile).min(n))
         .collect();
     // Lane `l` owns points `bounds[l]..bounds[l + 1]` of every channel.
-    let mut ranges: Vec<(usize, Vec<&mut [f64]>)> =
+    let mut ranges: Vec<(usize, Vec<&mut [R]>)> =
         (0..lanes).map(|l| (bounds[l], Vec::new())).collect();
     for mut field in out.chunks_mut(n) {
         for (l, range) in ranges.iter_mut().enumerate() {
@@ -518,7 +648,7 @@ pub(super) fn accumulate_densities<'a>(
         .run_lanes(Level::Threads, &mut ranges, |_, (first, fields)| {
             for t in 0..terms {
                 let (point, matrix, weight, channel) = term(t)?;
-                hermitian_density_tiles_accumulate_range(
+                R::density_range(
                     &c.context,
                     &point.psi,
                     &matrix,
@@ -532,26 +662,28 @@ pub(super) fn accumulate_densities<'a>(
         })
 }
 
-pub(super) fn density(
-    c: &Crystal,
-    matrices: &[StoredMatrix],
-) -> Result<(Buffer<f64>, Buffer<C64>)> {
+/// The density on the grid and the moments of the compensation charges of the density matrices
+/// `matrices` of a crystal, in the scalar `R` the crystal is solved in.
+pub fn density<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
+    matrices: &[M],
+) -> Result<(Buffer<R>, Buffer<Complex<R>>)> {
     density_on(c, Ranks::whole(), matrices)
 }
 
 /// [`density`] of a crystal whose k-points are split across `ranks`: `matrices` holds the density
 /// matrices of the points this rank owns (placeholders elsewhere), and every rank ends with the
 /// density of all of them, the sum over the points taken in the order of the points.
-pub(super) fn density_on(
-    c: &Crystal,
+pub(super) fn density_on<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     ranks: Ranks<'_>,
-    matrices: &[StoredMatrix],
-) -> Result<(Buffer<f64>, Buffer<C64>)> {
+    matrices: &[M],
+) -> Result<(Buffer<R>, Buffer<Complex<R>>)> {
     if c.spinor {
         c.require_whole("the spinor density")?;
         return super::spinor::density(c, matrices);
     }
-    let visits: Vec<(usize, f64)> = c
+    let visits: Vec<(usize, R)> = c
         .points
         .iter()
         .enumerate()
@@ -567,12 +699,12 @@ pub(super) fn density_on(
 /// weights carry the partner, and the matrix of the compensation moments is completed by the
 /// conjugate partner's ([`Conjugation::completed`](super::pairing::Conjugation::completed)).
 /// A scalar crystal only.
-pub(super) fn density_over(
-    c: &Crystal,
-    matrices: &[StoredMatrix],
-    visits: &[(usize, f64)],
+pub(super) fn density_over<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
+    matrices: &[M],
+    visits: &[(usize, R)],
     pairs: Option<&super::pairing::Conjugation>,
-) -> Result<(Buffer<f64>, Buffer<C64>)> {
+) -> Result<(Buffer<R>, Buffer<Complex<R>>)> {
     density_over_on(c, Ranks::whole(), matrices, visits, pairs)
 }
 
@@ -580,13 +712,13 @@ pub(super) fn density_over(
 /// owns, and the running sums (the projected matrix and the density of the spin channel) pass
 /// from rank to rank in rank order ([`Ranks::fold`]), so that every addition happens in the
 /// order of the visits, as on one process.
-pub(super) fn density_over_on(
-    c: &Crystal,
+pub(super) fn density_over_on<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     ranks: Ranks<'_>,
-    matrices: &[StoredMatrix],
-    visits: &[(usize, f64)],
+    matrices: &[M],
+    visits: &[(usize, R)],
     pairs: Option<&super::pairing::Conjugation>,
-) -> Result<(Buffer<f64>, Buffer<C64>)> {
+) -> Result<(Buffer<R>, Buffer<Complex<R>>)> {
     c.agree(ranks)?;
     if c.spinor {
         return Err(invalid(
@@ -606,23 +738,25 @@ pub(super) fn density_over_on(
             "a density needs one matrix per visited point and spin channel",
         ));
     }
-    let mut rho = c.context.allocate::<f64>(c.spins * n)?;
-    let mut q = c.context.allocate::<C64>(c.channels)?;
-    let mut projected = Matrix::zeros(p, p);
+    let mut rho = c.context.allocate::<R>(c.spins * n)?;
+    let mut q = c.context.allocate::<Complex<R>>(c.channels)?;
+    let mut projected = DMatrix::<Complex<R>>::zeros(p, p);
     // Both spin channels are summed over the k-points before either is averaged over the
     // operations: a spin flip averages the two with each other.
-    let mut raw = c.context.allocate::<f64>(c.spins * n)?;
+    let mut raw = c.context.allocate::<R>(c.spins * n)?;
     // The visits this rank owns, by index into `visits`.
     let own: Vec<usize> = (0..nk).filter(|&v| c.share.owns(visits[v].0)).collect();
     // The additions of the visits this rank owns to the projected matrix and the density of
     // channel `s`: the serial loop, restricted to the rank's points.
-    let add = |s: usize, projected: &mut Matrix, field: &mut [f64]| -> Result<()> {
+    let add = |s: usize, projected: &mut DMatrix<Complex<R>>, field: &mut [R]| -> Result<()> {
         for &visit in &own {
             let (k, weight) = visits[visit];
             let data = &c.points[k];
             let d = matrices[s * nk + visit].matrix(&c.context)?;
-            *projected +=
-                data.projections.adjoint() * &*d * &data.projections * C64::new(weight, 0.);
+            *projected += data.projections.adjoint()
+                * &*d
+                * &data.projections
+                * Complex::new(weight, R::ZERO);
         }
         accumulate_densities(
             c,
@@ -649,36 +783,58 @@ pub(super) fn density_over_on(
             continue;
         }
         // The projected matrix then the density of this channel, as one accumulator that passes
-        // from rank to rank: each rank's additions follow the lower ranks'.
+        // from rank to rank: each rank's additions follow the lower ranks'. The wire words are
+        // float64 (an outside interface): each `R` is widened exactly and narrowed back, no
+        // arithmetic happens on the wire.
         let split = 2 * p * p;
         let mut state = c.context.allocate::<f64>(split + n)?;
         for (j, z) in projected.iter().enumerate() {
-            state.as_mut_slice()[2 * j] = z.re;
-            state.as_mut_slice()[2 * j + 1] = z.im;
+            state.as_mut_slice()[2 * j] = z.re.report();
+            state.as_mut_slice()[2 * j + 1] = z.im.report();
         }
-        state.as_mut_slice()[split..].copy_from_slice(&raw.as_slice()[s * n..(s + 1) * n]);
+        for (to, from) in state.as_mut_slice()[split..]
+            .iter_mut()
+            .zip(&raw.as_slice()[s * n..(s + 1) * n])
+        {
+            *to = from.report();
+        }
+        let mut field = c.context.allocate::<R>(n)?;
         ranks.fold(state.as_mut_slice(), &mut |state| {
-            let (flat, field) = state.split_at_mut(split);
+            let (flat, wire) = state.split_at_mut(split);
             for (j, z) in projected.iter_mut().enumerate() {
-                *z = C64::new(flat[2 * j], flat[2 * j + 1]);
+                *z = Complex::new(R::constant(flat[2 * j]), R::constant(flat[2 * j + 1]));
             }
-            add(s, &mut projected, field)?;
+            for (to, from) in field.as_mut_slice().iter_mut().zip(wire.iter()) {
+                *to = R::constant(*from);
+            }
+            add(s, &mut projected, field.as_mut_slice())?;
             for (j, z) in projected.iter().enumerate() {
-                flat[2 * j] = z.re;
-                flat[2 * j + 1] = z.im;
+                flat[2 * j] = z.re.report();
+                flat[2 * j + 1] = z.im.report();
+            }
+            for (to, from) in wire.iter_mut().zip(field.as_slice()) {
+                *to = from.report();
             }
             Ok(())
         })?;
         for (j, z) in projected.iter_mut().enumerate() {
-            *z = C64::new(state.as_slice()[2 * j], state.as_slice()[2 * j + 1]);
+            *z = Complex::new(
+                R::constant(state.as_slice()[2 * j]),
+                R::constant(state.as_slice()[2 * j + 1]),
+            );
         }
-        raw.as_mut_slice()[s * n..(s + 1) * n].copy_from_slice(&state.as_slice()[split..]);
+        for (to, from) in raw.as_mut_slice()[s * n..(s + 1) * n]
+            .iter_mut()
+            .zip(&state.as_slice()[split..])
+        {
+            *to = R::constant(*from);
+        }
     }
     if let Some(pairs) = pairs {
         projected = pairs.completed(&projected)?;
     }
     sym_spin_fields(c, raw.as_slice(), rho.as_mut_slice())?;
-    let mut raw = c.context.allocate::<C64>(c.channels)?;
+    let mut raw = c.context.allocate::<Complex<R>>(c.channels)?;
     for a in 0..c.channels {
         raw.as_mut_slice()[a] = (0..p)
             .flat_map(|i| (0..p).map(move |j| (i, j)))
@@ -718,17 +874,75 @@ pub(super) fn energy_on(
     q: &[C64],
     tau: Option<&[f64]>,
 ) -> Result<Energies> {
+    let fft = match fft {
+        GridFft::Float64(fft) => return energy_in(c, ranks, fft, matrices, rho, q, tau),
+        fft => fft,
+    };
     c.agree(ranks)?;
+    let total = total_density(c, rho)?;
+    let band = band_energy(c, ranks, matrices)?;
+    let electro_energy = electrostatic_energy(c, fft, total.as_slice(), q)?;
+    let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
+        exchange_correlation(c, fft, rho, tau)?.energy
+    } else {
+        super::fields::energy(c, fft.as_ref(), rho, c.spins)?
+    };
+    Ok(energy_slots(c.constant, band, electro_energy, xc_energy))
+}
+
+/// [`energy_on`] in the scalar `R` of the crystal: the band energy, the electrostatics, the
+/// exchange-correlation and the constant are all of it.
+pub fn energy_in<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    fft: &mut Fft3<R>,
+    matrices: &[M],
+    rho: &[R],
+    q: &[Complex<R>],
+    tau: Option<&[R]>,
+) -> Result<Energies<R>> {
+    c.agree(ranks)?;
+    let total = total_density(c, rho)?;
+    let band = band_energy(c, ranks, matrices)?;
+    let electro_energy = fields::electrostatic_energy_in(c, fft, total.as_slice(), q)?;
+    let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
+        fields::exchange_correlation_in(c, fft, rho, tau)?.energy
+    } else {
+        super::fields::energy_in(c, fft, rho, c.spins)?
+    };
+    Ok(energy_slots(c.constant, band, electro_energy, xc_energy))
+}
+
+fn energy_slots<R: PeriodicReal>(constant: R, band: R, hartree: R, xc: R) -> Energies<R> {
+    let mut energies = Energies::default();
+    energies.add(EnergySlot::OneBody, band);
+    energies.add(EnergySlot::Hartree, hartree);
+    energies.add(EnergySlot::Xc, xc);
+    energies.add(EnergySlot::Constant, constant);
+    energies
+}
+
+/// The charge density `rho` of the spin layout of the crystal, summed over the spin channels.
+fn total_density<R: PeriodicReal>(c: &Crystal<R>, rho: &[R]) -> Result<Buffer<R>> {
     let n = c.grid.index.points();
-    let mut total = c.context.allocate::<f64>(n)?;
+    let mut total = c.context.allocate::<R>(n)?;
     for k in 0..n {
         total.as_mut_slice()[k] = if c.spinor {
             rho[k]
         } else {
-            (0..c.spins).map(|s| rho[s * n + k]).sum()
+            running_sum((0..c.spins).map(|s| rho[s * n + k]))
         };
     }
-    // The band-energy term of every point this rank owns, spin channel by spin channel.
+    Ok(total)
+}
+
+/// The band energy of the fixed one-body part: the term of every point this rank owns, spin
+/// channel by spin channel, gathered over the ranks in the order of the points.
+fn band_energy<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    matrices: &[M],
+) -> Result<R> {
     let own = (0..c.spins)
         .flat_map(|s| {
             c.points
@@ -741,31 +955,30 @@ pub(super) fn energy_on(
             let matrix = matrices[s * c.points.len() + k].matrix(&c.context)?;
             if c.spinor {
                 Ok(d.weight * super::spinor::fixed_energy(d, &matrix, c.m))
-            } else {
+            } else if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
                 Ok(d.weight * (&*matrix * &d.fixed).trace().re)
+            } else {
+                // `tr(D F)` is a sum over the matrix of terms of both signs (the fixed part holds
+                // the kinetic energy): at float32 the accumulator keeps each rounding.
+                let mut trace = mandacaru_math::Accumulator::new(R::ZERO);
+                for j in 0..matrix.ncols() {
+                    for i in 0..matrix.nrows() {
+                        let (a, b) = (matrix[(i, j)], d.fixed[(j, i)]);
+                        trace.add(a.re * b.re);
+                        trace.add(-(a.im * b.im));
+                    }
+                }
+                Ok(d.weight * trace.total())
             }
         })
-        .collect::<Result<Vec<f64>>>()?;
-    let band = if ranks.is_whole() {
-        own.iter().sum::<f64>()
-    } else {
-        ranks
-            .gather_sets(c.share.total, c.spins, 1, &own)?
-            .iter()
-            .sum::<f64>()
-    };
-    let electro_energy = electrostatic_energy(c, fft, total.as_slice(), q)?;
-    let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
-        exchange_correlation(c, fft, rho, tau)?.energy
-    } else {
-        super::fields::energy(c, fft.as_ref(), rho, c.spins)?
-    };
-    let mut energies = Energies::default();
-    energies.add(EnergySlot::OneBody, band);
-    energies.add(EnergySlot::Hartree, electro_energy);
-    energies.add(EnergySlot::Xc, xc_energy);
-    energies.add(EnergySlot::Constant, c.constant);
-    Ok(energies)
+        .collect::<Result<Vec<R>>>()?;
+    if ranks.is_whole() {
+        return Ok(running_sum(own.iter().copied()));
+    }
+    // The wire words are float64: widened exactly and narrowed back, no arithmetic on the wire.
+    let wire: Vec<f64> = own.iter().map(|v| v.report()).collect();
+    let gathered = ranks.gather_sets(c.share.total, c.spins, 1, &wire)?;
+    Ok(running_sum(gathered.iter().map(|v| R::constant(*v))))
 }
 /// Whether `error` is the memory budget refusing a request, the one error a repeated SCF that
 /// does not fit beside the first run's result may be dropped for.
@@ -780,8 +993,8 @@ fn is_memory_refusal(error: &Error) -> bool {
 /// the iteration record (`max_iterations` records) and the DFT+U state (`hub_bytes`) once the loop
 /// is done; `reserved` adds the mixed state (the fields, the moments and, for a hybrid, the exchange
 /// operators of `exchange_len` numbers), which the loop gives back.
-fn entry_figures(
-    c: &Crystal,
+fn entry_figures<R: PeriodicReal>(
+    c: &Crystal<R>,
     options: &Options,
     hub_bytes: usize,
     meta: bool,
@@ -806,70 +1019,88 @@ fn entry_figures(
 /// either smearing or Bloechl-corrected tetrahedron integration. Every row holds the crystal's
 /// `bands()` levels: levels of another count (the scalar orbitals of a spinor crystal's guess)
 /// go through [`occupations_of_levels`] with their own degeneracy.
-pub(crate) fn compute_occupations(
-    c: &Crystal,
-    eigenvalues: &[Vec<f64>],
+pub(crate) fn compute_occupations<R: PeriodicReal>(
+    c: &Crystal<R>,
+    eigenvalues: &[Vec<R>],
     options: &Options,
-) -> Result<(f64, Vec<Vec<f64>>, f64)> {
+) -> Result<(R, Vec<Vec<R>>, R)> {
     if eigenvalues.iter().any(|row| row.len() != c.bands()) {
         return Err(invalid(
             "every k-point must hold the crystal's bands to be occupied at its degeneracy",
         ));
     }
-    occupations_of_levels(c, eigenvalues, options, c.degeneracy())
+    occupations_of_levels(c, eigenvalues, options, R::constant(c.degeneracy()))
 }
 
 /// [`compute_occupations`] of levels that each hold `degeneracy` electrons: the crystal's own
 /// (`Crystal::degeneracy`) for its bands, two for the scalar orbitals of a spinor crystal's
 /// starting guess (a scalar level is a spin pair even when the crystal's levels are spinors).
-pub(crate) fn occupations_of_levels(
-    c: &Crystal,
-    eigenvalues: &[Vec<f64>],
+pub(crate) fn occupations_of_levels<R: PeriodicReal>(
+    c: &Crystal<R>,
+    eigenvalues: &[Vec<R>],
     options: &Options,
-    degeneracy: f64,
-) -> Result<(f64, Vec<Vec<f64>>, f64)> {
+    degeneracy: R,
+) -> Result<(R, Vec<Vec<R>>, R)> {
     if options.smearing == Smearing::Tetrahedron {
         return tetrahedron_occupations(c, eigenvalues, degeneracy);
     }
-    let weights: Vec<_> = (0..c.spins)
+    smeared_occupations_in(c, eigenvalues, options, degeneracy)
+}
+
+/// [`occupations_of_levels`] of a smearing (not the tetrahedron, whose weights are
+/// `tetrahedron_occupations`) in the scalar `R` of the crystal: the Fermi level, the occupations
+/// and the entropy `-T S` are all of it, the width rounded once.
+pub fn smeared_occupations_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    eigenvalues: &[Vec<R>],
+    options: &Options,
+    degeneracy: R,
+) -> Result<(R, Vec<Vec<R>>, R)> {
+    if options.smearing == Smearing::Tetrahedron {
+        return Err(Error::Unsupported(
+            "a smearing of the electrons does not give tetrahedron weights".into(),
+        ));
+    }
+    let weights: Vec<R> = (0..c.spins)
         .flat_map(|_| c.points.iter().map(|p| p.weight))
         .collect();
+    let width = R::constant(options.width);
     let mu = spectrum::fermi(
         eigenvalues,
         &weights,
         c.electrons,
         options.smearing,
-        options.width,
+        width,
         degeneracy,
     )?;
-    let occupations: Vec<Vec<f64>> = eigenvalues
+    let occupations: Vec<Vec<R>> = eigenvalues
         .iter()
         .map(|e| {
             e.iter()
-                .map(|e| degeneracy * options.smearing.occupation((e - mu) / options.width))
+                .map(|e| degeneracy * options.smearing.occupation((*e - mu) / width))
                 .collect()
         })
         .collect();
-    let entropy = -options.width
+    let entropy = -width
         * degeneracy
         * eigenvalues
             .iter()
             .zip(&weights)
             .map(|(eps, w)| {
-                w * eps
+                *w * eps
                     .iter()
-                    .map(|e| options.smearing.entropy((e - mu) / options.width))
-                    .sum::<f64>()
+                    .map(|e| options.smearing.entropy((*e - mu) / width))
+                    .sum::<R>()
             })
-            .sum::<f64>();
+            .sum::<R>();
     Ok((mu, occupations, entropy))
 }
 
-fn tetrahedron_occupations(
-    c: &Crystal,
-    eigenvalues: &[Vec<f64>],
-    degeneracy: f64,
-) -> Result<(f64, Vec<Vec<f64>>, f64)> {
+fn tetrahedron_occupations<R: PeriodicReal>(
+    c: &Crystal<R>,
+    eigenvalues: &[Vec<R>],
+    degeneracy: R,
+) -> Result<(R, Vec<Vec<R>>, R)> {
     let nk = c.points.len();
     // The levels the caller holds per point: the crystal's bands, or the scalar orbitals of a
     // spinor crystal's starting guess (half as many).
@@ -954,7 +1185,7 @@ fn tetrahedron_occupations(
         map
     };
 
-    let mut full_eps = vec![0.; c.spins * n_full * bands];
+    let mut full_eps = vec![R::ZERO; c.spins * n_full * bands];
     for s in 0..c.spins {
         for (tet_idx, &k) in full_to_irr.iter().enumerate() {
             let dst = (s * n_full + tet_idx) * bands;
@@ -962,18 +1193,18 @@ fn tetrahedron_occupations(
         }
     }
     let mu = tet.fermi_level(&full_eps, c.spins, bands, c.electrons, degeneracy)?;
-    let mut occupations = vec![vec![0.; bands]; c.spins * nk];
+    let mut occupations = vec![vec![R::ZERO; bands]; c.spins * nk];
     for s in 0..c.spins {
         let slice = &full_eps[s * n_full * bands..(s + 1) * n_full * bands];
         let full_w = tet.occupation_weights(slice, bands, mu, true)?;
         for (tet_idx, &k) in full_to_irr.iter().enumerate() {
-            let scale = degeneracy / (n_full as f64 * c.points[k].weight);
+            let scale = degeneracy / (R::constant(n_full as f64) * c.points[k].weight);
             for b in 0..bands {
                 occupations[s * nk + k][b] += scale * full_w[tet_idx * bands + b];
             }
         }
     }
-    Ok((mu, occupations, 0.0))
+    Ok((mu, occupations, R::ZERO))
 }
 
 impl Crystal {
@@ -981,9 +1212,74 @@ impl Crystal {
         self.solve_with(options, None, None)
     }
 
+    /// The SCF of a crystal of the float32 precision: the crystal is converted to `f32` (its
+    /// samples shared, its tables rounded once), `run` solves it in float32 arithmetic, and the
+    /// result is widened exactly for the float64 readers (forces, stress, bands, ...) that have
+    /// not been ported to float32 yet. The conversion is TEMPORARY: it ends with the last of those
+    /// readers.
+    fn in_float32(
+        &self,
+        initial: Option<&PeriodicResult>,
+        shifts: Option<&[Matrix]>,
+        run: impl FnOnce(
+            &Crystal<f32>,
+            Option<&PeriodicResult<f32>>,
+            Option<&[DMatrix<Complex<f32>>]>,
+        ) -> Result<PeriodicResult<f32>>,
+    ) -> Result<PeriodicResult> {
+        let narrow = self.converted::<f32>()?;
+        let initial = initial
+            .map(|state| state.converted::<f32>(&self.context))
+            .transpose()?;
+        let shifts: Option<Vec<DMatrix<Complex<f32>>>> = shifts.map(|operators| {
+            operators
+                .iter()
+                .map(|m| m.map(|z| Complex::new(z.re as f32, z.im as f32)))
+                .collect()
+        });
+        run(&narrow, initial.as_ref(), shifts.as_deref())?.converted(&self.context)
+    }
+
+    /// [`Crystal::solve_ranked`] in the precision of the crystal.
+    fn solve_in_precision(
+        &self,
+        ranks: Ranks<'_>,
+        options: &Options,
+        initial: Option<&PeriodicResult>,
+        shifts: Option<&[Matrix]>,
+        hubbard_override: Option<&super::hubbard::Spec>,
+        checkpoint: Option<&Schedule>,
+    ) -> Result<PeriodicResult> {
+        if self.precision == mandacaru_math::storage::Precision::Float32 {
+            return self.in_float32(initial, shifts, |c, initial, shifts| {
+                c.solve_ranked(
+                    ranks,
+                    options,
+                    initial,
+                    shifts,
+                    hubbard_override,
+                    checkpoint,
+                )
+            });
+        }
+        self.solve_ranked(
+            ranks,
+            options,
+            initial,
+            shifts,
+            hubbard_override,
+            checkpoint,
+        )
+    }
+
     /// The SCF with every `k`-point diagonalized whole, the reference the irrep blocks of
     /// [`Crystal::solve`] are held to (`irreps::irrep_blocking` lists which points it blocks).
     pub fn solve_unblocked(&self, options: &Options) -> Result<PeriodicResult> {
+        if self.precision == mandacaru_math::storage::Precision::Float32 {
+            return self.in_float32(None, None, |c, initial, shifts| {
+                c.solve_from_mode(options, initial, shifts, None, None, false)
+            });
+        }
         self.solve_from_mode(options, None, None, None, None, false)
     }
 
@@ -1020,7 +1316,7 @@ impl Crystal {
         shifts: Option<&[Matrix]>,
         hubbard_override: Option<&super::hubbard::Spec>,
     ) -> Result<PeriodicResult> {
-        self.solve_ranked(
+        self.solve_in_precision(
             Ranks::whole(),
             options,
             initial,
@@ -1038,7 +1334,7 @@ impl Crystal {
         options: &Options,
         schedule: &Schedule,
     ) -> Result<PeriodicResult> {
-        self.solve_ranked(Ranks::whole(), options, None, None, None, Some(schedule))
+        self.solve_in_precision(Ranks::whole(), options, None, None, None, Some(schedule))
     }
 
     /// [`Crystal::solve`] of the crystal this rank of `ranks` built (`Distributed::solve_on`):
@@ -1058,7 +1354,7 @@ impl Crystal {
     /// Several ranks run scalar, semilocal crystals with no DFT+U, shifts or exchange; any other
     /// raises.
     pub(crate) fn solve_on(&self, ranks: Ranks<'_>, options: &Options) -> Result<PeriodicResult> {
-        self.solve_ranked(ranks, options, None, None, None, None)
+        self.solve_in_precision(ranks, options, None, None, None, None)
     }
 
     /// [`Crystal::solve_on`] with a checkpoint schedule ([`Crystal::solve_checkpointed`]): rank 0
@@ -1069,9 +1365,49 @@ impl Crystal {
         options: &Options,
         schedule: &Schedule,
     ) -> Result<PeriodicResult> {
-        self.solve_ranked(ranks, options, None, None, None, Some(schedule))
+        self.solve_in_precision(ranks, options, None, None, None, Some(schedule))
+    }
+}
+
+/// The float32 crystal's SCF, in float32 throughout: scalar and spinor crystals, whole or reduced
+/// mesh, smearing or tetrahedron, meta-GGA, DFT+U, hybrid exchange, level shifts, irrep blocks and
+/// checkpoints. A group of ranks needs a crystal built on it ([`Crystal::agree`]), which only the
+/// float64 setup builds.
+impl Crystal<f32> {
+    pub fn solve(&self, options: &Options) -> Result<PeriodicResult<f32>> {
+        self.solve_ranked(Ranks::whole(), options, None, None, None, None)
     }
 
+    /// [`Crystal::solve`] from `initial` (or the crystal's own start) with optional level
+    /// `shifts` (one `p x p` operator per spin channel in the projector basis, the `+U` operator's
+    /// frame).
+    pub fn solve_with(
+        &self,
+        options: &Options,
+        initial: Option<&PeriodicResult<f32>>,
+        shifts: Option<&[DMatrix<Complex<f32>>]>,
+    ) -> Result<PeriodicResult<f32>> {
+        self.solve_ranked(Ranks::whole(), options, initial, shifts, None, None)
+    }
+
+    /// [`Crystal::solve`] that writes a checkpoint every few iterations and continues from one
+    /// ([`checkpoint`]): the continued run ends with the bits of the run that was never stopped.
+    pub fn solve_checkpointed(
+        &self,
+        options: &Options,
+        schedule: &Schedule,
+    ) -> Result<PeriodicResult<f32>> {
+        self.solve_ranked(Ranks::whole(), options, None, None, None, Some(schedule))
+    }
+}
+
+// The methods are private to the crate: the crate-private `Scf` bound names no item a caller can
+// reach.
+#[allow(private_bounds)]
+impl<R: Scf> Crystal<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// Whether this rank has room to start another SCF beside the result it holds: what the
     /// SCF reserves on entry, before its first collective operation (the iteration record, the
     /// mixed fields and moments, the density and the moments themselves). Nothing is kept.
@@ -1107,11 +1443,11 @@ impl Crystal {
         &self,
         ranks: Ranks<'_>,
         options: &Options,
-        initial: Option<&PeriodicResult>,
-        shifts: Option<&[Matrix]>,
+        initial: Option<&PeriodicResult<R>>,
+        shifts: Option<&[DMatrix<Complex<R>>]>,
         hubbard_override: Option<&super::hubbard::Spec>,
         checkpoint: Option<&Schedule>,
-    ) -> Result<PeriodicResult> {
+    ) -> Result<PeriodicResult<R>> {
         let first = self.solve_from_hubbard(
             options,
             initial,
@@ -1134,7 +1470,7 @@ impl Crystal {
                     .iter()
                     .all(|s| matches!(s.seed, super::hubbard::Seed::Moment { .. }))
         }) {
-            let mut best: Option<PeriodicResult> = None;
+            let mut best: Option<PeriodicResult<R>> = None;
             for start in spec.integer_starts(self)? {
                 let run = match self.solve_from_hubbard(
                     options,
@@ -1189,12 +1525,12 @@ impl Crystal {
     fn solve_from_mode(
         &self,
         options: &Options,
-        initial: Option<&PeriodicResult>,
-        shifts: Option<&[Matrix]>,
+        initial: Option<&PeriodicResult<R>>,
+        shifts: Option<&[DMatrix<Complex<R>>]>,
         start: Option<&[Vec<C64>]>,
         restart: Option<f64>,
         use_double_group_blocking: bool,
-    ) -> Result<PeriodicResult> {
+    ) -> Result<PeriodicResult<R>> {
         self.solve_from_hubbard(
             options,
             initial,
@@ -1208,8 +1544,8 @@ impl Crystal {
     fn solve_from_hubbard(
         &self,
         options: &Options,
-        initial: Option<&PeriodicResult>,
-        shifts: Option<&[Matrix]>,
+        initial: Option<&PeriodicResult<R>>,
+        shifts: Option<&[DMatrix<Complex<R>>]>,
         start: Option<&[Vec<C64>]>,
         (restart, use_double_group_blocking, ranks, checkpoint): (
             Option<f64>,
@@ -1218,7 +1554,7 @@ impl Crystal {
             Option<&Schedule>,
         ),
         hubbard_override: Option<&super::hubbard::Spec>,
-    ) -> Result<PeriodicResult> {
+    ) -> Result<PeriodicResult<R>> {
         let c = self;
         let ctx = &c.context;
         let n = c.grid.index.points();
@@ -1269,7 +1605,7 @@ impl Crystal {
             ));
         }
         if let Some(sh) = shifts {
-            let valid = |m: &Matrix| {
+            let valid = |m: &DMatrix<Complex<R>>| {
                 m.nrows() == m.ncols() && (m.nrows() == c.p || (c.spinor && m.nrows() == 2 * c.p))
             };
             if sh.len() != c.spins || sh.iter().any(|m| !valid(m)) {
@@ -1323,15 +1659,15 @@ impl Crystal {
                 lanes,
                 transient
                     .checked_add(
-                        mandacaru_math::projection::ComplexProjectorWorkspace::bytes(m, n)?,
+                        mandacaru_math::projection::ComplexProjectorWorkspace::<R>::bytes(m, n)?,
                     )
                     .ok_or(mandacaru_math::Error::Overflow)?,
             )?;
             let _projector_work = ctx.reserve(product(&[c.p, c.p, 16, 12, lanes])?)?;
             let _matrix_work = ctx.reserve(product(&[m, m, 16, 16, lanes])?)?;
-            let mut fft = GridFft::for_crystal(c)?;
-            let mut rho = ctx.allocate::<f64>(c.field_channels() * n)?;
-            let mut q = ctx.allocate::<C64>(c.channels)?;
+            let mut fft = R::fft_for(c)?;
+            let mut rho = ctx.allocate::<R>(c.field_channels() * n)?;
+            let mut q = ctx.allocate::<Complex<R>>(c.channels)?;
             if let Some(init) = initial {
                 if init.density.as_slice().len() != c.field_channels() * n
                     || init.moments.as_slice().len() != c.channels
@@ -1353,10 +1689,11 @@ impl Crystal {
                     } else if c.spins == 1 {
                         rho.as_mut_slice()[k] = c.initial.as_slice()[k];
                     } else {
+                        let half = R::constant(0.5);
                         rho.as_mut_slice()[k] =
-                            0.5 * (c.initial.as_slice()[k] + c.initial_m.as_slice()[k]);
+                            half * (c.initial.as_slice()[k] + c.initial_m.as_slice()[k]);
                         rho.as_mut_slice()[n + k] =
-                            0.5 * (c.initial.as_slice()[k] - c.initial_m.as_slice()[k]);
+                            half * (c.initial.as_slice()[k] - c.initial_m.as_slice()[k]);
                     }
                 }
                 q.as_mut_slice().copy_from_slice(c.initial_q.as_slice());
@@ -1364,7 +1701,7 @@ impl Crystal {
             let mut tau = match (initial, meta) {
                 (Some(init), true) => {
                     if let Some(k) = &init.kinetic_density {
-                        let mut t = ctx.allocate::<f64>(k.as_slice().len())?;
+                        let mut t = ctx.allocate::<R>(k.as_slice().len())?;
                         t.as_mut_slice().copy_from_slice(k.as_slice());
                         Some(t)
                     } else {
@@ -1374,9 +1711,9 @@ impl Crystal {
                 (None, true) => Some(super::fields::initial_kinetic_density(c, options)?),
                 _ => None,
             };
-            let mut previous = None;
+            let mut previous: Option<R> = None;
             let mut history = vec![];
-            let mut mixer = Mixer {
+            let mut mixer = Mixer::<R> {
                 history: vec![],
                 gram: vec![],
                 spec: None,
@@ -1396,7 +1733,7 @@ impl Crystal {
                     }
                 }
                 (Some(h), _) if active => match start {
-                    Some(start) => start.to_vec(),
+                    Some(start) => super::hubbard::round(start),
                     None => h.start(c)?,
                 },
                 _ => vec![],
@@ -1420,9 +1757,9 @@ impl Crystal {
                 }
             };
             drop(blocking_stage);
-            let mut exchange_energy = 0.0;
+            let mut exchange_energy = R::ZERO;
             let mut coupled: Vec<Option<f64>> = vec![None; nk];
-            let mut previous_y: Vec<Option<Matrix>> = vec![None; c.spins * nk];
+            let mut previous_y: Vec<Option<DMatrix<Complex<R>>>> = vec![None; c.spins * nk];
             // The checkpoint of this run, and the iteration it continues from.
             let plan = match checkpoint {
                 Some(schedule) => Some(checkpoint::Plan::new(
@@ -1451,10 +1788,10 @@ impl Crystal {
                     rho.as_mut_slice(),
                     q.as_mut_slice(),
                     &mut mixer,
-                    &mut previous_y,
+                    previous_y.as_mut_slice(),
                 )?;
                 first_iteration = done + 1;
-                previous = saved.last().map(|it| it.free_energy);
+                previous = saved.last().map(|it| R::constant(it.free_energy));
                 history = saved;
             }
             for iteration in first_iteration..=options.max_iterations {
@@ -1463,7 +1800,7 @@ impl Crystal {
                     local: v,
                     moments: w,
                     kinetic: kinetic_potential,
-                } = local_potential(
+                } = R::local_potential(
                     c,
                     &mut fft,
                     rho.as_slice(),
@@ -1471,11 +1808,11 @@ impl Crystal {
                     tau.as_ref().map(|t| t.as_slice()),
                 )?;
                 drop(potential_stage);
-                let hub_operators_per_k: Option<Vec<Vec<Matrix>>> = match hub {
+                let hub_operators_per_k: Option<Vec<Vec<DMatrix<Complex<R>>>>> = match hub {
                     Some(h) if active => Some(h.operators_per_k(c, &hub_in)?),
                     _ => None,
                 };
-                let effective_operators: Option<Vec<Vec<Matrix>>> =
+                let effective_operators: Option<Vec<Vec<DMatrix<Complex<R>>>>> =
                     match (hub_operators_per_k, shifts) {
                         (Some(mut ops), Some(sh)) => {
                             let per_k_shifts = sh.len() == c.spins * nk;
@@ -1523,11 +1860,11 @@ impl Crystal {
                 let solved = ctx.map_tasks(Level::Kpts, &mut projector_ws, tasks, |ws, task| {
                     let idx = owned_tasks[task];
                     let (s, k_idx) = (idx / nk, idx % nk);
-                    diagonalize_with_solver_ws_irreps(
+                    diagonalize_point(
                         c,
                         &c.points[k_idx],
-                        super::spinor::SpinorPotential {
-                            fields: if c.spinor {
+                        super::terms::Potentials {
+                            local: if c.spinor {
                                 v.as_slice()
                             } else {
                                 &v.as_slice()[s * n..(s + 1) * n]
@@ -1544,7 +1881,7 @@ impl Crystal {
                             hubbard: effective_operators.as_ref().map(|o| &o[s][k_idx]),
                             exchange: hybrid.map(|_| &exchange_in[idx]),
                         },
-                        super::spinor::SpinorDiagOptions {
+                        scalar::DiagOptions {
                             eigensolver: options.eigensolver,
                             switch_tolerance: options.switch_tolerance,
                             current_residual,
@@ -1561,9 +1898,9 @@ impl Crystal {
                 // Every list below is the whole crystal's, in the order `s * nk + k`: the
                 // points of other ranks hold an empty matrix, and their eigenvalues arrive
                 // from their owners.
-                let mut eigenvalues: Vec<Vec<f64>> = vec![Vec::new(); c.spins * nk];
+                let mut eigenvalues: Vec<Vec<R>> = vec![Vec::new(); c.spins * nk];
                 let mut coefficients = (0..c.spins * nk)
-                    .map(|_| StoredMatrix::new(ctx, Matrix::zeros(0, 0), false))
+                    .map(|_| StoredMatrix::new(ctx, DMatrix::<Complex<R>>::zeros(0, 0), false))
                     .collect::<Result<Vec<_>>>()?;
                 for (&idx, (eps, coeff, y_ortho, coupling)) in owned_tasks.iter().zip(solved) {
                     if let Some(coupling) = coupling {
@@ -1575,17 +1912,21 @@ impl Crystal {
                     coefficients[idx] = StoredMatrix::new(ctx, coeff, archive_matrices)?;
                 }
                 if !ranks.is_whole() {
+                    // The wire words of the ranks are 64 bits whatever the scalar.
                     let mut own = Vec::with_capacity(owned_tasks.len() * m);
                     for &idx in &owned_tasks {
                         if eigenvalues[idx].len() != m {
                             return Err(invalid("a k-point returned the wrong number of bands"));
                         }
-                        own.extend_from_slice(&eigenvalues[idx]);
+                        own.extend(eigenvalues[idx].iter().map(|e| e.report()));
                     }
                     let all = ranks.gather_sets(c.share.total, c.spins, m, &own)?;
                     for (idx, eps) in eigenvalues.iter_mut().enumerate() {
                         if !c.share.owns(idx % nk) {
-                            *eps = all[idx * m..(idx + 1) * m].to_vec();
+                            *eps = all[idx * m..(idx + 1) * m]
+                                .iter()
+                                .map(|e| R::constant(*e))
+                                .collect();
                         }
                     }
                 }
@@ -1599,9 +1940,9 @@ impl Crystal {
                         let idx = owned_tasks[task];
                         let c = coefficients[idx].matrix(ctx)?;
                         Ok(&*c
-                            * Matrix::from_diagonal(&DVector::from_iterator(
+                            * DMatrix::from_diagonal(&DVector::from_iterator(
                                 m,
-                                occupations[idx].iter().map(|f| C64::new(*f, 0.)),
+                                occupations[idx].iter().map(|f| Complex::new(*f, R::ZERO)),
                             ))
                             * c.adjoint())
                     })?
@@ -1610,35 +1951,38 @@ impl Crystal {
                     .collect::<Result<Vec<_>>>()?;
                 // Every list is the whole crystal's; the points of other ranks are empty.
                 let mut matrices = (0..c.spins * nk)
-                    .map(|_| StoredMatrix::new(ctx, Matrix::zeros(0, 0), false))
+                    .map(|_| StoredMatrix::new(ctx, DMatrix::<Complex<R>>::zeros(0, 0), false))
                     .collect::<Result<Vec<_>>>()?;
                 for (&idx, matrix) in owned_tasks.iter().zip(owned_matrices) {
                     matrices[idx] = matrix;
                 }
                 drop(matrices_stage);
                 // A magnetic spinor: the output state at the spin-orbit-optimal rigid orientation.
-                let (coefficients, matrices) = match super::spinor::optimal_rotation(c, &matrices)?
-                {
-                    Some(u) => {
-                        let mut turned = Vec::with_capacity(coefficients.len());
-                        for coefficient in &coefficients {
-                            turned.push(StoredMatrix::new(
-                                ctx,
-                                super::spinor::rotate_rows(&*coefficient.matrix(ctx)?, c.m, &u),
-                                archive_matrices,
-                            )?);
+                let (coefficients, matrices) = if c.spinor {
+                    match super::spinor::optimal_rotation(c, &matrices)? {
+                        Some(u) => {
+                            let mut turned = Vec::with_capacity(coefficients.len());
+                            for coefficient in &coefficients {
+                                turned.push(StoredMatrix::<R>::new(
+                                    ctx,
+                                    super::spinor::rotate_rows(&*coefficient.matrix(ctx)?, c.m, &u),
+                                    archive_matrices,
+                                )?);
+                            }
+                            let mut rotated = Vec::with_capacity(matrices.len());
+                            for matrix in &matrices {
+                                rotated.push(StoredMatrix::<R>::new(
+                                    ctx,
+                                    super::spinor::rotate_density(&*matrix.matrix(ctx)?, c.m, &u),
+                                    archive_matrices,
+                                )?);
+                            }
+                            (turned, rotated)
                         }
-                        let mut rotated = Vec::with_capacity(matrices.len());
-                        for matrix in &matrices {
-                            rotated.push(StoredMatrix::new(
-                                ctx,
-                                super::spinor::rotate_density(&*matrix.matrix(ctx)?, c.m, &u),
-                                archive_matrices,
-                            )?);
-                        }
-                        (turned, rotated)
+                        None => (coefficients, matrices),
                     }
-                    None => (coefficients, matrices),
+                } else {
+                    (coefficients, matrices)
                 };
                 let density_stage = ctx.stage("SCF density");
                 let (output, qout) = density_on(c, ranks, &matrices)?;
@@ -1649,9 +1993,9 @@ impl Crystal {
                 };
                 let hub_energy = match (hub, &hub_out) {
                     (Some(h), Some(n)) => h.energy(c, n)?,
-                    _ => 0.,
+                    _ => R::ZERO,
                 };
-                let tauout = if meta {
+                let tauout: Option<Buffer<R>> = if meta {
                     Some(super::fields::kinetic_density(c, &matrices)?)
                 } else {
                     None
@@ -1664,11 +2008,17 @@ impl Crystal {
                     }
                     None => vec![],
                 };
-                let exchange_residual = hybrid.map(|(_, fraction)| {
-                    super::exchange_state::residual(c, fraction, &exchange_in, &exchange_out)
-                });
+                let exchange_residual = match hybrid {
+                    Some((_, fraction)) => Some(super::exchange_state::residual(
+                        c,
+                        fraction,
+                        &exchange_in,
+                        &exchange_out,
+                    )),
+                    None => None,
+                };
                 let energy_stage = ctx.stage("SCF energy");
-                let mut terms = energy_on(
+                let mut terms = R::energy_on(
                     c,
                     ranks,
                     &mut fft,
@@ -1722,32 +2072,35 @@ impl Crystal {
                     });
                     y.extend(built);
                 }
-                let kinetic_residual = tau.as_ref().zip(tauout.as_ref()).map_or(0., |(a, b)| {
-                    a.as_slice()
+                let dv = R::constant(c.grid.index.dv());
+                let kinetic_residual =
+                    tau.as_ref().zip(tauout.as_ref()).map_or(R::ZERO, |(a, b)| {
+                        running_sum(
+                            a.as_slice()
+                                .iter()
+                                .zip(b.as_slice())
+                                .map(|(a, b)| (*a - *b).mag()),
+                        ) * dv
+                    });
+                let residual = running_sum(
+                    x[..c.field_channels() * n]
                         .iter()
-                        .zip(b.as_slice())
-                        .map(|(a, b)| (a - b).abs())
-                        .sum::<f64>()
-                        * c.grid.index.dv()
-                });
-                let residual = x[..c.field_channels() * n]
-                    .iter()
-                    .zip(&y)
-                    .map(|(a, b)| (a.re - b.re).abs())
-                    .sum::<f64>()
-                    * c.grid.index.dv();
+                        .zip(&y)
+                        .map(|(a, b)| (a.re - b.re).mag()),
+                ) * dv;
                 let moment_residual = q
                     .as_slice()
                     .iter()
                     .zip(qout.as_slice())
-                    .map(|(a, b)| (a - b).norm())
-                    .fold(0f64, f64::max);
+                    .map(|(a, b)| nalgebra::ComplexField::modulus(a - b))
+                    .fold(R::ZERO, |m, v| if v > m { v } else { m })
+                    .report();
                 let moment_residual = hub_out.as_ref().map_or(moment_residual, |out| {
                     hub_in
                         .iter()
                         .zip(out)
                         .flat_map(|(a, b)| a.iter().zip(b))
-                        .map(|(a, b)| (a - b).norm())
+                        .map(|(a, b)| nalgebra::ComplexField::modulus(*a - *b).report())
                         .fold(moment_residual, f64::max)
                 });
                 drop(packing_stage);
@@ -1757,32 +2110,52 @@ impl Crystal {
                     // The occupations are those of the representatives, and a spin flip carries
                     // the moment of one onto minus the moment of its image: the average over the
                     // operations is zero (the up and down channels are one state).
-                    0.
+                    R::ZERO
                 } else if c.spins == 2 {
-                    (0..nk)
-                        .map(|k| {
-                            c.points[k].weight
-                                * (occupations[k].iter().sum::<f64>()
-                                    - occupations[nk + k].iter().sum::<f64>())
-                        })
-                        .sum()
+                    running_sum((0..nk).map(|k| {
+                        c.points[k].weight
+                            * (running_sum(occupations[k].iter().copied())
+                                - running_sum(occupations[nk + k].iter().copied()))
+                    }))
                 } else {
-                    0.
+                    R::ZERO
                 };
-                let delta = previous.map(|p| free - p);
+                let delta = previous.map(|p| (free - p).report());
                 history.push(Iteration {
                     iteration,
-                    free_energy: free,
+                    free_energy: free.report(),
                     delta,
-                    residual,
+                    residual: residual.report(),
                     moment_residual,
-                    magnetization,
-                    kinetic_residual,
+                    magnetization: magnetization.report(),
+                    kinetic_residual: kinetic_residual.report(),
                     exchange_residual,
                 });
+                // The tolerances of a scalar that cannot resolve them are raised to what its
+                // arithmetic gives (energies of a few Hartree at some roundings, the density
+                // residual over the electrons); float64 resolves what is asked, as entered.
+                let stopping = {
+                    let energy_scale =
+                        (free.report().abs().ceil().max(1.) as u32).saturating_mul(16);
+                    let electron_scale =
+                        (c.electrons.report().ceil().max(1.) as u32).saturating_mul(16);
+                    Options {
+                        tolerance: mandacaru_math::raised_tolerance::<R>(
+                            options.tolerance,
+                            energy_scale,
+                        )
+                        .report(),
+                        density_tolerance: mandacaru_math::raised_tolerance::<R>(
+                            options.density_tolerance,
+                            electron_scale,
+                        )
+                        .report(),
+                        ..options.clone()
+                    }
+                };
                 let converged = history
                     .last()
-                    .is_some_and(|last: &Iteration| last.converged(options));
+                    .is_some_and(|last: &Iteration| last.converged(&stopping));
                 if converged || iteration == options.max_iterations {
                     let mut eigenvalues = eigenvalues;
                     for e in eigenvalues.iter_mut().flatten() {
@@ -1825,7 +2198,7 @@ impl Crystal {
                         {
                             free
                         } else {
-                            0.5 * (energy + free)
+                            R::constant(0.5) * (energy + free)
                         },
                         fermi: mu + c.reference,
                         converged,
@@ -1841,7 +2214,7 @@ impl Crystal {
                         kinetic_density: tauout,
                         kinetic_potential,
                         terms: {
-                            let slot = |s| terms.get(s).unwrap_or(0.);
+                            let slot = |s| terms.get(s).unwrap_or(R::ZERO);
                             [
                                 slot(EnergySlot::OneBody),
                                 slot(EnergySlot::Hartree),
@@ -1896,14 +2269,16 @@ impl Crystal {
                         iteration,
                         (rho.as_slice(), q.as_slice(), &history, &mixer),
                         &owned_tasks,
-                        &previous_y,
+                        previous_y.as_slice(),
                     )?;
                 }
             }
             unreachable!()
         })
     }
+}
 
+impl Crystal {
     pub fn frozen_occupations(
         &self,
         ground_state: &PeriodicResult,

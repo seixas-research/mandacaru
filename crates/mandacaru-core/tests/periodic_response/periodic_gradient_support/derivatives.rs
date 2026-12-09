@@ -36,7 +36,6 @@ impl ToyDerivatives {
             request: Request {
                 functional: "lda".to_string(),
                 spinor: false,
-                single_precision: false,
             },
         };
         ToyDerivatives {

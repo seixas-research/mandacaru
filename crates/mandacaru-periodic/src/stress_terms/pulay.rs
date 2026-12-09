@@ -8,8 +8,9 @@
 //! `D_ion` here and nowhere else, so `-W dS` carries it through the bands.
 use super::{spin_orbit, SpinMatrices, Strain, Tensor};
 use crate::{gradient::Frozen, gradient::Matrix, gradient::Term, ranks::Share};
-use mandacaru_math::{product, Result, C64};
+use mandacaru_math::{product, Real, Result};
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 
 /// The five matrix terms, `dE/d eps_ab`.
 pub struct Terms {
@@ -25,9 +26,9 @@ pub struct Terms {
 }
 
 /// `Re sum_{ij} left[i, j] right[j, i]` (`Re tr[left right]`).
-fn trace(left: &Matrix, right: &Matrix) -> f64 {
+fn trace<R: Real>(left: &Matrix<R>, right: &Matrix<R>) -> R {
     let (n, m) = left.shape();
-    let mut sum = C64::new(0., 0.);
+    let mut sum = Complex::new(R::ZERO, R::ZERO);
     for j in 0..m {
         for i in 0..n {
             sum += left[(i, j)] * right[(j, i)];
@@ -37,11 +38,11 @@ fn trace(left: &Matrix, right: &Matrix) -> f64 {
 }
 
 /// `D_ion + sum_a m_a B_a (+ O)`: the projector-space operator of one spin channel.
-pub fn projector_operator<S: Strain>(
+pub fn projector_operator<R: Real, S: Strain<R>>(
     s: &S,
     fields: &S::Fields,
-    hubbard: Option<&Matrix>,
-) -> Matrix {
+    hubbard: Option<&Matrix<R>>,
+) -> Matrix<R> {
     let mut operator = s.ion_operator().clone();
     for (block, &m) in s.blocks().iter().zip(s.moments(fields)) {
         operator += block * m;
@@ -54,25 +55,25 @@ pub fn projector_operator<S: Strain>(
 
 /// What one k-point contributes: every number is already weighted by `deg w_k` and signed, one per
 /// strain direction, produced on a k-point lane.
-struct KData {
+struct KData<R: Real> {
     /// Per spin channel, per term in [`Term::of`] order, per direction.
-    terms: Vec<Vec<Vec<f64>>>,
+    terms: Vec<Vec<Vec<R>>>,
     /// Per spin channel, per direction.
-    projection: Vec<Vec<f64>>,
+    projection: Vec<Vec<R>>,
     /// The spin-orbit share of each spin channel's bands, per direction (a spinor; else empty).
-    spin_orbit: Vec<Vec<f64>>,
+    spin_orbit: Vec<Vec<R>>,
 }
 
-impl KData {
+impl<R: Real> KData<R> {
     /// The numbers of one point in a fixed order: per spin channel, its terms by direction, then
     /// its projection by direction (a spinor's share is not among them: no group of ranks forms
     /// it).
     fn flatten(&self, into: &mut Vec<f64>) {
         for (per_term, projection) in self.terms.iter().zip(&self.projection) {
             for values in per_term {
-                into.extend_from_slice(values);
+                into.extend(values.iter().map(|x| x.report()));
             }
-            into.extend_from_slice(projection);
+            into.extend(projection.iter().map(|x| x.report()));
         }
     }
 
@@ -84,32 +85,37 @@ impl KData {
             ));
         }
         let mut chunks = numbers.chunks(n);
-        let mut data = KData {
+        let mut data = KData::<R> {
             terms: Vec::with_capacity(spins),
             projection: Vec::with_capacity(spins),
             spin_orbit: Vec::new(),
         };
         for _ in 0..spins {
             data.terms
-                .push(chunks.by_ref().take(terms).map(<[f64]>::to_vec).collect());
+                .push(chunks.by_ref().take(terms).map(widened::<R>).collect());
             data.projection
-                .push(chunks.next().map(<[f64]>::to_vec).unwrap_or_default());
+                .push(chunks.next().map(widened::<R>).unwrap_or_default());
         }
         Ok(data)
     }
 }
 
-pub fn contract<S: Strain>(s: &S, frozen: &Frozen<S::Fields>) -> Result<Terms> {
+/// Float64 numbers as `R`, each rounded once.
+fn widened<R: Real>(numbers: &[f64]) -> Vec<R> {
+    numbers.iter().map(|&x| R::constant(x)).collect()
+}
+
+pub fn contract<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<Terms> {
     contract_on(s, Ranks::whole(), frozen)
 }
 
 /// [`contract`] on caller-supplied `D(k)` and `W(k)` matrices (e.g. a supercell's densities
 /// folded to the mesh) with an optional extra `p x p` projector operator per spin channel.
-pub fn contract_matrices<S: Strain>(
+pub fn contract_matrices<R: Real, S: Strain<R>>(
     s: &S,
     fields: &S::Fields,
-    extra: Option<&[Matrix]>,
-    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
+    extra: Option<&[Matrix<R>]>,
+    matrices: impl Fn(usize, usize) -> (Matrix<R>, Matrix<R>) + Sync,
 ) -> Result<Terms> {
     contract_with(s, Ranks::whole(), fields, extra, None, matrices)
 }
@@ -117,10 +123,10 @@ pub fn contract_matrices<S: Strain>(
 /// [`contract`] with the k-points split across `ranks`: every rank forms the terms of the points
 /// it owns, the ranks gather them in the order of the points, and each adds them as one process
 /// does.
-pub(crate) fn contract_on<S: Strain>(
+pub(crate) fn contract_on<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
-    frozen: &Frozen<S::Fields>,
+    frozen: &Frozen<S::Fields, R>,
 ) -> Result<Terms> {
     let l = s.layout();
     contract_with(
@@ -140,13 +146,13 @@ pub(crate) fn contract_on<S: Strain>(
     )
 }
 
-fn contract_with<S: Strain>(
+fn contract_with<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
     fields: &S::Fields,
-    extra: Option<&[Matrix]>,
-    ortho: Option<&crate::gradient::OrthonormalHubbard>,
-    matrices: impl Fn(usize, usize) -> (Matrix, Matrix) + Sync,
+    extra: Option<&[Matrix<R>]>,
+    ortho: Option<&crate::gradient::OrthonormalHubbard<R>>,
+    matrices: impl Fn(usize, usize) -> (Matrix<R>, Matrix<R>) + Sync,
 ) -> Result<Terms> {
     let l = s.layout();
     if !ranks.is_whole() && (l.request.spinor || ortho.is_some()) {
@@ -158,16 +164,16 @@ fn contract_with<S: Strain>(
     let directions = s.directions();
     let n = directions.len();
     let terms = Term::of(&l.request.functional)?;
-    let mut sums: Vec<Vec<f64>> = vec![vec![0.; n]; 7];
+    let mut sums: Vec<Vec<R>> = vec![vec![R::ZERO; n]; 7];
     // What one point holds: C and the n tangents dC (m x p), and what the provider works with.
     let per_lane = crate::gradient::matrix_bytes(2 + n, l.m, l.p)?
         .checked_add(s.lane_bytes(terms.len())?)
         .ok_or(mandacaru_math::Error::Overflow)?;
-    let produce = |k: usize| -> Result<KData> {
-        let w = l.degeneracy * l.weights[k];
+    let produce = |k: usize| -> Result<KData<R>> {
+        let w = R::constant(l.degeneracy * l.weights[k]);
         let c = s.projection(k)?;
         let dc = s.projection_strain(k, directions.as_slice())?;
-        let spin_matrices: Vec<SpinMatrices> = (0..l.spins)
+        let spin_matrices: Vec<SpinMatrices<R>> = (0..l.spins)
             .map(|spin| {
                 let (density, weighted) = matrices(spin, k);
                 SpinMatrices { density, weighted }
@@ -183,7 +189,11 @@ fn contract_with<S: Strain>(
                     .zip(per_term)
                     .map(|(&term, per_direction)| {
                         // P1 enters the energy through -W dS, every other term through D dH.
-                        let sign = if term == Term::Overlap { -1. } else { 1. };
+                        let sign = if term == Term::Overlap {
+                            -R::ONE
+                        } else {
+                            R::ONE
+                        };
                         per_direction.into_iter().map(|x| sign * w * x).collect()
                     })
                     .collect(),
@@ -200,7 +210,11 @@ fn contract_with<S: Strain>(
                 z += &ortho.z_metric[spin][k];
             }
             // `Re tr[dC Z]` with `dC` (m x p) and `Z` (p x m).
-            projection.push(dc.iter().map(|dc| 2. * w * trace(dc, &z)).collect());
+            projection.push(
+                dc.iter()
+                    .map(|dc| R::constant(2.) * w * trace(dc, &z))
+                    .collect(),
+            );
         }
         // The spin-orbit matrix moves with the strain only through its own projections: no
         // `dS`, no hat, no `W`. `D` is the spinor density in the doubled frame.
@@ -219,9 +233,8 @@ fn contract_with<S: Strain>(
         })
     };
     // The contraction of each point in k order, as the serial loop ran it.
-    let consume = |_: usize, data: KData| -> Result<()> {
-        let add =
-            |to: &mut Vec<f64>, from: &[f64]| to.iter_mut().zip(from).for_each(|(t, f)| *t += f);
+    let consume = |_: usize, data: KData<R>| -> Result<()> {
+        let add = |to: &mut Vec<R>, from: &[R]| to.iter_mut().zip(from).for_each(|(t, f)| *t += *f);
         for (per_term, projection) in data.terms.iter().zip(&data.projection) {
             for (&term, values) in terms.iter().zip(per_term) {
                 let slot = match term {
@@ -258,7 +271,7 @@ fn contract_with<S: Strain>(
             share.points.clone(),
             per_lane,
             produce,
-            |_, data: KData| {
+            |_, data: KData<R>| {
                 data.flatten(&mut own);
                 Ok(())
             },
@@ -269,7 +282,10 @@ fn contract_with<S: Strain>(
         }
     }
     let [overlap, kinetic, local, short_range, projection, kinetic_density, spin_orbit] =
-        std::array::from_fn(|i| directions.assemble(&sums[i]));
+        std::array::from_fn(|i| {
+            let numbers: Vec<f64> = sums[i].iter().map(|x| x.report()).collect();
+            directions.assemble(&numbers)
+        });
     Ok(Terms {
         overlap,
         kinetic,

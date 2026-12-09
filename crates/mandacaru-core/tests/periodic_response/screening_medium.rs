@@ -450,3 +450,182 @@ fn a_cutoff_on_a_shell_takes_the_whole_shell_and_one_between_shells_the_plain_cu
     assert_eq!(within(&lattice, [0.; 3], between), plain);
     assert_eq!(plain.len(), 1 + 6);
 }
+
+/// The polarizability and its Dyson solution at float32 against float64 on the free-electron
+/// mesh: the states are the same numbers rounded once (energies, weights, samples), the Fermi level
+/// and width are rounded once, and the largest differences, relative to the largest element, are
+/// printed and bounded just above their measured values.
+#[test]
+fn the_float32_polarizability_and_dyson_solution_follow_the_float64_ones() {
+    use mandacaru_math::storage::Precision;
+    // Measured (2026-12-09): 1.5e-6, 3.0e-6, 4.2e-7.
+    const POLARIZABILITY: f64 = 5e-6;
+    const DYSON: f64 = 1e-5;
+    let ctx = Context::new(Some(1), 1 << 29).unwrap();
+    let grid = grid();
+    let lattice = Matrix3::identity() * SIDE;
+    let points = mesh_points();
+    let n = grid.index.points();
+    let index = |p: [usize; 3]| (p[0] * MESH + p[1]) * MESH + p[2];
+    let target = |e: f64| 0.5 / (1. + (e - FERMI).exp());
+    let sets: Vec<Set> = points
+        .iter()
+        .map(|p| {
+            set(
+                &ctx,
+                &grid,
+                std::array::from_fn(|a| p[a] as f64 / MESH as f64),
+                &target,
+            )
+        })
+        .collect();
+    let energies: Vec<Vec<f32>> = sets
+        .iter()
+        .map(|s| s.energies.iter().map(|e| *e as f32).collect())
+        .collect();
+    let weights: Vec<Vec<f32>> = sets
+        .iter()
+        .map(|s| s.target.iter().map(|e| *e as f32).collect())
+        .collect();
+    let samples: Vec<ComplexSamples> = sets
+        .iter()
+        .map(|s| {
+            let wide = s.samples.read(&ctx).unwrap();
+            ComplexSamples::copy(&ctx, &wide, Precision::Float32).unwrap()
+        })
+        .collect();
+    let narrow: Vec<Bloch<'_, f32>> = (0..sets.len())
+        .map(|k| Bloch {
+            fractional: sets[k].fractional,
+            energies: &energies[k],
+            target: weights[k].clone(),
+            samples: &samples[k],
+            projections: None,
+            points: n,
+            components: 1,
+        })
+        .collect();
+    let wide: Vec<Bloch<'_>> = sets.iter().map(|s| bloch(s, n)).collect();
+    let medium64 = medium(&ctx, &grid, true);
+    let medium32 = Medium::<f32> {
+        ctx: &ctx,
+        grid: &grid,
+        volume: SIDE.powi(3),
+        fermi: FERMI,
+        width: WIDTH,
+        degeneracy: 2.,
+        smearing: Smearing::FermiDirac,
+        constrained: true,
+        paw: None,
+        workers: None,
+    };
+    let (mut worst_chi, mut worst_inverse, mut worst_correction) = (0f64, 0f64, 0f64);
+    for q_cell in [[1, 0, 0], [2, 1, 2]] {
+        let q = reciprocal() * Vector3::from(q_cell.map(|v| v as f64 / MESH as f64));
+        let g = within(&lattice, q.into(), 2.4);
+        let partner = |p: &[usize; 3]| index(std::array::from_fn(|a| (p[a] + q_cell[a]) % MESH));
+        let pairs64: Vec<(&Bloch<'_>, &Bloch<'_>)> = points
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (&wide[k], &wide[partner(p)]))
+            .collect();
+        let pairs32: Vec<(&Bloch<'_, f32>, &Bloch<'_, f32>)> = points
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (&narrow[k], &narrow[partner(p)]))
+            .collect();
+        let (chi, vectors) = medium64
+            .polarizability(q.into(), &g, &pairs64, points.len())
+            .unwrap();
+        let (chi32, _) = medium32
+            .polarizability(q.into(), &g, &pairs32, points.len())
+            .unwrap();
+        let scale = chi.iter().fold(0f64, |m, v| m.max(v.norm()));
+        assert!(scale > 1e-5, "the reference chi vanishes");
+        let miss = chi.iter().zip(chi32.iter()).fold(0f64, |m, (a, b)| {
+            m.max((a - C64::new(f64::from(b.re), f64::from(b.im))).norm())
+        });
+        worst_chi = worst_chi.max(miss / scale);
+        let exact = mandacaru_periodic::screening::dyson(&ctx, &chi, &vectors).unwrap();
+        let low = mandacaru_periodic::screening::dyson(&ctx, &chi32, &vectors).unwrap();
+        let distance = |a: &DMatrix<C64>, b: &DMatrix<num_complex::Complex<f32>>| {
+            let top = a.iter().fold(0f64, |m, v| m.max(v.norm()));
+            a.iter().zip(b.iter()).fold(0f64, |m, (x, y)| {
+                m.max((x - C64::new(f64::from(y.re), f64::from(y.im))).norm())
+            }) / top
+        };
+        worst_inverse =
+            worst_inverse.max(distance(&exact.inverse_dielectric, &low.inverse_dielectric));
+        worst_correction = worst_correction.max(distance(&exact.correction, &low.correction));
+    }
+    println!(
+        "FLOAT32 screening: polarizability {worst_chi:.3e} relative, eps^-1 {worst_inverse:.3e}, \
+         eps^-1 - 1 weighted {worst_correction:.3e}"
+    );
+    assert!(worst_chi < POLARIZABILITY, "chi differs by {worst_chi:e}");
+    assert!(worst_inverse < DYSON && worst_correction < DYSON);
+}
+
+/// The weight of a transition between near-degenerate states at float32 against float64 (the same
+/// energies, rounded once): below the degenerate threshold (`1024` float32 roundings, about
+/// 1.2e-4 Hartree) the float32 weight is the slope at the midpoint, above it the difference
+/// quotient of the occupations. The relative difference is printed per gap, with the float64
+/// quotient (exact at any gap) as the reference, and bounded just above its measured value.
+#[test]
+fn the_float32_weight_of_a_near_degenerate_pair_stays_close_to_the_difference_quotient() {
+    use mandacaru_periodic::screening::{Options, Polarizability, State};
+    let ctx = Context::new(Some(1), 1 << 26).unwrap();
+    let options = || Options {
+        cell_volume: SIDE.powi(3),
+        kpoints: 1,
+        fermi: FERMI,
+        width: WIDTH,
+        degeneracy: 2.,
+        smearing: Smearing::FermiDirac,
+        constrained: false,
+    };
+    let wide = Polarizability::<f64>::new(&ctx, 1, options()).unwrap();
+    let narrow = Polarizability::<f32>::new(&ctx, 1, options()).unwrap();
+    let mut worst_below = 0f64;
+    let mut worst_above = 0f64;
+    for base in [FERMI - 0.05, FERMI, FERMI + 0.03] {
+        for gap in [1e-7, 1e-6, 1e-5, 5e-5, 1e-4, 1.3e-4, 3e-4, 1e-3, 1e-2] {
+            let first = (base as f32, 0f32);
+            let second = ((base + gap) as f32, 0f32);
+            let (e1, e2) = (f64::from(first.0), f64::from(second.0));
+            let state = |e: f64| State {
+                energy: e,
+                target: 0.,
+            };
+            let exact = wide.transition_weight(state(e1), state(e2)).unwrap();
+            let low = narrow
+                .transition_weight(
+                    State {
+                        energy: first.0,
+                        target: first.1,
+                    },
+                    State {
+                        energy: second.0,
+                        target: second.1,
+                    },
+                )
+                .unwrap();
+            let relative = (f64::from(low) - exact).abs() / exact.abs();
+            println!(
+                "FLOAT32 near-degenerate pair at {base:.3}, gap {gap:.1e}: relative {relative:.3e}"
+            );
+            if gap < 1.2e-4 {
+                worst_below = worst_below.max(relative);
+            } else {
+                worst_above = worst_above.max(relative);
+            }
+        }
+    }
+    println!(
+        "FLOAT32 near-degenerate weight: below the threshold {worst_below:.3e}, above {worst_above:.3e}"
+    );
+    // Measured (2026-12-09, width 0.05 Ha): 1.6e-7 below the threshold (the midpoint slope is
+    // second order in the gap), 4.2e-5 above it, just past the threshold, where the float32
+    // occupations' rounding is divided by the gap (1e-3 Ha: 3e-6; 1e-2 Ha: 5e-7).
+    assert!(worst_below < 1e-6 && worst_above < 1e-4);
+}

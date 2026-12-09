@@ -6,6 +6,7 @@ use mandacaru_molecular::{
     spectral::lehmann, spectral::lorentzian, spectral::Poles, transform::Model,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// A ring of `m` sites, hopping `-t`, on-site `U`.
@@ -221,4 +222,65 @@ fn a_short_krylov_space_keeps_the_sum_rule_and_the_first_moment() {
             }
         }
     }
+}
+
+/// The Lehmann sum in float32: the state, the coefficients, the sector Hamiltonians and the
+/// Lanczos vectors are float32 and the poles come back as float32. The per-type bounds are 64
+/// float32 epsilons per unit of the quantity (a hundred for the Lorentzian trace); the measured
+/// differences are printed.
+#[test]
+fn the_lehmann_sum_runs_in_float32_and_agrees_with_float64_to_float32_rounding() {
+    let ctx = Context::new(Some(1), 256 << 20).unwrap();
+    let model = hubbard(&ctx, 4, 1.0, 4.0, [1, 1]);
+    let (energy, state) = ground(&ctx, &model);
+    let operators: Vec<_> = (0..4).map(|j| plane_wave(4, j as f64 / 4.)).collect();
+    let wide = lehmann(&ctx, &model, [1, 1], &state, &operators, 400).unwrap();
+    let narrow_state: Vec<(u64, Complex<f32>)> = state
+        .iter()
+        .map(|&(ket, c)| (ket, Complex::new(c.re as f32, c.im as f32)))
+        .collect();
+    let narrow_operators: Vec<Vec<Complex<f32>>> = operators
+        .iter()
+        .map(|w| {
+            w.iter()
+                .map(|c| Complex::new(c.re as f32, c.im as f32))
+                .collect()
+        })
+        .collect();
+    let narrow =
+        lehmann::<f32>(&ctx, &model, [1, 1], &narrow_state, &narrow_operators, 400).unwrap();
+    let bound = 64. * f64::from(f32::EPSILON);
+    let energy_difference = (f64::from(narrow.ground_energy) - energy).abs();
+    println!(
+        "float32 ground energy: {energy_difference:.3e} (bound {:.3e})",
+        bound * energy.abs()
+    );
+    assert!(energy_difference < bound * energy.abs());
+    let axis: Vec<f32> = (0..801).map(|i| -10. + i as f32 * 0.025).collect();
+    let axis_wide: Vec<f64> = axis.iter().map(|&x| f64::from(x)).collect();
+    let (mut weights, mut traces) = (0f64, 0f64);
+    for o in 0..operators.len() {
+        for sigma in 0..2 {
+            let total = narrow.addition[o][sigma].weight() + narrow.removal[o][sigma].weight();
+            weights = weights.max((f64::from(total) - 1.).abs());
+            for (a, b) in [
+                (&narrow.addition[o][sigma], &wide.addition[o][sigma]),
+                (&narrow.removal[o][sigma], &wide.removal[o][sigma]),
+            ] {
+                let low = lorentzian(&[a], &axis, 0.05f32).unwrap();
+                let high = lorentzian(&[b], &axis_wide, 0.05).unwrap();
+                for (x, y) in low.iter().zip(&high) {
+                    traces = traces.max((f64::from(*x) - y).abs());
+                }
+            }
+        }
+    }
+    println!(
+        "float32 sum rule: {weights:.3e} (bound {bound:.3e}); float32 Lorentzian trace: {traces:.3e} (bound {:.3e})",
+        bound * 100.
+    );
+    assert!(weights < bound);
+    // A pole of unit weight peaks at 1 / (pi eta) = 6.4 and moves along the slope of its line
+    // with the rounding of its energy: the trace's bound is a hundred of the per-unit bounds.
+    assert!(traces < bound * 100.);
 }

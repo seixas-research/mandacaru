@@ -2,19 +2,19 @@
 //! identity of the force engine, `dC_X = P_X G_C - G_C Q_X`, with `G_C = dC/dc_row` and `Z` as the engine
 //! contracts it (`2 Re sum_{mu,p} G_C[mu,p] Z[p,mu]`, added to the owner of the row `mu` and
 //! subtracted from the owner of the projector `p`).
-use super::Matrix;
+use crate::gradient::Matrix;
 use crate::invalid;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 
 /// The projection chain per atom, rows (the basis functions moving) and columns (the projectors
 /// moving) apart so a caller can gate each.
-pub struct ProjectionForces {
-    pub rows: Vec<[f64; 3]>,
-    pub columns: Vec<[f64; 3]>,
+pub struct ProjectionForces<R: Real = f64> {
+    pub rows: Vec<[R; 3]>,
+    pub columns: Vec<[R; 3]>,
 }
 
-impl ProjectionForces {
-    pub fn total(&self) -> Vec<[f64; 3]> {
+impl<R: Real> ProjectionForces<R> {
+    pub fn total(&self) -> Vec<[R; 3]> {
         self.rows
             .iter()
             .zip(&self.columns)
@@ -25,13 +25,13 @@ impl ProjectionForces {
 
 /// `response`: `Z` per (spin, k), `spin * nk + k` (`p x m`); `gradients[k]`: `G_C^axis(k)`
 /// (`m x p`); `row_owner` / `projector_owner`: the atom of each basis function / projector.
-pub fn projection_forces(
-    response: &[Matrix],
-    gradients: &[[Matrix; 3]],
+pub fn projection_forces<R: Real>(
+    response: &[Matrix<R>],
+    gradients: &[[Matrix<R>; 3]],
     row_owner: &[usize],
     projector_owner: &[usize],
     atoms: usize,
-) -> Result<ProjectionForces> {
+) -> Result<ProjectionForces<R>> {
     let nk = gradients.len();
     if nk == 0 || response.len() % nk != 0 {
         return Err(invalid(
@@ -39,8 +39,8 @@ pub fn projection_forces(
         ));
     }
     let mut out = ProjectionForces {
-        rows: vec![[0.; 3]; atoms],
-        columns: vec![[0.; 3]; atoms],
+        rows: vec![[R::ZERO; 3]; atoms],
+        columns: vec![[R::ZERO; 3]; atoms],
     };
     for (at, z) in response.iter().enumerate() {
         let g = &gradients[at % nk];
@@ -53,7 +53,7 @@ pub fn projection_forces(
             }
             for (mu, &row) in row_owner.iter().enumerate() {
                 for (p, &column) in projector_owner.iter().enumerate() {
-                    let t = 2.0 * (ga[(mu, p)] * z[(p, mu)]).re;
+                    let t = R::constant(2.0) * (ga[(mu, p)] * z[(p, mu)]).re;
                     out.rows[row][axis] += t;
                     out.columns[column][axis] -= t;
                 }

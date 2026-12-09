@@ -3,6 +3,10 @@ use super::*;
 #[pyclass(name = "MolecularIntegrals", module = "mandacaru._native", frozen)]
 pub struct PyIntegrals {
     pub inner: Arc<MolecularIntegrals>,
+    /// TEMPORARY (the float32 bridge): the float32 integrals `inner` was widened from. A
+    /// float32 molecule runs its Hartree-Fock SCF on these in float32 and hands the state to the
+    /// consumers widened, until every consumer takes the generic scalar.
+    pub narrow: Option<Arc<MolecularIntegrals<f32>>>,
 }
 
 impl Drop for PyIntegrals {
@@ -11,6 +15,22 @@ impl Drop for PyIntegrals {
     }
 }
 impl PyIntegrals {
+    /// A float64-typed molecule: the integrals as they are.
+    pub fn wide(inner: MolecularIntegrals) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            narrow: None,
+        }
+    }
+    /// A float32 molecule: the integrals in float32, and their float64-typed widening for the
+    /// consumers that are not generic in the scalar yet.
+    pub fn float32(narrow: MolecularIntegrals<f32>) -> mandacaru_math::Result<Self> {
+        let narrow = Arc::new(narrow);
+        Ok(Self {
+            inner: Arc::new(narrow.widened()?),
+            narrow: Some(narrow),
+        })
+    }
     /// The excited state `target` picks of a converged `reference`, with the reference: an
     /// unconverged SCF is reported as such by the caller, not as a response error.
     fn excited(
@@ -28,11 +48,11 @@ impl PyIntegrals {
 #[pymethods]
 impl PyIntegrals {
     fn at_geometry(&self, py: Python<'_>, geometry: &crate::PyGeometry) -> PyResult<Self> {
-        py.detach(|| self.inner.at_geometry(geometry.inner.clone()))
-            .map(|inner| Self {
-                inner: Arc::new(inner),
-            })
-            .map_err(error)
+        py.detach(|| match &self.narrow {
+            Some(narrow) => Self::float32(narrow.at_geometry(geometry.inner.clone())?),
+            None => Ok(Self::wide(self.inner.at_geometry(geometry.inner.clone())?)),
+        })
+        .map_err(error)
     }
     #[getter]
     fn has_eri(&self) -> bool {
@@ -116,7 +136,7 @@ impl PyIntegrals {
                 ("samples", &self.inner.samples),
                 ("orthonormal_samples", &self.inner.orthonormal_samples),
             ] {
-                match samples {
+                match samples.as_ref() {
                     RealSamples::Float64(values) => out.set_item(
                         name,
                         array(
@@ -206,43 +226,23 @@ impl PyIntegrals {
                     .into(),
             )));
         }
+        // A float32 molecule runs its SCF in float32 (the state is widened for the consumers
+        // that are not generic in the scalar yet); a float64 one runs as it is.
         let (inner, excited) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                let inner = if distributed {
-                    crate::group::with_ranks(|ranks| {
-                        let shared = self.inner.cholesky_on(ranks)?;
-                        match &schedule {
-                            Some(schedule) => self.inner.mean_field_checkpointed_on(
-                                &shared,
-                                ranks,
-                                method,
-                                num_particles,
-                                &options,
-                                schedule,
-                            ),
-                            None => self.inner.mean_field_on(
-                                &shared,
-                                ranks,
-                                method,
-                                num_particles,
-                                &options,
-                            ),
-                        }
-                    })?
-                } else if let Some(schedule) = &schedule {
-                    self.inner
-                        .mean_field_checkpointed(method, num_particles, &options, schedule)?
-                } else {
-                    match moment_vectors.as_deref() {
-                        Some(moments) => self.inner.mean_field_noncollinear(
-                            method,
-                            charge,
-                            moments,
-                            n_electrons,
-                            &options,
-                        )?,
-                        None => self.inner.mean_field(method, num_particles, &options)?,
-                    }
+                let request = HartreeFock {
+                    method,
+                    num_particles,
+                    options: &options,
+                    moments: moment_vectors
+                        .as_deref()
+                        .map(|moments| (moments, charge, n_electrons)),
+                    schedule: &schedule,
+                    distributed,
+                };
+                let inner = match &self.narrow {
+                    Some(narrow) => request.run(narrow)?.widened(&self.inner.context)?,
+                    None => request.run(&self.inner)?,
                 };
                 self.excited(inner, target)
             })
@@ -283,14 +283,28 @@ impl PyIntegrals {
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                let inner = self.inner.kohn_sham_smeared(
-                    functional,
-                    num_particles,
-                    unrestricted,
-                    &options,
-                    smearing,
-                    width,
-                )?;
+                // A float32 molecule runs the Kohn-Sham driver in float32 (the state is widened
+                // for the consumers that are not generic in the scalar yet).
+                let inner = match &self.narrow {
+                    Some(narrow) => narrow
+                        .kohn_sham_smeared(
+                            functional,
+                            num_particles,
+                            unrestricted,
+                            &options,
+                            smearing,
+                            width,
+                        )?
+                        .widened(&self.inner.context)?,
+                    None => self.inner.kohn_sham_smeared(
+                        functional,
+                        num_particles,
+                        unrestricted,
+                        &options,
+                        smearing,
+                        width,
+                    )?,
+                };
                 self.excited(inner, target)
             })
             .map_err(error)?;
@@ -331,16 +345,26 @@ impl PyIntegrals {
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                let inner = match smearing {
-                    None => self
-                        .inner
-                        .spinor_kohn_sham(functional, electrons, &options)?,
-                    Some(name) => {
-                        let scheme = mandacaru_math::smearing::Smearing::parse(name)?;
-                        self.inner.spinor_kohn_sham_with_smearing(
+                // A float32 molecule runs the spinor driver in float32 (the state is widened for
+                // the consumers that are not generic in the scalar yet).
+                let scheme = smearing
+                    .map(mandacaru_math::smearing::Smearing::parse)
+                    .transpose()?;
+                let inner = match (&self.narrow, scheme) {
+                    (Some(narrow), None) => narrow
+                        .spinor_kohn_sham(functional, electrons, &options)?
+                        .widened(&self.inner.context)?,
+                    (Some(narrow), Some(scheme)) => narrow
+                        .spinor_kohn_sham_with_smearing(
                             functional, electrons, scheme, width, &options,
                         )?
-                    }
+                        .widened(&self.inner.context)?,
+                    (None, None) => self
+                        .inner
+                        .spinor_kohn_sham(functional, electrons, &options)?,
+                    (None, Some(scheme)) => self.inner.spinor_kohn_sham_with_smearing(
+                        functional, electrons, scheme, width, &options,
+                    )?,
                 };
                 self.excited(inner, target)
             })
@@ -383,16 +407,38 @@ impl PyIntegrals {
         let target = excited_state.as_ref().map(|t| t.get());
         let (inner, excited) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                let inner = match smearing {
-                    None => self.inner.spinor_kohn_sham_noncollinear(
+                let scheme = smearing
+                    .map(mandacaru_math::smearing::Smearing::parse)
+                    .transpose()?;
+                let inner = match (&self.narrow, scheme) {
+                    (Some(narrow), None) => narrow
+                        .spinor_kohn_sham_noncollinear(
+                            functional,
+                            charge,
+                            &moments,
+                            n_electrons,
+                            &options,
+                        )?
+                        .widened(&self.inner.context)?,
+                    (Some(narrow), Some(scheme)) => narrow
+                        .spinor_kohn_sham_noncollinear_with_smearing(
+                            functional,
+                            charge,
+                            &moments,
+                            n_electrons,
+                            scheme,
+                            width,
+                            &options,
+                        )?
+                        .widened(&self.inner.context)?,
+                    (None, None) => self.inner.spinor_kohn_sham_noncollinear(
                         functional,
                         charge,
                         &moments,
                         n_electrons,
                         &options,
                     )?,
-                    Some(name) => {
-                        let scheme = mandacaru_math::smearing::Smearing::parse(name)?;
+                    (None, Some(scheme)) => {
                         self.inner.spinor_kohn_sham_noncollinear_with_smearing(
                             functional,
                             charge,
@@ -412,5 +458,45 @@ impl PyIntegrals {
             integrals: self.inner.clone(),
             excited,
         })
+    }
+}
+
+/// The Hartree-Fock SCF a request of `mean_field` asks for, run in the scalar of the integrals
+/// it is handed.
+struct HartreeFock<'a> {
+    method: &'a str,
+    num_particles: [usize; 2],
+    options: &'a ScfOptions,
+    /// The noncollinear start: one moment vector per atom, the charge and the electron count.
+    moments: Option<(&'a [[f64; 3]], i32, Option<usize>)>,
+    schedule: &'a Option<mandacaru_math::checkpoint::Schedule>,
+    distributed: bool,
+}
+impl HartreeFock<'_> {
+    fn run<R: mandacaru_molecular::real::MolecularReal>(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> mandacaru_math::Result<mandacaru_molecular::MeanField<R>> {
+        let (method, particles, options) = (self.method, self.num_particles, self.options);
+        if self.distributed {
+            return crate::group::with_ranks(|ranks| {
+                let shared = integrals.cholesky_on(ranks)?;
+                match self.schedule {
+                    Some(schedule) => integrals.mean_field_checkpointed_on(
+                        &shared, ranks, method, particles, options, schedule,
+                    ),
+                    None => integrals.mean_field_on(&shared, ranks, method, particles, options),
+                }
+            });
+        }
+        if let Some(schedule) = self.schedule {
+            return integrals.mean_field_checkpointed(method, particles, options, schedule);
+        }
+        match self.moments {
+            Some((moments, charge, electrons)) => {
+                integrals.mean_field_noncollinear(method, charge, moments, electrons, options)
+            }
+            None => integrals.mean_field(method, particles, options),
+        }
     }
 }

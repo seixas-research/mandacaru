@@ -6,8 +6,12 @@
 //! decision. The objective is the summed logistic loss of the pairs plus `ridge / 2 |w|^2`, with
 //! `ridge = 2 l2 pairs` (the mean loss plus `l2 |w|^2`). It is strictly convex, so damped Newton
 //! steps with a backtracking line search reach its unique minimizer.
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{raised_tolerance, running_sum, Error, Real, Result};
 use nalgebra::{SMatrix, SVector};
+
+/// The rounding of the pair sums of the ranker's gradient, in [`Real::TOLERANCE_UNIT`]s (a sum of
+/// some thousands of terms of order one): the least its stopping tolerance is raised to.
+const GRADIENT_STOP_UNITS: u32 = 256;
 
 /// The number of insertion descriptors (`graph::Candidates::descriptors` columns).
 pub const DESCRIPTORS: usize = 9;
@@ -32,118 +36,142 @@ pub const MAXIMUM_STANDARDIZED: f64 = 10.;
 /// network's descriptor inputs). It assumes order-one columns: the curvature column is built from
 /// a quantity in Ha, not a dimensionless one, so the same absolute `1e-3` floor is not
 /// scale-aware for it.
-pub fn floored_spread(spread: f64, mean: f64) -> f64 {
-    if spread > MINIMUM_SPREAD * mean.abs().max(1.) {
+pub fn floored_spread<T: Real>(spread: T, mean: T) -> T {
+    let scale = if mean.mag() > T::ONE {
+        mean.mag()
+    } else {
+        T::ONE
+    };
+    if spread > T::constant(MINIMUM_SPREAD) * scale {
         spread
     } else {
-        1.
+        T::ONE
     }
 }
 
 /// `(value - mean) / std` with no clip: what a fit sees. The clip is a guard of applying a model,
 /// never part of what is fitted, so the ranker's fit and the graph network's training forward pass
 /// both standardize with this.
-pub fn standardized_unclipped(value: f64, mean: f64, std: f64) -> f64 {
+pub fn standardized_unclipped<T: Real>(value: T, mean: T, std: T) -> T {
     (value - mean) / std
 }
 
 /// [`standardized_unclipped`] clipped to `|z| <= MAXIMUM_STANDARDIZED`: the one way a model
 /// applied to a descriptor standardizes it (`PairwiseRanker::score`, the graph network's scores).
-pub fn standardized(value: f64, mean: f64, std: f64) -> f64 {
-    standardized_unclipped(value, mean, std).clamp(-MAXIMUM_STANDARDIZED, MAXIMUM_STANDARDIZED)
+pub fn standardized<T: Real>(value: T, mean: T, std: T) -> T {
+    let (low, high) = (
+        -T::constant(MAXIMUM_STANDARDIZED),
+        T::constant(MAXIMUM_STANDARDIZED),
+    );
+    let z = standardized_unclipped(value, mean, std);
+    if z < low {
+        low
+    } else if z > high {
+        high
+    } else {
+        z
+    }
 }
 
-/// A fitted pairwise ranker: weights on `F` features standardized by `mean` and `std`.
+/// A fitted pairwise ranker: weights on `F` features standardized by `mean` and `std`, held in
+/// the precision `T` it was fitted in (a model file holds them as the `f64` that widens them
+/// exactly).
 #[derive(Clone, Debug, PartialEq)]
-pub struct PairwiseRanker<const F: usize> {
-    pub weights: [f64; F],
-    pub mean: [f64; F],
-    pub std: [f64; F],
+pub struct PairwiseRanker<const F: usize, T: Real = f64> {
+    pub weights: [T; F],
+    pub mean: [T; F],
+    pub std: [T; F],
     /// The number of ordered pairs it was fitted on.
     pub pairs: usize,
 }
 
 /// Fitted ranker over the `9` base insertion descriptors.
-pub type Ranker = PairwiseRanker<DESCRIPTORS>;
+pub type Ranker<T = f64> = PairwiseRanker<DESCRIPTORS, T>;
 
 /// One state's candidates: their `F`-column feature rows and targets (the compressed energy
 /// change; lower is a larger decrease).
-pub struct PairwiseSample<'a, const F: usize> {
-    pub descriptors: &'a [[f64; F]],
-    pub targets: &'a [f64],
+pub struct PairwiseSample<'a, const F: usize, T: Real = f64> {
+    pub descriptors: &'a [[T; F]],
+    pub targets: &'a [T],
 }
 
 /// One state's candidates over the `9` base insertion descriptors.
-pub type Sample<'a> = PairwiseSample<'a, DESCRIPTORS>;
+pub type Sample<'a, T = f64> = PairwiseSample<'a, DESCRIPTORS, T>;
 
-fn softplus(x: f64) -> f64 {
-    if x > 0. {
+fn softplus<T: Real>(x: T) -> T {
+    if x > T::ZERO {
         x + (-x).exp().ln_1p()
     } else {
         x.exp().ln_1p()
     }
 }
 
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0. {
-        1. / (1. + (-x).exp())
+fn sigmoid<T: Real>(x: T) -> T {
+    if x >= T::ZERO {
+        T::ONE / (T::ONE + (-x).exp())
     } else {
         let e = x.exp();
-        e / (1. + e)
+        e / (T::ONE + e)
     }
 }
 
-impl<const F: usize> PairwiseRanker<F> {
+impl<const F: usize, T: Real> PairwiseRanker<F, T> {
     /// Higher means a larger predicted energy decrease.
-    pub fn score(&self, descriptors: &[f64; F]) -> f64 {
-        (0..F)
-            .map(|c| standardized(descriptors[c], self.mean[c], self.std[c]) * self.weights[c])
-            .sum()
+    /// The score is formed in the precision `U` of the `descriptors`; the fitted numbers are
+    /// rounded once to it (the identity when `U` is `T`).
+    pub fn score<U: Real>(&self, descriptors: &[U; F]) -> U {
+        running_sum((0..F).map(|c| {
+            standardized(
+                descriptors[c],
+                U::constant(self.mean[c].report()),
+                U::constant(self.std[c].report()),
+            ) * U::constant(self.weights[c].report())
+        }))
     }
 
     /// The ranker of `samples`, or `None` when no state has two candidates with different targets.
-    pub fn fit(samples: &[PairwiseSample<'_, F>], l2: f64) -> Result<Option<Self>> {
-        if !l2.is_finite() || l2 <= 0. {
+    pub fn fit(samples: &[PairwiseSample<'_, F, T>], l2: T) -> Result<Option<Self>> {
+        if !l2.is_finite_value() || l2 <= T::ZERO {
             return Err(Error::Invalid(
                 "the ranker's l2 must be positive and finite".into(),
             ));
         }
-        let mut count = 0.;
-        let mut mean = [0.; F];
+        let mut count = T::ZERO;
+        let mut mean = [T::ZERO; F];
         for sample in samples {
             if sample.descriptors.len() != sample.targets.len()
                 || sample
                     .targets
                     .iter()
                     .chain(sample.descriptors.iter().flatten())
-                    .any(|v| !v.is_finite())
+                    .any(|v| !v.is_finite_value())
             {
                 return Err(Error::Invalid(
                     "a ranker sample needs finite descriptors, one row per target".into(),
                 ));
             }
             for row in sample.descriptors {
-                count += 1.;
+                count += T::ONE;
                 for c in 0..F {
                     mean[c] += row[c];
                 }
             }
         }
-        if count == 0. {
+        if count == T::ZERO {
             return Ok(None);
         }
         mean.iter_mut().for_each(|m| *m /= count);
-        let mut std = [0.; F];
+        let mut std = [T::ZERO; F];
         for row in samples.iter().flat_map(|s| s.descriptors) {
             for c in 0..F {
                 std[c] += (row[c] - mean[c]).powi(2) / count;
             }
         }
         for c in 0..F {
-            std[c] = floored_spread(std[c].sqrt(), mean[c]);
+            std[c] = floored_spread(std[c].root(), mean[c]);
         }
-        let standard = |row: &[f64; F]| {
-            SVector::<f64, F>::from_fn(|c, _| standardized_unclipped(row[c], mean[c], std[c]))
+        let standard = |row: &[T; F]| {
+            SVector::<T, F>::from_fn(|c, _| standardized_unclipped(row[c], mean[c], std[c]))
         };
         let mut differences = Vec::new();
         for sample in samples {
@@ -164,22 +192,25 @@ impl<const F: usize> PairwiseRanker<F> {
         if differences.is_empty() {
             return Ok(None);
         }
-        let ridge = 2. * l2 * differences.len() as f64;
-        let objective = |w: &SVector<f64, F>| -> f64 {
-            differences.iter().map(|d| softplus(-d.dot(w))).sum::<f64>()
-                + 0.5 * ridge * w.norm_squared()
+        let ridge = T::constant(2.) * l2 * T::constant(differences.len() as f64);
+        let objective = |w: &SVector<T, F>| -> T {
+            running_sum(differences.iter().map(|d| softplus(-d.dot(w))))
+                + T::constant(0.5) * ridge * w.norm_squared()
         };
-        let mut w = SVector::<f64, F>::zeros();
+        // The gradient's stop: 1e-13 of the scale of the problem, raised to the rounding of the
+        // pair sums that form it (nothing at `f64`).
+        let stop = raised_tolerance::<T>(1e-13, GRADIENT_STOP_UNITS) * (T::ONE + ridge);
+        let mut w = SVector::<T, F>::zeros();
         for _ in 0..100 {
-            let mut gradient = ridge * w;
-            let mut hessian = SMatrix::<f64, F, F>::identity() * ridge;
+            let mut gradient = w * ridge;
+            let mut hessian = SMatrix::<T, F, F>::identity() * ridge;
             for d in &differences {
                 let margin = d.dot(&w);
                 gradient -= d * sigmoid(-margin);
                 let p = sigmoid(margin);
-                hessian += d * d.transpose() * (p * (1. - p));
+                hessian += d * d.transpose() * (p * (T::ONE - p));
             }
-            if gradient.amax() <= 1e-13 * (1. + ridge) {
+            if gradient.amax() <= stop {
                 break;
             }
             let step = hessian
@@ -188,9 +219,11 @@ impl<const F: usize> PairwiseRanker<F> {
                     Error::Invalid("the ranker's curvature is not positive definite".into())
                 })?
                 .solve(&-gradient);
-            let (start, mut t) = (objective(&w), 1.);
-            while objective(&(w + step * t)) > start + 1e-4 * t * gradient.dot(&step) && t > 1e-12 {
-                t *= 0.5;
+            let (start, mut t) = (objective(&w), T::ONE);
+            while objective(&(w + step * t)) > start + T::constant(1e-4) * t * gradient.dot(&step)
+                && t > T::constant(1e-12)
+            {
+                t *= T::constant(0.5);
             }
             w += step * t;
         }

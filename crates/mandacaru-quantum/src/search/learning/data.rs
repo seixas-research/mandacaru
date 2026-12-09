@@ -1,22 +1,27 @@
 //! Validated insertion observations grouped by physical source state.
 use super::graph::{compress, BipartiteGraph, Candidates};
-use mandacaru_math::{product, Context, Error, Reservation, Result};
+use mandacaru_math::{product, raised_tolerance, Context, Error, Real, Reservation, Result};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
-pub struct State {
+/// The rounding of the entry of a record's three energies, in [`Real::TOLERANCE_UNIT`]s: the
+/// least the agreement they are checked to (1e-12 of their scale) is raised to.
+const CONSISTENCY_UNITS: u32 = 8;
+/// The recorded observations of one source state, in the precision `T` of the training they are
+/// read for (every recorded number is rounded once into it).
+pub struct State<T: Real = f64> {
     pub graph: Arc<BipartiteGraph>,
-    pub rows: Candidates,
-    pub targets: Vec<f64>,
-    pub changes: Vec<f64>,
-    pub gradients: Vec<f64>,
+    pub rows: Candidates<T>,
+    pub targets: Vec<T>,
+    pub changes: Vec<T>,
+    pub gradients: Vec<T>,
     pub group: String,
     _memory: Reservation,
 }
-pub struct Dataset {
-    pub states: Vec<State>,
+pub struct Dataset<T: Real = f64> {
+    pub states: Vec<State<T>>,
     pub groups: Vec<String>,
     pub observations: usize,
     _memory: Reservation,
@@ -47,25 +52,25 @@ impl EditKind {
 }
 /// Multi-move validated observation group (`insert`, `delete`, `replace`) with optional
 /// second-order diagonal curvature descriptors (`BG1` + `BG4`).
-pub struct EditState {
+pub struct EditState<T: Real = f64> {
     pub kind: EditKind,
     pub graph: Arc<BipartiteGraph>,
-    pub rows: Candidates,
+    pub rows: Candidates<T>,
     pub positions: Vec<usize>,
-    pub targets: Vec<f64>,
-    pub changes: Vec<f64>,
-    pub gradients: Vec<f64>,
-    pub curvatures: Option<Vec<f64>>,
+    pub targets: Vec<T>,
+    pub changes: Vec<T>,
+    pub gradients: Vec<T>,
+    pub curvatures: Option<Vec<T>>,
     pub group: String,
     _memory: Reservation,
 }
-pub struct EditDataset {
-    pub states: Vec<EditState>,
+pub struct EditDataset<T: Real = f64> {
+    pub states: Vec<EditState<T>>,
     pub groups: Vec<String>,
     pub counts: [usize; 3],
     _memory: Reservation,
 }
-impl EditDataset {
+impl<T: Real> EditDataset<T> {
     pub fn from_json(
         context: &Context,
         source: &str,
@@ -151,24 +156,24 @@ impl EditDataset {
                 .filter(|a| a.len() == sequence.len())
                 .ok_or_else(|| invalid("source parameters must match the recorded sequence"))?;
             for value in parameters {
-                number(value, "source parameter")?;
+                number::<T>(value, "source parameter")?;
             }
             let gradients = first["source_gradients"]
                 .as_array()
                 .ok_or_else(|| invalid("edit observations need source-state pool gradients"))?
                 .iter()
-                .map(|v| number(v, "pool gradient"))
+                .map(|v| number::<T>(v, "pool gradient"))
                 .collect::<Result<Vec<_>>>()?;
             let curvatures = first
                 .get("source_curvatures")
                 .and_then(|c| c.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .map(|v| number(v, "pool curvature"))
+                        .map(|v| number::<T>(v, "pool curvature"))
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?;
-            let energy = number(&first["source_energy"], "source energy")?;
+            let energy = number::<T>(&first["source_energy"], "source energy")?;
             let mut positions = Vec::with_capacity(records.len());
             let mut operators = Vec::with_capacity(records.len());
             let mut changes = Vec::with_capacity(records.len());
@@ -200,10 +205,15 @@ impl EditDataset {
                             invalid("insert/replace observations need an operator index")
                         })?,
                 };
-                let change = number(&row["delta_energy"], "edit energy change")?;
-                let proposed = number(&row["energy"], "proposed energy")?;
-                if (proposed - energy - change).abs()
-                    > 1e-12 * proposed.abs().max(energy.abs()).max(1.)
+                let change = number::<T>(&row["delta_energy"], "edit energy change")?;
+                let proposed = number::<T>(&row["energy"], "proposed energy")?;
+                // The three numbers are rounded once each: they agree to 1e-12 of their scale
+                // at `f64`, to the rounding of the entry at `f32`.
+                let scale = [proposed.mag(), energy.mag()]
+                    .into_iter()
+                    .fold(T::ONE, |most, v| if v > most { v } else { most });
+                if (proposed - energy - change).mag()
+                    > raised_tolerance::<T>(1e-12, CONSISTENCY_UNITS) * scale
                 {
                     return Err(invalid(
                         "recorded edit energy change disagrees with source/proposed",
@@ -219,13 +229,13 @@ impl EditDataset {
                 &sequence,
                 &operators,
                 &gradients,
-                energy - graph.reference_energy,
+                energy - T::constant(graph.reference_energy),
             )?;
             let targets: Vec<_> = changes.iter().map(|&v| compress(v)).collect();
-            if targets.iter().any(|v| !v.is_finite()) {
+            if targets.iter().any(|v| !v.is_finite_value()) {
                 return Err(invalid("compressed edit targets overflow"));
             }
-            let observed_gradients = operators.iter().map(|&i| gradients[i].abs()).collect();
+            let observed_gradients = operators.iter().map(|&i| gradients[i].mag()).collect();
             let state_memory = context.reserve(product(&[records.len(), 32])?)?;
             counts[match kind {
                 EditKind::Insert => 0,
@@ -259,10 +269,12 @@ impl EditDataset {
         })
     }
 }
-fn number(value: &Value, name: &str) -> Result<f64> {
+/// A recorded number, rounded once into `T` (it must stay finite there).
+fn number<T: Real>(value: &Value, name: &str) -> Result<T> {
     value
         .as_f64()
-        .filter(|v| v.is_finite())
+        .map(T::constant)
+        .filter(|v| v.is_finite_value())
         .ok_or_else(|| invalid(&format!("{name} must be finite")))
 }
 fn indices(value: &Value) -> Result<Vec<usize>> {
@@ -277,10 +289,10 @@ fn indices(value: &Value) -> Result<Vec<usize>> {
         })
         .collect()
 }
-impl Dataset {
+impl<T: Real> Dataset<T> {
     pub fn from_json(context: &Context, source: &str, group_by: &str) -> Result<Self> {
         let parsed = EditDataset::from_json(context, source, group_by, &[EditKind::Insert])?;
-        let states: Vec<State> = parsed
+        let states: Vec<State<T>> = parsed
             .states
             .into_iter()
             .map(|s| State {

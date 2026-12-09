@@ -32,7 +32,7 @@ ENERGY_SPECS = {
     "hao": {"frozen": 1, "orbitals": 6},
 }
 MP2_SPEC = {"orbitals": 6, "method": "mp2"}
-BASES = {"paw": {"name": "PAW-LCAO", "size": "DZP"}, "hao": "HAO"}
+BASES = {"paw": {"name": "PAW-LCAO", "size": "DZ"}, "hao": "HAO"}
 
 
 def _nh3():
@@ -49,7 +49,7 @@ def system(request):
     """The converged reference, the selections built before any dense model
     exists, and whether the reference still held no dense model after them."""
     kind = request.param
-    with Mandacaru(method="rhf", basis=BASES[kind], grid_spacing=0.3,
+    with Mandacaru(method="rhf", basis=BASES[kind], grid_spacing=0.4,
                    parallelization={"threads": 1}, atoms=_nh3()) as calc:
         calc.get_potential_energy()
         reference = calc.native_reference

@@ -26,12 +26,19 @@
 //! The listed weights are the sizes of the stars over the mesh: every point of a star weighs the
 //! same, so the weight of an image is `w / |star|`, and the weight per whole-mesh point must be the
 //! same for every listed point (a mesh that is not the group's reduction is refused).
-use super::{invalid, screened_augmentation::Augmentation, Crystal};
+use super::{
+    invalid,
+    screened_augmentation::{narrow, Augmentation},
+    Crystal,
+};
 use crate::node_map::NodeMap;
 use crate::setup::symmetry::rotation_tables;
-use mandacaru_math::{Buffer, Result, C64};
+use mandacaru_math::{Buffer, Real, Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 
+/// The rotation tables of the geometry are float64: they are rounded once to the scalar of the
+/// states they rotate.
 type Matrix = DMatrix<C64>;
 
 /// Two fractional coordinates are the same point of the mesh to this distance, modulo 1.
@@ -69,12 +76,12 @@ pub(super) struct Reduction {
 
 /// Whether the mesh of `c` stands for more points than it lists through space-group operations
 /// (more than the identity: a trivial group is the time-reversal halving alone).
-pub(super) fn reduced(c: &Crystal) -> bool {
+pub(super) fn reduced<R: Real>(c: &Crystal<R>) -> bool {
     c.permutations.len() > 1
 }
 
 impl Reduction {
-    pub(super) fn new(c: &Crystal) -> Result<Self> {
+    pub(super) fn new<R: Real>(c: &Crystal<R>) -> Result<Self> {
         let description = c.description.as_ref().ok_or_else(|| {
             invalid(
                 "a hybrid crystal on a k mesh reduced by space-group symmetry needs the \
@@ -175,9 +182,9 @@ impl Reduction {
         Ok(reduction)
     }
 
-    fn build_stars(
+    fn build_stars<R: Real>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         lattice: &Matrix3<f64>,
         anti_unitary: Option<&[bool]>,
     ) -> Result<Vec<Vec<Image>>> {
@@ -219,7 +226,7 @@ impl Reduction {
                     });
                 }
             }
-            per_point.push(point.weight / images.len() as f64);
+            per_point.push(point.weight.report() / images.len() as f64);
             stars.push(images);
         }
         let first = per_point.first().copied().unwrap_or(0.);
@@ -238,35 +245,35 @@ impl Reduction {
     }
 
     /// The weight of one image of listed point `q`.
-    pub(super) fn weight(&self, c: &Crystal, q: usize) -> f64 {
-        c.points[q].weight / self.stars[q].len() as f64
+    pub(super) fn weight<R: Real>(&self, c: &Crystal<R>, q: usize) -> R {
+        c.points[q].weight / R::constant(self.stars[q].len() as f64)
     }
 
     /// The states of the image, from the periodic parts `input` (one slice per spin component) of
     /// a state at the listed point with Cartesian wave vector `k`:
     /// `u_{R_s k}[node(n)] = e^{-i k . R_s^-1 t_s} sum_t U_st u_{k,t}[n]` (no `U` for a scalar state),
     /// then, when time reversed, the conjugate (`(up, down) -> (down^*, -up^*)` for a spinor).
-    pub(super) fn grid_states(
+    pub(super) fn grid_states<R: Real>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         k: [f64; 3],
         image: &Image,
-        input: &[&[C64]],
-    ) -> Result<Vec<Buffer<C64>>> {
+        input: &[&[Complex<R>]],
+    ) -> Result<Vec<Buffer<Complex<R>>>> {
         let r = &self.cartesian[image.op];
         let shift = r.transpose() * self.translations[image.op];
-        let phase = C64::from_polar(1., -(Vector3::from(k).dot(&shift)));
+        let phase = narrow::<R>(C64::from_polar(1., -(Vector3::from(k).dot(&shift))));
         let node = &c.permutations[image.op];
-        let u = &self.spin[image.op];
+        let u = self.spin[image.op].map(|row| row.map(narrow::<R>));
         let components = input.len();
         let n = input.first().map_or(0, |x| x.len());
         let mut out = Vec::with_capacity(components);
         for _ in 0..components {
-            out.push(c.context.allocate::<C64>(n)?);
+            out.push(c.context.allocate::<Complex<R>>(n)?);
         }
         node.for_each(|i, at| {
             if components == 2 {
-                let v: [C64; 2] = std::array::from_fn(|s| {
+                let v: [Complex<R>; 2] = std::array::from_fn(|s| {
                     (u[s][0] * input[0][i] + u[s][1] * input[1][i]) * phase
                 });
                 let [a, b] = if image.reversed {
@@ -285,7 +292,7 @@ impl Reduction {
     }
 
     /// The projections `<p | psi_{R_s k}>` as the linear map `M` of those at `k` (`p x p`).
-    pub(super) fn projector_map(&self, c: &Crystal, k: [f64; 3], op: usize) -> Matrix {
+    pub(super) fn projector_map<R: Real>(&self, c: &Crystal<R>, k: [f64; 3], op: usize) -> Matrix {
         let p = c.p;
         let r = &self.cartesian[op];
         let mut m = Matrix::zeros(p, p);
@@ -318,27 +325,27 @@ impl Reduction {
     /// (`components * p`): `M a` per component, mixed by `U` for a spinor, then, when the image is
     /// time reversed, conjugated and reversed through the projectors (the components exchanged
     /// with `(up, down) -> (down^*, -up^*)` for a spinor).
-    pub(super) fn project(
+    pub(super) fn project<R: Real>(
         &self,
-        c: &Crystal,
-        augmentation: &Augmentation,
+        c: &Crystal<R>,
+        augmentation: &Augmentation<'_, R>,
         k: [f64; 3],
         image: &Image,
-        a: &[C64],
-    ) -> Result<Vec<C64>> {
+        a: &[Complex<R>],
+    ) -> Result<Vec<Complex<R>>> {
         let p = c.p;
-        let map = self.projector_map(c, k, image.op);
-        let rotated: Vec<Vec<C64>> = a
+        let map = self.projector_map(c, k, image.op).map(narrow::<R>);
+        let rotated: Vec<Vec<Complex<R>>> = a
             .chunks(p)
             .map(|chunk| {
-                (&map * Matrix::from_column_slice(p, 1, chunk))
+                (&map * DMatrix::<Complex<R>>::from_column_slice(p, 1, chunk))
                     .iter()
                     .copied()
                     .collect()
             })
             .collect();
-        let mixed: Vec<Vec<C64>> = if rotated.len() == 2 {
-            let u = &self.spin[image.op];
+        let mixed: Vec<Vec<Complex<R>>> = if rotated.len() == 2 {
+            let u = self.spin[image.op].map(|row| row.map(narrow::<R>));
             (0..2)
                 .map(|s| {
                     (0..p)
@@ -361,7 +368,7 @@ impl Reduction {
         };
         for &(source, sign) in order {
             let reversed = augmentation.reversed(c, &mixed[source])?;
-            out.extend(reversed.into_iter().map(|x| x * sign));
+            out.extend(reversed.into_iter().map(|x| x * R::constant(sign)));
         }
         Ok(out)
     }
@@ -370,17 +377,18 @@ impl Reduction {
     /// projections `a` of the listed point it was made from: `a' = (U x M) a`, `Pi conj(a')` when
     /// time reversed (`dE = 2 Re sum gamma' da'`, so `gamma = (U x M)^T gamma'` and, through the time
     /// reversal, `gamma'_source = sign conj(gamma'')`).
-    pub(super) fn pull_back(
+    pub(super) fn pull_back<R: Real>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         reversal: Option<&[(usize, usize, f64)]>,
         k: [f64; 3],
         image: &Image,
-        gamma: &[C64],
-    ) -> Result<Vec<C64>> {
+        gamma: &[Complex<R>],
+    ) -> Result<Vec<Complex<R>>> {
         let p = c.p;
         let components = gamma.len() / p;
-        let pulled: Vec<Vec<C64>> = if image.reversed {
+        let zero = || Complex::new(R::ZERO, R::ZERO);
+        let pulled: Vec<Vec<Complex<R>>> = if image.reversed {
             let map = reversal.ok_or_else(|| {
                 invalid("a time-reversed image needs the time reversal of the projectors")
             })?;
@@ -389,27 +397,27 @@ impl Reduction {
             } else {
                 &[(0, 1.)]
             };
-            let mut out = vec![vec![C64::default(); p]; components];
+            let mut out = vec![vec![zero(); p]; components];
             for (i, &(source, sign)) in order.iter().enumerate() {
                 for &(target, from, s) in map {
-                    out[source][from] += gamma[i * p + target].conj() * (sign * s);
+                    out[source][from] += gamma[i * p + target].conj() * R::constant(sign * s);
                 }
             }
             out
         } else {
-            gamma.chunks(p).map(<[C64]>::to_vec).collect()
+            gamma.chunks(p).map(<[Complex<R>]>::to_vec).collect()
         };
-        let map = self.projector_map(c, k, image.op);
-        let by_map: Vec<Vec<C64>> = pulled
+        let map = self.projector_map(c, k, image.op).map(narrow::<R>);
+        let by_map: Vec<Vec<Complex<R>>> = pulled
             .iter()
             .map(|g| {
                 (0..p)
-                    .map(|j| (0..p).map(|t| g[t] * map[(t, j)]).sum())
+                    .map(|j| (0..p).fold(zero(), |sum, t| sum + g[t] * map[(t, j)]))
                     .collect()
             })
             .collect();
         if components == 2 {
-            let u = &self.spin[image.op];
+            let u = self.spin[image.op].map(|row| row.map(narrow::<R>));
             Ok((0..2)
                 .flat_map(|tau| {
                     let by_map = &by_map;
@@ -424,23 +432,24 @@ impl Reduction {
     /// `P` of a listed point as the image sees it (`p x p`, or the `2p x 2p` spinor with blocks
     /// `(s, t)`): `(U x M) P (U x M)^+`, then `Pi P^* Pi^T` (`U_TR = i sigma_y x Pi` for a spinor)
     /// when time reversed (`Pi` the signed permutation of the time reversal of the projectors).
-    pub(super) fn density(
+    pub(super) fn density<R: Real>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         reversal: Option<&[(usize, usize, f64)]>,
         k: [f64; 3],
         image: &Image,
-        projected: &Matrix,
-    ) -> Result<Matrix> {
+        projected: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
+        type Mat<R> = DMatrix<Complex<R>>;
         let p = c.p;
-        let map = self.projector_map(c, k, image.op);
+        let map = self.projector_map(c, k, image.op).map(narrow::<R>);
         let spinor = projected.nrows() == 2 * p;
         let rotated = if spinor {
-            let u = &self.spin[image.op];
-            let mut out = Matrix::zeros(2 * p, 2 * p);
+            let u = self.spin[image.op].map(|row| row.map(narrow::<R>));
+            let mut out = Mat::<R>::zeros(2 * p, 2 * p);
             for s in 0..2 {
                 for t in 0..2 {
-                    let mut block = Matrix::zeros(p, p);
+                    let mut block = Mat::<R>::zeros(p, p);
                     for (sp, tp) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                         let own = projected.view((sp * p, tp * p), (p, p)).into_owned();
                         block += (&map * own * map.adjoint()) * (u[s][sp] * u[t][tp].conj());
@@ -458,7 +467,7 @@ impl Reduction {
         let reversal = reversal.ok_or_else(|| {
             invalid("a time-reversed image needs the time reversal of the projectors")
         })?;
-        let mut out = Matrix::zeros(rotated.nrows(), rotated.ncols());
+        let mut out = Mat::<R>::zeros(rotated.nrows(), rotated.ncols());
         let blocks = if spinor { 2 } else { 1 };
         for s in 0..blocks {
             for t in 0..blocks {
@@ -467,7 +476,7 @@ impl Reduction {
                     for &(j, b, sj) in reversal {
                         out[(s * p + i, t * p + j)] =
                             rotated[((blocks - 1 - s) * p + a, (blocks - 1 - t) * p + b)].conj()
-                                * (sign * si * sj);
+                                * R::constant(sign * si * sj);
                     }
                 }
             }
@@ -480,7 +489,12 @@ impl Reduction {
 /// node permutation does (`n' = (W N_i / N_j) n + round(N t)` modulo `N`, the permutation the SCF
 /// symmetrizes the density with): the setup block's operations are in the order of the snapshot's
 /// permutations, each paired with its own.
-fn check_node_permutation(c: &Crystal, s: usize, w: &Matrix3<f64>, t: [f64; 3]) -> Result<()> {
+fn check_node_permutation<R: Real>(
+    c: &Crystal<R>,
+    s: usize,
+    w: &Matrix3<f64>,
+    t: [f64; 3],
+) -> Result<()> {
     let shape = c.grid.index.shape().map(|v| v as i64);
     let wrong = |what: &str| {
         invalid(format!(
@@ -522,7 +536,7 @@ pub struct ImageCensus {
 }
 
 impl Reduction {
-    pub(super) fn census(&self, c: &Crystal) -> ImageCensus {
+    pub(super) fn census<R: Real>(&self, c: &Crystal<R>) -> ImageCensus {
         let shape = c.grid.index.shape();
         let lattice =
             c.grid.step * Matrix3::from_diagonal(&Vector3::from_fn(|i, _| shape[i] as f64));

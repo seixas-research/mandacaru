@@ -6,7 +6,7 @@ use crate::arrays::{array, copy, error};
 use crate::context::PyContext;
 use crate::geometry::PyGeometry;
 use crate::molecular::{PyIntegrals, PyMeanField, PyModel};
-use crate::quantum::PyQuantumProblem;
+use crate::quantum::{input_state, Input, Problem, PyQuantumProblem};
 use crate::request::{entries, raise};
 use mandacaru_math::storage::Precision;
 use mandacaru_math::units::HARTREE_TO_EV;
@@ -18,9 +18,9 @@ use mandacaru_molecular::{
 };
 use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::tetrahedron::TetrahedronMesh;
+use num_complex::Complex;
 use numpy::{
-    Complex64, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4,
-    PyUntypedArrayMethods,
+    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -55,9 +55,7 @@ pub fn supercell_integrals(
             )
         })
         .map_err(error)?;
-    Ok(PyIntegrals {
-        inner: Arc::new(inner),
-    })
+    Ok(PyIntegrals::wide(inner))
 }
 
 /// The PAW-LCAO supercell integrals of the Gamma-centered `mesh` of the crystal of a setup request
@@ -96,9 +94,7 @@ pub fn paw_supercell_integrals(
             MolecularIntegrals::paw_supercell(&context.inner, setup, mesh, cholesky_tolerance)
         })
         .map_err(error)?;
-    Ok(PyIntegrals {
-        inner: Arc::new(inner),
-    })
+    Ok(PyIntegrals::wide(inner))
 }
 
 /// The central-difference crystal force of a quantum method on the HAO supercell, run by the
@@ -260,7 +256,7 @@ pub fn bloch_correlated_bands<'py>(
     mean_field: &PyMeanField,
     model: &PyModel,
     problem: &PyQuantumProblem,
-    state: PyReadonlyArray1<'py, Complex64>,
+    state: Bound<'py, PyAny>,
     kpoints: Vec<[f64; 3]>,
     krylov: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -268,66 +264,118 @@ pub fn bloch_correlated_bands<'py>(
         return Err(PyValueError::new_err("kpoints cannot be empty"));
     }
     let ctx = &mean_field.integrals.context;
-    let occupations = occupation_state(ctx, problem, &state)?;
     let integrals = &mean_field.integrals;
     let nk = kpoints.len();
-    let bands = py
-        .detach(|| {
-            correlated_bands(
-                ctx,
-                integrals,
-                &mean_field.inner,
-                &model.source,
-                &occupations,
-                &kpoints,
-                krylov,
-            )
-        })
-        .map_err(error)?;
+    match occupation_state(ctx, problem, &state)? {
+        Occupations::Float64(o) => correlated_dict(
+            py,
+            py.detach(|| {
+                correlated_bands(
+                    ctx,
+                    integrals,
+                    &mean_field.inner,
+                    &model.source,
+                    &o,
+                    &kpoints,
+                    krylov,
+                )
+            })
+            .map_err(error)?,
+            nk,
+        ),
+        Occupations::Float32(o) => correlated_dict(
+            py,
+            py.detach(|| {
+                correlated_bands(
+                    ctx,
+                    integrals,
+                    &mean_field.inner,
+                    &model.source,
+                    &o,
+                    &kpoints,
+                    krylov,
+                )
+            })
+            .map_err(error)?,
+            nk,
+        ),
+    }
+}
+
+/// The interpolated bands of the precision of the run (an array of that precision; the chemical
+/// potential and the edges are Python floats).
+fn correlated_dict<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+    py: Python<'py>,
+    bands: mandacaru_molecular::periodic::CorrelatedBands<T>,
+    nk: usize,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item(
         "eigenvalues",
         array(py, &[bands.spins, nk, bands.bands], bands.eigenvalues)?,
     )?;
-    out.set_item("chemical_potential_ha", bands.chemical_potential)?;
-    out.set_item("removal_edge_ha", bands.removal_edge)?;
-    out.set_item("addition_edge_ha", bands.addition_edge)?;
+    out.set_item("chemical_potential_ha", bands.chemical_potential.report())?;
+    out.set_item("removal_edge_ha", bands.removal_edge.report())?;
+    out.set_item("addition_edge_ha", bands.addition_edge.report())?;
     Ok(out)
 }
 
-/// The state of `problem` in occupation form, for the Lehmann representation.
+/// The state of a problem in occupation form at the precision of the problem it lives in.
+enum Occupations {
+    Float64(Vec<(u64, Complex<f64>)>),
+    Float32(Vec<(u64, Complex<f32>)>),
+}
+
+/// The state of `problem` in occupation form, for the Lehmann representation. The Lehmann sum
+/// runs in the precision of the problem: the state must be a complex array of that precision (a
+/// complex64 state of a float32 problem, a complex128 one of a float64 problem; the other dtype is
+/// the `TypeError` of `input_state`), and only the register it lives on (the basis and the
+/// encoding, which hold no floating-point number) is read from the problem.
 fn occupation_state(
     ctx: &mandacaru_math::Context,
     problem: &PyQuantumProblem,
-    state: &PyReadonlyArray1<'_, Complex64>,
-) -> PyResult<Vec<(u64, mandacaru_math::C64)>> {
-    let cached = problem
-        .inner
-        .float64("the correlated spectral function of a state vector")?;
-    if cached.taper.is_some() {
-        return Err(PyValueError::new_err(
-            "the spectral function needs the untapered register: use taper=False",
-        ));
+    state: &Bound<'_, PyAny>,
+) -> PyResult<Occupations> {
+    fn occupied<T: mandacaru_algebra::Scalar>(
+        cached: &mandacaru_quantum::QuantumProblem<T>,
+        values: &[Complex<T>],
+    ) -> PyResult<Vec<(u64, Complex<T>)>> {
+        if cached.taper.is_some() {
+            return Err(PyValueError::new_err(
+                "the spectral function needs the untapered register: use taper=False",
+            ));
+        }
+        let basis = cached.basis.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "the spectral function needs a state vector; a register-free (shot-based) problem has none",
+            )
+        })?;
+        if values.len() != basis.len() {
+            return Err(PyValueError::new_err(
+                "the state does not match the problem's simulation basis",
+            ));
+        }
+        Ok(basis
+            .indices
+            .as_slice()
+            .iter()
+            .zip(values)
+            .filter(|(_, v)| v.norm_sqr() > T::ZERO)
+            .map(|(&ket, &v)| (cached.encoding.decode(ket), v))
+            .collect())
     }
-    let basis = cached.basis.as_ref().ok_or_else(|| {
-        PyValueError::new_err(
-            "the spectral function needs a state vector; a register-free (shot-based) problem has none",
-        )
-    })?;
-    let (values, _memory) = copy(ctx, state)?;
-    if values.len() != basis.len() {
-        return Err(PyValueError::new_err(
-            "the state does not match the problem's simulation basis",
-        ));
+    let input = input_state(ctx, problem.inner.precision(), state)?;
+    match (&problem.inner, &input) {
+        (Problem::Float64(p), Input::Float64(values, _)) => {
+            Ok(Occupations::Float64(occupied(p, values)?))
+        }
+        (Problem::Float32(p), Input::Float32(values, _)) => {
+            Ok(Occupations::Float32(occupied(p, values)?))
+        }
+        _ => Err(PyValueError::new_err(
+            "a state must have the precision of the problem",
+        )),
     }
-    Ok(basis
-        .indices
-        .as_slice()
-        .iter()
-        .zip(&values)
-        .filter(|(_, v)| v.norm_sqr() > 0.)
-        .map(|(&ket, &v)| (cached.encoding.decode(ket), v))
-        .collect())
 }
 
 /// The Lehmann spectral function of the correlated state `state` (in the problem's register)
@@ -342,7 +390,7 @@ pub fn bloch_spectral_function<'py>(
     mean_field: &PyMeanField,
     model: &PyModel,
     problem: &PyQuantumProblem,
-    state: PyReadonlyArray1<'py, Complex64>,
+    state: Bound<'py, PyAny>,
     kpoints: Vec<[f64; 3]>,
     eta_ha: f64,
     axis_ha: Option<PyReadonlyArray1<'py, f64>>,
@@ -351,31 +399,67 @@ pub fn bloch_spectral_function<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &mean_field.integrals.context;
     let occupations = occupation_state(ctx, problem, &state)?;
-    let integrals = &mean_field.integrals;
     let given = match &axis_ha {
         Some(a) => Some(copy(ctx, a)?),
         None => None,
     };
-    let (spectral, axis, values) = py
-        .detach(|| -> mandacaru_math::Result<_> {
-            let spectral = bloch_spectral(
-                ctx,
-                integrals,
-                &mean_field.inner,
-                &model.source,
-                &occupations,
-                &kpoints,
-                krylov,
-            )?;
-            let axis = match &given {
-                Some((a, _)) => a.clone(),
-                None => spectral.default_axis(eta_ha, points)?,
-            };
-            let values = spectral.broadened(&axis, eta_ha)?;
-            Ok((spectral, axis, values))
-        })
-        .map_err(error)?;
-    spectral_dict(py, &spectral, axis, values)
+    let axis = given.as_ref().map(|(a, _)| a.as_slice());
+    let run = Run {
+        mean_field,
+        model,
+        kpoints: &kpoints,
+        eta_ha,
+        axis_ha: axis,
+        points,
+        krylov,
+    };
+    match &occupations {
+        Occupations::Float64(o) => run.spectral(py, o),
+        Occupations::Float32(o) => run.spectral(py, o),
+    }
+}
+
+/// The arguments of a Bloch spectral function, shared by the two precisions it runs in.
+struct Run<'a> {
+    mean_field: &'a PyMeanField,
+    model: &'a PyModel,
+    kpoints: &'a [[f64; 3]],
+    eta_ha: f64,
+    axis_ha: Option<&'a [f64]>,
+    points: usize,
+    krylov: usize,
+}
+impl Run<'_> {
+    /// The spectral function at the mesh `kpoints`, in the precision of the state.
+    fn spectral<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+        &self,
+        py: Python<'py>,
+        occupations: &[(u64, Complex<T>)],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let ctx = &self.mean_field.integrals.context;
+        let eta = T::constant(self.eta_ha);
+        let given: Option<Vec<T>> = self.axis_ha.map(crate::quantum::entered::<T>);
+        let (spectral, axis, values) = py
+            .detach(|| -> mandacaru_math::Result<_> {
+                let spectral = bloch_spectral(
+                    ctx,
+                    &self.mean_field.integrals,
+                    &self.mean_field.inner,
+                    &self.model.source,
+                    occupations,
+                    self.kpoints,
+                    self.krylov,
+                )?;
+                let axis = match &given {
+                    Some(a) => a.clone(),
+                    None => spectral.default_axis(eta, self.points)?,
+                };
+                let values = spectral.broadened(&axis, eta)?;
+                Ok((spectral, axis, values))
+            })
+            .map_err(error)?;
+        spectral_dict(py, &spectral, axis, values)
+    }
 }
 
 /// The Lehmann spectral function along a band path: the mesh points of the calculation's
@@ -391,7 +475,7 @@ pub fn bloch_path_spectral_function<'py>(
     mean_field: &PyMeanField,
     model: &PyModel,
     problem: &PyQuantumProblem,
-    state: PyReadonlyArray1<'py, Complex64>,
+    state: Bound<'py, PyAny>,
     cell: PyReadonlyArray2<'py, f64>,
     pbc: [bool; 3],
     eta_ha: f64,
@@ -404,11 +488,11 @@ pub fn bloch_path_spectral_function<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let integrals = &mean_field.integrals;
     let ctx = &integrals.context;
-    let supercell = integrals.supercell.as_ref().ok_or_else(|| {
-        PyValueError::new_err(
+    if integrals.supercell.is_none() {
+        return Err(PyValueError::new_err(
             "a spectral function along a path needs a periodic supercell calculation",
-        )
-    })?;
+        ));
+    }
     let occupations = occupation_state(ctx, problem, &state)?;
     let lattice = crate::kpath::lattice(&cell)?;
     let (band, metric) = crate::kpath::band_path_of(&lattice, pbc, path, path_points)?;
@@ -416,68 +500,112 @@ pub fn bloch_path_spectral_function<'py>(
         Some(a) => Some(copy(ctx, a)?),
         None => None,
     };
-    let (selected, spectral, axis, values, audit) = py
-        .detach(|| -> mandacaru_math::Result<_> {
-            let mesh = supercell.kpoints();
-            let selected = mandacaru_periodic::kpath::select(&band, &metric, &mesh)?;
-            // The reduction reads the primitive structure the supercell was built from (Bohr),
-            // by the one detection (`space_group::detect`); the Bloch state carries no moments.
-            let zone = if irreducible {
-                let primitive = &supercell.primitive;
-                let species: Vec<u32> = primitive.numbers().iter().map(|&z| u32::from(z)).collect();
-                let structure =
-                    Structure::from_positions(*primitive.cell(), primitive.positions(), &species)?;
-                let detection = detect(ctx, &structure, &Magnetism::None, Tolerances::DEFAULT)?;
-                Some(mandacaru_periodic::kpath::irreducible_zone(
-                    ctx,
-                    &detection,
-                    supercell.mesh,
-                    true,
-                )?)
-            } else {
-                None
-            };
-            let result = bloch_path_spectral(
-                ctx,
-                integrals,
-                &mean_field.inner,
-                &model.source,
-                &occupations,
-                (&selected, zone.as_ref()),
-                mandacaru_molecular::bloch_path::PathSpectralOptions {
-                    eta: eta_ha,
-                    axis: given.as_ref().map(|(a, _)| a.as_slice()),
-                    n_axis: points,
-                    krylov,
-                },
-            )?;
-            let values = result.spectral.broadened(&result.axis, eta_ha)?;
-            Ok((selected, result.spectral, result.axis, values, result.audit))
-        })
-        .map_err(error)?;
-    let out = spectral_dict(py, &spectral, axis, values)?;
-    out.set_item("kpath", crate::kpath::path_dict(py, &selected)?)?;
-    match audit {
-        Some(audit) => {
-            let item = PyDict::new(py);
-            item.set_item("representative", audit.representative.to_vec())?;
-            item.set_item("image", audit.image.to_vec())?;
-            item.set_item("star_size", audit.star_size)?;
-            item.set_item("residual", audit.residual)?;
-            item.set_item("symmetric", audit.symmetric)?;
-            out.set_item("audit", item)?;
-        }
-        None => out.set_item("audit", py.None())?,
+    let run = Run {
+        mean_field,
+        model,
+        kpoints: &[],
+        eta_ha,
+        axis_ha: given.as_ref().map(|(a, _)| a.as_slice()),
+        points,
+        krylov,
+    };
+    match &occupations {
+        Occupations::Float64(o) => run.path(py, o, (&band, &metric), irreducible),
+        Occupations::Float32(o) => run.path(py, o, (&band, &metric), irreducible),
     }
-    Ok(out)
 }
 
-/// The arrays of a Lehmann spectral function at `spectral.kpoints`.
-fn spectral_dict<'py>(
+impl Run<'_> {
+    /// The spectral function along a band path, in the precision of the state: the audit's
+    /// residual is a report and reaches Python as a float.
+    fn path<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+        &self,
+        py: Python<'py>,
+        occupations: &[(u64, Complex<T>)],
+        (band, metric): (
+            &mandacaru_periodic::kpath::BandPath,
+            &mandacaru_periodic::kpath::Metric,
+        ),
+        irreducible: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let integrals = &self.mean_field.integrals;
+        let ctx = &integrals.context;
+        let supercell = integrals.supercell.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "a spectral function along a path needs a periodic supercell calculation",
+            )
+        })?;
+        let eta = T::constant(self.eta_ha);
+        let given: Option<Vec<T>> = self.axis_ha.map(crate::quantum::entered::<T>);
+        let (selected, spectral, axis, values, audit) = py
+            .detach(|| -> mandacaru_math::Result<_> {
+                let mesh = supercell.kpoints();
+                let selected = mandacaru_periodic::kpath::select(band, metric, &mesh)?;
+                // The reduction reads the primitive structure the supercell was built from
+                // (Bohr), by the one detection (`space_group::detect`); the Bloch state carries
+                // no moments.
+                let zone = if irreducible {
+                    let primitive = &supercell.primitive;
+                    let species: Vec<u32> =
+                        primitive.numbers().iter().map(|&z| u32::from(z)).collect();
+                    let structure = Structure::from_positions(
+                        *primitive.cell(),
+                        primitive.positions(),
+                        &species,
+                    )?;
+                    let detection = detect(ctx, &structure, &Magnetism::None, Tolerances::DEFAULT)?;
+                    Some(mandacaru_periodic::kpath::irreducible_zone(
+                        ctx,
+                        &detection,
+                        supercell.mesh,
+                        true,
+                    )?)
+                } else {
+                    None
+                };
+                let result = bloch_path_spectral(
+                    ctx,
+                    integrals,
+                    &self.mean_field.inner,
+                    &self.model.source,
+                    occupations,
+                    (&selected, zone.as_ref()),
+                    mandacaru_molecular::bloch_path::PathSpectralOptions {
+                        eta,
+                        axis: given.as_deref(),
+                        n_axis: self.points,
+                        krylov: self.krylov,
+                    },
+                )?;
+                let values = result.spectral.broadened(&result.axis, eta)?;
+                Ok((selected, result.spectral, result.axis, values, result.audit))
+            })
+            .map_err(error)?;
+        let out = spectral_dict(py, &spectral, axis, values)?;
+        out.set_item("kpath", crate::kpath::path_dict(py, &selected)?)?;
+        match audit {
+            Some(audit) => {
+                let item = PyDict::new(py);
+                item.set_item("representative", audit.representative.to_vec())?;
+                item.set_item("image", audit.image.to_vec())?;
+                item.set_item("star_size", audit.star_size)?;
+                item.set_item("residual", audit.residual)?;
+                item.set_item("symmetric", audit.symmetric)?;
+                out.set_item("audit", item)?;
+            }
+            None => out.set_item("audit", py.None())?,
+        }
+        Ok(out)
+    }
+}
+
+/// The arrays of a Lehmann spectral function at `spectral.kpoints`, of the precision of the run
+/// (the scalars, a ground energy and the edges, are Python floats).
+fn spectral_dict<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
     py: Python<'py>,
-    spectral: &mandacaru_molecular::periodic::BlochSpectral,
-    axis: Vec<f64>,
-    values: Vec<f64>,
+    spectral: &mandacaru_molecular::periodic::BlochSpectral<T>,
+    axis: Vec<T>,
+    values: Vec<T>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let n = spectral.n_primitive;
     let nk = spectral.kpoints.len();
@@ -485,7 +613,7 @@ fn spectral_dict<'py>(
     let (mut energies, mut weights) = (Vec::new(), Vec::new());
     let (mut k_index, mut orbital, mut spin, mut addition) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut push = |poles: &Poles, row: usize, s: usize, add: bool| {
+    let mut push = |poles: &Poles<T>, row: usize, s: usize, add: bool| {
         for (e, w) in poles.energies.iter().zip(&poles.weights) {
             energies.push(*e);
             weights.push(*w);
@@ -509,7 +637,7 @@ fn spectral_dict<'py>(
     }
     let p = energies.len();
     let out = PyDict::new(py);
-    out.set_item("ground_energy_ha", spectral.parts.ground_energy)?;
+    out.set_item("ground_energy_ha", spectral.parts.ground_energy.report())?;
     out.set_item("axis_ha", array(py, &[axis.len()], axis.clone())?)?;
     out.set_item("values", array(py, &[nk, axis.len()], values)?)?;
     out.set_item("kpoints", array(py, &[nk, 3], spectral.kpoints.concat())?)?;
@@ -524,10 +652,13 @@ fn spectral_dict<'py>(
     out.set_item("dominant_weight", array(py, &[nk, n, 2], dominant_weight)?)?;
     out.set_item("sum_rule", array(py, &[nk, n, 2], sum_rule)?)?;
     let (removal_edge, addition_edge) = spectral.edges(1e-8);
-    out.set_item("removal_edge_ha", removal_edge)?;
-    out.set_item("addition_edge_ha", addition_edge)?;
-    out.set_item("chemical_potential_ha", spectral.chemical_potential(1e-8))?;
-    out.set_item("gap_ha", spectral.gap(1e-8))?;
+    out.set_item("removal_edge_ha", removal_edge.report())?;
+    out.set_item("addition_edge_ha", addition_edge.report())?;
+    out.set_item(
+        "chemical_potential_ha",
+        spectral.chemical_potential(1e-8).report(),
+    )?;
+    out.set_item("gap_ha", spectral.gap(1e-8).report())?;
     Ok(out)
 }
 

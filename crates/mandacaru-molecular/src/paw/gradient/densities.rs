@@ -23,16 +23,22 @@
 //! them. [`PreparedTerms`] holds them (each built the first time a density needs it, at most
 //! `O(atoms m^2)` and `O(multipoles m^2)` numbers, never an array on the grid) so that a route that
 //! contracts many densities of one model at one geometry, the device force, forms them once.
+//!
+//! The setup's tables and their quadratures (the projections, the coupling, the electrostatic and
+//! ionic pair sums) are float64 and are rounded once into the calculation's scalar `R`, in which
+//! the densities, the forms and every contraction with them are carried.
 use super::{
     compensation::{self, Channel},
     projections, spheres, Contribution, Occupied,
 };
 use crate::paw::Setup;
-use crate::MolecularIntegrals;
+use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_math::{product, Buffer, Result};
+use mandacaru_models::grid_xc::chunked_sum;
 use nalgebra::{DMatrix, DVector};
 use std::sync::OnceLock;
 
+/// The symmetric part of a table matrix of the setup (float64).
 fn sym(m: &DMatrix<f64>) -> DMatrix<f64> {
     (m + m.transpose()) * 0.5
 }
@@ -53,18 +59,18 @@ struct Identity {
 /// The parts of the form-independent PAW terms that depend on the model and the geometry alone
 /// ([`Setup::prepare_terms`]); see the module documentation. `FormTerms::finish` asks for the
 /// parts its densities need, and a part is built once, the first time it is asked for.
-pub struct PreparedTerms {
+pub struct PreparedTerms<R: MolecularReal = f64> {
     identity: Identity,
     /// `C` of every atom: the projections of the basis on the projectors.
-    matrices: Vec<DMatrix<f64>>,
+    matrices: Vec<DMatrix<R>>,
     /// The symmetrized Coulomb coupling of the multipoles and their ionic potentials.
-    usym: DMatrix<f64>,
-    ionic: Vec<f64>,
-    samples: OnceLock<Vec<[DMatrix<f64>; 3]>>,
-    local: OnceLock<Vec<spheres::LocalPairs>>,
+    usym: DMatrix<R>,
+    ionic: Vec<R>,
+    samples: OnceLock<Vec<[DMatrix<R>; 3]>>,
+    local: OnceLock<Vec<spheres::LocalPairs<R>>>,
     ionic_pairs: OnceLock<Vec<f64>>,
     electrostatic: OnceLock<Vec<f64>>,
-    field: OnceLock<Vec<[Vec<f64>; 3]>>,
+    field: OnceLock<Vec<[Vec<R>; 3]>>,
 }
 
 fn once<T>(cell: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
@@ -76,7 +82,7 @@ fn once<T>(cell: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> 
 }
 
 impl Identity {
-    fn of(setup: &Setup, integrals: &MolecularIntegrals) -> Result<Self> {
+    fn of<R: MolecularReal>(setup: &Setup, integrals: &MolecularIntegrals<R>) -> Result<Self> {
         let corrections = integrals.corrections.as_ref().ok_or_else(|| {
             mandacaru_math::Error::Invalid(
                 "the analytic variational force needs the PAW corrections".into(),
@@ -101,8 +107,11 @@ impl Setup {
     /// The model- and geometry-dependent part of the fixed-density gradient of `integrals`: the
     /// projections, the multipole coupling and the empty slots of the pair integrals that
     /// [`PreparedTerms`] fills when a density asks for them.
-    pub fn prepare_terms(&self, integrals: &MolecularIntegrals) -> Result<PreparedTerms> {
-        let channels = compensation::channels(self);
+    pub fn prepare_terms<R: MolecularReal>(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> Result<PreparedTerms<R>> {
+        let channels = compensation::channels::<R>(self);
         let cached = integrals
             .corrections
             .as_ref()
@@ -111,8 +120,8 @@ impl Setup {
         let (matrices, _) = projections::project(self, integrals, &[])?;
         Ok(PreparedTerms {
             identity: Identity::of(self, integrals)?,
-            matrices,
-            usym: (&u + u.transpose()) * 0.5,
+            matrices: matrices.iter().map(|c| c.map(R::constant)).collect(),
+            usym: (&u + u.transpose()) * R::constant(0.5),
             ionic,
             samples: OnceLock::new(),
             local: OnceLock::new(),
@@ -123,9 +132,9 @@ impl Setup {
     }
 }
 
-impl PreparedTerms {
+impl<R: MolecularReal> PreparedTerms<R> {
     /// Refuses a prepared object applied to another model, geometry or grid.
-    pub fn check(&self, setup: &Setup, integrals: &MolecularIntegrals) -> Result<()> {
+    pub fn check(&self, setup: &Setup, integrals: &MolecularIntegrals<R>) -> Result<()> {
         if self.identity != Identity::of(setup, integrals)? {
             return Err(mandacaru_math::Error::Invalid(
                 "a prepared fixed-density gradient belongs to another model or geometry: prepare it \
@@ -138,11 +147,12 @@ impl PreparedTerms {
 
     /// The bytes the prepared object holds now (the parts built so far).
     pub fn bytes(&self) -> usize {
-        let matrix = |m: &DMatrix<f64>| 8 * m.len();
-        let trio = |t: &[DMatrix<f64>; 3]| t.iter().map(matrix).sum::<usize>();
+        let word = std::mem::size_of::<R>();
+        let matrix = |m: &DMatrix<R>| word * m.len();
+        let trio = |t: &[DMatrix<R>; 3]| t.iter().map(matrix).sum::<usize>();
         self.matrices.iter().map(matrix).sum::<usize>()
             + matrix(&self.usym)
-            + 8 * self.ionic.len()
+            + word * self.ionic.len()
             + self
                 .samples
                 .get()
@@ -154,51 +164,51 @@ impl PreparedTerms {
             + self.ionic_pairs.get().map_or(0, |p| 8 * p.len())
             + self.electrostatic.get().map_or(0, |p| 8 * p.len())
             + self.field.get().map_or(0, |f| {
-                f.iter().flatten().map(|p| 8 * p.len()).sum::<usize>()
+                f.iter().flatten().map(|p| word * p.len()).sum::<usize>()
             })
     }
 }
 
 /// One Coulomb form in the atomic-orbital basis: `X = Phi sym(U V^T) Phi^T` with its
 /// compensation charges `q[A]`.
-pub struct Prepared {
-    pub ao: DMatrix<f64>,
-    pub q: Vec<f64>,
+pub struct Prepared<R: MolecularReal = f64> {
+    pub ao: DMatrix<R>,
+    pub q: Vec<R>,
 }
 
 /// What one form adds to the sums of [`FormTerms`]: its part of the per-atom projection actions
 /// and of the multipole weights, and the form's atomic-orbital matrix with the scale of each
 /// channel's compensation-center density (`lambda q[A]`; [`FormTerms::absorb`] forms the
 /// matrices, so no `channels x basis^2` array is held per form).
-pub struct Increment {
-    coulomb: Vec<DMatrix<f64>>,
-    weights: DMatrix<f64>,
-    ao: DMatrix<f64>,
-    scales: Vec<f64>,
+pub struct Increment<R: MolecularReal = f64> {
+    coulomb: Vec<DMatrix<R>>,
+    weights: DMatrix<R>,
+    ao: DMatrix<R>,
+    scales: Vec<R>,
 }
 
 /// The accumulation of the form-dependent PAW terms: built once from the one-body density and the
 /// setup ([`Setup::form_terms`]), fed one form at a time ([`FormTerms::increment`] and
 /// [`FormTerms::absorb`], in the order of the forms) and closed by [`FormTerms::finish`].
-pub struct FormTerms<'a> {
+pub struct FormTerms<'a, R: MolecularReal = f64> {
     setup: &'a Setup,
-    integrals: &'a MolecularIntegrals,
-    frame: &'a DMatrix<f64>,
-    prepared: &'a PreparedTerms,
-    channels: Vec<Channel<'a>>,
-    fields: Buffer<f64>,
-    q_one: Vec<f64>,
-    one_matrix: DMatrix<f64>,
-    weighted: &'a DMatrix<f64>,
+    integrals: &'a MolecularIntegrals<R>,
+    frame: &'a DMatrix<R>,
+    prepared: &'a PreparedTerms<R>,
+    channels: Vec<Channel<'a, R>>,
+    fields: Buffer<R>,
+    q_one: Vec<R>,
+    one_matrix: DMatrix<R>,
+    weighted: &'a DMatrix<R>,
     // The sums over the forms: the per-atom projection actions `sum 2 lambda X C M`, the
     // electrostatic weights and the compensation-center density, held as one basis pair matrix
     // `sum_k lambda_k q_k[A] X_k` per channel (the density of a form is `X_k` on the basis samples).
-    coulomb: Vec<DMatrix<f64>>,
-    weights: DMatrix<f64>,
-    center: Vec<DMatrix<f64>>,
+    coulomb: Vec<DMatrix<R>>,
+    weights: DMatrix<R>,
+    center: Vec<DMatrix<R>>,
     added: usize,
-    rho_one: &'a [f64],
-    one: &'a [Occupied],
+    rho_one: &'a [R],
+    one: &'a [Occupied<R>],
 }
 
 impl Setup {
@@ -207,15 +217,15 @@ impl Setup {
     /// `frame` (`m x r`, raw-AO coefficients) is the orbital frame the forms are written in.
     /// `prepared` ([`Setup::prepare_terms`]) is the part of the terms the densities do not change;
     /// it is refused when it was built for another model or geometry.
-    pub fn form_terms<'a>(
+    pub fn form_terms<'a, R: MolecularReal>(
         &'a self,
-        integrals: &'a MolecularIntegrals,
-        prepared: &'a PreparedTerms,
-        one: &'a [Occupied],
-        rho_one: &'a [f64],
-        weighted: &'a DMatrix<f64>,
-        frame: &'a DMatrix<f64>,
-    ) -> Result<FormTerms<'a>> {
+        integrals: &'a MolecularIntegrals<R>,
+        prepared: &'a PreparedTerms<R>,
+        one: &'a [Occupied<R>],
+        rho_one: &'a [R],
+        weighted: &'a DMatrix<R>,
+        frame: &'a DMatrix<R>,
+    ) -> Result<FormTerms<'a, R>> {
         prepared.check(self, integrals)?;
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
@@ -229,14 +239,14 @@ impl Setup {
                 "the fixed densities must match the basis, the grid and the form frame".into(),
             ));
         }
-        let channels: Vec<Channel<'_>> = compensation::channels(self);
+        let channels: Vec<Channel<'_, R>> = compensation::channels(self);
         let nch = channels.len();
-        let one_matrix = one.iter().fold(DMatrix::<f64>::zeros(m, m), |acc, o| {
+        let one_matrix = one.iter().fold(DMatrix::<R>::zeros(m, m), |acc, o| {
             let a = DVector::from_column_slice(&o.ao);
             acc + &a * a.transpose() * o.weight
         });
         // The compensation fields (nch x n).
-        let mut fields = ctx.allocate::<f64>(product(&[nch.max(1), n])?)?;
+        let mut fields = ctx.allocate::<R>(product(&[nch.max(1), n])?)?;
         for (a, channel) in channels.iter().enumerate() {
             compensation::grid_field(
                 integrals,
@@ -272,18 +282,20 @@ impl Setup {
     }
 }
 
-impl FormTerms<'_> {
-    fn charge(&self, x: &DMatrix<f64>, a: usize) -> f64 {
+impl<R: MolecularReal> FormTerms<'_, R> {
+    fn charge(&self, x: &DMatrix<R>, a: usize) -> R {
         let c = &self.prepared.matrices[self.channels[a].atom];
-        (sym(self.channels[a].block).component_mul(&(c.transpose() * x * c))).sum()
+        (sym(self.channels[a].block).map(R::constant))
+            .component_mul(&(c.transpose() * x * c))
+            .sum()
     }
 
     /// The atomic-orbital matrix and compensation charges of the form `sym(U V^T)` over the frame.
-    pub fn prepare(&self, u: &DMatrix<f64>, v: &DMatrix<f64>) -> Prepared {
+    pub fn prepare(&self, u: &DMatrix<R>, v: &DMatrix<R>) -> Prepared<R> {
         let fu = self.frame * u;
         let fv = self.frame * v;
         let product = &fu * fv.transpose();
-        let ao = (&product + product.transpose()) * 0.5;
+        let ao = (&product + product.transpose()) * R::constant(0.5);
         let q = (0..self.channels.len())
             .map(|a| self.charge(&ao, a))
             .collect();
@@ -292,15 +304,15 @@ impl FormTerms<'_> {
 
     /// The compensation potential of a form, `sum_A q[A] phi_A` on the grid, into `out`: the
     /// caller adds it to the Hartree potential of the form's density.
-    pub fn compensation_into(&self, prepared: &Prepared, out: &mut [f64]) {
+    pub fn compensation_into(&self, prepared: &Prepared<R>, out: &mut [R]) {
         let n = self.integrals.grid.index.points();
-        out.iter_mut().for_each(|o| *o = 0.);
+        out.iter_mut().for_each(|o| *o = R::ZERO);
         for (a, &scale) in prepared.q.iter().enumerate() {
             for (o, f) in out
                 .iter_mut()
                 .zip(&self.fields.as_slice()[a * n..(a + 1) * n])
             {
-                *o += scale * f;
+                *o += scale * *f;
             }
         }
     }
@@ -309,18 +321,18 @@ impl FormTerms<'_> {
     /// ([`FormTerms::absorb`] adds it). It reads the terms and changes none, so the forms of a
     /// window are formed side by side and absorbed in their order: the sums are the serial
     /// loop's, bit for bit.
-    pub fn increment(&self, lambda: f64, prepared: &Prepared, rho: &[f64]) -> Increment {
+    pub fn increment(&self, lambda: R, prepared: &Prepared<R>, rho: &[R]) -> Increment<R> {
         let n = self.integrals.grid.index.points();
-        let dv = self.integrals.grid.index.dv();
+        let dv = R::constant(self.integrals.grid.index.dv());
         let nch = self.channels.len();
         let q = &prepared.q;
-        let w: Vec<f64> = (0..nch)
+        let w: Vec<R> = (0..nch)
             .map(|a| {
-                dv * rho
-                    .iter()
-                    .zip(&self.fields.as_slice()[a * n..(a + 1) * n])
-                    .map(|(x, y)| x * y)
-                    .sum::<f64>()
+                dv * chunked_sum(
+                    rho.iter()
+                        .zip(&self.fields.as_slice()[a * n..(a + 1) * n])
+                        .map(|(x, y)| *x * *y),
+                )
             })
             .collect();
         let usym = &self.prepared.usym;
@@ -334,22 +346,23 @@ impl FormTerms<'_> {
                 .filter(|&a| self.channels[a].atom == atom)
                 .collect();
             let projected = c.transpose() * &prepared.ao * c;
-            let mut coupling = DMatrix::<f64>::zeros(c.ncols(), c.ncols());
+            let mut coupling = DMatrix::<R>::zeros(c.ncols(), c.ncols());
             for &a in &own {
-                let coefficient = w[a] + (0..nch).map(|b| usym[(a, b)] * q[b]).sum::<f64>();
-                coupling += sym(self.channels[a].block) * coefficient;
+                let coefficient = w[a] + chunked_sum((0..nch).map(|b| usym[(a, b)] * q[b]));
+                coupling += sym(self.channels[a].block).map(R::constant) * coefficient;
             }
             for (f, &weight) in terms.factors.iter().zip(&terms.weights) {
-                let moment = (f.component_mul(&projected)).sum();
-                coupling += sym(f) * (weight * moment);
+                let moment: R = f.map(R::constant).component_mul(&projected).sum();
+                coupling += sym(f).map(R::constant) * (R::constant(weight) * moment);
             }
             debug_assert_eq!(gamma.shape(), (m, c.ncols()));
-            coulomb.push(&prepared.ao * c * coupling * (2. * lambda));
+            coulomb.push(&prepared.ao * c * coupling * (R::constant(2.) * lambda));
         }
+        let half = R::constant(0.5);
         let mut weights = DMatrix::zeros(nch, nch);
         for a in 0..nch {
             for b in 0..nch {
-                weights[(a, b)] = 0.5 * lambda * q[a] * q[b];
+                weights[(a, b)] = half * lambda * q[a] * q[b];
             }
         }
         Increment {
@@ -363,15 +376,15 @@ impl FormTerms<'_> {
     /// The bytes of one [`Increment`] of the terms.
     pub fn increment_bytes(&self) -> usize {
         let m = self.integrals.m();
-        let doubles = self.coulomb.iter().map(|x| x.len()).sum::<usize>()
+        let words = self.coulomb.iter().map(|x| x.len()).sum::<usize>()
             + self.weights.len()
             + m * m
             + self.channels.len();
-        doubles.saturating_mul(std::mem::size_of::<f64>())
+        words.saturating_mul(std::mem::size_of::<R>())
     }
 
     /// Adds what [`FormTerms::increment`] formed to the sums.
-    pub fn absorb(&mut self, increment: Increment) {
+    pub fn absorb(&mut self, increment: Increment<R>) {
         for (gamma, part) in self.coulomb.iter_mut().zip(&increment.coulomb) {
             *gamma += part;
         }
@@ -384,7 +397,7 @@ impl FormTerms<'_> {
 
     /// The PAW contributions of the one-body part and of every form added. A term whose density is
     /// zero is zero, and its prepared pair integrals are not built.
-    pub fn finish(self) -> Result<Vec<Contribution>> {
+    pub fn finish(self) -> Result<Vec<Contribution<R>>> {
         let integrals = self.integrals;
         let setup = self.setup;
         let prepared = self.prepared;
@@ -393,9 +406,9 @@ impl FormTerms<'_> {
         let nch = self.channels.len();
         let ionic = &prepared.ionic;
         let has_one = !self.one.is_empty();
-        let has_weighted = self.weighted.iter().any(|v| *v != 0.);
+        let has_weighted = self.weighted.iter().any(|v| *v != R::ZERO);
         let formed = self.added > 0;
-        let zeros = || vec![0.; 3 * atoms];
+        let zeros = || vec![R::ZERO; 3 * atoms];
         let samples = if has_one || has_weighted || formed {
             Some(once(&prepared.samples, || {
                 projections::derivative_samples(setup, integrals)
@@ -403,16 +416,18 @@ impl FormTerms<'_> {
         } else {
             None
         };
-        let unit: Vec<Occupied> = (0..m)
+        let unit: Vec<Occupied<R>> = (0..m)
             .map(|i| Occupied {
                 spin: 0,
-                weight: 1.,
-                energy: 0.,
-                w_weight: 0.,
-                ao: (0..m).map(|j| if i == j { 1. } else { 0. }).collect(),
+                weight: R::ONE,
+                energy: R::ZERO,
+                w_weight: R::ZERO,
+                ao: (0..m)
+                    .map(|j| if i == j { R::ONE } else { R::ZERO })
+                    .collect(),
             })
             .collect();
-        let rows = |gamma: &[DMatrix<f64>]| -> Vec<Vec<DVector<f64>>> {
+        let rows = |gamma: &[DMatrix<R>]| -> Vec<Vec<DVector<R>>> {
             gamma
                 .iter()
                 .map(|g| (0..m).map(|i| g.row(i).transpose()).collect())
@@ -425,14 +440,15 @@ impl FormTerms<'_> {
             let own: Vec<usize> = (0..nch)
                 .filter(|&a| self.channels[a].atom == atom)
                 .collect();
-            let mut hp = sym(&terms.coupling);
+            let mut hp: DMatrix<R> = sym(&terms.coupling).map(R::constant);
             for &a in &own {
-                hp += sym(self.channels[a].block) * ionic[a];
+                hp += sym(self.channels[a].block).map(R::constant) * ionic[a];
             }
-            potential.push(&self.one_matrix * c * hp * 2.);
-            overlap.push(self.weighted * c * sym(&terms.overlap) * -2.);
+            potential.push(&self.one_matrix * c * hp * R::constant(2.));
+            overlap
+                .push(self.weighted * c * sym(&terms.overlap).map(R::constant) * R::constant(-2.));
         }
-        let projection = |gamma: &[DMatrix<f64>]| -> Vec<f64> {
+        let projection = |gamma: &[DMatrix<R>]| -> Vec<R> {
             samples.map_or_else(zeros, |s| {
                 projections::force(integrals, &unit, s, &rows(gamma))
             })
@@ -443,7 +459,7 @@ impl FormTerms<'_> {
         } else {
             zeros()
         };
-        let ionic_force = if self.q_one.iter().any(|q| *q != 0.) {
+        let ionic_force = if self.q_one.iter().any(|q| *q != R::ZERO) {
             let pairs = once(&prepared.ionic_pairs, || {
                 compensation::ionic_pairs(setup, integrals, &self.channels)
             })?;

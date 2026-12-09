@@ -130,6 +130,9 @@ pub struct Crystal<R: Real = f64> {
     /// Which crystal this is, for the results that keep what they solved with it
     /// ([`super::kept_bands`]): drawn once when it is built, never reused in the process.
     pub(crate) identity: super::kept_bands::Identity,
+    /// The geometry tables a force and a stress of this crystal share across calls
+    /// ([`crate::response::Cache`]); dropped with the crystal.
+    pub(crate) response_tables: super::response::Cache,
     pub context: Context,
     pub grid: SpatialGrid,
     pub m: usize,
@@ -175,8 +178,9 @@ pub struct Crystal<R: Real = f64> {
     pub qsym: Buffer<Complex<R>>,
     /// DFT+U shells, when the snapshot carries a `hubbard` object.
     pub hubbard: Option<super::hubbard::Spec>,
-    /// The PAW spheres of a hybrid crystal (its `sites` block); `None` for a semilocal one.
-    pub hybrid: Option<super::hybrid_setup::Hybrid>,
+    /// The PAW spheres of a hybrid crystal (its `sites` block); `None` for a semilocal one. Shared
+    /// by the crystal and the crystal it is converted to ([`Crystal::converted`]).
+    pub hybrid: Option<std::sync::Arc<super::hybrid_setup::Hybrid>>,
     /// The `setup` block (radial tables, function and projector lists, symmetry operations) the
     /// derivative engines rebuild the geometry from; `None` for a snapshot written without it.
     pub description: Option<super::description::Description>,
@@ -342,7 +346,7 @@ fn tree_bytes(source: &str) -> Result<usize> {
 
 /// Whether `-k` of listed point `q` is listed too (or `q` is its own partner, a
 /// time-reversal-invariant point), modulo the reciprocal lattice in fractional coordinates.
-pub(super) fn has_partner(points: &[KPoint], q: usize) -> bool {
+pub(super) fn has_partner<R: Real>(points: &[KPoint<R>], q: usize) -> bool {
     const TOLERANCE: f64 = 1e-8;
     let k = points[q].fractional;
     points.iter().any(|other| {
@@ -542,6 +546,90 @@ impl<R: Real> Crystal<R> {
             self.spins
         }
     }
+
+    /// How many of the symmetry operations the crystal averages with exchange the two spin
+    /// channels (a collinear magnet's spin flips); 0 when none does. The one owner of the fact:
+    /// the run log and the readers of spin-resolved data ask it here.
+    pub fn flipped_operations(&self) -> usize {
+        self.spin_flip
+            .as_ref()
+            .map_or(0, |flags| flags.iter().filter(|&&flag| flag).count())
+    }
+
+    /// Refuses, by name, a readout that follows ONE spin channel (`what`) on a crystal whose
+    /// operations exchange the two. Its k points are the representatives of the stars of all the
+    /// operations, and their weights count each star member once for the two channels together:
+    /// the spin-up values of a member reached by an exchanging operation are the representative's
+    /// spin-down values, so a per-spin sum with those weights is wrong, and only the spin-summed
+    /// quantities are right.
+    pub fn require_spin_summed(&self, what: &str) -> Result<()> {
+        if self.flipped_operations() == 0 {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Unsupported(format!(
+            "{what} follows one spin channel, but the k points of this crystal are the \
+             representatives of stars reached by operations that exchange the two channels, and \
+             their weights are valid for spin-summed quantities only: use symmetry=False or \
+             symmetry='time_reversal' for per-spin eigenvalues and occupations"
+        )))
+    }
+
+    /// Number of bands in each independently diagonalized spin block.
+    pub fn bands(&self) -> usize {
+        self.m * if self.spinor { 2 } else { 1 }
+    }
+    pub fn degeneracy(&self) -> f64 {
+        mandacaru_math::derived::level_degeneracy(self.spins, self.spinor)
+    }
+
+    /// Refuses a crystal whose share counts another number of k-points than it lists: a sum
+    /// over the points the share owns would drop the others without any other symptom.
+    pub(crate) fn require_listed_share(&self) -> Result<()> {
+        if self.share.total == self.points.len() {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Invalid(format!(
+            "this crystal lists {} k-points but its share counts {} (it owns {}..{}): replace the \
+             list with `Crystal::list_points`, which keeps the share with it",
+            self.points.len(),
+            self.share.total,
+            self.share.points.start,
+            self.share.points.end
+        )))
+    }
+
+    /// Refuses a crystal built for another rank or group size than `ranks`, or whose share does
+    /// not count the points it lists.
+    pub(crate) fn agree(&self, ranks: mandacaru_transport::Ranks<'_>) -> Result<()> {
+        self.require_listed_share()?;
+        self.share.agree(ranks)
+    }
+
+    /// Refuses a crystal that holds only its share of the k-points (built on a group of ranks)
+    /// where `what` needs every point: the other ranks' points carry no matrices, so a routine
+    /// that visits all of them would calculate another crystal without any other symptom.
+    pub(crate) fn require_whole(&self, what: &str) -> Result<()> {
+        self.require_listed_share()?;
+        self.require_own_every_point(what)
+    }
+
+    /// [`Crystal::require_whole`] without the check of the share's count: the share is the
+    /// rank's block of the points, and this rank's block is all of them.
+    pub(crate) fn require_own_every_point(&self, what: &str) -> Result<()> {
+        if self.share.is_whole() {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Unsupported(format!(
+            "{what} needs every k-point of the crystal; this one holds the points {}..{} of {} \
+             (rank {} of {}). Only the self-consistent state, the force and the stress run on \
+             a group of ranks",
+            self.share.points.start,
+            self.share.points.end,
+            self.share.total,
+            self.share.rank,
+            self.share.size
+        )))
+    }
 }
 
 impl<R: Real> Crystal<R> {
@@ -621,8 +709,9 @@ impl<R: Real> Crystal<R> {
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let share = super::ranks::Share::whole(c.points.len());
-        let crystal = Self {
+        let mut crystal = Self {
             identity: super::kept_bands::Identity::fresh(),
+            response_tables: super::response::Cache::default(),
             context: ctx.clone(),
             grid: c.grid,
             m: c.m,
@@ -659,7 +748,7 @@ impl<R: Real> Crystal<R> {
             spin_flip: c.spin_flip,
             qsym: c.qsym,
             hubbard,
-            hybrid: c.hybrid,
+            hybrid: c.hybrid.map(std::sync::Arc::new),
             description: c.description,
             description_unavailable: c.description_unavailable,
             share,
@@ -667,7 +756,127 @@ impl<R: Real> Crystal<R> {
             _memory: memory,
         };
         crystal.check_hubbard_symmetry()?;
+        crystal.share_samples_of_float32();
         Ok(crystal)
+    }
+
+    /// A crystal of the float32 precision solves on its float32 conversion
+    /// ([`Crystal::converted`]), which shares the Bloch samples and the hat functions with it:
+    /// they are made shareable (read-only) when the crystal is built, so nothing is stored twice.
+    fn share_samples_of_float32(&mut self) {
+        if self.precision != Precision::Float32 {
+            return;
+        }
+        for point in &mut self.points {
+            point.psi.make_shareable();
+        }
+        self.hats.make_shareable();
+    }
+
+    /// The crystal in the scalar `S`: every table, matrix and constant rounded once (`S::constant`
+    /// of the value widened exactly), the samples and the hat functions shared with this crystal
+    /// where they are shareable ([`Crystal::make_samples_shareable`]) and copied otherwise.
+    /// Widening to `f64` is exact; narrowing to `f32` rounds each value once, as the setup does
+    /// ([`CrystalComponents::narrowed`]). The converted crystal keeps this crystal's share of the
+    /// k-points, so a rank's crystal converts to the rank's crystal.
+    pub fn converted<S: Real>(&self) -> Result<Crystal<S>> {
+        let ctx = &self.context;
+        let real = |values: &Buffer<R>| -> Result<Buffer<S>> {
+            let mut out = ctx.allocate::<S>(values.as_slice().len())?;
+            for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+                *to = S::constant(from.report());
+            }
+            Ok(out)
+        };
+        let complex = |values: &Buffer<Complex<R>>| -> Result<Buffer<Complex<S>>> {
+            let mut out = ctx.allocate::<Complex<S>>(values.as_slice().len())?;
+            for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+                *to = Complex::new(S::constant(from.re.report()), S::constant(from.im.report()));
+            }
+            Ok(out)
+        };
+        let matrix = |m: &DMatrix<Complex<R>>| -> DMatrix<Complex<S>> {
+            m.map(|z| Complex::new(S::constant(z.re.report()), S::constant(z.im.report())))
+        };
+        let mut points = Vec::with_capacity(self.points.len());
+        for point in &self.points {
+            points.push(KPoint {
+                k: point.k,
+                fractional: point.fractional,
+                weight: S::constant(point.weight.report()),
+                psi: point.psi.share_or_copy(ctx)?,
+                overlap: matrix(&point.overlap),
+                fixed: matrix(&point.fixed),
+                projections: matrix(&point.projections),
+                lowdin: matrix(&point.lowdin),
+                spin_orbit: point.spin_orbit.as_ref().map(matrix),
+            });
+        }
+        let text = self.source.text(ctx)?;
+        let source = Source::keep(ctx, &text)?;
+        let memory = ctx.reserve(
+            4096usize
+                .checked_add(source.resident_bytes())
+                .and_then(|n| {
+                    n.checked_add(
+                        self.permutations
+                            .len()
+                            .checked_mul(std::mem::size_of::<NodeMap>())?,
+                    )
+                })
+                .ok_or(mandacaru_math::Error::Overflow)?,
+        )?;
+        let one = |value: R| S::constant(value.report());
+        Ok(Crystal {
+            identity: super::kept_bands::Identity::fresh(),
+            response_tables: super::response::Cache::default(),
+            context: ctx.clone(),
+            grid: self.grid.clone(),
+            m: self.m,
+            p: self.p,
+            channels: self.channels,
+            points,
+            blocks: complex(&self.blocks)?,
+            core: real(&self.core)?,
+            core_tau: self.core_tau.as_ref().map(real).transpose()?,
+            precision: S::PRECISION,
+            initial: real(&self.initial)?,
+            initial_m: real(&self.initial_m)?,
+            initial_q: complex(&self.initial_q)?,
+            kernel: real(&self.kernel)?,
+            xc_wave: real(&self.xc_wave)?,
+            phase: complex(&self.phase)?,
+            kerker: real(&self.kerker)?,
+            ion: complex(&self.ion)?,
+            hats: self.hats.share_or_copy(ctx)?,
+            u: complex(&self.u)?,
+            uion: complex(&self.uion)?,
+            linear: complex(&self.linear)?,
+            eion: one(self.eion),
+            ion_constant: one(self.ion_constant),
+            constant: one(self.constant),
+            reference: one(self.reference),
+            electrons: one(self.electrons),
+            spins: self.spins,
+            spinor: self.spinor,
+            time_reversal: self.time_reversal,
+            functional: self.functional.clone(),
+            relativistic: self.relativistic,
+            permutations: self.permutations.clone(),
+            spin_flip: self.spin_flip.clone(),
+            qsym: complex(&self.qsym)?,
+            hubbard: self.hubbard.clone(),
+            hybrid: self.hybrid.clone(),
+            description: self
+                .description
+                .as_ref()
+                .map(|d| d.try_clone(ctx))
+                .transpose()?,
+            description_unavailable: self.description_unavailable.clone(),
+            share: self.share.clone(),
+            source,
+            _memory: memory,
+        })
     }
 }
 
@@ -1035,8 +1244,9 @@ impl Crystal {
             None
         };
         let share = super::ranks::Share::whole(points.len());
-        let result = Self {
+        let mut result = Self {
             identity: super::kept_bands::Identity::fresh(),
+            response_tables: super::response::Cache::default(),
             context: ctx.clone(),
             grid,
             m,
@@ -1102,7 +1312,7 @@ impl Crystal {
                 "moment symmetrization",
             )?,
             hubbard,
-            hybrid,
+            hybrid: hybrid.map(std::sync::Arc::new),
             description,
             description_unavailable,
             share,
@@ -1119,35 +1329,9 @@ impl Crystal {
         }
         result.check_hubbard_symmetry()?;
         result.check_spin_flips()?;
+        result.share_samples_of_float32();
         Ok(result)
     }
-    /// How many of the symmetry operations the crystal averages with exchange the two spin
-    /// channels (a collinear magnet's spin flips); 0 when none does. The one owner of the fact:
-    /// the run log and the readers of spin-resolved data ask it here.
-    pub fn flipped_operations(&self) -> usize {
-        self.spin_flip
-            .as_ref()
-            .map_or(0, |flags| flags.iter().filter(|&&flag| flag).count())
-    }
-
-    /// Refuses, by name, a readout that follows ONE spin channel (`what`) on a crystal whose
-    /// operations exchange the two. Its k points are the representatives of the stars of all the
-    /// operations, and their weights count each star member once for the two channels together:
-    /// the spin-up values of a member reached by an exchanging operation are the representative's
-    /// spin-down values, so a per-spin sum with those weights is wrong, and only the spin-summed
-    /// quantities are right.
-    pub fn require_spin_summed(&self, what: &str) -> Result<()> {
-        if self.flipped_operations() == 0 {
-            return Ok(());
-        }
-        Err(mandacaru_math::Error::Unsupported(format!(
-            "{what} follows one spin channel, but the k points of this crystal are the \
-             representatives of stars reached by operations that exchange the two channels, and \
-             their weights are valid for spin-summed quantities only: use symmetry=False or \
-             symmetry='time_reversal' for per-spin eigenvalues and occupations"
-        )))
-    }
-
     /// Refuses `spin_flip` flags the stored data contradict: the identity cannot exchange the
     /// channels, and the initial magnetization (the snapshot's own record of the moments) must be
     /// carried onto its opposite by every flagged operation and onto itself by every other one,
@@ -1317,14 +1501,6 @@ impl Crystal {
         })
     }
 
-    /// Number of bands in each independently diagonalized spin block.
-    pub fn bands(&self) -> usize {
-        self.m * if self.spinor { 2 } else { 1 }
-    }
-    pub fn degeneracy(&self) -> f64 {
-        mandacaru_math::derived::level_degeneracy(self.spins, self.spinor)
-    }
-
     /// Replaces the list of k-points of a crystal that holds every point of its list (not built
     /// on a group of ranks) and makes the share follow: the new list is the crystal's whole.
     /// The PAW-LCAO supercell builds its crystal at the points a time-reversal pairing
@@ -1345,58 +1521,25 @@ impl Crystal {
         self.identity = super::kept_bands::Identity::fresh();
         Ok(())
     }
-
-    /// Refuses a crystal whose share counts another number of k-points than it lists: a sum
-    /// over the points the share owns would drop the others without any other symptom.
-    pub(crate) fn require_listed_share(&self) -> Result<()> {
-        if self.share.total == self.points.len() {
-            return Ok(());
-        }
-        Err(mandacaru_math::Error::Invalid(format!(
-            "this crystal lists {} k-points but its share counts {} (it owns {}..{}): replace the \
-             list with `Crystal::list_points`, which keeps the share with it",
-            self.points.len(),
-            self.share.total,
-            self.share.points.start,
-            self.share.points.end
-        )))
-    }
-
-    /// Refuses a crystal built for another rank or group size than `ranks`, or whose share does
-    /// not count the points it lists.
-    pub(crate) fn agree(&self, ranks: mandacaru_transport::Ranks<'_>) -> Result<()> {
-        self.require_listed_share()?;
-        self.share.agree(ranks)
-    }
-
-    /// Refuses a crystal that holds only its share of the k-points (built on a group of ranks)
-    /// where `what` needs every point: the other ranks' points carry no matrices, so a routine
-    /// that visits all of them would calculate another crystal without any other symptom.
-    pub(crate) fn require_whole(&self, what: &str) -> Result<()> {
-        self.require_listed_share()?;
-        self.require_own_every_point(what)
-    }
-
-    /// [`Crystal::require_whole`] without the check of the share's count: the share is the
-    /// rank's block of the points, and this rank's block is all of them.
-    fn require_own_every_point(&self, what: &str) -> Result<()> {
-        if self.share.is_whole() {
-            return Ok(());
-        }
-        Err(mandacaru_math::Error::Unsupported(format!(
-            "{what} needs every k-point of the crystal; this one holds the points {}..{} of {} \
-             (rank {} of {}). Only the self-consistent state, the force and the stress run on \
-             a group of ranks",
-            self.share.points.start,
-            self.share.points.end,
-            self.share.total,
-            self.share.rank,
-            self.share.size
-        )))
-    }
 }
 
 impl KPoint {
+    /// The point in the scalar `S`: its matrices (float64 geometry) rounded once, its weight
+    /// likewise, and its Bloch samples kept as they are. At float64 nothing is copied.
+    pub fn in_scalar<S: crate::real::PeriodicReal>(self) -> KPoint<S> {
+        KPoint {
+            k: self.k,
+            fractional: self.fractional,
+            weight: S::constant(self.weight),
+            psi: self.psi,
+            overlap: S::from_geometry(self.overlap),
+            fixed: S::from_geometry(self.fixed),
+            projections: S::from_geometry(self.projections),
+            lowdin: S::from_geometry(self.lowdin),
+            spin_orbit: self.spin_orbit.map(S::from_geometry),
+        }
+    }
+
     /// The record of a point another rank holds: its label and weight, and no matrices.
     pub(crate) fn elsewhere(
         ctx: &Context,

@@ -37,7 +37,7 @@ use mandacaru_models::{noncollinear, spin::SpinRep, xc};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// A float64 complex table of an outside interface (the setup's spin-orbit term) in the scalar of
 /// the calculation: each entry rounded once.
@@ -46,26 +46,26 @@ fn narrowed<R: MolecularReal>(table: &DMatrix<C64>) -> DMatrix<Complex<R>> {
 }
 
 /// The energy and `2m x 2m` Fock of a spinor density.
-pub struct SpinorEvaluation {
-    pub fock: Matrix,
-    pub energy: f64,
+pub struct SpinorEvaluation<R: MolecularReal = f64> {
+    pub fock: Matrix<R>,
+    pub energy: R,
     /// The exchange-correlation energy of the grid (the noncollinear gradient reduction, or its
     /// four-branch extension for a meta-GGA), without the spheres' polarization of a screened
     /// hybrid.
-    pub xc: f64,
+    pub xc: R,
     /// The Hartree energy (of the charge alone).
-    pub hartree: f64,
-    pub hubbard_energy: Option<f64>,
+    pub hartree: R,
+    pub hubbard_energy: Option<R>,
     pub hubbard_report: Option<Vec<super::hubbard::MolecularHubbardReport>>,
     /// The energy of each term, by slot (`models::term`).
-    pub terms: mandacaru_models::term::Energies,
+    pub terms: mandacaru_models::term::Energies<R>,
     /// `dE_xc / dA` at fixed `D` (nonzero for a spinor meta-GGA with a partial core on the
     /// real-time path; zero otherwise).
-    pub xc_current: [f64; 3],
+    pub xc_current: [R; 3],
 }
 
 /// Checks whether the spinor Kohn-Sham calculation stays within the supported scope.
-pub fn check(integrals: &MolecularIntegrals, name: &str) -> Result<()> {
+pub fn check<R: MolecularReal>(integrals: &MolecularIntegrals<R>, name: &str) -> Result<()> {
     mandacaru_models::functional(name)?;
     integrals.require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Spinor)?;
     Ok(())
@@ -73,26 +73,26 @@ pub fn check(integrals: &MolecularIntegrals, name: &str) -> Result<()> {
 
 /// `n_c(x) = sum_ab M_c[a, b] phi_a(x) phi_b(x)` for real symmetric `matrices` (unclamped: a
 /// magnetization channel takes either sign), one block of the grid each.
-pub(crate) fn channel_densities(
-    integrals: &MolecularIntegrals,
-    matrices: &[DMatrix<f64>],
-) -> Result<Buffer<f64>> {
+pub(crate) fn channel_densities<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    matrices: &[DMatrix<R>],
+) -> Result<Buffer<R>> {
     let (m, n) = (integrals.m(), integrals.grid.index.points());
     let mut out = integrals
         .context
-        .allocate::<f64>(mandacaru_math::product(&[matrices.len(), n])?)?;
+        .allocate::<R>(mandacaru_math::product(&[matrices.len(), n])?)?;
     let block = n.min(SampleBlocks::BLOCK);
     super::dft::sample_blocks(
         integrals,
         0,
         mandacaru_math::product(&[matrices.len(), block, 8])?,
         |phi, w, _, count, _| {
-            let mut values = vec![0.; matrices.len() * count];
+            let mut values = vec![R::ZERO; matrices.len() * count];
             for (c, matrix) in matrices.iter().enumerate() {
                 for i in 0..count {
-                    let mut value = 0.;
+                    let mut value = R::ZERO;
                     for a in 0..m {
-                        let row: f64 = (0..m).map(|b| matrix[(a, b)] * phi[b * w + i]).sum();
+                        let row: R = (0..m).map(|b| matrix[(a, b)] * phi[b * w + i]).sum::<R>();
                         value += phi[a * w + i] * row;
                     }
                     values[c * count + i] = value;
@@ -113,13 +113,16 @@ pub(crate) fn channel_densities(
 }
 
 /// `V[v]_ab = dv sum_x v(x) phi_a(x) phi_b(x)`, the matrix of a multiplicative potential.
-pub(crate) fn local_matrix(integrals: &MolecularIntegrals, v: &[f64]) -> Result<DMatrix<f64>> {
+pub(crate) fn local_matrix<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    v: &[R],
+) -> Result<DMatrix<R>> {
     let (m, n) = (integrals.m(), integrals.grid.index.points());
     if v.len() != n {
         return Err(invalid("a local potential has one value per grid point"));
     }
-    let dv = integrals.grid.index.dv();
-    let mut out = DMatrix::<f64>::zeros(m, m);
+    let dv = R::constant(integrals.grid.index.dv());
+    let mut out = DMatrix::<R>::zeros(m, m);
     // Each block's dots, added to the matrix in block order (the serial loop's order).
     super::dft::sample_blocks(
         integrals,
@@ -132,7 +135,7 @@ pub(crate) fn local_matrix(integrals: &MolecularIntegrals, v: &[f64]) -> Result<
                     dots.push(
                         (0..count)
                             .map(|i| phi[a * w + i] * phi[b * w + i] * v[start + i])
-                            .sum::<f64>(),
+                            .sum::<R>(),
                     );
                 }
             }
@@ -160,20 +163,20 @@ pub(crate) fn local_matrix(integrals: &MolecularIntegrals, v: &[f64]) -> Result<
 /// [n]`) of the four Pauli channels `channels` (real `m x m`), with the partial core in the charge
 /// channel (its kinetic density, and its gradient by the grid, as the scalar's) when `core`: the
 /// SCF's fields, and without the core a change of them.
-pub(crate) fn meta_channels(
-    integrals: &MolecularIntegrals,
-    channels: &[DMatrix<f64>],
+pub(crate) fn meta_channels<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    channels: &[DMatrix<R>],
     gradients: &mandacaru_math::storage::RealSamples,
     core: bool,
-) -> Result<(Buffer<f64>, Buffer<f64>)> {
+) -> Result<(Buffer<R>, Buffer<R>)> {
     let ctx = &integrals.context;
     let n = integrals.grid.index.points();
-    let complex: Vec<Matrix> = channels
+    let complex: Vec<Matrix<R>> = channels
         .iter()
-        .map(|c| c.map(|v| C64::new(v, 0.)))
+        .map(|c| c.map(|v| Complex::new(v, R::ZERO)))
         .collect();
     let mut tau = super::dft::kinetic_channels(integrals, &complex, gradients)?;
-    let mut slopes = ctx.allocate::<f64>(12 * n)?;
+    let mut slopes = ctx.allocate::<R>(12 * n)?;
     for pair in 0..2 {
         let half = super::dft::grid_density_gradients(
             integrals,
@@ -185,8 +188,10 @@ pub(crate) fn meta_channels(
     let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
     if let (true, Some(paw)) = (core, paw) {
         for k in 0..n {
-            tau.as_mut_slice()[k] += paw.core_tau.as_slice()[k];
+            tau.as_mut_slice()[k] += R::constant(paw.core_tau.as_slice()[k]);
         }
+        // The partial core is a float64 table of the setup: its grid derivative is the table's,
+        // rounded once where it meets the density's gradient.
         let mut gradient = ctx.allocate::<f64>(n)?;
         for axis in 0..3 {
             xc::derivative(
@@ -196,7 +201,7 @@ pub(crate) fn meta_channels(
                 gradient.as_mut_slice(),
             )?;
             for k in 0..n {
-                slopes.as_mut_slice()[axis * n + k] += gradient.as_slice()[k];
+                slopes.as_mut_slice()[axis * n + k] += R::constant(gradient.as_slice()[k]);
             }
         }
     }
@@ -207,13 +212,13 @@ pub(crate) fn meta_channels(
 /// phi_b + F . (phi_a grad phi_b + grad phi_a phi_b)]`, the derivative of the energy by the
 /// channel's density matrix through `n`, `tau` and the product-rule gradient (`flux` is
 /// `[axis][point]`).
-pub(crate) fn meta_matrix(
-    integrals: &MolecularIntegrals,
+pub(crate) fn meta_matrix<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     gradients: &mandacaru_math::storage::RealSamples,
-    v: &[f64],
-    tau: &[f64],
-    flux: &[f64],
-) -> Result<DMatrix<f64>> {
+    v: &[R],
+    tau: &[R],
+    flux: &[R],
+) -> Result<DMatrix<R>> {
     let (m, n) = (integrals.m(), integrals.grid.index.points());
     if v.len() != n || tau.len() != n || flux.len() != 3 * n {
         return Err(invalid(
@@ -221,23 +226,24 @@ pub(crate) fn meta_matrix(
         ));
     }
     let ctx = &integrals.context;
-    let dv = integrals.grid.index.dv();
-    let mut out = DMatrix::<f64>::zeros(m, m);
-    let mut orbitals = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
-    let mut slopes = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
+    let dv = R::constant(integrals.grid.index.dv());
+    let half = R::constant(0.5);
+    let mut out = DMatrix::<R>::zeros(m, m);
+    let mut orbitals = SampleBlocks::<R>::new_in(ctx, &integrals.orthonormal_samples, m, n)?;
+    let mut slopes = SampleBlocks::<R>::new_in(ctx, gradients, 3 * m, n)?;
     for start in (0..n).step_by(orbitals.block()) {
         let count = orbitals.load(start)?;
         slopes.load(start)?;
         let (phi, g, w) = (orbitals.values(), slopes.values(), orbitals.stride());
         for b in 0..m {
             for a in 0..=b {
-                let mut dot = 0.;
+                let mut dot = R::ZERO;
                 for i in 0..count {
                     let k = start + i;
                     let mut value = v[k] * phi[a * w + i] * phi[b * w + i];
                     for axis in 0..3 {
                         let (ga, gb) = (g[(axis * m + a) * w + i], g[(axis * m + b) * w + i]);
-                        value += 0.5 * tau[k] * ga * gb
+                        value += half * tau[k] * ga * gb
                             + flux[axis * n + k] * (phi[a * w + i] * gb + ga * phi[b * w + i]);
                     }
                     dot += value;
@@ -256,11 +262,11 @@ pub(crate) fn meta_matrix(
 /// `F^j_ab = i dv sum_x weight . (phi_a grad phi_b - phi_b grad phi_a)` (returned as the real
 /// antisymmetric matrix `C_ab` so `i C` is Hermitian; `weight` is `[axis][point]`, carrying the
 /// `1/2` factor from `current_tau_derivatives`).
-pub(crate) fn current_matrix(
-    integrals: &MolecularIntegrals,
+pub(crate) fn current_matrix<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     gradients: &mandacaru_math::storage::RealSamples,
-    weights: &[f64],
-) -> Result<DMatrix<f64>> {
+    weights: &[R],
+) -> Result<DMatrix<R>> {
     let (m, n) = (integrals.m(), integrals.grid.index.points());
     if weights.len() != 3 * n {
         return Err(invalid(
@@ -268,17 +274,17 @@ pub(crate) fn current_matrix(
         ));
     }
     let ctx = &integrals.context;
-    let dv = integrals.grid.index.dv();
-    let mut out = DMatrix::<f64>::zeros(m, m);
-    let mut orbitals = SampleBlocks::new(ctx, &integrals.orthonormal_samples, m, n)?;
-    let mut slopes = SampleBlocks::new(ctx, gradients, 3 * m, n)?;
+    let dv = R::constant(integrals.grid.index.dv());
+    let mut out = DMatrix::<R>::zeros(m, m);
+    let mut orbitals = SampleBlocks::<R>::new_in(ctx, &integrals.orthonormal_samples, m, n)?;
+    let mut slopes = SampleBlocks::<R>::new_in(ctx, gradients, 3 * m, n)?;
     for start in (0..n).step_by(orbitals.block()) {
         let count = orbitals.load(start)?;
         slopes.load(start)?;
         let (phi, g, w) = (orbitals.values(), slopes.values(), orbitals.stride());
         for a in 0..m {
             for b in 0..a {
-                let mut value = 0.;
+                let mut value = R::ZERO;
                 for i in 0..count {
                     let k = start + i;
                     for axis in 0..3 {
@@ -294,7 +300,8 @@ pub(crate) fn current_matrix(
     }
     Ok(out)
 }
-/// integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
+/// The spin-orbit term of the PAW setup of `integrals` in the orthonormal frame, `(I_2 x L)^T
+/// h^SO (I_2 x L)` with the integrals' Loewdin transform, or `None` for a molecule without one. A PAW-LCAO supercell keeps
 /// the term it folded from its crystal ([`crate::periodic::paw::PawSupercell`]).
 pub fn spin_orbit_term<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
@@ -319,7 +326,7 @@ fn molecular_spin_orbit_term<R: MolecularReal>(
     let Some(setup) = integrals.paw_setup.as_ref() else {
         return Ok(None);
     };
-    let Some(h) = setup.spin_orbit(&integrals.context, integrals.geometry.positions())? else {
+    let Some(h) = setup.spin_orbit::<R>(&integrals.context, integrals.geometry.positions())? else {
         return Ok(None);
     };
     let lowdin = &integrals.lowdin;
@@ -329,9 +336,6 @@ fn molecular_spin_orbit_term<R: MolecularReal>(
             "the spin-orbit term does not match the basis of the integrals",
         ));
     }
-    // The setup's term is a float64 table (an outside interface): it joins the scalar of the
-    // calculation here, once.
-    let h = narrowed(&h);
     let l = lowdin.map(|v| Complex::new(v, R::ZERO));
     let mut out = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
     for s in 0..2 {
@@ -346,12 +350,12 @@ fn molecular_spin_orbit_term<R: MolecularReal>(
 
 /// The energy and Fock of the spinor density `d` (`2m x 2m`, orthonormal frame) for `name`, with
 /// the spin-orbit term `spin_orbit` ([`spin_orbit_term`]) as a fixed one-body operator when given.
-pub fn spinor_response(
-    integrals: &MolecularIntegrals,
-    d: &Matrix,
+pub fn spinor_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &Matrix<R>,
     name: &str,
-    spin_orbit: Option<&Matrix>,
-) -> Result<SpinorEvaluation> {
+    spin_orbit: Option<&Matrix<R>>,
+) -> Result<SpinorEvaluation<R>> {
     let shared = Shared::new(integrals, name)?;
     Ok(spinor_parts(integrals, d, name, spin_orbit, &shared)?.0)
 }
@@ -359,14 +363,14 @@ pub fn spinor_response(
 /// What every evaluation of one functional on one geometry shares, built once per SCF rather
 /// than per iteration: a meta-GGA's orbital gradients, a screened hybrid's pair integrals and the
 /// isolated Poisson solver of the grid (its kernel is a transform of the padded box).
-pub(crate) struct Shared {
+pub(crate) struct Shared<R: MolecularReal = f64> {
     pub(crate) gradients: Option<RealSamples>,
-    pub(crate) screening: Option<super::dft::Screening>,
+    pub(crate) screening: Option<super::dft::Screening<R>>,
     /// An evaluation holds it for its Hartree solve; evaluations of one `Shared` do not overlap.
-    pub(crate) poisson: std::sync::Mutex<mandacaru_math::fft::Poisson>,
+    pub(crate) poisson: std::sync::Mutex<mandacaru_math::fft::Poisson<R>>,
 }
-impl Shared {
-    pub(crate) fn new(integrals: &MolecularIntegrals, name: &str) -> Result<Self> {
+impl<R: MolecularReal> Shared<R> {
+    pub(crate) fn new(integrals: &MolecularIntegrals<R>, name: &str) -> Result<Self> {
         check(integrals, name)?;
         let gradients = mandacaru_models::functional(name)?
             .requires_tau
@@ -375,7 +379,7 @@ impl Shared {
         Ok(Self {
             gradients,
             screening: integrals.screening(name)?,
-            poisson: std::sync::Mutex::new(mandacaru_math::fft::Poisson::isolated(
+            poisson: std::sync::Mutex::new(mandacaru_math::fft::Poisson::<R>::isolated(
                 &integrals.context,
                 &integrals.grid,
             )?),
@@ -385,48 +389,56 @@ impl Shared {
 
 /// The Pauli-channel exchange-correlation potentials of a spinor density, frame terms included:
 /// `v` (`4 n`) and, for a meta-GGA, `(v_tau, flux)` (`4 n`, `4 x 3 n`).
-pub(crate) struct ChannelPotentials {
-    pub v: Buffer<f64>,
-    pub meta: Option<(Buffer<f64>, Buffer<f64>)>,
+pub(crate) struct ChannelPotentials<R: MolecularReal = f64> {
+    pub v: Buffer<R>,
+    pub meta: Option<(Buffer<R>, Buffer<R>)>,
 }
 
 /// [`spinor_response`] and what its force needs: the grid fields of the charge (the valence of
 /// `D_0 / 2` per spin, its Hartree potential, the charge channel's exchange-correlation
 /// potentials) and the Pauli-channel exchange-correlation potentials. One loop over the spinor
 /// terms (`crate::spinor_terms`).
-pub(crate) fn spinor_parts(
-    integrals: &MolecularIntegrals,
-    d: &Matrix,
+pub(crate) fn spinor_parts<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &Matrix<R>,
     name: &str,
-    spin_orbit: Option<&Matrix>,
-    shared: &Shared,
-) -> Result<(SpinorEvaluation, super::dft::Fields, ChannelPotentials)> {
+    spin_orbit: Option<&Matrix<R>>,
+    shared: &Shared<R>,
+) -> Result<(
+    SpinorEvaluation<R>,
+    super::dft::Fields<R>,
+    ChannelPotentials<R>,
+)> {
     spinor_parts_with(integrals, d, name, spin_orbit, shared, false, None)
 }
 
 /// [`spinor_parts`] on the real-time path: reads `Im D` for a meta-GGA's gauge-invariant kinetic
 /// density `(\tilde{\tau}_0, \tilde{\mathbf{T}})` and current Fock operator, in the optional
 /// uniform vector potential `field` (Bohr^-1).
-pub(crate) fn spinor_parts_realtime(
-    integrals: &MolecularIntegrals,
-    d: &Matrix,
+pub(crate) fn spinor_parts_realtime<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &Matrix<R>,
     name: &str,
-    spin_orbit: Option<&Matrix>,
-    shared: &Shared,
+    spin_orbit: Option<&Matrix<R>>,
+    shared: &Shared<R>,
     field: Option<[f64; 3]>,
-) -> Result<SpinorEvaluation> {
+) -> Result<SpinorEvaluation<R>> {
     Ok(spinor_parts_with(integrals, d, name, spin_orbit, shared, true, field)?.0)
 }
 
-fn spinor_parts_with(
-    integrals: &MolecularIntegrals,
-    d: &Matrix,
+fn spinor_parts_with<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &Matrix<R>,
     name: &str,
-    spin_orbit: Option<&Matrix>,
-    shared: &Shared,
+    spin_orbit: Option<&Matrix<R>>,
+    shared: &Shared<R>,
     complex_density: bool,
     field: Option<[f64; 3]>,
-) -> Result<(SpinorEvaluation, super::dft::Fields, ChannelPotentials)> {
+) -> Result<(
+    SpinorEvaluation<R>,
+    super::dft::Fields<R>,
+    ChannelPotentials<R>,
+)> {
     use crate::spinor_terms::{
         ConstantTerm, ExchangeTerm, HartreeTerm, HubbardTerm, OneBodyTerm, PauliXcTerm, Spinor,
         SpinorFields,
@@ -444,7 +456,7 @@ fn spinor_parts_with(
     let hubbard = HubbardTerm {
         report: std::cell::RefCell::new(None),
     };
-    let terms: [&dyn EnergyTerm<Spinor>; 6] = [
+    let terms: [&dyn EnergyTerm<Spinor<R>>; 6] = [
         &HartreeTerm,
         &PauliXcTerm,
         &OneBodyTerm,
@@ -457,7 +469,7 @@ fn spinor_parts_with(
         term.fields(&system, d, &mut fields)?;
     }
     let mut energies = Energies::default();
-    let mut matrices = Matrices::new::<Spinor>(1);
+    let mut matrices = Matrices::new::<Spinor<R>>(1);
     for term in terms {
         term.matrices(&system, d, &fields, &mut energies, &mut matrices)?;
     }
@@ -471,7 +483,7 @@ fn spinor_parts_with(
             fock,
             energy: energies.total(),
             xc: pauli.energy,
-            hartree: energies.get(EnergySlot::Hartree).unwrap_or(0.),
+            hartree: energies.get(EnergySlot::Hartree).unwrap_or(R::ZERO),
             hubbard_energy: energies.get(EnergySlot::Hubbard),
             hubbard_report: hubbard.report.into_inner(),
             terms: energies,
@@ -485,7 +497,7 @@ fn spinor_parts_with(
     ))
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// Spinor Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals (the `ghf` state shape
     /// with a functional). One start, the core guess (the orbitals of the core Hamiltonian with the
     /// spin-orbit term), run through the SCF iteration [`MolecularIntegrals::iterate_start`] shared with
@@ -495,7 +507,7 @@ impl MolecularIntegrals {
         functional: &str,
         electrons: usize,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_from(functional, electrons, options, None)
     }
     /// Validate per-atom initial moment vectors and return their Euclidean lengths.
@@ -515,20 +527,21 @@ impl MolecularIntegrals {
     /// aligned along per-atom `moments` (with precomputed `lengths`).
     pub(crate) fn rotate_collinear_density_to_spinor(
         &self,
-        p_up: &Matrix,
-        p_dn: &Matrix,
+        p_up: &Matrix<R>,
+        p_dn: &Matrix<R>,
         moments: &[[f64; 3]],
         lengths: &[f64],
-    ) -> Matrix {
+    ) -> Matrix<R> {
         let atoms = self.geometry.numbers().len();
         let m = self.m();
-        // The atom of each Loewdin function: the one holding most of its weight.
+        // The atom of each Loewdin function: the one holding most of its weight (a choice among
+        // atoms: made on the widened weights).
         let lowdin = &self.lowdin;
         let directions: Vec<[f64; 3]> = (0..m)
             .map(|j| {
                 let mut weights = vec![0f64; atoms];
                 for (mu, orbital) in self.basis.orbitals.iter().enumerate() {
-                    weights[orbital.atom] += lowdin[(mu, j)].powi(2);
+                    weights[orbital.atom] += lowdin[(mu, j)].widen().powi(2);
                 }
                 let atom = (0..atoms)
                     .max_by(|&a, &b| weights[a].total_cmp(&weights[b]))
@@ -544,20 +557,24 @@ impl MolecularIntegrals {
         let (p, pm) = (p_up + p_dn, p_up - p_dn);
         // m_k = (W_k P_m + P_m W_k) / 2, W_k = diag of the k-th direction component.
         let channel = |k: usize| {
-            Matrix::from_fn(m, m, |a, b| {
-                pm[(a, b)] * C64::new(0.5 * (directions[a][k] + directions[b][k]), 0.)
+            Matrix::<R>::from_fn(m, m, |a, b| {
+                pm[(a, b)]
+                    * Complex::new(
+                        R::constant(0.5 * (directions[a][k] + directions[b][k])),
+                        R::ZERO,
+                    )
             })
         };
         let (mx, my, mz) = (channel(0), channel(1), channel(2));
-        let half = C64::new(0.5, 0.);
-        let mut start = Matrix::zeros(2 * m, 2 * m);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let mut start = Matrix::<R>::zeros(2 * m, 2 * m);
         start
             .view_mut((0, 0), (m, m))
             .copy_from(&((&p + &mz) * half));
         start
             .view_mut((m, m), (m, m))
             .copy_from(&((&p - &mz) * half));
-        let off = (&mx - &my * C64::new(0., 1.)) * half;
+        let off = (&mx - &my * Complex::new(R::ZERO, R::ONE)) * half;
         start.view_mut((0, m), (m, m)).copy_from(&off);
         start.view_mut((m, 0), (m, m)).copy_from(&off.adjoint());
         start
@@ -576,7 +593,7 @@ impl MolecularIntegrals {
         moments: &[[f64; 3]],
         electrons: Option<usize>,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_noncollinear_inner(
             functional, charge, moments, electrons, options, None,
         )
@@ -592,7 +609,7 @@ impl MolecularIntegrals {
         smearing: mandacaru_math::smearing::Smearing,
         width: f64,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_noncollinear_inner(
             functional,
             charge,
@@ -610,7 +627,7 @@ impl MolecularIntegrals {
         electrons: Option<usize>,
         options: &super::scf::ScfOptions,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         // Before the collinear stage, which would otherwise run projected and refuse afterwards.
         options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
         let lengths = self.validate_moment_vectors(moments)?;
@@ -645,7 +662,7 @@ impl MolecularIntegrals {
         electrons: usize,
         width: f64,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_with_smearing(
             functional,
             electrons,
@@ -662,7 +679,7 @@ impl MolecularIntegrals {
         smearing: mandacaru_math::smearing::Smearing,
         width: f64,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         if !width.is_finite() || width <= 0. {
             return Err(invalid("the smearing width must be positive and finite"));
         }
@@ -680,11 +697,11 @@ impl MolecularIntegrals {
     pub fn spinor_kohn_sham_shifted(
         &self,
         functional: &str,
-        ground_state: &super::scf::MeanField,
-        shift: Option<&Matrix>,
+        ground_state: &super::scf::MeanField<R>,
+        shift: Option<&Matrix<R>>,
         width: Option<f64>,
         options: &super::scf::ScfOptions,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         if ground_state.method != SpinRep::Spinor || !ground_state.converged {
             return Err(invalid(
                 "spinor_kohn_sham_shifted needs a converged spinor Kohn-Sham reference",
@@ -698,7 +715,7 @@ impl MolecularIntegrals {
         }
         let electrons = ground_state.particles[0] + ground_state.particles[1];
         let eff_width = width
-            .or(ground_state.smearing_width)
+            .or(ground_state.smearing_width.map(|w| w.widen()))
             .map(|w| (mandacaru_math::smearing::Smearing::FermiDirac, w));
         self.spinor_kohn_sham_solve(
             functional,
@@ -716,16 +733,16 @@ impl MolecularIntegrals {
         functional: &str,
         electrons: usize,
         options: &super::scf::ScfOptions,
-        density: Option<Matrix>,
-    ) -> Result<super::scf::MeanField> {
+        density: Option<Matrix<R>>,
+    ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_solve(functional, electrons, options, density, None, None)
     }
     /// Evaluates the `2m x 2m` spinor Fock matrix and energy at `density`.
     pub(crate) fn spinor_kohn_sham_fock(
         &self,
         functional: &str,
-        density: &Matrix,
-    ) -> Result<(Matrix, f64)> {
+        density: &Matrix<R>,
+    ) -> Result<(Matrix<R>, R)> {
         check(self, functional)?;
         let spin_orbit = spin_orbit_term(self)?;
         let shared = Shared::new(self, functional)?;
@@ -737,10 +754,10 @@ impl MolecularIntegrals {
         functional: &str,
         electrons: usize,
         options: &super::scf::ScfOptions,
-        density: Option<Matrix>,
-        shift: Option<&Matrix>,
+        density: Option<Matrix<R>>,
+        shift: Option<&Matrix<R>>,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
-    ) -> Result<super::scf::MeanField> {
+    ) -> Result<super::scf::MeanField<R>> {
         options.refuse_symmetrize("spinor Kohn-Sham")?;
         if self.paw_supercell.is_some() {
             if density.is_some() || shift.is_some() {
@@ -753,8 +770,12 @@ impl MolecularIntegrals {
                 Some((s, w)) => (s.name(), w),
                 None => ("fermi-dirac", super::occupation::DEFAULT_WIDTH),
             };
-            return crate::periodic::paw::spinor_kohn_sham_supercell(
-                self, functional, electrons, options, scheme, width,
+            return R::supercell_spinor_kohn_sham(
+                self,
+                functional,
+                electrons,
+                options,
+                (scheme, width),
             );
         }
         check(self, functional)?;
@@ -782,7 +803,7 @@ impl MolecularIntegrals {
                     .ok_or(mandacaru_math::Error::Overflow)?,
             )?;
             let core_h = self.kohn_sham_core();
-            let mut h = Matrix::zeros(2 * m, 2 * m);
+            let mut h = Matrix::<R>::zeros(2 * m, 2 * m);
             h.view_mut((0, 0), (m, m)).copy_from(&core_h);
             h.view_mut((m, m), (m, m)).copy_from(&core_h);
             // The spin-orbit term, built once: a fixed one-body operator of every iteration.
@@ -792,7 +813,7 @@ impl MolecularIntegrals {
             }
             let (core_levels, core) = mandacaru_math::linalg::eigen(h)?;
             let shared = Shared::new(self, functional)?;
-            let evaluate = |d: &Matrix| -> Result<SpinorEvaluation> {
+            let evaluate = |d: &Matrix<R>| -> Result<SpinorEvaluation<R>> {
                 let mut e = spinor_parts(self, d, functional, spin_orbit.as_ref(), &shared)?.0;
                 if let Some(sh) = shift {
                     e.fock += sh;
@@ -806,7 +827,8 @@ impl MolecularIntegrals {
             // and on Au-Be it did not converge in 600 iterations.
             let (start, start_levels) = match &density {
                 Some(d) => {
-                    let (levels, orbitals) = mandacaru_math::linalg::eigen(evaluate(d)?.fock)?;
+                    let (levels, orbitals) =
+                        mandacaru_math::linalg::eigen(self.fock_hermitian(evaluate(d)?.fock))?;
                     (orbitals, levels)
                 }
                 None => (core, core_levels),
@@ -825,8 +847,9 @@ impl MolecularIntegrals {
             let (c, d, history, converged) =
                 (run.coefficients, run.densities, run.history, run.converged);
             let value = evaluate(&d[0])?;
-            let (energies, _) = mandacaru_math::linalg::eigen(value.fock.clone())?;
-            let column_levels: Vec<f64> = (0..c[0].ncols())
+            let (energies, _) =
+                mandacaru_math::linalg::eigen(self.fock_hermitian(value.fock.clone()))?;
+            let column_levels: Vec<R> = (0..c[0].ncols())
                 .map(|j| (c[0].column(j).adjoint() * &value.fock * c[0].column(j))[(0, 0)].re)
                 .collect();
             let inversion = if smearing
@@ -834,16 +857,17 @@ impl MolecularIntegrals {
             {
                 None
             } else {
-                super::occupation::non_aufbau(
-                    &column_levels,
-                    &run.occupations[0],
-                    super::scf::AUFBAU_TOLERANCE,
-                )
-                .map(|(i, a)| column_levels[i] - column_levels[a])
+                // The levels of a float32 calculation are known to its rounding unit times the
+                // energy scale, so the margin is never below that.
+                let scale = column_levels.iter().fold(R::ZERO, |s, l| s.larger(l.mag()));
+                let margin = R::constant(super::scf::AUFBAU_TOLERANCE)
+                    .larger(R::SCF_ENERGY_ULPS * R::EPS * scale);
+                super::occupation::non_aufbau(&column_levels, &run.occupations[0], margin)
+                    .map(|(i, a)| column_levels[i] - column_levels[a])
             };
             let mut order: Vec<usize> = (0..column_levels.len()).collect();
-            order.sort_by(|&a, &b| column_levels[a].total_cmp(&column_levels[b]));
-            let ordered: Vec<f64> = order.into_iter().map(|j| run.occupations[0][j]).collect();
+            order.sort_by(|&a, &b| column_levels[a].total_order(column_levels[b]));
+            let ordered: Vec<R> = order.into_iter().map(|j| run.occupations[0][j]).collect();
             let fractional = !super::occupation::is_integer(&ordered);
             let candidate = super::scf::Candidate {
                 energy: value.energy,
@@ -870,7 +894,7 @@ impl MolecularIntegrals {
                 None,
                 None,
             )?;
-            out.smearing_width = smearing.map(|(_, w)| w);
+            out.smearing_width = smearing.map(|(_, w)| R::constant(w));
             Ok(out)
         })
     }
@@ -882,19 +906,19 @@ impl MolecularIntegrals {
 /// operator on the grid: `v_a`, and for a meta-GGA `- 1/2 D (v_tau,a D) + F_a . D - D (F_a .)`
 /// with `D` the grid derivative (the scalar contraction's `kinetic_density_action` and
 /// `density_gradient_action`). The charge channel is the shared contraction's, with channel 0.
-pub(super) fn magnetization_gradient(
-    integrals: &MolecularIntegrals,
-    d: &Matrix,
-    potentials: &ChannelPotentials,
-) -> Result<Vec<f64>> {
+pub(super) fn magnetization_gradient<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &Matrix<R>,
+    potentials: &ChannelPotentials<R>,
+) -> Result<Vec<R>> {
     let (n, m) = (integrals.grid.index.points(), integrals.m());
     let ao = integrals.basis.orbitals.len();
     let atoms = integrals.geometry.numbers().len();
     let positions = integrals.geometry.positions();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     let l = &integrals.lowdin;
     let ctx = &integrals.context;
-    let mut out = vec![0.; 3 * atoms];
+    let mut out = vec![R::ZERO; 3 * atoms];
     let owner: Vec<usize> = (0..ao)
         .map(|mu| {
             let center = integrals.basis.orbitals[mu].center;
@@ -910,31 +934,32 @@ pub(super) fn magnetization_gradient(
         .collect();
     // chi_nu(k) for every AO function, and T_a = D_a,ao chi (ao x n) per channel.
     let _memory = ctx.reserve(mandacaru_math::product(&[4 * ao, n, 8])?)?;
-    let mut samples = vec![0.; ao * n];
-    let mut row = ctx.allocate::<f64>(n)?;
+    let mut samples = vec![R::ZERO; ao * n];
+    let mut row = ctx.allocate::<R>(n)?;
     for nu in 0..ao {
-        integrals.samples.widen_range(nu * n, row.as_mut_slice())?;
+        integrals.samples.read_range(nu * n, row.as_mut_slice())?;
         samples[nu * n..(nu + 1) * n].copy_from_slice(row.as_slice());
     }
-    let mut weighted = vec![vec![0.; ao * n]; 3];
-    let mut field = vec![0.; n];
-    let (mut slope, mut product, mut derivative) = (vec![0.; n], vec![0.; n], vec![0.; n]);
+    let mut weighted = vec![vec![R::ZERO; ao * n]; 3];
+    let mut field = vec![R::ZERO; n];
+    let (mut slope, mut product, mut derivative) =
+        (vec![R::ZERO; n], vec![R::ZERO; n], vec![R::ZERO; n]);
     for a in 1..4 {
         let channel = noncollinear::component(d, m, a).map(|v| v.re);
-        let dao = l * ((&channel + channel.transpose()) * 0.5) * l.transpose();
+        let dao = l * ((&channel + channel.transpose()) * R::constant(0.5)) * l.transpose();
         let v = &potentials.v.as_slice()[a * n..(a + 1) * n];
         for mu in 0..ao {
             // u_mu = sum_nu D_a,ao[mu, nu] chi_nu, then O_a u_mu.
-            field.fill(0.);
+            field.fill(R::ZERO);
             for nu in 0..ao {
                 let c = dao[(mu, nu)];
-                if c != 0. {
+                if c != R::ZERO {
                     for (k, t) in field.iter_mut().enumerate() {
                         *t += c * samples[nu * n + k];
                     }
                 }
             }
-            if field.iter().all(|&u| u == 0.) {
+            if field.iter().all(|&u| u == R::ZERO) {
                 continue;
             }
             let target = &mut weighted[a - 1][mu * n..(mu + 1) * n];
@@ -951,7 +976,7 @@ pub(super) fn magnetization_gradient(
                     }
                     xc::derivative(&integrals.grid, &product, axis, &mut derivative)?;
                     for k in 0..n {
-                        target[k] += w[k] * slope[k] - 0.5 * derivative[k];
+                        target[k] += w[k] * slope[k] - R::constant(0.5) * derivative[k];
                         product[k] = w[k] * field[k];
                     }
                     xc::derivative(&integrals.grid, &product, axis, &mut derivative)?;
@@ -966,20 +991,21 @@ pub(super) fn magnetization_gradient(
         let orbital = &integrals.basis.orbitals[mu];
         let x = owner[mu];
         for k in 0..n {
-            let s: f64 = (0..3).map(|a| weighted[a][mu * n + k]).sum();
-            if s == 0. {
+            let s: R = (0..3).map(|a| weighted[a][mu * n + k]).sum::<R>();
+            if s == R::ZERO {
                 continue;
             }
+            // The basis function's gradient is a table of the geometry, rounded once.
             let g = orbital.gradient(integrals.grid.point(k));
             for axis in 0..3 {
-                out[3 * x + axis] -= 2. * dv * g[axis] * s;
+                out[3 * x + axis] -= R::constant(2.) * dv * R::constant(g[axis]) * s;
             }
         }
     }
     Ok(out)
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The analytic gradient `dE/dR` (`3 x atoms`) of a converged spinor Kohn-Sham state
     /// ([`Self::spinor_kohn_sham`]): the shared PAW contraction of the charge (pseudo-orbitals of
     /// `Re(D_0)`, the W of the full spinor Fock, the exchange-correlation potential `v_0`), plus
@@ -987,8 +1013,8 @@ impl MolecularIntegrals {
     /// (`Setup::spin_orbit_gradient`). LDA, PBE, PBE+rVV10, r2SCAN and HSE06.
     pub fn spinor_gradient(
         &self,
-        state: &super::scf::MeanField,
-    ) -> Result<super::forces::Gradient> {
+        state: &super::scf::MeanField<R>,
+    ) -> Result<super::forces::Gradient<R>> {
         let name = state
             .functional
             .as_deref()
@@ -1008,10 +1034,10 @@ impl MolecularIntegrals {
     #[doc(hidden)]
     pub fn spinor_gradient_of(
         &self,
-        d: &Matrix,
+        d: &Matrix<R>,
         name: &str,
-        energy: f64,
-    ) -> Result<super::forces::Gradient> {
+        energy: R,
+    ) -> Result<super::forces::Gradient<R>> {
         use super::paw_forces::Frozen;
         use crate::paw::gradient::Occupied;
         check(self, name)?;
@@ -1034,46 +1060,65 @@ impl MolecularIntegrals {
                 spin_orbit.as_ref(),
                 &Shared::new(self, name)?,
             )?;
-            if (evaluation.energy - electronic_energy).abs() > 1e-7 {
+            // The energy of the state is reproduced to what its precision resolves in an energy
+            // (1e-7 Hartree, or the scalar's agreement of two evaluations at its size).
+            let agreement = R::constant(1e-7)
+                .larger(self.state_energy_resolution() * electronic_energy.mag().larger(R::ONE));
+            if (evaluation.energy - electronic_energy).mag() > agreement {
                 return Err(invalid(
                     "the spinor state does not reproduce its energy on these integrals",
                 ));
             }
             let f = &evaluation.fock;
-            let stationarity = (f * d - d * f).iter().fold(0f64, |a, v| a.max(v.norm()));
-            if stationarity > 1e-6 {
+            let stationarity = (f * d - d * f)
+                .iter()
+                .fold(R::ZERO, |a, v| a.larger(v.re.hyp(v.im)))
+                .report();
+            let limit = crate::paw_forces::stationarity_limit(
+                self.precision() == mandacaru_math::storage::Precision::Float32,
+            );
+            if stationarity > limit {
                 return Err(invalid(format!(
-                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}"
+                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}, \
+                     above the {limit:.0e} that its precision allows"
                 )));
             }
             let l = &self.lowdin;
+            // The eigenvalues of a matrix of this precision below its rounding unit are noise.
+            let (weight_floor, w_floor, occupation_floor) = (
+                R::constant(1e-13).larger(R::EPS),
+                R::constant(1e-15).larger(R::EPS),
+                R::constant(1e-12).larger(R::EPS),
+            );
             let mut orbitals = Vec::new();
             let charge = noncollinear::component(d, m, 0).map(|v| v.re);
-            let (values, vectors) =
-                mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
+            let (values, vectors) = mandacaru_math::linalg::real_eigen(
+                (&charge + charge.transpose()) * R::constant(0.5),
+            )?;
             for (i, &weight) in values.iter().enumerate() {
-                if weight.abs() > 1e-13 {
+                if weight.mag() > weight_floor {
                     let ao = l * vectors.column(i);
                     orbitals.push(Occupied {
                         spin: 0,
                         weight,
-                        energy: 0.,
-                        w_weight: 0.,
+                        energy: R::ZERO,
+                        w_weight: R::ZERO,
                         ao: ao.iter().copied().collect(),
                     });
                 }
             }
             // W = 1/2 (D F + F D) (F with h^SO and the magnetization potentials), spin-traced.
-            let df = (d * f + f * d) * C64::new(0.5, 0.);
+            let df = (d * f + f * d) * Complex::new(R::constant(0.5), R::ZERO);
             let w = noncollinear::component(&df, m, 0).map(|v| v.re);
-            let (values, vectors) = mandacaru_math::linalg::real_eigen((&w + w.transpose()) * 0.5)?;
+            let (values, vectors) =
+                mandacaru_math::linalg::real_eigen((&w + w.transpose()) * R::constant(0.5))?;
             for (i, &w_weight) in values.iter().enumerate() {
-                if w_weight.abs() > 1e-15 {
+                if w_weight.mag() > w_floor {
                     let ao = l * vectors.column(i);
                     orbitals.push(Occupied {
                         spin: 0,
-                        weight: 0.,
-                        energy: 0.,
+                        weight: R::ZERO,
+                        energy: R::ZERO,
                         w_weight,
                         ao: ao.iter().copied().collect(),
                     });
@@ -1100,10 +1145,10 @@ impl MolecularIntegrals {
                 // Each natural spinor enters scaled by sqrt(f_k) so pair exchange carries f_i f_j.
                 let (occupations, vectors) = mandacaru_math::linalg::eigen(d.clone())?;
                 let mut spinors = Vec::new();
-                let li = l.map(|v| C64::new(v, 0.));
+                let li = l.map(|v| Complex::new(v, R::ZERO));
                 for (k, &occupation) in occupations.iter().enumerate() {
-                    if occupation > 1e-12 {
-                        let scale = C64::new(occupation.sqrt(), 0.);
+                    if occupation > occupation_floor {
+                        let scale = Complex::new(occupation.root(), R::ZERO);
                         let column = vectors.column(k);
                         let up = (&li * column.rows(0, m)) * scale;
                         let down = (&li * column.rows(m, m)) * scale;
@@ -1122,8 +1167,8 @@ impl MolecularIntegrals {
                 .as_ref()
                 .is_some_and(|c| c.hubbard.is_some());
             if spin_orbit.is_some() || has_hubbard {
-                let (ao, li) = (l.nrows(), l.map(|v| C64::new(v, 0.)));
-                let mut lift = Matrix::zeros(2 * ao, 2 * m);
+                let (ao, li) = (l.nrows(), l.map(|v| Complex::new(v, R::ZERO)));
+                let mut lift = Matrix::<R>::zeros(2 * ao, 2 * m);
                 lift.view_mut((0, 0), (ao, m)).copy_from(&li);
                 lift.view_mut((ao, m), (ao, m)).copy_from(&li);
                 let d_ao = &lift * d * lift.transpose();

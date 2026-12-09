@@ -55,24 +55,25 @@ class OTOCSpectrum:
     have atomic-time units. No elastic line or sample mean is subtracted.
     """
 
-    frequencies: NDArray[np.float64]
-    amplitudes: NDArray[np.complex128]
-    correlation: NDArray[np.complex128]
-    times: NDArray[np.float64]
+    frequencies: NDArray[np.floating]
+    amplitudes: NDArray[np.complexfloating]
+    correlation: NDArray[np.complexfloating]
+    times: NDArray[np.floating]
     time_step: float
     window: str
     otoc_order: int
-    _intensities: NDArray[np.float64]
+    _intensities: NDArray[np.floating]
     _resolution: float
     _nyquist_frequency: float
 
     @property
     def frequencies_ev(self) -> NDArray[np.float64]:
-        """Energy equivalents of the signed angular frequencies, in eV."""
+        """Energy equivalents of the signed angular frequencies, in eV (``float64``: the
+        unit conversion is the native 64-bit one)."""
         return from_hartree(self.frequencies, "eV")
 
     @property
-    def intensities(self) -> NDArray[np.float64]:
+    def intensities(self) -> NDArray[np.floating]:
         """Fourier magnitudes in atomic-time units, not absorption strengths."""
         return self._intensities
 
@@ -137,9 +138,11 @@ class NestedOTOC:
         ``"float64"`` (default) or ``"float32"``. Float32 stores the
         propagated vectors and the final state as ``complex64`` (see
         :class:`~mandacaru.workflows.time_evolution.SuzukiTrotter`); inner
-        products are summed in float64 in Rust, the eigenstate test of M uses
-        a 1e-6 distance instead of 1e-12, and the correlator series and
-        spectrum stay float64. Anything else raises ``ValueError``.
+        products are summed in float32 in Rust, the eigenstate test of M uses
+        a 1e-6 distance instead of 1e-12, and the correlator series and the
+        spectrum arrays (``frequencies``, ``amplitudes``, ``intensities``,
+        ``times``) are ``float32`` and ``complex64`` (the scalars are Python
+        floats). Anything else raises ``ValueError``.
 
     Notes
     -----

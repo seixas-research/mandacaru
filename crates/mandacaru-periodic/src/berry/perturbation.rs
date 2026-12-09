@@ -26,9 +26,7 @@ use crate::{
     bloch_mesh::Sampler, invalid, point_group::PointGroup, response::Response,
     setup::PeriodicSetup, PeriodicResult,
 };
-use mandacaru_math::{
-    linalg::real_eigen, storage::Precision, Context, Error, Geometry, LengthUnit, Result,
-};
+use mandacaru_math::{linalg::real_eigen, Context, Error, Geometry, LengthUnit, Result};
 use mandacaru_models::ts::tkatchenko_scheffler;
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;
@@ -236,8 +234,12 @@ fn perturbed_run_with(
             ground.magnetization, state.magnetization
         )));
     }
-    let sampler = Sampler::new(&crystal, &state, setup).map_err(|e| named(e, &name))?;
-    let polarization = polarization(&sampler, size).map_err(|e| named(e, &name))?;
+    let polarization = (|| {
+        crate::with_sampler!(&crystal, &state, setup, |sampler| {
+            polarization(&sampler, size)
+        })
+    })()
+    .map_err(|e| named(e, &name))?;
     let forces = if want_forces {
         Some(total_forces(&crystal, &state, setup, dispersion_xc).map_err(|e| named(e, &name))?)
     } else {
@@ -460,19 +462,11 @@ fn central(
     })
 }
 
-fn require_float64(sampler: &Sampler, what: &str) -> Result<()> {
-    if sampler.crystal.precision == Precision::Float32 {
-        return Err(invalid(format!(
-            "{what} require precision='float64': finite differences of P are below float32 \
-             precision"
-        )));
-    }
-    Ok(())
-}
-
 /// The ground polarization: its quanta and volume define every difference.
 fn ground_polarization(sampler: &Sampler, size: [usize; 3]) -> Result<Polarization> {
-    polarization(sampler, size)
+    crate::with_sampler!(sampler.crystal, sampler.state, sampler.setup, |read| {
+        polarization(&read, size)
+    })
 }
 
 /// Symmetry orbit decomposition for displacement reduction over a [`PointGroup`].
@@ -812,7 +806,6 @@ fn born_charges_and_force_constants(
         want_forces,
         dispersion_xc,
     } = flags;
-    require_float64(sampler, "Born effective charges")?;
     check_step(
         delta,
         MAX_DISPLACEMENT,
@@ -1119,7 +1112,6 @@ pub fn piezoelectric_tensor(
     symmetry_reduce: bool,
     dispersion_xc: Option<&str>,
 ) -> Result<Piezoelectric> {
-    require_float64(sampler, "the piezoelectric tensor")?;
     let shortest = (0..3)
         .map(|j| sampler.lattice.column(j).norm())
         .fold(f64::INFINITY, f64::min);

@@ -1,11 +1,9 @@
 //! Bounded tiled projection of a local field into a real orbital basis.
 use super::gemm::{self, MatrixMut, MatrixRef};
 use super::storage::{ComplexTiles, TILE};
-use crate::{finite, product, Buffer, Context, Error, Real, Reservation, Result};
+use crate::{product, Buffer, Context, Error, Real, Reservation, Result};
 use nalgebra::DMatrix;
 use num_complex::{Complex, Complex64 as C64};
-
-pub use super::projection_f32::ComplexProjectorF32;
 
 /// The float32 names of the generic projections, kept until their callers name the precision
 /// by type.
@@ -202,27 +200,141 @@ impl<T: Real> RealWorkspace<T> {
 /// Local scalar-field projection into complex Bloch orbitals. Real GEMMs
 /// accumulate both components without allocating a grid-sized pair tensor. The orbital stack is
 /// read one grid tile at a time ([`ComplexTiles`]), so a stack on disk is never materialized: a
-/// tile is the `orbitals x TILE` block the products consume anyway.
-pub struct ComplexProjector<'a, S: ComplexTiles + ?Sized = [C64]> {
+/// tile is the `orbitals x TILE` block the products consume anyway. The samples, the field, the
+/// products and their sums are all in the precision `T`; the products go through
+/// [`gemm::multiply_in`], so a tile large enough runs on the device in float32.
+pub struct ComplexProjector<'a, S: ComplexTiles<T> + ?Sized = [C64], T: Real = f64> {
+    context: Context,
     samples: &'a S,
+    scratch: ProjectionScratch<T>,
+}
+
+/// The buffers of a projection into complex orbitals and the loop that fills them, shared by
+/// [`ComplexProjector`] (one stack) and [`ComplexProjectorWorkspace`] (a stack per call).
+struct ProjectionScratch<T: Real> {
     orbitals: usize,
     points: usize,
     tile: usize,
-    staged: Buffer<C64>,
-    left: Buffer<f64>,
-    right: Buffer<f64>,
-    real: Buffer<f64>,
-    imaginary: Buffer<f64>,
-    matrix: Buffer<C64>,
+    staged: Buffer<Complex<T>>,
+    left: Buffer<T>,
+    right: Buffer<T>,
+    real: Buffer<T>,
+    imaginary: Buffer<T>,
+    matrix: Buffer<Complex<T>>,
     _packing: Reservation,
 }
-impl<'a> ComplexProjector<'a, [C64]> {
+impl<T: Real> ProjectionScratch<T> {
+    /// The bytes [`ProjectionScratch::new`] allocates and reserves, less the `staged` tile.
+    fn bytes(orbitals: usize, points: usize) -> Result<usize> {
+        let tile = points.min(TILE);
+        let (scalar, complex) = (std::mem::size_of::<T>(), std::mem::size_of::<Complex<T>>());
+        product(&[orbitals, tile, 2 * scalar + complex])?
+            .checked_add(product(&[orbitals, orbitals, 2 * scalar + complex])?)
+            .ok_or(Error::Overflow)
+    }
+    fn new(ctx: &Context, orbitals: usize, points: usize, staged: usize) -> Result<Self> {
+        let tile = points.min(TILE);
+        Ok(Self {
+            orbitals,
+            points,
+            tile,
+            staged: ctx.allocate(staged)?,
+            left: ctx.allocate(product(&[orbitals, tile])?)?,
+            right: ctx.allocate(product(&[orbitals, tile])?)?,
+            real: ctx.allocate(product(&[orbitals, orbitals])?)?,
+            imaginary: ctx.allocate(product(&[orbitals, orbitals])?)?,
+            matrix: ctx.allocate(product(&[orbitals, orbitals])?)?,
+            _packing: ctx.reserve(product(&[
+                orbitals,
+                tile,
+                std::mem::size_of::<Complex<T>>(),
+            ])?)?,
+        })
+    }
+    /// Column-major matrix `sum_k conj(phi[a,k]) field[k] phi[b,k]` of the tiled stack `samples`.
+    fn project<S: ComplexTiles<T> + ?Sized>(
+        &mut self,
+        ctx: &Context,
+        samples: &S,
+        field: &[T],
+    ) -> Result<&[Complex<T>]> {
+        let m = self.orbitals;
+        self.real.as_mut_slice().fill(T::ZERO);
+        self.imaginary.as_mut_slice().fill(T::ZERO);
+        for start in (0..self.points).step_by(self.tile) {
+            let count = self.tile.min(self.points - start);
+            let tile = samples.tile(
+                m,
+                self.points,
+                start,
+                count,
+                &mut self.staged.as_mut_slice()[..],
+            )?;
+            for (left_imag, right_imag, imaginary, sign) in [
+                (false, false, false, T::ONE),
+                (true, true, false, T::ONE),
+                (false, true, true, T::ONE),
+                (true, false, true, -T::ONE),
+            ] {
+                for a in 0..m {
+                    let row = tile.row(a);
+                    for k in 0..count {
+                        let sample = row[k];
+                        self.left.as_mut_slice()[k * m + a] =
+                            if left_imag { sample.im } else { sample.re };
+                        self.right.as_mut_slice()[a * self.tile + k] =
+                            (if right_imag { sample.im } else { sample.re }) * field[start + k];
+                    }
+                }
+                let target = if imaginary {
+                    &mut self.imaginary
+                } else {
+                    &mut self.real
+                };
+                gemm::multiply_in(
+                    ctx,
+                    false,
+                    MatrixRef {
+                        values: self.left.as_slice(),
+                        rows: m,
+                        columns: count,
+                        leading: m,
+                    },
+                    MatrixRef {
+                        values: self.right.as_slice(),
+                        rows: count,
+                        columns: m,
+                        leading: self.tile,
+                    },
+                    MatrixMut {
+                        values: target.as_mut_slice(),
+                        rows: m,
+                        columns: m,
+                        leading: m,
+                    },
+                    sign,
+                    T::ONE,
+                )?;
+            }
+        }
+        for (i, value) in self.matrix.as_mut_slice().iter_mut().enumerate() {
+            *value = Complex::new(self.real.as_slice()[i], self.imaginary.as_slice()[i]);
+        }
+        Ok(self.matrix.as_slice())
+    }
+}
+impl<'a, T: Real> ComplexProjector<'a, [Complex<T>], T> {
     /// A projector over samples held in memory, row-major `(orbitals, points)`.
-    pub fn new(ctx: &Context, samples: &'a [C64], orbitals: usize, points: usize) -> Result<Self> {
+    pub fn new(
+        ctx: &Context,
+        samples: &'a [Complex<T>],
+        orbitals: usize,
+        points: usize,
+    ) -> Result<Self> {
         Self::streaming(ctx, samples, orbitals, points)
     }
 }
-impl<'a, S: ComplexTiles + ?Sized> ComplexProjector<'a, S> {
+impl<'a, S: ComplexTiles<T> + ?Sized, T: Real> ComplexProjector<'a, S, T> {
     /// A projector over any tiled stack, row-major `(orbitals, points)`: resident or on disk.
     pub fn streaming(
         ctx: &Context,
@@ -239,114 +351,46 @@ impl<'a, S: ComplexTiles + ?Sized> ComplexProjector<'a, S> {
                 "complex orbital samples have inconsistent dimensions or values".into(),
             ));
         }
-        let tile = points.min(TILE);
-        let staged = samples.scratch_len(orbitals, tile);
+        let staged = samples.scratch_len(orbitals, points.min(TILE));
         Ok(Self {
+            context: ctx.clone(),
             samples,
-            orbitals,
-            points,
-            tile,
-            staged: ctx.allocate(staged)?,
-            left: ctx.allocate(product(&[orbitals, tile])?)?,
-            right: ctx.allocate(product(&[orbitals, tile])?)?,
-            real: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            imaginary: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            matrix: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            _packing: ctx.reserve(product(&[orbitals, tile, 16])?)?,
+            scratch: ProjectionScratch::new(ctx, orbitals, points, staged)?,
         })
     }
     /// Column-major matrix `sum_k conj(phi[a,k]) field[k] phi[b,k]`.
-    pub fn project(&mut self, field: &[f64]) -> Result<&[C64]> {
-        if field.len() != self.points {
+    pub fn project(&mut self, field: &[T]) -> Result<&[Complex<T>]> {
+        if field.len() != self.scratch.points {
             return Err(Error::Invalid(
                 "local field does not match the complex orbital grid".into(),
             ));
         }
-        finite(field, "local field")?;
-        let m = self.orbitals;
-        self.real.as_mut_slice().fill(0.);
-        self.imaginary.as_mut_slice().fill(0.);
-        for start in (0..self.points).step_by(self.tile) {
-            let count = self.tile.min(self.points - start);
-            let tile = self.samples.tile(
-                m,
-                self.points,
-                start,
-                count,
-                &mut self.staged.as_mut_slice()[..],
-            )?;
-            for (left_imag, right_imag, imaginary, sign) in [
-                (false, false, false, 1.),
-                (true, true, false, 1.),
-                (false, true, true, 1.),
-                (true, false, true, -1.),
-            ] {
-                for a in 0..m {
-                    let row = tile.row(a);
-                    for k in 0..count {
-                        let sample = row[k];
-                        self.left.as_mut_slice()[k * m + a] =
-                            if left_imag { sample.im } else { sample.re };
-                        self.right.as_mut_slice()[a * self.tile + k] =
-                            (if right_imag { sample.im } else { sample.re }) * field[start + k];
-                    }
-                }
-                let target = if imaginary {
-                    &mut self.imaginary
-                } else {
-                    &mut self.real
-                };
-                gemm::multiply(
-                    MatrixRef {
-                        values: self.left.as_slice(),
-                        rows: m,
-                        columns: count,
-                        leading: m,
-                    },
-                    MatrixRef {
-                        values: self.right.as_slice(),
-                        rows: count,
-                        columns: m,
-                        leading: self.tile,
-                    },
-                    MatrixMut {
-                        values: target.as_mut_slice(),
-                        rows: m,
-                        columns: m,
-                        leading: m,
-                    },
-                    sign,
-                    1.,
-                )?;
-            }
+        if !all_finite(field) {
+            return Err(Error::Invalid(
+                "local field must contain only finite values".into(),
+            ));
         }
-        for (i, value) in self.matrix.as_mut_slice().iter_mut().enumerate() {
-            *value = C64::new(self.real.as_slice()[i], self.imaginary.as_slice()[i]);
-        }
-        Ok(self.matrix.as_slice())
+        self.scratch.project(&self.context, self.samples, field)
     }
 }
 
 /// Pre-allocated reusable workspace for projecting local scalar fields into complex Bloch orbitals
-/// across multiple k-points and SCF iterations without repeated heap allocations.
-pub struct ComplexProjectorWorkspace {
-    orbitals: usize,
-    points: usize,
-    tile: usize,
-    staged: Buffer<C64>,
-    left: Buffer<f64>,
-    right: Buffer<f64>,
-    real: Buffer<f64>,
-    imaginary: Buffer<f64>,
-    matrix: Buffer<C64>,
-    _packing: Reservation,
+/// across multiple k-points and SCF iterations without repeated heap allocations, in the
+/// precision `T` (float64 unless named): the products go through [`gemm::multiply_in`], so a tile
+/// large enough runs on the device in float32.
+pub struct ComplexProjectorWorkspace<T: Real = f64> {
+    context: Context,
+    scratch: ProjectionScratch<T>,
 }
-impl ComplexProjectorWorkspace {
+impl<T: Real> ComplexProjectorWorkspace<T> {
     /// The bytes [`ComplexProjectorWorkspace::new`] allocates and reserves.
     pub fn bytes(orbitals: usize, points: usize) -> Result<usize> {
-        let tile = points.min(TILE);
-        product(&[orbitals, tile, 48])?
-            .checked_add(product(&[orbitals, orbitals, 32])?)
+        ProjectionScratch::<T>::bytes(orbitals, points)?
+            .checked_add(product(&[
+                orbitals,
+                points.min(TILE),
+                std::mem::size_of::<Complex<T>>(),
+            ])?)
             .ok_or(Error::Overflow)
     }
     pub fn new(ctx: &Context, orbitals: usize, points: usize) -> Result<Self> {
@@ -355,95 +399,30 @@ impl ComplexProjectorWorkspace {
                 "complex orbital dimensions must be nonzero".into(),
             ));
         }
-        let tile = points.min(TILE);
-        let staged = product(&[orbitals, tile])?;
+        let staged = product(&[orbitals, points.min(TILE)])?;
         Ok(Self {
-            orbitals,
-            points,
-            tile,
-            staged: ctx.allocate(staged)?,
-            left: ctx.allocate(product(&[orbitals, tile])?)?,
-            right: ctx.allocate(product(&[orbitals, tile])?)?,
-            real: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            imaginary: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            matrix: ctx.allocate(product(&[orbitals, orbitals])?)?,
-            _packing: ctx.reserve(product(&[orbitals, tile, 16])?)?,
+            context: ctx.clone(),
+            scratch: ProjectionScratch::new(ctx, orbitals, points, staged)?,
         })
     }
 
     /// Column-major matrix `sum_k conj(phi[a,k]) field[k] phi[b,k]`.
-    pub fn project<S: ComplexTiles + ?Sized>(
+    pub fn project<S: ComplexTiles<T> + ?Sized>(
         &mut self,
         samples: &S,
-        field: &[f64],
-    ) -> Result<&[C64]> {
-        if field.len() != self.points {
+        field: &[T],
+    ) -> Result<&[Complex<T>]> {
+        if field.len() != self.scratch.points {
             return Err(Error::Invalid(
                 "local field does not match the complex orbital grid".into(),
             ));
         }
-        finite(field, "local field")?;
-        let m = self.orbitals;
-        self.real.as_mut_slice().fill(0.);
-        self.imaginary.as_mut_slice().fill(0.);
-        for start in (0..self.points).step_by(self.tile) {
-            let count = self.tile.min(self.points - start);
-            let tile = samples.tile(
-                m,
-                self.points,
-                start,
-                count,
-                &mut self.staged.as_mut_slice()[..],
-            )?;
-            for (left_imag, right_imag, imaginary, sign) in [
-                (false, false, false, 1.),
-                (true, true, false, 1.),
-                (false, true, true, 1.),
-                (true, false, true, -1.),
-            ] {
-                for a in 0..m {
-                    let row = tile.row(a);
-                    for k in 0..count {
-                        let sample = row[k];
-                        self.left.as_mut_slice()[k * m + a] =
-                            if left_imag { sample.im } else { sample.re };
-                        self.right.as_mut_slice()[a * self.tile + k] =
-                            (if right_imag { sample.im } else { sample.re }) * field[start + k];
-                    }
-                }
-                let target = if imaginary {
-                    &mut self.imaginary
-                } else {
-                    &mut self.real
-                };
-                gemm::multiply(
-                    MatrixRef {
-                        values: self.left.as_slice(),
-                        rows: m,
-                        columns: count,
-                        leading: m,
-                    },
-                    MatrixRef {
-                        values: self.right.as_slice(),
-                        rows: count,
-                        columns: m,
-                        leading: self.tile,
-                    },
-                    MatrixMut {
-                        values: target.as_mut_slice(),
-                        rows: m,
-                        columns: m,
-                        leading: m,
-                    },
-                    sign,
-                    1.,
-                )?;
-            }
+        if !all_finite(field) {
+            return Err(Error::Invalid(
+                "local field must contain only finite values".into(),
+            ));
         }
-        for (i, value) in self.matrix.as_mut_slice().iter_mut().enumerate() {
-            *value = C64::new(self.real.as_slice()[i], self.imaginary.as_slice()[i]);
-        }
-        Ok(self.matrix.as_slice())
+        self.scratch.project(&self.context, samples, field)
     }
 }
 
@@ -458,7 +437,6 @@ pub fn hermitian_density<T: Real>(
     hermitian_density_tiles(ctx, samples, matrix, points)
 }
 
-/// [`hermitian_density`] over a tiled stack: the samples are read one tile at a time (a stack on
 /// [`hermitian_density`] over a tiled stack: the samples are read one tile at a time (a stack on
 /// disk is never materialized). Each tile runs only the products its own values need: a tile of
 /// real samples skips the imaginary ones, which add exact zeros to the same sums.
@@ -542,9 +520,8 @@ pub fn hermitian_density_tiles_accumulate_range<T: Real, S: ComplexTiles<T> + ?S
         .map(|&v| modulus(v))
         .fold(T::ONE, |largest, v| if v > largest { v } else { largest });
     if (0..m).any(|a| {
-        (0..m).any(|b| {
-            modulus(matrix[(a, b)] - matrix[(b, a)].conj()) > T::ADJOINT_TOLERANCE * scale
-        })
+        (0..m)
+            .any(|b| modulus(matrix[(a, b)] - matrix[(b, a)].conj()) > T::ADJOINT_TOLERANCE * scale)
     }) {
         return Err(Error::Invalid(
             "grid density needs a Hermitian matrix".into(),

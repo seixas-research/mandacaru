@@ -193,7 +193,6 @@ impl World {
             request: Request {
                 functional: self.functional.to_string(),
                 spinor: false,
-                single_precision: false,
             },
         }
     }

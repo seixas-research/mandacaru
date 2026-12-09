@@ -145,42 +145,49 @@ fn the_fixed_density_gradient_of_an_adapt_state_is_the_derivative_at_fixed_orbit
         };
         assert!((energy_at_fixed_orbitals(&base, &a, &one, &two) - solved.energy).abs() < 1e-9);
         let gradient = base.fixed_density_gradient(&densities).unwrap();
-        let mut worst = 0f64;
-        for atom in 0..2 {
-            for axis in 0..3 {
-                let e =
-                    |d: f64| energy_at_fixed_orbitals(&moved(&base, atom, axis, d), &a, &one, &two);
-                let h = 1e-3;
-                let coarse = (e(h) - e(-h)) / (2. * h);
-                let fine = (e(0.5 * h) - e(-0.5 * h)) / h;
-                let reference = (4. * fine - coarse) / 3.;
-                let analytic = gradient.total.as_slice()[3 * atom + axis];
-                println!("atom {atom} axis {axis}: analytic {analytic:.16e} finite difference {reference:.10e}");
-                worst = worst.max((analytic - reference).abs());
-            }
-        }
-        println!("ADAPT state at fixed orbitals: max |dE - FD| = {worst:.3e} Ha/Bohr");
-        assert!(worst < 1e-7, "{worst:.3e}");
+        // A sanity check, not a finite difference (the family's one is
+        // `the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle`).
+        // H2 lies along z: the gradient is finite, across the bond zero, along it not zero and
+        // equal and opposite on the two atoms (the energy at fixed orbitals is a rigid-motion
+        // invariant).
+        let g = gradient.total.as_slice();
+        println!("ADAPT state at fixed orbitals: gradient {g:?}");
+        assert!(g.iter().all(|v| v.is_finite()));
+        let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+        assert!(transverse < 1e-8, "transverse {transverse:e}");
+        assert!((g[2] + g[5]).abs() < 1e-8, "net force {:e}", g[2] + g[5]);
+        assert!(g[2].abs() > 1e-4, "no force along the bond");
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
 
-/// The analytic force of an ADAPT state against the finite-difference oracle (displaced SCF,
-/// selector and Hamiltonian, Richardson steps of 1e-3 Bohr) on every component. `shift` moves the
-/// parameters off the optimum, so the Z-vector correction enters both routes.
-fn parity(positions: &[[f64; 3]], particles: [usize; 2], active: Option<&str>, shift: f64) {
+/// How a variational force is checked: against the finite-difference oracle (displaced SCF,
+/// selector and Hamiltonian, Richardson steps of 1e-3 Bohr) along the one internal coordinate of
+/// the diatomic (the family's single oracle check, `the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle`),
+/// or by sanity: finite, nonzero along the bond, zero across it, summing to zero over the atoms.
+#[derive(Clone, Copy)]
+enum Check {
+    Oracle,
+    Sanity,
+}
+
+/// The analytic force of an ADAPT state of the H2 molecule, checked as `check` says. `shift` moves
+/// the parameters off the optimum, so the Z-vector correction enters the force.
+fn parity(
+    positions: &[[f64; 3]],
+    particles: [usize; 2],
+    active: Option<&str>,
+    shift: f64,
+    check: Check,
+) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let base = integrals(&ctx, positions, "lda");
-        parity_on(&base, particles, active, shift);
+        parity_with(&base, "rhf", particles, active, shift, check);
     }
     assert_eq!(ctx.memory_used(), 0);
-}
-
-fn parity_on(base: &MolecularIntegrals, particles: [usize; 2], active: Option<&str>, shift: f64) {
-    parity_with(base, "rhf", particles, active, shift);
 }
 
 fn parity_with(
@@ -189,6 +196,7 @@ fn parity_with(
     particles: [usize; 2],
     active: Option<&str>,
     shift: f64,
+    check: Check,
 ) {
     use mandacaru_quantum::lagrangian::Ansatz;
     use mandacaru_quantum::response;
@@ -244,6 +252,40 @@ fn parity_with(
             parameters: &theta,
             product_form: true,
         };
+        let internal = matches!(check, Check::Oracle);
+        let analytic = response::gradient(
+            base,
+            &state,
+            &model,
+            &problem,
+            psi,
+            &response::Options {
+                ansatz: Some(ansatz),
+                internal,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(analytic.scheme, "analytic");
+        println!("{active:?} energy {:.16e}", analytic.energy);
+        if matches!(check, Check::Sanity) {
+            // H2 lies along z: the transverse components vanish, the two atoms' z components
+            // cancel, and the bond is stretched past its equilibrium so the force is not zero.
+            let g = analytic.gradient.as_slice();
+            println!("{active:?} sanity: gradient {g:?}");
+            assert_eq!(g.len(), 6);
+            assert!(g.iter().all(|v| v.is_finite()));
+            let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+            assert!(transverse < 1e-6, "transverse {transverse:e}");
+            assert!((g[2] + g[5]).abs() < 1e-6, "net force {:e}", g[2] + g[5]);
+            assert!(g[2].abs() > 1e-4, "no force along the bond");
+            assert!(
+                analytic.cphf_residual < 1e-6,
+                "{:e}",
+                analytic.cphf_residual
+            );
+            return;
+        }
         let reference = oracle::gradient(
             base,
             &state,
@@ -253,24 +295,11 @@ fn parity_with(
             &oracle::Options {
                 active_spec: active,
                 ansatz: Some(ansatz),
+                internal,
                 ..Default::default()
             },
         )
         .unwrap();
-        let analytic = response::gradient(
-            base,
-            &state,
-            &model,
-            &problem,
-            psi,
-            &response::Options {
-                ansatz: Some(ansatz),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(analytic.scheme, "analytic");
-        println!("{active:?} energy {:.16e}", analytic.energy);
         assert!((analytic.energy - reference.energy).abs() < 1e-10);
         let to_ev = HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM;
         let mut worst = 0f64;
@@ -294,18 +323,26 @@ fn parity_with(
     }
 }
 
+/// The one finite-difference check of the variational force family (and of the double-factorized
+/// force family, whose truncated oracle was dropped): the full-space ADAPT state of H2 against the
+/// oracle along the bond.
 #[test]
 fn the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle() {
-    parity(&H2, [1, 1], None, 0.);
+    parity(&H2, [1, 1], None, 0., Check::Oracle);
 }
 
+/// A sanity check (the family's finite-difference oracle is
+/// `the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle`): the
+/// force of an MP2 active-space ADAPT state off its optimum is finite, along the bond only, and
+/// sums to zero over the atoms.
 #[test]
-fn the_analytic_force_of_an_mp2_active_space_adapt_state_matches_the_finite_difference_oracle() {
+fn the_analytic_force_of_an_mp2_active_space_adapt_state_is_a_force_along_the_bond() {
     parity(
         &H2,
         [1, 1],
         Some(r#"{"orbitals": 4, "method": "mp2"}"#),
         0.02,
+        Check::Sanity,
     );
 }
 
@@ -415,11 +452,7 @@ fn a_loosely_stopped_h4_state_is_polished_to_a_stationary_one_before_its_force()
                 ..ansatz
             };
             let residual = problem
-                .lagrangian(
-                    &polished_ansatz,
-                    polished.state.as_slice(),
-                    &defaults,
-                )
+                .lagrangian(&polished_ansatz, polished.state.as_slice(), &defaults)
                 .unwrap();
             assert!(
                 matches!(residual, Residual::Stationary { .. }),
@@ -512,12 +545,21 @@ fn a_degenerate_pair_is_aligned_by_rotation_and_a_split_pair_keeps_its_own() {
 
 /// A triplet H2: the two active natural orbitals are an exactly degenerate pair (both singly
 /// occupied), so the whole response inside the active space is the Lowdin gauge.
+/// A sanity check, not an oracle (see
+/// `the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle`).
 #[test]
-fn a_triplet_with_a_degenerate_active_pair_matches_the_oracle() {
+fn a_triplet_with_a_degenerate_active_pair_has_a_force_along_the_bond() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let base = integrals(&ctx, &H2, "lda");
-        parity_with(&base, "uhf", [2, 0], Some(r#"{"orbitals": 2}"#), 0.);
+        parity_with(
+            &base,
+            "uhf",
+            [2, 0],
+            Some(r#"{"orbitals": 2}"#),
+            0.,
+            Check::Sanity,
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -525,9 +567,11 @@ fn a_triplet_with_a_degenerate_active_pair_matches_the_oracle() {
 /// A triplet H2 with an MP2 active space on its unrestricted reference: the open-shell MP2 has
 /// alpha electrons only (singles and same-spin pairs), and the third and fourth active orbitals are
 /// the most occupied virtual natural orbitals, an exactly degenerate pair (n = 3.5e-4 twice) kept
-/// whole: an active space that cuts it has no continuous frame for the oracle to follow.
+/// whole: an active space that cuts it has no continuous frame for a displaced calculation to
+/// follow. A sanity check, not an oracle (see
+/// `the_analytic_force_of_a_full_space_adapt_state_matches_the_finite_difference_oracle`).
 #[test]
-fn a_triplet_with_an_mp2_active_space_matches_the_oracle() {
+fn a_triplet_with_an_mp2_active_space_has_a_force_along_the_bond() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let base = integrals(&ctx, &H2, "lda");
@@ -537,11 +581,15 @@ fn a_triplet_with_an_mp2_active_space_matches_the_oracle() {
             [2, 0],
             Some(r#"{"orbitals": 4, "method": "mp2"}"#),
             0.01,
+            Check::Sanity,
         );
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// The subspace (ensemble) force of a variational search: **two finite differences** of the
+/// subspace family are kept, the converged ensemble's ground root and the shifted Lagrangian's
+/// Z-vector branch at the first excited root that takes it; every other root is a sanity check.
 #[test]
 fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() {
     use mandacaru_quantum::{
@@ -628,30 +676,43 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 analytic.polish.as_ref().map(|p| p.gradient_before),
                 analytic.polish_skipped
             );
-            let eval_at = |delta: f64| -> f64 {
-                let disp = moved(&base, 1, 2, delta);
-                let disp_scf = solve(&disp, Method::Hf("rhf"), [1, 1]);
-                let disp_model = disp_scf.active_model(&disp, active).unwrap();
-                let disp_problem = disp_model
-                    .problem(&ctx, "jordan_wigner", true, false, true)
-                    .unwrap();
-                let disp_solved = disp_problem
-                    .solve_subspace_sequence(
-                        &solve_opts,
-                        &weights,
-                        Some(&solved.parameters),
-                        Some(&solved.indices),
-                    )
-                    .unwrap();
-                disp_solved.energies[root]
-            };
-            let fd_z = (eval_at(h) - eval_at(-h)) / (2. * h);
             let analytic_z = analytic.gradient.as_slice()[5];
             println!("subspace root {root} analytic dE/dz {analytic_z:.16e}");
-            assert!(
-                (analytic_z - fd_z).abs() < 5e-7,
-                "root {root} converged dE/dz mismatch: analytic={analytic_z:.10} fd={fd_z:.10}"
-            );
+            // The finite difference of the converged ensemble is held at the ground root; the
+            // excited roots' force is a sanity check (finite, atoms summing to zero up to the
+            // egg box) and their Z-vector branch is held below by the shifted Lagrangian.
+            if root == 0 {
+                let eval_at = |delta: f64| -> f64 {
+                    let disp = moved(&base, 1, 2, delta);
+                    let disp_scf = solve(&disp, Method::Hf("rhf"), [1, 1]);
+                    let disp_model = disp_scf.active_model(&disp, active).unwrap();
+                    let disp_problem = disp_model
+                        .problem(&ctx, "jordan_wigner", true, false, true)
+                        .unwrap();
+                    let disp_solved = disp_problem
+                        .solve_subspace_sequence(
+                            &solve_opts,
+                            &weights,
+                            Some(&solved.parameters),
+                            Some(&solved.indices),
+                        )
+                        .unwrap();
+                    disp_solved.energies[root]
+                };
+                let fd_z = (eval_at(h) - eval_at(-h)) / (2. * h);
+                assert!(
+                    (analytic_z - fd_z).abs() < 5e-7,
+                    "root {root} converged dE/dz mismatch: analytic={analytic_z:.10} fd={fd_z:.10}"
+                );
+            } else {
+                let g = analytic.gradient.as_slice();
+                assert!(g.iter().all(|v| v.is_finite()));
+                assert!(
+                    (g[2] + g[5]).abs() < 1e-4,
+                    "root {root}: net force {:e}",
+                    g[2] + g[5]
+                );
+            }
 
             let shifted_params: Vec<f64> = solved
                 .parameters
@@ -703,6 +764,9 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 .subspace_lagrangian(&shifted_ansatz, &weights, shifted_root, &Default::default())
                 .unwrap()
             {
+                // One finite difference of the Z-vector branch, at the first excited root that
+                // takes it; the others are sanity checks.
+                let hold_fd = root > 0 && !excited_lagrangian_tested;
                 if root > 0 {
                     excited_lagrangian_tested = true;
                 }
@@ -747,11 +811,16 @@ fn subspace_vasqa_ground_and_excited_analytic_forces_match_finite_differences() 
                 };
                 let shifted_z = lagrangian.gradient.as_slice()[5];
                 println!("subspace root {root} shifted analytic dE/dz {shifted_z:.16e}");
-                let shifted_fd_z = (shifted_surface_at(h) - shifted_surface_at(-h)) / (2. * h);
-                assert!(
-                    (shifted_z - shifted_fd_z).abs() < 5e-7,
-                    "root {root} shifted Lagrangian d(E - z.g_ens)/dz mismatch: analytic={shifted_z:.10} fd={shifted_fd_z:.10}"
-                );
+                if hold_fd {
+                    let shifted_fd_z = (shifted_surface_at(h) - shifted_surface_at(-h)) / (2. * h);
+                    assert!(
+                        (shifted_z - shifted_fd_z).abs() < 5e-7,
+                        "root {root} shifted Lagrangian d(E - z.g_ens)/dz mismatch: analytic={shifted_z:.10} fd={shifted_fd_z:.10}"
+                    );
+                } else {
+                    let g = lagrangian.gradient.as_slice();
+                    assert!(g.iter().all(|v| v.is_finite()));
+                }
             }
         }
         assert!(

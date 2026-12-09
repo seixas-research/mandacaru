@@ -183,11 +183,13 @@ fn the_fully_localized_double_counting_is_the_standard_form() {
     let h = Hubbard::new(5., 0.9).unwrap();
     // U/2 N(N-1) - J/2 sum N_s (N_s - 1) at N_up = 4.7, N_dn = 3.1.
     let want = 2.5 * 7.8 * 6.8 - 0.45 * (4.7 * 3.7 + 3.1 * 2.1);
-    assert!((double_counting(&h, 4.7, 3.1) - want).abs() < 1e-12);
+    assert!((double_counting::<f64>(&h, 4.7, 3.1) - want).abs() < 1e-12);
     // One electron, J = 0: no self-interaction to remove.
-    assert!(double_counting(&hub(4.), 1., 0.).abs() < 1e-15);
+    assert!(double_counting::<f64>(&hub(4.), 1., 0.).abs() < 1e-15);
     let h0 = hub(2.);
-    assert!((interaction(&h0, 1., 1., 0.5, 0.5) - (0.5 * 2. * 4. - 0.5 * 2. * 1.)).abs() < 1e-15);
+    assert!(
+        (interaction::<f64>(&h0, 1., 1., 0.5, 0.5) - (0.5 * 2. * 4. - 0.5 * 2. * 1.)).abs() < 1e-15
+    );
 }
 
 // ---------------------------------------------------------------- rotation invariance
@@ -627,7 +629,7 @@ fn bad_occupation_matrices_are_errors_not_panics() {
     invalid(evaluate(&ctx, &h, 2, Spin::Restricted, &[&eye(3)])); // length
     invalid(evaluate(&ctx, &h, 2, Spin::Restricted, &[&eye(5), &eye(5)])); // channels
     invalid(evaluate(&ctx, &h, 2, Spin::Unrestricted, &[&eye(5)]));
-    invalid(evaluate(&ctx, &h, 2, Spin::Restricted, &[]));
+    invalid(evaluate::<f64>(&ctx, &h, 2, Spin::Restricted, &[]));
     let mut nan = eye(5);
     nan[7] = C64::new(f64::NAN, 0.);
     invalid(evaluate(&ctx, &h, 2, Spin::Restricted, &[&nan]));

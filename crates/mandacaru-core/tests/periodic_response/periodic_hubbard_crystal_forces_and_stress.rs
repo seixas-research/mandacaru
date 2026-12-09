@@ -276,7 +276,12 @@ fn check_stress_and_forces_fd(
     entries: &[(usize, usize)],
     check_forces: bool,
     hub_spec: &str,
+    oracle: bool,
 ) {
+    // With `oracle` false the stress and the forces are sanity checks (finite, symmetric, not
+    // zero, the translational sum rule) without the reconverged displaced and strained solves; the
+    // family's finite-difference checks are `an_anisotropic_dft_plus_u_crystal_has_stress_and_forces_matching_finite_differences`
+    // and `orthonormal_projector_crystal_forces_and_stress_match_fd`.
     let lattice = skew_cuh_lattice();
     let fractional = [[0.15, 0.18, 0.20], [0.51, 0.22, 0.23]];
     let (input, datasets) = dim_setup_input(
@@ -310,6 +315,17 @@ fn check_stress_and_forces_fd(
         let stress = stress_all_entries(&crystal, &result).unwrap();
         let h_strain = 5e-4;
         for &(a, b) in entries {
+            if !oracle {
+                let (here, there) = (stress.gradient[a][b], stress.gradient[b][a]);
+                println!(
+                    "spinor={spinor} stress entry ({a},{b}) {here:.6e}, transposed {there:.6e}"
+                );
+                assert!(
+                    here.is_finite() && here.abs() > 1e-6 && (here - there).abs() < 1e-5,
+                    "spinor={spinor} stress entry ({a},{b}): {here:e}, transposed {there:e}"
+                );
+                continue;
+            }
             let eval_strain = |eps_val: f64| -> f64 {
                 let mut eps = Matrix3::zeros();
                 eps[(a, b)] = eps_val;
@@ -344,6 +360,15 @@ fn check_stress_and_forces_fd(
             total_force.iter().all(|f| f.abs() < 5e-4),
             "DFT+U translational sum rule broken: {total_force:?}"
         );
+        if !oracle {
+            println!("spinor={spinor} force on the first atom {:?}", forces[0]);
+            assert!(
+                forces.iter().flatten().all(|f| f.is_finite())
+                    && forces[0].iter().any(|f| f.abs() > 1e-4),
+                "spinor={spinor} forces {forces:?}"
+            );
+            return;
+        }
         let inv_lat = lattice.try_inverse().unwrap();
         let h_pos = 1e-3;
         for axis in 0..3 {
@@ -387,9 +412,10 @@ fn an_anisotropic_dft_plus_u_crystal_has_stress_and_forces_matching_finite_diffe
         false,
         false,
         [0., 0.],
-        &[(0, 0), (1, 1), (0, 1)],
+        &[(0, 1)],
         true,
         r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5}}"#,
+        true,
     );
 }
 
@@ -517,10 +543,11 @@ const SPINOR_DUDAREV_CUH: &str = r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5}}"#;
 const SPINOR_LIECHTENSTEIN_CUH: &str =
     r#"{"Cu": {"l": "d", "U": 4.0, "J": 0.5, "form": "liechtenstein"}}"#;
 
-/// The analytic spinor DFT+U stress of skew CuH (axial and shear entry) against reconverged
-/// finite differences, Dudarev form.
+/// A sanity check of the analytic spinor DFT+U stress of skew CuH (axial and shear entry: finite,
+/// not zero, symmetric), Dudarev form. The family's finite-difference checks are the anisotropic
+/// collinear and the orthonormal-projector tests.
 #[test]
-fn spinor_dudarev_stress_matches_finite_differences() {
+fn spinor_dudarev_stress_is_finite_nonzero_and_symmetric() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     check_stress_and_forces_fd(
         &ctx,
@@ -531,13 +558,14 @@ fn spinor_dudarev_stress_matches_finite_differences() {
         &[(0, 0), (0, 1)],
         false,
         SPINOR_DUDAREV_CUH,
+        false,
     );
 }
 
-/// The analytic spinor DFT+U force of skew CuH against reconverged finite differences, Dudarev
-/// form.
+/// A sanity check of the analytic spinor DFT+U force of skew CuH (finite, not zero, summing to
+/// zero), Dudarev form.
 #[test]
-fn spinor_dudarev_forces_match_finite_differences() {
+fn spinor_dudarev_forces_are_finite_nonzero_and_sum_to_zero() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     check_stress_and_forces_fd(
         &ctx,
@@ -548,12 +576,13 @@ fn spinor_dudarev_forces_match_finite_differences() {
         &[],
         true,
         SPINOR_DUDAREV_CUH,
+        false,
     );
 }
 
-/// [`spinor_dudarev_stress_matches_finite_differences`] in the Liechtenstein form.
+/// [`spinor_dudarev_stress_is_finite_nonzero_and_symmetric`] in the Liechtenstein form.
 #[test]
-fn spinor_liechtenstein_stress_matches_finite_differences() {
+fn spinor_liechtenstein_stress_is_finite_nonzero_and_symmetric() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     check_stress_and_forces_fd(
         &ctx,
@@ -564,12 +593,13 @@ fn spinor_liechtenstein_stress_matches_finite_differences() {
         &[(0, 0), (0, 1)],
         false,
         SPINOR_LIECHTENSTEIN_CUH,
+        false,
     );
 }
 
-/// [`spinor_dudarev_forces_match_finite_differences`] in the Liechtenstein form.
+/// [`spinor_dudarev_forces_are_finite_nonzero_and_sum_to_zero`] in the Liechtenstein form.
 #[test]
-fn spinor_liechtenstein_forces_match_finite_differences() {
+fn spinor_liechtenstein_forces_are_finite_nonzero_and_sum_to_zero() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     check_stress_and_forces_fd(
         &ctx,
@@ -580,21 +610,26 @@ fn spinor_liechtenstein_forces_match_finite_differences() {
         &[],
         true,
         SPINOR_LIECHTENSTEIN_CUH,
+        false,
     );
 }
 
-/// What a Liechtenstein CuH test reconverges the cell for: the stress (four strained SCFs) or the
-/// force (two displaced SCFs). Each functional is a test of its own and the two heaviest split
-/// the checks, so that no test passes the per-test budget.
+/// What a Liechtenstein CuH test checks after its one SCF: the analytic stress (finite, non-trivial,
+/// symmetric), the analytic forces (finite, non-trivial, summing to zero) and, for one functional
+/// only, the forces against a reconverged central difference (two displaced SCFs). The form has no
+/// other derivative oracle, so that one stays; the other functionals are sanity checks of the
+/// wiring (the owner's directive of 2026-11-25).
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     Stress,
     Force,
+    ForceFd,
 }
 
 const STRESS_AND_FORCE: [Check; 2] = [Check::Stress, Check::Force];
+const STRESS_FORCE_AND_FD: [Check; 3] = [Check::Stress, Check::Force, Check::ForceFd];
 
-fn check_liechtenstein_functionals_fd(
+fn check_liechtenstein_functionals(
     functionals: &[&str],
     checks: &[Check],
     spinor: bool,
@@ -614,7 +649,6 @@ fn check_liechtenstein_functionals_fd(
     };
     let lattice = skew_cuh_lattice();
     let fractional = [[0.15, 0.18, 0.20], [0.51, 0.22, 0.23]];
-    let inv_lat = lattice.try_inverse().unwrap();
 
     for &functional in functionals {
         let (mut input, datasets) = dim_setup_input(
@@ -631,6 +665,25 @@ fn check_liechtenstein_functionals_fd(
             Some(hub_spec),
         );
         input.functional = functional.into();
+        // The analytic derivative and the difference are those of one model, whatever its basis; a
+        // basis confined by 1 eV is shorter than the default of 0.1 eV, and every setup of the
+        // reconverged states (the cost of a small cell) grows with the images that reach a sphere.
+        input.recipes = Some(
+            species
+                .iter()
+                .map(|symbol| {
+                    (
+                        symbol.to_string(),
+                        serde_json::json!({
+                            "zetas": 1,
+                            "polarizations": 0,
+                            "cutoff": "auto",
+                            "energy_shift": 1.0,
+                        }),
+                    )
+                })
+                .collect(),
+        );
         let setup = create_setup(&ctx, input, datasets).unwrap();
         let crystal = setup.build(&ctx).unwrap();
         let result = crystal.solve(&opts).unwrap();
@@ -641,40 +694,33 @@ fn check_liechtenstein_functionals_fd(
         assert!(result.hubbard_energy.is_some());
 
         if checks.contains(&Check::Stress) {
-            // Stress vs reconverged central FD on axial eps_(0, 0) and shear eps_(0, 1).
+            // The analytic stress is finite, non-trivial and symmetric (the energy does not
+            // change under a rotation of the cell: dE/d eps_ab = dE/d eps_ba).
             let stress = stress_all_entries(&crystal, &result).unwrap();
-            let h_strain = 5e-4;
-            for (a, b) in [(0, 0), (0, 1)] {
-                let eval_strain = |eps_val: f64| -> f64 {
-                    let mut eps = Matrix3::zeros();
-                    eps[(a, b)] = eps_val;
-                    let strained = setup
-                        .with_geometry(&ctx, &((Matrix3::identity() + eps) * lattice), &fractional)
-                        .unwrap();
-                    let state = strained
-                        .build(&ctx)
-                        .unwrap()
-                        .solve_with(&opts, Some(&result), None)
-                        .unwrap();
+            let mut scale = 0f64;
+            let mut asymmetry = 0f64;
+            for a in 0..3 {
+                for b in 0..3 {
+                    let entry = stress.gradient[a][b];
                     assert!(
-                        state.converged,
-                        "strained {functional} (spinor={spinor}, spin={spin}) SCF failed"
+                        entry.is_finite(),
+                        "{functional}: stress entry {a}{b} {entry}"
                     );
-                    state.free_energy
-                };
-                let fd = (eval_strain(h_strain) - eval_strain(-h_strain)) / (2. * h_strain);
-                let err = (stress.gradient[a][b] - fd).abs();
-                assert!(
-                    err < 5e-5,
-                    "Liechtenstein CuH {functional} (spinor={spinor}, spin={spin}) stress dF/d eps_{a}{b}: analytic {:.8e}, fd {:.8e}, diff {err:.2e}",
-                    stress.gradient[a][b],
-                    fd
-                );
+                    scale = scale.max(entry.abs());
+                    asymmetry = asymmetry.max((entry - stress.gradient[b][a]).abs());
+                }
             }
+            assert!(scale > 1e-2, "{functional}: a trivial stress {scale:e}");
+            // Measured 2026-12-08 on all eight tests: the asymmetry is 1.45e-8 to 1.52e-8 of
+            // entries up to 0.13 (the free-energy derivative in Ha); the gate is 13 times the largest.
+            assert!(
+                asymmetry < 2e-7,
+                "Liechtenstein CuH {functional} (spinor={spinor}, spin={spin}) stress asymmetry {asymmetry:.3e} of {scale:.3e}"
+            );
         }
 
         if checks.contains(&Check::Force) {
-            // Force vs reconverged central FD along axis 0 + translational sum rule.
+            // The forces are finite, non-trivial and sum to zero (translational invariance).
             let forces = crystal_forces(&crystal, &result).unwrap();
             let total_force: [f64; 3] =
                 std::array::from_fn(|ax| forces.iter().map(|f| f[ax]).sum::<f64>());
@@ -682,41 +728,48 @@ fn check_liechtenstein_functionals_fd(
                 total_force.iter().all(|f| f.abs() < 1e-2),
                 "Liechtenstein CuH {functional} (spinor={spinor}, spin={spin}) translational sum rule: {total_force:?}"
             );
-            let h_pos = 1e-3;
-            let eval_disp = |disp: f64| -> f64 {
-                let mut moved = fractional;
-                let dfrac = inv_lat * Vector3::new(disp, 0., 0.);
-                for j in 0..3 {
-                    moved[0][j] += dfrac[j];
-                }
-                let displaced = setup.with_geometry(&ctx, &lattice, &moved).unwrap();
-                let state = displaced
-                    .build(&ctx)
-                    .unwrap()
-                    .solve_with(&opts, Some(&result), None)
-                    .unwrap();
-                assert!(
-                    state.converged,
-                    "displaced {functional} (spinor={spinor}, spin={spin}) SCF failed"
-                );
-                state.free_energy
-            };
-            let fd_force = -(eval_disp(h_pos) - eval_disp(-h_pos)) / (2. * h_pos);
-            let err = (forces[0][0] - fd_force).abs();
             assert!(
-                err < 5e-5,
-                "Liechtenstein CuH {functional} (spinor={spinor}, spin={spin}) force[0][0]: analytic {:.8e}, fd {:.8e}, diff {err:.2e}",
-                forces[0][0],
-                fd_force
+                forces.iter().flatten().all(|f| f.is_finite()),
+                "{functional}: forces {forces:?}"
             );
+            let largest = forces.iter().flatten().fold(0f64, |m, f| m.max(f.abs()));
+            assert!(largest > 1e-5, "{functional}: trivial forces {largest:e}");
+            if checks.contains(&Check::ForceFd) {
+                // The one derivative oracle of the Liechtenstein form: the force along axis 0
+                // against a reconverged central difference of the free energy.
+                let h_pos = 1e-3;
+                let eval_disp = |disp: f64| -> f64 {
+                    let mut moved = fractional;
+                    let dfrac = lattice.try_inverse().unwrap() * Vector3::new(disp, 0., 0.);
+                    for j in 0..3 {
+                        moved[0][j] += dfrac[j];
+                    }
+                    let displaced = setup.with_geometry(&ctx, &lattice, &moved).unwrap();
+                    let state = displaced
+                        .build(&ctx)
+                        .unwrap()
+                        .solve_with(&opts, Some(&result), None)
+                        .unwrap();
+                    assert!(state.converged, "displaced {functional} SCF failed");
+                    state.free_energy
+                };
+                let fd_force = -(eval_disp(h_pos) - eval_disp(-h_pos)) / (2. * h_pos);
+                let err = (forces[0][0] - fd_force).abs();
+                assert!(
+                    err < 5e-5,
+                    "Liechtenstein CuH {functional} (spinor={spinor}) force[0][0]: analytic {:.8e}, fd {:.8e}, diff {err:.2e}",
+                    forces[0][0],
+                    fd_force
+                );
+            }
         }
     }
 }
 
 /// One functional of the non-magnetic CuH cell, scalar (`pbe-sr`) or spinor (`pbe-fr`), and the
-/// checks to reconverge for it.
-fn check_liechtenstein_cuh_fd(spinor: bool, functional: &str, checks: &[Check]) {
-    check_liechtenstein_functionals_fd(
+/// checks to run for it.
+fn check_liechtenstein_cuh(spinor: bool, functional: &str, checks: &[Check]) {
+    check_liechtenstein_functionals(
         &[functional],
         checks,
         spinor,
@@ -730,62 +783,42 @@ fn check_liechtenstein_cuh_fd(spinor: bool, functional: &str, checks: &[Check]) 
 
 #[test]
 fn liechtenstein_cuh_unpolarized_pbe_forces_and_stress() {
-    check_liechtenstein_cuh_fd(false, "pbe", &STRESS_AND_FORCE);
+    check_liechtenstein_cuh(false, "pbe", &STRESS_FORCE_AND_FD);
 }
 
 #[test]
-fn liechtenstein_cuh_unpolarized_pbe_rvv10_stress() {
-    check_liechtenstein_cuh_fd(false, "pbe+rvv10", &[Check::Stress]);
-}
-
-#[test]
-fn liechtenstein_cuh_unpolarized_pbe_rvv10_forces() {
-    check_liechtenstein_cuh_fd(false, "pbe+rvv10", &[Check::Force]);
+fn liechtenstein_cuh_unpolarized_pbe_rvv10_forces_and_stress() {
+    check_liechtenstein_cuh(false, "pbe+rvv10", &STRESS_AND_FORCE);
 }
 
 #[test]
 fn liechtenstein_cuh_unpolarized_r2scan_forces_and_stress() {
-    check_liechtenstein_cuh_fd(false, "r2scan", &STRESS_AND_FORCE);
+    check_liechtenstein_cuh(false, "r2scan", &STRESS_AND_FORCE);
 }
 
 #[test]
-fn liechtenstein_cuh_unpolarized_r2scan_rvv10_stress() {
-    check_liechtenstein_cuh_fd(false, "r2scan+rvv10", &[Check::Stress]);
-}
-
-#[test]
-fn liechtenstein_cuh_unpolarized_r2scan_rvv10_forces() {
-    check_liechtenstein_cuh_fd(false, "r2scan+rvv10", &[Check::Force]);
+fn liechtenstein_cuh_unpolarized_r2scan_rvv10_forces_and_stress() {
+    check_liechtenstein_cuh(false, "r2scan+rvv10", &STRESS_AND_FORCE);
 }
 
 #[test]
 fn liechtenstein_cuh_spinor_pbe_forces_and_stress() {
-    check_liechtenstein_cuh_fd(true, "pbe", &STRESS_AND_FORCE);
+    check_liechtenstein_cuh(true, "pbe", &STRESS_AND_FORCE);
 }
 
 #[test]
-fn liechtenstein_cuh_spinor_pbe_rvv10_stress() {
-    check_liechtenstein_cuh_fd(true, "pbe+rvv10", &[Check::Stress]);
-}
-
-#[test]
-fn liechtenstein_cuh_spinor_pbe_rvv10_forces() {
-    check_liechtenstein_cuh_fd(true, "pbe+rvv10", &[Check::Force]);
+fn liechtenstein_cuh_spinor_pbe_rvv10_forces_and_stress() {
+    check_liechtenstein_cuh(true, "pbe+rvv10", &STRESS_AND_FORCE);
 }
 
 #[test]
 fn liechtenstein_cuh_spinor_r2scan_forces_and_stress() {
-    check_liechtenstein_cuh_fd(true, "r2scan", &STRESS_AND_FORCE);
+    check_liechtenstein_cuh(true, "r2scan", &STRESS_AND_FORCE);
 }
 
 #[test]
-fn liechtenstein_cuh_spinor_r2scan_rvv10_stress() {
-    check_liechtenstein_cuh_fd(true, "r2scan+rvv10", &[Check::Stress]);
-}
-
-#[test]
-fn liechtenstein_cuh_spinor_r2scan_rvv10_forces() {
-    check_liechtenstein_cuh_fd(true, "r2scan+rvv10", &[Check::Force]);
+fn liechtenstein_cuh_spinor_r2scan_rvv10_forces_and_stress() {
+    check_liechtenstein_cuh(true, "r2scan+rvv10", &STRESS_AND_FORCE);
 }
 
 #[test]

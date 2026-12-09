@@ -15,6 +15,10 @@ memory budget is the caller's, which reserves the bytes of a request before it c
 - Every kernel waits for its command to complete (`waitUntilCompleted`, or a synchronous graph
   run) and drops its buffers before it returns, so no device buffer outlives the borrow of the
   host array it wraps.
+- The device keeps no memory between calls: a staging buffer (a copy of a plain slice, the output
+  of a graph) is made for its call and freed when the call returns, so the caller's reservation of
+  `staging_bytes` for each buffer a request stages, held while the call runs, is every byte the
+  device holds. A `Shared` array is wrapped, not staged.
 - A request is checked before it is encoded: extents positive, products fit `usize`, every host
   array at least as long as the extent the request declares. A request the device cannot take
   (`supports_gemm`, `fft3_plan` returning `None`) is decided by shape alone and is run by the
@@ -30,6 +34,12 @@ Apple silicon), zero-initialized, owned and freed by Rust (`Layout` kept for `de
 buffer over it is made with `newBufferWithBytesNoCopy` with no deallocator; the memory stays valid
 because the buffer is dropped before the kernel returns. `Plain` is sealed to numbers whose
 all-zero bytes are the value zero (`f32`, `f64`, `u32`, `u64`, `Complex32`, `Complex64`).
+
+`as_slice` and `as_mut_slice` view the `len` zeroed-then-written numbers behind the pointer, with
+`&self`/`&mut self` giving the usual shared/exclusive access. `unsafe impl Send/Sync for Shared<T>`
+rests on exclusive ownership of the allocation, as for `Vec<T>`, and on `Plain` being `Send + Sync`.
+Callers above this crate (`mandacaru-math`'s page-aligned solver arrays) hold a `Shared` with no
+`unsafe` of their own.
 
 ## Kernels
 

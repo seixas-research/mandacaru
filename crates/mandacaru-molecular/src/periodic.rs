@@ -903,8 +903,9 @@ pub(super) fn build(
 
 impl MolecularIntegrals {
     /// The Born-von Karman supercell Hamiltonian of the Gamma-centered `mesh` of `primitive`,
-    /// on the commensurate periodic grid of `spacing` (Bohr). Float64 only: the orbital stack is
-    /// image-summed once, and the float32 path re-evaluates single orbitals.
+    /// on the commensurate periodic grid of `spacing` (Bohr). The orbital stack is image-summed
+    /// once in float64, the one-body matrices are contracted from it, and `precision` is the
+    /// precision it is stored in (float32 rows round it once).
     pub fn supercell(
         ctx: &Context,
         primitive: &Geometry,
@@ -914,16 +915,11 @@ impl MolecularIntegrals {
         cholesky: Option<f64>,
         precision: Precision,
     ) -> Result<Self> {
-        if precision != Precision::Float64 {
-            return Err(invalid(
-                "the periodic supercell Hamiltonian is built in float64 only: use precision='float64'",
-            ));
-        }
         ctx.run(|| {
             let (supercell, geometry) = Supercell::new(primitive, mesh)?;
             let grid = supercell.grid(&geometry, spacing)?;
             let basis = Basis::build(ctx, &geometry, basis_spec)?;
-            build(ctx, Arc::new(supercell), geometry, grid, basis, cholesky)
+            build(ctx, Arc::new(supercell), geometry, grid, basis, cholesky)?.stored_in(precision)
         })
     }
 }

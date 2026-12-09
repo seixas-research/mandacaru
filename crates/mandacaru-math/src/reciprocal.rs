@@ -215,28 +215,33 @@ pub fn norms(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<f64>> {
 /// `d |G| / d eps_ab = -G_a G_b / |G|` at each alias vector, and the mean norm's derivative is
 /// the mean of these at the SAME alias vectors (the operations stay those of the reference
 /// cell). `G = 0` contributes nothing.
-pub fn norm_strain(
+pub fn norm_strain<S: crate::Real>(
     ctx: &Context,
     grid: &SpatialGrid,
-    coefficient: &[f64],
-) -> Result<[[f64; 3]; 3]> {
+    coefficient: &[S],
+) -> Result<[[S; 3]; 3]> {
     if coefficient.len() != grid.index.points() {
         return Err(invalid("one strain weight per grid node"));
     }
-    finite(coefficient, "reciprocal norm weights")?;
-    let mut out = [[0.; 3]; 3];
+    if !coefficient.iter().all(|v| v.report().is_finite()) {
+        return Err(invalid(
+            "reciprocal norm weights must contain only finite values",
+        ));
+    }
+    let mut out = [[S::ZERO; 3]; 3];
     visit_norm_vectors(ctx, grid, &mut |at, vectors| {
         let weight = coefficient[at];
-        if weight == 0. {
+        if weight == S::ZERO {
             return;
         }
         for g in vectors {
             let norm = g.norm();
             if norm > 0. {
-                let scale = -weight / (norm * vectors.len() as f64);
+                // The alias vectors are float64 geometry, rounded once into `S`.
+                let scale = -weight / (S::constant(norm) * S::constant(vectors.len() as f64));
                 for (a, row) in out.iter_mut().enumerate() {
                     for (b, entry) in row.iter_mut().enumerate() {
-                        *entry += scale * g[a] * g[b];
+                        *entry += scale * S::constant(g[a]) * S::constant(g[b]);
                     }
                 }
             }

@@ -11,6 +11,25 @@ use pyo3::{
     prelude::*,
 };
 pub(crate) type Array<'py, T> = Bound<'py, PyArrayDyn<T>>;
+/// A Hessian a caller passes in: a two-dimensional `float64` or `float32` array (the dtype a
+/// Hessian leaves a run of that precision in), copied row-major as `f64` (a `float32` widens
+/// exactly; the run rounds it once into its own type).
+pub(crate) fn hessian_in(hessian: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<f64>>> {
+    use numpy::PyReadonlyArray2;
+    hessian
+        .map(|h| {
+            if let Ok(a) = h.extract::<PyReadonlyArray2<'_, f64>>() {
+                return Ok(a.as_array().iter().copied().collect());
+            }
+            let a = h.extract::<PyReadonlyArray2<'_, f32>>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(
+                    "a Hessian is a two-dimensional float64 or float32 array",
+                )
+            })?;
+            Ok(a.as_array().iter().map(|&v| f64::from(v)).collect())
+        })
+        .transpose()
+}
 pub(crate) type NativeComplex = mandacaru_math::Complex64;
 pub(crate) fn error(error: Error) -> PyErr {
     match error {

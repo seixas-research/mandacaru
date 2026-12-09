@@ -8,22 +8,26 @@
 //! Pauli channels of the potential, the spin-orbit projections stay in the scalar frame.
 use super::{ProjectionTable, StrainSetup};
 use crate::{
-    gradient::spin_orbit::operator, gradient::spinor::doubled, gradient::spinor::doubled_layout,
-    gradient::Layout, gradient::SpinOrbit, invalid, setup::provider::Operators,
+    gradient::matrix_at, gradient::spin_orbit::operator, gradient::spinor::doubled,
+    gradient::spinor::doubled_layout, gradient::Layout, gradient::Matrix as Block,
+    gradient::SpinOrbit, invalid, real::PeriodicReal, setup::provider::Operators,
     setup::pulay::Matrix, setup::spheres::Projector, setup::spin_orbit::labels,
 };
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{Error, Real, Result};
 use std::collections::BTreeMap;
 
 /// The spin-orbit union projectors of every atom and the operator over them.
-pub(super) struct SpinOrbitData<'a> {
+pub(super) struct SpinOrbitData<'a, R: Real> {
     pub projectors: &'a [Projector],
-    pub operator: SpinOrbit,
+    pub operator: SpinOrbit<R>,
 }
 
 /// The layout and operators the contraction reads: the doubled frame for a spinor request, the
 /// scalar description itself otherwise.
-pub(super) fn frame_of(layout: Layout, operators: Operators) -> Result<(Layout, Operators)> {
+pub(super) fn frame_of<R: Real>(
+    layout: Layout,
+    operators: Operators<R>,
+) -> Result<(Layout, Operators<R>)> {
     if !layout.request.spinor {
         return Ok((layout, operators));
     }
@@ -35,9 +39,10 @@ pub(super) fn frame_of(layout: Layout, operators: Operators) -> Result<(Layout, 
     Ok((doubled_layout(&layout)?, operators))
 }
 
-impl<'a> StrainSetup<'a> {
-    /// `I2 x a` for a spinor, `a` itself otherwise.
-    pub(super) fn frame(&self, a: Matrix) -> Matrix {
+impl<'a, R: PeriodicReal> StrainSetup<'a, R> {
+    /// `I2 x a` for a spinor, `a` itself otherwise, from a float64 geometry matrix rounded once.
+    pub(super) fn frame(&self, a: Matrix) -> Block<R> {
+        let a = R::from_geometry(a);
         if self.layout.request.spinor {
             doubled(&a)
         } else {
@@ -74,7 +79,7 @@ impl<'a> StrainSetup<'a> {
             couplings,
             false,
         )?;
-        let b = operator(self.ctx, projectors.len(), &found)?;
+        let b = matrix_at::<R>(&operator(self.ctx, projectors.len(), &found)?);
         let owner = self.layout.row_owner[..self.functions].to_vec();
         let operator = SpinOrbit::new(
             b,
@@ -89,7 +94,7 @@ impl<'a> StrainSetup<'a> {
         Ok(self)
     }
 
-    pub(super) fn spin_orbit_data(&self) -> Result<&SpinOrbitData<'a>> {
+    pub(super) fn spin_orbit_data(&self) -> Result<&SpinOrbitData<'a, R>> {
         self.spin_orbit.as_ref().ok_or_else(|| {
             Error::Unsupported("this strain provider carries no spin-orbit projectors".into())
         })

@@ -2,8 +2,12 @@
 //! ([`FixedDensities`]): the grid parts (kinetic, external and overlap motion of the basis
 //! functions, the Hartree and compensation potentials of every Coulomb form) here, the sphere and
 //! projection parts in `molecular::paw::gradient::densities`.
+//!
+//! The molecule's contraction is carried out in the scalar of the calculation; the PAW-LCAO
+//! supercell's, whose engine is float64, is reached through the float64 entry points only.
 use super::{grid, nuclear_gradient};
 use crate::forces::Gradient;
+use crate::real::MolecularReal;
 use crate::{
     integrals::laplacian_of, invalid, variational_gradient::FixedDensities, MolecularIntegrals,
 };
@@ -17,37 +21,37 @@ use nalgebra::DMatrix;
 
 /// What one lane of the form loop holds: its block reader of the basis samples, the scratch of
 /// a block's products, the density of the form on the grid and a solver of its own.
-struct FormLane<'a> {
-    samples: SampleBlocks<'a>,
-    scratch: Buffer<f64>,
-    rho: Buffer<f64>,
-    poisson: Poisson,
+struct FormLane<'a, R: MolecularReal> {
+    samples: SampleBlocks<'a, R>,
+    scratch: Buffer<R>,
+    rho: Buffer<R>,
+    poisson: Poisson<R>,
 }
 
 /// What a form leaves for the ordered sums: its increment of the PAW terms, its potential on the
 /// grid (`lambda` included) and the matrix `G` of its action on the frame.
-struct FormResult {
-    increment: Increment,
-    potential: Vec<f64>,
-    g: DMatrix<f64>,
+struct FormResult<R: MolecularReal> {
+    increment: Increment<R>,
+    potential: Vec<R>,
+    g: DMatrix<R>,
 }
 
 /// `rows[k] += weights[k] * action[k]`: one frame orbital's row of a form's action on a block of
 /// points, added to the sum over the forms (the one expression of the serial and the lane route).
-fn accumulate(rows: &mut [f64], weights: &[f64], action: &[f64]) {
+fn accumulate<R: MolecularReal>(rows: &mut [R], weights: &[R], action: &[R]) {
     for ((t, w), a) in rows.iter_mut().zip(weights).zip(action) {
-        *t += w * a;
+        *t += *w * *a;
     }
 }
 
 /// `out[..width, ..] = chi[..width, ..] right` for a block of `width` grid points held in the
 /// first rows of columns of stride `stride` (`chi` and `out` both), by the threaded product.
-fn block_product(
-    chi: &[f64],
+fn block_product<R: MolecularReal>(
+    chi: &[R],
     stride: usize,
     width: usize,
-    right: &DMatrix<f64>,
-    out: &mut [f64],
+    right: &DMatrix<R>,
+    out: &mut [R],
 ) -> Result<()> {
     multiply(
         MatrixRef {
@@ -68,25 +72,27 @@ fn block_product(
             columns: right.ncols(),
             leading: stride,
         },
-        1.,
-        0.,
+        R::ONE,
+        R::ZERO,
     )
 }
 
 /// Eigen-decomposition of a symmetric matrix into pseudo-orbitals: `weight` (or `w_weight`) the
-/// eigenvalue, those below `1e-14` of the largest dropped.
-fn pseudo(matrix: &DMatrix<f64>, energy_role: bool) -> Result<Vec<Occupied>> {
-    let (values, vectors) = real_eigen((matrix + matrix.transpose()) * 0.5)?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+/// eigenvalue, those below `1e-14` of the largest dropped (forty-five rounding units where the
+/// scalar's own unit is wider than that).
+fn pseudo<R: MolecularReal>(matrix: &DMatrix<R>, energy_role: bool) -> Result<Vec<Occupied<R>>> {
+    let (values, vectors) = real_eigen((matrix + matrix.transpose()) * R::constant(0.5))?;
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let floor = R::constant(1e-14).larger(R::EPS * R::constant(45.));
     Ok(values
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.abs() > 1e-14 * largest)
+        .filter(|(_, v)| v.mag() > floor * largest)
         .map(|(j, &v)| Occupied {
             spin: 0,
-            weight: if energy_role { 0. } else { v },
-            energy: 0.,
-            w_weight: if energy_role { v } else { 0. },
+            weight: if energy_role { R::ZERO } else { v },
+            energy: R::ZERO,
+            w_weight: if energy_role { v } else { R::ZERO },
             ao: vectors.column(j).iter().copied().collect(),
         })
         .collect())
@@ -103,25 +109,26 @@ const ORBITAL_BLOCK: usize = 8;
 /// (`O(atoms m^2 + multipoles m^2)` numbers, no array on the grid). A route that contracts many
 /// densities of one model at one geometry (the device force) prepares once and applies per
 /// density; applied to another model or geometry it is refused by name.
-pub struct PreparedFixedDensity {
+pub struct PreparedFixedDensity<R: MolecularReal = f64> {
     /// Molecular PAW-LCAO prepared terms (`None` for a PAW-LCAO supercell).
-    terms: Option<PreparedTerms>,
+    terms: Option<PreparedTerms<R>>,
     /// PAW-LCAO supercell prepared crystal data (`None` for a molecule).
     supercell: Option<crate::periodic::paw::PreparedSupercell>,
 }
 
-impl PreparedFixedDensity {
+impl<R: MolecularReal> PreparedFixedDensity<R> {
     /// The bytes held now (the parts built by the densities applied so far).
     pub fn bytes(&self) -> usize {
         self.terms.as_ref().map_or(0, PreparedTerms::bytes)
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// `sum D_ab d<chi_a|v|chi_b>/dR` from the motion of the basis functions through the fixed
     /// grid function `v` (Hartree per Bohr, three per atom): the basis-motion derivative of a
-    /// one-body grid operator, the same contraction as the external potential's.
-    pub(crate) fn grid_operator_gradient(&self, d: &DMatrix<f64>, v: &[f64]) -> Result<Vec<f64>> {
+    /// one-body grid operator, the same contraction as the external potential's. The function
+    /// is tabulated in float64 and rounded where it meets the orbitals; the contraction is `R`.
+    pub(crate) fn grid_operator_gradient(&self, d: &DMatrix<R>, v: &[f64]) -> Result<Vec<R>> {
         let n = self.grid.index.points();
         if d.shape() != (self.m(), self.m()) || v.len() != n {
             return Err(invalid(
@@ -131,7 +138,7 @@ impl MolecularIntegrals {
         self.context.run(|| {
             let occupied = pseudo(d, false)?;
             let psi = self.on_grid(&occupied)?;
-            let zeros = self.context.allocate::<f64>(n)?;
+            let zeros = self.context.allocate::<R>(n)?;
             let points = grid::points(self)?;
             Ok(grid::contract_combined(
                 self,
@@ -151,31 +158,9 @@ impl MolecularIntegrals {
             .external)
         })
     }
+}
 
-    /// What [`Self::fixed_density_gradient_prepared`] takes from the model and the geometry.
-    pub fn prepare_fixed_density(&self) -> Result<PreparedFixedDensity> {
-        if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
-            return Ok(PreparedFixedDensity {
-                terms: None,
-                supercell: Some(crate::periodic::paw::PreparedSupercell::new(self)?),
-            });
-        }
-        let setup = self.paw_setup.as_ref().ok_or_else(|| {
-            invalid("the analytic variational force needs a PAW-LCAO setup; the all-electron basis has none")
-        })?;
-        Ok(PreparedFixedDensity {
-            terms: Some(self.context.run(|| setup.prepare_terms(self))?),
-            supercell: None,
-        })
-    }
-
-    /// `d/dR [sum P h + 1/2 sum_k lambda_k B(X_k, X_k) - (W . S)] + d E_nn / dR` at fixed raw-AO
-    /// densities, Hartree per Bohr: the explicit derivative of the PAW-LCAO Hartree-Fock model's
-    /// energy of these densities, the overlap term `-tr[W dS]` included.
-    pub fn fixed_density_gradient(&self, densities: &FixedDensities) -> Result<Gradient> {
-        self.fixed_density_gradient_prepared(&self.prepare_fixed_density()?, densities)
-    }
-
+impl MolecularIntegrals {
     /// Analytic crystal stress per primitive cell at fixed raw-AO densities on a PAW-LCAO
     /// supercell.
     pub fn fixed_density_stress(
@@ -205,11 +190,13 @@ impl MolecularIntegrals {
     }
 
     /// The derivative (three per atom, Hartree per Bohr) of the energy-weighted density's own
-    /// term of [`Self::fixed_density_gradient`], `-tr[W dS]` (the grid Pulay term and the
-    /// projector overlap term of `weighted`): the gradient is affine in the densities, so this is
-    /// the gradient of `weighted` alone less that of the zero densities (the nuclear repulsion),
-    /// taken from the two named terms rather than as a difference of two gradients.
-    pub(crate) fn weighted_density_gradient(&self, weighted: &DMatrix<f64>) -> Result<Vec<f64>> {
+    /// term of [`Self::fixed_density_gradient`] on a PAW-LCAO supercell, whose engine names no
+    /// terms: its zero-density gradient is the ion-ion part, which the difference of the gradient
+    /// of `weighted` and the gradient of the zero densities removes.
+    pub(crate) fn supercell_weighted_density_gradient(
+        &self,
+        weighted: &DMatrix<f64>,
+    ) -> Result<Vec<f64>> {
         let m = self.m();
         let only = |weighted: DMatrix<f64>| FixedDensities {
             one: DMatrix::zeros(m, m),
@@ -218,64 +205,74 @@ impl MolecularIntegrals {
             two: Vec::new(),
             cluster_frame: None,
         };
+        let (moved, rest) = if self.has_spin_orbit() {
+            let zero_so = DMatrix::<mandacaru_math::C64>::zeros(2 * m, 2 * m);
+            (
+                crate::periodic::paw::spinor_fixed_density_gradient(
+                    self,
+                    &only(weighted.clone()),
+                    &zero_so,
+                )?,
+                crate::periodic::paw::spinor_fixed_density_gradient(
+                    self,
+                    &only(DMatrix::zeros(m, m)),
+                    &zero_so,
+                )?,
+            )
+        } else {
+            (
+                self.fixed_density_gradient(&only(weighted.clone()))?,
+                self.fixed_density_gradient(&only(DMatrix::zeros(m, m)))?,
+            )
+        };
+        Ok(moved
+            .total
+            .as_slice()
+            .iter()
+            .zip(rest.total.as_slice())
+            .map(|(moved, rest)| moved - rest)
+            .collect())
+    }
+}
+
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// What [`Self::fixed_density_gradient_prepared`] takes from the model and the geometry.
+    pub fn prepare_fixed_density(&self) -> Result<PreparedFixedDensity<R>> {
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
-            // The supercell's engine names no terms; its zero-density gradient is the ion-ion part.
-            let (moved, rest) = if self.has_spin_orbit() {
-                let zero_so = DMatrix::<mandacaru_math::C64>::zeros(2 * m, 2 * m);
-                (
-                    crate::periodic::paw::spinor_fixed_density_gradient(
-                        self,
-                        &only(weighted.clone()),
-                        &zero_so,
-                    )?,
-                    crate::periodic::paw::spinor_fixed_density_gradient(
-                        self,
-                        &only(DMatrix::zeros(m, m)),
-                        &zero_so,
-                    )?,
-                )
-            } else {
-                (
-                    self.fixed_density_gradient(&only(weighted.clone()))?,
-                    self.fixed_density_gradient(&only(DMatrix::zeros(m, m)))?,
-                )
-            };
-            return Ok(moved
-                .total
-                .as_slice()
-                .iter()
-                .zip(rest.total.as_slice())
-                .map(|(moved, rest)| moved - rest)
-                .collect());
+            return Ok(PreparedFixedDensity {
+                terms: None,
+                supercell: Some(R::prepare_supercell(self)?),
+            });
         }
-        let moved = self.fixed_density_gradient(&only(weighted.clone()))?;
-        let mut out = vec![0.; 3 * self.geometry.numbers().len()];
-        for (name, values) in &moved.terms {
-            if matches!(*name, "pulay_grid/basis" | "pulay_projector/projection") {
-                for (o, v) in out.iter_mut().zip(values.as_slice()) {
-                    *o += v;
-                }
-            }
-        }
-        Ok(out)
+        Ok(PreparedFixedDensity {
+            terms: Some(self.prepare_molecule_terms()?),
+            supercell: None,
+        })
+    }
+
+    /// `d/dR [sum P h + 1/2 sum_k lambda_k B(X_k, X_k) - (W . S)] + d E_nn / dR` at fixed raw-AO
+    /// densities, Hartree per Bohr: the explicit derivative of the PAW-LCAO Hartree-Fock model's
+    /// energy of these densities, the overlap term `-tr[W dS]` included, in the scalar of the
+    /// calculation (the molecule's contraction is the scalar's own; the supercell's crosses
+    /// [`MolecularReal::supercell_fixed_density_gradient`]).
+    pub fn fixed_density_gradient(&self, densities: &FixedDensities<R>) -> Result<Gradient<R>> {
+        self.fixed_density_gradient_prepared(&self.prepare_fixed_density()?, densities)
     }
 
     /// [`Self::fixed_density_gradient`] with the model- and geometry-dependent part prepared once
     /// ([`Self::prepare_fixed_density`]); `prepared` of another model or geometry is refused.
     pub fn fixed_density_gradient_prepared(
         &self,
-        prepared: &PreparedFixedDensity,
-        densities: &FixedDensities,
-    ) -> Result<Gradient> {
+        prepared: &PreparedFixedDensity<R>,
+        densities: &FixedDensities<R>,
+    ) -> Result<Gradient<R>> {
         if let Some(supercell) = prepared.supercell.as_ref() {
             if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
                 return Err(invalid(
                     "a prepared fixed-density gradient belongs to another model: prepare it again for this one",
                 ));
             }
-            return crate::periodic::paw::fixed_density_gradient_prepared(
-                self, supercell, densities,
-            );
+            return R::supercell_fixed_density_gradient(self, supercell, densities);
         }
         let Some(held) = prepared.terms.as_ref() else {
             return Err(invalid(
@@ -287,6 +284,59 @@ impl MolecularIntegrals {
                 "a prepared fixed-density gradient belongs to another model: prepare it again for this one",
             ));
         }
+        self.molecule_fixed_density_gradient(held, densities)
+    }
+
+    /// The model- and geometry-dependent part of the molecule's fixed-density gradient.
+    pub(crate) fn prepare_molecule_terms(&self) -> Result<PreparedTerms<R>> {
+        let setup = self.paw_setup.as_ref().ok_or_else(|| {
+            invalid("the analytic variational force needs a PAW-LCAO setup; the all-electron basis has none")
+        })?;
+        self.context.run(|| setup.prepare_terms(self))
+    }
+
+    /// The derivative (three per atom, Hartree per Bohr) of the energy-weighted density's own
+    /// term of [`MolecularIntegrals::fixed_density_gradient`], `-tr[W dS]` (the grid Pulay term
+    /// and the projector overlap term of `weighted`): the gradient is affine in the densities, so
+    /// this is the gradient of `weighted` alone less that of the zero densities (the nuclear
+    /// repulsion), taken from the two named terms rather than as a difference of two gradients.
+    /// The PAW-LCAO supercell's is the float64 engine's
+    /// ([`MolecularReal::supercell_weighted_density_gradient`]).
+    pub(crate) fn weighted_density_gradient(&self, weighted: &DMatrix<R>) -> Result<Vec<R>> {
+        if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
+            return R::supercell_weighted_density_gradient(self, weighted);
+        }
+        let m = self.m();
+        let held = self.prepare_molecule_terms()?;
+        let moved = self.molecule_fixed_density_gradient(
+            &held,
+            &FixedDensities {
+                one: DMatrix::zeros(m, m),
+                weighted: weighted.clone(),
+                frame: DMatrix::zeros(m, 0),
+                two: Vec::new(),
+                cluster_frame: None,
+            },
+        )?;
+        let mut out = vec![R::ZERO; 3 * self.geometry.numbers().len()];
+        for (name, values) in &moved.terms {
+            if matches!(*name, "pulay_grid/basis" | "pulay_projector/projection") {
+                for (o, v) in out.iter_mut().zip(values.as_slice()) {
+                    *o += *v;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The fixed-density gradient of the PAW-LCAO molecule, in the scalar of the calculation:
+    /// the orbitals, the grid fields, the actions and the sums are `R`; the setup's tables are
+    /// the float64 tables rounded once where they meet the densities.
+    pub(crate) fn molecule_fixed_density_gradient(
+        &self,
+        held: &PreparedTerms<R>,
+        densities: &FixedDensities<R>,
+    ) -> Result<Gradient<R>> {
         let setup = self.paw_setup.as_ref().ok_or_else(|| {
             invalid("the analytic variational force needs a PAW-LCAO setup; the all-electron basis has none")
         })?;
@@ -306,6 +356,7 @@ impl MolecularIntegrals {
         {
             return Err(invalid("fixed densities must match the basis"));
         }
+        let word = std::mem::size_of::<R>();
         self.context.run(|| {
             let ctx = &self.context;
             let n = self.grid.index.points();
@@ -317,29 +368,29 @@ impl MolecularIntegrals {
             let _memory = ctx.reserve(product(&[
                 2 * ORBITAL_BLOCK.min(nocc.max(1)) + r + 8,
                 n,
-                8,
+                word,
             ])?)?;
-            let mut rho_one = ctx.allocate::<f64>(n)?;
-            let zeros = ctx.allocate::<f64>(n)?;
+            let mut rho_one = ctx.allocate::<R>(n)?;
+            let zeros = ctx.allocate::<R>(n)?;
             let blocks_stage = ctx.stage("fixed density orbital blocks");
             let points = grid::points(self)?;
             // The pseudo-orbitals in blocks: their kinetic, external and Pulay contractions are sums
             // over orbitals, so one block's grid values and kinetic rows are all that is held.
-            let mut kinetic_total = vec![0.; 3 * atoms];
-            let mut external_total = vec![0.; 3 * atoms];
-            let mut pulay_total = vec![0.; 3 * atoms];
+            let mut kinetic_total = vec![R::ZERO; 3 * atoms];
+            let mut external_total = vec![R::ZERO; 3 * atoms];
+            let mut pulay_total = vec![R::ZERO; 3 * atoms];
             for first in (0..nocc).step_by(ORBITAL_BLOCK) {
                 let block = &occupied[first..(first + ORBITAL_BLOCK).min(nocc)];
                 let psi = self.on_grid(block)?;
-                let mut kinetic = ctx.allocate::<f64>(product(&[block.len(), n])?)?;
+                let mut kinetic = ctx.allocate::<R>(product(&[block.len(), n])?)?;
                 for (i, o) in block.iter().enumerate().take(count.saturating_sub(first)) {
                     let row = &psi.as_slice()[i * n..(i + 1) * n];
                     for (x, p) in rho_one.as_mut_slice().iter_mut().zip(row) {
-                        *x += o.weight * p * p;
+                        *x += o.weight * *p * *p;
                     }
                     let lap = laplacian_of(ctx, &self.grid, &self.kinetic_method, row)?;
                     for (k, v) in lap.as_slice().iter().enumerate() {
-                        kinetic.as_mut_slice()[i * n + k] = -0.5 * v;
+                        kinetic.as_mut_slice()[i * n + k] = R::constant(-0.5) * *v;
                     }
                 }
                 let combined = grid::contract_combined(
@@ -363,13 +414,13 @@ impl MolecularIntegrals {
                     (&mut pulay_total, Some(combined.pulay.as_slice())),
                 ] {
                     for (t, v) in total.iter_mut().zip(part.unwrap_or(&[])) {
-                        *t += v;
+                        *t += *v;
                     }
                 }
             }
             drop(zeros);
             drop(blocks_stage);
-            let mut terms: Vec<(&'static str, Vec<f64>)> = vec![
+            let mut terms: Vec<(&'static str, Vec<R>)> = vec![
                 ("kinetic/basis", kinetic_total),
                 ("external/basis", external_total),
                 ("pulay_grid/basis", pulay_total),
@@ -380,12 +431,12 @@ impl MolecularIntegrals {
             // A form is `S = sym(U V^T)` over the frame `F`: its density is
             // `rho(i) = sum_ab X_ab chi_a(i) chi_b(i)` with `X = F S F^T` (the form's atomic-orbital
             // matrix) and its action on frame orbital `p` is `U(i) sum_b chi_b(i) G_bp`, `G = F S`.
-            let frame: Vec<Occupied> = (0..r)
+            let frame: Vec<Occupied<R>> = (0..r)
                 .map(|p| Occupied {
                     spin: 0,
-                    weight: 1.,
-                    energy: 0.,
-                    w_weight: 0.,
+                    weight: R::ONE,
+                    energy: R::ZERO,
+                    w_weight: R::ZERO,
                     ao: densities.frame.column(p).iter().copied().collect(),
                 })
                 .collect();
@@ -400,11 +451,11 @@ impl MolecularIntegrals {
             )?;
             drop(stage);
             // tau_p = sum_k lambda_k U_k sum_q x_pq phi_q, U_k = V_H[rho_k] + the compensation potential.
-            let mut tau = ctx.allocate::<f64>(product(&[r.max(1), n])?)?;
-            let stride = n.min(SampleBlocks::BLOCK);
+            let mut tau = ctx.allocate::<R>(product(&[r.max(1), n])?)?;
+            let stride = n.min(SampleBlocks::<f64>::BLOCK);
             let blocks = n.div_ceil(stride.max(1));
             let stage = ctx.stage("fixed density forms");
-            let solver = Poisson::isolated(ctx, &self.grid)?;
+            let solver = Poisson::<R>::isolated(ctx, &self.grid)?;
             // A form's density, solve and potential are one serial computation that reads the
             // shared terms and changes none, so the forms of a window run side by side, one per
             // lane. Their sums are then formed in the order of the forms, as the serial loop
@@ -414,20 +465,20 @@ impl MolecularIntegrals {
             // products, the frame action, the increment of the PAW terms); a window holds the
             // forms' results (potential, frame action and increment). The lanes are cut so that
             // the lanes, with their transients, fill at most half of what is free.
-            let task = product(&[6 * m * m + 4 * m * r + 3 * r * r, 8])?
+            let task = product(&[6 * m * m + 4 * m * r + 3 * r * r, word])?
                 .saturating_add(paw.increment_bytes());
             let held_lane = [
                 solver.fork_bytes(),
-                product(&[m, stride, 8])?,
-                product(&[stride, m.max(r).max(1), 8])?,
-                product(&[n, 8])?,
+                product(&[m, stride, word])?,
+                product(&[stride, m.max(r).max(1), word])?,
+                product(&[n, word])?,
                 task,
             ]
             .iter()
             .fold(0usize, |a, b| a.saturating_add(*b));
             let held_slot = [
-                product(&[n, 8])?,
-                product(&[m, r, 8])?,
+                product(&[n, word])?,
+                product(&[m, r, word])?,
                 paw.increment_bytes(),
             ]
             .iter()
@@ -463,14 +514,14 @@ impl MolecularIntegrals {
                 .into_iter()
                 .map(|poisson| {
                     Ok(FormLane {
-                        samples: SampleBlocks::new(ctx, &self.samples, m, n)?,
-                        scratch: ctx.allocate::<f64>(product(&[stride, m.max(r).max(1)])?)?,
-                        rho: ctx.allocate::<f64>(n)?,
+                        samples: SampleBlocks::<R>::new_in(ctx, &self.samples, m, n)?,
+                        scratch: ctx.allocate::<R>(product(&[stride, m.max(r).max(1)])?)?,
+                        rho: ctx.allocate::<R>(n)?,
                         poisson,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let held_part = product(&[r.max(1), stride, 8])?;
+            let held_part = product(&[r.max(1), stride, word])?;
             let batch = if serial {
                 1
             } else {
@@ -480,7 +531,7 @@ impl MolecularIntegrals {
                     .max(1)
             };
             let window_bytes = ctx.reserve(if serial {
-                product(&[n, 8])?
+                product(&[n, word])?
             } else {
                 [
                     product(&[window, held_slot])?,
@@ -508,24 +559,24 @@ impl MolecularIntegrals {
                             lane.scratch.as_mut_slice(),
                         )?;
                         let block = &mut lane.rho.as_mut_slice()[start..start + width];
-                        block.fill(0.);
+                        block.fill(R::ZERO);
                         for a in 0..m {
                             let y = &lane.scratch.as_slice()[a * width_of..a * width_of + width];
                             let chi = &lane.samples.values()[a * width_of..a * width_of + width];
                             for ((x, y), c) in block.iter_mut().zip(y).zip(chi) {
-                                *x += y * c;
+                                *x += *y * *c;
                             }
                         }
                     }
                     let increment = paw.increment(form.lambda, &prepared, lane.rho.as_slice());
                     lane.poisson.solve_real_in_place(lane.rho.as_mut_slice())?;
-                    let mut potential = vec![0.; n];
+                    let mut potential = vec![R::ZERO; n];
                     paw.compensation_into(&prepared, &mut potential);
                     for (u, hartree) in potential.iter_mut().zip(lane.rho.as_slice()) {
-                        *u = form.lambda * (hartree + *u);
+                        *u = form.lambda * (*hartree + *u);
                     }
                     let s = &form.u * form.v.transpose();
-                    let g = &densities.frame * ((&s + s.transpose()) * 0.5);
+                    let g = &densities.frame * ((&s + s.transpose()) * R::constant(0.5));
                     Ok(FormResult {
                         increment,
                         potential,
@@ -573,7 +624,7 @@ impl MolecularIntegrals {
                         let start = (first + t) * stride;
                         let width = lane.samples.load(start)?;
                         // `tau` is `n x r` column-major: orbital `p` is one row of the `r x n` action.
-                        let mut part = vec![0.; r * width];
+                        let mut part = vec![R::ZERO; r * width];
                         for p in 0..r {
                             part[p * width..(p + 1) * width].copy_from_slice(
                                 &tau.as_slice()[p * n + start..p * n + start + width],
@@ -624,17 +675,23 @@ impl MolecularIntegrals {
             for part in contributions {
                 terms.push((part.name, part.gradient));
             }
-            terms.push(("nuclear/ion_ion", nuclear_gradient(self, corrections)));
+            terms.push((
+                "nuclear/ion_ion",
+                nuclear_gradient(self, corrections)
+                    .into_iter()
+                    .map(R::constant)
+                    .collect(),
+            ));
             if let Some(values) = &densities.cluster_frame {
                 terms.push(("frame/cluster", values.clone()));
             }
-            let mut total = ctx.allocate::<f64>(3 * atoms)?;
+            let mut total = ctx.allocate::<R>(3 * atoms)?;
             let mut named = Vec::new();
             for (name, values) in terms {
                 for (t, v) in total.as_mut_slice().iter_mut().zip(&values) {
-                    *t += v;
+                    *t += *v;
                 }
-                let mut buffer = ctx.allocate::<f64>(3 * atoms)?;
+                let mut buffer = ctx.allocate::<R>(3 * atoms)?;
                 buffer.as_mut_slice().copy_from_slice(&values);
                 named.push((name, buffer));
             }

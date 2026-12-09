@@ -30,7 +30,7 @@ use mandacaru_math::{
     storage::{ComplexSamples, Precision},
     Context, Error, Result, C64,
 };
-use nalgebra::DMatrix;
+use nalgebra::{Complex, DMatrix};
 use std::collections::HashMap;
 
 /// Where the blocks of a listed point come from.
@@ -328,21 +328,25 @@ impl Conjugation {
     /// whose block is its own conjugate, gives itself. Every moment of the compensation charge
     /// is linear in this matrix, so the moments `q_{L,-M} = (-1)^M conj(q_{LM})` of the
     /// conjugate partner follow from it without a rule of their own.
-    pub fn completed(&self, projected: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+    pub fn completed<R: mandacaru_math::Real>(
+        &self,
+        projected: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
         let p = self.projectors.len();
         if projected.shape() != (p, p) {
             return Err(invalid(
                 "a projector-space block has one row and one column per projector",
             ));
         }
+        let half = R::constant(0.5);
         Ok(DMatrix::from_fn(p, p, |i, j| {
             let ((a, si), (b, sj)) = (self.projectors[i], self.projectors[j]);
-            (projected[(i, j)] + projected[(a, b)].conj() * (si * sj)) * 0.5
+            (projected[(i, j)] + projected[(a, b)].conj() * R::constant(si * sj)) * half
         }))
     }
 
     /// The Bloch samples at `-k` of the samples `psi` at `k` (`functions x grid points`, row
-    /// major), resident or archived as the source is. Float32 samples are refused.
+    /// major), resident or archived as the source is, in the source's precision.
     pub fn samples(&self, ctx: &Context, psi: &ComplexSamples) -> Result<ComplexSamples> {
         let rows = self.functions.len();
         if rows == 0 || psi.len() % rows != 0 {
@@ -351,6 +355,29 @@ impl Conjugation {
             ));
         }
         let points = psi.len() / rows;
+        if matches!(
+            psi,
+            ComplexSamples::Float32(_) | ComplexSamples::ArchivedFloat32(_)
+        ) {
+            let mut out = ctx.allocate::<Complex<f32>>(rows * points)?;
+            let mut scratch = ctx.allocate::<Complex<f32>>(points)?;
+            for (row, (from, s)) in self.functions.iter().enumerate() {
+                let source = psi.slice_c32(from * points, scratch.as_mut_slice())?;
+                let sign = *s as f32;
+                for (to, value) in out.as_mut_slice()[row * points..(row + 1) * points]
+                    .iter_mut()
+                    .zip(source)
+                {
+                    *to = value.conj() * sign;
+                }
+            }
+            let out = ComplexSamples::Float32(out);
+            return if psi.archived() {
+                out.into_archived(ctx)
+            } else {
+                Ok(out)
+            };
+        }
         let mut out = ctx.allocate::<C64>(rows * points)?;
         let mut scratch = ctx.allocate::<C64>(points)?;
         for (row, (from, s)) in self.functions.iter().enumerate() {
@@ -362,14 +389,10 @@ impl Conjugation {
                 *to = value.conj() * *s;
             }
         }
-        match psi {
-            ComplexSamples::Float64(_) => Ok(ComplexSamples::Float64(out)),
-            ComplexSamples::ArchivedFloat64(_) => {
-                ComplexSamples::archived_copy(ctx, out.as_slice(), Precision::Float64)
-            }
-            _ => Err(Error::Unsupported(
-                "the conjugate of float32 Bloch samples is not formed".into(),
-            )),
+        if psi.archived() {
+            ComplexSamples::archived_copy(ctx, out.as_slice(), Precision::Float64)
+        } else {
+            Ok(ComplexSamples::Float64(out))
         }
     }
 

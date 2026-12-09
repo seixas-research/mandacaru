@@ -42,72 +42,74 @@ mod pass;
 mod sphere;
 
 use super::{
+    real::PeriodicReal,
     screened_augmentation::Augmentation,
     screened_exchange::{ExxDivTreatment, Screening},
     Crystal,
 };
-use mandacaru_math::{storage::MatrixSource, Buffer, Result, C64};
+use mandacaru_math::{archive::Scalar, storage::MatrixSource, Buffer, Real, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 pub use chain::{projection_forces, ProjectionForces};
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// How the basis functions of the grid pair move with their atoms.
 /// `Sync`: the target points of the exchange derivative run on the k-point lanes, which share it.
-pub trait Motion: Sync {
+pub trait Motion<R: Real = f64>: Sync {
     /// The atom each basis function belongs to.
     fn owner(&self) -> &[usize];
     /// `d chi_mu(k) / d c_mu^axis` at mesh point `k`: the derivative of the Bloch sums (the
     /// samples `Crystal` stores, phase included) with respect to the center of the function,
     /// i.e. minus the Cartesian derivative. Three arrays of `m x N`, function-major.
-    fn center_derivative(&self, c: &Crystal, k: usize) -> Result<[Buffer<C64>; 3]>;
+    fn center_derivative(&self, c: &Crystal<R>, k: usize) -> Result<[Buffer<Complex<R>>; 3]>;
 }
 
 /// `dE_x/dR` at fixed occupied states, term by term (atomic units; derivatives, not forces).
-pub struct Gradient {
+pub struct Gradient<R: Real = f64> {
     /// The grid-plus-compensation exchange energy these terms differentiate: equal to the
     /// exchange energy of the augmented build minus the one-center energy.
-    pub energy: f64,
+    pub energy: R,
     /// The one-center energy `E_oc[P]` (its derivative is [`Gradient::sphere`]).
-    pub one_center_energy: f64,
+    pub one_center_energy: R,
     /// Per atom: the phase of its compensation shapes.
-    pub phase: Vec<[f64; 3]>,
+    pub phase: Vec<[R; 3]>,
     /// Per atom: its basis functions moving in the grid pair; `None` without a [`Motion`].
-    pub functions: Option<Functions>,
+    pub functions: Option<Functions<R>>,
     /// `Z` per (spin, k), `spin * nk + k`, `p x m`: the response of the compensation moments to
     /// the projections.
-    pub compensation: Vec<Matrix>,
+    pub compensation: Vec<Matrix<R>>,
     /// The same for the one-center terms (`-a w_k O C^+ D`).
-    pub sphere: Vec<Matrix>,
+    pub sphere: Vec<Matrix<R>>,
     /// The terms above split by the spin component of the pair rows that produced them (one
     /// entry, or two for a spinor): `phase`, `functions` and `compensation` are their sums. The
     /// split is how a test builds a wrong variant (a component dropped or mislabeled) from the
     /// production pieces.
-    pub components: Vec<Component>,
+    pub components: Vec<Component<R>>,
 }
 
 /// What the pair rows of ONE spin component contribute (a row `(sigma, mu)` of a spinor belongs to
 /// component `sigma`; a scalar crystal has the single component 0).
-pub struct Component {
-    pub phase: Vec<[f64; 3]>,
+pub struct Component<R: Real = f64> {
+    pub phase: Vec<[R; 3]>,
     /// Per atom: the bra functions of the rows of this component moving.
-    pub bra: Vec<[f64; 3]>,
+    pub bra: Vec<[R; 3]>,
     /// Per atom: the ket functions (the state's own component) moving.
-    pub ket: Vec<[f64; 3]>,
+    pub ket: Vec<[R; 3]>,
     /// `Z` per (spin, k), `p x m`: this component's part of the response of the compensation moments.
-    pub compensation: Vec<Matrix>,
+    pub compensation: Vec<Matrix<R>>,
 }
 
 /// The basis functions of the grid pair `conj(u_m(k)) u_n(q)` moving: the bra slot (the target
 /// point's functions) and the ket slot (the occupied state's own functions), per atom.
-pub struct Functions {
-    pub bra: Vec<[f64; 3]>,
-    pub ket: Vec<[f64; 3]>,
+pub struct Functions<R: Real = f64> {
+    pub bra: Vec<[R; 3]>,
+    pub ket: Vec<[R; 3]>,
 }
 
-impl Functions {
-    pub fn total(&self) -> Vec<[f64; 3]> {
+impl<R: Real> Functions<R> {
+    pub fn total(&self) -> Vec<[R; 3]> {
         self.bra
             .iter()
             .zip(&self.ket)
@@ -116,9 +118,9 @@ impl Functions {
     }
 }
 
-impl Gradient {
+impl<R: Real> Gradient<R> {
     /// `Z` of the compensation charges and the spheres together.
-    pub fn response(&self) -> Vec<Matrix> {
+    pub fn response(&self) -> Vec<Matrix<R>> {
         self.compensation
             .iter()
             .zip(&self.sphere)
@@ -130,14 +132,17 @@ impl Gradient {
 /// The explicit terms of the exchange derivative for the density matrices `matrices` (the
 /// layout of `Crystal::hybrid_exchange`), with the compensation charges and the one-center
 /// model of `augmentation`.
-pub fn explicit<M: MatrixSource + Sync>(
-    c: &Crystal,
+pub fn explicit<R: PeriodicReal, M: MatrixSource<R> + Sync>(
+    c: &Crystal<R>,
     matrices: &[M],
     screening: Screening,
     exxdiv: ExxDivTreatment,
-    augmentation: &Augmentation,
-    motion: Option<&dyn Motion>,
-) -> Result<Gradient> {
+    augmentation: &Augmentation<'_, R>,
+    motion: Option<&dyn Motion<R>>,
+) -> Result<Gradient<R>>
+where
+    Complex<R>: Scalar,
+{
     if let Some(motion) = motion {
         if motion.owner().len() != c.m
             || motion
@@ -153,10 +158,12 @@ pub fn explicit<M: MatrixSource + Sync>(
     let grid = pass::run(c, matrices, screening, exxdiv, augmentation, motion)?;
     let (sphere, one_center_energy) = sphere::response(c, matrices, screening, augmentation)?;
     let atoms = augmentation.sites().atoms.len();
-    let add = |pick: &dyn Fn(&Component) -> &Vec<[f64; 3]>| -> Vec<[f64; 3]> {
+    let add = |pick: &dyn Fn(&Component<R>) -> &Vec<[R; 3]>| -> Vec<[R; 3]> {
         (0..atoms)
             .map(|atom| {
-                std::array::from_fn(|a| grid.components.iter().map(|p| pick(p)[atom][a]).sum())
+                std::array::from_fn(|a| {
+                    super::gradient::ordered_sum(grid.components.iter().map(|p| pick(p)[atom][a]))
+                })
             })
             .collect()
     };
@@ -169,7 +176,7 @@ pub fn explicit<M: MatrixSource + Sync>(
         .map(|at| {
             grid.components
                 .iter()
-                .fold(Matrix::zeros(c.p, c.m), |z, p| z + &p.compensation[at])
+                .fold(Matrix::<R>::zeros(c.p, c.m), |z, p| z + &p.compensation[at])
         })
         .collect();
     Ok(Gradient {

@@ -931,14 +931,14 @@ pub fn two_body_stress(
     Ok(out)
 }
 
+/// Metric and charge derivatives along Cartesian axes plus sample count.
+pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
+
 /// The center derivative of the frame's overlap, `d<phi_p|S|phi_q> / d tau_axis` for the motion
 /// of `atom` (arguments as in [`two_body_energies`]), from the pair densities of
 /// [`Motion`] with the frame's: `M[d phi_p, phi_q] + M[phi_p, d phi_q]` of
 /// [`Streamed::norms`]; with the same from the pair densities' `G = 0` charge (the compensation
 /// charges' monopoles), and the gap of the sampled Bloch sums. For the gates of the derivative
-/// Metric and charge derivatives along Cartesian axes plus sample count.
-pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
-
 /// functions: the overlap derivative is the one the one-body part already has.
 pub fn metric_gradient(
     crystal: &Crystal,

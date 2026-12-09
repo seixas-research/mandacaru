@@ -39,7 +39,6 @@ impl SpinorToy {
             request: Request {
                 functional: "lda".into(),
                 spinor,
-                single_precision: false,
             },
         };
         Self {

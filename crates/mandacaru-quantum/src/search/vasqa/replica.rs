@@ -2,15 +2,15 @@ use super::evaluator::{adapt_hessian, parameter_bits, Ensemble, Evaluated, Evalu
 use super::invalid;
 use crate::{
     search::kernel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
-    solver::Execution, QuantumProblem,
+    solver::Execution, QuantumProblem, Scalar,
 };
 use mandacaru_math::random::Rng;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 use serde_json::{json, Value};
 
 /// One replica: its current state and its own random stream.
-pub(super) struct Replica {
-    pub(super) current: Evaluated,
+pub(super) struct Replica<T: Scalar = f64> {
+    pub(super) current: Evaluated<T>,
     pub(super) random: Rng,
 }
 /// Replica `replica`'s stream: replica 0 draws the stream of a single chain at `seed`.
@@ -22,22 +22,37 @@ pub(super) fn replica_stream(seed: u64, replica: usize) -> Rng {
         Rng(mixer.next_u64())
     }
 }
-type StepOutcome = (f64, Option<(f64, f64)>, bool);
+type StepOutcome<T> = (T, Option<(T, T)>, bool);
 
-pub(super) fn record(
+/// A vector of the calculation as the `f64` numbers of the JSON record (an outside interface: the
+/// run log and the training data are `f64`); the widening is exact.
+fn widened<T: Scalar>(values: &[T]) -> Vec<f64> {
+    values.iter().map(|v| v.report()).collect()
+}
+
+pub(super) fn record<T: Scalar>(
     step: usize,
     action: Action,
-    source: &Evaluated,
-    proposed: &Evaluated,
+    source: &Evaluated<T>,
+    proposed: &Evaluated<T>,
     temperature: f64,
-    outcome: Option<StepOutcome>,
+    outcome: Option<StepOutcome<T>>,
     vectors: bool,
 ) -> Result<Value> {
+    let outcome = outcome.map(|(forward, reverse, accepted)| {
+        (
+            forward.report(),
+            reverse.map(|(reverse, ratio)| (reverse.report(), ratio.report())),
+            accepted,
+        )
+    });
+    let (source_energy, energy) = (source.energy.report(), proposed.energy.report());
+    let (source_cost, cost) = (source.cost.report(), proposed.cost.report());
     let mut row = json!({"step":step,"move":action.kind.name(),"position":action.position,
         "operator":if matches!(action.kind,Move::Insert|Move::Replace) {Some(action.operator)} else {None},
-        "source":source.sequence,"proposed":proposed.sequence,"source_parameters":source.parameters,"parameters":proposed.parameters,
-        "source_energy":source.energy,"energy":proposed.energy,"source_cost":source.cost,"cost":proposed.cost,
-        "delta_energy":proposed.energy-source.energy,"delta_cost":proposed.cost-source.cost,
+        "source":source.sequence,"proposed":proposed.sequence,"source_parameters":widened(&source.parameters),"parameters":widened(&proposed.parameters),
+        "source_energy":source_energy,"energy":energy,"source_cost":source_cost,"cost":cost,
+        "delta_energy":(proposed.energy-source.energy).report(),"delta_cost":(proposed.cost-source.cost).report(),
         "temperature":temperature,"log_q_forward":outcome.as_ref().map(|v|v.0),
         "log_q_reverse":outcome.as_ref().and_then(|v|v.1.map(|r|r.0)),
         "log_acceptance":outcome.as_ref().and_then(|v|v.1.map(|r|r.1)),
@@ -47,11 +62,11 @@ pub(super) fn record(
     // step row of a chain that records nothing does not copy them.
     if vectors {
         let (screen, weights) = (source.screened()?, source.weighed()?);
-        row["source_gradients"] = json!(screen.gradients);
-        row["source_probabilities"] = json!(screen.probabilities);
-        row["source_removal"] = json!(weights.removal);
+        row["source_gradients"] = json!(widened(&screen.gradients));
+        row["source_probabilities"] = json!(widened(&screen.probabilities));
+        row["source_removal"] = json!(widened(&weights.removal));
         if let Some(curvs) = &screen.curvatures {
-            row["source_curvatures"] = json!(curvs);
+            row["source_curvatures"] = json!(widened(curvs));
         }
     }
     Ok(row)
@@ -65,21 +80,22 @@ const ZERO_ANGLE: f64 = 1e-14;
 /// whose angle becomes an identity is popped, so $(+t, -t)$ cancels and an identity between two
 /// equal operators does not separate them. Two equal operators with a real operator between them
 /// are an edit and stay. `parameters` pairs with `indices` one for one, else an error.
-pub fn canonical_architecture(indices: &[usize], parameters: &[f64]) -> Result<Vec<usize>> {
+pub fn canonical_architecture<T: Real>(indices: &[usize], parameters: &[T]) -> Result<Vec<usize>> {
     if indices.len() != parameters.len() {
         return Err(invalid(
             "an architecture pairs one angle with each operator",
         ));
     }
-    let mut stack: Vec<(usize, f64)> = Vec::with_capacity(indices.len());
+    let zero_angle = T::constant(ZERO_ANGLE);
+    let mut stack: Vec<(usize, T)> = Vec::with_capacity(indices.len());
     for (&index, &angle) in indices.iter().zip(parameters) {
-        if angle.abs() <= ZERO_ANGLE {
+        if angle.mag() <= zero_angle {
             continue;
         }
         match stack.last_mut() {
             Some((top, total)) if *top == index => {
                 *total += angle;
-                if total.abs() <= ZERO_ANGLE {
+                if total.mag() <= zero_angle {
                     stack.pop();
                 }
             }
@@ -88,19 +104,20 @@ pub fn canonical_architecture(indices: &[usize], parameters: &[f64]) -> Result<V
     }
     Ok(stack.into_iter().map(|(index, _)| index).collect())
 }
-pub(super) fn strip_zeros_from(
-    problem: &QuantumProblem,
-    state: &mut Evaluated,
+pub(super) fn strip_zeros_from<T: Scalar>(
+    problem: &QuantumProblem<T>,
+    state: &mut Evaluated<T>,
     length_penalty: f64,
     sparse_kernels: bool,
-    ensemble: Option<&Ensemble<'_>>,
-    execution: Option<&mut (dyn Execution + '_)>,
+    ensemble: Option<&Ensemble<'_, T>>,
+    execution: Option<&mut (dyn Execution<T> + '_)>,
 ) -> Result<()> {
+    let zero_angle = T::constant(ZERO_ANGLE);
     let keep: Vec<usize> = state
         .parameters
         .iter()
         .enumerate()
-        .filter(|&(_, &p)| p.abs() > ZERO_ANGLE)
+        .filter(|&(_, &p)| p.mag() > zero_angle)
         .map(|(i, _)| i)
         .collect();
     if keep.len() == state.sequence.len() {
@@ -134,28 +151,28 @@ pub(super) fn strip_zeros_from(
         }
     };
     state.energy = energy;
-    state.cost = energy + length_penalty * state.sequence.len() as f64;
+    state.cost = energy + T::constant(length_penalty) * T::constant(state.sequence.len() as f64);
     state.screen = None;
     state.weights = None;
     state.hessian = None;
     Ok(())
 }
-pub(super) struct ReplicaStepData {
+pub(super) struct ReplicaStepData<T: Scalar = f64> {
     pub(super) row: Value,
     pub(super) move_index: usize,
     pub(super) accepted: bool,
-    pub(super) proposed: Evaluated,
+    pub(super) proposed: Evaluated<T>,
 }
-pub(super) fn step_replica(
-    evaluator: &mut Evaluator<'_>,
-    chain: &mut Replica,
-    kernel: &Kernel,
+pub(super) fn step_replica<T: Scalar>(
+    evaluator: &mut Evaluator<'_, T>,
+    chain: &mut Replica<T>,
+    kernel: &Kernel<T>,
     step: usize,
     replica: usize,
     replicas: usize,
     temperature: f64,
-    mut execution: Option<&mut (dyn Execution + '_)>,
-) -> Result<ReplicaStepData> {
+    mut execution: Option<&mut (dyn Execution<T> + '_)>,
+) -> Result<ReplicaStepData<T>> {
     let ctx = &evaluator.problem.context;
     let options = evaluator.options;
     let current = &mut chain.current;
@@ -173,7 +190,7 @@ pub(super) fn step_replica(
     let initial = if options.warm_start {
         action.transfer(&current.parameters, options.replace_inherit)
     } else {
-        vec![0.; sequence.len()]
+        vec![T::ZERO; sequence.len()]
     };
     let init_bits = (options.warm_start && options.memoize_warm).then(|| parameter_bits(&initial));
     let start_hessian = if options.carry_hessian && options.warm_start {
@@ -207,10 +224,15 @@ pub(super) fn step_replica(
     let mut drawn_log_u = None;
     let mut early_rejected = false;
     if options.early_reject {
-        let bound =
-            kernel::log_acceptance(temperature, current.cost, proposed.cost, forward, 1e-12);
-        if bound < 0. {
-            let log_u = random.uniform().ln();
+        let bound = kernel::log_acceptance(
+            T::constant(temperature),
+            current.cost,
+            proposed.cost,
+            forward,
+            T::constant(1e-12),
+        );
+        if bound < T::ZERO {
+            let log_u = T::constant(random.uniform()).ln();
             if log_u >= bound {
                 early_rejected = true;
             } else {
@@ -243,12 +265,17 @@ pub(super) fn step_replica(
             proposed.screen.as_ref().map(|s| &s.insertion[..]),
             proposed.weights.as_ref().map(|w| &w.removal[..]),
         )?;
-        let ratio =
-            kernel::log_acceptance(temperature, current.cost, proposed.cost, forward, reverse);
-        let accepted = if ratio >= 0. {
+        let ratio = kernel::log_acceptance(
+            T::constant(temperature),
+            current.cost,
+            proposed.cost,
+            forward,
+            reverse,
+        );
+        let accepted = if ratio >= T::ZERO {
             true
         } else {
-            let log_u = drawn_log_u.unwrap_or_else(|| random.uniform().ln());
+            let log_u = drawn_log_u.unwrap_or_else(|| T::constant(random.uniform()).ln());
             log_u < ratio
         };
         (Some((forward, Some((reverse, ratio)), accepted)), accepted)

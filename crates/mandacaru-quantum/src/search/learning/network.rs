@@ -5,8 +5,10 @@ use super::{
     ranker::{standardized, standardized_unclipped},
 };
 use mandacaru_math::{
-    autodiff::Id, autodiff::Tape, product, random::Rng, Context, Error, Reservation, Result,
+    autodiff::Id, autodiff::Tape, product, random::Rng, running_sum, Context, Error, Real,
+    Reservation, Result,
 };
+use nalgebra::DMatrix;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 pub const HIDDEN: usize = 32;
@@ -17,9 +19,10 @@ pub const GRAPH_WIDTH: usize = EMBEDDING + 3 * HIDDEN;
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
+/// The weights of the graph network, held in the precision `T` they were trained in.
 #[derive(Debug)]
-pub struct Parameters {
-    pub values: BTreeMap<String, Matrix>,
+pub struct Parameters<T: Real = f64> {
+    pub values: BTreeMap<String, DMatrix<T>>,
     _memory: Reservation,
 }
 fn layout() -> Vec<(String, usize, usize, bool)> {
@@ -53,14 +56,14 @@ fn layout() -> Vec<(String, usize, usize, bool)> {
     }
     result
 }
-impl Parameters {
+impl<T: Real> Parameters<T> {
     pub fn new(context: &Context, seed: u64) -> Result<Self> {
         let shapes = layout();
         let cells = shapes.iter().try_fold(0usize, |n, (_, r, c, _)| {
             n.checked_add(product(&[*r, *c])?).ok_or(Error::Overflow)
         })?;
         let memory = context.reserve(
-            product(&[cells, 8])?
+            product(&[cells, std::mem::size_of::<T>()])?
                 .checked_add(shapes.len() * 256)
                 .ok_or(Error::Overflow)?,
         )?;
@@ -68,9 +71,11 @@ impl Parameters {
         let mut values = BTreeMap::new();
         for (name, rows, columns, zero) in shapes {
             let value = if zero {
-                Matrix::zeros(rows, columns)
+                DMatrix::zeros(rows, columns)
             } else {
-                Matrix::from_fn(rows, columns, |_, _| random.normal() / (rows as f64).sqrt())
+                // The draw (an integer generator's `f64`) is rounded once; the scale is formed in `T`.
+                let scale = T::constant(rows as f64).root();
+                DMatrix::from_fn(rows, columns, |_, _| T::constant(random.normal()) / scale)
             };
             values.insert(name, value);
         }
@@ -101,41 +106,58 @@ impl Parameters {
                 .filter(|a| a.len() == matrix.len())
                 .ok_or_else(|| invalid("network weight storage dimensions disagree"))?;
             for (target, value) in matrix.iter_mut().zip(data) {
+                // A model file holds numbers as `f64`; each is rounded once into `T`.
                 *target = value
                     .as_f64()
-                    .filter(|v| v.is_finite())
+                    .map(T::constant)
+                    .filter(|v| v.is_finite_value())
                     .ok_or_else(|| invalid("network weights must be finite"))?;
             }
         }
         Ok(result)
     }
+    /// The weights as the `f64` a model file holds (the widening of `T` is exact).
     pub fn as_json(&self) -> Value {
         Value::Object(
             self.values
                 .iter()
                 .map(|(name, value)| {
+                    let values = value.iter().map(|v| v.report()).collect::<Vec<f64>>();
                     (
                         name.clone(),
-                        json!({"rows": value.nrows(), "columns": value.ncols(), "values": value.as_slice()}),
+                        json!({"rows": value.nrows(), "columns": value.ncols(), "values": values}),
                     )
                 })
                 .collect(),
         )
     }
-    pub fn variables(&self, tape: &mut Tape) -> Result<BTreeMap<String, Id>> {
+    /// The weights as leaves of `tape`, rounded once to its precision `U` (the identity when it
+    /// is the precision they are held in).
+    pub fn variables<U: Real>(&self, tape: &mut Tape<U>) -> Result<BTreeMap<String, Id>> {
         self.values
             .iter()
-            .map(|(name, value)| Ok((name.clone(), tape.leaf(value)?)))
+            .map(|(name, value)| {
+                let leaf = value.map(|v| U::constant(v.report()));
+                Ok((name.clone(), tape.leaf(&leaf)?))
+            })
             .collect()
     }
 }
-pub fn embed(
-    tape: &mut Tape,
+/// A setup matrix of the graph (`f64`, built from the problem's metadata) rounded once to the
+/// precision of the tape; the identity at `f64`.
+fn narrow<T: Real>(matrix: &Matrix) -> DMatrix<T> {
+    matrix.map(T::constant)
+}
+fn narrow_all<T: Real>(values: &[f64]) -> Vec<T> {
+    values.iter().map(|&v| T::constant(v)).collect()
+}
+pub fn embed<T: Real>(
+    tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
     graph: &BipartiteGraph,
 ) -> Result<(Id, Id)> {
-    let q = tape.constant(&graph.qubit)?;
-    let h = tape.constant(&graph.term)?;
+    let q = tape.constant(&narrow(&graph.qubit))?;
+    let h = tape.constant(&narrow(&graph.term))?;
     let mut hq = tape.matmul(q, p["qubit_in"])?;
     hq = tape.add(hq, p["qubit_bias"])?;
     hq = tape.tanh(hq)?;
@@ -145,12 +167,12 @@ pub fn embed(
     let incidence = graph
         .incidence
         .iter()
-        .map(|m| tape.constant(m))
+        .map(|m| tape.constant(&narrow(m)))
         .collect::<Result<Vec<_>>>()?;
     let weighted = graph
         .weighted
         .iter()
-        .map(|m| tape.constant(&m.transpose()))
+        .map(|m| tape.constant(&narrow(&m.transpose())))
         .collect::<Result<Vec<_>>>()?;
     for layer in 0..LAYERS {
         let mut message = None;
@@ -166,7 +188,7 @@ pub fn embed(
         let message = message.ok_or_else(|| {
             mandacaru_math::Error::Invalid("no Pauli-to-term incidence edges".into())
         })?;
-        let message = tape.scale_rows(message, &graph.support)?;
+        let message = tape.scale_rows(message, &narrow_all(&graph.support))?;
         let combined = tape.concat(&[hp, message])?;
         let update = tape.matmul(combined, p[&format!("term_update.{layer}")])?;
         let update = tape.add(update, p[&format!("term_update_bias.{layer}")])?;
@@ -185,7 +207,7 @@ pub fn embed(
         let message = message.ok_or_else(|| {
             mandacaru_math::Error::Invalid("no Pauli-to-qubit weighted edges".into())
         })?;
-        let message = tape.scale_rows(message, &graph.reach)?;
+        let message = tape.scale_rows(message, &narrow_all(&graph.reach))?;
         let combined = tape.concat(&[hq, message])?;
         let update = tape.matmul(combined, p[&format!("qubit_update.{layer}")])?;
         let update = tape.add(update, p[&format!("qubit_update_bias.{layer}")])?;
@@ -195,7 +217,7 @@ pub fn embed(
     let mut za = None;
     for letter in 0..3 {
         let transformed = tape.matmul(hq, p[&format!("readout.{letter}")])?;
-        let edge = tape.constant(&graph.pool[letter])?;
+        let edge = tape.constant(&narrow(&graph.pool[letter]))?;
         let part = tape.matmul(edge, transformed)?;
         za = Some(if let Some(prior) = za {
             tape.add(prior, part)?
@@ -205,43 +227,49 @@ pub fn embed(
     }
     let za = za.ok_or_else(|| mandacaru_math::Error::Invalid("no pool readout edges".into()))?;
     let nq = tape.value(hq).nrows();
-    let average = tape.constant(&Matrix::from_element(1, nq, 1. / nq as f64))?;
-    let ones = tape.constant(&Matrix::from_element(1, nq, 1.))?;
+    let average = tape.constant(&DMatrix::<T>::from_element(
+        1,
+        nq,
+        T::ONE / T::constant(nq as f64),
+    ))?;
+    let ones = tape.constant(&DMatrix::<T>::from_element(1, nq, T::ONE))?;
     let mean_q = tape.matmul(average, hq)?;
     let sum_q = tape.matmul(ones, hq)?;
-    let total = graph.term_weights.iter().sum::<f64>() + 1e-12;
-    let weights = tape.constant(&Matrix::from_row_slice(
+    let term_weights = narrow_all::<T>(&graph.term_weights);
+    let total = running_sum(term_weights.iter().copied()) + T::constant(1e-12);
+    let weights = tape.constant(&DMatrix::<T>::from_row_slice(
         1,
-        graph.term_weights.len(),
-        &graph.term_weights,
+        term_weights.len(),
+        &term_weights,
     ))?;
     let weights_normalized =
-        tape.constant(&Matrix::from_fn(1, graph.term_weights.len(), |_, c| {
-            graph.term_weights[c] / total
+        tape.constant(&DMatrix::<T>::from_fn(1, term_weights.len(), |_, c| {
+            term_weights[c] / total
         }))?;
     let mean_p = tape.matmul(weights_normalized, hp)?;
     let sum_p = tape.matmul(weights, hp)?;
-    let global = tape.constant(&graph.global)?;
+    let global = tape.constant(&narrow(&graph.global))?;
     Ok((tape.concat(&[mean_q, sum_q, mean_p, sum_p, global])?, za))
 }
 /// Evaluates canonical 12-feature GNN candidate scores (`[base(9), overlap, curvature, pos]`)
 /// for `move_kind` (`Insert`, `Delete`, `Replace`).
 /// Normalization and edit-context features for scoring candidate moves.
 #[derive(Clone, Copy)]
-pub struct ScoreFeatures<'a> {
-    pub mean: &'a [f64; 9],
-    pub std: &'a [f64; 9],
-    pub curvatures: Option<&'a [f64]>,
+pub struct ScoreFeatures<'a, T: Real = f64> {
+    /// The descriptor statistics of the model, in the precision of the tape.
+    pub mean: &'a [T; 9],
+    pub std: &'a [T; 9],
+    pub curvatures: Option<&'a [T]>,
     pub positions: Option<&'a [usize]>,
     pub move_kind: EditKind,
 }
 
-pub fn scores(
-    tape: &mut Tape,
+pub fn scores<T: Real>(
+    tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
     graph: &BipartiteGraph,
-    rows: &Candidates,
-    features: ScoreFeatures<'_>,
+    rows: &Candidates<T>,
+    features: ScoreFeatures<'_, T>,
 ) -> Result<Id> {
     let (zh, za) = embed(tape, p, graph)?;
     head(tape, p, (zh, za), rows, features)
@@ -249,12 +277,12 @@ pub fn scores(
 
 /// The scoring head of an applied model: the descriptors are standardized with the apply-time
 /// clip ([`standardized`]).
-pub fn head(
-    tape: &mut Tape,
+pub fn head<T: Real>(
+    tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
     embeddings: (Id, Id),
-    rows: &Candidates,
-    features: ScoreFeatures<'_>,
+    rows: &Candidates<T>,
+    features: ScoreFeatures<'_, T>,
 ) -> Result<Id> {
     head_with(tape, p, embeddings, rows, features, standardized)
 }
@@ -262,23 +290,23 @@ pub fn head(
 /// The scoring head of a training forward pass: the same network, with the descriptors
 /// standardized unclipped ([`standardized_unclipped`]), as the ranker's fit does. The clip guards
 /// an applied model against a state it never saw; it is not part of what is trained.
-pub fn training_head(
-    tape: &mut Tape,
+pub fn training_head<T: Real>(
+    tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
     embeddings: (Id, Id),
-    rows: &Candidates,
-    features: ScoreFeatures<'_>,
+    rows: &Candidates<T>,
+    features: ScoreFeatures<'_, T>,
 ) -> Result<Id> {
     head_with(tape, p, embeddings, rows, features, standardized_unclipped)
 }
 
-fn head_with(
-    tape: &mut Tape,
+fn head_with<T: Real>(
+    tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
     (zh, za): (Id, Id),
-    rows: &Candidates,
-    features: ScoreFeatures<'_>,
-    standardize: fn(f64, f64, f64) -> f64,
+    rows: &Candidates<T>,
+    features: ScoreFeatures<'_, T>,
+    standardize: fn(T, T, T) -> T,
 ) -> Result<Id> {
     let ScoreFeatures {
         mean,
@@ -287,7 +315,9 @@ fn head_with(
         positions,
         move_kind,
     } = features;
-    if std.iter().any(|v| !v.is_finite() || *v <= 0.) || mean.iter().any(|v| !v.is_finite()) {
+    if std.iter().any(|v| !v.is_finite_value() || *v <= T::ZERO)
+        || mean.iter().any(|v| !v.is_finite_value())
+    {
         return Err(invalid(
             "descriptor normalization requires finite means and positive scales",
         ));
@@ -302,9 +332,9 @@ fn head_with(
     let mean_pos = tape.repeat(mean_pos, count)?;
     let candidate = tape.gather(za, &rows.operators)?;
     let features = tape.concat(&[zh, mean_c, mean_pos, candidate])?;
-    let normalized = tape.normalize_rows(features, 1e-6)?;
+    let normalized = tape.normalize_rows(features, T::constant(1e-6))?;
     let edit_rows = rows.edit_features(curvatures, positions);
-    let descriptors = tape.constant(&Matrix::from_fn(count, 12, |r, c| {
+    let descriptors = tape.constant(&DMatrix::<T>::from_fn(count, 12, |r, c| {
         if c < 9 {
             standardize(edit_rows[r][c], mean[c], std[c])
         } else {

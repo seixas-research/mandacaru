@@ -1,6 +1,7 @@
 //! Ordered Pauli product formulas and finite-register phase estimation. Every kernel is generic
 //! over the real type `T` of the state (`Complex<T>` amplitudes): the schedule, the angles, the
-//! phases and the probabilities are of that same type.
+//! phases and the probabilities are of that same type. The dense phase estimation of a small
+//! system is the one exception, named at [`qpe`]: it diagonalizes in 64 bits.
 use super::{
     algebra::Term,
     amplitude::{finite, inner, stack, Scalar, State},
@@ -12,6 +13,14 @@ use rustfft::FftPlanner;
 
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
+}
+/// `a1 b1 + a2 b2` rounded once: the product `a2 b2` and its exact error (a fused multiply-add
+/// gives it) are added after the fused `a1 b1 + (a2 b2)`, so the sum carries about half an epsilon
+/// of rounding where the plain one carries one and a half. Used where `T::COMPENSATED_SERIES`.
+fn dot2<T: Scalar>(a1: T, b1: T, a2: T, b2: T) -> T {
+    let product = a2 * b2;
+    let error = nalgebra::ComplexField::mul_add(a2, b2, -product);
+    nalgebra::ComplexField::mul_add(a1, b1, product) + error
 }
 /// The unit complex number `exp(i angle)`.
 pub(crate) fn unit_phase<T: Scalar>(angle: T) -> Complex<T> {
@@ -214,19 +223,52 @@ impl<T: Scalar> Propagator<T> {
                             k
                         }];
                         let (sine, cosine) = (dt * *w).sin_cos();
+                        // `cos - 1 = -2 sin^2(angle / 2)` has the relative accuracy that `cos`
+                        // lacks near one: the rounding of `cos` itself is the same error at every
+                        // application of a rotation, and adds up coherently over a long schedule.
+                        let half_sine = (dt * *w * T::constant(0.5)).sin();
+                        let cosine_less_one = -(T::constant(2.) * half_sine * half_sine);
                         for ket in 0..state.len() {
                             let target = ket ^ term.x as usize;
-                            scratch.as_mut_slice()[target] = out.as_slice()[target] * cosine
-                                - Complex::new(T::ZERO, sine)
-                                    * term.amplitude(ket as u64)
-                                    * out.as_slice()[ket];
+                            scratch.as_mut_slice()[target] = if T::COMPENSATED_SERIES {
+                                // `a + (cos - 1) a - sin (i amp b)`, each part rounded twice by
+                                // fused steps instead of three times.
+                                let amp = term.amplitude(ket as u64);
+                                let rotated = Complex::new(-amp.im, amp.re) * out.as_slice()[ket];
+                                let kept = out.as_slice()[target];
+                                let fused = nalgebra::ComplexField::mul_add;
+                                Complex::new(
+                                    fused(
+                                        -sine,
+                                        rotated.re,
+                                        fused(cosine_less_one, kept.re, kept.re),
+                                    ),
+                                    fused(
+                                        -sine,
+                                        rotated.im,
+                                        fused(cosine_less_one, kept.im, kept.im),
+                                    ),
+                                )
+                            } else {
+                                out.as_slice()[target] * cosine
+                                    - Complex::new(T::ZERO, sine)
+                                        * term.amplitude(ket as u64)
+                                        * out.as_slice()[ket]
+                            };
                         }
                         std::mem::swap(&mut out, &mut scratch);
                     }
                 }
                 let phase = unit_phase(-signed_time * self.constant);
                 for c in out.as_mut_slice() {
-                    *c *= phase;
+                    *c = if T::COMPENSATED_SERIES {
+                        Complex::new(
+                            dot2(c.re, phase.re, -c.im, phase.im),
+                            dot2(c.re, phase.im, c.im, phase.re),
+                        )
+                    } else {
+                        *c * phase
+                    };
                 }
             }
             if !finite(out.as_slice()) {
@@ -393,7 +435,11 @@ pub fn fourier_spectrum<T: Scalar>(
     hann: bool,
 ) -> Result<(Vec<T>, Vec<Complex<T>>)> {
     let n = signal.len();
-    if !(n >= 4 && dt.is_finite_value() && dt > T::ZERO && elastic.is_finite_value() && finite(signal))
+    if !(n >= 4
+        && dt.is_finite_value()
+        && dt > T::ZERO
+        && elastic.is_finite_value()
+        && finite(signal))
     {
         return Err(invalid(
             "a spectrum needs at least four finite samples and a positive time step",
@@ -500,8 +546,8 @@ pub fn sign_phase<T: Scalar>(sign: T) -> T {
 
 /// Size a QPE simulation before allocating anything: `amplitude_bytes 2^(n+t)` for the state,
 /// [`QPE_WORKING_SET_FACTOR`] of those for the working set and, when the system is diagonalized
-/// densely (`dense`, or by default `n <= QPE_DENSE_LIMIT`), `2 amplitude_bytes 4^n` for its
-/// unitary.
+/// densely (`dense`, or by default `n <= QPE_DENSE_LIMIT`), `amplitude_bytes * 4^n` bytes for its
+/// unitary (a matrix of the run's own amplitudes: 16 bytes at float64, 8 at float32).
 pub fn qpe_memory(
     system: usize,
     evaluation: usize,
@@ -688,17 +734,27 @@ pub fn qpe_window<T: Scalar>(
 pub struct QpeResult<T: Scalar = f64> {
     pub probabilities: Buffer<T>,
     pub amplitudes: Option<State<T>>,
+    /// The exact energies and the overlaps of the state with the eigenvectors (the dense route
+    /// only), in the precision of the run.
     pub exact_energies: Option<Vec<T>>,
     pub overlaps: Option<Vec<T>>,
     _memory: Reservation,
 }
 /// Exact finite-register simulation: powers of exp(2πi(H-lo)/width), then DFT.
-pub fn qpe<T: Scalar>(
+///
+/// The Hamiltonian `h` is given in its own precision `H` (the operator an outside caller enters,
+/// 64-bit coefficients as a rule) and is rounded once into the precision `T` of the run, as the
+/// window is; the state, the eigenproblem of a system small enough to diagonalize densely
+/// (`n <= QPE_DENSE_LIMIT`), the phases `exp(2 pi i k (E - lo) / width)`, the columns, the
+/// transform and the probabilities are all of `T`. At float32 an eigenvalue error of one epsilon
+/// is multiplied by up to `2^t` revolutions of the phase, so the probabilities of a long
+/// evaluation register carry that much error: the caller's tolerance is the per-type one.
+pub fn qpe<T: Scalar, H: Scalar>(
     ctx: &Context,
-    h: &Operator<T>,
+    h: &Operator<H>,
     state: &[Complex<T>],
     evaluation_qubits: usize,
-    window: [T; 2],
+    window: [H; 2],
     keep: bool,
 ) -> Result<QpeResult<T>> {
     ctx.run(|| {
@@ -720,45 +776,62 @@ pub fn qpe<T: Scalar>(
         let basis = Basis::register(ctx, h.n)?;
         let d = basis.len();
         check_state(state, d, true)?;
-        let amplitude_bytes = std::mem::size_of::<Complex<T>>();
+        // The operator and the window rounded once into the precision of the run.
+        let same: Option<&Operator<T>> = (h as &dyn std::any::Any).downcast_ref();
+        let own;
+        let h: &Operator<T> = match same {
+            Some(same) => same,
+            None => {
+                own = h.rounded::<T>(ctx)?;
+                &own
+            }
+        };
+        let window = [
+            T::constant(window[0].report()),
+            T::constant(window[1].report()),
+        ];
+        let element = std::mem::size_of::<Complex<T>>();
         let memory = ctx.reserve(if h.n <= QPE_DENSE_LIMIT {
-            product(&[d, amplitude_bytes])?
+            product(&[d, element])?
         } else {
             0
         })?;
         let mut columns = stack::<T>(ctx, bins, d)?;
         let mut exact_energies = None;
         let mut overlaps = None;
-        let width = window[1] - window[0];
         let tau = T::constant(std::f64::consts::TAU);
         if h.n <= QPE_DENSE_LIMIT {
-            let _workspace = ctx.reserve(product(&[d, d, amplitude_bytes, 10])?)?;
+            let _workspace = ctx.reserve(product(&[d, d, element, 10])?)?;
             let dense = h.dense(ctx, &basis)?;
             let (energies, vectors) = mandacaru_math::linalg::eigen(
                 nalgebra::DMatrix::from_row_slice(d, d, dense.as_slice()),
             )?;
+            let (lo, width) = (window[0], window[1] - window[0]);
+            let zero = Complex::new(T::ZERO, T::ZERO);
             let c: Vec<Complex<T>> = (0..d)
                 .map(|j| {
                     (0..d)
                         .map(|i| vectors[(i, j)].conj() * state[i])
-                        .fold(Complex::default(), |sum, term| sum + term)
+                        .fold(zero, |sum, term| sum + term)
                 })
                 .collect();
             let mut row = ctx.allocate::<Complex<T>>(d)?;
             for k in 0..bins {
-                row.as_mut_slice().fill(Complex::default());
+                row.as_mut_slice().fill(zero);
                 for j in 0..d {
-                    let phase = unit_phase(tau * T::constant(k as f64) * (energies[j] - window[0]) / width)
-                        * c[j];
+                    let phase =
+                        unit_phase(tau * T::constant(k as f64) * (energies[j] - lo) / width) * c[j];
                     for i in 0..d {
                         row.as_mut_slice()[i] += vectors[(i, j)] * phase;
                     }
                 }
                 columns.as_mut_slice()[k * d..(k + 1) * d].copy_from_slice(row.as_slice());
             }
-            overlaps = Some(c.iter().map(|x| x.norm_sqr()).collect());
+            overlaps = Some(c.iter().map(|x| x.re * x.re + x.im * x.im).collect());
             exact_energies = Some(energies);
         } else {
+            // The matrix-free route.
+            let width = window[1] - window[0];
             let mut terms: Vec<Term<T>> = h
                 .terms
                 .iter()

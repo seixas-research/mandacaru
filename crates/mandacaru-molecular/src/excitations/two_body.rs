@@ -23,11 +23,16 @@
 //! A closed shell's two spins have the same exchange (the transition and imaginary densities
 //! enter quadratically), so it is built once and counted twice. A form stores `2 m c` numbers, so
 //! the density holds `forms x m` numbers where the dense tensor held `m^4`.
+//!
+//! Everything is generic in the scalar `R` of the calculation, the thresholds that bound
+//! eigenvalue noise raised to a few roundings of `R` (at `f64` they are the values as written).
 use crate::invalid;
+use crate::real::MolecularReal;
 use crate::{
     variational_gradient::forms::cross_forms, variational_gradient::forms::exchange_forms,
     variational_gradient::forms::Form, variational_gradient::forms::FormSet,
 };
+use mandacaru_math::gemm::raised_tolerance;
 use mandacaru_math::{linalg::real_eigen, Result};
 use nalgebra::{DMatrix, DVector};
 
@@ -35,37 +40,40 @@ use nalgebra::{DMatrix, DVector};
 /// (columns, `m x m`), its occupied count and the densities of that spin as canonical-orbital
 /// matrices (`m x m`): the relaxed difference density `P`, the symmetric transition density `T`
 /// (occupied-virtual) and the antisymmetric imaginary one `T'` (`[[0, B], [-B^T, 0]]`).
-pub struct SpinDensities<'a> {
-    pub raw: &'a DMatrix<f64>,
+pub struct SpinDensities<'a, R = f64> {
+    pub raw: &'a DMatrix<R>,
     pub occupied: usize,
-    pub relaxed: &'a DMatrix<f64>,
-    pub transition: &'a DMatrix<f64>,
-    pub imaginary: &'a DMatrix<f64>,
+    pub relaxed: &'a DMatrix<R>,
+    pub transition: &'a DMatrix<R>,
+    pub imaginary: &'a DMatrix<R>,
 }
 
 /// The eigenvalues of a decomposition below this fraction of the largest are dropped.
-const NEGLIGIBLE: f64 = 1e-14;
+fn negligible<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-14, 16)
+}
 
 /// `weight * left right^T`, the vectors over the raw atomic basis.
-struct Term {
-    weight: f64,
-    left: DVector<f64>,
-    right: DVector<f64>,
+struct Term<R> {
+    weight: R,
+    left: DVector<R>,
+    right: DVector<R>,
     /// `left == right`: the term is a symmetric matrix.
     symmetric: bool,
 }
 
-fn sym(x: &DMatrix<f64>) -> DMatrix<f64> {
-    (x + x.transpose()) * 0.5
+fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
+    (x + x.transpose()) * R::constant(0.5)
 }
 
 /// The terms `mu_j a_j a_j^T` of the symmetric part of the canonical-orbital matrix `x`.
-fn symmetric_terms(raw: &DMatrix<f64>, x: &DMatrix<f64>) -> Result<Vec<Term>> {
+fn symmetric_terms<R: MolecularReal>(raw: &DMatrix<R>, x: &DMatrix<R>) -> Result<Vec<Term<R>>> {
     let (values, vectors) = real_eigen(sym(x))?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let negligible = negligible::<R>();
     let mut terms = Vec::new();
     for (j, &weight) in values.iter().enumerate() {
-        if weight.abs() > NEGLIGIBLE * largest {
+        if weight.mag() > negligible * largest {
             let a = raw * vectors.column(j);
             terms.push(Term {
                 weight,
@@ -81,34 +89,41 @@ fn symmetric_terms(raw: &DMatrix<f64>, x: &DMatrix<f64>) -> Result<Vec<Term>> {
 /// The terms of an occupied-virtual antisymmetric canonical-orbital matrix `[[0, B], [-B^T, 0]]`
 /// (`o` occupied): `sum_k s_k (l_k r_k^T - r_k l_k^T)` over the singular triples `(s_k, l_k, r_k)`
 /// of `B`, each positive eigenpair `(s_k, (l_k; r_k) / sqrt 2)` of `[[0, B], [B^T, 0]]`.
-fn antisymmetric_terms(raw: &DMatrix<f64>, o: usize, x: &DMatrix<f64>) -> Result<Vec<Term>> {
+fn antisymmetric_terms<R: MolecularReal>(
+    raw: &DMatrix<R>,
+    o: usize,
+    x: &DMatrix<R>,
+) -> Result<Vec<Term<R>>> {
     let m = x.nrows();
     let v = m - o;
-    let mut symmetric = DMatrix::<f64>::zeros(m, m);
+    let mut symmetric = DMatrix::<R>::zeros(m, m);
     let mut miss = x.view((0, 0), (o, o)).norm_squared() + x.view((o, o), (v, v)).norm_squared();
     for i in 0..o {
         for a in 0..v {
             let b = x[(i, o + a)];
-            miss += (b + x[(o + a, i)]).powi(2);
+            let gap = b + x[(o + a, i)];
+            miss += gap * gap;
             symmetric[(i, o + a)] = b;
             symmetric[(o + a, i)] = b;
         }
     }
-    if miss.sqrt() > 1e-10 * (1. + x.norm()) {
+    if miss.root() > raised_tolerance::<R>(1e-10, 64) * (R::ONE + x.norm()) {
         return Err(invalid(
             "the imaginary transition density must be antisymmetric and occupied-virtual",
         ));
     }
     let (values, vectors) = real_eigen(symmetric)?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let negligible = negligible::<R>();
+    let root_two = R::constant(std::f64::consts::SQRT_2);
     let mut terms = Vec::new();
     for (j, &s) in values.iter().enumerate() {
-        if s <= NEGLIGIBLE * largest {
+        if s <= negligible * largest {
             continue;
         }
         let w = vectors.column(j);
-        let left = raw.columns(0, o) * (w.rows(0, o) * std::f64::consts::SQRT_2);
-        let right = raw.columns(o, v) * (w.rows(o, v) * std::f64::consts::SQRT_2);
+        let left = raw.columns(0, o) * (w.rows(0, o) * root_two);
+        let right = raw.columns(o, v) * (w.rows(o, v) * root_two);
         terms.push(Term {
             weight: s,
             left: left.clone(),
@@ -127,12 +142,12 @@ fn antisymmetric_terms(raw: &DMatrix<f64>, o: usize, x: &DMatrix<f64>) -> Result
 
 /// `|lambda| ||sym(U V^T)||^2`, the size the drop rule of [`FormSet`] reads, in `O(m c^2)`:
 /// `||sym(U V^T)||^2 = (tr(U^T U V^T V) + tr((V^T U)^2)) / 2`.
-fn size(lambda: f64, u: &DMatrix<f64>, v: &DMatrix<f64>) -> f64 {
+fn size<R: MolecularReal>(lambda: R, u: &DMatrix<R>, v: &DMatrix<R>) -> R {
     let (uu, vv, vu) = (u.tr_mul(u), v.tr_mul(v), v.tr_mul(u));
-    lambda.abs() * 0.5 * (uu.component_mul(&vv).sum() + (&vu * &vu).trace())
+    lambda.mag() * R::constant(0.5) * (uu.component_mul(&vv).sum() + (&vu * &vu).trace())
 }
 
-fn column(x: &DVector<f64>) -> DMatrix<f64> {
+fn column<R: MolecularReal>(x: &DVector<R>) -> DMatrix<R> {
     DMatrix::from_column_slice(x.len(), 1, x.as_slice())
 }
 
@@ -141,13 +156,20 @@ fn column(x: &DVector<f64>) -> DMatrix<f64> {
 /// equal to `(j, i)`. A pair whose two densities are the same function is one form; a pair of
 /// two different densities `(rho_1 | rho_2) = [(rho_1 + rho_2 | rho_1 + rho_2) - (rho_1 - rho_2 |
 /// rho_1 - rho_2)] / 4` is two, each of rank two.
-fn exchange_self_forms(set: &mut FormSet, terms: &[Term], kappa: f64) {
+fn exchange_self_forms<R: MolecularReal>(set: &mut FormSet<R>, terms: &[Term<R>], kappa: R) {
     for (i, a) in terms.iter().enumerate() {
         for b in &terms[i..] {
-            let weight = kappa * a.weight * b.weight * if std::ptr::eq(a, b) { 1. } else { 2. };
+            let weight = kappa
+                * a.weight
+                * b.weight
+                * if std::ptr::eq(a, b) {
+                    R::ONE
+                } else {
+                    R::constant(2.)
+                };
             if std::ptr::eq(a, b) || (a.symmetric && b.symmetric) {
                 let (u, v) = (column(&a.left), column(&b.right));
-                let lambda = 2. * weight;
+                let lambda = R::constant(2.) * weight;
                 set.push(
                     Form {
                         lambda,
@@ -159,7 +181,8 @@ fn exchange_self_forms(set: &mut FormSet, terms: &[Term], kappa: f64) {
                 continue;
             }
             let v = DMatrix::from_columns(&[b.right.clone(), b.left.clone()]);
-            for (sign, lambda) in [(1., 0.5 * weight), (-1., -0.5 * weight)] {
+            let half = R::constant(0.5);
+            for (sign, lambda) in [(R::ONE, half * weight), (-R::ONE, -half * weight)] {
                 let u = DMatrix::from_columns(&[a.left.clone(), &a.right * sign]);
                 let s = size(lambda, &u, &v);
                 set.push(
@@ -180,7 +203,10 @@ fn exchange_self_forms(set: &mut FormSet, terms: &[Term], kappa: f64) {
 /// `C[D, D] / 2 + C[D, P] + C[T, T] + C[iT', iT']` of the module documentation, with `D` the
 /// occupied orbitals of each spin. A closed shell (`closed`) takes its beta channel as the alpha
 /// one's in the exchange (its Coulomb part reads both channels).
-pub fn forms(spins: [SpinDensities<'_>; 2], closed: bool) -> Result<Vec<Form>> {
+pub fn forms<R: MolecularReal>(
+    spins: [SpinDensities<'_, R>; 2],
+    closed: bool,
+) -> Result<Vec<Form<R>>> {
     let m = spins[0].raw.nrows();
     for s in &spins {
         let matrices = [s.raw, s.relaxed, s.transition, s.imaginary];
@@ -190,8 +216,10 @@ pub fn forms(spins: [SpinDensities<'_>; 2], closed: bool) -> Result<Vec<Form>> {
             ));
         }
     }
-    let atomic = |s: &SpinDensities<'_>, x: &DMatrix<f64>| sym(&(s.raw * x * s.raw.transpose()));
-    let occupied: [DMatrix<f64>; 2] =
+    let half = R::constant(0.5);
+    let atomic =
+        |s: &SpinDensities<'_, R>, x: &DMatrix<R>| sym(&(s.raw * x * s.raw.transpose()));
+    let occupied: [DMatrix<R>; 2] =
         [0, 1].map(|k| spins[k].raw.columns(0, spins[k].occupied).into_owned());
     let density = |k: usize| &occupied[k] * occupied[k].transpose();
     let (d, p, t) = (
@@ -199,17 +227,21 @@ pub fn forms(spins: [SpinDensities<'_>; 2], closed: bool) -> Result<Vec<Form>> {
         atomic(&spins[0], spins[0].relaxed) + atomic(&spins[1], spins[1].relaxed),
         atomic(&spins[0], spins[0].transition) + atomic(&spins[1], spins[1].transition),
     );
-    let mut set = FormSet::new();
+    let mut set = FormSet::<R>::new();
     // (D | D / 2 + P) + (T | T): the energies `C[D, D] / 2 + C[D, P] + C[T, T]`'s Coulomb part.
-    cross_forms(&mut set, &d, &(&d * 0.5 + p), 1.);
-    if t.norm() > 0. {
-        set.keep(Form::from_matrix(2., &t));
+    cross_forms(&mut set, &d, &(&d * half + p), R::ONE);
+    if t.norm() > R::ZERO {
+        set.keep(Form::from_matrix(R::constant(2.), &t));
     }
-    let (channels, count) = if closed { (1, 2.) } else { (2, 1.) };
+    let (channels, count) = if closed {
+        (1, R::constant(2.))
+    } else {
+        (2, R::ONE)
+    };
     for k in 0..channels {
         let spin = &spins[k];
         // -K(D, D / 2 + P) of this spin.
-        let l = density(k) * 0.5 + atomic(spin, spin.relaxed);
+        let l = density(k) * half + atomic(spin, spin.relaxed);
         exchange_forms(&mut set, &l, &occupied[k], -count)?;
         // -K(T, T) and +K(iT', iT').
         exchange_self_forms(

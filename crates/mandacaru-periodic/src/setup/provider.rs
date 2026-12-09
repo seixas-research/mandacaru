@@ -46,13 +46,16 @@ use super::{
     spheres::Projector,
 };
 use crate::{
-    gradient::scf, gradient::scf::OutputFields, gradient::spinor::doubled,
+    gradient::matrix_at, gradient::scf, gradient::scf::OutputFields, gradient::spinor::doubled,
     gradient::spinor::doubled_layout, gradient::Bands, gradient::Dense, gradient::Derivatives,
     gradient::Hubbard, gradient::Layout, gradient::SpinOrbit, gradient::State, gradient::Term,
-    hybrid_gradient, invalid, point_group::PointGroup, Crystal, Options,
+    hybrid_gradient, invalid, point_group::PointGroup, real::PeriodicReal, Crystal, Options,
 };
-use mandacaru_math::{Context, Error, Reservation, Result, SpatialGrid, C64};
+use mandacaru_math::{
+    archive::Scalar, Context, Error, Real, Reservation, Result, SpatialGrid, C64,
+};
 use mandacaru_transport::Ranks;
+use num_complex::Complex;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -62,6 +65,14 @@ use std::thread::ThreadId;
 /// LiH, `periodic_gradient_crystals_setup.rs`) against `ION_TOLERANCE`.
 const CELL_TOLERANCE: f64 = 1e-9;
 const ION_TOLERANCE: f64 = 1e-11;
+
+/// The relative gap between the setup's ion table and the crystal's that is still the same table
+/// in `R`: [`ION_TOLERANCE`] at float64, 16 epsilons of `R` where that is larger (the crystal's
+/// entries are the setup's rounded once). Measured (`periodic_float32_forces_and_stress`, LiH and
+/// Si): the relative gap is 1.5e-8 at float32 against the gate of 1.9e-6, and 0 at float64.
+pub(crate) fn ion_tolerance<R: Real>() -> f64 {
+    ION_TOLERANCE.max(16.0 * R::EPS.report())
+}
 
 /// One atom's smooth core density: the radial table the placement samples.
 #[derive(Clone, Copy)]
@@ -90,10 +101,25 @@ pub struct Inputs<'a> {
 
 /// The state-independent operators the contraction needs: the channel blocks `B_a`, `q` and
 /// `D_ion` (all `p x p`).
-pub struct Operators {
-    pub blocks: Vec<Matrix>,
-    pub augmentation: Matrix,
-    pub ion_operator: Matrix,
+pub struct Operators<R: Real = f64> {
+    pub blocks: Vec<crate::gradient::Matrix<R>>,
+    pub augmentation: crate::gradient::Matrix<R>,
+    pub ion_operator: crate::gradient::Matrix<R>,
+}
+
+impl Operators {
+    /// The operators as `R`, each entry rounded once from the float64 the setup builds them in.
+    pub fn rounded<R: Real>(&self) -> Operators<R> {
+        Operators {
+            blocks: self
+                .blocks
+                .iter()
+                .map(crate::gradient::matrix_at::<R>)
+                .collect(),
+            augmentation: crate::gradient::matrix_at(&self.augmentation),
+            ion_operator: crate::gradient::matrix_at(&self.ion_operator),
+        }
+    }
 }
 
 /// The fields of one density as the geometry reads them. `local[s]` is the potential the basis
@@ -102,26 +128,31 @@ pub struct Operators {
 /// sees the spin average `(v_up + v_dn) / 2` of a polarized run, never `v_up` alone; no sum rule
 /// catches the factor), `weights` the reciprocal weights `K rho^* / V` of the
 /// hats and ions (one per node), `moments` the channel potentials `m_a`.
-pub struct Fields {
-    pub local: Vec<Vec<f64>>,
-    pub xc: Vec<f64>,
-    pub weights: Vec<C64>,
-    pub moments: Vec<C64>,
+pub struct Fields<R: Real = f64> {
+    pub local: Vec<Vec<R>>,
+    pub xc: Vec<R>,
+    pub weights: Vec<Complex<R>>,
+    pub moments: Vec<Complex<R>>,
     /// A meta-GGA's `v_tau`, one block per spin channel, and its spin average, the potential
     /// the partial core's kinetic density is differentiated against (the core tau is split in
     /// halves between the spins, as the core density is). `None` for every other functional.
-    pub kinetic: Option<(Vec<Vec<f64>>, Vec<f64>)>,
+    pub kinetic: Option<(Vec<Vec<R>>, Vec<R>)>,
     /// The re-diagonalized bands of the density, when the fields come from a real SCF crystal
     /// ([`SetupDerivatives::with_scf`]): the Fermi level needs the whole mesh, so
     /// [`Derivatives::bands`] returns these.
-    bands: Vec<Vec<Bands>>,
-    hats: OnceLock<Vec<[C64; 3]>>,
-    ions: OnceLock<Vec<[C64; 3]>>,
+    bands: Vec<Vec<Bands<R>>>,
+    hats: OnceLock<Vec<[Complex<R>; 3]>>,
+    ions: OnceLock<Vec<[Complex<R>; 3]>>,
     _held: Option<Reservation>,
 }
 
-impl Fields {
-    pub fn new(local: Vec<Vec<f64>>, xc: Vec<f64>, weights: Vec<C64>, moments: Vec<C64>) -> Self {
+impl<R: Real> Fields<R> {
+    pub fn new(
+        local: Vec<Vec<R>>,
+        xc: Vec<R>,
+        weights: Vec<Complex<R>>,
+        moments: Vec<Complex<R>>,
+    ) -> Self {
         Self {
             local,
             xc,
@@ -138,46 +169,72 @@ impl Fields {
 
 /// The row-center derivatives of the grid terms at one k-point, three `m x m` matrices each:
 /// the overlap, the local potential of every channel of the fields, and the kinetic operator.
-pub struct GridCross {
-    overlap: [Matrix; 3],
-    local: Vec<[Matrix; 3]>,
-    kinetic: [Matrix; 3],
+pub struct GridCross<R: Real = f64> {
+    overlap: [crate::gradient::Matrix<R>; 3],
+    local: Vec<[crate::gradient::Matrix<R>; 3]>,
+    kinetic: [crate::gradient::Matrix<R>; 3],
 }
 
-/// The geometry provider.
-pub struct SetupDerivatives<'a> {
+/// The matrices the engine reads, as the scalar `R` it contracts in.
+type Block<R> = crate::gradient::Matrix<R>;
+
+/// What the ties of [`SetupDerivatives::with_scf`] measured against the gates they were held to
+/// (a test-visible diagnostic: the gates are per-type constants and their measured values are
+/// printed next to them by `periodic_float32_forces_and_stress`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ties {
+    /// The largest ion-table gap relative to the largest ion entry, and its gate.
+    pub ion_gap: f64,
+    pub ion_gate: f64,
+    /// The largest `h^SO` gap over the k-points, the peak of the crystal's block it was measured
+    /// against, the numerical-zero floor and the relative gate (all zero without spin-orbit).
+    pub spin_orbit_gap: f64,
+    pub spin_orbit_peak: f64,
+    pub spin_orbit_floor: f64,
+    pub spin_orbit_gate: f64,
+}
+
+/// The geometry provider, differentiating a crystal solved in `R` (the setup itself, its tables
+/// and its lattice sums are float64 geometry and are rounded once into `R` where the engine reads
+/// them).
+pub struct SetupDerivatives<'a, R: PeriodicReal = f64> {
     ctx: &'a Context,
     inputs: Inputs<'a>,
     /// The layout the engine reads: the scalar one, or its doubled frame for a spinor.
     layout: Layout,
     /// The number of basis functions of one spin block (`layout.m` is `2M` for a spinor).
     functions: usize,
-    operators: Operators,
-    spin_orbit: Option<spinor::SpinOrbitData<'a>>,
+    operators: Operators<R>,
+    spin_orbit: Option<spinor::SpinOrbitData<'a, R>>,
     mesh: Mesh,
     /// The derivative samples of the last k-point of each thread (one thread: the serial
     /// engine's one cache; with k-point lanes, one per lane), dropped for that thread's next.
     samples: Mutex<Vec<(ThreadId, Arc<KSamples>)>>,
-    spheres: Mutex<Vec<(ThreadId, usize, Arc<Vec<[Matrix; 3]>>)>>,
+    spheres: Mutex<Vec<(ThreadId, usize, Arc<Vec<[Block<R>; 3]>>)>>,
     /// The streamed grid terms of the last k-point of each thread, formed once for all four.
-    grids: Mutex<Vec<(ThreadId, usize, Arc<GridCross>)>>,
+    grids: Mutex<Vec<(ThreadId, usize, Arc<GridCross<R>>)>>,
     dense: OnceLock<DenseGradients>,
     /// The image-resolved projections, formed once for every k-point and shared with whoever
     /// holds the same cache ([`SetupDerivatives::with_projections`]).
     projections: Arc<SetupTables>,
     linear: OnceLock<Vec<Vec<[C64; 3]>>>,
     constants: OnceLock<Vec<[f64; 3]>>,
-    scf: Option<(&'a Crystal, Options)>,
+    scf: Option<(&'a Crystal<R>, Options)>,
     /// The operations of a symmetry-reduced mesh (from the SCF crystal), averaged over by the engine.
     point_group: Option<PointGroup>,
+    ties: Ties,
 }
 
-impl<'a> SetupDerivatives<'a> {
+impl<'a, R: PeriodicReal> SetupDerivatives<'a, R>
+where
+    Complex<R>: Scalar,
+{
     pub fn new(
         ctx: &'a Context,
         inputs: Inputs<'a>,
         layout: Layout,
-        operators: Operators,
+        operators: Operators<R>,
     ) -> Result<Self> {
         if layout.spins != 1 && layout.spins != 2 {
             return Err(invalid("crystal gradient: one or two spin channels"));
@@ -230,6 +287,7 @@ impl<'a> SetupDerivatives<'a> {
             constants: OnceLock::new(),
             scf: None,
             point_group: None,
+            ties: Ties::default(),
         })
     }
 
@@ -238,7 +296,7 @@ impl<'a> SetupDerivatives<'a> {
     /// k-points, the dimensions, the cell and the atoms (through the crystal's ion table) must be
     /// the crystal's, and the crystal one this engine differentiates ([`crate::scope::forces`]).
     /// `options` are those of the SCF (smearing and width define the occupations).
-    pub fn with_scf(mut self, crystal: &'a Crystal, options: Options) -> Result<Self> {
+    pub fn with_scf(mut self, crystal: &'a Crystal<R>, options: Options) -> Result<Self> {
         crate::scope::forces(crystal)?;
         let l = &self.layout;
         let agree = self.functions == crystal.m
@@ -246,14 +304,14 @@ impl<'a> SetupDerivatives<'a> {
             && l.request.spinor == crystal.spinor
             && l.spins == crystal.spins
             && l.degeneracy == crystal.degeneracy()
-            && l.reference == crystal.reference
+            && R::constant(l.reference) == crystal.reference
             && l.weights.len() == crystal.points.len()
             && self.inputs.sites.channels.len() == crystal.channels
             && self.mesh.len() == crystal.grid.index.points()
             && l.weights
                 .iter()
                 .zip(&crystal.points)
-                .all(|(w, p)| *w == p.weight)
+                .all(|(w, p)| R::constant(*w) == p.weight)
             && self
                 .inputs
                 .kpoints
@@ -267,7 +325,8 @@ impl<'a> SetupDerivatives<'a> {
                  weights, reference, degeneracy or functional)",
             ));
         }
-        self.same_cell_and_ions(crystal)?;
+        self.ties.ion_gate = ion_tolerance::<R>();
+        self.ties.ion_gap = self.same_cell_and_ions(crystal)?;
         self.same_spheres(crystal)?;
         self.point_group = crystal
             .description
@@ -276,6 +335,12 @@ impl<'a> SetupDerivatives<'a> {
         self.scf = Some((crystal, options));
         self.same_spin_orbit()?;
         Ok(self)
+    }
+
+    /// What the ties of [`Self::with_scf`] and `with_spin_orbit` measured against their gates.
+    #[doc(hidden)]
+    pub fn ties(&self) -> Ties {
+        self.ties
     }
 
     /// Replaces the operations the engine averages over (those of the SCF crystal, set by
@@ -294,7 +359,7 @@ impl<'a> SetupDerivatives<'a> {
     /// reproduce the crystal's ion table, which carries every center, charge and width,
     /// translations included. A transposed lattice or a moved atom would otherwise
     /// differentiate another energy without any other symptom.
-    fn same_cell_and_ions(&self, crystal: &Crystal) -> Result<()> {
+    fn same_cell_and_ions(&self, crystal: &Crystal<R>) -> Result<f64> {
         let shape = crystal.grid.index.shape();
         let lattice = &self.inputs.sites.lattice;
         let cell = nalgebra::Matrix3::from_fn(|i, j| shape[j] as f64 * crystal.grid.step[(i, j)]);
@@ -312,20 +377,23 @@ impl<'a> SetupDerivatives<'a> {
             ));
         }
         let ions = ion_charge(self.ctx, &crystal.grid, &self.inputs.sites)?;
-        let (gap, scale) = ions
-            .as_slice()
-            .iter()
-            .zip(crystal.ion.as_slice())
-            .fold((0f64, 0f64), |(gap, scale), (a, b)| {
+        // The crystal's table is rounded once into `R` from the setup's float64 ions, so the two
+        // agree to the epsilon of `R` when that is the coarser: the gate is the larger of the
+        // float64 gate and 16 epsilons of `R` (measured and printed by the float32 force test).
+        let (gap, scale) = ions.as_slice().iter().zip(crystal.ion.as_slice()).fold(
+            (0f64, 0f64),
+            |(gap, scale), (a, b)| {
+                let b = Complex::new(b.re.report(), b.im.report());
                 (gap.max((a - b).norm()), scale.max(b.norm()))
-            });
-        if gap > ION_TOLERANCE * scale {
+            },
+        );
+        if gap > ion_tolerance::<R>() * scale {
             return Err(invalid(
                 "crystal gradient: the setup's atoms do not reproduce the SCF crystal's ion \
                  charges (centers, charges or ion width differ)",
             ));
         }
-        Ok(())
+        Ok(if scale > 0. { gap / scale } else { 0. })
     }
 
     /// The row-center derivative of one matrix term in the SCALAR frame (`M x M`).
@@ -334,8 +402,8 @@ impl<'a> SetupDerivatives<'a> {
         spin: usize,
         k: usize,
         term: Term,
-        fields: &Fields,
-    ) -> Result<[Matrix; 3]> {
+        fields: &Fields<R>,
+    ) -> Result<[Block<R>; 3]> {
         match term {
             Term::Overlap => self.with_grid(k, fields, |g| g.overlap.clone()),
             Term::Kinetic => self.with_grid(k, fields, |g| g.kinetic.clone()),
@@ -362,7 +430,7 @@ impl<'a> SetupDerivatives<'a> {
                 std::array::from_fn(|axis| {
                     blocks
                         .iter()
-                        .fold(Matrix::zeros(m, m), |sum, g| sum + &g[axis])
+                        .fold(Block::<R>::zeros(m, m), |sum, g| sum + &g[axis])
                 })
             }),
         }
@@ -410,8 +478,8 @@ impl<'a> SetupDerivatives<'a> {
     pub(super) fn with_grid<T>(
         &self,
         k: usize,
-        fields: &Fields,
-        f: impl FnOnce(&GridCross) -> T,
+        fields: &Fields<R>,
+        f: impl FnOnce(&GridCross<R>) -> T,
     ) -> Result<T> {
         let kpoint = self.kpoint(k)?;
         let thread = std::thread::current().id();
@@ -433,7 +501,7 @@ impl<'a> SetupDerivatives<'a> {
             kpoint,
             false,
         )?;
-        let mut kets: Vec<Ket> = vec![Ket::Weighted(None)];
+        let mut kets: Vec<Ket<R>> = vec![Ket::Weighted(None)];
         kets.extend(fields.local.iter().map(|v| Ket::Weighted(Some(v))));
         kets.push(Ket::Columns(&kinetic.ket));
         let mut rows = cross_streamed(
@@ -460,7 +528,7 @@ impl<'a> SetupDerivatives<'a> {
     }
 
     /// `G_A` of every sphere at k-point `k`, shared by the rows' share and the sphere's share.
-    fn with_spheres<T>(&self, k: usize, f: impl FnOnce(&[[Matrix; 3]]) -> T) -> Result<T> {
+    fn with_spheres<T>(&self, k: usize, f: impl FnOnce(&[[Block<R>; 3]]) -> T) -> Result<T> {
         let kpoint = self.kpoint(k)?;
         let thread = std::thread::current().id();
         let lock = || self.spheres.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,10 +541,10 @@ impl<'a> SetupDerivatives<'a> {
         }
         lock().retain(|(owner, _, _)| *owner != thread);
         {
-            let blocks: Vec<[Matrix; 3]> = self
+            let blocks: Vec<[Block<R>; 3]> = self
                 .sphere_tables()?
                 .iter()
-                .map(|table| table.gradient(kpoint, self.functions))
+                .map(|table| table.gradient(kpoint, self.functions).map(R::from_geometry))
                 .collect();
             let blocks = Arc::new(blocks);
             lock().push((thread, k, blocks.clone()));
@@ -543,7 +611,7 @@ impl<'a> SetupDerivatives<'a> {
         self
     }
 
-    fn hats<'f>(&self, fields: &'f Fields) -> Result<&'f [[C64; 3]]> {
+    fn hats<'f>(&self, fields: &'f Fields<R>) -> Result<&'f [[Complex<R>; 3]]> {
         if fields.weights.len() != self.mesh.len() {
             return Err(invalid("crystal gradient: one reciprocal weight per node"));
         }
@@ -565,7 +633,7 @@ impl<'a> SetupDerivatives<'a> {
             .ok_or_else(|| invalid("crystal gradient: hats cache uninitialized"))
     }
 
-    fn ions<'f>(&self, fields: &'f Fields) -> Result<&'f [[C64; 3]]> {
+    fn ions<'f>(&self, fields: &'f Fields<R>) -> Result<&'f [[Complex<R>; 3]]> {
         if fields.weights.len() != self.mesh.len() {
             return Err(invalid("crystal gradient: one reciprocal weight per node"));
         }
@@ -611,10 +679,13 @@ fn axis_of(axis: usize) -> Result<usize> {
     }
 }
 
-impl Derivatives for SetupDerivatives<'_> {
-    type Fields = Fields;
+impl<R: PeriodicReal> Derivatives<R> for SetupDerivatives<'_, R>
+where
+    Complex<R>: Scalar,
+{
+    type Fields = Fields<R>;
 
-    fn hubbard(&self) -> Option<&dyn Hubbard> {
+    fn hubbard(&self) -> Option<&dyn Hubbard<R>> {
         self.scf.as_ref().and_then(|(c, _)| c.hubbard_hook())
     }
 
@@ -622,7 +693,7 @@ impl Derivatives for SetupDerivatives<'_> {
         self.point_group.as_ref()
     }
 
-    fn symmetrize_moments(&self, q: &mut [C64]) -> Result<()> {
+    fn symmetrize_moments(&self, q: &mut [Complex<R>]) -> Result<()> {
         let Some((crystal, _)) = &self.scf else {
             return Ok(());
         };
@@ -638,7 +709,7 @@ impl Derivatives for SetupDerivatives<'_> {
         for (a, out) in q.iter_mut().enumerate() {
             *out = (0..channels)
                 .map(|b| crystal.qsym.as_slice()[a * channels + b] * raw[b])
-                .sum();
+                .sum::<Complex<R>>();
         }
         Ok(())
     }
@@ -658,23 +729,29 @@ impl Derivatives for SetupDerivatives<'_> {
         }
         Ok(())
     }
-    fn blocks(&self) -> &[Matrix] {
+    fn blocks(&self) -> &[Block<R>] {
         &self.operators.blocks
     }
-    fn augmentation(&self) -> &Matrix {
+    fn augmentation(&self) -> &Block<R> {
         &self.operators.augmentation
     }
-    fn ion_operator(&self) -> &Matrix {
+    fn ion_operator(&self) -> &Block<R> {
         &self.operators.ion_operator
     }
-    fn projection(&self, k: usize) -> Result<Matrix> {
+    fn projection(&self, k: usize) -> Result<Block<R>> {
         Ok(self.frame(self.projection_table()?.value(self.kpoint(k)?)?))
     }
-    fn projection_gradient(&self, k: usize) -> Result<[Matrix; 3]> {
+    fn projection_gradient(&self, k: usize) -> Result<[Block<R>; 3]> {
         let g = self.projection_table()?.gradient(self.kpoint(k)?)?;
         Ok(g.map(|g| self.frame(g)))
     }
-    fn cross(&self, spin: usize, k: usize, term: Term, fields: &Fields) -> Result<[Matrix; 3]> {
+    fn cross(
+        &self,
+        spin: usize,
+        k: usize,
+        term: Term,
+        fields: &Fields<R>,
+    ) -> Result<[Block<R>; 3]> {
         if self.layout.request.spinor && term == Term::Local {
             return self.spinor_local(k, fields);
         }
@@ -683,22 +760,27 @@ impl Derivatives for SetupDerivatives<'_> {
         }
         Ok(self
             .scalar_cross(spin, k, term, fields)?
-            .map(|g| self.frame(g)))
+            .map(|g| self.frame_in(g)))
     }
-    fn sphere_cross(&self, _spin: usize, k: usize, _fields: &Fields) -> Result<Vec<[Matrix; 3]>> {
+    fn sphere_cross(
+        &self,
+        _spin: usize,
+        k: usize,
+        _fields: &Fields<R>,
+    ) -> Result<Vec<[Block<R>; 3]>> {
         self.with_spheres(k, |blocks| {
             blocks
                 .iter()
-                .map(|g| g.clone().map(|g| self.frame(g)))
+                .map(|g| g.clone().map(|g| self.frame_in(g)))
                 .collect()
         })
     }
 
-    fn fields(&self, state: &State, q: &[C64]) -> Result<Fields> {
+    fn fields(&self, state: &State<R>, q: &[Complex<R>]) -> Result<Fields<R>> {
         self.fields_on(Ranks::whole(), state, q)
     }
 
-    fn fields_on(&self, ranks: Ranks<'_>, state: &State, q: &[C64]) -> Result<Fields> {
+    fn fields_on(&self, ranks: Ranks<'_>, state: &State<R>, q: &[Complex<R>]) -> Result<Fields<R>> {
         let Some((crystal, options)) = &self.scf else {
             return Err(Error::Unsupported(
                 "the potentials of a density need the SCF crystal: tie the geometry to it with \
@@ -710,11 +792,14 @@ impl Derivatives for SetupDerivatives<'_> {
         // of the potentials, weights and moments, and the re-diagonalized bands (`m x m`
         // coefficients, eigenvalues and occupations for every spin and k-point).
         let (n, m) = (self.mesh.len(), self.layout.m);
-        let mesh_bytes =
-            mandacaru_math::product(&[crystal.field_channels() * n + n + 2 * n + 2 * q.len(), 8])?;
+        let scalar = std::mem::size_of::<R>();
+        let mesh_bytes = mandacaru_math::product(&[
+            crystal.field_channels() * n + n + 2 * n + 2 * q.len(),
+            scalar,
+        ])?;
         let band_bytes = mandacaru_math::product(&[
             self.layout.spins * crystal.share.points.len(),
-            m * m * 16 + 2 * m * 8,
+            m * m * 2 * scalar + 2 * m * scalar,
         ])?;
         let held = self.ctx.reserve(mesh_bytes + band_bytes)?;
         // A hybrid holds the exchange matrices (`m x m` per spin and k-point) while it diagonalizes.
@@ -739,7 +824,7 @@ impl Derivatives for SetupDerivatives<'_> {
             kinetic,
         } = output;
         let mut fields = Fields::new(
-            local.as_slice().chunks(n).map(<[f64]>::to_vec).collect(),
+            local.as_slice().chunks(n).map(<[R]>::to_vec).collect(),
             xc.as_slice().to_vec(),
             weights.as_slice().to_vec(),
             moments.as_slice().to_vec(),
@@ -748,7 +833,7 @@ impl Derivatives for SetupDerivatives<'_> {
         // `v_tau` (the core tau is unpolarized).
         fields.kinetic = kinetic.zip(core_kinetic).map(|(v, average)| {
             (
-                v.as_slice().chunks(n).map(<[f64]>::to_vec).collect(),
+                v.as_slice().chunks(n).map(<[R]>::to_vec).collect(),
                 average.as_slice().to_vec(),
             )
         });
@@ -756,16 +841,16 @@ impl Derivatives for SetupDerivatives<'_> {
         fields._held = Some(held);
         Ok(fields)
     }
-    fn moments<'f>(&self, fields: &'f Fields) -> &'f [C64] {
+    fn moments<'f>(&self, fields: &'f Fields<R>) -> &'f [Complex<R>] {
         &fields.moments
     }
     fn bands(
         &self,
         spin: usize,
         k: usize,
-        fields: &Fields,
-        hubbard: Option<&Matrix>,
-    ) -> Result<Bands> {
+        fields: &Fields<R>,
+        hubbard: Option<&Block<R>>,
+    ) -> Result<Bands<R>> {
         if hubbard.is_some()
             && !self
                 .scf
@@ -790,21 +875,26 @@ impl Derivatives for SetupDerivatives<'_> {
             })
     }
 
-    fn spin_orbit(&self) -> Result<&SpinOrbit> {
+    fn spin_orbit(&self) -> Result<&SpinOrbit<R>> {
         self.spin_orbit_data().map(|so| &so.operator)
     }
-    fn spin_orbit_projection(&self, k: usize) -> Result<Matrix> {
-        self.spin_orbit_table()?.value(self.kpoint(k)?)
+    fn spin_orbit_projection(&self, k: usize) -> Result<Block<R>> {
+        Ok(R::from_geometry(
+            self.spin_orbit_table()?.value(self.kpoint(k)?)?,
+        ))
     }
-    fn spin_orbit_projection_gradient(&self, k: usize) -> Result<[Matrix; 3]> {
-        self.spin_orbit_table()?.gradient(self.kpoint(k)?)
+    fn spin_orbit_projection_gradient(&self, k: usize) -> Result<[Block<R>; 3]> {
+        Ok(self
+            .spin_orbit_table()?
+            .gradient(self.kpoint(k)?)?
+            .map(R::from_geometry))
     }
 
-    fn exchange_gradient(&self, state: &State) -> Result<hybrid_gradient::Gradient> {
-        self.exchange_terms(state)
+    fn exchange_gradient(&self, state: &State<R>) -> Result<hybrid_gradient::Gradient<R>> {
+        R::exchange_gradient(self, state)
     }
 
-    fn hat_overlap(&self, fields: &Fields, atom: usize, axis: usize) -> Result<Vec<C64>> {
+    fn hat_overlap(&self, fields: &Fields<R>, atom: usize, axis: usize) -> Result<Vec<Complex<R>>> {
         let axis = axis_of(axis)?;
         let all = self.hats(fields)?;
         // A channel moves with its owner alone.
@@ -818,26 +908,26 @@ impl Derivatives for SetupDerivatives<'_> {
                 if channel.0 == atom {
                     d[axis]
                 } else {
-                    C64::new(0., 0.)
+                    Complex::new(R::ZERO, R::ZERO)
                 }
             })
             .collect())
     }
-    fn ion_overlap(&self, fields: &Fields, atom: usize, axis: usize) -> Result<f64> {
+    fn ion_overlap(&self, fields: &Fields<R>, atom: usize, axis: usize) -> Result<R> {
         let axis = axis_of(axis)?;
         self.ions(fields)?
             .get(atom)
             .map(|d| d[axis].re)
             .ok_or_else(|| invalid("crystal gradient: atom out of range"))
     }
-    fn ion_energy(&self, atom: usize, axis: usize) -> Result<f64> {
+    fn ion_energy(&self, atom: usize, axis: usize) -> Result<R> {
         let axis = axis_of(axis)?;
         if atom >= self.layout.atoms {
             return Err(invalid("crystal gradient: atom out of range"));
         }
-        Ok(self.dense_gradients()?.get(atom, axis).e_ion)
+        Ok(R::constant(self.dense_gradients()?.get(atom, axis).e_ion))
     }
-    fn dense(&self, atom: usize, axis: usize) -> Result<Dense> {
+    fn dense(&self, atom: usize, axis: usize) -> Result<Dense<R>> {
         let axis = axis_of(axis)?;
         if atom >= self.layout.atoms {
             return Err(invalid("crystal gradient: atom out of range"));
@@ -857,13 +947,14 @@ impl Derivatives for SetupDerivatives<'_> {
                 .get()
                 .ok_or_else(|| invalid("crystal gradient: linear cache uninitialized"))?
         };
+        let rounded = |z: &C64| Complex::new(R::constant(z.re), R::constant(z.im));
         Ok(Dense {
-            u: Matrix::from_row_slice(channels, channels, &item.u),
-            uion: item.u_ion.clone(),
-            linear: linear.iter().map(|row| row[atom][axis]).collect(),
+            u: matrix_at::<R>(&Matrix::from_row_slice(channels, channels, &item.u)),
+            uion: item.u_ion.iter().map(rounded).collect(),
+            linear: linear.iter().map(|row| rounded(&row[atom][axis])).collect(),
         })
     }
-    fn constant(&self, atom: usize, axis: usize) -> Result<f64> {
+    fn constant(&self, atom: usize, axis: usize) -> Result<R> {
         let axis = axis_of(axis)?;
         let constants = if let Some(v) = self.constants.get() {
             v
@@ -876,10 +967,10 @@ impl Derivatives for SetupDerivatives<'_> {
         };
         constants
             .get(atom)
-            .map(|d| d[axis])
+            .map(|d| R::constant(d[axis]))
             .ok_or_else(|| invalid("crystal gradient: atom out of range"))
     }
-    fn core_overlap(&self, fields: &Fields, atom: usize, axis: usize) -> Result<f64> {
+    fn core_overlap(&self, fields: &Fields<R>, atom: usize, axis: usize) -> Result<R> {
         let axis = axis_of(axis)?;
         let Some(core) = self
             .inputs
@@ -887,7 +978,7 @@ impl Derivatives for SetupDerivatives<'_> {
             .get(atom)
             .ok_or_else(|| invalid("crystal gradient: atom out of range"))?
         else {
-            return Ok(0.);
+            return Ok(R::ZERO);
         };
         let slope = core_gradient(
             self.ctx,
@@ -899,7 +990,7 @@ impl Derivatives for SetupDerivatives<'_> {
         )?;
         mesh_dot(&self.mesh, &fields.xc, slope.as_slice())
     }
-    fn core_kinetic_overlap(&self, fields: &Fields, atom: usize, axis: usize) -> Result<f64> {
+    fn core_kinetic_overlap(&self, fields: &Fields<R>, atom: usize, axis: usize) -> Result<R> {
         let axis = axis_of(axis)?;
         let (_, average) = fields.kinetic.as_ref().ok_or_else(|| {
             invalid("crystal gradient: the meta-GGA core term needs the fields' v_tau")
@@ -910,7 +1001,7 @@ impl Derivatives for SetupDerivatives<'_> {
             .get(atom)
             .ok_or_else(|| invalid("crystal gradient: atom out of range"))?
         else {
-            return Ok(0.);
+            return Ok(R::ZERO);
         };
         let slope = core_kinetic_gradient(
             self.ctx,

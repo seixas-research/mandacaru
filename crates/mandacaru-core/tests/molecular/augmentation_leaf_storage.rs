@@ -207,6 +207,33 @@ fn the_factored_operations_equal_the_operations_on_the_dense_matrices() {
     }
 }
 
+/// The fused Coulomb and exchange terms of a real density are the leaf-by-leaf operations, bit
+/// for bit: the projection a leaf shares with its neighbor is formed once, never differently.
+#[test]
+fn the_fused_coulomb_and_exchange_terms_are_the_leaf_by_leaf_ones_bit_for_bit() {
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let mut seed = 20261208;
+    let m = 7;
+    let correction = sample(&ctx, m, &mut seed);
+    let d = symmetric(&mut seed, m);
+    let (mut j, mut k) = (symmetric(&mut seed, m), symmetric(&mut seed, m));
+    let (mut j_by_leaf, mut k_by_leaf) = (j.clone(), k.clone());
+    for (weight, factor) in correction.iter() {
+        let charge = factor.trace_with(&d);
+        factor.add_scaled(&mut j_by_leaf, charge * weight);
+        factor.add_conjugate(&d, &mut k_by_leaf, weight);
+    }
+    correction.add_real_jk(&d, &mut j, &mut k);
+    assert!(j
+        .iter()
+        .zip(j_by_leaf.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(k
+        .iter()
+        .zip(k_by_leaf.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
 #[test]
 fn a_congruence_maps_a_shared_matrix_once_and_keeps_it_shared() {
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
@@ -290,4 +317,46 @@ fn a_one_center_leaf_costs_its_core_and_a_share_of_its_frame_not_an_m_by_m_matri
     // Two atoms' frames (m x 3), six 3 x 3 cores and the two dense matrices.
     assert_eq!(pairs.stored_bytes(), 8 * (2 * m * 3 + 6 * 9 + 2 * m * m));
     assert!(pairs.stored_bytes() * 10 < 8 * pairs.len() * m * m * 3);
+}
+
+#[test]
+fn the_factored_operations_at_float32_are_the_float64_ones_to_the_float32_rounding() {
+    use num_complex::Complex;
+    let ctx = Context::new(Some(1), 64 << 20).unwrap();
+    let m = 9;
+    let mut seed = 23;
+    let pairs = sample(&ctx, m, &mut seed);
+    let d = matrix(&mut seed, m, m);
+    let d32 = d.map(|v| v as f32);
+    let dz32 = d.map(|v| Complex::new(v as f32, 0.5 * v as f32));
+    let dz = d.map(|v| C64::new(v as f32 as f64, 0.5 * v as f32 as f64));
+    let eps = f64::from(f32::EPSILON);
+    let (mut worst_trace, mut worst_add, mut worst_complex) = (0f64, 0f64, 0f64);
+    for (_, factor) in pairs.iter() {
+        // The oracle is the float64 operation on the float32 inputs widened exactly.
+        let want = factor.trace_with(&d32.map(f64::from));
+        let got = f64::from(factor.trace_with(&d32));
+        worst_trace = worst_trace.max((want - got).abs() / (1. + want.abs()));
+        let mut a64 = DMatrix::<f64>::zeros(m, m);
+        let mut a32 = DMatrix::<f32>::zeros(m, m);
+        factor.add_scaled(&mut a64, 0.75);
+        factor.add_scaled(&mut a32, 0.75f32);
+        worst_add = worst_add.max((&a64 - a32.map(f64::from)).amax() / (1. + a64.amax()));
+        let want = factor.trace_with(&dz);
+        let got = factor.trace_with(&dz32);
+        worst_complex = worst_complex.max(
+            (want - C64::new(f64::from(got.re), f64::from(got.im))).norm() / (1. + want.norm()),
+        );
+    }
+    println!(
+        "float32 leaf operations against float64: trace {worst_trace:.3e}, add_scaled \
+         {worst_add:.3e}, complex trace {worst_complex:.3e} (float32 epsilon {eps:.3e})"
+    );
+    for (name, worst) in [
+        ("trace", worst_trace),
+        ("add_scaled", worst_add),
+        ("complex", worst_complex),
+    ] {
+        assert!(worst < 64. * eps, "{name}: {worst:e}");
+    }
 }

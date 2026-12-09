@@ -58,13 +58,13 @@
 //! explicit occupation checks it with [`require_time_reversal_invariant`].
 //!
 //! Units are the caller's: `U`, `J`, `E_U` and `V` share one energy unit.
-use super::hubbard::{self, Form, Hubbard, HERMITIAN_TOLERANCE};
+use super::hubbard::{self, Form, Hubbard};
 use super::hubbard_liechtenstein::check_shell;
 use super::hubbard_slater::{Basis, Coupling, Ratios};
 use super::invalid;
-use mandacaru_math::{product, Buffer, Context, Result};
+use mandacaru_math::{product, Buffer, Context, Real, Result};
 use nalgebra::{DMatrix, SymmetricEigen};
-use num_complex::Complex64 as C64;
+use num_complex::{Complex, Complex64 as C64};
 use std::mem::size_of;
 
 /// The index map of a shell: `2p` spin-orbitals, spin-major, alpha first.
@@ -124,7 +124,7 @@ impl Layout {
 }
 
 /// Checks size, finiteness and Hermiticity of a `2p x 2p` row-major matrix.
-fn check(layout: Layout, n: &[C64]) -> Result<()> {
+fn check<R: Real>(layout: Layout, n: &[Complex<R>]) -> Result<()> {
     let d = layout.size();
     if n.len() != d * d {
         return Err(invalid(format!(
@@ -134,13 +134,23 @@ fn check(layout: Layout, n: &[C64]) -> Result<()> {
             d * d
         )));
     }
-    if n.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+    if n.iter()
+        .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
+    {
         return Err(invalid("spinor occupation matrix has a non-finite entry"));
     }
-    let scale = n.iter().fold(1f64, |m, x| m.max(x.norm()));
+    let scale = n.iter().fold(R::ONE, |m, x| {
+        let v = nalgebra::ComplexField::modulus(*x);
+        if v > m {
+            v
+        } else {
+            m
+        }
+    });
+    let tolerance = hubbard::hermitian_tolerance::<R>() * scale;
     for a in 0..d {
         for b in a..d {
-            if (n[a * d + b] - n[b * d + a].conj()).norm() > HERMITIAN_TOLERANCE * scale {
+            if nalgebra::ComplexField::modulus(n[a * d + b] - n[b * d + a].conj()) > tolerance {
                 return Err(invalid(format!(
                     "spinor occupation matrix is not Hermitian at ({a}, {b})"
                 )));
@@ -151,18 +161,20 @@ fn check(layout: Layout, n: &[C64]) -> Result<()> {
 }
 
 /// The Hermitian part of entry `(a, b)`.
-fn hermitian(d: usize, n: &[C64], a: usize, b: usize) -> C64 {
-    0.5 * (n[a * d + b] + n[b * d + a].conj())
+fn hermitian<R: Real>(d: usize, n: &[Complex<R>], a: usize, b: usize) -> Complex<R> {
+    let half = R::constant(0.5);
+    let s = n[a * d + b] + n[b * d + a].conj();
+    Complex::new(half * s.re, half * s.im)
 }
 
 /// `Tr[sigma n]` of the Hermitian part: the shell's spin vector.
-fn pauli(layout: Layout, n: &[C64]) -> [f64; 3] {
+fn pauli<R: Real>(layout: Layout, n: &[Complex<R>]) -> [R; 3] {
     let (p, d) = (layout.width(), layout.size());
-    let mut m = [0.; 3];
+    let mut m = [R::ZERO; 3];
     for a in 0..p {
         let (ud, du) = (hermitian(d, n, a, p + a), hermitian(d, n, p + a, a));
         m[0] += (ud + du).re;
-        m[1] += (C64::new(0., 1.) * (ud - du)).re;
+        m[1] += (Complex::new(R::ZERO, R::ONE) * (ud - du)).re;
         m[2] += n[a * d + a].re - n[(p + a) * d + p + a].re;
     }
     m
@@ -170,14 +182,14 @@ fn pauli(layout: Layout, n: &[C64]) -> [f64; 3] {
 
 /// A validated Hermitian `2p x 2p` occupation matrix in the orientation of the header.
 #[derive(Debug)]
-pub struct Occupation {
+pub struct Occupation<R: Real = f64> {
     layout: Layout,
-    data: Buffer<C64>,
+    data: Buffer<Complex<R>>,
 }
 
-impl Occupation {
+impl<R: Real> Occupation<R> {
     /// Copies the row-major `n` (`n[i * 2p + j] = <i|rho|j>`) after validating it.
-    pub fn new(ctx: &Context, layout: Layout, n: &[C64]) -> Result<Self> {
+    pub fn new(ctx: &Context, layout: Layout, n: &[Complex<R>]) -> Result<Self> {
         check(layout, n)?;
         Ok(Self {
             layout,
@@ -186,7 +198,7 @@ impl Occupation {
     }
     /// Assembles `n` from the four `p x p` blocks `n^{ss'}` in the order
     /// `[up-up, up-down, down-up, down-down]` (block `(s, s')` is `<a s|rho|b s'>`).
-    pub fn from_blocks(ctx: &Context, layout: Layout, blocks: [&[C64]; 4]) -> Result<Self> {
+    pub fn from_blocks(ctx: &Context, layout: Layout, blocks: [&[Complex<R>]; 4]) -> Result<Self> {
         let (p, d) = (layout.width(), layout.size());
         if blocks.iter().any(|b| b.len() != p * p) {
             return Err(invalid(format!(
@@ -195,7 +207,7 @@ impl Occupation {
                 layout.l
             )));
         }
-        let mut data = ctx.allocate::<C64>(d * d)?;
+        let mut data = ctx.allocate::<Complex<R>>(d * d)?;
         for (k, block) in blocks.iter().enumerate() {
             let (s, t) = (k / 2, k % 2);
             for a in 0..p {
@@ -211,72 +223,78 @@ impl Occupation {
         self.layout
     }
     /// Row-major `n`.
-    pub fn as_slice(&self) -> &[C64] {
+    pub fn as_slice(&self) -> &[Complex<R>] {
         self.data.as_slice()
     }
     /// `n_ij = <i|rho|j>`.
-    pub fn entry(&self, i: usize, j: usize) -> C64 {
+    pub fn entry(&self, i: usize, j: usize) -> Complex<R> {
         self.data.as_slice()[i * self.layout.size() + j]
     }
     /// `Tr n`, the shell's electrons.
-    pub fn trace(&self) -> f64 {
+    pub fn trace(&self) -> R {
         let d = self.layout.size();
-        (0..d).map(|a| self.data.as_slice()[a * d + a].re).sum()
+        (0..d)
+            .map(|a| self.data.as_slice()[a * d + a].re)
+            .fold(-R::ZERO, |sum, x| sum + x)
     }
     /// The spin vector `Tr[sigma n]` (Pauli matrices, so `|m| = N_up - N_down` in its frame).
-    pub fn spin_vector(&self) -> [f64; 3] {
+    pub fn spin_vector(&self) -> [R; 3] {
         pauli(self.layout, self.data.as_slice())
     }
 }
 
 /// `V = dE_U/dn` as an operator in the basis and orientation of the matching [`Occupation`].
 #[derive(Debug)]
-pub struct Potential {
+pub struct Potential<R: Real = f64> {
     layout: Layout,
-    data: Buffer<C64>,
+    data: Buffer<Complex<R>>,
 }
 
-impl Potential {
+impl<R: Real> Potential<R> {
     pub fn layout(&self) -> Layout {
         self.layout
     }
     /// Row-major `V`; the one-electron operator is `h_ab = V_ab`, never `V^T`.
-    pub fn as_slice(&self) -> &[C64] {
+    pub fn as_slice(&self) -> &[Complex<R>] {
         self.data.as_slice()
     }
     /// `Re Tr[V dn] = Re sum_ab V_ab dn_ba`, the first-order change of `E_U` along `dn`.
-    pub fn first_order(&self, dn: &[C64]) -> Result<f64> {
+    pub fn first_order(&self, dn: &[Complex<R>]) -> Result<R> {
         let d = self.layout.size();
-        if dn.len() != d * d || dn.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+        if dn.len() != d * d
+            || dn
+                .iter()
+                .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
+        {
             return Err(invalid("the direction needs 2p x 2p finite entries"));
         }
         let v = self.data.as_slice();
         Ok((0..d)
             .flat_map(|a| (0..d).map(move |b| (a, b)))
             .map(|(a, b)| (v[a * d + b] * dn[b * d + a]).re)
-            .sum())
+            .fold(-R::ZERO, |sum, x| sum + x))
     }
 }
 
 /// `E_U`, its split and the operator of one shell.
 #[derive(Debug)]
-pub struct Evaluation {
-    pub energy: f64,
+pub struct Evaluation<R: Real = f64> {
+    pub energy: R,
     /// `E_U / U_eff = (1/2) Tr[n - n n]`, the `dE/dU` Hellmann-Feynman factor (defined at `U_eff = 0`).
-    pub per_u_eff: f64,
+    pub per_u_eff: R,
     /// `E_Hub` of the simplified form (see the header).
-    pub interaction: f64,
+    pub interaction: R,
     /// `E_dc` with the vector moment (see the header).
-    pub double_counting: f64,
+    pub double_counting: R,
     /// `Tr[sigma n]`.
-    pub spin_vector: [f64; 3],
-    pub potential: Potential,
+    pub spin_vector: [R; 3],
+    pub potential: Potential<R>,
 }
 
 /// Evaluates the correction for one shell (Dudarev FLL, rotationally invariant Liechtenstein FLL,
 /// or Around Mean Field for any `l <= MAX_L` with default Slater ratios). The potential is
 /// reserved from `ctx` before anything is computed; on error nothing is kept.
-pub fn evaluate(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evaluation> {
+pub fn evaluate<R: Real>(ctx: &Context, h: &Hubbard, n: &Occupation<R>) -> Result<Evaluation<R>> {
     match h.form {
         Form::Dudarev => evaluate_dudarev(ctx, h, n),
         Form::Liechtenstein | Form::Amf => {
@@ -288,12 +306,12 @@ pub fn evaluate(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evaluation
 
 /// Evaluates the noncollinear functional for any form using explicit Slater integral ratios
 /// `ratios` (ignored for `Form::Dudarev`; used for `Form::Liechtenstein` and `Form::Amf`).
-pub fn evaluate_with_ratios(
+pub fn evaluate_with_ratios<R: Real>(
     ctx: &Context,
     h: &Hubbard,
     ratios: &Ratios,
-    n: &Occupation,
-) -> Result<Evaluation> {
+    n: &Occupation<R>,
+) -> Result<Evaluation<R>> {
     if h.form == Form::Dudarev {
         return evaluate_dudarev(ctx, h, n);
     }
@@ -312,12 +330,12 @@ pub fn evaluate_with_ratios(
 
 /// Evaluates the noncollinear Liechtenstein functional using explicit Slater integral ratios
 /// `ratios` (`F^4/F^2` and, for `f`, `F^6/F^2`).
-pub fn evaluate_liechtenstein_with_ratios(
+pub fn evaluate_liechtenstein_with_ratios<R: Real>(
     ctx: &Context,
     h: &Hubbard,
     ratios: &Ratios,
-    n: &Occupation,
-) -> Result<Evaluation> {
+    n: &Occupation<R>,
+) -> Result<Evaluation<R>> {
     if h.form != Form::Liechtenstein {
         return Err(invalid(format!(
             "expected '{}' form for Slater Liechtenstein evaluation, got '{}'",
@@ -360,11 +378,16 @@ pub fn spinor_linear(
     Ok(Potential { layout, data })
 }
 
-fn evaluate_dudarev(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evaluation> {
+fn evaluate_dudarev<R: Real>(
+    ctx: &Context,
+    h: &Hubbard,
+    n: &Occupation<R>,
+) -> Result<Evaluation<R>> {
     let (layout, d, p) = (n.layout, n.layout.size(), n.layout.width());
-    let mut potential = ctx.allocate::<C64>(d * d)?;
+    let mut potential = ctx.allocate::<Complex<R>>(d * d)?;
     let data = n.data.as_slice();
-    let (mut trace, mut square) = ([0.; 2], [[0.; 2]; 2]);
+    let (zero, half_scalar) = (R::ZERO, R::constant(0.5));
+    let (mut trace, mut square) = ([zero; 2], [[zero; 2]; 2]);
     for a in 0..d {
         for b in 0..d {
             square[a / p][b / p] += hermitian(d, data, a, b).norm_sqr();
@@ -373,32 +396,43 @@ fn evaluate_dudarev(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evalua
     }
     // Block by block in the collinear order, then the two spin-flip blocks: for a
     // block-diagonal n the cross terms are exact zeros and E equals the collinear value.
-    let mut g = 0.;
-    g += 0.5 * (trace[0] - square[0][0]);
-    g += 0.5 * (trace[1] - square[1][1]);
-    g -= 0.5 * (square[0][1] + square[1][0]);
-    let u_eff = h.u_eff();
+    let mut g = zero;
+    g += half_scalar * (trace[0] - square[0][0]);
+    g += half_scalar * (trace[1] - square[1][1]);
+    g -= half_scalar * (square[0][1] + square[1][0]);
+    let u_eff = R::constant(h.u_eff());
     if !h.is_inert() {
-        let half = C64::new(0.5, 0.);
+        let half = Complex::new(half_scalar, zero);
         let out = potential.as_mut_slice();
         for a in 0..d {
             for b in 0..d {
-                let identity = if a == b { half } else { C64::default() };
+                let identity = if a == b {
+                    half
+                } else {
+                    Complex::new(zero, zero)
+                };
                 out[a * d + b] = (identity - hermitian(d, data, a, b)) * u_eff;
             }
         }
     }
     let spin_vector = pauli(layout, data);
+    let moment_squared = spin_vector
+        .iter()
+        .map(|x| *x * *x)
+        .fold(-R::ZERO, |sum, x| sum + x);
     let (total, moment) = (
         trace[0] + trace[1],
-        spin_vector.iter().map(|x| x * x).sum::<f64>().sqrt(),
+        nalgebra::ComplexField::sqrt(moment_squared),
     );
-    let (plus, minus) = (0.5 * (total + moment), 0.5 * (total - moment));
+    let (plus, minus) = (
+        half_scalar * (total + moment),
+        half_scalar * (total - moment),
+    );
     let squares = square[0][0] + square[1][1] + square[0][1] + square[1][0];
     Ok(Evaluation {
         energy: u_eff * g,
         per_u_eff: g,
-        interaction: hubbard::interaction(h, plus, minus, squares, 0.),
+        interaction: hubbard::interaction(h, plus, minus, squares, zero),
         double_counting: hubbard::double_counting(h, plus, minus),
         spin_vector,
         potential: Potential {
@@ -408,33 +442,37 @@ fn evaluate_dudarev(ctx: &Context, h: &Hubbard, n: &Occupation) -> Result<Evalua
     })
 }
 
-fn evaluate_liechtenstein_core(
+fn evaluate_liechtenstein_core<R: Real>(
     ctx: &Context,
     h: &Hubbard,
     coupling: &Coupling,
     integrals: &[f64],
-    n: &Occupation,
-) -> Result<Evaluation> {
+    n: &Occupation<R>,
+) -> Result<Evaluation<R>> {
     let (layout, d, p) = (n.layout, n.layout.size(), n.layout.width());
-    let mut potential = ctx.allocate::<C64>(d * d)?;
+    let mut potential = ctx.allocate::<Complex<R>>(d * d)?;
     let data = n.data.as_slice();
+    let (zero, one, half) = (R::ZERO, R::ONE, R::constant(0.5));
+    let czero = Complex::new(zero, zero);
+    let (u_r, j_r) = (R::constant(h.u), R::constant(h.j));
 
     // Exact Hermitian spin blocks n^{s t}_{ab} and total orbital occupation N = n^{00} + n^{11}.
     // For AMF, subtract each spin block's orbital mean (Tr[n^{st}] / p) I_p so that
     // E_U^AMF[n] = E_Hub[n_tilde] and V_U^AMF[n] = V_Hub[n_tilde] with zero cancellation.
-    let mut blocks = vec![C64::default(); 4 * p * p];
-    let mut n_total = vec![C64::default(); p * p];
+    let mut blocks = vec![czero; 4 * p * p];
+    let mut n_total = vec![czero; p * p];
     for s in 0..2 {
         for t in 0..2 {
             let blk = (s * 2 + t) * (p * p);
             let mean = if h.form == Form::Amf {
-                let mut block_tr = C64::default();
+                let mut block_tr = czero;
                 for a in 0..p {
                     block_tr += hermitian(d, data, s * p + a, t * p + a);
                 }
-                block_tr / (p as f64)
+                let p_f = R::constant(p as f64);
+                Complex::new(block_tr.re / p_f, block_tr.im / p_f)
             } else {
-                C64::default()
+                czero
             };
             for a in 0..p {
                 for b in 0..p {
@@ -451,29 +489,32 @@ fn evaluate_liechtenstein_core(
         }
     }
 
-    let mut tr = 0.0_f64;
+    let mut tr = zero;
     for a in 0..d {
         tr += data[a * d + a].re;
     }
-    let mut sq_eff = 0.0_f64;
+    let mut sq_eff = zero;
     for val in &blocks {
         sq_eff += val.norm_sqr();
     }
     let spin_vector = pauli(layout, data);
-    let m2 = spin_vector.iter().map(|x| x * x).sum::<f64>();
-    let moment = m2.sqrt();
-    let (plus, minus) = (0.5 * (tr + moment), 0.5 * (tr - moment));
+    let m2 = spin_vector
+        .iter()
+        .map(|x| *x * *x)
+        .fold(-R::ZERO, |sum, x| sum + x);
+    let moment = nalgebra::ComplexField::sqrt(m2);
+    let (plus, minus) = (half * (tr + moment), half * (tr - moment));
     let per_u_eff = match h.form {
-        Form::Amf => -0.5 * sq_eff,
-        _ => 0.5 * (tr - sq_eff),
+        Form::Amf => -half * sq_eff,
+        _ => half * (tr - sq_eff),
     };
 
     if h.is_inert() {
         return Ok(Evaluation {
-            energy: 0.0,
+            energy: zero,
             per_u_eff,
-            interaction: 0.0,
-            double_counting: 0.0,
+            interaction: zero,
+            double_counting: zero,
             spin_vector,
             potential: Potential {
                 layout,
@@ -482,33 +523,35 @@ fn evaluate_liechtenstein_core(
         });
     }
 
+    // The interaction tensor is a table of the run (float64 integrals), rounded once.
     let p4 = p.pow(4);
-    let mut v = vec![0.0_f64; p4];
+    let mut v_table = vec![0.0_f64; p4];
     for (i, &k) in coupling.orders().iter().enumerate() {
         let fk = integrals[i];
         let tensor = coupling.tensor(k)?;
         for idx in 0..p4 {
-            v[idx] += fk * tensor[idx];
+            v_table[idx] += fk * tensor[idx];
         }
     }
+    let v: Vec<R> = v_table.iter().map(|x| R::constant(*x)).collect();
 
     // E_Hub = 0.5 * sum_abcd v_abcd [ N_ca N_db - sum_{s,t} n^{ts}_{da} n^{st}_{cb} ].
-    let block = |s: usize, t: usize| -> &[C64] {
+    let block = |s: usize, t: usize| -> &[Complex<R>] {
         let start = (s * 2 + t) * (p * p);
         &blocks[start..start + p * p]
     };
-    let mut e_dir = 0.0_f64;
-    let mut e_exch = 0.0_f64;
+    let mut e_dir = zero;
+    let mut e_exch = zero;
     for a in 0..p {
         for b in 0..p {
             for c in 0..p {
                 for dd in 0..p {
                     let v_val = v[((a * p + b) * p + c) * p + dd];
-                    if v_val == 0.0 {
+                    if v_val == zero {
                         continue;
                     }
                     e_dir += v_val * (n_total[c * p + a] * n_total[dd * p + b]).re;
-                    let mut term_exch = 0.0_f64;
+                    let mut term_exch = zero;
                     for s in 0..2 {
                         for t in 0..2 {
                             let n_ts = block(t, s);
@@ -521,23 +564,24 @@ fn evaluate_liechtenstein_core(
             }
         }
     }
-    let quad_energy = 0.5 * (e_dir - e_exch);
+    let quad_energy = half * (e_dir - e_exch);
     let (mx, my, mz) = (spin_vector[0], spin_vector[1], spin_vector[2]);
     let (energy, interaction, double_counting, dc_scalar, dc_mag) = match h.form {
         Form::Liechtenstein => {
             // Spin-rotationally invariant FLL double-counting:
             // dE_dc/dn = [U(N - 1/2) - J/2 (N - 1)] I - (J/2) (m . sigma).
             let dc = hubbard::double_counting(h, plus, minus);
-            let scalar = h.u * (tr - 0.5) - 0.5 * h.j * (tr - 1.0);
-            (quad_energy - dc, quad_energy, dc, scalar, 0.5 * h.j)
+            let scalar = u_r * (tr - half) - half * j_r * (tr - one);
+            (quad_energy - dc, quad_energy, dc, scalar, half * j_r)
         }
         Form::Amf => {
             // Spin-rotationally invariant Around Mean Field double-counting:
             // E_dc^AMF = U/2 N^2 - (U + 2l J)/(4(2l+1)) (N^2 + |m|^2),
             // already subtracted via the traceless blocks n_tilde.
-            let c = (h.u + 2.0 * (layout.l as f64) * h.j) / (2.0 * (p as f64));
-            let dc = 0.5 * h.u * tr * tr - 0.5 * c * (tr * tr + m2);
-            (quad_energy, quad_energy + dc, dc, 0.0, 0.0)
+            let c =
+                (u_r + R::constant(2.0 * (layout.l as f64)) * j_r) / R::constant(2.0 * (p as f64));
+            let dc = half * u_r * tr * tr - half * c * (tr * tr + m2);
+            (quad_energy, quad_energy + dc, dc, zero, zero)
         }
         Form::Dudarev => {
             return Err(invalid(
@@ -548,12 +592,12 @@ fn evaluate_liechtenstein_core(
 
     let dc_spin = [
         [
-            C64::new(dc_scalar - dc_mag * mz, 0.0),
-            C64::new(-dc_mag * mx, dc_mag * my),
+            Complex::new(dc_scalar - dc_mag * mz, zero),
+            Complex::new(-dc_mag * mx, dc_mag * my),
         ],
         [
-            C64::new(-dc_mag * mx, -dc_mag * my),
-            C64::new(dc_scalar + dc_mag * mz, 0.0),
+            Complex::new(-dc_mag * mx, -dc_mag * my),
+            Complex::new(dc_scalar + dc_mag * mz, zero),
         ],
     ];
 
@@ -563,36 +607,33 @@ fn evaluate_liechtenstein_core(
             let n_st = block(s, t);
             for a in 0..p {
                 for b in 0..p {
-                    let mut dir = C64::default();
-                    let mut exch = C64::default();
+                    let mut dir = czero;
+                    let mut exch = czero;
                     for c in 0..p {
                         for dd in 0..p {
                             if s == t {
                                 let v_dir = v[((a * p + c) * p + b) * p + dd];
-                                if v_dir != 0.0 {
+                                if v_dir != zero {
                                     dir += n_total[dd * p + c] * v_dir;
                                 }
                             }
                             let v_exc = v[((a * p + c) * p + dd) * p + b];
-                            if v_exc != 0.0 {
+                            if v_exc != zero {
                                 exch += n_st[dd * p + c] * v_exc;
                             }
                         }
                     }
-                    let dc = if a == b {
-                        dc_spin[s][t]
-                    } else {
-                        C64::default()
-                    };
+                    let dc = if a == b { dc_spin[s][t] } else { czero };
                     out[(s * p + a) * d + (t * p + b)] = dir - exch - dc;
                 }
             }
         }
     }
     for r in 0..d {
-        out[r * d + r] = C64::new(out[r * d + r].re, 0.0);
+        out[r * d + r] = Complex::new(out[r * d + r].re, zero);
         for c in (r + 1)..d {
-            let sym = 0.5 * (out[r * d + c] + out[c * d + r].conj());
+            let s = out[r * d + c] + out[c * d + r].conj();
+            let sym = Complex::new(half * s.re, half * s.im);
             out[r * d + c] = sym;
             out[c * d + r] = sym.conj();
         }

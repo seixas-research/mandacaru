@@ -63,10 +63,7 @@ fn operator<T: Scalar>(
                     }
                 })
                 .collect();
-            labels.push((
-                label,
-                entered(C64::new(real(&mut seed), real(&mut seed))),
-            ));
+            labels.push((label, entered(C64::new(real(&mut seed), real(&mut seed)))));
         }
     }
     Operator::new(ctx, n, &labels).unwrap()
@@ -74,12 +71,7 @@ fn operator<T: Scalar>(
 
 /// A finite state of `d` amplitudes with `nonzero` of them nonzero, spread over the basis, and
 /// `negative_zeros` more holding a `-0.0` component (a zero the scatter must skip like any other).
-fn state<T: Scalar>(
-    d: usize,
-    nonzero: usize,
-    negative_zeros: usize,
-    seed: u64,
-) -> Vec<Complex<T>> {
+fn state<T: Scalar>(d: usize, nonzero: usize, negative_zeros: usize, seed: u64) -> Vec<Complex<T>> {
     let mut seed = seed;
     let zero = Complex::<T>::default();
     let mut out = vec![zero; d];
@@ -439,7 +431,10 @@ fn a_generator_the_restriction_refuses_falls_back_inside_a_restricted_screen() {
         ],
     ];
     let slots = [7, 8, 300];
-    let (mut one, mut eight) = (problem::<f64>(1, "fermionic"), problem::<f64>(8, "fermionic"));
+    let (mut one, mut eight) = (
+        problem::<f64>(1, "fermionic"),
+        problem::<f64>(8, "fermionic"),
+    );
     for problem in [&mut one, &mut eight] {
         for (&slot, masks) in slots.iter().zip(masks) {
             problem.pool[slot].operator =

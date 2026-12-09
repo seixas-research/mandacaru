@@ -47,7 +47,7 @@ def test_an_aufbau_inverted_scf_writes_not_aufbau_in_scf_summary(tmp_path):
     atoms = Atoms("O2", positions=[[0, 0, 0], [0.02, 0, 1.21]], cell=[6.0, 6.0, 7.0])
     atoms.center()
     atoms.calc = Mandacaru(
-        method="dft", xc="lda", grid_spacing=0.35, trace=False, txt=str(log),
+        method="dft", xc="lda", grid_spacing=0.5, trace=False, txt=str(log),
         basis={"name": "PAW-LCAO", "size": "SZ"},
         smearing={"method": "fermi-dirac", "width": 1e-6},
     )

@@ -296,6 +296,37 @@ fn confinement_bytes(ds: &PawDataset) -> usize {
         .saturating_mul(2 * size_of::<f64>())
 }
 
+/// What a finished basis is stored under: the content digest of the dataset (its physics, not its
+/// file), the recipe as text (every field, floats in their round-trip form) and the width of the
+/// calling thread's workers, so that a stored basis is the one the same call would build.
+#[derive(Clone, PartialEq, Eq)]
+struct StoreKey {
+    dataset: String,
+    recipe: String,
+    width: usize,
+}
+
+/// The finished bases kept for the next call that asks for the same one, oldest first. A basis
+/// depends on its dataset and recipe alone, and a run asks for the same few elements again and
+/// again; the store is bounded by [`STORE_ENTRIES`] and [`STORE_BYTES`], and a basis is copied
+/// out of it, so what a caller gets is its own.
+static STORE: std::sync::Mutex<Vec<(StoreKey, usize, (Vec<Shell>, Report))>> =
+    std::sync::Mutex::new(Vec::new());
+const STORE_ENTRIES: usize = 24;
+const STORE_BYTES: usize = 48 << 20;
+/// The smallest memory budget a context must have for the store to answer: a smaller budget is a
+/// request to be held to what a build holds, so such a context always builds, and a refusal by the
+/// budget never depends on what ran before.
+const STORE_MIN_BUDGET: usize = 256 << 20;
+
+fn shells_bytes((shells, _): &(Vec<Shell>, Report)) -> usize {
+    shells
+        .iter()
+        .map(|shell| (shell.r.len() + shell.values.len()) * size_of::<f64>())
+        .sum::<usize>()
+        + (4 << 10)
+}
+
 /// The basis shells of the element of `ds`, in build order (states, then polarization).
 ///
 /// The states are independent of each other (the confined orbital and the zetas of each): each
@@ -303,7 +334,43 @@ fn confinement_bytes(ds: &PawDataset) -> usize {
 /// and the bound level of each empty channel. The shells are assembled in the order of the
 /// states, so the result does not depend on the thread count. The filters run one after another,
 /// each on all the workers.
+///
+/// A basis already built for the same dataset content and recipe on the same width is returned
+/// from a bounded store instead of being built again ([`StoreKey`]): the values are the ones the
+/// build returned, bit for bit. A context with a budget below [`STORE_MIN_BUDGET`] builds.
 pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<Shell>, Report)> {
+    recipe.check()?;
+    if ctx.memory_limit() < STORE_MIN_BUDGET {
+        return build_species(ctx, ds, recipe);
+    }
+    let key = StoreKey {
+        dataset: ds.content_sha256(ctx)?,
+        recipe: format!("{recipe:?}"),
+        width: ctx.lanes(Level::Threads, usize::MAX),
+    };
+    {
+        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, found)) = store.iter().find(|(stored, _, _)| *stored == key) {
+            return Ok(found.clone());
+        }
+    }
+    let built = build_species(ctx, ds, recipe)?;
+    let bytes = shells_bytes(&built);
+    if bytes <= STORE_BYTES {
+        let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        if !store.iter().any(|(stored, _, _)| *stored == key) {
+            while store.len() >= STORE_ENTRIES
+                || store.iter().map(|(_, held, _)| held).sum::<usize>() + bytes > STORE_BYTES
+            {
+                store.remove(0);
+            }
+            store.push((key, bytes, built.clone()));
+        }
+    }
+    Ok(built)
+}
+
+fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<Shell>, Report)> {
     recipe.check()?;
     let r = ds.r.as_slice();
     let states = basis_states(ctx, ds)?;

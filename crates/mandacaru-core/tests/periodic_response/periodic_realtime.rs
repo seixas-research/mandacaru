@@ -91,7 +91,7 @@ fn exact_current(prepared: &Prepared, strength: f64, times: &[f64]) -> Vec<[f64;
 #[test]
 fn a_frozen_hamiltonian_gives_the_exact_spectral_current() {
     // R8: no rebuild, so the exponential is exact at any dt and any A_0 (here far from linear).
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     for (time_step, steps) in [(0.2, 30), (0.6, 10)] {
         let mut request = Request::new([1., 0.3, 0.], 0.05, time_step, steps);
@@ -145,7 +145,7 @@ fn the_independent_particle_current_is_the_band_sum_series() {
     // removed, and epsilon(z) = 1 + (4 pi / Omega) sum_t a_t / (gap_t^2 - z^2), a_t = 2 g w_t /
     // gap_t: the sign and the prefactor of the real-time dielectric function, from the band
     // sum of `transitions`, which shares only P with the propagation.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let lines = transitions(
         &sampler,
@@ -238,7 +238,7 @@ fn the_independent_particle_current_is_the_band_sum_series() {
 #[test]
 fn the_kicked_crystal_conserves_its_norm_and_energy() {
     // R2 (crystal): orthonormal orbitals, and an energy drift that falls as dt^2.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mut drifts = vec![];
     for (time_step, steps) in [(0.4, 25), (0.2, 50)] {
@@ -267,7 +267,7 @@ fn the_kicked_crystal_conserves_its_norm_and_energy() {
 fn a_ramp_balances_the_power_of_the_field() {
     // R2 (crystal): under A(t) = A_0 s(t) e, E(T) - E(0) = int Omega j . E dt with
     // E_field = -dA/dt (a smooth test field; the integral is the trapezoid of the samples).
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let strength = 0.02;
     let mut request = Request::new([1., 0., 0.], strength, 0.1, 200);
@@ -709,7 +709,7 @@ fn dihydrogen(ctx: &Context, mesh: [usize; 3], model: Model) -> Solved {
         recipes: None,
         projector_basis: "raw".into(),
         lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
-        grid_shape: [15, 15, 15],
+        grid_shape: [12, 12, 12],
         atoms: [0.5 - half_bond, 0.5 + half_bond]
             .iter()
             .map(|z| AtomSpec {
@@ -774,7 +774,7 @@ fn ferromagnetic_hydrogen(
         recipes: None,
         projector_basis: "raw".into(),
         lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
-        grid_shape: [15, 15, 15],
+        grid_shape: [12, 12, 12],
         atoms: vec![AtomSpec {
             species: 0,
             symbol: "H".into(),
@@ -1083,7 +1083,7 @@ fn unsupported_requests_are_refused_by_name() {
         .unwrap_err()
         .to_string()
         .contains("hartree"));
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let zero = Request::new([1., 0., 0.], 0., 0.2, 1);
     assert!(propagate(&sampler, &zero)
@@ -1102,7 +1102,7 @@ fn a_spin_polarized_closed_shell_and_pbe_propagate() {
     // A closed shell run spin-polarized (two equal channels) carries the unpolarized current, and
     // PBE (pbe-sr LiH) conserves its energy after a kick like LDA.
     let request = Request::new([1., 0., 0.], 0.01, 0.2, 20);
-    let plain = solve(&lih("lda-sr"));
+    let plain = lih_solved();
     let mut polarized = lih("lda-sr");
     polarized.spin = true;
     let polarized = solve(&polarized);
@@ -1139,7 +1139,7 @@ fn the_independent_particle_spectrum_obeys_kramers_kronig_and_the_f_sum() {
     // is analytic above and real-time symmetric, so Re f(omega) = (2 / pi) P int omega' Im f /
     // (omega'^2 - omega^2), and int omega Im epsilon d omega = 2 pi^2 N_dia / Omega for the
     // corrected current (whatever gamma), 2 pi^2 N / Omega for the raw one (its Drude term).
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let strength = 1e-3;
     let mut request = Request::new([1., 0., 0.], strength, 0.1, 6000);
@@ -1215,7 +1215,7 @@ fn the_independent_particle_spectrum_obeys_kramers_kronig_and_the_f_sum() {
 fn the_moved_basis_with_a_frozen_hamiltonian_is_exact() {
     // R8 for F2: the transferred bands evolve field-free under the frozen H_o at k + A, so the
     // current equals the exact spectral evolution there (no A in H, none in j), at any dt.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     for (time_step, steps) in [(0.2, 30), (0.6, 10)] {
         let mut request = Request::new([1., 0.3, 0.], 0.05, time_step, steps);
@@ -1254,7 +1254,7 @@ fn silicon() -> Cell {
             Vector3::new(a, 0., a),
             Vector3::new(a, a, 0.),
         ]),
-        grid: [20, 20, 20],
+        grid: [16, 16, 16],
         fractional: vec![[0.; 3], [0.25; 3]],
         moments: vec![0., 0.],
         spin: false,
@@ -1303,7 +1303,9 @@ fn silicon_holds_the_frozen_identity_the_band_sum_series_and_the_power_balance()
     )
     .unwrap();
     let strength = 1e-3;
-    let mut request = Request::new([1., 0., 0.], strength, 0.2, 300);
+    // 150 steps of 0.2 (the series is compared at every sampled time, so a shorter window is the
+    // same comparison on fewer points; the bound below is unchanged and unmeasured at 150).
+    let mut request = Request::new([1., 0., 0.], strength, 0.2, 150);
     request.kernel = Kernel::Independent;
     let (odd, kicked) = odd_current(&sampler, &request);
     let series: Vec<f64> = kicked
@@ -1465,10 +1467,13 @@ fn a_meta_gga_crystal_propagates_with_the_gauge_invariant_kinetic_density() {
     // falls as dt^2.
     let mut cell = lih("lda-sr");
     cell.functional = "r2scan";
+    // A coarser grid than the shared cell's 20 x 19 x 22: every check compares two routes or two
+    // time steps of the same grid.
+    cell.grid = [16, 15, 18];
     let solved = solve(&cell);
     let sampler = solved.sampler();
     let mut drifts = vec![];
-    for (time_step, steps) in [(0.2, 40), (0.1, 80)] {
+    for (time_step, steps) in [(0.2, 20), (0.1, 40)] {
         let mut request = Request::new([1., 0.3, 0.], 0.02, time_step, steps);
         // The energy does not read the correction: skip the ramp that would measure it.
         request.statics = Some([0.; 3]);
@@ -1495,7 +1500,7 @@ fn a_meta_gga_crystal_propagates_with_the_gauge_invariant_kinetic_density() {
         ("adiabatic+moved", Kernel::Adiabatic, Formulation::Moved),
         ("hartree+moved", Kernel::Hartree, Formulation::Moved),
     ] {
-        let mut req1 = Request::new([1., 0., 0.], 0.005, 0.2, 20);
+        let mut req1 = Request::new([1., 0., 0.], 0.005, 0.2, 10);
         req1.kernel = kernel;
         req1.formulation = formulation;
         req1.statics = Some([0.; 3]);
@@ -1779,7 +1784,7 @@ fn in_a_crystal_tau_tilde_keeps_the_partial_cores_share_in_the_field() {
 fn the_band_sum_tensor_is_symmetric_on_a_skew_cell() {
     // The column N_dia e of the corrected current's off-diagonal part: on the skew LiH cell the
     // tensor has nonzero off-diagonal elements, and N_xy from the x column equals N_yx from y.
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap();
     let column = |e: [f64; 3]| {
@@ -1836,6 +1841,9 @@ fn check_rvv10_propagation(
     let mut cell = lih(dataset);
     cell.functional = functional;
     cell.spinor = spinor;
+    // A coarser grid (16 x 15 x 18 against the shared cell's 20 x 19 x 22): the propagation is
+    // compared with the SCF of the same grid, so the checks hold on any grid.
+    cell.grid = [16, 15, 18];
     let solved = solve(&cell);
     let (e_diff, run) = {
         let sampler = solved.sampler();
@@ -1906,7 +1914,7 @@ fn charged_crystal_realtime_conserves_norm_and_energy() {
         recipes: None,
         projector_basis: "raw".into(),
         lattice: Matrix3::from_diagonal(&Vector3::new(6., 6., 6.)),
-        grid_shape: [15, 15, 15],
+        grid_shape: [12, 12, 12],
         atoms: [[0.5, 0.5, 0.42], [0.42, 0.5, 0.56], [0.58, 0.5, 0.56]]
             .iter()
             .map(|&fractional| AtomSpec {
@@ -1949,7 +1957,7 @@ fn charged_crystal_realtime_conserves_norm_and_energy() {
 
 #[test]
 fn snapshot_loaded_crystal_propagates_identically_to_in_memory() {
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let request = Request::new([1., 0., 0.], 0.005, 0.2, 20);
     let in_mem = propagate(&solved.sampler(), &request).unwrap();
 

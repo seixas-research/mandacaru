@@ -58,16 +58,17 @@
 //! ([`spinor_mean_field_gradient`]) and crystal stress ([`mean_field_stress`]) differentiate the
 //! folded spin-orbit term as well.
 //!
-//! Not in the first version, refused by name: `precision="float32"`.
+//! At `precision="float32"` the supercell's function stacks are stored in float32 (rounded once
+//! from the float64 sums its one-body blocks are formed from).
 use super::super::{integrals::Translations, invalid, MolecularIntegrals, SpatialGrid};
 use super::{madelung_constant, Supercell};
 use mandacaru_basis::{Basis, Orbital, Radial};
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::spline::Cubic;
 use mandacaru_math::storage::MatrixSource;
+use mandacaru_math::storage::RealSamples;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Geometry, LengthUnit, Result};
-use mandacaru_math::{storage::Precision, storage::RealSamples};
 use mandacaru_models::spin::SpinRep;
 use mandacaru_periodic::pairing::{Conjugation, Pairing};
 use mandacaru_periodic::setup::PeriodicSetup;
@@ -129,6 +130,21 @@ fn real_harmonics(
 
 /// The largest imaginary part a folded block may keep (relative to its largest entry).
 pub const REAL_TOLERANCE: f64 = 1e-10;
+
+/// The largest imaginary part a folded block may keep at float32 (relative to its largest
+/// entry): the crystal's per-k blocks of a float32 setup carry float32 rounding, a few
+/// hundred times the float32 epsilon at most (the H2 chain's folded one-body operator keeps
+/// 3.6e-7), so the float64 tolerance cannot be met and a time-reversal violation is told from
+/// the rounding by this one.
+pub const REAL_TOLERANCE_FLOAT32: f64 = 1e-5;
+
+/// [`REAL_TOLERANCE`] of the precision of `setup`.
+fn real_tolerance(setup: &PeriodicSetup) -> f64 {
+    match setup.precision {
+        mandacaru_math::storage::Precision::Float32 => REAL_TOLERANCE_FLOAT32,
+        mandacaru_math::storage::Precision::Float64 => REAL_TOLERANCE,
+    }
+}
 
 /// Where a Hamiltonian comes from ([`MolecularIntegrals::kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,11 +209,6 @@ impl PawSupercell {
         let pairing = mesh_pairing(ctx, setup, mesh)?;
         let (cells, kpoints) = mesh_points(&mesh)?;
         let count = cells.len();
-        if setup.precision != Precision::Float64 {
-            return Err(invalid(
-                "the PAW-LCAO supercell is built in float64 only: use precision='float64'",
-            ));
-        }
         let crystal = setup.build(ctx)?;
         // The crystal's basis carries complex harmonics; the supercell's functions are real.
         let description = setup.description.as_ref().ok_or_else(|| {
@@ -294,7 +305,7 @@ impl PawSupercell {
         let real = |block: DMatrix<C64>, what: &str| -> Result<DMatrix<f64>> {
             let imaginary = block.iter().fold(0f64, |a, v| a.max(v.im.abs()));
             let largest = block.iter().fold(0f64, |a, v| a.max(v.norm()));
-            if imaginary > REAL_TOLERANCE * largest.max(1e-300) {
+            if imaginary > real_tolerance(setup) * largest.max(1e-300) {
                 return Err(invalid(format!(
                     "the folded supercell {what} keeps an imaginary part of {imaginary:e} (largest entry {largest:e}): its per-k blocks are not time-reversal symmetric"
                 )));
@@ -326,7 +337,7 @@ impl PawSupercell {
             let skew = (&folded - folded.adjoint())
                 .iter()
                 .fold(0f64, |a, v| a.max(v.norm()));
-            if skew > REAL_TOLERANCE * largest.max(1e-300) {
+            if skew > real_tolerance(setup) * largest.max(1e-300) {
                 return Err(invalid(format!(
                     "the folded supercell spin-orbit term is not Hermitian (departure {skew:e}, largest entry {largest:e})"
                 )));
@@ -717,12 +728,12 @@ pub fn two_body_energies(
     )
 }
 
-/// `d<phi_p|S|phi_q>/dtau_axis` of the functions of `frame` for the motion of the primitive
-/// atom `atom` (three `r x r` matrices, from the derivative functions' pair densities), the same
-/// from their `G = 0` charge, and the gap of the sampled Bloch sums: the gate of the derivative
 /// Metric and charge gradients along Cartesian axes plus sample count.
 pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
 
+/// `d<phi_p|S|phi_q>/dtau_axis` of the functions of `frame` for the motion of the primitive
+/// atom `atom` (three `r x r` matrices, from the derivative functions' pair densities), the same
+/// from their `G = 0` charge, and the gap of the sampled Bloch sums: the gate of the derivative
 /// functions against the overlap's own derivative.
 pub fn metric_gradient(
     ctx: &Context,
@@ -1707,11 +1718,6 @@ fn mesh_crystal(ctx: &Context, setup: &PeriodicSetup, mesh: [usize; 3]) -> Resul
     if mesh.contains(&0) {
         return Err(invalid("every mesh size must be a positive integer"));
     }
-    if setup.precision != Precision::Float64 {
-        return Err(invalid(
-            "the PAW-LCAO supercell is built in float64 only: use precision='float64'",
-        ));
-    }
     let pairing = mesh_pairing(ctx, setup, mesh)?;
     let (cells, kpoints) = mesh_points(&mesh)?;
     let count = cells.len();
@@ -1794,7 +1800,7 @@ impl MolecularIntegrals {
     /// ion-ion and Madelung constants. The supercell's atoms are cell-major, the first mesh axis
     /// slowest ([`Supercell`]); its functions are the crystal's filtered shells summed over the
     /// supercell's images. A spin-orbit dataset also keeps its folded spin-orbit term (see the
-    /// module). Refused by name: float32.
+    /// module).
     pub fn paw_supercell(
         ctx: &Context,
         setup: Arc<PeriodicSetup>,
@@ -1805,12 +1811,26 @@ impl MolecularIntegrals {
     }
 }
 
-fn build(
+impl<R: crate::real::MolecularReal> MolecularIntegrals<R> {
+    /// [`MolecularIntegrals::paw_supercell`] in the scalar `R`: the engine's float64 blocks are
+    /// rounded once into the object's own matrices, and the function stacks are stored at the
+    /// precision of `setup`.
+    pub fn paw_supercell_as(
+        ctx: &Context,
+        setup: Arc<PeriodicSetup>,
+        mesh: [usize; 3],
+        cholesky: Option<f64>,
+    ) -> Result<Self> {
+        ctx.run(|| build(ctx, setup, mesh, cholesky))
+    }
+}
+
+fn build<R: crate::real::MolecularReal>(
     ctx: &Context,
     setup: Arc<PeriodicSetup>,
     mesh: [usize; 3],
     cholesky: Option<f64>,
-) -> Result<MolecularIntegrals> {
+) -> Result<MolecularIntegrals<R>> {
     let description = setup.description.as_ref().ok_or_else(|| {
         invalid("the PAW-LCAO supercell needs the description of the crystal's basis")
     })?;
@@ -1831,13 +1851,13 @@ fn build(
         * vectors.transpose();
     let samples = |frame: &DMatrix<f64>| -> Result<RealSamples> {
         let built = basis_samples(&cells.crystal, mesh, &cells.points, &cells.harmonics, frame)?;
-        if built.imaginary > REAL_TOLERANCE {
+        if built.imaginary > real_tolerance(&setup) {
             return Err(invalid(format!(
                 "the supercell functions keep an imaginary part of {:e} of their largest value",
                 built.imaginary
             )));
         }
-        let mut out = RealSamples::zeros(ctx, Precision::Float64, built.values.len())?;
+        let mut out = RealSamples::zeros(ctx, setup.precision, built.values.len())?;
         out.fill_range(0, &built.values)?;
         Ok(out)
     };
@@ -2282,7 +2302,7 @@ fn solve_supercell_ks(
         } else {
             let max_abs = f_lowdin.iter().fold(0f64, |a, z| a.max(z.norm())).max(1.);
             let max_im = f_lowdin.iter().fold(0f64, |a, z| a.max(z.im.abs()));
-            if max_im > REAL_TOLERANCE * max_abs {
+            if max_im > real_tolerance(&source.setup) * max_abs {
                 return Err(invalid(format!(
                     "the folded Kohn-Sham Fock matrix keeps an imaginary part of {max_im:e}"
                 )));

@@ -308,7 +308,7 @@ fn the_first_moment_of_the_independent_epsilon2_is_the_band_sum() {
     // band sum share (the same P, the same gaps), `int omega epsilon_2 d omega = 2 pi^2 N_dia /
     // Omega`, with lines narrow against the smallest gap. The sign and the prefactor against an
     // independent route are pinned by the real-time run (R10, T6b).
-    let solved = solve(&lih("lda-sr"));
+    let solved = lih_solved();
     let sampler = solved.sampler();
     let mesh = Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap();
     for direction in [[1., 0., 0.], [0., 1., 0.]] {
@@ -504,16 +504,16 @@ fn a_bloch_sum_at_k_plus_a_carries_the_length_form_of_the_intra_atomic_position(
         }
     }
     // LiH: the F2 (length-form) and F1 (velocity-form) band sums at Gamma and k = 1/2 along a_1.
-    let lih_solved = solve(&lih("lda-sr"));
+    let lih_cell = lih_solved();
     let mut length_sum = 0.;
     for k in [[0., 0., 0.], [0.5, 0., 0.]] {
-        length_sum += transfer_weights(&lih_solved, k, 0, 1e-3)
+        length_sum += transfer_weights(lih_cell, k, 0, 1e-3)
             .iter()
             .map(|(gap, x2)| 2. * 2. * gap * x2 / 2.)
             .sum::<f64>();
     }
     let velocity = diamagnetic_sum(
-        &lih_solved.sampler(),
+        &lih_cell.sampler(),
         &Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap(),
         [1., 0., 0.],
     )

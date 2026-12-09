@@ -10,6 +10,7 @@
 //! These are exactly the moments the compensation charges give the smooth density, so the
 //! position integrals of the basis carry the all-electron dipole of every pair density.
 use super::Setup;
+use crate::real::MolecularReal;
 use mandacaru_math::Result;
 use mandacaru_paw::{momentum::one_center_gradient, momentum::SphereWaves};
 use nalgebra::DMatrix;
@@ -287,12 +288,17 @@ impl XcSpheres {
     ///
     /// with `H` and `e_{st}` the point kernel's second and contraction partials (`st` = uu, ud, dd
     /// with weights 1, 1, 1 for the terms `a_up a_up`, `a_up a_dn`, `a_dn a_dn`).
-    pub fn second_change(
+    ///
+    /// The density changes and the contractions are in the scalar `R` of the calculation; the
+    /// partial waves, the reference kernel and the angular tables are the sphere's own (float64
+    /// tables of the setup and of its spherical reference), each rounded once where it meets a
+    /// change.
+    pub fn second_change<R: MolecularReal>(
         &self,
         atom: usize,
-        up: &DMatrix<f64>,
-        down: &DMatrix<f64>,
-    ) -> Result<f64> {
+        up: &DMatrix<R>,
+        down: &DMatrix<R>,
+    ) -> Result<R> {
         let sphere = self.sphere(atom)?;
         let p = sphere.harmonics.len();
         if up.shape() != (p, p) || down.shape() != (p, p) {
@@ -301,16 +307,20 @@ impl XcSpheres {
             ));
         }
         let n = sphere.r.len();
-        let mut total = 0.;
+        // The least squared radius an angular term divides by: the smallest positive normal number
+        // of the scalar (float64: that of float64), raised so that its inverse times the largest
+        // angular momentum factor stays representable.
+        let radius_floor = f64::MIN_POSITIVE.max(R::TINY.report() * 1e3);
+        let mut total = R::ZERO;
         for (side, sign) in [(0, 1.), (1, -1.)] {
             let (waves, slopes) = (&sphere.waves[side], &sphere.wave_slopes[side]);
             for (big_l, _, g) in &sphere.gaunts {
                 let lambda = (big_l * (big_l + 1)) as f64;
-                let coefficient = |d: &DMatrix<f64>| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-                    let mut value = vec![0.; n];
-                    let mut slope = vec![0.; n];
+                let coefficient = |d: &DMatrix<R>| -> (Vec<R>, Vec<R>, Vec<R>) {
+                    let mut value = vec![R::ZERO; n];
+                    let mut slope = vec![R::ZERO; n];
                     let mut tau = if sphere.is_meta {
-                        vec![0.; n]
+                        vec![R::ZERO; n]
                     } else {
                         Vec::new()
                     };
@@ -318,16 +328,17 @@ impl XcSpheres {
                         let la = sphere.harmonics[a].0;
                         let la_ang = (la * (la + 1)) as f64;
                         for b in 0..p {
-                            let c = d[(a, b)] * g[(a, b)];
-                            if c == 0. {
+                            let c = d[(a, b)] * R::constant(g[(a, b)]);
+                            if c == R::ZERO {
                                 continue;
                             }
                             let lb = sphere.harmonics[b].0;
                             let ang_half = 0.5 * (la_ang + (lb * (lb + 1)) as f64 - lambda);
                             for k in 0..n {
-                                value[k] += c * waves[a][k] * waves[b][k];
-                                slope[k] +=
-                                    c * (slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k]);
+                                value[k] += c * R::constant(waves[a][k]) * R::constant(waves[b][k]);
+                                slope[k] += c * R::constant(
+                                    slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k],
+                                );
                                 if sphere.is_meta {
                                     let r_k = sphere.r[k];
                                     let angular = if r_k > 0. {
@@ -335,7 +346,9 @@ impl XcSpheres {
                                     } else {
                                         0.
                                     };
-                                    tau[k] += 0.5 * c * (slopes[a][k] * slopes[b][k] + angular);
+                                    tau[k] += R::constant(0.5)
+                                        * c
+                                        * R::constant(slopes[a][k] * slopes[b][k] + angular);
                                 }
                             }
                         }
@@ -350,25 +363,34 @@ impl XcSpheres {
                     let q = [
                         a[k],
                         b[k],
-                        2. * half * da[k],
-                        half * (da[k] + db[k]),
-                        2. * half * db[k],
-                        if sphere.is_meta { ta[k] } else { 0. },
-                        if sphere.is_meta { tb[k] } else { 0. },
+                        R::constant(2. * half) * da[k],
+                        R::constant(half) * (da[k] + db[k]),
+                        R::constant(2. * half) * db[k],
+                        if sphere.is_meta { ta[k] } else { R::ZERO },
+                        if sphere.is_meta { tb[k] } else { R::ZERO },
                     ];
-                    let quadratic: f64 = (0..n_vars)
-                        .map(|i| (0..n_vars).map(|j| q[i] * h[i][j] * q[j]).sum::<f64>())
+                    let quadratic: R = (0..n_vars)
+                        .map(|i| {
+                            (0..n_vars)
+                                .map(|j| q[i] * R::constant(h[i][j]) * q[j])
+                                .sum::<R>()
+                        })
                         .sum();
-                    let angular = lambda / (sphere.r[k] * sphere.r[k]).max(f64::MIN_POSITIVE);
-                    let gradient = 2.
-                        * (f[2] * (da[k] * da[k] + angular * a[k] * a[k])
-                            + f[3] * (da[k] * db[k] + angular * a[k] * b[k])
-                            + f[4] * (db[k] * db[k] + angular * b[k] * b[k]));
-                    total += sign * sphere.weights[k] * (quadratic + gradient);
+                    let angular =
+                        R::constant(lambda / (sphere.r[k] * sphere.r[k]).max(radius_floor));
+                    let gradient = R::constant(2.)
+                        * (R::constant(f[2]) * (da[k] * da[k] + angular * a[k] * a[k])
+                            + R::constant(f[3]) * (da[k] * db[k] + angular * a[k] * b[k])
+                            + R::constant(f[4]) * (db[k] * db[k] + angular * b[k] * b[k]));
+                    total += R::constant(sign * sphere.weights[k]) * (quadratic + gradient);
                 }
             }
         }
-        mandacaru_math::finite(&[total], "one-center exchange-correlation change")?;
+        if !total.is_finite_value() {
+            return Err(super::invalid(
+                "one-center exchange-correlation change must be finite",
+            ));
+        }
         Ok(total)
     }
 }

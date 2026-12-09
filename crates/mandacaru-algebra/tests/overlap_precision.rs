@@ -68,8 +68,8 @@ fn a_twenty_qubit_float32_overlap_agrees_with_float64_to_a_few_epsilons() {
     let x = single.single_mask().unwrap();
     let got = single.overlap_single(&basis, x, &bra, &ket);
     let exact = double.overlap_single(&basis, x, &widen(&bra), &widen(&ket));
-    let miss = ((f64::from(got.re) - exact.re).powi(2) + (f64::from(got.im) - exact.im).powi(2))
-        .sqrt();
+    let miss =
+        ((f64::from(got.re) - exact.re).powi(2) + (f64::from(got.im) - exact.im).powi(2)).sqrt();
     let relative = miss / exact.norm();
     println!("overlap of 2^{n}: float32 {got}, float64 {exact}, error {miss:e} ({relative:e})");
     assert!(relative < 2e-6, "{relative:e}");

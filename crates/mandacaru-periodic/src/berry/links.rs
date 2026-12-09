@@ -17,21 +17,64 @@
 //! `det M` and unit modulus, so a long product neither underflows nor overflows.
 use crate::invalid;
 use mandacaru_math::linalg::eigen;
-use mandacaru_math::{Result, C64};
-use nalgebra::DMatrix;
+use mandacaru_math::{raised_tolerance, running_sum, Real, Result};
+use nalgebra::{ComplexField, DMatrix};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
-/// `angle` on (-pi, pi].
-pub fn wrap(angle: f64) -> f64 {
-    PI - (PI - angle).rem_euclid(2. * PI)
+/// The tolerances of this algebra, entered at float64 and raised to the rounding of the
+/// arithmetic at another precision ([`raised_tolerance`]): a unitarity of a product of links, a
+/// unit modulus, the agreement of a spectrum with its trace and determinant, an integer flux.
+struct Gates<R: Real> {
+    /// The most `|W^+ W - 1|` of a Wilson loop (per band).
+    unitary: R,
+    /// The most a eigenvalue of the unitary spectrum is from unit modulus, a trace from the sum of
+    /// its spectrum (per band) and a phase from the phase of the determinant.
+    spectrum: R,
+    /// Two eigenvalues of `H + alpha K` this close are one cluster.
+    cluster: R,
+    /// A block of a cluster this far from a scalar is split.
+    anisotropic: R,
+    /// A link determinant this far from unit modulus is not one.
+    modulus: R,
+    /// The sum of the fluxes of a closed plane this far from an integer is not a Chern number.
+    integer: R,
 }
 
-fn check(link: &Matrix) -> Result<()> {
+impl<R: Real> Gates<R> {
+    fn new() -> Self {
+        Self {
+            unitary: raised_tolerance::<R>(1e-8, UNITS),
+            spectrum: raised_tolerance::<R>(1e-8, UNITS),
+            cluster: raised_tolerance::<R>(1e-9, UNITS),
+            anisotropic: raised_tolerance::<R>(1e-10, UNITS),
+            modulus: raised_tolerance::<R>(1e-8, UNITS),
+            integer: raised_tolerance::<R>(1e-6, 8 * UNITS),
+        }
+    }
+}
+
+/// Rounding units a gate of these checks allows at a precision whose rounding exceeds the float64
+/// value entered (a product of a few dozen links, a sum over a plane).
+const UNITS: u32 = 64;
+
+fn pi<R: Real>() -> R {
+    R::constant(PI)
+}
+
+/// `angle` on (-pi, pi].
+pub fn wrap<R: Real>(angle: R) -> R {
+    pi::<R>() - (pi::<R>() - angle).rem_euclid(R::constant(2. * PI))
+}
+
+fn check<R: Real>(link: &Matrix<R>) -> Result<()> {
     if link.nrows() == 0
         || link.nrows() != link.ncols()
-        || link.iter().any(|v| !v.re.is_finite() || !v.im.is_finite())
+        || link
+            .iter()
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
     {
         return Err(invalid(
             "a Berry link must be a nonempty square matrix of finite values",
@@ -40,15 +83,15 @@ fn check(link: &Matrix) -> Result<()> {
     Ok(())
 }
 
-fn tolerance_ok(tolerance: f64) -> Result<()> {
-    if !tolerance.is_finite() || tolerance <= 0. || tolerance >= 1. {
+fn tolerance_ok<R: Real>(tolerance: R) -> Result<()> {
+    if !tolerance.is_finite_value() || tolerance <= R::ZERO || tolerance >= R::ONE {
         return Err(invalid("a link tolerance must lie in (0, 1)"));
     }
     Ok(())
 }
 
 /// The polar part `U V^+` of `link` and its smallest singular value.
-pub fn unitarize(link: &Matrix) -> Result<(Matrix, f64)> {
+pub fn unitarize<R: Real>(link: &Matrix<R>) -> Result<(Matrix<R>, R)> {
     check(link)?;
     let svd = link.clone().svd(true, true);
     let smallest = svd.singular_values.min();
@@ -61,20 +104,21 @@ pub fn unitarize(link: &Matrix) -> Result<(Matrix, f64)> {
 /// `det U` of the polar part of `link` (unit modulus) and the smallest singular value of `link`;
 /// a link below `tolerance` raises: the overlap of the two band spaces is (nearly) singular, so its
 /// phase is undefined.
-pub fn link_phase(link: &Matrix, tolerance: f64) -> Result<(C64, f64)> {
+pub fn link_phase<R: Real>(link: &Matrix<R>, tolerance: R) -> Result<(Complex<R>, R)> {
     tolerance_ok(tolerance)?;
     let (unitary, smallest) = unitarize(link)?;
-    if !smallest.is_finite() || smallest < tolerance {
+    if !smallest.is_finite_value() || smallest < tolerance {
         return Err(invalid(format!(
-            "singular occupied-space link (smallest singular value {smallest:.3e}): the Berry \
-             phase is undefined; refine the k mesh or check that the bands are isolated"
+            "singular occupied-space link (smallest singular value {:.3e}): the Berry \
+             phase is undefined; refine the k mesh or check that the bands are isolated",
+            smallest.report()
         )));
     }
     let det = unitary.lu().determinant();
-    Ok((det / det.norm(), smallest))
+    Ok((det.unscale(det.modulus()), smallest))
 }
 
-fn same_size(links: &[Matrix]) -> Result<usize> {
+fn same_size<R: Real>(links: &[Matrix<R>]) -> Result<usize> {
     let n = links
         .first()
         .ok_or_else(|| invalid("a closed string needs at least one link"))?
@@ -92,34 +136,35 @@ fn same_size(links: &[Matrix]) -> Result<usize> {
 
 /// Berry phase `-sum arg det U` of a closed string of links, on (-pi, pi], and the smallest
 /// singular value of its links.
-pub fn string_phase(links: &[Matrix], tolerance: f64) -> Result<(f64, f64)> {
+pub fn string_phase<R: Real>(links: &[Matrix<R>], tolerance: R) -> Result<(R, R)> {
     same_size(links)?;
-    let mut phase = 0.;
-    let mut smallest = f64::INFINITY;
+    let mut phase = R::ZERO;
+    let mut smallest = R::constant(f64::INFINITY);
     for link in links {
         let (det, s) = link_phase(link, tolerance)?;
-        phase -= det.arg();
-        smallest = smallest.min(s);
+        phase -= det.argument();
+        smallest = if s < smallest { s } else { smallest };
     }
     Ok((wrap(phase), smallest))
 }
 
 /// The Wannier charge centers `-theta_n / 2 pi` in [0, 1), ascending, of the Wilson loop of a
 /// closed string: the eigenphases of the product of the unitarized links, in string order.
-pub fn wannier_centers(links: &[Matrix], tolerance: f64) -> Result<Vec<f64>> {
+pub fn wannier_centers<R: Real>(links: &[Matrix<R>], tolerance: R) -> Result<Vec<R>> {
     let n = same_size(links)?;
-    let mut loop_matrix = Matrix::identity(n, n);
+    let mut loop_matrix = Matrix::<R>::identity(n, n);
     for link in links {
         link_phase(link, tolerance)?;
         loop_matrix *= unitarize(link)?.0;
     }
     let values = unitary_spectrum(&loop_matrix)?;
-    let mut centers: Vec<f64> = values
+    let one = R::ONE;
+    let mut centers: Vec<R> = values
         .iter()
-        .map(|v| (-v.arg() / (2. * PI)).rem_euclid(1.))
-        .map(|x| if x >= 1. { 0. } else { x })
+        .map(|v| (-v.argument() / R::constant(2. * PI)).rem_euclid(one))
+        .map(|x| if x >= one { R::ZERO } else { x })
         .collect();
-    centers.sort_by(f64::total_cmp);
+    centers.sort_by(|a, b| a.total_order(*b));
     Ok(centers)
 }
 
@@ -129,31 +174,34 @@ pub fn wannier_centers(links: &[Matrix], tolerance: f64) -> Result<Vec<f64>> {
 /// which the `K` block of that cluster splits. Each value is `v^+ W v`, checked for unit modulus,
 /// and the spectrum against `tr W` and `det W`. (A complex Schur form need not converge on the
 /// exactly degenerate spectra of flat bands.)
-pub fn unitary_spectrum(w: &Matrix) -> Result<Vec<C64>> {
+pub fn unitary_spectrum<R: Real>(w: &Matrix<R>) -> Result<Vec<Complex<R>>> {
     check(w)?;
+    let gates = Gates::<R>::new();
     let n = w.nrows();
-    if (w.adjoint() * w - Matrix::identity(n, n)).norm() > 1e-8 * n as f64 {
+    let nb = R::constant(n as f64);
+    let c = |re: f64, im: f64| Complex::new(R::constant(re), R::constant(im));
+    if (w.adjoint() * w - Matrix::<R>::identity(n, n)).norm() > gates.unitary * nb {
         return Err(invalid("a Wilson loop must be unitary"));
     }
-    let h = (w + w.adjoint()) * C64::new(0.5, 0.);
-    let k = (w - w.adjoint()) * C64::new(0., -0.5);
-    let alpha = C64::new(0.577_215_664_901_532_9, 0.);
+    let h = (w + w.adjoint()) * c(0.5, 0.);
+    let k = (w - w.adjoint()) * c(0., -0.5);
+    let alpha = c(0.577_215_664_901_532_9, 0.);
     let (values, vectors) = eigen(&h + &k * alpha)?;
-    let mut basis = Matrix::zeros(n, n);
+    let mut basis = Matrix::<R>::zeros(n, n);
     let mut start = 0;
     while start < n {
         let mut end = start + 1;
-        while end < n && values[end] - values[end - 1] < 1e-9 {
+        while end < n && values[end] - values[end - 1] < gates.cluster {
             end += 1;
         }
         let block = vectors.columns(start, end - start).into_owned();
         let m = end - start;
         let projected = block.adjoint() * &k * &block;
-        let mean = projected.trace() / C64::new(m as f64, 0.);
+        let mean = projected.trace() / c(m as f64, 0.);
         // A scalar block is a degenerate eigenvalue of W: every vector of the cluster is an
         // eigenvector, and a split would only diagonalize rounding noise.
-        let anisotropic = (&projected - Matrix::identity(m, m) * mean).norm();
-        let split = if m > 1 && anisotropic > 1e-10 {
+        let anisotropic = (&projected - Matrix::<R>::identity(m, m) * mean).norm();
+        let split = if m > 1 && anisotropic > gates.anisotropic {
             let (_, rotation) = eigen(projected)?;
             &block * rotation
         } else {
@@ -162,15 +210,19 @@ pub fn unitary_spectrum(w: &Matrix) -> Result<Vec<C64>> {
         basis.columns_mut(start, end - start).copy_from(&split);
         start = end;
     }
-    let spectrum: Vec<C64> = (0..n)
+    let spectrum: Vec<Complex<R>> = (0..n)
         .map(|i| (basis.column(i).adjoint() * w * basis.column(i))[(0, 0)])
         .collect();
-    let sum = spectrum.iter().fold(C64::default(), |p, v| p + v);
-    let product = spectrum.iter().fold(C64::new(1., 0.), |p, v| p * v);
+    let sum = spectrum
+        .iter()
+        .fold(Complex::new(R::ZERO, R::ZERO), |p, v| p + v);
+    let product = spectrum.iter().fold(c(1., 0.), |p, v| p * v);
     let det = w.clone().lu().determinant();
-    if spectrum.iter().any(|v| (v.norm() - 1.).abs() > 1e-8)
-        || (sum - w.trace()).norm() > 1e-8 * n as f64
-        || wrap(product.arg() - det.arg()).abs() > 1e-8
+    if spectrum
+        .iter()
+        .any(|v| (v.modulus() - R::ONE).mag() > gates.spectrum)
+        || (sum - w.trace()).modulus() > gates.spectrum * nb
+        || wrap(product.argument() - det.argument()).mag() > gates.spectrum
     {
         return Err(invalid(
             "the Wilson-loop eigenvalues are not a unit-modulus spectrum of its trace and \
@@ -182,29 +234,39 @@ pub fn unitary_spectrum(w: &Matrix) -> Result<Vec<C64>> {
 
 /// The flux `-arg[u_a(k) u_b(k + a) conj(u_a(k + b)) conj(u_b(k))]` of one plaquette, on
 /// (-pi, pi], from the unit-modulus link determinants around it.
-pub fn plaquette_flux(a: C64, b_shifted: C64, a_shifted: C64, b: C64) -> f64 {
-    -(a * b_shifted * a_shifted.conj() * b.conj()).arg()
+pub fn plaquette_flux<R: Real>(
+    a: Complex<R>,
+    b_shifted: Complex<R>,
+    a_shifted: Complex<R>,
+    b: Complex<R>,
+) -> R {
+    -(a * b_shifted * a_shifted.conjugate() * b.conjugate()).argument()
 }
 
-/// A plaquette flux above this (radians) raises: near pi the lattice field aliases and the Chern
+/// A plaquette flux above this (radians) raises: near pi the lattice aliases and the Chern
 /// number would be a wrong integer without any sign of it.
 pub const ALIASING: f64 = 0.75 * PI;
 
 /// The lattice field strength of a periodic plane of link determinants.
-pub struct Field {
+pub struct Field<R: Real = f64> {
     /// `flux[i * n_b + j]` of the plaquette at `(i, j)`, radians.
-    pub flux: Vec<f64>,
+    pub flux: Vec<R>,
     /// `(1/2 pi) sum flux`.
     pub chern: i64,
     /// The largest `|flux|`.
-    pub max_flux: f64,
+    pub max_flux: R,
 }
 
 /// The plaquette fluxes and the Chern number of the periodic `n_a x n_b` plane whose unit-modulus
 /// link determinants along its two directions are `along_a[i * n_b + j]` and `along_b[...]`.
 /// A flux beyond [`ALIASING`] raises.
-pub fn lattice_field(along_a: &[C64], along_b: &[C64], size: [usize; 2]) -> Result<Field> {
+pub fn lattice_field<R: Real>(
+    along_a: &[Complex<R>],
+    along_b: &[Complex<R>],
+    size: [usize; 2],
+) -> Result<Field<R>> {
     let [na, nb] = size;
+    let gates = Gates::<R>::new();
     let count = na
         .checked_mul(nb)
         .ok_or_else(|| invalid("the k plane is too large"))?;
@@ -212,19 +274,20 @@ pub fn lattice_field(along_a: &[C64], along_b: &[C64], size: [usize; 2]) -> Resu
         || nb < 2
         || along_a.len() != count
         || along_b.len() != count
-        || along_a
-            .iter()
-            .chain(along_b)
-            .any(|v| !v.re.is_finite() || !v.im.is_finite() || (v.norm() - 1.).abs() > 1e-8)
+        || along_a.iter().chain(along_b).any(|v| {
+            !v.re.is_finite_value()
+                || !v.im.is_finite_value()
+                || (v.modulus() - R::ONE).mag() > gates.modulus
+        })
     {
         return Err(invalid(
             "a lattice field needs unit-modulus link determinants on at least a 2 x 2 plane",
         ));
     }
-    let u = |along: &[C64], i: usize, j: usize| along[(i % na) * nb + j % nb];
+    let u = |along: &[Complex<R>], i: usize, j: usize| along[(i % na) * nb + j % nb];
     let mut flux = Vec::with_capacity(count);
-    let mut total = 0.;
-    let mut max_flux = 0f64;
+    let mut total = R::ZERO;
+    let mut max_flux = R::ZERO;
     for i in 0..na {
         for j in 0..nb {
             let phi = plaquette_flux(
@@ -233,49 +296,59 @@ pub fn lattice_field(along_a: &[C64], along_b: &[C64], size: [usize; 2]) -> Resu
                 u(along_a, i, j + 1),
                 u(along_b, i, j),
             );
-            max_flux = max_flux.max(phi.abs());
+            max_flux = if phi.mag() > max_flux {
+                phi.mag()
+            } else {
+                max_flux
+            };
             total += phi;
             flux.push(phi);
         }
     }
-    if max_flux > ALIASING {
+    if max_flux > R::constant(ALIASING) {
         return Err(invalid(format!(
-            "a Berry plaquette carries a flux of {max_flux:.3} rad, near pi, where the lattice \
-             field aliases: refine the k mesh of the plane"
+            "a Berry plaquette carries a flux of {:.3} rad, near pi, where the lattice \
+             field aliases: refine the k mesh of the plane",
+            max_flux.report()
         )));
     }
-    let chern = total / (2. * PI);
-    if (chern - chern.round()).abs() > 1e-6 {
+    let chern = total / R::constant(2. * PI);
+    if (chern - chern.round()).mag() > gates.integer {
         return Err(invalid(format!(
-            "the plaquette fluxes sum to {chern} flux quanta, not an integer"
+            "the plaquette fluxes sum to {} flux quanta, not an integer",
+            chern.report()
         )));
     }
     Ok(Field {
         flux,
-        chern: chern.round() as i64,
+        chern: chern.round().report() as i64,
         max_flux,
     })
 }
 
 /// The mean of `phases` on the branch of their circular mean, and the largest distance of an
 /// aligned phase from it. The mean is returned on (-pi, pi].
-pub fn circular_average(phases: &[f64]) -> Result<(f64, f64)> {
-    if phases.is_empty() || phases.iter().any(|v| !v.is_finite()) {
+pub fn circular_average<R: Real>(phases: &[R]) -> Result<(R, R)> {
+    if phases.is_empty() || phases.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid("a phase average needs finite phases"));
     }
-    let sum = phases
+    let sum = phases.iter().fold(Complex::new(R::ZERO, R::ZERO), |s, v| {
+        s + Complex::new(v.cos(), v.sin())
+    });
+    let reference =
+        if sum.modulus() > raised_tolerance::<R>(1e-12, UNITS) * R::constant(phases.len() as f64) {
+            sum.argument()
+        } else {
+            phases[0]
+        };
+    let aligned: Vec<R> = phases
         .iter()
-        .fold(C64::default(), |s, v| s + C64::from_polar(1., *v));
-    let reference = if sum.norm() > 1e-12 * phases.len() as f64 {
-        sum.arg()
-    } else {
-        phases[0]
-    };
-    let aligned: Vec<f64> = phases
-        .iter()
-        .map(|v| reference + wrap(v - reference))
+        .map(|v| reference + wrap(*v - reference))
         .collect();
-    let mean = aligned.iter().sum::<f64>() / aligned.len() as f64;
-    let spread = aligned.iter().map(|v| (v - mean).abs()).fold(0., f64::max);
+    let mean = running_sum(aligned.iter().copied()) / R::constant(aligned.len() as f64);
+    let spread = aligned
+        .iter()
+        .map(|v| (*v - mean).mag())
+        .fold(R::ZERO, |m, v| if v > m { v } else { m });
     Ok((wrap(mean), spread))
 }

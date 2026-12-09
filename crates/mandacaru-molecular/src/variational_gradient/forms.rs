@@ -14,19 +14,24 @@
 //!   orbital `k`;
 //! * an occupied-virtual block (MP2 amplitude multipliers): the eigenpairs of an `ov x ov`
 //!   matrix, each `x` an occupied-virtual rotation-like matrix of rank at most `min(o, v)`.
+//!
+//! Everything is generic in the scalar `R` of the calculation, with the thresholds that bound
+//! eigenvalue noise raised to a few roundings of `R` (at `f64` they are the values as written).
 use crate::invalid;
+use crate::real::MolecularReal;
+use mandacaru_math::gemm::raised_tolerance;
 use mandacaru_math::Result;
 use nalgebra::DMatrix;
 
 /// One Coulomb form of a two-body density: `lambda/2 (rho|rho)`, `rho = sum_c (Phi u_c)(Phi v_c)`,
 /// `u_c`, `v_c` the columns of `u`, `v` (`r x c`, coefficients over the frame orbitals).
-pub struct Form {
-    pub lambda: f64,
-    pub u: DMatrix<f64>,
-    pub v: DMatrix<f64>,
+pub struct Form<R = f64> {
+    pub lambda: R,
+    pub u: DMatrix<R>,
+    pub v: DMatrix<R>,
 }
 
-impl Form {
+impl<R: MolecularReal> Form<R> {
     /// The number of frame orbitals the form is written over.
     pub fn orbitals(&self) -> usize {
         self.u.nrows()
@@ -39,16 +44,16 @@ impl Form {
 
     /// The symmetric `r x r` matrix `x = sym(U V^T)` (the dense form, for consumers that need
     /// one).
-    pub fn dense(&self) -> DMatrix<f64> {
+    pub fn dense(&self) -> DMatrix<R> {
         let x = &self.u * self.v.transpose();
-        (&x + x.transpose()) * 0.5
+        (&x + x.transpose()) * R::constant(0.5)
     }
 
     /// The form of a symmetric matrix `x`: `U = x`, `V = I` (`rho = phi^T x phi`).
-    pub fn from_matrix(lambda: f64, x: &DMatrix<f64>) -> Self {
+    pub fn from_matrix(lambda: R, x: &DMatrix<R>) -> Self {
         Self {
             lambda,
-            u: (x + x.transpose()) * 0.5,
+            u: (x + x.transpose()) * R::constant(0.5),
             v: DMatrix::identity(x.nrows(), x.nrows()),
         }
     }
@@ -58,26 +63,42 @@ impl Form {
 /// pair-matrix eigenvalue it stands for: [`FormSet::finish`] drops those below `1e-12` of the
 /// largest, as the eigenproblem of the whole pair matrix did. The two forms of a Coulomb cross
 /// density cancel each other's size, so they are [`FormSet::keep`]-ed whatever it is.
-#[derive(Default)]
-pub struct FormSet {
-    forms: Vec<(Form, f64)>,
-    kept: Vec<Form>,
+pub struct FormSet<R = f64> {
+    forms: Vec<(Form<R>, R)>,
+    kept: Vec<Form<R>>,
 }
 
-/// The relative size below which a form is dropped.
-const DROP: f64 = 1e-12;
+impl<R> Default for FormSet<R> {
+    fn default() -> Self {
+        Self {
+            forms: Vec::new(),
+            kept: Vec::new(),
+        }
+    }
+}
 
-impl FormSet {
+/// The relative size below which a form is dropped: `1e-12`, and never below a few roundings of
+/// the scalar (the sizes of a float32 run carry that much noise).
+fn drop_threshold<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-12, 16)
+}
+
+/// The relative size below which an eigenpair of a pair matrix is skipped.
+fn skip_threshold<R: MolecularReal>() -> R {
+    raised_tolerance::<R>(1e-15, 16)
+}
+
+impl<R: MolecularReal> FormSet<R> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn push(&mut self, form: Form, size: f64) {
+    pub fn push(&mut self, form: Form<R>, size: R) {
         self.forms.push((form, size));
     }
 
     /// Adds a form that is never dropped and does not set the scale of the others.
-    pub fn keep(&mut self, form: Form) {
+    pub fn keep(&mut self, form: Form<R>) {
         self.kept.push(form);
     }
 
@@ -86,7 +107,7 @@ impl FormSet {
     }
 
     /// The forms added so far with their sizes (no drop applied).
-    pub fn entries(&self) -> impl Iterator<Item = &Form> {
+    pub fn entries(&self) -> impl Iterator<Item = &Form<R>> {
         self.forms
             .iter()
             .map(|(form, _)| form)
@@ -94,7 +115,7 @@ impl FormSet {
     }
 
     /// Adds every form of `other`.
-    pub fn extend(&mut self, other: FormSet) {
+    pub fn extend(&mut self, other: FormSet<R>) {
         self.forms.extend(other.forms);
         self.kept.extend(other.kept);
     }
@@ -104,21 +125,22 @@ impl FormSet {
     }
 
     /// The forms above the drop threshold, in the order they were added.
-    pub fn finish(self) -> Result<Vec<Form>> {
-        let largest = self.forms.iter().fold(0f64, |a, (_, s)| a.max(*s));
+    pub fn finish(self) -> Result<Vec<Form<R>>> {
+        let largest = self.forms.iter().fold(R::ZERO, |a, (_, s)| a.larger(*s));
+        let drop = drop_threshold::<R>();
         let mut out = Vec::with_capacity(self.forms.len() + self.kept.len());
         for (form, size) in self.forms {
-            if !size.is_finite() || !form.lambda.is_finite() {
+            if !size.is_finite_value() || !form.lambda.is_finite_value() {
                 return Err(invalid(
                     "a Coulomb form of the two-body density is not finite",
                 ));
             }
-            if size > DROP * largest {
+            if size > drop * largest {
                 out.push(form);
             }
         }
         for form in self.kept {
-            if !form.lambda.is_finite() {
+            if !form.lambda.is_finite_value() {
                 return Err(invalid(
                     "a Coulomb form of the two-body density is not finite",
                 ));
@@ -134,8 +156,13 @@ impl FormSet {
 /// eigenvector `x_k` (`t x t`) carried to the frame by `lift` (`r x t`: column `p` is model orbital
 /// `p` in the frame) as the form `(lambda_k, lift x_k, lift)`. The eigenproblem is the one of the
 /// `t (t + 1)/2` symmetric pair vectors, not of the `t^2` ordered pairs.
-pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>) -> Result<()> {
-    if two.len() != t.pow(4) || two.iter().any(|v| !v.is_finite()) || lift.ncols() != t {
+pub fn model_forms<R: MolecularReal>(
+    set: &mut FormSet<R>,
+    two: &[R],
+    t: usize,
+    lift: &DMatrix<R>,
+) -> Result<()> {
+    if two.len() != t.pow(4) || two.iter().any(|v| !v.is_finite_value()) || lift.ncols() != t {
         return Err(invalid(
             "the two-body density must be finite with t^4 entries over t model orbitals",
         ));
@@ -146,24 +173,33 @@ pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>
     // no density): its matrix in the orthonormal basis `e_pp`, `(e_pr + e_rp)/sqrt 2` (`p < r`)
     // is `t (t + 1)/2` square, a quarter of the `t^2 x t^2` matrix, and built in one array.
     let pairs: Vec<(usize, usize)> = (0..t).flat_map(|p| (p..t).map(move |r| (p, r))).collect();
-    let weight = |(p, r): (usize, usize)| if p == r { 1. } else { std::f64::consts::SQRT_2 };
+    let weight = |(p, r): (usize, usize)| {
+        if p == r {
+            R::ONE
+        } else {
+            R::constant(std::f64::consts::SQRT_2)
+        }
+    };
     let raw = |(p, r): (usize, usize), (q, s): (usize, usize)| {
-        0.25 * (at(p, q, r, s) + at(r, q, p, s) + at(p, s, r, q) + at(r, s, p, q))
+        R::constant(0.25) * (at(p, q, r, s) + at(r, q, p, s) + at(p, s, r, q) + at(r, s, p, q))
     };
     let symmetric = DMatrix::from_fn(pairs.len(), pairs.len(), |a, b| {
         let (row, column) = (pairs[a], pairs[b]);
-        weight(row) * weight(column) * (0.5 * (raw(row, column) + raw(column, row)))
+        weight(row)
+            * weight(column)
+            * (R::constant(0.5) * (raw(row, column) + raw(column, row)))
     });
     // The verified eigensolver: an unverified one can leave the reconstruction off by far more
     // than roundoff, which the force contraction then amplifies.
     let (values, vectors) = mandacaru_math::linalg::real_eigen(symmetric)?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let skip = skip_threshold::<R>();
     for (k, &lambda) in values.iter().enumerate() {
-        if lambda.abs() <= 1e-15 * largest {
+        if lambda.mag() <= skip * largest {
             continue;
         }
         let v = vectors.column(k);
-        let mut x = DMatrix::<f64>::zeros(t, t);
+        let mut x = DMatrix::<R>::zeros(t, t);
         for (a, &(p, r)) in pairs.iter().enumerate() {
             let value = v[a] / weight((p, r));
             x[(p, r)] = value;
@@ -175,7 +211,7 @@ pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>
                 u: lift * x,
                 v: lift.clone(),
             },
-            lambda.abs(),
+            lambda.mag(),
         );
     }
     Ok(())
@@ -183,8 +219,8 @@ pub fn model_forms(set: &mut FormSet, two: &[f64], t: usize, lift: &DMatrix<f64>
 
 /// The Coulomb forms of a spin-summed two-body density `Gamma_pqrs` over `t` orbitals (energy
 /// `1/2 sum Gamma_pqrs <pq|rs>`), written over those orbitals themselves.
-pub fn two_body_forms(two: &[f64], t: usize) -> Result<Vec<Form>> {
-    let mut set = FormSet::new();
+pub fn two_body_forms<R: MolecularReal>(two: &[R], t: usize) -> Result<Vec<Form<R>>> {
+    let mut set = FormSet::<R>::new();
     model_forms(&mut set, two, t, &DMatrix::identity(t, t))?;
     set.finish()
 }
@@ -193,15 +229,21 @@ pub fn two_body_forms(two: &[f64], t: usize) -> Result<Vec<Form>> {
 /// rho[B]` the grid densities of two symmetric matrices: `(a|b) = [(sa + b/s | sa + b/s) - (sa -
 /// b/s | sa - b/s)] / 4` for any `s`. The scale `s^2 = |B| / |A|` balances the two parts, so the
 /// difference of the two forms never cancels two large numbers when one density dwarfs the other.
-pub fn cross_forms(set: &mut FormSet, a: &DMatrix<f64>, b: &DMatrix<f64>, kappa: f64) {
+pub fn cross_forms<R: MolecularReal>(
+    set: &mut FormSet<R>,
+    a: &DMatrix<R>,
+    b: &DMatrix<R>,
+    kappa: R,
+) {
     let (na, nb) = (a.norm(), b.norm());
-    if na == 0. || nb == 0. {
+    if na == R::ZERO || nb == R::ZERO {
         return;
     }
-    let s = (nb / na).sqrt();
-    for (sign, lambda) in [(1., 0.5 * kappa), (-1., -0.5 * kappa)] {
+    let half = R::constant(0.5);
+    let s = (nb / na).root();
+    for (sign, lambda) in [(R::ONE, half * kappa), (-R::ONE, -half * kappa)] {
         let y = a * s + b * (sign / s);
-        let x = (&y + y.transpose()) * 0.5;
+        let x = (&y + y.transpose()) * half;
         set.keep(Form::from_matrix(lambda, &x));
     }
 }
@@ -209,28 +251,32 @@ pub fn cross_forms(set: &mut FormSet, a: &DMatrix<f64>, b: &DMatrix<f64>, kappa:
 /// The exchange forms of the energy `kappa sum_k sum_pq L_pq (p t_k | t_k q)` over the columns
 /// `t_k` of `orbitals`: with `L = sum_c mu_c l_c l_c^T` every `(c, k)` is the form
 /// `(2 kappa mu_c, l_c, t_k)`.
-pub fn exchange_forms(
-    set: &mut FormSet,
-    l: &DMatrix<f64>,
-    orbitals: &DMatrix<f64>,
-    kappa: f64,
+pub fn exchange_forms<R: MolecularReal>(
+    set: &mut FormSet<R>,
+    l: &DMatrix<R>,
+    orbitals: &DMatrix<R>,
+    kappa: R,
 ) -> Result<()> {
     if orbitals.ncols() == 0 {
         return Ok(());
     }
-    let (values, vectors) = mandacaru_math::linalg::real_eigen((l + l.transpose()) * 0.5)?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+    let (values, vectors) =
+        mandacaru_math::linalg::real_eigen((l + l.transpose()) * R::constant(0.5))?;
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let skip = skip_threshold::<R>();
     for (c, &mu) in values.iter().enumerate() {
-        if mu.abs() <= 1e-15 * largest {
+        if mu.mag() <= skip * largest {
             continue;
         }
         let lc = vectors.column(c).into_owned();
         for k in 0..orbitals.ncols() {
             let tk = orbitals.column(k).into_owned();
-            let lambda = 2. * kappa * mu;
+            let lambda = R::constant(2.) * kappa * mu;
             // ||sym(l t^T)||^2 = (|l|^2 |t|^2 + (l . t)^2) / 2.
-            let size =
-                lambda.abs() * 0.5 * (lc.norm_squared() * tk.norm_squared() + lc.dot(&tk).powi(2));
+            let inner = lc.dot(&tk);
+            let size = lambda.mag()
+                * R::constant(0.5)
+                * (lc.norm_squared() * tk.norm_squared() + inner * inner);
             set.push(
                 Form {
                     lambda,
@@ -251,11 +297,11 @@ pub fn exchange_forms(
 /// eigenpairs `(nu, Y)` are the forms `(scale nu, x = sum Y_ia w_ia)`. Each `x` is carried as
 /// `sym(U V^T)` with `U V^T = 2 sum_s co_s Y_s cv_s^T`, written on the thinner side of each block
 /// (rank `min(o_s, v_s)` per space).
-pub fn pair_forms(
-    set: &mut FormSet,
-    spaces: &[(&DMatrix<f64>, &DMatrix<f64>)],
-    matrix: &DMatrix<f64>,
-    scale: f64,
+pub fn pair_forms<R: MolecularReal>(
+    set: &mut FormSet<R>,
+    spaces: &[(&DMatrix<R>, &DMatrix<R>)],
+    matrix: &DMatrix<R>,
+    scale: R,
 ) -> Result<()> {
     let sizes: Vec<usize> = spaces.iter().map(|(o, v)| o.ncols() * v.ncols()).collect();
     let total: usize = sizes.iter().sum();
@@ -268,16 +314,17 @@ pub fn pair_forms(
         return Ok(());
     }
     let (values, vectors) =
-        mandacaru_math::linalg::real_eigen((matrix + matrix.transpose()) * 0.5)?;
-    let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+        mandacaru_math::linalg::real_eigen((matrix + matrix.transpose()) * R::constant(0.5))?;
+    let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+    let skip = skip_threshold::<R>();
     for (k, &nu) in values.iter().enumerate() {
-        if nu.abs() <= 1e-15 * largest {
+        if nu.mag() <= skip * largest {
             continue;
         }
         let y = vectors.column(k);
         let rows = spaces[0].0.nrows();
-        let mut u_columns: Vec<DMatrix<f64>> = Vec::new();
-        let mut v_columns: Vec<DMatrix<f64>> = Vec::new();
+        let mut u_columns: Vec<DMatrix<R>> = Vec::new();
+        let mut v_columns: Vec<DMatrix<R>> = Vec::new();
         let mut offset = 0;
         for (&(co, cv), &size) in spaces.iter().zip(&sizes) {
             let (o, v) = (co.ncols(), cv.ncols());
@@ -290,10 +337,10 @@ pub fn pair_forms(
             // thinner side (no factorization: nalgebra's SVD of a wide, nearly rank-deficient
             // block is wrong by 1e-5).
             if o <= v {
-                u_columns.push(co * 2.);
+                u_columns.push(co * R::constant(2.));
                 v_columns.push(cv * block.transpose());
             } else {
-                u_columns.push(co * block * 2.);
+                u_columns.push(co * block * R::constant(2.));
                 v_columns.push(cv.clone_owned());
             }
         }
@@ -307,7 +354,7 @@ pub fn pair_forms(
             at += a.ncols();
         }
         let lambda = scale * nu;
-        set.push(Form { lambda, u, v }, lambda.abs() * 2.);
+        set.push(Form { lambda, u, v }, lambda.mag() * R::constant(2.));
     }
     Ok(())
 }

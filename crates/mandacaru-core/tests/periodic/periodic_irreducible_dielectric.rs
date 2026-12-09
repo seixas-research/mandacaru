@@ -181,8 +181,10 @@ fn both(s: &Solved, mesh: &MeshIndex, kernel: Kernel) -> (Dielectric, Dielectric
     (reduced, whole)
 }
 
-fn ideal_silicon() -> Solved {
-    solved(&silicon("lda-sr", "lda", false, 8, 0.), true)
+/// The ideal silicon state, solved once for the tests that only read it.
+fn ideal_silicon() -> &'static Solved {
+    static SOLVED: std::sync::OnceLock<Solved> = std::sync::OnceLock::new();
+    SOLVED.get_or_init(|| solved(&silicon("lda-sr", "lda", false, 8, 0.), true))
 }
 
 #[test]

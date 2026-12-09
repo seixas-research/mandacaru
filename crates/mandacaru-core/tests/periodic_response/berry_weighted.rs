@@ -249,7 +249,7 @@ fn the_occupation_window_bounds_every_smearing() {
         Smearing::Gaussian,
         Smearing::MethfesselPaxton,
     ] {
-        let x = weighted::occupation_window(|x| scheme.occupation(x));
+        let x: f64 = weighted::occupation_window(|x| scheme.occupation(x));
         assert!(x > 1. && x < 40., "{scheme:?}: {x}");
         for step in 0..200 {
             let y = x + step as f64 * 0.1;

@@ -88,7 +88,7 @@ fn bits(bands: &OffMeshBands) -> (Vec<u64>, Vec<u64>) {
 fn formed(s: &Solved, list: &[[f64; 3]]) -> OffMeshBands {
     let weights = vec![1. / list.len() as f64; list.len()];
     let points = s.setup.matrices_at(&s.ctx, list, &weights).unwrap();
-    analysis::bands_of_points(&s.crystal, &s.result, &points).unwrap()
+    analysis::bands_of_points(&s.crystal, &s.result, points).unwrap()
 }
 
 /// Holds all of the budget but `sliver` bytes, the kept bands counted as held: a reservation

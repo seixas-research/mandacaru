@@ -1,6 +1,6 @@
 //! Spectral broadening shared by molecular and crystal observables.
 use super::invalid;
-use mandacaru_math::{derived::check_dos_width, finite, product, Buffer, Context, Result};
+use mandacaru_math::{derived::check_dos_width, finite, product, Buffer, Context, Real, Result};
 
 pub struct DosInput<'a> {
     pub shape: [usize; 3],
@@ -76,36 +76,49 @@ impl LineShape {
 /// `S(x) = sum_n s_n g(x - x_n)` on `axis`: discrete lines (excitation energies and their
 /// oscillator strengths, for example) broadened into unit-area shapes of `width`, so
 /// `int S dx = sum_n s_n` when the axis covers the lines. Units are the caller's.
-pub fn line_spectrum(
+pub fn line_spectrum<R: Real>(
     ctx: &Context,
-    positions: &[f64],
-    strengths: &[f64],
-    axis: &[f64],
-    width: f64,
+    positions: &[R],
+    strengths: &[R],
+    axis: &[R],
+    width: R,
     shape: LineShape,
-) -> Result<Buffer<f64>> {
-    if positions.len() != strengths.len() || !width.is_finite() || width <= 0. {
+) -> Result<Buffer<R>> {
+    if positions.len() != strengths.len() || !width.is_finite_value() || width <= R::ZERO {
         return Err(invalid(
             "a line spectrum needs one strength per line and a positive finite width",
         ));
     }
-    finite(positions, "line positions")?;
-    finite(strengths, "line strengths")?;
-    finite(axis, "spectrum axis")?;
-    let mut out = ctx.allocate::<f64>(axis.len())?;
-    let gaussian = 1. / (width * (2. * std::f64::consts::PI).sqrt());
-    let lorentzian = width / std::f64::consts::PI;
+    let all_finite = |values: &[R], name: &str| -> Result<()> {
+        if values.iter().all(|v| v.is_finite_value()) {
+            Ok(())
+        } else {
+            Err(mandacaru_math::Error::Invalid(format!(
+                "{name} must contain only finite values"
+            )))
+        }
+    };
+    all_finite(positions, "line positions")?;
+    all_finite(strengths, "line strengths")?;
+    all_finite(axis, "spectrum axis")?;
+    let mut out = ctx.allocate::<R>(axis.len())?;
+    let gaussian = R::ONE / (width * R::constant((2. * std::f64::consts::PI).sqrt()));
+    let lorentzian = width / R::constant(std::f64::consts::PI);
+    let half = R::constant(-0.5);
     for (value, &x) in out.as_mut_slice().iter_mut().zip(axis) {
         for (&center, &strength) in positions.iter().zip(strengths) {
             let delta = x - center;
             *value += strength
                 * match shape {
-                    LineShape::Gaussian => gaussian * (-0.5 * (delta / width).powi(2)).exp(),
+                    LineShape::Gaussian => {
+                        let scaled = delta / width;
+                        gaussian * (half * (scaled * scaled)).exp()
+                    }
                     LineShape::Lorentzian => lorentzian / (delta * delta + width * width),
                 };
         }
     }
-    finite(out.as_slice(), "line spectrum")?;
+    all_finite(out.as_slice(), "line spectrum")?;
     Ok(out)
 }
 

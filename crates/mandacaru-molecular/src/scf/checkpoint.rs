@@ -541,7 +541,7 @@ impl<'a, R: MolecularReal> Session<'a, R> {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// [`MolecularIntegrals::mean_field`] that writes a checkpoint every few steps and, when the
     /// schedule names one, continues from a checkpoint: the continued run ends with the bits of
     /// the run that was never stopped. Restricted and unrestricted Hartree-Fock only.
@@ -551,7 +551,7 @@ impl MolecularIntegrals {
         particles: [usize; 2],
         options: &ScfOptions,
         schedule: &Schedule,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         self.mean_field_with(method, particles, options, Some(schedule))
     }
 
@@ -560,13 +560,13 @@ impl MolecularIntegrals {
     /// reads the one it resumes from, whatever the rank count that wrote it.
     pub fn mean_field_checkpointed_on(
         &self,
-        shared: &crate::SharedCholesky,
+        shared: &crate::SharedCholesky<R>,
         ranks: Ranks<'_>,
         method: &str,
         particles: [usize; 2],
         options: &ScfOptions,
         schedule: &Schedule,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         self.mean_field_on_with(shared, ranks, method, particles, options, Some(schedule))
     }
 }

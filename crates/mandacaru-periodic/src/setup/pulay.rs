@@ -23,14 +23,14 @@ use super::{
     shells::{DenseRows, Sampling, Shells},
     spheres::{projection_slopes, projections, Projector},
 };
-use crate::invalid;
+use crate::{gradient::ordered_sum, invalid, real::PeriodicReal};
 use mandacaru_math::{
-    fft::Fft3, gemm::complex_product, product, reciprocal, spline::Cubic, Buffer, Context,
-    Reservation, Result, SpatialGrid,
+    fft::Fft3, gemm::complex_product, product, reciprocal, spline::Cubic, storage::Precision,
+    Buffer, Context, Real, Reservation, Result, SpatialGrid,
 };
 use mandacaru_paw::fields::place_by;
 use nalgebra::{DMatrix, DMatrixView, Matrix3, Vector3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::ops::Range;
 
 pub type Matrix = DMatrix<Complex64>;
@@ -177,6 +177,15 @@ fn columns(rows: &[Complex64], points: usize, count: usize) -> DMatrixView<'_, C
     DMatrixView::from_slice(rows, points, count)
 }
 
+/// [`columns`] at any scalar.
+fn columns_of<R: Real>(
+    rows: &[Complex<R>],
+    points: usize,
+    count: usize,
+) -> DMatrixView<'_, Complex<R>> {
+    DMatrixView::from_slice(rows, points, count)
+}
+
 /// `-sum_x conj(bra[mu, x]) w_x ket[nu, x]` for the three derivative bras; `weighted` is the ket
 /// already multiplied by the weights.
 fn minus_cross(samples: &KSamples, weighted: &Matrix) -> Result<[Matrix; 3]> {
@@ -252,39 +261,41 @@ pub fn block_samples(
 }
 
 /// The ket a streamed cross term contracts the derivative bras with.
-pub enum Ket<'a> {
-    /// `dV w(x) chi_nu(x)`: the overlap (`None`) or a local potential.
-    Weighted(Option<&'a [f64]>),
-    /// Columns `(point, function)` already formed on the whole mesh (the kinetic ket).
+pub enum Ket<'a, R: Real = f64> {
+    /// `dV w(x) chi_nu(x)`: the overlap (`None`) or a local potential, in the scalar `R` the
+    /// contraction runs in.
+    Weighted(Option<&'a [R]>),
+    /// Columns `(point, function)` already formed on the whole mesh (the kinetic ket), a geometry
+    /// table in float64: each block of it is rounded to `R` as it is read.
     Columns(&'a Matrix),
 }
 
 /// `G^a = -sum_x conj(d_a chi_mu(x)) ket_nu(x)` for every ket of `kets`, three `m x m` matrices
 /// each, from blocks of mesh points: the values and slopes of one block at a time are formed once
 /// for all the kets, so the memory is `O(functions x block)` and not `O(functions x mesh)`.
-pub fn cross_streamed(
+pub fn cross_streamed<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     mesh: &Mesh,
     k: [f64; 3],
-    kets: &[Ket<'_>],
-) -> Result<Vec<[Matrix; 3]>> {
+    kets: &[Ket<'_, R>],
+) -> Result<Vec<[crate::gradient::Matrix<R>; 3]>> {
     let block = block_len(shells.functions(), mesh.len(), 6 + kets.len());
     cross_streamed_blocks(ctx, shells, lattice, mesh, k, kets, block)
 }
 
 /// [`cross_streamed`] with blocks of `block` points (the tests' way to force many blocks).
 #[doc(hidden)]
-pub fn cross_streamed_blocks(
+pub fn cross_streamed_blocks<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     mesh: &Mesh,
     k: [f64; 3],
-    kets: &[Ket<'_>],
+    kets: &[Ket<'_, R>],
     block: usize,
-) -> Result<Vec<[Matrix; 3]>> {
+) -> Result<Vec<[crate::gradient::Matrix<R>; 3]>> {
     let (m, n) = (shells.functions(), mesh.len());
     let block = block.clamp(1, n.max(1));
     for ket in kets {
@@ -298,30 +309,45 @@ pub fn cross_streamed_blocks(
             _ => {}
         }
     }
-    let mut out: Vec<[Matrix; 3]> = kets
+    let mut out: Vec<[crate::gradient::Matrix<R>; 3]> = kets
         .iter()
-        .map(|_| std::array::from_fn(|_| Matrix::zeros(m, m)))
+        .map(|_| std::array::from_fn(|_| crate::gradient::Matrix::<R>::zeros(m, m)))
         .collect();
     let mut start = 0;
     while start < n {
         let range = start..(start + block).min(n);
         let nb = range.len();
         let (values, slopes) = block_samples(ctx, shells, lattice, mesh, k, &range, true)?;
-        let _held = ctx.reserve(product(&[m, nb, 16, 2])?)?;
-        for (ket, to) in kets.iter().zip(out.iter_mut()) {
-            let weighted;
-            let view = match ket {
-                Ket::Weighted(potential) => {
-                    weighted = Matrix::from_fn(nb, m, |x, nu| {
-                        values.as_slice()[nu * nb + x]
-                            * (mesh.dv * potential.map_or(1., |v| v[range.start + x]))
-                    });
-                    weighted.as_view()
-                }
-                Ket::Columns(c) => c.view((range.start, 0), (nb, m)),
-            };
-            for (axis, slope) in slopes.iter().enumerate() {
-                to[axis] -= complex_product(columns(slope.as_slice(), nb, m), true, view)?;
+        // The weighted ket (`m x nb` of the scalar `R`), twice as the float64 form held it, and
+        // below float64 the rounded copies of the values and of the slope being read.
+        let element = std::mem::size_of::<Complex<R>>();
+        let rounded_copies = if R::PRECISION == Precision::Float64 {
+            0
+        } else {
+            2
+        };
+        let _held = ctx.reserve(product(&[m, nb, element, 2 + rounded_copies])?)?;
+        // The geometry samples of the block, rounded once to the scalar of the contraction (at
+        // float64 they are read as they are).
+        let mut value_scratch = Vec::new();
+        let values = R::geometry(values.as_slice(), &mut value_scratch);
+        let (mut slope_scratch, mut block_scratch) = (Vec::new(), DMatrix::zeros(0, 0));
+        let dv = R::constant(mesh.dv);
+        for (axis, slope) in slopes.iter().enumerate() {
+            let slope = R::geometry(slope.as_slice(), &mut slope_scratch);
+            for (ket, to) in kets.iter().zip(out.iter_mut()) {
+                let weighted;
+                let view = match ket {
+                    Ket::Weighted(potential) => {
+                        weighted = crate::gradient::Matrix::<R>::from_fn(nb, m, |x, nu| {
+                            values[nu * nb + x]
+                                * (dv * potential.map_or(R::ONE, |v| v[range.start + x]))
+                        });
+                        weighted.as_view()
+                    }
+                    Ket::Columns(c) => R::geometry_rows(c, range.clone(), &mut block_scratch),
+                };
+                to[axis] -= complex_product(columns_of(slope, nb, m), true, view)?;
             }
         }
         start = range.end;
@@ -448,39 +474,41 @@ pub fn grid_cross(
 /// The periodic part `dV * FFT(e^{-ik.r} f)` of every row of `rows` (`count` functions on the
 /// mesh), column-major `(points, count)`, with the reservation that charges it to the `Context`
 /// for as long as the caller keeps it.
-pub(crate) fn periodic_parts(
+pub(crate) fn periodic_parts<R: Real>(
     ctx: &Context,
-    fft: &mut Fft3,
+    fft: &mut Fft3<R>,
     mesh: &Mesh,
     k: [f64; 3],
-    rows: &[Complex64],
+    rows: &[Complex<R>],
     count: usize,
-) -> Result<(Matrix, Reservation)> {
+) -> Result<(DMatrix<Complex<R>>, Reservation)> {
     let n = mesh.len();
     if rows.len() != product(&[n, count])? {
         return Err(invalid(
             "orbital samples do not match the grid and function count",
         ));
     }
-    let held = ctx.reserve(product(&[n, count, 16])?)?;
+    let held = ctx.reserve(product(&[n, count, std::mem::size_of::<Complex<R>>()])?)?;
     let [x, y, z] = mesh.points();
-    let phase: Vec<Complex64> = (0..n)
+    // The Bloch phase is a table of the geometry (float64), rounded once into `R`.
+    let phase: Vec<Complex<R>> = (0..n)
         .map(|j| {
             let angle = -(k[0] * x[j] + k[1] * y[j] + k[2] * z[j]);
-            Complex64::new(angle.cos(), angle.sin())
+            Complex::new(R::constant(angle.cos()), R::constant(angle.sin()))
         })
         .collect();
-    let mut out = vec![Complex64::new(0., 0.); n * count];
+    let dv = R::constant(mesh.dv);
+    let mut out = vec![Complex::new(R::ZERO, R::ZERO); n * count];
     for (to, from) in out.chunks_mut(n).zip(rows.chunks(n)) {
         for ((t, f), p) in to.iter_mut().zip(from).zip(&phase) {
             *t = f * p;
         }
         fft.transform(to, false)?;
         for t in to.iter_mut() {
-            *t *= mesh.dv;
+            *t *= dv;
         }
     }
-    Ok((Matrix::from_vec(n, count, out), held))
+    Ok((DMatrix::from_vec(n, count, out), held))
 }
 
 /// The multiplier of the kinetic operator on the periodic part at `k`:
@@ -698,12 +726,12 @@ pub fn kinetic_cross(
 /// [`crate::fields::kinetic_operator`] adds to `H`, with the SCF's spectral gradient
 /// ([`crate::fields::bloch_gradients`]) and the SAMPLED center derivative of the bra
 /// (as [`kinetic_cross`]): `G^a = -sum_axis (d_axis slope_a)^+ diag(dv v_tau / 2) d_axis chi`.
-pub fn tau_cross(
+pub fn tau_cross<R: PeriodicReal>(
     ctx: &Context,
     grid: &SpatialGrid,
     samples: &KSamples,
-    potential: &[f64],
-) -> Result<[Matrix; 3]> {
+    potential: &[R],
+) -> Result<[crate::gradient::Matrix<R>; 3]> {
     use crate::fields::bloch_gradients;
     let (m, n, k) = (samples.functions, samples.points, samples.k);
     if potential.len() != n || n != grid.index.points() {
@@ -711,25 +739,35 @@ pub fn tau_cross(
             "crystal gradient: the kinetic potential must match the grid",
         ));
     }
-    let half_dv = 0.5 * grid.index.dv();
-    // [axis][function][point], the ket weighted by dv v_tau / 2 in place.
-    let mut ket = bloch_gradients(ctx, grid, k, samples.values(), m)?;
-    for row in ket.as_mut_slice().chunks_mut(n) {
-        for (value, v) in row.iter_mut().zip(potential) {
-            *value *= half_dv * v;
-        }
-    }
+    let half_dv = R::constant(0.5 * grid.index.dv());
+    // [axis][function][point], the ket weighted by dv v_tau / 2: the Bloch gradients of the basis
+    // are a geometry table (float64), read as they are at float64 and rounded once otherwise.
+    let _held = ctx.reserve(product(&[3, m, n, std::mem::size_of::<Complex<R>>()])?)?;
+    let ket: Vec<Complex<R>> = {
+        let gradients = bloch_gradients(ctx, grid, k, samples.values(), m)?;
+        let mut scratch = Vec::new();
+        let rows = R::geometry(gradients.as_slice(), &mut scratch);
+        rows.chunks(n)
+            .flat_map(|row| {
+                row.iter()
+                    .zip(potential)
+                    .map(|(value, v)| *value * (half_dv * *v))
+            })
+            .collect()
+    };
     let mut out = [
-        Matrix::zeros(m, m),
-        Matrix::zeros(m, m),
-        Matrix::zeros(m, m),
+        crate::gradient::Matrix::<R>::zeros(m, m),
+        crate::gradient::Matrix::<R>::zeros(m, m),
+        crate::gradient::Matrix::<R>::zeros(m, m),
     ];
     for (a, to) in out.iter_mut().enumerate() {
-        let bra = bloch_gradients(ctx, grid, k, samples.slope(a), m)?;
+        let gradients = bloch_gradients(ctx, grid, k, samples.slope(a), m)?;
+        let mut scratch = Vec::new();
+        let bra = R::geometry(gradients.as_slice(), &mut scratch);
         for axis in 0..3 {
             let span = axis * m * n..(axis + 1) * m * n;
-            let b = columns(&bra.as_slice()[span.clone()], n, m);
-            let w = columns(&ket.as_slice()[span], n, m);
+            let b = columns_of(&bra[span.clone()], n, m);
+            let w = columns_of(&ket[span], n, m);
             *to -= complex_product(b, true, w)?;
         }
     }
@@ -845,10 +883,10 @@ pub fn core_gradient(
     })
 }
 
-/// `dV sum_x a_x b_x`.
-pub fn mesh_dot(mesh: &Mesh, a: &[f64], b: &[f64]) -> Result<f64> {
+/// `dV sum_x a_x b_x`, the field `a` in `R` and the geometry table `b` (float64) rounded once.
+pub fn mesh_dot<R: Real>(mesh: &Mesh, a: &[R], b: &[f64]) -> Result<R> {
     if a.len() != mesh.len() || b.len() != mesh.len() {
         return Err(invalid("two fields on the mesh need one value per node"));
     }
-    Ok(mesh.dv * a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>())
+    Ok(R::constant(mesh.dv) * ordered_sum(a.iter().zip(b).map(|(x, y)| *x * R::constant(*y))))
 }

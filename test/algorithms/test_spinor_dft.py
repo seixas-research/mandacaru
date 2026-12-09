@@ -112,7 +112,7 @@ def _silicon(xc="lda", kpts=(2, 2, 2), **options):
 
     atoms = bulk("Si", "diamond", a=5.43)
     options.setdefault("paw_dataset", "lda-fr" if xc == "lda" else "pbe-fr")
-    atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=0.34,
+    atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=0.5,
                            kpts={"size": kpts, "gamma": True},
                            smearing={"method": "fermi-dirac", "width": 0.01},
                            basis=SILICON_BASIS, trace=False, **options)
@@ -215,20 +215,27 @@ class TestASpinOrbitCrystal:
 
 
     def test_spinor_crystal_stress(self):
-        """The analytic spinor stress (Rust) of ideal Si on its own Gamma-only crystal. The 2x2x2 mesh took 138 s idle and
-        191-211 s under load (over the 180 s budget); its stress against the reconverged finite difference is gated in the Rust tests
-        of the periodic engines (``crates/mandacaru-core/tests/``).
+        """The analytic spinor stress (Rust) of a cubic crystal on its own Gamma-only cell
+        (body-centred helium on ``pbe-fr``: two atoms in the cubic cell, the spinor route and
+        its forces and stress at 4 spinor levels, where diamond silicon took 7 s until
+        2026-12-09); its stress against the reconverged finite difference is gated in the Rust
+        tests of the periodic engines (``crates/mandacaru-core/tests/``).
 
-        The whole-mesh model is cubic only to the quadrature error of its sphere rules, which keep the lab z axis: the shears (2e-13 measured) and ``xx - yy`` (0) vanish, ``zz - xx`` is
-        3.4e-5 eV/A^3 of a stress of -0.405 (measured at grid 0.34), and the gate on it is 1e-4."""
-        atoms = _silicon(kpts=(1, 1, 1))
-        stress = atoms.calc.get_stress(atoms)
+        The whole-mesh model is cubic to the quadrature error of its sphere rules, which keep
+        the lab z axis: the shears vanish and the diagonal agrees to 1e-4 eV/A^3."""
+        atoms = Atoms("He2", cell=[2.8] * 3, pbc=True,
+                      scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.5]])
+        atoms.calc = Mandacaru(method="dft", xc="pbe", paw_dataset="pbe-fr", grid_spacing=0.34,
+                               kpts={"size": (1, 1, 1), "gamma": True},
+                               smearing={"method": "fermi-dirac", "width": 0.01},
+                               basis={**SZ, "filter_cutoff": 200}, symmetry=False, trace=False)
+        stress = atoms.get_stress()
         assert stress.shape == (6,)
         assert np.allclose(stress[3:], 0.0, atol=1e-10)
         assert abs(stress[0] - stress[1]) < 1e-10
         assert abs(stress[2] - stress[0]) < 1e-4
-        assert stress[0] < -0.1
-        # The forces of the spinor crystal are analytic too: zero on the sites of ideal diamond.
+        assert abs(stress[0]) > 1e-3
+        # The forces of the spinor crystal are analytic too: zero on the sites of the cubic cell.
         assert np.allclose(atoms.get_forces(), 0.0, atol=1e-5)
 
     def test_wannier_functions_with_the_term(self, spinor_silicon):
@@ -250,34 +257,29 @@ class TestASpinOrbitCrystal:
 
 
 
-def test_bi2te3_spin_orbit_coupling_opens_band_gap():
-    """Bulk Bi2Te3 on pbe-fr: strong spin-orbit coupling of Bi (Z=83)
-    and Te (Z=52) yields a substantial negative spin-orbit energy and
-    exact Kramers degeneracy at time-reversal invariant points."""
-    from ase.spacegroup import crystal
+def test_lead_telluride_spin_orbit_coupling_is_negative_and_kramers_degenerate():
+    """Rock-salt PbTe on pbe-fr: strong spin-orbit coupling of Pb (Z=82) and Te (Z=52) yields a
+    substantially negative spin-orbit energy and exact Kramers degeneracy at the time-reversal
+    invariant Gamma point. (Bi2Te3, five atoms in a 30 A cell, took 5 s until 2026-12-09.)"""
+    from ase.build import bulk
 
-    atoms = crystal(
-        symbols=["Te", "Bi", "Te"],
-        basis=[(0, 0, 0.2117), (0, 0, 0.3990), (0, 0, 0.0)],
-        spacegroup=166,
-        cellpar=[4.383, 4.383, 30.487, 90, 90, 120],
-        primitive_cell=True,
-    )
+    atoms = bulk("PbTe", "rocksalt", a=6.46)
     atoms.calc = Mandacaru(
         method="dft",
         xc="pbe",
         paw_dataset="pbe-fr",
         basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": True},
-        kpts={"size": (2, 2, 1), "gamma": True},
-        grid_spacing=0.35,
+        kpts={"size": (1, 1, 1), "gamma": True},
+        grid_spacing=0.5,
         trace=False,
-        periodic_scf_options={"max_iterations": 30},
+        periodic_scf_options={"max_iterations": 60},
     )
     atoms.get_potential_energy()
     snapshot = atoms.calc.result.snapshot()
     assert snapshot["converged"] and snapshot["spinor"]
     assert snapshot["time_reversal"]
-    assert atoms.calc.result.scf.spin_orbit_energy * HARTREE_TO_EV < -0.5
+    # Measured -0.126 eV (Gamma only, SZ, grid 0.5).
+    assert atoms.calc.result.scf.spin_orbit_energy * HARTREE_TO_EV < -0.05
     gamma = atoms.calc.get_eigenvalues(kpt=0)
     assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-10)
 

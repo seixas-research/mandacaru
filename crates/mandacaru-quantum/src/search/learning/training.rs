@@ -5,13 +5,22 @@
 //! the gradient's by 0.05, and it must beat the gradient in most held-out groups. Among the kinds
 //! that pass, the highest correlation is chosen; a tie goes to the simpler kind (the ranker). With
 //! none passing, the model keeps the last kind requested and is not ready.
+//!
+//! Training runs in the precision `T` of its [`Options`]: the recorded numbers are rounded once
+//! into it as they are read ([`Dataset`]), and the network, its adjoint, the Adam moments, the
+//! ranker's Newton steps and the correlations are formed in it. A model file holds the numbers
+//! as the `f64` that widens `T` exactly, so a model trained at `f32` is stored as `f32` values and
+//! loads back, at either precision, to the same weights.
 use super::{
     data::{Dataset, EditDataset, EditKind, EditState, State},
-    graph::{BipartiteGraph, Candidates, Matrix},
+    graph::{BipartiteGraph, Candidates},
     network::{self, Parameters},
     ranker::{floored_spread, PairwiseRanker, PairwiseSample, Ranker, Sample, DESCRIPTORS},
 };
-use mandacaru_math::{autodiff::Tape, product, random::Rng, Context, Error, Result};
+use mandacaru_math::{
+    autodiff::Tape, product, random::Rng, running_sum, Context, Error, Real, Result,
+};
+use nalgebra::DMatrix;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -41,83 +50,79 @@ impl Kind {
     }
 }
 
+/// The settings of a training run, in the precision `T` it runs in (the numbers a caller enters
+/// as `f64` are rounded once into it).
 #[derive(Clone, Debug)]
-pub struct Options {
+pub struct Options<T: Real = f64> {
     pub seed: u64,
     pub epochs: usize,
     pub min_steps: usize,
     pub batch: usize,
-    pub learning_rate: f64,
-    pub weight_decay: f64,
-    pub label_temperature: f64,
-    pub fractions: Vec<f64>,
+    pub learning_rate: T,
+    pub weight_decay: T,
+    pub label_temperature: T,
+    pub fractions: Vec<T>,
     pub folds: Option<usize>,
     /// The initial weight of the gradient softmax in the graph model's training targets.
-    pub mixing: f64,
+    pub mixing: T,
     /// The share of the training steps over which that weight falls linearly to zero; the rest of
     /// the training, and every draw of a trained model, uses the model alone.
-    pub mixing_fraction: f64,
-    pub temperature: f64,
+    pub mixing_fraction: T,
+    pub temperature: T,
     /// The predictors to assess and train (at least one, no repeat).
     pub kinds: Vec<Kind>,
     /// The ranker's ridge: the mean pairwise loss plus `l2 |w|^2`.
-    pub l2: f64,
+    pub l2: T,
 }
-impl Default for Options {
+impl<T: Real> Default for Options<T> {
     fn default() -> Self {
         Self {
             seed: 0,
             epochs: 100,
             min_steps: 1000,
             batch: 16,
-            learning_rate: 3e-3,
-            weight_decay: 1e-4,
-            label_temperature: 0.3,
-            fractions: vec![0.25, 0.5, 1.],
+            learning_rate: T::constant(3e-3),
+            weight_decay: T::constant(1e-4),
+            label_temperature: T::constant(0.3),
+            fractions: vec![T::constant(0.25), T::constant(0.5), T::ONE],
             folds: None,
-            mixing: 0.3,
-            mixing_fraction: 0.2,
-            temperature: 1.,
+            mixing: T::constant(0.3),
+            mixing_fraction: T::constant(0.2),
+            temperature: T::ONE,
             kinds: vec![Kind::Graph],
-            l2: 1e-2,
+            l2: T::constant(1e-2),
         }
     }
 }
-impl Options {
+impl<T: Real> Options<T> {
     pub fn validate(&self) -> Result<()> {
+        let positive = |v: T| v.is_finite_value() && v > T::ZERO;
         if self.batch == 0
             || self.epochs == 0
             || self.folds.is_some_and(|n| n < 2)
-            || !self.learning_rate.is_finite()
-            || self.learning_rate <= 0.
-            || !self.weight_decay.is_finite()
-            || self.weight_decay < 0.
-            || !self.label_temperature.is_finite()
-            || self.label_temperature <= 0.
-            || !self.temperature.is_finite()
-            || self.temperature <= 0.
-            || !self.mixing.is_finite()
-            || self.mixing <= 0.
-            || self.mixing > 1.
+            || !positive(self.learning_rate)
+            || !self.weight_decay.is_finite_value()
+            || self.weight_decay < T::ZERO
+            || !positive(self.label_temperature)
+            || !positive(self.temperature)
+            || !positive(self.mixing)
+            || self.mixing > T::ONE
             || self.fractions.is_empty()
-            || self
-                .fractions
-                .iter()
-                .any(|v| !v.is_finite() || *v <= 0. || *v > 1.)
-            || self.fractions.last() != Some(&1.)
+            || self.fractions.iter().any(|v| !positive(*v) || *v > T::ONE)
+            || self.fractions.last() != Some(&T::ONE)
             || self.kinds.is_empty()
             || (1..self.kinds.len()).any(|i| self.kinds[..i].contains(&self.kinds[i]))
-            || !self.l2.is_finite()
-            || self.l2 <= 0.
-            || !(self.mixing_fraction > 0. && self.mixing_fraction <= 1.)
+            || !positive(self.l2)
+            || !(self.mixing_fraction > T::ZERO && self.mixing_fraction <= T::ONE)
         {
             return Err(invalid("training needs positive epochs, batch and temperatures, at least two folds, fractions in (0,1] ending at one, mixing in (0,1], at least one proposal kind without repeats, and a positive ranker l2"));
         }
         Ok(())
     }
 }
-fn parse_fixed_array<const F: usize>(from: &Value, name: &str) -> Result<[f64; F]> {
-    let mut out = [0.; F];
+/// The numbers of a model file (`f64`), each rounded once into `T`.
+fn parse_fixed_array<const F: usize, T: Real>(from: &Value, name: &str) -> Result<[T; F]> {
+    let mut out = [T::ZERO; F];
     let entries = from[name]
         .as_array()
         .filter(|a| a.len() == F)
@@ -125,13 +130,19 @@ fn parse_fixed_array<const F: usize>(from: &Value, name: &str) -> Result<[f64; F
     for (target, value) in out.iter_mut().zip(entries) {
         *target = value
             .as_f64()
-            .filter(|x| x.is_finite())
+            .map(T::constant)
+            .filter(|x| x.is_finite_value())
             .ok_or_else(|| invalid("proposal feature values must be finite"))?;
     }
     Ok(out)
 }
 
-fn parse_ranker_json<const F: usize>(value: &Value) -> Result<PairwiseRanker<F>> {
+/// The numbers a model file holds for values of `T` (the widening is exact).
+fn stored<T: Real>(values: &[T]) -> Vec<f64> {
+    values.iter().map(|v| v.report()).collect()
+}
+
+fn parse_ranker_json<const F: usize, T: Real>(value: &Value) -> Result<PairwiseRanker<F, T>> {
     let ranker = PairwiseRanker {
         weights: parse_fixed_array(value, "weights")?,
         mean: parse_fixed_array(value, "mean")?,
@@ -140,33 +151,39 @@ fn parse_ranker_json<const F: usize>(value: &Value) -> Result<PairwiseRanker<F>>
             .as_u64()
             .ok_or_else(|| invalid("a ranker needs its pair count"))? as usize,
     };
-    if ranker.std.iter().any(|s| *s <= 0.) {
+    if ranker.std.iter().any(|s| *s <= T::ZERO) {
         return Err(invalid("a ranker's scales must be positive"));
     }
     Ok(ranker)
 }
 
-pub struct Model {
+fn ranker_json<const F: usize, T: Real>(ranker: &PairwiseRanker<F, T>) -> Value {
+    json!({"weights": stored(&ranker.weights), "mean": stored(&ranker.mean),
+        "std": stored(&ranker.std), "pairs": ranker.pairs})
+}
+
+/// A trained proposal model, its numbers held in the precision `T` it was trained in.
+pub struct Model<T: Real = f64> {
     /// The kind the proposal draws from.
     pub kind: Kind,
     /// The graph network, when trained.
-    pub parameters: Option<Parameters>,
+    pub parameters: Option<Parameters<T>>,
     /// The pairwise ranker, when trained (`None` also when no state holds a pair).
-    pub ranker: Option<Ranker>,
+    pub ranker: Option<Ranker<T>>,
     /// Optional multi-move pairwise edit ranker (`insert`, `delete`, `replace`) with sequence
     /// overlap (`BG3`), curvature (`BG4`), and edit position (`BG1`) features.
-    pub edit: Option<EditModel>,
-    pub mean: [f64; 9],
-    pub std: [f64; 9],
+    pub edit: Option<EditModel<T>>,
+    pub mean: [T; 9],
+    pub std: [T; 9],
     pub ready: bool,
     pub report: Value,
-    pub mixing: f64,
-    pub temperature: f64,
+    pub mixing: T,
+    pub temperature: T,
 }
-impl Model {
+impl<T: Real> Model<T> {
     /// Wraps a standalone trained [`EditModel`] as a ready `VALSQA` proposal [`Model`].
-    pub fn from_edit(edit: EditModel, temperature: f64) -> Result<Self> {
-        if !temperature.is_finite() || temperature <= 0. {
+    pub fn from_edit(edit: EditModel<T>, temperature: T) -> Result<Self> {
+        if !temperature.is_finite_value() || temperature <= T::ZERO {
             return Err(invalid(
                 "proposal model temperature must be positive and finite",
             ));
@@ -176,17 +193,17 @@ impl Model {
             parameters: None,
             ranker: None,
             edit: Some(edit),
-            mean: [0.; 9],
-            std: [1.; 9],
+            mean: [T::ZERO; 9],
+            std: [T::ONE; 9],
             ready: true,
             report: json!({"ready": true, "kind": "edit", "reason": "multi-move edit model"}),
-            mixing: 0.3,
+            mixing: T::constant(0.3),
             temperature,
         })
     }
 
     /// Attaches a multi-move [`EditModel`] (`BG1`/`BG3`/`BG4`) to this proposal [`Model`].
-    pub fn with_edit(mut self, edit: EditModel) -> Self {
+    pub fn with_edit(mut self, edit: EditModel<T>) -> Self {
         self.edit = Some(edit);
         self
     }
@@ -197,15 +214,15 @@ impl Model {
             [&edit.insert, &edit.delete, &edit.replace]
                 .into_iter()
                 .flatten()
-                .any(|head| head.weights[10] != 0.)
+                .any(|head| head.weights[10] != T::ZERO)
         });
         let gnn_curv = self.parameters.as_ref().is_some_and(|p| {
             p.values["w1"]
                 .row(network::GRAPH_WIDTH + 10)
                 .iter()
-                .any(|&v| v != 0.)
-                || p.values["w_desc"][(10, 0)] != 0.
-                || p.values["w_delete_desc"][(10, 0)] != 0.
+                .any(|&v| v != T::ZERO)
+                || p.values["w_desc"][(10, 0)] != T::ZERO
+                || p.values["w_delete_desc"][(10, 0)] != T::ZERO
         });
         edit_curv || gnn_curv
     }
@@ -214,42 +231,49 @@ impl Model {
     pub fn uses_delete(&self) -> bool {
         let gnn_delete = self.kind == Kind::Graph
             && self.parameters.as_ref().is_some_and(|p| {
-                p.values["w_delete_head"].iter().any(|&v| v != 0.)
-                    || p.values["w_delete_desc"].iter().any(|&v| v != 0.)
+                p.values["w_delete_head"].iter().any(|&v| v != T::ZERO)
+                    || p.values["w_delete_desc"].iter().any(|&v| v != T::ZERO)
             });
         gnn_delete || self.edit.as_ref().is_some_and(|e| e.delete.is_some())
     }
 
-    pub fn scores(
+    /// The model's descriptor statistics in the precision `U` of a scoring (each rounded once;
+    /// the identity when `U` is `T`).
+    fn statistics<U: Real>(&self) -> ([U; 9], [U; 9]) {
+        let enter = |values: &[T; 9]| values.map(|v| U::constant(v.report()));
+        (enter(&self.mean), enter(&self.std))
+    }
+
+    pub fn scores<U: Real>(
         &self,
         context: &Context,
         graph: &BipartiteGraph,
-        rows: &Candidates,
-    ) -> Result<Vec<f64>> {
+        rows: &Candidates<U>,
+    ) -> Result<Vec<U>> {
         self.scores_with_curvatures(context, graph, rows, None)
     }
 
     /// Scores candidate operators for `EditKind::Insert` with exact pool curvatures (`BG4`).
-    pub fn scores_with_curvatures(
+    pub fn scores_with_curvatures<U: Real>(
         &self,
         context: &Context,
         graph: &BipartiteGraph,
-        rows: &Candidates,
-        curvatures: Option<&[f64]>,
-    ) -> Result<Vec<f64>> {
+        rows: &Candidates<U>,
+        curvatures: Option<&[U]>,
+    ) -> Result<Vec<U>> {
         self.score_move(context, graph, rows, curvatures, None, EditKind::Insert)
     }
 
     /// Scores candidate operators for `move_kind` (`Insert` or `Replace`) with optional `curvatures`/`positions`.
-    pub fn score_move(
+    pub fn score_move<U: Real>(
         &self,
         context: &Context,
         graph: &BipartiteGraph,
-        rows: &Candidates,
-        curvatures: Option<&[f64]>,
+        rows: &Candidates<U>,
+        curvatures: Option<&[U]>,
         positions: Option<&[usize]>,
         move_kind: EditKind,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Vec<U>> {
         let n_rows = rows.operators.len();
         let mut values = if self.kind == Kind::Ranker {
             match &self.ranker {
@@ -257,20 +281,21 @@ impl Model {
                     .iter()
                     .map(|row| ranker.score(row))
                     .collect(),
-                None if self.edit.is_some() => vec![0.; n_rows],
+                None if self.edit.is_some() => vec![U::ZERO; n_rows],
                 None => return Err(invalid("a ranker model holds no ranker")),
             }
         } else if let Some(parameters) = &self.parameters {
-            let mut tape = Tape::new(context);
+            let mut tape = Tape::<U>::new(context);
             let variables = parameters.variables(&mut tape)?;
+            let (mean, std) = self.statistics::<U>();
             let scores = network::scores(
                 &mut tape,
                 &variables,
                 graph,
                 rows,
                 network::ScoreFeatures {
-                    mean: &self.mean,
-                    std: &self.std,
+                    mean: &mean,
+                    std: &std,
                     curvatures,
                     positions,
                     move_kind,
@@ -278,7 +303,7 @@ impl Model {
             )?;
             tape.value(scores).as_slice().to_vec()
         } else if self.edit.is_some() {
-            vec![0.; n_rows]
+            vec![U::ZERO; n_rows]
         } else {
             return Err(invalid("a graph model holds no network"));
         };
@@ -290,7 +315,7 @@ impl Model {
                 *slot += head.score(&edit_row);
             }
         }
-        if values.iter().any(|v| !v.is_finite()) {
+        if values.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid("learned scores overflow"));
         }
         Ok(values)
@@ -298,15 +323,15 @@ impl Model {
 
     /// Scores each occupied position `0..sequence.len()` for removal (`EditKind::Delete`),
     /// returning `Ok(None)` when neither GNN delete weights nor `EditModel::delete` is trained.
-    pub fn removal_scores(
+    pub fn removal_scores<U: Real>(
         &self,
         context: &Context,
         graph: &BipartiteGraph,
         sequence: &[usize],
-        gradients: &[f64],
-        curvatures: Option<&[f64]>,
-        energy_above_reference: f64,
-    ) -> Result<Option<Vec<f64>>> {
+        gradients: &[U],
+        curvatures: Option<&[U]>,
+        energy_above_reference: U,
+    ) -> Result<Option<Vec<U>>> {
         if sequence.is_empty() || !self.uses_delete() {
             return Ok(None);
         }
@@ -339,27 +364,29 @@ impl Model {
                 .map(|row| delete_head.score(row))
                 .collect()
         };
-        if scores.iter().any(|v| !v.is_finite()) {
+        if scores.iter().any(|v| !v.is_finite_value()) {
             return Err(invalid("learned removal scores overflow"));
         }
         Ok(Some(scores))
     }
 
+    /// The model file's content: every number the `f64` that widens its `T` exactly.
     pub fn as_json(&self) -> Value {
         let mut out = json!({"format":"mandacaru-proposal-model","version":1,"kind":self.kind.name(),
-            "mean":self.mean,"std":self.std,
-            "ready":self.ready,"report":self.report,"mixing":self.mixing,"temperature":self.temperature});
+            "mean":stored(&self.mean),"std":stored(&self.std),
+            "ready":self.ready,"report":self.report,"mixing":self.mixing.report(),"temperature":self.temperature.report()});
         if let Some(parameters) = &self.parameters {
             out["weights"] = parameters.as_json();
         }
         if let Some(r) = &self.ranker {
-            out["ranker"] = json!({"weights":r.weights,"mean":r.mean,"std":r.std,"pairs":r.pairs});
+            out["ranker"] = ranker_json(r);
         }
         if let Some(edit) = &self.edit {
             out["edit"] = edit.as_json();
         }
         out
     }
+    /// A model file read into the precision `T` (each number rounded once into it).
     pub fn from_json(context: &Context, source: &str) -> Result<Self> {
         let _parse = context.reserve(product(&[source.len(), 32])?)?;
         let v: Value = serde_json::from_str(source).map_err(|e| invalid(&e.to_string()))?;
@@ -367,8 +394,8 @@ impl Model {
             return Err(invalid("unsupported native proposal model schema"));
         }
         let kind = Kind::parse(v["kind"].as_str().unwrap_or(""))?;
-        let mean: [f64; 9] = parse_fixed_array(&v, "mean")?;
-        let std: [f64; 9] = parse_fixed_array(&v, "std")?;
+        let mean: [T; 9] = parse_fixed_array(&v, "mean")?;
+        let std: [T; 9] = parse_fixed_array(&v, "std")?;
         let ranker = match v.get("ranker") {
             Some(r) => Some(parse_ranker_json(r)?),
             None => None,
@@ -388,14 +415,14 @@ impl Model {
                 "a proposal model must hold the predictor of its kind",
             ));
         }
-        let mixing = v["mixing"].as_f64().unwrap_or(f64::NAN);
-        let temperature = v["temperature"].as_f64().unwrap_or(f64::NAN);
-        if std.iter().any(|s| *s <= 0.)
-            || !mixing.is_finite()
-            || mixing <= 0.
-            || mixing > 1.
-            || !temperature.is_finite()
-            || temperature <= 0.
+        let entered = |name: &str| T::constant(v[name].as_f64().unwrap_or(f64::NAN));
+        let (mixing, temperature) = (entered("mixing"), entered("temperature"));
+        if std.iter().any(|s| *s <= T::ZERO)
+            || !mixing.is_finite_value()
+            || mixing <= T::ZERO
+            || mixing > T::ONE
+            || !temperature.is_finite_value()
+            || temperature <= T::ZERO
         {
             return Err(invalid(
                 "proposal model has invalid scales, mixing or temperature",
@@ -417,10 +444,19 @@ impl Model {
         })
     }
 }
-pub fn softmax(values: &[f64]) -> Vec<f64> {
-    let top = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut out: Vec<_> = values.iter().map(|v| (v - top).exp()).collect();
-    let sum = out.iter().sum::<f64>();
+pub fn softmax<T: Real>(values: &[T]) -> Vec<T> {
+    let top = values
+        .iter()
+        .copied()
+        .fold(T::constant(f64::NEG_INFINITY), |most, v| {
+            if v > most {
+                v
+            } else {
+                most
+            }
+        });
+    let mut out: Vec<_> = values.iter().map(|&v| (v - top).exp()).collect();
+    let sum = running_sum(out.iter().copied());
     for v in &mut out {
         *v /= sum;
     }
@@ -429,23 +465,44 @@ pub fn softmax(values: &[f64]) -> Vec<f64> {
 /// Returns the exact score adjoint of the state-wise cross entropy.
 /// The gradient's weight in the training targets at `step` of `steps`: `mixing`, falling linearly
 /// to zero at `fraction` of the steps.
-pub fn teacher_weight(mixing: f64, fraction: f64, step: usize, steps: usize) -> f64 {
-    let end = fraction * steps as f64;
-    mixing * (1. - step as f64 / end).max(0.)
+pub fn teacher_weight<T: Real>(mixing: T, fraction: T, step: usize, steps: usize) -> T {
+    let end = fraction * T::constant(steps as f64);
+    let remaining = T::ONE - T::constant(step as f64) / end;
+    mixing
+        * if remaining > T::ZERO {
+            remaining
+        } else {
+            T::ZERO
+        }
+}
+
+/// `log sum exp` of `scores`, formed about their largest.
+fn log_sum_exp<T: Real>(scores: &[T]) -> T {
+    let top = scores
+        .iter()
+        .copied()
+        .fold(T::constant(f64::NEG_INFINITY), |most, v| {
+            if v > most {
+                v
+            } else {
+                most
+            }
+        });
+    top + running_sum(scores.iter().map(|&v| (v - top).exp())).ln()
 }
 
 /// [`first_choice`] against the observed distribution blended with a teacher's: `(1 - w) q + w t`.
-pub fn taught_choice(
-    scores: &[f64],
-    targets: &[f64],
-    scale: f64,
-    teacher: &[f64],
-    weight: f64,
-) -> Result<(f64, Vec<f64>)> {
-    if weight == 0. {
+pub fn taught_choice<T: Real>(
+    scores: &[T],
+    targets: &[T],
+    scale: T,
+    teacher: &[T],
+    weight: T,
+) -> Result<(T, Vec<T>)> {
+    if weight == T::ZERO {
         return first_choice(scores, targets, scale);
     }
-    if teacher.len() != scores.len() || !(0. ..=1.).contains(&weight) {
+    if teacher.len() != scores.len() || !(T::ZERO..=T::ONE).contains(&weight) {
         return Err(invalid(
             "a teacher needs one probability per candidate and a weight in [0, 1]",
         ));
@@ -453,50 +510,48 @@ pub fn taught_choice(
     let (_, adjoint) = first_choice(scores, targets, scale)?;
     let p = softmax(scores);
     // q = p - adjoint; the blended target and its cross-entropy gradient.
-    let q: Vec<f64> = p
+    let q: Vec<T> = p
         .iter()
         .zip(&adjoint)
         .zip(teacher)
-        .map(|((p, a), t)| (1. - weight) * (p - a) + weight * t)
+        .map(|((&p, &a), &t)| (T::ONE - weight) * (p - a) + weight * t)
         .collect();
-    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let log_sum = top + scores.iter().map(|v| (v - top).exp()).sum::<f64>().ln();
+    let log_sum = log_sum_exp(scores);
     Ok((
-        q.iter().zip(scores).map(|(q, s)| q * (log_sum - s)).sum(),
-        p.iter().zip(&q).map(|(p, q)| p - q).collect(),
+        running_sum(q.iter().zip(scores).map(|(&q, &s)| q * (log_sum - s))),
+        p.iter().zip(&q).map(|(&p, &q)| p - q).collect(),
     ))
 }
 
-pub fn first_choice(scores: &[f64], targets: &[f64], scale: f64) -> Result<(f64, Vec<f64>)> {
+pub fn first_choice<T: Real>(scores: &[T], targets: &[T], scale: T) -> Result<(T, Vec<T>)> {
     if scores.len() != targets.len()
         || scores.is_empty()
-        || !scale.is_finite()
-        || scale <= 0.
-        || scores.iter().chain(targets).any(|v| !v.is_finite())
+        || !scale.is_finite_value()
+        || scale <= T::ZERO
+        || scores.iter().chain(targets).any(|v| !v.is_finite_value())
     {
         return Err(invalid(
             "choice likelihood needs equally sized finite observations and a positive label scale",
         ));
     }
     let p = softmax(scores);
-    let labels: Vec<_> = targets.iter().map(|v| -v / scale).collect();
-    if labels.iter().any(|v| !v.is_finite()) {
+    let labels: Vec<_> = targets.iter().map(|&v| -v / scale).collect();
+    if labels.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid("choice labels overflow"));
     }
     let q = softmax(&labels);
-    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let log_sum = top + scores.iter().map(|v| (v - top).exp()).sum::<f64>().ln();
+    let log_sum = log_sum_exp(scores);
     Ok((
-        q.iter().zip(scores).map(|(q, s)| q * (log_sum - s)).sum(),
-        p.iter().zip(q).map(|(p, q)| p - q).collect(),
+        running_sum(q.iter().zip(scores).map(|(&q, &s)| q * (log_sum - s))),
+        p.iter().zip(q).map(|(&p, q)| p - q).collect(),
     ))
 }
-fn normalized(states: &[&State]) -> ([f64; 9], [f64; 9], f64) {
-    let count = states.iter().map(|s| s.targets.len()).sum::<usize>() as f64;
-    if count == 0. {
-        return ([0.; 9], [1.; 9], 1.);
+fn normalized<T: Real>(states: &[&State<T>]) -> ([T; 9], [T; 9], T) {
+    let count = T::constant(states.iter().map(|s| s.targets.len()).sum::<usize>() as f64);
+    if count == T::ZERO {
+        return ([T::ZERO; 9], [T::ONE; 9], T::ONE);
     }
-    let mut mean = [0.; 9];
+    let mut mean = [T::ZERO; 9];
     for state in states {
         for r in 0..state.targets.len() {
             for (c, v) in mean.iter_mut().enumerate() {
@@ -504,9 +559,9 @@ fn normalized(states: &[&State]) -> ([f64; 9], [f64; 9], f64) {
             }
         }
     }
-    let target_mean = states.iter().flat_map(|s| &s.targets).sum::<f64>() / count;
-    let mut std = [0.; 9];
-    let mut variance = 0.;
+    let target_mean = running_sum(states.iter().flat_map(|s| s.targets.iter().copied())) / count;
+    let mut std = [T::ZERO; 9];
+    let mut variance = T::ZERO;
     for state in states {
         for r in 0..state.targets.len() {
             variance += (state.targets[r] - target_mean).powi(2) / count;
@@ -516,9 +571,17 @@ fn normalized(states: &[&State]) -> ([f64; 9], [f64; 9], f64) {
         }
     }
     for (v, m) in std.iter_mut().zip(&mean) {
-        *v = floored_spread(v.sqrt(), *m);
+        *v = floored_spread(v.root(), *m);
     }
-    (mean, std, if variance > 0. { variance.sqrt() } else { 1. })
+    (
+        mean,
+        std,
+        if variance > T::ZERO {
+            variance.root()
+        } else {
+            T::ONE
+        },
+    )
 }
 fn decay(name: &str) -> bool {
     name == "w1"
@@ -543,17 +606,21 @@ fn shuffle<T>(values: &mut [T], random: &mut Rng) {
         values.swap(i, j);
     }
 }
-fn adam_update_map(
-    weights_map: &mut BTreeMap<String, Matrix>,
-    first_map: &mut BTreeMap<String, Matrix>,
-    second_map: &mut BTreeMap<String, Matrix>,
-    grad_map: &BTreeMap<String, Matrix>,
+fn adam_update_map<T: Real>(
+    weights_map: &mut BTreeMap<String, DMatrix<T>>,
+    first_map: &mut BTreeMap<String, DMatrix<T>>,
+    second_map: &mut BTreeMap<String, DMatrix<T>>,
+    grad_map: &BTreeMap<String, DMatrix<T>>,
     step: usize,
-    options: &Options,
+    options: &Options<T>,
     filter: impl Fn(&str) -> bool,
 ) -> Result<()> {
-    let b1 = 1. - 0.9f64.powf(step as f64);
-    let b2 = 1. - 0.999f64.powf(step as f64);
+    let (beta1, beta2) = (T::constant(0.9), T::constant(0.999));
+    let (rest1, rest2) = (T::constant(0.1), T::constant(0.001));
+    let epsilon = T::constant(1e-8);
+    let steps = T::constant(step as f64);
+    let b1 = T::ONE - beta1.powf(steps);
+    let b2 = T::ONE - beta2.powf(steps);
     for (name, weights) in weights_map {
         if !filter(name) {
             continue;
@@ -568,33 +635,38 @@ fn adam_update_map(
         for i in 0..weights.len() {
             let g = gradient[i]
                 + if decay(name) {
-                    2. * options.weight_decay * weights[i]
+                    T::constant(2.) * options.weight_decay * weights[i]
                 } else {
-                    0.
+                    T::ZERO
                 };
-            first[i] = 0.9 * first[i] + 0.1 * g;
-            second[i] = 0.999 * second[i] + 0.001 * g * g;
+            first[i] = beta1 * first[i] + rest1 * g;
+            second[i] = beta2 * second[i] + rest2 * g * g;
             weights[i] -=
-                options.learning_rate * (first[i] / b1) / ((second[i] / b2).sqrt() + 1e-8);
-            if !weights[i].is_finite() {
+                options.learning_rate * (first[i] / b1) / ((second[i] / b2).root() + epsilon);
+            if !weights[i].is_finite_value() {
                 return Err(invalid("proposal training produced nonfinite weights"));
             }
         }
     }
     Ok(())
 }
-pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<Model> {
+/// Trains the graph network on `states` in the precision `T` of its data and options.
+pub fn train<T: Real>(
+    context: &Context,
+    states: &[&State<T>],
+    options: &Options<T>,
+) -> Result<Model<T>> {
     options.validate()?;
-    let mut parameters = Parameters::new(context, options.seed)?;
+    let mut parameters = Parameters::<T>::new(context, options.seed)?;
     let (mean, std, target_scale) = normalized(states);
     if !states.is_empty() {
         let cells = parameters.values.values().map(|m| m.len()).sum::<usize>();
-        let _adam_memory = context.reserve(product(&[cells, 24])?)?;
+        let _adam_memory = context.reserve(product(&[cells, 3 * std::mem::size_of::<T>()])?)?;
         let zeros = || {
             parameters
                 .values
                 .iter()
-                .map(|(k, v)| (k.clone(), Matrix::zeros(v.nrows(), v.ncols())))
+                .map(|(k, v)| (k.clone(), DMatrix::<T>::zeros(v.nrows(), v.ncols())))
                 .collect::<BTreeMap<_, _>>()
         };
         let (mut first, mut second, mut gradient) = (zeros(), zeros(), zeros());
@@ -606,7 +678,7 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
         for step in 1..=steps {
             shuffle(&mut order, &mut random);
             let selected = &order[..options.batch.min(order.len())];
-            let mut tape = Tape::new(context);
+            let mut tape = Tape::<T>::new(context);
             let variables = parameters.variables(&mut tape)?;
             let mut embeddings = BTreeMap::new();
             let mut outputs = Vec::new();
@@ -635,7 +707,7 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
                 )?;
                 let weight =
                     teacher_weight(options.mixing, options.mixing_fraction, step - 1, steps);
-                let teacher = crate::search::kernel::softmax(&state.gradients, 1.)?;
+                let teacher = crate::search::kernel::softmax(&state.gradients, T::ONE)?;
                 let (_, adjoint) = taught_choice(
                     tape.value(output).as_slice(),
                     &state.targets,
@@ -645,7 +717,8 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
                 )?;
                 outputs.push((
                     output,
-                    Matrix::from_column_slice(adjoint.len(), 1, &adjoint) / selected.len() as f64,
+                    DMatrix::from_column_slice(adjoint.len(), 1, &adjoint)
+                        / T::constant(selected.len() as f64),
                 ));
             }
             tape.backward_many(&outputs)?;
@@ -682,17 +755,17 @@ pub fn train(context: &Context, states: &[&State], options: &Options) -> Result<
         temperature: options.temperature,
     })
 }
-fn ranks(values: &[f64]) -> Vec<f64> {
+fn ranks<T: Real>(values: &[T]) -> Vec<T> {
     let mut order: Vec<_> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
-    let mut ranks = vec![0.; values.len()];
+    order.sort_by(|&a, &b| values[a].total_order(values[b]));
+    let mut ranks = vec![T::ZERO; values.len()];
     let mut first = 0;
     while first < order.len() {
         let mut last = first + 1;
         while last < order.len() && values[order[last]] == values[order[first]] {
             last += 1;
         }
-        let average = (first + last - 1) as f64 / 2.;
+        let average = T::constant((first + last - 1) as f64) / T::constant(2.);
         for &index in &order[first..last] {
             ranks[index] = average;
         }
@@ -700,35 +773,31 @@ fn ranks(values: &[f64]) -> Vec<f64> {
     }
     ranks
 }
-pub fn spearman(a: &[f64], b: &[f64]) -> Option<f64> {
-    if a.len() != b.len() || a.len() < 3 || a.iter().chain(b).any(|v| !v.is_finite()) {
+pub fn spearman<T: Real>(a: &[T], b: &[T]) -> Option<T> {
+    if a.len() != b.len() || a.len() < 3 || a.iter().chain(b).any(|v| !v.is_finite_value()) {
         return None;
     }
     let a = ranks(a);
     let b = ranks(b);
-    let mean = (a.len() - 1) as f64 / 2.;
-    let covariance = a
-        .iter()
-        .zip(&b)
-        .map(|(a, b)| (a - mean) * (b - mean))
-        .sum::<f64>();
-    let variance = a.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
-        * b.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
-    if variance > 0. {
-        Some(covariance / variance.sqrt())
+    let mean = T::constant((a.len() - 1) as f64) / T::constant(2.);
+    let covariance = running_sum(a.iter().zip(&b).map(|(&a, &b)| (a - mean) * (b - mean)));
+    let variance = running_sum(a.iter().map(|&v| (v - mean).powi(2)))
+        * running_sum(b.iter().map(|&v| (v - mean).powi(2)));
+    if variance > T::ZERO {
+        Some(covariance / variance.root())
     } else {
         None
     }
 }
-fn average(values: &[f64]) -> Option<f64> {
+fn average<T: Real>(values: &[T]) -> Option<T> {
     if values.is_empty() {
         None
     } else {
-        Some(values.iter().sum::<f64>() / values.len() as f64)
+        Some(running_sum(values.iter().copied()) / T::constant(values.len() as f64))
     }
 }
 /// The descriptor rows of a state's candidates.
-fn descriptor_rows(rows: &Candidates) -> Vec<[f64; DESCRIPTORS]> {
+fn descriptor_rows<T: Real>(rows: &Candidates<T>) -> Vec<[T; DESCRIPTORS]> {
     let d = &rows.descriptors;
     (0..d.nrows())
         .map(|r| std::array::from_fn(|c| d[(r, c)]))
@@ -736,10 +805,10 @@ fn descriptor_rows(rows: &Candidates) -> Vec<[f64; DESCRIPTORS]> {
 }
 
 /// The pairwise ranker of `states` (their descriptor rows and targets).
-pub fn ranker(states: &[&State], l2: f64) -> Result<Option<Ranker>> {
-    let rows: Vec<Vec<[f64; DESCRIPTORS]>> =
+pub fn ranker<T: Real>(states: &[&State<T>], l2: T) -> Result<Option<Ranker<T>>> {
+    let rows: Vec<Vec<[T; DESCRIPTORS]>> =
         states.iter().map(|s| descriptor_rows(&s.rows)).collect();
-    let samples: Vec<Sample> = states
+    let samples: Vec<Sample<T>> = states
         .iter()
         .zip(&rows)
         .map(|(s, d)| Sample {
@@ -751,7 +820,11 @@ pub fn ranker(states: &[&State], l2: f64) -> Result<Option<Ranker>> {
 }
 
 /// Every kind of `options.kinds` trained on `states`, the proposal kind being the last one.
-fn trained(context: &Context, states: &[&State], options: &Options) -> Result<Model> {
+fn trained<T: Real>(
+    context: &Context,
+    states: &[&State<T>],
+    options: &Options<T>,
+) -> Result<Model<T>> {
     let mut model = if options.kinds.contains(&Kind::Graph) {
         train(context, states, options)?
     } else {
@@ -779,7 +852,18 @@ fn trained(context: &Context, states: &[&State], options: &Options) -> Result<Mo
     Ok(model)
 }
 
-pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Model> {
+/// A correlation for the run log (`f64`, the widening exact); `null` when it is undefined.
+fn logged<T: Real>(value: Option<T>) -> Option<f64> {
+    value.map(|v| v.report())
+}
+
+/// Trains every kind of `options.kinds` on `dataset`, holding groups out to judge each against the
+/// gradient, in the precision `T` of the data and options.
+pub fn fit<T: Real>(
+    context: &Context,
+    dataset: &Dataset<T>,
+    options: &Options<T>,
+) -> Result<Model<T>> {
     options.validate()?;
     let mut random = Rng(options.seed);
     let mut groups = dataset.groups.clone();
@@ -788,9 +872,9 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
     let mut curve = Vec::new();
     // Of the full-data point: the pooled within-state correlations per kind and of the gradient,
     // and per held-out group the averages that decide the wins.
-    let mut pooled = BTreeMap::<Kind, Vec<f64>>::new();
+    let mut pooled = BTreeMap::<Kind, Vec<T>>::new();
     let mut full_gradient = Vec::new();
-    let mut per_group: Vec<(BTreeMap<Kind, Option<f64>>, f64)> = Vec::new();
+    let mut per_group: Vec<(BTreeMap<Kind, Option<T>>, T)> = Vec::new();
     if groups.len() >= 3 {
         for &fraction in &options.fractions {
             let mut folds = Vec::new();
@@ -810,15 +894,16 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
                     .filter(|s| !held_out.contains(&s.group.as_str()))
                     .collect();
                 shuffle(&mut training, &mut random);
-                training.truncate(((training.len() as f64 * fraction).ceil() as usize).max(1));
+                let kept = (T::constant(training.len() as f64) * fraction).ceil();
+                training.truncate((kept.report() as usize).max(1));
                 let mut model = trained(context, &training, options)?;
-                let mut by_group = BTreeMap::<String, (BTreeMap<Kind, Vec<f64>>, Vec<f64>)>::new();
+                let mut by_group = BTreeMap::<String, (BTreeMap<Kind, Vec<T>>, Vec<T>)>::new();
                 for state in dataset
                     .states
                     .iter()
                     .filter(|s| held_out.contains(&s.group.as_str()) && s.targets.len() >= 3)
                 {
-                    let observed: Vec<_> = state.changes.iter().map(|v| -v).collect();
+                    let observed: Vec<T> = state.changes.iter().map(|&v| -v).collect();
                     let entry = by_group.entry(state.group.clone()).or_default();
                     for &kind in &options.kinds {
                         if kind == Kind::Ranker && model.ranker.is_none() {
@@ -838,15 +923,15 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
                 }
                 let mut metrics = Vec::new();
                 for (group, (learned, gradient)) in by_group {
-                    let learned: BTreeMap<Kind, Option<f64>> = options
+                    let learned: BTreeMap<Kind, Option<T>> = options
                         .kinds
                         .iter()
                         .map(|&k| (k, learned.get(&k).and_then(|v| average(v))))
                         .collect();
                     let gradient = average(&gradient);
-                    let mut entry = json!({"group":group,"gradient":gradient});
+                    let mut entry = json!({"group":group,"gradient":logged(gradient)});
                     for (kind, value) in &learned {
-                        entry[kind.name()] = json!(value);
+                        entry[kind.name()] = json!(logged(*value));
                     }
                     metrics.push(entry);
                     if let Some(baseline) = gradient {
@@ -857,19 +942,20 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
                     json!({"held_out":held_out,"train_states":training.len(),"groups":metrics}),
                 );
             }
-            let mut within = json!({"gradient":{"spearman":average(&full_gradient)}});
+            let mut within = json!({"gradient":{"spearman":logged(average(&full_gradient))}});
             for kind in &options.kinds {
                 within[kind.name()] =
-                    json!({"spearman": pooled.get(kind).and_then(|v| average(v))});
+                    json!({"spearman": logged(pooled.get(kind).and_then(|v| average(v)))});
             }
-            curve.push(json!({"fraction":fraction,"folds":folds,"within_state":within}));
+            curve.push(json!({"fraction":fraction.report(),"folds":folds,"within_state":within}));
         }
     }
     let gradient = average(&full_gradient);
     let valid_groups = per_group.len();
-    let metric =
-        |value: Option<f64>| value.map_or_else(|| "undefined".into(), |v| format!("{v:.3}"));
-    let mut passed: Vec<(f64, Kind, usize)> = Vec::new();
+    let metric = |value: Option<T>| {
+        value.map_or_else(|| "undefined".into(), |v| format!("{:.3}", v.report()))
+    };
+    let mut passed: Vec<(T, Kind, usize)> = Vec::new();
     let mut verdicts = Vec::new();
     for &kind in &options.kinds {
         let value = pooled.get(&kind).and_then(|v| average(v));
@@ -884,7 +970,7 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
             })
             .count();
         if let Some((v, b)) = value.zip(gradient) {
-            if valid_groups >= 3 && wins * 2 > valid_groups && v >= b + 0.05 {
+            if valid_groups >= 3 && wins * 2 > valid_groups && v >= b + T::constant(0.05) {
                 passed.push((v, kind, wins));
             }
         }
@@ -898,7 +984,7 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
     let chosen = passed
         .iter()
         .copied()
-        .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        .max_by(|a, b| a.0.total_order(b.0).then(b.1.cmp(&a.1)));
     let reason = if groups.len() < 3 {
         format!(
             "{} groups; at least three are needed to hold one out and train on two",
@@ -907,7 +993,7 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
     } else if valid_groups < 3 {
         format!("only {valid_groups} held-out groups have nonconstant states with three or more insertions; record chains with screen_insertions")
     } else if let Some((value, kind, wins)) = chosen {
-        format!("{}: within-state Spearman {value:.3} against the gradient's {}, better in {wins} of {valid_groups} groups", kind.name(), metric(gradient))
+        format!("{}: within-state Spearman {:.3} against the gradient's {}, better in {wins} of {valid_groups} groups", kind.name(), value.report(), metric(gradient))
     } else {
         format!("within-state Spearman: gradient {}, {}; a model needs the gradient's plus 0.05 and most groups", metric(gradient), verdicts.join(", "))
     };
@@ -933,15 +1019,15 @@ pub fn fit(context: &Context, dataset: &Dataset, options: &Options) -> Result<Mo
     Ok(model)
 }
 
-fn train_edit_gnn(
+fn train_edit_gnn<T: Real>(
     context: &Context,
-    parameters: &mut Parameters,
-    mean: &[f64; 9],
-    std: &[f64; 9],
-    edit_data: &EditDataset,
-    options: &Options,
+    parameters: &mut Parameters<T>,
+    mean: &[T; 9],
+    std: &[T; 9],
+    edit_data: &EditDataset<T>,
+    options: &Options<T>,
 ) -> Result<()> {
-    let subset: Vec<&EditState> = edit_data
+    let subset: Vec<&EditState<T>> = edit_data
         .states
         .iter()
         .filter(|s| matches!(s.kind, EditKind::Delete | EditKind::Replace) && s.targets.len() >= 2)
@@ -953,7 +1039,7 @@ fn train_edit_gnn(
         parameters
             .values
             .iter()
-            .map(|(k, v)| (k.clone(), Matrix::zeros(v.nrows(), v.ncols())))
+            .map(|(k, v)| (k.clone(), DMatrix::<T>::zeros(v.nrows(), v.ncols())))
             .collect::<BTreeMap<_, _>>()
     };
     let (mut first, mut second, mut grad) = (zeros(), zeros(), zeros());
@@ -967,7 +1053,7 @@ fn train_edit_gnn(
     for step in 1..=steps {
         shuffle(&mut order, &mut random);
         let selected = &order[..options.batch.min(order.len())];
-        let mut tape = Tape::new(context);
+        let mut tape = Tape::<T>::new(context);
         let variables = parameters.variables(&mut tape)?;
         let mut embeddings = BTreeMap::new();
         let mut outputs = Vec::new();
@@ -994,11 +1080,17 @@ fn train_edit_gnn(
                     move_kind: state.kind,
                 },
             )?;
-            let scale = options.label_temperature.max(1e-3);
+            let floor = T::constant(1e-3);
+            let scale = if options.label_temperature > floor {
+                options.label_temperature
+            } else {
+                floor
+            };
             let (_, adjoint) = first_choice(tape.value(output).as_slice(), &state.targets, scale)?;
             outputs.push((
                 output,
-                Matrix::from_column_slice(adjoint.len(), 1, &adjoint) / selected.len() as f64,
+                DMatrix::from_column_slice(adjoint.len(), 1, &adjoint)
+                    / T::constant(selected.len() as f64),
             ));
         }
         tape.backward_many(&outputs)?;
@@ -1024,16 +1116,19 @@ fn train_edit_gnn(
     Ok(())
 }
 
-pub fn fit_json(
+/// The model file of a training run on the recorded observations `data`, in the precision `T` of
+/// `options`: the data are read into it, the networks trained in it, and the file holds `T`'s
+/// numbers.
+pub fn fit_json<T: Real>(
     context: &Context,
     data: &str,
     group_by: &str,
-    options: &Options,
+    options: &Options<T>,
 ) -> Result<String> {
     context.run(|| {
-        let dataset = Dataset::from_json(context, data, group_by)?;
+        let dataset = Dataset::<T>::from_json(context, data, group_by)?;
         let mut model = fit(context, &dataset, options)?;
-        if let Ok(edit_data) = EditDataset::from_json(
+        if let Ok(edit_data) = EditDataset::<T>::from_json(
             context,
             data,
             group_by,
@@ -1069,24 +1164,25 @@ pub fn fit_json(
 pub const EDIT_FEATURES: usize = DESCRIPTORS + 3;
 
 /// Builds `EDIT_FEATURES`-column feature rows for one multi-move [`EditState`].
-pub fn edit_feature_rows(state: &EditState) -> Vec<[f64; EDIT_FEATURES]> {
+pub fn edit_feature_rows<T: Real>(state: &EditState<T>) -> Vec<[T; EDIT_FEATURES]> {
     state
         .rows
         .edit_features(state.curvatures.as_deref(), Some(&state.positions))
 }
 
-/// Multi-move pairwise proposal heads trained over [`EditDataset`] (`BG1` + `BG3` + `BG4`).
+/// Multi-move pairwise proposal heads trained over [`EditDataset`] (`BG1` + `BG3` + `BG4`), held
+/// in the precision `T` they were fitted in.
 #[derive(Clone, Debug, PartialEq)]
-pub struct EditModel {
-    pub insert: Option<PairwiseRanker<EDIT_FEATURES>>,
-    pub delete: Option<PairwiseRanker<EDIT_FEATURES>>,
-    pub replace: Option<PairwiseRanker<EDIT_FEATURES>>,
-    pub l2: f64,
+pub struct EditModel<T: Real = f64> {
+    pub insert: Option<PairwiseRanker<EDIT_FEATURES, T>>,
+    pub delete: Option<PairwiseRanker<EDIT_FEATURES, T>>,
+    pub replace: Option<PairwiseRanker<EDIT_FEATURES, T>>,
+    pub l2: T,
 }
 
-impl EditModel {
+impl<T: Real> EditModel<T> {
     /// Returns the fitted ranker for `kind`, if one had distinguishing training pairs.
-    pub fn for_kind(&self, kind: EditKind) -> Option<&PairwiseRanker<EDIT_FEATURES>> {
+    pub fn for_kind(&self, kind: EditKind) -> Option<&PairwiseRanker<EDIT_FEATURES, T>> {
         match kind {
             EditKind::Insert => self.insert.as_ref(),
             EditKind::Delete => self.delete.as_ref(),
@@ -1095,7 +1191,7 @@ impl EditModel {
     }
 
     /// Scores every candidate move in `state` (higher means larger predicted energy decrease).
-    pub fn score(&self, state: &EditState) -> Result<Vec<f64>> {
+    pub fn score(&self, state: &EditState<T>) -> Result<Vec<T>> {
         let ranker = self.for_kind(state.kind).ok_or_else(|| {
             invalid(&format!(
                 "edit model has no trained head for `{}` moves",
@@ -1109,17 +1205,17 @@ impl EditModel {
     }
 }
 
-fn fit_edit_head(
-    states: &[EditState],
+fn fit_edit_head<T: Real>(
+    states: &[EditState<T>],
     kind: EditKind,
-    l2: f64,
-) -> Result<Option<PairwiseRanker<EDIT_FEATURES>>> {
-    let subset: Vec<(&EditState, Vec<[f64; EDIT_FEATURES]>)> = states
+    l2: T,
+) -> Result<Option<PairwiseRanker<EDIT_FEATURES, T>>> {
+    let subset: Vec<(&EditState<T>, Vec<[T; EDIT_FEATURES]>)> = states
         .iter()
         .filter(|s| s.kind == kind)
         .map(|s| (s, edit_feature_rows(s)))
         .collect();
-    let samples: Vec<PairwiseSample<'_, EDIT_FEATURES>> = subset
+    let samples: Vec<PairwiseSample<'_, EDIT_FEATURES, T>> = subset
         .iter()
         .map(|(s, rows)| PairwiseSample {
             descriptors: rows,
@@ -1130,7 +1226,7 @@ fn fit_edit_head(
 }
 
 /// Fits independent per-move-kind `PairwiseRanker<EDIT_FEATURES>` heads over an [`EditDataset`].
-pub fn fit_edit_model(dataset: &EditDataset, l2: f64) -> Result<EditModel> {
+pub fn fit_edit_model<T: Real>(dataset: &EditDataset<T>, l2: T) -> Result<EditModel<T>> {
     Ok(EditModel {
         insert: fit_edit_head(&dataset.states, EditKind::Insert, l2)?,
         delete: fit_edit_head(&dataset.states, EditKind::Delete, l2)?,
@@ -1139,19 +1235,12 @@ pub fn fit_edit_model(dataset: &EditDataset, l2: f64) -> Result<EditModel> {
     })
 }
 
-fn edit_head_json(ranker: Option<&PairwiseRanker<EDIT_FEATURES>>) -> Value {
-    ranker.map_or(Value::Null, |r| {
-        json!({
-            "weights": r.weights,
-            "mean": r.mean,
-            "std": r.std,
-            "pairs": r.pairs,
-        })
-    })
+fn edit_head_json<T: Real>(ranker: Option<&PairwiseRanker<EDIT_FEATURES, T>>) -> Value {
+    ranker.map_or(Value::Null, ranker_json)
 }
 
-impl EditModel {
-    /// Parses a schema-v1 serialized [`EditModel`] from JSON.
+impl<T: Real> EditModel<T> {
+    /// Parses a schema-v1 serialized [`EditModel`] from JSON (each number rounded once into `T`).
     pub fn from_json(v: &Value) -> Result<Self> {
         if v["format"] != "mandacaru-edit-proposal-model"
             || v["version"] != 1
@@ -1161,9 +1250,10 @@ impl EditModel {
         }
         let l2 = v["l2"]
             .as_f64()
-            .filter(|x| x.is_finite() && *x > 0.)
+            .map(T::constant)
+            .filter(|x| x.is_finite_value() && *x > T::ZERO)
             .ok_or_else(|| invalid("edit proposal model needs positive finite l2"))?;
-        let head = |key: &str| -> Result<Option<PairwiseRanker<EDIT_FEATURES>>> {
+        let head = |key: &str| -> Result<Option<PairwiseRanker<EDIT_FEATURES, T>>> {
             match v.get(key) {
                 Some(h) if !h.is_null() => Ok(Some(parse_ranker_json(h)?)),
                 _ => Ok(None),
@@ -1183,7 +1273,7 @@ impl EditModel {
             "format": "mandacaru-edit-proposal-model",
             "version": 1,
             "features": EDIT_FEATURES,
-            "l2": self.l2,
+            "l2": self.l2.report(),
             "insert": edit_head_json(self.insert.as_ref()),
             "delete": edit_head_json(self.delete.as_ref()),
             "replace": edit_head_json(self.replace.as_ref()),
@@ -1193,21 +1283,21 @@ impl EditModel {
 
 /// Parses a multi-move [`EditDataset`] from JSON and fits an [`EditModel`], returning JSON with
 /// trained per-move heads alongside dataset group and move counts.
-pub fn fit_edit_json(
+pub fn fit_edit_json<T: Real>(
     context: &Context,
     data: &str,
     group_by: &str,
-    l2: f64,
+    l2: T,
     moves: &[EditKind],
 ) -> Result<String> {
     context.run(|| {
-        let dataset = EditDataset::from_json(context, data, group_by, moves)?;
+        let dataset = EditDataset::<T>::from_json(context, data, group_by, moves)?;
         let model = fit_edit_model(&dataset, l2)?;
         let payload = json!({
             "format": "mandacaru-edit-proposal-model",
             "version": 1,
             "features": EDIT_FEATURES,
-            "l2": model.l2,
+            "l2": model.l2.report(),
             "groups": dataset.groups,
             "counts": {
                 "insert": dataset.counts[0],

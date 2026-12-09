@@ -4,7 +4,7 @@
 //! column-major `r x c` matrix with leading dimension `ld` is the row-major `c x r` matrix with
 //! rows of `ld` numbers, so the product is formed as `C^T = alpha B^T op(A)^T + beta C^T` in the
 //! shaders' terms, with no copy or transposition of any operand.
-use super::{Buf, Device, Lease};
+use super::{Buf, Device};
 use crate::{Error, GemmJob, Result};
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
@@ -52,10 +52,10 @@ fn extent(rows: usize, columns: usize, leading: usize) -> Result<usize> {
         .ok_or_else(|| Error("a matrix is too large".into()))
 }
 
-struct Prepared<'d> {
-    a: Lease<'d>,
-    b: Lease<'d>,
-    c: Lease<'d>,
+struct Prepared {
+    a: Buf,
+    b: Buf,
+    c: Buf,
     staged: bool,
 }
 

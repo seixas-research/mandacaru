@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{running_sum, Error, Real, Result};
 
 pub const BOHR_TO_ANGSTROM: f64 = 0.529177210903;
 pub const HARTREE_TO_EV: f64 = 27.211386245988;
@@ -149,20 +149,27 @@ impl Quantity {
 
 /// A value the user gave in `quantity`'s user units, in atomic units (the inverse of
 /// [`to_user`] for one cell; `atomic`: already atomic).
-pub fn from_user(value: f64, quantity: Quantity, atomic: bool) -> f64 {
-    value / quantity.factor(atomic)
+pub fn from_user<T: Real>(value: T, quantity: Quantity, atomic: bool) -> T {
+    value / T::constant(quantity.factor(atomic))
 }
 
 /// `values` (atomic units) in the units a user sees (`atomic`: kept in atomic units), each
 /// divided by `cells` when the value is per primitive cell of a supercell of that many cells.
-/// A gradient becomes a force by its sign: `(-g) * factor`.
-pub fn to_user(values: &[f64], quantity: Quantity, atomic: bool, cells: u64) -> Result<Vec<f64>> {
+/// A gradient becomes a force by its sign: `(-g) * factor`. The conversion is made in the
+/// precision `T` of the values (the factor, a physical constant, rounded once into it), so an
+/// array of `f32` stays `f32`.
+pub fn to_user<T: Real>(
+    values: &[T],
+    quantity: Quantity,
+    atomic: bool,
+    cells: u64,
+) -> Result<Vec<T>> {
     if cells == 0 {
         return Err(Error::Invalid("a supercell holds at least one cell".into()));
     }
-    let magnitude = quantity.factor(atomic).abs();
+    let magnitude = T::constant(quantity.factor(atomic).abs());
     let flip = quantity == Quantity::GradientToForce;
-    let per_cell = 1.0 / cells as f64;
+    let per_cell = T::ONE / T::constant(cells as f64);
     Ok(values
         .iter()
         .map(|&v| {
@@ -179,13 +186,13 @@ pub fn to_user(values: &[f64], quantity: Quantity, atomic: bool, cells: u64) -> 
 
 /// [`to_user`] of `values`, then `plus` (already in user units, one per value) added: the
 /// dispersion forces of a result, for one.
-pub fn to_user_values(
-    values: &[f64],
+pub fn to_user_values<T: Real>(
+    values: &[T],
     quantity: Quantity,
     atomic: bool,
     cells: u64,
-    plus: Option<&[f64]>,
-) -> Result<Vec<f64>> {
+    plus: Option<&[T]>,
+) -> Result<Vec<T>> {
     let mut out = to_user(values, quantity, atomic, cells)?;
     if let Some(extra) = plus {
         if extra.len() != out.len() {
@@ -194,7 +201,7 @@ pub fn to_user_values(
             ));
         }
         for (value, add) in out.iter_mut().zip(extra) {
-            *value += add;
+            *value += *add;
         }
     }
     Ok(out)
@@ -202,8 +209,13 @@ pub fn to_user_values(
 
 /// The sum of `values` (atomic units, added in order) in user units: an energy and the terms
 /// added to it.
-pub fn to_user_total(values: &[f64], quantity: Quantity, atomic: bool, cells: u64) -> Result<f64> {
-    let total: f64 = values.iter().sum();
+pub fn to_user_total<T: Real>(
+    values: &[T],
+    quantity: Quantity,
+    atomic: bool,
+    cells: u64,
+) -> Result<T> {
+    let total = running_sum(values.iter().copied());
     Ok(to_user(&[total], quantity, atomic, cells)?[0])
 }
 
@@ -244,15 +256,16 @@ impl EnergyConversion {
     pub fn between(from: &str, to: &str) -> Result<Self> {
         Ok(Self::Ratio(energy_factor(to)? / energy_factor(from)?))
     }
-    pub fn apply(self, value: f64) -> f64 {
+    /// The converted `value`, in its own precision (the factor rounded once into it).
+    pub fn apply<T: Real>(self, value: T) -> T {
         match self {
-            Self::FromHartree(f) => value * f,
-            Self::ToHartree(f) => value / f,
+            Self::FromHartree(f) => value * T::constant(f),
+            Self::ToHartree(f) => value / T::constant(f),
             Self::Ratio(f) => {
                 if f == 1. {
                     value
                 } else {
-                    value * f
+                    value * T::constant(f)
                 }
             }
         }

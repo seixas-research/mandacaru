@@ -10,11 +10,15 @@
 //! in each block of the Bloch sums is its support ([`BlochBasis::blocks`]), and an orbital with
 //! support on more than one momentum is refused. The tensor is the full transform's on every
 //! allowed element, bit for bit, and zero elsewhere.
+use crate::real::MolecularReal;
 use crate::transform;
 use crate::two_body::TwoBody;
 use mandacaru_algebra::MomentumBlocks;
-use mandacaru_math::{Context, Error, Result, C64};
+#[cfg(test)]
+use mandacaru_math::C64;
+use mandacaru_math::{Context, Error, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// The weight (squared amplitude) in a momentum block at or below which an orbital has none
 /// there. An orbital of one momentum leaks about 1e-32 of weight into the other blocks (the
@@ -24,27 +28,30 @@ use nalgebra::DMatrix;
 const SUPPORT_FLOOR: f64 = 1e-24;
 
 /// The Bloch sums of a supercell.
-pub(crate) struct BlochBasis<'a> {
+pub(crate) struct BlochBasis<'a, R: MolecularReal = f64> {
     /// The mesh extents.
     pub mesh: [usize; 3],
     /// The Bloch sums (columns over the orthonormal frame, unitary).
-    pub sums: &'a DMatrix<C64>,
+    pub sums: &'a DMatrix<Complex<R>>,
     /// The mesh point of a column of `sums`, as the flat index
     /// `(q0 * mesh[1] + q1) * mesh[2] + q2`.
     pub momentum_of: &'a dyn Fn(usize) -> usize,
 }
 
-impl BlochBasis<'_> {
+impl<R: MolecularReal> BlochBasis<'_, R> {
     /// The selection rule of the Bloch `orbitals` (columns over the orthonormal frame): the
     /// weight of orbital `p` on mesh point `k` is the squared norm of its amplitudes on the
     /// columns of the Bloch sums that belong to `k`. An orbital of two momenta (a rotation
     /// that mixed them) raises: the labels of the pools would not be its momentum.
-    pub(crate) fn blocks(&self, orbitals: &DMatrix<C64>) -> Result<MomentumBlocks> {
+    pub(crate) fn blocks(&self, orbitals: &DMatrix<Complex<R>>) -> Result<MomentumBlocks> {
         let points = self.mesh.iter().product::<usize>();
         let amplitudes = self.sums.adjoint() * orbitals;
+        // The leakage of a unitary rotation is the square of the scalar's rounding: the floor
+        // is the one entered at float64, and never below 64 of those squares.
+        let floor = R::constant(SUPPORT_FLOOR).larger(R::EPS * R::EPS * R::constant(64.));
         let mut support = Vec::with_capacity(orbitals.ncols());
         for p in 0..orbitals.ncols() {
-            let mut weight = vec![0f64; points];
+            let mut weight = vec![R::ZERO; points];
             for (column, amplitude) in amplitudes.column(p).iter().enumerate() {
                 if let Some(slot) = weight.get_mut((self.momentum_of)(column)) {
                     *slot += amplitude.norm_sqr();
@@ -53,11 +60,11 @@ impl BlochBasis<'_> {
             let heaviest = weight
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
+                .max_by(|a, b| a.1.total_order(*b.1))
                 .map_or(0, |(k, _)| k);
             support.push(
                 (0..points)
-                    .filter(|&k| k == heaviest || weight[k] > SUPPORT_FLOOR)
+                    .filter(|&k| k == heaviest || weight[k] > floor)
                     .collect::<Vec<usize>>(),
             );
         }
@@ -76,9 +83,9 @@ impl BlochBasis<'_> {
     pub(crate) fn two_electron(
         &self,
         ctx: &Context,
-        eri: &crate::integrals::Eri,
-        orbitals: &DMatrix<C64>,
-    ) -> Result<TwoBody> {
+        eri: &crate::integrals::Eri<R>,
+        orbitals: &DMatrix<Complex<R>>,
+    ) -> Result<TwoBody<R>> {
         let blocks = self.blocks(orbitals)?;
         transform::two_electron_in_blocks(ctx, eri, orbitals, &blocks)
     }

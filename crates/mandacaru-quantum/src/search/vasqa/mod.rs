@@ -19,11 +19,11 @@ pub use replica::canonical_architecture;
 use crate::{
     parallel, search::kernel::Action, search::kernel::Kernel, search::kernel::Move,
     search::learning::graph::BipartiteGraph, search::learning::training::Model, solver::Execution,
-    solver::SolveResult, subspace, QuantumProblem,
+    solver::SolveResult, subspace, QuantumProblem, Scalar,
 };
 use evaluator::{parameter_bits, Ensemble, Evaluated, Evaluator};
 use mandacaru_algebra::amplitude::State;
-use mandacaru_math::{product, random::Rng, Context, Error, Result};
+use mandacaru_math::{product, random::Rng, running_sum, Context, Error, Result};
 use rayon::prelude::*;
 use replica::{record, replica_stream, step_replica, strip_zeros_from, Replica, ReplicaStepData};
 use serde_json::json;
@@ -33,22 +33,22 @@ pub(super) fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
 
-impl QuantumProblem {
+impl<T: Scalar> QuantumProblem<T> {
     pub fn search(
         &self,
         options: &SearchOptions,
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-    ) -> Result<SearchResult> {
+        initial_parameters: &[T],
+    ) -> Result<SearchResult<T>> {
         self.search_with_model(options, initial_indices, initial_parameters, None)
     }
     pub fn search_with_model(
         &self,
         options: &SearchOptions,
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-        learned: Option<&Model>,
-    ) -> Result<SearchResult> {
+        initial_parameters: &[T],
+        learned: Option<&Model<T>>,
+    ) -> Result<SearchResult<T>> {
         self.search_with_execution(options, initial_indices, initial_parameters, learned, None)
     }
     /// Run VASQA/VALSQA using an optional external [`Execution`] circuit/shot backend.
@@ -56,10 +56,10 @@ impl QuantumProblem {
         &self,
         options: &SearchOptions,
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-        learned: Option<&Model>,
-        execution: Option<&mut dyn Execution>,
-    ) -> Result<SearchResult> {
+        initial_parameters: &[T],
+        learned: Option<&Model<T>>,
+        execution: Option<&mut dyn Execution<T>>,
+    ) -> Result<SearchResult<T>> {
         let (result, _) = self.search_inner(
             options,
             (initial_indices, initial_parameters),
@@ -75,9 +75,9 @@ impl QuantumProblem {
         &self,
         options: &SearchOptions,
         checkpoint: &SearchCheckpoint,
-        learned: Option<&Model>,
-        execution: Option<&mut dyn Execution>,
-    ) -> Result<SearchResult> {
+        learned: Option<&Model<T>>,
+        execution: Option<&mut dyn Execution<T>>,
+    ) -> Result<SearchResult<T>> {
         let (result, _) = self.search_inner(
             options,
             (&[], &[]),
@@ -95,8 +95,8 @@ impl QuantumProblem {
         options: &SearchOptions,
         weights: &[f64],
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-    ) -> Result<SubspaceSearchResult> {
+        initial_parameters: &[T],
+    ) -> Result<SubspaceSearchResult<T>> {
         self.search_subspace_with_model(options, weights, initial_indices, initial_parameters, None)
     }
     /// Like [`Self::search_subspace`], accepting an optional learned graph proposal [`Model`].
@@ -105,9 +105,9 @@ impl QuantumProblem {
         options: &SearchOptions,
         weights: &[f64],
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-        learned: Option<&Model>,
-    ) -> Result<SubspaceSearchResult> {
+        initial_parameters: &[T],
+        learned: Option<&Model<T>>,
+    ) -> Result<SubspaceSearchResult<T>> {
         self.search_subspace_inner(
             options,
             weights,
@@ -123,8 +123,8 @@ impl QuantumProblem {
         options: &SearchOptions,
         weights: &[f64],
         checkpoint: &SearchCheckpoint,
-        learned: Option<&Model>,
-    ) -> Result<SubspaceSearchResult> {
+        learned: Option<&Model<T>>,
+    ) -> Result<SubspaceSearchResult<T>> {
         self.search_subspace_inner(options, weights, &[], &[], learned, Some(checkpoint))
     }
     fn search_subspace_inner(
@@ -132,14 +132,16 @@ impl QuantumProblem {
         options: &SearchOptions,
         weights: &[f64],
         initial_indices: &[usize],
-        initial_parameters: &[f64],
-        learned: Option<&Model>,
+        initial_parameters: &[T],
+        learned: Option<&Model<T>>,
         checkpoint: Option<&SearchCheckpoint>,
-    ) -> Result<SubspaceSearchResult> {
+    ) -> Result<SubspaceSearchResult<T>> {
         subspace::validate_subspace_weights(weights)?;
         let ref_rows = self.subspace_ref_rows(weights.len())?;
+        // The weights are the caller's numbers: they enter the run in its type once.
+        let weights: Vec<T> = weights.iter().map(|&w| T::constant(w)).collect();
         let ensemble = Ensemble {
-            weights,
+            weights: &weights,
             ref_rows: &ref_rows,
         };
         let (core, diag) = self.search_inner(
@@ -154,7 +156,7 @@ impl QuantumProblem {
             Error::Kernel("ensemble search did not produce subspace eigenstates".into())
         })?;
         let mut reference_indices: Vec<usize> = (0..ensemble_energies.len()).collect();
-        reference_indices.sort_by(|&a, &b| ensemble_energies[a].total_cmp(&ensemble_energies[b]));
+        reference_indices.sort_by(|&a, &b| ensemble_energies[a].total_order(ensemble_energies[b]));
         let SearchResult {
             solution,
             records,
@@ -205,12 +207,12 @@ impl QuantumProblem {
     fn search_inner(
         &self,
         options: &SearchOptions,
-        (initial_indices, initial_parameters): (&[usize], &[f64]),
-        learned: Option<&Model>,
-        ensemble: Option<Ensemble<'_>>,
-        execution: Option<&mut dyn Execution>,
+        (initial_indices, initial_parameters): (&[usize], &[T]),
+        learned: Option<&Model<T>>,
+        ensemble: Option<Ensemble<'_, T>>,
+        execution: Option<&mut dyn Execution<T>>,
         resume: Option<&SearchCheckpoint>,
-    ) -> Result<(SearchResult, Option<(Vec<f64>, Vec<f64>, State)>)> {
+    ) -> Result<(SearchResult<T>, Option<(Vec<T>, Vec<T>, State<T>)>)> {
         options.validate()?;
         // A chain's sequences are raw pool indices: another pool would read them as other
         // operators.
@@ -221,7 +223,7 @@ impl QuantumProblem {
             || initial_indices.len() != initial_parameters.len()
             || initial_indices.len() > options.max_length
             || initial_indices.iter().any(|i| *i >= self.pool.len())
-            || initial_parameters.iter().any(|p| !p.is_finite())
+            || initial_parameters.iter().any(|p| !p.is_finite_value())
         {
             return Err(invalid(
                 "search needs a valid excitation sequence and finite initial parameters",
@@ -283,7 +285,7 @@ impl QuantumProblem {
                 if ckpt.step > chain_steps {
                     return Err(invalid("search checkpoint step already exceeds max_steps"));
                 }
-                let probe_state = |seq: &[usize], params: &[f64], exec: Option<&mut (dyn Execution + '_)>| -> Result<Evaluated> {
+                let probe_state = |seq: &[usize], params: &[T], exec: Option<&mut (dyn Execution<T> + '_)>| -> Result<Evaluated<T>> {
                     let energy = if let Some(e) = exec {
                         e.evaluate(self, seq, params, false)?.energy
                     } else if let Some(ens) = &ensemble {
@@ -292,7 +294,7 @@ impl QuantumProblem {
                         self.probe_with_mode(seq, params, true, options.sparse_kernels)?.energy
                     };
                     Ok(Evaluated {
-                        cost: energy + options.length_penalty * seq.len() as f64,
+                        cost: energy + T::constant(options.length_penalty) * T::constant(seq.len() as f64),
                         sequence: seq.to_vec(),
                         parameters: params.to_vec(),
                         energy,
@@ -303,11 +305,11 @@ impl QuantumProblem {
                         message: "resumed state".into(),
                     })
                 };
-                let best = probe_state(&ckpt.best_sequence, &ckpt.best_parameters, execution.as_deref_mut())?;
-                let best_energy = probe_state(&ckpt.best_energy_sequence, &ckpt.best_energy_parameters, execution.as_deref_mut())?;
+                let best = probe_state(&ckpt.best_sequence, &checkpoint::narrow(&ckpt.best_parameters), execution.as_deref_mut())?;
+                let best_energy = probe_state(&ckpt.best_energy_sequence, &checkpoint::narrow(&ckpt.best_energy_parameters), execution.as_deref_mut())?;
                 let mut chains = Vec::with_capacity(replicas);
                 for r in &ckpt.replicas {
-                    let mut cur = probe_state(&r.sequence, &r.parameters, execution.as_deref_mut())?;
+                    let mut cur = probe_state(&r.sequence, &checkpoint::narrow(&r.parameters), execution.as_deref_mut())?;
                     evaluator.seen.insert(cur.sequence.clone());
                     evaluator.complete(&mut cur, None, None, execution.as_deref_mut())?;
                     chains.push(Replica { current: cur, random: Rng(r.rng) });
@@ -361,7 +363,7 @@ impl QuantumProblem {
                         } else {
                             let (mut zero_cur, zero_cache) = evaluator.evaluate(
                                 initial_indices.to_vec(),
-                                vec![0.; initial_indices.len()],
+                                vec![T::ZERO; initial_indices.len()],
                                 None,
                                 0,
                                 execution.as_deref_mut(),
@@ -386,7 +388,7 @@ impl QuantumProblem {
                     if start.energy<best_energy.energy {best_energy=start;}
                 }
                 // Replica 0 is the single chain: the same start, the same stream, the same draws.
-                let mut chains: Vec<Replica> = (1..replicas).map(|r| Replica {current: current.clone(), random: replica_stream(options.seed, r)}).collect();
+                let mut chains: Vec<Replica<T>> = (1..replicas).map(|r| Replica {current: current.clone(), random: replica_stream(options.seed, r)}).collect();
                 chains.insert(0, Replica {current, random: replica_stream(options.seed, 0)});
                 (
                     0,
@@ -402,7 +404,7 @@ impl QuantumProblem {
                 )
             };
             let curve = options.active(seeded_kept);
-            let kernel = if self.pool.is_empty() {None} else {Some(Kernel::new(self.pool.len(),options.max_length,options.move_weights)?)};
+            let kernel = if self.pool.is_empty() {None} else {Some(Kernel::new(self.pool.len(),options.max_length,options.move_weights.map(T::constant))?)};
             let mut records = Vec::new();
             let mut steps = Vec::new();
             let mut swaps = Vec::new();
@@ -419,7 +421,7 @@ impl QuantumProblem {
                         return Err(invalid("parallel replicas require a thread pool"));
                     };
                     let mut workers: Vec<_> = (0..replicas).map(|_| evaluator.fork_readonly()).collect();
-                    let outcomes: Vec<Result<ReplicaStepData>> = pool.install(|| {
+                    let outcomes: Vec<Result<ReplicaStepData<T>>> = pool.install(|| {
                         chains
                             .par_iter_mut()
                             .zip(workers.par_iter_mut())
@@ -451,17 +453,17 @@ impl QuantumProblem {
                             let probabilities = chain.current.screened()?.probabilities.clone();
                             let slots = chain.current.screened()?.insertion.clone();
                             for _ in 0..options.screen_insertions.min(remaining.len()) {
-                                let mut draw = screening_random.uniform()*remaining.iter().map(|&i|probabilities[i]).sum::<f64>();
+                                let mut draw = T::constant(screening_random.uniform())*running_sum(remaining.iter().map(|&i|probabilities[i]));
                                 let mut selected = remaining.len()-1;
-                                for (j,&i) in remaining.iter().enumerate() {draw-=probabilities[i];if draw<0. {selected=j;break;}}
+                                for (j,&i) in remaining.iter().enumerate() {draw-=probabilities[i];if draw<T::ZERO {selected=j;break;}}
                                 let operator = remaining.remove(selected);
                                 // The slot comes from the insertion law of the chain itself.
-                                let mut slot_draw = screening_random.uniform();
+                                let mut slot_draw = T::constant(screening_random.uniform());
                                 let mut position = slots.len()-1;
-                                for (slot,&weight) in slots.iter().enumerate() {slot_draw-=weight;if slot_draw<0. {position=slot;break;}}
+                                for (slot,&weight) in slots.iter().enumerate() {slot_draw-=weight;if slot_draw<T::ZERO {position=slot;break;}}
                                 let action = Action {kind:Move::Insert,position,operator};
                                 let sequence = action.apply(&chain.current.sequence);
-                                let initial = if options.warm_start {action.transfer(&chain.current.parameters,options.replace_inherit)} else {vec![0.;sequence.len()]};
+                                let initial = if options.warm_start {action.transfer(&chain.current.parameters,options.replace_inherit)} else {vec![T::ZERO;sequence.len()]};
                                 let (proposed, _) = evaluator.evaluate(
                                     sequence,
                                     initial,
@@ -500,15 +502,16 @@ impl QuantumProblem {
                     );
                     let (cold_cost, hot_cost) = (chains[pair].current.cost, chains[pair+1].current.cost);
                     let sequences = json!([chains[pair].current.sequence, chains[pair+1].current.sequence]);
-                    let ratio = (1./cold - 1./hot)*(cold_cost - hot_cost);
-                    let accepted = ratio>=0. || swap_random.uniform().ln()<ratio;
+                    let (cold, hot) = (T::constant(cold), T::constant(hot));
+                    let ratio = (T::ONE/cold - T::ONE/hot)*(cold_cost - hot_cost);
+                    let accepted = ratio>=T::ZERO || T::constant(swap_random.uniform()).ln()<ratio;
                     swap_acceptance.1 += 1;
                     if accepted {
                         swap_acceptance.0 += 1;
                         let (lower, upper) = chains.split_at_mut(pair+1);
                         std::mem::swap(&mut lower[pair].current, &mut upper[0].current);
                     }
-                    swaps.push(json!({"step":step+1,"replicas":[pair,pair+1],"temperatures":[cold,hot],"costs":[cold_cost,hot_cost],"sequences":sequences,"log_acceptance":ratio,"accepted":accepted}));
+                    swaps.push(json!({"step":step+1,"replicas":[pair,pair+1],"temperatures":[cold.report(),hot.report()],"costs":[cold_cost.report(),hot_cost.report()],"sequences":sequences,"log_acceptance":ratio.report(),"accepted":accepted}));
                 }
             }
             let checkpoint = SearchCheckpoint {
@@ -522,14 +525,14 @@ impl QuantumProblem {
                     .iter()
                     .map(|c| ReplicaState {
                         sequence: c.current.sequence.clone(),
-                        parameters: c.current.parameters.clone(),
+                        parameters: checkpoint::widen(&c.current.parameters),
                         rng: c.random.0,
                     })
                     .collect(),
                 best_sequence: best.sequence.clone(),
-                best_parameters: best.parameters.clone(),
+                best_parameters: checkpoint::widen(&best.parameters),
                 best_energy_sequence: best_energy.sequence.clone(),
-                best_energy_parameters: best_energy.parameters.clone(),
+                best_energy_parameters: checkpoint::widen(&best_energy.parameters),
                 swap_rng: swap_random.0,
                 screening_rng: screening_random.0,
                 acceptance,
@@ -563,7 +566,7 @@ impl QuantumProblem {
                     Some(s) => s.gradients.clone(),
                     None => {
                         screenings += 1;
-                        let mut acc = vec![0.; self.pool.len()];
+                        let mut acc = vec![T::ZERO; self.pool.len()];
                         for (&w, &ref_row) in ens.weights.iter().zip(ens.ref_rows) {
                             let st = self.subspace_prepare_state(
                                 &best.sequence,
@@ -608,7 +611,7 @@ impl QuantumProblem {
                     state:final_state,labels:best.sequence.iter().map(|&i|self.pool[i].label.clone()).collect(),indices:best.sequence,
                     iterations:vec![],history,optimizer_steps,success:false,
                     message:"architecture search budget completed; no eigenstate convergence certificate".into(),
-                    final_gradient:final_gradients.iter().map(|g|g.abs()).fold(0.,f64::max),budget_stopped:false,elapsed_seconds:started.elapsed().as_secs_f64(),pruned:vec![],hessian:best.hessian,notes:vec![],_memory:result_memory},
+                    final_gradient:final_gradients.iter().map(|g|g.mag()).fold(T::ZERO,|most,g|if g>most {g} else {most}),budget_stopped:false,elapsed_seconds:started.elapsed().as_secs_f64(),pruned:vec![],hessian:best.hessian,notes:vec![],_memory:result_memory},
                 records,steps,acceptance,optimal_cost:best.cost,best_energy:best_energy.energy,
                 best_energy_indices:best_energy.sequence,best_energy_parameters:best_energy.parameters,final_energy:current.energy,
                 final_indices:current.sequence,final_parameters:current.parameters,num_architectures:seen.len(),

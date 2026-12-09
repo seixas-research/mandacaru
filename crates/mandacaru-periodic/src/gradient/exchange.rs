@@ -16,19 +16,19 @@
 //! so no factor 2 enters here.
 use super::{Derivatives, State};
 use crate::{hybrid_gradient::projection_forces, invalid};
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 
 /// `dE_x/dtau` per atom, term by term (derivatives, not forces).
-pub struct Terms {
-    pub phase: Vec<[f64; 3]>,
-    pub functions: Vec<[f64; 3]>,
-    pub rows: Vec<[f64; 3]>,
-    pub columns: Vec<[f64; 3]>,
+pub struct Terms<R: Real = f64> {
+    pub phase: Vec<[R; 3]>,
+    pub functions: Vec<[R; 3]>,
+    pub rows: Vec<[R; 3]>,
+    pub columns: Vec<[R; 3]>,
 }
 
-impl Terms {
+impl<R: Real> Terms<R> {
     pub fn new(atoms: usize) -> Self {
-        let zero = || vec![[0.0; 3]; atoms];
+        let zero = || vec![[R::ZERO; 3]; atoms];
         Terms {
             phase: zero(),
             functions: zero(),
@@ -39,7 +39,7 @@ impl Terms {
 }
 
 /// The exchange terms of the density of `state` (the re-diagonalized bands of the frozen state).
-pub fn contract<D: Derivatives>(d: &D, state: &State) -> Result<Terms> {
+pub fn contract<R: Real, D: Derivatives<R>>(d: &D, state: &State<R>) -> Result<Terms<R>> {
     let l = d.layout();
     let nk = l.weights.len();
     // One spin block of the frame the response is in.
@@ -64,8 +64,8 @@ pub fn contract<D: Derivatives>(d: &D, state: &State) -> Result<Terms> {
              (atoms, spins, k-points, p x m responses)",
         ));
     }
-    let mut out = Terms::new(l.atoms);
-    out.phase.clone_from(&gradient.phase);
+    let mut out = Terms::<R>::new(l.atoms);
+    out.phase = gradient.phase.clone();
     out.functions = functions.total();
     // `G_C(k)` and its chain, a k-point per lane; added to the atoms in k order.
     let produce = |k: usize| {
@@ -84,7 +84,7 @@ pub fn contract<D: Derivatives>(d: &D, state: &State) -> Result<Terms> {
             l.atoms,
         )
     };
-    let consume = |_k: usize, chain: crate::hybrid_gradient::ProjectionForces| -> Result<()> {
+    let consume = |_k: usize, chain: crate::hybrid_gradient::ProjectionForces<R>| -> Result<()> {
         for atom in 0..l.atoms {
             for a in 0..3 {
                 out.rows[atom][a] += chain.rows[atom][a];

@@ -286,33 +286,28 @@ impl PyModel {
         let precision = crate::quantum::parse_precision(precision)?;
         let register_free =
             crate::group::register_free_on_ranks(register_free, symmetry_sector).map_err(error)?;
-        let inner = py
-            .detach(|| {
-                let options = ProblemOptions {
-                    mapping: mapping.to_string(),
-                    sector,
-                    symmetry_sector,
-                    dense,
-                    include_singles,
-                    sparse,
-                    pool: pool.to_string(),
-                    precision,
-                    taper,
-                    register_free,
-                    measurement,
-                    bloch_momentum: bloch_momentum
-                        .map(|(mesh, orbital_k)| {
-                            mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)
-                        })
-                        .transpose()?,
-                    whole_pool,
-                };
-                self.inner().problem_with(&self.context, &options)
-            })
-            .map_err(error)?;
-        Ok(PyQuantumProblem {
-            inner: crate::quantum::Problem::Float64(inner),
-        })
+        let options = ProblemOptions {
+            mapping: mapping.to_string(),
+            sector,
+            symmetry_sector,
+            dense,
+            include_singles,
+            sparse,
+            pool: pool.to_string(),
+            precision,
+            taper,
+            register_free,
+            measurement,
+            bloch_momentum: bloch_momentum
+                .map(|(mesh, orbital_k)| mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k))
+                .transpose()
+                .map_err(error)?,
+            whole_pool,
+        };
+        let inner = crate::quantum::by_precision!(precision, T => py
+            .detach(|| self.inner().problem_with_as::<T>(&self.context, &options))
+            .map_err(error)?);
+        Ok(PyQuantumProblem { inner })
     }
     #[pyo3(signature=(mapping="jordan_wigner"))]
     fn reference_state<'py>(&self, py: Python<'py>, mapping: &str) -> PyResult<Array<'py, C64>> {

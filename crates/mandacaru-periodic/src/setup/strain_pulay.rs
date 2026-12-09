@@ -25,16 +25,16 @@
 //! [`super::pulay::kinetic_setup`]), so the only array of the size of the mesh and the basis is
 //! that ket; the tangent-independent symbol terms are `m x m` matrices.
 use super::{
-    pulay::{Matrix, Mesh},
+    pulay::Mesh,
     shells::{DenseRows, Sampling, Shells},
     strain_samples::StrainSamples,
 };
-use crate::invalid;
-use mandacaru_math::{product, Buffer, Context, Result, SpatialGrid};
+use crate::{gradient::Matrix, invalid, real::PeriodicReal};
+use mandacaru_math::{product, Buffer, Context, Real, Result, SpatialGrid};
 use nalgebra::{DMatrixView, Matrix3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 
-pub type Tensor = [[Matrix; 3]; 3];
+pub type Tensor<R = f64> = [[Matrix<R>; 3]; 3];
 
 /// The Bloch sums of every function of `shells` at `k` on the mesh, `(function, node)` row-major.
 pub fn bloch_values(
@@ -60,18 +60,22 @@ pub fn bloch_values(
 }
 
 /// The `(points, count)` column-major view of a `(count, points)` row-major array.
-fn columns(rows: &[Complex64], points: usize, count: usize) -> DMatrixView<'_, Complex64> {
+fn columns<R: Real>(
+    rows: &[Complex<R>],
+    points: usize,
+    count: usize,
+) -> DMatrixView<'_, Complex<R>> {
     DMatrixView::from_slice(rows, points, count)
 }
 
 /// `sum_i conj(a_i) b_i` over two equal-length slices.
-pub fn dotc(a: &[Complex64], b: &[Complex64]) -> Complex64 {
+pub fn dotc<R: Real>(a: &[Complex<R>], b: &[Complex<R>]) -> Complex<R> {
     a.iter().zip(b).map(|(x, y)| x.conj() * y).sum()
 }
 
 /// The Hermitian part `(M + M^+) / 2`: `Re tr[M (G + G^+)] = 2 Re tr[H G]` for any `M`.
-pub fn hermitian(m: &Matrix) -> Matrix {
-    (m + m.adjoint()) * Complex64::new(0.5, 0.)
+pub fn hermitian<R: Real>(m: &Matrix<R>) -> Matrix<R> {
+    (m + m.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
 }
 
 /// `d T_tau_E` of the meta-GGA operator `T_tau = sum_c g_c^+ diag(dv v_tau / 2) g_c`
@@ -82,16 +86,16 @@ pub fn hermitian(m: &Matrix) -> Matrix {
 /// Jacobian is X-1. The wave vectors move as `Q -> (1 - eps^T) Q`, so `d g_c / d eps_ab = -delta_cb
 /// g_a` at fixed samples (the symbol term `-sum_ab (E_ab + E_ba) g_a^+ W g_b`, `W = diag(dv v_tau /
 /// 2)`), and the samples move by the tangent `A_E` (the term `G + G^+`, `G = sum_c (g_c A_E)^+ W g_c`).
-pub fn tau_strain(
+pub fn tau_strain<R: PeriodicReal>(
     ctx: &Context,
     grid: &SpatialGrid,
     mesh: &Mesh,
     strain: &StrainSamples,
     values: &[Complex64],
     k: [f64; 3],
-    potential: &[f64],
+    potential: &[R],
     directions: &[[[f64; 3]; 3]],
-) -> Result<Vec<Matrix>> {
+) -> Result<Vec<Matrix<R>>> {
     use crate::fields::bloch_gradients;
     let (m, n) = (strain.functions(), mesh.len());
     if values.len() != m * n || potential.len() != n || n != grid.index.points() {
@@ -100,36 +104,41 @@ pub fn tau_strain(
         ));
     }
     // The untracked copies: the weighted ket and the two column-major views (three axes each).
-    let _held = ctx.reserve(product(&[m, n, 16, 9])?)?;
-    let half_dv = 0.5 * mesh.dv;
-    // [axis][function][point]: the gradients, and the ket weighted by dv v_tau / 2.
+    let _held = ctx.reserve(product(&[m, n, std::mem::size_of::<Complex<R>>(), 9])?)?;
+    let half_dv = R::constant(0.5 * mesh.dv);
+    // [axis][function][point]: the gradients (a float64 geometry table, rounded once into `R`),
+    // and the ket weighted by dv v_tau / 2.
     let gradients = bloch_gradients(ctx, grid, k, values, m)?;
-    let mut ket = gradients.as_slice().to_vec();
+    let mut scratch = Vec::new();
+    let rounded = R::geometry(gradients.as_slice(), &mut scratch);
+    let mut ket = rounded.to_vec();
     for row in ket.chunks_mut(n) {
         for (value, v) in row.iter_mut().zip(potential) {
-            *value *= half_dv * v;
+            *value *= half_dv * *v;
         }
     }
-    let axis = |data: &[Complex64], c: usize| {
+    let axis = |data: &[Complex<R>], c: usize| {
         columns(&data[c * m * n..(c + 1) * m * n], n, m).into_owned()
     };
-    let g: [Matrix; 3] = std::array::from_fn(|c| axis(gradients.as_slice(), c));
-    let w: [Matrix; 3] = std::array::from_fn(|c| axis(&ket, c));
+    let g: [Matrix<R>; 3] = std::array::from_fn(|c| axis(rounded, c));
+    let w: [Matrix<R>; 3] = std::array::from_fn(|c| axis(&ket, c));
     directions
         .iter()
         .map(|e| {
             let tangent = strain.tangent_along(ctx, e)?;
             let moved = bloch_gradients(ctx, grid, k, tangent.as_slice(), m)?;
-            let mut cross = Matrix::zeros(m, m);
+            let mut moved_scratch = Vec::new();
+            let moved = R::geometry(moved.as_slice(), &mut moved_scratch);
+            let mut cross = Matrix::<R>::zeros(m, m);
             for c in 0..3 {
-                cross += axis(moved.as_slice(), c).adjoint() * &w[c];
+                cross += axis(moved, c).adjoint() * &w[c];
             }
             let mut out = &cross + cross.adjoint();
             for a in 0..3 {
                 for b in 0..3 {
                     let weight = e[a][b] + e[b][a];
                     if weight != 0. {
-                        out -= g[a].adjoint() * &w[b] * Complex64::new(weight, 0.);
+                        out -= g[a].adjoint() * &w[b] * Complex::new(R::constant(weight), R::ZERO);
                     }
                 }
             }

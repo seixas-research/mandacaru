@@ -10,19 +10,21 @@
 //! screening and the whole fraction). No exchange-correlation term exists.
 use super::Frozen;
 use crate::{
-    dft, forces::Gradient, invalid, paw::gradient::Occupied, scf, MeanField, MolecularIntegrals,
+    dft, forces::Gradient, invalid, paw::gradient::Occupied, real::MolecularReal, scf, MeanField,
+    MolecularIntegrals,
 };
-use mandacaru_math::{fft::Poisson, Result, C64};
+use mandacaru_math::{fft::Poisson, Result};
 use mandacaru_models::noncollinear;
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The analytic gradient `dE/dR` (`3 x atoms`) of a converged spinor Hartree-Fock state
     /// ([`Self::mean_field`] with `"ghf"`).
-    pub fn spinor_hartree_fock_gradient(&self, state: &MeanField) -> Result<Gradient> {
+    pub fn spinor_hartree_fock_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         if state.method != SpinRep::Spinor || state.functional.is_some() {
             return Err(invalid(
                 "a spinor Hartree-Fock gradient needs a spinor Hartree-Fock state",
@@ -40,7 +42,7 @@ impl MolecularIntegrals {
     /// on these integrals and be stationary. For a state that is not a `MeanField` of this crate
     /// (a collinear one turned in spin, in the tests).
     #[doc(hidden)]
-    pub fn spinor_hartree_fock_gradient_of(&self, d: &Matrix, energy: f64) -> Result<Gradient> {
+    pub fn spinor_hartree_fock_gradient_of(&self, d: &Matrix<R>, energy: R) -> Result<Gradient<R>> {
         self.require_hartree_fock_core()?;
         let setup = self
             .paw_setup
@@ -56,15 +58,26 @@ impl MolecularIntegrals {
                 self.hartree_fock_operators(SpinRep::Spinor, std::slice::from_ref(d))?;
             let f = &fock[0];
             let reproduced = scf::energy(std::slice::from_ref(d), &fock, &core, SpinRep::Spinor);
-            if (reproduced - energy).abs() > 1e-7 {
+            // The energy of the state is reproduced to what its precision resolves in an energy
+            // (1e-7 Hartree, or the scalar's agreement of two evaluations at its size).
+            let agreement = R::constant(1e-7)
+                .larger(self.state_energy_resolution() * energy.mag().larger(R::ONE));
+            if (reproduced - energy).mag() > agreement {
                 return Err(invalid(
                     "the spinor state does not reproduce its energy on these integrals",
                 ));
             }
-            let stationarity = (f * d - d * f).iter().fold(0f64, |a, v| a.max(v.norm()));
-            if stationarity > 1e-6 {
+            let stationarity = (f * d - d * f)
+                .iter()
+                .fold(R::ZERO, |a, v| a.larger(v.re.hyp(v.im)))
+                .report();
+            let limit = super::stationarity_limit(
+                self.precision() == mandacaru_math::storage::Precision::Float32,
+            );
+            if stationarity > limit {
                 return Err(invalid(format!(
-                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}"
+                    "the spinor state is not stationary: [F, D] reaches {stationarity:.2e}, \
+                     above the {limit:.0e} that its precision allows"
                 )));
             }
             // The charge on the grid (the two diagonal spin blocks sum to it) and its Hartree
@@ -74,47 +87,55 @@ impl MolecularIntegrals {
                 d.view((m, m), (m, m)).into_owned(),
             ];
             let valence = dft::grid_densities(self, &blocks)?;
-            let mut source = ctx.allocate::<C64>(n)?;
-            let mut solved = ctx.allocate::<C64>(n)?;
+            let mut source = ctx.allocate::<Complex<R>>(n)?;
+            let mut solved = ctx.allocate::<Complex<R>>(n)?;
             for k in 0..n {
                 source.as_mut_slice()[k] =
-                    C64::new(valence.as_slice()[k] + valence.as_slice()[n + k], 0.);
+                    Complex::new(valence.as_slice()[k] + valence.as_slice()[n + k], R::ZERO);
             }
-            Poisson::isolated(ctx, &self.grid)?
+            Poisson::<R>::isolated(ctx, &self.grid)?
                 .solve_into(source.as_slice(), solved.as_mut_slice())?;
-            let mut hartree = ctx.allocate::<f64>(n)?;
+            let mut hartree = ctx.allocate::<R>(n)?;
             for (to, from) in hartree.as_mut_slice().iter_mut().zip(solved.as_slice()) {
                 *to = from.re;
             }
             drop((source, solved));
-            // The pseudo-orbitals of the charge channel and of W = D F D (spin-traced).
+            // The pseudo-orbitals of the charge channel and of W = D F D (spin-traced). The
+            // eigenvalues of a matrix of this precision below its rounding unit are noise.
             let l = &self.lowdin;
+            let (weight_floor, w_floor, occupation_floor) = (
+                R::constant(1e-13).larger(R::EPS),
+                R::constant(1e-15).larger(R::EPS),
+                R::constant(1e-12).larger(R::EPS),
+            );
             let mut orbitals = Vec::new();
             let charge = noncollinear::component(d, m, 0).map(|v| v.re);
-            let (values, vectors) =
-                mandacaru_math::linalg::real_eigen((&charge + charge.transpose()) * 0.5)?;
+            let (values, vectors) = mandacaru_math::linalg::real_eigen(
+                (&charge + charge.transpose()) * R::constant(0.5),
+            )?;
             for (i, &weight) in values.iter().enumerate() {
-                if weight.abs() > 1e-13 {
+                if weight.mag() > weight_floor {
                     let ao = l * vectors.column(i);
                     orbitals.push(Occupied {
                         spin: 0,
                         weight,
-                        energy: 0.,
-                        w_weight: 0.,
+                        energy: R::ZERO,
+                        w_weight: R::ZERO,
                         ao: ao.iter().copied().collect(),
                     });
                 }
             }
-            let df = (d * f + f * d) * C64::new(0.5, 0.);
+            let df = (d * f + f * d) * Complex::new(R::constant(0.5), R::ZERO);
             let w = noncollinear::component(&df, m, 0).map(|v| v.re);
-            let (values, vectors) = mandacaru_math::linalg::real_eigen((&w + w.transpose()) * 0.5)?;
+            let (values, vectors) =
+                mandacaru_math::linalg::real_eigen((&w + w.transpose()) * R::constant(0.5))?;
             for (i, &w_weight) in values.iter().enumerate() {
-                if w_weight.abs() > 1e-15 {
+                if w_weight.mag() > w_floor {
                     let ao = l * vectors.column(i);
                     orbitals.push(Occupied {
                         spin: 0,
-                        weight: 0.,
-                        energy: 0.,
+                        weight: R::ZERO,
+                        energy: R::ZERO,
                         w_weight,
                         ao: ao.iter().copied().collect(),
                     });
@@ -138,11 +159,11 @@ impl MolecularIntegrals {
             let mut extra = Vec::new();
             // Each natural spinor enters scaled by sqrt(f_k) so pair exchange carries f_i f_j.
             let (occupations, vectors) = mandacaru_math::linalg::eigen(d.clone())?;
-            let li = l.map(|v| C64::new(v, 0.));
+            let li = l.map(|v| Complex::new(v, R::ZERO));
             let mut spinors = Vec::new();
             for (k, &occupation) in occupations.iter().enumerate() {
-                if occupation > 1e-12 {
-                    let scale = C64::new(occupation.sqrt(), 0.);
+                if occupation > occupation_floor {
+                    let scale = Complex::new(occupation.root(), R::ZERO);
                     let column = vectors.column(k);
                     let up = (&li * column.rows(0, m)) * scale;
                     let down = (&li * column.rows(m, m)) * scale;
@@ -153,7 +174,7 @@ impl MolecularIntegrals {
             // the names of the collinear Hartree-Fock exchange.
             extra.extend(self.spinor_exchange_terms(setup, &spinors, 0., 1.)?);
             if super::super::spinor_dft::spin_orbit_term(self)?.is_some() {
-                let (ao, mut lift) = (l.nrows(), Matrix::zeros(2 * l.nrows(), 2 * m));
+                let (ao, mut lift) = (l.nrows(), Matrix::<R>::zeros(2 * l.nrows(), 2 * m));
                 lift.view_mut((0, 0), (ao, m)).copy_from(&li);
                 lift.view_mut((ao, m), (ao, m)).copy_from(&li);
                 let d_ao = &lift * d * lift.transpose();
@@ -165,11 +186,11 @@ impl MolecularIntegrals {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The electronic Hartree-Fock energy (Hartree, without the nuclear repulsion) of a spinor
     /// density `d` (orthonormal frame, `2m x 2m`) on these integrals.
     #[doc(hidden)]
-    pub fn spinor_hartree_fock_energy(&self, d: &Matrix) -> Result<f64> {
+    pub fn spinor_hartree_fock_energy(&self, d: &Matrix<R>) -> Result<R> {
         let (core, fock) = self.hartree_fock_operators(SpinRep::Spinor, std::slice::from_ref(d))?;
         Ok(scf::energy(
             std::slice::from_ref(d),

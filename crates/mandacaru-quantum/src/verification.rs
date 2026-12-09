@@ -167,7 +167,7 @@ impl Verifier {
     /// found as the tapering finds them ([`Taper::find`]: the same cut, the same bound). A
     /// tapered problem has removed them from its register, so there is nothing to verify and it
     /// is refused by name.
-    pub fn find(ctx: &Context, problem: &QuantumProblem) -> Result<Self> {
+    pub fn find<T: crate::Scalar>(ctx: &Context, problem: &QuantumProblem<T>) -> Result<Self> {
         if problem.taper.is_some() {
             return Err(Error::Unsupported(
                 "symmetry verification needs the untapered register: tapering removed the qubits \

@@ -99,6 +99,9 @@ def test_provenance_survives_python_roundtrip_without_altering_content_digest(li
 
 
 def test_dirac_build_reports_branch_phases_and_g3_rows(tmp_path):
+    """The binding hands the Dirac build's branch phases and its two j-branch G3 rows to Python;
+    the numbers they carry are gated in ``paw_generate_build.rs::
+    dirac_build_reports_j_branch_phases_in_diagnosis_and_g3``."""
     path = str(tmp_path / "C.parquet")
     answer = _native.paw_build(
         context(),

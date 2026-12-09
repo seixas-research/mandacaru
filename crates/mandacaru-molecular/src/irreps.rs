@@ -24,6 +24,7 @@
 //! gets; the multiset of a multiplet's signatures is the same. The full Mulliken names of the
 //! non-Abelian irreps are not produced here.
 use super::point_group::{best_subgroup, AbelianSubgroup, PointGroup};
+use super::real::MolecularReal;
 use super::symmetry::{
     ao_representations, ao_representations_of, finalize_orbital_symmetry, OrbitalSymmetry,
     ORBITAL_TOLERANCE,
@@ -31,8 +32,9 @@ use super::symmetry::{
 use super::transform::Model;
 use super::MolecularIntegrals;
 use mandacaru_algebra::{CrystalPointSymmetry, IrrepBlocks, PointGroupKind};
-use mandacaru_math::{product, Error, Result, C64};
+use mandacaru_math::{product, raised_tolerance, Error, Result, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 
 /// The largest norm of `U_g c - s c` (for the generator `g` and a sign `s`) at which an orbital
 /// `c` is an eigenvector of `g`, and has a signature.
@@ -113,10 +115,12 @@ pub struct OrbitalIrreps {
     /// characters on a spinor are `+-i`, and the sign of a [`Signature`] is the sign of the
     /// imaginary part). Empty for a spin-free molecule, whose characters are the signs themselves.
     pub double_valued: Vec<bool>,
-    /// The spinor frame (columns over the `2m` spin-blocked Loewdin functions, the reference's own
-    /// columns turned inside each exactly degenerate cluster into eigenvectors of the generators)
-    /// the signatures and the model were built in. `None` for a spin-free molecule.
-    pub frame: Option<DMatrix<C64>>,
+    /// Whether these are the irreps of spinors: the signatures were found in a spinor frame
+    /// (columns over the `2m` spin-blocked Loewdin functions, the reference's own columns turned
+    /// inside each exactly degenerate cluster into eigenvectors of the generators), which the
+    /// builder returns beside the record in the scalar of the calculation. `false` for a
+    /// spin-free molecule.
+    pub spinors: bool,
 }
 
 /// The kind of a subgroup element, from its diagonal in the subgroup's axes.
@@ -292,8 +296,8 @@ fn multiplet_label(dimension: usize, characters: &[f64], classes: &[Vec<usize>])
 /// The point group of the molecule of `integrals` at [`ORBITAL_TOLERANCE`], or the reason its
 /// symmetry operations are not a group (the one detection [`OrbitalIrreps::of_molecule`] and
 /// [`OrbitalIrreps::of_frames`] share); any other failure is an error.
-pub(crate) fn detect_group(
-    integrals: &MolecularIntegrals,
+pub(crate) fn detect_group<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
 ) -> Result<std::result::Result<PointGroup, String>> {
     let max_l = integrals
         .basis
@@ -317,7 +321,11 @@ pub(crate) fn detect_group(
 impl OrbitalIrreps {
     /// The irreps of the orbitals whose representation matrices are `reps` (one per operation of
     /// `group`, in its order), over the multiplets of `sym`.
-    pub fn new(sym: &OrbitalSymmetry, group: &PointGroup, reps: &[DMatrix<C64>]) -> Result<Self> {
+    pub fn new<R: MolecularReal>(
+        sym: &OrbitalSymmetry,
+        group: &PointGroup,
+        reps: &[DMatrix<Complex<R>>],
+    ) -> Result<Self> {
         let n = group.operations.len();
         let m = reps.first().map_or(0, |u| u.nrows());
         if reps.len() != n
@@ -335,7 +343,7 @@ impl OrbitalIrreps {
             .iter()
             .map(|set| {
                 reps.iter()
-                    .map(|u| set.iter().map(|&p| u[(p, p)].re).sum())
+                    .map(|u| set.iter().map(|&p| u[(p, p)].re).sum::<R>().report())
                     .collect()
             })
             .collect();
@@ -347,10 +355,10 @@ impl OrbitalIrreps {
     }
 
     /// [`Self::new`] in the given `subgroup`.
-    fn in_subgroup(
+    fn in_subgroup<R: MolecularReal>(
         sym: &OrbitalSymmetry,
         group: &PointGroup,
-        reps: &[DMatrix<C64>],
+        reps: &[DMatrix<Complex<R>>],
         subgroup: &AbelianSubgroup,
         characters: &[Vec<f64>],
     ) -> Result<Self> {
@@ -429,19 +437,21 @@ impl OrbitalIrreps {
             let mut has = true;
             for (j, &g) in subgroup.generators.iter().enumerate() {
                 let u = &reps[g];
-                let sign = if u[(p, p)].re >= 0. { 1. } else { -1. };
+                let negative = !(u[(p, p)].re >= R::ZERO);
+                let sign = if negative { -R::ONE } else { R::ONE };
                 let defect = (0..m)
                     .map(|q| {
-                        let expected = if q == p { sign } else { 0. };
-                        (u[(q, p)] - C64::new(expected, 0.)).norm_sqr()
+                        let expected = if q == p { sign } else { R::ZERO };
+                        let gap = u[(q, p)] - Complex::new(expected, R::ZERO);
+                        gap.re * gap.re + gap.im * gap.im
                     })
-                    .sum::<f64>()
-                    .sqrt();
-                if defect > SIGNATURE_TOLERANCE {
+                    .sum::<R>()
+                    .root();
+                if defect > raised_tolerance::<R>(SIGNATURE_TOLERANCE, 256) {
                     has = false;
                     break;
                 }
-                if sign < 0. {
+                if negative {
                     bits |= 1 << j;
                 }
             }
@@ -463,17 +473,18 @@ impl OrbitalIrreps {
             })
             .collect();
         let mut violation = 0f64;
+        let modulus = |v: &Complex<R>| v.re.hyp(v.im).report();
         for &e in &subgroup.elements {
             let u = &reps[e];
-            let defect = (u * u.adjoint() - DMatrix::<C64>::identity(m, m))
+            let defect = (u * u.adjoint() - DMatrix::<Complex<R>>::identity(m, m))
                 .iter()
-                .map(|v| v.norm())
+                .map(modulus)
                 .fold(0., f64::max);
             violation = violation.max(defect);
             for p in 0..m {
                 for q in 0..m {
                     if set_of[p] != set_of[q] {
-                        violation = violation.max(u[(q, p)].norm());
+                        violation = violation.max(modulus(&u[(q, p)]));
                     }
                 }
             }
@@ -506,7 +517,7 @@ impl OrbitalIrreps {
                 .collect(),
             reason: None,
             double_valued: Vec::new(),
-            frame: None,
+            spinors: false,
         })
     }
 
@@ -529,7 +540,7 @@ impl OrbitalIrreps {
             generator_operations: Vec::new(),
             reason: Some(reason.into()),
             double_valued: Vec::new(),
-            frame: None,
+            spinors: false,
         }
     }
 
@@ -537,10 +548,10 @@ impl OrbitalIrreps {
     /// for a periodic supercell (its space group is [`super::periodic::symmetry`]'s). A geometry
     /// whose symmetry operations are not a group at [`ORBITAL_TOLERANCE`] gives
     /// [`Self::unavailable`], carrying the reason; any other failure is an error.
-    pub fn of_molecule(
-        integrals: &MolecularIntegrals,
-        reference: &super::MeanField,
-        rotation: &DMatrix<C64>,
+    pub fn of_molecule<R: MolecularReal>(
+        integrals: &MolecularIntegrals<R>,
+        reference: &super::MeanField<R>,
+        rotation: &DMatrix<Complex<R>>,
         sym: &OrbitalSymmetry,
     ) -> Result<Option<Self>> {
         if integrals.supercell.is_some() {
@@ -563,10 +574,11 @@ impl OrbitalIrreps {
             .context
             .reserve(product(&[group.operations.len(), m, m, 16])?)?;
         let sampler = ao_representations(integrals, reference, rotation)?;
-        let reps: Vec<DMatrix<C64>> = group
+        let center = group.center.map(R::constant);
+        let reps: Vec<DMatrix<Complex<R>>> = group
             .operations
             .iter()
-            .map(|operation| sampler.representation(&group.center, operation))
+            .map(|operation| sampler.representation(&center, &operation.map(R::constant)))
             .collect();
         Ok(Some(Self::new(sym, &group, &reps)?))
     }
@@ -576,9 +588,9 @@ impl OrbitalIrreps {
     /// every frame's multiplets best ([`best_subgroup`] over all of them), so that a signature of
     /// one frame multiplies with a signature of another. `None` for a periodic supercell; a
     /// geometry whose operations are not a group gives [`Self::unavailable`] for every frame.
-    pub(crate) fn of_frames(
-        integrals: &MolecularIntegrals,
-        frames: &[&DMatrix<f64>],
+    pub(crate) fn of_frames<R: MolecularReal>(
+        integrals: &MolecularIntegrals<R>,
+        frames: &[&DMatrix<R>],
     ) -> Result<Option<Vec<Self>>> {
         if integrals.supercell.is_some() {
             return Ok(None);
@@ -599,18 +611,21 @@ impl OrbitalIrreps {
             m,
             16,
         ])?)?;
-        let lowdin = integrals.lowdin.map(|v| C64::new(v, 0.));
+        let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
+        let center = group.center.map(R::constant);
         let mut multiplets = Vec::with_capacity(frames.len());
         for frame in frames {
             let claim = integrals
                 .context
                 .reserve(product(&[group.operations.len(), m, m, 16])?)?;
-            let sampler =
-                ao_representations_of(integrals, &lowdin * frame.map(|v| C64::new(v, 0.)))?;
-            let reps: Vec<DMatrix<C64>> = group
+            let sampler = ao_representations_of(
+                integrals,
+                &lowdin * frame.map(|v| Complex::new(v, R::ZERO)),
+            )?;
+            let reps: Vec<DMatrix<Complex<R>>> = group
                 .operations
                 .iter()
-                .map(|operation| sampler.representation(&group.center, operation))
+                .map(|operation| sampler.representation(&center, &operation.map(R::constant)))
                 .collect();
             multiplets.push((finalize_orbital_symmetry(m, &reps, claim), reps));
         }
@@ -653,7 +668,7 @@ impl OrbitalIrreps {
         if let Some(reason) = &self.reason {
             return Err(format!("the orbital irreps are unavailable ({reason})"));
         }
-        if self.frame.is_some() {
+        if self.spinors {
             return Err(
                 "the irreps are of spinors; the tensor of a spinor model is not blocked".into(),
             );
@@ -690,10 +705,10 @@ impl OrbitalIrreps {
     /// The signs of the generators on the orbitals `active` (source orbital indices) as the point
     /// characters of a quantum problem, or `None` for the causes [`Self::point_characters`]
     /// names. The quantum layer prunes the ADAPT pool with them (`ModelProblem::problem_with`).
-    pub fn point_symmetry(
+    pub fn point_symmetry<R: MolecularReal>(
         &self,
         active: &[usize],
-        model: &Model,
+        model: &Model<R>,
     ) -> Result<Option<CrystalPointSymmetry>> {
         Ok(self.point_characters(active, model)?.ok())
     }
@@ -708,17 +723,17 @@ impl OrbitalIrreps {
     /// earlier one, is left out, and each
     /// kept row passes [`Model::conserves_point_characters`]. This is the one place the cause is
     /// decided; the run log quotes it.
-    pub fn point_characters(
+    pub fn point_characters<R: MolecularReal>(
         &self,
         active: &[usize],
-        model: &Model,
+        model: &Model<R>,
     ) -> Result<std::result::Result<CrystalPointSymmetry, String>> {
         if let Some(reason) = &self.reason {
             return Ok(Err(format!(
                 "the orbital irreps are unavailable ({reason})"
             )));
         }
-        if model.spinor != self.frame.is_some() {
+        if model.spinor != self.spinors {
             return Ok(Err(if model.spinor {
                 "the irreps are of a spin-free molecule, and the model is a spinor model".into()
             } else {

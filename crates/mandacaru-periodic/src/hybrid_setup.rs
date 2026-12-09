@@ -29,12 +29,14 @@ use super::{
     },
     Crystal, KPoint,
 };
+use crate::real::PeriodicReal;
 use mandacaru_math::{storage::MatrixSource, Context, Result, SpatialGrid, C64};
 use mandacaru_paw::{
     onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened,
     species_tables::SpeciesTables,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 use serde_json::Value;
 use std::path::Path;
 
@@ -207,12 +209,15 @@ impl Hybrid {
     }
 
     /// The one-center model of the spheres: the object the exchange and its derivative read.
-    pub fn one_center(&self) -> &dyn OneCenter {
+    pub fn one_center<R: PeriodicReal>(&self) -> &dyn OneCenter<R> {
         &self.model
     }
 
     /// The augmentation of the crystal's pair densities with the one-center terms attached.
-    pub fn augmentation<'a>(&'a self, c: &Crystal) -> Result<Augmentation<'a>> {
+    pub fn augmentation<'a, R: PeriodicReal>(
+        &'a self,
+        c: &Crystal<R>,
+    ) -> Result<Augmentation<'a, R>> {
         let sites = Sites {
             atoms: &self.atoms,
             channels: &self.channels,
@@ -226,9 +231,9 @@ impl Hybrid {
     }
 }
 
-impl Crystal {
+impl<R: PeriodicReal> Crystal<R> {
     fn spheres(&self) -> Result<&Hybrid> {
-        self.hybrid.as_ref().ok_or_else(|| {
+        self.hybrid.as_deref().ok_or_else(|| {
             invalid(format!(
                 "exact exchange needs a hybrid functional, not '{}'",
                 self.functional
@@ -250,17 +255,17 @@ impl Crystal {
 
     /// The augmentation of this hybrid crystal's pair densities with its one-center terms: the
     /// object [`Crystal::hybrid_exchange`] builds, for the callers that differentiate it.
-    pub fn hybrid_augmentation(&self) -> Result<Augmentation<'_>> {
+    pub fn hybrid_augmentation(&self) -> Result<Augmentation<'_, R>> {
         self.spheres()?.augmentation(self)
     }
 
     /// The screened exact exchange of every (spin channel, k-point) of the mesh with the
     /// compensation charges and the one-center terms of the spheres, and its energy.
-    pub fn hybrid_exchange<M: MatrixSource>(
+    pub fn hybrid_exchange<M: MatrixSource<R>>(
         &self,
         matrices: &[M],
         exxdiv: ExxDivTreatment,
-    ) -> Result<Exchange> {
+    ) -> Result<Exchange<R>> {
         let augmentation = self.spheres()?.augmentation(self)?;
         exchange_operators_with(
             self,
@@ -272,13 +277,13 @@ impl Crystal {
     }
 
     /// The same operator `K(k)` at an arbitrary (off-mesh) point, from the converged density.
-    pub fn hybrid_exchange_at_k<M: MatrixSource>(
+    pub fn hybrid_exchange_at_k<M: MatrixSource<R>>(
         &self,
         matrices: &[M],
-        point: &KPoint,
+        point: &KPoint<R>,
         spin: usize,
         exxdiv: ExxDivTreatment,
-    ) -> Result<DMatrix<C64>> {
+    ) -> Result<DMatrix<Complex<R>>> {
         let augmentation = self.spheres()?.augmentation(self)?;
         exchange_operator_at_k_with(
             self,

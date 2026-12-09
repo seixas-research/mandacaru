@@ -3,14 +3,16 @@
 use super::{invalid, Matrix, Mesh};
 use crate::bloch_mesh::MeshIndex;
 use crate::{
-    setup::PeriodicSetup, solver::diagonalize_with_exchange, Crystal, KPoint, PeriodicResult,
+    real::PeriodicReal, setup::PeriodicSetup, solver::diagonalize_with_exchange, Crystal, KPoint,
+    PeriodicResult,
 };
 use mandacaru_math::{
-    angular, product, storage::ComplexSamples, storage::Precision, Buffer, Context, Reservation,
-    Result, SpatialGrid, C64,
+    angular, product, storage::ComplexSamples, Buffer, Context, Reservation, Result, SpatialGrid,
+    C64,
 };
 use mandacaru_paw::multipole;
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
+use num_complex::Complex;
 use std::{
     f64::consts::PI,
     sync::{Arc, Mutex},
@@ -235,25 +237,28 @@ pub fn neighbor_indices(
     Ok(out)
 }
 
-pub struct Frame {
+pub struct Frame<R: PeriodicReal = f64> {
     pub fractional: [f64; 3],
     pub samples: ComplexSamples,
     /// Rows are (component,band); columns are atom-centered projectors.
-    pub projections: Matrix,
-    pub coefficients: Matrix,
-    pub energies: Buffer<f64>,
+    pub projections: DMatrix<Complex<R>>,
+    pub coefficients: DMatrix<Complex<R>>,
+    pub energies: Buffer<R>,
     /// Every eigenvalue of the diagonalization at this point (Hartree, on the scale of
     /// `PeriodicResult::fermi`), ascending: the gaps around the selected bands.
-    pub levels: Buffer<f64>,
+    pub levels: Buffer<R>,
     pub components: usize,
     _memory: Reservation,
 }
 
-impl Frame {
+impl<R: PeriodicReal> Frame<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     pub fn from_point(
-        c: &Crystal,
-        result: &PeriodicResult,
-        point: &KPoint,
+        c: &Crystal<R>,
+        result: &PeriodicResult<R>,
+        point: &KPoint<R>,
         spin: usize,
         bands: &[usize],
     ) -> Result<Self> {
@@ -308,21 +313,23 @@ impl Frame {
             exchange.as_ref(),
         )?;
         let memory = ctx.reserve(product(&[c.bands() + components * c.p, bands.len(), 16])?)?;
-        let coefficients =
-            Matrix::from_fn(c.bands(), bands.len(), |i, j| coefficients[(i, bands[j])]);
-        let projections = Matrix::from_fn(components * bands.len(), c.p, |row, p| {
-            let component = row / bands.len();
-            let band = row % bands.len();
-            (0..c.m)
-                .map(|a| {
-                    coefficients[(component * c.m + a, band)].conj() * point.projections[(a, p)]
-                })
-                .sum()
+        let coefficients = DMatrix::<Complex<R>>::from_fn(c.bands(), bands.len(), |i, j| {
+            coefficients[(i, bands[j])]
         });
-        let mut values = ctx.allocate::<C64>(product(&[components, bands.len(), n])?)?;
+        let projections =
+            DMatrix::<Complex<R>>::from_fn(components * bands.len(), c.p, |row, p| {
+                let component = row / bands.len();
+                let band = row % bands.len();
+                (0..c.m).fold(Complex::new(R::ZERO, R::ZERO), |sum, a| {
+                    sum + coefficients[(component * c.m + a, band)].conj()
+                        * point.projections[(a, p)]
+                })
+            });
+        let mut values = ctx.allocate::<Complex<R>>(product(&[components, bands.len(), n])?)?;
         // Stream an AO row: archived inputs need only one grid row resident.
+        let mut row = ctx.allocate::<Complex<R>>(n)?;
         for a in 0..c.m {
-            let ao = point.psi.read_range(ctx, a * n, n)?;
+            let ao = R::rows(&point.psi, a * n, row.as_mut_slice())?;
             for component in 0..components {
                 for band in 0..bands.len() {
                     let factor = coefficients[(component * c.m + a, band)];
@@ -331,19 +338,19 @@ impl Frame {
                         .iter_mut()
                         .zip(ao.iter())
                     {
-                        *to += factor * from;
+                        *to += factor * *from;
                     }
                 }
             }
         }
-        let samples = ComplexSamples::archived_copy(ctx, values.as_slice(), Precision::Float64)?;
+        let samples = R::archived(ctx, values.as_slice())?;
         let energies = ctx.copy_slice(
             &bands
                 .iter()
                 .map(|i| e[*i] + c.reference)
                 .collect::<Vec<_>>(),
         )?;
-        let levels = ctx.copy_slice(&e.iter().map(|v| v + c.reference).collect::<Vec<_>>())?;
+        let levels = ctx.copy_slice(&e.iter().map(|v| *v + c.reference).collect::<Vec<_>>())?;
         Ok(Self {
             fractional: point.fractional,
             samples,
@@ -359,16 +366,17 @@ impl Frame {
 
 /// The PAW one-center geometry of the overlaps `<psi_k| e^{-ib.r} |psi_k+b>`: the atom centers
 /// and compensation channels `(atom, L, M)` of the setup, and the one-center remainders of the
-/// plane wave for every `|b|` used, computed once.
-pub struct Augmentation<'a> {
+/// plane wave for every `|b|` used, computed once. The geometry is float64 and enters the
+/// arithmetic of the scalar `R` rounded once.
+pub struct Augmentation<'a, R: PeriodicReal = f64> {
     pub centers: Vec<[f64; 3]>,
     pub labels: Vec<[i32; 3]>,
     setup: &'a PeriodicSetup,
-    remainders: Mutex<Vec<(f64, Arc<Vec<Matrix>>, Reservation)>>,
+    remainders: Mutex<Vec<(f64, Arc<Vec<DMatrix<Complex<R>>>>, Reservation)>>,
 }
-impl<'a> Augmentation<'a> {
+impl<'a, R: PeriodicReal> Augmentation<'a, R> {
     /// The geometry of `setup`, the one owner of the atom centers and channels.
-    pub fn from_setup(setup: &'a PeriodicSetup, c: &Crystal) -> Result<Self> {
+    pub fn from_setup(setup: &'a PeriodicSetup, c: &Crystal<R>) -> Result<Self> {
         let labels = setup
             .channels
             .iter()
@@ -394,7 +402,7 @@ impl<'a> Augmentation<'a> {
         out.validate(c)?;
         Ok(out)
     }
-    pub fn validate(&self, c: &Crystal) -> Result<()> {
+    pub fn validate(&self, c: &Crystal<R>) -> Result<()> {
         if self.labels.len() != c.channels
             || self.centers.iter().flatten().any(|v| !v.is_finite())
             || self.labels.iter().any(|v| {
@@ -409,7 +417,7 @@ impl<'a> Augmentation<'a> {
         Ok(())
     }
     /// The plane-wave remainders of `|b| = length`, cached.
-    fn remainders(&self, c: &Crystal, length: f64) -> Result<Arc<Vec<Matrix>>> {
+    fn remainders(&self, c: &Crystal<R>, length: f64) -> Result<Arc<Vec<DMatrix<Complex<R>>>>> {
         let mut cache = self
             .remainders
             .lock()
@@ -423,12 +431,18 @@ impl<'a> Augmentation<'a> {
         let memory = c
             .context
             .reserve(product(&[self.labels.len(), c.p, c.p, 16])?)?;
-        let matrices = Arc::new(self.setup.plane_wave_remainders(&c.context, length)?);
+        let matrices = self.setup.plane_wave_remainders(&c.context, length)?;
         if matrices.len() != self.labels.len() || matrices.iter().any(|m| m.shape() != (c.p, c.p)) {
             return Err(invalid(
                 "the plane-wave remainders do not match the compensation channels",
             ));
         }
+        let matrices = Arc::new(
+            matrices
+                .into_iter()
+                .map(R::from_geometry)
+                .collect::<Vec<_>>(),
+        );
         cache.push((length, matrices.clone(), memory));
         Ok(matrices)
     }
@@ -443,7 +457,7 @@ impl<'a> Augmentation<'a> {
     /// blocks (the leading term of `j_L`), `R^{LM}` the rest of the Bessel function
     /// ([`PeriodicSetup::plane_wave_remainders`]). To first order in `b` it is the monopole
     /// `sqrt(4 pi) B^{00}` and the dipole `-i sqrt(4 pi / 3) b.B^1`.
-    pub fn operator(&self, c: &Crystal, b: [f64; 3]) -> Result<Matrix> {
+    pub fn operator(&self, c: &Crystal<R>, b: [f64; 3]) -> Result<DMatrix<Complex<R>>> {
         self.validate(c)?;
         if b.iter().any(|v| !v.is_finite()) {
             return Err(invalid("a plane-wave vector must be finite"));
@@ -455,7 +469,7 @@ impl<'a> Augmentation<'a> {
         } else {
             [0., 0., 1.]
         };
-        let mut out = Matrix::zeros(c.p, c.p);
+        let mut out = DMatrix::<Complex<R>>::zeros(c.p, c.p);
         for (channel, [atom, l, m]) in self.labels.iter().enumerate() {
             let l = *l as usize;
             if l > 0 && length == 0. {
@@ -473,6 +487,8 @@ impl<'a> Augmentation<'a> {
                 * C64::new(4. * PI, 0.)
                 * C64::new(0., -1.).powi(l as i32)
                 * multipole::harmonic(l, *m, direction, false);
+            let weight = Complex::new(R::constant(weight.re), R::constant(weight.im));
+            let leading = R::constant(leading);
             let remainder = &remainders[channel];
             for i in 0..c.p {
                 for j in 0..c.p {
@@ -487,13 +503,16 @@ impl<'a> Augmentation<'a> {
 
 /// Periodic-part overlap with the true displacement b, including across a
 /// wrapped mesh boundary. Both spin components contribute coherently.
-pub fn link(
-    c: &Crystal,
-    left: &Frame,
-    right: &Frame,
+pub fn link<R: PeriodicReal>(
+    c: &Crystal<R>,
+    left: &Frame<R>,
+    right: &Frame<R>,
     b: [f64; 3],
-    augmentation: &Augmentation,
-) -> Result<Matrix> {
+    augmentation: &Augmentation<'_, R>,
+) -> Result<DMatrix<Complex<R>>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let bands = left.energies.as_slice().len();
     if right.energies.as_slice().len() != bands
         || right.components != left.components
@@ -506,32 +525,44 @@ pub fn link(
     let ctx = &c.context;
     let _work = ctx.reserve(product(&[bands + c.p, bands + c.p, 16, 4])?)?;
     let n = c.grid.index.points();
-    let mut out = Matrix::zeros(bands, bands);
+    let mut out = DMatrix::<Complex<R>>::zeros(bands, bands);
     let tile = n.min(2048);
-    let mut lr = ctx.allocate::<f64>(product(&[bands, tile])?)?;
-    let mut li = ctx.allocate::<f64>(product(&[bands, tile])?)?;
-    let mut rr = ctx.allocate::<f64>(product(&[bands, tile])?)?;
-    let mut ri = ctx.allocate::<f64>(product(&[bands, tile])?)?;
-    let mut real = ctx.allocate::<f64>(product(&[bands, bands])?)?;
-    let mut imaginary = ctx.allocate::<f64>(product(&[bands, bands])?)?;
+    let mut lr = ctx.allocate::<R>(product(&[bands, tile])?)?;
+    let mut li = ctx.allocate::<R>(product(&[bands, tile])?)?;
+    let mut rr = ctx.allocate::<R>(product(&[bands, tile])?)?;
+    let mut ri = ctx.allocate::<R>(product(&[bands, tile])?)?;
+    let mut real = ctx.allocate::<R>(product(&[bands, bands])?)?;
+    let mut imaginary = ctx.allocate::<R>(product(&[bands, bands])?)?;
+    let mut left_row = ctx.allocate::<Complex<R>>(tile)?;
+    let mut right_row = ctx.allocate::<Complex<R>>(tile)?;
+    let mut phases = ctx.allocate::<Complex<R>>(tile)?;
     let _packing = ctx.reserve(product(&[bands, tile, 16])?)?;
     for s in 0..left.components {
         for start in (0..n).step_by(tile) {
             let count = tile.min(n - start);
+            // The plane wave `dv e^{-ib.r}` of the tile: a geometry factor, formed in float64 and
+            // rounded once.
+            for (p, phase) in phases.as_mut_slice()[..count].iter_mut().enumerate() {
+                let coordinate = c.grid.point(start + p);
+                let value = C64::from_polar(
+                    c.grid.index.dv(),
+                    -(0..3).map(|a| b[a] * coordinate[a]).sum::<f64>(),
+                );
+                *phase = Complex::new(R::constant(value.re), R::constant(value.im));
+            }
             for i in 0..bands {
-                let l = left
-                    .samples
-                    .read_range(ctx, (s * bands + i) * n + start, count)?;
-                let r = right
-                    .samples
-                    .read_range(ctx, (s * bands + i) * n + start, count)?;
+                let l = R::rows(
+                    &left.samples,
+                    (s * bands + i) * n + start,
+                    &mut left_row.as_mut_slice()[..count],
+                )?;
+                let r = R::rows(
+                    &right.samples,
+                    (s * bands + i) * n + start,
+                    &mut right_row.as_mut_slice()[..count],
+                )?;
                 for p in 0..count {
-                    let coordinate = c.grid.point(start + p);
-                    let phase = C64::from_polar(
-                        c.grid.index.dv(),
-                        -(0..3).map(|a| b[a] * coordinate[a]).sum::<f64>(),
-                    );
-                    let right = phase * r[p];
+                    let right = phases.as_slice()[p] * r[p];
                     lr.as_mut_slice()[p * bands + i] = l[p].re;
                     li.as_mut_slice()[p * bands + i] = l[p].im;
                     rr.as_mut_slice()[i * tile + p] = right.re;
@@ -539,10 +570,10 @@ pub fn link(
                 }
             }
             for (l, r, imag, sign) in [
-                (&lr, &rr, false, 1.),
-                (&li, &ri, false, 1.),
-                (&lr, &ri, true, 1.),
-                (&li, &rr, true, -1.),
+                (&lr, &rr, false, R::ONE),
+                (&li, &ri, false, R::ONE),
+                (&lr, &ri, true, R::ONE),
+                (&li, &rr, true, -R::ONE),
             ] {
                 use mandacaru_math::{gemm, gemm::MatrixMut, gemm::MatrixRef};
                 let target = if imag { &mut imaginary } else { &mut real };
@@ -566,7 +597,7 @@ pub fn link(
                         leading: bands,
                     },
                     sign,
-                    1.,
+                    R::ONE,
                 )?;
             }
         }
@@ -576,7 +607,7 @@ pub fn link(
     }
     for j in 0..bands {
         for i in 0..bands {
-            out[(i, j)] += C64::new(
+            out[(i, j)] += Complex::new(
                 real.as_slice()[i + j * bands],
                 imaginary.as_slice()[i + j * bands],
             );
@@ -588,12 +619,15 @@ pub fn link(
 /// Mesh points whose links one parallel region forms before they are stored.
 const LINK_CHUNK: usize = 16;
 
-pub fn overlap_mesh(
-    c: &Crystal,
-    frames: &[Frame],
+pub fn overlap_mesh<R: PeriodicReal>(
+    c: &Crystal<R>,
+    frames: &[Frame<R>],
     size: [usize; 3],
-    augmentation: &Augmentation,
-) -> Result<Mesh> {
+    augmentation: &Augmentation<R>,
+) -> Result<Mesh<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let ctx = &c.context;
     if frames.len() != product(&size)? || frames.is_empty() {
         return Err(invalid("Wannier frames must fill the full mesh"));
@@ -708,12 +742,19 @@ impl Trial {
     }
 }
 
-pub fn trial_projections(c: &Crystal, frame: &Frame, trials: &[Trial]) -> Result<Matrix> {
+pub fn trial_projections<R: PeriodicReal>(
+    c: &Crystal<R>,
+    frame: &Frame<R>,
+    trials: &[Trial],
+) -> Result<Matrix<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let ctx = &c.context;
     let bands = frame.energies.as_slice().len();
     let n = c.grid.index.points();
     let _work = ctx.reserve(product(&[bands, trials.len(), 16])?)?;
-    let mut out = Matrix::zeros(bands, trials.len());
+    let mut out = Matrix::<R>::zeros(bands, trials.len());
     let cell = lattice(&c.grid);
     let inverse = cell
         .try_inverse()
@@ -728,7 +769,8 @@ pub fn trial_projections(c: &Crystal, frame: &Frame, trials: &[Trial]) -> Result
             [C64::new(1., 0.), C64::default()]
         };
         let reach = 6. * trial.width;
-        let mut values = ctx.allocate::<C64>(n)?;
+        // The trial orbital is geometry: formed in float64 on the grid, rounded once.
+        let mut values = ctx.allocate::<Complex<R>>(n)?;
         for (p, value) in values.as_mut_slice().iter_mut().enumerate() {
             let offset = Vector3::from(c.grid.point(p)) - Vector3::from(trial.center);
             let fractional = inverse * offset;
@@ -739,6 +781,7 @@ pub fn trial_projections(c: &Crystal, frame: &Frame, trials: &[Trial]) -> Result
                     (fractional[a] + extent).floor() as i32,
                 )
             });
+            let mut sum = C64::default();
             for x in bounds[0].0..=bounds[0].1 {
                 for y in bounds[1].0..=bounds[1].1 {
                     for z in bounds[2].0..=bounds[2].1 {
@@ -749,21 +792,53 @@ pub fn trial_projections(c: &Crystal, frame: &Frame, trials: &[Trial]) -> Result
                             * (0..3)
                                 .map(|a| frame.fractional[a] * image[a] as f64)
                                 .sum::<f64>();
-                        *value += C64::from_polar(trial.value(local.into()), phase);
+                        sum += C64::from_polar(trial.value(local.into()), phase);
                     }
                 }
             }
+            *value = Complex::new(R::constant(sum.re), R::constant(sum.im));
         }
+        let mut scratch = ctx.allocate::<Complex<R>>(n)?;
         for (s, spin_weight) in spin.iter().enumerate().take(frame.components) {
+            let weight = Complex::new(R::constant(spin_weight.re), R::constant(spin_weight.im));
             for band in 0..bands {
-                let sample = frame.samples.read_range(ctx, (s * bands + band) * n, n)?;
-                out[(band, j)] += spin_weight
-                    * (0..n)
-                        .map(|p| sample[p].conj() * values.as_slice()[p])
-                        .sum::<C64>()
-                    * c.grid.index.dv();
+                let sample = R::rows(
+                    &frame.samples,
+                    (s * bands + band) * n,
+                    scratch.as_mut_slice(),
+                )?;
+                let mut sum = Complex::new(R::ZERO, R::ZERO);
+                for p in 0..n {
+                    sum += sample[p].conj() * values.as_slice()[p];
+                }
+                out[(band, j)] += (weight * sum).scale(R::constant(c.grid.index.dv()));
             }
         }
     }
     Ok(out)
+}
+
+impl<R: PeriodicReal> Frame<R> {
+    /// This frame as the float64 frame the stored Wannier channel holds: every value widened
+    /// exactly (the stored Bloch states are read as float64 whatever their archive).
+    pub fn widened(self, ctx: &mandacaru_math::Context) -> Result<Frame<f64>> {
+        let wide = |m: &DMatrix<Complex<R>>| {
+            DMatrix::<C64>::from_fn(m.nrows(), m.ncols(), |i, j| {
+                C64::new(m[(i, j)].re.report(), m[(i, j)].im.report())
+            })
+        };
+        let buffer = |b: &Buffer<R>| -> Result<Buffer<f64>> {
+            ctx.copy_slice(&b.as_slice().iter().map(|v| v.report()).collect::<Vec<_>>())
+        };
+        Ok(Frame {
+            fractional: self.fractional,
+            projections: wide(&self.projections),
+            coefficients: wide(&self.coefficients),
+            energies: buffer(&self.energies)?,
+            levels: buffer(&self.levels)?,
+            components: self.components,
+            samples: self.samples,
+            _memory: self._memory,
+        })
+    }
 }

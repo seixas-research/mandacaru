@@ -1,9 +1,35 @@
-//! The restricted and unrestricted Hartree-Fock SCF in the scalar of the integrals: the same
-//! starts, the same restarts off a saddle and the same settled second pass as the float64
-//! driver, with every number (the one-body operator, the guesses, the Fock matrices, the DIIS
-//! window, the orbitals, the energies) of the scalar `R`, and so of float32 for float32
-//! integrals.
+//! The one Hartree-Fock SCF driver (restricted, unrestricted and generalized) in the scalar of
+//! the integrals: its starts, its restarts off a saddle and its settled second pass, with every
+//! number (the one-body operator, the guesses, the Fock matrices, the DIIS window, the orbitals,
+//! the energies) of the scalar `R`, and so of float32 for float32 integrals.
 use super::*;
+use mandacaru_math::checkpoint::Schedule;
+use mandacaru_transport::Ranks;
+
+/// What one SCF is given beyond its method, its electrons and its options.
+pub(super) struct Run<'a, R: MolecularReal> {
+    /// One rank's share of a distributed factorization; the whole factors of the integrals when
+    /// absent.
+    pub(super) two_body: Option<Arc<dyn TwoBody<R> + 'a>>,
+    /// The checkpoint the run writes and resumes.
+    pub(super) session: Option<checkpoint::Session<'a, R>>,
+    /// Starts of the caller's choice, which replace the core orbitals and the guesses.
+    pub(super) starts: Option<Vec<Vec<Matrix<R>>>>,
+    /// A collinear run of a molecule with spin-orbit datasets, the scalar guess that a
+    /// noncollinear start rotates (the collinear methods are refused for such a molecule
+    /// otherwise).
+    pub(super) scalar_spin_orbit_guess: bool,
+}
+impl<R: MolecularReal> Default for Run<'_, R> {
+    fn default() -> Self {
+        Self {
+            two_body: None,
+            session: None,
+            starts: None,
+            scalar_spin_orbit_guess: false,
+        }
+    }
+}
 
 /// `c` with columns `i` and `a` rotated into each other by `angle` (radians).
 fn rotate_pair<R: MolecularReal>(c: &Matrix<R>, i: usize, a: usize, angle: f64) -> Matrix<R> {
@@ -63,33 +89,76 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         Ok(h)
     }
 
-    /// The Hartree-Fock SCF (`"rhf"` or `"uhf"`) of `particles` (spin-up and spin-down
+    /// The Hartree-Fock SCF (`"rhf"`, `"uhf"` or `"ghf"`) of `particles` (spin-up and spin-down
     /// electrons) in the scalar of the integrals, from the guesses of `options`.
-    pub fn mean_field_generic(
+    pub fn mean_field(
         &self,
         method: &str,
         particles: [usize; 2],
         options: &ScfOptions,
     ) -> Result<MeanField<R>> {
-        self.context.run(|| {
-            let method = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
-            self.scf(method, particles, options, None)
-        })
+        self.mean_field_with(method, particles, options, None)
     }
 
-    /// [`Self::mean_field_generic`] on a group of `ranks`, the Fock matrices built from this
-    /// rank's share of the Cholesky vectors ([`MolecularIntegrals::cholesky_on`]). Every rank of
-    /// the group calls it and ends with the same state: each Coulomb and exchange matrix is the
-    /// left fold over the vectors in pivot order, passed from rank to rank, and everything else
-    /// is computed alike on every rank. A generalized (spinor) method, a symmetrized SCF and a
-    /// complex density are refused by name.
-    pub fn mean_field_generic_on(
+    /// [`Self::mean_field`] with the checkpoint `schedule` of the run, if it has one.
+    pub(super) fn mean_field_with(
         &self,
-        shared: &crate::SharedCholesky<R>,
-        ranks: mandacaru_transport::Ranks<'_>,
         method: &str,
         particles: [usize; 2],
         options: &ScfOptions,
+        schedule: Option<&Schedule>,
+    ) -> Result<MeanField<R>> {
+        self.context.run(|| {
+            let method = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
+            let session = match schedule {
+                Some(schedule) => Some(checkpoint::Session::new(
+                    self,
+                    Ranks::whole(),
+                    schedule,
+                    method,
+                    particles,
+                    options,
+                )?),
+                None => None,
+            };
+            self.scf(
+                method,
+                particles,
+                options,
+                Run {
+                    session,
+                    ..Run::default()
+                },
+            )
+        })
+    }
+
+    /// [`Self::mean_field`] on a group of `ranks`, the Fock matrices built from this rank's
+    /// share of the Cholesky vectors ([`MolecularIntegrals::cholesky_on`]). Every rank of the
+    /// group calls it and ends with the same state: each Coulomb and exchange matrix is the left
+    /// fold over the vectors in pivot order, passed from rank to rank, and everything else is
+    /// computed alike on every rank. A generalized (spinor) method, a symmetrized SCF and a
+    /// complex density are refused by name.
+    pub fn mean_field_on(
+        &self,
+        shared: &crate::SharedCholesky<R>,
+        ranks: Ranks<'_>,
+        method: &str,
+        particles: [usize; 2],
+        options: &ScfOptions,
+    ) -> Result<MeanField<R>> {
+        self.mean_field_on_with(shared, ranks, method, particles, options, None)
+    }
+
+    /// [`Self::mean_field_on`] with the checkpoint `schedule` of the run, if it has one.
+    pub(super) fn mean_field_on_with(
+        &self,
+        shared: &crate::SharedCholesky<R>,
+        ranks: Ranks<'_>,
+        method: &str,
+        particles: [usize; 2],
+        options: &ScfOptions,
+        schedule: Option<&Schedule>,
     ) -> Result<MeanField<R>> {
         self.require_share(shared, ranks)?;
         self.context.run(|| {
@@ -109,55 +178,101 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             #[allow(clippy::arc_with_non_send_sync)]
             let two_body: Arc<dyn TwoBody<R> + '_> =
                 Arc::new(crate::shared_cholesky::SharedFock::new(shared, ranks));
-            self.scf(method, particles, options, Some(two_body))
+            let session = match schedule {
+                Some(schedule) => Some(checkpoint::Session::new(
+                    self, ranks, schedule, method, particles, options,
+                )?),
+                None => None,
+            };
+            self.scf(
+                method,
+                particles,
+                options,
+                Run {
+                    two_body: Some(two_body),
+                    session,
+                    ..Run::default()
+                },
+            )
         })
     }
 
-    fn scf<'a>(
-        &'a self,
+    /// Generalized Hartree-Fock (`method="ghf"`) from a noncollinear start: one moment vector per
+    /// atom (Bohr magneton). Collinear UHF runs first with the moments' lengths (using the scalar
+    /// core operator), each Loewdin function's share of the spin density is rotated onto its atom's
+    /// direction to form a `2m x 2m` spinor density, and GHF starts from the orbitals of its Fock
+    /// matrix. Collinear methods (`rhf`, `uhf`) are rejected as invalid input.
+    pub fn mean_field_noncollinear(
+        &self,
+        method: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        options: &ScfOptions,
+    ) -> Result<MeanField<R>> {
+        self.context.run(|| {
+            let rep = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
+            if rep != SpinRep::Spinor {
+                return Err(invalid(format!(
+                    "noncollinear initial moments (one vector per atom) require method='ghf', \
+                     not '{}'",
+                    method
+                )));
+            }
+            options.refuse_symmetrize("generalized Hartree-Fock")?;
+            self.require_hartree_fock_core()?;
+            self.require_no_supercell_hubbard()?;
+            let lengths = self.validate_moment_vectors(moments)?;
+            let particles = self.particles_from_moments(charge, &lengths, electrons)?;
+            let uhf = self.scf(
+                SpinRep::Unrestricted,
+                particles,
+                options,
+                Run {
+                    scalar_spin_orbit_guess: true,
+                    ..Run::default()
+                },
+            )?;
+            let start_density = self.rotate_collinear_density_to_spinor(
+                &uhf.densities[0],
+                &uhf.densities[1],
+                moments,
+                &lengths,
+            );
+            let h = self.core_operator(SpinRep::Spinor)?;
+            let f = fock(
+                R::whole_eri(self)?.as_ref(),
+                &h,
+                &[start_density],
+                SpinRep::Spinor,
+            )?
+            .remove(0);
+            let (_, c) = eigen(hermitian(f))?;
+            self.scf(
+                SpinRep::Spinor,
+                particles,
+                options,
+                Run {
+                    starts: Some(vec![vec![c]]),
+                    ..Run::default()
+                },
+            )
+        })
+    }
+
+    /// The starts of an SCF: the core orbitals, and the guesses that `options` asks for (a Fock
+    /// matrix of the core density, a spin-broken pair, the collinear determinant of the
+    /// unrestricted run of a spinor SCF).
+    fn core_starts(
+        &self,
         method: SpinRep,
         particles: [usize; 2],
         options: &ScfOptions,
-        two_body: Option<Arc<dyn TwoBody<R> + 'a>>,
-    ) -> Result<MeanField<R>> {
+        source: &FockSource<'_, R>,
+        h: &Matrix<R>,
+        has_spin_orbit: bool,
+    ) -> Result<Vec<Vec<Matrix<R>>>> {
         let m = self.m();
-        if particles.iter().any(|n| *n > m)
-            || (method == SpinRep::Restricted && particles[0] != particles[1])
-            || options.max_iterations == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.
-        {
-            return Err(invalid(INVALID_SCF));
-        }
-        // Refused (or built) before the integrals: a request the projection cannot serve costs
-        // nothing.
-        self.require_hartree_fock_core()?;
-        self.require_no_supercell_hubbard()?;
-        let has_spin_orbit = self.has_spin_orbit();
-        if method != SpinRep::Spinor && has_spin_orbit {
-            return Err(mandacaru_math::Error::Unsupported(
-                "spin-collinear Hartree-Fock of a molecule with spin-orbit datasets is not \
-                 available: use generalized Hartree-Fock (ghf), a variational solver, or \
-                 spinor Kohn-Sham (spinor_kohn_sham)"
-                    .into(),
-            ));
-        }
-        let projector = self.density_projector(method, options)?;
-        let projector = projector.as_ref();
-        let source = match two_body {
-            Some(two_body) => FockSource {
-                integrals: self,
-                two_body,
-                session: None,
-            },
-            None => FockSource::whole(self)?,
-        };
-        let workspace = self.context.reserve(
-            product(&[2 * m, 2 * m, 16, 160])?
-                .checked_add(product(&[options.max_iterations, 128, 4])?)
-                .ok_or(mandacaru_math::Error::Overflow)?,
-        )?;
-        let h = self.core_operator(method)?;
         let half = Complex::new(R::constant(0.5), R::ZERO);
         let (_, core) = eigen(h.clone())?;
         let mut starts = vec![if method == SpinRep::Unrestricted {
@@ -171,13 +286,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 let db = density(&core, particles[1]);
                 let f = fock(
                     source.two_body.as_ref(),
-                    &h,
+                    h,
                     &[da, db],
                     SpinRep::Unrestricted,
                 )?;
                 let mut spin_starts = Vec::with_capacity(2);
                 for f_s in f {
-                    let (_, c) = eigen(hermitian((&h + f_s) * half))?;
+                    let (_, c) = eigen(hermitian((h + f_s) * half))?;
                     spin_starts.push(c);
                 }
                 starts.push(spin_starts);
@@ -190,8 +305,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                         particles.iter().sum()
                     },
                 );
-                let f = fock(source.two_body.as_ref(), &h, &[d], method)?.remove(0);
-                let (_, c) = eigen(hermitian((&h + f) * half))?;
+                let f = fock(source.two_body.as_ref(), h, &[d], method)?.remove(0);
+                let (_, c) = eigen(hermitian((h + f) * half))?;
                 starts.push(vec![c]);
             }
         }
@@ -207,13 +322,74 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             starts.push(vec![ca, cb]);
         }
         if method == SpinRep::Spinor && options.guesses >= 3 && !has_spin_orbit {
-            let uhf = self.scf(SpinRep::Unrestricted, particles, options, None)?;
+            let uhf = self.scf(SpinRep::Unrestricted, particles, options, Run::default())?;
             starts.push(vec![collinear(
                 &uhf.coefficients[0],
                 &uhf.coefficients[1],
                 particles,
             )]);
         }
+        Ok(starts)
+    }
+
+    fn scf<'a>(
+        &'a self,
+        method: SpinRep,
+        particles: [usize; 2],
+        options: &ScfOptions,
+        run: Run<'a, R>,
+    ) -> Result<MeanField<R>> {
+        let Run {
+            two_body,
+            session,
+            starts: custom_starts,
+            scalar_spin_orbit_guess,
+        } = run;
+        let m = self.m();
+        if particles.iter().any(|n| *n > m)
+            || (method == SpinRep::Restricted && particles[0] != particles[1])
+            || options.max_iterations == 0
+            || !options.tolerance.is_finite()
+            || options.tolerance <= 0.
+        {
+            return Err(invalid(INVALID_SCF));
+        }
+        // Refused (or built) before the integrals: a request the projection cannot serve costs
+        // nothing.
+        self.require_hartree_fock_core()?;
+        self.require_no_supercell_hubbard()?;
+        let has_spin_orbit = self.has_spin_orbit();
+        if !scalar_spin_orbit_guess && method != SpinRep::Spinor && has_spin_orbit {
+            return Err(mandacaru_math::Error::Unsupported(
+                "spin-collinear Hartree-Fock of a molecule with spin-orbit datasets is not \
+                 available: use generalized Hartree-Fock (ghf), a variational solver, or \
+                 spinor Kohn-Sham (spinor_kohn_sham)"
+                    .into(),
+            ));
+        }
+        let projector = self.density_projector(method, options)?;
+        let projector = projector.as_ref();
+        let source = match two_body {
+            Some(two_body) => FockSource {
+                integrals: self,
+                two_body,
+                session,
+            },
+            None => FockSource {
+                session,
+                ..FockSource::whole(self)?
+            },
+        };
+        let workspace = self.context.reserve(
+            product(&[2 * m, 2 * m, 16, 160])?
+                .checked_add(product(&[options.max_iterations, 128, 4])?)
+                .ok_or(mandacaru_math::Error::Overflow)?,
+        )?;
+        let h = self.core_operator(method)?;
+        let starts = match custom_starts {
+            Some(starts) => starts,
+            None => self.core_starts(method, particles, options, &source, &h, has_spin_orbit)?,
+        };
         let better = |candidate: &Candidate<R>, best: Option<&Candidate<R>>| {
             best.is_none_or(|best| candidate.beats(best, options.tolerance))
         };
@@ -261,8 +437,30 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     best = Some(candidate);
                 }
             }
+            let current = best
+                .take()
+                .ok_or_else(|| invalid("SCF requires at least one start"))?;
+            best = Some(if current.converged {
+                current
+            } else {
+                let second = second_order_descent(
+                    &source,
+                    method,
+                    &h,
+                    particles,
+                    options,
+                    projector,
+                    current.coefficients.clone(),
+                )?;
+                if better(&second, Some(&current)) {
+                    second
+                } else {
+                    current
+                }
+            });
         }
         let best = best.ok_or_else(|| invalid("SCF requires at least one start"))?;
+        let best = follow_instabilities(&source, method, &h, particles, options, projector, best)?;
         self.finish_collinear(
             method, particles, options, best, workspace, &h, &source, projector,
         )

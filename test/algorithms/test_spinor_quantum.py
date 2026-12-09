@@ -122,27 +122,34 @@ def exact_ground(model):
     return np.linalg.eigvalsh(0.5 * (block + block.conj().T))[0]
 
 
-def test_a_frozen_kramers_pair_and_an_active_space_reach_their_exact_ground_state():
-    """One frozen pair (two spinors) of the four occupied pairs, the other four of the five active:
-    a 6-electron model in 8 spinors (8 qubits), solved to the exact level of the same model."""
-    calc = solve("adapt-vqe", active_space={"frozen": 1, "orbitals": 4}, **TIGHT)
-    model = calc.result.hamiltonian
+FROZEN_PAIR = {"frozen": 1, "orbitals": 4}
+
+
+@pytest.fixture(scope="module")
+def frozen_pair_model():
+    """The HBr spinor model with one frozen Kramers pair (two spinors) of the four occupied pairs,
+    the other four of the five active: 6 electrons in 8 spinors (8 qubits)."""
+    model = solve("ghf", active_space=FROZEN_PAIR).result.hamiltonian
     assert model.spinor and model.operator().matrix().shape[0] == 2**8 and sum(model.num_particles) == 6
+    return model
+
+
+def test_a_frozen_kramers_pair_and_an_active_space_reach_their_exact_ground_state(frozen_pair_model):
+    """The method solves the frozen-pair model to the exact level of the same model."""
+    calc = solve_model("adapt-vqe", frozen_pair_model, **TIGHT)
     assert calc._pool == "spin-orbit-generalized"
-    assert hartree(calc) == pytest.approx(exact_ground(model), abs=GROUND)
+    assert hartree(calc) == pytest.approx(exact_ground(frozen_pair_model), abs=GROUND)
 
 
 FACTORIZED = {"method": "cholesky", "representation": "double-factorized", "truncation": 0.0}
 
 
-def test_a_double_factorized_spinor_model_has_the_exact_ground_state_of_the_dense_one():
+def test_a_double_factorized_spinor_model_has_the_exact_ground_state_of_the_dense_one(frozen_pair_model):
     """Untruncated, the spinor double factorization is the dense model (the Rust gate is the 16-spinor
     model to 6e-12 Ha); here the HBr model with a frozen Kramers pair (8 spinors)."""
-    for space in ({"frozen": 1, "orbitals": 4},):
-        dense = solve("ghf", active_space=space).result.hamiltonian
-        factorized = solve("ghf", active_space=space, two_body=FACTORIZED).result.hamiltonian
-        assert factorized.spinor and factorized.two_body_report["representation"] == "double-factorized"
-        assert exact_ground(factorized) == pytest.approx(exact_ground(dense), abs=1e-10)
+    factorized = solve("ghf", active_space=FROZEN_PAIR, two_body=FACTORIZED).result.hamiltonian
+    assert factorized.spinor and factorized.two_body_report["representation"] == "double-factorized"
+    assert exact_ground(factorized) == pytest.approx(exact_ground(frozen_pair_model), abs=1e-10)
 
 
 def test_a_spinor_model_is_measured_by_its_complex_basis_rotations():
@@ -191,11 +198,19 @@ def test_the_force_of_a_truncated_double_factorized_spinor_model_is_a_real_trunc
 
 def test_a_spinor_active_space_refuses_what_a_spatial_one_ranks_by():
     # ``symmetry`` is accepted with method="energy"; mp2 and threshold are supported.
+    def refused(error, match, **options):
+        # H2 on its spin-orbit dataset: the refusal does not depend on the molecule, and the HBr
+        # SCF behind every refusal cost a second (measured 2026-12-08).
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]], cell=[5.0] * 3)
+        atoms.center()
+        atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, grid_spacing=0.45, trace=False,
+                               **options)
+        with pytest.raises(error, match=match):
+            atoms.get_potential_energy()
+
     for space in ({"method": "dlpno-mp2"}, {"correlating_pairs": True}):
-        with pytest.raises(NotImplementedError, match="spinor"):
-            solve("adapt-vqe", active_space=space)
-    with pytest.raises(ValueError, match="MP2 ranking"):
-        solve("adapt-vqe", active_space={"threshold": 1e-3})
+        refused(NotImplementedError, "spinor", active_space=space)
+    refused(ValueError, "MP2 ranking", active_space={"threshold": 1e-3})
     calc = solve("adapt-vqe", active_space={"method": "mp2", "frozen": 2, "orbitals": 3})
     assert calc.result.hamiltonian.n_spatial_orbitals == 3
 

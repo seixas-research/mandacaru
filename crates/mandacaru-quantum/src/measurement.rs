@@ -545,12 +545,12 @@ pub fn pool_gradients_measured(max_growth: usize, gradient_tolerance: Option<f64
     max_growth > 1 || gradient_tolerance.is_some()
 }
 
-/// The run-budget check of `times` submissions of `per = (jobs, shots)` each after `used`:
-/// `(after, exceeded)`, `after` the totals once they are queued and `exceeded` every limit they
-/// pass as `(name, total, limit)` with the names `"jobs"` and `"total_shots"`. Nothing is
 /// Updated `(jobs, shots)` counts and any `(label, total, limit)` entries exceeding limits.
 pub type BudgetCheckResult = ((u64, u64), Vec<(&'static str, u64, u64)>);
 
+/// The run-budget check of `times` submissions of `per = (jobs, shots)` each after `used`:
+/// `(after, exceeded)`, `after` the totals once they are queued and `exceeded` every limit they
+/// pass as `(name, total, limit)` with the names `"jobs"` and `"total_shots"`. Nothing is
 /// recorded; a caller queues them only when `exceeded` is empty.
 pub fn budget_check(
     used: (u64, u64),

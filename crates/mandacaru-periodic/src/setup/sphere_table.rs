@@ -30,12 +30,12 @@ use super::{
 use crate::invalid;
 use mandacaru_math::{
     gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, gemm::SHARED_MATRIX_UNIT, kernels,
-    kernels::ShellPoints, product, Buffer, Context, Error, Level, Result,
+    kernels::ShellPoints, product, Buffer, Context, Error, Level, Real, Result,
 };
 use mandacaru_paw::local_split::short_range_potential;
 use mandacaru_transport::Ranks;
-use nalgebra::Matrix3;
-use num_complex::Complex64;
+use nalgebra::{DMatrix, Matrix3};
+use num_complex::{Complex, Complex64};
 use std::{
     ops::Range,
     sync::{Mutex, OnceLock},
@@ -191,6 +191,11 @@ pub struct SphereTable {
 }
 
 impl SphereTable {
+    /// Marks the pair tables as kept only for reuse (`on`) or in use again; the bytes changed.
+    fn set_reclaimable(&mut self, on: bool) -> usize {
+        self.pairs.iter_mut().map(|p| p.set_reclaimable(on)).sum()
+    }
+
     pub fn new(
         ctx: &Context,
         shells: &Shells,
@@ -456,15 +461,18 @@ impl SphereTable {
     /// direction `E`: `dV_E = T + T^+`, `T[mu, nu] = sum_x w v conj(d chi_E,mu) chi_nu`, so
     /// `Re tr[H dV_E] = 2 Re sum_{i j} c_E(i) e^{-ik.T_i} P[i, j] e^{ik.T_j} H[nu_j, mu_i]` with
     /// `c_E(i)` the coefficient of the derivative of image function `i` in `d chi_E`.
-    pub fn strain(
+    pub fn strain<R: Real>(
         &self,
         k: [f64; 3],
         directions: &[[[f64; 3]; 3]],
-        matrices: &[Matrix],
-    ) -> Vec<Vec<f64>> {
+        matrices: &[DMatrix<Complex<R>>],
+    ) -> Vec<Vec<R>> {
+        // The geometry (pair sums, phases, levers) is float64 and is rounded once into `R`, where
+        // the contraction with the matrices runs.
+        let round = |z: &Complex64| Complex::new(R::constant(z.re), R::constant(z.im));
         let n = self.function.len();
-        let s = self.phases(k);
-        let mut out = vec![vec![0.; directions.len()]; matrices.len()];
+        let s: Vec<Complex<R>> = self.phases(k).iter().map(round).collect();
+        let mut out = vec![vec![R::ZERO; directions.len()]; matrices.len()];
         if n == 0 {
             return out;
         }
@@ -476,9 +484,10 @@ impl SphereTable {
                 if !used {
                     continue;
                 }
-                let pairs = self.pairs[axis].as_slice();
+                let pairs: Vec<Complex<R>> =
+                    self.pairs[axis].as_slice().iter().map(round).collect();
                 // `x[i] = sum_j P[i, j] s_j H[nu_j, mu_i]`.
-                let x: Vec<Complex64> = (0..n)
+                let x: Vec<Complex<R>> = (0..n)
                     .map(|i| {
                         let column = self.function[i];
                         (0..n)
@@ -487,13 +496,13 @@ impl SphereTable {
                     })
                     .collect();
                 for (d, e) in directions.iter().enumerate() {
-                    let sum: Complex64 = (0..n)
+                    let sum: Complex<R> = (0..n)
                         .map(|i| {
                             let c = -(0..3).map(|b| e[axis][b] * self.lever[i][b]).sum::<f64>();
-                            s[i].conj() * x[i] * c
+                            s[i].conj() * x[i] * R::constant(c)
                         })
                         .sum();
-                    out[m][d] += 2. * sum.re;
+                    out[m][d] += R::constant(2.) * sum.re;
                 }
             }
         }
@@ -515,6 +524,13 @@ impl Default for SphereCache {
 }
 
 impl SphereCache {
+    /// Marks the tables formed as kept only for reuse (`on`) or in use again; the bytes changed.
+    pub(crate) fn set_reclaimable(&mut self, on: bool) -> usize {
+        self.tables.get_mut().map_or(0, |tables| {
+            tables.iter_mut().map(|t| t.set_reclaimable(on)).sum()
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             tables: OnceLock::new(),

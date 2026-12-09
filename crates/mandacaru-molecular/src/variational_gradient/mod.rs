@@ -27,7 +27,11 @@ mod spinor;
 pub use forms::{two_body_forms, Form};
 pub use spinor::{relaxed_spinor_densities, relaxed_spinor_densities_with_bloch_truncation};
 
-use super::{frame::DEGENERACY_TOLERANCE, invalid};
+use super::{
+    frame::degeneracy_tolerance,
+    invalid,
+    real::MolecularReal,
+};
 use mandacaru_math::Result;
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
@@ -35,38 +39,38 @@ use nalgebra::DMatrix;
 /// A one-body density `one` (`P`), an energy-weighted density `weighted` (`W`, the weight of
 /// `-tr[W dS]`) and a two-body density as Coulomb forms (`lambda_k`, `U_k`, `V_k`) over the
 /// orbitals `frame` (`m x r`), every matrix in the raw (non-orthogonal) atomic-orbital basis.
-pub struct FixedDensities {
-    pub one: DMatrix<f64>,
-    pub weighted: DMatrix<f64>,
-    pub frame: DMatrix<f64>,
-    pub two: Vec<Form>,
+pub struct FixedDensities<R: MolecularReal = f64> {
+    pub one: DMatrix<R>,
+    pub weighted: DMatrix<R>,
+    pub frame: DMatrix<R>,
+    pub two: Vec<Form<R>>,
     /// The explicit derivative (three per atom) of the deterministic frame of exactly degenerate
     /// clusters a model cuts: the motion of its lab-frame operators (`frame::frame_response`).
-    pub cluster_frame: Option<Vec<f64>>,
+    pub cluster_frame: Option<Vec<R>>,
 }
 
 /// The spin-summed density matrices over `T = frozen + active` (the `frozen` doubly occupied
 /// orbitals first): `gamma_ii = 2`, `Gamma_ijkl = 4 d_ik d_jl - 2 d_il d_jk` on the frozen block,
 /// the Coulomb (`2 gamma`) and exchange (`-gamma`) blocks between a frozen orbital and the active
 /// density, and the active `gamma`, `Gamma` (`na x na`, `na^4`, row-major) unchanged.
-pub fn extended_rdms(
+pub fn extended_rdms<R: MolecularReal>(
     frozen: usize,
-    active_one: &[f64],
-    active_two: &[f64],
-) -> Result<(Vec<f64>, Vec<f64>)> {
+    active_one: &[R],
+    active_two: &[R],
+) -> Result<(Vec<R>, Vec<R>)> {
     let na = (active_one.len() as f64).sqrt().round() as usize;
     if na * na != active_one.len() || active_two.len() != na.pow(4) {
         return Err(invalid("active density matrices must be na x na and na^4"));
     }
     let t = frozen + na;
-    let mut one = vec![0.; t * t];
-    let mut two = vec![0.; t.pow(4)];
+    let mut one = vec![R::ZERO; t * t];
+    let mut two = vec![R::ZERO; t.pow(4)];
     let at = |p: usize, q: usize, r: usize, s: usize| ((p * t + q) * t + r) * t + s;
     for i in 0..frozen {
-        one[i * t + i] = 2.;
+        one[i * t + i] = R::constant(2.);
         for j in 0..frozen {
-            two[at(i, j, i, j)] += 4.;
-            two[at(i, j, j, i)] -= 2.;
+            two[at(i, j, i, j)] += R::constant(4.);
+            two[at(i, j, j, i)] -= R::constant(2.);
         }
     }
     for q in 0..na {
@@ -75,8 +79,8 @@ pub fn extended_rdms(
             one[(frozen + q) * t + frozen + s] = g;
             for i in 0..frozen {
                 let (q, s) = (frozen + q, frozen + s);
-                two[at(i, q, i, s)] += 2. * g;
-                two[at(q, i, s, i)] += 2. * g;
+                two[at(i, q, i, s)] += R::constant(2.) * g;
+                two[at(q, i, s, i)] += R::constant(2.) * g;
                 two[at(i, q, s, i)] -= g;
                 two[at(q, i, i, s)] -= g;
             }
@@ -95,33 +99,34 @@ pub fn extended_rdms(
 /// natural-orbital frame `R`, the natural occupations `labels` of its orbitals) that the
 /// eigenvector adjoint cannot absorb.
 ///
-/// Between two orbitals whose occupations differ by at least [`DEGENERACY_TOLERANCE`] the frame
+/// Between two orbitals whose occupations differ by at least [`super::frame::DEGENERACY_TOLERANCE`] the frame
 /// must diagonalize the density: every such element counts. Inside a cluster (occupations within
 /// the tolerance) the eigenvectors are not unique, the selector puts them in the deterministic
 /// gauge of `frame::fix_cluster_gauge`, which is not an eigenbasis: its off-diagonal is that
 /// gauge (half the gap of a pair, at most the cluster's width), not an error, and only the part
 /// above the tolerance counts.
-pub(super) fn eigenframe_residual(rotated: &DMatrix<f64>, labels: &[f64]) -> f64 {
-    let mut worst = 0f64;
+pub(super) fn eigenframe_residual<R: MolecularReal>(rotated: &DMatrix<R>, labels: &[R]) -> R {
+    let tolerance = degeneracy_tolerance::<R>();
+    let mut worst = R::ZERO;
     for i in 0..rotated.nrows() {
         for j in 0..rotated.ncols() {
             if i == j {
                 continue;
             }
-            let element = rotated[(i, j)].abs();
-            let allowed = if (labels[i] - labels[j]).abs() < DEGENERACY_TOLERANCE {
-                DEGENERACY_TOLERANCE
+            let element = rotated[(i, j)].mag();
+            let allowed = if (labels[i] - labels[j]).mag() < tolerance {
+                tolerance
             } else {
-                0.
+                R::ZERO
             };
-            worst = worst.max(element - allowed);
+            worst = worst.larger(element - allowed);
         }
     }
     worst
 }
 
 /// The occupation gap below which an active space may not cut between two natural orbitals of
-/// an MP2 selection (above [`DEGENERACY_TOLERANCE`], where the cut is the deterministic frame's).
+/// an MP2 selection (above [`super::frame::DEGENERACY_TOLERANCE`], where the cut is the deterministic frame's).
 ///
 /// Measured on diffuse H2 (`tests/paw_forces_diffuse.rs`, `mp2_cut_scan` with
 /// `MP2_CUT_SCAN_RECONVERGED` set, the energy re-solved at displaced geometries): across a cut of 1.7e-6 or 9.5e-8 the Richardson
@@ -135,9 +140,9 @@ pub const CUT_GAP: f64 = 1e-5;
 
 /// Refuse a local selection whose PNO truncation cuts between a kept and a dropped PNO
 /// eigenvalue that are nearly degenerate (relative gap below `1e-8`).
-pub(super) fn require_resolved_pno(pno_gap: f64) -> Result<()> {
+pub(super) fn require_resolved_pno<R: MolecularReal>(pno_gap: R) -> Result<()> {
     const PNO_CROSSING_GAP: f64 = 1e-8;
-    if pno_gap < PNO_CROSSING_GAP {
+    if pno_gap < R::constant(PNO_CROSSING_GAP) {
         return Err(mandacaru_math::Error::Unsupported(format!(
             "the analytic variational force is refused: a kept PNO eigenvalue and a dropped one \
              coincide to a relative gap of {pno_gap:.2e} (below {PNO_CROSSING_GAP:.0e}), so the \
@@ -149,18 +154,20 @@ pub(super) fn require_resolved_pno(pno_gap: f64) -> Result<()> {
 
 /// Refuse a selection whose cut falls inside a near-degenerate block: two natural orbitals of one
 /// occupation `domains` entry, one active and one deleted (frozen orbitals are not natural
-/// orbitals of the selector), whose occupations differ by at least [`DEGENERACY_TOLERANCE`] and by
+/// orbitals of the selector), whose occupations differ by at least
+/// [`super::frame::DEGENERACY_TOLERANCE`] and by
 /// less than [`CUT_GAP`]. The orbitals of a nearer pair are put in a deterministic frame
 /// (`frame::fix_cluster_gauge`) whose response is the parallel-transport gauge; across a wider gap
 /// the eigenvector response is regular. In between, the selected space is whichever of the pair a
 /// displacement leaves active, and the energy can jump within a finite-difference step.
-pub(super) fn require_resolved_cut(
-    occupations: &[f64],
+pub(super) fn require_resolved_cut<R: MolecularReal>(
+    occupations: &[R],
     domains: &[std::ops::Range<usize>],
     frozen: &[usize],
     active: &[usize],
 ) -> Result<()> {
-    let mut nearest: Option<(f64, usize, usize)> = None;
+    let (lower, upper) = (degeneracy_tolerance::<R>(), R::constant(CUT_GAP));
+    let mut nearest: Option<(R, usize, usize)> = None;
     for domain in domains {
         for i in domain.clone() {
             for j in (i + 1)..domain.end {
@@ -170,8 +177,8 @@ pub(super) fn require_resolved_cut(
                 {
                     continue;
                 }
-                let gap = (occupations[i] - occupations[j]).abs();
-                if (DEGENERACY_TOLERANCE..CUT_GAP).contains(&gap)
+                let gap = (occupations[i] - occupations[j]).mag();
+                if (lower..upper).contains(&gap)
                     && nearest.is_none_or(|(best, _, _)| gap < best)
                 {
                     nearest = Some((gap, i, j));
@@ -186,7 +193,7 @@ pub(super) fn require_resolved_cut(
     Err(mandacaru_math::Error::Unsupported(format!(
         "the analytic variational force is refused: the active space keeps natural orbital {kept} (MP2 \
          occupation {:.9e}) and drops {dropped} ({:.9e}), a gap of {gap:.2e} between the exactly \
-         degenerate pairs (below {DEGENERACY_TOLERANCE:.0e}) and the resolved ones (above \
+         degenerate pairs (below {lower:.0e}) and the resolved ones (above \
          {CUT_GAP:.0e}); a displacement far below a finite-difference or optimizer step can change \
          which of the two stays active, so the energy may jump and the force at the point does not \
          carry over to the next one; choose an active space that keeps both orbitals or neither",
@@ -194,29 +201,30 @@ pub(super) fn require_resolved_cut(
     )))
 }
 
-pub(super) fn sym(x: &DMatrix<f64>) -> DMatrix<f64> {
-    (x + x.transpose()) * 0.5
+pub(super) fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
+    (x + x.transpose()) * R::constant(0.5)
 }
 
-pub(super) struct BoysResponse {
-    pub g_mo: DMatrix<f64>,
-    pub pulay: DMatrix<f64>,
-    pub ao_gradient: Vec<f64>,
+pub(super) struct BoysResponse<R: MolecularReal = f64> {
+    pub g_mo: DMatrix<R>,
+    pub pulay: DMatrix<R>,
+    pub ao_gradient: Vec<R>,
 }
 
 /// Adjoint of Boys localization (`dU_boys / dR` via the `P x P` Boys Hessian, `P = n(n-1)/2`):
 /// given `g_kappa[(i, j)] = dL / d(kappa_{ij})` for `i < j`, returns the MO orbital-response
 /// contribution `g_mo`, the Lowdin `S^{-1/2}` overlap Pulay matrix `pulay` (added to
 /// `densities.weighted`), and the explicit AO dipole-matrix derivative `ao_gradient`.
-pub(super) fn boys_response(
-    integrals: &super::MolecularIntegrals,
-    c_frame: &DMatrix<f64>,
-    centers: &[DMatrix<f64>],
-    rotation: &DMatrix<f64>,
-    position: &[DMatrix<f64>; 3],
+pub(super) fn boys_response<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    c_frame: &DMatrix<R>,
+    centers: &[DMatrix<R>],
+    rotation: &DMatrix<R>,
+    position: &[DMatrix<R>; 3],
     correlated: &[usize],
-    g_kappa: &DMatrix<f64>,
-) -> Result<BoysResponse> {
+    g_kappa: &DMatrix<R>,
+) -> Result<BoysResponse<R>> {
+    let (two, four) = (R::constant(2.), R::constant(4.));
     let m = position[0].nrows();
     let atoms = integrals.geometry.numbers().len();
     let n = correlated.len();
@@ -224,35 +232,35 @@ pub(super) fn boys_response(
         return Ok(BoysResponse {
             g_mo: DMatrix::zeros(m, m),
             pulay: DMatrix::zeros(m, m),
-            ao_gradient: vec![0.; 3 * atoms],
+            ao_gradient: vec![R::ZERO; 3 * atoms],
         });
     }
     let np = n * (n - 1) / 2;
     let mut pairs = Vec::with_capacity(np);
-    let mut rhs = nalgebra::DVector::<f64>::zeros(np);
+    let mut rhs = nalgebra::DVector::<R>::zeros(np);
     for i in 0..n {
         for j in (i + 1)..n {
             rhs[pairs.len()] = g_kappa[(i, j)];
             pairs.push((i, j));
         }
     }
-    if rhs.amax() == 0. {
+    if rhs.amax() == R::ZERO {
         return Ok(BoysResponse {
             g_mo: DMatrix::zeros(m, m),
             pulay: DMatrix::zeros(m, m),
-            ao_gradient: vec![0.; 3 * atoms],
+            ao_gradient: vec![R::ZERO; 3 * atoms],
         });
     }
-    let mut hess = DMatrix::<f64>::zeros(np, np);
+    let mut hess = DMatrix::<R>::zeros(np, np);
     for (col, &(k, l)) in pairs.iter().enumerate() {
-        let mut ek = DMatrix::<f64>::zeros(n, n);
-        ek[(k, l)] = 1.;
-        ek[(l, k)] = -1.;
-        let dl: Vec<DMatrix<f64>> = centers.iter().map(|la| la * &ek - &ek * la).collect();
+        let mut ek = DMatrix::<R>::zeros(n, n);
+        ek[(k, l)] = R::ONE;
+        ek[(l, k)] = -R::ONE;
+        let dl: Vec<DMatrix<R>> = centers.iter().map(|la| la * &ek - &ek * la).collect();
         for (row, &(i, j)) in pairs.iter().enumerate() {
-            let mut val = 0.;
+            let mut val = R::ZERO;
             for (la, dla) in centers.iter().zip(&dl) {
-                val -= 4.
+                val -= four
                     * (dla[(i, j)] * (la[(j, j)] - la[(i, i)])
                         + la[(i, j)] * (dla[(j, j)] - dla[(i, i)]));
             }
@@ -263,22 +271,22 @@ pub(super) fn boys_response(
         .lu()
         .solve(&rhs)
         .ok_or_else(|| invalid("Boys localization Hessian is singular"))?;
-    let mut g_mo = DMatrix::<f64>::zeros(m, m);
-    let mut b_ortho: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
-    let mut b_raw: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let mut g_mo = DMatrix::<R>::zeros(m, m);
+    let mut b_ortho: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let mut b_raw: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     let a_corr = &integrals.lowdin * DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
     let c_corr = DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
-    let mut r_ortho: [DMatrix<f64>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+    let mut r_ortho: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     for axis in 0..3 {
         r_ortho[axis] = c_frame * &position[axis] * c_frame.transpose();
         let la = &centers[axis];
-        let mut m_a = DMatrix::<f64>::zeros(n, n);
+        let mut m_a = DMatrix::<R>::zeros(n, n);
         for (p, &(i, j)) in pairs.iter().enumerate() {
             let zp = z[p];
-            let off = 2. * zp * (la[(j, j)] - la[(i, i)]);
+            let off = two * zp * (la[(j, j)] - la[(i, i)]);
             m_a[(i, j)] += off;
             m_a[(j, i)] += off;
-            let diag = 4. * zp * la[(i, j)];
+            let diag = four * zp * la[(i, j)];
             m_a[(j, j)] += diag;
             m_a[(i, i)] -= diag;
         }
@@ -288,9 +296,9 @@ pub(super) fn boys_response(
         for (ii, &ci) in correlated.iter().enumerate() {
             for (jj, &cj) in correlated.iter().enumerate() {
                 let b = b_a[(ii, jj)];
-                if b != 0. {
+                if b != R::ZERO {
                     for p in 0..m {
-                        g_mo[(p, ci)] += 2. * position[axis][(p, cj)] * b;
+                        g_mo[(p, ci)] += two * position[axis][(p, cj)] * b;
                     }
                 }
             }
@@ -298,9 +306,10 @@ pub(super) fn boys_response(
     }
     // Lowdin S^{-1/2} derivative: 2 sum_a tr((S^{1/2} R_{a,ortho} B_{a,ortho}) d(S^{-1/2})).
     let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * 0.5)?;
-    let root: Vec<f64> = values.iter().map(|x| x.sqrt()).collect();
-    let mut w_mat = DMatrix::<f64>::zeros(m, m);
+    let (values, u) =
+        mandacaru_math::linalg::real_eigen((&s + s.transpose()) * R::constant(0.5))?;
+    let root: Vec<R> = values.iter().map(|x| x.root()).collect();
+    let mut w_mat = DMatrix::<R>::zeros(m, m);
     for axis in 0..3 {
         w_mat += u.transpose() * (&r_ortho[axis] * &b_ortho[axis]) * &u;
     }
@@ -310,22 +319,23 @@ pub(super) fn boys_response(
     });
     let pulay = &u * prime * u.transpose();
     // Explicit AO basis derivative: -2 sum_{mu in A, nu} sum_a B_{a,raw}[mu,nu] sum_g r_a (grad_dir chi_mu) chi_nu dv.
-    let mut ao_gradient = vec![0.; 3 * atoms];
+    // The basis functions and the grid points are float64 geometry tables, rounded once to `R`.
+    let mut ao_gradient = vec![R::ZERO; 3 * atoms];
     let g_pts = integrals.grid.index.points();
-    let dv = integrals.grid.index.dv();
+    let dv = R::constant(integrals.grid.index.dv());
     for start in (0..g_pts).step_by(4096) {
         let size = (g_pts - start).min(4096);
-        let mut chi = DMatrix::<f64>::zeros(size, m);
+        let mut chi = DMatrix::<R>::zeros(size, m);
         for k in 0..size {
             let pt = integrals.grid.point(start + k);
             for mu in 0..m {
-                chi[(k, mu)] = integrals.basis.orbitals[mu].evaluate(pt);
+                chi[(k, mu)] = R::constant(integrals.basis.orbitals[mu].evaluate(pt));
             }
         }
-        let mut r_chi_b: [DMatrix<f64>; 3] = std::array::from_fn(|axis| {
-            let mut weighted = DMatrix::<f64>::zeros(size, m);
+        let mut r_chi_b: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
+            let mut weighted = DMatrix::<R>::zeros(size, m);
             for k in 0..size {
-                let ra = integrals.grid.point(start + k)[axis];
+                let ra = R::constant(integrals.grid.point(start + k)[axis]);
                 for nu in 0..m {
                     weighted[(k, nu)] = chi[(k, nu)] * ra * dv;
                 }
@@ -337,12 +347,12 @@ pub(super) fn boys_response(
             for mu in 0..m {
                 let atom = integrals.basis.orbitals[mu].atom;
                 let grad = integrals.basis.orbitals[mu].gradient(pt);
-                let mut weight_r = 0.;
+                let mut weight_r = R::ZERO;
                 for axis in 0..3 {
                     weight_r += r_chi_b[axis][(k, mu)];
                 }
                 for dir in 0..3 {
-                    ao_gradient[atom * 3 + dir] -= 2. * grad[dir] * weight_r;
+                    ao_gradient[atom * 3 + dir] -= two * R::constant(grad[dir]) * weight_r;
                 }
             }
         }
@@ -356,33 +366,33 @@ pub(super) fn boys_response(
 }
 
 /// The density matrices, frames and labels the analytic gradient consumes.
-pub struct VariationalDensities {
+pub struct VariationalDensities<R: MolecularReal = f64> {
     /// The densities of the explicit derivative at fixed raw-AO coefficients.
-    pub densities: FixedDensities,
+    pub densities: FixedDensities<R>,
     /// `sum gamma h + 1/2 sum Gamma <pq|rs> + E_nn` of the state, rebuilt from the integrals.
-    pub energy: f64,
+    pub energy: R,
     /// The largest `|f_ai|` of the reference (its stationarity) and the CPHF residual.
-    pub stationarity: f64,
-    pub cphf_residual: f64,
+    pub stationarity: R,
+    pub cphf_residual: R,
     /// The pivot-side differential of a truncated double-factorized model's derivative over its
     /// active orbitals (`cholesky_force`), to contract with the grid
     /// ([`super::MolecularIntegrals::pair_action_gradient`]) and add to the explicit derivative of
     /// `densities`; `None` for a dense two-body tensor.
-    pub factorized: Option<super::cholesky_force::PairAction<'static>>,
+    pub factorized: Option<super::cholesky_force::PairAction<'static, R>>,
     /// The complex `2m x 2m` raw-AO density operator of a spinor reference, for the derivative of
     /// its spin-orbit term (the charge channel of `densities` holds the real spin-traced part);
     /// `None` for a collinear reference.
-    pub spin_orbit: Option<DMatrix<mandacaru_math::C64>>,
+    pub spin_orbit: Option<DMatrix<num_complex::Complex<R>>>,
     /// The largest element of the orbital-response density operator of a spinor reference (zero
     /// for a state invariant under orbital rotations, whose force has no response); `None` for a
     /// collinear reference.
-    pub orbital_response: Option<f64>,
+    pub orbital_response: Option<R>,
     /// Explicit AO-basis derivative of the Boys localization dipole matrices (`3 * atoms`), when
     /// a DLPNO-MP2 active space has at least two correlated occupied orbitals of one spin.
-    pub boys_gradient: Option<Vec<f64>>,
+    pub boys_gradient: Option<Vec<R>>,
     /// Explicit nuclear gradient (`3 * atoms`) from a Kohn-Sham reference's orbital response
     /// (`tr(L F_KS^{(x)}[D_0])`), added to the fixed-density gradient.
-    pub kohn_sham_gradient: Option<Vec<f64>>,
+    pub kohn_sham_gradient: Option<Vec<R>>,
 }
 
 /// The truncated leaves of `model` whose derivative the relaxation adds to the dense one: its
@@ -590,22 +600,22 @@ fn closed(
 /// the antisymmetric part of `S^{1/2} dS^{-1/2}`, a function of the overlap derivative alone.
 /// `gradient` holds `G_pq - G_qp` on the cluster pairs (zero elsewhere); the result is the matrix
 /// `M` (raw atomic-orbital basis) of the contribution `sum M_mn dS_mn`.
-pub(super) fn lowdin_gauge(
-    integrals: &super::MolecularIntegrals,
-    v: &DMatrix<f64>,
-    gradient: &DMatrix<f64>,
-) -> Result<DMatrix<f64>> {
+pub(super) fn lowdin_gauge<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    v: &DMatrix<R>,
+    gradient: &DMatrix<R>,
+) -> Result<DMatrix<R>> {
     let m = integrals.m();
     let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * 0.5)?;
+    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * R::constant(0.5))?;
     // Sum_pq G_pq (V^T omega V)_pq = sum_ij B_ij omega_ij, B = V G V^T, in the eigenbasis of S.
     let b = u.transpose() * (v * gradient * v.transpose()) * &u;
-    let root: Vec<f64> = values.iter().map(|x| x.sqrt()).collect();
-    let mut prime = DMatrix::<f64>::zeros(m, m);
+    let root: Vec<R> = values.iter().map(|x| x.root()).collect();
+    let mut prime = DMatrix::<R>::zeros(m, m);
     for i in 0..m {
         for j in 0..m {
             if i != j {
-                prime[(i, j)] = 0.25 * b[(i, j)] * (root[j] - root[i])
+                prime[(i, j)] = R::constant(0.25) * b[(i, j)] * (root[j] - root[i])
                     / (root[i] * root[j] * (root[i] + root[j]));
             }
         }

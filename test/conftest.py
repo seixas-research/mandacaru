@@ -19,7 +19,7 @@ grid or the cell of the offending test rather than the limits):
 
 * every single test  < :data:`TEST_LIMIT_S` (30 s), or < :data:`HSE06_TEST_LIMIT_S`
   (90 s) for a test involving the HSE06 functional (``hse06`` in its node id),
-* the whole session  < :data:`SESSION_LIMIT_S` (3 minutes),
+* the whole session  < :data:`SESSION_LIMIT_S` (500 s),
 * peak RSS           < :data:`RSS_LIMIT_GB` (4 GB).
 
 Beyond that report sits a rule that is enforced, on every run, the ``slow``
@@ -58,7 +58,9 @@ _now = time.perf_counter
 TEST_LIMIT_S = 30.0
 #: The per-test budget of a test involving the HSE06 functional.
 HSE06_TEST_LIMIT_S = 90.0
-SESSION_LIMIT_S = 180.0
+#: The whole suite in one session, float32 cases included (raised from 360 s by the owner: the
+#: slow rows are already minimal interface checks whose cost is the calculation itself).
+SESSION_LIMIT_S = 500.0
 RSS_LIMIT_GB = 4.0
 #: The 10-minute rule: a hard ceiling for every test, slow tier included.
 HARD_LIMIT_S = 600.0

@@ -34,12 +34,19 @@
 //! one-center part, so `tau` is the kinetic energy density of the same smooth orbitals: the two
 //! are one convention, and the ELF combines them without mixing.
 use super::Field;
+use crate::real::MolecularReal;
 use crate::{invalid, MeanField, MolecularIntegrals};
 use mandacaru_basis::RadialMemo;
-use mandacaru_math::{linalg::eigen, product, Buffer, Error, Result, SpatialGrid};
+use mandacaru_math::{
+    linalg::eigen, product, raised_tolerance, Buffer, Error, Result, SpatialGrid,
+};
 use mandacaru_models::spin::SpinRep;
-use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use nalgebra::{ComplexField, DMatrix};
+use num_complex::Complex;
+
+/// The multiples of the rounding unit of the scalar that the occupation tolerances are never
+/// under (float64: the values as entered, whose unit is zero).
+const TOLERANCE_UNITS: u32 = 64;
 
 /// The two quantities of this module, in the names of `volumetric_field`.
 pub const QUANTITIES: [&str; 2] = ["kinetic_energy_density", "elf"];
@@ -61,55 +68,57 @@ pub fn is_kinetic(quantity: &str) -> bool {
 }
 
 /// The weighted orbitals of one spin channel over the raw atomic basis.
-struct Channel {
+struct Channel<R: MolecularReal> {
     /// Spin channels this one stands for: two for a restricted state, one otherwise.
-    multiplicity: f64,
-    weights: Vec<f64>,
+    multiplicity: R,
+    weights: Vec<R>,
     /// `weights.len() x m`, row per orbital; reserved from the `Context` like every array of the
     /// basis dimension.
-    real: Buffer<f64>,
-    imaginary: Buffer<f64>,
+    real: Buffer<R>,
+    imaginary: Buffer<R>,
 }
 
 /// What a channel holds at one point.
 #[derive(Clone, Copy)]
-struct Local {
-    density: f64,
-    gradient: [f64; 3],
-    tau: f64,
+struct Local<R: MolecularReal> {
+    density: R,
+    gradient: [R; 3],
+    tau: R,
 }
 
 /// Spin channels one stored density stands for: two for a restricted state, one otherwise.
-fn spin_multiplicity(reference: &MeanField) -> f64 {
+fn spin_multiplicity<R: MolecularReal>(reference: &MeanField<R>) -> R {
     if reference.densities.len() == 1 {
-        2.
+        R::constant(2.)
     } else {
-        1.
+        R::ONE
     }
 }
 
-fn channel(
-    integrals: &MolecularIntegrals,
-    density: &DMatrix<C64>,
-    multiplicity: f64,
-) -> Result<Channel> {
+fn channel<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    density: &DMatrix<Complex<R>>,
+    multiplicity: R,
+) -> Result<Channel<R>> {
     let m = integrals.m();
     if density.shape() != (m, m) {
         return Err(invalid("the density matrix does not match the basis"));
     }
-    let hermitian = (density + density.adjoint()) * C64::new(0.5, 0.);
+    let hermitian = (density + density.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
     let (values, vectors) = eigen(hermitian)?;
-    if values.iter().any(|&w| w < -NEGATIVE_TOLERANCE) {
+    let negative = raised_tolerance::<R>(NEGATIVE_TOLERANCE, TOLERANCE_UNITS);
+    if values.iter().any(|&w| w < -negative) {
         return Err(invalid(
             "the density matrix is not positive semidefinite, so it has no kinetic energy density",
         ));
     }
-    let kept: Vec<usize> = (0..m).filter(|&i| values[i] > OCCUPATION_FLOOR).collect();
-    let mut real = integrals.context.allocate::<f64>(kept.len() * m)?;
-    let mut imaginary = integrals.context.allocate::<f64>(kept.len() * m)?;
+    let floor = raised_tolerance::<R>(OCCUPATION_FLOOR, TOLERANCE_UNITS);
+    let kept: Vec<usize> = (0..m).filter(|&i| values[i] > floor).collect();
+    let mut real = integrals.context.allocate::<R>(kept.len() * m)?;
+    let mut imaginary = integrals.context.allocate::<R>(kept.len() * m)?;
     for (row, &i) in kept.iter().enumerate() {
         for a in 0..m {
-            let mut sum = C64::default();
+            let mut sum = Complex::<R>::default();
             for p in 0..m {
                 sum += vectors[(p, i)] * integrals.lowdin[(a, p)];
             }
@@ -126,7 +135,10 @@ fn channel(
 }
 
 /// The channels of a collinear state: one density per spin, or one for a restricted state.
-fn channels(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<Vec<Channel>> {
+fn channels<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<Vec<Channel<R>>> {
     if reference.method == SpinRep::Spinor {
         return Err(Error::Unsupported(
             "the kinetic energy density and the ELF of a two-component (ghf or spinor) reference are \
@@ -145,22 +157,23 @@ fn channels(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<Vec
         .collect()
 }
 
-impl Local {
+impl<R: MolecularReal> Local<R> {
     const EMPTY: Self = Self {
-        density: 0.,
-        gradient: [0.; 3],
-        tau: 0.,
+        density: R::ZERO,
+        gradient: [R::ZERO; 3],
+        tau: R::ZERO,
     };
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+fn dot<R: MolecularReal>(a: &[R], b: &[R]) -> R {
+    a.iter().zip(b).map(|(x, y)| *x * *y).sum()
 }
 
-impl Channel {
+impl<R: MolecularReal> Channel<R> {
     /// The channel at a point from the basis values `chi` and the three gradient rows `dchi`
     /// (`[axis * m + a]`).
-    fn at(&self, m: usize, chi: &[f64], dchi: &[f64]) -> Local {
+    fn at(&self, m: usize, chi: &[R], dchi: &[R]) -> Local<R> {
+        let (two, half) = (R::constant(2.), R::constant(0.5));
         let mut local = Local::EMPTY;
         for (i, &w) in self.weights.iter().enumerate() {
             let re = &self.real.as_slice()[i * m..(i + 1) * m];
@@ -170,8 +183,8 @@ impl Channel {
             for axis in 0..3 {
                 let d = &dchi[axis * m..(axis + 1) * m];
                 let (g_re, g_im) = (dot(re, d), dot(im, d));
-                local.gradient[axis] += 2. * w * (psi_re * g_re + psi_im * g_im);
-                local.tau += 0.5 * w * (g_re * g_re + g_im * g_im);
+                local.gradient[axis] += two * w * (psi_re * g_re + psi_im * g_im);
+                local.tau += half * w * (g_re * g_re + g_im * g_im);
             }
         }
         local
@@ -179,33 +192,38 @@ impl Channel {
 }
 
 /// The ELF of the channels at one point.
-fn elf(locals: &[(f64, Local)]) -> f64 {
-    let total: f64 = locals.iter().map(|(mult, l)| mult * l.density).sum();
-    if total < DENSITY_CUTOFF {
-        return 0.;
+fn elf<R: MolecularReal>(locals: &[(R, Local<R>)]) -> R {
+    let total: R = locals.iter().map(|(mult, l)| *mult * l.density).sum();
+    if total < R::constant(DENSITY_CUTOFF) {
+        return R::ZERO;
     }
-    let uniform = 0.3 * (6. * std::f64::consts::PI.powi(2)).powf(2. / 3.);
-    let (mut d, mut d_uniform) = (0., 0.);
+    // The constant of the uniform gas is a float64 table value, rounded once.
+    let uniform = R::constant(0.3 * (6. * std::f64::consts::PI.powi(2)).powf(2. / 3.));
+    let (eight, five_thirds) = (R::constant(8.), R::constant(5. / 3.));
+    let (mut d, mut d_uniform) = (R::ZERO, R::ZERO);
     for (mult, l) in locals {
-        if l.density < CHANNEL_CUTOFF {
+        if l.density < R::constant(CHANNEL_CUTOFF) {
             continue;
         }
-        let weizsaecker = l.gradient.iter().map(|g| g * g).sum::<f64>() / (8. * l.density);
-        d += mult * (l.tau - weizsaecker).max(0.);
-        d_uniform += mult * uniform * l.density.powf(5. / 3.);
+        let weizsaecker = l.gradient.iter().map(|g| *g * *g).sum::<R>() / (eight * l.density);
+        d += *mult * R::larger(l.tau - weizsaecker, R::ZERO);
+        d_uniform += *mult * uniform * ComplexField::powf(l.density, five_thirds);
     }
-    if d_uniform > 0. {
+    if d_uniform > R::ZERO {
         let ratio = d / d_uniform;
-        1. / (1. + ratio * ratio)
+        R::ONE / (R::ONE + ratio * ratio)
     } else {
-        0.
+        R::ZERO
     }
 }
 
 /// `Tr D T` over the spin channels, in Hartree: the kinetic energy of the smooth orbitals from the
 /// matrix the Hamiltonian was built with, which the integral of `tau` approaches as the grid it is
 /// sampled on is refined.
-pub fn kinetic_energy(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<f64> {
+pub fn kinetic_energy<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<f64> {
     if reference.method == SpinRep::Spinor {
         return Err(Error::Unsupported(
             "the kinetic energy of a two-component (ghf or spinor) reference is not built".into(),
@@ -221,16 +239,19 @@ pub fn kinetic_energy(integrals: &MolecularIntegrals, reference: &MeanField) -> 
         .map(|d| {
             multiplicity
                 * (0..m)
-                    .map(|p| (0..m).map(|q| d[(p, q)].re * ortho[(q, p)]).sum::<f64>())
-                    .sum::<f64>()
+                    .map(|p| (0..m).map(|q| d[(p, q)].re * ortho[(q, p)]).sum::<R>())
+                    .sum::<R>()
         })
-        .sum())
+        .sum::<R>()
+        .report())
 }
 
-/// Sample `quantity` ([`QUANTITIES`]) of a collinear mean-field state on the isolated `grid`.
-pub fn sample(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+/// Sample `quantity` ([`QUANTITIES`]) of a collinear mean-field state on the isolated `grid`. The
+/// basis functions and their gradients at a point are float64 values rounded once into the scalar
+/// `R` of the state; the contractions run at `R` and the field is its report.
+pub fn sample<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     grid: &SpatialGrid,
     quantity: &str,
 ) -> Result<Field> {
@@ -246,7 +267,10 @@ pub fn sample(
     let g = grid.index.points();
     let want_elf = quantity == "elf";
     let mut values = ctx.allocate::<f64>(g)?;
-    let per_lane = product(&[4 * m + CHUNK, 8])?;
+    // The basis rows in `R`, and the chunk of the reported field in `f64`.
+    let per_lane = product(&[4 * m, std::mem::size_of::<R>()])?
+        .checked_add(product(&[CHUNK, 8])?)
+        .ok_or(Error::Overflow)?;
     let tasks = g.div_ceil(CHUNK);
     for wave in (0..tasks).step_by(WAVE) {
         let count = WAVE.min(tasks - wave);
@@ -254,19 +278,19 @@ pub fn sample(
             let start = (wave + t) * CHUNK;
             let end = (start + CHUNK).min(g);
             let mut out: Buffer<f64> = ctx.allocate(end - start)?;
-            let mut scratch = ctx.allocate::<f64>(4 * m)?;
+            let mut scratch = ctx.allocate::<R>(4 * m)?;
             let (chi, dchi) = scratch.as_mut_slice().split_at_mut(m);
             let mut memo = RadialMemo::default();
             for (slot, k) in out.as_mut_slice().iter_mut().zip(start..end) {
                 let point = grid.point(k);
                 for (a, orbital) in integrals.basis.orbitals.iter().enumerate() {
-                    chi[a] = orbital.evaluate_with(point, &mut memo);
+                    chi[a] = R::constant(orbital.evaluate_with(point, &mut memo));
                     let gradient = orbital.gradient_with(point, &mut memo);
                     for (axis, value) in gradient.iter().enumerate() {
-                        dchi[axis * m + a] = *value;
+                        dchi[axis * m + a] = R::constant(*value);
                     }
                 }
-                let mut locals = [(0., Local::EMPTY); 2];
+                let mut locals = [(R::ZERO, Local::<R>::EMPTY); 2];
                 for (slot, c) in locals.iter_mut().zip(&channels) {
                     *slot = (c.multiplicity, c.at(m, chi, dchi));
                 }
@@ -274,8 +298,9 @@ pub fn sample(
                 let value = if want_elf {
                     elf(locals)
                 } else {
-                    locals.iter().map(|(mult, l)| mult * l.tau).sum()
-                };
+                    locals.iter().map(|(mult, l)| *mult * l.tau).sum::<R>()
+                }
+                .report();
                 if !value.is_finite() {
                     return Err(invalid("nonfinite kinetic field"));
                 }
@@ -301,12 +326,13 @@ pub fn sample(
     if !want_elf {
         mandacaru_math::finite(&[integral], "field integrals")?;
     }
-    let electrons = reference
+    let electrons = (reference
         .densities
         .iter()
-        .map(|d| (0..integrals.m()).map(|p| d[(p, p)].re).sum::<f64>())
-        .sum::<f64>()
-        * spin_multiplicity(reference);
+        .map(|d| (0..integrals.m()).map(|p| d[(p, p)].re).sum::<R>())
+        .sum::<R>()
+        * spin_multiplicity(reference))
+    .report();
     Ok(Field {
         values,
         integral,

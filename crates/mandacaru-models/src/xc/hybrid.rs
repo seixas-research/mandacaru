@@ -1,4 +1,5 @@
 use super::*;
+use mandacaru_math::Real;
 
 /// Where the hole model's slope has its kink in one spin channel of density `n`: the gradient
 /// contraction `s = |grad n|^2` at which the reduced gradient [`hole_parameters`] starts from,
@@ -7,16 +8,21 @@ use super::*;
 /// rho^2`, a power `8/3` of `n`, and the function returns `[s*, ds*/dn, d2s*/dn2]` (the point
 /// function's channel is above its kink for `s > s*`). `None` where the channel takes no part in
 /// the model (`rho` at or below the floor of 2e-12).
-pub fn hole_kink_gradient(n: f64) -> Option<[f64; 3]> {
-    let rho = 2. * n;
-    if rho <= 2e-12 {
+pub fn hole_kink_gradient<T: Scalar>(n: T) -> Option<[T; 3]> {
+    hole_kink_gradient_as(n)
+}
+/// [`hole_kink_gradient`] in the arithmetic of `T`.
+pub(crate) fn hole_kink_gradient_as<T: Scalar>(n: T) -> Option<[T; 3]> {
+    let rho = T::constant(2.) * n;
+    if rho.re() <= 2e-12 {
         return None;
     }
-    let kink = (3. * PI * PI * rho).powf(2. / 3.) * rho * rho;
+    let kink = (T::constant(3. * PI * PI) * rho).powf(2. / 3.) * rho * rho;
+    let eight_thirds = T::constant(8. / 3.);
     Some([
         kink,
-        8. / 3. * kink / n,
-        8. / 3. * (8. / 3. - 1.) * kink / (n * n),
+        eight_thirds * kink / n,
+        eight_thirds * T::constant(8. / 3. - 1.) * kink / (n * n),
     ])
 }
 
@@ -193,7 +199,7 @@ fn integrate_hole<S: Scalar>(
                 .map(|d| d.re())
                 .zip(fine.d.iter().map(|d| d.re())),
         )
-        .all(|(a, b)| (a - b).abs() <= 1e-12 + 1e-10 * b.abs());
+        .all(|(a, b)| (a - b).abs() <= S::QUADRATURE_ABSOLUTE + S::QUADRATURE_RELATIVE * b.abs());
     if good {
         return Ok(fine);
     }
@@ -266,39 +272,41 @@ pub(super) fn hybrid_eval<S: Scalar>(
 /// `(rho, sigma)` pairs, output per pair `(e, e_rho, e_sigma, e_rho_rho, e_rho_sigma,
 /// e_sigma_sigma)`, zero at `rho <= 1e-12` as in [`exchange_hole_batch`] (forward over forward,
 /// the same expression and quadrature panels).
-pub fn exchange_hole_hessian_batch(
+pub fn exchange_hole_hessian_batch<S: Real + Scalar>(
     ctx: &Context,
-    values: &[f64],
+    values: &[S],
     omega: f64,
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if !omega.is_finite()
             || omega < 0.
             || values.len() % 2 != 0
-            || values.iter().any(|v| !v.is_finite() || *v < 0.)
+            || values
+                .iter()
+                .any(|v| !Real::is_finite_value(*v) || *v < S::ZERO)
         {
             return Err(invalid(
                 "exchange hole requires nonnegative finite density, sigma and screening",
             ));
         }
-        let mut out = ctx.allocate::<f64>(product(&[values.len() / 2, 6])?)?;
+        let mut out = ctx.allocate::<S>(product(&[values.len() / 2, 6])?)?;
         for (x, y) in values
             .chunks_exact(2)
             .zip(out.as_mut_slice().chunks_exact_mut(6))
         {
-            if x[0] > 1e-12 {
-                let rho = Jet::variable(Jet::<f64>::variable(x[0], 0), 0);
-                let sigma = Jet::variable(Jet::<f64>::variable(x[1], 1), 1);
+            if Scalar::re(x[0]) > 1e-12 {
+                let rho = Jet::variable(Jet::<S>::variable(x[0], 0), 0);
+                let sigma = Jet::variable(Jet::<S>::variable(x[1], 1), 1);
                 let e = hole_exchange(rho, sigma, omega)?;
                 y.copy_from_slice(&[
                     e.v.v,
                     e.d[0].v,
                     e.d[1].v,
                     e.d[0].d[0],
-                    0.5 * (e.d[0].d[1] + e.d[1].d[0]),
+                    <S as Scalar>::constant(0.5) * (e.d[0].d[1] + e.d[1].d[0]),
                     e.d[1].d[1],
                 ]);
-                if y.iter().any(|v| !v.is_finite()) {
+                if y.iter().any(|v| !Real::is_finite_value(*v)) {
                     return Err(invalid("nonfinite exchange hole kernel"));
                 }
             }
@@ -337,26 +345,32 @@ pub fn exchange_hole_curve(
 }
 /// Full or short-range unpolarized exchange hole: input (rho,sigma),
 /// output (energy density, d/drho, d/dsigma).
-pub fn exchange_hole_batch(ctx: &Context, values: &[f64], omega: f64) -> Result<Buffer<f64>> {
+pub fn exchange_hole_batch<S: Real + Scalar>(
+    ctx: &Context,
+    values: &[S],
+    omega: f64,
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if !omega.is_finite()
             || omega < 0.
             || values.len() % 2 != 0
-            || values.iter().any(|v| !v.is_finite() || *v < 0.)
+            || values
+                .iter()
+                .any(|v| !Real::is_finite_value(*v) || *v < S::ZERO)
         {
             return Err(invalid(
                 "exchange hole requires nonnegative finite density, sigma and screening",
             ));
         }
-        let mut out = ctx.allocate::<f64>(product(&[values.len() / 2, 3])?)?;
+        let mut out = ctx.allocate::<S>(product(&[values.len() / 2, 3])?)?;
         for (x, y) in values
             .chunks_exact(2)
             .zip(out.as_mut_slice().chunks_exact_mut(3))
         {
-            if x[0] > 1e-12 {
+            if Scalar::re(x[0]) > 1e-12 {
                 let result = hole_exchange(Jet::variable(x[0], 0), Jet::variable(x[1], 1), omega)?;
                 y.copy_from_slice(&[result.v, result.d[0], result.d[1]]);
-                if y.iter().any(|v| !v.is_finite()) {
+                if y.iter().any(|v| !Real::is_finite_value(*v)) {
                     return Err(invalid("nonfinite exchange hole result"));
                 }
             }

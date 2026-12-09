@@ -117,6 +117,28 @@ pub struct Operator<T: Scalar = f64> {
     _memory: Reservation,
 }
 impl<T: Scalar> Operator<T> {
+    /// This operator over the real type `U`, every coefficient (and the rotation frequency, and
+    /// each decomposition group) rounded once into `U`; exact into a type at least as wide.
+    pub fn rounded<U: Scalar>(&self, ctx: &Context) -> Result<Operator<U>> {
+        let terms = self
+            .terms
+            .iter()
+            .map(|t| Term {
+                x: t.x,
+                z: t.z,
+                coefficient: Complex::new(
+                    U::constant(t.coefficient.re.report()),
+                    U::constant(t.coefficient.im.report()),
+                ),
+            })
+            .collect();
+        let mut out = Operator::<U>::from_terms(ctx, self.n, terms)?;
+        for group in &self.decomposition {
+            out.decomposition.push(group.rounded(ctx)?);
+        }
+        out.rotation_frequency = self.rotation_frequency.map(|f| U::constant(f.report()));
+        Ok(out)
+    }
     /// Copy an operator into another calculation's checked allocation budget.
     pub fn copy_into(&self, ctx: &Context) -> Result<Self> {
         let _temporary = ctx.reserve(product(&[self.terms.len(), 128])?)?;
@@ -267,8 +289,9 @@ impl<T: Scalar> Operator<T> {
         if self.n != other.n {
             return Err(invalid("operator register mismatch"));
         }
-        let anticommutes =
-            |a: &Term<T>, b: &Term<T>| ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1;
+        let anticommutes = |a: &Term<T>, b: &Term<T>| {
+            ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1
+        };
         // The pairs that anticommute are the only ones stored: count them first, so the reservation
         // is the memory used and not the product of the two term counts.
         let pairs: usize = self
@@ -1055,8 +1078,8 @@ impl<T: Scalar> Operator<T> {
                         Self::summed(&phased, ket_r),
                     );
                     if psi[c] != Complex::default() {
-                        *sum += lambda[r].conj()
-                            * (Complex::<T>::default() + to_r * (one * psi[c]));
+                        *sum +=
+                            lambda[r].conj() * (Complex::<T>::default() + to_r * (one * psi[c]));
                     }
                     *p = Self::rotated(to_r, to_c, linear, quadratic, psi[r], psi[c]);
                     *l = Self::rotated(to_r, to_c, linear, quadratic, lambda[r], lambda[c]);

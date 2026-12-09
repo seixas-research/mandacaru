@@ -70,7 +70,7 @@ class ProposalModel:
 
 def fit(directory=None, path=None, *, group_by="molecule", fractions=(.25,.5,1.),
         seed=0, folds=None, gnn_epochs=100, mixing=.3, temperature=1.,
-        kinds=("graph",), parallelization=None, resources=None):
+        kinds=("graph",), precision="float64", parallelization=None, resources=None):
     """Train native models, assess disjoint held-out groups, and save the report.
 
     ``kinds`` names the predictors to assess and train: ``"ranker"`` (the
@@ -83,6 +83,12 @@ def fit(directory=None, path=None, *, group_by="molecule", fractions=(.25,.5,1.)
     ``mixing`` is the initial weight of the gradient softmax in the graph
     model's training targets, annealed to zero over the first fifth of the
     training; a trained model draws from its own proposal alone.
+
+    ``precision`` (``"float64"`` or ``"float32"``) is the arithmetic of the
+    training: the recorded observations are rounded once into it, the network,
+    its adjoint, the Adam moments and the ranker's fit run in it, and the model
+    holds its numbers (a ``"float32"`` model stores exactly ``float32``
+    values; either model drives a search of either precision).
 
     Missing or insufficient observations produce an unready model with an
     explicit reason. They are never replaced by generated observations.
@@ -106,7 +112,7 @@ def fit(directory=None, path=None, *, group_by="molecule", fractions=(.25,.5,1.)
     context = native_context(resources, parallelization, takes_layout=True)
     source = context.fit_proposal(
         json.dumps(dict(problems=problems, records=records), allow_nan=False),
-        group_by=group_by, fractions=list(fractions), seed=seed, folds=folds,
+        group_by=group_by, fractions=list(fractions), seed=seed, folds=folds, precision=precision,
         gnn_epochs=gnn_epochs, mixing=mixing, temperature=temperature, kinds=list(kinds))
     model = ProposalModel(source)
     model.save(store / MODEL_FILE if path is None else path)

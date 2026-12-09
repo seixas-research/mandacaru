@@ -27,23 +27,23 @@
 //!   frequencies, `d |G| / d eps_ab = -G_a G_b / |G|`: this term, `nonlocal::strain`, zero without
 //!   rVV10.
 use super::Tensor;
-use crate::invalid;
-use mandacaru_math::Result;
+use crate::{gradient::ordered_sum, invalid};
+use mandacaru_math::{Real, Result};
 
 /// X-1, X-3, X-4, X-5, X-6, `dE/d eps_ab`.
-pub struct Terms {
-    pub jacobian: Tensor<f64>,
-    pub gradient: Tensor<f64>,
-    pub core: Tensor<f64>,
+pub struct Terms<R: Real = f64> {
+    pub jacobian: Tensor<R>,
+    pub gradient: Tensor<R>,
+    pub core: Tensor<R>,
     /// X-5, zero for a functional without `tau`.
-    pub core_kinetic: Tensor<f64>,
+    pub core_kinetic: Tensor<R>,
     /// X-6, zero for a functional without rVV10.
-    pub nonlocal: Tensor<f64>,
+    pub nonlocal: Tensor<R>,
 }
 
 /// X-1: `delta_ab E_xc`.
-pub fn jacobian(energy: f64) -> Tensor<f64> {
-    let mut out = [[0.; 3]; 3];
+pub fn jacobian<R: Real>(energy: R) -> Tensor<R> {
+    let mut out = [[R::ZERO; 3]; 3];
     for (a, row) in out.iter_mut().enumerate() {
         row[a] = energy;
     }
@@ -54,24 +54,24 @@ pub fn jacobian(energy: f64) -> Tensor<f64> {
 /// differentiates: `gradients` and `flux` are `(3 channels, n)` with row `3 s + c` (the two spin
 /// channels of a collinear functional, the four Pauli channels and the rVV10 total density of a
 /// spinor), `None` for the local functional (no gradient, no term).
-pub fn gradient(
-    dv: f64,
+pub fn gradient<R: Real>(
+    dv: R,
     n: usize,
-    gradients: Option<&[f64]>,
-    flux: Option<&[f64]>,
-) -> Result<Tensor<f64>> {
-    let mut out = [[0.; 3]; 3];
+    gradients: Option<&[R]>,
+    flux: Option<&[R]>,
+) -> Result<Tensor<R>> {
+    let mut out = [[R::ZERO; 3]; 3];
     match (gradients, flux) {
         (None, None) => {}
         (Some(g), Some(f)) if n > 0 && g.len() == f.len() && g.len() % (3 * n) == 0 => {
             let channels = g.len() / (3 * n);
             for a in 0..3 {
                 for b in 0..3 {
-                    let mut sum = 0.;
+                    let mut sum = R::ZERO;
                     for s in 0..channels {
                         let grad = &g[(3 * s + a) * n..(3 * s + a + 1) * n];
                         let flow = &f[(3 * s + b) * n..(3 * s + b + 1) * n];
-                        sum += grad.iter().zip(flow).map(|(x, y)| x * y).sum::<f64>();
+                        sum += ordered_sum(grad.iter().zip(flow).map(|(x, y)| *x * *y));
                     }
                     out[a][b] = -dv * sum;
                 }

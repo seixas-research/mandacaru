@@ -1,43 +1,51 @@
+use super::scalar::Scf;
 use super::*;
+use mandacaru_math::pulay::pulay_weights;
+use num_complex::Complex32 as C32;
 
-pub(super) fn pack(c: &Crystal, rho: &[f64], q: &[C64], tau: Option<&[f64]>) -> Vec<C64> {
+pub(super) fn pack<R: Scf>(
+    c: &Crystal<R>,
+    rho: &[R],
+    q: &[Complex<R>],
+    tau: Option<&[R]>,
+) -> Vec<Complex<R>> {
     let n = c.grid.index.points();
     let fields = c.field_channels() * n;
     let end = fields + c.channels;
-    let mut x = vec![C64::default(); end + tau.map_or(0, |t| t.len())];
+    let mut x = vec![Complex::<R>::default(); end + tau.map_or(0, |t| t.len())];
     if c.spinor {
         for (to, &from) in x[..fields].iter_mut().zip(rho) {
-            *to = C64::new(from, 0.);
+            *to = Complex::new(from, R::ZERO);
         }
     } else {
         for k in 0..n {
-            x[k] = C64::new(
+            x[k] = Complex::new(
                 if c.spins == 1 {
                     rho[k]
                 } else {
                     rho[k] + rho[n + k]
                 },
-                0.,
+                R::ZERO,
             );
             if c.spins == 2 {
-                x[n + k] = C64::new(rho[k] - rho[n + k], 0.);
+                x[n + k] = Complex::new(rho[k] - rho[n + k], R::ZERO);
             }
         }
     }
     x[fields..end].copy_from_slice(q);
     if let Some(tau) = tau {
         for (to, &from) in x[end..].iter_mut().zip(tau) {
-            *to = C64::new(from, 0.);
+            *to = Complex::new(from, R::ZERO);
         }
     }
     x
 }
-pub(super) fn unpack(
-    c: &Crystal,
-    x: &[C64],
-    rho: &mut [f64],
-    q: &mut [C64],
-    tau: Option<&mut [f64]>,
+pub(super) fn unpack<R: Scf>(
+    c: &Crystal<R>,
+    x: &[Complex<R>],
+    rho: &mut [R],
+    q: &mut [Complex<R>],
+    tau: Option<&mut [R]>,
 ) {
     let n = c.grid.index.points();
     let fields = c.field_channels() * n;
@@ -46,12 +54,13 @@ pub(super) fn unpack(
             *to = from.re;
         }
     } else {
+        let half = R::constant(0.5);
         for k in 0..n {
             if c.spins == 1 {
                 rho[k] = x[k].re;
             } else {
-                rho[k] = 0.5 * (x[k] + x[n + k]).re;
-                rho[n + k] = 0.5 * (x[k] - x[n + k]).re;
+                rho[k] = half * (x[k] + x[n + k]).re;
+                rho[n + k] = half * (x[k] - x[n + k]).re;
             }
         }
     }
@@ -69,26 +78,29 @@ pub(super) fn unpack(
 /// converges the stalled run in 116 iterations, tripling it in 189, and 1.4 times not within 200.
 pub(super) const MIXER_RESTART: f64 = 4.;
 
-pub(super) struct Mixer {
-    pub(super) history: Vec<(StoredMatrix, StoredMatrix)>,
-    pub(super) gram: Vec<Vec<f64>>,
-    pub(super) spec: Option<Buffer<C64>>,
-    pub(super) spec32: Option<Buffer<num_complex::Complex32>>,
+pub(super) struct Mixer<R: PeriodicReal = f64> {
+    pub(super) history: Vec<(StoredMatrix<R>, StoredMatrix<R>)>,
+    pub(super) gram: Vec<Vec<R>>,
+    pub(super) spec: Option<Buffer<Complex<R>>>,
+    pub(super) spec32: Option<Buffer<C32>>,
     /// `Some(factor)`: start the history again when the residual grows past `factor` times the
     /// smallest squared residual in it. `None` is the plain mixer.
     pub(super) restart: Option<f64>,
 }
-impl Mixer {
+impl<R: Scf> Mixer<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     pub(super) fn next(
         &mut self,
-        c: &Crystal,
-        fft: &mut super::GridFft,
-        input: Vec<C64>,
-        output: Vec<C64>,
+        c: &Crystal<R>,
+        fft: &mut R::Fft,
+        input: Vec<Complex<R>>,
+        output: Vec<Complex<R>>,
         options: &Options,
         warmup: bool,
         unit_from: usize,
-    ) -> Result<Vec<C64>> {
+    ) -> Result<Vec<Complex<R>>> {
         let residual = output
             .iter()
             .zip(&input)
@@ -110,38 +122,35 @@ impl Mixer {
                 .offloads(product(&[input.len(), 16, 2, options.history])?);
             let field_limit = c.grid.index.points() * c.field_channels();
             let channel_limit = field_limit + c.channels;
-            let dv = c.grid.index.dv();
+            let dv = R::constant(c.grid.index.dv());
+            // The metric of the mixer: the grid fields (and the moments past `unit_from`'s
+            // reach) weigh `dv`, the rest of the state one.
+            let weight = |k: usize| {
+                if (k < field_limit || k >= channel_limit) && k < unit_from {
+                    dv
+                } else {
+                    R::ONE
+                }
+            };
             let mut new_row = Vec::with_capacity(self.history.len() + 1);
             for (i, hist) in self.history.iter().enumerate() {
                 let old_r = hist.1.matrix(&c.context)?;
-                let dot: f64 = old_r
-                    .iter()
-                    .zip(residual.iter())
-                    .enumerate()
-                    .map(|(k, (a, b))| {
-                        (a.conj() * b).re
-                            * if (k < field_limit || k >= channel_limit) && k < unit_from {
-                                dv
-                            } else {
-                                1.
-                            }
-                    })
-                    .sum();
+                let dot = running_sum(
+                    old_r
+                        .iter()
+                        .zip(residual.iter())
+                        .enumerate()
+                        .map(|(k, (a, b))| (a.conj() * b).re * weight(k)),
+                );
                 self.gram[i].push(dot);
                 new_row.push(dot);
             }
-            let self_dot: f64 = residual
-                .iter()
-                .enumerate()
-                .map(|(k, a)| {
-                    a.norm_sqr()
-                        * if (k < field_limit || k >= channel_limit) && k < unit_from {
-                            dv
-                        } else {
-                            1.
-                        }
-                })
-                .sum();
+            let self_dot = running_sum(
+                residual
+                    .iter()
+                    .enumerate()
+                    .map(|(k, a)| a.norm_sqr() * weight(k)),
+            );
             new_row.push(self_dot);
             // A residual that has grown past the best one stored means the steps in the history
             // describe a region the iteration has left (an unstable direction of the mixed
@@ -152,8 +161,8 @@ impl Mixer {
                     .iter()
                     .enumerate()
                     .map(|(i, row)| row[i])
-                    .fold(f64::INFINITY, f64::min);
-                if self_dot > factor * smallest {
+                    .fold(R::constant(f64::INFINITY), |a, b| if b < a { b } else { a });
+                if self_dot > R::constant(factor) * smallest {
                     self.history.clear();
                     self.gram.clear();
                     new_row = vec![self_dot];
@@ -162,101 +171,79 @@ impl Mixer {
             self.gram.push(new_row);
 
             self.history.push((
-                StoredMatrix::new(&c.context, Matrix::from_vec(input.len(), 1, input), archive)?,
                 StoredMatrix::new(
                     &c.context,
-                    Matrix::from_vec(residual.len(), 1, residual),
+                    DMatrix::from_vec(input.len(), 1, input),
+                    archive,
+                )?,
+                StoredMatrix::new(
+                    &c.context,
+                    DMatrix::from_vec(residual.len(), 1, residual),
                     archive,
                 )?,
             ));
             let h = self.history.len();
-            let mut b = DMatrix::<f64>::zeros(h + 1, h + 1);
-            for i in 0..h {
-                for j in 0..h {
-                    b[(i, j)] = self.gram[i][j];
-                }
-                b[(i, h)] = -1.;
-                b[(h, i)] = -1.;
-            }
-            let mut rhs = DVector::zeros(h + 1);
-            rhs[h] = -1.;
-            let alpha = b
-                .lu()
-                .solve(&rhs)
-                .filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e12));
-            let mut x = vec![C64::default(); output.len()];
+            let gram = DMatrix::from_fn(h, h, |i, j| self.gram[i][j]);
+            let alpha = pulay_weights(&gram, R::PULAY_MINIMUM_NORM, R::PULAY_TRUNCATION, |w| {
+                minimizes(&gram, w, R::PULAY_MARGIN)
+            });
+            let mut x = vec![Complex::<R>::default(); output.len()];
             let mut r = x.clone();
             for i in 0..h {
                 let a = alpha
                     .as_ref()
-                    .map_or(if i == h - 1 { 1. } else { 0. }, |a| a[i]);
+                    .map_or(if i == h - 1 { R::ONE } else { R::ZERO }, |a| a[i]);
                 let input = self.history[i].0.matrix(&c.context)?;
                 let residual = self.history[i].1.matrix(&c.context)?;
                 for k in 0..x.len() {
-                    x[k] += a * input[k];
-                    r[k] += a * residual[k];
+                    x[k] += input[k].scale(a);
+                    r[k] += residual[k].scale(a);
                 }
             }
             (x, r)
         };
         let n = c.grid.index.points();
-        match fft {
-            super::GridFft::Float64(fft) => {
-                let spec = match self.spec.as_mut() {
-                    Some(b) if b.as_slice().len() == n => b,
-                    _ => self.spec.insert(c.context.allocate::<C64>(n)?),
-                };
-                spec.as_mut_slice().copy_from_slice(&r[..n]);
-                fft.transform(spec.as_mut_slice(), false)?;
-                for k in 0..n {
-                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
-                }
-                fft.transform(spec.as_mut_slice(), true)?;
-                for (k, r) in r.iter_mut().enumerate().take(n) {
-                    *r = C64::new(spec.as_slice()[k].re, 0.);
-                }
-            }
-            super::GridFft::Float32(fft) => {
-                let spec = match self.spec32.as_mut() {
-                    Some(b) if b.as_slice().len() == n => b,
-                    _ => self
-                        .spec32
-                        .insert(c.context.allocate::<num_complex::Complex32>(n)?),
-                };
-                for (dst, &src) in spec.as_mut_slice().iter_mut().zip(&r[..n]) {
-                    *dst = num_complex::Complex32::new(src.re as f32, src.im as f32);
-                }
-                fft.transform(spec.as_mut_slice(), false)?;
-                for k in 0..n {
-                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k] as f32;
-                }
-                fft.transform(spec.as_mut_slice(), true)?;
-                for (k, r) in r.iter_mut().enumerate().take(n) {
-                    *r = C64::new(f64::from(spec.as_slice()[k].re), 0.);
-                }
-            }
-        }
+        R::kerker(c, fft, &mut self.spec, &mut self.spec32, &mut r)?;
+        let mixing = R::constant(options.mixing);
         let spin_beta = options.spin_mixing.unwrap_or(options.mixing);
         if c.spins == 2 && (spin_beta - options.mixing).abs() > 1e-12 {
+            let spin_beta = R::constant(spin_beta);
             for (x_val, r_val) in x[..n].iter_mut().zip(&r[..n]) {
-                *x_val += options.mixing * r_val;
+                *x_val += r_val.scale(mixing);
             }
             for (x_val, r_val) in x[n..2 * n].iter_mut().zip(&r[n..2 * n]) {
-                *x_val += spin_beta * r_val;
+                *x_val += r_val.scale(spin_beta);
             }
             for (x_val, r_val) in x[2 * n..].iter_mut().zip(&r[2 * n..]) {
-                *x_val += options.mixing * r_val;
+                *x_val += r_val.scale(mixing);
             }
         } else {
             for (x_val, r_val) in x.iter_mut().zip(&r) {
-                *x_val += options.mixing * r_val;
+                *x_val += r_val.scale(mixing);
             }
         }
-        if x.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
+        if x.iter()
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
+        {
             return Err(mandacaru_math::Error::Kernel(
                 "nonfinite periodic density mixing".into(),
             ));
         }
         Ok(x)
     }
+}
+
+/// Whether the Pulay weights `w` of the Gram matrix `gram` minimize the extrapolated residual
+/// `w B w`, the one thing a valid solve must do: the weights that pick the smallest stored
+/// residual alone are admissible, so the minimum cannot exceed `min_i B_ii`, and a solve that
+/// returns more (beyond the relative `margin`, the rounding of the equality case) did not
+/// minimize anything. The molecular driver asks the same of its solve, from the stored matrices.
+fn minimizes<R: Scf>(gram: &DMatrix<R>, w: &[R], margin: R) -> bool {
+    let n = w.len();
+    let combined =
+        running_sum((0..n).map(|i| w[i] * running_sum((0..n).map(|j| gram[(i, j)] * w[j]))));
+    let smallest = (0..n)
+        .map(|i| gram[(i, i)])
+        .fold(R::constant(f64::INFINITY), |a, b| if b < a { b } else { a });
+    combined <= smallest * (R::ONE + margin)
 }

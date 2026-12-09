@@ -79,6 +79,17 @@ pub struct ProjectionTable {
 }
 
 impl ProjectionTable {
+    /// Marks every block as kept only for reuse (`on`) or in use again; the bytes whose mark
+    /// changed ([`Buffer::set_reclaimable`]).
+    fn set_reclaimable(&mut self, on: bool) -> usize {
+        self.groups
+            .iter_mut()
+            .flat_map(|group| group.shells.iter_mut())
+            .flat_map(|shell| shell.blocks.iter_mut().flatten())
+            .map(|block| block.set_reclaimable(on))
+            .sum()
+    }
+
     /// Forms the blocks of the value (`derivatives` contains `None`) and of the derivative along
     /// each listed axis. Projectors of one atom with the same cutoff share one sphere.
     pub fn new(
@@ -424,6 +435,19 @@ impl Default for SetupTables {
 }
 
 impl SetupTables {
+    /// Marks the memory of every table formed as kept only for reuse (`on`, see
+    /// [`mandacaru_math::Reclaim`]) or as in use again, and returns the bytes whose mark
+    /// changed. Needs the only handle on the tables: a table another holder reads is not this
+    /// one's to give back.
+    pub(crate) fn set_reclaimable(&mut self, on: bool) -> usize {
+        let scalar = self.scalar.get_mut().map_or(0, |t| t.set_reclaimable(on));
+        let spin_orbit = self
+            .spin_orbit
+            .get_mut()
+            .map_or(0, |t| t.set_reclaimable(on));
+        scalar + spin_orbit + self.spheres.set_reclaimable(on)
+    }
+
     pub fn new() -> Self {
         Self {
             scalar: OnceLock::new(),
@@ -588,7 +612,9 @@ mod tests {
     use super::*;
     use crate::setup::shells::{Radial, Shell};
     use mandacaru_math::Reservation;
-    use mandacaru_transport::{Channel, InProcess, InProcessRank, Traffic, Transport};
+    use mandacaru_transport::{
+        Channel, Dtype, InProcess, InProcessRank, Payload, Traffic, Transport, WireMut, WireRef,
+    };
     use std::cell::RefCell;
     use std::sync::Arc;
 
@@ -627,27 +653,27 @@ mod tests {
         fn traffic(&self) -> Traffic {
             self.inner.traffic()
         }
-        fn broadcast(&self, root: usize, data: &mut [f64]) -> Result<()> {
+        fn broadcast_wire(&self, root: usize, data: WireMut<'_>) -> Result<()> {
             self.squeeze()?;
-            self.inner.broadcast(root, data)
+            self.inner.broadcast_wire(root, data)
         }
-        fn all_gather(&self, local: &[f64]) -> Result<Vec<Vec<f64>>> {
+        fn all_gather_wire(&self, local: WireRef<'_>) -> Result<Vec<Payload>> {
             self.squeeze()?;
-            self.inner.all_gather(local)
+            self.inner.all_gather_wire(local)
         }
-        fn send_on(&self, to: usize, channel: Channel, data: &[f64]) -> Result<()> {
+        fn send_on(&self, to: usize, channel: Channel, data: WireRef<'_>) -> Result<()> {
             self.inner.send_on(to, channel, data)
         }
-        fn receive_on(&self, from: usize, channel: Channel) -> Result<Vec<f64>> {
-            self.inner.receive_on(from, channel)
+        fn receive_on(&self, from: usize, channel: Channel, dtype: Dtype) -> Result<Payload> {
+            self.inner.receive_on(from, channel, dtype)
         }
         fn sendrecv_on(
             &self,
             to: usize,
             from: usize,
             channel: Channel,
-            data: &[f64],
-        ) -> Result<Vec<f64>> {
+            data: WireRef<'_>,
+        ) -> Result<Payload> {
             self.inner.sendrecv_on(to, from, channel, data)
         }
     }

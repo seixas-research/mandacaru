@@ -281,8 +281,8 @@ fn the_float32_solvers_agree_with_the_float64_ones_to_float32_precision() {
     let a = response_like(120, 7, 0.02);
     let (exact, _) = real_eigen(a.clone()).unwrap();
     let narrow = a.map(|v| v as f32);
-    let mut options = Options::<f32>::new(6);
-    options.tolerance = 1e-4;
+    // The default options of the type: its tolerance is one the float32 residual can reach.
+    let options = Options::<f32>::new(6);
     let roots = lowest(&Dense32(narrow.clone()), &options).unwrap();
     assert!(roots.converged);
     for k in 0..6 {
@@ -318,8 +318,7 @@ fn the_float32_solvers_agree_with_the_float64_ones_to_float32_precision() {
         sum: sum.map(|v| v as f32),
         difference: difference.map(|v| v as f32),
     };
-    let mut options = Options::<f32>::new(3);
-    options.tolerance = 1e-4;
+    let options = Options::<f32>::new(3);
     let paired = lowest_paired(&pair, &options).unwrap();
     assert!(paired.converged);
     let root = symmetric_root(&difference);

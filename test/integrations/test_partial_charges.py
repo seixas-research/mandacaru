@@ -86,7 +86,7 @@ def test_spin_orbit_ghf_and_vqe_partial_charges_on_hbr():
     hbr.center()
     basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
     for method in ("ghf", "vqe"):
-        hbr.calc = Mandacaru(method=method, basis=basis_fr, grid_spacing=0.35)
+        hbr.calc = Mandacaru(method=method, basis=basis_fr, grid_spacing=0.5)
         hbr.get_potential_energy()
         for pm in ("bader", "hirshfeld", "voronoi"):
             q = hbr.calc.get_partial_charges(pm)

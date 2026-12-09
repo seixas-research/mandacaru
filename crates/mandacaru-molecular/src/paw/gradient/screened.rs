@@ -13,21 +13,25 @@ use super::{
     compensation::{self, Channel, Moments},
     projections, Contribution, Response,
 };
-use crate::MolecularIntegrals;
+use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_math::{Buffer, Result};
 use mandacaru_paw::screened_atom::ScreenedAtom;
 use nalgebra::{DMatrix, DVector};
 use std::sync::Arc;
 
-pub struct HybridResponse<'a> {
-    parent: &'a Response<'a>,
-    fraction: f64,
+/// The screened exchange's tables (the one-center tensor, the short-range potential, the
+/// polarization functional of the spheres) are the setup's float64 atoms; the sphere densities
+/// the polarization functional takes are formed in the calculation's scalar and widened exactly
+/// into it, its Fock matrices rounded once on the way out.
+pub struct HybridResponse<'a, R: MolecularReal = f64> {
+    parent: &'a Response<'a, R>,
+    fraction: R,
     spin_resolved: bool,
     atoms: Arc<Vec<ScreenedAtom>>,
-    channels: Vec<Channel<'a>>,
-    moments: Moments,
+    channels: Vec<Channel<'a, R>>,
+    moments: Moments<R>,
 }
-impl<'a> Response<'a> {
+impl<'a, R: MolecularReal> Response<'a, R> {
     /// The terms of the screened exchange at `omega` with exchange `fraction`;
     /// `spin_resolved` is a state of two spin channels (it has the polarization).
     pub fn hybrid(
@@ -35,8 +39,9 @@ impl<'a> Response<'a> {
         omega: f64,
         fraction: f64,
         spin_resolved: bool,
-    ) -> Result<HybridResponse<'a>> {
-        let integrals: &MolecularIntegrals = self.integrals;
+    ) -> Result<HybridResponse<'a, R>> {
+        let fraction = R::constant(fraction);
+        let integrals: &MolecularIntegrals<R> = self.integrals;
         let atoms = self.setup.screened_atoms(&integrals.context, omega)?;
         let channels = compensation::screened_channels(self.setup, integrals, omega)?;
         // Screened channels: their U and ionic terms are recomputed under erfc(omega r)/r;
@@ -59,14 +64,14 @@ impl<'a> Response<'a> {
         })
     }
 }
-impl HybridResponse<'_> {
+impl<R: MolecularReal> HybridResponse<'_, R> {
     /// `fraction` times the compensation part of the screened exchange action
     /// on every occupied orbital (`nocc * n` values).
-    pub fn exchange_action(&self) -> Result<Buffer<f64>> {
+    pub fn exchange_action(&self) -> Result<Buffer<R>> {
         let (integrals, occupied) = (self.parent.integrals, self.parent.occupied);
         let n = integrals.grid.index.points();
-        let mut out = integrals.context.allocate::<f64>(occupied.len() * n)?;
-        let mut scratch = integrals.context.allocate::<f64>(n)?;
+        let mut out = integrals.context.allocate::<R>(occupied.len() * n)?;
+        let mut scratch = integrals.context.allocate::<R>(n)?;
         compensation::grid_actions(
             integrals,
             &self.channels,
@@ -83,12 +88,12 @@ impl HybridResponse<'_> {
     }
     /// Every part of the screened exchange that the caller does not contract on
     /// the grid orbitals. All are `fraction` times the exchange form.
-    pub fn contributions(&self) -> Result<Vec<Contribution>> {
+    pub fn contributions(&self) -> Result<Vec<Contribution<R>>> {
         let parent = self.parent;
         let (setup, integrals, occupied) = (parent.setup, parent.integrals, parent.occupied);
         let (nocc, n, fraction) = (occupied.len(), integrals.grid.index.points(), self.fraction);
         let samples = projections::derivative_samples(setup, integrals)?;
-        let scaled = |mut values: Vec<f64>| {
+        let scaled = |mut values: Vec<R>| {
             for v in &mut values {
                 *v *= fraction;
             }
@@ -127,7 +132,7 @@ impl HybridResponse<'_> {
                 integrals,
                 &self.channels,
                 |a, k| {
-                    let mut sum = 0.;
+                    let mut sum = R::ZERO;
                     for i in 0..nocc {
                         for j in 0..nocc {
                             if occupied[i].spin == occupied[j].spin {
@@ -144,16 +149,18 @@ impl HybridResponse<'_> {
         });
         // The frozen short-range semilocal exchange of the spheres, linear in
         // the spheres' density: `-fraction f P^T V P`.
-        let one_body: Vec<Vec<DVector<f64>>> = setup
+        let one_body: Vec<Vec<DVector<R>>> = setup
             .atoms
             .iter()
             .enumerate()
             .map(|(a, &s)| {
-                let v = (&self.atoms[s].v + self.atoms[s].v.transpose()) * 0.5;
+                let v = ((&self.atoms[s].v + self.atoms[s].v.transpose()) * 0.5).map(R::constant);
                 occupied
                     .iter()
                     .enumerate()
-                    .map(|(o, orbital)| &v * &parent.projected[a][o] * (-2. * orbital.weight))
+                    .map(|(o, orbital)| {
+                        &v * &parent.projected[a][o] * (R::constant(-2.) * orbital.weight)
+                    })
                     .collect()
             })
             .collect();
@@ -174,30 +181,31 @@ impl HybridResponse<'_> {
     /// The force from `-fraction` times the spheres' polarization energy: its
     /// derivative with respect to a sphere's spin density, `up` and `down` in
     /// the projector layout, times the density's dependence on the projections.
-    fn polarization(&self, samples: &[[DMatrix<f64>; 3]]) -> Result<Vec<f64>> {
+    fn polarization(&self, samples: &[[DMatrix<R>; 3]]) -> Result<Vec<R>> {
         let parent = self.parent;
         let (setup, integrals, occupied) = (parent.setup, parent.integrals, parent.occupied);
-        let mut pi: Vec<Vec<DVector<f64>>> = Vec::new();
+        let mut pi: Vec<Vec<DVector<R>>> = Vec::new();
         for (a, &s) in setup.atoms.iter().enumerate() {
             let p = setup.species_terms[s].projectors.len();
-            let mut density = [DMatrix::<f64>::zeros(p, p), DMatrix::<f64>::zeros(p, p)];
+            let mut density = [DMatrix::<R>::zeros(p, p), DMatrix::<R>::zeros(p, p)];
             for (o, orbital) in occupied.iter().enumerate() {
                 let x = &parent.projected[a][o];
                 density[orbital.spin] += x * x.transpose() * orbital.weight;
             }
-            let terms = self.atoms[s].polarization.evaluate(
-                &integrals.context,
-                &density[0],
-                &density[1],
-            )?;
+            let wide = density.each_ref().map(|d| d.map(|v| v.report()));
+            let terms =
+                self.atoms[s]
+                    .polarization
+                    .evaluate(&integrals.context, &wide[0], &wide[1])?;
             let fock = [terms.up, terms.down];
             pi.push(
                 occupied
                     .iter()
                     .enumerate()
                     .map(|(o, orbital)| {
-                        let f = (&fock[orbital.spin] + fock[orbital.spin].transpose()) * 0.5;
-                        &f * &parent.projected[a][o] * (-2. * orbital.weight)
+                        let f = ((&fock[orbital.spin] + fock[orbital.spin].transpose()) * 0.5)
+                            .map(R::constant);
+                        &f * &parent.projected[a][o] * (R::constant(-2.) * orbital.weight)
                     })
                     .collect(),
             );

@@ -130,7 +130,10 @@ fn units_of(count: usize) -> Vec<f64> {
 
 #[test]
 fn a_reduction_over_no_units_or_the_wrong_shape_raises() {
-    assert!(matches!(tree_sum(0, LEN, &[]), Err(Error::Invalid(_))));
+    assert!(matches!(
+        tree_sum::<f64>(0, LEN, &[]),
+        Err(Error::Invalid(_))
+    ));
     assert!(matches!(
         tree_sum(2, LEN, &[0.0; 5]),
         Err(Error::Invalid(_))

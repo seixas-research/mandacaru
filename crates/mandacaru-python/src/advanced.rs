@@ -1,7 +1,5 @@
 //! Thin boundaries for native dynamics and correlation.
-use super::quantum::{
-    input_state, parse_precision, reported, state_array, AnyComplex, AnyState, Input,
-};
+use super::quantum::{input_state, parse_precision, state_array, AnyComplex, AnyState, Input};
 use super::{array, copy, error};
 use mandacaru_algebra::Scalar;
 use mandacaru_math::{storage::Precision, Context, Real, C64};
@@ -514,8 +512,10 @@ impl PyPropagator {
         }
     }
 }
-/// The QPE of a Pauli operator at the precision of `state` (a float32 call rounds the operator
-/// and the window once and does every step in float32).
+/// The QPE of a Pauli operator on `state`, at the precision of `state`. The operator and the
+/// window are the 64-bit numbers of the caller, rounded once into the precision of the state;
+/// the dense diagonalization of a small system, the phases, the transform and the matrix-free
+/// route of a larger one run in it (`dynamics::qpe`).
 pub fn qpe<'py>(
     py: Python<'py>,
     operator: &super::quantum::PyOperator,
@@ -527,8 +527,7 @@ pub fn qpe<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     fn run<'py, T: Scalar + numpy::Element>(
         py: Python<'py>,
-        context: &Context,
-        operator: &mandacaru_algebra::Operator<T>,
+        operator: &super::quantum::PyOperator,
         values: &[Complex<T>],
         evaluation_qubits: usize,
         window: [f64; 2],
@@ -540,11 +539,11 @@ pub fn qpe<'py>(
         let out = py
             .detach(|| {
                 dynamics::qpe(
-                    context,
-                    operator,
+                    &operator.context,
+                    &operator.inner,
                     values,
                     evaluation_qubits,
-                    [T::constant(window[0]), T::constant(window[1])],
+                    window,
                     keep,
                 )
             })
@@ -563,52 +562,21 @@ pub fn qpe<'py>(
         } else {
             result.set_item("amplitudes", py.None())?;
         }
-        result.set_item(
-            "exact_energies",
-            out.exact_energies.as_deref().map(reported),
-        )?;
-        result.set_item("overlaps", out.overlaps.as_deref().map(reported))?;
+        for (key, values) in [
+            ("exact_energies", out.exact_energies),
+            ("overlaps", out.overlaps),
+        ] {
+            match values {
+                Some(values) => result.set_item(key, array(py, &[values.len()], values)?)?,
+                None => result.set_item(key, py.None())?,
+            }
+        }
         Ok(result)
     }
     let input = input_state(&operator.context, precision, state)?;
     match &input {
-        Input::Float64(values, _) => run(
-            py,
-            &operator.context,
-            &operator.inner,
-            values,
-            evaluation_qubits,
-            window,
-            keep,
-        ),
-        Input::Float32(values, _) => {
-            let terms: Vec<(String, Complex<f32>)> = operator
-                .inner
-                .labels()
-                .into_iter()
-                .map(|(label, c)| {
-                    (
-                        label,
-                        Complex::new(<f32 as Real>::constant(c.re), <f32 as Real>::constant(c.im)),
-                    )
-                })
-                .collect();
-            let rounded = mandacaru_algebra::Operator::<f32>::new(
-                &operator.context,
-                operator.inner.n,
-                &terms,
-            )
-            .map_err(error)?;
-            run(
-                py,
-                &operator.context,
-                &rounded,
-                values,
-                evaluation_qubits,
-                window,
-                keep,
-            )
-        }
+        Input::Float64(values, _) => run(py, operator, values, evaluation_qubits, window, keep),
+        Input::Float32(values, _) => run(py, operator, values, evaluation_qubits, window, keep),
     }
 }
 pub fn mp2_result<'py>(

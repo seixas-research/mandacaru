@@ -1,6 +1,6 @@
 //! Restricted and collinear unrestricted Kohn–Sham with native XC and Poisson.
-use super::integrals::GridPoisson;
-use super::terms::HartreeSolver;
+use super::real::MolecularReal;
+use super::terms::{Hartree, HartreeSolver};
 use super::{
     invalid, occupation,
     scf::{self, Candidate, Diis, Iteration},
@@ -9,17 +9,18 @@ use super::{
 use mandacaru_math::fft::Poisson;
 use mandacaru_math::storage::{RealSamples, Rows, SampleBlocks};
 use mandacaru_math::{gemm, gemm::MatrixMut, gemm::MatrixRef};
-use mandacaru_math::{product, Buffer, Level, Result, C64};
+use mandacaru_math::{product, Buffer, Level, Result};
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::xc;
 use mandacaru_models::{hubbard_request::check_scope, hubbard_request::Use};
 use nalgebra::DMatrix;
-type Matrix = DMatrix<C64>;
+use num_complex::Complex;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// One lane of [`sample_blocks`]: its own block reader and `work` numbers of scratch.
-struct BlockLane<'a> {
-    reader: SampleBlocks<'a>,
-    work: Buffer<f64>,
+struct BlockLane<'a, R: MolecularReal> {
+    reader: SampleBlocks<'a, R>,
+    work: Buffer<R>,
 }
 
 /// `task(phi, stride, start, count, work)` on every block of the orthonormal orbital samples, the
@@ -29,11 +30,11 @@ struct BlockLane<'a> {
 /// gets the numbers of the serial loop over the blocks, at any lane count. `held` is the bytes
 /// of one result: the lanes are cut by the free memory, and the window of results in flight (four
 /// per lane at most) is reserved before the first block is read.
-pub(crate) fn sample_blocks<T: Send>(
-    integrals: &MolecularIntegrals,
+pub(crate) fn sample_blocks<R: MolecularReal, T: Send>(
+    integrals: &MolecularIntegrals<R>,
     work: usize,
     held: usize,
-    task: impl Fn(&[f64], usize, usize, usize, &mut [f64]) -> Result<T> + Sync,
+    task: impl Fn(&[R], usize, usize, usize, &mut [R]) -> Result<T> + Sync,
     mut consume: impl FnMut(usize, T) -> Result<()>,
 ) -> Result<()> {
     let (ctx, m, n) = (
@@ -54,8 +55,8 @@ pub(crate) fn sample_blocks<T: Send>(
     let mut states = (0..lanes)
         .map(|_| {
             Ok(BlockLane {
-                reader: SampleBlocks::new(ctx, samples, m, n)?,
-                work: ctx.allocate::<f64>(work)?,
+                reader: SampleBlocks::<R>::new_in(ctx, samples, m, n)?,
+                work: ctx.allocate::<R>(work)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -87,15 +88,15 @@ pub(crate) fn sample_blocks<T: Send>(
 /// [`grid_densities`] of float32 orbital samples: the contraction of the density matrix with the
 /// orbitals of every point tile and the sum over the orbitals run in float32 on the stored rows
 /// themselves (no float64 block is widened); only the densities handed back are float64 numbers.
-fn grid_densities_f32(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+fn grid_densities_f32<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
     samples: &[f32],
-) -> Result<Buffer<f64>> {
+) -> Result<Buffer<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
     let n = integrals.grid.index.points();
-    let mut rho = ctx.allocate::<f64>(2 * n)?;
+    let mut rho = ctx.allocate::<R>(2 * n)?;
     let block = n.min(SampleBlocks::BLOCK);
     let blocks = n.div_ceil(block);
     let tile = 256.min(block);
@@ -103,7 +104,7 @@ fn grid_densities_f32(
     for (spin, matrix) in d.iter().enumerate() {
         for b in 0..m {
             for a in 0..m {
-                density.as_mut_slice()[spin * m * m + a + b * m] = matrix[(a, b)].re as f32;
+                density.as_mut_slice()[spin * m * m + a + b * m] = matrix[(a, b)].re.widen() as f32;
             }
         }
     }
@@ -170,7 +171,7 @@ fn grid_densities_f32(
             let (start, count) = ((first + t) * block, values.len() / spins);
             for s in 0..spins {
                 for (k, &value) in values[s * count..(s + 1) * count].iter().enumerate() {
-                    rho.as_mut_slice()[s * n + start + k] = f64::from(value);
+                    rho.as_mut_slice()[s * n + start + k] = R::constant(f64::from(value));
                 }
             }
             if spins == 1 {
@@ -182,20 +183,23 @@ fn grid_densities_f32(
     Ok(rho)
 }
 
-pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Result<Buffer<f64>> {
+pub(super) fn grid_densities<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[DMatrix<Complex<R>>],
+) -> Result<Buffer<R>> {
     if let Rows::Float32(samples) = integrals.orthonormal_samples.rows() {
         return grid_densities_f32(integrals, d, samples);
     }
     let m = integrals.m();
     let n = integrals.grid.index.points();
-    let mut rho = integrals.context.allocate::<f64>(2 * n)?;
-    let block = n.min(SampleBlocks::BLOCK);
+    let mut rho = integrals.context.allocate::<R>(2 * n)?;
+    let block = n.min(SampleBlocks::<f64>::BLOCK);
     // A small point tile bounds the extra workspace while allowing a BLAS
     // contraction of the density matrix with all orbitals in that tile.
     let tile = 256.min(block);
     let mut density = integrals
         .context
-        .allocate::<f64>(product(&[m, m, d.len()])?)?;
+        .allocate::<R>(product(&[m, m, d.len()])?)?;
     for (spin, matrix) in d.iter().enumerate() {
         for b in 0..m {
             for a in 0..m {
@@ -211,7 +215,7 @@ pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Re
         product(&[tile, m])?,
         product(&[spins, block, 8])?,
         |phi, w, _, count, contracted| {
-            let mut values = vec![0.; spins * count];
+            let mut values = vec![R::ZERO; spins * count];
             for s in 0..spins {
                 let matrix = &density.as_slice()[s * m * m..(s + 1) * m * m];
                 for offset in (0..count).step_by(tile) {
@@ -235,15 +239,16 @@ pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Re
                             columns: m,
                             leading: tile,
                         },
-                        1.,
-                        0.,
+                        R::ONE,
+                        R::ZERO,
                     )?;
                     for i in 0..width {
                         let value = (0..m)
                             .map(|a| phi[a * w + offset + i] * contracted[a * tile + i])
-                            .sum::<f64>();
+                            .sum::<R>();
                         // Roundoff in a positive semidefinite density may be slightly negative.
-                        values[s * count + offset + i] = value.max(0.);
+                        values[s * count + offset + i] =
+                            if value > R::ZERO { value } else { R::ZERO };
                     }
                 }
             }
@@ -265,72 +270,104 @@ pub(super) fn grid_densities(integrals: &MolecularIntegrals, d: &[Matrix]) -> Re
     Ok(rho)
 }
 /// What one start of [`MolecularIntegrals::iterate_start`] reached.
-pub(crate) struct StartRun {
-    pub coefficients: Vec<Matrix>,
-    pub densities: Vec<Matrix>,
-    pub history: Vec<Iteration>,
+pub(crate) struct StartRun<R: MolecularReal = f64> {
+    pub coefficients: Vec<Matrix<R>>,
+    pub densities: Vec<Matrix<R>>,
+    pub history: Vec<Iteration<R>>,
     pub converged: bool,
     /// Occupations (0 to 1) of each channel's columns at the last iteration.
-    pub occupations: Vec<Vec<f64>>,
+    pub occupations: Vec<Vec<R>>,
     /// `-width S` of the occupations that built `densities` (0 without a [`Filling`]): the
     /// Mermin free energy is the Kohn-Sham energy plus this.
-    pub entropy: f64,
+    pub entropy: R,
 }
 /// Fermi-Dirac filling of one start of [`MolecularIntegrals::iterate_start`]: the levels of the
 /// start's orbitals per channel, the width (Hartree), and the electrons per orbital a channel
 /// stands for in the entropy (2 for a spin-restricted channel, 1 otherwise).
-pub(crate) struct Filling<'a> {
-    pub levels: &'a [Vec<f64>],
+pub(crate) struct Filling<'a, R: MolecularReal = f64> {
+    pub levels: &'a [Vec<R>],
     pub width: f64,
     pub degeneracy: f64,
     pub smearing: mandacaru_math::smearing::Smearing,
 }
-struct Evaluation {
-    f: Vec<Matrix>,
-    energy: f64,
-    hartree: f64,
-    xc: f64,
-    fields: Option<Fields>,
-    hubbard_energy: Option<f64>,
+/// The best candidate of the starts of one width, with its Hartree and exchange-correlation
+/// energies, its `+U` energy and report, and the levels of its columns.
+type Best<R> = (
+    Candidate<R>,
+    R,
+    R,
+    Option<(R, Vec<crate::hubbard::MolecularHubbardReport>)>,
+    Vec<Vec<R>>,
+);
+struct Evaluation<R: MolecularReal = f64> {
+    f: Vec<Matrix<R>>,
+    energy: R,
+    hartree: R,
+    xc: R,
+    fields: Option<Fields<R>>,
+    hubbard_energy: Option<R>,
     hubbard_report: Option<Vec<crate::hubbard::MolecularHubbardReport>>,
     /// `dE_xc / dA` at fixed `D` per spin, `[spin][axis]`: a meta-GGA's `tau~` of complex
     /// densities with a partial core (zero otherwise).
-    xc_current: [[f64; 3]; 2],
+    xc_current: [[R; 3]; 2],
     /// The energy of each term, by slot.
-    terms: mandacaru_models::term::Energies,
+    terms: mandacaru_models::term::Energies<R>,
 }
 /// The grid fields behind one evaluation that a derivative of the energy needs:
 /// the valence spin densities, the Hartree potential of their sum and the
 /// exchange-correlation potentials (`terms`) of the densities with the core.
-pub(super) struct Fields {
-    pub(super) valence: Buffer<f64>,
-    pub(super) hartree: Buffer<f64>,
-    pub(super) terms: xc::Xc,
+pub(super) struct Fields<R: MolecularReal = f64> {
+    pub(super) valence: Buffer<R>,
+    pub(super) hartree: Buffer<R>,
+    pub(super) terms: xc::Xc<R>,
+}
+/// What [`response_with_energy`] evaluates for a force, in the scalar of the calculation.
+pub struct KohnShamResponse<R: crate::real::MolecularReal> {
+    pub(crate) fock: Vec<DMatrix<num_complex::Complex<R>>>,
+    pub(crate) valence: Buffer<R>,
+    pub(crate) hartree: Buffer<R>,
+    pub(crate) terms: xc::Xc<R>,
+    pub(crate) energy: R,
 }
 /// The Fock matrices and grid fields of orthonormal-frame spin densities.
-pub(super) fn response(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(super) fn response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
     name: &str,
-) -> Result<(Vec<Matrix>, Fields)> {
+) -> Result<(Vec<Matrix<R>>, Fields<R>)> {
     let (fock, fields, _) = response_with_energy(integrals, d, name)?;
     Ok((fock, fields))
 }
 /// The same evaluation also provides the energy, without repeating the SCF work.
-pub(super) fn response_with_energy(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(super) fn response_with_energy<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
     name: &str,
-) -> Result<(Vec<Matrix>, Fields, f64)> {
+) -> Result<(Vec<Matrix<R>>, Fields<R>, R)> {
     let (fock, fields, energy, _) = response_with_parts(integrals, d, name)?;
     Ok((fock, fields, energy))
 }
-/// [`response_with_energy`] and the Hartree energy of the same evaluation.
-pub(super) fn response_with_parts(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+/// The Fock matrices, grid fields and energy of a Kohn-Sham state's densities, for a force.
+pub(crate) fn kohn_sham_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
     name: &str,
-) -> Result<(Vec<Matrix>, Fields, f64, f64)> {
+) -> Result<KohnShamResponse<R>> {
+    let (fock, fields, energy) = response_with_energy(integrals, d, name)?;
+    Ok(KohnShamResponse {
+        fock,
+        valence: fields.valence,
+        hartree: fields.hartree,
+        terms: fields.terms,
+        energy,
+    })
+}
+/// [`response_with_energy`] and the Hartree energy of the same evaluation.
+pub(super) fn response_with_parts<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
+    name: &str,
+) -> Result<(Vec<Matrix<R>>, Fields<R>, R, R)> {
     let screened = integrals.screening(name)?;
     let gradients = if mandacaru_models::functional(name)?.requires_tau {
         Some(orbital_gradients(integrals)?)
@@ -341,13 +378,13 @@ pub(super) fn response_with_parts(
 }
 /// [`response_with_parts`] with the orbital gradients of a meta-GGA and the screening of a
 /// hybrid built by the caller, once for every evaluation that shares them.
-pub(super) fn response_with_shared(
-    integrals: &MolecularIntegrals,
-    d: &[Matrix],
+pub(super) fn response_with_shared<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
     name: &str,
     gradients: Option<&RealSamples>,
-    screened: Option<&Screening>,
-) -> Result<(Vec<Matrix>, Fields, f64, f64)> {
+    screened: Option<&Screening<R>>,
+) -> Result<(Vec<Matrix<R>>, Fields<R>, R, R)> {
     let mut poisson = integrals.hartree_solver()?;
     let evaluation = evaluate_with(
         integrals,
@@ -379,15 +416,15 @@ pub(super) use fields::{
 };
 pub use fields::{kinetic_fields, KineticFields};
 
-fn evaluate(
-    integrals: &MolecularIntegrals,
-    h: &Matrix,
-    d: &[Matrix],
+fn evaluate<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
     name: &str,
-    poisson: &mut dyn HartreeSolver,
+    poisson: &mut dyn HartreeSolver<R>,
     orbital_gradients: Option<&RealSamples>,
-    screened: Option<&Screening>,
-) -> Result<Evaluation> {
+    screened: Option<&Screening<R>>,
+) -> Result<Evaluation<R>> {
     evaluate_with(
         integrals,
         h,
@@ -407,16 +444,16 @@ fn evaluate(
         },
     )
 }
-fn evaluate_scratch(
-    integrals: &MolecularIntegrals,
-    h: &Matrix,
-    d: &[Matrix],
+fn evaluate_scratch<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
     name: &str,
-    poisson: &mut dyn HartreeSolver,
+    poisson: &mut dyn HartreeSolver<R>,
     orbital_gradients: Option<&RealSamples>,
-    screened: Option<&Screening>,
-    scratch: Option<(&mut [C64], &mut [C64])>,
-) -> Result<Evaluation> {
+    screened: Option<&Screening<R>>,
+    scratch: Option<(&mut [Complex<R>], &mut [Complex<R>])>,
+) -> Result<Evaluation<R>> {
     evaluate_with(
         integrals,
         h,
@@ -445,28 +482,28 @@ fn evaluate_scratch(
 /// returns `dE_xc / dA` at fixed `D` per spin (`[spin][axis]`), which a meta-GGA's `tau~` has with a
 /// partial core: `int v_tau,s (1 - n_v,s / n_s) j_s` with the kinetic `j_s` (zero otherwise).
 /// Optional auxiliary inputs for Kohn-Sham Fock evaluation.
-pub(super) struct EvalExtras<'a> {
+pub(super) struct EvalExtras<'a, R: MolecularReal = f64> {
     pub orbital_gradients: Option<&'a RealSamples>,
-    pub screened: Option<&'a Screening>,
+    pub screened: Option<&'a Screening<R>>,
     pub field: Option<[f64; 3]>,
-    pub frozen_xc: Option<&'a FrozenXc>,
+    pub frozen_xc: Option<&'a FrozenXc<R>>,
 }
 
-struct EvalMode<'a> {
+struct EvalMode<'a, R: MolecularReal> {
     retain: bool,
-    scratch: Option<(&'a mut [C64], &'a mut [C64])>,
+    scratch: Option<(&'a mut [Complex<R>], &'a mut [Complex<R>])>,
     complex_density: bool,
 }
 
-pub(super) fn fock_and_energy(
-    integrals: &MolecularIntegrals,
-    h: &Matrix,
-    d: &[Matrix],
+pub(super) fn fock_and_energy<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
     name: &str,
-    poisson: &mut dyn HartreeSolver,
-    extras: EvalExtras<'_>,
-    scratch: (&mut [C64], &mut [C64]),
-) -> Result<(Vec<Matrix>, f64, [[f64; 3]; 2])> {
+    poisson: &mut dyn HartreeSolver<R>,
+    extras: EvalExtras<'_, R>,
+    scratch: (&mut [Complex<R>], &mut [Complex<R>]),
+) -> Result<(Vec<Matrix<R>>, R, [[R; 3]; 2])> {
     let evaluation = evaluate_with(
         integrals,
         h,
@@ -482,15 +519,15 @@ pub(super) fn fock_and_energy(
     )?;
     Ok((evaluation.f, evaluation.energy, evaluation.xc_current))
 }
-fn evaluate_with(
-    integrals: &MolecularIntegrals,
-    h: &Matrix,
-    d: &[Matrix],
+fn evaluate_with<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
     name: &str,
-    poisson: &mut dyn HartreeSolver,
-    extras: EvalExtras<'_>,
-    mode: EvalMode<'_>,
-) -> Result<Evaluation> {
+    poisson: &mut dyn HartreeSolver<R>,
+    extras: EvalExtras<'_, R>,
+    mode: EvalMode<'_, R>,
+) -> Result<Evaluation<R>> {
     let EvalExtras {
         orbital_gradients,
         screened,
@@ -537,11 +574,11 @@ fn evaluate_with(
     // Stage 1 runs in this order: the Hartree term reads the valence densities that the
     // exchange-correlation term then completes with the partial core.
     let frozen = frozen_xc.map(|frozen| FrozenXcTerm { frozen });
-    let xc: &dyn EnergyTerm<Molecule> = match &frozen {
+    let xc: &dyn EnergyTerm<Molecule<'_, '_, R>> = match &frozen {
         Some(frozen) => frozen,
         None => &XcTerm,
     };
-    let terms: [&dyn EnergyTerm<Molecule>; 7] = [
+    let terms: [&dyn EnergyTerm<Molecule<'_, '_, R>>; 7] = [
         &HartreeTerm,
         xc,
         &OneBodyTerm,
@@ -556,7 +593,7 @@ fn evaluate_with(
     }
     system.project(d, &mut fields)?;
     let mut energies = Energies::default();
-    let mut matrices = Matrices::new::<Molecule>(d.len());
+    let mut matrices = Matrices::new::<Molecule<'_, '_, R>>(d.len());
     for term in terms {
         term.matrices(&system, d, &fields, &mut energies, &mut matrices)?;
     }
@@ -569,9 +606,9 @@ fn evaluate_with(
         })
         .collect::<Result<Vec<_>>>()?;
     let energy = energies.total();
-    let hartree_energy = energies.get(EnergySlot::Hartree).unwrap_or(0.);
-    let xc_energy = energies.get(EnergySlot::Xc).unwrap_or(0.)
-        + energies.get(EnergySlot::ExactExchange).unwrap_or(0.);
+    let hartree_energy = energies.get(EnergySlot::Hartree).unwrap_or(R::ZERO);
+    let xc_energy = energies.get(EnergySlot::Xc).unwrap_or(R::ZERO)
+        + energies.get(EnergySlot::ExactExchange).unwrap_or(R::ZERO);
     let hubbard_energy = energies.get(EnergySlot::Hubbard);
     let n = integrals.grid.index.points();
     let xc_current = fields.xc_current;
@@ -581,7 +618,7 @@ fn evaluate_with(
         .ok_or_else(|| invalid("the evaluation has no exchange-correlation"))?;
     let fields = match fields.valence.take() {
         Some(valence) => {
-            let mut potential = integrals.context.allocate::<f64>(n)?;
+            let mut potential = integrals.context.allocate::<R>(n)?;
             for (to, from) in potential
                 .as_mut_slice()
                 .iter_mut()
@@ -616,13 +653,17 @@ fn evaluate_with(
 /// Hartree kernel): the reference's potentials `v_0,s` (`2 n`), its energy `E_0` and valence spin
 /// densities `n_0,s`; at the densities `n_s` the term is `E_0 + int v_0,s (n_s - n_0,s)` with the
 /// potentials `v_0,s`.
-pub(crate) struct FrozenXc {
-    pub(crate) potentials: Buffer<f64>,
-    pub(crate) energy: f64,
-    pub(crate) valence: Buffer<f64>,
+pub(crate) struct FrozenXc<R: MolecularReal = f64> {
+    pub(crate) potentials: Buffer<R>,
+    pub(crate) energy: R,
+    pub(crate) valence: Buffer<R>,
 }
-impl FrozenXc {
-    pub(crate) fn new(integrals: &MolecularIntegrals, d: &[Matrix], name: &str) -> Result<Self> {
+impl<R: MolecularReal> FrozenXc<R> {
+    pub(crate) fn new(
+        integrals: &MolecularIntegrals<R>,
+        d: &[Matrix<R>],
+        name: &str,
+    ) -> Result<Self> {
         let (_, fields, _, _) = response_with_parts(integrals, d, name)?;
         Ok(Self {
             potentials: fields.terms.potentials,
@@ -631,15 +672,15 @@ impl FrozenXc {
         })
     }
 }
-pub(super) struct Screening {
-    pub(super) eri: std::sync::Arc<super::integrals::Eri>,
+pub(super) struct Screening<R: MolecularReal = f64> {
+    pub(super) eri: std::sync::Arc<super::integrals::Eri<R>>,
     pub(super) fraction: f64,
     pub(super) one_body: Option<DMatrix<f64>>,
     pub(super) constant: f64,
     /// The spin dependence of the spheres' semilocal exchange (PAW-LCAO only).
     pub(super) spin: Option<crate::paw::SpinTerms>,
 }
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// Refuses the `hubbard_u` request of these integrals, if there is one, when the consumer
     /// `scope` does not take it with `functional` (`models::hubbard_request::check_scope`).
     pub(super) fn require_hubbard_scope(&self, functional: &str, scope: Use) -> Result<()> {
@@ -656,15 +697,17 @@ impl MolecularIntegrals {
         }
         Ok(())
     }
+}
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The Poisson solver of the Hartree term of a functional, in the scalar of the calculation
+    /// (a screened hybrid's included).
+    pub(super) fn hartree_solver(&self) -> Result<Hartree<R>> {
+        Hartree::isolated(self)
+    }
     /// The screened exact exchange of `name`, or `None` for a semilocal functional.
     /// On PAW-LCAO the pair integrals carry the compensation charges and the
     /// one-center tensor under the screened kernel, never the bare one.
-    /// The Poisson solver of the Hartree term of a functional: float32 under
-    /// `precision="float32"`, a screened hybrid's included.
-    pub(super) fn hartree_solver(&self) -> Result<GridPoisson> {
-        GridPoisson::isolated(&self.context, &self.grid, self.precision())
-    }
-    pub(super) fn screening(&self, name: &str) -> Result<Option<Screening>> {
+    pub(super) fn screening(&self, name: &str) -> Result<Option<Screening<R>>> {
         let Some((omega, fraction)) = mandacaru_models::functional(name)?.screened_exchange else {
             return Ok(None);
         };
@@ -683,26 +726,33 @@ impl MolecularIntegrals {
             )));
         }
         let (ctx, m) = (&self.context, self.m());
-        let base = std::sync::Arc::new(match self.orthonormal_samples.rows() {
-            Rows::Float64(samples) => super::integrals::cholesky_from_grid(
+        let base = std::sync::Arc::new(match R::view(&self.orthonormal_samples) {
+            Some(samples) => super::integrals::cholesky_from_grid(
                 ctx,
                 &self.grid,
                 samples,
                 m,
                 1e-12,
-                &mut Poisson::<f64>::screened(ctx, &self.grid, omega)?,
+                &mut Poisson::<R>::screened(ctx, &self.grid, omega)?,
                 None,
             )?,
-            Rows::Float32(samples) => super::integrals::cholesky_from_grid(
-                ctx,
-                &self.grid,
-                samples,
-                m,
-                1e-12,
-                &mut Poisson::<f32>::screened(ctx, &self.grid, omega)?,
-                None,
-            )?
-            .into_float64()?,
+            // A float32 molecule held in the float64 type (the bridge, deleted with it).
+            None => match self.orthonormal_samples.rows() {
+                Rows::Float32(samples) => R::bridged_eri(super::integrals::cholesky_from_grid(
+                    ctx,
+                    &self.grid,
+                    samples,
+                    m,
+                    1e-12,
+                    &mut Poisson::<f32>::screened(ctx, &self.grid, omega)?,
+                    None,
+                )?)?,
+                Rows::Float64(_) => {
+                    return Err(invalid(
+                        "the orthonormal samples are not stored in the calculation's scalar",
+                    ))
+                }
+            },
         });
         let Some(_) = self.corrections.as_ref() else {
             return Ok(Some(Screening {
@@ -729,24 +779,25 @@ impl MolecularIntegrals {
             spin: Some(screened.spin),
         }))
     }
-}
-impl MolecularIntegrals {
     /// One-electron matrix of the Kohn-Sham model: the shared core operator
-    /// plus the frozen atomic one-center Kohn-Sham difference of a PAW setup.
-    pub(crate) fn kohn_sham_core(&self) -> Matrix {
+    /// plus the frozen atomic one-center Kohn-Sham difference of a PAW setup (a float64 table,
+    /// rounded once into the scalar of the calculation).
+    pub(crate) fn kohn_sham_core(&self) -> Matrix<R> {
         let m = self.m();
-        Matrix::from_fn(m, m, |a, b| {
-            C64::new(
+        Matrix::<R>::from_fn(m, m, |a, b| {
+            Complex::new(
                 self.one.as_slice()[a * m + b]
                     + self
                         .corrections
                         .as_ref()
                         .and_then(|c| c.dft.as_ref())
-                        .map_or(0., |p| p.one[(a, b)]),
-                0.,
+                        .map_or(R::ZERO, |p| R::constant(p.one[(a, b)])),
+                R::ZERO,
             )
         })
     }
+}
+impl MolecularIntegrals {
     /// Electronic Kohn-Sham energy of orthonormal-frame spin densities, which
     /// need not be idempotent. Nuclear repulsion is not included. A screened
     /// hybrid's exact exchange and its PAW spheres' terms are included.
@@ -803,6 +854,8 @@ impl MolecularIntegrals {
         )?
         .terms)
     }
+}
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// One start of a Kohn-Sham SCF, for any state shape: `start` are the coefficient matrices (one
     /// per spin channel, or one 2m x 2m for a spinor) holding `electrons` per channel, and `step`
     /// evaluates a density list to its Fock list and energy. Plain DIIS first; a start that does
@@ -823,16 +876,16 @@ impl MolecularIntegrals {
     /// Hartree-Fock loop, [`scf`]). With `None` nothing changes.
     pub(crate) fn iterate_start(
         &self,
-        start: &[Matrix],
+        start: &[Matrix<R>],
         electrons: &[usize],
-        filling: Option<Filling<'_>>,
+        filling: Option<Filling<'_, R>>,
         options: &ScfOptions,
-        projector: Option<&std::sync::Arc<scf::DensityProjector>>,
-        mut step: impl FnMut(&[Matrix]) -> Result<(Vec<Matrix>, f64)>,
-    ) -> Result<StartRun> {
-        let fill = |levels: Option<&[Vec<f64>]>, c: &[Matrix]| -> Result<(Vec<Vec<f64>>, f64)> {
+        projector: Option<&std::sync::Arc<scf::DensityProjector<R>>>,
+        mut step: impl FnMut(&[Matrix<R>]) -> Result<(Vec<Matrix<R>>, R)>,
+    ) -> Result<StartRun<R>> {
+        let fill = |levels: Option<&[Vec<R>]>, c: &[Matrix<R>]| -> Result<(Vec<Vec<R>>, R)> {
             let mut occs = Vec::with_capacity(c.len());
-            let mut entropy_sum = 0.;
+            let mut entropy_sum = R::ZERO;
             for (k, (c, &n)) in c.iter().zip(electrons).enumerate() {
                 match (&filling, levels) {
                     (Some(filling), Some(levels)) => {
@@ -840,7 +893,7 @@ impl MolecularIntegrals {
                             &levels[k],
                             n,
                             filling.smearing,
-                            filling.width,
+                            R::constant(filling.width),
                         )?;
                         occs.push(f);
                         entropy_sum += s;
@@ -848,18 +901,18 @@ impl MolecularIntegrals {
                     _ => occs.push(occupation::aufbau(c.ncols(), n)),
                 }
             }
-            let entropy = filling.as_ref().map_or(0., |filling| {
-                -filling.width * filling.degeneracy * entropy_sum
+            let entropy = filling.as_ref().map_or(R::ZERO, |filling| {
+                -R::constant(filling.width) * R::constant(filling.degeneracy) * entropy_sum
             });
             Ok((occs, entropy))
         };
-        let density = |c: &[Matrix], f: &[Vec<f64>]| -> Vec<Matrix> {
+        let density = |c: &[Matrix<R>], f: &[Vec<R>]| -> Vec<Matrix<R>> {
             c.iter()
                 .zip(f)
                 .map(|(c, f)| occupation::density(c, f))
                 .collect()
         };
-        let project = |d: Vec<Matrix>| scf::DensityProjector::project_all(projector, d);
+        let project = |d: Vec<Matrix<R>>| scf::DensityProjector::project_all(projector, d);
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mut c = start.to_vec();
         let (mut filled, mut entropy) = fill(start_levels, &c)?;
@@ -873,32 +926,43 @@ impl MolecularIntegrals {
                 d = project(density(&c, &filled));
                 history = vec![];
             }
-            let mut previous: Option<f64> = None;
-            let mut previous_free: Option<f64> = None;
-            let mut mixer = Diis::new();
-            let mut shift = 0.;
+            let mut previous: Option<R> = None;
+            let mut previous_free: Option<R> = None;
+            let mut mixer = Diis::<R>::new();
+            let mut shift = R::ZERO;
+            // The thresholds the run asks, met at what the stored samples resolve when they are
+            // below it (nothing for float64 samples).
+            let (resolved_residual, resolved_energy) = self.scf_resolution();
+            let tolerance = R::constant(options.tolerance).larger(resolved_residual);
             for iteration in 1..=options.max_iterations {
                 let (f, energy) = step(&d)?;
                 let free = energy + entropy;
                 let gradient = scf::stationarity_in(projector, &f, &d);
-                if retry && previous_free.is_some_and(|p| free > p + 1e-10) && shift == 0. {
-                    shift = 0.5;
+                // The energy the scalar cannot resolve at this size (zero in float64).
+                let unresolved = resolved_energy * energy.mag();
+                if retry
+                    && previous_free
+                        .is_some_and(|p| free > p + R::constant(1e-10).larger(unresolved))
+                    && shift == R::ZERO
+                {
+                    shift = R::constant(0.5);
                 }
                 let mut effective = if options.diis {
                     mixer.extrapolate(&f, &d)
                 } else {
                     f
                 };
-                if shift > 0. {
+                if shift > R::ZERO {
                     for (f, d) in effective.iter_mut().zip(&d) {
-                        *f += (Matrix::identity(f.nrows(), f.nrows()) - d) * C64::new(shift, 0.);
+                        *f += (Matrix::<R>::identity(f.nrows(), f.nrows()) - d)
+                            * Complex::new(shift, R::ZERO);
                     }
                 }
                 let solved = effective
                     .into_iter()
-                    .map(|f| scf::DensityProjector::diagonalize(projector, f))
+                    .map(|f| scf::DensityProjector::diagonalize(projector, self.fock_hermitian(f)))
                     .collect::<Result<Vec<_>>>()?;
-                let levels: Vec<Vec<f64>> = solved.iter().map(|(e, _)| e.clone()).collect();
+                let levels: Vec<Vec<R>> = solved.iter().map(|(e, _)| e.clone()).collect();
                 c = solved.into_iter().map(|(_, c)| c).collect();
                 let levels = filling.as_ref().map(|_| levels);
                 (filled, entropy) = fill(levels.as_deref(), &c)?;
@@ -906,11 +970,7 @@ impl MolecularIntegrals {
                 let next = project(raw.clone());
                 // How far the orbitals' own density is from the group (zero without a projector).
                 let asymmetry = scf::DensityProjector::asymmetry(&raw, &next);
-                let residual = d
-                    .iter()
-                    .zip(&next)
-                    .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).norm()))
-                    .fold(0f64, f64::max);
+                let residual = scf::DensityProjector::asymmetry(&d, &next);
                 let delta = previous.map(|p| energy - p);
                 let delta_free = previous_free.map(|p| free - p);
                 history.push(Iteration {
@@ -922,11 +982,12 @@ impl MolecularIntegrals {
                 d = next;
                 previous = Some(energy);
                 previous_free = Some(free);
-                if delta.is_some_and(|de: f64| de.abs() < options.tolerance)
-                    && delta_free.is_some_and(|df: f64| df.abs() < options.tolerance)
-                    && residual < options.tolerance
-                    && gradient < options.tolerance
-                    && asymmetry < options.tolerance.max(scf::SYMMETRIZE_TOLERANCE)
+                let energy_tolerance = R::constant(options.tolerance).larger(unresolved);
+                if delta.is_some_and(|de: R| de.mag() < energy_tolerance)
+                    && delta_free.is_some_and(|df: R| df.mag() < energy_tolerance)
+                    && residual < tolerance
+                    && gradient < tolerance
+                    && asymmetry < tolerance.larger(R::constant(scf::SYMMETRIZE_TOLERANCE))
                 {
                     converged = true;
                     break;
@@ -954,7 +1015,7 @@ impl MolecularIntegrals {
         particles: [usize; 2],
         unrestricted: bool,
         options: &ScfOptions,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         self.kohn_sham_smeared(
             functional,
             particles,
@@ -976,7 +1037,7 @@ impl MolecularIntegrals {
         options: &ScfOptions,
         smearing: &str,
         width: f64,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         if self.has_spin_orbit() {
             return Err(mandacaru_math::Error::Unsupported(
                 "a molecule with spin-orbit datasets needs spinor Kohn-Sham (spinor_kohn_sham); \
@@ -1003,7 +1064,7 @@ impl MolecularIntegrals {
         options: &ScfOptions,
         smearing: &str,
         width: f64,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         self.collinear_kohn_sham_solve(
             functional,
             particles,
@@ -1018,8 +1079,8 @@ impl MolecularIntegrals {
     pub(crate) fn kohn_sham_fock(
         &self,
         functional: &str,
-        d: &[Matrix],
-    ) -> Result<(Vec<Matrix>, f64)> {
+        d: &[Matrix<R>],
+    ) -> Result<(Vec<Matrix<R>>, R)> {
         let m = self.m();
         if d.is_empty() || d.len() > 2 || d.iter().any(|d| d.shape() != (m, m)) {
             return Err(invalid("Kohn-Sham Fock needs one or two spin densities"));
@@ -1050,11 +1111,11 @@ impl MolecularIntegrals {
     pub fn kohn_sham_from(
         &self,
         functional: &str,
-        ground_state: &MeanField,
-        shifts: Option<&[Matrix]>,
+        ground_state: &MeanField<R>,
+        shifts: Option<&[Matrix<R>]>,
         width: Option<f64>,
         options: &ScfOptions,
-    ) -> Result<MeanField> {
+    ) -> Result<MeanField<R>> {
         if self.has_spin_orbit() {
             return Err(mandacaru_math::Error::Unsupported(
                 "a molecule with spin-orbit datasets uses spinor_kohn_sham_shifted".into(),
@@ -1079,7 +1140,7 @@ impl MolecularIntegrals {
             }
         }
         let w = width
-            .or(ground_state.smearing_width)
+            .or(ground_state.smearing_width.map(|w| w.widen()))
             .unwrap_or(occupation::DEFAULT_WIDTH);
         self.collinear_kohn_sham_solve(
             functional,
@@ -1104,8 +1165,8 @@ impl MolecularIntegrals {
         unrestricted: bool,
         options: &ScfOptions,
         (smearing, width): (&str, f64),
-        (warm_start, shifts): (Option<(Vec<Matrix>, Vec<Vec<f64>>)>, Option<&[Matrix]>),
-    ) -> Result<MeanField> {
+        (warm_start, shifts): (Option<(Vec<Matrix<R>>, Vec<Vec<R>>)>, Option<&[Matrix<R>]>),
+    ) -> Result<MeanField<R>> {
         let definition = mandacaru_models::functional(functional)?;
         if options.symmetrize && definition.screened_exchange.is_some() {
             return Err(mandacaru_math::Error::Unsupported(format!(
@@ -1133,14 +1194,13 @@ impl MolecularIntegrals {
                         .into(),
                 ));
             }
-            return crate::periodic::paw::kohn_sham_supercell(
+            return R::supercell_kohn_sham(
                 self,
                 functional,
                 particles,
                 unrestricted,
                 options,
-                smearing,
-                width,
+                (smearing, width),
             );
         }
         self.require_hubbard_scope(functional, Use::MolecularScf)?;
@@ -1182,7 +1242,7 @@ impl MolecularIntegrals {
             )?;
             let h = self.kohn_sham_core();
             let channels = if unrestricted { 2 } else { 1 };
-            let mut starts: Vec<(Vec<Matrix>, Vec<Vec<f64>>)> = match warm_start {
+            let mut starts: Vec<(Vec<Matrix<R>>, Vec<Vec<R>>)> = match warm_start {
                 Some(pair) => vec![pair],
                 None => {
                     let (core_levels, core) = mandacaru_math::linalg::eigen(h.clone())?;
@@ -1204,7 +1264,13 @@ impl MolecularIntegrals {
                     .map(|((c, &n), levels)| {
                         Ok(occupation::density(
                             c,
-                            &occupation::occupations_and_entropy(levels, n, scheme, width)?.0,
+                            &occupation::occupations_and_entropy(
+                                levels,
+                                n,
+                                scheme,
+                                R::constant(width),
+                            )?
+                            .0,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1220,7 +1286,11 @@ impl MolecularIntegrals {
                 .f;
                 let solved = f
                     .into_iter()
-                    .map(|f| mandacaru_math::linalg::eigen((&h + f) * C64::new(0.5, 0.)))
+                    .map(|f| {
+                        mandacaru_math::linalg::eigen(
+                            self.fock_hermitian((&h + f) * Complex::new(R::constant(0.5), R::ZERO)),
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let levels = solved.iter().map(|(e, _)| e.clone()).collect();
                 starts.push((solved.into_iter().map(|(_, c)| c).collect(), levels));
@@ -1238,9 +1308,10 @@ impl MolecularIntegrals {
                 let mut pair = vec![core.clone(), core.clone()];
                 for (spin, c) in pair.iter_mut().enumerate() {
                     let theta = if spin == 0 { 0.3f64 } else { -0.3f64 };
+                    let (cos, sin) = (R::constant(theta.cos()), R::constant(theta.sin()));
                     for k in 0..m {
-                        c[(k, i)] = core[(k, i)] * theta.cos() + core[(k, a)] * theta.sin();
-                        c[(k, a)] = -core[(k, i)] * theta.sin() + core[(k, a)] * theta.cos();
+                        c[(k, i)] = core[(k, i)] * cos + core[(k, a)] * sin;
+                        c[(k, a)] = -core[(k, i)] * sin + core[(k, a)] * cos;
                     }
                 }
                 // The deliberately broken-symmetry start: its levels are those of the core
@@ -1255,32 +1326,25 @@ impl MolecularIntegrals {
                     .collect();
                 starts.push((pair, levels));
             }
-            type Best = (
-                Candidate,
-                f64,
-                f64,
-                Option<(f64, Vec<crate::hubbard::MolecularHubbardReport>)>,
-                Vec<Vec<f64>>,
-            );
             // Converged and aufbau, then converged, then the lower free energy (what the SCF
             // minimizes); among unconverged candidates the smaller final residual
             // (`Candidate::beats_at_equal_standing`).
-            let healthy = |c: &Candidate| c.converged && c.aufbau_inversion.is_none();
-            let better = |c: &Candidate, b: &Candidate| {
-                let rank = |c: &Candidate| (c.converged, healthy(c));
+            let healthy = |c: &Candidate<R>| c.converged && c.aufbau_inversion.is_none();
+            let better = |c: &Candidate<R>, b: &Candidate<R>| {
+                let rank = |c: &Candidate<R>| (c.converged, healthy(c));
                 rank(c) > rank(b)
                     || (rank(c) == rank(b) && c.beats_at_equal_standing(b, options.tolerance))
             };
             // Every start at one width; the best candidate, with the levels of its columns.
-            let solve = |starts: Vec<(Vec<Matrix>, Vec<Vec<f64>>)>,
+            let solve = |starts: Vec<(Vec<Matrix<R>>, Vec<Vec<R>>)>,
                          width: f64,
-                         poisson: &mut GridPoisson|
-             -> Result<Best> {
-                let mut best: Option<Best> = None;
+                         poisson: &mut Hartree<R>|
+             -> Result<Best<R>> {
+                let mut best: Option<Best<R>> = None;
                 for (start, levels) in starts {
                     let n_pts = self.grid.index.points();
-                    let mut total_scratch = ctx.allocate::<C64>(n_pts)?;
-                    let mut hartree_scratch = ctx.allocate::<C64>(n_pts)?;
+                    let mut total_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
+                    let mut hartree_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
                     let run = self.iterate_start(
                         &start,
                         &occupations,
@@ -1292,7 +1356,7 @@ impl MolecularIntegrals {
                         }),
                         options,
                         projector,
-                        |d: &[Matrix]| {
+                        |d: &[Matrix<R>]| {
                             let mut value = evaluate_scratch(
                                 self,
                                 &h,
@@ -1307,7 +1371,7 @@ impl MolecularIntegrals {
                                 )),
                             )?;
                             if let Some(sh) = shifts {
-                                let degen = if unrestricted { 1. } else { 2. };
+                                let degen = R::constant(if unrestricted { 1. } else { 2. });
                                 for (s, (f_s, d_s)) in value.f.iter_mut().zip(d).enumerate() {
                                     *f_s += &sh[s];
                                     value.energy += degen * (d_s * &sh[s]).trace().re;
@@ -1326,7 +1390,7 @@ impl MolecularIntegrals {
                         screened.as_ref(),
                     )?;
                     if let Some(sh) = shifts {
-                        let degen = if unrestricted { 1. } else { 2. };
+                        let degen = R::constant(if unrestricted { 1. } else { 2. });
                         for (s, (f_s, d_s)) in value.f.iter_mut().zip(&run.densities).enumerate() {
                             *f_s += &sh[s];
                             value.energy += degen * (d_s * &sh[s]).trace().re;
@@ -1335,34 +1399,41 @@ impl MolecularIntegrals {
                     // The aufbau test: a level holding more than a lower one (unshifted Fock), which
                     // Fermi-Dirac occupations never do; a level shift can hold such a state. It is
                     // kept, labeled, and a candidate that passes is preferred.
-                    let mut inversion: Option<f64> = None;
+                    let mut inversion: Option<R> = None;
                     let mut column_levels = Vec::with_capacity(run.occupations.len());
                     // Occupations in the order of the levels, which is the order of `energies`.
                     let mut ordered = Vec::with_capacity(run.occupations.len());
                     for ((f, c), filled) in
                         value.f.iter().zip(&run.coefficients).zip(&run.occupations)
                     {
-                        let levels: Vec<f64> = (0..c.ncols())
+                        let levels: Vec<R> = (0..c.ncols())
                             .map(|j| (c.column(j).adjoint() * f * c.column(j))[(0, 0)].re)
                             .collect();
                         if scheme != mandacaru_math::smearing::Smearing::MethfesselPaxton {
-                            if let Some((i, a)) =
-                                occupation::non_aufbau(&levels, filled, scf::AUFBAU_TOLERANCE)
-                            {
-                                inversion =
-                                    Some(inversion.unwrap_or(0f64).max(levels[i] - levels[a]));
+                            // The levels of a float32 calculation are known to its rounding unit
+                            // times the energy scale, so the margin is never below that.
+                            let scale = levels.iter().fold(R::ZERO, |s, l| s.larger(l.mag()));
+                            let margin = R::constant(scf::AUFBAU_TOLERANCE)
+                                .larger(R::SCF_ENERGY_ULPS * R::EPS * scale);
+                            if let Some((i, a)) = occupation::non_aufbau(&levels, filled, margin) {
+                                inversion = Some(
+                                    inversion.unwrap_or(R::ZERO).larger(levels[i] - levels[a]),
+                                );
                             }
                         }
                         let mut order: Vec<usize> = (0..levels.len()).collect();
-                        order.sort_by(|&a, &b| levels[a].total_cmp(&levels[b]));
-                        ordered.push(order.into_iter().map(|j| filled[j]).collect::<Vec<f64>>());
+                        order.sort_by(|&a, &b| levels[a].total_order(levels[b]));
+                        ordered.push(order.into_iter().map(|j| filled[j]).collect::<Vec<R>>());
                         column_levels.push(levels);
                     }
                     let fractional = !ordered.iter().all(|f| occupation::is_integer(f));
                     let energies = value
                         .f
                         .into_iter()
-                        .map(|f| scf::DensityProjector::diagonalize(projector, f).map(|(e, _)| e))
+                        .map(|f| {
+                            scf::DensityProjector::diagonalize(projector, self.fock_hermitian(f))
+                                .map(|(e, _)| e)
+                        })
                         .collect::<Result<_>>()?;
                     let candidate = Candidate {
                         energy: value.energy,
@@ -1432,7 +1503,7 @@ impl MolecularIntegrals {
                 projector,
                 None,
             )?;
-            state.smearing_width = Some(width);
+            state.smearing_width = Some(R::constant(width));
             Ok(state)
         })
     }

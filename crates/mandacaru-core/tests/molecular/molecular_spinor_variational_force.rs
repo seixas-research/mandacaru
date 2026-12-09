@@ -329,7 +329,7 @@ fn an_untruncated_spinor_double_factorization_has_the_dense_force() {
 }
 
 #[test]
-fn spinor_subspace_force_matches_collinear_and_fd() {
+fn spinor_subspace_force_matches_collinear_and_sums_to_zero() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let pos0 = [[0., 0.1, -0.8], [0.05, 0., 0.8]];
@@ -375,26 +375,16 @@ fn spinor_subspace_force_matches_collinear_and_fd() {
             assert!(miss < 1e-10, "root {root}: subspace force miss {miss:e}");
         }
 
-        // Central FD check of spinor subspace_gradient on root 1.
+        // A sanity check of the spinor subspace force on root 1, not a finite difference (this
+        // file's one is in `an_untruncated_spinor_double_factorization_has_the_dense_force`):
+        // finite, not zero along the bond, atoms summing to zero.
         let (_, f_sub) = exact_root("ghf", 1);
-        let h = 1e-4;
-        let energy_at = |delta: f64| {
-            let mut pos = pos0;
-            pos[1][2] += delta;
-            let b = integrals(&ctx, &pos, "dual");
-            let s = b.mean_field("ghf", [1, 1], &options()).unwrap();
-            let m = s.model(&b).unwrap();
-            let p = m.problem(&ctx, "jordan_wigner", true, true, true).unwrap();
-            let dense = p.dense.as_ref().unwrap();
-            let d = p.basis.as_ref().unwrap().len();
-            let (levels, _) = eigen(DMatrix::from_row_slice(d, d, dense.as_slice())).unwrap();
-            let mut sorted = levels.as_slice().to_vec();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            sorted[1]
-        };
-        let fd = (energy_at(h) - energy_at(-h)) / (2. * h);
-        let fd_miss = (f_sub[5] - fd).abs();
-        assert!(fd_miss < 1e-6, "spinor subspace FD miss: {fd_miss:e}");
+        assert!(f_sub.iter().all(|v| v.is_finite()) && f_sub[5].abs() > 1e-4);
+        assert!(
+            (f_sub[2] + f_sub[5]).abs() < 1e-4,
+            "net {:e}",
+            f_sub[2] + f_sub[5]
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

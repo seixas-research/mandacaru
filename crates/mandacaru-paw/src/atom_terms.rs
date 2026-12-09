@@ -31,6 +31,7 @@ pub fn view(species: &Species) -> SpeciesView<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Multipole {
     pub l: usize,
     pub m: i32,
@@ -46,6 +47,103 @@ pub struct AtomTerms {
     pub weights: Vec<f64>,
     pub _memory: mandacaru_math::Reservation,
 }
+
+/// The finished terms of a species, without the reservation that charges a caller's budget.
+#[derive(Clone)]
+struct Terms {
+    projectors: Vec<Projector>,
+    coupling: DMatrix<f64>,
+    ks_difference: DMatrix<f64>,
+    overlap: DMatrix<f64>,
+    multipoles: Vec<Multipole>,
+    factors: Vec<DMatrix<f64>>,
+    weights: Vec<f64>,
+}
+
+impl Terms {
+    fn bytes(&self) -> usize {
+        let matrices = 3 + self.multipoles.len() + self.factors.len();
+        let side = self.coupling.nrows();
+        matrices * side * side * size_of::<f64>()
+            + self.weights.len() * size_of::<f64>()
+            + self.projectors.len() * size_of::<Projector>()
+            + (4 << 10)
+    }
+
+    fn with(self, memory: mandacaru_math::Reservation) -> AtomTerms {
+        AtomTerms {
+            projectors: self.projectors,
+            coupling: self.coupling,
+            ks_difference: self.ks_difference,
+            overlap: self.overlap,
+            multipoles: self.multipoles,
+            factors: self.factors,
+            weights: self.weights,
+            _memory: memory,
+        }
+    }
+}
+
+/// The finished terms kept for the next call that asks for the same species, oldest first. The
+/// terms depend on the radial tables, matrices and radii the digest of [`fingerprint`] covers and
+/// on nothing else (no context, no precision, no thread count), and a run builds the same few
+/// species again and again; the store is bounded by [`STORE_ENTRIES`] and [`STORE_BYTES`], and a
+/// caller gets a copy of what it holds, charged to its own budget like a build.
+static STORE: std::sync::Mutex<Vec<(String, usize, Terms)>> = std::sync::Mutex::new(Vec::new());
+const STORE_ENTRIES: usize = 16;
+const STORE_BYTES: usize = 32 << 20;
+/// The smallest memory budget a context must have for the store to answer: a smaller budget is a
+/// request to be held to what a build holds, so such a context always builds, and a refusal by the
+/// budget never depends on what ran before.
+const STORE_MIN_BUDGET: usize = 256 << 20;
+
+fn feed(hasher: &mut mandacaru_math::sha256::Hasher, values: &[f64]) {
+    hasher.update(&(values.len() as u64).to_le_bytes());
+    for value in values {
+        hasher.update(&value.to_le_bytes());
+    }
+}
+
+/// The digest of every number [`build`] reads from `species`, each one by its bits: the knots, the
+/// core density and smooth core on them, the compensation radius, and per channel its `l`, radius,
+/// partial waves, reference, overlap, coupling, exchange-correlation and core exchange.
+fn fingerprint(species: &Species) -> String {
+    let mut hasher = mandacaru_math::sha256::Hasher::new();
+    feed(&mut hasher, species.ionic.knots.as_slice());
+    match species.core_density.as_deref() {
+        Some(core) => {
+            hasher.update(&[1]);
+            feed(&mut hasher, core);
+        }
+        None => hasher.update(&[0]),
+    }
+    feed(&mut hasher, species.xc_core.values.as_slice());
+    feed(&mut hasher, &[species.compensation_radius]);
+    hasher.update(&(species.channels.len() as u64).to_le_bytes());
+    for ch in &species.channels {
+        hasher.update(&(ch.l as u64).to_le_bytes());
+        feed(&mut hasher, &[ch.radius]);
+        hasher.update(&(ch.ae.len() as u64).to_le_bytes());
+        for wave in ch.ae.iter().chain(&ch.ps) {
+            feed(&mut hasher, wave);
+        }
+        for matrix in [
+            &ch.reference,
+            &ch.overlap,
+            &ch.coupling,
+            &ch.xc,
+            &ch.core_exchange,
+        ] {
+            hasher.update(&(matrix.nrows() as u64).to_le_bytes());
+            feed(&mut hasher, matrix.as_slice());
+        }
+    }
+    hasher.finish()
+}
+
+/// The terms of `species`: the ones an earlier call built for the same numbers, from a bounded
+/// store (copied out, bit for bit), or built now. The budget is charged as a build charges it
+/// either way; a context with a budget below [`STORE_MIN_BUDGET`] builds.
 pub fn build(ctx: &Context, species: &Species) -> Result<AtomTerms> {
     let view = view(species);
     let projectors = layout(&view);
@@ -60,7 +158,39 @@ pub fn build(ctx: &Context, species: &Species) -> Result<AtomTerms> {
             .checked_add(product(&[pp, POINTS, 16, lmax + 1])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let tables = Tables::new(&view, &projectors)?;
+    if ctx.memory_limit() < STORE_MIN_BUDGET {
+        return build_terms(species, &view, projectors).map(|terms| terms.with(memory));
+    }
+    let key = fingerprint(species);
+    {
+        let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, found)) = store.iter().find(|(stored, _, _)| *stored == key) {
+            return Ok(found.clone().with(memory));
+        }
+    }
+    let built = build_terms(species, &view, projectors)?;
+    let bytes = built.bytes();
+    if bytes <= STORE_BYTES {
+        let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        if !store.iter().any(|(stored, _, _)| *stored == key) {
+            while store.len() >= STORE_ENTRIES
+                || store.iter().map(|(_, held, _)| held).sum::<usize>() + bytes > STORE_BYTES
+            {
+                store.remove(0);
+            }
+            store.push((key, bytes, built.clone()));
+        }
+    }
+    Ok(built.with(memory))
+}
+
+fn build_terms(
+    species: &Species,
+    view: &SpeciesView<'_>,
+    projectors: Vec<Projector>,
+) -> Result<Terms> {
+    let p = projectors.len();
+    let tables = Tables::new(view, &projectors)?;
     let gaunts = &tables.gaunts;
     let source = species.ionic.knots.as_slice();
     let mut multipoles = Vec::new();
@@ -144,7 +274,7 @@ pub fn build(ctx: &Context, species: &Species) -> Result<AtomTerms> {
         })
         .collect();
     let weights = keep.iter().map(|&k| values[k]).collect();
-    Ok(AtomTerms {
+    Ok(Terms {
         ks_difference: ks_coupling - &coupling,
         projectors,
         coupling,
@@ -152,7 +282,6 @@ pub fn build(ctx: &Context, species: &Species) -> Result<AtomTerms> {
         multipoles,
         factors,
         weights,
-        _memory: memory,
     })
 }
 

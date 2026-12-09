@@ -653,9 +653,7 @@ fn the_density_matrices_of_a_state_of_the_sector_are_the_number_sectors() {
         .prepare_state(&indices_of(&restricted, &kept), &parameters, false)
         .unwrap();
     let a = number.rdms(state_n.as_slice(), true).unwrap();
-    let b = restricted
-        .rdms(state_r.as_slice(), true)
-        .unwrap();
+    let b = restricted.rdms(state_r.as_slice(), true).unwrap();
     let worst = |x: &[C64], y: &[C64]| {
         x.iter()
             .zip(y)
@@ -669,9 +667,8 @@ fn the_density_matrices_of_a_state_of_the_sector_are_the_number_sectors() {
     );
     println!("C2v water RDMs: one-body {one:.2e}, two-body {two:.2e}");
     assert!(one < 1e-12 && two < 1e-12, "{one} {two}");
-    let spin = |p: &QuantumProblem, s: &mandacaru_algebra::State| {
-        p.spin_squared(s.as_slice()).unwrap()
-    };
+    let spin =
+        |p: &QuantumProblem, s: &mandacaru_algebra::State| p.spin_squared(s.as_slice()).unwrap();
     assert!((spin(&number, &state_n) - spin(&restricted, &state_r)).abs() < 1e-12);
 }
 

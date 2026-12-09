@@ -37,9 +37,15 @@ use super::{
 use mandacaru_math::{Real, Result, C64};
 use mandacaru_models::hubbard_spinor::Layout as SpinorLayout;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::collections::HashMap;
 
 type Matrix = DMatrix<C64>;
+
+/// A float64 table of the geometry rounded once to the scalar `R` of the occupations.
+fn round_matrix<R: Real>(table: &Matrix) -> DMatrix<Complex<R>> {
+    table.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+}
 /// Rotation tables are tabulated up to the largest shell (`f`).
 const MAX_L: usize = 3;
 /// The rotation of an operation is orthogonal to this (Cartesian entries).
@@ -222,27 +228,32 @@ impl Averager {
 
     /// Completes `n` (`[spin * shells + shell]` `(2l+1)^2` collinear, or `[shell]` `(2(2l+1))^2`
     /// spinor) in place.
-    pub fn apply(&self, spec: &Spec, n: &mut [Vec<C64>]) {
+    ///
+    /// The tables of the operations are geometry (float64) and are rounded once to the scalar of
+    /// the occupations.
+    pub fn apply<R: Real>(&self, spec: &Spec, n: &mut [Vec<Complex<R>>]) {
+        type Mat<R> = DMatrix<Complex<R>>;
         if self.spinor {
             self.apply_spinor(spec, n);
             return;
         }
+        let (zero, one) = (R::ZERO, R::ONE);
         let shells = spec.shells.len();
-        let blocks: Vec<Matrix> = n
+        let blocks: Vec<Mat<R>> = n
             .iter()
             .enumerate()
             .map(|(index, flat)| {
                 let p = 2 * spec.shells[index % shells].l + 1;
-                let plain = Matrix::from_fn(p, p, |a, b| flat[a * p + b]);
+                let plain = Mat::<R>::from_fn(p, p, |a, b| flat[a * p + b]);
                 if !self.time_reversal {
                     return plain;
                 }
                 // `(-1)^(m+m') = (-1)^(a+b)`: the row index is `m + l` and `2l` is even.
-                let reversed = Matrix::from_fn(p, p, |a, b| {
-                    let sign = if (a + b) % 2 == 0 { 1. } else { -1. };
+                let reversed = Mat::<R>::from_fn(p, p, |a, b| {
+                    let sign = if (a + b) % 2 == 0 { one } else { -one };
                     flat[(p - 1 - a) * p + (p - 1 - b)].conj() * sign
                 });
-                (plain + reversed) * C64::new(0.5, 0.)
+                (plain + reversed) * Complex::new(R::constant(0.5), zero)
             })
             .collect();
         for (index, out) in n.iter_mut().enumerate() {
@@ -251,13 +262,13 @@ impl Averager {
             let matrix = if self.operations.is_empty() {
                 blocks[index].clone()
             } else {
-                let mut sum = Matrix::zeros(p, p);
+                let mut sum = Mat::<R>::zeros(p, p);
                 for operation in &self.operations {
-                    let table = &operation.tables[spec.shells[shell].l];
+                    let table = round_matrix::<R>(&operation.tables[spec.shells[shell].l]);
                     let image = operation.images[shell];
-                    sum += table * &blocks[spin * shells + image] * table.adjoint();
+                    sum += &table * &blocks[spin * shells + image] * table.adjoint();
                 }
-                sum * C64::new(1. / self.operations.len() as f64, 0.)
+                sum * Complex::new(R::constant(1. / self.operations.len() as f64), zero)
             };
             for (a, to) in out.iter_mut().enumerate() {
                 *to = matrix[(a / p, a % p)];
@@ -274,31 +285,33 @@ impl Averager {
     /// up to a sign (a quarter turn, not a half turn or a mirror). Hydrogen cannot tell it; a
     /// crystal of hydrogen iodide on the spin-orbit datasets does (the opposite sense leaves the
     /// SCF's occupations not stationary under the propagation's own completion).
-    fn apply_spinor(&self, spec: &Spec, n: &mut [Vec<C64>]) {
-        let theta = |l: usize, m: &Matrix| -> Matrix {
+    fn apply_spinor<R: Real>(&self, spec: &Spec, n: &mut [Vec<Complex<R>>]) {
+        type Mat<R> = DMatrix<Complex<R>>;
+        let zero = R::ZERO;
+        let theta = |l: usize, m: &Mat<R>| -> Mat<R> {
             let Ok(layout) = SpinorLayout::new(l, false) else {
                 return m.clone();
             };
             let d = layout.size();
-            let mut rev = Matrix::zeros(d, d);
+            let mut rev = Mat::<R>::zeros(d, d);
             for j in 0..d {
                 let (ij, sj) = layout.time_reversal_image(j);
                 for k in 0..d {
                     let (ik, sk) = layout.time_reversal_image(k);
-                    rev[(ij, ik)] = m[(j, k)].conj() * (sj * sk);
+                    rev[(ij, ik)] = m[(j, k)].conj() * R::constant(sj * sk);
                 }
             }
             rev
         };
-        let blocks: Vec<Matrix> = n
+        let blocks: Vec<Mat<R>> = n
             .iter()
             .enumerate()
             .map(|(shell, flat)| {
                 let l = spec.shells[shell].l;
                 let d = 2 * (2 * l + 1);
-                let plain = Matrix::from_fn(d, d, |a, b| flat[a * d + b]);
+                let plain = Mat::<R>::from_fn(d, d, |a, b| flat[a * d + b]);
                 if self.time_reversal {
-                    (&plain + theta(l, &plain)) * C64::new(0.5, 0.)
+                    (&plain + theta(l, &plain)) * Complex::new(R::constant(0.5), zero)
                 } else {
                     plain
                 }
@@ -311,26 +324,28 @@ impl Averager {
             let matrix = if self.operations.is_empty() {
                 blocks[shell].clone()
             } else {
-                let mut sum = Matrix::zeros(d, d);
+                let mut sum = Mat::<R>::zeros(d, d);
                 for operation in &self.operations {
-                    let table = &operation.tables[l];
+                    let table = round_matrix::<R>(&operation.tables[l]);
                     let image = &blocks[operation.images[shell]];
                     let source = if operation.anti_unitary {
                         theta(l, image)
                     } else {
                         image.clone()
                     };
-                    let u = &operation.spin;
+                    let u = operation
+                        .spin
+                        .map(|row| row.map(|z| Complex::new(R::constant(z.re), R::constant(z.im))));
                     // `(U^dagger x T) source (U x T^dagger)` pulls the rotated image back to `shell`.
                     let t_adj = table.adjoint();
                     for s in 0..2 {
                         for t in 0..2 {
-                            let mut acc = Matrix::zeros(p, p);
+                            let mut acc = Mat::<R>::zeros(p, p);
                             for sp in 0..2 {
                                 for tp in 0..2 {
                                     let factor = u[sp][s].conj() * u[tp][t];
                                     let blk = source.view((sp * p, tp * p), (p, p)).into_owned();
-                                    acc += (table * blk * &t_adj) * factor;
+                                    acc += (&table * blk * &t_adj) * factor;
                                 }
                             }
                             let mut dst = sum.view_mut((s * p, t * p), (p, p));
@@ -338,7 +353,7 @@ impl Averager {
                         }
                     }
                 }
-                sum * C64::new(1. / self.operations.len() as f64, 0.)
+                sum * Complex::new(R::constant(1. / self.operations.len() as f64), zero)
             };
             for (idx, to) in out.iter_mut().enumerate() {
                 *to = matrix[(idx / d, idx % d)];
@@ -350,7 +365,7 @@ impl Averager {
 /// The first seed `n` of the SCF, which must already be invariant under the completion: a seed
 /// that is not (an explicit non-symmetric matrix on a reduced mesh) raises instead of being
 /// changed silently.
-pub fn check_seed(spec: &Spec, c: &Crystal, seed: &[Vec<C64>]) -> Result<()> {
+pub fn check_seed<R: Real>(spec: &Spec, c: &Crystal<R>, seed: &[Vec<C64>]) -> Result<()> {
     let Some(averager) = Averager::for_crystal(spec, c)? else {
         return Ok(());
     };

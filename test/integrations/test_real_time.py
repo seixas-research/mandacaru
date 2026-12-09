@@ -52,6 +52,21 @@ def test_the_spectrum_peaks_at_the_bright_casida_root(tmp_path):
     assert "fock_builds" in block and "step_width_bound" in block
 
 
+def test_float32_real_time_propagates_and_its_difference_from_float64_is_reported():
+    """At float32 the propagation runs: the dipole is finite and its difference from float64 is
+    printed; the energy drift below the float32 resolution of the total energy is not counted."""
+    runs = {}
+    for precision in ("float64", "float32"):
+        rt = hydrogen(precision=precision).calc.get_real_time(duration=1.0, time_step=0.02,
+                                                              direction="z")
+        runs[precision] = rt
+        assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < 1e-8
+    difference = np.abs(runs["float32"].dipole - runs["float64"].dipole).max()
+    print(f"float32 real-time dipole differs from float64 by {difference:.3e} "
+          f"(scale {np.abs(runs['float64'].dipole).max():.3e})")
+    assert np.isfinite(difference)
+
+
 def test_the_atomic_units_view_and_the_spin_kick():
     atoms = hydrogen(atomic_units=True)
     rt = atoms.calc.get_real_time(duration=2.0, time_step=0.2, direction="z", strength=1e-3,

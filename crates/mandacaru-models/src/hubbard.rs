@@ -18,9 +18,9 @@
 //!
 //! Units are the caller's: `U`, `J`, `E_U` and `V` share one energy unit.
 use super::invalid;
-use mandacaru_math::{Buffer, Context, Result};
+use mandacaru_math::{raised_tolerance, Buffer, Context, Real, Result};
 use nalgebra::{DMatrix, SymmetricEigen};
-use num_complex::Complex64 as C64;
+use num_complex::{Complex, Complex64 as C64};
 use std::mem::size_of;
 
 /// Largest supported angular momentum (`f` shells, `p = 7`).
@@ -202,30 +202,32 @@ impl Hubbard {
     }
 }
 
-/// `E_U`, its split and the operators for one shell.
-pub struct Evaluation {
+/// `E_U`, its split and the operators for one shell, in the scalar `R` the occupations are
+/// held in (float64 unless named): the parameters `U` and `J` are the caller's float64 numbers,
+/// rounded once.
+pub struct Evaluation<R: Real = f64> {
     /// `E_U` over all spins (restricted counts both).
-    pub energy: f64,
+    pub energy: R,
     /// `g = E_U / U_eff = (1/2) sum_sigma Tr[n(1-n)]`, i.e. `dE/dU` at fixed `n`
     /// and `J` (and `-dE/dJ` for Dudarev). Defined for `U_eff = 0` too.
-    pub per_u_eff: f64,
+    pub per_u_eff: R,
     /// `dE/dJ` at fixed `n` and `U`. For Dudarev this is `-per_u_eff`.
-    pub per_j: f64,
+    pub per_j: R,
     /// `E_Hub` of the simplified form (see [`interaction`]).
-    pub interaction: f64,
+    pub interaction: R,
     /// `E_dc` of the fully localized limit (see [`double_counting`]).
-    pub double_counting: f64,
+    pub double_counting: R,
     /// `V^sigma` row-major `p x p`, one buffer per channel handed in.
-    pub potentials: Vec<Buffer<C64>>,
+    pub potentials: Vec<Buffer<Complex<R>>>,
 }
 
-impl Evaluation {
+impl<R: Real> Evaluation<R> {
     /// `dE/dU` at fixed `n` and `J`.
-    pub fn d_energy_d_u(&self) -> f64 {
+    pub fn d_energy_d_u(&self) -> R {
         self.per_u_eff
     }
     /// `dE/dJ` at fixed `n` and `U`.
-    pub fn d_energy_d_j(&self) -> f64 {
+    pub fn d_energy_d_j(&self) -> R {
         self.per_j
     }
 }
@@ -241,7 +243,7 @@ pub fn shell_size(l: usize) -> Result<usize> {
 }
 
 /// Checks size, finiteness and Hermiticity of `n`; returns `p`.
-pub fn validate(l: usize, n: &[C64]) -> Result<usize> {
+pub fn validate<R: Real>(l: usize, n: &[Complex<R>]) -> Result<usize> {
     let p = shell_size(l)?;
     if n.len() != p * p {
         return Err(invalid(format!(
@@ -250,13 +252,23 @@ pub fn validate(l: usize, n: &[C64]) -> Result<usize> {
             p * p
         )));
     }
-    if n.iter().any(|x| !x.re.is_finite() || !x.im.is_finite()) {
+    if n.iter()
+        .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
+    {
         return Err(invalid("occupation matrix has a non-finite entry"));
     }
-    let scale = n.iter().fold(1f64, |m, x| m.max(x.norm()));
+    let scale = n.iter().fold(R::ONE, |m, x| {
+        let v = nalgebra::ComplexField::modulus(*x);
+        if v > m {
+            v
+        } else {
+            m
+        }
+    });
+    let tolerance = hermitian_tolerance::<R>() * scale;
     for a in 0..p {
         for b in a..p {
-            if (n[a * p + b] - n[b * p + a].conj()).norm() > HERMITIAN_TOLERANCE * scale {
+            if nalgebra::ComplexField::modulus(n[a * p + b] - n[b * p + a].conj()) > tolerance {
                 return Err(invalid(format!(
                     "occupation matrix is not Hermitian at ({a}, {b})"
                 )));
@@ -266,16 +278,25 @@ pub fn validate(l: usize, n: &[C64]) -> Result<usize> {
     Ok(p)
 }
 
+/// [`HERMITIAN_TOLERANCE`] in the scalar `R`: as entered at float64, and never below sixteen
+/// roundings of the matrix at float32 (an occupation summed over a mesh of k-points holds the
+/// rounding of every term).
+pub fn hermitian_tolerance<R: Real>() -> R {
+    raised_tolerance::<R>(HERMITIAN_TOLERANCE, 16)
+}
+
 /// `(Re Tr n, Re Tr n^2)` of the Hermitian part of `n`.
-fn traces(p: usize, n: &[C64]) -> (f64, f64) {
-    let mut trace = 0.;
-    let mut square = 0.;
+fn traces<R: Real>(p: usize, n: &[Complex<R>]) -> (R, R) {
+    let half = R::constant(0.5);
+    let mut trace = R::ZERO;
+    let mut square = R::ZERO;
     for a in 0..p {
         trace += n[a * p + a].re;
         for b in 0..p {
             // Tr n^2 = sum_ab n_ab n_ba, taken with the Hermitian part so that
             // E and V are consistent for the n that was handed in.
-            let h = 0.5 * (n[a * p + b] + n[b * p + a].conj());
+            let s = n[a * p + b] + n[b * p + a].conj();
+            let h = Complex::new(half * s.re, half * s.im);
             square += h.norm_sqr();
         }
     }
@@ -283,37 +304,41 @@ fn traces(p: usize, n: &[C64]) -> (f64, f64) {
 }
 
 /// Total occupation `Tr n` of a channel.
-pub fn trace(l: usize, n: &[C64]) -> Result<f64> {
+pub fn trace<R: Real>(l: usize, n: &[Complex<R>]) -> Result<R> {
     let p = validate(l, n)?;
     Ok(traces(p, n).0)
 }
 
 /// `E_dc` of the fully localized limit for the total occupations of the two spin
 /// channels: `U/2 N(N-1) - J/2 sum_sigma N_sigma (N_sigma - 1)`, `N = N_up + N_dn`.
-pub fn double_counting(h: &Hubbard, n_up: f64, n_down: f64) -> f64 {
+pub fn double_counting<R: Real>(h: &Hubbard, n_up: R, n_down: R) -> R {
+    let (half, one) = (R::constant(0.5), R::ONE);
+    let (u, j) = (R::constant(h.u), R::constant(h.j));
     let n = n_up + n_down;
-    0.5 * h.u * n * (n - 1.) - 0.5 * h.j * (n_up * (n_up - 1.) + n_down * (n_down - 1.))
+    half * u * n * (n - one) - half * j * (n_up * (n_up - one) + n_down * (n_down - one))
 }
 
 /// `E_Hub` of the simplified form, `U/2 N^2 - J/2 sum_sigma N_sigma^2
 /// - U_eff/2 sum_sigma Tr n_sigma^2`, so that `E_Hub - E_dc = E_U` exactly.
-pub fn interaction(h: &Hubbard, n_up: f64, n_down: f64, square_up: f64, square_down: f64) -> f64 {
+pub fn interaction<R: Real>(h: &Hubbard, n_up: R, n_down: R, square_up: R, square_down: R) -> R {
+    let half = R::constant(0.5);
+    let (u, j, u_eff) = (R::constant(h.u), R::constant(h.j), R::constant(h.u_eff()));
     let n = n_up + n_down;
-    0.5 * h.u * n * n
-        - 0.5 * h.j * (n_up * n_up + n_down * n_down)
-        - 0.5 * h.u_eff() * (square_up + square_down)
+    half * u * n * n
+        - half * j * (n_up * n_up + n_down * n_down)
+        - half * u_eff * (square_up + square_down)
 }
 
 /// Evaluates the correction for one shell. `channels` holds one Hermitian `p x p`
 /// matrix per channel of `spin`. The output buffers are reserved from `ctx` before
 /// anything is written; on error nothing is kept.
-pub fn evaluate(
+pub fn evaluate<R: Real>(
     ctx: &Context,
     h: &Hubbard,
     l: usize,
     spin: Spin,
-    channels: &[&[C64]],
-) -> Result<Evaluation> {
+    channels: &[&[Complex<R>]],
+) -> Result<Evaluation<R>> {
     match h.form {
         Form::Dudarev => evaluate_dudarev(ctx, h, l, spin, channels),
         Form::Liechtenstein | Form::Amf => {
@@ -322,13 +347,13 @@ pub fn evaluate(
     }
 }
 
-fn evaluate_dudarev(
+fn evaluate_dudarev<R: Real>(
     ctx: &Context,
     h: &Hubbard,
     l: usize,
     spin: Spin,
-    channels: &[&[C64]],
-) -> Result<Evaluation> {
+    channels: &[&[Complex<R>]],
+) -> Result<Evaluation<R>> {
     if channels.len() != spin.channels() {
         return Err(invalid(format!(
             "{spin:?} Hubbard evaluation needs {} occupation matrices, got {}",
@@ -343,37 +368,42 @@ fn evaluate_dudarev(
     // Reserve every output before computing any of it.
     let mut potentials = Vec::with_capacity(channels.len());
     for _ in channels {
-        potentials.push(ctx.allocate::<C64>(p * p)?);
+        potentials.push(ctx.allocate::<Complex<R>>(p * p)?);
     }
-    let mut g = 0.;
-    let mut totals = [0.; 2];
-    let mut squares = [0.; 2];
-    let half = C64::new(0.5, 0.);
+    let (zero, scalar_half) = (R::ZERO, R::constant(0.5));
+    let mut g = zero;
+    let mut totals = [zero; 2];
+    let mut squares = [zero; 2];
+    let half = Complex::new(scalar_half, zero);
+    let u_eff = R::constant(h.u_eff());
     for (c, n) in channels.iter().enumerate() {
         let (trace, square) = traces(p, n);
-        g += 0.5 * (trace - square);
+        g += scalar_half * (trace - square);
         totals[c] = trace;
         squares[c] = square;
-        let u_eff = h.u_eff();
         let out = potentials[c].as_mut_slice();
         if !h.is_inert() {
             for a in 0..p {
                 for b in 0..p {
-                    let hermitian = 0.5 * (n[a * p + b] + n[b * p + a].conj());
-                    let identity = if a == b { half } else { C64::default() };
+                    let s = n[a * p + b] + n[b * p + a].conj();
+                    let hermitian = Complex::new(scalar_half * s.re, scalar_half * s.im);
+                    let identity = if a == b {
+                        half
+                    } else {
+                        Complex::new(zero, zero)
+                    };
                     out[a * p + b] = (identity - hermitian) * u_eff;
                 }
             }
         }
     }
-    let m = spin.multiplicity();
-    g *= m;
+    g *= R::constant(spin.multiplicity());
     if spin == Spin::Restricted {
         totals[1] = totals[0];
         squares[1] = squares[0];
     }
     Ok(Evaluation {
-        energy: h.u_eff() * g,
+        energy: u_eff * g,
         per_u_eff: g,
         per_j: -g,
         interaction: interaction(h, totals[0], totals[1], squares[0], squares[1]),

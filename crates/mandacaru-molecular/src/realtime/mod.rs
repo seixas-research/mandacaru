@@ -30,20 +30,25 @@
 //! without a functional are refused for it. In the velocity
 //! gauge the spinor's momentum is the scalar `P` on both spin blocks, as for a scalar PAW
 //! molecule; the spin-orbit term is not given its own `A` dependence.
+//!
+//! The orbitals, the matrices and the observables are computed in `R`, the arithmetic of the
+//! integrals (float64 or float32); the record ([`RealTime`]) reports them as `f64`.
 mod fock;
 
+use crate::real::{ordered_sum, MolecularReal};
 use crate::{multipoles, MeanField, MolecularIntegrals};
 use mandacaru_math::{
     propagator::evolve, propagator::Channel, propagator::Options, propagator::Propagator,
 };
-use mandacaru_math::{Error, Result, C64};
+use mandacaru_math::{Error, Result};
 use mandacaru_models::{
     realtime::effective_corrector_tolerance, realtime::Gauge, realtime::Kick, realtime::Request,
     spin::SpinRep,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -91,7 +96,10 @@ pub struct RealTime {
 }
 
 /// What a reference needs to be for real-time propagation, or the reason it is refused.
-fn check_reference(integrals: &MolecularIntegrals, reference: &MeanField) -> Result<()> {
+fn check_reference<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> Result<()> {
     let unsupported = |what: String| Err(Error::Unsupported(what));
     if reference.method == SpinRep::Spinor {
         match reference.functional.as_deref() {
@@ -136,11 +144,11 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
     Ok(direction.map(|v| v / norm))
 }
 
-fn build_map<'a>(
-    integrals: &'a MolecularIntegrals,
-    reference: &MeanField,
+fn build_map<'a, R: MolecularReal>(
+    integrals: &'a MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     spinor: bool,
-) -> Result<fock::MolecularMap<'a>> {
+) -> Result<fock::MolecularMap<'a, R>> {
     if spinor {
         match reference.functional.as_deref() {
             Some(name) => fock::MolecularMap::new_spinor(integrals, name),
@@ -162,21 +170,13 @@ pub fn check_molecular_options(kpts: Option<[usize; 3]>) -> Result<()> {
     Ok(())
 }
 
-/// The matrices the propagation steps with and the energy, at the complex orthonormal-frame
-/// `densities` (one per-spin matrix of a restricted reference, or both spins): the builder of the
-/// reference read at complex densities (the meta-GGA's `tau~` with its current, +U on complex
-/// occupations, the complex exchange), in the uniform vector potential `field` (Bohr^-1; the
-/// velocity gauge's, which a meta-GGA's kinetic fields carry) without the field's one-body terms
-/// `A e.P + A^2 / 2`. The oracle of the antisymmetric kernel checks.
-pub fn fock_matrices(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    densities: &[Matrix],
-    field: Option<[f64; 3]>,
-) -> Result<(Vec<Matrix>, f64)> {
-    check_reference(integrals, reference)?;
-    let m = integrals.m();
-    let spinor = reference.method == SpinRep::Spinor;
+/// The shape check of the densities the oracles are given.
+fn check_densities<R: MolecularReal>(
+    m: usize,
+    spinor: bool,
+    densities: &[Matrix<R>],
+    what: &str,
+) -> Result<()> {
     let expected_dim = if spinor { 2 * m } else { m };
     let valid_len = if spinor {
         densities.len() == 1
@@ -188,10 +188,29 @@ pub fn fock_matrices(
             .iter()
             .any(|d| d.shape() != (expected_dim, expected_dim))
     {
-        return Err(invalid(
-            "fock_matrices density matrices do not match reference dimensions",
-        ));
+        return Err(invalid(format!(
+            "{what} density matrices do not match reference dimensions"
+        )));
     }
+    Ok(())
+}
+
+/// The matrices the propagation steps with and the energy, at the complex orthonormal-frame
+/// `densities` (one per-spin matrix of a restricted reference, or both spins): the builder of the
+/// reference read at complex densities (the meta-GGA's `tau~` with its current, +U on complex
+/// occupations, the complex exchange), in the uniform vector potential `field` (Bohr^-1; the
+/// velocity gauge's, which a meta-GGA's kinetic fields carry) without the field's one-body terms
+/// `A e.P + A^2 / 2`. The oracle of the antisymmetric kernel checks.
+pub fn fock_matrices<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    densities: &[Matrix<R>],
+    field: Option<[f64; 3]>,
+) -> Result<(Vec<Matrix<R>>, R)> {
+    check_reference(integrals, reference)?;
+    let m = integrals.m();
+    let spinor = reference.method == SpinRep::Spinor;
+    check_densities(m, spinor, densities, "fock_matrices")?;
     integrals.context.run(|| {
         let mut map = build_map(integrals, reference, spinor)?;
         map.set_potential(field);
@@ -203,33 +222,19 @@ pub fn fock_matrices(
 /// `densities` in the uniform vector potential `field` (`None`: the length gauge's `A = 0`):
 /// `dE / dA` at fixed `D` of the energy [`fock_matrices`] gives with the field's one-body terms
 /// `g (A . tr[D P] + A^2 / 2 tr D)`. The oracle of its exchange-correlation current.
-pub fn momentum(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    densities: &[Matrix],
+pub fn momentum<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    densities: &[Matrix<R>],
     field: Option<[f64; 3]>,
 ) -> Result<[f64; 3]> {
     check_reference(integrals, reference)?;
     let m = integrals.m();
     let spinor = reference.method == SpinRep::Spinor;
-    let expected_dim = if spinor { 2 * m } else { m };
-    let valid_len = if spinor {
-        densities.len() == 1
-    } else {
-        matches!(densities.len(), 1 | 2)
-    };
-    if !valid_len
-        || densities
-            .iter()
-            .any(|d| d.shape() != (expected_dim, expected_dim))
-    {
-        return Err(invalid(
-            "momentum density matrices do not match reference dimensions",
-        ));
-    }
+    check_densities(m, spinor, densities, "momentum")?;
     integrals.context.run(|| {
         let raw_gradients = multipoles::gradient_integrals(integrals)?;
-        let gradients: [DMatrix<f64>; 3] = if spinor {
+        let gradients: [DMatrix<R>; 3] = if spinor {
             std::array::from_fn(|k| block2(m, &raw_gradients[k]))
         } else {
             raw_gradients
@@ -251,41 +256,41 @@ pub fn momentum(
 /// `sum_s sign_s (g tr[D_s (P + A)] + dE_xc / dA_s)` with `P = -i <a|grad|b>` from the gradient
 /// integrals (`Re tr[D P_k] = sum_ab Im D_ab G_k,ba`), `g` 2 for one restricted channel (1 for
 /// spin-polarized or spinor), `A` the vector potential `field` and `xc` the per-spin `dE_xc / dA`.
-fn kinetic_momentum(
-    gradients: &[DMatrix<f64>; 3],
-    states: &[Matrix],
+fn kinetic_momentum<R: MolecularReal>(
+    gradients: &[DMatrix<R>; 3],
+    states: &[Matrix<R>],
     field: [f64; 3],
-    xc: &[[f64; 3]; 2],
+    xc: &[[R; 3]; 2],
     spinor: bool,
     sign: impl Fn(usize) -> f64,
 ) -> [f64; 3] {
     let m = gradients[0].nrows();
-    let degeneracy = if !spinor && states.len() == 1 { 2. } else { 1. };
+    let degeneracy = if !spinor && states.len() == 1 {
+        R::constant(2.)
+    } else {
+        R::ONE
+    };
     std::array::from_fn(|k| {
-        let orbital: f64 = states
-            .iter()
-            .enumerate()
-            .map(|(s, d)| {
-                sign(s)
-                    * ((0..m)
+        let orbital = ordered_sum(states.iter().enumerate().map(|(s, d)| {
+            R::constant(sign(s))
+                * (ordered_sum(
+                    (0..m)
                         .flat_map(|a| (0..m).map(move |b| (a, b)))
-                        .map(|(a, b)| d[(a, b)].im * gradients[k][(b, a)])
-                        .sum::<f64>()
-                        + field[k] * d.trace().re)
-            })
-            .sum();
+                        .map(|(a, b)| d[(a, b)].im * gradients[k][(b, a)]),
+                ) + R::constant(field[k]) * d.trace().re)
+        }));
         let exchange = if states.len() == 1 {
             xc[0][k] + xc[1][k]
         } else {
-            (0..2).map(|s| sign(s) * xc[s][k]).sum()
+            ordered_sum((0..2).map(|s| R::constant(sign(s)) * xc[s][k]))
         };
-        degeneracy * orbital + exchange
+        (degeneracy * orbital + exchange).report()
     })
 }
 
-pub fn propagate(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub fn propagate<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
 ) -> Result<RealTime> {
     check_reference(integrals, reference)?;
@@ -330,20 +335,21 @@ pub fn propagate(
     })
 }
 
-fn block2(m: usize, mat: &DMatrix<f64>) -> DMatrix<f64> {
+fn block2<R: MolecularReal>(m: usize, mat: &DMatrix<R>) -> DMatrix<R> {
     block2_with_sign(m, mat, 1.)
 }
 
-fn block2_with_sign(m: usize, mat: &DMatrix<f64>, down_sign: f64) -> DMatrix<f64> {
-    let mut out = DMatrix::<f64>::zeros(2 * m, 2 * m);
+fn block2_with_sign<R: MolecularReal>(m: usize, mat: &DMatrix<R>, down_sign: f64) -> DMatrix<R> {
+    let mut out = DMatrix::<R>::zeros(2 * m, 2 * m);
     out.view_mut((0, 0), (m, m)).copy_from(mat);
-    out.view_mut((m, m), (m, m)).copy_from(&(mat * down_sign));
+    out.view_mut((m, m), (m, m))
+        .copy_from(&(mat * R::constant(down_sign)));
     out
 }
 
-fn run(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+fn run<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
     direction: [f64; 3],
     unrestricted: bool,
@@ -355,7 +361,7 @@ fn run(
     let mut map = build_map(integrals, reference, spinor)?;
     // A spin kick of a closed shell propagates two equal channels.
     let expand = !spinor && !unrestricted && request.kick == Kick::Spin;
-    let densities: Vec<Matrix> = if expand {
+    let densities: Vec<Matrix<R>> = if expand {
         vec![
             reference.densities[0].clone(),
             reference.densities[0].clone(),
@@ -375,7 +381,7 @@ fn run(
     // its own fixed point would drift without a kick.
     let mut channels = Vec::with_capacity(densities.len());
     let mut levels = Vec::with_capacity(densities.len());
-    let mut width = 0f64;
+    let mut width = R::ZERO;
     let ensemble = reference.is_ensemble();
     for (s, (fock, density)) in focks.iter().zip(&densities).enumerate() {
         let label = format!("channel {s}");
@@ -384,8 +390,10 @@ fn run(
                 crate::excitations::response::stationary_eigenstates_complex(
                     fock, density, &label,
                 )?;
-            let active: Vec<usize> = (0..state_m).filter(|&k| occs[k] > 1e-12).collect();
-            let mut occupied = Matrix::zeros(state_m, active.len());
+            let active: Vec<usize> = (0..state_m)
+                .filter(|&k| occs[k] > R::constant(1e-12))
+                .collect();
+            let mut occupied = Matrix::<R>::zeros(state_m, active.len());
             let mut active_occs = Vec::with_capacity(active.len());
             for (dst, &src) in active.iter().enumerate() {
                 occupied.column_mut(dst).copy_from(&vectors.column(src));
@@ -409,25 +417,27 @@ fn run(
                 fock, density, o, &label,
             )?;
             let occupied = vectors.columns(0, o).into_owned();
-            let mut occs = vec![0.; state_m];
+            let mut occs = vec![R::ZERO; state_m];
             for f in occs.iter_mut().take(o) {
-                *f = 1.;
+                *f = R::ONE;
             }
             channels.push(Channel {
                 orbitals: occupied,
-                occupations: vec![1.; o],
+                occupations: vec![R::ONE; o],
             });
             (energies, vectors, occs, o)
         };
         let _ = occupied;
-        let (min_e, max_e) = energies
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &e| {
-                (lo.min(e), hi.max(e))
-            });
-        width = width.max(max_e - min_e);
+        let (min_e, max_e) = energies.iter().fold(
+            (R::constant(f64::INFINITY), R::constant(f64::NEG_INFINITY)),
+            |(lo, hi), &e| (if e < lo { e } else { lo }, if e > hi { e } else { hi }),
+        );
+        if max_e - min_e > width {
+            width = max_e - min_e;
+        }
         levels.push((energies, vectors, occs));
     }
+    let width = width.report();
     let limit = request.scheme.step_width_bound();
     if request.time_step * width > limit {
         return Err(invalid(format!(
@@ -440,25 +450,23 @@ fn run(
     }
     let down_sign = if request.kick == Kick::Spin { -1. } else { 1. };
     let raw_positions = multipoles::position_integrals(integrals, [0.; 3])?;
-    let positions: [DMatrix<f64>; 3] = if spinor {
+    let positions: [DMatrix<R>; 3] = if spinor {
         std::array::from_fn(|k| block2_with_sign(m, &raw_positions[k], down_sign))
     } else {
         raw_positions
     };
-    let along = |matrices: &[DMatrix<f64>; 3]| -> Matrix {
+    let along = |matrices: &[DMatrix<R>; 3]| -> Matrix<R> {
         DMatrix::from_fn(state_m, state_m, |a, b| {
-            C64::new(
-                (0..3)
-                    .map(|k| direction[k] * matrices[k][(a, b)])
-                    .sum::<f64>(),
-                0.,
+            Complex::new(
+                ordered_sum((0..3).map(|k| R::constant(direction[k]) * matrices[k][(a, b)])),
+                R::ZERO,
             )
         })
     };
     let x = along(&positions);
     let aliased_weight = aliased(&levels, &x, request.time_step);
     let raw_gradients = multipoles::gradient_integrals(integrals)?;
-    let gradients: [DMatrix<f64>; 3] = if spinor {
+    let gradients: [DMatrix<R>; 3] = if spinor {
         std::array::from_fn(|k| block2_with_sign(m, &raw_gradients[k], down_sign))
     } else {
         raw_gradients
@@ -482,7 +490,11 @@ fn run(
             }
             // P = -i <a|grad|b>, Hermitian for the antisymmetric gradient integrals.
             let g = along(&gradients);
-            map.set_field(g * C64::new(0., -1.), request.strength, direction);
+            map.set_field(
+                g * Complex::new(R::ZERO, -R::ONE),
+                request.strength,
+                direction,
+            );
         }
     }
     let spin_sign = |s: usize| {
@@ -493,25 +505,22 @@ fn run(
         }
     };
     let degeneracy = if !spinor && densities.len() == 1 {
-        2.
+        R::constant(2.)
     } else {
-        1.
+        R::ONE
     };
-    let dipole_of = |states: &[Matrix]| -> [f64; 3] {
-        let mut out = [0.; 3];
+    let dipole_of = |states: &[Matrix<R>]| -> [R; 3] {
+        let mut out = [R::ZERO; 3];
         for (k, value) in out.iter_mut().enumerate() {
             *value = -degeneracy
-                * states
-                    .iter()
-                    .enumerate()
-                    .map(|(s, d)| {
-                        spin_sign(s)
-                            * (0..state_m)
+                * ordered_sum(states.iter().enumerate().map(|(s, d)| {
+                    R::constant(spin_sign(s))
+                        * ordered_sum(
+                            (0..state_m)
                                 .flat_map(|a| (0..state_m).map(move |b| (a, b)))
-                                .map(|(a, b)| d[(a, b)].re * positions[k][(b, a)])
-                                .sum::<f64>()
-                    })
-                    .sum::<f64>();
+                                .map(|(a, b)| d[(a, b)].re * positions[k][(b, a)]),
+                        )
+                }));
         }
         out
     };
@@ -521,7 +530,7 @@ fn run(
         Gauge::Velocity => direction.map(|e| request.strength * e),
         Gauge::Length => [0.; 3],
     };
-    let momentum_of = |propagator: &Propagator<fock::MolecularMap<'_>>| -> [f64; 3] {
+    let momentum_of = |propagator: &Propagator<fock::MolecularMap<'_, R>, R>| -> [f64; 3] {
         kinetic_momentum(
             &gradients,
             &propagator.densities(),
@@ -535,11 +544,19 @@ fn run(
     let mut options = Options::new(request.scheme, request.time_step);
     options.corrector_tolerance = effective_corrector_tolerance(request);
     options.max_corrector_iterations = request.max_corrector_iterations;
+    // A matrix assembled from float32-stored samples is Hermitian to the rounding of those
+    // samples (measured 1.3e-10 relative on H2 spinor), not to the default, even when the
+    // arithmetic is float64; the propagator raises its tolerances for a float32 arithmetic itself.
+    if integrals.precision() == mandacaru_math::storage::Precision::Float32 {
+        options.hermitian_tolerance = options.hermitian_tolerance.max(f64::from(f32::EPSILON));
+    }
     let mut propagator = Propagator::new(ctx, map, channels, 0., options)?;
+    let ground = ground_energy.report();
     let trace = mandacaru_math::propagator::drive(
         &mut propagator,
         request.steps,
-        ground_energy,
+        ground,
+        mandacaru_math::propagator::energy_resolution(integrals.precision(), ground),
         true,
         request.max_energy_drift,
         |propagator, time| {
@@ -548,7 +565,11 @@ fn run(
                 [0.; 3]
             } else {
                 let now = dipole_of(&propagator.densities());
-                [now[0] - origin[0], now[1] - origin[1], now[2] - origin[2]]
+                [
+                    (now[0] - origin[0]).report(),
+                    (now[1] - origin[1]).report(),
+                    (now[2] - origin[2]).report(),
+                ]
             };
             (dipole, momentum_of(propagator))
         },
@@ -564,7 +585,7 @@ fn run(
         momentum,
         energy: trace.energy,
         norm_error: trace.norm_error,
-        ground_energy,
+        ground_energy: ground,
         kick_energy: trace.kick_energy,
         energy_drift: trace.energy_drift,
         width,
@@ -580,19 +601,27 @@ fn run(
 
 /// The bare oscillator weight `sum 2 (f_i - f_a) (e_a - e_i) abs(X_ia)^2` above `pi / dt`, as a
 /// fraction of the whole bare weight (0 when it is all below).
-fn aliased(levels: &[(Vec<f64>, Matrix, Vec<f64>)], x: &Matrix, time_step: f64) -> f64 {
-    let nyquist = std::f64::consts::PI / time_step;
-    let (mut above, mut total) = (0f64, 0f64);
+fn aliased<R: MolecularReal>(
+    levels: &[(Vec<R>, Matrix<R>, Vec<R>)],
+    x: &Matrix<R>,
+    time_step: f64,
+) -> f64 {
+    let nyquist = R::constant(std::f64::consts::PI / time_step);
+    let (mut above, mut total) = (R::ZERO, R::ZERO);
     for (energies, vectors, occs) in levels {
         let transformed = vectors.adjoint() * x * vectors;
         for i in 0..energies.len() {
             for a in 0..energies.len() {
                 let df = occs[i] - occs[a];
                 let gap = energies[a] - energies[i];
-                if df <= 1e-12 || gap <= 0. {
+                if df <= R::constant(1e-12) || gap <= R::ZERO {
                     continue;
                 }
-                let weight = 2. * df * gap * transformed[(a, i)].norm_sqr();
+                let element = transformed[(a, i)];
+                let weight = R::constant(2.)
+                    * df
+                    * gap
+                    * (element.re * element.re + element.im * element.im);
                 total += weight;
                 if gap > nyquist {
                     above += weight;
@@ -600,8 +629,8 @@ fn aliased(levels: &[(Vec<f64>, Matrix, Vec<f64>)], x: &Matrix, time_step: f64) 
             }
         }
     }
-    if total > 0. {
-        above / total
+    if total > R::ZERO {
+        (above / total).report()
     } else {
         0.
     }

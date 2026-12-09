@@ -57,6 +57,36 @@ pub fn standardize_phases<T: Real>(mut c: DMatrix<Complex<T>>) -> DMatrix<Comple
     }
     c
 }
+/// The columns of `basis` orthonormalized by two passes of modified Gram-Schmidt ("twice is
+/// enough"), in order: a column keeps its direction and loses what the earlier ones span. A column
+/// that has no length left after the first pass is kept as it was.
+fn orthonormalized<T: Real>(basis: &DMatrix<Complex<T>>) -> DMatrix<Complex<T>> {
+    let (n, k) = basis.shape();
+    let mut out = basis.clone();
+    for j in 0..k {
+        let before = out.column(j).norm();
+        for _ in 0..2 {
+            for i in 0..j {
+                let proj = (0..n)
+                    .map(|r| out[(r, i)].conj() * out[(r, j)])
+                    .sum::<Complex<T>>();
+                for r in 0..n {
+                    let removed = out[(r, i)] * proj;
+                    out[(r, j)] -= removed;
+                }
+            }
+        }
+        let norm = out.column(j).norm();
+        if norm > T::constant(1e-6) * before && norm > T::constant(1e-8) {
+            let scale = Complex::new(T::ONE / norm, T::ZERO);
+            for r in 0..n {
+                out[(r, j)] *= scale;
+            }
+        }
+    }
+    out
+}
+
 /// Block Davidson iterative eigensolver for Hermitian matrices.
 /// Computes eigenvalues and orthonormal eigenvectors starting from trial vectors `initial`.
 pub fn davidson<T: Real>(
@@ -75,7 +105,15 @@ pub fn davidson<T: Real>(
     }
 
     let diag: Vec<T> = (0..n).map(|i| matrix[(i, i)].re).collect();
-    let v = init.clone();
+    // The subspace problems below take their basis orthonormal. Float64 keeps the basis it is
+    // given; a basis at float32 loses its orthonormality by a few epsilons in every call (the
+    // eigenvectors it returns warm-start the next call, which would carry the loss along until
+    // the iteration diverges), so it is orthonormalized again, twice, before it is used.
+    let v = if strict::<T>() {
+        init.clone()
+    } else {
+        orthonormalized(init)
+    };
     let w = matrix * &v;
     let mut h_sub = v.adjoint() * &w;
     h_sub = (&h_sub + h_sub.adjoint()) * half;
@@ -126,14 +164,19 @@ pub fn davidson<T: Real>(
                 };
                 q[j] = r_j / safe_denom;
             }
-            for col in 0..n {
-                let u_col = u.column(col);
-                let proj = (0..n).map(|k| u_col[k].conj() * q[k]).sum::<Complex<T>>();
-                q -= u_col * proj;
-            }
-            for prev in &corrections {
-                let proj = (0..n).map(|k| prev[k].conj() * q[k]).sum::<Complex<T>>();
-                q -= prev * proj;
+            // One pass at float64 (the bits that were always); a second one below it, where the
+            // first leaves a few epsilons of the span it removed.
+            let passes = if strict::<T>() { 1 } else { 2 };
+            for _ in 0..passes {
+                for col in 0..n {
+                    let u_col = u.column(col);
+                    let proj = (0..n).map(|k| u_col[k].conj() * q[k]).sum::<Complex<T>>();
+                    q -= u_col * proj;
+                }
+                for prev in &corrections {
+                    let proj = (0..n).map(|k| prev[k].conj() * q[k]).sum::<Complex<T>>();
+                    q -= prev * proj;
+                }
             }
             let norm = q.norm();
             if norm > T::constant(1e-8) {

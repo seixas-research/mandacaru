@@ -61,25 +61,25 @@ class EchoSpectrum:
     There is no zero padding that could disguise the physical resolution.
     """
 
-    energies: NDArray[np.float64]
-    amplitudes: NDArray[np.complex128]
-    correlation: NDArray[np.complex128]
-    times: NDArray[np.float64]
+    energies: NDArray[np.floating]
+    amplitudes: NDArray[np.complexfloating]
+    correlation: NDArray[np.complexfloating]
+    times: NDArray[np.floating]
     time_step: float
     window: str
     elastic: float
-    _intensities: NDArray[np.float64]
+    _intensities: NDArray[np.floating]
     _resolution: float
     _nyquist_energy: float
 
     @property
-    def intensities(self) -> NDArray[np.float64]:
+    def intensities(self) -> NDArray[np.floating]:
         """Magnitude of the Fourier transform in Hartree."""
         return self._intensities
 
     @property
     def energies_ev(self) -> NDArray[np.float64]:
-        """Signed excitation gaps in eV."""
+        """Signed excitation gaps in eV (``float64``: the unit conversion is the native 64-bit one)."""
         return from_hartree(self.energies, "eV")
 
     @property
@@ -164,8 +164,11 @@ class QuantumEchoes:
         propagated vectors and the final state as ``complex64`` (see
         :class:`~mandacaru.workflows.time_evolution.SuzukiTrotter`); every
         inner product (amplitude, response, correlation, elastic term) is
-        summed in float64 in Rust, and the correlation series, spectrum and
-        scalars stay float64. Anything else raises ``ValueError``.
+        summed in float32 in Rust, and the correlation series and the spectrum
+        arrays (``energies``, ``amplitudes``, ``intensities``, ``times``) are
+        ``float32`` and ``complex64``; the scalars (``fidelity``,
+        ``response``, ``elastic``, ``resolution``) are Python floats.
+        Anything else raises ``ValueError``.
     max_perturbation
         Strict upper bound on ``abs(tau_p) sum_P |v_P|``, default 0.1 and
         restricted to ``0 < max_perturbation <= 0.1``. This bounds

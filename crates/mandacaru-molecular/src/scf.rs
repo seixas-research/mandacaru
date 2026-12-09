@@ -8,7 +8,7 @@ use super::{
 };
 use mandacaru_math::gemm::real_product;
 use mandacaru_math::linalg::{eigen, real_eigen};
-use mandacaru_math::storage::Sample;
+use mandacaru_math::storage::{Precision, Sample};
 use mandacaru_math::C64;
 use mandacaru_math::{product, Reservation, Result};
 use mandacaru_models::spin::SpinRep;
@@ -111,7 +111,7 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// Why the degenerate clusters of `model_orbitals` could not be put into a deterministic
     /// frame ([`super::frame`]); a model or active space built on them refuses.
     pub(super) frame_error: Option<String>,
-    model: Mutex<Option<Arc<Model>>>,
+    model: Mutex<Option<Arc<Model<R>>>>,
     pub kramers_pairing: R,
     pub functional: Option<String>,
     pub hartree_energy: R,
@@ -303,11 +303,7 @@ pub(crate) fn add_correction<R: MolecularReal>(
     correction: &mandacaru_paw::pair_leaves::PairCorrection,
 ) {
     let (mut wide_j, mut wide_k, wide_d) = (widened(j), widened(k), widened(d));
-    for (weight, factor) in correction.iter() {
-        let charge = factor.trace_with(&wide_d);
-        factor.add_scaled(&mut wide_j, charge * weight);
-        factor.add_conjugate(&wide_d, &mut wide_k, weight);
-    }
+    correction.add_real_jk(&wide_d, &mut wide_j, &mut wide_k);
     *j = narrowed(&wide_j);
     *k = narrowed(&wide_k);
 }
@@ -522,74 +518,14 @@ impl<R: MolecularReal> Diis<R> {
         if n < 2 {
             return None;
         }
-        if !R::PULAY_MINIMUM_NORM {
-            return self.plain_weights();
-        }
-        let gram = self.gram();
-        // `|e_i|`; a zero or non-finite error has no direction to normalize by.
-        let scale: Vec<R> = (0..n).map(|i| gram[(i, i)].root()).collect();
-        if scale.iter().any(|s| !(*s > R::ZERO && s.is_finite_value())) {
-            return None;
-        }
-        // `|c|` of the constraint row `c_i = 1 / |e_i|`.
-        let norm = scale.iter().map(|s| R::ONE / (*s * *s)).sum::<R>().root();
-        let bordered = DMatrix::from_fn(n + 1, n + 1, |i, j| match (i < n, j < n) {
-            (true, true) => gram[(i, j)] / (scale[i] * scale[j]),
-            (false, false) => R::ZERO,
-            (true, false) => -R::ONE / (scale[i] * norm),
-            (false, true) => -R::ONE / (scale[j] * norm),
-        });
-        let (values, vectors) = real_eigen(bordered).ok()?;
-        let largest = values.iter().fold(R::ZERO, |m: R, v| m.larger(v.mag()));
-        let mut solution = DVector::<R>::zeros(n + 1);
-        for (k, lambda) in values.iter().enumerate() {
-            if lambda.mag() > R::PULAY_TRUNCATION * largest {
-                // `r = (0, ..., 0, -1 / |c|)`.
-                let overlap = -vectors[(n, k)] / norm;
-                solution += vectors.column(k) * (overlap / *lambda);
-            }
-        }
-        let raw: Vec<R> = (0..n).map(|i| solution[i] / scale[i]).collect();
-        // The sum is 1 less the constraint weight of the dropped modes (see above), so it is
-        // within rounding of 1 for a sound solve; the division only makes `sum w = 1` exact.
-        // One half or less (a negative sum included) is a broken solve, not a solution.
-        let total: R = raw.iter().copied().sum();
-        if !(total.is_finite_value() && total > R::constant(0.5)) {
-            return None;
-        }
-        let weights: Vec<R> = raw.iter().map(|w| *w / total).collect();
-        self.minimizes(&weights).then_some(weights)
-    }
-    /// The Pulay weights of the float64 driver: the LU solve of the bordered system of the Gram
-    /// matrix of the errors, `None` when it has no solution or a weight is not finite or exceeds
-    /// `1e12`, in which case the step is the plain Fock matrix. This is the solve the driver had
-    /// before the scalar became a parameter, kept for float64 so that its iterations are the
-    /// same to the bit ([`MolecularReal::PULAY_MINIMUM_NORM`]).
-    fn plain_weights(&self) -> Option<Vec<R>> {
-        let n = self.errors.len();
-        let mut b = DMatrix::<R>::zeros(n + 1, n + 1);
-        for i in 0..n {
-            for j in 0..n {
-                b[(i, j)] = self.errors[i]
-                    .iter()
-                    .zip(&self.errors[j])
-                    .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a.conj() * b).re).sum::<R>())
-                    .sum();
-            }
-            b[(i, n)] = -R::ONE;
-            b[(n, i)] = -R::ONE;
-        }
-        let mut rhs = DVector::<R>::zeros(n + 1);
-        rhs[n] = -R::ONE;
-        let weights = b.lu().solve(&rhs)?;
-        let bound = R::constant(1e12);
-        if weights
-            .iter()
-            .any(|w| !w.is_finite_value() || w.mag() > bound)
-        {
-            return None;
-        }
-        Some(weights.iter().take(n).copied().collect())
+        // The solve is `mandacaru_math::pulay::pulay_weights`: the LU of float64 (bound `1e12`)
+        // or the minimum-norm solve, by `PULAY_MINIMUM_NORM`; `minimizes` is guard (2).
+        mandacaru_math::pulay::pulay_weights(
+            &self.gram(),
+            R::PULAY_MINIMUM_NORM,
+            R::PULAY_TRUNCATION,
+            |weights| self.minimizes(weights),
+        )
     }
     /// Whether `weights`, solved from the Pulay equations, minimize the extrapolated error
     /// `|sum_i w_i e_i|` under `sum_i w_i = 1`, the one thing a valid solve must do. The weights
@@ -794,7 +730,8 @@ fn iterate<R: MolecularReal>(
     let mut shift = R::ZERO;
     // The thresholds the run asks, met at what the scalar resolves when they are below it.
     let tolerance = R::constant(options.tolerance);
-    let residual_tolerance = tolerance.larger(R::SCF_RESIDUAL_FLOOR);
+    let (resolved_residual, resolved_energy) = integrals.scf_resolution();
+    let residual_tolerance = tolerance.larger(resolved_residual);
     // A run with a checkpoint replays the calls the checkpoint finished and continues the one it
     // was written in; every other call runs from its start.
     let session = source.session.as_ref();
@@ -821,7 +758,7 @@ fn iterate<R: MolecularReal>(
             return Err(mandacaru_math::Error::Kernel("nonfinite SCF energy".into()));
         }
         // The energy the scalar cannot resolve at this size (zero in float64).
-        let unresolved = R::SCF_ENERGY_ULPS * R::EPS * current.mag();
+        let unresolved = resolved_energy * current.mag();
         let settling = iteration <= settle;
         if settling {
             shift = R::constant(SETTLE_SHIFT);
@@ -875,7 +812,7 @@ fn iterate<R: MolecularReal>(
             && gradient < residual_tolerance
             && asymmetry
                 < R::constant(options.tolerance.max(symmetrize::SYMMETRIZE_TOLERANCE))
-                    .larger(R::SCF_RESIDUAL_FLOOR)
+                    .larger(resolved_residual)
         {
             converged = true;
             break;
@@ -920,10 +857,54 @@ fn iterate<R: MolecularReal>(
     }
     Ok(candidate)
 }
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The Hermitian part of a Fock matrix of the stored samples: a matrix formed from float32
+    /// samples is Hermitian to float32 rounding only, which the eigensolver of a wider scalar
+    /// would refuse. Float64 samples give exactly the matrix passed.
+    pub(crate) fn fock_hermitian(&self, f: Matrix<R>) -> Matrix<R> {
+        match self.precision() {
+            Precision::Float64 => f,
+            Precision::Float32 => hermitian(f),
+        }
+    }
+    /// The energy per unit of its size within which two evaluations of one state agree
+    /// ([`MolecularReal::STATE_ENERGY_ULPS`]), that of float32 when the orbital samples are
+    /// stored in float32 under a wider arithmetic.
+    pub(crate) fn state_energy_resolution(&self) -> R {
+        let own = R::STATE_ENERGY_ULPS * R::EPS;
+        match self.precision() {
+            Precision::Float64 => own,
+            Precision::Float32 => own.larger(R::constant(f64::from(
+                <f32 as MolecularReal>::STATE_ENERGY_ULPS * <f32 as mandacaru_math::Real>::EPS,
+            ))),
+        }
+    }
+    /// What an SCF on these integrals cannot resolve: the density and orbital-gradient change
+    /// (Hartree-scale) below which a threshold is met at it, and the energy per unit of its size.
+    /// Those of the scalar `R`, and those of float32 when the orbital samples (and so every
+    /// density, potential and Poisson solve built from them) are stored in float32 under a wider
+    /// arithmetic; zero for float64 samples in float64.
+    pub(crate) fn scf_resolution(&self) -> (R, R) {
+        let own = (R::SCF_RESIDUAL_FLOOR, R::SCF_ENERGY_ULPS * R::EPS);
+        match self.precision() {
+            Precision::Float64 => own,
+            Precision::Float32 => (
+                own.0.larger(R::constant(f64::from(
+                    <f32 as MolecularReal>::SCF_RESIDUAL_FLOOR,
+                ))),
+                own.1.larger(R::constant(f64::from(
+                    <f32 as MolecularReal>::SCF_ENERGY_ULPS * <f32 as mandacaru_math::Real>::EPS,
+                ))),
+            ),
+        }
+    }
+}
 mod checkpoint;
 mod driver;
+mod seam;
 mod stability;
 mod symmetrize;
+mod widen;
 use stability::{
     follow_instabilities, lowest_mode, second_order_descent, HESSIAN_TOLERANCE, SETTLE_ITERATIONS,
     SETTLE_SHIFT,
@@ -973,34 +954,6 @@ impl MolecularIntegrals {
         }
         Ok(Some(root.value))
     }
-}
-
-/// `c` with columns `i` and `a` rotated into each other by `angle` (radians).
-fn rotated(c: &Matrix, i: usize, a: usize, angle: f64) -> Matrix {
-    let mut out = c.clone();
-    let (cos, sin) = (angle.cos(), angle.sin());
-    for k in 0..c.nrows() {
-        out[(k, i)] = c[(k, i)] * cos + c[(k, a)] * sin;
-        out[(k, a)] = -c[(k, i)] * sin + c[(k, a)] * cos;
-    }
-    out
-}
-fn collinear(ca: &Matrix, cb: &Matrix, particles: [usize; 2]) -> Matrix {
-    let m = ca.nrows();
-    let mut out = Matrix::zeros(2 * m, 2 * m);
-    let mut column = 0;
-    for occupied in [true, false] {
-        for (spin, (c, &n)) in [ca, cb].into_iter().zip(&particles).enumerate() {
-            let range = if occupied { 0..n } else { n..m };
-            for j in range {
-                for i in 0..m {
-                    out[(spin * m + i, column)] = c[(i, j)];
-                }
-                column += 1;
-            }
-        }
-    }
-    out
 }
 impl MolecularIntegrals {
     /// Follow the same collinear stationary state under a small geometry
@@ -1083,389 +1036,8 @@ impl MolecularIntegrals {
             )
         })
     }
-    pub fn mean_field(
-        &self,
-        method: &str,
-        particles: [usize; 2],
-        options: &ScfOptions,
-    ) -> Result<MeanField> {
-        self.mean_field_with(method, particles, options, None)
-    }
-    /// [`Self::mean_field`] with the checkpoint `schedule` of the run, if it has one.
-    fn mean_field_with(
-        &self,
-        method: &str,
-        particles: [usize; 2],
-        options: &ScfOptions,
-        schedule: Option<&mandacaru_math::checkpoint::Schedule>,
-    ) -> Result<MeanField> {
-        self.context.run(|| {
-            let method = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
-            let session = match schedule {
-                Some(schedule) => Some(checkpoint::Session::new(
-                    self,
-                    mandacaru_transport::Ranks::whole(),
-                    schedule,
-                    method,
-                    particles,
-                    options,
-                )?),
-                None => None,
-            };
-            self.mean_field_inner_session(method, particles, options, false, None, None, session)
-        })
-    }
-    /// The restricted or unrestricted Hartree-Fock SCF of this molecule on a group of `ranks`,
-    /// its Fock matrices built from the rank's share of the Cholesky vectors
-    /// ([`MolecularIntegrals::cholesky_on`]). Every rank of the group calls it and ends with the
-    /// same state, bit for bit the single process's: each iteration's Coulomb and exchange
-    /// matrices are the left fold over the vectors in pivot order, passed from rank to rank, and
-    /// everything else (the guesses, DIIS, the stability analysis, the second-order steps) is
-    /// computed alike on every rank from those matrices. A generalized (spinor) method, a
-    /// symmetrized SCF and a complex density are refused by name.
-    pub fn mean_field_on(
-        &self,
-        shared: &crate::SharedCholesky,
-        ranks: mandacaru_transport::Ranks<'_>,
-        method: &str,
-        particles: [usize; 2],
-        options: &ScfOptions,
-    ) -> Result<MeanField> {
-        self.mean_field_on_with(shared, ranks, method, particles, options, None)
-    }
-    /// [`Self::mean_field_on`] with the checkpoint `schedule` of the run, if it has one.
-    fn mean_field_on_with(
-        &self,
-        shared: &crate::SharedCholesky,
-        ranks: mandacaru_transport::Ranks<'_>,
-        method: &str,
-        particles: [usize; 2],
-        options: &ScfOptions,
-        schedule: Option<&mandacaru_math::checkpoint::Schedule>,
-    ) -> Result<MeanField> {
-        self.require_share(shared, ranks)?;
-        self.context.run(|| {
-            let method = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
-            if method == SpinRep::Spinor {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "generalized Hartree-Fock is not run on a group of ranks".into(),
-                ));
-            }
-            if options.symmetrize {
-                return Err(mandacaru_math::Error::Unsupported(
-                    "an SCF symmetrized onto the point group is not run on a group of ranks".into(),
-                ));
-            }
-            // The share holds the group's endpoint, which is not `Sync`: the `Arc` only counts
-            // the owners on this thread (the SCF runs on the calling thread of `context.run`).
-            #[allow(clippy::arc_with_non_send_sync)]
-            let two_body = Arc::new(crate::shared_cholesky::SharedFock::new(shared, ranks));
-            let session = match schedule {
-                Some(schedule) => Some(checkpoint::Session::new(
-                    self, ranks, schedule, method, particles, options,
-                )?),
-                None => None,
-            };
-            self.mean_field_inner_session(
-                method,
-                particles,
-                options,
-                false,
-                None,
-                Some(two_body),
-                session,
-            )
-        })
-    }
-    /// Generalized Hartree-Fock (`method="ghf"`) from a noncollinear start: one moment vector per
-    /// atom (Bohr magneton). Collinear UHF runs first with the moments' lengths (using the scalar
-    /// core operator), each Loewdin function's share of the spin density is rotated onto its atom's
-    /// direction to form a `2m x 2m` spinor density, and GHF starts from the orbitals of its Fock
-    /// matrix. Collinear methods (`rhf`, `uhf`) are rejected as invalid input.
-    pub fn mean_field_noncollinear(
-        &self,
-        method: &str,
-        charge: i32,
-        moments: &[[f64; 3]],
-        electrons: Option<usize>,
-        options: &ScfOptions,
-    ) -> Result<MeanField> {
-        self.context.run(|| {
-            let rep = SpinRep::parse(method).ok_or_else(|| invalid(INVALID_SCF))?;
-            if rep != SpinRep::Spinor {
-                return Err(invalid(format!(
-                    "noncollinear initial moments (one vector per atom) require method='ghf', \
-                     not '{}'",
-                    method
-                )));
-            }
-            options.refuse_symmetrize("generalized Hartree-Fock")?;
-            self.require_hartree_fock_core()?;
-            self.require_no_supercell_hubbard()?;
-            let lengths = self.validate_moment_vectors(moments)?;
-            let particles = self.particles_from_moments(charge, &lengths, electrons)?;
-            let uhf = self.mean_field_inner_with(
-                SpinRep::Unrestricted,
-                particles,
-                options,
-                true,
-                None,
-                None,
-            )?;
-            let start_density = self.rotate_collinear_density_to_spinor(
-                &uhf.densities[0],
-                &uhf.densities[1],
-                moments,
-                &lengths,
-            );
-            let h = self.core_operator(SpinRep::Spinor)?;
-            let f = fock(self.eri()?.as_ref(), &h, &[start_density], SpinRep::Spinor)?.remove(0);
-            let (_, c) = eigen(hermitian(f))?;
-            self.mean_field_inner_with(
-                SpinRep::Spinor,
-                particles,
-                options,
-                false,
-                Some(vec![vec![c]]),
-                None,
-            )
-        })
-    }
-    fn mean_field_inner(
-        &self,
-        method: SpinRep,
-        particles: [usize; 2],
-        options: &ScfOptions,
-    ) -> Result<MeanField> {
-        self.mean_field_inner_with(method, particles, options, false, None, None)
-    }
-    /// The SCF of `method`, its Fock matrices built from `shared` (one rank's share of a
-    /// distributed factorization) or, with `None`, from the whole factors of these integrals.
-    fn mean_field_inner_with(
-        &self,
-        method: SpinRep,
-        particles: [usize; 2],
-        options: &ScfOptions,
-        allow_scalar_so_guess: bool,
-        custom_starts: Option<Vec<Vec<Matrix>>>,
-        shared: Option<Arc<dyn TwoBody + '_>>,
-    ) -> Result<MeanField> {
-        self.mean_field_inner_session(
-            method,
-            particles,
-            options,
-            allow_scalar_so_guess,
-            custom_starts,
-            shared,
-            None,
-        )
-    }
-    /// [`Self::mean_field_inner_with`] that writes and resumes the checkpoint of `session`.
-    fn mean_field_inner_session(
-        &self,
-        method: SpinRep,
-        particles: [usize; 2],
-        options: &ScfOptions,
-        allow_scalar_so_guess: bool,
-        custom_starts: Option<Vec<Vec<Matrix>>>,
-        shared: Option<Arc<dyn TwoBody + '_>>,
-        session: Option<checkpoint::Session<'_>>,
-    ) -> Result<MeanField> {
-        let m = self.m();
-        let ctx = &self.context;
-        if particles.iter().any(|n| *n > m)
-            || (method == SpinRep::Restricted && particles[0] != particles[1])
-            || options.max_iterations == 0
-            || !options.tolerance.is_finite()
-            || options.tolerance <= 0.
-        {
-            return Err(invalid(INVALID_SCF));
-        }
-        self.require_hartree_fock_core()?;
-        self.require_no_supercell_hubbard()?;
-        let has_spin_orbit = self.has_spin_orbit();
-        if !allow_scalar_so_guess && method != SpinRep::Spinor && has_spin_orbit {
-            return Err(mandacaru_math::Error::Unsupported(
-                "spin-collinear Hartree-Fock of a molecule with spin-orbit datasets is not \
-                 available: use generalized Hartree-Fock (ghf), a variational solver, or \
-                 spinor Kohn-Sham (spinor_kohn_sham)"
-                    .into(),
-            ));
-        }
-        // Refused (or built) before the integrals: a request the projection cannot serve costs
-        // nothing.
-        let projector = self.density_projector(method, options)?;
-        let projector = projector.as_ref();
-        let source = match shared {
-            Some(two_body) => FockSource {
-                integrals: self,
-                two_body,
-                session,
-            },
-            None => FockSource {
-                session,
-                ..FockSource::whole(self)?
-            },
-        };
-        let workspace = ctx.reserve(
-            product(&[2 * m, 2 * m, 16, 160])?
-                .checked_add(product(&[options.max_iterations, 128, 4])?)
-                .ok_or(mandacaru_math::Error::Overflow)?,
-        )?;
-        let h = self.core_operator(method)?;
-        let starts = if let Some(custom) = custom_starts {
-            custom
-        } else {
-            let (_, core) = eigen(h.clone())?;
-            let mut starts = vec![if method == SpinRep::Unrestricted {
-                vec![core.clone(), core.clone()]
-            } else {
-                vec![core.clone()]
-            }];
-            if options.guesses >= 2 {
-                if method == SpinRep::Unrestricted {
-                    let da = density(&core, particles[0]);
-                    let db = density(&core, particles[1]);
-                    let f = fock(
-                        source.two_body.as_ref(),
-                        &h,
-                        &[da, db],
-                        SpinRep::Unrestricted,
-                    )?;
-                    let mut spin_starts = Vec::with_capacity(2);
-                    for f_s in f {
-                        let (_, c) = eigen(hermitian((&h + f_s) * C64::new(0.5, 0.)))?;
-                        spin_starts.push(c);
-                    }
-                    starts.push(spin_starts);
-                } else {
-                    let d = density(
-                        &core,
-                        if method == SpinRep::Restricted {
-                            particles[0]
-                        } else {
-                            particles.iter().sum()
-                        },
-                    );
-                    let f = fock(source.two_body.as_ref(), &h, &[d], method)?.remove(0);
-                    let (_, c) = eigen(hermitian((&h + f) * C64::new(0.5, 0.)))?;
-                    starts.push(vec![c]);
-                }
-            }
-            if method == SpinRep::Unrestricted
-                && options.guesses >= 3
-                && particles[0] == particles[1]
-                && particles[0] > 0
-                && particles[0] < m
-            {
-                let i = particles[0] - 1;
-                let a = particles[0];
-                let mut ca = core.clone();
-                let mut cb = core.clone();
-                for k in 0..m {
-                    ca[(k, i)] = core[(k, i)] * 0.3f64.cos() + core[(k, a)] * 0.3f64.sin();
-                    ca[(k, a)] = -core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
-                    cb[(k, i)] = core[(k, i)] * 0.3f64.cos() - core[(k, a)] * 0.3f64.sin();
-                    cb[(k, a)] = core[(k, i)] * 0.3f64.sin() + core[(k, a)] * 0.3f64.cos();
-                }
-                starts.push(vec![ca, cb]);
-            }
-            if method == SpinRep::Spinor && options.guesses >= 3 && !has_spin_orbit {
-                let uhf = self.mean_field_inner(SpinRep::Unrestricted, particles, options)?;
-                starts.push(vec![collinear(
-                    &uhf.coefficients[0],
-                    &uhf.coefficients[1],
-                    particles,
-                )]);
-            }
-            starts
-        };
-        // A converged candidate beats an unconverged one; then the lower energy wins among the
-        // converged and the smaller final residual among the unconverged (`Candidate::beats`).
-        let better = |candidate: &Candidate, best: Option<&Candidate>| {
-            best.is_none_or(|best| candidate.beats(best, options.tolerance))
-        };
-        let mut best: Option<Candidate> = None;
-        let mut restarts = Vec::new();
-        for start in &starts {
-            let candidate = iterate(
-                &source,
-                method,
-                &h,
-                particles,
-                start.clone(),
-                options,
-                projector,
-                0,
-            )?;
-            // A non-aufbau RHF stationary point (held by the level shift) is a saddle: restart
-            // once from it with the offending pair mixed, the same 0.3 rad the UHF start uses,
-            // and the shift off. The selector keeps whichever is lower and converged.
-            if let Some((i, a)) = candidate.unstable_pair {
-                restarts.push(vec![rotated(&candidate.coefficients[0], i, a, 0.3)]);
-            }
-            if better(&candidate, best.as_ref()) {
-                best = Some(candidate);
-            }
-        }
-        for start in restarts {
-            let candidate = iterate(&source, method, &h, particles, start, options, projector, 0)?;
-            if better(&candidate, best.as_ref()) {
-                best = Some(candidate);
-            }
-        }
-        if !best.as_ref().is_some_and(|b| b.converged) {
-            for start in starts.into_iter().rev() {
-                let candidate = iterate(
-                    &source,
-                    method,
-                    &h,
-                    particles,
-                    start,
-                    options,
-                    projector,
-                    SETTLE_ITERATIONS,
-                )?;
-                if better(&candidate, best.as_ref()) {
-                    best = Some(candidate);
-                }
-            }
-            let current = best
-                .take()
-                .ok_or_else(|| invalid("SCF requires at least one start"))?;
-            if !current.converged {
-                let second = second_order_descent(
-                    &source,
-                    method,
-                    &h,
-                    particles,
-                    options,
-                    projector,
-                    current.coefficients.clone(),
-                )?;
-                best = Some(if better(&second, Some(&current)) {
-                    second
-                } else {
-                    current
-                });
-            } else {
-                best = Some(current);
-            }
-        }
-        let best = best.ok_or_else(|| invalid("SCF requires at least one start"))?;
-        let best = follow_instabilities(&source, method, &h, particles, options, projector, best)?;
-        self.finish(
-            method,
-            particles,
-            options,
-            best,
-            workspace,
-            None,
-            None,
-            projector,
-            Some(source.two_body.as_ref()),
-        )
-    }
+}
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The state of the converged `best`. A `projector` (the projected run's) diagonalizes the
     /// density of the natural orbitals as it did the Fock matrices, and its record of the run
     /// becomes the state's [`MeanField::projection`].
@@ -1474,13 +1046,13 @@ impl MolecularIntegrals {
         method: SpinRep,
         particles: [usize; 2],
         options: &ScfOptions,
-        best: Candidate,
+        best: Candidate<R>,
         mut workspace: Reservation,
-        xc: Option<(&str, f64, f64)>,
-        hubbard: Option<(f64, Vec<crate::hubbard::MolecularHubbardReport>)>,
-        projector: Option<&Arc<DensityProjector>>,
-        two_body: Option<&dyn TwoBody>,
-    ) -> Result<MeanField> {
+        xc: Option<(&str, R, R)>,
+        hubbard: Option<(R, Vec<crate::hubbard::MolecularHubbardReport>)>,
+        projector: Option<&Arc<DensityProjector<R>>>,
+        two_body: Option<&dyn TwoBody<R>>,
+    ) -> Result<MeanField<R>> {
         let m = self.m();
         let h = self.core_operator(method)?;
         let mut natural_occupations = vec![];
@@ -1504,7 +1076,7 @@ impl MolecularIntegrals {
             ];
             let f = match two_body {
                 Some(two_body) => fock(two_body, &h, &d, method)?,
-                None => fock(self.eri()?.as_ref(), &h, &d, method)?,
+                None => fock(R::whole_eri(self)?.as_ref(), &h, &d, method)?,
             };
             energy(&d, &f, &h, method)
         } else {
@@ -1519,9 +1091,9 @@ impl MolecularIntegrals {
         let kramers_pairing = if method == SpinRep::Spinor {
             (0..particles.iter().sum::<usize>() / 2)
                 .map(|i| best.energies[0][2 * i + 1] - best.energies[0][2 * i])
-                .fold(0f64, f64::max)
+                .fold(R::ZERO, R::larger)
         } else {
-            0.
+            R::ZERO
         };
         let occupations = match &best.occupations {
             Some(occupations) => occupations.clone(),
@@ -1563,8 +1135,8 @@ impl MolecularIntegrals {
             model: Mutex::new(None),
             kramers_pairing,
             functional: xc.map(|v| v.0.to_string()),
-            hartree_energy: xc.map_or(0., |v| v.1),
-            xc_energy: xc.map_or(0., |v| v.2),
+            hartree_energy: xc.map_or(R::ZERO, |v| v.1),
+            xc_energy: xc.map_or(R::ZERO, |v| v.2),
             hubbard_energy: hubbard.as_ref().map(|v| v.0),
             hubbard: hubbard.map(|v| v.1),
             projection: projector.map(|projector| projector.record()),
@@ -1583,13 +1155,15 @@ impl MolecularIntegrals {
         let (h, f) = self.hartree_fock_operators(method, d)?;
         Ok(energy(d, &f, &h, method))
     }
+}
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The core operator and the Fock matrices (one per spin channel) of
     /// orthonormal-frame densities, for the collinear methods.
     pub(super) fn hartree_fock_operators(
         &self,
         method: SpinRep,
-        d: &[Matrix],
-    ) -> Result<(Matrix, Vec<Matrix>)> {
+        d: &[Matrix<R>],
+    ) -> Result<(Matrix<R>, Vec<Matrix<R>>)> {
         let m = self.m();
         let channels = if method == SpinRep::Restricted { 1 } else { 2 };
         // A spinor (`ghf`) density is one `2m x 2m` matrix over the two-component basis.
@@ -1605,7 +1179,7 @@ impl MolecularIntegrals {
             ));
         }
         let h = self.core_operator(method)?;
-        let f = fock(self.eri()?.as_ref(), &h, d, method)?;
+        let f = fock(R::whole_eri(self)?.as_ref(), &h, d, method)?;
         Ok((h, f))
     }
 }
@@ -1619,29 +1193,31 @@ impl<R: MolecularReal> MeanField<R> {
             .all(|o| super::occupation::is_integer(o))
     }
 }
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// How the state occupies its orbitals, as the run log writes it: `aufbau` (every
     /// occupation 0 or 1), `fractional (Fermi-Dirac, width W Ha, -TS X Ha)` (a Kohn-Sham state
     /// with a degenerate or nearly degenerate frontier), or `not aufbau (inversion X Ha)` when
     /// a level holds more than one below it, `X` Hartree lower (a state a level shift held).
     pub fn occupation_label(&self) -> String {
         match (self.is_ensemble(), self.aufbau_inversion) {
-            (_, Some(inversion)) => format!("not aufbau (inversion {inversion:.3e} Ha)"),
+            (_, Some(inversion)) => {
+                format!("not aufbau (inversion {:.3e} Ha)", inversion.report())
+            }
             (true, None) => format!(
                 "fractional (Fermi-Dirac, width {:.1e} Ha, -TS {:.3e} Ha)",
-                self.smearing_width.unwrap_or(0.),
-                self.entropy_energy
+                self.smearing_width.map_or(0., R::report),
+                self.entropy_energy.report()
             ),
             (false, None) => "aufbau".into(),
         }
     }
     /// The electronic Mermin free energy `E - width S` (Hartree; `electronic_energy` when the
     /// occupations are integer).
-    pub fn free_energy(&self) -> f64 {
+    pub fn free_energy(&self) -> R {
         self.electronic_energy + self.entropy_energy
     }
     /// The total Mermin free energy, nuclear repulsion included (Hartree).
-    pub fn total_free_energy(&self, integrals: &MolecularIntegrals) -> f64 {
+    pub fn total_free_energy(&self, integrals: &MolecularIntegrals<R>) -> R {
         self.free_energy() + integrals.nuclear_for(self.particles[0] + self.particles[1])
     }
     /// An error for a consumer that needs a determinant (`what` names it) when the state is an
@@ -1660,14 +1236,14 @@ impl MeanField {
     /// Electrons per orbital of each channel, in the order of `energies`: 0 to 2 for a
     /// spin-restricted channel, 0 to 1 otherwise (the ASE convention).
     pub fn occupation_numbers(&self) -> Vec<Vec<f64>> {
-        let degeneracy = if self.method == SpinRep::Restricted {
+        let degeneracy = R::constant(if self.method == SpinRep::Restricted {
             2.
         } else {
             1.
-        };
+        });
         self.occupations
             .iter()
-            .map(|o| o.iter().map(|f| degeneracy * f).collect())
+            .map(|o| o.iter().map(|f| (degeneracy * *f).report()).collect())
             .collect()
     }
     pub fn has_model(&self) -> bool {
@@ -1681,17 +1257,20 @@ impl MeanField {
     /// two-body elements their crystal momenta forbid are not computed.
     pub(super) fn model_tensors(
         &self,
-        integrals: &MolecularIntegrals,
-        orbitals: &Matrix,
-        bloch: Option<&BlochBasis>,
-    ) -> Result<(mandacaru_math::Buffer<C64>, crate::two_body::TwoBody)> {
+        integrals: &MolecularIntegrals<R>,
+        orbitals: &Matrix<R>,
+        bloch: Option<&BlochBasis<R>>,
+    ) -> Result<(
+        mandacaru_math::Buffer<Complex<R>>,
+        crate::two_body::TwoBody<R>,
+    )> {
         let ctx = &integrals.context;
         let m = integrals.m();
         let n = orbitals.ncols();
-        let eri = integrals.eri()?;
+        let eri = R::whole_eri(integrals)?;
         let h = integrals.core_operator(self.method)?;
         let transformed = orbitals.adjoint() * h * orbitals;
-        let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
         for i in 0..n {
             for j in 0..n {
                 one.as_mut_slice()[i * n + j] = transformed[(i, j)];
@@ -1699,7 +1278,7 @@ impl MeanField {
         }
         let two = if self.method == SpinRep::Spinor {
             let momentum = bloch.map(|b| b.blocks(orbitals)).transpose()?;
-            let mut out = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
+            let mut out = ctx.allocate::<Complex<R>>(product(&[n, n, n, n])?)?;
             for alpha in 0..2 {
                 for beta in 0..2 {
                     let ca = orbitals.rows(alpha * m, m).into_owned();
@@ -1725,10 +1304,10 @@ impl MeanField {
     }
     pub(super) fn build_model_from_orbitals(
         &self,
-        integrals: &MolecularIntegrals,
-        orbitals: &Matrix,
-        bloch: Option<&BlochBasis>,
-    ) -> Result<Model> {
+        integrals: &MolecularIntegrals<R>,
+        orbitals: &Matrix<R>,
+        bloch: Option<&BlochBasis<R>>,
+    ) -> Result<Model<R>> {
         let ctx = &integrals.context;
         let n = orbitals.ncols();
         let (one, two) = self.model_tensors(integrals, orbitals, bloch)?;
@@ -1746,11 +1325,11 @@ impl MeanField {
             integrals.nuclear_for(self.particles[0] + self.particles[1]),
             self.method == SpinRep::Spinor,
         )?;
-        model.exchange_madelung = integrals.exchange_madelung()?;
+        model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         Ok(model)
     }
 
-    pub fn model(&self, integrals: &MolecularIntegrals) -> Result<Arc<Model>> {
+    pub fn model(&self, integrals: &MolecularIntegrals<R>) -> Result<Arc<Model<R>>> {
         integrals.require_hartree_fock_core()?;
         self.require_frame()?;
         let mut cache = self.model.lock().unwrap_or_else(|e| e.into_inner());
@@ -1764,26 +1343,26 @@ impl MeanField {
     }
 }
 
-impl MeanField {
+impl<R: MolecularReal> MeanField<R> {
     /// The state vector of this reference in its model frame under `mapping`: the reference
     /// determinant of a restricted state; for an unrestricted one, every determinant of the
     /// `2m` model spin orbitals weighted by the product of the two spins' overlap determinants
     /// with the occupied spin orbitals.
     pub fn reference_state(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         mapping: &str,
-    ) -> Result<mandacaru_math::Buffer<C64>> {
+    ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
         let m = integrals.m();
         let particles = self.particles;
         let encoding = mandacaru_algebra::Encoding::new(mapping, 2 * m, particles)?;
-        let mut state = integrals.context.allocate::<C64>(
+        let mut state = integrals.context.allocate::<Complex<R>>(
             1usize
                 .checked_shl(encoding.n_qubits() as u32)
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         if self.method != SpinRep::Unrestricted {
-            state.as_mut_slice()[encoding.reference() as usize] = C64::new(1., 0.);
+            state.as_mut_slice()[encoding.reference() as usize] = Complex::new(R::ONE, R::ZERO);
             return Ok(state);
         }
         let occupation_encoding =
@@ -1795,7 +1374,7 @@ impl MeanField {
             .map(|c| self.model_orbitals.adjoint() * c)
             .collect();
         for &occupation in basis.indices.as_slice() {
-            let mut amplitude = C64::new(1., 0.);
+            let mut amplitude = Complex::new(R::ONE, R::ZERO);
             for spin in 0..2 {
                 let occupied: Vec<_> = (0..m)
                     .filter(|&i| occupation & (1u64 << (2 * m - 1 - spin * m - i)) != 0)
@@ -1813,14 +1392,18 @@ impl MeanField {
     }
 
     /// The one-body density of each spin in the model frame, `(2m, 2m)` row-major.
-    pub fn model_rdm(&self, integrals: &MolecularIntegrals) -> Result<mandacaru_math::Buffer<C64>> {
+    pub fn model_rdm(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
         let m = integrals.m();
+        let width = std::mem::size_of::<R>();
         let _work = integrals
             .context
-            .reserve(mandacaru_math::product(&[m, m, 16, 8])?)?;
+            .reserve(mandacaru_math::product(&[m, m, 2 * width, 8])?)?;
         let mut out = integrals
             .context
-            .allocate::<C64>(mandacaru_math::product(&[2 * m, 2 * m])?)?;
+            .allocate::<Complex<R>>(mandacaru_math::product(&[2 * m, 2 * m])?)?;
         if self.densities.len() == 1 && self.densities[0].nrows() == 2 * m {
             let transformed =
                 self.model_orbitals.adjoint() * &self.densities[0] * &self.model_orbitals;
@@ -1913,23 +1496,25 @@ mod tests {
     /// first row and column. Against the density of [`reference_density`] its commutator
     /// (`q` below the diagonal, `-q` above) is a function of `q` alone, of norm `sqrt 2 |q|`:
     /// the errors of a window are the vectors `q`, and the Fock matrices differ by the diagonal.
-    fn fock_with_error(p: f64, q: [f64; 3]) -> Matrix {
+    fn fock_with_error<R: MolecularReal>(p: f64, q: [f64; 3]) -> Matrix<R> {
         Matrix::from_fn(4, 4, |i, j| {
-            C64::new(
-                match (i, j) {
+            Complex::new(
+                R::constant(match (i, j) {
                     (i, j) if i == j => p + i as f64,
                     (0, j) => q[j - 1],
                     (i, 0) => q[i - 1],
                     _ => 0.,
-                },
-                0.,
+                }),
+                R::ZERO,
             )
         })
     }
 
     /// The density `diag(1, 0, 0, 0)`.
-    fn reference_density() -> Matrix {
-        Matrix::from_fn(4, 4, |i, j| C64::new(f64::from(i == 0 && j == 0), 0.))
+    fn reference_density<R: MolecularReal>() -> Matrix<R> {
+        Matrix::from_fn(4, 4, |i, j| {
+            Complex::new(R::constant(f64::from(i == 0 && j == 0)), R::ZERO)
+        })
     }
 
     /// The stored errors `q` of a window of Focks, each a single-channel set of one matrix.
@@ -1965,12 +1550,12 @@ mod tests {
     /// of the plain equations.
     #[test]
     fn extrapolation_of_a_well_conditioned_window_keeps_its_weights() {
-        let d = reference_density();
+        let d = reference_density::<f64>();
         let (first, second) = (
-            fock_with_error(1., [1., 0., 0.]),
-            fock_with_error(3., [0., 2., 0.]),
+            fock_with_error::<f64>(1., [1., 0., 0.]),
+            fock_with_error::<f64>(3., [0., 2., 0.]),
         );
-        let mut diis = Diis::new();
+        let mut diis = Diis::<f64>::new();
         let latest = diis.extrapolate(std::slice::from_ref(&first), std::slice::from_ref(&d));
         assert_eq!(latest[0], first);
         let mixed = diis.extrapolate(std::slice::from_ref(&second), std::slice::from_ref(&d));
@@ -1981,6 +1566,17 @@ mod tests {
         assert_eq!(diis.errors.len(), 2);
     }
 
+    /// A Fock matrix times a real weight.
+    fn scaled<R: MolecularReal>(f: &Matrix<R>, weight: f64) -> Matrix<R> {
+        f * Complex::new(R::constant(weight), R::ZERO)
+    }
+
+    /// The three tests below run the minimum-norm solve of the Pulay weights, which is the
+    /// solve of float32 (`Real::PULAY_MINIMUM_NORM`: float64 keeps the plain LU solve, which
+    /// refuses a window with a null direction). They run at `f32`, where it is the solve of the
+    /// driver, and their tolerances are those of float32 arithmetic on matrices of entries up to
+    /// ten.
+    ///
     /// Stored errors equal to the bit leave a null direction `(1, -1, 0)` of the Gram matrix with
     /// no weight sum: the error is the same whatever the split between the two, and the solve
     /// takes the split of least norm, one half each, instead of following the direction. The
@@ -1989,71 +1585,78 @@ mod tests {
     /// window keeps both duplicates.
     #[test]
     fn extrapolation_of_duplicate_errors_splits_their_weight_evenly() {
-        let d = reference_density();
-        let mut diis = Diis::new();
+        let d = reference_density::<f32>();
+        let mut diis = Diis::<f32>::new();
         let focks = [
-            fock_with_error(1., [1., 0., 0.]),
-            fock_with_error(3., [1., 0., 0.]),
-            fock_with_error(7., [0., 2., 0.]),
+            fock_with_error::<f32>(1., [1., 0., 0.]),
+            fock_with_error::<f32>(3., [1., 0., 0.]),
+            fock_with_error::<f32>(7., [0., 2., 0.]),
         ];
         let out: Vec<_> = focks
             .iter()
             .map(|f| diis.extrapolate(std::slice::from_ref(f), std::slice::from_ref(&d)))
             .collect();
-        let half = (&focks[0] + &focks[1]) * C64::new(0.5, 0.);
-        assert!((&out[1][0] - &half).norm() < 1e-12, "{}", out[1][0]);
+        let half = scaled(&(&focks[0] + &focks[1]), 0.5);
+        let gap = (&out[1][0] - &half).norm();
+        println!("duplicate errors: the half-and-half Fock differs by {gap:.3e}");
+        assert!(gap < 1e-5, "{}", out[1][0]);
         let weights = diis.weights().unwrap();
         for (w, want) in weights.iter().zip([0.4, 0.4, 0.2]) {
-            assert!((w - want).abs() < 1e-12, "{weights:?}");
+            assert!((f64::from(*w) - want).abs() < 1e-5, "{weights:?}");
         }
         assert_eq!(diis.errors.len(), 3);
     }
 
     /// The bound on the weights of a window of `n` stored errors that `Diis::weights` documents,
-    /// `8/3 (n + 1) sqrt(n / PULAY_TRUNCATION)`.
-    fn weight_bound(n: usize) -> f64 {
-        8. / 3. * (n as f64 + 1.) * (n as f64 / <f64 as MolecularReal>::PULAY_TRUNCATION).sqrt()
+    /// `8/3 (n + 1) sqrt(n / PULAY_TRUNCATION)`, of the scalar `R`.
+    fn weight_bound<R: MolecularReal>(n: usize) -> f64 {
+        8. / 3. * (n as f64 + 1.) * (n as f64 / R::PULAY_TRUNCATION.report()).sqrt()
     }
 
     /// The same three Focks, errors `(1, 0, 0)`, `(1 + a, a / 2, 0)` and `(0, 0, 1)`, for stored
-    /// error offsets `a` from `1e-2` down to one unit in the last place of 1. The first two are
+    /// error offsets `a` from `1e-1` down to one unit in the last place of 1. The first two are
     /// nearly parallel, at an angle of about `a / 2`, and their difference is a mode of the
-    /// Pulay system of size `0.26 a^2` (`0.16 a^2` with the third error), above the cutoff
-    /// from `a` of about `2e-6`. Two regimes, at the second step (two errors):
-    /// - `a >= 1e-5`, the mode above the cutoff: the solve is the minimizer of the kept modes,
+    /// Pulay system of size `0.26 a^2` (`0.16 a^2` with the third error), above the float32
+    /// cutoff (`1e-4`) from `a` of about `2e-2`. Three regimes, at the second step (two errors):
+    /// - `a = 1e-1`, the mode above the cutoff: the solve is the minimizer of the kept modes,
     ///   with large weights because the two errors differ little (the exact ones,
-    ///   `1 + 1 / (1.25 a)` and `-1 / (1.25 a)`, `-800` on the second at `a = 1e-3`, for
-    ///   `a >= 1e-3`);
-    /// - `a <= 1e-7`: the mode dropped and the weights, about one half each, accepted.
+    ///   `1 + 1 / (1.25 a)` and `-1 / (1.25 a)`, `-8` on the second);
+    /// - `a` from `1e-3` to `1e-2`, between the margin of the guard (`1e-4`) and the cutoff: the
+    ///   mode is dropped, and the weights of about one half each combine to an error `a` (first
+    ///   order) above the smallest stored one, so the guard refuses them and the latest Fock is
+    ///   taken, the plain iteration;
+    /// - `a <= 1e-5`: the mode dropped and the weights, about one half each, accepted.
     ///
-    /// At the third step (an orthogonal error added) the weights are bounded by `weight_bound`
-    /// in every regime. Every step after the first is accepted and its Fock is the combination
-    /// of weights that minimize the error.
+    /// Wherever weights are given (every step after the first, except in the refused band) they
+    /// are bounded by `weight_bound`, minimize the error, and the Fock is their combination.
     #[test]
     fn extrapolation_of_near_parallel_errors_keeps_its_weights_bounded() {
-        let d = reference_density();
+        let d = reference_density::<f32>();
         for a in OFFSETS {
+            let refusable = (1e-4..2e-2).contains(&a);
             let focks = [
-                fock_with_error(1., [1., 0., 0.]),
-                fock_with_error(2., [1. + a, 0.5 * a, 0.]),
-                fock_with_error(4., [0., 0., 1.]),
+                fock_with_error::<f32>(1., [1., 0., 0.]),
+                fock_with_error::<f32>(2., [1. + a, 0.5 * a, 0.]),
+                fock_with_error::<f32>(4., [0., 0., 1.]),
             ];
-            let mut diis = Diis::new();
+            let mut diis = Diis::<f32>::new();
             for (step, f) in focks.iter().enumerate() {
                 let out = diis.extrapolate(std::slice::from_ref(f), std::slice::from_ref(&d));
-                let refused = step == 0;
                 let Some(weights) = diis.weights() else {
-                    assert!(refused, "offset {a:e}, step {step}: no weights");
+                    assert!(
+                        step == 0 || refusable,
+                        "offset {a:e}, step {step}: no weights"
+                    );
                     assert_eq!(out[0], *f, "offset {a:e}, step {step}");
                     continue;
                 };
-                assert!(!refused, "offset {a:e}, step {step}: {weights:?}");
-                let bound = weight_bound(diis.errors.len());
+                assert!(step > 0, "offset {a:e}, step {step}: {weights:?}");
+                let bound = weight_bound::<f32>(diis.errors.len());
                 assert!(
-                    weights.iter().all(|w| w.abs() <= bound),
+                    weights.iter().all(|w| f64::from(w.abs()) <= bound),
                     "offset {a:e}, step {step}: {weights:?}"
                 );
-                if a <= 1e-7 {
+                if a <= 1e-5 {
                     assert!(
                         weights.iter().all(|w| w.abs() < 10.),
                         "offset {a:e}, step {step}: {weights:?}"
@@ -2064,16 +1667,16 @@ mod tests {
                     .focks
                     .iter()
                     .zip(&weights)
-                    .fold(Matrix::zeros(4, 4), |sum, (f, w)| {
-                        sum + &f[0] * C64::new(*w, 0.)
+                    .fold(Matrix::<f32>::zeros(4, 4), |sum, (f, w)| {
+                        sum + scaled(&f[0], f64::from(*w))
                     });
-                assert!(
-                    (&out[0] - &mixed).norm() < 1e-9,
-                    "offset {a:e}, step {step}"
-                );
-                if step == 1 && a >= 1e-3 {
+                let gap = (&out[0] - &mixed).norm();
+                assert!(gap < 1e-4, "offset {a:e}, step {step}: gap {gap:e}");
+                if step == 1 && a >= 1e-1 {
                     let null = -1. / (1.25 * a);
-                    assert!((weights[1] - null).abs() < 1e-6 * null.abs(), "{weights:?}");
+                    let found = f64::from(weights[1]);
+                    println!("offset {a:e}: null weight {found:.6} against {null:.6}");
+                    assert!((found - null).abs() < 1e-3 * null.abs(), "{weights:?}");
                 }
             }
             assert_eq!(
@@ -2091,12 +1694,12 @@ mod tests {
     /// `(4/3, 1/3, -2/3)` of the least `sum w_i^2`. The extrapolated Fock is their combination.
     #[test]
     fn extrapolation_of_parallel_errors_of_unequal_norm_minimizes_in_the_normalized_variables() {
-        let d = reference_density();
-        let mut diis = Diis::new();
+        let d = reference_density::<f32>();
+        let mut diis = Diis::<f32>::new();
         let focks = [
-            fock_with_error(1., [1., 0., 0.]),
-            fock_with_error(3., [2., 0., 0.]),
-            fock_with_error(7., [3., 0., 0.]),
+            fock_with_error::<f32>(1., [1., 0., 0.]),
+            fock_with_error::<f32>(3., [2., 0., 0.]),
+            fock_with_error::<f32>(7., [3., 0., 0.]),
         ];
         let out: Vec<_> = focks
             .iter()
@@ -2104,19 +1707,23 @@ mod tests {
             .collect();
         let weights = diis.weights().unwrap();
         for (w, want) in weights.iter().zip([21. / 13., -3. / 13., -5. / 13.]) {
-            assert!((w - want).abs() < 1e-9, "{weights:?}");
+            let gap = (f64::from(*w) - want).abs();
+            println!("parallel errors: weight {w:.7} differs from {want:.7} by {gap:.3e}");
+            assert!(gap < 1e-4, "{weights:?}");
         }
         let want = focks
             .iter()
             .zip(&weights)
-            .fold(Matrix::zeros(4, 4), |sum, (f, w)| {
-                sum + f * C64::new(*w, 0.)
+            .fold(Matrix::<f32>::zeros(4, 4), |sum, (f, w)| {
+                sum + scaled(f, f64::from(*w))
             });
-        assert!((&out[2][0] - &want).norm() < 1e-9, "{}", out[2][0]);
+        let gap = (&out[2][0] - &want).norm();
+        assert!(gap < 1e-4, "{}", out[2][0]);
     }
 
     /// The stored error offsets of the near-parallel sweep: the mode of the first two errors is
-    /// above the cutoff from `1e-2` down to `1e-5`, below it from `1e-7` down to one unit in
-    /// the last place of 1.
-    const OFFSETS: [f64; 8] = [1e-2, 1e-3, 1e-4, 1e-5, 1e-7, 1e-9, 1e-11, f64::EPSILON];
+    /// above the float32 cutoff at `1e-1`, below it from `1e-2` down to one unit in the last
+    /// place of 1 (where the two errors are equal to the bit); the weights of the dropped mode
+    /// are refused at `1e-2` and `1e-3` and accepted from `1e-5`.
+    const OFFSETS: [f64; 6] = [1e-1, 1e-2, 1e-3, 1e-5, 1e-7, f32::EPSILON as f64];
 }

@@ -350,9 +350,7 @@ fn a_tapered_state_lifts_into_density_matrices_of_its_sector_and_a_wrong_size_is
     assert!(inside > 0);
     // The reference determinant is inside; a state of the wrong size is refused outright.
     let reference = tapered.evaluate(&[], &[], true).unwrap();
-    assert!(tapered
-        .rdms(reference.state.as_slice(), false)
-        .is_ok());
+    assert!(tapered.rdms(reference.state.as_slice(), false).is_ok());
     assert!(tapered.rdms(&[C64::default(); 3], false).is_err());
 }
 

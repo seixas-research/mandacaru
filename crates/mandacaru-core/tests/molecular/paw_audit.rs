@@ -1,7 +1,7 @@
 //! Quantitative PAW formulation audits:
 //!
 //! 1. Rigid-shift egg-box audit of the molecular grid `ws` cross-term (`paw/molecular/mod.rs`)
-//!    across molecules (`H2`, `O2`, `H2O`, `CO`) and grid spacings (`0.50`, `0.35`, `0.25` Bohr),
+//!    across molecules (`H2`, `O2`, `H2O`, `CO`) and grid spacings (`0.50`, `0.40`, `0.25` Bohr),
 //!    decomposing the total egg-box ripple, the compensation-pairs (`ws`) ripple at both
 //!    reconverged and fixed densities, and the term-by-term analytic net force sum.
 //! 2. Periodic beyond-multipole augmentation remainder evaluation (`periodic/setup/remainder.rs` +
@@ -184,7 +184,8 @@ fn run_ws_audit_for_case(
     cell: f64,
     spacings: &[f64],
 ) -> Vec<(f64, f64, f64)> {
-    let offsets = [0.0, 0.25, 0.50, 0.75];
+    // The ripple is periodic in the grid step: 0, 1/4 and 1/2 hold its extremes and the probe.
+    let offsets = [0.0, 0.25, 0.50];
     let mut results = Vec::new();
     for &h in spacings {
         let base = build_molecule(ctx, "pbe-sr", elements, numbers, positions, shells, cell, h);
@@ -198,31 +199,28 @@ fn run_ws_audit_for_case(
         let mut e_ws_fixed_d = Vec::new();
         let mut max_overlap_drift = 0.0f64;
 
+        // The geometry and the state at frac = 0.25 are kept: the gradient decomposition below is
+        // taken there, at the very geometry the offset loop has just solved.
+        let mut quarter: Option<(MolecularIntegrals, MeanField)> = None;
         for &frac in &offsets {
             let shift = [frac * h, 0., 0.];
-            let shifted_holder;
-            let shifted: &MolecularIntegrals = if frac == 0. {
-                &base
-            } else {
-                shifted_holder = base.at_geometry(translate_geometry(&base, shift)).unwrap();
-                &shifted_holder
-            };
+            let shifted_holder =
+                (frac != 0.).then(|| base.at_geometry(translate_geometry(&base, shift)).unwrap());
+            let shifted: &MolecularIntegrals = shifted_holder.as_ref().unwrap_or(&base);
             let s_diff = (&shifted.corrections.as_ref().unwrap().overlap - &s0)
                 .abs()
                 .max();
             max_overlap_drift = max_overlap_drift.max(s_diff);
-            let state_holder;
-            let state: &MeanField = if frac == 0. {
-                &base_state
-            } else {
-                state_holder = solve_ks(shifted, particles);
-                &state_holder
-            };
+            let state_holder = (frac != 0.).then(|| solve_ks(shifted, particles));
+            let state: &MeanField = state_holder.as_ref().unwrap_or(&base_state);
             e_tot.push(state.free_energy() + shifted.nuclear);
             e_pairs_scf.push(pair_energy(shifted, &total_density(state)));
             let s_inv_half = shifted.lowdin.clone().try_inverse().unwrap();
             let d_fixed_ortho = &s_inv_half * &ao_d0 * &s_inv_half;
             e_ws_fixed_d.push(pair_energy(shifted, &d_fixed_ortho));
+            if frac == 0.25 {
+                quarter = shifted_holder.zip(state_holder);
+            }
         }
 
         let tot_span = span(&e_tot);
@@ -230,11 +228,7 @@ fn run_ws_audit_for_case(
         let ws_span = span(&e_ws_fixed_d);
 
         // Gradient decomposition at frac = 0.25 (off grid symmetry) + FD check on ws slope.
-        let probe_shift = [0.25 * h, 0., 0.];
-        let probe = base
-            .at_geometry(translate_geometry(&base, probe_shift))
-            .unwrap();
-        let probe_state = solve_ks(&probe, particles);
+        let (probe, probe_state) = quarter.expect("the offsets hold 0.25");
         let (terms, total_net) = net_by_term(&probe, &probe_state);
         let mut comp_center_x = 0.;
         let mut comp_basis_x = 0.;
@@ -320,10 +314,10 @@ fn rigid_shift_egg_box_audit_of_molecular_ws_cross_term() {
         &[[0.07, 0.11, -0.71], [-0.03, -0.05, 0.72]],
         &[0, 1],
         [1, 1],
-        12.,
-        &[0.50, 0.35, 0.25],
+        10.,
+        &[0.50, 0.25],
     );
-    assert!(h2[2].1 < h2[0].1 * 0.05 && h2[2].1 < 2e-5, "H2: {h2:?}");
+    assert!(h2[1].1 < h2[0].1 * 0.05 && h2[1].1 < 2e-5, "H2: {h2:?}");
     let h2o = run_ws_audit_for_case(
         &ctx,
         "H2O",
@@ -336,8 +330,8 @@ fn rigid_shift_egg_box_audit_of_molecular_ws_cross_term() {
         ],
         &[0, 1, 2],
         [4, 4],
-        12.,
-        &[0.50, 0.35],
+        10.,
+        &[0.50, 0.40],
     );
     assert!(
         h2o[1].1 < h2o[0].1 && h2o[0].1 < 5e-3,
@@ -758,56 +752,29 @@ fn run_periodic_remainder_cases(
     by_label
 }
 
+/// The periodic beyond-multipole remainder of diamond silicon is negligible (the augmentation
+/// spheres do not overlap). The Cu FCC and Fe BCC cases this audit once also ran asserted only that
+/// their SCF converged and gave a finite energy (their remainder reader was deleted on 2026-11-25);
+/// the 3d-metal SCFs are covered by the crystal harness, and the two cases cost 15 s of this
+/// test's 20 s (the test budget of 2026-12-09).
 #[test]
-fn periodic_beyond_multipole_remainder_3d_metals_audit() {
+fn periodic_beyond_multipole_remainder_of_silicon_is_negligible() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let a_cu = 3.615 / 0.529177210903;
-    let a_fe = 2.866 / 0.529177210903;
     let a_si = 5.431 / 0.529177210903;
-    let cases = [
-        CrystalCaseSpec {
-            label: "Cu_FCC(eq)",
-            symbol: "Cu",
-            lattice_bohr: [
-                [0., 0.5 * a_cu, 0.5 * a_cu],
-                [0.5 * a_cu, 0., 0.5 * a_cu],
-                [0.5 * a_cu, 0.5 * a_cu, 0.],
-            ],
-            atoms_frac: &[[0., 0., 0.]],
-            moments: &[0.],
-            grid: [12, 12, 12],
-            kmesh: [4, 4, 4],
-            spin: false,
-        },
-        CrystalCaseSpec {
-            label: "Fe_BCC(FM)",
-            symbol: "Fe",
-            lattice_bohr: [
-                [-0.5 * a_fe, 0.5 * a_fe, 0.5 * a_fe],
-                [0.5 * a_fe, -0.5 * a_fe, 0.5 * a_fe],
-                [0.5 * a_fe, 0.5 * a_fe, -0.5 * a_fe],
-            ],
-            atoms_frac: &[[0., 0., 0.]],
-            moments: &[2.2],
-            grid: [12, 12, 12],
-            kmesh: [4, 4, 4],
-            spin: true,
-        },
-        CrystalCaseSpec {
-            label: "Si_diamond",
-            symbol: "Si",
-            lattice_bohr: [
-                [0., 0.5 * a_si, 0.5 * a_si],
-                [0.5 * a_si, 0., 0.5 * a_si],
-                [0.5 * a_si, 0.5 * a_si, 0.],
-            ],
-            atoms_frac: &[[0., 0., 0.], [0.25, 0.25, 0.25]],
-            moments: &[0., 0.],
-            grid: [14, 14, 14],
-            kmesh: [4, 4, 4],
-            spin: false,
-        },
-    ];
+    let cases = [CrystalCaseSpec {
+        label: "Si_diamond",
+        symbol: "Si",
+        lattice_bohr: [
+            [0., 0.5 * a_si, 0.5 * a_si],
+            [0.5 * a_si, 0., 0.5 * a_si],
+            [0.5 * a_si, 0.5 * a_si, 0.],
+        ],
+        atoms_frac: &[[0., 0., 0.], [0.25, 0.25, 0.25]],
+        moments: &[0., 0.],
+        grid: [14, 14, 14],
+        kmesh: [4, 4, 4],
+        spin: false,
+    }];
     let by_label = run_periodic_remainder_cases(&ctx, &cases);
     // Inter-atomic remainder is negligible when augmentation spheres do not overlap.
     assert!(by_label["Si_diamond"].inter_rem.abs() < 1e-5);

@@ -212,12 +212,7 @@ pub(super) fn minimize<'p, T: Scalar>(
                     .map(|(a, b)| *a + factor * (*a - *b))
                     .collect::<Vec<_>>()
             };
-            let Some(reflected) = evaluate(
-                trial(T::ONE),
-                options,
-                &mut history,
-                &mut objective,
-            )?
+            let Some(reflected) = evaluate(trial(T::ONE), options, &mut history, &mut objective)?
             else {
                 message = "evaluation budget exhausted".into();
                 break;

@@ -2,6 +2,7 @@ mod hubbard_response_support;
 mod hubbard_slater_support;
 mod hubbard_spinor_support;
 
+mod accumulator;
 mod angular;
 mod autodiff;
 mod context_layout;

@@ -13,11 +13,11 @@ use super::{
     wannier::sampling::{self, Augmentation, Frame},
     Crystal, PeriodicResult,
 };
-use mandacaru_math::{product, Context, Error, Reservation, Result, C64};
+use crate::real::PeriodicReal;
+use mandacaru_math::{product, raised_tolerance, Context, Error, Real, Reservation, Result};
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
 use std::f64::consts::PI;
-
-type Matrix = DMatrix<C64>;
 
 /// The matrices of the points a pass visits, kept for a second pass over the same list of points
 /// (the window pass and the transitions pass of the dielectric function), so that each point's
@@ -33,22 +33,22 @@ type Matrix = DMatrix<C64>;
 /// within a quarter of the memory that is free when the store is made; [`Kept::release`] gives
 /// them all back, for a pass that needs the memory.
 #[derive(Default)]
-pub struct Kept {
+pub struct Kept<R: PeriodicReal = f64> {
     cap: usize,
     bytes: usize,
-    chunks: Vec<KeptChunk>,
+    chunks: Vec<KeptChunk<R>>,
 }
 
-struct KeptChunk {
+struct KeptChunk<R: PeriodicReal> {
     fractional: Vec<[f64; 3]>,
-    points: Vec<super::KPoint>,
+    points: Vec<super::KPoint<R>>,
     /// What the chunk's matrices hold of the context's budget.
     hold: Reservation,
     /// The chunk's share of the cap: its samples and its matrices.
     bytes: usize,
 }
 
-impl Kept {
+impl<R: PeriodicReal> Kept<R> {
     /// Keeps nothing: a pass that is handed it forms every chunk and reads none.
     pub fn none() -> Self {
         Self::default()
@@ -101,13 +101,13 @@ impl Kept {
         Ok(ctx.reserve(product(&[points, matrices])?).ok())
     }
 
-    fn push(&mut self, chunk: KeptChunk) {
+    fn push(&mut self, chunk: KeptChunk<R>) {
         self.bytes += chunk.bytes;
         self.chunks.push(chunk);
     }
 
     /// The chunk formed at exactly these points, taken out of the store.
-    fn take(&mut self, fractional: &[[f64; 3]]) -> Option<KeptChunk> {
+    fn take(&mut self, fractional: &[[f64; 3]]) -> Option<KeptChunk<R>> {
         let at = self
             .chunks
             .iter()
@@ -119,26 +119,38 @@ impl Kept {
 }
 
 /// What a pass of [`Sampler::visit_at`] does with the matrices of its chunks.
-enum Reuse<'k> {
+enum Reuse<'k, R: PeriodicReal> {
     /// Forms them and drops them after the chunk.
     No,
     /// Keeps the chunks the store admits.
-    Keep(&'k mut Kept),
+    Keep(&'k mut Kept<R>),
     /// Reads the chunks the store holds, forms the others.
-    Read(&'k mut Kept),
+    Read(&'k mut Kept<R>),
 }
 
 /// The smallest gap (Hartree) that separates a band group from its neighbors.
 pub const SEPARATION: f64 = 1e-6;
 
+/// Rounding units of a level below which two levels of a k-point are not told apart at a
+/// precision whose rounding exceeds [`SEPARATION`]: eigenvalues of a float32 Hamiltonian carry
+/// a few units of noise, which would split a degenerate set of the exact one.
+const SEPARATION_UNITS: u32 = 64;
+
+/// [`SEPARATION`] in the scalar `R`, raised to [`SEPARATION_UNITS`] of its rounding where that is
+/// larger (float64 keeps `1e-6`).
+pub fn separation<R: Real>() -> R {
+    raised_tolerance::<R>(SEPARATION, SEPARATION_UNITS)
+}
+
 /// The degenerate sets of a k-point's `levels` (ascending): the runs of consecutive bands, each
 /// within [`SEPARATION`] of the next. The states of a set are mixed by whatever gauge the
 /// diagonalization picked, so only quantities summed over a whole set are gauge independent.
-pub fn degenerate_sets(levels: &[f64]) -> Vec<std::ops::Range<usize>> {
+pub fn degenerate_sets<R: Real>(levels: &[R]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
+    let gap = separation::<R>();
     for b in 1..=levels.len() {
-        if b == levels.len() || (levels[b] - levels[b - 1]).abs() > SEPARATION {
+        if b == levels.len() || (levels[b] - levels[b - 1]).mag() > gap {
             out.push(start..b);
             start = b;
         }
@@ -202,23 +214,26 @@ impl MeshIndex {
 
 /// A converged crystal with the setup that makes its states at any k-point and the PAW
 /// one-center geometry of their overlaps.
-pub struct Sampler<'a> {
-    pub crystal: &'a Crystal,
-    pub state: &'a PeriodicResult,
+pub struct Sampler<'a, R: PeriodicReal = f64> {
+    pub crystal: &'a Crystal<R>,
+    pub state: &'a PeriodicResult<R>,
     pub setup: &'a PeriodicSetup,
     /// Lattice vectors as columns (Bohr).
     pub lattice: Matrix3<f64>,
     /// Reciprocal lattice vectors `G_j` as columns (1/Bohr), `G_i . a_j = 2 pi delta_ij`.
     pub reciprocal: Matrix3<f64>,
-    augmentation: Augmentation<'a>,
+    augmentation: Augmentation<'a, R>,
 }
 
-impl<'a> Sampler<'a> {
+impl<'a, R: PeriodicReal> Sampler<'a, R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// Refuses an unconverged SCF (its states would belong to an unconverged Hamiltonian) and a
     /// setup that describes another cell.
     pub fn new(
-        crystal: &'a Crystal,
-        state: &'a PeriodicResult,
+        crystal: &'a Crystal<R>,
+        state: &'a PeriodicResult<R>,
         setup: &'a PeriodicSetup,
     ) -> Result<Self> {
         if !state.converged {
@@ -270,7 +285,7 @@ impl<'a> Sampler<'a> {
     }
 
     /// The PAW one-center geometry of the overlaps.
-    pub fn augmentation(&self) -> &Augmentation<'a> {
+    pub fn augmentation(&self) -> &Augmentation<'a, R> {
         &self.augmentation
     }
 
@@ -281,9 +296,9 @@ impl<'a> Sampler<'a> {
         &self,
         mesh: &MeshIndex,
         bands: &[Vec<usize>],
-        mut inspect: impl FnMut(usize, &Frame) -> Result<()>,
-    ) -> Result<Vec<Vec<Frame>>> {
-        let mut out: Vec<Vec<Frame>> = (0..self.channels()).map(|_| vec![]).collect();
+        mut inspect: impl FnMut(usize, &Frame<R>) -> Result<()>,
+    ) -> Result<Vec<Vec<Frame<R>>>> {
+        let mut out: Vec<Vec<Frame<R>>> = (0..self.channels()).map(|_| vec![]).collect();
         self.visit(mesh, bands, |s, frame| {
             inspect(s, &frame)?;
             out[s].push(frame);
@@ -299,7 +314,7 @@ impl<'a> Sampler<'a> {
         &self,
         mesh: &MeshIndex,
         bands: &[Vec<usize>],
-        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+        mut visit: impl FnMut(usize, Frame<R>) -> Result<()>,
     ) -> Result<()> {
         self.visit_points(mesh, bands, |s, frame, _| visit(s, frame))
     }
@@ -309,7 +324,7 @@ impl<'a> Sampler<'a> {
         &self,
         mesh: &MeshIndex,
         bands: &[Vec<usize>],
-        visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
+        visit: impl FnMut(usize, Frame<R>, &super::KPoint<R>) -> Result<()>,
     ) -> Result<()> {
         self.visit_at(mesh.points(), |i| mesh.point(i), bands, Reuse::No, visit)
     }
@@ -320,7 +335,7 @@ impl<'a> Sampler<'a> {
         &self,
         points: &[[f64; 3]],
         bands: &[Vec<usize>],
-        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+        mut visit: impl FnMut(usize, Frame<R>) -> Result<()>,
     ) -> Result<()> {
         self.visit_at(
             points.len(),
@@ -338,8 +353,8 @@ impl<'a> Sampler<'a> {
         &self,
         points: &[[f64; 3]],
         bands: &[Vec<usize>],
-        kept: &mut Kept,
-        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+        kept: &mut Kept<R>,
+        mut visit: impl FnMut(usize, Frame<R>) -> Result<()>,
     ) -> Result<()> {
         self.visit_at(
             points.len(),
@@ -358,8 +373,8 @@ impl<'a> Sampler<'a> {
         &self,
         points: &[[f64; 3]],
         bands: &[Vec<usize>],
-        kept: &mut Kept,
-        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+        kept: &mut Kept<R>,
+        mut visit: impl FnMut(usize, Frame<R>) -> Result<()>,
     ) -> Result<()> {
         self.visit_at(
             points.len(),
@@ -380,9 +395,9 @@ impl<'a> Sampler<'a> {
     pub fn visit_listed_formed(
         &self,
         points: &[[f64; 3]],
-        formed: &[super::KPoint],
+        formed: &[super::KPoint<R>],
         bands: &[Vec<usize>],
-        mut visit: impl FnMut(usize, Frame) -> Result<()>,
+        mut visit: impl FnMut(usize, Frame<R>) -> Result<()>,
     ) -> Result<()> {
         let one_call = self.chunk_of(points.len())? >= points.len();
         let same = formed.len() == points.len()
@@ -434,8 +449,8 @@ impl<'a> Sampler<'a> {
         count: usize,
         at: impl Fn(usize) -> [f64; 3],
         bands: &[Vec<usize>],
-        mut reuse: Reuse<'_>,
-        mut visit: impl FnMut(usize, Frame, &super::KPoint) -> Result<()>,
+        mut reuse: Reuse<'_, R>,
+        mut visit: impl FnMut(usize, Frame<R>, &super::KPoint<R>) -> Result<()>,
     ) -> Result<()> {
         if bands.len() != self.channels() {
             return Err(invalid("a k mesh needs a band list for every spin channel"));
@@ -474,7 +489,12 @@ impl<'a> Sampler<'a> {
                             _ => None,
                         };
                         let weights = vec![1. / fractional.len() as f64; fractional.len()];
-                        let points = self.setup.matrices_at(ctx, &fractional, &weights)?;
+                        let points = self
+                            .setup
+                            .matrices_at(ctx, &fractional, &weights)?
+                            .into_iter()
+                            .map(|point| point.in_scalar::<R>())
+                            .collect::<Vec<_>>();
                         if points.len() != fractional.len() {
                             return Err(invalid(
                                 "the setup made the wrong number of mesh k-points",
@@ -483,7 +503,7 @@ impl<'a> Sampler<'a> {
                         (points, hold)
                     }
                 };
-                let mut each = |point: &super::KPoint| -> Result<()> {
+                let mut each = |point: &super::KPoint<R>| -> Result<()> {
                     for (s, selection) in bands.iter().enumerate() {
                         if selection.is_empty() {
                             continue;
@@ -523,7 +543,12 @@ impl<'a> Sampler<'a> {
 
     /// The overlap `M_mn = <psi_m(left)| e^{-ib.r} |psi_n(right)>` with the true displacement `b`
     /// (1/Bohr), smooth part and exact one-center part ([`sampling::link`]).
-    pub fn overlap(&self, left: &Frame, right: &Frame, b: [f64; 3]) -> Result<Matrix> {
+    pub fn overlap(
+        &self,
+        left: &Frame<R>,
+        right: &Frame<R>,
+        b: [f64; 3],
+    ) -> Result<DMatrix<Complex<R>>> {
         sampling::link(self.crystal, left, right, b, &self.augmentation)
     }
 }
@@ -531,7 +556,12 @@ impl<'a> Sampler<'a> {
 /// The band group `bands` (ascending indices into the frame's levels) of `channel` is separated
 /// from every band outside it by more than [`SEPARATION`] at this frame's k-point. `context`
 /// names the consumer in the error.
-pub fn check_isolated(frame: &Frame, channel: usize, bands: &[usize], context: &str) -> Result<()> {
+pub fn check_isolated<R: PeriodicReal>(
+    frame: &Frame<R>,
+    channel: usize,
+    bands: &[usize],
+    context: &str,
+) -> Result<()> {
     let levels = frame.levels.as_slice();
     let inside = |b: usize| bands.contains(&b);
     for &band in bands {
@@ -541,7 +571,7 @@ pub fn check_isolated(frame: &Frame, channel: usize, bands: &[usize], context: &
         for neighbor in [band.checked_sub(1), Some(band + 1)].into_iter().flatten() {
             if neighbor < levels.len()
                 && !inside(neighbor)
-                && (levels[band] - levels[neighbor]).abs() <= SEPARATION
+                && (levels[band] - levels[neighbor]).mag() <= separation::<R>()
             {
                 return Err(Error::Invalid(format!(
                     "band {band} of channel {channel} touches band {neighbor} at k = {:?}: the \
@@ -552,4 +582,31 @@ pub fn check_isolated(frame: &Frame, channel: usize, bands: &[usize], context: &
         }
     }
     Ok(())
+}
+
+/// Whether a crystal of this precision is read in float32 (its states are narrowed once to `f32`
+/// for the Bloch-state quantities), else in float64.
+pub fn reads_in_float32(crystal: &Crystal) -> bool {
+    crystal.precision == mandacaru_math::storage::Precision::Float32
+}
+
+/// Runs `$body` with `$sampler` the [`Sampler`] of the crystal in the scalar of its precision: a
+/// float32 crystal and its result are narrowed once (exactly: they hold float32 values) and read
+/// in float32, any other in float64. `$body` is compiled for both scalars, so it names no
+/// precision; it may use `?` (the macro is used inside a function returning
+/// `mandacaru_math::Result`).
+#[macro_export]
+macro_rules! with_sampler {
+    ($crystal:expr, $state:expr, $setup:expr, |$sampler:ident| $body:expr) => {{
+        let (crystal, state, setup) = ($crystal, $state, $setup);
+        if $crate::bloch_mesh::reads_in_float32(crystal) {
+            let narrow = crystal.converted::<f32>()?;
+            let narrow_state = state.converted::<f32>(&crystal.context)?;
+            let $sampler = $crate::bloch_mesh::Sampler::new(&narrow, &narrow_state, setup)?;
+            $body
+        } else {
+            let $sampler = $crate::bloch_mesh::Sampler::new(crystal, state, setup)?;
+            $body
+        }
+    }};
 }
