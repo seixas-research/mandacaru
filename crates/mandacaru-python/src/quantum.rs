@@ -385,7 +385,9 @@ pub use helpers::{
     PyRdmMeasurement,
 };
 pub use operator::{optimizer_evaluation_bound, PyOperator};
-pub use search::{search_temperature, validate_search};
+pub use search::{
+    adaptive_exploration_step, scale_exploration_options, search_temperature, validate_search,
+};
 
 #[pyclass(name = "QuantumProblem", module = "mandacaru._native", frozen)]
 pub struct PyQuantumProblem {
@@ -830,7 +832,7 @@ impl PyQuantumProblem {
             inner,
         })
     }
-    #[pyo3(signature=(weights,*,adapt=false,trotter=false,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,max_growth=50,gradient_tolerance=Some(1e-7),energy_tolerance=None,initial_parameters=None,resume=None,sparse_kernels=true,reuse_evaluations=true))]
+    #[pyo3(signature=(weights,*,adapt=false,trotter=false,optimizer="BFGS",max_iterations=300,max_evaluations=5000,tolerance=Some(1e-9),track_best=true,max_growth=50,gradient_tolerance=Some(1e-7),energy_tolerance=None,initial_parameters=None,resume=None,sparse_kernels=true,reuse_evaluations=true,executor=None))]
     #[allow(clippy::too_many_arguments)]
     fn solve_subspace<'py>(
         &self,
@@ -850,6 +852,7 @@ impl PyQuantumProblem {
         resume: Option<&super::persistence::PySnapshot>,
         sparse_kernels: bool,
         reuse_evaluations: bool,
+        executor: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.solve_subspace_impl(
             py,
@@ -868,6 +871,7 @@ impl PyQuantumProblem {
             resume,
             sparse_kernels,
             reuse_evaluations,
+            executor,
         )
     }
     /// Filter the operator pool to Bloch crystal-momentum conserving excitations modulo `mesh`.

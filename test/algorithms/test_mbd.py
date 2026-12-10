@@ -127,11 +127,53 @@ class TestMolecularMbd:
         assert "mbd_3_body_eV" in summary
         assert "mbd_4_body_eV" in summary
 
+    def test_n2_r2scan_mbd_energy_and_forces(self, tmp_path):
+        mol_bare = _n2()
+        mol_bare.calc = Mandacaru(
+            method="dft",
+            xc="r2scan",
+            basis=BASIS,
+            grid_spacing=0.35,
+            scf_options=SCF_MOL,
+            trace=False,
+        )
+        e_bare = mol_bare.get_potential_energy()
+        f_bare = mol_bare.get_forces()
+
+        log_path = tmp_path / "n2_r2scan_mbd.log"
+        mol_mbd = _n2()
+        mol_mbd.calc = Mandacaru(
+            method="dft",
+            xc="r2scan",
+            vdw="mbd",
+            basis=BASIS,
+            grid_spacing=0.35,
+            scf_options=SCF_MOL,
+            txt=str(log_path),
+            trace=False,
+        )
+        e_mbd = mol_mbd.get_potential_energy()
+        f_mbd = mol_mbd.get_forces()
+
+        disp = mol_mbd.calc.result.dispersion
+        assert disp is not None
+        assert disp["method"] == "mbd"
+        assert disp["beta"] == pytest.approx(1.0)
+        assert disp["energy_ha"] < 0.0
+        assert disp["energy_ev"] < 0.0
+        assert e_mbd == pytest.approx(e_bare + disp["energy_ev"], abs=1e-10)
+        assert np.allclose(f_mbd, f_bare + disp["forces_ev_angstrom"], atol=1e-10)
+
+        parsed = parse_output(str(log_path))
+        summary = parsed["summary"]
+        assert summary["vdw"] == "mbd"
+        assert float(summary["mbd_beta"]) == pytest.approx(1.0, abs=1e-4)
+
     def test_mbd_refusals(self):
         with pytest.raises(ValueError, match="rvv10"):
             Mandacaru(method="dft", xc="pbe+rvv10", vdw="mbd", basis=BASIS)
         with pytest.raises(NotImplementedError, match="mbd_beta"):
-            Mandacaru(method="dft", xc="r2scan", vdw="mbd", basis=BASIS)
+            Mandacaru(method="dft", xc="lda", vdw="mbd", basis=BASIS)
 
 
 class TestPeriodicMbd:
@@ -201,3 +243,119 @@ class TestPeriodicMbd:
         stress = crys.get_stress()
         assert stress.shape == (6,)
         assert np.all(np.isfinite(stress))
+
+    def test_lih_crystal_r2scan_mbd_energy_and_stress(self):
+        crys_bare = _lih_crystal()
+        crys_bare.calc = Mandacaru(
+            method="dft",
+            xc="r2scan",
+            basis=BASIS,
+            grid_spacing=0.45,
+            kpts={"size": (2, 2, 2), "gamma": True},
+            smearing={"method": "fermi-dirac", "width": 0.1},
+            symmetry=True,
+            periodic_scf_options=SCF_PER,
+            trace=False,
+        )
+        e_bare = crys_bare.get_potential_energy()
+        s_bare = crys_bare.get_stress()
+
+        crys_mbd = _lih_crystal()
+        crys_mbd.calc = Mandacaru(
+            method="dft",
+            xc="r2scan",
+            vdw="mbd",
+            basis=BASIS,
+            grid_spacing=0.45,
+            kpts={"size": (2, 2, 2), "gamma": True},
+            smearing={"method": "fermi-dirac", "width": 0.1},
+            symmetry=True,
+            periodic_scf_options=SCF_PER,
+            trace=False,
+        )
+        e_mbd = crys_mbd.get_potential_energy()
+        s_mbd = crys_mbd.get_stress()
+
+        disp = crys_mbd.calc.result.dispersion
+        assert disp is not None
+        assert disp["method"] == "mbd"
+        assert disp["beta"] == pytest.approx(1.0)
+        assert disp["energy_ha"] < 0.0
+        assert e_mbd == pytest.approx(e_bare + disp["energy_ev"], abs=1e-9)
+        assert not np.allclose(s_mbd, s_bare, atol=1e-8)
+
+
+class TestMbdNl:
+    def test_n2_pbe_and_r2scan_mbd_nl_differ_from_rsscs(self, tmp_path):
+        energies = {}
+        for xc in ("pbe", "r2scan"):
+            mol_nl = _n2()
+            log_path = tmp_path / f"n2_{xc}_mbd_nl.log"
+            mol_nl.calc = Mandacaru(
+                method="dft",
+                xc=xc,
+                vdw="mbd-nl",
+                basis=BASIS,
+                grid_spacing=0.35,
+                scf_options=SCF_MOL,
+                txt=str(log_path),
+                trace=False,
+            )
+            e_nl = mol_nl.get_potential_energy()
+            f_nl = mol_nl.get_forces()
+            disp_nl = mol_nl.calc.result.dispersion
+            assert disp_nl is not None
+            assert disp_nl["method"] == "mbd-nl"
+            assert disp_nl["energy_ha"] < 0.0
+            assert np.all(np.isfinite(f_nl))
+            parsed = parse_output(str(log_path))
+            assert parsed["summary"]["vdw"] == "mbd-nl"
+
+            mol_rs = _n2()
+            mol_rs.calc = Mandacaru(
+                method="dft",
+                xc=xc,
+                vdw="mbd",
+                basis=BASIS,
+                grid_spacing=0.35,
+                scf_options=SCF_MOL,
+                trace=False,
+            )
+            _ = mol_rs.get_potential_energy()
+            disp_rs = mol_rs.calc.result.dispersion
+            assert disp_nl["energy_ha"] != pytest.approx(disp_rs["energy_ha"], abs=1e-6)
+            energies[xc] = (e_nl, disp_nl["energy_ev"])
+        assert energies["pbe"][1] < 0.0 and energies["r2scan"][1] < 0.0
+
+    def test_lih_crystal_pbe_mbd_nl_energy_and_stress(self):
+        crys = _lih_crystal()
+        crys.calc = Mandacaru(
+            method="dft",
+            xc="pbe",
+            vdw="mbd-nl",
+            basis=BASIS,
+            grid_spacing=0.45,
+            kpts={"size": (2, 2, 2), "gamma": True},
+            smearing={"method": "fermi-dirac", "width": 0.1},
+            symmetry=True,
+            periodic_scf_options=SCF_PER,
+            trace=False,
+        )
+        e_nl = crys.get_potential_energy()
+        s_nl = crys.get_stress()
+        disp = crys.calc.result.dispersion
+        assert disp is not None
+        assert disp["method"] == "mbd-nl"
+        assert disp["beta"] == pytest.approx(0.81)
+        assert disp["energy_ha"] < 0.0
+        assert np.isfinite(e_nl)
+        assert np.all(np.isfinite(s_nl))
+
+    def test_mbd_nl_compatibility_and_refusals(self):
+        with pytest.raises(ValueError, match="rvv10"):
+            Mandacaru(method="dft", xc="pbe+rvv10", vdw="mbd-nl", basis=BASIS)
+        with pytest.raises(NotImplementedError, match="mbd_beta"):
+            Mandacaru(method="dft", xc="rpbe", vdw="mbd-nl", basis=BASIS)
+        calc = Mandacaru(method="dft", xc="pbe0", vdw="mbd-nl", basis=BASIS)
+        assert calc.xc == "pbe0"
+        assert calc._vdw == "mbd-nl"

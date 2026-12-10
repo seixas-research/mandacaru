@@ -293,6 +293,12 @@ impl<T: Scalar> QuantumProblem<T> {
                     } else {
                         self.probe_with_mode(seq, params, true, options.sparse_kernels)?.energy
                     };
+                    let move_weights = match (learned, graph.as_ref()) {
+                        (Some(model), Some(g)) => {
+                            model.move_weights(ctx, g, seq, options.move_weights)?
+                        }
+                        _ => options.move_weights.map(T::constant),
+                    };
                     Ok(Evaluated {
                         cost: energy + T::constant(options.length_penalty) * T::constant(seq.len() as f64),
                         sequence: seq.to_vec(),
@@ -300,6 +306,7 @@ impl<T: Scalar> QuantumProblem<T> {
                         energy,
                         screen: None,
                         weights: None,
+                        move_weights,
                         hessian: None,
                         success: true,
                         message: "resumed state".into(),

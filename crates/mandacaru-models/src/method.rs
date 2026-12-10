@@ -14,6 +14,9 @@ pub enum Dispersion {
     Ts,
     /// Many-Body Dispersion (`MBD@rsSCS`), added to the energy, free energy, forces, and stress.
     Mbd,
+    /// Nonlocal Many-Body Dispersion (`MBD-NL`, Hermann & Tkatchenko 2020), added to the energy,
+    /// free energy, forces, and stress.
+    MbdNl,
 }
 
 impl Dispersion {
@@ -22,6 +25,7 @@ impl Dispersion {
             Self::Rvv10 => "rvv10",
             Self::Ts => "ts",
             Self::Mbd => "mbd",
+            Self::MbdNl => "mbd-nl",
         }
     }
 }
@@ -60,9 +64,9 @@ impl Method {
                 "rvv10" => {
                     let base = lowered("pbe");
                     if !base.ends_with("+rvv10") {
-                        if base != "pbe" && base != "r2scan" {
+                        if !matches!(base.as_str(), "pbe" | "r2scan" | "hse06") {
                             return Err(Error::Invalid(format!(
-                                "vdw='rvv10' can only be combined with 'pbe' or 'r2scan', not {}",
+                                "vdw='rvv10' can only be combined with 'pbe', 'r2scan' or 'hse06', not {}",
                                 repr(xc)
                             )));
                         }
@@ -92,9 +96,20 @@ impl Method {
                     }
                     Some(Dispersion::Mbd)
                 }
+                "mbd-nl" => {
+                    if lowered("lda").ends_with("+rvv10") {
+                        check(
+                            Feature::MbdWithRvv10,
+                            System::Any,
+                            Property::Options,
+                            &lowered("lda"),
+                        )?;
+                    }
+                    Some(Dispersion::MbdNl)
+                }
                 _ => {
                     return Err(Error::Invalid(format!(
-                        "unknown vdw choice {}; supported vdw options are 'rvv10', 'ts' and 'mbd'",
+                        "unknown vdw choice {}; supported vdw options are 'rvv10', 'ts', 'mbd' and 'mbd-nl'",
                         repr(Some(raw))
                     )))
                 }
@@ -102,17 +117,31 @@ impl Method {
         };
         let functional = match name.as_deref() {
             None => None,
-            Some(name) => Some(FUNCTIONALS.iter().find(|f| f.name == name).ok_or_else(|| {
-                let names: Vec<String> = FUNCTIONALS
+            Some(name) => Some(
+                FUNCTIONALS
                     .iter()
-                    .map(|f| format!("'{}'", f.name))
-                    .collect();
-                Error::Invalid(format!(
-                    "expected a canonical XC name in ({})",
-                    names.join(", ")
-                ))
-            })?),
+                    .filter(|f| f.name != "hf")
+                    .find(|f| f.name == name)
+                    .ok_or_else(|| {
+                        let names: Vec<String> = FUNCTIONALS
+                            .iter()
+                            .filter(|f| f.name != "hf")
+                            .map(|f| format!("'{}'", f.name))
+                            .collect();
+                        Error::Invalid(format!(
+                            "expected a canonical XC name in ({})",
+                            names.join(", ")
+                        ))
+                    })?,
+            ),
         };
+        if let Some(func) = functional {
+            if func.double_hybrid.is_some() && dispersion.is_some() {
+                return Err(Error::Unsupported(
+                    "double-hybrid functionals (b2plyp, pbe0-dh, hse06-dh) cannot be combined with vdw dispersion corrections".into(),
+                ));
+            }
+        }
         Ok(Self {
             functional,
             dispersion,
@@ -157,7 +186,7 @@ impl Dispersion {
     pub fn adds_to(self, _total: Total, _system: System) -> Result<bool> {
         match self {
             Self::Rvv10 => Ok(false),
-            Self::Ts | Self::Mbd => Ok(true),
+            Self::Ts | Self::Mbd | Self::MbdNl => Ok(true),
         }
     }
 }
@@ -206,20 +235,28 @@ mod tests {
         let message = |r: Result<Method>| r.unwrap_err().to_string();
         assert_eq!(
             message(named(Some("lda"), "rvv10")),
-            "vdw='rvv10' can only be combined with 'pbe' or 'r2scan', not 'lda'"
+            "vdw='rvv10' can only be combined with 'pbe', 'r2scan' or 'hse06', not 'lda'"
         );
+        let hse_rvv10 = named(Some("hse06"), "rvv10").unwrap();
+        assert_eq!(hse_rvv10.xc(), Some("hse06+rvv10"));
+        assert_eq!(hse_rvv10.dispersion, Some(Dispersion::Rvv10));
         assert_eq!(
             message(named(Some("pbe+rvv10"), "ts")),
             "cannot combine vdw='ts' with an rvv10 functional"
         );
         assert_eq!(
             message(named(None, "d4")),
-            "unknown vdw choice 'd4'; supported vdw options are 'rvv10', 'ts' and 'mbd'"
+            "unknown vdw choice 'd4'; supported vdw options are 'rvv10', 'ts', 'mbd' and 'mbd-nl'"
         );
         let mbd = named(Some("pbe"), " MBD ").unwrap();
         assert_eq!(
             (mbd.xc(), mbd.dispersion),
             (Some("pbe"), Some(Dispersion::Mbd))
+        );
+        let mbd_nl = named(Some("pbe"), "mbd-nl").unwrap();
+        assert_eq!(
+            (mbd_nl.xc(), mbd_nl.dispersion),
+            (Some("pbe"), Some(Dispersion::MbdNl))
         );
         assert_eq!(
             message(named(Some("r2scan+rvv10"), "mbd")),
@@ -227,7 +264,7 @@ mod tests {
         );
         assert_eq!(
             message(Method::parse(Some("PBE"), VdwRequest::Unset)),
-            "expected a canonical XC name in ('lda', 'pbe', 'reg-pbe', 'r2scan', 'hse06', 'pbe+rvv10', 'r2scan+rvv10')"
+            "expected a canonical XC name in ('lda', 'pbe', 'reg-pbe', 'rpbe', 'pbesol', 'r2scan', 'hse06', 'b3lyp', 'pbe0', 'b2plyp', 'pbe0-dh', 'hse06-dh', 'pbe+rvv10', 'r2scan+rvv10', 'hse06+rvv10')"
         );
         let ts = Dispersion::Ts;
         assert_eq!(

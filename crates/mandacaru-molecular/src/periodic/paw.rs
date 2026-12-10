@@ -700,6 +700,34 @@ pub(crate) fn two_body_gradient_without_onsite_on(
     )
 }
 
+/// [`two_body_stress`] without the one-center remainder, for `PairAction` derivatives of
+/// `Eri::Translated`.
+pub(crate) fn two_body_stress_without_onsite_on(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: [usize; 3],
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<mandacaru_periodic::wannier::downfold::basis::TwoBodyStress> {
+    let MeshCrystal {
+        crystal,
+        cells,
+        harmonics,
+        ..
+    } = mesh_crystal(ctx, setup, mesh)?;
+    check_frame(&crystal, cells.len(), frame)?;
+    mandacaru_periodic::wannier::downfold::basis::two_body_stress_without_onsite(
+        &crystal,
+        mesh,
+        &crystal.points,
+        &harmonics,
+        frame,
+        forms,
+        engine,
+    )
+}
+
 /// The two-body energy of each form, `1/2 lambda_k (rho_k|rho_k)` (their sum is the energy
 /// whose derivative [`two_body_gradient`] is; Hartree; same arguments).
 pub fn two_body_energies(
@@ -1325,14 +1353,6 @@ fn require_periodic_reference<'a>(
         .paw_supercell
         .as_ref()
         .ok_or_else(|| invalid("the PAW-LCAO supercell force needs a PAW-LCAO supercell"))?;
-    if mandacaru_models::functional(functional)?
-        .screened_exchange
-        .is_some()
-    {
-        return Err(mandacaru_math::Error::Unsupported(format!(
-            "the hybrid part of the PAW-LCAO supercell force is not implemented ({functional})"
-        )));
-    }
     if source.setup.hubbard.is_some() {
         mandacaru_models::hubbard_request::check_crystal_case(
             functional,

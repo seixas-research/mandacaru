@@ -1,6 +1,6 @@
 //! Hamiltonian factor-graph and excitation descriptors for learned proposals.
 use crate::QuantumProblem;
-use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Encoding, PointGroupKind, Scalar};
+use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Encoding, Scalar};
 use mandacaru_math::{product, Context, Error, Real, Reservation, Result, C64};
 use nalgebra::DMatrix;
 use serde_json::Value;
@@ -163,15 +163,9 @@ impl BipartiteGraph {
         )?;
         if let Some(momentum) = &problem.momentum {
             graph = graph.with_momentum(momentum);
-        } else if let Some(point_symmetry) = problem
-            .point_symmetry
-            .as_ref()
-            .filter(|s| s.kind == PointGroupKind::Crystal)
-        {
-            // Only a crystal's characters annotate the graph: the trained models and the stored
-            // graphs were built with these columns at zero for a molecule (the molecular pruning
-            // sets `point_symmetry` too). A molecule's annotation waits for the models to be
-            // retrained with it.
+        } else if let Some(point_symmetry) = &problem.point_symmetry {
+            // Annotate qubit vertices with up to three real point-group characters (crystal or
+            // molecular) when crystal momentum is absent.
             graph = graph.with_point_symmetry(point_symmetry);
         }
         Ok(graph)

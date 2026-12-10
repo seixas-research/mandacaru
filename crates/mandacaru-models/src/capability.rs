@@ -116,14 +116,6 @@ use Property::*;
 
 pub const REFUSALS: &[Refusal] = &[
     row(
-        Hybrid,
-        System::Crystal,
-        RealTime,
-        Unsupported,
-        "real-time propagation of a hybrid crystal is not offered (it would need one hybrid \
-         iteration per step)",
-    ),
-    row(
         TsWithRvv10,
         System::Any,
         Options,
@@ -288,7 +280,7 @@ mod tests {
         assert!(!refused(Rvv10, System::Molecule, LinearResponse));
         assert!(!refused(SpinorMeta, System::Molecule, LinearResponse));
         assert!(!refused(SpinorMeta, System::Crystal, RealTime));
-        assert!(refused(Hybrid, System::Crystal, RealTime));
+        assert!(!refused(Hybrid, System::Crystal, RealTime));
         assert!(!refused(Hybrid, System::Molecule, RealTime));
         assert!(!refused(Ts, System::Molecule, Energy));
         assert!(!refused(Ts, System::Crystal, Stress));
@@ -299,21 +291,14 @@ mod tests {
         assert!(refused(MbdUnparametrized, System::Any, Energy));
         assert!(!refused(Rvv10, System::Molecule, RealTime));
         assert!(!refused(Rvv10, System::Crystal, RealTime));
-        let error = check(Hybrid, System::Crystal, RealTime, "hse06").unwrap_err();
-        assert!(matches!(error, Error::Unsupported(_)));
-        assert!(
-            error
-                .to_string()
-                .starts_with("real-time propagation of a hybrid crystal"),
-            "{error}"
-        );
-        let quoted = check(TsUnparametrized, System::Any, Energy, "hse06").unwrap_err();
-        assert!(quoted.to_string().ends_with("XC functional \"hse06\""));
+        check(Hybrid, System::Crystal, RealTime, "hse06").unwrap();
+        let quoted = check(TsUnparametrized, System::Any, Energy, "b2plyp").unwrap_err();
+        assert!(quoted.to_string().ends_with("XC functional \"b2plyp\""));
         let invalid = check(TsWithRvv10, System::Any, Options, "pbe+rvv10").unwrap_err();
         assert!(matches!(invalid, Error::Invalid(_)));
-        let mbd_quoted = check(MbdUnparametrized, System::Any, Energy, "r2scan").unwrap_err();
+        let mbd_quoted = check(MbdUnparametrized, System::Any, Energy, "lda").unwrap_err();
         assert!(matches!(mbd_quoted, Error::Unsupported(_)));
-        assert!(mbd_quoted.to_string().contains("\"r2scan\""));
+        assert!(mbd_quoted.to_string().contains("\"lda\""));
         let mbd_invalid = check(MbdWithRvv10, System::Any, Options, "pbe+rvv10").unwrap_err();
         assert!(matches!(mbd_invalid, Error::Invalid(_)));
     }

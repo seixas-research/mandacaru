@@ -327,15 +327,15 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
     })
 }
 
-/// Validates periodic DFT pre-solve preconditions (method, excited_state, functional, loaded file).
+/// Validates periodic DFT / Hartree-Fock pre-solve preconditions (method, excited_state, functional, loaded file).
 pub fn validate_periodic_entry(
     method: &str,
     has_excited_state: bool,
     xc: &str,
 ) -> Result<(), RequestError> {
-    if method != "dft" {
+    if !matches!(method, "dft" | "rhf" | "uhf" | "ghf") {
         return Err(RequestError::Engine(Error::Unsupported(
-            "periodic geometry calculations currently provide native DFT".into(),
+            "periodic geometry calculations currently provide native DFT and Hartree-Fock (rhf/uhf/ghf)".into(),
         )));
     }
     if has_excited_state {
@@ -345,9 +345,28 @@ pub fn validate_periodic_entry(
                 .into(),
         )));
     }
+    if method != "dft" {
+        return Ok(());
+    }
+    if matches!(xc, "b2plyp" | "pbe0-dh" | "hse06-dh") {
+        return Err(RequestError::Engine(Error::Unsupported(format!(
+            "double-hybrid functional {} is currently supported for molecular single-point calculations only",
+            repr(xc)
+        ))));
+    }
     if !matches!(
         xc,
-        "lda" | "pbe" | "r2scan" | "pbe+rvv10" | "r2scan+rvv10" | "hse06"
+        "lda"
+            | "pbe"
+            | "rpbe"
+            | "pbesol"
+            | "r2scan"
+            | "pbe+rvv10"
+            | "r2scan+rvv10"
+            | "hse06"
+            | "hse06+rvv10"
+            | "b3lyp"
+            | "pbe0"
     ) {
         return Err(RequestError::Engine(Error::Unsupported(format!(
             "periodic calculation does not support functional {}",

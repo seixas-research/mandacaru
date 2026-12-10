@@ -1053,6 +1053,7 @@ impl PySession {
         .map_err(raise)?;
 
         let out = PyDict::new(py);
+        out.set_item("method", vdw.unwrap_or("mbd"))?;
         out.set_item("beta", validated.beta)?;
         out.set_item("gradients", validated.gradients)?;
         out.set_item("expansion", validated.expansion)?;
@@ -1124,7 +1125,8 @@ impl PySession {
     #[staticmethod]
     #[pyo3(signature=(result, *, num_states=5, approximation="tda", spin=None, kernel=None,
                       tolerance=1e-5, max_iterations=200, atomic_units=false, bands=None,
-                      scissor=0.0, cutoff=None, kpts=None))]
+                      scissor=0.0, cutoff=None, symmetry=true, kpts=None))]
+    #[allow(clippy::too_many_arguments)]
     fn crystal_excitations<'py>(
         py: Python<'py>,
         result: &crate::periodic::PyPeriodicResult,
@@ -1138,6 +1140,7 @@ impl PySession {
         bands: Option<(usize, usize)>,
         scissor: f64,
         cutoff: Option<f64>,
+        symmetry: bool,
         kpts: Option<[usize; 3]>,
     ) -> PyResult<Bound<'py, PyDict>> {
         crate::real_time::crystal_excitations(
@@ -1153,7 +1156,9 @@ impl PySession {
             bands,
             scissor,
             cutoff,
+            symmetry,
             kpts,
+            None,
         )
     }
 
@@ -1246,7 +1251,9 @@ impl PySession {
     /// Macroscopic dielectric function of a converged crystal.
     #[staticmethod]
     #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",
-                      bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None))]
+                      bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None,
+                      solvent_optical_mode=None, drude_damping=None))]
+    #[allow(clippy::too_many_arguments)]
     fn crystal_dielectric_function<'py>(
         py: Python<'py>,
         result: &crate::periodic::PyPeriodicResult,
@@ -1260,6 +1267,8 @@ impl PySession {
         direction: Option<&Bound<'py, PyAny>>,
         kpts: Option<[usize; 3]>,
         alpha: Option<f64>,
+        solvent_optical_mode: Option<&str>,
+        drude_damping: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
         crate::real_time::crystal_dielectric_function(
             py,
@@ -1274,6 +1283,194 @@ impl PySession {
             direction,
             kpts,
             alpha,
+            solvent_optical_mode,
+            drude_damping,
+        )
+    }
+
+    /// Finite-momentum-transfer (`q != 0`) TD-DFT dielectric function and EELS loss spectrum.
+    #[staticmethod]
+    #[pyo3(signature=(result, q_fractional, *, energies=None, damping=0.5, cutoff=3.0,
+                      atomic_units=false, kernel="hartree", local_fields=true, use_symmetry=true,
+                      kpts=None, long_range_alpha=0.2))]
+    #[allow(clippy::too_many_arguments)]
+    fn crystal_eels_spectrum<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        q_fractional: [f64; 3],
+        energies: Option<Vec<f64>>,
+        damping: f64,
+        cutoff: f64,
+        atomic_units: bool,
+        kernel: &str,
+        local_fields: bool,
+        use_symmetry: bool,
+        kpts: Option<[usize; 3]>,
+        long_range_alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_eels_spectrum(
+            py,
+            result,
+            q_fractional,
+            energies,
+            damping,
+            cutoff,
+            atomic_units,
+            kernel,
+            local_fields,
+            use_symmetry,
+            kpts,
+            long_range_alpha,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false,
+                      bands=None, scissor=0.0, symmetry=true, kpts=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn crystal_shg<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        energies: Option<Vec<f64>>,
+        damping: f64,
+        atomic_units: bool,
+        bands: Option<(usize, usize)>,
+        scissor: f64,
+        symmetry: bool,
+        kpts: Option<[usize; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_shg(
+            py,
+            result,
+            energies,
+            damping,
+            atomic_units,
+            bands,
+            scissor,
+            symmetry,
+            kpts,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(result, *, cutoff=None, bands=None, omega_p=27.211386, damping=0.136,
+                      self_consistent_omega=false, symmetry=true, atomic_units=false, kpts=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn crystal_g0w0<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        cutoff: Option<f64>,
+        bands: Option<(usize, usize)>,
+        omega_p: f64,
+        damping: f64,
+        self_consistent_omega: bool,
+        symmetry: bool,
+        atomic_units: bool,
+        kpts: Option<[usize; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_g0w0(
+            py,
+            result,
+            cutoff,
+            bands,
+            omega_p,
+            damping,
+            self_consistent_omega,
+            symmetry,
+            atomic_units,
+            kpts,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(result, qp_eigenvalues, k_points_frac, *, kpts=None, atomic_units=false))]
+    fn crystal_gw_bands<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        qp_eigenvalues: Vec<Vec<f64>>,
+        k_points_frac: Vec<[f64; 3]>,
+        kpts: Option<[usize; 3]>,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_gw_bands(
+            py,
+            result,
+            qp_eigenvalues,
+            k_points_frac,
+            kpts,
+            atomic_units,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(result, qp_eigenvalues, energies, *, width=0.1, atomic_units=false))]
+    fn crystal_gw_dos<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        qp_eigenvalues: Vec<Vec<f64>>,
+        energies: Vec<f64>,
+        width: f64,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_gw_dos(py, result, qp_eigenvalues, energies, width, atomic_units)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(result, *, absorbing_atom=0, core_hole="hch1s", energies, broadening="gaussian",
+                      fwhm=0.5, fwhm_max=None, e_onset=None, e_ramp_end=None, dscf_onset=None,
+                      polarization=None, kpts=None, atomic_units=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn crystal_xas<'py>(
+        py: Python<'py>,
+        result: &crate::periodic::PyPeriodicResult,
+        absorbing_atom: usize,
+        core_hole: &str,
+        energies: Vec<f64>,
+        broadening: &str,
+        fwhm: f64,
+        fwhm_max: Option<f64>,
+        e_onset: Option<f64>,
+        e_ramp_end: Option<f64>,
+        dscf_onset: Option<f64>,
+        polarization: Option<[f64; 3]>,
+        kpts: Option<[usize; 3]>,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::crystal_xas(
+            py,
+            result,
+            absorbing_atom,
+            core_hole,
+            energies,
+            broadening,
+            fwhm,
+            fwhm_max,
+            e_onset,
+            e_ramp_end,
+            dscf_onset,
+            polarization,
+            kpts,
+            atomic_units,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(symbol, *, functional="pbe", relativity="scalar", core_hole="hch1s", output_path))]
+    fn generate_core_hole_paw(
+        py: Python<'_>,
+        symbol: &str,
+        functional: &str,
+        relativity: &str,
+        core_hole: &str,
+        output_path: &str,
+    ) -> PyResult<String> {
+        crate::real_time::generate_core_hole_paw(
+            py,
+            symbol,
+            functional,
+            relativity,
+            core_hole,
+            output_path,
         )
     }
 }

@@ -551,6 +551,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             natural_occupations,
             model_orbitals,
             frame_error: None,
+            frame_adapted: false,
             model: Mutex::new(None),
             kramers_pairing,
             functional: None,

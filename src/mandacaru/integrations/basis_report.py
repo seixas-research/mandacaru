@@ -150,11 +150,9 @@ def _tables(species, options, report, symbols):
              for symbol, shell in report["polarization"].items()]
     if report.get("diffuse"):
         from ..pseudopotentials.diffuse import shells_table
-
         tables["diffuse_shells"] = shells_table(report["diffuse"])
     if report.get("diffuse_box"):
         from ..pseudopotentials.diffuse import box_table
-
         tables["diffuse_box"] = box_table(report["diffuse_box"], symbols)
     return tables
 
@@ -165,7 +163,8 @@ def _paw(driver, symbols, fields):
 
     report = driver._basis_report
     options, species = report["options"], report["species"]
-    family = lookup_family(driver.basis if isinstance(driver.basis, str) else driver.basis["name"])
+    basis = driver._periodic_basis if driver.integrals is None else driver.basis
+    family = lookup_family(basis if isinstance(basis, str) else basis["name"])
     fields["family"] = f"{family.label} ({family.description})"
     fields["size"] = _option_text(options.get("size", "SZ"))
     fields["zeta_split"] = _zeta_text(options)
@@ -175,17 +174,14 @@ def _paw(driver, symbols, fields):
         _confinement_fields(family, options, report["confinement"], fields)
     if "diffuse" in family.options:
         from ..pseudopotentials.diffuse import diffuse_recipe_text
-
         fields["diffuse"] = diffuse_recipe_text(options.get("diffuse"))
     cutoff = report["cutoff"]
-    fields["filter_cutoff"] = (
-        "unfiltered" if cutoff is None else
-        f"{cutoff:.4f} Bohr^-1 ({cutoff_energy_ev(cutoff):.2f} eV), "
-        + filter_label(options.get("filter_cutoff")))
-    fields["local_potential"] = ("range-separated: long range on the grid, short range "
-                                 "on atom-centered quadrature")
+    fields["filter_cutoff"] = "unfiltered" if cutoff is None else f"{cutoff:.4f} Bohr^-1 ({cutoff_energy_ev(cutoff):.2f} eV), " + filter_label(options.get("filter_cutoff"))
+    fields["local_potential"] = "range-separated: long range on the grid, short range on atom-centered quadrature"
     _dataset_fields(driver, species, fields)
-    return _tables(species, options, report, symbols)
+    if "shells" in report:
+        return _tables(species, options, report, symbols)
+    return {"datasets": [("element", "Z", "valence_e", "l_max", "r_cut_bohr", "file", "sha256"), *(_dataset_row(s, species[s]) for s in dict.fromkeys(symbols))]}
 
 
 def basis_report(driver, geometry):
@@ -198,13 +194,12 @@ def basis_report(driver, geometry):
     from ase.data import chemical_symbols
 
     fields, tables = {}, {}
-    if geometry is not None and driver.integrals is not None:
+    if geometry is not None and (driver.integrals is not None or driver._basis_report is not None):
         symbols = [chemical_symbols[z] for z in geometry.numbers]
         spec = driver._basis_spec
-        name = driver.basis if isinstance(driver.basis, str) else driver.basis.get("name", "per_element")
+        basis = driver._periodic_basis if driver.integrals is None else driver.basis
+        name = basis if isinstance(basis, str) else basis.get("name", "per_element")
         fields["name"] = "per-element" if name == "per_element" else str(name)
-        # A quantum method on a crystal solves a supercell the engine builds from the setup request:
-        # no recipe is resolved in Python, so a PAW-LCAO supercell states only what the engine holds.
         supercell = driver.capabilities.quantum and any(geometry.pbc)
         if spec is None and not supercell:
             tables.update(_paw(driver, symbols, fields))
@@ -214,10 +209,10 @@ def basis_report(driver, geometry):
                 fields["options"] = _option_text(options)
         if supercell:
             cells = _native.bloch_supercell(driver.integrals)
-            fields["supercell"] = (f"{' x '.join(str(n) for n in cells['mesh'])} (primitive cells: {cells['n_cells']}; "
-                                   "basis_functions and s_min are the supercell's, functions are per primitive cell)")
-        fields["basis_functions"], fields["s_min"], rows = _functions(driver, symbols)
-        tables["functions"] = rows
+            fields["supercell"] = f"{' x '.join(str(n) for n in cells['mesh'])} (primitive cells: {cells['n_cells']}; basis_functions and s_min are the supercell's, functions are per primitive cell)"
+        if driver.integrals is not None:
+            fields["basis_functions"], fields["s_min"], rows = _functions(driver, symbols)
+            tables["functions"] = rows
     # The one owner of the storage precision: no other block repeats it.
     fields["precision"] = driver._precision
     return fields, tables

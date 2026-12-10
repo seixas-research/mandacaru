@@ -238,3 +238,33 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
         "the core correction did not reach the local potential: {moved:e}"
     );
 }
+
+#[test]
+fn paw_generation_supports_r2scan_rpbe_pbesol_and_reg_pbe() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::{generate, recipe::Recipe};
+    let ctx = context();
+    let pbe = generate(
+        &ctx,
+        &Recipe::for_dataset("O", "pbe", Treatment::Scalar).unwrap(),
+    )
+    .unwrap()
+    .dataset;
+    for functional in ["reg-pbe", "rpbe", "pbesol", "r2scan"] {
+        let recipe = Recipe::for_dataset("O", functional, Treatment::Scalar).unwrap();
+        let generated = generate(&ctx, &recipe).unwrap();
+        let ds = generated.dataset;
+        assert_eq!(ds.xc, functional);
+        assert!(ds.one_center_energy.is_finite());
+        if functional != "reg-pbe" {
+            assert!(
+                (ds.one_center_energy - pbe.one_center_energy).abs() > 1e-6,
+                "{functional} produced identical one-center energy to pbe"
+            );
+        }
+        let upaw_recipe = Recipe::upaw("H", functional, Treatment::Scalar).unwrap();
+        let upaw_ds = generate(&ctx, &upaw_recipe).unwrap().dataset;
+        assert_eq!(upaw_ds.xc, functional);
+        assert!(upaw_ds.one_center_energy.is_finite());
+    }
+}

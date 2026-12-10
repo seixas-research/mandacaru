@@ -43,11 +43,11 @@ def configure(driver, atoms):
         )
     from ..pseudopotentials.environment import with_functional_set
 
-    options = with_functional_set(family.name, options, driver.xc)
-    spinor = bool(spin_orbit_symbols(atoms, options, family.name))
+    options = with_functional_set(family.name, options, "hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc)
+    spinor = driver.method == "ghf" or bool(spin_orbit_symbols(atoms, options, family.name))
+    driver._unrestricted = True if driver.method == "uhf" else (False if driver.method == "rhf" else driver._unrestricted)
     moments = initial_moments(atoms, spinor=spinor, unrestricted=driver._unrestricted)
-    if driver.method == "dft" and moments.any():
-        driver._unrestricted = True
+    if driver.method == "dft" and moments.any(): driver._unrestricted = True  # noqa: E701
     for axis, periodic in enumerate(atoms.pbc):
         size = (
             driver._kpts_spec.get("size", (1, 1, 1))

@@ -204,7 +204,9 @@ class TestEveryRegisteredChoiceIsCitable:
 
     def test_every_functional(self):
         """The functionals ``Mandacaru(xc=...)`` accepts, ``+rvv10`` folded in."""
-        names = {"lda", "pbe", "r2scan", "hse06", "pbe+rvv10", "r2scan+rvv10"}
+        names = {"lda", "pbe", "rpbe", "pbesol", "r2scan", "hse06", "b3lyp",
+                 "pbe0", "b2plyp", "pbe0-dh", "hse06-dh", "pbe+rvv10",
+                 "r2scan+rvv10"}
         assert set(_XC_KEYS) == names
         for name in names:
             assert _XC_KEYS[name], name

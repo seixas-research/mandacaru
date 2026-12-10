@@ -30,7 +30,9 @@ fn standalone_kohn_sham_and_stationary_hf_gradients_follow_the_energy() {
         .unwrap()
     };
     let integrals = make(0.);
-    for name in ["rhf", "lda", "pbe", "r2scan", "hse06"] {
+    for name in [
+        "rhf", "lda", "pbe", "rpbe", "pbesol", "r2scan", "hse06", "b3lyp", "pbe0",
+    ] {
         let options = ScfOptions {
             tolerance: 1e-12,
             ..Default::default()
@@ -70,7 +72,9 @@ fn standalone_kohn_sham_and_stationary_hf_gradients_follow_the_energy() {
 }
 #[test]
 fn xc_partials_are_energy_derivatives_and_respect_spin_swap() {
-    for name in ["lda", "pbe"] {
+    for name in [
+        "lda", "pbe", "rpbe", "pbesol", "b3lyp", "pbe0", "b2plyp", "pbe0-dh",
+    ] {
         let point = [0.12, 0.03, 0.015, -0.002, 0.008];
         let (f, partials) =
             xc::partials(mandacaru_models::Semilocal::parse(name).unwrap(), point).unwrap();

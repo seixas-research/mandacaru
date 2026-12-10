@@ -147,14 +147,14 @@ impl<T: Real> Kernel<T> {
     /// The probability mass of each move kind at a sequence of `length` operators: its weight over
     /// the weights of the kinds that are possible there (insertion needs room, deletion a
     /// nonempty sequence, replacement a nonempty sequence and a second operator).
-    fn masses(&self, length: usize) -> [T; 3] {
+    pub fn masses_with(&self, length: usize, weights: [T; 3]) -> [T; 3] {
         let valid = [
             length < self.max_length,
             length > 0,
             length > 0 && self.pool > 1,
         ];
         let normalization = running_sum(
-            self.weights
+            weights
                 .iter()
                 .zip(valid)
                 .filter(|(_, v)| *v)
@@ -162,12 +162,24 @@ impl<T: Real> Kernel<T> {
         );
         let mass = |kind: Move| {
             if valid[kind.index()] {
-                self.weights[kind.index()] / normalization
+                weights[kind.index()] / normalization
             } else {
                 T::ZERO
             }
         };
         [mass(Move::Insert), mass(Move::Delete), mass(Move::Replace)]
+    }
+    fn check_move_weights(&self, weights: [T; 3]) -> Result<()> {
+        if weights.iter().any(|w| !w.is_finite_value() || *w < T::ZERO)
+            || !running_sum(weights.iter().copied()).is_finite_value()
+            || weights[0] <= T::ZERO
+            || weights[1] <= T::ZERO
+        {
+            return Err(invalid(
+                "state move weights must be finite with positive insertion and deletion weights",
+            ));
+        }
+        Ok(())
     }
     fn check_removal(&self, length: usize, removal: &[T]) -> Result<()> {
         if removal.len() != length
@@ -227,12 +239,31 @@ impl<T: Real> Kernel<T> {
         insertion: &[T],
         removal: &[T],
     ) -> Result<Actions<T>> {
+        self.actions_with(
+            context,
+            source,
+            probabilities,
+            insertion,
+            removal,
+            self.weights,
+        )
+    }
+    pub fn actions_with(
+        &self,
+        context: &Context,
+        source: &[usize],
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
+        move_weights: [T; 3],
+    ) -> Result<Actions<T>> {
         let length = source.len();
         self.check_insertion(length, insertion)?;
         self.check_removal(length, removal)?;
         self.check_sequence(source)?;
         self.check_probabilities(probabilities)?;
-        let masses = self.masses(length);
+        self.check_move_weights(move_weights)?;
+        let masses = self.masses_with(length, move_weights);
         let mass = |kind: Move| masses[kind.index()];
         let capacity = product(&[length.checked_add(1).ok_or(Error::Overflow)?, self.pool, 2])?
             .checked_add(length)
@@ -304,7 +335,34 @@ impl<T: Real> Kernel<T> {
         removal: &[T],
         random: &mut Rng,
     ) -> Result<Action> {
-        let actions = self.actions(context, source, probabilities, insertion, removal)?;
+        self.draw_with(
+            context,
+            source,
+            probabilities,
+            insertion,
+            removal,
+            self.weights,
+            random,
+        )
+    }
+    pub fn draw_with(
+        &self,
+        context: &Context,
+        source: &[usize],
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
+        move_weights: [T; 3],
+        random: &mut Rng,
+    ) -> Result<Action> {
+        let actions = self.actions_with(
+            context,
+            source,
+            probabilities,
+            insertion,
+            removal,
+            move_weights,
+        )?;
         let mut draw = T::constant(random.uniform());
         for (action, p) in &actions.items {
             draw -= *p;
@@ -327,12 +385,39 @@ impl<T: Real> Kernel<T> {
         insertion: &[T],
         removal: &[T],
     ) -> Result<T> {
+        self.log_q_with(
+            context,
+            target,
+            source,
+            probabilities,
+            insertion,
+            removal,
+            self.weights,
+        )
+    }
+    pub fn log_q_with(
+        &self,
+        context: &Context,
+        target: &[usize],
+        source: &[usize],
+        probabilities: &[T],
+        insertion: &[T],
+        removal: &[T],
+        move_weights: [T; 3],
+    ) -> Result<T> {
         Ok(running_sum(
-            self.actions(context, source, probabilities, insertion, removal)?
-                .items
-                .iter()
-                .filter(|(a, _)| a.matches(source, target))
-                .map(|(_, p)| *p),
+            self.actions_with(
+                context,
+                source,
+                probabilities,
+                insertion,
+                removal,
+                move_weights,
+            )?
+            .items
+            .iter()
+            .filter(|(a, _)| a.matches(source, target))
+            .map(|(_, p)| *p),
         )
         .ln())
     }
@@ -351,14 +436,33 @@ impl<T: Real> Kernel<T> {
         insertion: Option<&[T]>,
         removal: Option<&[T]>,
     ) -> Result<T> {
+        self.log_q_matched_with(
+            target,
+            source,
+            probabilities,
+            insertion,
+            removal,
+            self.weights,
+        )
+    }
+    pub fn log_q_matched_with(
+        &self,
+        target: &[usize],
+        source: &[usize],
+        probabilities: Option<&[T]>,
+        insertion: Option<&[T]>,
+        removal: Option<&[T]>,
+        move_weights: [T; 3],
+    ) -> Result<T> {
         let length = source.len();
         self.check_sequence(source)?;
+        self.check_move_weights(move_weights)?;
         let missing = |what: &str| {
             invalid(&format!(
                 "the {what} weights of the source state were not computed"
             ))
         };
-        let masses = self.masses(length);
+        let masses = self.masses_with(length, move_weights);
         let mut terms = Vec::new();
         if target.len() == length + 1 {
             let probabilities = probabilities.ok_or_else(|| missing("operator"))?;

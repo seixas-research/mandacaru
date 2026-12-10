@@ -32,19 +32,14 @@ def write_forces(driver, result, geometry, *, internal, translated):
         history.append(entry)
     driver._last_force_geometry = geometry
     driver._summary_written = False
-    convention = (
-        "forces = negative energy derivative projected onto internal molecular directions"
-        if internal else
-        "forces = -dE/dR with its mean translation removed (ASE sign)"
-        if translated else "forces = -dE/dR (ASE sign)"
-    )
     details = getattr(result, "force_details", {})
+    extra = {key: value for key, value in details.items() if key not in ("gradient", "polish")}
+    if (stress := driver.results.get("stress")) is not None:
+        extra.update(_native.stress_log_fields([float(v) for v in stress]))
     for target in _targets(driver):
         append_forces(
             target, [chemical_symbols[z] for z in geometry.numbers],
-            driver.results["forces"], convention=convention,
-            extra={key: value for key, value in details.items()
-                   if key not in ("gradient", "polish")},
+            driver.results["forces"], extra=extra,
         )
 
 
@@ -106,7 +101,7 @@ def write_optimization_summary(driver, atoms=None, fmax=None, optimizer=None, fo
     for target in targets:
         append_optimization_summary(
             target, history, symbols=[chemical_symbols[z] for z in geometry.numbers],
-            positions=geometry.positions, units=geometry.units, energy_unit="eV",
+            positions=geometry.positions, cell=geometry.cell, units=geometry.units, energy_unit="eV",
             fmax=fmax, converged=converged, status=status,
         )
     driver._summary_written = True
@@ -285,14 +280,38 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
         if quantum:
             _write_variational(log, driver, result, log_expressivity)
         else:
-            log.write_block(
-                "SCF SUMMARY",
-                {
-                    "converged": result.success,
-                    "occupation": getattr(driver.native_reference, "occupation", None),
-                    f"energy_{result.energy_unit}": result.optimal_energy,
-                    **result._raw.get("excited_state", {}),
-                    **_native.run_log_hubbard(result._raw, result.energy_unit), **_native.run_log_dispersion(result.dispersion, result.energy_unit),
-                },
-                framed=True,
-            )
+            dh = result.double_hybrid
+            u = result.energy_unit
+            dh_fields = ({} if dh is None else {
+                f"hybrid_scf_energy_{u}": dh["hybrid_scf_energy"],
+                f"mp2_correlation_{u}": dh["mp2_correlation"],
+                f"mp2_os_correlation_{u}": dh["mp2_os_correlation"],
+                f"mp2_ss_correlation_{u}": dh["mp2_ss_correlation"],
+                "mp2_scale": dh["mp2_scale"],
+                f"mp2_scaled_energy_{u}": dh["mp2_scaled_energy"],
+            })
+            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
+            ef_opts = getattr(driver, "_electric_field_options", None) or {}
+            ef_info = getattr(result.periodic, "electric_field_info", None) if crystal is not None else None
+            if ef_opts or ef_info is not None:
+                ef_vec = ef_opts.get("electric_field", [0.0, 0.0, 0.0])
+                ef_fields = {"field_V_per_A": f"[{ef_vec[0]:.4f}, {ef_vec[1]:.4f}, {ef_vec[2]:.4f}]", "dipole_correction": bool(ef_opts.get("dipole_correction", False))}
+                if ef_info is not None:
+                    dip = ef_info["dipole"]
+                    ef_fields["dipole_e_bohr"] = f"[{dip[0]:.6f}, {dip[1]:.6f}, {dip[2]:.6f}]"
+                    ef_fields["e_ext_ha"] = f"{ef_info['e_ext']:.8f}"
+                    ef_fields["e_dipole_ha"] = f"{ef_info['e_dipole']:.8f}"
+                log.write_block("EXTERNAL ELECTRIC FIELD", ef_fields)
+            pc_map = driver.results.get("partial_charges")
+            if pc_map and geometry is not None:
+                from ase.data import chemical_symbols
+
+                syms = [chemical_symbols[z] for z in geometry.numbers]
+                pc_fields = {}
+                for m_name, pc in pc_map.items():
+                    pc_fields[f"{m_name}_net_charge_e"] = f"{pc['net_charge']:+.6f}"
+                    for i, sym in enumerate(syms):
+                        mag = pc.get("magnetic_moments")
+                        mag_str = f" m={mag[i]:+.4f}" if mag is not None else ""
+                        pc_fields[f"{m_name}_{i}_{sym}"] = f"q={pc['charges'][i]:+.6f}{mag_str}"
+                log.write_block("ATOMIC PARTIAL CHARGES", pc_fields)

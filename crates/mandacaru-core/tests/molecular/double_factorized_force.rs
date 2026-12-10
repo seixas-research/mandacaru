@@ -751,3 +751,170 @@ fn water_a_cut_near_a_crossing_gives_its_force_and_reports_the_crossing() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn truncated_df_supercell_stress_matches_finite_difference() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base_cell = paw_supercell_support::lithium_hydride_cell();
+        let base_spacing = (0..3)
+            .map(|a| base_cell.lattice.column(a).norm() / base_cell.shape[a] as f64)
+            .fold(0f64, f64::max);
+        let mesh = [2, 1, 1];
+        let cells = 2.0f64;
+        let scf_opts = ScfOptions {
+            tolerance: 1e-11,
+            guesses: 1,
+            max_iterations: 500,
+            diis: true,
+            ..ScfOptions::default()
+        };
+        let setup = std::sync::Arc::new(paw_supercell_support::cells_with_pins(
+            &ctx,
+            "lda-sr",
+            false,
+            &base_cell,
+            1,
+            [0.; 3],
+            "SZ",
+            base_spacing,
+        ));
+        let base = MolecularIntegrals::paw_supercell(&ctx, setup, mesh, None).unwrap();
+        let reference = base.mean_field("rhf", [2, 2], &scf_opts).unwrap();
+        let dense = reference.active_model(&base, r#"{"orbitals": 4}"#).unwrap();
+        let df_zero = reference
+            .active_model_with(
+                &base,
+                r#"{"orbitals": 4}"#,
+                Representation::DoubleFactorized { truncation: 0. },
+            )
+            .unwrap();
+        let problem_dense = dense
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let (ops, params) = short_sequence(&base, &dense);
+        let prepared_dense = problem_dense.prepare_state(&ops, &params, true).unwrap();
+        let psi_dense = prepared_dense.as_slice();
+        let s_dense = response::stress(
+            &base,
+            &reference,
+            &dense,
+            &problem_dense,
+            psi_dense,
+            &Default::default(),
+        )
+        .unwrap();
+        let s_zero = response::stress(
+            &base,
+            &reference,
+            &df_zero,
+            &problem_dense,
+            psi_dense,
+            &Default::default(),
+        )
+        .unwrap();
+        let miss_zero = s_dense
+            .sigma
+            .iter()
+            .zip(s_zero.sigma.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        assert!(miss_zero < 1e-12, "miss_zero = {miss_zero:e}");
+
+        // Truncated DF with dropped pairs (`kept < eigenpairs`): compare against device_stress and central FD.
+        let truncation = 5e-3;
+        let df_trunc = reference
+            .active_model_with(
+                &base,
+                r#"{"orbitals": 4}"#,
+                Representation::DoubleFactorized { truncation },
+            )
+            .unwrap();
+        let factorized = df_trunc.factorized.as_ref().unwrap();
+        assert!(
+            factorized.eigenpairs > factorized.kept,
+            "expected dropped pairs at truncation={truncation}"
+        );
+        let plan = mandacaru_molecular::double_factorized::Replay {
+            truncation,
+            kept: factorized.kept_counts.clone(),
+        };
+        let problem_t = df_trunc
+            .problem(&ctx, "jordan_wigner", true, false, true)
+            .unwrap();
+        let prepared_t = problem_t.prepare_state(&ops, &params, true).unwrap();
+        let s_trunc = response::stress(
+            &base,
+            &reference,
+            &df_trunc,
+            &problem_t,
+            prepared_t.as_slice(),
+            &Default::default(),
+        )
+        .unwrap();
+        let basis_t = problem_t.register("supercell df stress").unwrap();
+        let rdms_t =
+            properties::spatial_rdms(&ctx, &problem_t.encoding, basis_t, prepared_t.as_slice())
+                .unwrap();
+        let one_t: Vec<f64> = rdms_t.one.as_slice().iter().map(|v| v.re).collect();
+        let two_t: Vec<f64> = rdms_t.two.as_slice().iter().map(|v| v.re).collect();
+        let measured_t = response::MeasuredDensities {
+            one: &one_t,
+            two: &two_t,
+            one_error: None,
+            two_error: None,
+        };
+        let dev_t =
+            response::device_stress(&base, &reference, &df_trunc, &measured_t, None).unwrap();
+        let miss_dev = s_trunc
+            .sigma
+            .iter()
+            .zip(dev_t.sigma.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        assert!(miss_dev < 1e-12, "miss_dev = {miss_dev:e}");
+
+        let analytic_xx = s_trunc.sigma[0];
+        let volume = s_trunc.volume;
+
+        let delta = 1e-4;
+        let energy_at = |eps: f64| -> f64 {
+            let mut strain = nalgebra::Matrix3::<f64>::identity();
+            strain[(0, 0)] += eps;
+            let strained = paw_supercell_support::Primitive {
+                lattice: strain * base_cell.lattice,
+                shape: base_cell.shape,
+                atoms: base_cell.atoms.clone(),
+            };
+            let s = std::sync::Arc::new(paw_supercell_support::cells_with_pins(
+                &ctx,
+                "lda-sr",
+                false,
+                &strained,
+                1,
+                [0.; 3],
+                "SZ",
+                base_spacing,
+            ));
+            let strained_base = MolecularIntegrals::paw_supercell(&ctx, s, mesh, None).unwrap();
+            let strained_ref = strained_base.mean_field("rhf", [2, 2], &scf_opts).unwrap();
+            let strained_df = strained_ref
+                .active_model_replaying(&strained_base, r#"{"orbitals": 4}"#, &plan)
+                .unwrap();
+            let p = strained_df
+                .problem(&ctx, "jordan_wigner", true, false, true)
+                .unwrap();
+            let st = p.prepare_state(&ops, &params, true).unwrap();
+            let basis = p.register("fd stress").unwrap();
+            let rdms = properties::spatial_rdms(&ctx, &p.encoding, basis, st.as_slice()).unwrap();
+            energy_of(&strained_df, &rdms) / cells
+        };
+        let fd_xx = (energy_at(delta) - energy_at(-delta)) / (2.0 * delta * volume);
+        let miss_fd = (analytic_xx - fd_xx).abs();
+        println!(
+            "[supercell DF stress] analytic_xx={analytic_xx:+.10} fd_xx={fd_xx:+.10} miss={miss_fd:.3e}"
+        );
+        assert!(miss_fd < 1e-6, "miss_fd = {miss_fd:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

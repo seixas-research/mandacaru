@@ -235,3 +235,13 @@ class DielectricFunction:
 
     def __init__(self, data):
         self.__dict__.update(data)
+
+
+class EelsSpectrum:
+    """Finite-momentum-transfer (``q != 0``) TD-DFT dielectric function and EELS loss spectrum.
+
+    Returned by :meth:`Mandacaru.get_eels_spectrum`.
+    """
+
+    def __init__(self, data):
+        self.__dict__.update(data)

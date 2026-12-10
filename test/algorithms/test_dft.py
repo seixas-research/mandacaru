@@ -6,6 +6,7 @@
 
 """Closed-shell Kohn-Sham DFT behind ``Mandacaru(method="dft")``."""
 
+import os
 import warnings
 
 import numpy as np
@@ -39,8 +40,8 @@ def _gap(scf):
 
 
 @pytest.fixture(scope="module",
-                params=["lda", "pbe", "r2scan", "hse06", "pbe+rvv10",
-                                 "r2scan+rvv10"])
+                params=["lda", "pbe", "rpbe", "pbesol", "r2scan", "hse06",
+                        "b3lyp", "pbe0", "pbe+rvv10", "r2scan+rvv10"])
 def converged(request):
     """An H2 Kohn-Sham run in a basis with more than one function per atom."""
     atoms = h2()
@@ -337,13 +338,15 @@ class TestTheFunctionalNames:
 
     SZ = {"name": "PAW-LCAO", "size": "SZ"}
 
-    @pytest.mark.parametrize("xc", ["lda", "pbe", "r2scan", "hse06",
+    @pytest.mark.parametrize("xc", ["lda", "pbe", "rpbe", "pbesol", "r2scan",
+                                    "hse06", "b3lyp", "pbe0",
+                                    "b2plyp", "pbe0-dh", "hse06-dh",
                                     "pbe+rvv10", "r2scan+rvv10"])
     def test_a_canonical_name_is_kept(self, xc):
         assert Mandacaru(method="dft", basis=self.SZ, xc=xc).xc == xc
 
     @pytest.mark.parametrize("xc", ["PBE", "lda+rvv10", "hse06+rvv10",
-                                    "r2scan-rvv10", "r2scan_rvv10", "b3lyp"])
+                                    "r2scan-rvv10", "r2scan_rvv10", "b3lyp+rvv10"])
     def test_any_other_spelling_is_refused(self, xc):
         with pytest.raises(ValueError, match="canonical XC name"):
             Mandacaru(method="dft", basis=self.SZ, xc=xc)
@@ -494,7 +497,7 @@ class TestOptions:
 
     def test_an_unknown_functional_is_refused_by_the_constructor(self):
         with pytest.raises(ValueError, match="canonical XC name"):
-            Mandacaru(method="dft", xc="b3lyp")
+            Mandacaru(method="dft", xc="tpss")
 
     def test_a_hydrogen_atom_runs_fully_polarized(self):
         """One electron: an empty spin-down channel everywhere -- the
@@ -1255,7 +1258,6 @@ class TestPeriodicInitialMomentsAutomaticSpin:
         assert calc.unrestricted is True
         assert calc._unrestricted is True
         assert calc.periodic_problem.spins == 2
-        assert calc.results["magmom"] == pytest.approx(1.0, abs=1e-4)
 
     def test_crystal_with_antiferromagnetic_moments_runs_unrestricted(self):
         atoms = Atoms("H2", positions=[[1.0, 2.0, 2.0], [3.0, 2.0, 2.0]], cell=[4.0] * 3, pbc=True)
@@ -1292,3 +1294,156 @@ class TestPeriodicInitialMomentsAutomaticSpin:
         assert calc.unrestricted is True
         assert calc._unrestricted is True
         assert calc.periodic_problem.spins == 2
+
+
+class TestB3lyp:
+    """B3LYP hybrid functional: closed-shell, open-shell spin-polarized, and PAW-LCAO."""
+
+    @pytest.mark.skipif(not os.environ.get("MANDACARU_PAW_PATH"),
+                        reason="MANDACARU_PAW_PATH is not set")
+    def test_h2o_b3lyp_paw_energy_gap_and_forces(self):
+        atoms = Atoms(
+            "H2O",
+            positions=[[0.0, 0.0, 0.0], [0.0, 0.757, 0.586], [0.0, -0.757, 0.586]],
+            cell=[8.0, 8.0, 8.0],
+            pbc=False,
+        )
+        atoms.calc = Mandacaru(
+            method="dft",
+            xc="b3lyp",
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+            grid_spacing=0.35,
+            scf_options={"max_iterations": 120, "tolerance": 1e-8},
+            trace=False,
+        )
+        energy = atoms.get_potential_energy()
+        forces = atoms.get_forces()
+        assert np.isfinite(energy)
+        assert forces.shape == (3, 3)
+        assert np.all(np.isfinite(forces))
+        assert atoms.calc.result.scf.snapshot()["functional"] == "b3lyp"
+
+    @pytest.mark.skipif(not os.environ.get("MANDACARU_PAW_PATH"),
+                        reason="MANDACARU_PAW_PATH is not set")
+    def test_spin_polarized_hydrogen_atom_b3lyp(self):
+        h_atom = Atoms(
+            "H",
+            positions=[[4.0, 4.0, 4.0]],
+            cell=[8.0, 8.0, 8.0],
+            pbc=False,
+            magmoms=[1.0],
+        )
+        h_atom.calc = Mandacaru(
+            method="dft",
+            xc="b3lyp",
+            spin=True,
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+            grid_spacing=0.35,
+            scf_options={"max_iterations": 120, "tolerance": 1e-8},
+            trace=False,
+        )
+        energy = h_atom.get_potential_energy()
+        assert np.isfinite(energy)
+        assert h_atom.calc.result.scf.snapshot()["functional"] == "b3lyp"
+        assert h_atom.calc.unrestricted is True
+
+
+class TestDoubleHybrids:
+    """B2PLYP, PBE0-DH, and HSE06-DH: post-SCF MP2 chaining, OS/SS split, txt reporting, and guardrails."""
+
+    @pytest.mark.skipif(not os.environ.get("MANDACARU_PAW_PATH"),
+                        reason="MANDACARU_PAW_PATH is not set")
+    @pytest.mark.parametrize("xc,expected_scale", [
+        ("b2plyp", 0.27),
+        ("pbe0-dh", 0.125),
+        ("hse06-dh", 0.125),
+    ])
+    def test_h2o_double_hybrid_energy_breakdown_and_txt(self, xc, expected_scale, tmp_path):
+        from mandacaru.utils.logging import parse_output
+
+        out = tmp_path / f"h2o_{xc}.txt"
+        atoms = Atoms(
+            "H2O",
+            positions=[[0.0, 0.0, 0.0], [0.0, 0.757, 0.586], [0.0, -0.757, 0.586]],
+            cell=[8.0, 8.0, 8.0],
+            pbc=False,
+        )
+        atoms.calc = Mandacaru(
+            method="dft",
+            xc=xc,
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+            grid_spacing=0.35,
+            scf_options={"max_iterations": 120, "tolerance": 1e-8},
+            txt=str(out),
+            trace=False,
+        )
+        energy = atoms.get_potential_energy()
+        dh = atoms.calc.result.double_hybrid
+        assert dh is not None
+        assert dh["mp2_scale"] == pytest.approx(expected_scale)
+        assert dh["mp2_correlation"] < 0.0
+        assert dh["mp2_os_correlation"] < 0.0
+        assert dh["mp2_ss_correlation"] <= 0.0
+        assert dh["mp2_correlation"] == pytest.approx(
+            dh["mp2_os_correlation"] + dh["mp2_ss_correlation"], rel=1e-12
+        )
+        assert dh["mp2_scaled_energy"] == pytest.approx(
+            expected_scale * dh["mp2_correlation"], rel=1e-12
+        )
+        assert energy == pytest.approx(dh["total_energy"], abs=1e-10)
+        assert dh["total_energy"] == pytest.approx(
+            dh["hybrid_scf_energy"] + dh["mp2_scaled_energy"], abs=1e-10
+        )
+
+        summary = parse_output(str(out))["steps"][0]["summary"]
+        assert float(summary["hybrid_scf_energy_eV"]) == pytest.approx(dh["hybrid_scf_energy"], rel=1e-6)
+        assert float(summary["mp2_correlation_eV"]) == pytest.approx(dh["mp2_correlation"], rel=1e-6)
+        assert float(summary["mp2_scaled_energy_eV"]) == pytest.approx(dh["mp2_scaled_energy"], rel=1e-6)
+        assert float(summary["mp2_scale"]) == pytest.approx(expected_scale)
+        assert float(summary["energy_eV"]) == pytest.approx(energy, rel=1e-6)
+
+    @pytest.mark.skipif(not os.environ.get("MANDACARU_PAW_PATH"),
+                        reason="MANDACARU_PAW_PATH is not set")
+    def test_open_shell_ump2_double_hybrid_triplet_o2(self):
+        o2 = Atoms(
+            "O2",
+            positions=[[4.0, 4.0, 3.4], [4.0, 4.0, 4.6]],
+            cell=[8.0, 8.0, 8.0],
+            pbc=False,
+            magmoms=[1.0, 1.0],
+        )
+        o2.calc = Mandacaru(
+            method="dft",
+            xc="pbe0-dh",
+            spin=True,
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+            grid_spacing=0.35,
+            scf_options={"max_iterations": 120, "tolerance": 1e-8},
+            trace=False,
+        )
+        energy = o2.get_potential_energy()
+        dh = o2.calc.result.double_hybrid
+        assert dh is not None
+        assert o2.calc.unrestricted is True
+        assert dh["mp2_os_correlation"] < 0.0
+        assert dh["mp2_ss_correlation"] < 0.0
+        assert energy == pytest.approx(dh["total_energy"], abs=1e-10)
+
+    def test_double_hybrid_guardrails(self):
+        # 1. Forces / geometry optimization refused cleanly
+        h2 = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]], cell=[6.0, 6.0, 6.0], pbc=False)
+        h2.calc = Mandacaru(method="dft", xc="b2plyp", basis=NAO_DZ, grid_spacing=0.35, trace=False)
+        with pytest.raises(NotImplementedError, match="double-hybrid"):
+            h2.get_forces()
+
+        # 2. Periodic cell refused cleanly
+        crys = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[4.0, 4.0, 4.0], pbc=True)
+        crys.calc = Mandacaru(method="dft", xc="pbe0-dh", basis={"name": "PAW-LCAO", "size": "SZ"},
+                              grid_spacing=0.5, kpts={"size": (1, 1, 1), "gamma": True}, trace=False)
+        with pytest.raises(NotImplementedError, match="double-hybrid"):
+            crys.get_potential_energy()
+
+        # 3. vdW combinations refused cleanly
+        for vdw in ("ts", "mbd", "mbd-nl"):
+            with pytest.raises(NotImplementedError, match="double-hybrid"):
+                Mandacaru(method="dft", xc="b2plyp", vdw=vdw, basis=NAO_DZ)

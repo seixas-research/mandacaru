@@ -893,6 +893,36 @@ pub fn two_body_stress(
     forms: &dyn CoulombForms,
     engine: &SupercellEngine,
 ) -> Result<TwoBodyStress> {
+    two_body_stress_with(crystal, size, points, harmonics, frame, forms, engine, true)
+}
+
+/// [`two_body_stress`] without the one-center remainder (`include_onsite = false`), for
+/// `PairAction` derivatives of `Eri::Translated`.
+pub fn two_body_stress_without_onsite(
+    crystal: &Crystal,
+    size: [usize; 3],
+    points: &[KPoint],
+    harmonics: &DMatrix<C64>,
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+) -> Result<TwoBodyStress> {
+    two_body_stress_with(
+        crystal, size, points, harmonics, frame, forms, engine, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn two_body_stress_with(
+    crystal: &Crystal,
+    size: [usize; 3],
+    points: &[KPoint],
+    harmonics: &DMatrix<C64>,
+    frame: &DMatrix<f64>,
+    forms: &dyn CoulombForms,
+    engine: &SupercellEngine,
+    include_onsite: bool,
+) -> Result<TwoBodyStress> {
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let ctx = &crystal.context;
     let r = frame.ncols();
@@ -923,7 +953,7 @@ pub fn two_body_stress(
     for a in 0..3 {
         for b in 0..3 {
             let motion = moving.strain_motion(a, b)?;
-            let sum = contract_motion(&moving, &base, &motion, r, forms, true)?;
+            let sum = contract_motion(&moving, &base, &motion, r, forms, include_onsite)?;
             out.functions[a][b] = sum.re;
             out.imaginary = out.imaginary.max(sum.im.abs());
         }

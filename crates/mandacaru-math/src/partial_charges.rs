@@ -104,11 +104,13 @@ pub struct PartialCharges {
     pub augmentation: Vec<f64>,
     /// Whether the charge density was upsampled by 3D cubic spline interpolation prior to partitioning.
     pub interpolated: bool,
+    /// Per-atom spin magnetic moments $m_a = N_a^\uparrow - N_a^\downarrow$ ($\mu_B$), when spin-polarized.
+    pub magnetic_moments: Option<Vec<f64>>,
 }
 
 const DIST_TIE_TOL: f64 = 1e-12;
 const DENSITY_TIE_TOL: f64 = 1e-12;
-const PROATOMIC_FLOOR: f64 = 1e-30;
+pub const PROATOMIC_FLOOR: f64 = 1e-30;
 
 /// The larger of two values of the scalar (`a.max(b)` is ambiguous between the traits a generic
 /// scalar carries).
@@ -132,7 +134,7 @@ fn finite_values<R: Real>(values: &[R], name: &str) -> Result<()> {
 }
 
 /// Periodic lattice vectors (as columns) and integer image shifts covering Wigner-Seitz Voronoi cells.
-struct DistanceKernel {
+pub struct DistanceKernel {
     periodic: bool,
     inv_cell: Matrix3<f64>,
     cell: Matrix3<f64>,
@@ -140,7 +142,7 @@ struct DistanceKernel {
 }
 
 impl DistanceKernel {
-    fn new(grid: &SpatialGrid) -> Result<Self> {
+    pub fn new(grid: &SpatialGrid) -> Result<Self> {
         if !grid.periodic {
             return Ok(Self {
                 periodic: false,
@@ -172,7 +174,7 @@ impl DistanceKernel {
     }
 
     /// Shortest Cartesian distance from `point` to `center` modulo periodic boundary conditions.
-    fn distance(&self, point: Vector3<f64>, center: Vector3<f64>) -> f64 {
+    pub fn distance(&self, point: Vector3<f64>, center: Vector3<f64>) -> f64 {
         let mut diff = point - center;
         if !self.periodic {
             return diff.norm();
@@ -913,6 +915,7 @@ pub fn compute_partial_charges<R: Real + Sum>(
         grid_electrons,
         augmentation: augmentation.to_vec(),
         interpolated: interpolate,
+        magnetic_moments: None,
     })
 }
 

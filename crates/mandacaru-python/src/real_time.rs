@@ -533,7 +533,8 @@ pub fn time_spectrum<'py>(
 /// window above the memory budget and a snapshot without a setup raise.
 #[pyfunction]
 #[pyo3(signature=(result, *, energies=None, damping=0.1, atomic_units=false, kernel="hartree",
-                  bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None))]
+                  bands=None, scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None,
+                  solvent_optical_mode=None, drude_damping=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn crystal_dielectric_function<'py>(
     py: Python<'py>,
@@ -548,6 +549,8 @@ pub fn crystal_dielectric_function<'py>(
     direction: Option<&Bound<'py, PyAny>>,
     kpts: Option<[usize; 3]>,
     alpha: Option<f64>,
+    solvent_optical_mode: Option<&str>,
+    drude_damping: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
     use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics};
@@ -574,6 +577,11 @@ pub fn crystal_dielectric_function<'py>(
     request.window = bands;
     request.scissor = energy(scissor);
     request.alpha = alpha;
+    request.drude_damping = drude_damping.map(energy);
+    request.solvent_optical_mode = solvent_optical_mode
+        .map(mandacaru_periodic::solvation::SolventOpticalMode::parse)
+        .transpose()
+        .map_err(error)?;
     if let Some(c) = cutoff {
         request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
     }
@@ -631,6 +639,12 @@ pub fn crystal_dielectric_function<'py>(
         array(py, &[3, 3], flat(&out.static_tensor))?,
     )?;
     dict.set_item("sum_rule", array(py, &[3, 3], flat(&out.sum_rule))?)?;
+    let wp_scale = user(&[1.0], Quantity::Energy)?[0];
+    let wp2_user: Vec<f64> = flat(&out.plasma_frequency)
+        .into_iter()
+        .map(|v| v * wp_scale * wp_scale)
+        .collect();
+    dict.set_item("plasma_frequency", array(py, &[3, 3], wp2_user)?)?;
     dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
     dict.set_item("scissor", user(&[out.scissor], Quantity::Energy)?[0])?;
     dict.set_item("onset", user(&[out.onset], Quantity::Energy)?[0])?;
@@ -724,6 +738,84 @@ pub fn crystal_dielectric_function<'py>(
     Ok(dict)
 }
 
+/// Finite-momentum-transfer (`q != 0`) TD-DFT dielectric function and EELS loss spectrum.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_eels_spectrum<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    q_fractional: [f64; 3],
+    energies: Option<Vec<f64>>,
+    damping: f64,
+    cutoff: f64,
+    atomic_units: bool,
+    kernel: &str,
+    local_fields: bool,
+    use_symmetry: bool,
+    kpts: Option<[usize; 3]>,
+    long_range_alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{
+        bloch_mesh::MeshIndex,
+        optics::{dielectric::Kernel, eels},
+    };
+    let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+    let frequencies = match energies {
+        Some(values) => values.iter().map(|v| energy(*v)).collect(),
+        None => mandacaru_periodic::optics::dielectric::default_frequencies(),
+    };
+    let mut request = eels::EelsRequest::new(q_fractional, frequencies, energy(damping), cutoff);
+    request.kernel = Kernel::parse(kernel).map_err(error)?;
+    request.local_fields = local_fields;
+    request.use_symmetry = use_symmetry;
+    request.long_range_alpha = long_range_alpha;
+
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            eels::eels_spectrum(&sampler, &mesh, &request)
+        })
+        .map_err(error)?;
+
+    let n = out.energies.len();
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let complex = |values: &[mandacaru_math::C64]| -> Vec<Complex64> {
+        values.iter().map(|v| Complex64::new(v.re, v.im)).collect()
+    };
+    let dict = PyDict::new(py);
+    dict.set_item(
+        "energies",
+        array(py, &[n], user(&out.energies, Quantity::Energy)?)?,
+    )?;
+    dict.set_item("q_fractional", out.q_fractional.to_vec())?;
+    dict.set_item("q_cartesian", out.q_cartesian.to_vec())?;
+    dict.set_item("q_norm", out.q_norm)?;
+    dict.set_item(
+        "epsilon_macro",
+        array(py, &[n], complex(&out.epsilon_macro))?,
+    )?;
+    dict.set_item("loss_function", array(py, &[n], out.loss_function.clone())?)?;
+    dict.set_item(
+        "epsilon_no_lf",
+        array(py, &[n], complex(&out.epsilon_no_lf))?,
+    )?;
+    dict.set_item(
+        "plasmon_peak_energy",
+        user(&[out.plasmon_peak_energy], Quantity::Energy)?[0],
+    )?;
+    dict.set_item("plasmon_peak_loss", out.plasmon_peak_loss)?;
+    dict.set_item("g_vectors", out.g_vectors)?;
+    dict.set_item("ibz_k_points", out.ibz_k_points)?;
+    Ok(dict)
+}
+
 /// The `num_states` lowest Bethe-Salpeter excitons of the converged insulating crystal `result`
 /// (`periodic::optics::bse`) in the Tamm-Dancoff approximation (`approximation="tda"`) or
 /// the coupling form (`"casida"`, dense: the resonant amplitudes `X` and the antiresonant `Y`,
@@ -739,7 +831,7 @@ pub fn crystal_dielectric_function<'py>(
 #[pyfunction]
 #[pyo3(signature=(result, *, num_states=5, approximation="tda", spin=None, kernel=None,
                   tolerance=1e-5, max_iterations=200, atomic_units=false, bands=None,
-                  scissor=0.0, cutoff=None, kpts=None))]
+                  scissor=0.0, cutoff=None, symmetry=true, kpts=None, solvent_optical_mode=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn crystal_excitations<'py>(
     py: Python<'py>,
@@ -754,7 +846,9 @@ pub fn crystal_excitations<'py>(
     bands: Option<(usize, usize)>,
     scissor: f64,
     cutoff: Option<f64>,
+    symmetry: bool,
     kpts: Option<[usize; 3]>,
+    solvent_optical_mode: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
     use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::bse, optics::dielectric::Kernel};
@@ -786,6 +880,11 @@ pub fn crystal_excitations<'py>(
     request.coupling = coupling;
     request.window = bands;
     request.scissor = energy(scissor);
+    request.symmetry = symmetry;
+    request.solvent_optical_mode = solvent_optical_mode
+        .map(mandacaru_periodic::solvation::SolventOpticalMode::parse)
+        .transpose()
+        .map_err(error)?;
     if let Some(c) = cutoff {
         request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
     }
@@ -808,6 +907,7 @@ pub fn crystal_excitations<'py>(
     let nk = op.mesh.iter().product::<usize>();
     let user = |values: &[f64]| to_user(values, Quantity::Energy, atomic_units, 1).map_err(error);
     let summary = op.analyze(&excitons);
+    let txt = op.to_txt(&excitons, &summary);
     let flat = |rows: &[[f64; 3]; 3]| rows.iter().flatten().copied().collect::<Vec<f64>>();
     let dict = PyDict::new(py);
     dict.set_item("energies", array(py, &[roots], user(&excitons.energies)?)?)?;
@@ -843,6 +943,10 @@ pub fn crystal_excitations<'py>(
         to_user(&[op.cutoff], Quantity::Wavenumber, atomic_units, 1).map_err(error)?[0],
     )?;
     dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("symmetry", op.symmetry)?;
+    dict.set_item("ibz_qpoints", op.ibz_qpoints)?;
+    dict.set_item("wall_time_s", op.wall_time_s)?;
+    dict.set_item("txt", txt)?;
     let unit = if atomic_units { "Ha" } else { "eV" };
     dict.set_item("energy_unit", unit)?;
     let list = |values: &[f64]| -> PyResult<String> {
@@ -905,4 +1009,449 @@ pub fn crystal_excitations<'py>(
     ];
     dict.set_item("record", record)?;
     Ok(dict)
+}
+
+/// Second-harmonic generation $\chi^{(2)}(-2\omega; \omega, \omega)$ of a periodic crystal.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_shg<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    energies: Option<Vec<f64>>,
+    damping: f64,
+    atomic_units: bool,
+    bands: Option<(usize, usize)>,
+    scissor: f64,
+    symmetry: bool,
+    kpts: Option<[usize; 3]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::dielectric as optics, optics::nlo};
+    let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+    let frequencies = match energies {
+        Some(values) => values.iter().map(|v| energy(*v)).collect(),
+        None => optics::default_frequencies(),
+    };
+    let mut request = nlo::NloRequest::new(frequencies, energy(damping));
+    request.window = bands;
+    request.scissor = energy(scissor);
+    request.reduce = symmetry;
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let started = std::time::Instant::now();
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            nlo::shg(&sampler, &mesh, &request)
+        })
+        .map_err(error)?;
+
+    let n = out.frequencies.len();
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let flatten_complex = |tensors: &[[[[mandacaru_math::C64; 3]; 3]; 3]]| -> Vec<Complex64> {
+        tensors
+            .iter()
+            .flat_map(|t| t.iter().flat_map(|a| a.iter().flatten()))
+            .map(|v| Complex64::new(v.re, v.im))
+            .collect()
+    };
+    let flatten_real = |t: &[[[f64; 3]; 3]; 3]| -> Vec<f64> {
+        t.iter().flat_map(|a| a.iter().flatten()).copied().collect()
+    };
+    let labels: Vec<String> = out
+        .independent_components
+        .iter()
+        .map(|c| c.label())
+        .collect();
+    let dict = PyDict::new(py);
+    dict.set_item(
+        "energies",
+        array(py, &[n], user(&out.frequencies, Quantity::Energy)?)?,
+    )?;
+    dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
+    dict.set_item("scissor", user(&[out.scissor], Quantity::Energy)?[0])?;
+    dict.set_item("centrosymmetric", out.centrosymmetric)?;
+    dict.set_item("point_group_order", out.point_group_order)?;
+    dict.set_item("independent_components", &labels)?;
+    dict.set_item(
+        "tensor_au",
+        array(py, &[n, 3, 3, 3], flatten_complex(&out.tensor))?,
+    )?;
+    dict.set_item(
+        "tensor_pm_per_v",
+        array(py, &[n, 3, 3, 3], flatten_complex(&out.tensor_pm_per_v))?,
+    )?;
+    dict.set_item(
+        "static_au",
+        array(py, &[3, 3, 3], flatten_real(&out.static_tensor))?,
+    )?;
+    dict.set_item(
+        "static_pm_per_v",
+        array(py, &[3, 3, 3], flatten_real(&out.static_tensor_pm_per_v))?,
+    )?;
+    dict.set_item("csv", out.to_csv())?;
+    dict.set_item("json", out.to_json().map_err(error)?)?;
+
+    let static_summary = if out.centrosymmetric {
+        "0.0 (centrosymmetric)".to_string()
+    } else if labels.is_empty() {
+        "0.0".to_string()
+    } else {
+        out.independent_components
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}={:.4} pm/V",
+                    c.label(),
+                    out.static_tensor_pm_per_v[c.a][c.b][c.c]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let record: Vec<(String, String)> = vec![
+        (
+            "reference".into(),
+            format!("kohn-sham {}", periodic.functional),
+        ),
+        (
+            "mesh".into(),
+            format!("{} {} {}", out.mesh[0], out.mesh[1], out.mesh[2]),
+        ),
+        (
+            "point_group_order".into(),
+            out.point_group_order.to_string(),
+        ),
+        ("centrosymmetric".into(), out.centrosymmetric.to_string()),
+        (
+            "independent_components".into(),
+            if labels.is_empty() {
+                "none".into()
+            } else {
+                labels.join(" ")
+            },
+        ),
+        ("static_chi2".into(), static_summary),
+        (
+            "symmetry".into(),
+            symmetry_text(
+                out.whole_because,
+                out.operations,
+                out.kpoints,
+                out.mesh.iter().product(),
+                "diagonalized",
+            ),
+        ),
+        (
+            "wall_time_s".into(),
+            format!("{:.2}", started.elapsed().as_secs_f64()),
+        ),
+    ];
+    dict.set_item("record", record)?;
+    Ok(dict)
+}
+
+/// One-shot $G_0W_0$ quasiparticle energies of an insulating periodic crystal.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_g0w0<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    cutoff: Option<f64>,
+    bands: Option<(usize, usize)>,
+    omega_p: f64,
+    damping: f64,
+    self_consistent_omega: bool,
+    symmetry: bool,
+    atomic_units: bool,
+    kpts: Option<[usize; 3]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
+
+    let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+    let mut request = gw::GwRequest::default();
+    if let Some(c) = cutoff {
+        request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
+    }
+    request.bands = bands;
+    request.omega_p = energy(omega_p);
+    request.damping = energy(damping);
+    request.self_consistent_omega = self_consistent_omega;
+    request.symmetry = symmetry;
+
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            gw::g0w0(&sampler, &mesh, &request)
+        })
+        .map_err(error)?;
+
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let dict = PyDict::new(py);
+    dict.set_item(
+        "ks_direct_gap",
+        user(&[out.ks_direct_gap], Quantity::Energy)?[0],
+    )?;
+    dict.set_item(
+        "ks_indirect_gap",
+        user(&[out.ks_indirect_gap], Quantity::Energy)?[0],
+    )?;
+    dict.set_item(
+        "qp_direct_gap",
+        user(&[out.qp_direct_gap], Quantity::Energy)?[0],
+    )?;
+    dict.set_item(
+        "qp_indirect_gap",
+        user(&[out.qp_indirect_gap], Quantity::Energy)?[0],
+    )?;
+    dict.set_item("qp_eigenvalues", out.qp_eigenvalues.clone())?;
+    dict.set_item("symmetry", out.symmetry)?;
+    dict.set_item("ibz_kpoints", out.ibz_kpoints)?;
+    dict.set_item("ibz_qpoints", out.ibz_qpoints)?;
+    dict.set_item("full_kpoints", out.full_kpoints)?;
+    dict.set_item("wall_time_s", out.wall_time_s)?;
+    dict.set_item("txt", out.to_txt())?;
+    dict.set_item("json", out.to_json().map_err(error)?)?;
+    Ok(dict)
+}
+
+fn stub_gw_result(qp_eigenvalues: Vec<Vec<f64>>) -> mandacaru_periodic::gw::GwResult {
+    mandacaru_periodic::gw::GwResult {
+        states: Vec::new(),
+        qp_eigenvalues,
+        ks_direct_gap: 0.0,
+        ks_indirect_gap: 0.0,
+        qp_direct_gap: 0.0,
+        qp_indirect_gap: 0.0,
+        cutoff: 0.0,
+        omega_p: 0.0,
+        damping: 0.0,
+        symmetry: false,
+        ibz_kpoints: 0,
+        ibz_qpoints: 0,
+        full_kpoints: 0,
+        wall_time_s: 0.0,
+    }
+}
+
+/// Fourier-interpolated $G_0W_0$ quasiparticle band structure along `k_points_frac`.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_gw_bands<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    qp_eigenvalues: Vec<Vec<f64>>,
+    k_points_frac: Vec<[f64; 3]>,
+    kpts: Option<[usize; 3]>,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
+
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let gw_stub = stub_gw_result(qp_eigenvalues);
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            gw::bands::gw_band_structure(&sampler, &mesh, &gw_stub, &k_points_frac)
+        })
+        .map_err(error)?;
+
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let dict = PyDict::new(py);
+    dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
+    dict.set_item("cbm", user(&[out.cbm_ha], Quantity::Energy)?[0])?;
+    dict.set_item(
+        "direct_gap",
+        user(&[out.direct_gap_ha], Quantity::Energy)?[0],
+    )?;
+    dict.set_item(
+        "indirect_gap",
+        user(&[out.indirect_gap_ha], Quantity::Energy)?[0],
+    )?;
+    dict.set_item("ks_eigenvalues", out.ks_eigenvalues.clone())?;
+    dict.set_item("qp_eigenvalues", out.qp_eigenvalues.clone())?;
+    dict.set_item("csv", out.to_csv())?;
+    dict.set_item("txt", out.to_txt())?;
+    dict.set_item("json", out.to_json().map_err(error)?)?;
+    Ok(dict)
+}
+
+/// $G_0W_0$ Total DOS and PAW-projected PDOS on `energies`.
+pub fn crystal_gw_dos<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    qp_eigenvalues: Vec<Vec<f64>>,
+    energies: Vec<f64>,
+    width: f64,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
+
+    let energies_ha: Vec<f64> = energies
+        .into_iter()
+        .map(|e| from_user(e, Quantity::Energy, atomic_units))
+        .collect();
+    let width_ha = from_user(width, Quantity::Energy, atomic_units);
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let gw_stub = stub_gw_result(qp_eigenvalues);
+    let out = py
+        .detach(|| {
+            let size = crystal::scf_mesh(&setup)?;
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            gw::bands::gw_dos(&sampler, &mesh, &gw_stub, &energies_ha, width_ha)
+        })
+        .map_err(error)?;
+
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let dict = PyDict::new(py);
+    dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
+    dict.set_item("spins", out.spins)?;
+    dict.set_item("total_dos", out.total_dos.clone())?;
+    dict.set_item("pdos", out.pdos.clone())?;
+    dict.set_item("csv", out.to_csv())?;
+    dict.set_item("json", out.to_json().map_err(error)?)?;
+    Ok(dict)
+}
+
+/// PAW XAS / XANES cross-section for an absorbing atom with a core-hole or half-core-hole setup.
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_xas<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    absorbing_atom: usize,
+    core_hole: &str,
+    energies: Vec<f64>,
+    broadening: &str,
+    fwhm: f64,
+    fwhm_max: Option<f64>,
+    e_onset: Option<f64>,
+    e_ramp_end: Option<f64>,
+    dscf_onset: Option<f64>,
+    polarization: Option<[f64; 3]>,
+    kpts: Option<[usize; 3]>,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+    use mandacaru_paw::generate::core_hole::CoreHole;
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::xas};
+
+    let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+    let parsed_hole = CoreHole::parse(core_hole).map_err(error)?;
+    let energies_ha: Vec<f64> = energies.into_iter().map(energy).collect();
+    let fwhm_ha = energy(fwhm);
+    let broad = match broadening.to_ascii_lowercase().as_str() {
+        "gaussian" => xas::Broadening::Gaussian { fwhm: fwhm_ha },
+        "lorentzian" => xas::Broadening::Lorentzian { fwhm: fwhm_ha },
+        "gpaw" | "ramp" | "gpaw_ramp" => xas::Broadening::GpawRamp {
+            fwhm_0: fwhm_ha,
+            fwhm_max: energy(fwhm_max.unwrap_or(fwhm * 6.0)),
+            e_onset: energy(e_onset.unwrap_or(0.0)),
+            e_ramp_end: energy(e_ramp_end.unwrap_or(20.0)),
+        },
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown broadening {other:?}; expected 'gaussian', 'lorentzian', or 'gpaw_ramp'"
+            )))
+        }
+    };
+    let req = xas::XasRequest {
+        absorbing_atom,
+        core_hole: parsed_hole,
+        energies_ha,
+        broadening: broad,
+        dscf_onset_ha: dscf_onset.map(energy),
+        polarization,
+    };
+
+    let setup = result.resolve_setup(py)?;
+    let (state, periodic) = (&*result.inner, &*result.crystal);
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            let sampler = Sampler::new(periodic, state, &setup)?;
+            let mesh = MeshIndex::new(size, [0.; 3])?;
+            xas::xas(&sampler, &mesh, &req)
+        })
+        .map_err(error)?;
+
+    let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
+    let dict = PyDict::new(py);
+    dict.set_item("absorbing_atom", out.absorbing_atom)?;
+    dict.set_item("element", out.element.clone())?;
+    dict.set_item("core_hole", out.core_hole.label.clone())?;
+    dict.set_item(
+        "core_energy",
+        user(&[out.core_energy_ha], Quantity::Energy)?[0],
+    )?;
+    dict.set_item(
+        "energy_shift",
+        user(&[out.energy_shift_ha], Quantity::Energy)?[0],
+    )?;
+    dict.set_item("energies", user(&out.energies_ha, Quantity::Energy)?)?;
+    dict.set_item("sigma_x", out.sigma_x.clone())?;
+    dict.set_item("sigma_y", out.sigma_y.clone())?;
+    dict.set_item("sigma_z", out.sigma_z.clone())?;
+    dict.set_item("sigma_iso", out.sigma_iso.clone())?;
+    dict.set_item("sigma_pol", out.sigma_pol.clone())?;
+    dict.set_item("txt", out.to_txt())?;
+    dict.set_item("csv", out.to_csv())?;
+    dict.set_item("sticks_csv", out.sticks_csv())?;
+    dict.set_item("json", out.to_json().map_err(error)?)?;
+    Ok(dict)
+}
+
+/// Generate a core-hole PAW-LCAO dataset JSON file for `symbol` (`hch1s`, `fch1s`, `xch1s`, ...).
+pub fn generate_core_hole_paw(
+    py: Python<'_>,
+    symbol: &str,
+    functional: &str,
+    relativity: &str,
+    core_hole: &str,
+    output_path: &str,
+) -> PyResult<String> {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::core_hole::{generate_core_hole, CoreHole};
+
+    let treat = match relativity.to_ascii_lowercase().as_str() {
+        "none" | "non-relativistic" => Treatment::None,
+        "scalar" | "sr" => Treatment::Scalar,
+        "dirac" | "fr" => Treatment::Dirac,
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown relativity {other:?}; expected 'none', 'scalar', or 'dirac'"
+            )))
+        }
+    };
+    let hole = CoreHole::parse(core_hole).map_err(error)?;
+    let path = std::path::PathBuf::from(output_path);
+    py.detach(|| {
+        let ctx = mandacaru_math::Context::new(Some(1), 1 << 28)?;
+        let generated = generate_core_hole(&ctx, symbol, functional, treat, &hole)?;
+        generated.dataset.write_json(&ctx, &path, 1)?;
+        Ok::<_, mandacaru_math::Error>(path.to_string_lossy().into_owned())
+    })
+    .map_err(error)
 }

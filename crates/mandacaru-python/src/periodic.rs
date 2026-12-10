@@ -268,6 +268,7 @@ pub(crate) fn scf_options(
         spin_mixing,
         eigensolver: eigen_algo,
         switch_tolerance,
+        electrons_override: None,
     })
 }
 
@@ -374,6 +375,62 @@ impl PyCrystal {
     #[getter]
     fn electrons(&self) -> f64 {
         self.inner.electrons
+    }
+    /// Solve Grand-Canonical DFT (GC-DFT) at constant electrode potential $U$.
+    #[pyo3(signature=(*, target_potential=0.0, potential_ref="SHE", she_reference=4.44, potential_tol=1e-3, max_outer_steps=16, surface_area_bohr2=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_constant_potential<'py>(
+        &self,
+        py: Python<'py>,
+        target_potential: f64,
+        potential_ref: &str,
+        she_reference: f64,
+        potential_tol: f64,
+        max_outer_steps: usize,
+        surface_area_bohr2: Option<f64>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        use mandacaru_periodic::electrochemistry::{
+            solve_constant_potential, ElectrochemistryConfig, PotentialReference,
+        };
+        let cfg = ElectrochemistryConfig {
+            target_potential,
+            potential_ref: PotentialReference::parse(potential_ref).map_err(error)?,
+            she_reference,
+            potential_tol,
+            max_outer_steps,
+            surface_area_bohr2,
+            initial_capacitance_e_per_ha: None,
+        };
+        let opts = mandacaru_periodic::solver::Options::default();
+        let gc = py
+            .detach(|| solve_constant_potential(&self.inner, &opts, &cfg, None))
+            .map_err(error)?;
+        let txt = gc.to_txt(&cfg);
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item(
+            "grand_potential_ev",
+            gc.grand_potential_ha * 27.211386245988,
+        )?;
+        dict.set_item("excess_charge_e", gc.excess_charge_e)?;
+        dict.set_item("surface_charge_uc_cm2", gc.surface_charge_uc_cm2)?;
+        dict.set_item("potential_she_v", gc.potential_she_v)?;
+        dict.set_item("pzc_she_v", gc.pzc_she_v)?;
+        dict.set_item("work_function_ev", gc.work_function_ev)?;
+        dict.set_item("converged_electrons", gc.converged_electrons)?;
+        dict.set_item("outer_iterations", gc.outer_iterations)?;
+        dict.set_item("converged", gc.converged)?;
+        dict.set_item("electrochemistry_txt", txt)?;
+        dict.set_item(
+            "result",
+            PyPeriodicResult {
+                inner: Arc::new(gc.result),
+                crystal: self.inner.clone(),
+                setup: self.setup.clone(),
+                rebuilt_setup: std::sync::OnceLock::new(),
+                response: std::sync::OnceLock::new(),
+            },
+        )?;
+        Ok(dict)
     }
     /// The crystal's atoms `(symbols, centers)` (Bohr, `n x 3`) from its own description
     /// (`Description::atoms`), `None` for a crystal without one (an older snapshot).
@@ -531,6 +588,57 @@ impl PyPeriodicResult {
     fn electron_counts(&self) -> PyResult<(f64, f64)> {
         let [a, b] = self.inner.electron_counts(&self.crystal).map_err(error)?;
         Ok((a, b))
+    }
+    #[getter]
+    fn e_solvation_ev(&self) -> Option<f64> {
+        self.inner
+            .solvation
+            .as_ref()
+            .map(|s| s.e_total * 27.211386245988)
+    }
+    #[getter]
+    fn e_electrostatic_ev(&self) -> Option<f64> {
+        self.inner
+            .solvation
+            .as_ref()
+            .map(|s| s.e_electrostatic * 27.211386245988)
+    }
+    #[getter]
+    fn e_cavitation_ev(&self) -> Option<f64> {
+        self.inner
+            .solvation
+            .as_ref()
+            .map(|s| s.e_cavitation * 27.211386245988)
+    }
+    #[getter]
+    fn e_ionic_ev(&self) -> Option<f64> {
+        self.inner
+            .solvation
+            .as_ref()
+            .map(|s| s.e_ionic * 27.211386245988)
+    }
+    #[getter]
+    fn diffuse_ionic_charge(&self) -> Option<f64> {
+        self.inner
+            .solvation
+            .as_ref()
+            .map(|s| s.diffuse_ionic_charge)
+    }
+    #[getter]
+    fn solvation_txt(&self) -> Option<String> {
+        self.inner.solvation_txt(&self.crystal)
+    }
+    #[getter]
+    fn electric_field_info<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        let Some(ef) = &self.inner.electric_field else {
+            return Ok(py.None());
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("dipole", ef.dipole.to_vec())?;
+        dict.set_item("e_ext", ef.e_ext)?;
+        dict.set_item("e_dipole", ef.e_dipole)?;
+        dict.set_item("center_frac", ef.center_frac.to_vec())?;
+        Ok(dict.into_any().unbind())
     }
     /// A crystal has no dipole moment (`MeanField.dipole_moment` is a molecule's): raises
     /// `NotImplementedError` naming `get_polarization`.
@@ -1126,6 +1234,233 @@ impl PyPeriodicResult {
         Ok(out)
     }
 
+    /// Projected band structure (fatbands) with real-orbital Löwdin weights and SOC spin textures.
+    #[pyo3(signature=(fractional_k))]
+    fn fatbands_at<'py>(
+        &self,
+        py: Python<'py>,
+        fractional_k: Vec<[f64; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let setup = self.resolve_setup(py)?;
+        let c = &self.crystal;
+        let data = py
+            .detach(|| {
+                mandacaru_periodic::fatbands::fatbands_at(c, &setup, &self.inner, &fractional_k)
+            })
+            .map_err(error)?;
+        let n_orb = data.orbitals.len();
+        let out = PyDict::new(py);
+        out.set_item("spins", data.spins)?;
+        out.set_item("spinor", data.spinor)?;
+        out.set_item("n_k", data.n_k)?;
+        out.set_item("n_bands", data.n_bands)?;
+        out.set_item(
+            "eigenvalues",
+            array(py, &[data.spins, data.n_k, data.n_bands], data.eigenvalues)?,
+        )?;
+        out.set_item(
+            "weights",
+            array(
+                py,
+                &[data.spins, data.n_k, data.n_bands, n_orb],
+                data.weights,
+            )?,
+        )?;
+        if data.spinor {
+            out.set_item(
+                "spin_texture",
+                array(py, &[data.n_k, data.n_bands, 3], data.spin_texture)?,
+            )?;
+        } else {
+            out.set_item("spin_texture", py.None())?;
+        }
+        let orb_atoms: Vec<usize> = data.orbitals.iter().map(|o| o.atom).collect();
+        let orb_species: Vec<String> = data.orbitals.iter().map(|o| o.species.clone()).collect();
+        let orb_ls: Vec<usize> = data.orbitals.iter().map(|o| o.l).collect();
+        let orb_labels: Vec<String> = data.orbitals.iter().map(|o| o.label.clone()).collect();
+        out.set_item("orbital_atoms", orb_atoms)?;
+        out.set_item("orbital_species", orb_species)?;
+        out.set_item("orbital_ls", orb_ls)?;
+        out.set_item("orbital_labels", orb_labels)?;
+        Ok(out)
+    }
+
+    /// Band unfolding of a supercell calculation onto a primitive-cell fractional k-path.
+    #[pyo3(signature=(fractional_k, *, supercell_matrix=None, primitive_cell_bohr=None, tol=1e-4))]
+    fn unfold_bands<'py>(
+        &self,
+        py: Python<'py>,
+        fractional_k: Vec<[f64; 3]>,
+        supercell_matrix: Option<[[i64; 3]; 3]>,
+        primitive_cell_bohr: Option<[[f64; 3]; 3]>,
+        tol: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_periodic::{bloch_mesh::Sampler, unfolding};
+        let setup = self.resolve_setup(py)?;
+        let c = &self.crystal;
+        let m_mat = match (supercell_matrix, primitive_cell_bohr) {
+            (Some(m), _) => m,
+            (None, Some(pc_rows)) => {
+                let pc_cols = nalgebra::Matrix3::new(
+                    pc_rows[0][0],
+                    pc_rows[1][0],
+                    pc_rows[2][0],
+                    pc_rows[0][1],
+                    pc_rows[1][1],
+                    pc_rows[2][1],
+                    pc_rows[0][2],
+                    pc_rows[1][2],
+                    pc_rows[2][2],
+                );
+                unfolding::infer_supercell_matrix(&pc_cols, &setup.lattice, tol).map_err(error)?
+            }
+            (None, None) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "provide either supercell_matrix or primitive_cell_bohr",
+                ))
+            }
+        };
+        let unfolded = py
+            .detach(|| {
+                let sampler = Sampler::new(c, &self.inner, &setup)?;
+                unfolding::unfold_bands(&sampler, &fractional_k, &m_mat)
+            })
+            .map_err(error)?;
+
+        let out = PyDict::new(py);
+        out.set_item(
+            "supercell_matrix",
+            array(
+                py,
+                &[3, 3],
+                unfolded
+                    .matrix
+                    .iter()
+                    .flatten()
+                    .map(|&v| v as f64)
+                    .collect::<Vec<_>>(),
+            )?,
+        )?;
+        out.set_item("multiplicity", unfolded.multiplicity)?;
+        out.set_item("spins", unfolded.spins)?;
+        out.set_item("n_k_pc", unfolded.n_k_pc)?;
+        out.set_item("n_unique_k_sc", unfolded.n_unique_k_sc)?;
+        out.set_item("n_bands", unfolded.n_bands)?;
+        out.set_item(
+            "unique_k_sc",
+            array(
+                py,
+                &[unfolded.n_unique_k_sc, 3],
+                unfolded.unique_k_sc.iter().flatten().copied().collect(),
+            )?,
+        )?;
+        out.set_item(
+            "path_unique_indices",
+            unfolded
+                .path_map
+                .iter()
+                .map(|(u, _)| *u)
+                .collect::<Vec<_>>(),
+        )?;
+        out.set_item(
+            "eigenvalues",
+            array(
+                py,
+                &[unfolded.spins, unfolded.n_k_pc, unfolded.n_bands],
+                unfolded.eigenvalues,
+            )?,
+        )?;
+        out.set_item(
+            "weights",
+            array(
+                py,
+                &[unfolded.spins, unfolded.n_k_pc, unfolded.n_bands],
+                unfolded.weights,
+            )?,
+        )?;
+        Ok(out)
+    }
+
+    /// Evaluates the unfolded spectral function A(k, E) from unfolded eigenvalues and weights.
+    #[staticmethod]
+    #[pyo3(signature=(eigenvalues, weights, spins, n_k_pc, n_bands, energies_ha, eta_ha, *, broadening="gaussian", projection_weights=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn spectral_function_from_unfolded<'py>(
+        py: Python<'py>,
+        eigenvalues: Vec<f64>,
+        weights: Vec<f64>,
+        spins: usize,
+        n_k_pc: usize,
+        n_bands: usize,
+        energies_ha: Vec<f64>,
+        eta_ha: f64,
+        broadening: &str,
+        projection_weights: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_periodic::unfolding::{spectral_function, BroadeningKind, UnfoldedBands};
+        let kind = BroadeningKind::parse(broadening).map_err(error)?;
+        let ub = UnfoldedBands {
+            matrix: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            multiplicity: 1,
+            spins,
+            n_k_pc,
+            n_unique_k_sc: n_k_pc,
+            n_bands,
+            unique_k_sc: Vec::new(),
+            path_map: Vec::new(),
+            eigenvalues,
+            weights,
+        };
+        let sf = spectral_function(
+            &ub,
+            &energies_ha,
+            eta_ha,
+            kind,
+            projection_weights.as_deref(),
+        )
+        .map_err(error)?;
+        let n_e = sf.energies.len();
+        let out = PyDict::new(py);
+        out.set_item("energies", array(py, &[n_e], sf.energies)?)?;
+        out.set_item("values", array(py, &[spins, n_k_pc, n_e], sf.values)?)?;
+        out.set_item("sum_rule", array(py, &[spins, n_k_pc], sf.sum_rule)?)?;
+        Ok(out)
+    }
+
+    /// Interpolates coarse-grid unfolded spectral function A(k, E) onto a target primitive path.
+    #[staticmethod]
+    #[pyo3(signature=(coarse_k_pc, coarse_values, coarse_sum_rule, energies_ha, spins, target_k_pc, sigma_k))]
+    #[allow(clippy::too_many_arguments)]
+    fn interpolate_unfolded_spectral<'py>(
+        py: Python<'py>,
+        coarse_k_pc: Vec<[f64; 3]>,
+        coarse_values: Vec<f64>,
+        coarse_sum_rule: Vec<f64>,
+        energies_ha: Vec<f64>,
+        spins: usize,
+        target_k_pc: Vec<[f64; 3]>,
+        sigma_k: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_periodic::unfolding::{
+            interpolate_spectral_function, UnfoldedSpectralFunction,
+        };
+        let coarse_sf = UnfoldedSpectralFunction {
+            energies: energies_ha,
+            values: coarse_values,
+            sum_rule: coarse_sum_rule,
+        };
+        let interp =
+            interpolate_spectral_function(&coarse_k_pc, &coarse_sf, spins, &target_k_pc, sigma_k)
+                .map_err(error)?;
+        let n_t = target_k_pc.len();
+        let n_e = interp.energies.len();
+        let out = PyDict::new(py);
+        out.set_item("energies", array(py, &[n_e], interp.energies)?)?;
+        out.set_item("values", array(py, &[spins, n_t, n_e], interp.values)?)?;
+        out.set_item("sum_rule", array(py, &[spins, n_t], interp.sum_rule)?)?;
+        Ok(out)
+    }
+
     /// The linear-tetrahedron density of states on the Gamma-centered `size` mesh (eV and states
     /// per eV per cell, spin summed). The crystal is diagonalized at every point of the mesh, or,
     /// with `irreducible`, at one point of each star of the operations its setup kept, and the
@@ -1457,5 +1792,27 @@ impl PyPeriodicResult {
             })
             .map_err(error)?;
         Ok(numpy::PyArray1::from_vec(py, out))
+    }
+}
+
+impl PyPeriodicResult {
+    pub(crate) fn mbd_nl_aim_parameters_rust(
+        &self,
+        py: Python<'_>,
+        n_freq: usize,
+    ) -> PyResult<mandacaru_models::mbd::AimParameters> {
+        let (numbers_u8, positions, valence_charges) =
+            self.resolve_atom_setup(py, None, None, None, "periodic MBD-NL polarizabilities")?;
+        py.detach(|| {
+            mandacaru_periodic::analysis::mbd_nl_aim_parameters(
+                &self.crystal,
+                &self.inner,
+                &numbers_u8,
+                positions.as_deref(),
+                valence_charges.as_deref(),
+                n_freq,
+            )
+        })
+        .map_err(error)
     }
 }

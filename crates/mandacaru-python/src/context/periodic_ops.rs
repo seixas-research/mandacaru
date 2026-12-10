@@ -511,6 +511,10 @@ pub(crate) fn setup_from_request(
     }
     let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
     let ghosts = mandacaru_periodic::setup::parse_ghosts_json(v).map_err(error)?;
+    let solvent = mandacaru_periodic::setup::parse::parse_solvent_json(v).map_err(error)?;
+    let electric_field =
+        mandacaru_periodic::setup::parse::parse_electric_field_json(v).map_err(error)?;
     mandacaru_periodic::setup::create_setup_with_ghosts(ctx, input, directions, ghosts, datasets)
+        .map(|s| s.with_solvent(solvent).with_electric_field(electric_field))
         .map_err(error)
 }

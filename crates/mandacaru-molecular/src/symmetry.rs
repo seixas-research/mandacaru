@@ -262,6 +262,7 @@ impl OrbitalSymmetry {
         plain: &[usize],
         occupations: &[R],
         threshold: Option<f64>,
+        required_virtuals: &[usize],
     ) -> Result<Vec<usize>> {
         for set in &self.sets {
             if set.iter().any(|&i| i < doubly) && set.iter().any(|&i| i >= occupied) {
@@ -299,8 +300,26 @@ impl OrbitalSymmetry {
                 })
         };
         let mut chosen = Vec::new();
+        for (_, set) in &virtuals {
+            if set.iter().any(|i| required_virtuals.contains(i)) {
+                if chosen.len() + set.len() > cap {
+                    return Err(invalid(
+                        "the active space virtual count cannot hold every correlating partner's \
+                         complete symmetry multiplet; enlarge it or drop 'correlating_pairs' or \
+                         'symmetry'",
+                    ));
+                }
+                chosen.extend_from_slice(set);
+            }
+        }
+        if required_virtuals.iter().any(|i| !chosen.contains(i)) {
+            return Err(invalid(
+                "correlating_pairs requires a virtual orbital outside the symmetry-selected \
+                 virtual multiplets",
+            ));
+        }
         for (index, set) in &virtuals {
-            if chosen.len() + set.len() <= cap {
+            if !set.iter().any(|i| chosen.contains(i)) && chosen.len() + set.len() <= cap {
                 chosen.extend_from_slice(set);
                 let _ = index;
             }
@@ -853,21 +872,6 @@ pub fn molecular_symmetry_fields(
                 "{orbital_group} (operations within {ORBITAL_TOLERANCE} bohr; keeps degenerate \
                  orbital multiplets whole in a symmetry-selected active space)"
             ),
-        ),
-        (
-            "material_symmetry_discussion".into(),
-            if unresolved {
-                format!(
-                    "The {order_text} operations found within {MOLECULE_TOLERANCE} bohr do not \
-                     close to a group, so the molecule has no point group at this precision."
-                )
-            } else {
-                format!(
-                    "Molecule exhibits point group {pg_symbol} ({order_text} operations); \
-                     molecular orbitals and degeneracies transform under its irreducible \
-                     representations."
-                )
-            },
         ),
     ];
     if unresolved {

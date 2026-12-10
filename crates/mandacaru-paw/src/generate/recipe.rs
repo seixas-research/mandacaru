@@ -91,21 +91,48 @@ fn radii(entries: &[(usize, f64)]) -> BTreeMap<usize, f64> {
     entries.iter().copied().collect()
 }
 
+pub(crate) fn is_supported_functional(functional: &str) -> bool {
+    matches!(
+        functional,
+        "lda" | "pbe" | "reg-pbe" | "rpbe" | "pbesol" | "r2scan"
+    )
+}
+
+fn policy_functional(functional: &str) -> &str {
+    if functional == "lda" {
+        "lda"
+    } else {
+        "pbe"
+    }
+}
+
 impl Recipe {
-    /// The PAW-LCAO recipe of `symbol` in `functional` (`"lda"` or `"pbe"`).
+    /// The PAW-LCAO recipe of `symbol` in `functional` (`"lda"`, `"pbe"`, `"reg-pbe"`, `"rpbe"`,
+    /// `"pbesol"`, or `"r2scan"`).
     pub fn for_dataset(symbol: &str, functional: &str, relativity: Treatment) -> Result<Self> {
         let z = atomic_number(symbol)
             .ok_or_else(|| invalid(format!("{symbol:?} is not a chemical symbol")))?;
-        if !matches!(functional, "lda" | "pbe") {
+        if !is_supported_functional(functional) {
             return Err(invalid(format!(
-                "PAW-LCAO generation supports the functionals lda and pbe, not {functional:?}"
+                "PAW-LCAO generation supports the functionals lda, pbe, reg-pbe, rpbe, pbesol and r2scan, not {functional:?}"
             )));
         }
+        let policy = policy_functional(functional);
         let mut cutoff_table = radii(tables_cutoffs::by_element(symbol).unwrap_or(&[]));
         cutoff_table.extend(radii(
-            tables_cutoffs::by_dataset(symbol, functional).unwrap_or(&[]),
+            tables_cutoffs::by_dataset(symbol, functional)
+                .or_else(|| tables_cutoffs::by_dataset(symbol, policy))
+                .unwrap_or(&[]),
         ));
         let semicore_subshells = elements::semicore_subshells(symbol).to_vec();
+        let second_ref = {
+            let own = elements::second_references(symbol, functional);
+            if own.is_empty() && policy != functional {
+                elements::second_references(symbol, policy)
+            } else {
+                own
+            }
+        };
         let recipe = Self {
             symbol: symbol.to_string(),
             atomic_number: z,
@@ -118,18 +145,23 @@ impl Recipe {
             local_radius: None,
             local_factor: elements::LOCAL_FACTOR,
             local_shift: repairs::local_shift(symbol, functional)
+                .or_else(|| repairs::local_shift(symbol, policy))
                 .or_else(|| elements::local_shift(symbol))
                 .unwrap_or(0.),
             q_cut: elements::Q_CUT,
             energy_offset: repairs::energy_offset(symbol, functional)
+                .or_else(|| repairs::energy_offset(symbol, policy))
                 .or_else(|| elements::energy_offset(symbol))
                 .unwrap_or(elements::ENERGY_OFFSET),
-            second_reference: radii(elements::second_references(symbol, functional)),
+            second_reference: radii(second_ref),
             n_bessel: elements::n_bessel(symbol, functional)
+                .or_else(|| elements::n_bessel(symbol, policy))
                 .or_else(|| repairs::s_channel(symbol, functional).map(|e| e.0))
+                .or_else(|| repairs::s_channel(symbol, policy).map(|e| e.0))
                 .unwrap_or(elements::N_BESSEL),
             norm_deficit: Some(
                 repairs::norm_deficit(symbol, functional)
+                    .or_else(|| repairs::norm_deficit(symbol, policy))
                     .or_else(|| elements::norm_deficit(symbol))
                     .unwrap_or(elements::NORM_DEFICIT),
             ),
@@ -186,9 +218,9 @@ impl Recipe {
                 Err(invalid(format!("{name} must be a positive number")))
             }
         };
-        if !matches!(self.functional.as_str(), "lda" | "pbe") {
+        if !is_supported_functional(&self.functional) {
             return Err(invalid(
-                "PAW-LCAO generation supports the functionals lda and pbe",
+                "PAW-LCAO generation supports the functionals lda, pbe, reg-pbe, rpbe, pbesol and r2scan",
             ));
         }
         positive("q_cut", self.q_cut)?;

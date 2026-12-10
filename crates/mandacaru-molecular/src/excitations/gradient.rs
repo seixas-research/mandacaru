@@ -65,16 +65,12 @@
 //! [`followed_excited_state`]), which keeps the state's character where two roots cross.
 //!
 //! Atomic units: Hartree and Hartree per Bohr.
-use super::{
-    invalid, meta, response::mo_samples, two_body, Request, Response, Spin,
-    Unrestricted,
-};
+use super::{invalid, meta, response::mo_samples, two_body, Request, Response, Spin, Unrestricted};
 use crate::paw::gradient::Occupied;
 use crate::real::MolecularReal;
 use crate::variational_gradient::cphf::Hessian;
 use crate::{dft, forces::Gradient, paw_forces::Frozen, MeanField, MolecularIntegrals};
 use mandacaru_math::{fft::Poisson, gemm::raised_tolerance, linalg::real_eigen};
-use num_complex::Complex;
 use mandacaru_math::{Buffer, Result, C64};
 use mandacaru_models::realtime;
 use mandacaru_models::spin::SpinRep;
@@ -82,6 +78,7 @@ use mandacaru_models::Semilocal as Kind;
 use mandacaru_models::{xc, xc_kernel, xc_kernel::Kernel};
 use mandacaru_paw::pair_leaves::Leaf;
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 
 /// Two roots closer than this (Hartree) form a multiplet without a single gradient.
 const DEGENERATE: f64 = 1e-6;
@@ -128,11 +125,7 @@ pub struct Followed<R = f64> {
 /// `|<A, B>| / (|A| |B|)` with `<A, B> = sum_s tr(A_s S B_s S)` for symmetric `A_s`, `B_s` (the
 /// spin channels) and the overlap `S`: the overlap of two transition densities in the metric of
 /// the current geometry's basis.
-fn transition_overlap<R: MolecularReal>(
-    s: &DMatrix<R>,
-    a: &[DMatrix<R>],
-    b: &[DMatrix<R>],
-) -> R {
+fn transition_overlap<R: MolecularReal>(s: &DMatrix<R>, a: &[DMatrix<R>], b: &[DMatrix<R>]) -> R {
     let inner = |x: &[DMatrix<R>], y: &[DMatrix<R>]| {
         x.iter()
             .zip(y)
@@ -321,9 +314,7 @@ pub(crate) fn check<R: MolecularReal>(
     let definition = mandacaru_models::functional(name)?;
     if reference.method == SpinRep::Spinor {
         return match definition.semilocal {
-            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan
-                if definition.screened_exchange.is_none() =>
-            {
+            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan | Kind::Hse06 => {
                 Ok(Model::Spinor)
             }
             _ => unsupported(
@@ -364,7 +355,8 @@ pub(super) fn frozen_contraction<R: MolecularReal>(
     let mut source = ctx.allocate::<Complex<R>>(n)?;
     let mut solved = ctx.allocate::<Complex<R>>(n)?;
     for k in 0..n {
-        source.as_mut_slice()[k] = Complex::new(valence.as_slice()[k] + valence.as_slice()[n + k], R::ZERO);
+        source.as_mut_slice()[k] =
+            Complex::new(valence.as_slice()[k] + valence.as_slice()[n + k], R::ZERO);
     }
     poisson.solve_into(source.as_slice(), solved.as_mut_slice())?;
     let mut hartree = ctx.allocate::<R>(n)?;
@@ -612,9 +604,7 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             hybrid,
             channels,
             weights: match paw {
-                Some(paw) if semilocal.is_some() => {
-                    paw.pairs.weights().map(R::constant).collect()
-                }
+                Some(paw) if semilocal.is_some() => paw.pairs.weights().map(R::constant).collect(),
                 _ => vec![],
             },
             semilocal,
@@ -886,12 +876,7 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
     /// The matrix of spin `s` of XC potential parts packed as [`Semilocal::potentials`]
     /// (`[spin][point]`, or a meta-GGA's `[local | tau | flux]`), with `extra` added to the
     /// local part.
-    fn xc_elements(
-        &self,
-        s: usize,
-        potentials: &[R],
-        extra: Option<&[R]>,
-    ) -> Result<DMatrix<R>> {
+    fn xc_elements(&self, s: usize, potentials: &[R], extra: Option<&[R]>) -> Result<DMatrix<R>> {
         let n = self.points();
         let mut local = potentials[s * n..(s + 1) * n].to_vec();
         if let Some(extra) = extra {
@@ -1196,12 +1181,7 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
     /// the energy-weighted densities `w` (orbital matrices of each spin) in the overlap term and
     /// the XC potentials `v` (`[spin][point]`) in the exchange-correlation terms: the ground-state
     /// force contraction at a given density, three per atom.
-    fn fixed(
-        &self,
-        d: [&DMatrix<R>; 2],
-        w: Option<[&DMatrix<R>; 2]>,
-        v: &[R],
-    ) -> Result<Vec<R>> {
+    fn fixed(&self, d: [&DMatrix<R>; 2], w: Option<[&DMatrix<R>; 2]>, v: &[R]) -> Result<Vec<R>> {
         Ok(self.fixed_gradient(d, w, v)?.total.as_slice().to_vec())
     }
     fn fixed_gradient(
@@ -1507,12 +1487,17 @@ pub(super) fn z_vector<R: MolecularReal>(
     tolerance: R,
     max_iterations: usize,
 ) -> Result<(Vec<R>, R, usize)> {
-    let solve = crate::variational_gradient::cphf::pcg(
-        response,
-        &DVector::from_column_slice(b),
-        tolerance,
-        max_iterations,
-    )?;
+    let rhs = DVector::from_column_slice(b);
+    let solve =
+        match crate::variational_gradient::cphf::pcg(response, &rhs, tolerance, max_iterations) {
+            Ok(s) if s.converged => s,
+            _ => crate::variational_gradient::cphf::minres(
+                response,
+                &rhs,
+                tolerance,
+                max_iterations,
+            )?,
+        };
     if !solve.converged {
         return Err(mandacaru_math::Error::Kernel(format!(
             "the Z-vector did not converge in {max_iterations} iterations (relative residual {:.2e})",

@@ -119,10 +119,7 @@ fn the_float32_kernels_are_the_float64_ones_to_float32_accuracy() {
     let m = wide_integrals.m();
     let c64 = generic(m, m, 0.61).qr().q();
     let c32 = narrow(&c64);
-    let (f64s, f32s) = (
-        Factors::new(&eri64).unwrap(),
-        Factors::new(&eri32).unwrap(),
-    );
+    let (f64s, f32s) = (Factors::new(&eri64).unwrap(), Factors::new(&eri32).unwrap());
 
     let d = symmetric(m, 0.37);
     compare(
@@ -174,7 +171,9 @@ fn the_float32_kernels_are_the_float64_ones_to_float32_accuracy() {
 fn the_float32_forms_are_the_float64_ones_to_float32_accuracy() {
     let (t, m) = (3usize, 6usize);
     // The model block: a generic two-body tensor over t orbitals (the form builder symmetrizes it).
-    let two64: Vec<f64> = (0..t.pow(4)).map(|k| ((k + 1) as f64 * 0.29).sin()).collect();
+    let two64: Vec<f64> = (0..t.pow(4))
+        .map(|k| ((k + 1) as f64 * 0.29).sin())
+        .collect();
     let two32: Vec<f32> = two64.iter().map(|v| *v as f32).collect();
     compare(
         "the model-block forms",

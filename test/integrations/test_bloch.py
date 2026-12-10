@@ -682,9 +682,9 @@ class TestThePawLcaoSupercell:
         assert np.allclose(f_dev, f_sv, atol=1e-6)
         assert np.abs(f_dev.sum(axis=0)).max() < 1e-3
 
-    def test_circuit_forces_are_still_refused_for_hao_and_kspace_paw(self):
-        """HAO circuit forces (finite differences need state vectors) and PAW k-space circuit
-        forces (complex Bloch orbitals) remain refused before any work."""
+    def test_circuit_forces_are_refused_for_hao_and_supported_for_kspace_paw(self):
+        """HAO circuit forces (finite differences need state vectors) remain refused, while PAW
+        k-space circuit forces run and match the state-vector analytic force."""
         hao = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                     cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         hao.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4,
@@ -695,9 +695,13 @@ class TestThePawLcaoSupercell:
         paw_k = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
         paw_k.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
-                               execute_circuits=True, crystal_orbitals="k-space", trace=False)
-        with pytest.raises(NotImplementedError, match="real-space"):
-            paw_k.get_forces()
+                               execute_circuits=True, backend_provider="qiskit", shots=0,
+                               crystal_orbitals="k-space", trace=False)
+        f_circuit = paw_k.get_forces()
+        paw_sv = paw_k.copy()
+        paw_sv.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
+                              crystal_orbitals="k-space", trace=False)
+        assert np.allclose(f_circuit, paw_sv.get_forces(), atol=1e-6)
 
 
 def spin_orbit_chain(method="adapt-vqe", size=(1, 1, 1), **options):

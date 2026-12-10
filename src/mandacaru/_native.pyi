@@ -88,13 +88,23 @@ class Session:
     @staticmethod
     def molecular_excitations(mean_field: MeanField, *, num_states: int, approximation: str = "tda", spin: str | None = None, kernel: str = "adiabatic", tolerance: float = 1e-5, max_iterations: int = 200) -> MolecularExcitations: ...
     @staticmethod
-    def crystal_excitations(result: PeriodicResult, *, num_states: int = 5, approximation: str = "tda", spin: str | None = None, kernel: str | None = None, tolerance: float = 1e-5, max_iterations: int = 200, atomic_units: bool = False, bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
+    def crystal_excitations(result: PeriodicResult, *, num_states: int = 5, approximation: str = "tda", spin: str | None = None, kernel: str | None = None, tolerance: float = 1e-5, max_iterations: int = 200, atomic_units: bool = False, bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, symmetry: bool = True, kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
     @staticmethod
     def molecular_real_time(mean_field: MeanField, *, direction: tuple[float, float, float] | list[float] | str, strength: float, time_step: float, duration: float, atomic_units: bool = False, kick: str = "density", gauge: str | None = None, propagator: str = "etrs", corrector_tolerance: float = 1e-6, max_corrector_iterations: int = 8, max_energy_drift: float | None = 0.05, kernel: str = "adiabatic", kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
     @staticmethod
     def crystal_real_time(result: PeriodicResult, *, direction: tuple[float, float, float] | list[float] | str, strength: float, time_step: float, duration: float, atomic_units: bool = False, kick: str = "density", gauge: str | None = None, kernel: str = "adiabatic", propagator: str = "etrs", corrector_tolerance: float = 1e-6, max_corrector_iterations: int = 8, max_energy_drift: float | None = 0.05, kpts: tuple[int, int, int] | None = None, formulation: str = "fixed") -> dict[str, Any]: ...
     @staticmethod
     def crystal_dielectric_function(result: PeriodicResult, *, energies: Sequence[float] | NDArray[np.float64] | None = None, damping: float = 0.1, atomic_units: bool = False, kernel: str = "hartree", bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, direction: str | Sequence[float] | None = None, kpts: tuple[int, int, int] | None = None, alpha: float | None = None) -> dict[str, Any]: ...
+    @staticmethod
+    def crystal_g0w0(result: PeriodicResult, *, cutoff: float | None = None, bands: tuple[int, int] | None = None, omega_p: float = 27.211386, damping: float = 0.136, self_consistent_omega: bool = False, symmetry: bool = True, atomic_units: bool = False, kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
+    @staticmethod
+    def crystal_gw_bands(result: PeriodicResult, qp_eigenvalues: Sequence[Sequence[float]], k_points_frac: Sequence[Sequence[float]], *, kpts: tuple[int, int, int] | None = None, atomic_units: bool = False) -> dict[str, Any]: ...
+    @staticmethod
+    def crystal_gw_dos(result: PeriodicResult, qp_eigenvalues: Sequence[Sequence[float]], energies: Sequence[float], *, width: float = 0.1, atomic_units: bool = False) -> dict[str, Any]: ...
+    @staticmethod
+    def crystal_xas(result: PeriodicResult, *, absorbing_atom: int = 0, core_hole: str = "hch1s", energies: Sequence[float], broadening: str = "gaussian", fwhm: float = 0.5, fwhm_max: float | None = None, e_onset: float | None = None, e_ramp_end: float | None = None, dscf_onset: float | None = None, polarization: tuple[float, float, float] | None = None, kpts: tuple[int, int, int] | None = None, atomic_units: bool = False) -> dict[str, Any]: ...
+    @staticmethod
+    def generate_core_hole_paw(symbol: str, *, functional: str = "pbe", relativity: str = "scalar", core_hole: str = "hch1s", output_path: str) -> str: ...
     @staticmethod
     def kpts(kpts: object) -> dict[str, Any]: ...
     @staticmethod
@@ -362,6 +372,8 @@ def free_energy_ev(k: float) -> float:
     """``k^2 / 2`` in eV of a free electron of wavevector ``k`` in 1/Bohr (``derived::free_energy_ev``)."""
 def energy_shift_radius(shift_ev: float) -> float:
     """The confinement radius in Bohr of an energy shift in eV, ``pi / free_wavevector(shift)`` (``derived::energy_shift_radius``)."""
+def stress_log_fields(stress: Sequence[float]) -> list[tuple[str, str]]:
+    """``[FORCES]`` stress lines of an ASE Voigt stress in eV/Angstrom^3: the components, the largest and the pressure in GPa."""
 def force_summary(forces: NDArray[np.float64]) -> dict[str, Any]:
     """``{"norms", "max", "rms", "net"}`` of ``(atoms, 3)`` forces (``derived::force_summary``)."""
 def energy_from_hartree(values: Any, unit: str) -> Any:
@@ -779,6 +791,7 @@ class RunLogRenderer:
         history: Sequence[dict[str, Any]],
         symbols: Sequence[str] | None = None,
         positions: Any = None,
+        cell: Any = None,
         units: str = "Angstrom",
         energy_unit: str = "eV",
         fmax: float | None = None,
@@ -1082,7 +1095,7 @@ class QuantumProblem:
     def state(self, parameters: Sequence[float], *, trotter: bool = False, indices: Sequence[int] | None = None) -> NDArray[np.complex64] | NDArray[np.complex128]: ...
     def checkpoint(self, indices: Sequence[int], parameters: Sequence[float], *, product_form: bool = True, energy_ha: float, status_json: str = "{}", method: str = "adapt-vqe", hessian: NDArray[np.float32] | NDArray[np.float64] | None = None, hessian_optimizer: str | None = None) -> Snapshot:
         """``hessian`` is the ``(n, n)`` curvature estimate of the ``n`` parameters (``QuantumResult["hessian"]``: SLSQP's Hessian or BFGS's inverse Hessian approximation) and ``hessian_optimizer`` the optimizer that kept it (``"SLSQP"`` or ``"BFGS"``, required with it); the file keeps both in ``status["hessian"]`` (schema version 3), nothing without one."""
-    def solve_subspace(self, weights: Sequence[float], *, adapt: bool = False, trotter: bool = False, optimizer: str = "BFGS", max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, max_growth: int = 50, gradient_tolerance: float | None = 1e-7, energy_tolerance: float | None = None, initial_parameters: Sequence[float] | None = None, resume: Snapshot | None = None, sparse_kernels: bool = True, reuse_evaluations: bool = True) -> dict: ...
+    def solve_subspace(self, weights: Sequence[float], *, adapt: bool = False, trotter: bool = False, optimizer: str = "BFGS", max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, max_growth: int = 50, gradient_tolerance: float | None = 1e-7, energy_tolerance: float | None = None, initial_parameters: Sequence[float] | None = None, resume: Snapshot | None = None, sparse_kernels: bool = True, reuse_evaluations: bool = True, executor: Any | None = None) -> dict: ...
     def subspace_checkpoint(self, indices: Sequence[int], parameters: Sequence[float], *, adapt: bool, product_form: bool, weights: Sequence[float], energies_ha: Sequence[float], status_json: str, hessian: NDArray[np.float32] | NDArray[np.float64] | None = None, hessian_optimizer: str | None = None) -> Snapshot:
         """A subspace checkpoint: the shared ansatz, the state weights and the sorted state energies."""
     def with_momentum(self, mesh: Sequence[int], orbital_k: Sequence[Sequence[int]]) -> QuantumProblem:
@@ -1210,6 +1223,7 @@ class MolecularIntegrals:
 
     def kohn_sham(self, functional: str, num_particles: Sequence[int], *, unrestricted: bool = False, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str = "fermi-dirac", width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
         """Kohn-Sham DFT (``symmetrize=True`` projects the density onto the molecule's point group at every iteration; a hybrid functional, a PAW molecule or a grid that does not keep the group raises by name); ``excited_state`` (``excited_state_options``) makes ``snapshot()`` (``excitation``, ``free_energy``, the ``excited_state`` facts) and ``gradient()`` the excited state's."""
+    def kohn_sham_mp2(self, reference: MeanField, *, scale: float = 1.0) -> dict[str, float]: ...
     def spinor_kohn_sham(self, functional: str, electrons: int, *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
         """Spinor Kohn-Sham, a spin-orbit dataset's term included; ``smearing="fermi-dirac"`` fills the spinors with Fermi-Dirac occupations of ``width`` Hartree (the reference of ``hubbard_response``), another smearing raises ``NotImplementedError``; with ``excited_state`` the state solves that excited state of the reference (its energy, and its gradient when asked: a closed shell, or a magnetized reference with ``"lda"`` or ``"pbe"`` and no spin-orbit term; a magnetized reference with a spin-orbit term, or a fully polarized one (no minority spin) with ``"pbe"``, raises ``NotImplementedError`` by name)."""
     def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
@@ -1838,6 +1852,8 @@ def validate_search(*, max_steps: int, max_length: int, move_weights: Sequence[f
     """Refuse, at construction, the search controls the search would refuse when it runs (``SearchOptions::validate`` on the options ``QuantumProblem.search`` builds from the same keywords; the optimizer is left at its default): ``ValueError`` for a temperature, ``position_temperature`` (not positive and finite, or small enough for the weights of the first positions of a ``max_length`` sequence to underflow), schedule, proposal, replica or length-penalty value outside what the search accepts, ``TypeError`` for a ``bool`` or a non-number ``position_temperature``."""
 def search_temperature(value: float | dict[str, Any] | None, unit: str, name: str) -> tuple[list[float], str]:
     """``(endpoints in Hartree, schedule name)`` of the option ``name`` (``"temperature"`` or ``"transfer_temperature"``) given in ``unit`` (``"eV"`` or ``"Ha"``). A number is a constant geometric temperature; a dict has exactly ``"initial"`` and ``"final"`` and an optional ``"schedule"`` (``"geometric"`` or ``"logarithmic"``). ``None`` is the default of ``temperature``: 0.1 to 0.001 eV, geometric, whatever ``unit`` is. A missing or stray key or an unknown schedule name raises ``ValueError``, a value that is not a number (a ``bool`` included) or a schedule that is not a string ``TypeError``; the range of the numbers is validated by ``validate_search``."""
+def adaptive_exploration_step(enabled: bool, edit_distance: int, streak: int, boost: float) -> tuple[int, float]: ...
+def scale_exploration_options(temperatures: Sequence[float], proposal_temperature: float, boost: float) -> tuple[list[float], float]: ...
 def canonical_architecture(indices: Sequence[int], parameters: Sequence[float]) -> list[int]:
     """The operators of a product ansatz in canonical form, by one stack pass: an operator whose angle is at most 1e-14 in magnitude is skipped, an operator equal to the previous kept one adds its angle into it, and a merged angle that falls to at most 1e-14 removes it (so an identity between equal operators does not separate them) (``search::vasqa::canonical_architecture``). The lists pair one for one, else ``ValueError``."""
 def state_norm(state: NDArray[np.complex64] | NDArray[np.complex128]) -> float:

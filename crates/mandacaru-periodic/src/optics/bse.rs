@@ -172,6 +172,14 @@ pub struct Request {
     pub cutoff: f64,
     /// `false`: the Tamm-Dancoff operator; `true`: the coupling form (module documentation).
     pub coupling: bool,
+    /// Optional $G_0W_0$ quasiparticle eigenvalues `[s * nk + k][band]` (Hartree).
+    pub qp_energies: Option<Vec<Vec<f64>>>,
+    /// Coulomb kernel truncation geometry for the screened interaction `W`.
+    pub truncation: interaction::CoulombTruncation,
+    /// Use crystal point-group and time-reversal symmetry for `W(q)` and tensor symmetrization.
+    pub symmetry: bool,
+    /// Optional override for implicit-solvent optical response (`gs_only`, `equilibrium`, `nonequilibrium`).
+    pub solvent_optical_mode: Option<crate::solvation::SolventOpticalMode>,
 }
 
 impl Request {
@@ -183,6 +191,10 @@ impl Request {
             scissor: 0.,
             cutoff: super::dielectric::LOCAL_FIELD_CUTOFF,
             coupling: false,
+            qp_energies: None,
+            truncation: interaction::CoulombTruncation::None,
+            symmetry: true,
+            solvent_optical_mode: None,
         }
     }
 }
@@ -231,6 +243,13 @@ pub struct Operator {
     pub residual: f64,
     /// The blocks of the coupling form, when requested.
     pub coupling: Option<Coupling>,
+    /// Whether crystal symmetry was used for `W(q)` and tensor symmetrization.
+    pub symmetry: bool,
+    /// Number of irreducible `q`-points evaluated for `W(q)`.
+    pub ibz_qpoints: usize,
+    /// Wall time (seconds) spent constructing the BSE operator.
+    pub wall_time_s: f64,
+    point_group: Vec<Matrix3<f64>>,
     /// The context the operator was built in: its solvers run on that context's workers.
     context: mandacaru_math::Context,
     _memory: mandacaru_math::Reservation,
@@ -347,6 +366,7 @@ fn midgap(frames: &[Vec<Frame>], occupied: &[usize]) -> Result<(f64, f64)> {
 
 /// The Bethe-Salpeter operator of the insulator `sampler` holds on `mesh` for `request`.
 pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> Result<Operator> {
+    let started = std::time::Instant::now();
     check(sampler, request)?;
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
@@ -426,9 +446,28 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
             [column[0], column[1], column[2]]
         })
         .collect();
+    let energies: Vec<f64> = match &request.qp_energies {
+        Some(qp) => transitions
+            .iter()
+            .map(|t| {
+                let row = qp
+                    .get(t.channel * nk + t.k)
+                    .ok_or_else(|| invalid("BSE qp_energies k/spin length mismatch"))?;
+                let ec = row
+                    .get(t.conduction)
+                    .ok_or_else(|| invalid("BSE qp_energies band count too small"))?;
+                let ev = row
+                    .get(t.valence)
+                    .ok_or_else(|| invalid("BSE qp_energies band count too small"))?;
+                Ok(*ec - *ev + request.scissor)
+            })
+            .collect::<Result<Vec<f64>>>()?,
+        None => pairs.energies.clone(),
+    };
+    let onset = energies.iter().copied().fold(f64::INFINITY, f64::min);
     let mut hamiltonian = DMatrix::<C64>::from_diagonal(&nalgebra::DVector::from_iterator(
         n,
-        pairs.energies.iter().map(|e| C64::new(*e, 0.)),
+        energies.iter().map(|e| C64::new(*e, 0.)),
     ));
     let exchanged = request.kernel != Kernel::Independent && request.spin == Spin::Singlet;
     // The coupling blocks before the direct term: `B` and `A'` of the exchange and +U.
@@ -460,6 +499,22 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
     if exchanged {
         hamiltonian += exchange(&pairs, false, false)?;
     }
+    if request.kernel == Kernel::Adiabatic {
+        if let Some(fxc_mat) = adiabatic_xc(&pairs, false, false)? {
+            hamiltonian += fxc_mat;
+        }
+        if let Some((resonant, antiresonant)) = coupled.as_mut() {
+            if let Some(fxc_rb) = adiabatic_xc(&pairs, false, true)? {
+                *resonant += fxc_rb;
+            }
+            if let (Some(fxc_bb), Some(fxc_ff)) = (
+                adiabatic_xc(&pairs, true, true)?,
+                adiabatic_xc(&pairs, false, false)?,
+            ) {
+                *antiresonant += fxc_bb - fxc_ff.map(|v| v.conj());
+            }
+        }
+    }
     if request.kernel != Kernel::Independent {
         if let Some(hu) = hubbard_block(&pairs, false, false, request.spin)? {
             hamiltonian += hu;
@@ -467,19 +522,40 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
     }
     let mut head = 0.;
     let mut static_tensor = [[0.; 3]; 3];
-    if request.kernel == Kernel::Bse {
+    let mut ibz_qpoints = nk;
+    let hybrid_sx = if request.kernel == Kernel::Adiabatic {
+        crystal.screened_exchange()?
+    } else {
+        None
+    };
+    if request.kernel == Kernel::Bse || hybrid_sx.is_some() {
         let setup = Setup::new(crystal)?;
         let remainders = Remainders::new(ctx, &setup)?;
         let blocks;
-        (blocks, head, static_tensor) = screening(
-            sampler,
-            mesh,
-            &frames,
-            &occupied,
-            &setup,
-            &remainders,
-            request.cutoff,
-        )?;
+        if request.kernel == Kernel::Bse {
+            (blocks, head, static_tensor, ibz_qpoints) = screening(
+                sampler,
+                mesh,
+                &frames,
+                &occupied,
+                &setup,
+                &remainders,
+                request.cutoff,
+                request.truncation,
+                request.symmetry,
+                request.solvent_optical_mode,
+            )?;
+        } else {
+            let (omega, fraction) = hybrid_sx.unwrap_or((0.0, 0.0));
+            blocks = hybrid_exchange_blocks(
+                sampler,
+                mesh,
+                request.cutoff,
+                request.truncation,
+                omega,
+                fraction,
+            )?;
+        }
         let scale = 1. / (nk as f64 * pairs.volume);
         // The direct term keeps the spin: one block of each channel's transitions per pair.
         for (s, &(nv, nc)) in windows.iter().enumerate() {
@@ -556,9 +632,14 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
     {
         return Err(invalid("the Bethe-Salpeter operator is not finite"));
     }
+    let point_group = if request.symmetry {
+        crate::gw::cartesian_point_group(sampler)
+    } else {
+        vec![Matrix3::identity()]
+    };
     Ok(Operator {
         hamiltonian,
-        energies: pairs.energies.clone(),
+        energies,
         transitions,
         dipoles,
         scale: pairs.scale(),
@@ -572,11 +653,15 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
         scissor: request.scissor,
         mesh: pairs.mesh,
         window: (valence, conduction),
-        onset: pairs.onset,
+        onset,
         electrons: pairs.electrons,
         volume: pairs.volume,
         residual: pairs.residual,
         coupling,
+        symmetry: request.symmetry,
+        ibz_qpoints,
+        wall_time_s: started.elapsed().as_secs_f64(),
+        point_group,
         context: ctx.clone(),
         _memory: memory,
     })
@@ -585,6 +670,7 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
 /// The statically screened interaction of the direct term (module documentation): `W(p)` of
 /// every mesh vector, the `q = 0` head (returned beside it) in place, and the static
 /// macroscopic tensor with local fields of every band that screens the head.
+#[allow(clippy::too_many_arguments)]
 fn screening(
     sampler: &Sampler<'_>,
     mesh: &MeshIndex,
@@ -593,18 +679,26 @@ fn screening(
     setup: &Setup,
     remainders: &Remainders,
     cutoff: f64,
-) -> Result<(Vec<Block>, f64, [[f64; 3]; 3])> {
+    truncation: interaction::CoulombTruncation,
+    symmetry: bool,
+    solvent_optical_mode: Option<crate::solvation::SolventOpticalMode>,
+) -> Result<(Vec<Block>, f64, [[f64; 3]; 3], usize)> {
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
     // eps_M(0) of every band with local fields: the screening of the head.
     let mut optical = Optical::new(vec![0.], 0., Kernel::Hartree);
     optical.cutoff = cutoff;
+    optical.reduce = symmetry;
     let macroscopic = columns(sampler, mesh, &optical, Some(frames))?;
     let static_tensor = macroscopic
         .tensor(C64::new(0., 0.))?
         .map(|row| row.map(|v| v.re));
     let eps = Matrix3::from_fn(|a, b| static_tensor[a][b]);
-    let head = interaction::head_average(&sampler.reciprocal, mesh, &eps, HEAD_ORDER)?;
+    let head = if truncation == interaction::CoulombTruncation::None {
+        interaction::head_average(&sampler.reciprocal, mesh, &eps, HEAD_ORDER)?
+    } else {
+        0.0
+    };
     let (fermi, width) = midgap(frames, occupied)?;
     let medium = Medium {
         ctx,
@@ -640,21 +734,99 @@ fn screening(
                 .collect()
         })
         .collect();
-    let mut blocks = interaction::screened(
-        &medium,
-        &states,
-        mesh,
-        &sampler.lattice,
-        &sampler.reciprocal,
-        cutoff,
-    )?;
+    let nk = mesh.points();
+    let (_, _, q_reps, q_maps) = crate::gw::detect_q_and_k_symmetry(sampler, mesh, symmetry);
+    let ibz_qpoints = q_reps.len();
+    let mut blocks = if symmetry && ibz_qpoints < nk {
+        let mut w0_ibz = Vec::with_capacity(ibz_qpoints);
+        for &t in &q_reps {
+            let steps = interaction::folded(mesh, t);
+            let q = interaction::vector(&sampler.reciprocal, mesh, steps);
+            let g = crate::screening::medium::within(&sampler.lattice, q, cutoff);
+            let mut pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = Vec::with_capacity(states.len() * nk);
+            for channel in &states {
+                for k in 0..nk {
+                    pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
+                }
+            }
+            let held = medium.polarizability_held_at(q, g.clone(), &pairs, nk, 0.0)?;
+            let root: Vec<f64> = held
+                .vectors
+                .iter()
+                .map(|&v| interaction::coulomb_kernel(v, truncation).max(0.0).sqrt())
+                .collect();
+            let solved = crate::screening::dyson_with_kernel(ctx, &held.chi, &held.vectors, &root)?;
+            let inverse = solved.inverse_dielectric;
+            let screened =
+                DMatrix::from_fn(g.len(), g.len(), |i, j| inverse[(i, j)] * root[i] * root[j]);
+            w0_ibz.push(Block {
+                steps,
+                q,
+                g: held.g,
+                vectors: held.vectors,
+                screened,
+            });
+        }
+        let mut full = crate::gw::unfold_w_blocks(
+            &w0_ibz,
+            &q_maps,
+            mesh,
+            &sampler.lattice,
+            &sampler.reciprocal,
+            cutoff,
+            truncation,
+        )?;
+        if truncation == interaction::CoulombTruncation::None {
+            for b in &mut full {
+                for (i, v) in b.g.iter().enumerate() {
+                    let centre: [i32; 3] =
+                        std::array::from_fn(|a| b.steps[a] + mesh.size[a] as i32 * v[a] as i32);
+                    if centre == [0; 3] {
+                        continue;
+                    }
+                    let avg = interaction::cell_average(
+                        &sampler.reciprocal,
+                        mesh,
+                        centre,
+                        &Matrix3::identity(),
+                        HEAD_ORDER,
+                    )?;
+                    let v_pt = interaction::coulomb_kernel(b.vectors[i], truncation);
+                    if v_pt > 1e-14 {
+                        b.screened[(i, i)] *= avg / v_pt;
+                    }
+                }
+            }
+        }
+        full
+    } else {
+        interaction::screened_with(
+            &medium,
+            &states,
+            mesh,
+            &sampler.lattice,
+            &sampler.reciprocal,
+            cutoff,
+            0.0,
+            truncation,
+        )?
+    };
+    if let Some(model) = &sampler.crystal.solvent {
+        let mode = solvent_optical_mode.unwrap_or(model.optical_mode);
+        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
+            let inv_eps_inf = 1.0 / model.optical_epsilon().max(1.0);
+            for b in &mut blocks {
+                b.screened *= C64::new(inv_eps_inf, 0.0);
+            }
+        }
+    }
     let origin = blocks[0]
         .g
         .iter()
         .position(|g| *g == [0, 0, 0])
         .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
     blocks[0].screened[(origin, origin)] = C64::new(head, 0.);
-    Ok((blocks, head, static_tensor))
+    Ok((blocks, head, static_tensor, ibz_qpoints))
 }
 
 /// Each channel's occupied bands.
@@ -698,7 +870,7 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
     let occupied = occupied_bands(sampler)?;
     let setup = Setup::new(crystal)?;
     let remainders = Remainders::new(ctx, &setup)?;
-    let (blocks, _, _) = screening(
+    let (blocks, _, _, _) = screening(
         sampler,
         mesh,
         &frames,
@@ -706,6 +878,9 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
         &setup,
         &remainders,
         cutoff,
+        interaction::CoulombTruncation::None,
+        true,
+        None,
     )?;
     let mut densities = Vec::with_capacity(frames.len());
     for channel in &frames {
@@ -752,6 +927,116 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
 /// `K^x` between the orders `backward` of the rows and of the columns of every transition of
 /// `pairs`: `s (V R_rows)^dagger (V R_columns)`, `R` the local-field rows of each `rho_vc`
 /// (`false`) or `rho_cv` (`true`) column, `V` the square root of `v(G)`.
+fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatrix<C64>>> {
+    use super::dielectric::AdiabaticKernel;
+    let Some(fxc) = pairs.fxc() else {
+        return Ok(None);
+    };
+    let nb = pairs.coulomb().len();
+    let n = pairs.energies.len();
+    if nb == 0 || n == 0 {
+        return Ok(None);
+    }
+    let scale = C64::new(pairs.scale(), 0.);
+    match fxc {
+        AdiabaticKernel::Charge(mat) => {
+            let left = DMatrix::from_fn(nb, n, |g, i| pairs.column(i, rows)[3 + g]);
+            let right = DMatrix::from_fn(nb, n, |g, i| pairs.column(i, columns)[3 + g]);
+            let mr = complex_product(mat.as_view(), false, right.as_view())?;
+            let prod = complex_product(left.as_view(), true, mr.as_view())?;
+            Ok(Some(prod * scale))
+        }
+        AdiabaticKernel::Spin(ss) => {
+            let spins = pairs.spins();
+            let mut out = DMatrix::<C64>::zeros(nb.min(n).max(n), n);
+            for sa in 0..2u8 {
+                let left = DMatrix::from_fn(nb, n, |g, i| {
+                    if spins[i] == sa {
+                        pairs.column(i, rows)[3 + g]
+                    } else {
+                        C64::default()
+                    }
+                });
+                for sb in 0..2u8 {
+                    let right = DMatrix::from_fn(nb, n, |g, i| {
+                        if spins[i] == sb {
+                            pairs.column(i, columns)[3 + g]
+                        } else {
+                            C64::default()
+                        }
+                    });
+                    let mr = complex_product(
+                        ss[sa as usize][sb as usize].as_view(),
+                        false,
+                        right.as_view(),
+                    )?;
+                    let prod = complex_product(left.as_view(), true, mr.as_view())?;
+                    out += prod * scale;
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn hybrid_exchange_blocks(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    cutoff: f64,
+    truncation: interaction::CoulombTruncation,
+    omega: f64,
+    fraction: f64,
+) -> Result<Vec<Block>> {
+    let nk = mesh.points();
+    let mut blocks = Vec::with_capacity(nk);
+    for t in 0..nk {
+        let steps = interaction::folded(mesh, t);
+        let q = interaction::vector(&sampler.reciprocal, mesh, steps);
+        let g = crate::screening::medium::within(&sampler.lattice, q, cutoff);
+        let ng = g.len();
+        let mut vectors = Vec::with_capacity(ng);
+        let mut screened = DMatrix::<C64>::zeros(ng, ng);
+        for (i, gv) in g.iter().enumerate() {
+            let cart: [f64; 3] = (sampler.reciprocal
+                * nalgebra::Vector3::new(gv[0] as f64, gv[1] as f64, gv[2] as f64)
+                + nalgebra::Vector3::from(q))
+            .into();
+            vectors.push(cart);
+            let q2: f64 = cart.iter().map(|x| x * x).sum();
+            let v_hf = if omega > 0.0 {
+                if q2 > 1e-12 {
+                    (4.0 * PI / q2) * (1.0 - (-q2 / (4.0 * omega * omega)).exp())
+                } else {
+                    PI / (omega * omega)
+                }
+            } else if q2 > 1e-12 {
+                interaction::coulomb_kernel(cart, truncation)
+            } else if truncation == interaction::CoulombTruncation::None {
+                let centre: [i32; 3] =
+                    std::array::from_fn(|a| steps[a] + mesh.size[a] as i32 * gv[a] as i32);
+                interaction::cell_average(
+                    &sampler.reciprocal,
+                    mesh,
+                    centre,
+                    &Matrix3::identity(),
+                    HEAD_ORDER,
+                )?
+            } else {
+                0.0
+            };
+            screened[(i, i)] = C64::new(fraction * v_hf, 0.0);
+        }
+        blocks.push(Block {
+            steps,
+            q,
+            g,
+            vectors,
+            screened,
+        });
+    }
+    Ok(blocks)
+}
+
 fn exchange(pairs: &Pairs, rows: bool, columns: bool) -> Result<DMatrix<C64>> {
     let coulomb = pairs.coulomb();
     let nb = coulomb.len();
@@ -929,14 +1214,17 @@ fn direct(
 }
 
 /// Every grid value of `frame` (`[component][band][point]`).
-fn values<'a>(ctx: &mandacaru_math::Context, frame: &'a Frame) -> Result<ComplexRead<'a>> {
+pub(crate) fn values<'a>(
+    ctx: &mandacaru_math::Context,
+    frame: &'a Frame,
+) -> Result<ComplexRead<'a>> {
     frame.samples.read_range(ctx, 0, frame.samples.len())
 }
 
 /// The pair density `M_{ak, bk'}(q + G)` of band `a` of `left` and band `b` of `right` (their
 /// grid values `l` and `r`, a frame's layout) on the engine's vectors, with the complete PAW
 /// augmentation. A spinor frame's rows are `(component, band)`; its density sums the components.
-fn pair_density(
+pub(crate) fn pair_density(
     engine: &Engine,
     augmentation: &Augmentation<'_>,
     scratch: &mut Scratch,
@@ -1582,14 +1870,15 @@ impl Operator {
     }
 
     /// `eps^{ab}(z)` from excitons (module documentation): exact with every exciton, and in the
-    /// coupling form from every eigenpair of [`Operator::coupled`].
+    /// coupling form from every eigenpair of [`Operator::coupled`], symmetrized over the crystal's
+    /// point group when `self.symmetry` is enabled.
     pub fn tensor(&self, excitons: &Excitons, z: C64) -> [[C64; 3]; 3] {
-        if let Some(branches) = &excitons.branches {
+        let raw = if let Some(branches) = &excitons.branches {
             let n = self.energies.len();
             let x = branches.vectors.rows(0, n).into_owned();
             let y = branches.vectors.rows(n, n).into_owned();
             let o = self.amplitude_dipoles(&x, Some(&y));
-            return std::array::from_fn(|a| {
+            std::array::from_fn(|a| {
                 std::array::from_fn(|b| {
                     let chi: C64 = branches
                         .energies
@@ -1600,21 +1889,75 @@ impl Operator {
                         * self.scale;
                     C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
                 })
-            });
-        }
-        let o = self.dipoles_of(excitons);
-        std::array::from_fn(|a| {
-            std::array::from_fn(|b| {
-                let chi: C64 = excitons
-                    .energies
-                    .iter()
-                    .zip(&o)
-                    .map(|(e, o)| o[a] * o[b].conj() / (z - e) - o[a].conj() * o[b] / (z + e))
-                    .sum::<C64>()
-                    * self.scale;
-                C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
             })
-        })
+        } else {
+            let o = self.dipoles_of(excitons);
+            std::array::from_fn(|a| {
+                std::array::from_fn(|b| {
+                    let chi: C64 = excitons
+                        .energies
+                        .iter()
+                        .zip(&o)
+                        .map(|(e, o)| o[a] * o[b].conj() / (z - e) - o[a].conj() * o[b] / (z + e))
+                        .sum::<C64>()
+                        * self.scale;
+                    C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
+                })
+            })
+        };
+        if self.symmetry && self.point_group.len() > 1 {
+            symmetrize_tensor(raw, &self.point_group)
+        } else {
+            raw
+        }
+    }
+
+    /// Format `[BSE EXCITONS]` text summary (energies in eV, binding, oscillator strengths,
+    /// bright/dark classification, and dominant `(k, spin, v, c)` transition weights).
+    pub fn to_txt(&self, excitons: &Excitons, summary: &ExcitonSummary) -> String {
+        const HA_TO_EV: f64 = 27.211_386_245_988;
+        let nk = self.mesh.iter().product::<usize>();
+        let mut out = String::from("[BSE EXCITONS]\n");
+        out.push_str(&format!(
+            "kernel: {}\nspin: {}\nsymmetry: {} (ibz_q={}/{}, pg_ops={})\nwall_time_s: {:.3}\n",
+            self.kernel.name(),
+            self.spin.name(),
+            self.symmetry,
+            self.ibz_qpoints,
+            nk,
+            self.point_group.len(),
+            self.wall_time_s
+        ));
+        out.push_str(&format!(
+            "transitions: {}\nonset_ev: {:.4}\n",
+            self.energies.len(),
+            self.onset * HA_TO_EV
+        ));
+        out.push_str(
+            "root   E_exc(eV)    E_b(eV)   osc_x      osc_y      osc_z    bright   dom(k,s,v->c,w)\n",
+        );
+        let bright = summary.is_bright(1e-3);
+        for (l, &e) in excitons.energies.iter().enumerate() {
+            let eb = summary.binding[l] * HA_TO_EV;
+            let (ox, oy, oz) = (
+                summary.areas[3 * l],
+                summary.areas[3 * l + 1],
+                summary.areas[3 * l + 2],
+            );
+            let (k, v, c, w) = summary.dominant[l];
+            let s = summary.dominant_channels[l];
+            out.push_str(&format!(
+                "{:>4} {:>11.4} {:>10.4} {:>9.4} {:>9.4} {:>9.4} {:>7}   ({k},{s},{v}->{c},{w:.3})\n",
+                l + 1,
+                e * HA_TO_EV,
+                eb,
+                ox,
+                oy,
+                oz,
+                if bright[l] { "yes" } else { "no" },
+            ));
+        }
+        out
     }
 
     /// The Haydock spectra of the operator: the Lanczos poles from `conj(e . h)` for the three
@@ -1750,10 +2093,12 @@ pub fn dielectric(
             "alpha is the long-range kernel's: pass kernel='long-range'",
         ));
     }
-    let mut request = Request::new(Kernel::Bse, Spin::Singlet);
+    let mut request = Request::new(optical.kernel, Spin::Singlet);
     request.window = optical.window;
     request.scissor = optical.scissor;
     request.cutoff = optical.cutoff;
+    request.symmetry = optical.reduce;
+    request.solvent_optical_mode = optical.solvent_optical_mode;
     let op = operator(sampler, mesh, &request)?;
     let ctx = &sampler.crystal.context;
     let n = op.energies.len();
@@ -1763,7 +2108,15 @@ pub fn dielectric(
         Box::new(move |z| op.tensor(&all, z))
     } else {
         let haydock = op.haydock(ctx, KRYLOV)?;
-        Box::new(move |z| haydock.tensor(z))
+        let op = &op;
+        Box::new(move |z| {
+            let t = haydock.tensor(z);
+            if op.symmetry && op.point_group.len() > 1 {
+                symmetrize_tensor(t, &op.point_group)
+            } else {
+                t
+            }
+        })
     };
     let tensor = ctx.map_independent(optical.frequencies.len() + 1, |j| {
         Ok(match optical.frequencies.get(j) {
@@ -1780,12 +2133,38 @@ pub fn dielectric(
         return Err(invalid("the dielectric tensor is not finite"));
     }
     let (tensor, last) = tensor.split_at(optical.frequencies.len());
+    let mut tensor = tensor.to_vec();
+    let mut static_tensor = last[0].map(|row| row.map(|v| v.re));
+    if let Some(model) = &sampler.crystal.solvent {
+        let mode = optical.solvent_optical_mode.unwrap_or(model.optical_mode);
+        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
+            let f_cav2 = model.onsager_cavity_factor().powi(2);
+            for t in &mut tensor {
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let delta = if a == b {
+                            C64::new(1.0, 0.0)
+                        } else {
+                            C64::default()
+                        };
+                        t[a][b] = delta + (t[a][b] - delta) * f_cav2;
+                    }
+                }
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    let delta = if a == b { 1.0 } else { 0.0 };
+                    static_tensor[a][b] = delta + (static_tensor[a][b] - delta) * f_cav2;
+                }
+            }
+        }
+    }
     Ok(Dielectric {
         frequencies: optical.frequencies.clone(),
         damping: optical.damping,
-        kernel: Kernel::Bse,
-        tensor: tensor.to_vec(),
-        static_tensor: last[0].map(|row| row.map(|v| v.re)),
+        kernel: optical.kernel,
+        tensor,
+        static_tensor,
         mesh: op.mesh,
         kpoints: mesh.points(),
         operations: 1,
@@ -1805,6 +2184,7 @@ pub fn dielectric(
         volume: op.volume,
         residual: op.residual,
         alpha: None,
+        plasma_frequency: [[0.; 3]; 3],
     })
 }
 
@@ -1818,4 +2198,92 @@ pub fn first_moment(op: &Operator) -> [[f64; 3]; 3] {
     std::array::from_fn(|a| {
         std::array::from_fn(|b| 2. * op.volume * op.scale * column(b).dotc(&images[a]).re)
     })
+}
+
+impl ExcitonSummary {
+    /// Classify each exciton root as bright (`areas[l] >= threshold`) or dark.
+    pub fn is_bright(&self, threshold: f64) -> Vec<bool> {
+        self.areas.iter().map(|&a| a >= threshold).collect()
+    }
+}
+
+fn symmetrize_tensor(tensor: [[C64; 3]; 3], rotations: &[Matrix3<f64>]) -> [[C64; 3]; 3] {
+    if rotations.is_empty() {
+        return tensor;
+    }
+    let mut acc = [[C64::default(); 3]; 3];
+    for r in rotations {
+        for a in 0..3 {
+            for b in 0..3 {
+                let mut sum = C64::default();
+                for i in 0..3 {
+                    for j in 0..3 {
+                        sum += tensor[i][j] * (r[(a, i)] * r[(b, j)]);
+                    }
+                }
+                acc[a][b] += sum;
+            }
+        }
+    }
+    let inv = 1.0 / rotations.len() as f64;
+    acc.map(|row| row.map(|v| v * inv))
+}
+
+/// Export IPA vs. GW+BSE dielectric spectra ($\varepsilon_1, \varepsilon_2$ isotropic and
+/// diagonal components) as CSV.
+pub fn export_dielectric_csv(ipa: &Dielectric, bse: &Dielectric) -> String {
+    let mut out = String::from(
+        "omega_ha,eps1_ipa,eps2_ipa,eps1_bse,eps2_bse,eps1_bse_xx,eps2_bse_xx,eps1_bse_yy,eps2_bse_yy,eps1_bse_zz,eps2_bse_zz\n",
+    );
+    let iso = |t: &[[C64; 3]; 3]| (t[0][0] + t[1][1] + t[2][2]) / 3.0;
+    for (i, &w) in bse.frequencies.iter().enumerate() {
+        let tb = &bse.tensor[i];
+        let eb = iso(tb);
+        let ei = ipa.tensor.get(i).map_or(C64::default(), iso);
+        out.push_str(&format!(
+            "{w:.8},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e},{:.8e}\n",
+            ei.re,
+            ei.im,
+            eb.re,
+            eb.im,
+            tb[0][0].re,
+            tb[0][0].im,
+            tb[1][1].re,
+            tb[1][1].im,
+            tb[2][2].re,
+            tb[2][2].im,
+        ));
+    }
+    out
+}
+
+/// Export IPA vs. GW+BSE dielectric spectra ($\varepsilon_1, \varepsilon_2$ isotropic and
+/// diagonal components) as JSON.
+pub fn export_dielectric_json(ipa: &Dielectric, bse: &Dielectric) -> Result<String> {
+    let iso = |t: &[[C64; 3]; 3]| (t[0][0] + t[1][1] + t[2][2]) / 3.0;
+    let rows: Vec<serde_json::Value> = bse
+        .frequencies
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let tb = &bse.tensor[i];
+            let eb = iso(tb);
+            let ei = ipa.tensor.get(i).map_or(C64::default(), iso);
+            serde_json::json!({
+                "omega_ha": w,
+                "eps1_ipa": ei.re,
+                "eps2_ipa": ei.im,
+                "eps1_bse": eb.re,
+                "eps2_bse": eb.im,
+                "eps1_bse_xx": tb[0][0].re,
+                "eps2_bse_xx": tb[0][0].im,
+                "eps1_bse_yy": tb[1][1].re,
+                "eps2_bse_yy": tb[1][1].im,
+                "eps1_bse_zz": tb[2][2].re,
+                "eps2_bse_zz": tb[2][2].im,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({ "spectra": rows }))
+        .map_err(|e| invalid(format!("failed to serialize BSE JSON: {e}")))
 }

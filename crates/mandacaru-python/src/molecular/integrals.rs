@@ -1,6 +1,6 @@
 use super::*;
 
-#[pyclass(name = "MolecularIntegrals", module = "mandacaru._native", frozen)]
+#[pyclass(name = "MolecularIntegrals", module = "mandacaru._native")]
 pub struct PyIntegrals {
     pub inner: Arc<MolecularIntegrals>,
     /// TEMPORARY (the float32 bridge): the float32 integrals `inner` was widened from. A
@@ -72,6 +72,17 @@ impl PyIntegrals {
     ) -> PyResult<[usize; 2]> {
         self.inner
             .particles_from_moments(charge, &magnetic_moments, n_electrons)
+            .map_err(error)
+    }
+    fn apply_electric_field(&mut self, field_v_per_ang: [f64; 3]) -> PyResult<()> {
+        const V_PER_ANG_TO_HA_PER_BOHR: f64 = 1.0 / 51.422_067_476_325_89;
+        let field = field_v_per_ang.map(|v| v * V_PER_ANG_TO_HA_PER_BOHR);
+        let integrals = std::sync::Arc::get_mut(&mut self.inner).ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "molecular integrals are shared and cannot be perturbed in place",
+            )
+        })?;
+        mandacaru_molecular::nlo::apply_electric_field(integrals, field, [0.0, 0.0, 0.0])
             .map_err(error)
     }
     #[getter]
@@ -313,6 +324,33 @@ impl PyIntegrals {
             integrals: self.inner.clone(),
             excited,
         })
+    }
+
+    /// Post-SCF MP2 correlation energy and double-hybrid energy breakdown (in Hartree)
+    /// evaluated directly on converged Kohn-Sham orbitals and eigenvalues.
+    #[pyo3(signature = (reference, *, scale = 1.0))]
+    fn kohn_sham_mp2<'py>(
+        &self,
+        py: Python<'py>,
+        reference: &PyMeanField,
+        scale: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = py
+            .detach(|| {
+                mandacaru_molecular::correlation::kohn_sham_mp2(&self.inner, &reference.inner)
+            })
+            .map_err(error)?;
+        let scf_ha = reference.inner.electronic_energy + self.inner.nuclear;
+        let scaled_ha = scale * out.correlation_energy;
+        let dict = PyDict::new(py);
+        dict.set_item("hybrid_scf_energy_ha", scf_ha)?;
+        dict.set_item("correlation_energy", out.correlation_energy)?;
+        dict.set_item("os_energy", out.os_energy)?;
+        dict.set_item("ss_energy", out.ss_energy)?;
+        dict.set_item("mp2_scale", scale)?;
+        dict.set_item("mp2_scaled_ha", scaled_ha)?;
+        dict.set_item("total_energy_ha", scf_ha + scaled_ha)?;
+        Ok(dict)
     }
     /// Spinor (noncollinear) Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals, the
     /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.

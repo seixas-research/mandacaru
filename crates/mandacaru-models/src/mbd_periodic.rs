@@ -1150,7 +1150,18 @@ pub(crate) fn mbd_rsscs_periodic(
         }
     };
 
-    let aim = AimParameters::from_hirshfeld(numbers, volume_ratios)?;
+    let aim = match options.aim_params.clone() {
+        Some(aim) => {
+            if aim.len() != n {
+                return Err(Error::Invalid(format!(
+                    "aim_params length ({}) does not match atom count ({n})",
+                    aim.len()
+                )));
+            }
+            aim
+        }
+        None => AimParameters::from_hirshfeld(numbers, volume_ratios)?,
+    };
     let freq_grid = FrequencyGrid::new(options.n_freq)?;
     let need_grad = options.gradients;
 

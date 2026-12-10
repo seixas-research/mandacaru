@@ -231,12 +231,17 @@ pub fn validate_mbd_options(
         }
     };
     let mut resolved_beta = req.mbd_beta;
-    if req.vdw == Some("mbd") {
+    if matches!(req.vdw, Some("mbd" | "mbd-nl")) {
         let xc_eff = req.xc.unwrap_or("lda");
         let func = mandacaru_models::functional(xc_eff).map_err(RequestError::Engine)?;
         if resolved_beta.is_none() {
-            match func.mbd_beta {
-                Some(default_beta) => resolved_beta = Some(default_beta),
+            let default_beta = if req.vdw == Some("mbd-nl") {
+                func.mbd_nl_beta
+            } else {
+                func.mbd_beta
+            };
+            match default_beta {
+                Some(b) => resolved_beta = Some(b),
                 None => {
                     mandacaru_models::capability::check(
                         mandacaru_models::capability::Feature::MbdUnparametrized,
@@ -277,9 +282,12 @@ pub fn refuse_exchange_divergence_without_hybrid(
             repr(treatment)
         )));
     }
-    if functional != "hse06" {
+    if !matches!(
+        functional,
+        "hf" | "hse06" | "hse06+rvv10" | "b3lyp" | "pbe0" | "b2plyp" | "pbe0-dh" | "hse06-dh"
+    ) {
         return Err(RequestError::Value(format!(
-            "exxdiv_treatment={} applies to a hybrid functional (xc='hse06'), not to xc={}",
+            "exxdiv_treatment={} applies to a hybrid functional (xc='hse06', 'pbe0' or 'b3lyp'), not to xc={}",
             repr(treatment),
             repr(functional)
         )));
@@ -380,13 +388,12 @@ fn python_type(value: &Value) -> &'static str {
 }
 
 /// Raises for a `parallelization` level the calculation does not have: `kpts` and `bands`
-/// distribute a crystal's Kohn-Sham k-point tasks and occupied states, which only `"dft"` has;
-/// `bands` groups the occupied states of a crystal's exact exchange, so it needs a hybrid.
+/// distribute a crystal's Kohn-Sham / Hartree-Fock k-point tasks and band lanes.
 pub fn refuse_unavailable_levels(
     kpts: usize,
     bands: usize,
     method: &str,
-    xc: Option<&str>,
+    _xc: Option<&str>,
 ) -> Result<(), RequestError> {
     let is_periodic_dft = crate::methods::resolve(method).is_ok_and(|c| c.periodic && !c.quantum);
     for (level, count) in [("kpts", kpts), ("bands", bands)] {
@@ -397,13 +404,6 @@ pub fn refuse_unavailable_levels(
                 repr(method)
             )));
         }
-    }
-    if bands > 1 && xc != Some("hse06") {
-        return Err(RequestError::Value(format!(
-            "parallelization bands={bands} groups the occupied states of the exact exchange, \
-             which only a hybrid functional (xc='hse06') has; xc={} has none",
-            repr(xc.unwrap_or("lda"))
-        )));
     }
     Ok(())
 }
@@ -539,13 +539,28 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "mbd_volume_ratios",
         "mbd_params",
         "smearing",
+        "hubbard_u",
+        "solvent",
+        "solvent_optical_mode",
+        "electrolyte_conc",
+        "ionic_valence",
+        "electrolyte_temperature",
+        "pb_mode",
+        "ion_exclusion_scale",
+        "dipole_correction",
+        "sawtooth_center",
+    ] {
+        out.push((o, vec!["dft"]));
+    }
+    for o in [
+        "charge_analysis",
+        "electric_field",
         "periodic_scf_options",
         "eigensolver",
-        "hubbard_u",
         "exxdiv_treatment",
         "gygi_baldereschi",
     ] {
-        out.push((o, vec!["dft"]));
+        out.push((o, vec!["dft", "rhf", "uhf", "ghf"]));
     }
     out.push(("excited_state", vec!["dft", "rhf", "uhf"]));
     out.push((
@@ -1283,12 +1298,13 @@ mod tests {
 
     #[test]
     fn an_inapplicable_option_names_the_methods_it_acts_for() {
-        let e = refuse_inapplicable("rhf", &["kpts".into(), "pool".into()])
+        let e = refuse_inapplicable("mp2", &["kpts".into(), "pool".into()])
             .unwrap_err()
             .to_string();
-        assert!(e.starts_with("method='rhf' does not use: kpts (for dft, vqe, adapt-vqe,"));
+        assert!(e.starts_with("method='mp2' does not use: kpts (for rhf, uhf, ghf, dft,"));
         assert!(e.contains("; pool (for vqe, adapt-vqe"));
         assert!(refuse_inapplicable("dft", &["kpts".into()]).is_ok());
+        assert!(refuse_inapplicable("rhf", &["kpts".into()]).is_ok());
     }
 
     #[test]
@@ -1357,8 +1373,23 @@ mod tests {
         assert_eq!(ok.expansion, Some(3));
         assert_eq!(ok.n_freq, 15);
 
-        let unparam = validate_mbd_options(MbdOptionsRequest {
+        let r2scan_ok = validate_mbd_options(MbdOptionsRequest {
             xc: Some("r2scan"),
+            vdw: Some("mbd"),
+            mbd_beta: None,
+            mbd_gradients: true,
+            mbd_expansion: None,
+            mbd_eigenvalue_remapping: true,
+            mbd_kpts: None,
+            mbd_r_sr_cut: None,
+            mbd_n_freq: 15,
+            mbd_volume_ratios: None,
+        })
+        .unwrap();
+        assert_eq!(r2scan_ok.beta, Some(1.0));
+
+        let unparam = validate_mbd_options(MbdOptionsRequest {
+            xc: Some("lda"),
             vdw: Some("mbd"),
             mbd_beta: None,
             mbd_gradients: true,

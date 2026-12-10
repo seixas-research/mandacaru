@@ -178,12 +178,13 @@ pub(super) fn step_replica<T: Scalar>(
     let current = &mut chain.current;
     let random = &mut chain.random;
     let (screen, weights) = (current.screened()?, current.weighed()?);
-    let action = kernel.draw(
+    let action = kernel.draw_with(
         ctx,
         &current.sequence,
         &screen.probabilities,
         &screen.insertion,
         &weights.removal,
+        current.move_weights,
         random,
     )?;
     let sequence = action.apply(&current.sequence);
@@ -213,13 +214,14 @@ pub(super) fn step_replica<T: Scalar>(
         step + 1,
         execution.as_deref_mut(),
     )?;
-    let forward = kernel.log_q(
+    let forward = kernel.log_q_with(
         ctx,
         &proposed.sequence,
         &current.sequence,
         &screen.probabilities,
         &screen.insertion,
         &weights.removal,
+        current.move_weights,
     )?;
     let mut drawn_log_u = None;
     let mut early_rejected = false;
@@ -258,12 +260,13 @@ pub(super) fn step_replica<T: Scalar>(
                 execution.as_deref_mut(),
             )?;
         }
-        let reverse = kernel.log_q_matched(
+        let reverse = kernel.log_q_matched_with(
             &current.sequence,
             &proposed.sequence,
             proposed.screen.as_ref().map(|s| &s.probabilities[..]),
             proposed.screen.as_ref().map(|s| &s.insertion[..]),
             proposed.weights.as_ref().map(|w| &w.removal[..]),
+            proposed.move_weights,
         )?;
         let ratio = kernel::log_acceptance(
             T::constant(temperature),

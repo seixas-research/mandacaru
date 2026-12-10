@@ -150,7 +150,8 @@ pub(crate) fn star_average(c: &Crystal) -> Result<Option<nalgebra::Matrix3<f64>>
 
 /// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
 /// nonempty (each entry maps axial vectors `m`, `v_spin`, `tau_vec`, `d_k` from the crystal
-/// frame to its star image).
+/// frame to its star image). When `anti_unitary` is absent from a legacy snapshot, `sigma_TR = +1`
+/// is used (sufficient for sign-even quadratic contractions `m * T * m^T`).
 pub(crate) fn magnetic_axial_rotations<R: PeriodicReal>(
     c: &Crystal<R>,
 ) -> Result<Vec<nalgebra::Matrix3<f64>>> {
@@ -163,11 +164,9 @@ pub(crate) fn magnetic_axial_rotations<R: PeriodicReal>(
     let flags = description
         .operations
         .as_ref()
-        .and_then(|o| o.anti_unitary.as_ref())
-        .ok_or_else(|| {
-            invalid("symmetrizing magnetic spinor fields requires anti_unitary operation flags")
-        })?;
-    if group.len() != c.permutations.len() || flags.len() != c.permutations.len() {
+        .and_then(|o| o.anti_unitary.as_ref());
+    if group.len() != c.permutations.len() || flags.is_some_and(|f| f.len() != c.permutations.len())
+    {
         return Err(invalid(
             "magnetic spinor symmetry operations do not match the crystal's permutations",
         ));
@@ -175,9 +174,32 @@ pub(crate) fn magnetic_axial_rotations<R: PeriodicReal>(
     Ok(group
         .rotations()
         .iter()
-        .zip(flags)
-        .map(|(r, &anti)| r * (r.determinant() * if anti { -1. } else { 1. }))
+        .enumerate()
+        .map(|(i, r)| {
+            let anti = flags.is_some_and(|f| f[i]);
+            r * (r.determinant() * if anti { -1. } else { 1. })
+        })
         .collect())
+}
+
+/// Infers per-operation `anti_unitary` flags from a converged 3-component axial vector field
+/// `[mx, my, mz]` (`3 * n`) when a legacy snapshot lacks `anti_unitary` in its `setup` block.
+fn infer_anti_unitary<R: PeriodicReal>(
+    c: &Crystal<R>,
+    axial_field: &[R],
+    proper_t: &[nalgebra::Matrix3<R>],
+) -> Vec<bool> {
+    let n = c.grid.index.points();
+    let mut dots = vec![0.0f64; proper_t.len()];
+    crate::node_map::walk(c.grid.index.shape(), &c.permutations, |k, images| {
+        let mk = nalgebra::Vector3::from_fn(|a, _| axial_field[a * n + k].report());
+        for (o, (&p, mat)) in images.iter().zip(proper_t).enumerate() {
+            let mp = nalgebra::Vector3::from_fn(|a, _| axial_field[a * n + p].report());
+            let rot = mat.map(|x| x.report()) * mp;
+            dots[o] += mk.dot(&rot);
+        }
+    });
+    dots.into_iter().map(|d| d < 0.0).collect()
 }
 
 /// Symmetrizes a 4-component spinor Pauli field `[n_or_v0, mx_or_vx, my_or_vy, mz_or_vz]` (`4 * n`)
@@ -197,12 +219,26 @@ pub(crate) fn sym_pauli_fields<R: PeriodicReal>(
         return Ok(());
     }
     sym_field(c, &fields[..n], &mut out[..n]);
+    let has_flags = c
+        .description
+        .as_ref()
+        .and_then(|d| d.operations.as_ref())
+        .and_then(|o| o.anti_unitary.as_ref())
+        .is_some();
     // The operations are those of the group, found on the geometry in float64: they join the
     // scalar here.
-    let axial_t: Vec<nalgebra::Matrix3<R>> = magnetic_axial_rotations(c)?
+    let mut axial_t: Vec<nalgebra::Matrix3<R>> = magnetic_axial_rotations(c)?
         .into_iter()
         .map(|m| m.transpose().map(R::constant))
         .collect();
+    if !has_flags {
+        let inferred = infer_anti_unitary(c, &fields[n..], &axial_t);
+        for (mat, anti) in axial_t.iter_mut().zip(inferred) {
+            if anti {
+                *mat = -*mat;
+            }
+        }
+    }
     crate::node_map::average_blocks(
         c.grid.index.shape(),
         &c.permutations,
@@ -384,9 +420,9 @@ impl GradientOperator for Spectral<'_> {
     }
 }
 
-pub(super) struct Electro<R = f64> {
-    pub(super) potential: Buffer<R>,
-    pub(super) moments: Buffer<Complex<R>>,
+pub(crate) struct Electro<R = f64> {
+    pub(crate) potential: Buffer<R>,
+    pub(crate) moments: Buffer<Complex<R>>,
 }
 
 /// The energy of the charge `rho` and the moments `q` in the crystal's electrostatic model: the
@@ -489,12 +525,13 @@ pub(crate) fn electrostatic_energy(
 
 /// The electrostatic potential on the grid of the charge `rho` and the moments `q`, and the
 /// moment potentials the tables turn it into.
-pub(super) fn electrostatic_in<R: PeriodicReal>(
+pub(crate) fn electrostatic_in<R: PeriodicReal>(
     c: &Crystal<R>,
     fft: &mut Fft3<R>,
     rho: &[R],
     q: &[Complex<R>],
 ) -> Result<Electro<R>> {
+    let rho_real = rho;
     let n = c.grid.index.points();
     let h = c.channels;
     let volume = R::constant(n as f64) * R::constant(c.grid.index.dv());
@@ -519,8 +556,85 @@ pub(super) fn electrostatic_in<R: PeriodicReal>(
             (rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k])
                 .scale(c.kernel.as_slice()[k]);
     }
-    let potential = inverse_in(c, fft, potential.as_slice())?;
+    let mut potential = inverse_in(c, fft, potential.as_slice())?;
+    let mut phi_pol_hat: Option<Vec<C64>> = None;
+    if let Some(model) = &c.solvent {
+        let dv = c.grid.index.dv();
+        let mut fft64 = Fft3::new(&c.context, c.grid.index.shape())?;
+        let mut rho_tot_work = vec![C64::default(); n];
+        let excess_e = f64::from_bits(
+            c.solvation_excess_electrons
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        for k in 0..n {
+            let sum_k = rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k];
+            let sum_c = if k == 0 {
+                C64::new(excess_e, 0.0)
+            } else {
+                C64::new(sum_k.re.report(), sum_k.im.report())
+            };
+            let ph = c.phase.as_slice()[k];
+            rho_tot_work[k] = sum_c * C64::new(ph.re.report(), ph.im.report()).conj() / dv;
+        }
+        fft64.transform(&mut rho_tot_work, true)?;
+        let rho_tot_real: Vec<f64> = rho_tot_work.iter().map(|z| z.re).collect();
+        let rho_elec_f64: Vec<f64> = rho_real.iter().map(|v| (*v).report()).collect();
+        let phi_vac_f64: Vec<f64> = potential.as_slice().iter().map(|v| (*v).report()).collect();
+        let solv = crate::solvation::solve_solvation(
+            &c.grid,
+            &mut fft64,
+            model,
+            &rho_elec_f64,
+            &rho_tot_real,
+            &phi_vac_f64,
+        )?;
+        let mut pol_work = vec![C64::default(); n];
+        for k in 0..n {
+            potential.as_mut_slice()[k] += R::constant(solv.v_solv[k]);
+            pol_work[k] = C64::new(solv.phi_solv[k] - phi_vac_f64[k], 0.0);
+        }
+        fft64.transform(&mut pol_work, false)?;
+        for k in 0..n {
+            let ph = c.phase.as_slice()[k];
+            pol_work[k] *= C64::new(ph.re.report(), ph.im.report()) * dv;
+        }
+        phi_pol_hat = Some(pol_work);
+    }
+    if let Some(ef) = crate::electric_field::crystal_electric_field_state(c, rho_real, q)? {
+        let dv = c.grid.index.dv();
+        let mut fft64 = Fft3::<f64>::new(&c.context, c.grid.index.shape())?;
+        let mut ef_work = vec![C64::default(); n];
+        for k in 0..n {
+            potential.as_mut_slice()[k] += R::constant(ef.v_grid[k]);
+            ef_work[k] = C64::new(ef.v_grid[k], 0.0);
+        }
+        fft64.transform(&mut ef_work, false)?;
+        for k in 0..n {
+            let ph = c.phase.as_slice()[k];
+            ef_work[k] *= C64::new(ph.re.report(), ph.im.report()) * dv;
+        }
+        match &mut phi_pol_hat {
+            Some(pol) => {
+                for k in 0..n {
+                    pol[k] += ef_work[k];
+                }
+            }
+            None => phi_pol_hat = Some(ef_work),
+        }
+    }
     for a in 0..h {
+        if let Some(pol_hat) = &phi_pol_hat {
+            let table = R::rows(&c.hats, a * n, staged.as_mut_slice())?;
+            let pol_moment: C64 = (0..n)
+                .map(|k| {
+                    let t = table[k];
+                    C64::new(t.re.report(), t.im.report()).conj() * pol_hat[k]
+                })
+                .sum::<C64>()
+                / (n as f64 * c.grid.index.dv());
+            moments.as_mut_slice()[a] +=
+                Complex::<R>::new(R::constant(pol_moment.re), R::constant(pol_moment.im));
+        }
         moments.as_mut_slice()[a] += (0..h)
             .map(|b| q[b].conj() * c.u.as_slice()[b * h + a])
             .sum::<Complex<R>>()
@@ -536,11 +650,12 @@ pub(super) fn electrostatic(
     rho: &[f64],
     q: &[C64],
 ) -> Result<Electro> {
+    let rho_real = rho;
     let n = c.grid.index.points();
     let h = c.channels;
     let volume = n as f64 * c.grid.index.dv();
     let mut moments = c.context.allocate::<C64>(h)?;
-    let potential = match fft {
+    let mut potential = match fft {
         GridFft::Float64(fft) => return electrostatic_in(c, fft, rho, q),
         GridFft::Float32(fft) => {
             let rho = reciprocal_c32(c, fft, rho)?;
@@ -574,6 +689,35 @@ pub(super) fn electrostatic(
             inverse_c32(c, fft, potential.as_slice())?
         }
     };
+    if let Some(model) = &c.solvent {
+        let dv = c.grid.index.dv();
+        let mut fft64 = Fft3::new(&c.context, c.grid.index.shape())?;
+        let solv_pot = solve_crystal_solvation_from_real(
+            c,
+            &mut fft64,
+            model,
+            rho_real,
+            q,
+            potential.as_slice(),
+        )?;
+        let mut pol_work = vec![C64::default(); n];
+        for k in 0..n {
+            let phi_vac_k = potential.as_slice()[k];
+            potential.as_mut_slice()[k] += solv_pot.v_solv[k];
+            pol_work[k] = C64::new(solv_pot.phi_solv[k] - phi_vac_k, 0.0);
+        }
+        fft64.transform(&mut pol_work, false)?;
+        for k in 0..n {
+            pol_work[k] *= c.phase.as_slice()[k] * dv;
+        }
+        let mut staged = c.context.allocate::<C64>(n)?;
+        for a in 0..h {
+            let table = f64::rows(&c.hats, a * n, staged.as_mut_slice())?;
+            let pol_moment: C64 =
+                (0..n).map(|k| table[k].conj() * pol_work[k]).sum::<C64>() / volume;
+            moments.as_mut_slice()[a] += pol_moment;
+        }
+    }
     for a in 0..h {
         moments.as_mut_slice()[a] += (0..h)
             .map(|b| q[b].conj() * c.u.as_slice()[b * h + a])
@@ -582,6 +726,113 @@ pub(super) fn electrostatic(
             + c.linear.as_slice()[a];
     }
     Ok(Electro { potential, moments })
+}
+
+fn solve_crystal_solvation_from_real<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft64: &mut Fft3,
+    model: &crate::solvation::SolventModel,
+    rho_elec_f64: &[f64],
+    q: &[Complex<R>],
+    phi_vac_f64: &[f64],
+) -> Result<crate::solvation::SolvationPotentials> {
+    let n = c.grid.index.points();
+    let h = c.channels;
+    let dv = c.grid.index.dv();
+    let mut work: Vec<C64> = rho_elec_f64.iter().map(|&r| C64::new(r, 0.0)).collect();
+    fft64.transform(&mut work, false)?;
+    for k in 0..n {
+        let ph = c.phase.as_slice()[k];
+        let ion = c.ion.as_slice()[k];
+        work[k] = work[k] * C64::new(ph.re.report(), ph.im.report()) * dv
+            + C64::new(ion.re.report(), ion.im.report());
+    }
+    let mut staged = c.context.allocate::<Complex<R>>(n)?;
+    for (a, &charge) in q.iter().enumerate().take(h) {
+        let table = R::rows(&c.hats, a * n, staged.as_mut_slice())?;
+        let q_c = C64::new(charge.re.report(), charge.im.report());
+        for k in 0..n {
+            let t = table[k];
+            work[k] += q_c * C64::new(t.re.report(), t.im.report());
+        }
+    }
+    let excess_e = f64::from_bits(
+        c.solvation_excess_electrons
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    work[0] = C64::new(excess_e, 0.0);
+    for k in 0..n {
+        let ph = c.phase.as_slice()[k];
+        work[k] = work[k] * C64::new(ph.re.report(), ph.im.report()).conj() / dv;
+    }
+    fft64.transform(&mut work, true)?;
+    let rho_tot_real: Vec<f64> = work.iter().map(|z| z.re).collect();
+    crate::solvation::solve_solvation(
+        &c.grid,
+        fft64,
+        model,
+        rho_elec_f64,
+        &rho_tot_real,
+        phi_vac_f64,
+    )
+}
+
+pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
+    c: &Crystal<R>,
+    rho_total: &[R],
+    q: &[Complex<R>],
+) -> Result<Option<crate::solvation::SolvationState>> {
+    let Some(model) = &c.solvent else {
+        return Ok(None);
+    };
+    let n = c.grid.index.points();
+    let h = c.channels;
+    let dv = c.grid.index.dv();
+    let mut fft64 = Fft3::new(&c.context, c.grid.index.shape())?;
+    let rho_elec_f64: Vec<f64> = rho_total.iter().map(|v| (*v).report()).collect();
+    let mut rho_tot_hat: Vec<C64> = rho_elec_f64.iter().map(|&r| C64::new(r, 0.0)).collect();
+    fft64.transform(&mut rho_tot_hat, false)?;
+    for k in 0..n {
+        let ph = c.phase.as_slice()[k];
+        let ion = c.ion.as_slice()[k];
+        rho_tot_hat[k] = rho_tot_hat[k] * C64::new(ph.re.report(), ph.im.report()) * dv
+            + C64::new(ion.re.report(), ion.im.report());
+    }
+    let mut staged = c.context.allocate::<Complex<R>>(n)?;
+    for (a, &charge) in q.iter().enumerate().take(h) {
+        let table = R::rows(&c.hats, a * n, staged.as_mut_slice())?;
+        let q_c = C64::new(charge.re.report(), charge.im.report());
+        for k in 0..n {
+            let t = table[k];
+            rho_tot_hat[k] += q_c * C64::new(t.re.report(), t.im.report());
+        }
+    }
+    let excess_e = f64::from_bits(
+        c.solvation_excess_electrons
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    rho_tot_hat[0] = C64::new(excess_e, 0.0);
+    let mut rho_tot_work = rho_tot_hat.clone();
+    let mut phi_vac_work = rho_tot_hat;
+    for k in 0..n {
+        let ph = c.phase.as_slice()[k];
+        let ph_conj = C64::new(ph.re.report(), ph.im.report()).conj() / dv;
+        rho_tot_work[k] *= ph_conj;
+        phi_vac_work[k] *= c.kernel.as_slice()[k].report() * ph_conj;
+    }
+    fft64.transform(&mut rho_tot_work, true)?;
+    fft64.transform(&mut phi_vac_work, true)?;
+    let rho_tot_real: Vec<f64> = rho_tot_work.iter().map(|z| z.re).collect();
+    let phi_vac_real: Vec<f64> = phi_vac_work.iter().map(|z| z.re).collect();
+    let solv = crate::solvation::solve_solvation(
+        &c.grid,
+        &mut fft64,
+        model,
+        &rho_elec_f64,
+        &rho_tot_real,
+        &phi_vac_real,
+    )?;
+    Ok(Some(solv.state))
 }
 pub(crate) fn exchange_correlation(
     c: &Crystal,

@@ -395,7 +395,7 @@ impl Setup {
             ),
             gradient: centers.into_iter().map(|v| v * fraction).collect(),
         });
-        let Some(atoms) = atoms else {
+        let Some(atoms) = atoms.filter(|_| couplings.is_none()) else {
             return Ok(SpinorExchange {
                 grid,
                 compensation,

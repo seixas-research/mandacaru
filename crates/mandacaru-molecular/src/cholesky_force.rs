@@ -1574,13 +1574,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
 }
 
 impl MolecularIntegrals {
-    /// The pair-side contraction of a PAW-LCAO supercell, whose engine is built at float64
-    /// ([`MolecularReal::supercell_pair_action`]).
-    pub(crate) fn paw_supercell_pair_action_gradient(
+    fn supercell_pair_forms_and_frame(
         &self,
         source: &super::integrals::PawSupercellSource,
         action: &PairAction<'_>,
-    ) -> Result<(Vec<f64>, DMatrix<f64>)> {
+    ) -> Result<(Vec<(f64, DMatrix<f64>)>, DMatrix<f64>)> {
         let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
         let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
         let s_half = &overlap * &self.lowdin;
@@ -1621,6 +1619,30 @@ impl MolecularIntegrals {
         for form in action.exact {
             forms.push((-form.lambda, &c * form.dense() * c.transpose()));
         }
+        let mut kappas = Vec::with_capacity(r);
+        for s in 0..r {
+            let mut kappa = z_tilde[s].clone();
+            for sp in 0..r {
+                let w = -2. * action.c[(s, sp)];
+                if w != 0. {
+                    kappa += &unit_pairs[sp] * w;
+                }
+            }
+            kappas.push(kappa);
+        }
+        let m_low = source.coulomb.pair_frame_gradient(&kappas, &pivots)?;
+        let frame_gradient = &s_half * m_low;
+        Ok((forms, inverse_root_adjoint(&overlap, &frame_gradient)?))
+    }
+
+    /// The pair-side contraction of a PAW-LCAO supercell, whose engine is built at float64
+    /// ([`MolecularReal::supercell_pair_action`]).
+    pub(crate) fn paw_supercell_pair_action_gradient(
+        &self,
+        source: &super::integrals::PawSupercellSource,
+        action: &PairAction<'_>,
+    ) -> Result<(Vec<f64>, DMatrix<f64>)> {
+        let (forms, frame) = self.supercell_pair_forms_and_frame(source, action)?;
         let two = crate::periodic::paw::two_body_gradient_without_onsite_on(
             &self.context,
             &source.setup,
@@ -1640,20 +1662,35 @@ impl MolecularIntegrals {
                 }
             }
         }
-        let mut kappas = Vec::with_capacity(r);
-        for s in 0..r {
-            let mut kappa = z_tilde[s].clone();
-            for sp in 0..r {
-                let w = -2. * action.c[(s, sp)];
-                if w != 0. {
-                    kappa += &unit_pairs[sp] * w;
-                }
-            }
-            kappas.push(kappa);
-        }
-        let m_low = source.coulomb.pair_frame_gradient(&kappas, &pivots)?;
-        let frame_gradient = &s_half * m_low;
-        Ok((total, inverse_root_adjoint(&overlap, &frame_gradient)?))
+        Ok((total, frame))
+    }
+
+    /// The pair-side strain contraction (`dE / d eps` per cell) of a PAW-LCAO supercell.
+    pub fn pair_action_stress_prepared(
+        &self,
+        prepared: &PreparedPairAction<f64>,
+        action: &PairAction<'_, f64>,
+    ) -> Result<([[f64; 3]; 3], DMatrix<f64>)> {
+        self.require_pair_action_shapes(action)?;
+        prepared.require_matches(action)?;
+        let source = self.paw_supercell.as_ref().ok_or_else(|| {
+            mandacaru_math::Error::Unsupported(
+                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+            )
+        })?;
+        let (forms, frame) = self.supercell_pair_forms_and_frame(source, action)?;
+        let two = crate::periodic::paw::two_body_stress_without_onsite_on(
+            &self.context,
+            &source.setup,
+            source.mesh,
+            &self.lowdin,
+            &forms,
+            &source.engine,
+        )?;
+        let cells = product(&source.mesh)? as f64;
+        let raw = two.total();
+        let scaled = std::array::from_fn(|a| std::array::from_fn(|b| raw[a][b] / cells));
+        Ok((scaled, frame))
     }
 
     /// The pivot-side differential of the Nystrom-consistent derivative of the Coulomb forms of

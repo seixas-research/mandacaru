@@ -20,7 +20,9 @@ pub use hybrid::{
     exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch, hole_kink_gradient,
     hybrid_batch, point_batch,
 };
-use hybrid::{hole_kink_gradient_as, hse_partials, hybrid_eval};
+use hybrid::{
+    hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,
+};
 
 /// The LDA or PBE point function of `name`: the two functionals of the atomic and radial
 /// solvers.
@@ -30,11 +32,39 @@ pub fn lda_or_pbe(name: &str) -> Result<Semilocal> {
         _ => Err(invalid("expected canonical XC name lda or pbe")),
     }
 }
-/// `kind` where it is LDA or PBE (the five-variable collinear functions).
+
+/// Semilocal functionals supported by the spherical radial XC and PAW-LCAO dataset generator.
+pub fn semilocal_atomic(name: &str) -> Result<Semilocal> {
+    match Semilocal::parse(name) {
+        Some(
+            kind @ (Semilocal::Lda
+            | Semilocal::Pbe
+            | Semilocal::RegPbe
+            | Semilocal::Rpbe
+            | Semilocal::Pbesol
+            | Semilocal::R2scan),
+        ) => Ok(kind),
+        _ => Err(invalid(
+            "expected canonical semilocal XC name lda, pbe, reg-pbe, rpbe, pbesol or r2scan",
+        )),
+    }
+}
+/// `kind` where it is LDA, PBE, RPBE, PBEsol, PBE0, B3LYP, B2PLYP, or PBE0-DH semilocal (the five-variable collinear functions).
 fn collinear(kind: Semilocal) -> Result<Semilocal> {
     match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => Ok(kind),
-        _ => Err(invalid("expected canonical XC name lda or pbe")),
+        Semilocal::Lda
+        | Semilocal::Pbe
+        | Semilocal::RegPbe
+        | Semilocal::Rpbe
+        | Semilocal::Pbesol
+        | Semilocal::Pbe0
+        | Semilocal::B3lyp
+        | Semilocal::B2plyp
+        | Semilocal::Pbe0Dh
+        | Semilocal::Hf => Ok(kind),
+        _ => Err(invalid(
+            "expected canonical XC name lda, pbe, rpbe, pbesol, pbe0, b3lyp, b2plyp or pbe0-dh",
+        )),
     }
 }
 fn pz<S: Scalar>(rs: Jet<S>, ferro: bool) -> Jet<S> {
@@ -55,6 +85,42 @@ fn pw<S: Scalar>(rs: Jet<S>, params: [f64; 6]) -> Jet<S> {
     let [a, a1, b1, b2, b3, b4] = params;
     let q = 2. * a * (b1 * rs.pow(0.5) + b2 * rs + b3 * rs.pow(1.5) + b4 * rs * rs);
     -2. * a * (1. + a1 * rs) * (1. / q).ln1p()
+}
+fn vwn_channel<S: Scalar>(rs: Jet<S>, a: f64, x0: f64, b: f64, c: f64) -> Jet<S> {
+    let x = rs.pow(0.5);
+    let cap_x = x * x + b * x + c;
+    let cap_x0 = x0 * x0 + b * x0 + c;
+    let q = (4. * c - b * b).sqrt();
+    let atan_term = (q / (2. * x + b)).atan();
+    let dx = x - x0;
+    a * ((x * x / cap_x).ln() + (2. * b / q) * atan_term
+        - (b * x0 / cap_x0) * ((dx * dx / cap_x).ln() + (2. * (b + 2. * x0) / q) * atan_term))
+}
+fn lyp<S: Scalar>(up: Jet<S>, dn: Jet<S>, suu: Jet<S>, sud: Jet<S>, sdd: Jet<S>) -> Jet<S> {
+    let a = 0.04918;
+    let b = 0.132;
+    let c = 0.2533;
+    let d = 0.349;
+    let cf = 0.3 * (3. * PI * PI).powf(2. / 3.);
+    let rho = up + dn;
+    let rho_m13 = rho.pow(-1. / 3.);
+    let gamma = 1. + d * rho_m13;
+    let omega = (-c * rho_m13).exp() / gamma * rho.pow(-11. / 3.);
+    let delta = c * rho_m13 + d * rho_m13 / gamma;
+    let sigma_tot = suu + 2. * sud + sdd;
+    let local = -4. * a / gamma * (up * dn) / rho;
+    let bracket = 2f64.powf(11. / 3.) * cf * (up.pow(8. / 3.) + dn.pow(8. / 3.))
+        + (47. - 7. * delta) / 18. * sigma_tot
+        - (45. - delta) / 18. * (suu + sdd)
+        - (delta - 11.) / 9. * (up / rho * suu + dn / rho * sdd);
+    let rho2 = rho * rho;
+    let grad = -a
+        * b
+        * omega
+        * (up * dn * bracket - (2. / 3.) * rho2 * sigma_tot
+            + ((2. / 3.) * rho2 - up * up) * sdd
+            + ((2. / 3.) * rho2 - dn * dn) * suu);
+    local + grad
 }
 /// f and its five partials with respect to (up, down, uu, ud, dd).
 pub fn partials(kind: Semilocal, values: [f64; 5]) -> Result<(f64, [f64; 5])> {
@@ -104,7 +170,28 @@ fn relativistic_exchange_factor<S: Scalar>(rho: Jet<S>) -> Jet<S> {
 
 /// The LDA or PBE energy per volume of `(up, down, uu, ud, dd)`, in any [`Scalar`]: `f64`
 /// variables give the potential, `Jet<f64>` variables the kernel.
+fn b88_correction<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
+    let n_s = 0.5 * rho;
+    let s_s = 0.25 * sigma;
+    let x2 = s_s / n_s.pow(8. / 3.);
+    let x_asinh = if x2.re() < 1e-8 {
+        x2 * (1. - x2 / 6. + (3. / 40.) * x2 * x2)
+    } else {
+        let x = x2.pow(0.5);
+        x * x.asinh()
+    };
+    let b_b88 = 0.0042;
+    -2. * b_b88 * n_s.pow(4. / 3.) * x2 / (1. + 6. * b_b88 * x_asinh)
+}
 fn semilocal<S: Scalar>(kind: Semilocal, variables: [Jet<S>; 5], relativistic: bool) -> Jet<S> {
+    semilocal_with_corr_scale(kind, variables, relativistic, 1.)
+}
+pub(super) fn semilocal_with_corr_scale<S: Scalar>(
+    kind: Semilocal,
+    variables: [Jet<S>; 5],
+    relativistic: bool,
+    corr_scale: f64,
+) -> Jet<S> {
     let [up, dn, suu, sud, sdd] = variables;
     let beta = 0.06672455060314922;
     let gamma = (1. - 2f64.ln()) / (PI * PI);
@@ -114,10 +201,36 @@ fn semilocal<S: Scalar>(kind: Semilocal, variables: [Jet<S>; 5], relativistic: b
             continue;
         }
         let mut fx = -0.75 * (3. / PI).cbrt() * rho.pow(4. / 3.);
-        if matches!(kind, Semilocal::Pbe | Semilocal::RegPbe) {
+        if matches!(
+            kind,
+            Semilocal::Pbe
+                | Semilocal::RegPbe
+                | Semilocal::Pbesol
+                | Semilocal::Pbe0
+                | Semilocal::Pbe0Dh
+        ) {
             let kf = (3. * PI * PI * rho).pow(1. / 3.);
             let s2 = sigma / (4. * kf * kf * rho * rho);
-            fx = fx * (1. + 0.804 - 0.804 / (1. + (beta * PI * PI / 3.) * s2 / 0.804));
+            let mu = if kind == Semilocal::Pbesol {
+                10. / 81.
+            } else {
+                beta * PI * PI / 3.
+            };
+            fx = fx * (1. + 0.804 - 0.804 / (1. + mu * s2 / 0.804));
+            if kind == Semilocal::Pbe0 {
+                fx = (1. - super::PBE0_EXACT_FRACTION) * fx;
+            } else if kind == Semilocal::Pbe0Dh {
+                fx = (1. - super::PBE0_DH_EXACT_FRACTION) * fx;
+            }
+        } else if kind == Semilocal::Rpbe {
+            let kf = (3. * PI * PI * rho).pow(1. / 3.);
+            let s2 = sigma / (4. * kf * kf * rho * rho);
+            let mu = beta * PI * PI / 3.;
+            fx = fx * (1. - 0.804 * (-mu * s2 / 0.804).expm1());
+        } else if kind == Semilocal::B3lyp {
+            fx = 0.80 * fx + 0.72 * b88_correction(rho, sigma);
+        } else if kind == Semilocal::B2plyp {
+            fx = (1. - super::B2PLYP_EXACT_FRACTION) * (fx + b88_correction(rho, sigma));
         }
         if relativistic {
             fx = fx * relativistic_exchange_factor(rho);
@@ -140,33 +253,61 @@ fn semilocal<S: Scalar>(kind: Semilocal, variables: [Jet<S>; 5], relativistic: b
             ((1. + z).pow(4. / 3.) + (1. - z).pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.)
         };
         let rs = (3. / (4. * PI) / rho).pow(1. / 3.);
-        let ec = if kind == Semilocal::Lda {
-            let para = pz(rs, false);
-            para + fz * (pz(rs, true) - para)
+        if kind == Semilocal::B3lyp {
+            let para = vwn_channel(rs, 0.0310907, -0.409286, 13.0720, 42.7198);
+            let ferro = vwn_channel(rs, 0.01554535, -0.743294, 20.1231, 101.578);
+            let vwn3 = para + fz * (ferro - para);
+            f = f + 0.19 * rho * vwn3 + 0.81 * lyp(up, dn, suu, sud, sdd);
+        } else if kind == Semilocal::B2plyp {
+            f = f + (1. - super::B2PLYP_MP2_FRACTION) * lyp(up, dn, suu, sud, sdd);
         } else {
-            let para = pw(rs, [0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294]);
-            let ferro = pw(rs, [0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517]);
-            let stiffness = -pw(rs, [0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671]);
-            para + stiffness * fz * (1. - z.pow(4.)) / 1.709921 + (ferro - para) * fz * z.pow(4.)
-        };
-        let mut correlation = ec;
-        if matches!(kind, Semilocal::Pbe | Semilocal::RegPbe) {
-            let phi = if kind == Semilocal::RegPbe {
-                let p = ((1. + z) * (1. + z) + eps2).pow(1. / 3.);
-                let m = ((1. - z) * (1. - z) + eps2).pow(1. / 3.);
-                0.5 * (p + m)
+            let ec = if kind == Semilocal::Lda {
+                let para = pz(rs, false);
+                para + fz * (pz(rs, true) - para)
             } else {
-                0.5 * ((1. + z).pow(2. / 3.) + (1. - z).pow(2. / 3.))
+                let para = pw(rs, [0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294]);
+                let ferro = pw(rs, [0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517]);
+                let stiffness = -pw(rs, [0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671]);
+                para + stiffness * fz * (1. - z.pow(4.)) / 1.709921
+                    + (ferro - para) * fz * z.pow(4.)
             };
-            let kf = (3. * PI * PI * rho).pow(1. / 3.);
-            let t2 = (suu + 2. * sud + sdd) / (4. * phi * phi * (4. / PI * kf) * rho * rho);
-            let ratio = beta / gamma;
-            let a = ratio / (-ec / (gamma * phi.pow(3.))).expm1();
-            let at = a * t2;
-            correlation = correlation
-                + gamma * phi.pow(3.) * (ratio * t2 * (1. + at) / (1. + at + at * at)).ln1p();
+            let mut correlation = ec;
+            if matches!(
+                kind,
+                Semilocal::Pbe
+                    | Semilocal::RegPbe
+                    | Semilocal::Rpbe
+                    | Semilocal::Pbesol
+                    | Semilocal::Pbe0
+                    | Semilocal::Pbe0Dh
+            ) {
+                let phi = if kind == Semilocal::RegPbe {
+                    let p = ((1. + z) * (1. + z) + eps2).pow(1. / 3.);
+                    let m = ((1. - z) * (1. - z) + eps2).pow(1. / 3.);
+                    0.5 * (p + m)
+                } else {
+                    0.5 * ((1. + z).pow(2. / 3.) + (1. - z).pow(2. / 3.))
+                };
+                let kf = (3. * PI * PI * rho).pow(1. / 3.);
+                let t2 = (suu + 2. * sud + sdd) / (4. * phi * phi * (4. / PI * kf) * rho * rho);
+                let beta_c = if kind == Semilocal::Pbesol {
+                    0.046
+                } else {
+                    beta
+                };
+                let ratio = beta_c / gamma;
+                let a = ratio / (-ec / (gamma * phi.pow(3.))).expm1();
+                let at = a * t2;
+                correlation = correlation
+                    + gamma * phi.pow(3.) * (ratio * t2 * (1. + at) / (1. + at + at * at)).ln1p();
+            }
+            let c_weight = if kind == Semilocal::Pbe0Dh {
+                (1. - super::PBE0_DH_MP2_FRACTION) * corr_scale
+            } else {
+                corr_scale
+            };
+            f = f + c_weight * rho * correlation;
         }
-        f = f + rho * correlation;
     }
     f
 }
@@ -192,18 +333,38 @@ pub(crate) fn point_hessian_as<T: Scalar>(
     relativistic: bool,
 ) -> Result<(T, [T; 5], [[T; 5]; 5])> {
     check_semilocal(values.map(Scalar::re))?;
+    if kind == Semilocal::Hf {
+        return Ok((
+            T::constant(0.),
+            [T::constant(0.); 5],
+            [[T::constant(0.); 5]; 5],
+        ));
+    }
     let variables = std::array::from_fn(|i| Jet::variable(Jet::<T>::variable(values[i], i), i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
-            semilocal(kind, variables, relativistic)
-        }
+        Semilocal::Lda
+        | Semilocal::Pbe
+        | Semilocal::RegPbe
+        | Semilocal::Rpbe
+        | Semilocal::Pbesol
+        | Semilocal::Pbe0
+        | Semilocal::B3lyp
+        | Semilocal::B2plyp
+        | Semilocal::Pbe0Dh => semilocal(kind, variables, relativistic),
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
         )?,
-        Semilocal::R2scan => {
+        Semilocal::Hse06Dh => hybrid_eval_scaled(
+            variables,
+            relativistic,
+            super::HSE06_OMEGA,
+            super::HSE06_DH_EXACT_FRACTION,
+            1. - super::HSE06_DH_MP2_FRACTION,
+        )?,
+        Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
         }
     };
@@ -234,18 +395,35 @@ pub(crate) fn curve_function<T: Scalar>(
     relativistic: bool,
 ) -> Result<(Taylor2<T>, [Taylor2<T>; 5])> {
     check_semilocal(values.map(|v| v.c[0].re()))?;
+    if kind == Semilocal::Hf {
+        let z = Taylor2::<T>::constant(0.);
+        return Ok((z, [z; 5]));
+    }
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
-            semilocal(kind, variables, relativistic)
-        }
+        Semilocal::Lda
+        | Semilocal::Pbe
+        | Semilocal::RegPbe
+        | Semilocal::Rpbe
+        | Semilocal::Pbesol
+        | Semilocal::Pbe0
+        | Semilocal::B3lyp
+        | Semilocal::B2plyp
+        | Semilocal::Pbe0Dh => semilocal(kind, variables, relativistic),
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
         )?,
-        Semilocal::R2scan => {
+        Semilocal::Hse06Dh => hybrid_eval_scaled(
+            variables,
+            relativistic,
+            super::HSE06_OMEGA,
+            super::HSE06_DH_EXACT_FRACTION,
+            1. - super::HSE06_DH_MP2_FRACTION,
+        )?,
+        Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid(
                 "the third-order XC kernel is defined for lda, pbe and hse06",
             ))
@@ -271,18 +449,36 @@ pub(crate) fn curve_hessian<T: Scalar>(
     relativistic: bool,
 ) -> Result<(Taylor2<T>, [Taylor2<T>; 5], [[Taylor2<T>; 5]; 5])> {
     check_semilocal(values.map(|v| v.c[0].re()))?;
+    if kind == Semilocal::Hf {
+        let z = Taylor2::<T>::constant(0.);
+        return Ok((z, [z; 5], [[z; 5]; 5]));
+    }
+    let _half = Taylor2::<T>::constant(0.5);
     let variables = std::array::from_fn(|i| Jet::variable(Jet::variable(values[i], i), i));
     let f = match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
-            semilocal(kind, variables, relativistic)
-        }
+        Semilocal::Lda
+        | Semilocal::Pbe
+        | Semilocal::RegPbe
+        | Semilocal::Rpbe
+        | Semilocal::Pbesol
+        | Semilocal::Pbe0
+        | Semilocal::B3lyp
+        | Semilocal::B2plyp
+        | Semilocal::Pbe0Dh => semilocal(kind, variables, relativistic),
         Semilocal::Hse06 => hybrid_eval(
             variables,
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
         )?,
-        Semilocal::R2scan => {
+        Semilocal::Hse06Dh => hybrid_eval_scaled(
+            variables,
+            relativistic,
+            super::HSE06_OMEGA,
+            super::HSE06_DH_EXACT_FRACTION,
+            1. - super::HSE06_DH_MP2_FRACTION,
+        )?,
+        Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
         }
     };
@@ -345,7 +541,16 @@ pub(crate) fn point_partials_as<S: Scalar>(
         value.re().is_finite() && partials.iter().all(|d| d.re().is_finite())
     };
     match kind {
-        Semilocal::Lda | Semilocal::Pbe | Semilocal::RegPbe => {
+        Semilocal::Hf => return Ok((S::constant(0.), [S::constant(0.); 7])),
+        Semilocal::Lda
+        | Semilocal::Pbe
+        | Semilocal::RegPbe
+        | Semilocal::Rpbe
+        | Semilocal::Pbesol
+        | Semilocal::Pbe0
+        | Semilocal::B3lyp
+        | Semilocal::B2plyp
+        | Semilocal::Pbe0Dh => {
             let kind = collinear(kind)?;
             check_semilocal(std::array::from_fn(|i| plain[i]))?;
             let f = semilocal(kind, std::array::from_fn(|i| variables[i]), relativistic);
@@ -356,6 +561,13 @@ pub(crate) fn point_partials_as<S: Scalar>(
             Ok((f.v, partials))
         }
         Semilocal::Hse06 => hse_partials(values, relativistic),
+        Semilocal::Hse06Dh => hybrid_partials(
+            values,
+            relativistic,
+            super::HSE06_OMEGA,
+            super::HSE06_DH_EXACT_FRACTION,
+            1. - super::HSE06_DH_MP2_FRACTION,
+        ),
         Semilocal::R2scan => {
             if [0, 1, 2, 4, 5, 6].iter().any(|&i| plain[i] < 0.) {
                 return Err(invalid("point XC requires finite physical densities, diagonal contractions and kinetic densities"));
@@ -548,10 +760,7 @@ pub(crate) fn curve_partials_meta_relativistic<T: Scalar>(
     Ok(f.d)
 }
 /// [`curve_partials_meta_relativistic`] on plain coefficient arrays.
-fn curve_meta_series<T: Scalar>(
-    values: [[T; 3]; 7],
-    relativistic: bool,
-) -> Result<[[T; 3]; 7]> {
+fn curve_meta_series<T: Scalar>(values: [[T; 3]; 7], relativistic: bool) -> Result<[[T; 3]; 7]> {
     Ok(curve_partials_meta_relativistic(values.map(Taylor2::new), relativistic)?.map(|v| v.c))
 }
 
@@ -1143,6 +1352,30 @@ mod tests {
                     hess[i][j]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hse06_relativistic_exchange_matches_central_finite_difference() {
+        let pt = [0.18, 0.09, 0.04, 0.015, 0.02, 0.0, 0.0];
+        let (e0, grad) = point_partials(Semilocal::Hse06, pt, true).unwrap();
+        let (e_nr, grad_nr) = point_partials(Semilocal::Hse06, pt, false).unwrap();
+        assert!((e0 - e_nr).abs() > 1e-6);
+        assert!((grad[0] - grad_nr[0]).abs() > 1e-6);
+        let h = 1e-6;
+        for i in 0..5 {
+            let mut p = pt;
+            let mut m = pt;
+            p[i] += h;
+            m[i] -= h;
+            let (ep, _) = point_partials(Semilocal::Hse06, p, true).unwrap();
+            let (em, _) = point_partials(Semilocal::Hse06, m, true).unwrap();
+            let fd_g = (ep - em) / (2. * h);
+            assert!(
+                (grad[i] - fd_g).abs() < 1e-10,
+                "hse06 relativistic grad[{i}]: got {}, fd {fd_g}",
+                grad[i]
+            );
         }
     }
 }

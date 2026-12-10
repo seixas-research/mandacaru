@@ -370,6 +370,76 @@ impl<T: Real> Model<T> {
         Ok(Some(scores))
     }
 
+    /// Learned state-dependent move weights `[insert, delete, replace]`, modulated by `base`.
+    /// Returns `base` unchanged when the model is not ready, not a graph model, or has zero
+    /// move-head weights.
+    pub fn move_weights(
+        &self,
+        context: &Context,
+        graph: &BipartiteGraph,
+        sequence: &[usize],
+        base: [f64; 3],
+    ) -> Result<[T; 3]> {
+        let fallback = base.map(T::constant);
+        if !self.ready || self.kind != Kind::Graph {
+            return Ok(fallback);
+        }
+        let Some(parameters) = &self.parameters else {
+            return Ok(fallback);
+        };
+        let live = parameters
+            .values
+            .get("w_move_head")
+            .is_some_and(|w| w.iter().any(|&v| v != T::ZERO))
+            || parameters
+                .values
+                .get("b_move_head")
+                .is_some_and(|w| w.iter().any(|&v| v != T::ZERO));
+        if !live {
+            return Ok(fallback);
+        }
+        let mut tape = Tape::<T>::new(context);
+        let variables = parameters.variables::<T>(&mut tape)?;
+        let embeddings = network::embed(&mut tape, &variables, graph)?;
+        let logits_id = network::move_logits(
+            &mut tape,
+            &variables,
+            embeddings,
+            sequence,
+            graph.descriptors.nrows(),
+        )?;
+        let raw = tape.value(logits_id);
+        let mut l = [raw[(0, 0)], raw[(0, 1)], raw[(0, 2)]];
+        let max_l = l
+            .iter()
+            .copied()
+            .fold(l[0], |a, b| if b > a { b } else { a });
+        let mut exps = [T::ZERO; 3];
+        let mut sum = T::ZERO;
+        for i in 0..3 {
+            l[i] = (l[i] - max_l).exp();
+            exps[i] = l[i];
+            sum += l[i];
+        }
+        let mut out = [T::ZERO; 3];
+        for i in 0..3 {
+            let p = exps[i] / sum;
+            let scaled = p * T::constant(base[i]);
+            // Keep insert and delete strictly positive whenever base[i] > 0 for MH reversibility.
+            out[i] = if i < 2 && base[i] > 0.0 {
+                let floor = T::constant(1e-4 * base[i]);
+                if scaled < floor {
+                    floor
+                } else {
+                    scaled
+                }
+            } else {
+                scaled
+            };
+        }
+        Ok(out)
+    }
+
     /// The model file's content: every number the `f64` that widens its `T` exactly.
     pub fn as_json(&self) -> Value {
         let mut out = json!({"format":"mandacaru-proposal-model","version":1,"kind":self.kind.name(),
@@ -1092,6 +1162,37 @@ fn train_edit_gnn<T: Real>(
                 DMatrix::from_column_slice(adjoint.len(), 1, &adjoint)
                     / T::constant(selected.len() as f64),
             ));
+            if state.targets.iter().any(|&t| t > T::ZERO) {
+                let move_out = network::move_logits_from_occ(
+                    &mut tape,
+                    &variables,
+                    (zh, za),
+                    &state.rows.occupancy,
+                )?;
+                let raw = tape.value(move_out);
+                let l = [raw[(0, 0)], raw[(0, 1)], raw[(0, 2)]];
+                let max_l = l
+                    .iter()
+                    .copied()
+                    .fold(l[0], |a, b| if b > a { b } else { a });
+                let exps = [
+                    (l[0] - max_l).exp(),
+                    (l[1] - max_l).exp(),
+                    (l[2] - max_l).exp(),
+                ];
+                let sum = exps[0] + exps[1] + exps[2];
+                let target_idx = match state.kind {
+                    EditKind::Insert => 0,
+                    EditKind::Delete => 1,
+                    EditKind::Replace => 2,
+                };
+                let inv_n = T::constant(1.0 / selected.len() as f64);
+                let move_adj = DMatrix::from_fn(1, 3, |_, j| {
+                    let p = exps[j] / sum;
+                    (if j == target_idx { p - T::ONE } else { p }) * inv_n
+                });
+                outputs.push((move_out, move_adj));
+            }
         }
         tape.backward_many(&outputs)?;
         for (name, sum) in &mut grad {
@@ -1108,7 +1209,12 @@ fn train_edit_gnn<T: Real>(
             |k| {
                 matches!(
                     k,
-                    "w_delete_head" | "w_delete_desc" | "w_replace_head" | "w_replace_desc"
+                    "w_delete_head"
+                        | "w_delete_desc"
+                        | "w_replace_head"
+                        | "w_replace_desc"
+                        | "w_move_head"
+                        | "b_move_head"
                 )
             },
         )?;

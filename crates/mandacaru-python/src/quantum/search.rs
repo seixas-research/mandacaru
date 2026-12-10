@@ -22,6 +22,41 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Real {
 /// is the default of `temperature` (0.1 to 0.001 eV, geometric, whatever `unit` is). A missing
 /// or stray key is a `ValueError`, a value that is not a number (a `bool` included) or a schedule
 /// that is not a string a `TypeError`, and an unknown schedule name a `ValueError`; the range of
+#[pyfunction]
+pub fn adaptive_exploration_step(
+    enabled: bool,
+    edit_distance: usize,
+    streak: usize,
+    boost: f64,
+) -> (usize, f64) {
+    if !enabled {
+        return (0, 1.0);
+    }
+    if edit_distance == 0 {
+        let next_streak = streak.saturating_add(1);
+        let next_boost = if next_streak >= 2 {
+            (boost * 1.5).min(4.0)
+        } else {
+            boost
+        };
+        (next_streak, next_boost)
+    } else {
+        (0, 1.0)
+    }
+}
+
+#[pyfunction]
+pub fn scale_exploration_options(
+    temperatures: Vec<f64>,
+    proposal_temperature: f64,
+    boost: f64,
+) -> (Vec<f64>, f64) {
+    (
+        temperatures.into_iter().map(|t| t * boost).collect(),
+        proposal_temperature * boost,
+    )
+}
+
 /// the numbers is the search's to validate ([`validate_search`], when the calculator is built).
 #[pyfunction]
 pub fn search_temperature(
@@ -600,6 +635,7 @@ impl PyQuantumProblem {
         resume: Option<&crate::persistence::PySnapshot>,
         sparse_kernels: bool,
         reuse_evaluations: bool,
+        executor: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let method = optimizer::Method::parse(optimizer).map_err(error)?;
         if resume.is_some() && initial_parameters.is_some() {
@@ -639,12 +675,48 @@ impl PyQuantumProblem {
                 ..Default::default()
             };
             let initial: Option<Vec<_>> = initial_parameters.as_deref().map(entered);
+            let mut execution_error = None;
+            let shots_and_verifier = match executor.as_ref() {
+                Some(exec) => {
+                    let shots: u64 = exec.bind(py).getattr("shots")?.extract()?;
+                    let verifier = crate::verification::of_executor(py, exec, shots)?;
+                    Some((shots, verifier))
+                }
+                None => None,
+            };
             let result = py
-                .detach(|| match resume {
-                    Some(snapshot) => snapshot.inner.resume_subspace(problem, &options, &weights),
-                    None => problem.solve_subspace(&options, &weights, initial.as_deref()),
+                .detach(|| match (resume, executor.as_ref(), shots_and_verifier) {
+                    (Some(snapshot), None, _) => {
+                        snapshot.inner.resume_subspace(problem, &options, &weights)
+                    }
+                    (Some(_), Some(_), _) => Err(mandacaru_math::Error::Unsupported(
+                        "resuming a subspace checkpoint on a circuit executor is not supported"
+                            .into(),
+                    )),
+                    (None, Some(exec), Some((shots, verifier))) => {
+                        use mandacaru_quantum::{execution::CircuitExecution, execution::Request};
+                        let mut invoke = |requests: &[Request]| {
+                            call_executor(&problem.context, exec, requests).map_err(|err| {
+                                execution_error = Some(err);
+                                mandacaru_math::Error::Kernel("circuit execution failed".into())
+                            })
+                        };
+                        let mut circuit_exec =
+                            CircuitExecution::new(&mut invoke).with_shots(shots);
+                        if let Some(v) = verifier {
+                            circuit_exec = circuit_exec.with_verifier(v);
+                        }
+                        problem.solve_subspace_with_executor(
+                            &options,
+                            &weights,
+                            initial.as_deref(),
+                            None,
+                            Some(&mut circuit_exec),
+                        )
+                    }
+                    (None, _, _) => problem.solve_subspace(&options, &weights, initial.as_deref()),
                 })
-                .map_err(error)?;
+                .map_err(|err| execution_error.unwrap_or_else(|| error(err)))?;
             out.set_item("energies_ha", reported(&result.energies))?;
             let parameters = reported(&result.parameters);
             out.set_item("parameters", array(py, &[parameters.len()], parameters)?)?;

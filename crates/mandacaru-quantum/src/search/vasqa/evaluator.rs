@@ -47,6 +47,7 @@ pub(super) struct Evaluated<T: Scalar = f64> {
     pub(super) cost: T,
     pub(super) screen: Option<Arc<Screen<T>>>,
     pub(super) weights: Option<Arc<Weights<T>>>,
+    pub(super) move_weights: [T; 3],
     pub(super) hessian: Option<Vec<T>>,
     pub(super) success: bool,
     pub(super) message: String,
@@ -440,6 +441,15 @@ impl<'a, T: Scalar> Evaluator<'a, T> {
                 result.message,
             )
         };
+        let move_weights = match (self.learned, self.graph) {
+            (Some(model), Some(graph)) => model.move_weights(
+                &self.problem.context,
+                graph,
+                &sequence,
+                self.options.move_weights,
+            )?,
+            _ => self.options.move_weights.map(T::constant),
+        };
         Ok((
             Evaluated {
                 cost: energy
@@ -449,6 +459,7 @@ impl<'a, T: Scalar> Evaluator<'a, T> {
                 energy,
                 screen: None,
                 weights: None,
+                move_weights,
                 hessian,
                 success,
                 message,

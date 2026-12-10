@@ -32,7 +32,7 @@ class ASEProperties(OrbitalFields):
                          populations=populations, exponent=exponent)
 
     def get_partial_charges(self, method="bader", *, state=0, grid=None, interpolate=True):
-        """Atomic partial charges (``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e."""
+        """Atomic partial charges (``"mulliken"``, ``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e."""
         return np.asarray(self._calculation_owner().result.partial_charges(
             method, state=state, grid=grid, interpolate=interpolate)["charges"], dtype=float)
 
@@ -349,7 +349,8 @@ class ASEProperties(OrbitalFields):
                          max_energy_drift=max_energy_drift, kernel=kernel, kpts=kpts)
 
     def get_dielectric_function(self, energies=None, damping=0.1, *, kernel="hartree", bands=None,
-                                scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None):
+                                scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None,
+                                drude_damping=None):
         """The macroscopic dielectric function of a converged insulating crystal at ``q -> 0``
         (:class:`~mandacaru.analysis.real_time.DielectricFunction`), in the frequency domain.
 
@@ -400,7 +401,19 @@ class ASEProperties(OrbitalFields):
         from .real_time import dielectric_function
 
         return dielectric_function(self._calculation_owner(), energies, damping, kernel=kernel, bands=bands,
-                                   scissor=scissor, cutoff=cutoff, direction=direction, kpts=kpts, alpha=alpha)
+                                   scissor=scissor, cutoff=cutoff, direction=direction, kpts=kpts, alpha=alpha,
+                                   drude_damping=drude_damping)
+
+    def get_eels_spectrum(self, q_fractional, energies=None, damping=0.5, *, cutoff=3.0,
+                          kernel="hartree", local_fields=True, use_symmetry=True, kpts=None,
+                          long_range_alpha=0.2):
+        """Finite-momentum-transfer (``q != 0``) TD-DFT dielectric function and EELS loss spectrum."""
+        from .real_time import eels_spectrum
+
+        return eels_spectrum(self._calculation_owner(), q_fractional, energies, damping,
+                             cutoff=cutoff, kernel=kernel, local_fields=local_fields,
+                             use_symmetry=use_symmetry, kpts=kpts,
+                             long_range_alpha=long_range_alpha)
 
     def _calculation_owner(self):
         return self
@@ -650,6 +663,32 @@ class ASEProperties(OrbitalFields):
         return BandStructure(bandpath,
             energies=_native.to_user_units(np.ascontiguousarray(energies_ha, dtype=float), "energy"),
             reference=self.get_fermi_level() if ref_ha is None else _native.to_user_units(ref_ha, "energy"))
+
+    def get_fatbands(self, path=None, npoints=100):
+        """Projected band structure (fatbands) along an ASE ``BandPath``."""
+        from ..analysis.unfolding import compute_fatbands
+
+        return compute_fatbands(self._calculation_owner(), path=path, npoints=npoints)
+
+    def get_band_unfolding(self, primitive_atoms=None, path=None, npoints=100, supercell_matrix=None, tol=1e-4):
+        """Unfold supercell bands onto a primitive-cell ASE ``BandPath``."""
+        from ..analysis.unfolding import compute_band_unfolding
+
+        return compute_band_unfolding(self._calculation_owner(), primitive_atoms=primitive_atoms,
+                                      path=path, npoints=npoints, supercell_matrix=supercell_matrix, tol=tol)
+
+    def get_unfolded_spectral_function(self, unfolding, energies, eta=0.1, broadening="gaussian", projection_weights=None):
+        """Compute the unfolded spectral function A(k, E) on ``energies`` (eV)."""
+        from ..analysis.unfolding import compute_unfolded_spectral_function
+
+        return compute_unfolded_spectral_function(self._calculation_owner(), unfolding, energies, eta=eta,
+                                                  broadening=broadening, projection_weights=projection_weights)
+
+    def interpolate_unfolded_spectral_function(self, coarse_k_pc, coarse_spectral, target_bandpath, sigma_k=0.15):
+        """Interpolate a coarse unfolded spectral function A(k, E) onto ``target_bandpath``."""
+        from ..analysis.unfolding import interpolate_spectral
+
+        return interpolate_spectral(self._calculation_owner(), coarse_k_pc, coarse_spectral, target_bandpath, sigma_k=sigma_k)
 
     def dos(self, width=0.1, npoints=2001, energies=None, kpts=None, integration="gaussian", irreducible=False):
         """Density of states ``(energies, values)`` in eV and states per eV per cell.

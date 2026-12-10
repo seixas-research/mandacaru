@@ -162,11 +162,13 @@ fn half_charge(x: &Matrix, m: usize) -> DMatrix<f64> {
 /// The exact-exchange nuclear gradient of a GHF excited state:
 /// `-K(D_0, P) - (1/4) K(T_0, T_0) - (1/4) K(T_1, T_1)` (or `-1/2 K(D_0, D_0)` when `excited` is
 /// `None`, for the ground-state seam check).
-fn hf_exchange_gradient(
+fn coupled_exchange_gradient(
     integrals: &MolecularIntegrals,
     m: usize,
     occupied: &nalgebra::DMatrixView<C64>,
-    excited: Option<(&Matrix, &[Matrix; 2])>,
+    excited: Option<(&Matrix, &[Matrix])>,
+    omega: f64,
+    fraction: f64,
 ) -> Result<Vec<f64>> {
     let setup = integrals
         .paw_setup
@@ -186,7 +188,11 @@ fn hf_exchange_gradient(
         tags.push((0, 1.));
     }
     if let Some((relaxed, directions)) = excited {
-        for (kind, mat) in [(1, relaxed), (2, &directions[0]), (3, &directions[1])] {
+        let mut pairs: Vec<(usize, &Matrix)> = vec![(1, relaxed)];
+        for (idx, dir) in directions.iter().enumerate() {
+            pairs.push((2 + idx, dir));
+        }
+        for (kind, mat) in pairs {
             let (values, vectors) =
                 mandacaru_math::linalg::eigen((mat + mat.adjoint()) * C64::new(0.5, 0.))?;
             let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
@@ -211,7 +217,7 @@ fn hf_exchange_gradient(
             }
         }
     });
-    integrals.spinor_coupled_exchange_gradient(setup, &spinors, &couplings, 0., 1.)
+    integrals.spinor_coupled_exchange_gradient(setup, &spinors, &couplings, omega, fraction)
 }
 
 /// The spinor force contraction at the fixed Hermitian density `x` (`2m x 2m`, orthonormal
@@ -310,6 +316,16 @@ fn fixed(
 
 /// The explicit nuclear gradient `tr(relaxed F_KS^{(x)}[D_0])` of the Hermitian orbital-response
 /// matrix `relaxed` (`2m x 2m`, orthonormal frame) on a spinor Kohn-Sham reference.
+fn ao_spin_blocks(integrals: &MolecularIntegrals, mat: &Matrix) -> [DMatrix<f64>; 2] {
+    let m = integrals.m();
+    let l = &integrals.lowdin;
+    [0, m].map(|off| {
+        let block = DMatrix::from_fn(m, m, |p, q| mat[(off + p, off + q)].re);
+        let sym = (&block + block.transpose()) * 0.5;
+        l * sym * l.transpose()
+    })
+}
+
 pub(crate) fn ks_orbital_gradient(
     op: &Spinor,
     name: &str,
@@ -348,11 +364,37 @@ pub(crate) fn ks_orbital_gradient(
     };
     let plus = fixed(op, &(d0 + relaxed), None, Some(&combine(1.)?))?;
     let minus = fixed(op, &(d0 - relaxed), None, Some(&combine(-1.)?))?;
-    Ok(plus
+    let mut total: Vec<f64> = plus
         .iter()
         .zip(&minus)
         .map(|(p, m)| 0.5 * (p - m))
-        .collect())
+        .collect();
+    if let Some((omega, fraction)) = mandacaru_models::functional(name)?.screened_exchange {
+        let m = integrals.m();
+        let co = op.orbitals().columns(0, op.occupied());
+        let x =
+            coupled_exchange_gradient(integrals, m, &co, Some((relaxed, &[])), omega, fraction)?;
+        for (dst, src) in total.iter_mut().zip(&x) {
+            *dst += src;
+        }
+        if let Some(setup) = integrals.paw_setup.as_ref() {
+            let d0_ao = ao_spin_blocks(integrals, d0);
+            let p_ao = ao_spin_blocks(integrals, relaxed);
+            let zero = DMatrix::zeros(m, m);
+            let spheres = setup.hybrid_sphere_derivative(
+                integrals,
+                omega,
+                fraction,
+                [&d0_ao[0], &d0_ao[1]],
+                [&p_ao[0], &p_ao[1]],
+                [&zero, &zero],
+            )?;
+            for (dst, src) in total.iter_mut().zip(&spheres) {
+                *dst += src;
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The gradient of state `state` of `found` (the spinor excitations of `reference`), with the
@@ -385,15 +427,6 @@ pub(in crate::excitations) fn state_gradient(
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
         let unpolarized = op.unpolarized()?;
-        if op.spin_orbit && !unpolarized {
-            return Err(mandacaru_math::Error::Unsupported(
-                "excited-state forces of a magnetized spinor reference with spin-orbit coupling are \
-                 not implemented: a Kramers doublet's moment direction is barely fixed by the \
-                 spin-orbit term, and the references measured are saddles of it (A + B not \
-                 positive); without spin-orbit coupling they are available"
-                    .into(),
-            ));
-        }
         if let Some(name) = functional {
             let semilocal = mandacaru_models::functional(name)?.semilocal;
             if semilocal.gradient()
@@ -563,7 +596,38 @@ pub(in crate::excitations) fn state_gradient(
                 let weighted = fixed(&op, &d, Some(&w), Some(&potentials))?;
                 let ground_w = &d * (&evaluation.fock + evaluation.fock.adjoint()) * &d * half;
                 let seam_total = fixed(&op, &d, Some(&ground_w), Some(&potentials))?;
-                (plus, minus, middle, transition, weighted, seam_total, None)
+                let extra = if let Some((omega, fraction)) =
+                    mandacaru_models::functional(name)?.screened_exchange
+                {
+                    let mut x = coupled_exchange_gradient(
+                        integrals,
+                        m,
+                        &co,
+                        Some((&relaxed, &directions)),
+                        omega,
+                        fraction,
+                    )?;
+                    if let Some(setup) = integrals.paw_setup.as_ref() {
+                        let d0_ao = ao_spin_blocks(integrals, &d);
+                        let p_ao = ao_spin_blocks(integrals, &relaxed);
+                        let t_ao = ao_spin_blocks(integrals, &directions[0]);
+                        let spheres = setup.hybrid_sphere_derivative(
+                            integrals,
+                            omega,
+                            fraction,
+                            [&d0_ao[0], &d0_ao[1]],
+                            [&p_ao[0], &p_ao[1]],
+                            [&t_ao[0], &t_ao[1]],
+                        )?;
+                        for (dst, src) in x.iter_mut().zip(&spheres) {
+                            *dst += src;
+                        }
+                    }
+                    Some(("exchange", x))
+                } else {
+                    None
+                };
+                (plus, minus, middle, transition, weighted, seam_total, extra)
             } else {
                 let plus = fixed(&op, &shifted(&relaxed, 1.), None, None)?;
                 let minus = fixed(&op, &shifted(&relaxed, -1.), None, None)?;
@@ -580,15 +644,17 @@ pub(in crate::excitations) fn state_gradient(
                 let weighted = fixed(&op, &d, Some(&w), None)?;
                 let ground_w = &d * &fock * &d;
                 let mut seam_total = fixed(&op, &d, Some(&ground_w), None)?;
-                let ground_x = hf_exchange_gradient(integrals, m, &co, None)?;
+                let ground_x = coupled_exchange_gradient(integrals, m, &co, None, 0., 1.)?;
                 for (t, g) in seam_total.iter_mut().zip(&ground_x) {
                     *t += g;
                 }
-                let exchange = hf_exchange_gradient(
+                let exchange = coupled_exchange_gradient(
                     integrals,
                     m,
                     &co,
-                    Some((&relaxed, &[directions[0].clone(), directions[1].clone()])),
+                    Some((&relaxed, &directions)),
+                    0.,
+                    1.,
                 )?;
                 (
                     plus,

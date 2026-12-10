@@ -143,6 +143,17 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
         pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
     ) -> Result<Held<R>> {
+        self.polarizability_held_at(q, g, pairs, mesh, 0.0)
+    }
+
+    pub(crate) fn polarizability_held_at(
+        &self,
+        q: [f64; 3],
+        g: Vec<[i64; 3]>,
+        pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
+        mesh: usize,
+        omega_imag: f64,
+    ) -> Result<Held<R>> {
         let ctx = self.ctx;
         if mesh == 0 || g.is_empty() {
             return Err(invalid(
@@ -156,7 +167,7 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
             .paw
             .map(|p| Augmentation::new(p.crystal, p.setup, p.remainders, &engine.vectors))
             .transpose()?;
-        let mut accumulator = Polarizability::<R>::new(
+        let mut accumulator = Polarizability::<R>::new_at(
             ctx,
             g.len(),
             Options {
@@ -168,6 +179,7 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
                 smearing: self.smearing,
                 constrained: self.constrained,
             },
+            omega_imag,
         )?;
         // The transition densities are independent of each other, so they are computed on the
         // context's pool, one contiguous share of a batch per worker with its own scratch, and

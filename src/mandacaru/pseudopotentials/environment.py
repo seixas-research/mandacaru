@@ -81,9 +81,9 @@ DEFAULT_LIBRARY_FOLDER = "lda-sr"
 #: canonical Kohn-Sham functional names.
 #: PBE has its own set; the screened hybrid built on it and the meta-GGAs,
 #: for which no datasets are generated, read the PBE set too.
-DATASET_FUNCTIONALS = {"lda": "lda", "pbe": "pbe", "hse06": "pbe",
-                       "r2scan": "pbe", "pbe+rvv10": "pbe",
-                       "r2scan+rvv10": "pbe"}
+DATASET_FUNCTIONALS = {"lda": "lda", "pbe": "pbe", "rpbe": "pbe", "pbesol": "pbe",
+                       "pbe0": "pbe", "hse06": "pbe", "b3lyp": "pbe", "b2plyp": "pbe", "pbe0-dh": "pbe",
+                       "hse06-dh": "pbe", "hse06+rvv10": "pbe", "hf": "pbe", "r2scan": "pbe", "pbe+rvv10": "pbe", "r2scan+rvv10": "pbe"}
 
 _DATA_EXTENSIONS = (".parquet", ".pq", ".json")
 

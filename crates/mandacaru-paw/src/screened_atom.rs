@@ -100,8 +100,8 @@ pub fn screened(
     projectors: &[Projector],
     omega: f64,
 ) -> Result<ScreenedAtom> {
-    if !omega.is_finite() || omega <= 0. {
-        return Err(invalid("the screening of a hybrid must be positive"));
+    if !omega.is_finite() || omega < 0. {
+        return Err(invalid("the screening of a hybrid must be nonnegative"));
     }
     check(species)?;
     let p = projectors.len();
@@ -114,8 +114,12 @@ pub fn screened(
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
     let tables = Tables::new(species, projectors)?;
-    let long_range = LongRange::new(ctx, &tables, omega)?;
-    let w = pair_tensor(&tables, Some(&long_range))?;
+    let long_range = if omega > 0. {
+        Some(LongRange::new(ctx, &tables, omega)?)
+    } else {
+        None
+    };
+    let w = pair_tensor(&tables, long_range.as_ref())?;
     let (values, vectors) = real_eigen(w)?;
     let floor = values.iter().map(|v| v.abs()).fold(0., f64::max) * 1e-10;
     let keep: Vec<_> = values
@@ -138,7 +142,12 @@ pub fn screened(
     if let Some(core) = species.frozen_core {
         let mut channel_blocks = Vec::with_capacity(species.channels.len());
         for ch in &species.channels {
-            channel_blocks.push(core.screened_exchange(ctx, species.knots, ch.l, &ch.ae, omega)?);
+            let block = if omega > 0. {
+                core.screened_exchange(ctx, species.knots, ch.l, &ch.ae, omega)?
+            } else {
+                core.exchange(species.knots, ch.l, &ch.ae)?
+            };
+            channel_blocks.push(block);
         }
         for (a, pa) in projectors.iter().enumerate() {
             for (b, pb) in projectors.iter().enumerate() {
@@ -180,13 +189,8 @@ fn frozen_exchange(
 ) -> Result<(f64, Vec<DMatrix<f64>>)> {
     let grid = species.knots;
     let n = grid.len();
-    let mut levels: Vec<usize> = species.channels.iter().map(|c| c.l).collect();
-    levels.sort_unstable();
-    if levels.windows(2).any(|w| w[0] == w[1]) {
-        return Err(invalid(
-            "the screened exchange of a PAW species with two channels of one angular momentum is not implemented",
-        ));
-    }
+    let mut order: Vec<usize> = (0..species.channels.len()).collect();
+    order.sort_by_key(|&idx| species.channels[idx].l);
     let mut rotated = Vec::new();
     for ch in &species.channels {
         let refs = ch.ae.len();
@@ -249,17 +253,61 @@ fn frozen_exchange(
         omega,
         ProjectorBasis::Dual,
     )?;
-    let matrices = species
-        .channels
+    let mut block_for = vec![0usize; species.channels.len()];
+    for (pos, &idx) in order.iter().enumerate() {
+        block_for[idx] = pos;
+    }
+    let matrices = rotated
         .iter()
-        .zip(&rotated)
-        .map(|(ch, (.., vectors))| {
+        .enumerate()
+        .map(|(idx, (.., vectors))| {
             let block = blocks
-                .iter()
-                .find(|b| b.l == ch.l)
+                .get(block_for[idx])
                 .ok_or_else(|| invalid("a channel has no frozen exchange block"))?;
             Ok(vectors * &block.matrix * vectors.transpose())
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((constant, matrices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pair_tables::ChannelView;
+
+    #[test]
+    fn frozen_exchange_supports_multiple_channels_with_same_l() {
+        let ctx = Context::new(Some(1), 1 << 20).unwrap();
+        let knots: Vec<f64> = (1..=60).map(|i| i as f64 * 0.05).collect();
+        let wave1: Vec<f64> = knots.iter().map(|&r| r * (-1.5 * r).exp()).collect();
+        let wave2: Vec<f64> = knots.iter().map(|&r| r * (-0.8 * r).exp()).collect();
+        let smooth_core: Vec<f64> = knots.iter().map(|&r| 0.1 * (-2.0 * r).exp()).collect();
+        let reference = DMatrix::from_diagonal(&nalgebra::DVector::from_vec(vec![0.5]));
+        let ch1 = ChannelView {
+            l: 0,
+            radius: 1.5,
+            ae: vec![&wave1],
+            ps: vec![&wave1],
+            reference: &reference,
+        };
+        let ch2 = ChannelView {
+            l: 0,
+            radius: 1.5,
+            ae: vec![&wave2],
+            ps: vec![&wave2],
+            reference: &reference,
+        };
+        let view = SpeciesView {
+            knots: &knots,
+            core_density: None,
+            smooth_core: &smooth_core,
+            channels: vec![ch1, ch2],
+            frozen_core: None,
+            compensation_radius: 1.5,
+        };
+        let (constant, matrices) = frozen_exchange(&ctx, &view, 0.11).unwrap();
+        assert!(constant.is_finite());
+        assert_eq!(matrices.len(), 2);
+        assert!(matrices.iter().all(|m| m[(0, 0)].is_finite()));
+    }
 }

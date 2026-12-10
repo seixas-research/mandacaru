@@ -49,6 +49,7 @@ pub fn capability_table() -> Vec<(
 pub fn functional_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     mandacaru_models::FUNCTIONALS
         .iter()
+        .filter(|f| f.name != "hf")
         .map(|f| {
             let row = PyDict::new(py);
             row.set_item("name", f.name)?;
@@ -61,6 +62,8 @@ pub fn functional_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
             row.set_item("nonlocal_b", f.nonlocal_b)?;
             row.set_item("ts_range", f.ts_range)?;
             row.set_item("mbd_beta", f.mbd_beta)?;
+            row.set_item("mbd_nl_beta", f.mbd_nl_beta)?;
+            row.set_item("double_hybrid", f.double_hybrid)?;
             Ok(row)
         })
         .collect()
@@ -515,11 +518,12 @@ pub fn mbd_rsscs<'py>(
         kpts,
         k_points,
         r_sr_cut_angstrom,
+        aim_params: None,
     };
     let out = py
         .detach(|| run_mbd_rsscs(&geometry, functional, &options))
         .map_err(error)?;
-    mbd_result_to_pydict(py, out, n, expansion, None)
+    mbd_result_to_pydict(py, out, n, expansion, None, "mbd")
 }
 
 pub(crate) fn mbd_result_to_pydict<'py>(
@@ -528,9 +532,10 @@ pub(crate) fn mbd_result_to_pydict<'py>(
     n: usize,
     expansion: Option<usize>,
     volume_ratios: Option<&[f64]>,
+    method: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("method", "mbd")?;
+    dict.set_item("method", method)?;
     dict.set_item("beta", out.beta)?;
     dict.set_item("energy_ha", out.energy_ha)?;
     dict.set_item("energy_ev", out.energy_ev)?;

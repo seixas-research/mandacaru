@@ -15,11 +15,15 @@ def configure(calculation, *, max_steps, min_length, max_length, move_weights,
               screen_insertions, proposal_temperature, position_temperature, proposal, record, seed,
               proposal_model=None, replicas=1, replica_spacing=2.0,
               early_reject=False, screen_hamiltonian_terms=None,
-              strip_zero_operators=False, carry_hessian=False, transfer_temperature=None):
+              strip_zero_operators=False, carry_hessian=False, transfer_temperature=None,
+              adaptive_exploration=False):
     if min_length != 0:
         raise ValueError("architecture search starts at the empty sequence; min_length must be zero")
-    for flag in (warm_start, early_reject, strip_zero_operators, carry_hessian):
+    for flag in (warm_start, early_reject, strip_zero_operators, carry_hessian, adaptive_exploration):
         if type(flag) is not bool: raise TypeError("search boolean flags must be bool")
+    if adaptive_exploration and not calculation._transfer:
+        raise ValueError("adaptive_exploration requires transfer=True")
+    calculation._adaptive_exploration, calculation._zero_edit_streak, calculation._exploration_boost = adaptive_exploration, 0, 1.0
     for name, value in (("max_steps", max_steps), ("max_length", max_length), ("screen_insertions", screen_insertions),
                         ("replicas", replicas), ("screen_hamiltonian_terms", screen_hamiltonian_terms)):
         if name == "screen_hamiltonian_terms" and value is None: continue
@@ -89,6 +93,9 @@ def run(calculation, initial_parameters, *, executor=None, resume=None):
                   tolerance=calculation._optimizer.get("tol", 1e-9), initial_indices=carried["indices"] if carry else None,
                   initial_parameters=carried["parameters"] if carry else initial_parameters, transfer_steps=calculation._transfer_steps,
                   proposal_model=None if model is None else model.native_json, resume_json=resume_json)
+    if calculation._adaptive_exploration:
+        common["temperatures"], common["proposal_temperature"] = _native.scale_exploration_options(
+            common["temperatures"], common["proposal_temperature"], calculation._exploration_boost)
     if is_subspace:
         weights = [2.0, 1.0] if calculation._weights is None else list(calculation._weights)
         raw = calculation.problem.search_subspace(weights, **common)
@@ -105,6 +112,11 @@ def run(calculation, initial_parameters, *, executor=None, resume=None):
     details["chain_steps"] = details.pop("steps")
     details["acceptance_by_move"] = dict(zip(("insert", "delete", "replace"), details["acceptance_by_move"]))
     raw.update(details)
+    if calculation._adaptive_exploration:
+        raw["exploration_boost"] = calculation._exploration_boost
+        calculation._zero_edit_streak, calculation._exploration_boost = _native.adaptive_exploration_step(
+            True, int(details.get("edit_distance_from_start", 0)),
+            calculation._zero_edit_streak, calculation._exploration_boost)
     if calculation._search_record is not None:
         save_records(calculation, records)
     return raw

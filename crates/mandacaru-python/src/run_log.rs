@@ -928,7 +928,33 @@ fn force_summary<'py>(
     Ok(out)
 }
 
+/// `[FORCES]` stress lines (`stress_voigt_GPa`, `max_stress_GPa`, `pressure_GPa`) of an ASE
+/// Voigt stress `(xx, yy, zz, yz, xz, xy)` in eV/Angstrom^3, so the reader can judge whether the
+/// cell needs optimizing too. The pressure is minus the mean of the normal components.
+#[pyfunction]
+fn stress_log_fields(stress: Vec<f64>) -> PyResult<Vec<(String, String)>> {
+    const EV_PER_A3_TO_GPA: f64 = 160.217_662_08;
+    if stress.len() != 6 || stress.iter().any(|v| !v.is_finite()) {
+        return Err(error(mandacaru_math::Error::Invalid(
+            "stress must be six finite Voigt components".into(),
+        )));
+    }
+    let gpa: Vec<f64> = stress.iter().map(|v| v * EV_PER_A3_TO_GPA).collect();
+    let max = gpa.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let pressure = -(gpa[0] + gpa[1] + gpa[2]) / 3.0;
+    let listed: Vec<String> = gpa.iter().map(|v| format!("{v:+.4}")).collect();
+    Ok(vec![
+        (
+            "stress_voigt_GPa".into(),
+            format!("[{}]", listed.join(", ")),
+        ),
+        ("max_stress_GPa".into(), format!("{max:.4}")),
+        ("pressure_GPa".into(), format!("{pressure:+.4}")),
+    ])
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(stress_log_fields, m)?)?;
     m.add_function(wrap_pyfunction!(difference, m)?)?;
     m.add_function(wrap_pyfunction!(percent, m)?)?;
     m.add_function(wrap_pyfunction!(at_most, m)?)?;

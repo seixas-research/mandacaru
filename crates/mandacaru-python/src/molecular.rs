@@ -1541,3 +1541,22 @@ pub fn poisson<'py>(
         .map_err(error)?;
     array(py, &[out.as_slice().len()], out.as_slice().to_vec())
 }
+
+impl PyMeanField {
+    pub(crate) fn mbd_nl_aim_parameters_rust(
+        &self,
+        py: Python<'_>,
+        n_freq: usize,
+    ) -> PyResult<mandacaru_models::mbd::AimParameters> {
+        py.detach(|| {
+            mandacaru_molecular::observables::mbd_nl_aim_parameters(
+                &self.integrals,
+                &self.inner,
+                None,
+                None,
+                n_freq,
+            )
+        })
+        .map_err(error)
+    }
+}

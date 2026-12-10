@@ -316,7 +316,7 @@ impl<T: Scalar> QuantumProblem<T> {
         weights: &[f64],
         initial: Option<&[T]>,
     ) -> Result<SubspaceResult<T>> {
-        self.solve_subspace_sequence(options, weights, initial, None)
+        self.solve_subspace_with_executor(options, weights, initial, None, None)
     }
     /// As [`Self::solve_subspace`], an ADAPT run continuing from `sequence` (a resumed
     /// checkpoint): the stored ansatz is relaxed first, its growth steps count toward
@@ -327,6 +327,18 @@ impl<T: Scalar> QuantumProblem<T> {
         weights: &[f64],
         initial: Option<&[T]>,
         sequence: Option<&[usize]>,
+    ) -> Result<SubspaceResult<T>> {
+        self.solve_subspace_with_executor(options, weights, initial, sequence, None)
+    }
+    /// As [`Self::solve_subspace_sequence`], routing energy, parameter-gradient, and pool-gradient
+    /// evaluations through an external circuit `executor` when provided.
+    pub fn solve_subspace_with_executor(
+        &self,
+        options: &SolveOptions<T>,
+        weights: &[f64],
+        initial: Option<&[T]>,
+        sequence: Option<&[usize]>,
+        executor: Option<&mut dyn super::solver::Execution<T>>,
     ) -> Result<SubspaceResult<T>> {
         self.context.run(|| {
             options.validate()?;
@@ -416,11 +428,24 @@ impl<T: Scalar> QuantumProblem<T> {
                     "subspace initial parameter count differs from the ansatz".into(),
                 ));
             }
+            let executor_cell = std::cell::RefCell::new(executor);
             let mut reused: Option<CapturedSubspacePoint<T>> = None;
             let objective = |indices: &[usize],
                              theta: &[T],
                              capture: Option<CapturedSubspace<T>>|
              -> Result<optimizer::Probe<'_, T>> {
+                if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                    let mut weighted_energy = T::ZERO;
+                    let mut gradient = vec![T::ZERO; theta.len()];
+                    for (w, &ref_row) in weights.iter().zip(&ref_rows) {
+                        let eval = exec.evaluate_row(self, ref_row, indices, theta, true)?;
+                        weighted_energy += *w * eval.energy;
+                        for (g, x) in gradient.iter_mut().zip(eval.gradient) {
+                            *g += *w * x;
+                        }
+                    }
+                    return Ok(optimizer::Probe::ready(weighted_energy, gradient));
+                }
                 self.subspace_probe_capturing(
                     indices,
                     theta,
@@ -431,9 +456,13 @@ impl<T: Scalar> QuantumProblem<T> {
                     options.sparse_kernels,
                 )
             };
-            let reference = self
-                .subspace_evaluate(&[], &[], true, ref_rows[0], options.sparse_kernels)?
-                .energy;
+            let reference = if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                exec.evaluate_row(self, ref_rows[0], &[], &[], false)?
+                    .energy
+            } else {
+                self.subspace_evaluate(&[], &[], true, ref_rows[0], options.sparse_kernels)?
+                    .energy
+            };
             let mut history = Vec::new();
             let mut optimizer_failures = Vec::new();
             let mut success = false;
@@ -512,42 +541,61 @@ impl<T: Scalar> QuantumProblem<T> {
                 }
                 for growth in self.growth_steps(&indices)?..=options.max_growth {
                     let mut gradients = ctx.allocate::<T>(self.pool.len())?;
-                    let (step_energies, step_states, step_hpsis) = match reused.take() {
-                        Some(point) => (point.energies, point.states, point.hpsis),
-                        None => {
-                            let mut es = Vec::with_capacity(k);
-                            let mut ss = Vec::with_capacity(k);
-                            let mut hs = Vec::with_capacity(k);
-                            for &ref_row in &ref_rows {
-                                let evaluation = self.subspace_evaluate(
-                                    &indices,
-                                    &parameters,
-                                    true,
-                                    ref_row,
-                                    options.sparse_kernels,
-                                )?;
-                                es.push(evaluation.energy);
-                                ss.push(evaluation.state);
-                                hs.push(None);
-                            }
-                            (es, ss, hs)
-                        }
-                    };
                     let mut lowest = T::constant(f64::INFINITY);
-                    for ((&e, state), (hpsi_opt, &w)) in step_energies
-                        .iter()
-                        .zip(&step_states)
-                        .zip(step_hpsis.iter().zip(weights))
-                    {
-                        lowest = smaller(lowest, e);
-                        let g_vec = match hpsi_opt.as_ref() {
-                            Some(hpsi) if options.reuse_evaluations => {
-                                self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
+                    let mut step_energies = Vec::new();
+                    let mut step_states = Vec::new();
+                    let mut step_hpsis = Vec::new();
+                    let mut has_step_capture = false;
+                    if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                        for (&ref_row, &w) in ref_rows.iter().zip(weights) {
+                            let e = exec
+                                .evaluate_row(self, ref_row, &indices, &parameters, false)?
+                                .energy;
+                            lowest = smaller(lowest, e);
+                            let g_vec =
+                                exec.pool_gradients_row(self, ref_row, &indices, &parameters)?;
+                            for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
+                                *slot += w * g;
                             }
-                            _ => self.pool_gradients(state, false)?,
+                        }
+                    } else {
+                        has_step_capture = true;
+                        (step_energies, step_states, step_hpsis) = match reused.take() {
+                            Some(point) => (point.energies, point.states, point.hpsis),
+                            None => {
+                                let mut es = Vec::with_capacity(k);
+                                let mut ss = Vec::with_capacity(k);
+                                let mut hs = Vec::with_capacity(k);
+                                for &ref_row in &ref_rows {
+                                    let evaluation = self.subspace_evaluate(
+                                        &indices,
+                                        &parameters,
+                                        true,
+                                        ref_row,
+                                        options.sparse_kernels,
+                                    )?;
+                                    es.push(evaluation.energy);
+                                    ss.push(evaluation.state);
+                                    hs.push(None);
+                                }
+                                (es, ss, hs)
+                            }
                         };
-                        for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
-                            *slot += w * g;
+                        for ((&e, state), (hpsi_opt, &w)) in step_energies
+                            .iter()
+                            .zip(&step_states)
+                            .zip(step_hpsis.iter().zip(weights))
+                        {
+                            lowest = smaller(lowest, e);
+                            let g_vec = match hpsi_opt.as_ref() {
+                                Some(hpsi) if options.reuse_evaluations => {
+                                    self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
+                                }
+                                _ => self.pool_gradients(state, false)?,
+                            };
+                            for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
+                                *slot += w * g;
+                            }
                         }
                     }
                     let selected = gradients
@@ -570,7 +618,7 @@ impl<T: Scalar> QuantumProblem<T> {
                         .is_none_or(|t| delta.is_some_and(|change: T| change.mag() < t));
                     if final_gradient < T::constant(1e-12) || (gradient_ok && energy_ok) {
                         screened_final = true;
-                        if options.reuse_evaluations {
+                        if options.reuse_evaluations && has_step_capture {
                             reused = Some(CapturedSubspacePoint {
                                 parameters: parameters.clone(),
                                 gradient: gradients.as_slice().to_vec(),
@@ -585,7 +633,7 @@ impl<T: Scalar> QuantumProblem<T> {
                     }
                     if growth == options.max_growth {
                         screened_final = true;
-                        if options.reuse_evaluations {
+                        if options.reuse_evaluations && has_step_capture {
                             reused = Some(CapturedSubspacePoint {
                                 parameters: parameters.clone(),
                                 gradient: gradients.as_slice().to_vec(),
@@ -638,7 +686,15 @@ impl<T: Scalar> QuantumProblem<T> {
                         .and_then(|c| c.borrow_mut().take())
                         .filter(|p| p.parameters == parameters);
                     let mut next_lowest = T::constant(f64::INFINITY);
-                    if let Some(point) = reused.as_ref() {
+                    if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                        for &ref_row in &ref_rows {
+                            next_lowest = smaller(
+                                next_lowest,
+                                exec.evaluate_row(self, ref_row, &indices, &parameters, false)?
+                                    .energy,
+                            );
+                        }
+                    } else if let Some(point) = reused.as_ref() {
                         for &e in &point.energies {
                             next_lowest = smaller(next_lowest, e);
                         }
@@ -678,7 +734,13 @@ impl<T: Scalar> QuantumProblem<T> {
                             ref_row,
                             options.sparse_kernels,
                         )?;
-                        es.push(result.energy);
+                        let energy = if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                            exec.evaluate_row(self, ref_row, &indices, &parameters, false)?
+                                .energy
+                        } else {
+                            result.energy
+                        };
+                        es.push(energy);
                         ss.push(result.state);
                         hs.push(None);
                     }
@@ -691,15 +753,27 @@ impl<T: Scalar> QuantumProblem<T> {
             }
             if options.adapt && (!options.reuse_evaluations || !screened_final) {
                 let mut gradients = ctx.allocate::<T>(self.pool.len())?;
-                for ((state, hpsi_opt), &w) in final_states.iter().zip(&final_hpsis).zip(weights) {
-                    let g_vec = match hpsi_opt.as_ref() {
-                        Some(hpsi) if options.reuse_evaluations => {
-                            self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
+                if let Some(ref mut exec) = *executor_cell.borrow_mut() {
+                    for (&ref_row, &w) in ref_rows.iter().zip(weights) {
+                        let g_vec =
+                            exec.pool_gradients_row(self, ref_row, &indices, &parameters)?;
+                        for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
+                            *slot += w * g;
                         }
-                        _ => self.pool_gradients(state, false)?,
-                    };
-                    for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
-                        *slot += w * g;
+                    }
+                } else {
+                    for ((state, hpsi_opt), &w) in
+                        final_states.iter().zip(&final_hpsis).zip(weights)
+                    {
+                        let g_vec = match hpsi_opt.as_ref() {
+                            Some(hpsi) if options.reuse_evaluations => {
+                                self.pool_gradients_with_centered_hpsi(state, hpsi.as_slice())?
+                            }
+                            _ => self.pool_gradients(state, false)?,
+                        };
+                        for (slot, g) in gradients.as_mut_slice().iter_mut().zip(g_vec) {
+                            *slot += w * g;
+                        }
                     }
                 }
                 if gradients.as_slice().iter().any(|g| !g.is_finite_value()) {

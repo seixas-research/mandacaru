@@ -118,7 +118,8 @@ pub fn pick<R: MolecularReal>(
     let group: Vec<usize> = (0..count)
         .filter(|&j| (found.energies[j] - found.energies[root]).mag() < degenerate)
         .collect();
-    let omega = group.iter().map(|&j| found.energies[j]).sum::<R>() / R::constant(group.len() as f64);
+    let omega =
+        group.iter().map(|&j| found.energies[j]).sum::<R>() / R::constant(group.len() as f64);
     let separation = (0..count)
         .filter(|j| !group.contains(j))
         .map(|j| (found.energies[j] - omega).mag())
@@ -165,7 +166,8 @@ impl<R: MolecularReal> Picked<R> {
         let (Some(integrals), Some(reference), Some(found)) = (
             (integrals as &dyn std::any::Any).downcast_ref::<MolecularIntegrals<f64>>(),
             (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
-            (&self.found as &dyn std::any::Any).downcast_ref::<crate::excitations::Excitations<f64>>(),
+            (&self.found as &dyn std::any::Any)
+                .downcast_ref::<crate::excitations::Excitations<f64>>(),
         ) else {
             return Err(refused());
         };
@@ -340,7 +342,8 @@ impl<R: MolecularReal> Picked<R> {
                 let (o, v) = sizes[s];
                 let mut t = DMatrix::zeros(m, m);
                 t.view_mut((0, o), (o, v)).copy_from(&(a * half));
-                t.view_mut((o, 0), (v, o)).copy_from(&(a.transpose() * half));
+                t.view_mut((o, 0), (v, o))
+                    .copy_from(&(a.transpose() * half));
                 t
             };
             let t = [0, 1].map(|s| ov_symmetric(s, &xs[s]));

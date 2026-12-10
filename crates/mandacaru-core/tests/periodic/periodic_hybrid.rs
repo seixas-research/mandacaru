@@ -198,3 +198,40 @@ fn a_spinor_hybrid_mixes_a_two_component_exchange_operator() {
     assert!(last < options.tolerance);
     assert!(mismatch <= last + 1e-12, "{mismatch:e} vs {last:e}");
 }
+
+#[test]
+fn periodic_hartree_fock_rhf_uhf_and_ghf_converge_and_match() {
+    let ctx = context(1);
+    let mut spec_rhf = setup_support::silicon();
+    spec_rhf.library = "pbe-sr";
+    spec_rhf.functional = "hf";
+    spec_rhf.mesh = [1, 1, 1];
+    spec_rhf.reduce = false;
+    let rhf = spec_rhf.crystal(&ctx);
+
+    let mut spec_uhf = setup_support::silicon();
+    spec_uhf.library = "pbe-sr";
+    spec_uhf.functional = "hf";
+    spec_uhf.spin = true;
+    spec_uhf.mesh = [1, 1, 1];
+    spec_uhf.reduce = false;
+    let uhf = spec_uhf.crystal(&ctx);
+
+    let mut spec_ghf = setup_support::silicon();
+    spec_ghf.library = "pbe-fr";
+    spec_ghf.functional = "hf";
+    spec_ghf.spinor = true;
+    spec_ghf.mesh = [1, 1, 1];
+    spec_ghf.reduce = false;
+    let ghf = spec_ghf.crystal(&ctx);
+
+    let options = Options::default();
+    let r_rhf = rhf.solve(&options).unwrap();
+    let r_uhf = uhf.solve(&options).unwrap();
+    let r_ghf = ghf.solve(&options).unwrap();
+    assert!(r_rhf.converged && r_uhf.converged && r_ghf.converged);
+    assert!((r_rhf.energy - r_uhf.energy).abs() < 1e-8);
+    assert!(r_ghf.energy.is_finite());
+    assert!(band_mismatch(&rhf, &r_rhf, &options) < 1e-8);
+    assert!(band_mismatch(&ghf, &r_ghf, &options) < 1e-8);
+}

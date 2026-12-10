@@ -292,8 +292,24 @@ impl<R: MolecularReal> MeanField<R> {
                     2
                 }
             };
+            let irrep_labels = if self.frame_adapted || symmetry {
+                self.spinor_irreps(integrals)
+                    .ok()
+                    .filter(|(ir, _)| ir.reason.is_none())
+                    .map(|(ir, _)| ir.labels)
+            } else {
+                None
+            };
             for group in clusters(&self.energies[0], &[(0..n).collect()])? {
-                if group.iter().any(|&s| role(s) != role(group[0])) {
+                let unresolved_split = match &irrep_labels {
+                    Some(labels) => group.iter().any(|&a| {
+                        group
+                            .iter()
+                            .any(|&b| role(a) != role(b) && labels.get(a) == labels.get(b))
+                    }),
+                    None => group.iter().any(|&s| role(s) != role(group[0])),
+                };
+                if unresolved_split {
                     return Err(mandacaru_math::Error::Unsupported(format!(
                         "the active space splits an exactly degenerate group of spinors (reference \
                          spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): no deterministic \
@@ -366,6 +382,7 @@ impl<R: MolecularReal> MeanField<R> {
             integrals.nuclear,
             true,
         )?;
+        reference.frame_adapted = self.frame_adapted;
         reference.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         let position = |k: &usize| selected.iter().position(|s| s == k).unwrap_or(0);
         let mut model = reference.reduce(
@@ -445,6 +462,7 @@ impl<R: MolecularReal> MeanField<R> {
             factorized,
             constant,
         )?;
+        model.frame_adapted = self.frame_adapted;
         model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         model.orbital_indices = kept;
         model.frozen_indices = core;

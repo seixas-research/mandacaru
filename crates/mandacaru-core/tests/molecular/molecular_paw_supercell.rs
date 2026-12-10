@@ -698,6 +698,72 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
         assert!((a - b).abs() < 1e-11, "{a} vs {b}");
     }
     assert!(dev.error.as_slice().iter().all(|v| v.is_finite()));
+
+    // k-space Bloch device gradient matches state-vector Bloch gradient.
+    let (bloch_model, _) = reference
+        .bloch_model(
+            &integrals,
+            Some("{}"),
+            mandacaru_molecular::double_factorized::Representation::Dense,
+        )
+        .unwrap();
+    let bloch_problem = bloch_model
+        .problem(&ctx, "jordan_wigner", false, false, true)
+        .unwrap();
+    let bloch_solved = bloch_problem
+        .solve(
+            &SolveOptions {
+                adapt: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let bloch_state = bloch_solved.state.as_slice();
+    let bloch_grad = response::gradient(
+        &integrals,
+        &reference,
+        &bloch_model,
+        &bloch_problem,
+        bloch_state,
+        &response::Options::default(),
+    )
+    .unwrap();
+    let bloch_basis = bloch_problem
+        .register("bloch device gradient test")
+        .unwrap();
+    let bloch_rdms = mandacaru_quantum::properties::spatial_rdms(
+        &ctx,
+        &bloch_problem.encoding,
+        bloch_basis,
+        bloch_state,
+    )
+    .unwrap();
+    let b_one: Vec<f64> = bloch_rdms.one.as_slice().iter().map(|v| v.re).collect();
+    let b_two: Vec<f64> = bloch_rdms.two.as_slice().iter().map(|v| v.re).collect();
+    let bloch_measured = response::MeasuredDensities {
+        one: &b_one,
+        two: &b_two,
+        one_error: None,
+        two_error: None,
+    };
+    let bloch_dev = response::device_gradient(
+        &integrals,
+        &reference,
+        &bloch_model,
+        &bloch_measured,
+        None,
+        false,
+    )
+    .unwrap();
+    for (a, b) in bloch_dev
+        .gradient
+        .as_slice()
+        .iter()
+        .zip(bloch_grad.gradient.as_slice())
+    {
+        assert!((a - b).abs() < 1e-11, "{a} vs {b}");
+    }
 }
 
 #[test]
@@ -1041,4 +1107,56 @@ fn dft_plus_u_supercell_reference_force_and_model() {
     let model = ks_u.model(&integrals).unwrap();
     assert_eq!(model.m, integrals.m());
     assert!(model.constant.is_finite());
+}
+
+#[test]
+fn hse06_paw_supercell_force_and_stress_match_finite_difference() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let base = hydrogen_chain_cell();
+    let mesh = [2, 1, 1];
+    let setup = Arc::new(cells_of(&ctx, "pbe-sr", false, &base, 1, [0.; 3]));
+    let integrals =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::clone(&setup), mesh, None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..ScfOptions::default()
+    };
+    let n = integrals.m();
+    let ks = integrals
+        .kohn_sham("hse06", [n / 2, n / 2], false, &options)
+        .unwrap();
+    assert!(ks.converged);
+
+    let analytic = integrals.gradient(&ks).unwrap();
+    let h = 5e-4;
+    let inverse = setup.lattice.try_inverse().unwrap();
+    let base_frac = setup.fractional().unwrap();
+    let energy_at = |axis: usize, delta: f64| -> f64 {
+        let mut shift = [0.; 3];
+        shift[axis] = delta;
+        let dfrac = inverse * nalgebra::Vector3::from(shift);
+        let mut moved_frac = base_frac.clone();
+        for a in 0..3 {
+            moved_frac[0][a] += dfrac[a];
+        }
+        let moved_setup = setup.with_positions(&ctx, &moved_frac).unwrap();
+        let moved_ints =
+            MolecularIntegrals::paw_supercell(&ctx, Arc::new(moved_setup), mesh, None).unwrap();
+        let moved_ks = moved_ints
+            .kohn_sham("hse06", [n / 2, n / 2], false, &options)
+            .unwrap();
+        moved_ks.electronic_energy + moved_ints.nuclear
+    };
+    let fd = (energy_at(0, h) - energy_at(0, -h)) / (2. * h * 2.0);
+    let diff = (analytic.total.as_slice()[0] - fd).abs();
+    assert!(
+        diff < 1e-6,
+        "HSE06 supercell force x: analytic {:.9} vs FD {:.9} (diff {diff:e})",
+        analytic.total.as_slice()[0],
+        fd
+    );
+
+    let stress = integrals.stress(&ks).unwrap();
+    assert!(stress.volume > 0.);
+    assert!(stress.voigt().iter().all(|v| v.is_finite()));
 }

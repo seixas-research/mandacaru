@@ -27,11 +27,7 @@ mod spinor;
 pub use forms::{two_body_forms, Form};
 pub use spinor::{relaxed_spinor_densities, relaxed_spinor_densities_with_bloch_truncation};
 
-use super::{
-    frame::degeneracy_tolerance,
-    invalid,
-    real::MolecularReal,
-};
+use super::{frame::degeneracy_tolerance, invalid, real::MolecularReal};
 use mandacaru_math::Result;
 use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
@@ -178,9 +174,7 @@ pub(super) fn require_resolved_cut<R: MolecularReal>(
                     continue;
                 }
                 let gap = (occupations[i] - occupations[j]).mag();
-                if (lower..upper).contains(&gap)
-                    && nearest.is_none_or(|(best, _, _)| gap < best)
-                {
+                if (lower..upper).contains(&gap) && nearest.is_none_or(|(best, _, _)| gap < best) {
                     nearest = Some((gap, i, j));
                 }
             }
@@ -306,8 +300,7 @@ pub(super) fn boys_response<R: MolecularReal>(
     }
     // Lowdin S^{-1/2} derivative: 2 sum_a tr((S^{1/2} R_{a,ortho} B_{a,ortho}) d(S^{-1/2})).
     let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) =
-        mandacaru_math::linalg::real_eigen((&s + s.transpose()) * R::constant(0.5))?;
+    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * R::constant(0.5))?;
     let root: Vec<R> = values.iter().map(|x| x.root()).collect();
     let mut w_mat = DMatrix::<R>::zeros(m, m);
     for axis in 0..3 {

@@ -215,6 +215,7 @@ pub(super) fn hse_partials<S: Scalar>(values: [S; 7], relativistic: bool) -> Res
         relativistic,
         crate::HSE06_OMEGA,
         crate::HSE06_EXACT_FRACTION,
+        1.,
     )
 }
 pub(super) fn hybrid_partials<S: Scalar>(
@@ -222,6 +223,7 @@ pub(super) fn hybrid_partials<S: Scalar>(
     relativistic: bool,
     omega: f64,
     fraction: f64,
+    corr_scale: f64,
 ) -> Result<(S, [S; 7])> {
     let plain = values.map(Scalar::re);
     if [0, 1, 2, 4].iter().any(|&i| plain[i] < 0.) {
@@ -231,7 +233,7 @@ pub(super) fn hybrid_partials<S: Scalar>(
     }
     check_semilocal(std::array::from_fn(|i| plain[i]))?;
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
-    let result = hybrid_eval(variables, relativistic, omega, fraction)?;
+    let result = hybrid_eval_scaled(variables, relativistic, omega, fraction, corr_scale)?;
     if !result.v.re().is_finite() || result.d.iter().any(|v| !v.re().is_finite()) {
         return Err(invalid("nonfinite screened hybrid evaluation"));
     }
@@ -246,7 +248,16 @@ pub(super) fn hybrid_eval<S: Scalar>(
     omega: f64,
     fraction: f64,
 ) -> Result<Jet<S>> {
-    let mut result = semilocal(Semilocal::Pbe, variables, relativistic);
+    hybrid_eval_scaled(variables, relativistic, omega, fraction, 1.)
+}
+pub(super) fn hybrid_eval_scaled<S: Scalar>(
+    variables: [Jet<S>; 5],
+    relativistic: bool,
+    omega: f64,
+    fraction: f64,
+    corr_scale: f64,
+) -> Result<Jet<S>> {
+    let mut result = semilocal_with_corr_scale(Semilocal::Pbe, variables, relativistic, corr_scale);
     for (rho, sigma) in [
         (2. * variables[0], 4. * variables[2]),
         (2. * variables[1], 4. * variables[4]),
@@ -261,9 +272,18 @@ pub(super) fn hybrid_eval<S: Scalar>(
             * (3. / PI).cbrt()
             * rho.pow(4. / 3.)
             * (1. + 0.804 - 0.804 / (1. + (beta * PI * PI / 3.) * s2 / 0.804));
-        result = result + 0.5 * (hole_exchange(rho, sigma, 0.)? - pbe);
-        if fraction != 0. {
-            result = result - 0.5 * fraction * hole_exchange(rho, sigma, omega)?;
+        if relativistic {
+            let phi = super::relativistic_exchange_factor(rho);
+            let mut hole_corr = hole_exchange(rho, sigma, 0.)? - pbe;
+            if fraction != 0. {
+                hole_corr = hole_corr - fraction * hole_exchange(rho, sigma, omega)?;
+            }
+            result = result + 0.5 * hole_corr * phi;
+        } else {
+            result = result + 0.5 * (hole_exchange(rho, sigma, 0.)? - pbe);
+            if fraction != 0. {
+                result = result - 0.5 * fraction * hole_exchange(rho, sigma, omega)?;
+            }
         }
     }
     Ok(result)
@@ -407,6 +427,7 @@ pub fn hybrid_batch(
                 false,
                 omega,
                 fraction,
+                1.,
             )?;
             y[0] = f;
             y[1..].copy_from_slice(&d);

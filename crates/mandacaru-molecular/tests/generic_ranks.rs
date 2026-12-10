@@ -57,13 +57,8 @@ fn a_float32_scf_on_ranks_is_the_single_process_one_bit_for_bit() {
             .run(|rank| {
                 let integrals = integrals::<f32>(rank.context());
                 let shared = integrals.cholesky_on(Ranks::on(rank))?;
-                let state = integrals.mean_field_on(
-                    &shared,
-                    Ranks::on(rank),
-                    "rhf",
-                    [4, 4],
-                    &options,
-                )?;
+                let state =
+                    integrals.mean_field_on(&shared, Ranks::on(rank), "rhf", [4, 4], &options)?;
                 Ok(bits(state.electronic_energy, &state.energies[0]))
             })
             .unwrap();

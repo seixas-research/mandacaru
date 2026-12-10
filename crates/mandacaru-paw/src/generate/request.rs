@@ -106,9 +106,9 @@ pub fn resolve(
     overrides: Overrides,
 ) -> Result<(Recipe, Pinned)> {
     let treatment = Treatment::parse(relativity)?;
-    if !matches!(functional, "lda" | "pbe") {
+    if !super::recipe::is_supported_functional(functional) {
         return Err(invalid(format!(
-            "PAW-LCAO generation supports the functionals lda and pbe, not {functional:?}"
+            "PAW-LCAO generation supports the functionals lda, pbe, reg-pbe, rpbe, pbesol and r2scan, not {functional:?}"
         )));
     }
     let mut recipe = match family {

@@ -30,6 +30,7 @@
 pub mod assemble;
 pub mod build;
 pub mod core;
+pub mod core_hole;
 pub mod energies;
 mod finish;
 pub mod ionic_tail;

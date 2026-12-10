@@ -166,3 +166,43 @@ fn kohn_sham_mp2_and_dlpno_mp2_select_valid_natural_orbitals() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn open_shell_and_correlating_pairs_compose_with_symmetry() {
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    {
+        // Closed-shell chain: correlating_pairs + symmetry preserves required partners.
+        let h4 = chain(&ctx, 4);
+        let rhf = h4
+            .mean_field("rhf", [2, 2], &ScfOptions::default())
+            .unwrap();
+        let paired = rhf
+            .active_model(
+                &h4,
+                r#"{"orbitals": 4, "correlating_pairs": true, "symmetry": true}"#,
+            )
+            .unwrap();
+        assert_eq!(paired.orbital_indices.len(), 4);
+        assert!(!paired.orbital_symmetry_sets.is_empty());
+
+        // Open-shell chain: symmetry=True works on UHF and records symmetry sets + irreps.
+        let h3 = chain(&ctx, 3);
+        let uhf = h3
+            .mean_field("uhf", [2, 1], &ScfOptions::default())
+            .unwrap();
+        let open_sym = uhf
+            .active_model(&h3, r#"{"orbitals": 3, "symmetry": true}"#)
+            .unwrap();
+        assert_eq!(open_sym.particles, [2, 1]);
+        assert!(!open_sym.orbital_symmetry_sets.is_empty());
+        let open_paired_sym = uhf
+            .active_model(
+                &h3,
+                r#"{"orbitals": 3, "correlating_pairs": true, "symmetry": true}"#,
+            )
+            .unwrap();
+        assert_eq!(open_paired_sym.particles, [2, 1]);
+        assert_eq!(open_paired_sym.orbital_indices.len(), 3);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

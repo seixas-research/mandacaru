@@ -217,8 +217,7 @@ pub fn forms<R: MolecularReal>(
         }
     }
     let half = R::constant(0.5);
-    let atomic =
-        |s: &SpinDensities<'_, R>, x: &DMatrix<R>| sym(&(s.raw * x * s.raw.transpose()));
+    let atomic = |s: &SpinDensities<'_, R>, x: &DMatrix<R>| sym(&(s.raw * x * s.raw.transpose()));
     let occupied: [DMatrix<R>; 2] =
         [0, 1].map(|k| spins[k].raw.columns(0, spins[k].occupied).into_owned());
     let density = |k: usize| &occupied[k] * occupied[k].transpose();

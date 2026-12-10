@@ -26,24 +26,48 @@ pub fn density_of_states(
     width: f64,
     projected: bool,
 ) -> Result<Buffer<f64>> {
+    density_of_states_with_eigenvalues(c, result, &result.eigenvalues, axis, width, projected)
+}
+
+/// [`density_of_states`] with caller-supplied eigenvalues (e.g. $G_0W_0$ quasiparticle energies).
+pub fn density_of_states_with_eigenvalues(
+    c: &Crystal,
+    result: &PeriodicResult,
+    eigenvalues: &[Vec<f64>],
+    axis: &[f64],
+    width: f64,
+    projected: bool,
+) -> Result<Buffer<f64>> {
     if c.precision == Precision::Float32 {
         let narrow = c.converted::<f32>()?;
         let state = result.converted::<f32>(&c.context)?;
+        let eig32: Vec<Vec<f32>> = eigenvalues
+            .iter()
+            .map(|row| row.iter().map(|&x| f32::constant(x)).collect())
+            .collect();
         let axis: Vec<f32> = axis.iter().map(|x| f32::constant(*x)).collect();
-        let out = density_in(&narrow, &state, &axis, f32::constant(width), projected)?;
+        let out = density_in(
+            &narrow,
+            &state,
+            &eig32,
+            &axis,
+            f32::constant(width),
+            projected,
+        )?;
         let mut wide = c.context.allocate::<f64>(out.as_slice().len())?;
         for (to, from) in wide.as_mut_slice().iter_mut().zip(out.as_slice()) {
             *to = from.report();
         }
         return Ok(wide);
     }
-    density_in(c, result, axis, width, projected)
+    density_in(c, result, eigenvalues, axis, width, projected)
 }
 
 /// [`density_of_states`] in the scalar `R` of the crystal.
 fn density_in<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
+    eigenvalues: &[Vec<R>],
     axis: &[R],
     width: R,
     projected: bool,
@@ -52,7 +76,7 @@ where
     Complex<R>: Scalar,
 {
     if projected {
-        return projected_dos(c, result, axis, width);
+        return projected_dos(c, result, eigenvalues, axis, width);
     }
     let weights = (0..c.spins)
         .flat_map(|_| c.points.iter().map(|p| p.weight))
@@ -60,7 +84,7 @@ where
     super::spectrum::broaden(
         &c.context,
         axis,
-        &result.eigenvalues,
+        eigenvalues,
         &weights,
         width,
         R::constant(c.degeneracy()),
@@ -71,6 +95,7 @@ where
 fn projected_dos<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
+    eigenvalues: &[Vec<R>],
     axis: &[R],
     width: R,
 ) -> Result<Buffer<R>>
@@ -104,7 +129,7 @@ where
             let values = super::spectrum::broaden(
                 ctx,
                 axis,
-                std::slice::from_ref(&result.eigenvalues[spin * c.points.len() + k]),
+                std::slice::from_ref(&eigenvalues[spin * c.points.len() + k]),
                 &[point.weight],
                 width,
                 R::constant(c.degeneracy()),
@@ -534,10 +559,109 @@ fn charges_in<R: PeriodicReal>(
     positions: Option<&[[f64; 3]]>,
     valence_charges: Option<&[f64]>,
     interpolate: bool,
-) -> Result<mandacaru_math::partial_charges::PartialCharges> {
+) -> Result<mandacaru_math::partial_charges::PartialCharges>
+where
+    Complex<R>: Scalar,
+{
     use std::f64::consts::PI;
     let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
     let n_atoms = centers.len();
+    if method.eq_ignore_ascii_case("mulliken") {
+        let desc = c.description.as_ref().ok_or_else(|| {
+            invalid("periodic Mulliken analysis requires crystal basis description")
+        })?;
+        let nk = c.points.len();
+        let mut pop_spin = vec![vec![0.0f64; n_atoms]; c.spins.max(1)];
+        let mut mag_spinor = vec![0.0f64; n_atoms];
+        for s in 0..c.spins {
+            for (k, point) in c.points.iter().enumerate() {
+                let coeff = result.coefficients[s * nk + k].matrix(&c.context)?;
+                let occ = &result.occupations[s * nk + k];
+                let ovl = &point.overlap;
+                let w = point.weight.report();
+                let nb = occ.len();
+                if c.spinor {
+                    let m = c.m;
+                    let sc_up = ovl * coeff.rows(0, m);
+                    let sc_dn = ovl * coeff.rows(m, m);
+                    for mu in 0..m {
+                        let atom = desc.function_atom[mu];
+                        if atom >= n_atoms {
+                            continue;
+                        }
+                        let mut p_up = 0.0;
+                        let mut p_dn = 0.0;
+                        for b in 0..nb {
+                            let f_b = occ[b].report();
+                            if f_b <= 0.0 {
+                                continue;
+                            }
+                            let c_u = coeff[(mu, b)];
+                            let sc_u = sc_up[(mu, b)];
+                            let c_d = coeff[(m + mu, b)];
+                            let sc_d = sc_dn[(mu, b)];
+                            p_up += f_b * (c_u.re * sc_u.re + c_u.im * sc_u.im).report();
+                            p_dn += f_b * (c_d.re * sc_d.re + c_d.im * sc_d.im).report();
+                        }
+                        pop_spin[0][atom] += w * (p_up + p_dn);
+                        mag_spinor[atom] += w * (p_up - p_dn);
+                    }
+                } else {
+                    let m = c.m;
+                    let sc = ovl * &*coeff;
+                    for mu in 0..m {
+                        let atom = desc.function_atom[mu];
+                        if atom >= n_atoms {
+                            continue;
+                        }
+                        let mut p_mu = 0.0;
+                        for b in 0..nb {
+                            let f_b = occ[b].report();
+                            if f_b <= 0.0 {
+                                continue;
+                            }
+                            let c_mb = coeff[(mu, b)];
+                            let sc_mb = sc[(mu, b)];
+                            p_mu += f_b * (c_mb.re * sc_mb.re + c_mb.im * sc_mb.im).report();
+                        }
+                        pop_spin[s][atom] += w * p_mu;
+                    }
+                }
+            }
+        }
+        let populations: Vec<f64> = (0..n_atoms)
+            .map(|a| (0..c.spins).map(|s| pop_spin[s][a]).sum())
+            .collect();
+        let charges: Vec<f64> = valences
+            .iter()
+            .zip(&populations)
+            .map(|(&z, &p)| z - p)
+            .collect();
+        let total_electrons: f64 = populations.iter().sum();
+        let net_charge: f64 = charges.iter().sum();
+        let magnetic_moments = if c.spinor {
+            Some(mag_spinor)
+        } else if c.spins == 2 {
+            Some(
+                (0..n_atoms)
+                    .map(|a| pop_spin[0][a] - pop_spin[1][a])
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        return Ok(mandacaru_math::partial_charges::PartialCharges {
+            method: "mulliken".into(),
+            charges,
+            populations,
+            total_electrons,
+            net_charge,
+            grid_electrons: total_electrons,
+            augmentation: vec![0.0; n_atoms],
+            interpolated: false,
+            magnetic_moments,
+        });
+    }
     let n = c.grid.index.points();
     let rho_slice = result.density.as_slice();
     let total_rho: Vec<R> = if c.spinor || c.spins == 1 {
@@ -560,7 +684,7 @@ fn charges_in<R: PeriodicReal>(
     } else {
         None
     };
-    mandacaru_math::partial_charges::compute_partial_charges(
+    let mut out = mandacaru_math::partial_charges::compute_partial_charges(
         &c.context,
         method,
         &c.grid,
@@ -572,7 +696,13 @@ fn charges_in<R: PeriodicReal>(
             proatomic: proatomic.as_deref(),
         },
         interpolate,
-    )
+    )?;
+    if c.spins == 2 || c.spinor {
+        if let Ok(mag) = moments_in(c, result, numbers, positions, valence_charges) {
+            out.magnetic_moments = Some(mag);
+        }
+    }
+    Ok(out)
 }
 
 /// Compute Hirshfeld effective-to-free atomic volume ratios $V_i^{\text{AIM}} / V_i^{\text{free}}$
@@ -611,6 +741,61 @@ fn ratios_in<R: PeriodicReal>(
     let proatomic = hirshfeld_proatomic(c, numbers, &valences);
     mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
         &c.grid, &total_rho, &centers, &proatomic,
+    )
+}
+
+/// Compute `MBD-NL` [`mandacaru_models::mbd::AimParameters`] from the converged periodic electron
+/// density via VV polarizability partitioning and jellium cutoff (`Hermann2020`).
+pub fn mbd_nl_aim_parameters(
+    c: &Crystal,
+    result: &PeriodicResult,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+    n_freq: usize,
+) -> Result<mandacaru_models::mbd::AimParameters> {
+    if c.precision == Precision::Float32 {
+        let narrow = c.converted::<f32>()?;
+        let state = result.converted::<f32>(&c.context)?;
+        return mbd_nl_aim_in(&narrow, &state, numbers, positions, valence_charges, n_freq);
+    }
+    mbd_nl_aim_in(c, result, numbers, positions, valence_charges, n_freq)
+}
+
+fn mbd_nl_aim_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    numbers: &[u8],
+    positions: Option<&[[f64; 3]]>,
+    valence_charges: Option<&[f64]>,
+    n_freq: usize,
+) -> Result<mandacaru_models::mbd::AimParameters> {
+    let (centers, valences) = resolve_centers_and_valences(c, numbers, positions, valence_charges)?;
+    let n = c.grid.index.points();
+    let rho_slice = result.density.as_slice();
+    let total_rho: Vec<f64> = if c.spinor || c.spins == 1 {
+        rho_slice[..n].iter().map(|v| v.report()).collect()
+    } else {
+        (0..n)
+            .map(|k| (rho_slice[k] + rho_slice[n + k]).report())
+            .collect()
+    };
+    let complex_rho: Vec<Complex<R>> = total_rho
+        .iter()
+        .map(|&v| Complex::new(R::constant(v), R::ZERO))
+        .collect();
+    let grad = crate::fields::bloch_gradients(&c.context, &c.grid, [0.0; 3], &complex_rho, 1)?;
+    let slopes: Vec<f64> = grad.as_slice().iter().map(|z| z.re.report()).collect();
+    let proatomic = hirshfeld_proatomic(c, numbers, &valences);
+    mandacaru_models::mbd_nl::compute_mbd_nl_aim_parameters(
+        &c.grid,
+        &total_rho,
+        Some(&slopes),
+        None,
+        numbers,
+        &centers,
+        &proatomic,
+        n_freq,
     )
 }
 

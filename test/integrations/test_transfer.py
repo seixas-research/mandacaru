@@ -387,3 +387,16 @@ def test_a_non_search_method_does_not_take_a_donor(donor):
     with pytest.raises(ValueError, match="does not use: transfer_from"):
         Mandacaru(method="adapt-vqe", atoms=bond(.75), basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4,
                   transfer=True, transfer_from=donor, parallelization={"threads": 1})
+
+
+def test_adaptive_exploration_boosts_temperature_after_zero_edit_streak():
+    atoms = bond(.74)
+    with pytest.raises(ValueError, match="adaptive_exploration requires transfer=True"):
+        Mandacaru(atoms=atoms, adaptive_exploration=True, **SETTINGS)
+    with Mandacaru(atoms=atoms, transfer=True, transfer_steps=0, temperature=0.01,
+                   adaptive_exploration=True, **SETTINGS) as calc:
+        for length in (.74, .75, .76, .77):
+            stretch(atoms, length)
+            assert calc.result.energy_hartree < 0.0
+        # After >=2 zero-edit transfer steps, exploration_boost increases (> 1.0)
+        assert calc._exploration_boost > 1.0

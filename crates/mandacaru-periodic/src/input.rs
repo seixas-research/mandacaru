@@ -186,6 +186,11 @@ pub struct Crystal<R: Real = f64> {
     pub description: Option<super::description::Description>,
     /// Why the setup cannot be described (a `setup` block carrying `unavailable`), if so.
     pub description_unavailable: Option<String>,
+    /// Implicit solvation continuum model (SCCS), if enabled.
+    pub solvent: Option<super::solvation::SolventModel>,
+    pub electric_field: Option<super::electric_field::ElectricFieldSpec>,
+    /// Exact excess electron count $N_e - N_e^0$ during GC-DFT SCF (stored as `f64::to_bits`).
+    pub(crate) solvation_excess_electrons: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The k-points of `points` this process holds: all of them, unless the crystal was built
     /// on a group of ranks ([`crate::setup::PeriodicSetup::build_on`]), where the points of the
     /// other ranks are placeholders that keep their labels and carry no matrices.
@@ -435,6 +440,8 @@ pub struct CrystalComponents<R: Real = f64> {
     pub hybrid: Option<super::hybrid_setup::Hybrid>,
     pub description: Option<super::description::Description>,
     pub description_unavailable: Option<String>,
+    pub solvent: Option<super::solvation::SolventModel>,
+    pub electric_field: Option<super::electric_field::ElectricFieldSpec>,
 }
 
 /// The buffer of float64 values as `R`, each rounded once; the float64 buffer is released first.
@@ -524,6 +531,8 @@ impl CrystalComponents {
             hybrid: self.hybrid,
             description: self.description,
             description_unavailable: self.description_unavailable,
+            solvent: self.solvent,
+            electric_field: self.electric_field,
         })
     }
 }
@@ -751,6 +760,9 @@ impl<R: Real> Crystal<R> {
             hybrid: c.hybrid.map(std::sync::Arc::new),
             description: c.description,
             description_unavailable: c.description_unavailable,
+            solvent: c.solvent,
+            electric_field: c.electric_field,
+            solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             share,
             source,
             _memory: memory,
@@ -873,6 +885,9 @@ impl<R: Real> Crystal<R> {
                 .map(|d| d.try_clone(ctx))
                 .transpose()?,
             description_unavailable: self.description_unavailable.clone(),
+            solvent: self.solvent.clone(),
+            electric_field: self.electric_field.clone(),
+            solvation_excess_electrons: self.solvation_excess_electrons.clone(),
             share: self.share.clone(),
             source,
             _memory: memory,
@@ -1315,6 +1330,9 @@ impl Crystal {
             hybrid: hybrid.map(std::sync::Arc::new),
             description,
             description_unavailable,
+            solvent: None,
+            electric_field: None,
+            solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             share,
             source: kept,
             _memory: memory,

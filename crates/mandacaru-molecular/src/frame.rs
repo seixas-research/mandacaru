@@ -769,15 +769,38 @@ impl<R: MolecularReal> MeanField<R> {
     /// difference (`tests/frame_force_gap.rs`, under 0.1 meV/A; 20.1 meV/A without it).
     pub(super) fn fix_frame(&mut self, integrals: &MolecularIntegrals<R>) -> Result<()> {
         if self.method == SpinRep::Spinor {
-            return self.fix_kramers_frame();
+            self.fix_kramers_frame()?;
+            let n = self.model_orbitals.ncols();
+            let electrons = self.particles[0] + self.particles[1];
+            if !integrals.grid.periodic
+                && integrals.supercell.is_none()
+                && !self.is_ensemble()
+                && self.aufbau_inversion.is_none()
+                && n % 2 == 0
+                && electrons <= n
+                && self.energies.first().is_some_and(|e| e.len() == n)
+            {
+                let domains = vec![(0..electrons).collect(), (electrons..n).collect()];
+                let has_large_cluster = clusters(&self.energies[0], &domains)?
+                    .iter()
+                    .any(|c| c.len() > 2);
+                if has_large_cluster {
+                    if let Ok((irreps, Some(adapted))) = self.spinor_irreps(integrals) {
+                        if irreps.reason.is_none() {
+                            self.model_orbitals = adapted;
+                        }
+                    }
+                }
+            }
+            return Ok(());
         }
         if !self.frame_covered(integrals) {
             return Ok(());
         }
         let (labels, domains) = self.frame_labels()?;
         // A cluster no operator resolves is not an error of the SCF, whose energy does not
-        // depend on the frame: it is recorded, and a model or active space refuses it. Any
-        // other failure is the SCF's.
+        // depend on the frame: try the point-group-adapted frame first, and record the error only
+        // if that also leaves the cluster unresolved. Any other failure is the SCF's.
         match fix_cluster_gauge(
             &mut self.model_orbitals,
             &labels,
@@ -785,7 +808,21 @@ impl<R: MolecularReal> MeanField<R> {
             &mut lab_moments(integrals),
         ) {
             Ok(_) => {}
-            Err(mandacaru_math::Error::Unsupported(reason)) => self.frame_error = Some(reason),
+            Err(mandacaru_math::Error::Unsupported(reason)) => {
+                let real_orbitals = self.model_orbitals.map(|v| v.re);
+                let adapted = OrbitalIrreps::of_frames(integrals, &[&real_orbitals])
+                    .ok()
+                    .flatten()
+                    .and_then(|mut list| list.pop())
+                    .filter(|irreps| irreps.reason.is_none())
+                    .and_then(|irreps| self.adapted_orbitals(integrals, &irreps).ok());
+                if let Some(orbitals) = adapted {
+                    self.model_orbitals = orbitals;
+                    self.frame_adapted = true;
+                } else {
+                    self.frame_error = Some(reason);
+                }
+            }
             Err(error) => return Err(error),
         }
         Ok(())

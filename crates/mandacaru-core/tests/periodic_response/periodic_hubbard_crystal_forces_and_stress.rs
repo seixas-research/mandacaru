@@ -4,7 +4,7 @@ use crate::setup_shells_support;
 
 use mandacaru_math::{Context, Error};
 use mandacaru_models::{
-    hubbard::Form, hubbard_request::Request, hubbard_request::Use, hubbard_slater::Ratios,
+    hubbard::Form, hubbard_request::Request, hubbard_slater::Ratios,
     hubbard_spinor::require_time_reversal_invariant, hubbard_spinor::Layout as SpinorLayout,
     hubbard_spinor::Occupation as SpinorOcc,
 };
@@ -95,26 +95,16 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     assert!(hybrid.crystal.hubbard_hook().is_some());
     scope::forces(&hybrid.crystal).expect("a DFT+U hybrid crystal's forces must be accepted");
     scope::stress(&hybrid.crystal).expect("a DFT+U hybrid crystal's stress must be accepted");
-    // ... and the crystal that arm leaves out (a spinor) is refused by name, forces and stress
-    // alike. Two spin channels are accepted.
-    let named = |crystal: &mandacaru_periodic::Crystal, cause: &str| {
-        for error in [
-            scope::forces(crystal).expect_err("must be refused"),
-            scope::stress(crystal).expect_err("must be refused"),
-        ] {
-            assert!(
-                matches!(&error, Error::Unsupported(m) if m.contains("hubbard_u")
-                    && m.contains("hybrid functional 'hse06'") && m.contains(cause)),
-                "unexpected error: {error:?}"
-            );
-        }
-    };
+    // Two spin channels and spinor crystals are accepted.
     hybrid.crystal.spins = 2;
     scope::forces(&hybrid.crystal).expect("two spin channels are in scope");
     scope::stress(&hybrid.crystal).expect("two spin channels are in scope");
     hybrid.crystal.spins = 1;
     hybrid.crystal.spinor = true;
-    named(&hybrid.crystal, Use::Spinor.name());
+    scope::forces(&hybrid.crystal)
+        .expect("a spinor DFT+U hybrid crystal's forces must be accepted");
+    scope::stress(&hybrid.crystal)
+        .expect("a spinor DFT+U hybrid crystal's stress must be accepted");
     hybrid.crystal.spinor = false;
     // A semilocal crystal with the hybrid's name has no spheres to differentiate the exchange
     // with: that is the refusal it meets, not the DFT+U one.
@@ -819,6 +809,11 @@ fn liechtenstein_cuh_spinor_r2scan_forces_and_stress() {
 #[test]
 fn liechtenstein_cuh_spinor_r2scan_rvv10_forces_and_stress() {
     check_liechtenstein_cuh(true, "r2scan+rvv10", &STRESS_AND_FORCE);
+}
+
+#[test]
+fn liechtenstein_cuh_spinor_hse06_forces_and_stress() {
+    check_liechtenstein_cuh(true, "hse06", &STRESS_AND_FORCE);
 }
 
 #[test]

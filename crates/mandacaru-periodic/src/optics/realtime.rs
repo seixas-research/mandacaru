@@ -126,8 +126,8 @@ use super::{
         Crystal, KPoint, PeriodicResult,
     },
     momentum::{
-        basis_momenta_with, check_inversion_closed, hubbard_operator, kinetic_potential,
-        one_center_momentum, transitions_formed, Stars,
+        basis_momenta_with_operators, check_inversion_closed, hubbard_operator, kinetic_potential,
+        one_center_momentum, transitions_formed, Stars, VelocityOperators,
     },
 };
 use mandacaru_math::{
@@ -384,52 +384,46 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
 }
 
 /// The refusals of the module documentation that a crystal decides by itself.
-fn check_crystal(crystal: &Crystal, _setup: &PeriodicSetup) -> Result<()> {
-    let definition = mandacaru_models::functional(&crystal.functional)?;
-    {
-        use mandacaru_models::capability::{check, Feature, Property::RealTime, System::Crystal};
-        let xc = definition.name;
-        if definition.screened_exchange.is_some() {
-            check(Feature::Hybrid, Crystal, RealTime, xc)?;
-        }
-    }
+fn check_crystal(_crystal: &Crystal, _setup: &PeriodicSetup) -> Result<()> {
     Ok(())
 }
 
 /// The occupied bands of each spin channel of an insulating SCF: every occupation is 0 or the
 /// band degeneracy (to 1e-6), with the same count at every k-point.
-fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<Vec<usize>> {
+/// For insulators, every band has occupation `0` or `degeneracy` with the same count at every k-point.
+/// For metals / fractional occupations (`is_metal = true`), returns the highest partially-occupied
+/// band count per spin channel so `Channel` propagates with exact fractional `occupations`.
+fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<(Vec<usize>, bool)> {
     let degeneracy = crystal.degeneracy();
     let nk = crystal.points.len();
     let mut out = vec![];
+    let mut is_metal = false;
     for s in 0..crystal.spins {
-        let mut count = None;
+        let mut max_occ = 0usize;
+        let mut first_count: Option<usize> = None;
         for k in 0..nk {
             let occupations = &state.occupations[s * nk + k];
             let mut here = 0;
-            for f in occupations {
-                if (f - degeneracy).abs() < 1e-6 {
-                    here += 1;
-                } else if f.abs() > 1e-6 {
-                    return Err(Error::Unsupported(
-                        "real-time propagation of a metal or of fractional occupations is not \
-                         offered"
-                            .into(),
-                    ));
+            for (b, &f) in occupations.iter().enumerate() {
+                if f > 1e-8 {
+                    here = b + 1;
+                    if (f - degeneracy).abs() > 1e-6 {
+                        is_metal = true;
+                    }
                 }
             }
-            if count.is_some_and(|c| c != here) {
-                return Err(Error::Unsupported(
-                    "real-time propagation of a metal is not offered: the occupied band count \
-                     changes across the mesh"
-                        .into(),
-                ));
+            if let Some(prev) = first_count {
+                if prev != here {
+                    is_metal = true;
+                }
+            } else {
+                first_count = Some(here);
             }
-            count = Some(here);
+            max_occ = max_occ.max(here);
         }
-        out.push(count.unwrap_or(0));
+        out.push(max_occ.max(1));
     }
-    Ok(out)
+    Ok((out, is_metal))
 }
 
 /// The Gamma-anchored mesh the SCF's k-points were made from: the recipe's Monkhorst-Pack mesh
@@ -680,6 +674,9 @@ struct CrystalMap<'a> {
     field_on: bool,
     /// A meta-GGA: the kinetic density is the gauge-invariant `tau~` of the propagated state.
     meta: bool,
+    /// A screened hybrid functional (`hse06`): propagates `K[D(t)]` at every step.
+    hybrid: bool,
+    exxdiv: crate::screened_exchange::ExxDivTreatment,
     fft: super::super::solver::GridFft,
     workspaces: Vec<Option<mandacaru_math::projection::ComplexProjectorWorkspace>>,
     /// What completes the shell occupations of DFT+U on a mesh reduced to the stars of the
@@ -702,12 +699,15 @@ impl<'a> CrystalMap<'a> {
         momenta: &'a [[Matrix; 3]],
         request: &'a Request,
         direction: [f64; 3],
+        exxdiv: crate::screened_exchange::ExxDivTreatment,
     ) -> Result<Self> {
         let ctx = &crystal.context;
         let (m, n) = (crystal.m, crystal.grid.index.points());
         let tasks = product(&[crystal.spins, crystal.points.len()])?;
         let lanes = super::super::solver::kpoint_lanes(crystal, tasks)?;
-        let meta = mandacaru_models::functional(&crystal.functional)?.requires_tau;
+        let definition = mandacaru_models::functional(&crystal.functional)?;
+        let meta = definition.requires_tau;
+        let hybrid = definition.screened_exchange.is_some();
         let hubbard_field = match crystal.hubbard.as_ref().filter(|h| h.is_active()) {
             Some(spec) => Averager::in_field(spec, crystal)?,
             None => None,
@@ -721,6 +721,8 @@ impl<'a> CrystalMap<'a> {
             frozen_xc: None,
             field_on: request.formulation == Formulation::Fixed,
             meta,
+            hybrid,
+            exxdiv,
             fft: super::super::solver::GridFft::for_crystal(crystal)?,
             workspaces: (0..lanes)
                 .map(|_| mandacaru_math::projection::ComplexProjectorWorkspace::new(ctx, m, n).ok())
@@ -815,6 +817,12 @@ impl<'a> CrystalMap<'a> {
             }
             None => None,
         };
+        let exchange = if self.hybrid {
+            Some(c.hybrid_exchange(&matrices, self.exxdiv)?)
+        } else {
+            None
+        };
+        let exchange_ops = exchange.as_ref().map(|e| e.operators.as_slice());
         let operators = hubbard.as_ref().map(|(o, _)| o);
         let gradients = &self.gradients;
         let matrices_stage = ctx.stage("real-time matrices");
@@ -825,6 +833,7 @@ impl<'a> CrystalMap<'a> {
             |ws, idx| {
                 let (s, k) = (idx / nk, idx % nk);
                 let point = &c.points[k];
+                let ex_op = exchange_ops.map(|ops| &ops[s * nk + k]);
                 let h = if c.spinor {
                     let shared = meta.is_some();
                     let mut h = crate::terms::spinor_hamiltonian(
@@ -835,7 +844,7 @@ impl<'a> CrystalMap<'a> {
                             moments: w,
                             kinetic: kinetic.filter(|_| !shared),
                             hubbard: operators.map(|o| &o[0][k]),
-                            exchange: None,
+                            exchange: ex_op,
                         },
                     )?;
                     if let Some(t) = kinetic.filter(|_| shared) {
@@ -862,7 +871,7 @@ impl<'a> CrystalMap<'a> {
                             moments: w,
                             kinetic: kinetic.filter(|_| !shared).map(|t| &t[s * n..(s + 1) * n]),
                             hubbard: operators.map(|o| &o[s][k]),
-                            exchange: None,
+                            exchange: ex_op,
                         },
                         ws.as_mut(),
                     )?;
@@ -890,6 +899,9 @@ impl<'a> CrystalMap<'a> {
             q.as_slice(),
             meta.as_ref().map(|m| m.tau.as_slice()),
         )?;
+        if let Some(ex) = &exchange {
+            terms.add(EnergySlot::Xc, ex.energy);
+        }
         drop(energy_stage);
         if let Some(frozen) = &self.frozen_xc {
             let dv = c.grid.index.dv();
@@ -1024,6 +1036,7 @@ pub struct Prepared {
     /// ([`whole_because`]).
     pub kpoints_whole: usize,
     pub whole_because: Option<&'static str>,
+    pub exxdiv: crate::screened_exchange::ExxDivTreatment,
 }
 
 /// [`Prepared`] for `request` (its mesh, direction and functional checks).
@@ -1043,7 +1056,7 @@ pub fn prepare(sampler: &Sampler<'_>, request: &Request) -> Result<Prepared> {
             return Err(invalid("a ramp needs a positive finite duration"));
         }
     }
-    let occupied = occupied_bands(sampler.crystal, sampler.state)?;
+    let (occupied, _is_metal) = occupied_bands(sampler.crystal, sampler.state)?;
     let size = match request.mesh {
         Some(size) => size,
         None => scf_mesh(sampler.setup)?,
@@ -1119,19 +1132,24 @@ fn prepare_moved(
     let grid_mesh = Mesh::new(ctx, &setup.grid)?;
     let mut momentum_residual = fixed.momentum_residual;
     let mut momenta = Vec::with_capacity(c.spins * nk);
+    let is_hybrid = sampler.crystal.screened_exchange()?.is_some();
     for s in 0..c.spins {
-        let hub = hubbard_operator(sampler.crystal, state, s).map(|(op, _)| op);
+        let hub = hubbard_operator(sampler.crystal, state, s);
         let kin = kinetic_potential(sampler.crystal, state, s)?;
+        let operators = VelocityOperators {
+            hubbard: hub,
+            kinetic: kin,
+            exchange: is_hybrid.then_some((sampler.crystal, state.matrices.as_slice(), s)),
+        };
         for point in &c.points {
-            let basis = basis_momenta_with(
+            let basis = basis_momenta_with_operators(
                 ctx,
                 &setup,
                 &grid_mesh,
                 point,
                 &one_center,
                 c.spinor,
-                hub,
-                kin,
+                operators,
             )?;
             momentum_residual = momentum_residual.max(basis.residual);
             let lowdin = lowdin_block(point, c.m, c.spinor);
@@ -1199,7 +1217,13 @@ fn prepare_moved(
     // The stars' sum of this vector is the whole mesh's only along the field.
     let offset = sym_vector(&c, offset)?;
     let (ground, width) = {
-        let mut map = CrystalMap::new(&c, &momenta, request, fixed.direction)?;
+        let mut map = CrystalMap::new(
+            &c,
+            &momenta,
+            request,
+            fixed.direction,
+            state.options.exxdiv_treatment,
+        )?;
         let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
         let (ground, _) = map.bare(&densities, [0.; 3])?;
         let mut width = 0f64;
@@ -1228,6 +1252,7 @@ fn prepare_moved(
         transfer_defect,
         kpoints_whole: fixed.kpoints_whole,
         whole_because: fixed.whole_because,
+        exxdiv: state.options.exxdiv_treatment,
     })
 }
 
@@ -1267,6 +1292,7 @@ fn prepare_on(
     let bands = c.bands();
     let tasks = product(&[c.spins, nk])?;
     let degeneracy = c.degeneracy();
+    let (_, is_metal) = occupied_bands(scf, state)?;
     if occupied.iter().any(|&o| o == 0 || o >= bands) {
         return Err(invalid(
             "every spin channel of the crystal needs occupied and empty bands",
@@ -1277,8 +1303,9 @@ fn prepare_on(
     let grid_mesh = Mesh::new(ctx, &setup.grid)?;
     let mut momentum_residual = 0f64;
     let mut momenta = Vec::with_capacity(tasks);
+    let is_hybrid = scf.screened_exchange()?.is_some();
     for s in 0..c.spins {
-        let hub = hubbard_operator(scf, state, s).map(|(op, _)| op);
+        let hub = hubbard_operator(scf, state, s);
         // For `kernel="independent"`, `bare()` is never called during propagation, so the
         // frozen-Hamiltonian velocity carries the meta-GGA commutator `1/2 (v_tau p + p v_tau)`.
         // For `kernel="adiabatic"`, `gauge_invariant_kinetic` already couples `A` into `tau~`.
@@ -1287,16 +1314,20 @@ fn prepare_on(
         } else {
             None
         };
+        let operators = VelocityOperators {
+            hubbard: hub,
+            kinetic: kin,
+            exchange: is_hybrid.then_some((scf, state.matrices.as_slice(), s)),
+        };
         for point in &c.points {
-            let basis = basis_momenta_with(
+            let basis = basis_momenta_with_operators(
                 ctx,
                 &setup,
                 &grid_mesh,
                 point,
                 &one_center,
                 c.spinor,
-                hub,
-                kin,
+                operators,
             )?;
             momentum_residual = momentum_residual.max(basis.residual);
             let lowdin = lowdin_block(point, c.m, c.spinor);
@@ -1325,7 +1356,17 @@ fn prepare_on(
                 )?),
                 _ => None,
             };
-            let (_, _, y) = if c.spinor {
+            let ex_op = if is_hybrid {
+                Some(scf.hybrid_exchange_at_k(
+                    &state.matrices,
+                    point,
+                    s,
+                    state.options.exxdiv_treatment,
+                )?)
+            } else {
+                None
+            };
+            let (levels_k, _, y) = if c.spinor {
                 crate::spinor::diagonalize_with_solver(
                     &c,
                     point,
@@ -1333,7 +1374,7 @@ fn prepare_on(
                     state.moment_potential.as_slice(),
                     state.kinetic_potential.as_ref().map(|v| v.as_slice()),
                     hub_op.as_ref(),
-                    None,
+                    ex_op.as_ref(),
                     crate::solver::Eigensolver::Direct,
                     1e-2,
                     0.0,
@@ -1350,15 +1391,36 @@ fn prepare_on(
                         .as_ref()
                         .map(|v| &v.as_slice()[s * n..(s + 1) * n]),
                     hub_op.as_ref(),
-                    None,
+                    ex_op.as_ref(),
                 )?
             };
             let occ = y.columns(0, occupied[s]);
-            densities.push(occ * occ.adjoint() * C64::new(degeneracy, 0.));
+            if is_metal {
+                let smear = state.options.smearing;
+                let w_smear = state.options.width.max(1e-6);
+                let mu_unshifted = state.fermi - c.reference;
+                let mut d_mat = Matrix::zeros(occ.nrows(), occ.nrows());
+                for n in 0..occupied[s] {
+                    let w_n = degeneracy * smear.occupation((levels_k[n] - mu_unshifted) / w_smear);
+                    if w_n > 1e-12 {
+                        let col = occ.column(n);
+                        d_mat += &col * col.adjoint() * C64::new(w_n, 0.);
+                    }
+                }
+                densities.push(d_mat);
+            } else {
+                densities.push(occ * occ.adjoint() * C64::new(degeneracy, 0.));
+            }
         }
     }
     let (channels, ground, ground_energy, width, stationarity) = {
-        let mut map = CrystalMap::new(&c, &momenta, request, direction)?;
+        let mut map = CrystalMap::new(
+            &c,
+            &momenta,
+            request,
+            direction,
+            state.options.exxdiv_treatment,
+        )?;
         // The start is the lowest bands of H_o[D_0]: a state that is not its own fixed point
         // would move without a field.
         let (focks, _) = map.bare(&densities, [0.; 3])?;
@@ -1368,7 +1430,7 @@ fn prepare_on(
         for (idx, fock) in focks.iter().enumerate() {
             let o = occupied[idx / nk];
             let (levels, vectors) = eigen(fock.clone())?;
-            if levels[o] - levels[o - 1] <= 1e-6 {
+            if !is_metal && o < levels.len() && levels[o] - levels[o - 1] <= 1e-6 {
                 return Err(Error::Unsupported(format!(
                     "the crystal has no gap at k-point {} of the propagation mesh (a metal)",
                     idx % nk
@@ -1376,7 +1438,24 @@ fn prepare_on(
             }
             width = width.max(levels[levels.len() - 1] - levels[0]);
             let occ = vectors.columns(0, o).into_owned();
-            let start = &occ * occ.adjoint() * C64::new(degeneracy, 0.);
+            let occ_weights: Vec<f64> = if is_metal {
+                let smear = state.options.smearing;
+                let w_smear = state.options.width.max(1e-6);
+                let mu_unshifted = state.fermi - c.reference;
+                (0..o)
+                    .map(|n| degeneracy * smear.occupation((levels[n] - mu_unshifted) / w_smear))
+                    .collect()
+            } else {
+                vec![degeneracy; o]
+            };
+            let mut start = Matrix::zeros(occ.nrows(), occ.nrows());
+            for n in 0..o {
+                let w_n = occ_weights[n];
+                if w_n > 1e-12 {
+                    let col = occ.column(n);
+                    start += &col * col.adjoint() * C64::new(w_n, 0.);
+                }
+            }
             stationarity = stationarity.max(
                 (&start - &densities[idx])
                     .iter()
@@ -1386,7 +1465,7 @@ fn prepare_on(
             );
             channels.push(Channel {
                 orbitals: occ,
-                occupations: vec![degeneracy; o],
+                occupations: occ_weights,
             });
         }
         let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
@@ -1427,6 +1506,7 @@ fn prepare_on(
         transfer_defect: 0.,
         kpoints_whole: size.iter().product(),
         whole_because,
+        exxdiv: state.options.exxdiv_treatment,
     })
 }
 

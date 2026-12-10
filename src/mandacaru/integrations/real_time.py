@@ -67,3 +67,14 @@ def dielectric_function(calculation, energies=None, damping=0.1, **options):
 
     write_record(calculation, "[DIELECTRIC FUNCTION]", view)
     return view
+
+
+def eels_spectrum(calculation, q_fractional, energies=None, damping=0.5, **options):
+    from ..analysis.real_time import EelsSpectrum
+
+    reference, periodic = _reference(calculation)
+    if not periodic:
+        raise ValueError("get_eels_spectrum needs a periodic crystal")
+    return EelsSpectrum(_native.Session.crystal_eels_spectrum(
+        reference, list(q_fractional), energies=energies, damping=damping,
+        atomic_units=calculation._atomic_units, **options))

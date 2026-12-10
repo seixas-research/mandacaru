@@ -1163,3 +1163,53 @@ fn spinor_excited_forces_for_fully_polarized_reg_pbe_are_finite_and_sum_to_zero(
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn magnetized_hbr_cation_soc_excited_force_is_finite_and_symmetric() {
+    use mandacaru_molecular::{excitations::excited_state, paw::Arrays};
+    use paw_molecular_support::{analytic_shells, molecule_with};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
+        );
+        let file = |e: &str| {
+            root.join("pbe-fr")
+                .join(format!("{e}.parquet"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let base_pos = [[0., 0., -0.5], [0., 0., 2.25]];
+        let base = molecule_with(
+            &ctx,
+            &[35, 1],
+            &base_pos,
+            8.,
+            0.8,
+            (
+                vec![
+                    serde_json::json!({ "file": file("Br") }),
+                    serde_json::json!({ "file": file("H") }),
+                ],
+                vec![0, 1],
+                Arrays::new(),
+            ),
+            "raw",
+            &analytic_shells(&[0, 1]),
+            &[("spin_orbit", serde_json::json!(true))],
+        );
+        // 7 valence electrons (HBr+ Kramers doublet) -> magnetized spinor reference with SOC.
+        let mut req = request(None, Approximation::TammDancoff, 2);
+        req.tolerance = 1e-6;
+        let state = spinor_state(&base, "pbe", 7);
+        let ex = excited_state(&base, &state, &req, 0).unwrap();
+        let g = ex.gradient.total.as_slice();
+        let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+        assert!(
+            g.iter().all(|v| v.is_finite()) && g[5].abs() > 1e-6,
+            "HBr+ SOC force: {g:?}"
+        );
+        assert!(transverse < 1e-5, "transverse force {transverse:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

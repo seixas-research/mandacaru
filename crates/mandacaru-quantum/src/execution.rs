@@ -255,6 +255,38 @@ impl CircuitExecution<'_> {
         }
         Ok(circuit)
     }
+    fn circuit_from_row<T: Scalar>(
+        problem: &QuantumProblem<T>,
+        ref_row: usize,
+        indices: &[usize],
+        parameters: &[T],
+    ) -> Result<Circuit> {
+        let n = problem.n_qubits();
+        let basis = problem.register("a subspace circuit calculation")?;
+        let reference = problem.register_reference();
+        let diff = basis.indices.as_slice()[ref_row] ^ reference;
+        let mut circuit = Circuit {
+            labels: vec![],
+            angles: vec![],
+            links: vec![],
+        };
+        for q in 0..n {
+            if diff & (1u64 << (n - 1 - q)) != 0 {
+                let mut label = vec![b'I'; n];
+                label[q] = b'X';
+                circuit
+                    .labels
+                    .push(String::from_utf8(label).expect("ASCII Pauli label"));
+                circuit.angles.push(std::f64::consts::FRAC_PI_2);
+                circuit.links.push((0, 0.0));
+            }
+        }
+        let ansatz = Self::circuit(problem, indices, parameters)?;
+        circuit.labels.extend(ansatz.labels);
+        circuit.angles.extend(ansatz.angles);
+        circuit.links.extend(ansatz.links);
+        Ok(circuit)
+    }
     /// Send `requests` to the executor in one call and check its answer. After a stop the
     /// executor is never called again.
     fn call<T: Scalar>(
@@ -509,26 +541,8 @@ impl<T: Scalar> Execution<T> for CircuitExecution<'_> {
         parameters: &[T],
         gradients: bool,
     ) -> Result<evolution::Evaluation<T>> {
-        let mut circuit = Self::circuit(problem, indices, parameters)?;
-        let energy = self.energy(problem, &circuit)?;
-        let mut gradient = vec![0.; parameters.len()];
-        if gradients {
-            for k in 0..circuit.angles.len() {
-                let original = circuit.angles[k];
-                circuit.angles[k] = original + std::f64::consts::FRAC_PI_4;
-                let plus = self.energy(problem, &circuit)?;
-                circuit.angles[k] = original - std::f64::consts::FRAC_PI_4;
-                let minus = self.energy(problem, &circuit)?;
-                circuit.angles[k] = original;
-                let (index, scale) = circuit.links[k];
-                gradient[index] += scale * (plus - minus);
-            }
-        }
-        Ok(evolution::Evaluation {
-            energy: T::constant(energy),
-            gradient: gradient.into_iter().map(T::constant).collect(),
-            state: problem.result_state(indices, parameters, true)?,
-        })
+        let circuit = Self::circuit(problem, indices, parameters)?;
+        self.evaluate_circuit(problem, circuit, indices, parameters, gradients)
     }
     /// `<[H, A_k]>` for every pool generator, measured on the circuit in one call. The
     /// commutators are formed in bounded batches, twice: first for their distinct Pauli strings
@@ -541,6 +555,67 @@ impl<T: Scalar> Execution<T> for CircuitExecution<'_> {
         parameters: &[T],
     ) -> Result<Vec<T>> {
         let circuit = Self::circuit(problem, indices, parameters)?;
+        self.pool_gradients_circuit(problem, &circuit)
+    }
+    fn evaluate_row(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        ref_row: usize,
+        indices: &[usize],
+        parameters: &[T],
+        gradients: bool,
+    ) -> Result<evolution::Evaluation<T>> {
+        let circuit = Self::circuit_from_row(problem, ref_row, indices, parameters)?;
+        self.evaluate_circuit(problem, circuit, indices, parameters, gradients)
+    }
+    fn pool_gradients_row(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        ref_row: usize,
+        indices: &[usize],
+        parameters: &[T],
+    ) -> Result<Vec<T>> {
+        let circuit = Self::circuit_from_row(problem, ref_row, indices, parameters)?;
+        self.pool_gradients_circuit(problem, &circuit)
+    }
+}
+impl CircuitExecution<'_> {
+    fn evaluate_circuit<T: Scalar>(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        mut circuit: Circuit,
+        indices: &[usize],
+        parameters: &[T],
+        gradients: bool,
+    ) -> Result<evolution::Evaluation<T>> {
+        let energy = self.energy(problem, &circuit)?;
+        let mut gradient = vec![0.; parameters.len()];
+        if gradients {
+            for k in 0..circuit.angles.len() {
+                let (index, scale) = circuit.links[k];
+                if scale == 0.0 {
+                    continue;
+                }
+                let original = circuit.angles[k];
+                circuit.angles[k] = original + std::f64::consts::FRAC_PI_4;
+                let plus = self.energy(problem, &circuit)?;
+                circuit.angles[k] = original - std::f64::consts::FRAC_PI_4;
+                let minus = self.energy(problem, &circuit)?;
+                circuit.angles[k] = original;
+                gradient[index] += scale * (plus - minus);
+            }
+        }
+        Ok(evolution::Evaluation {
+            energy: T::constant(energy),
+            gradient: gradient.into_iter().map(T::constant).collect(),
+            state: problem.result_state(indices, parameters, true)?,
+        })
+    }
+    fn pool_gradients_circuit<T: Scalar>(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        circuit: &Circuit,
+    ) -> Result<Vec<T>> {
         let bound = self
             .batch_bytes
             .unwrap_or_else(|| pool_measurement::batch_bytes(&problem.context));

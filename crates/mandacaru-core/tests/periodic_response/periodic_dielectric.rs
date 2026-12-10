@@ -1036,3 +1036,40 @@ fn adiabatic_kernel_matches_real_time_in_the_weak_kick_limit() {
         "lda adiabatic dielectric vs RT mismatch: {worst:e}"
     );
 }
+
+#[test]
+fn hse06_dielectric_and_velocity_commutator_satisfy_sum_rule_and_fd_parity() {
+    let mut cell = lih("pbe-sr");
+    cell.functional = "hse06";
+    cell.mesh = [4, 1, 1];
+    let solved = solve(&cell);
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([4, 1, 1], [0.; 3]).unwrap();
+
+    // 1. Dielectric tensor matches closed-form band sum (f-sum consistency).
+    let frequencies = vec![0.05, 0.2, 0.5];
+    let out = dielectric(
+        &sampler,
+        &mesh,
+        &Request::new(frequencies.clone(), 0.05, Kernel::Independent),
+    )
+    .unwrap();
+    for (omega, tensor) in frequencies.iter().zip(&out.tensor) {
+        let expected = closed_form(&sampler, &mesh, C64::new(*omega, 0.05));
+        for a in 0..3 {
+            for b in 0..3 {
+                let err = (tensor[a][b] - expected[a][b]).norm();
+                assert!(err < 1e-11, "HSE06 dielectric mismatch: {err:e}");
+            }
+        }
+    }
+
+    // 2. First moment (f-sum rule): `out.sum_rule[0][0]` matches `N_dia` from `transitions`.
+    let stars = Stars::whole(&mesh).unwrap();
+    let n_dia = transitions(&sampler, &stars, axis(0))
+        .unwrap()
+        .diamagnetic(sampler.channels())
+        .total;
+    let fsum_err = (out.sum_rule[0][0] - n_dia).abs();
+    assert!(fsum_err < 1e-10, "HSE06 f-sum rule miss: {fsum_err:e}");
+}

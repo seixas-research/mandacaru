@@ -78,9 +78,9 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     extra = {g["symbol"] for g in (ghosts_opt or ()) if isinstance(g, dict)}
     load = get_upaw if family.name == "upaw-lcao" else get_paw
     unique_species = sorted(set(symbols) | extra)
-    datasets = [load(s, options.get("paw_dataset"), xc=driver.xc) for s in unique_species]
+    datasets = [load(s, options.get("paw_dataset"), xc="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc) for s in unique_species]
     from ..models.datasets import _warn_functional_mismatch
-    _warn_functional_mismatch(datasets, driver.xc)
+    _warn_functional_mismatch(datasets, "hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc)
 
     atoms_spec = []
     scaled = _native.fractional_coordinates(
@@ -108,7 +108,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
         # The Rust setup reduces the mesh itself: by the operations that keep it, then time
         # reversal; a magnetic crystal by the operations that keep its moments (its magnetic
         # group, for a spinor one). A hybrid too, when they beat time reversal.
-        'mesh': {'size': list(map(int, size)), 'gamma': bool(gamma)}, 'functional': driver.xc,
+        'mesh': {'size': list(map(int, size)), 'gamma': bool(gamma)}, 'functional': "hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc,
         'precision': driver._precision, 'basis_size': basis_size, 'spinor': spinor,
         'spin': driver._unrestricted, 'symmetry': driver._periodic_symmetry,
         'charge': float(getattr(driver, "_charge", 0.0)),
@@ -117,16 +117,17 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     }
     from .basis_recipe import element_recipe
     cutoff = _filter_wavevector(options)
-    recipe_cutoff = None if options.get("filter_cutoff") is False else (
-        "auto" if cutoff is None else float(cutoff))
+    recipe_cutoff = None if options.get("filter_cutoff") is False else ("auto" if cutoff is None else float(cutoff))
     request["recipes"] = {symbol: element_recipe(family, options, symbol, recipe_cutoff)
                           for symbol in unique_species}
-    if cutoff is not None:
-        request["filter_cutoff"] = float(cutoff)
+    if cutoff is not None: request["filter_cutoff"] = float(cutoff)
     if (width := ion_width(g)) is not None:
         request["sigma"] = float(width)
     if (hubbard_u := getattr(driver, "_hubbard_u", None)) is not None:
         request["hubbard_u"] = json.loads(hubbard_u) if isinstance(hubbard_u, str) else hubbard_u
+    if (s := getattr(driver, "_solvent_options", None)): request.update({("temperature" if k == "electrolyte_temperature" else k): v for k, v in s.items()})
+    if (ef := getattr(driver, "_electric_field_options", None)): request.update(ef)
     if ghosts_opt is not None:
         request["ghosts"] = [{"species": unique_species.index(g["symbol"]), "symbol": g["symbol"], "fractional": [float(x) for x in g["fractional"]]} if isinstance(g, dict) else int(g) for g in ghosts_opt]
+    driver._basis_report = dict(confinement={}, polarization={}, diffuse={}, options=options, cutoff=cutoff, species=dict(zip(unique_species, datasets)))
     return request, dataset_paths

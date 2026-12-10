@@ -58,8 +58,7 @@ def test_vdw_transforms_functional():
     assert Mandacaru(method="dft", xc="pbe", vdw="MBD").vdw == "mbd"
     with pytest.raises(ValueError, match="cannot combine vdw='mbd' with an rvv10 functional"):
         Mandacaru(method="dft", xc="pbe+rvv10", vdw="mbd")
-    with pytest.raises(NotImplementedError, match="not parametrized"):
-        Mandacaru(method="dft", xc="r2scan", vdw="mbd")
+    assert Mandacaru(method="dft", xc="r2scan", vdw="mbd").vdw == "mbd"
     assert Mandacaru(method="dft", xc="r2scan", vdw="mbd", mbd_beta=0.85).vdw == "mbd"
     with pytest.raises(ValueError, match="mbd_expansion must be an integer between 2 and 6"):
         Mandacaru(method="dft", xc="pbe", vdw="mbd", mbd_expansion=7)
@@ -67,7 +66,7 @@ def test_vdw_transforms_functional():
         Mandacaru(method="rhf", mbd_beta=0.83)
 
 
-@pytest.mark.parametrize("functional", _native.FUNCTIONALS)
+@pytest.mark.parametrize("functional", [f for f in _native.FUNCTIONALS if f not in ("b2plyp", "pbe0-dh", "hse06-dh")])
 def test_scf_retains_no_dense_hamiltonian_until_explicit_request(functional):
     with Mandacaru(
         method="dft", xc=functional, grid_spacing=0.5, parallelization={"threads": 1}
@@ -400,19 +399,18 @@ class TestParallelization:
         with pytest.raises(error):
             Mandacaru(method="dft", parallelization=layout)
 
-    @pytest.mark.parametrize("method", ["rhf", "vqe", "adapt-vqe"])
+    @pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])
     @pytest.mark.parametrize("level", ["kpts", "bands"])
     def test_a_method_without_k_points_takes_threads_only(self, method, level):
         with pytest.raises(ValueError, match="method='dft'"):
             Mandacaru(method=method, parallelization={level: 2})
         Mandacaru(method=method, parallelization={"threads": 2}).close()
 
-    def test_bands_need_a_hybrid(self):
-        with pytest.raises(ValueError, match="hybrid"):
-            Mandacaru(method="dft", xc="pbe", parallelization={"bands": 2})
-        calc = Mandacaru(method="dft", xc="hse06", parallelization={"bands": 2, "threads": 2})
-        assert calc.context.parallelization == {"kpts": 1, "bands": 2, "threads": 2}
-        calc.close()
+    def test_bands_work_outside_and_inside_hybrid(self):
+        for xc in ("pbe", "hse06"):
+            calc = Mandacaru(method="dft", xc=xc, parallelization={"bands": 2, "threads": 2})
+            assert calc.context.parallelization == {"kpts": 1, "bands": 2, "threads": 2}
+            calc.close()
 
     @pytest.mark.parametrize("layout, xc", [({"kpts": 2}, "lda"), ({"bands": 2}, "hse06")])
     def test_k_point_and_band_groups_on_a_molecule_are_refused(self, layout, xc):

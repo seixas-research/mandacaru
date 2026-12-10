@@ -51,6 +51,7 @@ pub struct Polarizability<R: Erfc = f64> {
     degeneracy: R,
     /// `kpoints * cell_volume`.
     norm: R,
+    omega_imag: f64,
     vectors: usize,
     count: usize,
     densities: Buffer<Complex<R>>,
@@ -68,6 +69,15 @@ pub struct ScreenedInteraction<R: Erfc = f64> {
 }
 impl<R: Erfc> Polarizability<R> {
     pub fn new(ctx: &Context, vectors: usize, options: Options) -> Result<Self> {
+        Self::new_at(ctx, vectors, options, 0.0)
+    }
+
+    pub fn new_at(
+        ctx: &Context,
+        vectors: usize,
+        options: Options,
+        omega_imag: f64,
+    ) -> Result<Self> {
         if vectors == 0
             || options.kpoints == 0
             || !options.cell_volume.is_finite()
@@ -77,8 +87,11 @@ impl<R: Erfc> Polarizability<R> {
             || options.width <= 0.
             || !options.degeneracy.is_finite()
             || options.degeneracy <= 0.
+            || !omega_imag.is_finite()
         {
-            return Err(invalid("invalid static response dimensions or occupations"));
+            return Err(invalid(
+                "invalid response dimensions, frequency, or occupations",
+            ));
         }
         let batch = 128;
         Ok(Self {
@@ -87,6 +100,7 @@ impl<R: Erfc> Polarizability<R> {
             width: R::constant(options.width),
             degeneracy: R::constant(options.degeneracy),
             norm: R::constant(options.kpoints as f64 * options.cell_volume),
+            omega_imag,
             options,
             vectors,
             count: 0,
@@ -120,7 +134,16 @@ impl<R: Erfc> Polarizability<R> {
         let options = &self.options;
         let delta = first.energy - second.energy;
         let half = R::constant(0.5);
-        let mut weight = if delta.mag() < raised_tolerance::<R>(1e-9, DEGENERATE_UNITS) {
+        let mut weight = if self.omega_imag != 0.0 {
+            let f1 = options
+                .smearing
+                .occupation((first.energy - self.fermi) / self.width);
+            let f2 = options
+                .smearing
+                .occupation((second.energy - self.fermi) / self.width);
+            let w2 = R::constant(self.omega_imag * self.omega_imag);
+            self.degeneracy * (f1 - f2) * delta / (delta * delta + w2)
+        } else if delta.mag() < raised_tolerance::<R>(1e-9, DEGENERATE_UNITS) {
             self.degeneracy
                 * options
                     .smearing
@@ -276,6 +299,28 @@ pub fn dyson<R: Erfc>(
     chi: &DMatrix<Complex<R>>,
     wavevectors: &[[f64; 3]],
 ) -> Result<ScreenedInteraction<R>> {
+    let coulomb: Vec<R> = wavevectors
+        .iter()
+        .map(|v| {
+            let q2 = v.iter().map(|x| x * x).sum::<f64>();
+            R::constant(if q2 < 1e-14 {
+                0.
+            } else {
+                (4. * PI / q2).sqrt()
+            })
+        })
+        .collect();
+    dyson_with_kernel(ctx, chi, wavevectors, &coulomb)
+}
+
+/// Dyson solve with caller-supplied square-root Coulomb kernel `v^{1/2}(q + G)` (supporting
+/// 2D/0D Coulomb truncation).
+pub fn dyson_with_kernel<R: Erfc>(
+    ctx: &Context,
+    chi: &DMatrix<Complex<R>>,
+    wavevectors: &[[f64; 3]],
+    coulomb: &[R],
+) -> Result<ScreenedInteraction<R>> {
     let n = wavevectors.len();
     let larger = |a: R, b: R| if a > b { a } else { b };
     let deviation: R = if chi.shape() == (n, n) {
@@ -285,6 +330,7 @@ pub fn dyson<R: Erfc>(
     };
     if n == 0
         || chi.shape() != (n, n)
+        || coulomb.len() != n
         || wavevectors.iter().flatten().any(|v| !v.is_finite())
         || chi
             .iter()
@@ -300,17 +346,6 @@ pub fn dyson<R: Erfc>(
     let memory = ctx.reserve(product(&[n, n, complex, 2])?)?;
     let _work = ctx.reserve(product(&[n, n, complex, 10])?)?;
     ctx.run(|| {
-        let coulomb: Vec<R> = wavevectors
-            .iter()
-            .map(|v| {
-                let q2 = v.iter().map(|x| x * x).sum::<f64>();
-                R::constant(if q2 < 1e-14 {
-                    0.
-                } else {
-                    (4. * PI / q2).sqrt()
-                })
-            })
-            .collect();
         let identity =
             |i: usize, j: usize| Complex::new(if i == j { R::ONE } else { R::ZERO }, R::ZERO);
         let dielectric = DMatrix::from_fn(n, n, |i, j| {

@@ -65,6 +65,9 @@ pub struct MbdOptions {
     pub k_points: Option<Vec<MbdKPoint>>,
     /// Optional short-range screening cutoff $R_{\text{SR,cut}}$ in Ångström (default `120.0` Å).
     pub r_sr_cut_angstrom: Option<f64>,
+    /// Optional precomputed AIM parameters (e.g., from `MBD-NL` nonlocal polarizability).
+    /// When `None`, built from `volume_ratios` via [`AimParameters::from_hirshfeld`].
+    pub aim_params: Option<AimParameters>,
 }
 
 impl Default for MbdOptions {
@@ -79,6 +82,7 @@ impl Default for MbdOptions {
             kpts: None,
             k_points: None,
             r_sr_cut_angstrom: None,
+            aim_params: None,
         }
     }
 }
@@ -187,6 +191,49 @@ impl AimParameters {
         })
     }
 
+    /// Construct single-Lorentzian AIM parameters from nonlocal `MBD-NL` static polarizabilities
+    /// $\alpha_{0,p}^{\text{NL}}$ and $C_{6,p}^{\text{NL}}$ (`Hermann2020`).
+    pub fn from_nl(numbers: &[u8], alpha_0_nl: &[f64], c6_nl: &[f64]) -> Result<Self> {
+        if numbers.len() != alpha_0_nl.len() || numbers.len() != c6_nl.len() {
+            return Err(Error::Invalid(format!(
+                "MBD-NL parameter lengths ({}, {}) must match atom count ({})",
+                alpha_0_nl.len(),
+                c6_nl.len(),
+                numbers.len()
+            )));
+        }
+        let n = numbers.len();
+        let mut alpha_0 = Vec::with_capacity(n);
+        let mut c6 = Vec::with_capacity(n);
+        let mut r_vdw = Vec::with_capacity(n);
+        let mut omega = Vec::with_capacity(n);
+        for (&z, (&a0, &c6_val)) in numbers.iter().zip(alpha_0_nl.iter().zip(c6_nl.iter())) {
+            let free = ts::free_atom_params(z)?;
+            let a0_safe = if a0.is_finite() && a0 > 1e-12 {
+                a0
+            } else {
+                free.alpha_0
+            };
+            let c6_safe = if c6_val.is_finite() && c6_val > 1e-12 {
+                c6_val
+            } else {
+                free.c6 * (a0_safe / free.alpha_0).powi(2)
+            };
+            let r_aim = free.r0_bohr * (a0_safe / free.alpha_0).cbrt();
+            let w_aim = (4.0 / 3.0) * c6_safe / (a0_safe * a0_safe);
+            alpha_0.push(a0_safe);
+            c6.push(c6_safe);
+            r_vdw.push(r_aim);
+            omega.push(w_aim);
+        }
+        Ok(Self {
+            alpha_0,
+            c6,
+            r_vdw,
+            omega,
+        })
+    }
+
     /// Number of atoms.
     #[inline]
     pub fn len(&self) -> usize {
@@ -229,8 +276,31 @@ pub fn functional_mbd_beta(xc: &str) -> Result<f64> {
             ) {
                 Err(err) => err,
                 Ok(()) => Error::Unsupported(format!(
-                "vdw='mbd' is not parametrized for functional {xc:?} without an explicit mbd_beta"
-            )),
+                    "vdw='mbd' is not parametrized for functional {xc:?} without an explicit mbd_beta"
+                )),
+            }
+        })
+}
+
+/// Look up the default `MBD-NL` range-separation parameter $\beta$ for an XC functional
+/// (`Hermann2020`).
+pub fn functional_mbd_nl_beta(xc: &str) -> Result<f64> {
+    let name = xc.to_ascii_lowercase();
+    crate::FUNCTIONALS
+        .iter()
+        .find(|f| f.name == name)
+        .and_then(|f| f.mbd_nl_beta)
+        .ok_or_else(|| {
+            match check(
+                Feature::MbdUnparametrized,
+                System::Any,
+                Property::Energy,
+                xc,
+            ) {
+                Err(err) => err,
+                Ok(()) => Error::Unsupported(format!(
+                    "vdw='mbd-nl' is not parametrized for functional {xc:?} without an explicit mbd_beta"
+                )),
             }
         })
 }
@@ -926,16 +996,28 @@ pub fn mbd_rsscs(geometry: &Geometry, functional: &str, options: &MbdOptions) ->
         });
     }
 
-    let default_vr;
-    let volume_ratios: &[f64] = match &options.volume_ratios {
-        Some(vr) => vr.as_slice(),
+    let aim = match options.aim_params.clone() {
+        Some(aim) => {
+            if aim.len() != n {
+                return Err(Error::Invalid(format!(
+                    "aim_params length ({}) does not match atom count ({n})",
+                    aim.len()
+                )));
+            }
+            aim
+        }
         None => {
-            default_vr = vec![1.0; n];
-            &default_vr
+            let default_vr;
+            let volume_ratios: &[f64] = match &options.volume_ratios {
+                Some(vr) => vr.as_slice(),
+                None => {
+                    default_vr = vec![1.0; n];
+                    &default_vr
+                }
+            };
+            AimParameters::from_hirshfeld(numbers, volume_ratios)?
         }
     };
-
-    let aim = AimParameters::from_hirshfeld(numbers, volume_ratios)?;
     let freq_grid = FrequencyGrid::new(options.n_freq)?;
     let need_grad = options.gradients;
 

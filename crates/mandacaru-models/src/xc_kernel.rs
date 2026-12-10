@@ -502,12 +502,17 @@ pub fn second_change_meta_relativistic<R: GridReal>(
         let mut sigma = [[R::ZERO; 3]; 3];
         for a in 0..3 {
             let u = [gradients[a * n + k], gradient[a * n + k], R::ZERO];
-            let d = [gradients[(3 + a) * n + k], gradient[(3 + a) * n + k], R::ZERO];
+            let d = [
+                gradients[(3 + a) * n + k],
+                gradient[(3 + a) * n + k],
+                R::ZERO,
+            ];
             sigma[0] = series_add(sigma[0], series_mul(u, u));
             sigma[1] = series_add(sigma[1], series_mul(u, d));
             sigma[2] = series_add(sigma[2], series_mul(d, d));
         }
-        let line = |base: &[R], change: &[R], s: usize| [base[s * n + k], change[s * n + k], R::ZERO];
+        let line =
+            |base: &[R], change: &[R], s: usize| [base[s * n + k], change[s * n + k], R::ZERO];
         let p = R::point_curve_meta(
             [
                 line(densities, density, 0),

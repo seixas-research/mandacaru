@@ -122,5 +122,9 @@ pub(crate) fn partial_charges_dict<'py>(
     dict.set_item("grid_electrons", out.grid_electrons)?;
     dict.set_item("augmentation", array(py, &[n], out.augmentation)?)?;
     dict.set_item("interpolated", out.interpolated)?;
+    match out.magnetic_moments {
+        Some(m) => dict.set_item("magnetic_moments", array(py, &[n], m)?)?,
+        None => dict.set_item("magnetic_moments", py.None())?,
+    }
     Ok(dict)
 }

@@ -79,7 +79,19 @@ pub fn reduced_mesh<R: Real>(c: &Crystal<R>) -> std::result::Result<(), String> 
                 .and_then(|o| o.anti_unitary.as_ref())
                 .is_some_and(|f| f.len() == c.permutations.len() && !c.permutations.is_empty())
     });
-    if c.spinor && !c.time_reversal && !has_magnetic_group {
+    let has_spatial_group = c.description.as_ref().is_some_and(|d| {
+        d.point_group.is_some()
+            && d.operations.as_ref().is_some_and(|o| {
+                o.rotations.len() == c.permutations.len() && !c.permutations.is_empty()
+            })
+    });
+    let needs_magnetic_group =
+        c.hubbard.is_some() || super::is_hybrid(&request(c)).unwrap_or(false);
+    if c.spinor
+        && !c.time_reversal
+        && !has_magnetic_group
+        && (needs_magnetic_group || !has_spatial_group)
+    {
         return Err(
             "a spin-orbit crystal on a k mesh reduced by space-group symmetry (it is magnetic: \
                     its magnetization would need the spin rotation of every operation; use \
@@ -270,6 +282,11 @@ pub(crate) fn output_fields_on<R: PeriodicReal>(
 where
     Complex<R>: Scalar,
 {
+    if c.solvent.is_some() {
+        return Err(crate::Error::Unsupported(
+            "analytical forces and stress with implicit solvation are not yet implemented; use single-point calculations".into(),
+        ));
+    }
     R::output_fields_on(c, ranks, densities, q)
 }
 

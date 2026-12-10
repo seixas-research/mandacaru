@@ -537,21 +537,51 @@ impl PyContext {
             .transpose()?
             .unwrap_or(15);
 
-        let volume_ratios: Option<Vec<f64>> = match opt("volume_ratios")? {
-            Some(v) => Some(v.extract()?),
-            None => match periodic {
-                Some(per) => Some(
-                    per.hirshfeld_volume_ratios(py, None, None, None)?
-                        .to_vec()?,
-                ),
+        let method: String = opt("method")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or_else(|| "mbd".to_string());
+        let is_nl = method == "mbd-nl";
+        let resolved_beta = match beta {
+            Some(b) => Some(b),
+            None if is_nl => {
+                Some(mandacaru_models::mbd::functional_mbd_nl_beta(functional).map_err(error)?)
+            }
+            None => None,
+        };
+
+        let explicit_vr: Option<Vec<f64>> =
+            opt("volume_ratios")?.map(|v| v.extract()).transpose()?;
+        let aim_params = if is_nl && explicit_vr.is_none() {
+            match periodic {
+                Some(per) => Some(per.mbd_nl_aim_parameters_rust(py, n_freq)?),
                 None => match reference {
-                    Some(mf) => Some(
-                        mf.hirshfeld_volume_ratios(py, None, None, Vec::new(), None, None)?
-                            .to_vec()?,
-                    ),
+                    Some(mf) => Some(mf.mbd_nl_aim_parameters_rust(py, n_freq)?),
                     None => None,
                 },
-            },
+            }
+        } else {
+            None
+        };
+        let volume_ratios: Option<Vec<f64>> = if aim_params.is_some() {
+            None
+        } else {
+            match explicit_vr {
+                Some(v) => Some(v),
+                None => match periodic {
+                    Some(per) => Some(
+                        per.hirshfeld_volume_ratios(py, None, None, None)?
+                            .to_vec()?,
+                    ),
+                    None => match reference {
+                        Some(mf) => Some(
+                            mf.hirshfeld_volume_ratios(py, None, None, Vec::new(), None, None)?
+                                .to_vec()?,
+                        ),
+                        None => None,
+                    },
+                },
+            }
         };
         let k_points = if geometry.inner.pbc().iter().any(|&p| p) && kpts.is_none() {
             crystal.and_then(|c| {
@@ -568,7 +598,7 @@ impl PyContext {
             None
         };
         let mbd_opts = mandacaru_models::mbd::MbdOptions {
-            beta,
+            beta: resolved_beta,
             volume_ratios: volume_ratios.clone(),
             gradients,
             expansion,
@@ -577,11 +607,19 @@ impl PyContext {
             kpts,
             k_points,
             r_sr_cut_angstrom: r_sr_cut,
+            aim_params,
         };
         let n = geometry.inner.numbers().len();
         let out = py
             .detach(|| mandacaru_models::mbd::mbd_rsscs(&geometry.inner, functional, &mbd_opts))
             .map_err(error)?;
-        crate::models::mbd_result_to_pydict(py, out, n, expansion, volume_ratios.as_deref())
+        crate::models::mbd_result_to_pydict(
+            py,
+            out,
+            n,
+            expansion,
+            volume_ratios.as_deref(),
+            &method,
+        )
     }
 }

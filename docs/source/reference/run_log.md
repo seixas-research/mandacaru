@@ -399,7 +399,6 @@ after `[ELECTRONS]`. A molecule:
     point_group: C2v
     point_group_operations: 4
     orbital_symmetry_group: C2v (operations within 0.02 bohr; keeps degenerate orbital multiplets whole in a symmetry-selected active space)
-    material_symmetry_discussion: Molecule exhibits point group C2v (4 operations); molecular orbitals and degeneracies transform under its irreducible representations.
     time_reversal: preserved (Type II nonmagnetic symmetry)
 ```
 
@@ -1429,7 +1428,6 @@ line names the method that produced them. For an all-electron DFT force:
 [FORCES]
     step: 1
     units: eV/Angstrom
-    convention: forces = -dE/dR with its mean translation removed (ASE sign)
     scheme: Analytic-Hellmann-Feynman-Pulay
     forces:
          atom symbol                x                y                z            |F|
@@ -1686,8 +1684,18 @@ converged. A log without the footer was cut off, or never closed.
 
 [RELAXATION COMPLETE]
     status: converged after 2 geometry steps (max force 0.803116, threshold 2.000000 eV/Angstrom)
+    converged: true
+    geometry_steps: 2
+    final_energy_eV: -26.8002051204
+    energy_change_eV: -0.7442000816
+    final_max_force: 0.80311623
+    final_net_force: 0.00000000
 ========================================================================
 ```
+
+`converged` is written only when the run knows the verdict (an optimizer, `fmax` or a
+status given with it). The step count, final energy, energy change and final forces are
+always those of the recorded history.
 
 The method returns `False` and writes nothing when there is no log, fewer than two
 steps (unless you pass `force=True`), or the summary was already written.

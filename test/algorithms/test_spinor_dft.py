@@ -308,21 +308,14 @@ class TestCrystalMomentVectors:
     def along_z(self):
         return _h2_crystal([1.0, 1.0], symmetry=False).get_potential_energy()
 
-    def test_all_three_components_with_the_magnetic_group_refuse_by_name(self):
-        with pytest.raises(NotImplementedError, match="symmetry=False"):
-            _h2_crystal([[1.0, 2.0, 2.0]] * 2, symmetry=True)
-
     def test_a_vector_along_z_is_the_scalar_start(self, along_z):
         atoms = _h2_crystal([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], symmetry=False)
         assert atoms.get_potential_energy() == pytest.approx(along_z, abs=1e-9)
 
-    # The magnetic group of a direction with all three components nonzero is 2 or 4 operations;
-    # with it on, the converged state sits 1.7e-6 eV above (its moment 1.999997): so that
-    # case runs with `symmetry=False` only (open: the constrained state is not the collinear one).
     @pytest.mark.parametrize(
         ("direction", "symmetry"),
         [([1.0, 0.0, 0.0], False), ([1.0, 0.0, 0.0], True), ([1.0, 1.0, 0.0], True),
-         ([0.3, 0.0, 1.0], True), ([1.0, 2.0, 2.0], False)],
+         ([0.3, 0.0, 1.0], True), ([1.0, 2.0, 2.0], False), ([1.0, 2.0, 2.0], True)],
     )
     def test_every_start_direction_reaches_the_same_state(self, along_z, direction, symmetry):
         atoms = _h2_crystal([direction, direction], symmetry=symmetry)

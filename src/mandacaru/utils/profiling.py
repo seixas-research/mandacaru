@@ -159,9 +159,8 @@ class Timings:
         ranks), which is worth stating rather than leaving to be inferred.
         """
         return {
-            "integration_backend": "Rust",
-            "parallelization": ("n/a (not recorded)" if self.parallelization is None
-                                else self.parallelization),
+            "parallelization": (
+                "n/a (not recorded)" if self.parallelization is None else self.parallelization),
             "cpu_count": cpu_count(),
             "mpi": _native.group_description(),
             "peak_memory_MiB": self.peak_memory_mb,

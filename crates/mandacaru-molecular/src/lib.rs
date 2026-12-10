@@ -18,6 +18,7 @@ pub mod irreps;
 pub mod kramers_frame;
 pub mod local_correlation;
 pub mod multipoles;
+pub mod nlo;
 pub mod observables;
 pub mod occupation;
 pub mod paw;

@@ -129,7 +129,13 @@ impl Prepared {
     ) -> Result<(Vec<Matrix>, f64, [f64; 3])> {
         self.check_densities(densities)?;
         let request = Request::new(self.direction, 1., 1., 1);
-        let mut map = CrystalMap::new(&self.crystal, &self.momenta, &request, self.direction)?;
+        let mut map = CrystalMap::new(
+            &self.crystal,
+            &self.momenta,
+            &request,
+            self.direction,
+            self.exxdiv,
+        )?;
         self.crystal.context.run(|| {
             let (matrices, energy) = map.in_field(densities, field)?;
             let paramagnetic = map.momentum(densities);
@@ -241,7 +247,13 @@ impl Prepared {
         if statics.kernel == Kernel::Independent {
             statics.kernel = Kernel::Adiabatic;
         }
-        let mut map = CrystalMap::new(&self.crystal, &self.momenta, &statics, self.direction)?;
+        let mut map = CrystalMap::new(
+            &self.crystal,
+            &self.momenta,
+            &statics,
+            self.direction,
+            self.exxdiv,
+        )?;
         if statics.kernel == Kernel::Hartree {
             self.attach_hartree_frozen(&mut map)?;
         }
@@ -378,7 +390,7 @@ impl Prepared {
         let nk = c.points.len();
         let ground_energy = self.ground_energy;
         let mut momentum_residual = self.momentum_residual;
-        let mut map = CrystalMap::new(c, &self.momenta, request, direction)?;
+        let mut map = CrystalMap::new(c, &self.momenta, request, direction, self.exxdiv)?;
         match request.kernel {
             Kernel::Independent => map.frozen = Some(self.ground.clone()),
             Kernel::Hartree => self.attach_hartree_frozen(&mut map)?,

@@ -319,7 +319,21 @@ fn mbd_analytical_forces_match_5pt_fd_within_1e5_ev_ang() {
 fn mbd_options_validation_and_beta_lookup() {
     assert!((functional_mbd_beta("pbe").unwrap() - 0.83).abs() < 1e-12);
     assert!((functional_mbd_beta("PBE").unwrap() - 0.83).abs() < 1e-12);
-    assert!(functional_mbd_beta("r2scan").is_err());
+    assert!((functional_mbd_beta("r2scan").unwrap() - 1.0).abs() < 1e-12);
+    assert!((functional_mbd_beta("pbe0").unwrap() - 0.85).abs() < 1e-12);
+    assert!((functional_mbd_beta("pbesol").unwrap() - 0.76).abs() < 1e-12);
+    assert!((functional_mbd_beta("b3lyp").unwrap() - 0.72).abs() < 1e-12);
+    assert!(functional_mbd_beta("lda").is_err());
+    assert!(functional_mbd_beta("rpbe").is_err());
+
+    use mandacaru_models::mbd::functional_mbd_nl_beta;
+    assert!((functional_mbd_nl_beta("pbe").unwrap() - 0.81).abs() < 1e-12);
+    assert!((functional_mbd_nl_beta("r2scan").unwrap() - 1.0).abs() < 1e-12);
+    assert!((functional_mbd_nl_beta("pbe0").unwrap() - 0.83).abs() < 1e-12);
+    assert!((functional_mbd_nl_beta("pbesol").unwrap() - 0.81).abs() < 1e-12);
+    assert!((functional_mbd_nl_beta("b3lyp").unwrap() - 0.84).abs() < 1e-12);
+    assert!(functional_mbd_nl_beta("lda").is_err());
+    assert!(functional_mbd_nl_beta("rpbe").is_err());
 
     let geom = Geometry::new(
         vec![18, 18],
@@ -333,7 +347,7 @@ fn mbd_options_validation_and_beta_lookup() {
     // Unparametrized functional succeeds when explicit beta is given
     let res = mbd_rsscs(
         &geom,
-        "r2scan",
+        "lda",
         &MbdOptions {
             beta: Some(0.85),
             ..Default::default()

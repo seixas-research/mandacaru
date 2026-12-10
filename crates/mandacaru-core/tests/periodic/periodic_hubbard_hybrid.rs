@@ -24,15 +24,7 @@
 //! NAME`.
 use crate::periodic_hubbard_hybrid_support;
 
-use mandacaru_math::Error;
 use periodic_hubbard_hybrid_support::{axial_cuh, context, skew_cuh, Cell, Mesh, CU_D};
-
-fn message(error: Error) -> String {
-    match error {
-        Error::Unsupported(m) => m,
-        other => panic!("expected Error::Unsupported, got {other:?}"),
-    }
-}
 
 /// `create_setup` of `cell` on HSE06 with the Cu 3d request.
 fn setup_of(cell: &Cell) -> mandacaru_math::Result<mandacaru_periodic::setup::PeriodicSetup> {
@@ -42,15 +34,8 @@ fn setup_of(cell: &Cell) -> mandacaru_math::Result<mandacaru_periodic::setup::Pe
     mandacaru_periodic::setup::parse::create_setup(&ctx, input, datasets)
 }
 
-fn names(m: &str, cause: &str) {
-    assert!(
-        m.contains("hubbard_u") && m.contains("hybrid functional 'hse06'") && m.contains(cause),
-        "{m}"
-    );
-}
-
 #[test]
-fn the_setup_takes_a_polarized_or_reduced_cell_and_refuses_a_spinor_by_name() {
+fn the_setup_takes_a_polarized_reduced_or_spinor_cell() {
     // Two spin channels, asked for or implied by a moment: the setup builds them (their SCF,
     // force and stress are `periodic_hubbard_hybrid_polarized.rs`).
     let mut cell = skew_cuh(Mesh::Gamma);
@@ -67,12 +52,9 @@ fn the_setup_takes_a_polarized_or_reduced_cell_and_refuses_a_spinor_by_name() {
     assert!(reduced.symmetry.is_some());
     cell.symmetry = false;
     assert_eq!(setup_of(&cell).unwrap().kpoints_frac.len(), 4);
-    // A spinor crystal is refused by name.
+    // A spinor crystal is also in scope.
     let mut cell = skew_cuh(Mesh::Gamma);
     cell.library = "pbe-fr";
     cell.spinor = true;
-    names(
-        &message(setup_of(&cell).err().expect("the setup must refuse")),
-        "spinor",
-    );
+    assert!(setup_of(&cell).unwrap().spinor);
 }

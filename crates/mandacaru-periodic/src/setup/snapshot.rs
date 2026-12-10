@@ -334,6 +334,8 @@ impl PeriodicSetup {
             charge,
             ghosts: vec![false; d.centers.len()],
             recipe,
+            solvent: crystal.solvent.clone(),
+            electric_field: crystal.electric_field.clone(),
         })
     }
 }

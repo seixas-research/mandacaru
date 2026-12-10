@@ -151,6 +151,125 @@ pub fn pcg<R: MolecularReal>(
     })
 }
 
+/// Preconditioned MINRES for symmetric (possibly indefinite) orbital response systems `H z = rhs`.
+/// Used when `A + B` has negative or near-zero curvature (e.g., Kramers-doublet SOC references).
+pub fn minres<R: MolecularReal>(
+    hessian: &dyn Hessian<R>,
+    rhs: &DVector<R>,
+    tolerance: R,
+    max_iterations: usize,
+) -> Result<Solve<R>> {
+    let gaps = hessian.energy_gaps();
+    if gaps.iter().any(|g| !(*g > R::ZERO)) {
+        return Err(invalid(
+            "an orbital response needs positive orbital-energy differences (an occupied level \
+             at or above a virtual one)",
+        ));
+    }
+    let scale = rhs.norm();
+    let n = rhs.len();
+    let mut x = DVector::zeros(n);
+    if scale == R::ZERO {
+        return Ok(Solve {
+            solution: x,
+            residual: R::ZERO,
+            iterations: 0,
+            converged: true,
+        });
+    }
+    let mut v_prev = DVector::zeros(n);
+    let mut v_curr = rhs.clone();
+    let mut z_curr = v_curr.component_div(&gaps);
+    let beta1_sq = v_curr.dot(&z_curr);
+    if !(beta1_sq > R::ZERO) {
+        return Ok(Solve {
+            solution: x,
+            residual: R::ZERO,
+            iterations: 0,
+            converged: true,
+        });
+    }
+    let beta1 = beta1_sq.root();
+    v_curr /= beta1;
+    z_curr /= beta1;
+    let mut w_prev = DVector::zeros(n);
+    let mut w_curr = DVector::zeros(n);
+    let (mut c_old, mut s_old) = (R::ONE, R::ZERO);
+    let (mut c_curr, mut s_curr) = (R::ONE, R::ZERO);
+    let mut beta_prev = R::ZERO;
+    let mut phi_bar = beta1;
+    let tiny = R::constant(1e-30);
+    for iteration in 1..=max_iterations {
+        let az = hessian.apply(&z_curr)?;
+        let alpha = z_curr.dot(&az);
+        let mut v_next = &az - &v_curr * alpha - &v_prev * beta_prev;
+        let z_next_unnorm = v_next.component_div(&gaps);
+        let beta_next_sq = v_next.dot(&z_next_unnorm);
+        let beta_next = if beta_next_sq > R::ZERO {
+            beta_next_sq.root()
+        } else {
+            R::ZERO
+        };
+        let eps = s_old * beta_prev;
+        let delta_tilde = c_old * beta_prev;
+        let delta = c_curr * delta_tilde + s_curr * alpha;
+        let gamma_bar = -s_curr * delta_tilde + c_curr * alpha;
+        let gamma = (gamma_bar * gamma_bar + beta_next * beta_next).root();
+        if gamma <= tiny {
+            let r_true = (rhs - hessian.apply(&x)?).norm();
+            let residual = r_true / scale;
+            return Ok(Solve {
+                solution: x,
+                residual,
+                iterations: iteration,
+                converged: r_true <= tolerance * scale,
+            });
+        }
+        let c_next = gamma_bar / gamma;
+        let s_next = beta_next / gamma;
+        let phi = c_next * phi_bar;
+        phi_bar = -s_next * phi_bar;
+        let w_next = (&z_curr - &w_curr * delta - &w_prev * eps) / gamma;
+        x += &w_next * phi;
+        if phi_bar.mag() <= tolerance * beta1 || iteration % 25 == 0 || iteration == max_iterations
+        {
+            let r_true = (rhs - hessian.apply(&x)?).norm();
+            let residual = r_true / scale;
+            if r_true <= tolerance * scale {
+                return Ok(Solve {
+                    solution: x,
+                    residual,
+                    iterations: iteration,
+                    converged: true,
+                });
+            }
+        }
+        if beta_next <= tiny {
+            break;
+        }
+        v_next /= beta_next;
+        let z_next = z_next_unnorm / beta_next;
+        v_prev = v_curr;
+        v_curr = v_next;
+        z_curr = z_next;
+        w_prev = w_curr;
+        w_curr = w_next;
+        c_old = c_curr;
+        s_old = s_curr;
+        c_curr = c_next;
+        s_curr = s_next;
+        beta_prev = beta_next;
+    }
+    let r_true = (rhs - hessian.apply(&x)?).norm();
+    let residual = r_true / scale;
+    Ok(Solve {
+        solution: x,
+        residual,
+        iterations: max_iterations,
+        converged: r_true <= tolerance * scale,
+    })
+}
+
 /// Preconditioned conjugate gradients ([`pcg`] to `1e-14` relative, no lower than the rounding of
 /// `R` allows), the true residual checked against `1e-11` of the right-hand side (the same).
 pub fn conjugate_gradients<R: MolecularReal>(

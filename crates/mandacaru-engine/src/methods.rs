@@ -97,9 +97,9 @@ const fn quantum(
 
 /// Every method, in the order the interface lists them.
 pub const METHODS: &[Capability] = &[
-    classical("rhf", false),
-    classical("uhf", false),
-    classical("ghf", false),
+    classical("rhf", true),
+    classical("uhf", true),
+    classical("ghf", true),
     classical("dft", true),
     quantum("vqe", true, "fermionic", "single", "vqe", false),
     quantum("adapt-vqe", true, "ceo", "single", "adapt", false),

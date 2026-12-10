@@ -111,6 +111,9 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// Why the degenerate clusters of `model_orbitals` could not be put into a deterministic
     /// frame ([`super::frame`]); a model or active space built on them refuses.
     pub(super) frame_error: Option<String>,
+    /// Whether `model_orbitals` was put into the point-group-adapted frame rather than the
+    /// lab-frame operator gauge (analytic frame response is unavailable for adapted frames).
+    pub(super) frame_adapted: bool,
     model: Mutex<Option<Arc<Model<R>>>>,
     pub kramers_pairing: R,
     pub functional: Option<String>,
@@ -1132,6 +1135,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             natural_occupations,
             model_orbitals,
             frame_error: None,
+            frame_adapted: false,
             model: Mutex::new(None),
             kramers_pairing,
             functional: xc.map(|v| v.0.to_string()),
@@ -1325,6 +1329,7 @@ impl<R: MolecularReal> MeanField<R> {
             integrals.nuclear_for(self.particles[0] + self.particles[1]),
             self.method == SpinRep::Spinor,
         )?;
+        model.frame_adapted = self.frame_adapted;
         model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         Ok(model)
     }

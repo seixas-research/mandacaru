@@ -70,15 +70,14 @@ _TROTTER_KEYS = ("Trotter1959",)
 #: hole screened and partly replaced by exact exchange, which a PAW sphere
 #: corrects at its one-center terms.
 _XC_KEYS = {
-    "lda": ("PerdewZunger1981",),
-    "pbe": ("PBE1996", "PerdewWang1992"),
-    "r2scan": ("Furness2020",),
-    "hse06": ("PBE1996", "PerdewWang1992", "Heyd2003", "Krukau2006",
-              "Paier2005"),
-    "pbe+rvv10": ("PBE1996", "PerdewWang1992", "Vydrov2010", "Sabatini2013",
-                  "RomanPerez2009"),
-    "r2scan+rvv10": ("Furness2020", "Ning2022", "Vydrov2010", "Sabatini2013",
-                     "RomanPerez2009"),
+    "lda": ("PerdewZunger1981",), "pbe": ("PBE1996", "PerdewWang1992"),
+    "rpbe": ("Hammer1999", "PerdewWang1992"), "pbesol": ("Perdew2008", "PerdewWang1992"),
+    "r2scan": ("Furness2020",), "pbe0": ("Adamo1999", "PBE1996", "PerdewWang1992"),
+    "hse06": ("PBE1996", "PerdewWang1992", "Heyd2003", "Krukau2006", "Paier2005"),
+    "b3lyp": ("Becke1988", "Lee1988", "Vosko1980", "Stephens1994"),
+    "b2plyp": ("Grimme2006DH", "Becke1988", "Lee1988"), "pbe0-dh": ("Bremond2011", "PBE1996", "PerdewWang1992"), "hse06-dh": ("Bremond2011", "Heyd2003", "Krukau2006", "PBE1996"),
+    "pbe+rvv10": ("PBE1996", "PerdewWang1992", "Vydrov2010", "Sabatini2013", "RomanPerez2009"),
+    "r2scan+rvv10": ("Furness2020", "Ning2022", "Vydrov2010", "Sabatini2013", "RomanPerez2009"),
 }
 
 #: ``vdw=`` correction that is not a functional of its own (``"rvv10"`` is the
@@ -86,6 +85,7 @@ _XC_KEYS = {
 _VDW_KEYS = {
     "ts": ("Tkatchenko2009", "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006", "Hirshfeld1977"),
     "mbd": ("Tkatchenko2012", "Ambrosetti2014", "Bucko2016", "Gould2016", "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006", "Hirshfeld1977"),
+    "mbd-nl": ("Hermann2020", "Tkatchenko2012", "Ambrosetti2014", "Bucko2016", "Gould2016", "ChuDalgarno2004", "Ruiz2012", "GouldBucko2016", "Grimme2006", "Hirshfeld1977"),
 }
 
 #: Occupation smearing of a crystal (``smearing=``).  Every method is a free

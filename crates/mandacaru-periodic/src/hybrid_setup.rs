@@ -295,4 +295,23 @@ impl<R: PeriodicReal> Crystal<R> {
             Some(&augmentation),
         )
     }
+
+    /// Exact-exchange velocity commutator `i [V_x, r]` (grid + compensation) and the scaled
+    /// one-center operator (`-fraction * O^{1c}`) at `point`.
+    pub fn hybrid_exchange_velocity_at_k<M: MatrixSource<R>>(
+        &self,
+        matrices: &[M],
+        point: &KPoint<R>,
+        spin: usize,
+    ) -> Result<([DMatrix<Complex<R>>; 3], Option<DMatrix<Complex<R>>>)> {
+        let augmentation = self.spheres()?.augmentation(self)?;
+        crate::screened_exchange::exchange_velocity_at_k_with(
+            self,
+            matrices,
+            point,
+            spin,
+            Screening::of(self)?,
+            Some(&augmentation),
+        )
+    }
 }

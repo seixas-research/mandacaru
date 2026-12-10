@@ -143,9 +143,6 @@ def check_derivatives(calculation, properties):
                 "its energies); a circuit run (shots, a device, execute_circuits) has none")
         supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model), ("load_hamiltonian", calculation._load_hamiltonian))
         calculation._session.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
-    elif ("forces" in properties or "stress" in properties) and calculation._basis_spec is None and calculation._execute_circuits and calculation._crystal_orbitals == "k-space":
-        raise NotImplementedError("measured device derivatives on a PAW-LCAO supercell use real supercell orbitals "
-                                  "rather than complex Bloch orbitals: pass crystal_orbitals='real-space'")
 
 
 def supercell(calculation):

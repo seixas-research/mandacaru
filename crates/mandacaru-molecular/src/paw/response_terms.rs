@@ -136,7 +136,10 @@ impl Setup {
         use mandacaru_math::radial::gradient;
         use mandacaru_models::Semilocal;
         let kind = mandacaru_models::functional(functional)?.semilocal;
-        if kind == Semilocal::Hse06 {
+        if mandacaru_models::functional(functional)?
+            .screened_exchange
+            .is_some()
+        {
             return Err(mandacaru_math::Error::Unsupported(format!(
                 "the one-center exchange-correlation kernel is built for lda, pbe, and r2scan, not {functional}"
             )));

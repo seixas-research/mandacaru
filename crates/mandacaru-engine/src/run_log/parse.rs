@@ -97,6 +97,9 @@ fn section_name(marker: &str) -> Option<&'static str> {
         "[EXCITED STATES]" => Some("excited_states"),
         "[REAL TIME]" => Some("real_time"),
         "[DIELECTRIC FUNCTION]" => Some("dielectric_function"),
+        "[SECOND-HARMONIC GENERATION]" => Some("second_harmonic_generation"),
+        "[HYPERPOLARIZABILITY]" => Some("hyperpolarizability"),
+        "[G0W0 QUASIPARTICLE ENERGIES]" => Some("g0w0_quasiparticle_energies"),
         "[GEOMETRY OPTIMIZATION SUMMARY]" => Some("optimization"),
         "[RELAXATION COMPLETE]" => Some("completion"),
         _ => None,
@@ -298,6 +301,9 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     | "gradient_measurement"
                     | "real_time"
                     | "dielectric_function"
+                    | "second_harmonic_generation"
+                    | "hyperpolarizability"
+                    | "g0w0_quasiparticle_energies"
                     | "hubbard_response" => {
                         map_set(step, sec, LogValue::Map(Vec::new()));
                     }
@@ -362,6 +368,23 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                                 ),
                             ];
                             map_get_or_insert_list(block, tbl).push(LogValue::Map(row));
+                        } else if tbl == "cell_vectors"
+                            && (stripped.starts_with("a1 =")
+                                || stripped.starts_with("a2 =")
+                                || stripped.starts_with("a3 ="))
+                        {
+                            if let Some((_, vec_str)) = stripped.split_once('=') {
+                                let coords: Vec<LogValue> = vec_str
+                                    .trim_matches(|c: char| {
+                                        c.is_whitespace() || c == '[' || c == ']'
+                                    })
+                                    .split_whitespace()
+                                    .map(|tok| {
+                                        parse_number(tok).map_or(LogValue::None, LogValue::Float)
+                                    })
+                                    .collect();
+                                map_get_or_insert_list(block, tbl).push(LogValue::List(coords));
+                            }
                         } else if !fields.is_empty() {
                             let mut row = vec![LogValue::Str(fields[0].to_string())];
                             for f in fields.iter().skip(1).take(3) {
@@ -372,6 +395,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     } else if let Some((k, v)) = stripped.split_once(':') {
                         let (k, v) = (k.trim(), v.trim());
                         let val = match parse_number(v) {
+                            None if v == "true" || v == "false" => LogValue::Bool(v == "true"),
                             None => LogValue::Str(v.to_string()),
                             Some(n) if k == "geometry_steps" => LogValue::Int(n as i64),
                             Some(n) => LogValue::Float(n),
@@ -381,6 +405,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                 } else if let Some((k, v)) = stripped.split_once(':') {
                     let (k, v) = (k.trim(), v.trim());
                     let val = match parse_number(v) {
+                        None if v == "true" || v == "false" => LogValue::Bool(v == "true"),
                         None => LogValue::Str(v.to_string()),
                         Some(n) if k == "geometry_steps" => LogValue::Int(n as i64),
                         Some(n) => LogValue::Float(n),
@@ -494,6 +519,9 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             | "gradient_measurement"
             | "real_time"
             | "dielectric_function"
+            | "second_harmonic_generation"
+            | "hyperpolarizability"
+            | "g0w0_quasiparticle_energies"
             | "hubbard_response" => {
                 if let Some((k, v)) = stripped.split_once(':') {
                     let key = k.trim();

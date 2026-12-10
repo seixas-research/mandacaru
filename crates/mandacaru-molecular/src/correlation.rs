@@ -986,3 +986,166 @@ pub fn spinor_natural_orbitals<R: MolecularReal>(
         })
     })
 }
+
+/// Post-SCF MP2 correlation energy breakdown for double-hybrid DFT, separated into
+/// opposite-spin (`os_energy`) and same-spin (`ss_energy`) components.
+#[derive(Debug, Clone, Copy)]
+pub struct DoubleHybridMp2<R: MolecularReal = f64> {
+    pub correlation_energy: R,
+    pub os_energy: R,
+    pub ss_energy: R,
+}
+
+/// Evaluate post-SCF MP2 correlation energy ($E_c^{\text{MP2}} = E_c^{\text{OS}} + E_c^{\text{SS}}$)
+/// directly from converged Kohn–Sham orbitals and eigenvalues over the full virtual space.
+///
+/// Supports closed-shell (`SpinRep::Restricted`) and open-shell (`SpinRep::Unrestricted`)
+/// molecular references with PAW frozen-core handling via [`super::MolecularIntegrals::require_hartree_fock_core`].
+pub fn kohn_sham_mp2<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+) -> Result<DoubleHybridMp2<R>> {
+    use mandacaru_models::spin::SpinRep;
+
+    integrals.require_hartree_fock_core()?;
+    let ctx = &integrals.context;
+    let m = integrals.m();
+    let shift = R::constant(integrals.exchange_madelung()?);
+    let smallest = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
+    let eri = R::whole_eri(integrals)?;
+
+    ctx.run(|| match reference.method {
+        SpinRep::Restricted => {
+            let o = reference.particles[0];
+            if o == 0 || o >= m {
+                return Ok(DoubleHybridMp2 {
+                    correlation_energy: R::ZERO,
+                    os_energy: R::ZERO,
+                    ss_energy: R::ZERO,
+                });
+            }
+            let v = m - o;
+            let coeffs = &reference.coefficients[0];
+            let c_occ = coeffs.columns(0, o).into_owned();
+            let c_vir = coeffs.columns(o, v).into_owned();
+            let eps = denominator_levels(&reference.energies[0], o, shift);
+            let g = super::transform::four(ctx, &eri, [&c_occ, &c_occ, &c_vir, &c_vir])?;
+            real(g.as_slice())?;
+            let gs = g.as_slice();
+            let idx = |i: usize, j: usize, a: usize, b: usize| ((i * o + j) * v + a) * v + b;
+            let mut os = R::ZERO;
+            let mut ss = R::ZERO;
+            for i in 0..o {
+                for j in 0..o {
+                    for a in 0..v {
+                        for b in 0..v {
+                            let denom = eps[i] + eps[j] - eps[o + a] - eps[o + b];
+                            if !denom.is_finite_value() || denom.mag() < smallest {
+                                return Err(invalid(
+                                    "double-hybrid MP2 denominator is below 1e-6 Ha or overflows",
+                                ));
+                            }
+                            let g_ijab = gs[idx(i, j, a, b)].re;
+                            let g_ijba = gs[idx(i, j, b, a)].re;
+                            os += (g_ijab * g_ijab) / denom;
+                            ss += (g_ijab * (g_ijab - g_ijba)) / denom;
+                        }
+                    }
+                }
+            }
+            Ok(DoubleHybridMp2 {
+                correlation_energy: os + ss,
+                os_energy: os,
+                ss_energy: ss,
+            })
+        }
+        SpinRep::Unrestricted => {
+            if reference.coefficients.len() < 2 || reference.energies.len() < 2 {
+                return Err(invalid("unrestricted MP2 requires two spin channels"));
+            }
+            let oa = reference.particles[0];
+            let ob = reference.particles[1];
+            let va = m.saturating_sub(oa);
+            let vb = m.saturating_sub(ob);
+            let eps_a = denominator_levels(&reference.energies[0], oa, shift);
+            let eps_b = denominator_levels(&reference.energies[1], ob, shift);
+
+            let same_spin = |spin: usize, o: usize, v: usize, eps: &[R]| -> Result<R> {
+                if o == 0 || v == 0 {
+                    return Ok(R::ZERO);
+                }
+                let coeffs = &reference.coefficients[spin];
+                let c_occ = coeffs.columns(0, o).into_owned();
+                let c_vir = coeffs.columns(o, v).into_owned();
+                let g = super::transform::four(ctx, &eri, [&c_occ, &c_occ, &c_vir, &c_vir])?;
+                real(g.as_slice())?;
+                let gs = g.as_slice();
+                let idx = |i: usize, j: usize, a: usize, b: usize| ((i * o + j) * v + a) * v + b;
+                let quarter = R::constant(0.25);
+                let mut acc = R::ZERO;
+                for i in 0..o {
+                    for j in 0..o {
+                        for a in 0..v {
+                            for b in 0..v {
+                                let denom = eps[i] + eps[j] - eps[o + a] - eps[o + b];
+                                if !denom.is_finite_value() || denom.mag() < smallest {
+                                    return Err(invalid(
+                                        "double-hybrid MP2 denominator is below 1e-6 Ha or overflows",
+                                    ));
+                                }
+                                let anti = gs[idx(i, j, a, b)].re - gs[idx(i, j, b, a)].re;
+                                acc += quarter * (anti * anti) / denom;
+                            }
+                        }
+                    }
+                }
+                Ok(acc)
+            };
+
+            let ss_a = same_spin(0, oa, va, &eps_a)?;
+            let ss_b = same_spin(1, ob, vb, &eps_b)?;
+            let ss = ss_a + ss_b;
+
+            let os = if oa > 0 && ob > 0 && va > 0 && vb > 0 {
+                let c_occ_a = reference.coefficients[0].columns(0, oa).into_owned();
+                let c_vir_a = reference.coefficients[0].columns(oa, va).into_owned();
+                let c_occ_b = reference.coefficients[1].columns(0, ob).into_owned();
+                let c_vir_b = reference.coefficients[1].columns(ob, vb).into_owned();
+                let g_ab =
+                    super::transform::four(ctx, &eri, [&c_occ_a, &c_occ_b, &c_vir_a, &c_vir_b])?;
+                real(g_ab.as_slice())?;
+                let gs = g_ab.as_slice();
+                let ab = |i: usize, j: usize, a: usize, b: usize| ((i * ob + j) * va + a) * vb + b;
+                let mut acc = R::ZERO;
+                for i in 0..oa {
+                    for j in 0..ob {
+                        for a in 0..va {
+                            for b in 0..vb {
+                                let denom = eps_a[i] + eps_b[j] - eps_a[oa + a] - eps_b[ob + b];
+                                if !denom.is_finite_value() || denom.mag() < smallest {
+                                    return Err(invalid(
+                                        "double-hybrid MP2 denominator is below 1e-6 Ha or overflows",
+                                    ));
+                                }
+                                let val = gs[ab(i, j, a, b)].re;
+                                acc += (val * val) / denom;
+                            }
+                        }
+                    }
+                }
+                acc
+            } else {
+                R::ZERO
+            };
+
+            Ok(DoubleHybridMp2 {
+                correlation_energy: os + ss,
+                os_energy: os,
+                ss_energy: ss,
+            })
+        }
+        SpinRep::Spinor => Err(mandacaru_math::Error::Unsupported(
+            "double-hybrid post-SCF MP2 is not implemented for spinor references".into(),
+        )),
+    })
+}

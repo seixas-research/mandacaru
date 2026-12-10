@@ -1997,3 +1997,28 @@ fn snapshot_loaded_crystal_propagates_identically_to_in_memory() {
         "unexpected legacy error: {err}"
     );
 }
+
+#[test]
+fn hse06_realtime_conserves_norm_and_energy_with_independent_and_adiabatic_kernels() {
+    let mut cell = lih("pbe-sr");
+    cell.functional = "hse06";
+    cell.mesh = [2, 1, 1];
+    let solved = solve(&cell);
+    let sampler = solved.sampler();
+
+    for kernel in [Kernel::Independent, Kernel::Adiabatic] {
+        let mut request = Request::new([1., 0., 0.], 1e-4, 0.05, 10);
+        request.kernel = kernel;
+        let rt = propagate(&sampler, &request).unwrap();
+        assert!(
+            rt.worst_norm_error < 1e-12,
+            "HSE06 {kernel:?} norm error: {:e}",
+            rt.worst_norm_error
+        );
+        assert!(
+            rt.energy_drift < 1e-4,
+            "HSE06 {kernel:?} energy drift: {:e}",
+            rt.energy_drift
+        );
+    }
+}

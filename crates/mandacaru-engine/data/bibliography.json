@@ -2148,5 +2148,115 @@
     "topics": [
       "elf"
     ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Becke1988",
+    "entry": "@article{Becke1988,\n  author  = {Becke, Axel D.},\n  title   = {Density-functional exchange-energy approximation with correct asymptotic behavior},\n  journal = {Phys. Rev. A},\n  volume  = {38},\n  pages   = {3098--3100},\n  year    = {1988},\n  doi     = {10.1103/PhysRevA.38.3098}\n}",
+    "note": "B88 gradient-corrected exchange functional used in B3LYP",
+    "verified": false,
+    "topics": [
+      "dft",
+      "b3lyp"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Lee1988",
+    "entry": "@article{Lee1988,\n  author  = {Lee, Chengteh and Yang, Weitao and Parr, Robert G.},\n  title   = {Development of the Colle-Salvetti correlation-energy formula into a functional of the electron density},\n  journal = {Phys. Rev. B},\n  volume  = {37},\n  pages   = {785--789},\n  year    = {1988},\n  doi     = {10.1103/PhysRevB.37.785}\n}",
+    "note": "LYP correlation functional used in B3LYP",
+    "verified": false,
+    "topics": [
+      "dft",
+      "b3lyp"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vosko1980",
+    "entry": "@article{Vosko1980,\n  author  = {Vosko, S. H. and Wilk, L. and Nusair, M.},\n  title   = {Accurate spin-dependent electron liquid correlation energies for local spin density calculations: a critical analysis},\n  journal = {Can. J. Phys.},\n  volume  = {58},\n  pages   = {1200--1211},\n  year    = {1980},\n  doi     = {10.1139/p80-159}\n}",
+    "note": "VWN3 (RPA) local correlation functional used in B3LYP",
+    "verified": false,
+    "topics": [
+      "dft",
+      "b3lyp"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Stephens1994",
+    "entry": "@article{Stephens1994,\n  author  = {Stephens, P. J. and Devlin, F. J. and Chabalowski, C. F. and Frisch, M. J.},\n  title   = {Ab initio calculation of vibrational absorption and circular dichroism spectra using density functional force fields},\n  journal = {J. Phys. Chem.},\n  volume  = {98},\n  pages   = {11623--11627},\n  year    = {1994},\n  doi     = {10.1021/j100096a001}\n}",
+    "note": "the B3LYP hybrid functional (xc='b3lyp')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "b3lyp"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hammer1999",
+    "entry": "@article{Hammer1999,\n  author  = {Hammer, B. and Hansen, L. B. and N{\\o}rskov, J. K.},\n  title   = {Improved adsorption energetics within density-functional theory using revised Perdew-Burke-Ernzerhof functionals},\n  journal = {Phys. Rev. B},\n  volume  = {59},\n  pages   = {7413--7421},\n  year    = {1999},\n  doi     = {10.1103/PhysRevB.59.7413}\n}",
+    "note": "the RPBE exchange-correlation functional (xc='rpbe')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "rpbe"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Perdew2008",
+    "entry": "@article{Perdew2008,\n  author  = {Perdew, John P. and Ruzsinszky, Adrienn and Csonka, G{\\'a}bor I. and Vydrov, Oleg A. and Scuseria, Gustavo E. and Constantin, Lucian A. and Zhou, Xiaolan and Burke, Kieron},\n  title   = {Restoring the density-gradient expansion for exchange in solids and surfaces},\n  journal = {Phys. Rev. Lett.},\n  volume  = {100},\n  pages   = {136406},\n  year    = {2008},\n  doi     = {10.1103/PhysRevLett.100.136406}\n}",
+    "note": "the PBEsol exchange-correlation functional for solids (xc='pbesol')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "pbesol"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Adamo1999",
+    "entry": "@article{Adamo1999,\n  author  = {Adamo, Carlo and Barone, Vincenzo},\n  title   = {Toward reliable density functional methods without adjustable parameters: The PBE0 model},\n  journal = {J. Chem. Phys.},\n  volume  = {110},\n  pages   = {6158--6170},\n  year    = {1999},\n  doi     = {10.1063/1.478522}\n}",
+    "note": "the PBE0 global hybrid functional (xc='pbe0')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "pbe0"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Hermann2020",
+    "entry": "@article{Hermann2020,\n  author  = {Hermann, Jan and Tkatchenko, Alexandre},\n  title   = {Density-functional model for van der Waals interactions: Unifying many-body atomic approaches with nonlocal functionals},\n  journal = {Phys. Rev. Lett.},\n  volume  = {124},\n  pages   = {146401},\n  year    = {2020},\n  doi     = {10.1103/PhysRevLett.124.146401}\n}",
+    "note": "the Nonlocal Many-Body Dispersion method (MBD-NL, vdw='mbd-nl')",
+    "verified": false,
+    "topics": [
+      "vdw",
+      "mbd-nl"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Grimme2006DH",
+    "entry": "@article{Grimme2006DH,\n  author  = {Grimme, Stefan},\n  title   = {Semiempirical hybrid density functional with perturbative second-order correlation},\n  journal = {J. Chem. Phys.},\n  volume  = {124},\n  pages   = {034108},\n  year    = {2006},\n  doi     = {10.1063/1.2148954}\n}",
+    "note": "the B2PLYP double-hybrid functional (xc='b2plyp')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "b2plyp"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Bremond2011",
+    "entry": "@article{Bremond2011,\n  author  = {Br{\\'e}mond, {\\'E}ric and Adamo, Carlo},\n  title   = {Seeking for parameter-free double-hybrid functionals: The PBE0-DH model},\n  journal = {J. Chem. Phys.},\n  volume  = {135},\n  pages   = {024106},\n  year    = {2011},\n  doi     = {10.1063/1.3604569}\n}",
+    "note": "the PBE0-DH double-hybrid functional (xc='pbe0-dh')",
+    "verified": false,
+    "topics": [
+      "dft",
+      "pbe0-dh"
+    ]
   }
 ]

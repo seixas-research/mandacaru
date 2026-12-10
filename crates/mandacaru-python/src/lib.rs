@@ -117,6 +117,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "FUNCTIONALS",
         mandacaru_models::FUNCTIONALS
             .iter()
+            .filter(|f| f.name != "hf")
             .map(|f| f.name)
             .collect::<Vec<_>>(),
     )?;
@@ -188,6 +189,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::canonical_architecture, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::search_temperature, m)?)?;
+    m.add_function(wrap_pyfunction!(quantum::adaptive_exploration_step, m)?)?;
+    m.add_function(wrap_pyfunction!(quantum::scale_exploration_options, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::state_norm, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::require_normalized_state, m)?)?;
     m.add_function(wrap_pyfunction!(

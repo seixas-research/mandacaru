@@ -249,26 +249,14 @@ fn spinor_ks_zero_soc_parity_and_sanity() {
         let (_, analytic) = exact_energy_and_force(&base, "spinor:pbe", [1, 1], spec);
         assert_sane_force("spinor:pbe [1, 1] active", &analytic);
 
-        // §1 freeze: spinor HSE06 variational force remains refused.
-        let hse_spinor = solve_ks(&base, "spinor:hse06", [1, 1]);
-        let model = hse_spinor.model(&base).unwrap();
-        let problem = model
-            .problem(&ctx, "jordan_wigner", true, true, true)
-            .unwrap();
-        let (_, psi) = exact_ground(&problem);
-        let err = response::gradient(
-            &base,
-            &hse_spinor,
-            &model,
-            &problem,
-            &psi,
-            &response::Options::default(),
-        )
-        .err()
-        .expect("spinor:hse06 variational force must be refused");
+        // H2.1: spinor HSE06 variational force matches collinear HSE06.
+        let (e_hse, f_hse) = exact_energy_and_force(&base, "hse06", [1, 1], None);
+        let (e_hse_sp, f_hse_sp) = exact_energy_and_force(&base, "spinor:hse06", [1, 1], None);
+        assert!((e_hse - e_hse_sp).abs() < 1e-9);
         assert!(
-            matches!(err, mandacaru_math::Error::Unsupported(_)),
-            "expected Unsupported for spinor:hse06, got {err:?}"
+            gap(&f_hse, &f_hse_sp) < 1e-9,
+            "spinor:hse06 parity {:e}",
+            gap(&f_hse, &f_hse_sp)
         );
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -332,6 +320,48 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
         assert!(g.iter().all(|v| v.is_finite()));
         assert!(g[5].abs() > 1e-3, "no force");
         assert!(transverse < 1e-4, "transverse force {transverse:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+#[test]
+fn spinor_hse06_variational_and_excited_forces_match_collinear() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base = synthetic_h2_on(&ctx, &[[0., 0., -0.7], [0., 0., 0.7]], 6.0, 0.5);
+        let rks = solve_ks(&base, "hse06", [1, 1]);
+        let spinor = solve_ks(&base, "spinor:hse06", [1, 1]);
+
+        // Excited-state TDA gradient on the Kramers-unpolarized spinor HSE06 reference.
+        use mandacaru_molecular::excitations::{
+            gradient::excited_state, Approximation, Request, Spin,
+        };
+        let mut req_r = Request::new(1);
+        req_r.approximation = Approximation::TammDancoff;
+        req_r.spin = Some(Spin::Triplet);
+        req_r.tolerance = 1e-9;
+        let mut req_s = Request::new(1);
+        req_s.approximation = Approximation::TammDancoff;
+        req_s.tolerance = 1e-9;
+        let fg_r = excited_state(&base, &rks, &req_r, 0).unwrap();
+        let fg_s = excited_state(&base, &spinor, &req_s, 0).unwrap();
+        assert!(
+            (fg_r.energy - fg_s.energy).abs() < 1e-9,
+            "spinor hse06 excited energy miss {}",
+            (fg_r.energy - fg_s.energy).abs()
+        );
+        let miss_exc = fg_r
+            .gradient
+            .total
+            .as_slice()
+            .iter()
+            .zip(fg_s.gradient.total.as_slice())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f64, f64::max);
+        assert!(
+            miss_exc < 1e-4,
+            "spinor hse06 excited force miss {miss_exc:e}"
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

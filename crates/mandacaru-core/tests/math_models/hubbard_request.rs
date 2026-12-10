@@ -334,13 +334,17 @@ fn the_non_finite_tokens_inside_strings_are_left_alone() {
 
 /// The uses whose hybrid arm is lifted: the molecule SCF and force, the crystal SCF, force and
 /// stress, and the crystal post-processing frames. An arm flips in the change whose gates pass.
-const LIFTED: [Use; 6] = [
+const LIFTED: [Use; 10] = [
     Use::MolecularScf,
     Use::MolecularForce,
     Use::CrystalScf,
     Use::CrystalForce,
     Use::CrystalStress,
     Use::Postprocess,
+    Use::Spinor,
+    Use::Excitation,
+    Use::RealTime,
+    Use::Wannier,
 ];
 
 #[test]
@@ -403,21 +407,11 @@ fn the_request_checks_the_scope_of_a_crystal_and_takes_a_hybrid_there() {
 }
 
 #[test]
-fn a_hybrid_crystal_is_gated_for_every_collinear_cell_and_refuses_a_spinor_by_name() {
-    // Every collinear crystal is in scope: its spin channels and its mesh are not a case of the
-    // table (the setup and the snapshot loader pass no more than the spinor flag).
-    check_crystal_case("hse06", false).unwrap();
-    // A spinor is refused by name, with the cause.
-    match check_crystal_case("hse06", true) {
-        Err(Error::Unsupported(m)) => assert!(
-            m.contains("hubbard_u")
-                && m.contains("hybrid functional 'hse06'")
-                && m.contains(Use::Spinor.name()),
-            "{m}"
-        ),
-        other => panic!("{other:?}"),
+fn a_hybrid_crystal_is_gated_for_every_collinear_and_spinor_cell() {
+    // Every collinear and spinor crystal is in scope for screened hybrids + U.
+    for spinor in [false, true] {
+        check_crystal_case("hse06", spinor).unwrap();
     }
-    // A semilocal functional has no such case: every crystal the options allow is in scope.
     for xc in ["lda", "pbe", "r2scan", "pbe+rvv10", "r2scan+rvv10"] {
         for spinor in [false, true] {
             check_crystal_case(xc, spinor).unwrap();

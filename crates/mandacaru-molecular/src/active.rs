@@ -225,20 +225,8 @@ impl<R: MolecularReal> MeanField<R> {
             _ => return Err(invalid("active-space correlating_pairs must be a boolean")),
         };
         let symmetry = spec["symmetry"].as_bool().unwrap_or(false);
-        if pairs && symmetry {
-            return Err(mandacaru_math::Error::Unsupported(
-                "active-space correlating_pairs together with symmetry is not implemented; use one \
-                 of them"
-                    .into(),
-            ));
-        }
         if !spec["symmetry"].is_null() && spec["symmetry"].as_bool().is_none() {
             return Err(invalid("active-space symmetry must be a boolean"));
-        }
-        if symmetry && self.particles[0] != self.particles[1] {
-            return Err(invalid(
-                "native symmetry-constrained selection currently requires a closed-shell reference",
-            ));
         }
         let method_name = if spec["method"].is_null() {
             "energy"
@@ -455,6 +443,7 @@ impl<R: MolecularReal> MeanField<R> {
                 active.iter().filter(|&&i| i >= occupied).count(),
             )?;
         }
+        let mut required_partners = Vec::new();
         if pairs {
             let paired: Vec<usize> = (0..doubly).filter(|i| !core.contains(i)).collect();
             let partners = correlating_partners(
@@ -469,6 +458,7 @@ impl<R: MolecularReal> MeanField<R> {
                 .filter(|(i, _)| !frozen.contains(i))
                 .map(|&(_, a)| a)
                 .collect();
+            required_partners = required.clone();
             if spec["orbitals"].is_array() {
                 // An explicit list is the user's choice: checked, not changed.
                 let missing: Vec<_> = partners
@@ -555,8 +545,15 @@ impl<R: MolecularReal> MeanField<R> {
         let mut orbital_irreps = None;
         if symmetry {
             let symmetry = super::symmetry::orbitals(integrals, self, &rotation)?;
-            active =
-                symmetry.select(occupied, doubly, &frozen, &active, &occupations, threshold)?;
+            active = symmetry.select(
+                occupied,
+                doubly,
+                &frozen,
+                &active,
+                &occupations,
+                threshold,
+                &required_partners,
+            )?;
             symmetry_sets = symmetry.sets.clone();
             // The irreps are data about the selection, never an input to it. Operations that are
             // not a group (`Error::Unsupported`) make the record `OrbitalIrreps::unavailable`,
@@ -615,6 +612,7 @@ impl<R: MolecularReal> MeanField<R> {
                 transform::Model::double_factorized(ctx, particles, one, factorized, constant)?
             }
         };
+        model.frame_adapted = self.frame_adapted;
         model.two_body_blocking = blocking;
         model.orbital_indices = active;
         model.frozen_indices = frozen;

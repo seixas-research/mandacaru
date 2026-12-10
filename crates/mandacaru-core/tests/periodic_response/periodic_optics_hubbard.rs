@@ -296,3 +296,71 @@ fn crystal_realtime_with_hubbard_u_and_spinor_conserves_norm_and_energy() {
         );
     }
 }
+
+#[test]
+fn crystal_dielectric_adiabatic_hubbard_u_matches_realtime() {
+    use mandacaru_models::time_spectrum::{dielectric_function, Window};
+
+    let solved = solve(&cuh_cell("lda-sr", false, Some(CU_HUBBARD)));
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
+    let damping = 0.12;
+    let frequencies = [0.05, 0.15, 0.30];
+
+    let mut req_hartree = OptRequest::new(frequencies.to_vec(), damping, OptKernel::Hartree);
+    req_hartree.cutoff = 1.5;
+    let eps_hartree = dielectric(&sampler, &mesh, &req_hartree).unwrap();
+
+    let mut req_adiabatic = OptRequest::new(frequencies.to_vec(), damping, OptKernel::Adiabatic);
+    req_adiabatic.cutoff = 1.5;
+    let eps_adiabatic = dielectric(&sampler, &mesh, &req_adiabatic).unwrap();
+
+    let xc_diff = (eps_adiabatic.static_tensor[0][0] - eps_hartree.static_tensor[0][0]).abs();
+    eprintln!(
+        "CuH +U adiabatic: eps_xx(0)={:.4}, hartree eps_xx(0)={:.4}, diff={xc_diff:.3e}",
+        eps_adiabatic.static_tensor[0][0], eps_hartree.static_tensor[0][0]
+    );
+    assert!(
+        xc_diff > 1e-4,
+        "CuH +U adiabatic vs hartree static diff too small: {xc_diff:e}"
+    );
+
+    let dt = 0.15;
+    let steps = 400;
+    let strength = 1e-3;
+    let mut rt_req = RtRequest::new([1., 0., 0.], strength, dt, steps);
+    rt_req.kernel = RtKernel::Adiabatic;
+    let plus = propagate(&sampler, &rt_req).unwrap();
+    let mut minus = rt_req.clone();
+    minus.strength = -strength;
+    let minus = propagate(&sampler, &minus).unwrap();
+    let odd: Vec<f64> = plus
+        .corrected
+        .iter()
+        .zip(&minus.corrected)
+        .map(|(a, b)| 0.5 * (a - b))
+        .collect();
+    let rt_eps = dielectric_function(
+        &solved.ctx,
+        &odd,
+        dt,
+        strength,
+        &frequencies,
+        damping,
+        Window::Exponential,
+    )
+    .unwrap()
+    .values
+    .as_slice()
+    .to_vec();
+
+    let mut worst = 0f64;
+    for (t, tensor) in rt_eps.iter().zip(&eps_adiabatic.tensor) {
+        worst = worst.max((t - tensor[0][0]).norm() / tensor[0][0].norm());
+    }
+    eprintln!("CuH +U LDA adiabatic: worst relative diff vs RT {worst:.2e}");
+    assert!(
+        worst < 2e-2,
+        "CuH +U adiabatic dielectric vs RT mismatch: {worst:e}"
+    );
+}

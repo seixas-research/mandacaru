@@ -198,7 +198,7 @@ pub fn solve_model(
     configuration_spec: Option<&[(usize, usize, f64)]>,
     confinement: Option<&[f64]>,
 ) -> Result<Atom> {
-    xc::lda_or_pbe(&model.functional)?;
+    xc::semilocal_atomic(&model.functional)?;
     let functional = model.functional.as_str();
     let treatment = model.relativity;
     let relativistic = treatment.relativistic_exchange();

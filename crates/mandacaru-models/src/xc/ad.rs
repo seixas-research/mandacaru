@@ -40,6 +40,7 @@ pub trait Scalar:
     fn recip(self) -> Self;
     fn sqrt(self) -> Self;
     fn asinh(self) -> Self;
+    fn atan(self) -> Self;
     fn erfc(self) -> Self;
     fn tanh(self) -> Self;
     /// `exp(x^2) erfc(x)`.
@@ -80,6 +81,9 @@ impl Scalar for f32 {
     }
     fn asinh(self) -> Self {
         f32::asinh(self)
+    }
+    fn atan(self) -> Self {
+        f32::atan(self)
     }
     fn erfc(self) -> Self {
         libm::erfcf(self)
@@ -126,6 +130,9 @@ impl Scalar for f64 {
     }
     fn asinh(self) -> Self {
         f64::asinh(self)
+    }
+    fn atan(self) -> Self {
+        f64::atan(self)
     }
     fn erfc(self) -> Self {
         libm::erfc(self)
@@ -175,6 +182,9 @@ impl<S: Scalar> Scalar for Jet<S> {
             self.v.asinh(),
             (S::constant(1.) + self.v * self.v).sqrt().recip(),
         )
+    }
+    fn atan(self) -> Self {
+        self.unary(self.v.atan(), (S::constant(1.) + self.v * self.v).recip())
     }
     fn erfc(self) -> Self {
         Jet::erfc(self)
@@ -323,6 +333,11 @@ impl<T: Scalar> Scalar for Taylor2<T> {
         let a = self.c[0];
         let q = T::constant(1.) + a * a;
         self.unary(a.asinh(), T::constant(1.) / q.sqrt(), -a / (q * q.sqrt()))
+    }
+    fn atan(self) -> Self {
+        let a = self.c[0];
+        let q = T::constant(1.) + a * a;
+        self.unary(a.atan(), q.recip(), T::constant(-2.) * a / (q * q))
     }
     fn erfc(self) -> Self {
         let a = self.c[0];

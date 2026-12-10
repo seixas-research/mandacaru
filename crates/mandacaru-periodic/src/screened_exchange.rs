@@ -62,10 +62,34 @@ impl ExxDivTreatment {
 /// Strictly finite as Q -> 0: lim_{Q -> 0} v^omega(Q) = pi / omega^2.
 #[inline]
 pub fn screened_kernel(q2: f64, omega: f64) -> f64 {
-    if q2 > 1e-12 {
+    if omega <= 1e-12 {
+        if q2 > 1e-12 {
+            4.0 * PI / q2
+        } else {
+            0.0
+        }
+    } else if q2 > 1e-12 {
         4.0 * PI * (1.0 - (-q2 / (4.0 * omega * omega)).exp()) / q2
     } else {
         PI / (omega * omega)
+    }
+}
+
+/// Derivative `d v^omega(q^2) / d(q^2)` of the reciprocal screened Coulomb kernel.
+#[inline]
+pub fn screened_kernel_derivative(q2: f64, omega: f64) -> f64 {
+    if q2 <= 1e-12 {
+        return 0.0;
+    }
+    if omega <= 1e-12 {
+        return -4.0 * PI / (q2 * q2);
+    }
+    let u = q2 / (4.0 * omega * omega);
+    if u < 1e-4 {
+        let omega4 = omega * omega * omega * omega;
+        (PI / (4.0 * omega4)) * (-0.5 + u / 3.0 - u * u / 8.0 + u * u * u / 30.0)
+    } else {
+        4.0 * PI * ((1.0 + u) * (-u).exp() - 1.0) / (q2 * q2)
     }
 }
 
@@ -1061,6 +1085,216 @@ pub fn exchange_operator_at_k_with<R: PeriodicReal, M: MatrixSource<R>>(
         k_mat += lift(c, target_point, operator);
     }
     Ok(k_mat)
+}
+
+/// Three Cartesian velocity-commutator weights for `-fraction * dK_grid / dk_target`:
+/// `w_alpha(Q) = 2 * fraction * (w_q * dv / n) * (dv_sr / dq^2) * (G + k_diff)_alpha`.
+fn kernel_velocity_weights<R: Real>(
+    c: &Crystal<R>,
+    k_diff: [f64; 3],
+    w_q: R,
+    omega: f64,
+    fraction: f64,
+) -> Result<[Buffer<R>; 3]> {
+    let w_q = w_q.report();
+    let n = c.grid.index.points();
+    let dv = c.grid.index.dv();
+    let symbols = reciprocal::bloch(&c.context, &c.grid, k_diff)?;
+    let scale = 2.0 * fraction * (w_q * dv / n as f64);
+    let mut out = [
+        c.context.allocate::<R>(n)?,
+        c.context.allocate::<R>(n)?,
+        c.context.allocate::<R>(n)?,
+    ];
+    for at in 0..n {
+        let q2 = symbols.squares.as_slice()[at];
+        let dv_dq2 = screened_kernel_derivative(q2, omega);
+        for (axis, buf) in out.iter_mut().enumerate() {
+            let q_alpha = symbols.vectors.as_slice()[axis * n + at];
+            buf.as_mut_slice()[at] = R::constant(scale * dv_dq2 * q_alpha);
+        }
+    }
+    Ok(out)
+}
+
+/// Lower triangles `[x, y, z]` of `sum_Q w_alpha(Q) rho_i(Q) rho_j(Q)^*` for one occupied state
+/// in a single FFT pass.
+fn state_gram_velocity<R: Real>(
+    c: &Crystal<R>,
+    lane: &mut BandLane<R>,
+    (target_point, u_k): (&KPoint<R>, &[Complex<R>]),
+    (occ_q, state): (&OccupiedStates<R>, usize),
+    (weights, shapes): ([&[R]; 3], Option<&[Complex<R>]>),
+    stage: Stage<'_, R>,
+) -> Result<[Vec<Complex<R>>; 3]> {
+    let n = c.grid.index.points();
+    let n_basis = c.bands();
+    let part = stage.map_or(Part::Pseudo, |(_, part)| part);
+    if lane.fft.is_none() {
+        lane.fft = Some(Fft3::new(&c.context, c.grid.index.shape())?);
+    }
+    if lane.pair.is_none() {
+        lane.pair = Some(c.context.allocate::<Complex<R>>(n)?);
+    }
+    let (Some(fft), Some(pair_buf)) = (lane.fft.as_mut(), lane.pair.as_mut()) else {
+        return Err(invalid("missing band lane FFT in exchange velocity"));
+    };
+    let mut unit = c.context.allocate::<R>(n)?;
+    unit.as_mut_slice().fill(R::ONE);
+    let mut pairs = c.context.allocate::<Complex<R>>(n_basis * n)?;
+    let moments = stage
+        .map(|(augmentation, _)| augmentation.moments(c, target_point, &occ_q.projected[state]));
+    let input = PairInputs {
+        u_k,
+        psi: &occ_q.wavefunctions[state],
+        moments: moments.as_ref(),
+        shapes,
+        kernel: unit.as_slice(),
+        part,
+    };
+    weighted_pairs(c, fft, pair_buf, &input, pairs.as_mut_slice())?;
+    let tri = n_basis * (n_basis + 1) / 2;
+    let mut grams: [Vec<Complex<R>>; 3] = std::array::from_fn(|_| Vec::with_capacity(tri));
+    for i in 0..n_basis {
+        let p_i = &pairs.as_slice()[i * n..(i + 1) * n];
+        for j in 0..=i {
+            let p_j = &pairs.as_slice()[j * n..(j + 1) * n];
+            let mut sum = [Complex::new(R::ZERO, R::ZERO); 3];
+            for at in 0..n {
+                let prod = p_i[at] * p_j[at].conj();
+                for axis in 0..3 {
+                    sum[axis] += prod * weights[axis][at];
+                }
+            }
+            for axis in 0..3 {
+                grams[axis].push(sum[axis]);
+            }
+        }
+    }
+    Ok(grams)
+}
+
+/// The three Cartesian components of `i [V_x^{grid+comp}, r]` at `target_point` in the Bloch
+/// LCAO basis (`n_basis x n_basis`), already scaled by `-fraction`.
+fn target_velocity_matrix<R: PeriodicReal>(
+    c: &Crystal<R>,
+    occupied: &[OccupiedStates<R>],
+    target_point: &KPoint<R>,
+    omega: f64,
+    fraction: f64,
+    lane: &mut TargetLane<R>,
+    stage: Stage<'_, R>,
+) -> Result<[DMatrix<Complex<R>>; 3]> {
+    let m = c.m;
+    let n = c.grid.index.points();
+    let n_basis = if c.spinor { 2 * m } else { m };
+    let part = stage.map_or(Part::Pseudo, |(_, part)| part);
+    let mut u_k = c.context.allocate::<Complex<R>>(m * n)?;
+    if part != Part::Compensation {
+        let k_samples = read_samples(c, &target_point.psi)?;
+        periodic_part(c, target_point.k, k_samples.as_slice(), u_k.as_mut_slice());
+    }
+    let mut out: [DMatrix<Complex<R>>; 3] =
+        std::array::from_fn(|_| DMatrix::<Complex<R>>::zeros(n_basis, n_basis));
+    let lanes = lane.bands.len().max(1);
+    for occ_q in occupied {
+        if occ_q.wavefunctions.is_empty() {
+            continue;
+        }
+        let k_diff = [
+            occ_q.k[0] - target_point.k[0],
+            occ_q.k[1] - target_point.k[1],
+            occ_q.k[2] - target_point.k[2],
+        ];
+        let weights = kernel_velocity_weights(c, k_diff, occ_q.weight, omega, fraction)?;
+        let weight_refs = [
+            weights[0].as_slice(),
+            weights[1].as_slice(),
+            weights[2].as_slice(),
+        ];
+        let shapes = match stage {
+            Some((augmentation, _)) => Some(augmentation.pair_shapes(c, k_diff)?),
+            None => None,
+        };
+        let states = occ_q.wavefunctions.len();
+        for first in (0..states).step_by(lanes) {
+            let window = lanes.min(states - first);
+            let grams = c.context.map_tasks(
+                Level::Bands,
+                &mut lane.bands[..window],
+                window,
+                |band, offset| {
+                    state_gram_velocity(
+                        c,
+                        band,
+                        (target_point, u_k.as_slice()),
+                        (occ_q, first + offset),
+                        (weight_refs, shapes.as_ref().map(|s| s.as_slice())),
+                        stage,
+                    )
+                },
+            )?;
+            for gram_axes in grams {
+                for (axis, mat) in out.iter_mut().enumerate() {
+                    let mut dots = gram_axes[axis].iter().copied();
+                    for i in 0..n_basis {
+                        for j in 0..=i {
+                            let dot = dots.next().ok_or_else(|| {
+                                invalid("short Gram matrix in screened exchange velocity")
+                            })?;
+                            mat[(i, j)] += dot;
+                            if j != i {
+                                mat[(j, i)] += dot.conj();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let half = Complex::new(R::constant(0.5), R::ZERO);
+    Ok(out.map(|mat| (&mat + mat.adjoint()) * half))
+}
+
+/// Grid+compensation velocity `i [V_x^{grid+comp}, r]` at `target_point` and the scaled
+/// one-center exchange operator (`-fraction * O^{1c}`) for `hubbard_velocity`.
+pub fn exchange_velocity_at_k_with<R: PeriodicReal, M: MatrixSource<R>>(
+    c: &Crystal<R>,
+    matrices: &[M],
+    target_point: &KPoint<R>,
+    spin: usize,
+    screening: Screening,
+    augmentation: Option<&Augmentation<'_, R>>,
+) -> Result<([DMatrix<Complex<R>>; 3], Option<DMatrix<Complex<R>>>)> {
+    let spin_scale = if !c.spinor && c.spins == 1 { 0.5 } else { 1.0 };
+    let stage = augmentation.map(|a| (a, Part::Both));
+    let all_occupied = occupied_states(c, matrices, spin, spin_scale, stage)?;
+    let mut lane = TargetLane::new(c);
+    c.context.check_lanes(
+        Level::Bands,
+        lane.bands.len(),
+        band_lane_bytes(c, c.context.layout().threads)?,
+    )?;
+    let grid_vel = target_velocity_matrix(
+        c,
+        &all_occupied,
+        target_point,
+        screening.omega,
+        screening.fraction,
+        &mut lane,
+        stage,
+    )?;
+    let one_center_op = if let Some(model) = augmentation.and_then(|a| a.one_center()) {
+        let terms = one_center(c, matrices, model, augmentation.and_then(|a| a.reversal()))?;
+        let operator = terms
+            .operators
+            .get(spin)
+            .ok_or_else(|| invalid("the spin channel has no one-center operator"))?;
+        Some(operator * Complex::new(R::constant(-screening.fraction), R::ZERO))
+    } else {
+        None
+    };
+    Ok((grid_vel, one_center_op))
 }
 
 #[cfg(test)]

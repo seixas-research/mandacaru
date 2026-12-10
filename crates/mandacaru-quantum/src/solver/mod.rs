@@ -170,6 +170,31 @@ pub trait Execution<T: Scalar = f64> {
         indices: &[usize],
         parameters: &[T],
     ) -> Result<Vec<T>>;
+    fn evaluate_row(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        ref_row: usize,
+        indices: &[usize],
+        parameters: &[T],
+        gradients: bool,
+    ) -> Result<evolution::Evaluation<T>> {
+        let _ = (problem, ref_row, indices, parameters, gradients);
+        Err(Error::Unsupported(
+            "this executor does not support multi-reference subspace evaluation".into(),
+        ))
+    }
+    fn pool_gradients_row(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        ref_row: usize,
+        indices: &[usize],
+        parameters: &[T],
+    ) -> Result<Vec<T>> {
+        let _ = (problem, ref_row, indices, parameters);
+        Err(Error::Unsupported(
+            "this executor does not support multi-reference subspace pool gradients".into(),
+        ))
+    }
 }
 
 pub struct QuantumProblem<T: Scalar = f64> {

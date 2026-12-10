@@ -115,12 +115,28 @@ pub struct PeriodicSetup {
     /// The request this setup was created from (before its k mesh was reduced), for
     /// [`PeriodicSetup::with_geometry`]; `None` when there is none to rebuild from.
     pub recipe: Option<SetupInput>,
+    /// Implicit solvation continuum model (SCCS), if enabled.
+    pub solvent: Option<crate::solvation::SolventModel>,
+    pub electric_field: Option<crate::electric_field::ElectricFieldSpec>,
 }
 
 impl PeriodicSetup {
     /// Whether atom `atom` is a ghost atom (`Z = 0`, basis functions only).
     pub fn is_ghost(&self, atom: usize) -> bool {
         self.ghosts.get(atom).copied().unwrap_or(false)
+    }
+
+    /// Attach or replace the implicit solvation model on this setup.
+    pub fn with_solvent(mut self, solvent: Option<crate::solvation::SolventModel>) -> Self {
+        self.solvent = solvent;
+        self
+    }
+    pub fn with_electric_field(
+        mut self,
+        electric_field: Option<crate::electric_field::ElectricFieldSpec>,
+    ) -> Self {
+        self.electric_field = electric_field;
+        self
     }
     /// Dataset for each atom, in atom order. Setup stores datasets by species,
     /// whereas the projector and multipole assemblers index them by atom.
@@ -584,6 +600,8 @@ impl PeriodicSetup {
             // references of the deleted Python build is pinned by
             // `test/migration/test_native_periodic_response.py` and `tests/setup_matrices.rs`.
             description_unavailable: None,
+            solvent: self.solvent.clone(),
+            electric_field: self.electric_field.clone(),
         };
 
         Ok(components)
@@ -764,6 +782,8 @@ impl PeriodicSetup {
                 recipe.lattice = *new_lattice;
                 recipe
             }),
+            solvent: self.solvent.clone(),
+            electric_field: self.electric_field.clone(),
         })
     }
 

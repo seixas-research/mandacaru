@@ -195,20 +195,7 @@ pub fn render_system(s: &SystemBlock<'_>) -> Result<Vec<String>> {
         body.push("cell_present: True".to_string());
         body.push("cell_vectors:".to_string());
         out.extend(indent_lines(body, 1));
-        let vec_lines: Vec<String> = cell
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                format!(
-                    "a{} = [{:>14} {:>14} {:>14}]",
-                    i + 1,
-                    fixed(v[0], 10),
-                    fixed(v[1], 10),
-                    fixed(v[2], 10)
-                )
-            })
-            .collect();
-        out.extend(indent_lines(vec_lines, 2));
+        out.extend(indent_lines(cell_vector_lines(cell), 2));
         let [a, b, c, alpha, beta, gamma] = derived::cell_parameters(cell)?;
         body = vec![
             format!(
@@ -891,20 +878,6 @@ pub fn render_forces(f: &ForcesBlock<'_>) -> Result<Vec<String>> {
         keys.push(format!("step: {step}"));
     }
     keys.push(format!("units: {}", f.units));
-    if let Some(conv) = f.convention {
-        keys.push(format!("convention: {conv}"));
-    } else if f.unprojected.is_none() {
-        keys.push(
-            "convention: forces = -dE/dR (ASE sign); hellmann_feynman and pulay are +dE/dR"
-                .to_string(),
-        );
-    } else {
-        keys.push(
-            "convention: forces = forces_unprojected - mean(forces_unprojected); \
-             forces_unprojected = -dE/dR (ASE sign); hellmann_feynman and pulay are +dE/dR"
-                .to_string(),
-        );
-    }
     for (k, v) in f.extra {
         keys.push(format!("{k}: {v}"));
     }
@@ -1075,12 +1048,29 @@ pub struct OptStep {
     pub com: Option<Vec<f64>>,
 }
 
+/// Format the three unit cell vectors `a1`, `a2`, `a3` cleanly matching `[SYSTEM]`.
+fn cell_vector_lines(cell: [[f64; 3]; 3]) -> Vec<String> {
+    cell.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            format!(
+                "a{} = [{:>14} {:>14} {:>14}]",
+                i + 1,
+                fixed(v[0], 10),
+                fixed(v[1], 10),
+                fixed(v[2], 10)
+            )
+        })
+        .collect()
+}
+
 /// Inputs for rendering `[GEOMETRY OPTIMIZATION SUMMARY]` and `[RELAXATION COMPLETE]`.
 #[derive(Clone, Debug)]
 pub struct OptSummaryBlock<'a> {
     pub history: &'a [OptStep],
     pub symbols: Option<&'a [String]>,
     pub positions: Option<&'a [[f64; 3]]>,
+    pub cell: Option<[[f64; 3]; 3]>,
     pub units: &'a str,
     pub energy_unit: &'a str,
     pub fmax: Option<f64>,
@@ -1166,6 +1156,10 @@ pub fn render_optimization_summary(s: &OptSummaryBlock<'_>) -> Result<Vec<String
         out.extend(indent_lines(["relaxed_geometry:".to_string()], 1));
         out.extend(indent_lines(geometry_rows(symbols, positions), 2));
     }
+    if let Some(cell) = s.cell.filter(|c| c.iter().flatten().any(|&v| v != 0.0)) {
+        out.extend(indent_lines(["cell_vectors:".to_string()], 1));
+        out.extend(indent_lines(cell_vector_lines(cell), 2));
+    }
     out.push(BANNER.to_string());
 
     let threshold = s
@@ -1197,9 +1191,32 @@ pub fn render_optimization_summary(s: &OptSummaryBlock<'_>) -> Result<Vec<String
             ),
         },
     };
+    let conv_flag = match (s.converged, s.fmax) {
+        (Some(conv), _) => Some(conv),
+        (None, Some(fm)) => Some(derived::at_most(last.max_force, fm)),
+        (None, None) => None,
+    };
+    let mut complete_fields = vec![format!("status: {status}")];
+    if let Some(conv) = conv_flag {
+        complete_fields.push(format!("converged: {conv}"));
+    }
+    complete_fields.extend([
+        format!("geometry_steps: {steps}"),
+        format!("final_energy_{}: {}", s.energy_unit, fixed(last.energy, 10)),
+        format!(
+            "energy_change_{}: {}",
+            s.energy_unit,
+            signed_fixed(delta_e, 10)
+        ),
+        format!("final_max_force: {}", fixed(last.max_force, 8)),
+        format!("final_net_force: {}", fixed(last.net_force, 8)),
+    ]);
+    if total != 0.0 {
+        complete_fields.push(format!("total_wall_time_s: {}", fixed(total, 4)));
+    }
     out.push(String::new());
     out.push("[RELAXATION COMPLETE]".to_string());
-    out.extend(indent_lines([format!("status: {status}")], 1));
+    out.extend(indent_lines(complete_fields, 1));
     out.push(BANNER.to_string());
     Ok(out)
 }

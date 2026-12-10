@@ -7,6 +7,9 @@
 mod band_window;
 pub mod bse;
 pub mod dielectric;
+pub mod eels;
 pub mod momentum;
+pub mod nlo;
 pub mod realtime;
+pub mod xas;
 pub mod zone;

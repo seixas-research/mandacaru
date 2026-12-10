@@ -485,15 +485,7 @@ impl Use {
 
     /// Whether a screened hybrid takes the +U layer for this consumer.
     fn takes_hybrid(self) -> bool {
-        matches!(
-            self,
-            Use::MolecularScf
-                | Use::MolecularForce
-                | Use::CrystalScf
-                | Use::CrystalForce
-                | Use::CrystalStress
-                | Use::Postprocess
-        )
+        !matches!(self, Use::Response)
     }
 }
 
@@ -518,15 +510,10 @@ pub fn check_scope(xc: &str, _precision: &str, scope: Use) -> Result<()> {
     Ok(())
 }
 
-/// Refuses the crystal the hybrid arms of [`Use::CrystalScf`], [`Use::CrystalForce`] and
-/// [`Use::CrystalStress`] leave out, by name: a spinor ([`Use::Spinor`]). Every collinear crystal
-/// is in scope: one spin channel or two (a spin-polarized or antiferromagnetic cell), on the whole
-/// mesh, on its time-reversal half or on the mesh the space-group operations reduce. Call it after
-/// [`check_scope`] with one of those uses, for a calculation that carries a `hubbard_u` request; a
-/// semilocal functional has no such case.
-pub fn check_crystal_case(xc: &str, spinor: bool) -> Result<()> {
-    if spinor && is_hybrid(xc) {
-        return Err(refuse_hybrid(xc, Use::Spinor.name()));
-    }
+/// Refuses DFT+U crystal combinations outside the engine's supported scope. Every collinear
+/// and spinor crystal (one or two spin channels, reduced or full mesh) is now in scope for both
+/// semilocal and screened hybrid functionals. Call after [`check_scope`] for a calculation that
+/// carries a `hubbard_u` request.
+pub fn check_crystal_case(_xc: &str, _spinor: bool) -> Result<()> {
     Ok(())
 }

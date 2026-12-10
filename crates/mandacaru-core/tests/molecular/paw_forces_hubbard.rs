@@ -105,22 +105,41 @@ fn a_request_the_molecule_carries_builds_its_shells() {
     assert!(hubbard.shells.iter().all(|s| s.l == 2 && s.symbol == "H"));
 }
 
-/// The scope table (`models::hubbard_request::Use`) takes a screened hybrid for the molecular SCF
-/// (`tests/molecular_hubbard_hybrid.rs`); a spinor calculation still refuses it by name.
+/// The scope table (`models::hubbard_request::Use`) takes a screened hybrid for spinor DFT+U.
 #[test]
-fn direct_rust_spinor_dft_refuses_hubbard_u_with_screened_hybrid() {
+fn direct_rust_spinor_dft_supports_hubbard_u_with_screened_hybrid() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(&dudarev()));
     let opts = Default::default();
-    let msg = base
-        .spinor_kohn_sham("hse06", 2, &opts)
-        .err()
-        .expect("must refuse")
-        .to_string();
-    assert!(
-        msg.contains("hubbard_u") && msg.contains("hse06") && msg.contains("spinor"),
-        "{msg}"
-    );
+    let state = base.spinor_kohn_sham("hse06", 2, &opts).unwrap();
+    assert!(state.converged);
+}
+
+/// `hse06 + U` runs linear-response excitations, excited-state forces, and real-time propagation.
+#[test]
+fn hse06_plus_u_supports_excitations_and_realtime() {
+    use mandacaru_models::realtime::Request as RtRequest;
+    use mandacaru_molecular::excitations::{gradient::excited_state, Approximation, Request, Spin};
+    use mandacaru_molecular::realtime::propagate;
+
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(&dudarev()));
+    let state = base
+        .kohn_sham("hse06", [1, 1], false, &Default::default())
+        .unwrap();
+    assert!(state.converged);
+
+    let mut req = Request::new(1);
+    req.approximation = Approximation::TammDancoff;
+    req.spin = Some(Spin::Singlet);
+    let ex = excited_state(&base, &state, &req, 0).unwrap();
+    assert!(ex.energy.is_finite());
+    assert!(ex.gradient.total.as_slice().iter().all(|v| v.is_finite()));
+
+    let prop = RtRequest::new([0., 0., 1.], 1e-3, 0.05, 2);
+    let rt = propagate(&base, &state, &prop).unwrap();
+    assert_eq!(rt.times.len(), 3);
+    assert!(rt.energy.iter().all(|e| e.is_finite()));
 }
 
 /// Single-precision DFT+U is a supported calculation (the scope table of `hubbard_request` refuses

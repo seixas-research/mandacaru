@@ -80,7 +80,7 @@ def _options(family: str, xc, relativity, ghosts, atom, r_cut, rc_factor, r_cut_
              n_bessel, norm_deficit, points, r_max, nlcc, extra_l, frozen_subshells,
              semicore_subshells, reference_configuration) -> dict:
     """The options the caller named, validated, for ``_native.paw_generate``."""
-    if xc not in ("lda", "pbe"): raise ValueError(f"expected canonical XC name in ('lda', 'pbe'), got {xc!r}")  # noqa: E701
+    if xc not in ("lda", "pbe", "reg-pbe", "rpbe", "pbesol", "r2scan"): raise ValueError(f"expected canonical XC name in ('lda', 'pbe', 'reg-pbe', 'rpbe', 'pbesol', 'r2scan'), got {xc!r}")  # noqa: E701
     options = {"family": family, "xc": xc,
                "relativity": _resolve_relativity(relativity),
                "ghosts": check_mode(ghosts)}

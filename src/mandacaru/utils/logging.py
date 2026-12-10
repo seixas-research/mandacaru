@@ -370,7 +370,7 @@ class Logger:
 
 
 def append_optimization_summary(path: str, history, symbols=None,
-                                positions=None, units: str = "Angstrom",
+                                positions=None, cell=None, units: str = "Angstrom",
                                 energy_unit: str = "eV", fmax: float | None = None,
                                 converged: bool | None = None,
                                 status: str | None = None,
@@ -381,7 +381,7 @@ def append_optimization_summary(path: str, history, symbols=None,
         return
     syms = None if symbols is None else [str(s) for s in symbols]
     lines = _R.optimization_summary(
-        history, symbols=syms, positions=positions, units=units,
+        history, symbols=syms, positions=positions, cell=cell, units=units,
         energy_unit=energy_unit, fmax=fmax, converged=converged,
         status=status, extra=extra,
     )

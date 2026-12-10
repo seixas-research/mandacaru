@@ -529,4 +529,103 @@ fn magnetic_spinor_reduced_mesh_forces_match_whole_mesh() {
     assert!(gap < 1e-10, "energy gap {gap:e}");
     assert!(peak > 1e-3, "force must be non-trivial ({peak:e})");
     assert!(miss < 1e-9, "force miss {miss:e}");
+
+    // NI-5.4: a legacy snapshot of the same reduced-mesh magnetic spinor crystal without its
+    // `anti_unitary` magnetic-group flags still computes identical forces and stress.
+    let (_, sr) = differentiate("reduced stress", &reduced, &rr, false, true);
+    let mut legacy = reduced;
+    legacy
+        .description
+        .as_mut()
+        .unwrap()
+        .operations
+        .as_mut()
+        .unwrap()
+        .anti_unitary = None;
+    let (fl, sl) = differentiate("legacy", &legacy, &rr, true, true);
+    let legacy_force_miss = worst(&fr, &fl.unwrap());
+    let (legacy_stress_miss, _) = stress_miss(&sr.unwrap(), &sl.unwrap());
+    assert!(
+        legacy_force_miss < 1e-12,
+        "legacy snapshot force miss {legacy_force_miss:e}"
+    );
+    assert!(
+        legacy_stress_miss < 1e-12,
+        "legacy snapshot stress miss {legacy_stress_miss:e}"
+    );
+}
+
+#[test]
+fn three_component_moment_start_under_symmetry() {
+    use mandacaru_periodic::setup::parse::{
+        create_setup_directed, AtomSpec, CollinearReduction, SetupInput,
+    };
+    use std::sync::Arc;
+
+    let ctx = context();
+    let bohr = 1.0 / 0.529177210903;
+    let a = 6.0 * bohr;
+    let lattice = Matrix3::from_diagonal(&Vector3::new(a, a, a));
+    let mut dir = [1.0f64, 2.0, 2.0];
+    let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    for d in &mut dir {
+        *d /= norm;
+    }
+    let datasets = vec![Arc::new(crate::setup_shells_support::dataset(
+        &ctx, "lda-fr", "H",
+    ))];
+    let make = |sym: bool, mesh_size: [usize; 3]| {
+        let input = SetupInput {
+            mesh: Some((mesh_size, true)),
+            recipes: None,
+            projector_basis: "raw".into(),
+            lattice,
+            grid_shape: [14, 14, 14],
+            atoms: vec![
+                AtomSpec {
+                    species: 0,
+                    symbol: "H".into(),
+                    fractional: [0.5, 0.5, 2.0 / 6.0],
+                    moment: 1.0,
+                },
+                AtomSpec {
+                    species: 0,
+                    symbol: "H".into(),
+                    fractional: [0.5, 0.5, 4.0 / 6.0],
+                    moment: 1.0,
+                },
+            ],
+            kpoints_frac: vec![],
+            weights: vec![],
+            functional: "lda".into(),
+            precision: "float64".into(),
+            basis_size: "SZ".into(),
+            spinor: true,
+            spin: true,
+            symmetry: sym,
+            collinear: CollinearReduction::default(),
+            filter_cutoff: Some(200.0 / HARTREE_EV),
+            sigma: None,
+            dataset_files: None,
+            hubbard_u: None,
+            charge: None,
+        };
+        let setup = create_setup_directed(&ctx, input, vec![dir, dir], datasets.clone()).unwrap();
+        let crystal = setup.build(&ctx).unwrap();
+        let mut options = Options::default();
+        options.max_iterations = 200;
+        options.tolerance = 1e-9;
+        let res = solve(&crystal, &options);
+        (res.free_energy, res.magnetization, res.history.len())
+    };
+    for mesh_size in [[1, 1, 1], [2, 2, 2]] {
+        let (e_false, m_false, _) = make(false, mesh_size);
+        let (e_true, m_true, _) = make(true, mesh_size);
+        let gap = (e_true - e_false).abs();
+        assert!(gap < 1e-10, "mesh {mesh_size:?}: gap {gap:e}");
+        assert!(
+            (m_true - m_false).abs() < 1e-7,
+            "mesh {mesh_size:?}: {m_true} vs {m_false}"
+        );
+    }
 }

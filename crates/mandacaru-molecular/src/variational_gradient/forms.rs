@@ -185,9 +185,7 @@ pub fn model_forms<R: MolecularReal>(
     };
     let symmetric = DMatrix::from_fn(pairs.len(), pairs.len(), |a, b| {
         let (row, column) = (pairs[a], pairs[b]);
-        weight(row)
-            * weight(column)
-            * (R::constant(0.5) * (raw(row, column) + raw(column, row)))
+        weight(row) * weight(column) * (R::constant(0.5) * (raw(row, column) + raw(column, row)))
     });
     // The verified eigensolver: an unverified one can leave the reconstruction off by far more
     // than roundoff, which the force contraction then amplifies.

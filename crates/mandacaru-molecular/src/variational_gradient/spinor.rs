@@ -361,13 +361,12 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         let definition = mandacaru_models::functional(name)?;
         use mandacaru_models::Semilocal as Kind;
         match definition.semilocal {
-            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan
-                if definition.screened_exchange.is_none() => {}
+            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan | Kind::Hse06 => {}
             _ => {
                 return Err(mandacaru_math::Error::Unsupported(
                     "the analytic variational force of a spinor Kohn-Sham reference is \
                      implemented for xc='lda', xc='pbe', xc='reg-pbe', xc='pbe+rvv10', \
-                     xc='r2scan', and xc='r2scan+rvv10'"
+                     xc='r2scan', xc='r2scan+rvv10', xc='hse06', and xc='hse06+rvv10'"
                         .into(),
                 ));
             }

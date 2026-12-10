@@ -616,12 +616,13 @@ impl PyRunLogRenderer {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (history, symbols=None, positions=None, units="Angstrom", energy_unit="eV", fmax=None, converged=None, status=None, extra=None))]
+    #[pyo3(signature = (history, symbols=None, positions=None, cell=None, units="Angstrom", energy_unit="eV", fmax=None, converged=None, status=None, extra=None))]
     #[allow(clippy::too_many_arguments)]
     fn optimization_summary(
         history: Vec<Bound<'_, PyDict>>,
         symbols: Option<Vec<String>>,
         positions: Option<Bound<'_, PyAny>>,
+        cell: Option<Bound<'_, PyAny>>,
         units: &str,
         energy_unit: &str,
         fmax: Option<f64>,
@@ -673,11 +674,13 @@ impl PyRunLogRenderer {
             .filter(|p| !p.is_none())
             .map(extract_positions)
             .transpose()?;
+        let cell = extract_cell(cell.as_ref())?;
         let extra = extract_fields(extra, false)?;
         let block = OptSummaryBlock {
             history: &steps,
             symbols: symbols.as_deref(),
             positions: pos.as_deref(),
+            cell,
             units,
             energy_unit,
             fmax,

@@ -324,3 +324,17 @@ def test_a_shot_run_logs_how_its_energy_is_measured(scheme, models, tmp_path):
     assert ("double-factorized" in block["scheme"]) == (scheme == "double-factorized")
     assert int(block["bases_per_energy"]) >= 1 and int(block["jobs_per_energy"]) == 1
     assert int(block["shots_per_energy"]) == 1000 * int(block["bases_per_energy"])
+
+
+@pytest.mark.parametrize("method", ["subspace-vqe", "subspace-adapt-vqe"])
+def test_subspace_methods_run_with_circuit_executor(models, method):
+    """Subspace VQE and ADAPT-VQE execute via CircuitExecutor (exact statevector) and match local."""
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0, 6.0, 6.0], pbc=False)
+    h2.center()
+    common = dict(method=method, basis="HAO", grid_spacing=0.45, weights=[2.0, 1.0],
+                  max_iterations=2, optimizer={"method": "BFGS", "maxiter": 20}, trace=False)
+    local = Mandacaru(**common)
+    e_local = local.run(h2).energies
+    circuit = Mandacaru(**common, execute_circuits=True, backend_provider="qiskit", shots=0)
+    e_circuit = circuit.run(h2).energies
+    assert np.allclose(e_circuit, e_local, atol=1e-7)

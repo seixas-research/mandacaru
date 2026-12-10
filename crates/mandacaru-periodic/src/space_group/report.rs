@@ -152,15 +152,9 @@ pub fn crystal_symmetry_fields(
             "space_group_operations".into(),
             format!("{total_ops} ({n_rot} rotational cosets, {n_pure} pure translations)"),
         ),
-        ("kmesh_symmetry".into(), kmesh_text(kmesh, flipped_operations)),
         (
-            "material_symmetry_discussion".into(),
-            format!(
-                "Crystal belongs to the {system} space group {} (No. {}, point group {pg}, \
-                 Laue class {laue}, {total_ops} operations); Bloch wavefunctions and Brillouin-zone \
-                 stars transform under these crystallographic symmetries.",
-                id.symbol, id.number
-            ),
+            "kmesh_symmetry".into(),
+            kmesh_text(kmesh, flipped_operations),
         ),
     ];
 

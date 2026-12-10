@@ -86,6 +86,8 @@ pub struct Options {
     pub spin_mixing: Option<f64>,
     pub eigensolver: Eigensolver,
     pub switch_tolerance: f64,
+    /// Optional fractional electron count override (used by grand-canonical DFT).
+    pub electrons_override: Option<f64>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -102,6 +104,7 @@ impl Default for Options {
             spin_mixing: None,
             eigensolver: Eigensolver::Davidson,
             switch_tolerance: 1e-2,
+            electrons_override: None,
         }
     }
 }
@@ -158,6 +161,10 @@ pub struct PeriodicResult<R: PeriodicReal = f64> {
     pub hubbard_energy: Option<R>,
     /// Shell occupations and operators of a DFT+U run.
     pub hubbard: Option<super::hubbard::Report<R>>,
+    /// Implicit solvation energy and diagnostic state when `Crystal.solvent` is set.
+    pub solvation: Option<super::solvation::SolvationState>,
+    /// External electric field and dipole correction state when `Crystal.electric_field` is set.
+    pub electric_field: Option<super::electric_field::ElectricFieldState>,
     pub options: Options,
     /// How each `k`-point of the crystal (in the order of `Crystal::points`) was diagonalized in
     /// the last iteration: by irrep blocks, or whole with the reason (`irreps::irrep_blocking`
@@ -253,16 +260,26 @@ impl<R: PeriodicReal> PeriodicResult<R> {
             spin_orbit_energy: self.spin_orbit_energy.map(one),
             hubbard_energy: self.hubbard_energy.map(one),
             hubbard: self.hubbard.as_ref().map(|report| report.converted()),
+            solvation: self.solvation.clone(),
+            electric_field: self.electric_field.clone(),
             options: self.options.clone(),
             irrep_blocking: self.irrep_blocking.clone(),
             kept_bands: Default::default(),
             _memory: ctx.reserve(self._memory.bytes())?,
         })
     }
+
+    /// Format the `[IMPLICIT SOLVATION]` summary block for `.txt` reporting when active.
+    pub fn solvation_txt(&self, crystal: &Crystal<R>) -> Option<String> {
+        self.solvation
+            .as_ref()
+            .zip(crystal.solvent.as_ref())
+            .map(|(state, model)| state.to_txt(model))
+    }
 }
 
 mod checkpoint;
-mod fields;
+pub(crate) mod fields;
 mod mixer;
 pub(crate) mod scalar;
 use fields::electrostatic;
@@ -881,7 +898,13 @@ pub(super) fn energy_on(
     c.agree(ranks)?;
     let total = total_density(c, rho)?;
     let band = band_energy(c, ranks, matrices)?;
-    let electro_energy = electrostatic_energy(c, fft, total.as_slice(), q)?;
+    let mut electro_energy = electrostatic_energy(c, fft, total.as_slice(), q)?;
+    if let Some(solv) = fields::crystal_solvation_state(c, total.as_slice(), q)? {
+        electro_energy += solv.e_total;
+    }
+    if let Some(ef) = super::electric_field::crystal_electric_field_state(c, total.as_slice(), q)? {
+        electro_energy += ef.e_dc;
+    }
     let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
         exchange_correlation(c, fft, rho, tau)?.energy
     } else {
@@ -904,7 +927,13 @@ pub fn energy_in<R: PeriodicReal, M: MatrixSource<R>>(
     c.agree(ranks)?;
     let total = total_density(c, rho)?;
     let band = band_energy(c, ranks, matrices)?;
-    let electro_energy = fields::electrostatic_energy_in(c, fft, total.as_slice(), q)?;
+    let mut electro_energy = fields::electrostatic_energy_in(c, fft, total.as_slice(), q)?;
+    if let Some(solv) = fields::crystal_solvation_state(c, total.as_slice(), q)? {
+        electro_energy += R::constant(solv.e_total);
+    }
+    if let Some(ef) = super::electric_field::crystal_electric_field_state(c, total.as_slice(), q)? {
+        electro_energy += R::constant(ef.e_dc);
+    }
     let xc_energy = if c.spinor || !matches!(c.functional.as_str(), "lda" | "pbe") {
         fields::exchange_correlation_in(c, fft, rho, tau)?.energy
     } else {
@@ -1065,10 +1094,14 @@ pub fn smeared_occupations_in<R: PeriodicReal>(
         .flat_map(|_| c.points.iter().map(|p| p.weight))
         .collect();
     let width = R::constant(options.width);
+    let target_electrons = options
+        .electrons_override
+        .map(R::constant)
+        .unwrap_or(c.electrons);
     let mu = spectrum::fermi(
         eigenvalues,
         &weights,
-        c.electrons,
+        target_electrons,
         options.smearing,
         width,
         degeneracy,
@@ -1250,6 +1283,12 @@ impl Crystal {
         hubbard_override: Option<&super::hubbard::Spec>,
         checkpoint: Option<&Schedule>,
     ) -> Result<PeriodicResult> {
+        let excess = options
+            .electrons_override
+            .map(|ne| ne - self.electrons)
+            .unwrap_or(0.0);
+        self.solvation_excess_electrons
+            .store(excess.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if self.precision == mandacaru_math::storage::Precision::Float32 {
             return self.in_float32(initial, shifts, |c, initial, shifts| {
                 c.solve_ranked(
@@ -2190,6 +2229,23 @@ where
                         }
                         None => None,
                     };
+                    let solvation = if c.solvent.is_some() {
+                        let total_out = total_density(c, output.as_slice())?;
+                        fields::crystal_solvation_state(c, total_out.as_slice(), qout.as_slice())?
+                    } else {
+                        None
+                    };
+                    let electric_field = if c.electric_field.as_ref().is_some_and(|s| s.is_active())
+                    {
+                        let total_out = total_density(c, output.as_slice())?;
+                        super::electric_field::crystal_electric_field_state(
+                            c,
+                            total_out.as_slice(),
+                            qout.as_slice(),
+                        )?
+                    } else {
+                        None
+                    };
                     return Ok(PeriodicResult {
                         energy,
                         free_energy: free,
@@ -2227,6 +2283,8 @@ where
                         spin_orbit_energy,
                         hubbard_energy: hubbard.as_ref().map(|_| hub_energy),
                         hubbard,
+                        solvation,
+                        electric_field,
                         options: options.clone(),
                         irrep_blocking: irrep_blocks
                             .iter()
@@ -2365,10 +2423,14 @@ impl Crystal {
                 .flat_map(|_| c.points.iter().map(|p| p.weight))
                 .collect();
             let degeneracy = c.degeneracy();
+            let target_electrons = ground_state
+                .options
+                .electrons_override
+                .unwrap_or(c.electrons);
             let mu = spectrum::fermi(
                 &eigenvalues,
                 &weights,
-                c.electrons,
+                target_electrons,
                 ground_state.options.smearing,
                 ground_state.options.width,
                 degeneracy,

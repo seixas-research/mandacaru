@@ -39,6 +39,8 @@ fn layout() -> Vec<(String, usize, usize, bool)> {
         ("w_delete_desc".into(), 12, 1, true),
         ("w_replace_head".into(), HEAD, 1, true),
         ("w_replace_desc".into(), 12, 1, true),
+        ("w_move_head".into(), EMBEDDING + HIDDEN, 3, true),
+        ("b_move_head".into(), 1, 3, true),
     ];
     for layer in 0..LAYERS {
         for letter in 0..3 {
@@ -89,13 +91,22 @@ impl<T: Real> Parameters<T> {
         let entries = value
             .as_object()
             .ok_or_else(|| invalid("network weights must be an object"))?;
-        if entries.len() != result.values.len() {
-            return Err(invalid(
-                "network weight layout differs from this model schema",
-            ));
+        for key in entries.keys() {
+            if !result.values.contains_key(key) {
+                return Err(invalid(
+                    "network weight layout differs from this model schema",
+                ));
+            }
         }
         for (name, matrix) in &mut result.values {
-            let row = &value[name];
+            let Some(row) = entries.get(name) else {
+                if name == "w_move_head" || name == "b_move_head" {
+                    continue;
+                }
+                return Err(invalid(
+                    "network weight layout differs from this model schema",
+                ));
+            };
             if row["rows"].as_u64() != Some(matrix.nrows() as u64)
                 || row["columns"].as_u64() != Some(matrix.ncols() as u64)
             {
@@ -353,4 +364,38 @@ fn head_with<T: Real>(
     let nonlinear = tape.matmul(hidden, p[head_key])?;
     let linear = tape.matmul(descriptors, p[desc_key])?;
     tape.add(linear, nonlinear)
+}
+
+/// Evaluates the 3-logit move-type head `[insert, delete, replace]` for `(graph, occupancy)`.
+pub fn move_logits_from_occ<T: Real>(
+    tape: &mut Tape<T>,
+    p: &BTreeMap<String, Id>,
+    (zh, za): (Id, Id),
+    occ: &DMatrix<T>,
+) -> Result<Id> {
+    let occ_id = tape.constant(occ)?;
+    let mean_c = tape.matmul(occ_id, za)?;
+    let state = tape.concat(&[zh, mean_c])?;
+    let logits = tape.matmul(state, p["w_move_head"])?;
+    tape.add(logits, p["b_move_head"])
+}
+
+/// Evaluates the 3-logit move-type head `[insert, delete, replace]` for `(graph, sequence)`.
+pub fn move_logits<T: Real>(
+    tape: &mut Tape<T>,
+    p: &BTreeMap<String, Id>,
+    (zh, za): (Id, Id),
+    sequence: &[usize],
+    pool_size: usize,
+) -> Result<Id> {
+    let mut occ = DMatrix::<T>::zeros(1, pool_size);
+    if !sequence.is_empty() {
+        let inv = T::constant(1.0 / sequence.len() as f64);
+        for &op in sequence {
+            if op < pool_size {
+                occ[(0, op)] += inv;
+            }
+        }
+    }
+    move_logits_from_occ(tape, p, (zh, za), &occ)
 }

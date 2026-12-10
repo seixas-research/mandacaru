@@ -1623,6 +1623,7 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
             history: &opt_history,
             symbols: Some(&syms),
             positions: Some(&pos),
+            cell: Some([[5.43, 0.0, 0.0], [0.0, 5.43, 0.0], [0.0, 0.0, 5.43]]),
             units: "Angstrom",
             energy_unit: "eV",
             fmax: Some(0.05),
@@ -1712,4 +1713,20 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
         panic!("expected status string");
     };
     assert!(status.starts_with("converged after 2 geometry steps"));
+    // The completion block reports the whole relaxation, not only its verdict.
+    assert_eq!(log_map_get(comp, "converged"), &LogValue::Bool(true));
+    assert_eq!(log_map_get(comp, "geometry_steps"), &LogValue::Int(2));
+    for key in [
+        "final_energy_eV",
+        "energy_change_eV",
+        "final_max_force",
+        "final_net_force",
+    ] {
+        assert!(
+            matches!(log_map_get(comp, key), LogValue::Float(_)),
+            "[RELAXATION COMPLETE] must report {key}"
+        );
+    }
+    // [FORCES] no longer carries a sign convention line.
+    assert!(!forces.iter().any(|(k, _)| k == "convention"));
 }

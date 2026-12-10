@@ -652,3 +652,34 @@ fn aligned_water_keeps_c2v_through_the_scf_on_a_resolved_grid() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn tetrahedron_and_spinor_degenerate_clusters_resolve_via_point_group_frame() {
+    // A regular tetrahedron of hydrogens rotated away from the lab axes: its t2 triple stays
+    // degenerate under lab quadrupole/cubic operators if untied, so `fix_frame` falls back to
+    // the point-group-adapted frame (`frame_adapted = true`) when needed and `require_frame` passes.
+    let s = 1.0f64;
+    let raw = [[s, s, s], [s, -s, -s], [-s, s, -s], [-s, -s, s]];
+    let (ctx, points) = hydrogens(&raw);
+    {
+        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
+        state.require_frame().unwrap();
+        let model = state.model(&base).unwrap();
+        if model.frame_adapted {
+            let err = state.require_lab_frame(&model, "test force").unwrap_err();
+            assert!(err.to_string().contains("point-group frame"), "{err}");
+        }
+        // GHF spinor on the same tetrahedron: 6-fold degenerate t2 spinor cluster resolved by
+        // `spinor_irreps` in `fix_frame`.
+        let spinor = solve(&base, Method::Hf("ghf"), [2, 2]);
+        spinor.require_frame().unwrap();
+        let spinor_model = spinor.model(&base).unwrap();
+        assert!(spinor_model.spinor);
+        let active = spinor
+            .active_model(&base, r#"{"orbitals": 2, "frozen": [0]}"#)
+            .unwrap();
+        assert_eq!(active.m, 2);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

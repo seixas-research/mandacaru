@@ -550,11 +550,21 @@ fn explicit_stress(
             "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
         ));
     }
-    if relaxed.factorized.take().is_some() {
-        return Err(mandacaru_math::Error::Unsupported(
-            "analytic crystal stress of a truncated double-factorized model is not implemented"
-                .into(),
-        ));
+    let truncated = match relaxed.factorized.take() {
+        Some(action) => {
+            if prepared.pair.is_none() {
+                prepared.pair = Some(integrals.prepare_pair_action(&action)?);
+            }
+            prepared
+                .pair
+                .as_ref()
+                .map(|held| integrals.pair_action_stress_prepared(held, &action))
+                .transpose()?
+        }
+        None => None,
+    };
+    if let Some((_, frame)) = &truncated {
+        relaxed.densities.weighted -= (frame + frame.transpose()) * 0.5;
     }
     if relaxed.kohn_sham_gradient.is_some() {
         return Err(mandacaru_math::Error::Unsupported(
@@ -566,7 +576,7 @@ fn explicit_stress(
         Some(held) => held,
         None => integrals.prepare_fixed_density()?,
     };
-    let stress = match &relaxed.spin_orbit {
+    let mut stress = match &relaxed.spin_orbit {
         Some(density) => mandacaru_molecular::periodic::paw::spinor_fixed_density_stress(
             integrals,
             &relaxed.densities,
@@ -574,6 +584,18 @@ fn explicit_stress(
         )?,
         None => integrals.fixed_density_stress_prepared(&grid, &relaxed.densities)?,
     };
+    if let Some((explicit, _)) = truncated {
+        for a in 0..3 {
+            for b in 0..3 {
+                stress.gradient[a][b] += explicit[a][b];
+            }
+        }
+        stress.sigma = std::array::from_fn(|a| {
+            std::array::from_fn(|b| {
+                0.5 * (stress.gradient[a][b] + stress.gradient[b][a]) / stress.volume
+            })
+        });
+    }
     prepared.grid = Some(grid);
     Ok(stress)
 }
@@ -1431,12 +1453,6 @@ fn check_device_setup(
                     .into(),
             ));
         }
-        if !model.spinor && model.bloch_orbitals.is_some() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "measured device derivatives use real supercell orbitals rather than complex Bloch orbitals"
-                    .into(),
-            ));
-        }
     }
     reference.require_unsplit(integrals, model, what)?;
     reference.require_lab_frame(model, what)?;
@@ -1756,6 +1772,16 @@ fn relax_device_densities(
                 integrals, reference, model, one, two,
             ),
         }
+    } else if let Some(c_bloch) = &model.bloch_orbitals {
+        let (one_lifted, two_lifted, canonical) =
+            lift_bloch_rdms(integrals, reference, model, c_bloch, model.m, one, two)?;
+        variational_gradient::relaxed_densities(
+            integrals,
+            reference,
+            &canonical,
+            &one_lifted,
+            two_lifted.as_slice(),
+        )
     } else {
         let one_re: Vec<f64> = one.iter().map(|v| v.re).collect();
         let two_re: Vec<f64> = two.iter().map(|v| v.re).collect();

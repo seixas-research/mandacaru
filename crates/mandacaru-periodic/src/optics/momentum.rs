@@ -42,7 +42,7 @@ use super::super::{
 use crate::real::PeriodicReal;
 use mandacaru_math::{
     angular::cartesian, angular::complex, archive::Scalar, fft::Fft3, raised_tolerance, reciprocal,
-    storage::ComplexSamples, Context, Real, Result, C64,
+    storage::ComplexSamples, storage::StoredMatrix, Context, Real, Result, C64,
 };
 use mandacaru_paw::{
     momentum::one_center_gradient, momentum::SphereWaves, pair_tables::angular_rule,
@@ -261,18 +261,49 @@ pub fn kinetic_potential<'a, R: PeriodicReal>(
 pub struct VelocityOperators<'a, R: Real = f64> {
     pub hubbard: Option<(&'a Matrix<R>, bool)>,
     pub kinetic: Option<&'a [R]>,
+    pub exchange: Option<(&'a Crystal<R>, &'a [StoredMatrix<R>], usize)>,
 }
 
-/// The DFT+U and meta-GGA velocity operators of `state` for spin channel `channel`.
+/// The DFT+U, meta-GGA, and screened-exchange velocity operators of `state` for spin channel `channel`.
 pub fn velocity_operators<'a, R: PeriodicReal>(
-    crystal: &Crystal<R>,
+    crystal: &'a Crystal<R>,
     state: &'a PeriodicResult<R>,
     channel: usize,
 ) -> Result<VelocityOperators<'a, R>> {
+    let exchange = if crystal.screened_exchange()?.is_some() {
+        Some((crystal, state.matrices.as_slice(), channel))
+    } else {
+        None
+    };
     Ok(VelocityOperators {
         hubbard: hubbard_operator(crystal, state, channel),
         kinetic: kinetic_potential(crystal, state, channel)?,
+        exchange,
     })
+}
+
+/// Exact-exchange velocity commutator `i [V_x, r]` (grid + compensation + PAW one-center) at
+/// `point` in the Bloch LCAO basis (`m x m` or `2m x 2m` for spinor).
+fn exchange_velocity_at<R: PeriodicReal>(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    crystal: &Crystal<R>,
+    matrices: &[StoredMatrix<R>],
+    point: &KPoint<R>,
+    spin: usize,
+) -> Result<[Matrix<R>; 3]>
+where
+    Complex<R>: Scalar,
+{
+    let (mut velocity, one_center_op) =
+        crystal.hybrid_exchange_velocity_at_k(matrices, point, spin)?;
+    if let Some(op) = one_center_op {
+        let one_center_vel = hubbard_velocity(ctx, setup, point.k, &op, crystal.spinor)?;
+        for (to, v) in velocity.iter_mut().zip(&one_center_vel) {
+            *to += v;
+        }
+    }
+    Ok(velocity)
 }
 
 /// The meta-GGA velocity commutator `i [V_tau, r] = 1/2 (v_tau p + p v_tau)` in the band basis
@@ -646,7 +677,10 @@ pub fn band_momenta<R: PeriodicReal>(
     frame: &Frame<R>,
     k: [f64; 3],
     one_center: &[Matrix; 3],
-) -> Result<BandMomenta<R>> {
+) -> Result<BandMomenta<R>>
+where
+    Complex<R>: Scalar,
+{
     band_momenta_with_hubbard(ctx, setup, mesh, frame, k, one_center, None)
 }
 
@@ -659,7 +693,10 @@ pub fn band_momenta_with_hubbard<R: PeriodicReal>(
     k: [f64; 3],
     one_center: &[Matrix; 3],
     hubbard: Option<(&Matrix<R>, bool)>,
-) -> Result<BandMomenta<R>> {
+) -> Result<BandMomenta<R>>
+where
+    Complex<R>: Scalar,
+{
     band_momenta_with(
         ctx,
         setup,
@@ -670,6 +707,7 @@ pub fn band_momenta_with_hubbard<R: PeriodicReal>(
         VelocityOperators {
             hubbard,
             kinetic: None,
+            exchange: None,
         },
     )
 }
@@ -684,7 +722,10 @@ pub fn band_momenta_with<R: PeriodicReal>(
     k: [f64; 3],
     one_center: &[Matrix; 3],
     operators: VelocityOperators<'_, R>,
-) -> Result<BandMomenta<R>> {
+) -> Result<BandMomenta<R>>
+where
+    Complex<R>: Scalar,
+{
     let whole = momenta(
         ctx,
         setup,
@@ -733,7 +774,7 @@ pub fn band_momenta_with<R: PeriodicReal>(
                             "the spin-orbit velocity does not match the frame's coefficients",
                         ));
                     }
-                    let v = rounded::<R>(&Matrix::from_row_slice(size, size, v.as_slice()));
+                    let v = rounded::<R>(&Matrix::<f64>::from_row_slice(size, size, v.as_slice()));
                     *to += c.adjoint() * v * c;
                 }
             }
@@ -750,6 +791,21 @@ pub fn band_momenta_with<R: PeriodicReal>(
         for (to, v) in matrices.iter_mut().zip(&velocity) {
             *to += v;
         }
+    }
+    if let Some((crystal, density_matrices, spin)) = operators.exchange {
+        let point = crystal
+            .points
+            .iter()
+            .find(|p| {
+                (p.k[0] - k[0]).abs() < 1e-12
+                    && (p.k[1] - k[1]).abs() < 1e-12
+                    && (p.k[2] - k[2]).abs() < 1e-12
+            })
+            .ok_or_else(|| {
+                invalid("hybrid exchange velocity commutator requires a crystal mesh k-point")
+            })?;
+        let velocity = exchange_velocity_at(ctx, setup, crystal, density_matrices, point, spin)?;
+        add_basis_term(&mut matrices, &velocity, &frame.coefficients);
     }
     Ok(BandMomenta {
         matrices,
@@ -857,6 +913,40 @@ pub fn basis_momenta_with<R: PeriodicReal>(
         matrices,
         residual: whole.residual,
     })
+}
+
+/// [`basis_momenta_with`] with optional exact-exchange velocity commutator `i [V_x, r]`.
+#[allow(clippy::too_many_arguments)]
+pub fn basis_momenta_with_operators<R: PeriodicReal>(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    mesh: &Mesh,
+    point: &KPoint<R>,
+    one_center: &[Matrix; 3],
+    spinor: bool,
+    operators: VelocityOperators<'_, R>,
+) -> Result<BandMomenta<R>>
+where
+    Complex<R>: Scalar,
+{
+    let hubbard = operators.hubbard.map(|(op, _)| op);
+    let mut out = basis_momenta_with(
+        ctx,
+        setup,
+        mesh,
+        point,
+        one_center,
+        spinor,
+        hubbard,
+        operators.kinetic,
+    )?;
+    if let Some((crystal, density_matrices, spin)) = operators.exchange {
+        let velocity = exchange_velocity_at(ctx, setup, crystal, density_matrices, point, spin)?;
+        for (to, v) in out.matrices.iter_mut().zip(&velocity) {
+            *to += v;
+        }
+    }
+    Ok(out)
 }
 
 /// `P = P_grid + proj Delta p proj^dagger` of the functions whose grid samples are the rows of
@@ -1071,7 +1161,7 @@ where
     let e = direction.map(|v| v / norm);
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
-    let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined)?;
+    let manifold = sampler.manifold(Bands::Occupied, Metal::Undefined).ok();
     let one_center = one_center_momentum(ctx, sampler.setup)?;
     let grid_mesh = Mesh::new(ctx, &sampler.setup.grid)?;
     let all: Vec<Vec<usize>> = (0..sampler.channels())
@@ -1111,20 +1201,52 @@ where
         let along = &momenta.matrices[0] * Complex::new(e[0], R::ZERO)
             + &momenta.matrices[1] * Complex::new(e[1], R::ZERO)
             + &momenta.matrices[2] * Complex::new(e[2], R::ZERO);
-        let (lo, hi) = manifold.ranges[s];
         let energies = frame.energies.as_slice();
-        for v in lo..hi {
-            for c in hi..energies.len() {
-                let gap = energies[c] - energies[v];
-                if gap <= R::ZERO {
-                    return Err(invalid("an empty band lies below an occupied one"));
+        if let Some(ref manifold) = manifold {
+            let (lo, hi) = manifold.ranges[s];
+            for v in lo..hi {
+                for c in hi..energies.len() {
+                    let gap = energies[c] - energies[v];
+                    if gap <= R::ZERO {
+                        return Err(invalid("an empty band lies below an occupied one"));
+                    }
+                    out.channels.push(s);
+                    out.gaps.push(gap);
+                    out.weights.push(weight * along[(c, v)].norm_sqr());
+                    out.cross.push(std::array::from_fn(|axis| {
+                        weight * (along[(c, v)].conj() * momenta.matrices[axis][(c, v)]).re
+                    }));
                 }
-                out.channels.push(s);
-                out.gaps.push(gap);
-                out.weights.push(weight * along[(c, v)].norm_sqr());
-                out.cross.push(std::array::from_fn(|axis| {
-                    weight * (along[(c, v)].conj() * momenta.matrices[axis][(c, v)]).re
-                }));
+            }
+        } else {
+            // Metal / fractional-occupation branch: sum over all (v, c) pairs with f_v > f_c,
+            // weighting each interband transition by (f_v - f_c) / degeneracy.
+            let fermi = sampler.state.fermi.report();
+            let width_smear = sampler.state.options.width.report().max(1e-6);
+            let smearing = sampler.state.options.smearing;
+            let deg = sampler.degeneracy();
+            let occ: Vec<f64> = energies
+                .iter()
+                .map(|e_n| deg * smearing.occupation((e_n.report() - fermi) / width_smear))
+                .collect();
+            for v in 0..energies.len() {
+                for c in (v + 1)..energies.len() {
+                    let gap = energies[c] - energies[v];
+                    if gap <= R::constant(1e-5) {
+                        continue;
+                    }
+                    let occ_diff = (occ[v] - occ[c]) / deg;
+                    if occ_diff <= 1e-6 {
+                        continue;
+                    }
+                    let w_occ = weight * R::constant(occ_diff);
+                    out.channels.push(s);
+                    out.gaps.push(gap);
+                    out.weights.push(w_occ * along[(c, v)].norm_sqr());
+                    out.cross.push(std::array::from_fn(|axis| {
+                        w_occ * (along[(c, v)].conj() * momenta.matrices[axis][(c, v)]).re
+                    }));
+                }
             }
         }
         Ok(())

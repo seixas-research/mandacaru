@@ -77,7 +77,8 @@ class CalculationResult:
     @property
     def energy_hartree(self):
         if self._reference is not None and self._problem is None:
-            parts = [self._raw["electronic_energy"], self._raw["nuclear_repulsion"], self._raw.get("excitation", 0.0)]
+            dh_scaled = self._raw.get("double_hybrid", {}).get("mp2_scaled_ha", 0.0)
+            parts = [self._raw["electronic_energy"], self._raw["nuclear_repulsion"], self._raw.get("excitation", 0.0), dh_scaled]
         elif "energies_ha" in self._raw:
             parts = [float(self._raw["energies_ha"][0])]
         else:
@@ -140,6 +141,14 @@ class CalculationResult:
     @property
     def free_energy_ev(self):
         return _native.to_user_units(float(self.free_energy_hartree), "energy")
+
+    @property
+    def double_hybrid(self):
+        """Double-hybrid SCF + post-SCF MP2 breakdown in the result's energy unit, or ``None``."""
+        dh = self._raw.get("double_hybrid")
+        if dh is None:
+            return None
+        return {"hybrid_scf_energy": self._in_unit(dh["hybrid_scf_energy_ha"]), "mp2_correlation": self._in_unit(dh["correlation_energy"]), "mp2_os_correlation": self._in_unit(dh["os_energy"]), "mp2_ss_correlation": self._in_unit(dh["ss_energy"]), "mp2_scale": dh["mp2_scale"], "mp2_scaled_energy": self._in_unit(dh["mp2_scaled_ha"]), "total_energy": self._in_unit(dh["total_energy_ha"])}
 
     @property
     def optimal_energy(self):

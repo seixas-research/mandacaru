@@ -920,7 +920,7 @@ class TestPerformanceBlock:
 
     def test_resources_are_recorded(self, relaxation):
         performance = parse_output(relaxation)["performance"]
-        assert performance["integration_backend"] == "Rust"
+        assert "integration_backend" not in performance
         # The block owns the processor layout: written once per step, nowhere else in the log,
         # and no bare thread count beside it.
         assert performance["parallelization"] == "kpts 1 x bands 1 x threads 2 (2 workers)"
@@ -1143,10 +1143,31 @@ class TestGeometryOptimizationSummary:
 
     def test_the_relaxed_geometry_is_the_final_one(self, relaxed):
         out, atoms, _opt = relaxed
-        geometry = parse_output(out)["optimization"]["relaxed_geometry"]
+        opt_block = parse_output(out)["optimization"]
+        geometry = opt_block["relaxed_geometry"]
         assert [row[0] for row in geometry] == atoms.get_chemical_symbols()
         assert np.allclose([row[1:] for row in geometry], atoms.get_positions(),
                            atol=1e-9)
+        assert np.allclose(opt_block["cell_vectors"], atoms.cell.array, atol=1e-9)
+
+    def test_periodic_dft_txt_reports_paw_dataset_and_elements(self, tmp_path):
+        if not os.environ.get("MANDACARU_PAW_PATH"):
+            pytest.skip("MANDACARU_PAW_PATH is not set")
+        from ase.build import bulk
+        from mandacaru import Mandacaru
+
+        out = tmp_path / "si_dft.txt"
+        si = bulk("Si", "diamond", a=5.43)
+        si.calc = Mandacaru(
+            method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size": "SZ"},
+            grid_spacing=0.45, kpts={"size": (1, 1, 1), "gamma": True},
+            smearing={"method": "fermi-dirac", "width": 0.1}, txt=str(out), trace=False,
+        )
+        si.get_potential_energy()
+        basis = parse_output(str(out))["steps"][0]["basis"]
+        assert "paw_dataset" in basis and "pbe-sr" in basis["paw_dataset"]
+        assert "dataset_xc" in basis
+        assert [row["element"] for row in basis["datasets"]] == ["Si"]
 
     def test_the_footer_states_the_verdict_against_fmax(self, relaxed):
         out, _atoms, opt = relaxed
@@ -1828,7 +1849,7 @@ def test_symmetry_log_section_reports_material_magnetic_and_double_group(tmp_pat
     assert sym_mol["point_group"] == "C2v"
     # The orbitals keep multiplets whole under the operations found at 0.02 bohr: the same group here.
     assert sym_mol["orbital_symmetry_group"].startswith("C2v (operations within 0.02 bohr")
-    assert "material_symmetry_discussion" in sym_mol
+    assert "orbital_symmetry_group" in sym_mol
     assert "magnetic_symmetry" not in sym_mol
     assert "spin_orbit_double_group" not in sym_mol
 

@@ -67,7 +67,10 @@ fn the_float32_closed_shell_hessian_and_solve_are_the_float64_ones() {
     };
     let size = wide_hessian.dimension();
     assert_eq!(size, narrow_hessian.dimension());
-    let (dense64, dense32) = (wide_hessian.dense().unwrap(), narrow_hessian.dense().unwrap());
+    let (dense64, dense32) = (
+        wide_hessian.dense().unwrap(),
+        narrow_hessian.dense().unwrap(),
+    );
     compare(
         "closed-shell Hessian (assembled)",
         dense64.as_slice(),
@@ -129,7 +132,10 @@ fn the_float32_open_shell_hessian_and_solve_are_the_float64_ones() {
     };
     let size = wide_hessian.dimension();
     assert_eq!(size, narrow_hessian.dimension());
-    let (dense64, dense32) = (wide_hessian.dense().unwrap(), narrow_hessian.dense().unwrap());
+    let (dense64, dense32) = (
+        wide_hessian.dense().unwrap(),
+        narrow_hessian.dense().unwrap(),
+    );
     compare(
         "open-shell Hessian (assembled)",
         dense64.as_slice(),

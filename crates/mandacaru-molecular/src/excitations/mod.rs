@@ -802,7 +802,9 @@ pub fn excitations_of<R: MolecularReal>(
             (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
         ) {
             let found = excitations(integrals, reference, request)?;
-            if let Ok(found) = (Box::new(found) as Box<dyn std::any::Any>).downcast::<Excitations<R>>() {
+            if let Ok(found) =
+                (Box::new(found) as Box<dyn std::any::Any>).downcast::<Excitations<R>>()
+            {
                 return Ok(*found);
             }
         }

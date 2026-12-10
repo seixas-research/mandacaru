@@ -134,3 +134,8 @@ class TestSearchModes:
         pp = generate_paw("O", local_shift=-3.0, ghosts="keep")
         assert pp.search.label == "first construction" and pp.defects == {}
         assert pp.local_shift == -3.0
+
+    @pytest.mark.parametrize("xc", ["r2scan", "rpbe", "pbesol"])
+    def test_semilocal_functionals_generate_paw(self, xc):
+        pp = generate_paw("H", xc=xc, ghosts="keep")
+        assert pp.xc == xc

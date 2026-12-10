@@ -704,11 +704,6 @@ pub fn partial_charges<R: MolecularReal>(
     grid: Option<&SpatialGrid>,
     interpolate: bool,
 ) -> Result<mandacaru_math::partial_charges::PartialCharges> {
-    let native_grid = grid.is_none();
-    let grid = grid.unwrap_or(&integrals.grid);
-    let analysis = analyze(integrals, reference, active)?;
-    let d_re = analysis.density.map(|z| z.re);
-    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let positions = integrals.geometry.positions();
     let numbers = integrals.geometry.numbers();
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
@@ -716,6 +711,46 @@ pub fn partial_charges<R: MolecularReal>(
     } else {
         numbers.iter().map(|&z| f64::from(z)).collect()
     };
+    let analysis = analyze(integrals, reference, active)?;
+    let d_re = analysis.density.map(|z| z.re);
+    if method.eq_ignore_ascii_case("mulliken") {
+        let n_atoms = positions.len();
+        let m = integrals.basis.orbitals.len();
+        let ovl = nalgebra::DMatrix::from_row_slice(m, m, integrals.overlap.as_slice())
+            .map(|v| v.report());
+        let lowdin = nalgebra::DMatrix::from_row_slice(m, m, integrals.lowdin.as_slice())
+            .map(|v| v.report());
+        let d_f64 = d_re.map(|v| v.report());
+        let s_half = lowdin.transpose() * &ovl;
+        let ps = &lowdin * &d_f64 * s_half;
+        let mut populations = vec![0.0f64; n_atoms];
+        for (mu, orb) in integrals.basis.orbitals.iter().enumerate() {
+            if orb.atom < n_atoms {
+                populations[orb.atom] += ps[(mu, mu)];
+            }
+        }
+        let charges: Vec<f64> = valence_charges
+            .iter()
+            .zip(&populations)
+            .map(|(&z, &p)| z - p)
+            .collect();
+        let total_electrons: f64 = populations.iter().sum();
+        let net_charge: f64 = charges.iter().sum();
+        return Ok(mandacaru_math::partial_charges::PartialCharges {
+            method: "mulliken".into(),
+            charges,
+            populations,
+            total_electrons,
+            net_charge,
+            grid_electrons: total_electrons,
+            augmentation: vec![0.0; n_atoms],
+            interpolated: false,
+            magnetic_moments: None,
+        });
+    }
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
+    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let augmentation = paw_augmentation_for_matrix(integrals, &d_re);
     let proatomic = if method.eq_ignore_ascii_case("hirshfeld") {
         Some(hirshfeld_proatomic(integrals, numbers, &valence_charges))
@@ -763,6 +798,34 @@ pub fn hirshfeld_volume_ratios<R: MolecularReal>(
         density.as_slice(),
         positions,
         &proatomic,
+    )
+}
+
+/// Compute `MBD-NL` [`mandacaru_models::mbd::AimParameters`] from the converged molecular electron
+/// density on `grid` via VV polarizability partitioning and jellium cutoff (`Hermann2020`).
+pub fn mbd_nl_aim_parameters<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    active: Option<ActiveDensity<'_, R>>,
+    grid: Option<&SpatialGrid>,
+    n_freq: usize,
+) -> Result<mandacaru_models::mbd::AimParameters> {
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
+    let analysis = analyze(integrals, reference, active)?;
+    let d_re = analysis.density.map(|z| z.re);
+    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
+    let rho_f64: Vec<f64> = density.as_slice().iter().map(|v| v.report()).collect();
+    let positions = integrals.geometry.positions();
+    let numbers = integrals.geometry.numbers();
+    let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
+        corr.charges.clone()
+    } else {
+        numbers.iter().map(|&z| f64::from(z)).collect()
+    };
+    let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
+    mandacaru_models::mbd_nl::compute_mbd_nl_aim_parameters(
+        grid, &rho_f64, None, None, numbers, positions, &proatomic, n_freq,
     )
 }
 

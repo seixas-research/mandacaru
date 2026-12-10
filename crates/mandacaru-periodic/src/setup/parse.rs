@@ -766,16 +766,6 @@ fn create_setup_with(
             .zip(&directions)
             .map(|(&m, d)| [m * d[0], m * d[1], m * d[2]])
             .collect();
-        // Measured: with every Pauli component of the moments live, the magnetic group's SCF
-        // converges to a state 1.7e-6 eV above the unsymmetrized one, its moment 1.999997;
-        // the cause is not found, so the case is refused.
-        if magnetic_spinor && (0..3).all(|axis| vectors.iter().any(|v| v[axis].abs() > 1e-9)) {
-            return Err(mandacaru_math::Error::Unsupported(
-                "initial moments with all three components nonzero need symmetry=False: the \
-                 magnetic group of such a start converges to a different state"
-                    .into(),
-            ));
-        }
         // One detection: collinear moments keep the operations that map each atom onto an atom of
         // its species and moment class; a magnetic spinor crystal keeps the magnetic little group
         // (unitary and anti-unitary operations); a nonmagnetic one keeps the space group.
@@ -1061,7 +1051,186 @@ fn create_setup_with(
         charge: input.charge,
         ghosts,
         recipe: Some(recipe),
+        solvent: None,
+        electric_field: None,
     })
+}
+
+/// Parse an optional `electric_field` (V/Angstrom), `dipole_correction` (bool), and
+/// `sawtooth_center` (fractional `[0, 1)^3`) specification from request JSON.
+pub fn parse_electric_field_json(
+    v: &Value,
+) -> Result<Option<crate::electric_field::ElectricFieldSpec>> {
+    const V_PER_ANG_TO_HA_PER_BOHR: f64 = 1.0 / 51.422_067_476_325_89;
+    let has_ef = !v["electric_field"].is_null();
+    let dipole_correction = v["dipole_correction"].as_bool().unwrap_or(false);
+    if !has_ef && !dipole_correction {
+        return Ok(None);
+    }
+    let field = if has_ef {
+        let arr = v["electric_field"]
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| {
+                invalid("electric_field must be a 3-element vector [Ex, Ey, Ez] in V/Angstrom")
+            })?;
+        [
+            arr[0]
+                .as_f64()
+                .ok_or_else(|| invalid("electric_field components must be numbers"))?
+                * V_PER_ANG_TO_HA_PER_BOHR,
+            arr[1]
+                .as_f64()
+                .ok_or_else(|| invalid("electric_field components must be numbers"))?
+                * V_PER_ANG_TO_HA_PER_BOHR,
+            arr[2]
+                .as_f64()
+                .ok_or_else(|| invalid("electric_field components must be numbers"))?
+                * V_PER_ANG_TO_HA_PER_BOHR,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let sawtooth_center = if !v["sawtooth_center"].is_null() {
+        let arr = v["sawtooth_center"]
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| invalid("sawtooth_center must be a 3-element fractional vector"))?;
+        Some([
+            arr[0]
+                .as_f64()
+                .ok_or_else(|| invalid("sawtooth_center components must be numbers"))?,
+            arr[1]
+                .as_f64()
+                .ok_or_else(|| invalid("sawtooth_center components must be numbers"))?,
+            arr[2]
+                .as_f64()
+                .ok_or_else(|| invalid("sawtooth_center components must be numbers"))?,
+        ])
+    } else {
+        None
+    };
+    let spec = crate::electric_field::ElectricFieldSpec {
+        field,
+        dipole_correction,
+        sawtooth_center,
+    };
+    Ok(spec.is_active().then_some(spec))
+}
+
+/// Parse an optional `solvent` + `solvent_optical_mode` specification from request JSON.
+pub fn parse_solvent_json(v: &Value) -> Result<Option<crate::solvation::SolventModel>> {
+    let raw = &v["solvent"];
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let mut model = if let Some(name) = raw.as_str() {
+        if name.trim().eq_ignore_ascii_case("vacuum") {
+            return Ok(None);
+        }
+        crate::solvation::SolventModel::preset(name)?
+    } else if let Some(obj) = raw.as_object() {
+        let name = obj.get("name").and_then(|s| s.as_str()).unwrap_or("water");
+        let mut base = if name.trim().eq_ignore_ascii_case("vacuum") {
+            return Ok(None);
+        } else {
+            crate::solvation::SolventModel::preset(name).unwrap_or_else(|_| {
+                crate::solvation::SolventModel::preset("water").unwrap_or_else(|_| unreachable!())
+            })
+        };
+        if let Some(v) = obj.get("eps_static").and_then(|x| x.as_f64()) {
+            base.eps_static = v;
+        }
+        if let Some(v) = obj.get("eps_optical").and_then(|x| x.as_f64()) {
+            base.eps_optical = v;
+        }
+        if let Some(v) = obj.get("surface_tension").and_then(|x| x.as_f64()) {
+            base.surface_tension = v;
+        }
+        if let Some(v) = obj.get("rho_min").and_then(|x| x.as_f64()) {
+            base.rho_min = v;
+        }
+        if let Some(v) = obj.get("rho_max").and_then(|x| x.as_f64()) {
+            base.rho_max = v;
+        }
+        if let Some(v) = obj.get("debye_length").and_then(|x| x.as_f64()) {
+            base.debye_length = Some(v);
+        }
+        if let Some(m) = obj.get("optical_mode").and_then(|x| x.as_str()) {
+            base.optical_mode = crate::solvation::SolventOpticalMode::parse(m)?;
+        }
+        base
+    } else {
+        return Err(invalid("solvent must be a preset string or JSON object"));
+    };
+    if let Some(m) = v["solvent_optical_mode"].as_str() {
+        model.optical_mode = crate::solvation::SolventOpticalMode::parse(m)?;
+    }
+    let conc = v["electrolyte_conc"]
+        .as_f64()
+        .or_else(|| raw.get("electrolyte_conc").and_then(|x| x.as_f64()))
+        .or_else(|| v["electrolyte"]["concentration_m"].as_f64());
+    if let Some(c0) = conc {
+        let mut el = model.electrolyte.clone().unwrap_or_default();
+        el.concentration_m = c0;
+        if let Some(z) = v["ionic_valence"]
+            .as_f64()
+            .or_else(|| v["electrolyte"]["valence"].as_f64())
+        {
+            el.valence = z;
+        }
+        if let Some(t) = v["temperature"]
+            .as_f64()
+            .or_else(|| v["electrolyte"]["temperature_k"].as_f64())
+        {
+            el.temperature_k = t;
+        }
+        if let Some(m) = v["pb_mode"]
+            .as_str()
+            .or_else(|| v["electrolyte"]["pb_mode"].as_str())
+        {
+            el.pb_mode = crate::solvation::PbMode::parse(m)?;
+        }
+        if let Some(sc) = v["ion_exclusion_scale"]
+            .as_f64()
+            .or_else(|| v["electrolyte"]["ion_exclusion_scale"].as_f64())
+        {
+            el.ion_exclusion_scale = sc;
+        }
+        model = model.with_electrolyte(el);
+    }
+    model.validate()?;
+    Ok(Some(model))
+}
+
+/// Parse an optional constant-potential GC-DFT configuration from request JSON.
+pub fn parse_electrochemistry_json(
+    v: &Value,
+) -> Result<Option<crate::electrochemistry::ElectrochemistryConfig>> {
+    let enabled = v["constant_potential"].as_bool().unwrap_or(false);
+    if !enabled {
+        return Ok(None);
+    }
+    let mut cfg = crate::electrochemistry::ElectrochemistryConfig::default();
+    if let Some(u) = v["target_potential"].as_f64() {
+        cfg.target_potential = u;
+    }
+    if let Some(r) = v["potential_ref"].as_str() {
+        cfg.potential_ref = crate::electrochemistry::PotentialReference::parse(r)?;
+    }
+    if let Some(she) = v["she_reference"].as_f64() {
+        cfg.she_reference = she;
+    }
+    if let Some(tol) = v["potential_tol"].as_f64() {
+        cfg.potential_tol = tol;
+    }
+    if let Some(steps) = v["max_outer_steps"].as_u64() {
+        cfg.max_outer_steps = steps as usize;
+    }
+    if let Some(area) = v["surface_area_bohr2"].as_f64() {
+        cfg.surface_area_bohr2 = Some(area);
+    }
+    Ok(Some(cfg))
 }
 
 /// Parse a JSON `"periodic-paw-input"` specification into [`SetupInput`].

@@ -60,7 +60,7 @@ class Mandacaru(ASEProperties, Calculator):
         load_hamiltonian=None, save_hamiltonian=None, native_model=None,
         checkpoint=None, checkpoint_every=None, resume=None,
         transfer=False, transfer_threshold=0.9, transfer_steps=None, transfer_temperature=None,
-        transfer_from=None, update_between_geometries=False,
+        transfer_from=None, update_between_geometries=False, adaptive_exploration=False,
         pool=None, ansatz="uccsd", trotter=False, include_singles=True, sector=None, sparse=False, taper=False,
         convergence=None, max_iterations=50, quenching=True, tetris=False, prune=False,
         weights=None, num_states=2, atomic_units=False, trace=False, txt=None, gradient="analytic", profile=None,
@@ -74,7 +74,7 @@ class Mandacaru(ASEProperties, Calculator):
         kinetic="spectral", two_body=None, paw_dataset=None, project_translation="auto",
         kpts=None, crystal_orbitals="k-space", smearing=None, periodic_scf_options=None,
         eigensolver="davidson", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None,
-        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None):
+        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None, solvent=None, solvent_optical_mode=None, electrolyte_conc=None, ionic_valence=None, electrolyte_temperature=None, pb_mode=None, ion_exclusion_scale=None, charge_analysis=None, electric_field=None, dipole_correction=False, sawtooth_center=None):
         super().__init__()
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         defaults = {
@@ -209,8 +209,9 @@ class Mandacaru(ASEProperties, Calculator):
                 screen_hamiltonian_terms=opts["screen_hamiltonian_terms"],
                 strip_zero_operators=opts["strip_zero_operators"], carry_hessian=opts["carry_hessian"],
                 transfer_temperature=opts["transfer_temperature"],
+                adaptive_exploration=opts["adaptive_exploration"],
             )
-        elif opts["max_steps"] is not None or opts["record"] is not None or opts["screen_insertions"] or opts["proposal_model"] is not None:
+        elif opts["max_steps"] is not None or opts["record"] is not None or opts["screen_insertions"] or opts["proposal_model"] is not None or opts["adaptive_exploration"]:
             raise ValueError("architecture-search controls require vasqa, valsqa, subspace-vasqa or subspace-valsqa")
         self._optimizer = self._session.optimizer(opts["optimizer"], opts["shots"], self._convergence)
         self._geometry = self._attached_atoms = self._force_grid = None
@@ -222,8 +223,7 @@ class Mandacaru(ASEProperties, Calculator):
         self._kpts_spec, self._crystal_orbitals = _native.Session.kpts(opts["kpts"]), _native.Session.crystal_orbitals(opts["crystal_orbitals"])
         self._periodic_options, self._molecular_smearing = dict(opts["periodic_scf_options"] or {}), {}
         eigensolver = _native.Session.eigensolver(opts["eigensolver"])
-        if eigensolver is not None:
-            self._periodic_options.setdefault("eigensolver", eigensolver)
+        if eigensolver is not None: self._periodic_options.setdefault("eigensolver", eigensolver)
         self._periodic_options.setdefault("switch_tolerance", 0.01)
         self._periodic_options["exxdiv_treatment"] = self._session.exchange_divergence(
             opts["exxdiv_treatment"], opts["gygi_baldereschi"], opts["periodic_scf_options"],
@@ -231,6 +231,14 @@ class Mandacaru(ASEProperties, Calculator):
         if load_crystal is None and self._periodic_options["exxdiv_treatment"] != "none":
             _native.Session.refuse_divergence_without_hybrid(self._periodic_options["exxdiv_treatment"], self._xc, periodic=True)
         self._periodic_symmetry = opts["symmetry"]
+        self._solvent_options = {k: opts[k] for k in ("solvent", "solvent_optical_mode", "electrolyte_conc", "ionic_valence", "electrolyte_temperature", "pb_mode", "ion_exclusion_scale") if opts[k] is not None}
+        self._charge_analysis = opts["charge_analysis"]
+        self._electric_field_options = {
+            k: opts[k] for k in ("electric_field", "dipole_correction", "sawtooth_center")
+            if opts[k] not in (None, False)
+        }
+        if self._electric_field_options.get("electric_field") is not None:
+            self._periodic_symmetry = False
         self._hubbard_u = hubbard.validate(opts["hubbard_u"], xc=self._xc, precision=opts["precision"])
         atoms = opts["atoms"]
         if atoms is not None:
@@ -405,6 +413,8 @@ class Mandacaru(ASEProperties, Calculator):
     def _mean_field(self, geometry):
         with self._stage("integration: molecular integrals"):
             self.integrals = self._molecular_integrals(geometry)
+        if (ef := self._electric_field_options.get("electric_field")) is not None:
+            self.integrals.apply_electric_field([float(v) for v in ef])
         particles = self.integrals.particles(
             charge=self._charge, n_electrons=self._n_electrons,
             magnetic_moments=[float(m) for m in geometry.magnetic_moments],
@@ -425,16 +435,21 @@ class Mandacaru(ASEProperties, Calculator):
             else:
                 extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
                 self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra, **self._scf_checkpoint)
-        return CalculationResult(
+        result = CalculationResult(
             method=self.method, context=self.context, reference=self.native_reference, integrals=self.integrals,
             mapping=self._mapping, active_space=self._active_spec,
             two_body=(self._two_body_representation, self._two_body_truncation_ha),
             atomic_units=self._atomic_units, dispersion=self._dispersion(geometry),
         )
+        if self.method == "dft" and self.native_reference.converged:
+            if dh_ac := next((f["double_hybrid"] for f in _native.functional_table() if f["name"] == self.xc), None):
+                with self._stage("post-SCF MP2"):
+                    result._raw["double_hybrid"] = self.integrals.kohn_sham_mp2(self.native_reference, scale=float(dh_ac))
+        return result
 
     def _dispersion(self, geometry, *, periodic=None):
         if self._vdw == "ts": return self.context.tkatchenko_scheffler(geometry.native(), self.xc)
-        return self.context.mbd(geometry.native(), self.xc, self._mbd_options, periodic=periodic, reference=self.native_reference, crystal=getattr(self, "periodic_problem", None)) if self._vdw == "mbd" else None
+        return self.context.mbd(geometry.native(), self.xc, self._mbd_options, periodic=periodic, reference=self.native_reference, crystal=getattr(self, "periodic_problem", None)) if self._vdw in ("mbd", "mbd-nl") else None
 
     def _molecular_integrals(self, geometry):
         if (
@@ -551,12 +566,17 @@ class Mandacaru(ASEProperties, Calculator):
                 opts["initial_hessian"] = carried["hessian"]
         resumed = None if self._resume_path is None else self.context.read_snapshot(str(self._resume_path), "mandacaru-wavefunction-checkpoint")
         executor = None
+        if self._execute_circuits:
+            if self._search is not None and self.capabilities.objective == "subspace":
+                raise NotImplementedError("subspace architecture search requires local state vectors")
+            from .integrations.circuits import CircuitExecutor, preflight_run_budget
+
+            executor = CircuitExecutor(self)
+            preflight_run_budget(self, opts)
         if self._search is None and self.capabilities.objective == "subspace":
-            if self._execute_circuits:
-                raise NotImplementedError("subspace SDK execution requires a multi-reference executor")
             weights = [2.0, 1.0] if self._weights is None else list(self._weights)
             with self._stage("parameter optimization"):
-                raw = self.problem.solve_subspace(weights, resume=resumed, **{k: v for k, v in opts.items() if k not in ("quenching", "tetris", "prune")})
+                raw = self.problem.solve_subspace(weights, resume=resumed, executor=executor, **{k: v for k, v in opts.items() if k not in ("quenching", "tetris", "prune")})
             for note in raw.get("notes", ()):
                 warnings.warn(note, RuntimeWarning, stacklevel=2)
             if self._checkpoint_path is not None:
@@ -573,13 +593,6 @@ class Mandacaru(ASEProperties, Calculator):
                     info["energy"] = _native.to_user_units(float(info["energy_ha"]), "energy", atomic_units=self._atomic_units)
                     info["ansatz"] = AnsatzView(self.problem, info["indices"], True)
                     callback(info)
-            if self._execute_circuits:
-                if self.capabilities.objective == "subspace":
-                    raise NotImplementedError("subspace architecture search requires local state vectors")
-                from .integrations.circuits import CircuitExecutor, preflight_run_budget
-
-                executor = CircuitExecutor(self)
-                preflight_run_budget(self, opts)
             if self._search is not None:
                 if callback is not None:
                     raise ValueError("growth callbacks apply to ADAPT, not architecture edits")
@@ -663,7 +676,7 @@ class Mandacaru(ASEProperties, Calculator):
                 self._unrestricted = True
             configure(self, atoms_from_geometry(geometry))
             self._session.validate_periodic_post_load(
-                requested_xc=self._requested_xc, xc=self.xc, precision=self._precision,
+                requested_xc=None if self.method in ("rhf", "uhf", "ghf") else self._requested_xc, xc=self.xc, precision=self._precision,
                 loaded_crystal_path=None, loaded_precision=None,
                 crystal_functional=self.periodic_problem.functional, exxdiv_treatment=self._periodic_options["exxdiv_treatment"],
             )
@@ -673,7 +686,7 @@ class Mandacaru(ASEProperties, Calculator):
         self.context.release_freed_memory()
         periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint)
         return CalculationResult(
-            method="dft", context=self.context, raw=periodic.snapshot(include_matrices=False),
+            method=self.method, context=self.context, raw=periodic.snapshot(include_matrices=False),
             periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry, periodic=periodic),
         )
 
@@ -722,7 +735,7 @@ class Mandacaru(ASEProperties, Calculator):
             return False
         from .pseudopotentials import get_paw
 
-        return any(getattr(get_paw(chemical_symbols[z], dataset, xc=self.xc), "has_spin_orbit", False) for z in value.numbers)
+        return any(getattr(get_paw(chemical_symbols[z], dataset, xc="hf" if self.method in ("rhf", "uhf", "ghf") else self.xc), "has_spin_orbit", False) for z in value.numbers)
 
     def run(self, geometry=None, *, initial_parameters=None, callback=None, log_expressivity=False):
         """Run the calculation and return its ``CalculationResult``."""
@@ -765,12 +778,15 @@ class Mandacaru(ASEProperties, Calculator):
                 self.atoms = source.copy()
             self.result = hubbard.warn_shells(result)
             cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-            periodic_magmom = result._raw["magnetic_moment"] if (self.method == "dft" and result.periodic is not None) else None
+            periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and result.periodic is not None) else None
             particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None) else None
             self.results = self._session.run_results(
                 float(result.energy_hartree), float(result.free_energy_hartree),
                 cells=cells, periodic_magmom=periodic_magmom, particles=particles,
             )
+            if self._charge_analysis:
+                methods = [self._charge_analysis] if isinstance(self._charge_analysis, str) else list(self._charge_analysis)
+                self.results["partial_charges"] = {m: self.result.partial_charges(method=m) for m in methods}
             if self.trace or self.txt is not None:
                 from .integrations.reporting import write_calculation
 
@@ -816,6 +832,8 @@ class Mandacaru(ASEProperties, Calculator):
             )
             if plan["stress_nonperiodic"]:
                 raise PropertyNotImplementedError("stress is only available for periodic structures")
+            if self.xc in ("b2plyp", "pbe0-dh", "hse06-dh") and (plan["want_forces"] or plan["want_stress"]):
+                raise NotImplementedError(f"analytical forces and stress are not implemented for double-hybrid functional {self.xc!r}; use single-point energy calculations")
             if periodic_geometry and self.capabilities.quantum:
                 from .integrations.bloch import check_derivatives
 
@@ -837,6 +855,11 @@ class Mandacaru(ASEProperties, Calculator):
                 if result.periodic is not None:
                     with self._stage("nuclear gradient (forces)"):
                         self.results["forces"] = result.forces()
+                    try:
+                        with self._stage("stress tensor"):
+                            self.results["stress"] = result.stress()
+                    except (NotImplementedError, ValueError):
+                        self.results.pop("stress", None)
                     write_forces(self, result, geometry, internal=False, translated=False)
                 elif periodic_geometry and self.capabilities.quantum and self._basis_spec is not None:
                     from .integrations.bloch import hao_forces
@@ -852,7 +875,7 @@ class Mandacaru(ASEProperties, Calculator):
                         self.results["forces"] = result.forces(internal=plan["internal_forces"], project_translation=plan["project_translation"])
                     write_forces(self, result, geometry, internal=plan["internal_forces"], translated=plan["project_translation"])
                 self._arm_exit_hook()
-            if plan["want_stress"]:
+            if plan["want_stress"] and "stress" not in self.results:
                 with self._stage("stress tensor"):
                     self.results["stress"] = result.stress()
             if "charges" in properties and "charges" not in self.results: self.results["charges"] = np.asarray(result.partial_charges("bader")["charges"], dtype=float)

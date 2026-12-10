@@ -21,7 +21,7 @@
 //! to each vector its polarizability and Dyson solve.
 use super::{
     bloch::Bloch,
-    dyson,
+    dyson_with_kernel,
     medium::{frames_bytes, within, Held, Medium},
     ScreenedInteraction,
 };
@@ -30,6 +30,51 @@ use mandacaru_math::Result;
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// Coulomb kernel truncation geometry for low-dimensional systems.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CoulombTruncation {
+    /// Standard 3D periodic bare Coulomb `4 pi / |q|^2`.
+    None,
+    /// 2D slab truncation along Cartesian `axis` (`0..3`) with vacuum box length `thickness` (Bohr):
+    /// `4 pi / q^2 * [1 - exp(-q_par L/2) cos(q_z L/2)]` (Ismail-Beigi 2006).
+    Slab2D { axis: usize, thickness: f64 },
+    /// 0D spherical cutoff at `radius` (Bohr): `4 pi / q^2 * [1 - cos(q R_c)]`.
+    Spherical0D { radius: f64 },
+}
+
+/// Evaluate the (possibly truncated) Coulomb kernel `v(q)` in Hartree Bohr^3.
+pub fn coulomb_kernel(q: [f64; 3], truncation: CoulombTruncation) -> f64 {
+    let q2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+    match truncation {
+        CoulombTruncation::None => {
+            if q2 < 1e-14 {
+                0.0
+            } else {
+                4.0 * PI / q2
+            }
+        }
+        CoulombTruncation::Slab2D { axis, thickness } => {
+            if q2 < 1e-14 {
+                0.0
+            } else {
+                let qz = q[axis];
+                let q_par = (q2 - qz * qz).max(0.0).sqrt();
+                let half_l = 0.5 * thickness;
+                let factor = (1.0 - (-q_par * half_l).exp() * (qz * half_l).cos()).max(0.0);
+                (4.0 * PI / q2) * factor
+            }
+        }
+        CoulombTruncation::Spherical0D { radius } => {
+            if q2 < 1e-14 {
+                2.0 * PI * radius * radius
+            } else {
+                let q_norm = q2.sqrt();
+                (4.0 * PI / q2) * (1.0 - (q_norm * radius).cos()).max(0.0)
+            }
+        }
+    }
+}
 
 /// `W(q)` on the vectors of one mesh vector.
 pub struct Block<R: PeriodicReal = f64> {
@@ -99,9 +144,34 @@ pub(crate) fn solve<T: Send, R: PeriodicReal>(
     polarizability: impl Fn(usize) -> Result<Held<R>> + Sync,
     finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    solve_with_truncation(
+        medium,
+        count,
+        vectors,
+        frames,
+        CoulombTruncation::None,
+        polarizability,
+        finish,
+    )
+}
+
+pub(crate) fn solve_with_truncation<T: Send, R: PeriodicReal>(
+    medium: &Medium<'_, R>,
+    count: usize,
+    vectors: usize,
+    frames: usize,
+    truncation: CoulombTruncation,
+    polarizability: impl Fn(usize) -> Result<Held<R>> + Sync,
+    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
     over_mesh(medium, count, medium.lane_bytes(vectors, frames), |t| {
         let held = polarizability(t)?;
-        let solved = dyson(medium.ctx, &held.chi, &held.vectors)?;
+        let root: Vec<R> = held
+            .vectors
+            .iter()
+            .map(|&v| R::constant(coulomb_kernel(v, truncation).max(0.0).sqrt()))
+            .collect();
+        let solved = dyson_with_kernel(medium.ctx, &held.chi, &held.vectors, &root)?;
         finish(t, solved, held.vectors, held.g)
     })
 }
@@ -142,6 +212,30 @@ pub fn screened<R: PeriodicReal>(
     reciprocal: &Matrix3<f64>,
     cutoff: f64,
 ) -> Result<Vec<Block<R>>> {
+    screened_with(
+        medium,
+        states,
+        mesh,
+        lattice,
+        reciprocal,
+        cutoff,
+        0.0,
+        CoulombTruncation::None,
+    )
+}
+
+/// Screened interaction `W(q, i * omega_imag)` with optional Coulomb truncation.
+#[allow(clippy::too_many_arguments)]
+pub fn screened_with<R: PeriodicReal>(
+    medium: &Medium<'_, R>,
+    states: &[Vec<Bloch<'_, R>>],
+    mesh: &MeshIndex,
+    lattice: &Matrix3<f64>,
+    reciprocal: &Matrix3<f64>,
+    cutoff: f64,
+    omega_imag: f64,
+    truncation: CoulombTruncation,
+) -> Result<Vec<Block<R>>> {
     if !(cutoff.is_finite() && cutoff > 0.) {
         return Err(invalid("the screening cutoff must be finite and positive"));
     }
@@ -166,7 +260,7 @@ pub fn screened<R: PeriodicReal>(
                 pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
             }
         }
-        medium.polarizability_held(q, g, &pairs, n)
+        medium.polarizability_held_at(q, g, &pairs, n, omega_imag)
     };
     let block = |t: usize,
                  solved: ScreenedInteraction<R>,
@@ -178,29 +272,20 @@ pub fn screened<R: PeriodicReal>(
         let inverse = solved.inverse_dielectric;
         let root: Vec<R> = vectors
             .iter()
-            .map(|v| {
-                let q2 = v.iter().map(|x| x * x).sum::<f64>();
-                R::constant(if q2 < 1e-14 {
-                    0.
-                } else {
-                    (4. * PI / q2).sqrt()
-                })
-            })
+            .map(|&v| R::constant(coulomb_kernel(v, truncation).max(0.0).sqrt()))
             .collect();
         let mut screened =
             DMatrix::from_fn(g.len(), g.len(), |i, j| inverse[(i, j)] * root[i] * root[j]);
-        // Each diagonal element stands for its mini-zone cell: eps^-1_GG(q) times the cell's mean
-        // of 4 pi / |q + G|^2 (smooth away from q + G = 0; the q = 0, G = 0 head is the
-        // caller's). Every vector of the block is averaged alike, so the block of a zone-boundary
-        // q, which stands for -q too, keeps the symmetry of W.
-        for (i, v) in g.iter().enumerate() {
-            let centre: [i32; 3] =
-                std::array::from_fn(|a| steps[a] + mesh.size[a] as i32 * v[a] as i32);
-            if centre == [0; 3] {
-                continue;
+        if truncation == CoulombTruncation::None {
+            for (i, v) in g.iter().enumerate() {
+                let centre: [i32; 3] =
+                    std::array::from_fn(|a| steps[a] + mesh.size[a] as i32 * v[a] as i32);
+                if centre == [0; 3] {
+                    continue;
+                }
+                let average = cell_average(reciprocal, mesh, centre, &Matrix3::identity(), 8)?;
+                screened[(i, i)] = inverse[(i, i)] * R::constant(average);
             }
-            let average = cell_average(reciprocal, mesh, centre, &Matrix3::identity(), 8)?;
-            screened[(i, i)] = inverse[(i, i)] * R::constant(average);
         }
         Ok(Block {
             steps,
@@ -215,7 +300,7 @@ pub fn screened<R: PeriodicReal>(
         .max()
         .unwrap_or(0);
     let frames = frames_bytes(states.iter().flatten());
-    solve(medium, n, widest, frames, response, block)
+    solve_with_truncation(medium, n, widest, frames, truncation, response, block)
 }
 
 /// The mean of `4 pi / (q . eps . q)` over the mesh's mini-zone, the parallelepiped
