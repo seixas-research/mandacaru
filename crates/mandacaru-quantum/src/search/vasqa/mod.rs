@@ -29,6 +29,34 @@ use replica::{record, replica_stream, step_replica, strip_zeros_from, Replica, R
 use serde_json::json;
 use std::{collections::BTreeSet, time::Instant};
 
+/// Hands the chain's completed proposal `row` (its record, energies in Hartree) to the context's
+/// progress sink: the `[MARKOV CHAIN]` columns, with the chain's energy after the decision.
+fn report_step(ctx: &Context, row: &serde_json::Value) {
+    ctx.report(|| {
+        let number = |key: &str| row[key].as_f64().unwrap_or(f64::NAN);
+        let accepted = row["accepted"].as_bool().unwrap_or(false);
+        mandacaru_math::progress::Progress::new("chain")
+            .count("step", row["step"].as_u64().unwrap_or(0) as usize)
+            .count("length", row["proposed"].as_array().map_or(0, Vec::len))
+            .energy("energy", number("energy"))
+            .energy("delta", number("delta_energy"))
+            .energy(
+                "current",
+                number(if accepted { "energy" } else { "source_energy" }),
+            )
+            .number("log_acceptance", number("log_acceptance"))
+            .flag("accepted", accepted)
+            .text(
+                "action",
+                format!(
+                    "{}@{}",
+                    row["move"].as_str().unwrap_or("?"),
+                    row["position"].as_u64().unwrap_or(0)
+                ),
+            )
+    });
+}
+
 pub(super) fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
@@ -446,6 +474,7 @@ impl<T: Scalar> QuantumProblem<T> {
                         evaluator.merge_delta(delta);
                         let data = outcome?;
                         if options.record {records.push(data.row.clone());}
+                        report_step(ctx, &data.row);
                         steps.push(data.row);
                         acceptance[data.move_index].1 += 1;
                         if data.accepted {acceptance[data.move_index].0 += 1;}
@@ -493,6 +522,7 @@ impl<T: Scalar> QuantumProblem<T> {
                             execution.as_deref_mut(),
                         )?;
                         if options.record {records.push(data.row.clone());}
+                        report_step(ctx, &data.row);
                         steps.push(data.row);
                         acceptance[data.move_index].1 += 1;
                         if data.accepted {acceptance[data.move_index].0 += 1;}

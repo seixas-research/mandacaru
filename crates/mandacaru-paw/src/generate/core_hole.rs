@@ -87,6 +87,7 @@ pub fn generate_core_hole(
         gen.dataset
             .energies
             .insert("atom_total".to_string(), atom.energy);
+        gen.dataset.core_hole = Some("gs".to_string());
         return Ok(gen);
     }
     let occupations = relaxed_configuration(
@@ -117,19 +118,25 @@ pub fn generate_core_hole(
         .push((core_hole.subshell, occ_0 - core_hole.hole));
     if core_hole.xch {
         // Place the excited electron into the outermost valence subshell (with open capacity).
-        if let Some(&(vn, vl, vocc)) = occupations.iter().rev().find(|&&(n, l, occ)| {
+        let Some(&(vn, vl, vocc)) = occupations.iter().rev().find(|&&(n, l, occ)| {
             (n, l) != core_hole.subshell && occ + core_hole.hole <= 2.0 * (2 * l + 1) as f64 + 1e-9
-        }) {
-            recipe
-                .reference_configuration
-                .push(((vn, vl), vocc + core_hole.hole));
-        }
+        }) else {
+            return Err(invalid(format!(
+                "{symbol} has no valence subshell with room for the excited electron of {}; an \
+                 excited core hole needs one (use the full core hole instead)",
+                core_hole.label
+            )));
+        };
+        recipe
+            .reference_configuration
+            .push(((vn, vl), vocc + core_hole.hole));
     }
     let atom = solve_reference(ctx, &recipe)?;
     let mut gen = generate_with_atom(ctx, &recipe, &atom)?;
     gen.dataset
         .energies
         .insert("atom_total".to_string(), atom.energy);
+    gen.dataset.core_hole = Some(core_hole.label.clone());
     Ok(gen)
 }
 
@@ -180,5 +187,22 @@ mod tests {
         // Core hole deepens the 1s orbital binding energy.
         assert!(core_1s(&hch).energy < core_1s(&gs).energy);
         assert!(core_1s(&fch).energy < core_1s(&hch).energy);
+    }
+
+    /// Neon's valence shell is full, so an excited core hole has nowhere to put its electron. It
+    /// was generated as a full core hole without a word until 2026-12-14.
+    #[test]
+    fn an_excited_core_hole_without_valence_room_is_refused() {
+        let ctx = Context::new(Some(1), 1 << 28).unwrap();
+        let Err(error) = generate_core_hole(
+            &ctx,
+            "Ne",
+            "pbe",
+            Treatment::Scalar,
+            &CoreHole::parse("xch1s").unwrap(),
+        ) else {
+            panic!("a full valence shell has no room for the excited electron");
+        };
+        assert!(error.to_string().contains("no valence subshell"), "{error}");
     }
 }

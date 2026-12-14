@@ -32,8 +32,8 @@ use super::{
     spheres::{evaluate, Projector, Sphere, CHUNK_POINTS},
 };
 use crate::invalid;
+use mandacaru_communications::Ranks;
 use mandacaru_math::{kernels, kernels::ShellImages, product, Buffer, Context, Error, Result};
-use mandacaru_transport::Ranks;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use std::{
@@ -611,10 +611,10 @@ impl<'r> Formation<'r> {
 mod tests {
     use super::*;
     use crate::setup::shells::{Radial, Shell};
-    use mandacaru_math::Reservation;
-    use mandacaru_transport::{
+    use mandacaru_communications::{
         Channel, Dtype, InProcess, InProcessRank, Payload, Traffic, Transport, WireMut, WireRef,
     };
+    use mandacaru_math::Reservation;
     use std::cell::RefCell;
     use std::sync::Arc;
 

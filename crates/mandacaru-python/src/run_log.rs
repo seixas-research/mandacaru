@@ -593,7 +593,12 @@ fn optimizer_setup_of<'py, T: mandacaru_algebra::Scalar>(
     device: Option<String>,
     provider: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let fixed = mandacaru_engine::methods::resolve(method)
+        .map_err(super::request::raise)?
+        .solver
+        == "vqe";
     let growth = match search {
+        None if fixed => run_log::Growth::Fixed,
         None => {
             let (reoptimize_all, tetris, prune) = growth;
             run_log::Growth::Adapt {
@@ -680,6 +685,155 @@ fn optimizer_setup_of<'py, T: mandacaru_algebra::Scalar>(
         },
         unit,
     )
+    .map_err(error)?;
+    lines(py, block)
+}
+
+/// The `[ANSATZ]` lines of a fixed-ansatz run (`vqe`, `subspace-vqe`): the template `ansatz`
+/// (`"uccsd"` or `"hva"`, with the `hva` options `layers`, `evolution`, `order`, `steps`), the
+/// generators `indices` of `problem`'s pool in circuit order, the reference it acts on and the
+/// circuit's cost, `circuit = (depth, one-qubit gates, CNOT gates, all gates)` as compiled to
+/// `{CNOT, U}`, or `unprofiled`, why none was compiled.
+/// Qubits up to which the `[ANSATZ]` circuit is compiled for its gate counts when `profile=` is
+/// unset (the rule of the ADAPT rows).
+const PROFILED_QUBITS: usize = 12;
+
+/// Why the `[ANSATZ]` circuit of an `n`-qubit `problem` is not compiled under `profile`, or
+/// `None` when it is.
+fn unprofiled_reason(
+    profile: Option<bool>,
+    n: usize,
+    problem: &PyQuantumProblem,
+) -> Option<String> {
+    match profile {
+        Some(false) => Some("profile=False".to_string()),
+        None if n > PROFILED_QUBITS => Some(format!(
+            "{n} qubits (circuits are compiled up to {PROFILED_QUBITS} qubits by default; \
+             profile=True compiles this one)"
+        )),
+        _ => {
+            with_problem!(&problem.inner, p => mandacaru_quantum::pools::circuit_refusal(&p.pool_name))
+        }
+    }
+}
+
+/// The `[ANSATZ]` cost of the circuit of `solver` (the run's `SolverView`): its own circuit, or,
+/// for the exact exponential that has none, the product of the same generators a device runs
+/// (`trotter=True`), compiled by the Qiskit profiler (`circuits.profiling.profile_ansatz`).
+fn circuit_cost(
+    py: Python<'_>,
+    problem: &Bound<'_, PyAny>,
+    solver: &Bound<'_, PyAny>,
+) -> PyResult<run_log::CircuitCost> {
+    let view = solver.getattr("ansatz")?;
+    let metrics = if view.getattr("circuit_serializable")?.extract::<bool>()? {
+        solver.getattr("metrics")?
+    } else {
+        let product = py
+            .import("mandacaru.analysis.states")?
+            .getattr("AnsatzView")?
+            .call1((problem, view.getattr("indices")?, true))?;
+        let operator = py.import("types")?.getattr("SimpleNamespace")?;
+        let operators = product
+            .getattr("pauli_generators")?
+            .try_iter()?
+            .map(|generator| {
+                let fields = PyDict::new(py);
+                fields.set_item("generator", generator?)?;
+                operator.call((), Some(&fields))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let reference = pyo3::types::PyTuple::new(
+            py,
+            product
+                .call_method0("reference_qubits")?
+                .try_iter()?
+                .collect::<PyResult<Vec<_>>>()?,
+        )?;
+        py.import("mandacaru.circuits.profiling")?
+            .getattr("profile_ansatz")?
+            .call1((product.getattr("n_qubits")?, reference, operators))?
+    };
+    let count = |name: &str| -> PyResult<Option<u64>> { metrics.getattr(name)?.extract() };
+    Ok(match count("cnot_count")? {
+        Some(cnot_gates) => run_log::CircuitCost::Profiled {
+            depth: count("depth")?.unwrap_or(0),
+            one_qubit_gates: count("num_1q_gates")?.unwrap_or(0),
+            cnot_gates,
+            total_gates: count("total_gates")?.unwrap_or(0),
+        },
+        None => run_log::CircuitCost::NotProfiled(
+            metrics
+                .getattr("reason")?
+                .extract::<Option<String>>()?
+                .unwrap_or_else(|| "Qiskit, which compiles the circuit, is not installed".into()),
+        ),
+    })
+}
+
+/// The `[ANSATZ]` block of a fixed-ansatz run (`solver`, its `SolverView`): the template (`hva`
+/// with its options, or `uccsd`), its generators in circuit order, the reference and the cost of
+/// the circuit. Whether the circuit is compiled is decided here (`profile`, the register size, a
+/// pool with no gate circuit).
+#[pyfunction]
+#[pyo3(signature = (problem, solver, *, pool, include_singles, product_form, hva=None, profile=None))]
+#[allow(clippy::too_many_arguments)]
+fn run_log_ansatz<'py>(
+    py: Python<'py>,
+    problem: Bound<'py, PyQuantumProblem>,
+    solver: Bound<'py, PyAny>,
+    pool: String,
+    include_singles: bool,
+    product_form: bool,
+    hva: Option<Bound<'py, PyDict>>,
+    profile: Option<bool>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let indices: Vec<usize> = solver.getattr("ansatz")?.getattr("indices")?.extract()?;
+    let ansatz = if hva.is_some() { "hva" } else { "uccsd" }.to_string();
+    let hva = match hva {
+        Some(options) => Some(run_log::HvaSetup {
+            layers: get(&options, "layers")?.unwrap_or(2),
+            evolution: get(&options, "evolution")?.unwrap_or_else(|| "exact".to_string()),
+            order: get(&options, "order")?.unwrap_or(2),
+            steps: get(&options, "steps")?.unwrap_or(1),
+        }),
+        None => None,
+    };
+    let n = with_problem!(&problem.borrow().inner, p => p.n_qubits());
+    let reason = unprofiled_reason(profile, n, &problem.borrow());
+    let circuit = match reason {
+        Some(reason) => run_log::CircuitCost::NotProfiled(reason),
+        None => circuit_cost(py, problem.as_any(), &solver)?,
+    };
+    let problem = problem.borrow();
+    let (generators, reference_qubits, pool_pruning) = with_problem!(&problem.inner, p => {
+        let labels = indices
+            .iter()
+            .map(|&i| {
+                p.pool
+                    .get(i)
+                    .map(|g| g.label.clone())
+                    .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("no pool operator {i}")))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let n = p.n_qubits();
+        let reference = p.register_reference();
+        let occupied: Vec<usize> = (0..n)
+            .filter(|&q| reference & (1u64 << (n - 1 - q)) != 0)
+            .collect();
+        (labels, occupied, p.pool_pruning.clone())
+    });
+    let block = run_log::ansatz_setup(&run_log::AnsatzSetup {
+        name: ansatz,
+        pool,
+        include_singles,
+        hva,
+        product_form,
+        pool_pruning,
+        generators,
+        reference_qubits,
+        circuit,
+    })
     .map_err(error)?;
     lines(py, block)
 }
@@ -981,6 +1135,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_optimizer_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_search_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_ansatz, m)?)?;
     m.add_function(wrap_pyfunction!(integrals_report, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_two_body, m)?)?;

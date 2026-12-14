@@ -127,6 +127,101 @@ fn local_options(spec: &Value, method: ActiveSpaceMethod) -> Result<local_correl
     Ok(options)
 }
 
+impl<R: MolecularReal> transform::Model<R> {
+    /// The model restricted to the active space `specification` (a JSON object of the
+    /// `active_space` option) chosen among the orbitals the model itself holds: the frozen core
+    /// is folded into the one-body part and the constant, as [`Self::reduce`] does.
+    ///
+    /// A model has the integrals of its orbitals and no reference, so the selections that read
+    /// one (an MP2 ranking, an occupation threshold, correlating pairs, the point-group
+    /// restriction, `frozen: "auto"`, which counts the core shells of the atoms) are refused by
+    /// name; what remains is the energy ordering of the model's own orbitals: `frozen` (a count
+    /// or a list of doubly occupied orbitals) and `orbitals` (a count, taken after the frozen
+    /// ones, a list, or a count of `occupied` and `virtual` orbitals).
+    pub fn with_active_space(
+        &self,
+        ctx: &mandacaru_math::Context,
+        specification: &str,
+    ) -> Result<Self> {
+        let spec: Value =
+            serde_json::from_str(specification).map_err(|e| invalid(e.to_string()))?;
+        let object = spec
+            .as_object()
+            .ok_or_else(|| invalid("active_space must be an object"))?;
+        for key in object.keys() {
+            match key.as_str() {
+                "frozen" | "orbitals" => {}
+                "method" if spec["method"].as_str() == Some("energy") => {}
+                other => {
+                    return Err(invalid(format!(
+                        "the active_space option {other:?} selects orbitals from a reference \
+                         calculation, which a supplied native model does not hold: give \
+                         'frozen' and 'orbitals' (counts or index lists) of the model's own \
+                         orbitals"
+                    )))
+                }
+            }
+        }
+        let m = self.m;
+        let occupied = self.particles[0].max(self.particles[1]);
+        let doubly = self.particles[0].min(self.particles[1]);
+        let mut frozen = match &spec["frozen"] {
+            Value::Null => vec![],
+            Value::String(_) => {
+                return Err(invalid(
+                    "frozen: 'auto' counts the core shells of the atoms of a geometry; give a \
+                     count or an index list to a supplied native model",
+                ))
+            }
+            value => indices(value, m)?,
+        };
+        if frozen.iter().any(|&i| i >= doubly) {
+            return Err(invalid("frozen orbitals must be doubly occupied"));
+        }
+        let candidates: Vec<usize> = (0..m).filter(|i| !frozen.contains(i)).collect();
+        let active = match &spec["orbitals"] {
+            Value::Null => candidates,
+            Value::Array(_) => indices(&spec["orbitals"], m)?,
+            Value::Object(counts) => {
+                if counts
+                    .keys()
+                    .any(|k| !["occupied", "virtual"].contains(&k.as_str()))
+                {
+                    return Err(invalid("orbital counts accept occupied and virtual"));
+                }
+                let available = doubly - frozen.len();
+                let get = |key: &str, default: usize| -> Result<usize> {
+                    counts.get(key).map_or(Ok(default), |v| {
+                        v.as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .filter(|&i| i <= default)
+                            .ok_or_else(|| invalid("active count exceeds available orbitals"))
+                    })
+                };
+                let keep = get("occupied", available)?;
+                let virtuals = get("virtual", m - occupied)?;
+                let extra: Vec<usize> = (0..doubly)
+                    .filter(|i| !frozen.contains(i))
+                    .take(available - keep)
+                    .collect();
+                frozen.extend(extra);
+                frozen.sort_unstable();
+                (0..occupied + virtuals)
+                    .filter(|i| !frozen.contains(i))
+                    .collect()
+            }
+            value => {
+                let n = value
+                    .as_u64()
+                    .filter(|&n| n > 0 && n <= candidates.len() as u64)
+                    .ok_or_else(|| invalid("active count exceeds remaining orbitals or is zero"))?;
+                candidates[..n as usize].to_vec()
+            }
+        };
+        self.reduce(ctx, &frozen, &active)
+    }
+}
+
 impl<R: MolecularReal> MeanField<R> {
     /// Put the clusters of the natural-orbital `rotation` (columns over the model orbitals)
     /// that lie inside one `domain` of orbital indices into the deterministic frame of

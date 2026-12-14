@@ -29,6 +29,9 @@ use std::{collections::BTreeMap, path::Path};
 
 /// Half-width (Hartree) of the window the Numerov shoot searches for a bound state in.
 pub const BOUND_WINDOW: f64 = 5e-3;
+/// How far (Hartree) below the highest valence level a semicore channel's second reference may
+/// fall before it is moved to that level.
+pub const SEMICORE_SECOND_MARGIN: f64 = 0.1;
 /// Fallback cutoffs beyond this radius (Bohr) are reported: a smooth partial-wave channel is
 /// normally trustworthy inside it.
 pub const CUTOFF_WARN_RADIUS: f64 = 3.3;
@@ -219,7 +222,8 @@ pub struct ChannelReference {
     pub states: Vec<BoundState>,
     /// The augmentation radius, a node of the grid.
     pub r_cut: f64,
-    /// The energies of the (at most two) references.
+    /// The energies of the references: the occupied bound states or a bound one and a scattering
+    /// wave, and the recipe's third reference when it names one.
     pub energies: Vec<f64>,
     /// `R(r)` of the references, `energies.len() x len(r)` flat.
     pub waves: Vec<f64>,
@@ -377,6 +381,17 @@ pub fn reference_waves_with(
             wave,
         ));
     }
+    // The highest occupied valence level (not a semicore shell): where the empty states of the
+    // valence scatter, and so where a semicore channel's second reference belongs.
+    let valence_top = per_l
+        .iter()
+        .flat_map(|(&l, states)| {
+            states
+                .iter()
+                .filter(move |(s, _)| !recipe.semicore_subshells.contains(&(s.n, l)))
+                .map(|(s, _)| s.energy)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut channels = BTreeMap::new();
     for (&l, states) in &per_l {
         if states.len() > 2 {
@@ -404,7 +419,21 @@ pub fn reference_waves_with(
                     )))
                 }
                 Some(&energy) => energy,
-                None => energies[0] + recipe.energy_offset,
+                None => {
+                    let above = energies[0] + recipe.energy_offset;
+                    // A semicore reference raised by the element's offset (the d-block's 2 Ha, a
+                    // repair of the d channel) can land far below where the valence scatters: Cu's
+                    // 3p + 2 Ha is -0.83 Ha, 0.6 Ha under its 4s. A second reference there is
+                    // unbound and its tail grows as exp(kappa r); Cu a0 is 0.041 A long with it.
+                    // It belongs at the highest valence level.
+                    if recipe.semicore_subshells.contains(&(first.0.n, l))
+                        && above < valence_top - SEMICORE_SECOND_MARGIN
+                    {
+                        valence_top
+                    } else {
+                        above
+                    }
+                }
             };
             waves.extend(scattering_reference(
                 ctx,
@@ -417,6 +446,13 @@ pub fn reference_waves_with(
             )?);
             energies.push(second);
         }
+        add_third(
+            ctx,
+            recipe,
+            (r, v_ae, equations),
+            (l, radius),
+            (&mut energies, &mut waves),
+        )?;
         channels.insert(
             l,
             ChannelReference {
@@ -457,6 +493,14 @@ pub fn reference_waves_with(
                     widest,
                 )?);
             }
+            let mut energies = energies;
+            add_third(
+                ctx,
+                recipe,
+                (r, v_ae, equations),
+                (l, widest),
+                (&mut energies, &mut waves),
+            )?;
             channels.insert(
                 l,
                 ChannelReference {
@@ -475,6 +519,38 @@ pub fn reference_waves_with(
     }
     Ok((channels, notes))
 }
+
+/// The recipe's third reference of channel `l`: an unbound scattering wave at
+/// `recipe.third_reference`, appended to the references the channel has, when that energy lies
+/// above all of them.
+fn add_third(
+    ctx: &Context,
+    recipe: &Recipe,
+    (r, v_ae, equations): (&[f64], &[f64], &dyn Fn(usize) -> Equation),
+    (l, radius): (usize, f64),
+    (energies, waves): (&mut Vec<f64>, &mut Vec<f64>),
+) -> Result<()> {
+    let Some(energy) = recipe.third_reference else {
+        return Ok(());
+    };
+    if energies.iter().all(|&e| energy > e + THIRD_REFERENCE_GAP) {
+        waves.extend(scattering_reference(
+            ctx,
+            r,
+            v_ae,
+            l,
+            energy,
+            &equations(l),
+            radius,
+        )?);
+        energies.push(energy);
+    }
+    Ok(())
+}
+
+/// How far above its highest reference a third one must lie (Hartree): nearer, the two waves
+/// are one wave to the precision of the matching and the expansion has no use for either.
+pub const THIRD_REFERENCE_GAP: f64 = 0.25;
 
 /// The all-electron atom's lowest level of the empty angular momentum `l` above its `n_core`
 /// core shells of that `l` (lithium's 2p at -0.042 Ha), or `None` when `l` binds nothing.
@@ -499,17 +575,22 @@ pub fn unoccupied_level(
     Ok((level < 0.).then_some(level))
 }
 
-/// The first reference energies the empty channels try, in order: a frozen shell's scattering
+/// The first reference energies the empty channels try, in order: the recipe's own `extra_anchor`
+/// alone when it names one; a frozen shell's scattering
 /// energy as given; otherwise the highest occupied level (`None`), the channel's own bound
 /// level, then the fallback scattering energies.
 pub fn anchors(
     ctx: &Context,
+    recipe: &Recipe,
     atom: &Atom,
     shells: &Shells,
     extra_l: usize,
 ) -> Result<Vec<Option<f64>>> {
     if extra_l == 0 {
         return Ok(vec![None]);
+    }
+    if let Some(energy) = recipe.extra_anchor {
+        return Ok(vec![Some(energy)]);
     }
     if !shells.frozen.is_empty() {
         return Ok(vec![Some(FROZEN_SCATTERING_ENERGY)]);

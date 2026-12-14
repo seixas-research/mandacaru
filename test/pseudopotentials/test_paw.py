@@ -481,7 +481,7 @@ class TestAtomic:
         aluminum's local radius below its s cutoff instead).  The radii are given:
         the library's are 2.35/2.35 Bohr since the sphere-against-bond decision
         (2026-11-12), where r_cl lies inside both."""
-        pp = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII,
+        pp = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII, extra_l=0,
                           local_shift=5.0, relativity="none", **_grid("Al"))
         s, p = pp.channels[0], pp.channels[1]
         assert pp.r_cut_local > s.r_cut
@@ -499,13 +499,14 @@ class TestAtomic:
         d 0.52 rad off and put fcc Al at 4.48 Angstrom; the search now
         shortens the local radius at no raise instead (HISTORY.md,
         2026-10-06, "K21 diagnosed")."""
-        repaired = generated("Al")
+        # Without the empty d channel the shipped aluminum has since 2026-12-14 (``extra_l=0``).
+        repaired = generate_paw("Al", relativity="none", extra_l=0, **_grid("Al"))
         assert repaired.local_shift == 0.0
         assert repaired.r_cut_local < 0.9 * repaired.channels[1].r_cut
         errors = diagnose(repaired)["unprojected"]
         assert set(errors) == {2}
         assert errors[2] < 0.2                      # the generator's acceptance
-        raised = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII,
+        raised = generate_paw("Al", ghosts="keep", norm_deficit=0.0, r_cut=OLD_AL_RADII, extra_l=0,
                               local_shift=5.0, relativity="none", **_grid("Al"))
         assert diagnose(raised)["unprojected"][2] > 0.4
 

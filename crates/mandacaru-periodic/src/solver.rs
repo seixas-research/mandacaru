@@ -6,6 +6,7 @@ use super::{
     spectrum::{self, Smearing},
     Crystal, KPoint,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::checkpoint::Schedule;
 use mandacaru_math::{
     fft::Fft3, linalg::davidson, linalg::eigen, linalg::rmm_diis, product, running_sum,
@@ -13,7 +14,6 @@ use mandacaru_math::{
 };
 use mandacaru_models::grid_xc::GradientOperator;
 use mandacaru_models::term::{Energies, EnergySlot};
-use mandacaru_transport::Ranks;
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 type Matrix = DMatrix<C64>;
@@ -282,6 +282,7 @@ mod checkpoint;
 pub(crate) mod fields;
 mod mixer;
 pub(crate) mod scalar;
+mod state;
 use fields::electrostatic;
 pub(super) use fields::{
     electrostatic_energy, exchange_correlation, exchange_correlation_in, local_potential,
@@ -2169,6 +2170,18 @@ where
                     magnetization: magnetization.report(),
                     kinetic_residual: kinetic_residual.report(),
                     exchange_residual,
+                });
+                ctx.report(|| {
+                    let row = mandacaru_math::progress::Progress::new("crystal_scf")
+                        .count("iteration", iteration)
+                        .energy("energy", free.report())
+                        .energy_if("delta", delta)
+                        .number("residual", residual.report());
+                    if c.spins == 2 {
+                        row.number("moment", magnetization.report())
+                    } else {
+                        row
+                    }
                 });
                 // The tolerances of a scalar that cannot resolve them are raised to what its
                 // arithmetic gives (energies of a few Hartree at some roundings, the density

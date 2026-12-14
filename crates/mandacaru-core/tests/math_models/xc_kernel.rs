@@ -176,6 +176,59 @@ fn the_grid_kernel_is_the_derivative_of_the_grid_potential() {
     }
 }
 
+/// A float32 grid kernel of a polarized density whose tail thins to 1e-12, the minority spin
+/// first, is finite and follows float64: the gradient partials of the tail, whose chain rule
+/// passed the float32 range below a density of 1e-7, refused the whole kernel with "nonfinite XC
+/// kernel evaluation".
+#[test]
+fn the_float32_grid_kernel_of_a_thin_polarized_tail_follows_float64() {
+    let ctx = Context::new(Some(1), 256 << 20).unwrap();
+    let (grid, _, _) = gaussian_densities(0.35);
+    let n = grid.index.points();
+    let (mut rho, mut delta) = (vec![0.; 2 * n], vec![0.; 2 * n]);
+    let mut thinnest = f64::INFINITY;
+    for k in 0..n {
+        let p = grid.point(k);
+        let u = [p[0] - 3., p[1] - 3.1, p[2] - 2.9];
+        let r2 = u.iter().map(|x| x * x).sum::<f64>();
+        rho[k] = 0.4 * (-3. * r2).exp();
+        rho[n + k] = 0.1 * (-3.5 * r2).exp();
+        delta[k] = u[0] * (-3.2 * r2).exp();
+        delta[n + k] = (u[2] - 0.2 * u[1]) * (-3.7 * r2).exp();
+        if rho[k] + rho[n + k] > 1e-12 {
+            thinnest = thinnest.min(rho[k] + rho[n + k]);
+        }
+    }
+    assert!(thinnest < 1e-11, "the tail reaches {thinnest:e}");
+    let narrow = |v: &[f64]| v.iter().map(|x| *x as f32).collect::<Vec<f32>>();
+    for name in ["pbe", "b3lyp"] {
+        let kind = mandacaru_models::Semilocal::parse(name).unwrap();
+        let wide = Kernel::new(&ctx, &grid, &rho, kind, false).unwrap();
+        let mut scratch = wide.scratch(&ctx).unwrap();
+        let mut reference = vec![0.; 2 * n];
+        wide.apply(&grid, &delta, &mut reference, &mut scratch)
+            .unwrap();
+        let single = Kernel::<f32>::new(&ctx, &grid, &narrow(&rho), kind, false).unwrap();
+        let mut scratch = single.scratch(&ctx).unwrap();
+        let mut response = vec![0f32; 2 * n];
+        single
+            .apply(&grid, &narrow(&delta), &mut response, &mut scratch)
+            .unwrap();
+        assert!(
+            response.iter().all(|v| v.is_finite()),
+            "{name}: a nonfinite response"
+        );
+        let scale = reference.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let error = (0..2 * n)
+            .map(|k| (f64::from(response[k]) - reference[k]).abs())
+            .fold(0f64, f64::max);
+        assert!(
+            error < 1e-3 * scale,
+            "{name}: float32 kernel off float64 by {error:e} of {scale:e}"
+        );
+    }
+}
+
 #[test]
 fn the_grid_kernel_is_symmetric() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();

@@ -194,6 +194,36 @@ fn validate<T: Scalar>(energy: T, gradient: &[T], n: usize) -> Result<()> {
 /// state the energy left behind, by the very code an eager evaluation runs, and a rejected
 /// point's is never computed. The `history` of an [`Outcome`] still holds one energy per
 /// evaluation: an entry no longer implies that a gradient was computed.
+/// The live `[OPTIMIZER EVALUATIONS]` rows of a fixed-ansatz minimization: each objective
+/// evaluation with the lowest energy so far, reported through [`Context::report`].
+#[derive(Debug)]
+pub(crate) struct EvaluationRows {
+    evaluated: usize,
+    lowest: f64,
+}
+
+impl EvaluationRows {
+    pub(crate) fn new() -> Self {
+        Self {
+            evaluated: 0,
+            lowest: f64::INFINITY,
+        }
+    }
+
+    /// Reports one evaluation of energy `energy` (Hartree).
+    pub(crate) fn record<T: Scalar>(&mut self, ctx: &Context, energy: T) {
+        let energy = energy.report();
+        self.evaluated += 1;
+        self.lowest = self.lowest.min(energy);
+        ctx.report(|| {
+            mandacaru_math::progress::Progress::new("evaluation")
+                .count("evaluation", self.evaluated)
+                .energy("energy", energy)
+                .energy("best", self.lowest)
+        });
+    }
+}
+
 pub struct Probe<'p, T: Scalar = f64> {
     pub energy: T,
     gradient: Gradient<'p, T>,

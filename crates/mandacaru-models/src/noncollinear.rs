@@ -9,6 +9,7 @@
 //! the meta-GGA ([`super::noncollinear_meta`]), exact for a collinear state and smooth at
 //! every node of `m`.
 use crate::frame_clamp::{Clamp, DENSITY_NOISE};
+use mandacaru_math::Real;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
@@ -67,8 +68,35 @@ pub fn assemble_into<T: mandacaru_math::Real>(
 /// [`Clamp::of_density`]. The shift of the kinetic density divides by `n - |m|`, so it takes the
 /// majority channel alone exactly where the clamp has set the minority density to zero (or cut it
 /// off), and the two never disagree on what the minority channel is.
-fn fully_polarized(n: f64, diff: f64) -> bool {
-    Clamp::of_density(0.5 * diff, DENSITY_NOISE * n) != Clamp::Open
+///
+/// The decision is taken in float64 from the values (`Real::report`): a comparison, whose answer
+/// is a branch, not a number.
+fn fully_polarized<T: Real>(n: T, diff: T) -> bool {
+    Clamp::of_density(0.5 * diff.report(), noise_of::<T>() * n.report()) != Clamp::Open
+}
+
+/// The relative band of [`fully_polarized`]: [`DENSITY_NOISE`] at float64, the float32 clamp
+/// band of the exchange-correlation reduction at float32 (`n - |m|` of float32 fields is a
+/// rounding of about `1e-7 n` at a fully polarized point, far outside the float64 band, and its
+/// division would carry a relative error of order one).
+fn noise_of<T: Real>() -> f64 {
+    if T::TOLERANCE_UNIT > T::ZERO {
+        f64::from(<f32 as crate::grid_xc::GridReal>::DENSITY_NOISE)
+    } else {
+        DENSITY_NOISE
+    }
+}
+
+/// `x / (2 (n - |m|) (n + |m|))`, the general branch's division: at float32 by the two factors in
+/// turn, since their product leaves the float32 range at tail densities (`n^2` below `1e-38` where
+/// `n` is about `1e-20`, which made the response's current weights `inf * 0`); at float64 by the
+/// product, as before.
+fn over_frame<T: Real>(x: T, diff: T, sum: T) -> T {
+    if T::TOLERANCE_UNIT > T::ZERO {
+        x / sum / (T::constant(2.) * diff)
+    } else {
+        x / (T::constant(2.) * diff * sum)
+    }
 }
 
 /// Noncollinear gauge-invariant kinetic-density shift `[Delta tau_0, Delta T_x, Delta T_y, Delta T_z]`
@@ -82,30 +110,31 @@ fn fully_polarized(n: f64, diff: f64) -> bool {
 /// the exchange-correlation clamp (`DENSITY_NOISE * n`) of zero or below it (full spin
 /// polarization). The division by `n - |m|` of the general branch carries a relative round-off of
 /// about `1e-16 n / (n - |m|)`, which the band keeps below `1e-6`.
-pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
+pub fn current_tau_shift<T: Real>(n_pauli: [T; 4], u: [[T; 3]; 4]) -> [T; 4] {
+    let c = T::constant;
     let n = n_pauli[0];
-    if n <= 0. {
-        return [0.; 4];
+    if n <= T::ZERO {
+        return [T::ZERO; 4];
     }
     let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
     let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let diff = n - mu;
     if fully_polarized(n, diff) {
-        if mu <= 0. {
-            return [0.; 4];
+        if mu <= T::ZERO {
+            return [T::ZERO; 4];
         }
-        let n_plus = 0.5 * (n + mu);
+        let n_plus = c(0.5) * (n + mu);
         let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
-        let mut u_plus_sq = 0.;
+        let mut u_plus_sq = T::ZERO;
         for axis in 0..3 {
-            let u_plus = 0.5
+            let u_plus = c(0.5)
                 * (u[0][axis]
                     + m_hat[0] * u[1][axis]
                     + m_hat[1] * u[2][axis]
                     + m_hat[2] * u[3][axis]);
             u_plus_sq += u_plus * u_plus;
         }
-        let shift_plus = 0.5 * u_plus_sq / n_plus;
+        let shift_plus = c(0.5) * u_plus_sq / n_plus;
         return [
             shift_plus,
             m_hat[0] * shift_plus,
@@ -113,23 +142,23 @@ pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
             m_hat[2] * shift_plus,
         ];
     }
-    let denom = 2. * diff * (n + mu);
-    let mut s = 0.;
+    let over = |x: T| over_frame(x, diff, n + mu);
+    let mut s = T::ZERO;
     for c in 0..4 {
         for axis in 0..3 {
             s += u[c][axis] * u[c][axis];
         }
     }
-    let mut c_dot = [0.; 3];
+    let mut c_dot = [T::ZERO; 3];
     for a in 0..3 {
         c_dot[a] = u[0][0] * u[a + 1][0] + u[0][1] * u[a + 1][1] + u[0][2] * u[a + 1][2];
     }
     let p = m[0] * c_dot[0] + m[1] * c_dot[1] + m[2] * c_dot[2];
     [
-        (n * s - 2. * p) / denom,
-        (2. * n * c_dot[0] - m[0] * s) / denom,
-        (2. * n * c_dot[1] - m[1] * s) / denom,
-        (2. * n * c_dot[2] - m[2] * s) / denom,
+        over(n * s - c(2.) * p),
+        over(c(2.) * n * c_dot[0] - m[0] * s),
+        over(c(2.) * n * c_dot[1] - m[1] * s),
+        over(c(2.) * n * c_dot[2] - m[2] * s),
     ]
 }
 
@@ -139,44 +168,50 @@ pub fn current_tau_shift(n_pauli: [f64; 4], u: [[f64; 3]; 4]) -> [f64; 4] {
 ///
 /// The exchange-correlation current density in a uniform vector potential `A` is
 /// `n_core * (w[0][axis] + v_tau[0] * A[axis])`.
-pub fn current_tau_derivatives(
-    n_pauli: [f64; 4],
-    u: [[f64; 3]; 4],
-    v_tau: [f64; 4],
-) -> ([f64; 4], [[f64; 3]; 4]) {
+pub fn current_tau_derivatives<T: Real>(
+    n_pauli: [T; 4],
+    u: [[T; 3]; 4],
+    v_tau: [T; 4],
+) -> ([T; 4], [[T; 3]; 4]) {
+    let c = T::constant;
     let n = n_pauli[0];
-    if n <= 0. {
-        return ([0.; 4], [[0.; 3]; 4]);
+    if n <= T::ZERO {
+        return ([T::ZERO; 4], [[T::ZERO; 3]; 4]);
     }
     let m = [n_pauli[1], n_pauli[2], n_pauli[3]];
     let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let diff = n - mu;
     if fully_polarized(n, diff) {
-        if mu <= 0. {
-            return ([0.; 4], [[0.; 3]; 4]);
+        if mu <= T::ZERO {
+            return ([T::ZERO; 4], [[T::ZERO; 3]; 4]);
         }
-        let n_plus = 0.5 * (n + mu);
+        let n_plus = c(0.5) * (n + mu);
         let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
         let v_plus = v_tau[0] + m_hat[0] * v_tau[1] + m_hat[1] * v_tau[2] + m_hat[2] * v_tau[3];
-        let mut u_plus = [0.; 3];
-        let mut u_plus_sq = 0.;
+        let mut u_plus = [T::ZERO; 3];
+        let mut u_plus_sq = T::ZERO;
         for axis in 0..3 {
-            u_plus[axis] = 0.5
+            u_plus[axis] = c(0.5)
                 * (u[0][axis]
                     + m_hat[0] * u[1][axis]
                     + m_hat[1] * u[2][axis]
                     + m_hat[2] * u[3][axis]);
             u_plus_sq += u_plus[axis] * u_plus[axis];
         }
-        let dv_plus = 0.25 * v_plus * u_plus_sq / (n_plus * n_plus);
+        // At float32 `n_+^2` leaves the range at tail densities: divided by `n_+` twice.
+        let dv_plus = if T::TOLERANCE_UNIT > T::ZERO {
+            c(0.25) * v_plus * (u_plus_sq / n_plus) / n_plus
+        } else {
+            c(0.25) * v_plus * u_plus_sq / (n_plus * n_plus)
+        };
         let delta_v = [
             dv_plus,
             m_hat[0] * dv_plus,
             m_hat[1] * dv_plus,
             m_hat[2] * dv_plus,
         ];
-        let factor = 0.5 * v_plus / n_plus;
-        let mut w = [[0.; 3]; 4];
+        let factor = c(0.5) * v_plus / n_plus;
+        let mut w = [[T::ZERO; 3]; 4];
         for axis in 0..3 {
             w[0][axis] = factor * u_plus[axis];
             for a in 0..3 {
@@ -185,41 +220,41 @@ pub fn current_tau_derivatives(
         }
         return (delta_v, w);
     }
-    let denom = 2. * diff * (n + mu);
-    let mut s = 0.;
+    let over = |x: T| over_frame(x, diff, n + mu);
+    let mut s = T::ZERO;
     for c in 0..4 {
         for axis in 0..3 {
             s += u[c][axis] * u[c][axis];
         }
     }
-    let mut c_dot = [0.; 3];
+    let mut c_dot = [T::ZERO; 3];
     for a in 0..3 {
         c_dot[a] = u[0][0] * u[a + 1][0] + u[0][1] * u[a + 1][1] + u[0][2] * u[a + 1][2];
     }
     let m_dot_vt = m[0] * v_tau[1] + m[1] * v_tau[2] + m[2] * v_tau[3];
-    let alpha = (n * v_tau[0] - m_dot_vt) / denom;
+    let alpha = over(n * v_tau[0] - m_dot_vt);
     let beta = [
-        (n * v_tau[1] - v_tau[0] * m[0]) / denom,
-        (n * v_tau[2] - v_tau[0] * m[1]) / denom,
-        (n * v_tau[3] - v_tau[0] * m[2]) / denom,
+        over(n * v_tau[1] - v_tau[0] * m[0]),
+        over(n * v_tau[2] - v_tau[0] * m[1]),
+        over(n * v_tau[3] - v_tau[0] * m[2]),
     ];
-    let g = alpha * s + 2. * (beta[0] * c_dot[0] + beta[1] * c_dot[1] + beta[2] * c_dot[2]);
+    let g = alpha * s + c(2.) * (beta[0] * c_dot[0] + beta[1] * c_dot[1] + beta[2] * c_dot[2]);
     let vt_dot_c = v_tau[1] * c_dot[0] + v_tau[2] * c_dot[1] + v_tau[3] * c_dot[2];
     let delta_v = [
-        (4. * n * g - (v_tau[0] * s + 2. * vt_dot_c)) / denom,
-        (-4. * m[0] * g + (v_tau[1] * s + 2. * v_tau[0] * c_dot[0])) / denom,
-        (-4. * m[1] * g + (v_tau[2] * s + 2. * v_tau[0] * c_dot[1])) / denom,
-        (-4. * m[2] * g + (v_tau[3] * s + 2. * v_tau[0] * c_dot[2])) / denom,
+        over(c(4.) * n * g - (v_tau[0] * s + c(2.) * vt_dot_c)),
+        over(c(-4.) * m[0] * g + (v_tau[1] * s + c(2.) * v_tau[0] * c_dot[0])),
+        over(c(-4.) * m[1] * g + (v_tau[2] * s + c(2.) * v_tau[0] * c_dot[1])),
+        over(c(-4.) * m[2] * g + (v_tau[3] * s + c(2.) * v_tau[0] * c_dot[2])),
     ];
-    let mut w = [[0.; 3]; 4];
+    let mut w = [[T::ZERO; 3]; 4];
     for axis in 0..3 {
-        w[0][axis] = 2.
+        w[0][axis] = c(2.)
             * (alpha * u[0][axis]
                 + beta[0] * u[1][axis]
                 + beta[1] * u[2][axis]
                 + beta[2] * u[3][axis]);
         for a in 0..3 {
-            w[a + 1][axis] = 2. * (alpha * u[a + 1][axis] + beta[a] * u[0][axis]);
+            w[a + 1][axis] = c(2.) * (alpha * u[a + 1][axis] + beta[a] * u[0][axis]);
         }
     }
     (delta_v, w)

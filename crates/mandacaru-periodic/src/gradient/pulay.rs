@@ -8,8 +8,8 @@
 //! added to the owner of `mu` (the rows) and subtracted from the owner of `p` (the columns).
 //! The +U operator joins `D_ion` here and nowhere else.
 use super::{invalid, spin_orbit::Gradient, Derivatives, Frozen, Matrix, Term};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Real, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// `dE/dtau` per atom, matrix terms only.

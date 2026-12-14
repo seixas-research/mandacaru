@@ -8,6 +8,31 @@ from .orbital_fields import OrbitalFields
 
 
 class ASEProperties(OrbitalFields):
+    def set(self, **kwargs):
+        """Change constructor options, as ASE ``Calculator.set`` does, and return them.
+
+        The new options are validated exactly as the constructor validates them (an unknown
+        name raises ``TypeError``, a bad value the constructor's own error), applied together
+        with every option left as it was, and the results are reset, so the next calculation
+        uses the new options and never returns the old result. A refused change leaves the
+        calculator as it was. Resources the old options held (a scratch folder, the thread
+        pool) are released once the new ones are in place.
+        """
+        if not kwargs:
+            return {}
+        merged = {**self._constructor_options, **kwargs}
+        before = dict(self.__dict__)
+        try:
+            type(self).__init__(self, **merged)
+        except BaseException:
+            self.__dict__.clear()
+            self.__dict__.update(before)
+            raise
+        # A log-summary hook the old state armed names this object and now reads the new state.
+        self._exit_hook_armed = before.get("_exit_hook_armed", False)
+        before["resources"].close()
+        return dict(kwargs)
+
     def wannier(self, n_functions=None, *, guess="bonds", windows=None,
                 bands=None, kpts=None, max_iterations=2000, tolerance=1e-10,
                 step=0.5, localization="spread", populations="mulliken",
@@ -25,11 +50,7 @@ class ASEProperties(OrbitalFields):
         """
         from .wannier import calculate
 
-        return calculate(self._calculation_owner(), n_functions, guess=guess,
-                         windows=windows, bands=bands, kpts=kpts,
-                         max_iterations=max_iterations, tolerance=tolerance,
-                         step=step, localization=localization,
-                         populations=populations, exponent=exponent)
+        return calculate(self._calculation_owner(), n_functions, guess=guess, windows=windows, bands=bands, kpts=kpts, max_iterations=max_iterations, tolerance=tolerance, step=step, localization=localization, populations=populations, exponent=exponent)
 
     def get_partial_charges(self, method="bader", *, state=0, grid=None, interpolate=True):
         """Atomic partial charges (``"mulliken"``, ``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e."""
@@ -233,7 +254,8 @@ class ASEProperties(OrbitalFields):
         transition density as a volumetric field (``transition_density``). The view holds
         the length-form strengths and the velocity form (with the PAW one-center part of the
         gradient), which agree only as the basis is completed. A spinor reference (a spin-orbit
-        dataset or noncollinear moments; ``xc="lda"``, ``"pbe"`` or ``"hse06"``, ``kernel="adiabatic"``,
+        dataset or noncollinear moments; ``xc="lda"``, ``"pbe"``, ``"r2scan"``, an rVV10 pairing or
+        ``"hse06"``, ``kernel="adiabatic"``,
         ``spin`` unset) gives the two-component excitations with the noncollinear kernel: one
         channel of spinors, complex transition moments and amplitudes (the phase of each state
         is a convention) and ``spin == "spinor"``; its transition densities and natural
@@ -241,8 +263,10 @@ class ASEProperties(OrbitalFields):
         ``one_center_xc`` are ``None``. ``xc="hse06"`` (the screened exchange of the four spin
         blocks) needs a Kramers-unpolarized reference (no magnetization) and raises
         ``NotImplementedError`` at a magnetized one; ``method="ghf"`` (two-component
-        Hartree-Fock, no functional) gives CIS (``"tda"``) or TDHF (``"casida"``). r2SCAN, rVV10
-        and fractional occupations raise (``precision="float32"`` widens orbitals on the fly).
+        Hartree-Fock, no functional) gives CIS (``"tda"``) or TDHF (``"casida"``). Fractional
+        occupations raise. A ``precision="float32"`` molecule's response, collinear
+        or spinor, runs in float32 on its float32 state (the roots' arrays are ``float32``, a
+        spinor's complex moments and amplitudes ``complex64``).
         ``kernel=None`` is ``"adiabatic"`` on a molecule.
 
         On a crystal (``method="dft"``, ``xc="lda"`` or ``"pbe"``; closed shell, spin-polarized or
@@ -338,7 +362,7 @@ class ASEProperties(OrbitalFields):
         For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is measured first
         by self-consistency at a static field (``diamagnetic_source``; ``kernel="adiabatic"`` or ``"hartree"``).
         r2SCAN with ``kernel="hartree"``, fractional occupations, metals,
-        charged cells and hybrid crystals raise; ``precision="float32"`` widens orbitals per step, and DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
+        charged cells and hybrid crystals raise; at ``precision="float32"`` a molecule's collinear or spinor state propagates in float32 and a crystal widens orbitals per step, and DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
         and +U Fock derivative (its spectrum differs from the dielectric function's by the on-site remainder, a model difference). Each call appends a ``[REAL TIME]`` block to the run log.
         """
         from .real_time import real_time
@@ -350,7 +374,7 @@ class ASEProperties(OrbitalFields):
 
     def get_dielectric_function(self, energies=None, damping=0.1, *, kernel="hartree", bands=None,
                                 scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None,
-                                drude_damping=None):
+                                drude_damping=None, solvent_optical_mode=None):
         """The macroscopic dielectric function of a converged insulating crystal at ``q -> 0``
         (:class:`~mandacaru.analysis.real_time.DielectricFunction`), in the frequency domain.
 
@@ -396,13 +420,107 @@ class ASEProperties(OrbitalFields):
         kinetic-density operator. Metals, fractional occupations, hybrid crystals (the velocity of
         their nonlocal exchange is not in the momentum matrix),
         a mesh not closed under ``k -> -k`` and a molecule raise; so do ``kernel="adiabatic"``,
-        which is not built. Each call appends a ``[DIELECTRIC FUNCTION]`` block to the run log.
+        which is not built. ``solvent_optical_mode`` (``"gs_only"``, ``"equilibrium"`` or
+        ``"nonequilibrium"``) overrides, for this call, the optical response of the implicit solvent
+        the calculation was built with (``solvent=``): the ground-state cavity, the solvent's
+        static dielectric constant, or its optical one with the local-field response of the
+        cavity; it raises for a calculation with no solvent. Each call appends a
+        ``[DIELECTRIC FUNCTION]`` block to the run log.
         """
         from .real_time import dielectric_function
 
         return dielectric_function(self._calculation_owner(), energies, damping, kernel=kernel, bands=bands,
                                    scissor=scissor, cutoff=cutoff, direction=direction, kpts=kpts, alpha=alpha,
-                                   drude_damping=drude_damping)
+                                   drude_damping=drude_damping, solvent_optical_mode=solvent_optical_mode)
+
+    def get_gw(self, *, cutoff=None, exchange_cutoff=None, bands=None, omega_p=None, damping=None,
+               self_consistent_omega=False, symmetry=True, kpts=None, solvent_optical_mode=None):
+        """One-shot G0W0 quasiparticle energies of a converged insulating crystal
+        (:class:`~mandacaru.analysis.quasiparticle.Quasiparticles`), from its Kohn-Sham reference.
+
+        ``cutoff`` is the response's plane-wave cutoff ``|q + G|`` and ``exchange_cutoff`` the
+        exchange self-energy's (1/Angstrom, 1/Bohr with ``atomic_units=True``; defaults: 2 per Bohr
+        and the largest sphere the density grid resolves). ``bands=(valence, conduction)`` corrects
+        that many bands on each side of the gap (default: every band; the others take the
+        scissor of the nearest corrected one). ``omega_p`` and ``damping`` (eV; defaults 27.211386
+        and 0.136) are the Godby-Needs plasmon-pole frequency and the broadening of the
+        correlation self-energy; ``self_consistent_omega=True`` solves the quasiparticle equation
+        iteratively instead of linearizing it. ``symmetry`` reduces the k- and q-points with the
+        crystal's operations (the energies at Gamma are the same; the rest of the mesh agrees to
+        about 0.05 eV, the mini-zone average of the long-wavelength head). ``kpts`` is the Gamma-anchored mesh
+        (default: the SCF's). ``solvent_optical_mode`` overrides the optical response of the
+        calculation's implicit solvent (see :meth:`get_dielectric_function`). A metal, an
+        unconverged SCF and a molecule raise. Each call appends a ``[G0W0 QUASIPARTICLE ENERGIES]`` block to the run log.
+        At ``precision="float32"`` the SCF is float32 and the self-energy arithmetic is float64
+        (the float64 readers take the exactly widened state).
+        """
+        from .quasiparticle import gw
+
+        return gw(self._calculation_owner(), cutoff=cutoff, exchange_cutoff=exchange_cutoff,
+                  bands=bands, omega_p=omega_p, damping=damping, self_consistent_omega=self_consistent_omega,
+                  symmetry=symmetry, kpts=None if kpts is None else tuple(kpts),
+                  solvent_optical_mode=solvent_optical_mode)
+
+    def get_gw_bands(self, quasiparticles, path=None, npoints=100, *, kpts=None):
+        """The Kohn-Sham and G0W0 bands of ``quasiparticles`` (from :meth:`get_gw`) along a band
+        path, Fourier-interpolated from the mesh (:class:`~mandacaru.analysis.quasiparticle.QuasiparticleBands`).
+        ``path``, ``npoints`` are those of :meth:`band_structure`; ``kpts`` is the mesh ``get_gw``
+        was given, when it was not the SCF's."""
+        from .quasiparticle import bands
+
+        return bands(self._calculation_owner(), quasiparticles, path, npoints, kpts)
+
+    def get_gw_dos(self, quasiparticles, energies, width=0.1):
+        """The G0W0 density of states and its orbital projection on ``energies`` (eV, Ha with
+        ``atomic_units=True``), with Gaussians of standard deviation ``width``
+        (:class:`~mandacaru.analysis.quasiparticle.QuasiparticleDos`)."""
+        from .quasiparticle import dos
+
+        return dos(self._calculation_owner(), quasiparticles, energies, width)
+
+    def get_xas(self, energies, *, absorbing_atom=0, core_hole="hch1s", broadening="gaussian",
+                fwhm=0.5, fwhm_max=None, e_onset=None, e_ramp_end=None, dscf_onset=None,
+                polarization=None, kpts=None):
+        """The X-ray absorption (XAS / XANES) spectrum of one atom of a converged crystal on
+        ``energies`` (eV, Ha with ``atomic_units=True``)
+        (:class:`~mandacaru.analysis.xas.XasSpectrum`).
+
+        The crystal must have been built with the PAW-LCAO setup of ``absorbing_atom`` carrying
+        the core hole ``core_hole`` (``"hch1s"``, ``"fch1s"``, ``"xch1s"``, ``"hch2p"``, ...;
+        ``paw_dataset=`` a folder with the file :meth:`generate_core_hole_paw` wrote for that
+        element and the ground-state files of the others): the transition-potential method.
+        ``broadening`` is ``"gaussian"`` or ``"lorentzian"`` of full width ``fwhm``, or
+        ``"lorentzian_ramp"``, whose width grows from ``fwhm`` at ``e_onset`` to ``fwhm_max``
+        (default six times ``fwhm``) at ``e_ramp_end``. ``dscf_onset`` places the spectrum's
+        first transition at that energy (the delta-SCF onset); ``polarization`` adds the
+        cross-section along that Cartesian direction. A calculation that is not periodic and an
+        absorbing atom whose PAW dataset has no core state of the shell raise. A dataset whose core
+        state does not hold the electrons ``core_hole`` leaves in it (a ground-state dataset for
+        ``"hch1s"``, or a half-core-hole one for ``"fch1s"``) runs as the dataset's own
+        calculation and warns (``RuntimeWarning``, and a ``warning`` line in the block). Each
+        call appends an
+        ``[XAS / XANES]`` block to the run log.
+        """
+        from .xas import xas
+
+        return xas(self._calculation_owner(), energies, absorbing_atom=absorbing_atom, core_hole=core_hole,
+                   broadening=broadening, fwhm=fwhm, fwhm_max=fwhm_max, e_onset=e_onset,
+                   e_ramp_end=e_ramp_end, dscf_onset=dscf_onset,
+                   polarization=None if polarization is None else tuple(polarization),
+                   kpts=None if kpts is None else tuple(kpts))
+
+    @staticmethod
+    def generate_core_hole_paw(symbol, *, core_hole, path, xc="pbe", relativity="scalar"):
+        """Write the PAW-LCAO dataset of an element with a core hole to the JSON file ``path``
+        and return the path. ``core_hole`` is ``"gs"`` (the ground state) or ``"hch"``, ``"fch"`` or
+        ``"xch"`` (half, full and full-with-the-electron-in-the-valence core hole) followed by the
+        shell (``"1s"``, ``"2s"``, ``"2p"``, ``"3s"`` or ``"3p"``). ``xc`` is the functional of the reference atom and
+        ``relativity`` ``"none"``, ``"scalar"`` or ``"dirac"``. A folder of these files named
+        ``<symbol>.json`` is a ``paw_dataset=``: put the absorber's core-hole file beside the
+        ground-state files of the other elements, then call :meth:`get_xas`."""
+        from .xas import generate_core_hole_paw
+
+        return generate_core_hole_paw(symbol, core_hole=core_hole, path=path, xc=xc, relativity=relativity)
 
     def get_eels_spectrum(self, q_fractional, energies=None, damping=0.5, *, cutoff=3.0,
                           kernel="hartree", local_fields=True, use_symmetry=True, kpts=None,
@@ -644,7 +762,6 @@ class ASEProperties(OrbitalFields):
         Fourier-interpolated over the minimum-image Wigner-Seitz supercell vectors and added to
         the unfolded mean-field bands (with ``reference`` set to the correlated chemical potential).
         """
-        from ase.dft.kpoints import BandPath
         from ase.spectrum.band_structure import BandStructure
 
         calculation = self._calculation_owner()
@@ -653,11 +770,7 @@ class ASEProperties(OrbitalFields):
             raise NotImplementedError("correlated band structure requires a periodic quantum supercell")
         if not is_supercell:
             self._periodic_snapshot()
-        atoms = calculation.atoms if calculation.atoms is not None else self.atoms
-        text, points = _kspace.path_arguments(path)
-        raw = _native.ase_band_path(np.ascontiguousarray(atoms.cell.array, dtype=float),
-                                    [bool(p) for p in atoms.pbc], int(npoints), text, points)
-        bandpath = BandPath(atoms.cell, kpts=raw["kpoints"], special_points=raw["special_points"], path=raw["path"])
+        bandpath = _kspace.ase_path(calculation, path, npoints)
         energies_ha, ref_ha = (_bloch.correlated_bands_at(calculation, bandpath.kpts, krylov=krylov, root=root)
                                if correlated else (self._bands_at(bandpath.kpts), None))
         return BandStructure(bandpath,

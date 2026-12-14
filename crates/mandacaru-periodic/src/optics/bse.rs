@@ -31,7 +31,10 @@
 //! cutoff); the wings of `W(0)` are dropped and its body is the inverse of the body alone. At
 //! the other mesh vectors (and on every diagonal `G`) `W_GG(p) = eps^-1_GG(p) <4 pi / |q + G|^2>`,
 //! the mean over the mini-zone cell around `p + G` ([`interaction::cell_average`]): the mesh sum
-//! integrates the Coulomb singularity cell by cell.
+//! integrates the Coulomb singularity cell by cell. Under the slab truncation the head is the
+//! in-plane mini-zone mean of the slab kernel screened by the sheet's linear `eps_2D(q)`
+//! ([`interaction::slab_head_average`]); under the spherical truncation, whose kernel is finite
+//! at `q = 0`, it is the Dyson solve's own.
 //!
 //! **The spectrum.** With `h^a_t = P^a_vc / (e_c - e_v)` the k . p dipoles of the dielectric function and
 //! `o^a_l = sum_t h^a_t A^l_t` for each exciton `(E_l, A^l)`,
@@ -127,6 +130,8 @@ pub const DENSE_LIMIT: usize = 3000;
 pub const COUPLING_LIMIT: usize = 1500;
 /// Lanczos vectors of one Haydock spectrum when none are given.
 pub const KRYLOV: usize = 300;
+/// Gauss-Legendre points per direction of each triangle of the slab head's polar map.
+const SLAB_HEAD_ORDER: usize = 24;
 /// Gauss-Legendre points per direction of each cell of the head average.
 const HEAD_ORDER: usize = 8;
 
@@ -694,11 +699,9 @@ fn screening(
         .tensor(C64::new(0., 0.))?
         .map(|row| row.map(|v| v.re));
     let eps = Matrix3::from_fn(|a, b| static_tensor[a][b]);
-    let head = if truncation == interaction::CoulombTruncation::None {
-        interaction::head_average(&sampler.reciprocal, mesh, &eps, HEAD_ORDER)?
-    } else {
-        0.0
-    };
+    // The q = 0 head: the mini-zone mean of the screened kernel (3D or slab); the spherical
+    // truncation's kernel is finite at q = 0 and keeps the Dyson solve's own head.
+    let head = crate::gw::q0_head(sampler, mesh, truncation, &eps)?.map(|h| h.0);
     let (fermi, width) = midgap(frames, occupied)?;
     let medium = Medium {
         ctx,
@@ -813,10 +816,10 @@ fn screening(
     };
     if let Some(model) = &sampler.crystal.solvent {
         let mode = solvent_optical_mode.unwrap_or(model.optical_mode);
-        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
-            let inv_eps_inf = 1.0 / model.optical_epsilon().max(1.0);
+        if mode != crate::solvation::SolventOpticalMode::GsOnly {
+            let inv_eps = 1.0 / model.optical_epsilon(mode).max(1.0);
             for b in &mut blocks {
-                b.screened *= C64::new(inv_eps_inf, 0.0);
+                b.screened *= C64::new(inv_eps, 0.0);
             }
         }
     }
@@ -825,7 +828,10 @@ fn screening(
         .iter()
         .position(|g| *g == [0, 0, 0])
         .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
-    blocks[0].screened[(origin, origin)] = C64::new(head, 0.);
+    if let Some(head) = head {
+        blocks[0].screened[(origin, origin)] = C64::new(head, 0.);
+    }
+    let head = blocks[0].screened[(origin, origin)].re;
     Ok((blocks, head, static_tensor, ibz_qpoints))
 }
 
@@ -988,6 +994,21 @@ fn hybrid_exchange_blocks(
     fraction: f64,
 ) -> Result<Vec<Block>> {
     let nk = mesh.points();
+    // The bare q = 0 term under the slab truncation: the in-plane mini-zone mean of its kernel.
+    let slab_head = match truncation {
+        interaction::CoulombTruncation::Slab2D { axis, thickness } => Some(
+            interaction::slab_head_average(
+                &sampler.reciprocal,
+                mesh,
+                axis,
+                thickness,
+                &Matrix3::identity(),
+                SLAB_HEAD_ORDER,
+            )?
+            .1,
+        ),
+        _ => None,
+    };
     let mut blocks = Vec::with_capacity(nk);
     for t in 0..nk {
         let steps = interaction::folded(mesh, t);
@@ -1021,8 +1042,10 @@ fn hybrid_exchange_blocks(
                     &Matrix3::identity(),
                     HEAD_ORDER,
                 )?
+            } else if let Some(head) = slab_head {
+                head
             } else {
-                0.0
+                interaction::coulomb_kernel(cart, truncation)
             };
             screened[(i, i)] = C64::new(fraction * v_hf, 0.0);
         }
@@ -2137,8 +2160,8 @@ pub fn dielectric(
     let mut static_tensor = last[0].map(|row| row.map(|v| v.re));
     if let Some(model) = &sampler.crystal.solvent {
         let mode = optical.solvent_optical_mode.unwrap_or(model.optical_mode);
-        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
-            let f_cav2 = model.onsager_cavity_factor().powi(2);
+        if mode != crate::solvation::SolventOpticalMode::GsOnly {
+            let f_cav2 = model.onsager_cavity_factor(mode).powi(2);
             for t in &mut tensor {
                 for a in 0..3 {
                     for b in 0..3 {

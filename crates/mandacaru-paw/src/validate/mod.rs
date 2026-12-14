@@ -1,5 +1,6 @@
 //! The validation entry of a PAW-LCAO / UPAW-LCAO dataset file: every per-file gate of the
-//! regeneration plan (G1-G11, G13 and G14; G12 is a crystal calculation) evaluated on one record and
+//! regeneration plan (G1-G11, G13 and G14; G12 is a crystal calculation, and G15, the geometry
+//! gate, a scan the caller runs) evaluated on one record and
 //! returned as a [`GateReport`] with each row's value, threshold and status.
 //!
 //! The generator calls [`validate`] on the file it has read back, before it moves the file into
@@ -16,7 +17,10 @@
 //! - [`record_gates`]: G1, G5-G11, from the record's own tables.
 //! - [`atom_gates`]: G2-G4, from the diagnostics against the all-electron atom.
 //! - [`spin_orbit`]: G13, through the engine's spin-orbit operator.
+//! - [`geometry`]: G15, a bond or a lattice constant of a scan the caller runs with the engine, a
+//!   finding and never a refusal.
 pub mod atom_gates;
+pub mod geometry;
 pub mod record_gates;
 pub mod report;
 pub mod spin_orbit;
@@ -42,8 +46,9 @@ pub struct Options<'a> {
     /// G8: the twin record of the same element (the scalar-relativistic set for a fully
     /// relativistic one, or the other functional) whose core/valence partition must be equal.
     pub twin: Option<&'a PawDataset>,
-    /// G8: the bond (Bohr) the widest sphere is held against; by default the element's own bond to
-    /// hydrogen (`diagnose::quality::shortest_bond`).
+    /// G8: the bond (Bohr) the widest sphere is held against; by default the element's shortest
+    /// hydride, homonuclear and oxide bonds (`diagnose::quality::bonds`). A sphere that reaches a
+    /// bond refuses the file.
     pub bond: Option<f64>,
     /// The file records its own defects (`ghosts="flag"`): a G2-G4 row that fails on a defect the
     /// record carries is waived, not refused. A defect the record does not carry still refuses.
@@ -106,6 +111,7 @@ pub fn validate(ctx: &Context, dataset: &PawDataset, options: &Options<'_>) -> R
         options.bond,
         options.twin,
     ));
+    rows.push(record_gates::smooth_roots(ctx, dataset)?);
     rows.extend(record_gates::smooth_core(dataset));
     rows.push(record_gates::transferability());
     rows.push(record_gates::grid_uniformity(dataset));

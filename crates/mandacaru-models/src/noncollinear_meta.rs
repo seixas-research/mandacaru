@@ -115,6 +115,25 @@ pub trait MetaPoint<T: GridReal = f64> {
     fn hessian(&self, x: [T; 7]) -> Result<MetaPointHessian<T>>;
     /// [`Self::hessian`] with the third partials `T[i][j][k]`.
     fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>>;
+    /// The seven partials along the curve `x(t) = x[.][0] + t x[.][1] + t^2 x[.][2]`: their
+    /// coefficients of `1`, `t` and `t^2` (`h x_1` and `h x_2 + T(x_1, x_1) / 2` for the last two),
+    /// with no third partial formed. The default forms them ([`Self::third`]); the engine's
+    /// r2SCAN evaluates the curve itself.
+    fn curve(&self, x: [[T; 3]; 7]) -> Result<[[T; 3]; 7]> {
+        let (_, p, h, t) = self.third(x.map(|c| c[0]))?;
+        Ok(std::array::from_fn(|j| {
+            let mut c1 = T::ZERO;
+            let mut c2 = T::ZERO;
+            for k in 0..7 {
+                c1 += h[j][k] * x[k][1];
+                c2 += h[j][k] * x[k][2];
+                for l in 0..7 {
+                    c2 += lit::<T>(0.5) * t[j][k][l] * x[k][1] * x[l][1];
+                }
+            }
+            [p[j], c1, c2]
+        }))
+    }
 }
 
 /// The engine's r2SCAN.
@@ -130,6 +149,9 @@ impl<T: GridReal> MetaPoint<T> for R2scan {
     fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>> {
         T::point_third_meta(x, false)
     }
+    fn curve(&self, x: [[T; 3]; 7]) -> Result<[[T; 3]; 7]> {
+        T::point_curve_meta(x, false)
+    }
 }
 
 /// The r2SCAN meta-GGA point function with optional scalar-relativistic exchange.
@@ -144,6 +166,9 @@ impl<T: GridReal> MetaPoint<T> for R2scanRelativistic {
     }
     fn third(&self, x: [T; 7]) -> Result<MetaPointThird<T>> {
         T::point_third_meta(x, self.0)
+    }
+    fn curve(&self, x: [[T; 3]; 7]) -> Result<[[T; 3]; 7]> {
+        T::point_curve_meta(x, self.0)
     }
 }
 
@@ -531,6 +556,8 @@ struct Point<'a, P, S: Num> {
     plus: [D<S>; 3],
     minus: [D<S>; 3],
     tau: D<S>,
+    /// The round-off band of the frame kinetic densities `(tau_0 -+ |T|) / 2` below zero.
+    kinetic_band: S::Base,
     /// The magnitudes `mu`, `omega`, `|T|` and their relative sizes.
     size: [D<S>; 3],
     ratio: [S::Base; 3],
@@ -562,7 +589,7 @@ impl<P: MetaPoint<S::Base>, S: Num> Point<'_, P, S> {
         let noise = S::Base::DENSITY_NOISE * self.n.v.re().mag();
         let (up, iu) = ((self.n + at.mu).scale(0.5)).clamp_density(noise);
         let (dn, id) = ((self.n - at.mu).scale(0.5)).clamp_density(noise);
-        let band = S::Base::KINETIC_NOISE * self.tau.v.re().mag();
+        let band = self.kinetic_band;
         let (tu, itu) = ((self.tau + at.gamma).scale(0.5)).clamp_kinetic(band);
         let (td, itd) = ((self.tau - at.gamma).scale(0.5)).clamp_kinetic(band);
         // The mean of the two branches with nonnegative weights.
@@ -833,17 +860,43 @@ fn lift_with<P: MetaPoint<S::Base>, S: Num>(
             zero
         }
     };
+    // The kinetic channels are sums over the orbital gradients, and where the exact `tau_0` and `T`
+    // vanish (a stationary point of a one-orbital channel, such as the bond midpoint of H2+) each
+    // is the rounding of those sums, of either sign and size `eps` times the sums, not times
+    // itself. float32 measures the band on the uniform-gas kinetic density `0.3 (3 pi^2 n)^(2/3) n`
+    // as well, the scale r2SCAN's `alpha` divides by: at that midpoint (n = 0.155) `tau_0` and
+    // `T_z` came out `+-1.7e-8` (`1.3e-7` of the uniform-gas value), the clamp of `tau_0` made a
+    // negative one zero while `T_z` kept its sign, and the minority frame density
+    // `(0 - 1.7e-8) / 2` fell below a band of `1e-5 |tau_0| = 0`: its indicator dropped the
+    // point's kinetic potential from 0.0296 to 0 and moved the virtual levels of the spinor
+    // r2SCAN H2+ cation by 3.9e-4 Ha with one ulp of the density matrix (`a_float32_fully_
+    // polarized_spinor_r2scan_reference_responds`). The quotient ratio of `|T|` takes the same
+    // scale: at the n = 0.19 points of that cation `|T| = 1.2e-4` is 1e-3 of the kinetic scale,
+    // and the corner form, which divides by `mu |T|`, made the transverse `(T_x, T_x)` entry a
+    // quotient of roundings (the Gauss form holds it to 2.4e-4 of float64's 4.711e-2). float64
+    // keeps its band and its ratio on `tau_0`.
+    let kinetic_scale = if B::<S>::TOLERANCE_UNIT > zero {
+        let density = max(nv, zero);
+        let fermi = nalgebra::ComplexField::powf(
+            lit::<B<S>>(3. * std::f64::consts::PI * std::f64::consts::PI) * density,
+            lit(2. / 3.),
+        );
+        tau.v.re().mag() + lit::<B<S>>(0.3) * fermi * density
+    } else {
+        tau.v.re().mag()
+    };
     let mut point = Point {
         f,
         n,
         plus: branch(1.),
         minus: branch(-1.),
         tau,
+        kinetic_band: B::<S>::KINETIC_NOISE * kinetic_scale,
         size: [mu, omega, t_size],
         ratio: [
             ratio(muv, nv.mag()),
             ratio(lit::<B<S>>(2.) * omega.v.re(), g.v.re() + cc.v.re()),
-            ratio(t_size.v.re(), tau.v.re().mag()),
+            ratio(t_size.v.re(), kinetic_scale),
         ],
         corners: [[D::c(0.); 2]; 2],
         values_only,
@@ -876,7 +929,41 @@ fn lift_with<P: MetaPoint<S::Base>, S: Num>(
             point.quotient(Odd::Beta, Odd::Gamma, Odd::Mu, false)?,
         ],
     };
-    let out = a + kappa * q[0] + kappa_t * q[1] + lambda * q[2];
+    // `a + mu omega q0 + mu |T| q1 + omega |T| q2` is the corner `H(mu, +omega, +|T|)` exactly
+    // when each quotient is its corner mixture (every ratio at least `META_SERIES`), so the same
+    // sum is that corner plus the quotients times `kappa - mu omega`, `kappa_t - mu |T|` and
+    // `lambda - omega |T|`. At float32 it is evaluated in that order: near a collinear point the
+    // three differences vanish to second order and come from cross products without
+    // cancellation, while the other corners of a fully polarized point are far larger than the
+    // corner kept (r2SCAN's `alpha` of a channel without its gradient), and their float32 sum
+    // biased the potential of the H2+ tail by 1.6e-4 to 2.8e-4 of itself
+    // (`a_float32_fully_polarized_spinor_r2scan_reference_responds`). float64 keeps the sum as
+    // it was.
+    let ratios = point.ratio;
+    let corner_form =
+        frozen.is_none() && min(ratios[0], min(ratios[1], ratios[2])) >= B::<S>::META_SERIES;
+    let out = if B::<S>::TOLERANCE_UNIT > zero && corner_form {
+        let excess = |x: &[D<S>; 3], y: &[D<S>; 3], inner: D<S>, sizes: D<S>| {
+            // `inner - sizes` with `sizes = |x| |y|`: `-|x × y|^2 / (sizes + inner)` where the two
+            // are aligned (no cancellation), the plain difference where they are opposed.
+            if inner.v.re() >= zero {
+                let c = [
+                    x[1] * y[2] - x[2] * y[1],
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ];
+                -(dot(&c, &c) / (sizes + inner))
+            } else {
+                inner - sizes
+            }
+        };
+        point.corners[0][0]
+            + excess(&m, &w, kappa, mu * omega) * q[0]
+            + excess(&m, &t, kappa_t, mu * t_size) * q[1]
+            + excess(&w, &t, lambda, omega * t_size) * q[2]
+    } else {
+        a + kappa * q[0] + kappa_t * q[1] + lambda * q[2]
+    };
     if !out.v.re().is_finite_value() || out.d.iter().any(|v| !v.re().is_finite_value()) {
         return Err(invalid("nonfinite noncollinear meta-GGA evaluation"));
     }
@@ -953,6 +1040,51 @@ fn regular<T: GridReal>(fields: &MetaFields<T>) -> bool {
     mu >= T::META_FLOOR * fields.n.mag()
         && t >= T::META_FLOOR * fields.tau.mag()
         && (noise || lit::<T>(2.) * omega >= T::META_FLOOR * (g + c))
+}
+
+/// The second partials in `(tau_0, T)` along the magnetization `m^` of the collinear point function
+/// at the frame values of `fields` (`n_up/dn = (n +- |m|) / 2`, the gradients' and the kinetic
+/// densities' components along `m^`, each frame value clamped at zero): `[0][0]` is
+/// `(tau_0, tau_0)`, `[0][1 + a]` is `(tau_0, T_a)` and `[1 + a][1 + b]` is `(T_a, T_b)`, all
+/// carried by `m^_a m^_b`. `None` where `m` is zero.
+fn kinetic_along_magnetization<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+) -> Result<Option<[[T; 4]; 4]>> {
+    let (zero, half, quarter) = (T::ZERO, lit::<T>(0.5), lit::<T>(0.25));
+    let d = |a: [T; 3], b: [T; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mu = d(fields.m, fields.m).root();
+    if !(mu > zero) {
+        return Ok(None);
+    }
+    let e: [T; 3] = std::array::from_fn(|a| fields.m[a] / mu);
+    let along: [T; 3] = std::array::from_fn(|i| d(fields.grad_m[i], e));
+    let up: [T; 3] = std::array::from_fn(|i| half * (fields.grad_n[i] + along[i]));
+    let dn: [T; 3] = std::array::from_fn(|i| half * (fields.grad_n[i] - along[i]));
+    let t = d(fields.t, e);
+    let x = [
+        max(half * (fields.n + mu), zero),
+        max(half * (fields.n - mu), zero),
+        d(up, up),
+        d(up, dn),
+        d(dn, dn),
+        max(half * (fields.tau + t), zero),
+        max(half * (fields.tau - t), zero),
+    ];
+    let (_, _, h) = f.hessian(x)?;
+    let even = quarter * (h[5][5] + lit::<T>(2.) * h[5][6] + h[6][6]);
+    let odd = quarter * (h[5][5] - lit::<T>(2.) * h[5][6] + h[6][6]);
+    let mixed = quarter * (h[5][5] - h[6][6]);
+    let mut out = [[zero; 4]; 4];
+    out[0][0] = even;
+    for a in 0..3 {
+        out[0][1 + a] = mixed * e[a];
+        out[1 + a][0] = mixed * e[a];
+        for b in 0..3 {
+            out[1 + a][1 + b] = odd * e[a] * e[b];
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The relative size of every spin quantity below which a point is unpolarized for the kernel:
@@ -1117,6 +1249,29 @@ pub fn hessian<T: GridReal, P: MetaPoint<T>>(f: &P, fields: &MetaFields<T>) -> R
         }
         sum
     };
+    // At float32 the forward chain through the lifted arguments can pass the float32 range on the
+    // way to a kinetic entry that fits: measured at fully polarized points of a far tail (total
+    // densities of 1e-10 to 2e-9, the empty channel's kinetic density zero), where the `tau_0` and
+    // `T` rows along the magnetization (`(tau_0, tau_0)`, `(tau_0, T_z)`, `(T_z, T_z)`, about
+    // -2.9e8 and 1.2e8 at n = 1.06e-9) came out not finite. Along the magnetization the lift is
+    // the collinear point function itself, so those entries are its kinetic Hessian in
+    // `tau_up = (tau_0 + m^.T) / 2`, `tau_dn = (tau_0 - m^.T) / 2` (the point kernels' float32
+    // route, which takes [`super::xc::Wide`] where float32 overflows; equal to float64's lift
+    // there to 3e-5). Any other entry that is not finite is zero, as the collinear point kernels
+    // drop it (`xc::unseed_partial`). float64 keeps every entry, unchanged.
+    if T::TOLERANCE_UNIT > zero && out.iter().flatten().any(|v| !v.is_finite_value()) {
+        let kinetic = kinetic_along_magnetization(f, fields)?;
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                if !v.is_finite_value() {
+                    *v = match (&kinetic, i >= 16 && j >= 16) {
+                        (Some(k), true) => k[i - 16][j - 16],
+                        _ => zero,
+                    };
+                }
+            }
+        }
+    }
     // The two mixed orders differ by round-off; their mean is symmetric exactly.
     let half = lit::<T>(0.5);
     for i in 0..K {
@@ -1326,6 +1481,186 @@ fn unpolarized_second_change<T: GridReal, P: MetaPoint<T>>(
     Ok(out)
 }
 
+/// [`unpolarized_second_change`] in float32, with every third partial contracted along a curve
+/// ([`MetaPoint::curve`]) instead of formed. At a tail point the third partials leave the float32
+/// range while their contractions with the change do not (measured at `n = 7.2e-10`: `T[n][s][s]
+/// = 9.5e38` against a charge potential of `-0.98`); a third partial past the range is dropped
+/// ([`crate::xc::point_third_meta_as`]), and the contraction of the rest gave `-7.4e6`. The
+/// contractions are: `T(dx1, dx1)` and the Hessian terms from the curve along `(dx1, dx2)`; the
+/// spin quadratic form `sum_ab C_ab T(e_a, e_b)`, whose Gram matrix `C` of `(m, w, T)` is
+/// `sum_a g_a g_a^T`, as `sum_a T(v_a, v_a)` with `v_a = m_a e_0 + w_a e_1 + t_a e_2`; and
+/// `T(v_a, dx1)` by the polarization `C2(v / s + s d) - C2(v) / s^2 - s^2 C2(d)` with `s` the
+/// fourth root of the ratio of the two curvatures (balanced terms: the cancellation costs a
+/// float32 rounding of their size).
+fn unpolarized_second_change_by_curves<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<[T; K]> {
+    let zero = T::ZERO;
+    let (half, quarter, two) = (lit::<T>(0.5), lit::<T>(0.25), lit::<T>(2.));
+    let mut out = [zero; K];
+    let n = fields.n;
+    let total = max(n, zero);
+    if total <= T::WEIGHT_CUTOFF {
+        return Ok(out);
+    }
+    let gn = fields.grad_n;
+    let g = gn[0] * gn[0] + gn[1] * gn[1] + gn[2] * gn[2];
+    let tau_half = max(half * fields.tau, zero);
+    let x0 = [
+        half * total,
+        half * total,
+        quarter * g,
+        quarter * g,
+        quarter * g,
+        tau_half,
+        tau_half,
+    ];
+    let (_, _, h) = f.hessian(x0)?;
+    let dgn = change.grad_n;
+    let gn_dot_dgn: T = running_sum((0..3).map(|i| gn[i] * dgn[i]));
+    let dgn_sq: T = running_sum((0..3).map(|i| dgn[i] * dgn[i]));
+    let mut jac = [[zero; 7]; K];
+    jac[0][0] = half;
+    jac[0][1] = half;
+    for i in 0..3 {
+        for j in [2, 3, 4] {
+            jac[4 + i][j] = half * gn[i];
+        }
+    }
+    jac[16][5] = half;
+    jac[16][6] = half;
+    let dx1 = [
+        half * change.n,
+        half * change.n,
+        half * gn_dot_dgn,
+        half * gn_dot_dgn,
+        half * gn_dot_dgn,
+        half * change.tau,
+        half * change.tau,
+    ];
+    let dx2 = [
+        zero,
+        zero,
+        quarter * dgn_sq,
+        quarter * dgn_sq,
+        quarter * dgn_sq,
+        half * tau2[0],
+        half * tau2[0],
+    ];
+    let curve = |x1: [T; 7], x2: [T; 7]| -> Result<[[T; 3]; 7]> {
+        f.curve(std::array::from_fn(|i| [x0[i], x1[i], x2[i]]))
+    };
+    // `C2(x) = T(x, x) / 2`, the `t^2` coefficient of the partials along `x` alone.
+    let c2 = |x1: [T; 7]| -> Result<[T; 7]> {
+        let c = curve(x1, [zero; 7])?;
+        Ok(std::array::from_fn(|j| c[j][2]))
+    };
+    let along = curve(dx1, dx2)?;
+    let p1: [T; 7] = std::array::from_fn(|j| along[j][1]);
+    let p2: [T; 7] = std::array::from_fn(|j| along[j][2]);
+    let charge = [0, 4, 5, 6, 16];
+    for &u in &charge {
+        for j in 0..7 {
+            out[u] += p2[j] * jac[u][j];
+        }
+    }
+    for i in 0..3 {
+        out[4 + i] += half * dgn[i] * (p1[2] + p1[3] + p1[4]);
+    }
+    let e = [
+        [half, -half, zero, zero, zero, zero, zero],
+        [zero, zero, half, zero, -half, zero, zero],
+        [zero, zero, zero, zero, zero, half, -half],
+    ];
+    let odd = |a: usize, b: usize| -> T {
+        let mut value = zero;
+        for j in 0..7 {
+            for k in 0..7 {
+                value += h[j][k] * e[a][j] * e[b][k];
+            }
+        }
+        value
+    };
+    let (betabeta, gammagamma) = (odd(1, 1), odd(2, 2));
+    let (q1, q2, q3) = (odd(0, 1), odd(0, 2), odd(1, 2));
+    let dh_c: [T; 7] = std::array::from_fn(|k| quarter * (h[2][k] - h[3][k] + h[4][k]));
+
+    let mut s_c = zero;
+    let mut w_a = [zero; 3];
+    let mut dw_a = [zero; 3];
+    for a in 0..3 {
+        let mut wa = zero;
+        let mut dwa = zero;
+        for i in 0..3 {
+            let g_ia = change.grad_m[i][a];
+            wa += gn[i] * g_ia;
+            dwa += dgn[i] * g_ia;
+            s_c += g_ia * g_ia;
+        }
+        w_a[a] = wa;
+        dw_a[a] = dwa;
+    }
+    let v: [[T; 7]; 3] = std::array::from_fn(|a| {
+        std::array::from_fn(|r| change.m[a] * e[0][r] + w_a[a] * e[1][r] + change.t[a] * e[2][r])
+    });
+    let mut half_tvv = [[zero; 7]; 3];
+    for a in 0..3 {
+        half_tvv[a] = c2(v[a])?;
+    }
+    // 1. Charge-spin-spin: 1/2 s1^T (dM / dc) s1.
+    let mut dform_dx = [zero; 7];
+    for k in 0..7 {
+        dform_dx[k] = half_tvv[0][k] + half_tvv[1][k] + half_tvv[2][k] + dh_c[k] * s_c;
+    }
+    for &u in &charge {
+        for k in 0..7 {
+            out[u] += dform_dx[k] * jac[u][k];
+        }
+    }
+    for i in 0..3 {
+        let mut extra = zero;
+        for a in 0..3 {
+            extra +=
+                (betabeta * w_a[a] + q1 * change.m[a] + q3 * change.t[a]) * change.grad_m[i][a];
+        }
+        out[4 + i] += extra;
+    }
+
+    // 2. Spin-charge-spin + spin-tau2: (dM/dt) s1 + M s2.
+    let d_hc: T = running_sum((0..7).map(|k| dh_c[k] * dx1[k]));
+    let half_tdd = c2(dx1)?;
+    let size = |x: &[T; 7]| x.iter().fold(zero, |a, y| max(a, y.mag()));
+    let project = |x: &[T; 7], b: usize| -> T { running_sum((0..7).map(|r| e[b][r] * x[r])) };
+    for a in 0..3 {
+        let (sv, sd) = (size(&half_tvv[a]), size(&half_tdd));
+        let s = if sv > zero && sd > zero {
+            (sv / sd).root().root()
+        } else {
+            T::ONE
+        };
+        let mixed = c2(std::array::from_fn(|r| v[a][r] / s + s * dx1[r]))?;
+        // `T(v_a, dx1)`, a vector over the free slot.
+        let tvd: [T; 7] =
+            std::array::from_fn(|j| mixed[j] - half_tvv[a][j] / (s * s) - s * s * half_tdd[j]);
+        let (ma, ta, wa, dwa) = (change.m[a], change.t[a], w_a[a], dw_a[a]);
+        out[1 + a] += project(&tvd, 0) + q1 * dwa + q2 * tau2[1 + a];
+        out[17 + a] += project(&tvd, 2) + q3 * dwa + gammagamma * tau2[1 + a];
+        let coeff = q1 * ma + betabeta * wa + q3 * ta;
+        let dcoeff = project(&tvd, 1) + betabeta * dwa;
+        for i in 0..3 {
+            let gma = 7 + 3 * i + a;
+            out[gma] += dcoeff * gn[i]
+                + coeff * dgn[i]
+                + two * d_hc * change.grad_m[i][a]
+                + q3 * gn[i] * tau2[1 + a];
+        }
+    }
+    Ok(out)
+}
+
 #[inline(never)]
 fn add_hessian_vec<T: GridReal, P: MetaPoint<T>>(
     f: &P,
@@ -1412,7 +1747,11 @@ pub fn second_change<T: GridReal, P: MetaPoint<T>>(
     tau2: [T; 4],
 ) -> Result<MetaPartials<T>> {
     let arr = if unpolarized(fields) {
-        unpolarized_second_change(f, fields, change, tau2)?
+        if T::TOLERANCE_UNIT > T::ZERO {
+            unpolarized_second_change_by_curves(f, fields, change, tau2)?
+        } else {
+            unpolarized_second_change(f, fields, change, tau2)?
+        }
     } else {
         magnetized_second_change(f, fields, change, tau2)?
     };

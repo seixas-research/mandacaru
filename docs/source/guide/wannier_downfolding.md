@@ -187,7 +187,7 @@ degenerate set (states within `1e-6` Hartree), not band by band, because the sta
 mixed by whatever gauge the diagonalization picked: a closed subspace gives every state of a set
 the set's mean weight, and the means and the spread inside each set must agree to `1e-6`, the
 resolution of the sets themselves. An operation that breaks this, or carries a fractional
-translation, is left out of the group. The native downfold object (`mandacaru._native.Downfolded`)
+translation, is left out of the group. The engine's downfold record
 records what was done in `q_reduction` (`mesh`, `paired`, `computed`, `operations`, `declined`),
 and why not when the group was not used. The `DownfoldedProblem` that `downfold()` returns does not
 expose it, and the Python call has no option that turns the reduction off, so from Python the

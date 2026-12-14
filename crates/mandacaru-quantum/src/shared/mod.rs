@@ -67,8 +67,8 @@ use mandacaru_algebra::{
     slices::{fetch_partners, Slice},
     Operator, Scalar,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Buffer, Context, Error, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 use std::ops::Range;
 

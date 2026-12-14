@@ -14,6 +14,8 @@ pub struct Tables<'a> {
     pub valence_density: &'a [f64],
     /// The smooth core the dataset was unscreened with, if any.
     pub core: Option<&'a [f64]>,
+    /// The kinetic-energy density of that core the record stores (version 4), if it does.
+    pub core_tau: Option<&'a [f64]>,
 }
 /// One atom: its species (an index into the tables) and its center (Bohr).
 #[derive(Clone, Copy, Debug)]
@@ -201,8 +203,8 @@ pub fn initial_magnetization(
     superposed_valence(ctx, grid, tables, atoms, &fractions)
 }
 
-/// The smooth cores (or, with `kinetic`, their von Weizsaecker kinetic
-/// densities) on the grid, with their images; zero when no species has one.
+/// The smooth cores (or, with `kinetic`, their kinetic densities: the record's own where it has
+/// one, else the von Weizsaecker form) on the grid, with their images; zero when no species has one.
 pub fn core(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -224,6 +226,7 @@ pub fn core(
         sources.push(RadialSource {
             knots: ctx.copy_slice(table.radius)?,
             values: ctx.copy_slice(core)?,
+            kinetic: table.core_tau.map(|t| ctx.copy_slice(t)).transpose()?,
             centers: ctx.copy_slice(&centers)?,
         });
     }

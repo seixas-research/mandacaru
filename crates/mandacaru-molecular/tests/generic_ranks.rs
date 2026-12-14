@@ -3,9 +3,9 @@
 //! split across 1, 2 and 3 ranks gives the single process's state bit for bit, and the vectors
 //! are the float32 ones (the factorization is not refused for its precision).
 use mandacaru_basis::Basis;
+use mandacaru_communications::{InProcess, Ranks, Transport};
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{real::MolecularReal, MolecularIntegrals, ScfOptions};
-use mandacaru_transport::{InProcess, Ranks, Transport};
 
 const BOHR: f64 = 0.529177210903;
 

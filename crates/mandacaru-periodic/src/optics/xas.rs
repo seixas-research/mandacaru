@@ -19,7 +19,7 @@ use crate::{
 use mandacaru_math::{Result, C64};
 use mandacaru_paw::{
     generate::core_hole::CoreHole,
-    multipole::{gaunt, gaunt_grid},
+    multipole::{gaunt_grid, harmonic},
     record::PawDataset,
 };
 use serde_json::json;
@@ -34,17 +34,47 @@ pub enum Broadening {
     Gaussian { fwhm: f64 },
     /// Constant-width Lorentzian broadening (FWHM in Hartree).
     Lorentzian { fwhm: f64 },
-    /// GPAW-style energy-dependent Lorentzian broadening: constant `fwhm_0` up to `e_onset`,
-    /// linearly ramped to `fwhm_max` at `e_ramp_end`, and constant `fwhm_max` above.
-    GpawRamp {
+    /// Energy-dependent Lorentzian broadening: constant `fwhm_0` up to `e_onset`,
+    /// linearly ramped to `fwhm_max` at `e_ramp_end`, and constant `fwhm_max` above. Both bounds
+    /// are photon energies; one left `None` is placed by the spectrum itself
+    /// ([`Broadening::resolved`]): `e_onset` at the first dipole-allowed transition (after the
+    /// onset shift), `e_ramp_end` [`DEFAULT_RAMP_HA`] above `e_onset`.
+    LorentzianRamp {
         fwhm_0: f64,
         fwhm_max: f64,
-        e_onset: f64,
-        e_ramp_end: f64,
+        e_onset: Option<f64>,
+        e_ramp_end: Option<f64>,
     },
 }
 
+/// The width in energy of a ramp whose end is not given: 20 eV.
+pub const DEFAULT_RAMP_HA: f64 = 20.0 / HA_TO_EV;
+
 impl Broadening {
+    /// This broadening with the ramp bounds left `None` placed at `onset`, the photon energy of
+    /// the first dipole-allowed transition: the bounds of the ramp are absolute photon energies
+    /// (hundreds of eV at a K edge), so fixed defaults would put the whole spectrum past the
+    /// ramp.
+    pub fn resolved(&self, onset: f64) -> Self {
+        match *self {
+            Self::LorentzianRamp {
+                fwhm_0,
+                fwhm_max,
+                e_onset,
+                e_ramp_end,
+            } => {
+                let start = e_onset.unwrap_or(onset);
+                Self::LorentzianRamp {
+                    fwhm_0,
+                    fwhm_max,
+                    e_onset: Some(start),
+                    e_ramp_end: Some(e_ramp_end.unwrap_or(start + DEFAULT_RAMP_HA)),
+                }
+            }
+            ref other => other.clone(),
+        }
+    }
+
     /// Evaluate normalized broadening profile at detuning `de = omega - e_trans` and transition energy `e_trans`.
     fn profile(&self, de: f64, e_trans: f64) -> f64 {
         match *self {
@@ -56,12 +86,16 @@ impl Broadening {
                 let gamma = 0.5 * fwhm;
                 (gamma / PI) / (de * de + gamma * gamma)
             }
-            Self::GpawRamp {
+            Self::LorentzianRamp {
                 fwhm_0,
                 fwhm_max,
                 e_onset,
                 e_ramp_end,
             } => {
+                let (e_onset, e_ramp_end) = (
+                    e_onset.unwrap_or(f64::NEG_INFINITY),
+                    e_ramp_end.unwrap_or(f64::NEG_INFINITY),
+                );
                 let fwhm = if e_trans <= e_onset || e_ramp_end <= e_onset {
                     fwhm_0
                 } else if e_trans >= e_ramp_end {
@@ -107,6 +141,10 @@ pub struct XasTransition {
     pub osc_y: f64,
     pub osc_z: f64,
     pub osc_iso: f64,
+    /// The strength along the request's polarization `e`, `sum_mc |e . <f|r|c, m_c>|^2` (zero
+    /// without one): the cross terms of the amplitudes make it differ from `sum_a e_a^2 osc_a`
+    /// wherever the dipole tensor of the transition is not diagonal in the lab frame.
+    pub osc_pol: f64,
 }
 
 /// Output of a PAW XAS / XANES calculation.
@@ -126,6 +164,9 @@ pub struct XasResult {
     pub sigma_iso: Vec<f64>,
     pub sigma_pol: Option<Vec<f64>>,
     pub transitions: Vec<XasTransition>,
+    /// What the calculation ran with that the request did not name: a core hole the dataset was
+    /// not generated with (the spectrum is that of the dataset's own hole).
+    pub warnings: Vec<String>,
 }
 
 impl XasResult {
@@ -155,6 +196,9 @@ impl XasResult {
             self.energy_shift_ha * HA_TO_EV,
             self.transitions.len()
         ));
+        for warning in &self.warnings {
+            out.push_str(&format!("warning: {warning}\n"));
+        }
         out.push_str("spin  k   band    Energy(eV)    osc_x      osc_y      osc_z    osc_iso\n");
         let mut top: Vec<&XasTransition> = self.transitions.iter().collect();
         top.sort_by(|a, b| a.energy_ha.total_cmp(&b.energy_ha));
@@ -260,13 +304,20 @@ fn radial_dipole_integral(r: &[f64], u_1: &[f64], u_2: &[f64]) -> f64 {
 /// Precompute $\langle \phi_i^a | r_\alpha | \phi_c^a \rangle$ for every projector `i` on `absorbing_atom`
 /// and every `(m_c, alpha)` pair (`alpha in 0..3` for `x, y, z`).
 ///
+/// The projectors of a periodic setup carry complex Condon-Shortley harmonics `Y_l^m`
+/// ([`crate::setup::spheres::Projector`]); the dipole operator and the core state are taken in
+/// real harmonics `S_lm`, so the angular factor is `int conj(Y_{l_i m_i}) S_{1 a} S_{l_c m_c}`.
+/// (Until 2026-12-14 it was the real Gaunt coefficient, which reads the projector's order `m` as
+/// a real harmonic: the x and y strengths were then those of `m = +1` and `m = -1`, and every
+/// polarization off the z axis was wrong, while the isotropic and z strengths were not.)
+///
 /// Returns `[m_c_idx][proj_local_idx][alpha]`.
 fn core_dipole_table(
     dataset: &PawDataset,
     atom_projectors: &[(usize, usize, i32, usize)], // (global_col, l, m, radial_index)
-    n_core: u32,
-    l_core: u32,
-) -> Result<(f64, Vec<Vec<[f64; 3]>>)> {
+    requested: &CoreHole,
+) -> Result<(f64, Vec<Vec<[C64; 3]>>, Option<String>)> {
+    let (n_core, l_core, hole) = (requested.n_core(), requested.l_core(), requested.hole);
     let core_states = dataset.core_states.as_ref().ok_or_else(|| {
         invalid("PAW dataset carries no core_states; use a format-3 dataset or generate_core_hole")
     })?;
@@ -279,10 +330,51 @@ fn core_dipole_table(
                 dataset.symbol
             ))
         })?;
+    // The dataset records the electrons left in the subshell: a core-hole dataset of the requested
+    // hole has `2 (2 l + 1) - hole` of them, a ground-state one the full shell. A request for a
+    // hole the dataset was not generated with runs as the dataset's own calculation (the
+    // transition-potential spectrum it was built for), and the result says so.
+    let full = 2.0 * (2.0 * f64::from(l_core) + 1.0);
+    let expected = full - hole;
+    // A format 4 record names the hole it was generated with, so the kinds the occupation cannot
+    // tell apart (the full and the excited-electron hole, fch and xch) are told apart; a format
+    // 3 record is read by the occupation of the subshell, as before.
+    let mismatch = match dataset.core_hole.as_deref() {
+        Some(recorded) => (recorded != requested.label).then(|| {
+            format!(
+                "the PAW dataset for {} was generated with the core hole {recorded:?}, not the \
+                 requested {:?} (generate_core_hole_paw), so the spectrum is that of the \
+                 dataset's own hole",
+                dataset.symbol, requested.label
+            )
+        }),
+        None => ((core.occupation - expected).abs() > 1e-6).then(|| {
+            format!(
+                "the PAW dataset for {} holds {} electrons in its n={n_core}, l={l_core} core \
+                 state, and a core hole of {hole} on a shell of {full} leaves {expected}: it was \
+                 not generated with this core hole (generate_core_hole_paw), so the spectrum is \
+                 that of the dataset's own hole (the full and the excited-electron holes, fch and \
+                 xch, leave the same occupation and are not told apart in a format 3 record)",
+                dataset.symbol, core.occupation
+            )
+        }),
+    };
     let r = dataset.r.as_slice();
     let u_c = core.orbital.as_slice();
     let grid = gaunt_grid()?;
     let norm_r = (4.0 * PI / 3.0).sqrt();
+    let angular = |m_dir: i32, l_i: usize, m_i: i32, m_c: i32| -> C64 {
+        grid.0
+            .iter()
+            .zip(&grid.1)
+            .map(|(&direction, &w)| {
+                harmonic(l_i, m_i, direction, false).conj()
+                    * harmonic(1, m_dir, direction, true)
+                    * harmonic(l_core as usize, m_c, direction, true)
+                    * w
+            })
+            .sum()
+    };
     // Real p-harmonic mapping in `mandacaru_math::angular::cartesian(1, m, dir)`:
     // m = +1 -> x, m = -1 -> y, m = 0 -> z.
     let dir_m = [1i32, -1i32, 0i32];
@@ -292,16 +384,13 @@ fn core_dipole_table(
     for m_c in -l_c_i..=l_c_i {
         let mut per_proj = Vec::with_capacity(atom_projectors.len());
         for &(_, l_i, m_i, rad_idx) in atom_projectors {
-            let mut xyz = [0.0f64; 3];
+            let mut xyz = [C64::default(); 3];
             if (l_i as i32 - l_c_i).abs() == 1 {
                 if let Some(ch) = dataset.channels.get(&(l_i as u32)) {
                     if let Some(u_i) = ch.ae_waves.get(rad_idx) {
                         let rad = radial_dipole_integral(r, u_i.as_slice(), u_c);
                         for (alpha, &m_dir) in dir_m.iter().enumerate() {
-                            let ang =
-                                gaunt([1, l_i, l_core as usize], [m_dir, m_i, m_c], true, &grid).re
-                                    * norm_r;
-                            xyz[alpha] = rad * ang;
+                            xyz[alpha] = angular(m_dir, l_i, m_i, m_c) * (rad * norm_r);
                         }
                     }
                 }
@@ -310,7 +399,7 @@ fn core_dipole_table(
         }
         table.push(per_proj);
     }
-    Ok((core.energy, table))
+    Ok((core.energy, table, mismatch))
 }
 
 /// Evaluate PAW XAS / XANES cross-section on a converged periodic/box DFT state.
@@ -346,12 +435,8 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
         })
         .collect();
 
-    let (core_energy_ha, dipole_table) = core_dipole_table(
-        dataset,
-        &atom_projectors,
-        request.core_hole.n_core(),
-        request.core_hole.l_core(),
-    )?;
+    let (core_energy_ha, dipole_table, mismatch) =
+        core_dipole_table(dataset, &atom_projectors, &request.core_hole)?;
 
     let spins = crystal.spins;
     let degeneracy = crystal.degeneracy();
@@ -361,6 +446,12 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
     let nk = mesh.points();
     let weight_k = 1.0 / nk as f64;
     let width = 1e-4f64;
+    let polarization = request.polarization.map(|pol| {
+        let norm = (pol[0] * pol[0] + pol[1] * pol[1] + pol[2] * pol[2])
+            .sqrt()
+            .max(1e-12);
+        [pol[0] / norm, pol[1] / norm, pol[2] / norm]
+    });
 
     // Locate LUMO and collect raw stick transitions.
     let mut lumo_ha = f64::INFINITY;
@@ -384,10 +475,10 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
                     lumo_ha = e_b;
                 }
 
-                // Sum |<psi_{nk,s}| r_alpha | phi_{c, m_c}>|^2 over core magnetic sublevels m_c
-                // (divided by number of core m_c sublevels for initial-state averaging).
-                let n_mc = dipole_table.len() as f64;
+                // Sum |<psi_{nk,s}| r_alpha | phi_{c, m_c}>|^2 over the core magnetic sublevels
+                // m_c: every one of them is filled, so each is an initial state of the absorption.
                 let mut osc = [0.0f64; 3];
+                let mut osc_pol = 0.0f64;
                 for mc_table in &dipole_table {
                     let mut amp = [C64::default(); 3];
                     for (local_i, &(col, _, _, _)) in atom_projectors.iter().enumerate() {
@@ -398,7 +489,10 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
                         }
                     }
                     for alpha in 0..3 {
-                        osc[alpha] += amp[alpha].norm_sqr() / n_mc;
+                        osc[alpha] += amp[alpha].norm_sqr();
+                    }
+                    if let Some(e) = polarization {
+                        osc_pol += (amp[0] * e[0] + amp[1] * e[1] + amp[2] * e[2]).norm_sqr();
                     }
                 }
                 let e_trans = e_b - core_energy_ha;
@@ -423,6 +517,7 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
                     osc_y: oy,
                     osc_z: oz,
                     osc_iso: oi,
+                    osc_pol: prefactor * osc_pol,
                 });
             }
         }
@@ -435,36 +530,34 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
     for tr in &mut raw_transitions {
         tr.energy_ha += energy_shift_ha;
     }
+    let onset = if first_allowed_ha.is_finite() {
+        first_allowed_ha + energy_shift_ha
+    } else {
+        0.0
+    };
+    let broadening = request.broadening.resolved(onset);
 
     let n_e = request.energies_ha.len();
     let mut sigma_x = vec![0.0f64; n_e];
     let mut sigma_y = vec![0.0f64; n_e];
     let mut sigma_z = vec![0.0f64; n_e];
     let mut sigma_iso = vec![0.0f64; n_e];
+    let mut sigma_e = vec![0.0f64; n_e];
 
     for tr in &raw_transitions {
         let pre = 4.0 * PI * PI / 137.035_999_084 * tr.energy_ha.max(0.0);
         for (ei, &omega) in request.energies_ha.iter().enumerate() {
-            let prof = request
-                .broadening
-                .profile(omega - tr.energy_ha, tr.energy_ha);
+            let prof = broadening.profile(omega - tr.energy_ha, tr.energy_ha);
             let factor = pre * prof;
             sigma_x[ei] += factor * tr.osc_x;
             sigma_y[ei] += factor * tr.osc_y;
             sigma_z[ei] += factor * tr.osc_z;
             sigma_iso[ei] += factor * tr.osc_iso;
+            sigma_e[ei] += factor * tr.osc_pol;
         }
     }
 
-    let sigma_pol = request.polarization.map(|pol| {
-        let norm = (pol[0] * pol[0] + pol[1] * pol[1] + pol[2] * pol[2])
-            .sqrt()
-            .max(1e-12);
-        let e = [pol[0] / norm, pol[1] / norm, pol[2] / norm];
-        (0..n_e)
-            .map(|i| e[0] * e[0] * sigma_x[i] + e[1] * e[1] * sigma_y[i] + e[2] * e[2] * sigma_z[i])
-            .collect()
-    });
+    let sigma_pol = polarization.map(|_| sigma_e);
 
     Ok(XasResult {
         absorbing_atom: request.absorbing_atom,
@@ -481,5 +574,6 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
         sigma_iso,
         sigma_pol,
         transitions: raw_transitions,
+        warnings: mismatch.into_iter().collect(),
     })
 }

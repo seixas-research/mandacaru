@@ -91,18 +91,12 @@ pub fn molecular_real_time<'py>(
     request.corrector_tolerance = corrector_tolerance;
     request.max_corrector_iterations = max_corrector_iterations;
     request.max_energy_drift = max_energy_drift;
-    let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
+    // A float32 molecule's reference (collinear or spinor) propagates in float32, on the float32
+    // integrals its SCF ran on; a float64 one as it is.
     let runs = py
-        .detach(|| match single {
-            Some(_) => Ok(vec![realtime::propagate(&integrals, &reference, &request)?]),
-            None => [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
-                .into_iter()
-                .map(|axis| {
-                    let mut req = request.clone();
-                    req.direction = axis;
-                    realtime::propagate(&integrals, &reference, &req)
-                })
-                .collect::<mandacaru_math::Result<Vec<_>>>(),
+        .detach(|| match &mean_field.narrow {
+            Some((integrals, reference)) => runs_of(integrals, reference, &request, single),
+            None => runs_of(&mean_field.integrals, &mean_field.inner, &request, single),
         })
         .map_err(error)?;
     let runs = runs.as_slice();
@@ -193,6 +187,27 @@ pub fn molecular_real_time<'py>(
     out.set_item("effective_corrector_tolerance", run.corrector_tolerance)?;
     out.set_item("max_energy_drift", request.max_energy_drift)?;
     Ok(out)
+}
+
+/// The propagation of `request` from `reference` in its precision `R`: one run along the
+/// request's direction (`single`), or one along each axis.
+fn runs_of<R: mandacaru_molecular::real::MolecularReal>(
+    integrals: &mandacaru_molecular::MolecularIntegrals<R>,
+    reference: &mandacaru_molecular::MeanField<R>,
+    request: &Request,
+    single: Option<[f64; 3]>,
+) -> mandacaru_math::Result<Vec<realtime::RealTime>> {
+    match single {
+        Some(_) => Ok(vec![realtime::propagate(integrals, reference, request)?]),
+        None => [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+            .into_iter()
+            .map(|axis| {
+                let mut req = request.clone();
+                req.direction = axis;
+                realtime::propagate(integrals, reference, &req)
+            })
+            .collect(),
+    }
 }
 
 /// The kick directions of a request: one 3-vector, or the three axes for `"all"`.
@@ -1155,19 +1170,29 @@ pub fn crystal_shg<'py>(
     Ok(dict)
 }
 
-/// One-shot $G_0W_0$ quasiparticle energies of an insulating periodic crystal.
+/// The Godby-Needs plasmon frequency and the broadening of `Sigma_c` the one-shot GW runs with
+/// when none is asked for, in eV (what the binding always defaulted to).
+const GW_OMEGA_P_EV: f64 = 27.211386;
+const GW_DAMPING_EV: f64 = 0.136;
+
+/// One-shot $G_0W_0$ quasiparticle energies of an insulating periodic crystal. Energies and
+/// wavenumbers come back in the user's units (eV and 1/Angstrom; Hartree and 1/Bohr with
+/// `atomic_units`), the quasiparticle table `(spins * k-points, bands)` included; `omega_p` and
+/// `damping` default to 27.211386 eV and 0.136 eV (in the unit asked for).
 #[allow(clippy::too_many_arguments)]
 pub fn crystal_g0w0<'py>(
     py: Python<'py>,
     result: &PyPeriodicResult,
     cutoff: Option<f64>,
+    exchange_cutoff: Option<f64>,
     bands: Option<(usize, usize)>,
-    omega_p: f64,
-    damping: f64,
+    omega_p: Option<f64>,
+    damping: Option<f64>,
     self_consistent_omega: bool,
     symmetry: bool,
     atomic_units: bool,
     kpts: Option<[usize; 3]>,
+    solvent_optical_mode: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
     use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
@@ -1177,11 +1202,19 @@ pub fn crystal_g0w0<'py>(
     if let Some(c) = cutoff {
         request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
     }
+    request.exchange_cutoff =
+        exchange_cutoff.map(|c| from_user(c, Quantity::Wavenumber, atomic_units));
     request.bands = bands;
-    request.omega_p = energy(omega_p);
-    request.damping = energy(damping);
+    request.omega_p =
+        omega_p.map_or_else(|| from_user(GW_OMEGA_P_EV, Quantity::Energy, false), energy);
+    request.damping =
+        damping.map_or_else(|| from_user(GW_DAMPING_EV, Quantity::Energy, false), energy);
     request.self_consistent_omega = self_consistent_omega;
     request.symmetry = symmetry;
+    request.solvent_optical_mode = solvent_optical_mode
+        .map(mandacaru_periodic::solvation::SolventOpticalMode::parse)
+        .transpose()
+        .map_err(error)?;
 
     let setup = result.resolve_setup(py)?;
     let (state, periodic) = (&*result.inner, &*result.crystal);
@@ -1215,12 +1248,62 @@ pub fn crystal_g0w0<'py>(
         "qp_indirect_gap",
         user(&[out.qp_indirect_gap], Quantity::Energy)?[0],
     )?;
-    dict.set_item("qp_eigenvalues", out.qp_eigenvalues.clone())?;
+    let tables = out.qp_eigenvalues.len();
+    let width = out.qp_eigenvalues.first().map_or(0, Vec::len);
+    dict.set_item(
+        "qp_eigenvalues",
+        array(
+            py,
+            &[tables, width],
+            user(
+                &out.qp_eigenvalues
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<f64>>(),
+                Quantity::Energy,
+            )?,
+        )?,
+    )?;
+    dict.set_item(
+        "exchange_cutoff",
+        user(&[out.exchange_cutoff], Quantity::Wavenumber)?[0],
+    )?;
+    dict.set_item("cutoff", user(&[out.cutoff], Quantity::Wavenumber)?[0])?;
+    dict.set_item("omega_p", user(&[out.omega_p], Quantity::Energy)?[0])?;
+    dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
     dict.set_item("symmetry", out.symmetry)?;
     dict.set_item("ibz_kpoints", out.ibz_kpoints)?;
     dict.set_item("ibz_qpoints", out.ibz_qpoints)?;
     dict.set_item("full_kpoints", out.full_kpoints)?;
     dict.set_item("wall_time_s", out.wall_time_s)?;
+    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
+    let gap = |v: f64| {
+        format!(
+            "{:.6}",
+            user(&[v], Quantity::Energy).map_or(f64::NAN, |x| x[0])
+        )
+    };
+    let record: Vec<(String, String)> = vec![
+        (
+            "reference".into(),
+            format!("kohn-sham {}", periodic.functional),
+        ),
+        (
+            "symmetry".into(),
+            format!(
+                "{} (ibz k {} of {}, ibz q {} of {})",
+                out.symmetry, out.ibz_kpoints, out.full_kpoints, out.ibz_qpoints, out.full_kpoints
+            ),
+        ),
+        ("ks_direct_gap".into(), gap(out.ks_direct_gap)),
+        ("ks_indirect_gap".into(), gap(out.ks_indirect_gap)),
+        ("qp_direct_gap".into(), gap(out.qp_direct_gap)),
+        ("qp_indirect_gap".into(), gap(out.qp_indirect_gap)),
+        ("wall_time_s".into(), format!("{:.2}", out.wall_time_s)),
+    ];
+    dict.set_item("record", record)?;
     dict.set_item("txt", out.to_txt())?;
     dict.set_item("json", out.to_json().map_err(error)?)?;
     Ok(dict)
@@ -1235,6 +1318,7 @@ fn stub_gw_result(qp_eigenvalues: Vec<Vec<f64>>) -> mandacaru_periodic::gw::GwRe
         qp_direct_gap: 0.0,
         qp_indirect_gap: 0.0,
         cutoff: 0.0,
+        exchange_cutoff: 0.0,
         omega_p: 0.0,
         damping: 0.0,
         symmetry: false,
@@ -1255,12 +1339,21 @@ pub fn crystal_gw_bands<'py>(
     kpts: Option<[usize; 3]>,
     atomic_units: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_math::{units::to_user, units::Quantity};
+    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
     use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
 
     let setup = result.resolve_setup(py)?;
     let (state, periodic) = (&*result.inner, &*result.crystal);
-    let gw_stub = stub_gw_result(qp_eigenvalues);
+    let gw_stub = stub_gw_result(
+        qp_eigenvalues
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&e| from_user(e, Quantity::Energy, atomic_units))
+                    .collect()
+            })
+            .collect(),
+    );
     let out = py
         .detach(|| {
             let size = match kpts {
@@ -1285,8 +1378,26 @@ pub fn crystal_gw_bands<'py>(
         "indirect_gap",
         user(&[out.indirect_gap_ha], Quantity::Energy)?[0],
     )?;
-    dict.set_item("ks_eigenvalues", out.ks_eigenvalues.clone())?;
-    dict.set_item("qp_eigenvalues", out.qp_eigenvalues.clone())?;
+    let spins = out.ks_eigenvalues.len();
+    let points = out.k_points_frac.len();
+    let table = |values: &[Vec<Vec<f64>>]| -> PyResult<Array<'py, f64>> {
+        let flat: Vec<f64> = values.iter().flatten().flatten().copied().collect();
+        array(
+            py,
+            &[spins, points, out.bands],
+            user(&flat, Quantity::Energy)?,
+        )
+    };
+    dict.set_item("ks_eigenvalues", table(&out.ks_eigenvalues)?)?;
+    dict.set_item("qp_eigenvalues", table(&out.qp_eigenvalues)?)?;
+    dict.set_item(
+        "kpoints",
+        array(
+            py,
+            &[points, 3],
+            out.k_points_frac.iter().flatten().copied().collect(),
+        )?,
+    )?;
     dict.set_item("csv", out.to_csv())?;
     dict.set_item("txt", out.to_txt())?;
     dict.set_item("json", out.to_json().map_err(error)?)?;
@@ -1312,7 +1423,16 @@ pub fn crystal_gw_dos<'py>(
     let width_ha = from_user(width, Quantity::Energy, atomic_units);
     let setup = result.resolve_setup(py)?;
     let (state, periodic) = (&*result.inner, &*result.crystal);
-    let gw_stub = stub_gw_result(qp_eigenvalues);
+    let gw_stub = stub_gw_result(
+        qp_eigenvalues
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|&e| from_user(e, Quantity::Energy, atomic_units))
+                    .collect()
+            })
+            .collect(),
+    );
     let out = py
         .detach(|| {
             let size = crystal::scf_mesh(&setup)?;
@@ -1326,8 +1446,20 @@ pub fn crystal_gw_dos<'py>(
     let dict = PyDict::new(py);
     dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
     dict.set_item("spins", out.spins)?;
-    dict.set_item("total_dos", out.total_dos.clone())?;
-    dict.set_item("pdos", out.pdos.clone())?;
+    // States per unit of energy: the table the engine holds per Hartree, in the user's unit.
+    let n = out.energies_ha.len();
+    let density = |values: &[f64], shape: &[usize]| -> PyResult<Array<'py, f64>> {
+        array(py, shape, user(values, Quantity::InverseEnergy)?)
+    };
+    let orbitals = out.pdos.len().checked_div(n).unwrap_or(0);
+    dict.set_item(
+        "energies",
+        array(py, &[n], user(&out.energies_ha, Quantity::Energy)?)?,
+    )?;
+    // `total_dos` is `(spins, energies)`; `pdos` is `(energies, bands)`: the weight of each band's
+    // orthogonalized orbitals, summed over the mesh (the layout of `projected_dos`).
+    dict.set_item("total_dos", density(&out.total_dos, &[out.spins, n])?)?;
+    dict.set_item("pdos", density(&out.pdos, &[n, orbitals])?)?;
     dict.set_item("csv", out.to_csv())?;
     dict.set_item("json", out.to_json().map_err(error)?)?;
     Ok(dict)
@@ -1362,15 +1494,16 @@ pub fn crystal_xas<'py>(
     let broad = match broadening.to_ascii_lowercase().as_str() {
         "gaussian" => xas::Broadening::Gaussian { fwhm: fwhm_ha },
         "lorentzian" => xas::Broadening::Lorentzian { fwhm: fwhm_ha },
-        "gpaw" | "ramp" | "gpaw_ramp" => xas::Broadening::GpawRamp {
+        "lorentzian_ramp" => xas::Broadening::LorentzianRamp {
             fwhm_0: fwhm_ha,
             fwhm_max: energy(fwhm_max.unwrap_or(fwhm * 6.0)),
-            e_onset: energy(e_onset.unwrap_or(0.0)),
-            e_ramp_end: energy(e_ramp_end.unwrap_or(20.0)),
+            e_onset: e_onset.map(energy),
+            e_ramp_end: e_ramp_end.map(energy),
         },
         other => {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "unknown broadening {other:?}; expected 'gaussian', 'lorentzian', or 'gpaw_ramp'"
+                "unknown broadening {other:?}; expected 'gaussian', 'lorentzian', or \
+                 'lorentzian_ramp'"
             )))
         }
     };
@@ -1410,12 +1543,50 @@ pub fn crystal_xas<'py>(
         "energy_shift",
         user(&[out.energy_shift_ha], Quantity::Energy)?[0],
     )?;
-    dict.set_item("energies", user(&out.energies_ha, Quantity::Energy)?)?;
-    dict.set_item("sigma_x", out.sigma_x.clone())?;
-    dict.set_item("sigma_y", out.sigma_y.clone())?;
-    dict.set_item("sigma_z", out.sigma_z.clone())?;
-    dict.set_item("sigma_iso", out.sigma_iso.clone())?;
-    dict.set_item("sigma_pol", out.sigma_pol.clone())?;
+    let n = out.energies_ha.len();
+    dict.set_item(
+        "energies",
+        array(py, &[n], user(&out.energies_ha, Quantity::Energy)?)?,
+    )?;
+    dict.set_item("sigma_x", array(py, &[n], out.sigma_x.clone())?)?;
+    dict.set_item("sigma_y", array(py, &[n], out.sigma_y.clone())?)?;
+    dict.set_item("sigma_z", array(py, &[n], out.sigma_z.clone())?)?;
+    dict.set_item("sigma_iso", array(py, &[n], out.sigma_iso.clone())?)?;
+    dict.set_item(
+        "sigma_pol",
+        out.sigma_pol
+            .clone()
+            .map(|values| array(py, &[n], values))
+            .transpose()?,
+    )?;
+    dict.set_item("transitions", out.transitions.len())?;
+    dict.set_item("warnings", out.warnings.clone())?;
+    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
+    let energy_text = |v: f64| {
+        format!(
+            "{:.6}",
+            user(&[v], Quantity::Energy).map_or(f64::NAN, |x| x[0])
+        )
+    };
+    let mut record: Vec<(String, String)> = vec![
+        (
+            "reference".into(),
+            format!("kohn-sham {}", periodic.functional),
+        ),
+        (
+            "absorbing_atom".into(),
+            format!("{} ({})", out.absorbing_atom, out.element),
+        ),
+        ("core_hole".into(), out.core_hole.label.clone()),
+        ("core_eigenvalue".into(), energy_text(out.core_energy_ha)),
+        ("energy_shift".into(), energy_text(out.energy_shift_ha)),
+        ("transitions".into(), out.transitions.len().to_string()),
+    ];
+    if !out.warnings.is_empty() {
+        record.push(("warning".into(), out.warnings.join("; ")));
+    }
+    dict.set_item("record", record)?;
     dict.set_item("txt", out.to_txt())?;
     dict.set_item("csv", out.to_csv())?;
     dict.set_item("sticks_csv", out.sticks_csv())?;

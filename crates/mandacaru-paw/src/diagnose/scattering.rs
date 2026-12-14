@@ -29,6 +29,14 @@ pub const RESONANCE_TOLERANCE: f64 = 0.3;
 /// reference `+- PHASE_WINDOW`.
 pub const UNPROJECTED_TOLERANCE: f64 = 0.2;
 
+/// The upper end of the high-energy scattering check (Hartree): a GW or BSE calculation uses the
+/// empty states of the projectors' channels up to here (G4-3).
+pub const HIGH_ENERGY: f64 = 3.0;
+/// Its grid of energies (Hartree).
+pub const HIGH_STEP: f64 = 0.1;
+/// The tolerance of the check (rad): the scattering of the first window.
+pub const HIGH_TOLERANCE: f64 = PHASE_TOLERANCE;
+
 /// `integral y dx` by the trapezoid rule on a uniform step (`np.trapezoid(y, dx=dx)`).
 fn trapezoid(y: &[f64], dx: f64) -> f64 {
     y.windows(2).map(|w| dx * (w[0] + w[1]) / 2.).sum()
@@ -198,6 +206,44 @@ pub fn scattering_errors(
             far = far.max(f);
         }
         out.insert(key, [near, far]);
+    }
+    Ok(out)
+}
+
+/// `{l: error}`: the largest phase error `|arctan L_ps - arctan L_ae|` of every `j`-averaged
+/// channel from its first reference to [`HIGH_ENERGY`] in steps of [`HIGH_STEP`], where the
+/// projectors have to go on being complete for a GW or BSE calculation (G4-3). A channel whose
+/// references all lie above the end is not evaluated.
+pub fn high_energy_errors(
+    ctx: &Context,
+    smooth: &Smooth,
+    ae: &AllElectron<'_>,
+    cache: &mut AeLogs,
+) -> Outcome<BTreeMap<usize, f64>> {
+    let mut out = BTreeMap::new();
+    for (&key, channel) in smooth.channels.iter().filter(|(k, _)| k.kappa.is_none()) {
+        let start = channel.energies[0];
+        let count = ((HIGH_ENERGY - start) / HIGH_STEP).floor();
+        if !(count >= 1.) {
+            continue;
+        }
+        let offsets = (0..=count as usize)
+            .map(|i| i as f64 * HIGH_STEP)
+            .collect::<Vec<_>>();
+        let energies = offsets.iter().map(|o| start + o).collect::<Vec<_>>();
+        let (_, far) = summary(
+            ctx,
+            smooth,
+            ae,
+            cache,
+            key,
+            Some(channel),
+            "high-energy phase error",
+            &energies,
+            &offsets,
+            smooth.match_radius(channel),
+        )?;
+        out.insert(key.l, far);
     }
     Ok(out)
 }

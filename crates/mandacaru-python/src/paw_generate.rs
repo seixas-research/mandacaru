@@ -88,6 +88,8 @@ fn overrides(options: &Bound<'_, PyDict>) -> PyResult<Overrides> {
                 })
             }
             "extra_l" => out.extra_l = Some(count()?),
+            "extra_anchor" => out.extra_anchor = Some(float()?),
+            "third_reference" => out.third_reference = Some(float()?),
             "frozen_subshells" => out.frozen_subshells = Some(subshells(&name, &value)?),
             "semicore_subshells" => out.semicore_subshells = Some(subshells(&name, &value)?),
             "reference_configuration" => {
@@ -319,6 +321,11 @@ fn paw_build<'py>(
             let diagnosis = crate::paw_diagnose::diagnosis_dict(py, &built.diagnosis)?;
             diagnosis.set_item("unprojected_missing", built.unprojected_missing.clone())?;
             out.set_item("diagnosis", diagnosis)?;
+            // A gate's finding never refuses a file that generated before: it is in the report
+            // and here.
+            for row in built.report.rows.iter().filter(|r| r.finding) {
+                eprintln!("paw {}: finding: {}", built.report.symbol, row.line());
+            }
             out.set_item(
                 "gates",
                 crate::paw_validate::report_dict(py, &built.report)?,

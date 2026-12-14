@@ -174,7 +174,9 @@ fn the_float32_meta_reduction_reports_its_distance_from_float64() {
     // largest entry). The kernel's spin block is a difference of float32 partials divided by the
     // spin quantities: it holds to a few percent of the largest entry where a spin quantity is
     // below a ten-thousandth of its scale (the shifted mean and the unit vectors there carry
-    // `epsilon / ratio`); measured 5e-2 at the worst of 60 points, 6 points above 1e-2. The second change at a magnetized point is a central difference of that
+    // `epsilon / ratio`); measured 5e-2 at the worst of 60 points, 5 points above 1e-2 (6 before the float32
+    // gradient-noise floor rose to 1e-4 of `n^(4/3)`). The second change at a magnetized point is a
+    // central difference of that
     // kernel (`GridReal::META_STEP`): it is finite and runs, and is as far from float64 as
     // printed (above 1e-2 of its largest entry at `above` of the points); only the unpolarized
     // closed form, which takes the third partials, is held to a bound.

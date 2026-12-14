@@ -217,8 +217,10 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
             .iter()
             .fold(0., |m: f64, x| m.max(x.abs()))
             .max(1e-300);
-        let reads_the_core =
-            name == "v_local" || name == "smooth_core_density" || name.starts_with("coupling_l");
+        let reads_the_core = name == "v_local"
+            || name == "smooth_core_density"
+            || name == "smooth_core_tau"
+            || name.starts_with("coupling_l");
         if reads_the_core {
             continue;
         }
@@ -237,6 +239,15 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
         moved > 1e-3,
         "the core correction did not reach the local potential: {moved:e}"
     );
+    // The record holds the density it was unscreened with, so the engines load it like the
+    // default's: the species tables read the stored smooth core and nothing is re-pseudized.
+    assert_eq!(explicit.nlcc.source.as_deref(), Some("smooth_core"));
+    mandacaru_paw::species_tables::SpeciesTables::from_record(
+        &ctx,
+        &explicit,
+        mandacaru_paw::onecenter::Basis::Raw,
+    )
+    .expect("a dataset with a correction radius of its own loads");
 }
 
 #[test]

@@ -4,7 +4,8 @@
 use super::report::{Row, Status};
 use crate::{
     diagnose::ghosts::GHOST_TOLERANCE, diagnose::ghosts::MISSING_TOLERANCE,
-    diagnose::intruding::INTRUDING_S_TOLERANCE, diagnose::scattering::PHASE_TOLERANCE,
+    diagnose::intruding::INTRUDING_S_TOLERANCE, diagnose::scattering::HIGH_ENERGY,
+    diagnose::scattering::HIGH_TOLERANCE, diagnose::scattering::PHASE_TOLERANCE,
     diagnose::scattering::RESONANCE_TOLERANCE, diagnose::scattering::UNPROJECTED_TOLERANCE,
     diagnose::Diagnosis, record::PawDataset,
 };
@@ -159,6 +160,22 @@ pub fn rows(ds: &PawDataset, measured: &Measured, recorded: bool) -> Vec<Row> {
             d.unprojected.iter().map(|(l, &e)| (format!("l={l}"), e)),
         ))
         .waived_if(recorded),
+    );
+
+    // The scattering above the first window, up to +3 Ha, which the empty states of a GW or BSE
+    // calculation sample (G4-3). Recorded, not refused, until the library carries a third
+    // reference per channel: the two-reference files miss it by construction.
+    rows.push(
+        Row::at_most(
+            "G3",
+            format!("phase error, first reference to +{HIGH_ENERGY} Ha (rad)"),
+            worst(d.high_phases.values().copied()),
+            HIGH_TOLERANCE,
+        )
+        .with_detail(listed(
+            d.high_phases.iter().map(|(l, &e)| (format!("l={l}"), e)),
+        ))
+        .advisory(),
     );
 
     // G4: states.

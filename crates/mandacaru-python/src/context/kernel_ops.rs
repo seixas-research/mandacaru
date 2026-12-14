@@ -623,3 +623,25 @@ impl PyContext {
         )
     }
 }
+
+impl PyContext {
+    /// `remove_force_translation` of an `(atoms, 3)` array in its own precision `T`.
+    pub(super) fn force_translation_removed<'py, T>(
+        &self,
+        py: Python<'py>,
+        values: PyReadonlyArray2<'py, T>,
+    ) -> PyResult<Array<'py, T>>
+    where
+        T: mandacaru_math::Real + numpy::Element + std::iter::Sum,
+    {
+        let atoms = values.shape()[0];
+        if values.shape()[1] != 3 {
+            return Err(PyValueError::new_err("forces must have shape (atoms,3)"));
+        }
+        let (values, _memory) = copy(&self.inner, &values)?;
+        let projected = py
+            .detach(|| mandacaru_math::rigid::remove_translation(&self.inner, &values))
+            .map_err(error)?;
+        array(py, &[atoms, 3], projected.as_slice().to_vec())
+    }
+}

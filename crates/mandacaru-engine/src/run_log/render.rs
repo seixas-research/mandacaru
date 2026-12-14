@@ -571,23 +571,27 @@ pub fn render_iteration_row(input: &IterationRowInput<'_>) -> Result<Vec<String>
     Ok(out)
 }
 
+/// The `[MARKOV CHAIN]` columns: key, heading and least width. A row fits in 100 characters with
+/// its indent (a five-digit step, `ln(a)` of -155.899 and `replace@19` measured 93): the edit
+/// is the `action` alone (its move is the word before `@`), and the temperature, which the
+/// schedule of `[OPTIMIZATION SETUP]` fixes for every step, is not repeated on each row.
 const CHAIN_COLUMNS: &[(&str, &str, usize)] = &[
     ("step", "step", 5),
-    ("time", "time (HH:MM:SS)", 14),
-    ("move", "move", 7),
+    ("time", "time", 8),
     ("L", "L", 3),
-    ("energy", "energy", 14),
+    ("energy", "energy", 12),
     ("dE", "dE", 10),
-    ("current", "current", 14),
-    ("T", "T", 10),
-    ("lna", "ln(a)", 9),
-    ("acc", "acc", 4),
-    ("steps", "steps", 7),
+    ("current", "current", 12),
+    ("lna", "ln(a)", 8),
+    ("acc", "acc", 3),
     ("action", "action", 0),
 ];
 
+/// The gap between two `[MARKOV CHAIN]` columns.
+const CHAIN_GAP: &str = "  ";
+
 fn chain_label(key: &str, heading: &str, energy_unit: &str) -> String {
-    if matches!(key, "energy" | "dE" | "current" | "T") {
+    if matches!(key, "energy" | "dE" | "current") {
         format!("{heading} ({energy_unit})")
     } else {
         heading.to_string()
@@ -607,7 +611,7 @@ pub fn render_chain_heading(energy_unit: &str) -> Vec<String> {
             }
         })
         .collect();
-    let heading = cells.join("    ").trim_end().to_string();
+    let heading = cells.join(CHAIN_GAP).trim_end().to_string();
     let rule = "-".repeat(heading.len());
     let mut out = vec!["[MARKOV CHAIN]".to_string()];
     out.extend(indent_lines([heading, rule], 1));
@@ -619,16 +623,13 @@ pub fn render_chain_heading(energy_unit: &str) -> Vec<String> {
 pub struct ChainStepInput<'a> {
     pub step: i64,
     pub clock_time: &'a str,
-    pub move_name: &'a str,
     pub length: i64,
     pub energy: f64,
     pub delta_energy: f64,
     pub current_energy: f64,
-    pub temperature: f64,
     pub log_acceptance: f64,
     pub accepted: bool,
     pub energy_unit: &'a str,
-    pub optimizer_steps: Option<i64>,
     pub action: &'a str,
 }
 
@@ -642,9 +643,6 @@ pub fn render_chain_row(input: &ChainStepInput<'_>) -> Vec<String> {
         input.action.to_string()
     };
     let de_str = signed_zero(&signed_fixed(input.delta_energy, 6));
-    let steps_str = input
-        .optimizer_steps
-        .map_or_else(|| "-".to_string(), |n| n.to_string());
     let cells: Vec<String> = CHAIN_COLUMNS
         .iter()
         .map(|&(key, head, width)| {
@@ -652,21 +650,90 @@ pub fn render_chain_row(input: &ChainStepInput<'_>) -> Vec<String> {
             match key {
                 "step" => rjust(&input.step.to_string(), w),
                 "time" => rjust(input.clock_time, w),
-                "move" => rjust(input.move_name, w),
                 "L" => rjust(&input.length.to_string(), w),
                 "energy" => rjust(&fixed(input.energy, 6), w),
                 "dE" => rjust(&de_str, w),
                 "current" => rjust(&fixed(input.current_energy, 6), w),
-                "T" => rjust(&exponential(input.temperature, 3), w),
                 "lna" => rjust(&signed_fixed(input.log_acceptance, 3), w),
                 "acc" => rjust(if input.accepted { "yes" } else { "no" }, w),
-                "steps" => rjust(&steps_str, w),
                 "action" => action.clone(),
                 _ => String::new(),
             }
         })
         .collect();
-    indent_lines([cells.join("    ").trim_end().to_string()], 1)
+    indent_lines([cells.join(CHAIN_GAP).trim_end().to_string()], 1)
+}
+
+/// The section marker of a step's live rows ([`render_live_banner`]).
+pub const LIVE_SECTION: &str = "[LIVE PROGRESS]";
+/// The section marker of the reason a step stopped ([`render_live_stop`]).
+pub const STOPPED_SECTION: &str = "[STOPPED]";
+/// The section marker of a fixed ansatz's optimizer evaluations ([`render_evaluation_heading`]).
+pub const EVALUATIONS_SECTION: &str = "[OPTIMIZER EVALUATIONS]";
+
+/// The lines that open a running step's live rows: the solvers' tables as each row completes,
+/// replaced by the step's record when it ends.
+pub fn render_live_banner() -> Vec<String> {
+    let mut out = vec![LIVE_SECTION.to_string()];
+    out.extend(indent_lines(
+        [
+            "the running step's rows, written as each iteration completes; when the step ends its \
+             record follows (in a file, it replaces them)"
+                .to_string(),
+        ],
+        1,
+    ));
+    out.push(String::new());
+    out
+}
+
+/// The lines that end the live rows of a step that stopped: the reason, after which the rows stay.
+pub fn render_live_stop(reason: &str) -> Vec<String> {
+    let reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = vec![STOPPED_SECTION.to_string()];
+    out.extend(indent_lines([format!("reason: {reason}")], 1));
+    out
+}
+
+/// The `[OPTIMIZER EVALUATIONS]` marker, heading and rule of a fixed ansatz's live rows.
+pub fn render_evaluation_heading(energy_unit: &str) -> Vec<String> {
+    let heading = format!(
+        "{}  {}  {}  {}",
+        rjust("eval", 6),
+        rjust("time", 8),
+        rjust(&format!("energy ({energy_unit})"), 18),
+        rjust(&format!("lowest ({energy_unit})"), 18)
+    );
+    let rule = "-".repeat(heading.len());
+    let mut out = vec![EVALUATIONS_SECTION.to_string()];
+    out.extend(indent_lines([heading, rule], 1));
+    out
+}
+
+/// One `[OPTIMIZER EVALUATIONS]` row: the evaluation, its clock time, its energy and the lowest
+/// energy evaluated so far.
+pub fn render_evaluation_row(
+    evaluation: i64,
+    clock_time: &str,
+    energy: f64,
+    lowest: f64,
+    energy_unit: &str,
+) -> Vec<String> {
+    let energy_width = 18.max(format!("energy ({energy_unit})").len());
+    let lowest_width = 18.max(format!("lowest ({energy_unit})").len());
+    indent_lines(
+        [format!(
+            "{}  {}  {}  {}",
+            rjust(&evaluation.to_string(), 6),
+            rjust(clock_time, 8),
+            rjust(&fixed(energy, 10), energy_width),
+            rjust(&fixed(lowest, 10), lowest_width)
+        )],
+        1,
+    )
 }
 
 /// Inputs for rendering `[VARIATIONAL QUANTUM SUMMARY]`.

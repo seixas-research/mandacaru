@@ -811,7 +811,23 @@ fn branch<S: Real, P: CollinearPoint<S::Base>>(
     args: [S; 5],
     ind: (S::Base, S::Base),
 ) -> Result<Branch<S>> {
-    let (h, p) = S::lift(point, args)?;
+    let (h, mut p) = S::lift(point, args)?;
+    // At float32 the partial of a frame channel clamped to zero keeps its value (the potential of
+    // the empty channel, which the SCF and the transverse kernel read) without its slopes. Those
+    // slopes diverge with the polarization gap (LDA's `f''(zeta)` grows as `(1 - zeta)^(-2/3)`):
+    // at a fully polarized H2+ the empty channel's second change is 3.3e4 at float32, and the
+    // Pauli channels `(p_up +- p_dn) / 2` then hold the occupied channel's 0.46 only to the
+    // float32 rounding of 1.65e4 (0.4619 against 0.4594 at float64). They contract with the empty
+    // channel's density, zero there, and cancel in a gradient: dropped at float64 too, the
+    // excited-state force of H2+ moves by 1.5e-8 of 0.565 Ha/Bohr, the gap's own regularization
+    // (`molecular_float32_excited_forces`; float64 keeps them, unchanged).
+    if <S::Base as mandacaru_math::Real>::TOLERANCE_UNIT > S::Base::ZERO {
+        for c in 0..2 {
+            if args[c].re() == S::Base::ZERO {
+                p[c] = S::of_base(p[c].re());
+            }
+        }
+    }
     Ok(Branch {
         h,
         n: (p[0].scale_by(ind.0) + p[1].scale_by(ind.1)).scale(0.5),
@@ -1120,6 +1136,15 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
     };
     let mut dhat_mu = zero;
     let mut dhat_om = zero;
+    // At float32 the second changes `kappa dhat` are formed with `kappa` divided first:
+    // `(kappa / x) ((s' - s / x) / x)` and `(kappa / 3x) h'''`, where `kappa / x` is bounded by
+    // the other invariant, while `x * x` and `h''' / 3x` overflow in the tail of a magnetic state
+    // (at `n` 1e-9 to 1e-8 with `|m| / n` 1e-2, `omega` near 6e-19 gave `dhat_om = -inf`, a third
+    // derivative of -8.5e33 over `3 mu = 4e-10`, and an infinite flux). Float64 keeps its
+    // products, bit for bit.
+    let wide = <S::Base as mandacaru_math::Real>::TOLERANCE_UNIT == S::Base::ZERO;
+    let mut kd_mu: Option<S> = None;
+    let mut kd_om: Option<S> = None;
     let mut dx = [zero; 3]; // d(d)/dn, d(d)/dg, d(d)/dC
     let wanted = [DN, DG, DC];
     let one_base = S::Base::ONE;
@@ -1142,7 +1167,11 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
             bilinear(&h, both[DMU], both[DBETA]),
         );
         let om = omega.fixed();
-        dhat_om = (t_om - t / om) / (om * om);
+        if wide {
+            dhat_om = (t_om - t / om) / (om * om);
+        } else {
+            kd_om = Some((kappa / om) * ((t_om - t / om) / om));
+        }
         // `2 d_nu(0, W) = h_mu_mu_mu(0, omega) / 3 omega`; it multiplies `kappa m`, of second
         // order unless `m` itself changes by more than the floor.
         let at = [
@@ -1153,7 +1182,12 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
             inv.sdd.re(),
         ];
         let h3 = S::third(point, at, both[DMU], both[DMU], both[DMU])?;
-        dhat_mu = h3.scale_by(lit::<S::Base>(1.) / (lit::<S::Base>(3.) * omega.re()));
+        let third = lit::<S::Base>(1.) / (lit::<S::Base>(3.) * omega.re());
+        if wide {
+            dhat_mu = h3.scale_by(third);
+        } else {
+            kd_mu = Some(kappa.scale_by(third) * h3);
+        }
         for (slot, &x) in dx.iter_mut().zip(&wanted) {
             *slot = bilinear(&h, both[x], both[DMU]) / om;
         }
@@ -1165,7 +1199,11 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
             bilinear(&h, dirs[DMU], dirs[DBETA]),
         );
         let mv = mu.fixed();
-        dhat_mu = (s_mu - s / mv) / (mv * mv);
+        if wide {
+            dhat_mu = (s_mu - s / mv) / (mv * mv);
+        } else {
+            kd_mu = Some((kappa / mv) * ((s_mu - s / mv) / mv));
+        }
         // `2 d_W(nu, 0) = h_beta_beta_beta(mu, 0) / 3 mu`, likewise
         let at = [
             inv.np.re(),
@@ -1175,7 +1213,12 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
             inv.half.re(),
         ];
         let h3 = S::third(point, at, dirs[DBETA], dirs[DBETA], dirs[DBETA])?;
-        dhat_om = h3.scale_by(lit::<S::Base>(1.) / (lit::<S::Base>(3.) * mu.re()));
+        let third = lit::<S::Base>(1.) / (lit::<S::Base>(3.) * mu.re());
+        if wide {
+            dhat_om = h3.scale_by(third);
+        } else {
+            kd_om = Some(kappa.scale_by(third) * h3);
+        }
         for (slot, &x) in dx.iter_mut().zip(&wanted) {
             *slot = bilinear(&h, dirs[x], dirs[DBETA]) / mv;
         }
@@ -1184,8 +1227,8 @@ fn reduce_branches<S: Real, P: CollinearPoint<S::Base>>(
     let pn = kd(bp.n, bm.n, 0);
     let fg = kd(bp.g, bm.g, 1);
     let fc = kd(bp.c, bm.c, 2);
-    let lam_mu = e_mu + kappa * dhat_mu;
-    let lam_om = e_om + kappa * dhat_om;
+    let lam_mu = e_mu + kd_mu.unwrap_or(kappa * dhat_mu);
+    let lam_om = e_om + kd_om.unwrap_or(kappa * dhat_om);
     let ym: [S; 3] = std::array::from_fn(|a| lam_mu * m[a] + d * w[a]);
     let yw: [S; 3] = std::array::from_fn(|a| lam_om * w[a] + d * m[a]);
     for i in 0..3 {
@@ -1831,5 +1874,53 @@ mod tests {
         let (np, nm, ip, im) = frame(Dual::<f64> { v: 0., t: 0.7 }, Dual { v: 0., t: 0.2 });
         assert_eq!((np.v, nm.v, ip, im), (0., 0., 1., 1.));
         assert!(np.t.is_finite() && nm.t.is_finite());
+    }
+
+    /// At float32 the second change of a fully polarized LDA point leaves out the slopes of the
+    /// empty channel's partial (`branch`), which diverge with the polarization gap: along a
+    /// transverse change (a spin flip of a fully polarized density) the empty channel's
+    /// combination `n - m_z` stays of the size of the occupied one's `n + m_z`, and the occupied
+    /// one is float64's to the gap's own regularization (the two precisions' gaps differ).
+    /// Measured at n = 0.3, 0.02, 1e-3: the empty channel 1.65, 1.78, 1.99 times the occupied
+    /// one (1.0e4, 2.4e4, 6.0e4 times before), the occupied one 1.6e-3 to 8.4e-3 of float64's.
+    #[test]
+    fn float32_second_change_of_a_fully_polarized_point_leaves_out_the_empty_channel() {
+        fn run<T: PointReal>(n: f64, flip: f64) -> (f64, f64)
+        where
+            Semilocal: CollinearPoint<T>,
+        {
+            let c = |v: f64| <T as mandacaru_math::Real>::constant(v);
+            let point = Semilocal::new("lda", false).expect("valid semilocal functional");
+            let zero = [c(0.); 3];
+            let fields = Fields {
+                n: c(n),
+                m: [c(0.), c(0.), c(n)],
+                grad_n: zero,
+                grad_m: [zero; 3],
+            };
+            let change = Fields {
+                n: c(0.),
+                m: [c(flip), c(0.), c(0.)],
+                grad_n: zero,
+                grad_m: [zero; 3],
+            };
+            let second = second_change(&point, &fields, &change).expect("second change");
+            let report = mandacaru_math::Real::report;
+            (
+                report(second.n + second.m[2]),
+                report(second.n - second.m[2]),
+            )
+        }
+        for n in [3e-1, 2e-2, 1e-3] {
+            let ((wide, _), (narrow, empty)) = (run::<f64>(n, 0.4 * n), run::<f32>(n, 0.4 * n));
+            assert!(
+                (narrow - wide).abs() <= 2e-2 * wide.abs(),
+                "n {n}: float32 {narrow:e} against float64 {wide:e}"
+            );
+            assert!(
+                empty.abs() <= 4. * narrow.abs(),
+                "n {n}: the empty channel's {empty:e}"
+            );
+        }
     }
 }

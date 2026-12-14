@@ -5,6 +5,26 @@
 //! Supports spin-unpolarized, collinear spin-polarized, and two-component spinor SOC crystals
 //! across LDA, GGA, meta-GGA, and hybrid functionals, as well as 2D slab and 0D spherical
 //! Coulomb truncation.
+//!
+//! **The exchange self-energy** $\Sigma_x = -\sum_{m,\mathbf{q},\mathbf{G}} |\tilde M_{nm}(\mathbf{q}+\mathbf{G})|^2
+//! v(\mathbf{q}+\mathbf{G}) / (N_k \Omega) + \Sigma_x^1$ runs over its own vectors, by default every
+//! vector the density grid resolves ([`GwRequest::exchange_cutoff`]), the resolution of the
+//! $V_{xc}$ it is set against; the response cutoff of $W$ (about 2 Bohr^-1) would drop the
+//! short-range exchange that $V_{xc}$ keeps. Its Coulomb weights are those of $W$'s bare
+//! interaction: the mean over the mini-zone cell of each $\mathbf{q}+\mathbf{G}$ in 3D, the point
+//! value under a truncation. $\tilde M$ is the pseudo plus compensation pair density; inside the
+//! spheres both $\Sigma_x$ and $V_{xc}$ take their one-center terms in projector space
+//! (`onecenter`): the valence exchange through each atom's $\Delta W$ and the frozen core's
+//! exchange with the valence in $\Sigma_x^1$, the dataset's one-center exchange-correlation (held
+//! in the fixed Hamiltonian, which the $\varepsilon - \langle H_{\text{no-xc}} \rangle$ difference
+//! otherwise leaves out) in $V_{xc}$. $W$ and $\Sigma_c$ keep the plane-wave pair densities with
+//! the augmentation remainders.
+//!
+//! **The $\mathbf{q} = 0$ head.** In 3D it is the mini-zone mean of $4\pi / (q\,\varepsilon_M\,q)$
+//! ([`interaction::head_average`]); under the slab truncation it is the in-plane mini-zone mean of
+//! the slab kernel screened by the sheet's linear $\varepsilon_{2D}(q)$
+//! ([`interaction::slab_head_average`]), bare in $\Sigma_x$; the spherical truncation's kernel is
+//! finite at $q = 0$ and its head is the screened point value.
 
 use crate::{
     berry::{Bands, Metal},
@@ -28,17 +48,24 @@ use crate::{
 use mandacaru_math::{Result, C64};
 
 pub mod bands;
+mod onecenter;
 use nalgebra::{DMatrix, Matrix3};
 use serde_json::json;
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
 const HEAD_ORDER: usize = 8;
+/// Gauss-Legendre points per direction of each triangle of the slab head's polar map.
+const SLAB_HEAD_ORDER: usize = 24;
 
 /// Configuration for a $G_0W_0$ quasiparticle calculation.
 #[derive(Clone, Debug)]
 pub struct GwRequest {
     /// Response plane-wave cutoff $|\mathbf{q}+\mathbf{G}|_{\max}$ in $\text{Bohr}^{-1}$.
     pub cutoff: f64,
+    /// Plane-wave cutoff of $\Sigma_x$ in $\text{Bohr}^{-1}$ (`None`: the largest sphere of vectors
+    /// the density grid resolves at every mesh vector, [`exchange_limit`]). A larger value is
+    /// refused.
+    pub exchange_cutoff: Option<f64>,
     /// Optional `(valence, conduction)` band window around the gap (`None`: all bands).
     pub bands: Option<(usize, usize)>,
     /// Godby–Needs imaginary plasmon frequency $\omega_p$ in Hartree (default: `1.0`).
@@ -59,6 +86,7 @@ impl Default for GwRequest {
     fn default() -> Self {
         Self {
             cutoff: 2.0,
+            exchange_cutoff: None,
             bands: None,
             omega_p: 1.0,
             damping: 0.005,
@@ -97,6 +125,8 @@ pub struct GwResult {
     pub qp_direct_gap: f64,
     pub qp_indirect_gap: f64,
     pub cutoff: f64,
+    /// The cutoff $\Sigma_x$ ran with (Bohr^-1).
+    pub exchange_cutoff: f64,
     pub omega_p: f64,
     pub damping: f64,
     pub symmetry: bool,
@@ -111,8 +141,9 @@ impl GwResult {
     pub fn to_txt(&self) -> String {
         let mut out = String::from("[G0W0 QUASIPARTICLE ENERGIES]\n");
         out.push_str(&format!(
-            "cutoff_bohr-1: {:.4}\nomega_p_ha: {:.4}\ndamping_ha: {:.4}\nsymmetry: {} (ibz_k={}/{}, ibz_q={}/{})\nwall_time_s: {:.3}\n",
+            "cutoff_bohr-1: {:.4}\nexchange_cutoff_bohr-1: {:.4}\nomega_p_ha: {:.4}\ndamping_ha: {:.4}\nsymmetry: {} (ibz_k={}/{}, ibz_q={}/{})\nwall_time_s: {:.3}\n",
             self.cutoff,
+            self.exchange_cutoff,
             self.omega_p,
             self.damping,
             self.symmetry,
@@ -173,6 +204,7 @@ impl GwResult {
             .collect();
         let payload = json!({
             "cutoff_bohr_inv": self.cutoff,
+            "exchange_cutoff_bohr_inv": self.exchange_cutoff,
             "omega_p_ha": self.omega_p,
             "damping_ha": self.damping,
             "ks_direct_gap_ev": self.ks_direct_gap * HA_TO_EV,
@@ -734,6 +766,52 @@ pub(crate) fn unfold_w_blocks(
 }
 
 /// Run one-shot $G_0W_0$ quasiparticle calculation on `mesh`.
+/// The largest `|q + G|` sphere the density grid resolves at every vector `q` of `mesh`: the
+/// planes of the grid's highest resolved index `n_a = (N_a - 1) / 2` lie `2 pi n_a / |a_a|` from
+/// the origin, less the longest mesh vector (and the shell-closing slack of
+/// [`crate::screening::medium::within`]).
+pub fn exchange_limit(sampler: &Sampler<'_>, mesh: &MeshIndex) -> f64 {
+    let shape = sampler.crystal.grid.index.shape();
+    let planes = (0..3)
+        .map(|a| {
+            let n = ((shape[a] - 1) / 2) as f64;
+            2.0 * std::f64::consts::PI * n / sampler.lattice.column(a).norm()
+        })
+        .fold(f64::INFINITY, f64::min);
+    let longest = (0..mesh.points())
+        .map(|t| {
+            let q = interaction::vector(&sampler.reciprocal, mesh, interaction::folded(mesh, t));
+            q.iter().map(|x| x * x).sum::<f64>().sqrt()
+        })
+        .fold(0.0, f64::max);
+    (planes - longest) / (1.0 + 5.0 * crate::screening::medium::SHELL_TOLERANCE)
+}
+
+/// `(screened, bare)` heads of the `q = 0` term (`None` for the spherical truncation, whose
+/// kernel is finite at `q = 0`: its head is the Dyson solve's own).
+pub(crate) fn q0_head(
+    sampler: &Sampler<'_>,
+    mesh: &MeshIndex,
+    truncation: CoulombTruncation,
+    eps: &Matrix3<f64>,
+) -> Result<Option<(f64, f64)>> {
+    Ok(match truncation {
+        CoulombTruncation::None => Some((
+            interaction::head_average(&sampler.reciprocal, mesh, eps, HEAD_ORDER)?,
+            interaction::head_average(&sampler.reciprocal, mesh, &Matrix3::identity(), HEAD_ORDER)?,
+        )),
+        CoulombTruncation::Slab2D { axis, thickness } => Some(interaction::slab_head_average(
+            &sampler.reciprocal,
+            mesh,
+            axis,
+            thickness,
+            eps,
+            SLAB_HEAD_ORDER,
+        )?),
+        CoulombTruncation::Spherical0D { .. } => None,
+    })
+}
+
 pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Result<GwResult> {
     let started = std::time::Instant::now();
     if !(request.cutoff.is_finite() && request.cutoff > 0.0) {
@@ -748,6 +826,20 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     if mesh.origin.iter().any(|x| *x != 0.0) {
         return Err(invalid("G0W0 requires a Gamma-anchored k-mesh"));
     }
+    let limit = exchange_limit(sampler, mesh);
+    let exchange_cutoff = match request.exchange_cutoff {
+        None => limit,
+        Some(c) if !(c.is_finite() && c > 0.0) => {
+            return Err(invalid("G0W0 exchange_cutoff must be finite and positive"))
+        }
+        Some(c) if c > limit => {
+            return Err(invalid(format!(
+                "G0W0 exchange_cutoff {c:.4} Bohr^-1 reaches past the density grid: its largest \
+                 resolved sphere is {limit:.4} Bohr^-1 (refine the grid or lower the cutoff)"
+            )))
+        }
+        Some(c) => c,
+    };
 
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
@@ -768,7 +860,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     let (k_reps, k_mapping, q_reps, q_maps) =
         detect_q_and_k_symmetry(sampler, mesh, request.symmetry);
 
-    // Macroscopic dielectric head at q = 0 for 3D untruncated Coulomb.
+    // Macroscopic dielectric head at q = 0: the mini-zone means of the screened and bare kernels.
     let mut optical = Optical::new(vec![0.0], 0.0, OptKernel::Hartree);
     optical.cutoff = request.cutoff;
     let macroscopic = columns(sampler, mesh, &optical, Some(&frames))?;
@@ -776,14 +868,8 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         .tensor(C64::new(0.0, 0.0))?
         .map(|row| row.map(|v| v.re));
     let eps = Matrix3::from_fn(|a, b| static_tensor[a][b]);
-    let (head_w, head_bare) = if request.truncation == CoulombTruncation::None {
-        (
-            interaction::head_average(&sampler.reciprocal, mesh, &eps, HEAD_ORDER)?,
-            interaction::head_average(&sampler.reciprocal, mesh, &Matrix3::identity(), HEAD_ORDER)?,
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let head = q0_head(sampler, mesh, request.truncation, &eps)?;
+    let head_bare = head.map_or(0.0, |h| h.1);
 
     // Midgap Fermi level for RPA screening.
     let mut homo = f64::NEG_INFINITY;
@@ -894,13 +980,13 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     )?;
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
-        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
-            let inv_eps_inf = 1.0 / model.optical_epsilon().max(1.0);
+        if mode != crate::solvation::SolventOpticalMode::GsOnly {
+            let inv_eps = 1.0 / model.optical_epsilon(mode).max(1.0);
             for b in &mut w0 {
-                b.screened *= C64::new(inv_eps_inf, 0.0);
+                b.screened *= C64::new(inv_eps, 0.0);
             }
             for b in &mut wp {
-                b.screened *= C64::new(inv_eps_inf, 0.0);
+                b.screened *= C64::new(inv_eps, 0.0);
             }
         }
     }
@@ -913,9 +999,9 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         let mut diag = vec![0.0f64; ng];
         let off = vec![vec![0.0f64; ng]; ng];
         for i in 0..ng {
+            let centre: [i32; 3] =
+                std::array::from_fn(|a| b0.steps[a] + mesh.size[a] as i32 * b0.g[i][a] as i32);
             if request.truncation == CoulombTruncation::None {
-                let centre: [i32; 3] =
-                    std::array::from_fn(|a| b0.steps[a] + mesh.size[a] as i32 * b0.g[i][a] as i32);
                 diag[i] = if centre == [0; 3] {
                     head_bare
                 } else {
@@ -934,6 +1020,8 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                     }
                     avg
                 };
+            } else if centre == [0; 3] && head.is_some() {
+                diag[i] = head_bare;
             } else {
                 diag[i] = interaction::coulomb_kernel(b0.vectors[i], request.truncation);
             }
@@ -942,7 +1030,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         bare_off.push(off);
     }
 
-    if request.truncation == CoulombTruncation::None {
+    if let Some((head_w, head_bare)) = head {
         if let Some(origin) = w0[0].g.iter().position(|g| *g == [0, 0, 0]) {
             w0[0].screened[(origin, origin)] = C64::new(head_w, 0.0);
             // At imaginary frequency omega_p, use static-screened head scaled by 1/(1 + omega_p^2).
@@ -954,7 +1042,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     }
 
     let ppm = build_ppm_blocks(&w0, &wp, &bare_diag, &bare_off, request.omega_p);
-    let v_xc_reps = if !request.symmetry && crystal.points.len() < nk {
+    let mut v_xc_reps: Vec<Vec<Vec<f64>>> = if !request.symmetry && crystal.points.len() < nk {
         let (vxc_reps_k, vxc_map, _, _) = detect_q_and_k_symmetry(sampler, mesh, true);
         let vxc_ibz = vxc_expectation_at(sampler, &frames, &vxc_reps_k)?;
         vxc_ibz
@@ -966,16 +1054,84 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     };
 
     let scale = 1.0 / (nk as f64 * volume);
+    let window = |occ: usize| match request.bands {
+        Some((nv, nc)) => (occ.saturating_sub(nv), (occ + nc).min(total_bands)),
+        None => (0, total_bands),
+    };
+    // Sigma_x on its own vectors, one mesh vector at a time (their augmentation tables are the
+    // largest objects of the run): -sum_{m occupied, G} |M_nm(q + G)|^2 v(q + G) / (N_k Omega).
+    let mut sigma_x = vec![vec![vec![0.0f64; total_bands]; nk]; frames.len()];
+    let smooth = Remainders::absent();
+    for b0 in &w0 {
+        let g = crate::screening::medium::within(&sampler.lattice, b0.q, exchange_cutoff);
+        let engine = Engine::new(ctx, &crystal.grid, b0.q, &g)?;
+        let mut weights = Vec::with_capacity(g.len());
+        for (gv, &vector) in g.iter().zip(&engine.vectors) {
+            let centre: [i32; 3] =
+                std::array::from_fn(|a| b0.steps[a] + mesh.size[a] as i32 * gv[a] as i32);
+            weights.push(if centre == [0; 3] && head.is_some() {
+                head_bare
+            } else if request.truncation == CoulombTruncation::None {
+                interaction::cell_average(
+                    &sampler.reciprocal,
+                    mesh,
+                    centre,
+                    &Matrix3::identity(),
+                    HEAD_ORDER,
+                )?
+            } else {
+                interaction::coulomb_kernel(vector, request.truncation)
+            });
+        }
+        let augmentation = Augmentation::new(crystal, &setup, &smooth, &engine.vectors)?;
+        let mut scratch = engine.scratch(ctx)?;
+        let mut row = vec![C64::default(); g.len()];
+        for (s, channel) in frames.iter().enumerate() {
+            let occ = occupied[s];
+            let (b_start, b_end) = window(occ);
+            for &k in &k_reps {
+                let (left, right) = (&channel[k], &channel[mesh.shift(k, b0.steps)]);
+                let (l_vals, r_vals) = (values(ctx, left)?, values(ctx, right)?);
+                for n_band in b_start..b_end {
+                    for m in 0..occ {
+                        pair_density(
+                            &engine,
+                            &augmentation,
+                            &mut scratch,
+                            ((left, &l_vals[..]), (right, &r_vals[..])),
+                            (n_band, m),
+                            &mut row,
+                        )?;
+                        let term: f64 = row
+                            .iter()
+                            .zip(&weights)
+                            .map(|(r_g, &v_g)| r_g.norm_sqr() * v_g)
+                            .sum();
+                        sigma_x[s][k][n_band] -= term * scale;
+                    }
+                }
+            }
+        }
+    }
+    // The sphere terms, set against each other in projector space (`onecenter`).
+    let spheres = onecenter::Spheres::new(ctx, &setup)?;
+    for (s, channel) in frames.iter().enumerate() {
+        let (b_start, b_end) = window(occupied[s]);
+        let exchange = spheres.exchange(channel, occupied[s]);
+        for (rep_i, &k) in k_reps.iter().enumerate() {
+            for n_band in b_start..b_end {
+                let (sx, vxc) = spheres.state(&exchange, &channel[k], n_band);
+                sigma_x[s][k][n_band] += sx;
+                v_xc_reps[s][rep_i][n_band] += vxc;
+            }
+        }
+    }
     let mut qp_states = Vec::new();
     let mut qp_eigenvalues = vec![vec![0.0; total_bands]; frames.len() * nk];
 
     for (s, channel) in frames.iter().enumerate() {
         let occ = occupied[s];
-        let (b_start, b_end) = match request.bands {
-            Some((nv, nc)) => (occ.saturating_sub(nv), (occ + nc).min(total_bands)),
-            None => (0, total_bands),
-        };
-        let mut sigma_x = vec![vec![0.0f64; total_bands]; nk];
+        let (b_start, b_end) = window(occ);
         let sigma_c_at = |omega: f64,
                           k_target: usize,
                           n_band: usize,
@@ -1025,7 +1181,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
 
             let mut per_n_dens: Vec<Vec<(DMatrix<C64>, &[f64])>> =
                 vec![Vec::with_capacity(w0.len()); b_end - b_start];
-            for (qi, b0) in w0.iter().enumerate() {
+            for b0 in &w0 {
                 let kp = mesh.shift(k, b0.steps);
                 let right = &channel[kp];
                 let r_vals = values(ctx, right)?;
@@ -1047,14 +1203,6 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                             &mut row,
                         )?;
                         mat.column_mut(m).copy_from_slice(&row);
-                        if m < occ {
-                            let sx_term: f64 = row
-                                .iter()
-                                .zip(&bare_diag[qi])
-                                .map(|(r_g, &v_g)| r_g.norm_sqr() * v_g)
-                                .sum();
-                            sigma_x[k][n_band] -= sx_term * scale;
-                        }
                     }
                     per_n_dens[ni].push((mat, e_kq));
                 }
@@ -1062,7 +1210,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
 
             for (ni, n_band) in (b_start..b_end).enumerate() {
                 let e_ks = e_ks_k[n_band];
-                let sx = sigma_x[k][n_band];
+                let sx = sigma_x[s][k][n_band];
                 let vxc = v_xc_reps[s][rep_i][n_band];
                 let (mut sc, dsc_dw) = sigma_c_at(e_ks, k, n_band, &per_n_dens[ni]);
                 let z = (1.0 / (1.0 - dsc_dw)).clamp(0.1, 1.0);
@@ -1157,6 +1305,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         qp_direct_gap,
         qp_indirect_gap,
         cutoff: request.cutoff,
+        exchange_cutoff,
         omega_p: request.omega_p,
         damping: request.damping,
         symmetry: request.symmetry,

@@ -191,6 +191,9 @@ pub struct Crystal<R: Real = f64> {
     pub electric_field: Option<super::electric_field::ElectricFieldSpec>,
     /// Exact excess electron count $N_e - N_e^0$ during GC-DFT SCF (stored as `f64::to_bits`).
     pub(crate) solvation_excess_electrons: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The last solved solvent potential, the starting point of the next solve (the SCF and the
+    /// GC-DFT loop change it little between calls). Empty until the first solve.
+    pub(crate) solvation_guess: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
     /// The k-points of `points` this process holds: all of them, unless the crystal was built
     /// on a group of ranks ([`crate::setup::PeriodicSetup::build_on`]), where the points of the
     /// other ranks are placeholders that keep their labels and carry no matrices.
@@ -609,7 +612,7 @@ impl<R: Real> Crystal<R> {
 
     /// Refuses a crystal built for another rank or group size than `ranks`, or whose share does
     /// not count the points it lists.
-    pub(crate) fn agree(&self, ranks: mandacaru_transport::Ranks<'_>) -> Result<()> {
+    pub(crate) fn agree(&self, ranks: mandacaru_communications::Ranks<'_>) -> Result<()> {
         self.require_listed_share()?;
         self.share.agree(ranks)
     }
@@ -763,6 +766,7 @@ impl<R: Real> Crystal<R> {
             solvent: c.solvent,
             electric_field: c.electric_field,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            solvation_guess: Default::default(),
             share,
             source,
             _memory: memory,
@@ -888,6 +892,7 @@ impl<R: Real> Crystal<R> {
             solvent: self.solvent.clone(),
             electric_field: self.electric_field.clone(),
             solvation_excess_electrons: self.solvation_excess_electrons.clone(),
+            solvation_guess: Default::default(),
             share: self.share.clone(),
             source,
             _memory: memory,
@@ -1333,6 +1338,7 @@ impl Crystal {
             solvent: None,
             electric_field: None,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            solvation_guess: Default::default(),
             share,
             source: kept,
             _memory: memory,

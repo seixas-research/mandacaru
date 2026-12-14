@@ -4,9 +4,9 @@
 //! and the ranks never build the whole factors.
 use crate::molecular_ranks_support::{bits, chain, digest, group, numbers, scf};
 use crate::paw_forces_support;
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::{Context, Error};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
-use mandacaru_transport::{Ranks, Transport};
 
 /// The state of one process, and of each group size: every rank's must be the one process's.
 fn require_equal_at_every_rank_count(

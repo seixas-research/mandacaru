@@ -7,6 +7,7 @@
 //! write the text the Python interface wrote, character for character (`format`). A line that a
 //! run does not have is left out, never written as `None`, unless the block always wrote it.
 
+pub mod live;
 pub mod parse;
 pub mod render;
 pub mod symmetry;
@@ -14,15 +15,17 @@ pub mod symmetry;
 pub use parse::{parse_output_file, parse_output_str, LogMap, LogValue};
 pub use render::{
     ascii_table, geometry_rows, magmom_text, pbc_text, render_append_block, render_block,
-    render_chain_heading, render_chain_row, render_electrons_block, render_excitations,
-    render_fields_and_tables, render_forces, render_iteration_heading, render_iteration_row,
+    render_chain_heading, render_chain_row, render_electrons_block, render_evaluation_heading,
+    render_evaluation_row, render_excitations, render_fields_and_tables, render_forces,
+    render_iteration_heading, render_iteration_row, render_live_banner, render_live_stop,
     render_nested_otoc, render_optimization_summary, render_optimizer_setup, render_performance,
     render_quantum_echoes, render_real_time, render_scf_heading, render_scf_row, render_summary,
     render_system, signed_zero, ChainStepInput, EchoSample, EchoSpectrumInfo, ExcitationRoot,
     ExcitationsBlock, ForcesBlock, IterationRowInput, Magmoms, NestedOtocBlock, OptStep,
     OptSummaryBlock, OptimizerSetupBlock, OtocSample, OtocSpectrumInfo, PerfValue,
     QuantumEchoesBlock, RealTimeBlock, RealTimePeriodic, SummaryBlock, SystemBlock, BANNER,
-    DETAILED_LOG_MAX_QUBITS, INDENT, ITERATION_OPERATOR_MAX_CHARS, MARKED, MARKER, UNMARKED,
+    DETAILED_LOG_MAX_QUBITS, EVALUATIONS_SECTION, INDENT, ITERATION_OPERATOR_MAX_CHARS,
+    LIVE_SECTION, MARKED, MARKER, STOPPED_SECTION, UNMARKED,
 };
 pub use symmetry::{symmetry_fields, symmetry_flags, SymmetryFlags, SymmetryLogInput};
 
@@ -1179,6 +1182,10 @@ pub enum Growth {
         tetris: bool,
         prune: bool,
     },
+    /// A fixed ansatz (`vqe`, `subspace-vqe`): it neither grows nor searches, so the block has no
+    /// pool or growth lines; its generators and circuit are the `[ANSATZ]` block's
+    /// ([`ansatz_setup`]).
+    Fixed,
 }
 
 /// The driver's lines of `[OPTIMIZATION SETUP]`: the pool, the float32 tolerance, the search or
@@ -1227,15 +1234,17 @@ pub fn pool_pruning_text(pruning: &mandacaru_quantum::symmetries::PoolPruning) -
 /// The `[OPTIMIZATION SETUP]` lines of the driver, energies in `unit`.
 pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
     let mut fields = Fields::new();
-    push(&mut fields, "pool", o.pool.clone());
-    push(
-        &mut fields,
-        "pool_class",
-        mandacaru_quantum::pools::kind(&o.pool)?,
-    );
-    push(&mut fields, "pool_size", o.pool_size.to_string());
-    if let Some(pruning) = &o.pool_pruning {
-        push(&mut fields, "pool_point_group", pool_pruning_text(pruning));
+    if !matches!(o.growth, Growth::Fixed) {
+        push(&mut fields, "pool", o.pool.clone());
+        push(
+            &mut fields,
+            "pool_class",
+            mandacaru_quantum::pools::kind(&o.pool)?,
+        );
+        push(&mut fields, "pool_size", o.pool_size.to_string());
+        if let Some(pruning) = &o.pool_pruning {
+            push(&mut fields, "pool_point_group", pool_pruning_text(pruning));
+        }
     }
     if o.precision == "float32" && !o.circuit_execution {
         if let Some(tolerance) = o.tolerance {
@@ -1269,6 +1278,7 @@ pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
             );
             push(&mut fields, "pruning", if *prune { "on" } else { "off" });
         }
+        Growth::Fixed => {}
     }
     push(&mut fields, "state_vector_backend", o.backend.clone());
     push(
@@ -1297,6 +1307,172 @@ pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
     );
     if let Some(text) = &o.symmetry_verification {
         push(&mut fields, "symmetry_verification", text.clone());
+    }
+    Ok(fields)
+}
+
+/// The Hamiltonian-variational controls of a fixed `hva` ansatz (`ansatz={"name": "hva", ...}`).
+#[derive(Clone, Debug)]
+pub struct HvaSetup {
+    pub layers: usize,
+    /// `"exact"` (each group's exponential applied exactly) or `"trotter"`.
+    pub evolution: String,
+    pub order: usize,
+    pub steps: usize,
+}
+
+/// The gate cost of the ansatz circuit compiled to `{CNOT, U}`, or why none was compiled.
+#[derive(Clone, Debug)]
+pub enum CircuitCost {
+    Profiled {
+        depth: u64,
+        one_qubit_gates: u64,
+        cnot_gates: u64,
+        total_gates: u64,
+    },
+    NotProfiled(String),
+}
+
+/// A fixed ansatz as the run used it: its template, its generators in circuit order, the
+/// reference it acts on and the cost of its circuit.
+#[derive(Clone, Debug)]
+pub struct AnsatzSetup {
+    /// `"uccsd"` or `"hva"` (`request::ANSATZ_NAMES`).
+    pub name: String,
+    /// The operator pool the generators are drawn from.
+    pub pool: String,
+    pub include_singles: bool,
+    pub hva: Option<HvaSetup>,
+    /// Whether the state is the ordered product `prod_k exp(theta_k A_k)` (`trotter=True`, every
+    /// HVA and every circuit run) or the exact exponential of the sum.
+    pub product_form: bool,
+    pub pool_pruning: Option<mandacaru_quantum::symmetries::PoolPruning>,
+    /// The generator labels, in the order the circuit applies them.
+    pub generators: Vec<String>,
+    /// The qubits the reference determinant occupies.
+    pub reference_qubits: Vec<usize>,
+    pub circuit: CircuitCost,
+}
+
+/// The most generator labels `[ANSATZ]` lists; a longer ansatz lists these and how many follow.
+pub const ANSATZ_LISTED_GENERATORS: usize = 24;
+
+/// The `[ANSATZ]` lines of a fixed-ansatz run: the template, the generators, the reference and the
+/// circuit with its depth and gate counts (the one owner of those three numbers).
+pub fn ansatz_setup(a: &AnsatzSetup) -> Result<Fields> {
+    let mut fields = Fields::new();
+    let template = match (a.name.as_str(), &a.hva) {
+        ("hva", Some(hva)) => format!(
+            "hva (Hamiltonian variational ansatz, {} layer{} of the Hamiltonian's term groups)",
+            hva.layers,
+            if hva.layers == 1 { "" } else { "s" }
+        ),
+        ("uccsd", _) if a.include_singles => {
+            "uccsd (unitary coupled-cluster singles and doubles)".to_string()
+        }
+        ("uccsd", _) => {
+            "uccsd (unitary coupled-cluster doubles, include_singles=False)".to_string()
+        }
+        (name, _) => {
+            return Err(Error::Invalid(format!(
+                "unknown fixed ansatz {name:?}: expected uccsd or hva"
+            )))
+        }
+    };
+    push(&mut fields, "ansatz", template);
+    if let Some(hva) = &a.hva {
+        push(
+            &mut fields,
+            "hva_evolution",
+            if hva.evolution == "trotter" {
+                format!(
+                    "trotter (order {}, {} step{} per group)",
+                    hva.order,
+                    hva.steps,
+                    if hva.steps == 1 { "" } else { "s" }
+                )
+            } else {
+                "exact (each group's exponential applied exactly)".to_string()
+            },
+        );
+    } else {
+        push(
+            &mut fields,
+            "operator_family",
+            mandacaru_quantum::pools::kind(&a.pool)?,
+        );
+    }
+    if let Some(pruning) = &a.pool_pruning {
+        push(
+            &mut fields,
+            "operator_point_group",
+            pool_pruning_text(pruning),
+        );
+    }
+    push(
+        &mut fields,
+        "state_form",
+        if a.product_form {
+            "product prod_k exp(theta_k A_k), generators in the order listed"
+        } else {
+            "exp(sum_k theta_k A_k), applied exactly (trotter=True runs the ordered product)"
+        },
+    );
+    let listed = a.generators.len().min(ANSATZ_LISTED_GENERATORS);
+    let mut generators = a.generators[..listed].join(", ");
+    if a.generators.len() > listed {
+        generators.push_str(&format!(", and {} more", a.generators.len() - listed));
+    }
+    push(&mut fields, "generators", generators);
+    push(
+        &mut fields,
+        "reference_state",
+        if a.reference_qubits.is_empty() {
+            "Hartree-Fock (no occupied qubit)".to_string()
+        } else {
+            format!(
+                "Hartree-Fock, X on qubit{} {}",
+                if a.reference_qubits.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                a.reference_qubits
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        },
+    );
+    push(
+        &mut fields,
+        "circuit",
+        if a.product_form && a.hva.as_ref().is_none_or(|h| h.evolution == "trotter") {
+            "reference X gates, then one exp(theta_k A_k) per generator, in {CNOT, U}"
+        } else {
+            "the product a device runs: reference X gates, one exp(theta_k A_k) per generator"
+        },
+    );
+    match &a.circuit {
+        CircuitCost::Profiled {
+            depth,
+            one_qubit_gates,
+            cnot_gates,
+            total_gates,
+        } => {
+            push(&mut fields, "circuit_depth", depth.to_string());
+            push(&mut fields, "one_qubit_gates", one_qubit_gates.to_string());
+            push(&mut fields, "cnot_gates", cnot_gates.to_string());
+            push(&mut fields, "total_gates", total_gates.to_string());
+        }
+        CircuitCost::NotProfiled(reason) => {
+            push(
+                &mut fields,
+                "circuit_cost",
+                format!("not compiled: {reason}"),
+            );
+        }
     }
     Ok(fields)
 }

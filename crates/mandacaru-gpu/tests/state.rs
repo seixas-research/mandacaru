@@ -154,3 +154,49 @@ fn overlap_matches_the_direct_sum() {
         .unwrap();
     assert_eq!(got, again, "a repeat must be bit-identical");
 }
+
+/// The resident set of this process, kilobytes (from `ps`: no unsafe, no extra dependency).
+fn resident_kilobytes() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("ps prints the resident size")
+}
+
+#[test]
+fn repeated_rotations_and_overlaps_do_not_grow_the_process() {
+    let Some(device) = device() else { return };
+    // 2^18 amplitudes are 2 MiB: 600 calls that kept their buffers would add over a gigabyte.
+    let rows = 1usize << 18;
+    let strings = strings();
+    let mut state = amplitudes(rows, 5);
+    let other = amplitudes(rows, 6);
+    let mut call = || {
+        let rotation = Rotation {
+            flip: 0b0110,
+            strings: &strings,
+            linear: 0.01,
+            quadratic: 0.0,
+        };
+        device
+            .rotate_chain(Target::Host(&mut state), &[rotation])
+            .unwrap();
+        device
+            .overlap(Source::Host(&other), Source::Host(&other), 0b0110, &strings)
+            .unwrap();
+    };
+    for _ in 0..20 {
+        call();
+    }
+    let before = resident_kilobytes();
+    for _ in 0..300 {
+        call();
+    }
+    let grown = resident_kilobytes().saturating_sub(before);
+    println!("300 rotations and 300 overlaps of 2^18 rows: the process grew by {grown} KiB");
+    assert!(grown < 64 << 10, "grew by {grown} KiB");
+}

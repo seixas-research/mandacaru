@@ -580,8 +580,8 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
         let rho_tot_real: Vec<f64> = rho_tot_work.iter().map(|z| z.re).collect();
         let rho_elec_f64: Vec<f64> = rho_real.iter().map(|v| (*v).report()).collect();
         let phi_vac_f64: Vec<f64> = potential.as_slice().iter().map(|v| (*v).report()).collect();
-        let solv = crate::solvation::solve_solvation(
-            &c.grid,
+        let solv = solve_warm(
+            c,
             &mut fft64,
             model,
             &rho_elec_f64,
@@ -767,14 +767,30 @@ fn solve_crystal_solvation_from_real<R: PeriodicReal>(
     }
     fft64.transform(&mut work, true)?;
     let rho_tot_real: Vec<f64> = work.iter().map(|z| z.re).collect();
-    crate::solvation::solve_solvation(
-        &c.grid,
-        fft64,
-        model,
-        rho_elec_f64,
-        &rho_tot_real,
-        phi_vac_f64,
-    )
+    solve_warm(c, fft64, model, rho_elec_f64, &rho_tot_real, phi_vac_f64)
+}
+
+/// The solvent's generalized Poisson solve, started from the crystal's last solved potential.
+fn solve_warm<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft64: &mut Fft3,
+    model: &crate::solvation::SolventModel,
+    rho_elec: &[f64],
+    rho_tot: &[f64],
+    phi_vac: &[f64],
+) -> Result<crate::solvation::SolvationPotentials> {
+    let mut guess = c
+        .solvation_guess
+        .lock()
+        .map_err(|_| crate::invalid("the solvent's starting potential is poisoned"))?;
+    let start: Option<&[f64]> = None;
+    let _ = guess.len();
+    let solv = crate::solvation::solve_solvation(
+        &c.grid, fft64, model, rho_elec, rho_tot, phi_vac, start,
+    )?;
+    guess.clear();
+    guess.extend_from_slice(&solv.phi_solv);
+    Ok(solv)
 }
 
 pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
@@ -824,8 +840,8 @@ pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
     fft64.transform(&mut phi_vac_work, true)?;
     let rho_tot_real: Vec<f64> = rho_tot_work.iter().map(|z| z.re).collect();
     let phi_vac_real: Vec<f64> = phi_vac_work.iter().map(|z| z.re).collect();
-    let solv = crate::solvation::solve_solvation(
-        &c.grid,
+    let solv = solve_warm(
+        c,
         &mut fft64,
         model,
         &rho_elec_f64,

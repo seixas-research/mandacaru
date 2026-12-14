@@ -186,14 +186,13 @@ def _write_variational(log, driver, result, log_expressivity):
     # The thresholds belong to the growth loop of the ADAPT methods; a search has no growth
     # budget, its `max_steps` is one of the search lines of `extra`.
     searching = driver._search is not None
-    lineage, start_energy = _native.run_log_lineage(
-        driver._resume_lineage, str(driver._resume_path), result._raw if searching else None, result._problem,
-        result.energy_unit)
+    lineage, start_energy = _native.run_log_lineage(driver._resume_lineage, str(driver._resume_path),
+                                                    result._raw if searching else None, result._problem, result.energy_unit)
     grows = driver.method.endswith("adapt-vqe") and not searching
     log.write_optimizer_setup(
         driver._optimizer["method"], result.reference_energy, result.energy_unit,
         convergence=driver._convergence if grows else None,
-        max_iterations=None if searching else driver._max_growth, start_energy=start_energy,
+        max_iterations=driver._max_growth if grows else None, start_energy=start_energy,
         extra=_native.run_log_optimizer_setup(
             driver.problem, result._raw, result.energy_unit, driver._pool, driver._optimizer, driver._search,
             method=driver.method, precision=driver._precision, execute_circuits=driver._execute_circuits, shots=driver._shots,
@@ -202,6 +201,9 @@ def _write_variational(log, driver, result, log_expressivity):
             growth=(driver._quenching, driver._tetris, driver._prune), provider=getattr(driver.provider, "name", None)),
         gradient_method="analytic", gradient_units="Ha/rad", lineage=lineage,
     )
+    if driver.capabilities.solver == "vqe":  # a fixed ansatz: no growth, and an [ANSATZ] block
+        log.write_block("ANSATZ", _native.run_log_ansatz(result._problem, result.solver, pool=driver._pool, include_singles=bool(driver._include_singles),
+                                                         product_form=bool(driver._trotter), hva=driver._hva, profile=driver._profile))
     for i, row in enumerate(result.iterations, 1):
         log.write_iteration(
             i,
@@ -219,10 +221,8 @@ def _write_variational(log, driver, result, log_expressivity):
         )
     for row in result.steps:
         log.write_chain_step(
-            step=row.step, move=row.move, length=len(row.proposed),
-            energy=row.energy, delta_energy=row.delta_energy,
-            current_energy=row.current_energy, temperature=row.temperature,
-            log_acceptance=row.log_acceptance, accepted=row.accepted,
+            step=row.step, length=len(row.proposed), energy=row.energy, delta_energy=row.delta_energy,
+            current_energy=row.current_energy, log_acceptance=row.log_acceptance, accepted=row.accepted,
             energy_unit=result.energy_unit, action=f"{row.move}@{row.position}")
     log.write_summary(
         result.success, result.optimal_energy, num_operators=result.num_operators,

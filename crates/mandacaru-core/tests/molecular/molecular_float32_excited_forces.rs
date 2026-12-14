@@ -86,3 +86,114 @@ fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
         &excited_state(&narrow, &hf32, &q, 0).unwrap(),
     );
 }
+
+/// A fully polarized spinor reference (H2+ with its moment along the bond, no minority spin
+/// anywhere) differentiates its spin-flip root in float32 to float32 accuracy: the force is
+/// equal and opposite on the two atoms and along the bond. The empty channel's slopes, which
+/// diverge with the polarization gap, once met float32 rounding in the gradient: the force was
+/// 0.8 % off (0.56073 against 0.56523 Ha/Bohr) with transverse components of 4e-4.
+#[test]
+fn a_float32_fully_polarized_spinor_excited_state_gradient_is_the_float64_one() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let positions = [[0., 0., -0.7], [0., 0., 0.7]];
+    let wide = integrals(&ctx, &positions, "lda");
+    let narrow = integrals_float32(&ctx, &positions, "lda", 1);
+    let mut loose = options();
+    loose.tolerance = 1e-6;
+    let moments = [[0., 0., 0.5]; 2];
+    let s64 = wide
+        .spinor_kohn_sham_noncollinear("lda", 1, &moments, None, &options())
+        .unwrap();
+    let s32 = narrow
+        .spinor_kohn_sham_noncollinear("lda", 1, &moments, None, &loose)
+        .unwrap();
+    let q = Request {
+        num_states: 2,
+        approximation: Approximation::TammDancoff,
+        spin: None,
+        coupling: Kernel::Adiabatic,
+        tolerance: 1e-5,
+        max_iterations: 100,
+        irrep_blocks: Blocking::Auto,
+    };
+    let a = excited_state(&wide, &s64, &q, 0).unwrap();
+    let b = excited_state(&narrow, &s32, &q, 0).unwrap();
+    let widened: Vec<f64> = b
+        .gradient
+        .total
+        .as_slice()
+        .iter()
+        .map(|v| f64::from(*v))
+        .collect();
+    compare(
+        "fully polarized spinor H2+ total gradient",
+        a.gradient.total.as_slice(),
+        &widened,
+        PART_ULPS,
+    );
+}
+
+/// Two-component Hartree-Fock differentiates its excited state in float32 on its float32 spinor
+/// reference, the one-electron H2+ with its moment along the bond, against float64: the lowest
+/// root in `approximation`. Measured 46 (Tamm-Dancoff, CIS) and 47 (Casida, TDHF) epsilons; the
+/// closed-shell H2 gave 170 and 102 at three times the cost (its exact-exchange gradient pairs
+/// two spinors), so the Python tests hold it on a PAW-LCAO H2.
+fn spinor_hartree_fock_gradient(approximation: Approximation) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let positions = [[0., 0., -0.7], [0., 0., 0.7]];
+    let wide = integrals(&ctx, &positions, "lda");
+    let narrow = integrals_float32(&ctx, &positions, "lda", 1);
+    let mut loose = options();
+    loose.tolerance = 1e-6;
+    let moments = [[0., 0., 0.5]; 2];
+    let s64 = wide
+        .mean_field_noncollinear("ghf", 1, &moments, None, &options())
+        .unwrap();
+    let s32 = narrow
+        .mean_field_noncollinear("ghf", 1, &moments, None, &loose)
+        .unwrap();
+    assert!(s64.converged && s32.converged);
+    let q = Request {
+        num_states: 2,
+        approximation,
+        spin: None,
+        coupling: Kernel::Adiabatic,
+        tolerance: 1e-5,
+        max_iterations: 100,
+        irrep_blocks: Blocking::Auto,
+    };
+    let a = excited_state(&wide, &s64, &q, 0).unwrap();
+    let b = excited_state(&narrow, &s32, &q, 0).unwrap();
+    println!(
+        "{}: excitation {:.8} against {:.8}",
+        approximation.name(),
+        b.excitation,
+        a.excitation
+    );
+    let widened: Vec<f64> = b
+        .gradient
+        .total
+        .as_slice()
+        .iter()
+        .map(|v| f64::from(*v))
+        .collect();
+    compare(
+        &format!(
+            "spinor Hartree-Fock H2+ {} total gradient",
+            approximation.name()
+        ),
+        a.gradient.total.as_slice(),
+        &widened,
+        PART_ULPS,
+    );
+}
+
+#[test]
+fn the_float32_spinor_hartree_fock_tamm_dancoff_gradient_is_the_float64_one() {
+    spinor_hartree_fock_gradient(Approximation::TammDancoff);
+}
+
+#[test]
+fn the_float32_spinor_hartree_fock_casida_gradient_is_the_float64_one() {
+    spinor_hartree_fock_gradient(Approximation::Casida);
+}

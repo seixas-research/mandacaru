@@ -17,15 +17,20 @@ pub const SPEED_OF_LIGHT_METER_PER_SECOND: f64 = 299_792_458.;
 /// The atomic unit of time, `hbar / E_h`, in femtoseconds (CODATA 2018).
 pub const ATOMIC_TIME_FS: f64 = 0.024_188_843_265_857;
 
-/// The vacuum wavelength in nanometers of a photon of `energy` Hartree, `h c / E`.
-pub fn wavelength_nm(energy: f64) -> Result<f64> {
-    if !energy.is_finite() || energy <= 0. {
+/// The vacuum wavelength in nanometers of a photon of `energy` Hartree, `h c / E`, in the
+/// precision `T` of the energy (each constant rounded once into it; at `f64` the operations of
+/// the formula as written).
+pub fn wavelength_nm<T: Real>(energy: T) -> Result<T> {
+    if !energy.is_finite_value() || energy <= T::ZERO {
         return Err(Error::Invalid(
             "a wavelength needs a positive finite photon energy".into(),
         ));
     }
-    let joule = energy * HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB;
-    Ok(PLANCK_JOULE_SECOND * SPEED_OF_LIGHT_METER_PER_SECOND / joule * 1e9)
+    let joule = energy * T::constant(HARTREE_TO_EV) * T::constant(ELEMENTARY_CHARGE_COULOMB);
+    Ok(
+        T::constant(PLANCK_JOULE_SECOND) * T::constant(SPEED_OF_LIGHT_METER_PER_SECOND) / joule
+            * T::constant(1e9),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

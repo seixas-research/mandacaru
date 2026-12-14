@@ -6,13 +6,13 @@
 #[path = "../../mandacaru-core/tests/common/setup_support/mod.rs"]
 mod setup_support;
 
+use mandacaru_communications::Ranks;
 use mandacaru_math::checkpoint::Schedule;
 use mandacaru_math::{fft::Fft3, storage::MatrixSource, Context};
 use mandacaru_models::term::EnergySlot;
 use mandacaru_periodic::{
     fields, setup::parse::create_setup, solver, solver::Eigensolver, Options,
 };
-use mandacaru_transport::Ranks;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 

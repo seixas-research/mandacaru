@@ -105,7 +105,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "mandacaru-algebra"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "mandacaru-math",
  "num-complex",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-basis"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-kernels",
@@ -125,12 +125,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mandacaru-communications"
+version = "26.12.10"
+dependencies = [
+ "mandacaru-math",
+]
+
+[[package]]
 name = "mandacaru-core"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-algebra",
  "mandacaru-basis",
+ "mandacaru-communications",
  "mandacaru-kernels",
  "mandacaru-math",
  "mandacaru-models",
@@ -139,7 +147,6 @@ dependencies = [
  "mandacaru-paw",
  "mandacaru-periodic",
  "mandacaru-quantum",
- "mandacaru-transport",
  "nalgebra",
  "num-complex",
  "rayon",
@@ -149,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-engine"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-core",
@@ -163,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-gpu"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "num-complex",
  "objc2",
@@ -175,11 +182,11 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-kernels"
-version = "26.12.9"
+version = "26.12.10"
 
 [[package]]
 name = "mandacaru-math"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-gpu",
@@ -192,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-models"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-math",
@@ -203,18 +210,18 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-molecular"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-algebra",
  "mandacaru-basis",
+ "mandacaru-communications",
  "mandacaru-kernels",
  "mandacaru-math",
  "mandacaru-models",
  "mandacaru-parquet",
  "mandacaru-paw",
  "mandacaru-periodic",
- "mandacaru-transport",
  "nalgebra",
  "num-complex",
  "rayon",
@@ -223,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-parquet"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "mandacaru-math",
  "ruzstd",
@@ -231,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-paw"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-basis",
@@ -246,16 +253,16 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-periodic"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "libm",
  "mandacaru-basis",
+ "mandacaru-communications",
  "mandacaru-kernels",
  "mandacaru-math",
  "mandacaru-models",
  "mandacaru-parquet",
  "mandacaru-paw",
- "mandacaru-transport",
  "nalgebra",
  "num-complex",
  "rayon",
@@ -264,10 +271,11 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-python"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",
+ "mandacaru-communications",
  "mandacaru-core",
  "mandacaru-engine",
  "mandacaru-math",
@@ -277,7 +285,6 @@ dependencies = [
  "mandacaru-paw",
  "mandacaru-periodic",
  "mandacaru-quantum",
- "mandacaru-transport",
  "nalgebra",
  "num-complex",
  "numpy",
@@ -288,10 +295,11 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-quantum"
-version = "26.12.9"
+version = "26.12.10"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",
+ "mandacaru-communications",
  "mandacaru-kernels",
  "mandacaru-math",
  "mandacaru-models",
@@ -299,19 +307,11 @@ dependencies = [
  "mandacaru-parquet",
  "mandacaru-paw",
  "mandacaru-periodic",
- "mandacaru-transport",
  "nalgebra",
  "num-complex",
  "rayon",
  "rustfft",
  "serde_json",
-]
-
-[[package]]
-name = "mandacaru-transport"
-version = "26.12.9"
-dependencies = [
- "mandacaru-math",
 ]
 
 [[package]]

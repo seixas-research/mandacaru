@@ -49,9 +49,9 @@ use crate::{
     invalid,
     ranks::{refuse_on_group, Distributed, Features, Share},
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{product, storage::Precision, Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
-use mandacaru_transport::Ranks;
 use nalgebra::Matrix3;
 use num_complex::Complex64;
 use std::sync::Arc;
@@ -375,6 +375,7 @@ impl PeriodicSetup {
                         ds.nlcc.source.as_deref().unwrap_or(""),
                         ds.smooth_core_density.as_slice(),
                     )?,
+                    core_tau: ds.smooth_core_tau.as_ref().map(|t| t.as_slice()),
                 })
             })
             .collect::<Result<Vec<_>>>()?;

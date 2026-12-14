@@ -8,6 +8,7 @@
 //! correction is on), and each coupling loses the Hartree screening of the augmentation,
 //! `D^ion = D^scr - q int v_H[n~ + n^] g`. The compensation charge of the spherical reference
 //! atom is its monopole `Q g(r)`, which restores neutrality with the ion outside the sphere.
+use super::tau::Orbital;
 use super::{
     assemble::PawChannel,
     core::{
@@ -19,7 +20,7 @@ use super::{
     shells::{orbital, Shells},
 };
 use crate::{
-    core_correction::partial_core_density, invalid, pseudize::snap, radial::shape, record::Array,
+    core_correction::smooth_core_density, invalid, pseudize::snap, radial::shape, record::Array,
     record::Channel, record::CoreState, record::Defects, record::Nlcc, record::PawDataset,
     record::Provenance, record::SpinOrbit,
 };
@@ -43,9 +44,6 @@ pub struct Parts<'a> {
     pub r_g: f64,
     pub r_core: f64,
 }
-
-/// Crossover ratio of the explicit-radius core correction (`core_correction.py`).
-const CROSSOVER_RATIO: f64 = 1.0;
 
 fn array(ctx: &Context, shape: Vec<usize>, values: &[f64]) -> Result<Array> {
     let mut data = ctx.allocate::<f64>(product(&shape)?)?;
@@ -78,7 +76,6 @@ fn core_correction(
     parts: &Parts<'_>,
     core: &[f64],
     smooth_core: &[f64],
-    smooth_valence: &[f64],
 ) -> Result<(Vec<f64>, Nlcc)> {
     let r = parts.atom.r.as_slice();
     let n = r.len();
@@ -90,46 +87,37 @@ fn core_correction(
         partial_core_electrons: None,
         reason: Some(reason.to_string()),
     };
+    let shell = r.iter().map(|x| 4. * PI * x * x).collect::<Vec<_>>();
+    let weighted = |density: &[f64]| {
+        let integrand = density
+            .iter()
+            .zip(&shell)
+            .map(|(d, s)| d * s)
+            .collect::<Vec<_>>();
+        trapezoid(r, &integrand)
+    };
     match parts.recipe.nlcc {
         NlccChoice::Off => Ok((vec![0.; n], absent("not requested"))),
         _ if parts.shells.core.is_empty() => {
             Ok((vec![0.; n], absent("the atom has no core to correct for")))
         }
-        NlccChoice::SmoothCore => {
-            let shell = r.iter().map(|x| 4. * PI * x * x).collect::<Vec<_>>();
-            let weighted = |density: &[f64]| {
-                let integrand = density
-                    .iter()
-                    .zip(&shell)
-                    .map(|(d, s)| d * s)
-                    .collect::<Vec<_>>();
-                trapezoid(r, &integrand)
+        // A correction at a radius of its own is its own smooth core: the density the record's
+        // table holds, so the loaders read it as they read the one at the compensation radius.
+        choice @ (NlccChoice::SmoothCore | NlccChoice::Radius(_)) => {
+            // The radius is recorded as asked, the default's at its node.
+            let radius = match choice {
+                NlccChoice::Radius(radius) => radius,
+                _ => snap(r, parts.r_core),
             };
             let record = Nlcc {
                 applied: true,
-                r_nlcc: Some(snap(r, parts.r_core)),
+                r_nlcc: Some(radius),
                 source: Some("smooth_core".to_string()),
                 core_electrons: Some(weighted(core)?),
                 partial_core_electrons: Some(weighted(smooth_core)?),
                 reason: None,
             };
             Ok((smooth_core.to_vec(), record))
-        }
-        NlccChoice::Radius(radius) => {
-            let partial =
-                partial_core_density(r, core, smooth_valence, Some(radius), CROSSOVER_RATIO)?;
-            let record = match partial.r_nlcc {
-                None => absent("the core density never exceeds the valence density"),
-                Some(at) => Nlcc {
-                    applied: true,
-                    r_nlcc: Some(at),
-                    source: None,
-                    core_electrons: Some(partial.core_electrons),
-                    partial_core_electrons: Some(partial.partial_core_electrons),
-                    reason: None,
-                },
-            };
-            Ok((partial.density, record))
         }
     }
 }
@@ -242,6 +230,8 @@ pub fn finish(
         .collect::<Result<Vec<_>>>()?;
     let smooth_core = if shells.core.is_empty() {
         vec![0.; n]
+    } else if let NlccChoice::Radius(radius) = recipe.nlcc {
+        smooth_core_density(r, &core, radius)?.0
     } else {
         pseudize_density(r, &core, r_core)?
     };
@@ -254,7 +244,35 @@ pub fn finish(
         .collect::<Vec<_>>();
     let sums = valence_sums(n, &waves)?;
     let augmented = augmented_density(r, &sums.smooth_valence, sums.compensation_charge, r_g);
-    let (xc_core, nlcc) = core_correction(parts, &core, &smooth_core, &sums.smooth_valence)?;
+    let (xc_core, nlcc) = core_correction(parts, &core, &smooth_core)?;
+    // The kinetic-energy density of the model core a meta-GGA engine reads (format 4).
+    let smooth_core_tau = match (nlcc.applied, nlcc.r_nlcc) {
+        (true, Some(radius)) => {
+            let radial: Vec<Vec<f64>> = shells
+                .core
+                .iter()
+                .map(|&(key, _)| {
+                    Ok(orbital(atom, key)?
+                        .iter()
+                        .zip(r)
+                        .map(|(u, x)| u / x)
+                        .collect())
+                })
+                .collect::<Result<_>>()?;
+            let orbitals: Vec<Orbital<'_>> = shells
+                .core
+                .iter()
+                .zip(&radial)
+                .map(|(&(key, electrons), radial)| Orbital {
+                    l: key.1,
+                    electrons,
+                    radial,
+                })
+                .collect();
+            super::tau::smooth_core_tau(ctx, r, &orbitals, &smooth_core, radius)?
+        }
+        _ => vec![0.; n],
+    };
 
     // Unscreening.
     let v_hartree = spherical::hartree(ctx, r, &augmented)?;
@@ -363,6 +381,8 @@ pub fn finish(
         valence_density: table(&sums.smooth_valence)?,
         core_density: table(&core)?,
         smooth_core_density: table(&smooth_core)?,
+        smooth_core_tau: Some(table(&smooth_core_tau)?),
+        core_hole: Some("gs".to_string()),
         core_states: Some(core_states),
         defaults_applied: Vec::new(),
         provenance: Some(Provenance {

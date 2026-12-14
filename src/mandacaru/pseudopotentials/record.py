@@ -25,7 +25,7 @@ import numpy as np
 
 from .. import _native
 from .defects import read_defects, warn_defects
-from .io import DEFAULT_FORMAT, FORMAT_TAG, FORMAT_VERSION, _EXTENSION_FORMATS, resolve_format
+from .io import DEFAULT_FORMAT, FORMAT_TAG, FORMAT_VERSION, OLDEST_VERSION, _EXTENSION_FORMATS, resolve_format
 from .native_context import context
 
 
@@ -106,6 +106,9 @@ def dataset_from_record(payload: str, tables: dict, *, warn: bool = True):
         v_local_screened=v_screened,
         core_density=np.asarray(tables["core_density"]),
         smooth_core_density=np.asarray(tables["smooth_core_density"]),
+        smooth_core_tau=(np.asarray(tables["smooth_core_tau"])
+                         if "smooth_core_tau" in tables else None),
+        core_hole=meta.get("core_hole"),
         r_cut_local=float(meta["r_cut_local"]), local_shift=float(meta["local_shift"]),
         compensation_radius=float(meta["compensation_radius"]),
         compensation_charge=float(meta["compensation_charge"]),
@@ -141,6 +144,8 @@ def record_of(pp) -> tuple[str, dict]:
     tables = {name: np.ascontiguousarray(getattr(pp, name), dtype=np.float64)
               for name in ("r", "v_local", "v_local_screened", "valence_density",
                            "core_density", "smooth_core_density")}
+    if pp.smooth_core_tau is not None:
+        tables["smooth_core_tau"] = np.ascontiguousarray(pp.smooth_core_tau, dtype=np.float64)
     for state in pp.core_states:
         tables[state["table"]] = np.ascontiguousarray(state["orbital"], dtype=np.float64)
     channels = {}
@@ -173,7 +178,7 @@ def record_of(pp) -> tuple[str, dict]:
             "q_cut": float(channel.q_cut)}
     defects = pp.defects or {}
     record = {
-        "format": FORMAT_TAG, "version": FORMAT_VERSION, "family": str(pp.family),
+        "format": FORMAT_TAG, "version": FORMAT_VERSION if pp.core_hole is not None else OLDEST_VERSION, "family": str(pp.family),
         "symbol": pp.symbol, "atomic_number": int(pp.atomic_number),
         "valence_charge": float(pp.valence_charge),
         "r_cut_local": float(pp.r_cut_local), "local_shift": float(pp.local_shift),
@@ -187,6 +192,7 @@ def record_of(pp) -> tuple[str, dict]:
         "relativity": str(pp.relativity),
         "relativistic_exchange": bool(pp.relativistic_exchange),
         "extra_l": int(pp.extra_l), "nlcc": dict(pp.nlcc or {}),
+        **({"core_hole": str(pp.core_hole)} if pp.core_hole is not None else {}),
         "frozen_subshells": [list(o) for o in pp.frozen_subshells],
         "semicore_subshells": [list(o) for o in pp.semicore_subshells],
         "core_states": [{k: s[k] for k in ("n", "l", "occupation", "energy", "table")} for s in pp.core_states], **({"provenance": dict(pp.provenance)} if getattr(pp, "provenance", None) is not None else {}),

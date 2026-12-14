@@ -55,6 +55,17 @@ class CalculationResult:
     def reference(self):
         return self._reference
 
+    @cached_property
+    def solvation(self):
+        """The implicit-solvent terms of a crystal run with ``solvent=``
+        (:class:`~mandacaru.analysis.solvation.Solvation`), or ``None`` without a solvent."""
+        if self.periodic is None:
+            return None
+        from .analysis.solvation import Solvation
+
+        raw = self.periodic.solvation(atomic_units=self.energy_unit == "Ha")
+        return None if raw is None else Solvation(raw)
+
     @property
     def success(self):
         return bool(self._raw.get("converged", self._raw.get("success", False)))

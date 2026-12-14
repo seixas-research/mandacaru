@@ -21,8 +21,8 @@
 //! and what it computes are the serial loop's floating-point operations, so the result is the
 //! single-process one at any rank count.
 use crate::{response::Response, solver::Iteration, Crystal, Options, PeriodicResult};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Error, Result, C64};
-use mandacaru_transport::Ranks;
 use std::ops::Range;
 
 /// The crystal one rank of a group built ([`crate::setup::PeriodicSetup::build_on`]): the matrices
@@ -302,7 +302,7 @@ impl Share {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mandacaru_transport::InProcess;
+    use mandacaru_communications::InProcess;
 
     #[test]
     fn every_feature_the_split_does_not_run_is_refused_by_its_name() {

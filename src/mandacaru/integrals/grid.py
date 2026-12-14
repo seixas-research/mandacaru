@@ -146,7 +146,7 @@ class Grid:
             skew=self.skew,
             commensurate=self.commensurate,
         )
-        self._native = grid
+        self._handle = grid
         shape = grid.shape
         spacings = grid.spacings
         self.nx, self.ny, self.nz = shape[0], shape[1], shape[2]
@@ -162,26 +162,26 @@ class Grid:
     @property
     def is_orthogonal(self) -> bool:
         """True when the voxel basis is diagonal (cubic or orthorhombic)."""
-        return self._native.is_orthogonal()
+        return self._handle.is_orthogonal()
 
     @property
     def is_cubic(self) -> bool:
         """True when every axis has the same node count and spacing (a cube)."""
-        return self._native.is_cubic()
+        return self._handle.is_cubic()
 
     @property
     def is_orthorhombic(self) -> bool:
         """True when the step vectors are mutually orthogonal (diagonal step)."""
-        return self._native.is_orthorhombic()
+        return self._handle.is_orthorhombic()
 
     @property
     def size(self) -> int:
-        return self._native.points
+        return self._handle.points
 
     @property
     def dV(self) -> float:
         """Voxel volume ``|det(step)|`` (``dx*dy*dz`` for an orthorhombic grid)."""
-        return self._native.dv_bohr3
+        return self._handle.dv_bohr3
 
     def metric_inverse(self) -> np.ndarray:
         """Inverse metric ``(step^T step)^{-1}`` for the general FD Laplacian.
@@ -191,8 +191,8 @@ class Grid:
         for an orthorhombic grid this is ``diag(1/dx^2, 1/dy^2, 1/dz^2)`` and the
         cross terms vanish.
         """
-        return self._native.metric_inverse()
+        return self._handle.metric_inverse()
 
     def flat_coords(self):
         """Contiguous flat ``(x, y, z)`` coordinate vectors for the native kernels."""
-        return self._native.flat_coordinates()
+        return self._handle.flat_coordinates()

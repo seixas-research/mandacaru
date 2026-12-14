@@ -8,7 +8,7 @@ use mandacaru_paw::{
 use mandacaru_paw::{
     pseudize_tables::bessel_table, pseudize_tables::gram, pseudize_tables::inner_grid,
     pseudize_tables::linspace, pseudize_tables::q_grid, pseudize_tables::resample,
-    pseudize_tables::tail_transform, pseudize_tables::INNER_POINTS,
+    pseudize_tables::tail_transform, pseudize_tables::Tail, pseudize_tables::INNER_POINTS,
 };
 use mandacaru_paw::{smooth::bessel, smooth::wavevectors};
 use std::f64::consts::PI;
@@ -199,10 +199,26 @@ fn a_tail_transform_of_a_decaying_wave_is_finite_and_the_scattering_tail_tapers(
     let r = grid();
     let (radial, _) = hydrogen(&r);
     let q = q_grid();
-    let bound = tail_transform(&ctx, 0, &r, &radial, 1.3, true, &q).unwrap();
+    let bound = tail_transform(&ctx, 0, &r, &radial, 1.3, Tail::Bound, &q).unwrap();
     assert!(bound.iter().all(|v| v.is_finite()) && bound[0].abs() > 0.);
     let flat = vec![1.; r.len()];
-    let scattering = tail_transform(&ctx, 0, &r, &flat, 1.3, false, &q).unwrap();
+    let scattering = tail_transform(
+        &ctx,
+        0,
+        &r,
+        &flat,
+        1.3,
+        Tail::Scattering { energy: 0.5 },
+        &q,
+    )
+    .unwrap();
     assert!(scattering.iter().all(|v| v.is_finite()));
-    assert!(tail_transform(&ctx, 0, &r, &vec![0.; r.len()], 1.3, true, &q).is_err());
+    assert!(tail_transform(&ctx, 0, &r, &vec![0.; r.len()], 1.3, Tail::Bound, &q).is_err());
+}
+
+#[test]
+fn a_decayed_negative_energy_wave_is_bound_and_a_positive_energy_one_never_is() {
+    assert_eq!(Tail::of(-0.3, 1e-9), Tail::Bound);
+    assert_eq!(Tail::of(-0.3, 0.2), Tail::Scattering { energy: -0.3 });
+    assert_eq!(Tail::of(0.25, 1e-9), Tail::Scattering { energy: 0.25 });
 }

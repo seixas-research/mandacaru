@@ -29,6 +29,7 @@ use super::{
     invalid, properties, response::view, Approximation, Channel, Excitations, Operator, Request,
     Spin, Transition,
 };
+use crate::real::MolecularReal;
 use crate::{
     multipoles::gradient_integrals, multipoles::position_integrals, spinor_dft, MeanField,
     MolecularIntegrals,
@@ -39,7 +40,8 @@ use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{
     noncollinear, noncollinear_xc::SpinorMetaKernel, xc_kernel::NoncollinearKernel,
 };
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, RealField};
+use num_complex::Complex;
 
 pub mod gradient;
 
@@ -51,20 +53,20 @@ const BLOCK: usize = 2048;
 /// `(P, Q)` is `i s`); the states of each group of equal roots are orthonormal in
 /// `h(s, s') = sum conj(X) X' - sum Y conj(Y')`, so every sum over a group is basis-free. The
 /// phase of each state is a convention.
-pub struct Spinors {
+pub struct Spinors<R: MolecularReal = f64> {
     /// `mu_n = <0| r |n> = sum <i|r|a> X_ia + conj(<i|r|a> Y_ia)`, e Bohr.
-    pub transition_dipoles: Vec<[C64; 3]>,
+    pub transition_dipoles: Vec<[Complex<R>; 3]>,
     /// `p_n = <0| grad |n> = sum <i|grad|a> X_ia - conj(<i|grad|a> Y_ia)` (Bohr^-1).
-    pub transition_velocities: Vec<[C64; 3]>,
+    pub transition_velocities: Vec<[Complex<R>; 3]>,
     /// `X + Y` and `X - Y` of each state (occupied x empty spinors; Tamm-Dancoff: `X`).
-    pub plus: Vec<DMatrix<C64>>,
-    pub minus: Vec<DMatrix<C64>>,
+    pub plus: Vec<DMatrix<Complex<R>>>,
+    pub minus: Vec<DMatrix<Complex<R>>>,
     /// The spinors (columns, ascending) over the nonorthogonal atomic basis, spin-up block first.
-    pub atomic_orbitals: DMatrix<C64>,
+    pub atomic_orbitals: DMatrix<Complex<R>>,
 }
 
-impl Spinors {
-    fn state(&self, root: usize) -> Result<(&DMatrix<C64>, &DMatrix<C64>)> {
+impl<R: MolecularReal> Spinors<R> {
+    fn state(&self, root: usize) -> Result<(&DMatrix<Complex<R>>, &DMatrix<Complex<R>>)> {
         match (self.plus.get(root), self.minus.get(root)) {
             (Some(plus), Some(minus)) => Ok((plus, minus)),
             _ => Err(invalid("excitation root out of range")),
@@ -78,10 +80,10 @@ impl Spinors {
     /// One matrix gives both moments: `tr(P O)` is `<0|r|n>` for the position integrals `O` (the `Y`
     /// term enters with `+conj`) and `<0|grad|n>` for the gradient integrals (`-conj`, the operator
     /// being antihermitian).
-    pub fn transition_density_matrix(&self, root: usize) -> Result<DMatrix<C64>> {
+    pub fn transition_density_matrix(&self, root: usize) -> Result<DMatrix<Complex<R>>> {
         let (plus, minus) = self.state(root)?;
         let (o, v) = plus.shape();
-        let half = C64::new(0.5, 0.);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
         let (x, y) = ((plus + minus) * half, (plus - minus) * half);
         let (occupied, empty) = (
             self.atomic_orbitals.columns(0, o),
@@ -98,12 +100,13 @@ impl Spinors {
     pub fn natural_transition_orbitals(
         &self,
         root: usize,
-    ) -> Result<(Vec<f64>, DMatrix<C64>, DMatrix<C64>)> {
+    ) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
         let (t, _) = self.state(root)?;
         let (o, v) = t.shape();
         let (values, u) = eigen(t * t.adjoint())?;
-        let total: f64 = values.iter().map(|x| x.max(0.)).sum();
-        if !(total > 0.) {
+        let positive = |x: R| RealField::max(x, R::ZERO);
+        let total: R = values.iter().map(|&x| positive(x)).sum();
+        if !(total > R::ZERO) {
             return Err(invalid("an excitation amplitude vanishes"));
         }
         let (occupied, empty) = (
@@ -115,20 +118,20 @@ impl Spinors {
         let mut holes = DMatrix::zeros(rows, o);
         let mut particles = DMatrix::zeros(rows, o);
         for (column, k) in (0..o).rev().enumerate() {
-            let sigma = values[k].max(0.).sqrt();
-            weights.push(values[k].max(0.) / total);
+            let sigma = positive(values[k]).sqrt();
+            weights.push(positive(values[k]) / total);
             let uk = u.column(k).map(|z| z.conj());
             let mut hole = occupied * &uk;
-            let mut particle = if sigma > 1e-12 {
-                empty * (t.transpose() * &uk) / C64::new(sigma, 0.)
+            let mut particle = if sigma > R::constant(1e-12) {
+                empty * (t.transpose() * &uk) / Complex::new(sigma, R::ZERO)
             } else {
                 nalgebra::DVector::zeros(rows)
             };
             let pivot = (0..rows)
-                .max_by(|&a, &b| hole[a].norm().total_cmp(&hole[b].norm()))
+                .max_by(|&a, &b| modulus(hole[a]).total_order(modulus(hole[b])))
                 .unwrap_or(0);
-            if hole[pivot].norm() > 0. {
-                let phase = hole[pivot].conj() / C64::new(hole[pivot].norm(), 0.);
+            if modulus(hole[pivot]) > R::ZERO {
+                let phase = hole[pivot].conj() / Complex::new(modulus(hole[pivot]), R::ZERO);
                 hole *= phase;
                 particle *= phase;
             }
@@ -139,59 +142,77 @@ impl Spinors {
     }
 }
 
+/// `|z|` (`hypot(re, im)`, as `Complex::norm` takes it).
+fn modulus<R: MolecularReal>(z: Complex<R>) -> R {
+    z.re.hyp(z.im)
+}
+
+/// A threshold of the spinor response in the real type `R`: `wide` at float64, `narrow` at
+/// float32 (a quantity that is round-off at float64 sits near `1e-7` of its scale at float32).
+pub(super) fn per_type<R: MolecularReal>(wide: f64, narrow: f64) -> R {
+    R::constant(if R::TOLERANCE_UNIT > R::ZERO {
+        narrow
+    } else {
+        wide
+    })
+}
+
 /// The paired operators of a spinor reference, on `(Re k, Im k)`.
-pub struct Spinor<'a> {
-    integrals: &'a MolecularIntegrals,
+pub struct Spinor<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
     m: usize,
     o: usize,
     v: usize,
-    energies: Vec<f64>,
-    orbitals: DMatrix<C64>,
-    delta: Vec<f64>,
+    energies: Vec<R>,
+    orbitals: DMatrix<Complex<R>>,
+    delta: Vec<R>,
     /// The kernel of the four Pauli channels (`None` for two-component Hartree-Fock and for a
     /// meta-GGA).
-    kernel: Option<NoncollinearKernel>,
+    kernel: Option<NoncollinearKernel<R>>,
     /// A meta-GGA's kernel of the twenty quantities, its orbital gradients, and its paramagnetic
     /// spin-current weights.
-    meta: Option<SpinorMeta>,
+    meta: Option<SpinorMeta<R>>,
     /// The exact exchange of a Hartree-Fock or screened-hybrid reference.
-    exchange: Option<Exchange>,
+    exchange: Option<Exchange<R>>,
     /// The isolated Poisson solver for the Hartree change (`None` for pure Hartree-Fock, which
     /// skips the grid).
-    poisson: Option<std::cell::RefCell<Poisson>>,
+    poisson: Option<std::cell::RefCell<Poisson<R>>>,
     /// The orthonormal atomic functions on the grid, `[function][point]`.
-    samples: Buffer<f64>,
+    samples: Buffer<R>,
     /// Whether the molecule carries a spin-orbit term.
     spin_orbit: bool,
     /// The spin-rotation zero modes ([`spin_rotations`]), empty with spin-orbit coupling.
-    rotations: Vec<Vec<f64>>,
+    rotations: Vec<Vec<R>>,
     /// Whether `i` maps the zero modes onto themselves (one spin flips, as in a one-electron
     /// reference): then they are the zero modes of `A - B` and of `A` too.
     closed: bool,
+    /// The value the zero modes are lifted to (Hartree): [`ROTATION_SHIFT`] at float64,
+    /// [`ROTATION_SHIFT_FLOAT32`] times the largest orbital-energy difference at float32.
+    shift: R,
 }
 
 /// A spinor meta-GGA's linear-response state: its 20x20 four-branch kernel (plus optional rVV10),
 /// orbital gradients for the SCF-consistent contractions and the paramagnetic spin-current term,
 /// and the ground-state Pauli fields (`4 n`) and kinetic potentials (`4 n`) for
 /// [`noncollinear::current_tau_shift`] and [`noncollinear::current_tau_derivatives`].
-struct SpinorMeta {
-    kernel: SpinorMetaKernel,
-    grad_samples: Buffer<f64>,
-    fields: Buffer<f64>,
-    v_tau: Buffer<f64>,
+struct SpinorMeta<R: MolecularReal = f64> {
+    kernel: SpinorMetaKernel<R>,
+    grad_samples: Buffer<R>,
+    fields: Buffer<R>,
+    v_tau: Buffer<R>,
 }
 
 /// The exact exchange of a spinor reference, on the pair factors of its SCF's exchange.
-enum Exchange {
+enum Exchange<R: MolecularReal = f64> {
     /// Two-component Hartree-Fock: the Coulomb and exchange terms of the SCF's own pair factors
     /// are the whole first-order Fock (there is no grid).
-    HartreeFock(std::sync::Arc<crate::integrals::Eri>),
+    HartreeFock(std::sync::Arc<crate::integrals::Eri<R>>),
     /// A screened hybrid: `-fraction` of the short-range exchange of the four spin blocks of the
     /// change on the screened factors, and, on PAW-LCAO, the spheres' polarization kernel of the
     /// short-range semilocal exchange the hybrid replaces (at a Kramers-unpolarized reference).
     Screened {
-        eri: std::sync::Arc<crate::integrals::Eri>,
-        fraction: f64,
+        eri: std::sync::Arc<crate::integrals::Eri<R>>,
+        fraction: R,
         spheres: Option<crate::paw::SphereKernels>,
     },
 }
@@ -199,13 +220,13 @@ enum Exchange {
 /// `-a sum_st |s><t| (x) K[x_st]` (`2m x 2m`) on the pair factors `eri`, and with `coulomb` the
 /// Coulomb term `J[x_uu + x_dd]` of the charge on both spin diagonals: the exchange of the four
 /// spin blocks of a Hermitian change `x`, the spin-flip blocks included.
-fn pair_terms(
-    eri: &crate::integrals::Eri,
+fn pair_terms<R: MolecularReal>(
+    eri: &crate::integrals::Eri<R>,
     m: usize,
-    x: &DMatrix<C64>,
-    fraction: f64,
+    x: &DMatrix<Complex<R>>,
+    fraction: R,
     coulomb: bool,
-) -> DMatrix<C64> {
+) -> DMatrix<Complex<R>> {
     use crate::scf::jk;
     let mut out = DMatrix::zeros(2 * m, 2 * m);
     if coulomb {
@@ -218,21 +239,28 @@ fn pair_terms(
             let block = x.view((s * m, t * m), (m, m)).into_owned();
             let (_, k) = jk(eri, m, &block);
             let mut view = out.view_mut((s * m, t * m), (m, m));
-            view -= k * C64::new(fraction, 0.);
+            view -= k * Complex::new(fraction, R::ZERO);
         }
     }
     out
 }
 
-/// Where [`Spinor`] puts its spin-rotation zero modes (Hartree): far above every excitation, so the
-/// lowest roots and the Z-vector see only the complement.
+/// Where [`Spinor`] puts its spin-rotation zero modes at float64 (Hartree): far above every
+/// excitation, so the lowest roots and the Z-vector see only the complement.
 const ROTATION_SHIFT: f64 = 1e3;
 
+/// Where [`Spinor`] puts the zero modes at float32, in units of the largest orbital-energy
+/// difference: above the excitations still, but near enough that the rounding of the shifted
+/// operator's product (the shift times float32 epsilon) stays below the Davidson tolerance, which
+/// is scaled by that difference (`excitations::solve`). At [`ROTATION_SHIFT`] a float32 H2+
+/// Casida solve stalled at a residual of 6.3 (the paired product sees the shift squared).
+const ROTATION_SHIFT_FLOAT32: f64 = 4.;
+
 /// The real column `(Re k, Im k)` (row-major) of the amplitudes `k` (occupied x empty).
-fn real_column(k: &DMatrix<C64>) -> Vec<f64> {
+fn real_column<R: MolecularReal>(k: &DMatrix<Complex<R>>) -> Vec<R> {
     let (o, v) = (k.nrows(), k.ncols());
     let size = o * v;
-    let mut out = vec![0.; 2 * size];
+    let mut out = vec![R::ZERO; 2 * size];
     for i in 0..o {
         for a in 0..v {
             out[i * v + a] = k[(i, a)].re;
@@ -249,15 +277,19 @@ fn real_column(k: &DMatrix<C64>) -> Vec<f64> {
 /// part and is dropped. Without spin-orbit coupling these are zero modes of `A + B`, and `i` turns
 /// them into those of `A - B` (the Goldstone modes of the spin axis, at `omega = 0`): they change
 /// the reference, not its state, so [`Spinor`] solves on their complement and lifts them to
-/// [`ROTATION_SHIFT`].
-fn spin_rotations(m: usize, o: usize, orbitals: &DMatrix<C64>) -> Vec<Vec<f64>> {
+/// `Spinor::shift`.
+fn spin_rotations<R: MolecularReal>(
+    m: usize,
+    o: usize,
+    orbitals: &DMatrix<Complex<R>>,
+) -> Vec<Vec<R>> {
     let v = 2 * m - o;
     let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
-    let (one, i) = (C64::new(1., 0.), C64::i());
-    let mut modes: Vec<Vec<f64>> = vec![];
-    let zero = C64::new(0., 0.);
+    let (one, i) = (Complex::new(R::ONE, R::ZERO), Complex::<R>::i());
+    let mut modes: Vec<Vec<R>> = vec![];
+    let zero = Complex::new(R::ZERO, R::ZERO);
     for axis in 0..3 {
-        let mut k = DMatrix::<C64>::zeros(2 * m, 2 * m);
+        let mut k = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
         for p in 0..m {
             let (up, down, flip) = match axis {
                 0 => (zero, zero, [i, i]),
@@ -270,10 +302,10 @@ fn spin_rotations(m: usize, o: usize, orbitals: &DMatrix<C64>) -> Vec<Vec<f64>> 
             k[(m + p, p)] = flip[1];
         }
         let mut column = real_column(&(cv.adjoint() * k * co).transpose());
-        let size = (column.iter().map(|x| x * x).sum::<f64>()).sqrt();
+        let size = (column.iter().map(|&x| x * x).sum::<R>()).sqrt();
         project(&modes, &mut column);
-        let norm = column.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if norm > 1e-6 * size.max(1.) {
+        let norm = column.iter().map(|&x| x * x).sum::<R>().sqrt();
+        if norm > per_type::<R>(1e-6, 1e-3) * RealField::max(size, R::ONE) {
             column.iter_mut().for_each(|x| *x /= norm);
             modes.push(column);
         }
@@ -282,16 +314,16 @@ fn spin_rotations(m: usize, o: usize, orbitals: &DMatrix<C64>) -> Vec<Vec<f64>> 
 }
 
 /// Removes the share of `x` along the orthonormal `modes`.
-pub(super) fn project(modes: &[Vec<f64>], x: &mut [f64]) {
+pub(super) fn project<R: MolecularReal>(modes: &[Vec<R>], x: &mut [R]) {
     for n in modes {
-        let c: f64 = n.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-        x.iter_mut().zip(n).for_each(|(y, a)| *y -= c * a);
+        let c: R = n.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+        x.iter_mut().zip(n).for_each(|(y, &a)| *y -= c * a);
     }
 }
 
-impl<'a> Spinor<'a> {
+impl<'a, R: MolecularReal> Spinor<'a, R> {
     /// The operator of `reference`, a converged spinor Kohn-Sham state of `integrals`.
-    pub fn new(integrals: &'a MolecularIntegrals, reference: &MeanField) -> Result<Self> {
+    pub fn new(integrals: &'a MolecularIntegrals<R>, reference: &MeanField<R>) -> Result<Self> {
         super::response::check_common(integrals, reference)?;
         let definition = reference
             .functional
@@ -327,7 +359,7 @@ impl<'a> Spinor<'a> {
         let (energies, orbitals) =
             super::response::partition_stationary_complex(&reference_fock, d, o, "spinor")?;
         let v = 2 * m - o;
-        let delta: Vec<f64> = (0..2)
+        let delta: Vec<R> = (0..2)
             .flat_map(|_| {
                 (0..o)
                     .flat_map(|i| (0..v).map(move |a| (i, a)))
@@ -338,21 +370,24 @@ impl<'a> Spinor<'a> {
         let samples = super::response::mo_samples(integrals, &DMatrix::identity(m, m))?;
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
-        let mut channels: Vec<DMatrix<f64>> = (0..4)
+        let mut channels: Vec<DMatrix<R>> = (0..4)
             .map(|a| noncollinear::component(d, m, a).map(|z| z.re))
             .collect();
         // A Kramers-unpolarized reference carries zero magnetization; scrub 1e-16 eigensolver
         // round-off so tail grid points stay on the exact unpolarized kernel branch.
-        if channels[1..4].iter().all(|c| c.amax() < 1e-11) {
+        if channels[1..4]
+            .iter()
+            .all(|c| c.amax() < per_type::<R>(1e-11, 1e-5))
+        {
             for c in &mut channels[1..4] {
-                c.fill(0.);
+                c.fill(R::ZERO);
             }
         }
         let mut kernel = None;
         let mut meta = None;
         let mut exchange = None;
         if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
-            let mut fields = ctx.allocate::<f64>(product(&[4, n])?)?;
+            let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
             for (a, matrix) in channels.iter().enumerate() {
                 density(
                     samples.as_slice(),
@@ -364,8 +399,9 @@ impl<'a> Spinor<'a> {
             }
             let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
             if let Some(paw) = paw {
+                // The PAW smooth core is held in float64 (`PawKohnSham::core`): rounded once.
                 for k in 0..n {
-                    fields.as_mut_slice()[k] += paw.core.as_slice()[k];
+                    fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
                 }
             }
             let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
@@ -413,7 +449,9 @@ impl<'a> Spinor<'a> {
                 if let Some(screening) = integrals.screening(name)? {
                     let spheres = match screening.spin.as_ref() {
                     Some(terms) if built.unpolarized() => {
-                        let half = channels[0].clone() * 0.5;
+                        // The spheres' polarization functional is held in float64, as the
+                        // collinear response's.
+                        let half = channels[0].map(|x| x.report()) * 0.5;
                         Some(terms.polarization_kernel(ctx, &half, &half)?)
                     }
                     Some(_) => {
@@ -425,14 +463,14 @@ impl<'a> Spinor<'a> {
                 };
                     exchange = Some(Exchange::Screened {
                         eri: screening.eri.clone(),
-                        fraction: screening.fraction,
+                        fraction: R::constant(screening.fraction),
                         spheres,
                     });
                 }
                 kernel = Some(built);
             }
         } else {
-            exchange = Some(Exchange::HartreeFock(integrals.eri()?));
+            exchange = Some(Exchange::HartreeFock(R::whole_eri(integrals)?));
         }
         let rotations = if spin_orbit.is_some() {
             vec![]
@@ -442,19 +480,27 @@ impl<'a> Spinor<'a> {
         // `i` maps the zero modes of `A + B` onto those of `A - B`. They are the same space where
         // the turns about two perpendicular axes are each other's `i` (one spin flips), not where
         // both spins flip or the magnetization is noncollinear.
-        let turned = |x: &[f64]| -> Vec<f64> {
+        let turned = |x: &[R]| -> Vec<R> {
             let half = x.len() / 2;
             x[half..]
                 .iter()
-                .map(|y| -y)
+                .map(|&y| -y)
                 .chain(x[..half].iter().copied())
                 .collect()
         };
         let closed = rotations.iter().all(|n| {
             let mut rest = turned(n);
             project(&rotations, &mut rest);
-            rest.iter().map(|x| x * x).sum::<f64>().sqrt() < 1e-6
+            rest.iter().map(|&x| x * x).sum::<R>().sqrt() < per_type::<R>(1e-6, 1e-3)
         });
+        let shift = if R::TOLERANCE_UNIT > R::ZERO {
+            R::constant(ROTATION_SHIFT_FLOAT32)
+                * delta
+                    .iter()
+                    .fold(R::ZERO, |a, d| RealField::max(a, d.mag()))
+        } else {
+            R::constant(ROTATION_SHIFT)
+        };
         let poisson = if kernel.is_some() || meta.is_some() {
             Some(std::cell::RefCell::new(Poisson::isolated(
                 ctx,
@@ -479,16 +525,17 @@ impl<'a> Spinor<'a> {
             spin_orbit: spin_orbit.is_some(),
             rotations,
             closed,
+            shift,
         })
     }
     /// `k` (occupied x empty) of a real column `(Re k, Im k)`, row-major.
-    fn amplitudes(&self, column: &[f64]) -> DMatrix<C64> {
+    fn amplitudes(&self, column: &[R]) -> DMatrix<Complex<R>> {
         let size = self.o * self.v;
         DMatrix::from_fn(self.o, self.v, |i, a| {
-            C64::new(column[i * self.v + a], column[size + i * self.v + a])
+            Complex::new(column[i * self.v + a], column[size + i * self.v + a])
         })
     }
-    fn column(&self, k: &DMatrix<C64>) -> Vec<f64> {
+    fn column(&self, k: &DMatrix<Complex<R>>) -> Vec<R> {
         real_column(k)
     }
     /// The occupied spinor count.
@@ -496,11 +543,11 @@ impl<'a> Spinor<'a> {
         self.o
     }
     /// The spinors of the reference's Fock matrix in the orthonormal frame (columns, ascending).
-    pub fn orbitals(&self) -> &DMatrix<C64> {
+    pub fn orbitals(&self) -> &DMatrix<Complex<R>> {
         &self.orbitals
     }
     /// `dD(k) = sum_ia k_ia |a><i| + conj(k_ia) |i><a|` (`2m x 2m`, orthonormal frame).
-    pub fn change(&self, k: &DMatrix<C64>) -> DMatrix<C64> {
+    pub fn change(&self, k: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
         let (co, cv) = (
             self.orbitals.columns(0, self.o),
             self.orbitals.columns(self.o, self.v),
@@ -510,17 +557,17 @@ impl<'a> Spinor<'a> {
     }
     /// `G(k)_ia = <a| F1[dD(k)] |i>`: the first-order Fock of the Hermitian change of `k`
     /// (occupied x empty).
-    pub fn first_order(&self, k: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+    pub fn first_order(&self, k: &DMatrix<Complex<R>>) -> Result<DMatrix<Complex<R>>> {
         let (o, v) = (self.o, self.v);
         let (co, cv) = (self.orbitals.columns(0, o), self.orbitals.columns(o, v));
         let (fock, _) = self.first_order_fock(&self.change(k))?;
         Ok((cv.adjoint() * fock * co).transpose())
     }
     /// The four Pauli-channel densities (`4 x points`) of a Hermitian `2m x 2m` matrix.
-    pub(super) fn channel_densities(&self, x: &DMatrix<C64>) -> Result<Buffer<f64>> {
+    pub(super) fn channel_densities(&self, x: &DMatrix<Complex<R>>) -> Result<Buffer<R>> {
         let (integrals, m) = (self.integrals, self.m);
         let n = integrals.grid.index.points();
-        let mut out = integrals.context.allocate::<f64>(product(&[4, n])?)?;
+        let mut out = integrals.context.allocate::<R>(product(&[4, n])?)?;
         for a in 0..4 {
             let channel = noncollinear::component(x, m, a).map(|z| z.re);
             density(
@@ -534,14 +581,14 @@ impl<'a> Spinor<'a> {
         Ok(out)
     }
     /// `sum_a sigma_a x V[w_a]` (`2m x 2m`) of four Pauli-channel local potentials `w`.
-    pub(super) fn local_fock(&self, w: &[f64]) -> Result<DMatrix<C64>> {
+    pub(super) fn local_fock(&self, w: &[R]) -> Result<DMatrix<Complex<R>>> {
         let (integrals, m) = (self.integrals, self.m);
         let n = integrals.grid.index.points();
-        let dv = integrals.grid.index.dv();
-        let matrices: Vec<DMatrix<C64>> = (0..4)
+        let dv = R::constant(integrals.grid.index.dv());
+        let matrices: Vec<DMatrix<Complex<R>>> = (0..4)
             .map(|a| {
                 elements(self.samples.as_slice(), n, m, &w[a * n..(a + 1) * n], dv)
-                    .map(|x| x.map(|y| C64::new(y, 0.)))
+                    .map(|x| x.map(|y| Complex::new(y, R::ZERO)))
             })
             .collect::<Result<_>>()?;
         let mut fock = DMatrix::zeros(2 * m, 2 * m);
@@ -557,7 +604,10 @@ impl<'a> Spinor<'a> {
         } else {
             let co = self.orbitals.columns(0, self.o);
             let d = co * co.adjoint();
-            Ok((1..4).all(|a| noncollinear::component(&d, self.m, a).map(|z| z.re).amax() < 1e-11))
+            Ok((1..4).all(|a| {
+                noncollinear::component(&d, self.m, a).map(|z| z.re).amax()
+                    < per_type::<R>(1e-11, 1e-5)
+            }))
         }
     }
 
@@ -565,24 +615,24 @@ impl<'a> Spinor<'a> {
     /// (`4 x m x m`, complex with zero imaginary part).
     fn meta_channel_matrices(
         &self,
-        meta: &SpinorMeta,
-        v: &[f64],
-        k: &[f64],
-        f: &[f64],
-    ) -> Result<Vec<DMatrix<C64>>> {
+        meta: &SpinorMeta<R>,
+        v: &[R],
+        k: &[R],
+        f: &[R],
+    ) -> Result<Vec<DMatrix<Complex<R>>>> {
         let (n, m, dv_cell) = (
             self.integrals.grid.index.points(),
             self.m,
-            self.integrals.grid.index.dv(),
+            R::constant(self.integrals.grid.index.dv()),
         );
         (0..4)
             .map(|a| {
                 let va = &v[a * n..(a + 1) * n];
                 let ka = &k[a * n..(a + 1) * n];
                 let fa = &f[3 * a * n..3 * (a + 1) * n];
-                if va.iter().all(|&y| y == 0.)
-                    && ka.iter().all(|&y| y == 0.)
-                    && fa.iter().all(|&y| y == 0.)
+                if va.iter().all(|&y| y == R::ZERO)
+                    && ka.iter().all(|&y| y == R::ZERO)
+                    && fa.iter().all(|&y| y == R::ZERO)
                 {
                     Ok(DMatrix::zeros(m, m))
                 } else {
@@ -598,7 +648,7 @@ impl<'a> Spinor<'a> {
                         fa,
                         dv_cell,
                     )
-                    .map(|mat| mat.map(|y| C64::new(y, 0.)))
+                    .map(|mat| mat.map(|y| Complex::new(y, R::ZERO)))
                 }
             })
             .collect()
@@ -607,20 +657,20 @@ impl<'a> Spinor<'a> {
     /// Kinetic and gradient changes `(dtau, dslopes)` of the real Pauli channels of `x`.
     fn meta_field_changes(
         &self,
-        meta: &SpinorMeta,
-        x: &DMatrix<C64>,
-    ) -> Result<(Buffer<f64>, Buffer<f64>)> {
+        meta: &SpinorMeta<R>,
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<(Buffer<R>, Buffer<R>)> {
         let (ctx, n, m) = (
             &self.integrals.context,
             self.integrals.grid.index.points(),
             self.m,
         );
-        let mut dtau = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut dslopes = ctx.allocate::<f64>(product(&[12, n])?)?;
-        let mut scratch_dn = ctx.allocate::<f64>(n)?;
+        let mut dtau = ctx.allocate::<R>(product(&[4, n])?)?;
+        let mut dslopes = ctx.allocate::<R>(product(&[12, n])?)?;
+        let mut scratch_dn = ctx.allocate::<R>(n)?;
         for a in 0..4 {
             let channel = noncollinear::component(x, m, a).map(|z| z.re);
-            if channel.amax() > 0. {
+            if channel.amax() > R::ZERO {
                 super::meta::general_changes(
                     super::meta::MetaBasis {
                         samples: self.samples.as_slice(),
@@ -643,8 +693,8 @@ impl<'a> Spinor<'a> {
     /// kernel's exchange-correlation potential change (`ChannelPotentials`).
     pub(crate) fn first_order_fock(
         &self,
-        x: &DMatrix<C64>,
-    ) -> Result<(DMatrix<C64>, spinor_dft::ChannelPotentials)> {
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<(DMatrix<Complex<R>>, spinor_dft::ChannelPotentials<R>)> {
         let (integrals, m) = (self.integrals, self.m);
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
@@ -652,9 +702,9 @@ impl<'a> Spinor<'a> {
             // Two-component Hartree-Fock: the Coulomb and exchange of the pair factors.
             return match &self.exchange {
                 Some(Exchange::HartreeFock(eri)) => Ok((
-                    pair_terms(eri, m, x, 1., true),
+                    pair_terms(eri, m, x, R::ONE, true),
                     spinor_dft::ChannelPotentials {
-                        v: ctx.allocate::<f64>(0)?,
+                        v: ctx.allocate::<R>(0)?,
                         meta: None,
                     },
                 )),
@@ -670,10 +720,10 @@ impl<'a> Spinor<'a> {
             .ok_or_else(|| invalid("missing spinor Poisson solver"))?
             .try_borrow_mut()
             .map_err(|_| invalid("spinor Poisson solver is already borrowed"))?;
-        let mut source = ctx.allocate::<C64>(n)?;
-        let mut hartree = ctx.allocate::<C64>(n)?;
+        let mut source = ctx.allocate::<Complex<R>>(n)?;
+        let mut hartree = ctx.allocate::<Complex<R>>(n)?;
         for k in 0..n {
-            source.as_mut_slice()[k] = C64::new(delta.as_slice()[k], 0.);
+            source.as_mut_slice()[k] = Complex::new(delta.as_slice()[k], R::ZERO);
         }
         poisson.solve_into(source.as_slice(), hartree.as_mut_slice())?;
         let (mut fock, xc) = if let Some(meta) = self.meta.as_ref() {
@@ -699,11 +749,11 @@ impl<'a> Spinor<'a> {
                 dk.as_slice(),
                 dflux.as_slice(),
             )?;
-            let imag_channels: Vec<DMatrix<f64>> = (0..4)
+            let imag_channels: Vec<DMatrix<R>> = (0..4)
                 .map(|a| noncollinear::component(x, m, a).map(|z| z.im))
                 .collect();
-            if imag_channels.iter().any(|c| c.amax() > 0.) {
-                let mut currents = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+            if imag_channels.iter().any(|c| c.amax() > R::ZERO) {
+                let mut currents = ctx.allocate::<R>(product(&[4, 3, n])?)?;
                 for a in 0..4 {
                     super::meta::current(
                         self.samples.as_slice(),
@@ -717,26 +767,27 @@ impl<'a> Spinor<'a> {
                 let j = currents.as_slice();
                 let fields = meta.fields.as_slice();
                 let vt = meta.v_tau.as_slice();
-                let mut all_fields = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+                let mut all_fields = ctx.allocate::<R>(product(&[4, 3, n])?)?;
                 for pt in 0..n {
                     let n_pauli = [
-                        fields[pt].max(0.),
+                        RealField::max(fields[pt], R::ZERO),
                         fields[n + pt],
                         fields[2 * n + pt],
                         fields[3 * n + pt],
                     ];
-                    let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                    let u: [[R; 3]; 4] = std::array::from_fn(|c| {
                         std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
                     });
                     let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
                     let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
                     for a in 0..4 {
                         for axis in 0..3 {
-                            all_fields.as_mut_slice()[(3 * a + axis) * n + pt] = 0.5 * w[a][axis];
+                            all_fields.as_mut_slice()[(3 * a + axis) * n + pt] =
+                                R::constant(0.5) * w[a][axis];
                         }
                     }
                 }
-                let dv_cell = integrals.grid.index.dv();
+                let dv_cell = R::constant(integrals.grid.index.dv());
                 for a in 0..4 {
                     let f_im = super::meta::current_fock(
                         self.samples.as_slice(),
@@ -746,7 +797,7 @@ impl<'a> Spinor<'a> {
                         &all_fields.as_slice()[3 * a * n..3 * (a + 1) * n],
                         dv_cell,
                     )?;
-                    matrices[a] += f_im.map(|y| C64::new(0., y));
+                    matrices[a] += f_im.map(|y| Complex::new(R::ZERO, y));
                 }
             }
             let mut fock = DMatrix::zeros(2 * m, 2 * m);
@@ -763,7 +814,7 @@ impl<'a> Spinor<'a> {
                 .kernel
                 .as_ref()
                 .ok_or_else(|| invalid("missing semilocal spinor kernel"))?;
-            let mut xc = ctx.allocate::<f64>(product(&[4, n])?)?;
+            let mut xc = ctx.allocate::<R>(product(&[4, n])?)?;
             let mut scratch = kernel.scratch(ctx)?;
             kernel.apply(
                 ctx,
@@ -781,14 +832,17 @@ impl<'a> Spinor<'a> {
                 spinor_dft::ChannelPotentials { v: xc, meta: None },
             )
         };
-        // The compensation pairs see the charge: `w_k tr[B_k D_0]`.
+        // The compensation pairs see the charge: `w_k tr[B_k D_0]`. The pair factors are held
+        // in float64 (`PawKohnSham::pairs`), so their term is taken there and rounded once, as
+        // the SCF takes it.
         if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
-            let charge = noncollinear::component(x, m, 0).map(|z| z.re);
+            let charge = noncollinear::component(x, m, 0).map(|z| z.re.report());
             let mut pairs = DMatrix::<C64>::zeros(m, m);
             for (w, b) in paw.pairs.iter() {
                 let weight = w * b.dot(&charge);
                 b.add_scaled(&mut pairs, C64::new(weight, 0.));
             }
+            let pairs = pairs.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)));
             noncollinear::assemble_into(&mut fock, &[pairs], m);
         }
         if let Some(Exchange::Screened {
@@ -799,7 +853,7 @@ impl<'a> Spinor<'a> {
         {
             fock += pair_terms(eri, m, x, *fraction, false);
             if let Some(spheres) = spheres {
-                fock -= self.sphere_change(spheres, x)? * C64::new(*fraction, 0.);
+                fock -= self.sphere_change(spheres, x)? * Complex::new(*fraction, R::ZERO);
             }
         }
         if let Some(hub) = integrals
@@ -818,8 +872,8 @@ impl<'a> Spinor<'a> {
     /// spin-current curvature `tau2 = -Delta tau` and its density derivative `delta_v`.
     pub(super) fn second_order_fock(
         &self,
-        t: &DMatrix<C64>,
-    ) -> Result<(DMatrix<C64>, spinor_dft::ChannelPotentials)> {
+        t: &DMatrix<Complex<R>>,
+    ) -> Result<(DMatrix<Complex<R>>, spinor_dft::ChannelPotentials<R>)> {
         let (integrals, m) = (self.integrals, self.m);
         let (ctx, grid, n) = (
             &integrals.context,
@@ -829,15 +883,15 @@ impl<'a> Spinor<'a> {
         if let Some(meta) = self.meta.as_ref() {
             let delta = self.channel_densities(t)?;
             let (dtau, dslopes) = self.meta_field_changes(meta, t)?;
-            let mut tau2 = ctx.allocate::<f64>(product(&[4, n])?)?;
-            let mut delta_v = ctx.allocate::<f64>(product(&[4, n])?)?;
-            let imag_channels: Vec<DMatrix<f64>> = (0..4)
+            let mut tau2 = ctx.allocate::<R>(product(&[4, n])?)?;
+            let mut delta_v = ctx.allocate::<R>(product(&[4, n])?)?;
+            let imag_channels: Vec<DMatrix<R>> = (0..4)
                 .map(|a| noncollinear::component(t, m, a).map(|z| z.im))
                 .collect();
-            if imag_channels.iter().any(|c| c.amax() > 0.) {
-                let mut currents = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+            if imag_channels.iter().any(|c| c.amax() > R::ZERO) {
+                let mut currents = ctx.allocate::<R>(product(&[4, 3, n])?)?;
                 for a in 0..4 {
-                    if imag_channels[a].amax() > 0. {
+                    if imag_channels[a].amax() > R::ZERO {
                         super::meta::current(
                             self.samples.as_slice(),
                             meta.grad_samples.as_slice(),
@@ -853,12 +907,12 @@ impl<'a> Spinor<'a> {
                 let vt = meta.v_tau.as_slice();
                 for pt in 0..n {
                     let n_pauli = [
-                        fields[pt].max(0.),
+                        RealField::max(fields[pt], R::ZERO),
                         fields[n + pt],
                         fields[2 * n + pt],
                         fields[3 * n + pt],
                     ];
-                    let u: [[f64; 3]; 4] = std::array::from_fn(|c| {
+                    let u: [[R; 3]; 4] = std::array::from_fn(|c| {
                         std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
                     });
                     let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
@@ -878,7 +932,7 @@ impl<'a> Spinor<'a> {
                 dslopes.as_slice(),
                 tau2.as_slice(),
             )?;
-            for (v, dv) in sec_v.as_mut_slice().iter_mut().zip(delta_v.as_slice()) {
+            for (v, &dv) in sec_v.as_mut_slice().iter_mut().zip(delta_v.as_slice()) {
                 *v += dv;
             }
             let matrices = self.meta_channel_matrices(
@@ -910,21 +964,21 @@ impl<'a> Spinor<'a> {
     /// `1/4 tr(t F_curr[t]) = -1/2 sum_a int v_{tau,a} Delta tau_a` through the basis gradients
     /// inside `j_a[t]` at fixed ground-state weights: `None` without a meta-GGA or when `Im(t_a)`
     /// vanishes.
-    pub(super) fn current_force(&self, t: &DMatrix<C64>) -> Result<Option<Vec<f64>>> {
+    pub(super) fn current_force(&self, t: &DMatrix<Complex<R>>) -> Result<Option<Vec<R>>> {
         let Some(meta) = self.meta.as_ref() else {
             return Ok(None);
         };
         let (integrals, m) = (self.integrals, self.m);
         let (ctx, n) = (&integrals.context, integrals.grid.index.points());
-        let imag_channels: Vec<DMatrix<f64>> = (0..4)
+        let imag_channels: Vec<DMatrix<R>> = (0..4)
             .map(|a| noncollinear::component(t, m, a).map(|z| z.im))
             .collect();
-        if imag_channels.iter().all(|c| c.amax() == 0.) {
+        if imag_channels.iter().all(|c| c.amax() == R::ZERO) {
             return Ok(None);
         }
-        let mut currents = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+        let mut currents = ctx.allocate::<R>(product(&[4, 3, n])?)?;
         for a in 0..4 {
-            if imag_channels[a].amax() > 0. {
+            if imag_channels[a].amax() > R::ZERO {
                 super::meta::current(
                     self.samples.as_slice(),
                     meta.grad_samples.as_slice(),
@@ -938,30 +992,31 @@ impl<'a> Spinor<'a> {
         let j = currents.as_slice();
         let fields = meta.fields.as_slice();
         let vt = meta.v_tau.as_slice();
-        let mut u_fields = ctx.allocate::<f64>(product(&[4, 3, n])?)?;
+        let mut u_fields = ctx.allocate::<R>(product(&[4, 3, n])?)?;
         for pt in 0..n {
             let n_pauli = [
-                fields[pt].max(0.),
+                RealField::max(fields[pt], R::ZERO),
                 fields[n + pt],
                 fields[2 * n + pt],
                 fields[3 * n + pt],
             ];
-            let u: [[f64; 3]; 4] =
+            let u: [[R; 3]; 4] =
                 std::array::from_fn(|c| std::array::from_fn(|axis| j[(3 * c + axis) * n + pt]));
             let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
             let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
             for a in 0..4 {
                 for axis in 0..3 {
-                    u_fields.as_mut_slice()[(3 * a + axis) * n + pt] = -0.5 * w[a][axis];
+                    u_fields.as_mut_slice()[(3 * a + axis) * n + pt] =
+                        R::constant(-0.5) * w[a][axis];
                 }
             }
         }
-        let lowdin_orbitals: Vec<Vec<f64>> = (0..m)
+        let lowdin_orbitals: Vec<Vec<R>> = (0..m)
             .map(|p| integrals.lowdin.column(p).iter().copied().collect())
             .collect();
-        let mut total = vec![0.; 3 * integrals.geometry.numbers().len()];
+        let mut total = vec![R::ZERO; 3 * integrals.geometry.numbers().len()];
         for a in 0..4 {
-            if imag_channels[a].amax() == 0. {
+            if imag_channels[a].amax() == R::ZERO {
                 continue;
             }
             let actions = super::meta::current_actions(
@@ -987,11 +1042,13 @@ impl<'a> Spinor<'a> {
     fn sphere_change(
         &self,
         kernels: &crate::paw::SphereKernels,
-        x: &DMatrix<C64>,
-    ) -> Result<DMatrix<C64>> {
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
+        // The spheres' polarization kernel is held in float64 (as the collinear response's):
+        // the change is read there and the result rounded once.
         let m = self.m;
         let c: Vec<DMatrix<f64>> = (0..4)
-            .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
+            .map(|a| noncollinear::component(x, m, a).map(|z| z.re.report()))
             .collect();
         let half = |matrix: &DMatrix<f64>| matrix * 0.5;
         let [up, down] =
@@ -1007,19 +1064,19 @@ impl<'a> Spinor<'a> {
             channels[a] = half(&(&up - &down));
         }
         let mut out = DMatrix::zeros(2 * m, 2 * m);
-        let complex: Vec<DMatrix<C64>> = channels
+        let complex: Vec<DMatrix<Complex<R>>> = channels
             .iter()
-            .map(|v| v.map(|y| C64::new(y, 0.)))
+            .map(|v| v.map(|y| Complex::new(R::constant(y), R::ZERO)))
             .collect();
         noncollinear::assemble_into(&mut out, &complex, m);
         Ok(out)
     }
     /// `Delta k + G(k)` (`plus`) or `Delta k - i G(i k)` on the columns of `block`.
     /// `A + B`, `A - B` or `A` (`plus`, `minus`, both) on the columns of `block`, on the
-    /// complement of the spin-rotation zero modes `N`, which it lifts to [`ROTATION_SHIFT`]. `N`
+    /// complement of the spin-rotation zero modes `N`, which it lifts to its `shift`. `N`
     /// is the null space of `A + B` (the Z-vector's operator), and `i N` that of `A - B`; `A - B`
     /// and `A` are deflated only where `i N = N` (`closed`), their null space then.
-    fn paired(&self, block: &DMatrix<f64>, plus: bool, minus: bool) -> Result<DMatrix<f64>> {
+    fn paired(&self, block: &DMatrix<R>, plus: bool, minus: bool) -> Result<DMatrix<R>> {
         if self.rotations.is_empty() || (minus && !self.closed) {
             return self.bare(block, plus, minus);
         }
@@ -1031,27 +1088,27 @@ impl<'a> Spinor<'a> {
         for (mut c, x) in out.column_iter_mut().zip(block.column_iter()) {
             project(&self.rotations, c.as_mut_slice());
             for n in &self.rotations {
-                let share: f64 = n.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                let share: R = n.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
                 c.iter_mut()
                     .zip(n)
-                    .for_each(|(y, a)| *y += ROTATION_SHIFT * share * a);
+                    .for_each(|(y, &a)| *y += self.shift * share * a);
             }
         }
         Ok(out)
     }
     /// The operator of [`Self::paired`] without the deflation.
-    fn bare(&self, block: &DMatrix<f64>, plus: bool, minus: bool) -> Result<DMatrix<f64>> {
+    fn bare(&self, block: &DMatrix<R>, plus: bool, minus: bool) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(block.nrows(), block.ncols());
         for c in 0..block.ncols() {
-            let column: Vec<f64> = block.column(c).iter().copied().collect();
+            let column: Vec<R> = block.column(c).iter().copied().collect();
             let k = self.amplitudes(&column);
             let mut total = k.zip_map(&self.amplitudes(&self.delta), |x, d| x * d.re);
-            let weight = if plus && minus { 0.5 } else { 1. };
+            let weight = R::constant(if plus && minus { 0.5 } else { 1. });
             if plus {
-                total += self.first_order(&k)? * C64::new(weight, 0.);
+                total += self.first_order(&k)? * Complex::new(weight, R::ZERO);
             }
             if minus {
-                let i = C64::i();
+                let i = Complex::<R>::i();
                 total -= self.first_order(&(&k * i))? * (i * weight);
             }
             out.set_column(c, &nalgebra::DVector::from_vec(self.column(&total)));
@@ -1060,20 +1117,20 @@ impl<'a> Spinor<'a> {
     }
 }
 
-impl Operator for Spinor<'_> {
+impl<R: MolecularReal> Operator<R> for Spinor<'_, R> {
     fn dimension(&self) -> usize {
         2 * self.o * self.v
     }
-    fn delta(&self) -> &[f64] {
+    fn delta(&self) -> &[R] {
         &self.delta
     }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.paired(block, true, false)
     }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.paired(block, false, true)
     }
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         self.paired(block, true, true)
     }
     fn spin(&self) -> Spin {
@@ -1082,7 +1139,13 @@ impl Operator for Spinor<'_> {
 }
 
 /// `n(r) = sum_pq x_pq phi_p(r) phi_q(r)` of a real symmetric matrix of the orthonormal functions.
-fn density(samples: &[f64], n: usize, m: usize, x: &DMatrix<f64>, out: &mut [f64]) -> Result<()> {
+fn density<R: MolecularReal>(
+    samples: &[R],
+    n: usize,
+    m: usize,
+    x: &DMatrix<R>,
+    out: &mut [R],
+) -> Result<()> {
     if x.shape() != (m, m) || out.len() != n {
         return Err(invalid("a spinor channel does not match the grid"));
     }
@@ -1091,14 +1154,20 @@ fn density(samples: &[f64], n: usize, m: usize, x: &DMatrix<f64>, out: &mut [f64
         let phi = view(samples, start, count, m, n);
         let px = phi * x;
         for i in 0..count {
-            out[start + i] = (0..m).map(|q| px[(i, q)] * phi[(i, q)]).sum::<f64>();
+            out[start + i] = (0..m).map(|q| px[(i, q)] * phi[(i, q)]).sum::<R>();
         }
     }
     Ok(())
 }
 
 /// `sum_r phi_p(r) w(r) phi_q(r) dv` of a local potential.
-fn elements(samples: &[f64], n: usize, m: usize, w: &[f64], dv: f64) -> Result<DMatrix<f64>> {
+fn elements<R: MolecularReal>(
+    samples: &[R],
+    n: usize,
+    m: usize,
+    w: &[R],
+    dv: R,
+) -> Result<DMatrix<R>> {
     let mut out = DMatrix::zeros(m, m);
     for start in (0..n).step_by(BLOCK) {
         let count = BLOCK.min(n - start);
@@ -1121,7 +1190,10 @@ pub const DENSE_CASIDA: usize = 3000;
 /// dropped. The matrices are those of the undeflated operator, whose residual is reported. The
 /// excited-state gradient reads these roots as it reads Davidson's (its Z-vector deflates `N`
 /// from `A + B` alone).
-fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, usize)> {
+fn dense_casida<R: MolecularReal>(
+    op: &Spinor<'_, R>,
+    request: &Request,
+) -> Result<(super::Solved<R>, usize)> {
     use super::Operator;
     let n = op.dimension();
     if n > DENSE_CASIDA {
@@ -1131,8 +1203,8 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
         )));
     }
     let _memory = op.integrals.context.reserve(product(&[n, n, 8, 8])?)?;
-    let identity = DMatrix::<f64>::identity(n, n);
-    let symmetric = |m: DMatrix<f64>| (&m + m.transpose()) * 0.5;
+    let identity = DMatrix::<R>::identity(n, n);
+    let symmetric = |m: DMatrix<R>| (&m + m.transpose()) * R::constant(0.5);
     let sum = symmetric(op.bare(&identity, true, false)?);
     let difference = symmetric(op.bare(&identity, false, true)?);
     let mut complement = identity.clone();
@@ -1141,10 +1213,10 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
         complement -= &v * v.transpose();
     }
     let (weights, vectors) = real_eigen(complement)?;
-    let kept: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.5).collect();
+    let kept: Vec<usize> = (0..n).filter(|&i| weights[i] > R::constant(0.5)).collect();
     let q = DMatrix::from_fn(n, kept.len(), |r, c| vectors[(r, kept[c])]);
     let (curvatures, frame) = real_eigen(q.transpose() * &sum * &q)?;
-    if let Some(low) = curvatures.iter().copied().find(|c| *c <= 0.) {
+    if let Some(low) = curvatures.iter().copied().find(|c| *c <= R::ZERO) {
         return Err(invalid(format!(
             "the spinor Casida problem has no real root: A + B is not positive off the spin \
              turns (eigenvalue {low:.3e}); the reference is unstable in this symmetry; {}",
@@ -1158,11 +1230,11 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
         ))
         * frame.transpose();
     let (squares, modes) = real_eigen(&root * (q.transpose() * &difference * &q) * &root)?;
-    let largest = squares.iter().copied().fold(0f64, f64::max);
+    let largest = squares.iter().copied().fold(R::ZERO, RealField::max);
     if let Some(low) = squares
         .iter()
         .copied()
-        .find(|w| *w < -ZERO_SQUARE * largest)
+        .find(|w| *w < -zero_square::<R>() * largest)
     {
         return Err(invalid(format!(
             "the spinor Casida problem has no real root (omega^2 = {low:.3e} Ha^2); the reference \
@@ -1171,7 +1243,7 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
         )));
     }
     let physical: Vec<usize> = (0..squares.len())
-        .filter(|&i| squares[i] > ZERO_SQUARE * largest)
+        .filter(|&i| squares[i] > zero_square::<R>() * largest)
         .collect();
     // The roots left at zero are the partners of the turns: at most one per turn.
     if squares.len() - physical.len() > op.rotations.len() {
@@ -1199,7 +1271,9 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
     }
     let roots = request.num_states.min(values.len());
     let mut count = roots;
-    while count < values.len() && values[count] - values[count - 1] < super::DEGENERATE_ROOTS {
+    while count < values.len()
+        && values[count] - values[count - 1] < R::constant(super::DEGENERATE_ROOTS)
+    {
         count += 1;
     }
     let take = (count + 1).min(values.len());
@@ -1222,6 +1296,12 @@ fn dense_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, us
 /// partners sit at round-off).
 const ZERO_SQUARE: f64 = 1e-10;
 
+/// [`ZERO_SQUARE`] in the real type `R` (the partners' round-off at float32 is near `1e-7` of the
+/// largest square).
+fn zero_square<R: MolecularReal>() -> R {
+    per_type(ZERO_SQUARE, 1e-6)
+}
+
 /// [`dense_casida`] on a growing subspace, for a basis above [`DENSE_CASIDA`] amplitudes. The
 /// subspace `V` (orthonormal) stays in the complement of the spin turns `N`, where the problem is
 /// `K L t = omega^2 t` with `K` and `L` the restrictions of `A + B` and `A - B`: on `V` it is the
@@ -1231,7 +1311,10 @@ const ZERO_SQUARE: f64 = 1e-10;
 /// corrections grow `V`. At convergence `X - Y = t` and `X + Y = (A - B) t / omega` on the whole
 /// operator, scaled so that `(X + Y) . (X - Y) = 1`, as the dense solve returns them; the
 /// reported residual is the subspace one.
-fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved, usize)> {
+fn subspace_casida<R: MolecularReal>(
+    op: &Spinor<'_, R>,
+    request: &Request,
+) -> Result<(super::Solved<R>, usize)> {
     use super::Operator;
     use nalgebra::DVector;
     let n = op.dimension();
@@ -1241,17 +1324,19 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
         return Err(invalid("the spinor Casida problem has no room for a root"));
     }
     let diagonal = op.delta();
-    let largest_gap = diagonal.iter().fold(0f64, |a, d| a.max(d.abs()));
-    let zero = ZERO_SQUARE * largest_gap * largest_gap;
+    let largest_gap = diagonal
+        .iter()
+        .fold(R::ZERO, |a, d| RealField::max(a, d.mag()));
+    let zero = zero_square::<R>() * largest_gap * largest_gap;
     let limit = (8 * track).max(64).min(free);
-    let out_of_turns = |x: &mut DVector<f64>| project(&op.rotations, x.as_mut_slice());
+    let out_of_turns = |x: &mut DVector<R>| project(&op.rotations, x.as_mut_slice());
     // Orthonormal columns appended to `basis` (twice orthogonalized, out of `N`).
-    let grow = |basis: &mut Vec<DVector<f64>>, candidates: Vec<DVector<f64>>| -> usize {
+    let grow = |basis: &mut Vec<DVector<R>>, candidates: Vec<DVector<R>>| -> usize {
         let before = basis.len();
         for mut t in candidates {
             out_of_turns(&mut t);
             let norm = t.norm();
-            if !(norm > 0.) || !norm.is_finite() {
+            if !(norm > R::ZERO) || !norm.is_finite_value() {
                 continue;
             }
             t /= norm;
@@ -1263,24 +1348,24 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
                 out_of_turns(&mut t);
             }
             let remaining = t.norm();
-            if remaining > 1e-8 {
+            if remaining > per_type::<R>(1e-8, 1e-4) {
                 basis.push(t / remaining);
             }
         }
         basis.len() - before
     };
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| diagonal[a].total_cmp(&diagonal[b]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| diagonal[a].total_order(diagonal[b]).then(a.cmp(&b)));
     let mut basis = Vec::new();
     grow(
         &mut basis,
         order
             .iter()
             .take((2 * track).max(track + 4).min(n))
-            .map(|&i| DVector::from_fn(n, |r, _| if r == i { 1. } else { 0. }))
+            .map(|&i| DVector::from_fn(n, |r, _| if r == i { R::ONE } else { R::ZERO }))
             .collect(),
     );
-    let apply = |columns: &[DVector<f64>], plus: bool| -> Result<Vec<DVector<f64>>> {
+    let apply = |columns: &[DVector<R>], plus: bool| -> Result<Vec<DVector<R>>> {
         let block = DMatrix::from_columns(columns);
         let out = op.bare(&block, plus, !plus)?;
         Ok(out.column_iter().map(|c| c.into_owned()).collect())
@@ -1288,7 +1373,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
     let mut sums = apply(&basis, true)?;
     let mut differences = apply(&basis, false)?;
     let mut applications = 2 * basis.len();
-    let symmetric = |m: DMatrix<f64>| (&m + m.transpose()) * 0.5;
+    let symmetric = |m: DMatrix<R>| (&m + m.transpose()) * R::constant(0.5);
     let mut iterations = 0;
     loop {
         iterations += 1;
@@ -1298,7 +1383,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
             DMatrix::from_columns(&differences),
         );
         let (curvatures, frame) = real_eigen(symmetric(v.transpose() * &sv))?;
-        if let Some(low) = curvatures.iter().copied().find(|c| *c <= 0.) {
+        if let Some(low) = curvatures.iter().copied().find(|c| *c <= R::ZERO) {
             return Err(invalid(format!(
                 "the spinor Casida problem has no real root: A + B is not positive off the spin \
                  turns (eigenvalue {low:.3e}); the reference is unstable in this symmetry; {}",
@@ -1340,12 +1425,12 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
             out_of_turns(&mut r1);
             out_of_turns(&mut r2);
             let norm = (r1.norm_squared() + r2.norm_squared()).sqrt();
-            if norm > request.tolerance {
-                let shifted = |r: &DVector<f64>| {
+            if norm > R::constant(request.tolerance) {
+                let shifted = |r: &DVector<R>| {
                     DVector::from_fn(n, |k, _| {
                         let d = diagonal[k] - omega;
-                        r[k] / if d.abs() < 1e-8 {
-                            1e-8f64.copysign(d)
+                        r[k] / if d.mag() < R::constant(1e-8) {
+                            R::constant(1e-8).copy_sign(d)
                         } else {
                             d
                         }
@@ -1362,7 +1447,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
         let done = corrections.is_empty() && physical.len() == track;
         if done || whole || iterations >= request.max_iterations {
             if !(done || whole) {
-                let worst = residuals.iter().copied().fold(0., f64::max);
+                let worst = residuals.iter().copied().fold(R::ZERO, RealField::max);
                 return Err(mandacaru_math::Error::Kernel(format!(
                     "the spinor Casida solver did not converge in {iterations} iterations \
                      (largest residual {worst:.2e} above the tolerance {:.1e}); raise \
@@ -1383,7 +1468,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
             let roots = (request.num_states).min(values.len());
             let mut count = roots;
             while count < values.len()
-                && values[count] - values[count - 1] < super::DEGENERATE_ROOTS
+                && values[count] - values[count - 1] < R::constant(super::DEGENERATE_ROOTS)
             {
                 count += 1;
             }
@@ -1404,7 +1489,7 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
         }
         if basis.len() + corrections.len() > limit {
             // Collapse onto the current Ritz pairs.
-            let kept: Vec<DVector<f64>> = pairs
+            let kept: Vec<DVector<R>> = pairs
                 .iter()
                 .flat_map(|(ct, cs)| [&v * ct, &v * cs])
                 .collect();
@@ -1433,11 +1518,11 @@ fn subspace_casida(op: &Spinor<'_>, request: &Request) -> Result<(super::Solved,
 /// below [`DENSE_CASIDA`] amplitudes: the roots (Hartree; each state twice, `k` and `i k`), the
 /// subspace residuals and the iterations.
 #[doc(hidden)]
-pub fn subspace_casida_roots(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub fn subspace_casida_roots<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+) -> Result<(Vec<R>, Vec<R>, usize)> {
     let operator = Spinor::new(integrals, reference)?;
     let mut doubled = request.clone();
     doubled.num_states = 2 * request.num_states;
@@ -1448,11 +1533,11 @@ pub fn subspace_casida_roots(
 /// The lowest `request.num_states` excitations of the spinor reference `reference` (Tamm-Dancoff or
 /// Casida; the adiabatic kernel of LDA, PBE, HSE06 or Hartree-Fock), completed to whole groups of
 /// equal roots.
-pub(super) fn spinor_excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+pub(super) fn spinor_excitations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<Excitations> {
+) -> Result<Excitations<R>> {
     if request.coupling != Kernel::Adiabatic {
         return Err(invalid(
             "the spinor response follows the adiabatic kernel (kernel='adiabatic')",
@@ -1498,28 +1583,36 @@ pub(super) fn spinor_excitations(
         operator.orbitals.columns(0, o),
         operator.orbitals.columns(o, v),
     );
-    let spinor = |matrices: [DMatrix<f64>; 3]| -> [DMatrix<C64>; 3] {
+    let spinor = |matrices: [DMatrix<R>; 3]| -> [DMatrix<Complex<R>>; 3] {
         matrices.map(|r| {
             let mut out = DMatrix::zeros(2 * m, 2 * m);
-            noncollinear::assemble_into(&mut out, &[r.map(|x| C64::new(x, 0.))], m);
+            noncollinear::assemble_into(&mut out, &[r.map(|x| Complex::new(x, R::ZERO))], m);
             co.adjoint() * out * cv
         })
     };
     let dipoles = spinor(position_integrals(integrals, [0.; 3])?);
     let gradients = spinor(gradient_integrals(integrals)?);
     // `sum_ia w_ia X_ia +- conj(sum_ia w_ia Y_ia)`.
-    let moment =
-        |w: &[DMatrix<C64>; 3], x: &DMatrix<C64>, y: &DMatrix<C64>, sign: f64| -> [C64; 3] {
-            std::array::from_fn(|axis| {
-                let (wx, wy) = (
-                    w[axis].zip_fold(x, C64::new(0., 0.), |acc, a, b| acc + a * b),
-                    w[axis].zip_fold(y, C64::new(0., 0.), |acc, a, b| acc + a * b),
-                );
-                wx + wy.conj() * sign
-            })
-        };
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let moment = |w: &[DMatrix<Complex<R>>; 3],
+                  x: &DMatrix<Complex<R>>,
+                  y: &DMatrix<Complex<R>>,
+                  sign: R|
+     -> [Complex<R>; 3] {
+        std::array::from_fn(|axis| {
+            let (wx, wy) = (
+                w[axis].zip_fold(x, zero, |acc, a, b| acc + a * b),
+                w[axis].zip_fold(y, zero, |acc, a, b| acc + a * b),
+            );
+            wx + wy.conj() * sign
+        })
+    };
     let mut lowdin = DMatrix::zeros(2 * m, 2 * m);
-    noncollinear::assemble_into(&mut lowdin, &[integrals.lowdin.map(|x| C64::new(x, 0.))], m);
+    noncollinear::assemble_into(
+        &mut lowdin,
+        &[integrals.lowdin.map(|x| Complex::new(x, R::ZERO))],
+        m,
+    );
     let mut spinors = Spinors {
         transition_dipoles: vec![],
         transition_velocities: vec![],
@@ -1564,19 +1657,18 @@ pub(super) fn spinor_excitations(
         spinor: None,
     };
     // The states of the group of equal roots being read, `h`-orthonormal.
-    let mut group: Vec<(DMatrix<C64>, DMatrix<C64>)> = vec![];
-    let half = C64::new(0.5, 0.);
+    let mut group: Vec<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)> = vec![];
+    let half = Complex::new(R::constant(0.5), R::ZERO);
     for j in 0..count {
         let omega = solved.values[j];
-        let column =
-            |matrix: &DMatrix<f64>| -> Vec<f64> { matrix.column(j).iter().copied().collect() };
+        let column = |matrix: &DMatrix<R>| -> Vec<R> { matrix.column(j).iter().copied().collect() };
         let (p, q) = (
             operator.amplitudes(&column(&solved.plus)),
             operator.amplitudes(&column(&solved.minus)),
         );
         // A group of equal roots, chained as `roots` completes them: a root of another value is
         // already `h`-orthogonal to the group, so a wide group only costs projections.
-        if j == 0 || omega - solved.values[j - 1] >= super::DEGENERATE_ROOTS {
+        if j == 0 || omega - solved.values[j - 1] >= R::constant(super::DEGENERATE_ROOTS) {
             group.clear();
         }
         let (mut x, mut y) = ((&p + &q) * half, (&p - &q) * half);
@@ -1588,20 +1680,20 @@ pub(super) fn spinor_excitations(
         let norm = x.norm_squared() - y.norm_squared();
         // `h(s, s) = P . Q = 1` for a root; a partner (or a combination of the group's states)
         // leaves nothing.
-        if norm < 1e-6 {
+        if norm < per_type::<R>(1e-6, 1e-3) {
             continue;
         }
-        let scale = C64::new(norm.sqrt().recip(), 0.);
+        let scale = Complex::new(norm.sqrt().recip(), R::ZERO);
         let (x, y) = (x * scale, y * scale);
-        let mu = moment(&dipoles, &x, &y, 1.);
-        let velocity = moment(&gradients, &x, &y, -1.);
+        let mu = moment(&dipoles, &x, &y, R::ONE);
+        let velocity = moment(&gradients, &x, &y, -R::ONE);
         let (plus, minus) = (&x + &y, &x - &y);
         out.energies.push(omega);
         out.oscillator_strengths
-            .push(2. / 3. * omega * mu.iter().map(|z| z.norm_sqr()).sum::<f64>());
+            .push(R::constant(2. / 3.) * omega * mu.iter().map(|z| z.norm_sqr()).sum::<R>());
         out.velocity_oscillator_strengths
-            .push(2. / 3. * velocity.iter().map(|z| z.norm_sqr()).sum::<f64>() / omega);
-        let mut transitions: Vec<Transition> = (0..o)
+            .push(R::constant(2. / 3.) * velocity.iter().map(|z| z.norm_sqr()).sum::<R>() / omega);
+        let mut transitions: Vec<Transition<R>> = (0..o)
             .flat_map(|i| (0..v).map(move |a| (i, a)))
             .map(|(i, a)| Transition {
                 channel: 0,
@@ -1613,9 +1705,10 @@ pub(super) fn spinor_excitations(
         properties::keep_dominant(&mut transitions);
         out.transitions.push(transitions);
         let (values, _) = eigen(&plus * plus.adjoint())?;
-        let total: f64 = values.iter().map(|w| w.max(0.)).sum();
+        let positive = |w: R| RealField::max(w, R::ZERO);
+        let total: R = values.iter().map(|&w| positive(w)).sum();
         out.nto_weights
-            .push(values.iter().rev().map(|w| w.max(0.) / total).collect());
+            .push(values.iter().rev().map(|&w| positive(w) / total).collect());
         out.residuals.push(solved.residuals[j]);
         spinors.transition_dipoles.push(mu);
         spinors.transition_velocities.push(velocity);
@@ -1623,7 +1716,18 @@ pub(super) fn spinor_excitations(
         spinors.plus.push(plus);
         spinors.minus.push(minus);
     }
-    if 2 * out.energies.len() != count {
+    // Each state is two real roots (its amplitude and `i` times it). At float32 a state whose
+    // symmetry keeps it out of the starting subspace is reached from rounding, and Davidson may
+    // converge one of its two roots only: the root still is the whole state (its partner is the
+    // same state times `i`, an exact root with the same residual), which the projection above
+    // keeps once. A float32 tilted-moment PBE H2+ found 7 real roots, the lowest state's partner
+    // missing, for 4 states. What is never a solve is more real roots than the states hold.
+    let paired = if R::TOLERANCE_UNIT > R::ZERO {
+        2 * out.energies.len() >= count
+    } else {
+        2 * out.energies.len() == count
+    };
+    if !paired {
         return Err(mandacaru_math::Error::Kernel(format!(
             "{count} real roots of the spinor response gave {} states, not {}: a root and its \
              partner were not both found; tighten the tolerance",

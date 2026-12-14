@@ -200,11 +200,11 @@ fn co_c_k_edge_hch1s_pi_star_and_dscf_alignment() {
             absorbing_atom: 0,
             core_hole: CoreHole::parse("hch1s").unwrap(),
             energies_ha,
-            broadening: Broadening::GpawRamp {
+            broadening: Broadening::LorentzianRamp {
                 fwhm_0: 0.5 / HA_TO_EV,
                 fwhm_max: 3.0 / HA_TO_EV,
-                e_onset: dscf_onset_ha + 5.0 / HA_TO_EV,
-                e_ramp_end: dscf_onset_ha + 15.0 / HA_TO_EV,
+                e_onset: Some(dscf_onset_ha + 5.0 / HA_TO_EV),
+                e_ramp_end: Some(dscf_onset_ha + 15.0 / HA_TO_EV),
             },
             dscf_onset_ha: Some(dscf_onset_ha),
             polarization: Some([1.0, 0.0, 0.0]),
@@ -237,6 +237,170 @@ fn co_c_k_edge_hch1s_pi_star_and_dscf_alignment() {
         .contains("energy_ev,sigma_x,sigma_y,sigma_z,sigma_iso"));
     assert!(res.sticks_csv().contains("osc_iso"));
     assert!(res.to_json().unwrap().contains("sigma_iso"));
+}
+
+/// CO along the cell diagonal `(1, 1, 1) / sqrt(3)`: the 1s -> 2pi* transition is dipole-allowed
+/// only perpendicular to the bond, so its strength along the bond vanishes while its isotropic
+/// strength does not. A polarized cross-section built from the diagonal `sum_a e_a^2 osc_a` (the
+/// formula until 2026-12-14) gives the isotropic value along this bond; the strength
+/// `|e . <f|r|c>|^2` keeps the cross terms of the amplitudes and does not depend on how the
+/// molecule sits in the cell. The Cartesian amplitudes are right only if the projectors' complex
+/// harmonics are read as such: a dipole table in real harmonics gave this bond the isotropic
+/// strength even with the cross terms kept. The ramp bounds are left to the spectrum (`None`), which places
+/// them at its onset.
+#[test]
+fn a_tilted_co_absorbs_its_pi_star_only_across_the_bond() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let l = 12.0;
+    let lattice = Matrix3::new(l, 0.0, 0.0, 0.0, l, 0.0, 0.0, 0.0, l);
+    let d = 2.132 / l / 3f64.sqrt() / 2.0;
+    let atom = |species: usize, symbol: &str, sign: f64| AtomSpec {
+        species,
+        symbol: symbol.into(),
+        fractional: [0.5 + sign * d; 3],
+        moment: 0.0,
+    };
+    let dataset = |symbol: &str, hole: &str| {
+        Arc::new(
+            generate_core_hole(
+                &ctx,
+                symbol,
+                "pbe",
+                Treatment::Scalar,
+                &CoreHole::parse(hole).unwrap(),
+            )
+            .unwrap()
+            .dataset,
+        )
+    };
+    let (setup, crystal, state) = solve_with_datasets(
+        &ctx,
+        lattice,
+        [16, 16, 16],
+        vec![atom(0, "C", -1.0), atom(1, "O", 1.0)],
+        vec![dataset("C", "hch1s"), dataset("O", "gs")],
+        [1, 1, 1],
+        None,
+        false,
+    );
+    let sampler = Sampler::new(&crystal, &state, &setup).unwrap();
+    let mesh = MeshIndex::new([1, 1, 1], [0.0; 3]).unwrap();
+    let axis = [1.0, 1.0, 1.0];
+    let res = xas(
+        &sampler,
+        &mesh,
+        &XasRequest {
+            absorbing_atom: 0,
+            core_hole: CoreHole::parse("hch1s").unwrap(),
+            energies_ha: vec![10.0, 10.5, 11.0],
+            broadening: Broadening::LorentzianRamp {
+                fwhm_0: 0.5 / HA_TO_EV,
+                fwhm_max: 3.0 / HA_TO_EV,
+                e_onset: None,
+                e_ramp_end: None,
+            },
+            dscf_onset_ha: None,
+            polarization: Some(axis),
+        },
+    )
+    .unwrap();
+    let mut allowed: Vec<_> = res
+        .transitions
+        .iter()
+        .filter(|t| t.osc_iso > 1e-6)
+        .collect();
+    allowed.sort_by(|a, b| a.energy_ha.total_cmp(&b.energy_ha));
+    // The pi* pair is the lowest allowed doublet.
+    let pi: Vec<_> = allowed.iter().take(2).collect();
+    let (along, iso): (f64, f64) = pi
+        .iter()
+        .fold((0.0, 0.0), |(p, i), t| (p + t.osc_pol, i + t.osc_iso));
+    eprintln!("tilted CO pi*: strength along the bond {along:.3e}, isotropic {iso:.3e}");
+    assert!(
+        along < 1e-12 * iso,
+        "pi* along the bond {along:.3e} against isotropic {iso:.3e}"
+    );
+    // The next allowed transition, 1s -> sigma*, is polarized along the bond: all of its strength
+    // lies along `e`, three times the isotropic one. (Before 2026-12-14 the projector harmonics
+    // were read as real ones, and this transition showed one third of that.)
+    let sigma = allowed[2];
+    assert!(
+        (sigma.osc_pol - 3.0 * sigma.osc_iso).abs() < 1e-6 * sigma.osc_iso,
+        "sigma* along the bond {:.6e} against three times isotropic {:.6e}",
+        sigma.osc_pol,
+        3.0 * sigma.osc_iso
+    );
+    // The strengths along the three axes still add to three times the isotropic one.
+    for t in &pi {
+        assert!((t.osc_x + t.osc_y + t.osc_z - 3.0 * t.osc_iso).abs() < 1e-12 * t.osc_iso.max(1.0));
+    }
+    assert_eq!(res.sigma_pol.as_ref().map(Vec::len), Some(3));
+}
+
+/// The dataset records the electrons left in the core subshell, so a spectrum requested with a
+/// hole the dataset was not generated with is told apart by name: it runs as the dataset's own
+/// calculation and the result carries a warning. The half hole (hch) dataset of carbon answers
+/// neither the full hole (fch) nor the ground state, and a ground-state dataset answers no hole;
+/// the matching request carries no warning.
+#[test]
+fn a_core_hole_the_dataset_was_not_generated_with_warns_by_name_and_runs() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let l = 12.0;
+    let lattice = Matrix3::new(l, 0.0, 0.0, 0.0, l, 0.0, 0.0, 0.0, l);
+    let d = 2.132 / l / 3f64.sqrt() / 2.0;
+    let atom = |species: usize, symbol: &str, sign: f64| AtomSpec {
+        species,
+        symbol: symbol.into(),
+        fractional: [0.5 + sign * d; 3],
+        moment: 0.0,
+    };
+    let dataset = |symbol: &str, hole: &str| {
+        Arc::new(
+            generate_core_hole(
+                &ctx,
+                symbol,
+                "pbe",
+                Treatment::Scalar,
+                &CoreHole::parse(hole).unwrap(),
+            )
+            .unwrap()
+            .dataset,
+        )
+    };
+    let request = |hole: &str| XasRequest {
+        absorbing_atom: 0,
+        core_hole: CoreHole::parse(hole).unwrap(),
+        energies_ha: vec![10.0],
+        broadening: Broadening::Gaussian { fwhm: 0.01 },
+        dscf_onset_ha: None,
+        polarization: None,
+    };
+    for (written, asked) in [("hch1s", "fch1s"), ("hch1s", "gs"), ("gs", "hch1s")] {
+        let (setup, crystal, state) = solve_with_datasets(
+            &ctx,
+            lattice,
+            [12, 12, 12],
+            vec![atom(0, "C", -1.0), atom(1, "O", 1.0)],
+            vec![dataset("C", written), dataset("O", "gs")],
+            [1, 1, 1],
+            None,
+            false,
+        );
+        let sampler = Sampler::new(&crystal, &state, &setup).unwrap();
+        let mesh = MeshIndex::new([1, 1, 1], [0.0; 3]).unwrap();
+        let mismatched = xas(&sampler, &mesh, &request(asked)).unwrap();
+        assert_eq!(mismatched.warnings.len(), 1, "{written} dataset, {asked}");
+        assert!(
+            mismatched.warnings[0].contains("not generated with this core hole"),
+            "{written} dataset, {asked} requested: {}",
+            mismatched.warnings[0]
+        );
+        assert!(!mismatched.transitions.is_empty());
+        assert!(xas(&sampler, &mesh, &request(written))
+            .unwrap()
+            .warnings
+            .is_empty());
+    }
 }
 
 #[test]

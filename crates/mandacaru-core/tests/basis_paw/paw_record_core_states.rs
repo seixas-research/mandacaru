@@ -1,4 +1,4 @@
-//! The core states of a dataset record (format 3, the only format) and the content digest a
+//! The core states of a dataset record (formats 3 and 4) and the content digest a
 //! crystal snapshot pins a dataset by (`PawDataset::content_sha256`).
 //!
 //! The fixture is `lda-sr/Li` of the installed library, copied into a temporary folder: a record
@@ -10,7 +10,7 @@ use mandacaru_parquet::{self as parquet, Codec, Table, WriteOptions};
 use mandacaru_paw::digest::dataset_content_sha256;
 use mandacaru_paw::{
     record::PawDataset, record::WriteSpec, record::FORMAT_VERSION, record::MAX_CORE_STATES,
-    record::METADATA_KEY,
+    record::METADATA_KEY, record::OLDEST_VERSION,
 };
 use paw_record_support::*;
 use serde_json::{json, Value};
@@ -23,7 +23,7 @@ const STORED: WriteSpec = WriteSpec {
 /// `lda-sr/Li` of the library written into `dir`.
 fn lithium(ctx: &Context, dir: &TempDir) -> std::path::PathBuf {
     let ds = PawDataset::read(ctx, &dataset_path("lda-sr", "Li")).unwrap();
-    assert_eq!(ds.format_version(), FORMAT_VERSION);
+    assert!((OLDEST_VERSION..=FORMAT_VERSION).contains(&ds.format_version()));
     assert_eq!(
         ds.core_states.as_ref().map(Vec::len),
         Some(1),
@@ -143,7 +143,7 @@ fn every_bound_of_the_core_states_is_refused_by_name() {
             "an older format version",
             v3.clone(),
             Box::new(|_, p| p["version"] = json!(2)),
-            format!("format version 2 is not supported: only format {FORMAT_VERSION} is read"),
+            format!("format version 2 is not supported: formats {OLDEST_VERSION} to {FORMAT_VERSION} are read"),
         ),
         (
             "a legacy core_scheme field is refused as unknown",

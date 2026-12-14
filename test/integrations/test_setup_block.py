@@ -127,3 +127,34 @@ def test_the_paw_lcao_energy_shift_defaults_to_a_tenth_of_an_ev(tmp_path, size):
         np.testing.assert_array_equal(a.table.values, b.table.values)
     # and the crystal's default is the molecule's, table for table
     assert len(implicit) == len({(f.n, f.l, f.zeta, f.polarization) for f in molecule[0]})
+
+
+def _pins(atoms, calc):
+    """The (filter cutoff, ion width) the crystal of ``calc`` was set up with, after one SCF step."""
+    atoms.calc = calc
+    try:
+        atoms.get_potential_energy()
+    except Exception:  # noqa: BLE001 - one iteration does not converge; the setup is done before the SCF
+        pass
+    return calc.periodic_problem.discretization
+
+
+def _scan_calc(h):
+    return Mandacaru(method="dft", basis={"name": "PAW-LCAO", "size": "SZ"}, trace=False, grid_spacing=h,
+                     kpts={"size": (2, 2, 2), "gamma": True}, symmetry=False,
+                     smearing={"method": "fermi-dirac", "width": 0.3}, periodic_scf_options={"max_iterations": 1})
+
+
+def test_a_fixed_count_scan_holds_the_basis_of_its_first_cell_and_a_new_count_does_not():
+    """The automatic filter follows the grid step; at a fixed grid count the step follows the cell, so
+    the basis changed along an E(V) curve (Cu, GaAs, MgO a0 0.10, 0.21, 0.07 A short at h = 0.2 A).
+    One calculator holds the pins of the first cell at each count."""
+    calc = _scan_calc(0.45)
+    # Cells 4 % and 10 % wider than a = 4.05 A both have 7 nodes at a spacing of 0.45 A.
+    first = _pins(bulk("Al", "fcc", a=4.05 * 1.04), calc)
+    wide = bulk("Al", "fcc", a=4.05 * 1.10)
+    assert _pins(wide, calc) == first
+    fresh = _pins(wide, _scan_calc(0.45))
+    assert fresh[0] < first[0] and fresh[1] > first[1], "a new calculator derives its pins from its own cell"
+    # Another count is another discretization: 10 nodes.
+    assert _pins(bulk("Al", "fcc", a=4.05 * 1.5), calc) != first

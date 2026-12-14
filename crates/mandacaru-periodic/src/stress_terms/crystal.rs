@@ -33,8 +33,8 @@ use crate::{
     setup::strain_provider::StrainSetup, setup::strain_provider::XcFields, solver, Crystal,
     Options,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{archive::Scalar, Context, Error, Real, Reservation, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 use std::{collections::BTreeMap, sync::Arc};
 

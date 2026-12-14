@@ -21,7 +21,7 @@ from mandacaru.pseudopotentials.native_context import context
 
 #: Every per-file gate (G12 is a crystal calculation).
 GATES = ["G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G13", "G14"]
-ROW_KEYS = {"gate", "check", "value", "threshold", "relation", "status", "detail"}
+ROW_KEYS = {"gate", "check", "value", "threshold", "relation", "status", "detail", "finding"}
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +80,23 @@ def test_a_twin_with_another_partition_fails_the_partition_gate(lithium):
     assert row["status"] == "FAIL" and not report["passed"]
 
 
+def test_new_findings_are_reported_and_never_refuse_the_file(lithium):
+    """The roots of the s and p channels and the scattering up to +3 Ha are recorded findings
+    (``"reported"``), as is a sphere past a named bond: none of them turns a passing file away."""
+    path, answer = lithium
+    rows = answer["gates"]["rows"]
+    root, = [r for r in rows if r["gate"] == "G3" and "roots" in r["check"]]
+    assert root["status"] in ("pass", "reported")
+    high, = [r for r in rows if r["gate"] == "G3" and "to +3" in r["check"]]
+    assert high["status"] in ("pass", "reported") and high["value"] is not None
+    payload, tables = _native.paw_record_read(context(), path)
+    roots = _native.paw_sp_roots(context(), payload, tables)
+    assert set(roots) == {0, 1} and all(entry["kind"] in ("nodeless", "nodal") for entry in roots.values())
+    named = _native.paw_validate(context(), payload, tables, bond=0.5)
+    sphere = [r for r in named["rows"] if r["gate"] == "G8" and "sphere" in r["check"]]
+    assert sphere and all(r["status"] == "reported" for r in sphere) and named["passed"]
+
+
 def test_provenance_survives_python_roundtrip_without_altering_content_digest(lithium):
     import json
     from mandacaru.pseudopotentials.record import dataset_from_record, record_of
@@ -112,6 +129,7 @@ def test_dirac_build_reports_branch_phases_and_g3_rows(tmp_path):
         check=True,
     )
     assert answer["gates"]["passed"]
-    assert set(answer["diagnosis"]["branch_phases"]) == {"1:1", "1:-2"}
+    # The generating route gives carbon its empty d channel: both j branches of p and of d.
+    assert set(answer["diagnosis"]["branch_phases"]) == {"1:1", "1:-2", "2:2", "2:-3"}
     j_rows = [r for r in answer["gates"]["rows"] if r["gate"] == "G3" and "j-branch" in r["check"]]
     assert len(j_rows) == 2 and all(r["status"] == "pass" for r in j_rows)

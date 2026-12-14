@@ -194,6 +194,18 @@ pub trait Real:
     #[doc(hidden)]
     fn page_view_mut(shared: &mut mandacaru_gpu::Shared<Complex32>)
         -> Option<&mut [Complex<Self>]>;
+    /// The four real products of a Gram tile of `count x n` real and imaginary planes in one
+    /// device submission, when this precision has a device and each product is above its
+    /// break-even; whether it ran. See [`complex_gram_in`].
+    #[doc(hidden)]
+    fn gram_tile_on_device(
+        ctx: &Context,
+        planes: [&[Self]; 2],
+        count: usize,
+        n: usize,
+        real: &mut [Self],
+        imag: &mut [Self],
+    ) -> Result<bool>;
     #[doc(hidden)]
     fn multiply_on_device(
         ctx: &Context,
@@ -284,7 +296,7 @@ macro_rules! real_scalar {
      $hermitian:expr, $normalized:expr, $overlap:expr, $unit:expr, $compensated:expr,
      $pulay_minimum_norm:expr, $pulay_truncation:expr, $pulay_margin:expr, $device:ident,
      $transform:path, $solve:path, $pages:path, $pages_bytes:path, $view:path,
-     $view_mut:path) => {
+     $view_mut:path, $gram:path) => {
         impl sealed::Sealed for $t {}
         impl Real for $t {
             const ZERO: Self = 0.;
@@ -350,6 +362,16 @@ macro_rules! real_scalar {
                 beta: Self,
             ) -> Result<bool> {
                 $device(ctx, transpose_a, a, b, c, alpha, beta)
+            }
+            fn gram_tile_on_device(
+                ctx: &Context,
+                planes: [&[Self]; 2],
+                count: usize,
+                n: usize,
+                real: &mut [Self],
+                imag: &mut [Self],
+            ) -> Result<bool> {
+                $gram(ctx, planes, count, n, real, imag)
             }
             fn transform_on_device(
                 ctx: &Context,
@@ -444,7 +466,8 @@ real_scalar!(
     crate::device::no_pages,
     crate::device::no_pages_bytes,
     crate::device::no_view,
-    crate::device::no_view_mut
+    crate::device::no_view_mut,
+    crate::device::no_gram_tile
 );
 real_scalar!(
     f32,
@@ -474,7 +497,8 @@ real_scalar!(
     crate::device::float32_pages,
     crate::device::float32_pages_bytes,
     crate::device::float32_view,
-    crate::device::float32_view_mut
+    crate::device::float32_view_mut,
+    crate::device::float32_gram_tile
 );
 
 /// The precisions with no device (float64: the device computes in float32 at best) run every
@@ -492,16 +516,30 @@ fn no_device<T: Real>(
 }
 
 /// Floating-point operations (`2 m n k`) from which a float32 product is sent to the device: the
-/// floor under which the fixed cost of a launch (a command, a kernel lookup) is the whole
-/// product, set by the owner's order to use the device for float32 work of real size. The
-/// measured host and device times at and above it are in `dev_plan/LOG/PARALLEL_LOG.md`, PX-8.7.
-pub const DEVICE_PRODUCT_FLOPS: usize = 1 << 24;
+/// measured break-even of a product whose operands are host slices (`crossover_timings_of_products_and_transforms`,
+/// Apple M3, best of three, 2026-12-14): square products of 1024^3 and 1536^3 take 0.0017 and
+/// 0.0057 s on the host against 0.0044 and 0.0063 s on the device, 2048^3 takes 0.036 s against
+/// 0.014 s (2.6 times faster on the device), 3072^3 4.3 times and 4096^3 4.6 times. The floor is
+/// the first measured size the device wins by a margin, `2 * 2048^3`; a product below it runs on
+/// the host and is counted there in the run log (`[PERFORMANCE]`, `device`), never silently.
+pub const DEVICE_PRODUCT_FLOPS: usize = 1 << 34;
+
+/// Floating-point operations of the four products of a float32 Gram tile from which they go to
+/// the device as one submission: `4 * 2 * count * n^2`. Measured (`crossover_timings_of_products_and_transforms`,
+/// Apple M3, tile of 4096 points, best of three, 2026-12-14): the host's four products against one
+/// submission of four jobs take 0.0032 s against 0.0071 s at 256 functions, 0.0145 s against
+/// 0.0107 s at 512 (1.35 times faster on the device), 0.055 s against 0.024 s at 1024 and 0.27 s
+/// against 0.079 s at 2048. One submission pays the launch once, so its floor (`2^33`, 512
+/// functions) is a quarter of the four single products' (`4 * 2^34`).
+pub const DEVICE_GRAM_FLOPS: usize = 1 << 33;
 
 /// The float32 product on the device, when the shape rule sends it there: at least
 /// [`DEVICE_PRODUCT_FLOPS`] operations, a layout the shaders take, and a context with a device.
 /// The route is a function of the shape (and of whether the context has a device), never of the
 /// thread count, the lane or the free memory. The arrays the device stages are reserved in the
-/// context's budget for the call.
+/// context's budget for the call. A product the device cannot take above its break-even (a
+/// budget that cannot hold the staging, a layout the shaders refuse, a failed submission) is the
+/// host's, the same calculation, counted in the run log as work the device could not take.
 fn float32_on_device(
     ctx: &Context,
     transpose_a: bool,
@@ -511,7 +549,26 @@ fn float32_on_device(
     alpha: f32,
     beta: f32,
 ) -> Result<bool> {
-    use mandacaru_gpu::{GemmJob, GemmOperand, GemmResult, Source, Target};
+    match product_on_device(ctx, transpose_a, a, b, c, alpha, beta) {
+        Ok(ran) => Ok(ran),
+        Err(_) => {
+            ctx.note_host_or_refused(crate::device::Kernel::Product, false);
+            Ok(false)
+        }
+    }
+}
+
+/// The device route of [`float32_on_device`], whose errors that function turns into the host's
+/// run. `c` is written only when the device has finished.
+fn product_on_device(
+    ctx: &Context,
+    transpose_a: bool,
+    a: &MatrixRef<'_, f32>,
+    b: &MatrixRef<'_, f32>,
+    c: &mut MatrixMut<'_, f32>,
+    alpha: f32,
+    beta: f32,
+) -> Result<bool> {
     let Some(device) = ctx.device() else {
         return Ok(false);
     };
@@ -525,8 +582,7 @@ fn float32_on_device(
         .saturating_mul(inner)
         .saturating_mul(2);
     // A product whose storage, dimensions or factors are wrong is the host's to refuse.
-    if flops < DEVICE_PRODUCT_FLOPS
-        || validate(a.values.len(), a.rows, a.columns, a.leading).is_err()
+    if validate(a.values.len(), a.rows, a.columns, a.leading).is_err()
         || validate(b.values.len(), b.rows, b.columns, b.leading).is_err()
         || validate(c.values.len(), c.rows, c.columns, c.leading).is_err()
         || inner != b.rows
@@ -537,40 +593,123 @@ fn float32_on_device(
     {
         return Ok(false);
     }
-    let (a_values, b_values) = (a.values, b.values);
+    // Below the break-even the host is the faster route, by the measurement behind the constant:
+    // counted in the run log, not silent.
+    if flops < DEVICE_PRODUCT_FLOPS {
+        ctx.note_host(crate::device::Kernel::Product);
+        return Ok(false);
+    }
+    // From here the device takes the product: a layout it cannot take as it stands (a leading
+    // dimension that is not a multiple of four) is repacked into one it can; what it cannot do at
+    // all is the host's, counted.
+    let repack = |m: &MatrixRef<'_, f32>| -> Result<Option<(Vec<f32>, usize)>> {
+        if m.leading % 4 == 0 {
+            return Ok(None);
+        }
+        let leading = m.leading.next_multiple_of(4);
+        let mut packed = Vec::new();
+        packed
+            .try_reserve_exact(crate::product(&[leading, m.columns])?)
+            .map_err(|_| Error::Allocation)?;
+        packed.resize(leading * m.columns, 0f32);
+        for j in 0..m.columns {
+            packed[j * leading..j * leading + m.rows]
+                .copy_from_slice(&m.values[j * m.leading..j * m.leading + m.rows]);
+        }
+        Ok(Some((packed, leading)))
+    };
+    let packed = (|| -> Result<_> {
+        let held = |m: &MatrixRef<'_, f32>| -> Result<usize> {
+            Ok(if m.leading % 4 == 0 {
+                0
+            } else {
+                crate::product(&[m.leading.next_multiple_of(4), m.columns, 4])?
+            })
+        };
+        let result_bytes = if c.leading % 4 == 0 {
+            0
+        } else {
+            crate::product(&[c.leading.next_multiple_of(4), c.columns, 4])?
+        };
+        let reserved = ctx.reserve(
+            held(a)?
+                .checked_add(held(b)?)
+                .and_then(|s| s.checked_add(result_bytes))
+                .ok_or(Error::Overflow)?,
+        )?;
+        Ok((repack(a)?, repack(b)?, reserved))
+    })()?;
+    let (packed_a, packed_b, _repacked) = packed;
+    let (a_values, a_leading) = match &packed_a {
+        Some((values, leading)) => (values.as_slice(), *leading),
+        None => (a.values, a.leading),
+    };
+    let (b_values, b_leading) = match &packed_b {
+        Some((values, leading)) => (values.as_slice(), *leading),
+        None => (b.values, b.leading),
+    };
     let (c_rows, c_columns, c_leading) = (c.rows, c.columns, c.leading);
+    // The result is repacked too when its leading dimension needs it: copied in when `beta` reads
+    // it, and out after the product.
+    let padded = c_leading % 4 != 0;
+    let leading_c = if padded {
+        c_leading.next_multiple_of(4)
+    } else {
+        c_leading
+    };
+    let mut scratch: Vec<f32> = Vec::new();
+    if padded {
+        scratch
+            .try_reserve_exact(crate::product(&[leading_c, c_columns])?)
+            .map_err(|_| Error::Allocation)?;
+        scratch.resize(leading_c * c_columns, 0f32);
+        if beta != 0. {
+            for j in 0..c_columns {
+                scratch[j * leading_c..j * leading_c + c_rows]
+                    .copy_from_slice(&c.values[j * c_leading..j * c_leading + c_rows]);
+            }
+        }
+    }
+    use mandacaru_gpu::{GemmJob, GemmOperand, GemmResult, Source, Target};
     let mut job = GemmJob {
         a: GemmOperand {
             source: Source::Host(a_values),
             rows: a.rows,
             columns: a.columns,
-            leading: a.leading,
+            leading: a_leading,
         },
         transpose_a,
         b: GemmOperand {
             source: Source::Host(b_values),
             rows: b.rows,
             columns: b.columns,
-            leading: b.leading,
+            leading: b_leading,
         },
         c: GemmResult {
-            target: Target::Host(&mut *c.values),
+            target: if padded {
+                Target::Host(scratch.as_mut_slice())
+            } else {
+                Target::Host(&mut *c.values)
+            },
             rows: c_rows,
             columns: c_columns,
-            leading: c_leading,
+            leading: leading_c,
         },
         alpha,
         beta,
     };
     if !device.supports_gemm(&job) {
-        return Ok(false);
+        return Err(Error::Kernel(format!(
+            "the device cannot take a float32 product of {rows} x {} x {inner}",
+            b.columns
+        )));
     }
     // The device stages the three matrices (padded to their last column's row stride), each in
     // a staging buffer of its class: reserved here before the call acquires them.
     let staged = [
-        a.columns * a.leading,
-        b.columns * b.leading,
-        c_columns * c_leading,
+        a.columns * a_leading,
+        b.columns * b_leading,
+        c_columns * leading_c,
     ]
     .iter()
     .fold(0usize, |sum, entries| {
@@ -580,6 +719,12 @@ fn float32_on_device(
     device
         .gemm_f32(std::slice::from_mut(&mut job))
         .map_err(|e| Error::Kernel(e.to_string()))?;
+    if padded {
+        for j in 0..c_columns {
+            c.values[j * c_leading..j * c_leading + c_rows]
+                .copy_from_slice(&scratch[j * leading_c..j * leading_c + c_rows]);
+        }
+    }
     ctx.note_device(crate::device::Kernel::Product);
     Ok(true)
 }
@@ -628,6 +773,17 @@ pub fn complex_gram_in<T: Real>(
             }
         }
         let (re, im) = (real_plane.as_slice(), imag_plane.as_slice());
+        // A float32 tile above the device's break-even is four products in one submission.
+        if T::gram_tile_on_device(
+            ctx,
+            [&re[..count * n], &im[..count * n]],
+            count,
+            n,
+            real.as_mut_slice(),
+            imag.as_mut_slice(),
+        )? {
+            continue;
+        }
         fn plane<T>(values: &[T], count: usize, n: usize) -> MatrixRef<'_, T> {
             MatrixRef {
                 values,

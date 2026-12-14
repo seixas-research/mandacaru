@@ -332,6 +332,25 @@ def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semil
     assert abs(force[f"{semilocal}+rvv10"] - force[semilocal]) < 0.2 * force[semilocal]
 
 
+
+def test_a_float32_rvv10_radical_converges_with_forces():
+    """At float32 the rVV10 correlation's local functions stay finite in the vacuum, where the
+    density's fourth power underflows float32 (``0 / 0`` there once made the SCF fail): a float32
+    NH2 on PAW-LCAO SZ converges to its float64 energy within float32 resolution, with finite
+    forces."""
+    from ase.build import molecule
+    energies = {}
+    for precision in ("float64", "float32"):
+        atoms = molecule("NH2")
+        atoms.center(vacuum=3.5)
+        atoms.calc = Mandacaru(method="dft", xc="pbe+rvv10", grid_spacing=0.3,
+                               basis={"name": "PAW-LCAO", "size": "SZ"}, precision=precision,
+                               trace=False)
+        energies[precision] = atoms.get_potential_energy()
+        assert np.all(np.isfinite(atoms.get_forces()))
+    assert abs(energies["float32"] - energies["float64"]) < 1e-2
+
+
 class TestTheFunctionalNames:
     """``xc=`` takes the canonical names only; the constructor validates them
     before anything is built."""

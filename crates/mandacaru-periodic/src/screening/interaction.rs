@@ -316,6 +316,97 @@ pub fn head_average(
     cell_average(reciprocal, mesh, [0; 3], dielectric, order)
 }
 
+/// The `G = G' = 0` elements the `q = 0` term of a mesh sum stands for under the slab truncation
+/// [`CoulombTruncation::Slab2D`]: the means of the screened `v / (1 + v q . (eps - 1) . q / 4 pi)`
+/// and of the bare `v` over the in-plane mini-zone `sum_a x_a B_a / N_a`, `|x_a| <= 1/2`, where
+/// `v(q) = 4 pi / q^2 (1 - exp(-q L / 2))` is the slab kernel at `q_z = 0` and `eps` the
+/// macroscopic static tensor of the cell (the identity gives the bare mean twice).
+///
+/// In two dimensions the kernel diverges as `2 pi L / q`, an integrable singularity a point
+/// value at `q = 0` cannot stand for (the point value is set to zero, which drops the term), and
+/// the screening vanishes with `q`: `eps_2D = 1 + v q . (eps - 1) . q / 4 pi -> 1 + (L / 2) q
+/// (eps - 1)`, the linear rise of a sheet's polarizability `alpha_2D = L (eps - 1) / 4 pi`.
+/// The zone is cut into the four triangles its corners make with the origin, and each is
+/// integrated by `order` Gauss-Legendre points per direction in the polar map
+/// `q = u (P_i + t (P_{i+1} - P_i))`, whose Jacobian `u` cancels the `1 / q`.
+///
+/// The mesh must have one point along the axis (the out-of-plane direction is not sampled) and
+/// the in-plane reciprocal vectors must have no component along it.
+pub fn slab_head_average(
+    reciprocal: &Matrix3<f64>,
+    mesh: &MeshIndex,
+    axis: usize,
+    thickness: f64,
+    dielectric: &Matrix3<f64>,
+    order: usize,
+) -> Result<(f64, f64)> {
+    if axis > 2 {
+        return Err(invalid("the slab truncation axis must be 0, 1 or 2"));
+    }
+    if !(thickness.is_finite() && thickness > 0.) {
+        return Err(invalid(
+            "the slab truncation thickness must be finite and positive",
+        ));
+    }
+    let along = |a: usize| reciprocal[(axis, a)].abs() / reciprocal.column(a).norm();
+    let normal = (0..3)
+        .max_by(|&a, &b| along(a).total_cmp(&along(b)))
+        .unwrap_or(axis);
+    if mesh.size[normal] != 1 {
+        return Err(invalid(format!(
+            "the slab truncation along axis {axis} needs one mesh point out of the plane, not {}",
+            mesh.size[normal]
+        )));
+    }
+    let plane: Vec<usize> = (0..3).filter(|&a| a != normal).collect();
+    if plane.iter().any(|&a| along(a) > 1e-8) {
+        return Err(invalid(format!(
+            "the slab truncation along axis {axis} needs the in-plane lattice vectors \
+             perpendicular to it"
+        )));
+    }
+    let eps = 0.5 * (dielectric + dielectric.transpose()) - Matrix3::identity();
+    if eps.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("the slab head needs a finite dielectric tensor"));
+    }
+    let edge = |a: usize| reciprocal.column(a).into_owned() / mesh.size[a] as f64;
+    let (e1, e2) = (edge(plane[0]), edge(plane[1]));
+    let area = e1.cross(&e2).norm();
+    let corners = [
+        -0.5 * (e1 + e2),
+        0.5 * (e1 - e2),
+        0.5 * (e1 + e2),
+        0.5 * (e2 - e1),
+    ];
+    let nodes = mandacaru_math::radial::gauss_legendre(order)?;
+    let half = 0.5 * thickness;
+    let (mut screened, mut bare) = (0., 0.);
+    for i in 0..4 {
+        let (p, d) = (corners[i], corners[(i + 1) % 4] - corners[i]);
+        let jacobian = p.cross(&d).norm();
+        for &(x, wx) in &nodes {
+            let u = 0.5 * (x + 1.);
+            for &(y, wy) in &nodes {
+                let t = 0.5 * (y + 1.);
+                let q = u * (p + t * d);
+                let q2 = q.norm_squared();
+                let v = 4. * PI / q2 * -(-q2.sqrt() * half).exp_m1();
+                let polarization = (q.transpose() * eps * q)[0] / (4. * PI);
+                let denominator = 1. + v * polarization;
+                if !(denominator > 0.) {
+                    return Err(invalid(
+                        "the slab head's dielectric function is not positive in the plane",
+                    ));
+                }
+                let w = 0.25 * wx * wy * u * jacobian;
+                screened += w * v / denominator;
+                bare += w * v;
+            }
+        }
+    }
+    Ok((screened / area, bare / area))
+}
+
 /// The mean of `4 pi / (q . eps . q)` over the mini-zone cell of the mesh vector `steps` (the
 /// parallelepiped of [`head_average`] moved to `q = B steps / N`): the `G = G' = 0` element a
 /// mesh sum's term at `q` stands for, so that the sum integrates the `1 / q^2` singularity cell

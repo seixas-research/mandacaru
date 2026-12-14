@@ -180,7 +180,21 @@ impl Device {
         self.run_plan(plan, Which::Solve, &mut data, Some(&kernel))
     }
 
+    /// One run of a plan, inside an autorelease pool: MPSGraph and Metal hand back objects the
+    /// run's thread would otherwise release only when it exits (a Rust thread has no pool), which
+    /// kept every transform's input and output buffers alive and grew the process by the size of
+    /// each (measured: 0.9 GB over 449 transforms of 2 MiB).
     fn run_plan(
+        &self,
+        plan: &Fft3Plan,
+        which: Which,
+        data: &mut Target<'_, Complex32>,
+        kernel: Option<&Source<'_, Complex32>>,
+    ) -> Result<()> {
+        objc2::rc::autoreleasepool(|_| self.run_plan_in_pool(plan, which, data, kernel))
+    }
+
+    fn run_plan_in_pool(
         &self,
         plan: &Fft3Plan,
         which: Which,

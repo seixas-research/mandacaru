@@ -33,6 +33,7 @@ pub mod peaks;
 pub mod pivoted_cholesky;
 #[doc(hidden)]
 pub mod plane;
+pub mod progress;
 pub mod projection;
 pub mod propagator;
 pub mod pulay;
@@ -69,7 +70,10 @@ pub use context::{
     default_threads, hardware_threads, share_node_threads, worker_threads, Buffer, Context, Layout,
     Lazy, Level, Reclaim, Reservation,
 };
-pub use gemm::{raised_tolerance, running_sum, Accumulator, Real};
+pub use device::TRANSFORM_POINTS;
+pub use gemm::{
+    raised_tolerance, running_sum, Accumulator, Real, DEVICE_GRAM_FLOPS, DEVICE_PRODUCT_FLOPS,
+};
 pub use geometry::Geometry;
 pub use index::Grid;
 /// The float32 accelerator (Metal), whose device the [`Context`] hands to the kernels above.

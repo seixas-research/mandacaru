@@ -100,7 +100,7 @@ fn main() {
 /// Stops the build: the library is not one the binding supports.
 fn refuse(wrapper: &str, why: &str) -> ! {
     panic!(
-        "the `mpi` feature of mandacaru-transport links Open MPI {OLDEST_OPEN_MPI} or \
+        "the `mpi` feature of mandacaru-communications links Open MPI {OLDEST_OPEN_MPI} or \
          {NEWEST_OPEN_MPI} only: its handles are pointers to exported objects and its MPI_Status \
          has the layout the binding declares. MPICH, Intel MPI and the libraries derived from \
          MPICH are not supported. `{wrapper}`: {why}"
@@ -121,7 +121,7 @@ fn probe(wrapper: &str, out_dir: &Path) -> HashMap<String, i64> {
     {
         Ok(output) => output,
         Err(error) if error.kind() == ErrorKind::NotFound => panic!(
-            "the `mpi` feature of mandacaru-transport needs an Open MPI compiler wrapper, and \
+            "the `mpi` feature of mandacaru-communications needs an Open MPI compiler wrapper, and \
              `{wrapper}` was not found on PATH: install Open MPI or load its module, or name the \
              wrapper in MANDACARU_MPICC"
         ),

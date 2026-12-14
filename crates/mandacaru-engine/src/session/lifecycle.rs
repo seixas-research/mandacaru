@@ -150,6 +150,7 @@ pub struct SuppliedSources {
     pub has_hamiltonian: bool,
     pub has_hamiltonian_orbitals: bool,
     pub has_hamiltonian_particles: bool,
+    pub has_active_space: bool,
 }
 
 pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), RequestError> {
@@ -163,6 +164,7 @@ pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), Request
         has_hamiltonian,
         has_hamiltonian_orbitals,
         has_hamiltonian_particles,
+        has_active_space,
     } = sources;
     if has_native_model && (has_resources || has_parallelization) {
         return Err(RequestError::Value(
@@ -177,6 +179,18 @@ pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), Request
     if cached_count > 1 {
         return Err(RequestError::Value(
             "supply only one native model or cached problem".into(),
+        ));
+    }
+    // An active space is chosen among orbitals: those of a geometry run, or of a supplied native
+    // model (which holds the integrals of its orbitals and folds the core). A cached qubit
+    // Hamiltonian and a supplied operator hold Pauli or fermion terms and no orbital integrals:
+    // the request would be ignored, so it is refused.
+    if has_active_space && (has_load_hamiltonian || has_hamiltonian) {
+        return Err(RequestError::Value(
+            "active_space selects orbitals, and a cached qubit Hamiltonian or a supplied \
+             Hamiltonian operator holds terms, not orbital integrals: give active_space with a \
+             geometry or with a native model, or choose the space where that Hamiltonian is built"
+                .into(),
         ));
     }
     if has_hamiltonian {
@@ -586,6 +600,57 @@ mod tests {
             validate_run(&bad_kpts),
             Err(RequestError::Value(_))
         ));
+    }
+
+    #[test]
+    fn an_active_space_is_refused_beside_a_cached_or_supplied_operator_but_not_a_native_model() {
+        let geometry_run = SuppliedSources {
+            quantum: true,
+            has_native_model: false,
+            has_resources: false,
+            has_parallelization: false,
+            has_load_hamiltonian: false,
+            has_load_crystal: false,
+            has_hamiltonian: false,
+            has_hamiltonian_orbitals: false,
+            has_hamiltonian_particles: false,
+            has_active_space: true,
+        };
+        assert_eq!(validate_supplied_sources(geometry_run), Ok(()));
+        let cached_crystal = SuppliedSources {
+            has_load_crystal: true,
+            ..geometry_run
+        };
+        assert_eq!(validate_supplied_sources(cached_crystal), Ok(()));
+        // A native model holds the integrals of its orbitals: the space is chosen among them.
+        let model = SuppliedSources {
+            has_native_model: true,
+            ..geometry_run
+        };
+        assert_eq!(validate_supplied_sources(model), Ok(()));
+        for supplied in [
+            SuppliedSources {
+                has_load_hamiltonian: true,
+                ..geometry_run
+            },
+            SuppliedSources {
+                has_hamiltonian: true,
+                has_hamiltonian_orbitals: true,
+                has_hamiltonian_particles: true,
+                ..geometry_run
+            },
+        ] {
+            assert!(matches!(
+                validate_supplied_sources(supplied),
+                Err(RequestError::Value(m)) if m.contains("active_space")
+            ));
+        }
+        let loaded = SuppliedSources {
+            has_load_hamiltonian: true,
+            has_active_space: false,
+            ..geometry_run
+        };
+        assert_eq!(validate_supplied_sources(loaded), Ok(()));
     }
 
     #[test]

@@ -7,12 +7,12 @@
 //! `System::MATRIX_ORDER`), so the totals are what they were bit for bit.
 use crate::gradient::{self, Breakdown, Derivatives, Frozen};
 use crate::stress_terms::{self, Strain, Tensor};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Error, Real, Result};
 use mandacaru_models::term::{
     derivative, Claims, DerivativeTerm, Differentiable, Energies, EnergyTerm, Matrices, Owner,
     Pieces, System,
 };
-use mandacaru_transport::Ranks;
 
 /// The force of one frozen crystal state.
 struct Force<'a, R: Real, D: Derivatives<R>> {

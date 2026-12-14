@@ -44,9 +44,15 @@ fn a_known_good_file_passes_every_gate_and_names_what_it_cannot_measure() {
         Status::NotApplicable
     );
     assert_eq!(status(&report, "G13", "spin-orbit"), Status::NotApplicable);
-    for gate in ["G2", "G3", "G4", "G6", "G11"] {
+    for gate in ["G2", "G4", "G6", "G11"] {
         assert_eq!(report.gate_status(gate), Status::Pass, "{gate}");
     }
+    // G3 passes in the first window and reports the scattering up to +3 Ha, which a file with
+    // two references per channel does not hold to the tolerance (G4-3): recorded, not refused.
+    assert!(!report.gate_status("G3").refuses());
+    let high = row(&report, "G3", "to +3 Ha");
+    assert!(high.value.unwrap().is_finite());
+    assert_eq!(status(&report, "G3", "root"), Status::Pass);
     // G5 reports the core charge beyond the sphere, G7 a working spacing coarser than 0.15 A and G9
     // the smooth-core electrons: measurements, not refusals.
     for gate in ["G5", "G7", "G9"] {
@@ -252,7 +258,7 @@ fn g7_a_hard_channel_fails_and_a_coarse_spacing_is_only_reported() {
 }
 
 #[test]
-fn g8_a_sphere_past_the_bond_is_reported_and_a_twin_with_another_partition_fails() {
+fn g8_a_sphere_past_the_bond_is_a_finding_not_a_refusal_and_a_twin_with_another_partition_fails() {
     let ctx = context();
     let ds = good(&ctx);
     let report = validate(
@@ -269,10 +275,28 @@ fn g8_a_sphere_past_the_bond_is_reported_and_a_twin_with_another_partition_fails
     assert_eq!(
         sphere.status,
         Status::Reported,
-        "advisory, decided under the plan"
+        "a nucleus inside the sphere is reported, never refused"
     );
+    assert!(sphere.finding, "and marked as a finding for the report");
     assert!(sphere.value.unwrap() >= 1.0);
     assert!(report.passed());
+    // Without a named bond the element's own bonds are held: one row per kind, all passing for
+    // the shipped-size sphere of this record.
+    let own = validate(
+        &ctx,
+        &ds,
+        &Options {
+            atom_solver: Some(mandacaru_periodic::atom_scf::levels),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let kinds = own
+        .rows
+        .iter()
+        .filter(|r| r.gate == "G8" && r.check.starts_with("widest sphere"))
+        .count();
+    assert!(kinds >= 2, "hydride and oxide bonds at least: {kinds}");
     // A twin of the same partition passes; one that moves a subshell into the valence fails.
     let same = good(&ctx);
     let ok = validate(

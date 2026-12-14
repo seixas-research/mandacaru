@@ -120,3 +120,48 @@ fn the_float32_pbe_reduction_reports_its_distance_from_float64() {
 fn the_float32_hybrid_semilocal_reduction_reports_its_distance_from_float64() {
     report("hse06");
 }
+
+/// The tail of a magnetic state at float32: densities from 1e-1 down to 1e-12 with moments from
+/// half the density down to a thousandth of it, gradients of the size of the fields. Float32
+/// once returned an infinite flux at `n` 1e-9 to 3e-8 with `|m| / n` 1e-2, where the second
+/// change `kappa (s' - s / x) / x^2` overflowed for `x` near 4e-18 (a noncollinear PBE crystal
+/// then stopped after four SCF iterations); float64 is finite at every point. Fails where
+/// float32 errors or is not finite where float64 is neither.
+#[test]
+fn the_float32_pbe_reduction_is_finite_in_the_tail_of_a_magnetic_state() {
+    let point_function = Semilocal::new("pbe", false).unwrap();
+    let mut s = Stream(5);
+    let (mut count, mut evaluate, mut series) = (0, 0f64, 0f64);
+    for e in 1..=24 {
+        let n = 10f64.powf(-0.5 * f64::from(e));
+        for ratio in [0.5, 0.1, 3e-2, 1e-2, 3e-3, 1e-3] {
+            for _ in 0..4 {
+                let fields = point(&mut s, n, ratio * n, n, ratio * n);
+                let change = point(&mut s, 0.1 * n, 0.05 * n, 0.1 * n, 0.05 * n);
+                let (narrowed, shift) = (narrow(&fields), narrow(&change));
+                if let Ok(reference) = gga::evaluate(&point_function, &fields) {
+                    let low = gga::evaluate(&point_function, &narrowed)
+                        .unwrap_or_else(|e| panic!("float32 evaluate failed at {fields:?}: {e}"));
+                    assert!(
+                        low.to_array().iter().all(|v| v.is_finite()),
+                        "float32 evaluate is not finite at {fields:?}"
+                    );
+                    evaluate = evaluate.max(distance(&low, &reference));
+                }
+                if let Ok(wide) = gga::second_change(&point_function, &fields, &change) {
+                    let low = gga::second_change(&point_function, &narrowed, &shift)
+                        .unwrap_or_else(|e| {
+                            panic!("float32 second_change failed at {fields:?}: {e}")
+                        });
+                    assert!(
+                        low.to_array().iter().all(|v| v.is_finite()),
+                        "float32 second_change is not finite at {fields:?}"
+                    );
+                    series = series.max(distance(&low, &wide));
+                }
+                count += 1;
+            }
+        }
+    }
+    println!("FLOAT32 pbe tail: points {count} evaluate {evaluate:.2e} second_change {series:.2e}");
+}

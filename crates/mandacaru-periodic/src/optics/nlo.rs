@@ -472,9 +472,9 @@ pub fn shg(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &NloRequest) -> Res
     let mut static_tensor = static_sym.map(|a| a.map(|b| b.map(|v| v.re)));
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
-        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
+        if mode != crate::solvation::SolventOpticalMode::GsOnly {
             // Three electric-field vertices in chi^(2)(-2w; w, w) each carry f_cav(eps_inf).
-            let f_cav3 = model.onsager_cavity_factor().powi(3);
+            let f_cav3 = model.onsager_cavity_factor(mode).powi(3);
             for t in &mut tensor {
                 for a in 0..3 {
                     for b in 0..3 {

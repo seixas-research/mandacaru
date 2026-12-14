@@ -110,6 +110,34 @@ pub trait GridReal: Real + Sum {
         values: [Self; 7],
         relativistic: bool,
     ) -> Result<xc::MetaThirdPartials<Self>>;
+    /// The energy density and the 16 partials of the noncollinear gradient reduction at `fields`
+    /// ([`noncollinear_gga::evaluate`](super::noncollinear_gga::evaluate) in this type): the
+    /// point of the potential, in the arithmetic of the kernel's [`Self::noncollinear_record`].
+    fn noncollinear_point(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<Self>,
+    ) -> Result<super::noncollinear_gga::Partials<Self>>;
+    /// The Hessian tape of the noncollinear gradient reduction at `fields`
+    /// ([`noncollinear_gga::record`](super::noncollinear_gga::record) in this type).
+    fn noncollinear_record(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<Self>,
+    ) -> Result<Vec<Self>>;
+    /// The slope of the reduction's partials along `change` from the tape of `fields`
+    /// ([`noncollinear_gga::directional_replayed`](super::noncollinear_gga::directional_replayed)).
+    fn noncollinear_slope(
+        point: &super::noncollinear_gga::Semilocal,
+        tape: &[Self],
+        fields: &super::noncollinear_gga::Fields<Self>,
+        change: &super::noncollinear_gga::Fields<Self>,
+    ) -> Result<super::noncollinear_gga::Partials<Self>>;
+    /// Half the second change of the reduction's partials along `change`
+    /// ([`noncollinear_gga::second_change`](super::noncollinear_gga::second_change)).
+    fn noncollinear_second(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<Self>,
+        change: &super::noncollinear_gga::Fields<Self>,
+    ) -> Result<super::noncollinear_gga::Partials<Self>>;
     /// The nonlocal correlation of a total density and its gradient contraction.
     fn nonlocal(
         ctx: &Context,

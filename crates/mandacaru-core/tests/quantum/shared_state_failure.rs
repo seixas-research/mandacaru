@@ -2,9 +2,9 @@
 //! failing rank's error and never hangs, whether the rank fails before the first message, in the
 //! middle of an exchange, or panics.
 use crate::shared_state_support::{adapt, group, problem, FREE};
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::Error;
 use mandacaru_quantum::shared::SharedProblem;
-use mandacaru_transport::{Ranks, Transport};
 
 #[test]
 fn a_rank_that_returns_an_error_releases_the_others_with_its_error() {

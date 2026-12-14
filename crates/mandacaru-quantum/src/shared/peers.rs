@@ -12,8 +12,8 @@
 //! addition below is done in the type of the state, never in the slot's: the closure of a fold
 //! reads the slots into `T`, adds in `T` and writes the result back.
 use mandacaru_algebra::{slices::Peers, Scalar, OVERLAP_BLOCK};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Buffer, Error, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// The message tag of the exchange of two slices.

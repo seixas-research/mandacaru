@@ -22,7 +22,7 @@ use crate::{
     multipoles::{gradient_integrals, position_integrals},
     scf, spinor_dft, MeanField, MolecularIntegrals,
 };
-use mandacaru_math::{fft::Poisson, product, raised_tolerance, Buffer, Result, C64};
+use mandacaru_math::{fft::Poisson, product, raised_tolerance, Buffer, Result};
 use mandacaru_models::{
     noncollinear,
     noncollinear_xc::SpinorMetaKernel,
@@ -31,7 +31,7 @@ use mandacaru_models::{
     spin::SpinRep,
     xc_kernel::{Kernel as SemilocalKernel, NoncollinearKernel},
 };
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, RealField};
 use num_complex::Complex;
 
 const OCC_DIFF_TOL: f64 = 1e-12;
@@ -599,13 +599,12 @@ fn check_ensemble<R: MolecularReal>(
     Ok(())
 }
 
-/// The excitations of a spinor ensemble (`f64`: the noncollinear kernels are not yet generic in
-/// the precision).
-pub(super) fn spinor_excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+/// The excitations of a spinor ensemble, in the precision of its integrals.
+pub(super) fn spinor_excitations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<Excitations> {
+) -> Result<Excitations<R>> {
     check_ensemble(integrals, reference)?;
     spinor_ensemble_excitations(integrals, reference, request)
 }
@@ -734,26 +733,26 @@ pub(super) fn excitations<R: MolecularReal>(
     })
 }
 
-struct EnsembleSpinor<'a> {
-    integrals: &'a MolecularIntegrals,
+struct EnsembleSpinor<'a, R: MolecularReal = f64> {
+    integrals: &'a MolecularIntegrals<R>,
     coupling: Coupling,
-    orbitals: DMatrix<C64>,
-    energies: Vec<f64>,
-    pairs: Vec<Pair>,
-    delta: Vec<f64>,
-    ao_samples: Buffer<f64>,
-    kernel: Option<NoncollinearKernel>,
-    meta_kernel: Option<(SpinorMetaKernel, Buffer<f64>, Buffer<f64>)>,
-    eri: Option<std::sync::Arc<Eri>>,
-    exchange: f64,
+    orbitals: DMatrix<Complex<R>>,
+    energies: Vec<R>,
+    pairs: Vec<Pair<R>>,
+    delta: Vec<R>,
+    ao_samples: Buffer<R>,
+    kernel: Option<NoncollinearKernel<R>>,
+    meta_kernel: Option<(SpinorMetaKernel<R>, Buffer<R>, Buffer<R>)>,
+    eri: Option<std::sync::Arc<Eri<R>>>,
+    exchange: R,
     factor_coulomb: bool,
     pairs_paw: Vec<(f64, DMatrix<f64>)>,
 }
 
-impl<'a> EnsembleSpinor<'a> {
+impl<'a, R: MolecularReal> EnsembleSpinor<'a, R> {
     fn new(
-        integrals: &'a MolecularIntegrals,
-        reference: &MeanField,
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
         request: &Request,
     ) -> Result<Self> {
         let m = integrals.m();
@@ -780,7 +779,7 @@ impl<'a> EnsembleSpinor<'a> {
                  difference and positive gap",
             ));
         }
-        let delta: Vec<f64> = (0..2).flat_map(|_| pairs.iter().map(|p| p.gap)).collect();
+        let delta: Vec<R> = (0..2).flat_map(|_| pairs.iter().map(|p| p.gap)).collect();
         let ao_samples = super::response::mo_samples(integrals, &DMatrix::identity(m, m))?;
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
@@ -788,21 +787,24 @@ impl<'a> EnsembleSpinor<'a> {
         let mut kernel = None;
         let mut meta_kernel = None;
         let mut eri = None;
-        let mut exchange = 0.;
+        let mut exchange = R::ZERO;
         let mut factor_coulomb = false;
 
         if request.coupling != Coupling::Independent {
             if let Some(name) = reference.functional.as_deref() {
                 let def = mandacaru_models::functional(name)?;
-                let mut channels: Vec<DMatrix<f64>> = (0..4)
+                let mut channels: Vec<DMatrix<R>> = (0..4)
                     .map(|a| noncollinear::component(d, m, a).map(|z| z.re))
                     .collect();
-                if channels[1..4].iter().all(|c| c.amax() < 1e-11) {
+                if channels[1..4]
+                    .iter()
+                    .all(|c| c.amax() < super::spinor::per_type(1e-11, 1e-5))
+                {
                     for c in &mut channels[1..4] {
-                        c.fill(0.);
+                        c.fill(R::ZERO);
                     }
                 }
-                let mut fields = ctx.allocate::<f64>(product(&[4, n])?)?;
+                let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
                 for (a, matrix) in channels.iter().enumerate() {
                     fill_grid_density(
                         ao_samples.as_slice(),
@@ -815,7 +817,7 @@ impl<'a> EnsembleSpinor<'a> {
                 let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
                 if let Some(paw) = paw {
                     for k in 0..n {
-                        fields.as_mut_slice()[k] += paw.core.as_slice()[k];
+                        fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
                     }
                 }
                 let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
@@ -856,16 +858,16 @@ impl<'a> EnsembleSpinor<'a> {
                     }
                     if let Some(scr) = integrals.screening(name)? {
                         eri = Some(scr.eri.clone());
-                        exchange = scr.fraction;
+                        exchange = R::constant(scr.fraction);
                     }
                 }
             } else {
-                eri = Some(integrals.eri()?);
+                eri = Some(R::whole_eri(integrals)?);
                 factor_coulomb = true;
                 exchange = if request.coupling == Coupling::Adiabatic {
-                    1.
+                    R::ONE
                 } else {
-                    0.
+                    R::ZERO
                 };
             }
         }
@@ -901,12 +903,12 @@ impl<'a> EnsembleSpinor<'a> {
         })
     }
 
-    fn spinor_density_change(&self, col: &[f64], antisymmetric: bool) -> DMatrix<C64> {
+    fn spinor_density_change(&self, col: &[R], antisymmetric: bool) -> DMatrix<Complex<R>> {
         let dim = self.orbitals.nrows();
         let half = self.pairs.len();
         let mut y_mo = DMatrix::zeros(dim, dim);
         for (idx, p) in self.pairs.iter().enumerate() {
-            y_mo[(p.i, p.a)] += C64::new(p.weight * col[idx], p.weight * col[half + idx]);
+            y_mo[(p.i, p.a)] += Complex::new(p.weight * col[idx], p.weight * col[half + idx]);
         }
         let op = if antisymmetric {
             &y_mo - y_mo.adjoint()
@@ -916,24 +918,24 @@ impl<'a> EnsembleSpinor<'a> {
         &self.orbitals * op * self.orbitals.adjoint()
     }
 
-    fn apply_symmetric(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply_symmetric(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
         if self.coupling == Coupling::Independent {
             return Ok(out);
         }
         let m = self.integrals.m();
         let n = self.integrals.grid.index.points();
-        let dv = self.integrals.grid.index.dv();
+        let dv = R::constant(self.integrals.grid.index.dv());
         let ctx = &self.integrals.context;
         let half = self.pairs.len();
 
         for c in 0..block.ncols() {
             let dd = self.spinor_density_change(block.column(c).as_slice(), false);
-            let mut f1 = DMatrix::<C64>::zeros(2 * m, 2 * m);
+            let mut f1 = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
 
             // Hartree + XC on grid
             if self.eri.is_none() || self.kernel.is_some() || self.meta_kernel.is_some() {
-                let mut dn = ctx.allocate::<f64>(4 * n)?;
+                let mut dn = ctx.allocate::<R>(4 * n)?;
                 for a in 0..4 {
                     let comp = noncollinear::component(&dd, m, a).map(|z| z.re);
                     fill_grid_density(
@@ -945,27 +947,29 @@ impl<'a> EnsembleSpinor<'a> {
                     );
                 }
                 let mut poisson = Poisson::isolated(ctx, &self.integrals.grid)?;
-                let mut src = ctx.allocate::<C64>(n)?;
-                let mut vh = ctx.allocate::<C64>(n)?;
+                let mut src = ctx.allocate::<Complex<R>>(n)?;
+                let mut vh = ctx.allocate::<Complex<R>>(n)?;
                 for k in 0..n {
-                    src.as_mut_slice()[k] = C64::new(dn.as_slice()[k], 0.);
+                    src.as_mut_slice()[k] = Complex::new(dn.as_slice()[k], R::ZERO);
                 }
                 poisson.solve_into(src.as_slice(), vh.as_mut_slice())?;
-                let vh_re: Vec<f64> = vh.as_slice().iter().map(|z| z.re).collect();
+                let vh_re: Vec<R> = vh.as_slice().iter().map(|z| z.re).collect();
                 let j_mat = integrate_ao_potential(self.ao_samples.as_slice(), n, m, &vh_re, dv)
-                    .map(|v| C64::new(v, 0.));
+                    .map(|v| Complex::new(v, R::ZERO));
                 noncollinear::assemble_into(&mut f1, &[j_mat], m);
 
+                // The PAW pair factors are held in float64 (`PawKohnSham::pairs`): each term is
+                // taken there and rounded once.
                 if !self.pairs_paw.is_empty() {
-                    let charge = noncollinear::component(&dd, m, 0).map(|z| z.re);
+                    let charge = noncollinear::component(&dd, m, 0).map(|z| z.re.report());
                     for (w, mat) in &self.pairs_paw {
                         let val = mat.dot(&charge);
-                        let p_mat = mat.map(|v| C64::new(v * *w * val, 0.));
+                        let p_mat = mat.map(|v| Complex::new(R::constant(v * *w * val), R::ZERO));
                         noncollinear::assemble_into(&mut f1, &[p_mat], m);
                     }
                 }
                 if let Some(kernel) = &self.kernel {
-                    let mut dv_xc = ctx.allocate::<f64>(4 * n)?;
+                    let mut dv_xc = ctx.allocate::<R>(4 * n)?;
                     let mut scratch = kernel.scratch(ctx)?;
                     kernel.apply(
                         ctx,
@@ -974,7 +978,7 @@ impl<'a> EnsembleSpinor<'a> {
                         dv_xc.as_mut_slice(),
                         &mut scratch,
                     )?;
-                    let comps: Vec<DMatrix<C64>> = (0..4)
+                    let comps: Vec<DMatrix<Complex<R>>> = (0..4)
                         .map(|a| {
                             integrate_ao_potential(
                                 self.ao_samples.as_slice(),
@@ -983,7 +987,7 @@ impl<'a> EnsembleSpinor<'a> {
                                 &dv_xc.as_slice()[a * n..(a + 1) * n],
                                 dv,
                             )
-                            .map(|v| C64::new(v, 0.))
+                            .map(|v| Complex::new(v, R::ZERO))
                         })
                         .collect();
                     noncollinear::assemble_into(&mut f1, &comps, m);
@@ -998,20 +1002,20 @@ impl<'a> EnsembleSpinor<'a> {
                     let mut bot = f1.view_mut((m, m), (m, m));
                     bot += &j;
                 }
-                if self.exchange != 0. {
+                if self.exchange != R::ZERO {
                     for sb in 0..2 {
                         for sk in 0..2 {
                             let block_dd = dd.view((sb * m, sk * m), (m, m)).into_owned();
                             let (_, k) = scf::jk(eri, m, &block_dd);
                             let mut dst = f1.view_mut((sb * m, sk * m), (m, m));
-                            dst -= &k * C64::new(self.exchange, 0.);
+                            dst -= &k * Complex::new(self.exchange, R::ZERO);
                         }
                     }
                 }
             }
             let mo = self.orbitals.adjoint() * f1 * &self.orbitals;
             for (idx, p) in self.pairs.iter().enumerate() {
-                let val = mo[(p.i, p.a)] * C64::new(p.weight, 0.);
+                let val = mo[(p.i, p.a)] * Complex::new(p.weight, R::ZERO);
                 out[(idx, c)] = val.re;
                 out[(half + idx, c)] = val.im;
             }
@@ -1019,9 +1023,9 @@ impl<'a> EnsembleSpinor<'a> {
         Ok(out)
     }
 
-    fn apply_antisymmetric(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply_antisymmetric(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
-        if self.coupling != Coupling::Adiabatic || self.exchange == 0. {
+        if self.coupling != Coupling::Adiabatic || self.exchange == R::ZERO {
             return Ok(out);
         }
         let m = self.integrals.m();
@@ -1029,18 +1033,18 @@ impl<'a> EnsembleSpinor<'a> {
         if let Some(eri) = &self.eri {
             for c in 0..block.ncols() {
                 let dd = self.spinor_density_change(block.column(c).as_slice(), true);
-                let mut f1 = DMatrix::<C64>::zeros(2 * m, 2 * m);
+                let mut f1 = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
                 for sb in 0..2 {
                     for sk in 0..2 {
                         let block_dd = dd.view((sb * m, sk * m), (m, m)).into_owned();
                         let (_, k) = scf::jk(eri, m, &block_dd);
                         let mut dst = f1.view_mut((sb * m, sk * m), (m, m));
-                        dst -= &k * C64::new(self.exchange, 0.);
+                        dst -= &k * Complex::new(self.exchange, R::ZERO);
                     }
                 }
                 let mo = self.orbitals.adjoint() * f1 * &self.orbitals;
                 for (idx, p) in self.pairs.iter().enumerate() {
-                    let val = mo[(p.i, p.a)] * C64::new(p.weight, 0.);
+                    let val = mo[(p.i, p.a)] * Complex::new(p.weight, R::ZERO);
                     out[(idx, c)] = val.re;
                     out[(half + idx, c)] = val.im;
                 }
@@ -1050,42 +1054,46 @@ impl<'a> EnsembleSpinor<'a> {
     }
 }
 
-impl Operator for EnsembleSpinor<'_> {
+impl<R: MolecularReal> Operator<R> for EnsembleSpinor<'_, R> {
     fn dimension(&self) -> usize {
         self.delta.len()
     }
-    fn delta(&self) -> &[f64] {
+    fn delta(&self) -> &[R] {
         &self.delta
     }
-    fn sum(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn sum(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
             self.apply_symmetric(block)?,
         ))
     }
-    fn difference(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn difference(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         Ok(super::with_gaps(
             &self.delta,
             block,
             self.apply_antisymmetric(block)?,
         ))
     }
-    fn resonant(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn resonant(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let sym = self.apply_symmetric(block)?;
         let anti = self.apply_antisymmetric(block)?;
-        Ok(super::with_gaps(&self.delta, block, (sym + anti) * 0.5))
+        Ok(super::with_gaps(
+            &self.delta,
+            block,
+            (sym + anti) * R::constant(0.5),
+        ))
     }
     fn spin(&self) -> Spin {
         Spin::Spinor
     }
 }
 
-fn spinor_ensemble_excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+fn spinor_ensemble_excitations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<Excitations> {
+) -> Result<Excitations<R>> {
     if request.spin.is_some() {
         return Err(invalid("a spinor reference mixes spins: leave spin unset"));
     }
@@ -1104,14 +1112,14 @@ fn spinor_ensemble_excitations(
     let m = integrals.m();
     let r = position_integrals(integrals, [0.; 3])?;
     let g = gradient_integrals(integrals)?;
-    let r_mo: [DMatrix<C64>; 3] = r.map(|mat| {
+    let r_mo: [DMatrix<Complex<R>>; 3] = r.map(|mat| {
         let mut full = DMatrix::zeros(2 * m, 2 * m);
-        noncollinear::assemble_into(&mut full, &[mat.map(|x| C64::new(x, 0.))], m);
+        noncollinear::assemble_into(&mut full, &[mat.map(|x| Complex::new(x, R::ZERO))], m);
         op.orbitals.adjoint() * full * &op.orbitals
     });
-    let g_mo: [DMatrix<C64>; 3] = g.map(|mat| {
+    let g_mo: [DMatrix<Complex<R>>; 3] = g.map(|mat| {
         let mut full = DMatrix::zeros(2 * m, 2 * m);
-        noncollinear::assemble_into(&mut full, &[mat.map(|x| C64::new(x, 0.))], m);
+        noncollinear::assemble_into(&mut full, &[mat.map(|x| Complex::new(x, R::ZERO))], m);
         op.orbitals.adjoint() * full * &op.orbitals
     });
 
@@ -1131,22 +1139,23 @@ fn spinor_ensemble_excitations(
         let omega = solved.values[idx];
         let plus = solved.plus.column(idx);
         let minus = solved.minus.column(idx);
-        let mut mu = [C64::new(0., 0.); 3];
-        let mut vel = [C64::new(0., 0.); 3];
+        let mut mu = [Complex::new(R::ZERO, R::ZERO); 3];
+        let mut vel = [Complex::new(R::ZERO, R::ZERO); 3];
         let mut root_trans = Vec::new();
         for (k, p) in op.pairs.iter().enumerate() {
-            let vp = C64::new(plus[k], plus[half + k]);
-            let vm = C64::new(minus[k], minus[half + k]);
-            let x = (vp + vm) * C64::new(0.5, 0.);
-            let y = (vp - vm) * C64::new(0.5, 0.);
+            let vp = Complex::new(plus[k], plus[half + k]);
+            let vm = Complex::new(minus[k], minus[half + k]);
+            let half = Complex::new(R::constant(0.5), R::ZERO);
+            let x = (vp + vm) * half;
+            let y = (vp - vm) * half;
             for axis in 0..3 {
-                let wr = r_mo[axis][(p.i, p.a)] * C64::new(p.weight, 0.);
-                let wg = g_mo[axis][(p.i, p.a)] * C64::new(p.weight, 0.);
+                let wr = r_mo[axis][(p.i, p.a)] * Complex::new(p.weight, R::ZERO);
+                let wg = g_mo[axis][(p.i, p.a)] * Complex::new(p.weight, R::ZERO);
                 mu[axis] += wr * x + (wr * y).conj();
                 vel[axis] += wg * x - (wg * y).conj();
             }
-            let weight = vp.norm_sqr().max(0.);
-            if weight > 0.01 {
+            let weight = RealField::max(vp.norm_sqr(), R::ZERO);
+            if weight > R::constant(0.01) {
                 root_trans.push(Transition {
                     channel: 0,
                     occupied: p.i,
@@ -1155,20 +1164,23 @@ fn spinor_ensemble_excitations(
                 });
             }
         }
-        let mu_re = mu.map(|z| z.norm());
-        let vel_re = vel.map(|z| z.norm());
+        let mu_re = mu.map(|z| z.re.hyp(z.im));
+        let vel_re = vel.map(|z| z.re.hyp(z.im));
         energies.push(omega);
-        oscillator_strengths.push(2. / 3. * omega * mu.iter().map(|z| z.norm_sqr()).sum::<f64>());
+        oscillator_strengths
+            .push(R::constant(2. / 3.) * omega * mu.iter().map(|z| z.norm_sqr()).sum::<R>());
         transition_dipoles.push(mu_re);
         velocity_oscillator_strengths
-            .push(2. / 3. * vel.iter().map(|z| z.norm_sqr()).sum::<f64>() / omega);
+            .push(R::constant(2. / 3.) * vel.iter().map(|z| z.norm_sqr()).sum::<R>() / omega);
         transition_velocities.push(vel_re);
         spinor_dipoles.push(mu);
         spinor_velocities.push(vel);
         residuals.push(solved.residuals[idx]);
         transitions.push(root_trans);
         // Each complex spinor root appears as a real pair `(k, i k)`.
-        if idx + 1 < count && (solved.values[idx + 1] - omega).abs() < 1e-6 {
+        if idx + 1 < count
+            && (solved.values[idx + 1] - omega).mag() < super::spinor::per_type(1e-6, 1e-4)
+        {
             idx += 2;
         } else {
             idx += 1;
@@ -1176,7 +1188,11 @@ fn spinor_ensemble_excitations(
     }
 
     let mut lowdin = DMatrix::zeros(2 * m, 2 * m);
-    noncollinear::assemble_into(&mut lowdin, &[integrals.lowdin.map(|x| C64::new(x, 0.))], m);
+    noncollinear::assemble_into(
+        &mut lowdin,
+        &[integrals.lowdin.map(|x| Complex::new(x, R::ZERO))],
+        m,
+    );
 
     Ok(Excitations {
         approximation: request.approximation,

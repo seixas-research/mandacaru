@@ -148,6 +148,11 @@ pub struct PyMeanField {
     /// The excited state of an `excited_state=` request: its energy and gradient are the
     /// snapshot's and `gradient()`'s; the excitations of `get_excitations` stay the reference's.
     pub(crate) excited: Option<Arc<Excited>>,
+    /// A float32 molecule's state (collinear or spinor) as its SCF left it, with the float32
+    /// integrals it ran on (`inner` is its widening): the consumers generic in the scalar (the
+    /// linear response of `molecular_excitations`, the excited state and the real-time
+    /// propagation) run on these, in float32. `None` for a float64 molecule.
+    pub(crate) narrow: Option<(Arc<MolecularIntegrals<f32>>, Arc<MeanField<f32>>)>,
 }
 /// The force-grade polish of a quantum force (`quantum::response::Gradient::polish`): `None`
 /// without an ansatz (the state is taken as stationary), else `{"status": ...}` with the numbers
@@ -1145,7 +1150,13 @@ impl PyMeanField {
 
     fn gradient<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         if let Some(excited) = &self.excited {
-            return excited_gradient(py, excited, &self.integrals, &self.inner);
+            return excited_gradient(
+                py,
+                excited,
+                &self.integrals,
+                &self.inner,
+                self.narrow.as_ref(),
+            );
         }
         let gradient = py
             .detach(|| self.integrals.gradient(&self.inner))

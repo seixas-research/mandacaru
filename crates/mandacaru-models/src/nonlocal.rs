@@ -175,13 +175,21 @@ fn local<S: Scalar>(
     }
     let kappa =
         S::constant(options.b * 1.5 * PI * (9. * PI).powf(-1. / 6.)) * n.powf(S::constant(1. / 6.));
-    let gap2 = S::constant(options.c) * (sigma / (n * n)).powi(2);
+    let ratio = sigma / (n * n);
+    let gap2 = S::constant(options.c) * ratio.powi(2);
     let omega = (gap2 + S::constant(4. * PI) * n / S::constant(3.)).sqrt();
     let q = omega / kappa;
     let dqdn = (S::constant(-4.) * gap2 / n + S::constant(4. * PI / 3.))
         / (S::constant(2.) * omega * kappa)
         - q / (S::constant(6.) * n);
-    let dqds = S::constant(options.c) * sigma / (n.powi(4) * omega * kappa);
+    // `n^4` underflows float32 below n ~ 1e-10 (0 / 0 at sigma = 0): there the same quotient is
+    // taken as `c (sigma / n^2) / (omega kappa) / n^2`, whose `ratio / omega` is at most
+    // `1 / sqrt(c)`. Float64 keeps the expression as written.
+    let dqds = if S::TOLERANCE_UNIT > S::ZERO {
+        S::constant(options.c) * (ratio / (omega * kappa)) / (n * n)
+    } else {
+        S::constant(options.c) * sigma / (n.powi(4) * omega * kappa)
+    };
     let (h, dh) = saturation(q, options.q_cut);
     let (p, dp) = splines.value(h, column);
     let weight = n * kappa.powf(S::constant(-1.5));
@@ -1234,6 +1242,41 @@ pub fn strain<S: Scalar>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The float32 local functions stay finite down to the density cut, where `n^4` underflows
+    /// float32 (`0 / 0` at `sigma = 0`, `inf` past it): `sigma dtheta/dsigma` follows float64 to
+    /// float32 rounding of its largest value over each density.
+    #[test]
+    fn float32_local_functions_are_finite_where_the_fourth_power_underflows() {
+        let ctx = Context::new(Some(1), 1 << 24).unwrap();
+        let options = Options::default();
+        let splines = Cardinals::new(&ctx, &options).unwrap();
+        for n in [2e-12f64, 1e-11, 3e-11, 1e-10, 1e-8, 1e-4, 1e-1] {
+            for column in [0, options.nodes / 2, options.nodes - 1] {
+                let mut wide: Vec<f64> = vec![];
+                let mut narrow: Vec<f64> = vec![];
+                for s in [0f64, 1e-30, 1e-24, 1e-20, 1e-12, 1e-6, 1.] {
+                    let sigma = s * n;
+                    let (t, dn, ds): (f64, f64, f64) = local(n, sigma, &options, &splines, column);
+                    let (t32, dn32, ds32) =
+                        local(n as f32, sigma as f32, &options, &splines, column);
+                    assert!(
+                        t32.is_finite() && dn32.is_finite() && ds32.is_finite(),
+                        "{n} {s}"
+                    );
+                    assert!(t.is_finite() && dn.is_finite() && ds.is_finite());
+                    wide.push(sigma * ds);
+                    narrow.push(f64::from(sigma as f32) * f64::from(ds32));
+                }
+                let scale = wide.iter().fold(0f64, |a, v| a.max(v.abs()));
+                for (a, b) in wide.iter().zip(&narrow) {
+                    assert!(
+                        (a - b).abs() <= 1e-3 * scale + 1e-30,
+                        "{n}: {a} against {b}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn analytic_transform_matches_independent_radial_quadrature() {
         let steps = 200_000;

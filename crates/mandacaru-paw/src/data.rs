@@ -438,7 +438,16 @@ impl Species {
             ctx.copy_slice(r_slice)?,
             ctx.copy_slice(xc_core_slice)?,
         )?;
-        let xc_core_tau = crate::fields::core_kinetic(ctx, &xc_core)?;
+        // A version 4 record stores the kinetic-energy density of its core; a version 3 one has
+        // the von Weizsaecker form of the smooth core.
+        let xc_core_tau = match &ds.smooth_core_tau {
+            Some(stored) => Cubic::new(
+                ctx,
+                ctx.copy_slice(r_slice)?,
+                ctx.copy_slice(stored.as_slice())?,
+            )?,
+            None => crate::fields::core_kinetic(ctx, &xc_core)?,
+        };
         let local_radius = ds.r_cut_local;
         let sphere = channels
             .iter()

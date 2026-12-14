@@ -16,13 +16,6 @@ import numpy as np
 from .. import _native
 
 
-def ion_width(grid):
-    """The Gaussian ion width (Bohr) of the local-potential split; ``None`` keeps the Rust default,
-    1.4 times the coarsest grid step. A strain-difference oracle holds it at the unstrained cell's
-    value, the pin of the analytic stress, by replacing this function."""
-    return None
-
-
 def _filter_wavevector(options):
     """The Fourier-filter cutoff wave-vector in Bohr^-1 for the Rust request (``None``: pi/h)."""
     spec = options.get("filter_cutoff")
@@ -50,6 +43,9 @@ def native_setup(driver, atoms, family, options, moments, spinor, start):
     driver.periodic_problem = driver.context.periodic_problem_from_request(
         json.dumps(request), dataset_paths
     )
+    # The automatic filter and ion width follow the grid step of the first cell at a grid count and
+    # species; the later cells of a fixed-count scan hold them (``setup_request``).
+    driver.__dict__.setdefault("_held", {}).setdefault((*request["grid_shape"], atoms.get_chemical_formula()), driver.periodic_problem.discretization)
     driver._orbital_groups = driver.periodic_problem.orbital_groups
     driver._geometry_seconds = perf_counter() - start
 
@@ -117,12 +113,13 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     }
     from .basis_recipe import element_recipe
     cutoff = _filter_wavevector(options)
+    held = cutoff is None and options.get("filter_cutoff") is not False and driver.__dict__.get("_held", {}).get((*g.shape, atoms.get_chemical_formula()))
+    cutoff = held[0] if held else cutoff
     recipe_cutoff = None if options.get("filter_cutoff") is False else ("auto" if cutoff is None else float(cutoff))
     request["recipes"] = {symbol: element_recipe(family, options, symbol, recipe_cutoff)
                           for symbol in unique_species}
     if cutoff is not None: request["filter_cutoff"] = float(cutoff)
-    if (width := ion_width(g)) is not None:
-        request["sigma"] = float(width)
+    if held: request["sigma"] = float(held[1])
     if (hubbard_u := getattr(driver, "_hubbard_u", None)) is not None:
         request["hubbard_u"] = json.loads(hubbard_u) if isinstance(hubbard_u, str) else hubbard_u
     if (s := getattr(driver, "_solvent_options", None)): request.update({("temperature" if k == "electrolyte_temperature" else k): v for k, v in s.items()})

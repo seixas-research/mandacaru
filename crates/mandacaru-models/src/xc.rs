@@ -13,8 +13,10 @@ const POINT_TASK: usize = 2048;
 
 mod ad;
 mod hybrid;
+mod wide;
 
 pub use ad::Scalar;
+use ad::{tangent_seeds, unseed, unseed_partial};
 pub(crate) use ad::{Jet, Taylor2};
 pub use hybrid::{
     exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch, hole_kink_gradient,
@@ -23,6 +25,7 @@ pub use hybrid::{
 use hybrid::{
     hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,
 };
+use wide::Wide;
 
 /// The LDA or PBE point function of `name`: the two functionals of the atomic and radial
 /// solvers.
@@ -105,7 +108,16 @@ fn lyp<S: Scalar>(up: Jet<S>, dn: Jet<S>, suu: Jet<S>, sud: Jet<S>, sdd: Jet<S>)
     let rho = up + dn;
     let rho_m13 = rho.pow(-1. / 3.);
     let gamma = 1. + d * rho_m13;
-    let omega = (-c * rho_m13).exp() / gamma * rho.pow(-11. / 3.);
+    // `exp(-c rho^(-1/3)) rho^(-11/3)`. Its second partials form `rho^(-17/3)`, which passes the
+    // largest float32 below a density of about 1.6e-7 while the exponential has already gone to
+    // zero (an infinity times zero). There the one exponential of the summed exponents is taken
+    // instead: the same number, with no power that overflows. Float64 never reaches the branch
+    // (`rho^(-17/3)` is 1e68 at the 1e-12 floor), so its bits are those of the direct form.
+    let omega = if rho.re().powf(-17. / 3.) < S::LARGEST {
+        (-c * rho_m13).exp() / gamma * rho.pow(-11. / 3.)
+    } else {
+        (-c * rho_m13 - (11. / 3.) * rho.ln()).exp() / gamma
+    };
     let delta = c * rho_m13 + d * rho_m13 / gamma;
     let sigma_tot = suu + 2. * sud + sdd;
     let local = -4. * a / gamma * (up * dn) / rho;
@@ -311,6 +323,19 @@ pub(super) fn semilocal_with_corr_scale<S: Scalar>(
     }
     f
 }
+/// The powers of the total density the variables of a point are seeded with in float32
+/// ([`tangent_seeds`]): `(up, down, uu, ud, dd)` for the semilocal Hessians and their curves, and
+/// r2SCAN's `(.., tau_up, tau_down)` for its second and third partials (the third, one level
+/// deeper, needs the larger contraction seed). Scanned against float64 over total densities
+/// 1e-12 to 10, polarizations 0 to 1 and reduced gradients 0 to 1000 (every second partial of
+/// PBE, B3LYP and HSE06, every second and third of r2SCAN): no partial within the float32 range
+/// comes out nonfinite, and none further from float64 than with unit seeds by more than 1e-6 of
+/// the largest entry of its rows. The seeds are the cheap tier: a point they leave nonfinite (a
+/// steeper gradient) takes the [`Wide`] evaluation of `impl GridReal for f32`, seven to nine
+/// times the cost of float32, which unit seeds alone would send a quarter to a third of the
+/// sweep to.
+const GGA_SEED_POWERS: [f64; 5] = [0.25, 0.25, 4. / 3., 4. / 3., 4. / 3.];
+const META_SEED_POWERS: [f64; 7] = [1., 1., 2., 2., 2., 1., 1.];
 /// The energy per volume of LDA, PBE or the HSE06 semilocal part at `(up, down, uu, ud, dd)`, its five partials and
 /// their 5 x 5 symmetric matrix of second partials (the point kernel), from the same
 /// expression as [`partials_relativistic`] evaluated forward over forward. Exact up to
@@ -340,7 +365,9 @@ pub(crate) fn point_hessian_as<T: Scalar>(
             [[T::constant(0.); 5]; 5],
         ));
     }
-    let variables = std::array::from_fn(|i| Jet::variable(Jet::<T>::variable(values[i], i), i));
+    let seeds = tangent_seeds::<T, 5>(values[0].re() + values[1].re(), GGA_SEED_POWERS);
+    let variables =
+        std::array::from_fn(|i| Jet::seeded(Jet::<T>::seeded(values[i], i, seeds[i]), i, seeds[i]));
     let f = match kind {
         Semilocal::Lda
         | Semilocal::Pbe
@@ -368,12 +395,13 @@ pub(crate) fn point_hessian_as<T: Scalar>(
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
         }
     };
-    let first: [T; 5] = std::array::from_fn(|i| f.d[i].v);
+    let first: [T; 5] = std::array::from_fn(|i| unseed(f.d[i].v, seeds[i]));
     let mut second = [[T::constant(0.); 5]; 5];
     for (i, row) in second.iter_mut().enumerate() {
         for (j, value) in row.iter_mut().enumerate() {
             // The two mixed orders differ only by round-off; their mean is symmetric exactly.
-            *value = T::constant(0.5) * (f.d[i].d[j] + f.d[j].d[i]);
+            let mean = T::constant(0.5) * (f.d[i].d[j] + f.d[j].d[i]);
+            *value = unseed_partial(mean, &[seeds[i], seeds[j]]);
         }
     }
     if !f.v.v.re().is_finite()
@@ -453,8 +481,9 @@ pub(crate) fn curve_hessian<T: Scalar>(
         let z = Taylor2::<T>::constant(0.);
         return Ok((z, [z; 5], [[z; 5]; 5]));
     }
-    let _half = Taylor2::<T>::constant(0.5);
-    let variables = std::array::from_fn(|i| Jet::variable(Jet::variable(values[i], i), i));
+    let seeds = tangent_seeds::<T, 5>(values[0].c[0].re() + values[1].c[0].re(), GGA_SEED_POWERS);
+    let variables =
+        std::array::from_fn(|i| Jet::seeded(Jet::seeded(values[i], i, seeds[i]), i, seeds[i]));
     let f = match kind {
         Semilocal::Lda
         | Semilocal::Pbe
@@ -483,9 +512,13 @@ pub(crate) fn curve_hessian<T: Scalar>(
         }
     };
     let half = Taylor2::<T>::constant(0.5);
-    let first: [Taylor2<T>; 5] = std::array::from_fn(|i| f.d[i].v);
-    let second: [[Taylor2<T>; 5]; 5] =
-        std::array::from_fn(|i| std::array::from_fn(|j| (f.d[i].d[j] + f.d[j].d[i]) * half));
+    let first: [Taylor2<T>; 5] = std::array::from_fn(|i| unseed(f.d[i].v, seeds[i]));
+    let second: [[Taylor2<T>; 5]; 5] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let mean = (f.d[i].d[j] + f.d[j].d[i]) * half;
+            Taylor2::new(mean.c.map(|c| unseed_partial(c, &[seeds[i], seeds[j]])))
+        })
+    });
     if first
         .iter()
         .chain(second.iter().flatten())
@@ -541,7 +574,7 @@ pub(crate) fn point_partials_as<S: Scalar>(
         value.re().is_finite() && partials.iter().all(|d| d.re().is_finite())
     };
     match kind {
-        Semilocal::Hf => return Ok((S::constant(0.), [S::constant(0.); 7])),
+        Semilocal::Hf => Ok((S::constant(0.), [S::constant(0.); 7])),
         Semilocal::Lda
         | Semilocal::Pbe
         | Semilocal::RegPbe
@@ -620,8 +653,26 @@ fn meta<S: Scalar>(variables: [Jet<S>; 7], relativistic: bool) -> Result<Jet<S>>
         }
         sigma = sigma - sigma.re();
     }
-    let z = (1. - S::POLARIZATION_GAP) * (up - dn) / total;
-    Ok(f + r2_correlation(total, z, sigma, tu + td))
+    Ok(f + r2_correlation(total, spin_split(up, dn, total), sigma, tu + td))
+}
+
+/// The polarization `z = (1 - gap) (up - dn) / total` of r2SCAN's correlation with `1 + z` and
+/// `1 - z`, its spin-scaling arguments. In float64 they are `1 +- z` at its gap of 1e-12. In
+/// float32 that gap is the float64 one too, which `1 - z` cannot carry as a difference (`1 - 1e-12`
+/// rounds to one; the arithmetic's own gap was 1.2e-7, and the minority slope of a fully polarized
+/// point, `phi' ~ (1 - z)^(-1/3)`, came out 50 times smaller than float64's), so the two are formed
+/// without the cancellation: `1 -+ z = (2 dn + gap (up - dn)) / total` and
+/// `(2 up - gap (up - dn)) / total`, the same functions of the densities.
+fn spin_split<S: Scalar>(up: Jet<S>, dn: Jet<S>, total: Jet<S>) -> [Jet<S>; 3] {
+    const GAP: f64 = <f64 as Scalar>::POLARIZATION_GAP;
+    if S::POLARIZATION_GAP > GAP {
+        let d = up - dn;
+        let z = (1. - GAP) * d / total;
+        [z, (2. * up - GAP * d) / total, (2. * dn + GAP * d) / total]
+    } else {
+        let z = (1. - S::POLARIZATION_GAP) * (up - dn) / total;
+        [z, 1. + z, 1. - z]
+    }
 }
 
 /// The r2SCAN energy per volume at `(up, down, uu, ud, dd, tau_up, tau_down)`, its seven partials
@@ -654,14 +705,16 @@ pub(crate) fn point_hessian_meta_as<S: Scalar>(
             "point XC requires finite physical densities, diagonal contractions and kinetic densities",
         ));
     }
-    let variables = std::array::from_fn(|i| Jet::variable(Jet::<S>::variable(values[i], i), i));
+    let seeds = tangent_seeds::<S, 7>(values[0].re() + values[1].re(), META_SEED_POWERS);
+    let variables =
+        std::array::from_fn(|i| Jet::seeded(Jet::<S>::seeded(values[i], i, seeds[i]), i, seeds[i]));
     let f = meta(variables, relativistic)?;
-    let first: [S; 7] = std::array::from_fn(|i| f.d[i].v);
+    let first: [S; 7] = std::array::from_fn(|i| unseed(f.d[i].v, seeds[i]));
     let half = S::constant(0.5);
     let mut second = [[S::constant(0.); 7]; 7];
     for (i, row) in second.iter_mut().enumerate() {
         for (j, value) in row.iter_mut().enumerate() {
-            *value = half * (f.d[i].d[j] + f.d[j].d[i]);
+            *value = unseed_partial(half * (f.d[i].d[j] + f.d[j].d[i]), &[seeds[i], seeds[j]]);
         }
     }
     if !f.v.v.re().is_finite()
@@ -702,25 +755,34 @@ pub(crate) fn point_third_meta_as<S: Scalar>(
             "point XC requires finite physical densities, diagonal contractions and kinetic densities",
         ));
     }
+    let seeds = tangent_seeds::<S, 7>(values[0].re() + values[1].re(), META_SEED_POWERS);
     let variables = std::array::from_fn(|i| {
-        Jet::variable(Jet::variable(Jet::<S>::variable(values[i], i), i), i)
+        let inner = Jet::<S>::seeded(values[i], i, seeds[i]);
+        Jet::seeded(Jet::seeded(inner, i, seeds[i]), i, seeds[i])
     });
     let f = meta(variables, relativistic)?;
     let half = S::constant(0.5);
     let sixth = S::constant(6.);
-    let first: [S; 7] = std::array::from_fn(|i| f.d[i].v.v);
-    let second: [[S; 7]; 7] =
-        std::array::from_fn(|i| std::array::from_fn(|j| half * (f.d[i].d[j].v + f.d[j].d[i].v)));
+    let first: [S; 7] = std::array::from_fn(|i| unseed(f.d[i].v.v, seeds[i]));
+    let second: [[S; 7]; 7] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            unseed_partial(
+                half * (f.d[i].d[j].v + f.d[j].d[i].v),
+                &[seeds[i], seeds[j]],
+            )
+        })
+    });
     let third: [[[S; 7]; 7]; 7] = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             std::array::from_fn(|k| {
-                (f.d[i].d[j].d[k]
+                let mean = (f.d[i].d[j].d[k]
                     + f.d[i].d[k].d[j]
                     + f.d[j].d[i].d[k]
                     + f.d[j].d[k].d[i]
                     + f.d[k].d[i].d[j]
                     + f.d[k].d[j].d[i])
-                    / sixth
+                    / sixth;
+                unseed_partial(mean, &[seeds[i], seeds[j], seeds[k]])
             })
         })
     });
@@ -825,28 +887,34 @@ fn pw_slope<S: Scalar>(rs: Jet<S>, params: [f64; 6]) -> Jet<S> {
     let dq = a * (b1 / rs.pow(0.5) + 2. * b2 + 3. * b3 * rs.pow(0.5) + 4. * b4 * rs);
     -2. * a * a1 * (1. / q).ln1p() + 2. * a * (1. + a1 * rs) * dq / (q * q + q)
 }
-fn polarized_pw<S: Scalar>(rs: Jet<S>, z: Jet<S>, derivative: bool) -> Jet<S> {
-    let fz = ((1. + z).pow(4. / 3.) + (1. - z).pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.);
+fn polarized_pw<S: Scalar>(rs: Jet<S>, [z, plus, minus]: [Jet<S>; 3], derivative: bool) -> Jet<S> {
+    let fz = (plus.pow(4. / 3.) + minus.pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.);
     let evaluate: fn(Jet<S>, [f64; 6]) -> Jet<S> = if derivative { pw_slope::<S> } else { pw::<S> };
     let para = evaluate(rs, [0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294]);
     let ferro = evaluate(rs, [0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517]);
     let stiffness = -evaluate(rs, [0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671]);
     para + stiffness * fz * (1. - z.pow(4.)) / 1.709921 + (ferro - para) * fz * z.pow(4.)
 }
-fn r2_correlation<S: Scalar>(rho: Jet<S>, z: Jet<S>, sigma: Jet<S>, tau: Jet<S>) -> Jet<S> {
+fn r2_correlation<S: Scalar>(
+    rho: Jet<S>,
+    split: [Jet<S>; 3],
+    sigma: Jet<S>,
+    tau: Jet<S>,
+) -> Jet<S> {
+    let [z, plus, minus] = split;
     let gamma = (1. - 2f64.ln()) / (PI * PI);
     let kf2 = (3. * PI * PI * rho).pow(2. / 3.);
     let p = sigma / (4. * kf2 * rho * rho);
     let tw = sigma / (8. * rho);
-    let ds = 0.5 * ((1. + z).pow(5. / 3.) + (1. - z).pow(5. / 3.));
-    let dx = 0.5 * ((1. + z).pow(4. / 3.) + (1. - z).pow(4. / 3.));
-    let phi = 0.5 * ((1. + z).pow(2. / 3.) + (1. - z).pow(2. / 3.));
+    let ds = 0.5 * (plus.pow(5. / 3.) + minus.pow(5. / 3.));
+    let dx = 0.5 * (plus.pow(4. / 3.) + minus.pow(4. / 3.));
+    let phi = 0.5 * (plus.pow(2. / 3.) + minus.pow(2. / 3.));
     let phi3 = phi.pow(3.);
     let alpha = alpha_floor((tau - tw) / (0.3 * kf2 * rho * ds + 0.001 * tw));
     let damping = (-p * p / 0.361f64.powi(4)).exp();
     let rs = (3. / (4. * PI * rho)).pow(1. / 3.);
-    let e1 = polarized_pw(rs, z, false);
-    let de1 = polarized_pw(rs, z, true);
+    let e1 = polarized_pw(rs, split, false);
+    let de1 = polarized_pw(rs, split, true);
     let gc = (1. - 2.3631 * (dx - 1.)) * (1. - z.pow(12.));
     let den = 1. + 0.0889 * rs.pow(0.5) + 0.125541 * rs;
     let e0 = -0.0285764 / den;
@@ -952,6 +1020,33 @@ impl GridReal for f64 {
     ) -> Result<(f64, [f64; 7], [[f64; 7]; 7])> {
         point_hessian_meta_as(values, relativistic)
     }
+    fn noncollinear_point(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f64>,
+    ) -> Result<super::noncollinear_gga::Partials<f64>> {
+        super::noncollinear_gga::evaluate(point, fields)
+    }
+    fn noncollinear_record(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f64>,
+    ) -> Result<Vec<f64>> {
+        super::noncollinear_gga::record(point, fields)
+    }
+    fn noncollinear_slope(
+        point: &super::noncollinear_gga::Semilocal,
+        tape: &[f64],
+        fields: &super::noncollinear_gga::Fields<f64>,
+        change: &super::noncollinear_gga::Fields<f64>,
+    ) -> Result<super::noncollinear_gga::Partials<f64>> {
+        Ok(super::noncollinear_gga::directional_replayed(point, tape, fields, change)?.1)
+    }
+    fn noncollinear_second(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f64>,
+        change: &super::noncollinear_gga::Fields<f64>,
+    ) -> Result<super::noncollinear_gga::Partials<f64>> {
+        super::noncollinear_gga::second_change(point, fields, change)
+    }
     fn point_third_meta(values: [f64; 7], relativistic: bool) -> Result<MetaThirdPartials<f64>> {
         point_third_meta_as(values, relativistic)
     }
@@ -1004,6 +1099,34 @@ impl GridReal for f64 {
         )
     }
 }
+/// A value or a first partial of a [`Wide`] evaluation in float32: one past the float32 range has
+/// no float32 value, and refuses.
+fn narrow_value(x: Wide) -> Result<f32> {
+    x.value()
+        .ok_or_else(|| invalid("an XC value or potential beyond the float32 range"))
+}
+fn narrow_values<const N: usize>(x: [Wide; N]) -> Result<[f32; N]> {
+    let mut out = [0f32; N];
+    for (o, v) in out.iter_mut().zip(x) {
+        *o = narrow_value(v)?;
+    }
+    Ok(out)
+}
+/// A value or a partial along a curve: its value at the curve's start is a value
+/// ([`narrow_value`]), its `t` and `t^2` coefficients kernels ([`Wide::partial`]).
+fn narrow_series(x: [Wide; 3]) -> Result<[f32; 3]> {
+    Ok([narrow_value(x[0])?, x[1].partial(), x[2].partial()])
+}
+fn narrow_all<A: Copy, B: Copy + Default, const N: usize>(
+    x: [A; N],
+    narrow: impl Fn(A) -> Result<B>,
+) -> Result<[B; N]> {
+    let mut out = [B::default(); N];
+    for (o, v) in out.iter_mut().zip(x) {
+        *o = narrow(v)?;
+    }
+    Ok(out)
+}
 impl GridReal for f32 {
     const WEIGHT_CUTOFF: Self = 1e-10;
     const SUM_CHUNK: usize = 256;
@@ -1023,59 +1146,133 @@ impl GridReal for f32 {
     // The float32 thresholds of the noncollinear meta-GGA, set from the same reasoning as the
     // gradient layer's: the quotients carry `eps / ratio` of rounding, so the quotient of branch
     // values is taken down to a hundred roundings' ratio; the gradients are round-off below a
-    // hundred roundings of `n^(4/3)`; the kernel's shifted mean sits two decades above its floor;
-    // the floor is 1e-4 of the scale (1e-6 gave 12 of 60 points above a hundredth of the largest
-    // kernel entry, 1e-4 gave 6, and the worst entry above 1e-2 is the `tau`-`T` coupling, 1.2 mu
-    // in float64, which the shifted mean averages to zero where `|T|` is below the floor); every
-    // spin quantity below ten roundings is zero; the central difference steps by a twentieth
+    // thousand roundings of `n^(4/3)` (a hundred, 1e-5, kept the corner quotient of the
+    // magnetization's gradient at the bond midpoint of the spinor r2SCAN H2+ cation, where
+    // `sqrt(g + C) = 1.5e-6` is 4e-6 of `n^(4/3)`: its transverse `(grad m_x, grad m_x)` entry came
+    // out -3.5e-2 against float64's -1.78e-2, and the spin-flip root 1.3e-4 Ha off); the
+    // kernel's shifted mean sits two decades above its floor; the floor is 1e-4 of the scale
+    // (1e-6 gave 12 of 60 points above a hundredth of the largest kernel entry, 1e-4 gave 6,
+    // and the worst entry above 1e-2 is the `tau`-`T` coupling, 1.2 mu in float64, which the
+    // shifted mean averages to zero where `|T|` is below the floor); every spin quantity below
+    // ten roundings is zero; the central difference steps by a twentieth
     // (5e-2 gave the smaller distance from float64 than 1e-2). `noncollinear_meta_f32.rs`
     // measures each against float64: the kernel holds to 5e-2 of its largest entry, and the second
     // change at a magnetized point, the central difference of that kernel, stays far from float64
-    // (printed there; `SpinorMetaKernel`, its only consumer, runs in float64).
+    // (printed there; `SpinorMetaKernel`, its only consumer, takes the kernel and the second
+    // change at the reference's precision, float32 included).
     const META_SERIES: Self = 1e-2;
-    const META_GRADIENT_NOISE: Self = 1e-5;
+    const META_GRADIENT_NOISE: Self = 1e-4;
     const META_FLOOR: Self = 1e-4;
     const META_SHIFT: Self = 2e-2;
     const META_UNPOLARIZED: Self = 1e-6;
     const META_STEP: Self = 5e-2;
+    // Each point function evaluates in float32, and where that is not finite (an intermediate
+    // passed the float32 range), in [`Wide`], rounded back by [`narrow_value`] and
+    // [`narrow_series`] (a value, a potential) or [`Wide::partial`] (a kernel).
     fn point_hessian_meta(
         values: [f32; 7],
         relativistic: bool,
     ) -> Result<(f32, [f32; 7], [[f32; 7]; 7])> {
-        point_hessian_meta_as(values, relativistic)
+        point_hessian_meta_as(values, relativistic).or_else(|_| {
+            let (f, p, h) = point_hessian_meta_as(values.map(Wide::of), relativistic)?;
+            Ok((
+                narrow_value(f)?,
+                narrow_values(p)?,
+                h.map(|r| r.map(Wide::partial)),
+            ))
+        })
+    }
+    fn noncollinear_point(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f32>,
+    ) -> Result<super::noncollinear_gga::Partials<f32>> {
+        super::noncollinear_gga::evaluate(point, fields)
+    }
+    fn noncollinear_record(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f32>,
+    ) -> Result<Vec<f32>> {
+        super::noncollinear_gga::record(point, fields)
+    }
+    fn noncollinear_slope(
+        point: &super::noncollinear_gga::Semilocal,
+        tape: &[f32],
+        fields: &super::noncollinear_gga::Fields<f32>,
+        change: &super::noncollinear_gga::Fields<f32>,
+    ) -> Result<super::noncollinear_gga::Partials<f32>> {
+        Ok(super::noncollinear_gga::directional_replayed(point, tape, fields, change)?.1)
+    }
+    fn noncollinear_second(
+        point: &super::noncollinear_gga::Semilocal,
+        fields: &super::noncollinear_gga::Fields<f32>,
+        change: &super::noncollinear_gga::Fields<f32>,
+    ) -> Result<super::noncollinear_gga::Partials<f32>> {
+        super::noncollinear_gga::second_change(point, fields, change)
     }
     fn point_third_meta(values: [f32; 7], relativistic: bool) -> Result<MetaThirdPartials<f32>> {
-        point_third_meta_as(values, relativistic)
+        point_third_meta_as(values, relativistic).or_else(|_| {
+            let (f, p, h, t) = point_third_meta_as(values.map(Wide::of), relativistic)?;
+            Ok((
+                narrow_value(f)?,
+                narrow_values(p)?,
+                h.map(|r| r.map(Wide::partial)),
+                t.map(|h| h.map(|r| r.map(Wide::partial))),
+            ))
+        })
     }
     fn point_hessian(
         kind: Semilocal,
         values: [f32; 5],
         relativistic: bool,
     ) -> Result<(f32, [f32; 5], [[f32; 5]; 5])> {
-        point_hessian_as(kind, values, relativistic)
+        point_hessian_as(kind, values, relativistic).or_else(|_| {
+            let (f, p, h) = point_hessian_as(kind, values.map(Wide::of), relativistic)?;
+            Ok((
+                narrow_value(f)?,
+                narrow_values(p)?,
+                h.map(|r| r.map(Wide::partial)),
+            ))
+        })
     }
     fn point_curve(
         kind: Semilocal,
         values: [[f32; 3]; 5],
         relativistic: bool,
     ) -> Result<([f32; 3], [[f32; 3]; 5])> {
-        curve_series(kind, values, relativistic)
+        curve_series(kind, values, relativistic).or_else(|_| {
+            let (f, p) = curve_series(kind, values.map(|c| c.map(Wide::of)), relativistic)?;
+            Ok((narrow_series(f)?, narrow_all(p, narrow_series)?))
+        })
     }
     fn point_curve_hessian(
         kind: Semilocal,
         values: [[f32; 3]; 5],
         relativistic: bool,
     ) -> Result<([f32; 3], [[f32; 3]; 5], [[[f32; 3]; 5]; 5])> {
-        curve_hessian_series(kind, values, relativistic)
+        curve_hessian_series(kind, values, relativistic).or_else(|_| {
+            let wide = values.map(|c| c.map(Wide::of));
+            let (f, p, h) = curve_hessian_series(kind, wide, relativistic)?;
+            Ok((
+                narrow_series(f)?,
+                narrow_all(p, narrow_series)?,
+                h.map(|r| r.map(|c| c.map(Wide::partial))),
+            ))
+        })
     }
     fn point_curve_meta(values: [[f32; 3]; 7], relativistic: bool) -> Result<[[f32; 3]; 7]> {
-        curve_meta_series(values, relativistic)
+        curve_meta_series(values, relativistic).or_else(|_| {
+            let p = curve_meta_series(values.map(|c| c.map(Wide::of)), relativistic)?;
+            narrow_all(p, narrow_series)
+        })
     }
     fn hole_kink(n: f32) -> Option<[f32; 3]> {
         hole_kink_gradient_as(n)
     }
     fn point(kind: Semilocal, values: [f32; 7], relativistic: bool) -> Result<(f32, [f32; 7])> {
-        point_partials_as(kind, values, relativistic)
+        point_partials_as(kind, values, relativistic).or_else(|_| {
+            let (f, p) = point_partials_as(kind, values.map(Wide::of), relativistic)?;
+            Ok((narrow_value(f)?, narrow_values(p)?))
+        })
     }
     /// The rVV10 kernel in float32: the local functions, the transforms, the kernel table and the
     /// convolution all run in `f32` ([`super::nonlocal::evaluate`] over the scalar).
@@ -1377,5 +1574,168 @@ mod tests {
                 grad[i]
             );
         }
+    }
+
+    /// The spin-resolved points `(up, down, uu, ud, dd, tau_up, tau_down)` of a sweep over the
+    /// total density (1e-12 to 10), the polarization and the reduced gradient `s` (0 to 1e7: a
+    /// grid stencil of a steep tail reaches 1e7), as in a molecule's tail and core: every point
+    /// is representable in float32.
+    fn sweep_points() -> Vec<[f64; 7]> {
+        let mut points = vec![];
+        for k in 0..=26 {
+            let n = 10f64.powf(-12. + 0.5 * f64::from(k));
+            for z in [0., 0.3, 0.9, 1.] {
+                for s in [0., 0.1, 1., 10., 100., 1000., 1e4, 1e5, 1e7] {
+                    let kf = (3. * PI * PI * n).cbrt();
+                    let sigma = (2. * kf * s * n).powi(2);
+                    let (a, b) = ((1. + z) / 2., (1. - z) / 2.);
+                    let (up, dn) = (n * a, n * b);
+                    let tau = |rho: f64, sig: f64| {
+                        if rho <= 0. {
+                            0.
+                        } else {
+                            sig / (8. * rho)
+                                + 0.3 * (6. * PI * PI).powf(2. / 3.) * rho.powf(5. / 3.)
+                        }
+                    };
+                    let (suu, sud, sdd) = (sigma * a * a, sigma * a * b, sigma * b * b);
+                    points.push([up, dn, suu, sud, sdd, tau(up, suu), tau(dn, sdd)]);
+                }
+            }
+        }
+        points
+    }
+
+    /// Every functional's float32 energy and partials (the SCF potential) are finite over the
+    /// sweep wherever float64's are: no power of a small density overflows float32 against an
+    /// exponential that has already gone to zero (LYP's `exp(-c rho^(-1/3)) rho^(-11/3)` below
+    /// a density of 3e-11 gave "nonfinite XC evaluation" for B3LYP and B2PLYP), and no
+    /// intermediate of a steep gradient passes the float32 range (the PBE family and r2SCAN at
+    /// reduced gradients of 1e4 and more in a thin tail, which a grid stencil gives at a steep
+    /// density).
+    #[test]
+    fn float32_point_partials_stay_finite_over_tail_densities() {
+        let kinds = [
+            Semilocal::Lda,
+            Semilocal::Pbe,
+            Semilocal::RegPbe,
+            Semilocal::Rpbe,
+            Semilocal::Pbesol,
+            Semilocal::Pbe0,
+            Semilocal::B3lyp,
+            Semilocal::B2plyp,
+            Semilocal::Pbe0Dh,
+            Semilocal::Hse06,
+            Semilocal::R2scan,
+        ];
+        let mut failures = vec![];
+        for kind in kinds {
+            for point in sweep_points() {
+                let narrow = point.map(|v| v as f32);
+                if point_partials(kind, point, false).is_ok()
+                    && <f32 as GridReal>::point(kind, narrow, false).is_err()
+                {
+                    failures.push(format!("{kind:?} at {point:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} float32 points not finite where float64 is:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Every float32 kernel (the semilocal second partials and their curves along a density
+    /// change, r2SCAN's second and third partials, the screened exchange hole's) is finite over
+    /// the sweep wherever float64's is. "nonfinite XC kernel evaluation" came below a density of
+    /// 1e-7 for every gradient functional, and in a thin tail at reduced gradients of 1e4 and
+    /// more, from intermediates of the chain rule past the float32 range; a partial whose own
+    /// value passes it is dropped, not an error. The density block agrees with float64 to 1e-3
+    /// of its largest entry wherever both spins are present (a fully polarized point's
+    /// minority-spin curvature is set by the polarization gap, which is float32's own).
+    #[test]
+    fn float32_point_kernels_stay_finite_over_tail_densities() {
+        let kinds = [
+            Semilocal::Lda,
+            Semilocal::Pbe,
+            Semilocal::RegPbe,
+            Semilocal::Rpbe,
+            Semilocal::Pbesol,
+            Semilocal::Pbe0,
+            Semilocal::B3lyp,
+            Semilocal::B2plyp,
+            Semilocal::Pbe0Dh,
+            Semilocal::Hse06,
+        ];
+        let ctx = Context::new(Some(1), 1 << 20).unwrap();
+        let mut failures = vec![];
+        let mut worst = 0f64;
+        for point in sweep_points() {
+            let narrow = point.map(|v| v as f32);
+            let wide5 = [point[0], point[1], point[2], point[3], point[4]];
+            let narrow5 = [narrow[0], narrow[1], narrow[2], narrow[3], narrow[4]];
+            let total = point[0] + point[1];
+            let both_spins = point[0] > 0. && point[1] > 0.;
+            for kind in kinds {
+                if let Ok((_, _, wide)) = point_hessian(kind, wide5, false) {
+                    match <f32 as GridReal>::point_hessian(kind, narrow5, false) {
+                        Err(e) => failures.push(format!("{kind:?} kernel at {point:?}: {e}")),
+                        Ok((_, _, kernel)) if both_spins => {
+                            let block = [(0, 0), (0, 1), (1, 0), (1, 1)];
+                            let scale = block
+                                .iter()
+                                .map(|&(i, j)| wide[i][j].abs())
+                                .fold(0f64, f64::max);
+                            let error = block
+                                .iter()
+                                .map(|&(i, j)| (f64::from(kernel[i][j]) - wide[i][j]).abs())
+                                .fold(0f64, f64::max);
+                            worst = worst.max(error / scale.max(f64::MIN_POSITIVE));
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                let curve = wide5.map(|v| [v, 0.1 * v, 0.01 * v]);
+                if curve_hessian_series(kind, curve, false).is_ok() {
+                    if let Err(e) = <f32 as GridReal>::point_curve_hessian(
+                        kind,
+                        curve.map(|c| c.map(|v| v as f32)),
+                        false,
+                    ) {
+                        failures.push(format!("{kind:?} curve kernel at {point:?}: {e}"));
+                    }
+                }
+            }
+            if point_hessian_meta_as::<f64>(point, false).is_ok() {
+                if let Err(e) = <f32 as GridReal>::point_hessian_meta(narrow, false) {
+                    failures.push(format!("r2SCAN kernel at {point:?}: {e}"));
+                }
+            }
+            if point_third_meta_as::<f64>(point, false).is_ok() {
+                if let Err(e) = <f32 as GridReal>::point_third_meta(narrow, false) {
+                    failures.push(format!("r2SCAN third partials at {point:?}: {e}"));
+                }
+            }
+            let hole = [total, point[2] + 2. * point[3] + point[4]];
+            if exchange_hole_hessian_batch(&ctx, &hole, crate::HSE06_OMEGA).is_ok() {
+                if let Err(e) =
+                    exchange_hole_hessian_batch(&ctx, &hole.map(|v| v as f32), crate::HSE06_OMEGA)
+                {
+                    failures.push(format!("exchange hole kernel at {hole:?}: {e}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} float32 kernels not finite where float64 is:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert!(
+            worst < 1e-3,
+            "float32 density kernel off float64 by {worst:e}"
+        );
     }
 }

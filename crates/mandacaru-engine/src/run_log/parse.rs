@@ -80,6 +80,7 @@ fn section_name(marker: &str) -> Option<&'static str> {
         "[BASIS]" => Some("basis"),
         "[ACTIVE SPACE]" => Some("active_space"),
         "[SYMMETRY]" => Some("symmetry"),
+        "[ANSATZ]" => Some("ansatz"),
         "[NESTED OTOC]" => Some("nested_otoc"),
         "[QUANTUM ECHOES]" => Some("quantum_echoes"),
         "[ELECTRONS]" => Some("electrons"),
@@ -100,8 +101,12 @@ fn section_name(marker: &str) -> Option<&'static str> {
         "[SECOND-HARMONIC GENERATION]" => Some("second_harmonic_generation"),
         "[HYPERPOLARIZABILITY]" => Some("hyperpolarizability"),
         "[G0W0 QUASIPARTICLE ENERGIES]" => Some("g0w0_quasiparticle_energies"),
+        "[XAS / XANES]" => Some("xas"),
         "[GEOMETRY OPTIMIZATION SUMMARY]" => Some("optimization"),
         "[RELAXATION COMPLETE]" => Some("completion"),
+        // The live rows of a step that stopped before its record: their tables ([SCF
+        // ITERATIONS], [MARKOV CHAIN], ...) are read as such, the banner and reason lines are not.
+        "[LIVE PROGRESS]" | "[STOPPED]" | "[OPTIMIZER EVALUATIONS]" => Some("live"),
         _ => None,
     }
 }
@@ -249,6 +254,13 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             section = Some("system");
             continue;
         }
+        // The live rows of a step that stopped before its record open that step.
+        if stripped == super::LIVE_SECTION {
+            columns.clear();
+            steps.push(new_step());
+            section = Some("live");
+            continue;
+        }
 
         if let Some(sec) = section_name(stripped) {
             if steps.is_empty() {
@@ -296,6 +308,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     }
                     "electrons"
                     | "symmetry"
+                    | "ansatz"
                     | "measurement"
                     | "energy_measurement"
                     | "gradient_measurement"
@@ -304,6 +317,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     | "second_harmonic_generation"
                     | "hyperpolarizability"
                     | "g0w0_quasiparticle_energies"
+                    | "xas"
                     | "hubbard_response" => {
                         map_set(step, sec, LogValue::Map(Vec::new()));
                     }
@@ -514,6 +528,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             | "setup"
             | "electrons"
             | "symmetry"
+            | "ansatz"
             | "measurement"
             | "energy_measurement"
             | "gradient_measurement"
@@ -522,6 +537,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             | "second_harmonic_generation"
             | "hyperpolarizability"
             | "g0w0_quasiparticle_energies"
+            | "xas"
             | "hubbard_response" => {
                 if let Some((k, v)) = stripped.split_once(':') {
                     let key = k.trim();
@@ -638,7 +654,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             "markov_chain" => {
                 if columns.is_empty() {
                     for unit in ["eV", "Ha"] {
-                        for name in ["energy", "dE", "current", "T"] {
+                        for name in ["energy", "dE", "current"] {
                             if stripped.contains(&format!("{name} ({unit})")) {
                                 energy_unit = unit.to_string();
                             }
@@ -654,12 +670,12 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     if name == "acc" {
                         accepted = *value == "yes";
                     }
-                    let val = if matches!(name.as_str(), "time" | "move" | "acc" | "action") {
+                    let val = if matches!(name.as_str(), "time" | "acc" | "action") {
                         LogValue::Str((*value).to_string())
                     } else {
                         match parse_number(value) {
                             None => LogValue::None,
-                            Some(n) if matches!(name.as_str(), "step" | "L" | "steps") => {
+                            Some(n) if matches!(name.as_str(), "step" | "L") => {
                                 LogValue::Int(n as i64)
                             }
                             Some(n) => LogValue::Float(n),

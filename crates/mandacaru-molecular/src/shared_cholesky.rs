@@ -18,7 +18,7 @@
 //! **How the Fock build splits.** `J` and `K` are a left fold over the vectors in pivot order,
 //! each term needing a whole vector. Once the rows are complete they are re-partitioned once,
 //! by pivot blocks ([`SharedCholesky`]), and the fold runs rank after rank along the blocks
-//! ([`mandacaru_transport::Transport::fold_in_rank_order`]): every floating-point operation is
+//! ([`mandacaru_communications::Transport::fold_in_rank_order`]): every floating-point operation is
 //! the single process's, in its order, at any rank count.
 use crate::{
     integrals::{packed_len, pair, Factorization},
@@ -27,9 +27,9 @@ use crate::{
     scf::{add_columns, add_correction, TwoBody},
     MolecularIntegrals,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Buffer, Error, Result};
 use mandacaru_paw::pair_leaves::PairCorrection;
-use mandacaru_transport::Ranks;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 use std::ops::Range;

@@ -1,5 +1,5 @@
 //! The linear-response excitations of a float32 reference, solved in float32 arithmetic
-//! (`excitations_in::<f32>`: the operator, the Davidson search and the transition moments are
+//! (`excitations::<f32>`: the operator, the Davidson search and the transition moments are
 //! `f32`), against the excitations of the float64 reference of the same molecule.
 //!
 //! The two references are different SCF states (each converged in its own arithmetic), so each
@@ -10,9 +10,7 @@ use crate::paw_forces_support;
 
 use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
-use mandacaru_molecular::excitations::{
-    excitations, excitations_in, Approximation, Blocking, Request, Spin,
-};
+use mandacaru_molecular::excitations::{excitations, Approximation, Blocking, Request, Spin};
 use paw_forces_support::synthetic::{integrals, integrals_float32, options};
 
 /// The bound of the excitation energies and of the oscillator strengths, in float32 epsilons of
@@ -100,14 +98,14 @@ fn float32_excitations_are_the_float64_excitations_to_float32_accuracy() {
     ] {
         let q = request(Some(spin), Approximation::TammDancoff);
         let a = excitations(&wide, &rhf64, &q).unwrap();
-        let b = excitations_in(&narrow, &rhf32, &q).unwrap();
+        let b = excitations(&narrow, &rhf32, &q).unwrap();
         compare(label, &a, &b);
     }
     let q = request(Some(Spin::Singlet), Approximation::Casida);
     compare(
         "RHF singlet Casida",
         &excitations(&wide, &rhf64, &q).unwrap(),
-        &excitations_in(&narrow, &rhf32, &q).unwrap(),
+        &excitations(&narrow, &rhf32, &q).unwrap(),
     );
     let uhf64 = wide.mean_field("uhf", [1, 1], &options()).unwrap();
     let uhf32 = narrow.mean_field("uhf", [1, 1], &loose).unwrap();
@@ -116,7 +114,7 @@ fn float32_excitations_are_the_float64_excitations_to_float32_accuracy() {
     compare(
         "UHF TDA",
         &excitations(&wide, &uhf64, &q).unwrap(),
-        &excitations_in(&narrow, &uhf32, &q).unwrap(),
+        &excitations(&narrow, &uhf32, &q).unwrap(),
     );
 
     // Kohn-Sham LDA: the grid kernel (Hartree, exchange-correlation) in float32.
@@ -127,6 +125,46 @@ fn float32_excitations_are_the_float64_excitations_to_float32_accuracy() {
     compare(
         "LDA singlet TDA",
         &excitations(&wide, &ks64, &q).unwrap(),
-        &excitations_in(&narrow, &ks32, &q).unwrap(),
+        &excitations(&narrow, &ks32, &q).unwrap(),
     );
+}
+
+/// The fully polarized spinor r2SCAN H2+ (one electron, moments along the bond) responds in
+/// float32 with float64's roots. Four float32 roundings had moved them (1.3e-4 Ha the spin flip,
+/// 1.65e-4 Ha the spin-conserving root): the empty channel's `1 - z` formed by cancellation at
+/// float64's polarization gap; at the bond midpoint, where `tau_0` and `T` are roundings of either
+/// sign, a kinetic clamp that flipped the virtual levels by 3.9e-4 Ha with one ulp of the density
+/// matrix, and the corner quotients of the rounded `|T|` and magnetization gradient; in the far
+/// tail, a kinetic block whose forward chain left the float32 range, now the collinear point
+/// kernel's along the magnetization. Measured 3e-7 and 9e-7 Ha; the bound is float32's
+/// eigensolver tolerance.
+#[test]
+fn a_float32_fully_polarized_spinor_r2scan_reference_responds() {
+    const ROOTS_HA: f64 = 1e-5;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let positions = [[0., 0., -0.7], [0., 0., 0.7]];
+    let wide = integrals(&ctx, &positions, "r2scan");
+    let narrow = integrals_float32(&ctx, &positions, "r2scan", 1);
+    let mut loose = options();
+    loose.tolerance = 1e-6;
+    let moments = [[0., 0., 0.5]; 2];
+    let s64 = wide
+        .spinor_kohn_sham_noncollinear("r2scan", 1, &moments, None, &options())
+        .unwrap();
+    let s32 = narrow
+        .spinor_kohn_sham_noncollinear("r2scan", 1, &moments, None, &loose)
+        .unwrap();
+    let mut q = request(None, Approximation::TammDancoff);
+    q.num_states = 2;
+    q.tolerance = 1e-5;
+    let a = excitations(&wide, &s64, &q).unwrap();
+    let b = excitations(&narrow, &s32, &q).unwrap();
+    let (miss, _) = worst(&a.energies[..2], &b.energies[..2]);
+    println!(
+        "fully polarized spinor r2SCAN H2+: {:?} against {:?}, worst {miss:.3e} Ha (bound {ROOTS_HA:.0e})",
+        &b.energies[..2],
+        &a.energies[..2]
+    );
+    assert!(b.energies.iter().all(|w| w.is_finite()));
+    assert!(miss < ROOTS_HA, "{miss:.3e} Ha");
 }

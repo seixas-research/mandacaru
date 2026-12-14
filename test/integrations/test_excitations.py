@@ -294,6 +294,59 @@ def test_the_dispersion_of_the_ground_state_is_added_to_the_excited_state():
     assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-6
 
 
+def float32_water(basis="HAO", **options):
+    """Water at ``precision="float32"``, ``grid_spacing=0.3`` in a 3 A vacuum."""
+    atoms = Atoms("OH2", positions=[[0, 0, 0.119262], [0, 0.763239, -0.477047],
+                                    [0, -0.763239, -0.477047]])
+    atoms.center(vacuum=3.0)
+    atoms.calc = Mandacaru(method="dft", basis=basis, grid_spacing=0.3, precision="float32",
+                           **options)
+    return atoms
+
+
+@pytest.mark.parametrize("xc", ["pbe", "b3lyp"])
+def test_a_float32_molecule_responds_in_float32(xc):
+    """A float32 water's TD-DFT runs in float32 on its own float32 state: it once refused as "not
+    stationary", its float32 density checked against a float64 Fock matrix. The roots are
+    float32, finite, positive and ascending, and so are the view's derived arrays."""
+    atoms = float32_water(xc=xc)
+    atoms.get_potential_energy()
+    roots = atoms.calc.get_excitations(2)
+    assert roots.energies.dtype == np.float32 and roots.wavelengths.dtype == np.float32
+    assert np.all(np.isfinite(roots.energies)) and 0 < roots.energies[0] <= roots.energies[1]
+    assert roots.transition_density_matrix(0).dtype == np.float32
+
+
+def test_a_float32_molecule_has_an_excited_state_with_its_forces():
+    """``excited_state=`` on a float32 water picks and differentiates its root in float32: the
+    energy is the ground state's plus the root's excitation (to float32 rounding of a -454 eV
+    total), the forces are finite and sum to zero, and ``track="overlap"`` follows the root into
+    the next geometry."""
+    basis = {"name": "PAW-LCAO", "size": "SZ"}
+    ground = float32_water(basis, xc="pbe")
+    omega = ground.calc.get_excitations(1, tolerance=1e-6).energies[0]
+    excited = float32_water(basis, xc="pbe", excited_state={"root": 0, "track": "overlap"})
+    energy = excited.get_potential_energy()
+    assert abs(energy - (ground.get_potential_energy() + omega)) < 1e-3
+    forces = excited.get_forces()
+    assert np.all(np.isfinite(forces)) and np.abs(forces.sum(axis=0)).max() < 1e-3
+    excited.positions[1, 1] += 0.02
+    assert np.isfinite(excited.get_potential_energy())
+
+
+@pytest.mark.parametrize("options", [{"hubbard_u": {"H": {"l": "s", "U": 2.0}}}, {"xc": "hse06"}],
+                         ids=["hubbard_u", "hse06"])
+def test_float32_excited_states_of_plus_u_and_the_screened_hybrid_have_forces(options):
+    """At float32 the +U excited state differentiates in float32 (the imaginary occupation
+    change is antisymmetric to the bit, not to float32 rounding), and so does the screened
+    hybrid's (its coupled exchange once refused float32 by name): both give finite forces that
+    sum to zero."""
+    atoms = hydrogen(precision="float32", excited_state={"root": 0}, **options)
+    assert np.isfinite(atoms.get_potential_energy())
+    forces = atoms.get_forces()
+    assert np.all(np.isfinite(forces)) and abs(forces[:, 2].sum()) < 1e-3
+
+
 def test_an_excited_state_request_is_parsed_and_refused_by_name():
     with pytest.raises(ValueError, match="'root', 'spin', 'approximation' or 'track'"):
         hydrogen(excited_state={"state": 1})
@@ -302,7 +355,7 @@ def test_an_excited_state_request_is_parsed_and_refused_by_name():
     with pytest.raises(TypeError, match="must be a dict"):
         hydrogen(excited_state=1)
     with pytest.raises(ValueError, match="excited_state"):
-        Mandacaru(method="ghf", excited_state={"root": 0})
+        Mandacaru(method="vqe", excited_state={"root": 0})
     crystal = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3, 3, 3], pbc=True)
     crystal.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
                              grid_spacing=0.35, excited_state={"root": 0})
@@ -310,7 +363,7 @@ def test_an_excited_state_request_is_parsed_and_refused_by_name():
         crystal.get_potential_energy()
     crystal.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"},
                              grid_spacing=0.35, excited_state={"root": 0})
-    with pytest.raises(NotImplementedError, match="native DFT"):
+    with pytest.raises(NotImplementedError, match="excited state of a molecule"):
         crystal.get_potential_energy()
 
 
@@ -392,10 +445,10 @@ def test_a_spin_orbit_dataset_gives_the_two_component_excitations(tmp_path):
     assert abs(sum(weights) - 1) < 1e-10 and list(weights) == sorted(weights, reverse=True)
     # The charge transition density carries the root's complex dipole: its moment plus the PAW
     # one-center part, real and imaginary parts alike.
-    dipole = spinor._native.data()["transition_dipoles_bohr"][bright]
+    dipole = spinor._handle.data()["transition_dipoles_bohr"][bright]
     assert np.max(np.abs(dipole)) > 1e-3
     for part, expected in (("real", dipole.real), ("imag", dipole.imag)):
-        field = spinor._native.transition_field(bright, None, None, part)
+        field = spinor._handle.transition_field(bright, None, None, part)
         moment = np.add(field["moment_bohr"], field["augmentation_dipole_bohr"])
         assert np.allclose(moment, expected, atol=1e-9), (part, moment, expected)
     assert spinor.transition_density(bright, component="imag").component == "imag"
@@ -417,6 +470,39 @@ def test_a_spin_orbit_dataset_reaches_the_excited_state():
     assert forces[1, 2] > 1.0 and abs(forces[:, 2].sum()) < 1e-2
 
 
+def test_a_float32_spin_orbit_molecule_responds_in_float32():
+    """A float32 spin-orbit H2 responds on its own float32 spinor state (it once ran on the state
+    widened to float64): the roots are float32 and the complex moments and transition density
+    complex64; the dark triplet's three roots stay together below the bright root."""
+    spinor = hydrogen(paw_dataset="lda-fr", precision="float32").calc.get_excitations(
+        4, approximation="casida")
+    assert spinor.spin == "spinor" and spinor.energies.dtype == np.float32
+    assert spinor.transition_dipoles.dtype == np.complex64
+    assert spinor.transition_density_matrix(3).dtype == np.complex64
+    assert np.ptp(spinor.energies[:3]) < 1e-3 and spinor.energies[3] > spinor.energies[2] + 1e-2
+
+
+def test_a_float32_spin_orbit_molecule_responds_with_the_screened_hybrid_hse06():
+    """A float32 spin-orbit H2 with ``xc="hse06"`` responds in float32: it once refused as "a
+    magnetized reference", the float32 rounding of its zero magnetization above the float64
+    bound of an unpolarized reference. The triplet's three roots stay together."""
+    roots = hydrogen(xc="hse06", paw_dataset="pbe-fr", precision="float32").calc.get_excitations(4)
+    assert roots.energies.dtype == np.float32 and np.all(np.isfinite(roots.energies))
+    assert np.ptp(roots.energies[:3]) < 1e-3 and roots.energies[3] > roots.energies[2] + 1e-2
+
+
+def test_a_float32_spin_orbit_molecule_has_an_excited_state_with_its_forces():
+    """``excited_state=`` on a float32 spin-orbit H2 picks and differentiates its root in float32:
+    the energy is the ground state's plus the root's excitation and the bright singlet's force
+    stretches the bond, equal and opposite on the two atoms."""
+    ground = hydrogen(paw_dataset="lda-fr", precision="float32")
+    omega = ground.calc.get_excitations(4, tolerance=1e-6).energies[3]
+    excited = hydrogen(paw_dataset="lda-fr", precision="float32", excited_state={"root": 3})
+    assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-3
+    forces = excited.get_forces()
+    assert np.all(np.isfinite(forces)) and forces[1, 2] > 1.0 and abs(forces[:, 2].sum()) < 1e-2
+
+
 @pytest.mark.parametrize("xc", ["r2scan"])
 def test_spinor_rvv10_and_r2scan_have_excited_state_forces(xc):
     """Spinor ``excited_state=`` forces run cleanly for ``pbe+rvv10`` and ``r2scan``,
@@ -431,12 +517,59 @@ def test_spinor_rvv10_and_r2scan_have_excited_state_forces(xc):
     assert abs(forces[1, 2]) > 0.1
 
 
+def test_a_float32_one_electron_spin_orbit_molecule_has_excited_state_forces():
+    """H2+ on a spin-orbit dataset has an exact zero mode, the turn of its spinor into its Kramers
+    partner: float64 lists it as root 0 at zero, and float32 (its rounding at -5e-7 Ha once
+    refused as "a non-positive root") lists it too, within the solve's tolerance. The root above
+    it has its excited-state force in float32 as in float64."""
+    options = dict(charge=1, paw_dataset="lda-fr", excited_state={"root": 1})
+    wide = hydrogen(**options).get_forces()
+    narrow = hydrogen(precision="float32", **options).get_forces()
+    assert np.all(np.isfinite(narrow)) and abs(narrow[:, 2].sum()) < 1e-2
+    assert narrow[1, 2] > 1.0 and np.abs(narrow - wide).max() < 1e-2
+
+
+@pytest.mark.parametrize("approximation", ["tda", "casida"])
+def test_a_float32_spin_orbit_hartree_fock_molecule_has_excited_state_forces(approximation):
+    """``excited_state=`` on a float32 two-component Hartree-Fock H2 (``method="ghf"`` on a
+    spin-orbit dataset) picks and differentiates its root in float32, CIS (``"tda"``) or TDHF
+    (``"casida"``): the energy is the ground state's plus the root's excitation and the force is
+    finite and equal and opposite on the two atoms."""
+    options = dict(method="ghf", xc=None, paw_dataset="lda-fr", precision="float32",
+                   basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.5)
+    ground = hydrogen(**options)
+    omega = ground.calc.get_excitations(1, approximation=approximation, tolerance=1e-6).energies[0]
+    excited = hydrogen(excited_state={"root": 0, "approximation": approximation}, **options)
+    assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-3
+    forces = excited.get_forces()
+    assert np.all(np.isfinite(forces)) and abs(forces[:, 2].sum()) < 1e-2
+    assert abs(forces[1, 2]) > 0.1
+
+
+def test_a_float32_spin_orbit_r2scan_molecule_has_excited_state_forces():
+    """A float32 spin-orbit r2SCAN H2 differentiates its excited state in float32: its third
+    partials at the density tail leave the float32 range, where their dropped members once
+    made the relaxed density 1e3 times too large. The force is finite, antisymmetric and the
+    float64 one to float32 resolution."""
+    forces = {}
+    for precision in ("float64", "float32"):
+        excited = hydrogen(xc="r2scan", paw_dataset="pbe-fr", grid_spacing=0.7,
+                           precision=precision, excited_state={"root": 3})
+        assert np.isfinite(excited.get_potential_energy())
+        forces[precision] = excited.get_forces()
+    assert abs(forces["float32"][0, 2] + forces["float32"][1, 2]) < 5e-2
+    assert np.abs(forces["float32"] - forces["float64"]).max() < 1e-2
+
+
 def test_a_magnetized_spinor_reference_has_excited_state_forces():
     """A magnetized spinor reference without spin-orbit coupling (H2+ from noncollinear initial
     moments) has excited-state forces (gated in Rust on H2+ and H3): its lowest state, a spin
     flip (the turns of the moment, at omega = 0, are not states), which pushes the squeezed
-    pair apart (0.74 Angstrom against the cation's 1.06) with equal and opposite forces;
-    with spin-orbit coupling the same cation refuses by name."""
+    pair apart (0.74 Angstrom against the cation's 1.06) with equal and opposite forces. The
+    refusal that remains (SOC-10b, 2026-11-27: `STATUS.md`, `spinor/gradient.rs::state_gradient`)
+    is the fully polarized reference (no minority spin: H2+) with a gradient functional, whose
+    `phi(zeta)` is not differentiable there; a magnetized reference with spin-orbit coupling
+    runs."""
     def ion(**options):
         atoms = hydrogen(charge=1, **options)
         atoms.set_initial_magnetic_moments([[0, 0, 0.5], [0, 0, 0.5]])
@@ -448,8 +581,8 @@ def test_a_magnetized_spinor_reference_has_excited_state_forces():
     assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-6
     forces = excited.get_forces()
     assert forces[1, 2] > 1.0 and abs(forces[:, 2].sum()) < 1e-2
-    with pytest.raises(NotImplementedError, match="magnetized"):
-        hydrogen(charge=1, paw_dataset="lda-fr", excited_state={"root": 1}).get_forces()
+    with pytest.raises(NotImplementedError, match="fully polarized"):
+        ion(xc="pbe", excited_state={"root": 0}).get_forces()
 
 
 def test_the_transition_density_is_a_volumetric_field_with_the_one_center_parts(tmp_path):

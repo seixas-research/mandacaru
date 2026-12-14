@@ -774,17 +774,21 @@ pub fn tau_cross<R: PeriodicReal>(
     Ok(out)
 }
 
-/// E6: the slope `d tau_core / d c_axis` of one atom's partial-core kinetic density, the von
-/// Weizsaecker form of its smooth core ([`mandacaru_paw::fields::core_kinetic`], the table the
-/// setup samples for a meta-GGA), placed like [`core_gradient`].
+/// E6: the slope `d tau_core / d c_axis` of one atom's partial-core kinetic density, the table the
+/// setup samples for a meta-GGA (`stored`, the record's own, else the von Weizsaecker form of its
+/// smooth core, [`mandacaru_paw::fields::core_kinetic`]), placed like [`core_gradient`].
 pub fn core_kinetic_gradient(
     ctx: &Context,
     grid: &SpatialGrid,
     radius: &[f64],
     core: &[f64],
+    stored: Option<&[f64]>,
     center: [f64; 3],
     axis: usize,
 ) -> Result<Buffer<f64>> {
+    if let Some(tau) = stored {
+        return core_gradient(ctx, grid, radius, tau, center, axis);
+    }
     let density = Cubic::new(ctx, ctx.copy_slice(radius)?, ctx.copy_slice(core)?)?;
     let tau = mandacaru_paw::fields::core_kinetic(ctx, &density)?;
     core_gradient(ctx, grid, radius, tau.values.as_slice(), center, axis)

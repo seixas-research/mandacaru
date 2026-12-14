@@ -122,6 +122,7 @@ fn the_explicit_pieces_are_the_lattice_sum_derivatives_of_the_setup() {
         Some(Core {
             radius: &r,
             values: &values,
+            kinetic: None,
         }),
         None,
     ];

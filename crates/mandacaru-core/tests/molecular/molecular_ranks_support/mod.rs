@@ -3,9 +3,9 @@
 //! bits.
 #![allow(dead_code)]
 
+use mandacaru_communications::InProcess;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
-use mandacaru_transport::InProcess;
 
 const BOHR: f64 = 0.529177210903;
 

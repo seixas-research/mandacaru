@@ -113,7 +113,7 @@ class Excitations:
 
     def __init__(self, native, *, atomic_units, context):
         values = native.data()
-        self._native = native
+        self._handle = native
         self._context = context
         self._atomic_units = atomic_units
         self.energy_unit, self.length_unit = ("Ha", "Bohr") if atomic_units else ("eV", "Angstrom")
@@ -148,7 +148,8 @@ class Excitations:
     def _energy(self, value_ha):
         if np.ndim(value_ha) == 0:
             return _native.to_user_units(float(value_ha), "energy", atomic_units=self._atomic_units)
-        return _native.to_user_units(np.ascontiguousarray(value_ha, dtype=float), "energy", atomic_units=self._atomic_units)
+        # The roots' own precision: a float32 molecule's stay float32.
+        return _native.to_user_units(np.ascontiguousarray(value_ha), "energy", atomic_units=self._atomic_units)
 
     @property
     def num_states(self):
@@ -181,7 +182,7 @@ class Excitations:
         atomic basis. On a spinor reference (one channel, ``channel=0``) the
         hole and particle spinors are complex columns of ``2m`` rows, spin-up
         block first."""
-        weights, occupied, empty = self._native.natural_transition_orbitals(root, channel)
+        weights, occupied, empty = self._handle.natural_transition_orbitals(root, channel)
         return np.asarray(weights), np.asarray(occupied), np.asarray(empty)
 
     def _field(self, quantity, values, **extra):
@@ -195,7 +196,7 @@ class Excitations:
 
     def natural_transition_orbital(self, root, index=0, kind="occupied", *, channel=0, grid=None, component="auto", spin_component=None):
         """Sample a natural transition orbital of ``root`` as a :class:`~mandacaru.analysis.fields.VolumetricField`."""
-        values = self._native.natural_transition_orbital_field(
+        values = self._handle.natural_transition_orbital_field(
             root, index, kind, channel, getattr(grid, "native", grid), component, spin_component)
         return self._field(f"nto_{kind}", values, units="Bohr^-3/2", n_electrons=1.0,
                            index=index, occupation=values["weight"], component=values["component"])
@@ -206,7 +207,7 @@ class Excitations:
         spin's first-order density change. On a spinor reference (``channel=0``)
         it is the complex ``2m x 2m`` matrix ``<0| psi+_s' psi_s |n>`` over the
         basis, spin-up block first."""
-        return np.asarray(self._native.transition_density(root, channel))
+        return np.asarray(self._handle.transition_density(root, channel))
 
     def transition_density(self, root, channel=None, grid=None, component="real"):
         """The transition density of ``root`` sampled in Rust, as a
@@ -221,7 +222,7 @@ class Excitations:
         ``component`` its ``"real"`` or ``"imag"`` part (a real reference takes
         ``"real"`` only). A one-particle quantity in e/Bohr^3; the PAW one-center
         charge it leaves out is ``augmentation_charge``."""
-        values = self._native.transition_field(root, channel, getattr(grid, "native", grid), component)
+        values = self._handle.transition_field(root, channel, getattr(grid, "native", grid), component)
         return self._field("transition_density", values, units="e/Bohr^3", n_electrons=0.0,
                            index=root, component=component, augmentation_charge=values["augmentation_charge"])
 

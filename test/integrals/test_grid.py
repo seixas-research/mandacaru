@@ -126,7 +126,7 @@ class TestPeriodicGridCenter:
             a = Grid(center=None, box_size=0.0, grid_spacing=0.25, cell=cell, periodic=True, **kwargs)
             b = Grid(center=explicit, box_size=0.0, grid_spacing=0.25, cell=cell, periodic=True, **kwargs)
             assert a.shape == b.shape
-            assert list(a._native.origin_bohr) == list(b._native.origin_bohr)
+            assert list(a._handle.origin_bohr) == list(b._handle.origin_bohr)
             np.testing.assert_array_equal(a.step, b.step)
 
     def test_no_center_needs_a_cell(self):

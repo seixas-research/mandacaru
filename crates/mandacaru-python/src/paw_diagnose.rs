@@ -19,29 +19,13 @@ fn label(key: &Key) -> String {
     }
 }
 
-pub(crate) fn diagnosis_dict<'py>(py: Python<'py>, d: &Diagnosis) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("ghosts", d.ghosts.clone())?;
-    let scalar = PyDict::new(py);
-    let branch = PyDict::new(py);
-    for (key, phase) in &d.phases {
-        match key.kappa {
-            None => scalar.set_item(key.l, phase.to_vec())?,
-            Some(_) => branch.set_item(label(key), phase.to_vec())?,
-        }
-    }
-    out.set_item("phases", scalar)?;
-    out.set_item("branch_phases", branch)?;
-    out.set_item("unprojected", d.unprojected.clone())?;
-    out.set_item("s_miss", d.s_miss)?;
-    out.set_item("missing", d.missing.clone())?;
-    let ghosts = PyDict::new(py);
-    for (key, depth) in &d.branch_ghosts {
-        ghosts.set_item(label(key), depth)?;
-    }
-    out.set_item("branch_ghosts", ghosts)?;
+/// `{l: {...}}` of the node diagnosis of the primary root of every `s` and `p` channel.
+fn sp_roots_dict<'py>(
+    py: Python<'py>,
+    roots: &std::collections::BTreeMap<usize, diagnose::sp_roots::SpRootDiagnostic>,
+) -> PyResult<Bound<'py, PyDict>> {
     let sp_roots = PyDict::new(py);
-    for (l, root) in &d.sp_roots {
+    for (l, root) in roots {
         let entry = PyDict::new(py);
         entry.set_item("l", root.l)?;
         entry.set_item("wave_index", root.wave_index)?;
@@ -57,6 +41,32 @@ pub(crate) fn diagnosis_dict<'py>(py: Python<'py>, d: &Diagnosis) -> PyResult<Bo
         entry.set_item("stable", root.stable)?;
         sp_roots.set_item(*l, entry)?;
     }
+    Ok(sp_roots)
+}
+
+pub(crate) fn diagnosis_dict<'py>(py: Python<'py>, d: &Diagnosis) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("ghosts", d.ghosts.clone())?;
+    let scalar = PyDict::new(py);
+    let branch = PyDict::new(py);
+    for (key, phase) in &d.phases {
+        match key.kappa {
+            None => scalar.set_item(key.l, phase.to_vec())?,
+            Some(_) => branch.set_item(label(key), phase.to_vec())?,
+        }
+    }
+    out.set_item("phases", scalar)?;
+    out.set_item("branch_phases", branch)?;
+    out.set_item("high_phases", d.high_phases.clone())?;
+    out.set_item("unprojected", d.unprojected.clone())?;
+    out.set_item("s_miss", d.s_miss)?;
+    out.set_item("missing", d.missing.clone())?;
+    let ghosts = PyDict::new(py);
+    for (key, depth) in &d.branch_ghosts {
+        ghosts.set_item(label(key), depth)?;
+    }
+    out.set_item("branch_ghosts", ghosts)?;
+    let sp_roots = sp_roots_dict(py, &d.sp_roots)?;
     out.set_item("sp_roots", sp_roots)?;
     out.set_item(
         "wrong_phases",
@@ -119,6 +129,25 @@ fn paw_diagnose<'py>(
         out.set_item("level_errors", errors)?;
     }
     Ok(out)
+}
+
+/// The node diagnosis of the primary root of every `s` and `p` channel of a record (`diagnose::sp_roots`):
+/// the smooth waves only, no all-electron atom is solved.
+#[pyfunction]
+fn paw_sp_roots<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    payload: &str,
+    tables: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ctx = &context.inner;
+    let dataset = paw_record::import(ctx, payload, tables)?;
+    let roots = py
+        .detach(|| -> mandacaru_math::Result<_> {
+            diagnose::sp_roots::diagnose_sp_roots(&Smooth::scalar(ctx, &dataset)?)
+        })
+        .map_err(error)?;
+    sp_roots_dict(py, &roots)
 }
 
 /// The levels the ghost test reads for each channel (two, three when a channel holds two occupied
@@ -300,7 +329,7 @@ fn paw_reconstruct<'py>(
 /// The verification gates of `diagnose::quality` that need no all-electron atom: the residual
 /// kinetic energy of each channel above `q_cut` and the hard channels, the grid residual at each
 /// gate spacing and the working spacing, the widest sphere against `bond` (Bohr; by default the
-/// element's own bond to hydrogen, `quality::shortest_bond`), and the
+/// element's shortest bond, `quality::bonds`), and the
 /// partition against a `twin` record of the same element (its `(payload, tables)`).
 #[pyfunction]
 #[pyo3(signature = (context, payload, tables, *, bond = None, twin = None))]
@@ -362,6 +391,7 @@ fn paw_quality<'py>(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(paw_quality, m)?)?;
     m.add_function(wrap_pyfunction!(paw_diagnose, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_sp_roots, m)?)?;
     m.add_function(wrap_pyfunction!(paw_levels, m)?)?;
     m.add_function(wrap_pyfunction!(paw_ghost_levels, m)?)?;
     m.add_function(wrap_pyfunction!(paw_projector_radii, m)?)?;

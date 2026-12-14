@@ -2,8 +2,8 @@
 //! holds whole, and one slice of amplitudes (16 bytes a row) to one partner rank when the mask
 //! reaches the qubits that name the rank.
 use crate::shared_state_support::{group, problem, FREE};
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_quantum::shared::SharedProblem;
-use mandacaru_transport::{Ranks, Transport};
 
 const M: usize = 4;
 const QUBITS: usize = 2 * M;

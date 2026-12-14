@@ -164,20 +164,21 @@ impl PyContext {
     ) -> PyResult<Array<'py, Complex64>> {
         self.spin_orbit_pair_impl(py, left, right, channels, hermitian)
     }
+    /// The `(atoms, 3)` forces or gradient less their mean, in their own precision (a float32
+    /// molecule's excited-state gradient is float32).
     fn remove_force_translation<'py>(
         &self,
         py: Python<'py>,
-        values: PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<Array<'py, f64>> {
-        let atoms = values.shape()[0];
-        if values.shape()[1] != 3 {
-            return Err(PyValueError::new_err("forces must have shape (atoms,3)"));
+        values: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Ok(values) = values.extract::<PyReadonlyArray2<'py, f64>>() {
+            return self
+                .force_translation_removed(py, values)
+                .map(|a| a.into_any());
         }
-        let (values, _memory) = copy(&self.inner, &values)?;
-        let projected = py
-            .detach(|| mandacaru_math::rigid::remove_translation(&self.inner, &values))
-            .map_err(error)?;
-        array(py, &[atoms, 3], projected.as_slice().to_vec())
+        let values = values.extract::<PyReadonlyArray2<'py, f32>>()?;
+        self.force_translation_removed(py, values)
+            .map(|a| a.into_any())
     }
     /// Trains the proposal models on recorded edits in the precision of the run: the records are
     /// rounded once into it and the training runs in it; the model file holds its numbers.
@@ -1106,7 +1107,7 @@ impl PyContext {
     /// default worker count, `MANDACARU_NUM_THREADS`, then `OMP_NUM_THREADS`, then the hardware
     /// threads shared out among the MPI ranks on the node).
     #[new]
-    #[pyo3(signature = (threads=None, kpts=1, bands=1, memory_limit_bytes=34359738368, disk_offload_bytes=None, scratch_dir=None, auto=false))]
+    #[pyo3(signature = (threads=None, kpts=1, bands=1, memory_limit_bytes=34359738368, disk_offload_bytes=None, scratch_dir=None, auto=false, device=true))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         threads: Option<usize>,
@@ -1116,6 +1117,7 @@ impl PyContext {
         disk_offload_bytes: Option<usize>,
         scratch_dir: Option<std::path::PathBuf>,
         auto: bool,
+        device: bool,
     ) -> PyResult<Self> {
         Ok(Self {
             inner: Context::with_offload_and_scratch(
@@ -1130,6 +1132,13 @@ impl PyContext {
                     context.with_auto_layout()
                 } else {
                     Ok(context)
+                }
+            })
+            .map(|context| {
+                if device {
+                    context
+                } else {
+                    context.without_device()
                 }
             })
             .map_err(error)?,
@@ -1205,6 +1214,42 @@ impl PyContext {
     #[getter]
     fn workers_launched(&self) -> usize {
         self.inner.workers_total()
+    }
+    /// The rows of the step about to run, written as each iteration completes, as a context
+    /// manager: `with context.live_progress(path, append, echo, unit): ...`. Every row the solvers
+    /// of this context report (an SCF iteration, an optimizer evaluation, a growth step, a chain
+    /// proposal) is rendered with its energies in `unit`, appended to `path` (emptied first
+    /// unless `append`) and flushed, and written to `echo` (a text stream, the terminal of
+    /// `trace=True`). On a clean exit the rows are cut from `path`, for the step's record; on an
+    /// exception they stay, ended by `[STOPPED]` and the reason. A rank that writes no output
+    /// writes nothing.
+    #[pyo3(signature = (path, append, echo, unit="eV"))]
+    fn live_progress(
+        &self,
+        path: Option<std::path::PathBuf>,
+        append: bool,
+        echo: Option<Py<PyAny>>,
+        unit: &str,
+    ) -> PyResult<PyLiveProgress> {
+        let quiet = !crate::group::writes_output();
+        // `"<stdout>"` names the terminal, as it does for the run log's writer.
+        let terminal = path.as_deref().is_some_and(|p| p.as_os_str() == "<stdout>");
+        let echo = match (echo, terminal) {
+            (None, true) => Some(Python::attach(|py| -> PyResult<Py<PyAny>> {
+                Ok(py.import("sys")?.getattr("stdout")?.unbind())
+            })?),
+            (echo, _) => echo,
+        };
+        Ok(PyLiveProgress {
+            context: self.inner.clone(),
+            path: path.filter(|_| !quiet && !terminal),
+            append,
+            state: Arc::new(std::sync::Mutex::new(LiveState {
+                log: mandacaru_engine::run_log::live::LiveLog::new(unit).map_err(error)?,
+                file: None,
+                echo: echo.filter(|_| !quiet),
+            })),
+        })
     }
     /// The exclusive wall seconds of the native stages the context has timed so far, in the
     /// order they first closed; with `since` (an earlier answer), what each gained after it.
@@ -1486,4 +1531,106 @@ pub fn grid_blas_threads() -> usize {
 #[pyfunction]
 pub fn worker_threads(workers: usize) -> usize {
     mandacaru_math::worker_threads(workers)
+}
+
+/// What a step's rows are written to, shared by the sink and its context manager.
+struct LiveState {
+    log: mandacaru_engine::run_log::live::LiveLog,
+    file: Option<mandacaru_engine::run_log::live::LiveFile>,
+    echo: Option<Py<PyAny>>,
+}
+
+impl LiveState {
+    /// Writes `lines` to the file and the echo stream, flushing both.
+    fn write(&mut self, py: Python<'_>, lines: &[String]) -> PyResult<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if let Some(file) = &mut self.file {
+            file.write(lines).map_err(error)?;
+        }
+        if let Some(echo) = &self.echo {
+            let echo = echo.bind(py);
+            echo.call_method1("write", (lines.join("\n") + "\n",))?;
+            echo.call_method0("flush")?;
+        }
+        Ok(())
+    }
+}
+
+/// The context manager of [`PyContext::live_progress`].
+#[pyclass(name = "LiveProgress", module = "mandacaru._native")]
+pub(crate) struct PyLiveProgress {
+    context: Context,
+    path: Option<std::path::PathBuf>,
+    append: bool,
+    state: Arc<std::sync::Mutex<LiveState>>,
+}
+
+fn lock(state: &std::sync::Mutex<LiveState>) -> std::sync::MutexGuard<'_, LiveState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[pymethods]
+impl PyLiveProgress {
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if let Some(path) = &slf.path {
+            let file =
+                mandacaru_engine::run_log::live::LiveFile::open(path, slf.append).map_err(error)?;
+            lock(&slf.state).file = file;
+        }
+        if slf.path.is_none() && lock(&slf.state).echo.is_none() {
+            return Ok(slf);
+        }
+        let state = slf.state.clone();
+        let sink = move |row: &mandacaru_math::progress::Progress| {
+            Python::attach(|py| {
+                let written = (|| -> PyResult<()> {
+                    let clock: String = py
+                        .import("time")?
+                        .call_method1("strftime", ("%H:%M:%S",))?
+                        .extract()?;
+                    let mut state = lock(&state);
+                    let lines = state.log.lines(row, &clock).map_err(error)?;
+                    state.write(py, &lines)
+                })();
+                // A row that cannot be written never stops the calculation.
+                if let Err(err) = written {
+                    err.write_unraisable(py, None);
+                }
+            });
+        };
+        slf.context.set_progress(Some(Arc::new(sink)));
+        Ok(slf)
+    }
+
+    #[pyo3(signature = (kind, value, _traceback))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        kind: Option<Bound<'_, PyAny>>,
+        value: Option<Bound<'_, PyAny>>,
+        _traceback: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.context.set_progress(None);
+        let mut state = lock(&self.state);
+        // Ending the rows never raises: it would fail a converged run or hide the error that
+        // ended the step. A failure to write or cut them is reported as unraisable.
+        let ended = match (kind, value) {
+            (Some(kind), Some(value)) => (|| -> PyResult<()> {
+                let reason = format!("{}: {}", kind.getattr("__name__")?, value.str()?);
+                let lines = state.log.stopped(&reason);
+                state.write(py, &lines)
+            })(),
+            _ => state
+                .file
+                .take()
+                .map_or(Ok(()), |file| file.discard().map_err(error)),
+        };
+        state.file = None;
+        if let Err(err) = ended {
+            err.write_unraisable(py, None);
+        }
+        Ok(false)
+    }
 }

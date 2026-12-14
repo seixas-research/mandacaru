@@ -7,7 +7,7 @@ the quasiparticle table.
 """
 
 from ase.build import bulk
-from mandacaru import Mandacaru, _native
+from mandacaru import Mandacaru
 
 si = bulk("Si", "diamond", a=5.43)
 si.calc = Mandacaru(
@@ -19,38 +19,26 @@ si.calc = Mandacaru(
 energy = si.get_potential_energy()
 print(f"Si PBE total energy: {energy:.6f} eV")
 
-periodic = si.calc.result.periodic
-
 # 1. G0W0 with crystal symmetry enabled (IBZ k- and q-point reduction)
-gw_sym = _native.Session.crystal_g0w0(
-    periodic,
-    cutoff=1.8,
-    bands=(4, 4),
-    symmetry=True,
+gw_sym = si.calc.get_gw(cutoff=1.8, bands=(4, 4), symmetry=True)
+print(
+    f"G0W0 (symmetry=True): ibz_k={gw_sym.ibz_kpoints}/{gw_sym.full_kpoints}, "
+    f"ibz_q={gw_sym.ibz_qpoints}/{gw_sym.full_kpoints}, "
+    f"wall={gw_sym.wall_time_s:.3f}s"
 )
 print(
-    f"G0W0 (symmetry=True): ibz_k={gw_sym['ibz_kpoints']}/{gw_sym['full_kpoints']}, "
-    f"ibz_q={gw_sym['ibz_qpoints']}/{gw_sym['full_kpoints']}, "
-    f"wall={gw_sym['wall_time_s']:.3f}s"
+    f"  KS  direct gap = {gw_sym.ks_direct_gap:.3f} eV, "
+    f"indirect gap = {gw_sym.ks_indirect_gap:.3f} eV"
 )
 print(
-    f"  KS  direct gap = {gw_sym['ks_direct_gap']:.3f} eV, "
-    f"indirect gap = {gw_sym['ks_indirect_gap']:.3f} eV"
-)
-print(
-    f"  QP  direct gap = {gw_sym['qp_direct_gap']:.3f} eV, "
-    f"indirect gap = {gw_sym['qp_indirect_gap']:.3f} eV"
+    f"  QP  direct gap = {gw_sym.qp_direct_gap:.3f} eV, "
+    f"indirect gap = {gw_sym.qp_indirect_gap:.3f} eV"
 )
 
 # 2. G0W0 without symmetry reduction for direct verification
-gw_nosym = _native.Session.crystal_g0w0(
-    periodic,
-    cutoff=1.8,
-    bands=(4, 4),
-    symmetry=False,
-)
+gw_nosym = si.calc.get_gw(cutoff=1.8, bands=(4, 4), symmetry=False)
 print(
-    f"G0W0 (symmetry=False): wall={gw_nosym['wall_time_s']:.3f}s, "
-    f"QP direct gap = {gw_nosym['qp_direct_gap']:.3f} eV"
+    f"G0W0 (symmetry=False): wall={gw_nosym.wall_time_s:.3f}s, "
+    f"QP direct gap = {gw_nosym.qp_direct_gap:.3f} eV"
 )
-print("\n" + gw_sym["txt"])
+print("\n" + gw_sym.txt)

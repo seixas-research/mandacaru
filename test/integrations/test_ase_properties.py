@@ -258,3 +258,26 @@ def test_tetrahedron_scf_matches_low_temperature_fermi_dirac():
     )
     e_fd = si_fd.get_potential_energy()
     assert abs(e_tet - e_fd) < 1e-4
+
+
+def test_set_applies_validated_options_and_the_next_calculation_uses_them():
+    """``calc.set`` validates as the constructor does, applies the option and resets the results:
+    the next energy is the one of a calculator built with the new option, never the old result."""
+    def hydrogen(spacing):
+        atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
+        atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=spacing, trace=False)
+        return atoms
+    atoms = hydrogen(0.35)
+    before = atoms.get_potential_energy()
+    changed = atoms.calc.set(grid_spacing=0.25)
+    assert changed == {"grid_spacing": 0.25} and atoms.calc.results == {}
+    after = atoms.get_potential_energy()
+    assert after == pytest.approx(hydrogen(0.25).get_potential_energy(), abs=1e-9)
+    assert abs(after - before) > 1e-6, "the new grid must give another energy"
+    # A refused change leaves the calculator and its result as they were.
+    with pytest.raises(TypeError, match="bogus"):
+        atoms.calc.set(bogus=1)
+    with pytest.raises(ValueError):
+        atoms.calc.set(method="not-a-method")
+    assert atoms.get_potential_energy() == after
+    assert atoms.calc.set() == {}

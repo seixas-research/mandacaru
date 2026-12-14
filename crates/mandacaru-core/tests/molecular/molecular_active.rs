@@ -206,3 +206,61 @@ fn open_shell_and_correlating_pairs_compose_with_symmetry() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+/// A model holds the integrals of its orbitals and no reference: an active space chosen among
+/// them is the frozen-core reduction of the same orbitals, and a selection that reads a
+/// reference is refused by name.
+#[test]
+fn a_model_takes_an_energy_ordered_active_space_among_its_own_orbitals() {
+    let ctx = Context::new(Some(1), 512 << 20).unwrap();
+    let integrals = chain(&ctx, 4);
+    let state = integrals
+        .mean_field("rhf", [2, 2], &ScfOptions::default())
+        .unwrap();
+    let model = state.model(&integrals).unwrap();
+    assert!(model.m > 4);
+    for (spec, frozen, active) in [
+        (r#"{"orbitals": 3}"#, vec![], vec![0, 1, 2]),
+        (r#"{"frozen": 1, "orbitals": 3}"#, vec![0], vec![1, 2, 3]),
+        (
+            r#"{"frozen": [0], "orbitals": [1, 2, 4]}"#,
+            vec![0],
+            vec![1, 2, 4],
+        ),
+        (r#"{"frozen": 1}"#, vec![0], (1..model.m).collect()),
+        (
+            r#"{"orbitals": {"occupied": 1, "virtual": 1}}"#,
+            vec![0],
+            vec![1, 2],
+        ),
+    ] {
+        let chosen = model.with_active_space(&ctx, spec).unwrap();
+        let direct = model.reduce(&ctx, &frozen, &active).unwrap();
+        assert_eq!(chosen.m, direct.m, "{spec}");
+        assert!((chosen.constant - direct.constant).abs() < 1e-12, "{spec}");
+        let (a, b) = (chosen.one.as_slice(), direct.one.as_slice());
+        assert!(
+            a.iter().zip(b).all(|(x, y)| (*x - *y).norm() < 1e-12),
+            "{spec}"
+        );
+        if spec.contains("frozen") {
+            assert!(
+                (chosen.constant - model.constant).abs() > 1e-6,
+                "{spec}: the frozen core must change the constant"
+            );
+        }
+    }
+    for (spec, named) in [
+        (r#"{"method": "mp2", "orbitals": 3}"#, "does not hold"),
+        (r#"{"threshold": 1e-3}"#, "does not hold"),
+        (r#"{"frozen": "auto"}"#, "auto"),
+        (r#"{"frozen": 3}"#, "doubly occupied"),
+        (r#"{"orbitals": 0}"#, "zero"),
+    ] {
+        let Err(error) = model.with_active_space(&ctx, spec) else {
+            panic!("{spec} must be refused");
+        };
+        let error = error.to_string();
+        assert!(error.contains(named), "{spec}: {error}");
+    }
+}

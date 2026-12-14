@@ -5,9 +5,9 @@
 //! size the solver reaches, so the kernels are driven here directly, on a state that is.
 use crate::shared_state_support::{bits, group};
 use mandacaru_algebra::{slices::Slice, Basis, Operator};
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::{Context, C64};
 use mandacaru_quantum::shared::RankPeers;
-use mandacaru_transport::{Ranks, Transport};
 
 const QUBITS: usize = 8;
 const ROWS: usize = 1 << QUBITS;

@@ -29,7 +29,7 @@ pub enum Status {
     /// The value is outside its threshold, or not a number: the file is refused.
     Fail,
     /// A measurement that decides nothing by itself (no threshold) or that the plan records
-    /// instead of refusing (a sphere wider than a bond, a working spacing past 0.15 Angstrom).
+    /// instead of refusing (a working spacing past 0.15 Angstrom).
     Reported,
     /// The row fails and the file records that defect itself (`ghosts="flag"`): shown, not refused.
     Waived,
@@ -95,6 +95,9 @@ pub struct Row {
     pub status: Status,
     /// The unit, the channel that sets the worst value, or why there is no comparison.
     pub detail: String,
+    /// The row is a failure recorded as a finding ([`Row::advisory`]): reported with the
+    /// generation, never a refusal.
+    pub finding: bool,
 }
 
 impl Row {
@@ -107,6 +110,7 @@ impl Row {
             relation: Relation::None,
             status,
             detail: String::new(),
+            finding: false,
         }
     }
 
@@ -241,6 +245,7 @@ impl Row {
     pub fn advisory(mut self) -> Self {
         if self.status == Status::Fail {
             self.status = Status::Reported;
+            self.finding = true;
         }
         self
     }

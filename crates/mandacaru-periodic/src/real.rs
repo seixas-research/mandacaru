@@ -67,7 +67,7 @@ pub trait PeriodicReal: GridReal + Erfc + std::iter::Sum + crate::setup::strain_
     /// differentiated.
     fn output_fields_on(
         c: &crate::Crystal<Self>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         densities: &[mandacaru_math::storage::StoredMatrix<Self>],
         q: &[Complex<Self>],
     ) -> Result<crate::gradient::scf::OutputFields<Self>>
@@ -88,7 +88,7 @@ pub trait PeriodicReal: GridReal + Erfc + std::iter::Sum + crate::setup::strain_
     /// a float32 crystal refuses.
     fn stress_output_data(
         c: &crate::Crystal<Self>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         state: &crate::gradient::State<Self>,
     ) -> Result<crate::stress_terms::crystal::OutputData<Self>>
     where
@@ -209,7 +209,7 @@ impl PeriodicReal for f64 {
 
     fn output_fields_on(
         c: &crate::Crystal<f64>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         densities: &[mandacaru_math::storage::StoredMatrix<f64>],
         q: &[Complex<f64>],
     ) -> Result<crate::gradient::scf::OutputFields<f64>> {
@@ -219,7 +219,7 @@ impl PeriodicReal for f64 {
 
     fn stress_output_data(
         c: &crate::Crystal<f64>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         state: &crate::gradient::State<f64>,
     ) -> Result<crate::stress_terms::crystal::OutputData<f64>> {
         float64_view_only(c)?;
@@ -321,7 +321,7 @@ impl PeriodicReal for f32 {
 
     fn output_fields_on(
         c: &crate::Crystal<f32>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         densities: &[mandacaru_math::storage::StoredMatrix<f32>],
         q: &[Complex<f32>],
     ) -> Result<crate::gradient::scf::OutputFields<f32>> {
@@ -330,7 +330,7 @@ impl PeriodicReal for f32 {
 
     fn stress_output_data(
         c: &crate::Crystal<f32>,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
         state: &crate::gradient::State<f32>,
     ) -> Result<crate::stress_terms::crystal::OutputData<f32>> {
         crate::stress_terms::crystal::output_data_in(c, ranks, state)

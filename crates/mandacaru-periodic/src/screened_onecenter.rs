@@ -25,7 +25,7 @@
 //! `F^c = S^* F S^T`, and `V` and `P` (both diagonal in `m`, equal for every `m`) are invariant.
 use super::screened_augmentation::{narrow, OneCenter, OneCenterTerms};
 use crate::{invalid, real::PeriodicReal};
-use mandacaru_math::{Context, Real, Result, C64};
+use mandacaru_math::{raised_tolerance, Context, Real, Result, C64};
 use mandacaru_models::noncollinear::component;
 use mandacaru_paw::{pair_tables::Projector, screened_atom::ScreenedAtom};
 use nalgebra::DMatrix;
@@ -118,7 +118,11 @@ pub struct Sphere {
 }
 
 /// The largest spherical-average magnetization, relative to the charge, a sphere of a
-/// time-reversal-symmetric crystal may carry before the crystal is refused.
+/// time-reversal-symmetric crystal may carry before the crystal is refused. At float32 the
+/// limit is raised to 512 roundings (6.1e-5): the ratio integrates the norm `|m|` of the
+/// sphere's moment, so the rounding of the four Pauli components never cancels in it (Si on the
+/// spin-orbit PBE set measured 4.3e-6 at Gamma and 7.3e-6 on a 2x2x2 mesh at float32, a
+/// non-magnetic crystal); float64 keeps `1e-6` as entered.
 pub const TIME_REVERSAL_MOMENT: f64 = 1e-6;
 
 /// The one-center model of a crystal, every sphere of it.
@@ -272,11 +276,12 @@ impl<R: PeriodicReal> OneCenter<R> for SphereModel {
             let polarization = &species.atom.polarization;
             if self.time_reversal {
                 let ratio = R::magnetization_ratio(polarization, &pauli)?;
-                if ratio > TIME_REVERSAL_MOMENT {
+                let limit = raised_tolerance::<R>(TIME_REVERSAL_MOMENT, 512).report();
+                if ratio > limit {
                     return Err(invalid(format!(
                         "a time-reversal-symmetric spinor crystal has a sphere with a magnetization \
-                         {ratio:.2e} of its charge (limit {TIME_REVERSAL_MOMENT:.0e}); the crystal \
-                         must not be flagged time-reversal symmetric"
+                         {ratio:.2e} of its charge (limit {limit:.0e}); the crystal must not be \
+                         flagged time-reversal symmetric"
                     )));
                 }
                 continue;

@@ -5,9 +5,9 @@ use crate::shared_state_support::{
     adapt, assemble, bits, fixed, group, hamiltonian, problem, solve_on_ranks, solve_whole, FREE,
 };
 use mandacaru_algebra::Encoding;
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::{Context, Error};
 use mandacaru_quantum::{shared::SharedProblem, solver::Space, QuantumProblem, SolveOptions};
-use mandacaru_transport::{Ranks, Transport};
 
 /// The message of the refusal every rank of `ranks` raises (the run returns the first), or a
 /// failure of the test.

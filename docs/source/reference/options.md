@@ -293,8 +293,17 @@ Per-calculator allocation, with keys `memory_limit_bytes` (default
 34359738368, that is 32 GiB), `disk_offload_bytes` (the size from which a periodic
 calculation keeps its bulk arrays, such as the Bloch orbital stacks,
 in a scratch folder on disk instead of memory: default 8 MiB, `0`
-offloads every one) and `scratch_dir` (parent directory for both
-Python scratch and native archived arrays). An unknown key raises
+offloads every one), `scratch_dir` (parent directory for both
+Python scratch and native archived arrays) and `device` (default `True`;
+`False` keeps every float32 kernel on the host, which the run log's
+`[PERFORMANCE]` `device` line then reports; a float32 kernel of a size above
+the device's measured break-even runs on the Metal device, and one below it on
+the host; the line counts both, and counts apart the work above the break-even that the
+device could not take (a shape the kernel does not handle, a memory budget that cannot hold
+its staging, a failed submission): the host runs the same calculation.
+The break-evens are `2^34` flops for a matrix product, `64^3` points for a transform or
+Poisson solve, `2^18` amplitudes for a state-vector rotation and `2^22` for an
+overlap. An unknown key raises
 `TypeError`; `threads` raises `ValueError`, the processors being
 `parallelization`. A calculation that needs more memory than the limit
 raises `MemoryError` at `run()`. Not allowed together with
@@ -576,7 +585,7 @@ ones. A crystal refuses it (`ValueError`); use `save_crystal`.
 
 ### `native_model`
 
-*mandacaru._native.MolecularModel, optional*
+*molecular model (the `hamiltonian` of a result), optional*
 
 A molecular model taken from an earlier result (`result.hamiltonian`)
 to minimize without a geometry. The calculator reuses the context of
@@ -598,7 +607,11 @@ after a completed iteration, written every `checkpoint_every`
 iterations by rank 0 alone (one file, the same bytes at any rank
 count). `resume` continues from it with the bits of the run that was
 never stopped, on any number of ranks. A checkpoint of another system,
-method or option set raises (`ValueError`); a spin-orbit crystal, DFT+U,
+method, set of PAW datasets or option set raises (`ValueError`); the iteration
+limit is not part of the option set, so a run that stopped at `max_iterations`
+resumes with a larger one; a checkpoint written before the file had a checksum
+(`MNDSCF01`) resumes as it always did, its identity checked and its contents
+unchecked (there is no checksum in it); a spin-orbit crystal, DFT+U,
 a hybrid or meta-GGA functional, a generalized or symmetrized
 molecular SCF and a molecular Kohn-Sham route raise
 (`NotImplementedError`).
@@ -1758,6 +1771,141 @@ with `hamiltonian`, `native_model` and `load_hamiltonian`.
 
 Write the periodic setup (before the SCF) to this path for reuse with
 `load_crystal`. Periodic calculations only.
+
+### `save_state`
+
+*path, optional*
+
+Write the converged state of the crystal's SCF to this path (`method="dft"`
+on a periodic structure; other methods raise `ValueError`): the density and
+moments, the potentials of the last diagonalization, the eigenvalues,
+occupations and eigenvectors of every spin and k-point, the density matrices,
+a meta-GGA's kinetic-energy density, the iteration record, the energies and
+the solvation terms, in the repository's sectioned container (a manifest and
+a SHA-256 trailer; the numbers are stored as their bits, four bytes each at
+`precision="float32"`), and how each k-point was diagonalized in the last iteration.
+A crystal with DFT+U or an external electric field raises `NotImplementedError`
+before the SCF runs (their shell occupations and field grid are not in the
+file), and so does a crystal that holds the points of some ranks only. Read it with
+`load_state`.
+
+### `load_state`
+
+*path, optional*
+
+Read a state written by `save_state` instead of running the SCF: the band
+structure, the projected density of states, `get_gw` and the other readers
+of a converged crystal then work from the file, with the numbers of the run
+that wrote it (bit for bit; `test/integrations/test_crystal_state.py`). The
+geometry, basis, functional, `precision`, `kpts` and the physical SCF options
+(`smearing` and its width, `exxdiv_treatment`) must be the ones of the run that
+wrote the file, and so must the PAW datasets, whose SHA-256 digests are in the
+file's identity, and the environment of the SCF (an implicit solvent): a file of another calculation, a file whose checksum fails
+(an edited or truncated file), a file of another format version and a file of
+the first checkpoint format (`MNDSCF01`, which has no checksum) raise
+`ValueError` naming the cause. The iteration limit, the mixing and the
+tolerances are not part of the identity, since they do not decide which state
+the SCF converges to. Mutually exclusive with `save_state`, `checkpoint` and
+`resume`.
+
+### `solvent`
+
+*str or dict, optional*
+
+An implicit continuum solvent for a periodic `method="dft"` calculation (the
+self-consistent continuum model with a density-dependent cavity). A preset name
+(`"water"`, `"ethanol"`, `"methanol"`, `"acetonitrile"`, `"dmso"`, `"chloroform"`,
+`"toluene"`, or `"vacuum"` for none) or a dict that starts from a preset (`"name"`,
+default water) and overrides `eps_static`, `eps_optical`, `surface_tension`,
+`rho_min`, `rho_max`, `debye_length` or `optical_mode`. An unknown name raises
+`ValueError` when the calculation runs. The solvation terms come back as
+`result.solvation` (electrostatic, cavitation, ionic and total energy in eV, the
+cavity's surface area, the bulk potential plateau; `None` without a solvent) and as
+the `[IMPLICIT SOLVATION]` run-log block. The solvent is part of the identity of a
+state file (`save_state`).
+
+### `solvent_optical_mode`
+
+*str, optional*
+
+How the solvent responds at optical frequencies in `get_dielectric_function`
+and `get_gw`: `"equilibrium"`, `"nonequilibrium"` or `"gs_only"` (an unknown one
+raises `ValueError` naming them). `get_dielectric_function` and `get_gw` also take it
+per call.
+
+### `electrolyte_conc`
+
+*float, optional*
+
+The concentration of a dissolved electrolyte, mol/L; it turns the solvent into
+a Poisson-Boltzmann medium. `ionic_valence`, `electrolyte_temperature`, `pb_mode`
+and `ion_exclusion_scale` below apply only with it.
+
+### `ionic_valence`
+
+*float, optional*
+
+The valence of the ions of the symmetric electrolyte (default 1, a 1:1 salt).
+
+### `electrolyte_temperature`
+
+*float, optional*
+
+The temperature of the electrolyte in kelvin (default 298.15).
+
+### `pb_mode`
+
+*str, optional*
+
+The Poisson-Boltzmann mode of the electrolyte: `"linear"` (default) or `"nonlinear"`.
+Any other value raises `ValueError`.
+
+### `ion_exclusion_scale`
+
+*float, optional*
+
+The Stern-layer scale factor applied to the cavity's density thresholds for the ions
+(default 0.25).
+
+### `electric_field`
+
+*sequence of 3 floats, optional*
+
+A static external electric field in V/Angstrom for a periodic `method="dft"`
+calculation. A calculation with a field cannot be saved with `save_state`.
+
+### `dipole_correction`
+
+*bool, default False*
+
+The planar dipole correction along the vacuum axis of a slab; it applies
+without a field as well.
+
+### `sawtooth_center`
+
+*sequence of 3 floats, optional*
+
+The fractional coordinates, in [0, 1), where the sawtooth of the field jumps;
+the vacuum midpoint is found from the density profile when it is not given.
+
+### `charge_analysis`
+
+*str or sequence of str, optional*
+
+Partial-charge partitions (`"bader"`, `"hirshfeld"`, `"voronoi"`) computed after
+each calculation and stored in `calc.results["partial_charges"]`; the
+[charges guide](../guide/charges.md) shows them, and
+`result.partial_charges(method)` computes one on demand.
+
+### `adaptive_exploration`
+
+*bool, default False*
+
+For the architecture searches with `transfer=True` (`"vasqa"`, `"valsqa"` and the
+subspace variants): scale the search and proposal temperatures of each calculation by
+a factor that starts at 1, is multiplied by 1.5 (up to 4) from the second consecutive
+search that returns its starting sequence, and returns to 1 as soon as one changes
+it. Without `transfer=True` it raises `ValueError`.
 
 ### `exxdiv_treatment`
 

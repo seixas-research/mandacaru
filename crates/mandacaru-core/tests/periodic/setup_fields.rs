@@ -113,6 +113,7 @@ fn the_core_the_initial_density_and_the_monopoles_are_the_placed_tables() {
             radius: &shipped.radius,
             valence_density: &shipped.valence_density,
             core: smooth,
+            core_tau: None,
         }];
         let c = core(&ctx, &si.grid, &tables, &atoms, false).unwrap();
         let rho = initial_density(&ctx, &si.grid, &tables, &atoms).unwrap();
@@ -197,6 +198,7 @@ fn the_support_threshold_and_the_spline_of_the_placement_equal_an_independent_im
             radius: &shipped.radius,
             valence_density: &shipped.valence_density,
             core: None,
+            core_tau: None,
         }];
         let rho = initial_density(&ctx, &si.grid, &tables, &atoms).unwrap();
         let wide = image_sum(&si, &ctx, &shipped.radius, &shipped.valence_density, 1e-12);
@@ -225,6 +227,7 @@ fn the_initial_magnetization_is_the_clamped_moment_fraction_of_each_atom() {
             radius: &shipped.radius,
             valence_density: &shipped.valence_density,
             core: None,
+            core_tau: None,
         }];
         let first = initial_density(&ctx, &si.grid, &tables, &atoms[..1]).unwrap();
         let second = initial_density(&ctx, &si.grid, &tables, &atoms[1..]).unwrap();
@@ -264,6 +267,7 @@ fn the_kinetic_core_is_the_von_weizsaecker_density_and_other_sources_raise() {
             radius: &shipped.radius,
             valence_density: &shipped.valence_density,
             core: smooth,
+            core_tau: None,
         }];
         let density = core(&ctx, &si.grid, &tables, &atoms, false).unwrap();
         let tau = core(&ctx, &si.grid, &tables, &atoms, true).unwrap();

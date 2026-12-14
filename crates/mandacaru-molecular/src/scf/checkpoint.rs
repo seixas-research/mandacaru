@@ -22,10 +22,10 @@
 //! system (a digest of the one-body matrix, which differs between the precisions) is replaced by
 //! the check of the sizes of what is read.
 use super::*;
+use mandacaru_communications::Ranks;
 use mandacaru_math::checkpoint::{file_precision, write_as, Reader, Schedule};
 use mandacaru_math::sha256::{sha256, Hasher};
 use mandacaru_math::Error;
-use mandacaru_transport::Ranks;
 use std::cell::RefCell;
 
 /// The kind of calculation the file belongs to.
@@ -345,8 +345,10 @@ fn read_file<R: MolecularReal>(
     context: &mandacaru_math::Context,
     path: &std::path::Path,
     identity: &[(&str, &str)],
+    first_format: &[(&str, &str)],
 ) -> Result<Brought<R>> {
-    let mut reader = Reader::open(context, path, KIND, identity)?;
+    // A file of the first format (no trailer) is read as it always was.
+    let mut reader = Reader::open_either(context, path, KIND, identity, Some(first_format))?;
     let step = reader.get_as::<R>("step")?;
     let calls = reader.get_as::<R>("calls")?;
     if step.len() != 1 || calls.len() != 1 {
@@ -365,6 +367,51 @@ fn read_file<R: MolecularReal>(
         finished,
         current: reader.get_as::<R>("loop")?.to_vec(),
     })
+}
+
+/// The digest of the system a file belongs to: the orbital count, the nuclear energy, the
+/// particles and the one-body matrix of the run's own precision.
+fn system_digest<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    particles: [usize; 2],
+) -> String {
+    let mut hash = Hasher::new();
+    for value in [
+        integrals.m() as f64,
+        integrals.nuclear.widen(),
+        particles[0] as f64,
+        particles[1] as f64,
+    ] {
+        hash.update(&value.to_le_bytes());
+    }
+    for value in integrals.one.as_slice() {
+        hash.update(&value.widen().to_le_bytes());
+    }
+    hash.finish()
+}
+
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The identity a checkpoint of the first format (`MNDSCF01`, no trailer) carried for an SCF
+    /// of `method` with `particles` and `options`: the system, the method and the option set (the
+    /// iteration limit included), as three pairs. A file of that format resumes under it; a test
+    /// writes one from it.
+    pub fn first_format_checkpoint_identity(
+        &self,
+        method: &str,
+        particles: [usize; 2],
+        options: &ScfOptions,
+    ) -> Result<Vec<(String, String)>> {
+        let method = SpinRep::parse(method)
+            .ok_or_else(|| invalid("an SCF checkpoint names the method 'rhf', 'uhf' or 'ghf'"))?;
+        Ok(vec![
+            ("system".to_string(), system_digest(self, particles)),
+            ("method".to_string(), method.name().to_string()),
+            (
+                "options".to_string(),
+                sha256(format!("{options:?}").as_bytes()),
+            ),
+        ])
+    }
 }
 
 impl<'a, R: MolecularReal> Session<'a, R> {
@@ -391,22 +438,22 @@ impl<'a, R: MolecularReal> Session<'a, R> {
                 "an SCF symmetrized onto the point group is not checkpointed".into(),
             ));
         }
-        let mut hash = Hasher::new();
-        for value in [
-            integrals.m() as f64,
-            integrals.nuclear.widen(),
-            particles[0] as f64,
-            particles[1] as f64,
-        ] {
-            hash.update(&value.to_le_bytes());
-        }
-        for value in integrals.one.as_slice() {
-            hash.update(&value.widen().to_le_bytes());
-        }
         let identity = [
-            hash.finish(),
+            system_digest(integrals, particles),
             method.name().to_string(),
-            sha256(format!("{options:?}").as_bytes()),
+            // The iteration limit steers when a run stops, not which state it reaches: a run that
+            // stopped at its limit resumes with a larger one. A candidate that already finished is
+            // replayed as it ended (under the limit it ran with).
+            sha256(
+                format!(
+                    "{:?}",
+                    ScfOptions {
+                        max_iterations: 0,
+                        ..options.clone()
+                    }
+                )
+                .as_bytes(),
+            ),
         ];
         let resumed = match schedule.resume() {
             Some(path) => {
@@ -418,12 +465,20 @@ impl<'a, R: MolecularReal> Session<'a, R> {
                     ("method", identity[1].as_str()),
                     ("options", identity[2].as_str()),
                 ];
-                let named = if file_precision(path)? == R::precision() {
-                    &all[..]
+                // The first format took the options whole, the iteration limit included.
+                let first_options = sha256(format!("{options:?}").as_bytes());
+                let first = [
+                    ("system", identity[0].as_str()),
+                    ("method", identity[1].as_str()),
+                    ("options", first_options.as_str()),
+                ];
+                let same = file_precision(&integrals.context, path)? == R::precision();
+                let (named, first_named) = if same {
+                    (&all[..], &first[..])
                 } else {
-                    &all[1..]
+                    (&all[1..], &first[1..])
                 };
-                Some(ranks.together(read_file(&integrals.context, path, named))?)
+                Some(ranks.together(read_file(&integrals.context, path, named, first_named))?)
             }
             None => None,
         };

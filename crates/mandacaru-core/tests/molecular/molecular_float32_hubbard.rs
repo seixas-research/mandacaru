@@ -1,5 +1,5 @@
 //! The DFT+U linear response of a float32 reference, solved in float32 arithmetic
-//! (`excitations_in::<f32>`: the shell occupations, the Hubbard kernel and the Davidson search are
+//! (`excitations::<f32>`: the shell occupations, the Hubbard kernel and the Davidson search are
 //! `f32`), against the excitations of the float64 reference of the same copper hydride.
 //!
 //! The two references are different SCF states (each converged in its own arithmetic), so each
@@ -10,9 +10,7 @@ use crate::paw_molecular_support;
 
 use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
-use mandacaru_molecular::excitations::{
-    excitations, excitations_in, Approximation, Blocking, Request, Spin,
-};
+use mandacaru_molecular::excitations::{excitations, Approximation, Blocking, Request, Spin};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 use paw_molecular_support::{analytic_shells, dataset, molecule_float32_with, molecule_with};
 use serde_json::json;
@@ -279,7 +277,7 @@ fn float32_dft_plus_u_excitations_are_the_float64_ones_to_float32_accuracy() {
         irrep_blocks: Blocking::Auto,
     };
     let a = excitations(&wide, &ks64, &request).unwrap();
-    let b = excitations_in(&narrow, &ks32, &request).unwrap();
+    let b = excitations(&narrow, &ks32, &request).unwrap();
     assert_eq!(a.energies.len(), b.energies.len());
     let scale = a.energies.iter().fold(0f64, |s, e| s.max(e.abs()));
     let worst = a

@@ -46,6 +46,7 @@ pub mod tables_cutoffs;
 pub mod tables_elements;
 pub mod tables_repairs;
 pub mod tables_upaw;
+pub mod tau;
 pub mod waves;
 
 use self::{

@@ -16,6 +16,7 @@ use super::json::*;
 use super::parts::{defects, nlcc, provenance, spin_orbit, subshells};
 use super::{
     Array, Channel, CoreState, Family, PawDataset, FORMAT_TAG, FORMAT_VERSION, MAX_CORE_STATES,
+    OLDEST_VERSION, TAU_VERSION,
 };
 use mandacaru_math::{Buffer, Context, Result};
 
@@ -250,14 +251,14 @@ pub(crate) fn assemble(
         other => return Err(fail(what, format!("format {other} is not {FORMAT_TAG:?}"))),
     }
     let version = take(&mut payload, "version", what)?;
-    match version.as_u64() {
-        Some(FORMAT_VERSION) => {}
-        Some(v) if v < FORMAT_VERSION => {
+    let version = match version.as_u64() {
+        Some(v) if (OLDEST_VERSION..=FORMAT_VERSION).contains(&v) => v,
+        Some(v) if v < OLDEST_VERSION => {
             return Err(fail(
                 what,
                 format!(
-                    "pseudopotential format version {v} is not supported: only format \
-                     {FORMAT_VERSION} is read"
+                    "pseudopotential format version {v} is not supported: formats \
+                     {OLDEST_VERSION} to {FORMAT_VERSION} are read"
                 ),
             ))
         }
@@ -309,6 +310,19 @@ pub(crate) fn assemble(
     let relativistic_exchange = boolean(&mut payload, "relativistic_exchange", what)?;
     let extra_l = integer(&mut payload, "extra_l", what)?;
     let nlcc = nlcc(take(&mut payload, "nlcc", what)?)?;
+    // Version 4 names the core-hole kind; a version 3 payload carries no such key, and the
+    // leftover check refuses one that does.
+    let core_hole = if version >= TAU_VERSION {
+        Some(text(&mut payload, "core_hole", what)?)
+    } else {
+        None
+    };
+    if version >= TAU_VERSION && nlcc.applied && nlcc.r_nlcc.is_none() {
+        return Err(fail(
+            "nlcc",
+            "a version 4 record that applies a core correction stores its core radius (r_nlcc)",
+        ));
+    }
     let frozen_subshells = subshells(
         take(&mut payload, "frozen_subshells", what)?,
         "frozen_subshells",
@@ -346,6 +360,11 @@ pub(crate) fn assemble(
     let (v_local, v_local_screened) = (table("v_local")?, table("v_local_screened")?);
     let (valence_density, core_density) = (table("valence_density")?, table("core_density")?);
     let smooth_core_density = table("smooth_core_density")?;
+    let smooth_core_tau = if version >= TAU_VERSION {
+        Some(table("smooth_core_tau")?)
+    } else {
+        None
+    };
 
     let mut spin_orbit_map = BTreeMap::new();
     for (l, entry) in by_l(spin_orbit_value, "spin_orbit")? {
@@ -418,6 +437,8 @@ pub(crate) fn assemble(
         valence_density,
         core_density,
         smooth_core_density,
+        smooth_core_tau,
+        core_hole,
         core_states,
         defaults_applied,
         provenance,

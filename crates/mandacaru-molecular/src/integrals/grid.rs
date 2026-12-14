@@ -1,8 +1,8 @@
 use super::*;
+use mandacaru_communications::Ranks;
 use mandacaru_math::projection::{real_projector_bytes, RealProjector};
 use mandacaru_math::Level;
 use mandacaru_models::grid_xc::chunked_sum;
-use mandacaru_transport::Ranks;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -904,10 +904,10 @@ impl<'a> ExactBlocks<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mandacaru_math::{Reservation, SpatialGrid};
-    use mandacaru_transport::{
+    use mandacaru_communications::{
         Channel, Dtype, InProcess, InProcessRank, Payload, Traffic, Transport, WireMut, WireRef,
     };
+    use mandacaru_math::{Reservation, SpatialGrid};
     use std::cell::{Cell, RefCell};
 
     const M: usize = 50;

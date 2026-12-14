@@ -76,9 +76,9 @@ use super::{
     gradient::{Frozen, Layout, Matrix, SpinOrbit, Term},
     invalid,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Error, Real, Result};
 use mandacaru_models as models;
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// `[a][b]`: the derivative with respect to the strain entry `eps_ab`.

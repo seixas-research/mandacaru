@@ -13,7 +13,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from ase import Atoms
-from mandacaru import Mandacaru, _native
+from mandacaru import Mandacaru
 
 HA_TO_KCAL_MOL = 627.5094740631
 HA_TO_EV = 27.211386245988
@@ -23,12 +23,8 @@ PAW_DIR = os.path.join(DATA, "paw_gs")
 os.makedirs(PAW_DIR, exist_ok=True)
 
 for sym in ("O", "H"):
-    _native.Session.generate_core_hole_paw(
-        sym,
-        functional="pbe",
-        relativity="scalar",
-        core_hole="gs",
-        output_path=os.path.join(PAW_DIR, f"{sym}.json"),
+    Mandacaru.generate_core_hole_paw(
+        sym, core_hole="gs", xc="pbe", relativity="scalar", path=os.path.join(PAW_DIR, f"{sym}.json")
     )
 
 # H2O geometry inside a 12 Bohr (~6.35 A) cubic box
@@ -69,28 +65,23 @@ h2o_sol = make_water_atoms()
 h2o_sol.calc = Mandacaru(**common, solvent="water")
 e_sol_ev = h2o_sol.get_potential_energy()
 
-res_sol = h2o_sol.calc.result.periodic
+solvation = h2o_sol.calc.result.solvation
 delta_g_ev = e_sol_ev - e_vac_ev
 delta_g_kcal = delta_g_ev * (HA_TO_KCAL_MOL / HA_TO_EV)
-print(res_sol.solvation_txt)
+print(solvation.txt)
 print(f"Hydration energy DeltaG_solv = {delta_g_kcal:.3f} kcal/mol ({delta_g_ev:.4f} eV)")
 assert delta_g_kcal < -1.0
 
 # 3. Optical dielectric function: vacuum vs water (gs_only) vs water (nonequilibrium)
 energies_ev = np.linspace(0.5, 16.0, 120).tolist()
-eps_vac = _native.Session.crystal_dielectric_function(
-    h2o_vac.calc.result.periodic, energies=energies_ev, damping=0.35
-)
-eps_gs = _native.Session.crystal_dielectric_function(
-    res_sol, energies=energies_ev, damping=0.35, solvent_optical_mode="gs_only"
-)
-eps_noneq = _native.Session.crystal_dielectric_function(
-    res_sol, energies=energies_ev, damping=0.35, solvent_optical_mode="nonequilibrium"
+eps_vac = h2o_vac.calc.get_dielectric_function(energies_ev, damping=0.35)
+eps_gs = h2o_sol.calc.get_dielectric_function(energies_ev, damping=0.35, solvent_optical_mode="gs_only")
+eps_noneq = h2o_sol.calc.get_dielectric_function(
+    energies_ev, damping=0.35, solvent_optical_mode="nonequilibrium"
 )
 
 def iso_static(d):
-    t = np.asarray(d["static_tensor"]).reshape(3, 3)
-    return float(np.trace(t) / 3.0)
+    return float(np.trace(d.static_tensor) / 3.0)
 
 print(
     f"Static eps_iso: vac={iso_static(eps_vac):.5f}, "
@@ -99,10 +90,10 @@ print(
 )
 assert iso_static(eps_noneq) > iso_static(eps_gs)
 
-e_grid = np.asarray(eps_vac["energies"])
-im_vac = np.imag(eps_vac["epsilon"])
-im_gs = np.imag(eps_gs["epsilon"])
-im_noneq = np.imag(eps_noneq["epsilon"])
+e_grid = eps_vac.energies
+im_vac = np.imag(eps_vac.epsilon)
+im_gs = np.imag(eps_gs.epsilon)
+im_noneq = np.imag(eps_noneq.epsilon)
 
 np.savetxt(
     os.path.join(DATA, "h2o_solvation_optics.csv"),

@@ -29,6 +29,9 @@ pub trait Scalar:
     /// float32, which cannot agree more closely than it rounds.
     const QUADRATURE_ABSOLUTE: f64;
     const QUADRATURE_RELATIVE: f64;
+    /// The largest finite number of the arithmetic (`f64::MAX`, `f32::MAX`): an expression whose
+    /// direct form forms a power beyond it takes an equal form that does not.
+    const LARGEST: f64;
     fn constant(v: f64) -> Self;
     /// The plain value, for branches and floors.
     fn re(self) -> f64;
@@ -52,6 +55,7 @@ impl Scalar for f32 {
     const ROUNDING: f64 = f32::EPSILON as f64;
     const QUADRATURE_ABSOLUTE: f64 = 1e-6;
     const QUADRATURE_RELATIVE: f64 = 3e-6;
+    const LARGEST: f64 = f32::MAX as f64;
     fn constant(v: f64) -> Self {
         v as f32
     }
@@ -101,6 +105,7 @@ impl Scalar for f64 {
     const ROUNDING: f64 = f64::EPSILON;
     const QUADRATURE_ABSOLUTE: f64 = 1e-12;
     const QUADRATURE_RELATIVE: f64 = 1e-10;
+    const LARGEST: f64 = f64::MAX;
     fn constant(v: f64) -> Self {
         v
     }
@@ -150,6 +155,7 @@ impl<S: Scalar> Scalar for Jet<S> {
     const ROUNDING: f64 = S::ROUNDING;
     const QUADRATURE_ABSOLUTE: f64 = S::QUADRATURE_ABSOLUTE;
     const QUADRATURE_RELATIVE: f64 = S::QUADRATURE_RELATIVE;
+    const LARGEST: f64 = S::LARGEST;
     fn constant(v: f64) -> Self {
         Self::c(v)
     }
@@ -198,6 +204,46 @@ impl<S: Scalar> Scalar for Jet<S> {
             value,
             S::constant(2.) * self.v * value - S::constant(2. / PI.sqrt()),
         )
+    }
+}
+
+/// The tangents the variables of one point are seeded with in a forward derivative: `1` in an
+/// arithmetic with the range of float64; in float32, the power of two nearest `n^p` for the
+/// point's total density `n` and the variable's power `p`. A partial of a thin density is a large
+/// power of `n` (`d^2 f / d sigma^2 ~ n^(-11/3)`) that the chain rule forms from larger ones
+/// (`(d s^2 / d sigma)^2 ~ n^(-16/3)`), which overflow float32 from `n ~ 1e-7` although the
+/// partial itself fits; a seed `c_i` carries every tangent of its variable scaled by `c_i`, and
+/// [`unseed`] divides it out. A seed of the variable's own size (`n^(8/3)` for a contraction)
+/// cures the overflow but sends a product of seeds (`n^(11/3)` for a density and a contraction)
+/// below the smallest normal float32 before it meets the large factor it multiplies, which
+/// silently changes the partial; the powers the callers pass sit between the two. A power of two
+/// scales a tangent exactly, so the result is the one of unit seeds wherever that one is finite.
+pub(crate) fn tangent_seeds<S: Scalar, const N: usize>(n: f64, powers: [f64; N]) -> [f64; N] {
+    if S::LARGEST >= f64::MAX || !n.is_finite() || n <= 0. {
+        return [1.; N];
+    }
+    powers.map(|p| 2f64.powi((p * n.log2()).round().clamp(-100., 100.) as i32))
+}
+/// A partial computed from seeded tangents, with the seed of one of its variables divided out.
+pub(crate) fn unseed<S: Scalar>(x: S, seed: f64) -> S {
+    if seed == 1. {
+        x
+    } else {
+        x * S::constant(1. / seed)
+    }
+}
+/// A second or third partial with the seeds of its variables divided out in turn. A partial
+/// whose seeded value is finite but whose own value passes the largest finite number of the
+/// arithmetic has no value in it, and is dropped (zero), as the gradient terms of a point below
+/// the weight cutoff are: in float32 these are mostly partials in the gradient contractions of
+/// a thin density (`d^2 f / d sigma^2 ~ n^(-11/3)`, a spin channel's `n_s^(-4)`, below a few
+/// 1e-10 in total or 2e-11 in a channel). Unit seeds (float64) divide nothing and drop nothing.
+pub(crate) fn unseed_partial<S: Scalar>(x: S, seeds: &[f64]) -> S {
+    let value = seeds.iter().fold(x, |v, &c| unseed(v, c));
+    if x.re().is_finite() && !value.re().is_finite() {
+        S::constant(0.)
+    } else {
+        value
     }
 }
 
@@ -282,6 +328,7 @@ impl<T: Scalar> Scalar for Taylor2<T> {
     const ROUNDING: f64 = T::ROUNDING;
     const QUADRATURE_ABSOLUTE: f64 = T::QUADRATURE_ABSOLUTE;
     const QUADRATURE_RELATIVE: f64 = T::QUADRATURE_RELATIVE;
+    const LARGEST: f64 = T::LARGEST;
     fn constant(v: f64) -> Self {
         Self {
             c: [T::constant(v), T::constant(0.), T::constant(0.)],
@@ -292,6 +339,25 @@ impl<T: Scalar> Scalar for Taylor2<T> {
     }
     fn powf(self, p: f64) -> Self {
         let a = self.c[0];
+        if T::LARGEST < f64::MAX {
+            // `a^p (1 + p r1 t + (p r2 + p (p - 1) r1^2 / 2) t^2)` with `r_k = a_k / a`: the
+            // same series without `a^(p - 2)`, which passes the largest float32 at a small `a`
+            // and a negative `p` although the series itself fits (LYP's `rho^(-11/3)` under the
+            // two forward levels of the curve Hessian). Float64 keeps the direct form.
+            let [_, a1, a2] = self.c;
+            let zero = T::constant(0.);
+            let value = a.powf(p);
+            let r1 = if a1.re() == 0. { zero } else { a1 / a };
+            let r2 = if a2.re() == 0. { zero } else { a2 / a };
+            let pc = T::constant(p);
+            return Self {
+                c: [
+                    value,
+                    value * (pc * r1),
+                    value * (pc * r2 + T::constant(0.5 * p * (p - 1.)) * r1 * r1),
+                ],
+            };
+        }
         self.unary(
             a.powf(p),
             T::constant(p) * a.powf(p - 1.),
@@ -377,6 +443,15 @@ impl<S: Scalar> Jet<S> {
             d: [S::constant(0.); 7],
         };
         out.d[axis] = S::constant(1.);
+        out
+    }
+    /// [`Self::variable`] with the tangent `seed` in place of `1` ([`tangent_seeds`]).
+    pub(super) fn seeded(v: S, axis: usize, seed: f64) -> Self {
+        let mut out = Self {
+            v,
+            d: [S::constant(0.); 7],
+        };
+        out.d[axis] = S::constant(seed);
         out
     }
     pub(super) fn re(self) -> f64 {

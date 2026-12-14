@@ -22,7 +22,7 @@ one to use for [forces and geometry optimization](forces_relaxation.md), because
 the smooth valence orbitals are resolved on the real-space grid and an
 all-electron core is not. `"UPAW-LCAO"` is the unitary variant, with no overlap
 correction; it is optional and reads its own library, which currently has no
-format-3 data ([the dataset libraries](#paw-lcao-libraries)).
+data of a format the reader takes (3 or 4; [the dataset libraries](#paw-lcao-libraries)).
 
 The dataset gives the basis, the local potential, the projectors and the
 compensation charges. Oxygen keeps its six valence electrons. The engine builds
@@ -95,6 +95,17 @@ against `False` when you need the unfiltered result. Keep it on for forces,
 relaxations and dynamics: the unfiltered basis has a net-force egg-box about 100
 times larger, and the measured size and the `grid_spacing` to use are in
 [the egg-box of a PAW-LCAO force](#forces-eggbox).
+
+For a crystal, the automatic cutoff and the Gaussian width of the local-potential split are
+taken from the grid step of the first cell a calculator sees at a given grid count, and held for
+every later cell of that calculator with the same count and species. An equation-of-state scan
+or a cell relaxation at a fixed number of grid nodes therefore keeps one basis along the curve,
+and its energy minimum is its stress zero. Before this, the cutoff followed the step of each
+cell, and the E(V) minimum of the semicore crystals Cu, GaAs and MgO came out 0.10, 0.21 and
+0.07 A short at `grid_spacing=0.2` (Angstrom). A new calculator, or a new grid count, derives
+its own values. A number given as `filter_cutoff` is never replaced. The cutoff still sets the
+basis: at `grid_spacing=0.2`, Cu moves 0.03 A between the cutoffs of two cells of one scan, so
+give the spacing the dataset's own quality report names (0.12 A for Cu) or pin the cutoff.
 
 (paw-lcao-diffuse)=
 ## Diffuse functions
@@ -170,7 +181,7 @@ The datasets live in the `mandacaru-paw` repository, one folder per set, and
 `MANDACARU_PAW_PATH` names the checkout (see [Installation](../installation.md)).
 An optional `mandacaru-upaw` checkout serves `"UPAW-LCAO"` through
 `MANDACARU_UPAW_PATH`, set with `mandacaru-paw --set-upaw DIR`. That library
-currently has no format-3 data, the only format the reader takes ([below](#paw-lcao-format-versions)).
+currently has no data of a format the reader takes, 3 or 4 ([below](#paw-lcao-format-versions)).
 Where it has no file for an element, whether the variable is unset or its folder lacks
 the file, `"UPAW-LCAO"` generates that element's dataset on demand: a `RuntimeWarning`
 says so, it takes a few seconds per element, and the dataset is cached for the
@@ -276,7 +287,7 @@ A library dataset is read with a context of its own, with the default thread
 count and memory budget, so the `parallelization` and the `memory_limit_bytes` of a
 calculator do not limit the decoding of its dataset files.
 
-The installed library is regenerated. Every file is format 3 ([below](#paw-lcao-format-versions)),
+The installed library, `mandacaru-paw-v4`, is regenerated. Every file is format 4 ([below](#paw-lcao-format-versions)), and a format-3 library such as `mandacaru-paw-v3` is read as before,
 written by the native generator with the core states of its element and, in `lda-fr/` and
 `pbe-fr/`, with the spin-orbit coupling calibrated during generation: the generator
 scales each shell's stored coupling until the engine's isolated atom reproduces the Dirac
@@ -285,13 +296,14 @@ this build uses the native writer, whose zstd works at its fastest level, so a f
 larger than one compressed at a higher level.
 
 All 368 files of the library (92 elements in each of the four sets) pass the native
-validator, including its gate G5 row "format version 3 with the core states". The reader
-itself refuses a file of an older format, or without its core states, by name.
+validator, including its gate G5 row "format version 3 or 4 with the core states". The reader
+itself refuses a file of an older format than 3, of a newer one than 4, or without its core
+states, by name.
 
 (paw-lcao-format-versions)=
-#### Format 3 and core states
+#### Formats 3 and 4
 
-Format 3 is the only dataset format. A file carries, besides the valence data, the
+The reader takes formats 3 and 4. A file carries, besides the valence data, the
 **core states**: the occupied core subshells of the reference atom, each as `n`, `l`, its
 occupation, its eigenvalue and its radial orbital `u = r R` in a column
 `core_wave_n{n}_l{l}`, one state per `(n, l)` (at most 28; a hydrogen file has an empty
@@ -299,10 +311,22 @@ core). They are the orbitals that the stored core density was summed from. A fil
 older format is refused by name, and so are a file without its states, a malformed or
 duplicated state, and more core electrons than the nuclear charge.
 
+Format 4 adds three things to format 3. The column `smooth_core_tau` is the kinetic-energy
+density of the model core the exchange-correlation sees: the core's own `tau` from its stored
+orbitals from the core radius outward, the von Weizsaecker density of the smooth core inside it,
+joined continuously. A meta-GGA run (r2SCAN) reads it wherever it needs a core `tau`; a format-3
+file has no such column and gets the von Weizsaecker density of its smooth core, exactly as
+before. The key `core_hole` names the core-hole configuration the reference atom was generated
+with (`"gs"`, `"hch1s"`, `"fch1s"`, `"xch2p"`, ...), so an absorption calculation compares it with
+the requested hole instead of inferring the kind from the subshell occupation (`fch` and `xch`
+are told apart; a mismatch still runs as the dataset's own calculation and warns). And a record
+that applies the core correction stores the core radius, `nlcc.r_nlcc`. A format-3 file read is
+written back as format 3.
+
 The development tool `mandacaru-build` (`mandacaru.pseudopotentials.build_cli`, not an
 installed console command; generating a dataset is otherwise outside this manual)
 generates, writes, reads back and checks a dataset inside the native engine
-using the format-3 **Variational** radial XC scheme (`models::spherical`).
+using the **Variational** radial XC scheme (`models::spherical`).
 Unitary builds fix zero norm deficit (`norm_deficit = 0 (unitary)`, which is
 also the `UPAW-LCAO` convention), and in `mode="refuse"` or `"enforce"` any
 search that cannot clear ghost, node, or phase gates raises `GhostStateError`

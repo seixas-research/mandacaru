@@ -27,10 +27,10 @@
 //! the bindings and the run log ask.
 
 use crate::request::raise;
+use mandacaru_communications::Ranks;
 use mandacaru_engine::ranks::Launch;
 use mandacaru_engine::RequestError;
 use mandacaru_math::{Error, Result};
-use mandacaru_transport::Ranks;
 use pyo3::prelude::*;
 use std::sync::{Mutex, OnceLock};
 
@@ -236,7 +236,7 @@ fn agree(
 #[cfg(feature = "mpi")]
 mod backend {
     use super::*;
-    use mandacaru_transport::{Mpi, MpiRank, Transport};
+    use mandacaru_communications::{Mpi, MpiRank, Transport};
     use std::cell::RefCell;
 
     thread_local! {

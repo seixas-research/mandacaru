@@ -176,6 +176,22 @@ fn precondition<T: Real>(residual: &DVector<T>, diagonal: &[T], shift: T) -> DVe
     })
 }
 
+/// [`extend`] by the preconditioned `corrections`, or at float32, when none of them leaves the
+/// subspace, by the residuals `raw` themselves. Where `diagonal - theta` of a root is a rounding
+/// (a transition the kernel barely moves, its root within a float32 rounding of its own orbital
+/// energy difference) the preconditioned correction is the root's own vector, already in the
+/// subspace; the residual is orthogonal to the subspace and is a direction while it is above the
+/// tolerance. A float32 spinor H2+ Casida stalled so at iteration 2 (a residual of 2.8e-3 against
+/// a tolerance of 6.6e-5). At float64 `raw` is empty and the stall raises as before.
+fn grow<T: Real>(v: &DMatrix<T>, corrections: &[DVector<T>], raw: &[DVector<T>]) -> DMatrix<T> {
+    let grown = extend(v, corrections);
+    if grown.ncols() == v.ncols() && !raw.is_empty() {
+        extend(v, raw)
+    } else {
+        grown
+    }
+}
+
 /// A deterministic sign: the largest component (lowest index on ties) is positive.
 fn fix_sign<T: Real>(column: &mut DVector<T>) -> T {
     let mut pivot = 0;
@@ -419,14 +435,21 @@ fn search<T: Real>(
         let ax = &av * &sk;
         let mut residuals = Vec::with_capacity(k);
         let mut corrections = Vec::new();
+        let mut raw = Vec::new();
         for root in 0..k {
             let r = ax.column(root) - x.column(root) * theta[root];
             let norm = r.norm();
             residuals.push(norm);
             if norm > options.tolerance {
-                let mut correction = precondition(&r.into_owned(), &diagonal, theta[root]);
+                let r = r.into_owned();
+                let mut correction = precondition(&r, &diagonal, theta[root]);
                 op.clean(&mut correction);
                 corrections.push(correction);
+                if T::TOLERANCE_UNIT > T::ZERO {
+                    let mut r = r;
+                    op.clean(&mut r);
+                    raw.push(r);
+                }
             }
         }
         let whole = v.ncols() == n;
@@ -454,7 +477,7 @@ fn search<T: Real>(
             v = &v * &c;
             av = &av * &c;
         }
-        let grown = extend(&v, &corrections);
+        let grown = grow(&v, &corrections, &raw);
         if grown.ncols() == v.ncols() {
             if seeds.is_some() {
                 let mut vectors = x;
@@ -555,6 +578,7 @@ pub fn lowest_paired<T: Real>(op: &impl Paired<T>, options: &Options<T>) -> Resu
         let difference_minus = &difference * &b;
         let mut residuals = Vec::with_capacity(k);
         let mut corrections = Vec::new();
+        let mut raw = Vec::new();
         for root in 0..k {
             let r1 = sum_plus.column(root) - minus.column(root) * omega[root];
             let r2 = difference_minus.column(root) - plus.column(root) * omega[root];
@@ -562,9 +586,15 @@ pub fn lowest_paired<T: Real>(op: &impl Paired<T>, options: &Options<T>) -> Resu
             residuals.push(norm);
             if norm > options.tolerance {
                 for r in [r1, r2] {
-                    let mut correction = precondition(&r.into_owned(), &diagonal, omega[root]);
+                    let r = r.into_owned();
+                    let mut correction = precondition(&r, &diagonal, omega[root]);
                     op.clean(&mut correction);
                     corrections.push(correction);
+                    if T::TOLERANCE_UNIT > T::ZERO {
+                        let mut r = r;
+                        op.clean(&mut r);
+                        raw.push(r);
+                    }
                 }
             }
         }
@@ -600,7 +630,7 @@ pub fn lowest_paired<T: Real>(op: &impl Paired<T>, options: &Options<T>) -> Resu
             sum = &sum * &c;
             difference = &difference * &c;
         }
-        let grown = extend(&v, &corrections);
+        let grown = grow(&v, &corrections, &raw);
         if grown.ncols() == v.ncols() {
             return Err(invalid(
                 "Davidson stalled: its corrections are inside the subspace before the residuals \

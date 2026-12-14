@@ -7,8 +7,8 @@
 //! in `W`). [`freeze`] recomputes `q`, the potentials and the +U operator from the density the
 //! last diagonalization produced, re-diagonalizes with them, and keeps the new bands.
 use super::{invalid, Derivatives, Hubbard, Matrix};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Error, Real, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// The occupied (and partly occupied) orbitals of one spin and k-point.

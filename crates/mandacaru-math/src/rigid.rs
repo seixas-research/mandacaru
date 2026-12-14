@@ -1,15 +1,20 @@
 //! Internal Cartesian displacement directions orthogonal to rigid motions.
-use crate::{product, Context, Error, Reservation, Result};
+use crate::{product, Context, Error, Real, Reservation, Result};
 use nalgebra::DMatrix;
-pub fn remove_translation(context: &Context, values: &[f64]) -> Result<crate::Buffer<f64>> {
-    if values.is_empty() || values.len() % 3 != 0 || values.iter().any(|v| !v.is_finite()) {
+pub fn remove_translation<T: Real + std::iter::Sum>(
+    context: &Context,
+    values: &[T],
+) -> Result<crate::Buffer<T>> {
+    if values.is_empty() || values.len() % 3 != 0 || values.iter().any(|v| !v.is_finite_value()) {
         return Err(Error::Invalid(
             "translation projection needs a finite nonempty Cartesian array".into(),
         ));
     }
     let atoms = values.len() / 3;
-    let mean: [f64; 3] =
-        std::array::from_fn(|i| values.chunks_exact(3).map(|r| r[i]).sum::<f64>() / atoms as f64);
+    // In the precision `T` of the values (a float32 force stays float32).
+    let mean: [T; 3] = std::array::from_fn(|i| {
+        values.chunks_exact(3).map(|r| r[i]).sum::<T>() / T::constant(atoms as f64)
+    });
     let mut result = context.copy_slice(values)?;
     for row in result.as_mut_slice().chunks_exact_mut(3) {
         for axis in 0..3 {

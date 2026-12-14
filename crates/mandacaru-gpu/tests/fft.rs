@@ -160,3 +160,36 @@ fn a_shape_is_decided_once_at_the_plan_and_never_fails_a_run() {
         assert_eq!(first, second);
     }
 }
+
+/// The resident set of this process, kilobytes (from `ps`: no unsafe, no extra dependency).
+fn resident_kilobytes() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("ps prints the resident size")
+}
+
+#[test]
+fn repeated_transforms_do_not_grow_the_process() {
+    let Some(device) = device() else { return };
+    // 64^3 points are 2 MiB: 300 transforms that kept their buffers would add 600 MiB.
+    let shape = [64, 64, 64];
+    let plan = device.fft3_plan(shape).unwrap().unwrap();
+    let mut data = vec![Complex32::new(1., 0.); 64 * 64 * 64];
+    for _ in 0..20 {
+        device.fft3(&plan, Target::Host(&mut data), false).unwrap();
+        device.fft3(&plan, Target::Host(&mut data), true).unwrap();
+    }
+    let before = resident_kilobytes();
+    for _ in 0..150 {
+        device.fft3(&plan, Target::Host(&mut data), false).unwrap();
+        device.fft3(&plan, Target::Host(&mut data), true).unwrap();
+    }
+    let grown = resident_kilobytes().saturating_sub(before);
+    println!("300 transforms of 64^3: the process grew by {grown} KiB");
+    assert!(grown < 64 << 10, "grew by {grown} KiB");
+}

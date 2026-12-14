@@ -5,9 +5,9 @@ use crate::shared_state_support::{
     adapt, assemble, bits, fixed, group, problem, real_bits, solve_on_ranks, solve_whole, Whole,
     FREE,
 };
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::Context;
 use mandacaru_quantum::{shared::SharedProblem, solver::Space, SolveOptions};
-use mandacaru_transport::{Ranks, Transport};
 
 /// The runs of `ranks` ranks, each equal to `whole` to the last bit.
 fn assert_ranks_equal_whole(

@@ -1730,3 +1730,272 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
     // [FORCES] no longer carries a sign convention line.
     assert!(!forces.iter().any(|(k, _)| k == "convention"));
 }
+
+// ---- the [MARKOV CHAIN] table of the searches
+
+/// A row of the widest values a chain writes in practice: a five-digit step, a large molecule's
+/// energies, the most negative `ln(a)` of a cold chain and a two-digit position.
+fn widest_chain_row() -> ChainStepInput<'static> {
+    ChainStepInput {
+        step: 12345,
+        clock_time: "02:15:03",
+        length: 19,
+        energy: -2045.139653,
+        delta_energy: 0.360147,
+        current_energy: -2045.499800,
+        log_acceptance: -155.899,
+        accepted: false,
+        energy_unit: "eV",
+        action: "replace@19",
+    }
+}
+
+#[test]
+fn a_markov_chain_row_fits_one_hundred_columns() {
+    let heading = render_chain_heading("eV");
+    let row = render_chain_row(&widest_chain_row());
+    assert_eq!(heading[0], "[MARKOV CHAIN]");
+    for line in heading.iter().chain(&row) {
+        assert!(line.chars().count() <= 100, "{} wide: {line:?}", line.len());
+    }
+    // The heading's rule is as wide as the heading, and the row as wide as both (left of the
+    // free-width action) so the columns line up.
+    assert_eq!(heading[1].len(), heading[2].len());
+    let action_column = heading[1].rfind("action").unwrap();
+    assert_eq!(row[0].rfind("replace@19").unwrap(), action_column);
+}
+
+#[test]
+fn a_markov_chain_row_reads_back_column_by_column() {
+    let mut text: Vec<String> = render_chain_heading("eV");
+    text.extend(render_chain_row(&widest_chain_row()));
+    let parsed = parse_output_str(&(text.join("\n") + "\n")).unwrap();
+    let find = |map: &LogMap, key: &str| -> Option<LogValue> {
+        map.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    };
+    let chain = find(&parsed, "markov_chain")
+        .or_else(|| match find(&parsed, "steps") {
+            Some(LogValue::List(steps)) => match &steps[0] {
+                LogValue::Map(step) => find(step, "markov_chain"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a markov_chain table");
+    let LogValue::List(rows) = chain else {
+        panic!("markov_chain is a list")
+    };
+    let LogValue::Map(row) = &rows[0] else {
+        panic!("a row is a map")
+    };
+    let names: Vec<&str> = row.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "step",
+            "time",
+            "L",
+            "energy",
+            "dE",
+            "current",
+            "ln(a)",
+            "acc",
+            "action",
+            "accepted",
+            "energy_unit"
+        ]
+    );
+    assert!(matches!(find(row, "step"), Some(LogValue::Int(12345))));
+    assert!(matches!(find(row, "accepted"), Some(LogValue::Bool(false))));
+    assert!(matches!(find(row, "action"), Some(LogValue::Str(a)) if a == "replace@19"));
+}
+
+#[test]
+fn a_fixed_ansatz_setup_writes_no_pool_or_growth_lines() {
+    let block = optimizer_setup(&setup(Growth::Fixed), "eV").unwrap();
+    for key in [
+        "pool",
+        "pool_class",
+        "pool_size",
+        "reoptimize_all_parameters",
+        "growth",
+        "pruning",
+    ] {
+        assert!(!keys(&block).contains(&key), "{key} in {block:?}");
+    }
+    assert_eq!(value(&block, "device"), "AER_simulator");
+}
+
+fn uccsd(circuit: CircuitCost) -> AnsatzSetup {
+    AnsatzSetup {
+        name: "uccsd".into(),
+        pool: "fermionic".into(),
+        include_singles: true,
+        hva: None,
+        product_form: false,
+        pool_pruning: None,
+        generators: (0..30).map(|k| format!("S({k}->{})", k + 1)).collect(),
+        reference_qubits: vec![0, 2],
+        circuit,
+    }
+}
+
+#[test]
+fn the_ansatz_block_names_the_ansatz_and_counts_its_circuit() {
+    let block = ansatz_setup(&uccsd(CircuitCost::Profiled {
+        depth: 73,
+        one_qubit_gates: 50,
+        cnot_gates: 56,
+        total_gates: 106,
+    }))
+    .unwrap();
+    assert!(value(&block, "ansatz").starts_with("uccsd"));
+    assert_eq!(
+        value(&block, "reference_state"),
+        "Hartree-Fock, X on qubits 0, 2"
+    );
+    // A long ansatz lists its first generators and counts the rest.
+    assert!(value(&block, "generators")
+        .ends_with(&format!(", and {} more", 30 - ANSATZ_LISTED_GENERATORS)));
+    assert_eq!(value(&block, "circuit_depth"), "73");
+    assert_eq!(value(&block, "one_qubit_gates"), "50");
+    assert_eq!(value(&block, "cnot_gates"), "56");
+    assert_eq!(value(&block, "total_gates"), "106");
+    // Every line but the generator list (one label per generator) fits 100 columns.
+    for (key, line) in block.iter().filter(|(key, _)| key != "generators") {
+        assert!(
+            INDENT.len() + key.len() + 2 + line.len() <= 100,
+            "{key}: {line}"
+        );
+    }
+    // A circuit that was not compiled says why, and states no count.
+    let unprofiled = ansatz_setup(&uccsd(CircuitCost::NotProfiled(
+        "more than 12 qubits".into(),
+    )))
+    .unwrap();
+    assert_eq!(
+        value(&unprofiled, "circuit_cost"),
+        "not compiled: more than 12 qubits"
+    );
+    assert!(!keys(&unprofiled).contains(&"cnot_gates"));
+    let mut unknown = uccsd(CircuitCost::NotProfiled(String::new()));
+    unknown.name = "made-up".into();
+    assert!(ansatz_setup(&unknown).is_err());
+}
+
+#[test]
+fn a_stopped_step_keeps_its_live_rows_and_reads_back() {
+    let (mut text, widths) = render_scf_heading("eV", false, "electronic_energy", true);
+    text.splice(0..0, render_live_banner());
+    for iteration in 1..=3 {
+        text.extend(render_scf_row(
+            &widths,
+            iteration,
+            Some("02:52:08"),
+            -1.0 - iteration as f64,
+            (iteration > 1).then_some(-1.0),
+            0.1,
+            None,
+        ));
+    }
+    text.extend(render_live_stop(
+        "RuntimeError: native SCF\ndid not converge",
+    ));
+    assert_eq!(
+        text.last().unwrap().trim(),
+        "reason: RuntimeError: native SCF did not converge"
+    );
+    let parsed = parse_output_str(&(text.join("\n") + "\n")).unwrap();
+    let scf = parsed
+        .iter()
+        .find(|(k, _)| k == "scf_iterations")
+        .map(|(_, v)| v.clone());
+    let Some(LogValue::List(rows)) = scf else {
+        panic!("the live SCF rows read back: {parsed:?}")
+    };
+    assert_eq!(rows.len(), 3);
+}
+
+#[test]
+fn an_optimizer_evaluation_row_lines_up_with_its_heading() {
+    let heading = render_evaluation_heading("eV");
+    let row = render_evaluation_row(7, "02:51:17", -20.191014888, -20.191014888, "eV");
+    assert_eq!(heading[0], EVALUATIONS_SECTION);
+    assert_eq!(heading[1].len(), heading[2].len());
+    assert_eq!(row[0].len(), heading[1].len());
+}
+
+fn scf_row(iteration: usize, energy: f64) -> mandacaru_math::progress::Progress {
+    mandacaru_math::progress::Progress::new("scf")
+        .count("iteration", iteration)
+        .energy("energy", energy)
+        .number("residual", 0.1)
+}
+
+#[test]
+fn the_live_rows_open_each_table_once_and_reopen_a_restarted_scf() {
+    let mut live = run_log::live::LiveLog::new("Ha").unwrap();
+    assert!(live.stopped("never ran").is_empty());
+    let first = live.lines(&scf_row(1, -1.0), "00:00:01").unwrap();
+    assert_eq!(first[0], LIVE_SECTION);
+    assert!(first.iter().any(|l| l == "[SCF ITERATIONS]"));
+    let second = live
+        .lines(&scf_row(2, -1.5).energy("delta", -0.5), "00:00:02")
+        .unwrap();
+    assert_eq!(
+        second.len(),
+        1,
+        "a row of the open table is one line: {second:?}"
+    );
+    assert!(second[0].contains("-1.5000000000") && second[0].contains("-0.5000000000"));
+    // A second SCF (a restart) opens its table again; another table opens its own.
+    let restart = live.lines(&scf_row(1, -1.2), "00:00:03").unwrap();
+    assert!(restart.contains(&"[SCF ITERATIONS]".to_string()));
+    let growth = mandacaru_math::progress::Progress::new("growth")
+        .count("iteration", 1)
+        .energy("energy", -1.3)
+        .energy("reference", -1.2)
+        .number("gradient_ha", 0.25)
+        .count("optimizer_steps", 4)
+        .count("pool_index", 0)
+        .text("operator", "D(0,2->1,3)");
+    let rows = live.lines(&growth, "00:00:04").unwrap();
+    assert_eq!(rows[0], "");
+    assert_eq!(rows[1], "[ITERATIONS]");
+    assert!(rows.last().unwrap().contains("D(0,2->1,3)"));
+    let stopped = live.stopped("RuntimeError: interrupted");
+    assert_eq!(stopped[1], STOPPED_SECTION);
+    assert!(live
+        .lines(
+            &mandacaru_math::progress::Progress::new("other"),
+            "00:00:05"
+        )
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_live_file_appends_flushed_rows_and_cuts_them_for_the_record() {
+    let folder = std::env::temp_dir().join(format!("mandacaru-live-{}", std::process::id()));
+    let path = folder.join("nested").join("run.txt");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "step 1\n").unwrap();
+    let mut file = run_log::live::LiveFile::open(&path, true).unwrap().unwrap();
+    file.write(&["row 1".to_string(), "row 2".to_string()])
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "step 1\nrow 1\nrow 2\n"
+    );
+    file.discard().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "step 1\n");
+    // The first step of a file empties it.
+    let file = run_log::live::LiveFile::open(&path, false).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    drop(file);
+    // A target that is not a regular file takes no rows.
+    assert!(run_log::live::LiveFile::open(&folder, true)
+        .unwrap()
+        .is_none());
+    std::fs::remove_dir_all(&folder).unwrap();
+}

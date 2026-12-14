@@ -27,9 +27,20 @@ atoms.get_potential_energy()
   standard output; both can be given at once. Without either, nothing is written.
   With `txt=` alone the calculator prints nothing to standard output, which is left to
   whatever an ASE optimizer prints there.
-- **The log is written when the run ends, not while it runs.** The `time` column of a
-  table is the clock when the row was written, so the rows of one run carry almost
-  the same time. Follow a long run through the optimizer, not through this file.
+- **The log follows the run as it goes.** While a step runs, each SCF iteration, each
+  optimizer evaluation of a fixed ansatz, each ADAPT growth step and each search proposal
+  is written to the file (and to standard output with `trace=True`) and flushed the
+  moment it completes, under a `[LIVE PROGRESS]` marker (the growth steps of
+  `subspace-adapt-vqe` included); a fixed ansatz's evaluations
+  come under `[OPTIMIZER EVALUATIONS]` (evaluation, clock time, energy and the lowest
+  energy so far). When the step ends, its record replaces those rows in the file, so a
+  finished log file holds the blocks below and nothing else; standard output cannot be
+  rewritten, so there the record follows the live rows. A step that raises keeps its live rows and
+  ends them with `[STOPPED]` and a `reason:` line naming the error; `parse_output`
+  reads such a file, its SCF rows included. Only the calculation itself streams: the
+  ADAPT inner minimizations, forces, `get_excitations`, `get_real_time` and
+  `energy_levels` write their blocks when they end. The `time` column of a table is the
+  clock when the row was written.
 - Within one Python process, the first write to a path truncates the file and writes
   the start-up banner; later runs append their blocks, each headed with the next
   `step:` number. That is how a geometry relaxation becomes one continuous log with
@@ -40,7 +51,7 @@ atoms.get_potential_energy()
   (`reference_energy_eV`, `reference_energy_Ha`).
 - Read a log back with `parse_output`, which returns a dictionary of the blocks
   (`system`, `basis`, `electrons`, `setup`, `scf_iterations`, `active_space`,
-  `gradient_measurement`, `iterations`, `summary`, `forces`, `excited_states`,
+  `gradient_measurement`, `ansatz`, `iterations`, `markov_chain`, `summary`, `forces`, `excited_states`,
   `real_time`, `performance` and a `steps` list for a multi-step file; a key is present only when
   its block was written). The `scf_`-prefixed keys of `[SCF SETUP]` land in `setup`:
 
@@ -68,6 +79,7 @@ A periodic calculation (a crystal) writes `[SYSTEM]` (from a geometry), `[BASIS]
 | `[ENERGY MEASUREMENT]` | quantum methods | Only for a shot-based run (`shots > 0`) |
 | `[GRADIENT MEASUREMENT]` | quantum methods | Only for a measured-gradient run (`shots > 0` with `adapt-vqe`) |
 | `[OPTIMIZATION SETUP]` | quantum methods | Always for them |
+| `[ANSATZ]` | `vqe`, `subspace-vqe` | Always for them: the fixed ansatz and its circuit ([below](#run-log-ansatz)) |
 | `[ITERATIONS]` | `adapt-vqe` | One row per accepted operator |
 | `[MARKOV CHAIN]` | `vasqa`, `valsqa` | One row per proposal |
 | `[VARIATIONAL QUANTUM SUMMARY]` | quantum methods | Always for them |
@@ -75,11 +87,14 @@ A periodic calculation (a crystal) writes `[SYSTEM]` (from a geometry), `[BASIS]
 | `[FORCES]` | any method | Each time forces are computed |
 | `[EXCITED STATES]` | `rhf`, `uhf`, `dft` | Each time `get_excitations()` is called, at the end of the file ([below](#run-log-excited-states)) |
 | `[REAL TIME]` | `rhf`, `uhf`, `dft` | Each time `get_real_time()` is called, at the end of the file ([below](#run-log-real-time)) |
+| `[G0W0 QUASIPARTICLE ENERGIES]` | `dft` on a crystal | Each time `get_gw()` is called, at the end of the file: the reference functional, whether the symmetry-reduced mesh was used, the Kohn-Sham and quasiparticle direct and indirect gaps and the wall time |
+| `[XAS / XANES]` | `dft` on a crystal | Each time `get_xas()` is called, at the end of the file: the reference, the absorbing atom, the core-hole shell, the core eigenvalue, the energy shift and the number of transitions, and a `warning` line when the dataset was not generated with the requested core hole |
 | `[PERFORMANCE]` | any method | At the end of every ASE calculation (`get_potential_energy`, `get_forces`), after `[FORCES]`; never from a direct `run()` |
 | `[GEOMETRY OPTIMIZATION SUMMARY]`, `[RELAXATION COMPLETE]` | a relaxation | When you call `write_optimization_summary` |
 
-`vqe`, `subspace-vqe` and `subspace-adapt-vqe` write no progress table: a fixed
-ansatz is one minimization, and the subspace methods report levels through the
+`vqe`, `subspace-vqe` and `subspace-adapt-vqe` write no progress table in the
+finished log: a fixed ansatz is one minimization (its evaluations are written live
+while it runs, as said above), and the subspace methods report levels through the
 result object.
 
 ## The banner
@@ -347,7 +362,7 @@ model has taken an analytic force the line goes on with `, crossing of that leaf
 away` (Bohr with `atomic_units=True`): the gap of the leaf of the smallest gap over its
 rate of change with the nuclear coordinates at fixed orbital coefficients. It is a
 report; the force is refused when the smallest gap itself is below 1e-5
-([the force](#forces-crossing)). The log is written when the run ends,
+([the force](#forces-crossing)). The step's record is written when the step ends,
 before a force of the same request is taken, so the clause appears in a line written after
 an earlier force on that model, and the model's `two_body_report` always carries
 `crossing_gap`, `crossing_rate_per_bohr` and `crossing_distance_bohr` once a force has
@@ -802,9 +817,11 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
 - `classical_optimizer` is the `optimizer["method"]` actually used (SPSA by default
   when `shots > 0`).
 - `max_iterations` is the growth budget (`max_iterations=`) for the ADAPT methods. A
-  fixed-ansatz `vqe` run still prints the growth budget, which it does not use. `vasqa`
-  and `valsqa` have no growth loop and write no `max_iterations`: their budget is
-  `max_steps`, in the search lines below.
+  fixed-ansatz run (`vqe`, `subspace-vqe`) has no growth loop and writes no `max_iterations`, `pool`,
+  `pool_class`, `pool_size`, `pool_point_group`, `growth`, `pruning` or
+  `reoptimize_all_parameters`: its ansatz is described by [`[ANSATZ]`](#run-log-ansatz).
+  `vasqa` and `valsqa` have no growth loop either and write no `max_iterations`: their
+  budget is `max_steps`, in the search lines below.
 - `gradient_method` reads `analytic` in every run, including a shot-based one; the
   measured gradient is described by `[GRADIENT MEASUREMENT]`. `gradient_units` is the
   unit of the screening gradient, Ha/rad.
@@ -943,9 +960,10 @@ search itself runs in Hartree):
   weight 0. `temperature_initial_<unit>` and `temperature_final_<unit>` are the acceptance
   temperature at the first and the last proposal (equal for a constant temperature),
   `temperature_schedule` the curve between them (`geometric` or `logarithmic`), and
-  `length_penalty_<unit>` is the cost added per operator. The `T` column of the table
-  is the temperature each proposal used; a kept transferred start runs its
-  `transfer_steps` on `transfer_temperature` when that is given, and the column shows it.
+  `length_penalty_<unit>` is the cost added per operator. A kept transferred start runs
+  its `transfer_steps` on `transfer_temperature` when that is given. The temperature
+  each proposal used is in the chain record (`result.steps[i].temperature`), not in the
+  `[MARKOV CHAIN]` table.
 - `proposal` is `gradient` or `uniform`, `proposal_temperature` the temperature of the
   gradient-weighted operator draw (a number, used as given), `position_temperature` the
   temperature of the positional importance that draws the position of an edit (a number,
@@ -1028,17 +1046,53 @@ For `vasqa` and `valsqa`, one row per proposal, accepted or not:
 
 ```text
 [MARKOV CHAIN]
-     step    time (HH:MM:SS)       move      L       energy (eV)       dE (eV)      current (eV)        T (eV)        ln(a)     acc      steps    action
-    ----------------------------------------------------------------------------------------------------------------------------------------------------
-        1           18:59:58     insert      1        -26.489012     -0.433007        -26.489012     1.000e-01       +3.245     yes          -    insert@0
-        2           18:59:58    replace      1        -26.056005     +0.433007        -26.489012     2.154e-02      -19.412      no          -    replace@0
+     step      time    L   energy (eV)     dE (eV)  current (eV)     ln(a)  acc  action
+    -----------------------------------------------------------------------------------
+        1  02:51:17    1    -20.139653   -0.325031    -20.139653    +2.152  yes  insert@0
+        2  02:51:17    2    -20.174768   -0.035116    -20.174768    +1.227  yes  insert@0
+        3  02:51:17    2    -19.814622   +0.360147    -20.174768    -8.320   no  replace@1
 ```
 
-`move` is the edit proposed (`insert`, `delete`, `replace`), `L` the length of
-the proposed ansatz, `energy` its relaxed energy, `dE` the change from the chain's
-current state, `current` the chain's energy after the decision, `T` the temperature,
-`ln(a)` the log acceptance ratio, and `acc` the decision. `steps` is always `-`:
-the per-proposal optimizer steps are not written.
+A row fits in 100 columns. `time` is the clock (HH:MM:SS) when the row was written,
+`L` the length of the proposed ansatz, `energy` its relaxed energy, `dE` the change
+from the chain's current state, `current` the chain's energy after the decision,
+`ln(a)` the log acceptance ratio, `acc` the decision, and `action` the edit proposed
+and where (`insert@0`, `delete@1`, `replace@1`). The temperature of each proposal and
+its optimizer outcome are in the chain record (`result.steps`), not in the table.
+
+(run-log-ansatz)=
+## `[ANSATZ]`
+
+Written by the fixed-ansatz methods, `vqe` and `subspace-vqe`, after `[OPTIMIZATION SETUP]`:
+the ansatz that ran and the cost of its circuit (LiH, `PAW-LCAO` `SZ`, the default `uccsd`):
+
+```text
+[ANSATZ]
+    ansatz: uccsd (unitary coupled-cluster singles and doubles)
+    operator_family: fermionic excitations
+    state_form: exp(sum_k theta_k A_k), applied exactly (trotter=True runs the ordered product)
+    generators: S(0->1), S(2->3), D(0,2->1,3)
+    reference_state: Hartree-Fock, X on qubits 0, 2
+    circuit: the product a device runs: reference X gates, one exp(theta_k A_k) per generator
+    circuit_depth: 73
+    one_qubit_gates: 50
+    cnot_gates: 56
+    total_gates: 106
+```
+
+- `ansatz` names the ansatz (`uccsd`, or `hva` with its layers); an `hva` run writes
+  `hva_evolution` (exact or Trotterized, with its order and steps) in place of
+  `operator_family`, and a point-group-pruned pool adds `operator_point_group`.
+- `state_form` says how the state is built: the exact exponential of the sum, or the
+  ordered product of one exponential per generator (`trotter=True`).
+- `generators` lists the generators in circuit order; past 24 it lists the first 24
+  and counts the rest (`, and N more`).
+- `reference_state` names the qubits the reference's X gates flip.
+- `circuit_depth`, `one_qubit_gates`, `cnot_gates` and `total_gates` count the circuit
+  compiled to {CNOT, U}. The exact exponential has no gate circuit of its own, so the
+  counts are those of the ordered product a device runs. The circuit is compiled up to
+  12 qubits by default; a larger register, `profile=False`, or a run without Qiskit
+  writes `circuit_cost: not compiled: <reason>` instead of the counts.
 
 (run-log-summary)=
 ## `[VARIATIONAL QUANTUM SUMMARY]`
@@ -1224,6 +1278,17 @@ both are high-water marks over the context's whole life, not of the call (the st
 are per call), so a second block of the same calculator can only show the same or larger
 values. A classical
 run has no `solver_wall_time_s`.
+
+The `device` line says where the float32 kernels of the calculation ran. On a machine with
+a Metal device it counts, per kernel, the runs on the device (`matrix products`,
+`transforms`, `Poisson solves`, `rotations`, `overlaps`), then the runs on the host
+*below the device's break-even* (the host is faster there, by the measurements behind each
+threshold) and, apart, the runs on the host *above it but not taken by the device* (a shape
+the kernel does not handle, a memory budget that cannot hold its staging, a failed
+submission): the second count is the work that did not get the device it should have, run on
+the host as the same calculation. It reads `no float32 kernel ran`
+when nothing used one, `not used (no Metal device on this machine)` without a device and
+`not used (switched off for this calculation)` with `resources={"device": False}`.
 
 The `native stages` table breaks the native engine's time down; it does not add to the sum
 of the stages above, which hold it (a phase that runs while the calculator keeps no clock,
@@ -1730,6 +1795,7 @@ owner.
 | Cost of measuring the pool gradients | `[GRADIENT MEASUREMENT]` |
 | Per-step energy, gradient and circuit cost | `[ITERATIONS]` |
 | Per-proposal energy and decision | `[MARKOV CHAIN]` |
+| A fixed ansatz (`vqe`, `subspace-vqe`), its generators, reference and circuit cost | `[ANSATZ]` |
 | Final variational energy, operator and parameter counts, termination reason | `[VARIATIONAL QUANTUM SUMMARY]` |
 | A search's final chain energy, acceptance by move, number of architectures, and whether it changed a carried architecture (`architecture_changed`) | `[VARIATIONAL QUANTUM SUMMARY]` |
 | Final mean-field energy (the excited state's with `excited_state=`) and convergence | `[SCF SUMMARY]` |
@@ -1756,10 +1822,10 @@ not look for them in a log, and do not parse for them:
   `growth` and `pruning` lines are written, as the `[OPTIMIZATION SETUP]` section says.)
 - A crystal's `[BASIS]` states only the precision: the resolved recipe, the datasets
   and the orbitals are written for a molecule.
-- The `time` column of `[SCF ITERATIONS]`: the native SCF records no clock. Likewise
-  `[PERFORMANCE]` times the native solve as one stage (`parameter optimization`; its
-  `native stages` table breaks the engine's phases down, not each SCF iteration), and
-  the log is written when the run ends, not while the SCF iterates.
+- The `time` column of the recorded `[SCF ITERATIONS]`: the native SCF keeps no clock in
+  its record (the live rows a running step writes carry the clock of each iteration).
+  Likewise `[PERFORMANCE]` times the native solve as one stage (`parameter optimization`;
+  its `native stages` table breaks the engine's phases down, not each SCF iteration).
 - `[MEASUREMENT]` and the quantum-echo and nested-OTOC helper blocks. The helper
   functions `append_block`, `append_quantum_echoes` and `append_nested_otoc` are still
   exported from `mandacaru.utils`, but no calculation calls them.

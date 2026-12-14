@@ -132,6 +132,8 @@ pub struct Context {
     executor: Arc<PoolExecutor>,
     /// The exclusive wall time of the stages the calculation has timed ([`Context::stage`]).
     stages: Arc<crate::stages::StageClock>,
+    /// Where the solvers' completed rows go ([`Context::report`]); shared by every clone.
+    progress: crate::progress::ProgressSlot,
 }
 
 /// The pool of one worker per processor of a layout, with the threads named and sized as the
@@ -479,6 +481,7 @@ impl Context {
             scratch: Arc::new(ScratchDir::with_base(scratch_parent)),
             pool,
             stages: Arc::default(),
+            progress: crate::progress::ProgressSlot::default(),
         })
     }
     /// This context with the device off: every float32 kernel runs on the host. A calculation
@@ -513,6 +516,28 @@ impl Context {
     pub fn note_device_overlap(&self) {
         self.device_use.note(crate::device::Kernel::Overlap);
     }
+    /// Counts one run of a float32 kernel on the host in a context that has a device (a shape
+    /// below the kernel's break-even).
+    pub(crate) fn note_host(&self, kernel: crate::device::Kernel) {
+        self.device_use.note_host(kernel);
+    }
+    /// Counts a run on the host in a context that has a device: below the break-even when
+    /// `below`, else one the device could not take.
+    pub(crate) fn note_host_or_refused(&self, kernel: crate::device::Kernel, below: bool) {
+        if below {
+            self.device_use.note_host(kernel);
+        } else {
+            self.device_use.note_refused(kernel);
+        }
+    }
+    /// Counts one state-vector rotation that ran on the host in a context that has a device.
+    pub fn note_host_rotation(&self, below: bool) {
+        self.note_host_or_refused(crate::device::Kernel::Rotation, below);
+    }
+    /// Counts one state-vector overlap that ran on the host in a context that has a device.
+    pub fn note_host_overlap(&self, below: bool) {
+        self.note_host_or_refused(crate::device::Kernel::Overlap, below);
+    }
     /// The `device` line of the run log's `[PERFORMANCE]` block: the device the float32 kernels
     /// ran on and what ran there, or why none did.
     pub fn device_report(&self) -> String {
@@ -524,12 +549,31 @@ impl Context {
             };
         };
         let [products, transforms, solves, rotations, overlaps] = self.device_use.counts();
-        if products + transforms + solves + rotations + overlaps == 0 {
-            return format!("{name} (Metal), no kernel ran on it");
+        let [h_products, h_transforms, h_solves, h_rotations, h_overlaps] =
+            self.device_use.host_counts();
+        let [r_products, r_transforms, r_solves, r_rotations, r_overlaps] =
+            self.device_use.refused_counts();
+        let on_host = h_products
+            + h_transforms
+            + h_solves
+            + h_rotations
+            + h_overlaps
+            + r_products
+            + r_transforms
+            + r_solves
+            + r_rotations
+            + r_overlaps;
+        if products + transforms + solves + rotations + overlaps == 0 && on_host == 0 {
+            return format!("{name} (Metal), no float32 kernel ran");
         }
         format!(
             "{name} (Metal): {products} matrix products, {transforms} transforms, {solves} \
-             Poisson solves, {rotations} rotations, {overlaps} overlaps"
+             Poisson solves, {rotations} rotations, {overlaps} overlaps on the device; on the \
+             host, below the device's break-even: {h_products} matrix products, {h_transforms} \
+             transforms, {h_solves} Poisson solves, {h_rotations} rotations, {h_overlaps} \
+             overlaps; on the host, above it but not taken by the device: {r_products} matrix \
+             products, {r_transforms} transforms, {r_solves} Poisson solves, {r_rotations} \
+             rotations, {r_overlaps} overlaps"
         )
     }
     /// This context with its processors arranged as `kpts x bands x threads`, `threads` being the
@@ -698,6 +742,27 @@ impl Context {
             return crate::StageGuard::inert();
         }
         crate::StageGuard::start(&self.stages, name)
+    }
+    /// Installs `sink` to receive every row the solvers of this context (and of its clones)
+    /// report, or removes it (`None`).
+    pub fn set_progress(&self, sink: Option<crate::progress::ProgressSink>) {
+        self.progress.set(sink);
+    }
+    /// Hands the completed row `row` builds to the installed sink. Only the calculation's
+    /// driving thread reports (a lane, a kernel's thread or a pool thread runs beside it), and
+    /// without a sink `row` is not built: a report costs nothing and changes no number.
+    pub fn report(&self, row: impl FnOnce() -> crate::progress::Progress) {
+        let Some(sink) = self.progress.get() else {
+            return;
+        };
+        let id = self.id();
+        let driving = match scope_of(id) {
+            Some(scope) => !scope.lane && crate::stages::is_driving(id),
+            None => rayon::current_thread_index().is_none(),
+        };
+        if driving {
+            sink(&row());
+        }
     }
     /// The seconds of every stage timed so far, exclusive of the stages inside each, in the order
     /// the stages first closed. They add up over the calculations the context has run.

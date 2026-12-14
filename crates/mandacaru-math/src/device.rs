@@ -7,8 +7,9 @@
 //! memory.
 //!
 //! The device keeps no memory between calls, and every byte it holds during one is charged to the
-//! context's budget while the call runs (a budget that cannot hold them is an error of the call,
-//! as for any other allocation): the staging buffers a call makes, reserved at their
+//! context's budget while the call runs (a budget that cannot hold them leaves the call to the
+//! host, which runs the same calculation and counts it as work the device could not take): the
+//! staging buffers a call makes, reserved at their
 //! [`mandacaru_gpu::staging_bytes`] before the call and released when it returns, and the
 //! page-aligned arrays of a solver ([`crate::plane`]), reserved for as long as the solver holds
 //! them. A solve whose workspace and kernel are page-aligned stages only its output.
@@ -29,25 +30,189 @@ pub enum Kernel {
     Overlap,
 }
 
-/// How many times each device kernel ran in a calculation, for the run log.
+/// Where the float32 kernels of a calculation ran, for the run log: how many times each device
+/// kernel ran, and how many times the same kernel ran on the host although the context has a
+/// device: below the kernel's break-even (the host does it faster), or above it with a shape or a
+/// budget the device could not take (a fallback that remains). The one owner of the counts is the
+/// `device` line of `[PERFORMANCE]`.
 #[derive(Debug, Default)]
 pub struct DeviceUse {
     counts: [AtomicUsize; 5],
+    host: [AtomicUsize; 5],
+    refused: [AtomicUsize; 5],
 }
 impl DeviceUse {
-    /// Counts one run of `kernel`.
+    /// Counts one run of `kernel` on the device.
     pub fn note(&self, kernel: Kernel) {
         self.counts[kernel as usize].fetch_add(1, Ordering::Relaxed);
     }
-    /// The runs of each kernel: products, transforms, Poisson solves, rotations, overlaps.
+    /// Counts one run of `kernel` on the host in a context that has a device.
+    pub fn note_host(&self, kernel: Kernel) {
+        self.host[kernel as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    /// Counts one run of `kernel` on the host that the device could not take although it was
+    /// above the break-even (a shape the kernel does not handle, a budget that cannot hold the
+    /// staging, a failed submission).
+    pub fn note_refused(&self, kernel: Kernel) {
+        self.refused[kernel as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    /// The runs of each kernel on the device: products, transforms, Poisson solves, rotations,
+    /// overlaps.
     pub fn counts(&self) -> [usize; 5] {
         std::array::from_fn(|i| self.counts[i].load(Ordering::Relaxed))
     }
+    /// The runs of each kernel on the host below the break-even, in the order of
+    /// [`DeviceUse::counts`].
+    pub fn host_counts(&self) -> [usize; 5] {
+        std::array::from_fn(|i| self.host[i].load(Ordering::Relaxed))
+    }
+    /// The runs of each kernel on the host that the device could not take above the break-even,
+    /// in the order of [`DeviceUse::counts`].
+    pub fn refused_counts(&self) -> [usize; 5] {
+        std::array::from_fn(|i| self.refused[i].load(Ordering::Relaxed))
+    }
 }
 
-/// Points of a float32 transform from which it runs on the device (`32^3`): the floor under
-/// which the fixed cost of a launch is the whole transform.
-pub const TRANSFORM_POINTS: usize = 32 * 32 * 32;
+/// Points of a float32 transform from which it runs on the device (`64^3`): the measured
+/// break-even (`crossover_timings_of_products_and_transforms`, Apple M3, best of three,
+/// 2026-12-14). 32^3 takes 0.00015 s on the host against 0.00044 s on the device, 64^3 0.0011 s
+/// against 0.0008 s (1.4 times faster on the device), 128^3 0.0084 against 0.0063 s, 160^3 2.5
+/// times, 256^3 1.8 times. The floor is the first measured size the device wins. A table taken
+/// at another machine load (`dev_plan/LOG/PARALLEL_LOG.md`, 2026-12-08) had the host ahead at
+/// 64^3 and 128^3, so a transform near the floor is a tie within the noise of the machine; below
+/// it the host is faster by a factor of three.
+pub const TRANSFORM_POINTS: usize = 64 * 64 * 64;
+
+/// The precisions with no device (float64: the device computes in float32 at best) form the
+/// products of a Gram tile on the host, one by one.
+pub(crate) fn no_gram_tile<T: Real>(
+    _ctx: &Context,
+    _planes: [&[T]; 2],
+    _count: usize,
+    _n: usize,
+    _real: &mut [T],
+    _imag: &mut [T],
+) -> Result<bool> {
+    Ok(false)
+}
+
+/// The four real products of a float32 Gram tile (`Re = Ar^T Ar + Ai^T Ai`, `Im = Ar^T Ai - Ai^T
+/// Ar`, the planes `count x n` column-major with leading dimension `count`) in one device
+/// submission instead of four, when the four are above the submission's break-even
+/// ([`crate::gemm::DEVICE_GRAM_FLOPS`], lower than four single products' floor); whether it ran. A tile below it is left to the
+/// products of [`crate::gemm::multiply_in`], which count their own host route; a tile the device
+/// cannot take (a budget that cannot hold its staging, a layout the shaders refuse, a failed
+/// submission) is left to them too, counted as work the device could not take.
+///
+/// The four products go to four separate result matrices (a device job stages its own result, so
+/// two jobs cannot accumulate in one) and the host adds them in the order the single-product
+/// route accumulates them, so the sum differs from that route's by float32 rounding only; the
+/// float64 Gram is not touched.
+pub(crate) fn float32_gram_tile(
+    ctx: &Context,
+    planes: [&[f32]; 2],
+    count: usize,
+    n: usize,
+    real: &mut [f32],
+    imag: &mut [f32],
+) -> Result<bool> {
+    // `real` and `imag` are written only after the four products have run.
+    match gram_tile_on_device(ctx, planes, count, n, real, imag) {
+        Ok(ran) => Ok(ran),
+        Err(_) => {
+            ctx.note_host_or_refused(Kernel::Product, false);
+            Ok(false)
+        }
+    }
+}
+
+fn gram_tile_on_device(
+    ctx: &Context,
+    planes: [&[f32]; 2],
+    count: usize,
+    n: usize,
+    real: &mut [f32],
+    imag: &mut [f32],
+) -> Result<bool> {
+    use mandacaru_gpu::{GemmJob, GemmOperand, GemmResult, Source, Target};
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    if count.saturating_mul(n).saturating_mul(n).saturating_mul(8) < crate::gemm::DEVICE_GRAM_FLOPS
+    {
+        return Ok(false);
+    }
+    let (leading_in, leading_out) = (count.next_multiple_of(4), n.next_multiple_of(4));
+    let held = crate::product(&[leading_in, n, 4])?
+        .saturating_mul(2)
+        .saturating_add(crate::product(&[leading_out, n, 4])?.saturating_mul(4));
+    let staged = mandacaru_gpu::staging_bytes(crate::product(&[leading_in, n, 4])?)
+        .saturating_mul(8)
+        .saturating_add(
+            mandacaru_gpu::staging_bytes(crate::product(&[leading_out, n, 4])?).saturating_mul(4),
+        );
+    let _held = ctx.reserve(held.saturating_add(staged))?;
+    let pad = |plane: &[f32]| -> Vec<f32> {
+        let mut out = vec![0f32; leading_in * n];
+        for j in 0..n {
+            out[j * leading_in..j * leading_in + count]
+                .copy_from_slice(&plane[j * count..j * count + count]);
+        }
+        out
+    };
+    let (re, im) = (pad(planes[0]), pad(planes[1]));
+    let mut products = vec![vec![0f32; leading_out * n]; 4];
+    let operands = [(&re, &re), (&im, &im), (&re, &im), (&im, &re)];
+    let mut jobs: Vec<GemmJob<'_>> = operands
+        .iter()
+        .zip(products.iter_mut())
+        .map(|((left, right), out)| GemmJob {
+            a: GemmOperand {
+                source: Source::Host(left.as_slice()),
+                rows: count,
+                columns: n,
+                leading: leading_in,
+            },
+            transpose_a: true,
+            b: GemmOperand {
+                source: Source::Host(right.as_slice()),
+                rows: count,
+                columns: n,
+                leading: leading_in,
+            },
+            c: GemmResult {
+                target: Target::Host(out.as_mut_slice()),
+                rows: n,
+                columns: n,
+                leading: leading_out,
+            },
+            alpha: 1.,
+            beta: 0.,
+        })
+        .collect();
+    if jobs.iter().any(|job| !device.supports_gemm(job)) {
+        return Err(Error::Kernel(
+            "the device cannot take the products of a float32 Gram tile".into(),
+        ));
+    }
+    device
+        .gemm_f32(&mut jobs)
+        .map_err(|e| Error::Kernel(e.to_string()))?;
+    drop(jobs);
+    for _ in 0..4 {
+        ctx.note_device(Kernel::Product);
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let at = i + leading_out * j;
+            real[i + n * j] += products[0][at];
+            real[i + n * j] += products[1][at];
+            imag[i + n * j] += products[2][at];
+            imag[i + n * j] -= products[3][at];
+        }
+    }
+    Ok(true)
+}
 
 /// The precisions with no device (float64: the device computes in float32 at best) transform on
 /// the host.
@@ -151,7 +316,27 @@ pub(crate) fn float32_transform(
     values: &mut [Complex32],
     inverse: bool,
 ) -> Result<bool> {
+    // A transform the device cannot take (a budget that cannot hold its staging, a failed
+    // submission) is the host's, counted; `values` is written only when the device has finished.
+    match transform_on_device(ctx, shape, values, inverse) {
+        Ok(ran) => Ok(ran),
+        Err(_) => {
+            ctx.note_host_or_refused(Kernel::Transform, false);
+            Ok(false)
+        }
+    }
+}
+
+fn transform_on_device(
+    ctx: &Context,
+    shape: [usize; 3],
+    values: &mut [Complex32],
+    inverse: bool,
+) -> Result<bool> {
     let Some((device, plan)) = plan(ctx, shape, values.len())? else {
+        if ctx.device().is_some() {
+            ctx.note_host_or_refused(Kernel::Transform, values.len() < TRANSFORM_POINTS);
+        }
         return Ok(false);
     };
     // The input copy and the output of the graph, each a staging buffer, reserved for the call.
@@ -171,11 +356,30 @@ pub(crate) fn float32_solve(
     workspace: &mut Plane<f32>,
     kernel: &Plane<f32>,
 ) -> Result<bool> {
+    // As for the transform: what the device cannot take the host solves, counted.
+    match solve_on_device(ctx, shape, workspace, kernel) {
+        Ok(ran) => Ok(ran),
+        Err(_) => {
+            ctx.note_host_or_refused(Kernel::Solve, false);
+            Ok(false)
+        }
+    }
+}
+
+fn solve_on_device(
+    ctx: &Context,
+    shape: [usize; 3],
+    workspace: &mut Plane<f32>,
+    kernel: &Plane<f32>,
+) -> Result<bool> {
     let len = workspace.as_slice().len();
     if kernel.as_slice().len() != len {
         return Ok(false);
     }
     let Some((device, plan)) = plan(ctx, shape, len)? else {
+        if ctx.device().is_some() {
+            ctx.note_host_or_refused(Kernel::Solve, len < TRANSFORM_POINTS);
+        }
         return Ok(false);
     };
     // The output of the graph is a staging buffer; so is a copy of each array that is not in

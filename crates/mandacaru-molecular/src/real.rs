@@ -24,7 +24,7 @@ pub trait MolecularReal:
     + Sample
     + std::fmt::LowerExp
     + mandacaru_algebra::Scalar
-    + mandacaru_transport::Wire
+    + mandacaru_communications::Wire
     + mandacaru_paw::pair_leaves::Element
 {
     /// The smallest eigenvalue of the overlap matrix of a basis on a grid that still counts the

@@ -199,8 +199,10 @@ atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size"
   and a resume of it on 4 ranks ended equal to the run that was not killed.
   Put the file on storage that outlives the job, and not on the node-local
   scratch of the allocation: the nodes of a restart may be other nodes.
-- A checkpoint of another system, method or option set raises `ValueError`, as
-  does a missing or a truncated file. A spin-orbit crystal, DFT+U, a hybrid or
+- A checkpoint of another system, method, set of PAW datasets (their SHA-256
+  digests) or option set raises `ValueError`, as does a missing or a truncated
+  file. The iteration limit is not part of the option set: a run that stopped
+  at `max_iterations` resumes with a larger one. A spin-orbit crystal, DFT+U, a hybrid or
   meta-GGA functional, a generalized or symmetrized molecular SCF and a
   molecular Kohn-Sham route raise `NotImplementedError` when a checkpoint is
   asked.

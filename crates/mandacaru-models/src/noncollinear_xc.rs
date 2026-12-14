@@ -165,7 +165,7 @@ fn rvv10_block<T: GridReal, G: grid_xc::GradientOperator<T>>(
 }
 
 /// First-order spinor meta-GGA kernel response `(potentials, tau_potentials, flux)`.
-pub type SpinorMetaResponse = (Buffer<f64>, Buffer<f64>, Buffer<f64>);
+pub type SpinorMetaResponse<T = f64> = (Buffer<T>, Buffer<T>, Buffer<T>);
 
 /// Optional cached GGA slopes, flux, and nonlocal rVV10 source.
 type PackagedFields<T = f64> = (
@@ -203,22 +203,22 @@ fn package<T: GridReal>(
 }
 
 /// The gradient of every channel of `fields` (`[channel][axis][point]`, twelve arrays).
-fn gradients(ctx: &Context, grid: &SpatialGrid, fields: &[f64]) -> Result<Buffer<f64>> {
+fn gradients<T: GridReal>(ctx: &Context, grid: &SpatialGrid, fields: &[T]) -> Result<Buffer<T>> {
     let n = grid.index.points();
-    let mut out = ctx.allocate::<f64>(product(&[12, n])?)?;
+    let mut out = ctx.allocate::<T>(product(&[12, n])?)?;
     grid_xc::field_gradients(&mut Stencil(grid), fields, 4, n, out.as_mut_slice())?;
     Ok(out)
 }
 
 /// `potentials -= div(flux)` per channel with the molecular stencil (the kernel's).
-fn subtract_divergence(
+fn subtract_divergence<T: GridReal>(
     ctx: &Context,
     grid: &SpatialGrid,
-    potentials: &mut [f64],
-    flux: &[f64],
+    potentials: &mut [T],
+    flux: &[T],
 ) -> Result<()> {
     let n = grid.index.points();
-    let mut work = ctx.allocate::<f64>(n)?;
+    let mut work = ctx.allocate::<T>(n)?;
     grid_xc::subtract_divergence(
         &mut Stencil(grid),
         flux,
@@ -227,41 +227,6 @@ fn subtract_divergence(
         potentials,
         work.as_mut_slice(),
     )
-}
-
-/// The sixteen quantities at point `k`: `fields` is `[4][n]`, `slopes` is `[channel][axis][n]` or
-/// empty for a functional without gradients.
-fn point_fields<T: GridReal>(fields: &[T], slopes: &[T], n: usize, k: usize) -> Fields {
-    let slope = |c: usize, axis: usize| {
-        if slopes.is_empty() {
-            0.
-        } else {
-            slopes[(c * 3 + axis) * n + k].report()
-        }
-    };
-    Fields {
-        n: fields[k].report(),
-        m: std::array::from_fn(|a| fields[(a + 1) * n + k].report()),
-        grad_n: std::array::from_fn(|i| slope(0, i)),
-        grad_m: std::array::from_fn(|i| std::array::from_fn(|a| slope(a + 1, i))),
-    }
-}
-
-/// Writes the partials of point `k` into the potential and flux arrays (`[channel][axis][n]`).
-fn store<T: GridReal>(out: &Partials, potentials: &mut [T], flux: &mut [T], n: usize, k: usize) {
-    potentials[k] = T::constant(out.n);
-    for a in 0..3 {
-        potentials[(a + 1) * n + k] = T::constant(out.m[a]);
-    }
-    if flux.is_empty() {
-        return;
-    }
-    for i in 0..3 {
-        flux[i * n + k] = T::constant(out.flux_n[i]);
-        for a in 0..3 {
-            flux[((a + 1) * 3 + i) * n + k] = T::constant(out.flux_m[i][a]);
-        }
-    }
 }
 
 fn check<T: GridReal>(grid: &SpatialGrid, fields: &[T]) -> Result<usize> {
@@ -280,7 +245,12 @@ const BLOCK: usize = 2048;
 
 /// The partials at the points `range`, in point order, on the context's workers
 /// ([`Context::map_independent`]: each point is independent and pure, so a point's partials do not
-/// depend on which worker took it, and an error is that of the smallest failing point).
+/// depend on which worker took it, and an error is that of the smallest failing point), in the
+/// arithmetic of `T` ([`GridReal::noncollinear_point`]): the same reduction, regimes and
+/// thresholds as the kernel's [`Kernel`], so the potential and its response agree. At a fully
+/// polarized point the minority potential is set by the polarization gap of `T`, and the
+/// response's spin-flip block cancels against the reference's exchange splitting only when both
+/// are taken with the same gap.
 fn evaluate_points<T: GridReal>(
     ctx: &Context,
     point: &Semilocal,
@@ -288,9 +258,9 @@ fn evaluate_points<T: GridReal>(
     slopes: &[T],
     n: usize,
     range: std::ops::Range<usize>,
-) -> Result<Vec<Partials>> {
+) -> Result<Vec<Partials<T>>> {
     ctx.map_independent(range.len(), |j| {
-        noncollinear_gga::evaluate(point, &point_fields(fields, slopes, n, range.start + j))
+        T::noncollinear_point(point, &fields_at(fields, slopes, n, range.start + j))
     })
 }
 
@@ -322,11 +292,9 @@ pub fn evaluate(
 /// [`evaluate`] with the gradient operator `op` (the molecular [`Stencil`] or a crystal's
 /// spectral derivative); `keep` returns the gradients, the flux and the rVV10 source.
 ///
-/// The grid layer is written over the real type `T` of the fields: the arrays, the gradients, the
-/// sums and the potentials are `T`. The point reduction (`noncollinear_gga::evaluate`, with its
-/// regimes and thresholds tuned in float64) is a float64 island of the float32 instance: the
-/// sixteen quantities of a point are read as float64, and its partials are rounded once into
-/// `T`.
+/// Written over the real type `T` of the fields: the arrays, the gradients, the sums, the
+/// potentials and the point reduction (`noncollinear_gga::evaluate` with the thresholds of `T`,
+/// [`GridReal::noncollinear_point`]) are `T`.
 pub fn evaluate_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -360,8 +328,8 @@ pub fn evaluate_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
         let outs = evaluate_points(ctx, &point, fields, slopes.as_slice(), n, first..last)?;
         // In point order, as the serial loop: the energy is the same sum whatever the workers.
         for (k, out) in (first..last).zip(&outs) {
-            sum.add(T::constant(out.energy));
-            store(out, potentials.as_mut_slice(), flux.as_mut_slice(), n, k);
+            sum.add(out.energy);
+            store_in(out, potentials.as_mut_slice(), flux.as_mut_slice(), n, k);
         }
     }
     let mut energy = sum.value() * T::constant(grid.index.dv());
@@ -524,20 +492,20 @@ pub fn evaluate_meta_on<T: GridReal, G: grid_xc::GradientOperator<T>>(
 /// Pauli fields, their twelve gradients and the four kinetic channels). It carries the local part
 /// only: the caller contracts the changed potentials, kinetic potentials and fluxes as the SCF
 /// contracts its own (the molecule's orbital products), and adds the Hartree term.
-pub struct SpinorMetaKernel {
+pub struct SpinorMetaKernel<T: GridReal = f64> {
     points: usize,
     /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
     unpolarized: bool,
     relativistic: bool,
     /// Ground-state Pauli fields (`4 n`), kinetic densities (`4 n`), and gradients (`12 n`), kept
     /// for [`Self::second_change`].
-    fields: Buffer<f64>,
-    tau: Buffer<f64>,
-    slopes: Buffer<f64>,
+    fields: Buffer<T>,
+    tau: Buffer<T>,
+    slopes: Buffer<T>,
     /// `[point][210]`: the upper triangle of each point's matrix, row-major.
-    packed: Buffer<f64>,
+    packed: Buffer<T>,
     /// The rVV10 nonlocal correlation kernel (`r2scan+rvv10`).
-    nonlocal: Option<Rvv10Kernel>,
+    nonlocal: Option<Rvv10Kernel<T>>,
 }
 
 /// The entries of the upper triangle of a symmetric 20 x 20 matrix.
@@ -548,16 +516,28 @@ fn meta_index(i: usize, j: usize) -> usize {
     a * 20 - a * (a + 1) / 2 + b
 }
 
-impl SpinorMetaKernel {
+/// Whether the Pauli fields `fields` (`[n | m]`) carry a magnetization of round-off size only:
+/// `max |m| <= bound max |n|` with the bound of [`crate::xc_kernel::unpolarized_bound`].
+fn unpolarized_fields<T: GridReal>(fields: &[T], n: usize) -> bool {
+    let largest = fields[..n]
+        .iter()
+        .fold(T::ZERO, |a, v| RealField::max(a, v.mag()));
+    let norm = (0..n)
+        .map(|k| (1..4).map(|a| fields[a * n + k].powi(2)).sum::<T>().sqrt())
+        .fold(T::ZERO, RealField::max);
+    norm <= crate::xc_kernel::unpolarized_bound::<T>() * largest
+}
+
+impl<T: GridReal> SpinorMetaKernel<T> {
     /// The kernel at the reference `fields` (`[n | m]`, the core in the charge), `tau`
     /// (`[tau_0 | T]`, the core's in `tau_0`) and the Pauli gradients `slopes`
     /// (`[channel][axis][n]`), with `nonlocal_b` for `r2scan+rvv10`.
     pub fn new(
         ctx: &Context,
         grid: &SpatialGrid,
-        fields: &[f64],
-        tau: &[f64],
-        slopes: &[f64],
+        fields: &[T],
+        tau: &[T],
+        slopes: &[T],
         nonlocal_b: Option<f64>,
     ) -> Result<Self> {
         Self::new_relativistic(ctx, grid, fields, tau, slopes, nonlocal_b, false)
@@ -566,9 +546,9 @@ impl SpinorMetaKernel {
     pub fn new_relativistic(
         ctx: &Context,
         grid: &SpatialGrid,
-        fields: &[f64],
-        tau: &[f64],
-        slopes: &[f64],
+        fields: &[T],
+        tau: &[T],
+        slopes: &[T],
         nonlocal_b: Option<f64>,
         relativistic: bool,
     ) -> Result<Self> {
@@ -578,17 +558,8 @@ impl SpinorMetaKernel {
                 "the noncollinear meta-GGA kernel needs four kinetic channels and twelve gradients",
             ));
         }
-        let largest = fields[..n].iter().fold(0f64, |a, v| a.max(v.abs()));
-        let norm = (0..n)
-            .map(|k| {
-                (1..4)
-                    .map(|a| fields[a * n + k].powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-            })
-            .fold(0f64, f64::max);
-        let unpolarized = norm <= crate::xc_kernel::UNPOLARIZED * largest;
-        let mut packed = ctx.allocate::<f64>(product(&[n, META_PACKED])?)?;
+        let unpolarized = unpolarized_fields(fields, n);
+        let mut packed = ctx.allocate::<T>(product(&[n, META_PACKED])?)?;
         for first in (0..n).step_by(BLOCK) {
             let last = (first + BLOCK).min(n);
             let blocks = ctx.map_independent(last - first, |j| {
@@ -598,7 +569,7 @@ impl SpinorMetaKernel {
                     &super::noncollinear_meta::R2scanRelativistic(relativistic),
                     &point,
                 )?;
-                let mut row = [0.; META_PACKED];
+                let mut row = [T::ZERO; META_PACKED];
                 for i in 0..20 {
                     for j in i..20 {
                         row[meta_index(i, j)] = h[i][j];
@@ -641,23 +612,23 @@ impl SpinorMetaKernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        dfields: &[f64],
-        dtau: &[f64],
-        dslopes: &[f64],
-    ) -> Result<SpinorMetaResponse> {
+        dfields: &[T],
+        dtau: &[T],
+        dslopes: &[T],
+    ) -> Result<SpinorMetaResponse<T>> {
         let n = self.points;
         if dfields.len() != 4 * n || dtau.len() != 4 * n || dslopes.len() != 12 * n {
             return Err(invalid(
                 "the noncollinear meta-GGA kernel and its change disagree in size",
             ));
         }
-        let mut potentials = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut kinetic = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut flux = ctx.allocate::<f64>(product(&[12, n])?)?;
+        let mut potentials = ctx.allocate::<T>(product(&[4, n])?)?;
+        let mut kinetic = ctx.allocate::<T>(product(&[4, n])?)?;
+        let mut flux = ctx.allocate::<T>(product(&[12, n])?)?;
         for k in 0..n {
             let change = meta_point(dfields, dtau, dslopes, n, k).to_array();
             let row = &self.packed.as_slice()[k * META_PACKED..(k + 1) * META_PACKED];
-            let out: [f64; 20] =
+            let out: [T; 20] =
                 std::array::from_fn(|i| (0..20).map(|j| row[meta_index(i, j)] * change[j]).sum());
             let p = super::noncollinear_meta::MetaFields::from_array(out);
             potentials.as_mut_slice()[k] = p.n;
@@ -686,11 +657,11 @@ impl SpinorMetaKernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        dfields: &[f64],
-        dtau: &[f64],
-        dslopes: &[f64],
-        tau2: &[f64],
-    ) -> Result<SpinorMetaResponse> {
+        dfields: &[T],
+        dtau: &[T],
+        dslopes: &[T],
+        tau2: &[T],
+    ) -> Result<SpinorMetaResponse<T>> {
         let n = self.points;
         if dfields.len() != 4 * n
             || dtau.len() != 4 * n
@@ -701,9 +672,9 @@ impl SpinorMetaKernel {
                 "the noncollinear meta-GGA second change disagrees with the grid",
             ));
         }
-        let mut potentials = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut kinetic = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut flux = ctx.allocate::<f64>(product(&[12, n])?)?;
+        let mut potentials = ctx.allocate::<T>(product(&[4, n])?)?;
+        let mut kinetic = ctx.allocate::<T>(product(&[4, n])?)?;
+        let mut flux = ctx.allocate::<T>(product(&[12, n])?)?;
         let (f0, t0, s0) = (
             self.fields.as_slice(),
             self.tau.as_slice(),
@@ -768,31 +739,39 @@ fn meta_point<T: GridReal>(
 /// state's clamped total density `T(n, |m|)`, its chain-rule shares `[share_n | share_m]`, and
 /// (when any point has `share_m != 0`) the ground-state potential `v_total` and magnetization
 /// `magnetization` for the transverse curvature term.
-struct Rvv10Kernel {
+struct Rvv10Kernel<T: GridReal = f64> {
+    /// The response reference of the rVV10 correlation, held in float64 whatever `T` (its
+    /// kernel's dual-number derivatives are float64: [`nonlocal::Reference`], as the collinear
+    /// response's rVV10 reference).
     reference: nonlocal::Reference,
-    share: Buffer<f64>,
-    v_total: Buffer<f64>,
-    magnetization: Buffer<f64>,
+    share: Buffer<T>,
+    v_total: Buffer<T>,
+    magnetization: Buffer<T>,
 }
 
-impl Rvv10Kernel {
-    fn new(ctx: &Context, grid: &SpatialGrid, fields: &[f64], n: usize, b: f64) -> Result<Self> {
+/// `|m|` at point `k` of the magnetization `mag` (`[m_x | m_y | m_z]`).
+fn magnitude<T: GridReal>(mag: &[T], n: usize, k: usize) -> ([T; 3], T) {
+    let m = [mag[k], mag[n + k], mag[2 * n + k]];
+    (m, (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt())
+}
+
+impl<T: GridReal> Rvv10Kernel<T> {
+    fn new(ctx: &Context, grid: &SpatialGrid, fields: &[T], n: usize, b: f64) -> Result<Self> {
+        let half = T::constant(0.5);
         let mut total = ctx.allocate::<f64>(n)?;
-        let mut share = ctx.allocate::<f64>(2 * n)?;
+        let mut share = ctx.allocate::<T>(2 * n)?;
         let mut any_clamped = false;
         for k in 0..n {
-            let mu = (1..4)
-                .map(|a| fields[a * n + k].powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let rho = fields[k].max(0.);
-            let (raw_p, raw_m) = (0.5 * (rho + mu), 0.5 * (rho - mu));
-            total.as_mut_slice()[k] = raw_p.max(0.) + raw_m.max(0.);
+            let mu = (1..4).map(|a| fields[a * n + k].powi(2)).sum::<T>().sqrt();
+            let rho = RealField::max(fields[k], T::ZERO);
+            let (raw_p, raw_m) = (half * (rho + mu), half * (rho - mu));
+            total.as_mut_slice()[k] =
+                (RealField::max(raw_p, T::ZERO) + RealField::max(raw_m, T::ZERO)).report();
             let (ind_p, ind_m) = frame_indicators(raw_p, raw_m, fields[k]);
-            share.as_mut_slice()[k] = 0.5 * (ind_p + ind_m);
-            let sm = 0.5 * (ind_p - ind_m);
+            share.as_mut_slice()[k] = half * (ind_p + ind_m);
+            let sm = half * (ind_p - ind_m);
             share.as_mut_slice()[n + k] = sm;
-            if sm != 0. {
+            if sm != T::ZERO {
                 any_clamped = true;
             }
         }
@@ -830,9 +809,13 @@ impl Rvv10Kernel {
                 vt.as_mut_slice(),
                 work.as_mut_slice(),
             )?;
-            (vt, ctx.copy_slice(&fields[n..4 * n])?)
+            let mut rounded = ctx.allocate::<T>(n)?;
+            for (r, v) in rounded.as_mut_slice().iter_mut().zip(vt.as_slice()) {
+                *r = T::constant(*v);
+            }
+            (rounded, ctx.copy_slice(&fields[n..4 * n])?)
         } else {
-            (ctx.allocate::<f64>(0)?, ctx.allocate::<f64>(0)?)
+            (ctx.allocate::<T>(0)?, ctx.allocate::<T>(0)?)
         };
         Ok(Self {
             reference: nl_ref,
@@ -842,24 +825,32 @@ impl Rvv10Kernel {
         })
     }
 
+    /// `values` read into the float64 reference's lane.
+    fn wide(ctx: &Context, values: &[T]) -> Result<Buffer<f64>> {
+        let mut out = ctx.allocate::<f64>(values.len())?;
+        for (o, v) in out.as_mut_slice().iter_mut().zip(values) {
+            *o = v.report();
+        }
+        Ok(out)
+    }
+
     fn apply(
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
         n: usize,
-        delta: &[f64],
-        out: &mut [f64],
+        delta: &[T],
+        out: &mut [T],
     ) -> Result<()> {
-        let mut d_total = ctx.allocate::<f64>(n)?;
+        let mut d_total = ctx.allocate::<T>(n)?;
         let share = self.share.as_slice();
         let mag = self.magnetization.as_slice();
         for k in 0..n {
             let mut dt = share[k] * delta[k];
             let sm = share[n + k];
-            if sm != 0. {
-                let m = [mag[k], mag[n + k], mag[2 * n + k]];
-                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-                if mu > 0. {
+            if sm != T::ZERO {
+                let (m, mu) = magnitude(mag, n, k);
+                if mu > T::ZERO {
                     dt += sm
                         * (m[0] * delta[n + k] + m[1] * delta[2 * n + k] + m[2] * delta[3 * n + k])
                         / mu;
@@ -867,7 +858,7 @@ impl Rvv10Kernel {
             }
             d_total.as_mut_slice()[k] = dt;
         }
-        let any_nonzero = d_total.as_slice().iter().any(|&v| v != 0.);
+        let any_nonzero = d_total.as_slice().iter().any(|&v| v != T::ZERO);
         if !any_nonzero && self.v_total.as_slice().is_empty() {
             return Ok(());
         }
@@ -876,7 +867,7 @@ impl Rvv10Kernel {
                 ctx,
                 grid,
                 &mut Stencil(grid),
-                d_total.as_slice(),
+                Self::wide(ctx, d_total.as_slice())?.as_slice(),
             )?)
         } else {
             None
@@ -884,13 +875,12 @@ impl Rvv10Kernel {
         let dv = dv_buf.as_ref().map(|b| b.as_slice());
         let vt = self.v_total.as_slice();
         for k in 0..n {
-            let dvk = dv.map_or(0., |s| s[k]);
+            let dvk = dv.map_or(T::ZERO, |s| T::constant(s[k]));
             out[k] += dvk * share[k];
             let sm = share[n + k];
-            if sm != 0. {
-                let m = [mag[k], mag[n + k], mag[2 * n + k]];
-                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-                if mu > 0. {
+            if sm != T::ZERO {
+                let (m, mu) = magnitude(mag, n, k);
+                if mu > T::ZERO {
                     let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
                     let dm = [delta[n + k], delta[2 * n + k], delta[3 * n + k]];
                     let m_dot_dm = m_hat[0] * dm[0] + m_hat[1] * dm[1] + m_hat[2] * dm[2];
@@ -910,29 +900,29 @@ impl Rvv10Kernel {
         ctx: &Context,
         grid: &SpatialGrid,
         n: usize,
-        delta: &[f64],
-        out: &mut [f64],
+        delta: &[T],
+        out: &mut [T],
     ) -> Result<()> {
+        let half = T::constant(0.5);
         let any_clamped = !self.v_total.as_slice().is_empty();
         let share = self.share.as_slice();
         let mag = self.magnetization.as_slice();
-        let mut t1 = ctx.allocate::<f64>(n)?;
+        let mut t1 = ctx.allocate::<T>(n)?;
         let mut t2 = if any_clamped {
-            Some(ctx.allocate::<f64>(n)?)
+            Some(ctx.allocate::<T>(n)?)
         } else {
             None
         };
         for k in 0..n {
             let mut dt1 = share[k] * delta[k];
             let sm = share[n + k];
-            if sm != 0. {
-                let m = [mag[k], mag[n + k], mag[2 * n + k]];
-                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-                if mu > 0. {
+            if sm != T::ZERO {
+                let (m, mu) = magnitude(mag, n, k);
+                if mu > T::ZERO {
                     let dm = [delta[n + k], delta[2 * n + k], delta[3 * n + k]];
                     let mu1 = (m[0] * dm[0] + m[1] * dm[1] + m[2] * dm[2]) / mu;
                     let dm2 = dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2];
-                    let mu2 = 0.5 * (dm2 - mu1 * mu1) / mu;
+                    let mu2 = half * (dm2 - mu1 * mu1) / mu;
                     dt1 += sm * mu1;
                     if let Some(t2) = t2.as_mut() {
                         t2.as_mut_slice()[k] = sm * mu2;
@@ -941,20 +931,24 @@ impl Rvv10Kernel {
             }
             t1.as_mut_slice()[k] = dt1;
         }
-        let any_nonzero = t1.as_slice().iter().any(|&v| v != 0.)
+        let any_nonzero = t1.as_slice().iter().any(|&v| v != T::ZERO)
             || t2
                 .as_ref()
-                .is_some_and(|b| b.as_slice().iter().any(|&v| v != 0.));
+                .is_some_and(|b| b.as_slice().iter().any(|&v| v != T::ZERO));
         if !any_nonzero && !any_clamped {
             return Ok(());
         }
         let (dv1_buf, dv2_buf) = if any_nonzero {
+            let wide_t2 = t2
+                .as_ref()
+                .map(|b| Self::wide(ctx, b.as_slice()))
+                .transpose()?;
             let (dv1, dv2) = self.reference.second_change(
                 ctx,
                 grid,
                 &mut Stencil(grid),
-                t1.as_slice(),
-                t2.as_ref().map(|b| b.as_slice()),
+                Self::wide(ctx, t1.as_slice())?.as_slice(),
+                wide_t2.as_ref().map(|b| b.as_slice()),
             )?;
             (Some(dv1), Some(dv2))
         } else {
@@ -964,21 +958,20 @@ impl Rvv10Kernel {
         let dv2 = dv2_buf.as_ref().map(|b| b.as_slice());
         let vt = self.v_total.as_slice();
         for k in 0..n {
-            let v1k = dv1.map_or(0., |s| s[k]);
-            let v2k = dv2.map_or(0., |s| s[k]);
+            let v1k = dv1.map_or(T::ZERO, |s| T::constant(s[k]));
+            let v2k = dv2.map_or(T::ZERO, |s| T::constant(s[k]));
             out[k] += v2k * share[k];
             let sm = share[n + k];
-            if sm != 0. {
-                let m = [mag[k], mag[n + k], mag[2 * n + k]];
-                let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
-                if mu > 0. {
+            if sm != T::ZERO {
+                let (m, mu) = magnitude(mag, n, k);
+                if mu > T::ZERO {
                     let dm = [delta[n + k], delta[2 * n + k], delta[3 * n + k]];
                     let m_hat = [m[0] / mu, m[1] / mu, m[2] / mu];
                     let mu1 = m_hat[0] * dm[0] + m_hat[1] * dm[1] + m_hat[2] * dm[2];
                     let dm2 = dm[0] * dm[0] + dm[1] * dm[1] + dm[2] * dm[2];
-                    let mu2 = 0.5 * (dm2 - mu1 * mu1) / mu;
+                    let mu2 = half * (dm2 - mu1 * mu1) / mu;
                     // Taylor series of v(t) * (m + t dm) / mu(t) to order t^2.
-                    let inv0 = 1. / mu;
+                    let inv0 = T::ONE / mu;
                     let inv1 = -mu1 * inv0 * inv0;
                     let inv2 = (mu1 * mu1 * inv0 - mu2) * inv0 * inv0;
                     let v0 = vt[k];
@@ -1001,28 +994,69 @@ impl Rvv10Kernel {
 /// second change (the `t^2` coefficient of the potentials at `fields + t change`). LDA, PBE,
 /// PBE+rVV10 and the semilocal part of HSE06 (the spheres' polarization and the exact exchange of
 /// the hybrid are not part of it).
-pub struct Kernel {
+pub struct Kernel<T: GridReal = f64> {
     point: Semilocal,
     gradient: bool,
     points: usize,
     /// `[point][16]`: the reference's sixteen quantities ([`Fields::to_array`]).
-    reference: Buffer<f64>,
+    reference: Buffer<T>,
     /// The point function's Hessians at the reference, point after point
     /// ([`noncollinear_gga::record`]): a kernel applied to many changes takes them once.
-    tape: Buffer<f64>,
+    tape: Buffer<T>,
     /// The start of each point's calls in `tape` (`points + 1` entries).
     starts: Vec<usize>,
     /// The rVV10 nonlocal correlation kernel (`pbe+rvv10`).
-    nonlocal: Option<Rvv10Kernel>,
+    nonlocal: Option<Rvv10Kernel<T>>,
 }
 
-impl Kernel {
+/// The sixteen quantities at point `k` in the real type of the fields (the kernel's point
+/// reduction runs in `T`, with the float32 thresholds of [`GridReal`] at float32).
+fn fields_at<T: GridReal>(fields: &[T], slopes: &[T], n: usize, k: usize) -> Fields<T> {
+    let slope = |c: usize, axis: usize| {
+        if slopes.is_empty() {
+            T::ZERO
+        } else {
+            slopes[(c * 3 + axis) * n + k]
+        }
+    };
+    Fields {
+        n: fields[k],
+        m: std::array::from_fn(|a| fields[(a + 1) * n + k]),
+        grad_n: std::array::from_fn(|i| slope(0, i)),
+        grad_m: std::array::from_fn(|i| std::array::from_fn(|a| slope(a + 1, i))),
+    }
+}
+
+/// Writes the partials of point `k` into the potential and flux arrays (`[channel][axis][n]`).
+fn store_in<T: GridReal>(
+    out: &Partials<T>,
+    potentials: &mut [T],
+    flux: &mut [T],
+    n: usize,
+    k: usize,
+) {
+    potentials[k] = out.n;
+    for a in 0..3 {
+        potentials[(a + 1) * n + k] = out.m[a];
+    }
+    if flux.is_empty() {
+        return;
+    }
+    for i in 0..3 {
+        flux[i * n + k] = out.flux_n[i];
+        for a in 0..3 {
+            flux[((a + 1) * 3 + i) * n + k] = out.flux_m[i][a];
+        }
+    }
+}
+
+impl<T: GridReal> Kernel<T> {
     /// The kernel of the functional `name` at `fields` (`[n | m_x | m_y | m_z]`, the smooth core
     /// in the charge as the potential sees it).
     pub fn new(
         ctx: &Context,
         grid: &SpatialGrid,
-        fields: &[f64],
+        fields: &[T],
         name: &str,
         relativistic: bool,
     ) -> Result<Self> {
@@ -1038,9 +1072,9 @@ impl Kernel {
         let slopes = if gradient {
             gradients(ctx, grid, fields)?
         } else {
-            ctx.allocate::<f64>(0)?
+            ctx.allocate::<T>(0)?
         };
-        let mut reference = ctx.allocate::<f64>(product(&[n, 16])?)?;
+        let mut reference = ctx.allocate::<T>(product(&[n, 16])?)?;
         let mut recorded = Vec::new();
         let mut starts = Vec::with_capacity(n + 1);
         starts.push(0);
@@ -1049,8 +1083,8 @@ impl Kernel {
             let last = (first + BLOCK).min(n);
             let chunk = ctx.map_independent(last - first, |j| {
                 let k = first + j;
-                let at = point_fields(fields, slopes_slice, n, k);
-                let tape = noncollinear_gga::record(&point, &at)?;
+                let at = fields_at(fields, slopes_slice, n, k);
+                let tape = T::noncollinear_record(&point, &at)?;
                 Ok((at.to_array(), tape))
             })?;
             for (j, (arr, tape)) in chunk.into_iter().enumerate() {
@@ -1084,8 +1118,8 @@ impl Kernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        delta: &[f64],
-        out: &mut [f64],
+        delta: &[T],
+        out: &mut [T],
     ) -> Result<()> {
         let n = check_change(grid, self.points, delta)?;
         if out.len() != 4 * n {
@@ -1094,7 +1128,7 @@ impl Kernel {
             ));
         }
         let slopes = self.slopes_of(ctx, grid, delta)?;
-        let mut flux = ctx.allocate::<f64>(if self.gradient { product(&[12, n])? } else { 0 })?;
+        let mut flux = ctx.allocate::<T>(if self.gradient { product(&[12, n])? } else { 0 })?;
         let slopes_slice = slopes.as_slice();
         let point = &self.point;
         let refs = self.reference.as_slice();
@@ -1106,11 +1140,10 @@ impl Kernel {
                 let k = first + j;
                 let (at, change) = ref_and_change(refs, delta, slopes_slice, n, k);
                 let tape = &tape_all[starts[k]..starts[k + 1]];
-                let (_, slope) = noncollinear_gga::directional_replayed(point, tape, &at, &change)?;
-                Ok(slope)
+                T::noncollinear_slope(point, tape, &at, &change)
             })?;
             for (j, slope) in chunk.iter().enumerate() {
-                store(slope, out, flux.as_mut_slice(), n, first + j);
+                store_in(slope, out, flux.as_mut_slice(), n, first + j);
             }
         }
         if self.gradient {
@@ -1129,12 +1162,12 @@ impl Kernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        delta: &[f64],
-    ) -> Result<Buffer<f64>> {
+        delta: &[T],
+    ) -> Result<Buffer<T>> {
         let n = check_change(grid, self.points, delta)?;
         let slopes = self.slopes_of(ctx, grid, delta)?;
-        let mut out = ctx.allocate::<f64>(product(&[4, n])?)?;
-        let mut flux = ctx.allocate::<f64>(if self.gradient { product(&[12, n])? } else { 0 })?;
+        let mut out = ctx.allocate::<T>(product(&[4, n])?)?;
+        let mut flux = ctx.allocate::<T>(if self.gradient { product(&[12, n])? } else { 0 })?;
         let slopes_slice = slopes.as_slice();
         let point = &self.point;
         let refs = self.reference.as_slice();
@@ -1143,10 +1176,10 @@ impl Kernel {
             let chunk = ctx.map_independent(last - first, |j| {
                 let k = first + j;
                 let (at, change) = ref_and_change(refs, delta, slopes_slice, n, k);
-                noncollinear_gga::second_change(point, &at, &change)
+                T::noncollinear_second(point, &at, &change)
             })?;
             for (j, second) in chunk.iter().enumerate() {
-                store(
+                store_in(
                     second,
                     out.as_mut_slice(),
                     flux.as_mut_slice(),
@@ -1164,32 +1197,32 @@ impl Kernel {
         Ok(out)
     }
 
-    fn slopes_of(&self, ctx: &Context, grid: &SpatialGrid, delta: &[f64]) -> Result<Buffer<f64>> {
+    fn slopes_of(&self, ctx: &Context, grid: &SpatialGrid, delta: &[T]) -> Result<Buffer<T>> {
         if self.gradient {
             gradients(ctx, grid, delta)
         } else {
-            ctx.allocate::<f64>(0)
+            ctx.allocate::<T>(0)
         }
     }
 }
 
-fn ref_and_change(
-    refs: &[f64],
-    delta: &[f64],
-    slopes: &[f64],
+fn ref_and_change<T: GridReal>(
+    refs: &[T],
+    delta: &[T],
+    slopes: &[T],
     n: usize,
     k: usize,
-) -> (Fields, Fields) {
+) -> (Fields<T>, Fields<T>) {
     let r = &refs[k * 16..(k + 1) * 16];
     (
         Fields::from_array(std::array::from_fn(|j| r[j])),
-        point_fields(delta, slopes, n, k),
+        fields_at(delta, slopes, n, k),
     )
 }
 
-fn check_change(grid: &SpatialGrid, points: usize, delta: &[f64]) -> Result<usize> {
+fn check_change<T: GridReal>(grid: &SpatialGrid, points: usize, delta: &[T]) -> Result<usize> {
     let n = grid.index.points();
-    if n != points || delta.len() != 4 * n || delta.iter().any(|v| !v.is_finite()) {
+    if n != points || delta.len() != 4 * n || delta.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the noncollinear kernel and its change disagree in size",
         ));

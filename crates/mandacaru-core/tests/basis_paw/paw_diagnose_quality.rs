@@ -67,6 +67,29 @@ fn sphere_reach_finds_a_neighbor_nucleus_inside_a_wide_sphere() {
 }
 
 #[test]
+fn an_element_holds_its_hydride_homonuclear_and_oxide_bonds() {
+    use mandacaru_paw::diagnose::quality::bonds;
+    let angstrom = |list: &[(&'static str, f64)], kind: &str| {
+        list.iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, b)| b / BOHR_PER_ANGSTROM)
+    };
+    // Nitrogen's own triple bond (N2 1.098 Angstrom) is far shorter than twice its covalent
+    // radius (1.42); its bond to hydrogen is NH 1.036.
+    let n = bonds(7);
+    assert!((angstrom(&n, "homonuclear").unwrap() - 1.098).abs() < 1e-9);
+    assert!((angstrom(&n, "hydride").unwrap() - 1.036).abs() < 1e-9);
+    assert!((angstrom(&n, "oxide").unwrap() - 1.151).abs() < 1e-9);
+    // An element the table lacks falls back on the covalent radii: copper 1.32 Angstrom.
+    let cu = bonds(29);
+    assert!((angstrom(&cu, "homonuclear").unwrap() - 2.64).abs() < 1e-9);
+    assert!((angstrom(&cu, "oxide").unwrap() - 1.98).abs() < 1e-9);
+    // A noble gas has no bond with itself, and nothing past Z = 96 has a bond list.
+    assert!(angstrom(&bonds(10), "homonuclear").is_none());
+    assert!(bonds(97).is_empty());
+}
+
+#[test]
 fn partition_mismatch_and_unprojected_missing_states_on_sodium_without_its_semicore() {
     let ctx = context();
     let (with, atom_with) = generated(&ctx, "Na", |_| {});

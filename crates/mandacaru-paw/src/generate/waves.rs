@@ -106,7 +106,7 @@ pub fn pseudize_channels(
         .iter()
         .map(|s| s.0 .1)
         .collect::<BTreeSet<_>>();
-    let candidates = anchors(ctx, atom, shells, extra_l)?;
+    let candidates = anchors(ctx, recipe, atom, shells, extra_l)?;
     let mut last = None;
     for anchor in candidates {
         let (channels, notes) = reference_waves(ctx, recipe, atom, shells, table, extra_l, anchor)?;

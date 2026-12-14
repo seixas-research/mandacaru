@@ -171,7 +171,7 @@ test in the same file checks the current process (alive) and a reaped child (not
 
 ## The MPI backend
 
-`mandacaru-transport/src/mpi/` (Cargo feature `mpi`, off by default, never enabled by the wheel
+`mandacaru-communications/src/mpi/` (Cargo feature `mpi`, off by default, never enabled by the wheel
 build) declares fifteen functions of the Open MPI C interface and three of its global objects,
 and calls them from `rank.rs` (the `Transport` operations and the start of the group) and
 `mod.rs` (the driver). The crate takes no dependency. **The ABI is measured, not remembered:**

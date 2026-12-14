@@ -16,6 +16,7 @@ dft
 dft_u
 excited_states
 real_time
+crystal_spectra
 pseudopotentials
 basis_sets
 nao_ae

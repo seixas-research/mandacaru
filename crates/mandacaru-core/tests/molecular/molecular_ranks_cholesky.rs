@@ -3,9 +3,9 @@
 //! them, a rank that fails releases the others with its error, and a case the split does not run
 //! is refused by name.
 use crate::molecular_ranks_support::{bits, chain, digest, group};
+use mandacaru_communications::{InProcess, Ranks, Transport};
 use mandacaru_math::{Context, Error};
 use mandacaru_molecular::ScfOptions;
-use mandacaru_transport::{InProcess, Ranks, Transport};
 
 /// The pivots, the residual and every vector of the factorization on one process.
 fn reference() -> (Vec<usize>, Option<f64>, Vec<Vec<u64>>) {

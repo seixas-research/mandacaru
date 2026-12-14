@@ -12,7 +12,7 @@
 //!   given spacing resolves, weighted by the occupations: the kinetic energy per atom the grid
 //!   cannot represent, an estimate of its total-energy error that needs no SCF.
 //! - [`sphere_reach`]: the widest augmentation sphere against a bond length, so a neighbor's
-//!   nucleus inside the sphere is reported.
+//!   nucleus inside the sphere is found; [`bonds`] lists the shortest bonds of an element.
 //! - [`partition_mismatch`]: the core/valence partition of two datasets of one element (the
 //!   scalar-relativistic and the fully relativistic set) must be the same, or their difference
 //!   is not a spin-orbit effect.
@@ -24,7 +24,7 @@ use super::{
 use crate::{
     checks::bound_levels, checks::interpolate_linear, invalid, pseudize_tables::inner_grid,
     pseudize_tables::q_grid, pseudize_tables::tail_transform, pseudize_tables::transform_table,
-    pseudize_tables::Q_STEP, record::Defects, record::PawDataset,
+    pseudize_tables::Tail, pseudize_tables::Q_STEP, record::Defects, record::PawDataset,
 };
 use mandacaru_math::{Context, Result};
 use std::collections::BTreeMap;
@@ -163,10 +163,10 @@ pub fn kinetic_above(
     let n = r.len();
     let wave = wave.as_slice();
     let energy = channel.reference_energies.data()[index];
-    let bound = energy < 0. && (wave[n - 1] * r[n - 1]).abs() < 1e-6;
+    let tail_kind = Tail::of(energy, wave[n - 1] * r[n - 1]);
     let q = q_grid();
     let inner = transform_table(l, qs.data(), &inner_grid(channel.r_cut), &q)?;
-    let tail = tail_transform(ctx, l, r, wave, channel.r_cut, bound, &q)?;
+    let tail = tail_transform(ctx, l, r, wave, channel.r_cut, tail_kind, &q)?;
     let nq = q.len();
     let mut total = 0.;
     for k in 0..nq {
@@ -249,7 +249,8 @@ const BOHR: f64 = 1. / 0.529_177_210_903;
 /// The shortest bond an element makes in a molecule or solid (Bohr), taken as its bond to
 /// hydrogen, the sum of the two covalent radii of [`COVALENT_RADII`] (hydrogen 0.31 Angstrom):
 /// hydride bonds are the shortest single bonds an element forms, shorter than its oxide and
-/// halide bonds. `None` past Z = 96.
+/// halide bonds. `None` past Z = 96. The gate (G8) holds the sphere against every bond of
+/// [`bonds`], which also has the multiple bonds a covalent-radius sum cannot give.
 pub fn shortest_bond(atomic_number: u32) -> Option<f64> {
     let index = usize::try_from(atomic_number).ok()?.checked_sub(1)?;
     COVALENT_RADII
@@ -257,10 +258,94 @@ pub fn shortest_bond(atomic_number: u32) -> Option<f64> {
         .map(|r| (r + COVALENT_RADII[0]) * BOHR)
 }
 
-/// The widest sphere against the element's own [`shortest_bond`]: `Some((widest, bond))` (Bohr)
-/// when a bonded neighbor's nucleus lies inside the sphere.
+/// Gas-phase diatomic bond lengths (Angstrom), `(Z, length)`, of the bond the element makes with
+/// itself: the multiply bonded dimers are far shorter than twice the covalent radius (N2 1.098
+/// against 1.42). Equilibrium distances of the standard diatomic tables (Huber and Herzberg;
+/// the NIST CCCBDB); the gate compares a sphere radius with them in tenths of a Bohr, so a
+/// hundredth of an Angstrom in a value decides nothing.
+const HOMONUCLEAR: [(u32, f64); 12] = [
+    (1, 0.741),
+    (3, 2.673),
+    (5, 1.590),
+    (6, 1.243),
+    (7, 1.098),
+    (8, 1.208),
+    (9, 1.412),
+    (11, 3.079),
+    (13, 2.701),
+    (14, 2.246),
+    (15, 1.893),
+    (16, 1.889),
+];
+/// The same table for the X-O bond of the monoxide XO.
+const OXIDE: [(u32, f64); 11] = [
+    (3, 1.688),
+    (5, 1.205),
+    (6, 1.128),
+    (7, 1.151),
+    (9, 1.354),
+    (12, 1.749),
+    (13, 1.618),
+    (14, 1.510),
+    (15, 1.476),
+    (16, 1.481),
+    (17, 1.570),
+];
+/// The same table for the X-H bond of the hydride XH.
+const HYDRIDE: [(u32, f64); 13] = [
+    (3, 1.595),
+    (4, 1.343),
+    (5, 1.232),
+    (6, 1.120),
+    (7, 1.036),
+    (9, 0.917),
+    (11, 1.887),
+    (12, 1.730),
+    (13, 1.648),
+    (14, 1.520),
+    (15, 1.422),
+    (16, 1.341),
+    (17, 1.275),
+];
+
+/// The noble gases: no bond with themselves, so no homonuclear bond is held against them.
+const NOBLE: [u32; 6] = [2, 10, 18, 36, 54, 86];
+
+/// The shortest bonds an element makes with hydrogen, with itself and with oxygen, as
+/// `(kind, length in Bohr)`. A length is the measured diatomic one where [`HOMONUCLEAR`],
+/// [`OXIDE`] and [`HYDRIDE`] have the element and otherwise the sum of the covalent radii (the
+/// element's own twice, or with hydrogen 0.31 or oxygen 0.66 Angstrom); the homonuclear bond
+/// of a noble gas is left out. Empty past Z = 96.
+pub fn bonds(atomic_number: u32) -> Vec<(&'static str, f64)> {
+    let Some(radius) = usize::try_from(atomic_number)
+        .ok()
+        .and_then(|z| z.checked_sub(1))
+        .and_then(|i| COVALENT_RADII.get(i))
+    else {
+        return Vec::new();
+    };
+    let pick = |table: &[(u32, f64)], sum: f64| {
+        table
+            .iter()
+            .find(|(z, _)| *z == atomic_number)
+            .map_or(sum, |(_, length)| *length)
+            * BOHR
+    };
+    let mut list = vec![("hydride", pick(&HYDRIDE, radius + COVALENT_RADII[0]))];
+    if !NOBLE.contains(&atomic_number) {
+        list.push(("homonuclear", pick(&HOMONUCLEAR, 2. * radius)));
+    }
+    list.push(("oxide", pick(&OXIDE, radius + COVALENT_RADII[7])));
+    list
+}
+
+/// The widest sphere against the shortest of the element's [`bonds`]: `Some((widest, bond))`
+/// (Bohr) when a bonded neighbor's nucleus lies inside the sphere.
 pub fn sphere_against_bond(dataset: &PawDataset) -> Option<(f64, f64)> {
-    let bond = shortest_bond(dataset.atomic_number)?;
+    let bond = bonds(dataset.atomic_number)
+        .into_iter()
+        .map(|(_, length)| length)
+        .reduce(f64::min)?;
     sphere_reach(dataset, bond).map(|widest| (widest, bond))
 }
 

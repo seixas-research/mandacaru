@@ -41,8 +41,8 @@ use self::{
     intruding::{failed_acceptance, intruding_s_miss},
     reference::{AeLogs, AllElectron},
     scattering::{
-        scattering_errors, unprojected_errors, PHASE_TOLERANCE, RESONANCE_TOLERANCE,
-        UNPROJECTED_TOLERANCE,
+        high_energy_errors, scattering_errors, unprojected_errors, PHASE_TOLERANCE,
+        RESONANCE_TOLERANCE, UNPROJECTED_TOLERANCE,
     },
     view::{Key, Smooth},
 };
@@ -101,6 +101,9 @@ pub struct Diagnosis {
     pub ghosts: BTreeMap<usize, f64>,
     /// `(near, far)` phase errors (rad) of every channel.
     pub phases: BTreeMap<Key, [f64; 2]>,
+    /// The largest phase error (rad) of every `j`-averaged channel from its first reference up
+    /// to [`scattering::HIGH_ENERGY`] (G4-3); filled by [`Diagnosis::run`], not by the search.
+    pub high_phases: BTreeMap<usize, f64>,
     /// Phase error (rad) of every angular momentum without projectors.
     pub unprojected: BTreeMap<usize, f64>,
     /// The intruding-1s miss; `None` for a dataset without an s channel.
@@ -137,6 +140,7 @@ impl Diagnosis {
         Ok(Self {
             ghosts: ghost_errors(ctx, smooth, Some(ae))?,
             phases: scattering_errors(ctx, smooth, ae, cache)?,
+            high_phases: high_energy_errors(ctx, smooth, ae, cache)?,
             unprojected: unprojected_errors(ctx, smooth, ae, cache)?,
             s_miss,
             missing: missing_states(ctx, smooth)?,

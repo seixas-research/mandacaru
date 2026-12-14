@@ -101,6 +101,17 @@ whether a force exists ([below](#active-space-dlpno-force)).
 
 Omitting `active_space` keeps every orbital.
 
+The space is chosen where the Hamiltonian is built, from a geometry, or among the
+orbitals of a supplied model: `native_model=` with `active_space={"frozen": ..., "orbitals": ...}`
+(counts or index lists, as for a geometry) restricts the model to those of its own orbitals and
+folds the frozen core into its one-body part and its constant; the model given is not changed.
+A selection that reads a reference (`method="mp2"`, `threshold`, `correlating_pairs`,
+`frozen="auto"`) needs a geometry and raises for a model. A cached qubit Hamiltonian
+(`load_hamiltonian=`) and a supplied operator (`hamiltonian=`) hold terms, not orbital
+integrals, so `active_space` beside either raises `ValueError`: save one cache per space
+instead. `calc.set(active_space=...)` applies the new space and resets the results, as
+ASE's `set` does, and a refused value leaves the calculator as it was.
+
 ```python
 from ase.build import molecule
 from mandacaru import Mandacaru

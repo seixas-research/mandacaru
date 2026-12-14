@@ -43,6 +43,8 @@ pub struct Overrides {
     pub r_max: Option<f64>,
     pub nlcc: Option<Nlcc>,
     pub extra_l: Option<usize>,
+    pub extra_anchor: Option<f64>,
+    pub third_reference: Option<f64>,
     pub frozen_subshells: Option<Vec<Subshell>>,
     pub semicore_subshells: Option<Vec<Subshell>>,
     pub reference_configuration: Option<Vec<(Subshell, f64)>>,
@@ -92,6 +94,12 @@ impl Overrides {
         if let Some(radius) = self.r_cut_local {
             recipe.local_radius = Some(radius);
         }
+        if let Some(energy) = self.extra_anchor {
+            recipe.extra_anchor = Some(energy);
+        }
+        if let Some(energy) = self.third_reference {
+            recipe.third_reference = Some(energy);
+        }
     }
 }
 
@@ -112,7 +120,22 @@ pub fn resolve(
         )));
     }
     let mut recipe = match family {
-        Family::PawLcao => Recipe::for_dataset(symbol, functional, treatment)?,
+        Family::PawLcao => {
+            let mut recipe = Recipe::for_dataset(symbol, functional, treatment)?;
+            // The empty d channel of the PAW-LCAO files of the sp elements. It is the route that
+            // builds the library's files (`paw_build`, `generate_paw`) that carries it, not the
+            // policy table: the datasets the tests generate in-process with
+            // `Recipe::for_dataset` stay as they were, as do their run times (an extra projector
+            // channel makes the carbon core-hole graphene test three times slower).
+            // A caller who names `extra_l` chooses the channels of the file himself.
+            if let Some(energy) = super::tables_elements::empty_d_anchor(symbol)
+                .filter(|_| overrides.extra_l.is_none())
+            {
+                recipe.highest_channel = recipe.highest_channel.max(Some(2));
+                recipe.extra_anchor = Some(energy);
+            }
+            recipe
+        }
         Family::UpawLcao => Recipe::upaw(symbol, functional, treatment)?,
     };
     let named = overrides.pinned();

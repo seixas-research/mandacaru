@@ -155,6 +155,15 @@ impl<T: Scalar> SharedProblem<'_, '_, T> {
                     message: outcome.message.clone(),
                     num_parameters: parameters.len(),
                 });
+                ctx.report(|| {
+                    mandacaru_math::progress::Progress::new("growth")
+                        .count("iteration", iterations.len())
+                        .energy("energy", outcome.energy.report())
+                        .number("gradient_ha", largest.report())
+                        .count("optimizer_steps", outcome.steps)
+                        .count("pool_index", selected)
+                        .text("operator", problem.pool[selected].label.clone())
+                });
                 history.extend(outcome.history);
             }
             let last = last.ok_or_else(|| invalid("the growth loop ended without a state"))?;

@@ -6,6 +6,9 @@ use nalgebra::{Matrix3, Vector3};
 pub struct RadialSource {
     pub knots: Buffer<f64>,
     pub values: Buffer<f64>,
+    /// The kinetic-energy density of the core a version 4 record stores, on `knots`; sampled in
+    /// place of the von Weizsaecker form of `values` when kinetic densities are asked for.
+    pub kinetic: Option<Buffer<f64>>,
     pub centers: Buffer<[f64; 3]>,
 }
 pub fn sample_many(
@@ -17,15 +20,24 @@ pub fn sample_many(
     ctx.run(|| {
         let mut total = ctx.allocate::<f64>(grid.index.points())?;
         for source in sources {
-            let profile = Cubic::new(
-                ctx,
-                ctx.copy_slice(source.knots.as_slice())?,
-                ctx.copy_slice(source.values.as_slice())?,
-            )?;
-            let profile = if kinetic {
-                core_kinetic(ctx, &profile)?
-            } else {
-                profile
+            let profile = match (&source.kinetic, kinetic) {
+                (Some(stored), true) => Cubic::new(
+                    ctx,
+                    ctx.copy_slice(source.knots.as_slice())?,
+                    ctx.copy_slice(stored.as_slice())?,
+                )?,
+                (_, kinetic) => {
+                    let density = Cubic::new(
+                        ctx,
+                        ctx.copy_slice(source.knots.as_slice())?,
+                        ctx.copy_slice(source.values.as_slice())?,
+                    )?;
+                    if kinetic {
+                        core_kinetic(ctx, &density)?
+                    } else {
+                        density
+                    }
+                }
             };
             let field = place(ctx, grid, &profile, source.centers.as_slice())?;
             for (to, from) in total.as_mut_slice().iter_mut().zip(field.as_slice()) {

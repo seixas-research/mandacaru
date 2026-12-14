@@ -9,7 +9,7 @@ description = "Snapshots and the top of the engine; the integration tests of eve
 
 [dependencies]
 mandacaru-math.workspace = true
-mandacaru-transport.workspace = true
+mandacaru-communications.workspace = true
 mandacaru-algebra.workspace = true
 mandacaru-parquet.workspace = true
 mandacaru-models.workspace = true
@@ -29,7 +29,7 @@ rayon.workspace = true
 [features]
 # Builds the MPI parity program (`examples/mpi_parity`) over the MPI backend of the transport
 # crate. Off by default; the wheel build never enables it.
-mpi = ["mandacaru-transport/mpi"]
+mpi = ["mandacaru-communications/mpi"]
 
 [[bench]]
 name = "vasqa_bench"

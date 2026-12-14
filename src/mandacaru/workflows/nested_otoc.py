@@ -180,8 +180,8 @@ class NestedOTOC:
         k = _positive_integer(otoc_order, "otoc_order")
         psi = _state_vector(initial_state, self._evolution.n_qubits,
                             precision=self.precision)
-        state, (real, imag), measured, eigenvalue = self._evolution._native.nested_otoc(
-            self._b._native, self._m._native,
+        state, (real, imag), measured, eigenvalue = self._evolution._handle.nested_otoc(
+            self._b._handle, self._m._handle,
             np.ascontiguousarray(psi, dtype=self._evolution._dtype), time, steps, k,
             _EIGENSTATE_TOLERANCE[self.precision])
         return NestedOTOCResult(state, complex(real, imag), measured, eigenvalue, time, k)
@@ -209,8 +209,8 @@ class NestedOTOC:
             raise ValueError("window must be 'hann' or 'none'")
         psi = _state_vector(initial_state, self._evolution.n_qubits,
                             precision=self.precision)
-        raw = self._evolution._native.nested_otoc_spectrum(
-            self._b._native, self._m._native, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
+        raw = self._evolution._handle.nested_otoc_spectrum(
+            self._b._handle, self._m._handle, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
             dt, n, steps, k, _EIGENSTATE_TOLERANCE[self.precision], window)
         return OTOCSpectrum(raw["energies"], raw["amplitudes"], raw["correlation"], raw["times"], dt, window, k, raw["intensities"], float(raw["resolution"]), float(raw["nyquist"]))
 

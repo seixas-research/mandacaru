@@ -77,7 +77,8 @@ fn the_rotation_of_a_large_register_on_the_device_agrees_with_the_host() {
     };
     let (device, host) = (run(&on), run(&off));
     assert!(
-        on.device_report().contains("1 rotations"),
+        on.device_report()
+            .contains("1 rotations, 0 overlaps on the device"),
         "{}",
         on.device_report()
     );
@@ -99,7 +100,7 @@ fn the_overlap_of_a_large_register_on_the_device_agrees_with_the_host() {
         return;
     }
     let off = context(false);
-    let n = 21;
+    let n = 22;
     let generator = Operator::new(&on, n, &strings(n)).unwrap();
     let x = generator.single_mask().unwrap();
     let (bra, ket) = (register(n, 11), register(n, 13));
@@ -109,12 +110,77 @@ fn the_overlap_of_a_large_register_on_the_device_agrees_with_the_host() {
     };
     let (device, host) = (run(&on), run(&off));
     assert!(
-        on.device_report().contains("1 overlaps"),
+        on.device_report().contains("1 overlaps on the device"),
         "{}",
         on.device_report()
     );
     println!("overlap of 2^{n}: device {device}, host {host}");
     assert!((device - host).norm() < 1e-4, "{device} against {host}");
+}
+
+#[test]
+fn a_budget_that_cannot_stage_a_register_above_the_floor_runs_on_the_host_and_is_counted() {
+    if context(true).device().is_none() {
+        return;
+    }
+    // The basis of `n` qubits holds 8 bytes a row; the device stages a register once more. A
+    // budget of the basis and a quarter of a register leaves no room for the copy: the host does
+    // the same calculation, and the run log counts it as work the device could not take.
+    let small = |n: usize| Context::new(Some(4), (8usize << n) + (2usize << n)).unwrap();
+    let off = context(false);
+    let n = 19;
+    let ctx = small(n);
+    let generator = Operator::new(&ctx, n, &strings(n)).unwrap();
+    let x = generator.single_mask().unwrap();
+    let basis = Basis::register(&ctx, n).unwrap();
+    let start = register(n, 7);
+    let mut row = start.clone();
+    let mut scratch = vec![Complex32::default(); row.len()];
+    generator.rotate_pairs(&basis, x, LINEAR, QUADRATIC, &mut row, &mut scratch);
+    let report = ctx.device_report();
+    assert!(
+        report.contains("0 rotations, 0 overlaps on the device"),
+        "{report}"
+    );
+    assert!(report.ends_with("1 rotations, 0 overlaps"), "{report}");
+    let reference = {
+        let basis = Basis::register(&off, n).unwrap();
+        let mut row = start.clone();
+        generator.rotate_pairs(&basis, x, LINEAR, QUADRATIC, &mut row, &mut scratch);
+        row
+    };
+    assert_eq!(row, reference, "the host ran the same rotation");
+    // The overlap of 2^22 amplitudes, above its own floor, takes the same route.
+    let n = 22;
+    let ctx = small(n);
+    let generator = Operator::new(&ctx, n, &strings(n)).unwrap();
+    let x = generator.single_mask().unwrap();
+    let basis = Basis::register(&ctx, n).unwrap();
+    let (bra, ket) = (register(n, 11), register(n, 13));
+    let got = generator.overlap_single(&basis, x, &bra, &ket);
+    let report = ctx.device_report();
+    assert!(
+        report.contains("0 rotations, 0 overlaps on the device"),
+        "{report}"
+    );
+    assert!(report.ends_with("0 rotations, 1 overlaps"), "{report}");
+    let exact = generator.overlap_single(&Basis::register(&off, n).unwrap(), x, &bra, &ket);
+    assert_eq!(got, exact);
+    // Below the break-even the host's run is counted apart.
+    let n = 16;
+    let ctx = small(n);
+    let generator = Operator::new(&ctx, n, &strings(n)).unwrap();
+    let x = generator.single_mask().unwrap();
+    let basis = Basis::register(&ctx, n).unwrap();
+    let mut row = register(n, 7);
+    let mut scratch = vec![Complex32::default(); row.len()];
+    generator.rotate_pairs(&basis, x, LINEAR, QUADRATIC, &mut row, &mut scratch);
+    assert!(
+        ctx.device_report()
+            .contains("1 rotations, 0 overlaps; on the host, above"),
+        "{}",
+        ctx.device_report()
+    );
 }
 
 /// Wall seconds of `work`, the best of `repeats`.

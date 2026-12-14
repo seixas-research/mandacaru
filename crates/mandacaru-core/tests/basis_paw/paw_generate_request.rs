@@ -1,6 +1,7 @@
 //! What a caller names of a generation (`paw::generate::request`): the tables answer for
 //! everything unnamed, a named choice is pinned for the search whatever its value, the family
-//! picks the recipe, and an unknown functional or treatment raises.
+//! picks the recipe, and an unknown functional or treatment raises. Boron stands for an element
+//! the generating route adds nothing to (the sp elements' empty d channel is added there).
 use mandacaru_models::relativity::Treatment;
 use mandacaru_paw::record::Family;
 use mandacaru_paw::{
@@ -12,10 +13,10 @@ use std::collections::BTreeMap;
 #[test]
 fn nothing_named_is_the_table() {
     let (recipe, pinned) =
-        resolve("O", Family::PawLcao, "lda", "scalar", Overrides::default()).unwrap();
+        resolve("B", Family::PawLcao, "lda", "scalar", Overrides::default()).unwrap();
     assert_eq!(
         recipe,
-        Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap()
+        Recipe::for_dataset("B", "lda", Treatment::Scalar).unwrap()
     );
     assert!(
         !pinned.any(),
@@ -35,12 +36,12 @@ fn nothing_named_is_the_table() {
 
 #[test]
 fn a_named_choice_is_applied_and_pinned_even_when_it_equals_the_table() {
-    let table = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
+    let table = Recipe::for_dataset("B", "lda", Treatment::Scalar).unwrap();
     let named = Overrides {
         local_shift: Some(table.local_shift),
         ..Overrides::default()
     };
-    let (recipe, pinned) = resolve("O", Family::PawLcao, "lda", "scalar", named).unwrap();
+    let (recipe, pinned) = resolve("B", Family::PawLcao, "lda", "scalar", named).unwrap();
     assert_eq!(recipe, table);
     assert!(pinned.local_shift, "the caller named it");
     assert!(!pinned.r_cut && !pinned.r_cut_local);
@@ -54,7 +55,7 @@ fn a_named_choice_is_applied_and_pinned_even_when_it_equals_the_table() {
         extra_l: Some(1),
         ..Overrides::default()
     };
-    let (recipe, pinned) = resolve("O", Family::PawLcao, "lda", "scalar", many).unwrap();
+    let (recipe, pinned) = resolve("B", Family::PawLcao, "lda", "scalar", many).unwrap();
     assert_eq!(recipe.local_radius, Some(1.1));
     assert_eq!(recipe.local_shift, -3.0);
     assert_eq!(

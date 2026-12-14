@@ -4,8 +4,10 @@ use super::*;
 pub struct PyIntegrals {
     pub inner: Arc<MolecularIntegrals>,
     /// TEMPORARY (the float32 bridge): the float32 integrals `inner` was widened from. A
-    /// float32 molecule runs its Hartree-Fock SCF on these in float32 and hands the state to the
-    /// consumers widened, until every consumer takes the generic scalar.
+    /// float32 molecule runs its SCF on these in float32; the response, excited state and
+    /// real-time propagation (collinear and spinor) run on them too ([`PyMeanField::narrow`]),
+    /// and the state is handed widened to the other consumers until every consumer takes the
+    /// generic scalar.
     pub narrow: Option<Arc<MolecularIntegrals<f32>>>,
 }
 
@@ -33,18 +35,35 @@ impl PyIntegrals {
     }
     /// The excited state `target` picks of a converged `reference`, with the reference: an
     /// unconverged SCF is reported as such by the caller, not as a response error.
+    /// A float32 molecule's state (`narrow`) picks its excited state in float32.
     fn excited(
         &self,
         reference: MeanField,
+        narrow: &Narrow,
         target: Option<&PyExcitedStateTarget>,
     ) -> mandacaru_math::Result<(MeanField, Option<Arc<Excited>>)> {
-        let excited = match target.filter(|_| reference.converged) {
-            Some(target) => Some(Arc::new(target.solve(&self.inner, &reference)?)),
-            None => None,
+        let excited = match (target.filter(|_| reference.converged), narrow) {
+            (Some(target), Some((integrals, state))) => {
+                Some(Arc::new(target.solve_narrow(integrals, state)?))
+            }
+            (Some(target), _) => Some(Arc::new(target.solve(&self.inner, &reference)?)),
+            (None, _) => None,
         };
         Ok((reference, excited))
     }
+    /// A float32 molecule's `state` widened for the consumers that are not generic in the
+    /// scalar yet, and kept as it is, with these float32 integrals, for those that are.
+    fn widened_keeping(
+        &self,
+        narrow: &Arc<MolecularIntegrals<f32>>,
+        state: MeanField<f32>,
+    ) -> mandacaru_math::Result<(MeanField, Narrow)> {
+        let wide = state.widened(&self.inner.context)?;
+        Ok((wide, Some((narrow.clone(), Arc::new(state)))))
+    }
 }
+/// A float32 molecule's state and the integrals it ran on ([`PyMeanField::narrow`]).
+type Narrow = Option<(Arc<MolecularIntegrals<f32>>, Arc<MeanField<f32>>)>;
 #[pymethods]
 impl PyIntegrals {
     fn at_geometry(&self, py: Python<'_>, geometry: &crate::PyGeometry) -> PyResult<Self> {
@@ -183,7 +202,7 @@ impl PyIntegrals {
     }
     /// Hartree-Fock (`"rhf"`, `"uhf"` or `"ghf"`); `excited_state` (from
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
-    /// a converged collinear reference. `symmetrize` projects the density onto the molecule's
+    /// a converged reference, collinear or two-component (`"ghf"`). `symmetrize` projects the density onto the molecule's
     /// point group at every iteration (`rhf` and `uhf`; `ghf` refuses it).
     #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None))]
     #[allow(clippy::too_many_arguments)]
@@ -239,7 +258,7 @@ impl PyIntegrals {
         }
         // A float32 molecule runs its SCF in float32 (the state is widened for the consumers
         // that are not generic in the scalar yet); a float64 one runs as it is.
-        let (inner, excited) = py
+        let (inner, excited, narrow) = py
             .detach(|| -> mandacaru_math::Result<_> {
                 let request = HartreeFock {
                     method,
@@ -251,17 +270,19 @@ impl PyIntegrals {
                     schedule: &schedule,
                     distributed,
                 };
-                let inner = match &self.narrow {
-                    Some(narrow) => request.run(narrow)?.widened(&self.inner.context)?,
-                    None => request.run(&self.inner)?,
+                let (inner, narrow) = match &self.narrow {
+                    Some(narrow) => self.widened_keeping(narrow, request.run(narrow)?)?,
+                    None => (request.run(&self.inner)?, None),
                 };
-                self.excited(inner, target)
+                let (inner, excited) = self.excited(inner, &narrow, target)?;
+                Ok((inner, excited, narrow))
             })
             .map_err(error)?;
         Ok(PyMeanField {
             inner: Arc::new(inner),
             integrals: self.inner.clone(),
             excited,
+            narrow,
         })
     }
     /// Kohn-Sham DFT; `excited_state` (from `excited_state_options`) adds the energy and
@@ -292,37 +313,44 @@ impl PyIntegrals {
             symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
+        let (inner, excited, narrow) = py
             .detach(|| -> mandacaru_math::Result<_> {
                 // A float32 molecule runs the Kohn-Sham driver in float32 (the state is widened
-                // for the consumers that are not generic in the scalar yet).
-                let inner = match &self.narrow {
-                    Some(narrow) => narrow
-                        .kohn_sham_smeared(
+                // for the consumers that are not generic in the scalar yet, and kept for those
+                // that are).
+                let (inner, narrow) = match &self.narrow {
+                    Some(narrow) => self.widened_keeping(
+                        narrow,
+                        narrow.kohn_sham_smeared(
                             functional,
                             num_particles,
                             unrestricted,
                             &options,
                             smearing,
                             width,
-                        )?
-                        .widened(&self.inner.context)?,
-                    None => self.inner.kohn_sham_smeared(
-                        functional,
-                        num_particles,
-                        unrestricted,
-                        &options,
-                        smearing,
-                        width,
+                        )?,
                     )?,
+                    None => (
+                        self.inner.kohn_sham_smeared(
+                            functional,
+                            num_particles,
+                            unrestricted,
+                            &options,
+                            smearing,
+                            width,
+                        )?,
+                        None,
+                    ),
                 };
-                self.excited(inner, target)
+                let (inner, excited) = self.excited(inner, &narrow, target)?;
+                Ok((inner, excited, narrow))
             })
             .map_err(error)?;
         Ok(PyMeanField {
             inner: Arc::new(inner),
             integrals: self.inner.clone(),
             excited,
+            narrow,
         })
     }
 
@@ -381,36 +409,45 @@ impl PyIntegrals {
             symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
+        let (inner, excited, narrow) = py
             .detach(|| -> mandacaru_math::Result<_> {
-                // A float32 molecule runs the spinor driver in float32 (the state is widened for
-                // the consumers that are not generic in the scalar yet).
+                // A float32 molecule runs the spinor driver in float32 and keeps its state for
+                // the consumers generic in the scalar (it is widened for the others).
                 let scheme = smearing
                     .map(mandacaru_math::smearing::Smearing::parse)
                     .transpose()?;
-                let inner = match (&self.narrow, scheme) {
-                    (Some(narrow), None) => narrow
-                        .spinor_kohn_sham(functional, electrons, &options)?
-                        .widened(&self.inner.context)?,
-                    (Some(narrow), Some(scheme)) => narrow
-                        .spinor_kohn_sham_with_smearing(
-                            functional, electrons, scheme, width, &options,
-                        )?
-                        .widened(&self.inner.context)?,
-                    (None, None) => self
-                        .inner
-                        .spinor_kohn_sham(functional, electrons, &options)?,
-                    (None, Some(scheme)) => self.inner.spinor_kohn_sham_with_smearing(
-                        functional, electrons, scheme, width, &options,
+                let (inner, narrow) = match (&self.narrow, scheme) {
+                    (Some(narrow), None) => self.widened_keeping(
+                        narrow,
+                        narrow.spinor_kohn_sham(functional, electrons, &options)?,
                     )?,
+                    (Some(narrow), Some(scheme)) => self.widened_keeping(
+                        narrow,
+                        narrow.spinor_kohn_sham_with_smearing(
+                            functional, electrons, scheme, width, &options,
+                        )?,
+                    )?,
+                    (None, None) => (
+                        self.inner
+                            .spinor_kohn_sham(functional, electrons, &options)?,
+                        None,
+                    ),
+                    (None, Some(scheme)) => (
+                        self.inner.spinor_kohn_sham_with_smearing(
+                            functional, electrons, scheme, width, &options,
+                        )?,
+                        None,
+                    ),
                 };
-                self.excited(inner, target)
+                let (inner, excited) = self.excited(inner, &narrow, target)?;
+                Ok((inner, excited, narrow))
             })
             .map_err(error)?;
         Ok(PyMeanField {
             inner: Arc::new(inner),
             integrals: self.inner.clone(),
             excited,
+            narrow,
         })
     }
     /// Spinor Kohn-Sham from a noncollinear start: one initial moment vector per atom (Bohr
@@ -443,23 +480,25 @@ impl PyIntegrals {
             symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
-        let (inner, excited) = py
+        let (inner, excited, narrow) = py
             .detach(|| -> mandacaru_math::Result<_> {
                 let scheme = smearing
                     .map(mandacaru_math::smearing::Smearing::parse)
                     .transpose()?;
-                let inner = match (&self.narrow, scheme) {
-                    (Some(narrow), None) => narrow
-                        .spinor_kohn_sham_noncollinear(
+                let (inner, narrow) = match (&self.narrow, scheme) {
+                    (Some(narrow), None) => self.widened_keeping(
+                        narrow,
+                        narrow.spinor_kohn_sham_noncollinear(
                             functional,
                             charge,
                             &moments,
                             n_electrons,
                             &options,
-                        )?
-                        .widened(&self.inner.context)?,
-                    (Some(narrow), Some(scheme)) => narrow
-                        .spinor_kohn_sham_noncollinear_with_smearing(
+                        )?,
+                    )?,
+                    (Some(narrow), Some(scheme)) => self.widened_keeping(
+                        narrow,
+                        narrow.spinor_kohn_sham_noncollinear_with_smearing(
                             functional,
                             charge,
                             &moments,
@@ -467,16 +506,19 @@ impl PyIntegrals {
                             scheme,
                             width,
                             &options,
-                        )?
-                        .widened(&self.inner.context)?,
-                    (None, None) => self.inner.spinor_kohn_sham_noncollinear(
-                        functional,
-                        charge,
-                        &moments,
-                        n_electrons,
-                        &options,
+                        )?,
                     )?,
-                    (None, Some(scheme)) => {
+                    (None, None) => (
+                        self.inner.spinor_kohn_sham_noncollinear(
+                            functional,
+                            charge,
+                            &moments,
+                            n_electrons,
+                            &options,
+                        )?,
+                        None,
+                    ),
+                    (None, Some(scheme)) => (
                         self.inner.spinor_kohn_sham_noncollinear_with_smearing(
                             functional,
                             charge,
@@ -485,16 +527,19 @@ impl PyIntegrals {
                             scheme,
                             width,
                             &options,
-                        )?
-                    }
+                        )?,
+                        None,
+                    ),
                 };
-                self.excited(inner, target)
+                let (inner, excited) = self.excited(inner, &narrow, target)?;
+                Ok((inner, excited, narrow))
             })
             .map_err(error)?;
         Ok(PyMeanField {
             inner: Arc::new(inner),
             integrals: self.inner.clone(),
             excited,
+            narrow,
         })
     }
 }

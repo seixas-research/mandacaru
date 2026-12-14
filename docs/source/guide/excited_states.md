@@ -615,25 +615,33 @@ for Kohn–Sham (LDA); larger systems were not measured.
 
 | Reference | `spin` |
 | --- | --- |
-| `method="dft"`, closed shell, `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"`, with or without `hubbard_u` | `"singlet"` or `"triplet"` |
+| `method="dft"`, closed shell, `xc="lda"`, `"pbe"`, `"r2scan"`, `"pbe+rvv10"`, `"r2scan+rvv10"` or `"hse06"`, with or without `hubbard_u` | `"singlet"` or `"triplet"` |
 | the same, open shell (an odd electron count, `spin=True` or `unrestricted=True`) | unset: the spin-conserving roots of both spins |
 | `method="rhf"` (CIS with `"tda"`, TDHF with `"casida"`) | `"singlet"` or `"triplet"` |
 | `method="uhf"` | unset |
-| `method="dft"` spinor Kohn-Sham (a spin-orbit dataset or noncollinear initial moments), `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, or `"r2scan+rvv10"`, with or without `hubbard_u` | unset |
+| `method="dft"` spinor Kohn-Sham (a spin-orbit dataset or noncollinear initial moments), `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"`, or `"hse06"` at a Kramers-unpolarized reference, with or without `hubbard_u` (`hse06` without it) | unset |
+| `method="ghf"`, two-component Hartree-Fock (CIS with `"tda"`, TDHF with `"casida"`) | unset |
 
-A spinor reference has an extra rule for its forces. A spinor `hse06` reference has roots but
-no excited-state force (it raises `NotImplementedError`), and two-component Hartree-Fock has
-roots but no `excited_state=` at all (`ValueError` at construction). A
-Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit coupling) has them for `lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10`, with `"tda"` or
-`"casida"`. A magnetized one (noncollinear initial moments, or an open-shell spinor state
-of a scalar dataset) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, or `"r2scan+rvv10"` and no spin-orbit dataset. Its
-forces with a spin-orbit dataset, and with a gradient functional at a fully polarized reference (no
-minority spin, such as H2+ with one electron), raise `NotImplementedError` by name when
-they are requested (the energy alone does not need the gradient; the fully polarized one
+A spinor reference has an extra rule for its forces. A
+Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit coupling) has them for `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, and `hse06`, with `"tda"` or
+`"casida"`. A magnetized one (noncollinear initial moments, or an open-shell spinor state,
+a spin-orbit dataset included) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, or `"r2scan+rvv10"`. Its
+forces with a gradient functional at a fully polarized reference (no
+minority spin, such as H2+ with one electron) raise `NotImplementedError` by name when
+they are requested (the energy alone does not need the gradient; the refusal
 advises `xc="lda"`). Where both spins flip (or the magnetization is
-noncollinear), `approximation="casida"` runs as the solve above, for the energy and,
-without a spin-orbit dataset, for the forces as for the other magnetized
-references, whatever the size of the basis.
+noncollinear), `approximation="casida"` runs as the solve above, for the energy and
+the forces as for the other magnetized
+references, whatever the size of the basis. Two-component Hartree-Fock (`method="ghf"`) has
+them with CIS (`"tda"`) and TDHF (`"casida"`), on a closed shell with or without spin-orbit
+coupling and on a magnetized reference from noncollinear initial moments.
+
+A one-electron reference on a spin-orbit dataset (H2+ on `lda-fr`) has an exact zero mode, the
+turn of its spinor into its Kramers partner. With `"tda"` a Kohn-Sham reference lists it as a
+root at zero (ask for the root above it), and so does two-component Hartree-Fock at
+`precision="float32"` (a root within the solve's tolerance of zero is a zero there); at float64
+two-component Hartree-Fock refuses it with `ValueError` ("a non-positive root": its rounding,
+-2e-16 Ha, falls below zero), and `"casida"` refuses it at either precision ("no real root").
 
 `hubbard_u` (Dudarev or Liechtenstein) does not change these rules: a spinor +U reference has
 its excited-state force wherever the same reference without +U has one, and the refusals above
@@ -661,8 +669,9 @@ the state-averaged energy and forces.
 - An all-electron basis: `NotImplementedError`; the gradient is the PAW-LCAO force
   contraction.
 - A crystal: `NotImplementedError`; a crystal's excitations are `get_excitations()`.
-- A collinear functional outside `lda`, `pbe`, `r2scan`, and `hse06` (collinear rVV10 pairings):
-  `NotImplementedError`. On a spinor reference, `hse06` raises `NotImplementedError` (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10` run).
+- A collinear functional outside `lda`, `pbe`, `r2scan`, the rVV10 pairings (`pbe+rvv10`,
+  `r2scan+rvv10`), and `hse06`: `NotImplementedError`. On a spinor reference, `hse06` runs at a Kramers-unpolarized
+  reference (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10` also at a magnetized one).
 - `spin` on an open-shell or spinor reference: `ValueError`.
 - Every request that `get_excitations` refuses, since the root comes from the same solve
   ([What raises](#excited-states-refusals)).
@@ -817,7 +826,7 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | An unstable restricted reference: a Casida root with `omega^2 < 0` | `ValueError` naming the spin and a spin-unrestricted reference; the call never returns an imaginary root or switches to `approximation="tda"` |
 | An unrestricted reference that is not the lowest of its symmetry (a non-positive Tamm-Dancoff root or an imaginary Casida root) | `ValueError` advising to converge another state, for example from other initial magnetic moments |
 | A solve that does not reach `tolerance` in `max_iterations` | `RuntimeError` |
-| `excited_state=` where the reference has none: an all-electron basis, a crystal, a collinear functional beyond `lda`, `pbe`, `r2scan`, and `hse06` (or `hse06` on a spinor reference), a root with a degenerate partner (not a spinor reference), the forces of a magnetized spinor reference with a spin-orbit dataset, or with a gradient functional at full polarization (no minority spin) | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf` and `uhf` ([`excited_state=`](#excited-states-surface)) |
+| `excited_state=` where the reference has none: an all-electron basis, a crystal, a collinear functional beyond `lda`, `pbe`, `r2scan`, the rVV10 pairings, and `hse06` (or `hse06` at a magnetized spinor reference), a root with a degenerate partner (not a spinor reference), the forces of a spinor reference with a gradient functional at full polarization (no minority spin) | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf`, `uhf` and `ghf` ([`excited_state=`](#excited-states-surface)) |
 
 ## The run log
 

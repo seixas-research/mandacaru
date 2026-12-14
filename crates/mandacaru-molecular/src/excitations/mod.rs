@@ -246,10 +246,8 @@ pub struct Excitations<R: MolecularReal = f64> {
     /// A spinor reference (a spin-orbit dataset or noncollinear moments): the complex moments,
     /// amplitudes and spinors. Then `transition_dipoles`, `transition_velocities`, `plus` and
     /// `minus` are empty, the one channel holds the spinor counts and energies (its real
-    /// `atomic_orbitals` empty) and the transitions are between spinors. `None` otherwise. The
-    /// spinor lane is `f64` (its kernels belong to the noncollinear models), so this is `None`
-    /// for every other precision.
-    pub spinor: Option<spinor::Spinors>,
+    /// `atomic_orbitals` empty) and the transitions are between spinors. `None` otherwise.
+    pub spinor: Option<spinor::Spinors<R>>,
 }
 impl<R: MolecularReal> Excitations<R> {
     fn amplitude(&self, root: usize, channel: usize) -> Result<(&DMatrix<R>, &Channel<R>)> {
@@ -358,10 +356,8 @@ impl<R: MolecularReal> Excitations<R> {
             } else {
                 particles.column(index)
             };
-            let round =
-                |z: &mandacaru_math::C64| Complex::new(R::constant(z.re), R::constant(z.im));
-            let alpha: Vec<Complex<R>> = col.rows(0, m).iter().map(round).collect();
-            let beta: Vec<Complex<R>> = col.rows(m, m).iter().map(round).collect();
+            let alpha: Vec<Complex<R>> = col.rows(0, m).iter().copied().collect();
+            let beta: Vec<Complex<R>> = col.rows(m, m).iter().copied().collect();
             let field = super::observables::sample_atomic_orbital(
                 integrals,
                 grid,
@@ -370,7 +366,7 @@ impl<R: MolecularReal> Excitations<R> {
                 component,
                 spin_component,
             )?;
-            return Ok((R::constant(weights[index]), field));
+            return Ok((weights[index], field));
         }
         let (weights, holes, particles) = self.natural_transition_orbitals(root, channel)?;
         if index >= weights.len() {
@@ -394,7 +390,7 @@ impl<R: MolecularReal> Excitations<R> {
     }
 }
 
-impl Excitations {
+impl<R: MolecularReal> Excitations<R> {
     /// The transition density of the spinor state `root` sampled on the isolated `grid`: the
     /// Pauli component `component` (0 the charge, 1 to 3 the magnetization along x, y, z) of the
     /// complex transition density `<0| psi+ sigma psi |n>`, as its real and imaginary parts
@@ -403,7 +399,7 @@ impl Excitations {
     /// root, real part plus `i` times the imaginary part).
     pub fn spinor_transition_field(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         root: usize,
         component: usize,
         grid: &mandacaru_math::SpatialGrid,
@@ -421,9 +417,9 @@ impl Excitations {
         let p = spinors.transition_density_matrix(root)?;
         let channel = mandacaru_models::noncollinear::component(&p, m, component);
         // The field `sum t_ab chi_a chi_b` sees the symmetric part of `t` only.
-        let part = |f: fn(&mandacaru_math::C64) -> f64| {
+        let part = |f: fn(&Complex<R>) -> R| {
             let t = channel.map(|z| f(&z));
-            (&t + t.transpose()) * 0.5
+            (&t + t.transpose()) * R::constant(0.5)
         };
         Ok([
             super::observables::sample_pairs(integrals, grid, &part(|z| z.re))?,
@@ -435,11 +431,7 @@ impl Excitations {
     pub fn spinor_natural_transition_orbitals(
         &self,
         root: usize,
-    ) -> Result<(
-        Vec<f64>,
-        DMatrix<mandacaru_math::C64>,
-        DMatrix<mandacaru_math::C64>,
-    )> {
+    ) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
         self.spinor
             .as_ref()
             .ok_or_else(|| invalid("this is not a spinor reference's excitations"))?
@@ -631,12 +623,19 @@ fn solve<R: MolecularReal, O: Operator<R>>(
                 ));
             }
             // A non-positive root of A is a lower state of this symmetry than the reference: the
-            // restricted reference is unstable (a stretched bond's triplet, for example).
-            if let Some((root, omega)) = roots
-                .values
-                .iter()
-                .enumerate()
-                .find(|(_, w)| **w <= R::ZERO)
+            // restricted reference is unstable (a stretched bond's triplet, for example). At
+            // float32 a root is known to its residual only (`tolerance`, an eigenvalue of a
+            // symmetric operator moves by at most its residual): one within it of zero is a zero
+            // of the operator, not a lower state. Measured: the Kramers turn of a one-electron
+            // spin-orbit reference (H2+ on `lda-fr`), 0.0 eV at float64, -4.7e-7 Ha at float32.
+            // float64 keeps the sign test, unchanged.
+            let lowest = if R::TOLERANCE_UNIT > R::ZERO {
+                -options.tolerance
+            } else {
+                R::ZERO
+            };
+            if let Some((root, omega)) =
+                roots.values.iter().enumerate().find(|(_, w)| **w <= lowest)
             {
                 return Err(invalid(format!(
                     "the {} Tamm-Dancoff problem has a non-positive root (root {root}, omega = \
@@ -767,16 +766,17 @@ fn check_request<R: MolecularReal>(
     Ok(())
 }
 
-/// The lowest `request.num_states` excitations of `reference` (completed to whole multiplets):
-/// spin-adapted for a closed-shell (restricted) reference, spin-conserving for an unrestricted
-/// one, two-component for a spinor Kohn-Sham reference ([`Excitations::spinor`]).
-pub fn excitations(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
+/// The lowest `request.num_states` excitations of `reference` (completed to whole multiplets) in
+/// the precision `R` of its integrals: spin-adapted for a closed-shell (restricted) reference,
+/// spin-conserving for an unrestricted one (or a fractional-occupation ensemble of either),
+/// two-component for a spinor Kohn-Sham reference ([`Excitations::spinor`]).
+pub fn excitations<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
     request: &Request,
-) -> Result<Excitations> {
+) -> Result<Excitations<R>> {
+    check_request(integrals, reference, request)?;
     if reference.method == SpinRep::Spinor {
-        check_request(integrals, reference, request)?;
         return integrals.context.run(|| {
             if reference.is_ensemble() {
                 ensemble::spinor_excitations(integrals, reference, request)
@@ -784,50 +784,6 @@ pub fn excitations(
                 spinor::spinor_excitations(integrals, reference, request)
             }
         });
-    }
-    excitations_in(integrals, reference, request)
-}
-
-/// The excitations of a reference of any scalar: [`excitations_in`], except that a spinor
-/// reference runs the float64 spinor lane ([`excitations`]; its kernels belong to the
-/// noncollinear models) and a spinor reference of another precision is refused by name.
-pub fn excitations_of<R: MolecularReal>(
-    integrals: &MolecularIntegrals<R>,
-    reference: &MeanField<R>,
-    request: &Request,
-) -> Result<Excitations<R>> {
-    if reference.method == SpinRep::Spinor {
-        if let (Some(integrals), Some(reference)) = (
-            (integrals as &dyn std::any::Any).downcast_ref::<MolecularIntegrals<f64>>(),
-            (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
-        ) {
-            let found = excitations(integrals, reference, request)?;
-            if let Ok(found) =
-                (Box::new(found) as Box<dyn std::any::Any>).downcast::<Excitations<R>>()
-            {
-                return Ok(*found);
-            }
-        }
-    }
-    excitations_in(integrals, reference, request)
-}
-
-/// The excitations of a collinear `reference` (closed-shell, unrestricted, or a fractional-
-/// occupation ensemble of either) in the precision `R` of its integrals. A spinor reference
-/// raises: its noncollinear kernels are not yet generic in the precision, so it runs through
-/// [`excitations`] alone.
-pub fn excitations_in<R: MolecularReal>(
-    integrals: &MolecularIntegrals<R>,
-    reference: &MeanField<R>,
-    request: &Request,
-) -> Result<Excitations<R>> {
-    check_request(integrals, reference, request)?;
-    if reference.method == SpinRep::Spinor {
-        return Err(mandacaru_math::Error::Unsupported(
-            "a spinor reference's excitations run through `excitations`, in float64: the \
-             noncollinear kernels are not yet generic in the precision"
-                .into(),
-        ));
     }
     integrals.context.run(|| {
         if reference.is_ensemble() {

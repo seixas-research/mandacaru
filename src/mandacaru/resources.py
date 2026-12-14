@@ -9,7 +9,8 @@ Two options configure a calculation's native context, each with one parser here:
   (``MANDACARU_NUM_THREADS``, ``OMP_NUM_THREADS``, then the hardware per rank) spread by the engine
   over the k-point tasks of each region, with the bits of any explicit layout.
 * ``resources`` -- the memory budget (``memory_limit_bytes``), the size from which bulk arrays
-  live on disk (``disk_offload_bytes``) and the scratch parent (``scratch_dir``).
+  live on disk (``disk_offload_bytes``), the scratch parent (``scratch_dir``) and whether the
+  float32 kernels may run on the system's Metal device (``device``, default ``True``).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from . import _native
 #: The levels of ``parallelization``, outermost first.
 PARALLEL_LEVELS = ("kpts", "bands", "threads")
 #: The keys of ``resources``.
-RESOURCE_KEYS = ("memory_limit_bytes", "disk_offload_bytes", "scratch_dir")
+RESOURCE_KEYS = ("memory_limit_bytes", "disk_offload_bytes", "scratch_dir", "device")
 
 
 def parse_parallelization(value, *, levels=PARALLEL_LEVELS, owner="parallelization"):
@@ -82,6 +83,8 @@ def parse_resources(value, *, owner="resources", takes_layout=True):
             "disk_offload_bytes must be a nonnegative integer number of bytes "
             f"(0 writes every bulk array to disk), got {disk!r}"
         )
+    if "device" in settings and type(settings["device"]) is not bool:
+        raise TypeError(f"device must be True or False, got {settings['device']!r}")
     if settings.get("scratch_dir") is not None:
         settings["scratch_dir"] = str(Path(settings["scratch_dir"]).absolute())
     return settings

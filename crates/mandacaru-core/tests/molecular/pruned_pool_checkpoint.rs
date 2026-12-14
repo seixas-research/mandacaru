@@ -78,3 +78,67 @@ fn a_checkpoint_written_on_another_pool_is_refused_by_name() {
     }
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn a_chain_on_the_pruned_pool_resumes_with_a_larger_step_limit_and_refuses_the_rest_by_name() {
+    // The chain's identity is its pool, replicas, position temperature and schedule; the step
+    // limit is not part of it (a chain stopped at its limit continues with a larger one, as a
+    // loop checkpoint does with `max_iterations`), and a limit below the chain's step is
+    // refused by name.
+    use mandacaru_quantum::search::vasqa::SearchOptions;
+    let (a, b, c) = (1.3, 0.8, 1.0);
+    let (ctx, points) = hydrogens(&[[a, 0., -b], [-a, 0., -b], [0., 0., c]]);
+    {
+        let (pruned, whole, _) = bent_h3_problems(&ctx, &points, "an excited-state method");
+        assert!(pruned.pool.len() < whole.pool.len());
+        let options = SearchOptions {
+            max_steps: 2,
+            max_length: 3,
+            temperatures: [0.01, 0.01],
+            seed: 5,
+            ..Default::default()
+        };
+        let written = pruned.search(&options, &[], &[]).unwrap();
+        assert_eq!(written.checkpoint.step, 2);
+        let longer = SearchOptions {
+            max_steps: 3,
+            ..options.clone()
+        };
+        let resumed = pruned
+            .resume_search(&longer, &written.checkpoint, None, None)
+            .unwrap();
+        assert_eq!(resumed.checkpoint.step, 3);
+        assert!(resumed.steps.len() < written.steps.len() + 3);
+        let shorter = SearchOptions {
+            max_steps: 1,
+            ..options.clone()
+        };
+        let error = pruned
+            .resume_search(&shorter, &written.checkpoint, None, None)
+            .err()
+            .expect("a limit below the chain's step")
+            .to_string();
+        assert!(error.contains("already exceeds max_steps"), "{error}");
+        let hotter = SearchOptions {
+            position_temperature: longer.position_temperature * 2.,
+            ..longer.clone()
+        };
+        let error = pruned
+            .resume_search(&hotter, &written.checkpoint, None, None)
+            .err()
+            .expect("another position temperature")
+            .to_string();
+        assert!(error.contains("position temperature"), "{error}");
+        // The chain of the pruned pool is not the whole pool's.
+        let error = whole
+            .resume_search(&longer, &written.checkpoint, None, None)
+            .err()
+            .expect("another pool")
+            .to_string();
+        assert!(
+            error.contains("search checkpoint pool differs from the problem's"),
+            "{error}"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}

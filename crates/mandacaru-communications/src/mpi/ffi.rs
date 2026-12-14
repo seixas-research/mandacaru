@@ -63,23 +63,23 @@ pub struct Status {
 const _: () = {
     assert!(
         std::mem::size_of::<Status>() == STATUS_SIZE,
-        "mandacaru-transport: the Rust MPI_Status declaration differs in size from the \
+        "mandacaru-communications: the Rust MPI_Status declaration differs in size from the \
          MPI_Status of the linked Open MPI (ffi.rs against the build probe)"
     );
     assert!(
         std::mem::offset_of!(Status, source) == STATUS_SOURCE_OFFSET
             && std::mem::offset_of!(Status, tag) == STATUS_TAG_OFFSET
             && std::mem::offset_of!(Status, error) == STATUS_ERROR_OFFSET,
-        "mandacaru-transport: the fields of the Rust MPI_Status declaration are not where the \
+        "mandacaru-communications: the fields of the Rust MPI_Status declaration are not where the \
          linked Open MPI has MPI_SOURCE, MPI_TAG and MPI_ERROR (ffi.rs against the build probe)"
     );
     assert!(
         std::mem::size_of::<f64>() == DOUBLE_SIZE,
-        "mandacaru-transport: the C double of the linked Open MPI is not an f64"
+        "mandacaru-communications: the C double of the linked Open MPI is not an f64"
     );
     assert!(
         std::mem::size_of::<f32>() == FLOAT_SIZE,
-        "mandacaru-transport: the C float of the linked Open MPI is not an f32"
+        "mandacaru-communications: the C float of the linked Open MPI is not an f32"
     );
 };
 

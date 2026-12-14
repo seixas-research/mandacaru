@@ -67,10 +67,10 @@ fn malformed_datasets_are_refused_with_the_reason() {
             "not on its 4125-point radial grid",
         ),
         (
-            "version 4",
+            "version 5",
             hydrogen.clone(),
-            Box::new(|_, _, p| p["version"] = json!(4)),
-            "newer than this build (3)",
+            Box::new(|_, _, p| p["version"] = json!(5)),
+            "newer than this build (4)",
         ),
         (
             "version missing",

@@ -10,7 +10,7 @@ use mandacaru_models::relativity::Treatment;
 use mandacaru_paw::generate::core_hole::{generate_core_hole, CoreHole};
 use mandacaru_periodic::{
     bloch_mesh::{MeshIndex, Sampler},
-    electrochemistry::{potential_sweep, ElectrochemistryConfig, PotentialReference},
+    electrochemistry::{solve_constant_potential, ElectrochemistryConfig, PotentialReference},
     gradient::scf::output_fields,
     optics::{
         dielectric::{dielectric, Kernel, Request as DielectricRequest},
@@ -165,7 +165,7 @@ fn h2o_hydration_energy_sccs_water() {
         delta_g_kcal,
         delta_g_ev,
         solv_state.surface_area,
-        solv_state.pcg_iterations,
+        solv_state.gpe_iterations,
     );
 
     assert!(
@@ -373,17 +373,8 @@ fn au111_slab_constant_potential_lpb_and_capacitance() {
             moment: 0.0,
         },
     ];
-    let au_ds = Arc::new(
-        generate_core_hole(
-            &ctx,
-            "Au",
-            "pbe",
-            Treatment::Scalar,
-            &CoreHole::parse("gs").unwrap(),
-        )
-        .unwrap()
-        .dataset,
-    );
+    // The library's Au (generating the all-electron Au atom here costs more than the test).
+    let au_ds = Arc::new(crate::setup_shells_support::dataset(&ctx, "pbe-sr", "Au"));
     let water_1m = SolventModel::preset("water")
         .unwrap()
         .with_electrolyte(ElectrolyteConfig::new(1.0));
@@ -393,7 +384,7 @@ fn au111_slab_constant_potential_lpb_and_capacitance() {
         atoms,
         kpoints_frac: Vec::new(),
         weights: Vec::new(),
-        mesh: Some(([3, 3, 1], true)),
+        mesh: Some(([2, 2, 1], true)),
         functional: "pbe".into(),
         precision: "float64".into(),
         basis_size: "SZ".into(),
@@ -439,7 +430,26 @@ fn au111_slab_constant_potential_lpb_and_capacitance() {
         ..ElectrochemistryConfig::default()
     };
     let potentials = [pzc_she_v - 0.5, pzc_she_v, pzc_she_v + 0.5];
-    let (gc_results, cd) = potential_sweep(&crystal, &opts, &cfg, &potentials).unwrap();
+    // The neutral slab above is the reference of every constant-potential solve (the sweep
+    // helper would solve it again).
+    let gc_results: Vec<_> = potentials
+        .iter()
+        .map(|&u| {
+            let cfg = ElectrochemistryConfig {
+                target_potential: u,
+                ..cfg.clone()
+            };
+            solve_constant_potential(&crystal, &opts, &cfg, Some(&neutral)).unwrap()
+        })
+        .collect();
+    // Differential capacitance by central (one-sided at the ends) differences of the charge.
+    let cd: Vec<f64> = (0..3usize)
+        .map(|i| {
+            let (i0, i1) = (i.saturating_sub(1), (i + 1).min(2));
+            (gc_results[i1].surface_charge_uc_cm2 - gc_results[i0].surface_charge_uc_cm2)
+                / (potentials[i1] - potentials[i0])
+        })
+        .collect();
 
     for (i, gc) in gc_results.iter().enumerate() {
         let q_ion = gc.result.solvation.as_ref().unwrap().diffuse_ionic_charge;

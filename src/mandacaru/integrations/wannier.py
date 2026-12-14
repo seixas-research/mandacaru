@@ -107,7 +107,7 @@ class DownfoldedProblem:
     """
 
     def __init__(self, native):
-        self._native = native
+        self._handle = native
         for note in native.warnings:
             warnings.warn(note, stacklevel=4)
 
@@ -116,60 +116,60 @@ class DownfoldedProblem:
 
     @property
     def spin_polarized(self) -> bool:
-        return self._native.spins == 2
+        return self._handle.spins == 2
 
     @property
     def spinor(self) -> bool:
-        return bool(self._native.spinor)
+        return bool(self._handle.spinor)
 
     @property
     def functions(self) -> tuple:
-        return tuple((n, tuple(R)) for n, R in self._native.functions)
+        return tuple((n, tuple(R)) for n, R in self._handle.functions)
 
     @property
     def n_spatial_orbitals(self) -> int:
-        return self._native.spatial_orbitals
+        return self._handle.spatial_orbitals
 
     @property
     def num_particles(self) -> tuple:
-        return tuple(self._native.num_particles)
+        return tuple(self._handle.num_particles)
 
     @property
     def n_electrons(self) -> int:
-        return self._native.electrons
+        return self._handle.electrons
 
     @property
     def screening(self):
-        return self._native.screening
+        return self._handle.screening
 
     @property
     def coulomb(self) -> str:
-        return self._native.coulomb
+        return self._handle.coulomb
 
     @property
     def dielectric_head(self):
         """The inverse dielectric head the screening took for q -> 0, or ``None``."""
-        return self._native.dielectric_head
+        return self._handle.dielectric_head
 
     @property
     def kohn_sham(self) -> np.ndarray:
-        return self._channels(self._native.kohn_sham)
+        return self._channels(self._handle.kohn_sham)
 
     @property
     def density_matrix(self) -> np.ndarray:
-        return self._channels(self._native.density_matrix)
+        return self._channels(self._handle.density_matrix)
 
     @property
     def double_counting(self) -> np.ndarray:
-        return self._channels(self._native.double_counting)
+        return self._channels(self._handle.double_counting)
 
     @property
     def one_body(self) -> np.ndarray:
-        return self._channels(self._native.one_body("wannier"))
+        return self._channels(self._handle.one_body("wannier"))
 
     @property
     def two_body(self) -> np.ndarray:
-        two = self._native.two_body("wannier")
+        two = self._handle.two_body("wannier")
         return two if self.spin_polarized else two[0, 0]
 
     def natural_orbitals(self):
@@ -178,7 +178,7 @@ class DownfoldedProblem:
         eigenvectors of :attr:`kohn_sham`, lowest first. A spin-polarized problem has one pair per
         spin channel. A spinor fragment's are in the slot order of its quantum model: spinor ``2k`` of
         that order in slot ``k``, spinor ``2k + 1`` in slot ``n/2 + k``."""
-        occupations, rotation = self._native.natural_occupations, self._native.natural_rotation
+        occupations, rotation = self._handle.natural_occupations, self._handle.natural_rotation
         if self.spin_polarized:
             return [(occupations[s], rotation[s]) for s in range(2)]
         return occupations[0], rotation[0]
@@ -187,8 +187,8 @@ class DownfoldedProblem:
         """``(h, <pq|rs>)`` of the model (Hartree), shaped as the fields: in the fragment's Wannier
         functions, or with ``basis="natural"`` in :meth:`natural_orbitals`: the same model,
         rotated."""
-        h = self._native.one_body(basis)
-        g = self._native.two_body(basis)
+        h = self._handle.one_body(basis)
+        g = self._handle.two_body(basis)
         if self.spin_polarized:
             return h, g
         return h[0], g[0, 0]
@@ -222,7 +222,7 @@ class WannierResult:
     """Unit-converted view of one native localized spin channel."""
 
     def __init__(self, native, spin):
-        self._native = native
+        self._handle = native
         self._spin = spin
         self._snapshot = native.snapshot(spin=spin)
 
@@ -295,7 +295,7 @@ class WannierResult:
         return None if value is None else int(value)
 
     def interpolate(self, kpoints, *, eigenvectors=False):
-        raw = self._native.interpolate(
+        raw = self._handle.interpolate(
             np.ascontiguousarray(kpoints, dtype=float),
             spin=self._spin, eigenvectors=bool(eigenvectors))
         if eigenvectors:
@@ -311,7 +311,7 @@ class WannierResult:
 
     def anomalous_hall(self, kpts=None, *, refine=True):
         """Anomalous Hall conductivity by Wannier interpolation (:class:`~mandacaru.analysis.berry.AnomalousHall`)."""
-        return _anomalous_hall(self._native, _mesh_size(kpts, self._snapshot["size"]), refine)
+        return _anomalous_hall(self._handle, _mesh_size(kpts, self._snapshot["size"]), refine)
 
     def downfold(self, functions=None, num_particles=None, **options):
         """The many-body problem of a fragment of these functions (:class:`DownfoldedProblem`).
@@ -325,9 +325,9 @@ class WannierResult:
         ``screening`` says otherwise; ``screening``, ``screening_cutoff``, ``screening_bands`` and
         ``coulomb`` are the options of the native downfolding.
         """
-        if self._native.n_spins != 1:
+        if self._handle.n_spins != 1:
             raise ValueError("downfold the spin-polarized result, not one of its spin channels")
-        return _downfold(self._native, functions, num_particles, self.n_functions, options)
+        return _downfold(self._handle, functions, num_particles, self.n_functions, options)
 
 
 def _band_structure(cell_bohr, fermi_ha, path, npoints, eval_energies):
@@ -364,7 +364,7 @@ class SpinWannierResult:
     """Two spin channels sharing one native calculation owner."""
 
     def __init__(self, native):
-        self._native = native
+        self._handle = native
         self.up = WannierResult(native, 0)
         self.down = WannierResult(native, 1)
 
@@ -406,9 +406,9 @@ class SpinWannierResult:
 
     def anomalous_hall(self, kpts=None, *, refine=True):
         """Anomalous Hall conductivity by Wannier interpolation (:class:`~mandacaru.analysis.berry.AnomalousHall`)."""
-        return _anomalous_hall(self._native, _mesh_size(kpts, self.up._snapshot["size"]), refine)
+        return _anomalous_hall(self._handle, _mesh_size(kpts, self.up._snapshot["size"]), refine)
 
     def downfold(self, functions=None, num_particles=None, **options):
         """The many-body problem of a fragment of these functions, one set per spin channel
         (:meth:`WannierResult.downfold`)."""
-        return _downfold(self._native, functions, num_particles, self.up.n_functions, options)
+        return _downfold(self._handle, functions, num_particles, self.up.n_functions, options)

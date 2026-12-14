@@ -284,16 +284,18 @@ def test_lead_telluride_spin_orbit_coupling_is_negative_and_kramers_degenerate()
     assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-10)
 
 
-def _h2_crystal(moments, symmetry):
-    """H2 stretched to 2 A along z in a cubic periodic box at Gamma, on ``lda-fr`` (two H atoms that
-    do not bind: the triplet stays magnetic). The point group is ``D4h``, so the magnetic group of
-    a moment along ``x`` or ``z`` is a proper subgroup of the space group."""
+def _h2_crystal(moments, symmetry, xc="lda", **options):
+    """H2 stretched to 2 A along z in a cubic periodic box at Gamma, on the spin-orbit set of
+    ``xc`` (two H atoms that do not bind: the triplet stays magnetic). The point group is
+    ``D4h``, so the magnetic group of a moment along ``x`` or ``z`` is a proper subgroup of the
+    space group."""
     atoms = Atoms("H2", cell=[6.0] * 3, pbc=True, positions=[[3.0, 3.0, 2.0], [3.0, 3.0, 4.0]])
     atoms.set_initial_magnetic_moments(moments)
     atoms.calc = Mandacaru(
-        method="dft", xc="lda", paw_dataset="lda-fr", grid_spacing=0.45, trace=False,
+        method="dft", xc=xc, paw_dataset=f"{xc}-fr", grid_spacing=0.45, trace=False,
         basis={**SZ, "filter_cutoff": 200}, kpts={"size": (1, 1, 1), "gamma": True},
-        symmetry=symmetry, periodic_scf_options={"max_iterations": 200, "tolerance": 1e-9})
+        symmetry=symmetry, periodic_scf_options={"max_iterations": 200, "tolerance": 1e-9},
+        **options)
     atoms.get_potential_energy()
     return atoms
 
@@ -323,6 +325,35 @@ class TestCrystalMomentVectors:
         assert snapshot["converged"] and snapshot["spinor"]
         assert atoms.get_potential_energy() == pytest.approx(along_z, abs=1e-7)
         assert snapshot["magnetic_moment"] == pytest.approx(2.0, abs=0.01)
+
+
+class TestFloat32SpinorCrystals:
+    """Spinor crystals at ``precision="float32"`` run where float64 runs."""
+
+    def test_a_noncollinear_pbe_magnet_converges_at_float32(self):
+        """The stretched H2 triplet with its moments along ``x`` on ``pbe-fr``. Its float32 run
+        stopped after four SCF iterations with an infinite flux until 2026-12-14: the second
+        change of the noncollinear PBE point overflowed in the tail of the density (``n`` near
+        1e-8, ``|m| / n`` near 1e-2)."""
+        energies = {}
+        for precision in ("float64", "float32"):
+            atoms = _h2_crystal([[1.0, 0.0, 0.0]] * 2, symmetry=False, xc="pbe",
+                                precision=precision)
+            snapshot = atoms.calc.result.snapshot()
+            assert snapshot["converged"] and snapshot["spinor"]
+            assert snapshot["magnetic_moment"] == pytest.approx(2.0, abs=0.01)
+            energies[precision] = atoms.get_potential_energy()
+        assert energies["float32"] == pytest.approx(energies["float64"], abs=1e-3)
+
+    def test_a_spinor_hse06_crystal_runs_at_float32(self):
+        """Diamond Si with HSE06 on ``pbe-fr`` at Gamma, a time-reversal-symmetric crystal. The
+        float32 run was refused until 2026-12-14: its spheres' magnetization, the norm of the
+        float32 rounding of a zero moment, measured 4.3e-6 of the charge against a limit of 1e-6
+        (now 512 roundings at float32)."""
+        calc = _silicon(xc="hse06", kpts=(1, 1, 1), precision="float32").calc
+        assert calc.result.success
+        gamma = calc.get_eigenvalues(kpt=0)
+        assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-4)
 
 
 def _cuh(charge=0, moments=None, **options):

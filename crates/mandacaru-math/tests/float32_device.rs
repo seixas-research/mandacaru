@@ -20,6 +20,24 @@ fn draw(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// The edge of the smallest square product whose `2 n^3` operations reach the device's
+/// break-even, a multiple of eight.
+fn square_at_break_even() -> usize {
+    let mut n = ((mandacaru_math::DEVICE_PRODUCT_FLOPS as f64 / 2.)
+        .cbrt()
+        .ceil() as usize)
+        .next_multiple_of(8);
+    while 2 * n * n * n < mandacaru_math::DEVICE_PRODUCT_FLOPS {
+        n += 8;
+    }
+    n
+}
+
+/// The edge of the smallest cubic box the device transforms.
+fn box_at_break_even() -> usize {
+    ((mandacaru_math::TRANSFORM_POINTS as f64).cbrt().ceil() as usize).next_multiple_of(2)
+}
+
 fn context(device: bool) -> Context {
     let ctx = Context::new(Some(4), 1 << 30).unwrap();
     if device {
@@ -36,7 +54,8 @@ fn a_product_above_the_crossover_runs_on_the_device_and_agrees_with_the_host() {
         return;
     }
     let off = context(false);
-    let n = 768;
+    // The smallest square product at the device's break-even (a multiple of 8).
+    let n = square_at_break_even();
     let a = draw(n * n, 1);
     let b = draw(n * n, 2);
     let run = |ctx: &Context| {
@@ -119,8 +138,9 @@ fn a_transform_above_the_crossover_runs_on_the_device_and_agrees_with_the_host()
         return;
     }
     let off = context(false);
-    let shape = [64, 64, 64];
-    let input: Vec<Complex32> = draw(2 * 64 * 64 * 64, 3)
+    let edge = box_at_break_even();
+    let shape = [edge, edge, edge];
+    let input: Vec<Complex32> = draw(2 * edge * edge * edge, 3)
         .chunks(2)
         .map(|v| Complex32::new(v[0], v[1]))
         .collect();
@@ -161,14 +181,16 @@ fn a_float32_poisson_solve_on_the_device_stages_only_its_output() {
         return;
     }
     let off = context(false);
+    // An isolated box doubles each edge: half of the transform's break-even edge, rounded up.
+    let edge = box_at_break_even().div_ceil(2) + 1;
     let grid = SpatialGrid::new(
-        [20, 20, 20],
+        [edge, edge, edge],
         [0.; 3],
         [0.4, 0., 0., 0., 0.4, 0., 0., 0., 0.4],
         false,
     )
     .unwrap();
-    let density: Vec<Complex32> = draw(20 * 20 * 20, 5)
+    let density: Vec<Complex32> = draw(edge * edge * edge, 5)
         .iter()
         .map(|&v| Complex32::new(v * v, 0.))
         .collect();
@@ -197,7 +219,7 @@ fn a_float32_poisson_solve_on_the_device_stages_only_its_output() {
     );
     let points = padded.iter().product::<usize>();
     assert!(
-        points >= 32 * 32 * 32,
+        points >= mandacaru_math::TRANSFORM_POINTS,
         "the box is above the crossover: {padded:?}"
     );
     let output = mandacaru_math::gpu::staging_bytes(points * 8);
@@ -218,6 +240,211 @@ fn a_float32_poisson_solve_on_the_device_stages_only_its_output() {
         .map(|(d, h)| (d - h).norm() / scale)
         .fold(0., f32::max);
     assert!(worst < 1e-5, "{worst:e}");
+}
+
+/// A product above the break-even whose leading dimension is not a multiple of four is repacked
+/// for the device, not sent to the host: it runs there, agrees with the host, and the run log
+/// counts it as a device product.
+#[test]
+fn a_product_with_an_odd_leading_dimension_is_repacked_for_the_device() {
+    let on = context(true);
+    if on.device().is_none() {
+        return;
+    }
+    let off = context(false);
+    let n = square_at_break_even() + 1;
+    assert_ne!(n % 4, 0);
+    let a = draw(n * n, 11);
+    let b = draw(n * n, 12);
+    let run = |ctx: &Context| {
+        let mut c = vec![0.5f32; n * n];
+        multiply_in(
+            ctx,
+            false,
+            MatrixRef {
+                values: &a,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            MatrixRef {
+                values: &b,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            MatrixMut {
+                values: &mut c,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            1.,
+            1.,
+        )
+        .unwrap();
+        c
+    };
+    let (device, host) = (run(&on), run(&off));
+    assert!(
+        on.device_report().contains("1 matrix products"),
+        "{}",
+        on.device_report()
+    );
+    let scale = host.iter().fold(0f32, |s, v| s.max(v.abs()));
+    let worst = device
+        .iter()
+        .zip(&host)
+        .map(|(d, h)| (d - h).abs() / scale)
+        .fold(0., f32::max);
+    println!("odd product {n} with beta = 1: worst relative difference {worst:e}");
+    assert!(worst < 1e-4, "{worst:e}");
+}
+
+/// The four real products of a float32 Gram tile above the break-even are one device submission
+/// (four device products in the count), and the Gram matrix agrees with the host's.
+#[test]
+fn a_gram_tile_above_the_crossover_is_four_products_in_one_submission() {
+    let on = context(true);
+    if on.device().is_none() {
+        return;
+    }
+    let off = context(false);
+    let rows = 4096usize;
+    let n = (((mandacaru_math::DEVICE_GRAM_FLOPS as f64) / (8. * rows as f64))
+        .sqrt()
+        .ceil() as usize)
+        .next_multiple_of(8);
+    let values: Vec<Complex32> = draw(2 * rows * n, 21)
+        .chunks(2)
+        .map(|v| Complex32::new(v[0], v[1]))
+        .collect();
+    let gram = |ctx: &Context| {
+        mandacaru_math::gemm::complex_gram_in(ctx, &values, rows, n, 1. / rows as f32).unwrap()
+    };
+    let (device, host) = (gram(&on), gram(&off));
+    assert!(
+        on.device_report().contains("4 matrix products"),
+        "{}",
+        on.device_report()
+    );
+    let scale = host.iter().fold(0f32, |s, v| s.max(v.norm()));
+    let worst = device
+        .iter()
+        .zip(host.iter())
+        .map(|(d, h)| (d - h).norm() / scale)
+        .fold(0., f32::max);
+    println!("gram {rows} x {n}: worst relative difference {worst:e}");
+    assert!(worst < 1e-4, "{worst:e}");
+    for i in 0..n {
+        assert_eq!(device[(i, i)].im, 0.);
+    }
+    // Hermitian to the bit: the lower triangle is the conjugate of the upper.
+    assert!((0..n).all(|i| (0..i).all(|j| device[(i, j)] == device[(j, i)].conj())));
+}
+
+/// A kernel below the break-even runs on the host and the run log counts it there.
+#[test]
+fn work_below_the_break_even_is_counted_on_the_host() {
+    let on = context(true);
+    if on.device().is_none() {
+        return;
+    }
+    let n = 64;
+    let a = draw(n * n, 31);
+    let b = draw(n * n, 32);
+    let mut c = vec![0f32; n * n];
+    multiply_in(
+        &on,
+        false,
+        MatrixRef {
+            values: &a,
+            rows: n,
+            columns: n,
+            leading: n,
+        },
+        MatrixRef {
+            values: &b,
+            rows: n,
+            columns: n,
+            leading: n,
+        },
+        MatrixMut {
+            values: &mut c,
+            rows: n,
+            columns: n,
+            leading: n,
+        },
+        1.,
+        0.,
+    )
+    .unwrap();
+    let report = on.device_report();
+    println!("{report}");
+    assert!(report.contains("(Metal): 0 matrix products"), "{report}");
+    assert!(
+        report.contains("below the device's break-even: 1 matrix products"),
+        "{report}"
+    );
+    // Nothing was refused above the break-even: that count is its own.
+    assert!(
+        report.contains("above it but not taken by the device: 0 matrix products"),
+        "{report}"
+    );
+}
+
+/// A product above the break-even whose staging the budget cannot hold, an odd leading dimension
+/// included, is the host's: the same result as a context with no device, and the run log counts
+/// it as work the device could not take.
+#[test]
+fn a_product_the_budget_cannot_stage_runs_on_the_host_and_is_counted() {
+    if context(true).device().is_none() {
+        return;
+    }
+    for n in [square_at_break_even(), square_at_break_even() + 1] {
+        let (a, b) = (draw(n * n, 21), draw(n * n, 22));
+        // Two matrices of float32: the device stages three, so the staging has no room.
+        let budget = 2 * 4 * n * n;
+        let tight = Context::new(Some(4), budget).unwrap();
+        let off = context(false);
+        let run = |ctx: &Context| {
+            let mut c = vec![0.5f32; n * n];
+            multiply_in(
+                ctx,
+                false,
+                MatrixRef {
+                    values: &a,
+                    rows: n,
+                    columns: n,
+                    leading: n,
+                },
+                MatrixRef {
+                    values: &b,
+                    rows: n,
+                    columns: n,
+                    leading: n,
+                },
+                MatrixMut {
+                    values: &mut c,
+                    rows: n,
+                    columns: n,
+                    leading: n,
+                },
+                1.,
+                1.,
+            )
+            .unwrap();
+            c
+        };
+        let (got, host) = (run(&tight), run(&off));
+        assert!(got == host, "the host ran the product, n = {n}");
+        let report = tight.device_report();
+        assert!(report.contains("(Metal): 0 matrix products"), "{report}");
+        assert!(
+            report.contains("above it but not taken by the device: 1 matrix products"),
+            "{report}"
+        );
+    }
 }
 
 /// Wall seconds of `work`, the best of `repeats`.
@@ -332,6 +559,57 @@ fn crossover_timings_of_products_and_transforms() {
         );
     }
     let host_ctx = context(false);
+    // A float32 Gram tile of 4096 points: the host's four products (`complex_gram_in` on a
+    // context with no device) against one device submission of the same four jobs.
+    let tile = 4096usize;
+    for n in [256usize, 512, 768, 1024, 1280, 1536, 2048] {
+        let values: Vec<Complex32> = draw(2 * tile * n, 7)
+            .chunks(2)
+            .map(|v| Complex32::new(v[0], v[1]))
+            .collect();
+        let host = best(3, || {
+            mandacaru_math::gemm::complex_gram_in(&host_ctx, &values, tile, n, 1.).unwrap();
+        });
+        let re: Vec<f32> = values.iter().map(|v| v.re).collect();
+        let im: Vec<f32> = values.iter().map(|v| v.im).collect();
+        let mut products = vec![vec![0f32; n * n]; 4];
+        let on_device = best(3, || {
+            let operands = [(&re, &re), (&im, &im), (&re, &im), (&im, &re)];
+            let mut jobs: Vec<GemmJob<'_>> = operands
+                .iter()
+                .zip(products.iter_mut())
+                .map(|((left, right), out)| GemmJob {
+                    a: GemmOperand {
+                        source: Source::Host(left.as_slice()),
+                        rows: tile,
+                        columns: n,
+                        leading: tile,
+                    },
+                    transpose_a: true,
+                    b: GemmOperand {
+                        source: Source::Host(right.as_slice()),
+                        rows: tile,
+                        columns: n,
+                        leading: tile,
+                    },
+                    c: GemmResult {
+                        target: Target::Host(out.as_mut_slice()),
+                        rows: n,
+                        columns: n,
+                        leading: n,
+                    },
+                    alpha: 1.,
+                    beta: 0.,
+                })
+                .collect();
+            device.gemm_f32(&mut jobs).unwrap();
+        });
+        println!(
+            "gram tile {tile} x {n} ({:.2e} flops in four products): host {host:.5} s, \
+             device (one submission) {on_device:.5} s",
+            4.0 * 2.0 * tile as f64 * (n * n) as f64
+        );
+    }
     for n in [32usize, 64, 128, 160, 192, 256] {
         let shape = [n, n, n];
         let points = n * n * n;

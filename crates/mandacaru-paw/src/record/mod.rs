@@ -49,9 +49,19 @@ pub use values::LocalPotential;
 
 /// `format` of every dataset file.
 pub const FORMAT_TAG: &str = "mandacaru-pseudopotential";
-/// The only `version` this build reads and writes. Every record carries its core states
-/// ([`PawDataset::core_states`]); an older version is refused by name.
-pub const FORMAT_VERSION: u64 = 3;
+/// The `version` this build writes. Every record carries its core states
+/// ([`PawDataset::core_states`]). Version 4 adds the core-hole kind
+/// ([`PawDataset::core_hole`]) and the kinetic-energy density of the smooth core
+/// ([`PawDataset::smooth_core_tau`], the table `smooth_core_tau`), which a meta-GGA engine reads in
+/// place of the von Weizsaecker form; its core radius is the stored `nlcc.r_nlcc`, required
+/// whenever the correction is applied.
+pub const FORMAT_VERSION: u64 = 4;
+/// The oldest `version` this build reads. A version 3 record has none of the version 4 fields and
+/// is read, run and written back exactly as before; an older one is refused by name, and one
+/// newer than [`FORMAT_VERSION`] too.
+pub const OLDEST_VERSION: u64 = 3;
+/// The first version that carries the core-hole kind and the smooth core's kinetic density.
+pub const TAU_VERSION: u64 = 4;
 /// The most core states a record may declare: every `(n, l)` with `n <= 7` and `l < n`.
 pub const MAX_CORE_STATES: usize = 28;
 /// The first bytes of what [`PawDataset::content_sha256`] hashes: a new content encoding gets a
@@ -263,6 +273,18 @@ pub struct PawDataset {
     pub valence_density: Buffer<f64>,
     pub core_density: Buffer<f64>,
     pub smooth_core_density: Buffer<f64>,
+    /// The kinetic-energy density (Hartree per Bohr^3, spin-summed) of the model core the
+    /// exchange-correlation sees, on `r` (format version 4; `None` for a version 3 record, whose
+    /// engine falls back to the von Weizsaecker form of `smooth_core_density`): the all-electron
+    /// core's own `tau` from the stored core orbitals beyond `r_nlcc`, the smooth core's von
+    /// Weizsaecker density inside it joined continuously (`generate::tau::smooth_core_tau`).
+    /// All zeros where no correction is applied.
+    pub smooth_core_tau: Option<Buffer<f64>>,
+    /// The core-hole configuration the reference atom was generated with (format version 4;
+    /// `None` for a version 3 record): `"gs"` for the ground state, else the canonical label
+    /// (`"hch1s"`, `"fch1s"`, `"xch2p"`, ...). The one owner of the hole's kind: an absorption
+    /// calculation reads it instead of inferring the kind from the subshell occupation.
+    pub core_hole: Option<String>,
     /// The occupied core subshells of the reference atom, in the order the core density is
     /// summed. Every file carries them; a record without them cannot be written.
     pub core_states: Option<Vec<CoreState>>,
@@ -316,13 +338,18 @@ impl PawDataset {
         Ok(hasher.finish())
     }
 
-    /// The format version the record is written as: always [`FORMAT_VERSION`].
+    /// The format version the record is written as: 4 with the version 4 fields, else 3 (a
+    /// version 3 file read is written back as version 3).
     pub fn format_version(&self) -> u64 {
-        FORMAT_VERSION
+        if self.core_hole.is_some() {
+            TAU_VERSION
+        } else {
+            OLDEST_VERSION
+        }
     }
 
     /// Every radial table with the name of its Parquet column, in file order:
-    /// the six dataset tables, then per channel and projector index the
+    /// the six dataset tables (and `smooth_core_tau` of a version 4 record), then per channel and projector index the
     /// all-electron wave, the pseudo wave, the projector and the raw projector,
     /// then the core states (format version 3) in their order.
     pub fn tables(&self) -> Vec<(String, &[f64])> {
@@ -337,6 +364,9 @@ impl PawDataset {
                 self.smooth_core_density.as_slice(),
             ),
         ];
+        if let Some(tau) = &self.smooth_core_tau {
+            out.push(("smooth_core_tau".into(), tau.as_slice()));
+        }
         for (l, channel) in &self.channels {
             for i in 0..channel.pseudo_waves.len() {
                 out.push((format!("ae_wave_l{l}_{i}"), channel.ae_waves[i].as_slice()));

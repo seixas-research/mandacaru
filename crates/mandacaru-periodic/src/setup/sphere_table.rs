@@ -28,12 +28,12 @@ use super::{
     spheres::{Sphere, CHUNK_POINTS},
 };
 use crate::invalid;
+use mandacaru_communications::Ranks;
 use mandacaru_math::{
     gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, gemm::SHARED_MATRIX_UNIT, kernels,
     kernels::ShellPoints, product, Buffer, Context, Error, Level, Real, Result,
 };
 use mandacaru_paw::local_split::short_range_potential;
-use mandacaru_transport::Ranks;
 use nalgebra::{DMatrix, Matrix3};
 use num_complex::{Complex, Complex64};
 use std::{

@@ -1330,7 +1330,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// by name, alike on every rank, before any message.
     pub(crate) fn factorize_on(
         &self,
-        ranks: mandacaru_transport::Ranks<'_>,
+        ranks: mandacaru_communications::Ranks<'_>,
     ) -> Result<Factorization<'_, R>> {
         let unsupported = |what: &str| {
             Err(mandacaru_math::Error::Unsupported(format!(

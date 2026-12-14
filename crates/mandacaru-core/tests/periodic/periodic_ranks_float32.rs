@@ -5,8 +5,8 @@
 use crate::periodic_ranks_support::{
     differing, group, options, setup_with, shared_items, state_items,
 };
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::Context;
-use mandacaru_transport::{Ranks, Transport};
 
 #[test]
 fn two_ranks_of_a_float32_crystal_end_with_the_bits_of_one_process() {

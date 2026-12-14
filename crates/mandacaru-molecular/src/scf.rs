@@ -808,6 +808,13 @@ fn iterate<R: MolecularReal>(
             delta,
             residual,
         });
+        integrals.context.report(|| {
+            mandacaru_math::progress::Progress::new("scf")
+                .count("iteration", iteration)
+                .energy("energy", current.report())
+                .energy_if("delta", delta.map(|d| d.report()))
+                .number("residual", residual.report())
+        });
         d = next;
         previous = Some(current);
         if delta.is_some_and(|de: R| de.mag() < tolerance.larger(unresolved))

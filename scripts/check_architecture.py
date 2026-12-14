@@ -33,7 +33,7 @@ LAYERS = [
     "mandacaru-kernels",
     "mandacaru-gpu",
     "mandacaru-math",
-    "mandacaru-transport",
+    "mandacaru-communications",
     "mandacaru-algebra",
     "mandacaru-parquet",
     "mandacaru-models",

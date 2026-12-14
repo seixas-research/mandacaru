@@ -92,6 +92,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "CONFINEMENT_INNER_FRACTION",
         mandacaru_basis::confinement::INNER_FRACTION,
     )?;
+    m.add("PAW_FORMAT_VERSION", mandacaru_paw::record::FORMAT_VERSION)?;
+    m.add(
+        "PAW_OLDEST_FORMAT_VERSION",
+        mandacaru_paw::record::OLDEST_VERSION,
+    )?;
     m.add(
         "FILTER_NYQUIST_FRACTION",
         mandacaru_basis::filter::NYQUIST_FRACTION,
@@ -230,6 +235,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     sparse::register(m)?;
     measurement::register(m)?;
     m.add_class::<PyContext>()?;
+    m.add_class::<context::PyLiveProgress>()?;
     m.add_class::<persistence::PySnapshot>()?;
     m.add_class::<persistence::PyLedger>()?;
     m.add_class::<PyGrid>()?;

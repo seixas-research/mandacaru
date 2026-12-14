@@ -293,6 +293,7 @@ impl Data {
                 .map(|values| Core {
                     radius: ds.r.as_slice(),
                     values,
+                    kinetic: ds.smooth_core_tau.as_ref().map(|t| t.as_slice()),
                 })
             })
             .collect()

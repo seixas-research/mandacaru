@@ -8,8 +8,8 @@
 //! `D_ion` here and nowhere else, so `-W dS` carries it through the bands.
 use super::{spin_orbit, SpinMatrices, Strain, Tensor};
 use crate::{gradient::Frozen, gradient::Matrix, gradient::Term, ranks::Share};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{product, Real, Result};
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// The five matrix terms, `dE/d eps_ab`.

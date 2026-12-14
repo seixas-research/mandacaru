@@ -21,6 +21,7 @@ use crate::{
     invalid, real::PeriodicReal, screened_exchange::ExxDivTreatment, solver, solver::Options,
     Crystal,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{
     archive::Scalar, fft::Fft3, storage::StoredMatrix, Buffer, Error, Real, Result,
 };
@@ -29,7 +30,6 @@ use mandacaru_models::{
     self as models, hubbard_request::check_crystal_case, hubbard_request::check_scope,
     hubbard_request::Use,
 };
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 
 /// The scope of an active DFT+U table on a screened hybrid for the consumer `scope`

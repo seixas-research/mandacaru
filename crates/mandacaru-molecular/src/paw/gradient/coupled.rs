@@ -17,19 +17,25 @@
 //! sum; the frozen one-body term and the polarization of the spheres, which are not exchange
 //! forms, are [`Setup::hybrid_sphere_derivative`].
 use super::{compensation, projections, Contribution, Occupied, SpinorExchange};
-use crate::{paw::invalid, paw::Setup, MolecularIntegrals};
-use mandacaru_math::{fft::Poisson, linalg::real_eigen, Result, C64};
+use crate::{paw::invalid, paw::Setup, real::MolecularReal, MolecularIntegrals};
+use mandacaru_math::{fft::Poisson, linalg::real_eigen, Result};
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 
-type CVector = DVector<C64>;
-type CMatrix = DMatrix<C64>;
+type CVector<R> = DVector<Complex<R>>;
+type CMatrix<R> = DMatrix<Complex<R>>;
 
 fn sym(m: &DMatrix<f64>) -> DMatrix<f64> {
     (m + m.transpose()) * 0.5
 }
 
-fn complex(m: &DMatrix<f64>) -> CMatrix {
-    m.map(|v| C64::new(v, 0.))
+/// [`sym`] in the calculation's scalar.
+fn lifted_sym<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<R> {
+    (m + m.transpose()) * R::constant(0.5)
+}
+
+fn lifted_complex<R: MolecularReal>(m: &DMatrix<R>) -> CMatrix<R> {
+    m.map(|v| Complex::new(v, R::ZERO))
 }
 
 impl Setup {
@@ -38,32 +44,45 @@ impl Setup {
     /// are the pseudo-orbitals `2 k` and `2 k + 1` of `pseudo` (unit weights), with grid values
     /// `psi` (`pseudo.len() x n`) and the real symmetric `couplings` (`count x count`). The two
     /// grid actions (`fraction` included) are for the caller's contraction with the basis
-    /// derivative.
-    pub fn coupled_exchange(
+    /// derivative. The orbitals, the couplings and the force are in the scalar `R` of the
+    /// integrals; the setup's tables (the one-center tensor, the compensation blocks) are float64
+    /// and round once where they meet the state.
+    pub fn coupled_exchange<R: MolecularReal>(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         omega: f64,
         fraction: f64,
-        pseudo: &[Occupied],
-        psi: &[f64],
-        couplings: &DMatrix<f64>,
-    ) -> Result<SpinorExchange> {
+        pseudo: &[Occupied<R>],
+        psi: &[R],
+        couplings: &DMatrix<R>,
+    ) -> Result<SpinorExchange<R>> {
         let ctx = &integrals.context;
-        let (n, dv) = (integrals.grid.index.points(), integrals.grid.index.dv());
+        let fraction = R::constant(fraction);
+        let (n, dv) = (
+            integrals.grid.index.points(),
+            R::constant(integrals.grid.index.dv()),
+        );
         let count = pseudo.len() / 2;
+        let size = |x: &DMatrix<R>| x.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
         if pseudo.len() % 2 != 0
             || psi.len() != pseudo.len() * n
             || couplings.shape() != (count, count)
-            || (couplings - couplings.transpose()).amax() > 1e-12 * couplings.amax().max(1.)
+            || size(&(couplings - couplings.transpose()))
+                > R::constant(1e-12) * size(couplings).larger(R::ONE)
         {
             return Err(invalid(
                 "coupled exchange needs pairs of pseudo-orbitals on the grid and symmetric couplings",
             ));
         }
         let c = |i: usize, j: usize| couplings[(i, j)];
-        let wave = |i: usize, k: usize| C64::new(psi[2 * i * n + k], psi[(2 * i + 1) * n + k]);
-        let _memory = ctx.reserve(mandacaru_math::product(&[3 * count.max(1), n, 16])?)?;
-        let scatter = |action: &[C64], out: &mut [f64]| {
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        let wave = |i: usize, k: usize| Complex::new(psi[2 * i * n + k], psi[(2 * i + 1) * n + k]);
+        let _memory = ctx.reserve(mandacaru_math::product(&[
+            3 * count.max(1),
+            n,
+            std::mem::size_of::<Complex<R>>(),
+        ])?)?;
+        let scatter = |action: &[Complex<R>], out: &mut [R]| {
             for i in 0..count {
                 for k in 0..n {
                     let value = action[i * n + k] * fraction;
@@ -74,16 +93,16 @@ impl Setup {
         };
 
         // The grid pairs under the screened kernel: one solve per coupled unordered pair.
-        let mut grid = ctx.allocate::<f64>(mandacaru_math::product(&[pseudo.len().max(1), n])?)?;
+        let mut grid = ctx.allocate::<R>(mandacaru_math::product(&[pseudo.len().max(1), n])?)?;
         {
-            let mut action = vec![C64::new(0., 0.); count * n];
-            let mut poisson = Poisson::screened(ctx, &integrals.grid, omega)?;
-            let mut source = ctx.allocate::<C64>(n)?;
-            let mut solved = ctx.allocate::<C64>(n)?;
+            let mut action = vec![zero; count * n];
+            let mut poisson = Poisson::<R>::screened(ctx, &integrals.grid, omega)?;
+            let mut source = ctx.allocate::<Complex<R>>(n)?;
+            let mut solved = ctx.allocate::<Complex<R>>(n)?;
             for i in 0..count {
                 for j in 0..=i {
                     let w = c(i, j);
-                    if w == 0. {
+                    if w == R::ZERO {
                         continue;
                     }
                     for k in 0..n {
@@ -106,17 +125,17 @@ impl Setup {
         let channels = compensation::screened_channels(self, integrals, omega)?;
         let nch = channels.len();
         let (_, projected) = projections::project(self, integrals, pseudo)?;
-        let x: Vec<Vec<CVector>> = projected
+        let x: Vec<Vec<CVector<R>>> = projected
             .iter()
             .map(|rows| {
                 (0..count)
-                    .map(|i| rows[2 * i].zip_map(&rows[2 * i + 1], C64::new))
+                    .map(|i| rows[2 * i].zip_map(&rows[2 * i + 1], Complex::new))
                     .collect()
             })
             .collect();
         // The screened Coulomb coupling of two multipoles (the moments' own build).
-        let mut nothing = ctx.allocate::<f64>(n)?;
-        nothing.as_mut_slice().fill(0.);
+        let mut nothing = ctx.allocate::<R>(n)?;
+        nothing.as_mut_slice().fill(R::ZERO);
         let moments = compensation::moments(
             self,
             integrals,
@@ -127,14 +146,17 @@ impl Setup {
         )?;
         let usym = &moments.usym;
         let pair = |a: usize, i: usize, j: usize| (a * count + i) * count + j;
-        let blocks: Vec<CMatrix> = channels.iter().map(|c| complex(&sym(c.block))).collect();
-        let mut q = vec![C64::new(0., 0.); nch * count * count];
-        let mut xw = vec![C64::new(0., 0.); nch * count * count];
+        let blocks: Vec<CMatrix<R>> = channels
+            .iter()
+            .map(|c| lifted_complex(&lifted_sym(&c.lifted)))
+            .collect();
+        let mut q = vec![zero; nch * count * count];
+        let mut xw = vec![zero; nch * count * count];
         // `-sum_ij c_ij Re(Q^A_ji conj(phi_i) phi_j)`, the weight of the compensation centers' field.
-        let mut center = vec![0.; nch * n];
-        let mut compensation_action = vec![C64::new(0., 0.); count * n];
-        let mut field = ctx.allocate::<f64>(n)?;
-        let mut t = vec![C64::new(0., 0.); count * n];
+        let mut center = vec![R::ZERO; nch * n];
+        let mut compensation_action = vec![zero; count * n];
+        let mut field = ctx.allocate::<R>(n)?;
+        let mut t = vec![zero; count * n];
         for (a, channel) in channels.iter().enumerate() {
             let xa = &x[channel.atom];
             for i in 0..count {
@@ -146,10 +168,10 @@ impl Setup {
             let f = field.as_slice();
             for i in 0..count {
                 for j in 0..count {
-                    if c(i, j) == 0. {
+                    if c(i, j) == R::ZERO {
                         continue;
                     }
-                    let mut value = C64::new(0., 0.);
+                    let mut value = zero;
                     for k in 0..n {
                         value += wave(i, k).conj() * wave(j, k) * f[k];
                     }
@@ -157,11 +179,11 @@ impl Setup {
                 }
             }
             // t_i(k) = sum_j c_ij Q^A_ji phi_j(k).
-            t.fill(C64::new(0., 0.));
+            t.fill(zero);
             for i in 0..count {
                 for j in 0..count {
                     let element = q[pair(a, j, i)] * c(i, j);
-                    if element.norm() == 0. {
+                    if element == zero {
                         continue;
                     }
                     for k in 0..n {
@@ -179,13 +201,13 @@ impl Setup {
         }
         drop(t);
         let mut compensation =
-            ctx.allocate::<f64>(mandacaru_math::product(&[pseudo.len().max(1), n])?)?;
+            ctx.allocate::<R>(mandacaru_math::product(&[pseudo.len().max(1), n])?)?;
         scatter(&compensation_action, compensation.as_mut_slice());
         drop(compensation_action);
 
         let samples = projections::derivative_samples(self, integrals)?;
-        let force = |pi: Vec<Vec<CVector>>| -> Vec<f64> {
-            let real: Vec<Vec<DVector<f64>>> = pi
+        let force = |pi: Vec<Vec<CVector<R>>>| -> Vec<R> {
+            let real: Vec<Vec<DVector<R>>> = pi
                 .iter()
                 .map(|rows| {
                     let mut out = vec![DVector::zeros(0); 2 * count];
@@ -208,7 +230,11 @@ impl Setup {
         let mut pairs = Vec::new();
         for (atom, &species) in self.atoms.iter().enumerate() {
             let own: Vec<usize> = (0..nch).filter(|&a| channels[a].atom == atom).collect();
-            let factors: Vec<CMatrix> = atoms[species].factors.iter().map(complex).collect();
+            let factors: Vec<CMatrix<R>> = atoms[species]
+                .factors
+                .iter()
+                .map(|f| lifted_complex(&f.map(R::constant)))
+                .collect();
             let weights = &atoms[species].weights;
             let xa = &x[atom];
             let p = xa.first().map_or(0, |v| v.len());
@@ -216,23 +242,24 @@ impl Setup {
             for o in 0..count {
                 let mut pi = CVector::zeros(p);
                 for j in 0..count {
-                    let coupling = C64::new(c(j, o), 0.);
-                    if coupling.re == 0. {
+                    let coupling = Complex::new(c(j, o), R::ZERO);
+                    if coupling.re == R::ZERO {
                         continue;
                     }
                     for &a in &own {
                         let coefficient = (0..nch)
                             .map(|b| q[pair(b, j, o)] * usym[(a, b)])
-                            .sum::<C64>()
+                            .sum::<Complex<R>>()
                             + xw[pair(a, j, o)];
                         pi += &blocks[a] * &xa[j] * (coefficient * coupling);
                     }
                     for (factor, &w) in factors.iter().zip(weights) {
+                        let w = R::constant(w);
                         let element = xa[j].dotc(&(factor * &xa[o]));
                         pi += factor * &xa[j] * (element * w * coupling);
                     }
                 }
-                rows.push(pi * C64::new(-2., 0.));
+                rows.push(pi * Complex::new(R::constant(-2.), R::ZERO));
             }
             pairs.push(rows);
         }
@@ -241,19 +268,19 @@ impl Setup {
             gradient: force(pairs),
         });
 
-        let mut exchange = DMatrix::<f64>::zeros(nch, nch);
+        let mut exchange = DMatrix::<R>::zeros(nch, nch);
         for a in 0..nch {
             for b in 0..nch {
-                let mut sum = 0.;
+                let mut sum = R::ZERO;
                 for i in 0..count {
                     for j in 0..count {
                         let w = c(i, j);
-                        if w != 0. {
+                        if w != R::ZERO {
                             sum += w * (q[pair(a, i, j)] * q[pair(b, j, i)]).re;
                         }
                     }
                 }
-                exchange[(a, b)] = -0.5 * sum;
+                exchange[(a, b)] = R::constant(-0.5) * sum;
             }
         }
         let electrostatic =
@@ -287,15 +314,19 @@ impl Setup {
     /// with `O0 = dP/dn_s` at the reference, `O1` its first change, `O2` its second derivative
     /// along `T` (projector layout) and `dn_s[M]` the position derivative of the projections of
     /// `M` at fixed `M`. Three per atom.
-    pub fn hybrid_sphere_derivative(
+    ///
+    /// The directions, the pseudo-orbitals and the force are in the scalar `R` of `integrals`;
+    /// the spheres' polarization functional (its occupations, kernel and changes) is held in
+    /// float64, as everywhere it is evaluated, and its projector operators are rounded once.
+    pub fn hybrid_sphere_derivative<R: crate::real::MolecularReal>(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         omega: f64,
         fraction: f64,
-        d0: [&DMatrix<f64>; 2],
-        p: [&DMatrix<f64>; 2],
-        t: [&DMatrix<f64>; 2],
-    ) -> Result<Vec<f64>> {
+        d0: [&DMatrix<R>; 2],
+        p: [&DMatrix<R>; 2],
+        t: [&DMatrix<R>; 2],
+    ) -> Result<Vec<R>> {
         let ctx = &integrals.context;
         let m = integrals.m();
         if [d0, p, t].iter().flatten().any(|x| x.shape() != (m, m)) {
@@ -305,19 +336,21 @@ impl Setup {
         // Pseudo-orbitals of each matrix and spin (signed weights), tagged by their matrix.
         let mut orbitals = Vec::new();
         let mut role = Vec::new();
+        // The eigenvalues below the matrix's rounding are noise.
+        let floor = R::constant(1e-14).larger(R::EPS);
         for (r, matrix) in [d0, p, t].iter().enumerate() {
             for (spin, x) in matrix.iter().enumerate() {
-                let (values, vectors) = real_eigen(sym(x))?;
-                let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let (values, vectors) = real_eigen((*x + x.transpose()) * R::constant(0.5))?;
+                let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
                 for (j, &value) in values.iter().enumerate() {
-                    if value.abs() <= 1e-14 * largest {
+                    if value.mag() <= floor * largest {
                         continue;
                     }
                     orbitals.push(Occupied {
                         spin,
                         weight: value,
-                        energy: 0.,
-                        w_weight: 0.,
+                        energy: R::ZERO,
+                        w_weight: R::ZERO,
                         ao: vectors.column(j).iter().copied().collect(),
                     });
                     role.push(r);
@@ -325,14 +358,16 @@ impl Setup {
             }
         }
         let (_, projected) = projections::project(self, integrals, &orbitals)?;
-        let mut pi: Vec<Vec<DVector<f64>>> = Vec::new();
+        let mut pi: Vec<Vec<DVector<R>>> = Vec::new();
         for (a, &species) in self.atoms.iter().enumerate() {
             let size = self.species_terms[species].projectors.len();
             // `n[matrix][spin]` in the projector layout.
             let mut n = [[(); 2]; 3].map(|row| row.map(|_| DMatrix::<f64>::zeros(size, size)));
+            let wide: Vec<DVector<f64>> =
+                projected[a].iter().map(|x| x.map(|v| v.report())).collect();
             for (o, orbital) in orbitals.iter().enumerate() {
-                let x = &projected[a][o];
-                n[role[o]][orbital.spin] += x * x.transpose() * orbital.weight;
+                let x = &wide[o];
+                n[role[o]][orbital.spin] += x * x.transpose() * orbital.weight.report();
             }
             let polarization = &atoms[species].polarization;
             let ground = polarization.evaluate(ctx, &n[0][0], &n[0][1])?;
@@ -353,9 +388,10 @@ impl Setup {
                     .iter()
                     .enumerate()
                     .map(|(o, orbital)| {
-                        &operators[role[o]][orbital.spin]
-                            * &projected[a][o]
-                            * (-2. * orbital.weight * fraction)
+                        (&operators[role[o]][orbital.spin]
+                            * &wide[o]
+                            * (-2. * orbital.weight.report() * fraction))
+                            .map(R::constant)
                     })
                     .collect(),
             );

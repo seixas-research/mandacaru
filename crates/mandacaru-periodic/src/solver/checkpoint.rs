@@ -36,6 +36,97 @@ pub(super) struct Plan<'a> {
     system: String,
     method: String,
     options: String,
+    datasets: String,
+    /// The identity a file of the first format carries (`MNDSCF01`): the system digest without its
+    /// environment, and the digest of every option, the iteration limit included.
+    first_format: [String; 3],
+}
+
+/// The digest of the crystal a file belongs to: the grid, every k-point, the electron count and
+/// the starting state. Shared by the loop checkpoint and the converged-state file.
+pub(super) fn system_digest<R: Real>(c: &Crystal<R>) -> String {
+    digest_of(c, true)
+}
+
+/// The digest of the crystal as the first checkpoint format took it: the same, without the
+/// environment (solvent, field, DFT+U), which the first format did not record.
+fn first_format_system_digest<R: Real>(c: &Crystal<R>) -> String {
+    digest_of(c, false)
+}
+
+fn digest_of<R: Real>(c: &Crystal<R>, environment: bool) -> String {
+    let mut hash = Hasher::new();
+    feed(
+        &mut hash,
+        &[
+            c.grid.index.points() as f64,
+            c.points.len() as f64,
+            c.spins as f64,
+            c.m as f64,
+            c.p as f64,
+            c.channels as f64,
+            c.reference.report(),
+            c.electrons.report(),
+            c.constant.report(),
+            c.eion.report(),
+        ],
+    );
+    feed(&mut hash, &reals(c.initial.as_slice()));
+    feed(&mut hash, &reals(c.initial_m.as_slice()));
+    feed(&mut hash, &flat(c.initial_q.as_slice().iter()));
+    feed(&mut hash, &reals(c.kerker.as_slice()));
+    for point in &c.points {
+        feed(&mut hash, &point.k);
+        feed(&mut hash, &point.fractional);
+        feed(&mut hash, &[point.weight.report()]);
+    }
+    // The environment the SCF solves in: an implicit solvent, an external field and DFT+U decide
+    // the state as much as the atoms do.
+    if environment {
+        hash.update(
+            format!(
+                "{:?}|{:?}|{}",
+                c.solvent,
+                c.electric_field,
+                c.hubbard.is_some()
+            )
+            .as_bytes(),
+        );
+    }
+    hash.finish()
+}
+
+/// The digest of the PAW datasets a crystal was built from: the SHA-256 of every dataset file its
+/// setup recorded, in the order of the atoms; `"unrecorded"` for a crystal whose setup names no
+/// file (or no digest of one), which matches only another such crystal.
+pub(super) fn datasets_digest<R: Real>(c: &Crystal<R>) -> String {
+    match &c.description {
+        Some(d)
+            if !d.datasets.is_empty()
+                && d.datasets.iter().all(|(_, digest)| !digest.is_empty()) =>
+        {
+            let mut hash = Hasher::new();
+            for (_, digest) in &d.datasets {
+                hash.update(digest.as_bytes());
+                hash.update(b"\n");
+            }
+            hash.finish()
+        }
+        _ => "unrecorded".to_string(),
+    }
+}
+
+/// The options that decide which state an SCF converges to: the smearing and its width, the
+/// treatment of the exchange divergence and a fixed electron count. The mixing, the tolerances
+/// and the iteration limit steer the way to the state and are not in it.
+pub(super) fn physical_options(options: &Options) -> String {
+    format!(
+        "{:?}|{:016x}|{:?}|{:?}",
+        options.smearing,
+        options.width.to_bits(),
+        options.exxdiv_treatment,
+        options.electrons_override.map(f64::to_bits),
+    )
 }
 
 fn feed(hash: &mut Hasher, values: &[f64]) {
@@ -62,6 +153,25 @@ fn complex<R: Real>(values: &[f64]) -> Vec<Complex<R>> {
         .chunks_exact(2)
         .map(|pair| Complex::new(R::constant(pair[0]), R::constant(pair[1])))
         .collect()
+}
+
+impl<R: Real> Crystal<R> {
+    /// The identity a loop checkpoint of the first format (`MNDSCF01`, no trailer) carried for
+    /// this crystal and these `options`: the system, the method and the option set, as three
+    /// pairs. A file of that format resumes under it; a test writes one from it.
+    pub fn first_format_checkpoint_identity(&self, options: &Options) -> Vec<(String, String)> {
+        vec![
+            ("system".to_string(), first_format_system_digest(self)),
+            (
+                "method".to_string(),
+                format!("{} at {}", self.functional, self.precision.name()),
+            ),
+            (
+                "options".to_string(),
+                sha256(format!("{options:?}").as_bytes()),
+            ),
+        ]
+    }
 }
 
 /// A refusal of a feature the checkpoint does not carry.
@@ -95,44 +205,42 @@ impl<'a> Plan<'a> {
                 return Err(refusal(what));
             }
         }
-        let mut hash = Hasher::new();
-        feed(
-            &mut hash,
-            &[
-                c.grid.index.points() as f64,
-                c.points.len() as f64,
-                c.spins as f64,
-                c.m as f64,
-                c.p as f64,
-                c.channels as f64,
-                c.reference.report(),
-                c.electrons.report(),
-                c.constant.report(),
-                c.eion.report(),
-            ],
-        );
-        feed(&mut hash, &reals(c.initial.as_slice()));
-        feed(&mut hash, &reals(c.initial_m.as_slice()));
-        feed(&mut hash, &flat(c.initial_q.as_slice().iter()));
-        feed(&mut hash, &reals(c.kerker.as_slice()));
-        for point in &c.points {
-            feed(&mut hash, &point.k);
-            feed(&mut hash, &point.fractional);
-            feed(&mut hash, &[point.weight.report()]);
-        }
+        // The iteration limit is not part of what a file belongs to: a run that stopped at its
+        // limit is continued with a larger one.
+        let held_to = Options {
+            max_iterations: 0,
+            ..options.clone()
+        };
+        let method = format!("{} at {}", c.functional, c.precision.name());
         Ok(Self {
             schedule,
-            system: hash.finish(),
-            method: format!("{} at {}", c.functional, c.precision.name()),
-            options: sha256(format!("{options:?}").as_bytes()),
+            system: system_digest(c),
+            options: sha256(format!("{held_to:?}").as_bytes()),
+            datasets: datasets_digest(c),
+            first_format: [
+                first_format_system_digest(c),
+                method.clone(),
+                sha256(format!("{options:?}").as_bytes()),
+            ],
+            method,
         })
     }
 
-    fn identity(&self) -> [(&str, &str); 3] {
+    /// The identity of a file of the first format: three entries, as it wrote them.
+    fn first_format_identity(&self) -> [(&str, &str); 3] {
+        [
+            ("system", &self.first_format[0]),
+            ("method", &self.first_format[1]),
+            ("options", &self.first_format[2]),
+        ]
+    }
+
+    fn identity(&self) -> [(&str, &str); 4] {
         [
             ("system", &self.system),
             ("method", &self.method),
             ("options", &self.options),
+            ("datasets", &self.datasets),
         ]
     }
 
@@ -267,7 +375,14 @@ impl<'a> Plan<'a> {
         owned_tasks: &[usize],
     ) -> Result<Resumed> {
         let shown = path.display();
-        let mut reader = Reader::open(&c.context, path, KIND, &self.identity())?;
+        // A file of the first format (no trailer) is read as it always was.
+        let mut reader = Reader::open_either(
+            &c.context,
+            path,
+            KIND,
+            &self.identity(),
+            Some(&self.first_format_identity()),
+        )?;
         let step = reader.get("step")?;
         if step.len() != 1 {
             return Err(invalid(format!("{shown} has no iteration number")));

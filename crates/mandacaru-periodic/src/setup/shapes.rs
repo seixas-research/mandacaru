@@ -2,10 +2,10 @@
 //! the transient-memory budget, the radial shape tables `F_L(q)` and the
 //! channel transforms `4 pi (-i)^L Y_LM(G) F_L(|G|) exp(-i G.R)`.
 use crate::invalid;
+use mandacaru_communications::Ranks;
 use mandacaru_kernels::two_center::spherical_bessel;
 use mandacaru_math::{angular, radial::integrate, Context, Level, Reservation, Result};
 use mandacaru_paw::{multipole::shape_function, pseudize_tables::linspace};
-use mandacaru_transport::Ranks;
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex64;
 use std::{collections::BTreeMap, f64::consts::PI, sync::Mutex};

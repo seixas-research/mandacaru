@@ -47,11 +47,11 @@ use super::{
     Crystal, PeriodicResult,
 };
 use crate::real::PeriodicReal;
+use mandacaru_communications::Ranks;
 use mandacaru_math::{
     archive::Scalar, product, storage::MatrixSource, storage::Precision, Context, Error, Reclaim,
     Result,
 };
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 

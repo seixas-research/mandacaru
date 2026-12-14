@@ -128,3 +128,19 @@ class TestTheSolverClassesAreInternal:
                          page.read_text(encoding="utf-8").splitlines(), 1)
                      if pattern.search(line)]
         assert not offenders, "\n".join(offenders)
+
+    def test_no_example_or_guide_reaches_the_native_extension(self):
+        """The compiled module is the engine's private layer: an example or a guide that
+        needs a quantity asks ``Mandacaru`` for it (``get_gw``, ``get_xas``, ...), and
+        ``mandacaru._native`` is not a name a user is taught."""
+        pattern = re.compile(r"(?:\bfrom\s+mandacaru\s+import\s+[^\n]*\b_native\b|"
+                             r"\bimport\s+mandacaru\._native\b|\bfrom\s+mandacaru\._native\b|"
+                             r"(?<![\w.])mandacaru\._native\.)")
+        pages = [REPO / "README.md", *sorted((REPO / "docs/source/guide").rglob("*.md")),
+                 *sorted((REPO / "examples").rglob("*.py"))]
+        offenders = [f"{page.relative_to(REPO)}:{number}"
+                     for page in pages if page.exists()
+                     for number, line in enumerate(
+                         page.read_text(encoding="utf-8").splitlines(), 1)
+                     if pattern.search(line)]
+        assert not offenders, "\n".join(offenders)

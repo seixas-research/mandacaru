@@ -51,10 +51,10 @@ use crate::{
     gradient::Hubbard, gradient::Layout, gradient::SpinOrbit, gradient::State, gradient::Term,
     hybrid_gradient, invalid, point_group::PointGroup, real::PeriodicReal, Crystal, Options,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{
     archive::Scalar, Context, Error, Real, Reservation, Result, SpatialGrid, C64,
 };
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
@@ -79,6 +79,9 @@ pub(crate) fn ion_tolerance<R: Real>() -> f64 {
 pub struct Core<'a> {
     pub radius: &'a [f64],
     pub values: &'a [f64],
+    /// The kinetic-energy density of this core when the record stores one (version 4); `None`
+    /// takes the von Weizsaecker form of `values`.
+    pub kinetic: Option<&'a [f64]>,
 }
 
 /// The plain inputs of the geometry (borrowed; nothing here is a dataset).
@@ -1008,6 +1011,7 @@ where
             self.inputs.grid,
             core.radius,
             core.values,
+            core.kinetic,
             self.inputs.sites.atoms[atom].center,
             axis,
         )?;

@@ -47,8 +47,8 @@ mod shared_state_support;
 mod cases;
 
 use cases::{simulated, Case, Item};
+use mandacaru_communications::{InProcess, Mpi, MpiRank, Traffic, Transport};
 use mandacaru_math::{Error, Result};
-use mandacaru_transport::{InProcess, Mpi, MpiRank, Traffic, Transport};
 use periodic_ranks_support::digest;
 
 /// Numbers a rank's report takes in the gather after two per list (the halves of its digest):

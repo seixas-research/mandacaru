@@ -90,9 +90,9 @@ pub mod spinor;
 pub mod state;
 
 use super::{hybrid_gradient, invalid, point_group::PointGroup};
+use mandacaru_communications::Ranks;
 use mandacaru_math::{product, Context, Error, Level, Real, Reservation, Result, C64};
 use mandacaru_models as models;
-use mandacaru_transport::Ranks;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 use std::ops::Range;

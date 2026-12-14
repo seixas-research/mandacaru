@@ -36,6 +36,7 @@ fn the_shares_partition_the_density() {
                 radius: d.r.as_slice(),
                 valence_density: d.valence_density.as_slice(),
                 core: None,
+                core_tau: None,
             })
             .collect();
         let atoms: Vec<Placed> = centers

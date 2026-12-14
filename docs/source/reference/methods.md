@@ -37,10 +37,18 @@ spinor point function, "relativistic exchange" the correction of a spin-orbit da
 | `lda` | lda | no | no | yes | yes | no | no | 1 | no |
 | `pbe` | pbe | yes | no | yes | yes | no | no | 0.94 | 0.83 |
 | `reg-pbe` | reg-pbe | yes | no | yes | yes | no | no | 0.94 | 0.83 |
-| `r2scan` | r2scan | yes | yes | no | yes | no | no | 1 | no |
-| `hse06` | hse06 | yes | no | yes | no | yes | no | no | no |
+| `rpbe` | rpbe | yes | no | yes | yes | no | no | 0.6 | no |
+| `pbesol` | pbesol | yes | no | yes | yes | no | no | 0.81 | 0.76 |
+| `r2scan` | r2scan | yes | yes | no | yes | no | no | 1 | 1 |
+| `hse06` | hse06 | yes | no | yes | yes | yes | no | 0.96 | 0.85 |
+| `b3lyp` | b3lyp | yes | no | yes | no | yes | no | 0.84 | 0.72 |
+| `pbe0` | pbe0 | yes | no | yes | no | yes | no | 0.96 | 0.85 |
+| `b2plyp` | b2plyp | yes | no | no | no | yes | no | no | no |
+| `pbe0-dh` | pbe0-dh | yes | no | no | no | yes | no | no | no |
+| `hse06-dh` | hse06-dh | yes | no | no | no | yes | no | no | no |
 | `pbe+rvv10` | pbe | yes | no | yes | yes | no | 6.3 | no | no |
 | `r2scan+rvv10` | r2scan | yes | yes | no | yes | no | 11.95 | no | no |
+| `hse06+rvv10` | hse06 | yes | no | yes | yes | yes | 6.3 | no | no |
 
 % END generated: functional registry
 
@@ -142,7 +150,7 @@ or without spin-orbit coupling) gets Bethe-Salpeter excitons, Tamm-Dancoff or, w
 Every other method raises, the rVV10 pairings (`pbe+rvv10`, `r2scan+rvv10`) raise because
 the nonlocal kernel is not implemented (and r2SCAN on a spinor reference, for the missing
 noncollinear meta-GGA kernel), and `energy_levels()` stays the quantum route.
-Giving the calculator `excited_state=` (`rhf`, `uhf` or `dft` on a molecule with a PAW-LCAO
+Giving the calculator `excited_state=` (`rhf`, `uhf`, `ghf` or `dft` on a molecule with a PAW-LCAO
 basis) makes `get_potential_energy()` and `get_forces()` those of one root
 ([Excited states of molecules](../guide/excited_states.md)).
 

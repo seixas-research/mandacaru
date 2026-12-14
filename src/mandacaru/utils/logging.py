@@ -83,6 +83,13 @@ def log_steps(path) -> int:
     return max((int(_LOG_STEPS.get(_key(t), 0)) for t in _targets(path)), default=0)
 
 
+def live_targets(path, trace: bool) -> tuple:
+    """``(path, append, echo)`` of ``Context.live_progress``: the log file a running step's rows
+    go to, whether the step appends to it (a first step's record replaces the file), and the
+    terminal of ``trace=True``."""
+    return path and os.fspath(path), bool(log_steps(path)), sys.stdout if trace else None
+
+
 def reset_log(path: str | None = None) -> None:
     """Forget the step counter of ``path`` (or of every path when ``None``)."""
     if path is None:
@@ -261,12 +268,10 @@ class Logger:
         self._previous_energy = energy_f
         self._emit(*lines)
 
-    def write_chain_step(self, step: int, move: str, length: int,
+    def write_chain_step(self, step: int, length: int,
                          energy: float, delta_energy: float,
-                         current_energy: float, temperature: float,
-                         log_acceptance: float, accepted: bool,
-                         energy_unit: str = "eV",
-                         optimizer_steps: int | None = None,
+                         current_energy: float, log_acceptance: float,
+                         accepted: bool, energy_unit: str = "eV",
                          action: str = "") -> None:
         """Append one row of the ``[MARKOV CHAIN]`` table (VASQA)."""
         if not self._table_open:
@@ -274,9 +279,9 @@ class Logger:
             self._table_open = True
         self._emit(*_R.chain_row(
             int(step), datetime.now().strftime("%H:%M:%S"),
-            str(move), int(length), float(energy), float(delta_energy),
-            float(current_energy), float(temperature), float(log_acceptance),
-            bool(accepted), energy_unit, optimizer_steps, str(action),
+            int(length), float(energy), float(delta_energy),
+            float(current_energy), float(log_acceptance),
+            bool(accepted), energy_unit, str(action),
         ))
 
     def write_summary(self, converged: bool | None, optimal_energy: float,

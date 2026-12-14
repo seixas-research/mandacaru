@@ -192,6 +192,7 @@ impl<T: Scalar> QuantumProblem<T> {
             // optimizer's own iterate may be a trial step, the best is not.
             let mut best: Option<(Vec<T>, T)> = None;
             let mut evaluations = 0usize;
+            let mut rows = optimizer::EvaluationRows::new();
             let capture: Option<CapturedScreen<T>> = (execution.is_none()
                 && options.reuse_evaluations)
                 .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
@@ -207,6 +208,7 @@ impl<T: Scalar> QuantumProblem<T> {
                         sparse_kernels: options.sparse_kernels,
                     },
                 )?;
+                rows.record(ctx, v.energy);
                 if let Some(plan) = &options.checkpoint {
                     evaluations += 1;
                     if best.as_ref().is_none_or(|(_, e)| v.energy < *e) {
@@ -606,6 +608,16 @@ impl<T: Scalar> QuantumProblem<T> {
                     success: outcome.success,
                     message: outcome.message.clone(),
                     num_parameters: parameters.len(),
+                });
+                ctx.report(|| {
+                    mandacaru_math::progress::Progress::new("growth")
+                        .count("iteration", iterations.len())
+                        .energy("energy", step_energy.report())
+                        .energy("reference", reference.report())
+                        .number("gradient_ha", final_gradient.report())
+                        .count("optimizer_steps", outcome.steps)
+                        .count("pool_index", selected)
+                        .text("operator", self.pool[selected].label.clone())
                 });
                 history.extend(outcome.history);
                 if let Some(plan) = &options.checkpoint {

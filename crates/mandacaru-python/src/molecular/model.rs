@@ -240,6 +240,17 @@ impl PyModel {
             source: Arc::new(model),
         })
     }
+    /// The model restricted to the active space `specification` (the JSON of the `active_space`
+    /// option) chosen among its own orbitals, the frozen core folded in.
+    fn active_space(&self, py: Python<'_>, specification: &str) -> PyResult<Self> {
+        let model = py
+            .detach(|| self.inner().with_active_space(&self.context, specification))
+            .map_err(error)?;
+        Ok(Self {
+            context: self.context.clone(),
+            source: Arc::new(model),
+        })
+    }
     fn fermion_terms(&self, py: Python<'_>) -> PyResult<crate::quantum::FermionTerms> {
         let n = 2 * self.inner().m;
         let _terms = self

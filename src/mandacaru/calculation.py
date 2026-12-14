@@ -73,10 +73,12 @@ class Mandacaru(ASEProperties, Calculator):
         early_reject=False, screen_hamiltonian_terms=None, strip_zero_operators=False, carry_hessian=False,
         kinetic="spectral", two_body=None, paw_dataset=None, project_translation="auto",
         kpts=None, crystal_orbitals="k-space", smearing=None, periodic_scf_options=None,
-        eigensolver="davidson", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None,
+        eigensolver="davidson", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None, save_state=None, load_state=None,
         exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None, solvent=None, solvent_optical_mode=None, electrolyte_conc=None, ionic_valence=None, electrolyte_temperature=None, pb_mode=None, ion_exclusion_scale=None, charge_analysis=None, electric_field=None, dipole_correction=False, sawtooth_center=None):
         super().__init__()
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
+        # What `set` merges new options into: the constructor's own arguments.
+        self._constructor_options = dict(opts)
         defaults = {
             k: p.default for k, p in inspect.signature(Mandacaru.__init__).parameters.items()
             if p.default is not inspect.Parameter.empty
@@ -118,7 +120,7 @@ class Mandacaru(ASEProperties, Calculator):
         self._session.validate_supplied_sources(
             native_model is not None, bool(opts["resources"]), parallelization is not None,
             opts["load_hamiltonian"] is not None, opts["load_crystal"] is not None,
-            opts["hamiltonian"] is not None, opts["n_spatial_orbitals"] is not None, opts["num_particles"] is not None,
+            opts["hamiltonian"] is not None, opts["n_spatial_orbitals"] is not None, opts["num_particles"] is not None, opts["active_space"] is not None,
         )
         layout = parse_parallelization(parallelization)
         if layout is not None:
@@ -163,6 +165,10 @@ class Mandacaru(ASEProperties, Calculator):
         ) = self._session.two_body(opts["two_body"])
         self._two_body_requested = opts["two_body"] is not None
         self._load_hamiltonian, self._save_hamiltonian = opts["load_hamiltonian"], opts["save_hamiltonian"]
+        # A supplied model holds the integrals of its orbitals, so an active space is chosen among
+        # them here (the frozen core folded in); the model given is not changed.
+        if native_model is not None and self._active_spec is not None:
+            native_model = native_model.active_space(json.dumps(self._active_spec))
         self._supplied_model, self._supplied_hamiltonian = native_model, opts["hamiltonian"]
         self._hamiltonian_orbitals, self._hamiltonian_particles = opts["n_spatial_orbitals"], opts["num_particles"]
         fmt = opts["hamiltonian_format"]
@@ -220,6 +226,11 @@ class Mandacaru(ASEProperties, Calculator):
         self.results, self._stages, self._native_marks, self._exit_hook_armed = {}, {}, [], False
         load_crystal = opts["load_crystal"]
         self._load_crystal, self._save_crystal = load_crystal, opts["save_crystal"]
+        self._save_state, self._load_state = opts["save_state"], opts["load_state"]
+        if self._save_state is not None and self._load_state is not None:
+            raise ValueError("save_state and load_state are two directions of one file: give one")
+        if self._load_state is not None and (opts["checkpoint"] is not None or opts["resume"] is not None):
+            raise ValueError("load_state reads a converged state instead of running the SCF: it cannot be combined with checkpoint or resume")
         self._kpts_spec, self._crystal_orbitals = _native.Session.kpts(opts["kpts"]), _native.Session.crystal_orbitals(opts["crystal_orbitals"])
         self._periodic_options, self._molecular_smearing = dict(opts["periodic_scf_options"] or {}), {}
         eigensolver = _native.Session.eigensolver(opts["eigensolver"])
@@ -684,7 +695,9 @@ class Mandacaru(ASEProperties, Calculator):
         if self._save_crystal:
             self.periodic_problem.save(str(self._save_crystal))
         self.context.release_freed_memory()
-        periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint)
+        states = {"save_state": None if self._save_state is None else str(self._save_state),
+                  "load_state": None if self._load_state is None else str(self._load_state)}
+        periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint, **states)
         return CalculationResult(
             method=self.method, context=self.context, raw=periodic.snapshot(include_matrices=False),
             periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry, periodic=periodic),
@@ -759,34 +772,38 @@ class Mandacaru(ASEProperties, Calculator):
                 crystal_orbitals=self._crystal_orbitals, kpts_workers=self.context.kpts, bands_workers=self.context.bands,
                 exxdiv_treatment=self._periodic_options["exxdiv_treatment"], xc=self._xc,
             )
-            if route == "periodic_dft":
-                result = self._periodic(value)
-            elif route == "periodic_quantum":
-                result = self._periodic_quantum(value, initial_parameters, callback)
-            elif route == "supplied_quantum":
-                result = self._quantum(None, initial_parameters, callback)
-            else:
-                hubbard.require_crystal(self._hubbard_u, value.pbc, method=self._method)
-                reference = self._mean_field(value)
-                if not reference.success:
-                    raise RuntimeError("native SCF did not converge")
-                if self._save_hamiltonian:
-                    reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
-                result = self._quantum(reference, initial_parameters, callback) if route == "molecular_quantum" else reference
-            self._geometry = value
-            if isinstance(source, Atoms):
-                self.atoms = source.copy()
-            self.result = hubbard.warn_shells(result)
-            cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-            periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and result.periodic is not None) else None
-            particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None) else None
-            self.results = self._session.run_results(
-                float(result.energy_hartree), float(result.free_energy_hartree),
-                cells=cells, periodic_magmom=periodic_magmom, particles=particles,
-            )
-            if self._charge_analysis:
-                methods = [self._charge_analysis] if isinstance(self._charge_analysis, str) else list(self._charge_analysis)
-                self.results["partial_charges"] = {m: self.result.partial_charges(method=m) for m in methods}
+            from .utils.logging import live_targets
+
+            # The rows of the run reach the log as each iteration ends; its record replaces them.
+            with self.context.live_progress(*live_targets(self.txt, self.trace), "Ha" if self._atomic_units else "eV"):
+                if (self._save_state or self._load_state) and route != "periodic_dft":
+                    raise ValueError("save_state and load_state keep the converged state of a crystal's SCF: this run is not one")
+                if route == "periodic_dft":
+                    result = self._periodic(value)
+                elif route == "periodic_quantum":
+                    result = self._periodic_quantum(value, initial_parameters, callback)
+                elif route == "supplied_quantum":
+                    result = self._quantum(None, initial_parameters, callback)
+                else:
+                    hubbard.require_crystal(self._hubbard_u, value.pbc, method=self._method)
+                    reference = self._mean_field(value)
+                    if not reference.success:
+                        raise RuntimeError("native SCF did not converge")
+                    if self._save_hamiltonian:
+                        reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
+                    result = self._quantum(reference, initial_parameters, callback) if route == "molecular_quantum" else reference
+                self._geometry = value
+                if isinstance(source, Atoms):
+                    self.atoms = source.copy()
+                self.result = hubbard.warn_shells(result)
+                cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
+                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and result.periodic is not None) else None
+                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None) else None
+                self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
+                                                         cells=cells, periodic_magmom=periodic_magmom, particles=particles)
+                if self._charge_analysis:
+                    methods = [self._charge_analysis] if isinstance(self._charge_analysis, str) else list(self._charge_analysis)
+                    self.results["partial_charges"] = {m: self.result.partial_charges(method=m) for m in methods}
             if self.trace or self.txt is not None:
                 from .integrations.reporting import write_calculation
 

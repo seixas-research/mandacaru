@@ -128,3 +128,15 @@ def band_path(calculation, path=None):
     raw = _native.band_path(
         calculation.context, cell, list(pbc), list(size), gamma=gamma, path=text, points=points)
     return KPath.from_native(raw)
+
+
+def ase_path(calculation, path=None, npoints=100):
+    """The ASE ``BandPath`` of the calculation's structure through ``path`` (labels, vertices or
+    ``None`` for the lattice's default), with ``npoints`` points: the engine builds the points."""
+    from ase.dft.kpoints import BandPath
+
+    atoms = _atoms(calculation)
+    text, points = path_arguments(path)
+    raw = _native.ase_band_path(np.ascontiguousarray(atoms.cell.array, dtype=float),
+                                [bool(p) for p in atoms.pbc], int(npoints), text, points)
+    return BandPath(atoms.cell, kpts=raw["kpoints"], special_points=raw["special_points"], path=raw["path"])

@@ -2,6 +2,7 @@
 //! 1. Bulk Silicon: PBE -> G0W0 gap opening + GW+BSE excitonic enhancement vs IPA.
 //! 2. Bulk LiF: strong-exciton benchmark (large G0W0 gap opening and large exciton binding energy).
 //! 3. 2D Monolayer h-BN: 2D slab Coulomb truncation (`CoulombTruncation::Slab2D`) in G0W0 + BSE.
+//! 4. The exchange self-energy on its own vectors, and the slab head's mini-zone mean.
 
 use crate::berry_support::{solve, solve_sized, Cell};
 use mandacaru_math::C64;
@@ -9,15 +10,16 @@ use mandacaru_periodic::{
     bloch_mesh::MeshIndex,
     gw::{
         bands::{gw_band_structure, gw_dos},
-        g0w0, GwRequest,
+        exchange_limit, g0w0, GwRequest,
     },
     optics::{
         bse::{operator, Request as BseRequest, Spin},
         dielectric::Kernel,
     },
-    screening::interaction::CoulombTruncation,
+    screening::interaction::{slab_head_average, CoulombTruncation},
 };
-use nalgebra::Matrix3;
+use nalgebra::{Matrix3, Vector3};
+use std::f64::consts::PI;
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
 
@@ -699,4 +701,111 @@ fn mos2_soc_g0w0_and_bse_a_b_excitons() {
         "MoS2 must have bright excitons"
     );
     assert!(op.to_txt(&ex, &summary).contains("[BSE EXCITONS]"));
+}
+
+/// `Sigma_x` runs over its own vectors, by default the largest sphere the density grid resolves,
+/// against the `V_xc` of that grid. Every term `|M|^2 v` is positive, so each state's `Sigma_x`
+/// falls as the vectors are added, and it reaches a plateau: the last quarter of the radius moves
+/// it by a small part of what the vectors past the response cutoff do. With the response cutoff
+/// it is the `Sigma_x` of the response vectors (the only one until 2026-12-14). Measured
+/// 2026-12-14 (Si 2 x 2 x 2 SZ): the largest shift past 1.8 Bohr^-1 is -0.880 eV, 3.4 Bohr^-1 to
+/// the grid's sphere -0.003 eV; the gaps 3.5946 / 2.7674 eV became 3.6035 / 2.7935 eV.
+#[test]
+fn the_exchange_self_energy_converges_on_its_own_vectors() {
+    let solved = solve_sized(&diamond_si([2, 2, 2]), "raw", "SZ");
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
+    let limit = exchange_limit(&sampler, &mesh);
+    let run = |exchange_cutoff: Option<f64>| {
+        let request = GwRequest {
+            cutoff: 1.8,
+            bands: Some((4, 4)),
+            exchange_cutoff,
+            ..GwRequest::default()
+        };
+        g0w0(&sampler, &mesh, &request).unwrap()
+    };
+    let response = run(Some(1.8));
+    let inner = run(Some(0.75 * limit));
+    let full = run(None);
+    assert_eq!(full.exchange_cutoff, limit);
+    assert!(full.to_txt().contains("exchange_cutoff_bohr-1"));
+    let (mut past_response, mut past_inner) = (0f64, 0f64);
+    for ((r, i), f) in response.states.iter().zip(&inner.states).zip(&full.states) {
+        assert!(f.sigma_x <= i.sigma_x + 1e-12 && i.sigma_x <= r.sigma_x + 1e-12);
+        past_response = past_response.max(r.sigma_x - f.sigma_x);
+        past_inner = past_inner.max(i.sigma_x - f.sigma_x);
+    }
+    eprintln!(
+        "Si Sigma_x: grid sphere {limit:.3} Bohr^-1; largest shift past 1.8 Bohr^-1 {:.4} eV, \
+         past {:.3} Bohr^-1 {:.4} eV; gaps {:.4} / {:.4} eV at the response cutoff, {:.4} / {:.4} eV",
+        -past_response * HA_TO_EV,
+        0.75 * limit,
+        -past_inner * HA_TO_EV,
+        response.qp_direct_gap * HA_TO_EV,
+        response.qp_indirect_gap * HA_TO_EV,
+        full.qp_direct_gap * HA_TO_EV,
+        full.qp_indirect_gap * HA_TO_EV,
+    );
+    assert!(past_response > 1e-3, "{past_response:e}");
+    assert!(past_inner < 0.05 * past_response, "{past_inner:e}");
+    let beyond = GwRequest {
+        exchange_cutoff: Some(1.01 * limit),
+        ..GwRequest::default()
+    };
+    let refused = g0w0(&sampler, &mesh, &beyond);
+    assert!(refused.is_err_and(|e| e.to_string().contains("exchange_cutoff")));
+}
+
+/// The slab head is the in-plane mini-zone mean of `4 pi / q^2 (1 - exp(-q L / 2))`, which
+/// diverges as `2 pi L / q` (the point value at `q = 0` was zero, which dropped the term). For
+/// `q L << 1` on a square zone of side `s` the mean is `2 pi L 4 ln(1 + sqrt 2) / s - pi L^2 / 2`
+/// (the mean of `1 / q` over the square is `4 ln(1 + sqrt 2) / s`). A sheet's screening lowers it
+/// and the unscreened tensor leaves it; a mesh sampled out of the plane is refused.
+#[test]
+fn the_slab_head_is_the_mini_zone_mean_of_the_two_dimensional_kernel() {
+    let (a, n, c) = (6.0, 4usize, 30.0);
+    let reciprocal = Matrix3::from_diagonal(&Vector3::new(2. * PI / a, 2. * PI / a, 2. * PI / c));
+    let mesh = MeshIndex::new([n, n, 1], [0.; 3]).unwrap();
+    let side = 2. * PI / a / n as f64;
+    let thin = 1e-3 / side;
+    let (screened, bare) =
+        slab_head_average(&reciprocal, &mesh, 2, thin, &Matrix3::identity(), 24).unwrap();
+    let expected = 2. * PI * thin * 4. * (1. + 2f64.sqrt()).ln() / side - 0.5 * PI * thin * thin;
+    eprintln!("slab head, q L << 1: {bare:.12e} against {expected:.12e}");
+    assert_eq!(screened, bare);
+    assert!(
+        (bare - expected).abs() < 1e-7 * expected,
+        "{bare:e} {expected:e}"
+    );
+
+    let sheet = Matrix3::from_diagonal(&Vector3::new(1.5, 1.5, 1.1));
+    let (screened, bare) = slab_head_average(&reciprocal, &mesh, 2, c, &sheet, 24).unwrap();
+    eprintln!("slab head, L = {c}: screened {screened:.6e}, bare {bare:.6e}");
+    assert!(screened > 0. && screened < bare);
+
+    let sampled = MeshIndex::new([n, n, 2], [0.; 3]).unwrap();
+    assert!(slab_head_average(&reciprocal, &sampled, 2, c, &sheet, 24).is_err());
+}
+
+/// The sphere terms of $\Sigma_x$ and $V_{xc}$ (one-center exchange, core-valence exchange and the
+/// dataset's one-center exchange-correlation): LiF at DZP on a 2x2x2 mesh opens its gap from the
+/// PBE 8.7 eV to experiment's 14.2 eV, where the plane-wave remainder of the spheres left 17.3 eV.
+#[test]
+fn lif_quasiparticle_gap_meets_experiment_with_the_sphere_terms() {
+    let cell = rocksalt_lif([2, 2, 2]);
+    let solved = solve_sized(&cell, "raw", "DZP");
+    let sampler = solved.sampler();
+    let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
+    let request = GwRequest {
+        cutoff: 1.8,
+        bands: Some((2, 2)),
+        ..GwRequest::default()
+    };
+    let gw = g0w0(&sampler, &mesh, &request).unwrap();
+    let (ks, qp) = (gw.ks_direct_gap * HA_TO_EV, gw.qp_direct_gap * HA_TO_EV);
+    assert!(
+        (13.0..15.5).contains(&qp) && qp > ks + 3.0,
+        "LiF G0W0 gap {qp:.3} eV from KS {ks:.3} eV (experiment 14.2)"
+    );
 }

@@ -434,31 +434,25 @@ impl PyRunLogRenderer {
     fn chain_row(
         step: i64,
         clock_time: &str,
-        move_name: &str,
         length: i64,
         energy: f64,
         delta_energy: f64,
         current_energy: f64,
-        temperature: f64,
         log_acceptance: f64,
         accepted: bool,
         energy_unit: &str,
-        optimizer_steps: Option<i64>,
         action: &str,
     ) -> Vec<String> {
         let input = ChainStepInput {
             step,
             clock_time,
-            move_name,
             length,
             energy,
             delta_energy,
             current_energy,
-            temperature,
             log_acceptance,
             accepted,
             energy_unit,
-            optimizer_steps,
             action,
         };
         run_log::render_chain_row(&input)

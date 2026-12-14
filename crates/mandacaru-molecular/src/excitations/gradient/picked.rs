@@ -38,12 +38,11 @@ pub fn pick<R: MolecularReal>(
     solve.num_states = solve
         .num_states
         .max(root + if previous.is_some() { 3 } else { 2 });
-    let found = crate::excitations::excitations_of(integrals, reference, &solve)?;
+    let found = crate::excitations::excitations(integrals, reference, &solve)?;
     let spin = found.spin;
     let count = found.energies.len();
     // A spinor state is followed by its complex half transition density (real and imaginary
-    // parts), with a phase-invariant overlap. The spinor lane is float64 (a float32 spinor
-    // reference is refused by `excitations_of`).
+    // parts), with a phase-invariant overlap, in the precision of the reference.
     let spinor = found.spinor.as_ref();
     let densities = |j: usize| -> Result<Vec<DMatrix<R>>> {
         if let Some(spinors) = spinor {
@@ -51,10 +50,7 @@ pub fn pick<R: MolecularReal>(
                 spinors,
                 found.channels[0].occupied,
                 j,
-            )
-            .into_iter()
-            .map(|d| d.map(R::constant))
-            .collect());
+            ));
         }
         (0..found.channels.len())
             .map(|c| found.transition_density(j, c))
@@ -83,16 +79,11 @@ pub fn pick<R: MolecularReal>(
             for j in 0..count {
                 let current = densities(j)?;
                 let value = match spinor {
-                    Some(_) => {
-                        let wide = |x: &[DMatrix<R>]| -> Vec<DMatrix<f64>> {
-                            x.iter().map(|d| d.map(|v| v.report())).collect()
-                        };
-                        R::constant(crate::excitations::spinor::gradient::transition_overlap(
-                            &s.map(|v| v.report()),
-                            &wide(&previous.transition),
-                            &wide(&current),
-                        ))
-                    }
+                    Some(_) => crate::excitations::spinor::gradient::transition_overlap(
+                        &s,
+                        &previous.transition,
+                        &current,
+                    ),
                     None => transition_overlap(&s, &previous.transition, &current),
                 };
                 if value > best.1 {
@@ -148,106 +139,75 @@ pub fn pick<R: MolecularReal>(
 }
 
 impl<R: MolecularReal> Picked<R> {
-    /// The state-averaged gradient of a spinor reference's group of degenerate roots. The spinor
-    /// lane is float64 (its kernels belong to the noncollinear models), so a float32 state is
-    /// refused by name.
+    /// The state-averaged gradient of a spinor reference's group of degenerate roots, in the
+    /// precision of the reference.
     fn spinor_gradient(
         &self,
         integrals: &MolecularIntegrals<R>,
         reference: &MeanField<R>,
     ) -> Result<ExcitedState<R>> {
-        let refused = || {
-            mandacaru_math::Error::Unsupported(
-                "the excited-state force of a spinor reference is float64 only: the noncollinear \
-                 kernels are not yet generic in the precision"
-                    .into(),
-            )
-        };
-        let (Some(integrals), Some(reference), Some(found)) = (
-            (integrals as &dyn std::any::Any).downcast_ref::<MolecularIntegrals<f64>>(),
-            (reference as &dyn std::any::Any).downcast_ref::<MeanField<f64>>(),
-            (&self.found as &dyn std::any::Any)
-                .downcast_ref::<crate::excitations::Excitations<f64>>(),
-        ) else {
-            return Err(refused());
-        };
-        let (root, spin) = (self.root, self.spin);
-        let (omega, separation) = (self.excitation.report(), self.separation.report());
-        {
-            let mut state = crate::excitations::spinor::gradient::state_gradient(
-                integrals,
-                reference,
-                found,
-                self.group[0],
+        let found = &self.found;
+        let mut state = crate::excitations::spinor::gradient::state_gradient(
+            integrals,
+            reference,
+            found,
+            self.group[0],
+        )?
+        .0;
+        for &j in &self.group[1..] {
+            let other = crate::excitations::spinor::gradient::state_gradient(
+                integrals, reference, found, j,
             )?
             .0;
-            for &j in &self.group[1..] {
-                let other = crate::excitations::spinor::gradient::state_gradient(
-                    integrals, reference, found, j,
-                )?
-                .0;
-                let total = state.gradient.total.as_mut_slice();
-                total
-                    .iter_mut()
-                    .zip(other.gradient.total.as_slice())
-                    .for_each(|(a, b)| *a += b);
-                for ((_, a), (_, b)) in state.parts.iter_mut().zip(&other.parts) {
-                    a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
-                }
-                state.relaxed += &other.relaxed;
-                for (a, b) in state.transition.iter_mut().zip(&other.transition) {
-                    *a += b;
-                }
-                state.energy_weighted += &other.energy_weighted;
-                state.z_residual = state.z_residual.max(other.z_residual);
-                state.z_iterations += other.z_iterations;
+            let total = state.gradient.total.as_mut_slice();
+            total
+                .iter_mut()
+                .zip(other.gradient.total.as_slice())
+                .for_each(|(a, &b)| *a += b);
+            for ((_, a), (_, b)) in state.parts.iter_mut().zip(&other.parts) {
+                a.iter_mut().zip(b).for_each(|(x, &y)| *x += y);
             }
-            if self.group.len() > 1 {
-                let share = 1. / self.group.len() as f64;
-                state
-                    .gradient
-                    .total
-                    .as_mut_slice()
-                    .iter_mut()
-                    .for_each(|a| *a *= share);
-                state
-                    .parts
-                    .iter_mut()
-                    .for_each(|(_, a)| a.iter_mut().for_each(|x| *x *= share));
-                state.relaxed *= share;
-                state.transition.iter_mut().for_each(|a| *a *= share);
-                state.energy_weighted *= share;
+            state.relaxed += &other.relaxed;
+            for (a, b) in state.transition.iter_mut().zip(&other.transition) {
+                *a += b;
             }
-            let state = ExcitedState::<f64> {
-                root,
-                spin,
-                excitation: omega,
-                energy: self.energy.report(),
-                gradient: state.gradient,
-                parts: state.parts,
-                relaxed: state.relaxed,
-                transition: state.transition,
-                energy_weighted: state.energy_weighted,
-                separation,
-                z_residual: state.z_residual,
-                z_iterations: state.z_iterations,
-                root_residual: self.root_residual.report(),
-                followed: Followed {
-                    root: self.followed.root,
-                    transition: self
-                        .followed
-                        .transition
-                        .iter()
-                        .map(|d| d.map(|v| v.report()))
-                        .collect(),
-                },
-                overlap: self.overlap.map(|v| v.report()),
-            };
-            (Box::new(state) as Box<dyn std::any::Any>)
-                .downcast::<ExcitedState<R>>()
-                .map(|state| *state)
-                .map_err(|_| refused())
+            state.energy_weighted += &other.energy_weighted;
+            state.z_residual = nalgebra::RealField::max(state.z_residual, other.z_residual);
+            state.z_iterations += other.z_iterations;
         }
+        if self.group.len() > 1 {
+            let share = R::constant(1. / self.group.len() as f64);
+            state
+                .gradient
+                .total
+                .as_mut_slice()
+                .iter_mut()
+                .for_each(|a| *a *= share);
+            state
+                .parts
+                .iter_mut()
+                .for_each(|(_, a)| a.iter_mut().for_each(|x| *x *= share));
+            state.relaxed *= share;
+            state.transition.iter_mut().for_each(|a| *a *= share);
+            state.energy_weighted *= share;
+        }
+        Ok(ExcitedState {
+            root: self.root,
+            spin: self.spin,
+            excitation: self.excitation,
+            energy: self.energy,
+            gradient: state.gradient,
+            parts: state.parts,
+            relaxed: state.relaxed,
+            transition: state.transition,
+            energy_weighted: state.energy_weighted,
+            separation: self.separation,
+            z_residual: state.z_residual,
+            z_iterations: state.z_iterations,
+            root_residual: self.root_residual,
+            followed: self.followed.clone(),
+            overlap: self.overlap,
+        })
     }
 
     /// The excited state with its analytic gradient (`integrals` and `reference` those it was
@@ -588,37 +548,35 @@ impl<R: MolecularReal> Picked<R> {
                 parts.push(("current", force));
             }
             if let Some(hybrid) = &ground.hybrid {
-                let wide = ground.wide()?;
                 let (orbitals, couplings) = ground.coupled_directions(&p, &t, &vs)?;
                 let ao = |x: &[DMatrix<R>; 2]| {
                     [0, 1].map(|s| {
                         let c = &ground.channel(s).raw;
-                        (c * &x[s] * c.transpose()).map(|z| z.report())
+                        c * &x[s] * c.transpose()
                     })
                 };
                 let (d0, p, t) = (ao(&d0), ao(&p), ao(&t));
                 let fraction = hybrid.fraction.report();
-                let narrowed = |x: Vec<f64>| x.into_iter().map(R::constant).collect::<Vec<R>>();
                 parts.push((
                     "hybrid_spheres",
-                    narrowed(setup.hybrid_sphere_derivative(
-                        wide,
+                    setup.hybrid_sphere_derivative(
+                        integrals,
                         hybrid.omega,
                         fraction,
                         [&d0[0], &d0[1]],
                         [&p[0], &p[1]],
                         [&t[0], &t[1]],
-                    )?),
+                    )?,
                 ));
                 parts.push((
                     "hybrid_exchange",
-                    narrowed(wide.coupled_exchange_gradient(
+                    integrals.coupled_exchange_gradient(
                         setup,
                         &orbitals,
                         &couplings,
                         hybrid.omega,
                         fraction,
-                    )?),
+                    )?,
                 ));
             }
             finish(gradient, parts)

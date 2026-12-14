@@ -70,6 +70,7 @@ mod periodic_spinor;
 mod periodic_spinor_directions;
 mod periodic_spinor_reduced_mesh;
 mod periodic_spinor_tetrahedron;
+mod periodic_state;
 mod periodic_time_reversal_mesh;
 mod periodic_unfolded_dos;
 mod setup_basis_gradient;

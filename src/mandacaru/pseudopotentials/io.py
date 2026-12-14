@@ -44,12 +44,15 @@ from __future__ import annotations
 from functools import lru_cache
 import os
 
+from .. import _native
 from .dataset import PseudoPotential
 
 #: Identifies a Mandacaru pseudopotential file.
 FORMAT_TAG = "mandacaru-pseudopotential"
-#: The only schema version: 3, with the core states.
-FORMAT_VERSION = 3
+#: The schema version a build writes (4: the core-hole kind and the smooth core's kinetic
+#: density, on top of version 3's core states) and the oldest it reads; the Rust record owns both.
+FORMAT_VERSION = _native.PAW_FORMAT_VERSION
+OLDEST_VERSION = _native.PAW_OLDEST_FORMAT_VERSION
 
 #: File formats understood by ``format=``.
 PSEUDO_FORMATS = ("parquet", "json")
@@ -247,7 +250,6 @@ def load_library_dataset(symbol: str, folder: str, family: str, cache: dict,
             f"Generate it with mandacaru-build --pp {family} --element {symbol} --install.")
     # The content, identified: a path names a checkout that can change under
     # it, so the run log records this digest beside the file's name.
-    from .. import _native
     from .native_context import context
     digest = _native.paw_content_sha256(context(), path)
     pp = load_pseudopotential(path)

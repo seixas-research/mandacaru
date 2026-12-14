@@ -525,8 +525,8 @@ fn tensor_of(
     let mut static_tensor = last[0].map(|row| row.map(|v| v.re));
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
-        if mode == crate::solvation::SolventOpticalMode::Nonequilibrium {
-            let f_cav2 = model.onsager_cavity_factor().powi(2);
+        if mode != crate::solvation::SolventOpticalMode::GsOnly {
+            let f_cav2 = model.onsager_cavity_factor(mode).powi(2);
             for t in &mut tensor {
                 for a in 0..3 {
                     for b in 0..3 {

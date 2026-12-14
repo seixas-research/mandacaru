@@ -273,8 +273,16 @@ impl Device {
     }
 
     /// Encodes with `encode` into a fresh command buffer, commits it and waits for it, holding the
-    /// device for the whole command.
+    /// device for the whole command. The command runs inside an autorelease pool, so the buffers
+    /// and encoders Metal autoreleased are freed when it returns, not when the thread exits.
     pub(crate) fn submit(
+        &self,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>,
+    ) -> Result<()> {
+        objc2::rc::autoreleasepool(|_| self.submit_in_pool(encode))
+    }
+
+    fn submit_in_pool(
         &self,
         encode: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<()>,
     ) -> Result<()> {

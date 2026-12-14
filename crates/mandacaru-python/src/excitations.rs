@@ -2,7 +2,7 @@
 //! Python is detached for the solve, and owned arrays come back. No numerics here;
 //! `mandacaru_molecular::excitations` computes every value (atomic units).
 use super::{array, error, molecular::PyMeanField, Array, PySpatialGrid};
-use mandacaru_math::{units, Context, C64};
+use mandacaru_math::{units, Context};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{spectrum::line_spectrum as broaden, spectrum::LineShape};
 use mandacaru_molecular::{
@@ -11,6 +11,7 @@ use mandacaru_molecular::{
     excitations::Track, MeanField, MolecularIntegrals,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use numpy::PyReadonlyArray1;
 use pyo3::{
     exceptions::{PyTypeError, PyValueError},
@@ -88,8 +89,24 @@ fn stack<'py, T: numpy::Element + nalgebra::Scalar>(
 /// integrals their transition densities are sampled on.
 #[pyclass(name = "MolecularExcitations", module = "mandacaru._native", frozen)]
 pub struct PyExcitations {
-    inner: Excitations,
-    integrals: Arc<MolecularIntegrals>,
+    solved: Solved,
+}
+
+/// The roots in the precision they were solved in: a float32 molecule's collinear response runs
+/// in float32 on its float32 integrals, and its arrays leave as `float32`.
+enum Solved {
+    Float64(Excitations, Arc<MolecularIntegrals>),
+    Float32(Excitations<f32>, Arc<MolecularIntegrals<f32>>),
+}
+
+/// Run `$body` with `$e` the roots and `$integrals` their integrals, in either precision.
+macro_rules! either {
+    ($solved:expr, |$e:ident, $integrals:ident| $body:expr) => {
+        match $solved {
+            Solved::Float64($e, $integrals) => $body,
+            Solved::Float32($e, $integrals) => $body,
+        }
+    };
 }
 
 #[pymethods]
@@ -113,123 +130,7 @@ impl PyExcitations {
     /// `grid_lanes` built, `grid_passes`, `poisson_solves` and `xc_evaluations` (all zero for a
     /// spinor reference; the grid counts are zero for Hartree-Fock).
     fn data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let e = &self.inner;
-        let n = e.energies.len();
-        let out = PyDict::new(py);
-        out.set_item("approximation", e.approximation.name())?;
-        out.set_item("spin", e.spin.name())?;
-        out.set_item("kernel", e.coupling.name())?;
-        out.set_item("functional", e.functional.clone())?;
-        out.set_item("energies_ha", array(py, &[n], e.energies.clone())?)?;
-        let wavelengths = e
-            .energies
-            .iter()
-            .map(|&w| units::wavelength_nm(w))
-            .collect::<mandacaru_math::Result<Vec<f64>>>()
-            .map_err(error)?;
-        out.set_item("wavelengths_nm", array(py, &[n], wavelengths)?)?;
-        out.set_item(
-            "oscillator_strengths",
-            array(py, &[n], e.oscillator_strengths.clone())?,
-        )?;
-        let moments = |real: &[[f64; 3]], complex: Option<&Vec<[C64; 3]>>| match complex {
-            Some(c) => {
-                array(py, &[n, 3], c.iter().flatten().copied().collect()).map(|a| a.into_any())
-            }
-            None => {
-                array(py, &[n, 3], real.iter().flatten().copied().collect()).map(|a| a.into_any())
-            }
-        };
-        let spinor = e.spinor.as_ref();
-        out.set_item(
-            "transition_dipoles_bohr",
-            moments(&e.transition_dipoles, spinor.map(|s| &s.transition_dipoles))?,
-        )?;
-        out.set_item(
-            "velocity_oscillator_strengths",
-            array(py, &[n], e.velocity_oscillator_strengths.clone())?,
-        )?;
-        out.set_item(
-            "transition_velocities_bohr_inverse",
-            moments(
-                &e.transition_velocities,
-                spinor.map(|s| &s.transition_velocities),
-            )?,
-        )?;
-        let channels = e.channels.len();
-        let per_channel = |all: &[Vec<DMatrix<f64>>]| -> PyResult<Vec<Array<'py, f64>>> {
-            (0..channels)
-                .map(|c| stack(py, &all.iter().map(|root| &root[c]).collect::<Vec<_>>()))
-                .collect()
-        };
-        if let Some(s) = spinor {
-            out.set_item("plus", vec![stack(py, &s.plus.iter().collect::<Vec<_>>())?])?;
-            out.set_item(
-                "minus",
-                vec![stack(py, &s.minus.iter().collect::<Vec<_>>())?],
-            )?;
-        } else {
-            out.set_item("plus", per_channel(&e.plus)?)?;
-            out.set_item("minus", per_channel(&e.minus)?)?;
-        }
-        let transitions: Vec<Vec<(usize, usize, usize, f64)>> = e
-            .transitions
-            .iter()
-            .map(|root| {
-                root.iter()
-                    .map(|t| (t.channel, t.occupied, t.virtual_orbital, t.weight))
-                    .collect()
-            })
-            .collect();
-        out.set_item("transitions", transitions)?;
-        out.set_item("nto_weights", e.nto_weights.clone())?;
-        out.set_item("one_center_hartree_ha", e.one_center_hartree.clone())?;
-        out.set_item("one_center_xc_ha", e.one_center_xc.clone())?;
-        out.set_item(
-            "occupied",
-            e.channels.iter().map(|c| c.occupied).collect::<Vec<_>>(),
-        )?;
-        out.set_item(
-            "virtual",
-            e.channels
-                .iter()
-                .map(|c| c.virtual_orbitals)
-                .collect::<Vec<_>>(),
-        )?;
-        out.set_item(
-            "orbital_energies_ha",
-            e.channels
-                .iter()
-                .map(|c| c.orbital_energies.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        out.set_item(
-            "spin_squared",
-            e.spin_squared
-                .as_ref()
-                .map(|s| array(py, &[s.len()], s.clone()))
-                .transpose()?,
-        )?;
-        out.set_item("reference_spin_squared", e.reference_spin_squared)?;
-        out.set_item(
-            "irreps",
-            e.symmetry.labeled().then(|| e.symmetry.labels.clone()),
-        )?;
-        out.set_item("irrep_blocking", e.symmetry.summary())?;
-        out.set_item("requested", e.requested)?;
-        out.set_item("added", e.added)?;
-        out.set_item("degenerate_tolerance_ha", excitations::DEGENERATE_ROOTS)?;
-        out.set_item("residuals", e.residuals.clone())?;
-        out.set_item("iterations", e.iterations)?;
-        out.set_item("applications", e.applications)?;
-        let work = PyDict::new(py);
-        work.set_item("pair_products", e.products)?;
-        work.set_item("grid_lanes", e.work.lanes)?;
-        work.set_item("grid_passes", e.work.passes)?;
-        work.set_item("poisson_solves", e.work.poisson)?;
-        work.set_item("xc_evaluations", e.work.xc)?;
-        out.set_item("work", work)?;
-        Ok(out)
+        either!(&self.solved, |e, _integrals| data_of(py, e))
     }
     /// `(weights, occupied, empty)`: the natural transition orbitals of `root` in spin channel
     /// `channel` (0 for a closed shell; 0 alpha, 1 beta), columns in the nonorthogonal atomic
@@ -242,28 +143,27 @@ impl PyExcitations {
         py: Python<'py>,
         root: usize,
         channel: usize,
-    ) -> PyResult<(Vec<f64>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-        if self.inner.spinor.is_some() {
-            one_spinor_channel(channel)?;
-            let (weights, holes, particles) = self
-                .inner
-                .spinor_natural_transition_orbitals(root)
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        either!(&self.solved, |e, _integrals| {
+            if e.spinor.is_some() {
+                one_spinor_channel(channel)?;
+                let (weights, holes, particles) =
+                    e.spinor_natural_transition_orbitals(root).map_err(error)?;
+                return Ok((
+                    weights.into_pyobject(py)?.into_any(),
+                    rows(py, &holes)?.into_any(),
+                    rows(py, &particles)?.into_any(),
+                ));
+            }
+            let (weights, occupied, empty) = e
+                .natural_transition_orbitals(root, channel)
                 .map_err(error)?;
-            return Ok((
-                weights,
-                rows(py, &holes)?.into_any(),
-                rows(py, &particles)?.into_any(),
-            ));
-        }
-        let (weights, occupied, empty) = self
-            .inner
-            .natural_transition_orbitals(root, channel)
-            .map_err(error)?;
-        Ok((
-            weights,
-            rows(py, &occupied)?.into_any(),
-            rows(py, &empty)?.into_any(),
-        ))
+            Ok((
+                weights.into_pyobject(py)?.into_any(),
+                rows(py, &occupied)?.into_any(),
+                rows(py, &empty)?.into_any(),
+            ))
+        })
     }
     /// The symmetrized transition density matrix of `root` in spin channel `channel` in the
     /// nonorthogonal atomic basis. On a spinor reference it is the complex `2m x 2m` matrix
@@ -275,19 +175,14 @@ impl PyExcitations {
         root: usize,
         channel: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(spinors) = &self.inner.spinor {
-            one_spinor_channel(channel)?;
-            let p = spinors.transition_density_matrix(root).map_err(error)?;
-            return Ok(rows(py, &p)?.into_any());
-        }
-        Ok(rows(
-            py,
-            &self
-                .inner
-                .transition_density(root, channel)
-                .map_err(error)?,
-        )?
-        .into_any())
+        either!(&self.solved, |e, _integrals| {
+            if let Some(spinors) = e.spinor.as_ref() {
+                one_spinor_channel(channel)?;
+                let p = spinors.transition_density_matrix(root).map_err(error)?;
+                return Ok(rows(py, &p)?.into_any());
+            }
+            Ok(rows(py, &e.transition_density(root, channel).map_err(error)?)?.into_any())
+        })
     }
     /// The transition density of `root` sampled on `grid` (the integration grid by default;
     /// `Excitations::transition_field`): `channel=None` the charge transition density (a
@@ -307,8 +202,6 @@ impl PyExcitations {
         grid: Option<&PySpatialGrid>,
         component: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let integrals = &self.integrals;
-        let grid = grid.map_or(&integrals.grid, |grid| &grid.inner);
         let imaginary = match component {
             "real" => false,
             "imag" => true,
@@ -318,27 +211,38 @@ impl PyExcitations {
                 ))
             }
         };
-        let field = if self.inner.spinor.is_some() {
-            let [real, imag] = py
-                .detach(|| {
-                    self.inner
-                        .spinor_transition_field(integrals, root, channel.unwrap_or(0), grid)
-                })
-                .map_err(error)?;
-            if imaginary {
-                imag
-            } else {
-                real
-            }
-        } else {
-            if imaginary {
-                return Err(PyValueError::new_err(
-                    "the transition density of a real reference is real: component=\"real\"",
-                ));
-            }
-            py.detach(|| self.inner.transition_field(integrals, root, channel, grid))
-                .map_err(error)?
-        };
+        let (field, grid, geometry, charges) = either!(&self.solved, |e, integrals| {
+            let grid = grid.map_or(&integrals.grid, |grid| &grid.inner);
+            let field = match e.spinor.is_some() {
+                true => {
+                    let [real, imag] = py
+                        .detach(|| {
+                            e.spinor_transition_field(integrals, root, channel.unwrap_or(0), grid)
+                        })
+                        .map_err(error)?;
+                    if imaginary {
+                        imag
+                    } else {
+                        real
+                    }
+                }
+                false => {
+                    if imaginary {
+                        return Err(PyValueError::new_err(
+                            "the transition density of a real reference is real: component=\"real\"",
+                        ));
+                    }
+                    py.detach(|| e.transition_field(integrals, root, channel, grid))
+                        .map_err(error)?
+                }
+            };
+            (
+                field,
+                grid,
+                &integrals.geometry,
+                integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
+            )
+        });
         let out = PyDict::new(py);
         out.set_item(
             "data",
@@ -358,11 +262,7 @@ impl PyExcitations {
                 inner: grid.clone(),
             },
         )?;
-        set_geometry_items(
-            &out,
-            &integrals.geometry,
-            integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
-        )?;
+        set_geometry_items(&out, geometry, charges)?;
         Ok(out)
     }
     #[pyo3(signature=(root, index=0, kind="occupied", channel=0, grid=None, component="auto", spin_component=None))]
@@ -378,28 +278,35 @@ impl PyExcitations {
         component: &str,
         spin_component: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let integrals = &self.integrals;
-        let grid = grid.map_or(&integrals.grid, |g| &g.inner);
-        let (weight, field) = py
-            .detach(|| {
-                self.inner.natural_transition_orbital_field(
-                    integrals,
-                    root,
-                    index,
-                    kind,
-                    channel,
-                    grid,
-                    component,
-                    spin_component,
-                )
-            })
-            .map_err(error)?;
         let out = PyDict::new(py);
+        let (field, grid, geometry, charges) = either!(&self.solved, |e, integrals| {
+            let grid = grid.map_or(&integrals.grid, |g| &g.inner);
+            let (weight, field) = py
+                .detach(|| {
+                    e.natural_transition_orbital_field(
+                        integrals,
+                        root,
+                        index,
+                        kind,
+                        channel,
+                        grid,
+                        component,
+                        spin_component,
+                    )
+                })
+                .map_err(error)?;
+            out.set_item("weight", weight)?;
+            (
+                field,
+                grid,
+                &integrals.geometry,
+                integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
+            )
+        });
         out.set_item(
             "data",
             array(py, &grid.index.shape(), field.values.as_slice().to_vec())?,
         )?;
-        out.set_item("weight", weight)?;
         out.set_item("integral", field.integral)?;
         out.set_item("norm", field.norm)?;
         out.set_item("component", field.component)?;
@@ -409,13 +316,129 @@ impl PyExcitations {
                 inner: grid.clone(),
             },
         )?;
-        set_geometry_items(
-            &out,
-            &integrals.geometry,
-            integrals.corrections.as_ref().map(|c| c.charges.as_slice()),
-        )?;
+        set_geometry_items(&out, geometry, charges)?;
         Ok(out)
     }
+}
+
+/// [`PyExcitations::data`] of roots solved in `R`.
+fn data_of<'py, R>(py: Python<'py>, e: &Excitations<R>) -> PyResult<Bound<'py, PyDict>>
+where
+    R: mandacaru_molecular::real::MolecularReal + numpy::Element + IntoPyObject<'py>,
+    Complex<R>: numpy::Element,
+{
+    let n = e.energies.len();
+    let out = PyDict::new(py);
+    out.set_item("approximation", e.approximation.name())?;
+    out.set_item("spin", e.spin.name())?;
+    out.set_item("kernel", e.coupling.name())?;
+    out.set_item("functional", e.functional.clone())?;
+    out.set_item("energies_ha", array(py, &[n], e.energies.clone())?)?;
+    let wavelengths = e
+        .energies
+        .iter()
+        .map(|&w| units::wavelength_nm(w))
+        .collect::<mandacaru_math::Result<Vec<R>>>()
+        .map_err(error)?;
+    out.set_item("wavelengths_nm", array(py, &[n], wavelengths)?)?;
+    out.set_item(
+        "oscillator_strengths",
+        array(py, &[n], e.oscillator_strengths.clone())?,
+    )?;
+    let moments = |real: &[[R; 3]], complex: Option<&Vec<[Complex<R>; 3]>>| match complex {
+        Some(c) => array(py, &[n, 3], c.iter().flatten().copied().collect()).map(|a| a.into_any()),
+        None => array(py, &[n, 3], real.iter().flatten().copied().collect()).map(|a| a.into_any()),
+    };
+    let spinor = e.spinor.as_ref();
+    out.set_item(
+        "transition_dipoles_bohr",
+        moments(&e.transition_dipoles, spinor.map(|s| &s.transition_dipoles))?,
+    )?;
+    out.set_item(
+        "velocity_oscillator_strengths",
+        array(py, &[n], e.velocity_oscillator_strengths.clone())?,
+    )?;
+    out.set_item(
+        "transition_velocities_bohr_inverse",
+        moments(
+            &e.transition_velocities,
+            spinor.map(|s| &s.transition_velocities),
+        )?,
+    )?;
+    let channels = e.channels.len();
+    let per_channel = |all: &[Vec<DMatrix<R>>]| -> PyResult<Vec<Array<'py, R>>> {
+        (0..channels)
+            .map(|c| stack(py, &all.iter().map(|root| &root[c]).collect::<Vec<_>>()))
+            .collect()
+    };
+    if let Some(s) = spinor {
+        out.set_item("plus", vec![stack(py, &s.plus.iter().collect::<Vec<_>>())?])?;
+        out.set_item(
+            "minus",
+            vec![stack(py, &s.minus.iter().collect::<Vec<_>>())?],
+        )?;
+    } else {
+        out.set_item("plus", per_channel(&e.plus)?)?;
+        out.set_item("minus", per_channel(&e.minus)?)?;
+    }
+    let transitions: Vec<Vec<(usize, usize, usize, R)>> = e
+        .transitions
+        .iter()
+        .map(|root| {
+            root.iter()
+                .map(|t| (t.channel, t.occupied, t.virtual_orbital, t.weight))
+                .collect()
+        })
+        .collect();
+    out.set_item("transitions", transitions)?;
+    out.set_item("nto_weights", e.nto_weights.clone())?;
+    out.set_item("one_center_hartree_ha", e.one_center_hartree.clone())?;
+    out.set_item("one_center_xc_ha", e.one_center_xc.clone())?;
+    out.set_item(
+        "occupied",
+        e.channels.iter().map(|c| c.occupied).collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "virtual",
+        e.channels
+            .iter()
+            .map(|c| c.virtual_orbitals)
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "orbital_energies_ha",
+        e.channels
+            .iter()
+            .map(|c| c.orbital_energies.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "spin_squared",
+        e.spin_squared
+            .as_ref()
+            .map(|s| array(py, &[s.len()], s.clone()))
+            .transpose()?,
+    )?;
+    out.set_item("reference_spin_squared", e.reference_spin_squared)?;
+    out.set_item(
+        "irreps",
+        e.symmetry.labeled().then(|| e.symmetry.labels.clone()),
+    )?;
+    out.set_item("irrep_blocking", e.symmetry.summary())?;
+    out.set_item("requested", e.requested)?;
+    out.set_item("added", e.added)?;
+    out.set_item("degenerate_tolerance_ha", excitations::DEGENERATE_ROOTS)?;
+    out.set_item("residuals", e.residuals.clone())?;
+    out.set_item("iterations", e.iterations)?;
+    out.set_item("applications", e.applications)?;
+    let work = PyDict::new(py);
+    work.set_item("pair_products", e.products)?;
+    work.set_item("grid_lanes", e.work.lanes)?;
+    work.set_item("grid_passes", e.work.passes)?;
+    work.set_item("poisson_solves", e.work.poisson)?;
+    work.set_item("xc_evaluations", e.work.xc)?;
+    out.set_item("work", work)?;
+    Ok(out)
 }
 
 /// The lowest `num_states` excitations of a converged closed-shell molecular reference
@@ -442,14 +465,28 @@ pub fn molecular_excitations(
         max_iterations,
         ..Request::new(num_states)
     };
-    let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
-    let inner = py
-        .detach(|| excitations::excitations(&integrals, &reference, &request))
-        .map_err(error)?;
-    Ok(PyExcitations { inner, integrals })
+    // A float32 molecule's reference (collinear or spinor) responds in float32, on the float32
+    // integrals its SCF ran on: the operator, the kernel, the Davidson search and the moments.
+    let solved = match &mean_field.narrow {
+        Some((integrals, reference)) => {
+            let (integrals, reference) = (integrals.clone(), reference.clone());
+            let inner = py
+                .detach(|| excitations::excitations(&integrals, &reference, &request))
+                .map_err(error)?;
+            Solved::Float32(inner, integrals)
+        }
+        None => {
+            let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
+            let inner = py
+                .detach(|| excitations::excitations(&integrals, &reference, &request))
+                .map_err(error)?;
+            Solved::Float64(inner, integrals)
+        }
+    };
+    Ok(PyExcitations { solved })
 }
 
-/// The calculator's `excited_state=` request (`Mandacaru(method="dft", "rhf" or "uhf",
+/// The calculator's `excited_state=` request (`Mandacaru(method="dft", "rhf", "uhf" or "ghf",
 /// excited_state={...})`, a spinor Kohn-Sham reference included),
 /// parsed here, and the state it followed at the previous geometry of a scan.
 #[pyclass(name = "ExcitedStateTarget", module = "mandacaru._native", frozen)]
@@ -458,17 +495,26 @@ pub struct PyExcitedStateTarget {
     root: usize,
     track: Track,
     previous: Mutex<Option<Followed>>,
+    /// The state followed at the previous geometry of a float32 molecule's scan.
+    previous_narrow: Mutex<Option<Followed<f32>>>,
 }
 
 /// One excited state of a Kohn-Sham or Hartree-Fock reference, how its root was picked, and its gradient once
 /// asked for (an energy alone needs only the excitation solve).
 pub struct Excited {
-    picked: Picked,
+    picked: Pick,
     approximation: Approximation,
     track: Track,
     /// The root the previous geometry followed (`Track::Overlap`), if any.
     from: Option<usize>,
-    gradient: Mutex<Option<Arc<ExcitedState>>>,
+}
+
+/// The picked state and its gradient once asked for, in the precision of the reference it was
+/// solved on: a float32 molecule's collinear reference picks and differentiates its root in
+/// float32, on its float32 integrals.
+enum Pick {
+    Float64(Picked, Mutex<Option<Arc<ExcitedState>>>),
+    Float32(Picked<f32>, Mutex<Option<Arc<ExcitedState<f32>>>>),
 }
 
 impl PyExcitedStateTarget {
@@ -480,18 +526,40 @@ impl PyExcitedStateTarget {
         integrals: &MolecularIntegrals,
         reference: &MeanField,
     ) -> mandacaru_math::Result<Excited> {
-        let mut previous = self.previous.lock().unwrap_or_else(|p| p.into_inner());
+        let (picked, from) = self.pick_in(integrals, reference, &self.previous)?;
+        Ok(self.excited(Pick::Float64(picked, Mutex::new(None)), from))
+    }
+    /// [`Self::solve`] on a float32 molecule's collinear reference, in float32.
+    pub(crate) fn solve_narrow(
+        &self,
+        integrals: &MolecularIntegrals<f32>,
+        reference: &MeanField<f32>,
+    ) -> mandacaru_math::Result<Excited> {
+        let (picked, from) = self.pick_in(integrals, reference, &self.previous_narrow)?;
+        Ok(self.excited(Pick::Float32(picked, Mutex::new(None)), from))
+    }
+    /// The root this request picks in the precision `R` of `reference`, and the root it followed
+    /// from `previous`; the picked state becomes the one `previous` follows next.
+    fn pick_in<R: mandacaru_molecular::real::MolecularReal>(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+        previous: &Mutex<Option<Followed<R>>>,
+    ) -> mandacaru_math::Result<(Picked<R>, Option<usize>)> {
+        let mut previous = previous.lock().unwrap_or_else(|p| p.into_inner());
         let followed = previous.as_ref().filter(|_| self.track == Track::Overlap);
         let picked = excitations::pick(integrals, reference, &self.request, self.root, followed)?;
         let from = followed.map(|f| f.root);
         *previous = Some(picked.followed.clone());
-        Ok(Excited {
+        Ok((picked, from))
+    }
+    fn excited(&self, picked: Pick, from: Option<usize>) -> Excited {
+        Excited {
             picked,
             approximation: self.request.approximation,
             track: self.track,
             from,
-            gradient: Mutex::new(None),
-        })
+        }
     }
 }
 
@@ -557,6 +625,7 @@ pub fn excited_state_options<'py>(
         root,
         track: Track::parse(&text("track", "index")?).map_err(error)?,
         previous: Mutex::new(None),
+        previous_narrow: Mutex::new(None),
     };
     out.set_item("excited_state", Bound::new(py, target)?)?;
     Ok(out)
@@ -569,11 +638,23 @@ fn energy_text(value: f64) -> String {
 /// The excited state's lines of a molecular snapshot: `excitation` (Hartree), the
 /// `free_energy` of the excited state and the `excited_state` facts of `[SCF SUMMARY]`.
 pub(crate) fn snapshot_excited(out: &Bound<'_, PyDict>, excited: &Excited) -> PyResult<()> {
-    let state = &excited.picked;
-    out.set_item("excitation", state.excitation)?;
-    out.set_item("free_energy", state.energy)?;
+    match &excited.picked {
+        Pick::Float64(state, _) => snapshot_picked(out, excited, state),
+        Pick::Float32(state, _) => snapshot_picked(out, excited, state),
+    }
+}
+
+/// [`snapshot_excited`] of a state picked in `R` (each energy leaves as a Python `float`).
+fn snapshot_picked<R>(out: &Bound<'_, PyDict>, excited: &Excited, state: &Picked<R>) -> PyResult<()>
+where
+    R: mandacaru_molecular::real::MolecularReal + Into<f64>,
+{
+    let (excitation, energy): (f64, f64) = (state.excitation.into(), state.energy.into());
+    let (separation, residual): (f64, f64) = (state.separation.into(), state.root_residual.into());
+    out.set_item("excitation", excitation)?;
+    out.set_item("free_energy", energy)?;
     let facts = PyDict::new(out.py());
-    let picked = match (state.overlap, excited.from) {
+    let picked = match (state.overlap.map(Into::<f64>::into), excited.from) {
         (Some(overlap), Some(from)) => {
             format!("followed by transition-density overlap {overlap:.6} from root {from} at the previous geometry")
         }
@@ -592,16 +673,16 @@ pub(crate) fn snapshot_excited(out: &Bound<'_, PyDict>, excited: &Excited) -> Py
             excited.approximation.name()
         ),
     )?;
-    facts.set_item("excitation_energy", energy_text(state.excitation))?;
+    facts.set_item("excitation_energy", energy_text(excitation))?;
     facts.set_item(
         "ground_state_energy",
         format!(
             "{}; the energy above is it plus the excitation",
-            energy_text(state.energy - state.excitation)
+            energy_text((state.energy - state.excitation).into())
         ),
     )?;
-    facts.set_item("nearest_root_separation", energy_text(state.separation))?;
-    facts.set_item("root_residual", format!("{:.1e}", state.root_residual))?;
+    facts.set_item("nearest_root_separation", energy_text(separation))?;
+    facts.set_item("root_residual", format!("{residual:.1e}"))?;
     out.set_item("excited_state", facts)?;
     Ok(())
 }
@@ -614,14 +695,39 @@ pub(crate) fn excited_gradient<'py>(
     excited: &Excited,
     integrals: &MolecularIntegrals,
     reference: &MeanField,
+    narrow: Option<&(Arc<MolecularIntegrals<f32>>, Arc<MeanField<f32>>)>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    match (&excited.picked, narrow) {
+        (Pick::Float64(picked, held), _) => {
+            gradient_of(py, excited, (picked, held), integrals, reference)
+        }
+        (Pick::Float32(picked, held), Some((integrals, reference))) => {
+            gradient_of(py, excited, (picked, held), integrals, reference)
+        }
+        (Pick::Float32(..), None) => Err(error(mandacaru_math::Error::Invalid(
+            "a float32 excited state needs the float32 reference it was picked on".into(),
+        ))),
+    }
+}
+
+/// [`excited_gradient`] of a state picked in `R`, on the integrals and the reference of `R`.
+fn gradient_of<'py, R>(
+    py: Python<'py>,
+    excited: &Excited,
+    (picked, held): (&Picked<R>, &Mutex<Option<Arc<ExcitedState<R>>>>),
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    R: mandacaru_molecular::real::MolecularReal + numpy::Element + IntoPyObject<'py>,
+{
     let state = py
-        .detach(|| -> mandacaru_math::Result<Arc<ExcitedState>> {
-            let mut held = excited.gradient.lock().unwrap_or_else(|p| p.into_inner());
+        .detach(|| -> mandacaru_math::Result<Arc<ExcitedState<R>>> {
+            let mut held = held.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(state) = held.as_ref() {
                 return Ok(state.clone());
             }
-            let state = Arc::new(excited.picked.gradient(integrals, reference)?);
+            let state = Arc::new(picked.gradient(integrals, reference)?);
             *held = Some(state.clone());
             Ok(state)
         })

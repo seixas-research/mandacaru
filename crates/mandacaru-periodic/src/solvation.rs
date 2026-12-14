@@ -1,5 +1,5 @@
-//! Implicit continuum solvation (SCCS / VASPsol-style) via the Generalized Poisson Equation
-//! (GPE) and quantum cavitation surface energy.
+//! Implicit continuum solvation (the self-consistent continuum solvation model, SCCS) via the
+//! Generalized Poisson Equation (GPE) and quantum cavitation surface energy.
 //!
 //! Reference: Andreussi, Dabo, and Marzari, *J. Chem. Phys.* **136**, 064102 (2012) (SCCS).
 //!
@@ -8,7 +8,8 @@
 //! -\nabla \cdot [\epsilon(\mathbf{r}) \nabla \phi(\mathbf{r})]
 //!   + \epsilon_0 \kappa^2 [1 - s(\mathbf{r})] \phi(\mathbf{r}) = 4\pi \rho_{\text{tot}}(\mathbf{r})
 //! ```
-//! using an FFT-preconditioned Conjugate Gradient (PCG) solver, where
+//! in this conservative form by preconditioned conjugate gradients (Newton steps for the nonlinear
+//! Poisson-Boltzmann electrolyte), where
 //! $\epsilon(\mathbf{r}) = \exp[\ln\epsilon_0 \, (1 - s[n(\mathbf{r})])]$ switches smoothly
 //! between $\rho_{\min}$ and $\rho_{\max}$.
 
@@ -115,7 +116,9 @@ impl ElectrolyteConfig {
 pub enum SolventOpticalMode {
     /// Ground-state solvated orbitals & eigenvalues ($\epsilon_0$) only; no $\epsilon_\infty$ screening.
     GsOnly,
-    /// Equilibrium solvation (ground-state $\epsilon_0$-solvated orbitals + static cavity).
+    /// Equilibrium solvation: the whole solvent polarization, orientational included, follows the
+    /// excitation, so the optical response is screened by the static $\epsilon_0$ (screened
+    /// interaction over $\epsilon_0$, Onsager local field of $\epsilon_0$).
     Equilibrium,
     /// Non-equilibrium vertical excitation: slow orientational polarization frozen at $\epsilon_0$,
     /// fast electronic polarization responds with $\epsilon_\infty = n^2$.
@@ -273,9 +276,10 @@ impl SolventModel {
         Ok(())
     }
 
-    /// Optical screening factor $\epsilon_{\text{eff}}$ for vertical excitations under `optical_mode`.
-    pub fn optical_epsilon(&self) -> f64 {
-        match self.optical_mode {
+    /// Optical screening factor $\epsilon_{\text{eff}}$ of the solvent under `mode`, the request's
+    /// mode or, when it names none, [`Self::optical_mode`].
+    pub fn optical_epsilon(&self, mode: SolventOpticalMode) -> f64 {
+        match mode {
             SolventOpticalMode::GsOnly => 1.0,
             SolventOpticalMode::Equilibrium => self.eps_static,
             SolventOpticalMode::Nonequilibrium => self.eps_optical,
@@ -283,9 +287,10 @@ impl SolventModel {
     }
 
     /// Onsager spherical cavity-field factor $f_{\text{cav}} = \frac{3\epsilon}{2\epsilon + 1}$
-    /// for local-field / hyperpolarizability enhancement in a dielectric medium.
-    pub fn onsager_cavity_factor(&self) -> f64 {
-        let eps = self.optical_epsilon();
+    /// for local-field / hyperpolarizability enhancement in a dielectric medium, with
+    /// $\epsilon$ the [`Self::optical_epsilon`] of `mode`.
+    pub fn onsager_cavity_factor(&self, mode: SolventOpticalMode) -> f64 {
+        let eps = self.optical_epsilon(mode);
         3.0 * eps / (2.0 * eps + 1.0)
     }
 }
@@ -295,11 +300,17 @@ impl SolventModel {
 pub struct SolvationState {
     /// Electrostatic polarization energy $E_{\text{el}}$ (Hartree).
     pub e_electrostatic: f64,
-    /// Non-electrostatic cavitation energy $E_{\text{cav}} = \tau S$ (Hartree).
+    /// Non-electrostatic cavitation energy $E_{\text{cav}} = \tau S$ (Hartree), with $S$ the
+    /// regularized area $\int (\sqrt{|\nabla s|^2 + 10^{-4}} - 10^{-2})\,d\mathbf{r}$.
     pub e_cavitation: f64,
-    /// Ionic double-layer free energy $E_{\text{ion}}$ (Hartree).
+    /// Osmotic free energy of the diffuse ions $\int (1 - s_{\text{ion}})\,\Delta\Pi\,d\mathbf{r}$
+    /// (Hartree), with $\Delta\Pi$ the excess osmotic pressure of the electrolyte at the local
+    /// potential. For the linear electrolyte it equals $-\frac12 \int \rho_{\text{ion}} \phi$,
+    /// and [`Self::e_electrostatic`] already holds it.
     pub e_ionic: f64,
-    /// Total solvation contribution $E_{\text{el}} + E_{\text{cav}} + E_{\text{ion}}$ (Hartree).
+    /// Total solvation free energy (Hartree): $E_{\text{el}} + E_{\text{cav}}$, plus for the
+    /// nonlinear electrolyte the remainder $-\frac12 \int \rho_{\text{ion}} \phi - E_{\text{ion}}$
+    /// of the stationary free energy that $E_{\text{el}}$ does not hold (zero for the linear one).
     pub e_total: f64,
     /// Net integrated diffuse electrolyte charge $\int \rho_{\text{ion}}(\mathbf{r})\,d\mathbf{r}$ ($e$).
     pub diffuse_ionic_charge: f64,
@@ -307,9 +318,9 @@ pub struct SolvationState {
     pub surface_area: f64,
     /// Bulk-solvent electrostatic potential plateau $\langle \phi(\mathbf{r}) \rangle_{s < 0.01}$ (Hartree).
     pub bulk_potential_plateau: f64,
-    /// Number of PCG iterations taken by the GPE solver.
-    pub pcg_iterations: usize,
-    /// Final relative residual of the GPE solver.
+    /// Conjugate-gradient iterations taken by the GPE solver (summed over the Newton steps).
+    pub gpe_iterations: usize,
+    /// Final relative residual `|4 pi rho_tot - A phi| / |4 pi rho_tot|` of the GPE solver.
     pub residual: f64,
 }
 
@@ -347,7 +358,7 @@ impl SolvationState {
              e_electrostatic_ev: {:.6} ({:.3} kcal/mol)\n\
              e_cavitation_ev: {:.6} ({:.3} kcal/mol)\n\
              e_solvation_total_ev: {:.6} ({:.3} kcal/mol)\n\
-             gpe_pcg_iterations: {} (residual={:.2e})\n",
+             gpe_gpe_iterations: {} (residual={:.2e})\n",
             model.name,
             model.eps_static,
             model.eps_optical,
@@ -363,7 +374,7 @@ impl SolvationState {
             self.e_cavitation * HA_TO_KCAL_MOL,
             self.e_total * HA_TO_EV,
             self.e_total * HA_TO_KCAL_MOL,
-            self.pcg_iterations,
+            self.gpe_iterations,
             self.residual,
         )
     }
@@ -493,12 +504,214 @@ fn spectral_divergence(
     Ok(accum.iter().map(|z| z.re).collect())
 }
 
+/// Relative residual `|4 pi rho_tot - A phi| / |4 pi rho_tot|` the solvent's Poisson equation must reach.
+const GPE_TOLERANCE: f64 = 1e-9;
+/// Conjugate-gradient iterations allowed in one solve (summed over the Newton steps).
+const GPE_MAX_ITERATIONS: usize = 2000;
+/// Newton steps allowed for the nonlinear electrolyte.
+const NEWTON_MAX_STEPS: usize = 50;
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// The conservative generalized Poisson operator `-div(eps grad .) + diag(d)` on the kept modes
+/// (symmetric positive definite there), with the preconditioner
+/// `eps^-1/2 (G^2 + shift)^-1 eps^-1/2`.
+struct Conservative<'a> {
+    fft: &'a mut Fft3,
+    g_vecs: &'a [[f64; 3]],
+    g2: &'a [f64],
+    /// Modes the operator acts on: not the Nyquist planes (the spectral gradient drops them), and
+    /// not `G = 0` when no electrolyte fixes the mean.
+    keep: &'a [bool],
+    eps: &'a [f64],
+    /// `eps^-1/2`.
+    scale: &'a [f64],
+    /// `kappa^2`, the bulk value of `d / eps`.
+    shift: f64,
+    work: &'a mut [C64],
+    accum: &'a mut [C64],
+    hat: Vec<C64>,
+}
+
+impl Conservative<'_> {
+    /// Remove the modes the operator does not act on.
+    fn project(&mut self, f: &mut [f64]) -> Result<()> {
+        for (w, &v) in self.work.iter_mut().zip(f.iter()) {
+            *w = C64::new(v, 0.0);
+        }
+        self.fft.transform(self.work, false)?;
+        for (w, &k) in self.work.iter_mut().zip(self.keep) {
+            if !k {
+                *w = C64::default();
+            }
+        }
+        self.fft.transform(self.work, true)?;
+        for (v, w) in f.iter_mut().zip(self.work.iter()) {
+            *v = w.re;
+        }
+        Ok(())
+    }
+
+    /// `-div(eps grad phi) + d phi`, projected on the kept modes.
+    fn apply(&mut self, d: &[f64], phi: &[f64]) -> Result<Vec<f64>> {
+        let n = phi.len();
+        for (h, &v) in self.hat.iter_mut().zip(phi) {
+            *h = C64::new(v, 0.0);
+        }
+        self.fft.transform(&mut self.hat, false)?;
+        self.accum.fill(C64::default());
+        for alpha in 0..3 {
+            for i in 0..n {
+                self.work[i] = if self.keep[i] {
+                    C64::new(0.0, self.g_vecs[i][alpha]) * self.hat[i]
+                } else {
+                    C64::default()
+                };
+            }
+            self.fft.transform(self.work, true)?;
+            for i in 0..n {
+                self.work[i] = C64::new(self.eps[i] * self.work[i].re, 0.0);
+            }
+            self.fft.transform(self.work, false)?;
+            // The adjoint of the masked gradient: the divergence takes the same mask.
+            for i in 0..n {
+                if self.keep[i] {
+                    self.accum[i] -= C64::new(0.0, self.g_vecs[i][alpha]) * self.work[i];
+                }
+            }
+        }
+        if d.iter().any(|&v| v != 0.0) {
+            for i in 0..n {
+                self.work[i] = C64::new(d[i] * phi[i], 0.0);
+            }
+            self.fft.transform(self.work, false)?;
+            for i in 0..n {
+                self.accum[i] += self.work[i];
+            }
+        }
+        for (a, &k) in self.accum.iter_mut().zip(self.keep) {
+            if !k {
+                *a = C64::default();
+            }
+        }
+        self.fft.transform(self.accum, true)?;
+        Ok(self.accum.iter().map(|z| z.re).collect())
+    }
+
+    /// `eps^-1/2 (G^2 + shift)^-1 eps^-1/2 r`, projected on the kept modes.
+    fn precondition(&mut self, r: &[f64]) -> Result<Vec<f64>> {
+        for i in 0..r.len() {
+            self.work[i] = C64::new(self.scale[i] * r[i], 0.0);
+        }
+        self.fft.transform(self.work, false)?;
+        for i in 0..r.len() {
+            let denom = self.g2[i] + self.shift;
+            self.work[i] = if self.keep[i] && denom > 1e-14 {
+                self.work[i] / denom
+            } else {
+                C64::default()
+            };
+        }
+        self.fft.transform(self.work, true)?;
+        let mut z: Vec<f64> = (0..r.len())
+            .map(|i| self.scale[i] * self.work[i].re)
+            .collect();
+        self.project(&mut z)?;
+        Ok(z)
+    }
+
+    /// Preconditioned conjugate gradients on `(A + d) x = b` from `x`, to `|b - A x| < tol |b|`.
+    /// Returns the iterations taken and the final residual norm.
+    fn solve(
+        &mut self,
+        d: &[f64],
+        b: &[f64],
+        x: &mut [f64],
+        tol: f64,
+        max_iter: usize,
+    ) -> Result<(usize, f64)> {
+        let target = tol * norm(b);
+        self.solve_to(d, b, x, target, max_iter)
+    }
+
+    /// The same, to the absolute residual norm `target`, checked on the true residual
+    /// `b - A x` (the recursive one drifts over many iterations): CG restarts from `x` while
+    /// the true residual misses the target.
+    fn solve_to(
+        &mut self,
+        d: &[f64],
+        b: &[f64],
+        x: &mut [f64],
+        target: f64,
+        max_iter: usize,
+    ) -> Result<(usize, f64)> {
+        let mut taken = 0;
+        loop {
+            let (it, _) = self.cg(d, b, x, target, max_iter - taken)?;
+            taken += it;
+            let ax = self.apply(d, x)?;
+            let true_res = norm(&(0..b.len()).map(|i| b[i] - ax[i]).collect::<Vec<f64>>());
+            if true_res <= target || taken >= max_iter || it == 0 {
+                return Ok((taken, true_res));
+            }
+        }
+    }
+
+    /// One conjugate-gradient run to the recursive residual norm `target`.
+    fn cg(
+        &mut self,
+        d: &[f64],
+        b: &[f64],
+        x: &mut [f64],
+        target: f64,
+        max_iter: usize,
+    ) -> Result<(usize, f64)> {
+        let n = b.len();
+        let ax = self.apply(d, x)?;
+        let mut r: Vec<f64> = (0..n).map(|i| b[i] - ax[i]).collect();
+        let mut res = norm(&r);
+        if res <= target {
+            return Ok((0, res));
+        }
+        let mut z = self.precondition(&r)?;
+        let mut p = z.clone();
+        let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+        for it in 1..=max_iter {
+            let ap = self.apply(d, &p)?;
+            let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
+            if !(pap > 0.0) {
+                return Ok((it, res));
+            }
+            let alpha = rz / pap;
+            for i in 0..n {
+                x[i] += alpha * p[i];
+                r[i] -= alpha * ap[i];
+            }
+            res = norm(&r);
+            if res <= target {
+                return Ok((it, res));
+            }
+            z = self.precondition(&r)?;
+            let rz_new: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
+            let beta = rz_new / rz;
+            rz = rz_new;
+            for i in 0..n {
+                p[i] = z[i] + beta * p[i];
+            }
+        }
+        Ok((max_iter, res))
+    }
+}
+
 /// Solve the SCCS Generalized Poisson Equation + Cavitation energy and potentials on `grid`.
 ///
 /// * `rho_elec`: total electron density $n(\mathbf{r}) \ge 0$ on the grid (used for cavity $s[n]$).
 /// * `rho_tot`: total charge density $\rho_{\text{elec}}(\mathbf{r}) + \rho_{\text{ion+hats}}(\mathbf{r})$
 ///   matching the sign convention of `solver::fields::electrostatic_in`.
 /// * `phi_vac`: vacuum electrostatic potential (Hartree) already computed by FFT.
+/// * `start`: the potential the solve starts from (the last solution), else `phi_vac`.
 pub fn solve_solvation(
     grid: &SpatialGrid,
     fft: &mut Fft3,
@@ -506,6 +719,7 @@ pub fn solve_solvation(
     rho_elec: &[f64],
     rho_tot: &[f64],
     phi_vac: &[f64],
+    start: Option<&[f64]>,
 ) -> Result<SolvationPotentials> {
     model.validate()?;
     let n = grid.index.points();
@@ -538,7 +752,6 @@ pub fn solve_solvation(
     let mut ds_ion_dn = vec![0.0; n];
     let mut eps = vec![1.0; n];
     let mut deps_dn = vec![0.0; n];
-    let mut ln_eps_field = vec![0.0; n];
 
     for i in 0..n {
         let (si, dsi) = sccs_switch(rho_elec[i], model.rho_min, model.rho_max);
@@ -551,164 +764,135 @@ pub fn solve_solvation(
         };
         s_ion[i] = sion;
         ds_ion_dn[i] = dsion;
-        let ln_e = ln_eps * (1.0 - si);
-        let ei = ln_e.exp();
+        let ei = (ln_eps * (1.0 - si)).exp();
         eps[i] = ei;
         deps_dn[i] = -ei * ln_eps * dsi;
-        ln_eps_field[i] = ln_e;
     }
 
-    // Andreussi et al. (2012) SCCS / Generalized Poisson-Boltzmann fixed-point solver:
-    //   (-nabla^2 + kappa_bar^2) phi = (4*pi/eps) * (rho_tot + rho_ion(phi))
-    //       + grad(ln eps) . grad(phi) + kappa_bar^2 * phi
-    // solved in reciprocal space by FFT + damped/Anderson mixing.
-    // For kappa_D > 0, kappa_bar^2 = kappa_D^2 makes (G^2 + kappa_bar^2) invertible at G=0,
-    // anchoring phi_bulk = 0 and screening excess charge automatically without jellium.
-    let grad_ln_eps = spectral_gradient(fft, &g_vecs, &is_nyquist, &ln_eps_field, &mut work)?;
+    // The conservative form, solved for every solvent:
+    //   A phi = -div(eps grad phi) + d phi = 4 pi rho_tot,
+    // with `d = eps_0 kappa^2 (1 - s_ion)` for the linear electrolyte, and for the nonlinear one
+    // Newton steps on `-div(eps grad phi) + 8 pi z c (1 - s_ion) sinh(z phi / kT) = 4 pi rho_tot`
+    // whose Jacobians have the same form. `A` is symmetric positive definite on the kept modes
+    // (the gradient is spectral and its adjoint is minus the divergence), so preconditioned
+    // conjugate gradients solve it. The divergence has no `G = 0` part, so the cell integral of
+    // the equation is `int d phi = 4 pi int rho_tot`: the diffuse ions neutralize the cell exactly,
+    // with no correction step. Without an electrolyte the mean of `phi` is free and dropped.
     let inv_four_pi = 1.0 / (4.0 * PI);
-    let kappa_bar2 = kappa2;
-    let max_iter = 80;
-    let tol = 1e-7;
-    let mut iters = 0usize;
-    let mut rel_res = 1.0;
-
-    let mut phi = phi_vac.to_vec();
-    let mut history_phi: Vec<Vec<f64>> = Vec::with_capacity(6);
-    let mut history_res: Vec<Vec<f64>> = Vec::with_capacity(6);
-
-    for it in 1..=max_iter {
-        iters = it;
-        let grad_phi = spectral_gradient(fft, &g_vecs, &is_nyquist, &phi, &mut work)?;
-        for i in 0..n {
-            let dot = grad_ln_eps[0][i] * grad_phi[0][i]
-                + grad_ln_eps[1][i] * grad_phi[1][i]
-                + grad_ln_eps[2][i] * grad_phi[2][i];
-            let rho_ion_i = if kappa2 > 0.0 {
-                let exclude = 1.0 - s_ion[i];
-                match pb_mode {
-                    PbMode::Linear => -kappa2_eps0 * inv_four_pi * exclude * phi[i],
-                    PbMode::Nonlinear => {
-                        let arg = (valence * phi[i] / kbt).clamp(-5.0, 5.0);
-                        -2.0 * valence * c_au * exclude * arg.sinh()
-                    }
-                }
+    let has_electrolyte = kappa2 > 0.0;
+    let keep: Vec<bool> = is_nyquist
+        .iter()
+        .zip(&g2)
+        .map(|(&nyquist, &g)| !nyquist && (has_electrolyte || g > 1e-14))
+        .collect();
+    let scale: Vec<f64> = eps.iter().map(|&e| 1.0 / e.sqrt()).collect();
+    let mut spectral = Conservative {
+        fft: &mut *fft,
+        g_vecs: &g_vecs,
+        g2: &g2,
+        keep: &keep,
+        eps: &eps,
+        scale: &scale,
+        shift: kappa2,
+        work: &mut work,
+        accum: &mut accum,
+        hat: vec![C64::default(); n],
+    };
+    let max_iter = GPE_MAX_ITERATIONS;
+    let tol = GPE_TOLERANCE;
+    let mut b: Vec<f64> = rho_tot.iter().map(|&r| 4.0 * PI * r).collect();
+    spectral.project(&mut b)?;
+    let norm_b = norm(&b);
+    let linear: Vec<f64> = s_ion
+        .iter()
+        .map(|&si| {
+            if has_electrolyte {
+                kappa2_eps0 * (1.0 - si)
             } else {
                 0.0
-            };
-            let rho_eff =
-                (rho_tot[i] + rho_ion_i) / eps[i] + inv_four_pi * (dot + kappa_bar2 * phi[i]);
-            work[i] = C64::new(rho_eff, 0.0);
-        }
-        fft.transform(&mut work, false)?;
-        for i in 0..n {
-            let denom = g2[i] + kappa_bar2;
-            if denom > 1e-14 {
-                work[i] *= 4.0 * PI / denom;
-            } else {
-                work[i] = C64::default();
             }
-        }
-        fft.transform(&mut work, true)?;
-
-        let mut res = vec![0.0; n];
-        let mut norm_r2 = 0.0;
-        let mut norm_p2 = 0.0;
-        for i in 0..n {
-            let p_new = work[i].re;
-            let ri = p_new - phi[i];
-            res[i] = ri;
-            norm_r2 += ri * ri;
-            norm_p2 += p_new * p_new;
-        }
-        // Enforce exact global charge neutrality int (rho_tot + rho_ion) dr = 0 when kappa > 0.
-        if kappa2 > 0.0 {
-            let mut q_net = 0.0;
-            let mut denom_shift = 0.0;
-            for i in 0..n {
-                let exclude = 1.0 - s_ion[i];
-                let p_i = phi[i] + res[i];
-                match pb_mode {
-                    PbMode::Linear => {
-                        q_net += (rho_tot[i] - kappa2_eps0 * inv_four_pi * exclude * p_i) * dv;
-                        denom_shift += kappa2_eps0 * inv_four_pi * exclude * dv;
-                    }
-                    PbMode::Nonlinear => {
-                        let arg = (valence * p_i / kbt).clamp(-5.0, 5.0);
-                        q_net += (rho_tot[i] - 2.0 * valence * c_au * exclude * arg.sinh()) * dv;
-                        denom_shift +=
-                            (2.0 * valence * valence * c_au / kbt) * exclude * arg.cosh() * dv;
-                    }
-                }
-            }
-            if denom_shift > 1e-14 {
-                let dphi = q_net / denom_shift;
-                for ri in &mut res {
-                    *ri += dphi;
-                }
-            }
-        }
-        rel_res = norm_r2.sqrt() / norm_p2.sqrt().max(1e-14);
-        if rel_res < tol {
-            for i in 0..n {
-                phi[i] += res[i];
-            }
-            break;
-        }
-
-        if history_phi.len() == 6 {
-            history_phi.remove(0);
-            history_res.remove(0);
-        }
-        history_phi.push(phi.clone());
-        history_res.push(res.clone());
-
-        // Anderson/DIIS step (or damped fixed-point on iteration 1 / ill-conditioned step)
-        let m = history_res.len();
-        let mut next_phi = vec![0.0; n];
-        let beta = if pb_mode == PbMode::Nonlinear {
-            0.25
-        } else {
-            0.4
+        })
+        .collect();
+    // Start from the last solution when it is closer to this one than the vacuum potential.
+    let mut phi = phi_vac.to_vec();
+    spectral.project(&mut phi)?;
+    if let Some(start) = start.filter(|s| s.len() == n) {
+        let mut warm = start.to_vec();
+        spectral.project(&mut warm)?;
+        let miss = |spectral: &mut Conservative<'_>, x: &[f64]| -> Result<f64> {
+            let ax = spectral.apply(&linear, x)?;
+            Ok(norm(&(0..n).map(|i| b[i] - ax[i]).collect::<Vec<f64>>()))
         };
-        if m >= 2 {
-            let mut a = nalgebra::DMatrix::<f64>::zeros(m + 1, m + 1);
-            let mut b = nalgebra::DVector::<f64>::zeros(m + 1);
-            for i in 0..m {
-                for j in i..m {
-                    let dot: f64 = history_res[i]
-                        .iter()
-                        .zip(&history_res[j])
-                        .map(|(&ri, &rj)| ri * rj)
-                        .sum();
-                    a[(i, j)] = dot;
-                    a[(j, i)] = dot;
-                }
-                a[(i, m)] = -1.0;
-                a[(m, i)] = -1.0;
-            }
-            b[m] = -1.0;
-            if let Some(sol) = a.lu().solve(&b) {
-                let mut norm_ok = true;
-                for i in 0..m {
-                    if !sol[i].is_finite() || sol[i].abs() > 10.0 {
-                        norm_ok = false;
+        if miss(&mut spectral, &warm)? < miss(&mut spectral, &phi)? {
+            phi = warm;
+        }
+    }
+    let mut iters = 0usize;
+    let mut rel_res = 0.0;
+    if norm_b > 0.0 {
+        let (taken, residual) = spectral.solve(&linear, &b, &mut phi, tol, max_iter)?;
+        iters += taken;
+        rel_res = residual / norm_b;
+        if has_electrolyte && pb_mode == PbMode::Nonlinear && rel_res < tol {
+            // Newton from the linear solution (the linearization of `sinh` at `phi = 0`).
+            let ions = |phi: &[f64]| -> (Vec<f64>, Vec<f64>) {
+                let mut force = vec![0.0; n];
+                let mut slope = vec![0.0; n];
+                for i in 0..n {
+                    let exclude = 1.0 - s_ion[i];
+                    let raw = valence * phi[i] / kbt;
+                    let arg = raw.clamp(-5.0, 5.0);
+                    force[i] = 8.0 * PI * valence * c_au * exclude * arg.sinh();
+                    if raw.abs() < 5.0 {
+                        slope[i] = 8.0 * PI * valence * valence * c_au / kbt * exclude * arg.cosh();
                     }
                 }
-                if norm_ok {
-                    for i in 0..m {
-                        let w = sol[i];
-                        for k in 0..n {
-                            next_phi[k] += w * (history_phi[i][k] + beta * history_res[i][k]);
-                        }
-                    }
-                    phi = next_phi;
-                    continue;
+                (force, slope)
+            };
+            let zero = vec![0.0; n];
+            let residual_of = |spectral: &mut Conservative<'_>, phi: &[f64]| -> Result<Vec<f64>> {
+                let mut f = ions(phi).0;
+                spectral.project(&mut f)?;
+                let lap = spectral.apply(&zero, phi)?;
+                Ok((0..n).map(|i| lap[i] + f[i] - b[i]).collect())
+            };
+            let mut f = residual_of(&mut spectral, &phi)?;
+            rel_res = norm(&f) / norm_b;
+            let mut newton = 0;
+            while rel_res >= tol {
+                newton += 1;
+                if newton > NEWTON_MAX_STEPS || iters > max_iter {
+                    break;
                 }
+                let slope = ions(&phi).1;
+                let rhs: Vec<f64> = f.iter().map(|&v| -v).collect();
+                let mut step = vec![0.0; n];
+                let inner = (1e-3 * norm(&rhs)).max(0.1 * tol * norm_b);
+                let (taken, _) = spectral.solve_to(&slope, &rhs, &mut step, inner, max_iter)?;
+                iters += taken;
+                // Backtracking on the residual norm.
+                let start = norm(&f);
+                let mut t = 1.0;
+                loop {
+                    let trial: Vec<f64> = (0..n).map(|i| phi[i] + t * step[i]).collect();
+                    let f_trial = residual_of(&mut spectral, &trial)?;
+                    if norm(&f_trial) <= (1.0 - 1e-4 * t) * start || t < 1.0 / 64.0 {
+                        phi = trial;
+                        f = f_trial;
+                        break;
+                    }
+                    t *= 0.5;
+                }
+                rel_res = norm(&f) / norm_b;
             }
         }
-        for k in 0..n {
-            phi[k] += beta * res[k];
-        }
+    }
+
+    if !(rel_res < tol) {
+        return Err(invalid(format!(
+            "the generalized Poisson equation of the solvent did not converge: relative residual \
+             {rel_res:.2e} after {iters} conjugate-gradient iterations (tolerance {tol:.0e})"
+        )));
     }
 
     // Align bulk solvent potential plateau to zero when kappa == 0 (pure dielectric).
@@ -735,6 +919,9 @@ pub fn solve_solvation(
     // E_el = 1/2 \int rho_tot (phi_solv - phi_vac) dr
     let mut e_el = 0.0;
     let mut e_ionic = 0.0;
+    // `-1/2 int rho_ion phi`: with `e_ionic`, the part of the free energy that `e_el` does not
+    // hold (zero for the linear electrolyte, whose free energy is `1/2 int rho_tot phi` exactly).
+    let mut ion_work = 0.0;
     let mut diffuse_ionic_charge = 0.0;
     let mut phi_pol = vec![0.0; n];
     let mut v_ion = vec![0.0; n];
@@ -749,7 +936,10 @@ pub fn solve_solvation(
                     let rho_ion_i = -kappa2_eps0 * inv_four_pi * exclude * phi[i];
                     diffuse_ionic_charge -= rho_ion_i * dv;
                     e_ionic += -0.5 * rho_ion_i * phi[i] * dv;
-                    v_ion[i] = -0.5 * kappa2_eps0 * inv_four_pi * phi[i] * phi[i] * ds_ion_dn[i];
+                    ion_work += -0.5 * rho_ion_i * phi[i] * dv;
+                    // `+ eps_0 kappa^2 phi^2 / 8 pi ds/dn`: the density derivative of
+                    // `-1/8 pi int eps_0 kappa^2 (1 - s) phi^2` at a stationary `phi`.
+                    v_ion[i] = 0.5 * kappa2_eps0 * inv_four_pi * phi[i] * phi[i] * ds_ion_dn[i];
                 }
                 PbMode::Nonlinear => {
                     let arg = (valence * phi[i] / kbt).clamp(-5.0, 5.0);
@@ -757,7 +947,9 @@ pub fn solve_solvation(
                     diffuse_ionic_charge -= rho_ion_i * dv;
                     let delta_osm = 2.0 * c_au * kbt * (arg.cosh() - 1.0);
                     e_ionic += exclude * delta_osm * dv;
-                    v_ion[i] = -delta_osm * ds_ion_dn[i];
+                    ion_work += -0.5 * rho_ion_i * phi[i] * dv;
+                    // `+ osm ds/dn`, the derivative of `-int (1 - s) osm`.
+                    v_ion[i] = delta_osm * ds_ion_dn[i];
                 }
             }
         }
@@ -771,8 +963,13 @@ pub fn solve_solvation(
         v_eps[i] = -(1.0 / (8.0 * PI)) * g2_phi * deps_dn[i];
     }
 
-    // Cavitation energy E_cav = tau * \int |grad s| dr and V_cav = -tau * div(grad s / |grad s|) * ds/dn
+    // Cavitation energy E_cav = tau * \int (sqrt(|grad s|^2 + r) - sqrt(r)) dr and its density
+    // derivative V_cav = -tau * div(grad s / sqrt(|grad s|^2 + r)) * ds/dn, with the same
+    // regularization `r = 1e-4` in both (the energy took the plain |grad s| until 2026-12-14, and
+    // its density derivative was then 3 percent from this potential). The reported surface area
+    // stays the plain \int |grad s| dr.
     let mut e_cav = 0.0;
+    let mut regularized_area = 0.0;
     let mut surface_area = 0.0;
     let mut v_cav = vec![0.0; n];
     if model.surface_tension > 0.0 {
@@ -783,11 +980,12 @@ pub fn solve_solvation(
                 (grad_s[0][i].powi(2) + grad_s[1][i].powi(2) + grad_s[2][i].powi(2)).sqrt();
             surface_area += norm_gs * dv;
             let reg = (norm_gs * norm_gs + 1e-4).sqrt();
+            regularized_area += (reg - 1e-2) * dv;
             for alpha in 0..3 {
                 unit_grad[alpha][i] = grad_s[alpha][i] / reg;
             }
         }
-        e_cav = model.surface_tension * surface_area;
+        e_cav = model.surface_tension * regularized_area;
         let div_unit =
             spectral_divergence(fft, &g_vecs, &is_nyquist, &unit_grad, &mut work, &mut accum)?;
         for i in 0..n {
@@ -807,11 +1005,11 @@ pub fn solve_solvation(
             e_electrostatic: e_el,
             e_cavitation: e_cav,
             e_ionic,
-            e_total: e_el + e_cav,
+            e_total: e_el + e_cav + (ion_work - e_ionic),
             diffuse_ionic_charge,
             surface_area,
             bulk_potential_plateau,
-            pcg_iterations: iters,
+            gpe_iterations: iters,
             residual: rel_res,
         },
     })
@@ -826,12 +1024,178 @@ mod tests {
         let water = SolventModel::preset("water").unwrap();
         assert!((water.eps_static - 78.36).abs() < 1e-6);
         assert!((water.eps_optical - 1.776).abs() < 1e-6);
-        assert!(water.onsager_cavity_factor() > 1.0);
+        assert!(water.onsager_cavity_factor(SolventOpticalMode::Nonequilibrium) > 1.0);
+        assert_eq!(water.onsager_cavity_factor(SolventOpticalMode::GsOnly), 1.0);
+        assert!(
+            water.onsager_cavity_factor(SolventOpticalMode::Equilibrium)
+                > water.onsager_cavity_factor(SolventOpticalMode::Nonequilibrium)
+        );
 
         // Check SCCS switching limits and smoothness.
         assert_eq!(sccs_switch(1e-5, 1e-4, 5e-3).0, 0.0);
         assert_eq!(sccs_switch(1e-2, 1e-4, 5e-3).0, 1.0);
         let (s_mid, ds_mid) = sccs_switch(1e-3, 1e-4, 5e-3);
         assert!(s_mid > 0.0 && s_mid < 1.0 && ds_mid > 0.0);
+    }
+
+    /// A solvent named in the object form is a preset like the string form: a name that is none
+    /// raises (it became water until 2026-12-14).
+    #[test]
+    fn an_unknown_solvent_name_is_refused_in_either_form() {
+        use crate::setup::parse::parse_solvent_json;
+        for raw in [
+            serde_json::json!({"solvent": "wter"}),
+            serde_json::json!({"solvent": {"name": "wter", "eps_static": 70.0}}),
+        ] {
+            let Err(error) = parse_solvent_json(&raw) else {
+                panic!("no preset is called wter");
+            };
+            assert!(
+                error.to_string().contains("unknown solvent preset"),
+                "{error}"
+            );
+        }
+        let named = parse_solvent_json(&serde_json::json!({"solvent": {"name": "ethanol"}}));
+        assert_eq!(named.unwrap().unwrap().name, "ethanol");
+    }
+
+    /// A Gaussian electron cloud of 8 electrons in a 12 Bohr cubic cell (24^3 points) inside the
+    /// cavity it defines, with a fixed dipole (Gaussians of `+-charge`, 2 Bohr apart along z):
+    /// its field reaches the cavity edge, where the energy depends on the density.
+    fn cloud(charge: f64) -> (SpatialGrid, Vec<f64>, Vec<f64>) {
+        let (m, h) = (24usize, 0.5);
+        let grid =
+            SpatialGrid::new([m; 3], [0.; 3], [h, 0., 0., 0., h, 0., 0., 0., h], true).unwrap();
+        let gauss = |alpha: f64, r2: f64| (alpha / PI).powf(1.5) * (-alpha * r2).exp();
+        let (mut n, mut rho) = (vec![0.0; m * m * m], vec![0.0; m * m * m]);
+        for i in 0..m {
+            for j in 0..m {
+                for k in 0..m {
+                    let d = |a: usize| a as f64 * h - 6.0;
+                    let r2 = d(i).powi(2) + d(j).powi(2) + d(k).powi(2);
+                    let at = |z: f64| d(i).powi(2) + d(j).powi(2) + (d(k) - z).powi(2);
+                    let idx = (i * m + j) * m + k;
+                    n[idx] = 8.0 * gauss(0.5, r2);
+                    rho[idx] = charge * (gauss(1.0, at(1.0)) - gauss(1.0, at(-1.0)));
+                }
+            }
+        }
+        (grid, n, rho)
+    }
+
+    /// The solvation energy and the cavity part `v_solv - phi_pol` of its potential at the
+    /// electron density `n`, the fixed charge `rho` and its vacuum potential.
+    fn energy_and_cavity_potential(
+        grid: &SpatialGrid,
+        model: &SolventModel,
+        n: &[f64],
+        rho: &[f64],
+    ) -> (f64, Vec<f64>, Vec<f64>, SolvationState) {
+        let ctx = mandacaru_math::Context::new(Some(1), 1 << 28).unwrap();
+        let mut fft = Fft3::new(&ctx, grid.index.shape()).unwrap();
+        let (_, g2, _) = g_vectors(grid);
+        let mut work: Vec<C64> = rho.iter().map(|&v| C64::new(v, 0.0)).collect();
+        fft.transform(&mut work, false).unwrap();
+        for (w, g) in work.iter_mut().zip(&g2) {
+            *w = if *g > 1e-14 {
+                *w * (4.0 * PI / g)
+            } else {
+                C64::default()
+            };
+        }
+        fft.transform(&mut work, true).unwrap();
+        let phi_vac: Vec<f64> = work.iter().map(|z| z.re).collect();
+        let out = solve_solvation(grid, &mut fft, model, n, rho, &phi_vac, None).unwrap();
+        let polarization: Vec<f64> = (0..n.len()).map(|i| out.phi_solv[i] - phi_vac[i]).collect();
+        let cavity = (0..n.len())
+            .map(|i| out.v_solv[i] - polarization[i])
+            .collect();
+        (out.state.e_total, cavity, polarization, out.state)
+    }
+
+    /// The density derivative of the solvation energy at a fixed charge is the cavity part of the
+    /// solvation potential: `dE/dl` of `E[(1 + l) n]` against `int (v_solv - phi_pol) n`, for the
+    /// pure dielectric and for the linear and nonlinear electrolytes (whose ionic term was the
+    /// negative of this derivative until 2026-12-14).
+    #[test]
+    fn the_cavity_potential_is_the_density_derivative_of_the_solvation_energy() {
+        let dv = cloud(0.0).0.index.dv();
+        // A weak dielectric, whose fixed point the solver reaches to the rounding (at eps_0 = 78
+        // its slow contraction leaves the potential further from the fixed point than the
+        // cavity derivative moves the energy).
+        let water = SolventModel {
+            surface_tension: 0.0,
+            eps_static: 2.0,
+            ..SolventModel::preset("water").unwrap()
+        };
+        let electrolyte = |pb_mode| ElectrolyteConfig {
+            pb_mode,
+            ..ElectrolyteConfig::new(0.5)
+        };
+        // At 4e-2 e the potential reaches `z phi / kT` of order one, where the nonlinear free
+        // energy leaves `1/2 int rho_tot phi` (without its remainder the charge derivative below
+        // missed by 2 percent).
+        let linear = water.clone().with_electrolyte(electrolyte(PbMode::Linear));
+        let nonlinear = water
+            .clone()
+            .with_electrolyte(electrolyte(PbMode::Nonlinear));
+        // The dielectric and electrolyte terms agree to 1 to 2 percent: the solver writes
+        // `-div(eps grad phi)` as `eps (-lap phi - grad ln eps . grad phi)`, which the grid
+        // keeps only to its resolution. The cavitation term is exact to the rounding.
+        let cases = [
+            ("dielectric", 1e-3, 2.5e-2, water.clone()),
+            ("linear", 1e-3, 2.5e-2, linear),
+            ("nonlinear", 1e-3, 2.5e-2, nonlinear.clone()),
+            ("strong nonlinear", 4e-2, 2.5e-2, nonlinear),
+            (
+                "cavitation",
+                1e-3,
+                1e-4,
+                SolventModel {
+                    eps_static: 2.0,
+                    ..SolventModel::preset("water").unwrap()
+                },
+            ),
+        ];
+        for (name, charge, tolerance, model) in cases {
+            let (grid, n, rho) = cloud(charge);
+            let (_, v, polarization, state) = energy_and_cavity_potential(&grid, &model, &n, &rho);
+            assert!(
+                state.residual < 1e-7,
+                "{name}: GPE residual {:.2e}",
+                state.residual
+            );
+            let slope: f64 = v.iter().zip(&n).map(|(a, b)| a * b * dv).sum();
+            let at = |x: f64| {
+                let scaled: Vec<f64> = n.iter().map(|v| v * (1.0 + x)).collect();
+                energy_and_cavity_potential(&grid, &model, &scaled, &rho).0
+            };
+            let central = |l: f64| (at(l) - at(-l)) / (2.0 * l);
+            let difference = central(1e-2);
+            println!(
+                "SOLVATION {name}: analytic {slope:.6e} difference {difference:.6e} (3e-2: {:.6e}, \
+                 3e-3: {:.6e})",
+                central(3e-2),
+                central(3e-3)
+            );
+            assert!(
+                (slope - difference).abs() < tolerance * difference.abs().max(1e-12),
+                "{name}: analytic {slope:.6e} against difference {difference:.6e}"
+            );
+            // The charge derivative at a fixed density is the polarization potential: it holds
+            // only for the stationary free energy (for the nonlinear electrolyte, `1/2 int rho
+            // phi` plus `-1/2 int rho_ion phi - int (1 - s) osm`).
+            let pull: f64 = polarization.iter().zip(&rho).map(|(a, b)| a * b * dv).sum();
+            let charged = |x: f64| {
+                let scaled: Vec<f64> = rho.iter().map(|v| v * (1.0 + x)).collect();
+                energy_and_cavity_potential(&grid, &model, &n, &scaled).0
+            };
+            let push = (charged(1e-2) - charged(-1e-2)) / 2e-2;
+            println!("SOLVATION {name} charge: analytic {pull:.6e} difference {push:.6e}");
+            assert!(
+                (pull - push).abs() < 2e-3 * push.abs(),
+                "{name} charge: analytic {pull:.6e} against difference {push:.6e}"
+            );
+        }
     }
 }

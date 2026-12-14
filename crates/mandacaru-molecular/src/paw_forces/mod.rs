@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{paw::gradient::GridState, paw::gradient::Occupied};
 use mandacaru_math::fft::Poisson;
-use mandacaru_math::{product, Buffer, Result, C64};
+use mandacaru_math::{product, Buffer, Result};
 use mandacaru_models::hubbard_request::Use;
 use mandacaru_models::spin::SpinRep;
 use mandacaru_models::xc;
@@ -555,7 +555,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         &self,
         setup: &crate::paw::Setup,
         spinors: &[[Vec<Complex<R>>; 2]],
-        couplings: &DMatrix<f64>,
+        couplings: &DMatrix<R>,
         omega: f64,
         fraction: f64,
     ) -> Result<Vec<R>> {
@@ -576,7 +576,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         spinors: &[[Vec<Complex<R>>; 2]],
         omega: f64,
         fraction: f64,
-        couplings: Option<&DMatrix<f64>>,
+        couplings: Option<&DMatrix<R>>,
     ) -> Result<Vec<(&'static str, Vec<R>)>> {
         use crate::paw::gradient::pseudo_index;
         let m = self.m();
@@ -671,7 +671,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The explicit derivative (three per atom, Hartree per Bohr) of the coupled screened
     /// exchange `-(fraction/2) sum_kl c_kl (rho_kl | rho_lk)` of the complex orbitals `orbitals`
     /// (coefficients over the atomic-orbital basis) with the real symmetric `couplings`
@@ -680,23 +680,23 @@ impl MolecularIntegrals {
     pub(crate) fn coupled_exchange_gradient(
         &self,
         setup: &crate::paw::Setup,
-        orbitals: &[Vec<C64>],
-        couplings: &DMatrix<f64>,
+        orbitals: &[Vec<Complex<R>>],
+        couplings: &DMatrix<R>,
         omega: f64,
         fraction: f64,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Vec<R>> {
         let m = self.m();
         if orbitals.iter().any(|c| c.len() != m) {
             return Err(invalid("a coupled orbital must span the basis"));
         }
-        let pseudo: Vec<Occupied> = orbitals
+        let pseudo: Vec<Occupied<R>> = orbitals
             .iter()
             .flat_map(|c| {
                 [0, 1].map(|part| Occupied {
                     spin: 0,
-                    weight: 1.,
-                    energy: 0.,
-                    w_weight: 0.,
+                    weight: R::ONE,
+                    energy: R::ZERO,
+                    w_weight: R::ZERO,
                     ao: c
                         .iter()
                         .map(|z| if part == 0 { z.re } else { z.im })

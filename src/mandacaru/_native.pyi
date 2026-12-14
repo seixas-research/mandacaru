@@ -1,4 +1,4 @@
-from typing import Any, Callable, Mapping, NotRequired, Sequence, TypedDict
+from typing import Any, Callable, Mapping, NotRequired, Sequence, TextIO, TypedDict
 import os
 import numpy as np
 from numpy.typing import NDArray
@@ -12,6 +12,8 @@ MIN_ENERGY_SHIFT: float
 CONFINEMENT_AMPLITUDE: float
 CONFINEMENT_INNER_FRACTION: float
 FILTER_NYQUIST_FRACTION: float
+PAW_FORMAT_VERSION: int
+PAW_OLDEST_FORMAT_VERSION: int
 DEFAULT_RMS_RATIO: float
 DEFAULT_SHELL_RATIO: float
 DEFAULT_CUTOFF_NORM: float
@@ -65,7 +67,7 @@ class Session:
     def refuse_divergence_without_hybrid(treatment: str, functional: str, periodic: bool) -> None: ...
     def unavailable_levels(self, kpts: int, bands: int, xc: str | None) -> None: ...
     def refuse_finite_difference_forces(self, supplied: Sequence[str]) -> None: ...
-    def validate_supplied_sources(self, has_native_model: bool, has_resources: bool, has_parallelization: bool, has_load_hamiltonian: bool, has_load_crystal: bool, has_hamiltonian: bool, has_hamiltonian_orbitals: bool, has_hamiltonian_particles: bool) -> None: ...
+    def validate_supplied_sources(self, has_native_model: bool, has_resources: bool, has_parallelization: bool, has_load_hamiltonian: bool, has_load_crystal: bool, has_hamiltonian: bool, has_hamiltonian_orbitals: bool, has_hamiltonian_particles: bool, has_active_space: bool) -> None: ...
     def implemented_properties(self, kinetic: str) -> list[str]: ...
     def validate_run(self, *, log_expressivity: object, shots: float, symmetry_sector: bool, has_geometry: bool, is_periodic: bool, has_load_crystal: bool, has_supplied_quantum: bool, crystal_orbitals: str, kpts_workers: int, bands_workers: int, exxdiv_treatment: str, xc: str) -> str: ...
     def resolve_mean_field_route(self, has_moment_vectors: bool, has_molecular_smearing: bool, has_spin_orbit: bool, particles: tuple[int, int], unrestricted: bool, checkpointed: bool) -> tuple[str, str | None]: ...
@@ -94,9 +96,9 @@ class Session:
     @staticmethod
     def crystal_real_time(result: PeriodicResult, *, direction: tuple[float, float, float] | list[float] | str, strength: float, time_step: float, duration: float, atomic_units: bool = False, kick: str = "density", gauge: str | None = None, kernel: str = "adiabatic", propagator: str = "etrs", corrector_tolerance: float = 1e-6, max_corrector_iterations: int = 8, max_energy_drift: float | None = 0.05, kpts: tuple[int, int, int] | None = None, formulation: str = "fixed") -> dict[str, Any]: ...
     @staticmethod
-    def crystal_dielectric_function(result: PeriodicResult, *, energies: Sequence[float] | NDArray[np.float64] | None = None, damping: float = 0.1, atomic_units: bool = False, kernel: str = "hartree", bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, direction: str | Sequence[float] | None = None, kpts: tuple[int, int, int] | None = None, alpha: float | None = None) -> dict[str, Any]: ...
+    def crystal_dielectric_function(result: PeriodicResult, *, energies: Sequence[float] | NDArray[np.float64] | None = None, damping: float = 0.1, atomic_units: bool = False, kernel: str = "hartree", bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, direction: str | Sequence[float] | None = None, kpts: tuple[int, int, int] | None = None, alpha: float | None = None, solvent_optical_mode: str | None = None, drude_damping: float | None = None) -> dict[str, Any]: ...
     @staticmethod
-    def crystal_g0w0(result: PeriodicResult, *, cutoff: float | None = None, bands: tuple[int, int] | None = None, omega_p: float = 27.211386, damping: float = 0.136, self_consistent_omega: bool = False, symmetry: bool = True, atomic_units: bool = False, kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
+    def crystal_g0w0(result: PeriodicResult, *, cutoff: float | None = None, exchange_cutoff: float | None = None, bands: tuple[int, int] | None = None, omega_p: float | None = None, damping: float | None = None, self_consistent_omega: bool = False, symmetry: bool = True, atomic_units: bool = False, kpts: tuple[int, int, int] | None = None, solvent_optical_mode: str | None = None) -> dict[str, Any]: ...
     @staticmethod
     def crystal_gw_bands(result: PeriodicResult, qp_eigenvalues: Sequence[Sequence[float]], k_points_frac: Sequence[Sequence[float]], *, kpts: tuple[int, int, int] | None = None, atomic_units: bool = False) -> dict[str, Any]: ...
     @staticmethod
@@ -189,12 +191,17 @@ class Workspace:
     def to_numpy(self) -> NDArray[np.float64]: ...
     def fill(self, value: float) -> None: ...
 
+class LiveProgress:
+    """The context manager of ``Context.live_progress``."""
+    def __enter__(self) -> LiveProgress: ...
+    def __exit__(self, kind: type[BaseException] | None, value: BaseException | None, traceback: Any) -> bool: ...
+
 class Context:
     def periodic_paw_matrices(self, projections: NDArray[np.complex128], overlap: NDArray[np.float64] | NDArray[np.complex128], ionic: NDArray[np.float64] | NDArray[np.complex128], grid_overlap: NDArray[np.complex128], kinetic: NDArray[np.complex128], local: NDArray[np.complex128]) -> tuple[NDArray[np.complex128], NDArray[np.complex128]]: ...
     def periodic_overlap(self, orbitals: NDArray[np.complex128], dv: float) -> NDArray[np.complex128]: ...
     def spin_orbit_angular(self, l: int, *, real: bool = False) -> NDArray[np.complex128]: ...
     def spin_orbit_pair(self, left: NDArray[np.complex128], right: NDArray[np.complex128], channels: list[tuple[int, bool, list[int], NDArray[np.complex128]]], *, hermitian: bool = False) -> NDArray[np.complex128]: ...
-    def remove_force_translation(self, values: NDArray[np.float64]) -> NDArray[np.float64]: ...
+    def remove_force_translation(self, values: NDArray[np.float64] | NDArray[np.float32]) -> NDArray[np.float64] | NDArray[np.float32]: ...
     def fit_proposal(self, data: str, *, group_by: str = "molecule", fractions: Sequence[float] = ..., seed: int = 0, folds: int | None = None, gnn_epochs: int = 100, mixing: float = .3, temperature: float = 1., kinds: Sequence[str] = ..., precision: str = "float64") -> str:
         """The proposal-model file of a training run in ``precision``: the records are rounded once into it, the networks and rankers are trained in it, and the file holds its numbers (a ``float32`` model's are exactly ``float32`` values)."""
     def fit_edit_proposal(self, data: str, *, group_by: str = "molecule", l2: float = 1e-2, moves: Sequence[str] = ..., precision: str = "float64") -> str: ...
@@ -240,7 +247,7 @@ class Context:
     def write_bands(self, path: str, energies: NDArray[np.float64], reciprocal_cell: Sequence[Sequence[float]], fermi_level: float, *, comment: str = "Mandacaru band energies") -> None: ...
     def read_bands(self, path: str) -> dict[str, Any]:
         """``{"energies", "reciprocal_cell", "fermi_level"}`` of a ``.bxsf`` file (``volumetric::read_bxsf``): the energies ``(bands, n1, n2, n3)`` on the periodic mesh, the closing planes dropped; the reciprocal vectors as rows, as written."""
-    def __init__(self, threads: int | None = None, kpts: int = 1, bands: int = 1, memory_limit_bytes: int = 34359738368, disk_offload_bytes: int | None = None, scratch_dir: str | None = None, auto: bool = False) -> None: ...
+    def __init__(self, threads: int | None = None, kpts: int = 1, bands: int = 1, memory_limit_bytes: int = 34359738368, disk_offload_bytes: int | None = None, scratch_dir: str | None = None, auto: bool = False, device: bool = True) -> None: ...
     @property
     def auto(self) -> bool:
         """Whether the processors are spread over the k-point tasks of each region (the ``auto`` layout, a calculation that names none)."""
@@ -269,6 +276,12 @@ class Context:
     def worker_peak(self) -> int: ...
     @property
     def workers_launched(self) -> int: ...
+    def live_progress(self, path: str | None, append: bool, echo: TextIO | None, unit: str = "eV") -> LiveProgress:
+        """The rows of the step about to run, written as each iteration completes
+        (``with context.live_progress(path, append, echo, unit): ...``): appended to ``path``
+        (emptied first unless ``append``) and flushed, and written to ``echo``. A clean exit cuts
+        them from ``path`` for the step's record; an exception keeps them, ended by ``[STOPPED]``
+        and the reason."""
     def stage_seconds(self, since: Sequence[tuple[str, float]] | None = None) -> list[tuple[str, float]]:
         """The exclusive wall seconds of every native stage the context has timed, in the order the stages first closed (``Context::stage_seconds``); with ``since`` (an earlier answer), what each stage gained after it, the ones that gained nothing left out (``Context::stage_seconds_since``)."""
     def peaks(self) -> dict[str, float | int | str]:
@@ -381,12 +394,12 @@ def energy_from_hartree(values: Any, unit: str) -> Any:
 def bibliography_records() -> str:
     """Embedded bibliography database as a JSON array (``mandacaru_engine::bibliography::records_json``)."""
 class MolecularExcitations:
-    """The solved roots of one linear-response request (``molecular::excitations::Excitations``), atomic units."""
+    """The solved roots of one linear-response request (``molecular::excitations::Excitations``), atomic units. A ``precision="float32"`` molecule's reference (collinear or spinor) responds in float32 and its arrays are ``float32`` (a spinor's complex ones ``complex64``)."""
     def data(self) -> dict[str, Any]:
         """``energies_ha``, ``wavelengths_nm``, ``oscillator_strengths``, ``transition_dipoles_bohr`` ``(n, 3)``, ``velocity_oscillator_strengths``, ``transition_velocities_bohr_inverse`` ``(n, 3)``, ``plus`` and ``minus`` (per spin channel, ``(n, occupied, virtual)``), ``transitions`` (per root, ``(channel, occupied, virtual, weight)``), ``nto_weights``, ``one_center_hartree_ha`` (``None`` off PAW-LCAO Kohn-Sham), ``one_center_xc_ha`` (the one-center exchange-correlation part, at the spherical reference atom; ``None`` off PAW-LCAO Kohn-Sham with LDA or PBE), ``occupied``, ``virtual``, ``orbital_energies_ha`` (per spin channel: one for a closed shell, alpha and beta otherwise), ``spin_squared`` (an array) and ``reference_spin_squared`` (unrestricted references, else ``None``), ``irreps`` (the irrep of each root in an Abelian subgroup of the point group, ``"mixed"`` for a root in more than one; ``None`` when the orbitals have no irreps), ``irrep_blocking`` (one line: the subgroup, the transitions per irrep, whether the operator was applied by irrep, with the measured leakage of the packed operator, or why not), ``approximation``, ``spin``, ``kernel``, ``functional``, ``requested``, ``added``, ``degenerate_tolerance_ha``, ``residuals``, ``iterations``, ``applications``, ``work`` (a dict of counts: ``pair_products``, ``grid_lanes``, ``grid_passes``, ``poisson_solves``, ``xc_evaluations``). A spinor reference (``spin`` ``"spinor"``) has one channel of spinors: complex ``transition_dipoles_bohr`` and ``transition_velocities_bohr_inverse``, and ``plus`` and ``minus`` one complex ``(n, occupied, virtual)`` array each; its ``one_center_hartree_ha`` and ``one_center_xc_ha`` are ``None``."""
-    def natural_transition_orbitals(self, root: int, channel: int = 0) -> tuple[list[float], NDArray[np.float64] | NDArray[np.complex128], NDArray[np.float64] | NDArray[np.complex128]]:
+    def natural_transition_orbitals(self, root: int, channel: int = 0) -> tuple[list[float], NDArray[np.float64] | NDArray[np.float32] | NDArray[np.complex128], NDArray[np.float64] | NDArray[np.float32] | NDArray[np.complex128]]:
         """``(weights, occupied, empty)`` of ``root`` in spin channel ``channel``: columns in the nonorthogonal atomic basis, descending weight. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives complex hole and particle spinors of ``2m`` rows, spin-up block first."""
-    def transition_density(self, root: int, channel: int = 0) -> NDArray[np.float64] | NDArray[np.complex128]:
+    def transition_density(self, root: int, channel: int = 0) -> NDArray[np.float64] | NDArray[np.float32] | NDArray[np.complex128]:
         """The symmetrized transition density matrix of ``root`` in spin channel ``channel`` in the nonorthogonal atomic basis. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives the complex ``2m x 2m`` matrix ``<0| psi+_s' psi_s |n>``, spin-up block first."""
     def transition_field(self, root: int, channel: int | None = None, grid: SpatialGrid | None = None, component: str = "real") -> dict[str, Any]:
         """The transition density of ``root`` sampled on ``grid`` (default the integration grid; ``Excitations::transition_field``): ``channel=None`` the charge transition density, whose dipole with the PAW one-center part is the root's transition dipole (a closed-shell triplet raises ``ValueError``), a channel index its spatial factor. ``data`` (the grid's shape, e/Bohr^3), ``integral``, ``norm``, ``moment_bohr``, ``augmentation_charge``, ``augmentation_dipole_bohr``, ``grid``, ``numbers``, ``positions``, ``charges``. On a spinor reference (``Excitations::spinor_transition_field``) ``channel`` is the Pauli component (``None`` or 0 the charge, 1 to 3 the magnetization along x, y, z) and ``component`` the ``"real"`` or ``"imag"`` part; a real reference takes ``"real"`` only (``"imag"`` raises ``ValueError``)."""
@@ -467,6 +480,7 @@ class PawDiagnosis(TypedDict, total=False):
     ghosts: dict[int, float]
     phases: dict[int, list[float]]
     branch_phases: dict[str, list[float]]
+    high_phases: dict[int, float]
     unprojected: dict[int, float]
     s_miss: float | None
     missing: dict[int, float]
@@ -487,6 +501,7 @@ class PawGateRow(TypedDict):
     relation: str
     status: str
     detail: str
+    finding: bool
 
 class PawGateSummary(TypedDict):
     """The worst status of one gate and its name."""
@@ -503,11 +518,36 @@ class PawGateReport(TypedDict):
     gates: dict[str, PawGateSummary]
 
 def paw_validate(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], *, twin: tuple[str, dict[str, NDArray[np.float64]]] | None = None, bond: float | None = None) -> PawGateReport:
-    """Every per-file gate (G1-G11, G13 and G14, ``paw::validate``) of a record against the all-electron atom solved again from it; ``twin`` is the same element's other set (the partition gate), ``bond`` (Bohr) replaces the element's own bond to hydrogen in the sphere gate. G1 is ``"n/a"`` for a record read alone."""
+    """Every per-file gate (G1-G11, G13 and G14, ``paw::validate``) of a record against the all-electron atom solved again from it; ``twin`` is the same element's other set (the partition gate), ``bond`` (Bohr) replaces the element's own hydride, homonuclear and oxide bonds in the sphere gate, which reports a finding (never a refusal) for a file whose widest sphere reaches one. G1 is ``"n/a"`` for a record read alone."""
 def paw_validate_file(context: Context, path: str, *, twin: str | None = None, bond: float | None = None) -> PawGateReport:
     """:func:`paw_validate` on the dataset file at ``path`` (and the twin file): the tables never cross into Python. The library is validated with ``twin`` the same element and functional at the other relativity (``lda-sr`` with ``lda-fr``, ``pbe-sr`` with ``pbe-fr``): the partition gate G8."""
 def paw_build(context: Context, symbol: str, options: dict, path: str, *, format: str = "parquet", stride: int | None = 1, check: bool = False) -> dict:
     """Generate, write to ``path`` (at ``stride``, or with ``stride=None`` at the coarsest library stride, 4, 2 then 1, whose file reads back: ``build_at_library_stride``, the answer's ``"stride"``), read back, refuse a file whose levels moved, check and move into place (``paw::generate::build``; the record never leaves Rust). ``{"payload", "tables"`` (the file read back), ``"path"``, the search's ``"index", "label", "tried", "flagged", "built", "notes", "missing"``, ``"channels"`` (``l, r_cut, reference_energy, lowest, ghost, phase``) ``"unprojected_ghosts"`` ``{l: depth}``, ``"diagnosis"`` (every check of the file read back, a :class:`PawDiagnosis` plus ``"unprojected_missing"``, on the reference atom the search used) and ``"gates"`` (a :class:`PawGateReport`: every per-file gate of the file read back, none refusing it)}``; or ``{"kind": "refused" | "exhausted" | "reload" | "gate", "refusal": text}``, a gate refusal also carrying its report under ``"gates"`` (nothing is written)."""
+class PawGeometryReference(TypedDict):
+    """The all-electron length of one G15 system: ``kind`` is ``"molecule"`` or ``"crystal"``, ``structure`` the crystal's builder name (empty for a molecule), ``length`` and ``tolerance`` in Angstrom, ``source`` where the number comes from, ``mesh`` and ``smearing`` (eV) the crystal's k mesh and Fermi-Dirac width (0 for a molecule)."""
+    system: str
+    kind: str
+    structure: str
+    length: float
+    source: str
+    mesh: int
+    smearing: float
+    tolerance: float
+
+class PawGeometryPlan(TypedDict):
+    """The scan of the G15 gate: ``scales`` on the reference length (largest cell first), ``pin_ev`` the basis filter pinned for a crystal's whole scan (``None`` for a molecule), ``basis`` the basis the target is held at."""
+    scales: list[float]
+    pin_ev: float | None
+    basis: str
+
+def paw_geometry_reference(system: str) -> PawGeometryReference:
+    """The reference of ``system`` (``paw::validate::geometry``); an unknown system raises."""
+def paw_geometry_systems() -> list[str]:
+    """Every system of the G15 reference table."""
+def paw_geometry_plan(system: str, spacing: float) -> PawGeometryPlan:
+    """The scan of ``system`` on a grid of ``spacing`` Angstrom."""
+def paw_geometry_row(system: str, basis: str, points: list[tuple[float, float]]) -> PawGateRow:
+    """The G15 row of ``system`` at ``basis`` from the ``(scale, energy)`` points of its scan: a finding (``status`` ``"reported"``, ``finding`` true) when the fitted length misses its target, a measurement with no threshold at a basis other than the gate's, and never a refusal."""
 def paw_record_read(context: Context, path: str) -> tuple[str, dict[str, NDArray[np.float64]]]: ...
 def paw_content_sha256(context: Context, path: str) -> str:
     """SHA-256 (lowercase hex) of the dataset's physics content (`PawDataset::content_sha256`): its payload and tables without the format version and the core states."""
@@ -554,6 +594,8 @@ def camera_path(poses: NDArray[np.float64], frames: int, zoom: NDArray[np.float6
     """``(frames, 6)`` rows ``(elevation, azimuth, zoom, fx, fy, fz)`` from ``(k, 6)`` keyframes; ``rotate`` is ``"azimuth"``, ``"elevation"`` or ``None`` (``viewer::camera_path``)."""
     """The PAW-LCAO basis of one element (``paw::basis_recipe``, the crystal setup's own recipe): ``shells`` as ``(n, l, zeta, polarization, diffuse, r, values)`` (a diffuse shell on its own, longer grid), ``confined`` (each confined state's ``r_c``, ``energy``, ``free_energy``), ``polarization`` (the Gaussian shell, or ``None``) and ``diffuse`` (every diffuse shell built, accepted or not)."""
 def paw_diagnose(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], *, levels: bool = False) -> PawDiagnosis: ...
+def paw_sp_roots(context: Context, payload: str, tables: dict[str, NDArray[np.float64]]) -> dict[int, dict[str, Any]]:
+    """The node diagnosis of the primary root of every ``s`` and ``p`` channel of a record (``diagnose::sp_roots``), from its smooth waves alone: ``kind`` (``nodeless``, ``nodal``, ``spurious_node``), the node counts, ``inner_peak_ratio``, the tail slope and its mismatch, and ``stable``."""
 def paw_quality(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], *, bond: float | None = None, twin: tuple[str, dict[str, NDArray[np.float64]]] | None = None) -> PawQuality: ...
 def paw_levels(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], l: int, states: int, *, r_max: float | None = None) -> list[float]: ...
 def paw_ghost_levels(context: Context, payload: str, tables: dict[str, NDArray[np.float64]]) -> dict[int, list[float]]: ...
@@ -718,16 +760,13 @@ class RunLogRenderer:
     def chain_row(
         step: int,
         clock_time: str,
-        move_name: str,
         length: int,
         energy: float,
         delta_energy: float,
         current_energy: float,
-        temperature: float,
         log_acceptance: float,
         accepted: bool,
         energy_unit: str,
-        optimizer_steps: int | None,
         action: str,
     ) -> list[str]: ...
     @staticmethod
@@ -906,7 +945,24 @@ def run_log_optimizer_setup(
 ) -> dict[str, str]:
     """The driver's ``[OPTIMIZATION SETUP]`` lines: pool, the float32 tolerance, the search controls
     (``search``) or the growth (``growth = (quenching, tetris, prune)``), the state-vector backend
-    and the device lines."""
+    and the device lines. A fixed-ansatz method (``vqe``, ``subspace-vqe``) has no pool or growth
+    lines: its generators are the ``[ANSATZ]`` block's (:func:`run_log_ansatz`)."""
+def run_log_ansatz(
+    problem: QuantumProblem,
+    solver: Any,
+    *,
+    pool: str,
+    include_singles: bool,
+    product_form: bool,
+    hva: dict[str, Any] | None = None,
+    profile: bool | None = None,
+) -> dict[str, str]:
+    """The ``[ANSATZ]`` lines of a fixed-ansatz run (``solver``, its ``SolverView``): the template
+    (``hva`` with its options, or ``uccsd``), the generators in circuit order, the reference and
+    the cost of the circuit compiled to ``{CNOT, U}``: the run's own circuit or, for the exact
+    exponential that has none, the product of the same generators a device runs. It is not
+    compiled with ``profile=False``, above 12 qubits with ``profile=None``, or for a pool with no
+    gate circuit; the line then says why."""
 def run_log_search_summary(raw: dict[str, Any], final_energy: float, unit: str) -> dict[str, str]:
     """The lines a search adds to the summary: its final energy, acceptance per move, architectures
     and replica exchanges."""
@@ -1345,6 +1401,9 @@ class MolecularModel:
     @property
     def time_reversal(self) -> bool: ...
     def reduce(self, frozen: Sequence[int], active: Sequence[int]) -> MolecularModel: ...
+    def active_space(self, specification: str) -> MolecularModel:
+        """The model restricted to the active space (the JSON of the ``active_space`` option) chosen
+        among its own orbitals, the frozen core folded in; a selection that needs a reference raises."""
     def fermion_terms(self) -> list[tuple[list[tuple[int, bool]], float, float]]: ...
     def operator(self, mapping: str = "jordan_wigner") -> PauliOperator: ...
     def problem(self, *, mapping: str = "jordan_wigner", sector: bool = True, symmetry_sector: bool = False, dense: bool = False, include_singles: bool = True, sparse: bool = False, pool: str = "fermionic", precision: str = "float64", taper: bool = False, register_free: bool = False, measurement: str = "qwc", bloch_momentum: tuple[Sequence[int], Sequence[Sequence[int]]] | None = None, whole_pool: str | None = None) -> QuantumProblem: ...
@@ -1382,6 +1441,9 @@ class PeriodicProblem:
     @property
     def kpoints_fractional(self) -> list[list[float]] | None: ...
     @property
+    def discretization(self) -> tuple[float, float] | None:
+        """``(filter_cutoff, sigma)`` in Bohr^-1 and Bohr: the pins this setup holds."""
+    @property
     def weights(self) -> list[float] | None: ...
     @property
     def symmetry(self) -> PeriodicSymmetry | None: ...
@@ -1391,7 +1453,8 @@ class PeriodicProblem:
     def check_hubbard_u(self, spec: str) -> None:
         """Raise ``ValueError`` unless the ``hubbard_u`` option (JSON text) agrees with the DFT+U shells this crystal carries."""
     def save(self, path: str) -> None: ...
-    def solve(self, *, max_iterations: int = 300, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = ..., mixing: float = .25, history: int = 7, exxdiv_treatment: str = "none", algorithm: str = "diis", spin_mixing: float | None = None, eigensolver: str = "davidson", switch_tolerance: float = 1e-2, checkpoint: str | None = None, checkpoint_every: int | None = None, resume: str | None = None) -> PeriodicResult: ...
+    def solve(self, *, max_iterations: int = 300, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = ..., mixing: float = .25, history: int = 7, exxdiv_treatment: str = "none", algorithm: str = "diis", spin_mixing: float | None = None, eigensolver: str = "davidson", switch_tolerance: float = 1e-2, checkpoint: str | None = None, checkpoint_every: int | None = None, resume: str | None = None, save_state: str | None = None, load_state: str | None = None) -> PeriodicResult:
+        """Solves the SCF, or with ``load_state`` reads the converged state a run wrote with ``save_state`` (the SCF is not run); the file is refused by name if it belongs to another crystal, PAW dataset, functional, precision or physical option set, fails its checksum, or is of another format version."""
 
 class HubbardResponse:
     @property
@@ -1470,6 +1533,8 @@ class DistributedResult:
         """The replicated numbers of the run; ``include_matrices=True`` raises (a rank holds its own share of the matrices)."""
 
 class PeriodicResult:
+    def solvation(self, *, atomic_units: bool = False) -> dict[str, Any] | None:
+        """The implicit-solvent terms of the SCF in the user's units (eV, Angstrom^2; Hartree and Bohr^2 with ``atomic_units``), or ``None`` for a crystal with no solvent."""
     @property
     def electron_counts(self) -> tuple[float, float]:
         """The electrons of each spin of this crystal from its occupations and k-point weights."""

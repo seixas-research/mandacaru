@@ -562,7 +562,11 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
     ] {
         out.push((o, vec!["dft", "rhf", "uhf", "ghf"]));
     }
-    out.push(("excited_state", vec!["dft", "rhf", "uhf"]));
+    // The converged state of a crystal's SCF (`save_state`, `load_state`): a Kohn-Sham option.
+    for o in ["save_state", "load_state"] {
+        out.push((o, vec!["dft"]));
+    }
+    out.push(("excited_state", vec!["dft", "rhf", "uhf", "ghf"]));
     out.push((
         "taper",
         methods::names(|m| m.solver == "vqe" || m.solver == "adapt"),

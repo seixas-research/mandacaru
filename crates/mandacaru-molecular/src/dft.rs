@@ -979,6 +979,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     delta,
                     residual,
                 });
+                self.context.report(|| {
+                    mandacaru_math::progress::Progress::new("scf")
+                        .count("iteration", iteration)
+                        .energy("energy", energy.report())
+                        .energy_if("delta", delta.map(|d| d.report()))
+                        .number("residual", residual.report())
+                });
                 d = next;
                 previous = Some(energy);
                 previous_free = Some(free);

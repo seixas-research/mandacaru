@@ -6,7 +6,7 @@ use super::{
     invalid,
     pseudize_tables::{
         bessel_table, gram, inner_grid, q_grid, resample, tail_transform, transform_table,
-        weighted_overlap, Q_STEP,
+        weighted_overlap, Tail, Q_STEP,
     },
     smooth::{bessel, wavevectors},
 };
@@ -386,8 +386,8 @@ pub fn optimize(ctx: &Context, input: &PseudoInput<'_>) -> Result<PseudoWaves> {
         let wave = &waves[i * n..(i + 1) * n];
         let u = wave.iter().zip(r).map(|(w, r)| w * r).collect::<Vec<_>>();
         let target = matching_targets(r, &u, v_ae, l, energies[i], r_cut, &equation)?;
-        let bound = energies[i] < 0. && (wave[n - 1] * r[n - 1]).abs() < 1e-6;
-        let tail = V::from_vec(tail_transform(ctx, l, r, wave, r_cut, bound, &q)?);
+        let tail_kind = Tail::of(energies[i], wave[n - 1] * r[n - 1]);
+        let tail = V::from_vec(tail_transform(ctx, l, r, wave, r_cut, tail_kind, &q)?);
         let linear = (&weighted * &tail) * Q_STEP;
         let constant = (0..q.len())
             .map(|k| weight[k] * tail[k] * tail[k])

@@ -669,7 +669,15 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             let q = [0, 1].map(|s| self.channel(s).frame.transpose() * &shell_q);
             let changes: Vec<DMatrix<Complex<R>>> = (0..2)
                 .map(|s| {
-                    (q[s].transpose() * v[s] * &q[s]).map(|x| {
+                    let mut change = q[s].transpose() * v[s] * &q[s];
+                    // `q^T v q` of an antisymmetric `v` is antisymmetric; in float32 its rounding
+                    // (a diagonal of a few roundings of `|q|^2 |v|`) can pass the Hermitian
+                    // test of the occupation change `i q^T v q`, so its antisymmetric part is
+                    // taken, which drops only rounding. Float64 keeps the product as it is.
+                    if imaginary && R::TOLERANCE_UNIT > R::ZERO {
+                        change = (&change - change.transpose()) * R::constant(0.5);
+                    }
+                    change.map(|x| {
                         if imaginary {
                             Complex::new(R::ZERO, x)
                         } else {
@@ -1161,22 +1169,6 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
         }
         Ok(())
     }
-    /// The integrals as float64 ones, for the pieces of a screened hybrid's gradient that are
-    /// held in float64 only (the spheres' polarization derivative and the coupled exchange); a
-    /// float32 reference is refused by name.
-    fn wide(&self) -> Result<&MolecularIntegrals<f64>> {
-        (self.integrals as &dyn std::any::Any)
-            .downcast_ref::<MolecularIntegrals<f64>>()
-            .ok_or_else(|| {
-                mandacaru_math::Error::Unsupported(
-                    "the excited-state force of a screened hybrid (xc='hse06') is float64 only: \
-                     the spheres' polarization derivative and the coupled exchange are not yet \
-                     generic in the precision"
-                        .into(),
-                )
-            })
-    }
-
     /// The fixed-density gradient of the spin densities `d` (orbital matrices of each spin), with
     /// the energy-weighted densities `w` (orbital matrices of each spin) in the overlap term and
     /// the XC potentials `v` (`[spin][point]`) in the exchange-correlation terms: the ground-state
@@ -1251,7 +1243,6 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             .map(|(p, m)| half * (*p - *m))
             .collect();
         if let Some(hybrid) = &self.hybrid {
-            let wide = self.wide()?;
             let setup = self
                 .integrals
                 .paw_setup
@@ -1268,28 +1259,28 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             let ao = |x: [&DMatrix<R>; 2]| {
                 [0, 1].map(|s| {
                     let c = &self.channel(s).raw;
-                    (c * x[s] * c.transpose()).map(|z| z.report())
+                    c * x[s] * c.transpose()
                 })
             };
             let (d0_ao, p_ao, t_ao) = (ao([&d0[0], &d0[1]]), ao(l), ao([&zero, &zero]));
             let fraction = hybrid.fraction.report();
             let spheres = setup.hybrid_sphere_derivative(
-                wide,
+                self.integrals,
                 hybrid.omega,
                 fraction,
                 [&d0_ao[0], &d0_ao[1]],
                 [&p_ao[0], &p_ao[1]],
                 [&t_ao[0], &t_ao[1]],
             )?;
-            let exchange = wide.coupled_exchange_gradient(
+            let exchange = self.integrals.coupled_exchange_gradient(
                 setup,
                 &orbitals,
                 &couplings,
                 hybrid.omega,
                 fraction,
             )?;
-            for (dst, (a, b)) in total.iter_mut().zip(spheres.iter().zip(&exchange)) {
-                *dst += R::constant(a + b);
+            for (dst, (&a, &b)) in total.iter_mut().zip(spheres.iter().zip(&exchange)) {
+                *dst += a + b;
             }
         }
         Ok(total)
@@ -1308,51 +1299,56 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
         p: &[DMatrix<R>; 2],
         t: &[DMatrix<R>; 2],
         v: &[DMatrix<R>; 2],
-    ) -> Result<(Vec<Vec<C64>>, DMatrix<f64>)> {
-        // The coupled exchange is held in float64 ([`Self::wide`]).
+    ) -> Result<(Vec<Vec<Complex<R>>>, DMatrix<R>)> {
         let m = self.m;
-        let spins = if self.channels.len() == 1 { 2. } else { 1. };
-        let mut orbitals: Vec<Vec<C64>> = vec![];
+        let spins = if self.channels.len() == 1 {
+            R::constant(2.)
+        } else {
+            R::ONE
+        };
+        let mut orbitals: Vec<Vec<Complex<R>>> = vec![];
         // (channel, density, weight); density 0 the occupied, 1 relaxed, 2 symmetric, 3 imaginary.
-        let mut tags: Vec<(usize, usize, f64)> = vec![];
+        let mut tags: Vec<(usize, usize, R)> = vec![];
+        // The eigenvalues and singular values below the matrix's rounding are noise.
+        let floor = R::constant(1e-14).larger(R::EPS);
         for (s, channel) in self.channels.iter().enumerate() {
-            let (raw, o) = (channel.raw.map(|z| z.report()), channel.o);
-            let (p_s, t_s, v_s) = (
-                p[s].map(|z| z.report()),
-                t[s].map(|z| z.report()),
-                v[s].map(|z| z.report()),
-            );
-            let real = |x: nalgebra::DVector<f64>| x.iter().map(|&z| C64::new(z, 0.)).collect();
+            let (raw, o) = (&channel.raw, channel.o);
+            let real =
+                |x: nalgebra::DVector<R>| x.iter().map(|&z| Complex::new(z, R::ZERO)).collect();
             for i in 0..o {
                 orbitals.push(real(raw.column(i).into_owned()));
-                tags.push((s, 0, 1.));
+                tags.push((s, 0, R::ONE));
             }
-            for (density, x) in [(1, &p_s), (2, &t_s)] {
-                let (values, vectors) = real_eigen((x + x.transpose()) * 0.5)?;
-                let largest = values.iter().fold(0f64, |a, v| a.max(v.abs()));
+            for (density, x) in [(1, &p[s]), (2, &t[s])] {
+                let (values, vectors) = real_eigen((x + x.transpose()) * R::constant(0.5))?;
+                let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
                 for (j, &value) in values.iter().enumerate() {
-                    if value.abs() > 1e-14 * largest {
-                        orbitals.push(real(&raw * vectors.column(j)));
+                    if value.mag() > floor * largest {
+                        orbitals.push(real(raw * vectors.column(j)));
                         tags.push((s, density, value));
                     }
                 }
             }
-            let svd = (&v_s * 0.5).svd(true, true);
+            let svd = (&v[s] * R::constant(0.5)).svd(true, true);
             let (Some(left), Some(right)) = (svd.u.as_ref(), svd.v_t.as_ref()) else {
                 return Err(invalid("the amplitudes have no singular vectors"));
             };
-            let largest = svd.singular_values.iter().fold(0f64, |a, v| a.max(*v));
+            let largest = svd
+                .singular_values
+                .iter()
+                .fold(R::ZERO, |a, v| a.larger(*v));
+            let half_root = R::constant(std::f64::consts::FRAC_1_SQRT_2);
             for (k, &sigma) in svd.singular_values.iter().enumerate() {
-                if sigma <= 1e-14 * largest {
+                if sigma <= floor * largest {
                     continue;
                 }
                 let a = raw.columns(0, o) * left.column(k);
                 let b = raw.columns(o, m - o) * right.row(k).transpose();
-                for sign in [1., -1.] {
+                for sign in [R::ONE, -R::ONE] {
                     orbitals.push(
                         a.iter()
                             .zip(b.iter())
-                            .map(|(&x, &y)| C64::new(x, sign * y) * std::f64::consts::FRAC_1_SQRT_2)
+                            .map(|(&x, &y)| Complex::new(x, sign * y) * half_root)
                             .collect(),
                     );
                     tags.push((s, 3, -sign * sigma));
@@ -1362,14 +1358,14 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
         let couplings = DMatrix::from_fn(orbitals.len(), orbitals.len(), |k, l| {
             let ((sk, dk, wk), (sl, dl, wl)) = (tags[k], tags[l]);
             if sk != sl {
-                return 0.;
+                return R::ZERO;
             }
             spins
                 * match (dk, dl) {
                     (0, 1) => wl,
                     (1, 0) => wk,
-                    (2, 2) | (3, 3) => 2. * wk * wl,
-                    _ => 0.,
+                    (2, 2) | (3, 3) => R::constant(2.) * wk * wl,
+                    _ => R::ZERO,
                 }
         });
         Ok((orbitals, couplings))

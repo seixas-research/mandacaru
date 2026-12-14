@@ -590,3 +590,139 @@ fn the_potential_of_tau_does_not_depend_on_the_sign_of_a_rounding() {
     let cut = potential(tau * (1. + 2e-3));
     assert!((cut - 0.5 * 0.5 * (n + s)).abs() < 1e-14, "{cut:e}");
 }
+
+/// The float32 r2SCAN of a fully polarized point holds float64's slopes: the empty channel's
+/// density slope comes from `1 - z`, which float32 formed by cancellation at float64's
+/// polarization gap (`1 - (1 - 1e-12)`, 0.0205 against 10.68 before `xc::spin_split`).
+#[test]
+fn a_float32_fully_polarized_point_keeps_the_empty_channel_slope() {
+    let x = [0.3, 0., 0.08, 0., 0., 0.42, 0.];
+    let (_, want) = <R2scan as MetaPoint<f64>>::partials(&R2scan, x).unwrap();
+    let (_, got) = <R2scan as MetaPoint<f32>>::partials(&R2scan, x.map(|v| v as f32)).unwrap();
+    for k in 0..7 {
+        let d = (f64::from(got[k]) - want[k]).abs();
+        assert!(
+            d <= 1e-4 * want[k].abs().max(1.),
+            "partial {k}: {} against {}",
+            got[k],
+            want[k]
+        );
+    }
+}
+
+/// The float32 lifted kernel of a fully polarized spinor state matches float64 where float32's
+/// rounding of `tau_0`, `T` and the magnetization's gradient is the size of the quantity itself
+/// (fields of the H2+ r2SCAN reference): at the bond midpoint (`tau_0 = |T| ~ 2e-9`, rounding,
+/// the transverse gradient a rounding), at the n = 0.19 points (`|T| ~ 1e-4` against a kinetic
+/// scale near 0.1) and at a far-tail point (n = 1e-9, where the forward chain overflows float32),
+/// which runs finite down to n = 1e-20.
+#[test]
+fn the_float32_kernel_of_a_fully_polarized_spinor_state_holds_float64s() {
+    let midpoint: [f32; 20] = [
+        0.15502393,
+        0.,
+        0.,
+        0.15502393,
+        7.846132e-8,
+        -7.5735485e-8,
+        1.4528632e-6,
+        0.,
+        0.,
+        7.846132e-8,
+        0.,
+        0.,
+        -7.5735485e-8,
+        0.,
+        0.,
+        1.4528632e-6,
+        2.0870299e-9,
+        0.,
+        0.,
+        2.0870299e-9,
+    ];
+    let bond: [f32; 20] = [
+        0.19178653,
+        0.,
+        0.,
+        0.19178653,
+        1.3851756e-7,
+        -6.7894064e-8,
+        0.013488777,
+        0.,
+        0.,
+        1.3851756e-7,
+        0.,
+        0.,
+        -6.7894064e-8,
+        0.,
+        0.,
+        0.013488777,
+        0.00011858303,
+        0.,
+        0.,
+        0.00011858303,
+    ];
+    let tail: [f32; 20] = [
+        1.0582798e-9,
+        0.,
+        0.,
+        1.0582798e-9,
+        -3.4705085e-9,
+        -3.4705052e-9,
+        -4.9764535e-9,
+        0.,
+        0.,
+        -3.4705085e-9,
+        0.,
+        0.,
+        -3.4705052e-9,
+        0.,
+        0.,
+        -4.9764535e-9,
+        5.770425e-9,
+        0.,
+        0.,
+        5.770425e-9,
+    ];
+    // (point, entries, relative bound): the midpoint's transverse gradient curvatures (float32
+    // took the corner quotient of a rounding, -3.5e-2 against -1.8e-2), the n = 0.19 transverse
+    // kinetic curvature, the far tail's kinetic block (not finite before).
+    let cases: [(&[f32; 20], &[(usize, usize)], f64); 3] = [
+        (
+            &midpoint,
+            &[(7, 7), (8, 8), (13, 13), (14, 14), (1, 17), (19, 19)],
+            1e-3,
+        ),
+        (
+            &bond,
+            &[(17, 17), (18, 18), (16, 16), (19, 19), (1, 17)],
+            1e-3,
+        ),
+        (&tail, &[(16, 16), (16, 19), (19, 19)], 1e-3),
+    ];
+    // Deeper in the same tail (the density scaled by 1e-1 to 1e-11, the gradients by its 4/3
+    // power, the kinetic densities by its 5/3 power) the float32 kernel is finite and runs.
+    for k in 1..12 {
+        let scale = 10f32.powi(-k);
+        let deep: [f32; 20] = std::array::from_fn(|i| match i {
+            0..=3 => tail[i] * scale,
+            4..=15 => tail[i] * scale.powf(4. / 3.),
+            _ => tail[i] * scale.powf(5. / 3.),
+        });
+        let h = hessian(&R2scan, &MetaFields::<f32>::from_array(deep))
+            .unwrap_or_else(|e| panic!("n {:e}: {e}", deep[0]));
+        assert!(h.iter().flatten().all(|v| v.is_finite()), "n {:e}", deep[0]);
+    }
+    for (p, entries, bound) in cases {
+        let h32 = hessian(&R2scan, &MetaFields::<f32>::from_array(*p)).unwrap();
+        let h64 = hessian(&R2scan, &MetaFields::<f64>::from_array(p.map(f64::from))).unwrap();
+        for &(i, j) in entries {
+            let (got, want) = (f64::from(h32[i][j]), h64[i][j]);
+            assert!(
+                (got - want).abs() <= bound * want.abs(),
+                "n {:e} ({i},{j}): {got:e} against {want:e}",
+                p[0]
+            );
+        }
+    }
+}

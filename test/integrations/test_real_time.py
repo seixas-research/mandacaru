@@ -53,18 +53,45 @@ def test_the_spectrum_peaks_at_the_bright_casida_root(tmp_path):
 
 
 def test_float32_real_time_propagates_and_its_difference_from_float64_is_reported():
-    """At float32 the propagation runs: the dipole is finite and its difference from float64 is
-    printed; the energy drift below the float32 resolution of the total energy is not counted."""
+    """At float32 the propagation runs in float32: the dipole is finite, the orbitals stay
+    orthonormal to float32 rounding (1e-4 after the 50 steps; 1e-8 at float64), and the
+    difference from float64 is printed; the energy drift below the float32 resolution of the total
+    energy is not counted."""
     runs = {}
     for precision in ("float64", "float32"):
         rt = hydrogen(precision=precision).calc.get_real_time(duration=1.0, time_step=0.02,
                                                               direction="z")
         runs[precision] = rt
-        assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < 1e-8
+        norm = 1e-8 if precision == "float64" else 1e-4
+        assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < norm
     difference = np.abs(runs["float32"].dipole - runs["float64"].dipole).max()
     print(f"float32 real-time dipole differs from float64 by {difference:.3e} "
           f"(scale {np.abs(runs['float64'].dipole).max():.3e})")
     assert np.isfinite(difference)
+
+
+@pytest.mark.parametrize("xc", ["pbe", "b3lyp"])
+def test_a_float32_water_propagates_from_its_own_float32_state(xc):
+    """A float32 water propagates in float32 from its float32 SCF state (it once refused as "not
+    stationary", its float32 density checked against a float64 Fock matrix): the dipole is
+    finite and the orbitals stay orthonormal to float32 rounding."""
+    atoms = Atoms("OH2", positions=[[0, 0, 0.119262], [0, 0.763239, -0.477047],
+                                    [0, -0.763239, -0.477047]])
+    atoms.center(vacuum=3.0)
+    atoms.calc = Mandacaru(method="dft", xc=xc, basis="HAO", grid_spacing=0.3,
+                           precision="float32")
+    rt = atoms.calc.get_real_time(duration=0.1, time_step=0.002, direction="z")
+    assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < 1e-4
+
+
+def test_a_float32_spin_orbit_molecule_propagates_in_float32():
+    """A float32 spin-orbit H2 propagates its spinors in float32 from its float32 spinor state (it
+    once propagated the state widened to float64): the dipole is finite and the spinors stay
+    orthonormal to float32 rounding."""
+    rt = hydrogen(paw_dataset="lda-fr", precision="float32",
+                  basis={"name": "PAW-LCAO", "size": "SZ"}).calc.get_real_time(
+        duration=0.2, time_step=0.01, direction="z")
+    assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < 1e-4
 
 
 def test_the_atomic_units_view_and_the_spin_kick():

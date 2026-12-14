@@ -92,39 +92,95 @@ pub fn transform_table(l: usize, qs: &[f64], r_in: &[f64], q_grid: &[f64]) -> Re
     Ok(out)
 }
 
+/// How the all-electron wave continues beyond the sphere of its reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tail {
+    /// A bound state: the wave decays and is transformed out to where it vanishes.
+    Bound,
+    /// A scattering reference at `energy` (Hartree): the wave does not decay, so the tail is
+    /// tapered. At a positive energy it oscillates and the taper falls between 3 and 5 `r_cut`.
+    /// At a negative energy that is far enough below zero (`kappa 3 r_cut >= 4`) the regular
+    /// solution *grows* as `exp(kappa r)`, `kappa =
+    /// sqrt(-2 energy)`, and a taper at 3-5 `r_cut` multiplies that growth into its own
+    /// second-derivative jump: the residual of a p reference 0.83 Ha below zero (Cu) came out
+    /// 7.9e3 Ha with the smooth wave unchanged to 6 percent. Its taper starts where the tail has
+    /// doubled and spans one `r_cut`, with three continuous derivatives.
+    Scattering { energy: f64 },
+}
+
+impl Tail {
+    /// The tail of a reference of `energy` whose last tabulated `r R(r)` is `wave_end`: a bound
+    /// state is one below zero that has decayed by the end of the table.
+    pub fn of(energy: f64, wave_end: f64) -> Self {
+        if energy < 0. && wave_end.abs() < 1e-6 {
+            Tail::Bound
+        } else {
+            Tail::Scattering { energy }
+        }
+    }
+}
+
+/// A negative-energy scattering tail gets its own taper only where the oscillating one would
+/// multiply a growth `exp(kappa 3 r_cut)` of at least `exp(4)` (the d metals' semicore p
+/// references, `kappa 3 r_cut` of 5 to 7); a reference near zero (an empty p channel of H or Li,
+/// `kappa 3 r_cut` of 1 to 3) keeps the taper its dataset was generated with.
+const GROWTH_EXPONENT: f64 = 4.;
+
+/// `1 - S(t)` for the septic smooth step `S` (value 1 at `t = 0`, 0 at `t = 1`, derivatives 1
+/// to 3 vanishing at both ends).
+fn fall(t: f64) -> f64 {
+    let t = t.clamp(0., 1.);
+    1. - t.powi(4) * (35. - 84. * t + 70. * t * t - 20. * t.powi(3))
+}
+
 /// Bessel transform of the all-electron tail from exactly `r_cut`. The tail is
 /// resampled onto a grid four times finer than the atomic one (at least as
-/// fine as [`TAIL_SPACING`]); a scattering tail is tapered between 3 and 5 `r_cut`.
+/// fine as [`TAIL_SPACING`]); a scattering tail is tapered ([`Tail`]).
 pub fn tail_transform(
     ctx: &Context,
     l: usize,
     r: &[f64],
     wave: &[f64],
     r_cut: f64,
-    bound: bool,
+    tail: Tail,
     q_grid: &[f64],
 ) -> Result<Vec<f64>> {
     let n = r.len();
     if wave.len() != n || n < 4 {
         return Err(invalid("tail transform needs matching radii and wave"));
     }
-    let r_end = if bound {
-        let last = (0..n)
-            .rposition(|k| (wave[k] * r[k]).abs() > 1e-10)
-            .ok_or_else(|| invalid("the bound wave vanishes everywhere"))?;
-        r[(last + 1).min(n - 1)]
-    } else {
-        (5. * r_cut).min(r[n - 1])
+    // The taper: where it starts and how long it is (`None`: a bound tail has none).
+    let (taper, r_end) = match tail {
+        Tail::Bound => {
+            let last = (0..n)
+                .rposition(|k| (wave[k] * r[k]).abs() > 1e-10)
+                .ok_or_else(|| invalid("the bound wave vanishes everywhere"))?;
+            (None, r[(last + 1).min(n - 1)])
+        }
+        Tail::Scattering { energy }
+            if energy < 0. && (-2. * energy).sqrt() * 3. * r_cut >= GROWTH_EXPONENT =>
+        {
+            let start = r_cut + std::f64::consts::LN_2 / (-2. * energy).sqrt();
+            (Some((start, r_cut, true)), (start + r_cut).min(r[n - 1]))
+        }
+        Tail::Scattering { .. } => (
+            Some((3. * r_cut, 2. * r_cut, false)),
+            (5. * r_cut).min(r[n - 1]),
+        ),
     };
     let step = (0.25 * (r[1] - r[0])).min(TAIL_SPACING);
     let intervals = ((r_end - r_cut) / step).ceil() as usize | 1;
     let r_tail = linspace(r_cut, r_end, intervals + 1);
     let _workspace = ctx.reserve(product(&[r_tail.len(), 4, 8])?)?;
     let mut values = resample(ctx, r, wave, &r_tail)?;
-    if !bound {
+    if let Some((start, length, septic)) = taper {
         for (v, &x) in values.iter_mut().zip(&r_tail) {
-            let t = ((x - 3. * r_cut) / (2. * r_cut)).clamp(0., 1.);
-            *v *= (0.5 * PI * t).cos().powi(2);
+            let t = (x - start) / length;
+            *v *= if septic {
+                fall(t)
+            } else {
+                (0.5 * PI * t.clamp(0., 1.)).cos().powi(2)
+            };
         }
     }
     let weighted = values

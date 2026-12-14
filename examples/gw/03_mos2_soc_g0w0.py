@@ -8,7 +8,7 @@ splitting Delta_SO at K.
 
 import math
 from ase import Atoms
-from mandacaru import Mandacaru, _native
+from mandacaru import Mandacaru
 
 a = 3.16  # Angstrom
 c = 8.50  # vacuum thickness (Angstrom)
@@ -37,20 +37,13 @@ mos2.calc = Mandacaru(
     smearing={"method": "fermi-dirac", "width": 0.01},
 )
 mos2.get_potential_energy()
-periodic = mos2.calc.result.periodic
-
-gw = _native.Session.crystal_g0w0(
-    periodic,
-    cutoff=1.5,
-    bands=(4, 4),
-    symmetry=True,
+gw = mos2.calc.get_gw(cutoff=1.5, bands=(4, 4), symmetry=True)
+print(
+    f"1H-MoS2 SOC G0W0: KS direct gap = {gw.ks_direct_gap:.3f} eV -> "
+    f"QP direct gap = {gw.qp_direct_gap:.3f} eV"
 )
 print(
-    f"1H-MoS2 SOC G0W0: KS direct gap = {gw['ks_direct_gap']:.3f} eV -> "
-    f"QP direct gap = {gw['qp_direct_gap']:.3f} eV"
+    f"  IBZ k={gw.ibz_kpoints}/{gw.full_kpoints}, "
+    f"IBZ q={gw.ibz_qpoints}/{gw.full_kpoints}, wall={gw.wall_time_s:.2f}s"
 )
-print(
-    f"  IBZ k={gw['ibz_kpoints']}/{gw['full_kpoints']}, "
-    f"IBZ q={gw['ibz_qpoints']}/{gw['full_kpoints']}, wall={gw['wall_time_s']:.2f}s"
-)
-print("\n" + gw["txt"])
+print("\n" + gw.txt)

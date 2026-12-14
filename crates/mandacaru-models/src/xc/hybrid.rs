@@ -315,16 +315,19 @@ pub fn exchange_hole_hessian_batch<S: Real + Scalar>(
             .zip(out.as_mut_slice().chunks_exact_mut(6))
         {
             if Scalar::re(x[0]) > 1e-12 {
-                let rho = Jet::variable(Jet::<S>::variable(x[0], 0), 0);
-                let sigma = Jet::variable(Jet::<S>::variable(x[1], 1), 1);
+                // The seeds of the semilocal kernels ([`super::tangent_seeds`]): unit in float64.
+                let c = super::tangent_seeds::<S, 2>(Scalar::re(x[0]), [0.25, 4. / 3.]);
+                let rho = Jet::seeded(Jet::<S>::seeded(x[0], 0, c[0]), 0, c[0]);
+                let sigma = Jet::seeded(Jet::<S>::seeded(x[1], 1, c[1]), 1, c[1]);
                 let e = hole_exchange(rho, sigma, omega)?;
+                let mixed = <S as Scalar>::constant(0.5) * (e.d[0].d[1] + e.d[1].d[0]);
                 y.copy_from_slice(&[
                     e.v.v,
-                    e.d[0].v,
-                    e.d[1].v,
-                    e.d[0].d[0],
-                    <S as Scalar>::constant(0.5) * (e.d[0].d[1] + e.d[1].d[0]),
-                    e.d[1].d[1],
+                    super::unseed(e.d[0].v, c[0]),
+                    super::unseed(e.d[1].v, c[1]),
+                    super::unseed_partial(e.d[0].d[0], &[c[0], c[0]]),
+                    super::unseed_partial(mixed, &[c[0], c[1]]),
+                    super::unseed_partial(e.d[1].d[1], &[c[1], c[1]]),
                 ]);
                 if y.iter().any(|v| !Real::is_finite_value(*v)) {
                     return Err(invalid("nonfinite exchange hole kernel"));

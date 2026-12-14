@@ -481,12 +481,17 @@ impl<T: Scalar> QuantumProblem<T> {
                 let capture: Option<CapturedSubspace<T>> = options
                     .reuse_evaluations
                     .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+                let mut rows = optimizer::EvaluationRows::new();
                 let out = optimizer::minimize_deferred_from(
                     ctx,
                     &parameters,
                     &options.optimizer,
                     None,
-                    |t| objective(&indices, t, capture.as_ref().cloned()),
+                    |t| {
+                        let probe = objective(&indices, t, capture.as_ref().cloned())?;
+                        rows.record(ctx, probe.energy);
+                        Ok(probe)
+                    },
                 )?;
                 parameters = out.parameters;
                 history = out.history;
@@ -713,6 +718,16 @@ impl<T: Scalar> QuantumProblem<T> {
                             );
                         }
                     }
+                    ctx.report(|| {
+                        mandacaru_math::progress::Progress::new("growth")
+                            .count("iteration", growth + 1)
+                            .energy("energy", next_lowest.report())
+                            .energy("reference", lowest.report())
+                            .number("gradient_ha", final_gradient.report())
+                            .count("optimizer_steps", out.steps)
+                            .count("pool_index", selected)
+                            .text("operator", self.pool[selected].label.clone())
+                    });
                     delta = Some(next_lowest - lowest);
                     if !out.success {
                         optimizer_failures.push((growth + 1, out.message));

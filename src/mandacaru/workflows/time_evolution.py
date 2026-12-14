@@ -133,7 +133,7 @@ class SuzukiTrotter:
             raise ValueError("hamiltonian must specify between 1 and 62 qubits")
         self.order = order
         self._resources = dict(resources or {})
-        self._native = None
+        self._handle = None
         terms, self.norm_bound = real_pauli_terms(
             self.n_qubits,
             [(label, complex(c).real, complex(c).imag)
@@ -142,7 +142,7 @@ class SuzukiTrotter:
         self._terms = tuple(terms)
 
         self._context = native_context(resources)
-        self._native = self._context.propagator(
+        self._handle = self._context.propagator(
             self.n_qubits,
             [(l, c, 0.0) for l, c in terms],
             order=order,
@@ -151,10 +151,10 @@ class SuzukiTrotter:
         return
 
     def _apply_operator(self, state):
-        return self._native.apply(np.ascontiguousarray(state, dtype=self._dtype))
+        return self._handle.apply(np.ascontiguousarray(state, dtype=self._dtype))
 
     def _evolve(self, state, time, steps, inverse=False):
-        return self._native.evolve(
+        return self._handle.evolve(
             np.ascontiguousarray(state, dtype=self._dtype),
             time,
             steps=steps,
@@ -208,7 +208,7 @@ class SuzukiTrotter:
         time = _finite_real(time, "time")
         steps = _positive_integer(steps, "steps")
         circuit = QuantumCircuit(self.n_qubits)
-        phase, angles = self._native.circuit_plan(time, steps)
+        phase, angles = self._handle.circuit_plan(time, steps)
         circuit.global_phase = phase
         for _ in range(steps):
             for label, angle in angles:

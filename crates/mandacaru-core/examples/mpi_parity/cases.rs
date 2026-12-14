@@ -11,11 +11,11 @@
 use crate::molecular_ranks_support as molecular;
 use crate::periodic_ranks_support as periodic;
 use crate::shared_state_support as quantum;
+use mandacaru_communications::{InProcess, Ranks, Transport};
 use mandacaru_math::checkpoint::Schedule;
 use mandacaru_math::{Context, Error, Result};
 use mandacaru_molecular::MeanField;
 use mandacaru_quantum::shared::SharedProblem;
-use mandacaru_transport::{InProcess, Ranks, Transport};
 
 pub use crate::periodic_ranks_support::Item;
 

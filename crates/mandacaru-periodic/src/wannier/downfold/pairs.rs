@@ -980,7 +980,7 @@ pub(crate) fn onsite_factors(
 
 /// `1/4 (W[abcd] + W[cdab] + conj W[badc] + conj W[dcba])`: the part of a one-center tensor that
 /// has the symmetries of a Coulomb pair integral of complex orbitals.
-pub(super) fn coulomb_symmetrized(
+pub(crate) fn coulomb_symmetrized(
     w: &mandacaru_paw::onecenter::Tensor,
 ) -> mandacaru_paw::onecenter::Tensor {
     let n = w.n;

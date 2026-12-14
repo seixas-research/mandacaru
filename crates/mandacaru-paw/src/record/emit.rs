@@ -351,6 +351,11 @@ fn payload<W: Write>(
     )
     .map_err(bad)?;
     nlcc(w, ds)?;
+    if let Some(hole) = &ds.core_hole {
+        key(w, "core_hole")?;
+        json_str(w, hole)?;
+        w.write_char(',').map_err(bad)?;
+    }
     for (name, rows) in [
         ("frozen_subshells", &ds.frozen_subshells),
         ("semicore_subshells", &ds.semicore_subshells),

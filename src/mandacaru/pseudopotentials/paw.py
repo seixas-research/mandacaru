@@ -144,6 +144,11 @@ class PAWDataset(PseudoPotential):
     v_local_screened: np.ndarray = None
     core_density: np.ndarray = None                          # n_c(r)
     smooth_core_density: np.ndarray = None                   # n~_c(r)
+    #: Format 4: the kinetic-energy density of the model core on ``r`` (``None`` for a format 3
+    #: record, whose engine uses the von Weizsaecker form of ``smooth_core_density``) and the
+    #: core-hole configuration the atom was generated with (``"gs"``, ``"fch1s"``, ...).
+    smooth_core_tau: np.ndarray | None = None
+    core_hole: str | None = None
     r_cut_local: float = 0.0
     local_shift: float = 0.0
     compensation_radius: float = 0.0                         # r_g (Bohr)

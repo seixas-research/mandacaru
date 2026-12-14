@@ -1134,9 +1134,7 @@ pub fn parse_solvent_json(v: &Value) -> Result<Option<crate::solvation::SolventM
         let mut base = if name.trim().eq_ignore_ascii_case("vacuum") {
             return Ok(None);
         } else {
-            crate::solvation::SolventModel::preset(name).unwrap_or_else(|_| {
-                crate::solvation::SolventModel::preset("water").unwrap_or_else(|_| unreachable!())
-            })
+            crate::solvation::SolventModel::preset(name)?
         };
         if let Some(v) = obj.get("eps_static").and_then(|x| x.as_f64()) {
             base.eps_static = v;

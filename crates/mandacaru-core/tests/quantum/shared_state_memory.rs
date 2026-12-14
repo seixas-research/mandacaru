@@ -2,9 +2,9 @@
 //! scratch in slices too. The context's peak is the measure, the problem is built register-free
 //! so that no whole table of determinants sits beside the slices.
 use crate::shared_state_support::{group, problem, FREE};
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::Context;
 use mandacaru_quantum::shared::SharedProblem;
-use mandacaru_transport::{Ranks, Transport};
 
 const M: usize = 8;
 const QUBITS: usize = 2 * M;

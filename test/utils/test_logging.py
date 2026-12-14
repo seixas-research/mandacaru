@@ -1945,3 +1945,95 @@ def test_symmetry_log_reports_what_the_setup_did_with_the_k_mesh(tmp_path):
         parallelization={"threads": 2}, trace=False)
     atoms.get_potential_energy()
     assert parse_output(log)["symmetry"]["kmesh_symmetry"] == "whole mesh (no operation kept)"
+
+
+class TestLiveProgress:
+    """Each iteration reaches the ``txt=`` file as it completes.
+
+    The solvers report every SCF iteration, optimizer evaluation, growth step
+    and chain proposal to the context's progress sink; the log writes the row
+    and flushes at once.  The step's record replaces those rows when the step
+    ends, so a finished log reads as before; a step that raises keeps them,
+    followed by ``[STOPPED]`` and the reason.
+    """
+
+    @staticmethod
+    def _h2(out, **options):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6.0] * 3)
+        atoms.center()
+        options = dict(trace=False, profile=False) | options
+        atoms.calc = Mandacaru(basis="HAO", grid_spacing=0.45, txt=out, **options)
+        return atoms
+
+    def test_every_row_is_on_disk_when_it_is_reported(self, tmp_path, monkeypatch):
+        """With ``trace=True`` each live row reaches the terminal right after the file: what
+        the file holds at each terminal write shows the row was flushed as it came."""
+        import io
+        import sys
+
+        out = str(tmp_path / "live.txt")
+        seen = []
+
+        class Terminal(io.StringIO):
+            def write(self, text):
+                if "\n" in text and os.path.exists(out):
+                    with open(out) as handle:
+                        seen.append((text, handle.read()))
+                return super().write(text)
+
+        monkeypatch.setattr(sys, "stdout", Terminal())
+        atoms = self._h2(out, method="adapt-vqe", pool="fermionic", max_iterations=1, trace=True)
+        atoms.get_potential_energy()
+        live = [(text, disk) for text, disk in seen if "[LIVE PROGRESS]" in disk]
+        assert len(live) > 3
+        assert all(text in disk for text, disk in live)
+        assert "[ITERATIONS]" in live[-1][1] and "[SCF ITERATIONS]" in live[0][1]
+        text = open(out).read()
+        assert "[LIVE PROGRESS]" not in text and "[STOPPED]" not in text
+        assert parse_output(out)["summary"]
+
+    def test_a_step_that_raises_keeps_its_rows_and_says_why(self, tmp_path):
+        out = str(tmp_path / "stopped.txt")
+        atoms = self._h2(out, method="rhf", scf_options={"max_iterations": 1})
+        with pytest.raises(RuntimeError, match="did not converge"):
+            atoms.get_potential_energy()
+        text = open(out).read()
+        assert "[LIVE PROGRESS]" in text and "[SCF ITERATIONS]" in text
+        assert text.rstrip().splitlines()[-1].strip().startswith("reason: ")
+        assert parse_output(out)["scf_iterations"]
+
+
+    @pytest.mark.parametrize("target", [os.devnull, "<stdout>"])
+    def test_the_null_device_and_the_terminal_take_no_file(self, target, tmp_path,
+                                                           monkeypatch, capsys):
+        monkeypatch.chdir(tmp_path)
+        atoms = self._h2(target, method="rhf")
+        assert atoms.get_potential_energy() < 0
+        assert not (tmp_path / "<stdout>").exists()
+        if target == "<stdout>":
+            assert "[LIVE PROGRESS]" in capsys.readouterr().out
+
+
+class TestFixedAnsatzBlock:
+    """A fixed-ansatz VQE states its ansatz and circuit, never a pool's growth."""
+
+    def test_vqe_writes_the_ansatz_and_its_gate_counts(self, tmp_path):
+        out = str(tmp_path / "vqe.txt")
+        # The default profile compiles the circuit of a register this small.
+        atoms = TestLiveProgress._h2(out, method="vqe", profile=None)
+        atoms.get_potential_energy()
+        parsed = parse_output(out)
+        setup, ansatz = parsed["setup"], parsed["ansatz"]
+        for key in ("pool", "pool_size", "growth", "max_iterations"):
+            assert key not in setup
+        assert ansatz["ansatz"].startswith("uccsd")
+        assert int(ansatz["cnot_gates"]) > 0
+        assert int(ansatz["one_qubit_gates"]) > 0
+        assert int(ansatz["circuit_depth"]) > 0
+
+    def test_profile_false_says_the_circuit_was_not_compiled(self, tmp_path):
+        out = str(tmp_path / "vqe.txt")
+        TestLiveProgress._h2(out, method="vqe").get_potential_energy()
+        ansatz = parse_output(out)["ansatz"]
+        assert ansatz["circuit_cost"] == "not compiled: profile=False"
+        assert "cnot_gates" not in ansatz

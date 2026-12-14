@@ -12,9 +12,9 @@
 //! a group that finishes the first run and declines the repeat; that decision is the unit test's.
 //! Needs `MANDACARU_PAW_PATH`.
 use crate::periodic_ranks_support::{differing, digest, group, options, setup, shared_items, Item};
+use mandacaru_communications::{Ranks, Transport};
 use mandacaru_math::{Error, Result};
 use mandacaru_periodic::Options;
-use mandacaru_transport::{Ranks, Transport};
 
 /// An iteration limit no SCF of the cell converges within, so the repeat is started where it can
 /// be.

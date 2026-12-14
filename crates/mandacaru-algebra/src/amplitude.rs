@@ -38,8 +38,11 @@ pub trait Scalar: Real {
     fn norm_tolerance(applications: usize) -> Self;
     /// Applies the rotation `1 + linear G + quadratic G^2` of the generator with flip mask `flip`
     /// and `strings` (each `(z, coefficient * i^|flip & z|)`) to the whole register `row` on the
-    /// device, when this precision has one, the register has at least [`DEVICE_ROTATION_ROWS`]
-    /// amplitudes and the context can stage it; whether it did.
+    /// device, when this precision has one and the register has at least
+    /// [`DEVICE_ROTATION_ROWS`] amplitudes; whether it did. A register the device cannot take (a
+    /// shape the kernel does not handle, a memory budget that cannot hold its copy, a device that
+    /// fails) is rotated by the host, the same calculation, and counted in the run log's
+    /// `device` line as work the device could not take.
     fn rotate_on_device(
         _ctx: &Context,
         _flip: u64,
@@ -51,8 +54,8 @@ pub trait Scalar: Real {
         false
     }
     /// `sum_r conj(bra_r) (G ket)_r` for the generator with flip mask `flip` and `strings` (as
-    /// for [`Scalar::rotate_on_device`]) on the device, under the same rule; `None` when the host
-    /// forms it.
+    /// for [`Scalar::rotate_on_device`]) on the device, under the same rule (`None` when the host
+    /// forms it).
     fn overlap_on_device(
         _ctx: &Context,
         _flip: u64,
@@ -64,10 +67,18 @@ pub trait Scalar: Real {
     }
 }
 
-/// Amplitudes of a float32 register from which a rotation or an overlap runs on the device
-/// (`2^16`): the floor under which the fixed cost of a launch is the whole kernel. The measured
-/// host and device times at and above it are in `dev_plan/LOG/PARALLEL_LOG.md`, PX-8.7.
-pub const DEVICE_ROTATION_ROWS: usize = 1 << 16;
+/// Amplitudes of a float32 register from which a rotation runs on the device (`2^18`): the
+/// measured break-even (`crossover_timings_of_the_rotation_and_the_overlap`, Apple M3, best of
+/// three, 2026-12-14). At 2^16 rows the rotation takes 0.00027 s on the host against 0.00028 s on
+/// the device, at 2^18 0.00099 against 0.00053 s (1.9 times faster on the device), at 2^22
+/// 0.0134 against 0.0062 s, at 2^24 0.051 against 0.022 s.
+pub const DEVICE_ROTATION_ROWS: usize = 1 << 18;
+
+/// Amplitudes of a float32 register from which an overlap runs on the device (`2^22`): at 2^16
+/// to 2^20 rows the host is as fast or faster (2^18: 0.00060 s on both; 2^20: 0.0014 s against
+/// 0.0019 s), at 2^22 the device ties it (0.0067 against 0.0062 s) and at 2^24 it is 1.25 times
+/// faster (0.028 against 0.023 s). Measured as the rotation's constant is.
+pub const DEVICE_OVERLAP_ROWS: usize = 1 << 22;
 
 impl Scalar for f64 {
     const TAYLOR_STOP: f64 = 2e-16;
@@ -115,22 +126,33 @@ impl Scalar for f32 {
         row: &mut [Complex<f32>],
     ) -> bool {
         use mandacaru_math::gpu::{Rotation, Target, MAX_STRINGS};
-        if row.len() < DEVICE_ROTATION_ROWS
-            || !row.len().is_power_of_two()
+        let Some(device) = ctx.device() else {
+            return false;
+        };
+        // A register below the device's break-even is the host's, and the run log counts it.
+        if row.len() < DEVICE_ROTATION_ROWS {
+            ctx.note_host_rotation(true);
+            return false;
+        }
+        // Above it, whatever the device cannot take (a shape the kernel does not handle, a budget
+        // that cannot hold its copy of the register, a failed submission) the host rotates, the
+        // same calculation, and the run log counts it as work the device could not take. A failed
+        // submission leaves `row` as it was: the device works on its own copy and writes back
+        // only when it has finished.
+        if !row.len().is_power_of_two()
             || flip == 0
             || flip >= row.len() as u64
             || strings.is_empty()
             || strings.len() > MAX_STRINGS
         {
+            ctx.note_host_rotation(false);
             return false;
         }
-        let Some(device) = ctx.device() else {
-            return false;
-        };
         // The device's copy of the register is part of the calculation's memory.
         let Ok(_staging) = ctx.reserve(mandacaru_math::gpu::staging_bytes(
             row.len().saturating_mul(8),
         )) else {
+            ctx.note_host_rotation(false);
             return false;
         };
         let pairs: Vec<(u64, [f32; 2])> = strings.iter().map(|&(z, c)| (z, [c.re, c.im])).collect();
@@ -140,8 +162,9 @@ impl Scalar for f32 {
             linear,
             quadratic,
         };
-        if let Err(error) = device.rotate_chain(Target::Host(row), &[rotation]) {
-            panic!("the device failed a state-vector rotation: {error}");
+        if device.rotate_chain(Target::Host(row), &[rotation]).is_err() {
+            ctx.note_host_rotation(false);
+            return false;
         }
         ctx.note_device_rotation();
         true
@@ -154,30 +177,37 @@ impl Scalar for f32 {
         ket: &[Complex<f32>],
     ) -> Option<Complex<f32>> {
         use mandacaru_math::gpu::{Source, MAX_STRINGS};
-        if bra.len() < DEVICE_ROTATION_ROWS
-            || !bra.len().is_power_of_two()
+        let device = ctx.device()?;
+        if bra.len() < DEVICE_OVERLAP_ROWS {
+            ctx.note_host_overlap(true);
+            return None;
+        }
+        if !bra.len().is_power_of_two()
             || ket.len() != bra.len()
             || flip == 0
             || flip >= bra.len() as u64
             || strings.is_empty()
             || strings.len() > MAX_STRINGS
         {
+            ctx.note_host_overlap(false);
             return None;
         }
-        let device = ctx.device()?;
-        // The device's copies of the two registers are part of the calculation's memory.
+        // The device's copies of the two registers are part of the calculation's memory; a budget
+        // that cannot hold them leaves the overlap to the host, counted as work the device could
+        // not take.
         let blocks = bra.len().div_ceil(mandacaru_math::gpu::OVERLAP_BLOCK);
-        let _staging = ctx
-            .reserve(
-                mandacaru_math::gpu::staging_bytes(bra.len().saturating_mul(8))
-                    .saturating_mul(2)
-                    .saturating_add(mandacaru_math::gpu::staging_bytes(blocks * 8)),
-            )
-            .ok()?;
+        let Ok(_staging) = ctx.reserve(
+            mandacaru_math::gpu::staging_bytes(bra.len().saturating_mul(8))
+                .saturating_mul(2)
+                .saturating_add(mandacaru_math::gpu::staging_bytes(blocks * 8)),
+        ) else {
+            ctx.note_host_overlap(false);
+            return None;
+        };
         let pairs: Vec<(u64, [f32; 2])> = strings.iter().map(|&(z, c)| (z, [c.re, c.im])).collect();
-        let sum = match device.overlap(Source::Host(bra), Source::Host(ket), flip, &pairs) {
-            Ok(sum) => sum,
-            Err(error) => panic!("the device failed a state-vector overlap: {error}"),
+        let Ok(sum) = device.overlap(Source::Host(bra), Source::Host(ket), flip, &pairs) else {
+            ctx.note_host_overlap(false);
+            return None;
         };
         ctx.note_device_overlap();
         Some(Complex::new(sum[0], sum[1]))

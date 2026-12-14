@@ -553,8 +553,8 @@ pub fn second_change_meta_relativistic<R: GridReal>(
 /// change the exact derivative of the kernel, at a Kramers-unpolarized reference (`m = 0`) as at any
 /// other (the energy is analytic in `m` there). The hybrid's exact exchange and the spheres'
 /// polarization are not part of it.
-pub struct NoncollinearKernel {
-    kernel: super::noncollinear_xc::Kernel,
+pub struct NoncollinearKernel<T: GridReal = f64> {
+    kernel: super::noncollinear_xc::Kernel<T>,
     points: usize,
     unpolarized: bool,
 }
@@ -563,13 +563,27 @@ pub struct NoncollinearKernel {
 /// takes as unpolarized: a closed-shell spinor SCF leaves a magnetization of roundoff size.
 pub const UNPOLARIZED: f64 = 1e-10;
 
-impl NoncollinearKernel {
+/// [`UNPOLARIZED`] at float32: a Kramers-unpolarized float32 spinor SCF leaves its
+/// magnetization at the float32 rounding of the spin blocks of its density, not at float64's.
+pub const UNPOLARIZED_FLOAT32: f64 = 1e-5;
+
+/// The bound of an unpolarized reference in the real type `T` ([`UNPOLARIZED`] at float64,
+/// [`UNPOLARIZED_FLOAT32`] at float32).
+pub fn unpolarized_bound<T: mandacaru_math::Real>() -> T {
+    T::constant(if T::TOLERANCE_UNIT > T::ZERO {
+        UNPOLARIZED_FLOAT32
+    } else {
+        UNPOLARIZED
+    })
+}
+
+impl<T: GridReal> NoncollinearKernel<T> {
     /// The kernel of the semilocal functional `name` at the Pauli-channel densities `fields`
     /// (`[n | m_x | m_y | m_z]`, the smooth core in the charge as the potential sees it).
     pub fn new(
         ctx: &Context,
         grid: &SpatialGrid,
-        fields: &[f64],
+        fields: &[T],
         name: &str,
         relativistic: bool,
     ) -> Result<Self> {
@@ -579,16 +593,15 @@ impl NoncollinearKernel {
                 "the noncollinear kernel needs four Pauli-channel densities",
             ));
         }
-        let largest = fields[..n].iter().fold(0f64, |a, v| a.max(v.abs()));
+        let largest = fields[..n]
+            .iter()
+            .fold(T::ZERO, |a, v| nalgebra::RealField::max(a, v.mag()));
         let norm = (0..n)
             .map(|k| {
-                (1..4)
-                    .map(|a| fields[a * n + k].powi(2))
-                    .sum::<f64>()
-                    .sqrt()
+                nalgebra::ComplexField::sqrt((1..4).map(|a| fields[a * n + k].powi(2)).sum::<T>())
             })
-            .fold(0f64, f64::max);
-        let unpolarized = norm <= UNPOLARIZED * largest;
+            .fold(T::ZERO, nalgebra::RealField::max);
+        let unpolarized = norm <= unpolarized_bound::<T>() * largest;
         Ok(Self {
             kernel: super::noncollinear_xc::Kernel::new(ctx, grid, fields, name, relativistic)?,
             points: n,
@@ -610,13 +623,13 @@ impl NoncollinearKernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        delta: &[f64],
-    ) -> Result<Buffer<f64>> {
+        delta: &[T],
+    ) -> Result<Buffer<T>> {
         self.kernel.second_change(ctx, grid, delta)
     }
     /// Work arrays for [`Self::apply`]: none (the reduction layer works per point), kept so that
     /// the callers' signature is that of the collinear [`Kernel`].
-    pub fn scratch(&self, ctx: &Context) -> Result<Scratch> {
+    pub fn scratch(&self, ctx: &Context) -> Result<Scratch<T>> {
         Ok(Scratch {
             slopes: ctx.allocate(0)?,
             flux: ctx.allocate(0)?,
@@ -629,9 +642,9 @@ impl NoncollinearKernel {
         &self,
         ctx: &Context,
         grid: &SpatialGrid,
-        delta: &[f64],
-        out: &mut [f64],
-        _scratch: &mut Scratch,
+        delta: &[T],
+        out: &mut [T],
+        _scratch: &mut Scratch<T>,
     ) -> Result<()> {
         self.kernel.apply(ctx, grid, delta, out)
     }

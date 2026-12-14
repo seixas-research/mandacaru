@@ -9,13 +9,13 @@
 //! its own datasets and setup from the same request: a rank's `Context` owns what it reads.
 #![allow(dead_code)]
 
+use mandacaru_communications::{InProcess, InProcessRank, Ranks, Traffic, Transport};
 use mandacaru_math::{Context, Error, Result, C64};
 use mandacaru_periodic::{
     gradient::Breakdown, response::Response, setup::parse::create_setup, setup::parse::AtomSpec,
     setup::parse::SetupInput, setup::PeriodicSetup, solver::Options, stress_terms::Stress, Crystal,
     Distributed, PeriodicResult, SharedState,
 };
-use mandacaru_transport::{InProcess, InProcessRank, Ranks, Traffic, Transport};
 use nalgebra::{Matrix3, Vector3};
 use std::sync::{Arc, OnceLock};
 

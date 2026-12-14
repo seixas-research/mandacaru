@@ -334,6 +334,15 @@ impl PyCrystal {
     pub(crate) fn kpoints(&self) -> Option<Vec<[f64; 3]>> {
         self.setup.as_ref().map(|s| s.kpoints_cart.clone())
     }
+    /// The pins of the discretization this crystal was set up with, `(filter_cutoff, sigma)` in
+    /// Bohr^-1 and Bohr: what a later setup at the same grid count holds, so that the basis of a
+    /// fixed-count volume scan does not follow the cell.
+    #[getter]
+    fn discretization(&self) -> Option<(f64, f64)> {
+        self.setup
+            .as_ref()
+            .map(|s| (s.pins.filter_cutoff, s.pins.sigma))
+    }
     #[getter]
     fn kpoints_fractional(&self) -> Option<Vec<[f64; 3]>> {
         self.setup.as_ref().map(|s| s.kpoints_frac.clone())
@@ -453,7 +462,7 @@ impl PyCrystal {
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         py.detach(|| self.inner.save(path)).map_err(error)
     }
-    #[pyo3(signature=(*,max_iterations=300,tolerance=1e-7,density_tolerance=1e-5,smearing="fermi-dirac",width_ha=0.003674932217565499,mixing=0.25,history=7,exxdiv_treatment="none",algorithm="diis",spin_mixing=None,eigensolver="davidson",switch_tolerance=1e-2,checkpoint=None,checkpoint_every=None,resume=None))]
+    #[pyo3(signature=(*,max_iterations=300,tolerance=1e-7,density_tolerance=1e-5,smearing="fermi-dirac",width_ha=0.003674932217565499,mixing=0.25,history=7,exxdiv_treatment="none",algorithm="diis",spin_mixing=None,eigensolver="davidson",switch_tolerance=1e-2,checkpoint=None,checkpoint_every=None,resume=None,save_state=None,load_state=None))]
     fn solve(
         &self,
         py: Python<'_>,
@@ -472,6 +481,8 @@ impl PyCrystal {
         checkpoint: Option<String>,
         checkpoint_every: Option<usize>,
         resume: Option<String>,
+        save_state: Option<String>,
+        load_state: Option<String>,
     ) -> PyResult<PyPeriodicResult> {
         let options = scf_options(
             max_iterations,
@@ -493,10 +504,30 @@ impl PyCrystal {
             resume.as_deref(),
         )
         .map_err(error)?;
+        if load_state.is_some() && (schedule.is_some() || save_state.is_some()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "load_state reads a converged state instead of running the SCF: it cannot be \
+                 combined with checkpoint, resume or save_state",
+            ));
+        }
+        if save_state.is_some() {
+            // Before the SCF, not after it: a crystal the file cannot carry is refused at once.
+            self.inner.require_state_support().map_err(error)?;
+        }
         let inner = py
-            .detach(|| match &schedule {
-                Some(schedule) => self.inner.solve_checkpointed(&options, schedule),
-                None => self.inner.solve(&options),
+            .detach(|| {
+                if let Some(path) = &load_state {
+                    return self.inner.load_state(&options, std::path::Path::new(path));
+                }
+                let solved = match &schedule {
+                    Some(schedule) => self.inner.solve_checkpointed(&options, schedule),
+                    None => self.inner.solve(&options),
+                }?;
+                if let Some(path) = &save_state {
+                    self.inner
+                        .save_state(&solved, &options, std::path::Path::new(path))?;
+                }
+                Ok(solved)
             })
             .map_err(error)?;
         Ok(PyPeriodicResult {
@@ -627,6 +658,44 @@ impl PyPeriodicResult {
     #[getter]
     fn solvation_txt(&self) -> Option<String> {
         self.inner.solvation_txt(&self.crystal)
+    }
+    /// The implicit-solvent terms of the SCF in the user's units (eV, Angstrom^2; Hartree and
+    /// Bohr^2 with `atomic_units`), or `None` for a crystal with no solvent.
+    #[pyo3(signature=(*, atomic_units=false))]
+    fn solvation<'py>(
+        &self,
+        py: Python<'py>,
+        atomic_units: bool,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        use mandacaru_math::units::{to_user, Quantity};
+        let (Some(state), Some(model)) = (&self.inner.solvation, &self.crystal.solvent) else {
+            return Ok(None);
+        };
+        let user =
+            |value: f64, quantity| to_user(&[value], quantity, atomic_units, 1).map_err(error);
+        let dict = PyDict::new(py);
+        dict.set_item("solvent", model.name.clone())?;
+        dict.set_item("eps_static", model.eps_static)?;
+        dict.set_item("eps_optical", model.eps_optical)?;
+        dict.set_item("optical_mode", format!("{:?}", model.optical_mode))?;
+        dict.set_item("total", user(state.e_total, Quantity::Energy)?[0])?;
+        dict.set_item(
+            "electrostatic",
+            user(state.e_electrostatic, Quantity::Energy)?[0],
+        )?;
+        dict.set_item("cavitation", user(state.e_cavitation, Quantity::Energy)?[0])?;
+        dict.set_item("ionic", user(state.e_ionic, Quantity::Energy)?[0])?;
+        dict.set_item("diffuse_ionic_charge", state.diffuse_ionic_charge)?;
+        dict.set_item("surface_area", user(state.surface_area, Quantity::Area)?[0])?;
+        dict.set_item(
+            "bulk_potential_plateau",
+            user(state.bulk_potential_plateau, Quantity::Energy)?[0],
+        )?;
+        dict.set_item("gpe_iterations", state.gpe_iterations)?;
+        dict.set_item("residual", state.residual)?;
+        dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
+        dict.set_item("txt", self.inner.solvation_txt(&self.crystal))?;
+        Ok(Some(dict))
     }
     #[getter]
     fn electric_field_info<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {

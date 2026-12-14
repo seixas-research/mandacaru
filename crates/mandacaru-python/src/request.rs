@@ -640,6 +640,7 @@ impl PySession {
         has_hamiltonian: bool,
         has_hamiltonian_orbitals: bool,
         has_hamiltonian_particles: bool,
+        has_active_space: bool,
     ) -> PyResult<()> {
         lifecycle::validate_supplied_sources(lifecycle::SuppliedSources {
             quantum: self.capability.quantum,
@@ -651,6 +652,7 @@ impl PySession {
             has_hamiltonian,
             has_hamiltonian_orbitals,
             has_hamiltonian_particles,
+            has_active_space,
         })
         .map_err(raise)
     }
@@ -1353,25 +1355,29 @@ impl PySession {
     }
 
     #[staticmethod]
-    #[pyo3(signature=(result, *, cutoff=None, bands=None, omega_p=27.211386, damping=0.136,
-                      self_consistent_omega=false, symmetry=true, atomic_units=false, kpts=None))]
+    #[pyo3(signature=(result, *, cutoff=None, exchange_cutoff=None, bands=None, omega_p=None,
+                      damping=None, self_consistent_omega=false, symmetry=true, atomic_units=false,
+                      kpts=None, solvent_optical_mode=None))]
     #[allow(clippy::too_many_arguments)]
     fn crystal_g0w0<'py>(
         py: Python<'py>,
         result: &crate::periodic::PyPeriodicResult,
         cutoff: Option<f64>,
+        exchange_cutoff: Option<f64>,
         bands: Option<(usize, usize)>,
-        omega_p: f64,
-        damping: f64,
+        omega_p: Option<f64>,
+        damping: Option<f64>,
         self_consistent_omega: bool,
         symmetry: bool,
         atomic_units: bool,
         kpts: Option<[usize; 3]>,
+        solvent_optical_mode: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         crate::real_time::crystal_g0w0(
             py,
             result,
             cutoff,
+            exchange_cutoff,
             bands,
             omega_p,
             damping,
@@ -1379,6 +1385,7 @@ impl PySession {
             symmetry,
             atomic_units,
             kpts,
+            solvent_optical_mode,
         )
     }
 

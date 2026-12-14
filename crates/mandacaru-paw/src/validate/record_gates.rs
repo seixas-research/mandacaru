@@ -5,11 +5,20 @@
 //! file), never on the generator's in-memory copy.
 use super::report::{Row, Status};
 use crate::{
-    diagnose::quality::hardness, diagnose::quality::partition_mismatch,
-    diagnose::quality::residual_kinetic, diagnose::quality::shortest_bond,
-    diagnose::quality::working_spacing, diagnose::quality::HARDNESS_TOLERANCE,
-    generate::assemble::COUPLING_ASYMMETRY_TOLERANCE, generate::assemble::DUALITY_TOLERANCE,
-    generate::assemble::OVERLAP_MINIMUM, record::PawDataset, record::FORMAT_VERSION,
+    diagnose::quality::bonds,
+    diagnose::quality::hardness,
+    diagnose::quality::partition_mismatch,
+    diagnose::quality::residual_kinetic,
+    diagnose::quality::working_spacing,
+    diagnose::quality::HARDNESS_TOLERANCE,
+    diagnose::sp_roots::{diagnose_sp_roots, RootKind},
+    diagnose::view::Smooth,
+    generate::assemble::COUPLING_ASYMMETRY_TOLERANCE,
+    generate::assemble::DUALITY_TOLERANCE,
+    generate::assemble::OVERLAP_MINIMUM,
+    record::PawDataset,
+    record::FORMAT_VERSION,
+    record::OLDEST_VERSION,
     record::RELOAD_LEVEL_TOLERANCE,
 };
 use mandacaru_math::{Context, Result};
@@ -143,8 +152,9 @@ pub fn ionic_tail(ds: &PawDataset) -> Vec<Row> {
 pub fn core(ds: &PawDataset) -> Vec<Row> {
     let mut rows = vec![Row::flag(
         "G5",
-        "format version 3 with the core states",
-        ds.core_states.is_some() && ds.format_version() == FORMAT_VERSION,
+        "format version 3 or 4 with the core states",
+        ds.core_states.is_some()
+            && (OLDEST_VERSION..=FORMAT_VERSION).contains(&ds.format_version()),
         format!("format {}", ds.format_version()),
     )];
     rows.push(Row::flag(
@@ -307,8 +317,11 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
     Ok(vec![hardness_row, spacing])
 }
 
-/// G8: the widest sphere against the shortest bond (`bond`, Bohr, or the element's own bond to
-/// hydrogen), and the partition against a twin record of the same element.
+/// G8: the widest sphere against the shortest bonds of the element (`bond`, Bohr, when the caller
+/// names one; otherwise its hydride, homonuclear and oxide bonds, `diagnose::quality::bonds`),
+/// and the partition against a twin record of the same element. A neighbor's nucleus inside the
+/// sphere puts its cusp in the one-center expansion (the La/Ac and CuH precedents). The finding is reported with the generation, never a
+/// refusal: a file that generated before still does.
 pub fn sphere_and_partition(
     ds: &PawDataset,
     bond: Option<f64>,
@@ -319,20 +332,32 @@ pub fn sphere_and_partition(
         .values()
         .map(|c| c.r_cut)
         .fold(ds.r_cut_local, f64::max);
-    let sphere = match bond.or_else(|| shortest_bond(ds.atomic_number)) {
-        Some(bond) => Row::below(
-            "G8",
-            "widest sphere against the shortest bond (Bohr)",
-            widest,
-            bond,
-        )
-        .advisory(),
-        None => Row::not_applicable(
-            "G8",
-            "widest sphere against the shortest bond",
-            "no covalent radius past Z = 96",
-        ),
+    let held: Vec<(String, f64)> = match bond {
+        Some(bond) => vec![("the named bond".to_string(), bond)],
+        None => bonds(ds.atomic_number)
+            .into_iter()
+            .map(|(kind, length)| (format!("shortest {kind} bond"), length))
+            .collect(),
     };
+    let mut rows: Vec<Row> = held
+        .into_iter()
+        .map(|(name, length)| {
+            Row::below(
+                "G8",
+                format!("widest sphere against the {name} (Bohr)"),
+                widest,
+                length,
+            )
+            .advisory()
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row::not_applicable(
+            "G8",
+            "widest sphere against the shortest bonds",
+            "no covalent radius past Z = 96",
+        ));
+    }
     let partition = match twin {
         Some(other) => match partition_mismatch(ds, other) {
             None => Row::flag(
@@ -354,7 +379,45 @@ pub fn sphere_and_partition(
             "no twin record named",
         ),
     };
-    vec![sphere, partition]
+    rows.push(partition);
+    rows
+}
+
+/// G3: the primary root of every `s` and `p` channel. A smooth wave has no node inside its
+/// sphere unless the all-electron wave has one there (the pseudization removes nodes), and a
+/// nodal root is kept only when its inner lobe is no larger than the outer peak by more than
+/// [`INNER_PEAK_RATIO_LIMIT`] and its tail slope matches the all-electron one
+/// (`diagnose::sp_roots`). The row names the channels that are not.
+pub fn smooth_roots(ctx: &Context, ds: &PawDataset) -> Result<Row> {
+    let roots = diagnose_sp_roots(&Smooth::scalar(ctx, ds)?)?;
+    let nodal = roots
+        .values()
+        .filter(|r| r.kind != RootKind::Nodeless)
+        .count();
+    let unstable = roots
+        .values()
+        .filter(|r| !r.stable)
+        .map(|r| {
+            format!(
+                "l={} {} (inner/peak {:.2}, slope mismatch {:.3})",
+                r.l,
+                r.kind.as_str(),
+                r.inner_peak_ratio,
+                r.tail_slope_mismatch
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(Row::flag(
+        "G3",
+        "s and p roots: no spurious node, a nodal root stable",
+        unstable.is_empty(),
+        if unstable.is_empty() {
+            format!("{nodal} nodal root(s), all stable")
+        } else {
+            unstable.join("; ")
+        },
+    )
+    .advisory())
 }
 
 /// G9: the electrons of the stored smooth core density (reported), and their distance from the

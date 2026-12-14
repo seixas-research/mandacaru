@@ -351,6 +351,35 @@ pub fn highest_channel(symbol: &str) -> Option<usize> {
     find(HIGHEST_CHANNEL, symbol)
 }
 
+/// The sp elements whose PAW-LCAO file carries an empty d channel by default (an empty l = 2
+/// projector pair, no electrons), with the first reference energy of that channel (Hartree). The
+/// reference setups of these elements carry the channel, and adding it moved the PBE bond lengths
+/// and lattice constants of N2, CO, O2, F2, Cl2, diamond, Al and Si toward the reference by half or
+/// more of the excess (`dev_plan/LOG/STATUS_LOG.md`, 2026-12-14). The anchor is the continuum threshold: at
+/// the highest occupied level (C -0.195, N -0.261, Si -0.150 Ha) the smooth wave of the empty
+/// channel has 10.8, 31 and 1.7 Ha of kinetic energy above `q_cut` and a negative
+/// kinetic-energy difference in the sphere, and Si a0 goes from 5.5355 to 5.6072 A; at 0.0 Ha it
+/// has 0.005 Ha and Si goes to 5.5091 A (Al, Cl, Mg and Na reach 0.0 Ha through the node check).
+/// The family UPAW-LCAO keeps its own table.
+/// O and F: ghost-free at their table radii with the anchor at 0.0 Ha (the search finds no ghost to
+/// repair), and PBE O2 goes 1.2701 -> 1.2477 A, F2 1.4411 -> 1.4255 A, H2O O-H 0.9883 -> 0.9849 A.
+/// The table is read by `request::resolve` (the generating route), not by `Recipe::for_dataset`.
+const EMPTY_D_CHANNEL: &[(&str, f64)] = &[
+    ("Al", 0.0),
+    ("C", 0.0),
+    ("Cl", 0.0),
+    ("F", 0.0),
+    ("N", 0.0),
+    ("O", 0.0),
+    ("Si", 0.0),
+];
+
+/// The first reference energy of the empty d channel an element's PAW-LCAO file carries by
+/// default, `None` for an element without one.
+pub fn empty_d_anchor(symbol: &str) -> Option<f64> {
+    find(EMPTY_D_CHANNEL, symbol)
+}
+
 /// Occupancy overrides laid over the relaxed ground-state configuration of the reference atom
 /// (Pa and U keep their 5f in valence and so had no occupied 6d).
 pub fn reference_configuration(symbol: &str) -> &'static [(Subshell, f64)] {

@@ -81,6 +81,19 @@ views of the macroscopic current and of `epsilon(omega)`:
 .. autoclass:: mandacaru.analysis.real_time.DielectricFunction
 ```
 
+`calc.get_gw(...)`, `get_gw_bands` and `get_gw_dos` return views of the G0W0 quasiparticle
+energies, bands and density of states of a crystal, `calc.get_xas(...)` the X-ray absorption
+spectrum of one atom, and `result.solvation` the terms of an implicit solvent
+([Quasiparticles, X-ray absorption, implicit solvent and saved states](guide/crystal_spectra.md)):
+
+```{eval-rst}
+.. autoclass:: mandacaru.analysis.quasiparticle.Quasiparticles
+.. autoclass:: mandacaru.analysis.quasiparticle.QuasiparticleBands
+.. autoclass:: mandacaru.analysis.quasiparticle.QuasiparticleDos
+.. autoclass:: mandacaru.analysis.xas.XasSpectrum
+.. autoclass:: mandacaru.analysis.solvation.Solvation
+```
+
 The result's `hamiltonian` property explicitly requests dense transformed
 integrals. Reading energies, forces or ordinary snapshots leaves that Hamiltonian
 unconstructed. Mean-field exchange uses Coulomb Cholesky factors.

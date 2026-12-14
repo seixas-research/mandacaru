@@ -227,8 +227,8 @@ class QuantumEchoes:
             raise ValueError("window must be 'hann' or 'none'")
         state = _state_vector(initial_state, self._evolution.n_qubits,
                               precision=self.precision)
-        raw = self._evolution._native.echo_spectrum(
-            self._kick._native, np.ascontiguousarray(state, dtype=self._evolution._dtype),
+        raw = self._evolution._handle.echo_spectrum(
+            self._kick._handle, np.ascontiguousarray(state, dtype=self._evolution._dtype),
             dt, n, steps, bool(remove_elastic), window)
         return EchoSpectrum(
             energies=raw["energies"], amplitudes=raw["amplitudes"], correlation=raw["correlation"], times=raw["times"],
@@ -253,8 +253,8 @@ class QuantumEchoes:
         kick_steps = _positive_integer(kick_steps, "kick_steps")
         psi = _state_vector(initial_state, self._evolution.n_qubits,
                             precision=self.precision)
-        raw = self._evolution._native.quantum_echo(
-            self._kick._native, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
+        raw = self._evolution._handle.quantum_echo(
+            self._kick._handle, np.ascontiguousarray(psi, dtype=self._evolution._dtype),
             time, tau_p, steps, kick_steps, self.max_perturbation, self._kick.norm_bound)
         return QuantumEchoesResult(
             state=raw["state"],

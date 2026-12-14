@@ -76,6 +76,15 @@ pub struct Recipe {
     pub nlcc: Nlcc,
     /// Empty channels added above the highest valence one.
     pub extra_l: usize,
+    /// The first reference energy (Hartree) of those empty channels; `None` is the rule of
+    /// [`super::reference::anchors`] (the highest occupied level, falling back to the channel's
+    /// own level and to scattering energies when the smooth waves gain a node).
+    pub extra_anchor: Option<f64>,
+    /// A third reference of every channel, an unbound scattering wave at this energy (Hartree):
+    /// the completeness of the projectors above the first scattering energy that GW and BSE
+    /// states reach. A channel whose references already reach the energy keeps its own; `None`
+    /// is the two references of every library file.
+    pub third_reference: Option<f64>,
     pub highest_channel: Option<usize>,
     /// Occupied valence subshells generated into the frozen core.
     pub frozen_subshells: Vec<Subshell>,
@@ -169,6 +178,8 @@ impl Recipe {
             r_max: elements::R_MAX,
             nlcc: Nlcc::SmoothCore,
             extra_l: 0,
+            extra_anchor: None,
+            third_reference: None,
             highest_channel: elements::highest_channel(symbol),
             frozen_subshells: elements::frozen_subshells(symbol).to_vec(),
             semicore_subshells,

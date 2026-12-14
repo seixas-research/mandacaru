@@ -93,7 +93,7 @@ impl Setup {
         fraction: f64,
         pseudo: &[Occupied<R>],
         psi: &[R],
-        couplings: &DMatrix<f64>,
+        couplings: &DMatrix<R>,
     ) -> Result<SpinorExchange<R>> {
         self.spinor_hybrid_coupled(integrals, omega, fraction, pseudo, psi, Some(couplings))
     }
@@ -105,7 +105,7 @@ impl Setup {
         fraction: f64,
         pseudo: &[Occupied<R>],
         psi: &[R],
-        couplings: Option<&DMatrix<f64>>,
+        couplings: Option<&DMatrix<R>>,
     ) -> Result<SpinorExchange<R>> {
         let ctx = &integrals.context;
         let fraction = R::constant(fraction);
@@ -120,14 +120,16 @@ impl Setup {
         }
         let count = pseudo.len() / 4;
         if let Some(c) = couplings {
-            if c.shape() != (count, count) || (c - c.transpose()).amax() > 1e-12 * c.amax().max(1.)
+            let size = |x: &DMatrix<R>| x.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+            if c.shape() != (count, count)
+                || size(&(c - c.transpose())) > R::constant(1e-12) * size(c).larger(R::ONE)
             {
                 return Err(invalid(
                     "coupled spinor exchange needs symmetric couplings matching the spinor count",
                 ));
             }
         }
-        let coupling = |i: usize, j: usize| couplings.map_or(R::ONE, |c| R::constant(c[(i, j)]));
+        let coupling = |i: usize, j: usize| couplings.map_or(R::ONE, |c| c[(i, j)]);
         let e = pseudo_index;
         let zero = Complex::new(R::ZERO, R::ZERO);
         let wave = |i: usize, s: usize, k: usize| {

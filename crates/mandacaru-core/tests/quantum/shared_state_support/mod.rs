@@ -3,11 +3,11 @@
 //! and the runs on one process and on ranks that the tests compare.
 
 use mandacaru_algebra::{Encoding, Operator};
+use mandacaru_communications::{InProcess, Ranks, Transport};
 use mandacaru_math::{Context, Result, C64};
 use mandacaru_quantum::{
     fermion_terms, shared::SharedProblem, solver::Space, QuantumProblem, SolveOptions,
 };
-use mandacaru_transport::{InProcess, Ranks, Transport};
 use std::ops::Range;
 
 /// The Hamiltonian of the model on `m` spatial orbitals: a one-body part with a graded diagonal

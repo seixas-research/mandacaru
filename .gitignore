@@ -75,7 +75,8 @@ docs/build/
 
 # PyBuilder
 .pybuilder/
-target/
+# Cargo output; on the Mac a symlink to a folder outside Dropbox, so no trailing slash.
+target
 
 # Jupyter Notebook
 .ipynb_checkpoints

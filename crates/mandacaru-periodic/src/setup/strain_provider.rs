@@ -43,9 +43,9 @@ use crate::{
     stress_terms::Direction, stress_terms::Directions, stress_terms::SpinMatrices,
     stress_terms::Strain, stress_terms::Tensor,
 };
+use mandacaru_communications::Ranks;
 use mandacaru_math::{Context, Real, Result, C64};
 use mandacaru_models as models;
-use mandacaru_transport::Ranks;
 use num_complex::Complex;
 use std::sync::Arc;
 
@@ -457,9 +457,14 @@ impl<R: PeriodicReal> Strain<R> for StrainSetup<'_, R> {
                     let density = mandacaru_math::spline::Cubic::new(
                         ctx,
                         ctx.copy_slice(table.radius)?,
-                        ctx.copy_slice(table.values)?,
+                        ctx.copy_slice(table.kinetic.unwrap_or(table.values))?,
                     )?;
-                    Some((mandacaru_paw::fields::core_kinetic(ctx, &density)?, average))
+                    let tau = if table.kinetic.is_some() {
+                        density
+                    } else {
+                        mandacaru_paw::fields::core_kinetic(ctx, &density)?
+                    };
+                    Some((tau, average))
                 }
                 None => None,
             };

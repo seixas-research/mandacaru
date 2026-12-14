@@ -3,8 +3,8 @@
 //! number (the one-body operator, the guesses, the Fock matrices, the DIIS window, the orbitals,
 //! the energies) of the scalar `R`, and so of float32 for float32 integrals.
 use super::*;
+use mandacaru_communications::Ranks;
 use mandacaru_math::checkpoint::Schedule;
-use mandacaru_transport::Ranks;
 
 /// What one SCF is given beyond its method, its electrons and its options.
 pub(super) struct Run<'a, R: MolecularReal> {

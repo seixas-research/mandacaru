@@ -257,7 +257,17 @@ pub fn imaginary_force<R: MolecularReal>(
         let q_eff_r = q_eff.map(R::constant);
         let changes: Vec<DMatrix<C64>> = a
             .iter()
-            .map(|a| (q_eff_r.transpose() * *a * &q_eff_r).map(|v| C64::new(0., v.report())))
+            .map(|a| {
+                let mut change = q_eff_r.transpose() * *a * &q_eff_r;
+                // `q^T a q` of an antisymmetric `a` is antisymmetric; its float32 rounding (a
+                // diagonal of a few roundings) would fail the float64 Hermitian test of `i q^T a
+                // q` once widened, so its antisymmetric part is taken, which drops only
+                // rounding. Float64 keeps the product as it is.
+                if R::TOLERANCE_UNIT > R::ZERO {
+                    change = (&change - change.transpose()) * R::constant(0.5);
+                }
+                change.map(|v| C64::new(0., v.report()))
+            })
             .collect();
         let potentials = hubbard.shell_linear(&integrals.context, shell, &changes)?;
         let eff_potentials: Vec<DMatrix<C64>> = match &shell.metric {
