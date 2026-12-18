@@ -14,6 +14,7 @@ as usable.
 native_engine
 dft
 dft_u
+plane_waves
 excited_states
 real_time
 crystal_spectra
@@ -45,6 +46,7 @@ visualization
 
 optimizers
 active_space
+embedding
 mean_field_hva
 target_space
 bloch

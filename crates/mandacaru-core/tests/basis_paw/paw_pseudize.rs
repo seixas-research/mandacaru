@@ -13,10 +13,11 @@ use mandacaru_paw::{
 use mandacaru_paw::{smooth::bessel, smooth::wavevectors};
 use std::f64::consts::PI;
 
-const NONRELATIVISTIC: Equation = Equation {
+const NONRELATIVISTIC: Equation<'static> = Equation {
     treatment: Treatment::None,
     kappa: None,
     z: 1.,
+    screening: None,
 };
 
 fn grid() -> Vec<f64> {

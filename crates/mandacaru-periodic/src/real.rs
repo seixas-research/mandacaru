@@ -14,7 +14,89 @@ use nalgebra::{DMatrix, DMatrixView};
 use num_complex::Complex;
 
 /// A real type a [`crate::Crystal`] can be solved in.
-pub trait PeriodicReal: GridReal + Erfc + std::iter::Sum + crate::setup::strain_grid::Mean {
+pub trait PeriodicReal:
+    GridReal + Erfc + std::iter::Sum + crate::setup::strain_grid::Mean + mandacaru_communications::Wire
+{
+    /// The exact exchange-correlation sphere of a PAW species in this scalar
+    /// ([`mandacaru_paw::onecenter_xc::SphereXc`]; the generic evaluator is reached only here so
+    /// that the point functionals' own scalar trait stays out of this crate's bounds).
+    fn sphere_xc(
+        species: &mandacaru_paw::data::Species,
+        functional: &str,
+        degree: usize,
+    ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<Self>>;
+
+    /// The reference atom's one-center exchange-correlation and frozen-core exchange blocks of a
+    /// dataset in this scalar ([`mandacaru_paw::reference_blocks::reference_blocks`]).
+    fn reference_blocks(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+    ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<Self>>>;
+
+    /// The species of a dataset with its reference atom's one-center terms formed in this scalar
+    /// ([`mandacaru_paw::data::Species::from_dataset_in`]; the scalar trait of the point
+    /// functionals stays out of this crate's bounds, as for [`Self::sphere_xc`]).
+    fn species(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+        raw: bool,
+        allow_spin_orbit: bool,
+    ) -> Result<mandacaru_paw::data::Species>;
+
+    /// The energy and per-spin potentials of [`Self::sphere_xc`] at the density matrices `d`.
+    fn sphere_xc_evaluate(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Evaluation<Self>>;
+
+    /// The second derivative of [`Self::sphere_xc`]'s energy at the density matrices `d`
+    /// ([`mandacaru_paw::onecenter_xc::SphereXc::hessian`]), in this scalar throughout.
+    fn sphere_xc_hessian(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Hessian<Self>>;
+
+    /// The energy and the four Pauli-channel potentials of [`Self::sphere_xc`] at the channel
+    /// matrices `d = [D_n, D_x, D_y, D_z]`
+    /// ([`mandacaru_paw::onecenter_xc::SphereXc::evaluate_pauli`]).
+    fn sphere_xc_pauli(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>; 4],
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliEvaluation<Self>>;
+
+    /// The first and second change of [`Self::sphere_xc`]'s potentials of the two spin densities
+    /// `d` along `delta` ([`mandacaru_paw::onecenter_xc::SphereXc::operator_series`]).
+    fn sphere_xc_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>; 2],
+        delta: &[DMatrix<Self>; 2],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::OperatorSeries<Self>>;
+
+    /// The first and second change of the four Pauli-channel potentials of [`Self::sphere_xc`]
+    /// along `delta` ([`mandacaru_paw::onecenter_xc::SphereXc::pauli_series`]).
+    fn sphere_xc_pauli_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>; 4],
+        delta: &[DMatrix<Self>; 4],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliSeries<Self>>;
+
+    /// The first change of the four Pauli-channel potentials along `delta` with the Hessian tapes
+    /// of `d` kept in `tapes` ([`mandacaru_paw::onecenter_xc::SphereXc::pauli_first_with`]).
+    fn sphere_xc_pauli_first(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<Self>,
+        ctx: &Context,
+        d: &[DMatrix<Self>; 4],
+        delta: &[DMatrix<Self>; 4],
+        tapes: &mut Option<mandacaru_paw::onecenter_xc::PauliTapes<Self>>,
+    ) -> Result<[DMatrix<Self>; 4]>;
+
     /// `out += weight * diag(phi^T D conj(phi))` on the grid points `first..first + out.len()`
     /// (whole tiles), `phi` the stored Bloch samples read as this scalar
     /// ([`hermitian_density_tiles_accumulate_range`]).
@@ -164,6 +246,90 @@ pub fn read_samples<'a, R: PeriodicReal>(
 }
 
 impl PeriodicReal for f64 {
+    fn reference_blocks(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+    ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<f64>>> {
+        mandacaru_paw::reference_blocks::reference_blocks(ctx, dataset)
+    }
+
+    fn species(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+        raw: bool,
+        allow_spin_orbit: bool,
+    ) -> Result<mandacaru_paw::data::Species> {
+        mandacaru_paw::data::Species::from_dataset_in::<f64>(
+            ctx,
+            dataset,
+            raw,
+            allow_spin_orbit,
+            None,
+        )
+    }
+
+    fn sphere_xc(
+        species: &mandacaru_paw::data::Species,
+        functional: &str,
+        degree: usize,
+    ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<f64>> {
+        mandacaru_paw::onecenter_xc::SphereXc::new(species, functional, degree)
+    }
+
+    fn sphere_xc_evaluate(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Evaluation<f64>> {
+        sphere.evaluate(ctx, d)
+    }
+
+    fn sphere_xc_hessian(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Hessian<f64>> {
+        sphere.hessian(ctx, d)
+    }
+
+    fn sphere_xc_pauli(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>; 4],
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliEvaluation<f64>> {
+        sphere.evaluate_pauli(ctx, d)
+    }
+
+    fn sphere_xc_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>; 2],
+        delta: &[DMatrix<f64>; 2],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::OperatorSeries<f64>> {
+        sphere.operator_series(ctx, d, delta, second)
+    }
+
+    fn sphere_xc_pauli_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>; 4],
+        delta: &[DMatrix<f64>; 4],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliSeries<f64>> {
+        sphere.pauli_series(ctx, d, delta, second)
+    }
+
+    fn sphere_xc_pauli_first(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f64>,
+        ctx: &Context,
+        d: &[DMatrix<f64>; 4],
+        delta: &[DMatrix<f64>; 4],
+        tapes: &mut Option<mandacaru_paw::onecenter_xc::PauliTapes<f64>>,
+    ) -> Result<[DMatrix<f64>; 4]> {
+        sphere.pauli_first_with(ctx, d, delta, tapes)
+    }
+
     fn density_range(
         ctx: &Context,
         samples: &ComplexSamples,
@@ -271,6 +437,90 @@ impl PeriodicReal for f64 {
 }
 
 impl PeriodicReal for f32 {
+    fn reference_blocks(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+    ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<f32>>> {
+        mandacaru_paw::reference_blocks::reference_blocks(ctx, dataset)
+    }
+
+    fn species(
+        ctx: &Context,
+        dataset: &mandacaru_paw::record::PawDataset,
+        raw: bool,
+        allow_spin_orbit: bool,
+    ) -> Result<mandacaru_paw::data::Species> {
+        mandacaru_paw::data::Species::from_dataset_in::<f32>(
+            ctx,
+            dataset,
+            raw,
+            allow_spin_orbit,
+            None,
+        )
+    }
+
+    fn sphere_xc(
+        species: &mandacaru_paw::data::Species,
+        functional: &str,
+        degree: usize,
+    ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<f32>> {
+        mandacaru_paw::onecenter_xc::SphereXc::new(species, functional, degree)
+    }
+
+    fn sphere_xc_evaluate(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Evaluation<f32>> {
+        sphere.evaluate(ctx, d)
+    }
+
+    fn sphere_xc_hessian(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>],
+    ) -> Result<mandacaru_paw::onecenter_xc::Hessian<f32>> {
+        sphere.hessian(ctx, d)
+    }
+
+    fn sphere_xc_pauli(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>; 4],
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliEvaluation<f32>> {
+        sphere.evaluate_pauli(ctx, d)
+    }
+
+    fn sphere_xc_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>; 2],
+        delta: &[DMatrix<f32>; 2],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::OperatorSeries<f32>> {
+        sphere.operator_series(ctx, d, delta, second)
+    }
+
+    fn sphere_xc_pauli_series(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>; 4],
+        delta: &[DMatrix<f32>; 4],
+        second: bool,
+    ) -> Result<mandacaru_paw::onecenter_xc::PauliSeries<f32>> {
+        sphere.pauli_series(ctx, d, delta, second)
+    }
+
+    fn sphere_xc_pauli_first(
+        sphere: &mandacaru_paw::onecenter_xc::SphereXc<f32>,
+        ctx: &Context,
+        d: &[DMatrix<f32>; 4],
+        delta: &[DMatrix<f32>; 4],
+        tapes: &mut Option<mandacaru_paw::onecenter_xc::PauliTapes<f32>>,
+    ) -> Result<[DMatrix<f32>; 4]> {
+        sphere.pauli_first_with(ctx, d, delta, tapes)
+    }
+
     fn density_range(
         ctx: &Context,
         samples: &ComplexSamples,

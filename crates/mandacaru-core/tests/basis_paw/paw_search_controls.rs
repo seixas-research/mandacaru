@@ -4,7 +4,7 @@
 //! search returns. A variant that does not change the selection, or changes it by less than 100
 //! ghost tolerances, would mean the search does not depend on the piece that was broken.
 //!
-//! The recipe is oxygen with its local potential lowered by 3 Ha (an s ghost at -0.868 Ha); the
+//! The recipe is oxygen with its local potential lowered by 3 Ha (an s ghost at -0.872 Ha); the
 //! search removes it with the first remedy. The ranking control uses silicon with a short local
 //! radius, whose first eight attempts all bind a ghost between -0.4 and -19.5 Ha.
 use crate::paw_search_support;

@@ -3,8 +3,8 @@
 use super::{invalid, Matrix, Mesh};
 use crate::bloch_mesh::MeshIndex;
 use crate::{
-    real::PeriodicReal, setup::PeriodicSetup, solver::diagonalize_with_exchange, Crystal, KPoint,
-    PeriodicResult,
+    real::PeriodicReal, setup::PeriodicSetup, solver::diagonalize_with_exchange_sphere, Crystal,
+    KPoint, PeriodicResult,
 };
 use mandacaru_math::{
     angular, product, storage::ComplexSamples, Buffer, Context, Reservation, Result, SpatialGrid,
@@ -298,7 +298,8 @@ where
             )?),
             _ => None,
         };
-        let (e, coefficients, _) = diagonalize_with_exchange(
+        let (hub_op, sphere_op) = result.operator_parts(hub_op, spin, c.spinor);
+        let (e, coefficients, _) = diagonalize_with_exchange_sphere(
             c,
             point,
             if c.spinor {
@@ -310,6 +311,7 @@ where
             crate::optics::momentum::kinetic_potential(c, result, spin)?,
             // The converged DFT+U operator of this spin channel (k-dependent for orthonormal).
             hub_op.as_ref(),
+            sphere_op,
             exchange.as_ref(),
         )?;
         let memory = ctx.reserve(product(&[c.bands() + components * c.p, bands.len(), 16])?)?;

@@ -73,7 +73,7 @@ fn parts<R: MolecularReal>(eri: &Eri<R>) -> Result<Vec<Part<'_, R>>> {
             Eri::Packed { .. } => {
                 return Err(mandacaru_math::Error::Unsupported(
                     "linear response needs factored Coulomb integrals, not a packed table".into(),
-                ))
+                ));
             }
         }
     }
@@ -270,6 +270,8 @@ pub struct Response<'a, R: MolecularReal = f64> {
     meta: Option<(xc_kernel::MetaKernel<R>, Buffer<R>, Buffer<R>)>,
     /// The +U kernel.
     hubbard: Option<super::hubbard::HubbardKernel<R>>,
+    /// The kernel of the spheres' exact Hartree and exchange-correlation remainders.
+    sphere: Option<super::sphere_kernel::SphereKernel<'a, R>>,
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density, so on the singlet only.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
@@ -647,6 +649,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
             polarization: None,
             meta: None,
             hubbard: None,
+            sphere: None,
             nonlocal: None,
             products: Products::default(),
             lanes: Lanes::default(),
@@ -658,6 +661,11 @@ impl<'a, R: MolecularReal> Response<'a, R> {
         match (functional.as_deref(), fields) {
             (Some(name), Some(fields)) => {
                 let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+                response.sphere = super::sphere_kernel::SphereKernel::new(
+                    integrals,
+                    reference,
+                    coupling == realtime::Kernel::Adiabatic,
+                );
                 response.poisson = singlet;
                 if singlet {
                     if let Some(paw) = paw {
@@ -832,6 +840,15 @@ impl<'a, R: MolecularReal> Response<'a, R> {
             if let Some(hubbard) = &self.hubbard {
                 let ctx = &self.integrals.context;
                 *k += &hubbard.apply(ctx, self.hubbard_mode(), std::slice::from_ref(y), false)?[0];
+            }
+            if let Some(sphere) = &self.sphere {
+                let c = &self.orbitals;
+                *k += sphere.restricted(
+                    !singlet,
+                    &c.columns(0, self.o),
+                    &c.columns(self.o, self.v),
+                    y,
+                )?;
             }
             if let Some(kernels) = &self.polarization {
                 // dD_up = dD, dD_dn = -dD about D_up = D_dn = D; the polarization's first
@@ -1192,6 +1209,21 @@ impl<R: MolecularReal> View<R> for ResponseView<'_, '_, R> {
                 spread(b, selection, R::constant(4. * w) * moment, &mut k);
             }
             p.products.add(2 * size * p.pairs.len());
+        }
+        if let Some(sphere) = &p.sphere {
+            // The spheres' kernel works on the whole occupied-empty block: the selection's pairs
+            // are placed in it and read back.
+            let mut block = DMatrix::zeros(p.o, p.v);
+            for (&(i, a), &value) in selection.pairs.iter().zip(y) {
+                block[(i, a)] = value;
+            }
+            let c = &p.orbitals;
+            let kernel = sphere
+                .restricted(!singlet, &c.columns(0, p.o), &c.columns(p.o, p.v), &block)
+                .expect("the spheres' response kernel of a converged reference");
+            for (x, &(i, a)) in k.iter_mut().zip(&selection.pairs) {
+                *x += kernel[(i, a)];
+            }
         }
         if let Some(factors) = &p.factors {
             let factor_count = factors.weights.len();

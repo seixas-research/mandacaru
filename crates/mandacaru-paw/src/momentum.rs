@@ -3,16 +3,16 @@
 //! `P(k)` of `periodic::optics`). `p = -i grad`, so `Delta p_ij = -i G_ij` with `G` the
 //! antisymmetric one-center gradient blocks below; the PAW velocity is
 //! `p~ + sum |p~_i> Delta p_ij <p~_j|`, with no separate nonlocal term.
-use crate::{pair_tables::angular_rule, pair_tables::harmonic, pair_tables::Projector};
-use mandacaru_math::{angular::cartesian_gradient, spline::simpson, Context, Error, Result};
+use crate::{pair_tables::angular_rule_in, pair_tables::harmonic, pair_tables::Projector};
+use mandacaru_math::{angular::cartesian_gradient, spline::simpson, Context, Error, Real, Result};
 use nalgebra::DMatrix;
 
 /// The partial waves of one channel on the species' radial knots: the sphere radius and the
 /// all-electron and smooth radial tables, one per radial index.
-pub struct SphereWaves<'a> {
-    pub radius: f64,
-    pub ae: &'a [Vec<f64>],
-    pub ps: &'a [Vec<f64>],
+pub struct SphereWaves<'a, R: Real = f64> {
+    pub radius: R,
+    pub ae: &'a [Vec<R>],
+    pub ps: &'a [Vec<R>],
 }
 
 /// The one-center part of the gradient operator of one sphere, in its projector basis:
@@ -28,19 +28,19 @@ pub struct SphereWaves<'a> {
 /// waves agree).
 /// In the continuum `G_ij + G_ji` is the vanishing surface term `[r^2 (R_i R_j - R~_i R~_j)]`;
 /// the quadrature's symmetric residual is removed, so the blocks are exactly antisymmetric.
-pub fn one_center_gradient(
+pub fn one_center_gradient<R: Real>(
     ctx: &Context,
-    knots: &[f64],
-    channels: &[SphereWaves<'_>],
+    knots: &[R],
+    channels: &[SphereWaves<'_, R>],
     projectors: &[Projector],
-) -> Result<[DMatrix<f64>; 3]> {
-    let angular = angular_rule(24, 48)?;
+) -> Result<[DMatrix<R>; 3]> {
+    let angular = angular_rule_in::<R>(24, 48)?;
     let p = projectors.len();
     // The radial derivative of every partial wave, all-electron and smooth.
     let mut slopes = Vec::with_capacity(channels.len());
     // The slope of the natural cubic spline through each table (third order in the knot
     // spacing, where a three-point difference is second order).
-    let slope_of = |w: &Vec<f64>| -> Result<Vec<f64>> {
+    let slope_of = |w: &Vec<R>| -> Result<Vec<R>> {
         let spline = mandacaru_math::spline::Cubic::new(
             ctx,
             ctx.copy_slice(&knots[..w.len()])?,
@@ -78,7 +78,12 @@ pub fn one_center_gradient(
             let (ca, cb) = (&channels[pa.channel], &channels[pb.channel]);
             // Two nodes past the sphere: the waves agree from the first node beyond it,
             // so the surface term of the integration by parts vanishes at the end.
-            let inside = (knots.partition_point(|r| *r <= ca.radius.max(cb.radius)) + 2)
+            let outer = if ca.radius > cb.radius {
+                ca.radius
+            } else {
+                cb.radius
+            };
+            let inside = (knots.partition_point(|r| *r <= outer) + 2)
                 .min(ca.ae[pa.radial].len())
                 .min(cb.ae[pb.radial].len())
                 .min(ca.ps[pa.radial].len())
@@ -100,28 +105,28 @@ pub fn one_center_gradient(
             );
             // Both integrands carry a power of r and vanish at the origin: the node r = 0
             // (zero integrand) adds the interval below the first knot.
-            let origin = knots[0] > 0.;
-            let nodes: Vec<f64> = origin
-                .then_some(0.)
+            let origin = knots[0] > R::ZERO;
+            let nodes: Vec<R> = origin
+                .then_some(R::ZERO)
                 .into_iter()
                 .chain(knots[..inside].iter().copied())
                 .collect();
-            let slope: Vec<f64> = origin
-                .then_some(0.)
+            let slope: Vec<R> = origin
+                .then_some(R::ZERO)
                 .into_iter()
                 .chain(
                     (0..inside).map(|k| knots[k] * knots[k] * (ra[k] * d_ae[k] - sa[k] * d_ps[k])),
                 )
                 .collect();
-            let product: Vec<f64> = origin
-                .then_some(0.)
+            let product: Vec<R> = origin
+                .then_some(R::ZERO)
                 .into_iter()
                 .chain((0..inside).map(|k| knots[k] * (ra[k] * rb[k] - sa[k] * sb[k])))
                 .collect();
             let (radial_slope, radial_product) =
                 (simpson(&nodes, &slope)?, simpson(&nodes, &product)?);
-            let mut a_x = [0.; 3];
-            let mut b_x = [0.; 3];
+            let mut a_x = [R::ZERO; 3];
+            let mut b_x = [R::ZERO; 3];
             for (direction, weight) in &angular {
                 let (ya, yb) = (
                     harmonic(pa.l, pa.m, *direction),
@@ -129,8 +134,8 @@ pub fn one_center_gradient(
                 );
                 let tangential = cartesian_gradient(pb.l, pb.m, *direction);
                 for axis in 0..3 {
-                    a_x[axis] += weight * ya * yb * direction[axis];
-                    b_x[axis] += weight * ya * tangential[axis];
+                    a_x[axis] += *weight * ya * yb * direction[axis];
+                    b_x[axis] += *weight * ya * tangential[axis];
                 }
             }
             for axis in 0..3 {
@@ -142,7 +147,7 @@ pub fn one_center_gradient(
     // (on the library's water, 4e-7 of the largest element of the molecular matrix with the
     // origin interval, 4e-5 without it), which is projected out.
     for block in &mut blocks {
-        *block = (&*block - block.transpose()) * 0.5;
+        *block = (&*block - block.transpose()) * R::constant(0.5);
     }
     Ok(blocks)
 }

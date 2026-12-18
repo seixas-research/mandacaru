@@ -345,6 +345,12 @@ impl<R: MolecularReal> Picked<R> {
                     *g += x;
                 }
             }
+            // The spheres' remainders: `d^2 O / dt^2` along `T` is twice the `t^2` coefficient.
+            if let Some((_, half_second)) = ground.sphere_focks([&t[0], &t[1]], true)? {
+                for (g, x) in g.iter_mut().zip(half_second) {
+                    *g += x * R::constant(2.);
+                }
+            }
             let block = |a: &DMatrix<R>, r: usize, c: usize, nr: usize, nc: usize| {
                 a.view((r, c), (nr, nc)).into_owned()
             };
@@ -505,13 +511,58 @@ impl<R: MolecularReal> Picked<R> {
             let shifted = |a: &[DMatrix<R>; 2], sign: R| [0, 1].map(|s| &d0[s] + &a[s] * sign);
             let (pp, pm) = (shifted(&p, one), shifted(&p, -one));
             let (tp, tm) = (shifted(&t, one), shifted(&t, -one));
-            let plus = ground.fixed([&pp[0], &pp[1]], None, &along(one))?;
-            let minus = ground.fixed([&pm[0], &pm[1]], None, &along(-one))?;
-            let up = ground.fixed([&tp[0], &tp[1]], None, &across(one))?;
-            let down = ground.fixed([&tm[0], &tm[1]], None, &across(-one))?;
-            let middle = ground.fixed([&d0[0], &d0[1]], None, v0)?;
+            // The spheres' operators of the shifted densities (the potentials `v0 +- dv` of the
+            // grid's xc, as the module documentation has them): the reference's, and its first
+            // change along `P` and along `T`, with the `t^2` coefficient along `T`.
+            let o0 = ground.sphere_value()?;
+            let along_p = ground.sphere_direction([&p[0], &p[1]], false)?;
+            let along_t = ground.sphere_direction([&t[0], &t[1]], true)?;
+            let sphere = |first: Option<&_>, sign: R, second: Option<&_>| match (&o0, first) {
+                (Some(o0), Some(first)) => {
+                    let mut terms = vec![(one, o0), (sign, first)];
+                    terms.extend(second.map(|s| (one, s)));
+                    Some(combine_ops(&terms))
+                }
+                _ => None,
+            };
+            let (first_p, first_t) = (
+                along_p.as_ref().map(|d| &d.0),
+                along_t.as_ref().map(|d| &d.0),
+            );
+            let second_t = along_t.as_ref().map(|d| &d.1);
+            let (o_plus, o_minus) = (sphere(first_p, one, None), sphere(first_p, -one, None));
+            let (o_up, o_down) = (
+                sphere(first_t, one, second_t),
+                sphere(first_t, -one, second_t),
+            );
+            let plus = ground.fixed_with_operators(
+                [&pp[0], &pp[1]],
+                None,
+                &along(one),
+                o_plus.as_ref(),
+            )?;
+            let minus = ground.fixed_with_operators(
+                [&pm[0], &pm[1]],
+                None,
+                &along(-one),
+                o_minus.as_ref(),
+            )?;
+            let up =
+                ground.fixed_with_operators([&tp[0], &tp[1]], None, &across(one), o_up.as_ref())?;
+            let down = ground.fixed_with_operators(
+                [&tm[0], &tm[1]],
+                None,
+                &across(-one),
+                o_down.as_ref(),
+            )?;
+            let middle = ground.fixed_with_operators([&d0[0], &d0[1]], None, v0, o0.as_ref())?;
             // The overlap term: the same contraction with and without `W`.
-            let weighted = ground.fixed([&d0[0], &d0[1]], Some([&w[0], &w[1]]), v0)?;
+            let weighted = ground.fixed_with_operators(
+                [&d0[0], &d0[1]],
+                Some([&w[0], &w[1]]),
+                v0,
+                o0.as_ref(),
+            )?;
             let mut parts: Vec<(&'static str, Vec<R>)> = vec![
                 ("ground", gradient.total.as_slice().to_vec()),
                 (

@@ -225,6 +225,17 @@ pub trait Real:
         alpha: Self,
         beta: Self,
     );
+    /// `C = alpha op(A) B + beta C` of complex matrices by the platform's complex product, `op`
+    /// the identity or the conjugate transpose; `false` when the platform has none.
+    #[doc(hidden)]
+    fn complex_platform(
+        adjoint_a: bool,
+        a: &ComplexRef<'_, Self>,
+        b: &ComplexRef<'_, Self>,
+        c: &mut ComplexMut<'_, Self>,
+        alpha: Complex<Self>,
+        beta: Complex<Self>,
+    ) -> bool;
 }
 /// The terms added in order from `-0`, the start of the standard library's `sum` of floats (so a
 /// sum of no terms, or of negative zeros, is the bit pattern `Iterator::sum` gives): the one
@@ -296,7 +307,7 @@ macro_rules! real_scalar {
      $hermitian:expr, $normalized:expr, $overlap:expr, $unit:expr, $compensated:expr,
      $pulay_minimum_norm:expr, $pulay_truncation:expr, $pulay_margin:expr, $device:ident,
      $transform:path, $solve:path, $pages:path, $pages_bytes:path, $view:path,
-     $view_mut:path, $gram:path) => {
+     $view_mut:path, $gram:path, $complex:ident) => {
         impl sealed::Sealed for $t {}
         impl Real for $t {
             const ZERO: Self = 0.;
@@ -435,6 +446,24 @@ macro_rules! real_scalar {
                     result.gemm(alpha, &left, &right, beta);
                 }
             }
+            fn complex_platform(
+                adjoint_a: bool,
+                a: &ComplexRef<'_, Self>,
+                b: &ComplexRef<'_, Self>,
+                c: &mut ComplexMut<'_, Self>,
+                alpha: Complex<Self>,
+                beta: Complex<Self>,
+            ) -> bool {
+                #[cfg(target_os = "macos")]
+                {
+                    accelerate::$complex(adjoint_a, a, b, c, alpha, beta)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (adjoint_a, a, b, c, alpha, beta);
+                    false
+                }
+            }
         }
     };
 }
@@ -467,7 +496,8 @@ real_scalar!(
     crate::device::no_pages_bytes,
     crate::device::no_view,
     crate::device::no_view_mut,
-    crate::device::no_gram_tile
+    crate::device::no_gram_tile,
+    multiply_complex_f64
 );
 real_scalar!(
     f32,
@@ -498,7 +528,8 @@ real_scalar!(
     crate::device::float32_pages_bytes,
     crate::device::float32_view,
     crate::device::float32_view_mut,
-    crate::device::float32_gram_tile
+    crate::device::float32_gram_tile,
+    multiply_complex_f32
 );
 
 /// The precisions with no device (float64: the device computes in float32 at best) run every
@@ -830,6 +861,27 @@ pub fn complex_gram_in<T: Real>(
 /// Points of a tile of [`complex_gram_in`]: the planes of a tile are `GRAM_TILE x columns`.
 const GRAM_TILE: usize = 4096;
 
+/// The side of the square tiles of the transposition in [`complex_product`].
+const TRANSPOSE_TILE: usize = 32;
+
+/// The real and imaginary planes of a complex matrix, each column-major with the matrix's rows.
+fn split_planes<T: Real>(a: DMatrixView<'_, Complex<T>>) -> [Vec<T>; 2] {
+    let rows = a.nrows();
+    let mut real = vec![T::ZERO; rows * a.ncols()];
+    let mut imaginary = vec![T::ZERO; rows * a.ncols()];
+    for (j, column) in a.column_iter().enumerate() {
+        let (re, im) = (
+            &mut real[j * rows..(j + 1) * rows],
+            &mut imaginary[j * rows..(j + 1) * rows],
+        );
+        for ((value, re), im) in column.iter().zip(re).zip(im) {
+            *re = value.re;
+            *im = value.im;
+        }
+    }
+    [real, imaginary]
+}
+
 /// `op(A) B` for complex column-major matrices, `op` the identity or (with `adjoint`) the
 /// conjugate transpose, by four real products of the real and imaginary planes (the platform
 /// `multiply`): a complex matrix product in nalgebra's generic loops is several times slower.
@@ -852,31 +904,35 @@ pub fn complex_product<T: Real>(
     if rows == 0 || columns == 0 || inner == 0 {
         return Ok(DMatrix::zeros(rows, columns));
     }
-    // The planes of `op(A)` (`rows x inner`) and of `B` (`inner x columns`), column-major.
-    // Packed in the order `a` is stored (column by column), whichever way it is read.
-    let mut left = [vec![T::ZERO; rows * inner], vec![T::ZERO; rows * inner]];
-    for column in 0..a.ncols() {
-        for row in 0..a.nrows() {
-            let (i, j, value) = if adjoint {
-                (column, row, a[(row, column)].conj())
-            } else {
-                (row, column, a[(row, column)])
-            };
-            left[0][i + rows * j] = value.re;
-            left[1][i + rows * j] = value.im;
+    // The planes of `op(A)` (`rows x inner`) and of `B` (`inner x columns`), column-major. `A` is
+    // split into its planes in the order it is stored, a column after a column; an adjoint is
+    // then the conjugate transpose of those planes, tile by tile (the same numbers as reading
+    // `A` element by element, without a stride through the whole matrix at every write).
+    let mut left = split_planes(a);
+    if adjoint {
+        let (stored_rows, stored_columns) = a.shape();
+        let mut transposed = [
+            vec![T::ZERO; stored_rows * stored_columns],
+            vec![T::ZERO; stored_rows * stored_columns],
+        ];
+        for (plane, target) in transposed.iter_mut().enumerate() {
+            let source = &left[plane];
+            for tile_row in (0..stored_rows).step_by(TRANSPOSE_TILE) {
+                for tile_column in (0..stored_columns).step_by(TRANSPOSE_TILE) {
+                    for column in tile_column..(tile_column + TRANSPOSE_TILE).min(stored_columns) {
+                        for row in tile_row..(tile_row + TRANSPOSE_TILE).min(stored_rows) {
+                            let value = source[row + stored_rows * column];
+                            // The conjugate: the imaginary plane changes sign.
+                            target[column + stored_columns * row] =
+                                if plane == 1 { -value } else { value };
+                        }
+                    }
+                }
+            }
         }
+        left = transposed;
     }
-    let mut right = [
-        vec![T::ZERO; inner * columns],
-        vec![T::ZERO; inner * columns],
-    ];
-    for j in 0..columns {
-        for i in 0..inner {
-            let value = b[(i, j)];
-            right[0][i + inner * j] = value.re;
-            right[1][i + inner * j] = value.im;
-        }
-    }
+    let right = split_planes(b);
     let mut planes = [vec![T::ZERO; rows * columns], vec![T::ZERO; rows * columns]];
     // Re = Ar Br - Ai Bi, Im = Ar Bi + Ai Br.
     let (plus, minus) = (T::ONE, -T::ONE);
@@ -966,6 +1022,145 @@ pub struct MatrixMut<'a, T = f64> {
     pub columns: usize,
     pub leading: usize,
 }
+thread_local! {
+    static TEMP_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+/// TEMPTOG: label of the next complex product (diagnostic).
+pub fn temp_site(site: &'static str) {
+    TEMP_SITE.with(|c| c.set(site));
+}
+fn temp_log<T: Real>(c: &ComplexMut<'_, T>, inner: usize) {
+    use std::io::Write;
+    let Ok(path) = std::env::var("PWHASH") else { return };
+    let mut hash = 0xcbf29ce484222325u64;
+    for j in 0..c.columns {
+        for z in &c.values[j * c.leading..j * c.leading + c.rows] {
+            for b in [z.re.report().to_bits(), z.im.report().to_bits()] {
+                hash ^= b;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {}x{}x{} {:016x}", TEMP_SITE.with(|s| s.get()), c.rows, c.columns, inner, hash);
+    }
+}
+/// A column-major complex matrix read in place: `rows x columns` with `leading` entries between
+/// the starts of consecutive columns.
+pub struct ComplexRef<'a, T> {
+    pub values: &'a [Complex<T>],
+    pub rows: usize,
+    pub columns: usize,
+    pub leading: usize,
+}
+/// A column-major complex matrix written in place.
+pub struct ComplexMut<'a, T> {
+    pub values: &'a mut [Complex<T>],
+    pub rows: usize,
+    pub columns: usize,
+    pub leading: usize,
+}
+
+/// The columns `from` of a matrix, read in place.
+pub fn complex_columns<T: Real>(
+    m: &DMatrix<Complex<T>>,
+    from: std::ops::Range<usize>,
+) -> ComplexRef<'_, T> {
+    let rows = m.nrows();
+    ComplexRef {
+        values: &m.as_slice()[from.start * rows..from.end * rows],
+        rows,
+        columns: from.len(),
+        leading: rows,
+    }
+}
+
+/// `C = alpha op(A) B + beta C` of complex column-major matrices, `op` the identity or (with
+/// `adjoint_a`) the conjugate transpose, on the interleaved storage itself: one call of the
+/// platform's complex product where it has one (Accelerate, on the calling thread), the portable
+/// one otherwise. [`complex_product`] splits the matrices into planes and forms four real
+/// products; this one copies nothing, which is the whole of its cost for the tall, thin matrices
+/// of a plane-wave eigensolver (`n_G x bands`). The order of the sums is the platform's, not
+/// [`complex_product`]'s.
+pub fn complex_multiply<T: Real>(
+    adjoint_a: bool,
+    a: ComplexRef<'_, T>,
+    b: ComplexRef<'_, T>,
+    mut c: ComplexMut<'_, T>,
+    alpha: Complex<T>,
+    beta: Complex<T>,
+) -> Result<()> {
+    validate(a.values.len(), a.rows, a.columns, a.leading)?;
+    validate(b.values.len(), b.rows, b.columns, b.leading)?;
+    validate(c.values.len(), c.rows, c.columns, c.leading)?;
+    let (rows, inner) = if adjoint_a {
+        (a.columns, a.rows)
+    } else {
+        (a.rows, a.columns)
+    };
+    if inner != b.rows || c.rows != rows || c.columns != b.columns {
+        return Err(Error::Invalid(
+            "complex matrix multiplication dimensions disagree".into(),
+        ));
+    }
+    if rows == 0 || c.columns == 0 {
+        return Ok(());
+    }
+    if inner == 0 {
+        // Nothing to sum: `C = beta C`.
+        for column in c.values.chunks_mut(c.leading).take(c.columns) {
+            for value in &mut column[..rows] {
+                *value *= beta;
+            }
+        }
+        return Ok(());
+    }
+    if T::complex_platform(adjoint_a, &a, &b, &mut c, alpha, beta) {
+        temp_log(&c, inner);
+        return Ok(());
+    }
+    let left = DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
+    let right = DMatrixView::from_slice_with_strides(b.values, b.rows, b.columns, 1, b.leading);
+    let mut result =
+        DMatrixViewMut::from_slice_with_strides_mut(c.values, c.rows, c.columns, 1, c.leading);
+    if adjoint_a {
+        result.gemm_ad(alpha, &left, &right, beta);
+    } else {
+        result.gemm(alpha, &left, &right, beta);
+    }
+    Ok(())
+}
+
+/// `op(A) B` of complex matrices held whole, by [`complex_multiply`]: the columns `a_columns` of
+/// `a` and `b_columns` of `b`.
+pub fn complex_matmul<T: Real>(
+    adjoint: bool,
+    a: &DMatrix<Complex<T>>,
+    a_columns: std::ops::Range<usize>,
+    b: &DMatrix<Complex<T>>,
+    b_columns: std::ops::Range<usize>,
+) -> Result<DMatrix<Complex<T>>> {
+    let left = complex_columns(a, a_columns);
+    let right = complex_columns(b, b_columns);
+    let rows = if adjoint { left.columns } else { left.rows };
+    let columns = right.columns;
+    let mut out = DMatrix::zeros(rows, columns);
+    complex_multiply(
+        adjoint,
+        left,
+        right,
+        ComplexMut {
+            values: out.as_mut_slice(),
+            rows,
+            columns,
+            leading: rows,
+        },
+        Complex::new(T::ONE, T::ZERO),
+        Complex::new(T::ZERO, T::ZERO),
+    )?;
+    Ok(out)
+}
+
 fn validate(length: usize, rows: usize, columns: usize, leading: usize) -> Result<()> {
     let size = if rows == 0 || columns == 0 {
         0
@@ -1273,11 +1468,30 @@ mod accelerate {
         *mut f32,
         c_int,
     );
+    /// `cblas_zgemm` and `cblas_cgemm`: the scalars are passed by pointer.
+    type ComplexGemm = unsafe extern "C" fn(
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *const c_void,
+        *const c_void,
+        c_int,
+        *const c_void,
+        c_int,
+        *const c_void,
+        *mut c_void,
+        c_int,
+    );
     type SetThreads = unsafe extern "C" fn(c_uint) -> c_int;
     type GetThreads = unsafe extern "C" fn() -> c_uint;
     struct Functions {
         gemm: Gemm,
         single_gemm: Option<SingleGemm>,
+        complex_gemm: Option<ComplexGemm>,
+        complex_single_gemm: Option<ComplexGemm>,
         set: SetThreads,
         get: GetThreads,
     }
@@ -1296,10 +1510,12 @@ mod accelerate {
                 let handle = (-2isize) as *mut c_void;
                 // SAFETY: fixed, NUL-terminated SDK symbol names; no library is
                 // unloaded. The NEWLAPACK symbol has the 32-bit integer ABI.
-                let (gemm, single, set, get) = unsafe {
+                let (gemm, single, complex, complex_single, set, get) = unsafe {
                     (
                         dlsym(handle, c"cblas_dgemm$NEWLAPACK".as_ptr()),
                         dlsym(handle, c"cblas_sgemm$NEWLAPACK".as_ptr()),
+                        dlsym(handle, c"cblas_zgemm$NEWLAPACK".as_ptr()),
+                        dlsym(handle, c"cblas_cgemm$NEWLAPACK".as_ptr()),
                         dlsym(handle, c"BLASSetThreading".as_ptr()),
                         dlsym(handle, c"BLASGetThreading".as_ptr()),
                     )
@@ -1315,6 +1531,11 @@ mod accelerate {
                         gemm: std::mem::transmute::<*mut c_void, Gemm>(gemm),
                         single_gemm: (!single.is_null())
                             .then(|| std::mem::transmute::<*mut c_void, SingleGemm>(single)),
+                        complex_gemm: (!complex.is_null())
+                            .then(|| std::mem::transmute::<*mut c_void, ComplexGemm>(complex)),
+                        complex_single_gemm: (!complex_single.is_null()).then(|| {
+                            std::mem::transmute::<*mut c_void, ComplexGemm>(complex_single)
+                        }),
                         set: std::mem::transmute::<*mut c_void, SetThreads>(set),
                         get: std::mem::transmute::<*mut c_void, GetThreads>(get),
                     }
@@ -1407,6 +1628,75 @@ mod accelerate {
             }
         };
     }
+    macro_rules! accelerate_complex {
+        ($name:ident, $t:ty, $field:expr) => {
+            pub(super) fn $name(
+                adjoint_a: bool,
+                a: &ComplexRef<'_, $t>,
+                b: &ComplexRef<'_, $t>,
+                c: &mut ComplexMut<'_, $t>,
+                alpha: Complex<$t>,
+                beta: Complex<$t>,
+            ) -> bool {
+                let Some(functions) = functions() else {
+                    return false;
+                };
+                let Some(gemm) = $field(functions) else {
+                    return false;
+                };
+                let (rows, inner) = if adjoint_a {
+                    (a.columns, a.rows)
+                } else {
+                    (a.rows, a.columns)
+                };
+                let sizes = [rows, b.columns, inner, a.leading, b.leading, c.leading];
+                let mut abi = [0i32; 6];
+                for (to, &from) in abi.iter_mut().zip(&sizes) {
+                    let Ok(value) = i32::try_from(from) else {
+                        return false;
+                    };
+                    *to = value;
+                }
+                // SAFETY: the API reads and changes only this calling thread's model.
+                let previous = unsafe { (functions.get)() };
+                if unsafe { (functions.set)(1) } != 0 {
+                    return false;
+                }
+                let _restore = Restore {
+                    functions,
+                    previous,
+                };
+                // SAFETY: `complex_multiply` checked every storage extent and matrix dimension.
+                // `Complex<T>` is two consecutive `T` (`#[repr(C)]`), the layout of the BLAS
+                // complex types; the column-major views use unit row stride and the supplied
+                // leading dimensions; `alpha` and `beta` live through the call; Rust borrows
+                // guarantee a disjoint mutable output. BLAS runs single-threaded and the prior
+                // policy is restored on return.
+                unsafe {
+                    gemm(
+                        102,
+                        if adjoint_a { 113 } else { 111 },
+                        111,
+                        abi[0],
+                        abi[1],
+                        abi[2],
+                        std::ptr::from_ref(&alpha).cast::<c_void>(),
+                        a.values.as_ptr().cast::<c_void>(),
+                        abi[3],
+                        b.values.as_ptr().cast::<c_void>(),
+                        abi[4],
+                        std::ptr::from_ref(&beta).cast::<c_void>(),
+                        c.values.as_mut_ptr().cast::<c_void>(),
+                        abi[5],
+                    );
+                }
+                true
+            }
+        };
+    }
+    accelerate_complex!(multiply_complex_f64, f64, |f: &Functions| f.complex_gemm);
+    accelerate_complex!(multiply_complex_f32, f32, |f: &Functions| f
+        .complex_single_gemm);
     accelerate_multiply!(multiply_f64, f64, |f: &Functions| Some(f.gemm));
     accelerate_multiply!(multiply_f32, f32, |f: &Functions| f.single_gemm);
     #[cfg(test)]

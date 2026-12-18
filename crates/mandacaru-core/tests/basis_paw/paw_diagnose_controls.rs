@@ -16,9 +16,9 @@ use mandacaru_paw::{
     diagnose::ghosts::reference_offsets, diagnose::ghosts::GHOST_TOLERANCE,
     diagnose::ghosts::MISSING_TOLERANCE, diagnose::reference::reference_atom,
     diagnose::reference::AeLogs, diagnose::reference::AllElectron,
-    diagnose::scattering::scattering_errors, diagnose::scattering::PHASE_TOLERANCE,
-    diagnose::spectrum, diagnose::spectrum::nodes, diagnose::view::Key, diagnose::view::Smooth,
-    diagnose::Error,
+    diagnose::scattering::scattering_errors, diagnose::scattering::second_reference_errors,
+    diagnose::scattering::PHASE_TOLERANCE, diagnose::spectrum, diagnose::spectrum::nodes,
+    diagnose::view::Key, diagnose::view::Smooth, diagnose::Error,
 };
 use paw_diagnose_support::*;
 
@@ -286,7 +286,6 @@ fn an_unconverged_reference_atom_is_named_as_such() {
     let model = |functional: &str| AtomModel {
         functional: functional.into(),
         relativity: Treatment::Scalar,
-        polish: 0,
         j_shares: mandacaru_models::configuration::JShares::LowerFirst,
     };
     let stopped = solve_model(&ctx, 8, &options(2), &model("lda"), None, None).unwrap();
@@ -310,7 +309,7 @@ fn local_potential_ghosts_uses_scalar_relativistic_all_electron_count() {
     use mandacaru_paw::{
         diagnose::ghosts::local_potential_ghosts, diagnose::ghosts::EXCITED_GHOST_MARGIN,
     };
-    let mut b = bench("lda-sr", "O");
+    let mut b = bench("lda-sr", "S");
     let ae = AllElectron::new(
         &b.atom,
         b.smooth.atomic_number,
@@ -320,7 +319,7 @@ fn local_potential_ghosts_uses_scalar_relativistic_all_electron_count() {
     assert!(local_potential_ghosts(&b.ctx, &b.smooth, &ae)
         .unwrap()
         .is_empty());
-    // A deep well binds a spurious state in the unprojected d channel (l = 2) below -0.1 Ha.
+    // (S: the oxygen file of the regenerated library has a projected, empty d channel.) A deep well binds a spurious state in the unprojected d channel (l = 2) below -0.1 Ha.
     add_well(&mut b.smooth, 40., 0.8);
     let found = local_potential_ghosts(&b.ctx, &b.smooth, &ae).unwrap();
     let d_ghost = *found.get(&2).expect("unprojected l=2 ghost detected");
@@ -331,23 +330,36 @@ fn local_potential_ghosts_uses_scalar_relativistic_all_electron_count() {
 /// (so the local potential alone must account for it) and a Gaussian well of `depth` Hartree and
 /// 1/e radius 0.45 Bohr added; the reported depth of `l`, if any.
 fn unprojected_ghost(set: &str, element: &str, l: usize, depth: f64) -> Option<f64> {
+    unprojected_ghosts(set, element, l, &[depth])[0]
+}
+
+/// One reference atom (the cost of the test) and one well depth per entry of `depths`.
+fn unprojected_ghosts(set: &str, element: &str, l: usize, depths: &[f64]) -> Vec<Option<f64>> {
     use mandacaru_paw::diagnose::ghosts::local_potential_ghosts;
-    let mut b = bench(set, element);
-    b.smooth
-        .channels
-        .remove(&Key { l, kappa: None })
-        .expect("the channel exists");
-    add_well(&mut b.smooth, depth, 0.45);
-    let ae = AllElectron::new(
-        &b.atom,
-        b.smooth.atomic_number,
-        &b.smooth.frozen,
-        &b.smooth.semicore,
-    );
-    local_potential_ghosts(&b.ctx, &b.smooth, &ae)
-        .unwrap()
-        .get(&l)
-        .copied()
+    let ctx = context();
+    let ds = read(&ctx, &dataset_path(set, element));
+    let atom = reference_atom(&ctx, &ds).unwrap();
+    depths
+        .iter()
+        .map(|&depth| {
+            let mut smooth = smooth_of(&ctx, &ds);
+            smooth
+                .channels
+                .remove(&Key { l, kappa: None })
+                .expect("the channel exists");
+            add_well(&mut smooth, depth, 0.45);
+            let ae = AllElectron::new(
+                &atom,
+                smooth.atomic_number,
+                &smooth.frozen,
+                &smooth.semicore,
+            );
+            local_potential_ghosts(&ctx, &smooth, &ae)
+                .unwrap()
+                .get(&l)
+                .copied()
+        })
+        .collect()
 }
 
 /// A valence level the unprojected channel merely displaces is no extra state: strontium's 4d
@@ -357,8 +369,10 @@ fn unprojected_ghost(set: &str, element: &str, l: usize, depth: f64) -> Option<f
 /// it as a ghost.
 #[test]
 fn a_valence_level_displaced_past_the_margin_is_no_ghost() {
-    assert_eq!(unprojected_ghost("lda-sr", "Sr", 2, 0.), None);
-    assert_eq!(unprojected_ghost("lda-sr", "Sr", 2, 40.), None);
+    assert_eq!(
+        unprojected_ghosts("lda-sr", "Sr", 2, &[0., 40.]),
+        [None, None]
+    );
 }
 
 /// A ghost is not hidden by the shallow atomic state of the channel: beryllium's local potential
@@ -370,4 +384,25 @@ fn a_ghost_is_not_hidden_behind_a_shallow_atomic_state() {
     assert_eq!(unprojected_ghost("lda-sr", "Be", 1, 0.), None);
     let ghost = unprojected_ghost("lda-sr", "Be", 1, 40.).expect("the p ghost is reported");
     assert!(ghost < -4., "{ghost}");
+}
+
+/// The phase error around a semicore channel's second reference is a finding of its own: Cu's p
+/// channel (3p shell, empty second reference at the valence level) has one, the channels whose
+/// references all hold electrons have none, and the values are the ones `scattering_errors`
+/// would give at those energies (finite, non-negative).
+#[test]
+fn the_second_reference_windows_are_reported_beside_the_occupied_ones() {
+    let b = bench("lda-sr", "Cu");
+    let ae = AllElectron::new(
+        &b.atom,
+        b.smooth.atomic_number,
+        &b.smooth.frozen,
+        &b.smooth.semicore,
+    );
+    let second = second_reference_errors(&b.ctx, &b.smooth, &ae, &mut AeLogs::new()).unwrap();
+    let p = second
+        .get(&Key { l: 1, kappa: None })
+        .expect("Cu's empty second p reference has a window");
+    assert!(p.iter().all(|v| v.is_finite() && *v >= 0.), "{p:?}");
+    assert!(p[1] >= p[0], "the far window contains the near one: {p:?}");
 }

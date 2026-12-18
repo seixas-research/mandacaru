@@ -117,7 +117,7 @@ pub(crate) fn sym_spin_fields<R: PeriodicReal>(
 /// keeps `e . v` as it is and brings the rest to the group's invariant part. A reduced crystal
 /// whose point group is missing or does not list its kept operations is an error, as for
 /// `sym_polar_fields`: the stars' sum alone is not the whole mesh's.
-pub(crate) fn sym_vector(c: &Crystal, vector: [f64; 3]) -> Result<[f64; 3]> {
+pub(crate) fn sym_vector<R: PeriodicReal>(c: &Crystal<R>, vector: [R; 3]) -> Result<[R; 3]> {
     Ok(match star_average(c)? {
         Some(average) => (average * nalgebra::Vector3::from(vector)).into(),
         None => vector,
@@ -126,7 +126,9 @@ pub(crate) fn sym_vector(c: &Crystal, vector: [f64; 3]) -> Result<[f64; 3]> {
 
 /// The matrix `(1 / |G|) sum_g R_g` that [`sym_vector`] applies, `None` for a whole mesh (no kept
 /// operation). A caller that sums vectors where it cannot fail takes it once, up front.
-pub(crate) fn star_average(c: &Crystal) -> Result<Option<nalgebra::Matrix3<f64>>> {
+pub(crate) fn star_average<R: PeriodicReal>(
+    c: &Crystal<R>,
+) -> Result<Option<nalgebra::Matrix3<R>>> {
     if c.permutations.is_empty() {
         return Ok(None);
     }
@@ -145,7 +147,8 @@ pub(crate) fn star_average(c: &Crystal) -> Result<Option<nalgebra::Matrix3<f64>>
         .rotations()
         .iter()
         .fold(nalgebra::Matrix3::zeros(), |t, r| t + r);
-    Ok(Some(sum / group.len() as f64))
+    // The matrix is geometry (float64), rounded once to the scalar of the sums it completes.
+    Ok(Some((sum / group.len() as f64).map(R::constant)))
 }
 
 /// Returns `sigma_TR * det(R) R` for every kept magnetic operation when `c.permutations` is
@@ -888,8 +891,10 @@ pub(crate) fn local_potential(
     let terms = exchange_correlation(c, fft, rho, tau)?;
     local_potential_with(c, fft, rho, q, terms.potential, terms.kinetic_potential)
 }
-/// [`local_potential_with`] in the scalar `R` of the crystal: the electrostatics of `rho` and `q`
-/// added to the exchange-correlation potentials and every channel symmetrized.
+/// The local potential of the density `rho` and the moments `q` in the scalar `R` of the crystal:
+/// the electrostatics added to the exchange-correlation potentials `xc` (and a meta-GGA's kinetic
+/// ones) given, and every channel symmetrized. The real-time Hartree kernel passes the ground
+/// state's potentials, masking the exchange-correlation term.
 pub(crate) fn local_potential_in<R: PeriodicReal>(
     c: &Crystal<R>,
     fft: &mut Fft3<R>,
@@ -948,8 +953,7 @@ pub(crate) fn local_potential_in<R: PeriodicReal>(
     })
 }
 /// [`local_potential`] with the exchange-correlation potentials `xc` (and a meta-GGA's kinetic
-/// ones) given: the electrostatics of `rho` and `q` added and the fields symmetrized. The
-/// real-time Hartree kernel passes the ground state's, masking the exchange-correlation term.
+/// ones) given: the electrostatics of `rho` and `q` added and the fields symmetrized.
 pub(crate) fn local_potential_with(
     c: &Crystal,
     fft: &mut GridFft,

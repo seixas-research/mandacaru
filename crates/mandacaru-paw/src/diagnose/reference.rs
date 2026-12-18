@@ -11,12 +11,15 @@ use crate::{
     invalid, record::Family, record::PawDataset,
 };
 use mandacaru_math::{Context, Result};
-use mandacaru_models::{atom::Atom, configuration::valence_subshells, relativity::Treatment};
+use mandacaru_models::{
+    atom::Atom, configuration::valence_subshells, relativity::Treatment,
+    selection::relaxed_configuration,
+};
 use std::collections::HashMap;
 
 /// The recipe a record was generated from: its element, functional and treatment, with the
 /// family's policy tables laid over the defaults.
-fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
+pub(crate) fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
     let treatment = Treatment::parse(&ds.relativity)?;
     match ds.family {
         Family::PawLcao => Recipe::for_dataset(&ds.symbol, &ds.xc, treatment),
@@ -28,7 +31,52 @@ fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
 /// element's occupancy overrides, in the record's functional and relativistic treatment, solved
 /// by the generator's own routine so a diagnosis and a generation cannot disagree on the atom.
 pub fn reference_atom(ctx: &Context, ds: &PawDataset) -> Result<Atom> {
-    solve_reference(ctx, &recipe_of(ds)?)
+    let mut recipe = recipe_of(ds)?;
+    // The occupancies the record's own channels hold: the `i`-th occupied reference of channel
+    // `l` is the state `(n + i, l)`. The tables' atom is the relaxed ground state with the
+    // tables' overrides; a record generated on another configuration (a fractional reference
+    // such as 3d9.5 4s1.5) is compared with the atom it was generated on.
+    let mut held: Vec<((usize, usize), f64)> = Vec::new();
+    for (&l, channel) in &ds.channels {
+        for (i, &q) in channel.occupations.data().iter().enumerate() {
+            if q > 0. {
+                held.push(((channel.n as usize + i, l as usize), q));
+            }
+        }
+    }
+    let mut table = relaxed_configuration(
+        ctx,
+        recipe.atomic_number,
+        &recipe.functional,
+        recipe.relativity,
+        recipe.r_max,
+        Some(recipe.points),
+    )?;
+    for &((n, l), q) in &recipe.reference_configuration {
+        match table.iter_mut().find(|s| (s.0, s.1) == (n, l)) {
+            Some(state) => state.2 = q,
+            None => table.push((n, l, q)),
+        }
+    }
+    let differs = held.iter().any(|&((n, l), q)| {
+        table
+            .iter()
+            .find(|s| (s.0, s.1) == (n, l))
+            .is_none_or(|s| (s.2 - q).abs() > 1e-9)
+    });
+    if differs {
+        for ((n, l), q) in held {
+            match recipe
+                .reference_configuration
+                .iter_mut()
+                .find(|s| s.0 == (n, l))
+            {
+                Some(entry) => entry.1 = q,
+                None => recipe.reference_configuration.push(((n, l), q)),
+            }
+        }
+    }
+    solve_reference(ctx, &recipe)
 }
 
 /// The reference atom and the equation the comparisons integrate on it.
@@ -124,7 +172,11 @@ impl AeLogs {
             let (treatment, kappa) = ae.equation(key);
             let fresh = log_derivatives_ae(
                 ctx,
-                (ae.atom.r.as_slice(), ae.atom.effective.as_slice()),
+                (
+                    ae.atom.r.as_slice(),
+                    ae.atom.effective.as_slice(),
+                    ae.atom.mapped_screening(),
+                ),
                 key.l,
                 &missing,
                 (r_match, ae.z),

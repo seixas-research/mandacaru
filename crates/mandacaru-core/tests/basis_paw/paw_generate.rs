@@ -179,6 +179,59 @@ fn a_far_fallback_cutoff_is_noted() {
     );
 }
 
+/// A copper whose 3s3p are frozen has no valence p shell, so the generator builds no p channel
+/// (the d and s channels only). Naming the p in `empty_channels` gives it a channel of its own,
+/// empty, both references scattering, as the channels above the valence ones have.
+#[test]
+fn an_empty_channel_below_the_highest_valence_one_gets_scattering_references() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::recipe::Recipe;
+    let ctx = context();
+    let mut recipe = Recipe::for_dataset("Cu", "lda", Treatment::Scalar).unwrap();
+    recipe.semicore_subshells = Vec::new();
+    let atom = solve_reference(&ctx, &recipe).unwrap();
+    let without = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
+    assert!(
+        !without.channels.contains_key(&1),
+        "frozen 3p and no valence p: no p channel"
+    );
+    recipe.empty_channels = vec![1];
+    let with = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
+    let p = with.channels.get(&1).expect("the named p channel exists");
+    assert_eq!(p.reference_energies.data().len(), 2, "two references");
+    assert!(
+        p.occupations.data().iter().all(|&o| o == 0.),
+        "an empty channel carries no charge"
+    );
+    assert!(
+        p.reference_energies.data()[0] < p.reference_energies.data()[1],
+        "the references rise"
+    );
+    for l in [0u32, 2] {
+        assert!(with.channels.contains_key(&l) && without.channels.contains_key(&l));
+    }
+}
+
+/// The compensation charge sits at the smallest cutoff unless the recipe names a radius.
+#[test]
+fn a_named_compensation_radius_replaces_the_smallest_cutoff() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::recipe::Recipe;
+    let ctx = context();
+    let mut recipe = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
+    let atom = solve_reference(&ctx, &recipe).unwrap();
+    let default = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
+    let smallest = default
+        .channels
+        .values()
+        .map(|c| c.r_cut)
+        .fold(f64::INFINITY, f64::min);
+    assert!((default.compensation_radius - smallest).abs() < 1e-12);
+    recipe.compensation_radius = Some(0.8 * smallest);
+    let named = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
+    assert!((named.compensation_radius - 0.8 * smallest).abs() < 1e-12);
+}
+
 /// The explicit-radius core correction has no frozen end-to-end case (the shipped library never
 /// used it), so this checks what can be checked without one: the correction is applied at the
 /// requested radius, its record is consistent with the density it made, only the quantities that
@@ -250,8 +303,10 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
     .expect("a dataset with a correction radius of its own loads");
 }
 
-#[test]
-fn paw_generation_supports_r2scan_rpbe_pbesol_and_reg_pbe() {
+/// Oxygen's PBE dataset against the one of each named functional (and the UPAW hydrogen of it).
+/// The functionals come in two tests: each scalar-relativistic reference atom is a mapped-grid
+/// solve (the r2SCAN one the longest), and the five together took 33 s.
+fn generation_supports(functionals: &[&str]) {
     use mandacaru_models::relativity::Treatment;
     use mandacaru_paw::generate::{generate, recipe::Recipe};
     let ctx = context();
@@ -261,7 +316,7 @@ fn paw_generation_supports_r2scan_rpbe_pbesol_and_reg_pbe() {
     )
     .unwrap()
     .dataset;
-    for functional in ["reg-pbe", "rpbe", "pbesol", "r2scan"] {
+    for &functional in functionals {
         let recipe = Recipe::for_dataset("O", functional, Treatment::Scalar).unwrap();
         let generated = generate(&ctx, &recipe).unwrap();
         let ds = generated.dataset;
@@ -278,4 +333,14 @@ fn paw_generation_supports_r2scan_rpbe_pbesol_and_reg_pbe() {
         assert_eq!(upaw_ds.xc, functional);
         assert!(upaw_ds.one_center_energy.is_finite());
     }
+}
+
+#[test]
+fn paw_generation_supports_reg_pbe_and_rpbe() {
+    generation_supports(&["reg-pbe", "rpbe"]);
+}
+
+#[test]
+fn paw_generation_supports_pbesol_and_r2scan() {
+    generation_supports(&["pbesol", "r2scan"]);
 }

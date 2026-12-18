@@ -73,7 +73,7 @@ struct Operation {
 
 /// Whether the k-points hold, for each `k`, its time-reversal partner `-k` (modulo a reciprocal
 /// vector) with the same weight: the mesh a plain sum over it already completes.
-fn closed_under_time_reversal<R: Real>(c: &Crystal<R>) -> bool {
+pub(crate) fn closed_under_time_reversal<R: Real>(c: &Crystal<R>) -> bool {
     // Coordinates are taken modulo 1; a value a rounding error below 1 is the point at 0.
     let size = (1. / KPOINT_TOLERANCE).round() as i64;
     let canonical = |f: [f64; 3]| -> [i64; 3] {
@@ -219,7 +219,7 @@ impl Averager {
     /// the field breaks time reversal, which would average away the imaginary part (the current
     /// of a shell) the evolution drives, and [`Self::for_crystal`] would apply it on any reduced
     /// mesh.
-    pub fn in_field(spec: &Spec, c: &Crystal) -> Result<Option<Self>> {
+    pub fn in_field<R: Real>(spec: &Spec, c: &Crystal<R>) -> Result<Option<Self>> {
         if c.permutations.is_empty() {
             return Ok(None);
         }

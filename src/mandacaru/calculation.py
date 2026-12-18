@@ -7,6 +7,7 @@ import contextlib
 import copy
 import inspect
 import json
+import operator
 import os
 import time
 import warnings
@@ -18,6 +19,8 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 
 from . import _native, hubbard, spinor_pool
+from .integrations import plane_wave_analysis, plane_waves
+from .integrations.embedding import EmbeddingMixin
 from .integrations.ase_properties import ASEProperties
 from .resources import CalculationResources, parse_parallelization
 from .results import CalculationResult
@@ -38,7 +41,7 @@ def _close_log_at_exit(reference):
         calculator._write_summary_at_exit()
 
 
-class Mandacaru(ASEProperties, Calculator):
+class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     """ASE calculator with scientific state and numerical algorithms owned by Rust.
 
     Attach directly with ``atoms.calc = Mandacaru(...)``, or call ``run(Geometry(...))``
@@ -56,7 +59,7 @@ class Mandacaru(ASEProperties, Calculator):
         atoms=None, hamiltonian=None, n_spatial_orbitals=None, num_particles=None, hamiltonian_format=None,
         basis="HAO", grid_spacing=0.2, precision="float64", grid=None, parallelization=None, resources=None,
         xc=None, vdw=None, spin=False, unrestricted=False, charge=0, n_electrons=None, scf_options=None,
-        optimizer=None, mapping=None, active_space=None,
+        optimizer=None, mapping=None, active_space=None, embedding=None,
         load_hamiltonian=None, save_hamiltonian=None, native_model=None,
         checkpoint=None, checkpoint_every=None, resume=None,
         transfer=False, transfer_threshold=0.9, transfer_steps=None, transfer_temperature=None,
@@ -142,8 +145,10 @@ class Mandacaru(ASEProperties, Calculator):
             raise ValueError("backend options require a circuit provider or device")
         basis = copy.deepcopy(opts["basis"])
         self._basis = basis
-        family = lookup_family(basis if isinstance(basis, str) else basis.get("name"))
-        self._basis_spec = None if family is not None else basis_specification(basis)
+        # The plane-wave basis is a PAW basis (no all-electron specification): its own option parser.
+        self._plane_waves = plane_waves.parse(basis, opts["grid"] is not None or opts["grid_spacing"] != inspect.signature(Mandacaru.__init__).parameters["grid_spacing"].default)
+        family = None if self._plane_waves is not None else lookup_family(basis if isinstance(basis, str) else basis.get("name"))
+        self._basis_spec = None if (family is not None or self._plane_waves is not None) else basis_specification(basis)
         if opts["paw_dataset"] is not None:
             if self._basis_spec is not None:
                 raise ValueError("paw_dataset applies to a PAW-LCAO or UPAW-LCAO basis")
@@ -159,6 +164,7 @@ class Mandacaru(ASEProperties, Calculator):
         self._scf_options = dict(opts["scf_options"] or {}, **_native.Session.excited_state_options(opts["excited_state"]))
         self._mapping, self._requested_mapping = opts["mapping"] or "jordan_wigner", opts["mapping"]
         self._active_spec, self._explicit_grid, self._kinetic, self._loaded_two_body = opts["active_space"], opts["grid"], opts["kinetic"], None
+        self._init_embedding(opts)
         (
             self._two_body_representation, self._two_body_truncation_ev,
             self._two_body_truncation_ha, self._two_body_tolerance_ev, self._cholesky_tolerance,
@@ -227,10 +233,7 @@ class Mandacaru(ASEProperties, Calculator):
         load_crystal = opts["load_crystal"]
         self._load_crystal, self._save_crystal = load_crystal, opts["save_crystal"]
         self._save_state, self._load_state = opts["save_state"], opts["load_state"]
-        if self._save_state is not None and self._load_state is not None:
-            raise ValueError("save_state and load_state are two directions of one file: give one")
-        if self._load_state is not None and (opts["checkpoint"] is not None or opts["resume"] is not None):
-            raise ValueError("load_state reads a converged state instead of running the SCF: it cannot be combined with checkpoint or resume")
+        _native.Session.state_files(self._save_state, self._load_state, opts["checkpoint"], opts["resume"])
         self._kpts_spec, self._crystal_orbitals = _native.Session.kpts(opts["kpts"]), _native.Session.crystal_orbitals(opts["crystal_orbitals"])
         self._periodic_options, self._molecular_smearing = dict(opts["periodic_scf_options"] or {}), {}
         eigensolver = _native.Session.eigensolver(opts["eigensolver"])
@@ -254,7 +257,7 @@ class Mandacaru(ASEProperties, Calculator):
         atoms = opts["atoms"]
         if atoms is not None:
             hubbard.require_crystal(self._hubbard_u, atoms.pbc, method=self._method)
-        paw = None if load_crystal is not None else hubbard.paw_basis(self._hubbard_u, self._basis)
+        paw = None if load_crystal is not None else hubbard.paw_basis(self._hubbard_u, self._basis if self._plane_waves is None else plane_waves.dataset_basis(self._basis))
         if atoms is not None:
             hubbard.check_atoms(self._hubbard_u, self.context, atoms, paw, self._xc)
             if self._method == "dft" and any(atoms.pbc):
@@ -262,6 +265,7 @@ class Mandacaru(ASEProperties, Calculator):
                 if moments is not None and moments.any():
                     self._unrestricted = True
         self._periodic_basis = self._basis
+        plane_waves.validate(self, opts, atoms)
         self._periodic_two_body_requested = self._two_body_representation != "dense"
         self.options = {"memory_limit_bytes": self.context.memory_limit_bytes}
         smearing = _native.Session.smearing(opts["smearing"])
@@ -287,18 +291,11 @@ class Mandacaru(ASEProperties, Calculator):
     @solver.setter
     def solver(self, val): self._solver_instance = val
 
-    @property
-    def spin(self): return self._unrestricted
-    @property
-    def unrestricted(self): return self._unrestricted
-    @property
-    def method(self): return self._method
-    @property
-    def capabilities(self): return self._capabilities
-    @property
-    def xc(self): return self._xc
-    @property
-    def vdw(self): return self._vdw
+    spin = unrestricted = property(operator.attrgetter("_unrestricted"))
+    method = property(operator.attrgetter("_method"))
+    capabilities = property(operator.attrgetter("_capabilities"))
+    xc = property(operator.attrgetter("_xc"))
+    vdw = property(operator.attrgetter("_vdw"))
     @property
     def basis(self): return copy.deepcopy(self._basis)
     @property
@@ -344,6 +341,7 @@ class Mandacaru(ASEProperties, Calculator):
             raise RuntimeError("run a calculation before requesting natural orbitals")
         return self.result.natural_orbitals(state=state)
 
+    @plane_wave_analysis.routed(plane_wave_analysis.volumetric_field)
     def volumetric_field(self, quantity="density", index=0, *, state=0, component="auto", grid=None, grid_spacing=None):
         """Return a native sampled molecular field, optionally on a finer grid."""
         if self.result is None:
@@ -379,6 +377,7 @@ class Mandacaru(ASEProperties, Calculator):
 
     def finite_size_correction(self, scheme="mpc", *, state=None, shells=None):
         """Diagnostic finite-size corrections (``"mpc"``, ``"ccmh"``, ``"kzk"``) for periodic supercells."""
+        plane_waves.refuse_analysis(self)
         is_periodic = any(obj is not None and any(obj.pbc) for obj in (self._geometry, getattr(self, "_attached_atoms", None), getattr(self, "atoms", None)))
         solver = self.solver
         has_so = bool(self.integrals.has_spin_orbit) if (solver is not None and self.integrals is not None) else False
@@ -421,16 +420,20 @@ class Mandacaru(ASEProperties, Calculator):
         finally:
             self._stages[name] = self._stages.get(name, 0.0) + time.perf_counter() - start
 
-    def _mean_field(self, geometry):
-        with self._stage("integration: molecular integrals"):
-            self.integrals = self._molecular_integrals(geometry)
-        if (ef := self._electric_field_options.get("electric_field")) is not None:
-            self.integrals.apply_electric_field([float(v) for v in ef])
-        particles = self.integrals.particles(
-            charge=self._charge, n_electrons=self._n_electrons,
-            magnetic_moments=[float(m) for m in geometry.magnetic_moments],
-        )
-        self.context.release_freed_memory()
+    def _mean_field(self, geometry, particles=None):
+        """The mean-field reference of the run: the molecule's own integrals, or those of the supercell of a crystal (``particles`` given)."""
+        if particles is None:
+            with self._stage("integration: molecular integrals"):
+                self.integrals = self._molecular_integrals(geometry)
+            if (ef := self._electric_field_options.get("electric_field")) is not None:
+                self.integrals.apply_electric_field([float(v) for v in ef])
+            particles = self.integrals.particles(
+                charge=self._charge, n_electrons=self._n_electrons,
+                magnetic_moments=[float(m) for m in geometry.magnetic_moments],
+            )
+            self.context.release_freed_memory()
+        if self._embedding is not None:
+            return self._embedded_mean_field(geometry, particles)
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             route, arg = self._session.resolve_mean_field_route(
                 geometry.moment_vectors is not None, bool(self._molecular_smearing),
@@ -651,6 +654,7 @@ class Mandacaru(ASEProperties, Calculator):
                 )
             if self._checkpoint_path is not None:
                 self.checkpoint.save(str(self._checkpoint_path))
+        raw["embedding"] = self._embedded
         self.solver = SolverView(self.problem, raw, self.checkpoint, opts["adapt"] or self._trotter)
         self.solver.optimizer = Optimizer(method=self._optimizer["method"], maxiter=self._optimizer.get("maxiter", 300), tol=self._optimizer.get("tol", 1e-9))
         result = CalculationResult(
@@ -670,6 +674,8 @@ class Mandacaru(ASEProperties, Calculator):
         return result
 
     def _periodic(self, geometry):
+        if self._plane_waves is not None:
+            return plane_waves.solve(self, geometry)
         self._session.validate_periodic_entry("excited_state" in self._scf_options, self.xc)
         if self._load_crystal is not None:
             self.periodic_problem = self.context.load_crystal(str(self._load_crystal))
@@ -722,13 +728,7 @@ class Mandacaru(ASEProperties, Calculator):
             )
         self.n_supercells = int(_native.bloch_supercell(self.integrals)["n_cells"])
         particles = self.integrals.particles(charge=self._charge, n_electrons=self._n_electrons, magnetic_moments=[float(m) for m in supercell_geom.magnetic_moments])
-        with self._stage("mean-field SCF (builds the two-body integrals)"):
-            kind = "ghf" if self.integrals.has_spin_orbit else ("rhf" if particles[0] == particles[1] else "uhf")
-            self.native_reference = self.integrals.mean_field(kind, particles, **self._scf_options)
-        reference = CalculationResult(
-            method=self.method, context=self.context, reference=self.native_reference, integrals=self.integrals,
-            mapping=self._mapping, active_space=self._active_spec, two_body=(self._two_body_representation, self._two_body_truncation_ha), atomic_units=self._atomic_units,
-        )
+        reference = self._mean_field(supercell_geom, particles)
         result = self._quantum(reference, initial_parameters, callback, bloch_momentum=kspace_model(self, reference))
         self._bloch_reference = reference
         self.solver._gradient_context = {"integrals": PeriodicIntegralsAdapter(self.integrals, self.native_reference, supercell_geom, self.context)}
@@ -763,7 +763,7 @@ class Mandacaru(ASEProperties, Calculator):
             capture_transfer(self)
             self.result = self.solver = self.checkpoint = self.native_reference = self.problem = self._resume_lineage = None
             self.results, self.n_supercells = {}, 1
-            is_periodic = value is not None and any(value.pbc)
+            is_periodic = plane_waves.require_cell(self, value) or (value is not None and any(value.pbc))
             route = self._session.validate_run(
                 log_expressivity=log_expressivity, shots=float(self._shots),
                 symmetry_sector=self._symmetry_sector, has_geometry=value is not None, is_periodic=is_periodic,
@@ -778,6 +778,7 @@ class Mandacaru(ASEProperties, Calculator):
             with self.context.live_progress(*live_targets(self.txt, self.trace), "Ha" if self._atomic_units else "eV"):
                 if (self._save_state or self._load_state) and route != "periodic_dft":
                     raise ValueError("save_state and load_state keep the converged state of a crystal's SCF: this run is not one")
+                self._require_embedding_route(route)
                 if route == "periodic_dft":
                     result = self._periodic(value)
                 elif route == "periodic_quantum":
@@ -791,14 +792,14 @@ class Mandacaru(ASEProperties, Calculator):
                         raise RuntimeError("native SCF did not converge")
                     if self._save_hamiltonian:
                         reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
-                    result = self._quantum(reference, initial_parameters, callback) if route == "molecular_quantum" else reference
+                    result = self._quantum_over_candidates(reference, initial_parameters, callback) if route == "molecular_quantum" else reference
                 self._geometry = value
                 if isinstance(source, Atoms):
                     self.atoms = source.copy()
                 self.result = hubbard.warn_shells(result)
                 cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and result.periodic is not None) else None
-                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None) else None
+                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None)) else None
+                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None and self._plane_waves is None) else None
                 self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
                                                          cells=cells, periodic_magmom=periodic_magmom, particles=particles)
                 if self._charge_analysis:
@@ -841,6 +842,7 @@ class Mandacaru(ASEProperties, Calculator):
             if isinstance(source, Atoms):
                 Calculator.calculate(self, source, properties, system_changes)
             periodic_geometry = geometry is not None and any(geometry.pbc)
+            plane_waves.refuse_properties(self, properties)
             plan = self._session.validate_calculate(
                 list(properties), is_periodic=periodic_geometry, precision=self._precision,
                 kinetic=self._kinetic,
@@ -967,7 +969,7 @@ class Mandacaru(ASEProperties, Calculator):
         max_iterations=10, tolerance=None, kernel="spin-summed", spread_tolerance=None,
     ):
         """Calculate linear-response Hubbard U parameters on a converged crystal or molecule."""
-        with self.resources.lock:
+        with plane_waves.refuse_analysis(self).resources.lock:
             if self.resources.closed:
                 raise RuntimeError("calculator is closed")
             if self.result is None or "energy" not in self.results:

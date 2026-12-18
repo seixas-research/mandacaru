@@ -42,7 +42,7 @@ fn a_semicore_p_second_reference_sits_at_the_valence_level_not_two_hartree_above
 }
 
 #[test]
-fn the_empty_d_channel_of_the_sp_elements_is_anchored_at_the_threshold_by_the_generating_route() {
+fn the_empty_d_channel_of_the_sp_elements_is_anchored_at_the_threshold_by_the_recipe() {
     use mandacaru_paw::generate::request::{resolve, Overrides};
     use mandacaru_paw::record::Family;
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
@@ -51,8 +51,8 @@ fn the_empty_d_channel_of_the_sp_elements_is_anchored_at_the_threshold_by_the_ge
             resolve(symbol, Family::PawLcao, "pbe", "none", Overrides::default()).unwrap();
         assert_eq!(paw.extra_anchor, Some(0.0), "{symbol}");
         assert_eq!(paw.highest_channel, Some(2), "{symbol}");
-        // The family UPAW-LCAO keeps its own table, and the policy table itself is unchanged: the
-        // datasets the tests generate in-process are the ones they were.
+        // The family UPAW-LCAO keeps its own table; `Recipe::for_dataset` is the generating
+        // route's recipe, so the datasets a process generates are the library's.
         let (upaw, _) = resolve(
             symbol,
             Family::UpawLcao,
@@ -65,7 +65,7 @@ fn the_empty_d_channel_of_the_sp_elements_is_anchored_at_the_threshold_by_the_ge
         let table = Recipe::for_dataset(symbol, "pbe", Treatment::None).unwrap();
         assert_eq!(
             (table.extra_anchor, table.highest_channel),
-            (None, None),
+            (Some(0.0), Some(2)),
             "{symbol}"
         );
     }

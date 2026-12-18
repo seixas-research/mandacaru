@@ -324,7 +324,7 @@ pub fn evaluate_with_ratios<R: Real>(
         Basis::Complex
     };
     let coupling = Coupling::new(ctx, l, basis)?;
-    let integrals = coupling.integrals(h.u, h.j, ratios)?;
+    let integrals = coupling.integrals(R::constant(h.u), R::constant(h.j), ratios)?;
     evaluate_liechtenstein_core(ctx, h, &coupling, &integrals, n)
 }
 
@@ -445,8 +445,8 @@ fn evaluate_dudarev<R: Real>(
 fn evaluate_liechtenstein_core<R: Real>(
     ctx: &Context,
     h: &Hubbard,
-    coupling: &Coupling,
-    integrals: &[f64],
+    coupling: &Coupling<R>,
+    integrals: &[R],
     n: &Occupation<R>,
 ) -> Result<Evaluation<R>> {
     let (layout, d, p) = (n.layout, n.layout.size(), n.layout.width());
@@ -523,17 +523,16 @@ fn evaluate_liechtenstein_core<R: Real>(
         });
     }
 
-    // The interaction tensor is a table of the run (float64 integrals), rounded once.
+    // The interaction tensor and the integrals are formed in the scalar of the occupations.
     let p4 = p.pow(4);
-    let mut v_table = vec![0.0_f64; p4];
+    let mut v = vec![zero; p4];
     for (i, &k) in coupling.orders().iter().enumerate() {
         let fk = integrals[i];
         let tensor = coupling.tensor(k)?;
         for idx in 0..p4 {
-            v_table[idx] += fk * tensor[idx];
+            v[idx] += fk * tensor[idx];
         }
     }
-    let v: Vec<R> = v_table.iter().map(|x| R::constant(*x)).collect();
 
     // E_Hub = 0.5 * sum_abcd v_abcd [ N_ca N_db - sum_{s,t} n^{ts}_{da} n^{st}_{cb} ].
     let block = |s: usize, t: usize| -> &[Complex<R>] {

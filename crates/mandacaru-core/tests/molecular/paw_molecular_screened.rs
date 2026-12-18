@@ -10,6 +10,7 @@
 use crate::paw_molecular_support;
 
 use mandacaru_math::{spline::simpson, Context};
+use mandacaru_models::HSE06_EXACT_FRACTION;
 use mandacaru_molecular::ScfOptions;
 use mandacaru_paw::{onecenter_radial::long_range_radial_kernel, onecenter_radial::radial_coulomb};
 use paw_molecular_support::{grid_pairs, integrals, H2};
@@ -84,7 +85,9 @@ fn the_screened_augmentation_tends_to_the_bare_one_as_the_screening_vanishes() {
         let base = integrals(&ctx, &H2, kind);
         let bare = &base.corrections.as_ref().unwrap().pairs;
         let setup = base.paw_setup.as_ref().unwrap();
-        let screened = setup.screened_exchange(&base, 1e-6).unwrap();
+        let screened = setup
+            .screened_exchange(&base, 1e-6, HSE06_EXACT_FRACTION)
+            .unwrap();
         let m = base.m();
         let mut worst = 0f64;
         let mut size = 0f64;
@@ -120,7 +123,9 @@ fn the_screened_pair_integrals_lose_the_unit_charge_long_range_part() {
         let (w1, w2) = (0.005, 0.01);
         let total = |omega: f64| -> Vec<f64> {
             let mut grid = grid_pairs(&ctx, &base, omega);
-            let screened = setup.screened_exchange(&base, omega).unwrap();
+            let screened = setup
+                .screened_exchange(&base, omega, HSE06_EXACT_FRACTION)
+                .unwrap();
             for a in 0..m {
                 for b in 0..m {
                     for c in 0..m {
@@ -158,7 +163,9 @@ fn the_screened_augmentation_is_smaller_than_the_bare_one_and_symmetric() {
     let base = integrals(&ctx, &H2, "dual");
     let bare = &base.corrections.as_ref().unwrap().pairs;
     let setup = base.paw_setup.as_ref().unwrap();
-    let screened = setup.screened_exchange(&base, 0.11).unwrap();
+    let screened = setup
+        .screened_exchange(&base, 0.11, HSE06_EXACT_FRACTION)
+        .unwrap();
     let m = base.m();
     let (mut sum_bare, mut sum_short) = (0., 0.);
     for a in 0..m {
@@ -195,7 +202,7 @@ fn the_sphere_polarization_kernel_is_the_derivative_of_its_fock() {
     // central difference of its Fock matrices, at a spin-polarized point and at a closed shell.
     // This is the fast gate of the term the triplet and unrestricted kernels of HSE06 carry.
     use mandacaru_math::C64;
-    use mandacaru_models::HSE06_OMEGA;
+    use mandacaru_models::{HSE06_EXACT_FRACTION, HSE06_OMEGA};
     use nalgebra::DMatrix;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let base = integrals(&ctx, &H2, "raw");
@@ -214,7 +221,7 @@ fn the_sphere_polarization_kernel_is_the_derivative_of_its_fock() {
         .paw_setup
         .as_ref()
         .unwrap()
-        .screened_exchange(&base, HSE06_OMEGA)
+        .screened_exchange(&base, HSE06_OMEGA, HSE06_EXACT_FRACTION)
         .unwrap();
     let d = state.densities[0].map(|z: C64| z.re);
     let m = d.nrows();
@@ -280,7 +287,7 @@ fn the_sphere_polarization_second_change_is_the_derivative_of_its_kernel() {
     // term of the spheres) against a central difference of the kernel's action, at a polarized
     // point and at a closed shell along a magnetizing change.
     use mandacaru_math::C64;
-    use mandacaru_models::HSE06_OMEGA;
+    use mandacaru_models::{HSE06_EXACT_FRACTION, HSE06_OMEGA};
     use nalgebra::DMatrix;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     let base = integrals(&ctx, &H2, "raw");
@@ -299,7 +306,7 @@ fn the_sphere_polarization_second_change_is_the_derivative_of_its_kernel() {
         .paw_setup
         .as_ref()
         .unwrap()
-        .screened_exchange(&base, HSE06_OMEGA)
+        .screened_exchange(&base, HSE06_OMEGA, HSE06_EXACT_FRACTION)
         .unwrap();
     let d = state.densities[0].map(|z: C64| z.re);
     let m = d.nrows();

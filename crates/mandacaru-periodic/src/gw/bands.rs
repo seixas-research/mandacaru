@@ -6,8 +6,10 @@ use crate::{
     analysis::{bands_at, density_of_states_with_eigenvalues},
     bloch_mesh::{MeshIndex, Sampler},
     invalid,
+    real::PeriodicReal,
 };
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{archive::Scalar, Result};
+use num_complex::Complex;
 use serde_json::json;
 use std::f64::consts::PI;
 
@@ -96,11 +98,47 @@ pub fn gw_band_structure(
     let crystal = sampler.crystal;
     let state = sampler.state;
     let spins = crystal.spins;
+    let nk_mesh = mesh.points();
+    // The Kohn-Sham levels of the path come from the band routine of the crystal's own
+    // precision (`bands_at` reads in float32 on a float32 crystal); the occupied counts are
+    // integers.
+    let path_bands = bands_at(crystal, sampler.setup, state, k_points_frac)?;
+    let occ_per_spin: Vec<usize> = (0..spins)
+        .map(|s| {
+            state.occupations[s * nk_mesh]
+                .iter()
+                .filter(|&&f| f > 0.5 * crystal.degeneracy())
+                .count()
+        })
+        .collect();
+    crate::optics::in_scalar!(sampler, |read| band_structure_in(
+        read,
+        mesh,
+        gw,
+        k_points_frac,
+        &path_bands.eigenvalues,
+        &occ_per_spin
+    ))
+}
+
+/// The interpolation and the gaps, in the scalar of the crystal: the corrections `E_QP - E_KS`
+/// (the report of the quasiparticle run, rounded once) are Fourier-interpolated in `R`.
+fn band_structure_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    gw: &GwResult,
+    k_points_frac: &[[f64; 3]],
+    path_levels: &[f64],
+    occ_per_spin: &[usize],
+) -> Result<GwBandStructure>
+where
+    Complex<R>: Scalar,
+{
+    let crystal = sampler.crystal;
+    let spins = crystal.spins;
     let nb = crystal.bands();
     let nk_mesh = mesh.points();
     let nk_path = k_points_frac.len();
-
-    let path_bands = bands_at(crystal, sampler.setup, state, k_points_frac)?;
     let all_bands: Vec<usize> = (0..nb).collect();
     let mesh_frames = sampler.frames(mesh, &vec![all_bands; spins], |_, _| Ok(()))?;
 
@@ -134,40 +172,41 @@ pub fn gw_band_structure(
         .map(|k| mesh.fractional(mesh.indices(k)))
         .collect();
 
-    let mut ks_eigenvalues = vec![vec![vec![0.0; nb]; nk_path]; spins];
-    let mut qp_eigenvalues = vec![vec![vec![0.0; nb]; nk_path]; spins];
+    let mut ks_eigenvalues = vec![vec![vec![R::ZERO; nb]; nk_path]; spins];
+    let mut qp_eigenvalues = vec![vec![vec![R::ZERO; nb]; nk_path]; spins];
+    let rotation = |phase: f64| Complex::new(R::constant(phase.cos()), R::constant(phase.sin()));
 
     for s in 0..spins {
         // Precompute Fourier coefficients c(s, b, R) of Delta E = E_QP - E_KS on the mesh.
         for b in 0..nb {
-            let mut delta_mesh = vec![0.0f64; nk_mesh];
+            let mut delta_mesh = vec![R::ZERO; nk_mesh];
             for k in 0..nk_mesh {
                 let e_ks = mesh_frames[s][k].energies.as_slice()[b];
-                let e_qp = gw.qp_eigenvalues[s * nk_mesh + k][b];
+                let e_qp = R::constant(gw.qp_eigenvalues[s * nk_mesh + k][b]);
                 delta_mesh[k] = e_qp - e_ks;
             }
-            let mut coeffs = vec![C64::default(); r_vecs.len()];
+            let mut coeffs = vec![Complex::new(R::ZERO, R::ZERO); r_vecs.len()];
             let inv_nk = 1.0 / nk_mesh as f64;
             for (ri, &(r, w_r)) in r_vecs.iter().enumerate() {
-                let mut sum = C64::default();
+                let mut sum = Complex::new(R::ZERO, R::ZERO);
                 for (k, kf) in mesh_fracs.iter().enumerate() {
                     let phase = -2.0
                         * PI
                         * (kf[0] * r[0] as f64 + kf[1] * r[1] as f64 + kf[2] * r[2] as f64);
-                    sum += C64::from_polar(1.0, phase) * delta_mesh[k];
+                    sum += rotation(phase) * delta_mesh[k];
                 }
-                coeffs[ri] = sum * (inv_nk * w_r);
+                coeffs[ri] = sum * R::constant(inv_nk * w_r);
             }
 
             for (kp, kf) in k_points_frac.iter().enumerate() {
                 let idx = (s * nk_path + kp) * nb + b;
-                let e_ks_p = path_bands.eigenvalues[idx];
-                let mut delta_p = 0.0;
+                let e_ks_p = R::constant(path_levels[idx]);
+                let mut delta_p = R::ZERO;
                 for (ri, &(r, _)) in r_vecs.iter().enumerate() {
                     let phase = 2.0
                         * PI
                         * (kf[0] * r[0] as f64 + kf[1] * r[1] as f64 + kf[2] * r[2] as f64);
-                    delta_p += (coeffs[ri] * C64::from_polar(1.0, phase)).re;
+                    delta_p += (coeffs[ri] * rotation(phase)).re;
                 }
                 ks_eigenvalues[s][kp][b] = e_ks_p;
                 qp_eigenvalues[s][kp][b] = e_ks_p + delta_p;
@@ -176,39 +215,49 @@ pub fn gw_band_structure(
     }
 
     // Determine VBM, CBM, direct and indirect gaps across the path + mesh.
-    let occ_per_spin: Vec<usize> = (0..spins)
-        .map(|s| {
-            state.occupations[s * nk_mesh]
-                .iter()
-                .filter(|&&f| f > 0.5 * crystal.degeneracy())
-                .count()
-        })
-        .collect();
-    let mut vbm_ha = f64::NEG_INFINITY;
-    let mut cbm_ha = f64::INFINITY;
-    let mut direct_gap_ha = f64::INFINITY;
+    let mut vbm_ha = R::constant(f64::NEG_INFINITY);
+    let mut cbm_ha = R::constant(f64::INFINITY);
+    let mut direct_gap_ha = R::constant(f64::INFINITY);
     for (s, &occ) in occ_per_spin.iter().enumerate() {
         for kp in 0..nk_path {
             if occ > 0 && occ < nb {
-                vbm_ha = vbm_ha.max(qp_eigenvalues[s][kp][occ - 1]);
-                cbm_ha = cbm_ha.min(qp_eigenvalues[s][kp][occ]);
-                direct_gap_ha =
-                    direct_gap_ha.min(qp_eigenvalues[s][kp][occ] - qp_eigenvalues[s][kp][occ - 1]);
+                let (valence, conduction) =
+                    (qp_eigenvalues[s][kp][occ - 1], qp_eigenvalues[s][kp][occ]);
+                if valence > vbm_ha {
+                    vbm_ha = valence;
+                }
+                if conduction < cbm_ha {
+                    cbm_ha = conduction;
+                }
+                if conduction - valence < direct_gap_ha {
+                    direct_gap_ha = conduction - valence;
+                }
             }
         }
     }
     let indirect_gap_ha = cbm_ha - vbm_ha;
+    // The levels leave the scalar here: the band structure is the report.
+    let reported = |table: &[Vec<Vec<R>>]| -> Vec<Vec<Vec<f64>>> {
+        table
+            .iter()
+            .map(|ch| {
+                ch.iter()
+                    .map(|row| row.iter().map(|e| e.report()).collect())
+                    .collect()
+            })
+            .collect()
+    };
 
     Ok(GwBandStructure {
         k_points_frac: k_points_frac.to_vec(),
         spins,
         bands: nb,
-        ks_eigenvalues,
-        qp_eigenvalues,
-        vbm_ha,
-        cbm_ha,
-        direct_gap_ha,
-        indirect_gap_ha,
+        ks_eigenvalues: reported(&ks_eigenvalues),
+        qp_eigenvalues: reported(&qp_eigenvalues),
+        vbm_ha: vbm_ha.report(),
+        cbm_ha: cbm_ha.report(),
+        direct_gap_ha: direct_gap_ha.report(),
+        indirect_gap_ha: indirect_gap_ha.report(),
     })
 }
 

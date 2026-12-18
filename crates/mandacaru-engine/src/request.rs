@@ -589,6 +589,7 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
     out.push(("spin", vec!["dft", "uhf"]));
     out.push(("unrestricted", vec!["dft", "uhf"]));
     out.push(("pool", methods::names(|m| m.quantum)));
+    out.push(("embedding", methods::names(|m| m.quantum)));
     out
 }
 
@@ -1026,6 +1027,46 @@ pub fn eigensolver(text: &str, given: &Value) -> Result<&'static str, RequestErr
                 given.repr()
             ))
         })
+}
+
+/// `save_state=` and `load_state=` (the converged state of a crystal's SCF, written or read): two
+/// directions of one file, and a state that is read replaces the SCF a checkpoint or a resume
+/// belongs to.
+pub fn state_files(
+    save: bool,
+    load: bool,
+    checkpoint: bool,
+    resume: bool,
+) -> Result<(), RequestError> {
+    if save && load {
+        return Err(RequestError::Value(
+            "save_state and load_state are two directions of one file: give one".into(),
+        ));
+    }
+    if load && (checkpoint || resume) {
+        return Err(RequestError::Value(
+            "load_state reads a converged state instead of running the SCF: it cannot be \
+             combined with checkpoint or resume"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `integration=` and `irreducible=` of a density of states: `"gaussian"` or `"tetrahedron"`; the
+/// irreducible zone belongs to the tetrahedron method.
+pub fn dos_integration(integration: &str, irreducible: bool) -> Result<(), RequestError> {
+    if !matches!(integration, "gaussian" | "tetrahedron") {
+        return Err(RequestError::Value(
+            "integration must be 'gaussian' or 'tetrahedron'".into(),
+        ));
+    }
+    if irreducible && integration != "tetrahedron" {
+        return Err(RequestError::Value(
+            "irreducible needs integration='tetrahedron'".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `grid_spacing=`: positive and finite (a bool counts as its number, as NumPy read it).

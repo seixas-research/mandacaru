@@ -189,6 +189,35 @@ pub struct Spinor<'a, R: MolecularReal = f64> {
     /// The value the zero modes are lifted to (Hartree): [`ROTATION_SHIFT`] at float64,
     /// [`ROTATION_SHIFT_FLOAT32`] times the largest orbital-energy difference at float32.
     shift: R,
+    /// The reference the spheres' exact remainders are differentiated at (the functional's name
+    /// and the `2m x 2m` density, orthonormal frame); `None` without the remainders.
+    spheres: Option<(String, DMatrix<Complex<R>>)>,
+    /// The spheres' point-function tapes at the reference, per atom, kept by the first application
+    /// of the kernel and replayed by the others.
+    sphere_tapes: std::cell::RefCell<Vec<Option<mandacaru_paw::onecenter_xc::PauliTapes<R>>>>,
+}
+
+/// The spinor spheres' operators of every atom: the four Pauli channels, in the atom's projector
+/// layout.
+pub(crate) type SphereChannels<R> = Vec<[DMatrix<R>; 4]>;
+
+/// `sum_i c_i ops_i` of spinor sphere operators.
+pub(crate) fn combine_channels<R: MolecularReal>(
+    terms: &[(R, &SphereChannels<R>)],
+) -> SphereChannels<R> {
+    let (_, first) = terms[0];
+    let mut out: SphereChannels<R> = first
+        .iter()
+        .map(|a| std::array::from_fn(|c| DMatrix::zeros(a[c].nrows(), a[c].ncols())))
+        .collect();
+    for (weight, ops) in terms {
+        for (o, p) in out.iter_mut().zip(ops.iter()) {
+            for c in 0..4 {
+                o[c] += &p[c] * *weight;
+            }
+        }
+    }
+    out
 }
 
 /// A spinor meta-GGA's linear-response state: its 20x20 four-branch kernel (plus optional rVV10),
@@ -448,19 +477,19 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 )?;
                 if let Some(screening) = integrals.screening(name)? {
                     let spheres = match screening.spin.as_ref() {
-                    Some(terms) if built.unpolarized() => {
-                        // The spheres' polarization functional is held in float64, as the
-                        // collinear response's.
-                        let half = channels[0].map(|x| x.report()) * 0.5;
-                        Some(terms.polarization_kernel(ctx, &half, &half)?)
-                    }
-                    Some(_) => {
-                        return unsupported(
-                            "the spinor response of a screened hybrid at a magnetized reference needs the second variation of the spheres' vector polarization of its short-range exchange, which the reduction layer does not provide; a Kramers-unpolarized reference runs",
-                        )
-                    }
-                    None => None,
-                };
+                        Some(terms) if built.unpolarized() => {
+                            // The spheres' polarization functional is held in float64, as the
+                            // collinear response's.
+                            let half = channels[0].map(|x| x.report()) * 0.5;
+                            Some(terms.polarization_kernel(ctx, &half, &half)?)
+                        }
+                        Some(_) => {
+                            return unsupported(
+                                "the spinor response of a screened hybrid at a magnetized reference needs the second variation of the spheres' vector polarization of its short-range exchange, which the reduction layer does not provide; a Kramers-unpolarized reference runs",
+                            );
+                        }
+                        None => None,
+                    };
                     exchange = Some(Exchange::Screened {
                         eri: screening.eri.clone(),
                         fraction: R::constant(screening.fraction),
@@ -526,7 +555,112 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             rotations,
             closed,
             shift,
+            spheres: reference
+                .functional
+                .clone()
+                .filter(|_| {
+                    integrals
+                        .corrections
+                        .as_ref()
+                        .is_some_and(|c| c.spheres.is_some())
+                })
+                .map(|name| (name, d.clone())),
+            sphere_tapes: std::cell::RefCell::new(Vec::new()),
         })
+    }
+    /// Whether the reference carries the spheres' exact remainders.
+    pub(crate) fn has_spheres(&self) -> bool {
+        self.spheres.is_some()
+    }
+    /// The spheres' operators at the spinor density `x` (`2m x 2m`, orthonormal frame): per atom,
+    /// the four Pauli channels `dE/dP_c`. `None` without the remainders.
+    pub(crate) fn sphere_operators_at(
+        &self,
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<Option<SphereChannels<R>>> {
+        let Some((name, _)) = &self.spheres else {
+            return Ok(None);
+        };
+        let spheres = self.sphere_set()?;
+        let channels: [DMatrix<Complex<R>>; 4] =
+            std::array::from_fn(|c| noncollinear::component(x, self.m, c));
+        (0..spheres.len())
+            .map(|atom| {
+                let p: [DMatrix<R>; 4] =
+                    std::array::from_fn(|c| spheres.project_real(atom, &channels[c]));
+                Ok(spheres
+                    .atom_pauli(&self.integrals.context, name, atom, &p)?
+                    .2)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+    /// The spheres' operators at the reference.
+    pub(crate) fn sphere_value(&self) -> Result<Option<SphereChannels<R>>> {
+        match &self.spheres {
+            Some((_, d)) => self.sphere_operators_at(d),
+            None => Ok(None),
+        }
+    }
+    fn sphere_set(&self) -> Result<&crate::sphere_terms::MolecularSpheres> {
+        self.integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+            .ok_or_else(|| invalid("the spinor reference lost its sphere remainders"))
+    }
+    /// The first change and the `t^2` coefficient (with `second`) of the spheres' operators at
+    /// the reference along the Hermitian change `x`. `None` without the remainders.
+    pub(crate) fn sphere_direction(
+        &self,
+        x: &DMatrix<Complex<R>>,
+        second: bool,
+    ) -> Result<Option<(SphereChannels<R>, SphereChannels<R>)>> {
+        let Some((name, d)) = &self.spheres else {
+            return Ok(None);
+        };
+        let spheres = self.sphere_set()?;
+        let (dc, xc): ([DMatrix<Complex<R>>; 4], [DMatrix<Complex<R>>; 4]) = (
+            std::array::from_fn(|c| noncollinear::component(d, self.m, c)),
+            std::array::from_fn(|c| noncollinear::component(x, self.m, c)),
+        );
+        let (mut first, mut twice) = (vec![], vec![]);
+        for atom in 0..spheres.len() {
+            let p: [DMatrix<R>; 4] = std::array::from_fn(|c| spheres.project_real(atom, &dc[c]));
+            let dp: [DMatrix<R>; 4] = std::array::from_fn(|c| spheres.project_real(atom, &xc[c]));
+            let (f, t) = spheres.atom_pauli_change(
+                &self.integrals.context,
+                name,
+                true,
+                second,
+                atom,
+                &p,
+                &dp,
+            )?;
+            first.push(f);
+            twice.push(t);
+        }
+        Ok(Some((first, twice)))
+    }
+    /// The spheres' Fock change along `x` and with `second` the `t^2` coefficient of their
+    /// operators ([`crate::sphere_terms::MolecularSpheres::spinor_changes`]).
+    fn sphere_focks(
+        &self,
+        x: &DMatrix<Complex<R>>,
+        second: bool,
+    ) -> Result<Option<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)>> {
+        let Some((name, d)) = &self.spheres else {
+            return Ok(None);
+        };
+        let spheres = self.sphere_set()?;
+        let ctx = &self.integrals.context;
+        if second {
+            return spheres
+                .spinor_changes(ctx, name, true, true, d, x)
+                .map(Some);
+        }
+        let first = spheres.spinor_first(ctx, name, d, x, &mut self.sphere_tapes.borrow_mut())?;
+        Ok(Some((first, DMatrix::zeros(0, 0))))
     }
     /// `k` (occupied x empty) of a real column `(Re k, Im k)`, row-major.
     fn amplitudes(&self, column: &[R]) -> DMatrix<Complex<R>> {
@@ -863,6 +997,9 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         {
             fock += hub.spinor_linear(ctx, x)?;
         }
+        if let Some((first, _)) = self.sphere_focks(x, false)? {
+            fock += first;
+        }
         Ok((fock, xc))
     }
 
@@ -943,6 +1080,9 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             )?;
             let mut fock = DMatrix::zeros(2 * m, 2 * m);
             noncollinear::assemble_into(&mut fock, &matrices, m);
+            if let Some((_, second)) = self.sphere_focks(t, true)? {
+                fock += second;
+            }
             return Ok((
                 fock,
                 spinor_dft::ChannelPotentials {
@@ -956,7 +1096,10 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             .as_ref()
             .ok_or_else(|| invalid("missing semilocal spinor kernel"))?;
         let sec = kernel.second_change(ctx, grid, self.channel_densities(t)?.as_slice())?;
-        let fock = self.local_fock(sec.as_slice())?;
+        let mut fock = self.local_fock(sec.as_slice())?;
+        if let Some((_, second)) = self.sphere_focks(t, true)? {
+            fock += second;
+        }
         Ok((fock, spinor_dft::ChannelPotentials { v: sec, meta: None }))
     }
 

@@ -294,6 +294,12 @@ pub struct PawDataset {
     pub defaults_applied: Vec<String>,
     /// Generator provenance metadata (`None` for records built before provenance existed).
     pub provenance: Option<Provenance>,
+    /// The meta-GGA the sphere terms of `coupling` and `one_center_energy` were re-derived for
+    /// (`"r2scan"` on a record generated with another functional, [`crate::meta_sphere`]); `None`
+    /// for a record as its file holds it. Never read from or written to a file and not part of
+    /// [`PawDataset::content_sha256`]: it marks a record that was already shifted, so that
+    /// rebuilding a setup from its datasets does not shift them twice.
+    pub sphere_functional: Option<&'static str>,
     pub(crate) _small: Reservation,
 }
 

@@ -42,7 +42,7 @@ fn real_complex<R: MolecularReal>(m: &DMatrix<f64>) -> DMatrix<Complex<R>> {
 
 /// The basis functions as unit orbitals of zero weight, to contract a matrix `Gamma` with the
 /// projection derivatives.
-fn unit_basis<R: MolecularReal>(m: usize) -> Vec<Occupied<R>> {
+pub(super) fn unit_basis<R: MolecularReal>(m: usize) -> Vec<Occupied<R>> {
     (0..m)
         .map(|mu| Occupied {
             spin: 0,

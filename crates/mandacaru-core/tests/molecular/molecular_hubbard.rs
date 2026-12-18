@@ -168,7 +168,7 @@ fn the_liechtenstein_energy_of_real_harmonic_occupations_is_the_real_basis_energ
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     for l in [0usize, 1, 2, 3] {
         let p = 2 * l + 1;
-        let real = Coupling::new(&ctx, l, Basis::Real).unwrap();
+        let real = Coupling::<f64>::new(&ctx, l, Basis::Real).unwrap();
         for (u, j) in [(0.7, 0.0), (0.7, 0.1), (0.4, 0.4), (0.3, 0.6)] {
             let (hubbard, shell) = shell_of(Form::Liechtenstein, l, u, j);
             for channels in [1usize, 2] {
@@ -436,7 +436,7 @@ fn the_liechtenstein_antisymmetric_kernel_is_the_second_difference_of_the_physic
         .unwrap()
         .clone();
     let shell = &hubbard.shells[0];
-    let real = Coupling::new(&ctx, 2, Basis::Real).unwrap();
+    let real = Coupling::<f64>::new(&ctx, 2, Basis::Real).unwrap();
     let state = converged(&integrals, electrons);
     let mut singlet = None;
     for spin in [Spin::Singlet, Spin::Triplet] {
@@ -612,8 +612,17 @@ fn spinor_molecule_dft_plus_u_scf_and_analytic_forces_are_finite_and_nonzero() {
         ),
     ] {
         let integrals = build_spinor_cuh(spec);
+        // A finite, nonzero force needs no finite-difference tolerance: 1e-8 keeps the spheres'
+        // exact terms (a sphere evaluation costs more than a grid one) inside the time limit.
         let state = integrals
-            .spinor_kohn_sham("lda", electrons, &options())
+            .spinor_kohn_sham(
+                "lda",
+                electrons,
+                &ScfOptions {
+                    tolerance: 1e-8,
+                    ..options()
+                },
+            )
             .unwrap();
         assert!(state.converged, "{label}: spinor SCF did not converge");
         assert!(state.hubbard_energy.is_some());

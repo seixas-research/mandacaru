@@ -14,7 +14,8 @@ use crate::paw_forces_support;
 
 use mandacaru_math::{storage::Precision, Context};
 use paw_forces_support::synthetic::{
-    integrals_with, solve, try_integrals_with, try_integrals_with_metadata, Method, H2,
+    integrals_on, integrals_with, solve, try_integrals_with, try_integrals_with_metadata, Method,
+    H2,
 };
 
 fn dudarev() -> String {
@@ -123,10 +124,24 @@ fn hse06_plus_u_supports_excitations_and_realtime() {
     use mandacaru_molecular::realtime::propagate;
 
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    let base = integrals_with(&ctx, &H2, "lda", Precision::Float64, 2, Some(&dudarev()));
-    let state = base
-        .kohn_sham("hse06", [1, 1], false, &Default::default())
-        .unwrap();
+    // Finite results of three routes: a coarse grid (0.8 Bohr) keeps the hybrid's pair integrals
+    // inside the time limit.
+    let base = integrals_on(
+        &ctx,
+        &H2,
+        "lda",
+        Precision::Float64,
+        2,
+        Some(&dudarev()),
+        0.8,
+    );
+    // A finite excitation, gradient and propagation need no tight reference: 1e-6 keeps the
+    // hybrid's SCF inside the test's time limit.
+    let loose = mandacaru_molecular::ScfOptions {
+        tolerance: 1e-6,
+        ..Default::default()
+    };
+    let state = base.kohn_sham("hse06", [1, 1], false, &loose).unwrap();
     assert!(state.converged);
 
     let mut req = Request::new(1);

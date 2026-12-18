@@ -5,13 +5,13 @@
 use super::{
     checks::interpolate_linear,
     invalid,
-    multipole::{gaunt, gaunt_grid, multipole_range, shape_function},
+    multipole::{gaunt, gaunt_grid_in, multipole_range, shape_function},
     onecenter_radial::{long_range_radial_kernel, radial_coulomb_weighted},
 };
-use mandacaru_math::{product, spline::simpson_weights, Context, Error, Result};
+use mandacaru_math::{product, spline::simpson_weights, Context, Error, Real, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64;
-use std::{collections::HashMap, f64::consts::PI};
+use num_complex::Complex;
+use std::{collections::HashMap, f64::consts::PI, mem::size_of};
 
 /// Radial points of the one-center quadrature (uniform, inside the sphere).
 pub const ONE_CENTER_POINTS: usize = 600;
@@ -37,17 +37,17 @@ impl Basis {
 
 /// One channel's partial waves on the dataset grid (`waves x grid`, row major).
 #[derive(Clone, Copy)]
-pub struct Channel<'a> {
+pub struct Channel<'a, R: Real = f64> {
     pub l: usize,
     pub waves: usize,
-    pub ae: &'a [f64],
-    pub ps: &'a [f64],
+    pub ae: &'a [R],
+    pub ps: &'a [R],
     /// `waves x waves`.
-    pub vanderbilt: &'a [f64],
-    pub r_cut: f64,
+    pub vanderbilt: &'a [R],
+    pub r_cut: R,
 }
 
-impl Channel<'_> {
+impl<R: Real> Channel<'_, R> {
     pub fn check(&self, grid: usize) -> Result<()> {
         if self.ae.len() != self.waves * grid
             || self.ps.len() != self.waves * grid
@@ -57,14 +57,14 @@ impl Channel<'_> {
         }
         Ok(())
     }
-    pub fn ae_wave(&self, i: usize, grid: usize) -> &[f64] {
+    pub fn ae_wave(&self, i: usize, grid: usize) -> &[R] {
         &self.ae[i * grid..(i + 1) * grid]
     }
-    pub fn ps_wave(&self, i: usize, grid: usize) -> &[f64] {
+    pub fn ps_wave(&self, i: usize, grid: usize) -> &[R] {
         &self.ps[i * grid..(i + 1) * grid]
     }
     /// The matrix taking the dual partial waves to `basis`'s, or `None` for the dual basis.
-    pub fn transform(&self, basis: Basis) -> Result<Option<DMatrix<f64>>> {
+    pub fn transform(&self, basis: Basis) -> Result<Option<DMatrix<R>>> {
         match basis {
             Basis::Dual => Ok(None),
             Basis::Raw => DMatrix::from_row_slice(self.waves, self.waves, self.vanderbilt)
@@ -76,10 +76,10 @@ impl Channel<'_> {
 }
 
 /// A dataset's sphere: its radial grid, channels and compensation radius.
-pub struct Sphere<'a> {
-    pub r: &'a [f64],
-    pub channels: Vec<Channel<'a>>,
-    pub compensation_radius: f64,
+pub struct Sphere<'a, R: Real = f64> {
+    pub r: &'a [R],
+    pub channels: Vec<Channel<'a, R>>,
+    pub compensation_radius: R,
 }
 
 /// One projector of a sphere: `chi_{index}(r) Y_{lm}`.
@@ -92,13 +92,13 @@ pub struct Projector {
 }
 
 /// `n^4` entries in `[a][b][c][d]` order; real tensors carry zero imaginary parts.
-pub struct Tensor {
+pub struct Tensor<R: Real = f64> {
     pub n: usize,
     pub real: bool,
-    pub data: Vec<Complex64>,
+    pub data: Vec<Complex<R>>,
 }
 
-impl Tensor {
+impl<R: Real> Tensor<R> {
     /// `(W + W.transpose(2, 3, 0, 1)) / 2`: the symmetry under exchanging the two electrons.
     pub fn exchange_symmetrized(&self) -> Self {
         let n = self.n;
@@ -110,7 +110,7 @@ impl Tensor {
                         data[((a * n + b) * n + c) * n + d] = (self.data
                             [((a * n + b) * n + c) * n + d]
                             + self.data[((c * n + d) * n + a) * n + b])
-                            * 0.5;
+                            * R::constant(0.5);
                     }
                 }
             }
@@ -124,25 +124,27 @@ impl Tensor {
 }
 
 /// `np.linspace(0, stop, num)`.
-fn linspace(stop: f64, num: usize) -> Vec<f64> {
-    let step = stop / (num - 1) as f64;
-    let mut out = (0..num).map(|i| i as f64 * step).collect::<Vec<_>>();
+fn linspace<R: Real>(stop: R, num: usize) -> Vec<R> {
+    let step = stop / R::constant((num - 1) as f64);
+    let mut out = (0..num)
+        .map(|i| R::constant(i as f64) * step)
+        .collect::<Vec<_>>();
     out[num - 1] = stop;
     out
 }
 
 /// The waves of `channels` interpolated onto the uniform sphere grid, in `basis`.
-struct Tables {
-    r: Vec<f64>,
-    channels: Vec<Waves>,
+struct Tables<R: Real> {
+    r: Vec<R>,
+    channels: Vec<Waves<R>>,
 }
 
 /// `(l, ae waves, smooth waves)` of a channel at the nodes of a sphere quadrature.
-pub type Waves = (usize, Vec<Vec<f64>>, Vec<Vec<f64>>);
+pub type Waves<R = f64> = (usize, Vec<Vec<R>>, Vec<Vec<R>>);
 
 /// The partial waves of `sphere` interpolated linearly onto `r` and carried to the
 /// projector `basis`, in increasing `l`.
-pub fn waves_on(sphere: &Sphere<'_>, basis: Basis, r: &[f64]) -> Result<Vec<Waves>> {
+pub fn waves_on<R: Real>(sphere: &Sphere<'_, R>, basis: Basis, r: &[R]) -> Result<Vec<Waves<R>>> {
     let grid = sphere.r.len();
     let mut channels = sphere.channels.clone();
     channels.sort_by_key(|c| c.l);
@@ -156,11 +158,13 @@ pub fn waves_on(sphere: &Sphere<'_>, basis: Basis, r: &[f64]) -> Result<Vec<Wave
             ps.push(interpolate_linear(r, sphere.r, channel.ps_wave(i, grid))?);
         }
         if let Some(t) = channel.transform(basis)? {
-            let mix = |waves: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let mix = |waves: &[Vec<R>]| -> Vec<Vec<R>> {
                 (0..waves.len())
                     .map(|i| {
                         (0..r.len())
-                            .map(|p| (0..waves.len()).fold(0., |s, k| s + t[(i, k)] * waves[k][p]))
+                            .map(|p| {
+                                (0..waves.len()).fold(R::ZERO, |s, k| s + t[(i, k)] * waves[k][p])
+                            })
                             .collect()
                     })
                     .collect()
@@ -174,27 +178,31 @@ pub fn waves_on(sphere: &Sphere<'_>, basis: Basis, r: &[f64]) -> Result<Vec<Wave
     Ok(out)
 }
 
-fn radial_tables(sphere: &Sphere<'_>, basis: Basis) -> Result<Tables> {
-    let r_cut = sphere.channels.iter().map(|c| c.r_cut).fold(0., f64::max);
+fn radial_tables<R: Real>(sphere: &Sphere<'_, R>, basis: Basis) -> Result<Tables<R>> {
+    let r_cut = sphere
+        .channels
+        .iter()
+        .map(|c| c.r_cut)
+        .fold(R::ZERO, |a, b| if b > a { b } else { a });
     let r = linspace(r_cut, ONE_CENTER_POINTS);
     let channels = waves_on(sphere, basis, &r)?;
     Ok(Tables { r, channels })
 }
 
 /// Gaunt coefficients cached per `(L, M, l1, m1, l2, m2)` on the default product rule.
-pub struct Couplings {
-    grid: (Vec<[f64; 3]>, Vec<f64>),
-    cache: HashMap<(bool, [i64; 6]), Complex64>,
+pub struct Couplings<R: Real = f64> {
+    grid: (Vec<[R; 3]>, Vec<R>),
+    cache: HashMap<(bool, [i64; 6]), Complex<R>>,
 }
 
-impl Couplings {
+impl<R: Real> Couplings<R> {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            grid: gaunt_grid()?,
+            grid: gaunt_grid_in::<R>()?,
             cache: HashMap::new(),
         })
     }
-    fn gaunt(&mut self, l: usize, m: i32, p: &Projector, q: &Projector, real: bool) -> Complex64 {
+    fn gaunt(&mut self, l: usize, m: i32, p: &Projector, q: &Projector, real: bool) -> Complex<R> {
         let key = (
             real,
             [
@@ -216,22 +224,22 @@ impl Couplings {
         b: &Projector,
         c: &Projector,
         d: &Projector,
-    ) -> Complex64 {
+    ) -> Complex<R> {
         let real = a.real;
-        let mut total = Complex64::new(0., 0.);
+        let mut total = Complex::new(R::ZERO, R::ZERO);
         for m in -(l as i32)..=l as i32 {
             let left = self.gaunt(l, m, a, b, real);
-            if left.norm() == 0. {
+            if left.re.hyp(left.im) == R::ZERO {
                 continue;
             }
             if real {
                 total += left * self.gaunt(l, m, c, d, true).re;
             } else {
                 let right = self.gaunt(l, -m, c, d, false);
-                total += left * right * if m % 2 == 0 { 1. } else { -1. };
+                total += left * right * if m % 2 == 0 { R::ONE } else { -R::ONE };
             }
         }
-        total * (4. * PI / (2 * l + 1) as f64)
+        total * (R::constant(4.) * R::constant(PI) / R::constant((2 * l + 1) as f64))
     }
 }
 
@@ -240,18 +248,21 @@ type Pair = (usize, usize, usize, usize, usize);
 /// `Delta W[a, b, c, d]` under `1/r12` (`omega = 0`) or `erfc(omega r12)/r12`.
 /// Not symmetrized: the cumulative trapezoid inside the Slater integral breaks the
 /// exchange of the two electrons at the 1e-5 level.
-pub fn one_center_tensor(
+///
+/// Formed in the scalar `R` of the sphere's tables. The long-range kernel (`omega > 0`) is a table
+/// built in float64 (`onecenter_radial::long_range_radial_kernel`) and rounded once into `R`.
+pub fn one_center_tensor<R: Real>(
     ctx: &Context,
-    sphere: &Sphere<'_>,
+    sphere: &Sphere<'_, R>,
     basis: Basis,
     projectors: &[Projector],
     omega: f64,
-) -> Result<Tensor> {
+) -> Result<Tensor<R>> {
     if !omega.is_finite() || omega < 0. {
         return Err(invalid(format!("omega must be >= 0, got {omega:?}")));
     }
     let n = projectors.len();
-    let _memory = ctx.reserve(product(&[n, n, n, n, 16])?)?;
+    let _memory = ctx.reserve(product(&[n, n, n, n, 2 * size_of::<R>()])?)?;
     let tables = radial_tables(sphere, basis)?;
     let r = &tables.r;
     let points = r.len();
@@ -277,11 +288,15 @@ pub fn one_center_tensor(
     levels.dedup();
     let simpson_w = simpson_weights(r)?;
     let long_range = if omega > 0. {
-        let kernels = long_range_radial_kernel(ctx, r, r, &levels, omega, None)?;
+        let wide: Vec<f64> = r.iter().map(|x| x.report()).collect();
+        let kernels = long_range_radial_kernel(ctx, &wide, &wide, &levels, omega, None)?
+            .into_iter()
+            .map(|level| level.into_iter().map(R::constant).collect::<Vec<R>>())
+            .collect::<Vec<_>>();
         let weights = r
             .iter()
             .zip(&simpson_w)
-            .map(|(r, w)| w * r * r)
+            .map(|(r, w)| *w * *r * *r)
             .collect::<Vec<_>>();
         Some((kernels, weights))
     } else {
@@ -302,21 +317,26 @@ pub fn one_center_tensor(
         keys.len()
     };
     let _caches = ctx.reserve(
-        product(&[distinct, distinct, levels.len(), 2 * points * 8 + 160])?
-            .checked_add(product(&[
-                distinct,
-                distinct,
-                distinct,
-                distinct,
-                levels.len(),
-                160,
-            ])?)
-            .ok_or(Error::Overflow)?,
+        product(&[
+            distinct,
+            distinct,
+            levels.len(),
+            2 * points * size_of::<R>() + 160,
+        ])?
+        .checked_add(product(&[
+            distinct,
+            distinct,
+            distinct,
+            distinct,
+            levels.len(),
+            160,
+        ])?)
+        .ok_or(Error::Overflow)?,
     )?;
-    let mut pair_cache: HashMap<Pair, (Vec<f64>, Vec<f64>)> = HashMap::new();
-    let mut radial_cache: HashMap<(Pair, Pair, usize), f64> = HashMap::new();
-    let mut couplings = Couplings::new()?;
-    let mut data = vec![Complex64::new(0., 0.); n * n * n * n];
+    let mut pair_cache: HashMap<Pair, (Vec<R>, Vec<R>)> = HashMap::new();
+    let mut radial_cache: HashMap<(Pair, Pair, usize), R> = HashMap::new();
+    let mut couplings = Couplings::<R>::new()?;
+    let mut data = vec![Complex::new(R::ZERO, R::ZERO); n * n * n * n];
     let real = projectors.iter().all(|p| p.real);
 
     let pair_key =
@@ -328,13 +348,13 @@ pub fn one_center_tensor(
             for ic in 0..n {
                 for id in 0..n {
                     let (c, d) = (&projectors[ic], &projectors[id]);
-                    let mut total = Complex64::new(0., 0.);
+                    let mut total = Complex::new(R::ZERO, R::ZERO);
                     for l in multipole_range(c.l, d.l) {
                         if !levels_ab.contains(&l) {
                             continue;
                         }
                         let factor = couplings.angular(l, a, b, c, d);
-                        if factor.norm() == 0. {
+                        if factor.re.hyp(factor.im) == R::ZERO {
                             continue;
                         }
                         let key = (pair_key(a, b, l), pair_key(c, d, l), l);
@@ -355,9 +375,11 @@ pub fn one_center_tensor(
                                     .map(|i| ps_p[p.index][i] * ps_q[q.index][i])
                                     .collect::<Vec<_>>();
                                 let power = (l + 2) as i32;
-                                let moment: f64 = (0..points)
-                                    .map(|i| simpson_w[i] * (ae[i] - ps[i]) * r[i].powi(power))
-                                    .sum();
+                                // The sum starts from negative zero, as a float iterator's does.
+                                let mut moment = -R::ZERO;
+                                for i in 0..points {
+                                    moment += simpson_w[i] * (ae[i] - ps[i]) * r[i].powi(power);
+                                }
                                 let shape = shape_function(r, r_g, l)?;
                                 let compensated = (0..points)
                                     .map(|i| ps[i] + moment * shape[i])
@@ -374,17 +396,17 @@ pub fn one_center_tensor(
                                     .binary_search(&l)
                                     .map_err(|_| invalid("missing long-range multipole level"))?;
                                 let kernel = &kernels[level];
-                                let form = |left: &[f64], right: &[f64]| -> f64 {
-                                    (0..points)
-                                        .map(|i| {
-                                            let row = &kernel[i * points..(i + 1) * points];
-                                            left[i]
-                                                * weights[i]
-                                                * (0..points)
-                                                    .map(|j| row[j] * right[j] * weights[j])
-                                                    .sum::<f64>()
-                                        })
-                                        .sum()
+                                let form = |left: &[R], right: &[R]| -> R {
+                                    let mut outer = -R::ZERO;
+                                    for i in 0..points {
+                                        let row = &kernel[i * points..(i + 1) * points];
+                                        let mut inner = -R::ZERO;
+                                        for j in 0..points {
+                                            inner += row[j] * right[j] * weights[j];
+                                        }
+                                        outer += left[i] * weights[i] * inner;
+                                    }
+                                    outer
                                 };
                                 value -= form(ae_ab, ae_cd) - form(ps_ab, ps_cd);
                             }
@@ -405,6 +427,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::onecenter_radial::radial_coulomb;
     use mandacaru_math::{harmonics::real_transform, spline::simpson};
+    use num_complex::Complex64;
 
     /// The cutoff of every synthetic channel and the compensation radius of its sphere.
     pub(crate) const R_CUT: f64 = 1.5;
@@ -532,7 +555,7 @@ pub(crate) mod tests {
     /// `conj(U)` on those two.
     #[test]
     fn the_real_coupling_is_the_complex_one_transformed() {
-        let mut couplings = Couplings::new().unwrap();
+        let mut couplings = Couplings::<f64>::new().unwrap();
         let s = Projector {
             l: 0,
             m: 0,

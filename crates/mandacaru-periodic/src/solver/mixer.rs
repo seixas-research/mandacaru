@@ -1,6 +1,7 @@
 use super::scalar::Scf;
 use super::*;
 use mandacaru_math::pulay::pulay_weights;
+use mandacaru_math::Real;
 use num_complex::Complex32 as C32;
 
 pub(super) fn pack<R: Scf>(
@@ -76,7 +77,7 @@ pub(super) fn unpack<R: Scf>(
 /// restarting mixer drops its history ([`Crystal::solve_with`]): 4 is a doubling of the norm.
 /// Measured on the flipped-moment Ni triangle with U (`periodic_magnetic_symmetry`): a doubling
 /// converges the stalled run in 116 iterations, tripling it in 189, and 1.4 times not within 200.
-pub(super) const MIXER_RESTART: f64 = 4.;
+pub(crate) const MIXER_RESTART: f64 = 4.;
 
 pub(super) struct Mixer<R: PeriodicReal = f64> {
     pub(super) history: Vec<(StoredMatrix<R>, StoredMatrix<R>)>,
@@ -238,7 +239,7 @@ where
 /// residual alone are admissible, so the minimum cannot exceed `min_i B_ii`, and a solve that
 /// returns more (beyond the relative `margin`, the rounding of the equality case) did not
 /// minimize anything. The molecular driver asks the same of its solve, from the stored matrices.
-fn minimizes<R: Scf>(gram: &DMatrix<R>, w: &[R], margin: R) -> bool {
+pub(crate) fn minimizes<R: Real>(gram: &DMatrix<R>, w: &[R], margin: R) -> bool {
     let n = w.len();
     let combined =
         running_sum((0..n).map(|i| w[i] * running_sum((0..n).map(|j| gram[(i, j)] * w[j]))));

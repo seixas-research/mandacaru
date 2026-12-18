@@ -7,6 +7,11 @@ from functools import cached_property
 from . import _native
 
 
+def _raw_view(key, default=None, doc=None):
+    """A read-only property: ``key`` of the native result, or ``default``."""
+    return property(lambda self: self._raw.get(key, default), doc=doc)
+
+
 class CalculationResult:
     def __init__(
         self,
@@ -221,9 +226,7 @@ class CalculationResult:
     def operators(self):
         return list(self._raw.get("operators", []))
 
-    @property
-    def optimizer_steps(self):
-        return self._raw.get("optimizer_steps", 0)
+    optimizer_steps = _raw_view("optimizer_steps", 0)
 
     @property
     def num_evaluations(self):
@@ -274,13 +277,9 @@ class CalculationResult:
     def acceptance_by_move(self):
         return {name: tuple(counts) for name, counts in self._raw.get("acceptance_by_move", {}).items()}
 
-    @property
-    def num_architectures(self):
-        return self._raw.get("num_architectures", 0)
+    num_architectures = _raw_view("num_architectures", 0)
 
-    @property
-    def num_screenings(self):
-        return self._raw.get("num_screenings", 0)
+    num_screenings = _raw_view("num_screenings", 0)
 
     @property
     def replica_swaps(self):
@@ -411,6 +410,8 @@ class CalculationResult:
             if self._problem is None
             else self._problem.n_spatial_orbitals
         )
+
+    embedding = _raw_view("embedding", doc="The diagnostics of a projection-based embedding run (partition, electron counts and spin of each side, orthogonality residual, energies), or None.")
 
     @property
     def timings(self):

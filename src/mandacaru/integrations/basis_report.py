@@ -77,6 +77,13 @@ def _dataset_fields(driver, species, fields):
     # The one-center terms differ by method (guide/pseudopotentials.md).
     terms = ("the dataset's frozen one-center Hartree and exchange-correlation terms" if driver.method == "dft"
              else "the exact one-center Coulomb tensor and the frozen core's exchange")
+    # A meta-GGA the datasets were not generated with re-evaluates their exchange-correlation
+    # spheres itself (the engine's `meta_sphere`): the log says whose terms ran.
+    meta = next((f["name"] for f in _native.functional_table()
+                 if f["name"] == getattr(driver, "xc", None) and f["meta"]), None)
+    if driver.method == "dft" and meta is not None:
+        terms = (f"the dataset's frozen one-center Hartree terms; the one-center "
+                 f"exchange-correlation is evaluated for {meta}")
     fields["dataset_xc"] = f"{', '.join(functionals)} (atomic reference; {terms})"
     sources = [str(getattr(species[s], "source", IN_MEMORY)) for s in species]
     folders = list(dict.fromkeys(os.path.dirname(source) for source in sources
@@ -216,3 +223,4 @@ def basis_report(driver, geometry):
     # The one owner of the storage precision: no other block repeats it.
     fields["precision"] = driver._precision
     return fields, tables
+

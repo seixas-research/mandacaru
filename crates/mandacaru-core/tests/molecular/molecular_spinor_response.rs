@@ -187,14 +187,22 @@ fn a_spinor_hubbard_reference_has_the_restricted_excited_state_forces() {
     use mandacaru_molecular::excitations::{excited_state, gradient::seams};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let (base, electrons) = copper_hydride_on(&ctx, Some(("dudarev", 20., 0.)), 0.7, &[0, 2]);
-        let spinor = spinor_state(&base, "lda", electrons);
+        // The grid and the SCF tolerance are the loosest that keep the spheres' exact terms (a
+        // sphere evaluation costs more than a grid one) inside the test's time limit: the
+        // identity of the two routes does not depend on either.
+        let (base, electrons) = copper_hydride_on(&ctx, Some(("dudarev", 20., 0.)), 0.9, &[0, 2]);
+        let loose = ScfOptions {
+            tolerance: 1e-9,
+            ..options()
+        };
+        let spinor = base.spinor_kohn_sham("lda", electrons, &loose).unwrap();
+        assert!(spinor.converged);
         let restricted = base
-            .kohn_sham("lda", [electrons / 2; 2], false, &options())
+            .kohn_sham("lda", [electrons / 2; 2], false, &loose)
             .unwrap();
         assert!(restricted.converged);
         let spinors =
-            excitations(&base, &spinor, &request(None, Approximation::Casida, 5)).unwrap();
+            excitations(&base, &spinor, &request(None, Approximation::Casida, 3)).unwrap();
         let found = &spinors.energies;
         let triplet = request(Some(Spin::Triplet), Approximation::Casida, 2);
         let roots = excitations(&base, &restricted, &triplet).unwrap().energies;

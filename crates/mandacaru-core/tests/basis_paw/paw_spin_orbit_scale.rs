@@ -47,6 +47,8 @@ fn engine(
                 dirac: 1e-3,
                 width: 0.02,
                 fractional: false,
+                wide: false,
+                recorded: None,
             })
             .collect())
     }
@@ -104,6 +106,8 @@ fn a_shell_the_atom_does_not_show_keeps_its_coupling() {
                 dirac: 1e-3,
                 width: 0.02,
                 fractional: false,
+                wide: false,
+                recorded: None,
             })
             .collect())
     })
@@ -118,7 +122,7 @@ fn a_shell_the_atom_does_not_show_keeps_its_coupling() {
 }
 
 fn level(energy: f64, occupation: f64) -> Level {
-    Level { energy, occupation }
+    Level::unlabeled(energy, occupation)
 }
 
 #[test]
@@ -183,6 +187,8 @@ fn sluggish<'a>(
                 dirac: 1e-3,
                 width: 0.02,
                 fractional: l >= 2,
+                wide: false,
+                recorded: None,
             })
             .collect())
     }
@@ -220,6 +226,8 @@ fn an_open_d_shell_that_does_not_move_is_given_up_with_its_coupling_as_built() {
             dirac: 1e-3,
             width: 0.02,
             fractional: true,
+            wide: false,
+            recorded: None,
         }])
     })
     .unwrap();
@@ -241,6 +249,8 @@ fn an_open_d_shell_that_does_not_move_is_given_up_with_its_coupling_as_built() {
             dirac: 1e-3,
             width: 0.02,
             fractional: false,
+            wide: false,
+            recorded: None,
         }])
     })
     .unwrap_err();
@@ -266,6 +276,8 @@ fn an_open_shell_that_was_only_measured_at_another_width_is_given_up_without_a_f
             dirac: 1e-3,
             width: 0.02,
             fractional,
+            wide: false,
+            recorded: None,
         };
         match (round, width) {
             (0, _) => Ok(vec![shell(1, 0.96, false), shell(2, 1.0, true)]),

@@ -189,10 +189,9 @@ class Logger:
         """Write the ``[BASIS]`` block: the single-particle basis that ran."""
         self._emit(*_R.fields_and_tables("BASIS", fields, tables))
 
-    def write_active_space(self, fields: dict,
-                           tables: dict | None = None) -> None:
-        """Write the ``[ACTIVE SPACE]`` block: how the register was reduced."""
-        self._emit(*_R.fields_and_tables("ACTIVE SPACE", fields, tables))
+    def write_tabled(self, section: str, fields: dict, tables: dict | None = None) -> None:
+        """Write a ``[SECTION]`` of ``KEY: value`` lines followed by its tables (``ACTIVE SPACE``, ``EMBEDDING``)."""
+        self._emit(*_R.fields_and_tables(section, fields, tables))
 
     def write_electrons(self, fields: dict) -> None:
         """Write the ``[ELECTRONS]`` block: how the electronic problem was posed."""

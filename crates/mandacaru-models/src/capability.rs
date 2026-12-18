@@ -29,6 +29,11 @@ pub enum Feature {
     MbdUnparametrized,
     /// The relativistic exchange correction on a functional other than LDA or PBE.
     RelativisticExchange,
+    /// The plane-wave basis (`basis={"name": "planewave"}`) on a functional it has no
+    /// Hamiltonian for.
+    PlaneWaves,
+    /// The plane-wave ground state with a solvent or an electric field.
+    PlaneWavesTerms,
 }
 
 /// The system a refusal applies to.
@@ -150,6 +155,20 @@ pub const REFUSALS: &[Refusal] = &[
         Invalid,
         "relativistic exchange is defined for lda, pbe, and r2scan",
     ),
+    row(
+        PlaneWaves,
+        System::Crystal,
+        Options,
+        Unsupported,
+        "the plane-wave basis is built for lda, pbe, r2scan, hse06 and their rvv10 forms, not {xc:?}",
+    ),
+    row(
+        PlaneWavesTerms,
+        System::Crystal,
+        Options,
+        Unsupported,
+        "the plane-wave ground state is not built for a solvent or a field",
+    ),
 ];
 
 /// The census cell of `feature` on `system` for `property`.
@@ -185,6 +204,8 @@ impl Feature {
             MbdWithRvv10 => "vdw='mbd' with an rvv10 functional",
             MbdUnparametrized => "vdw='mbd' with a functional without beta",
             RelativisticExchange => "relativistic exchange beyond lda, pbe, and r2scan",
+            PlaneWaves => "plane-wave basis with a functional beyond lda, pbe, r2scan, hse06 and their rvv10 forms",
+            PlaneWavesTerms => "plane-wave basis with a solvent or a field",
         }
     }
 }
@@ -242,6 +263,8 @@ keyed!(Feature {
     MbdWithRvv10 => "mbd_with_rvv10",
     MbdUnparametrized => "mbd_unparametrized",
     RelativisticExchange => "relativistic_exchange",
+    PlaneWaves => "plane_waves",
+    PlaneWavesTerms => "plane_waves_terms",
 });
 keyed!(System {
     System::Molecule => "molecule",
@@ -289,6 +312,17 @@ mod tests {
         assert!(!refused(Mbd, System::Crystal, Stress));
         assert!(refused(MbdWithRvv10, System::Crystal, Options));
         assert!(refused(MbdUnparametrized, System::Any, Energy));
+        assert!(refused(PlaneWaves, System::Crystal, Options));
+        assert!(!refused(PlaneWaves, System::Crystal, Energy));
+        let refusal = check(PlaneWavesTerms, System::Crystal, Options, "lda").unwrap_err();
+        assert!(matches!(refusal, Error::Unsupported(_)));
+        assert!(refusal
+            .to_string()
+            .starts_with("the plane-wave ground state is not built for"));
+        check(PlaneWaves, System::Crystal, Energy, "lda").unwrap();
+        let plane_waves = check(PlaneWaves, System::Crystal, Options, "pbe0").unwrap_err();
+        assert!(matches!(plane_waves, Error::Unsupported(_)));
+        assert!(plane_waves.to_string().contains("\"pbe0\""));
         assert!(!refused(Rvv10, System::Molecule, RealTime));
         assert!(!refused(Rvv10, System::Crystal, RealTime));
         check(Hybrid, System::Crystal, RealTime, "hse06").unwrap();

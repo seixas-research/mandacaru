@@ -35,6 +35,7 @@ mod packed;
 mod properties;
 pub(crate) mod response;
 mod restricted;
+mod sphere_kernel;
 pub mod spinor;
 mod two_body;
 mod unrestricted;

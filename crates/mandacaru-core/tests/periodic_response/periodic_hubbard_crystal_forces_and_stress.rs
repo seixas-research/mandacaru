@@ -45,8 +45,9 @@ fn dummy_shell(u: f64) -> Shell {
 fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
     let mut data = Data::load("lih");
 
-    // 1. Inactive/None hubbard hook returns None
-    assert!(data.crystal.hubbard_hook().is_none());
+    // 1. The projector-operator hook of a crystal with no +U is the sphere terms' (the crystal
+    //    carries its setup block, so the exact sphere Hartree and exchange-correlation apply).
+    assert!(data.crystal.hubbard_hook().is_some());
     scope::forces(&data.crystal).expect("plain crystal is differentiated");
     scope::stress(&data.crystal).expect("plain crystal stress is differentiated");
 
@@ -57,7 +58,7 @@ fn hubbard_crystal_forces_and_stress_refusals_and_acceptance() {
         shells: vec![dummy_shell(0.)],
     });
     assert!(!data.crystal.hubbard.as_ref().unwrap().is_active());
-    assert!(data.crystal.hubbard_hook().is_none());
+    assert!(data.crystal.hubbard_hook().is_some());
     scope::forces(&data.crystal).expect("inactive hubbard crystal is differentiated");
     scope::stress(&data.crystal).expect("inactive hubbard crystal stress is differentiated");
 
@@ -619,6 +620,10 @@ enum Check {
 const STRESS_AND_FORCE: [Check; 2] = [Check::Stress, Check::Force];
 const STRESS_FORCE_AND_FD: [Check; 3] = [Check::Stress, Check::Force, Check::ForceFd];
 
+/// The functionals whose Liechtenstein CuH test is a one-point, coarse-grid, loose-tolerance wiring check
+/// (the two most expensive ones).
+const SANITY_FUNCTIONALS: [&str; 2] = ["r2scan+rvv10", "hse06"];
+
 fn check_liechtenstein_functionals(
     functionals: &[&str],
     checks: &[Check],
@@ -630,17 +635,27 @@ fn check_liechtenstein_functionals(
     hub_spec: &str,
 ) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let opts = SolverOptions {
-        tolerance: 1e-10,
-        density_tolerance: 1e-8,
-        width: 0.01,
-        max_iterations: 300,
-        ..SolverOptions::default()
-    };
     let lattice = skew_cuh_lattice();
     let fractional = [[0.15, 0.18, 0.20], [0.51, 0.22, 0.23]];
 
     for &functional in functionals {
+        let opts = if SANITY_FUNCTIONALS.contains(&functional) {
+            SolverOptions {
+                tolerance: 1e-8,
+                density_tolerance: 1e-6,
+                width: 0.01,
+                max_iterations: 300,
+                ..SolverOptions::default()
+            }
+        } else {
+            SolverOptions {
+                tolerance: 1e-10,
+                density_tolerance: 1e-8,
+                width: 0.01,
+                max_iterations: 300,
+                ..SolverOptions::default()
+            }
+        };
         let (mut input, datasets) = dim_setup_input(
             &ctx,
             library,
@@ -655,6 +670,17 @@ fn check_liechtenstein_functionals(
             Some(hub_spec),
         );
         input.functional = functional.into();
+        if SANITY_FUNCTIONALS.contains(&functional) {
+            // The meta-GGA with nonlocal correlation costs the sum of `r2scan` and `pbe+rvv10`
+            // (35 s and 37 s on the two k-points, 2026-12-17), the spinor hybrid more than its 90 s. The cell is non-magnetic, so the
+            // time-reversed partner of the one point has the same density, energy and stress, and
+            // the one point of weight one is the same model at half the cost.
+            input.kpoints_frac = vec![[0.25, 0., 0.]];
+            input.weights = vec![1.];
+            // A wiring check of the derivatives (finite, symmetric, summing to zero), not a
+            // converged number: the grid and the SCF tolerances are those of a sanity run.
+            input.grid_shape = [18, 18, 18];
+        }
         // The analytic derivative and the difference are those of one model, whatever its basis; a
         // basis confined by 1 eV is shorter than the default of 0.1 eV, and every setup of the
         // reconverged states (the cost of a small cell) grows with the images that reach a sphere.
@@ -702,9 +728,12 @@ fn check_liechtenstein_functionals(
             }
             assert!(scale > 1e-2, "{functional}: a trivial stress {scale:e}");
             // Measured 2026-12-08 on all eight tests: the asymmetry is 1.45e-8 to 1.52e-8 of
-            // entries up to 0.13 (the free-energy derivative in Ha); the gate is 13 times the largest.
+            // entries up to 0.13 (the free-energy derivative in Ha) with the linearized sphere
+            // terms. The exact sphere xc of the two PBE tests (angular rule of degree 17, whose
+            // potential is good to 2e-7, `SPHERE_DEGREE`) leaves 5.7e-7 to 5.9e-7: the rule's own
+            // rotational error. The gate is 3.4 times the largest.
             assert!(
-                asymmetry < 2e-7,
+                asymmetry < 2e-6,
                 "Liechtenstein CuH {functional} (spinor={spinor}, spin={spin}) stress asymmetry {asymmetry:.3e} of {scale:.3e}"
             );
         }

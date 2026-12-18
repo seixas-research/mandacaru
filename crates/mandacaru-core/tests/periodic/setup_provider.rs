@@ -136,6 +136,7 @@ fn the_explicit_pieces_are_the_lattice_sum_derivatives_of_the_setup() {
         potentials: &w.fx.potentials,
         cores: &cores,
         dense_cutoff: mandacaru_periodic::setup::shapes::COMPENSATION_CUTOFF,
+        truncation: None,
     };
     let provider = SetupDerivatives::new(&ctx, inputs, w.layout(), w.operators()).unwrap();
     let n = w.fx.grid.index.points();
@@ -247,6 +248,7 @@ fn an_inconsistent_layout_is_refused() {
             potentials: &w.fx.potentials,
             cores: &cores,
             dense_cutoff: mandacaru_periodic::setup::shapes::COMPENSATION_CUTOFF,
+            truncation: None,
         };
         SetupDerivatives::new(&ctx, inputs, layout, operators)
     };

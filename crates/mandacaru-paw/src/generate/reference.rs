@@ -13,7 +13,7 @@ use super::{
     shells::Shells,
     tables_elements::{
         CUTOFF_GRID_FRACTION, FROZEN_SCATTERING_ENERGY, REFERENCE_MAX_ITERATIONS, REFERENCE_MIXING,
-        REFERENCE_TOLERANCE,
+        REFERENCE_RETRY_MIXINGS, REFERENCE_TOLERANCE,
     },
 };
 use crate::{
@@ -22,8 +22,8 @@ use crate::{
 };
 use mandacaru_math::{sha256::Hasher, Context, Result};
 use mandacaru_models::{
-    atom, atom::Atom, atom::AtomModel, atom::AtomOptions, relativity::solve_radial,
-    relativity::Treatment, selection::relaxed_configuration,
+    atom, atom::Atom, atom::AtomModel, atom::AtomOptions, numerov::bound_level,
+    relativity::solve_radial, relativity::Treatment, selection::relaxed_configuration,
 };
 use std::{collections::BTreeMap, path::Path};
 
@@ -42,7 +42,7 @@ type Occupations = Vec<(usize, usize, f64)>;
 /// The equation the all-electron waves of `recipe` obey. A Dirac dataset is the
 /// scalar-relativistic construction plus the j-resolved spin-orbit term, so its channel waves
 /// obey the scalar (j-averaged) equation; the two `j` branches have their own, [`branch_equation`].
-pub fn equation(recipe: &Recipe) -> Equation {
+pub fn equation<'a>(recipe: &Recipe, atom: &'a Atom) -> Equation<'a> {
     Equation {
         treatment: match recipe.relativity {
             Treatment::Dirac => Treatment::Scalar,
@@ -50,22 +50,24 @@ pub fn equation(recipe: &Recipe) -> Equation {
         },
         kappa: None,
         z: recipe.atomic_number as f64,
+        screening: atom.mapped_screening(),
     }
 }
 
 /// The Dirac equation of the branch `kappa` of a channel.
-pub fn branch_equation(recipe: &Recipe, kappa: i32) -> Equation {
+pub fn branch_equation<'a>(recipe: &Recipe, atom: &'a Atom, kappa: i32) -> Equation<'a> {
     Equation {
         treatment: Treatment::Dirac,
         kappa: Some(kappa),
         z: recipe.atomic_number as f64,
+        screening: atom.mapped_screening(),
     }
 }
 
 /// Deterministic content-addressed SHA-256 key for caching a [`Recipe`]'s reference atom solve.
 pub fn reference_atom_cache_key(recipe: &Recipe) -> String {
     let mut hasher = Hasher::new();
-    hasher.update(b"mandacaru-atom-cache-v1\0");
+    hasher.update(b"mandacaru-atom-cache-v2\0");
     hasher.update(&u64::from(recipe.atomic_number).to_le_bytes());
     hasher.update(&(recipe.functional.len() as u64).to_le_bytes());
     hasher.update(recipe.functional.as_bytes());
@@ -77,7 +79,6 @@ pub fn reference_atom_cache_key(recipe: &Recipe) -> String {
     hasher.update(&(REFERENCE_MAX_ITERATIONS as u64).to_le_bytes());
     hasher.update(&REFERENCE_TOLERANCE.to_bits().to_le_bytes());
     hasher.update(&REFERENCE_MIXING.to_bits().to_le_bytes());
-    hasher.update(&(atom::POLISH_ROUNDS as u64).to_le_bytes());
     hasher.update(&(recipe.reference_configuration.len() as u64).to_le_bytes());
     for &((n, l), q) in &recipe.reference_configuration {
         hasher.update(&(n as u64).to_le_bytes());
@@ -85,6 +86,30 @@ pub fn reference_atom_cache_key(recipe: &Recipe) -> String {
         hasher.update(&q.to_bits().to_le_bytes());
     }
     hasher.finish()
+}
+
+/// The atom `solve` gives at the mixing `first`, or, when that does not converge, at the first of
+/// `retries` that does (the first atom when none does). Two near-degenerate open shells
+/// (protactinium PBE, 5f^2 6d^1: 5f at -0.092 Ha, 6d at -0.088) slosh charge between them at the
+/// generator's mixing and never settle in 600 iterations; a smaller step converges the same atom in
+/// 88 (energy within 1.4e-6 Ha of the last iterate). An atom that converged at `first` is returned
+/// as it was, bit for bit.
+pub fn solve_with_retries(
+    first: f64,
+    retries: &[f64],
+    solve: impl Fn(f64) -> Result<Atom>,
+) -> Result<Atom> {
+    let atom = solve(first)?;
+    if atom.converged {
+        return Ok(atom);
+    }
+    for &mixing in retries {
+        let retry = solve(mixing)?;
+        if retry.converged {
+            return Ok(retry);
+        }
+    }
+    Ok(atom)
 }
 
 fn solve_reference_uncached(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
@@ -112,29 +137,31 @@ fn solve_reference_uncached(ctx: &Context, recipe: &Recipe) -> Result<Atom> {
         occupations.retain(|s| s.2 > 0.);
         Some(occupations)
     };
-    atom::solve_model(
-        ctx,
-        z,
-        &AtomOptions {
-            points: recipe.points,
-            r_max: recipe.r_max,
-            max_iterations: REFERENCE_MAX_ITERATIONS,
-            tolerance: REFERENCE_TOLERANCE,
-            mixing: REFERENCE_MIXING,
-        },
-        &AtomModel {
-            functional: recipe.functional.clone(),
-            relativity: recipe.relativity,
-            polish: atom::POLISH_ROUNDS,
-            // The PAW partial waves are the scalar (j-averaged) ones of the spherical reference
-            // configuration: its Dirac atom shares an open subshell in proportion to 2j + 1, not
-            // j by j, or its effective potential (the dataset's local potential) carries the
-            // Hartree potential of the difference of the two densities out to 20 Bohr.
-            j_shares: mandacaru_models::configuration::JShares::Proportional,
-        },
-        configuration.as_deref(),
-        None,
-    )
+    let solve = |mixing: f64| {
+        atom::solve_model(
+            ctx,
+            z,
+            &AtomOptions {
+                points: recipe.points,
+                r_max: recipe.r_max,
+                max_iterations: REFERENCE_MAX_ITERATIONS,
+                tolerance: REFERENCE_TOLERANCE,
+                mixing,
+            },
+            &AtomModel {
+                functional: recipe.functional.clone(),
+                relativity: recipe.relativity,
+                // The PAW partial waves are the scalar (j-averaged) ones of the spherical reference
+                // configuration: its Dirac atom shares an open subshell in proportion to 2j + 1, not
+                // j by j, or its effective potential (the dataset's local potential) carries the
+                // Hartree potential of the difference of the two densities out to 20 Bohr.
+                j_shares: mandacaru_models::configuration::JShares::Proportional,
+            },
+            configuration.as_deref(),
+            None,
+        )
+    };
+    solve_with_retries(REFERENCE_MIXING, REFERENCE_RETRY_MIXINGS, solve)
 }
 
 /// Solve the reference atom of `recipe`, optionally reading/writing a content-keyed binary cache
@@ -145,7 +172,12 @@ pub fn solve_reference_cached(
     cache_dir: Option<&Path>,
 ) -> Result<Atom> {
     recipe.validate()?;
-    let Some(dir) = cache_dir else {
+    // The cache holds the local effective potential and the orbitals; a meta-GGA atom also has
+    // the kinetic-energy density and its operator, which the cache does not carry.
+    let meta = mandacaru_models::xc::semilocal_atomic(&recipe.functional)
+        .map(mandacaru_models::Semilocal::meta)
+        .unwrap_or(false);
+    let Some(dir) = cache_dir.filter(|_| !meta) else {
         return solve_reference_uncached(ctx, recipe);
     };
     let key = reference_atom_cache_key(recipe);
@@ -301,7 +333,7 @@ pub fn reference_waves(
     extra_l: usize,
     extra_energy: Option<f64>,
 ) -> Result<(BTreeMap<usize, ChannelReference>, Vec<String>)> {
-    let eq = equation(recipe);
+    let eq = equation(recipe, atom);
     reference_waves_with(
         ctx,
         recipe,
@@ -330,14 +362,14 @@ fn bound_guess(atom: &Atom, at: usize, n: usize, l: usize, eq: &Equation) -> f64
 
 /// [`reference_waves`] with the radial equation of each channel chosen by `equations(l)`: the
 /// scalar one for the channels of the dataset, a Dirac branch for the spin-orbit construction.
-pub fn reference_waves_with(
+pub fn reference_waves_with<'e>(
     ctx: &Context,
     recipe: &Recipe,
     atom: &Atom,
     shells: &Shells,
     table: &BTreeMap<usize, f64>,
     (extra_l, extra_energy): (usize, Option<f64>),
-    equations: &dyn Fn(usize) -> Equation,
+    equations: &dyn Fn(usize) -> Equation<'e>,
 ) -> Result<(BTreeMap<usize, ChannelReference>, Vec<String>)> {
     let r = atom.r.as_slice();
     let v_ae = atom.effective.as_slice();
@@ -464,7 +496,7 @@ pub fn reference_waves_with(
             },
         );
     }
-    if extra_l > 0 {
+    if extra_l > 0 || !recipe.empty_channels.is_empty() {
         let highest = *channels
             .keys()
             .next_back()
@@ -475,11 +507,26 @@ pub fn reference_waves_with(
                 .flat_map(|c| c.states.iter().map(|s| s.energy))
                 .fold(f64::NEG_INFINITY, f64::max)
         });
-        let widest = channels
-            .values()
-            .map(|c| c.r_cut)
-            .fold(f64::NEG_INFINITY, f64::max);
-        for l in highest + 1..=highest + extra_l {
+        let widest = recipe.empty_radius.map_or_else(
+            || {
+                channels
+                    .values()
+                    .map(|c| c.r_cut)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            },
+            |radius| snap(r, radius),
+        );
+        // The channels above the valence ones, then the ones the recipe names below them.
+        let empty: Vec<usize> = (highest + 1..=highest + extra_l)
+            .chain(
+                recipe
+                    .empty_channels
+                    .iter()
+                    .copied()
+                    .filter(|l| !channels.contains_key(l)),
+            )
+            .collect();
+        for l in empty {
             let energies = vec![anchor, anchor + recipe.energy_offset];
             let mut waves = Vec::with_capacity(2 * n_points);
             for &energy in &energies {
@@ -494,13 +541,15 @@ pub fn reference_waves_with(
                 )?);
             }
             let mut energies = energies;
-            add_third(
-                ctx,
-                recipe,
-                (r, v_ae, equations),
-                (l, widest),
-                (&mut energies, &mut waves),
-            )?;
+            if !recipe.third_valence_only {
+                add_third(
+                    ctx,
+                    recipe,
+                    (r, v_ae, equations),
+                    (l, widest),
+                    (&mut energies, &mut waves),
+                )?;
+            }
             channels.insert(
                 l,
                 ChannelReference {
@@ -523,10 +572,10 @@ pub fn reference_waves_with(
 /// The recipe's third reference of channel `l`: an unbound scattering wave at
 /// `recipe.third_reference`, appended to the references the channel has, when that energy lies
 /// above all of them.
-fn add_third(
+fn add_third<'e>(
     ctx: &Context,
     recipe: &Recipe,
-    (r, v_ae, equations): (&[f64], &[f64], &dyn Fn(usize) -> Equation),
+    (r, v_ae, equations): (&[f64], &[f64], &dyn Fn(usize) -> Equation<'e>),
     (l, radius): (usize, f64),
     (energies, waves): (&mut Vec<f64>, &mut Vec<f64>),
 ) -> Result<()> {
@@ -553,25 +602,39 @@ fn add_third(
 pub const THIRD_REFERENCE_GAP: f64 = 0.25;
 
 /// The all-electron atom's lowest level of the empty angular momentum `l` above its `n_core`
-/// core shells of that `l` (lithium's 2p at -0.042 Ha), or `None` when `l` binds nothing.
+/// core shells of that `l` (lithium's 2p at -0.042 Ha), or `None` when `l` binds nothing. The
+/// level is that of the equation the references obey ([`equation`]): the atom's own
+/// scalar-relativistic operator for a relativistic recipe, the plain Schroedinger one otherwise.
 pub fn unoccupied_level(
     ctx: &Context,
+    recipe: &Recipe,
     atom: &Atom,
     l: usize,
     n_core: usize,
 ) -> Result<Option<f64>> {
-    let (_u, level) = solve_radial(
-        ctx,
-        atom.r.as_slice(),
-        atom.effective.as_slice(),
-        l,
-        n_core,
-        Treatment::None,
-        None,
-        0.,
-        None,
-        None,
-    )?;
+    let eq = equation(recipe, atom);
+    let level = if eq.treatment == Treatment::None {
+        solve_radial(
+            ctx,
+            atom.r.as_slice(),
+            atom.effective.as_slice(),
+            l,
+            n_core,
+            Treatment::None,
+            None,
+            0.,
+            None,
+            None,
+        )?
+        .1
+    } else {
+        bound_level(
+            ctx,
+            (atom.r.as_slice(), atom.effective.as_slice(), eq.screening),
+            (l, n_core, eq.z),
+            (eq.treatment, None),
+        )?
+    };
     Ok((level < 0.).then_some(level))
 }
 
@@ -598,7 +661,7 @@ pub fn anchors(
     let highest = shells.valence.iter().map(|s| s.0 .1).max().unwrap_or(0);
     let n_core = shells.core.iter().filter(|s| s.0 .1 == highest + 1).count();
     let mut out = vec![None];
-    if let Some(level) = unoccupied_level(ctx, atom, highest + 1, n_core)? {
+    if let Some(level) = unoccupied_level(ctx, recipe, atom, highest + 1, n_core)? {
         out.push(Some(level));
     }
     out.extend(

@@ -111,16 +111,17 @@ class TestHydrogen:
     def test_a_unitary_dataset_is_the_zero_deficit_family(self):
         pp = generate_upaw("H")
         assert pp.family == "upaw-lcao" and pp.norm_deficit == 0.0
-        # The charge of the scattering reference is not exactly zero (the frozen number of the
-        # generator this replaced: -7.639328441744e-05).
-        assert pp.channels[0].overlap_correction[1, 1] == pytest.approx(-7.639328441744e-05, abs=1e-12)
+        # The charge of the scattering reference is not exactly zero (-7.639328441744e-05 with
+        # the all-electron waves on the uniform grid; -7.64030003237437e-05 since they are
+        # solved on the grid and operator of the atom, a change of 1e-8).
+        assert pp.channels[0].overlap_correction[1, 1] == pytest.approx(-7.64030003237437e-05, abs=1e-12)
         assert abs(pp.channels[0].overlap_correction).max() < 1e-3
 
 
 class TestSearchModes:
-    """Oxygen with its local potential raised by ``-3 Ha`` binds an s ghost at -0.868 Ha."""
+    """Oxygen with its local potential raised by ``-3 Ha`` binds an s ghost at -0.872 Ha."""
 
-    GHOST = ("O: ghost state below the reference (l=0 -0.868 Ha) with local_shift fixed by the "
+    GHOST = ("O: ghost state below the reference (l=0 -0.872 Ha) with local_shift fixed by the "
              "caller.  Leave the cutoffs and the local potential to the generator, or pass "
              "ghosts='keep' to study it.")
 

@@ -578,12 +578,15 @@ fn evaluate_with<R: MolecularReal>(
         Some(frozen) => frozen,
         None => &XcTerm,
     };
-    let terms: [&dyn EnergyTerm<Molecule<'_, '_, R>>; 7] = [
+    let terms: [&dyn EnergyTerm<Molecule<'_, '_, R>>; 8] = [
         &HartreeTerm,
         xc,
         &OneBodyTerm,
         &LocalTerm,
         &hubbard,
+        &crate::sphere_terms::SphereTerm {
+            frozen: frozen_xc.and_then(|f| f.spheres.as_ref()),
+        },
         &ExchangeTerm,
         &ConstantTerm,
     ];
@@ -657,6 +660,8 @@ pub(crate) struct FrozenXc<R: MolecularReal = f64> {
     pub(crate) potentials: Buffer<R>,
     pub(crate) energy: R,
     pub(crate) valence: Buffer<R>,
+    /// The spheres' exchange-correlation frozen with it (their Hartree remainder stays dynamic).
+    pub(crate) spheres: Option<crate::sphere_terms::FrozenSpheres<R>>,
 }
 impl<R: MolecularReal> FrozenXc<R> {
     pub(crate) fn new(
@@ -665,10 +670,17 @@ impl<R: MolecularReal> FrozenXc<R> {
         name: &str,
     ) -> Result<Self> {
         let (_, fields, _, _) = response_with_parts(integrals, d, name)?;
+        let spheres = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+            .map(|spheres| spheres.freeze_xc(&integrals.context, name, d))
+            .transpose()?;
         Ok(Self {
             potentials: fields.terms.potentials,
             energy: fields.terms.energy,
             valence: fields.valence,
+            spheres,
         })
     }
 }
@@ -702,7 +714,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The Poisson solver of the Hartree term of a functional, in the scalar of the calculation
     /// (a screened hybrid's included).
     pub(super) fn hartree_solver(&self) -> Result<Hartree<R>> {
-        Hartree::isolated(self)
+        Hartree::for_grid(self)
     }
     /// The screened exact exchange of `name`, or `None` for a semilocal functional.
     /// On PAW-LCAO the pair integrals carry the compensation charges and the
@@ -766,7 +778,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let setup = self.paw_setup.as_ref().ok_or_else(|| {
             invalid("a screened hybrid needs the PAW setup that rebuilds its geometry; custom molecular corrections have none")
         })?;
-        let screened = setup.screened_exchange(self, omega)?;
+        let screened = setup.screened_exchange(self, omega, fraction)?;
         Ok(Some(Screening {
             eri: std::sync::Arc::new(super::integrals::Eri::Augmented {
                 m,
@@ -856,6 +868,16 @@ impl MolecularIntegrals {
     }
 }
 impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The spheres' exact remainders deferred until the guard drops or the SCF that holds it
+    /// releases them ([`Self::iterate_start`]): a cold start runs on the dataset's linearized
+    /// one-center terms until its density settles. `None` without spheres.
+    pub(crate) fn defer_sphere_terms(&self) -> Option<crate::sphere_terms::Deferral<'_>> {
+        self.corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+            .map(|s| s.defer())
+    }
+
     /// One start of a Kohn-Sham SCF, for any state shape: `start` are the coefficient matrices (one
     /// per spin channel, or one 2m x 2m for a spinor) holding `electrons` per channel, and `step`
     /// evaluates a density list to its Fock list and energy. Plain DIIS first; a start that does
@@ -874,6 +896,10 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// stationarity is taken on the totally symmetric part of the Fock matrices, and a state whose
     /// own density is not symmetric to the gate's tolerance does not converge (the rules of the
     /// Hartree-Fock loop, [`scf`]). With `None` nothing changes.
+    ///
+    /// A caller that holds the spheres' deferral ([`Self::defer_sphere_terms`]) gets them switched
+    /// on once the density residual falls below [`crate::sphere_terms::SPHERE_START_RESIDUAL`],
+    /// with a new mixer history; no run converges before it.
     pub(crate) fn iterate_start(
         &self,
         start: &[Matrix<R>],
@@ -913,6 +939,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 .collect()
         };
         let project = |d: Vec<Matrix<R>>| scf::DensityProjector::project_all(projector, d);
+        // A caller that deferred the spheres' remainders (a cold start, `defer_sphere_terms`) has
+        // them switched on here once the density has settled; a settled start has them from the
+        // first iteration.
+        let spheres = self.corrections.as_ref().and_then(|c| c.spheres.as_ref());
+        let deferred = spheres.is_some_and(|s| !s.is_live());
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mut c = start.to_vec();
         let (mut filled, mut entropy) = fill(start_levels, &c)?;
@@ -930,11 +961,18 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let mut previous_free: Option<R> = None;
             let mut mixer = Diis::<R>::new();
             let mut shift = R::ZERO;
+            let deferral = if deferred {
+                spheres.map(|s| s.defer())
+            } else {
+                None
+            };
+            let mut live = !deferred;
+            let mut just_switched = false;
             // The thresholds the run asks, met at what the stored samples resolve when they are
             // below it (nothing for float64 samples).
             let (resolved_residual, resolved_energy) = self.scf_resolution();
             let tolerance = R::constant(options.tolerance).larger(resolved_residual);
-            for iteration in 1..=options.max_iterations {
+            for _ in 1..=options.max_iterations {
                 let (f, energy) = step(&d)?;
                 let free = energy + entropy;
                 let gradient = scf::stationarity_in(projector, &f, &d);
@@ -971,6 +1009,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 // How far the orbitals' own density is from the group (zero without a projector).
                 let asymmetry = scf::DensityProjector::asymmetry(&raw, &next);
                 let residual = scf::DensityProjector::asymmetry(&d, &next);
+                // The first iteration with the remainders on moved the density far: the linearized
+                // state was not near the exact one, so the start begins again with them on.
+                if std::mem::take(&mut just_switched)
+                    && residual.report() > crate::sphere_terms::SPHERE_RESTART_RESIDUAL
+                {
+                    c = start.to_vec();
+                    (filled, entropy) = fill(start_levels, &c)?;
+                    d = project(density(&c, &filled));
+                    history = vec![];
+                    mixer = Diis::<R>::new();
+                    previous = None;
+                    previous_free = None;
+                    shift = R::ZERO;
+                    continue;
+                }
+                let iteration = history.len() + 1;
                 let delta = previous.map(|p| energy - p);
                 let delta_free = previous_free.map(|p| free - p);
                 history.push(Iteration {
@@ -989,8 +1043,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 d = next;
                 previous = Some(energy);
                 previous_free = Some(free);
+                // The terms enter at the density the SCF has reached, with a new history: the
+                // mixer's earlier steps and the energies describe a Hamiltonian without them.
+                if !live && residual.report() < crate::sphere_terms::SPHERE_START_RESIDUAL {
+                    if let Some(deferral) = &deferral {
+                        deferral.release();
+                    }
+                    live = true;
+                    just_switched = true;
+                    mixer = Diis::<R>::new();
+                    previous = None;
+                    previous_free = None;
+                    continue;
+                }
                 let energy_tolerance = R::constant(options.tolerance).larger(unresolved);
-                if delta.is_some_and(|de: R| de.mag() < energy_tolerance)
+                if live
+                    && delta.is_some_and(|de: R| de.mag() < energy_tolerance)
                     && delta_free.is_some_and(|df: R| df.mag() < energy_tolerance)
                     && residual < tolerance
                     && gradient < tolerance
@@ -1083,14 +1151,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 
     /// Evaluates the orthonormal-frame Kohn-Sham Fock matrices and total energy for densities `d`.
-    pub(crate) fn kohn_sham_fock(
-        &self,
-        functional: &str,
-        d: &[Matrix<R>],
-    ) -> Result<(Vec<Matrix<R>>, R)> {
+    pub fn kohn_sham_fock(&self, functional: &str, d: &[Matrix<R>]) -> Result<(Vec<Matrix<R>>, R)> {
         let m = self.m();
         if d.is_empty() || d.len() > 2 || d.iter().any(|d| d.shape() != (m, m)) {
             return Err(invalid("Kohn-Sham Fock needs one or two spin densities"));
+        }
+        if self.paw_supercell.is_some() {
+            return R::supercell_fock(self, functional, d);
         }
         let definition = mandacaru_models::functional(functional)?;
         let screened = self.screening(functional)?;
@@ -1249,6 +1316,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             )?;
             let h = self.kohn_sham_core();
             let channels = if unrestricted { 2 } else { 1 };
+            // A cold start (guesses included) runs on the linearized sphere terms until it
+            // settles; a warm start has the exact ones from the first iteration.
+            let cold = warm_start.is_none();
+            let _guesses = if cold {
+                self.defer_sphere_terms()
+            } else {
+                None
+            };
             let mut starts: Vec<(Vec<Matrix<R>>, Vec<Vec<R>>)> = match warm_start {
                 Some(pair) => vec![pair],
                 None => {
@@ -1352,6 +1427,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     let n_pts = self.grid.index.points();
                     let mut total_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
                     let mut hartree_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
+                    let _cold = if cold {
+                        self.defer_sphere_terms()
+                    } else {
+                        None
+                    };
                     let run = self.iterate_start(
                         &start,
                         &occupations,

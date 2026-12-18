@@ -18,6 +18,7 @@ use super::{
     invalid,
     onecenter::{Basis, Channel},
 };
+use crate::pseudize_tables::weighted_overlap;
 use mandacaru_math::{spline::simpson, Buffer, Context, Real, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -261,6 +262,40 @@ pub fn dataset_weights(
     let wave = |i: usize| channel.ae_waves[i].as_slice();
     let reference = reference_parts(&view, r, channel.occupations.data(), wave)?;
     weights_parts(ctx, &view, r, reference, basis, wave)
+}
+
+/// `G_ij = int_0^{r_c} R_i R_j r^2 dr`: the all-electron radial overlap of the partial waves of a
+/// channel inside its augmentation sphere (`r_c` the channel's cutoff radius, the same sphere
+/// `sphere_fraction` and `dataset_weights` integrate over). With the projections `c_i = <p_i|psi>`
+/// of a state on one `m` of the channel, `sum_ij conj(c_i) G_ij c_j` is the charge of the state
+/// inside the sphere in that channel. Borrows the dataset tables; the result is `waves x waves`.
+pub fn dataset_sphere_overlap(channel: &super::record::Channel, r: &[f64]) -> Result<DMatrix<f64>> {
+    let waves = channel.ae_waves.len();
+    let inside = r.partition_point(|x| *x <= channel.r_cut);
+    if waves == 0
+        || inside < 2
+        || channel
+            .ae_waves
+            .iter()
+            .any(|w| w.as_slice().len() != r.len())
+    {
+        return Err(invalid(
+            "PAW shell: the partial waves and the radial grid do not describe a sphere",
+        ));
+    }
+    let mut out = DMatrix::zeros(waves, waves);
+    for i in 0..waves {
+        for j in i..waves {
+            let value = weighted_overlap(
+                &r[..inside],
+                &channel.ae_waves[i].as_slice()[..inside],
+                &channel.ae_waves[j].as_slice()[..inside],
+            )?;
+            out[(i, j)] = value;
+            out[(j, i)] = value;
+        }
+    }
+    Ok(out)
 }
 
 /// Shell weights from separate wave vectors, vanderbilt matrix and occupations.

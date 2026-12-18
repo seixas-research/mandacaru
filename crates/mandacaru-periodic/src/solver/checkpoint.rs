@@ -40,11 +40,18 @@ pub(super) struct Plan<'a> {
     /// The identity a file of the first format carries (`MNDSCF01`): the system digest without its
     /// environment, and the digest of every option, the iteration limit included.
     first_format: [String; 3],
+    /// The entries of the sphere state the loop mixes (zero without the exact sphere terms): the
+    /// mixer vectors of a file are longer by this much, and the file holds the state itself.
+    sphere_len: usize,
+    /// Whether the sphere state of this run is in the dual projector layout (a float32 crystal in
+    /// a raw projector basis, [`crate::sphere_hartree::SphereHartree::is_dual`]). A file records
+    /// the layout of its state in the section `spl`; a file without it holds the raw layout.
+    sphere_dual: bool,
 }
 
 /// The digest of the crystal a file belongs to: the grid, every k-point, the electron count and
 /// the starting state. Shared by the loop checkpoint and the converged-state file.
-pub(super) fn system_digest<R: Real>(c: &Crystal<R>) -> String {
+pub(crate) fn system_digest<R: Real>(c: &Crystal<R>) -> String {
     digest_of(c, true)
 }
 
@@ -99,7 +106,7 @@ fn digest_of<R: Real>(c: &Crystal<R>, environment: bool) -> String {
 /// The digest of the PAW datasets a crystal was built from: the SHA-256 of every dataset file its
 /// setup recorded, in the order of the atoms; `"unrecorded"` for a crystal whose setup names no
 /// file (or no digest of one), which matches only another such crystal.
-pub(super) fn datasets_digest<R: Real>(c: &Crystal<R>) -> String {
+pub(crate) fn datasets_digest<R: Real>(c: &Crystal<R>) -> String {
     match &c.description {
         Some(d)
             if !d.datasets.is_empty()
@@ -119,7 +126,7 @@ pub(super) fn datasets_digest<R: Real>(c: &Crystal<R>) -> String {
 /// The options that decide which state an SCF converges to: the smearing and its width, the
 /// treatment of the exchange divergence and a fixed electron count. The mixing, the tolerances
 /// and the iteration limit steer the way to the state and are not in it.
-pub(super) fn physical_options(options: &Options) -> String {
+pub(crate) fn physical_options(options: &Options) -> String {
     format!(
         "{:?}|{:016x}|{:?}|{:?}",
         options.smearing,
@@ -138,17 +145,17 @@ fn feed(hash: &mut Hasher, values: &[f64]) {
 /// The words of the file are float64, the format of every checkpoint: a value of the scalar of the
 /// run is widened exactly on the way out (`Real::report`) and rounded back on the way in, where
 /// it is again the value it was (a float32 value has the same float32 after the round trip).
-fn flat<'a, R: Real + 'a>(values: impl Iterator<Item = &'a Complex<R>>) -> Vec<f64> {
+pub(crate) fn flat<'a, R: Real + 'a>(values: impl Iterator<Item = &'a Complex<R>>) -> Vec<f64> {
     values
         .flat_map(|z| [z.re.report(), z.im.report()])
         .collect()
 }
 
-fn reals<R: Real>(values: &[R]) -> Vec<f64> {
+pub(crate) fn reals<R: Real>(values: &[R]) -> Vec<f64> {
     values.iter().map(|v| v.report()).collect()
 }
 
-fn complex<R: Real>(values: &[f64]) -> Vec<Complex<R>> {
+pub(crate) fn complex<R: Real>(values: &[f64]) -> Vec<Complex<R>> {
     values
         .chunks_exact(2)
         .map(|pair| Complex::new(R::constant(pair[0]), R::constant(pair[1])))
@@ -192,6 +199,8 @@ impl<'a> Plan<'a> {
         schedule: &'a Schedule,
         features: Features,
         custom_start: bool,
+        sphere_len: usize,
+        sphere_dual: bool,
     ) -> Result<Self> {
         for (present, what) in [
             (features.spinor, "a spin-orbit crystal"),
@@ -223,6 +232,8 @@ impl<'a> Plan<'a> {
                 sha256(format!("{options:?}").as_bytes()),
             ],
             method,
+            sphere_len,
+            sphere_dual,
         })
     }
 
@@ -253,6 +264,7 @@ impl<'a> Plan<'a> {
         ranks: Ranks<'_>,
         iteration: usize,
         (rho, q, history, mixer): (&[R], &[Complex<R>], &[Iteration], &Mixer<R>),
+        sphere: &[Complex<R>],
         owned_tasks: &[usize],
         previous_y: &[Option<DMatrix<Complex<R>>>],
     ) -> Result<()>
@@ -285,7 +297,11 @@ impl<'a> Plan<'a> {
                 "the mixer's Gram matrix does not match its history",
             ));
         }
-        let sections = 5 + 2 * pairs + c.spins * nk;
+        let sections = 5
+            + 2 * pairs
+            + c.spins * nk
+            + usize::from(self.sphere_len > 0)
+            + usize::from(self.sphere_len > 0 && self.sphere_dual);
         let record: Vec<f64> = history
             .iter()
             .flat_map(|it| {
@@ -312,6 +328,13 @@ impl<'a> Plan<'a> {
             file.put("q", &flat(q.iter()))?;
             file.put("record", &record)?;
             file.put("gram", &gram)?;
+            if self.sphere_len > 0 {
+                file.put("sp", &flat(sphere.iter()))?;
+                if self.sphere_dual {
+                    // the layout of `sp` and of the sphere tail of the mixer vectors
+                    file.put("spl", &[1.])?;
+                }
+            }
             for (i, (input, residual)) in mixer.history.iter().enumerate() {
                 for (name, stored) in [("mx", input), ("mr", residual)] {
                     let vector = stored.matrix(ctx)?;
@@ -424,17 +447,43 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let gram = reader.get("gram")?;
-        let pairs = gram.first().map_or(0., |h| *h) as usize;
-        if gram.len() != 1 + pairs * pairs || pairs > options.history {
+        let stored_pairs = gram.first().map_or(0., |h| *h) as usize;
+        if gram.len() != 1 + stored_pairs * stored_pairs || stored_pairs > options.history {
             return Err(invalid(format!(
                 "{shown} holds a mixer history that does not fit this run's"
             )));
         }
+        // A file written before the sphere terms were part of the state holds no sphere state
+        // and mixer vectors without it: the sphere restarts at the reference atom and the mixer
+        // starts afresh (the density and the eigenvectors it holds are kept).
+        let sphere = if self.sphere_len > 0 && reader.has("sp") {
+            let values = reader.get("sp")?;
+            if values.len() != 2 * self.sphere_len {
+                return Err(invalid(format!(
+                    "{shown} holds a sphere state of another size than this crystal's"
+                )));
+            }
+            Some(values)
+        } else {
+            None
+        };
+        let file_dual = reader.has("spl");
+        if file_dual && !self.sphere_dual {
+            return Err(invalid(format!(
+                "{shown} holds its sphere state in the dual projector layout, which only a \
+                 float32 crystal in a raw projector basis with the dual projections reads"
+            )));
+        }
+        // A file without `spl` holds the raw layout: this run reads it through the Vanderbilt
+        // transform when its own state is the dual one.
+        let raw_layout = self.sphere_dual && sphere.is_some() && !file_dual;
+        let legacy = self.sphere_len > 0 && sphere.is_none();
+        let pairs = if legacy { 0 } else { stored_pairs };
         let mut stored = Vec::with_capacity(pairs);
         for i in 0..pairs {
             let input = reader.get(&format!("mx{i}"))?;
             let residual = reader.get(&format!("mr{i}"))?;
-            let expected = 2 * (c.field_channels() * n + c.channels);
+            let expected = 2 * (c.field_channels() * n + c.channels + self.sphere_len);
             if input.len() != expected || residual.len() != expected {
                 return Err(invalid(format!(
                     "{shown} holds a mixer vector of another size than this crystal's"
@@ -458,10 +507,12 @@ impl<'a> Plan<'a> {
             q,
             history,
             gram: gram[1..]
-                .chunks(pairs.max(1))
+                .chunks(stored_pairs.max(1))
                 .take(pairs)
                 .map(<[f64]>::to_vec)
                 .collect(),
+            sphere,
+            raw_layout,
             mixer: stored,
             tasks,
         })
@@ -475,6 +526,11 @@ pub(super) struct Resumed {
     q: Section,
     history: Vec<Iteration>,
     gram: Vec<Vec<f64>>,
+    /// The sphere state the loop enters the next iteration with; `None` for a file without one.
+    sphere: Option<Section>,
+    /// The sphere state and the sphere tail of the mixer vectors are in the raw projector layout
+    /// and this run's are in the dual one.
+    raw_layout: bool,
     mixer: Vec<(Section, Section)>,
     tasks: Vec<(usize, Section)>,
 }
@@ -489,6 +545,8 @@ impl Resumed {
         rho: &mut [R],
         q: &mut [Complex<R>],
         mixer: &mut Mixer<R>,
+        sphere: &mut [Vec<Complex<R>>],
+        to_working: Option<&dyn Fn(&[Vec<Complex<R>>]) -> Vec<Vec<Complex<R>>>>,
         previous_y: &mut [Option<DMatrix<Complex<R>>>],
     ) -> Result<(usize, Vec<Iteration>)>
     where
@@ -501,11 +559,35 @@ impl Resumed {
         for (to, from) in q.iter_mut().zip(complex::<R>(&self.q)) {
             *to = from;
         }
-        let length = c.field_channels() * c.grid.index.points() + c.channels;
+        let sphere_len: usize = sphere.iter().map(Vec::len).sum();
+        // The raw layout of an older file carried to the dual one: the sphere blocks are
+        // transformed (`P_dual = G^T P_raw G`), linear in the state, so the sphere tail of every
+        // mixer vector (inputs and residuals alike) is carried the same way.
+        let carried = |tail: &[f64]| -> Vec<f64> {
+            match (self.raw_layout, to_working) {
+                (true, Some(carry)) => {
+                    let mut blocks: Vec<Vec<Complex<R>>> =
+                        sphere.iter().map(|b| vec![Complex::new(R::ZERO, R::ZERO); b.len()]).collect();
+                    crate::hubbard::restore(&mut blocks, &complex::<R>(tail));
+                    flat(crate::hubbard::flatten(&carry(&blocks)).iter())
+                }
+                _ => tail.to_vec(),
+            }
+        };
+        let state = self.sphere.as_ref().map(|state| carried(state));
+        if let Some(state) = &state {
+            crate::hubbard::restore(sphere, &complex::<R>(state));
+        }
+        let length = c.field_channels() * c.grid.index.points() + c.channels + sphere_len;
         let archive = ctx.offloads(product(&[length, 16, 2, options.history])?);
         let mut history = Vec::with_capacity(self.mixer.len());
         for (input, residual) in &self.mixer {
-            let column = |values: &[f64]| DMatrix::from_vec(length, 1, complex::<R>(values));
+            let column = |values: &[f64]| {
+                let head = values.len() - 2 * sphere_len;
+                let mut vector = values[..head].to_vec();
+                vector.extend(carried(&values[head..]));
+                DMatrix::from_vec(length, 1, complex::<R>(&vector))
+            };
             history.push((
                 StoredMatrix::<R>::new(ctx, column(input), archive)?,
                 StoredMatrix::<R>::new(ctx, column(residual), archive)?,

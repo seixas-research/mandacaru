@@ -26,6 +26,7 @@ pub trait MolecularReal:
     + mandacaru_algebra::Scalar
     + mandacaru_communications::Wire
     + mandacaru_paw::pair_leaves::Element
+    + crate::sphere_terms::SphereScalar
 {
     /// The smallest eigenvalue of the overlap matrix of a basis on a grid that still counts the
     /// basis as linearly independent there.
@@ -168,6 +169,32 @@ pub trait MolecularReal:
         options: &crate::ScfOptions,
         smearing: (&str, f64),
     ) -> Result<crate::MeanField<Self>>;
+    /// The Kohn-Sham matrices and electronic energy of orthonormal-frame spin densities of a
+    /// PAW-LCAO supercell ([`crate::periodic::paw_fock`]), composed by the crystal engine of the
+    /// supercell as its own unit cell, in the scalar of the calculation.
+    fn supercell_fock(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        d: &[DMatrix<num_complex::Complex<Self>>],
+    ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)>;
+    /// The constant of the Kohn-Sham model of a PAW-LCAO supercell ([`MolecularIntegrals::
+    /// paw_supercell_constant`]).
+    fn supercell_constant(integrals: &MolecularIntegrals<Self>, functional: &str) -> Result<Self>;
+    /// The one-body operator of a PAW-LCAO supercell's crystal ([`MolecularIntegrals::
+    /// paw_supercell_core`]).
+    fn supercell_core(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+    ) -> Result<DMatrix<num_complex::Complex<Self>>>;
+    /// The one-center augmentation of the position moments of a PAW-LCAO supercell's pair
+    /// densities ([`MolecularIntegrals::paw_supercell_augmentation`]).
+    #[allow(clippy::type_complexity)]
+    fn supercell_augmentation(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        center: [f64; 3],
+        grid_overlap: &DMatrix<Self>,
+    ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])>;
     /// TEMPORARY (until the supercell engine is generic in the scalar): the spinor Kohn-Sham
     /// state of a PAW-LCAO supercell, through the same seam as [`Self::supercell_kohn_sham`].
     fn supercell_spinor_kohn_sham(
@@ -307,6 +334,30 @@ impl MolecularReal for f64 {
             width,
         )
     }
+    fn supercell_constant(integrals: &MolecularIntegrals<Self>, functional: &str) -> Result<Self> {
+        integrals.paw_supercell_constant(functional)
+    }
+    fn supercell_core(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+    ) -> Result<DMatrix<num_complex::Complex<Self>>> {
+        integrals.paw_supercell_core(functional)
+    }
+    fn supercell_augmentation(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        center: [f64; 3],
+        grid_overlap: &DMatrix<Self>,
+    ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])> {
+        integrals.paw_supercell_augmentation(functional, center, grid_overlap)
+    }
+    fn supercell_fock(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        d: &[DMatrix<num_complex::Complex<Self>>],
+    ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)> {
+        integrals.paw_supercell_fock(functional, d)
+    }
     fn supercell_spinor_kohn_sham(
         integrals: &MolecularIntegrals<Self>,
         functional: &str,
@@ -441,6 +492,30 @@ impl MolecularReal for f32 {
             width,
         )?
         .rounded_state::<Self>(&integrals.context)
+    }
+    fn supercell_constant(integrals: &MolecularIntegrals<Self>, functional: &str) -> Result<Self> {
+        integrals.paw_supercell_constant(functional)
+    }
+    fn supercell_core(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+    ) -> Result<DMatrix<num_complex::Complex<Self>>> {
+        integrals.paw_supercell_core(functional)
+    }
+    fn supercell_augmentation(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        center: [f64; 3],
+        grid_overlap: &DMatrix<Self>,
+    ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])> {
+        integrals.paw_supercell_augmentation(functional, center, grid_overlap)
+    }
+    fn supercell_fock(
+        integrals: &MolecularIntegrals<Self>,
+        functional: &str,
+        d: &[DMatrix<num_complex::Complex<Self>>],
+    ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)> {
+        integrals.paw_supercell_fock(functional, d)
     }
     fn supercell_spinor_kohn_sham(
         integrals: &MolecularIntegrals<Self>,

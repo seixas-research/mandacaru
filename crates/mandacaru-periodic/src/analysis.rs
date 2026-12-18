@@ -419,7 +419,8 @@ where
             None
         };
         let potential = result.potential.as_slice();
-        let (e, _, y) = super::solver::diagonalize_with_exchange(
+        let (hubbard, sphere) = result.projector_operator_parts(s);
+        let (e, _, y) = super::solver::diagonalize_with_exchange_sphere(
             c,
             point,
             if c.spinor {
@@ -429,7 +430,8 @@ where
             },
             result.moment_potential.as_slice(),
             super::optics::momentum::kinetic_potential(c, result, s)?,
-            result.hubbard.as_ref().map(|h| &h.operators[s]),
+            hubbard,
+            sphere,
             exchange.as_ref(),
         )?;
         let eigenvalues: Vec<f64> = e.iter().map(|e| (*e + c.reference).report()).collect();

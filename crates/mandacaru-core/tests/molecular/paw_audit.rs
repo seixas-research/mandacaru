@@ -15,12 +15,13 @@ use mandacaru_math::{
     storage::MatrixSource, Context, Geometry, LengthUnit, C64,
 };
 use mandacaru_molecular::{paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
-use mandacaru_paw::{onecenter::Basis as OneCenterBasis, record::PawDataset};
+use mandacaru_paw::{
+    onecenter::Basis as OneCenterBasis, onecenter_dataset::onsite_remainder, record::PawDataset,
+};
 use mandacaru_periodic::{
-    setup::create_setup, setup::parse_input_json, setup::remainder::onsite_remainder,
-    setup::remainder::projector_columns, setup::remainder::Remainder,
-    setup::remainder::REMAINDER_TABLE_MAX, setup::shapes::Shapes, Crystal,
-    Options as PeriodicOptions,
+    setup::create_setup, setup::parse_input_json, setup::remainder::projector_columns,
+    setup::remainder::Remainder, setup::remainder::REMAINDER_TABLE_MAX, setup::shapes::Shapes,
+    Crystal, Options as PeriodicOptions,
 };
 use nalgebra::DMatrix;
 use paw_molecular_support::{analytic_shells, dataset};

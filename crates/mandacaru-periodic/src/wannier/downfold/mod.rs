@@ -274,8 +274,15 @@ impl Wannier {
             let functions = supercell_functions(crystal, channel, &cell, &ids)?;
             pairs.push(Pairs::new(crystal, &setup, &cell, &functions, &located)?);
             if isolated {
-                let (big, padded, identity) =
-                    padded_fragment(crystal, &setup, &cell, &functions, &located, center)?;
+                let (big, padded, identity) = padded_fragment(
+                    crystal,
+                    &setup,
+                    &cell,
+                    &functions,
+                    &located,
+                    center,
+                    self.setup.precision,
+                )?;
                 alone.push(Pairs::new(crystal, &setup, &big, &padded, &identity)?);
                 doubled = Some(big);
             }

@@ -150,6 +150,9 @@ pub(super) struct Partials<R = f64> {
     pub nonlocal_source: Option<nonlocal::Source<R>>,
 }
 
+/// The grid nodes of one task of the point evaluation of [`partials_in`].
+const POINT_BLOCK: usize = 4096;
+
 /// The semilocal functional of the spin layout `spins` of `rho` (and `tau`): one block holds the
 /// total, two the spin channels. `spins` is an argument because a spinor crystal (`c.spins = 1`)
 /// hands its own layout: one block for time reversal, two frame spin fields for the meta-GGA's
@@ -267,6 +270,17 @@ pub(super) fn energy_in<R: PeriodicReal>(
     spins: usize,
 ) -> Result<R> {
     Ok(partials_in(c, fft, rho, None, spins)?.energy)
+}
+
+/// [`energy_in`] of a meta-GGA: the energy at the kinetic-energy density `tau` of the states.
+pub(super) fn energy_with_in<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fft: &mut Fft3<R>,
+    rho: &[R],
+    tau: Option<&[R]>,
+    spins: usize,
+) -> Result<R> {
+    Ok(partials_in(c, fft, rho, tau, spins)?.energy)
 }
 
 /// [`energy_in`] of a crystal whose grid fields are float64 buffers (the float32 twin included).
@@ -412,17 +426,42 @@ pub(super) fn partials_in<R: PeriodicReal>(
     // the volume element.
     let mut sum = grid_xc::RunningSum::<R>::new();
     let relativistic = c.relativistic && definition.semilocal.relativistic_exchange();
-    for k in 0..n {
-        let point = [
-            densities.as_slice()[k],
-            densities.as_slice()[n + k],
-            sigma.as_slice()[k],
-            sigma.as_slice()[n + k],
-            sigma.as_slice()[2 * n + k],
-            kinetic.as_slice()[k],
-            kinetic.as_slice()[n + k],
-        ];
-        let (value, mut partial) = R::point(definition.semilocal, point, relativistic)?;
+    // The functional at every node, a block of nodes to a worker (the nodes do not read each
+    // other); everything that depends on the order of the nodes, the sum above all, is done below
+    // in the order of the nodes, so the numbers are the same on any number of workers.
+    let evaluated = {
+        let (dens, sig, kin) = (densities.as_slice(), sigma.as_slice(), kinetic.as_slice());
+        let kind = definition.semilocal;
+        let blocks: Vec<Result<Vec<(R, [R; 7])>>> = ctx.run(|| {
+            mandacaru_kernels::runtime::run_tasks((0..n).step_by(POINT_BLOCK).map(|first| {
+                move || {
+                    (first..(first + POINT_BLOCK).min(n))
+                        .map(|k| {
+                            R::point(
+                                kind,
+                                [
+                                    dens[k],
+                                    dens[n + k],
+                                    sig[k],
+                                    sig[n + k],
+                                    sig[2 * n + k],
+                                    kin[k],
+                                    kin[n + k],
+                                ],
+                                relativistic,
+                            )
+                        })
+                        .collect()
+                }
+            }))
+        });
+        let mut all = Vec::with_capacity(n);
+        for block in blocks {
+            all.extend(block?);
+        }
+        all
+    };
+    for (k, &(value, mut partial)) in evaluated.iter().enumerate() {
         sum.add(value);
         if let Some(nl) = &nonlocal {
             partial[0] += nl.density.as_slice()[k];
@@ -671,7 +710,11 @@ fn orbital_gradient_in<R: PeriodicReal>(
 /// R_g^T j(g r)`. A unitary operation only: a crystal that exchanges its spin channels or keeps
 /// an anti-unitary operation is refused, since a current is odd under time reversal and the
 /// exchange is not built for it. The identity on a crystal that kept no operation.
-pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+pub fn sym_polar_fields<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &[R],
+    out: &mut [R],
+) -> Result<()> {
     let block = 3 * c.grid.index.points();
     if fields.len() != out.len() || fields.len() % block != 0 {
         return Err(invalid(
@@ -688,7 +731,11 @@ pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<
             "a current is symmetrized by unitary operations that keep each spin channel",
         ));
     }
-    let inverse: Vec<nalgebra::Matrix3<f64>> = rotations.iter().map(|r| r.transpose()).collect();
+    // The rotations are geometry (float64) and are rounded once to the scalar of the fields.
+    let inverse: Vec<nalgebra::Matrix3<R>> = rotations
+        .iter()
+        .map(|r| r.transpose().map(R::constant))
+        .collect();
     for (field, out) in fields.chunks(block).zip(out.chunks_mut(block)) {
         crate::node_map::average_blocks(
             c.grid.index.shape(),
@@ -704,7 +751,7 @@ pub fn sym_polar_fields(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<
 /// The rotations of the operations a reduced crystal kept, which must all be unitary: a current
 /// is odd under time reversal, so an anti-unitary operation does not complete it as it does a
 /// density.
-fn unitary_rotations(c: &Crystal) -> Result<&[nalgebra::Matrix3<f64>]> {
+fn unitary_rotations<R: PeriodicReal>(c: &Crystal<R>) -> Result<&[nalgebra::Matrix3<f64>]> {
     let description = c.description.as_ref();
     let group = description
         .and_then(|d| d.point_group.as_ref())
@@ -731,7 +778,11 @@ fn unitary_rotations(c: &Crystal) -> Result<&[nalgebra::Matrix3<f64>]> {
 /// one), so an operation maps its nine components by `det R (R^T kron R^T)`:
 /// `j(r) <- (1/|G|) sum_g det(R_g) (R_g^T kron R_g^T) j(g r)`. Unitary operations only, and the
 /// identity on a crystal that kept none.
-pub fn sym_spinor_currents(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Result<()> {
+pub fn sym_spinor_currents<R: PeriodicReal>(
+    c: &Crystal<R>,
+    fields: &[R],
+    out: &mut [R],
+) -> Result<()> {
     let block = 3 * c.grid.index.points();
     if !c.spinor
         || fields.len() != out.len()
@@ -748,7 +799,8 @@ pub fn sym_spinor_currents(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Resu
     }
     let rotations = unitary_rotations(c)?;
     let shape = c.grid.index.shape();
-    let polar: Vec<nalgebra::Matrix3<f64>> = rotations.iter().map(|r| r.transpose()).collect();
+    let transposed: Vec<nalgebra::Matrix3<f64>> = rotations.iter().map(|r| r.transpose()).collect();
+    let polar: Vec<nalgebra::Matrix3<R>> = transposed.iter().map(|r| r.map(R::constant)).collect();
     crate::node_map::average_blocks(
         shape,
         &c.permutations,
@@ -757,14 +809,17 @@ pub fn sym_spinor_currents(c: &Crystal, fields: &[f64], out: &mut [f64]) -> Resu
         &mut out[..block],
     );
     if fields.len() > block {
-        let tensor: Vec<nalgebra::SMatrix<f64, 9, 9>> = polar
+        let tensor: Vec<nalgebra::SMatrix<R, 9, 9>> = transposed
             .iter()
             .zip(rotations)
             .map(|(transposed, rotation)| {
                 let sign = rotation.determinant().signum();
-                // The component of spin axis `a` and space axis `i` sits at `3 a + i`.
+                // The component of spin axis `a` and space axis `i` sits at `3 a + i`; the table
+                // is geometry, rounded once to the scalar of the currents.
                 nalgebra::SMatrix::from_fn(|row, col| {
-                    sign * transposed[(row / 3, col / 3)] * transposed[(row % 3, col % 3)]
+                    R::constant(
+                        sign * transposed[(row / 3, col / 3)] * transposed[(row % 3, col % 3)],
+                    )
                 })
             })
             .collect();

@@ -1999,3 +1999,103 @@ fn a_live_file_appends_flushed_rows_and_cuts_them_for_the_record() {
         .is_none());
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+// ---- [EMBEDDING]
+
+fn spade_diagnostics() -> serde_json::Value {
+    serde_json::json!({
+        "functional": "lda", "spin": "rks", "localizer": "spade", "population": "lowdin",
+        "threshold": 0.5, "electrons_active": [4, 4], "electrons_environment": [4, 4],
+        "sz_active": 0.0, "sz_environment": 0.0, "frozen_orbitals": 2, "carrier": "spin-free",
+        "overlap_residual": [7.1e-14], "projector_trace_active": -2.4e-14,
+        "projector_residual": 3.6e-16, "projector_hermiticity": 0.0, "ambiguous_orbitals": 0,
+        "localization_converged": true, "embedded_scf_converged": true,
+        "selection": [{"shell": "doubly occupied", "rule": "gap", "active_orbitals": 4,
+                       "gap": 0.8549, "singular_values": [1.0, 0.9992, 0.1443]}],
+        "orbitals": [{"shell": "doubly occupied", "index": 0, "active_weight": 1.0,
+                      "active": true, "dominant_atom": 0}],
+        "energy": {"nuclear": 1.0, "madelung": 0.0, "quadrupole": 0.0, "environment": -0.5,
+                   "frozen_core": -2.0, "reference": -30.0, "dft_whole_electronic": -34.0,
+                   "dft_active_electronic": -12.0},
+        "dft_in_dft_energy": -33.0,
+    })
+}
+
+#[test]
+fn the_embedding_block_owns_the_partition_checks_and_the_energy_terms_once() {
+    let (fields, tables) = embedding(&spade_diagnostics(), "eV").unwrap();
+    assert_eq!(value(&fields, "partition"), "spade");
+    assert_eq!(value(&fields, "electrons_active"), "4, 4");
+    assert_eq!(value(&fields, "overlap_residual"), "7.100e-14");
+    assert_eq!(
+        value(&fields, "projector_hermiticity"),
+        "0.000e0".replace("e0", "e+00")
+    );
+    assert_eq!(
+        value(&fields, "energy_dft_in_dft_eV"),
+        format!("{:.10}", -33.0 * HARTREE_TO_EV)
+    );
+    // The reference energy and the register's sizes belong to other blocks.
+    for owned_elsewhere in [
+        "energy_reference_eV",
+        "reference_energy_eV",
+        "active_electrons",
+        "active_orbitals",
+        "space_orbitals",
+    ] {
+        assert!(
+            !keys(&fields).contains(&owned_elsewhere),
+            "{owned_elsewhere}"
+        );
+    }
+    let names: Vec<&str> = tables.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["selection", "singular_values", "orbitals"]);
+    assert_eq!(
+        tables[0].1[1],
+        ["doubly-occupied", "gap", "4", "0.8549"].map(String::from)
+    );
+    assert_eq!(tables[1].1.len(), 4);
+    // It renders and reads back.
+    let mut lines = render_fields_and_tables("EMBEDDING", &fields, &tables);
+    lines.insert(0, "[SYSTEM]".to_string());
+    let parsed = parse_output_str(&lines.join("\n")).unwrap();
+    let LogValue::Map(block) = log_map_get(&parsed, "embedding") else {
+        panic!("expected the embedding block");
+    };
+    let LogValue::List(sigma) = log_map_get(block, "singular_values") else {
+        panic!("expected the singular values table");
+    };
+    assert_eq!(sigma.len(), 3);
+}
+
+#[test]
+fn the_embedding_block_lists_the_wannier_functions_of_each_spin_channel() {
+    let mut d = spade_diagnostics();
+    d["localizer"] = "mlwf".into();
+    d["selection"] = serde_json::json!([]);
+    d["orbitals"] = serde_json::json!([]);
+    let function = |x: f64, active: bool| {
+        serde_json::json!({"center_bohr": [x, 4.0, 4.0], "spread_bohr2": 3.02,
+                           "distance_to_atom_bohr": 0.7, "nearest_atom": 1, "active": active})
+    };
+    d["mlwf"] = serde_json::json!({
+        "mesh": [3, 1, 1], "projection_min_singular_value": [0.99],
+        "spin_channels": [
+            {"spin": "alpha", "functions": [function(3.0, true), function(8.7, false)],
+             "disentanglement": {"omega_i": [2.0, 1.5, 1.5], "converged": true}},
+            {"spin": "beta", "functions": [function(3.0, true)],
+             "disentanglement": {"omega_i": [], "skipped": "none: the outer window holds exactly the occupied bands"}},
+        ],
+    });
+    let (fields, tables) = embedding(&d, "Ha").unwrap();
+    assert_eq!(value(&fields, "mesh"), "3x1x1");
+    assert!(
+        value(&fields, "disentanglement_alpha").starts_with("3 iterations, omega_i 2.000000e+00")
+    );
+    assert!(value(&fields, "disentanglement_beta").starts_with("none:"));
+    let wannier = tables.iter().find(|(n, _)| n == "wannier").unwrap();
+    assert_eq!(wannier.1.len(), 4);
+    assert_eq!(wannier.1[1][0], "alpha");
+    assert_eq!(wannier.1[2][8], "B");
+    assert!(tables.iter().all(|(n, _)| n != "orbitals"));
+}

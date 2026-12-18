@@ -831,6 +831,67 @@ pub fn crystal_eels_spectrum<'py>(
     Ok(dict)
 }
 
+/// What the exciton report reads of a Bethe-Salpeter operator, as the `f64` values a Python
+/// dictionary holds.
+struct OperatorReport {
+    mesh: [usize; 3],
+    onset: f64,
+    static_tensor: [[f64; 3]; 3],
+    head: f64,
+    window: (usize, usize),
+    energies: usize,
+    hermiticity: f64,
+    scissor: f64,
+    cutoff: f64,
+    symmetry: bool,
+    ibz_qpoints: usize,
+    wall_time_s: f64,
+    vectors: usize,
+    residual: f64,
+}
+
+impl OperatorReport {
+    fn of<R: mandacaru_math::Real>(op: &mandacaru_periodic::optics::bse::Operator<R>) -> Self {
+        Self {
+            mesh: op.mesh,
+            onset: op.onset,
+            static_tensor: op.static_tensor,
+            head: op.head,
+            window: op.window,
+            energies: op.energies.len(),
+            hermiticity: op.hermiticity,
+            scissor: op.scissor,
+            cutoff: op.cutoff,
+            symmetry: op.symmetry,
+            ibz_qpoints: op.ibz_qpoints,
+            wall_time_s: op.wall_time_s,
+            vectors: op.vectors,
+            residual: op.residual,
+        }
+    }
+}
+
+/// The roots of a Bethe-Salpeter operator as reported.
+struct ExcitonsReport {
+    energies: Vec<f64>,
+    residuals: Vec<f64>,
+    converged: bool,
+    solver: &'static str,
+}
+
+impl ExcitonsReport {
+    fn of<R: mandacaru_math::Real>(
+        excitons: &mandacaru_periodic::optics::bse::Excitons<R>,
+    ) -> Self {
+        Self {
+            energies: excitons.energies.iter().map(|e| e.report()).collect(),
+            residuals: excitons.residuals.iter().map(|e| e.report()).collect(),
+            converged: excitons.converged,
+            solver: excitons.solver,
+        }
+    }
+}
+
 /// The `num_states` lowest Bethe-Salpeter excitons of the converged insulating crystal `result`
 /// (`periodic::optics::bse`) in the Tamm-Dancoff approximation (`approximation="tda"`) or
 /// the coupling form (`"casida"`, dense: the resonant amplitudes `X` and the antiresonant `Y`,
@@ -906,23 +967,31 @@ pub fn crystal_excitations<'py>(
     let setup = result.resolve_setup(py)?;
     let (state, periodic) = (&*result.inner, &*result.crystal);
     let started = std::time::Instant::now();
-    let (op, excitons) = py
+    let (op, excitons, summary, txt) = py
         .detach(|| {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
-            let op = bse::operator(&sampler, &MeshIndex::new(size, [0.; 3])?, &request)?;
-            let excitons = op.lowest(num_states, tolerance, max_iterations)?;
-            Ok::<_, mandacaru_math::Error>((op, excitons))
+            // The operator and its roots are solved in the scalar of the crystal's precision;
+            // their report leaves it here, once.
+            mandacaru_periodic::with_sampler!(periodic, state, &setup, |sampler| {
+                let op = bse::operator(&sampler, &MeshIndex::new(size, [0.; 3])?, &request)?;
+                let excitons = op.lowest(num_states, tolerance, max_iterations)?;
+                let summary = op.analyze(&excitons);
+                let txt = op.to_txt(&excitons, &summary);
+                Ok::<_, mandacaru_math::Error>((
+                    OperatorReport::of(&op),
+                    ExcitonsReport::of(&excitons),
+                    summary,
+                    txt,
+                ))
+            })
         })
         .map_err(error)?;
     let roots = excitons.energies.len();
     let nk = op.mesh.iter().product::<usize>();
     let user = |values: &[f64]| to_user(values, Quantity::Energy, atomic_units, 1).map_err(error);
-    let summary = op.analyze(&excitons);
-    let txt = op.to_txt(&excitons, &summary);
     let flat = |rows: &[[f64; 3]; 3]| rows.iter().flatten().copied().collect::<Vec<f64>>();
     let dict = PyDict::new(py);
     dict.set_item("energies", array(py, &[roots], user(&excitons.energies)?)?)?;
@@ -947,7 +1016,7 @@ pub fn crystal_excitations<'py>(
     dict.set_item("mesh", (op.mesh[0], op.mesh[1], op.mesh[2]))?;
     dict.set_item("kpoints", nk)?;
     dict.set_item("bands", op.window)?;
-    dict.set_item("transitions", op.energies.len())?;
+    dict.set_item("transitions", op.energies)?;
     dict.set_item("hermiticity", op.hermiticity)?;
     dict.set_item("residuals", excitons.residuals.clone())?;
     dict.set_item("converged", excitons.converged)?;
@@ -999,7 +1068,7 @@ pub fn crystal_excitations<'py>(
             "bands_valence_conduction".into(),
             format!("{},{}", op.window.0, op.window.1),
         ),
-        ("transitions".into(), op.energies.len().to_string()),
+        ("transitions".into(), op.energies.to_string()),
         ("exchange_vectors".into(), op.vectors.to_string()),
         (format!("scissor_{unit}"), list(&[op.scissor])?),
         (format!("onset_{unit}"), list(&[op.onset])?),
@@ -1326,6 +1395,7 @@ fn stub_gw_result(qp_eigenvalues: Vec<Vec<f64>>) -> mandacaru_periodic::gw::GwRe
         ibz_qpoints: 0,
         full_kpoints: 0,
         wall_time_s: 0.0,
+        precision: mandacaru_math::storage::Precision::Float64,
     }
 }
 

@@ -122,3 +122,20 @@ pub fn species(ctx: &Context, arrays: &mut Arrays, dataset: &PawDataset) -> Valu
     }
     species
 }
+
+/// The species of `dataset` as its record, the form the Python adapter sends (`{"record",
+/// "tables"}`): the payload text, and its radial tables among `arrays` under `prefix`. Unlike
+/// [`species`] it carries the whole record, so the engine can derive from it what a calculation's
+/// functional needs of the spheres (`mandacaru_paw::meta_sphere`).
+pub fn record_species(
+    ctx: &Context,
+    arrays: &mut Arrays,
+    dataset: &PawDataset,
+    prefix: &str,
+) -> Value {
+    let parts = dataset.parts(ctx).unwrap();
+    for (name, values) in &parts.tables {
+        arrays.insert(format!("{prefix}{name}"), ctx.copy_slice(values).unwrap());
+    }
+    json!({"record": parts.text, "tables": prefix})
+}

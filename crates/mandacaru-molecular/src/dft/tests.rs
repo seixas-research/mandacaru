@@ -47,6 +47,7 @@ fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
             core_refusal: None,
             hybrid_core_supported: true,
             hubbard: None,
+            spheres: None,
             projections: None,
             electrostatic: None,
             ionic: None,

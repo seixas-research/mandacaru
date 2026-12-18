@@ -30,14 +30,14 @@ pub const SHAPE_TABLE_STEP: f64 = 0.02;
 pub const MAX_RADIAL_L: usize = 64;
 
 /// `int int rho_1(r) rho_2(r') r_<^L / r_>^(L+1) r^2 r'^2 dr dr'` using
-/// precomputed Simpson quadrature `weights` on `r`.
-pub fn radial_coulomb_weighted(
-    r: &[f64],
-    rho_1: &[f64],
-    rho_2: &[f64],
+/// precomputed Simpson quadrature `weights` on `r`, in the scalar `R` of the tables.
+pub fn radial_coulomb_weighted<R: Real>(
+    r: &[R],
+    rho_1: &[R],
+    rho_2: &[R],
     l: usize,
-    weights: &[f64],
-) -> Result<f64> {
+    weights: &[R],
+) -> Result<R> {
     if l > MAX_RADIAL_L {
         return Err(invalid(format!(
             "the radial Coulomb integral is computed for L up to {MAX_RADIAL_L}, got {l}"
@@ -53,28 +53,30 @@ pub fn radial_coulomb_weighted(
         )));
     }
     let l = l as i32;
-    let (mut below, mut above) = (vec![0.; n], vec![0.; n]);
+    let zero = R::ZERO;
+    let (mut below, mut above) = (vec![zero; n], vec![zero; n]);
     let weight_in = |i: usize| rho_2[i] * r[i].powi(l + 2);
     let weight_out = |i: usize| {
-        if r[i] > 0. {
+        if r[i] > zero {
             rho_2[i] * r[i].powi(1 - l)
         } else {
-            0.
+            zero
         }
     };
+    let half = R::constant(0.5);
     for i in 1..n {
-        let h = 0.5 * (r[i] - r[i - 1]);
+        let h = half * (r[i] - r[i - 1]);
         below[i] = below[i - 1] + h * (weight_in(i - 1) + weight_in(i));
         above[i] = above[i - 1] + h * (weight_out(i - 1) + weight_out(i));
     }
     let total = above[n - 1];
-    let mut sum = 0.0;
+    let mut sum = zero;
     for i in 0..n {
         let tail = total - above[i];
-        let potential = if r[i] > 0. {
+        let potential = if r[i] > zero {
             below[i] / r[i].powi(l + 1)
         } else {
-            0.
+            zero
         } + r[i].powi(l) * tail;
         let sample = rho_1[i] * potential * r[i] * r[i];
         if !sample.is_finite() {
@@ -88,7 +90,7 @@ pub fn radial_coulomb_weighted(
 /// `int int rho_1(r) rho_2(r') r_<^L / r_>^(L+1) r^2 r'^2 dr dr'`: the inner
 /// integral is accumulated once (cumulative trapezoid), the outer one is Simpson.
 /// `L` is at most [`MAX_RADIAL_L`].
-pub fn radial_coulomb(r: &[f64], rho_1: &[f64], rho_2: &[f64], l: usize) -> Result<f64> {
+pub fn radial_coulomb<R: Real>(r: &[R], rho_1: &[R], rho_2: &[R], l: usize) -> Result<R> {
     if l > MAX_RADIAL_L {
         return Err(invalid(format!(
             "the radial Coulomb integral is computed for L up to {MAX_RADIAL_L}, got {l}"
@@ -325,6 +327,26 @@ pub const MAX_THREE_J: usize = 128;
 fn binomial(n: usize, k: usize) -> f64 {
     let k = k.min(n - k);
     (1..=k).fold(1_f64, |c, i| c * (n - k + i) as f64 / i as f64)
+}
+
+/// [`three_j_squared`] in the scalar `R`. Float64 is the binomial formula below; float32 squares the
+/// Wigner symbol of [`mandacaru_math::angular::wigner`], whose terms are ratios of integers kept
+/// near one, so no intermediate leaves the float32 range (the binomials do, beyond `l` of about 40).
+pub fn three_j_squared_in<R: Real>(a: usize, b: usize, c: usize) -> Result<R> {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        return Ok(R::constant(three_j_squared(a, b, c)?));
+    }
+    if a.max(b).max(c) > MAX_THREE_J {
+        return Err(invalid(format!(
+            "the squared 3j symbol is computed for angular momenta up to {MAX_THREE_J}, got \
+             ({a}, {b}, {c})"
+        )));
+    }
+    if (a + b + c) % 2 == 1 || c < a.abs_diff(b) || c > a + b {
+        return Ok(R::ZERO);
+    }
+    let symbol = mandacaru_math::angular::wigner::<R>([a as i32, b as i32, c as i32], [0; 3]);
+    Ok(symbol * symbol)
 }
 
 /// `n! / (x! y! z!)` for `x + y + z = n`, as two binomial coefficients.

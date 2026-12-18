@@ -348,6 +348,7 @@ impl World {
             potentials: &data.potentials,
             cores: &cores,
             dense_cutoff: COMPENSATION_CUTOFF,
+            truncation: None,
         };
         let mut layout = self.layout();
         edit(&mut layout);

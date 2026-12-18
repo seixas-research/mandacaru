@@ -37,6 +37,71 @@ type BlochMomentumSpec = ([usize; 3], Vec<[i64; 3]>);
 type BlochModelOut = (PyModel, [usize; 3], Vec<[i64; 3]>);
 type PointSymmetryTuple = (Vec<String>, Vec<Vec<(f64, f64)>>);
 
+/// The `embedding` option of a calculation (the entry of its options `options`; `None` when it is
+/// not given), validated, with its defaults filled in. `quantum` says whether the method is a
+/// quantum one; the embedding builds the Hamiltonian itself, so a Hamiltonian, an active space or
+/// particle counts supplied beside it are refused.
+#[pyfunction]
+pub fn embedding_spec<'py>(
+    options: &Bound<'py, PyDict>,
+    quantum: bool,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(embedding) = options.get_item("embedding")?.filter(|e| !e.is_none()) else {
+        return Ok(None);
+    };
+    if !quantum {
+        return Err(PyValueError::new_err(
+            "embedding applies to the quantum methods: the active subsystem is solved by the \
+             variational solver",
+        ));
+    }
+    for name in mandacaru_engine::embedding::SUPPLIED_HAMILTONIAN {
+        if options.get_item(name)?.is_some_and(|v| !v.is_none()) {
+            return Err(PyValueError::new_err(
+                "embedding builds the Hamiltonian of the active subsystem: it cannot be combined with \
+                 active_space, hamiltonian, load_hamiltonian, native_model, n_spatial_orbitals or \
+                 num_particles",
+            ));
+        }
+    }
+    let spec = mandacaru_molecular::embedding::EmbeddingSpec::parse(&crate::request::json_text(
+        &embedding,
+    )?)
+    .map_err(error)?;
+    crate::request::json_value(options.py(), &spec.describe().to_string()).map(Some)
+}
+
+/// The bibliography keys of a validated `embedding` option (a dict; none for `None`).
+#[pyfunction]
+pub fn embedding_citations(embedding: &Bound<'_, PyAny>) -> PyResult<Vec<&'static str>> {
+    if embedding.is_none() {
+        return Ok(Vec::new());
+    }
+    mandacaru_molecular::embedding::EmbeddingSpec::parse(&crate::request::json_text(embedding)?)
+        .map(|spec| spec.citations())
+        .map_err(error)
+}
+
+/// Record the final `energies` (Hartree) of the candidates of an embedded open shell in its
+/// diagnostics (`"energy"` of each entry of `"candidates"`) and mark the lowest one as selected;
+/// returns its position.
+#[pyfunction]
+pub fn embedding_select(diagnostics: &Bound<'_, PyDict>, energies: Vec<f64>) -> PyResult<usize> {
+    let winner = mandacaru_engine::embedding::lowest(&energies)
+        .ok_or_else(|| PyValueError::new_err("no candidate was run"))?;
+    let candidates = diagnostics
+        .get_item("candidates")?
+        .ok_or_else(|| PyValueError::new_err("the embedding diagnostics hold no candidates"))?;
+    for (index, energy) in energies.iter().enumerate() {
+        let entry = candidates.get_item(index)?;
+        entry.set_item("energy", energy)?;
+        if index == winner {
+            entry.set_item("selected", true)?;
+        }
+    }
+    Ok(winner)
+}
+
 fn matrix<'py>(py: Python<'py>, value: &nalgebra::DMatrix<C64>) -> PyResult<Array<'py, C64>> {
     array(
         py,
@@ -1249,6 +1314,19 @@ impl PyMeanField {
     fn hubbard_energy(&self) -> Option<f64> {
         self.inner.hubbard_energy
     }
+    /// What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets'
+    /// linearization in this Kohn-Sham state, and why; `None` when both are exact (and for
+    /// Hartree-Fock, which carries the one-center tensor whole).
+    #[getter]
+    fn sphere_linearization(&self) -> PyResult<Option<String>> {
+        match self.inner.functional.as_deref() {
+            Some(functional) => self
+                .integrals
+                .sphere_linearization(functional)
+                .map_err(error),
+            None => Ok(None),
+        }
+    }
     #[pyo3(signature=(mapping="jordan_wigner"))]
     fn state<'py>(&self, py: Python<'py>, mapping: &str) -> PyResult<Array<'py, C64>> {
         let out = py
@@ -1262,6 +1340,51 @@ impl PyMeanField {
             .detach(|| self.inner.model_rdm(&self.integrals))
             .map_err(error)?;
         array(py, &[2 * m, 2 * m], out.as_slice().to_vec())
+    }
+    /// The Hamiltonian of the active subsystem of a projection-based embedding of this converged
+    /// Kohn-Sham state (a dict, `mandacaru_molecular::embedding::EmbeddingSpec`'s keys), with the
+    /// diagnostics of the partition, the projector and the energies (a dict). A float32 molecule
+    /// runs the whole embedding in float32 and hands the model widened.
+    #[pyo3(signature=(spec, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false))]
+    fn embedded_model<'py>(
+        &self,
+        py: Python<'py>,
+        spec: &Bound<'py, PyAny>,
+        max_iterations: usize,
+        tolerance: f64,
+        diis: bool,
+        guesses: usize,
+        symmetrize: bool,
+    ) -> PyResult<(PyModel, Vec<PyModel>, Bound<'py, PyAny>)> {
+        let spec =
+            mandacaru_molecular::embedding::EmbeddingSpec::parse(&crate::request::json_text(spec)?)
+                .map_err(error)?;
+        let options = ScfOptions {
+            max_iterations,
+            tolerance,
+            diis,
+            guesses,
+            symmetrize,
+        };
+        let problem = py
+            .detach(|| match &self.narrow {
+                Some((integrals, state)) => integrals.embedded_problem(state, &spec, &options),
+                None => self
+                    .integrals
+                    .embedded_problem(&self.inner, &spec, &options),
+            })
+            .map_err(error)?;
+        let context = self.integrals.context.clone();
+        let wrap = |model| PyModel {
+            context: context.clone(),
+            source: Arc::new(model),
+        };
+        let alternatives = problem.alternatives.into_iter().map(wrap).collect();
+        Ok((
+            wrap(problem.model),
+            alternatives,
+            crate::request::json_value(py, &problem.diagnostics.to_string())?,
+        ))
     }
     #[pyo3(signature=(spec,*,representation="dense",truncation=None))]
     fn active_model(

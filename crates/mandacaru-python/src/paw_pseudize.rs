@@ -27,7 +27,7 @@ fn paw_log_derivatives_ae<'py>(
         .detach(|| {
             checks::log_derivatives_ae(
                 ctx,
-                (&r, &v),
+                (&r, &v, None),
                 l,
                 &energies,
                 (r_cut, z_eff),

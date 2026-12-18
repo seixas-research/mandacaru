@@ -152,7 +152,7 @@ def solve_atom(atomic_number: int, *, points: int = DEFAULT_POINTS,
                r_max: float = DEFAULT_R_MAX, max_iterations: int = 200,
                tolerance: float = 1e-6, mixing: float = 0.3, configuration=None,
                confinement=None, xc: str = "lda", relativity: str = "none",
-               polish: int = 12, resources=None, parallelization=None) -> AtomicResult:
+               resources=None, parallelization=None) -> AtomicResult:
     r"""Self-consistent spherical atom.
 
     Parameters
@@ -183,12 +183,6 @@ def solve_atom(atomic_number: int, *, points: int = DEFAULT_POINTS,
         ``(n, l)`` entries carry the ``(2j+1)``-weighted average, so a consumer that does not
         know about spin-orbit coupling sees the scalar-relativistic atom.  Both relativistic
         treatments also use the relativistic correction to LDA/PBE exchange.
-    polish : int
-        Extra self-consistency steps a **relativistic** atom takes with the Numerov shoot
-        the pseudopotential generators use, after the tridiagonal field has converged (0
-        disables it; ignored for ``relativity="none"``).  Only the valence is re-solved.
-        Without it the atom and the generators discretize a relativistic s state two
-        different ways and disagree about where the level is (9.5 mHa for oxygen's 2s).
     resources : dict, optional
         Native context keys ``memory_limit_bytes``, ``disk_offload_bytes``, ``scratch_dir``.
     parallelization : dict, optional
@@ -208,7 +202,7 @@ def solve_atom(atomic_number: int, *, points: int = DEFAULT_POINTS,
         int(atomic_number), points=points, r_max=r_max, max_iterations=max_iterations,
         tolerance=tolerance, mixing=mixing, configuration=spec,
         confinement=None if confinement is None else np.ascontiguousarray(confinement, dtype=float),
-        functional=xc, relativity=str(relativity), polish=int(polish))
+        functional=xc, relativity=str(relativity))
     name, functional = raw.pop("relativity"), raw.pop("functional")
     radials, n_electrons = raw.pop("radials"), int(raw.pop("n_electrons"))
     return AtomicResult(**raw, _radials=radials, _n_electrons=n_electrons, details={

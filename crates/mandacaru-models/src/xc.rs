@@ -19,8 +19,9 @@ pub use ad::Scalar;
 use ad::{tangent_seeds, unseed, unseed_partial};
 pub(crate) use ad::{Jet, Taylor2};
 pub use hybrid::{
-    exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch, hole_kink_gradient,
-    hybrid_batch, point_batch,
+    exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch,
+    exchange_hole_hessian_replaced_batch, exchange_hole_replaced_batch,
+    exchange_hole_replaced_curve, hole_kink_gradient, hybrid_batch, point_batch, point_batch_as,
 };
 use hybrid::{
     hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,
@@ -70,7 +71,7 @@ fn collinear(kind: Semilocal) -> Result<Semilocal> {
         )),
     }
 }
-fn pz<S: Scalar>(rs: Jet<S>, ferro: bool) -> Jet<S> {
+fn pz<S: Scalar, const N: usize>(rs: Jet<S, N>, ferro: bool) -> Jet<S, N> {
     let (gamma, b1, b2, a, b) = if ferro {
         (-0.0843, 1.3981, 0.2611, 0.01555, -0.0269)
     } else {
@@ -84,12 +85,18 @@ fn pz<S: Scalar>(rs: Jet<S>, ferro: bool) -> Jet<S> {
     let c = -gamma * (b1 / 2. + b2) / (denominator * denominator) - a - d;
     a * rs.ln() + b + c * rs * rs.ln() + d * rs
 }
-fn pw<S: Scalar>(rs: Jet<S>, params: [f64; 6]) -> Jet<S> {
+fn pw<S: Scalar, const N: usize>(rs: Jet<S, N>, params: [f64; 6]) -> Jet<S, N> {
     let [a, a1, b1, b2, b3, b4] = params;
     let q = 2. * a * (b1 * rs.pow(0.5) + b2 * rs + b3 * rs.pow(1.5) + b4 * rs * rs);
     -2. * a * (1. + a1 * rs) * (1. / q).ln1p()
 }
-fn vwn_channel<S: Scalar>(rs: Jet<S>, a: f64, x0: f64, b: f64, c: f64) -> Jet<S> {
+fn vwn_channel<S: Scalar, const N: usize>(
+    rs: Jet<S, N>,
+    a: f64,
+    x0: f64,
+    b: f64,
+    c: f64,
+) -> Jet<S, N> {
     let x = rs.pow(0.5);
     let cap_x = x * x + b * x + c;
     let cap_x0 = x0 * x0 + b * x0 + c;
@@ -99,7 +106,13 @@ fn vwn_channel<S: Scalar>(rs: Jet<S>, a: f64, x0: f64, b: f64, c: f64) -> Jet<S>
     a * ((x * x / cap_x).ln() + (2. * b / q) * atan_term
         - (b * x0 / cap_x0) * ((dx * dx / cap_x).ln() + (2. * (b + 2. * x0) / q) * atan_term))
 }
-fn lyp<S: Scalar>(up: Jet<S>, dn: Jet<S>, suu: Jet<S>, sud: Jet<S>, sdd: Jet<S>) -> Jet<S> {
+fn lyp<S: Scalar, const N: usize>(
+    up: Jet<S, N>,
+    dn: Jet<S, N>,
+    suu: Jet<S, N>,
+    sud: Jet<S, N>,
+    sdd: Jet<S, N>,
+) -> Jet<S, N> {
     let a = 0.04918;
     let b = 0.132;
     let c = 0.2533;
@@ -145,7 +158,7 @@ pub fn partials_relativistic(
 ) -> Result<(f64, [f64; 5])> {
     let kind = collinear(kind)?;
     check_semilocal(values)?;
-    let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
+    let variables: [Jet<f64, 5>; 5] = std::array::from_fn(|i| Jet::variable(values[i], i));
     let f = semilocal(kind, variables, relativistic);
     if !f.v.is_finite() || f.d.iter().any(|d| !d.is_finite()) {
         return Err(invalid("nonfinite XC evaluation"));
@@ -166,7 +179,7 @@ fn check_semilocal(values: [f64; 5]) -> Result<()> {
     Ok(())
 }
 /// MacDonald-Vosko scalar-relativistic exchange factor Phi(r_s).
-fn relativistic_exchange_factor<S: Scalar>(rho: Jet<S>) -> Jet<S> {
+fn relativistic_exchange_factor<S: Scalar, const N: usize>(rho: Jet<S, N>) -> Jet<S, N> {
     let beta = (3. * PI * PI * rho).pow(1. / 3.) / 137.035999177;
     if beta.re() < 1e-2 {
         1. - (2. / 3.) * beta.pow(2.) + (2. / 5.) * beta.pow(4.)
@@ -182,7 +195,7 @@ fn relativistic_exchange_factor<S: Scalar>(rho: Jet<S>) -> Jet<S> {
 
 /// The LDA or PBE energy per volume of `(up, down, uu, ud, dd)`, in any [`Scalar`]: `f64`
 /// variables give the potential, `Jet<f64>` variables the kernel.
-fn b88_correction<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
+fn b88_correction<S: Scalar, const N: usize>(rho: Jet<S, N>, sigma: Jet<S, N>) -> Jet<S, N> {
     let n_s = 0.5 * rho;
     let s_s = 0.25 * sigma;
     let x2 = s_s / n_s.pow(8. / 3.);
@@ -195,15 +208,19 @@ fn b88_correction<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
     let b_b88 = 0.0042;
     -2. * b_b88 * n_s.pow(4. / 3.) * x2 / (1. + 6. * b_b88 * x_asinh)
 }
-fn semilocal<S: Scalar>(kind: Semilocal, variables: [Jet<S>; 5], relativistic: bool) -> Jet<S> {
+fn semilocal<S: Scalar, const N: usize>(
+    kind: Semilocal,
+    variables: [Jet<S, N>; 5],
+    relativistic: bool,
+) -> Jet<S, N> {
     semilocal_with_corr_scale(kind, variables, relativistic, 1.)
 }
-pub(super) fn semilocal_with_corr_scale<S: Scalar>(
+pub(super) fn semilocal_with_corr_scale<S: Scalar, const N: usize>(
     kind: Semilocal,
-    variables: [Jet<S>; 5],
+    variables: [Jet<S, N>; 5],
     relativistic: bool,
     corr_scale: f64,
-) -> Jet<S> {
+) -> Jet<S, N> {
     let [up, dn, suu, sud, sdd] = variables;
     let beta = 0.06672455060314922;
     let gamma = (1. - 2f64.ln()) / (PI * PI);
@@ -352,7 +369,7 @@ pub fn point_hessian(
 /// [`point_hessian`] in the arithmetic of `T`: the value, the five partials and the second
 /// partials are formed from `T` variables through the one expression of each functional, and are
 /// returned as `T`.
-pub(crate) fn point_hessian_as<T: Scalar>(
+pub fn point_hessian_as<T: Scalar>(
     kind: Semilocal,
     values: [T; 5],
     relativistic: bool,
@@ -482,8 +499,9 @@ pub(crate) fn curve_hessian<T: Scalar>(
         return Ok((z, [z; 5], [[z; 5]; 5]));
     }
     let seeds = tangent_seeds::<T, 5>(values[0].c[0].re() + values[1].c[0].re(), GGA_SEED_POWERS);
-    let variables =
-        std::array::from_fn(|i| Jet::seeded(Jet::seeded(values[i], i, seeds[i]), i, seeds[i]));
+    let variables = std::array::from_fn(|i| {
+        Jet::<_, 7>::seeded(Jet::<_, 7>::seeded(values[i], i, seeds[i]), i, seeds[i])
+    });
     let f = match kind {
         Semilocal::Lda
         | Semilocal::Pbe
@@ -534,7 +552,7 @@ pub(crate) fn curve_hessian<T: Scalar>(
 /// electron and potentials (Hartree). The same `pz` as the grid kernels, differentiated once.
 pub fn lda_terms(rho: f64) -> (f64, f64, f64, f64) {
     let rho = rho.max(1e-30);
-    let density = Jet::variable(rho, 0);
+    let density = Jet::<f64, 1>::variable(rho, 0);
     let exchange = -0.75 * (3. / PI).cbrt() * density.pow(4. / 3.);
     let rs = (3. / (4. * PI) / density).pow(1. / 3.);
     let correlation = density * pz(rs, false);
@@ -569,7 +587,6 @@ pub(crate) fn point_partials_as<S: Scalar>(
     if plain.iter().any(|v| !v.is_finite()) {
         return Err(invalid("point XC variables must be finite"));
     }
-    let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
     let finite = |value: S, partials: &[S; 7]| {
         value.re().is_finite() && partials.iter().all(|d| d.re().is_finite())
     };
@@ -586,7 +603,10 @@ pub(crate) fn point_partials_as<S: Scalar>(
         | Semilocal::Pbe0Dh => {
             let kind = collinear(kind)?;
             check_semilocal(std::array::from_fn(|i| plain[i]))?;
-            let f = semilocal(kind, std::array::from_fn(|i| variables[i]), relativistic);
+            // The five variables of a density-only or gradient functional: no tangent for the
+            // two kinetic densities it never reads.
+            let variables: [Jet<S, 5>; 5] = std::array::from_fn(|i| Jet::variable(values[i], i));
+            let f = semilocal(kind, variables, relativistic);
             let partials = std::array::from_fn(|i| if i < 5 { f.d[i] } else { S::constant(0.) });
             if !finite(f.v, &partials) {
                 return Err(invalid("nonfinite XC evaluation"));
@@ -605,6 +625,7 @@ pub(crate) fn point_partials_as<S: Scalar>(
             if [0, 1, 2, 4, 5, 6].iter().any(|&i| plain[i] < 0.) {
                 return Err(invalid("point XC requires finite physical densities, diagonal contractions and kinetic densities"));
             }
+            let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
             let f = meta(variables, relativistic)?;
             if !finite(f.v, &f.d) {
                 return Err(invalid("nonfinite meta-GGA evaluation"));
@@ -758,7 +779,7 @@ pub(crate) fn point_third_meta_as<S: Scalar>(
     let seeds = tangent_seeds::<S, 7>(values[0].re() + values[1].re(), META_SEED_POWERS);
     let variables = std::array::from_fn(|i| {
         let inner = Jet::<S>::seeded(values[i], i, seeds[i]);
-        Jet::seeded(Jet::seeded(inner, i, seeds[i]), i, seeds[i])
+        Jet::<_, 7>::seeded(Jet::<_, 7>::seeded(inner, i, seeds[i]), i, seeds[i])
     });
     let f = meta(variables, relativistic)?;
     let half = S::constant(0.5);
@@ -889,7 +910,11 @@ fn pw_slope<S: Scalar>(rs: Jet<S>, params: [f64; 6]) -> Jet<S> {
 }
 fn polarized_pw<S: Scalar>(rs: Jet<S>, [z, plus, minus]: [Jet<S>; 3], derivative: bool) -> Jet<S> {
     let fz = (plus.pow(4. / 3.) + minus.pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.);
-    let evaluate: fn(Jet<S>, [f64; 6]) -> Jet<S> = if derivative { pw_slope::<S> } else { pw::<S> };
+    let evaluate: fn(Jet<S>, [f64; 6]) -> Jet<S> = if derivative {
+        pw_slope::<S>
+    } else {
+        pw::<S, 7>
+    };
     let para = evaluate(rs, [0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294]);
     let ferro = evaluate(rs, [0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517]);
     let stiffness = -evaluate(rs, [0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671]);

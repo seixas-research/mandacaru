@@ -1118,12 +1118,13 @@ pub fn crystal_hamiltonian_and_overlap(
     let exchange = point_exchange(c, result, point, spin)?;
     let potential = result.potential.as_slice();
     let kinetic = super::optics::momentum::kinetic_potential(c, result, spin)?;
-    let hubbard = result.hubbard.as_ref().map(|h| &h.operators[spin]);
+    let hubbard = result.projector_operator(spin);
     let potentials = |local| super::terms::Potentials {
         local,
         moments: result.moment_potential.as_slice(),
         kinetic,
         hubbard,
+        sphere: None,
         exchange: exchange.as_ref(),
     };
     let h = if c.spinor {
@@ -1215,7 +1216,7 @@ fn solve_point_states(
         },
         result.moment_potential.as_slice(),
         super::optics::momentum::kinetic_potential(c, result, spin)?,
-        result.hubbard.as_ref().map(|h| &h.operators[spin]),
+        result.projector_operator(spin),
         exchange.as_ref(),
     )?;
     let energies: Vec<f64> = eps.iter().map(|&e| e + c.reference).collect();

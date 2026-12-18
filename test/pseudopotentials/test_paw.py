@@ -760,6 +760,11 @@ class TestLibrary:
                 # one: no state at or below the reference is the whole test.
                 assert spectrum[0] > channel.eigenvalue + 0.1
                 continue
+            if symbol == "O" and l == 2:
+                # Oxygen's empty d channel is anchored at the continuum threshold
+                # (0.0 Ha, library v4): no state at or below the anchor.
+                assert spectrum[0] > channel.eigenvalue - 1e-4
+                continue
             assert abs(spectrum[0] - channel.eigenvalue) < 1e-4
             assert spectrum[1] > 0.0
 

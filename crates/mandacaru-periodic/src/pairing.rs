@@ -419,6 +419,11 @@ impl Conjugation {
             overlap: self.operator(&source.overlap)?,
             fixed: self.operator(&source.fixed)?,
             projections: self.projections(&source.projections)?,
+            dual_projections: source
+                .dual_projections
+                .as_ref()
+                .map(|c| self.projections(c))
+                .transpose()?,
             lowdin: self.operator(&source.lowdin)?,
             spin_orbit: None,
         })

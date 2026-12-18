@@ -5,6 +5,7 @@
 pub mod angular;
 pub mod assignment;
 pub mod autodiff;
+pub mod block_eigen;
 pub mod checkpoint;
 pub mod constrained;
 pub mod context;
@@ -55,6 +56,7 @@ pub mod symmetry;
 pub mod units;
 pub mod viewer;
 pub mod volumetric;
+pub mod wave_sphere;
 pub mod wigner_seitz;
 
 pub use grid::SpatialGrid;
@@ -135,7 +137,7 @@ pub fn product(values: &[usize]) -> Result<usize> {
         .try_fold(1usize, |n, &v| n.checked_mul(v).ok_or(Error::Overflow))
 }
 
-pub fn finite(values: &[f64], name: &str) -> Result<()> {
+pub fn finite<R: Real>(values: &[R], name: &str) -> Result<()> {
     if values.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {

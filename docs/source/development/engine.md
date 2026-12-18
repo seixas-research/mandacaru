@@ -270,8 +270,8 @@ the writer are hand-written in `mandacaru-parquet`; the one third-party crate,
   and ZSTD. New files use REQUIRED columns, PLAIN encoding and zstd at its fastest
   level (the only one ruzstd 0.8.1 implements), so they can be larger than files
   written with libzstd at level 3.
-- The installed pseudopotential library is dataset format 3, the only format the
-  reader takes; a file of an older format is refused by name.
+- The installed pseudopotential library is dataset format 4; the reader takes formats 3 and 4, and a
+  file of an older format is refused by name.
 
 The user-facing description is in [Hamiltonian caching](../guide/hamiltonian_cache.md)
 and [Parquet files](#native-parquet).

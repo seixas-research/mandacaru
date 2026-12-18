@@ -10,14 +10,28 @@ functional theory and two-body wave-function methods.
 
 1. **Kohn–Sham DFT (`method="dft"`).** Inside each augmentation sphere, the
    all-electron minus smooth-plus-compensation one-center Hartree and
-   exchange–correlation terms are **linearized** around the reference atom's
-   projector density matrix $D^0$ (`paw/onecenter_terms.rs`,
-   `molecular/paw/onecenter.rs`). This gives a constant species offset
-   (`dft_constant` / `one_center_energy`), the linear projector coupling
-   `ks_difference`, and full nonlinear multipole compensation
+   exchange–correlation terms are stored by the dataset **linearized** around the
+   reference atom's projector density matrix $D^0$ (`paw/onecenter_terms.rs`,
+   `molecular/paw/onecenter.rs`): a constant species offset
+   (`dft_constant` / `one_center_energy`) and the linear projector coupling
+   `ks_difference`, beside the full nonlinear multipole compensation
    $\frac{1}{2} Q^T U Q + Q^T W^s$ (molecules) or `hats` + `u`/`uion`/`linear`
-   (crystals), using Blöchl compensation rather than a self-consistent nonlinear
-   Kresse–Joubert one-center KS solver.
+   (crystals) of the Blöchl scheme. The SCF adds what the linearization leaves
+   out, **exact in $D - D^0$** for crystals (orbital and plane-wave routes;
+   spin-polarized, float32): the Hartree remainder
+   $\frac{1}{2}\,\delta D\cdot\Delta W\cdot\delta D$ of the same $\Delta W$ tensor
+   the Hartree–Fock model carries, and the exchange–correlation remainder
+   $E_{xc}[D] - E_{xc}[D^0] - \mathrm{Tr}[v^0 (D - D^0)]$ of the semilocal
+   functionals (LDA and GGA; `mandacaru-paw` `onecenter_xc`, evaluated on the
+   dataset's radial nodes times a Lebedev rule), with their operators in the
+   Hamiltonian and their derivatives in the forces and the stress
+   (`periodic/sphere_hartree.rs`). A meta-GGA, a hybrid, a functional with
+   nonlocal correlation and (for a crystal) a magnetic spinor keep the linear
+   exchange–correlation, and the plane-wave spinor route and the molecular
+   Kohn–Sham routes keep both terms linearized; the result names it
+   (`sphere_linearization` of the crystal result). Dropping the remainders
+   moves the configuration energies of a Cu atom by 0.6–1.0 eV rms against the
+   all-electron atom (the remainders bring it to 0.14–0.23 eV).
 2. **Hartree–Fock and variational quantum methods.** For `rhf`, `uhf`, `ghf`,
    and the variational solvers (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`), the
    two-body one-center electron–electron Coulomb tensor $\Delta W_{abcd}$
@@ -34,8 +48,8 @@ functional theory and two-body wave-function methods.
    `optics/{bse,dielectric}.rs`), `periodic/setup/remainder.rs` supplies the
    beyond-multipole reciprocal transform $E_{ab}(\mathbf{g})$ of
    $\phi_a^*\phi_b - \tilde{\phi}_a^*\tilde{\phi}_b - \hat{Q}_{ab}$ together
-   with `onsite_remainder` ($\Delta W$). Periodic KS SCF intentionally keeps
-   the linearized multipole scheme without wiring `Remainder` into SCF: the
+   with `onsite_remainder` ($\Delta W$). Periodic KS SCF does not wire the
+   inter-atomic `Remainder` into the SCF: the
    zero-multipole remainder produces identically zero potential outside
    $\max(r_g, r_c)$, and `crates/mandacaru-core/tests/paw_audit.rs` verifies
    that its inter-atomic cross term is $< 10^{-5}\ \text{Ha}$ at non-overlapping
@@ -70,9 +84,9 @@ polynomial shape $g_L(r) \propto r^L (1 - r^2 / r_g^2)^3$. On molecules:
   `compensation_center` + `compensation_basis` gradient sum to
   $10^{-10}\text{–}10^{-7}\ \text{eV/\AA}$.
 
-## Format 3 standard, validation gates, and generator invariants
+## Format 3 and 4 standard, validation gates, and generator invariants
 
-- **Format 3 `Variational` standard:** `PawDataset` requires format version 3
+- **Format 3 and 4 `Variational` standard:** `PawDataset` requires format version 3 or 4
   with stored `core_states` (`core_wave_n{n}_l{l}`), generated under the
   variational radial XC scheme (`models::spherical`, `onecenter_terms.rs`).
 - **Validation (`paw/validate/`) and `GhostStateError`:** `mandacaru-build` and

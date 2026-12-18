@@ -1,9 +1,10 @@
 //! The G15 geometry gate (`validate::geometry`): the scan it plans, the minimum it reads from
 //! energies, and the finding it reports; a miss is never a refusal.
+use crate::paw_diagnose_support::{context, dataset_path, read};
 use mandacaru_paw::validate::geometry::{
     self, Kind, CRYSTAL_TOLERANCE, GATE_BASIS, MOLECULE_TOLERANCE, REFERENCES,
 };
-use mandacaru_paw::validate::Status;
+use mandacaru_paw::validate::{confinement, Status};
 
 /// A parabola of curvature `k` with its minimum at `at`, sampled on the plan of `system`.
 fn parabola(system: &str, at: f64, k: f64) -> Vec<(f64, f64)> {
@@ -104,10 +105,50 @@ fn every_reference_names_its_source_and_a_known_builder() {
             "{}",
             r.system
         );
-        assert!(geometry::tolerance(&geometry::reference(r.system).unwrap()) > 0.);
+        assert!(geometry::tolerance(geometry::reference(r.system).unwrap()) > 0.);
     }
     let mut names: Vec<_> = REFERENCES.iter().map(|r| r.system).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), REFERENCES.len());
+}
+
+/// G16: the isolated atom's basis and grid penalties. A small penalty passes, one above the
+/// reporting level is a finding, the energy against the record's reference valence is a
+/// measurement without a threshold, and nothing refuses.
+#[test]
+fn the_confined_atom_rows_separate_the_basis_from_the_grid_and_never_refuse() {
+    let ctx = context();
+    let zinc = read(&ctx, &dataset_path("lda-sr", "Zn"));
+    let reference = zinc.energies["reference_valence"] * 27.211386245988;
+    let rows = |atom: f64, large: f64, fine: f64| {
+        confinement::rows(
+            &zinc,
+            "DZP",
+            0.2,
+            reference + atom,
+            reference + large,
+            reference + fine,
+        )
+        .unwrap()
+    };
+    // Zn LDA, measured: 2.79 eV at DZP and 0.2 A, 2.00 in the large basis, 0.07 on the fine grid.
+    let found = rows(2.79, 2.00, 0.07);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[0].status, Status::Reported);
+    assert!(found[0].threshold.is_none() && !found[0].finding);
+    assert!((found[0].value.unwrap() - 2.79).abs() < 1e-6);
+    // The basis part 0.79 eV is under its level, the grid part 1.93 eV is a finding.
+    assert_eq!(found[1].status, Status::Pass);
+    assert!(!found[1].finding);
+    assert!((found[1].value.unwrap() - 0.79).abs() < 1e-6);
+    assert_eq!(found[2].status, Status::Reported);
+    assert!(found[2].finding && !found[2].status.refuses());
+    assert!((found[2].value.unwrap() - 1.93).abs() < 1e-6);
+    // A basis part above 1 eV is a finding of its own; an atom below the reference is no finding.
+    assert!(rows(1.5, 0.2, 0.2)[1].finding);
+    assert!(rows(-2.0, -2.5, -2.5).iter().all(|r| !r.finding));
+    // A non-finite energy is never a pass.
+    assert!(rows(f64::NAN, 0.0, 0.0)[1].status != Status::Pass);
+    assert_eq!(confinement::LARGE_SIZE, "QZ2P");
 }

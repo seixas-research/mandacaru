@@ -181,8 +181,10 @@ fn every_shipped_file_is_read_and_the_defaults_are_the_two_the_census_found() {
     // the full schema and the fr ones the spin-orbit entries of today's partition, so the counts
     // measured on the library since are these (363 after the 106 files of 2026-11-09, 366 after
     // Cr, Zn and lda-fr Cu on 2026-11-10). The library regenerated and installed on 2026-11-16
-    // carries the full schema in every file (no default applied) and 396 spin-orbit entries.
+    // carries the full schema in every file (no default applied) and 396 spin-orbit entries; the
+    // library regenerated on 2026-12-14 (format 4) adds the spin-orbit entry of the empty d channel
+    // of C, N, O, F, Al, Si and Cl to each of the two fr sets: 396 + 14 = 410.
     assert_eq!(c.semicore_defaults, 0);
     assert_eq!(c.occupation_defaults, 0);
-    assert_eq!(c.spin_orbit_entries, 396);
+    assert_eq!(c.spin_orbit_entries, 410);
 }

@@ -167,15 +167,39 @@ pub fn solve_edited(
 /// [`solve`] of `cell` in the `precision` (`"float64"` or `"float32"`) of the whole calculation:
 /// the float32 SCF stops at the default tolerances, which its arithmetic reaches.
 pub fn solve_in_precision(cell: &Cell, precision: &str) -> Solved {
+    solve_in_precision_basis(cell, precision, "raw")
+}
+
+/// [`solve_in_precision`] in the projector basis `basis` (`"raw"`, the default, or `"dual"`).
+pub fn solve_in_precision_basis(cell: &Cell, precision: &str, basis: &str) -> Solved {
     solve_set(
         cell,
-        "raw",
+        basis,
         "SZ",
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
         precision,
         |_| {},
         |_| {},
+    )
+}
+
+/// [`solve_in_precision_basis`] with `edit` applied to the built crystal before its SCF.
+pub fn solve_in_precision_edited(
+    cell: &Cell,
+    precision: &str,
+    basis: &str,
+    edit: impl FnOnce(&mut Crystal),
+) -> Solved {
+    solve_set(
+        cell,
+        basis,
+        "SZ",
+        Context::new(Some(2), 1 << 30).unwrap(),
+        false,
+        precision,
+        |_| {},
+        edit,
     )
 }
 
@@ -353,6 +377,21 @@ pub fn silicon_scf(
     hubbard: Option<&str>,
     tolerance: ScfTolerance,
 ) -> (Arc<PeriodicSetup>, Solved) {
+    silicon_scf_in(
+        ctx, mesh, symmetry, functional, hubbard, tolerance, "float64",
+    )
+}
+
+/// [`silicon_scf`] in the `precision` (`"float64"` or `"float32"`) of the whole calculation.
+pub fn silicon_scf_in(
+    ctx: &Context,
+    mesh: [usize; 3],
+    symmetry: bool,
+    functional: &'static str,
+    hubbard: Option<&str>,
+    tolerance: ScfTolerance,
+    precision: &str,
+) -> (Arc<PeriodicSetup>, Solved) {
     let a = 10.26 / 2.;
     let datasets = vec![Arc::new(dataset(ctx, "lda-sr", "Si"))];
     let input = SetupInput {
@@ -377,7 +416,7 @@ pub fn silicon_scf(
         kpoints_frac: vec![],
         weights: vec![],
         functional: functional.into(),
-        precision: "float64".into(),
+        precision: precision.into(),
         basis_size: "SZ".into(),
         spinor: false,
         spin: false,

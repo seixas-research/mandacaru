@@ -296,6 +296,12 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
             self.xc_current = [[R::ZERO; 3]; 2];
             return Ok((frozen.clone(), energy));
         }
+        let sphere_functional = match &self.theory {
+            Theory::KohnSham { name, .. } | Theory::SpinorKohnSham { name, .. } => {
+                Some(name.as_str())
+            }
+            _ => None,
+        };
         if let Some(frozen) = &mut self.frozen_hartree {
             let spinor = matches!(self.theory, Theory::SpinorKohnSham { .. });
             let rho_now = charge_density(integrals, densities, spinor)?;
@@ -335,6 +341,43 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
                         Complex::new(R::constant(weight) * moment, R::ZERO),
                     );
                 }
+            }
+            // The spheres' Hartree remainder, quadratic in the change of the density from the
+            // reference: its operator joins the Hartree one (their exchange-correlation is
+            // frozen with the grid's).
+            if let (Some(spheres), Some(name)) = (
+                integrals
+                    .corrections
+                    .as_ref()
+                    .and_then(|c| c.spheres.as_ref()),
+                sphere_functional,
+            ) {
+                let ctx = &integrals.context;
+                let reference = &frozen.reference_densities;
+                let operator = if spinor {
+                    let delta = &densities[0] - &reference[0];
+                    let (first, _) =
+                        spheres.spinor_changes(ctx, name, false, false, &reference[0], &delta)?;
+                    // The charge channel of the operator: the Fock carries it on both spin
+                    // blocks, `component` adds them.
+                    mandacaru_models::noncollinear::component(&first, m, 0)
+                        .map(|z| z * R::constant(0.5))
+                } else {
+                    let d0 = [
+                        reference[0].clone(),
+                        reference.get(1).unwrap_or(&reference[0]).clone(),
+                    ];
+                    let delta = [
+                        &densities[0] - &reference[0],
+                        densities.get(1).map_or_else(
+                            || &densities[0] - &reference[0],
+                            |d| d - reference.get(1).unwrap_or(&reference[0]),
+                        ),
+                    ];
+                    let (first, _) = spheres.changes(ctx, name, false, false, &d0, &delta)?;
+                    first[0].clone()
+                };
+                delta_j += operator;
             }
             let focks = if spinor {
                 let mut f = frozen.reference_focks[0].clone();

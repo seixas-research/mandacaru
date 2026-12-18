@@ -31,7 +31,7 @@ use super::{
     basis_gradient::ShortRange,
     electrostatics::ion_charge,
     gradients::{
-        dense_gradients, hat_overlaps, ion_constants_gradient, ion_overlaps,
+        dense_gradients_of, hat_overlaps, ion_constants_gradient, ion_overlaps,
         short_range_ion_compensation_gradient, DenseGradients,
     },
     ions::LocalPotential,
@@ -100,6 +100,9 @@ pub struct Inputs<'a> {
     pub cores: &'a [Option<Core<'a>>],
     /// The reciprocal cutoff of the dense sums (as of `electrostatics::couplings`).
     pub dense_cutoff: f64,
+    /// The radius of the truncated Coulomb kernel of a cluster in a box (`Pins::truncation`);
+    /// `None` for a periodic crystal.
+    pub truncation: Option<f64>,
 }
 
 /// The state-independent operators the contraction needs: the channel blocks `B_a`, `q` and
@@ -547,8 +550,12 @@ where
             let blocks: Vec<[Block<R>; 3]> = self
                 .sphere_tables()?
                 .iter()
-                .map(|table| table.gradient(kpoint, self.functions).map(R::from_geometry))
-                .collect();
+                .map(|table| {
+                    table
+                        .gradient(kpoint, self.functions)
+                        .map(|g| g.map(R::from_geometry))
+                })
+                .collect::<Result<_>>()?;
             let blocks = Arc::new(blocks);
             lock().push((thread, k, blocks.clone()));
             Ok(f(&blocks))
@@ -661,11 +668,12 @@ where
         if let Some(v) = self.dense.get() {
             return Ok(v);
         }
-        let value = dense_gradients(
+        let value = dense_gradients_of(
             self.ctx,
             self.inputs.shapes,
             &self.inputs.sites,
             self.inputs.dense_cutoff,
+            self.inputs.truncation,
         )?;
         let _ = self.dense.set(value);
         self.dense
@@ -815,7 +823,7 @@ where
         let densities = scf::densities(crystal, &state.bands)?;
         let output = scf::output_fields_on(crystal, ranks, &densities, q)?;
         let exchange = scf::exchange_operators(crystal, &densities, options.exxdiv_treatment)?;
-        let hubbard = scf::hubbard_operators_per_k(crystal, &densities)?;
+        let hubbard = scf::hubbard_operators_per_k_on(crystal, ranks, &densities)?;
         let bands =
             scf::rediagonalize_per_k_on(crystal, ranks, &output, options, &exchange, &hubbard)?;
         let OutputFields {
@@ -855,10 +863,9 @@ where
         hubbard: Option<&Block<R>>,
     ) -> Result<Bands<R>> {
         if hubbard.is_some()
-            && !self
-                .scf
-                .as_ref()
-                .is_some_and(|(c, _)| c.hubbard.as_ref().is_some_and(|h| h.is_active()))
+            && !self.scf.as_ref().is_some_and(|(c, _)| {
+                c.hubbard.as_ref().is_some_and(|h| h.is_active()) || c.has_sphere()
+            })
         {
             return Err(Error::Unsupported(
                 "crystal forces are not available for a DFT+U crystal".into(),

@@ -18,8 +18,11 @@
 //! multiplets ([`Multiplets::extend`]) read the same record, so there is one rule. The tolerance
 //! is [`SEPARATION`], a fixed 1e-6 Hartree (2.7e-5 eV), not tied to the accuracy of the
 //! self-consistent field: the one number those routes already decide degeneracy at.
-use super::super::{bloch_mesh::SEPARATION, invalid};
-use mandacaru_math::{units::Quantity, Result};
+use super::super::{
+    bloch_mesh::{separation, SEPARATION},
+    invalid,
+};
+use mandacaru_math::{units::Quantity, Real, Result};
 use std::collections::BTreeMap;
 
 /// An edge of a window that falls inside a multiplet: the lower of the two neighboring bands
@@ -63,29 +66,32 @@ impl Multiplets {
     /// Records the edges that the `levels` (every eigenvalue, ascending, Hartree) of `channel` at
     /// the fractional k-point `k` put inside a multiplet. Only the bands the crystal keeps are
     /// windows' bands: the levels past them (the rest of the basis) are not, so a window that
-    /// ends at the last kept band holds every band and cuts nothing.
-    pub fn observe(&mut self, channel: usize, k: [f64; 3], levels: &[f64]) {
+    /// ends at the last kept band holds every band and cuts nothing. The levels are in the scalar
+    /// of the calculation and are compared at [`separation`] of it; the splitting is recorded as
+    /// the number a message prints.
+    pub fn observe<R: Real>(&mut self, channel: usize, k: [f64; 3], levels: &[R]) {
         let hi = self.occupied[channel];
         let levels = &levels[..levels.len().min(self.bands)];
+        let gap = separation::<R>();
         for v in 1..hi.min(levels.len()) {
-            let splitting = (levels[hi - v] - levels[hi - v - 1]).abs();
-            if splitting <= SEPARATION {
+            let splitting = (levels[hi - v] - levels[hi - v - 1]).mag();
+            if splitting <= gap {
                 self.valence[channel].entry(v).or_insert(Cut {
                     channel,
                     lower: hi - v - 1,
                     k,
-                    splitting,
+                    splitting: splitting.report(),
                 });
             }
         }
         for c in 1..levels.len().saturating_sub(hi) {
-            let splitting = (levels[hi + c] - levels[hi + c - 1]).abs();
-            if splitting <= SEPARATION {
+            let splitting = (levels[hi + c] - levels[hi + c - 1]).mag();
+            if splitting <= gap {
                 self.conduction[channel].entry(c).or_insert(Cut {
                     channel,
                     lower: hi + c - 1,
                     k,
-                    splitting,
+                    splitting: splitting.report(),
                 });
             }
         }

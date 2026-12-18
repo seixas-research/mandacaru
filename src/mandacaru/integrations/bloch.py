@@ -39,8 +39,8 @@ def check_geometry(calculation, geometry):
 
 
 def kspace_model(calculation, reference):
-    """Build the crystal-momentum Bloch model for ``crystal_orbitals='k-space'``, or return ``None``."""
-    if calculation._crystal_orbitals != "k-space" or calculation._supplied_model is not None or calculation._load_hamiltonian is not None:
+    """Build the crystal-momentum Bloch model for ``crystal_orbitals='k-space'``, or return ``None`` (an embedding is one site of the mesh's supercell: no crystal momentum)."""
+    if calculation._crystal_orbitals != "k-space" or calculation._supplied_model is not None or calculation._load_hamiltonian is not None or calculation._embedding is not None:
         return None
     spec = None if calculation._active_spec is None else json.dumps(calculation._active_spec)
     with calculation._stage("Bloch k-space orbital transformation"):

@@ -297,17 +297,17 @@ impl<R: Erfc> Polarizability<R> {
 pub fn dyson<R: Erfc>(
     ctx: &Context,
     chi: &DMatrix<Complex<R>>,
-    wavevectors: &[[f64; 3]],
+    wavevectors: &[[R; 3]],
 ) -> Result<ScreenedInteraction<R>> {
     let coulomb: Vec<R> = wavevectors
         .iter()
         .map(|v| {
-            let q2 = v.iter().map(|x| x * x).sum::<f64>();
-            R::constant(if q2 < 1e-14 {
-                0.
+            let q2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if q2 < R::constant(1e-14) {
+                R::ZERO
             } else {
-                (4. * PI / q2).sqrt()
-            })
+                (R::constant(4.) * R::constant(PI) / q2).root()
+            }
         })
         .collect();
     dyson_with_kernel(ctx, chi, wavevectors, &coulomb)
@@ -318,7 +318,7 @@ pub fn dyson<R: Erfc>(
 pub fn dyson_with_kernel<R: Erfc>(
     ctx: &Context,
     chi: &DMatrix<Complex<R>>,
-    wavevectors: &[[f64; 3]],
+    wavevectors: &[[R; 3]],
     coulomb: &[R],
 ) -> Result<ScreenedInteraction<R>> {
     let n = wavevectors.len();

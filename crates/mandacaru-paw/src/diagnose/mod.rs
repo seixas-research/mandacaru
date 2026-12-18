@@ -29,6 +29,7 @@ pub mod ghosts;
 pub mod intruding;
 pub mod kappa;
 pub mod quality;
+pub mod reciprocal;
 pub mod reconstruct;
 pub mod reference;
 pub mod scattering;
@@ -41,8 +42,8 @@ use self::{
     intruding::{failed_acceptance, intruding_s_miss},
     reference::{AeLogs, AllElectron},
     scattering::{
-        high_energy_errors, scattering_errors, unprojected_errors, PHASE_TOLERANCE,
-        RESONANCE_TOLERANCE, UNPROJECTED_TOLERANCE,
+        high_energy_errors, scattering_errors, second_reference_errors, unprojected_errors,
+        PHASE_TOLERANCE, RESONANCE_TOLERANCE, UNPROJECTED_TOLERANCE,
     },
     view::{Key, Smooth},
 };
@@ -101,6 +102,10 @@ pub struct Diagnosis {
     pub ghosts: BTreeMap<usize, f64>,
     /// `(near, far)` phase errors (rad) of every channel.
     pub phases: BTreeMap<Key, [f64; 2]>,
+    /// `(near, far)` phase errors (rad) around the references that hold no electron, the second
+    /// reference of a semicore channel above all ([`scattering::second_reference_errors`]); a
+    /// finding, filled by [`Diagnosis::run`] only.
+    pub second_phases: BTreeMap<Key, [f64; 2]>,
     /// The largest phase error (rad) of every `j`-averaged channel from its first reference up
     /// to [`scattering::HIGH_ENERGY`] (G4-3); filled by [`Diagnosis::run`], not by the search.
     pub high_phases: BTreeMap<usize, f64>,
@@ -140,6 +145,7 @@ impl Diagnosis {
         Ok(Self {
             ghosts: ghost_errors(ctx, smooth, Some(ae))?,
             phases: scattering_errors(ctx, smooth, ae, cache)?,
+            second_phases: second_reference_errors(ctx, smooth, ae, cache)?,
             high_phases: high_energy_errors(ctx, smooth, ae, cache)?,
             unprojected: unprojected_errors(ctx, smooth, ae, cache)?,
             s_miss,
@@ -303,5 +309,9 @@ pub fn diagnose_record_with_unprojected_on(
     let smooth = Smooth::scalar(ctx, dataset)?;
     let ae = AllElectron::new(atom, smooth.atomic_number, &smooth.frozen, &smooth.semicore);
     let missing = quality::unprojected_missing_states(&smooth, &ae)?;
+    // A Dirac record carries its `j` branches: their scattering phases (G3, "j-branch" rows) are
+    // part of every diagnosis, the one the validation of an installed file runs included. Without
+    // this a file sweep never saw them (Pt `lda-fr`: 0.101 rad on the p1/2 branch, 2 x the limit).
+    let diagnosis = diagnosis.with_branch_phases(ctx, dataset, &ae, cache)?;
     Ok((diagnosis, missing))
 }

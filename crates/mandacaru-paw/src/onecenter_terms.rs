@@ -13,7 +13,11 @@ use super::{
     onecenter_radial::{gradient_first_edge, radial_coulomb, three_j_squared, trapezoid},
 };
 use mandacaru_math::{Context, Result};
-use mandacaru_models::{spherical, xc::exchange_hole_batch};
+use mandacaru_models::{
+    spherical,
+    xc::{exchange_hole_batch, hybrid_batch, point_batch},
+    Semilocal,
+};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -50,31 +54,81 @@ pub(crate) fn nodes_inside(r: &[f64], radius: f64) -> usize {
     (r.partition_point(|x| *x < radius) + 1).min(r.len())
 }
 
-/// Short-range hole-model semilocal exchange energy and radial potentials `(energy, local, gradient)`.
-fn short_range_hole(
+/// The radial semilocal exchange functional a sphere's frozen term is built from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SphereExchange {
+    /// The hole model's short-range exchange at screening `omega`: the part exact exchange takes.
+    ShortRange(f64),
+    /// `hole(0) - PBE_x`: what a screened hybrid's grid puts in place of PBE's exchange,
+    /// taken at weight one (the grid carries it on the smooth density only).
+    Replacement,
+}
+
+/// The functional's energy per volume and its two potential pieces for one unpolarized
+/// radial density `(energy, d/dn, 2 d/dsigma . n')`, node by node.
+fn exchange_curves(
+    ctx: &Context,
+    density: &[f64],
+    slope: &[f64],
+    exchange: SphereExchange,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let grid = density.len();
+    match exchange {
+        SphereExchange::ShortRange(omega) => {
+            let values = density
+                .iter()
+                .zip(slope)
+                .flat_map(|(n, s)| [*n, s * s])
+                .collect::<Vec<_>>();
+            let hole = exchange_hole_batch(ctx, &values, omega)?;
+            let hole = hole.as_slice();
+            Ok((
+                (0..grid).map(|i| hole[3 * i]).collect(),
+                (0..grid).map(|i| hole[3 * i + 1]).collect(),
+                (0..grid).map(|i| 2. * hole[3 * i + 2] * slope[i]).collect(),
+            ))
+        }
+        SphereExchange::Replacement => {
+            // The hybrid's point function with no exact exchange is PBE with its exchange replaced
+            // by the hole model: less PBE's own, what remains is `hole(0) - PBE_x` (the
+            // correlation cancels). The grid applies it above its density floor only.
+            let mut values = Vec::with_capacity(7 * grid);
+            for (n, s) in density.iter().zip(slope) {
+                let (half, quarter) = (0.5 * n.max(0.), 0.25 * s * s);
+                values.extend_from_slice(&[half, half, quarter, quarter, quarter, 0., 0.]);
+            }
+            let hybrid = hybrid_batch(ctx, &values, 0., 0.)?;
+            let pbe = point_batch(ctx, Semilocal::Pbe, &values, false)?;
+            let (hybrid, pbe) = (hybrid.as_slice(), pbe.as_slice());
+            let mut curves = (vec![0.; grid], vec![0.; grid], vec![0.; grid]);
+            for i in (0..grid).filter(|&i| density[i] > HOLE_FLOOR) {
+                let d = |k: usize| hybrid[8 * i + k] - pbe[8 * i + k];
+                curves.0[i] = d(0);
+                curves.1[i] = 0.5 * (d(1) + d(2));
+                curves.2[i] = 2. * 0.25 * (d(3) + d(4) + d(5)) * slope[i];
+            }
+            Ok(curves)
+        }
+    }
+}
+
+/// The density below which the hole model is zero (`exchange_hole_batch`).
+const HOLE_FLOOR: f64 = 1e-12;
+
+/// Radial semilocal exchange energy and potentials `(energy, local, gradient)`.
+fn radial_exchange(
     ctx: &Context,
     r: &[f64],
     shell: &[f64],
     density: &[f64],
-    omega: f64,
+    exchange: SphereExchange,
 ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
     let slope = gradient_first_edge(r, density)?;
-    let values = density
-        .iter()
-        .zip(&slope)
-        .flat_map(|(n, s)| [*n, s * s])
+    let (energy, local, gradient) = exchange_curves(ctx, density, &slope, exchange)?;
+    let integrand = (0..r.len())
+        .map(|i| energy[i] * shell[i])
         .collect::<Vec<_>>();
-    let hole = exchange_hole_batch(ctx, &values, omega)?;
-    let hole = hole.as_slice();
-    let grid = r.len();
-    let integrand = (0..grid)
-        .map(|i| hole[3 * i] * shell[i])
-        .collect::<Vec<_>>();
-    Ok((
-        trapezoid(r, &integrand),
-        (0..grid).map(|i| hole[3 * i + 1]).collect(),
-        (0..grid).map(|i| 2. * hole[3 * i + 2] * slope[i]).collect(),
-    ))
+    Ok((trapezoid(r, &integrand), local, gradient))
 }
 
 /// `(X0 - V.D0, {l: V_l})`: the reference atom's one-center short-range semilocal
@@ -94,6 +148,28 @@ pub fn frozen_exchange_terms(
     smooth_core: &[f64],
     channels: &[Occupied<'_>],
     omega: f64,
+    basis: Basis,
+) -> Result<(f64, Vec<Block>)> {
+    frozen_terms(
+        ctx,
+        r,
+        core_density,
+        smooth_core,
+        channels,
+        SphereExchange::ShortRange(omega),
+        basis,
+    )
+}
+
+/// [`frozen_exchange_terms`] for any [`SphereExchange`] functional: `(X0 - V.D0, {l: V_l})` with
+/// `X0 = (E[n1 + n_c] - E[n_c]) - E[n1~ + n~_c]`.
+pub fn frozen_terms(
+    ctx: &Context,
+    r: &[f64],
+    core_density: Option<&[f64]>,
+    smooth_core: &[f64],
+    channels: &[Occupied<'_>],
+    exchange: SphereExchange,
     basis: Basis,
 ) -> Result<(f64, Vec<Block>)> {
     let grid = r.len();
@@ -128,12 +204,12 @@ pub fn frozen_exchange_terms(
                 *n += core;
             }
         }
-        let (side_energy, local, gradient) = short_range_hole(ctx, r, &shell, &n, omega)?;
+        let (side_energy, local, gradient) = radial_exchange(ctx, r, &shell, &n, exchange)?;
         energy[side] = side_energy;
         potentials.push((local, gradient));
     }
     let core_energy = match core_density {
-        Some(core) => short_range_hole(ctx, r, &shell, core, omega)?.0,
+        Some(core) => radial_exchange(ctx, r, &shell, core, exchange)?.0,
         None => 0.,
     };
     let inside = nodes_inside(

@@ -145,6 +145,33 @@ fn hole_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, omega: f64) -> Result<Je
     };
     Ok(-0.75 * (3. / PI).cbrt() * rho.pow(4. / 3.) * enhancement)
 }
+/// PBE's exchange energy per volume of an unpolarized `(rho, sigma)`: the semilocal part the hybrid's
+/// hole model replaces.
+fn pbe_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
+    let kf = (3. * PI * PI * rho).pow(1. / 3.);
+    let s2 = sigma / (4. * kf * kf * rho * rho);
+    let beta = 0.06672455060314922;
+    -0.75
+        * (3. / PI).cbrt()
+        * rho.pow(4. / 3.)
+        * (1. + 0.804 - 0.804 / (1. + (beta * PI * PI / 3.) * s2 / 0.804))
+}
+/// The hole model at screening `omega` less `replacement` times what the hybrid's grid puts in
+/// place of PBE's exchange, `hole(0) - PBE_x`: `hole(omega) - replacement (hole(0) - PBE_x)`. With
+/// `replacement = 0` it is the hole model alone, the same expression.
+fn replaced_hole<S: Scalar>(
+    rho: Jet<S>,
+    sigma: Jet<S>,
+    omega: f64,
+    replacement: f64,
+) -> Result<Jet<S>> {
+    let screened = hole_exchange(rho, sigma, omega)?;
+    if replacement == 0. {
+        return Ok(screened);
+    }
+    let replaced = hole_exchange(rho, sigma, 0.)? - pbe_exchange(rho, sigma);
+    Ok(screened - replacement * replaced)
+}
 fn gauss_nodes<const N: usize>() -> [(f64, f64); N] {
     std::array::from_fn(|i| {
         let mut z = (PI * (i as f64 + 0.75) / (N as f64 + 0.5)).cos();
@@ -265,13 +292,7 @@ pub(super) fn hybrid_eval_scaled<S: Scalar>(
         if rho.re() <= 2e-12 {
             continue;
         }
-        let kf = (3. * PI * PI * rho).pow(1. / 3.);
-        let s2 = sigma / (4. * kf * kf * rho * rho);
-        let beta = 0.06672455060314922;
-        let pbe = -0.75
-            * (3. / PI).cbrt()
-            * rho.pow(4. / 3.)
-            * (1. + 0.804 - 0.804 / (1. + (beta * PI * PI / 3.) * s2 / 0.804));
+        let pbe = pbe_exchange(rho, sigma);
         if relativistic {
             let phi = super::relativistic_exchange_factor(rho);
             let mut hole_corr = hole_exchange(rho, sigma, 0.)? - pbe;
@@ -297,9 +318,20 @@ pub fn exchange_hole_hessian_batch<S: Real + Scalar>(
     values: &[S],
     omega: f64,
 ) -> Result<Buffer<S>> {
+    exchange_hole_hessian_replaced_batch(ctx, values, omega, 0.)
+}
+/// [`exchange_hole_hessian_batch`] of the hole model less `replacement` times `hole(0) - PBE_x`
+/// (see [`exchange_hole_replaced_batch`]).
+pub fn exchange_hole_hessian_replaced_batch<S: Real + Scalar>(
+    ctx: &Context,
+    values: &[S],
+    omega: f64,
+    replacement: f64,
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if !omega.is_finite()
             || omega < 0.
+            || !replacement.is_finite()
             || values.len() % 2 != 0
             || values
                 .iter()
@@ -319,7 +351,7 @@ pub fn exchange_hole_hessian_batch<S: Real + Scalar>(
                 let c = super::tangent_seeds::<S, 2>(Scalar::re(x[0]), [0.25, 4. / 3.]);
                 let rho = Jet::seeded(Jet::<S>::seeded(x[0], 0, c[0]), 0, c[0]);
                 let sigma = Jet::seeded(Jet::<S>::seeded(x[1], 1, c[1]), 1, c[1]);
-                let e = hole_exchange(rho, sigma, omega)?;
+                let e = replaced_hole(rho, sigma, omega, replacement)?;
                 let mixed = <S as Scalar>::constant(0.5) * (e.d[0].d[1] + e.d[1].d[0]);
                 y.copy_from_slice(&[
                     e.v.v,
@@ -347,7 +379,20 @@ pub fn exchange_hole_curve(
     sigma: [f64; 3],
     omega: f64,
 ) -> Result<([f64; 3], [f64; 3])> {
-    if !omega.is_finite() || omega < 0. || rho.iter().chain(&sigma).any(|v| !v.is_finite()) {
+    exchange_hole_replaced_curve(rho, sigma, omega, 0.)
+}
+/// [`exchange_hole_curve`] of the hole model less `replacement` times `hole(0) - PBE_x`.
+pub fn exchange_hole_replaced_curve(
+    rho: [f64; 3],
+    sigma: [f64; 3],
+    omega: f64,
+    replacement: f64,
+) -> Result<([f64; 3], [f64; 3])> {
+    if !omega.is_finite()
+        || omega < 0.
+        || !replacement.is_finite()
+        || rho.iter().chain(&sigma).any(|v| !v.is_finite())
+    {
         return Err(invalid(
             "exchange hole requires a finite curve and screening",
         ));
@@ -355,10 +400,11 @@ pub fn exchange_hole_curve(
     if rho[0] <= 1e-12 {
         return Ok(([0.; 3], [0.; 3]));
     }
-    let e = hole_exchange(
+    let e = replaced_hole(
         Jet::variable(Taylor2::new(rho), 0),
         Jet::variable(Taylor2::new(sigma), 1),
         omega,
+        replacement,
     )?;
     let (a, b) = (e.d[0].c, e.d[1].c);
     if a.iter().chain(&b).any(|v| !v.is_finite()) {
@@ -373,9 +419,21 @@ pub fn exchange_hole_batch<S: Real + Scalar>(
     values: &[S],
     omega: f64,
 ) -> Result<Buffer<S>> {
+    exchange_hole_replaced_batch(ctx, values, omega, 0.)
+}
+/// [`exchange_hole_batch`] of the hole model less `replacement` times `hole(0) - PBE_x`: the
+/// functional of a screened hybrid's sphere whose exact-exchange fraction is `1 / replacement`
+/// (the sphere weights the replacement at one and the short-range hole at `-fraction`).
+pub fn exchange_hole_replaced_batch<S: Real + Scalar>(
+    ctx: &Context,
+    values: &[S],
+    omega: f64,
+    replacement: f64,
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if !omega.is_finite()
             || omega < 0.
+            || !replacement.is_finite()
             || values.len() % 2 != 0
             || values
                 .iter()
@@ -391,7 +449,12 @@ pub fn exchange_hole_batch<S: Real + Scalar>(
             .zip(out.as_mut_slice().chunks_exact_mut(3))
         {
             if Scalar::re(x[0]) > 1e-12 {
-                let result = hole_exchange(Jet::variable(x[0], 0), Jet::variable(x[1], 1), omega)?;
+                let result = replaced_hole(
+                    Jet::variable(x[0], 0),
+                    Jet::variable(x[1], 1),
+                    omega,
+                    replacement,
+                )?;
                 y.copy_from_slice(&[result.v, result.d[0], result.d[1]]);
                 if y.iter().any(|v| !Real::is_finite_value(*v)) {
                     return Err(invalid("nonfinite exchange hole result"));
@@ -444,18 +507,28 @@ pub fn point_batch(
     values: &[f64],
     relativistic: bool,
 ) -> Result<Buffer<f64>> {
+    point_batch_as(ctx, kind, values, relativistic)
+}
+/// [`point_batch`] in the arithmetic of `S` (the one expression of each functional, formed from
+/// `S` variables): eight numbers per row of seven, the energy and the seven partials.
+pub fn point_batch_as<S: Real + Scalar>(
+    ctx: &Context,
+    kind: Semilocal,
+    values: &[S],
+    relativistic: bool,
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if values.len() % 7 != 0 {
             return Err(invalid(
                 "point XC input must contain seven variables per row",
             ));
         }
-        let mut out = ctx.allocate::<f64>(product(&[values.len() / 7, 8])?)?;
+        let mut out = ctx.allocate::<S>(product(&[values.len() / 7, 8])?)?;
         for (input, output) in values
             .chunks_exact(7)
             .zip(out.as_mut_slice().chunks_exact_mut(8))
         {
-            let (energy, partials) = point_partials(
+            let (energy, partials) = point_partials_as(
                 kind,
                 [
                     input[0], input[1], input[2], input[3], input[4], input[5], input[6],
@@ -467,4 +540,100 @@ pub fn point_batch(
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    /// `(rho, sigma)` pairs of an atom's core, bond and tail.
+    const PAIRS: [f64; 8] = [0.3, 0.05, 0.02, 4e-4, 1.2, 0.8, 0.07, 0.02];
+
+    fn batch(ctx: &Context, omega: f64, replacement: f64) -> Vec<f64> {
+        exchange_hole_replaced_batch(ctx, &PAIRS, omega, replacement)
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    }
+
+    #[test]
+    fn no_replacement_is_the_hole_model_to_the_bit() {
+        let ctx = Context::new(Some(1), 1 << 24).unwrap();
+        let plain = exchange_hole_batch(&ctx, &PAIRS, 0.11).unwrap();
+        assert_eq!(plain.as_slice(), batch(&ctx, 0.11, 0.));
+        let (plain, replaced) = (
+            exchange_hole_hessian_batch(&ctx, &PAIRS, 0.11).unwrap(),
+            exchange_hole_hessian_replaced_batch(&ctx, &PAIRS, 0.11, 0.).unwrap(),
+        );
+        assert_eq!(plain.as_slice(), replaced.as_slice());
+    }
+
+    #[test]
+    fn the_replacement_is_the_hole_less_weight_times_hole_at_zero_less_pbe_exchange() {
+        let ctx = Context::new(Some(1), 1 << 24).unwrap();
+        let weight = 4.;
+        let screened = batch(&ctx, 0.11, 0.);
+        let replaced = batch(&ctx, 0.11, weight);
+        for (i, pair) in PAIRS.chunks_exact(2).enumerate() {
+            // PBE's exchange of the unpolarized pair, from the point functions: the hybrid with no
+            // exact exchange is PBE with its exchange replaced by `hole(0)`.
+            let half = [
+                0.5 * pair[0],
+                0.5 * pair[0],
+                0.25 * pair[1],
+                0.25 * pair[1],
+                0.25 * pair[1],
+                0.,
+                0.,
+            ];
+            let hybrid = hybrid_batch(&ctx, &half, 0., 0.).unwrap();
+            let pbe = point_batch(&ctx, Semilocal::Pbe, &half, false).unwrap();
+            let owed = hybrid.as_slice()[0] - pbe.as_slice()[0];
+            let expected = screened[3 * i] - weight * owed;
+            assert!(
+                (replaced[3 * i] - expected).abs() < 1e-12 * (1. + expected.abs()),
+                "pair {i}: {} against {expected}",
+                replaced[3 * i]
+            );
+        }
+    }
+
+    #[test]
+    fn the_replaced_hessian_is_the_derivative_of_the_replaced_gradient() {
+        let ctx = Context::new(Some(1), 1 << 24).unwrap();
+        for weight in [0., 4.] {
+            let hessian = exchange_hole_hessian_replaced_batch(&ctx, &PAIRS, 0.11, weight).unwrap();
+            for (i, pair) in PAIRS.chunks_exact(2).enumerate() {
+                let h = hessian.as_slice();
+                for axis in 0..2 {
+                    let step = 1e-5 * pair[axis];
+                    let at = |sign: f64| {
+                        let mut moved = [pair[0], pair[1]];
+                        moved[axis] += sign * step;
+                        let e = exchange_hole_replaced_batch(&ctx, &moved, 0.11, weight).unwrap();
+                        (e.as_slice()[1], e.as_slice()[2])
+                    };
+                    let (plus, minus) = (at(1.), at(-1.));
+                    let numeric = [
+                        (plus.0 - minus.0) / (2. * step),
+                        (plus.1 - minus.1) / (2. * step),
+                    ];
+                    // `(e_rho_rho, e_rho_sigma)` along rho, `(e_rho_sigma, e_sigma_sigma)` along sigma.
+                    let analytic = if axis == 0 {
+                        [h[6 * i + 3], h[6 * i + 4]]
+                    } else {
+                        [h[6 * i + 4], h[6 * i + 5]]
+                    };
+                    for k in 0..2 {
+                        assert!(
+                            (numeric[k] - analytic[k]).abs() < 1e-5 * (1. + analytic[k].abs()),
+                            "weight {weight}, pair {i}, axis {axis}: {} against {}",
+                            numeric[k],
+                            analytic[k]
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

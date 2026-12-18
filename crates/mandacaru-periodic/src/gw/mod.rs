@@ -32,6 +32,7 @@ use crate::{
     invalid,
     optics::bse::{pair_density, values},
     optics::dielectric::{columns, Kernel as OptKernel, Request as Optical},
+    real::PeriodicReal,
     response::setup::Setup,
     screening::{
         bloch::Bloch,
@@ -45,11 +46,24 @@ use crate::{
     terms::{self, Potentials},
     wannier::sampling::Frame,
 };
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{archive::Scalar, raised_tolerance, storage::Precision, Real, Result, C64};
 
 pub mod bands;
 mod onecenter;
+
+/// `value` held to `[low, high]` (the limits float64 values, rounded once to the scalar).
+fn clamped<R: Real>(value: R, low: f64, high: f64) -> R {
+    let (low, high) = (R::constant(low), R::constant(high));
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
 use serde_json::json;
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
@@ -134,6 +148,9 @@ pub struct GwResult {
     pub ibz_qpoints: usize,
     pub full_kpoints: usize,
     pub wall_time_s: f64,
+    /// The scalar the run was computed in: float32 for a float32 crystal (the values above are
+    /// this type's, carried to `f64`, the one place they leave it), else float64.
+    pub precision: Precision,
 }
 
 impl GwResult {
@@ -219,18 +236,21 @@ impl GwResult {
 }
 
 /// Evaluate $\langle \psi_{n\mathbf{k}} | V_{xc} | \psi_{n\mathbf{k}} \rangle = \varepsilon^{\text{KS}}_{n\mathbf{k}} - \langle \psi_{n\mathbf{k}} | H_{\text{no-xc}} | \psi_{n\mathbf{k}} \rangle$.
-fn vxc_expectation_at(
-    sampler: &Sampler<'_>,
-    frames: &[Vec<Frame>],
+fn vxc_expectation_at<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    frames: &[Vec<Frame<R>>],
     k_indices: &[usize],
-) -> Result<Vec<Vec<Vec<f64>>>> {
+) -> Result<Vec<Vec<Vec<R>>>>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
     let state = sampler.state;
     let ctx = &crystal.context;
     let n = crystal.grid.index.points();
-    let mut fft = mandacaru_math::fft::Fft3::new(ctx, crystal.grid.index.shape())?;
+    let mut fft = mandacaru_math::fft::Fft3::<R>::new(ctx, crystal.grid.index.shape())?;
 
-    let mut total_rho = ctx.allocate::<f64>(n)?;
+    let mut total_rho = ctx.allocate::<R>(n)?;
     if crystal.spinor {
         total_rho
             .as_mut_slice()
@@ -239,7 +259,7 @@ fn vxc_expectation_at(
         for r in 0..n {
             total_rho.as_mut_slice()[r] = (0..crystal.spins)
                 .map(|s| state.density.as_slice()[s * n + r])
-                .sum();
+                .sum::<R>();
         }
     }
     let electro = electrostatic_in(
@@ -279,6 +299,7 @@ fn vxc_expectation_at(
                         moments: electro.moments.as_slice(),
                         kinetic: None,
                         hubbard: None,
+                        sphere: None,
                         exchange: None,
                     },
                 )?
@@ -291,6 +312,7 @@ fn vxc_expectation_at(
                         moments: electro.moments.as_slice(),
                         kinetic: None,
                         hubbard: None,
+                        sphere: None,
                         exchange: None,
                     },
                     Some(&mut ws),
@@ -325,6 +347,7 @@ fn vxc_expectation_at(
                 )?),
                 _ => None,
             };
+            let hub_op = state.with_sphere(hub_op, s, crystal.spinor);
             let (ks_levels, _, y) = if crystal.spinor {
                 crate::spinor::diagonalize_with_solver(
                     crystal,
@@ -369,46 +392,47 @@ fn vxc_expectation_at(
 
 /// Compute Godby–Needs plasmon-pole parameters `(omega_pole, residue)` for one `q`-block
 /// from `W(q, 0)` and `W(q, i * omega_p)`.
-struct PpmBlock {
+struct PpmBlock<R: PeriodicReal> {
     /// Plasmon pole frequencies `Omega_{GG'}` (Hartree).
-    omega: DMatrix<f64>,
+    omega: DMatrix<R>,
     /// Effective weights `A_{GG'} / (2 Omega_{GG'})` (Hartree Bohr^3).
-    weight: DMatrix<C64>,
+    weight: DMatrix<Complex<R>>,
 }
 
-fn build_ppm_blocks(
-    w0: &[Block],
-    wp: &[Block],
-    bare_diag: &[Vec<f64>],
-    bare_off: &[Vec<Vec<f64>>],
+/// The pole parameters of every block. The bare interaction is diagonal in the plane-wave basis
+/// (`bare_diag`); the gates that drop a pole of a vanishing screening are float64 values held
+/// above the rounding of the type.
+fn build_ppm_blocks<R: PeriodicReal>(
+    w0: &[Block<R>],
+    wp: &[Block<R>],
+    bare_diag: &[Vec<R>],
     omega_p: f64,
-) -> Vec<PpmBlock> {
-    let wp2 = omega_p * omega_p;
+) -> Vec<PpmBlock<R>> {
+    let wp2 = R::constant(omega_p * omega_p);
+    let screening_floor: R = raised_tolerance(1e-12, 64);
+    let ratio_floor: R = raised_tolerance(1e-8, 64);
+    let two = R::constant(2.0);
     w0.iter()
         .zip(wp)
         .enumerate()
         .map(|(qi, (b0, bp))| {
             let ng = b0.g.len();
-            let mut omega = DMatrix::<f64>::zeros(ng, ng);
-            let mut weight = DMatrix::<C64>::zeros(ng, ng);
+            let mut omega = DMatrix::<R>::zeros(ng, ng);
+            let mut weight = DMatrix::<Complex<R>>::zeros(ng, ng);
             for i in 0..ng {
                 for j in 0..ng {
-                    let v_bare = if i == j {
-                        bare_diag[qi][i]
-                    } else {
-                        bare_off[qi][i][j]
-                    };
-                    let dw0 = b0.screened[(i, j)] - C64::new(v_bare, 0.0);
-                    let dwp = bp.screened[(i, j)] - C64::new(v_bare, 0.0);
+                    let v_bare = if i == j { bare_diag[qi][i] } else { R::ZERO };
+                    let dw0 = b0.screened[(i, j)] - Complex::new(v_bare, R::ZERO);
+                    let dwp = bp.screened[(i, j)] - Complex::new(v_bare, R::ZERO);
                     let denom = dw0.re - dwp.re;
-                    if denom.abs() > 1e-12 && dw0.re < -1e-12 {
+                    if denom.mag() > screening_floor && dw0.re < -screening_floor {
                         let ratio = dwp.re / denom;
-                        if ratio > 1e-8 {
+                        if ratio > ratio_floor {
                             let om2 = wp2 * ratio;
-                            let om = om2.sqrt();
+                            let om = om2.root();
                             let a = -dw0 * om2;
                             omega[(i, j)] = om;
-                            weight[(i, j)] = a / (2.0 * om);
+                            weight[(i, j)] = a / (two * om);
                         }
                     }
                 }
@@ -426,8 +450,8 @@ pub(crate) struct QStarMap {
     pub(crate) translation: [f64; 3],
 }
 
-pub(crate) fn detect_q_and_k_symmetry(
-    sampler: &Sampler<'_>,
+pub(crate) fn detect_q_and_k_symmetry<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     enable: bool,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<QStarMap>) {
@@ -614,7 +638,9 @@ pub(crate) fn detect_q_and_k_symmetry(
 
 /// Cartesian point-group rotation matrices $R_c = A W A^{-1}$ for tensor symmetrization.
 /// Falls back to `[I]` for magnetic spinor crystals without time-reversal symmetry.
-pub(crate) fn cartesian_point_group(sampler: &Sampler<'_>) -> Vec<Matrix3<f64>> {
+pub(crate) fn cartesian_point_group<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+) -> Vec<Matrix3<f64>> {
     let crystal = sampler.crystal;
     if crystal.spinor && !crystal.time_reversal {
         return vec![Matrix3::identity()];
@@ -655,17 +681,22 @@ pub(crate) fn cartesian_point_group(sampler: &Sampler<'_>) -> Vec<Matrix3<f64>> 
         .collect()
 }
 
-pub(crate) fn unfold_w_blocks(
-    ibz_blocks: &[Block],
+pub(crate) fn unfold_w_blocks<R: PeriodicReal>(
+    ibz_blocks: &[Block<R>],
     q_maps: &[QStarMap],
     mesh: &MeshIndex,
     lattice: &Matrix3<f64>,
     reciprocal: &Matrix3<f64>,
     cutoff: f64,
     truncation: CoulombTruncation,
-) -> Result<Vec<Block>> {
+) -> Result<Vec<Block<R>>> {
     use std::collections::HashMap;
     let mut full = Vec::with_capacity(q_maps.len());
+    let (lattice_r, reciprocal_r, cutoff_r) = (
+        lattice.map(R::constant),
+        reciprocal.map(R::constant),
+        R::constant(cutoff),
+    );
     for (t, map) in q_maps.iter().enumerate() {
         let rep = &ibz_blocks[map.rep];
         if !map.time_reversed
@@ -682,13 +713,17 @@ pub(crate) fn unfold_w_blocks(
             continue;
         }
         let steps = interaction::folded(mesh, t);
-        let q = interaction::vector(reciprocal, mesh, steps);
-        let g = crate::screening::medium::within(lattice, q, cutoff);
-        let vectors: Vec<[f64; 3]> = g
+        let q = interaction::vector(&reciprocal_r, mesh, steps);
+        let g = crate::screening::medium::within(&lattice_r, q, cutoff_r);
+        let vectors: Vec<[R; 3]> = g
             .iter()
             .map(|gv| {
-                let g_cart =
-                    reciprocal * nalgebra::Vector3::new(gv[0] as f64, gv[1] as f64, gv[2] as f64);
+                let g_cart = reciprocal_r
+                    * nalgebra::Vector3::new(
+                        R::constant(gv[0] as f64),
+                        R::constant(gv[1] as f64),
+                        R::constant(gv[2] as f64),
+                    );
                 [q[0] + g_cart[0], q[1] + g_cart[1], q[2] + g_cart[2]]
             })
             .collect();
@@ -701,7 +736,7 @@ pub(crate) fn unfold_w_blocks(
             .ok_or_else(|| invalid("singular symmetry rotation in GW q-unfolding"))?;
         let ng = g.len();
         let mut g_idx = vec![0usize; ng];
-        let mut phases = vec![C64::new(1.0, 0.0); ng];
+        let mut phases = vec![Complex::new(R::ONE, R::ZERO); ng];
         let mut misses = 0usize;
         for (i, &gv) in g.iter().enumerate() {
             let v = nalgebra::Vector3::new(
@@ -726,14 +761,15 @@ pub(crate) fn unfold_w_blocks(
                 * (g_rep[0] as f64 * map.translation[0]
                     + g_rep[1] as f64 * map.translation[1]
                     + g_rep[2] as f64 * map.translation[2]);
-            phases[i] = C64::from_polar(1.0, phase_arg);
+            let phase = C64::from_polar(1.0, phase_arg);
+            phases[i] = Complex::new(R::constant(phase.re), R::constant(phase.im));
         }
-        let mut screened = DMatrix::<C64>::zeros(ng, ng);
+        let mut screened = DMatrix::<Complex<R>>::zeros(ng, ng);
         for i in 0..ng {
             let ri = g_idx[i];
             if ri == usize::MAX {
                 screened[(i, i)] =
-                    C64::new(interaction::coulomb_kernel(vectors[i], truncation), 0.0);
+                    Complex::new(interaction::coulomb_kernel(vectors[i], truncation), R::ZERO);
                 continue;
             }
             for j in 0..ng {
@@ -770,7 +806,7 @@ pub(crate) fn unfold_w_blocks(
 /// planes of the grid's highest resolved index `n_a = (N_a - 1) / 2` lie `2 pi n_a / |a_a|` from
 /// the origin, less the longest mesh vector (and the shell-closing slack of
 /// [`crate::screening::medium::within`]).
-pub fn exchange_limit(sampler: &Sampler<'_>, mesh: &MeshIndex) -> f64 {
+pub fn exchange_limit<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex) -> f64 {
     let shape = sampler.crystal.grid.index.shape();
     let planes = (0..3)
         .map(|a| {
@@ -789,23 +825,24 @@ pub fn exchange_limit(sampler: &Sampler<'_>, mesh: &MeshIndex) -> f64 {
 
 /// `(screened, bare)` heads of the `q = 0` term (`None` for the spherical truncation, whose
 /// kernel is finite at `q = 0`: its head is the Dyson solve's own).
-pub(crate) fn q0_head(
-    sampler: &Sampler<'_>,
+pub(crate) fn q0_head<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     truncation: CoulombTruncation,
     eps: &Matrix3<f64>,
-) -> Result<Option<(f64, f64)>> {
+) -> Result<Option<(R, R)>> {
+    let (reciprocal, eps) = (sampler.reciprocal_in(), eps.map(R::constant));
     Ok(match truncation {
         CoulombTruncation::None => Some((
-            interaction::head_average(&sampler.reciprocal, mesh, eps, HEAD_ORDER)?,
-            interaction::head_average(&sampler.reciprocal, mesh, &Matrix3::identity(), HEAD_ORDER)?,
+            interaction::head_average(&reciprocal, mesh, &eps, HEAD_ORDER)?,
+            interaction::head_average(&reciprocal, mesh, &Matrix3::identity(), HEAD_ORDER)?,
         )),
         CoulombTruncation::Slab2D { axis, thickness } => Some(interaction::slab_head_average(
-            &sampler.reciprocal,
+            &reciprocal,
             mesh,
             axis,
-            thickness,
-            eps,
+            R::constant(thickness),
+            &eps,
             SLAB_HEAD_ORDER,
         )?),
         CoulombTruncation::Spherical0D { .. } => None,
@@ -814,6 +851,22 @@ pub(crate) fn q0_head(
 
 pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Result<GwResult> {
     let started = std::time::Instant::now();
+    let mut result = crate::optics::in_scalar!(sampler, |read| g0w0_in(read, mesh, request))?;
+    result.wall_time_s = started.elapsed().as_secs_f64();
+    Ok(result)
+}
+
+/// The $G_0W_0$ run in the scalar of the crystal's precision: the screening, the pair densities,
+/// the plasmon-pole sums and the quasiparticle solve are `R`; the geometry tables (vectors,
+/// mini-zone means) are float64 and rounded once, and the result (the report) is `f64`.
+fn g0w0_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &GwRequest,
+) -> Result<GwResult>
+where
+    Complex<R>: Scalar,
+{
     if !(request.cutoff.is_finite() && request.cutoff > 0.0) {
         return Err(invalid("G0W0 cutoff must be finite and positive"));
     }
@@ -827,6 +880,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         return Err(invalid("G0W0 requires a Gamma-anchored k-mesh"));
     }
     let limit = exchange_limit(sampler, mesh);
+    let (lattice_r, reciprocal_r) = (sampler.lattice_in(), sampler.reciprocal_in());
     let exchange_cutoff = match request.exchange_cutoff {
         None => limit,
         Some(c) if !(c.is_finite() && c > 0.0) => {
@@ -865,36 +919,36 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     optical.cutoff = request.cutoff;
     let macroscopic = columns(sampler, mesh, &optical, Some(&frames))?;
     let static_tensor = macroscopic
-        .tensor(C64::new(0.0, 0.0))?
-        .map(|row| row.map(|v| v.re));
+        .tensor(Complex::new(R::ZERO, R::ZERO))?
+        .map(|row| row.map(|v| v.re.report()));
     let eps = Matrix3::from_fn(|a, b| static_tensor[a][b]);
     let head = q0_head(sampler, mesh, request.truncation, &eps)?;
-    let head_bare = head.map_or(0.0, |h| h.1);
+    let head_bare = head.map_or(R::ZERO, |h| h.1);
 
     // Midgap Fermi level for RPA screening.
-    let mut homo = f64::NEG_INFINITY;
-    let mut lumo = f64::INFINITY;
+    let mut homo = R::constant(f64::NEG_INFINITY);
+    let mut lumo = R::constant(f64::INFINITY);
     for (s, channel) in frames.iter().enumerate() {
         let occ = occupied[s];
         for f in channel {
             let e = f.energies.as_slice();
-            if occ > 0 {
-                homo = homo.max(e[occ - 1]);
+            if occ > 0 && e[occ - 1] > homo {
+                homo = e[occ - 1];
             }
-            if occ < e.len() {
-                lumo = lumo.min(e[occ]);
+            if occ < e.len() && e[occ] < lumo {
+                lumo = e[occ];
             }
         }
     }
-    let fermi = 0.5 * (homo + lumo);
-    let width = ((lumo - homo) * 0.05).clamp(1e-4, 1e-2);
+    let fermi = R::constant(0.5) * (homo + lumo);
+    let width = clamped((lumo - homo) * R::constant(0.05), 1e-4, 1e-2);
 
     let medium = Medium {
         ctx,
         grid: &crystal.grid,
         volume,
-        fermi,
-        width,
+        fermi: fermi.report(),
+        width: width.report(),
         degeneracy: sampler.degeneracy(),
         smearing: Smearing::FermiDirac,
         constrained: false,
@@ -906,7 +960,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         workers: None,
     };
     let points = crystal.grid.index.points();
-    let states: Vec<Vec<Bloch<'_>>> = frames
+    let states: Vec<Vec<Bloch<'_, R>>> = frames
         .iter()
         .map(|channel| {
             channel
@@ -914,7 +968,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                 .map(|frame| Bloch {
                     fractional: frame.fractional,
                     energies: frame.energies.as_slice(),
-                    target: vec![0.0; frame.energies.as_slice().len()],
+                    target: vec![R::ZERO; frame.energies.as_slice().len()],
                     samples: &frame.samples,
                     projections: Some(&frame.projections),
                     points,
@@ -928,9 +982,9 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     let mut wp_ibz = Vec::with_capacity(q_reps.len());
     for &t in &q_reps {
         let steps = interaction::folded(mesh, t);
-        let q = interaction::vector(&sampler.reciprocal, mesh, steps);
-        let g = crate::screening::medium::within(&sampler.lattice, q, request.cutoff);
-        let mut pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = Vec::with_capacity(states.len() * nk);
+        let q = interaction::vector(&reciprocal_r, mesh, steps);
+        let g = crate::screening::medium::within(&lattice_r, q, R::constant(request.cutoff));
+        let mut pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> = Vec::with_capacity(states.len() * nk);
         for channel in &states {
             for k in 0..nk {
                 pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
@@ -938,14 +992,10 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         }
         for (omega_imag, dst) in [(0.0, &mut w0_ibz), (request.omega_p, &mut wp_ibz)] {
             let held = medium.polarizability_held_at(q, g.clone(), &pairs, nk, omega_imag)?;
-            let root: Vec<f64> = held
+            let root: Vec<R> = held
                 .vectors
                 .iter()
-                .map(|&v| {
-                    interaction::coulomb_kernel(v, request.truncation)
-                        .max(0.0)
-                        .sqrt()
-                })
+                .map(|&v| interaction::coulomb_root(v, request.truncation))
                 .collect();
             let solved = crate::screening::dyson_with_kernel(ctx, &held.chi, &held.vectors, &root)?;
             let inverse = solved.inverse_dielectric;
@@ -981,23 +1031,21 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {
-            let inv_eps = 1.0 / model.optical_epsilon(mode).max(1.0);
+            let inv_eps = R::constant(1.0 / model.optical_epsilon(mode).max(1.0));
             for b in &mut w0 {
-                b.screened *= C64::new(inv_eps, 0.0);
+                b.screened *= Complex::new(inv_eps, R::ZERO);
             }
             for b in &mut wp {
-                b.screened *= C64::new(inv_eps, 0.0);
+                b.screened *= Complex::new(inv_eps, R::ZERO);
             }
         }
     }
 
     // Build bare Coulomb tables (with mini-zone averages for 3D untruncated case) and attach q=0 head.
-    let mut bare_diag = Vec::with_capacity(w0.len());
-    let mut bare_off = Vec::with_capacity(w0.len());
+    let mut bare_diag: Vec<Vec<R>> = Vec::with_capacity(w0.len());
     for (qi, b0) in w0.iter_mut().enumerate() {
         let ng = b0.g.len();
-        let mut diag = vec![0.0f64; ng];
-        let off = vec![vec![0.0f64; ng]; ng];
+        let mut diag = vec![R::ZERO; ng];
         for i in 0..ng {
             let centre: [i32; 3] =
                 std::array::from_fn(|a| b0.steps[a] + mesh.size[a] as i32 * b0.g[i][a] as i32);
@@ -1006,14 +1054,14 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                     head_bare
                 } else {
                     let avg = interaction::cell_average(
-                        &sampler.reciprocal,
+                        &reciprocal_r,
                         mesh,
                         centre,
                         &Matrix3::identity(),
                         HEAD_ORDER,
                     )?;
                     let v_pt = interaction::coulomb_kernel(b0.vectors[i], request.truncation);
-                    if v_pt > 1e-14 {
+                    if v_pt > R::constant(1e-14) {
                         let ratio = avg / v_pt;
                         b0.screened[(i, i)] *= ratio;
                         wp[qi].screened[(i, i)] *= ratio;
@@ -1027,22 +1075,20 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
             }
         }
         bare_diag.push(diag);
-        bare_off.push(off);
     }
 
     if let Some((head_w, head_bare)) = head {
         if let Some(origin) = w0[0].g.iter().position(|g| *g == [0, 0, 0]) {
-            w0[0].screened[(origin, origin)] = C64::new(head_w, 0.0);
+            w0[0].screened[(origin, origin)] = Complex::new(head_w, R::ZERO);
             // At imaginary frequency omega_p, use static-screened head scaled by 1/(1 + omega_p^2).
-            let head_wp = head_w
-                + (head_bare - head_w) * (request.omega_p * request.omega_p)
-                    / (1.0 + request.omega_p * request.omega_p);
-            wp[0].screened[(origin, origin)] = C64::new(head_wp, 0.0);
+            let omega_squared = R::constant(request.omega_p) * R::constant(request.omega_p);
+            let head_wp = head_w + (head_bare - head_w) * omega_squared / (R::ONE + omega_squared);
+            wp[0].screened[(origin, origin)] = Complex::new(head_wp, R::ZERO);
         }
     }
 
-    let ppm = build_ppm_blocks(&w0, &wp, &bare_diag, &bare_off, request.omega_p);
-    let mut v_xc_reps: Vec<Vec<Vec<f64>>> = if !request.symmetry && crystal.points.len() < nk {
+    let ppm = build_ppm_blocks(&w0, &wp, &bare_diag, request.omega_p);
+    let mut v_xc_reps: Vec<Vec<Vec<R>>> = if !request.symmetry && crystal.points.len() < nk {
         let (vxc_reps_k, vxc_map, _, _) = detect_q_and_k_symmetry(sampler, mesh, true);
         let vxc_ibz = vxc_expectation_at(sampler, &frames, &vxc_reps_k)?;
         vxc_ibz
@@ -1053,18 +1099,18 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         vxc_expectation_at(sampler, &frames, &k_reps)?
     };
 
-    let scale = 1.0 / (nk as f64 * volume);
+    let scale = R::constant(1.0 / (nk as f64 * volume));
     let window = |occ: usize| match request.bands {
         Some((nv, nc)) => (occ.saturating_sub(nv), (occ + nc).min(total_bands)),
         None => (0, total_bands),
     };
     // Sigma_x on its own vectors, one mesh vector at a time (their augmentation tables are the
     // largest objects of the run): -sum_{m occupied, G} |M_nm(q + G)|^2 v(q + G) / (N_k Omega).
-    let mut sigma_x = vec![vec![vec![0.0f64; total_bands]; nk]; frames.len()];
+    let mut sigma_x = vec![vec![vec![R::ZERO; total_bands]; nk]; frames.len()];
     let smooth = Remainders::absent();
     for b0 in &w0 {
-        let g = crate::screening::medium::within(&sampler.lattice, b0.q, exchange_cutoff);
-        let engine = Engine::new(ctx, &crystal.grid, b0.q, &g)?;
+        let g = crate::screening::medium::within(&lattice_r, b0.q, R::constant(exchange_cutoff));
+        let engine = Engine::<R>::new(ctx, &crystal.grid, b0.q, &g)?;
         let mut weights = Vec::with_capacity(g.len());
         for (gv, &vector) in g.iter().zip(&engine.vectors) {
             let centre: [i32; 3] =
@@ -1073,7 +1119,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                 head_bare
             } else if request.truncation == CoulombTruncation::None {
                 interaction::cell_average(
-                    &sampler.reciprocal,
+                    &reciprocal_r,
                     mesh,
                     centre,
                     &Matrix3::identity(),
@@ -1085,13 +1131,13 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         }
         let augmentation = Augmentation::new(crystal, &setup, &smooth, &engine.vectors)?;
         let mut scratch = engine.scratch(ctx)?;
-        let mut row = vec![C64::default(); g.len()];
+        let mut row = vec![Complex::new(R::ZERO, R::ZERO); g.len()];
         for (s, channel) in frames.iter().enumerate() {
             let occ = occupied[s];
             let (b_start, b_end) = window(occ);
             for &k in &k_reps {
                 let (left, right) = (&channel[k], &channel[mesh.shift(k, b0.steps)]);
-                let (l_vals, r_vals) = (values(ctx, left)?, values(ctx, right)?);
+                let (l_vals, r_vals) = (values(left)?, values(right)?);
                 for n_band in b_start..b_end {
                     for m in 0..occ {
                         pair_density(
@@ -1102,7 +1148,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                             (n_band, m),
                             &mut row,
                         )?;
-                        let term: f64 = row
+                        let term: R = row
                             .iter()
                             .zip(&weights)
                             .map(|(r_g, &v_g)| r_g.norm_sqr() * v_g)
@@ -1114,7 +1160,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         }
     }
     // The sphere terms, set against each other in projector space (`onecenter`).
-    let spheres = onecenter::Spheres::new(ctx, &setup)?;
+    let spheres = onecenter::Spheres::<R>::new(ctx, &setup)?;
     for (s, channel) in frames.iter().enumerate() {
         let (b_start, b_end) = window(occupied[s]);
         let exchange = spheres.exchange(channel, occupied[s]);
@@ -1127,19 +1173,22 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         }
     }
     let mut qp_states = Vec::new();
-    let mut qp_eigenvalues = vec![vec![0.0; total_bands]; frames.len() * nk];
+    let mut qp_eigenvalues = vec![vec![R::ZERO; total_bands]; frames.len() * nk];
+    let eta = R::constant(request.damping);
+    let eta2 = eta * eta;
+    let step_floor: R = raised_tolerance(1e-6, 64);
+    let (tenth, one) = (R::constant(0.1), R::ONE);
 
     for (s, channel) in frames.iter().enumerate() {
         let occ = occupied[s];
         let (b_start, b_end) = window(occ);
-        let sigma_c_at = |omega: f64,
+        let sigma_c_at = |omega: R,
                           k_target: usize,
                           n_band: usize,
-                          m_dens: &[(DMatrix<C64>, &[f64])]|
-         -> (f64, f64) {
-            let mut re_sc = 0.0f64;
-            let mut d_sc = 0.0f64;
-            let eta2 = request.damping * request.damping;
+                          m_dens: &[(DMatrix<Complex<R>>, &[R])]|
+         -> (R, R) {
+            let mut re_sc = R::ZERO;
+            let mut d_sc = R::ZERO;
             for (qi, block_ppm) in ppm.iter().enumerate() {
                 let (ref mat, e_kq) = m_dens[qi];
                 let ng = block_ppm.omega.nrows();
@@ -1150,7 +1199,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                         let m1 = mat[(g1, m)].conj();
                         for g2 in 0..ng {
                             let om = block_ppm.omega[(g1, g2)];
-                            if om <= 0.0 {
+                            if om <= R::ZERO {
                                 continue;
                             }
                             let w_eff = block_ppm.weight[(g1, g2)];
@@ -1172,27 +1221,27 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         };
 
         // Precompute pair densities per (q, k) for IBZ representative k-points and bands in [b_start, b_end).
-        let mut rep_qp_bands: Vec<Vec<(f64, f64, f64, f64, f64, f64)>> =
+        let mut rep_qp_bands: Vec<Vec<(R, R, R, R, R, R)>> =
             vec![Vec::with_capacity(b_end - b_start); k_reps.len()];
         for (rep_i, &k) in k_reps.iter().enumerate() {
             let e_ks_k = channel[k].energies.as_slice();
             let left = &channel[k];
-            let l_vals = values(ctx, left)?;
+            let l_vals = values(left)?;
 
-            let mut per_n_dens: Vec<Vec<(DMatrix<C64>, &[f64])>> =
+            let mut per_n_dens: Vec<Vec<(DMatrix<Complex<R>>, &[R])>> =
                 vec![Vec::with_capacity(w0.len()); b_end - b_start];
             for b0 in &w0 {
                 let kp = mesh.shift(k, b0.steps);
                 let right = &channel[kp];
-                let r_vals = values(ctx, right)?;
+                let r_vals = values(right)?;
                 let e_kq = right.energies.as_slice();
-                let engine = Engine::new(ctx, &crystal.grid, b0.q, &b0.g)?;
+                let engine = Engine::<R>::new(ctx, &crystal.grid, b0.q, &b0.g)?;
                 let augmentation =
                     Augmentation::new(crystal, &setup, &remainders, &engine.vectors)?;
                 let mut scratch = engine.scratch(ctx)?;
-                let mut row = vec![C64::default(); b0.g.len()];
+                let mut row = vec![Complex::new(R::ZERO, R::ZERO); b0.g.len()];
                 for (ni, n_band) in (b_start..b_end).enumerate() {
-                    let mut mat = DMatrix::<C64>::zeros(b0.g.len(), total_bands);
+                    let mut mat = DMatrix::<Complex<R>>::zeros(b0.g.len(), total_bands);
                     for m in 0..total_bands {
                         pair_density(
                             &engine,
@@ -1213,21 +1262,21 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                 let sx = sigma_x[s][k][n_band];
                 let vxc = v_xc_reps[s][rep_i][n_band];
                 let (mut sc, dsc_dw) = sigma_c_at(e_ks, k, n_band, &per_n_dens[ni]);
-                let z = (1.0 / (1.0 - dsc_dw)).clamp(0.1, 1.0);
+                let z = clamped(one / (one - dsc_dw), 0.1, 1.0);
                 let mut e_qp = e_ks + z * (sx + sc - vxc);
                 if request.self_consistent_omega {
                     for _ in 0..5 {
                         let (sc_new, d_new) = sigma_c_at(e_qp, k, n_band, &per_n_dens[ni]);
                         let f_val = e_qp - e_ks - (sx + sc_new - vxc);
-                        let f_der = 1.0 - d_new;
-                        let step = if f_der.abs() > 0.1 {
+                        let f_der = one - d_new;
+                        let step = if f_der.mag() > tenth {
                             f_val / f_der
                         } else {
-                            0.0
+                            R::ZERO
                         };
                         e_qp -= step;
                         sc = sc_new;
-                        if step.abs() < 1e-6 {
+                        if step.mag() < step_floor {
                             break;
                         }
                     }
@@ -1241,8 +1290,8 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
             let e_ks_k = channel[k].energies.as_slice();
             qp_eigenvalues[s * nk + k].copy_from_slice(e_ks_k);
             let rep_i = k_mapping[k];
-            let mut shift_v = 0.0;
-            let mut shift_c = 0.0;
+            let mut shift_v = R::ZERO;
+            let mut shift_c = R::ZERO;
             for (ni, n_band) in (b_start..b_end).enumerate() {
                 let (e_ks, sx, sc, vxc, z, e_qp) = rep_qp_bands[rep_i][ni];
                 qp_eigenvalues[s * nk + k][n_band] = e_qp;
@@ -1256,12 +1305,12 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
                     k_index: k,
                     band: n_band,
                     k_frac: channel[k].fractional,
-                    e_ks,
-                    sigma_x: sx,
-                    sigma_c: sc,
-                    v_xc: vxc,
-                    z,
-                    e_qp,
+                    e_ks: e_ks.report(),
+                    sigma_x: sx.report(),
+                    sigma_c: sc.report(),
+                    v_xc: vxc.report(),
+                    z: z.report(),
+                    e_qp: e_qp.report(),
                 });
             }
             for b in 0..b_start {
@@ -1274,29 +1323,39 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
     }
 
     // Compute direct and indirect KS and QP band gaps.
-    let gap_stats = |evals: &[Vec<f64>]| -> (f64, f64) {
-        let mut vbm = f64::NEG_INFINITY;
-        let mut cbm = f64::INFINITY;
-        let mut direct = f64::INFINITY;
+    let gap_stats = |evals: &[Vec<R>]| -> (f64, f64) {
+        let mut vbm = R::constant(f64::NEG_INFINITY);
+        let mut cbm = R::constant(f64::INFINITY);
+        let mut direct = R::constant(f64::INFINITY);
         for (s, &occ) in occupied.iter().enumerate() {
             for k in 0..nk {
                 let row = &evals[s * nk + k];
                 if occ > 0 && occ < row.len() {
-                    vbm = vbm.max(row[occ - 1]);
-                    cbm = cbm.min(row[occ]);
-                    direct = direct.min(row[occ] - row[occ - 1]);
+                    if row[occ - 1] > vbm {
+                        vbm = row[occ - 1];
+                    }
+                    if row[occ] < cbm {
+                        cbm = row[occ];
+                    }
+                    if row[occ] - row[occ - 1] < direct {
+                        direct = row[occ] - row[occ - 1];
+                    }
                 }
             }
         }
-        (direct, cbm - vbm)
+        (direct.report(), (cbm - vbm).report())
     };
-    let ks_evals: Vec<Vec<f64>> = frames
+    let ks_evals: Vec<Vec<R>> = frames
         .iter()
         .flat_map(|ch| ch.iter().map(|f| f.energies.as_slice().to_vec()))
         .collect();
     let (ks_direct_gap, ks_indirect_gap) = gap_stats(&ks_evals);
     let (qp_direct_gap, qp_indirect_gap) = gap_stats(&qp_eigenvalues);
 
+    let qp_eigenvalues: Vec<Vec<f64>> = qp_eigenvalues
+        .iter()
+        .map(|row| row.iter().map(|e| e.report()).collect())
+        .collect();
     Ok(GwResult {
         states: qp_states,
         qp_eigenvalues,
@@ -1312,6 +1371,7 @@ pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Res
         ibz_kpoints: k_reps.len(),
         ibz_qpoints: q_reps.len(),
         full_kpoints: nk,
-        wall_time_s: started.elapsed().as_secs_f64(),
+        wall_time_s: 0.0,
+        precision: R::PRECISION,
     })
 }

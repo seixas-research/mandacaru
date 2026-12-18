@@ -223,8 +223,10 @@ class TestPAWLCAO:
         # one-center exchange to the screened pair integrals and left out the
         # spheres' frozen short-range semilocal exchange (-0.18 eV on H2). Then
         # -30.140551 -> -30.139526 eV with the regenerated hydrogen dataset
-        # (H2 has no core, so the core-valence exchange does not enter).
-        assert energy == pytest.approx(-30.139526, abs=1e-3)
+        # (H2 has no core, so the core-valence exchange does not enter). Then
+        # -30.146537 eV on 2026-12-16, when the spheres took the all-electron side of the
+        # grid's hole(0) - PBE_x replacement (-7.0 meV on H2).
+        assert energy == pytest.approx(-30.146537, abs=1e-3)
         energies = result.scf.snapshot()
         assert energies["functional"] == "hse06"
         assert energies["xc_energy"] < 0.0 < energies["hartree_energy"]
@@ -237,7 +239,13 @@ class TestPAWLCAO:
         The exact UKS value is -1.517 mHa (an all-electron radial SCF); the
         remaining 0.31 mHa is the PAW basis shape (the PAW PBE energy of this
         atom is 3.8 mHa high, and its one-center PBE carries the same
-        unpolarized linearization). Before the correction: -2.248 mHa."""
+        unpolarized linearization). Before the correction: -2.248 mHa. Then
+        -1.995 mHa on 2026-12-16, when the spheres took the all-electron side
+        of the grid's hole(0) - PBE_x replacement (frozen, linear in the total
+        density: 0.18 mHa from the exact value away, closed shells toward theirs),
+        and -1.869 mHa once that term carried its exact spin-scaling remainder,
+        the same one the short-range part carries (0.48 -> 0.35 mHa from -1.517;
+        every closed shell is bit-identical to before)."""
         energy = {}
         for xc in ("pbe", "hse06"):
             atoms = Atoms("H", positions=[[0, 0, 0]], cell=[9] * 3,
@@ -246,14 +254,19 @@ class TestPAWLCAO:
             energy[xc] = _run(atoms, xc=xc, grid_spacing=0.25,
                               basis={"name": "PAW-LCAO", "size": "DZP"})
         difference = to_hartree(energy["hse06"] - energy["pbe"], "eV")
-        assert difference == pytest.approx(-0.00183, abs=0.00005)
+        assert difference == pytest.approx(-0.001869, abs=0.00005)
 
     @pytest.mark.parametrize("molecule_, h, shift, homo", [
-        ("H2O", 0.3, 0.017072, -1.608), ("H2", 0.25, -0.00364, -1.237)])
+        ("H2O", 0.3, 0.016225, -1.599), ("H2", 0.25, -0.003948, -1.237)])
     def test_the_paw_hybrid_shift_of_a_closed_shell_is_pinned(
             self, molecule_, h, shift, homo):
         """HSE06 - PBE and the HOMO shift (PAW-LCAO DZP, pbe-sr, 9 Angstrom
-        box): water +17.07 mHa and HOMO shift -1.608 eV, hydrogen -3.64 mHa.
+        box): water +16.23 mHa and HOMO shift -1.599 eV, hydrogen -3.95 mHa.
+        Re-pinned on 2026-12-16 from +17.07 mHa / -1.608 eV and -3.64 mHa: the
+        spheres now carry the all-electron side of the grid's hole(0) - PBE_x
+        replacement (water -1.04 mHa, hydrogen -0.34 mHa, measured on the v4 set
+        against +17.26 and -3.61 mHa before it; the +17.07 pin was already stale on
+        the v4 set).
         Water was +13.49 mHa and -1.616 eV (the Python-era engine, and the
         first native one) before the oxygen 1s core exchanged with the valence
         under the screened kernel; hydrogen has no core and did not move.
@@ -360,11 +373,11 @@ class TestTheFunctionalNames:
     @pytest.mark.parametrize("xc", ["lda", "pbe", "rpbe", "pbesol", "r2scan",
                                     "hse06", "b3lyp", "pbe0",
                                     "b2plyp", "pbe0-dh", "hse06-dh",
-                                    "pbe+rvv10", "r2scan+rvv10"])
+                                    "pbe+rvv10", "r2scan+rvv10", "hse06+rvv10"])
     def test_a_canonical_name_is_kept(self, xc):
         assert Mandacaru(method="dft", basis=self.SZ, xc=xc).xc == xc
 
-    @pytest.mark.parametrize("xc", ["PBE", "lda+rvv10", "hse06+rvv10",
+    @pytest.mark.parametrize("xc", ["PBE", "lda+rvv10",
                                     "r2scan-rvv10", "r2scan_rvv10", "b3lyp+rvv10"])
     def test_any_other_spelling_is_refused(self, xc):
         with pytest.raises(ValueError, match="canonical XC name"):

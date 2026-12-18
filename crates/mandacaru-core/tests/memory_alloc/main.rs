@@ -245,5 +245,6 @@ mod periodic_load_memory;
 mod periodic_node_map_memory;
 mod periodic_pair_engine_memory;
 mod periodic_state_memory;
+mod periodic_stress_memory;
 mod two_body_memory;
 mod variational_gradient_factor_memory;

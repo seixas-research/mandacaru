@@ -15,13 +15,11 @@ impl PyContext {
         confinement: Option<PyReadonlyArray1<'py, f64>>,
         functional: &str,
         relativity: &str,
-        polish: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let model = mandacaru_models::atom::AtomModel {
             functional: functional.to_string(),
             relativity: mandacaru_models::relativity::Treatment::parse(relativity)
                 .map_err(error)?,
-            polish,
             j_shares: mandacaru_models::configuration::JShares::LowerFirst,
         };
         let options = mandacaru_models::atom::AtomOptions {

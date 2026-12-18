@@ -17,12 +17,12 @@ use super::{
     coulomb::{Cell, Kernel},
     functions::{axis_sources, shifted_coefficients, Functions},
 };
-use crate::{
-    invalid, response::setup::Setup, screening::transitions::Remainders,
-    setup::remainder::onsite_remainder, Crystal,
-};
+use crate::{invalid, response::setup::Setup, screening::transitions::Remainders, Crystal};
 use mandacaru_math::{fft::Fft3, product, Buffer, Context, Result, C64};
-use mandacaru_paw::{onecenter::Basis, onecenter::Projector as OneCenterProjector};
+use mandacaru_paw::{
+    onecenter::Basis, onecenter::Projector as OneCenterProjector,
+    onecenter_dataset::onsite_remainder,
+};
 use nalgebra::{DMatrix, Vector3};
 use std::f64::consts::PI;
 
@@ -980,12 +980,12 @@ pub(crate) fn onsite_factors(
 
 /// `1/4 (W[abcd] + W[cdab] + conj W[badc] + conj W[dcba])`: the part of a one-center tensor that
 /// has the symmetries of a Coulomb pair integral of complex orbitals.
-pub(crate) fn coulomb_symmetrized(
-    w: &mandacaru_paw::onecenter::Tensor,
-) -> mandacaru_paw::onecenter::Tensor {
+pub(crate) fn coulomb_symmetrized<R: mandacaru_math::Real>(
+    w: &mandacaru_paw::onecenter::Tensor<R>,
+) -> mandacaru_paw::onecenter::Tensor<R> {
     let n = w.n;
     let at = |a: usize, b: usize, c: usize, d: usize| ((a * n + b) * n + c) * n + d;
-    let mut data = vec![C64::default(); w.data.len()];
+    let mut data = vec![num_complex::Complex::new(R::ZERO, R::ZERO); w.data.len()];
     for a in 0..n {
         for b in 0..n {
             for c in 0..n {
@@ -994,7 +994,7 @@ pub(crate) fn coulomb_symmetrized(
                         + w.data[at(c, d, a, b)]
                         + w.data[at(b, a, d, c)].conj()
                         + w.data[at(d, c, b, a)].conj())
-                        * 0.25;
+                        * R::constant(0.25);
                 }
             }
         }

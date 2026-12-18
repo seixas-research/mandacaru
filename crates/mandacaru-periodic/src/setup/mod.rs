@@ -12,6 +12,7 @@ pub mod images;
 pub mod ions;
 pub mod kmesh;
 pub mod matrices;
+pub mod medium;
 pub mod parse;
 pub mod projection_table;
 pub mod provider;
@@ -36,8 +37,9 @@ pub mod symmetry;
 pub use blocks::{ion_operator, multipole_blocks, overlap_operator};
 pub use matrices::{kpoint_matrices, MatrixAssembly};
 pub use parse::{
-    create_setup, create_setup_directed, create_setup_with_ghosts, parse_directions_json,
-    parse_ghosts_json, parse_input_json, AtomSpec, SetupInput,
+    create_medium_setup, create_medium_setup_directed, create_setup, create_setup_directed,
+    create_setup_with_ghosts, parse_directions_json, parse_ghosts_json, parse_input_json, AtomSpec,
+    SetupInput,
 };
 pub use provider::{Core, Inputs, Operators, SetupDerivatives};
 pub use symmetry::Symmetry;
@@ -65,6 +67,12 @@ pub struct Pins {
     pub alias_operations: usize,
     pub dense_cutoff: f64,
     pub compensation_cutoff: f64,
+    /// The radius of the truncated Coulomb kernel of a cluster in a box with open boundaries
+    /// ([`PeriodicSetup::with_open_boundaries`]); `None` for a periodic crystal.
+    pub truncation: Option<f64>,
+    /// The k-points are the targets of an exact exchange built from the states of another listing
+    /// of the same cell ([`PeriodicSetup::with_exchange_targets`]), so they need not form a mesh.
+    pub exchange_targets: bool,
 }
 
 /// The complete recipe and geometry of a periodic PAW problem.
@@ -243,6 +251,40 @@ impl PeriodicSetup {
         ranks: Ranks<'_>,
         share: &Share,
     ) -> Result<CrystalComponents> {
+        if !self.has_orbitals() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "this setup has no orbital basis, so it has no orbital crystal: build its \
+                 `medium_in`"
+                    .into(),
+            ));
+        }
+        self.components_with(ctx, ranks, share)
+    }
+
+    /// The projectors of a float32 setup in a raw projector basis on the dual radial functions of
+    /// the datasets ([`crate::projector_carry`]); `None` at float64 and in the dual basis, which
+    /// keep the projections they have.
+    fn dual_projectors(&self, ctx: &Context) -> Result<Option<Vec<spheres::Projector>>> {
+        if self.dual || self.precision != mandacaru_math::storage::Precision::Float32 {
+            return Ok(None);
+        }
+        crate::projector_carry::dual_projectors(
+            ctx,
+            &self.datasets,
+            &self.atoms_species,
+            &self.projectors,
+        )
+        .map(Some)
+    }
+
+    /// [`Self::components`] for a setup with or without orbitals: the k points of a setup
+    /// without them are records of a label and a weight.
+    fn components_with(
+        &self,
+        ctx: &Context,
+        ranks: Ranks<'_>,
+        share: &Share,
+    ) -> Result<CrystalComponents> {
         let m = self.shells.functions();
         let p = self.projectors.len();
         let n_ch = self.channels.len();
@@ -258,23 +300,37 @@ impl PeriodicSetup {
         drop(operators_stage);
 
         // 2. Build k-point matrices
-        let assembly = MatrixAssembly {
-            grid: &self.grid,
-            shells: &self.shells,
-            projectors: &self.projectors,
-            potentials: &self.potentials,
-            centers: &self.centers,
-            lattice: &self.lattice,
-            kpoints_cart: &self.kpoints_cart,
-            kpoints_frac: &self.kpoints_frac,
-            weights: &self.weights,
-            operators: &ops,
-            spin_orbit_couplings: self.spinor.then_some(&self.spin_orbit_couplings),
-            spin_orbit_projectors: self.spinor.then_some(self.spin_orbit_projectors.as_slice()),
-            sigma: self.sigma,
-            precision: self.precision,
+        let dual = self.dual_projectors(ctx)?;
+        let points = if self.has_orbitals() {
+            let assembly = MatrixAssembly {
+                grid: &self.grid,
+                shells: &self.shells,
+                projectors: &self.projectors,
+                potentials: &self.potentials,
+                centers: &self.centers,
+                lattice: &self.lattice,
+                kpoints_cart: &self.kpoints_cart,
+                kpoints_frac: &self.kpoints_frac,
+                weights: &self.weights,
+                operators: &ops,
+                spin_orbit_couplings: self.spinor.then_some(&self.spin_orbit_couplings),
+                spin_orbit_projectors: self.spinor.then_some(self.spin_orbit_projectors.as_slice()),
+                sigma: self.sigma,
+                precision: self.precision,
+                dual_projectors: dual.as_deref(),
+            };
+            matrices::kpoint_matrices_for(ctx, &assembly, share)?
+        } else {
+            (0..self.kpoints_cart.len())
+                .map(|k| {
+                    KPoint::elsewhere(
+                        ctx,
+                        self.precision,
+                        (self.kpoints_cart[k], self.kpoints_frac[k], self.weights[k]),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
         };
-        let points = matrices::kpoint_matrices_for(ctx, &assembly, share)?;
 
         // 3. Compensation multipole blocks
         // Reuse the operators already assembled for the k-point matrices.
@@ -313,7 +369,7 @@ impl PeriodicSetup {
         let shapes = shapes::Shapes::new_on(ranks, ctx, &sites, q_max)?;
 
         // 5. Electrostatic fields
-        let kernel = electrostatics::kernel(ctx, &self.grid)?;
+        let kernel = electrostatics::kernel_of(ctx, &self.grid, self.pins.truncation)?;
         let ion = electrostatics::ion_charge(ctx, &self.grid, &sites)?;
         let hats = electrostatics::hats_samples(ctx, &self.grid, &shapes, &sites, self.precision)?;
         let hats = {
@@ -329,7 +385,13 @@ impl PeriodicSetup {
             }
         };
         let couplings_stage = ctx.stage("setup couplings");
-        let couplings = electrostatics::couplings(ctx, &shapes, &sites, self.pins.dense_cutoff)?;
+        let couplings = electrostatics::couplings_of(
+            ctx,
+            &shapes,
+            &sites,
+            self.pins.dense_cutoff,
+            self.pins.truncation,
+        )?;
         drop(couplings_stage);
         let u = couplings.u;
         let uion = couplings.u_ion;
@@ -356,7 +418,13 @@ impl PeriodicSetup {
         // 6. Ions terms (include the G = 0 neutralizing-jellium / Gaussian-ion background shift
         // `-reference * Q_net` so total energies and stresses of charged cells remain independent
         // of the ion-split width `sigma` while neutral cells `Q_net == 0` are untouched).
-        let reference = fields::reference(&sites);
+        // A cluster in a box has no such shift: the truncated kernel is the open-space one, whose
+        // potential is zero at infinity, so the levels are measured from the vacuum.
+        let reference = if self.pins.truncation.is_some() {
+            0.0
+        } else {
+            fields::reference(&sites)
+        };
         let ion_constant = ions::ion_constants(&sites)? - reference * charge;
         let linear_vec = ions::linear(ctx, &sites, &self.potentials)?;
         let mut linear = ctx.allocate::<Complex64>(linear_vec.len())?;
@@ -528,7 +596,9 @@ impl PeriodicSetup {
         // moment blocks as the crystal (the `sites` block a snapshot carries holds exactly these).
         let hybrid = match definition.screened_exchange {
             Some(range) => {
-                crate::input::hybrid_needs_a_complete_mesh(&points, permutations.len())?;
+                if !self.pins.exchange_targets {
+                    crate::input::hybrid_needs_a_complete_mesh(&points, permutations.len())?;
+                }
                 let description = self.description.as_ref().ok_or_else(|| {
                     invalid("a hybrid crystal needs the description of its PAW spheres")
                 })?;
@@ -636,6 +706,7 @@ impl PeriodicSetup {
         let cart = self.cartesian_kpoints(fractional_k)?;
 
         let ops = self.operators()?;
+        let dual = self.dual_projectors(ctx)?;
 
         let assembly = MatrixAssembly {
             grid: &self.grid,
@@ -652,6 +723,7 @@ impl PeriodicSetup {
             spin_orbit_projectors: self.spinor.then_some(self.spin_orbit_projectors.as_slice()),
             sigma: self.sigma,
             precision: self.precision,
+            dual_projectors: dual.as_deref(),
         };
 
         matrices::kpoint_matrices(ctx, &assembly)

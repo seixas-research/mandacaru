@@ -547,7 +547,7 @@ impl Crystal {
             let _records = ctx.reserve(product(&[words.len(), 64])?)?;
             decode_blocking(&words, &shown)?
         };
-        Ok(PeriodicResult {
+        let mut result = PeriodicResult {
             energy: scalars[0],
             free_energy: scalars[1],
             extrapolated_energy: scalars[2],
@@ -569,6 +569,9 @@ impl Crystal {
             spin_orbit_energy: (flags & SPIN_ORBIT != 0).then_some(scalars[10]),
             hubbard_energy: None,
             hubbard: None,
+            sphere: None,
+            sphere_linearization: self.sphere_linearization(),
+            projector_operators: Vec::new(),
             solvation,
             electric_field: None,
             options: options.clone(),
@@ -580,6 +583,35 @@ impl Crystal {
                     .saturating_add(product(&[2, tasks, bands, 8])?)
                     .saturating_add(product(&[2, tasks, std::mem::size_of::<Vec<f64>>()])?),
             )?,
-        })
+        };
+        // The sphere terms are a function of the stored density matrices: the state carries no
+        // copy of them, so they are rebuilt here, and a result without them says why.
+        if let Some(spheres) = self.sphere_hartree()? {
+            if has_matrices {
+                let working = spheres.working();
+                let mut blocks = working.blocks(&self.projected_on(
+                    mandacaru_communications::Ranks::whole(),
+                    &result.matrices,
+                    spheres.is_dual(),
+                )?);
+                working.complete(self, &mut blocks)?;
+                let evaluation = working.evaluate(ctx, self.p, &blocks)?;
+                let report =
+                    spheres.report(ctx, self.p, blocks, (evaluation.hartree, evaluation.xc))?;
+                result.projector_operators = super::super::sphere_hartree::combined_operators(
+                    self.spinor,
+                    result.hubbard.as_ref(),
+                    Some(&report),
+                );
+                result.sphere = Some(report);
+            } else {
+                result.sphere_linearization = Some(
+                    "the stored state holds no density matrices, so its sphere terms are not \
+                     rebuilt"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(result)
     }
 }

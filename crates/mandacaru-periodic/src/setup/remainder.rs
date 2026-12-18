@@ -1,7 +1,7 @@
 //! What the compensation charges leave of the augmentation density of one atom's projector
 //! pairs: the reciprocal-space transforms of the remainder `rho^1_ab - rho~^1_ab - n^_ab`
 //! ([`Remainder`]) and the Coulomb energy inside the sphere that the smooth pair densities with
-//! their compensation charges do not carry ([`onsite_remainder`]).
+//! their compensation charges do not carry (`mandacaru_paw::onecenter_dataset::onsite_remainder`).
 //!
 //! The transform of a pair is `sum_LM 4 pi (-i)^L Y_LM(g^) E^(L)_ab(|g|) <Y_LM|ab> exp(-i g.R)`,
 //! `E^(L)` the Fourier-Bessel transform of the all-electron minus smooth pair density less the
@@ -11,17 +11,23 @@
 //! the largest entry against a table four times finer).
 use super::shapes::Shapes;
 use crate::invalid;
-use mandacaru_math::{product, Context, Result};
+use mandacaru_math::{product, Context, Real, Result};
 use mandacaru_paw::{
-    multipole::gaunt, multipole::gaunt_grid, multipole::multipole_range, multipole_pairs::pair_cut,
-    multipole_pairs::radial_moments, multipole_pairs::radial_remainder,
-    multipole_pairs::smooth_waves, multipole_pairs::ChannelWaves, multipole_pairs::Pair,
-    onecenter::one_center_tensor, onecenter::Basis, onecenter::Channel, onecenter::Projector,
-    onecenter::Sphere, onecenter::Tensor, record::PawDataset,
+    multipole::gaunt,
+    multipole::gaunt_grid_in,
+    multipole::multipole_range,
+    multipole_pairs::pair_cut,
+    multipole_pairs::radial_moments,
+    multipole_pairs::radial_remainder,
+    multipole_pairs::Pair,
+    onecenter::Basis,
+    onecenter::Projector,
+    onecenter_dataset::{partials_in, Partial},
+    record::PawDataset,
 };
 use nalgebra::DMatrix;
-use num_complex::Complex64;
-use std::{collections::BTreeSet, f64::consts::PI};
+use num_complex::Complex;
+use std::{collections::BTreeSet, f64::consts::PI, mem::size_of};
 
 /// Step and end (Bohr^-1) of the table of `E^(L)(q)`. The table holds `E^(L)` up to its last point
 /// (`REMAINDER_TABLE_MAX` plus two steps, 12.025) and a vector past it raises. The Python era read
@@ -45,112 +51,27 @@ pub fn projector_columns(owners: &[usize], atom: usize) -> Vec<usize> {
         .collect()
 }
 
-/// One channel's partial waves on the dataset grid: the all-electron waves, the smooth waves
-/// rebuilt from their Bessel expansions (beyond `r_cut` they are the all-electron ones) and the
-/// Vanderbilt matrix.
-struct Partial {
-    l: usize,
-    waves: usize,
-    ae: Vec<f64>,
-    ps: Vec<f64>,
-    vanderbilt: Vec<f64>,
-    overlap: Vec<f64>,
-    r_cut: f64,
-}
-
-fn partials(dataset: &PawDataset) -> Result<Vec<Partial>> {
-    dataset
-        .channels
-        .iter()
-        .map(|(&l, channel)| {
-            let waves = channel.ae_waves.len();
-            let flat = |tables: &[mandacaru_math::Buffer<f64>]| -> Vec<f64> {
-                tables
-                    .iter()
-                    .flat_map(|t| t.as_slice().iter().copied())
-                    .collect()
-            };
-            let ae = flat(&channel.ae_waves);
-            let coefficients: Vec<f64> = channel
-                .wave_coefficients
-                .iter()
-                .flat_map(|a| a.data().iter().copied())
-                .collect();
-            let wavevectors: Vec<f64> = channel
-                .wavevectors
-                .iter()
-                .flat_map(|a| a.data().iter().copied())
-                .collect();
-            let ps = smooth_waves(
-                dataset.r.as_slice(),
-                &ChannelWaves {
-                    l: l as usize,
-                    r_cut: channel.r_cut,
-                    ae: &ae,
-                    coefficients: &coefficients,
-                    wavevectors: &wavevectors,
-                    waves,
-                },
-            )?;
-            Ok(Partial {
-                l: l as usize,
-                waves,
-                ae,
-                ps,
-                vanderbilt: channel.vanderbilt.data().to_vec(),
-                overlap: channel.overlap_correction.data().to_vec(),
-                r_cut: channel.r_cut,
-            })
-        })
-        .collect()
-}
-
-/// `DeltaW[a, b, c, d]` of an atom's projectors under the bare Coulomb kernel: the
-/// all-electron pair-pair energy less the smooth-plus-compensation one inside the augmentation
-/// sphere. Not symmetrized under the exchange of the two pairs (the radial integral is not
-/// exact to that order, about 1e-5 relative).
-pub fn onsite_remainder(
-    ctx: &Context,
-    dataset: &PawDataset,
-    basis: Basis,
-    projectors: &[Projector],
-) -> Result<Tensor> {
-    let partial = partials(dataset)?;
-    let sphere = Sphere {
-        r: dataset.r.as_slice(),
-        channels: partial
-            .iter()
-            .map(|p| Channel {
-                l: p.l,
-                waves: p.waves,
-                ae: &p.ae,
-                ps: &p.ps,
-                vanderbilt: &p.vanderbilt,
-                r_cut: p.r_cut,
-            })
-            .collect(),
-        compensation_radius: dataset.compensation_radius,
-    };
-    one_center_tensor(ctx, &sphere, basis, projectors, 0.)
-}
-
 /// One multipole level: the table of `E^(L)_ab(q)` (`points x n x n`) and the angular couplings
 /// of each `M` that couples any pair.
-struct Level {
+struct Level<R: Real> {
     l: usize,
-    table: Vec<f64>,
-    couplings: Vec<(i32, Vec<Complex64>)>,
+    table: Vec<R>,
+    couplings: Vec<(i32, Vec<Complex<R>>)>,
 }
 
 /// The transforms of one atom's augmentation remainders, built once.
-pub struct Remainder {
+///
+/// The tables are built from the dataset's radial integrals once (in `f64`, the arithmetic of
+/// the dataset's own tables) and held in the scalar `R` of the calculation; the transform at a
+/// wave vector (the interpolation, the phase, the harmonics, the sum over the levels) runs in `R`.
+pub struct Remainder<R: Real = f64> {
     n: usize,
     points: usize,
-    center: [f64; 3],
-    levels: Vec<Level>,
+    center: [R; 3],
+    levels: Vec<Level<R>>,
 }
 
-impl Remainder {
+impl<R: Real> Remainder<R> {
     /// The tables of `projectors` (this atom's, in the order the pair indices follow) of
     /// `dataset` in the projector `basis`, centered at `center`. The compensation shapes' tables
     /// come from `shapes`, which must hold every `L` the pairs carry for the dataset's radius.
@@ -167,10 +88,15 @@ impl Remainder {
         }
         let n = projectors.len();
         let points = (REMAINDER_TABLE_MAX / REMAINDER_TABLE_STEP) as usize + 2;
-        let q: Vec<f64> = (0..points)
-            .map(|i| i as f64 * REMAINDER_TABLE_STEP)
+        let step = R::constant(REMAINDER_TABLE_STEP);
+        let q: Vec<R> = (0..points).map(|i| R::constant(i as f64) * step).collect();
+        let partial = partials_in::<R>(dataset)?;
+        let radii: Vec<R> = dataset
+            .r
+            .as_slice()
+            .iter()
+            .map(|&v| R::constant(v))
             .collect();
-        let partial = partials(dataset)?;
         let channel = |l: usize| {
             partial
                 .iter()
@@ -182,12 +108,22 @@ impl Remainder {
             .iter()
             .flat_map(|a| projectors.iter().flat_map(|b| multipole_range(a.l, b.l)))
             .collect();
-        let _held = ctx.reserve(product(&[levels_needed.len(), points, n * n, 8])?)?;
-        let grid = gaunt_grid()?;
+        let _held = ctx.reserve(product(&[
+            levels_needed.len(),
+            points,
+            n * n,
+            size_of::<R>(),
+        ])?)?;
+        let grid = gaunt_grid_in::<R>()?;
         let mut levels = Vec::new();
         for &big in &levels_needed {
+            // The compensation shape's transform is a table of the setup (`Shapes`, float64),
+            // read at the wave vectors and rounded once.
             let shape = shapes.table(dataset.compensation_radius, big)?;
-            let g: Vec<f64> = q.iter().map(|x| shape.at(*x)).collect();
+            let g: Vec<R> = q
+                .iter()
+                .map(|x| R::constant(shape.at(x.report())))
+                .collect();
             // E^(L)(q) for every (l1, l2) that can carry L, in the basis of the projectors.
             let mut radial = std::collections::BTreeMap::new();
             for &l1 in &distinct {
@@ -197,7 +133,7 @@ impl Remainder {
                     }
                     let (c1, c2) = (channel(l1)?, channel(l2)?);
                     let pair = Pair {
-                        r: dataset.r.as_slice(),
+                        r: &radii,
                         r_cut: pair_cut(c1.r_cut, c2.r_cut),
                         ae: [&c1.ae, &c2.ae],
                         smooth: [&c1.ps, &c2.ps],
@@ -213,7 +149,7 @@ impl Remainder {
                     };
                     let mut e = radial_remainder(ctx, &pair, big, &q, &delta, &g)?;
                     if basis == Basis::Raw {
-                        let inverse = |c: &Partial| -> Result<DMatrix<f64>> {
+                        let inverse = |c: &Partial<R>| -> Result<DMatrix<R>> {
                             DMatrix::from_row_slice(c.waves, c.waves, &c.vanderbilt)
                                 .try_inverse()
                                 .ok_or_else(|| invalid("a singular Vanderbilt matrix"))
@@ -232,7 +168,7 @@ impl Remainder {
                     radial.insert((l1, l2), (e, c2.waves));
                 }
             }
-            let mut table = vec![0.; points * n * n];
+            let mut table = vec![R::ZERO; points * n * n];
             for (a, pa) in projectors.iter().enumerate() {
                 for (b, pb) in projectors.iter().enumerate() {
                     if let Some((e, width)) = radial.get(&(pa.l, pb.l)) {
@@ -246,7 +182,7 @@ impl Remainder {
             }
             let mut couplings = Vec::new();
             for m in -(big as i32)..=big as i32 {
-                let mut angular = vec![Complex64::new(0., 0.); n * n];
+                let mut angular = vec![Complex::new(R::ZERO, R::ZERO); n * n];
                 for (a, pa) in projectors.iter().enumerate() {
                     for (b, pb) in projectors.iter().enumerate() {
                         if multipole_range(pa.l, pb.l).contains(&big) {
@@ -255,7 +191,7 @@ impl Remainder {
                         }
                     }
                 }
-                if angular.iter().any(|x| x.norm() != 0.) {
+                if angular.iter().any(|x| x.re.hyp(x.im) != R::ZERO) {
                     couplings.push((m, angular));
                 }
             }
@@ -268,7 +204,7 @@ impl Remainder {
         Ok(Self {
             n,
             points,
-            center,
+            center: center.map(R::constant),
             levels,
         })
     }
@@ -284,47 +220,59 @@ impl Remainder {
 
     /// The transforms at `vectors` (Bohr^-1): `out[(a * n + b) * vectors.len() + v]`, `E_ab(g)`
     /// of the unit-coefficient pair density `phi_a^* phi_b`.
-    pub fn transforms(&self, vectors: &[[f64; 3]], out: &mut [Complex64]) -> Result<()> {
+    pub fn transforms(&self, vectors: &[[R; 3]], out: &mut [Complex<R>]) -> Result<()> {
         let (n, count) = (self.n, vectors.len());
         if out.len() != n * n * count {
             return Err(invalid("the output holds n * n * vectors entries"));
         }
-        out.fill(Complex64::new(0., 0.));
+        let (zero, one) = (R::ZERO, R::ONE);
+        let step = R::constant(REMAINDER_TABLE_STEP);
+        let reach = R::constant((self.points - 1) as f64) * step;
+        let ceiling = R::constant(self.points as f64 - CLAMP);
+        let four_pi = R::constant(4.) * R::constant(PI);
+        let units = [
+            Complex::new(one, zero),
+            Complex::new(zero, -one),
+            Complex::new(-one, zero),
+            Complex::new(zero, one),
+        ];
+        out.fill(Complex::new(zero, zero));
         for (v, g) in vectors.iter().enumerate() {
-            let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            if norm > (self.points - 1) as f64 * REMAINDER_TABLE_STEP {
+            let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).root();
+            if norm > reach {
                 return Err(invalid(format!(
-                    "the remainder table ends at |g| = {:.3} Bohr^-1 and a vector of {norm:.3} \
+                    "the remainder table ends at |g| = {:.3} Bohr^-1 and a vector of {:.3} \
                      was asked for: extend REMAINDER_TABLE_MAX",
-                    (self.points - 1) as f64 * REMAINDER_TABLE_STEP
+                    reach.report(),
+                    norm.report()
                 )));
             }
-            let scale = (norm / REMAINDER_TABLE_STEP).min(self.points as f64 - CLAMP);
+            let position = norm / step;
+            let scale = if position < ceiling {
+                position
+            } else {
+                ceiling
+            };
             let low = scale.floor();
             let frac = scale - low;
-            let low = low as usize;
+            let low = low.report() as usize;
             // The zero vector reads as +x; every L > 0 table vanishes there.
-            let direction = if norm > 0. {
+            let direction = if norm > zero {
                 [g[0] / norm, g[1] / norm, g[2] / norm]
             } else {
-                [1., 0., 0.]
+                [one, zero, zero]
             };
             let angle = -(g[0] * self.center[0] + g[1] * self.center[1] + g[2] * self.center[2]);
-            let phase = Complex64::new(angle.cos(), angle.sin());
+            let phase = Complex::new(angle.cos(), angle.sin());
             for level in &self.levels {
-                let unit = [
-                    Complex64::new(1., 0.),
-                    Complex64::new(0., -1.),
-                    Complex64::new(-1., 0.),
-                    Complex64::new(0., 1.),
-                ][level.l % 4];
+                let unit = units[level.l % 4];
                 for (m, angular) in &level.couplings {
                     let harmonic = unit
                         * phase
                         * mandacaru_math::angular::complex(level.l, *m, direction)
-                        * (4. * PI);
+                        * four_pi;
                     for ab in 0..n * n {
-                        let radial = level.table[low * n * n + ab] * (1. - frac)
+                        let radial = level.table[low * n * n + ab] * (one - frac)
                             + level.table[(low + 1) * n * n + ab] * frac;
                         out[ab * count + v] += angular[ab] * radial * harmonic;
                     }

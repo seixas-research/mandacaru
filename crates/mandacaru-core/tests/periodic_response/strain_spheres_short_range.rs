@@ -79,7 +79,8 @@ fn short_range_matrices(
         .map(|sphere| {
             let values = SphereTable::new(ctx, shells, lattice, sphere)
                 .unwrap()
-                .strain(k, &units, &basis);
+                .strain(k, &units, &basis)
+                .unwrap();
             std::array::from_fn(|a| {
                 std::array::from_fn(|b| {
                     let mut out = Matrix::zeros(m, m);

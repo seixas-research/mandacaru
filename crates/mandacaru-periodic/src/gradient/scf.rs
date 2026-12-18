@@ -140,7 +140,17 @@ pub fn state_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
     let mut fft = solver::GridFft::for_crystal(c)?;
     let mut terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
     terms.add(EnergySlot::Hubbard, hubbard_energy(c, densities)?);
+    let (sphere_hartree, sphere_xc) = sphere_energies(c, densities)?;
+    terms.add(EnergySlot::Hartree, sphere_hartree);
+    terms.add(EnergySlot::Xc, sphere_xc);
     Ok(terms.total())
+}
+
+/// The sphere Hartree and exchange-correlation energies ([`crate::sphere_hartree`]) of the density
+/// matrices `densities`, zero for a crystal without its setup block.
+fn sphere_energies(c: &Crystal, densities: &[StoredMatrix]) -> Result<(f64, f64)> {
+    Ok(c.sphere_terms(Ranks::whole(), densities)?
+        .map_or((0.0, 0.0), |terms| (terms.hartree, terms.xc)))
 }
 
 /// `E_U` (Hartree) of the density matrices `densities`: the energy of the active DFT+U table, zero
@@ -179,6 +189,9 @@ pub fn hybrid_state_energy(
     // The SCF's own sum: the exact exchange in the exchange-correlation slot.
     terms.add(EnergySlot::Xc, c.hybrid_exchange(densities, exxdiv)?.energy);
     terms.add(EnergySlot::Hubbard, hubbard_energy(c, densities)?);
+    let (sphere_hartree, sphere_xc) = sphere_energies(c, densities)?;
+    terms.add(EnergySlot::Hartree, sphere_hartree);
+    terms.add(EnergySlot::Xc, sphere_xc);
     Ok(terms.total())
 }
 
@@ -199,8 +212,10 @@ where
     Ok(c.hybrid_exchange(densities, exxdiv)?.operators)
 }
 
-/// The +U operators `O_s` (`p x p`, one per spin channel) of the density matrices `densities`;
-/// empty when the crystal has no active +U shells.
+/// The projector-space operators `O_s` (`p x p`, one per spin channel; a spinor's `2p x 2p`) of the
+/// density matrices `densities`: the +U operators of the active shells and, for a crystal with its
+/// setup block, the sphere Hartree operator ([`crate::sphere_hartree`]) added to each channel.
+/// Empty when the crystal has neither.
 pub fn hubbard_operators<R: PeriodicReal>(
     c: &Crystal<R>,
     densities: &[StoredMatrix<R>],
@@ -208,17 +223,61 @@ pub fn hubbard_operators<R: PeriodicReal>(
 where
     Complex<R>: Scalar,
 {
-    match &c.hubbard {
+    hubbard_operators_on(c, Ranks::whole(), densities)
+}
+
+/// [`hubbard_operators`] of a crystal split across `ranks`: the density matrices of the points
+/// other ranks own are placeholders, and the sphere operator reads the sum over all of them. A DFT+U
+/// crystal does not split.
+pub fn hubbard_operators_on<R: PeriodicReal>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    densities: &[StoredMatrix<R>],
+) -> Result<Vec<Matrix<R>>>
+where
+    Complex<R>: Scalar,
+{
+    let mut operators = match &c.hubbard {
         Some(h) if h.is_active() => {
+            if !ranks.is_whole() {
+                return Err(Error::Unsupported(
+                    "the force of a DFT+U crystal does not split its k-points across ranks".into(),
+                ));
+            }
             let n = h.occupations(c, densities)?;
-            h.operators(c, &n)
+            h.operators(c, &n)?
         }
-        _ => Ok(Vec::new()),
+        _ => Vec::new(),
+    };
+    if let Some(sphere) = c.sphere_terms(ranks, densities)? {
+        add_sphere(c, &mut operators, &sphere.operators);
+    }
+    Ok(operators)
+}
+
+/// The sphere operator (`p x p`) added to every spin channel of `operators`, or made the only one
+/// (`c.spins` copies) when there are none; into both spin blocks of a spinor's `2p x 2p` one.
+fn add_sphere<R: PeriodicReal>(
+    c: &Crystal<R>,
+    operators: &mut Vec<Matrix<R>>,
+    sphere: &[Matrix<R>],
+) {
+    let own = |s: usize| &sphere[s.min(sphere.len() - 1)];
+    if operators.is_empty() {
+        let channels = if c.spinor { 1 } else { c.spins };
+        *operators = (0..channels)
+            .map(|s| crate::sphere_hartree::lifted(c.spinor, own(s)))
+            .collect();
+        return;
+    }
+    for (s, operator) in operators.iter_mut().enumerate() {
+        crate::sphere_hartree::add_to(operator, own(s));
     }
 }
 
-/// Per-(spin, k) +U operators `O_s(k)` (`[spin][k]`) of the density matrices `densities`;
-/// empty when the crystal has no active +U shells.
+/// Per-(spin, k) projector-space operators `O_s(k)` (`[spin][k]`) of the density matrices
+/// `densities`, as [`hubbard_operators`] with the orthonormalized +U projector's per-k form;
+/// empty when the crystal has neither +U shells nor sphere terms.
 pub fn hubbard_operators_per_k<R: PeriodicReal>(
     c: &Crystal<R>,
     densities: &[StoredMatrix<R>],
@@ -226,13 +285,50 @@ pub fn hubbard_operators_per_k<R: PeriodicReal>(
 where
     Complex<R>: Scalar,
 {
-    match &c.hubbard {
+    hubbard_operators_per_k_on(c, Ranks::whole(), densities)
+}
+
+/// [`hubbard_operators_per_k`] of a crystal split across `ranks`.
+pub fn hubbard_operators_per_k_on<R: PeriodicReal>(
+    c: &Crystal<R>,
+    ranks: Ranks<'_>,
+    densities: &[StoredMatrix<R>],
+) -> Result<Vec<Vec<Matrix<R>>>>
+where
+    Complex<R>: Scalar,
+{
+    let nk = c.points.len();
+    let mut operators = match &c.hubbard {
         Some(h) if h.is_active() => {
+            if !ranks.is_whole() {
+                return Err(Error::Unsupported(
+                    "the force of a DFT+U crystal does not split its k-points across ranks".into(),
+                ));
+            }
             let n = h.occupations(c, densities)?;
-            h.operators_per_k(c, &n)
+            h.operators_per_k(c, &n)?
         }
-        _ => Ok(Vec::new()),
+        _ => Vec::new(),
+    };
+    if let Some(sphere) = c.sphere_terms(ranks, densities)? {
+        if operators.is_empty() {
+            let channels = if c.spinor { 1 } else { c.spins };
+            operators = (0..channels)
+                .map(|s| {
+                    let own = &sphere.operators[s.min(sphere.operators.len() - 1)];
+                    vec![crate::sphere_hartree::lifted(c.spinor, own); nk]
+                })
+                .collect();
+        } else {
+            for (s, per_k) in operators.iter_mut().enumerate() {
+                let own = &sphere.operators[s.min(sphere.operators.len() - 1)];
+                for operator in per_k.iter_mut() {
+                    crate::sphere_hartree::add_to(operator, own);
+                }
+            }
+        }
     }
+    Ok(operators)
 }
 
 /// The fields of an output density, on the mesh.
@@ -434,9 +530,11 @@ where
         ));
     }
     let active_hubbard = c.hubbard.as_ref().is_some_and(|h| h.is_active());
-    if hubbard.len() != if active_hubbard { c.spins } else { 0 } {
+    let projector_terms = active_hubbard || c.has_sphere();
+    if hubbard.len() != if projector_terms { c.spins } else { 0 } {
         return Err(invalid(
-            "one Hubbard matrix per spin channel for a DFT+U crystal, none otherwise",
+            "one projector-space operator per spin channel for a crystal with DFT+U or sphere \
+             terms, none otherwise",
         ));
     }
     // One task per spin channel and k-point (`s * nk + k`) on the k-point lanes, each the serial
@@ -486,6 +584,7 @@ where
                         moments: fields.moments.as_slice(),
                         kinetic,
                         hubbard: hubbard.get(s).and_then(|per_k| per_k.get(k)),
+                        sphere: None,
                         exchange: exchange.get(idx),
                     },
                     solver::scalar::DiagOptions {
@@ -588,8 +687,12 @@ where
     Complex<R>: Scalar,
 {
     fn operators(&self, state: &super::State<R>) -> Result<Vec<Matrix<R>>> {
+        self.operators_on(Ranks::whole(), state)
+    }
+
+    fn operators_on(&self, ranks: Ranks<'_>, state: &super::State<R>) -> Result<Vec<Matrix<R>>> {
         let densities = densities(self, &state.bands)?;
-        hubbard_operators(self, &densities)
+        hubbard_operators_on(self, ranks, &densities)
     }
 
     fn orthonormal(
@@ -604,7 +707,19 @@ where
         };
         let densities = densities(self, &input.bands)?;
         let n = h.occupations(self, &densities)?;
-        Ok(Some(h.orthonormal_gradient_terms(self, &n, bands_state)?))
+        let mut terms = h.orthonormal_gradient_terms(self, &n, bands_state)?;
+        // The projector-space operator of the force is the +U operator in its orthonormal frame
+        // plus the spheres' (raw layout, the same at every k-point): the sphere terms have no
+        // metric derivative of their own.
+        if let Some(sphere) = self.sphere_terms(Ranks::whole(), &densities)? {
+            for (s, per_k) in terms.operators.iter_mut().enumerate() {
+                let own = &sphere.operators[s.min(sphere.operators.len() - 1)];
+                for operator in per_k.iter_mut() {
+                    crate::sphere_hartree::add_to(operator, own);
+                }
+            }
+        }
+        Ok(Some(terms))
     }
 }
 
@@ -618,7 +733,7 @@ where
     /// ([`exchange_operators`]), so the provider re-diagonalizes with both and the hook adds
     /// nothing of its own to the exchange.
     pub fn hubbard_hook(&self) -> Option<&dyn super::Hubbard<R>> {
-        if self.hubbard.as_ref().is_some_and(|h| h.is_active()) {
+        if self.hubbard.as_ref().is_some_and(|h| h.is_active()) || self.has_sphere() {
             Some(self)
         } else {
             None

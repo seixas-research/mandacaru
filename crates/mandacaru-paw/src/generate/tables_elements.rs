@@ -67,6 +67,9 @@ pub const CUTOFF_GRID_FRACTION: f64 = 0.5;
 pub const REFERENCE_TOLERANCE: f64 = 1e-7;
 /// Mixing of the reference atom's SCF.
 pub const REFERENCE_MIXING: f64 = 0.25;
+/// The smaller mixings the reference atom's SCF is retried at, in turn, when [`REFERENCE_MIXING`]
+/// does not converge it (an atom that converged at the first is untouched).
+pub const REFERENCE_RETRY_MIXINGS: &[f64] = &[0.1, 0.05];
 /// Iterations the reference atom's SCF may take before the atom is refused as unconverged. An
 /// atom stops at its first converged iteration, so the cap changes no converged atom; it decides
 /// only whether a slow one is refused. The earlier radial scheme needed 251 for the PBE Dirac
@@ -261,6 +264,13 @@ const HIGHEST_CHANNEL: &[(&str, usize)] = &[
 ];
 
 const REFERENCE_CONFIGURATIONS: &[(&str, &[(Subshell, f64)])] = &[
+    // Cd, variant S3 (owner order 2026-12-15, "Cd regenerated now"; measurement in
+    // `dev_plan/reports/PAW_V3_V4_COMPARISON.md`, section 8, "Cd, the same test"): the 4s 4p
+    // semicore stays and 0.001 electron of the 5s2 goes to the 5p, so the p channel has the 4p as
+    // its first reference and the bound 5p as its second, where the file had a scattering second
+    // reference below the 5p. Hcp Cd against the plane-wave reference, default basis (DZP): PBE
+    // bulk modulus -57 % -> +13 %, LDA -15 % -> +6 %, LDA a0 -2.4 % -> +0.1 %.
+    ("Cd", &[((5, 0), 1.999), ((5, 1), 0.001)]),
     ("Ce", &[((4, 3), 1.0), ((5, 2), 1.0)]),
     ("Dy", &[((4, 3), 9.0), ((5, 2), 1.0)]),
     ("Er", &[((4, 3), 11.0), ((5, 2), 1.0)]),
@@ -276,6 +286,16 @@ const REFERENCE_CONFIGURATIONS: &[(&str, &[(Subshell, f64)])] = &[
     ("Tm", &[((4, 3), 12.0), ((5, 2), 1.0)]),
     ("U", &[((5, 3), 3.0), ((6, 2), 1.0)]),
     ("Yb", &[((4, 3), 13.0), ((5, 2), 1.0)]),
+    // Zn, variant S3 (owner order 2026-12-15, "Let's also solve the Zn problem now"; measurement in
+    // `dev_plan/reports/PAW_V3_V4_COMPARISON.md`, section 8, "Zn with the semicore changed"): the 3s 3p
+    // semicore stays and 0.001 electron of the 4s2 goes to the 4p, so the p channel has the 3p as its
+    // first reference and the bound 4p as its second, where the file had a scattering second reference
+    // at the 4s level (LDA, -0.229 Ha) or at the pin of `SECOND_REFERENCES` (PBE, -0.16 Ha), 0.12 to
+    // 0.18 Ha under the 4p. With a bound second reference the pin (-0.16 Ha, `SECOND_REFERENCES`) is not
+    // read: the PBE p references are -3.0574 and -0.0406 Ha, the bound 4p; the pin only applies to a scattering reference. hcp Zn at the default basis, against the plane-wave reference: LDA bulk
+    // modulus +45 % -> +4 %, PBE -6 % -> -2 %, relaxed c/a 1.63 / 1.60 -> 1.87 / 1.87 (measured 1.856);
+    // at the largest basis PBE -56 % -> -11 %. Known weak row: the PBE a0 at DZP, -0.5 % -> +2.1 %.
+    ("Zn", &[((4, 0), 1.999), ((4, 1), 0.001)]),
 ];
 
 fn find<T: Copy>(table: &[(&str, T)], symbol: &str) -> Option<T> {
@@ -363,7 +383,8 @@ pub fn highest_channel(symbol: &str) -> Option<usize> {
 /// The family UPAW-LCAO keeps its own table.
 /// O and F: ghost-free at their table radii with the anchor at 0.0 Ha (the search finds no ghost to
 /// repair), and PBE O2 goes 1.2701 -> 1.2477 A, F2 1.4411 -> 1.4255 A, H2O O-H 0.9883 -> 0.9849 A.
-/// The table is read by `request::resolve` (the generating route), not by `Recipe::for_dataset`.
+/// The table is read by `Recipe::for_dataset`, the one recipe of the library's files and of the datasets
+/// generated in a process.
 const EMPTY_D_CHANNEL: &[(&str, f64)] = &[
     ("Al", 0.0),
     ("C", 0.0),

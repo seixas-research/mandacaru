@@ -10,7 +10,7 @@
 use super::{
     invalid,
     onecenter::{Basis as ProjectorBasis, Channel as WaveChannel},
-    onecenter_terms::{frozen_exchange_terms, Occupied},
+    onecenter_terms::{frozen_terms, Occupied, SphereExchange},
     pair_tables::{check, pair_tensor, Projector, SpeciesView, Tables, POINTS},
     screened_polarization::Polarization,
 };
@@ -129,15 +129,8 @@ pub fn screened(
         .map(|(i, _)| i)
         .collect();
     let polarization = Polarization::new(species, projectors, omega)?;
-    let (constant, blocks) = frozen_exchange(ctx, species, omega)?;
-    let mut v = DMatrix::zeros(p, p);
-    for (a, pa) in projectors.iter().enumerate() {
-        for (b, pb) in projectors.iter().enumerate() {
-            if pa.channel == pb.channel && pa.m == pb.m {
-                v[(a, b)] = blocks[pa.channel][(pa.radial, pb.radial)];
-            }
-        }
-    }
+    let (constant, blocks) = frozen_exchange(ctx, species, SphereExchange::ShortRange(omega))?;
+    let mut v = projector_layout(projectors, &blocks, p);
     let mut core_exchange = DMatrix::zeros(p, p);
     if let Some(core) = species.frozen_core {
         let mut channel_blocks = Vec::with_capacity(species.channels.len());
@@ -174,6 +167,49 @@ pub fn screened(
         polarization,
     })
 }
+/// The channel blocks `blocks` as one matrix in the projector layout.
+fn projector_layout(projectors: &[Projector], blocks: &[DMatrix<f64>], p: usize) -> DMatrix<f64> {
+    let mut v = DMatrix::zeros(p, p);
+    for (a, pa) in projectors.iter().enumerate() {
+        for (b, pb) in projectors.iter().enumerate() {
+            if pa.channel == pb.channel && pa.m == pb.m {
+                v[(a, b)] = blocks[pa.channel][(pa.radial, pb.radial)];
+            }
+        }
+    }
+    v
+}
+
+/// [`screened`] for a hybrid of exact-exchange `fraction`: with `omega > 0` the grid's functional
+/// puts the hole model's `hole(0) - PBE_x` in place of PBE's exchange on the smooth density, and
+/// the sphere owes the all-electron side of that replacement (all-electron minus smooth, the
+/// frozen core's own removed), which the grid cannot see. It is linearized about the reference
+/// atom like the short-range term, and enters at weight one: as `1/fraction` inside `constant`
+/// and `v`, which the hybrid weights by `-fraction`. With `omega = 0` the atom is
+/// [`screened`]'s unchanged.
+pub fn screened_hybrid(
+    ctx: &Context,
+    species: &SpeciesView<'_>,
+    projectors: &[Projector],
+    omega: f64,
+    fraction: f64,
+) -> Result<ScreenedAtom> {
+    let mut atom = screened(ctx, species, projectors, omega)?;
+    if omega > 0. {
+        if !fraction.is_finite() || fraction <= 0. || fraction > 1. {
+            return Err(invalid(
+                "the exact-exchange fraction of a screened hybrid must be in (0, 1]",
+            ));
+        }
+        let (constant, blocks) = frozen_exchange(ctx, species, SphereExchange::Replacement)?;
+        let p = projectors.len();
+        atom.constant -= constant / fraction;
+        atom.polarization.replacing(1. / fraction);
+        atom.v -= projector_layout(projectors, &blocks, p) / fraction;
+    }
+    Ok(atom)
+}
+
 /// `(X0 - V . D0, [V_channel])` of the reference atom in the projector basis of each
 /// channel: the short-range semilocal exchange of the all-electron valence density
 /// minus the smooth valence density plus the smooth core the grid carries, linearized at the
@@ -185,7 +221,7 @@ pub fn screened(
 fn frozen_exchange(
     ctx: &Context,
     species: &SpeciesView<'_>,
-    omega: f64,
+    exchange: SphereExchange,
 ) -> Result<(f64, Vec<DMatrix<f64>>)> {
     let grid = species.knots;
     let n = grid.len();
@@ -244,13 +280,13 @@ fn frozen_exchange(
             projector_radius: ch.radius,
         })
         .collect();
-    let (constant, blocks) = frozen_exchange_terms(
+    let (constant, blocks) = frozen_terms(
         ctx,
         grid,
         species.core_density,
         species.smooth_core,
         &occupied,
-        omega,
+        exchange,
         ProjectorBasis::Dual,
     )?;
     let mut block_for = vec![0usize; species.channels.len()];
@@ -305,7 +341,8 @@ mod tests {
             frozen_core: None,
             compensation_radius: 1.5,
         };
-        let (constant, matrices) = frozen_exchange(&ctx, &view, 0.11).unwrap();
+        let (constant, matrices) =
+            frozen_exchange(&ctx, &view, SphereExchange::ShortRange(0.11)).unwrap();
         assert!(constant.is_finite());
         assert_eq!(matrices.len(), 2);
         assert!(matrices.iter().all(|m| m[(0, 0)].is_finite()));

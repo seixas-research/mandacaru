@@ -51,6 +51,11 @@ impl PulayMixer {
         }
     }
 
+    /// The metric of the residuals, replaced between iterations.
+    pub fn set_weight(&mut self, weight: Vec<f64>) {
+        self.weight = weight;
+    }
+
     fn dot(&self, a: &[f64], b: &[f64]) -> f64 {
         self.weight
             .iter()

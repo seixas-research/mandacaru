@@ -4,9 +4,11 @@
 //! request in `session`, and the keyed lines of the run log's blocks are written in `run_log`.
 
 pub mod bibliography;
+pub mod embedding;
 pub mod finite_size;
 pub mod format;
 pub mod methods;
+pub mod plane_waves;
 pub mod ranks;
 pub mod request;
 pub mod run_log;

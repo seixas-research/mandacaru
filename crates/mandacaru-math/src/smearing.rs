@@ -172,18 +172,34 @@ pub fn fermi<T: Erfc + Sum>(
     let mut lo = pick(|a, b| a <= b, f64::INFINITY) - margin;
     let mut hi = pick(|a, b| a >= b, f64::NEG_INFINITY) + margin;
     let half = T::constant(0.5);
-    for _ in 0..200 {
-        let mid = half * (lo + hi);
-        let length = eps.iter().map(Vec::len).sum();
-        let count = degeneracy
+    let length = eps.iter().map(Vec::len).sum();
+    let count_at = |mid: T| {
+        degeneracy
             * occupation_sum(
                 eps.iter().zip(weights).flat_map(|(e, w)| {
                     e.iter()
                         .map(move |e| *w * method.occupation((*e - mid) / width))
                 }),
                 length,
-            );
-        if count < electrons {
+            )
+    };
+    // The count is a sum of rounded terms and reads a few units off the electrons at float32:
+    // across a gap it is flat at them, and a search on the electrons alone lands where `tanh`
+    // saturates, a dozen widths above the top of the filled states, so a state of another mesh
+    // that lies higher keeps a real hole there (measured: 2.5e-5 at 10.6 widths, which a head at
+    // q -> 0 multiplies by 4 pi / q^2). Float32's level is the middle of the stretch where the
+    // count is within the rounding it carries of the electrons, as the tetrahedron's is; the
+    // margin is zero at float64, whose search is the one below, unchanged.
+    let slack = if T::PRECISION == crate::storage::Precision::Float64 {
+        T::ZERO
+    } else {
+        T::constant(16.) * T::TOLERANCE_UNIT * capacity
+    };
+    let upper = hi;
+    for _ in 0..200 {
+        let mid = half * (lo + hi);
+        let count = count_at(mid);
+        if count < electrons - slack {
             lo = mid;
         } else {
             hi = mid;
@@ -192,5 +208,21 @@ pub fn fermi<T: Erfc + Sum>(
             break;
         }
     }
-    Ok(half * (lo + hi))
+    let level = half * (lo + hi);
+    if T::PRECISION == crate::storage::Precision::Float64 {
+        return Ok(level);
+    }
+    let (mut below, mut above) = (level, upper);
+    for _ in 0..200 {
+        let mid = half * (below + above);
+        if count_at(mid) <= electrons + slack {
+            below = mid;
+        } else {
+            above = mid;
+        }
+        if above - below < T::BISECTION_STOP {
+            break;
+        }
+    }
+    Ok(half * (level + half * (below + above)))
 }

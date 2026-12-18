@@ -2258,5 +2258,89 @@
       "dft",
       "pbe0-dh"
     ]
+  },
+  {
+    "category": "bases",
+    "key": "Kresse1999",
+    "entry": "@article{Kresse1999,\n  author  = {Kresse, G. and Joubert, D.},\n  title   = {From ultrasoft pseudopotentials to the projector augmented-wave method},\n  journal = {Phys. Rev. B},\n  volume  = {59},\n  pages   = {1758--1775},\n  year    = {1999},\n  doi     = {10.1103/PhysRevB.59.1758}\n}",
+    "note": "the projector augmented-wave method in a basis of plane waves (basis='planewave')",
+    "verified": true,
+    "topics": [
+      "planewave",
+      "dft"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Teter1989",
+    "entry": "@article{Teter1989,\n  author  = {Teter, M. P. and Payne, M. C. and Allan, D. C.},\n  title   = {Solution of {S}chr{\\\"o}dinger's equation for large systems},\n  journal = {Phys. Rev. B},\n  volume  = {40},\n  pages   = {12255--12263},\n  year    = {1989},\n  doi     = {10.1103/PhysRevB.40.12255}\n}",
+    "note": "the kinetic-energy preconditioner of the plane-wave eigensolver (basis='planewave')",
+    "verified": true,
+    "topics": [
+      "planewave",
+      "dft"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Olsen1990",
+    "entry": "@article{Olsen1990,\n  author  = {Olsen, Jeppe and J{\\o}rgensen, Poul and Simons, Jack},\n  title   = {Passing the one-billion limit in full configuration-interaction ({FCI}) calculations},\n  journal = {Chem. Phys. Lett.},\n  volume  = {169},\n  pages   = {463--472},\n  year    = {1990},\n  doi     = {10.1016/0009-2614(90)85633-N}\n}",
+    "note": "the correction vector of the block Davidson plane-wave eigensolver (basis='planewave')",
+    "verified": true,
+    "topics": [
+      "planewave",
+      "scf"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "ManbyStellaGoodpasterMiller2012",
+    "entry": "@article{ManbyStellaGoodpasterMiller2012,\n  author  = {Manby, Frederick R. and Stella, Martina and Goodpaster, Jason D. and Miller, Thomas F., III},\n  title   = {A simple, exact density-functional-theory embedding scheme},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {8},\n  pages   = {2564--2568},\n  year    = {2012},\n  doi     = {10.1021/ct300544e}\n}",
+    "note": "projection-based embedding (level-shift and Huzinaga projectors)",
+    "verified": true,
+    "topics": [
+      "embedding"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "ClaudinoMayhall2019",
+    "entry": "@article{ClaudinoMayhall2019,\n  author  = {Claudino, Daniel and Mayhall, Nicholas J.},\n  title   = {Automatic partition of orbital spaces based on singular value\n             decomposition in the context of embedding theories},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {15},\n  pages   = {1053--1064},\n  year    = {2019},\n  doi     = {10.1021/acs.jctc.8b01112}\n}",
+    "note": "SPADE: the subsystem partition of the occupied orbitals by singular value decomposition",
+    "verified": true,
+    "topics": [
+      "embedding"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Huzinaga1971",
+    "entry": "@article{Huzinaga1971,\n  author  = {Huzinaga, Sigeru and Cantu, A. A.},\n  title   = {Theory of separability of many-electron systems},\n  journal = {J. Chem. Phys.},\n  volume  = {55},\n  pages   = {5543--5549},\n  year    = {1971},\n  doi     = {10.1063/1.1675720}\n}",
+    "note": "Huzinaga projector of the orthogonality of the subsystems' orbitals",
+    "verified": true,
+    "topics": [
+      "embedding"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Roothaan1960",
+    "entry": "@article{Roothaan1960,\n  author  = {Roothaan, C. C. J.},\n  title   = {Self-consistent field theory for open shells of electronic systems},\n  journal = {Rev. Mod. Phys.},\n  volume  = {32},\n  pages   = {179--185},\n  year    = {1960},\n  doi     = {10.1103/RevModPhys.32.179}\n}",
+    "note": "restricted open-shell effective Fock operator",
+    "verified": true,
+    "topics": [
+      "embedding",
+      "roks"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Mulliken1955",
+    "entry": "@article{Mulliken1955,\n  author  = {Mulliken, Robert S.},\n  title   = {Electronic population analysis on {LCAO-MO} molecular wave functions. {I}},\n  journal = {J. Chem. Phys.},\n  volume  = {23},\n  pages   = {1833--1840},\n  year    = {1955},\n  doi     = {10.1063/1.1740588}\n}",
+    "note": "Mulliken populations of the orbital localization",
+    "verified": true,
+    "topics": [
+      "embedding"
+    ]
   }
 ]

@@ -6,15 +6,24 @@ use super::*;
 /// reads them twice per k-point: `tau` and the current `j` in one pass, the `tau` operator and
 /// `F^j` in the other ([`meta_operator`]), so a run that cannot keep them transforms the basis
 /// twice per build, not four times.
-pub(super) struct Gradients {
-    kept: Option<Vec<(Matrix, [Matrix; 3])>>,
+pub(super) struct Gradients<R: PeriodicReal> {
+    kept: Option<Vec<(Matrix<R>, [Matrix<R>; 3])>>,
     _memory: Option<mandacaru_math::Reservation>,
 }
 
-impl Gradients {
-    pub(super) fn new(c: &Crystal, meta: bool) -> Result<Self> {
+impl<R: PeriodicReal> Gradients<R>
+where
+    Complex<R>: Scalar,
+{
+    pub(super) fn new(c: &Crystal<R>, meta: bool) -> Result<Self> {
         let ctx = &c.context;
-        let bytes = product(&[c.points.len(), 4, c.m, c.grid.index.points(), 16])?;
+        let bytes = product(&[
+            c.points.len(),
+            4,
+            c.m,
+            c.grid.index.points(),
+            std::mem::size_of::<Complex<R>>(),
+        ])?;
         let free = ctx.memory_limit().saturating_sub(ctx.memory_used());
         if !meta || bytes > free / 4 {
             return Ok(Self {
@@ -37,9 +46,9 @@ impl Gradients {
     /// `apply(samples, gradients)` of k-point `k`.
     fn with<T>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
         k: usize,
-        apply: impl FnOnce(&Matrix, &[Matrix; 3]) -> Result<T>,
+        apply: impl FnOnce(&Matrix<R>, &[Matrix<R>; 3]) -> Result<T>,
     ) -> Result<T> {
         match &self.kept {
             Some(kept) => apply(&kept[k].0, &kept[k].1),
@@ -57,31 +66,43 @@ impl Gradients {
 /// `field` (`j_s + n_v,s A`, `tau_s + A . j_s + n_v,s A^2 / 2`), the per-spin density `n_s` with
 /// the core, and the `tau` the functional reads, `tau_s - |j_s|^2 / (2 n_s)` per spin (one block of
 /// the total for an unpolarized crystal).
-pub(super) struct GaugeInvariant {
-    pub(super) tau: Buffer<f64>,
+pub(super) struct GaugeInvariant<R: PeriodicReal> {
+    pub(super) tau: Buffer<R>,
     /// `[spin][axis][point]`, per spin channel (half the total current when unpolarized).
-    pub(super) current: Vec<f64>,
+    pub(super) current: Vec<R>,
     /// `n_s` with half the partial core, `[spin][point]`.
-    pub(super) density: Vec<f64>,
-    pub(super) field: [f64; 3],
+    pub(super) density: Vec<R>,
+    pub(super) field: [R; 3],
 }
 
-pub(super) fn gauge_invariant_kinetic(
-    c: &Crystal,
-    matrices: &[StoredMatrix],
-    rho: &[f64],
-    shared: &Gradients,
-    field: [f64; 3],
-) -> Result<GaugeInvariant> {
+/// `max(x, 0)` that leaves a positive zero for either zero (the clamp of a kinetic density).
+fn clamped<R: Real>(x: R) -> R {
+    if x > R::ZERO {
+        x
+    } else {
+        R::ZERO
+    }
+}
+
+pub(super) fn gauge_invariant_kinetic<R: PeriodicReal>(
+    c: &Crystal<R>,
+    matrices: &[StoredMatrix<R>],
+    rho: &[R],
+    shared: &Gradients<R>,
+    field: [R; 3],
+) -> Result<GaugeInvariant<R>>
+where
+    Complex<R>: Scalar,
+{
     if c.spinor {
         return spinor_gauge_invariant_kinetic(c, matrices, rho, shared, field);
     }
     let (n, nk) = (c.grid.index.points(), c.points.len());
-    let share = if c.spins == 1 { 0.5 } else { 1. };
-    let mut current = vec![0f64; c.spins * 3 * n];
+    let share = R::constant(if c.spins == 1 { 0.5 } else { 1. });
+    let mut current = vec![R::ZERO; c.spins * 3 * n];
     // `tau_s = 1/2 sum_k w_k sum_axis sum_ab conj(d phi_a) D_ba d phi_b`, from the same gradients
     // as `j` (the SCF's `fields::kinetic_density`, then its group average and clamp below).
-    let mut raw = vec![0f64; c.spins * n];
+    let mut raw = vec![R::ZERO; c.spins * n];
     // Each k-point's share in parallel, a batch of k-points at a time, then summed in k order (the
     // serial sum, so the fields do not depend on the thread count).
     let lanes = c.context.lanes(Level::Kpts, nk);
@@ -95,8 +116,8 @@ pub(super) fn gauge_invariant_kinetic(
                     let weight = c.points[k].weight;
                     shared.with(c, k, |samples, gradients| {
                         // `[spin][axis][point]` of the current, then `[spin][point]` of tau.
-                        let mut part = vec![0f64; c.spins * 4 * n];
-                        let mut x = vec![C64::new(0., 0.); n];
+                        let mut part = vec![R::ZERO; c.spins * 4 * n];
+                        let mut x = vec![Complex::new(R::ZERO, R::ZERO); n];
                         for s in 0..c.spins {
                             let d = matrices[s * nk + k].matrix(&c.context)?;
                             // conj(Phi D)_rb = sum_a conj(Phi_ra) D_ba for a Hermitian D, then
@@ -113,7 +134,7 @@ pub(super) fn gauge_invariant_kinetic(
                                 let out =
                                     &mut part[(c.spins * 3 + s) * n..(c.spins * 3 + s + 1) * n];
                                 for (to, x) in out.iter_mut().zip(&x) {
-                                    *to += 0.5 * weight * x.re;
+                                    *to += R::constant(0.5) * weight * x.re;
                                 }
                             }
                         }
@@ -122,49 +143,53 @@ pub(super) fn gauge_invariant_kinetic(
                 })?;
         for part in parts {
             for (to, from) in current.iter_mut().zip(&part[..c.spins * 3 * n]) {
-                *to += from;
+                *to += *from;
             }
             for (to, from) in raw.iter_mut().zip(&part[c.spins * 3 * n..]) {
-                *to += from;
+                *to += *from;
             }
         }
     }
     // A mesh reduced to the stars of a group lists one point of each: the current is completed
     // by the group like `tau` below, before `tau~` and the Fock matrix read it point by point.
     let mut current = {
-        let mut complete = vec![0f64; current.len()];
+        let mut complete = vec![R::ZERO; current.len()];
         sym_polar_fields(c, &current, &mut complete)?;
         complete
     };
-    let mut tau = c.context.allocate::<f64>(c.spins * n)?;
+    let mut tau = c.context.allocate::<R>(c.spins * n)?;
     sym_spin_fields(c, &raw, tau.as_mut_slice())?;
     for value in tau.as_mut_slice() {
-        *value = value.max(0.);
+        *value = clamped(*value);
     }
-    let mut density = vec![0f64; c.spins * n];
-    let square: f64 = field.iter().map(|a| a * a).sum();
+    let mut density = vec![R::ZERO; c.spins * n];
+    let square: R = field.iter().map(|a| *a * *a).sum();
     for s in 0..c.spins {
         for r in 0..n {
-            if square > 0. {
+            if square > R::ZERO {
                 // The kinetic fields of the valence in the field; the functional reads per-spin tau
                 // as share * tau.
                 let valence = share * rho[s * n + r];
-                let mut dot = 0.;
+                let mut dot = R::ZERO;
                 for (axis, a) in field.iter().enumerate() {
                     let j = &mut current[(s * 3 + axis) * n + r];
-                    dot += a * *j;
-                    *j += valence * a;
+                    dot += *a * *j;
+                    *j += valence * *a;
                 }
-                tau.as_mut_slice()[s * n + r] += (dot + 0.5 * valence * square) / share;
+                tau.as_mut_slice()[s * n + r] +=
+                    (dot + R::constant(0.5) * valence * square) / share;
             }
-            let n_s = share * rho[s * n + r] + 0.5 * c.core.as_slice()[r];
+            let n_s = share * rho[s * n + r] + R::constant(0.5) * c.core.as_slice()[r];
             density[s * n + r] = n_s;
-            if n_s > 0. {
-                let j2: f64 = (0..3)
-                    .map(|axis| current[(s * 3 + axis) * n + r].powi(2))
+            if n_s > R::ZERO {
+                let j2: R = (0..3)
+                    .map(|axis| {
+                        let j = current[(s * 3 + axis) * n + r];
+                        j * j
+                    })
                     .sum();
                 // The functional reads per-spin tau as share * tau: the total loses both spins'.
-                tau.as_mut_slice()[s * n + r] -= 0.5 * j2 / n_s / share;
+                tau.as_mut_slice()[s * n + r] -= R::constant(0.5) * j2 / n_s / share;
             }
         }
     }
@@ -180,17 +205,20 @@ pub(super) fn gauge_invariant_kinetic(
 /// on the Pauli channels (`c.field_channels()` = 4 magnetic/non-TR or 1 TR): uses the SO(3)-invariant
 /// shift [`mandacaru_models::noncollinear::current_tau_shift`] with the shifted currents
 /// `u_0 = j_0^para - n_core A`, `u_a = j_a^para`.
-fn spinor_gauge_invariant_kinetic(
-    c: &Crystal,
-    matrices: &[StoredMatrix],
-    rho: &[f64],
-    shared: &Gradients,
-    field: [f64; 3],
-) -> Result<GaugeInvariant> {
+fn spinor_gauge_invariant_kinetic<R: PeriodicReal>(
+    c: &Crystal<R>,
+    matrices: &[StoredMatrix<R>],
+    rho: &[R],
+    shared: &Gradients<R>,
+    field: [R; 3],
+) -> Result<GaugeInvariant<R>>
+where
+    Complex<R>: Scalar,
+{
     let (n, nk) = (c.grid.index.points(), c.points.len());
     let channels = c.field_channels();
-    let mut current = vec![0f64; channels * 3 * n];
-    let mut raw = vec![0f64; channels * n];
+    let mut current = vec![R::ZERO; channels * 3 * n];
+    let mut raw = vec![R::ZERO; channels * n];
     let lanes = c.context.lanes(Level::Kpts, nk);
     let mut states = vec![(); lanes];
     let batch = 4 * lanes;
@@ -201,8 +229,8 @@ fn spinor_gauge_invariant_kinetic(
                     let k = first + i;
                     let weight = c.points[k].weight;
                     shared.with(c, k, |samples, gradients| {
-                        let mut part = vec![0f64; channels * 4 * n];
-                        let mut x = vec![C64::new(0., 0.); n];
+                        let mut part = vec![R::ZERO; channels * 4 * n];
+                        let mut x = vec![Complex::new(R::ZERO, R::ZERO); n];
                         let d_full = matrices[k].matrix(&c.context)?;
                         for a in 0..channels {
                             let d = mandacaru_models::noncollinear::component(&d_full, c.m, a);
@@ -218,7 +246,7 @@ fn spinor_gauge_invariant_kinetic(
                                 let out =
                                     &mut part[(channels * 3 + a) * n..(channels * 3 + a + 1) * n];
                                 for (to, x) in out.iter_mut().zip(&x) {
-                                    *to += 0.5 * weight * x.re;
+                                    *to += R::constant(0.5) * weight * x.re;
                                 }
                             }
                         }
@@ -227,10 +255,10 @@ fn spinor_gauge_invariant_kinetic(
                 })?;
         for part in parts {
             for (to, from) in current.iter_mut().zip(&part[..channels * 3 * n]) {
-                *to += from;
+                *to += *from;
             }
             for (to, from) in raw.iter_mut().zip(&part[channels * 3 * n..]) {
-                *to += from;
+                *to += *from;
             }
         }
     }
@@ -239,16 +267,16 @@ fn spinor_gauge_invariant_kinetic(
     // group before `tau~` and the Fock matrix read them point by point.
     let mut tau = complete_spinor_kinetic(c, &raw)?;
     let mut current = {
-        let mut complete = vec![0f64; current.len()];
+        let mut complete = vec![R::ZERO; current.len()];
         sym_spinor_currents(c, &current, &mut complete)?;
         complete
     };
-    let mut density = vec![0f64; channels * n];
-    let square: f64 = field.iter().map(|a| a * a).sum();
+    let mut density = vec![R::ZERO; channels * n];
+    let square: R = field.iter().map(|a| *a * *a).sum();
     for r in 0..n {
         let core = c.core.as_slice()[r];
-        let mut n_pauli = [0.; 4];
-        let mut u = [[0.; 3]; 4];
+        let mut n_pauli = [R::ZERO; 4];
+        let mut u = [[R::ZERO; 3]; 4];
         for a in 0..channels {
             let n_v = rho[a * n + r];
             let n_tot = if a == 0 { n_v + core } else { n_v };
@@ -262,7 +290,7 @@ fn spinor_gauge_invariant_kinetic(
             }
         }
         let shift = mandacaru_models::noncollinear::current_tau_shift(n_pauli, u);
-        tau.as_mut_slice()[r] = tau.as_slice()[r] - shift[0] + 0.5 * core * square;
+        tau.as_mut_slice()[r] = tau.as_slice()[r] - shift[0] + R::constant(0.5) * core * square;
         for a in 1..channels {
             tau.as_mut_slice()[a * n + r] -= shift[a];
         }
@@ -276,8 +304,8 @@ fn spinor_gauge_invariant_kinetic(
 }
 
 /// `x_r = sum_b conj(t_rb) g_rb` of two `n x m` column-major matrices, column by column.
-pub(super) fn contract(t: &Matrix, g: &Matrix, x: &mut [C64]) {
-    x.fill(C64::new(0., 0.));
+pub(super) fn contract<R: Real>(t: &Matrix<R>, g: &Matrix<R>, x: &mut [Complex<R>]) {
+    x.fill(Complex::new(R::ZERO, R::ZERO));
     for (tc, gc) in t.column_iter().zip(g.column_iter()) {
         for ((to, a), b) in x.iter_mut().zip(tc.iter()).zip(gc.iter()) {
             *to += a.conj() * b;
@@ -285,24 +313,24 @@ pub(super) fn contract(t: &Matrix, g: &Matrix, x: &mut [C64]) {
     }
 }
 
-impl GaugeInvariant {
+impl<R: PeriodicReal> GaugeInvariant<R> {
     /// Adds `v_tau,s |u_s|^2 / (2 n_s^2)` to the local potential `[spin][point]` and returns the
     /// weights `(v_tau,s / n_s) u_s` of [`meta_operator`], `[spin][axis * n + point]`, with
     /// `u_s = j_s - n_s A` (the paramagnetic current when there is no field or no partial core).
     pub(super) fn current_terms(
         &self,
-        c: &Crystal,
-        v_tau: &[f64],
-        local: &mut [f64],
-    ) -> Vec<Vec<f64>> {
+        c: &Crystal<R>,
+        v_tau: &[R],
+        local: &mut [R],
+    ) -> Vec<Vec<R>> {
         let n = c.grid.index.points();
         if c.spinor {
             let channels = c.field_channels();
-            let mut weights = vec![vec![0f64; 3 * n]; channels];
+            let mut weights = vec![vec![R::ZERO; 3 * n]; channels];
             for r in 0..n {
-                let mut n_pauli = [0.; 4];
-                let mut u = [[0.; 3]; 4];
-                let mut vt = [0.; 4];
+                let mut n_pauli = [R::ZERO; 4];
+                let mut u = [[R::ZERO; 3]; 4];
+                let mut vt = [R::ZERO; 4];
                 for a in 0..channels {
                     n_pauli[a] = self.density[a * n + r];
                     vt[a] = v_tau[a * n + r];
@@ -324,20 +352,20 @@ impl GaugeInvariant {
         }
         (0..c.spins)
             .map(|s| {
-                let mut weights = vec![0f64; 3 * n];
+                let mut weights = vec![R::ZERO; 3 * n];
                 for r in 0..n {
                     let n_s = self.density[s * n + r];
-                    if n_s <= 0. {
+                    if n_s <= R::ZERO {
                         continue;
                     }
                     let v = v_tau[s * n + r];
-                    let mut j2 = 0.;
+                    let mut j2 = R::ZERO;
                     for axis in 0..3 {
                         let j = self.current[(s * 3 + axis) * n + r] - n_s * self.field[axis];
                         j2 += j * j;
                         weights[axis * n + r] = v / n_s * j;
                     }
-                    local[s * n + r] += 0.5 * v * j2 / (n_s * n_s);
+                    local[s * n + r] += R::constant(0.5) * v * j2 / (n_s * n_s);
                 }
                 weights
             })
@@ -348,20 +376,20 @@ impl GaugeInvariant {
     /// derivative of the `tau~` the functional reads (`(A . j_s + n_v,s A^2 / 2 - |j_s|^2 /
     /// (2 n_s)) / share` beyond the paramagnetic `tau_s`, `j_s` kinetic); zero without a partial
     /// core, where `n_v,s = n_s`.
-    pub(super) fn exchange_correlation_current(&self, c: &Crystal, v_tau: &[f64]) -> [f64; 3] {
+    pub(super) fn exchange_correlation_current(&self, c: &Crystal<R>, v_tau: &[R]) -> [R; 3] {
         let n = c.grid.index.points();
         if c.spinor {
             let channels = c.field_channels();
-            let dv = c.grid.index.dv();
-            let mut out = [0f64; 3];
+            let dv = R::constant(c.grid.index.dv());
+            let mut out = [R::ZERO; 3];
             for r in 0..n {
                 let core = c.core.as_slice()[r];
-                if core == 0. {
+                if core == R::ZERO {
                     continue;
                 }
-                let mut n_pauli = [0.; 4];
-                let mut u = [[0.; 3]; 4];
-                let mut vt = [0.; 4];
+                let mut n_pauli = [R::ZERO; 4];
+                let mut u = [[R::ZERO; 3]; 4];
+                let mut vt = [R::ZERO; 4];
                 for a in 0..channels {
                     n_pauli[a] = self.density[a * n + r];
                     vt[a] = v_tau[a * n + r];
@@ -378,16 +406,16 @@ impl GaugeInvariant {
             }
             return out;
         }
-        let share = if c.spins == 1 { 0.5 } else { 1. };
-        let scale = c.grid.index.dv() / share;
-        let mut out = [0f64; 3];
+        let share = R::constant(if c.spins == 1 { 0.5 } else { 1. });
+        let scale = R::constant(c.grid.index.dv()) / share;
+        let mut out = [R::ZERO; 3];
         for s in 0..c.spins {
             for r in 0..n {
                 let n_s = self.density[s * n + r];
-                let core = 0.5 * c.core.as_slice()[r];
+                let core = R::constant(0.5) * c.core.as_slice()[r];
                 // 1 - n_v,s / n_s; where n_s <= 0 tau~ keeps the kinetic tau alone.
-                let factor = if n_s > 0. { core / n_s } else { 1. };
-                if factor == 0. {
+                let factor = if n_s > R::ZERO { core / n_s } else { R::ONE };
+                if factor == R::ZERO {
                     continue;
                 }
                 let v = v_tau[s * n + r];
@@ -405,17 +433,20 @@ impl GaugeInvariant {
 /// `fields::kinetic_operator`) and, with `weights`,
 /// `F^j_ab = (i/2) sum_axis int w_axis (conj(phi_a) d phi_b - conj(d phi_a) phi_b)`, that is
 /// `(i/2) (Y - Y^dagger)` with `Y = Phi^dagger diag(w dv) G`.
-pub(super) fn meta_operator(
-    c: &Crystal,
+pub(super) fn meta_operator<R: PeriodicReal>(
+    c: &Crystal<R>,
     k: usize,
-    v_tau: &[f64],
-    weights: Option<&[f64]>,
-    shared: &Gradients,
-) -> Result<Matrix> {
+    v_tau: &[R],
+    weights: Option<&[R]>,
+    shared: &Gradients<R>,
+) -> Result<Matrix<R>>
+where
+    Complex<R>: Scalar,
+{
     let n = c.grid.index.points();
-    let dv = c.grid.index.dv();
+    let dv = R::constant(c.grid.index.dv());
     // `diag(w) G`, column by column.
-    let scaled = |g: &Matrix, w: &dyn Fn(usize) -> f64| {
+    let scaled = |g: &Matrix<R>, w: &dyn Fn(usize) -> R| {
         let mut out = g.clone();
         for mut column in out.column_iter_mut() {
             for (r, value) in column.iter_mut().enumerate() {
@@ -427,12 +458,12 @@ pub(super) fn meta_operator(
     shared.with(c, k, |samples, gradients| {
         let mut out = Matrix::zeros(c.m, c.m);
         for (axis, g) in gradients.iter().enumerate() {
-            let product = scaled(g, &|r| 0.5 * dv * v_tau[r]);
+            let product = scaled(g, &|r| R::constant(0.5) * dv * v_tau[r]);
             out += complex_product(g.as_view(), true, product.as_view())?;
             let Some(weights) = weights else { continue };
             let product = scaled(g, &|r| weights[axis * n + r] * dv);
             let y = complex_product(samples.as_view(), true, product.as_view())?;
-            out += (&y - y.adjoint()) * C64::new(0., 0.5);
+            out += (&y - y.adjoint()) * Complex::new(R::ZERO, R::constant(0.5));
         }
         Ok(out)
     })

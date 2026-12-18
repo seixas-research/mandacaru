@@ -124,7 +124,7 @@ pub fn evaluate_with_coupling(
 pub fn evaluate_with_form_and_coupling<R: Real>(
     ctx: &Context,
     h: &Hubbard,
-    coupling: &Coupling,
+    coupling: &Coupling<R>,
     ratios: &Ratios,
     spin: Spin,
     channels: &[&[Complex<R>]],
@@ -172,37 +172,39 @@ pub fn evaluate_with_form_and_coupling<R: Real>(
     }
 
     let is_inert = h.is_inert();
-    // The interaction tensor is built from the caller's float64 `U`, `J` and ratios (a table of
-    // the run) and rounded once to the scalar of the occupations.
+    // The interaction tensor and the Slater integrals are formed in the scalar of the
+    // occupations, from the caller's `U`, `J` and ratios (inputs of the run, rounded once).
     let (zero, one, half) = (R::ZERO, R::ONE, R::constant(0.5));
     let (u_r, j_r) = (R::constant(u), R::constant(j));
 
     // Slater integrals F^k and derivative dF^k/dJ
-    let integrals = coupling.integrals(u, j, ratios)?;
+    let integrals = coupling.integrals(u_r, j_r, ratios)?;
     let weights = coupling.j_weights()?;
-    let scale = [1., ratios.f4_f2, ratios.f6_f2.unwrap_or(0.)];
-    let denominator: f64 = (1..coupling.orders().len())
+    let scale = [
+        one,
+        R::constant(ratios.f4_f2),
+        R::constant(ratios.f6_f2.unwrap_or(0.)),
+    ];
+    let denominator = (1..coupling.orders().len())
         .map(|i| weights[i] * scale[i - 1])
-        .sum();
+        .fold(-zero, |sum, x| sum + x);
 
     let p4 = p.pow(4);
-    let mut v_table = vec![0.0f64; p4];
-    let mut v_j_table = vec![0.0f64; p4];
+    let mut v = vec![zero; p4];
+    let mut v_j = vec![zero; p4];
     for (i, &k) in coupling.orders().iter().enumerate() {
         let fk = integrals[i];
         let dfk = if i == 0 {
-            0.
+            zero
         } else {
             scale[i - 1] / denominator
         };
         let tensor = coupling.tensor(k)?;
         for idx in 0..p4 {
-            v_table[idx] += fk * tensor[idx];
-            v_j_table[idx] += dfk * tensor[idx];
+            v[idx] += fk * tensor[idx];
+            v_j[idx] += dfk * tensor[idx];
         }
     }
-    let v: Vec<R> = v_table.iter().map(|x| R::constant(*x)).collect();
-    let v_j: Vec<R> = v_j_table.iter().map(|x| R::constant(*x)).collect();
 
     let n0 = channels[0];
     let n1 = if spin == Spin::Restricted {

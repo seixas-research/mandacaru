@@ -55,6 +55,3 @@ class ASECalculator(ASEProperties, Calculator):
 
     def close(self):
         self.calculation.close()
-
-    def _calculation_owner(self):
-        return self.calculation

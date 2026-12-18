@@ -17,7 +17,7 @@ use crate::real::MolecularReal;
 use mandacaru_math::with_rows;
 use mandacaru_paw::{
     multipole::shape_at, multipole::shape_potential_at,
-    onecenter_radial::long_range_shape_potential, screened_atom::screened as species_terms,
+    onecenter_radial::long_range_shape_potential, screened_atom::screened_hybrid as species_terms,
     screened_atom::ScreenedAtom,
 };
 
@@ -197,12 +197,13 @@ impl Setup {
         &self,
         ctx: &Context,
         omega: f64,
+        fraction: f64,
     ) -> Result<Arc<Vec<ScreenedAtom>>> {
         let mut cache = self
             .screened
             .lock()
             .map_err(|_| invalid("the screened PAW cache is poisoned"))?;
-        if let Some((_, atoms)) = cache.iter().find(|(value, _)| *value == omega) {
+        if let Some((_, atoms)) = cache.iter().find(|(value, _)| *value == (omega, fraction)) {
             return Ok(atoms.clone());
         }
         let atoms = Arc::new(
@@ -210,11 +211,11 @@ impl Setup {
                 .iter()
                 .zip(&self.species_terms)
                 .map(|(species, terms)| {
-                    species_terms(ctx, &view(species), &terms.projectors, omega)
+                    species_terms(ctx, &view(species), &terms.projectors, omega, fraction)
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
-        cache.push((omega, atoms.clone()));
+        cache.push(((omega, fraction), atoms.clone()));
         Ok(atoms)
     }
 
@@ -223,13 +224,14 @@ impl Setup {
         &self,
         integrals: &MolecularIntegrals<R>,
         omega: f64,
+        fraction: f64,
     ) -> Result<Screened> {
         let ctx = &integrals.context;
         let (geometry, grid, basis) = (&integrals.geometry, &integrals.grid, &integrals.basis);
         let (species, atoms, terms) = (&self.species, &self.atoms, &self.species_terms);
         let m = basis.orbitals.len();
         let g = grid.index.points();
-        let screened = self.screened_atoms(ctx, omega)?;
+        let screened = self.screened_atoms(ctx, omega, fraction)?;
         let c = atoms
             .iter()
             .enumerate()

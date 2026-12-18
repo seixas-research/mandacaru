@@ -57,6 +57,7 @@ impl Setup {
         couplings: &DMatrix<R>,
     ) -> Result<SpinorExchange<R>> {
         let ctx = &integrals.context;
+        let exact_fraction = fraction;
         let fraction = R::constant(fraction);
         let (n, dv) = (
             integrals.grid.index.points(),
@@ -121,7 +122,7 @@ impl Setup {
             scatter(&action, grid.as_mut_slice());
         }
 
-        let atoms = self.screened_atoms(ctx, omega)?;
+        let atoms = self.screened_atoms(ctx, omega, exact_fraction)?;
         let channels = compensation::screened_channels(self, integrals, omega)?;
         let nch = channels.len();
         let (_, projected) = projections::project(self, integrals, pseudo)?;
@@ -332,7 +333,7 @@ impl Setup {
         if [d0, p, t].iter().flatten().any(|x| x.shape() != (m, m)) {
             return Err(invalid("the sphere directions must match the basis"));
         }
-        let atoms = self.screened_atoms(ctx, omega)?;
+        let atoms = self.screened_atoms(ctx, omega, fraction)?;
         // Pseudo-orbitals of each matrix and spin (signed weights), tagged by their matrix.
         let mut orbitals = Vec::new();
         let mut role = Vec::new();

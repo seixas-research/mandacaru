@@ -8,6 +8,7 @@ options the calculator validated, and returns the block's lines in order.
 from types import SimpleNamespace
 from .. import _native
 from ..utils.logging import Logger, STDOUT
+from . import plane_waves
 from .basis_report import basis_report
 
 
@@ -43,32 +44,29 @@ def write_forces(driver, result, geometry, *, internal, translated):
         )
 
 
-def write_excitations(driver, view, *, tolerance):
-    """Append the ``[EXCITED STATES]`` block of one ``get_excitations`` request to the run log
-    (``driver.txt``, and standard output when tracing)."""
-    from ..utils.logging import append_excitations
+def _append(driver, writer, *arguments, **options):
+    """Append one block, written by the function ``writer`` of ``utils.logging``, to every target of the
+    run log (``driver.txt``, and standard output when tracing)."""
+    from ..utils import logging
 
     for target in _targets(driver):
-        append_excitations(target, view, tolerance=tolerance)
+        getattr(logging, writer)(target, *arguments, **options)
+
+
+def write_excitations(driver, view, *, tolerance):
+    """Append the ``[EXCITED STATES]`` block of one ``get_excitations`` request to the run log."""
+    _append(driver, "append_excitations", view, tolerance=tolerance)
 
 
 def write_real_time(driver, view, *, seconds):
-    """Append the ``[REAL TIME]`` block of one ``get_real_time`` request to the run log
-    (``driver.txt``, and standard output when tracing)."""
-    from ..utils.logging import append_real_time
-
-    for target in _targets(driver):
-        append_real_time(target, view, seconds=seconds)
+    """Append the ``[REAL TIME]`` block of one ``get_real_time`` request to the run log."""
+    _append(driver, "append_real_time", view, seconds=seconds)
 
 
 def write_record(driver, title, view):
     """Append the block ``title`` of a view with a native ``record`` (``[DIELECTRIC FUNCTION]``,
-    a crystal's ``[EXCITED STATES]``) to the run log (``driver.txt``, and standard output when
-    tracing)."""
-    from ..utils.logging import append_record
-
-    for target in _targets(driver):
-        append_record(target, title, view)
+    a crystal's ``[EXCITED STATES]``) to the run log."""
+    _append(driver, "append_record", title, view)
 
 
 def write_hubbard_response(driver, resp):
@@ -160,9 +158,7 @@ def _write_active_space(log, driver, result):
     # The block owns the warning that the selection splits a degenerate orbital group where no
     # deterministic frame fixes it (a crystal's supercell): the energy then depends on the
     # eigensolver's choice inside the group, and a force is refused (`MeanField::split_groups`).
-    log.write_active_space(*_native.run_log_active_space(
-        model, result._reference.split_groups(model), driver._active_spec.get("method", "energy"),
-        driver.integrals.n_orbitals))
+    log.write_tabled("ACTIVE SPACE", *_native.run_log_active_space(model, result._reference.split_groups(model), driver._active_spec.get("method", "energy"), driver.integrals.n_orbitals))
 
 
 def _expressivity(driver, result, count):
@@ -186,8 +182,7 @@ def _write_variational(log, driver, result, log_expressivity):
     # The thresholds belong to the growth loop of the ADAPT methods; a search has no growth
     # budget, its `max_steps` is one of the search lines of `extra`.
     searching = driver._search is not None
-    lineage, start_energy = _native.run_log_lineage(driver._resume_lineage, str(driver._resume_path),
-                                                    result._raw if searching else None, result._problem, result.energy_unit)
+    lineage, start_energy = _native.run_log_lineage(driver._resume_lineage, str(driver._resume_path), result._raw if searching else None, result._problem, result.energy_unit)
     grows = driver.method.endswith("adapt-vqe") and not searching
     log.write_optimizer_setup(
         driver._optimizer["method"], result.reference_energy, result.energy_unit,
@@ -242,6 +237,8 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
     targets = _targets(driver)
     if not targets:
         return
+    if driver._plane_waves is not None:
+        return plane_waves.write_log(targets, driver, result, geometry)
     quantum = result._problem is not None
     # A crystal has no register.
     with Logger(targets, n_qubits=driver.n_qubits if quantum else None) as log:
@@ -277,6 +274,8 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
                                      result.energy_unit, energy_name="free_energy")
         if driver._active_spec is not None and result._reference is not None:
             _write_active_space(log, driver, result)
+        if quantum and driver._embedded is not None:
+            log.write_tabled("EMBEDDING", *_native.run_log_embedding(driver._embedded, result.energy_unit))
         if quantum:
             _write_variational(log, driver, result, log_expressivity)
         else:

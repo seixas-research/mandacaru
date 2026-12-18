@@ -82,11 +82,13 @@ fn the_float64_spin_polarized_response_has_its_recorded_digest() {
 
 #[test]
 fn the_float64_meta_response_has_its_recorded_digest() {
+    // Re-pinned 2026-12-15 on purpose (r2SCAN spheres on the `pbe-sr` record, `meta_sphere`); the
+    // LDA, PBE-gradient and spin-polarized digests did not move.
     assert_eq!(
         digest_of(skew_pair("pbe-sr", "r2scan")),
-        "forces 3f9303dfccd15fc3 3f7c62b3719a83c4 3f8a8db6fef51659 bf94680d1b713d15 \
-         bf84478102702dd0 bf88bd02f3bcf331 sigma 3f152cb2d6e88669 3f0dada2ffe76662 \
-         3f0d034882c59a30 3f0dada2ffe76662 3f227c5431f99195 3efcb53acda5370e \
-         3f0d034882c59a30 3efcb53acda5370e 3f195290dd2fb297"
+        "forces 3f92fee0b09b1930 3f7c639365b43819 3f8a893ca45cf05c bf94630d694c5ca3 \
+         bf8447d93f78a4da bf88b89ab91f3131 sigma 3f15295601295209 3f0daa45189c955b \
+         3f0cfd3b74fb19c6 3f0daa45189c955b 3f22771052a8ebb3 3efcb969c3c6e7e5 \
+         3f0cfd3b74fb19c6 3efcb969c3c6e7e5 3f194c725a0fbe3c"
     );
 }

@@ -21,7 +21,7 @@ type QwcHamiltonianOut = (Vec<QwcGroup>, f64);
 mod io_ops;
 mod kernel_ops;
 mod periodic_ops;
-pub(crate) use periodic_ops::setup_from_request;
+pub(crate) use periodic_ops::{medium_setup_from_request, setup_from_request};
 
 #[pyclass(name = "Context", module = "mandacaru._native", frozen)]
 pub(crate) struct PyContext {
@@ -798,7 +798,7 @@ impl PyContext {
         )
     }
 
-    #[pyo3(signature=(atomic_number,*,points=4000,r_max=25.,max_iterations=200,tolerance=1e-6,mixing=0.3,configuration=None,confinement=None,functional="lda",relativity="none",polish=12))]
+    #[pyo3(signature=(atomic_number,*,points=4000,r_max=25.,max_iterations=200,tolerance=1e-6,mixing=0.3,configuration=None,confinement=None,functional="lda",relativity="none"))]
     fn solve_atom<'py>(
         &self,
         py: Python<'py>,
@@ -812,7 +812,6 @@ impl PyContext {
         confinement: Option<PyReadonlyArray1<'py, f64>>,
         functional: &str,
         relativity: &str,
-        polish: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.solve_atom_impl(
             py,
@@ -826,7 +825,6 @@ impl PyContext {
             confinement,
             functional,
             relativity,
-            polish,
         )
     }
     #[pyo3(signature=(atomic_number,*,functional="lda",relativity="none",r_max=25.,points=None))]

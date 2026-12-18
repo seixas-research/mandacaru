@@ -172,8 +172,43 @@ pub fn try_integrals_with_metadata(
     lmax: usize,
     hubbard: Option<Value>,
 ) -> mandacaru_math::Result<MolecularIntegrals> {
+    try_integrals_on(
+        ctx, positions, functional, precision, lmax, hubbard, SPACING,
+    )
+}
+/// [`integrals_with`] on a grid of step `spacing` (Bohr) instead of [`SPACING`]: a test whose check
+/// does not depend on the grid takes a coarser one to fit its time limit.
+pub fn integrals_on(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    precision: Precision,
+    lmax: usize,
+    hubbard: Option<&str>,
+    spacing: f64,
+) -> MolecularIntegrals {
+    try_integrals_on(
+        ctx,
+        positions,
+        functional,
+        precision,
+        lmax,
+        hubbard.map(|request| Value::String(request.to_string())),
+        spacing,
+    )
+    .unwrap()
+}
+fn try_integrals_on(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    precision: Precision,
+    lmax: usize,
+    hubbard: Option<Value>,
+    spacing: f64,
+) -> mandacaru_math::Result<MolecularIntegrals> {
     let (geometry, grid, metadata, arrays) =
-        synthetic_input(ctx, positions, functional, lmax, hubbard);
+        synthetic_input(ctx, positions, functional, lmax, hubbard, spacing);
     build(
         ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12, precision,
     )
@@ -185,8 +220,18 @@ pub fn integrals_float32(
     functional: &str,
     lmax: usize,
 ) -> MolecularIntegrals<f32> {
+    integrals_float32_on(ctx, positions, functional, lmax, SPACING)
+}
+/// [`integrals_float32`] on a grid of step `spacing` (Bohr).
+pub fn integrals_float32_on(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    lmax: usize,
+    spacing: f64,
+) -> MolecularIntegrals<f32> {
     let (geometry, grid, metadata, arrays) =
-        synthetic_input(ctx, positions, functional, lmax, None);
+        synthetic_input(ctx, positions, functional, lmax, None, spacing);
     build_float32(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12).unwrap()
 }
 /// The geometry, grid, metadata text and arrays of the synthetic molecule.
@@ -196,6 +241,7 @@ fn synthetic_input(
     functional: &str,
     lmax: usize,
     hubbard: Option<Value>,
+    spacing: f64,
 ) -> (Geometry, SpatialGrid, String, Arrays) {
     let geometry = Geometry::new(
         vec![1; positions.len()],
@@ -205,7 +251,7 @@ fn synthetic_input(
         LengthUnit::Bohr,
     )
     .unwrap();
-    let grid = SpatialGrid::from_geometry(&geometry, [SPACING; 3], false, false).unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [spacing; 3], false, false).unwrap();
     let mut arrays = Arrays::new();
     let species = species_to(ctx, &mut arrays, functional, lmax);
     let mut basis = Vec::new();

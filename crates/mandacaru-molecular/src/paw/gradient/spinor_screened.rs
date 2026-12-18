@@ -108,6 +108,7 @@ impl Setup {
         couplings: Option<&DMatrix<R>>,
     ) -> Result<SpinorExchange<R>> {
         let ctx = &integrals.context;
+        let exact_fraction = fraction;
         let fraction = R::constant(fraction);
         let (n, dv) = (
             integrals.grid.index.points(),
@@ -176,7 +177,7 @@ impl Setup {
 
         let full_range = omega == 0.;
         let atoms = (!full_range)
-            .then(|| self.screened_atoms(ctx, omega))
+            .then(|| self.screened_atoms(ctx, omega, exact_fraction))
             .transpose()?;
         // The one-center factors and weights of a species: the screened tensor or the bare one.
         let one_center = |species: usize| -> (&[DMatrix<f64>], &[f64]) {

@@ -32,6 +32,9 @@ pub struct PawSupercellSource {
     /// The spin-orbit term of a spin-orbit dataset in the orthonormal frame, `2m x 2m`,
     /// `(I_2 x L)^T h^SO (I_2 x L)` ([`super::spinor_dft::spin_orbit_term`]); `None` otherwise.
     pub spin_orbit: Option<Arc<DMatrix<mandacaru_math::C64>>>,
+    /// The crystal whose unit cell is the supercell, built when a density of the supercell asks
+    /// for its Kohn-Sham matrix ([`crate::periodic::paw_fock`]).
+    pub fock: crate::periodic::paw_fock::Cache,
 }
 /// The lattice-summed electrostatics of a periodic cell, built by `molecular::periodic`.
 pub(crate) struct PeriodicElectrostatics {

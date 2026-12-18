@@ -20,9 +20,12 @@ use num_complex::Complex;
 /// is exact at zero and linear in it otherwise.
 pub(crate) fn stationarity_limit(float32: bool) -> f64 {
     // Measured: 5e-11 (water, default tolerance) to 1e-7 (a synthetic H2 at a 1e-6
-    // tolerance) in float32; 1e-13 and below in float64.
+    // tolerance) in float32 with the spheres' linear terms; 1e-13 and below in float64. The
+    // spheres' exact exchange-correlation is a float32 sum over the sphere's nodes (its potential
+    // and its Hessian agree with float64 to float32 accuracy of their scale only,
+    // `paw_onecenter_xc`), and the same H2 state reaches 1.25e-5; the limit is eight times that.
     if float32 {
-        1e-5
+        1e-4
     } else {
         1e-6
     }

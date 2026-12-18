@@ -10,7 +10,7 @@
 //! 1e-5 (`FIRST_ORDER_EV`, `N_TOLERANCE`).
 use crate::hubbard_support;
 
-use hubbard_support::{load, restore, snapshot, HARTREE_EV};
+use hubbard_support::{load, load_with_spheres, restore, snapshot, HARTREE_EV};
 use mandacaru_math::{linalg::eigen, Context, C64};
 use mandacaru_periodic::{
     hubbard::Seed, hubbard::Spec, hubbard::MAX_SHELLS, hubbard::MAX_SHELL_BYTES,
@@ -320,11 +320,12 @@ fn restricted_and_unrestricted_agree_at_zero_moment() {
 
 /// Off-mesh bands and Wannier frames diagonalize at new k-points with the converged potential;
 /// the reported operator must reproduce the SCF spectrum at a mesh point, and leaving it out
-/// must not (the shift of the shell is far above the tolerance).
+/// must not (the shift of the shell is far above the tolerance). The operator a band reads is the
+/// +U one plus the sphere Hartree operator ([`PeriodicResult::projector_operators`]).
 #[test]
 fn the_reported_operator_reproduces_the_converged_spectrum_and_the_shell_energies_add_up() {
     let ctx = context();
-    let mut c = load(&ctx, "cuh_7");
+    let mut c = load_with_spheres(&ctx, "cuh_7");
     with_u(&mut c, 4.);
     let r = solve(&c, 0.01);
     let report = r.hubbard.as_ref().unwrap();
@@ -341,7 +342,7 @@ fn the_reported_operator_reproduces_the_converged_spectrum_and_the_shell_energie
         .unwrap()
         .0
     };
-    let with: Vec<f64> = spectrum(Some(&report.operators[0]))
+    let with: Vec<f64> = spectrum(Some(&r.projector_operators[0]))
         .iter()
         .map(|e| e + c.reference)
         .collect();

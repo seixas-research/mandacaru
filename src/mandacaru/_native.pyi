@@ -120,6 +120,10 @@ class Session:
     @staticmethod
     def grid_spacing(given: object) -> float: ...
     @staticmethod
+    def dos_integration(integration: object, irreducible: bool) -> None: ...
+    @staticmethod
+    def state_files(save_state: object, load_state: object, checkpoint: object, resume: object) -> None: ...
+    @staticmethod
     def charge(given: object) -> int: ...
     @staticmethod
     def checkpoint_every(every: object, checkpoint: object) -> int | None: ...
@@ -130,6 +134,12 @@ class Session:
 
 def capability_table() -> list[tuple[str, str, str, str, str]]: ...
 def functional_table() -> list[dict[str, Any]]: ...
+def embedding_spec(options: dict[str, Any], quantum: bool) -> dict[str, Any] | None:
+    """The ``embedding`` entry of the calculation's ``options`` validated, defaults filled in (``None`` when it is not given); ``ValueError`` for a classical method, a Hamiltonian, active space or particle counts supplied beside it, an unknown key or choice, ``NotImplementedError`` for a localizer not available yet."""
+def embedding_citations(embedding: dict[str, Any] | None) -> list[str]:
+    """The bibliography keys of a validated ``embedding`` option (a dict); none for ``None``."""
+def embedding_select(diagnostics: dict[str, Any], energies: Sequence[float]) -> int:
+    """Record the final ``energies`` (Hartree) of the candidates of an embedded open shell in its ``diagnostics`` (``"energy"`` of each of ``"candidates"``) and mark the lowest as ``"selected"``; its position."""
 def mbd_rsscs(numbers: Sequence[int], positions_bohr: NDArray[np.float64], *, functional: str = "pbe", volume_ratios: NDArray[np.float64] | None = None, beta: float | None = None, lattice_bohr: NDArray[np.float64] | None = None, kpoints: NDArray[np.float64] | None = None, weights: NDArray[np.float64] | None = None, kpts: tuple[int, int, int] | None = None, gradients: bool = True, expansion: int | None = None, eigenvalue_remapping: bool = True, r_sr_cut_angstrom: float | None = None, n_freq: int = 15, params: dict[str, Any] | None = None) -> dict[str, Any]: ...
 def dispersion_total(parts: Sequence[float], total: str, ts_energy_ha: float | None = None, system: str = "molecule") -> float: ...
 def grid_blas_threads() -> int: ...
@@ -314,7 +324,7 @@ class Context:
     def molecular_integrals(self, geometry: Geometry, *, basis_spec: str = '{"name":"HAO"}', spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None, precision: str = "float64") -> MolecularIntegrals: ...
     def molecular_integrals_f32(self, geometry: Geometry, *, basis_spec: str = '{"name":"HAO"}', spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None) -> MolecularIntegralsF32: ...
     def paw_molecular_integrals(self, geometry: Geometry, grid: SpatialGrid, metadata: str, arrays: dict[str, np.ndarray], *, kinetic: str = "spectral", cholesky_tolerance: float = ..., precision: str = "float64", consume: bool = False) -> MolecularIntegrals: ...
-    def solve_atom(self, atomic_number: int, *, points: int = 4000, r_max: float = 25., max_iterations: int = 200, tolerance: float = 1e-6, mixing: float = .3, configuration: Sequence[tuple[int, int, float]] | None = None, confinement: NDArray[np.float64] | None = None, functional: str = "lda", relativity: str = "none", polish: int = 12) -> dict: ...
+    def solve_atom(self, atomic_number: int, *, points: int = 4000, r_max: float = 25., max_iterations: int = 200, tolerance: float = 1e-6, mixing: float = .3, configuration: Sequence[tuple[int, int, float]] | None = None, confinement: NDArray[np.float64] | None = None, functional: str = "lda", relativity: str = "none") -> dict: ...
     def relaxed_configuration(self, atomic_number: int, *, functional: str = "lda", relativity: str = "none", r_max: float = 25., points: int | None = None) -> list[tuple[int, int, float]]: ...
     def solve_radial(self, r: NDArray[np.float64], potential: NDArray[np.float64], l: int, n_nodes: int, *, relativity: str = "none", kappa: int | None = None, atomic_number: float = 0., energy_guess: float | None = None) -> tuple[NDArray[np.float64], float]: ...
     def lda_terms(self, density: NDArray[np.float64]) -> NDArray[np.float64]: ...
@@ -333,6 +343,8 @@ class Context:
     def real_shell(self, coordinates: NDArray[np.float64], center: Sequence[float], support: float, knots: NDArray[np.float64], coefficients: NDArray[np.float64], cutoff: float, l: int, ms: NDArray[np.int32], derivative: int = -1) -> NDArray[np.float64]: ...
 
 ACTIVE_SPACE_METHODS: list[str]
+EMBEDDING_LOCALIZERS: list[str]
+PLANE_WAVE_SCF_KEYS: list[str]
 OPERATOR_POOLS: list[str]
 ANSATZ_NAMES: list[str]
 TWO_BODY_METHODS: list[str]
@@ -475,11 +487,33 @@ class PawQuality(TypedDict):
     sphere: float | None
     partition: str | None
 
+class PawReciprocalEntry(TypedDict, total=False):
+    """The hardness of one radial function of a record in reciprocal space: ``cutoffs`` (1/Bohr) and ``cutoff_energies`` (eV) hold, per tolerance, the wave vector above which less than that fraction of the norm is left (``None``: the tolerance is below the Parseval defect ``floor`` of the table). The local entries add the grid they were taken at."""
+    l: int
+    index: int
+    support: float
+    floor: float
+    cutoffs: list[float | None]
+    cutoff_energies: list[float | None]
+    spacing: float
+    sigma: float
+    nyquist: float
+    weight_above_nyquist: float
+    amplitude_above_nyquist: float
+
+class PawReciprocal(TypedDict):
+    """The reciprocal-space hardness of a record (:func:`paw_reciprocal`): its projectors, its spin-orbit projectors and its short-range local potential at each grid spacing."""
+    tolerances: list[float]
+    projectors: list[PawReciprocalEntry]
+    spin_orbit: list[PawReciprocalEntry]
+    local: list[PawReciprocalEntry]
+
 class PawDiagnosis(TypedDict, total=False):
     """The checks of :func:`paw_diagnose`; ``unevaluated`` replaces them all when a check cannot be evaluated."""
     ghosts: dict[int, float]
     phases: dict[int, list[float]]
     branch_phases: dict[str, list[float]]
+    second_phases: dict[int, list[float]]
     high_phases: dict[int, float]
     unprojected: dict[int, float]
     s_miss: float | None
@@ -548,6 +582,10 @@ def paw_geometry_plan(system: str, spacing: float) -> PawGeometryPlan:
     """The scan of ``system`` on a grid of ``spacing`` Angstrom."""
 def paw_geometry_row(system: str, basis: str, points: list[tuple[float, float]]) -> PawGateRow:
     """The G15 row of ``system`` at ``basis`` from the ``(scale, energy)`` points of its scan: a finding (``status`` ``"reported"``, ``finding`` true) when the fitted length misses its target, a measurement with no threshold at a basis other than the gate's, and never a refusal."""
+def paw_confined_atom_limits() -> dict[str, float | str]:
+    """The largest basis (``basis``, ``energy_shift`` in eV) and the fine grid (``spacing`` in Angstrom) the G16 reference atoms are computed with."""
+def paw_confined_atom_rows(context: Context, path: str, basis: str, spacing: float, atom_ev: float, large_ev: float, fine_ev: float) -> list[PawGateRow]:
+    """The three G16 rows of the dataset file at ``path``: the isolated atom's energy ``atom_ev`` (eV) in ``basis`` on a grid of ``spacing`` Angstrom against the record's reference valence (a measurement), the basis part against ``large_ev`` (the largest basis, same grid) and the grid part ``large_ev`` against ``fine_ev`` (the largest basis, fine grid); findings above the reporting levels, never a refusal."""
 def paw_record_read(context: Context, path: str) -> tuple[str, dict[str, NDArray[np.float64]]]: ...
 def paw_content_sha256(context: Context, path: str) -> str:
     """SHA-256 (lowercase hex) of the dataset's physics content (`PawDataset::content_sha256`): its payload and tables without the format version and the core states."""
@@ -594,6 +632,20 @@ def camera_path(poses: NDArray[np.float64], frames: int, zoom: NDArray[np.float6
     """``(frames, 6)`` rows ``(elevation, azimuth, zoom, fx, fy, fz)`` from ``(k, 6)`` keyframes; ``rotate`` is ``"azimuth"``, ``"elevation"`` or ``None`` (``viewer::camera_path``)."""
     """The PAW-LCAO basis of one element (``paw::basis_recipe``, the crystal setup's own recipe): ``shells`` as ``(n, l, zeta, polarization, diffuse, r, values)`` (a diffuse shell on its own, longer grid), ``confined`` (each confined state's ``r_c``, ``energy``, ``free_energy``), ``polarization`` (the Gaussian shell, or ``None``) and ``diffuse`` (every diffuse shell built, accepted or not)."""
 def paw_diagnose(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], *, levels: bool = False) -> PawDiagnosis: ...
+def paw_reciprocal(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], spacings: Sequence[float], *, raw: bool = True, tolerances: Sequence[float] | None = None, top: float | None = None) -> PawReciprocal:
+    """How hard a record is for a plane-wave basis: per projector and per grid spacing (Bohr), the wave vector and kinetic energy above which less than each tolerance of the norm is left."""
+def plane_wave_ground_state(context: Context, request_json: str, dataset_paths: Sequence[str], cutoff_hartree: float, *, bands: int | None = None, fit_grid: bool = False, max_iterations: int = 60, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = 0.003674932217565499, mixing: float = 0.25, history: int = 7, forces: bool = False, stress: bool = False, eigensolver: str = "davidson", path_kpoints: Sequence[Sequence[float]] | None = None, density: bool = False, orbital: tuple[int, int, int] | None = None, save_state: str | None = None, load_state: str | None = None, isolated: bool = False, exxdiv_treatment: str = "none") -> dict[str, Any]:
+    """The plane-wave PAW ground state of the crystal of a setup request (the request ``Context.periodic_problem_from_request`` takes, whole mesh without symmetry), up to the kinetic energy ``cutoff_hartree``: ``energy_hartree``, ``free_energy_hartree``, ``extrapolated_energy_hartree``, ``fermi_hartree``, ``converged``, ``iterations``, ``magnetic_moment`` (electrons; zero without ``spin``), ``spins``, ``plane_waves`` (per k-point), ``eigenvalues_hartree`` and ``occupations`` (spins x k-points x bands, spin-major, as the orbital crystal's; the occupations hold the level degeneracy, two for a filled level of a run without spin), ``levels`` (a :class:`PlaneWaveLevels`: the same arrays in the readouts of the ASE getters), ``terms_hartree`` (one-body, electrostatic, exchange-correlation, constant), ``hubbard_energy_hartree`` (the DFT+U energy, already in ``energy_hartree``; zero without ``hubbard_u``), ``sphere_linearization`` (``None`` when the PAW spheres' one-center Hartree and exchange-correlation are exact, else the reason one stays at the datasets' linearization: a meta-GGA, a hybrid, nonlocal correlation, or a spinor run), ``history`` (energy and density residual of every iteration), ``worst_residual``, ``weights`` and ``kpoints_fractional``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3, the Hellmann-Feynman force on every atom at the converged state) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, ``sigma = (g + g^T) / (2 Omega)`` with ``g = dF / d eps`` of the free energy at the fixed set of plane waves; the slope of the energy at a fixed cutoff differs from it by the basis-change stress) with ``stress_cutoff_ev``, the cutoff from which that difference is below 0.1 GPa for silicon, and ``stress_below_cutoff`` (the request's cutoff is lower). ``fit_grid`` replaces the request's grid by the smallest that holds the products of the waves of the cutoff. The solve runs at the request's precision; ``spinor`` (whether the levels are spinors), ``grid_step_bohr`` (3 x 3, one step vector per row), ``electrons`` (the valence electrons of the cell) and with ``density=True`` ``density`` (the smooth density of the occupied states summed over the spin channels, flat in grid order with ``x`` slowest, electrons per Bohr^3), ``density_integral``, ``density_norm`` and ``augmentation_charge`` (the electrons the PAW spheres hold: the valence electrons less the integral), with ``orbital=(spin, k-point, band)`` the density of that one state, normalized in the overlap metric, as ``orbital_density`` (a spinor state's is the sum of its two components), ``orbital_integral``, ``orbital_norm`` and ``orbital_augmentation``, with ``save_state`` (a path) the converged state written to it (a spinor's included) and with ``isolated=True`` the cell holds one cluster (a molecule) alone: the Coulomb kernel of the Hartree potential, the Gaussian ions, the compensation terms and the forces is truncated at half the shortest lattice translation (a Gamma-only mesh, no stress, no path; the charge must lie within a quarter of the shortest translation of the cell centre), and with ``load_state`` the self-consistency started from the state in that file (a file of another crystal, cutoff, precision, dataset or option set raises), and with ``path_kpoints`` (fractional points) ``bands_hartree`` (rows spin-major per path point: the non-self-consistent levels of the converged Hamiltonian there, a spinor's from its two-component operator and a meta-GGA's with the kinetic-energy density of the solve), ``band_shells`` (the ``(atom, l)`` channels) and ``band_weights`` (rows x bands x channels: the charge of each state, in electrons, inside the augmentation sphere of each channel: ``sum <psi|p_i> <phi_i|phi_j>_sphere <p_j|psi>`` with the all-electron partial waves; non-negative, and the channels of an atom sum to at most one); ``eigensolver`` is ``"davidson"``, ``"rmm-diis"`` or ``"mixed"`` (the dense ``"direct"`` raises); what is not built raises by name; ``exxdiv_treatment`` (``"none"`` or ``"gygi-baldereschi"``) treats the ``Q = 0`` term of the exchange kernel of a screened hybrid (``hse06``: energies, forces, stress and band path from the whole k mesh, a spinor's included) and is ignored by every other functional."""
+def plane_wave_cutoff(cutoff_energy: float) -> float:
+    """The cutoff ``cutoff_energy`` (eV) of a plane-wave basis in Hartree; a value that is not a positive finite number of eV (a bool, a string, zero, NaN) raises ``ValueError`` naming ``cutoff_energy``."""
+def plane_wave_basis(basis: object, grid_given: bool) -> dict[str, Any] | None:
+    """The plane-wave specification (``cutoff_energy``, ``grid_given``, ``family`` as given, ``"PAW-LCAO"`` by default) of a ``basis`` option, ``None`` when it is another basis; a bare name or a basis without ``cutoff_energy`` raises ``ValueError``, a key besides ``cutoff_energy``, ``paw_dataset`` and ``family`` ``TypeError``, an invalid cutoff ``ValueError`` (:func:`plane_wave_cutoff`)."""
+def plane_wave_family(canonical: str | None, given: str) -> str:
+    """The canonical family name when the plane-wave basis reads its datasets (``paw-lcao`` or ``upaw-lcao``; ``canonical`` is what the family registry resolved the value to, ``None`` for none, ``given`` its repr), else ``ValueError``."""
+def plane_wave_refusals(options: dict[str, Any], method: str, xc: str, vdw: str | None, solvent: object, electric_field: object, n_electrons: object, charge: object) -> None:
+    """Raise ``NotImplementedError`` naming every option of a plane-wave calculation the route does not build: ``options`` is the constructor's whole option dict, the rest what the calculator resolved from it."""
+def plane_wave_cluster(cell: tuple[Sequence[bool], bool] | None) -> bool:
+    """Whether a structure is solved as one cluster in its box (``True``) or as a crystal (``False``); ``cell`` is ``None`` without a structure, else ``(pbc, has_extent)``. Any other boundary raises ``NotImplementedError``."""
 def paw_sp_roots(context: Context, payload: str, tables: dict[str, NDArray[np.float64]]) -> dict[int, dict[str, Any]]:
     """The node diagnosis of the primary root of every ``s`` and ``p`` channel of a record (``diagnose::sp_roots``), from its smooth waves alone: ``kind`` (``nodeless``, ``nodal``, ``spurious_node``), the node counts, ``inner_peak_ratio``, the tail slope and its mismatch, and ``stable``."""
 def paw_quality(context: Context, payload: str, tables: dict[str, NDArray[np.float64]], *, bond: float | None = None, twin: tuple[str, dict[str, NDArray[np.float64]]] | None = None) -> PawQuality: ...
@@ -914,6 +966,9 @@ def run_log_active_space(
 ) -> tuple[dict[str, str], dict[str, list[list[str]]]]:
     """``[ACTIVE SPACE]``: its lines (with the warning of the degenerate groups in ``split``) and
     the ``orbitals`` table of every source orbital's role."""
+def run_log_embedding(diagnostics: dict[str, Any], unit: str) -> tuple[dict[str, str], dict[str, list[list[str]]]]:
+    """``[EMBEDDING]``: its lines and the tables of the partition, from the diagnostics JSON of an
+    embedding (what ``result.embedding`` holds), the energies in ``unit``."""
 def run_log_lineage(
     resumed: SnapshotLineage | None,
     path: str,
@@ -1348,6 +1403,9 @@ class MeanField:
         """``"aufbau"``, ``"fractional (Fermi-Dirac, width W Ha, -TS X Ha)"`` or ``"not aufbau (inversion X Ha)"`` (``MeanField::occupation_label``)."""
     @property
     def hubbard_energy(self) -> float | None: ...
+    @property
+    def sphere_linearization(self) -> str | None:
+        """What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets' linearization in this Kohn-Sham state, and why (a meta-GGA, a hybrid or nonlocal correlation keeps its exchange-correlation linear); ``None`` when both are exact, and for Hartree-Fock, which carries the one-center tensor whole."""
     def split_groups(self, model: MolecularModel) -> list[dict[str, Any]]:
         """The exactly degenerate orbital groups ``model`` splits between frozen, active and deleted orbitals where no deterministic frame fixes them (a periodic grid, a non-aufbau or complex reference; ``MeanField::split_groups``): ``{"label", "value", "frozen", "active", "deleted", "description"}`` each. A covered frame returns ``[]``."""
     def require_unsplit(self, model: MolecularModel, what: str) -> None:
@@ -1357,6 +1415,8 @@ class MeanField:
     def bloch_model(self, spec: str | None = None, *, representation: str = "dense", truncation: float | None = None) -> tuple[MolecularModel, list[int], list[list[int]]]: ...
     def active_model(self, spec: str, *, representation: str = "dense", truncation: float | None = None) -> MolecularModel:
         """The active-space model of ``spec`` with its two-body part ``"dense"`` (the ``n^4`` tensor) or ``"double-factorized"`` (eigenpairs dropped while the bound on the change of any energy stays at or below ``truncation`` Hartree; ``molecular::double_factorized``)."""
+    def embedded_model(self, spec: dict[str, Any], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False) -> tuple[MolecularModel, list[MolecularModel], dict[str, Any]]:
+        """The Hamiltonian of the active subsystem of a projection-based embedding (Manby-Miller, Huzinaga projector) of this converged Kohn-Sham state, the same Hamiltonian with each other determinant of a near-degenerate open shell as its reference, and the diagnostics of the partition, the projector and the energies as a dict (``molecular::embedding``)."""
     def snapshot(self, *, include_hamiltonian: bool = False) -> dict: ...
     def state(self, mapping: str = "jordan_wigner") -> NDArray[np.complex128]: ...
     def rdm(self) -> NDArray[np.complex128]: ...
@@ -1513,6 +1573,19 @@ class DistributedProblem:
     def orbital_groups(self) -> list[tuple[int, int]]: ...
     def solve(self, *, max_iterations: int = 300, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = ..., mixing: float = 0.25, history: int = 7, exxdiv_treatment: str = "none", algorithm: str = "diis", spin_mixing: float | None = None, eigensolver: str = "davidson", switch_tolerance: float = 1e-2, checkpoint: str | None = None, checkpoint_every: int | None = None, resume: str | None = None) -> DistributedResult: ...
 
+class PlaneWaveLevels:
+    """The levels of a plane-wave solve as the ASE getters serve them, in the precision of the solve (a float32 solve answers float32 arrays), laid out ``(spins, k-points, bands)`` as an orbital crystal's snapshot. A mesh reduced by operations that exchange the two spin channels refuses the readouts of one channel (``eigenvalues``, ``occupations``, ``spectrum`` with ``per_spin``) with ``NotImplementedError``; an index out of range raises ``IndexError``."""
+    def eigenvalues(self, kpt: int = 0, spin: int = 0) -> NDArray[np.floating]:
+        """The levels (eV) of ``spin`` at the ``kpt``-th k point, ascending."""
+    def occupations(self, kpt: int = 0, spin: int = 0) -> NDArray[np.floating]:
+        """The occupations of ``spin`` at the ``kpt``-th k point, the level degeneracy included (two for a filled level of a run without spin, one for a collinear or spinor run)."""
+    def fermi_level(self) -> float:
+        """The Fermi level (eV)."""
+    def ibz_k_points(self) -> NDArray[np.floating]:
+        """The k points of the solve (fractional, ``(k-points, 3)``)."""
+    def spectrum(self, per_spin: str | None = None) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
+        """``(eigenvalues, weights)``: the levels (Hartree, ``(spins, k-points, bands)``) and the k-point weights (adding up to 1); ``per_spin`` names a readout that follows one spin channel."""
+
 class DistributedResult:
     """The state of a split crystal: the numbers every rank holds alike (equal to one process bit for bit), the forces and the stress."""
     @property
@@ -1574,6 +1647,9 @@ class PeriodicResult:
     @property
     def hubbard_energy(self) -> float | None:
         """``E_U`` in Hartree, already inside the energy; ``None`` without a ``hubbard`` object."""
+    @property
+    def sphere_linearization(self) -> str | None:
+        """What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets' linearization at the reference atom, and why (a meta-GGA, a hybrid, nonlocal correlation or a magnetic spinor keep the linear exchange-correlation; a plane-wave crystal whose dataset has a projector overlap matrix of condition number above 1000, such as bcc iron, keeps both terms linear); ``None`` when both are exact."""
     @property
     def converged(self) -> bool: ...
     def require_spin_summed(self, what: str | None = None) -> None:

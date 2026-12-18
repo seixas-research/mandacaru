@@ -22,6 +22,19 @@ pub const DUALITY_TOLERANCE: f64 = 1e-8;
 pub const COUPLING_ASYMMETRY_TOLERANCE: f64 = 1e-4;
 /// Smallest tolerated eigenvalue of the overlap operator `1 + sum |p~> q <p~|` in the channel.
 pub const OVERLAP_MINIMUM: f64 = 0.1;
+/// Largest tolerated condition number of a channel's projector overlap matrix `B` (the `vanderbilt`
+/// table, ratio of its largest to its smallest singular value). It is the bound the plane-wave
+/// engine applies to the same table (`mandacaru-periodic` imports this constant and
+/// `validate::record_gates::projector_condition`): above it the engine keeps the dataset's linear sphere terms instead of the exact ones (bcc iron,
+/// 2678 in `lda-sr` and 3046 in `pbe-sr`, left the physical state), so a file above it runs without
+/// the exact terms. The sphere terms are also formed as `P^T D P` of the projections `P` of the
+/// dual projectors, whose rounding grows with the condition of `B`: a hardened `pbe-sr` carbon
+/// (2.5e5), nitrogen (9.2e5) and `lda-sr` hydrogen (9.0e6), whose third projector (a third
+/// reference) makes `B` nearly singular, left the potential correction asymmetric at 2e-11 to
+/// 5e-11 Ha, and the SCF refused them with "Hermitian eigensolver did not reach the requested
+/// accuracy" (measured 2026-12-17; v4 carbon: 4e-15). The span-preserving re-basis
+/// (`Recipe.rebasis`) brings a file under the bound without moving a scattering property.
+pub const PROJECTOR_CONDITION_MAXIMUM: f64 = 1e3;
 
 /// The reference atom a channel is assembled in.
 #[derive(Clone, Copy)]
@@ -77,6 +90,8 @@ pub struct PawChannel {
     pub coupling_screened: DMatrix<f64>,
     /// `B_ij = <phi~_i|chi_j>`, not symmetrized.
     pub vanderbilt: DMatrix<f64>,
+    /// `<phi~_i|phi~_j>` inside `r_cut` (Simpson on the inner grid): what a re-basis orthonormalizes.
+    pub smooth_gram: DMatrix<f64>,
     pub duality_error: f64,
     pub overlap_minimum: f64,
     pub asymmetry: f64,
@@ -190,9 +205,14 @@ pub fn assemble(
             c[(i, k)] * ((energies[i] - 0.5 * qs[k].powi(2)) * b - v_loc_in[p] * b)
         }));
     }
+    // The Simpson weights of the inner grid, once: `simpson` rebuilt them at every call (the
+    // Gram, duality and Vanderbilt matrices call it count^2 times each), the same weights and the
+    // same sum, bit for bit.
+    let inner_weights = mandacaru_math::spline::simpson_weights(&r_in)?;
     let inner = |a: &[f64], b: &[f64]| {
         let f = (0..m).map(|p| a[p] * b[p] * w[p]).collect::<Vec<_>>();
-        simpson(&r_in, &f)
+        mandacaru_math::finite(&f, "quadrature samples")?;
+        Ok::<f64, mandacaru_math::Error>(inner_weights.iter().zip(&f).map(|(w, y)| w * y).sum())
     };
 
     // The shell (r_cut, r_local] where v_loc still differs from v_AE: there phi~ = phi and
@@ -247,12 +267,14 @@ pub fn assemble(
         .collect::<Vec<_>>();
     let mut duality = DMatrix::<f64>::zeros(count, count);
     let mut gram = DMatrix::<f64>::zeros(count, count);
+    let mut smooth_gram = DMatrix::<f64>::zeros(count, count);
     for i in 0..count {
         for j in 0..count {
             duality[(i, j)] = inner_all(
                 (&projectors_in[i], &projectors_sh[i]),
                 (&pseudo_in[j], &shell_ae[j]),
             )?;
+            smooth_gram[(i, j)] = inner(&pseudo_in[i], &pseudo_in[j])?;
             gram[(i, j)] = inner_all(
                 (&projectors_in[i], &projectors_sh[i]),
                 (&projectors_in[j], &projectors_sh[j]),
@@ -379,6 +401,7 @@ pub fn assemble(
         potential_difference,
         coupling_screened,
         vanderbilt,
+        smooth_gram,
         duality_error,
         overlap_minimum,
         asymmetry,

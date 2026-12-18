@@ -16,7 +16,7 @@ fn context() -> Context {
     Context::new(Some(1), 8 << 20).unwrap()
 }
 fn build(l: usize, basis: Basis) -> Coupling {
-    Coupling::new(&context(), l, basis).unwrap()
+    Coupling::<f64>::new(&context(), l, basis).unwrap()
 }
 fn message(e: Error) -> String {
     match e {
@@ -54,7 +54,7 @@ fn the_real_basis_is_the_engine_convention() {
         v.map(|x| x / n)
     };
     for l in [2usize, 3] {
-        let (t, p) = (real_coefficients(l).unwrap(), 2 * l + 1);
+        let (t, p) = (real_coefficients::<f64>(l).unwrap(), 2 * l + 1);
         for _ in 0..6 {
             let point = unit();
             for r in 0..p {
@@ -132,13 +132,16 @@ fn completeness_and_textbook_anchors() {
         assert!((c.direct_sum(0).unwrap() - p * p).abs() < 1e-12);
         // c^0(m, m) = 1; the diagonal c^k(m,m) is the Legendre average, symmetric in m -> -m
         for m in -(l as i32)..=l as i32 {
-            assert!((reduced(l, 0, m, m).unwrap() - 1.).abs() < 1e-14);
-            assert!((reduced(l, 2, m, m).unwrap() - reduced(l, 2, -m, -m).unwrap()).abs() < 1e-14);
+            assert!((reduced::<f64>(l, 0, m, m).unwrap() - 1.).abs() < 1e-14);
+            assert!(
+                (reduced::<f64>(l, 2, m, m).unwrap() - reduced::<f64>(l, 2, -m, -m).unwrap()).abs()
+                    < 1e-14
+            );
         }
     }
     // d shell, Condon-Shortley: c^2(0,0) = c^4(0,0) = 2/7 (so <00|v|00> = F0 + 4/49 F2 + 4/49 F4)
-    assert!((reduced(2, 2, 0, 0).unwrap() - 2. / 7.).abs() < 1e-14);
-    assert!((reduced(2, 4, 0, 0).unwrap() - 2. / 7.).abs() < 1e-14);
+    assert!((reduced::<f64>(2, 2, 0, 0).unwrap() - 2. / 7.).abs() < 1e-14);
+    assert!((reduced::<f64>(2, 4, 0, 0).unwrap() - 2. / 7.).abs() < 1e-14);
 }
 
 #[test]
@@ -249,9 +252,9 @@ fn s_and_p_shell_slater_integrals_and_weights() {
 fn unsupported_input_raises() {
     let ctx = context();
     for l in [4usize, 5] {
-        let m = message(Coupling::new(&ctx, l, Basis::Complex).unwrap_err());
+        let m = message(Coupling::<f64>::new(&ctx, l, Basis::Complex).unwrap_err());
         assert!(m.contains("s, p, d, or f"), "{m}");
-        assert!(Ratios::default_for(l).is_err() && real_coefficients(l).is_err());
+        assert!(Ratios::default_for(l).is_err() && real_coefficients::<f64>(l).is_err());
     }
     let d = build(2, Basis::Complex);
     let ok = Ratios::default_for(2).unwrap();
@@ -298,7 +301,7 @@ fn unsupported_input_raises() {
     assert!(message(d.exchange_j(&[1., -0.1, 0.2]).unwrap_err()).contains("non-negative"));
     assert!(d.exchange_j(&[1., 0.1]).is_err());
     assert!(d.value(0, [5, 0, 0, 0]).is_err() && d.value(3, [0; 4]).is_err());
-    assert!(reduced(2, 2, 3, 0).is_err());
+    assert!(reduced::<f64>(2, 2, 3, 0).is_err());
 }
 
 #[test]
@@ -311,7 +314,7 @@ fn memory_is_reserved_from_the_context_and_returned() {
     ] {
         let ctx = context();
         let p4 = (2 * l + 1).pow(4);
-        let c = Coupling::new(&ctx, l, basis).unwrap();
+        let c = Coupling::<f64>::new(&ctx, l, basis).unwrap();
         let stored = (l + 1) * p4 * 8;
         assert_eq!(c.bytes(), stored);
         assert_eq!(ctx.memory_used(), stored, "the workspace must be returned");
@@ -324,14 +327,14 @@ fn memory_is_reserved_from_the_context_and_returned() {
         // real-basis workspace keeps nothing either
         let tiny = Context::new(Some(1), stored - 1).unwrap();
         assert!(matches!(
-            Coupling::new(&tiny, l, basis).unwrap_err(),
+            Coupling::<f64>::new(&tiny, l, basis).unwrap_err(),
             Error::Budget { .. }
         ));
         assert_eq!(tiny.memory_used(), 0);
         if basis == Basis::Real {
             let tight = Context::new(Some(1), stored + workspace - 1).unwrap();
             assert!(matches!(
-                Coupling::new(&tight, l, basis).unwrap_err(),
+                Coupling::<f64>::new(&tight, l, basis).unwrap_err(),
                 Error::Budget { .. }
             ));
             assert_eq!(tight.memory_used(), 0);

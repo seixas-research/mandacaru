@@ -129,7 +129,9 @@ atoms.calc.close()
 
 A geometry with a periodic axis (`pbc=True`) runs the crystal solver with
 `kpts`, smearing, band structures and densities of states, analytic forces and
-stress, and DFT+U through `hubbard_u`. Use a PAW-LCAO basis for forces and
+stress, and DFT+U through `hubbard_u`. `basis={"name": "planewave", "cutoff_energy": 500.0}`
+solves the same crystal in a basis of plane waves with the PAW datasets (a single
+convergence parameter; analytic forces and stress). Use a PAW-LCAO basis for forces and
 geometry optimization: an all-electron basis cannot resolve the nuclear cusp on
 the uniform grid.
 

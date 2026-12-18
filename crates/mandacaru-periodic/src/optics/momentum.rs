@@ -42,10 +42,10 @@ use super::super::{
 use crate::real::PeriodicReal;
 use mandacaru_math::{
     angular::cartesian, angular::complex, archive::Scalar, fft::Fft3, raised_tolerance, reciprocal,
-    storage::ComplexSamples, storage::StoredMatrix, Context, Real, Result, C64,
+    storage::ComplexSamples, storage::StoredMatrix, Context, Real, Result,
 };
 use mandacaru_paw::{
-    momentum::one_center_gradient, momentum::SphereWaves, pair_tables::angular_rule,
+    momentum::one_center_gradient, momentum::SphereWaves, pair_tables::angular_rule_in,
     pair_tables::Projector as Wave,
 };
 use nalgebra::DMatrix;
@@ -83,17 +83,33 @@ const TOLERANCE_UNITS: u32 = 64;
 /// anti-Hermitian part is rounding: the residual is measured against this floor, not against
 /// rounding itself (the refusal of LiH SZ, 5.6e-2 of a 4e-16 element, grid part 2e-17).
 pub const MOMENTUM_FLOOR: f64 = 1e-8;
+/// The rounding units a float32 `P` must exceed to count as nonzero (the floor above is raised to
+/// this many, [`raised_tolerance`]): a `P` that vanishes by symmetry holds rounding of the grid
+/// products, measured at 6e-10 absolute for rock-salt LiH (a relative bound of 8e-6 holds it above 8e-5).
+const FLOOR_UNITS: u32 = 8192;
+
+/// The least size of a rotation coefficient between the complex and the real harmonics that
+/// counts as nonzero, as it was entered (`1e-14`); a float32 sum of the quadrature's points holds
+/// rounding of [`ROTATION_UNITS`] rounding units ([`raised_tolerance`]).
+const ROTATION_FLOOR: f64 = 1e-14;
+const ROTATION_UNITS: u32 = 1024;
 
 /// `Delta p` (three `P x P` matrices, Hermitian) in the order and the projector basis of the
-/// crystal's projectors.
-pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matrix; 3]> {
+/// crystal's projectors, formed in the scalar `R` of the calculation: the radial tables, the
+/// quadrature and the rotation of the harmonics are all `R` ([`one_center_gradient`]).
+pub fn one_center_momentum<R: Real>(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+) -> Result<[Matrix<R>; 3]> {
     let p = setup.projectors.len();
+    let zero = Complex::new(R::ZERO, R::ZERO);
     let mut out = [
-        Matrix::zeros(p, p),
-        Matrix::zeros(p, p),
-        Matrix::zeros(p, p),
+        Matrix::<R>::zeros(p, p),
+        Matrix::<R>::zeros(p, p),
+        Matrix::<R>::zeros(p, p),
     ];
-    let rule = angular_rule(24, 48)?;
+    let rule = angular_rule_in::<R>(24, 48)?;
+    let floor = raised_tolerance::<R>(ROTATION_FLOOR, ROTATION_UNITS);
     let atoms = setup.atoms_species.len();
     let mut datasets = Vec::with_capacity(atoms);
     for atom in 0..atoms {
@@ -102,27 +118,28 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
             .filter(|&i| setup.projectors[i].atom == atom)
             .collect();
         // The atom's channels in order of l, each with its partial waves on the dataset grid.
-        let knots = dataset.r.as_slice();
+        let table = |w: &[f64]| -> Vec<R> { w.iter().map(|&v| R::constant(v)).collect() };
+        let knots: Vec<R> = table(dataset.r.as_slice());
         let ls: Vec<u32> = dataset.channels.keys().copied().collect();
         let mut tables = Vec::with_capacity(ls.len());
         for l in &ls {
             let channel = &dataset.channels[l];
-            let ae: Vec<Vec<f64>> = channel
+            let ae: Vec<Vec<R>> = channel
                 .ae_waves
                 .iter()
-                .map(|w| w.as_slice().to_vec())
+                .map(|w| table(w.as_slice()))
                 .collect();
-            let ps: Vec<Vec<f64>> = channel
+            let ps: Vec<Vec<R>> = channel
                 .pseudo_waves
                 .iter()
-                .map(|w| w.as_slice().to_vec())
+                .map(|w| table(w.as_slice()))
                 .collect();
             if ae.len() != ps.len() {
                 return Err(invalid("a PAW channel has unequal partial-wave counts"));
             }
-            tables.push((*l as usize, channel.r_cut, ae, ps));
+            tables.push((*l as usize, R::constant(channel.r_cut), ae, ps));
         }
-        let spheres: Vec<SphereWaves<'_>> = tables
+        let spheres: Vec<SphereWaves<'_, R>> = tables
             .iter()
             .map(|(_, radius, ae, ps)| SphereWaves {
                 radius: *radius,
@@ -144,7 +161,7 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
                 }
             }
         }
-        let real = one_center_gradient(ctx, knots, &spheres, &waves)?;
+        let real = one_center_gradient(ctx, &knots, &spheres, &waves)?;
         let position = |l: usize, m: i32, radial: usize| -> Result<usize> {
             waves
                 .iter()
@@ -153,10 +170,10 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
         };
         // <Y^c_a|O|Y^c_b> = sum_rs conj(U_ar) U_bs <S_r|O|S_s>, U_ar = int Y^c_a S_r dOmega (the
         // complex harmonics in the real ones, by the quadrature that is exact at these degrees).
-        let rotation = |l: usize, mc: i32, mr: i32| -> C64 {
+        let rotation = |l: usize, mc: i32, mr: i32| -> Complex<R> {
             rule.iter()
                 .map(|(direction, weight)| {
-                    complex(l, mc, *direction) * (cartesian(l, mr, *direction) * weight)
+                    complex(l, mc, *direction) * (cartesian(l, mr, *direction) * *weight)
                 })
                 .sum()
         };
@@ -168,16 +185,16 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
                     continue;
                 }
                 for (axis, block) in out.iter_mut().enumerate() {
-                    let mut value = C64::new(0., 0.);
+                    let mut value = zero;
                     for r in -(pa.l as i32)..=pa.l as i32 {
                         let ua = rotation(pa.l, pa.m, r);
-                        if ua.norm() < 1e-14 {
+                        if ua.re.hyp(ua.im) < floor {
                             continue;
                         }
                         let i = position(pa.l, r, pa.index)?;
                         for s in -(pb.l as i32)..=pb.l as i32 {
                             let ub = rotation(pb.l, pb.m, s);
-                            if ub.norm() < 1e-14 {
+                            if ub.re.hyp(ub.im) < floor {
                                 continue;
                             }
                             let j = position(pb.l, s, pb.index)?;
@@ -185,7 +202,7 @@ pub fn one_center_momentum(ctx: &Context, setup: &PeriodicSetup) -> Result<[Matr
                         }
                     }
                     // Delta p = -i G.
-                    block[(a, b)] = value * C64::new(0., -1.);
+                    block[(a, b)] = value * Complex::new(R::ZERO, -R::ONE);
                 }
             }
         }
@@ -211,15 +228,9 @@ pub fn hubbard_operator<'a, R: PeriodicReal>(
     state: &'a PeriodicResult<R>,
     channel: usize,
 ) -> Option<(&'a Matrix<R>, bool)> {
-    crystal
-        .hubbard
-        .as_ref()
-        .filter(|h| h.is_active())
-        .and(state.hubbard.as_ref())
-        .map(|h| {
-            let idx = if crystal.spinor { 0 } else { channel };
-            (&h.operators[idx], crystal.spinor)
-        })
+    state
+        .projector_operator(channel)
+        .map(|operator| (operator, crystal.spinor))
 }
 
 /// The converged meta-GGA kinetic potential `v_tau` for spin channel `channel` (collinear: `n`
@@ -676,7 +687,7 @@ pub fn band_momenta<R: PeriodicReal>(
     mesh: &Mesh,
     frame: &Frame<R>,
     k: [f64; 3],
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
 ) -> Result<BandMomenta<R>>
 where
     Complex<R>: Scalar,
@@ -691,7 +702,7 @@ pub fn band_momenta_with_hubbard<R: PeriodicReal>(
     mesh: &Mesh,
     frame: &Frame<R>,
     k: [f64; 3],
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
     hubbard: Option<(&Matrix<R>, bool)>,
 ) -> Result<BandMomenta<R>>
 where
@@ -720,7 +731,7 @@ pub fn band_momenta_with<R: PeriodicReal>(
     mesh: &Mesh,
     frame: &Frame<R>,
     k: [f64; 3],
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
     operators: VelocityOperators<'_, R>,
 ) -> Result<BandMomenta<R>>
 where
@@ -820,7 +831,7 @@ pub fn basis_momenta<R: PeriodicReal>(
     setup: &PeriodicSetup,
     mesh: &Mesh,
     point: &KPoint<R>,
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
 ) -> Result<BandMomenta<R>> {
     basis_momenta_with_hubbard(ctx, setup, mesh, point, one_center, false, None)
 }
@@ -832,7 +843,7 @@ pub fn basis_momenta_with_hubbard<R: PeriodicReal>(
     setup: &PeriodicSetup,
     mesh: &Mesh,
     point: &KPoint<R>,
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
     spinor: bool,
     hubbard: Option<&Matrix<R>>,
 ) -> Result<BandMomenta<R>> {
@@ -846,7 +857,7 @@ pub fn basis_momenta_with<R: PeriodicReal>(
     setup: &PeriodicSetup,
     mesh: &Mesh,
     point: &KPoint<R>,
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
     spinor: bool,
     hubbard: Option<&Matrix<R>>,
     kinetic: Option<&[R]>,
@@ -922,7 +933,7 @@ pub fn basis_momenta_with_operators<R: PeriodicReal>(
     setup: &PeriodicSetup,
     mesh: &Mesh,
     point: &KPoint<R>,
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
     spinor: bool,
     operators: VelocityOperators<'_, R>,
 ) -> Result<BandMomenta<R>>
@@ -958,7 +969,7 @@ fn momenta<R: PeriodicReal>(
     samples: &ComplexSamples,
     projections: &Matrix<R>,
     k: [f64; 3],
-    one_center: &[Matrix; 3],
+    one_center: &[Matrix<R>; 3],
 ) -> Result<BandMomenta<R>> {
     let n = mesh.len();
     let bands = projections.nrows();
@@ -992,7 +1003,7 @@ fn momenta<R: PeriodicReal>(
         }
         let grid = parts.adjoint() * weighted;
         // The one-center tensor is a table of the geometry (float64), rounded once.
-        let sphere = projections * rounded::<R>(&one_center[axis]) * projections.adjoint();
+        let sphere = projections * &one_center[axis] * projections.adjoint();
         parts_defect = [
             larger(parts_defect[0], anti(&grid)),
             larger(parts_defect[1], anti(&sphere)),
@@ -1002,7 +1013,7 @@ fn momenta<R: PeriodicReal>(
         defect = larger(defect, largest_of(&(&total - total.adjoint())));
         *out = (&total + total.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
     }
-    let residual = defect / larger(largest, R::constant(MOMENTUM_FLOOR));
+    let residual = defect / larger(largest, raised_tolerance::<R>(MOMENTUM_FLOOR, FLOOR_UNITS));
     let bound = raised_tolerance::<R>(HERMITIAN_TOLERANCE, TOLERANCE_UNITS);
     if residual > bound {
         return Err(mandacaru_math::Error::Kernel(format!(

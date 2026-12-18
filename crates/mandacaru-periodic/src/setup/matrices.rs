@@ -51,6 +51,10 @@ pub struct MatrixAssembly<'a> {
     pub spin_orbit_projectors: Option<&'a [Projector]>,
     pub sigma: f64,
     pub precision: Precision,
+    /// The projectors on the dataset's dual radial functions ([`crate::projector_carry`]) for a
+    /// float32 crystal in a raw projector basis: the dual projections are formed here the way the
+    /// raw ones are, and rounded once with them.
+    pub dual_projectors: Option<&'a [Projector]>,
 }
 
 /// Grid overlap of row-major orbital samples, without a conjugated grid copy.
@@ -481,6 +485,10 @@ pub(crate) fn kpoint_matrices_for(
         held,
         assembly.projectors,
     )?;
+    let dual_c_buf = assembly
+        .dual_projectors
+        .map(|dual| spheres::projections(ctx, assembly.shells, assembly.lattice, held, dual))
+        .transpose()?;
     drop(projections_stage);
 
     // Evaluate short-range local potential matrix V_sr once across the held k-points.
@@ -635,6 +643,9 @@ pub(crate) fn kpoint_matrices_for(
             psi: psi_samples,
             overlap: s_mat,
             fixed,
+            dual_projections: dual_c_buf.as_ref().map(|dual| {
+                DMatrix::from_row_slice(m, p, &dual.as_slice()[held_idx * c_stride..(held_idx + 1) * c_stride])
+            }),
             projections: c_mat,
             lowdin,
             spin_orbit,

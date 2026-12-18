@@ -90,9 +90,13 @@ const SPECS: [&str; 2] = [
 ];
 
 /// The relative difference of the analytic float64 `U` from the finite-difference one, which
-/// carries the truncation of its own shift pair. Measured 2.8e-7 on both hydrides; the bound is
-/// about four times it.
-const ANALYTIC_U_RELATIVE: f64 = 1.2e-6;
+/// carries the truncation of its own shift pair. Measured 2.8e-7 on both hydrides before the
+/// spheres' exact Hartree remainder entered the energy and the kernel; with it 3.4e-6 on the
+/// plain hydride (chi 1.4e-7, from a `U` that is 28 percent larger, 3.848 Ha against 3.008, so
+/// the same chi error is amplified in `U = 1/chi0 - 1/chi`; halving the shifts moves the finite
+/// difference by 5e-8 and leaves that difference, so it is not the pair's truncation). The bound is
+/// about four times the larger.
+const ANALYTIC_U_RELATIVE: f64 = 1.4e-5;
 
 /// The relative difference of the analytic float64 `chi0` from the sum over states (no shift, no
 /// smearing slope that a gap leaves). Measured 3.9e-12; the bound is a small multiple.

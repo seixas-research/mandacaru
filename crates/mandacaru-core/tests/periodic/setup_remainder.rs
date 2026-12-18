@@ -7,12 +7,15 @@
 use crate::setup_gradients_support;
 use crate::setup_shells_support;
 
-use mandacaru_paw::{onecenter::Basis, onecenter::Projector};
-use mandacaru_periodic::{
-    setup::remainder::onsite_remainder, setup::remainder::projector_columns,
-    setup::remainder::Remainder, setup::shapes::Shapes,
+use mandacaru_paw::{
+    onecenter::Basis,
+    onecenter::Projector,
+    onecenter_dataset::{onsite_remainder, onsite_remainder_in},
 };
-use num_complex::Complex64;
+use mandacaru_periodic::{
+    setup::remainder::projector_columns, setup::remainder::Remainder, setup::shapes::Shapes,
+};
+use num_complex::{Complex32, Complex64};
 use setup_gradients_support::*;
 
 /// The end of the table, `(points - 1) * step`.
@@ -224,4 +227,42 @@ fn the_onsite_remainder_is_a_hermitian_pair_tensor() {
             assert!(relative(&wrong, &tensor.data) > 1e-3);
         }
     }
+}
+
+/// The remainder tables and the on-site tensor of a float32 calculation are formed in float32 (the
+/// partial waves, the radial moments, the radial Coulomb integrals and the angular couplings) and
+/// follow the float64 ones to what float32 resolves.
+#[test]
+fn the_float32_remainder_and_onsite_tensor_follow_float64() {
+    let case = Case::load("si");
+    let ctx = context();
+    let cell = case.cell();
+    let shapes = Shapes::new(&ctx, &cell.sites(), 20.).unwrap();
+    let ds = case.dataset(&ctx, 0);
+    let projectors = of_atom(&case, 0);
+    let n = projectors.len();
+    let center = cell.atoms[0].center;
+    let (g, _) = vectors();
+    let g32: Vec<[f32; 3]> = g.iter().map(|v| v.map(|x| x as f32)).collect();
+    let wide = Remainder::<f64>::new(&ctx, &ds, &shapes, Basis::Raw, &projectors, center).unwrap();
+    let narrow =
+        Remainder::<f32>::new(&ctx, &ds, &shapes, Basis::Raw, &projectors, center).unwrap();
+    let mut a = vec![Complex64::default(); n * n * g.len()];
+    wide.transforms(&g, &mut a).unwrap();
+    let mut b = vec![Complex32::default(); a.len()];
+    narrow.transforms(&g32, &mut b).unwrap();
+    let scale = a.iter().fold(0f64, |m, z| m.max(z.norm()));
+    let miss = a.iter().zip(&b).fold(0f64, |m, (x, y)| {
+        m.max((x - Complex64::new(f64::from(y.re), f64::from(y.im))).norm())
+    });
+    println!("float32 remainder transform off by {miss:.1e} of {scale:.1e}");
+    assert!(scale > 1e-6 && miss < 2e-4 * scale, "{miss} of {scale}");
+    let tensor = onsite_remainder(&ctx, &ds, Basis::Raw, &projectors).unwrap();
+    let low = onsite_remainder_in::<f32>(&ctx, &ds, Basis::Raw, &projectors).unwrap();
+    let top = tensor.data.iter().fold(0f64, |m, z| m.max(z.norm()));
+    let off = tensor.data.iter().zip(&low.data).fold(0f64, |m, (x, y)| {
+        m.max((x - Complex64::new(f64::from(y.re), f64::from(y.im))).norm())
+    });
+    println!("float32 on-site tensor off by {off:.1e} of {top:.1e}");
+    assert!(top > 1e-6 && off < 5e-3 * top, "{off} of {top}");
 }

@@ -52,7 +52,11 @@ The two families of one-center terms differ by method (see
 [the PAW-LCAO formulation note](../development/paw_formulation.md) for equations
 and audits). **Kohn–Sham** uses the Blöchl frozen-augmentation scheme linearized
 around the reference atom's density matrix $D^0$ (`ks_difference` plus
-full nonlinear compensation multipoles), while **Hartree–Fock and variational
+full nonlinear compensation multipoles) and adds the exact one-center Hartree
+and (LDA and GGA) exchange–correlation remainders beyond the linear term in a
+crystal (a molecule's Kohn–Sham state keeps both linear); a meta-GGA, a hybrid
+or a functional with nonlocal correlation keeps the linear
+exchange–correlation, and the crystal result names it (`sphere_linearization`), while **Hartree–Fock and variational
 quantum methods** evaluate the exact one-center Coulomb tensor $\Delta W$ and
 exact core–valence exchange from `core_states` inside each augmentation sphere
 (keeping the one-center XC offset frozen at $D^0$). When `nlcc` is active, the
@@ -193,6 +197,19 @@ instead.
 | `lda-sr/` | scalar-relativistic LDA, the default |
 | `pbe-sr/` | scalar-relativistic PBE, read by default for `method="dft"` with PBE, HSE06 or r²SCAN |
 | `lda-fr/`, `pbe-fr/` | LDA and PBE with the spin-orbit term |
+
+r²SCAN has no set of its own. It reads `pbe-sr/` (or `pbe-fr/` with the spin-orbit term),
+and the engine evaluates the one-center (sphere) exchange-correlation of those PBE files with
+r²SCAN: the all-electron and smooth sphere energies and potentials, the kinetic-energy-density
+term of the linearized sphere operator, and the one-center constant, built from the stored
+partial waves, the stored cores and `smooth_core_tau`. The grid part and the spheres are then the
+same functional, in molecules and crystals, unpolarized, spin-polarized and spinor, in float64 and
+float32, for energies, forces and stress. It is how an r²SCAN calculation reads a PBE file; there
+is no option for it, and every other functional reads the files as they are. The change is large
+for a total energy and small for a difference: carbon monoxide at `grid_spacing=0.25` lies
+39 meV lower with r²SCAN spheres than with the file's PBE ones. On `pbe-fr` only the scalar
+channel coupling is re-evaluated; the spin-orbit radial coupling of the file stays as stored, and
+so do the one-center exchange-correlation of GW and BSE and the one-center kernel of TDDFT.
 
 A calculation reads the set of its functional unless the calculator names another
 folder with `paw_dataset=`, the name of one folder inside the checkout, not a

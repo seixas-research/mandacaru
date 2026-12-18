@@ -22,7 +22,7 @@ use mandacaru_paw::{
     record::PawDataset,
 };
 use nalgebra::DMatrix;
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::{collections::HashMap, sync::Arc};
 
 /// Build the `(channels, P, P)` multipole blocks buffer for [`crate::Crystal`].
@@ -401,8 +401,8 @@ pub fn raw_operators(
 
 /// Move dual-basis `P x P` matrices to the raw projector basis: every same-atom block `A`
 /// becomes `V_a^{-1} A V_b^{-T}` with the channels' Vanderbilt matrices.
-pub(crate) fn to_raw_basis<'m>(
-    matrices: impl Iterator<Item = &'m mut Matrix>,
+pub(crate) fn to_raw_basis<'m, R: mandacaru_math::Real>(
+    matrices: impl Iterator<Item = &'m mut DMatrix<Complex<R>>>,
     projectors: &[Projector],
     datasets: &[Arc<PawDataset>],
 ) -> Result<()> {
@@ -431,6 +431,7 @@ pub(crate) fn to_raw_basis<'m>(
             ordered[index] = column;
         }
         let inverse = DMatrix::from_row_slice(n, n, channel.vanderbilt.data())
+            .map(|x| R::constant(x))
             .try_inverse()
             .ok_or_else(|| crate::invalid("singular Vanderbilt matrix"))?;
         transforms.push((atom, ordered, inverse));
@@ -447,8 +448,8 @@ pub(crate) fn to_raw_basis<'m>(
                         block[(i, j)] = matrix[(a, b)];
                     }
                 }
-                let a = inv_a.map(|x| Complex64::new(x, 0.));
-                let b = inv_b.map(|x| Complex64::new(x, 0.));
+                let a = inv_a.map(|x| Complex::new(x, R::ZERO));
+                let b = inv_b.map(|x| Complex::new(x, R::ZERO));
                 let transformed = a * block * b.transpose();
                 for (i, &a) in columns_a.iter().enumerate() {
                     for (j, &b) in columns_b.iter().enumerate() {

@@ -16,6 +16,7 @@ mandacaru-molecular.workspace = true
 mandacaru-quantum.workspace = true
 mandacaru-core.workspace = true
 num-complex.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

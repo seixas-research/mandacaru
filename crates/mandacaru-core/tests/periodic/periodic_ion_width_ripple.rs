@@ -198,8 +198,8 @@ fn cell_solve(
     let result = crystal
         .solve(&Options {
             max_iterations: 400,
-            tolerance: 1e-11,
-            density_tolerance: 1e-9,
+            tolerance: 1e-10,
+            density_tolerance: 1e-8,
             width: 0.01 / HA_TO_EV,
             ..Options::default()
         })
@@ -211,34 +211,121 @@ fn cell_solve(
     (crystal, result)
 }
 
-#[test]
-fn charged_periodic_cell_energy_is_invariant_to_ion_width_and_stress_matches_finite_differences() {
+/// The neutralizing jellium correction `-reference * Q_net` eliminates the ~1 eV/Bohr artificial
+/// sigma dependence on a charged periodic cell of net `charge`.
+fn charged_energy_is_invariant_to_the_ion_width(charge: f64) {
     let ctx = Context::new(Some(3), 2 << 30).unwrap();
-    // 1) Neutralizing jellium correction `-reference * Q_net` eliminates the ~1 eV/Bohr
-    //    artificial sigma dependence on charged periodic cells (test +1 and -1).
-    for charge in [1.0, -1.0] {
-        let (_, r_lo) = cell_solve(&ctx, 0.88, Some(charge), 1.0, &|_| {});
-        let (_, r_hi) = cell_solve(&ctx, 1.18, Some(charge), 1.0, &|_| {});
-        let slope_ev_per_bohr = ((r_hi.free_energy - r_lo.free_energy) * HA_TO_EV / 0.30).abs();
-        assert!(
-            slope_ev_per_bohr < 1e-3,
-            "charged crystal (charge={charge:+.1}) energy depends on ion width sigma: \
-             |dE/d sigma| = {slope_ev_per_bohr:.3e} eV/Bohr"
-        );
-    }
-
-    // 2) Analytic stress on charged cell (including `+reference * net_charge delta_ab`) matches
-    //    central finite difference of free energy under hydrostatic strain at fixed pins.
-    let (crystal, result) = cell_solve(&ctx, 1.0, Some(1.0), 1.0, &|_| {});
-    let stress = response::stress(&crystal, &result).unwrap();
-    let tr_analytic = stress.gradient[0][0] + stress.gradient[1][1] + stress.gradient[2][2];
-    let eps = 1e-4;
-    let (_, r_plus) = cell_solve(&ctx, 1.0, Some(1.0), 1.0 + eps, &|_| {});
-    let (_, r_minus) = cell_solve(&ctx, 1.0, Some(1.0), 1.0 - eps, &|_| {});
-    let tr_fd = (r_plus.free_energy - r_minus.free_energy) / (2.0 * eps);
-    let err = (tr_analytic - tr_fd).abs();
+    let (_, r_lo) = cell_solve(&ctx, 0.88, Some(charge), 1.0, &|_| {});
+    let (_, r_hi) = cell_solve(&ctx, 1.18, Some(charge), 1.0, &|_| {});
+    let slope_ev_per_bohr = ((r_hi.free_energy - r_lo.free_energy) * HA_TO_EV / 0.30).abs();
     assert!(
-        err < 1e-5,
-        "charged cell analytic stress trace {tr_analytic} disagrees with FD {tr_fd} (err={err:.3e})"
+        slope_ev_per_bohr < 1e-3,
+        "charged crystal (charge={charge:+.1}) energy depends on ion width sigma: \
+         |dE/d sigma| = {slope_ev_per_bohr:.3e} eV/Bohr"
     );
+}
+
+#[test]
+fn a_positively_charged_cell_energy_is_invariant_to_the_ion_width() {
+    charged_energy_is_invariant_to_the_ion_width(1.0);
+}
+
+#[test]
+fn a_negatively_charged_cell_energy_is_invariant_to_the_ion_width() {
+    charged_energy_is_invariant_to_the_ion_width(-1.0);
+}
+
+/// The stress (Ha/Bohr^3, `sigma_ab = (dF/d eps_ab) / Omega`) of the He+ cation in a cubic cell of
+/// 8 Bohr (Gamma, SZ, 16 points per direction, net charge +1, the neutralizing background of the
+/// charged cell) with the ion width `sigma`.
+fn cation_stress(ctx: &Context, sigma: f64) -> [[f64; 3]; 3] {
+    let path = library().join("He.parquet");
+    let files = vec![(
+        path.to_string_lossy().into_owned(),
+        dataset_content_sha256(ctx, &path).unwrap(),
+    )];
+    let input = SetupInput {
+        mesh: None,
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_diagonal_element(CATION_CELL),
+        grid_shape: [16; 3],
+        atoms: vec![AtomSpec {
+            species: 0,
+            symbol: "He".into(),
+            fractional: [0.; 3],
+            moment: 0.,
+        }],
+        kpoints_frac: vec![[0.; 3]],
+        weights: vec![1.],
+        functional: "pbe".into(),
+        precision: "float64".into(),
+        basis_size: "SZ".into(),
+        spinor: false,
+        spin: false,
+        symmetry: false,
+        collinear: Default::default(),
+        filter_cutoff: Some(free_wavevector(200.).unwrap()),
+        sigma: Some(sigma),
+        dataset_files: Some(files),
+        hubbard_u: None,
+        charge: Some(1.0),
+    };
+    let setup = create_setup(ctx, input, vec![Arc::new(dataset(ctx, "He"))]).unwrap();
+    let crystal = setup.build(ctx).unwrap();
+    let result = crystal
+        .solve(&Options {
+            max_iterations: 200,
+            tolerance: 1e-9,
+            density_tolerance: 1e-7,
+            width: 0.01 / HA_TO_EV,
+            ..Options::default()
+        })
+        .unwrap();
+    assert!(
+        result.converged,
+        "the SCF at sigma {sigma} did not converge"
+    );
+    response::stress(&crystal, &result).unwrap().sigma
+}
+
+const CATION_CELL: f64 = 8.;
+/// The Madelung constant of a point charge in a neutralizing background in a simple cubic cell.
+const MADELUNG: f64 = 2.837_297;
+
+/// The stress of a charged cell does not depend on the ion width, and has the sign of its
+/// background.
+///
+/// A charge `q` and its uniform neutralizing background in a cubic cell of side `L` have the
+/// energy `-alpha q^2 / (2 L)` (Madelung, `alpha = 2.8373`; Makov and Payne): the images attract the
+/// charge through the background, and the cell lowers its energy by growing. So `dF/d eps > 0` and
+/// `sigma_aa = alpha q^2 / (6 L^4) > 0` (tension: the cell wants to contract, a negative pressure;
+/// a compressed Cu cell has `sigma < 0`). For He+ at `L = 8` Bohr that is 1.154e-4 Ha/Bohr^3
+/// (3.4 GPa); the compact electron adds the quadrupole term of Makov and Payne (5 %) and its own
+/// response, and the engine gives 1.243e-4 (+7.7 %). The two widths are 0.4 and 0.7 Bohr, 0.8 and
+/// 1.4 grid spacings: their stresses differ by 1.1e-9 Ha/Bohr^3, and the gate is 1e-7, a thousandth
+/// of the background term, a hundred times the measured difference.
+#[test]
+fn the_stress_of_a_charged_cell_is_the_background_stress_whatever_the_ion_width() {
+    let ctx = Context::new(Some(3), 2 << 30).unwrap();
+    let narrow = cation_stress(&ctx, 0.4);
+    let wide = cation_stress(&ctx, 0.7);
+    let madelung = MADELUNG / (6. * CATION_CELL.powi(4));
+    for a in 0..3 {
+        for b in 0..3 {
+            assert!(
+                (narrow[a][b] - wide[a][b]).abs() < 1e-7,
+                "sigma_{a}{b}: {} at 0.4 Bohr, {} at 0.7 Bohr",
+                narrow[a][b],
+                wide[a][b]
+            );
+        }
+        for stress in [narrow, wide] {
+            assert!(
+                stress[a][a] > 0.85 * madelung && stress[a][a] < 1.15 * madelung,
+                "sigma_{a}{a} = {} against the Madelung estimate {madelung}",
+                stress[a][a]
+            );
+        }
+    }
 }

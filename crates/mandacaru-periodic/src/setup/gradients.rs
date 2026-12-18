@@ -8,7 +8,7 @@
 //! atom phases `exp(-i G.R)` (reciprocal sums) or through the owner-to-other distance
 //! (real-space sums). Derivatives are `d / d R_atom^axis` per Bohr, never forces.
 use super::{
-    electrostatics::coulomb,
+    electrostatics::coulomb_of,
     ions::{LocalPotential, ION_PAIR_REACH, SPHERE_AZIMUTHAL, SPHERE_POLAR, SPHERE_RADIAL},
     shapes::{visit_lattice, Shapes, Sites, Transient, Units},
 };
@@ -293,6 +293,18 @@ pub fn dense_gradients(
     sites: &Sites,
     cutoff: f64,
 ) -> Result<DenseGradients> {
+    dense_gradients_of(ctx, shapes, sites, cutoff, None)
+}
+
+/// [`dense_gradients`] with the kernel of the boundary `truncation`
+/// ([`super::electrostatics::coulomb_of`]), the one [`super::electrostatics::couplings_of`] sums.
+pub fn dense_gradients_of(
+    ctx: &Context,
+    shapes: &Shapes,
+    sites: &Sites,
+    cutoff: f64,
+    truncation: Option<f64>,
+) -> Result<DenseGradients> {
     let _stage = ctx.stage("dense gradients");
     sites.check()?;
     let (rows, atoms) = (sites.channels.len(), sites.atoms.len());
@@ -322,7 +334,7 @@ pub fn dense_gradients(
             let mut k = vec![0.; m];
             let mut ion = vec![ZERO; m];
             for (g, v) in vectors.iter().enumerate() {
-                k[g] = coulomb(*v);
+                k[g] = coulomb_of(*v, truncation);
                 let envelope = (-0.5 * sigma2 * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).exp();
                 for (a, atom) in sites.atoms.iter().enumerate() {
                     let angle =

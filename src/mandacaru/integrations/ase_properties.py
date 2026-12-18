@@ -4,6 +4,7 @@ import numpy as np
 from .. import _native
 from . import bloch as _bloch
 from . import kspace as _kspace
+from . import plane_wave_analysis, plane_waves
 from .orbital_fields import OrbitalFields
 
 
@@ -534,7 +535,7 @@ class ASEProperties(OrbitalFields):
                              long_range_alpha=long_range_alpha)
 
     def _calculation_owner(self):
-        return self
+        return plane_waves.refuse_analysis(getattr(self, "calculation", self))
 
     def _periodic_snapshot(self, per_spin=None):
         result = self._calculation_owner().result
@@ -543,6 +544,7 @@ class ASEProperties(OrbitalFields):
         result.periodic.require_spin_summed(per_spin)
         return result.snapshot()
 
+    @plane_wave_analysis.reads("spectrum")
     def _spectrum(self, per_spin=None):
         """``(eigenvalues, k-point weights)``; ``per_spin`` names a readout that follows one spin channel
         (the weights serve spin-summed quantities only on a crystal whose operations exchange them)."""
@@ -552,9 +554,7 @@ class ASEProperties(OrbitalFields):
         if _bloch.is_supercell(calculation):
             # The supercell mean field unfolded onto the mesh points, per primitive cell.
             points = _bloch.supercell(calculation)["kpoints"]
-            raw = _native.bloch_bands(
-                calculation.native_reference, [list(map(float, k)) for k in points]
-            )
+            raw = _native.bloch_bands(calculation.native_reference, [list(map(float, k)) for k in points])
             return np.asarray(raw["eigenvalues"]), np.asarray(raw["uniform_weights"])
         if calculation.result.periodic is not None:
             state = self._periodic_snapshot(per_spin)
@@ -564,6 +564,7 @@ class ASEProperties(OrbitalFields):
             raise RuntimeError("a cached quantum Hamiltonian has no molecular orbital spectrum")
         return np.asarray(reference.snapshot()["energies"])[:, None, :], np.ones(1)
 
+    @plane_wave_analysis.reads("fermi_level")
     def get_fermi_level(self):
         calculation = self._calculation_owner()
         if calculation.result is None:
@@ -583,6 +584,7 @@ class ASEProperties(OrbitalFields):
     def get_number_of_bands(self):
         return self._spectrum()[0].shape[-1]
 
+    @plane_wave_analysis.reads("eigenvalues")
     def get_eigenvalues(self, kpt=0, spin=0):
         """The eigenvalues (eV) of ``spin`` at the ``kpt``-th k point of the calculation.
 
@@ -594,21 +596,21 @@ class ASEProperties(OrbitalFields):
         """
         return _native.to_user_units(self._spectrum("get_eigenvalues")[0][spin, kpt], "energy")
 
+    @plane_wave_analysis.reads("occupations")
     def get_occupation_numbers(self, kpt=0, spin=0):
         """The occupations of ``spin`` at the ``kpt``-th k point; refused, like :meth:`get_eigenvalues`,
         on a crystal whose operations exchange the spin channels."""
         calculation = self._calculation_owner()
         if _bloch.is_supercell(calculation):
-            raise NotImplementedError(
-                "the unfolded mean-field bands of a supercell carry no per-k occupations; "
-                "the correlated occupations are in get_spectral_function()"
-            )
+            raise NotImplementedError("the unfolded mean-field bands of a supercell carry no per-k occupations; "
+                                      "the correlated occupations are in get_spectral_function()")
         if calculation.result is not None and calculation.result.periodic is not None:
             return self._periodic_snapshot("get_occupation_numbers")["occupations"][spin, kpt].copy()
         self._spectrum()  # a cached quantum Hamiltonian has no orbital spectrum: raises
         # Rust's occupations: aufbau, or the ensemble of a degenerate frontier shell.
         return np.array(calculation.native_reference.snapshot()["occupation_numbers"][spin])
 
+    @plane_wave_analysis.reads("ibz_k_points")
     def get_ibz_k_points(self):
         calculation = self._calculation_owner()
         if _bloch.is_supercell(calculation):
@@ -746,6 +748,7 @@ class ASEProperties(OrbitalFields):
         native = periodic.bands_at([list(map(float, k)) for k in fractional])
         return np.asarray(native["eigenvalues"])
 
+    @plane_wave_analysis.routed(plane_wave_analysis.band_structure)
     def band_structure(self, path=None, npoints=100, correlated=False, *, krylov=200, root=0):
         """The mean-field or correlated band structure along a band path (eV), as an ASE ``BandStructure``.
 
@@ -803,6 +806,7 @@ class ASEProperties(OrbitalFields):
 
         return interpolate_spectral(self._calculation_owner(), coarse_k_pc, coarse_spectral, target_bandpath, sigma_k=sigma_k)
 
+    @plane_wave_analysis.routed(plane_wave_analysis.dos)
     def dos(self, width=0.1, npoints=2001, energies=None, kpts=None, integration="gaussian", irreducible=False):
         """Density of states ``(energies, values)`` in eV and states per eV per cell.
 
@@ -817,10 +821,7 @@ class ASEProperties(OrbitalFields):
         ``NotImplementedError``.
         """
         calculation = self._calculation_owner()
-        if integration not in ("gaussian", "tetrahedron"):
-            raise ValueError("integration must be 'gaussian' or 'tetrahedron'")
-        if irreducible and integration != "tetrahedron":
-            raise ValueError("irreducible needs integration='tetrahedron'")
+        _native.Session.dos_integration(integration, irreducible)
         if integration == "tetrahedron":
             return self._tetrahedron(npoints, energies, kpts, irreducible=irreducible)[:2]
         levels, weights = self._spectrum()
@@ -828,9 +829,7 @@ class ASEProperties(OrbitalFields):
             if not _bloch.is_supercell(calculation):
                 self._periodic_snapshot()
             spec = kpts if isinstance(kpts, dict) else {"size": kpts, "gamma": True}
-            mesh = calculation.context.kmesh(
-                spec["size"], gamma=spec.get("gamma", True), time_reversal=False
-            )
+            mesh = calculation.context.kmesh(spec["size"], gamma=spec.get("gamma", True), time_reversal=False)
             fractional = mesh["full"]
             levels = self._bands_at(fractional)
             weights = None
@@ -899,6 +898,7 @@ class ASEProperties(OrbitalFields):
         )
         return raw["axis"], raw["dos"], raw.get("projected"), None
 
+    @plane_wave_analysis.routed(plane_wave_analysis.pdos)
     def pdos(self, width=0.1, npoints=2001, energies=None, integration="gaussian", kpts=None, irreducible=False):
         """Projected density of states ``(energies, {(atom, l): values})`` in eV.
 
@@ -910,10 +910,7 @@ class ASEProperties(OrbitalFields):
         shell sums of a degenerate set are fixed by the symmetry, the split inside it is not).
         """
         calculation = self._calculation_owner()
-        if integration not in ("gaussian", "tetrahedron"):
-            raise ValueError("integration must be 'gaussian' or 'tetrahedron'")
-        if irreducible and integration != "tetrahedron":
-            raise ValueError("irreducible needs integration='tetrahedron'")
+        _native.Session.dos_integration(integration, irreducible)
         bloch = _bloch.is_supercell(calculation)
         if bloch:
             labels = _bloch.primitive_shells(calculation)

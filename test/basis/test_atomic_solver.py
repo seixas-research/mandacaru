@@ -57,12 +57,16 @@ class TestSolveAtomInterface:
         assert atom.iterations < 40
 
     def test_an_unsupported_request_raises(self):
-        with pytest.raises(ValueError, match="r2scan|canonical"):
-            solve_atom(2, points=300, xc="r2scan")
         with pytest.raises(ValueError, match="zora"):
             solve_atom(2, points=300, relativity="zora")
         with pytest.raises(TypeError):
             solve_atom(2, points=300, grid="log")
+
+    def test_an_r2scan_atom_is_bound_beside_its_pbe_level(self):
+        pbe = solve_atom(2, points=1200, xc="pbe")
+        meta = solve_atom(2, points=1200, xc="r2scan")
+        assert meta.eigenvalues[(1, 0)] < 0.0
+        assert abs(meta.eigenvalues[(1, 0)] - pbe.eigenvalues[(1, 0)]) < 0.05
 
     def test_a_confinement_array_must_match_the_grid(self):
         with pytest.raises(ValueError, match="confinement"):

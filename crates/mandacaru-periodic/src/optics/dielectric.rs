@@ -81,6 +81,7 @@ use super::{
         bloch_mesh::{degenerate_sets, Kept, MeshIndex, Sampler},
         hubbard::OpticalKernel,
         invalid,
+        real::PeriodicReal,
         response::setup::Setup,
         screening::{
             medium::within,
@@ -94,8 +95,12 @@ use super::{
     },
     zone::{declining, Completion, Zone},
 };
-use mandacaru_math::{gemm::complex_product, product, Error, Result, C64};
+use mandacaru_math::{
+    archive::Scalar, gemm::complex_product, product, storage::ComplexSamples, storage::Precision,
+    Error, Real, Result, C64,
+};
 use nalgebra::{DMatrix, DMatrixView};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// Transitions one product of the frequency loop multiplies at a time.
@@ -236,6 +241,10 @@ pub struct Dielectric {
     pub alpha: Option<f64>,
     /// Intraband Drude plasma-frequency tensor $\omega_{p,ab}^2$ (Hartree$^2$); zero for insulators.
     pub plasma_frequency: [[f64; 3]; 3],
+    /// The scalar the pair space was computed in: float32 for a float32 crystal (its states, the
+    /// pair densities, the polarizability and the local-field solve are float32; the tensors
+    /// above are this type's values carried to `f64`, the one place they leave it), else float64.
+    pub precision: Precision,
 }
 
 /// The frequencies of a request that names none: 0 to 20 eV in steps of 0.05 eV (Hartree).
@@ -296,65 +305,104 @@ pub fn absorption(frequencies: &[f64], values: &[C64]) -> Vec<f64> {
 }
 
 /// Reciprocal-space adiabatic XC kernel `f_xc(G, G')`.
-pub(super) enum AdiabaticKernel {
+pub(super) enum AdiabaticKernel<R: Real = f64> {
     /// Charge-summed `f_xc` (`spins=1`).
-    Charge(DMatrix<C64>),
+    Charge(DMatrix<Complex<R>>),
     /// Spin-resolved `f_xc^{s,s'}` (`spins=2`).
-    Spin([[DMatrix<C64>; 2]; 2]),
+    Spin([[DMatrix<Complex<R>>; 2]; 2]),
 }
 
 /// The pair densities of every valence-to-conduction transition of the mesh, stored once for
 /// all frequencies: column `2 t` is `rho_vc` and column `2 t + 1` is `rho_cv` of transition `t`,
 /// each with the three long-wavelength head rows first (`P^a / (e_c - e_v)`, Bohr) and then the
 /// local-field vectors. The exchange term of the Bethe-Salpeter equation reads the same columns.
-pub struct Pairs {
+pub struct Pairs<R: PeriodicReal = f64> {
     /// Head rows plus local-field vectors.
     pub rows: usize,
-    values: Vec<C64>,
+    values: Vec<Complex<R>>,
     /// `D` of each transition (Hartree, scissor included).
-    pub energies: Vec<f64>,
+    pub energies: Vec<R>,
     /// The mesh points each transition stands for: 1 on the whole mesh, the size of the star of
     /// its k-point on a reduced one ([`super::zone`]).
-    stars: Vec<f64>,
+    stars: Vec<R>,
     /// Spin channel index (`0` or `1`) of each transition.
     spins: Vec<u8>,
     /// The group average that completes the sum over a reduced zone; `None` on the whole mesh.
-    completion: Option<Completion>,
+    completion: Option<Completion<R>>,
     /// The local-field vectors `G` (Cartesian, Bohr^-1), in the order of the rows after the head.
-    pub vectors: Vec<[f64; 3]>,
+    pub vectors: Vec<[R; 3]>,
     /// `sqrt(4 pi) / |G|` of each local-field vector.
-    coulomb: Vec<f64>,
+    coulomb: Vec<R>,
     /// Reciprocal-space adiabatic XC kernel `f_xc(G, G')` on the local-field vectors, when
     /// `kernel == Kernel::Adiabatic`.
-    fxc: Option<AdiabaticKernel>,
-    /// Adiabatic DFT+U finite-rank kernel `dV / dn`, when the crystal carries active DFT+U.
+    fxc: Option<AdiabaticKernel<R>>,
+    /// Adiabatic DFT+U finite-rank kernel `dV / dn`, when the crystal carries active DFT+U. A
+    /// table of the geometry and the converged shells (float64), rounded once where it is used.
     hubbard: Option<OpticalKernel>,
     /// Band degeneracy `g` (`2` restricted, `1` spin-polarized/spinor).
-    degeneracy: f64,
+    degeneracy: R,
     /// `g w_k / Omega`.
-    scale: f64,
+    scale: R,
     pub mesh: [usize; 3],
     pub window: Vec<(usize, usize)>,
-    pub onset: f64,
-    pub sum_rule: [[f64; 3]; 3],
+    pub onset: R,
+    pub sum_rule: [[R; 3]; 3],
     pub electrons: f64,
     pub volume: f64,
-    pub residual: f64,
-    pub plasma_frequency: [[f64; 3]; 3],
+    pub residual: R,
+    pub plasma_frequency: [[R; 3]; 3],
     _stored: mandacaru_math::Reservation,
 }
 
-fn check_crystal(_sampler: &Sampler<'_>) -> Result<()> {
+/// `length` orbital samples of `samples` from `start`, as `R`: borrowed when they are stored as
+/// `R`, read (and rounded once, if stored wider) otherwise.
+pub(crate) fn read_block<R: PeriodicReal>(
+    samples: &ComplexSamples,
+    start: usize,
+    length: usize,
+) -> Result<std::borrow::Cow<'_, [Complex<R>]>> {
+    if let Some(values) = R::resident(samples) {
+        return Ok(std::borrow::Cow::Borrowed(&values[start..start + length]));
+    }
+    let mut out = vec![Complex::new(R::ZERO, R::ZERO); length];
+    R::rows(samples, start, &mut out)?;
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// A float64 table (the shells' response, the geometry) rounded once into the scalar `R`.
+pub(super) fn rounded<R: Real>(table: &DMatrix<C64>) -> DMatrix<Complex<R>> {
+    table.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
+}
+
+/// Whether both parts of `z` are finite (an exact test: a float32 value is widened exactly).
+fn finite<R: Real>(z: Complex<R>) -> bool {
+    z.re.report().is_finite() && z.im.report().is_finite()
+}
+
+fn check_crystal<R: PeriodicReal>(_sampler: &Sampler<'_, R>) -> Result<()> {
     Ok(())
 }
 
+/// Whether the Bethe-Salpeter equation answers `request`: its kernel, or the adiabatic kernel of a
+/// hybrid crystal.
+fn bse_route<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<bool> {
+    Ok(request.kernel == Kernel::Bse
+        || (request.kernel == Kernel::Adiabatic && sampler.crystal.screened_exchange()?.is_some()))
+}
+
 /// The dielectric tensor of the insulator `sampler` holds on `mesh` (whole, closed under `-k`).
+/// The pair space is formed in the scalar of the crystal's precision ([`Dielectric::precision`]).
 pub fn dielectric(
     sampler: &Sampler<'_>,
     mesh: &MeshIndex,
     request: &Request,
 ) -> Result<Dielectric> {
-    tensor_of(sampler, mesh, request, true, &mut Kept::none())
+    let bse = bse_route(sampler, request)?;
+    super::in_scalar!(sampler, |read| if bse {
+        super::bse::dielectric(read, mesh, request)
+    } else {
+        tensor_of(read, mesh, request, true, &mut Kept::none())
+    })
 }
 
 /// [`dielectric`] of a request whose band window is the default one when it names none
@@ -373,6 +421,27 @@ pub fn dielectric_in_default_window(
     if request.window.is_some() {
         return dielectric(sampler, mesh, request);
     }
+    let bse = bse_route(sampler, request)?;
+    super::in_scalar!(sampler, |read| {
+        let (request, mut kept) = windowed(read, mesh, request)?;
+        if bse {
+            super::bse::dielectric(read, mesh, &request)
+        } else {
+            tensor_of(read, mesh, &request, true, &mut kept)
+        }
+    })
+}
+
+/// `request` with the default band window of [`default_window`] when the crystal has occupied and
+/// empty bands (else as given), and the matrices the window pass kept for the pass that follows.
+fn windowed<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &Request,
+) -> Result<(Request, Kept<R>)>
+where
+    Complex<R>: Scalar,
+{
     let ctx = &sampler.crystal.context;
     let highest = request
         .frequencies
@@ -400,13 +469,16 @@ pub fn dielectric_in_default_window(
         })?;
         request.window = Some(window);
     }
-    tensor_of(sampler, mesh, &request, true, &mut kept)
+    Ok((request, kept))
 }
 
 /// Runs `pass` with `kept`; a pass the budget refused while `kept` could hold memory (the matrices
 /// of a chunk it reserved, or the chunks it holds) gives it back and runs again without keeping
 /// anything, so keeping matrices never refuses a run that would have fit without it.
-fn sharing<T>(kept: &mut Kept, mut pass: impl FnMut(&mut Kept) -> Result<T>) -> Result<T> {
+fn sharing<R: PeriodicReal, T>(
+    kept: &mut Kept<R>,
+    mut pass: impl FnMut(&mut Kept<R>) -> Result<T>,
+) -> Result<T> {
     match pass(kept) {
         Err(Error::Budget { .. } | Error::LayoutBudget(_)) if kept.keeping() => {
             kept.release();
@@ -435,23 +507,45 @@ pub fn dielectric_without_remainders(
                 .into(),
         ));
     }
-    tensor_of(sampler, mesh, request, false, &mut Kept::none())
+    let bse = bse_route(sampler, request)?;
+    super::in_scalar!(sampler, |read| if bse {
+        super::bse::dielectric(read, mesh, request)
+    } else {
+        tensor_of(read, mesh, request, false, &mut Kept::none())
+    })
+}
+
+/// The response kernel of the spheres' exact Hartree and exchange-correlation remainders at the
+/// converged state of `crystal` ([`SphereHartree::optical_kernel`]), formed in the scalar of the
+/// crystal (float32 for a float32 crystal, no sum made in float64); the matrix it hands the pair
+/// space is the one place it is carried to `Complex64`, and the pair space rounds it back once.
+fn sphere_kernel<R: crate::real::PeriodicReal>(
+    crystal: &crate::Crystal<R>,
+    state: &crate::solver::PeriodicResult<R>,
+) -> Result<Option<crate::hubbard::OpticalKernel>> {
+    match (crystal.sphere_hartree()?, state.sphere.as_ref()) {
+        (Some(spheres), Some(report)) => spheres.optical_kernel(
+            &crystal.context,
+            &report.state,
+            crystal.spinor,
+            crystal.spins,
+        ),
+        _ => Ok(None),
+    }
 }
 
 /// `kept` holds the matrices of a window pass over the zone, which the pass over the transitions
 /// reads ([`dielectric_in_default_window`]).
-fn tensor_of(
-    sampler: &Sampler<'_>,
+fn tensor_of<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &Request,
     on_site_remainder: bool,
-    kept: &mut Kept,
-) -> Result<Dielectric> {
-    if request.kernel == Kernel::Bse
-        || (request.kernel == Kernel::Adiabatic && sampler.crystal.screened_exchange()?.is_some())
-    {
-        return super::bse::dielectric(sampler, mesh, request);
-    }
+    kept: &mut Kept<R>,
+) -> Result<Dielectric>
+where
+    Complex<R>: Scalar,
+{
     if request.kernel != Kernel::LongRange && request.alpha.is_some() {
         return Err(invalid(
             "alpha is the long-range kernel's: pass kernel='long-range'",
@@ -480,39 +574,43 @@ fn tensor_of(
         other => other?,
     };
     let ctx = &sampler.crystal.context;
-    let alpha = match request.kernel {
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let alpha: Option<R> = match request.kernel {
         Kernel::LongRange => Some(match request.alpha {
-            Some(alpha) => alpha,
+            Some(alpha) => R::constant(alpha),
             None => {
-                let t = pairs.tensor(C64::new(0., 0.))?;
-                4.615 / ((t[0][0].re + t[1][1].re + t[2][2].re) / 3.) - 0.213
+                let t = pairs.tensor(zero)?;
+                R::constant(4.615) / ((t[0][0].re + t[1][1].re + t[2][2].re) / R::constant(3.))
+                    - R::constant(0.213)
             }
         }),
         _ => None,
     };
     if let Some(alpha) = alpha {
-        if !(alpha.is_finite() && (0. ..4. * PI).contains(&alpha)) {
+        if !(alpha.report().is_finite() && alpha >= R::ZERO && alpha < R::constant(4. * PI)) {
             return Err(invalid(format!(
                 "the long-range kernel needs 0 <= alpha < 4 pi (the body's v + f_xc stays \
-                 repulsive); got {alpha}"
+                 repulsive); got {}",
+                alpha.report()
             )));
         }
     }
+    let damping = R::constant(request.damping);
     let tensor = ctx.map_independent(request.frequencies.len() + 1, |j| {
         let z = match request.frequencies.get(j) {
-            Some(omega) => C64::new(*omega, request.damping),
-            None => C64::new(0., 0.),
+            Some(omega) => Complex::new(R::constant(*omega), damping),
+            None => zero,
         };
-        let mut t = pairs.macroscopic_at(z, alpha.unwrap_or(0.))?;
+        let mut t = pairs.macroscopic_at(z, alpha.unwrap_or(R::ZERO))?;
         if j < request.frequencies.len() {
-            let gamma_d = request.drude_damping.unwrap_or(request.damping).max(1e-4);
-            let denom = C64::new(z.re, gamma_d) * C64::new(z.re, 0.0);
-            if denom.norm() > 1e-16 {
+            let gamma_d = R::constant(request.drude_damping.unwrap_or(request.damping).max(1e-4));
+            let denom = Complex::new(z.re, gamma_d) * Complex::new(z.re, R::ZERO);
+            if (denom.re * denom.re + denom.im * denom.im).root() > R::constant(1e-16) {
                 for a in 0..3 {
                     for b in 0..3 {
                         let wp2 = pairs.plasma_frequency[a][b];
-                        if wp2.abs() > 0.0 {
-                            t[a][b] -= C64::new(wp2, 0.0) / denom;
+                        if wp2.mag() > R::ZERO {
+                            t[a][b] -= Complex::new(wp2, R::ZERO) / denom;
                         }
                     }
                 }
@@ -526,14 +624,14 @@ fn tensor_of(
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {
-            let f_cav2 = model.onsager_cavity_factor(mode).powi(2);
+            let f_cav2 = R::constant(model.onsager_cavity_factor(mode).powi(2));
             for t in &mut tensor {
                 for a in 0..3 {
                     for b in 0..3 {
                         let delta = if a == b {
-                            C64::new(1.0, 0.0)
+                            Complex::new(R::ONE, R::ZERO)
                         } else {
-                            C64::default()
+                            Complex::default()
                         };
                         t[a][b] = delta + (t[a][b] - delta) * f_cav2;
                     }
@@ -541,34 +639,40 @@ fn tensor_of(
             }
             for a in 0..3 {
                 for b in 0..3 {
-                    let delta = if a == b { 1.0 } else { 0.0 };
+                    let delta = if a == b { R::ONE } else { R::ZERO };
                     static_tensor[a][b] = delta + (static_tensor[a][b] - delta) * f_cav2;
                 }
             }
         }
     }
+    let carried = |z: Complex<R>| C64::new(z.re.report(), z.im.report());
+    let real3 = |t: [[R; 3]; 3]| t.map(|row| row.map(Real::report));
     Ok(Dielectric {
         frequencies: request.frequencies.clone(),
         damping: request.damping,
         kernel: request.kernel,
-        tensor,
-        static_tensor,
+        tensor: tensor
+            .iter()
+            .map(|t| t.map(|row| row.map(carried)))
+            .collect(),
+        static_tensor: real3(static_tensor),
         mesh: pairs.mesh,
         kpoints: zone.points.len(),
         operations: zone.operations,
         whole_because: zone.whole_because,
         window: pairs.window.clone(),
-        transitions: pairs.stars.iter().sum::<f64>().round() as usize,
+        transitions: pairs.stars.iter().copied().sum::<R>().report().round() as usize,
         vectors: pairs.vectors.len(),
         cutoff: request.cutoff,
         scissor: request.scissor,
-        onset: pairs.onset,
-        sum_rule: pairs.sum_rule,
+        onset: pairs.onset.report(),
+        sum_rule: real3(pairs.sum_rule),
         electrons: pairs.electrons,
         volume: pairs.volume,
-        residual: pairs.residual,
-        alpha,
-        plasma_frequency: pairs.plasma_frequency,
+        residual: pairs.residual.report(),
+        alpha: alpha.map(Real::report),
+        plasma_frequency: real3(pairs.plasma_frequency),
+        precision: R::PRECISION,
     })
 }
 
@@ -603,14 +707,17 @@ pub const STATIC_TOLERANCE: f64 = 1e-5;
 /// `kept` is handed the matrices of the points the pass visits, for the pass over the same zone
 /// that follows ([`dielectric_in_default_window`]); [`Kept::none`] keeps nothing, and the window
 /// is the same either way.
-pub fn default_window(
-    sampler: &Sampler<'_>,
+pub fn default_window<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     zone: &Zone,
     highest: f64,
     scissor: f64,
     tolerance: f64,
-    kept: &mut Kept,
-) -> Result<(usize, usize)> {
+    kept: &mut Kept<R>,
+) -> Result<(usize, usize)>
+where
+    Complex<R>: Scalar,
+{
     if !(highest.is_finite() && scissor.is_finite()) {
         return Err(invalid("the energy range and the scissor must be finite"));
     }
@@ -640,7 +747,12 @@ pub fn default_window(
         .unwrap_or(1);
     // `share[(v, c)]`: the transitions' `|P|^2 / D^3`, by valence band counted down from the
     // highest (`v = 0` is the top) and conduction band counted up from the lowest.
-    let mut share = DMatrix::<f64>::zeros(bands, bands);
+    let mut share = DMatrix::<R>::zeros(bands, bands);
+    let (highest, scissor, tolerance) = (
+        R::constant(highest),
+        R::constant(scissor),
+        R::constant(tolerance),
+    );
     let one_center = one_center_momentum(ctx, sampler.setup)?;
     let grid_mesh = Mesh::new(ctx, &sampler.setup.grid)?;
     let all: Vec<Vec<usize>> = (0..sampler.channels())
@@ -662,7 +774,7 @@ pub fn default_window(
             *c_range += 1;
         }
         let fractional = zone.points[point[s]];
-        let star = zone.stars[point[s]];
+        let star = R::constant(zone.stars[point[s]]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -682,19 +794,18 @@ pub fn default_window(
         let conduction_sets = degenerate_sets(&levels[hi..]);
         for valence in &valence_sets {
             for conduction in &conduction_sets {
-                let mut total = 0.;
+                let mut total = R::ZERO;
                 for v in valence.clone() {
                     for c in conduction.clone().map(|c| c + hi) {
                         let gap = levels[c] - levels[v] + scissor;
-                        if gap <= 0. {
+                        if gap <= R::ZERO {
                             return Err(invalid("an empty band lies below an occupied one"));
                         }
-                        let weight: f64 =
-                            momenta.matrices.iter().map(|m| m[(c, v)].norm_sqr()).sum();
+                        let weight: R = momenta.matrices.iter().map(|m| m[(c, v)].norm_sqr()).sum();
                         total += weight / gap.powi(3);
                     }
                 }
-                let each = star * total / (valence.len() * conduction.len()) as f64;
+                let each = star * total / R::constant((valence.len() * conduction.len()) as f64);
                 for v in valence.clone() {
                     for c in conduction.clone() {
                         share[(hi - 1 - v, c)] += each;
@@ -705,8 +816,8 @@ pub fn default_window(
         Ok(())
     })?;
     drop(window_stage);
-    let whole: f64 = share.iter().sum();
-    let held = |v: usize, c: usize| -> f64 { share.view((0, 0), (v, c)).iter().sum() };
+    let whole: R = share.iter().copied().sum();
+    let held = |v: usize, c: usize| -> R { share.view((0, 0), (v, c)).iter().copied().sum() };
     let converged = |v: usize, c: usize| whole - held(v, c) <= tolerance * whole;
     let deepest = manifold.ranges.iter().map(|r| r.1).max().unwrap_or(1);
     let widest = manifold
@@ -765,30 +876,43 @@ pub fn largest_window(
 
 /// [`Pairs`] of the insulator `sampler` holds on `mesh` for `request` (its kernel decides whether
 /// the local-field rows are computed; its frequencies are not read).
-pub fn pairs(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> Result<Pairs> {
+pub fn pairs<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &Request,
+) -> Result<Pairs<R>>
+where
+    Complex<R>: Scalar,
+{
     columns(sampler, mesh, request, None)
 }
 
 /// [`pairs`] over `zone`, the whole mesh or one point per star of the kept operations
 /// ([`Zone::of`]); `Pairs::polarizability` of a reduced zone is the whole mesh's.
-pub fn pairs_in(
-    sampler: &Sampler<'_>,
+pub fn pairs_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     zone: &Zone,
     request: &Request,
-) -> Result<Pairs> {
+) -> Result<Pairs<R>>
+where
+    Complex<R>: Scalar,
+{
     columns_with(sampler, mesh, zone, request, None, true, &mut Kept::none())
 }
 
 /// [`pairs`] from the states the mesh is sampled into, or from `held` (`held[s][k]`, every band
 /// of channel `s` at mesh point `k`): the Bethe-Salpeter equation reads its exchange columns and
 /// dipoles from the frames its direct term uses, so both see one gauge of every state.
-pub(crate) fn columns(
-    sampler: &Sampler<'_>,
+pub(crate) fn columns<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &Request,
-    held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
-) -> Result<Pairs> {
+    held: Option<&[Vec<crate::wannier::sampling::Frame<R>>]>,
+) -> Result<Pairs<R>>
+where
+    Complex<R>: Scalar,
+{
     columns_with(
         sampler,
         mesh,
@@ -804,15 +928,18 @@ pub(crate) fn columns(
 /// remainders of the pair densities left out when `on_site_remainder` is false
 /// ([`dielectric_without_remainders`]). The matrices of the points that `kept` holds are read,
 /// not formed again.
-fn columns_with(
-    sampler: &Sampler<'_>,
+fn columns_with<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     zone: &Zone,
     request: &Request,
-    held: Option<&[Vec<crate::wannier::sampling::Frame>]>,
+    held: Option<&[Vec<crate::wannier::sampling::Frame<R>>]>,
     on_site_remainder: bool,
-    kept: &mut Kept,
-) -> Result<Pairs> {
+    kept: &mut Kept<R>,
+) -> Result<Pairs<R>>
+where
+    Complex<R>: Scalar,
+{
     check_crystal(sampler)?;
     check_inversion_closed(mesh)?;
     if mesh.origin.iter().any(|x| *x != 0.) {
@@ -882,23 +1009,34 @@ fn columns_with(
     }
     // The local-field vectors: every `0 < |G| <= cutoff` (the set is closed under `G -> -G`).
     let body: Vec<[i64; 3]> = if rpa {
-        within(&sampler.lattice, [0.; 3], request.cutoff)
-            .into_iter()
-            .filter(|g| *g != [0, 0, 0])
-            .collect()
+        within(
+            &sampler.lattice_in(),
+            [R::ZERO; 3],
+            R::constant(request.cutoff),
+        )
+        .into_iter()
+        .filter(|g| *g != [0, 0, 0])
+        .collect()
     } else {
         vec![]
     };
     // The group average that completes the stars' sums (module documentation of `zone`), built
     // before any diagonalization: vectors the cutoff left open fail here, not after the pass.
-    let completion = zone.completion(&body)?;
+    let completion = zone.completion::<R>(&body)?;
+    // The response kernel of the one-center terms: the +U shells' and the spheres' exact Hartree and
+    // exchange-correlation remainders (`SphereHartree::optical_kernel`).
     let hubbard_kernel = if rpa {
-        crystal
+        let shells = crystal
             .hubbard
             .as_ref()
             .filter(|h| h.is_active())
             .map(|h| h.optical_kernel(crystal))
-            .transpose()?
+            .transpose()?;
+        let spheres = sphere_kernel(crystal, sampler.state)?;
+        match (shells, spheres) {
+            (Some(shells), Some(spheres)) => Some(shells.joined(spheres)),
+            (shells, spheres) => shells.or(spheres),
+        }
     } else {
         None
     };
@@ -914,7 +1052,8 @@ fn columns_with(
     let total = product(&[per_point, zone.points.len()])?;
     // A refusal while matrices are kept for this pass gives them back and asks again: the kept
     // matrices only save work, they never take a run's memory from it.
-    let columns_bytes = product(&[total, 2, rows, 16])?;
+    let element = std::mem::size_of::<Complex<R>>();
+    let columns_bytes = product(&[total, 2, rows, element])?;
     let stored = match ctx.reserve(columns_bytes) {
         Err(_) if kept.holds() => {
             kept.release();
@@ -924,7 +1063,7 @@ fn columns_with(
     }
     .map_err(|_| {
         let largest = largest_window(window[0].0, window[0].1, |v, c| {
-            product(&[v, c, window.len(), zone.points.len(), 2, rows, 16])
+            product(&[v, c, window.len(), zone.points.len(), 2, rows, element])
                 .ok()
                 .and_then(|bytes| ctx.reserve(bytes).ok())
                 .is_some()
@@ -953,7 +1092,7 @@ fn columns_with(
         None
     };
     let engine = if rpa {
-        Some(Engine::new(ctx, &crystal.grid, [0.; 3], &body)?)
+        Some(Engine::<R>::new(ctx, &crystal.grid, [R::ZERO; 3], &body)?)
     } else {
         None
     };
@@ -979,23 +1118,25 @@ fn columns_with(
     let grid_mesh = Mesh::new(ctx, &sampler.setup.grid)?;
     let points = crystal.grid.index.points();
     let volume = sampler.lattice.determinant().abs();
-    let degeneracy = sampler.degeneracy();
-    let mut values: Vec<C64> = Vec::with_capacity(total * 2 * rows);
-    let mut transition_energies: Vec<f64> = Vec::with_capacity(total);
-    let mut transition_stars: Vec<f64> = Vec::with_capacity(total);
+    let degeneracy = R::constant(sampler.degeneracy());
+    let scissor = R::constant(request.scissor);
+    let mut values: Vec<Complex<R>> = Vec::with_capacity(total * 2 * rows);
+    let mut transition_energies: Vec<R> = Vec::with_capacity(total);
+    let mut transition_stars: Vec<R> = Vec::with_capacity(total);
     let mut transition_spins: Vec<u8> = Vec::with_capacity(total);
-    let mut residual = 0f64;
-    let mut onset = f64::INFINITY;
-    let mut sum_rule = [[0f64; 3]; 3];
-    let mut plasma_frequency = [[0f64; 3]; 3];
-    let weight = 1. / mesh.points() as f64;
+    let mut residual = R::ZERO;
+    let mut onset = R::constant(f64::INFINITY);
+    let mut sum_rule = [[R::ZERO; 3]; 3];
+    let mut plasma_frequency = [[R::ZERO; 3]; 3];
+    let weight = R::constant(1. / mesh.points() as f64);
+    let volume_in = R::constant(volume);
     let fermi = sampler.state.fermi;
     let smearing = sampler.state.options.smearing;
-    let width_smear = sampler.state.options.width.max(1e-6);
+    let width_smear = R::constant(sampler.state.options.width.max(1e-6));
     let mut point = vec![0usize; sampler.channels()];
     let mut scratch = engine.as_ref().map(|e| e.scratch(ctx)).transpose()?;
     let mut add = |s: usize,
-                   frame: &crate::wannier::sampling::Frame,
+                   frame: &crate::wannier::sampling::Frame<R>,
                    offset: usize|
      -> Result<()> {
         if let (None, Some(given)) = (held, request.window) {
@@ -1006,7 +1147,7 @@ fn columns_with(
             }
         }
         let fractional = zone.points[point[s]];
-        let star = zone.stars[point[s]];
+        let star = R::constant(zone.stars[point[s]]);
         point[s] += 1;
         let k: [f64; 3] = (sampler.reciprocal * nalgebra::Vector3::from(fractional)).into();
         let momenta = band_momenta_with(
@@ -1018,7 +1159,9 @@ fn columns_with(
             &one_center,
             velocity_operators(crystal, sampler.state, s)?,
         )?;
-        residual = residual.max(momenta.residual);
+        if momenta.residual > residual {
+            residual = momenta.residual;
+        }
         let (valence, conduction) = window[s];
         let n_sel = if is_metal {
             bands
@@ -1043,15 +1186,15 @@ fn columns_with(
             }
         };
         let samples = if rpa {
-            Some(
-                frame
-                    .samples
-                    .read_range(ctx, first * points, product(&[span, points])?)?,
-            )
+            Some(read_block::<R>(
+                &frame.samples,
+                first * points,
+                product(&[span, points])?,
+            )?)
         } else {
             None
         };
-        let projections: Vec<Vec<Vec<C64>>> = if rpa {
+        let projections: Vec<Vec<Vec<Complex<R>>>> = if rpa {
             (0..n_sel)
                 .map(|a| {
                     (0..components)
@@ -1066,25 +1209,26 @@ fn columns_with(
         } else {
             vec![]
         };
-        let mut forward = vec![C64::default(); body.len()];
+        let mut forward = vec![Complex::<R>::default(); body.len()];
         let at = |a: usize| offset + a;
-        let band_amps: Vec<Vec<Vec<C64>>> = match &hubbard_kernel {
+        let band_amps: Vec<Vec<Vec<Complex<R>>>> = match &hubbard_kernel {
             Some(hk) => (0..n_sel)
                 .map(|a| hk.band_amplitudes(&frame.projections, held_bands, at(a)))
                 .collect(),
             None => vec![],
         };
-        let mut u_fwd = vec![C64::default(); mu];
-        let mut u_bwd = vec![C64::default(); mu];
+        let mut u_fwd = vec![Complex::<R>::default(); mu];
+        let mut u_bwd = vec![Complex::<R>::default(); mu];
         if is_metal {
-            let mut occ = vec![0.0; bands];
+            let mut occ = vec![R::ZERO; bands];
             for n in 0..bands {
                 let x = (energies[at(n)] - fermi) / width_smear;
                 occ[n] = degeneracy * smearing.occupation(x);
                 let df_de = -smearing.slope(x) / width_smear;
-                if df_de > 1e-12 {
+                if df_de > R::constant(1e-12) {
                     let fn_idx = at(n);
-                    let fac = 4.0 * PI * degeneracy * weight * star * df_de / volume;
+                    let fac =
+                        R::constant(4.0 * PI) * degeneracy * weight * star * df_de / volume_in;
                     for a in 0..3 {
                         for b in 0..3 {
                             plasma_frequency[a][b] += fac
@@ -1099,18 +1243,20 @@ fn columns_with(
                 for c in (v + 1)..bands {
                     let gap = energies[at(c)] - energies[at(v)];
                     let occ_diff = (occ[v] - occ[c]) / degeneracy;
-                    if gap <= 1e-5 || occ_diff <= 1e-6 {
+                    if gap <= R::constant(1e-5) || occ_diff <= R::constant(1e-6) {
                         continue;
                     }
-                    let shifted = gap + request.scissor;
-                    if shifted <= 0. {
+                    let shifted = gap + scissor;
+                    if shifted <= R::ZERO {
                         return Err(invalid(
                             "the scissor closes the gap: a transition energy is not positive",
                         ));
                     }
-                    onset = onset.min(shifted);
+                    if shifted < onset {
+                        onset = shifted;
+                    }
                     let (fv, fc) = (at(v), at(c));
-                    let head: [C64; 3] =
+                    let head: [Complex<R>; 3] =
                         std::array::from_fn(|a| momenta.matrices[a][(fv, fc)] / gap);
                     let star_eff = star * occ_diff;
                     for (a, row) in sum_rule.iter_mut().enumerate() {
@@ -1118,7 +1264,7 @@ fn columns_with(
                             *to += degeneracy
                                 * weight
                                 * star_eff
-                                * 2.
+                                * R::constant(2.)
                                 * (momenta.matrices[a][(fv, fc)] * momenta.matrices[b][(fc, fv)])
                                     .re
                                 * shifted
@@ -1133,13 +1279,13 @@ fn columns_with(
                         (&engine, scratch.as_mut(), &samples, &augmentation)
                     {
                         let (pv, pc) = (&projections[v], &projections[c]);
-                        let grid = |a: usize| -> Vec<&[C64]> {
+                        let grid = |a: usize| -> Vec<&[Complex<R>]> {
                             (0..components)
                                 .map(|s| &samples[row(s, a) * points..(row(s, a) + 1) * points])
                                 .collect()
                         };
                         engine.smooth_components(scratch, &grid(v), &grid(c), &mut forward)?;
-                        let mut backward: Vec<C64> =
+                        let mut backward: Vec<Complex<R>> =
                             negative.iter().map(|&j| forward[j].conj()).collect();
                         for (a, b) in pv.iter().zip(pc) {
                             augmentation.add(a, b, &mut forward);
@@ -1167,24 +1313,27 @@ fn columns_with(
         for v in 0..valence {
             for c in valence..valence + conduction {
                 let gap = energies[at(c)] - energies[at(v)];
-                if gap <= 0. {
+                if gap <= R::ZERO {
                     return Err(invalid("an empty band lies below an occupied one"));
                 }
-                let shifted = gap + request.scissor;
-                if shifted <= 0. {
+                let shifted = gap + scissor;
+                if shifted <= R::ZERO {
                     return Err(invalid(
                         "the scissor closes the gap: a transition energy is not positive",
                     ));
                 }
-                onset = onset.min(shifted);
+                if shifted < onset {
+                    onset = shifted;
+                }
                 let (fv, fc) = (at(v), at(c));
-                let head: [C64; 3] = std::array::from_fn(|a| momenta.matrices[a][(fv, fc)] / gap);
+                let head: [Complex<R>; 3] =
+                    std::array::from_fn(|a| momenta.matrices[a][(fv, fc)] / gap);
                 for (a, row) in sum_rule.iter_mut().enumerate() {
                     for (b, to) in row.iter_mut().enumerate() {
                         *to += degeneracy
                             * weight
                             * star
-                            * 2.
+                            * R::constant(2.)
                             * (momenta.matrices[a][(fv, fc)] * momenta.matrices[b][(fc, fv)]).re
                             * shifted
                             / (gap * gap);
@@ -1198,7 +1347,7 @@ fn columns_with(
                     (&engine, scratch.as_mut(), &samples, &augmentation)
                 {
                     let (pv, pc) = (&projections[v], &projections[c]);
-                    let grid = |a: usize| -> Vec<&[C64]> {
+                    let grid = |a: usize| -> Vec<&[Complex<R>]> {
                         (0..components)
                             .map(|s| &samples[row(s, a) * points..(row(s, a) + 1) * points])
                             .collect()
@@ -1206,7 +1355,7 @@ fn columns_with(
                     engine.smooth_components(scratch, &grid(v), &grid(c), &mut forward)?;
                     // The smooth part of `rho_cv(G)` is `conj(rho_vc(-G))` exactly (the transform
                     // of a conjugate); the augmentation is added for each order on its own.
-                    let mut backward: Vec<C64> =
+                    let mut backward: Vec<Complex<R>> =
                         negative.iter().map(|&j| forward[j].conj()).collect();
                     for (a, b) in pv.iter().zip(pc) {
                         augmentation.add(a, b, &mut forward);
@@ -1264,13 +1413,18 @@ fn columns_with(
     }
     let vectors = engine.map(|e| e.vectors).unwrap_or_default();
     let fxc = if request.kernel == Kernel::Adiabatic && !body.is_empty() {
-        Some(adiabatic_kernel(crystal, sampler.state, &body, &vectors)?)
+        Some(adiabatic_kernel::<R>(
+            crystal,
+            sampler.state,
+            &body,
+            &vectors,
+        )?)
     } else {
         None
     };
     let coulomb = vectors
         .iter()
-        .map(|v| (4. * PI / v.iter().map(|x| x * x).sum::<f64>()).sqrt())
+        .map(|v| (R::constant(4. * PI) / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])).root())
         .collect();
     // The first moment is completed here, `chi0` in `Pairs::polarizability`.
     if let Some(completion) = &completion {
@@ -1289,12 +1443,12 @@ fn columns_with(
         fxc,
         hubbard: hubbard_kernel,
         degeneracy,
-        scale: degeneracy * weight / volume,
+        scale: degeneracy * weight / volume_in,
         mesh: mesh.size,
         window,
         onset,
         sum_rule,
-        electrons: crystal.electrons,
+        electrons: crystal.electrons.report(),
         volume,
         residual,
         plasma_frequency,
@@ -1302,15 +1456,15 @@ fn columns_with(
     })
 }
 
-impl Pairs {
+impl<R: PeriodicReal> Pairs<R> {
     /// Column `2 t + 1` (`rho_cv`) of transition `t` with `backward`, else column `2 t`
     /// (`rho_vc`): the three head rows, then the local-field vectors, then the Hubbard rows.
-    pub fn column(&self, t: usize, backward: bool) -> &[C64] {
+    pub fn column(&self, t: usize, backward: bool) -> &[Complex<R>] {
         let first = (2 * t + usize::from(backward)) * self.rows;
         &self.values[first..first + self.rows]
     }
     /// `sqrt(4 pi) / |G|` of each local-field vector.
-    pub fn coulomb(&self) -> &[f64] {
+    pub fn coulomb(&self) -> &[R] {
         &self.coulomb
     }
     /// Adiabatic DFT+U optical kernel, if active.
@@ -1318,7 +1472,7 @@ impl Pairs {
         self.hubbard.as_ref()
     }
     /// Reciprocal-space adiabatic XC kernel, if active.
-    pub(super) fn fxc(&self) -> Option<&AdiabaticKernel> {
+    pub(super) fn fxc(&self) -> Option<&AdiabaticKernel<R>> {
         self.fxc.as_ref()
     }
     /// Spin channel index (`0` or `1`) of each transition.
@@ -1326,11 +1480,11 @@ impl Pairs {
         &self.spins
     }
     /// Band degeneracy `g`.
-    pub fn degeneracy(&self) -> f64 {
+    pub fn degeneracy(&self) -> R {
         self.degeneracy
     }
     /// `g w_k / Omega`, the weight of one transition in `chi0`.
-    pub fn scale(&self) -> f64 {
+    pub fn scale(&self) -> R {
         self.scale
     }
     /// `chi0(z)` (rows and columns: the three head rows, then the local-field vectors, then the
@@ -1338,7 +1492,7 @@ impl Pairs {
     ///
     /// Over a reduced zone the star sum is completed by the group average ([`super::zone`]):
     /// the matrix is the whole mesh's.
-    pub fn polarizability(&self, z: C64) -> Result<DMatrix<C64>> {
+    pub fn polarizability(&self, z: Complex<R>) -> Result<DMatrix<Complex<R>>> {
         let chi = polarizability(self, z, self.scale)?;
         Ok(match &self.completion {
             Some(completion) => completion.complete(&chi),
@@ -1347,16 +1501,17 @@ impl Pairs {
     }
     /// `eps^{ab}(z)` (module documentation): the head alone without local-field rows (includes
     /// the adiabatic Hubbard kernel when active).
-    pub fn tensor(&self, z: C64) -> Result<[[C64; 3]; 3]> {
-        self.macroscopic_at(z, 0.)
+    pub fn tensor(&self, z: Complex<R>) -> Result<[[Complex<R>; 3]; 3]> {
+        self.macroscopic_at(z, R::ZERO)
     }
 
-    fn macroscopic_at(&self, z: C64, alpha: f64) -> Result<[[C64; 3]; 3]> {
+    fn macroscopic_at(&self, z: Complex<R>, alpha: R) -> Result<[[Complex<R>; 3]; 3]> {
+        let hubbard_volume = R::constant(self.volume) / self.degeneracy;
         match &self.fxc {
             Some(AdiabaticKernel::Spin(fxc_ss)) => {
                 let chi_up = polarizability_spin(self, z, self.scale, Some(0))?;
                 let chi_dn = polarizability_spin(self, z, self.scale, Some(1))?;
-                let complete = |chi: DMatrix<C64>| -> DMatrix<C64> {
+                let complete = |chi: DMatrix<Complex<R>>| -> DMatrix<Complex<R>> {
                     match &self.completion {
                         Some(completion) => completion.complete(&chi),
                         None => chi,
@@ -1368,7 +1523,7 @@ impl Pairs {
                     fxc_ss,
                     alpha,
                     self.hubbard.as_ref(),
-                    self.volume / self.degeneracy,
+                    hubbard_volume,
                 )
             }
             Some(AdiabaticKernel::Charge(fxc)) => macroscopic(
@@ -1377,7 +1532,7 @@ impl Pairs {
                 Some(fxc),
                 alpha,
                 self.hubbard.as_ref(),
-                self.volume / self.degeneracy,
+                hubbard_volume,
             ),
             None => macroscopic(
                 &self.polarizability(z)?,
@@ -1385,7 +1540,7 @@ impl Pairs {
                 None,
                 alpha,
                 self.hubbard.as_ref(),
-                self.volume / self.degeneracy,
+                hubbard_volume,
             ),
         }
     }
@@ -1393,19 +1548,23 @@ impl Pairs {
 
 /// `chi0(z)` on the stored rows: `sum_t rho_t w_t(z) rho_t^dagger`, in chunks of transitions in
 /// a fixed order.
-fn polarizability(columns: &Pairs, z: C64, scale: f64) -> Result<DMatrix<C64>> {
+fn polarizability<R: PeriodicReal>(
+    columns: &Pairs<R>,
+    z: Complex<R>,
+    scale: R,
+) -> Result<DMatrix<Complex<R>>> {
     polarizability_spin(columns, z, scale, None)
 }
 
-fn polarizability_spin(
-    columns: &Pairs,
-    z: C64,
-    scale: f64,
+fn polarizability_spin<R: PeriodicReal>(
+    columns: &Pairs<R>,
+    z: Complex<R>,
+    scale: R,
     spin_filter: Option<u8>,
-) -> Result<DMatrix<C64>> {
+) -> Result<DMatrix<Complex<R>>> {
     let n = columns.rows;
     let count = columns.energies.len();
-    let mut chi = DMatrix::<C64>::zeros(n, n);
+    let mut chi = DMatrix::<Complex<R>>::zeros(n, n);
     for first in (0..count).step_by(CHUNK) {
         let last = (first + CHUNK).min(count);
         let width = 2 * (last - first);
@@ -1414,21 +1573,21 @@ fn polarizability_spin(
             let t = first + i / 2;
             if let Some(s) = spin_filter {
                 if columns.spins[t] != s {
-                    return C64::default();
+                    return Complex::default();
                 }
             }
             let energy = columns.energies[t];
             let scale = scale * columns.stars[t];
             let w = if i % 2 == 0 {
-                C64::new(scale, 0.) / (z - energy)
+                Complex::new(scale, R::ZERO) / (z - energy)
             } else {
-                C64::new(-scale, 0.) / (z + energy)
+                Complex::new(-scale, R::ZERO) / (z + energy)
             };
             w * left[(g, i)].conj()
         });
         chi += complex_product(left, false, right.as_view())?;
     }
-    if chi.iter().any(|v| !v.re.is_finite() || !v.im.is_finite()) {
+    if chi.iter().any(|v| !finite(*v)) {
         return Err(invalid(
             "the polarizability is not finite: a frequency sits on an undamped pole",
         ));
@@ -1443,25 +1602,26 @@ fn polarizability_spin(
 /// (4 pi - alpha) / |G|^2` and the head's is `f_xc` alone (`v` has no macroscopic term), `-alpha`
 /// on the head rows (divided by `q`): `chi~ = (1 + alpha chibar)^-1 chibar`, isotropic in the head
 /// rows, so exact along the principal axes of a cubic crystal.
-fn macroscopic(
-    chi: &DMatrix<C64>,
-    coulomb: &[f64],
-    fxc: Option<&DMatrix<C64>>,
-    alpha: f64,
+fn macroscopic<R: Real>(
+    chi: &DMatrix<Complex<R>>,
+    coulomb: &[R],
+    fxc: Option<&DMatrix<Complex<R>>>,
+    alpha: R,
     hubbard: Option<&OpticalKernel>,
-    hubbard_volume: f64,
-) -> Result<[[C64; 3]; 3]> {
+    hubbard_volume: R,
+) -> Result<[[Complex<R>; 3]; 3]> {
     let nb = coulomb.len();
     let mu = hubbard.map_or(0, |h| h.size);
-    let shrink = (1. - alpha / (4. * PI)).sqrt();
-    let coulomb: Vec<f64> = coulomb.iter().map(|c| c * shrink).collect();
+    let shrink = (R::ONE - alpha / R::constant(4. * PI)).root();
+    let coulomb: Vec<R> = coulomb.iter().map(|c| *c * shrink).collect();
+    let one = |on: bool| if on { R::ONE } else { R::ZERO };
     let mut bar = chi.view((0, 0), (3, 3)).into_owned();
     if mu == 0 && fxc.is_none() && nb > 0 {
         // (1 - v^1/2 chi_body v^1/2) X = v^1/2 chi_{G, b}; chibar = chi_00 + chi_{a, G} v^1/2 X.
         let system = DMatrix::from_fn(nb, nb, |g, h| {
-            C64::new(f64::from(g == h), 0.) - coulomb[g] * chi[(3 + g, 3 + h)] * coulomb[h]
+            Complex::new(one(g == h), R::ZERO) - chi[(3 + g, 3 + h)] * coulomb[g] * coulomb[h]
         });
-        let wings = DMatrix::from_fn(nb, 3, |g, b| coulomb[g] * chi[(3 + g, b)]);
+        let wings = DMatrix::from_fn(nb, 3, |g, b| chi[(3 + g, b)] * coulomb[g]);
         let solved = system
             .lu()
             .solve(&wings)
@@ -1470,16 +1630,16 @@ fn macroscopic(
             for b in 0..3 {
                 bar[(a, b)] += (0..nb)
                     .map(|g| chi[(a, 3 + g)] * coulomb[g] * solved[(g, b)])
-                    .sum::<C64>();
+                    .sum::<Complex<R>>();
             }
         }
     } else if nb + mu > 0 {
         let rest = nb + mu;
         let chi_rest = chi.view((3, 3), (rest, rest));
         let chi_rb = chi.view((3, 0), (rest, 3));
-        let mut kernel = DMatrix::<C64>::zeros(rest, rest);
+        let mut kernel = DMatrix::<Complex<R>>::zeros(rest, rest);
         for g in 0..nb {
-            kernel[(g, g)] = C64::new(coulomb[g] * coulomb[g], 0.);
+            kernel[(g, g)] = Complex::new(coulomb[g] * coulomb[g], R::ZERO);
         }
         if let Some(fxc) = fxc {
             let mut body = kernel.view_mut((0, 0), (nb, nb));
@@ -1488,9 +1648,9 @@ fn macroscopic(
         if let Some(hk) = hubbard.filter(|_| mu > 0) {
             kernel
                 .view_mut((nb, nb), (mu, mu))
-                .copy_from(&(&hk.singlet * C64::new(hubbard_volume, 0.)));
+                .copy_from(&(rounded::<R>(&hk.singlet) * Complex::new(hubbard_volume, R::ZERO)));
         }
-        let system = DMatrix::<C64>::identity(rest, rest) - &kernel * chi_rest;
+        let system = DMatrix::<Complex<R>>::identity(rest, rest) - &kernel * chi_rest;
         let wings = &kernel * chi_rb;
         let solved = system
             .lu()
@@ -1499,8 +1659,8 @@ fn macroscopic(
         let head_corr = chi.view((0, 3), (3, rest)) * solved;
         bar += head_corr;
     }
-    if alpha != 0. {
-        let system = nalgebra::Matrix3::<C64>::identity()
+    if alpha != R::ZERO {
+        let system = nalgebra::Matrix3::<Complex<R>>::identity()
             + nalgebra::Matrix3::from_fn(|a, b| bar[(a, b)] * alpha);
         let solved = system
             .try_inverse()
@@ -1508,14 +1668,12 @@ fn macroscopic(
             * nalgebra::Matrix3::from_fn(|a, b| bar[(a, b)]);
         bar = DMatrix::from_fn(3, 3, |a, b| solved[(a, b)]);
     }
-    let out: [[C64; 3]; 3] = std::array::from_fn(|a| {
-        std::array::from_fn(|b| C64::new(f64::from(a == b), 0.) - bar[(a, b)] * (4. * PI))
+    let out: [[Complex<R>; 3]; 3] = std::array::from_fn(|a| {
+        std::array::from_fn(|b| {
+            Complex::new(one(a == b), R::ZERO) - bar[(a, b)] * R::constant(4. * PI)
+        })
     });
-    if out
-        .iter()
-        .flatten()
-        .any(|v| !v.re.is_finite() || !v.im.is_finite())
-    {
+    if out.iter().flatten().any(|v| !finite(*v)) {
         return Err(invalid("the dielectric tensor is not finite"));
     }
     Ok(out)
@@ -1523,25 +1681,26 @@ fn macroscopic(
 
 /// Spin-resolved macroscopic dielectric tensor `eps^{ab}(z)` for collinear `spins=2` with
 /// `Kernel::Adiabatic` (solving the coupled `2*nb + mu` spin-channel Dyson equation).
-fn macroscopic_spin(
-    chi_spin: &[DMatrix<C64>; 2],
-    coulomb: &[f64],
-    fxc_ss: &[[DMatrix<C64>; 2]; 2],
-    alpha: f64,
+fn macroscopic_spin<R: Real>(
+    chi_spin: &[DMatrix<Complex<R>>; 2],
+    coulomb: &[R],
+    fxc_ss: &[[DMatrix<Complex<R>>; 2]; 2],
+    alpha: R,
     hubbard: Option<&OpticalKernel>,
-    hubbard_volume: f64,
-) -> Result<[[C64; 3]; 3]> {
+    hubbard_volume: R,
+) -> Result<[[Complex<R>; 3]; 3]> {
     let nb = coulomb.len();
     let mu = hubbard.map_or(0, |h| h.size);
-    let shrink = (1. - alpha / (4. * PI)).sqrt();
-    let coulomb: Vec<f64> = coulomb.iter().map(|c| c * shrink).collect();
+    let shrink = (R::ONE - alpha / R::constant(4. * PI)).root();
+    let coulomb: Vec<R> = coulomb.iter().map(|c| *c * shrink).collect();
+    let one = |on: bool| if on { R::ONE } else { R::ZERO };
     let mut bar =
         (chi_spin[0].view((0, 0), (3, 3)) + chi_spin[1].view((0, 0), (3, 3))).into_owned();
     let rest = 2 * nb + mu;
     if rest > 0 {
-        let mut chi_rest = DMatrix::<C64>::zeros(rest, rest);
-        let mut chi_rb = DMatrix::<C64>::zeros(rest, 3);
-        let mut chi_hr = DMatrix::<C64>::zeros(3, rest);
+        let mut chi_rest = DMatrix::<Complex<R>>::zeros(rest, rest);
+        let mut chi_rb = DMatrix::<Complex<R>>::zeros(rest, 3);
+        let mut chi_hr = DMatrix::<Complex<R>>::zeros(3, rest);
         for s in 0..2 {
             let off = s * nb;
             chi_rest
@@ -1575,30 +1734,30 @@ fn macroscopic_spin(
                     .copy_from(&chi_spin[s].view((3 + nb, 3), (mu, nb)));
             }
         }
-        let mut kernel = DMatrix::<C64>::zeros(rest, rest);
+        let mut kernel = DMatrix::<Complex<R>>::zeros(rest, rest);
         for s in 0..2 {
             for sp in 0..2 {
                 let mut block = kernel.view_mut((s * nb, sp * nb), (nb, nb));
                 block += &fxc_ss[s][sp];
                 for g in 0..nb {
-                    block[(g, g)] += C64::new(coulomb[g] * coulomb[g], 0.);
+                    block[(g, g)] += Complex::new(coulomb[g] * coulomb[g], R::ZERO);
                 }
             }
         }
         if let Some(hk) = hubbard.filter(|_| mu > 0) {
             kernel
                 .view_mut((2 * nb, 2 * nb), (mu, mu))
-                .copy_from(&(&hk.singlet * C64::new(hubbard_volume, 0.)));
+                .copy_from(&(rounded::<R>(&hk.singlet) * Complex::new(hubbard_volume, R::ZERO)));
         }
-        let system = DMatrix::<C64>::identity(rest, rest) - &kernel * chi_rest;
+        let system = DMatrix::<Complex<R>>::identity(rest, rest) - &kernel * chi_rest;
         let wings = &kernel * chi_rb;
         let solved = system.lu().solve(&wings).ok_or_else(|| {
             invalid("the spin-resolved local-field dielectric matrix is singular")
         })?;
         bar += chi_hr * solved;
     }
-    if alpha != 0. {
-        let system = nalgebra::Matrix3::<C64>::identity()
+    if alpha != R::ZERO {
+        let system = nalgebra::Matrix3::<Complex<R>>::identity()
             + nalgebra::Matrix3::from_fn(|a, b| bar[(a, b)] * alpha);
         let solved = system
             .try_inverse()
@@ -1606,14 +1765,12 @@ fn macroscopic_spin(
             * nalgebra::Matrix3::from_fn(|a, b| bar[(a, b)]);
         bar = DMatrix::from_fn(3, 3, |a, b| solved[(a, b)]);
     }
-    let out: [[C64; 3]; 3] = std::array::from_fn(|a| {
-        std::array::from_fn(|b| C64::new(f64::from(a == b), 0.) - bar[(a, b)] * (4. * PI))
+    let out: [[Complex<R>; 3]; 3] = std::array::from_fn(|a| {
+        std::array::from_fn(|b| {
+            Complex::new(one(a == b), R::ZERO) - bar[(a, b)] * R::constant(4. * PI)
+        })
     });
-    if out
-        .iter()
-        .flatten()
-        .any(|v| !v.re.is_finite() || !v.im.is_finite())
-    {
+    if out.iter().flatten().any(|v| !finite(*v)) {
         return Err(invalid("the dielectric tensor is not finite"));
     }
     Ok(out)
@@ -1621,14 +1778,18 @@ fn macroscopic_spin(
 
 /// Reciprocal-space adiabatic exchange-correlation kernel `f_xc(G, G')` on the local-field
 /// vectors `body` (with Cartesian `vectors`), supporting `spins=1`, `spins=2`, and meta-GGAs.
-pub(super) fn adiabatic_kernel(
-    crystal: &super::super::Crystal,
-    state: &super::super::PeriodicResult,
+pub(super) fn adiabatic_kernel<R: PeriodicReal>(
+    crystal: &super::super::Crystal<R>,
+    state: &super::super::PeriodicResult<R>,
     body: &[[i64; 3]],
-    vectors: &[[f64; 3]],
-) -> Result<AdiabaticKernel> {
-    use super::super::solver::{reciprocal, GridFft, Spectral};
-    use mandacaru_models::{grid_xc, xc};
+    vectors: &[[R; 3]],
+) -> Result<AdiabaticKernel<R>>
+where
+    Complex<R>: Scalar,
+{
+    use super::super::solver::{reciprocal_in, SpectralIn};
+    use mandacaru_math::fft::Fft3;
+    use mandacaru_models::grid_xc;
 
     let ctx = &crystal.context;
     let definition = mandacaru_models::functional(&crystal.functional)?;
@@ -1643,30 +1804,33 @@ pub(super) fn adiabatic_kernel(
             "the converged density does not match the crystal grid",
         ));
     }
+    let (zero, half, two) = (R::ZERO, R::constant(0.5), R::constant(2.));
+    // A density or kinetic density is never taken below zero.
+    let floor = |x: R| if x > zero { x } else { zero };
 
-    let mut densities = ctx.allocate::<f64>(2 * n)?;
+    let mut densities = ctx.allocate::<R>(2 * n)?;
     let core = crystal.core.as_slice();
     if crystal.spins == 1 {
         for k in 0..n {
-            let half = (0.5 * rho[k] + 0.5 * core[k]).max(0.);
-            densities.as_mut_slice()[k] = half;
-            densities.as_mut_slice()[n + k] = half;
+            let share = floor(half * rho[k] + half * core[k]);
+            densities.as_mut_slice()[k] = share;
+            densities.as_mut_slice()[n + k] = share;
         }
     } else {
         for k in 0..n {
-            densities.as_mut_slice()[k] = (rho[k] + 0.5 * core[k]).max(0.);
-            densities.as_mut_slice()[n + k] = (rho[n + k] + 0.5 * core[k]).max(0.);
+            densities.as_mut_slice()[k] = floor(rho[k] + half * core[k]);
+            densities.as_mut_slice()[n + k] = floor(rho[n + k] + half * core[k]);
         }
     }
 
     let tau_buf = state.kinetic_density.as_ref().map(|t| t.as_slice());
     let core_tau = crystal.core_tau.as_ref().map(|t| t.as_slice());
 
-    let mut fft = GridFft::for_crystal(crystal)?;
+    let mut fft = Fft3::<R>::new(ctx, shape)?;
     let gradients = if gradient {
-        let mut g = ctx.allocate::<f64>(6 * n)?;
+        let mut g = ctx.allocate::<R>(6 * n)?;
         grid_xc::field_gradients(
-            &mut Spectral::new(crystal, fft.as_ref())?,
+            &mut SpectralIn::new(crystal, &mut fft)?,
             densities.as_slice(),
             2,
             n,
@@ -1677,77 +1841,44 @@ pub(super) fn adiabatic_kernel(
         None
     };
 
-    let mut f_rr_ss = [[vec![0.; n], vec![0.; n]], [vec![0.; n], vec![0.; n]]];
-    let mut f_rg_ss = gradient.then(|| {
-        [
-            [
-                [vec![0.; n], vec![0.; n], vec![0.; n]],
-                [vec![0.; n], vec![0.; n], vec![0.; n]],
-            ],
-            [
-                [vec![0.; n], vec![0.; n], vec![0.; n]],
-                [vec![0.; n], vec![0.; n], vec![0.; n]],
-            ],
-        ]
-    });
+    let mut f_rr_ss = [
+        [vec![zero; n], vec![zero; n]],
+        [vec![zero; n], vec![zero; n]],
+    ];
+    let axes3 = || [vec![zero; n], vec![zero; n], vec![zero; n]];
+    let mut f_rg_ss = gradient.then(|| [[axes3(), axes3()], [axes3(), axes3()]]);
     let mut f_gg_ss = gradient.then(|| {
-        [
-            [
-                [
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                ],
-                [
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                ],
-            ],
-            [
-                [
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                ],
-                [
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                    [vec![0.; n], vec![0.; n], vec![0.; n]],
-                ],
-            ],
-        ]
+        let pair = || [axes3(), axes3(), axes3()];
+        [[pair(), pair()], [pair(), pair()]]
     });
 
     let dens = densities.as_slice();
     for k in 0..n {
         let (up, dn) = (dens[k], dens[n + k]);
-        if up + dn <= grid_xc::WEIGHT_CUTOFF {
+        if up + dn <= R::WEIGHT_CUTOFF {
             continue;
         }
         let s = match gradients.as_ref() {
             Some(g) => grid_xc::contractions(g.as_slice(), n, k),
-            None => [0.; 3],
+            None => [zero; 3],
         };
-        let (first, second): ([f64; 5], [[f64; 5]; 5]) = if definition.requires_tau {
-            let ct = core_tau.map_or(0.0, |c| c[k]);
+        let (first, second): ([R; 5], [[R; 5]; 5]) = if definition.requires_tau {
+            let ct = core_tau.map_or(zero, |c| c[k]);
             let (tau_up, tau_dn) = match tau_buf {
                 Some(t) if crystal.spins == 1 => {
-                    let half = (0.5 * t[k] + 0.5 * ct).max(0.);
-                    (half, half)
+                    let share = floor(half * t[k] + half * ct);
+                    (share, share)
                 }
-                Some(t) => ((t[k] + 0.5 * ct).max(0.), (t[n + k] + 0.5 * ct).max(0.)),
-                None => (0., 0.),
+                Some(t) => (floor(t[k] + half * ct), floor(t[n + k] + half * ct)),
+                None => (zero, zero),
             };
-            let (_, f7, s7) = xc::point_hessian_meta_relativistic(
-                [up, dn, s[0], s[1], s[2], tau_up, tau_dn],
-                relativistic,
-            )?;
+            let (_, f7, s7) =
+                R::point_hessian_meta([up, dn, s[0], s[1], s[2], tau_up, tau_dn], relativistic)?;
             let f5 = std::array::from_fn(|i| f7[i]);
             let s5 = std::array::from_fn(|i| std::array::from_fn(|j| s7[i][j]));
             (f5, s5)
         } else {
-            let (_, f5, s5) = xc::point_hessian(
+            let (_, f5, s5) = R::point_hessian(
                 definition.semilocal,
                 [up, dn, s[0], s[1], s[2]],
                 relativistic,
@@ -1769,29 +1900,30 @@ pub(super) fn adiabatic_kernel(
             // ds_m / d(grad_rho_spin):
             // spin 0 (up): m=2 -> 2 grad_up, m=3 -> grad_dn, m=4 -> 0
             // spin 1 (dn): m=2 -> 0,         m=3 -> grad_up, m=4 -> 2 grad_dn
-            let ds_dgrad = |spin: usize, m: usize, axis: usize| -> f64 {
+            let ds_dgrad = |spin: usize, m: usize, axis: usize| -> R {
                 match (spin, m) {
-                    (0, 2) => 2. * grad_up[axis],
+                    (0, 2) => two * grad_up[axis],
                     (0, 3) => grad_dn[axis],
                     (1, 3) => grad_up[axis],
-                    (1, 4) => 2. * grad_dn[axis],
-                    _ => 0.,
+                    (1, 4) => two * grad_dn[axis],
+                    _ => zero,
                 }
             };
             for sa in 0..2 {
                 for sb in 0..2 {
                     for axis in 0..3 {
-                        frg[sa][sb][axis][k] =
-                            (2..5).map(|m| second[sa][m] * ds_dgrad(sb, m, axis)).sum();
+                        frg[sa][sb][axis][k] = (2..5)
+                            .map(|m| second[sa][m] * ds_dgrad(sb, m, axis))
+                            .sum::<R>();
                     }
                     let diag = match (sa, sb) {
-                        (0, 0) => 2. * first[2],
+                        (0, 0) => two * first[2],
                         (0, 1) | (1, 0) => first[3],
-                        _ => 2. * first[4],
+                        _ => two * first[4],
                     };
                     for a in 0..3 {
                         for b in a..3 {
-                            let mut val = if a == b { diag } else { 0. };
+                            let mut val = if a == b { diag } else { zero };
                             for m in 2..5 {
                                 for l in 2..5 {
                                     val += second[m][l] * ds_dgrad(sa, m, a) * ds_dgrad(sb, l, b);
@@ -1806,17 +1938,17 @@ pub(super) fn adiabatic_kernel(
         }
     }
 
-    let inv_vol = 1. / volume;
-    let to_rec = |field: &[f64], fft: &mut GridFft| -> Result<Vec<C64>> {
-        let buf = reciprocal(crystal, fft, field)?;
+    let inv_vol = R::constant(1. / volume);
+    let to_rec = |field: &[R], fft: &mut Fft3<R>| -> Result<Vec<Complex<R>>> {
+        let buf = reciprocal_in(crystal, fft, field)?;
         Ok(buf.as_slice().iter().map(|v| *v * inv_vol).collect())
     };
     let nb = body.len();
-    let assemble = |f_rr: &[f64],
-                    f_rg: Option<&[Vec<f64>; 3]>,
-                    f_gg: Option<&[[Vec<f64>; 3]; 3]>,
-                    fft: &mut GridFft|
-     -> Result<DMatrix<C64>> {
+    let assemble = |f_rr: &[R],
+                    f_rg: Option<&[Vec<R>; 3]>,
+                    f_gg: Option<&[[Vec<R>; 3]; 3]>,
+                    fft: &mut Fft3<R>|
+     -> Result<DMatrix<Complex<R>>> {
         let f_rr_g = to_rec(f_rr, fft)?;
         let f_rg_g = match f_rg {
             Some(frg) => Some([
@@ -1849,7 +1981,7 @@ pub(super) fn adiabatic_kernel(
                 _ => 5,
             }
         };
-        let mut fxc = DMatrix::<C64>::zeros(nb, nb);
+        let mut fxc = DMatrix::<Complex<R>>::zeros(nb, nb);
         for g in 0..nb {
             for h in 0..nb {
                 let i0 = (body[g][0] - body[h][0]).rem_euclid(shape[0] as i64) as usize;
@@ -1861,11 +1993,11 @@ pub(super) fn adiabatic_kernel(
                     let gv = vectors[g];
                     let hv = vectors[h];
                     for a in 0..3 {
-                        val += C64::new(0., hv[a] - gv[a]) * frg[a][idx];
+                        val += Complex::new(zero, hv[a] - gv[a]) * frg[a][idx];
                     }
                     for a in 0..3 {
                         for b in 0..3 {
-                            val += C64::new(gv[a] * hv[b], 0.) * fgg[sym_idx(a, b)][idx];
+                            val += Complex::new(gv[a] * hv[b], zero) * fgg[sym_idx(a, b)][idx];
                         }
                     }
                 }
@@ -1876,18 +2008,20 @@ pub(super) fn adiabatic_kernel(
     };
 
     if crystal.spins == 1 {
-        let mut f_rr = vec![0.; n];
+        let quarter = R::constant(0.25);
+        let mut f_rr = vec![zero; n];
         for k in 0..n {
-            f_rr[k] = 0.25 * (f_rr_ss[0][0][k] + 2. * f_rr_ss[0][1][k] + f_rr_ss[1][1][k]);
+            f_rr[k] = quarter * (f_rr_ss[0][0][k] + two * f_rr_ss[0][1][k] + f_rr_ss[1][1][k]);
         }
         let f_rg = f_rg_ss.as_ref().map(|ss| {
             std::array::from_fn(|axis| {
                 (0..n)
                     .map(|k| {
-                        0.25 * (ss[0][0][axis][k]
-                            + ss[0][1][axis][k]
-                            + ss[1][0][axis][k]
-                            + ss[1][1][axis][k])
+                        quarter
+                            * (ss[0][0][axis][k]
+                                + ss[0][1][axis][k]
+                                + ss[1][0][axis][k]
+                                + ss[1][1][axis][k])
                     })
                     .collect()
             })
@@ -1897,10 +2031,11 @@ pub(super) fn adiabatic_kernel(
                 std::array::from_fn(|b| {
                     (0..n)
                         .map(|k| {
-                            0.25 * (ss[0][0][a][b][k]
-                                + ss[0][1][a][b][k]
-                                + ss[1][0][a][b][k]
-                                + ss[1][1][a][b][k])
+                            quarter
+                                * (ss[0][0][a][b][k]
+                                    + ss[0][1][a][b][k]
+                                    + ss[1][0][a][b][k]
+                                    + ss[1][1][a][b][k])
                         })
                         .collect()
                 })

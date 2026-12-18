@@ -131,3 +131,24 @@ class TestThePawOrbitalRows:
                                        polarization_method=method)
         count = {(row[1], row[2]): row[4] for row in rows}
         assert count == {(2, 0): 0, (2, 1): 1}
+
+
+class TestTheDatasetFunctional:
+    """``dataset_xc`` names whose one-center exchange-correlation ran: the record's own, or a
+    meta-GGA's evaluated by the engine on a record generated with another functional."""
+
+    @staticmethod
+    def fields(method, xc):
+        species = {"H": SimpleNamespace(xc="pbe", source="/library/pbe-sr/H.parquet")}
+        out = {}
+        report._dataset_fields(SimpleNamespace(method=method, xc=xc), species, out)
+        return out
+
+    def test_a_meta_gga_names_its_own_one_center_term_on_a_pbe_record(self):
+        text = self.fields("dft", "r2scan")["dataset_xc"]
+        assert text.startswith("PBE") and "evaluated for r2scan" in text
+
+    @pytest.mark.parametrize("method, xc", [("dft", "pbe"), ("dft", "hse06"), ("rhf", None)])
+    def test_every_other_calculation_reads_the_record_as_stored(self, method, xc):
+        text = self.fields(method, xc)["dataset_xc"]
+        assert "evaluated for" not in text

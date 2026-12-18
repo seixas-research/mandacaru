@@ -15,6 +15,7 @@ mod hubbard;
 mod projections;
 mod radial;
 mod screened;
+mod sphere_remainders;
 mod spheres;
 mod spinor_screened;
 
@@ -24,6 +25,11 @@ pub use hubbard::{
 };
 pub use radial::{core_slope, local_slope, long_range_slope, multipole_gradient, potential_slope};
 pub use screened::HybridResponse;
+pub(crate) use sphere_remainders::{
+    derivative_samples as sphere_samples, operator_force as sphere_operator_force,
+    spinor_force as sphere_spinor_force, spinor_operator_force_at as sphere_spinor_operator_force,
+    Operators as SphereOperators,
+};
 pub use spinor_screened::{pseudo_index, SpinorExchange};
 
 use super::Setup;
@@ -74,6 +80,8 @@ pub struct Response<'a, R: MolecularReal = f64> {
     /// (Hartree-Fock only; a spinor state contracts its own).
     pair_exchange: bool,
     unrestricted: bool,
+    /// The functional of a Kohn-Sham state (the spheres' exact xc is the one of this functional).
+    functional: Option<&'a str>,
     channels: Vec<Channel<'a, R>>,
     projected: Vec<Vec<DVector<R>>>,
     moments: Moments<R>,
@@ -90,6 +98,7 @@ impl Setup {
         hf: bool,
         unrestricted: bool,
         pair_exchange: bool,
+        functional: Option<&'a str>,
     ) -> Result<Response<'a, R>> {
         let pair_exchange = hf && pair_exchange;
         if hf
@@ -140,6 +149,7 @@ impl Setup {
             hf,
             pair_exchange,
             unrestricted,
+            functional,
             channels,
             projected,
             moments,
@@ -271,6 +281,23 @@ impl<R: MolecularReal> Response<'_, R> {
             )? {
                 out.push(Contribution {
                     name: "hubbard/projection",
+                    gradient: grad,
+                });
+            }
+        }
+        // The sphere remainders are the collinear Kohn-Sham ones (`include_hubbard` is the
+        // collinear path's flag: a spinor state has its own terms).
+        if let (true, false, Some(functional)) = (include_hubbard, self.hf, self.functional) {
+            if let Some(grad) = sphere_remainders::projection_force(
+                setup,
+                integrals,
+                self.occupied,
+                &self.projected,
+                &samples,
+                (self.unrestricted, functional),
+            )? {
+                out.push(Contribution {
+                    name: "sphere_remainders/projection",
                     gradient: grad,
                 });
             }

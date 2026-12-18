@@ -35,6 +35,7 @@ pub mod energies;
 mod finish;
 pub mod ionic_tail;
 pub mod ranking;
+pub mod rebasis;
 pub mod recipe;
 pub mod reference;
 pub mod request;
@@ -44,6 +45,7 @@ pub mod spin_orbit;
 pub mod spin_orbit_scale;
 pub mod tables_cutoffs;
 pub mod tables_elements;
+pub mod tables_hardness;
 pub mod tables_repairs;
 pub mod tables_upaw;
 pub mod tau;
@@ -129,7 +131,7 @@ pub fn generate_with_atom(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result
 
     let extra_l = extra_channels(recipe, &shells);
     let table = cutoff_table(atom, recipe, &shells)?;
-    let pseudized = pseudize_channels(ctx, recipe, atom, &shells, &table, extra_l)?;
+    let mut pseudized = pseudize_channels(ctx, recipe, atom, &shells, &table, extra_l)?;
     let radii = pseudized.channels.values().map(|c| c.r_cut);
     // The local potential follows the largest cutoff: a compact channel's projector reaches out
     // to the local radius instead.
@@ -139,7 +141,9 @@ pub fn generate_with_atom(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result
             recipe.local_factor * radii.clone().fold(f64::NEG_INFINITY, f64::max)
         }),
     );
-    let r_g = radii.fold(f64::INFINITY, f64::min);
+    let r_g = recipe
+        .compensation_radius
+        .unwrap_or_else(|| radii.fold(f64::INFINITY, f64::min));
     let r_core = recipe.core_radius.unwrap_or(r_g);
     let v_loc = screened_local_potential(ctx, recipe, atom, r_local)?;
 
@@ -167,6 +171,22 @@ pub fn generate_with_atom(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result
                 true,
             )?,
         );
+    }
+    if let Some(scale) = recipe.rebasis {
+        // The scattering references take an orthonormal basis of their span: the all-electron
+        // waves move with the smooth ones, the occupied references stay as they are.
+        for (&l, reference) in pseudized.channels.iter_mut() {
+            let channel = channels
+                .remove(&l)
+                .ok_or_else(|| crate::invalid(format!("no assembled channel for l={l}")))?;
+            let t = rebasis::orthonormalize_scattering(
+                &channel.smooth_gram,
+                reference.states.len(),
+                scale,
+            )?;
+            reference.waves = rebasis::combine_rows(&t, &reference.waves, n);
+            channels.insert(l, channel.rebased(ctx, &t)?);
+        }
     }
     let mut dataset = finish(
         ctx,

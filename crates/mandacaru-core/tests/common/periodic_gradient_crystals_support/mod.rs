@@ -312,6 +312,7 @@ pub fn inputs<'a>(data: &'a Data, cores: &'a [Option<Core<'a>>]) -> Inputs<'a> {
         potentials: &data.potentials,
         cores,
         dense_cutoff: COMPENSATION_CUTOFF,
+        truncation: None,
     }
 }
 

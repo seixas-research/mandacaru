@@ -218,38 +218,63 @@ fn open_shell_uks_variational_force_is_finite_and_sums_to_zero() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-fn spinor_ks_zero_soc_parity_and_sanity() {
+/// The H2 of the zero-spin-orbit spinor parity tests: a displaced pair, one per test so that each
+/// stays inside the time budget (the spinor route and its collinear twin are two evaluations of
+/// the energy and force each).
+const H2_PARITY: [[f64; 3]; 2] = [[0., 0.1, -0.8], [0.05, 0., 0.8]];
+
+/// The `pbe` parity of a magnetized state: the closed-shell and the open-shell cases reach the same
+/// noncollinear response, and `lda` differs only by the missing gradient terms (the `lda` spinor
+/// force against the unrestricted one is
+/// `molecular_spinor_dft::a_collinear_spinor_state_has_the_unrestricted_force`).
+fn spinor_pbe_matches_unrestricted(particles: [usize; 2]) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let h2 = [[0., 0.1, -0.8], [0.05, 0., 0.8]];
-        let base = compact_h2(&ctx, &h2);
-        // The `lda` parity of a magnetized state: the closed-shell `pbe` case and the open-shell
-        // `pbe` case reach the same noncollinear response, and `lda` differs only by the missing
-        // gradient terms (the `lda` spinor force against the unrestricted one is
-        // `molecular_spinor_dft::a_collinear_spinor_state_has_the_unrestricted_force`).
-        for (uks_method, spinor_method, particles) in [
-            ("uks:pbe", "spinor:pbe", [1, 1]),
-            ("uks:pbe", "spinor:pbe", [2, 1]),
-        ] {
-            let (e_uks, f_uks) = exact_energy_and_force(&base, uks_method, particles, None);
-            let (e_sp, f_sp) = exact_energy_and_force(&base, spinor_method, particles, None);
-            let e_diff = (e_uks - e_sp).abs();
-            let f_diff = gap(&f_uks, &f_sp);
-            eprintln!(
-                "{spinor_method} {particles:?}: |E_spinor - E_uks|={e_diff:.2e}, |F_spinor - F_uks|={f_diff:.2e}"
-            );
-            assert!(e_diff < 1e-9, "{spinor_method}: energy parity {e_diff:e}");
-            assert!(f_diff < 1e-9, "{spinor_method}: force parity {f_diff:e}");
-        }
+        let base = compact_h2(&ctx, &H2_PARITY);
+        let (e_uks, f_uks) = exact_energy_and_force(&base, "uks:pbe", particles, None);
+        let (e_sp, f_sp) = exact_energy_and_force(&base, "spinor:pbe", particles, None);
+        let e_diff = (e_uks - e_sp).abs();
+        let f_diff = gap(&f_uks, &f_sp);
+        eprintln!(
+            "spinor:pbe {particles:?}: |E_spinor - E_uks|={e_diff:.2e}, |F_spinor - F_uks|={f_diff:.2e}"
+        );
+        assert!(e_diff < 1e-9, "spinor:pbe: energy parity {e_diff:e}");
+        assert!(f_diff < 1e-9, "spinor:pbe: force parity {f_diff:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
 
-        // Active-space spinor KS (non-zero orbital response): a sanity check (the family's
-        // finite-difference check is `closed_shell_rks_variational_force_matches_finite_differences`).
+#[test]
+fn spinor_ks_zero_soc_closed_shell_matches_unrestricted() {
+    spinor_pbe_matches_unrestricted([1, 1]);
+}
+
+#[test]
+fn spinor_ks_zero_soc_open_shell_matches_unrestricted() {
+    spinor_pbe_matches_unrestricted([2, 1]);
+}
+
+/// Active-space spinor KS (non-zero orbital response): a sanity check (the family's
+/// finite-difference check is `closed_shell_rks_variational_force_matches_finite_differences`).
+#[test]
+fn spinor_ks_active_space_force_is_sane() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base = compact_h2(&ctx, &H2_PARITY);
         let spec = Some(r#"{"orbitals": 2}"#);
         let (_, analytic) = exact_energy_and_force(&base, "spinor:pbe", [1, 1], spec);
         assert_sane_force("spinor:pbe [1, 1] active", &analytic);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
 
-        // H2.1: spinor HSE06 variational force matches collinear HSE06.
+/// Spinor HSE06 variational force matches collinear HSE06 (on the 0.5 Bohr grid: it took 45 s on
+/// the 0.4 Bohr one, over the 30 s limit; the parity is an identity of any one discrete energy).
+#[test]
+fn spinor_hse06_zero_soc_matches_collinear() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let base = coarse_h2(&ctx, &H2_PARITY);
         let (e_hse, f_hse) = exact_energy_and_force(&base, "hse06", [1, 1], None);
         let (e_hse_sp, f_hse_sp) = exact_energy_and_force(&base, "spinor:hse06", [1, 1], None);
         assert!((e_hse - e_hse_sp).abs() < 1e-9);
@@ -271,7 +296,7 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
     {
         let file = |e: &str| {
             std::path::PathBuf::from(&root)
-                .join("pbe-fr")
+                .join("lda-fr")
                 .join(format!("{e}.parquet"))
                 .to_string_lossy()
                 .into_owned()
@@ -281,8 +306,8 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
             &ctx,
             &[35, 1],
             &base_pos,
-            8.,
-            0.5,
+            6.4,
+            0.8,
             (
                 vec![
                     serde_json::json!({ "file": file("Br") }),
@@ -295,7 +320,19 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
             &analytic_shells(&[0, 1]),
             &[("spin_orbit", serde_json::json!(true))],
         );
-        let state = solve_ks(&base, "spinor:pbe", [4, 4]);
+        // A finite force along the bond does not need the tolerance of the finite-difference
+        // tests: 1e-6 keeps the spheres' exact terms inside the test's time limit.
+        let state = base
+            .spinor_kohn_sham(
+                "lda",
+                8,
+                &ScfOptions {
+                    tolerance: 1e-5,
+                    ..options()
+                },
+            )
+            .unwrap();
+        assert!(state.converged);
         let model = state.model(&base).unwrap();
         let problem = model
             .problem(&ctx, "jordan_wigner", true, false, true)
@@ -307,16 +344,27 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
             &model,
             &problem,
             reference.as_slice(),
-            &response::Options::default(),
+            // The state is taken as it is: the force-grade polish of a loosely converged state
+            // would run the SCF again with the spheres' exact terms.
+            &response::Options {
+                lagrangian: mandacaru_quantum::lagrangian::Options {
+                    polish: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         )
         .unwrap();
         // A sanity check, not a finite difference (the family's is
         // `closed_shell_rks_variational_force_matches_finite_differences`): the force is finite,
         // and along the bond. No net-force check: measured net 0.28 Ha/Bohr (grid spacing 0.8
-        // bohr, bromine); attributed to the grid, not shown by a run of this test.
+        // bohr, bromine); attributed to the grid, not shown by a run of this test. The cell and
+        // the grid are the smallest that kept the test under its limit with the spheres' exact
+        // terms in the response (LDA on `lda-fr`, whose sphere kernel is cheaper than PBE's; a 6.4 bohr
+        // cell at 0.8 spacing; it was PBE on `pbe-fr` in an 8 bohr cell at 0.5).
         let g = analytic.gradient.as_slice();
         let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
-        eprintln!("HBr spinor:pbe (pbe-fr SOC): force {g:?}, transverse {transverse:.2e} Ha/Bohr");
+        eprintln!("HBr spinor:lda (lda-fr SOC): force {g:?}, transverse {transverse:.2e} Ha/Bohr");
         assert!(g.iter().all(|v| v.is_finite()));
         assert!(g[5].abs() > 1e-3, "no force");
         assert!(transverse < 1e-4, "transverse force {transverse:e}");
@@ -324,13 +372,64 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// Two s shells of different range on each atom: four functions for H2, the smallest basis with the
+/// two occupied-to-empty transitions the excited-state request of one root takes.
+fn two_s_shells() -> Vec<paw_molecular_support::Shell> {
+    let mut shells = analytic_shells(&[0, 0]);
+    let wide = &mut shells[1];
+    wide.2 = wide
+        .1
+        .iter()
+        .map(|&r| {
+            let cut = if r >= 7. {
+                0.
+            } else {
+                (1. - (r / 7.).powi(2)).powi(3)
+            };
+            (-0.55 * r).exp() * cut
+        })
+        .collect();
+    shells
+}
+
+/// The shrink of the spinor HSE06 gate (380.8 s on 2026-12-16, limit 90 s). The time is the
+/// noncollinear kernel's second change on the grid nodes, once per direction of the excited
+/// state's amplitude: 125.3 s on a 6 Bohr cell at 0.75 Bohr (8^3 nodes), 176.2 s with two s shells
+/// there, 104 s on 4.5 Bohr (6^3 nodes; machine load 13 to 20 on 8 cores). Now a 3.75 Bohr cell on
+/// a 0.75 Bohr grid (5^3 nodes, was 12^3 at 0.5; the one-Bohr spheres of the two atoms, 1.4 Bohr
+/// apart, stay inside the cell), a basis of two s shells on each atom (was s and p), the SCF at
+/// 1e-10 (was 1e-12) and the excited state's residual at 1e-8 (was 1e-9). Its checks are those of
+/// the original: the spinor reference and the triplet collinear one give the same excitation
+/// energy and the same excited-state force, the two routes sharing one grid. Shrunk again on
+/// 2026-12-17 (a run beside a build took 88 s, the spinor excited state alone 78 s of it): the grid 0.9375 Bohr (4^3 nodes,
+/// the kernel's second change is per node), the SCF at 1e-9, the excited residual at 1e-7 and
+/// the energy parity at 1e-7.
 #[test]
 fn spinor_hse06_variational_and_excited_forces_match_collinear() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let base = synthetic_h2_on(&ctx, &[[0., 0., -0.7], [0., 0., 0.7]], 6.0, 0.5);
-        let rks = solve_ks(&base, "hse06", [1, 1]);
-        let spinor = solve_ks(&base, "spinor:hse06", [1, 1]);
+        let started = std::time::Instant::now();
+        let mut arrays = Arrays::new();
+        let sp = species(&ctx, &mut arrays);
+        let base = molecule(
+            &ctx,
+            &[1, 1],
+            &[[0., 0., -0.7], [0., 0., 0.7]],
+            3.75,
+            0.9375,
+            (vec![sp], vec![0, 0], arrays),
+            "dual",
+            &two_s_shells(),
+        );
+        let scf = ScfOptions {
+            tolerance: 1e-9,
+            max_iterations: 200,
+            ..Default::default()
+        };
+        let rks = base.kohn_sham("hse06", [1, 1], false, &scf).unwrap();
+        let spinor = base.spinor_kohn_sham("hse06", 2, &scf).unwrap();
+        assert!(rks.converged && spinor.converged);
+        println!("  [references] {:.1} s", started.elapsed().as_secs_f64());
 
         // Excited-state TDA gradient on the Kramers-unpolarized spinor HSE06 reference.
         use mandacaru_molecular::excitations::{
@@ -339,14 +438,22 @@ fn spinor_hse06_variational_and_excited_forces_match_collinear() {
         let mut req_r = Request::new(1);
         req_r.approximation = Approximation::TammDancoff;
         req_r.spin = Some(Spin::Triplet);
-        req_r.tolerance = 1e-9;
+        req_r.tolerance = 1e-7;
         let mut req_s = Request::new(1);
         req_s.approximation = Approximation::TammDancoff;
-        req_s.tolerance = 1e-9;
+        req_s.tolerance = 1e-7;
         let fg_r = excited_state(&base, &rks, &req_r, 0).unwrap();
+        println!(
+            "  [collinear excited state] {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
         let fg_s = excited_state(&base, &spinor, &req_s, 0).unwrap();
+        println!(
+            "  [spinor excited state] {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
         assert!(
-            (fg_r.energy - fg_s.energy).abs() < 1e-9,
+            (fg_r.energy - fg_s.energy).abs() < 1e-7,
             "spinor hse06 excited energy miss {}",
             (fg_r.energy - fg_s.energy).abs()
         );

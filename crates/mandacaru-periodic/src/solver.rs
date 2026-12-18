@@ -135,6 +135,45 @@ impl Iteration {
             && self.exchange_residual.is_none_or(|r| r < options.tolerance)
     }
 }
+/// Whether a float32 iteration has reached the floor of its arithmetic: the residuals of its
+/// last [`FLOOR_WINDOW`] iterations all stay within [`FLOOR_FACTOR`] times the (already raised)
+/// tolerances, the energy changes within the energy tolerance, and the least residual of the
+/// window is no lower than half that of the window before: the density the arithmetic gives out
+/// no longer follows the density that goes in (the eigenvectors of a Hamiltonian of a wide
+/// spectrum over a small gap carry a rounding error of about `epsilon * width / gap`, which no
+/// mixing removes). The iteration is then as converged as float32 can make it; float64 has no
+/// such rule and keeps the tolerances it was given.
+fn at_arithmetic_floor(history: &[Iteration], stopping: &Options) -> bool {
+    let n = history.len();
+    if n < 3 * FLOOR_WINDOW {
+        return false;
+    }
+    let (recent, before) = (
+        &history[n - FLOOR_WINDOW..],
+        &history[n - 2 * FLOOR_WINDOW..n - FLOOR_WINDOW],
+    );
+    let bound = FLOOR_FACTOR * stopping.density_tolerance;
+    let most = |w: &[Iteration], f: fn(&Iteration) -> f64| w.iter().map(f).fold(0., f64::max);
+    let least =
+        |w: &[Iteration], f: fn(&Iteration) -> f64| w.iter().map(f).fold(f64::INFINITY, f64::min);
+    most(recent, |i| i.residual) < bound
+        && most(recent, |i| i.moment_residual) < bound
+        && most(recent, |i| i.kinetic_residual) < bound
+        && recent
+            .iter()
+            .all(|i| i.delta.is_some_and(|d| d.abs() < stopping.tolerance))
+        && recent.iter().all(|i| {
+            i.exchange_residual
+                .is_none_or(|r| r < FLOOR_FACTOR * stopping.tolerance)
+        })
+        && least(recent, |i| i.residual) >= 0.5 * least(before, |i| i.residual)
+}
+
+/// Iterations over which [`at_arithmetic_floor`] looks for a residual that has stopped falling.
+const FLOOR_WINDOW: usize = 12;
+/// How far above the raised tolerance the residuals of the floor may sit.
+const FLOOR_FACTOR: f64 = 200.;
+
 /// The state an SCF ended in, in the scalar `R` it was solved in (the iteration record, the
 /// options and the reports of the float64-only features are float64).
 pub struct PeriodicResult<R: PeriodicReal = f64> {
@@ -161,6 +200,16 @@ pub struct PeriodicResult<R: PeriodicReal = f64> {
     pub hubbard_energy: Option<R>,
     /// Shell occupations and operators of a DFT+U run.
     pub hubbard: Option<super::hubbard::Report<R>>,
+    /// The projected matrices and the Hartree operator of the PAW spheres
+    /// ([`super::sphere_hartree`]) a crystal with its setup block solved with.
+    pub sphere: Option<super::sphere_hartree::Report<R>>,
+    /// What of the sphere terms stays at the dataset's linearization at the reference atom, and
+    /// why (`None` when the sphere Hartree and exchange-correlation are exact).
+    pub sphere_linearization: Option<String>,
+    /// The projector-space operator of each spin channel (one for a spinor) the converged
+    /// Hamiltonian adds to the dataset's coupling: the DFT+U operator and the sphere Hartree
+    /// operator, summed; empty when the run had neither ([`Self::projector_operator`]).
+    pub projector_operators: Vec<DMatrix<Complex<R>>>,
     /// Implicit solvation energy and diagnostic state when `Crystal.solvent` is set.
     pub solvation: Option<super::solvation::SolvationState>,
     /// External electric field and dipole correction state when `Crystal.electric_field` is set.
@@ -260,6 +309,15 @@ impl<R: PeriodicReal> PeriodicResult<R> {
             spin_orbit_energy: self.spin_orbit_energy.map(one),
             hubbard_energy: self.hubbard_energy.map(one),
             hubbard: self.hubbard.as_ref().map(|report| report.converted()),
+            sphere: self.sphere.as_ref().map(|report| report.converted()),
+            sphere_linearization: self.sphere_linearization.clone(),
+            projector_operators: self
+                .projector_operators
+                .iter()
+                .map(|o| {
+                    o.map(|z| Complex::new(S::constant(z.re.report()), S::constant(z.im.report())))
+                })
+                .collect(),
             solvation: self.solvation.clone(),
             electric_field: self.electric_field.clone(),
             options: self.options.clone(),
@@ -278,17 +336,17 @@ impl<R: PeriodicReal> PeriodicResult<R> {
     }
 }
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 pub(crate) mod fields;
-mod mixer;
+pub(crate) mod mixer;
 pub(crate) mod scalar;
 mod state;
 use fields::electrostatic;
 pub(super) use fields::{
     electrostatic_energy, exchange_correlation, exchange_correlation_in, local_potential,
-    local_potential_in, local_potential_with, magnetic_axial_rotations, reciprocal, reciprocal_in,
-    spin_flips, star_average, sym_field, sym_pauli_fields, sym_spin_fields, sym_vector, GridFft,
-    GridFftRef, LocalPotential, Spectral, SpectralIn,
+    local_potential_in, magnetic_axial_rotations, reciprocal, reciprocal_in, spin_flips,
+    star_average, sym_field, sym_pauli_fields, sym_spin_fields, sym_vector, GridFft, GridFftRef,
+    LocalPotential, Spectral, SpectralIn,
 };
 use mixer::{pack, unpack, Mixer, MIXER_RESTART};
 use scalar::Scf;
@@ -397,6 +455,69 @@ pub fn diagonalize_with_solver_ws<R: PeriodicReal>(
     previous_y: Option<&DMatrix<Complex<R>>>,
     projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace<R>>,
 ) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
+    diagonalize_with_sphere_ws(
+        c,
+        data,
+        v,
+        w,
+        kinetic_potential,
+        hubbard,
+        None,
+        exchange,
+        eigensolver,
+        switch_tolerance,
+        current_residual,
+        previous_y,
+        projector_ws,
+    )
+}
+
+/// [`diagonalize_with_exchange`] with the exact sphere operator of a float32 raw-basis result in
+/// the dual projector layout (`sphere`, [`crate::solver::PeriodicResult::operator_parts`]): it is
+/// applied through the dual projections of the point, beside the `hubbard` operator of the raw
+/// layout.
+pub(crate) fn diagonalize_with_exchange_sphere<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    sphere: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
+    diagonalize_with_sphere_ws(
+        c,
+        data,
+        v,
+        w,
+        kinetic_potential,
+        hubbard,
+        sphere,
+        exchange,
+        Eigensolver::Direct,
+        1e-2,
+        0.0,
+        None,
+        None,
+    )
+}
+
+fn diagonalize_with_sphere_ws<R: PeriodicReal>(
+    c: &Crystal<R>,
+    data: &KPoint<R>,
+    v: &[R],
+    w: &[Complex<R>],
+    kinetic_potential: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    sphere: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
+    eigensolver: Eigensolver,
+    switch_tolerance: f64,
+    current_residual: f64,
+    previous_y: Option<&DMatrix<Complex<R>>>,
+    projector_ws: Option<&mut mandacaru_math::projection::ComplexProjectorWorkspace<R>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     let (eigenvalues, coefficients, ortho, _) = diagonalize_point(
         c,
         data,
@@ -405,6 +526,7 @@ pub fn diagonalize_with_solver_ws<R: PeriodicReal>(
             moments: w,
             kinetic: kinetic_potential,
             hubbard,
+            sphere,
             exchange,
         },
         scalar::DiagOptions {
@@ -451,6 +573,7 @@ pub fn diagonalize_in<R: PeriodicReal>(
             moments: w,
             kinetic: kinetic_potential,
             hubbard: None,
+            sphere: None,
             exchange: None,
         },
         scalar::DiagOptions {
@@ -580,6 +703,7 @@ pub fn bare_hamiltonian(c: &Crystal, point: &KPoint) -> Result<Matrix> {
             moments: moments.as_slice(),
             kinetic: None,
             hubbard: None,
+            sphere: None,
             exchange: None,
         },
         None,
@@ -1778,6 +1902,20 @@ where
                 },
                 _ => vec![],
             };
+            // The sphere Hartree: the projected matrix of every atom that defines the operator is
+            // part of the mixed state; it starts at the reference atom (no remainder), or at the
+            // matrices of the result this run continues from.
+            let sphere = c.sphere_hartree()?;
+            let mut sphere_in: Vec<Vec<Complex<R>>> = match (&sphere, initial) {
+                // A result keeps its blocks in the raw projector layout; the SCF of a float32
+                // raw-basis crystal mixes them in the dual one ([`SphereHartree::working`]).
+                (Some(spheres), Some(init)) => match &init.sphere {
+                    Some(report) => spheres.to_working(&report.state),
+                    None => spheres.working().reference_blocks(),
+                },
+                (Some(spheres), None) => spheres.working().reference_blocks(),
+                _ => vec![],
+            };
             // Exact exchange of a hybrid: K_in defines the diagonalization, is mixed with the density
             // and starts at zero, the first iteration being the semilocal one.
             let mut exchange_in = match hybrid {
@@ -1814,6 +1952,8 @@ where
                         shifts: shifts.is_some(),
                     },
                     initial.is_some() || start.is_some(),
+                    sphere_in.iter().map(Vec::len).sum(),
+                    sphere.as_ref().is_some_and(|s| s.is_dual()),
                 )?),
                 None => None,
             };
@@ -1828,12 +1968,28 @@ where
                     rho.as_mut_slice(),
                     q.as_mut_slice(),
                     &mut mixer,
+                    &mut sphere_in,
+                    sphere
+                        .as_ref()
+                        .map(|s| move |blocks: &[Vec<Complex<R>>]| s.to_working(blocks))
+                        .as_ref()
+                        .map(|f| f as &dyn Fn(&[Vec<Complex<R>>]) -> Vec<Vec<Complex<R>>>),
                     previous_y.as_mut_slice(),
                 )?;
                 first_iteration = done + 1;
                 previous = saved.last().map(|it| R::constant(it.free_energy));
                 history = saved;
             }
+            // The exact sphere terms enter once the SCF has settled ([`super::sphere_hartree::SPHERE_START_RESIDUAL`]): a
+            // state far from the reference atom gives the stiff one-center operators entries of
+            // tens of Hartree, which drive the first iterations to a state of their own. A run
+            // that continues from a state with sphere blocks has them from the start.
+            let mut sphere_live = sphere
+                .as_ref()
+                .is_some_and(|spheres| sphere_in != spheres.working().reference_blocks());
+            // Float32, raw projector basis: the sphere terms are formed in the dual layout from the
+            // dual projections of the points.
+            let sphere_dual = sphere.as_ref().is_some_and(|spheres| spheres.is_dual());
             for iteration in first_iteration..=options.max_iterations {
                 let potential_stage = ctx.stage("SCF potential");
                 let LocalPotential {
@@ -1890,6 +2046,45 @@ where
                         (Some(ops), None) => Some(ops),
                         (None, None) => None,
                     };
+                let sphere_evaluation = match &sphere {
+                    Some(spheres) if sphere_live => {
+                        Some(spheres.working().evaluate(ctx, c.p, &sphere_in)?)
+                    }
+                    _ => None,
+                };
+                let sphere_operators = sphere_evaluation
+                    .as_ref()
+                    .filter(|_| !sphere_dual)
+                    .map(|e| e.operators.clone());
+                let sphere_dual_operators = sphere_evaluation
+                    .as_ref()
+                    .filter(|_| sphere_dual)
+                    .map(|e| e.operators.as_slice());
+                let diagonalizing_operators: Option<Vec<Vec<DMatrix<Complex<R>>>>> =
+                    match (&effective_operators, &sphere_operators) {
+                        (ops, None) => ops.clone(),
+                        (Some(ops), Some(extra)) => Some(
+                            ops.iter()
+                                .enumerate()
+                                .map(|(s, spin_ops)| {
+                                    let own = &extra[s.min(extra.len() - 1)];
+                                    spin_ops
+                                        .iter()
+                                        .map(|o| {
+                                            let mut sum = o.clone();
+                                            super::sphere_hartree::add_to(&mut sum, own);
+                                            sum
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        ),
+                        (None, Some(extra)) => Some(
+                            (0..if c.spinor { 1 } else { c.spins })
+                                .map(|s| vec![extra[s.min(extra.len() - 1)].clone(); nk])
+                                .collect(),
+                        ),
+                    };
                 let current_residual = history
                     .last()
                     .map_or(f64::INFINITY, |it: &Iteration| it.residual);
@@ -1918,7 +2113,8 @@ where
                                     &v.as_slice()[s * n..(s + 1) * n]
                                 }
                             }),
-                            hubbard: effective_operators.as_ref().map(|o| &o[s][k_idx]),
+                            hubbard: diagonalizing_operators.as_ref().map(|o| &o[s][k_idx]),
+                            sphere: sphere_dual_operators.map(|o| &o[s.min(o.len() - 1)]),
                             exchange: hybrid.map(|_| &exchange_in[idx]),
                         },
                         scalar::DiagOptions {
@@ -2027,6 +2223,24 @@ where
                 let density_stage = ctx.stage("SCF density");
                 let (output, qout) = density_on(c, ranks, &matrices)?;
                 drop(density_stage);
+                let sphere_out = match &sphere {
+                    Some(spheres) => {
+                        let working = spheres.working();
+                        let mut blocks =
+                            working.blocks(&c.projected_on(ranks, &matrices, spheres.is_dual())?);
+                        working.complete(c, &mut blocks)?;
+                        Some(blocks)
+                    }
+                    None => None,
+                };
+                // The sphere energies of the output state, from the evaluation at the input state
+                // that made the Hamiltonian (exact Hartree, first-order step of the xc).
+                let (sphere_hartree, sphere_xc) = match (&sphere, &sphere_out, &sphere_evaluation) {
+                    (Some(spheres), Some(blocks), Some(at)) => {
+                        spheres.working().energies_toward(at, &sphere_in, blocks)?
+                    }
+                    _ => (R::ZERO, R::ZERO),
+                };
                 let hub_out = match hub {
                     Some(h) if active => Some(h.occupations(c, &matrices)?),
                     _ => None,
@@ -2072,6 +2286,8 @@ where
                     terms.add(EnergySlot::Xc, exchange_energy);
                 }
                 terms.add(EnergySlot::Hubbard, hub_energy);
+                terms.add(EnergySlot::Hartree, sphere_hartree);
+                terms.add(EnergySlot::Xc, sphere_xc);
                 let energy = terms.total();
                 let free = energy + entropy;
                 let packing_stage = ctx.stage("SCF mixer");
@@ -2091,7 +2307,7 @@ where
                 // and, for a hybrid, the exchange operators after them. A hybrid with DFT+U mixes
                 // both sections (`[fields | +U occupations | exchange operators]`), restored
                 // below from `unit_from..exchange_from` and `exchange_from..`.
-                let unit_from = if hub_out.is_some() || hybrid.is_some() {
+                let unit_from = if hub_out.is_some() || sphere_out.is_some() || hybrid.is_some() {
                     x.len()
                 } else {
                     usize::MAX
@@ -2099,6 +2315,16 @@ where
                 if let Some(out) = &hub_out {
                     x.extend(super::hubbard::flatten(&hub_in));
                     y.extend(super::hubbard::flatten(out));
+                }
+                let sphere_from = x.len();
+                if let Some(out) = &sphere_out {
+                    x.extend(super::hubbard::flatten(&sphere_in));
+                    // Before the terms are switched on the blocks have no residual.
+                    y.extend(super::hubbard::flatten(if sphere_live {
+                        out
+                    } else {
+                        &sphere_in
+                    }));
                 }
                 let exchange_from = x.len();
                 if hybrid.is_some() {
@@ -2135,6 +2361,18 @@ where
                     .map(|(a, b)| nalgebra::ComplexField::modulus(a - b))
                     .fold(R::ZERO, |m, v| if v > m { v } else { m })
                     .report();
+                let moment_residual =
+                    sphere_out
+                        .as_ref()
+                        .filter(|_| sphere_live)
+                        .map_or(moment_residual, |out| {
+                            sphere_in
+                                .iter()
+                                .zip(out)
+                                .flat_map(|(a, b)| a.iter().zip(b))
+                                .map(|(a, b)| nalgebra::ComplexField::modulus(*a - *b).report())
+                                .fold(moment_residual, f64::max)
+                        });
                 let moment_residual = hub_out.as_ref().map_or(moment_residual, |out| {
                     hub_in
                         .iter()
@@ -2205,9 +2443,12 @@ where
                         ..options.clone()
                     }
                 };
-                let converged = history
-                    .last()
-                    .is_some_and(|last: &Iteration| last.converged(&stopping));
+                let converged = (sphere.is_none() || sphere_live)
+                    && (history
+                        .last()
+                        .is_some_and(|last: &Iteration| last.converged(&stopping))
+                        || (R::PRECISION == mandacaru_math::storage::Precision::Float32
+                            && at_arithmetic_floor(&history, &stopping)));
                 if converged || iteration == options.max_iterations {
                     let mut eigenvalues = eigenvalues;
                     for e in eigenvalues.iter_mut().flatten() {
@@ -2259,6 +2500,19 @@ where
                     } else {
                         None
                     };
+                    // The report keeps the blocks the Hamiltonian of this iteration was made from (the
+                    // input state): its operators are the ones the spectrum was diagonalized with, so
+                    // a band read off-mesh, or from a saved state, replays the converged spectrum. The
+                    // energies are those of the output state in the result's energy.
+                    let sphere_report = match &sphere {
+                        Some(spheres) if sphere_live => Some(spheres.report(
+                            ctx,
+                            c.p,
+                            sphere_in.clone(),
+                            (sphere_hartree, sphere_xc),
+                        )?),
+                        _ => None,
+                    };
                     return Ok(PeriodicResult {
                         energy,
                         free_energy: free,
@@ -2295,7 +2549,21 @@ where
                         magnetization,
                         spin_orbit_energy,
                         hubbard_energy: hubbard.as_ref().map(|_| hub_energy),
+                        projector_operators: super::sphere_hartree::combined_operators(
+                            c.spinor,
+                            hubbard.as_ref(),
+                            sphere_report.as_ref(),
+                        ),
                         hubbard,
+                        sphere: sphere_report,
+                        sphere_linearization: if sphere.is_some() && !sphere_live {
+                            Some(
+                                "the SCF stopped before the sphere terms were switched on"
+                                    .to_string(),
+                            )
+                        } else {
+                            c.sphere_linearization()
+                        },
                         solvation,
                         electric_field,
                         options: options.clone(),
@@ -2327,7 +2595,21 @@ where
                 );
                 drop(mixing_stage);
                 if hub_out.is_some() {
-                    super::hubbard::restore(&mut hub_in, &next[unit_from..exchange_from]);
+                    super::hubbard::restore(&mut hub_in, &next[unit_from..sphere_from]);
+                }
+                if sphere_out.is_some() {
+                    super::hubbard::restore(&mut sphere_in, &next[sphere_from..exchange_from]);
+                }
+                // The terms are switched on at the blocks of the state the SCF has reached, with a
+                // new history: the mixer's earlier steps describe a Hamiltonian without them.
+                if !sphere_live && residual.report() < super::sphere_hartree::SPHERE_START_RESIDUAL
+                {
+                    if let Some(blocks) = &sphere_out {
+                        sphere_in = blocks.clone();
+                        sphere_live = true;
+                        mixer.history.clear();
+                        mixer.gram.clear();
+                    }
                 }
                 if hybrid.is_some() {
                     super::exchange_state::restore(&mut exchange_in, &next[exchange_from..]);
@@ -2339,6 +2621,7 @@ where
                         ranks,
                         iteration,
                         (rho.as_slice(), q.as_slice(), &history, &mixer),
+                        &super::hubbard::flatten(&sphere_in),
                         &owned_tasks,
                         previous_y.as_slice(),
                     )?;
@@ -2403,6 +2686,15 @@ impl Crystal {
                         .and_then(|ops| ops.get(s))
                         .and_then(|per_k| per_k.get(k_idx))
                         .cloned();
+                    // The sphere Hartree operator of the ground state is part of its frozen
+                    // Hamiltonian, as the potential is.
+                    if let Some(sphere) = &ground_state.sphere {
+                        let own = &sphere.operators[s.min(sphere.operators.len() - 1)];
+                        match &mut op {
+                            Some(existing) => super::sphere_hartree::add_to(existing, own),
+                            None => op = Some(super::sphere_hartree::lifted(c.spinor, own)),
+                        }
+                    }
                     let shift = shifts.and_then(|s_ops| {
                         if per_k_shifts {
                             s_ops.get(s * nk + k_idx)

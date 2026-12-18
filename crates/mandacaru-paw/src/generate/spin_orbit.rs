@@ -152,11 +152,11 @@ pub fn lowest_level(
 /// references of the Dirac atom, their unitary Bessel expansions and the channel assembled in the
 /// screened local potential. The production branches are [`channels`]; a caller passing other
 /// equations builds a different construction (the controls of the tests do).
-pub fn branch(
+pub fn branch<'e>(
     ctx: &Context,
     input: &Inputs<'_>,
     l: usize,
-    equations: &dyn Fn(usize) -> Equation,
+    equations: &dyn Fn(usize) -> Equation<'e>,
 ) -> Result<Branch> {
     let recipe = pinned(input);
     let (references, _notes) = reference_waves_with(
@@ -240,7 +240,11 @@ pub fn branches(ctx: &Context, input: &Inputs<'_>, l: usize) -> Result<[Branch; 
         branch(ctx, input, l, &|ll| {
             // Every other channel of the evaluation sits on its `j = l + 1/2` branch; only the
             // channel `l` is read.
-            branch_equation(input.recipe, if ll == l { kappa } else { -(ll as i32 + 1) })
+            branch_equation(
+                input.recipe,
+                input.atom,
+                if ll == l { kappa } else { -(ll as i32 + 1) },
+            )
         })
     };
     let [down, up] = kappas(l);

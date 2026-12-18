@@ -79,6 +79,7 @@ fn section_name(marker: &str) -> Option<&'static str> {
     match marker {
         "[BASIS]" => Some("basis"),
         "[ACTIVE SPACE]" => Some("active_space"),
+        "[EMBEDDING]" => Some("embedding"),
         "[SYMMETRY]" => Some("symmetry"),
         "[ANSATZ]" => Some("ansatz"),
         "[NESTED OTOC]" => Some("nested_otoc"),
@@ -321,7 +322,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     | "hubbard_response" => {
                         map_set(step, sec, LogValue::Map(Vec::new()));
                     }
-                    "basis" | "active_space" | "excited_states" => {
+                    "basis" | "active_space" | "excited_states" | "embedding" => {
                         table = None;
                         basis_columns = None;
                         map_set(step, sec, LogValue::Map(Vec::new()));
@@ -474,7 +475,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     map_set(block, k, val);
                 }
             }
-            "basis" | "active_space" | "excited_states" => {
+            "basis" | "active_space" | "excited_states" | "embedding" => {
                 let block = map_get_or_insert_map(step, sec);
                 if stripped.ends_with(':') && indent < deep_indent {
                     let name = &stripped[..stripped.len() - 1];

@@ -7,15 +7,19 @@ use super::report::{Row, Status};
 use crate::{
     diagnose::quality::bonds,
     diagnose::quality::hardness,
+    diagnose::quality::partial_wave_tails,
     diagnose::quality::partition_mismatch,
     diagnose::quality::residual_kinetic,
     diagnose::quality::working_spacing,
     diagnose::quality::HARDNESS_TOLERANCE,
+    diagnose::quality::PARTIAL_WAVE_CUTOFF_EV,
+    diagnose::quality::PARTIAL_WAVE_TAIL_TOLERANCE,
     diagnose::sp_roots::{diagnose_sp_roots, RootKind},
     diagnose::view::Smooth,
     generate::assemble::COUPLING_ASYMMETRY_TOLERANCE,
     generate::assemble::DUALITY_TOLERANCE,
     generate::assemble::OVERLAP_MINIMUM,
+    generate::assemble::PROJECTOR_CONDITION_MAXIMUM,
     record::PawDataset,
     record::FORMAT_VERSION,
     record::OLDEST_VERSION,
@@ -234,6 +238,22 @@ pub fn core(ds: &PawDataset) -> Vec<Row> {
     rows
 }
 
+/// The condition number of a channel's projector overlap matrix `B`: the largest over the smallest
+/// singular value of the stored table (NaN when it is not square or not finite, infinite when
+/// singular). The one function of it: the G6 gate here and the plane-wave engine's gate on the
+/// exact sphere terms (`mandacaru-periodic`, against [`PROJECTOR_CONDITION_MAXIMUM`]) both call it.
+pub fn projector_condition(channel: &crate::record::Channel) -> f64 {
+    let n = channel.pseudo_waves.len();
+    let data = channel.vanderbilt.data();
+    if n == 0 || data.len() != n * n || data.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
+    let values = nalgebra::DMatrix::from_row_slice(n, n, data)
+        .svd(false, false)
+        .singular_values;
+    values.max() / values.min()
+}
+
 /// G6: the worst conditioning figure over the scalar channels, as the generator stored it.
 pub fn conditioning(ds: &PawDataset) -> Vec<Row> {
     let nan_max = |a: f64, b: f64| {
@@ -269,8 +289,16 @@ pub fn conditioning(ds: &PawDataset) -> Vec<Row> {
         Row::at_least(
             "G6",
             "smallest overlap-operator eigenvalue",
-            channels.fold(f64::INFINITY, |m, c| nan_min(m, c.overlap_minimum)),
+            channels
+                .clone()
+                .fold(f64::INFINITY, |m, c| nan_min(m, c.overlap_minimum)),
             OVERLAP_MINIMUM,
+        ),
+        Row::at_most(
+            "G6",
+            "projector overlap matrix B: condition number",
+            channels.fold(0., |m, c| nan_max(m, projector_condition(c))),
+            PROJECTOR_CONDITION_MAXIMUM,
         ),
     ]
 }
@@ -295,6 +323,30 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
         hardness_row.status = Status::Fail;
         hardness_row.detail = format!("hard channels {hard:?}");
     }
+    // Every partial wave, the scattering references too: a projector's wave enters the plane-wave
+    // expansion of every valence state whether its reference holds an electron or not.
+    let tails = partial_wave_tails(ctx, ds)?;
+    let tail_worst = tails.values().fold(0., |m: f64, &e| {
+        if m.is_nan() || e.is_nan() {
+            f64::NAN
+        } else {
+            m.max(e)
+        }
+    });
+    let mut tail_row = Row::at_most(
+        "G7",
+        format!("partial waves: kinetic above the {PARTIAL_WAVE_CUTOFF_EV:.0} eV wave vector (Ha)"),
+        tail_worst,
+        PARTIAL_WAVE_TAIL_TOLERANCE,
+    );
+    let hard_waves = tails
+        .iter()
+        .filter(|(_, &e)| !(e <= PARTIAL_WAVE_TAIL_TOLERANCE))
+        .map(|(&(l, index), &e)| format!("l={l} wave {index}: {e:.4}"))
+        .collect::<Vec<_>>();
+    if !hard_waves.is_empty() {
+        tail_row = tail_row.with_detail(format!("hard partial waves {}", hard_waves.join(", ")));
+    }
     let spacing = match working_spacing(ctx, ds)? {
         Some(h) => Row::at_most(
             "G7",
@@ -314,7 +366,7 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
             row
         }
     };
-    Ok(vec![hardness_row, spacing])
+    Ok(vec![hardness_row, tail_row, spacing])
 }
 
 /// G8: the widest sphere against the shortest bonds of the element (`bond`, Bohr, when the caller

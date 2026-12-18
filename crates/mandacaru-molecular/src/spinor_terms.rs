@@ -622,6 +622,39 @@ impl<R: MolecularReal> EnergyTerm<Spinor<'_, R>> for HubbardTerm {
     }
 }
 
+/// The spheres' exact Hartree and exchange-correlation remainders of the spinor
+/// ([`crate::sphere_terms`]): the Hartree of the charge channel and the exchange-correlation of the
+/// four Pauli channels through the noncollinear sphere
+/// ([`mandacaru_paw::onecenter_xc::SphereXc::evaluate_pauli`]), the same point reduction the grid
+/// takes. A zero magnetization is the collinear unpolarized evaluation. A molecule without the
+/// spheres adds nothing.
+pub(crate) struct SphereTerm;
+
+impl<R: MolecularReal> EnergyTerm<Spinor<'_, R>> for SphereTerm {
+    fn matrices(
+        &self,
+        system: &Spinor<R>,
+        d: &Matrix<R>,
+        _fields: &SpinorFields<R>,
+        energies: &mut Energies<R>,
+        matrices: &mut Matrices<Matrix<R>>,
+    ) -> Result<()> {
+        let integrals = system.integrals;
+        let Some(spheres) = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+        else {
+            return Ok(());
+        };
+        let (hartree, xc, fock) = spheres.evaluate_spinor(&integrals.context, system.name, d)?;
+        energies.add(EnergySlot::Hartree, hartree);
+        energies.add(EnergySlot::Xc, xc);
+        matrices.add(0, MatrixSlot::Augmentation, fock);
+        Ok(())
+    }
+}
+
 /// The PAW constant.
 pub(crate) struct ConstantTerm;
 

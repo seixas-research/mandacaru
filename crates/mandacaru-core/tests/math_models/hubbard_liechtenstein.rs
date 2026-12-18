@@ -124,7 +124,7 @@ fn determinant_energies_and_analytic_limits() {
         let tol = if l == 2 { 1e-13 } else { 5e-13 };
         let p = 2 * l + 1;
         let ratios = Ratios::default_for(l).unwrap();
-        let coupling = Coupling::new(&ctx, l, Basis::Complex).unwrap();
+        let coupling = Coupling::<f64>::new(&ctx, l, Basis::Complex).unwrap();
         let f_k = coupling.integrals(u, j, &ratios).unwrap();
         let f0 = f_k[0];
         let f2 = f_k[1];

@@ -1,6 +1,6 @@
 //! Spherical electrostatic and exchange-correlation models shared by atoms and PAW.
 use super::{invalid, xc};
-use mandacaru_math::{radial::validate, Buffer, Context, Result};
+use mandacaru_math::{radial::validate, Buffer, Context, Real, Result};
 use std::f64::consts::PI;
 
 pub fn hartree(ctx: &Context, r: &[f64], density: &[f64]) -> Result<Buffer<f64>> {
@@ -24,10 +24,12 @@ pub fn hartree(ctx: &Context, r: &[f64], density: &[f64]) -> Result<Buffer<f64>>
     Ok(out)
 }
 
-pub struct RadialXc {
-    pub energy: f64,
-    pub per_particle: Buffer<f64>,
-    pub potential: Buffer<f64>,
+/// The radial exchange-correlation of [`exchange_correlation_in`], in the scalar `R` of the
+/// radial arrays.
+pub struct RadialXc<R: Real = f64> {
+    pub energy: R,
+    pub per_particle: Buffer<R>,
+    pub potential: Buffer<R>,
 }
 
 /// Smallest half-width of the radial gradient stencil, as a fraction of the radius.
@@ -57,32 +59,56 @@ pub const GRADIENT_HALF_WIDTH: f64 = 0.01;
 pub const GRADIENT_SMOOTHING_LENGTH: f64 = 1e-3;
 
 /// The neighbour difference of node `j`: `d_j = (rho_b - rho_a) * scale`.
-fn neighbours(r: &[f64], j: usize) -> (usize, usize, f64) {
+fn neighbours<R: Real>(r: &[R], j: usize) -> (usize, usize, R) {
     let a = j.saturating_sub(1);
     let b = (j + 1).min(r.len() - 1);
-    (a, b, 1. / (r[b] - r[a]))
+    (a, b, R::ONE / (r[b] - r[a]))
 }
 
 /// The smoothing window of node `i`: `None` where the grid spacing already exceeds
 /// `min(GRADIENT_HALF_WIDTH r_i, GRADIENT_SMOOTHING_LENGTH)` (the gradient is the neighbour
 /// difference itself), else the first
 /// node and the normalized biweight weights `(1 - ((r_j - r_i) / s)^2)^2` over `|r_j - r_i| < s`.
-fn window(r: &[f64], i: usize) -> Option<(usize, Vec<f64>)> {
+fn window<R: Real>(r: &[R], i: usize) -> Option<(usize, Vec<R>)> {
     let (a, b, _) = neighbours(r, i);
-    let width = (GRADIENT_HALF_WIDTH * r[i]).min(GRADIENT_SMOOTHING_LENGTH);
-    if 2. * width <= r[b] - r[a] {
+    let (reach, ceiling) = (
+        <R as Real>::constant(GRADIENT_HALF_WIDTH) * r[i],
+        <R as Real>::constant(GRADIENT_SMOOTHING_LENGTH),
+    );
+    let width = if ceiling < reach { ceiling } else { reach };
+    if <R as Real>::constant(2.) * width <= r[b] - r[a] {
         return None;
     }
     let start = r.partition_point(|v| *v <= r[i] - width);
     let end = r.partition_point(|v| *v < r[i] + width);
     let mut weights = (start..end)
-        .map(|j| (1. - ((r[j] - r[i]) / width).powi(2)).powi(2))
+        .map(|j| (R::ONE - ((r[j] - r[i]) / width).powi(2)).powi(2))
         .collect::<Vec<_>>();
-    let total = weights.iter().sum::<f64>();
+    let total = weights.iter().fold(-R::ZERO, |sum, w| sum + *w);
     for w in weights.iter_mut() {
         *w /= total;
     }
     Some((start, weights))
+}
+
+/// The checks of [`validate`] on arrays of the scalar of the run.
+fn check<R: Real>(r: &[R], values: &[R]) -> Result<()> {
+    if r.len() < 4
+        || values.len() != r.len()
+        || r[0] < R::ZERO
+        || r.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(invalid(
+            "radial arrays need at least four increasing nonnegative radii and matching values",
+        ));
+    }
+    if r.iter().any(|v| !v.is_finite_value()) {
+        return Err(invalid("radial mesh must be finite"));
+    }
+    if values.iter().any(|v| !v.is_finite_value()) {
+        return Err(invalid("radial values must be finite"));
+    }
+    Ok(())
 }
 
 /// Variational radial LDA/PBE. The transpose derivative differentiates the same
@@ -95,22 +121,88 @@ pub fn exchange_correlation(
     functional: &str,
     relativistic: bool,
 ) -> Result<RadialXc> {
-    validate(r, rho)?;
+    exchange_correlation_in::<f64>(ctx, r, rho, functional, relativistic)
+}
+
+/// [`exchange_correlation`] in the scalar `R` of the radial arrays: the radial weights, the
+/// gradient stencil, the point functional and the transpose derivative are all formed in `R`
+/// (one implementation: float64 is the arithmetic it always was).
+pub fn exchange_correlation_in<R: Real + xc::Scalar>(
+    ctx: &Context,
+    r: &[R],
+    rho: &[R],
+    functional: &str,
+    relativistic: bool,
+) -> Result<RadialXc<R>> {
+    Ok(evaluate(ctx, r, rho, functional, relativistic, None)?.0)
+}
+
+/// A radial meta-GGA at an explicit kinetic-energy density: the energy and the potentials at
+/// fixed `tau` (the derivative of the energy in the density, through the density and its
+/// gradient only) and `tau_derivative`, `de/dtau` per spin channel at every node. The orbital
+/// equation of a generalized Kohn-Sham atom carries it as `-1/2 div(de/dtau grad phi)`.
+pub struct RadialMetaXc {
+    pub xc: RadialXc,
+    pub tau_derivative: Buffer<f64>,
+}
+
+/// Radial meta-GGA of the density `rho` and the spin-summed orbital kinetic-energy density `tau`
+/// (`1/2 sum f |grad phi|^2`, nonnegative). The von Weizsaecker form of [`exchange_correlation`]
+/// is not used: a functional that is not a meta-GGA raises.
+pub fn exchange_correlation_meta(
+    ctx: &Context,
+    r: &[f64],
+    rho: &[f64],
+    tau: &[f64],
+    functional: &str,
+    relativistic: bool,
+) -> Result<RadialMetaXc> {
+    let kind = xc::semilocal_atomic(functional)?;
+    if !kind.meta() {
+        return Err(invalid("a radial kinetic-energy density needs a meta-GGA"));
+    }
+    if tau.len() != rho.len() || tau.iter().any(|t| !t.is_finite() || *t < 0.) {
+        return Err(invalid(
+            "the radial kinetic-energy density must be finite, nonnegative and on the density's grid",
+        ));
+    }
+    let (xc, derivative) = evaluate(ctx, r, rho, functional, relativistic, Some(tau))?;
+    Ok(RadialMetaXc {
+        xc,
+        tau_derivative: derivative.ok_or_else(|| invalid("no kinetic-energy derivative"))?,
+    })
+}
+
+/// The shared body: `tau` `None` is the von Weizsaecker form of the density itself (a
+/// meta-GGA of [`exchange_correlation`]), `Some` an explicit spin-summed `tau`.
+fn evaluate<R: Real + xc::Scalar>(
+    ctx: &Context,
+    r: &[R],
+    rho: &[R],
+    functional: &str,
+    relativistic: bool,
+    given_tau: Option<&[R]>,
+) -> Result<(RadialXc<R>, Option<Buffer<R>>)> {
+    check(r, rho)?;
     let Ok(kind) = xc::semilocal_atomic(functional) else {
         return Err(invalid(
             "radial XC needs positive radii, nonnegative density and a semilocal functional",
         ));
     };
-    if r[0] <= 0. || rho.iter().any(|v| *v < 0.) {
+    if r[0] <= R::ZERO || rho.iter().any(|v| *v < R::ZERO) {
         return Err(invalid(
             "radial XC needs positive radii, nonnegative density and lda or pbe",
         ));
     }
     let n = r.len();
-    let mut weights = ctx.allocate::<f64>(n)?;
-    let mut flux = ctx.allocate::<f64>(n)?;
-    let mut potential = ctx.allocate::<f64>(n)?;
-    let mut per_particle = ctx.allocate::<f64>(n)?;
+    let mut weights = ctx.allocate::<R>(n)?;
+    let mut flux = ctx.allocate::<R>(n)?;
+    let mut potential = ctx.allocate::<R>(n)?;
+    let mut per_particle = ctx.allocate::<R>(n)?;
+    let mut tau_derivative = match given_tau {
+        Some(_) => Some(ctx.allocate::<R>(n)?),
+        None => None,
+    };
     let gga = kind.gradient();
     let windows = if gga {
         (0..n).map(|i| window(r, i)).collect::<Vec<_>>()
@@ -127,74 +219,104 @@ pub fn exchange_correlation(
     } else {
         Vec::new()
     };
-    let mut energy = 0.;
+    let mut energy = R::ZERO;
     for i in 0..n {
+        let half = <R as Real>::constant(0.5);
         let width = if i == 0 {
-            0.5 * (r[1] - r[0])
+            half * (r[1] - r[0])
         } else if i == n - 1 {
-            0.5 * (r[n - 1] - r[n - 2])
+            half * (r[n - 1] - r[n - 2])
         } else {
-            0.5 * (r[i + 1] - r[i - 1])
+            half * (r[i + 1] - r[i - 1])
         };
-        let weight = 4. * PI * r[i] * r[i] * width;
+        let weight = <R as Real>::constant(4.) * <R as Real>::constant(PI) * r[i] * r[i] * width;
         weights.as_mut_slice()[i] = weight;
         let gradient = match windows.get(i) {
-            None => 0.,
+            None => R::ZERO,
             Some(None) => differences[i],
             Some(Some((start, weights))) => weights
                 .iter()
                 .enumerate()
-                .map(|(k, w)| w * differences[start + k])
-                .sum(),
+                .map(|(k, w)| *w * differences[start + k])
+                .fold(-R::ZERO, |sum, term| sum + term),
         };
-        let sigma = gradient * gradient / 4.;
-        let density = rho[i] / 2.;
-        let meta = kind.meta() && density > 1e-30;
-        let tau = if meta { sigma / (2. * density) } else { 0. };
-        let (f, df) = xc::point_partials(
+        let sigma = gradient * gradient / <R as Real>::constant(4.);
+        let density = rho[i] / <R as Real>::constant(2.);
+        let meta = kind.meta() && density > <R as Real>::constant(1e-30);
+        let tau = match given_tau {
+            Some(given) => {
+                if meta {
+                    <R as Real>::constant(0.5) * given[i]
+                } else {
+                    R::ZERO
+                }
+            }
+            None => {
+                if meta {
+                    sigma / (<R as Real>::constant(2.) * density)
+                } else {
+                    R::ZERO
+                }
+            }
+        };
+        let (f, df) = xc::point_partials_as(
             kind,
             [density, density, sigma, sigma, sigma, tau, tau],
             relativistic,
         )?;
         energy += weight * f;
-        per_particle.as_mut_slice()[i] = if rho[i] > 0. { f / rho[i] } else { 0. };
-        let (d_rho_tau, d_sigma_tau) = if meta {
+        per_particle.as_mut_slice()[i] = if rho[i] > R::ZERO {
+            f / rho[i]
+        } else {
+            R::ZERO
+        };
+        if let Some(derivative) = tau_derivative.as_mut() {
+            derivative.as_mut_slice()[i] = if meta {
+                half * (df[5] + df[6])
+            } else {
+                R::ZERO
+            };
+        }
+        let (d_rho_tau, d_sigma_tau) = if meta && given_tau.is_none() {
             (
-                -0.5 * (df[5] + df[6]) * (tau / density),
-                (df[5] + df[6]) / (2. * density),
+                -half * (df[5] + df[6]) * (tau / density),
+                (df[5] + df[6]) / (<R as Real>::constant(2.) * density),
             )
         } else {
-            (0., 0.)
+            (R::ZERO, R::ZERO)
         };
-        potential.as_mut_slice()[i] = 0.5 * (df[0] + df[1]) + d_rho_tau;
-        flux.as_mut_slice()[i] = 0.5 * weight * gradient * (df[2] + df[3] + df[4] + d_sigma_tau);
+        potential.as_mut_slice()[i] = half * (df[0] + df[1]) + d_rho_tau;
+        flux.as_mut_slice()[i] = half * weight * gradient * (df[2] + df[3] + df[4] + d_sigma_tau);
     }
     if gga {
         // The transpose of the smoothing, then of the neighbour difference.
-        let mut spread = vec![0.; n];
+        let mut spread = vec![R::ZERO; n];
         for (i, window) in windows.iter().enumerate() {
             let value = flux.as_slice()[i];
             match window {
                 None => spread[i] += value,
                 Some((start, weights)) => {
                     for (k, w) in weights.iter().enumerate() {
-                        spread[start + k] += w * value;
+                        spread[start + k] += *w * value;
                     }
                 }
             }
         }
         for (j, value) in spread.iter().enumerate() {
             let (a, b, scale) = neighbours(r, j);
-            let value = value * scale;
+            let value = *value * scale;
             potential.as_mut_slice()[a] -= value / weights.as_slice()[a];
             potential.as_mut_slice()[b] += value / weights.as_slice()[b];
         }
     }
-    Ok(RadialXc {
-        energy,
-        per_particle,
-        potential,
-    })
+    Ok((
+        RadialXc {
+            energy,
+            per_particle,
+            potential,
+        },
+        tau_derivative,
+    ))
 }
 
 #[cfg(test)]

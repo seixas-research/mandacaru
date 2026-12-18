@@ -29,6 +29,7 @@
 //! `tests/periodic/periodic_unfolded_dos.rs`), which is why the reduced route is opt-in.
 use super::{
     analysis, invalid,
+    real::PeriodicReal,
     setup::{symmetry::MeshIntegers, PeriodicSetup},
     spectrum::{self, Mesh},
     tetrahedron::TetrahedronMesh,
@@ -79,7 +80,7 @@ pub struct Reduction {
 /// mesh: the one eligibility rule of every reduction by the space group (the density of states,
 /// the dielectric function, the screening of a Wannier downfold). A crystal is declined for a
 /// hybrid functional, for a spinor, and for a setup that kept no operations, in this order.
-pub fn declined(c: &Crystal) -> Result<Option<&'static str>> {
+pub fn declined<R: PeriodicReal>(c: &Crystal<R>) -> Result<Option<&'static str>> {
     if c.screened_exchange()?.is_some() {
         return Ok(Some(HYBRID));
     }
@@ -119,7 +120,7 @@ pub fn integer_action(action: &Matrix3<f64>, size: [usize; 3]) -> Option<[[i64; 
 impl Reduction {
     /// The mesh of crystal `c` reduced by the operations its setup kept; `Unsupported` by name
     /// where the crystal cannot be reduced (see the module).
-    pub fn of(c: &Crystal, size: [usize; 3], gamma: bool) -> Result<Self> {
+    pub fn of<R: PeriodicReal>(c: &Crystal<R>, size: [usize; 3], gamma: bool) -> Result<Self> {
         Self::admitting(c, size, gamma, true, &|_, _, _| true)
     }
 
@@ -127,8 +128,8 @@ impl Reduction {
     /// anti_unitary, translation)` of each distinct operation that keeps the mesh, and
     /// `time_reversal` for the pairing of `k` with `-k` of a scalar crystal (a magnetic group
     /// carries its own).
-    pub fn admitting(
-        c: &Crystal,
+    pub fn admitting<R: PeriodicReal>(
+        c: &Crystal<R>,
         size: [usize; 3],
         gamma: bool,
         time_reversal: bool,

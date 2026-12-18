@@ -9,12 +9,13 @@ use super::super::{
         ions::LocalPotential,
         provider::{Core, Inputs, Operators},
         pulay::Matrix,
-        shapes::{Atom, Channel, Shapes, Sites, COMPENSATION_CUTOFF},
+        shapes::{dense_cutoff, Atom, Channel, Shapes, Sites},
         shells::{Radial, Shells},
         spheres::Projector,
     },
     Crystal,
 };
+use crate::real::PeriodicReal;
 use mandacaru_math::{Error, Result, C64};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
@@ -42,7 +43,7 @@ pub(crate) struct Setup {
 }
 
 impl Setup {
-    pub(crate) fn new(c: &Crystal) -> Result<Self> {
+    pub(crate) fn new<R: PeriodicReal>(c: &Crystal<R>) -> Result<Self> {
         let d = super::description(c)?;
         let ctx = &c.context;
         if d.projector_basis != "raw" {
@@ -128,7 +129,12 @@ impl Setup {
         };
         let p = c.p;
         let blocks = (0..c.channels)
-            .map(|a| Matrix::from_fn(p, p, |i, j| c.blocks.as_slice()[(a * p + i) * p + j]))
+            .map(|a| {
+                Matrix::from_fn(p, p, |i, j| {
+                    let z = c.blocks.as_slice()[(a * p + i) * p + j];
+                    C64::new(z.re.report(), z.im.report())
+                })
+            })
             .collect();
         let dataset_of = |atom: usize| &*records[kind[atom]];
         let augmentation =
@@ -263,7 +269,8 @@ impl Setup {
             shapes: &self.shapes,
             potentials: &self.potentials,
             cores,
-            dense_cutoff: COMPENSATION_CUTOFF,
+            dense_cutoff: dense_cutoff(self.sigma),
+            truncation: None,
         }
     }
 
@@ -350,8 +357,8 @@ impl Setup {
 }
 
 /// The raw projectors of one atom: `l`, then `m`, then the radial index.
-fn projector_list(
-    c: &Crystal,
+fn projector_list<R: PeriodicReal>(
+    c: &Crystal<R>,
     ds: &PawDataset,
     atom: usize,
     center: [f64; 3],

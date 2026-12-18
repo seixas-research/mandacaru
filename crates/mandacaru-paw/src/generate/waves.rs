@@ -58,7 +58,7 @@ pub fn smooth_waves(
             q_cut: recipe.q_cut,
             n_bessel: recipe.n_bessel,
             norm,
-            equation: equation(recipe),
+            equation: equation(recipe, atom),
         },
     )
 }

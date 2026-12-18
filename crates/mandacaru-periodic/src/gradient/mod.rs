@@ -367,6 +367,17 @@ fn no_spin_orbit() -> Error {
 /// `V = V_Hub - V_dc`) of the density of `state`.
 pub trait Hubbard<R: Real = f64> {
     fn operators(&self, state: &State<R>) -> Result<Vec<Matrix<R>>>;
+    /// [`Hubbard::operators`] of a crystal whose k-points are split across `ranks`: `state` holds
+    /// the bands of the points this rank owns. The hook of a crystal that has no rank-aware form
+    /// raises on a group.
+    fn operators_on(&self, ranks: Ranks<'_>, state: &State<R>) -> Result<Vec<Matrix<R>>> {
+        if !ranks.is_whole() {
+            return Err(Error::Unsupported(
+                "the force of a DFT+U crystal does not split its k-points across ranks".into(),
+            ));
+        }
+        self.operators(state)
+    }
     /// Per-(spin, k) orthonormal-projector +U derivative terms, when `projector == Orthonormal`.
     /// `input` provides the frozen potentials `V(n_out)`; `bands_state` provides the re-diagonalized
     /// bands `D_k`.

@@ -96,6 +96,47 @@ def test_the_script_scans_a_crystal_with_one_pin_and_a_grid_that_follows_the_cel
     assert [s for s, _ in seen["Cu"][1]] == scales
 
 
+class _AtomCalculator(_Calculator):
+    steps = []
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.energy = -12.5 - 0.1 * len(_AtomCalculator.steps)
+        _AtomCalculator.steps.append(options)
+
+    def get_potential_energy(self, atoms=None, **kwargs):
+        return self.energy
+
+
+def test_the_script_runs_three_spherical_atoms_for_the_confined_atom_rows(monkeypatch):
+    module = _script()
+    monkeypatch.setattr(module, "Mandacaru", _AtomCalculator)
+    seen = {}
+
+    def rows(ctx, path, basis, spacing, atom_ev, large_ev, fine_ev):
+        seen.update(path=path, basis=basis, spacing=spacing, energies=(atom_ev, large_ev, fine_ev))
+        return [{"gate": "G16", "status": "reported", "finding": False, "check": "c", "detail": "d"}] * 3
+
+    monkeypatch.setattr(module._native, "paw_confined_atom_rows", rows)
+    _AtomCalculator.steps.clear()
+    out = module.confined_atom("/library/lda-sr", "Zn", size="DZP", xc="lda", spacing=0.2, threads=1)
+    assert len(out) == 3 and all(row["gate"] == "G16" for row in out)
+    assert seen["path"] == "/library/lda-sr/Zn.parquet" and seen["basis"] == "DZP" and seen["spacing"] == 0.2
+    assert seen["energies"] == pytest.approx((-12.5, -12.6, -12.7))
+    limits = _native.paw_confined_atom_limits()
+    first, large, fine = _AtomCalculator.steps
+    assert first["basis"]["size"] == "DZP" and "energy_shift" not in first["basis"]
+    assert large["basis"]["size"] == limits["basis"] == "QZ2P"
+    assert large["basis"]["energy_shift"] == fine["basis"]["energy_shift"] == limits["energy_shift"]
+    assert [o["grid_spacing"] for o in (first, large, fine)] == [0.2, 0.2, limits["spacing"]]
+    assert all(o["smearing"]["method"] == "fermi-dirac" and "spin" not in o for o in (first, large, fine))
+
+
+def test_the_confined_atom_binding_needs_a_record(tmp_path):
+    with pytest.raises(ValueError):
+        _native.paw_confined_atom_rows(_script().context(), str(tmp_path / "Zn.parquet"), "DZP", 0.2, -1.0, -2.0, -3.0)
+
+
 class _FakeAtoms:
     def __init__(self, a):
         self.a = a

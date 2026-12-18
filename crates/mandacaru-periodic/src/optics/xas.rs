@@ -9,19 +9,23 @@
 //! ```
 //!
 //! where $\langle \phi_i^a | r_\alpha | \phi_c^a \rangle$ separates into the radial dipole integral
-//! $\int u_i^a(r)\, r\, u_c^a(r)\, dr$ and the real spherical-harmonic Gaunt coefficient.
+//! $\int u_i^a(r)\, r\, u_c^a(r)\, dr$ over the augmentation sphere (beyond it the partial-wave
+//! expansion is not the wavefunction, and some stored waves grow without bound) and the angular
+//! factor of the projector's harmonic.
 
 use crate::{
     bloch_mesh::{MeshIndex, Sampler},
     invalid,
+    real::PeriodicReal,
     setup::remainder::projector_columns,
 };
-use mandacaru_math::{Result, C64};
+use mandacaru_math::{archive::Scalar, storage::Precision, Real, Result, C64};
 use mandacaru_paw::{
     generate::core_hole::CoreHole,
     multipole::{gaunt_grid, harmonic},
     record::PawDataset,
 };
+use num_complex::Complex;
 use serde_json::json;
 use std::f64::consts::PI;
 
@@ -75,16 +79,21 @@ impl Broadening {
         }
     }
 
-    /// Evaluate normalized broadening profile at detuning `de = omega - e_trans` and transition energy `e_trans`.
-    fn profile(&self, de: f64, e_trans: f64) -> f64 {
+    /// Evaluate normalized broadening profile at detuning `de = omega - e_trans` and transition
+    /// energy `e_trans`, in the scalar `R` of the spectrum (the widths are float64 inputs, rounded
+    /// once).
+    fn profile<R: Real>(&self, de: R, e_trans: R) -> R {
+        let (half, pi) = (R::constant(0.5), R::constant(PI));
         match *self {
             Self::Gaussian { fwhm } => {
-                let sigma = fwhm / (2.0 * (2.0 * std::f64::consts::LN_2).sqrt());
-                (-0.5 * (de / sigma).powi(2)).exp() / (sigma * (2.0 * PI).sqrt())
+                let sigma =
+                    R::constant(fwhm) / R::constant(2.0 * (2.0 * std::f64::consts::LN_2).sqrt());
+                let t = de / sigma;
+                (-half * (t * t)).exp() / (sigma * R::constant((2.0 * PI).sqrt()))
             }
             Self::Lorentzian { fwhm } => {
-                let gamma = 0.5 * fwhm;
-                (gamma / PI) / (de * de + gamma * gamma)
+                let gamma = half * R::constant(fwhm);
+                (gamma / pi) / (de * de + gamma * gamma)
             }
             Self::LorentzianRamp {
                 fwhm_0,
@@ -93,9 +102,10 @@ impl Broadening {
                 e_ramp_end,
             } => {
                 let (e_onset, e_ramp_end) = (
-                    e_onset.unwrap_or(f64::NEG_INFINITY),
-                    e_ramp_end.unwrap_or(f64::NEG_INFINITY),
+                    R::constant(e_onset.unwrap_or(f64::NEG_INFINITY)),
+                    R::constant(e_ramp_end.unwrap_or(f64::NEG_INFINITY)),
                 );
+                let (fwhm_0, fwhm_max) = (R::constant(fwhm_0), R::constant(fwhm_max));
                 let fwhm = if e_trans <= e_onset || e_ramp_end <= e_onset {
                     fwhm_0
                 } else if e_trans >= e_ramp_end {
@@ -104,8 +114,8 @@ impl Broadening {
                     let t = (e_trans - e_onset) / (e_ramp_end - e_onset);
                     fwhm_0 + t * (fwhm_max - fwhm_0)
                 };
-                let gamma = 0.5 * fwhm;
-                (gamma / PI) / (de * de + gamma * gamma)
+                let gamma = half * fwhm;
+                (gamma / pi) / (de * de + gamma * gamma)
             }
         }
     }
@@ -167,6 +177,9 @@ pub struct XasResult {
     /// What the calculation ran with that the request did not name: a core hole the dataset was
     /// not generated with (the spectrum is that of the dataset's own hole).
     pub warnings: Vec<String>,
+    /// The scalar the run was computed in: float32 for a float32 crystal (the values above are
+    /// this type's, carried to `f64`, the one place they leave it), else float64.
+    pub precision: Precision,
 }
 
 impl XasResult {
@@ -285,9 +298,17 @@ impl XasResult {
     }
 }
 
-/// Trapezoidal radial integral $\int u_1(r) r u_2(r) dr$ on the PAW radial grid.
-fn radial_dipole_integral(r: &[f64], u_1: &[f64], u_2: &[f64]) -> f64 {
-    let n = r.len().min(u_1.len()).min(u_2.len());
+/// Trapezoidal radial integral $\int u_1(r) r u_2(r) dr$ on the PAW radial grid, over the
+/// augmentation sphere of radius `r_cut` only.
+///
+/// The one-center term of the transition element belongs inside the sphere: beyond `r_cut` the
+/// partial-wave expansion is not the wavefunction. The stored all-electron partial waves are
+/// normalized only there, and some (the scattering references at negative energy) grow without
+/// bound past it, so the integral stops two nodes past `r_cut`, as every other one-center
+/// consumer does ([`mandacaru_paw::momentum::one_center_gradient`]).
+pub fn radial_dipole_integral(r: &[f64], u_1: &[f64], u_2: &[f64], r_cut: f64) -> f64 {
+    let inside = r.partition_point(|&x| x <= r_cut) + 2;
+    let n = r.len().min(u_1.len()).min(u_2.len()).min(inside);
     if n < 2 {
         return 0.0;
     }
@@ -388,7 +409,7 @@ fn core_dipole_table(
             if (l_i as i32 - l_c_i).abs() == 1 {
                 if let Some(ch) = dataset.channels.get(&(l_i as u32)) {
                     if let Some(u_i) = ch.ae_waves.get(rad_idx) {
-                        let rad = radial_dipole_integral(r, u_i.as_slice(), u_c);
+                        let rad = radial_dipole_integral(r, u_i.as_slice(), u_c, ch.r_cut);
                         for (alpha, &m_dir) in dir_m.iter().enumerate() {
                             xyz[alpha] = angular(m_dir, l_i, m_i, m_c) * (rad * norm_r);
                         }
@@ -402,11 +423,24 @@ fn core_dipole_table(
     Ok((core.energy, table, mismatch))
 }
 
-/// Evaluate PAW XAS / XANES cross-section on a converged periodic/box DFT state.
+/// Evaluate PAW XAS / XANES cross-section on a converged periodic/box DFT state, in the scalar
+/// of the crystal's precision: a float32 crystal runs the amplitudes, the oscillator strengths
+/// and the broadened sums in float32, and only the spectrum (the report) is `f64`.
 pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Result<XasResult> {
     if request.energies_ha.is_empty() {
         return Err(invalid("XAS calculation requires a nonempty energy grid"));
     }
+    super::in_scalar!(sampler, |read| xas_in(read, mesh, request))
+}
+
+fn xas_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &XasRequest,
+) -> Result<XasResult>
+where
+    Complex<R>: Scalar,
+{
     let setup = sampler.setup;
     let crystal = sampler.crystal;
     let fermi = sampler.state.fermi;
@@ -437,6 +471,17 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
 
     let (core_energy_ha, dipole_table, mismatch) =
         core_dipole_table(dataset, &atom_projectors, &request.core_hole)?;
+    // The dipole table is a one-center property of the dataset (float64 geometry): rounded once.
+    let dipole_table: Vec<Vec<[Complex<R>; 3]>> = dipole_table
+        .iter()
+        .map(|per_proj| {
+            per_proj
+                .iter()
+                .map(|xyz| xyz.map(|d| Complex::new(R::constant(d.re), R::constant(d.im))))
+                .collect()
+        })
+        .collect();
+    let core_energy: R = R::constant(core_energy_ha);
 
     let spins = crystal.spins;
     let degeneracy = crystal.degeneracy();
@@ -444,19 +489,25 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
     let all_bands: Vec<usize> = (0..total_bands).collect();
     let frames = sampler.frames(mesh, &vec![all_bands; spins], |_, _| Ok(()))?;
     let nk = mesh.points();
-    let weight_k = 1.0 / nk as f64;
-    let width = 1e-4f64;
+    let weight_k = R::constant(1.0 / nk as f64);
+    let width = R::constant(1e-4);
+    let degeneracy = R::constant(degeneracy);
     let polarization = request.polarization.map(|pol| {
         let norm = (pol[0] * pol[0] + pol[1] * pol[1] + pol[2] * pol[2])
             .sqrt()
             .max(1e-12);
-        [pol[0] / norm, pol[1] / norm, pol[2] / norm]
+        [pol[0] / norm, pol[1] / norm, pol[2] / norm].map(R::constant)
     });
+    // The occupation fraction below which a band is no final state, and the strength below which
+    // a transition is not dipole-allowed: the float64 values held above the rounding of the type.
+    let unocc_floor: R = mandacaru_math::raised_tolerance(1e-6, 8);
+    let allowed_floor: R = mandacaru_math::raised_tolerance(1e-10, 8);
+    let clamp = R::constant(60.0);
 
     // Locate LUMO and collect raw stick transitions.
-    let mut lumo_ha = f64::INFINITY;
-    let mut raw_transitions = Vec::new();
-    let mut first_allowed_ha = f64::INFINITY;
+    let mut lumo: Option<R> = None;
+    let mut sticks: Vec<Stick<R>> = Vec::new();
+    let mut first_allowed: Option<R> = None;
 
     for (s, channel) in frames.iter().enumerate() {
         for (k_idx, frame) in channel.iter().enumerate() {
@@ -466,21 +517,26 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
             for b in 0..total_bands {
                 let e_b = evals[b];
                 // Unoccupied fraction per spin orbital from converged Fermi level.
-                let arg = ((fermi - e_b) / width).clamp(-60.0, 60.0);
-                let unocc = 1.0 / (1.0 + arg.exp());
-                if unocc <= 1e-6 {
+                let mut arg = (fermi - e_b) / width;
+                if arg < -clamp {
+                    arg = -clamp;
+                } else if arg > clamp {
+                    arg = clamp;
+                }
+                let unocc = R::ONE / (R::ONE + arg.exp());
+                if unocc <= unocc_floor {
                     continue;
                 }
-                if e_b < lumo_ha {
-                    lumo_ha = e_b;
+                if lumo.is_none_or(|l| e_b < l) {
+                    lumo = Some(e_b);
                 }
 
                 // Sum |<psi_{nk,s}| r_alpha | phi_{c, m_c}>|^2 over the core magnetic sublevels
                 // m_c: every one of them is filled, so each is an initial state of the absorption.
-                let mut osc = [0.0f64; 3];
-                let mut osc_pol = 0.0f64;
+                let mut osc = [R::ZERO; 3];
+                let mut osc_pol = R::ZERO;
                 for mc_table in &dipole_table {
-                    let mut amp = [C64::default(); 3];
+                    let mut amp = [Complex::new(R::ZERO, R::ZERO); 3];
                     for (local_i, &(col, _, _, _)) in atom_projectors.iter().enumerate() {
                         let c_proj = proj[(b, col)];
                         let d_xyz = mc_table[local_i];
@@ -495,85 +551,113 @@ pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Res
                         osc_pol += (amp[0] * e[0] + amp[1] * e[1] + amp[2] * e[2]).norm_sqr();
                     }
                 }
-                let e_trans = e_b - core_energy_ha;
-                let osc_iso = (osc[0] + osc[1] + osc[2]) / 3.0;
+                let energy = e_b - core_energy;
+                let osc_iso = (osc[0] + osc[1] + osc[2]) / R::constant(3.0);
                 let prefactor = degeneracy * weight_k * unocc;
-                let (ox, oy, oz, oi) = (
-                    prefactor * osc[0],
-                    prefactor * osc[1],
-                    prefactor * osc[2],
-                    prefactor * osc_iso,
-                );
-                if oi > 1e-10 && e_trans < first_allowed_ha {
-                    first_allowed_ha = e_trans;
+                let strength = [prefactor * osc[0], prefactor * osc[1], prefactor * osc[2]];
+                let oi = prefactor * osc_iso;
+                if oi > allowed_floor && first_allowed.is_none_or(|f| energy < f) {
+                    first_allowed = Some(energy);
                 }
-                raw_transitions.push(XasTransition {
+                sticks.push(Stick {
                     spin: s,
                     k_index: k_idx,
                     band: b,
-                    energy_ha: e_trans,
+                    energy,
                     unoccupied_weight: unocc,
-                    osc_x: ox,
-                    osc_y: oy,
-                    osc_z: oz,
-                    osc_iso: oi,
-                    osc_pol: prefactor * osc_pol,
+                    strength,
+                    iso: oi,
+                    pol: prefactor * osc_pol,
                 });
             }
         }
     }
 
-    let energy_shift_ha = match request.dscf_onset_ha {
-        Some(onset) if first_allowed_ha.is_finite() => onset - first_allowed_ha,
-        _ => 0.0,
+    let energy_shift = match (request.dscf_onset_ha, first_allowed) {
+        (Some(onset), Some(first)) => R::constant(onset) - first,
+        _ => R::ZERO,
     };
-    for tr in &mut raw_transitions {
-        tr.energy_ha += energy_shift_ha;
+    for tr in &mut sticks {
+        tr.energy += energy_shift;
     }
-    let onset = if first_allowed_ha.is_finite() {
-        first_allowed_ha + energy_shift_ha
-    } else {
-        0.0
-    };
-    let broadening = request.broadening.resolved(onset);
+    let onset = first_allowed.map_or(R::ZERO, |first| first + energy_shift);
+    let broadening = request.broadening.resolved(onset.report());
 
     let n_e = request.energies_ha.len();
-    let mut sigma_x = vec![0.0f64; n_e];
-    let mut sigma_y = vec![0.0f64; n_e];
-    let mut sigma_z = vec![0.0f64; n_e];
-    let mut sigma_iso = vec![0.0f64; n_e];
-    let mut sigma_e = vec![0.0f64; n_e];
+    let omegas: Vec<R> = request
+        .energies_ha
+        .iter()
+        .map(|w| R::constant(*w))
+        .collect();
+    let mut sigma = vec![[R::ZERO; 5]; n_e];
+    let radiation = R::constant(4.0 * PI * PI / 137.035_999_084);
 
-    for tr in &raw_transitions {
-        let pre = 4.0 * PI * PI / 137.035_999_084 * tr.energy_ha.max(0.0);
-        for (ei, &omega) in request.energies_ha.iter().enumerate() {
-            let prof = broadening.profile(omega - tr.energy_ha, tr.energy_ha);
+    for tr in &sticks {
+        let positive = if tr.energy > R::ZERO {
+            tr.energy
+        } else {
+            R::ZERO
+        };
+        let pre = radiation * positive;
+        for (acc, &omega) in sigma.iter_mut().zip(&omegas) {
+            let prof = broadening.profile(omega - tr.energy, tr.energy);
             let factor = pre * prof;
-            sigma_x[ei] += factor * tr.osc_x;
-            sigma_y[ei] += factor * tr.osc_y;
-            sigma_z[ei] += factor * tr.osc_z;
-            sigma_iso[ei] += factor * tr.osc_iso;
-            sigma_e[ei] += factor * tr.osc_pol;
+            acc[0] += factor * tr.strength[0];
+            acc[1] += factor * tr.strength[1];
+            acc[2] += factor * tr.strength[2];
+            acc[3] += factor * tr.iso;
+            acc[4] += factor * tr.pol;
         }
     }
 
-    let sigma_pol = polarization.map(|_| sigma_e);
+    // The sums leave the scalar here: the spectrum is the report.
+    let column = |i: usize| -> Vec<f64> { sigma.iter().map(|row| row[i].report()).collect() };
+    let sigma_pol = polarization.map(|_| column(4));
+    let transitions = sticks
+        .iter()
+        .map(|t| XasTransition {
+            spin: t.spin,
+            k_index: t.k_index,
+            band: t.band,
+            energy_ha: t.energy.report(),
+            unoccupied_weight: t.unoccupied_weight.report(),
+            osc_x: t.strength[0].report(),
+            osc_y: t.strength[1].report(),
+            osc_z: t.strength[2].report(),
+            osc_iso: t.iso.report(),
+            osc_pol: t.pol.report(),
+        })
+        .collect();
 
     Ok(XasResult {
         absorbing_atom: request.absorbing_atom,
         element: dataset.symbol.clone(),
         core_hole: request.core_hole.clone(),
         core_energy_ha,
-        lumo_ha,
+        lumo_ha: lumo.map_or(f64::INFINITY, Real::report),
         dscf_onset_ha: request.dscf_onset_ha,
-        energy_shift_ha,
+        energy_shift_ha: energy_shift.report(),
         energies_ha: request.energies_ha.clone(),
-        sigma_x,
-        sigma_y,
-        sigma_z,
-        sigma_iso,
+        sigma_x: column(0),
+        sigma_y: column(1),
+        sigma_z: column(2),
+        sigma_iso: column(3),
         sigma_pol,
-        transitions: raw_transitions,
+        transitions,
         warnings: mismatch.into_iter().collect(),
+        precision: R::PRECISION,
     })
+}
+
+/// One dipole transition of the run, in the scalar of the crystal (reported as an
+/// [`XasTransition`]).
+struct Stick<R> {
+    spin: usize,
+    k_index: usize,
+    band: usize,
+    energy: R,
+    unoccupied_weight: R,
+    strength: [R; 3],
+    iso: R,
+    pol: R,
 }

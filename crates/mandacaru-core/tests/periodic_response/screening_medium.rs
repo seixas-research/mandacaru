@@ -408,6 +408,35 @@ fn turned_cube() -> Matrix3<f64> {
     Matrix3::identity() * SIDE * turn.matrix()
 }
 
+/// The plane-wave set of a float32 cell (its geometry rounded once, the norms formed in float32)
+/// is the float64 set: on a shell of a turned cell (vectors equal to the rounding of the cell), between
+/// shells, and at a wave vector off the origin.
+#[test]
+fn the_float32_plane_wave_sets_are_the_float64_ones_on_and_between_shells() {
+    let lattice = turned_cube();
+    let narrow = lattice.map(|v| v as f32);
+    let reciprocal = 2. * PI * lattice.try_inverse().unwrap().transpose();
+    let length =
+        |g: [i64; 3]| (reciprocal * Vector3::new(g[0] as f64, g[1] as f64, g[2] as f64)).norm();
+    let shortest = length([1, 1, 0]);
+    let between = 0.5 * (length([1, 0, 0]) + shortest);
+    let q = (reciprocal * Vector3::new(0.25, -1. / 3., 0.)).into();
+    let mut compared = 0;
+    for (q, cutoff) in [
+        ([0.; 3], shortest),
+        ([0.; 3], between),
+        ([0.; 3], 2.4),
+        (q, 2.4),
+        (q, between),
+    ] {
+        let wide = within(&lattice, q, cutoff);
+        let low = within(&narrow, q.map(|v| v as f32), cutoff as f32);
+        assert_eq!(wide, low, "q {q:?}, cutoff {cutoff}");
+        compared += wide.len();
+    }
+    println!("float32 plane-wave sets equal the float64 ones ({compared} vectors over 5 cuts)");
+}
+
 #[test]
 fn a_cutoff_on_a_shell_takes_the_whole_shell_and_one_between_shells_the_plain_cut() {
     let lattice = turned_cube();
@@ -537,8 +566,8 @@ fn the_float32_polarizability_and_dyson_solution_follow_the_float64_ones() {
         let (chi, vectors) = medium64
             .polarizability(q.into(), &g, &pairs64, points.len())
             .unwrap();
-        let (chi32, _) = medium32
-            .polarizability(q.into(), &g, &pairs32, points.len())
+        let (chi32, vectors32) = medium32
+            .polarizability(q.map(|v| v as f32).into(), &g, &pairs32, points.len())
             .unwrap();
         let scale = chi.iter().fold(0f64, |m, v| m.max(v.norm()));
         assert!(scale > 1e-5, "the reference chi vanishes");
@@ -547,7 +576,7 @@ fn the_float32_polarizability_and_dyson_solution_follow_the_float64_ones() {
         });
         worst_chi = worst_chi.max(miss / scale);
         let exact = mandacaru_periodic::screening::dyson(&ctx, &chi, &vectors).unwrap();
-        let low = mandacaru_periodic::screening::dyson(&ctx, &chi32, &vectors).unwrap();
+        let low = mandacaru_periodic::screening::dyson(&ctx, &chi32, &vectors32).unwrap();
         let distance = |a: &DMatrix<C64>, b: &DMatrix<num_complex::Complex<f32>>| {
             let top = a.iter().fold(0f64, |m, v| m.max(v.norm()));
             a.iter().zip(b.iter()).fold(0f64, |m, (x, y)| {
@@ -628,4 +657,35 @@ fn the_float32_weight_of_a_near_degenerate_pair_stays_close_to_the_difference_qu
     // second order in the gap), 4.2e-5 above it, just past the threshold, where the float32
     // occupations' rounding is divided by the gap (1e-3 Ha: 3e-6; 1e-2 Ha: 5e-7).
     assert!(worst_below < 1e-6 && worst_above < 1e-4);
+}
+
+/// The bare Coulomb kernel `v(q + G)` of every truncation is formed in the scalar of the wave
+/// vector: float32 follows float64 to its rounding, and the vanishing vector gives the same limit.
+#[test]
+fn the_float32_coulomb_kernel_follows_float64_for_every_truncation() {
+    use mandacaru_periodic::screening::interaction::{coulomb_kernel, CoulombTruncation};
+    let cases = [
+        CoulombTruncation::None,
+        CoulombTruncation::Slab2D {
+            axis: 2,
+            thickness: 12.,
+        },
+        CoulombTruncation::Spherical0D { radius: 9. },
+    ];
+    let vectors = [
+        [0.31, -0.22, 0.17],
+        [1.4, 0.2, -2.3],
+        [0.05, 0.0, 0.4],
+        [0., 0., 0.],
+    ];
+    for truncation in cases {
+        for v in vectors {
+            let wide: f64 = coulomb_kernel(v, truncation);
+            let narrow: f32 = coulomb_kernel(v.map(|x| x as f32), truncation);
+            assert!(
+                (wide - f64::from(narrow)).abs() <= 2e-5 * wide.abs().max(1.),
+                "{truncation:?} at {v:?}: {wide} vs {narrow}"
+            );
+        }
+    }
 }

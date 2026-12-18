@@ -57,6 +57,9 @@ pub struct MolecularCorrections {
     /// `FrozenCore`).
     pub hybrid_core_supported: bool,
     pub hubbard: Option<crate::hubbard::MolecularHubbard>,
+    /// The spheres' exact one-center Hartree and exchange-correlation remainders (a setup of
+    /// datasets; `None` for custom corrections, which keep the linearized one-center terms).
+    pub spheres: Option<crate::sphere_terms::MolecularSpheres>,
     pub projections: Option<Vec<DMatrix<f64>>>,
     pub electrostatic: Option<DMatrix<f64>>,
     pub ionic: Option<Vec<f64>>,
@@ -1040,6 +1043,9 @@ impl MolecularIntegrals {
             } else {
                 PairCorrection::congruence(&mut [pairs], &lowdin);
             }
+            if let Some(spheres) = c.spheres.as_mut() {
+                spheres.set_frame(&lowdin);
+            }
             if let Some(hubbard) = c.hubbard.as_mut() {
                 for shell in &mut hubbard.shells {
                     let q_raw = lowdin.transpose() * &shell.q_ao;
@@ -1623,6 +1629,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 PairCorrection::congruence(&mut [pairs, &mut dft.pairs], &frame);
             } else {
                 PairCorrection::congruence(&mut [pairs], &frame);
+            }
+            if let Some(spheres) = c.spheres.as_mut() {
+                spheres.set_frame(&frame);
             }
             if let Some(hubbard) = c.hubbard.as_mut() {
                 for shell in &mut hubbard.shells {

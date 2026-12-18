@@ -61,6 +61,19 @@ def test_a_reduced_mesh_lists_its_operations_with_their_atom_maps(tmp_path):
     assert all(sorted(m) == [0] for m in operations["atom_maps"])
 
 
+def test_the_grid_option_takes_three_node_counts_as_a_tuple_or_a_list(tmp_path):
+    atoms = bulk("Al", "fcc", a=4.05)
+    for counts in ((12, 12, 12), [12, 12, 12]):
+        payload = snapshot(atoms, tmp_path / "grid.json", grid=counts, kpts={"size": (1, 1, 1), "gamma": True},
+                           smearing={"method": "fermi-dirac", "width": 0.3}, symmetry=False)
+        assert payload["grid"]["shape"] == [12, 12, 12]
+        (tmp_path / "grid.json").unlink()
+    for wrong in ((12, 12), (12, 12, 0), (12.0, 12, 12), "abc"):
+        atoms.calc = Mandacaru(method="dft", basis=BASIS, trace=False, grid=wrong)
+        with pytest.raises(ValueError, match="three positive integers"):
+            atoms.get_potential_energy()
+
+
 # --------------------------------------------------------------------------- #
 # The Rust crystal basis honors the confinement options as the molecular builder does.
 # --------------------------------------------------------------------------- #

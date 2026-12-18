@@ -62,8 +62,10 @@ the bond and puts it back on the two atoms:
 ```
 
 Spin-resolved densities, individual molecular orbitals, and fields of a crystal
-are not yet available ([open items](#not-yet-available)); asking a crystal for any field
-(`volumetric_field`, `write_cube`, `natural_orbitals`, `Viewer3D`) raises `NotImplementedError`. A frozen core is refilled
+are not yet available ([open items](#not-yet-available)); asking an orbital-basis crystal for any field
+(`volumetric_field`, `write_cube`, `natural_orbitals`, `Viewer3D`) raises `NotImplementedError`. A crystal in a
+plane-wave basis gives `volumetric_field("density")` and `("orbital_density", band, state=k-point)` on the grid of
+the solve: the smooth valence part, as for a molecule, with the augmentation charge reported apart. A frozen core is refilled
 before the density is built, so an all-electron density integrates to the full
 electron count whatever the active space.
 

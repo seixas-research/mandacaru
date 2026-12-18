@@ -292,13 +292,26 @@ fn chain_build(
         symmetry,
         skew,
         environment,
+        "float64",
     )
 }
 
 /// [`chain`] (or [`chain_symmetric`], which keeps its space group) on the context `ctx`, whatever
 /// its threads, layout and memory limit.
 pub fn chain_in(ctx: Context, size: [usize; 3], symmetry: bool) -> (Context, Wannier) {
-    chain_on_context(ctx, size, None, "lda-sr", false, symmetry, [0.; 2], None)
+    chain_on_context(
+        ctx, size, None, "lda-sr", false, symmetry, [0.; 2], None, "float64",
+    )
+}
+
+/// [`chain`] solved and localized in `precision` (`"float32"` or `"float64"`), on the restricted
+/// chain, or with `spinor` the noncollinear one on the `lda-fr` set.
+pub fn chain_in_precision(size: [usize; 3], precision: &str, spinor: bool) -> (Context, Wannier) {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let set = if spinor { "lda-fr" } else { "lda-sr" };
+    chain_on_context(
+        ctx, size, None, set, spinor, false, [0.; 2], None, precision,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,6 +324,7 @@ fn chain_on_context(
     symmetry: bool,
     skew: [f64; 2],
     environment: Option<&str>,
+    precision: &str,
 ) -> (Context, Wannier) {
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join(dataset_set);
@@ -347,7 +361,7 @@ fn chain_on_context(
         kpoints_frac: vec![[0., 0., 0.]],
         weights: vec![1.],
         functional: "lda".into(),
-        precision: "float64".into(),
+        precision: precision.into(),
         basis_size: environment.unwrap_or("SZ").into(),
         spinor,
         spin: moments.is_some(),

@@ -217,7 +217,7 @@ fn geometry_key(c: &Crystal, setup: &Setup) -> Result<u64> {
     Ok(hasher.finish())
 }
 
-pub(crate) fn description(c: &Crystal) -> Result<&Description> {
+pub(crate) fn description<R: PeriodicReal>(c: &Crystal<R>) -> Result<&Description> {
     if let Some(cause) = &c.description_unavailable {
         return Err(Error::Unsupported(format!(
             "crystal forces and stress are not available for this crystal: {cause}"

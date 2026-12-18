@@ -1,25 +1,35 @@
-//! Not-a-knot cubic interpolation on increasing, nonuniform nodes.
+//! Not-a-knot cubic interpolation on increasing, nonuniform nodes, in the scalar of the table
+//! (`f32` or `f64`: one implementation, the arithmetic of each is its own).
 use super::invalid;
-use crate::{finite, Buffer, Context, Result};
+use crate::{finite, Buffer, Context, Real, Result};
 
-pub fn compute_not_a_knot_second_derivatives(
-    x: &[f64],
-    y: &[f64],
-    second: &mut [f64],
-    upper: &mut [f64],
+pub fn compute_not_a_knot_second_derivatives<R: Real>(
+    x: &[R],
+    y: &[R],
+    second: &mut [R],
+    upper: &mut [R],
 ) {
     let n = x.len();
+    let (zero, one, two, six) = (R::ZERO, R::ONE, R::constant(2.), R::constant(6.));
     for i in 1..n - 1 {
         let h0 = x[i] - x[i - 1];
         let h1 = x[i + 1] - x[i];
         let (lower, diagonal, up) = if i == 1 {
-            (0., h0 * (1. + h0 / h1) + 2. * (h0 + h1), h1 - h0 * h0 / h1)
+            (
+                zero,
+                h0 * (one + h0 / h1) + two * (h0 + h1),
+                h1 - h0 * h0 / h1,
+            )
         } else if i == n - 2 {
-            (h0 - h1 * h1 / h0, 2. * (h0 + h1) + h1 * (1. + h1 / h0), 0.)
+            (
+                h0 - h1 * h1 / h0,
+                two * (h0 + h1) + h1 * (one + h1 / h0),
+                zero,
+            )
         } else {
-            (h0, 2. * (h0 + h1), h1)
+            (h0, two * (h0 + h1), h1)
         };
-        let rhs = 6. * ((y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0);
+        let rhs = six * ((y[i + 1] - y[i]) / h1 - (y[i] - y[i - 1]) / h0);
         let pivot = diagonal - lower * upper[i - 1];
         upper[i] = up / pivot;
         second[i] = (rhs - lower * second[i - 1]) / pivot;
@@ -29,8 +39,8 @@ pub fn compute_not_a_knot_second_derivatives(
     }
     let first = (x[1] - x[0]) / (x[2] - x[1]);
     let last = (x[n - 1] - x[n - 2]) / (x[n - 2] - x[n - 3]);
-    second[0] = (1. + first) * second[1] - first * second[2];
-    second[n - 1] = (1. + last) * second[n - 2] - last * second[n - 3];
+    second[0] = (one + first) * second[1] - first * second[2];
+    second[n - 1] = (one + last) * second[n - 2] - last * second[n - 3];
 }
 
 /// The interval `[x[i], x[i + 1])` of the strictly increasing knots `x` (at least two) that holds
@@ -45,10 +55,12 @@ pub fn compute_not_a_knot_second_derivatives(
 /// the whole table. The interval is therefore the same as that of the search whatever the
 /// guess, and everything computed from it is bit for bit what it was.
 #[inline]
-pub fn interval(x: &[f64], at: f64) -> usize {
+pub fn interval<R: Real>(x: &[R], at: R) -> usize {
     let last = x.len() - 2;
     let span = x[last + 1] - x[0];
-    let mut i = (((at - x[0]) / span * (last + 1) as f64) as usize).min(last);
+    // The guess is a position, an index: it leaves the scalar through `report` only to be cast.
+    let mut i = ((at - x[0]) / span * R::constant((last + 1) as f64)).report() as usize;
+    i = i.min(last);
     if i > 0 && at < x[i] {
         i -= 1;
     } else if i < last && x[i + 1] <= at {
@@ -64,27 +76,29 @@ pub fn interval(x: &[f64], at: f64) -> usize {
 /// The value and the slope at `at` of the not-a-knot cubic through `(x, y)` whose curvature at the
 /// knots is `s`; `x` increases strictly (see [`interval`]).
 #[inline]
-pub fn eval_cubic(x: &[f64], y: &[f64], s: &[f64], at: f64) -> (f64, f64) {
+pub fn eval_cubic<R: Real>(x: &[R], y: &[R], s: &[R], at: R) -> (R, R) {
     let i = interval(x, at);
     let h = x[i + 1] - x[i];
     let b = (at - x[i]) / h;
-    let a = 1. - b;
+    let a = R::ONE - b;
+    let (three, six) = (R::constant(3.), R::constant(6.));
     (
         a * y[i]
             + b * y[i + 1]
-            + ((a * a * a - a) * s[i] + (b * b * b - b) * s[i + 1]) * h * h / 6.,
-        (y[i + 1] - y[i]) / h + ((1. - 3. * a * a) * s[i] + (3. * b * b - 1.) * s[i + 1]) * h / 6.,
+            + ((a * a * a - a) * s[i] + (b * b * b - b) * s[i + 1]) * h * h / six,
+        (y[i + 1] - y[i]) / h
+            + ((R::ONE - three * a * a) * s[i] + (three * b * b - R::ONE) * s[i + 1]) * h / six,
     )
 }
 
 #[derive(Debug)]
-pub struct Cubic {
-    pub knots: Buffer<f64>,
-    pub values: Buffer<f64>,
-    second: Buffer<f64>,
+pub struct Cubic<R: Real = f64> {
+    pub knots: Buffer<R>,
+    pub values: Buffer<R>,
+    second: Buffer<R>,
 }
-impl Cubic {
-    pub fn new(ctx: &Context, knots: Buffer<f64>, values: Buffer<f64>) -> Result<Self> {
+impl<R: Real> Cubic<R> {
+    pub fn new(ctx: &Context, knots: Buffer<R>, values: Buffer<R>) -> Result<Self> {
         let n = knots.as_slice().len();
         let x = knots.as_slice();
         let y = values.as_slice();
@@ -95,8 +109,8 @@ impl Cubic {
         }
         finite(x, "spline knots")?;
         finite(y, "spline values")?;
-        let mut second = ctx.allocate::<f64>(n)?;
-        let mut upper = ctx.allocate::<f64>(n)?;
+        let mut second = ctx.allocate::<R>(n)?;
+        let mut upper = ctx.allocate::<R>(n)?;
         compute_not_a_knot_second_derivatives(x, y, second.as_mut_slice(), upper.as_mut_slice());
         finite(second.as_slice(), "spline curvature")?;
         Ok(Self {
@@ -113,11 +127,11 @@ impl Cubic {
         })
     }
     /// Second derivatives at the knots (the spline's curvature).
-    pub fn curvature(&self) -> &[f64] {
+    pub fn curvature(&self) -> &[R] {
         self.second.as_slice()
     }
     #[inline]
-    pub fn value_slope(&self, at: f64) -> (f64, f64) {
+    pub fn value_slope(&self, at: R) -> (R, R) {
         eval_cubic(
             self.knots.as_slice(),
             self.values.as_slice(),
@@ -128,14 +142,15 @@ impl Cubic {
 
     /// Regular small-$r$ $C^1$ continuation $R(r) = (r/r_0)^l (c_0 + c_2 (r/r_0)^2)$ for $0 \le r < r_0$
     /// matching $(y_0, y'_0)$ at $r_0 > 0$; returns `(R(r), dR/dr)`.
-    pub fn small_r_continue(y0: f64, y0_prime: f64, l: usize, r0: f64, r: f64) -> (f64, f64) {
-        if r0 <= 0. || !r.is_finite() {
-            return (y0, 0.);
+    pub fn small_r_continue(y0: R, y0_prime: R, l: usize, r0: R, r: R) -> (R, R) {
+        if r0 <= R::ZERO || !r.is_finite() {
+            return (y0, R::ZERO);
         }
-        let r = r.max(0.);
+        let r = if r > R::ZERO { r } else { R::ZERO };
         let t = r / r0;
-        let lf = l as f64;
-        let c0 = 0.5 * ((lf + 2.) * y0 - r0 * y0_prime);
+        let lf = R::constant(l as f64);
+        let (half, two) = (R::constant(0.5), R::constant(2.));
+        let c0 = half * ((lf + two) * y0 - r0 * y0_prime);
         let c2 = y0 - c0;
         if l == 0 {
             return (c0 + c2 * t * t, y0_prime * t);
@@ -144,27 +159,28 @@ impl Cubic {
         let tl = tl_1 * t;
         (
             (c0 + c2 * t * t) * tl,
-            (lf * c0 * tl_1 + (lf + 2.) * c2 * tl * t) / r0,
+            (lf * c0 * tl_1 + (lf + two) * c2 * tl * t) / r0,
         )
     }
 
     /// Reduced regular continuation factor $(R(r) / r^l, \frac{d}{dr}(R(r) / r^l))$ for $0 \le r < r_0$.
-    pub fn small_r_factor(y0: f64, y0_prime: f64, l: usize, r0: f64, r: f64) -> (f64, f64) {
-        if r0 <= 0. || !r.is_finite() {
-            return (y0, 0.);
+    pub fn small_r_factor(y0: R, y0_prime: R, l: usize, r0: R, r: R) -> (R, R) {
+        if r0 <= R::ZERO || !r.is_finite() {
+            return (y0, R::ZERO);
         }
-        let r = r.max(0.);
+        let r = if r > R::ZERO { r } else { R::ZERO };
         let t = r / r0;
-        let lf = l as f64;
-        let c0 = 0.5 * ((lf + 2.) * y0 - r0 * y0_prime);
+        let lf = R::constant(l as f64);
+        let (half, two) = (R::constant(0.5), R::constant(2.));
+        let c0 = half * ((lf + two) * y0 - r0 * y0_prime);
         let c2 = y0 - c0;
         let rl = r0.powi(l as i32);
-        ((c0 + c2 * t * t) / rl, 2. * c2 * r / (rl * r0 * r0))
+        ((c0 + c2 * t * t) / rl, two * c2 * r / (rl * r0 * r0))
     }
 
     /// Evaluate `(R(r), dR/dr)` with regular $r^l(a + b r^2)$ $C^1$ continuation below `knots[0]`.
     #[inline]
-    pub fn value_slope_regular(&self, r: f64, l: usize) -> (f64, f64) {
+    pub fn value_slope_regular(&self, r: R, l: usize) -> (R, R) {
         self.value_slope_regular_with(r, l, |at| self.value_slope(at))
     }
 
@@ -174,17 +190,17 @@ impl Cubic {
     #[inline]
     pub fn value_slope_regular_with(
         &self,
-        r: f64,
+        r: R,
         l: usize,
-        mut sample: impl FnMut(f64) -> (f64, f64),
-    ) -> (f64, f64) {
+        mut sample: impl FnMut(R) -> (R, R),
+    ) -> (R, R) {
         let r0 = self.knots.as_slice()[0];
         if r < r0 {
-            if r0 > 0. {
+            if r0 > R::ZERO {
                 let (y0, y0p) = sample(r0);
                 return Self::small_r_continue(y0, y0p, l, r0, r);
             }
-            return (self.values.as_slice()[0], 0.);
+            return (self.values.as_slice()[0], R::ZERO);
         }
         sample(r)
     }
@@ -192,15 +208,16 @@ impl Cubic {
 
 /// Quadrature weights for [`simpson`] on strictly increasing nodes `x`, so
 /// `simpson_weights(x).dot(y)` matches `simpson(x, y)` on uniform and non-uniform meshes.
-pub fn simpson_weights(x: &[f64]) -> Result<Vec<f64>> {
+pub fn simpson_weights<R: Real>(x: &[R]) -> Result<Vec<R>> {
     if x.len() < 2 || x.windows(2).any(|w| w[1] <= w[0]) {
         return Err(invalid("invalid Simpson nodes"));
     }
     finite(x, "quadrature nodes")?;
     let n = x.len();
-    let mut w = vec![0.; n];
+    let (two, three, six) = (R::constant(2.), R::constant(3.), R::constant(6.));
+    let mut w = vec![R::ZERO; n];
     if n == 2 {
-        let half = 0.5 * (x[1] - x[0]);
+        let half = R::constant(0.5) * (x[1] - x[0]);
         w[0] = half;
         w[1] = half;
         return Ok(w);
@@ -208,30 +225,35 @@ pub fn simpson_weights(x: &[f64]) -> Result<Vec<f64>> {
     for i in (0..n - 2).step_by(2) {
         let a = x[i + 1] - x[i];
         let b = x[i + 2] - x[i + 1];
-        let scale = (a + b) / 6.;
-        w[i] += scale * (2. - b / a);
+        let scale = (a + b) / six;
+        w[i] += scale * (two - b / a);
         w[i + 1] += scale * (a + b).powi(2) / (a * b);
-        w[i + 2] += scale * (2. - a / b);
+        w[i + 2] += scale * (two - a / b);
     }
     if n % 2 == 0 {
         let a = x[n - 2] - x[n - 3];
         let b = x[n - 1] - x[n - 2];
-        w[n - 1] += (2. * b * b + 3. * a * b) / (6. * (a + b));
-        w[n - 2] += (b * b + 3. * a * b) / (6. * a);
-        w[n - 3] -= b.powi(3) / (6. * a * (a + b));
+        w[n - 1] += (two * b * b + three * a * b) / (six * (a + b));
+        w[n - 2] += (b * b + three * a * b) / (six * a);
+        w[n - 3] -= b.powi(3) / (six * a * (a + b));
     }
     Ok(w)
 }
 
 /// Composite quadratic interpolation, including the last-interval correction
 /// on an even number of nodes. Supports unequal radial steps.
-pub fn simpson(x: &[f64], y: &[f64]) -> Result<f64> {
+pub fn simpson<R: Real>(x: &[R], y: &[R]) -> Result<R> {
     if x.len() != y.len() {
         return Err(invalid("invalid Simpson nodes"));
     }
     let weights = simpson_weights(x)?;
     finite(y, "quadrature samples")?;
-    Ok(weights.iter().zip(y).map(|(w, y)| w * y).sum())
+    // The sum starts from negative zero and runs in order, as the sum of a float iterator does.
+    let mut sum = -R::ZERO;
+    for (w, y) in weights.iter().zip(y) {
+        sum += *w * *y;
+    }
+    Ok(sum)
 }
 
 #[cfg(test)]

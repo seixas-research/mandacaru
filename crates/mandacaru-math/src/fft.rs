@@ -1,6 +1,7 @@
 //! Bounded reusable FFT workspaces; no process-global plans or thread pools.
 use super::{invalid, SpatialGrid};
 use crate::plane::Plane;
+use crate::wave_sphere::Support;
 use crate::{product, Buffer, Context, Real, Reservation, Result};
 use nalgebra::{Matrix3, Vector3};
 use num_complex::Complex;
@@ -14,7 +15,7 @@ pub const PARALLEL_POINTS: usize = 32768;
 /// The most lines of an axis that a worker gathers into its scratch and transforms in one call
 /// (it holds `BATCH_LINES x n` complex numbers, `n` the longest axis); a context that cannot
 /// spare it uses fewer, down to one line. A line's numbers do not depend on the batch it is in.
-const BATCH_LINES: usize = 8;
+const BATCH_LINES: usize = 32;
 
 /// The float32 instance of [`Fft3`].
 pub type Fft3f32 = Fft3<f32>;
@@ -111,6 +112,10 @@ impl<F: Real> Fft3<F> {
             .first()
             .map_or(0, |worker| worker.scratch.as_slice().len())
     }
+    /// The shape of the grid the transform runs on.
+    pub fn shape(&self) -> [usize; 3] {
+        self.shape
+    }
     pub fn transform(&mut self, values: &mut [Complex<F>], inverse: bool) -> Result<()> {
         self.transform_filled(values, inverse, self.shape)
     }
@@ -142,6 +147,121 @@ impl<F: Real> Fft3<F> {
             return Ok(());
         }
         context.run(|| self.transform_inner(values, inverse, filled))
+    }
+    /// The transform of a box whose coefficients are those of a plane-wave sphere (`support`: the
+    /// lines of the box it occupies). Inverse (`G` to `r`), the box is zero outside the support
+    /// and the whole transform is the result; forward (`r` to `G`), only the coefficients inside
+    /// the support are defined on return (the rest of `values` holds partial results that mean
+    /// nothing). The lines of the box outside the support carry nothing, so they are not
+    /// transformed: about 1.7 of the 3 passes of a whole box for a sphere of a quarter of the box
+    /// (the box a density needs, twice the sphere's reach on every axis). Every line it transforms
+    /// is the line [`Fft3::transform`] transforms, in the order z, y, x going in and x, y, z coming
+    /// out.
+    pub fn transform_sphere(
+        &mut self,
+        values: &mut [Complex<F>],
+        inverse: bool,
+        support: &Support,
+    ) -> Result<()> {
+        let context = self.context.clone();
+        if F::transform_on_device(&context, self.shape, values, inverse)? {
+            return Ok(());
+        }
+        context.run(|| self.transform_pruned(values, inverse, support))
+    }
+    fn transform_pruned(
+        &mut self,
+        values: &mut [Complex<F>],
+        inverse: bool,
+        support: &Support,
+    ) -> Result<()> {
+        if values.len() != product(&self.shape)? {
+            return Err(invalid("FFT input does not match its shape"));
+        }
+        let [nx, ny, nz] = self.shape;
+        if support.planes() != nx {
+            return Err(invalid(
+                "the support of a sphere does not match the FFT box",
+            ));
+        }
+        let worker_count = if values.len() >= PARALLEL_POINTS {
+            self.workers.len()
+        } else {
+            1
+        };
+        let scale = inverse.then(|| F::constant(1. / values.len() as f64));
+        let order = if inverse { [2, 1, 0] } else { [0, 1, 2] };
+        for axis in order {
+            let plan = if inverse {
+                self.backward[axis].clone()
+            } else {
+                self.forward[axis].clone()
+            };
+            let plane_len = ny * nz;
+            match axis {
+                2 => {
+                    // The lines along z of the occupied rows, a run of rows being a batch of
+                    // complete lines.
+                    let mut items: Vec<&mut [Complex<F>]> = Vec::new();
+                    for (x, plane) in values.chunks_mut(plane_len).enumerate() {
+                        let mut rest = plane;
+                        let mut consumed = 0;
+                        for &(start, length) in support.runs(x) {
+                            let (_, tail) = rest.split_at_mut(start * nz - consumed);
+                            let (item, tail) = tail.split_at_mut(length * nz);
+                            items.push(item);
+                            rest = tail;
+                            consumed = (start + length) * nz;
+                        }
+                    }
+                    let groups = balanced(items, worker_count);
+                    mandacaru_kernels::runtime::region(|scope| {
+                        for (group, worker) in groups.into_iter().zip(&mut self.workers) {
+                            let plan = &plan;
+                            scope.spawn(move || {
+                                for item in group {
+                                    plan.process_with_scratch(item, worker.scratch.as_mut_slice());
+                                }
+                            });
+                        }
+                    });
+                }
+                1 => {
+                    // The lines along y of the occupied planes.
+                    let items: Vec<&mut [Complex<F>]> = values
+                        .chunks_mut(plane_len)
+                        .enumerate()
+                        .filter(|(x, _)| support.plane(*x))
+                        .map(|(_, plane)| plane)
+                        .collect();
+                    let groups = balanced(items, worker_count);
+                    mandacaru_kernels::runtime::region(|scope| {
+                        for (group, worker) in groups.into_iter().zip(&mut self.workers) {
+                            let plan = &plan;
+                            scope.spawn(move || {
+                                let line = &mut worker.line.as_mut_slice()[..ny];
+                                for plane in group {
+                                    for z in 0..nz {
+                                        for y in 0..ny {
+                                            line[y] = plane[y * nz + z];
+                                        }
+                                        plan.process_with_scratch(
+                                            line,
+                                            worker.scratch.as_mut_slice(),
+                                        );
+                                        for y in 0..ny {
+                                            plane[y * nz + z] = line[y];
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                _ => self.x_pass(values, &plan, scale, (ny, nz), worker_count),
+            }
+        }
+        Ok(())
     }
     fn transform_inner(
         &mut self,
@@ -216,70 +336,102 @@ impl<F: Real> Fft3<F> {
                 });
             } else {
                 // The lines along x of the first `cols` points along z of the first `rows` rows
-                // (the corner alone after an inverse transform of a corner). The rows are what
-                // the workers share, so a corner is split as evenly as a whole box; a worker
-                // gathers up to `batch` neighboring lines of a row (contiguous in memory at
-                // every x) into its scratch, transforms them in one call and writes them back.
+                // (the corner alone after an inverse transform of a corner).
                 let (rows, cols) = if inverse { (fy, fz) } else { (ny, nz) };
-                let batch = self.batch;
-                let per = rows.div_ceil(worker_count);
-                let mut stripes: Vec<Vec<&mut [Complex<F>]>> = (0..rows.div_ceil(per))
-                    .map(|_| Vec::with_capacity(nx))
-                    .collect();
-                for plane in values.chunks_mut(plane_len) {
-                    for (stripe, slice) in stripes
-                        .iter_mut()
-                        .zip(plane[..rows * nz].chunks_mut(per * nz))
-                    {
-                        stripe.push(slice);
-                    }
-                }
-                mandacaru_kernels::runtime::region(|scope| {
-                    for (mut stripe, worker) in stripes.into_iter().zip(&mut self.workers) {
-                        let task = move || {
-                            let lines = worker.line.as_mut_slice();
-                            for row in 0..stripe[0].len() / nz {
-                                let mut z = 0;
-                                while z < cols {
-                                    let count = batch.min(cols - z);
-                                    let at = row * nz + z;
-                                    for x in 0..nx {
-                                        for (l, value) in
-                                            stripe[x][at..at + count].iter().enumerate()
-                                        {
-                                            lines[l * nx + x] = *value;
-                                        }
-                                    }
-                                    plan.process_with_scratch(
-                                        &mut lines[..count * nx],
-                                        worker.scratch.as_mut_slice(),
-                                    );
-                                    for x in 0..nx {
-                                        let out = &mut stripe[x][at..at + count];
-                                        match scale {
-                                            Some(scale) => {
-                                                for (l, value) in out.iter_mut().enumerate() {
-                                                    *value = lines[l * nx + x] * scale;
-                                                }
-                                            }
-                                            None => {
-                                                for (l, value) in out.iter_mut().enumerate() {
-                                                    *value = lines[l * nx + x];
-                                                }
-                                            }
-                                        }
-                                    }
-                                    z += count;
-                                }
-                            }
-                        };
-                        scope.spawn(task);
-                    }
-                });
+                let plan = plan.clone();
+                self.x_pass(values, &plan, scale, (rows, cols), worker_count);
             }
         }
         Ok(())
     }
+
+    /// The lines along x of the first `cols` points along z of the first `rows` rows of the box.
+    /// The rows are what the workers share, so a corner is split as evenly as a whole box; a
+    /// worker gathers up to `batch` neighboring lines of a row (contiguous in memory at every x)
+    /// into its scratch, transforms them in one call and writes them back (times `scale`).
+    fn x_pass(
+        &mut self,
+        values: &mut [Complex<F>],
+        plan: &Arc<dyn Fft<F>>,
+        scale: Option<F>,
+        (rows, cols): (usize, usize),
+        worker_count: usize,
+    ) {
+        let [nx, ny, nz] = self.shape;
+        let plane_len = ny * nz;
+        let batch = self.batch;
+        let per = rows.div_ceil(worker_count);
+        let mut stripes: Vec<Vec<&mut [Complex<F>]>> = (0..rows.div_ceil(per))
+            .map(|_| Vec::with_capacity(nx))
+            .collect();
+        for plane in values.chunks_mut(plane_len) {
+            for (stripe, slice) in stripes
+                .iter_mut()
+                .zip(plane[..rows * nz].chunks_mut(per * nz))
+            {
+                stripe.push(slice);
+            }
+        }
+        mandacaru_kernels::runtime::region(|scope| {
+            for (mut stripe, worker) in stripes.into_iter().zip(&mut self.workers) {
+                let task = move || {
+                    let lines = worker.line.as_mut_slice();
+                    for row in 0..stripe[0].len() / nz {
+                        let mut z = 0;
+                        while z < cols {
+                            let count = batch.min(cols - z);
+                            let at = row * nz + z;
+                            for x in 0..nx {
+                                for (l, value) in stripe[x][at..at + count].iter().enumerate() {
+                                    lines[l * nx + x] = *value;
+                                }
+                            }
+                            plan.process_with_scratch(
+                                &mut lines[..count * nx],
+                                worker.scratch.as_mut_slice(),
+                            );
+                            for x in 0..nx {
+                                let out = &mut stripe[x][at..at + count];
+                                match scale {
+                                    Some(scale) => {
+                                        for (l, value) in out.iter_mut().enumerate() {
+                                            *value = lines[l * nx + x] * scale;
+                                        }
+                                    }
+                                    None => {
+                                        for (l, value) in out.iter_mut().enumerate() {
+                                            *value = lines[l * nx + x];
+                                        }
+                                    }
+                                }
+                            }
+                            z += count;
+                        }
+                    }
+                };
+                scope.spawn(task);
+            }
+        });
+    }
+}
+/// The `items` dealt to `groups` groups so that the groups hold about equal numbers of elements
+/// (the largest item to the lightest group); the groups are as many as asked, possibly empty.
+fn balanced<T>(items: Vec<&mut [T]>, groups: usize) -> Vec<Vec<&mut [T]>> {
+    let groups = groups.max(1);
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].len()));
+    let mut load = vec![0usize; groups];
+    let mut owner = vec![0usize; items.len()];
+    for i in order {
+        let lightest = (0..groups).min_by_key(|&g| load[g]).unwrap_or(0);
+        load[lightest] += items[i].len();
+        owner[i] = lightest;
+    }
+    let mut out: Vec<Vec<&mut [T]>> = (0..groups).map(|_| Vec::new()).collect();
+    for (item, group) in items.into_iter().zip(owner) {
+        out[group].push(item);
+    }
+    out
 }
 pub fn frequency(index: usize, n: usize) -> f64 {
     if index < n.div_ceil(2) {

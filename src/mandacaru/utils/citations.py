@@ -214,8 +214,8 @@ def _basis_keys(name, options) -> list:
     keys = []
     if upper in ("NAO", "NAO-AE"):
         keys += ["Sankey1989", "Junquera2001"]
-    elif upper == "PW":
-        keys.append("Ewald1921")
+    elif upper == "PLANEWAVE":
+        keys.extend(("Bloechl1994", "Kresse1999", "Davidson1975", "Olsen1990", "Teter1989", "Pulay1980", "Kerker1981", "Ewald1921"))
     elif upper.startswith("STO-") or upper == "GTO":
         keys += ["Slater1930", "Hehre1969"]
     elif upper.startswith("CC-P"):
@@ -267,8 +267,7 @@ def provenance_keys(datasets) -> list:
 def _pseudo_keys(family, options) -> list:
     """References for a pseudopotential family and the options that built it."""
     keys = list(_FAMILY_KEYS.get(family, ()))
-    size = options.get("size")
-    if size not in (None, "SZ"):
+    if options.get("size") not in (None, "SZ"):
         keys.append("Artacho1999")
     # A confined first zeta is the Sankey/Junquera construction, whatever the
     # dataset it is applied to; an unconfined one is the free-atom orbital.
@@ -319,7 +318,7 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
                   taper=False, measurement_scheme=None, periodic=False,
                   forces=None, xc=None, vdw=None, smearing=None, hubbard=(),
                   eigensolver=None, exxdiv_treatment=None, device=None,
-                  trotter=False, analysis=(), schedule=None) -> list:
+                  trotter=False, analysis=(), schedule=None, embedding=None) -> list:
     """The bibliography keys a run with this configuration should cite.
 
     Every argument is optional: what is not known is not cited.  ``family`` and
@@ -339,7 +338,8 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
     U was determined, ``eigensolver`` and ``exxdiv_treatment`` the crystal
     eigensolver and the exact-exchange divergence treatment, ``device`` the
     simulated device (``"AER_mps"`` is a matrix-product-state simulation) and
-    ``trotter`` the product-of-exponentials form of the ansatz, ``schedule`` the
+    ``trotter`` the product-of-exponentials form of the ansatz, ``embedding`` the
+    validated ``embedding=`` option of a projection-based embedding run, ``schedule`` the
     cooling curve of a search method's temperature (``"geometric"`` or
     ``"logarithmic"``; the logarithmic one also cites its convergence theory,
     Geman and Geman and Hajek).  ``analysis``
@@ -379,6 +379,7 @@ def citation_keys(*, method=None, ansatz=None, pool=None, mapping=None,
     keys += list(_MAPPING_KEYS.get(_key(mapping), ()))
     if taper:
         keys.append("Bravyi2017")
+    keys += list(_native.embedding_citations(embedding))
     keys += list(_OPTIMIZER_KEYS.get(_key(optimizer), ()))
     keys += list(_ACTIVE_METHOD_KEYS.get(_key(active_method), ()))
     keys += list(_TWO_BODY_KEYS.get(_key(two_body), ()))

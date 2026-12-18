@@ -163,6 +163,36 @@ fn summary(
     }
 }
 
+/// `[(energy, phase error)]` of `channel` over `center +- window` in steps of [`PHASE_STEP`], at the
+/// matching radius `r_match` (the channel's own by default): the curve whose largest values [`scattering_errors`] reports, for a failure to be read at its
+/// energy.
+pub fn phase_curve(
+    ctx: &Context,
+    smooth: &Smooth,
+    ae: &AllElectron<'_>,
+    cache: &mut AeLogs,
+    key: Key,
+    channel: &Channel,
+    center: f64,
+    window: f64,
+    r_match: Option<f64>,
+) -> Outcome<Vec<(f64, f64)>> {
+    let r_match = r_match.unwrap_or_else(|| smooth.match_radius(channel));
+    let offsets = window_offsets(window, PHASE_STEP);
+    let energies = offsets.iter().map(|o| center + o).collect::<Vec<_>>();
+    let all_electron = cache.at(ctx, ae, key, &energies, r_match)?;
+    let mut out = Vec::with_capacity(energies.len());
+    for (&e, &ae_log) in energies.iter().zip(&all_electron) {
+        let ps = log_derivative(ctx, smooth, key.l, Some(channel), e, Some(r_match))?;
+        let d = ps.atan() - ae_log.atan();
+        let error = ((d + 0.5 * std::f64::consts::PI).rem_euclid(std::f64::consts::PI)
+            - 0.5 * std::f64::consts::PI)
+            .abs();
+        out.push((e, error));
+    }
+    Ok(out)
+}
+
 /// `{channel: (near, far)}`: the largest phase error `|arctan L_ps - arctan L_ae|` at each
 /// channel's matching radius, within `eps_ref +- PHASE_WINDOW` (`near`) and
 /// `+- RESONANCE_WINDOW` (`far`), around every occupied reference. A channel whose first
@@ -174,40 +204,90 @@ pub fn scattering_errors(
     ae: &AllElectron<'_>,
     cache: &mut AeLogs,
 ) -> Outcome<BTreeMap<Key, [f64; 2]>> {
-    let offsets = window_offsets(RESONANCE_WINDOW, PHASE_STEP);
     let mut out = BTreeMap::new();
     for (&key, channel) in &smooth.channels {
-        let reference = channel.energies[0];
-        let r_match = smooth.match_radius(channel);
-        let (mut near, mut far) = (0f64, 0f64);
-        for center in channel.occupied_energies() {
-            let kept = offsets
-                .iter()
-                .filter(|&&o| !(reference >= 0. && center + o <= 0.))
-                .copied()
-                .collect::<Vec<_>>();
-            if kept.is_empty() {
-                continue;
-            }
-            let energies = kept.iter().map(|o| center + o).collect::<Vec<_>>();
-            let (n, f) = summary(
-                ctx,
-                smooth,
-                ae,
-                cache,
-                key,
-                Some(channel),
-                "phase error",
-                &energies,
-                &kept,
-                r_match,
-            )?;
-            near = near.max(n);
-            far = far.max(f);
-        }
-        out.insert(key, [near, far]);
+        let centers = channel.occupied_energies();
+        let windows = window_errors(ctx, smooth, ae, cache, key, channel, &centers)?;
+        out.insert(key, windows);
     }
     Ok(out)
+}
+
+/// `{channel: (near, far)}`: the same phase errors as [`scattering_errors`], around the
+/// references that hold no electron (a semicore channel's second reference at the highest
+/// valence level: the energy at which a bonding electron scatters). A channel without such a
+/// reference is absent; a window that cannot be evaluated is left out, because this is a
+/// finding and never a reason to refuse a dataset.
+pub fn second_reference_errors(
+    ctx: &Context,
+    smooth: &Smooth,
+    ae: &AllElectron<'_>,
+    cache: &mut AeLogs,
+) -> Outcome<BTreeMap<Key, [f64; 2]>> {
+    let mut out = BTreeMap::new();
+    for (&key, channel) in &smooth.channels {
+        let occupied = channel.occupied_energies();
+        let centers = channel
+            .energies
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|e| !occupied.iter().any(|o| (o - e).abs() < 1e-12))
+            .collect::<Vec<_>>();
+        if centers.is_empty() {
+            continue;
+        }
+        match window_errors(ctx, smooth, ae, cache, key, channel, &centers) {
+            Ok(windows) => {
+                out.insert(key, windows);
+            }
+            Err(Error::Unevaluated(_)) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    Ok(out)
+}
+
+/// The largest `(near, far)` phase errors of `channel` over the windows around `centers`.
+fn window_errors(
+    ctx: &Context,
+    smooth: &Smooth,
+    ae: &AllElectron<'_>,
+    cache: &mut AeLogs,
+    key: Key,
+    channel: &Channel,
+    centers: &[f64],
+) -> Outcome<[f64; 2]> {
+    let offsets = window_offsets(RESONANCE_WINDOW, PHASE_STEP);
+    let reference = channel.energies[0];
+    let r_match = smooth.match_radius(channel);
+    let (mut near, mut far) = (0f64, 0f64);
+    for &center in centers {
+        let kept = offsets
+            .iter()
+            .filter(|&&o| !(reference >= 0. && center + o <= 0.))
+            .copied()
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            continue;
+        }
+        let energies = kept.iter().map(|o| center + o).collect::<Vec<_>>();
+        let (n, f) = summary(
+            ctx,
+            smooth,
+            ae,
+            cache,
+            key,
+            Some(channel),
+            "phase error",
+            &energies,
+            &kept,
+            r_match,
+        )?;
+        near = near.max(n);
+        far = far.max(f);
+    }
+    Ok([near, far])
 }
 
 /// `{l: error}`: the largest phase error `|arctan L_ps - arctan L_ae|` of every `j`-averaged

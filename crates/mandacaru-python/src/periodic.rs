@@ -980,6 +980,12 @@ impl PyPeriodicResult {
     fn hubbard_energy(&self) -> Option<f64> {
         self.inner.hubbard_energy
     }
+    /// What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets'
+    /// linearization in this crystal, and why; `None` when both are exact.
+    #[getter]
+    fn sphere_linearization(&self) -> Option<String> {
+        self.inner.sphere_linearization.clone()
+    }
     #[getter]
     fn n_iterations(&self) -> usize {
         self.inner.history.len()

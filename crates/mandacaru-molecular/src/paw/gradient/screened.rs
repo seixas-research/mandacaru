@@ -40,9 +40,11 @@ impl<'a, R: MolecularReal> Response<'a, R> {
         fraction: f64,
         spin_resolved: bool,
     ) -> Result<HybridResponse<'a, R>> {
-        let fraction = R::constant(fraction);
         let integrals: &MolecularIntegrals<R> = self.integrals;
-        let atoms = self.setup.screened_atoms(&integrals.context, omega)?;
+        let atoms = self
+            .setup
+            .screened_atoms(&integrals.context, omega, fraction)?;
+        let fraction = R::constant(fraction);
         let channels = compensation::screened_channels(self.setup, integrals, omega)?;
         // Screened channels: their U and ionic terms are recomputed under erfc(omega r)/r;
         // the calculation's cached matrices are the bare ones.

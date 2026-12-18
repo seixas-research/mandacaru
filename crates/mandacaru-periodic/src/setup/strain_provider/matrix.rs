@@ -364,7 +364,7 @@ impl<R: PeriodicReal> StrainSetup<'_, R> {
             for table in tables {
                 for (to, from) in values
                     .iter_mut()
-                    .zip(table.strain(kpoint, directions, &held))
+                    .zip(table.strain(kpoint, directions, &held)?)
                 {
                     to.iter_mut().zip(from).for_each(|(t, f)| *t += f);
                 }

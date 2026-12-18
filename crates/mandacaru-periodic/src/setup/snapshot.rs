@@ -8,15 +8,15 @@ use super::{
     spheres::Projector,
     PeriodicSetup, Pins,
 };
-use crate::{description::Description, invalid, Crystal};
+use crate::{description::Description, invalid, real::PeriodicReal, Crystal};
 use mandacaru_math::{Error, Result};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 /// Reconstruct unique datasets and per-atom dataset indices from `description.datasets`.
-pub(crate) fn load_snapshot_datasets(
-    crystal: &Crystal,
+pub(crate) fn load_snapshot_datasets<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     description: &Description,
 ) -> Result<(Vec<Arc<PawDataset>>, Vec<usize>)> {
     let ctx = &crystal.context;
@@ -50,12 +50,14 @@ pub(crate) fn load_snapshot_datasets(
         }
         records.push(Arc::new(record));
     }
+    // The records as the setup that built the snapshot read them: a meta-GGA's sphere terms.
+    let records = mandacaru_paw::meta_sphere::spheres_for(ctx, records, &crystal.functional)?;
     Ok((records, kind))
 }
 
 /// Reconstruct atomic basis [`Shells`] from a crystal [`Description`].
-pub(crate) fn shells_from_description(
-    crystal: &Crystal,
+pub(crate) fn shells_from_description<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     description: &Description,
 ) -> Result<Shells> {
     let ctx = &crystal.context;
@@ -323,8 +325,10 @@ impl PeriodicSetup {
                 filter_cutoff: 0.0,
                 grid_shape: shape,
                 alias_operations,
-                dense_cutoff: COMPENSATION_CUTOFF,
+                dense_cutoff: super::shapes::dense_cutoff(d.sigma),
                 compensation_cutoff: COMPENSATION_CUTOFF,
+                truncation: None,
+                exchange_targets: false,
             },
             constant: crystal.constant,
             sigma: d.sigma,

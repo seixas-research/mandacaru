@@ -54,6 +54,10 @@ spinor point function, "relativistic exchange" the correction of a spin-orbit da
 
 ## What the flags do not say
 
+**Plane waves.** The functionals the plane-wave basis builds are `lda`, `pbe`, `r2scan`,
+`pbe+rvv10`, `r2scan+rvv10` and `hse06` (`hse06+rvv10` is not among them); any other `xc` with
+`basis={"name": "planewave", ...}` raises `NotImplementedError` naming it ([plane waves](../guide/plane_waves.md)).
+
 **Forces.** A `yes` in the forces column is necessary, not sufficient.
 `get_forces()` needs `kinetic="spectral"` on a molecule and a state the guide lists
 as having a force; otherwise it raises `PropertyNotImplementedError` or
@@ -64,7 +68,9 @@ dynamics](#forces-available) owns the full list; the conditions per family:
 - PAW-LCAO RHF, UHF and Kohn-Sham (`lda`, `pbe`, `r2scan`, `hse06` and the rVV10
   pairings): the analytic gradient of the converged state, in Rust, with no
   displaced SCF ([PAW-LCAO forces](#forces-paw-lcao)). `precision="float32"` is
-  accepted. An unconverged state raises.
+  accepted. An unconverged state raises. `r2scan` reads the
+  PBE sets with r2SCAN one-center terms ([PAW-LCAO bases](../guide/pseudopotentials.md)),
+  and the gradient differentiates those terms.
 - PAW-LCAO `dft` on a spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`):
   spinor Kohn-Sham with analytic forces in Rust for `lda`, `pbe`, `pbe+rvv10`,
   `r2scan` and `hse06`. A molecule on such a dataset runs `dft`, `ghf` (spinor

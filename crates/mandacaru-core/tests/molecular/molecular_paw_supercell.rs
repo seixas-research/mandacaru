@@ -442,7 +442,7 @@ fn the_pair_integrals_carry_the_crystals_hartree_energy() {
                     real: false,
                 })
                 .collect();
-            let w = mandacaru_periodic::setup::remainder::onsite_remainder(
+            let w = mandacaru_paw::onecenter_dataset::onsite_remainder(
                 &ctx,
                 &setup.datasets[setup.atoms_species[atom]],
                 mandacaru_paw::onecenter::Basis::Raw,

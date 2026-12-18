@@ -241,7 +241,7 @@ where
             },
             result.moment_potential.as_slice(),
             super::optics::momentum::kinetic_potential(c, result, s)?,
-            result.hubbard.as_ref().map(|h| &h.operators[s]),
+            result.projector_operator(s),
             exchange.as_ref(),
         )?;
         let eigenvalues: Vec<f64> = e.iter().map(|v| (*v + c.reference).report()).collect();

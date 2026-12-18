@@ -394,6 +394,7 @@ pub fn finish(
             n_bessel: recipe.n_bessel as u32,
             search: None,
         }),
+        sphere_functional: None,
         _small: ctx.reserve(1 << 20)?,
     })
 }

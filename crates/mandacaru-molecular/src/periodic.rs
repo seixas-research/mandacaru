@@ -39,6 +39,7 @@
 //! interpolation between them).
 pub(crate) mod momentum;
 pub mod paw;
+pub(crate) mod paw_fock;
 pub mod symmetry;
 
 use super::integrals::{MolecularIntegrals, PeriodicElectrostatics};
@@ -802,6 +803,103 @@ pub fn madelung_constant(ctx: &Context, cell: &[[f64; 3]; 3]) -> Result<f64> {
         * Ewald::new(ctx, &[[0.; 3]], &[1.], flat, EWALD_ACCURACY, None)?
             .evaluate(ctx)?
             .energy)
+}
+
+/// `c_ab`: the second-order coefficient of the periodic Coulomb kernel of the cell, `v_per(r) =
+/// 1/r + v_M + c_ab r_a r_b + ...` for the kernel without its `G = 0` term (`v_M` is
+/// [`madelung_constant`]). The trace is `2 pi / Omega` (the Laplacian of the kernel away from the
+/// lattice), the tensor is anisotropic in a chain or a slab cell. From the Ewald split of the
+/// kernel at `eta`: the Hessian of `erfc(eta x) / x` summed over the lattice vectors `R != 0`,
+/// the `-erf(eta r) / r` of the origin term (`2 eta^3 / (3 sqrt(pi))` on the diagonal), and the
+/// reciprocal sum `-1/2 sum_{G != 0} (4 pi / Omega) e^(-G^2 / 4 eta^2) G_a G_b / G^2`. The trace
+/// check raises when the sums are not converged.
+pub fn exchange_quadrupole(cell: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3]> {
+    let a = Matrix3::from_fn(|i, j| cell[i][j]);
+    let volume = a.determinant().abs();
+    if !(volume.is_finite() && volume > 0.) {
+        return Err(invalid(
+            "the cell of a periodic kernel needs a positive volume",
+        ));
+    }
+    let eta = 2. / volume.cbrt();
+    let reach = 6.5;
+    let vectors: Vec<Vector3<f64>> = (0..3)
+        .map(|i| Vector3::new(a[(i, 0)], a[(i, 1)], a[(i, 2)]))
+        .collect();
+    // Reciprocal vectors b_i with a_i . b_j = 2 pi delta_ij.
+    let reciprocal: Vec<Vector3<f64>> = (0..3)
+        .map(|i| {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            vectors[j].cross(&vectors[k])
+                * (2. * PI / vectors[i].dot(&vectors[j].cross(&vectors[k])))
+        })
+        .collect();
+    let mut c = Matrix3::<f64>::zeros();
+    // Real space, R != 0: |n_i| <= R_max |b_i| / 2 pi.
+    let r_max = reach / eta;
+    let ranges: Vec<i64> = reciprocal
+        .iter()
+        .map(|b| (r_max * b.norm() / (2. * PI)).ceil() as i64 + 1)
+        .collect();
+    for n0 in -ranges[0]..=ranges[0] {
+        for n1 in -ranges[1]..=ranges[1] {
+            for n2 in -ranges[2]..=ranges[2] {
+                if n0 == 0 && n1 == 0 && n2 == 0 {
+                    continue;
+                }
+                let x = vectors[0] * n0 as f64 + vectors[1] * n1 as f64 + vectors[2] * n2 as f64;
+                let r = x.norm();
+                if r > r_max {
+                    continue;
+                }
+                let erfc = libm::erfc(eta * r);
+                let gauss = (2. * eta / PI.sqrt()) * (-(eta * r).powi(2)).exp();
+                let first = -erfc / (r * r) - gauss / r;
+                let second = 2. * erfc / r.powi(3) + gauss * (2. * eta * eta + 2. / (r * r));
+                let unit = x / r;
+                c += 0.5
+                    * (unit * unit.transpose() * second
+                        + (Matrix3::identity() - unit * unit.transpose()) * (first / r));
+            }
+        }
+    }
+    for i in 0..3 {
+        c[(i, i)] += 2. * eta.powi(3) / (3. * PI.sqrt());
+    }
+    // Reciprocal space, G != 0.
+    let g_max = 2. * eta * reach;
+    let ranges: Vec<i64> = vectors
+        .iter()
+        .map(|v| (g_max * v.norm() / (2. * PI)).ceil() as i64 + 1)
+        .collect();
+    for n0 in -ranges[0]..=ranges[0] {
+        for n1 in -ranges[1]..=ranges[1] {
+            for n2 in -ranges[2]..=ranges[2] {
+                if n0 == 0 && n1 == 0 && n2 == 0 {
+                    continue;
+                }
+                let g = reciprocal[0] * n0 as f64
+                    + reciprocal[1] * n1 as f64
+                    + reciprocal[2] * n2 as f64;
+                let g2 = g.norm_squared();
+                if g2.sqrt() > g_max {
+                    continue;
+                }
+                c -= 0.5 * (4. * PI / volume) * (-g2 / (4. * eta * eta)).exp() / g2
+                    * (g * g.transpose());
+            }
+        }
+    }
+    let trace = c.trace();
+    let exact = 2. * PI / volume;
+    if (trace - exact).abs() > 1e-8 * exact {
+        return Err(invalid(format!(
+            "the second-order coefficient of the periodic kernel has trace {trace:e}, not 2 pi / Omega = {exact:e}: the Ewald sums did not converge"
+        )));
+    }
+    Ok(std::array::from_fn(|i| {
+        std::array::from_fn(|j| 0.5 * (c[(i, j)] + c[(j, i)]))
+    }))
 }
 
 fn electrostatics(

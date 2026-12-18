@@ -149,7 +149,7 @@ impl Scalar for f64 {
         (self * self).exp() * libm::erfc(self)
     }
 }
-impl<S: Scalar> Scalar for Jet<S> {
+impl<S: Scalar, const N: usize> Scalar for Jet<S, N> {
     const POLARIZATION_GAP: f64 = S::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = S::GRADIENT_FLOOR;
     const ROUNDING: f64 = S::ROUNDING;
@@ -424,23 +424,25 @@ impl<T: Scalar> Scalar for Taylor2<T> {
 }
 
 /// A value and its first derivatives along the seven XC variables
-/// `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)`.
+/// `(n_up, n_dn, s_uu, s_ud, s_dd, tau_up, tau_dn)`; a density-only or gradient functional carries
+/// the first five alone (`N = 5`), each derivative being formed by the same operations at either
+/// width.
 #[derive(Clone, Copy)]
-pub(crate) struct Jet<S = f64> {
+pub(crate) struct Jet<S = f64, const N: usize = 7> {
     pub(super) v: S,
-    pub(super) d: [S; 7],
+    pub(super) d: [S; N],
 }
-impl<S: Scalar> Jet<S> {
+impl<S: Scalar, const N: usize> Jet<S, N> {
     pub(super) fn c(v: f64) -> Self {
         Self {
             v: S::constant(v),
-            d: [S::constant(0.); 7],
+            d: [S::constant(0.); N],
         }
     }
     pub(super) fn variable(v: S, axis: usize) -> Self {
         let mut out = Self {
             v,
-            d: [S::constant(0.); 7],
+            d: [S::constant(0.); N],
         };
         out.d[axis] = S::constant(1.);
         out
@@ -449,7 +451,7 @@ impl<S: Scalar> Jet<S> {
     pub(super) fn seeded(v: S, axis: usize, seed: f64) -> Self {
         let mut out = Self {
             v,
-            d: [S::constant(0.); 7],
+            d: [S::constant(0.); N],
         };
         out.d[axis] = S::constant(seed);
         out
@@ -490,7 +492,7 @@ impl<S: Scalar> Jet<S> {
     }
 }
 
-impl<S: Scalar> Add for Jet<S> {
+impl<S: Scalar, const N: usize> Add for Jet<S, N> {
     type Output = Self;
     fn add(self, b: Self) -> Self {
         Self {
@@ -499,20 +501,20 @@ impl<S: Scalar> Add for Jet<S> {
         }
     }
 }
-impl<S: Scalar> Neg for Jet<S> {
+impl<S: Scalar, const N: usize> Neg for Jet<S, N> {
     type Output = Self;
     fn neg(self) -> Self {
         self.unary(-self.v, S::constant(-1.))
     }
 }
-impl<S: Scalar> Sub for Jet<S> {
+impl<S: Scalar, const N: usize> Sub for Jet<S, N> {
     type Output = Self;
     fn sub(self, b: Self) -> Self {
         self + -b
     }
 }
 #[allow(clippy::suspicious_arithmetic_impl)]
-impl<S: Scalar> Mul for Jet<S> {
+impl<S: Scalar, const N: usize> Mul for Jet<S, N> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         Self {
@@ -522,7 +524,7 @@ impl<S: Scalar> Mul for Jet<S> {
     }
 }
 #[allow(clippy::suspicious_arithmetic_impl)]
-impl<S: Scalar> Div for Jet<S> {
+impl<S: Scalar, const N: usize> Div for Jet<S, N> {
     type Output = Self;
     fn div(self, b: Self) -> Self {
         let v = self.v / b.v;
@@ -533,8 +535,8 @@ impl<S: Scalar> Div for Jet<S> {
     }
 }
 macro_rules! scalar_ops {($trait:ident,$method:ident,$op:tt) => {
-    impl<S: Scalar> $trait<f64> for Jet<S> {type Output=Self;fn $method(self,b:f64)->Self {self $op Self::c(b)}}
-    impl<S: Scalar> $trait<Jet<S>> for f64 {type Output=Jet<S>;fn $method(self,b:Jet<S>)->Jet<S> {Jet::c(self) $op b}}
+    impl<S: Scalar, const N: usize> $trait<f64> for Jet<S, N> {type Output=Self;fn $method(self,b:f64)->Self {self $op Self::c(b)}}
+    impl<S: Scalar, const N: usize> $trait<Jet<S, N>> for f64 {type Output=Jet<S, N>;fn $method(self,b:Jet<S, N>)->Jet<S, N> {Jet::c(self) $op b}}
 };}
 scalar_ops!(Add,add,+);
 scalar_ops!(Sub,sub,-);

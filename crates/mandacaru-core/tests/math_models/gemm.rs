@@ -126,3 +126,57 @@ fn empty_inner_dimension_obeys_beta_and_invalid_storage_is_rejected() {
     )
     .is_err());
 }
+
+fn complex_matmul_against_the_definition<T: mandacaru_math::Real>(tolerance: f64) {
+    use mandacaru_math::gemm::{complex_matmul, complex_product};
+    use nalgebra::DMatrix;
+    use num_complex::Complex;
+    let sample = |rows: usize, columns: usize, seed: f64| {
+        DMatrix::from_fn(rows, columns, |i, j| {
+            let t = (i + 7 * j) as f64 * 0.31 + seed;
+            Complex::new(T::constant(t.sin()), T::constant((1.7 * t).cos()))
+        })
+    };
+    // Tall and thin as the eigensolver's blocks are, read through column ranges.
+    let (n, m) = (211, 9);
+    let (a, b) = (sample(n, m, 0.1), sample(n, m, 0.9));
+    for (range_a, range_b) in [(0..m, 0..m), (2..7, 1..5)] {
+        for adjoint in [false, true] {
+            let (left, right) = if adjoint {
+                (a.clone(), b.clone())
+            } else {
+                // `A c` with the second factor a small matrix.
+                (a.clone(), sample(m, 6, 0.4))
+            };
+            let columns_b = if adjoint {
+                range_b.clone()
+            } else {
+                0..right.ncols()
+            };
+            let columns_a = if adjoint { range_a.clone() } else { 0..m };
+            let got = complex_matmul(adjoint, &left, columns_a.clone(), &right, columns_b.clone())
+                .unwrap();
+            let slice_a = left.columns(columns_a.start, columns_a.len()).into_owned();
+            let slice_b = right.columns(columns_b.start, columns_b.len()).into_owned();
+            let want = complex_product(slice_a.as_view(), adjoint, slice_b.as_view()).unwrap();
+            assert_eq!(got.shape(), want.shape());
+            let worst = got
+                .iter()
+                .zip(want.iter())
+                .map(|(x, y)| (x.re - y.re).report().hypot((x.im - y.im).report()))
+                .fold(0., f64::max);
+            println!(
+                "{} adjoint {adjoint}: platform product against the planes {worst:.2e}",
+                T::PRECISION.name()
+            );
+            assert!(worst < tolerance, "{worst:e}");
+        }
+    }
+    assert!(complex_matmul(true, &a, 0..m, &sample(n + 1, 2, 0.), 0..2).is_err());
+}
+
+#[test]
+fn the_complex_product_on_interleaved_storage_is_the_planes_product() {
+    complex_matmul_against_the_definition::<f64>(1e-12);
+    complex_matmul_against_the_definition::<f32>(2e-4);
+}

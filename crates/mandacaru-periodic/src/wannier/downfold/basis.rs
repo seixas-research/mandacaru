@@ -1409,12 +1409,13 @@ pub fn reference_hartree(crystal: &Crystal) -> Result<DMatrix<C64>> {
                 real: false,
             })
             .collect();
-        let w = super::pairs::coulomb_symmetrized(&crate::setup::remainder::onsite_remainder(
-            ctx,
-            setup.dataset(atom),
-            Basis::Raw,
-            &projectors,
-        )?);
+        let w =
+            super::pairs::coulomb_symmetrized(&mandacaru_paw::onecenter_dataset::onsite_remainder(
+                ctx,
+                setup.dataset(atom),
+                Basis::Raw,
+                &projectors,
+            )?);
         let n = own.len();
         let reference = DMatrix::from_fn(n, n, |a, b| {
             let (pa, pb) = (&projectors[a], &projectors[b]);

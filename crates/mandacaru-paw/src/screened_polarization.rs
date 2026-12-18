@@ -29,7 +29,8 @@ use super::{
 };
 use mandacaru_math::{Context, Real, Result};
 use mandacaru_models::{
-    xc::exchange_hole_batch, xc::exchange_hole_curve, xc::exchange_hole_hessian_batch, xc::Scalar,
+    xc::exchange_hole_hessian_replaced_batch, xc::exchange_hole_replaced_batch,
+    xc::exchange_hole_replaced_curve, xc::Scalar,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -62,6 +63,10 @@ struct Entry {
 /// The radial tables of one species' sphere, at one screening.
 pub struct Polarization {
     omega: f64,
+    /// `1 / fraction` of a screened hybrid: the weight of the grid's `hole(0) - PBE_x`
+    /// replacement the sphere owes (see [`Polarization::replacing`]); zero for the short-range
+    /// hole alone.
+    replacement: f64,
     /// The radial nodes up to the end of the integration (one more than `inside`,
     /// for the slope at the last node).
     r: Vec<f64>,
@@ -119,6 +124,14 @@ pub struct Kernel {
 }
 
 impl Polarization {
+    /// Makes the functional of the sphere's spin remainder the short-range hole less
+    /// `replacement` times the grid's `hole(0) - PBE_x` (`replacement` is `1 / fraction` of a
+    /// screened hybrid, which weights the remainder by `-fraction`). Exchange obeys the exact spin
+    /// scaling, so the replacement's remainder is the same spin-scaled combination of the same
+    /// functional, and every evaluation (energy, operators, kernels, gradients) follows.
+    pub fn replacing(&mut self, replacement: f64) {
+        self.replacement = replacement;
+    }
     /// The tables of `species` for the projector `layout`.
     pub fn new(species: &SpeciesView<'_>, layout: &[Projector], omega: f64) -> Result<Self> {
         check(species)?;
@@ -169,6 +182,7 @@ impl Polarization {
         }
         Ok(Self {
             omega,
+            replacement: 0.,
             r,
             inside,
             tables,
@@ -230,7 +244,8 @@ impl Polarization {
             .zip(&slope)
             .flat_map(|(n, s)| [*n, s * s])
             .collect();
-        let hole = exchange_hole_hessian_batch(ctx, &values, self.omega)?;
+        let hole =
+            exchange_hole_hessian_replaced_batch(ctx, &values, self.omega, self.replacement)?;
         Ok(FieldKernel {
             slope,
             hessian: hole.as_slice().to_vec(),
@@ -378,10 +393,11 @@ impl Polarization {
         let (mut local, mut gradient) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for k in 0..n {
             let (s, ds) = (slope[k], d_slope[k]);
-            let (e_n, e_s) = exchange_hole_curve(
+            let (e_n, e_s) = exchange_hole_replaced_curve(
                 [density[k], change[k], 0.],
                 [s * s, 2. * s * ds, ds * ds],
                 self.omega,
+                self.replacement,
             )?;
             local.push(e_n[2]);
             gradient.push(2. * (e_s[2] * s + e_s[1] * ds));
@@ -471,7 +487,7 @@ impl Polarization {
             .zip(&slope)
             .flat_map(|(n, s)| [*n, *s * *s])
             .collect();
-        let hole = exchange_hole_batch(ctx, &values, self.omega)?;
+        let hole = exchange_hole_replaced_batch(ctx, &values, self.omega, self.replacement)?;
         let hole = hole.as_slice();
         let n = self.inside;
         let integrand: Vec<R> = (0..n)

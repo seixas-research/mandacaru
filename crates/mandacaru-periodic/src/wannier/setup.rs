@@ -35,7 +35,7 @@ pub struct Wannier {
 /// The keys a Wannier request may carry; any other key raises. `guess` and `atoms` (the
 /// structure a named guess reads) resolve to `trials` (`guess_trials`); the centers and PAW
 /// channels of the localization are the setup's.
-const REQUEST_KEYS: [&str; 10] = [
+const REQUEST_KEYS: [&str; 11] = [
     "size",
     "trials",
     "guess",
@@ -46,7 +46,27 @@ const REQUEST_KEYS: [&str; 10] = [
     "localization",
     "populations",
     "exponent",
+    "spin_channels",
 ];
+
+/// The keys a `spin_channels` entry may carry: the choices that differ between the spin channels
+/// of a collinear crystal (each channel has its own occupied bands, starting functions and windows).
+const CHANNEL_KEYS: [&str; 6] = [
+    "trials",
+    "guess",
+    "atoms",
+    "n_functions",
+    "windows",
+    "bands",
+];
+
+/// What one spin channel's localization is asked for: its starting functions, its windows and the
+/// bands it localizes.
+struct ChannelRequest {
+    trials: Vec<Trial>,
+    windows: Option<Windows>,
+    bands: Vec<usize>,
+}
 fn real(value: &Value) -> Result<f64> {
     value
         .as_f64()
@@ -399,6 +419,85 @@ fn trials(value: &Value, cell: nalgebra::Matrix3<f64>) -> Result<Vec<Trial>> {
     Ok(out)
 }
 
+/// The request of one spin channel: the trial functions (`trials`, or a `guess` resolved to them),
+/// the energy windows and the bands, validated against the crystal.
+fn channel_request(
+    raw: &Value,
+    crystal: &Crystal,
+    cell: nalgebra::Matrix3<f64>,
+) -> Result<ChannelRequest> {
+    // The `guess=` option resolved here (`guess_trials`), or trial records given directly.
+    let resolved = if raw["guess"].is_null() {
+        raw["trials"].clone()
+    } else {
+        guess_trials(&raw["guess"], &raw["atoms"])?
+    };
+    let mut trials = trials(&resolved, cell)?;
+    if crystal.spinor {
+        trials = trials
+            .into_iter()
+            .flat_map(|t| {
+                [0, 1].map(|s| Trial {
+                    center: t.center,
+                    angular: t.angular.clone(),
+                    width: t.width,
+                    spin: Some(if s == 0 {
+                        [C64::new(1., 0.), C64::default()]
+                    } else {
+                        [C64::default(), C64::new(1., 0.)]
+                    }),
+                    label: format!("{}:{}", t.label, if s == 0 { "up" } else { "down" }),
+                })
+            })
+            .collect();
+    }
+    if !raw["n_functions"].is_null() && integer(&raw["n_functions"])? != trials.len() {
+        return Err(invalid(
+            "give one localized trial per requested Wannier function",
+        ));
+    }
+    let windows = if raw["windows"].is_null() {
+        None
+    } else {
+        Some(Windows {
+            outer: pair(&raw["windows"]["outer"])?,
+            frozen: if raw["windows"]["frozen"].is_null() {
+                None
+            } else {
+                Some(pair(&raw["windows"]["frozen"])?)
+            },
+        })
+    };
+    let bands = if let Some(bands) = raw["bands"].as_array() {
+        bands.iter().map(integer).collect::<Result<Vec<_>>>()?
+    } else {
+        (0..if windows.is_some() {
+            crystal.bands()
+        } else {
+            trials.len()
+        })
+            .collect()
+    };
+    if bands.is_empty()
+        || bands.len() < trials.len()
+        || bands.iter().any(|b| *b >= crystal.bands())
+        || bands
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != bands.len()
+    {
+        return Err(invalid(
+            "Wannier bands must be unique valid indices spanning the trial space",
+        ));
+    }
+    Ok(ChannelRequest {
+        trials,
+        windows,
+        bands,
+    })
+}
+
 impl Wannier {
     /// Localize the Bloch states of a converged crystal as `source` (JSON: `size`, `trials`,
     /// optional `n_functions`, `windows` in Hartree on the eigenvalue scale, `bands`) asks. The
@@ -445,71 +544,35 @@ impl Wannier {
             integer(&values[2])?,
         ];
         let mesh = MeshIndex::new(size, [0.; 3])?;
-        // The `guess=` option resolved here (`guess_trials`), or trial records given directly.
-        let resolved = if raw["guess"].is_null() {
-            raw["trials"].clone()
-        } else {
-            guess_trials(&raw["guess"], &raw["atoms"])?
-        };
-        let mut trials = trials(&resolved, sampling::lattice(&crystal.grid))?;
-        if crystal.spinor {
-            trials = trials
-                .into_iter()
-                .flat_map(|t| {
-                    [0, 1].map(|s| Trial {
-                        center: t.center,
-                        angular: t.angular.clone(),
-                        width: t.width,
-                        spin: Some(if s == 0 {
-                            [C64::new(1., 0.), C64::default()]
-                        } else {
-                            [C64::default(), C64::new(1., 0.)]
-                        }),
-                        label: format!("{}:{}", t.label, if s == 0 { "up" } else { "down" }),
-                    })
-                })
-                .collect();
-        }
-        if !raw["n_functions"].is_null() && integer(&raw["n_functions"])? != trials.len() {
-            return Err(invalid(
-                "give one localized trial per requested Wannier function",
-            ));
-        }
-        let windows = if raw["windows"].is_null() {
-            None
-        } else {
-            Some(Windows {
-                outer: pair(&raw["windows"]["outer"])?,
-                frozen: if raw["windows"]["frozen"].is_null() {
-                    None
-                } else {
-                    Some(pair(&raw["windows"]["frozen"])?)
-                },
-            })
-        };
-        let bands = if let Some(bands) = raw["bands"].as_array() {
-            bands.iter().map(integer).collect::<Result<Vec<_>>>()?
-        } else {
-            (0..if windows.is_some() {
-                crystal.bands()
-            } else {
-                trials.len()
-            })
-                .collect()
-        };
-        if bands.is_empty()
-            || bands.len() < trials.len()
-            || bands.iter().any(|b| *b >= crystal.bands())
-            || bands
+        // One request for every spin channel, or one per channel under `spin_channels`.
+        let cell = sampling::lattice(&crystal.grid);
+        let mut requests = match raw["spin_channels"].as_array() {
+            None if raw["spin_channels"].is_null() => (0..crystal.spins)
+                .map(|_| channel_request(&raw, &crystal, cell))
+                .collect::<Result<Vec<_>>>()?,
+            Some(list) if list.len() == crystal.spins => list
                 .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != bands.len()
-        {
-            return Err(invalid(
-                "Wannier bands must be unique valid indices spanning the trial space",
-            ));
-        }
+                .map(|one| {
+                    if let Some(key) = one
+                        .as_object()
+                        .ok_or_else(|| invalid("each spin channel request is a JSON object"))?
+                        .keys()
+                        .find(|k| !CHANNEL_KEYS.contains(&k.as_str()))
+                    {
+                        return Err(invalid(format!(
+                            "unknown spin channel key {key:?}; the keys are {CHANNEL_KEYS:?}"
+                        )));
+                    }
+                    channel_request(one, &crystal, cell)
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => {
+                return Err(invalid(format!(
+                    "spin_channels needs one request for each of the crystal's {} spin channels",
+                    crystal.spins
+                )))
+            }
+        };
         let scheme_str = raw["populations"].as_str().unwrap_or("mulliken");
         if !raw["populations"].is_null() && raw["populations"].as_str().is_none() {
             return Err(invalid("populations scheme must be a string"));
@@ -546,23 +609,29 @@ impl Wannier {
             &*state,
             &*setup,
             |sampler| {
-                let mut sorted = bands.clone();
-                sorted.sort_unstable();
-                let isolated = windows.is_none();
+                let sorted: Vec<Vec<usize>> = requests
+                    .iter()
+                    .map(|r| {
+                        let mut sorted = r.bands.clone();
+                        sorted.sort_unstable();
+                        sorted
+                    })
+                    .collect();
+                let wanted: Vec<Vec<usize>> = requests.iter().map(|r| r.bands.clone()).collect();
                 let need_overlap = matches!(loc_mode, Localization::Populations { .. });
                 let mut frames: Vec<Vec<_>> = (0..crystal.spins).map(|_| Vec::new()).collect();
                 let mut ao_metrics = Vec::new();
                 sampler.visit_points(
                 &mesh,
-                &vec![bands.clone(); crystal.spins],
+                &wanted,
                 |s, frame, kp| {
-                    if isolated {
+                    if requests[s].windows.is_none() {
                         // A windowless group must be a smooth subspace: one that touches an outside band
                         // localizes without an error into a gauge that is not smooth.
                         check_isolated(
                             &frame,
                             s,
-                            &sorted,
+                            &sorted[s],
                             "so its Wannier functions are not defined without disentanglement: give \
                          windows= (an outer and a frozen energy window)",
                         )?;
@@ -587,7 +656,8 @@ impl Wannier {
                 let guard = crystal.spinor && !setup.time_reversal;
                 frames
                     .into_iter()
-                    .map(|frames| {
+                    .enumerate()
+                    .map(|(s, frames)| {
                         model::localize_channel(
                             sampler.crystal,
                             sampler.state,
@@ -595,8 +665,8 @@ impl Wannier {
                             model::Localization {
                                 size,
                                 augmentation: sampler.augmentation(),
-                                trials: &trials,
-                                windows: windows.as_ref(),
+                                trials: &requests[s].trials,
+                                windows: requests[s].windows.as_ref(),
                                 reciprocal: sampler.reciprocal,
                                 chern_guard: guard,
                                 populations: pop_arg,
@@ -607,12 +677,15 @@ impl Wannier {
                     .collect::<Result<Vec<_>>>()
             }
         )?;
+        // The first channel's bands and trials stand for the crystal (every channel's, unless
+        // `spin_channels` gave each its own).
+        let first = requests.swap_remove(0);
         Ok(Wannier {
             crystal,
             state,
             size,
-            bands,
-            trials,
+            bands: first.bands,
+            trials: first.trials,
             channels,
             localization: loc_mode,
             setup,

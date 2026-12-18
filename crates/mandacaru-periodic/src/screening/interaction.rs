@@ -26,7 +26,7 @@ use super::{
     ScreenedInteraction,
 };
 use crate::{bloch_mesh::MeshIndex, invalid, real::PeriodicReal};
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
 use std::f64::consts::PI;
@@ -43,37 +43,55 @@ pub enum CoulombTruncation {
     Spherical0D { radius: f64 },
 }
 
-/// Evaluate the (possibly truncated) Coulomb kernel `v(q)` in Hartree Bohr^3.
-pub fn coulomb_kernel(q: [f64; 3], truncation: CoulombTruncation) -> f64 {
+/// `max(x, 0)`.
+fn nonnegative<R: Real>(x: R) -> R {
+    if x > R::ZERO {
+        x
+    } else {
+        R::ZERO
+    }
+}
+
+/// Evaluate the (possibly truncated) Coulomb kernel `v(q)` in Hartree Bohr^3, in the scalar of
+/// the wave vector `q`.
+pub fn coulomb_kernel<R: Real>(q: [R; 3], truncation: CoulombTruncation) -> R {
     let q2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+    let (zero, one) = (R::ZERO, R::ONE);
+    let (small, four_pi) = (R::constant(1e-14), R::constant(4.0) * R::constant(PI));
     match truncation {
         CoulombTruncation::None => {
-            if q2 < 1e-14 {
-                0.0
+            if q2 < small {
+                zero
             } else {
-                4.0 * PI / q2
+                four_pi / q2
             }
         }
         CoulombTruncation::Slab2D { axis, thickness } => {
-            if q2 < 1e-14 {
-                0.0
+            if q2 < small {
+                zero
             } else {
                 let qz = q[axis];
-                let q_par = (q2 - qz * qz).max(0.0).sqrt();
-                let half_l = 0.5 * thickness;
-                let factor = (1.0 - (-q_par * half_l).exp() * (qz * half_l).cos()).max(0.0);
-                (4.0 * PI / q2) * factor
+                let q_par = nonnegative(q2 - qz * qz).root();
+                let half_l = R::constant(0.5) * R::constant(thickness);
+                let factor = nonnegative(one - (-q_par * half_l).exp() * (qz * half_l).cos());
+                (four_pi / q2) * factor
             }
         }
         CoulombTruncation::Spherical0D { radius } => {
-            if q2 < 1e-14 {
-                2.0 * PI * radius * radius
+            let radius = R::constant(radius);
+            if q2 < small {
+                R::constant(2.0) * R::constant(PI) * radius * radius
             } else {
-                let q_norm = q2.sqrt();
-                (4.0 * PI / q2) * (1.0 - (q_norm * radius).cos()).max(0.0)
+                let q_norm = q2.root();
+                (four_pi / q2) * nonnegative(one - (q_norm * radius).cos())
             }
         }
     }
+}
+
+/// `v^{1/2}(q)` of [`coulomb_kernel`], the square root of its non-negative part.
+pub(crate) fn coulomb_root<R: Real>(q: [R; 3], truncation: CoulombTruncation) -> R {
+    nonnegative(coulomb_kernel(q, truncation)).root()
 }
 
 /// `W(q)` on the vectors of one mesh vector.
@@ -81,11 +99,11 @@ pub struct Block<R: PeriodicReal = f64> {
     /// The mesh vector in integer mesh steps, folded to the Gamma-centered cell.
     pub steps: [i32; 3],
     /// `q` (Cartesian, Bohr^-1).
-    pub q: [f64; 3],
+    pub q: [R; 3],
     /// Integer reciprocal-lattice coordinates `G` of the vectors.
     pub g: Vec<[i64; 3]>,
-    /// `q + G` (Cartesian, Bohr^-1).
-    pub vectors: Vec<[f64; 3]>,
+    /// `q + G` (Cartesian, Bohr^-1), in the scalar of the calculation.
+    pub vectors: Vec<[R; 3]>,
     /// `W_{GG'}(q)` (Hartree Bohr^3).
     pub screened: DMatrix<Complex<R>>,
 }
@@ -100,8 +118,9 @@ pub fn folded(mesh: &MeshIndex, index: usize) -> [i32; 3] {
 }
 
 /// The Cartesian vector of integer mesh steps `steps` (`reciprocal` the columns `B`).
-pub fn vector(reciprocal: &Matrix3<f64>, mesh: &MeshIndex, steps: [i32; 3]) -> [f64; 3] {
-    let fractional = Vector3::from_fn(|a, _| steps[a] as f64 / mesh.size[a] as f64);
+pub fn vector<R: Real>(reciprocal: &Matrix3<R>, mesh: &MeshIndex, steps: [i32; 3]) -> [R; 3] {
+    let fractional =
+        Vector3::from_fn(|a, _| R::constant(steps[a] as f64) / R::constant(mesh.size[a] as f64));
     (reciprocal * fractional).into()
 }
 
@@ -142,7 +161,7 @@ pub(crate) fn solve<T: Send, R: PeriodicReal>(
     vectors: usize,
     frames: usize,
     polarizability: impl Fn(usize) -> Result<Held<R>> + Sync,
-    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
+    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[R; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     solve_with_truncation(
         medium,
@@ -162,14 +181,14 @@ pub(crate) fn solve_with_truncation<T: Send, R: PeriodicReal>(
     frames: usize,
     truncation: CoulombTruncation,
     polarizability: impl Fn(usize) -> Result<Held<R>> + Sync,
-    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[f64; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
+    finish: impl Fn(usize, ScreenedInteraction<R>, Vec<[R; 3]>, Vec<[i64; 3]>) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
     over_mesh(medium, count, medium.lane_bytes(vectors, frames), |t| {
         let held = polarizability(t)?;
         let root: Vec<R> = held
             .vectors
             .iter()
-            .map(|&v| R::constant(coulomb_kernel(v, truncation).max(0.0).sqrt()))
+            .map(|&v| coulomb_root(v, truncation))
             .collect();
         let solved = dyson_with_kernel(medium.ctx, &held.chi, &held.vectors, &root)?;
         finish(t, solved, held.vectors, held.g)
@@ -250,10 +269,17 @@ pub fn screened_with<R: PeriodicReal>(
             "the screened interaction needs the states of every mesh point",
         ));
     }
+    // The geometry rounded once into the scalar of the run; the mesh vectors and the plane-wave
+    // sets are formed from it in `R`.
+    let (lattice_r, reciprocal_r, cutoff_r) = (
+        lattice.map(R::constant),
+        reciprocal.map(R::constant),
+        R::constant(cutoff),
+    );
     let response = |t: usize| -> Result<Held<R>> {
         let steps = folded(mesh, t);
-        let q = vector(reciprocal, mesh, steps);
-        let g = within(lattice, q, cutoff);
+        let q = vector(&reciprocal_r, mesh, steps);
+        let g = within(&lattice_r, q, cutoff_r);
         let mut pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> = Vec::with_capacity(states.len() * n);
         for channel in states {
             for k in 0..n {
@@ -264,15 +290,15 @@ pub fn screened_with<R: PeriodicReal>(
     };
     let block = |t: usize,
                  solved: ScreenedInteraction<R>,
-                 vectors: Vec<[f64; 3]>,
+                 vectors: Vec<[R; 3]>,
                  g: Vec<[i64; 3]>|
      -> Result<Block<R>> {
         let steps = folded(mesh, t);
-        let q = vector(reciprocal, mesh, steps);
+        let q = vector(&reciprocal_r, mesh, steps);
         let inverse = solved.inverse_dielectric;
         let root: Vec<R> = vectors
             .iter()
-            .map(|&v| R::constant(coulomb_kernel(v, truncation).max(0.0).sqrt()))
+            .map(|&v| coulomb_root(v, truncation))
             .collect();
         let mut screened =
             DMatrix::from_fn(g.len(), g.len(), |i, j| inverse[(i, j)] * root[i] * root[j]);
@@ -283,8 +309,8 @@ pub fn screened_with<R: PeriodicReal>(
                 if centre == [0; 3] {
                     continue;
                 }
-                let average = cell_average(reciprocal, mesh, centre, &Matrix3::identity(), 8)?;
-                screened[(i, i)] = inverse[(i, i)] * R::constant(average);
+                let average = cell_average(&reciprocal_r, mesh, centre, &Matrix3::identity(), 8)?;
+                screened[(i, i)] = inverse[(i, i)] * average;
             }
         }
         Ok(Block {
@@ -296,7 +322,14 @@ pub fn screened_with<R: PeriodicReal>(
         })
     };
     let widest = (0..n)
-        .map(|t| within(lattice, vector(reciprocal, mesh, folded(mesh, t)), cutoff).len())
+        .map(|t| {
+            within(
+                &lattice_r,
+                vector(&reciprocal_r, mesh, folded(mesh, t)),
+                cutoff_r,
+            )
+            .len()
+        })
         .max()
         .unwrap_or(0);
     let frames = frames_bytes(states.iter().flatten());
@@ -307,12 +340,12 @@ pub fn screened_with<R: PeriodicReal>(
 /// `sum_a x_a B_a / N_a`, `|x_a| <= 1/2`, around `q = 0`, with `eps` the macroscopic static
 /// dielectric tensor (the identity for the bare interaction): the `G = G' = 0` element the
 /// `q = 0` term of a mesh sum stands for. [`cell_average`] at the origin.
-pub fn head_average(
-    reciprocal: &Matrix3<f64>,
+pub fn head_average<R: Real>(
+    reciprocal: &Matrix3<R>,
     mesh: &MeshIndex,
-    dielectric: &Matrix3<f64>,
+    dielectric: &Matrix3<R>,
     order: usize,
-) -> Result<f64> {
+) -> Result<R> {
     cell_average(reciprocal, mesh, [0; 3], dielectric, order)
 }
 
@@ -332,25 +365,29 @@ pub fn head_average(
 ///
 /// The mesh must have one point along the axis (the out-of-plane direction is not sampled) and
 /// the in-plane reciprocal vectors must have no component along it.
-pub fn slab_head_average(
-    reciprocal: &Matrix3<f64>,
+pub fn slab_head_average<R: Real>(
+    reciprocal: &Matrix3<R>,
     mesh: &MeshIndex,
     axis: usize,
-    thickness: f64,
-    dielectric: &Matrix3<f64>,
+    thickness: R,
+    dielectric: &Matrix3<R>,
     order: usize,
-) -> Result<(f64, f64)> {
+) -> Result<(R, R)> {
     if axis > 2 {
         return Err(invalid("the slab truncation axis must be 0, 1 or 2"));
     }
-    if !(thickness.is_finite() && thickness > 0.) {
+    if !(thickness.is_finite_value() && thickness > R::ZERO) {
         return Err(invalid(
             "the slab truncation thickness must be finite and positive",
         ));
     }
     let along = |a: usize| reciprocal[(axis, a)].abs() / reciprocal.column(a).norm();
     let normal = (0..3)
-        .max_by(|&a, &b| along(a).total_cmp(&along(b)))
+        .max_by(|&a, &b| {
+            along(a)
+                .partial_cmp(&along(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .unwrap_or(axis);
     if mesh.size[normal] != 1 {
         return Err(invalid(format!(
@@ -359,52 +396,67 @@ pub fn slab_head_average(
         )));
     }
     let plane: Vec<usize> = (0..3).filter(|&a| a != normal).collect();
-    if plane.iter().any(|&a| along(a) > 1e-8) {
+    if plane.iter().any(|&a| along(a) > R::constant(1e-8)) {
         return Err(invalid(format!(
             "the slab truncation along axis {axis} needs the in-plane lattice vectors \
              perpendicular to it"
         )));
     }
-    let eps = 0.5 * (dielectric + dielectric.transpose()) - Matrix3::identity();
-    if eps.iter().any(|v| !v.is_finite()) {
+    let half_one = R::constant(0.5);
+    let eps = (dielectric + dielectric.transpose()) * half_one - Matrix3::identity();
+    if eps.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid("the slab head needs a finite dielectric tensor"));
     }
-    let edge = |a: usize| reciprocal.column(a).into_owned() / mesh.size[a] as f64;
+    let edge = |a: usize| reciprocal.column(a).into_owned() / R::constant(mesh.size[a] as f64);
     let (e1, e2) = (edge(plane[0]), edge(plane[1]));
     let area = e1.cross(&e2).norm();
     let corners = [
-        -0.5 * (e1 + e2),
-        0.5 * (e1 - e2),
-        0.5 * (e1 + e2),
-        0.5 * (e2 - e1),
+        (e1 + e2) * R::constant(-0.5),
+        (e1 - e2) * half_one,
+        (e1 + e2) * half_one,
+        (e2 - e1) * half_one,
     ];
-    let nodes = mandacaru_math::radial::gauss_legendre(order)?;
-    let half = 0.5 * thickness;
-    let (mut screened, mut bare) = (0., 0.);
+    let nodes = gauss_nodes::<R>(order)?;
+    let half = half_one * thickness;
+    let four_pi = R::constant(4.) * R::constant(PI);
+    let (mut screened, mut bare) = (R::ZERO, R::ZERO);
     for i in 0..4 {
         let (p, d) = (corners[i], corners[(i + 1) % 4] - corners[i]);
         let jacobian = p.cross(&d).norm();
         for &(x, wx) in &nodes {
-            let u = 0.5 * (x + 1.);
+            let u = half_one * (x + R::ONE);
             for &(y, wy) in &nodes {
-                let t = 0.5 * (y + 1.);
-                let q = u * (p + t * d);
+                let t = half_one * (y + R::ONE);
+                let q = (p + d * t) * u;
                 let q2 = q.norm_squared();
-                let v = 4. * PI / q2 * -(-q2.sqrt() * half).exp_m1();
-                let polarization = (q.transpose() * eps * q)[0] / (4. * PI);
-                let denominator = 1. + v * polarization;
-                if !(denominator > 0.) {
+                let v = four_pi / q2 * -(-q2.sqrt() * half).exp_m1();
+                let polarization = (q.transpose() * eps * q)[0] / four_pi;
+                let denominator = R::ONE + v * polarization;
+                if !(denominator > R::ZERO) {
                     return Err(invalid(
                         "the slab head's dielectric function is not positive in the plane",
                     ));
                 }
-                let w = 0.25 * wx * wy * u * jacobian;
+                let w = R::constant(0.25) * wx * wy * u * jacobian;
                 screened += w * v / denominator;
                 bare += w * v;
             }
         }
     }
     Ok((screened / area, bare / area))
+}
+
+/// The Gauss-Legendre nodes and weights of `order` points in the scalar `R`: float64 reads the
+/// reference table (`radial::gauss_legendre`), another scalar runs the Newton iteration in itself.
+fn gauss_nodes<R: Real>(order: usize) -> Result<Vec<(R, R)>> {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        Ok(mandacaru_math::radial::gauss_legendre(order)?
+            .into_iter()
+            .map(|(x, w)| (R::constant(x), R::constant(w)))
+            .collect())
+    } else {
+        mandacaru_math::radial::gauss_legendre_in::<R>(order)
+    }
 }
 
 /// The mean of `4 pi / (q . eps . q)` over the mini-zone cell of the mesh vector `steps` (the
@@ -417,48 +469,64 @@ pub fn slab_head_average(
 /// it. At the origin it is homogeneous of degree `-2`, so the integral over the zone scaled by
 /// `1/3` is a third of the integral over the zone: `I = S / (1 - 1/3)` with `S` the integral over
 /// the 26 outer cells of the zone's `3 x 3 x 3` division, each by the same rule.
-pub fn cell_average(
-    reciprocal: &Matrix3<f64>,
+pub fn cell_average<R: Real>(
+    reciprocal: &Matrix3<R>,
     mesh: &MeshIndex,
     steps: [i32; 3],
-    dielectric: &Matrix3<f64>,
+    dielectric: &Matrix3<R>,
     order: usize,
-) -> Result<f64> {
-    let eps = 0.5 * (dielectric + dielectric.transpose());
-    if eps.iter().any(|v| !v.is_finite()) || eps.symmetric_eigenvalues().min() <= 0. {
+) -> Result<R> {
+    let eps = (dielectric + dielectric.transpose()) * R::constant(0.5);
+    if eps.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the head average needs a finite positive-definite dielectric tensor",
         ));
     }
-    let nodes = mandacaru_math::radial::gauss_legendre(order)?;
-    let edges = Matrix3::from_fn(|i, a| reciprocal[(i, a)] / mesh.size[a] as f64);
-    let centre = Vector3::from_fn(|a, _| steps[a] as f64);
+    let smallest = eps
+        .symmetric_eigenvalues()
+        .iter()
+        .fold(None, |m: Option<R>, v| match m {
+            Some(m) if m <= *v => Some(m),
+            _ => Some(*v),
+        })
+        .unwrap_or(R::ZERO);
+    if smallest <= R::ZERO {
+        return Err(invalid(
+            "the head average needs a finite positive-definite dielectric tensor",
+        ));
+    }
+    let nodes = gauss_nodes::<R>(order)?;
+    let edges = Matrix3::from_fn(|i, a| reciprocal[(i, a)] / R::constant(mesh.size[a] as f64));
+    let centre = Vector3::from_fn(|a, _| R::constant(steps[a] as f64));
+    let (one, two, eight) = (R::ONE, R::constant(2.), R::constant(8.));
+    let (four, pi) = (R::constant(4.), R::constant(PI));
     // The mean over the fractional box `[low, low + width]^3` (cell units around `centre`).
-    let mean = |low: [f64; 3], width: f64| -> f64 {
-        let mut sum = 0.;
+    let mean = |low: [R; 3], width: R| -> R {
+        let mut sum = R::ZERO;
         for &(x0, w0) in &nodes {
             for &(x1, w1) in &nodes {
                 for &(x2, w2) in &nodes {
                     let x = [x0, x1, x2];
-                    let f = Vector3::from_fn(|a, _| low[a] + width * (x[a] + 1.) / 2.);
+                    let f = Vector3::from_fn(|a, _| low[a] + width * (x[a] + one) / two);
                     let q = edges * (centre + f);
-                    sum += w0 * w1 * w2 / 8. * 4. * PI / (q.transpose() * eps * q)[0];
+                    sum += w0 * w1 * w2 / eight * four * pi / (q.transpose() * eps * q)[0];
                 }
             }
         }
         sum
     };
     if steps != [0; 3] {
-        return Ok(mean([-0.5; 3], 1.));
+        return Ok(mean([R::constant(-0.5); 3], one));
     }
-    let mut outer = 0.;
+    let third = one / R::constant(3.);
+    let mut outer = R::ZERO;
     for cell in 0..27usize {
         let at = [cell / 9, (cell / 3) % 3, cell % 3];
         if at == [1, 1, 1] {
             continue;
         }
-        let low = at.map(|i| (i as f64 - 1.5) / 3.);
-        outer += mean(low, 1. / 3.) / 27.;
+        let low = at.map(|i| (R::constant(i as f64) - R::constant(1.5)) / R::constant(3.));
+        outer += mean(low, third) / R::constant(27.);
     }
-    Ok(outer / (1. - 1. / 3.))
+    Ok(outer / (one - third))
 }

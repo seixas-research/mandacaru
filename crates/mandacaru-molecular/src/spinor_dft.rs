@@ -440,8 +440,8 @@ fn spinor_parts_with<R: MolecularReal>(
     ChannelPotentials<R>,
 )> {
     use crate::spinor_terms::{
-        ConstantTerm, ExchangeTerm, HartreeTerm, HubbardTerm, OneBodyTerm, PauliXcTerm, Spinor,
-        SpinorFields,
+        ConstantTerm, ExchangeTerm, HartreeTerm, HubbardTerm, OneBodyTerm, PauliXcTerm, SphereTerm,
+        Spinor, SpinorFields,
     };
     use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices};
     let system = Spinor {
@@ -456,10 +456,11 @@ fn spinor_parts_with<R: MolecularReal>(
     let hubbard = HubbardTerm {
         report: std::cell::RefCell::new(None),
     };
-    let terms: [&dyn EnergyTerm<Spinor<R>>; 6] = [
+    let terms: [&dyn EnergyTerm<Spinor<R>>; 7] = [
         &HartreeTerm,
         &PauliXcTerm,
         &OneBodyTerm,
+        &SphereTerm,
         &hubbard,
         &ExchangeTerm,
         &ConstantTerm,
@@ -840,6 +841,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 degeneracy: 1.,
                 smearing: scheme,
             });
+            // A cold start runs on the linearized sphere terms until it settles; one from a given
+            // density has the exact ones from the first iteration.
+            let _cold = if density.is_none() {
+                self.defer_sphere_terms()
+            } else {
+                None
+            };
             let run = self.iterate_start(&[start], &[electrons], filling, options, None, |d| {
                 let e = evaluate(&d[0])?;
                 Ok((vec![e.fock], e.energy))
@@ -1166,7 +1174,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 .corrections
                 .as_ref()
                 .is_some_and(|c| c.hubbard.is_some());
-            if spin_orbit.is_some() || has_hubbard {
+            let has_spheres = self
+                .corrections
+                .as_ref()
+                .is_some_and(|c| c.spheres.is_some());
+            if spin_orbit.is_some() || has_hubbard || has_spheres {
                 let (ao, li) = (l.nrows(), l.map(|v| Complex::new(v, R::ZERO)));
                 let mut lift = Matrix::<R>::zeros(2 * ao, 2 * m);
                 lift.view_mut((0, 0), (ao, m)).copy_from(&li);
@@ -1184,6 +1196,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     crate::paw::gradient::hubbard_spinor_force(setup, self, &d_ao)?
                 {
                     extra.push(("hubbard/projection", hubbard_grad));
+                }
+                if let Some(grad) =
+                    crate::paw::gradient::sphere_spinor_force(setup, self, &d_ao, name)?
+                {
+                    extra.push(("sphere_remainders/projection", grad));
                 }
             }
             self.contract_frozen_with(frozen, setup, extra)

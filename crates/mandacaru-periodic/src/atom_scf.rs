@@ -79,11 +79,28 @@ pub fn levels(ctx: &Context, ds: &PawDataset, how: &Controls) -> Result<Levels> 
                 .ok_or_else(|| {
                     invalid("the isolated atom's occupations do not match its levels")
                 })?;
-            let mut levels: Vec<Level> = energies
-                .iter()
-                .zip(occupations)
-                .map(|(&energy, &occupation)| Level { energy, occupation })
-                .collect();
+            // The shell each level belongs to: its weight on the orbitals of each `l`.
+            let bands = super::fatbands::fatbands_at(&crystal, &setup, &result, &[[0.; 3]])?;
+            let orbitals = bands.orbitals.len();
+            if bands.n_bands != energies.len() || bands.weights.len() != energies.len() * orbitals {
+                return Err(invalid(
+                    "the isolated atom's orbital weights do not match its levels",
+                ));
+            }
+            let mut levels: Vec<Level> = Vec::with_capacity(energies.len());
+            for (band, (&energy, &occupation)) in energies.iter().zip(occupations).enumerate() {
+                let mut character = [0.; 4];
+                for (orbital, w) in bands.orbitals.iter().zip(&bands.weights[band * orbitals..]) {
+                    if let Some(share) = character.get_mut(orbital.l) {
+                        *share += w;
+                    }
+                }
+                levels.push(Level {
+                    energy,
+                    occupation,
+                    character,
+                });
+            }
             levels.sort_by(|a, b| a.energy.total_cmp(&b.energy));
             return Ok(Levels {
                 levels,

@@ -101,18 +101,18 @@ def test_a_core_hole_the_dataset_was_not_generated_with_warns_and_runs(co, datas
     """The dataset records the electrons left in its core state: a hole it was not generated with
     runs as the dataset's own calculation and warns, in Python and in the run-log block."""
     energies = np.linspace(270.0, 330.0, 5)
-    with pytest.warns(RuntimeWarning, match="not generated with this core hole"):
+    with pytest.warns(RuntimeWarning, match="so the spectrum is that of the dataset's own hole"):
         other = co.calc.get_xas(energies, absorbing_atom=0, core_hole="fch1s")
     assert other.transitions > 0
     block = parse_output(co.calc.txt)["steps"][-1]["xas"]
-    assert "not generated with this core hole" in block["warning"]
+    assert "so the spectrum is that of the dataset's own hole" in block["warning"]
     ground = tmp_path / "ground"
     ground.mkdir()
     Mandacaru.generate_core_hole_paw("C", core_hole="gs", path=ground / "C.json")
     Mandacaru.generate_core_hole_paw("O", core_hole="gs", path=ground / "O.json")
     atoms = carbon_monoxide(ground)
     atoms.get_potential_energy()
-    with pytest.warns(RuntimeWarning, match="not generated with this core hole"):
+    with pytest.warns(RuntimeWarning, match="so the spectrum is that of the dataset's own hole"):
         atoms.calc.get_xas(energies, absorbing_atom=0, core_hole="hch1s")
     import warnings
 

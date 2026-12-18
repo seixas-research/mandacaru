@@ -219,7 +219,7 @@ pub fn create_setup_directed(
     datasets: Vec<Arc<PawDataset>>,
 ) -> Result<PeriodicSetup> {
     let ghosts = vec![false; input.atoms.len()];
-    create_setup_with(ctx, input, directions, ghosts, datasets, None)
+    create_setup_with(ctx, input, directions, ghosts, datasets, None, true)
 }
 
 /// [`create_setup_directed`] with per-atom ghost flags (`true` = basis functions only, `Z = 0`,
@@ -231,7 +231,35 @@ pub fn create_setup_with_ghosts(
     ghosts: Vec<bool>,
     datasets: Vec<Arc<PawDataset>>,
 ) -> Result<PeriodicSetup> {
-    create_setup_with(ctx, input, directions, ghosts, datasets, None)
+    create_setup_with(ctx, input, directions, ghosts, datasets, None, true)
+}
+
+/// The setup of a crystal with no atomic-orbital basis: the grid, the ions, the PAW projectors and
+/// their moment blocks, the symmetry and the k points, everything the density level of a crystal
+/// needs, and no shell (`shells.functions() == 0`), so a basis of plane waves can stand where the
+/// orbitals stood ([`PeriodicSetup::medium`]). `input.basis_size` is read for nothing. A DFT+U
+/// shell is a table over the projectors, which the setup builds the same way. A ghost
+/// atom and a screened hybrid belong to the orbital crystal for now and raise by
+/// name. A spinor crystal's moments point along z; [`create_medium_setup_directed`] points them.
+pub fn create_medium_setup(
+    ctx: &Context,
+    input: SetupInput,
+    datasets: Vec<Arc<PawDataset>>,
+) -> Result<PeriodicSetup> {
+    let directions = vec![[0., 0., 1.]; input.atoms.len()];
+    create_medium_setup_directed(ctx, input, directions, datasets)
+}
+
+/// [`create_medium_setup`] with the initial moment of atom `a` along the unit vector
+/// `directions[a]`, the start of a noncollinear spinor crystal ([`create_setup_directed`]).
+pub fn create_medium_setup_directed(
+    ctx: &Context,
+    input: SetupInput,
+    directions: Vec<[f64; 3]>,
+    datasets: Vec<Arc<PawDataset>>,
+) -> Result<PeriodicSetup> {
+    let ghosts = vec![false; input.atoms.len()];
+    create_setup_with(ctx, input, directions, ghosts, datasets, None, false)
 }
 
 /// [`create_setup`] for a crystal in a uniform vector potential along `axis` (the real-time
@@ -262,6 +290,7 @@ pub fn create_setup_in_field(
         ghosts,
         datasets,
         Some(InField { axis, shift }),
+        true,
     )
 }
 
@@ -279,7 +308,11 @@ fn create_setup_with(
     ghosts: Vec<bool>,
     datasets: Vec<Arc<PawDataset>>,
     field: Option<InField>,
+    orbitals: bool,
 ) -> Result<PeriodicSetup> {
+    // A meta-GGA the records were not generated with reads their sphere terms for its own
+    // functional (`mandacaru_paw::meta_sphere`); every other functional reads them as stored.
+    let datasets = mandacaru_paw::meta_sphere::spheres_for(ctx, datasets, &input.functional)?;
     // The request as given, before the mesh is reduced: what `PeriodicSetup::with_geometry`
     // rebuilds a perturbed cell from.
     let recipe = input.clone();
@@ -464,7 +497,9 @@ fn create_setup_with(
         .filter_cutoff
         .unwrap_or_else(|| std::f64::consts::PI / spacing.max(1e-12));
 
-    let sigma = input.sigma.unwrap_or(1.4 * spacing);
+    let sigma = input
+        .sigma
+        .unwrap_or_else(|| mandacaru_paw::local_split::ion_width(spacing));
 
     // Compute Cartesian positions and centers
     let mut centers = Vec::with_capacity(n_atoms);
@@ -535,7 +570,9 @@ fn create_setup_with(
     let mut species_shells: Vec<Option<Vec<(usize, usize, Arc<Radial>)>>> =
         (0..datasets.len()).map(|_| None).collect();
 
-    for (atom_idx, &species_idx) in atoms_species.iter().enumerate() {
+    // A crystal without orbitals forms no shell.
+    let shell_atoms = if orbitals { atoms_species.len() } else { 0 };
+    for (atom_idx, &species_idx) in atoms_species.iter().enumerate().take(shell_atoms) {
         let ds = &datasets[species_idx];
         let center = centers[atom_idx];
 
@@ -902,8 +939,10 @@ fn create_setup_with(
         filter_cutoff: k_c,
         grid_shape: shape,
         alias_operations: alias_ops,
-        dense_cutoff: super::shapes::COMPENSATION_CUTOFF,
+        dense_cutoff: super::shapes::dense_cutoff(sigma),
         compensation_cutoff: super::shapes::COMPENSATION_CUTOFF,
+        truncation: None,
+        exchange_targets: false,
     };
 
     let precision = mandacaru_math::storage::Precision::parse(&input.precision)?;
@@ -1050,7 +1089,9 @@ fn create_setup_with(
         hubbard,
         charge: input.charge,
         ghosts,
-        recipe: Some(recipe),
+        // The request of a crystal without orbitals rebuilds no perturbed cell: `with_geometry`
+        // would build it with the orbitals.
+        recipe: orbitals.then_some(recipe),
         solvent: None,
         electric_field: None,
     })

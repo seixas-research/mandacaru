@@ -10,18 +10,31 @@
 use crate::molecular_float32_variational::compare;
 use crate::paw_forces_support;
 
+use mandacaru_math::storage::Precision;
 use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
 use mandacaru_molecular::excitations::{
     excited_state, Approximation, Blocking, ExcitedState, Request, Spin,
 };
-use paw_forces_support::synthetic::{integrals, integrals_float32, options, H2};
+use paw_forces_support::synthetic::{
+    integrals, integrals_float32, integrals_float32_on, integrals_on, options, H2,
+};
 
 /// The bound of each part, in float32 epsilons of the largest float64 value of it. Measured 10 to
 /// 913 epsilons (the triplet total gradient the largest, the ground-state part 318 to 565: the
 /// float32 reference is converged to 1e-6, and a gradient is linear in its density error); the
 /// bound is about four times the largest.
 const PART_ULPS: f64 = 4096.;
+
+/// The float64 references' SCF options: 1e-8, four orders below the float32 states' own 1e-6
+/// resolution of the comparison (the bound of a part is hundreds of float32 epsilons), where the
+/// shared `options()` converges to 1e-12 at the cost of the test's time limit.
+fn reference_options() -> mandacaru_molecular::ScfOptions {
+    mandacaru_molecular::ScfOptions {
+        tolerance: 1e-8,
+        ..options()
+    }
+}
 
 fn request(spin: Spin) -> Request {
     Request {
@@ -62,7 +75,9 @@ fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
     let narrow = integrals_float32(&ctx, &H2, "lda", 1);
     let mut loose = options();
     loose.tolerance = 1e-6;
-    let ks64 = wide.kohn_sham("lda", [1, 1], false, &options()).unwrap();
+    let ks64 = wide
+        .kohn_sham("lda", [1, 1], false, &reference_options())
+        .unwrap();
     let ks32 = narrow.kohn_sham("lda", [1, 1], false, &loose).unwrap();
     assert!(ks32.converged);
     for (label, spin) in [
@@ -76,7 +91,9 @@ fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
             &excited_state(&narrow, &ks32, &q, 0).unwrap(),
         );
     }
-    let hf64 = wide.mean_field("rhf", [1, 1], &options()).unwrap();
+    let hf64 = wide
+        .mean_field("rhf", [1, 1], &reference_options())
+        .unwrap();
     let hf32 = narrow.mean_field("rhf", [1, 1], &loose).unwrap();
     assert!(hf32.converged);
     let q = request(Spin::Singlet);
@@ -102,7 +119,7 @@ fn a_float32_fully_polarized_spinor_excited_state_gradient_is_the_float64_one() 
     loose.tolerance = 1e-6;
     let moments = [[0., 0., 0.5]; 2];
     let s64 = wide
-        .spinor_kohn_sham_noncollinear("lda", 1, &moments, None, &options())
+        .spinor_kohn_sham_noncollinear("lda", 1, &moments, None, &reference_options())
         .unwrap();
     let s32 = narrow
         .spinor_kohn_sham_noncollinear("lda", 1, &moments, None, &loose)
@@ -141,13 +158,14 @@ fn a_float32_fully_polarized_spinor_excited_state_gradient_is_the_float64_one() 
 fn spinor_hartree_fock_gradient(approximation: Approximation) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let positions = [[0., 0., -0.7], [0., 0., 0.7]];
-    let wide = integrals(&ctx, &positions, "lda");
-    let narrow = integrals_float32(&ctx, &positions, "lda", 1);
+    // Both precisions on one coarse grid (1.0 Bohr): the comparison does not depend on it.
+    let wide = integrals_on(&ctx, &positions, "lda", Precision::Float64, 1, None, 1.0);
+    let narrow = integrals_float32_on(&ctx, &positions, "lda", 1, 1.0);
     let mut loose = options();
     loose.tolerance = 1e-6;
     let moments = [[0., 0., 0.5]; 2];
     let s64 = wide
-        .mean_field_noncollinear("ghf", 1, &moments, None, &options())
+        .mean_field_noncollinear("ghf", 1, &moments, None, &reference_options())
         .unwrap();
     let s32 = narrow
         .mean_field_noncollinear("ghf", 1, &moments, None, &loose)

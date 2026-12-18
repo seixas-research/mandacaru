@@ -104,10 +104,10 @@ pub struct SpinOrbitChannel {
 /// What a species' frozen core allows: the core of its stored states (the exchange with every
 /// channel's partial waves, [`FrozenCore::exchange`]) or the reason it has none, and whether
 /// the core is one a screened hybrid supports.
-struct CoreSupport {
-    frozen: Option<FrozenCore>,
-    refusal: Option<String>,
-    hybrid: bool,
+pub(crate) struct CoreSupport {
+    pub frozen: Option<FrozenCore>,
+    pub refusal: Option<String>,
+    pub hybrid: bool,
 }
 
 /// The [`CoreSupport`] of a species of `atomic_number` and valence `charge` whose stored core
@@ -154,6 +154,98 @@ fn core_support(
     }
 }
 
+/// What a record says about its frozen core: the atomic number, the stored core charge, and the
+/// [`CoreSupport`] (the frozen core of the stored states, or the reason it has none), with the
+/// memory reserved for them. One owner for the species and for the sphere blocks of any scalar.
+pub(crate) struct CoreFacts {
+    pub atomic_number: u8,
+    pub core_charge: f64,
+    pub support: CoreSupport,
+    pub _memory: mandacaru_math::Reservation,
+}
+
+pub(crate) fn core_facts(ctx: &Context, ds: &crate::record::PawDataset) -> Result<CoreFacts> {
+    let atomic_number = u8::try_from(ds.atomic_number)
+        .ok()
+        .filter(|z| (1..=118).contains(z))
+        .ok_or_else(|| invalid("invalid PAW atomic number"))?;
+    let charge = ds.valence_charge;
+    let r_slice = ds.r.as_slice();
+    let ionic_slice = ds.v_local.as_slice();
+    validate(r_slice, ionic_slice)?;
+    let core_slice = ds.core_density.as_slice();
+    validate(r_slice, core_slice)?;
+    let core_charge = integrate(
+        r_slice,
+        &r_slice
+            .iter()
+            .zip(core_slice)
+            .map(|(r, n)| 4. * PI * r * r * n)
+            .collect::<Vec<_>>(),
+    )?;
+    if core_slice.iter().any(|v| *v < 0.) {
+        return Err(invalid("core density must be nonnegative"));
+    }
+    let stored: Option<Vec<StoredShell<'_>>> = ds.core_states.as_ref().map(|states| {
+        states
+            .iter()
+            .map(|s| StoredShell {
+                n: s.n,
+                l: s.l,
+                occupation: s.occupation,
+                orbital: s.orbital.as_slice(),
+            })
+            .collect()
+    });
+    let memory = ctx.reserve(product(&[
+        r_slice.len(),
+        stored.as_ref().map_or(0, Vec::len) + 3,
+        8,
+    ])?)?;
+    let support = core_support(
+        &ds.symbol,
+        atomic_number,
+        charge,
+        (r_slice, core_slice),
+        core_charge,
+        stored.as_deref(),
+    );
+    Ok(CoreFacts {
+        atomic_number,
+        core_charge,
+        support,
+        _memory: memory,
+    })
+}
+
+/// The smooth partial wave of one reference of a channel `l` of radius `radius`: its Bessel
+/// expansion (`q`, `c`) inside the sphere and the all-electron wave `ae` outside.
+pub(crate) fn dual_pseudo_wave(
+    ctx: &Context,
+    l: usize,
+    r: &[f64],
+    radius: f64,
+    ae: &[f64],
+    q: &[f64],
+    c: &[f64],
+) -> Result<Vec<f64>> {
+    if q.len() != c.len() {
+        return Err(invalid("PAW Bessel expansion dimensions disagree"));
+    }
+    let j = mandacaru_math::kernels::bessel(ctx, l as i32, r, q)?;
+    Ok((0..r.len())
+        .map(|k| {
+            if r[k] <= radius {
+                (0..c.len())
+                    .map(|z| c[z] * j.as_slice()[k * c.len() + z])
+                    .sum()
+            } else {
+                ae[k]
+            }
+        })
+        .collect())
+}
+
 impl Species {
     pub fn local(&self, r: f64) -> f64 {
         let knots = self.ionic.knots.as_slice();
@@ -173,56 +265,49 @@ impl Species {
         raw: bool,
         allow_spin_orbit: bool,
     ) -> Result<Self> {
+        Self::from_dataset_for(ctx, ds, raw, allow_spin_orbit, None)
+    }
+
+    /// [`Species::from_dataset`] for a calculation with `functional` (`None`: the record's own).
+    /// A meta-GGA the record was not generated with (r2SCAN on a PBE record) takes its sphere
+    /// terms from that functional ([`crate::meta_sphere`]); every other case reads the record as
+    /// it is.
+    pub fn from_dataset_for(
+        ctx: &Context,
+        ds: &crate::record::PawDataset,
+        raw: bool,
+        allow_spin_orbit: bool,
+        functional: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_dataset_in::<f64>(ctx, ds, raw, allow_spin_orbit, functional)
+    }
+
+    /// [`Species::from_dataset_for`] with the reference atom's terms formed in the scalar `R` of
+    /// the calculation ([`crate::reference_blocks`]: the one-center exchange-correlation blocks,
+    /// the frozen-core exchange, the smooth core's energy offset and the reference densities),
+    /// stored widened. The record's own tables and every other field of the species are float64.
+    pub fn from_dataset_in<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
+        ctx: &Context,
+        ds: &crate::record::PawDataset,
+        raw: bool,
+        allow_spin_orbit: bool,
+        functional: Option<&str>,
+    ) -> Result<Self> {
         if !allow_spin_orbit && !ds.spin_orbit.is_empty() {
             return Err(invalid(
                 "native molecular PAW spin-orbit projector terms are not yet implemented",
             ));
         }
-        let atomic_number = u8::try_from(ds.atomic_number)
-            .ok()
-            .filter(|z| (1..=118).contains(z))
-            .ok_or_else(|| invalid("invalid PAW atomic number"))?;
+        let CoreFacts {
+            atomic_number,
+            core_charge,
+            support,
+            _memory: _core_memory,
+        } = core_facts(ctx, ds)?;
         let charge = ds.valence_charge;
         let r_slice = ds.r.as_slice();
         let ionic_slice = ds.v_local.as_slice();
-        validate(r_slice, ionic_slice)?;
         let core_slice = ds.core_density.as_slice();
-        validate(r_slice, core_slice)?;
-        let core_charge = integrate(
-            r_slice,
-            &r_slice
-                .iter()
-                .zip(core_slice)
-                .map(|(r, n)| 4. * PI * r * r * n)
-                .collect::<Vec<_>>(),
-        )?;
-        if core_slice.iter().any(|v| *v < 0.) {
-            return Err(invalid("core density must be nonnegative"));
-        }
-        let stored: Option<Vec<StoredShell<'_>>> = ds.core_states.as_ref().map(|states| {
-            states
-                .iter()
-                .map(|s| StoredShell {
-                    n: s.n,
-                    l: s.l,
-                    occupation: s.occupation,
-                    orbital: s.orbital.as_slice(),
-                })
-                .collect()
-        });
-        let _core_memory = ctx.reserve(product(&[
-            r_slice.len(),
-            stored.as_ref().map_or(0, Vec::len) + 3,
-            8,
-        ])?)?;
-        let support = core_support(
-            &ds.symbol,
-            atomic_number,
-            charge,
-            (r_slice, core_slice),
-            core_charge,
-            stored.as_deref(),
-        );
         if ds.nlcc.applied
             && ds.nlcc.source.as_deref() != Some("smooth_core")
             && ds.nlcc.r_nlcc.is_some()
@@ -255,7 +340,8 @@ impl Species {
             .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
 
-        let mut all_density = core_slice.to_vec();
+        let terms =
+            crate::reference_blocks::reference_terms::<R>(ctx, ds, support.frozen.as_ref(), raw)?;
         let mut channels = Vec::new();
         let n = r_slice.len();
         let mut transforms = Vec::new();
@@ -311,24 +397,17 @@ impl Species {
             let ae_waves: Vec<Vec<f64>> = (0..refs)
                 .map(|i| ch.ae_waves[i].as_slice().to_vec())
                 .collect();
-            let mut dual_ps = vec![vec![0.; n]; refs];
+            let mut dual_ps = Vec::with_capacity(refs);
             for i in 0..refs {
-                let q = ch.wavevectors[i].data();
-                let c = ch.wave_coefficients[i].data();
-                if q.len() != c.len() {
-                    return Err(invalid("PAW Bessel expansion dimensions disagree"));
-                }
-                let j = mandacaru_math::kernels::bessel(ctx, l as i32, r_slice, q)?;
-                for k in 0..n {
-                    dual_ps[i][k] = if r_slice[k] <= radius {
-                        (0..c.len())
-                            .map(|z| c[z] * j.as_slice()[k * c.len() + z])
-                            .sum()
-                    } else {
-                        ae_waves[i][k]
-                    };
-                    all_density[k] += occupations[i] * ae_waves[i][k].powi(2) / (4. * PI);
-                }
+                dual_ps.push(dual_pseudo_wave(
+                    ctx,
+                    l,
+                    r_slice,
+                    radius,
+                    &ae_waves[i],
+                    ch.wavevectors[i].data(),
+                    ch.wave_coefficients[i].data(),
+                )?);
             }
             let projectors = (0..refs)
                 .map(|i| {
@@ -388,51 +467,15 @@ impl Species {
             transforms.push(transform);
         }
 
-        let ae_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r_slice,
-            &all_density,
-            &ds.xc,
-            ds.relativistic_exchange,
-        )?;
-        let smooth_density = ds
-            .valence_density
-            .as_slice()
-            .iter()
-            .zip(xc_core_slice)
-            .map(|(a, b)| a + b)
-            .collect::<Vec<_>>();
-        let ps_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r_slice,
-            &smooth_density,
-            &ds.xc,
-            ds.relativistic_exchange,
-        )?;
-        let bare_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r_slice,
-            ds.valence_density.as_slice(),
-            &ds.xc,
-            ds.relativistic_exchange,
-        )?;
-        let valence_potential = |potential: &[f64]| -> Result<f64> {
-            integrate(
-                r_slice,
-                &(0..n)
-                    .map(|k| {
-                        4. * PI
-                            * r_slice[k].powi(2)
-                            * ds.valence_density.as_slice()[k]
-                            * potential[k]
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let core_offset =
-            bare_xc.energy - valence_potential(bare_xc.potential.as_slice())? - ps_xc.energy
-                + valence_potential(ps_xc.potential.as_slice())?;
-        let dft_constant = ds.one_center_energy + core_offset;
+        let core_offset = terms.core_offset.report();
+        let shift = functional
+            .and_then(|f| crate::meta_sphere::sphere_functional(f, ds))
+            .map(|target| crate::meta_sphere::SphereShift::new(ctx, ds, target))
+            .transpose()?;
+        let mut dft_constant = ds.one_center_energy + core_offset;
+        if let Some(shift) = &shift {
+            dft_constant += shift.constant;
+        }
         let xc_core = Cubic::new(
             ctx,
             ctx.copy_slice(r_slice)?,
@@ -449,31 +492,19 @@ impl Species {
             None => crate::fields::core_kinetic(ctx, &xc_core)?,
         };
         let local_radius = ds.r_cut_local;
-        let sphere = channels
-            .iter()
-            .map(|c| c.radius)
-            .fold(local_radius, f64::max);
-        let inside = (r_slice.partition_point(|x| *x < sphere) + 1).min(n);
-        for (ch, transform) in channels.iter_mut().zip(transforms) {
+        for ((ch, transform), block) in channels.iter_mut().zip(transforms).zip(&terms.blocks) {
             let refs = ch.ae.len();
-            let mut vx = DMatrix::zeros(refs, refs);
-            for i in 0..refs {
-                for j in 0..refs {
-                    let values: Vec<_> = (0..inside)
-                        .map(|k| {
-                            (ae_xc.potential.as_slice()[k] * ch.ae[i][k] * ch.ae[j][k]
-                                - ps_xc.potential.as_slice()[k] * ch.ps[i][k] * ch.ps[j][k])
-                                * r_slice[k].powi(2)
-                        })
-                        .collect();
-                    vx[(i, j)] = integrate(&r_slice[..inside], &values)?;
-                }
+            if block.l != ch.l {
+                return Err(invalid("the reference blocks disagree with the channels"));
             }
-            ch.xc = &transform * vx * transform.transpose();
-            if let Some(core) = &support.frozen {
-                let exchange = core.exchange(r_slice, ch.l, &ch.ae)?;
-                ch.core_exchange = &transform * exchange * transform.transpose();
+            ch.xc = block.xc.map(|x| x.report());
+            if let Some(block) = shift.as_ref().and_then(|s| s.blocks.get(&(ch.l as u32))) {
+                // The record's coupling holds its own functional's block; the calculation's
+                // meta-GGA block replaces it (`ch.xc` stays the record's, which the Hartree-Fock
+                // removal of the semilocal part subtracts).
+                ch.coupling += &transform * block * transform.transpose();
             }
+            ch.core_exchange = block.core_exchange.map(|x| x.report());
             let mix = |waves: &Vec<Vec<f64>>| {
                 (0..refs)
                     .map(|i| {
@@ -532,9 +563,9 @@ impl Species {
             hybrid_core_supported: support.hybrid,
             spin_orbit,
             xc_reference: XcReference {
-                all_electron: all_density,
-                smooth: smooth_density,
-                inside,
+                all_electron: terms.all_electron.iter().map(|x| x.report()).collect(),
+                smooth: terms.smooth.iter().map(|x| x.report()).collect(),
+                inside: terms.inside,
             },
             _memory: memory,
         })
@@ -809,7 +840,17 @@ impl Species {
                 + valence_potential(ps_xc.potential.as_slice())?;
         let dft_constant = number(&v["one_center_energy"])? + core_offset;
         let xc_core = Cubic::new(ctx, ctx.copy_slice(r.as_slice())?, xc_core)?;
-        let xc_core_tau = crate::fields::core_kinetic(ctx, &xc_core)?;
+        // A payload that names the stored kinetic-energy density of its core (a version 4
+        // record's `smooth_core_tau`) is read; one without it has the von Weizsaecker form of
+        // the smooth core, as a version 3 record does.
+        let xc_core_tau = match v.get("smooth_core_tau").filter(|t| !t.is_null()) {
+            Some(entry) => {
+                let stored = table(arrays, entry)?;
+                validate(r.as_slice(), stored.as_slice())?;
+                Cubic::new(ctx, ctx.copy_slice(r.as_slice())?, stored)?
+            }
+            None => crate::fields::core_kinetic(ctx, &xc_core)?,
+        };
         let local_radius = number(&v["local_radius"])?;
         let sphere = channels
             .iter()

@@ -258,6 +258,60 @@ fn g7_a_hard_channel_fails_and_a_coarse_spacing_is_only_reported() {
 }
 
 #[test]
+fn g7_a_hard_scattering_wave_fails_though_the_occupied_waves_are_soft() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::generate::{generate, recipe::Recipe};
+    let ctx = context();
+    // Neon keeps 0.55 Ha above the 900 eV wave vector in its second s wave (scattering, -0.33 Ha)
+    // while its occupied waves keep 0.02 Ha: the occupied-wave row passes, the partial-wave row not.
+    let recipe = Recipe::for_dataset("Ne", "pbe", Treatment::Scalar).unwrap();
+    let neon = generate(&ctx, &recipe).unwrap().dataset;
+    let report = run(&ctx, &neon);
+    assert_eq!(row(&report, "G7", "hardness").status, Status::Pass);
+    let tail = row(&report, "G7", "partial waves");
+    assert_eq!(tail.status, Status::Fail);
+    assert!(tail.value.unwrap() > 0.1, "{:?}", tail.value);
+    assert!(tail.detail.contains("l=0 wave 1"), "{}", tail.detail);
+    // A soft file (lithium) holds every wave under the tolerance.
+    let soft = row(&run(&ctx, &good(&ctx)), "G7", "partial waves").status;
+    assert_eq!(soft, Status::Pass);
+}
+
+#[test]
+fn g6_a_third_reference_that_leaves_the_projector_overlap_nearly_singular_fails() {
+    use mandacaru_paw::generate::{
+        generate_with_atom,
+        reference::solve_reference,
+        request::{resolve, Overrides},
+    };
+    use mandacaru_paw::record::Family;
+    let ctx = context();
+    // Carbon with a third s reference at +1 Ha (and the zero-norm-deficit construction it needs)
+    // has three nearly parallel s projectors: B has a condition number of 2.5e5, above the engine's 1e3 (the v4 files'
+    // worst is 6.8e3). The sphere terms the engine forms from such projectors are asymmetric at
+    // 2e-11 Ha and the SCF of the atom was refused ("Hermitian eigensolver did not reach the
+    // requested accuracy"): the row refuses the file before any calculation does.
+    let overrides = Overrides {
+        extra_anchor: Some(0.25),
+        third_reference: Some(1.0),
+        norm_deficit: Some(Some(0.0)),
+        ..Overrides::default()
+    };
+    let (recipe, _) = resolve("C", Family::PawLcao, "pbe", "scalar", overrides).unwrap();
+    let atom = solve_reference(&ctx, &recipe).unwrap();
+    let carbon = generate_with_atom(&ctx, &recipe, &atom).unwrap().dataset;
+    let report = run(&ctx, &carbon);
+    let condition = row(&report, "G6", "projector overlap matrix B");
+    assert_eq!(condition.status, Status::Fail);
+    assert!(condition.value.unwrap() > 1e5, "{:?}", condition.value);
+    // A well-conditioned file passes the row.
+    let good_report = run(&ctx, &good(&ctx));
+    let soft = row(&good_report, "G6", "projector overlap matrix B");
+    assert_eq!(soft.status, Status::Pass);
+    assert!(soft.value.unwrap() < 1e3, "{:?}", soft.value);
+}
+
+#[test]
 fn g8_a_sphere_past_the_bond_is_a_finding_not_a_refusal_and_a_twin_with_another_partition_fails() {
     let ctx = context();
     let ds = good(&ctx);
@@ -379,5 +433,35 @@ fn g11_a_grid_that_is_not_uniform_fails() {
     assert_eq!(
         status(&run(&ctx, &shifted), "G11", "radial grid"),
         Status::Fail
+    );
+}
+
+/// A record generated on a fractional reference configuration (carbon at 2s1.5 2p2.5) is
+/// compared with the atom it was generated on, not with the tables' ground state; a record on the
+/// tables' own configuration is compared with the tables' atom, as before.
+#[test]
+fn the_gates_read_the_reference_configuration_of_the_record() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::diagnose::reference::reference_atom;
+    use mandacaru_paw::generate::{generate, recipe::Recipe};
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let occupation = |atom: &mandacaru_models::atom::Atom, n: usize, l: usize| {
+        atom.occupations
+            .iter()
+            .find(|s| (s.0, s.1) == (n, l))
+            .map(|s| s.2)
+            .unwrap()
+    };
+    let mut recipe = Recipe::for_dataset("C", "lda", Treatment::Scalar).unwrap();
+    let default = generate(&ctx, &recipe).unwrap().dataset;
+    let atom = reference_atom(&ctx, &default).unwrap();
+    assert_eq!((occupation(&atom, 2, 0), occupation(&atom, 2, 1)), (2., 2.));
+    recipe.reference_configuration = vec![((2, 0), 1.5), ((2, 1), 2.5)];
+    let fractional = generate(&ctx, &recipe).unwrap().dataset;
+    let atom = reference_atom(&ctx, &fractional).unwrap();
+    assert_eq!(
+        (occupation(&atom, 2, 0), occupation(&atom, 2, 1)),
+        (1.5, 2.5),
+        "the gates' atom is the record's configuration"
     );
 }

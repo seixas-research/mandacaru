@@ -695,7 +695,7 @@ fn the_lithium_hydride_sz_momentum_is_hermitian_where_it_vanishes_by_symmetry() 
     let solved = solve_sized(&rocksalt(["Li", "H"], 7.718, 16, 4), "raw", "SZ");
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([4; 3], [0.; 3]).unwrap();
-    let one_center = one_center_momentum(&solved.ctx, &solved.setup).unwrap();
+    let one_center = one_center_momentum::<f64>(&solved.ctx, &solved.setup).unwrap();
     let block = one_center
         .iter()
         .map(|b| (b - b.adjoint()).camax() / b.camax().max(1e-300))

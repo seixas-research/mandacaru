@@ -3,7 +3,7 @@
 //! Hamiltonian, node counts and the extent of a radial wave.
 use super::{invalid, pseudize::snap, smooth::bessel as bessel_derivatives};
 use mandacaru_math::Result;
-use mandacaru_math::{finite, Context};
+use mandacaru_math::{finite, Context, Real};
 use mandacaru_models::relativity::Treatment;
 use mandacaru_models::{numerov::derivative4, numerov::scattering_wave};
 use std::f64::consts::PI;
@@ -27,7 +27,7 @@ pub fn log_derivative_of_u(r: &[f64], u: &[f64], r_cut: f64) -> Result<f64> {
 /// All-electron logarithmic derivative `R'/R` at `r_cut` for each energy.
 pub fn log_derivatives_ae(
     ctx: &Context,
-    (r, potential): (&[f64], &[f64]),
+    (r, potential, screening): (&[f64], &[f64], Option<&[f64]>),
     l: usize,
     energies: &[f64],
     (r_cut, z): (f64, f64),
@@ -38,7 +38,7 @@ pub fn log_derivatives_ae(
         .map(|&e| {
             log_derivative_of_u(
                 r,
-                &scattering_wave(ctx, r, potential, l, e, z, treatment, kappa)?,
+                &scattering_wave(ctx, r, potential, l, e, z, treatment, kappa, screening)?,
                 r_cut,
             )
         })
@@ -55,8 +55,9 @@ pub fn node_count(
     energy: f64,
     z: f64,
     treatment: Treatment,
+    screening: Option<&[f64]>,
 ) -> Result<(usize, f64)> {
-    let u = scattering_wave(ctx, r, potential, l, energy, z, treatment, None)?;
+    let u = scattering_wave(ctx, r, potential, l, energy, z, treatment, None, screening)?;
     let kept = u
         .into_iter()
         .filter(|v| v.abs() > 1e-300)
@@ -168,7 +169,7 @@ fn sign_changes(values: &[f64]) -> usize {
 }
 
 /// Linear interpolation (`np.interp`): values outside the nodes take the end values.
-pub fn interpolate_linear(x: &[f64], nodes: &[f64], values: &[f64]) -> Result<Vec<f64>> {
+pub fn interpolate_linear<R: Real>(x: &[R], nodes: &[R], values: &[R]) -> Result<Vec<R>> {
     if nodes.len() < 2 || values.len() != nodes.len() || nodes.windows(2).any(|w| w[1] <= w[0]) {
         return Err(invalid(
             "interpolation needs increasing nodes and matching values",

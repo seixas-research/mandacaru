@@ -112,34 +112,39 @@ use super::{
         fields::{bloch_gradients, complete_spinor_kinetic, sym_polar_fields, sym_spinor_currents},
         hubbard_symmetry::Averager,
         invalid,
+        real::PeriodicReal,
         setup::{
             parse::{create_setup, create_setup_in_field},
             pulay::Mesh,
             PeriodicSetup,
         },
         solver::{
-            density, diagonalize_with_exchange, energy, exchange_correlation, local_potential,
-            local_potential_with, star_average, sym_spin_fields, sym_vector,
+            density, diagonalize_with_exchange, energy_in, exchange_correlation_in,
+            local_potential_in, star_average, sym_spin_fields, sym_vector,
         },
         spinor::lowdin_block,
         wannier::sampling::Frame,
         Crystal, KPoint, PeriodicResult,
     },
+    dielectric::read_block,
     momentum::{
         basis_momenta_with_operators, check_inversion_closed, hubbard_operator, kinetic_potential,
         one_center_momentum, transitions_formed, Stars, VelocityOperators,
     },
 };
 use mandacaru_math::{
-    gemm::complex_product, linalg::eigen, product, propagator::Channel, propagator::Evaluation,
-    propagator::FockMap, propagator::Options, propagator::Propagator, propagator::Scheme,
-    storage::MatrixSource, storage::StoredMatrix, Buffer, Error, Level, Result, C64,
+    archive::Scalar, fft::Fft3, gemm::complex_product, linalg::eigen, product, propagator::Channel,
+    propagator::Evaluation, propagator::FockMap, propagator::Options, propagator::Propagator,
+    propagator::Scheme, storage::MatrixSource, storage::Precision, storage::StoredMatrix, Buffer,
+    Error, Level, Real, Result,
 };
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::term::EnergySlot;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+/// A matrix of the scalar `R` the crystal is propagated in.
+type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// How the vector potential enters the static LCAO basis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +317,9 @@ pub fn check_options(kick: &str, gauge: Option<&str>) -> Result<()> {
 /// The trajectory of a crystal run and its record.
 #[derive(Clone, Debug)]
 pub struct CrystalRealTime {
+    /// The scalar the propagation ran in: every matrix, density, field and sum of the run is of
+    /// it, and only the report (this record) is carried to `f64`.
+    pub precision: Precision,
     pub times: Vec<f64>,
     /// `j(t) = -(1 / Omega) dE / dA` at fixed `D`, the macroscopic current density (Cartesian,
     /// e / (Bohr^2 a.u. of time)): with a meta-GGA's partial core it carries the
@@ -383,8 +391,13 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
     Ok(direction.map(|v| v / norm))
 }
 
+/// The units of the scalar's rounding that the stationarity gate `1e-5` of a start is raised by
+/// (the occupied bands of the start's own Hamiltonian against the SCF potential's): none at
+/// float64.
+const STATIONARITY_UNITS: u32 = 64;
+
 /// The refusals of the module documentation that a crystal decides by itself.
-fn check_crystal(_crystal: &Crystal, _setup: &PeriodicSetup) -> Result<()> {
+fn check_crystal<R: PeriodicReal>(_crystal: &Crystal<R>, _setup: &PeriodicSetup) -> Result<()> {
     Ok(())
 }
 
@@ -393,7 +406,10 @@ fn check_crystal(_crystal: &Crystal, _setup: &PeriodicSetup) -> Result<()> {
 /// For insulators, every band has occupation `0` or `degeneracy` with the same count at every k-point.
 /// For metals / fractional occupations (`is_metal = true`), returns the highest partially-occupied
 /// band count per spin channel so `Channel` propagates with exact fractional `occupations`.
-fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<(Vec<usize>, bool)> {
+fn occupied_bands<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    state: &PeriodicResult<R>,
+) -> Result<(Vec<usize>, bool)> {
     let degeneracy = crystal.degeneracy();
     let nk = crystal.points.len();
     let mut out = vec![];
@@ -404,7 +420,7 @@ fn occupied_bands(crystal: &Crystal, state: &PeriodicResult) -> Result<(Vec<usiz
         for k in 0..nk {
             let occupations = &state.occupations[s * nk + k];
             let mut here = 0;
-            for (b, &f) in occupations.iter().enumerate() {
+            for (b, f) in occupations.iter().map(|f| f.report()).enumerate() {
                 if f > 1e-8 {
                     here = b + 1;
                     if (f - degeneracy).abs() > 1e-6 {
@@ -474,7 +490,10 @@ pub fn scf_mesh(setup: &PeriodicSetup) -> Result<[usize; 3]> {
 /// spin-current tensor ([`sym_polar_fields`], [`sym_spinor_currents`]), the shell occupations of
 /// DFT+U ([`Averager::in_field`]) or a vector (symmetrized by [`sym_vector`]). Every such sum
 /// is completed, so what stays whole is a property of the SCF and the mesh, not of the model.
-pub fn whole_because(sampler: &Sampler<'_>, request: &Request) -> Option<&'static str> {
+pub fn whole_because<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    request: &Request,
+) -> Option<&'static str> {
     if !request.reduce {
         return Some("the reduction was switched off");
     }
@@ -511,12 +530,12 @@ struct LittleGroup {
 /// The setup and crystal of the propagation (module documentation): the whole mesh without
 /// symmetry, or, with `group` the field, the mesh reduced to the stars of the field's little
 /// group and symmetrized by it.
-fn propagation_mesh(
+fn propagation_mesh<R: PeriodicReal>(
     ctx: &mandacaru_math::Context,
     setup: &PeriodicSetup,
     size: [usize; 3],
     group: Option<LittleGroup>,
-) -> Result<(PeriodicSetup, Crystal)> {
+) -> Result<(PeriodicSetup, Crystal<R>)> {
     let mut recipe = setup
         .recipe
         .clone()
@@ -548,17 +567,17 @@ fn propagation_mesh(
             create_setup(ctx, recipe, setup.datasets.clone())?
         }
     };
-    let crystal = whole.build(ctx)?;
+    let crystal = whole.build_in::<R>(ctx)?;
     Ok((whole, crystal))
 }
 
 /// The setup and crystal on the explicit fractional `points` (uniform weights, no symmetry): F2's
 /// mesh moved by `A`, which is not closed under `-k` by design.
-fn whole_mesh_at(
+fn whole_mesh_at<R: PeriodicReal>(
     ctx: &mandacaru_math::Context,
     setup: &PeriodicSetup,
     points: Vec<[f64; 3]>,
-) -> Result<(PeriodicSetup, Crystal)> {
+) -> Result<(PeriodicSetup, Crystal<R>)> {
     let mut recipe = setup
         .recipe
         .clone()
@@ -569,14 +588,14 @@ fn whole_mesh_at(
     recipe.weights = vec![1. / points.len() as f64; points.len()];
     recipe.kpoints_frac = points;
     let whole = create_setup(ctx, recipe, setup.datasets.clone())?;
-    let crystal = whole.build(ctx)?;
+    let crystal = whole.build_in::<R>(ctx)?;
     Ok((whole, crystal))
 }
 
 /// The bytes one channel's product `L D_o L^dagger` holds besides its result: `L`, `L D_o`,
 /// `L^dagger` and the product before it is stored, four `n x n` complex matrices.
-fn basis_density_bytes(n: usize) -> Result<usize> {
-    mandacaru_math::product(&[n, n, 4, std::mem::size_of::<C64>()])
+fn basis_density_bytes<R: Real>(n: usize) -> Result<usize> {
+    mandacaru_math::product(&[n, n, 4, std::mem::size_of::<Complex<R>>()])
 }
 
 /// The non-orthogonal-basis density matrices `L D_o L^dagger` of every channel, one channel to a
@@ -584,14 +603,20 @@ fn basis_density_bytes(n: usize) -> Result<usize> {
 /// A lane reserves its temporaries before forming them and the lanes held at once are cut by the
 /// free budget ([`Context::map_independent_within`]); a budget that does not hold one lane
 /// refuses with `Budget`.
-fn basis_densities(c: &Crystal, densities: &[Matrix]) -> Result<Vec<StoredMatrix>> {
+fn basis_densities<R: PeriodicReal>(
+    c: &Crystal<R>,
+    densities: &[Matrix<R>],
+) -> Result<Vec<StoredMatrix<R>>>
+where
+    Complex<R>: Scalar,
+{
     let nk = c.points.len();
     let widest = densities.iter().map(Matrix::nrows).max().unwrap_or(0);
     c.context
-        .map_independent_within(densities.len(), basis_density_bytes(widest)?, |idx| {
+        .map_independent_within(densities.len(), basis_density_bytes::<R>(widest)?, |idx| {
             let _temporaries = c
                 .context
-                .reserve(basis_density_bytes(densities[idx].nrows())?)?;
+                .reserve(basis_density_bytes::<R>(densities[idx].nrows())?)?;
             let lowdin = lowdin_block(&c.points[idx % nk], c.m, c.spinor);
             StoredMatrix::new(
                 &c.context,
@@ -607,12 +632,12 @@ fn basis_densities(c: &Crystal, densities: &[Matrix]) -> Result<Vec<StoredMatrix
 /// zero (as `trace` does); the real part of a sum of products never reads an imaginary part
 /// of the running sum. It is the `n^2` of the traces the field terms and the current need, in
 /// place of the `n^3` product they discarded.
-fn trace_of_product(a: &Matrix, b: &Matrix) -> f64 {
+fn trace_of_product<R: Real>(a: &Matrix<R>, b: &Matrix<R>) -> R {
     let n = a.nrows();
     let term = |i: usize, k: usize| a[(i, k)].re * b[(k, i)].re - a[(i, k)].im * b[(k, i)].im;
-    let mut total = 0f64;
+    let mut total = R::ZERO;
     for i in 0..n {
-        let mut diagonal = if n > 0 { term(i, 0) } else { 0. };
+        let mut diagonal = if n > 0 { term(i, 0) } else { R::ZERO };
         for k in 1..n {
             diagonal += term(i, k);
         }
@@ -623,13 +648,15 @@ fn trace_of_product(a: &Matrix, b: &Matrix) -> f64 {
 
 /// The orbital samples `Phi` (`n x m`, column `a` the Bloch function `phi_a`) of a k-point and
 /// their Bloch gradients `G_axis` (same layout), from [`super::super::fields::bloch_gradients`].
-fn samples_and_gradients(c: &Crystal, point: &KPoint) -> Result<(Matrix, [Matrix; 3])> {
+fn samples_and_gradients<R: PeriodicReal>(
+    c: &Crystal<R>,
+    point: &KPoint<R>,
+) -> Result<(Matrix<R>, [Matrix<R>; 3])> {
     let (m, n) = (c.m, c.grid.index.points());
-    let mut rows = c.context.allocate::<C64>(product(&[m, n])?)?;
-    let mut scratch = c.context.allocate::<C64>(n)?;
+    let mut rows = c.context.allocate::<Complex<R>>(product(&[m, n])?)?;
     for a in 0..m {
-        let row = point.psi.slice(a * n, scratch.as_mut_slice())?;
-        rows.as_mut_slice()[a * n..(a + 1) * n].copy_from_slice(row);
+        let row = read_block::<R>(&point.psi, a * n, n)?;
+        rows.as_mut_slice()[a * n..(a + 1) * n].copy_from_slice(&row);
     }
     let gradients = bloch_gradients(&c.context, &c.grid, point.k, rows.as_slice(), m)?;
     let samples = Matrix::from_column_slice(n, m, rows.as_slice());
@@ -649,27 +676,27 @@ use gauge::{gauge_invariant_kinetic, meta_operator, Gradients};
 pub use static_response::{KineticFields, StaticResponse, STATIC_ITERATIONS, STATIC_TOLERANCE};
 
 /// The ground state's frozen exchange-correlation fields, for `kernel="hartree"`.
-struct FrozenXc {
-    local: Buffer<f64>,
-    kinetic: Option<Buffer<f64>>,
-    energy: f64,
-    density: Buffer<f64>,
-    tau: Option<Buffer<f64>>,
+struct FrozenXc<R> {
+    local: Buffer<R>,
+    kinetic: Option<Buffer<R>>,
+    energy: R,
+    density: Buffer<R>,
+    tau: Option<Buffer<R>>,
 }
 
 /// The Fock map of the propagation: every `(spin, k)` channel's `H_o(k; A(t))`.
-struct CrystalMap<'a> {
-    crystal: &'a Crystal,
+struct CrystalMap<'a, R: PeriodicReal> {
+    crystal: &'a Crystal<R>,
     request: &'a Request,
     direction: [f64; 3],
     /// `P_o(k)` along the three axes, per k-point.
-    momenta: &'a [[Matrix; 3]],
+    momenta: &'a [[Matrix<R>; 3]],
     /// The ground-state `H_o` of each channel, for the independent kernel.
-    frozen: Option<Vec<Matrix>>,
+    frozen: Option<Vec<Matrix<R>>>,
     /// The ground state's exchange-correlation potential (`[spin][point]`), kinetic potential,
     /// energy, density, and kinetic density, for the Hartree kernel: `E_xc` is then linear in
     /// `rho` and `tau~` about them.
-    frozen_xc: Option<FrozenXc>,
+    frozen_xc: Option<FrozenXc<R>>,
     /// Whether `A` enters the Hamiltonian (F1); F2 propagates field-free in the moved basis.
     field_on: bool,
     /// A meta-GGA: the kinetic density is the gauge-invariant `tau~` of the propagated state.
@@ -677,26 +704,29 @@ struct CrystalMap<'a> {
     /// A screened hybrid functional (`hse06`): propagates `K[D(t)]` at every step.
     hybrid: bool,
     exxdiv: crate::screened_exchange::ExxDivTreatment,
-    fft: super::super::solver::GridFft,
-    workspaces: Vec<Option<mandacaru_math::projection::ComplexProjectorWorkspace>>,
+    fft: Fft3<R>,
+    workspaces: Vec<Option<mandacaru_math::projection::ComplexProjectorWorkspace<R>>>,
     /// What completes the shell occupations of DFT+U on a mesh reduced to the stars of the
     /// field's little group (`None`: a whole mesh, or no +U).
     hubbard_field: Option<Averager>,
     /// A meta-GGA's orbital samples and Bloch gradients, shared by `j` and `F^j`.
-    gradients: Gradients,
+    gradients: Gradients<R>,
     /// `dE_xc / dA` at fixed `D` of the last [`CrystalMap::bare`] build (a meta-GGA with a partial
     /// core; zero otherwise). The propagator's last build of a step is at the state it returns, so
     /// the run's current reads it there.
-    xc_current: [f64; 3],
+    xc_current: [R; 3],
     /// The matrix [`sym_vector`] applies to a vector summed over the stars (`None`: a whole
     /// mesh), taken once at construction so the sums that cannot fail never refuse.
-    star_average: Option<nalgebra::Matrix3<f64>>,
+    star_average: Option<nalgebra::Matrix3<R>>,
 }
 
-impl<'a> CrystalMap<'a> {
+impl<'a, R: PeriodicReal> CrystalMap<'a, R>
+where
+    Complex<R>: Scalar,
+{
     fn new(
-        crystal: &'a Crystal,
-        momenta: &'a [[Matrix; 3]],
+        crystal: &'a Crystal<R>,
+        momenta: &'a [[Matrix<R>; 3]],
         request: &'a Request,
         direction: [f64; 3],
         exxdiv: crate::screened_exchange::ExxDivTreatment,
@@ -723,29 +753,30 @@ impl<'a> CrystalMap<'a> {
             meta,
             hybrid,
             exxdiv,
-            fft: super::super::solver::GridFft::for_crystal(crystal)?,
+            fft: Fft3::<R>::new(&crystal.context, crystal.grid.index.shape())?,
             workspaces: (0..lanes)
                 .map(|_| mandacaru_math::projection::ComplexProjectorWorkspace::new(ctx, m, n).ok())
                 .collect(),
             hubbard_field,
             gradients: Gradients::new(crystal, meta)?,
-            xc_current: [0.; 3],
+            xc_current: [R::ZERO; 3],
             star_average: star_average(crystal)?,
         })
     }
 
-    fn field(&self, time: f64) -> [f64; 3] {
+    /// `A(t)`: the request's field (a float64 input) rounded once to the scalar of the run.
+    fn field(&self, time: f64) -> [R; 3] {
         if !self.field_on {
-            return [0.; 3];
+            return [R::ZERO; 3];
         }
-        let a = self.request.strength * self.request.field.profile(time);
-        self.direction.map(|e| a * e)
+        let a = R::constant(self.request.strength * self.request.field.profile(time));
+        self.direction.map(|e| a * R::constant(e))
     }
 
     /// `H_o[D]` of every channel without the field's one-body terms `A . P + A^2 / 2` and the
     /// energy, from the orthonormal-frame densities, in the uniform vector potential `field`
     /// (which only a meta-GGA's kinetic fields read); sets [`CrystalMap::xc_current`].
-    fn bare(&mut self, densities: &[Matrix], field: [f64; 3]) -> Result<(Vec<Matrix>, f64)> {
+    fn bare(&mut self, densities: &[Matrix<R>], field: [R; 3]) -> Result<(Vec<Matrix<R>>, R)> {
         let c = self.crystal;
         let ctx = &c.context;
         let nk = c.points.len();
@@ -769,7 +800,7 @@ impl<'a> CrystalMap<'a> {
         // in place of this density's (the moment potentials are electrostatic only).
         let potentials_stage = ctx.stage("real-time potentials");
         let mut potential = match &self.frozen_xc {
-            Some(frozen) => local_potential_with(
+            Some(frozen) => local_potential_in(
                 c,
                 &mut self.fft,
                 rho.as_slice(),
@@ -781,19 +812,28 @@ impl<'a> CrystalMap<'a> {
                     .map(|t| c.context.copy_slice(t.as_slice()))
                     .transpose()?,
             )?,
-            None => local_potential(
-                c,
-                &mut self.fft,
-                rho.as_slice(),
-                q.as_slice(),
-                meta.as_ref().map(|m| m.tau.as_slice()),
-            )?,
+            None => {
+                let terms = exchange_correlation_in(
+                    c,
+                    &mut self.fft,
+                    rho.as_slice(),
+                    meta.as_ref().map(|m| m.tau.as_slice()),
+                )?;
+                local_potential_in(
+                    c,
+                    &mut self.fft,
+                    rho.as_slice(),
+                    q.as_slice(),
+                    terms.potential,
+                    terms.kinetic_potential,
+                )?
+            }
         };
         drop(potentials_stage);
         // The current's share of the Fock matrix:
         // d tau~ / d n_s adds v_tau |u_s|^2 / (2 n_s^2) to the local potential, and the weights
         // (v_tau,s / n_s) u_s give F^j below; d tau~ / dA gives the exchange-correlation current.
-        self.xc_current = [0.; 3];
+        self.xc_current = [R::ZERO; 3];
         let current_weights = match (meta.as_ref(), potential.kinetic.as_ref()) {
             (Some(meta), Some(v_tau)) => {
                 self.xc_current = meta.exchange_correlation_current(c, v_tau.as_slice());
@@ -816,6 +856,34 @@ impl<'a> CrystalMap<'a> {
                 Some((spec.operators_per_k(c, &n)?, spec.energy(c, &n)?))
             }
             None => None,
+        };
+        // The one-center Hartree of the spheres on the propagating density (the operator joins
+        // every k-point's projector-space operator, its energy the Hartree slot).
+        let sphere = c.sphere_terms_in_field(&matrices)?;
+        let (sphere_hartree, sphere_xc) = sphere
+            .as_ref()
+            .map_or((R::ZERO, R::ZERO), |s| (s.hartree, s.xc));
+        let hubbard = match sphere {
+            None => hubbard,
+            Some(sphere) => {
+                let channels = if c.spinor { 1 } else { c.spins };
+                let (mut operators, energy) = hubbard.unwrap_or_else(|| {
+                    let size = if c.spinor { 2 * c.p } else { c.p };
+                    (
+                        (0..channels)
+                            .map(|_| vec![nalgebra::DMatrix::zeros(size, size); c.points.len()])
+                            .collect(),
+                        R::ZERO,
+                    )
+                });
+                for (spin, per_spin) in operators.iter_mut().enumerate() {
+                    let own = &sphere.operators[spin.min(sphere.operators.len() - 1)];
+                    for operator in per_spin {
+                        crate::sphere_hartree::add_to(operator, own);
+                    }
+                }
+                Some((operators, energy))
+            }
         };
         let exchange = if self.hybrid {
             Some(c.hybrid_exchange(&matrices, self.exxdiv)?)
@@ -844,6 +912,7 @@ impl<'a> CrystalMap<'a> {
                             moments: w,
                             kinetic: kinetic.filter(|_| !shared),
                             hubbard: operators.map(|o| &o[0][k]),
+                            sphere: None,
                             exchange: ex_op,
                         },
                     )?;
@@ -854,7 +923,10 @@ impl<'a> CrystalMap<'a> {
                             let weights = current_weights.as_ref().map(|w| w[a].as_slice());
                             let operator =
                                 meta_operator(c, k, &t[a * n..(a + 1) * n], weights, gradients)?;
-                            ops.push((&operator + operator.adjoint()) * C64::new(0.5, 0.));
+                            ops.push(
+                                (&operator + operator.adjoint())
+                                    * Complex::new(R::constant(0.5), R::ZERO),
+                            );
                         }
                         mandacaru_models::noncollinear::assemble_into(&mut h, &ops, c.m);
                     }
@@ -871,6 +943,7 @@ impl<'a> CrystalMap<'a> {
                             moments: w,
                             kinetic: kinetic.filter(|_| !shared).map(|t| &t[s * n..(s + 1) * n]),
                             hubbard: operators.map(|o| &o[s][k]),
+                            sphere: None,
                             exchange: ex_op,
                         },
                         ws.as_mut(),
@@ -880,19 +953,21 @@ impl<'a> CrystalMap<'a> {
                             let weights = current_weights.as_ref().map(|w| w[s].as_slice());
                             let operator =
                                 meta_operator(c, k, &t[s * n..(s + 1) * n], weights, gradients)?;
-                            h + (&operator + operator.adjoint()) * C64::new(0.5, 0.)
+                            h + (&operator + operator.adjoint())
+                                * Complex::new(R::constant(0.5), R::ZERO)
                         }
                         None => h,
                     };
                     point.lowdin.adjoint() * h * &point.lowdin
                 };
-                Ok((&h + h.adjoint()) * C64::new(0.5, 0.))
+                Ok((&h + h.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))
             },
         )?;
         drop(matrices_stage);
         let energy_stage = ctx.stage("real-time energy");
-        let mut terms = energy(
+        let mut terms = energy_in(
             c,
+            mandacaru_communications::Ranks::whole(),
             &mut self.fft,
             &matrices,
             rho.as_slice(),
@@ -904,7 +979,7 @@ impl<'a> CrystalMap<'a> {
         }
         drop(energy_stage);
         if let Some(frozen) = &self.frozen_xc {
-            let dv = c.grid.index.dv();
+            let dv = R::constant(c.grid.index.dv());
             // The frozen kernel: the exchange-correlation term at its ground-state expansion.
             let mut frozen_energy = frozen.energy
                 + dv * frozen
@@ -913,8 +988,8 @@ impl<'a> CrystalMap<'a> {
                     .iter()
                     .zip(rho.as_slice())
                     .zip(frozen.density.as_slice())
-                    .map(|((v, r), r0)| v * (r - r0))
-                    .sum::<f64>();
+                    .map(|((v, r), r0)| *v * (*r - *r0))
+                    .sum::<R>();
             if let (Some(v_tau), Some(tau0), Some(meta_fields)) =
                 (&frozen.kinetic, &frozen.tau, meta.as_ref())
             {
@@ -924,22 +999,24 @@ impl<'a> CrystalMap<'a> {
                         .iter()
                         .zip(meta_fields.tau.as_slice())
                         .zip(tau0.as_slice())
-                        .map(|((v, t), t0)| v * (t - t0))
-                        .sum::<f64>();
+                        .map(|((v, t), t0)| *v * (*t - *t0))
+                        .sum::<R>();
             }
             terms.set(EnergySlot::Xc, frozen_energy);
         }
-        terms.add(EnergySlot::Hubbard, hubbard.map_or(0., |(_, e)| e));
+        terms.add(EnergySlot::Hubbard, hubbard.map_or(R::ZERO, |(_, e)| e));
+        terms.add(EnergySlot::Hartree, sphere_hartree);
+        terms.add(EnergySlot::Xc, sphere_xc);
         Ok((focks, terms.total()))
     }
 
     /// `sum_{s,k} w_k tr[D_o P_o]` along the three axes (the paramagnetic momentum), over the
     /// whole mesh: on stars of the field's little group, brought back by [`sym_vector`] (the
     /// part along the field, the only one the energy reads, is the stars' sum itself).
-    fn momentum(&self, densities: &[Matrix]) -> [f64; 3] {
+    fn momentum(&self, densities: &[Matrix<R>]) -> [R; 3] {
         let _stage = self.crystal.context.stage("real-time momentum");
         let nk = self.crystal.points.len();
-        let mut out = [0.; 3];
+        let mut out = [R::ZERO; 3];
         for (idx, d) in densities.iter().enumerate() {
             let k = idx % nk;
             let weight = self.crystal.points[k].weight;
@@ -955,7 +1032,7 @@ impl<'a> CrystalMap<'a> {
 
     /// `H_o(k; A)` of every channel and the energy with the field's one-body terms, in the
     /// uniform vector potential `a`.
-    fn in_field(&mut self, densities: &[Matrix], a: [f64; 3]) -> Result<(Vec<Matrix>, f64)> {
+    fn in_field(&mut self, densities: &[Matrix<R>], a: [R; 3]) -> Result<(Vec<Matrix<R>>, R)> {
         let nk = self.crystal.points.len();
         let (mut matrices, mut energy) = match &self.frozen {
             Some(frozen) => {
@@ -967,32 +1044,35 @@ impl<'a> CrystalMap<'a> {
                         self.crystal.points[idx % nk].weight * trace_of_product(d, h)
                     })
                     .sum();
-                self.xc_current = [0.; 3];
+                self.xc_current = [R::ZERO; 3];
                 (frozen.clone(), energy)
             }
             None => self.bare(densities, a)?,
         };
-        let squared: f64 = a.iter().map(|v| v * v).sum();
+        let squared: R = a.iter().map(|v| *v * *v).sum();
         let paramagnetic = self.momentum(densities);
-        energy += (0..3).map(|axis| a[axis] * paramagnetic[axis]).sum::<f64>()
-            + 0.5 * squared * self.crystal.electrons;
+        energy += (0..3).map(|axis| a[axis] * paramagnetic[axis]).sum::<R>()
+            + R::constant(0.5) * squared * self.crystal.electrons;
         for (idx, h) in matrices.iter_mut().enumerate() {
             let p = &self.momenta[idx];
             for axis in 0..3 {
-                if a[axis] != 0. {
-                    *h += &p[axis] * C64::new(a[axis], 0.);
+                if a[axis] != R::ZERO {
+                    *h += &p[axis] * Complex::new(a[axis], R::ZERO);
                 }
             }
             for i in 0..h.nrows() {
-                h[(i, i)] += C64::new(0.5 * squared, 0.);
+                h[(i, i)] += Complex::new(R::constant(0.5) * squared, R::ZERO);
             }
         }
         Ok((matrices, energy))
     }
 }
 
-impl FockMap for CrystalMap<'_> {
-    fn evaluate(&mut self, time: f64, densities: &[Matrix]) -> Result<Evaluation> {
+impl<R: PeriodicReal> FockMap<R> for CrystalMap<'_, R>
+where
+    Complex<R>: Scalar,
+{
+    fn evaluate(&mut self, time: f64, densities: &[Matrix<R>]) -> Result<Evaluation<R>> {
         let _stage = self.crystal.context.stage("Fock build");
         let (matrices, energy) = self.in_field(densities, self.field(time))?;
         Ok(Evaluation { matrices, energy })
@@ -1002,21 +1082,22 @@ impl FockMap for CrystalMap<'_> {
 /// The state a run starts from, on the whole mesh (module documentation): everything the
 /// propagation reads, exposed so the frozen-Hamiltonian identity can be checked against an
 /// exact spectral evolution.
-pub struct Prepared {
+pub struct Prepared<R: PeriodicReal = f64> {
     pub setup: PeriodicSetup,
-    pub crystal: Crystal,
+    pub crystal: Crystal<R>,
     pub mesh: [usize; 3],
     pub direction: [f64; 3],
     /// The points of the diamagnetic band sum: the whole mesh, or the stars of the field's little
     /// group (the propagation's own, unshifted in F2, whose bands sit at `k + A`).
     pub band_stars: Stars,
     /// `P_o(k)` per k-point along the three axes, Hermitian, in the Loewdin frame.
-    pub momenta: Vec<[Matrix; 3]>,
+    pub momenta: Vec<[Matrix<R>; 3]>,
     /// The occupied orbitals of every `(spin, k)` channel (index `s * nk + k`), the lowest bands of
     /// `ground[idx]`.
-    pub channels: Vec<Channel>,
+    pub channels: Vec<Channel<R>>,
     /// `H_o[D_0]` of every channel without the field, and the energy of `D_0`.
-    pub ground: Vec<Matrix>,
+    pub ground: Vec<Matrix<R>>,
+    /// The report of the energy of `D_0` (carried to `f64` from the scalar of the run).
     pub ground_energy: f64,
     /// `W` of the ground-state matrices.
     pub width: f64,
@@ -1030,7 +1111,7 @@ pub struct Prepared {
     /// state (a static current the basis carries, removed from `corrected`), and the largest
     /// departure of the transferred occupied overlap from the identity before it was
     /// orthonormalized (the basis's incompleteness at first order in `A`). F1: zero.
-    pub offset: [f64; 3],
+    pub offset: [R; 3],
     pub transfer_defect: f64,
     /// The whole mesh's k count and, for a whole mesh, why the start is not reduced
     /// ([`whole_because`]).
@@ -1040,7 +1121,19 @@ pub struct Prepared {
 }
 
 /// [`Prepared`] for `request` (its mesh, direction and functional checks).
-pub fn prepare(sampler: &Sampler<'_>, request: &Request) -> Result<Prepared> {
+pub fn prepare<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<Prepared<R>>
+where
+    Complex<R>: Scalar,
+{
+    // A start is made in the scalar of the sampler; a float32 crystal is read in float32 through
+    // `propagate` (or `with_sampler!`), never prepared in float64 under its own label.
+    if sampler.crystal.precision != R::PRECISION {
+        return Err(invalid(format!(
+            "a {:?} crystal is prepared in its own scalar: take its sampler from \
+             `with_sampler!` (or propagate it with `propagate`)",
+            sampler.crystal.precision
+        )));
+    }
     check_crystal(sampler.crystal, sampler.setup)?;
     let direction = unit(request.direction)?;
     if !(request.strength.is_finite() && request.strength != 0.) {
@@ -1080,12 +1173,15 @@ pub fn prepare(sampler: &Sampler<'_>, request: &Request) -> Result<Prepared> {
 /// the field's little group when the start listed them, the whole mesh otherwise), the
 /// occupied bands transferred by `exp(i A . r)` (`<psi_n(k + A)| exp(i A . r) |psi_v(k)>` from the
 /// periodic-part overlaps of `Sampler::overlap`) and orthonormalized, the momentum at `k + A`.
-fn prepare_moved(
-    sampler: &Sampler<'_>,
+fn prepare_moved<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     request: &Request,
     occupied: &[usize],
-    fixed: Prepared,
-) -> Result<Prepared> {
+    fixed: Prepared<R>,
+) -> Result<Prepared<R>>
+where
+    Complex<R>: Scalar,
+{
     let ctx = &sampler.crystal.context;
     let state = sampler.state;
     let a: [f64; 3] = fixed.direction.map(|e| request.strength * e);
@@ -1094,7 +1190,7 @@ fn prepare_moved(
         .try_inverse()
         .ok_or_else(|| invalid("singular reciprocal lattice"))?
         * nalgebra::Vector3::from(a);
-    let (setup, c) = if fixed.whole_because.is_none() {
+    let (setup, c): (PeriodicSetup, Crystal<R>) = if fixed.whole_because.is_none() {
         // The start listed the stars of the field's little group; the same stars, shifted by the
         // field, are the moved basis's mesh, with the same operations and weights.
         let group = LittleGroup {
@@ -1102,8 +1198,8 @@ fn prepare_moved(
             shift: [shift[0], shift[1], shift[2]],
         };
         let (setup, c) = propagation_mesh(ctx, sampler.setup, fixed.mesh, Some(group))?;
-        let at = |m: &KPoint, f: &KPoint| {
-            (m.weight - f.weight).abs() < 1e-12
+        let at = |m: &KPoint<R>, f: &KPoint<R>| {
+            (m.weight - f.weight).mag() < R::constant(1e-12)
                 && (0..3).all(|i| (m.fractional[i] - f.fractional[i] - shift[i]).abs() < 1e-9)
         };
         let mut pairs = c.points.iter().zip(&fixed.crystal.points);
@@ -1126,7 +1222,7 @@ fn prepare_moved(
         whole_mesh_at(ctx, sampler.setup, points)?
     };
     let (k_crystal, nk) = (&fixed.crystal, fixed.crystal.points.len());
-    let degeneracy = c.degeneracy();
+    let degeneracy = R::constant(c.degeneracy());
     let bands: Vec<usize> = (0..c.bands()).collect();
     let one_center = one_center_momentum(ctx, &setup)?;
     let grid_mesh = Mesh::new(ctx, &setup.grid)?;
@@ -1151,17 +1247,17 @@ fn prepare_moved(
                 c.spinor,
                 operators,
             )?;
-            momentum_residual = momentum_residual.max(basis.residual);
+            momentum_residual = momentum_residual.max(basis.residual.report());
             let lowdin = lowdin_block(point, c.m, c.spinor);
             momenta.push(basis.matrices.map(|p| {
                 let p = lowdin.adjoint() * p * &lowdin;
-                (&p + p.adjoint()) * C64::new(0.5, 0.)
+                (&p + p.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
             }));
         }
     }
     drop(grid_mesh);
     let mut channels = Vec::with_capacity(fixed.channels.len());
-    let mut offset = [0.; 3];
+    let mut offset = [R::ZERO; 3];
     let mut transfer_defect = 0f64;
     for s in 0..c.spins {
         let o = occupied[s];
@@ -1189,9 +1285,9 @@ fn prepare_moved(
             let gram = moved.adjoint() * &moved;
             let (values, vectors) = eigen(gram.clone())?;
             for value in &values {
-                transfer_defect = transfer_defect.max((1. - value).abs());
+                transfer_defect = transfer_defect.max((R::ONE - *value).mag().report());
             }
-            if values[0] <= 0. {
+            if values[0] <= R::ZERO {
                 return Err(Error::Kernel(
                     "the occupied bands lost their rank in the moved basis".into(),
                 ));
@@ -1199,7 +1295,9 @@ fn prepare_moved(
             let inverse_root = &vectors
                 * Matrix::from_diagonal(&nalgebra::DVector::from_iterator(
                     o,
-                    values.iter().map(|v| C64::new(1. / v.sqrt(), 0.)),
+                    values
+                        .iter()
+                        .map(|v| Complex::new(R::ONE / v.root(), R::ZERO)),
                 ))
                 * vectors.adjoint();
             channels.push(Channel {
@@ -1208,7 +1306,7 @@ fn prepare_moved(
             });
             // The moved basis's own ground state at k + A and its momentum.
             let ground = frame.columns(0, o);
-            let density = ground * ground.adjoint() * C64::new(degeneracy, 0.);
+            let density = ground * ground.adjoint() * Complex::new(degeneracy, R::ZERO);
             for (axis, value) in offset.iter_mut().enumerate() {
                 *value += point.weight * (&density * &momenta[s * nk + k][axis]).trace().re;
             }
@@ -1224,12 +1322,12 @@ fn prepare_moved(
             fixed.direction,
             state.options.exxdiv_treatment,
         )?;
-        let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
-        let (ground, _) = map.bare(&densities, [0.; 3])?;
+        let densities: Vec<Matrix<R>> = channels.iter().map(Channel::density).collect();
+        let (ground, _) = map.bare(&densities, [R::ZERO; 3])?;
         let mut width = 0f64;
         for h in &ground {
             let (levels, _) = eigen(h.clone())?;
-            width = width.max(levels[levels.len() - 1] - levels[0]);
+            width = width.max((levels[levels.len() - 1] - levels[0]).report());
         }
         (ground, width)
     };
@@ -1256,17 +1354,20 @@ fn prepare_moved(
     })
 }
 
-fn prepare_on(
-    sampler: &Sampler<'_>,
+fn prepare_on<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     request: &Request,
     direction: [f64; 3],
     occupied: &[usize],
     size: [usize; 3],
-) -> Result<Prepared> {
+) -> Result<Prepared<R>>
+where
+    Complex<R>: Scalar,
+{
     let (scf, state) = (sampler.crystal, sampler.state);
     let ctx = &scf.context;
     let whole_because = whole_because(sampler, request);
-    let (setup, c) = propagation_mesh(
+    let (setup, c): (PeriodicSetup, Crystal<R>) = propagation_mesh(
         ctx,
         sampler.setup,
         size,
@@ -1281,17 +1382,14 @@ fn prepare_on(
     // The diamagnetic band sum visits the propagation's own points at their own weights: the
     // stars of the field's little group, or the whole mesh in mesh order.
     let band_stars = if whole_because.is_none() {
-        Stars::listed(
-            c.points.iter().map(|p| p.fractional).collect(),
-            c.points.iter().map(|p| p.weight).collect(),
-        )?
+        Stars::listed(setup.kpoints_frac.clone(), setup.weights.clone())?
     } else {
         Stars::whole(&MeshIndex::new(size, [0.; 3])?)?
     };
     let n = c.grid.index.points();
     let bands = c.bands();
     let tasks = product(&[c.spins, nk])?;
-    let degeneracy = c.degeneracy();
+    let degeneracy = R::constant(c.degeneracy());
     let (_, is_metal) = occupied_bands(scf, state)?;
     if occupied.iter().any(|&o| o == 0 || o >= bands) {
         return Err(invalid(
@@ -1329,11 +1427,11 @@ fn prepare_on(
                 c.spinor,
                 operators,
             )?;
-            momentum_residual = momentum_residual.max(basis.residual);
+            momentum_residual = momentum_residual.max(basis.residual.report());
             let lowdin = lowdin_block(point, c.m, c.spinor);
             momenta.push(basis.matrices.map(|p| {
                 let p = lowdin.adjoint() * p * &lowdin;
-                (&p + p.adjoint()) * C64::new(0.5, 0.)
+                (&p + p.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
             }));
         }
     }
@@ -1356,6 +1454,7 @@ fn prepare_on(
                 )?),
                 _ => None,
             };
+            let hub_op = state.with_sphere(hub_op, s, c.spinor);
             let ex_op = if is_hybrid {
                 Some(scf.hybrid_exchange_at_k(
                     &state.matrices,
@@ -1397,19 +1496,19 @@ fn prepare_on(
             let occ = y.columns(0, occupied[s]);
             if is_metal {
                 let smear = state.options.smearing;
-                let w_smear = state.options.width.max(1e-6);
+                let w_smear = R::constant(state.options.width.max(1e-6));
                 let mu_unshifted = state.fermi - c.reference;
                 let mut d_mat = Matrix::zeros(occ.nrows(), occ.nrows());
                 for n in 0..occupied[s] {
                     let w_n = degeneracy * smear.occupation((levels_k[n] - mu_unshifted) / w_smear);
-                    if w_n > 1e-12 {
+                    if w_n > R::constant(1e-12) {
                         let col = occ.column(n);
-                        d_mat += &col * col.adjoint() * C64::new(w_n, 0.);
+                        d_mat += col * col.adjoint() * Complex::new(w_n, R::ZERO);
                     }
                 }
                 densities.push(d_mat);
             } else {
-                densities.push(occ * occ.adjoint() * C64::new(degeneracy, 0.));
+                densities.push(occ * occ.adjoint() * Complex::new(degeneracy, R::ZERO));
             }
         }
     }
@@ -1423,24 +1522,26 @@ fn prepare_on(
         )?;
         // The start is the lowest bands of H_o[D_0]: a state that is not its own fixed point
         // would move without a field.
-        let (focks, _) = map.bare(&densities, [0.; 3])?;
+        let (focks, _) = map.bare(&densities, [R::ZERO; 3])?;
         let mut channels = Vec::with_capacity(tasks);
         let mut width = 0f64;
         let mut stationarity = 0f64;
+        // The gap below which a propagation mesh point is a metal's, per type.
+        let gap_floor: R = mandacaru_math::raised_tolerance(1e-6, 8);
         for (idx, fock) in focks.iter().enumerate() {
             let o = occupied[idx / nk];
             let (levels, vectors) = eigen(fock.clone())?;
-            if !is_metal && o < levels.len() && levels[o] - levels[o - 1] <= 1e-6 {
+            if !is_metal && o < levels.len() && levels[o] - levels[o - 1] <= gap_floor {
                 return Err(Error::Unsupported(format!(
                     "the crystal has no gap at k-point {} of the propagation mesh (a metal)",
                     idx % nk
                 )));
             }
-            width = width.max(levels[levels.len() - 1] - levels[0]);
+            width = width.max((levels[levels.len() - 1] - levels[0]).report());
             let occ = vectors.columns(0, o).into_owned();
-            let occ_weights: Vec<f64> = if is_metal {
+            let occ_weights: Vec<R> = if is_metal {
                 let smear = state.options.smearing;
-                let w_smear = state.options.width.max(1e-6);
+                let w_smear = R::constant(state.options.width.max(1e-6));
                 let mu_unshifted = state.fermi - c.reference;
                 (0..o)
                     .map(|n| degeneracy * smear.occupation((levels[n] - mu_unshifted) / w_smear))
@@ -1451,42 +1552,50 @@ fn prepare_on(
             let mut start = Matrix::zeros(occ.nrows(), occ.nrows());
             for n in 0..o {
                 let w_n = occ_weights[n];
-                if w_n > 1e-12 {
+                if w_n > R::constant(1e-12) {
                     let col = occ.column(n);
-                    start += &col * col.adjoint() * C64::new(w_n, 0.);
+                    start += col * col.adjoint() * Complex::new(w_n, R::ZERO);
                 }
             }
             stationarity = stationarity.max(
-                (&start - &densities[idx])
+                ((&start - &densities[idx])
                     .iter()
-                    .map(|v| v.norm())
-                    .fold(0., f64::max)
-                    / degeneracy,
+                    .map(|v| v.re.hyp(v.im))
+                    .fold(R::ZERO, |t, v| if v > t { v } else { t })
+                    / degeneracy)
+                    .report(),
             );
             channels.push(Channel {
                 orbitals: occ,
                 occupations: occ_weights,
             });
         }
-        let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
-        let (ground, ground_energy) = map.bare(&densities, [0.; 3])?;
-        (channels, ground, ground_energy, width, stationarity)
+        let densities: Vec<Matrix<R>> = channels.iter().map(Channel::density).collect();
+        let (ground, ground_energy) = map.bare(&densities, [R::ZERO; 3])?;
+        (
+            channels,
+            ground,
+            ground_energy.report(),
+            width,
+            stationarity,
+        )
     };
-    if stationarity > 1e-5 {
+    if stationarity > mandacaru_math::raised_tolerance::<R>(1e-5, STATIONARITY_UNITS).report() {
         return Err(invalid(format!(
             "the crystal's SCF is not stationary on the propagation mesh: the occupied bands of \
              its own Hamiltonian differ from the SCF potential's by {stationarity:.2e} (above \
              1e-5); converge the SCF tighter"
         )));
     }
-    let densities: Vec<Matrix> = channels.iter().map(Channel::density).collect();
+    let densities: Vec<Matrix<R>> = channels.iter().map(Channel::density).collect();
     let (rho, _) = density(&c, &basis_densities(&c, &densities)?)?;
     let initial_density_change = rho
         .as_slice()
         .iter()
         .zip(state.density.as_slice())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0., f64::max);
+        .map(|(a, b)| (*a - *b).mag())
+        .fold(R::ZERO, |t, v| if v > t { v } else { t })
+        .report();
     Ok(Prepared {
         setup,
         crystal: c,
@@ -1502,7 +1611,7 @@ fn prepare_on(
         initial_density_change,
         momentum_residual,
         formulation: Formulation::Fixed,
-        offset: [0.; 3],
+        offset: [R::ZERO; 3],
         transfer_defect: 0.,
         kpoints_whole: size.iter().product(),
         whole_because,
@@ -1510,8 +1619,20 @@ fn prepare_on(
     })
 }
 
-/// Propagates the crystal `sampler` holds after the field of `request` (module documentation).
+/// Propagates the crystal `sampler` holds after the field of `request` (module documentation), in
+/// the scalar of its precision: a float32 crystal and its state are narrowed once and every
+/// matrix, density and sum of the run is float32.
 pub fn propagate(sampler: &Sampler<'_>, request: &Request) -> Result<CrystalRealTime> {
+    super::in_scalar!(sampler, |read| propagate_in(read, request))
+}
+
+fn propagate_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    request: &Request,
+) -> Result<CrystalRealTime>
+where
+    Complex<R>: Scalar,
+{
     let prepared = prepare(sampler, request)?;
     sampler
         .crystal
@@ -1525,6 +1646,16 @@ pub fn propagate(sampler: &Sampler<'_>, request: &Request) -> Result<CrystalReal
 /// the mesh by each field, and a run reduced to the little group of its field has a mesh of its
 /// own for each axis.
 pub fn propagate_axes(sampler: &Sampler<'_>, request: &Request) -> Result<Vec<CrystalRealTime>> {
+    super::in_scalar!(sampler, |read| propagate_axes_in(read, request))
+}
+
+fn propagate_axes_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    request: &Request,
+) -> Result<Vec<CrystalRealTime>>
+where
+    Complex<R>: Scalar,
+{
     let along = |axis: usize| {
         let mut one = request.clone();
         one.direction = std::array::from_fn(|i| if i == axis { 1. } else { 0. });
@@ -1535,7 +1666,7 @@ pub fn propagate_axes(sampler: &Sampler<'_>, request: &Request) -> Result<Vec<Cr
         // each with the whole width: on lanes (a width-1 run each) they took as long and held
         // three propagations in memory at once.
         return (0..3)
-            .map(|axis| propagate(sampler, &along(axis)))
+            .map(|axis| propagate_in(sampler, &along(axis)))
             .collect();
     }
     let mut prepared = prepare(sampler, &along(0))?;

@@ -4,6 +4,7 @@
 use super::{error, paw_record, PyContext};
 use mandacaru_paw::{
     record::PawDataset,
+    validate::confinement,
     validate::geometry::{self, Kind},
     validate::validate,
     validate::GateReport,
@@ -190,11 +191,51 @@ fn paw_geometry_row<'py>(
     row_dict(py, &row)
 }
 
+/// The settings of the G16 reference atoms: `{"basis", "energy_shift", "spacing"}`.
+#[pyfunction]
+fn paw_confined_atom_limits<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("basis", confinement::LARGE_SIZE)?;
+    out.set_item("energy_shift", confinement::LARGE_SHIFT)?;
+    out.set_item("spacing", confinement::FINE_SPACING)?;
+    Ok(out)
+}
+
+/// The three G16 rows of the dataset file at `path`: `atom_ev` is the total energy (eV) of the
+/// isolated atom in `basis` on a grid of `spacing` Angstrom, `large_ev` in the largest basis on
+/// the same grid and `fine_ev` in the largest basis on the fine grid, all computed with the
+/// engine. Findings (never refusals) above the reporting levels.
+#[pyfunction]
+fn paw_confined_atom_rows<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    path: &str,
+    basis: &str,
+    spacing: f64,
+    atom_ev: f64,
+    large_ev: f64,
+    fine_ev: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let ctx = &context.inner;
+    let dataset = py
+        .detach(|| PawDataset::read(ctx, Path::new(path)))
+        .map_err(error)?;
+    let rows =
+        confinement::rows(&dataset, basis, spacing, atom_ev, large_ev, fine_ev).map_err(error)?;
+    let out = PyList::empty(py);
+    for row in &rows {
+        out.append(row_dict(py, row)?)?;
+    }
+    Ok(out)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(paw_geometry_reference, m)?)?;
     m.add_function(wrap_pyfunction!(paw_geometry_systems, m)?)?;
     m.add_function(wrap_pyfunction!(paw_geometry_plan, m)?)?;
     m.add_function(wrap_pyfunction!(paw_geometry_row, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_confined_atom_limits, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_confined_atom_rows, m)?)?;
     m.add_function(wrap_pyfunction!(paw_validate, m)?)?;
     m.add_function(wrap_pyfunction!(paw_validate_file, m)?)?;
     Ok(())

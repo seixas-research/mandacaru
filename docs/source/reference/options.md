@@ -190,7 +190,9 @@ inner radius as a fraction of the cutoff radius, default (12.0, 0.6));
 `polarization_method` (`"gaussian"` or `"orbital"`);
 `projector_basis` (`"raw"`, the default, or `"dual"`); and
 `diffuse` (diffuse shells; molecules only, a crystal raises).
-PAW-LCAO needs the pseudopotential library (`MANDACARU_PAW_PATH`);
+`"planewave"` is the plane-wave basis of a periodic structure or a molecule in its box: its dict takes
+`cutoff_energy` (eV, required) and `paw_dataset`, and no other key
+([the plane-wave guide](../guide/plane_waves.md)). PAW-LCAO needs the pseudopotential library (`MANDACARU_PAW_PATH`);
 without it the calculation raises `LibraryPathError`. A spin-orbit
 dataset (`lda-fr`, `pbe-fr`) runs spinor (noncollinear) Kohn-Sham
 with the spin-orbit term, for a molecule and for a crystal, with
@@ -522,6 +524,31 @@ refused by the `"spin-orbit"` pool at `run()`. Anything else raises
 `ValueError`. With `load_hamiltonian` a mapping that disagrees with
 the cached one raises `ValueError`; a crystal raises `ValueError`
 for any explicit mapping. The classical methods ignore it.
+
+### `embedding`
+
+*dict, optional*
+
+Projection-based embedding (Manby-Miller, Huzinaga projector) of an active subsystem, solved by
+the quantum method, in its Kohn-Sham environment. Quantum methods only; a classical method raises
+`ValueError`. Keys: exactly one of `active_atoms` and `active_basis_functions` (lists of
+indices), `xc` (default `"lda"`), `reference` (`"auto"`, `"rks"`, `"uks"` or `"roks"`),
+`localization` (`"pipek-mezey"`, `"spade"` or `"mlwf"`; `"foster-boys"` and `"ibo"` raise
+`NotImplementedError`), `wannier` (`"mlwf"` only, required: `{"centers": [[x, y, z], ...]}` in Angstrom, one starting s
+function per occupied band, or `{"alpha": {"centers": ...}, "beta": {"centers": ...}}` for an
+unrestricted or restricted open-shell state; optionally `"windows": {"outer": [lo, hi], "frozen":
+[lo, hi]}` in eV, which disentangles a manifold that is not isolated), `population` (`"lowdin"` or `"mulliken"`), `threshold` (in (0, 1), default
+0.5; Pipek-Mezey's cut, and the weight a one-orbital SPADE shell needs), `spade_orbitals` (SPADE:
+the orbitals of A, one count per shell, or one number) or `spade_electrons` (SPADE: the electrons
+of A, in whole orbitals; at most one of the two, both replace the automatic cut at the largest
+singular-value gap), `frozen`, `active_orbitals` and `buffer` (a radius in Angstrom: the orbitals of A beyond its
+occupied ones are spanned by the basis functions of the atoms within it of A's region). Other keys
+raise `ValueError`. It builds the Hamiltonian
+itself, so it cannot be combined with `active_space`, `hamiltonian`, `load_hamiltonian`,
+`native_model`, `n_spatial_orbitals` or `num_particles`. The diagnostics are
+`result.embedding`; a periodic calculation with `kpts` is embedded in the Born-von Karman supercell of
+its mesh (the HAO or the PAW-LCAO basis; `"mlwf"` is PAW-LCAO, at either precision)
+([embedding](../guide/embedding.md)).
 
 ### `active_space`
 

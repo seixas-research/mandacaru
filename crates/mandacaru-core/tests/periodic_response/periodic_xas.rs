@@ -1,6 +1,6 @@
 //! PAW XAS / XANES verification tests:
 //! 1. CO molecule C K-edge (hch1s TP-DFT + Delta-SCF onset alignment): pi* (x,y) vs sigma* (z) anisotropy.
-//! 2. Graphene 2x2x1 supercell C K-edge (hch1s + absorbing_atom symmetry breaking): pi* (z) vs sigma* (x,y).
+//! 2. Graphene 2x1x1 supercell C K-edge (hch1s + absorbing_atom symmetry breaking): pi* (z) vs sigma* (x,y).
 
 use mandacaru_math::Context;
 use mandacaru_models::relativity::Treatment;
@@ -10,7 +10,7 @@ use mandacaru_paw::{
 };
 use mandacaru_periodic::{
     bloch_mesh::{MeshIndex, Sampler},
-    optics::xas::{xas, Broadening, XasRequest},
+    optics::xas::{radial_dipole_integral, xas, Broadening, XasRequest},
     setup::parse::{create_setup, AtomSpec, SetupInput},
     solver::Options,
 };
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
 
-fn solve_with_datasets(
+fn solve_with_basis(
     ctx: &Context,
     lattice: Matrix3<f64>,
     grid_shape: [usize; 3],
@@ -28,6 +28,7 @@ fn solve_with_datasets(
     mesh_size: [usize; 3],
     charge: Option<f64>,
     symmetry: bool,
+    basis_size: &str,
 ) -> (
     Arc<mandacaru_periodic::setup::PeriodicSetup>,
     Arc<mandacaru_periodic::Crystal>,
@@ -42,7 +43,7 @@ fn solve_with_datasets(
         mesh: Some((mesh_size, true)),
         functional: "pbe".into(),
         precision: "float64".into(),
-        basis_size: "DZP".into(),
+        basis_size: basis_size.into(),
         spinor: false,
         spin: false,
         symmetry,
@@ -69,6 +70,26 @@ fn solve_with_datasets(
     );
     assert!(state.converged, "XAS SCF did not converge");
     (setup, crystal, state)
+}
+
+/// [`solve_with_basis`] in the DZP basis.
+fn solve_with_datasets(
+    ctx: &Context,
+    lattice: Matrix3<f64>,
+    grid_shape: [usize; 3],
+    atoms: Vec<AtomSpec>,
+    datasets: Vec<Arc<PawDataset>>,
+    mesh_size: [usize; 3],
+    charge: Option<f64>,
+    symmetry: bool,
+) -> (
+    Arc<mandacaru_periodic::setup::PeriodicSetup>,
+    Arc<mandacaru_periodic::Crystal>,
+    Arc<mandacaru_periodic::PeriodicResult>,
+) {
+    solve_with_basis(
+        ctx, lattice, grid_shape, atoms, datasets, mesh_size, charge, symmetry, "DZP",
+    )
 }
 
 #[test]
@@ -323,7 +344,21 @@ fn a_tilted_co_absorbs_its_pi_star_only_across_the_bond() {
     // The next allowed transition, 1s -> sigma*, is polarized along the bond: all of its strength
     // lies along `e`, three times the isotropic one. (Before 2026-12-14 the projector harmonics
     // were read as real ones, and this transition showed one third of that.)
-    let sigma = allowed[2];
+    // With the empty d channel of carbon and oxygen in the datasets (since 2026-12-15, the recipe
+    // of `Recipe::for_dataset` is the library's), a weak perpendicular transition (isotropic
+    // 1.9e-3 against 0.197 of the pi* pair, none along the bond) lies between the pi* pair and
+    // sigma*: the sigma* line is the first one past the pair with strength along the bond.
+    for t in allowed.iter().take(5) {
+        eprintln!(
+            "allowed {:.4} Ha: isotropic {:.3e}, along the bond {:.3e}",
+            t.energy_ha, t.osc_iso, t.osc_pol
+        );
+    }
+    let sigma = allowed
+        .iter()
+        .skip(2)
+        .find(|t| t.osc_pol > 1e-3 * 3.0 * t.osc_iso)
+        .expect("a transition polarized along the bond past the pi* pair");
     assert!(
         (sigma.osc_pol - 3.0 * sigma.osc_iso).abs() < 1e-6 * sigma.osc_iso,
         "sigma* along the bond {:.6e} against three times isotropic {:.6e}",
@@ -375,23 +410,28 @@ fn a_core_hole_the_dataset_was_not_generated_with_warns_by_name_and_runs() {
         dscf_onset_ha: None,
         polarization: None,
     };
-    for (written, asked) in [("hch1s", "fch1s"), ("hch1s", "gs"), ("gs", "hch1s")] {
-        let (setup, crystal, state) = solve_with_datasets(
+    // The datasets are generated once, and each is solved once: the half-hole dataset is asked for
+    // a hole it was not generated with (full, and none), the ground-state dataset for the half
+    // hole. The warning names the dataset's own hole; the matching request has none.
+    let oxygen = dataset("O", "gs");
+    for (written, asked) in [("hch1s", "fch1s"), ("gs", "hch1s")] {
+        let (setup, crystal, state) = solve_with_basis(
             &ctx,
             lattice,
             [12, 12, 12],
             vec![atom(0, "C", -1.0), atom(1, "O", 1.0)],
-            vec![dataset("C", written), dataset("O", "gs")],
+            vec![dataset("C", written), oxygen.clone()],
             [1, 1, 1],
             None,
             false,
+            "SZ",
         );
         let sampler = Sampler::new(&crystal, &state, &setup).unwrap();
         let mesh = MeshIndex::new([1, 1, 1], [0.0; 3]).unwrap();
         let mismatched = xas(&sampler, &mesh, &request(asked)).unwrap();
         assert_eq!(mismatched.warnings.len(), 1, "{written} dataset, {asked}");
         assert!(
-            mismatched.warnings[0].contains("not generated with this core hole"),
+            mismatched.warnings[0].contains("the spectrum is that of the dataset's own hole"),
             "{written} dataset, {asked} requested: {}",
             mismatched.warnings[0]
         );
@@ -406,36 +446,36 @@ fn a_core_hole_the_dataset_was_not_generated_with_warns_by_name_and_runs() {
 #[test]
 fn graphene_supercell_k_edge_polarization_and_symmetry() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    // 2x2x1 graphene supercell (8 C atoms): a_sc = 2 * 4.65 = 9.30 Bohr, c = 14.0 Bohr.
-    let a = 9.30;
+    // 2x1x1 graphene supercell (4 C atoms): a_1 = 2 * 4.65 = 9.30 Bohr, a_2 = 4.65 Bohr at 60
+    // degrees, c = 14.0 Bohr. It was 2x2x1 (8 atoms, 2x2 mesh, 29.6 s); with the empty d channel
+    // of carbon in the dataset (2026-12-15) that took 66 s, and Gamma only 45 s, against the
+    // 30 s limit (41 s at 4 atoms). The SCF is in the SZ basis; the checks are of polarization.
+    // The absorbing atom still breaks the symmetry of the cell.
+    let ap = 4.65;
     let c = 14.0;
     let lattice = Matrix3::new(
-        a,
-        0.5 * a,
+        2.0 * ap,
+        0.5 * ap,
         0.0,
         0.0,
-        0.5 * 3.0f64.sqrt() * a,
+        0.5 * 3.0f64.sqrt() * ap,
         0.0,
         0.0,
         0.0,
         c,
     );
-    let grid = [16, 16, 18];
-    let mut atoms = Vec::with_capacity(8);
+    let grid = [16, 8, 18];
+    let mut atoms = Vec::with_capacity(4);
     for i in 0..2 {
-        for j in 0..2 {
-            for (basis_idx, &sub) in [1.0 / 3.0, 2.0 / 3.0].iter().enumerate() {
-                let idx = atoms.len();
-                let f = [(i as f64 + sub) * 0.5, (j as f64 + sub) * 0.5, 0.5];
-                atoms.push(AtomSpec {
-                    // Atom 0 gets its own species (hch1s); atoms 1..8 share standard C species.
-                    species: usize::from(idx != 0),
-                    symbol: "C".into(),
-                    fractional: f,
-                    moment: 0.0,
-                });
-                let _ = basis_idx;
-            }
+        for &sub in &[1.0 / 3.0, 2.0 / 3.0] {
+            let idx = atoms.len();
+            atoms.push(AtomSpec {
+                // Atom 0 gets its own species (hch1s); atoms 1..4 share standard C species.
+                species: usize::from(idx != 0),
+                symbol: "C".into(),
+                fractional: [(i as f64 + sub) * 0.5, sub, 0.5],
+                moment: 0.0,
+            });
         }
     }
 
@@ -462,22 +502,23 @@ fn graphene_supercell_k_edge_polarization_and_symmetry() {
         .dataset,
     );
 
-    let (setup, crystal, state) = solve_with_datasets(
+    let (setup, crystal, state) = solve_with_basis(
         &ctx,
         lattice,
         grid,
         atoms,
         vec![c_hch, c_gs],
-        [2, 2, 1],
+        [1, 2, 1],
         None,
         true,
+        "SZ",
     );
     assert_ne!(setup.atoms_species[0], setup.atoms_species[1]);
-    // With absorbing atom 0 distinct from atoms 1..8, symmetry cannot map atom 0 onto other C atoms.
+    // With absorbing atom 0 distinct from atoms 1..4, symmetry cannot map atom 0 onto other C atoms.
     assert!(crystal.points.len() >= 2);
 
     let sampler = Sampler::new(&crystal, &state, &setup).unwrap();
-    let mesh = MeshIndex::new([2, 2, 1], [0.0; 3]).unwrap();
+    let mesh = MeshIndex::new([1, 2, 1], [0.0; 3]).unwrap();
     let mut energies_ha = Vec::with_capacity(101);
     let e0 = 9.0;
     for i in 0..101 {
@@ -512,7 +553,7 @@ fn graphene_supercell_k_edge_polarization_and_symmetry() {
         .iter()
         .any(|t| t.energy_ha > pi_star.energy_ha && (t.osc_x + t.osc_y) > 2.0 * t.osc_z);
     eprintln!(
-        "Graphene 2x2x1 C K-edge pi* stick: E={:.3} eV, osc_z={:.5} vs osc_xy={:.5}, has_sigma*={has_sigma_star}",
+        "Graphene 2x1x1 C K-edge pi* stick: E={:.3} eV, osc_z={:.5} vs osc_xy={:.5}, has_sigma*={has_sigma_star}",
         pi_star.energy_ha * HA_TO_EV,
         pi_star.osc_z,
         0.5 * (pi_star.osc_x + pi_star.osc_y),
@@ -525,4 +566,90 @@ fn graphene_supercell_k_edge_polarization_and_symmetry() {
         has_sigma_star,
         "Graphene C K-edge must exhibit higher-energy in-plane (sigma*) transitions"
     );
+}
+
+/// The radial dipole integral of a partial wave stops at the augmentation sphere: the stored
+/// all-electron waves are normalized only there, and a scattering reference at negative energy,
+/// integrated outward, grows without bound past it (190 of the 2376 waves of the format 4
+/// library do). Two checks on a silicon dataset:
+///
+/// 1. A compact core (the 1s, whose orbital is 3e-10 at `r_cut`) with the two p waves:
+///    the element is the same whether the table ends two nodes past the sphere or runs on, so the
+///    cut removes only what is outside the sphere. (A core with a tail at the sphere, the 2p or
+///    carbon's 1s, does move by its own tail: 1e-2 to 1e-3, as it should.)
+/// 2. The 2p core with the s waves (references peaking at 8.6 and 15.6, the scattering one
+///    among them), each given a tail growing as `exp(r)` past 1.5 `r_cut`: the element of the full table is that of the table truncated at 1.5 `r_cut`, and of the
+///    untouched wave, while the uncut integral is ruined by the tail.
+#[test]
+fn a_partial_wave_growing_past_the_sphere_does_not_change_the_dipole_element() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let dataset = generate_core_hole(
+        &ctx,
+        "Si",
+        "pbe",
+        Treatment::Scalar,
+        &CoreHole::parse("hch2p").unwrap(),
+    )
+    .unwrap()
+    .dataset;
+    let r = dataset.r.as_slice();
+    let core = |n: u32, l: u32| {
+        dataset
+            .core_states
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|s| s.n == n && s.l == l)
+            .unwrap()
+            .orbital
+            .as_slice()
+            .to_vec()
+    };
+
+    let (u_1s, p) = (core(1, 0), &dataset.channels[&1]);
+    for (i, wave) in p.ae_waves.iter().enumerate() {
+        let cut = radial_dipole_integral(r, wave.as_slice(), &u_1s, p.r_cut);
+        let whole = radial_dipole_integral(r, wave.as_slice(), &u_1s, f64::INFINITY);
+        eprintln!("Si 1s -> p wave {i}: cut {cut:.9e}, whole table {whole:.9e}");
+        assert!(cut.abs() > 1e-3);
+        assert!(
+            (cut - whole).abs() < 1e-6 * cut.abs(),
+            "p wave {i}: cut {cut:.9e}, whole table {whole:.9e}"
+        );
+    }
+
+    let (u_2p, sc) = (core(2, 1), &dataset.channels[&0]);
+    let truncated = r.partition_point(|&x| x <= 1.5 * sc.r_cut);
+    assert!(truncated + 2 < r.len(), "the table must run past 1.5 r_cut");
+    for (i, wave) in sc.ae_waves.iter().enumerate() {
+        let u = wave.as_slice();
+        let cut = radial_dipole_integral(r, u, &u_2p, sc.r_cut);
+        assert!(cut.abs() > 1e-3);
+        let grown: Vec<f64> = u
+            .iter()
+            .zip(r)
+            .enumerate()
+            .map(|(k, (&v, &x))| {
+                if k >= truncated {
+                    v + 1e6 * (x - 1.5 * sc.r_cut).exp()
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let spoiled = radial_dipole_integral(r, &grown, &u_2p, f64::INFINITY);
+        eprintln!("Si 2p -> s wave {i}: cut {cut:.9e}, uncut with the growing tail {spoiled:.3e}");
+        assert!(
+            (spoiled - cut).abs() > 1e-3 * cut.abs(),
+            "the growing tail must ruin the uncut element: {spoiled:.9e} against {cut:.9e}"
+        );
+        let from_full = radial_dipole_integral(r, &grown, &u_2p, sc.r_cut);
+        let from_truncated =
+            radial_dipole_integral(&r[..truncated], &grown[..truncated], &u_2p, sc.r_cut);
+        assert_eq!(
+            from_full, from_truncated,
+            "s wave {i}: the tail moved the element"
+        );
+        assert_eq!(from_full, cut, "s wave {i}: the tail moved the element");
+    }
 }

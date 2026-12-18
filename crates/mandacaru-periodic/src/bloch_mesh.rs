@@ -225,6 +225,18 @@ pub struct Sampler<'a, R: PeriodicReal = f64> {
     augmentation: Augmentation<'a, R>,
 }
 
+impl<'a, R: PeriodicReal> Sampler<'a, R> {
+    /// The cell's lattice vectors (columns) in the scalar `R` of the run: the geometry is rounded
+    /// once, and the mesh vectors and the plane-wave sets are formed from it in `R`.
+    pub fn lattice_in(&self) -> Matrix3<R> {
+        self.lattice.map(R::constant)
+    }
+    /// The reciprocal vectors (columns) in the scalar `R` of the run.
+    pub fn reciprocal_in(&self) -> Matrix3<R> {
+        self.reciprocal.map(R::constant)
+    }
+}
+
 impl<'a, R: PeriodicReal> Sampler<'a, R>
 where
     Complex<R>: mandacaru_math::archive::Scalar,

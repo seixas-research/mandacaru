@@ -57,6 +57,11 @@ pub(crate) fn diagnosis_dict<'py>(py: Python<'py>, d: &Diagnosis) -> PyResult<Bo
     }
     out.set_item("phases", scalar)?;
     out.set_item("branch_phases", branch)?;
+    let second = PyDict::new(py);
+    for (key, phase) in d.second_phases.iter().filter(|(k, _)| k.kappa.is_none()) {
+        second.set_item(key.l, phase.to_vec())?;
+    }
+    out.set_item("second_phases", second)?;
     out.set_item("high_phases", d.high_phases.clone())?;
     out.set_item("unprojected", d.unprojected.clone())?;
     out.set_item("s_miss", d.s_miss)?;
@@ -384,12 +389,100 @@ fn paw_quality<'py>(
     Ok(out)
 }
 
+fn reciprocal_entry<'py>(
+    py: Python<'py>,
+    entry: &diagnose::reciprocal::Entry,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_paw::reciprocal_tables::cutoff_energy_ev;
+    let out = PyDict::new(py);
+    out.set_item("l", entry.l)?;
+    out.set_item("index", entry.index)?;
+    out.set_item("support", entry.support)?;
+    out.set_item("floor", entry.floor)?;
+    let wavevectors: Vec<Option<f64>> = entry.cutoffs.iter().map(|c| c.wavevector()).collect();
+    out.set_item("cutoffs", wavevectors.clone())?;
+    out.set_item(
+        "cutoff_energies",
+        wavevectors
+            .iter()
+            .map(|q| q.map(cutoff_energy_ev))
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(out)
+}
+
+/// How hard a record is for a plane-wave basis (`diagnose::reciprocal`): for every projector (the
+/// raw table of the crystal's default `projector_basis`, or the dual one) and for the short-range
+/// local potential at each grid spacing (Bohr), the wave vector (1/Bohr) and the kinetic energy
+/// (eV) above which the function keeps less than each tolerance of its norm (`None`: the
+/// tolerance is below the Parseval defect `floor` of the table), and the weight and amplitude of
+/// the local potential above the grid's Nyquist wave vector.
+#[pyfunction]
+#[pyo3(signature = (context, payload, tables, spacings, *, raw = true, tolerances = None, top = None))]
+#[allow(clippy::too_many_arguments)]
+fn paw_reciprocal<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    payload: &str,
+    tables: &Bound<'py, PyDict>,
+    spacings: Vec<f64>,
+    raw: bool,
+    tolerances: Option<Vec<f64>>,
+    top: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_paw::reciprocal_tables::TableOptions;
+    let ctx = &context.inner;
+    let dataset = paw_record::import(ctx, payload, tables)?;
+    let tolerances = tolerances.unwrap_or_else(|| diagnose::reciprocal::TOLERANCES.to_vec());
+    let options = TableOptions {
+        top: top.unwrap_or(TableOptions::default().top),
+        ..TableOptions::default()
+    };
+    let report = py
+        .detach(|| {
+            diagnose::reciprocal::reciprocal_report(
+                ctx,
+                &dataset,
+                raw,
+                &spacings,
+                &tolerances,
+                &options,
+            )
+        })
+        .map_err(error)?;
+    let out = PyDict::new(py);
+    out.set_item("tolerances", report.tolerances.clone())?;
+    for (key, entries) in [
+        ("projectors", &report.projectors),
+        ("spin_orbit", &report.spin_orbit),
+    ] {
+        let list = entries
+            .iter()
+            .map(|e| reciprocal_entry(py, e))
+            .collect::<PyResult<Vec<_>>>()?;
+        out.set_item(key, list)?;
+    }
+    let mut local = Vec::new();
+    for item in &report.local {
+        let entry = reciprocal_entry(py, &item.entry)?;
+        entry.set_item("spacing", item.spacing)?;
+        entry.set_item("sigma", item.sigma)?;
+        entry.set_item("nyquist", item.nyquist)?;
+        entry.set_item("weight_above_nyquist", item.weight_above_nyquist)?;
+        entry.set_item("amplitude_above_nyquist", item.amplitude_above_nyquist)?;
+        local.push(entry);
+    }
+    out.set_item("local", local)?;
+    Ok(out)
+}
+
 /// The `j` splitting of every bound occupied reference of every spin-orbit channel of a Dirac
 /// record through the engine's isolated-atom SCF (`paw::engine_spin_orbit`) next to the all-electron
 /// Dirac one of the record: a list of `{"l", "state", "engine", "dirac", "width", "passes"}`
 /// (Hartree; `width` (eV, optional) restricts the SCF to that one Fermi-Dirac width instead of the
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(paw_quality, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_reciprocal, m)?)?;
     m.add_function(wrap_pyfunction!(paw_diagnose, m)?)?;
     m.add_function(wrap_pyfunction!(paw_sp_roots, m)?)?;
     m.add_function(wrap_pyfunction!(paw_levels, m)?)?;

@@ -1,6 +1,6 @@
 //! The four modes of the search (`Keep`, `Flag`, `Refuse`, `Repair`) and the choices a caller
 //! can pin, on recipes that are ghost-ridden or incomplete on purpose: oxygen with its local
-//! potential lowered by 3 Ha binds an extra s state at -0.868 Ha (8,677 ghost tolerances), and
+//! potential lowered by 3 Ha binds an extra s state at -0.872 Ha (8,724 ghost tolerances), and
 //! the unitary aluminum without its 5 Ha raise misses an intruding hydrogen 1s by 1.19. Every
 //! error text is checked for its cause. The attempt table is in `paw_search_table.rs`.
 use crate::paw_search_support;
@@ -16,7 +16,7 @@ use mandacaru_paw::{
 use paw_search_support::context;
 
 /// Oxygen with the local potential lowered 3 Ha below its table value: the first construction
-/// binds an s ghost at -0.8677 Ha, and zero norm deficit (the first remedy) removes it.
+/// binds an s ghost at -0.8724 Ha, and zero norm deficit (the first remedy) removes it.
 fn ghosted_oxygen() -> Recipe {
     let base = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     Recipe {
@@ -52,7 +52,7 @@ fn keep_returns_the_ghosted_first_construction_unexamined() {
     let d = examine(&ctx, &kept.generated, &atom, &mut AeLogs::new()).unwrap();
     let depth = d.ghosts[&0];
     assert!(
-        (depth + 0.8677).abs() < 5e-4,
+        (depth + 0.8724).abs() < 5e-4,
         "the first construction binds an s ghost at {depth} Ha"
     );
     assert!(-depth / GHOST_TOLERANCE > 8000.0);
@@ -99,7 +99,7 @@ fn refuse_raises_naming_the_ghost() {
     let text = error.to_string();
     assert!(
         text.starts_with(
-            "O: ghost state below the reference (l=0 -0.868 Ha) and ghosts='refuse'.  Leave the cutoffs"
+            "O: ghost state below the reference (l=0 -0.872 Ha) and ghosts='refuse'.  Leave the cutoffs"
         ),
         "{text}"
     );
@@ -118,7 +118,7 @@ fn a_choice_pinned_by_the_caller_is_refused_not_overridden() {
         let text = error.to_string();
         assert!(
             text.starts_with(
-                "O: ghost state below the reference (l=0 -0.868 Ha) with local_shift fixed by the caller."
+                "O: ghost state below the reference (l=0 -0.872 Ha) with local_shift fixed by the caller."
             ),
             "{mode:?}: {text}"
         );
@@ -134,7 +134,7 @@ fn a_choice_pinned_by_the_caller_is_refused_not_overridden() {
 /// Aligned with the generator this replaces: a `local_shift` the caller assigned is a choice
 /// the repair would change, so a ghost it binds is refused with the cause, never repaired and
 /// never returned flagged. Live Python, oxygen with `local_shift=-3.0` and `ghosts="repair"`
-/// (and `"flag"`): `GhostStateError: O: ghost state below the reference (l=0 -0.868 Ha) with
+/// (and `"flag"`): `GhostStateError: O: ghost state below the reference (l=0 -0.872 Ha) with
 /// local_shift fixed by the caller.  Leave the cutoffs and the local potential to the
 /// generator, or pass ghosts='keep' to study it.`
 #[test]
@@ -144,7 +144,7 @@ fn a_local_shift_assigned_by_the_caller_is_refused_with_the_python_cause() {
         Pinned::of(&recipe).local_shift,
         "the shift differs from the table's"
     );
-    let expected = "O: ghost state below the reference (l=0 -0.868 Ha) with local_shift fixed by \
+    let expected = "O: ghost state below the reference (l=0 -0.872 Ha) with local_shift fixed by \
                     the caller.  Leave the cutoffs and the local potential to the generator, or \
                     pass ghosts='keep' to study it.";
     for mode in [Mode::Repair, Mode::Flag] {

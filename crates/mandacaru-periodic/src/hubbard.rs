@@ -797,14 +797,75 @@ impl Spec {
             }
             col_out
         };
-        let half = R::constant(0.5);
-        for matrix in &mut out {
-            let p = (matrix.len() as f64).sqrt().round() as usize;
-            let raw = matrix.clone();
-            for (i, to) in matrix.iter_mut().enumerate() {
-                let sum = raw[i] + raw[(i % p) * p + i / p].conj();
-                *to = Complex::new(half * sum.re, half * sum.im);
+        hermitian_part(&mut out);
+        Ok(out)
+    }
+    /// `n^sigma = W^T R^sigma W` of every shell from the occupation matrices of the projector
+    /// space, `R^sigma[i, j] = sum_k w_k sum_b f_b <p_i|psi_b><psi_b|p_j>` summed over the whole
+    /// mesh (a plane-wave run holds the projections, with no orbital basis to project on): one
+    /// `p x p` matrix per spin channel (the spin sum of a restricted run, halved here), or one
+    /// `2p x 2p` spin-major matrix of a spinor run. Layout as [`Spec::occupations`]; completed
+    /// over the star of the crystal's operations the same way. The raw projector only: the
+    /// orthonormalized one needs the overlap of an orbital basis.
+    pub fn occupations_of_projected<R: PeriodicReal>(
+        &self,
+        c: &Crystal<R>,
+        projected: &[DMatrix<Complex<R>>],
+    ) -> Result<Vec<Vec<Complex<R>>>> {
+        if self.projector != Projector::Raw {
+            return Err(mandacaru_math::Error::Unsupported(
+                "DFT+U on the projector space of plane waves is built for the raw projector, \
+                 not the orthonormalized one (it needs the overlap of an orbital basis)"
+                    .into(),
+            ));
+        }
+        let mut out = Vec::new();
+        if c.spinor {
+            let full = c.p;
+            let [matrix] = projected else {
+                return Err(invalid(
+                    "a spinor run holds one projector-space occupation matrix",
+                ));
+            };
+            for shell in &self.shells {
+                let p = shell.size();
+                let dim = 2 * p;
+                let mut flat = vec![Complex::new(R::ZERO, R::ZERO); dim * dim];
+                for (s, t) in (0..2).flat_map(|s| (0..2).map(move |t| (s, t))) {
+                    let block =
+                        DMatrix::from_fn(shell.projectors.len(), shell.projectors.len(), |a, b| {
+                            matrix[(
+                                s * full + shell.projectors[a],
+                                t * full + shell.projectors[b],
+                            )]
+                        });
+                    let n = shell::occupation(shell.l, &shell.weights, &block)?;
+                    for a in 0..p {
+                        for b in 0..p {
+                            flat[(s * p + a) * dim + (t * p + b)] = n[(a, b)];
+                        }
+                    }
+                }
+                out.push(flat);
             }
+        } else {
+            let share = R::constant(c.degeneracy());
+            for matrix in projected {
+                for shell in &self.shells {
+                    let block =
+                        DMatrix::from_fn(shell.projectors.len(), shell.projectors.len(), |a, b| {
+                            let value = matrix[(shell.projectors[a], shell.projectors[b])];
+                            Complex::new(value.re / share, value.im / share)
+                        });
+                    let n = shell::occupation(shell.l, &shell.weights, &block)?;
+                    let p = shell.size();
+                    out.push((0..p * p).map(|i| n[(i / p, i % p)]).collect());
+                }
+            }
+        }
+        hermitian_part(&mut out);
+        if let Some(averager) = super::hubbard_symmetry::Averager::for_crystal(self, c)? {
+            averager.apply(self, &mut out);
         }
         Ok(out)
     }
@@ -1259,8 +1320,18 @@ impl Spec {
 
     /// Quadratic response kernel `dV_dc / dn_ba` for periodic optics (`dielectric` and `bse`):
     /// builds the shell projector contraction metadata and the `size x size` Hermitian response
-    /// matrix in Hartree (singlet/unrestricted/spinor, plus restricted triplet).
-    pub fn optical_kernel(&self, c: &Crystal) -> Result<OpticalKernel> {
+    /// matrix in Hartree (singlet/unrestricted/spinor, plus restricted triplet), in the scalar of
+    /// the crystal.
+    ///
+    /// The Hubbard energy of every form (Dudarev, Liechtenstein, AMF; collinear and spinor) is
+    /// quadratic in the occupations, so its potential `V(n)` is affine and a central quotient of
+    /// it is the exact response for any step. A float64 crystal keeps the step `1e-3` it has
+    /// always had (its kernel is bit for bit what it was); a float32 crystal takes the half step
+    /// `1/2` over a width of one, which keeps every perturbed occupation a valid one and has no
+    /// quotient of two nearly equal potentials to round (a step of `1e-3` would leave float32
+    /// with the rounding of the potentials, divided by `2e-3`).
+    pub fn optical_kernel<R: PeriodicReal>(&self, c: &Crystal<R>) -> Result<OpticalKernel> {
+        type Mat<R> = DMatrix<Complex<R>>;
         let mut shells_meta = Vec::with_capacity(self.shells.len());
         let mut offset = 0usize;
         let spin_channels = if c.spinor { 1 } else { c.spins };
@@ -1275,38 +1346,48 @@ impl Spec {
                 width,
                 projectors: s.projectors.clone(),
                 weights: s.weights.clone(),
+                traced: false,
             });
             diag_offsets.push((offset, block, width, p));
             offset += spin_channels * block;
         }
         let size = offset;
-        let mut singlet = Matrix::zeros(size, size);
-        let mut triplet = (!c.spinor && c.spins == 1).then(|| Matrix::zeros(size, size));
-        let eps = 1e-3;
-        let half = C64::new(0.5, 0.);
-        let hermitian_pair = |dim: usize, row: usize, col: usize| -> (Vec<C64>, Vec<C64>) {
-            let mut h = vec![C64::default(); dim * dim];
-            let mut a = vec![C64::default(); dim * dim];
-            h[row * dim + col] += C64::new(0.5, 0.);
-            h[col * dim + row] += C64::new(0.5, 0.);
-            a[row * dim + col] += C64::new(0., 0.5);
-            a[col * dim + row] += C64::new(0., -0.5);
-            (h, a)
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        let mut singlet = Mat::<R>::zeros(size, size);
+        let mut triplet = (!c.spinor && c.spins == 1).then(|| Mat::<R>::zeros(size, size));
+        // The step of the central difference, and its width.
+        let (step, span) = if R::PRECISION == Precision::Float64 {
+            (R::constant(1e-3), R::constant(2. * 1e-3))
+        } else {
+            (R::constant(0.5), R::ONE)
         };
-        let add_scaled = |base: &[C64], delta: &[C64], factor: f64| -> Vec<C64> {
-            base.iter()
-                .zip(delta)
-                .map(|(&b, &d)| b + d * factor)
-                .collect()
-        };
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let imaginary = Complex::new(R::ZERO, R::ONE);
+        let hermitian_pair =
+            |dim: usize, row: usize, col: usize| -> (Vec<Complex<R>>, Vec<Complex<R>>) {
+                let mut h = vec![zero; dim * dim];
+                let mut a = vec![zero; dim * dim];
+                h[row * dim + col] += Complex::new(R::constant(0.5), R::ZERO);
+                h[col * dim + row] += Complex::new(R::constant(0.5), R::ZERO);
+                a[row * dim + col] += Complex::new(R::ZERO, R::constant(0.5));
+                a[col * dim + row] += Complex::new(R::ZERO, R::constant(-0.5));
+                (h, a)
+            };
+        let add_scaled =
+            |base: &[Complex<R>], delta: &[Complex<R>], factor: R| -> Vec<Complex<R>> {
+                base.iter()
+                    .zip(delta)
+                    .map(|(&b, &d)| b + d * factor)
+                    .collect()
+            };
         for (shell_idx, &(base_off, block, width, p)) in diag_offsets.iter().enumerate() {
             let s = &self.shells[shell_idx];
-            let mut n_ref = vec![C64::default(); width * width];
+            let mut n_ref = vec![zero; width * width];
             for i in 0..width {
                 n_ref[i * width + i] = half;
             }
             if c.spinor {
-                let eval_v = |occ_slice: &[C64]| -> Result<Vec<C64>> {
+                let eval_v = |occ_slice: &[Complex<R>]| -> Result<Vec<Complex<R>>> {
                     let layout = SpinorLayout::new(s.l, false)?;
                     let occ = SpinorOcc::new(&c.context, layout, occ_slice)?;
                     let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
@@ -1323,34 +1404,29 @@ impl Spec {
                         let col_idx = base_off + a * width + b;
                         // Perturbation delta n_{ba} = 1 corresponds to E_{ba} = H_{ba} - i A_{ba}.
                         let (h_mat, a_mat) = hermitian_pair(width, b, a);
-                        let vh = {
-                            let vp = eval_v(&add_scaled(&n_ref, &h_mat, eps))?;
-                            let vm = eval_v(&add_scaled(&n_ref, &h_mat, -eps))?;
-                            vp.into_iter()
+                        let response = |mat: &[Complex<R>]| -> Result<Vec<Complex<R>>> {
+                            let vp = eval_v(&add_scaled(&n_ref, mat, step))?;
+                            let vm = eval_v(&add_scaled(&n_ref, mat, -step))?;
+                            Ok(vp
+                                .into_iter()
                                 .zip(vm)
-                                .map(|(p, m)| (p - m) / (2. * eps))
-                                .collect::<Vec<_>>()
+                                .map(|(p, m)| (p - m) / span)
+                                .collect())
                         };
-                        let va = {
-                            let vp = eval_v(&add_scaled(&n_ref, &a_mat, eps))?;
-                            let vm = eval_v(&add_scaled(&n_ref, &a_mat, -eps))?;
-                            vp.into_iter()
-                                .zip(vm)
-                                .map(|(p, m)| (p - m) / (2. * eps))
-                                .collect::<Vec<_>>()
-                        };
+                        let (vh, va) = (response(&h_mat)?, response(&a_mat)?);
                         for c_idx in 0..width {
                             for d_idx in 0..width {
                                 let row_idx = base_off + c_idx * width + d_idx;
-                                let val = vh[d_idx * width + c_idx]
-                                    - C64::i() * va[d_idx * width + c_idx];
-                                singlet[(row_idx, col_idx)] = val;
+                                singlet[(row_idx, col_idx)] = vh[d_idx * width + c_idx]
+                                    - imaginary * va[d_idx * width + c_idx];
                             }
                         }
                     }
                 }
             } else {
-                let eval_v_unres = |up: &[C64], dn: &[C64]| -> Result<[Vec<C64>; 2]> {
+                let eval_v_unres = |up: &[Complex<R>],
+                                    dn: &[Complex<R>]|
+                 -> Result<[Vec<Complex<R>>; 2]> {
                     let chans = [up, dn];
                     let hubbard = Hubbard::with_form(s.u, s.j, self.form)?;
                     let eval = match self.form {
@@ -1380,7 +1456,10 @@ impl Spec {
                             let col_idx = base_off + s_in * block + a * p + b;
                             let (h_mat, a_mat) = hermitian_pair(p, b, a);
                             let pert =
-                                |sign_dn: f64, mat: &[C64], step: f64| -> Result<[Vec<C64>; 2]> {
+                                |sign_dn: R,
+                                 mat: &[Complex<R>],
+                                 step: R|
+                                 -> Result<[Vec<Complex<R>>; 2]> {
                                     let p_in = add_scaled(&n_ref, mat, step);
                                     if c.spins == 1 {
                                         let p_dn = add_scaled(&n_ref, mat, sign_dn * step);
@@ -1391,11 +1470,11 @@ impl Spec {
                                         eval_v_unres(&n_ref, &p_in)
                                     }
                                 };
-                            let fill_mode = |sign_dn: f64, target: &mut Matrix| -> Result<()> {
-                                let vp_h = pert(sign_dn, &h_mat, eps)?;
-                                let vm_h = pert(sign_dn, &h_mat, -eps)?;
-                                let vp_a = pert(sign_dn, &a_mat, eps)?;
-                                let vm_a = pert(sign_dn, &a_mat, -eps)?;
+                            let fill_mode = |sign_dn: R, target: &mut Mat<R>| -> Result<()> {
+                                let vp_h = pert(sign_dn, &h_mat, step)?;
+                                let vm_h = pert(sign_dn, &h_mat, -step)?;
+                                let vp_a = pert(sign_dn, &a_mat, step)?;
+                                let vm_a = pert(sign_dn, &a_mat, -step)?;
                                 for s_out in 0..c.spins {
                                     for c_idx in 0..p {
                                         for d_idx in 0..p {
@@ -1403,31 +1482,36 @@ impl Spec {
                                                 base_off + s_out * block + c_idx * p + d_idx;
                                             let dv_h = (vp_h[s_out][d_idx * p + c_idx]
                                                 - vm_h[s_out][d_idx * p + c_idx])
-                                                / (2. * eps);
+                                                / span;
                                             let dv_a = (vp_a[s_out][d_idx * p + c_idx]
                                                 - vm_a[s_out][d_idx * p + c_idx])
-                                                / (2. * eps);
-                                            target[(row_idx, col_idx)] = dv_h - C64::i() * dv_a;
+                                                / span;
+                                            target[(row_idx, col_idx)] = dv_h - imaginary * dv_a;
                                         }
                                     }
                                 }
                                 Ok(())
                             };
-                            fill_mode(1.0, &mut singlet)?;
+                            fill_mode(R::ONE, &mut singlet)?;
                             if let Some(tri) = triplet.as_mut() {
-                                fill_mode(-1.0, tri)?;
+                                fill_mode(-R::ONE, tri)?;
                             }
                         }
                     }
                 }
             }
         }
+        // The kernel is Hermitian: the part of the columns that is not is rounding. It leaves the
+        // scalar here, the one place it is carried to `Complex64` (the pair space rounds it back).
+        let hermitian = |m: Mat<R>| -> Matrix {
+            ((&m + m.adjoint()) * half).map(|z| C64::new(z.re.report(), z.im.report()))
+        };
         Ok(OpticalKernel {
             spinor: c.spinor,
             spins: c.spins,
             size,
-            singlet: (&singlet + singlet.adjoint()) * C64::new(0.5, 0.),
-            triplet: triplet.map(|t| (&t + t.adjoint()) * C64::new(0.5, 0.)),
+            singlet: hermitian(singlet),
+            triplet: triplet.map(hermitian),
             shells: shells_meta,
         })
     }
@@ -1441,6 +1525,26 @@ pub struct OpticalShell {
     width: usize,
     projectors: Vec<usize>,
     weights: Vec<f64>,
+    /// A spinor shell whose variable is the spin-summed `p x p` occupation (the charge): its rows
+    /// are the sum over the two spin components of the pair density, `width == p`.
+    traced: bool,
+}
+
+impl OpticalShell {
+    /// One orbital set of `p` projector columns of a crystal (`projectors`, weights one) whose
+    /// `p x p` occupation matrices (the spin sum, for a `traced` spinor shell) start at `offset` of
+    /// the kernel's row space.
+    pub(crate) fn of_columns(offset: usize, projectors: Vec<usize>, traced: bool) -> Self {
+        let p = projectors.len();
+        Self {
+            offset,
+            p,
+            width: p,
+            projectors,
+            weights: vec![1.],
+            traced,
+        }
+    }
 }
 
 /// Finite-rank adiabatic DFT+U response kernel `dV / dn` across all Hubbard shells.
@@ -1455,27 +1559,79 @@ pub struct OpticalKernel {
 }
 
 impl OpticalKernel {
+    /// A kernel from its parts (the sizes are the caller's).
+    pub(crate) fn from_parts(
+        spinor: bool,
+        spins: usize,
+        size: usize,
+        singlet: Matrix,
+        triplet: Option<Matrix>,
+        shells: Vec<OpticalShell>,
+    ) -> Self {
+        Self {
+            spinor,
+            spins,
+            size,
+            singlet,
+            triplet,
+            shells,
+        }
+    }
+
+    /// The kernel of `self` and `other` as one: the row spaces side by side, no coupling between
+    /// them (two energy terms, each with variables of its own, add their second derivatives).
+    pub(crate) fn joined(self, other: Self) -> Self {
+        debug_assert!(self.spinor == other.spinor && self.spins == other.spins);
+        let (first, second) = (self.size, other.size);
+        let size = first + second;
+        let stack = |a: &Matrix, b: &Matrix| -> Matrix {
+            let mut out = Matrix::zeros(size, size);
+            out.view_mut((0, 0), (first, first)).copy_from(a);
+            out.view_mut((first, first), (second, second)).copy_from(b);
+            out
+        };
+        let singlet = stack(&self.singlet, &other.singlet);
+        let triplet = match (&self.triplet, &other.triplet) {
+            (Some(a), Some(b)) => Some(stack(a, b)),
+            _ => None,
+        };
+        let mut shells = self.shells;
+        shells.extend(other.shells.into_iter().map(|mut shell| {
+            shell.offset += first;
+            shell
+        }));
+        Self {
+            spinor: self.spinor,
+            spins: self.spins,
+            size,
+            singlet,
+            triplet,
+            shells,
+        }
+    }
+
     /// Projects one Bloch band (`band` into `frame.projections`, which has `(component * bands, p)`)
-    /// onto every shell's Hubbard orbital basis (`p` or `2p` entries per shell).
-    pub fn band_amplitudes(
+    /// onto every shell's Hubbard orbital basis (`p` or `2p` entries per shell), in the scalar of
+    /// the projections (the shells' weights are tables, rounded once).
+    pub fn band_amplitudes<R: Real>(
         &self,
-        projections: &Matrix,
+        projections: &DMatrix<Complex<R>>,
         bands: usize,
         band: usize,
-    ) -> Vec<Vec<C64>> {
+    ) -> Vec<Vec<Complex<R>>> {
         self.shells
             .iter()
             .map(|shell| {
                 let w = shell.weights.len();
                 let components = if self.spinor { 2 } else { 1 };
-                let mut out = vec![C64::default(); components * shell.p];
+                let mut out = vec![Complex::<R>::default(); components * shell.p];
                 for s in 0..components {
                     let row = s * bands + band;
                     for a in 0..shell.p {
-                        let mut acc = C64::default();
+                        let mut acc = Complex::<R>::default();
                         for i in 0..w {
-                            acc +=
-                                projections[(row, shell.projectors[a * w + i])] * shell.weights[i];
+                            acc += projections[(row, shell.projectors[a * w + i])]
+                                * R::constant(shell.weights[i]);
                         }
                         out[s * shell.p + a] = acc;
                     }
@@ -1487,22 +1643,37 @@ impl OpticalKernel {
 
     /// Fills `forward` (`<v | w_a><w_b | c>`) and `backward` (`<c | w_a><w_b | v>`) transition rows
     /// of length `self.size` for transition `(v, c)` in spin channel `channel`.
-    pub fn transition_rows(
+    pub fn transition_rows<R: Real>(
         &self,
         channel: usize,
-        v_amp: &[Vec<C64>],
-        c_amp: &[Vec<C64>],
-        forward: &mut [C64],
-        backward: &mut [C64],
+        v_amp: &[Vec<Complex<R>>],
+        c_amp: &[Vec<Complex<R>>],
+        forward: &mut [Complex<R>],
+        backward: &mut [Complex<R>],
     ) {
-        forward.fill(C64::default());
-        backward.fill(C64::default());
+        forward.fill(Complex::<R>::default());
+        backward.fill(Complex::<R>::default());
         let spin_slot = if self.spinor { 0 } else { channel };
         for (i, shell) in self.shells.iter().enumerate() {
             let d = shell.width;
             let start = shell.offset + spin_slot * (d * d);
             let qv = &v_amp[i];
             let qc = &c_amp[i];
+            if shell.traced {
+                for a in 0..d {
+                    for b in 0..d {
+                        let idx = start + a * d + b;
+                        let (mut f, mut g) = (Complex::<R>::default(), Complex::<R>::default());
+                        for s in 0..2 {
+                            f += qv[s * d + a] * qc[s * d + b].conj();
+                            g += qc[s * d + a] * qv[s * d + b].conj();
+                        }
+                        forward[idx] = f;
+                        backward[idx] = g;
+                    }
+                }
+                continue;
+            }
             for a in 0..d {
                 for b in 0..d {
                     let idx = start + a * d + b;
@@ -1510,6 +1681,19 @@ impl OpticalKernel {
                     backward[idx] = qc[a] * qv[b].conj();
                 }
             }
+        }
+    }
+}
+
+/// Each occupation matrix made exactly Hermitian: `(n + n^H) / 2`.
+fn hermitian_part<R: Real>(out: &mut [Vec<Complex<R>>]) {
+    let half = R::constant(0.5);
+    for matrix in out {
+        let p = (matrix.len() as f64).sqrt().round() as usize;
+        let raw = matrix.clone();
+        for (i, to) in matrix.iter_mut().enumerate() {
+            let sum = raw[i] + raw[(i % p) * p + i / p].conj();
+            *to = Complex::new(half * sum.re, half * sum.im);
         }
     }
 }

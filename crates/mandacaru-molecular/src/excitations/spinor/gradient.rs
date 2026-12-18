@@ -46,7 +46,7 @@
 //! [`NoncollinearKernel::second_change`]: mandacaru_models::xc_kernel::NoncollinearKernel::second_change
 //!
 //! Atomic units: Hartree and Hartree per Bohr.
-use super::{density, invalid, project, Spinor, Spinors};
+use super::{combine_channels, density, invalid, project, SphereChannels, Spinor, Spinors};
 use crate::real::MolecularReal;
 use crate::{
     excitations::gradient::frozen_contraction, excitations::gradient::z_vector,
@@ -243,6 +243,7 @@ fn fixed<R: MolecularReal>(
     x: &Matrix<R>,
     w: Option<&Matrix<R>>,
     potentials: Option<&spinor_dft::ChannelPotentials<R>>,
+    sphere: Option<&SphereChannels<R>>,
 ) -> Result<Vec<R>> {
     let integrals = op.integrals;
     let ctx = &integrals.context;
@@ -301,7 +302,8 @@ fn fixed<R: MolecularReal>(
         .corrections
         .as_ref()
         .is_some_and(|c| c.hubbard.is_some());
-    if op.spin_orbit || hubbard {
+    let spheres = op.has_spheres();
+    if op.spin_orbit || hubbard || spheres {
         let ao = l.nrows();
         let li = l.map(|y| Complex::new(y, R::ZERO));
         let mut lift = Matrix::<R>::zeros(2 * ao, 2 * m);
@@ -311,6 +313,26 @@ fn fixed<R: MolecularReal>(
         if op.spin_orbit {
             let so = setup.spin_orbit_gradient(ctx, integrals.geometry.positions(), &x_ao)?;
             for (t, &g) in out.iter_mut().zip(so.iter().flatten()) {
+                *t += g;
+            }
+        }
+        // The spheres' remainders at the fixed raw-AO density with their operators: those of `x`
+        // itself, or the shifted density's the caller gives (`x` is then a direction of it).
+        if spheres {
+            let own;
+            let operators = match sphere {
+                Some(operators) => operators,
+                None => {
+                    own = op
+                        .sphere_operators_at(x)?
+                        .ok_or_else(|| invalid("missing sphere operators"))?;
+                    &own
+                }
+            };
+            let force = crate::paw::gradient::sphere_spinor_operator_force(
+                setup, integrals, &x_ao, operators,
+            )?;
+            for (t, &g) in out.iter_mut().zip(&force) {
                 *t += g;
             }
         }
@@ -378,8 +400,26 @@ pub(crate) fn ks_orbital_gradient<R: MolecularReal>(
         };
         Ok(spinor_dft::ChannelPotentials { v, meta })
     };
-    let plus = fixed(op, &(d0 + relaxed), None, Some(&combine(R::ONE)?))?;
-    let minus = fixed(op, &(d0 - relaxed), None, Some(&combine(-R::ONE)?))?;
+    let ops = match (op.sphere_value()?, op.sphere_direction(relaxed, false)?) {
+        (Some(o0), Some((first, _))) => {
+            Some([R::ONE, -R::ONE].map(|sign| combine_channels(&[(R::ONE, &o0), (sign, &first)])))
+        }
+        _ => None,
+    };
+    let plus = fixed(
+        op,
+        &(d0 + relaxed),
+        None,
+        Some(&combine(R::ONE)?),
+        ops.as_ref().map(|o| &o[0]),
+    )?;
+    let minus = fixed(
+        op,
+        &(d0 - relaxed),
+        None,
+        Some(&combine(-R::ONE)?),
+        ops.as_ref().map(|o| &o[1]),
+    )?;
     let mut total: Vec<R> = plus
         .iter()
         .zip(&minus)
@@ -580,33 +620,68 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                     };
                     Ok(spinor_dft::ChannelPotentials { v, meta })
                 };
+                let o0 = op.sphere_value()?;
+                let along = op.sphere_direction(&relaxed, false)?;
+                let shifted_ops = |first: Option<&SphereChannels<R>>,
+                                   sign: R,
+                                   second: Option<&SphereChannels<R>>| {
+                    match (&o0, first) {
+                        (Some(o0), Some(first)) => {
+                            let mut terms = vec![(R::ONE, o0), (sign, first)];
+                            terms.extend(second.map(|s| (R::ONE, s)));
+                            Some(combine_channels(&terms))
+                        }
+                        _ => None,
+                    }
+                };
+                let (o_plus, o_minus) = (
+                    shifted_ops(along.as_ref().map(|a| &a.0), R::ONE, None),
+                    shifted_ops(along.as_ref().map(|a| &a.0), -R::ONE, None),
+                );
                 let plus = fixed(
                     &op,
                     &shifted(&relaxed, 1.),
                     None,
                     Some(&combine(&[(1., &dv_delta), (1., &dv_z)])?),
+                    o_plus.as_ref(),
                 )?;
                 let minus = fixed(
                     &op,
                     &shifted(&relaxed, -1.),
                     None,
                     Some(&combine(&[(-1., &dv_delta), (-1., &dv_z)])?),
+                    o_minus.as_ref(),
                 )?;
-                let middle = fixed(&op, &d, None, Some(&potentials))?;
+                let middle = fixed(&op, &d, None, Some(&potentials), o0.as_ref())?;
                 let size = middle.len();
                 let mut transition = vec![R::ZERO; size];
                 for (j, t) in directions.iter().enumerate() {
+                    let across = op.sphere_direction(t, true)?;
+                    let (o_up, o_down) = (
+                        shifted_ops(
+                            across.as_ref().map(|a| &a.0),
+                            R::ONE,
+                            across.as_ref().map(|a| &a.1),
+                        ),
+                        shifted_ops(
+                            across.as_ref().map(|a| &a.0),
+                            -R::ONE,
+                            across.as_ref().map(|a| &a.1),
+                        ),
+                    );
                     let up = fixed(
                         &op,
                         &shifted(t, 1.),
                         None,
                         Some(&combine(&[(1., &first[j]), (1., &second[j])])?),
+                        o_up.as_ref(),
                     )?;
                     let down = fixed(
                         &op,
                         &shifted(t, -1.),
                         None,
                         Some(&combine(&[(-1., &first[j]), (1., &second[j])])?),
+                        o_down.as_ref(),
                     )?;
                     for k in 0..size {
                         transition[k] += R::constant(0.25)
@@ -618,9 +693,9 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                         }
                     }
                 }
-                let weighted = fixed(&op, &d, Some(&w), Some(&potentials))?;
+                let weighted = fixed(&op, &d, Some(&w), Some(&potentials), o0.as_ref())?;
                 let ground_w = &d * (&evaluation.fock + evaluation.fock.adjoint()) * &d * half;
-                let seam_total = fixed(&op, &d, Some(&ground_w), Some(&potentials))?;
+                let seam_total = fixed(&op, &d, Some(&ground_w), Some(&potentials), o0.as_ref())?;
                 let extra = if let Some((omega, fraction)) =
                     mandacaru_models::functional(name)?.screened_exchange
                 {
@@ -654,22 +729,22 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                 };
                 (plus, minus, middle, transition, weighted, seam_total, extra)
             } else {
-                let plus = fixed(&op, &shifted(&relaxed, 1.), None, None)?;
-                let minus = fixed(&op, &shifted(&relaxed, -1.), None, None)?;
-                let middle = fixed(&op, &d, None, None)?;
+                let plus = fixed(&op, &shifted(&relaxed, 1.), None, None, None)?;
+                let minus = fixed(&op, &shifted(&relaxed, -1.), None, None, None)?;
+                let middle = fixed(&op, &d, None, None, None)?;
                 let size = middle.len();
                 let mut transition = vec![R::ZERO; size];
                 for t in &directions {
-                    let up = fixed(&op, &shifted(t, 1.), None, None)?;
-                    let down = fixed(&op, &shifted(t, -1.), None, None)?;
+                    let up = fixed(&op, &shifted(t, 1.), None, None, None)?;
+                    let down = fixed(&op, &shifted(t, -1.), None, None, None)?;
                     for k in 0..size {
                         transition[k] += R::constant(0.25)
                             * (up[k] + down[k] - R::constant(2.) * middle[k]);
                     }
                 }
-                let weighted = fixed(&op, &d, Some(&w), None)?;
+                let weighted = fixed(&op, &d, Some(&w), None, None)?;
                 let ground_w = &d * &fock * &d;
-                let mut seam_total = fixed(&op, &d, Some(&ground_w), None)?;
+                let mut seam_total = fixed(&op, &d, Some(&ground_w), None, None)?;
                 let ground_x = coupled_exchange_gradient(integrals, m, &co, None, 0., 1.)?;
                 for (t, &g) in seam_total.iter_mut().zip(&ground_x) {
                     *t += g;

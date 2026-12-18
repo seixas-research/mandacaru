@@ -1,6 +1,6 @@
 //! The validation entry of a PAW-LCAO / UPAW-LCAO dataset file: every per-file gate of the
 //! regeneration plan (G1-G11, G13 and G14; G12 is a crystal calculation, and G15, the geometry
-//! gate, a scan the caller runs) evaluated on one record and
+//! gate, and G16, the confined-atom energy, runs the caller makes) evaluated on one record and
 //! returned as a [`GateReport`] with each row's value, threshold and status.
 //!
 //! The generator calls [`validate`] on the file it has read back, before it moves the file into
@@ -19,11 +19,19 @@
 //! - [`spin_orbit`]: G13, through the engine's spin-orbit operator.
 //! - [`geometry`]: G15, a bond or a lattice constant of a scan the caller runs with the engine, a
 //!   finding and never a refusal.
+//! - [`transfer`]: T0, the excitation and ionization energies of the frozen-core PAW atom by radial
+//!   self-consistent field against the all-electron atom, on request ([`Options::transfer`]).
+//! - [`confinement`]: G16, the energy of the isolated atom in a basis against the record's
+//!   reference valence energy, computed by the caller with the engine, a finding and never a
+//!   refusal.
 pub mod atom_gates;
+pub mod confinement;
 pub mod geometry;
+pub mod nonspherical;
 pub mod record_gates;
 pub mod report;
 pub mod spin_orbit;
+pub mod transfer;
 
 pub use atom_gates::Measured;
 pub use report::{GateReport, Relation, Row, Status, GATES};
@@ -59,6 +67,11 @@ pub struct Options<'a> {
     /// G13: the engine's isolated-atom SCF (`periodic::atom_scf::levels`). Without it a
     /// spin-orbit dataset's G13 row is unevaluated, which refuses the file.
     pub atom_solver: Option<crate::atom_scf::AtomSolver>,
+    /// T0 (G-transfer): excitation and ionization energies of the radial PAW atom against the
+    /// all-electron atom ([`transfer`]). It solves the all-electron atom a few times and takes
+    /// seconds to a minute, so it is off unless asked for; a refusal here is a transferability
+    /// failure of the file, as a gate like the others.
+    pub transfer: bool,
 }
 
 /// Every per-file gate of `dataset`.
@@ -116,6 +129,9 @@ pub fn validate(ctx: &Context, dataset: &PawDataset, options: &Options<'_>) -> R
     rows.push(record_gates::transferability());
     rows.push(record_gates::grid_uniformity(dataset));
     rows.extend(record_gates::ionic_tail(dataset));
+    if options.transfer {
+        rows.extend(transfer::rows(ctx, dataset)?);
+    }
     rows.extend(spin_orbit::rows(
         ctx,
         dataset,

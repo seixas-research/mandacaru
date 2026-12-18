@@ -178,40 +178,37 @@ fn fock_gate(names: &[&str]) {
                 let at = spinor_response(&base, &d, name, None).unwrap();
                 let h = 1e-5;
                 let mut worst = 0f64;
-                let directions: Vec<(String, Matrix)> =
-                    std::iter::once(("combined".to_string(), direction.clone()))
-                        .chain((0..4).map(|a| {
-                            (
-                                format!("channel {a}"),
-                                pauli(m, a, &direction.map(|z| C64::new(z.re, 0.))),
-                            )
-                        }))
-                        .collect();
-                for (which, single) in &directions {
-                    let energy = |e: f64| {
-                        spinor_response(&base, &(&d + single * C64::new(e, 0.)), name, None)
-                            .unwrap()
-                            .energy
-                    };
-                    let fd = (energy(h) - energy(-h)) / (2. * h);
-                    let analytic = (&at.fock * single).trace().re;
-                    let diff = (fd - analytic).abs();
-                    println!("{label} {name} {which}: fd {fd:+.10e}, analytic {analytic:+.10e}, diff {diff:.2e}");
-                    worst = worst.max(diff / (1. + analytic.abs()));
-                    // The step scan of a hybrid's combined direction (printed): a miss that falls as
-                    // `h^2` is the central difference's truncation, one that does not is the
-                    // Fock's.
-                    if name == "hse06" && which == "combined" {
-                        let scan: Vec<String> = [h / 2., h / 4., 2. * h]
-                            .iter()
-                            .map(|&step| {
-                                let fd = (energy(step) - energy(-step)) / (2. * step);
-                                format!("h {step:.1e}: {:+.2e}", fd - analytic)
-                            })
-                            .collect();
-                        println!(
-                            "{label} {name} combined direction, fd - analytic by step: {scan:?}"
-                        );
+                // The combined direction (every Pauli channel at once, a generic Hermitian change)
+                // tests the Fock in all four channels; the channels one by one are run only to
+                // locate a miss of it.
+                let combined = [("combined".to_string(), direction.clone())];
+                let channels: Vec<(String, Matrix)> = (0..4)
+                    .map(|a| {
+                        (
+                            format!("channel {a}"),
+                            pauli(m, a, &direction.map(|z| C64::new(z.re, 0.))),
+                        )
+                    })
+                    .collect();
+                let mut runs: Vec<&[(String, Matrix)]> = vec![&combined];
+                let mut passes = 0;
+                while passes < runs.len() {
+                    let directions = runs[passes];
+                    passes += 1;
+                    for (which, single) in directions {
+                        let energy = |e: f64| {
+                            spinor_response(&base, &(&d + single * C64::new(e, 0.)), name, None)
+                                .unwrap()
+                                .energy
+                        };
+                        let fd = (energy(h) - energy(-h)) / (2. * h);
+                        let analytic = (&at.fock * single).trace().re;
+                        let diff = (fd - analytic).abs();
+                        println!("{label} {name} {which}: fd {fd:+.10e}, analytic {analytic:+.10e}, diff {diff:.2e}");
+                        worst = worst.max(diff / (1. + analytic.abs()));
+                    }
+                    if worst >= 1e-7 && runs.len() == 1 {
+                        runs.push(&channels);
                     }
                 }
                 assert!(worst < 1e-7, "{label} {name}: {worst:.3e}");

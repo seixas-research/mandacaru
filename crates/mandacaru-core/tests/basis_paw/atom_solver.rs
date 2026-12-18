@@ -25,7 +25,6 @@ fn model(functional: &str, relativity: Treatment) -> AtomModel {
     AtomModel {
         functional: functional.to_string(),
         relativity,
-        polish: 12,
         j_shares: configuration::JShares::LowerFirst,
     }
 }
@@ -326,6 +325,7 @@ fn a_hydrogenic_bound_state_agrees_with_the_tridiagonal_level() {
             numerov::DEFAULT_WINDOW,
             Treatment::None,
             None,
+            None,
         )
         .unwrap()
         .expect("the shoot brackets a hydrogenic level");
@@ -349,7 +349,7 @@ fn unsupported_requests_raise_instead_of_choosing_another_calculation() {
         &ctx,
         2,
         &opts,
-        &model("r2scan", Treatment::None),
+        &model("r2scan", Treatment::Dirac),
         None,
         None
     )

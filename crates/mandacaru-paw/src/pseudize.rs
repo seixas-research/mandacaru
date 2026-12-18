@@ -22,10 +22,13 @@ use nalgebra::{DMatrix as M, DVector as V};
 
 /// The radial equation the all-electron waves obey.
 #[derive(Clone, Copy, Debug)]
-pub struct Equation {
+pub struct Equation<'a> {
     pub treatment: Treatment,
     pub kappa: Option<i32>,
     pub z: f64,
+    /// The atom's own potential at the nodes of its mapped grid (`Atom::mapped_screening`):
+    /// the relativistic waves are states of the operator the atom was solved with.
+    pub screening: Option<&'a [f64]>,
 }
 
 fn nearest(r: &[f64], radius: f64) -> usize {
@@ -71,7 +74,7 @@ pub fn matching_targets(
     l: usize,
     energy: f64,
     r_cut: f64,
-    eq: &Equation,
+    eq: &Equation<'_>,
 ) -> Result<[f64; 4]> {
     let n = r.len();
     if n < 5 || u.len() != n || v.len() != n {
@@ -160,7 +163,7 @@ pub fn norm_targets(
     energies: &[f64],
     r_cut: f64,
     v: &[f64],
-    eq: &Equation,
+    eq: &Equation<'_>,
 ) -> Result<M<f64>> {
     let count = energies.len();
     let r_in = inner_grid(r_cut);
@@ -204,7 +207,7 @@ pub fn scattering_reference(
     v: &[f64],
     l: usize,
     energy: f64,
-    equation: &Equation,
+    equation: &Equation<'_>,
     radius: f64,
 ) -> Result<Vec<f64>> {
     let u = scattering_wave(
@@ -216,6 +219,7 @@ pub fn scattering_reference(
         equation.z,
         equation.treatment,
         equation.kappa,
+        equation.screening,
     )?;
     let inside = r.partition_point(|x| *x <= radius);
     let norm = (1..inside)
@@ -238,7 +242,7 @@ pub fn bound_reference(
     v: &[f64],
     l: usize,
     guess: f64,
-    equation: &Equation,
+    equation: &Equation<'_>,
     window: Option<f64>,
 ) -> Result<(Vec<f64>, f64)> {
     let (u, energy) = bound_state(
@@ -251,6 +255,7 @@ pub fn bound_reference(
         window.unwrap_or(DEFAULT_WINDOW),
         equation.treatment,
         equation.kappa,
+        equation.screening,
     )?
     .ok_or_else(|| {
         invalid(format!(
@@ -280,7 +285,7 @@ pub struct PseudoInput<'a> {
     pub q_cut: f64,
     pub n_bessel: usize,
     pub norm: NormCondition,
-    pub equation: Equation,
+    pub equation: Equation<'a>,
 }
 
 pub struct PseudoWaves {
@@ -423,7 +428,8 @@ pub fn optimize(ctx: &Context, input: &PseudoInput<'_>) -> Result<PseudoWaves> {
                     &b,
                     &gram_matrix,
                     factor * targets[(i, i)],
-                )?
+                )
+                .map_err(|e| invalid(format!("{e} (l={l}, reference {i})")))?
             }
             _ => unreachable!(),
         };

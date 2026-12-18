@@ -73,6 +73,7 @@ fn signed_paw_corrections_stay_separate_from_positive_coulomb_cholesky() {
             core_refusal: None,
             hybrid_core_supported: true,
             hubbard: None,
+            spheres: None,
             projections: None,
             electrostatic: None,
             ionic: None,

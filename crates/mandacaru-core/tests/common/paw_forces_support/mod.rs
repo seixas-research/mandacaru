@@ -285,6 +285,18 @@ pub fn term_energies(
         }
     }
     terms.insert("pairs_coulomb", coulomb);
+    // The spheres' exact Hartree and xc remainders at the fixed density, in the displaced
+    // orthonormal frame (`d = S^{-1/2} D S^{-1/2}`).
+    if let (Some(name), false) = (state.functional.as_deref(), hf) {
+        let density: Vec<DMatrix<C64>> = ao
+            .density
+            .iter()
+            .map(|d| (&half_overlap * d * half_overlap.transpose()).map(|v| C64::new(v, 0.)))
+            .collect();
+        if let Some((hartree, xc)) = x.sphere_remainders(name, &density).unwrap() {
+            terms.insert("sphere_remainders", hartree + xc);
+        }
+    }
     // Exact exchange of the grid pair densities of the fixed orbitals under a
     // Poisson kernel: `sum_ij (ij|ij)` over the ordered pairs of one spin.
     let mut orbitals: Vec<(usize, Vec<f64>)> = Vec::new();
@@ -337,7 +349,7 @@ pub fn term_energies(
             .paw_setup
             .as_ref()
             .unwrap()
-            .screened_exchange(x, omega)
+            .screened_exchange(x, omega, fraction)
             .unwrap();
         let mut screened_pairs = 0.;
         for (weight, factor) in screened.pairs.iter() {
@@ -432,7 +444,7 @@ pub fn floor(term: &str) -> f64 {
         "exchange" | "pulay_grid" | "pulay_projector" => 1e-10,
         "nuclear" | "projector_potential" => 1e-10,
         "pairs_exchange" => 1e-9,
-        "pairs_coulomb" => 5e-9,
+        "pairs_coulomb" | "sphere_remainders" => 5e-9,
         _ => panic!("no measured floor for {term}"),
     }
 }

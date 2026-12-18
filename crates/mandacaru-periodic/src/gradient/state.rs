@@ -8,7 +8,7 @@
 //! last diagonalization produced, re-diagonalizes with them, and keeps the new bands.
 use super::{invalid, Derivatives, Hubbard, Matrix};
 use mandacaru_communications::Ranks;
-use mandacaru_math::{Error, Real, Result};
+use mandacaru_math::{Real, Result};
 use num_complex::Complex;
 
 /// The occupied (and partly occupied) orbitals of one spin and k-point.
@@ -190,11 +190,6 @@ pub(crate) fn freeze_on<R: Real, D: Derivatives<R>>(
 ) -> Result<Frozen<D::Fields, R>> {
     let _stage = d.context().map(|c| c.stage("force state"));
     let hubbard_hook = hubbard.or_else(|| d.hubbard());
-    if !ranks.is_whole() && hubbard_hook.is_some() {
-        return Err(Error::Unsupported(
-            "the force of a DFT+U crystal does not split its k-points across ranks".into(),
-        ));
-    }
     input.check(d)?;
     // The k-independent tables, formed here by every rank together on a group, before the first
     // read of a k-point (the moments read the projections inside the ordered fold, where a rank
@@ -203,7 +198,9 @@ pub(crate) fn freeze_on<R: Real, D: Derivatives<R>>(
     let l = d.layout();
     let q = moments_on(d, ranks, input)?;
     let fields = d.fields_on(ranks, input, &q)?;
-    let hubbard = hubbard_hook.map(|h| h.operators(input)).transpose()?;
+    let hubbard = hubbard_hook
+        .map(|h| h.operators_on(ranks, input))
+        .transpose()?;
     if let Some(o) = &hubbard {
         if o.len() != l.spins || o.iter().any(|m| m.shape() != (l.p, l.p)) {
             return Err(invalid("crystal gradient: one p x p +U operator per spin"));

@@ -47,7 +47,11 @@ fn worst(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// The most the float32 Berry quantities of LiH differ from the float64 ones, measured at
-/// 2026-12-09 (string phase 6.9e-7 rad, polarization 2.2e-7 quanta, flux 1.4e-6 rad, connection 1.3e-6 Bohr): see the printed line.
+/// 2026-12-09 (string phase 6.9e-7 rad, polarization 2.2e-7 quanta, flux 1.4e-6 rad, connection
+/// 1.3e-6 Bohr): see the printed line. The exact sphere terms of the float32 raw-basis SCF are
+/// formed from the dual projections of the crystal (`projector_carry`), which keeps the SCF levels
+/// at the 1e-6 Ha of the dual basis; formed from the raw ones they moved the levels by 2.7e-5 Ha
+/// and these quantities with them (phase 2.0e-4 rad, connection 4.2e-4 Bohr).
 const PHASE: f64 = 1e-5;
 const FLUX: f64 = 1e-5;
 const CONNECTION: f64 = 1e-5;

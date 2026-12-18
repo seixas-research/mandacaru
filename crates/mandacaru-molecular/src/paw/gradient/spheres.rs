@@ -86,11 +86,6 @@ impl<R: MolecularReal> PairScratch<R> {
     }
 }
 
-/// The width of the Gaussian that splits the ionic potential in the setup.
-pub(super) fn sigma<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> f64 {
-    1.4 * integrals.grid.spacings().into_iter().fold(0., f64::max)
-}
-
 /// The force from `sum_o f_o <o| V^sr |o>`, with `V^sr` the short-range part of
 /// the local ionic potential integrated on a sphere around each atom. Moving
 /// the atom moves the sphere and its functions together; the functions of
@@ -104,7 +99,7 @@ pub(super) fn local_force<R: MolecularReal>(
     let m = integrals.m();
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
-    let sigma = sigma(integrals);
+    let sigma = setup.ion_width(&integrals.grid);
 
     let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
@@ -279,7 +274,7 @@ pub(super) fn local_pairs<R: MolecularReal>(
 ) -> Result<Vec<LocalPairs<R>>> {
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
-    let sigma = sigma(integrals);
+    let sigma = setup.ion_width(&integrals.grid);
 
     let active_of = |a: usize| {
         let species = &setup.species[setup.atoms[a]];
@@ -431,7 +426,7 @@ pub(super) fn external_force<R: MolecularReal>(
 ) -> Vec<R> {
     let positions = integrals.geometry.positions();
     let dv = R::constant(integrals.grid.index.dv());
-    let sigma = sigma(integrals);
+    let sigma = setup.ion_width(&integrals.grid);
     let mut force = (0..3 * positions.len())
         .map(|_| RunningSum::<R>::new())
         .collect::<Vec<_>>();

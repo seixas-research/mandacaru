@@ -315,6 +315,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             hf,
             frozen_unrestricted,
             exact_exchange,
+            frozen_functional.as_deref(),
         )?;
         let corrections = self
             .corrections

@@ -102,6 +102,10 @@ const EXCHANGE: Owner = Owner {
 const HUBBARD: Owner = Owner {
     prefixes: &["hubbard/"],
 };
+/// The spheres' exact Hartree and exchange-correlation remainders ([`crate::sphere_terms`]).
+const SPHERES: Owner = Owner {
+    prefixes: &["sphere_remainders/"],
+};
 
 /// The named pieces of the force, term by term: every shared piece claimed by its term, the
 /// ion-ion term last.
@@ -109,8 +113,9 @@ pub(super) fn run<R: MolecularReal>(
     system: &Forces<R>,
     shared: Vec<(&'static str, Vec<R>)>,
 ) -> Result<Vec<(&'static str, Vec<R>)>> {
-    let terms: [&dyn DerivativeTerm<Forces<R>>; 6] =
-        [&ONE_BODY, &HARTREE, &XC, &EXCHANGE, &HUBBARD, &Ions];
+    let terms: [&dyn DerivativeTerm<Forces<R>>; 7] = [
+        &ONE_BODY, &HARTREE, &XC, &EXCHANGE, &HUBBARD, &SPHERES, &Ions,
+    ];
     let claims = Claims {
         nuclear: shared
             .into_iter()

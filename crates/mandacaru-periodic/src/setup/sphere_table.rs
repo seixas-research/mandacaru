@@ -30,8 +30,8 @@ use super::{
 use crate::invalid;
 use mandacaru_communications::Ranks;
 use mandacaru_math::{
-    gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, gemm::SHARED_MATRIX_UNIT, kernels,
-    kernels::ShellPoints, product, Buffer, Context, Error, Level, Real, Result,
+    archive::Archive, gemm::multiply, gemm::MatrixMut, gemm::MatrixRef, gemm::SHARED_MATRIX_UNIT,
+    kernels, kernels::ShellPoints, product, Buffer, Context, Error, Level, Real, Result,
 };
 use mandacaru_paw::local_split::short_range_potential;
 use nalgebra::{DMatrix, Matrix3};
@@ -43,6 +43,12 @@ use std::{
 
 /// Chunks of the rule per lane in one window of the table's formation.
 const WINDOW_CHUNKS: usize = 8;
+
+/// What the products of a window may take beyond one chunk per lane: a table of a few hundred
+/// image functions forms [`WINDOW_CHUNKS`] chunks per lane at once (their cost differs widely),
+/// a larger one, whose chunk products are `16 * axes` bytes per `count^2` entries, forms one per
+/// lane.
+const WINDOW_BYTES: usize = 256 << 20;
 
 /// The real and imaginary planes of `bra^+ ket` (`active x active`) for the derivative samples
 /// `slope` (`(function, point)` rows) of the `active` image functions on a chunk of `n` points,
@@ -103,60 +109,80 @@ fn axis_products(
     Ok(planes)
 }
 
-/// The real and imaginary planes of the three axes' pair sums, `count x count` column-major.
-type Sums = [[Buffer<f64>; 2]; 3];
-
-/// The real and imaginary planes of the three axes' `bra^+ ket` of one chunk of the rule, on the
-/// chunk's `active` image functions (`active x active`, column-major).
+/// The real and imaginary planes of `bra^+ ket` of one chunk of the rule for each axis of a group
+/// of axes, on the chunk's `active` image functions (`active x active`, column-major).
 struct Chunk {
     active: Vec<usize>,
-    products: [[Buffer<f64>; 2]; 3],
+    products: Vec<[Buffer<f64>; 2]>,
 }
 
 impl Chunk {
-    /// The numbers of [`Chunk::pack`]: the count of active functions, the functions and the six
-    /// planes.
+    /// The numbers of [`Chunk::pack`]: the count of active functions, the functions and the two
+    /// planes of each axis.
     fn numbers(&self) -> usize {
         let live = self.active.len();
-        1 + live + 6 * live * live
+        1 + live + 2 * live * live * self.products.len()
     }
 
-    fn add_to(&self, sums: &mut Sums, count: usize) {
-        let planes = std::array::from_fn(|axis| {
-            std::array::from_fn(|plane| self.products[axis][plane].as_slice())
-        });
-        add_planes(sums, count, &self.active, &planes);
+    /// Adds the products of each axis to the rows `rows` of its table.
+    fn add_to(&self, tables: &mut [Buffer<Complex64>], count: usize, rows: &Range<usize>) {
+        for (table, planes) in tables.iter_mut().zip(&self.products) {
+            add_planes(
+                table.as_mut_slice(),
+                (count, rows),
+                &self.active,
+                [planes[0].as_slice(), planes[1].as_slice()],
+            );
+        }
     }
 
-    /// Appends the chunk as numbers: `live`, the active functions, then the planes of axis 0, 1
-    /// and 2 (real, imaginary). The values are copied as they are, so the sum over the unpacked
-    /// chunk has the bits of the sum over this one.
+    /// Appends the chunk as numbers: `live`, the active functions, then the real and the
+    /// imaginary plane of each axis. The values are copied as they are, so the sum over the
+    /// unpacked chunk has the bits of the sum over this one.
     fn pack(&self, out: &mut Vec<f64>) {
         out.push(self.active.len() as f64);
         out.extend(self.active.iter().map(|&i| i as f64));
-        for plane in self.products.iter().flatten() {
-            out.extend_from_slice(plane.as_slice());
-        }
-    }
-}
-
-/// `sums += planes` over the active functions: the entry `(i, j)` of a plane takes the entry
-/// `(ci, cj)` of the chunk's.
-fn add_planes(sums: &mut Sums, count: usize, active: &[usize], planes: &[[&[f64]; 2]; 3]) {
-    let live = active.len();
-    for (axis, from) in planes.iter().enumerate() {
-        for (plane, values) in sums[axis].iter_mut().zip(from) {
-            for (cj, &j) in active.iter().enumerate() {
-                for (ci, &i) in active.iter().enumerate() {
-                    plane.as_mut_slice()[i + j * count] += values[ci + cj * live];
-                }
+        for planes in &self.products {
+            for plane in planes {
+                out.extend_from_slice(plane.as_slice());
             }
         }
     }
 }
 
-/// Adds the chunks [`Chunk::pack`] wrote into `stream`, in the order they were packed.
-fn add_packed(sums: &mut Sums, count: usize, stream: &[f64]) -> Result<()> {
+/// `table += planes` over the active functions: the entry `(i, j)` of the table (`count` columns,
+/// row-major, holding the rows `rows` of the complex pair sums of one axis, accumulated in place)
+/// takes the entry `(ci, cj)` of the chunk's planes (column-major `live x live`). Every entry takes
+/// one addition of each of its real and imaginary parts per chunk, in chunk order, from zero; a
+/// row outside `rows` is another tile's.
+fn add_planes(
+    table: &mut [Complex64],
+    (count, rows): (usize, &Range<usize>),
+    active: &[usize],
+    planes: [&[f64]; 2],
+) {
+    let live = active.len();
+    let [real, imaginary] = planes;
+    for (ci, &i) in active.iter().enumerate() {
+        if !rows.contains(&i) {
+            continue;
+        }
+        let row = &mut table[(i - rows.start) * count..(i - rows.start + 1) * count];
+        for (cj, &j) in active.iter().enumerate() {
+            let at = ci + cj * live;
+            row[j].re += real[at];
+            row[j].im += imaginary[at];
+        }
+    }
+}
+
+/// Adds the chunks [`Chunk::pack`] wrote into `stream`, in the order they were packed, to the
+/// tables of the group's axes.
+fn add_packed(
+    tables: &mut [Buffer<Complex64>],
+    (count, rows): (usize, &Range<usize>),
+    stream: &[f64],
+) -> Result<()> {
     let torn = || invalid("a rank's chunk products ended inside a chunk");
     let mut rest = stream;
     while let Some((&live, tail)) = rest.split_first() {
@@ -169,15 +195,59 @@ fn add_packed(sums: &mut Sums, count: usize, stream: &[f64]) -> Result<()> {
             ));
         }
         let square = live * live;
-        let (planes, tail) = tail.split_at_checked(6 * square).ok_or_else(torn)?;
-        let planes: [[&[f64]; 2]; 3] = std::array::from_fn(|axis| {
-            std::array::from_fn(|plane| &planes[(2 * axis + plane) * square..][..square])
-        });
-        add_planes(sums, count, &active, &planes);
+        let (planes, tail) = tail
+            .split_at_checked(2 * square * tables.len())
+            .ok_or_else(torn)?;
+        for (table, planes) in tables.iter_mut().zip(planes.chunks(2 * square)) {
+            add_planes(
+                table.as_mut_slice(),
+                (count, rows),
+                &active,
+                [&planes[..square], &planes[square..]],
+            );
+        }
         rest = tail;
     }
     Ok(())
 }
+
+/// The pair sums `P^a` of one axis, `count x count` row-major: in memory, or, when the context
+/// offloads an array of that size ([`Context::offloads`]), in a scratch file that the contractions
+/// read a block of rows at a time. Where they live changes no number: the same entries are read in
+/// the same order.
+enum Rows {
+    Memory(Buffer<Complex64>),
+    Disk(Archive<Complex64>),
+}
+
+impl Rows {
+    /// The table as it is kept: a table the context offloads is written to its scratch folder and
+    /// leaves memory.
+    fn keep(ctx: &Context, table: Buffer<Complex64>) -> Result<Self> {
+        let bytes = std::mem::size_of_val(table.as_slice());
+        if !ctx.offloads(bytes) {
+            return Ok(Self::Memory(table));
+        }
+        let archive = Archive::<Complex64>::create_empty(ctx, table.as_slice().len())?;
+        archive.write_range(0, table.as_slice())?;
+        archive.finish()?;
+        Ok(Self::Disk(archive))
+    }
+
+    fn set_reclaimable(&mut self, on: bool) -> usize {
+        match self {
+            Self::Memory(table) => table.set_reclaimable(on),
+            Self::Disk(_) => 0,
+        }
+    }
+}
+
+/// The bytes of the rows a contraction reads at a time from a table on disk.
+const ROW_BLOCK_BYTES: usize = 32 << 20;
+
+/// The bytes of a table's rows that memory holds while the table is summed, when the three axes
+/// are not summed together: a table of more takes one pass over the rule per tile of its rows.
+const TILE_BYTES: usize = 512 << 20;
 
 /// One atom's short-range sphere, image resolved.
 pub struct SphereTable {
@@ -186,8 +256,11 @@ pub struct SphereTable {
     shift: Vec<[f64; 3]>,
     /// `Delta = c_mu + T - R_A` of each image function.
     lever: Vec<[f64; 3]>,
-    /// `P^a`, `N x N` row-major.
-    pairs: [Buffer<Complex64>; 3],
+    /// `P^a`, `N x N` row-major, per axis.
+    pairs: [Rows; 3],
+    /// The context the table was formed in: the block of rows a contraction reads from disk is
+    /// reserved from its budget.
+    context: Context,
 }
 
 impl SphereTable {
@@ -258,23 +331,15 @@ impl SphereTable {
         }
         let count = function.len();
         let zero = |ctx: &Context| ctx.allocate::<Complex64>(product(&[count, count])?);
-        let mut pairs = [zero(ctx)?, zero(ctx)?, zero(ctx)?];
         if count == 0 {
             return Ok(Self {
                 function,
                 shift,
                 lever,
-                pairs,
+                pairs: [zero(ctx)?, zero(ctx)?, zero(ctx)?].map(Rows::Memory),
+                context: ctx.clone(),
             });
         }
-        // Real and imaginary planes of `P^a`, column-major, accumulated by the real products.
-        let planes = || -> Result<[Buffer<f64>; 2]> {
-            Ok([
-                ctx.allocate::<f64>(product(&[count, count])?)?,
-                ctx.allocate::<f64>(product(&[count, count])?)?,
-            ])
-        };
-        let mut sums = [planes()?, planes()?, planes()?];
         // The four `N x n` arrays (value and three derivatives) of a chunk take `BLOCK_BYTES`.
         let chunk = (crate::BLOCK_BYTES / (4 * count * 16)).clamp(64, CHUNK_POINTS);
         // The lanes of a window take turns at the products when the platform's matrix unit is
@@ -283,7 +348,7 @@ impl SphereTable {
         // One chunk of the rule, formed whole and independently of every other: the sums over the
         // chunks are added afterwards in chunk order, so the table does not depend on which worker
         // formed which chunk.
-        let form = |range: Range<usize>| -> Result<Option<Chunk>> {
+        let form = |range: Range<usize>, axes: &[usize]| -> Result<Option<Chunk>> {
             let points = rule.points(range.clone());
             let n = range.len();
             let w = &weights[range];
@@ -352,18 +417,41 @@ impl SphereTable {
                 ctx.allocate::<f64>(product(&[live, n])?)?,
                 ctx.allocate::<f64>(product(&[live, n])?)?,
             ];
-            let products = [
-                axis_products(ctx, &unit, phi[1].as_slice(), &ket, &active, n, &mut bra)?,
-                axis_products(ctx, &unit, phi[2].as_slice(), &ket, &active, n, &mut bra)?,
-                axis_products(ctx, &unit, phi[3].as_slice(), &ket, &active, n, &mut bra)?,
-            ];
+            let products = axes
+                .iter()
+                .map(|&axis| {
+                    axis_products(
+                        ctx,
+                        &unit,
+                        phi[1 + axis].as_slice(),
+                        &ket,
+                        &active,
+                        n,
+                        &mut bra,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
             Ok(Some(Chunk { active, products }))
         };
         let ranges: Vec<Range<usize>> = rule.chunks(chunk).collect();
+        // The axes formed in one pass over the rule. The three tables are summed together (the
+        // samples of a chunk, most of the work, are formed once) unless they are bulk arrays that
+        // the context offloads and together take sixteen offload thresholds or a quarter of its
+        // memory limit: then one axis per pass, which holds a third of the tables and forms the
+        // samples again for each.
+        let table_bytes = product(&[count, count, 16])?;
+        let three_bytes = table_bytes.saturating_mul(3);
+        let bulk = three_bytes >= ctx.offload_threshold().saturating_mul(16)
+            || three_bytes > ctx.memory_limit() / 4;
+        let axes_per_pass = if ctx.offloads(table_bytes) && bulk {
+            1
+        } else {
+            3
+        };
         // The chunks of a window are formed at once, one per worker of the context, as many as the
         // free budget holds (a chunk holds the four sample arrays, the ket and its products).
         let per_chunk = product(&[count, chunk, 96])?
-            .checked_add(product(&[48, count, count])?)
+            .checked_add(product(&[16 * axes_per_pass, count, count])?)
             .ok_or(Error::Overflow)?;
         // A quarter of what is free, in the context's budget and in the machine's memory: the
         // arrays of the lanes and the products a window holds stay inside it.
@@ -373,60 +461,94 @@ impl SphereTable {
         // A window holds several chunks per lane, handed out as the lanes finish one (the chunks
         // differ widely in cost: a slab through the middle of the sphere holds the most image
         // functions), and its products are added in chunk order before the next window starts.
-        let mut window = (WINDOW_CHUNKS * lanes).min(fits).max(lanes);
+        let held = product(&[lanes, 16 * axes_per_pass, count, count])?;
+        let chunks_per_lane = (WINDOW_BYTES / held.max(1)).clamp(1, WINDOW_CHUNKS);
+        let mut window = (chunks_per_lane * lanes).min(fits).max(lanes);
         // A group forms the chunks of a window together: a rank forms its contiguous block of
         // them and every rank receives all the products of the window (a chunk's, at most a
         // table's worth), so the window of a rank is cut to what the gathered products of the
         // group may take of the free memory, and the ranks agree on it.
         let ranks_count = ranks.size();
         if ranks_count > 1 {
-            let gathered = product(&[ranks_count, 8, 6 * count * count + count + 1])?;
+            let gathered = product(&[
+                ranks_count,
+                8,
+                2 * axes_per_pass * count * count + count + 1,
+            ])?;
             window = window.min((free / gathered.max(1)).max(1));
             window = ranks.smallest(window)?;
         }
-        for tasks in ranges.chunks(window * ranks_count) {
-            let own = ranks.block(0..tasks.len());
-            let formed = ctx.map_tasks(
-                Level::Threads,
-                &mut vec![(); lanes.min(own.len()).max(1)],
-                own.len(),
-                |_, w| form(tasks[own.start + w].clone()),
-            )?;
-            if ranks.is_whole() {
-                for chunk in formed.into_iter().flatten() {
-                    chunk.add_to(&mut sums, count);
+        // One pass over the rule: the chunks formed a window at a time and their products for
+        // `axes` added, in chunk order, to the rows `rows` of the tables.
+        let pass =
+            |axes: &[usize], rows: &Range<usize>, tables: &mut [Buffer<Complex64>]| -> Result<()> {
+                for tasks in ranges.chunks(window * ranks_count) {
+                    let own = ranks.block(0..tasks.len());
+                    let formed = ctx.map_tasks(
+                        Level::Threads,
+                        &mut vec![(); lanes.min(own.len()).max(1)],
+                        own.len(),
+                        |_, w| form(tasks[own.start + w].clone(), axes),
+                    )?;
+                    if ranks.is_whole() {
+                        for chunk in formed.into_iter().flatten() {
+                            chunk.add_to(tables, count, rows);
+                        }
+                        continue;
+                    }
+                    // The products of this rank's chunks, packed, are what the others receive; the
+                    // window's products of every rank, in rank order, are in chunk order.
+                    let _packed_held =
+                        ranks.hold(formed.iter().flatten().map(Chunk::numbers).sum())?;
+                    let mut packed = Vec::new();
+                    for chunk in formed.iter().flatten() {
+                        chunk.pack(&mut packed);
+                    }
+                    drop(formed);
+                    let window_products = ranks.exchange(&packed)?;
+                    drop(packed);
+                    for part in window_products.parts() {
+                        add_packed(tables, (count, rows), part)?;
+                    }
                 }
-                continue;
+                Ok(())
+            };
+        // The products of every chunk, and their order of addition, are those of the three axes
+        // formed together, whatever the passes and the tiles.
+        let mut pairs = Vec::with_capacity(3);
+        if axes_per_pass == 3 {
+            // The three tables in memory while they are summed, then kept where the context keeps
+            // an array of their size.
+            let mut tables = (0..3).map(|_| zero(ctx)).collect::<Result<Vec<_>>>()?;
+            pass(&[0, 1, 2], &(0..count), &mut tables)?;
+            for table in tables {
+                pairs.push(Rows::keep(ctx, table)?);
             }
-            // The products of this rank's chunks, packed, are what the others receive; the
-            // window's products of every rank, in rank order, are in chunk order.
-            let _packed_held = ranks.hold(formed.iter().flatten().map(Chunk::numbers).sum())?;
-            let mut packed = Vec::new();
-            for chunk in formed.iter().flatten() {
-                chunk.pack(&mut packed);
-            }
-            drop(formed);
-            let window_products = ranks.exchange(&packed)?;
-            drop(packed);
-            for part in window_products.parts() {
-                add_packed(&mut sums, count, part)?;
+        } else {
+            // One axis at a time, and of it a tile of rows at a time: the table is written to its
+            // scratch file tile by tile, so memory holds at most a tile of it.
+            let rows_per_tile = (TILE_BYTES / product(&[count, 16])?).clamp(1, count);
+            for axis in 0..3 {
+                let archive = Archive::<Complex64>::create_empty(ctx, product(&[count, count])?)?;
+                for first in (0..count).step_by(rows_per_tile) {
+                    let rows = first..(first + rows_per_tile).min(count);
+                    let mut tile = [ctx.allocate::<Complex64>(product(&[rows.len(), count])?)?];
+                    pass(&[axis], &rows, &mut tile)?;
+                    archive.write_range(rows.start * count, tile[0].as_slice())?;
+                }
+                archive.finish()?;
+                pairs.push(Rows::Disk(archive));
             }
         }
-        for (pair, [real, imaginary]) in pairs.iter_mut().zip(&sums) {
-            for i in 0..count {
-                for j in 0..count {
-                    pair.as_mut_slice()[i * count + j] = Complex64::new(
-                        real.as_slice()[i + j * count],
-                        imaginary.as_slice()[i + j * count],
-                    );
-                }
-            }
-        }
+        let pairs: [Rows; 3] = pairs
+            .try_into()
+            .map_err(|_| invalid("a sphere table has three axes"))?;
         Ok(Self {
             function,
             shift,
             lever,
             pairs,
+            context: ctx.clone(),
         })
     }
 
@@ -440,21 +562,52 @@ impl SphereTable {
             .collect()
     }
 
+    /// The rows of axis `axis`'s table in order, as `visit(first_row, rows)` over consecutive
+    /// blocks of whole rows (`N` entries each): the whole table at once when it is in memory, a
+    /// block of at most [`ROW_BLOCK_BYTES`] at a time when it is on disk.
+    fn for_rows(&self, axis: usize, mut visit: impl FnMut(usize, &[Complex64])) -> Result<()> {
+        let n = self.function.len();
+        match &self.pairs[axis] {
+            Rows::Memory(table) => {
+                visit(0, table.as_slice());
+                Ok(())
+            }
+            Rows::Disk(archive) => {
+                let rows = (ROW_BLOCK_BYTES / (n * std::mem::size_of::<Complex64>())).clamp(1, n);
+                let mut block = self.context.allocate::<Complex64>(rows * n)?;
+                let mut first = 0;
+                while first < n {
+                    let take = rows.min(n - first);
+                    let part = &mut block.as_mut_slice()[..take * n];
+                    archive.read_range_into(first * n, part)?;
+                    visit(first, part);
+                    first += take;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// `G^a(k)[mu, nu] = -sum_{T T'} e^{-ik.T} e^{ik.T'} P^a[(mu T), (nu T')]`, `m x m` per axis.
-    pub fn gradient(&self, k: [f64; 3], functions: usize) -> [Matrix; 3] {
+    pub fn gradient(&self, k: [f64; 3], functions: usize) -> Result<[Matrix; 3]> {
         let n = self.function.len();
         let s = self.phases(k);
-        std::array::from_fn(|axis| {
-            let mut out = Matrix::zeros(functions, functions);
-            let pairs = self.pairs[axis].as_slice();
-            for i in 0..n {
-                let left = s[i].conj();
-                for j in 0..n {
-                    out[(self.function[i], self.function[j])] -= left * s[j] * pairs[i * n + j];
+        let mut out = std::array::from_fn(|_| Matrix::zeros(functions, functions));
+        if n == 0 {
+            return Ok(out);
+        }
+        for (axis, out) in out.iter_mut().enumerate() {
+            self.for_rows(axis, |first, rows| {
+                for (r, pairs) in rows.chunks(n).enumerate() {
+                    let i = first + r;
+                    let left = s[i].conj();
+                    for j in 0..n {
+                        out[(self.function[i], self.function[j])] -= left * s[j] * pairs[j];
+                    }
                 }
-            }
-            out
-        })
+            })?;
+        }
+        Ok(out)
     }
 
     /// `Re tr[H dV_E]` of this sphere for each Hermitian matrix `H` of `matrices` and each
@@ -466,7 +619,7 @@ impl SphereTable {
         k: [f64; 3],
         directions: &[[[f64; 3]; 3]],
         matrices: &[DMatrix<Complex<R>>],
-    ) -> Vec<Vec<R>> {
+    ) -> Result<Vec<Vec<R>>> {
         // The geometry (pair sums, phases, levers) is float64 and is rounded once into `R`, where
         // the contraction with the matrices runs.
         let round = |z: &Complex64| Complex::new(R::constant(z.re), R::constant(z.im));
@@ -474,27 +627,29 @@ impl SphereTable {
         let s: Vec<Complex<R>> = self.phases(k).iter().map(round).collect();
         let mut out = vec![vec![R::ZERO; directions.len()]; matrices.len()];
         if n == 0 {
-            return out;
+            return Ok(out);
         }
-        // `Y_a[i, mu'] = sum_j P^a[i, j] e^{ik.T_j} [nu_j == nu] H[nu, mu']`: the pair sums that
-        // do not depend on the direction, per matrix and axis.
-        for (m, h) in matrices.iter().enumerate() {
-            for axis in 0..3 {
-                let used = directions.iter().any(|e| e[axis].iter().any(|x| *x != 0.));
-                if !used {
-                    continue;
+        for axis in 0..3 {
+            let used = directions.iter().any(|e| e[axis].iter().any(|x| *x != 0.));
+            if !used {
+                continue;
+            }
+            // `x_H[i] = sum_j P[i, j] s_j H[nu_j, mu_i]` for every matrix: the pair sums that do
+            // not depend on the direction. The table is read once for all of them, a row at a
+            // time (rounded into `R` where it is read, never as a copy of the table).
+            let mut x = vec![vec![Complex::new(R::ZERO, R::ZERO); n]; matrices.len()];
+            self.for_rows(axis, |first, rows| {
+                for (r, pairs) in rows.chunks(n).enumerate() {
+                    let i = first + r;
+                    let column = self.function[i];
+                    for (h, x) in matrices.iter().zip(x.iter_mut()) {
+                        x[i] = (0..n)
+                            .map(|j| round(&pairs[j]) * s[j] * h[(self.function[j], column)])
+                            .sum();
+                    }
                 }
-                let pairs: Vec<Complex<R>> =
-                    self.pairs[axis].as_slice().iter().map(round).collect();
-                // `x[i] = sum_j P[i, j] s_j H[nu_j, mu_i]`.
-                let x: Vec<Complex<R>> = (0..n)
-                    .map(|i| {
-                        let column = self.function[i];
-                        (0..n)
-                            .map(|j| pairs[i * n + j] * s[j] * h[(self.function[j], column)])
-                            .sum()
-                    })
-                    .collect();
+            })?;
+            for (out, x) in out.iter_mut().zip(&x) {
                 for (d, e) in directions.iter().enumerate() {
                     let sum: Complex<R> = (0..n)
                         .map(|i| {
@@ -502,11 +657,11 @@ impl SphereTable {
                             s[i].conj() * x[i] * R::constant(c)
                         })
                         .sum();
-                    out[m][d] += R::constant(2.) * sum.re;
+                    out[d] += R::constant(2.) * sum.re;
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -565,5 +720,46 @@ impl SphereCache {
             .get()
             .map(Vec::as_slice)
             .ok_or_else(|| invalid("the sphere tables were not formed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table summed a tile of rows at a time is the table summed whole, to the bit: every entry
+    /// takes the same additions in the same chunk order, whichever tile holds its row.
+    #[test]
+    fn a_table_summed_by_tiles_of_rows_is_the_table_summed_whole() {
+        let count = 11;
+        let chunks: Vec<(Vec<usize>, Vec<f64>, Vec<f64>)> =
+            [vec![0, 2, 3, 7, 10], vec![1, 2, 3, 4, 8, 9], vec![0, 5, 6]]
+                .into_iter()
+                .enumerate()
+                .map(|(c, active)| {
+                    let square = active.len() * active.len();
+                    let value = |k: usize| ((k * 7 + c * 13) % 17) as f64 * 0.1 + 1e-9 * k as f64;
+                    let real = (0..square).map(value).collect();
+                    let imaginary = (0..square).map(|k| -value(k + 5)).collect();
+                    (active, real, imaginary)
+                })
+                .collect();
+        let sum = |rows: Range<usize>| {
+            let mut table = vec![Complex64::new(0., 0.); rows.len() * count];
+            for (active, real, imaginary) in &chunks {
+                add_planes(&mut table, (count, &rows), active, [real, imaginary]);
+            }
+            table
+        };
+        let whole = sum(0..count);
+        let mut tiled = Vec::new();
+        for first in (0..count).step_by(4) {
+            tiled.extend(sum(first..(first + 4).min(count)));
+        }
+        assert!(whole.iter().any(|v| v.re != 0.));
+        assert!(whole
+            .iter()
+            .zip(&tiled)
+            .all(|(a, b)| a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits()));
     }
 }

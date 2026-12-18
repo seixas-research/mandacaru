@@ -64,8 +64,10 @@ use super::{
     bse,
     dielectric::Kernel,
 };
-use mandacaru_math::{Error, Result, C64};
+use crate::real::PeriodicReal;
+use mandacaru_math::{Error, Real, Result, C64};
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
 use std::{collections::HashMap, f64::consts::PI};
 
 /// Why a run that switched the reduction off visits the whole mesh.
@@ -121,8 +123,8 @@ pub struct Zone {
 /// Why a run of `kernel` on `mesh` of the crystal `sampler` holds stays on the whole mesh, or
 /// `None` when the stars may reduce it (module documentation). The one eligibility rule: a sum is
 /// reduced only where every quantity it sums is moved by the operations here.
-pub fn whole_because(
-    sampler: &Sampler<'_>,
+pub fn whole_because<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     kernel: Kernel,
     reduce: bool,
@@ -146,6 +148,9 @@ pub fn whole_because(
     }
     if crystal.hubbard.as_ref().is_some_and(|h| h.is_active()) {
         return Some("the shell occupations of the DFT+U kernel are not rotated");
+    }
+    if crystal.has_sphere() {
+        return Some("the projected matrices of the sphere Hartree are not rotated");
     }
     if mandacaru_models::functional(&crystal.functional).is_ok_and(|f| f.requires_tau) {
         return Some("the momentum of a meta-GGA is not gated on a reduced mesh");
@@ -174,8 +179,8 @@ impl Zone {
 
     /// The zone of `kernel` on `mesh`: one point per star of the operations the crystal's setup
     /// kept, or the whole mesh where [`whole_because`] says so.
-    pub fn of(
-        sampler: &Sampler<'_>,
+    pub fn of<R: PeriodicReal>(
+        sampler: &Sampler<'_, R>,
         mesh: &MeshIndex,
         kernel: Kernel,
         reduce: bool,
@@ -236,7 +241,7 @@ impl Zone {
     /// vectors `B m` of the integer coordinates `body` (the rows after the head, in this order);
     /// `None` on the whole mesh. Fails with [`OPEN_SHELL`] where an operation carries a vector
     /// out of `body`.
-    pub(super) fn completion(&self, body: &[[i64; 3]]) -> Result<Option<Completion>> {
+    pub(super) fn completion<R: Real>(&self, body: &[[i64; 3]]) -> Result<Option<Completion<R>>> {
         let Some(group) = &self.group else {
             return Ok(None);
         };
@@ -261,7 +266,11 @@ impl Zone {
                         std::array::from_fn(|a| (0..3).map(|b| element.action[a][b] * m[b]).sum());
                     source[find(image)?] = x;
                     let turns: f64 = (0..3).map(|a| m[a] as f64 * element.translation[a]).sum();
-                    phase.push(C64::from_polar(1., -2. * PI * turns));
+                    let phase_of = C64::from_polar(1., -2. * PI * turns);
+                    phase.push(Complex::new(
+                        R::constant(phase_of.re),
+                        R::constant(phase_of.im),
+                    ));
                 }
                 if source.contains(&usize::MAX) {
                     return Err(invalid(
@@ -269,7 +278,7 @@ impl Zone {
                     ));
                 }
                 Ok(Rotated {
-                    head: element.rotation,
+                    head: element.rotation.map(R::constant),
                     source,
                     phase,
                 })
@@ -284,56 +293,56 @@ impl Zone {
 
 /// One operation's action on the rows of a polarizability: the head rotation, and for the
 /// local-field row `x` the row `R^-1 G_x` it reads and the phase `e^{-iG_x.t}`.
-struct Rotated {
-    head: Matrix3<f64>,
+struct Rotated<R: Real> {
+    head: Matrix3<R>,
     source: Vec<usize>,
-    phase: Vec<C64>,
+    phase: Vec<Complex<R>>,
 }
 
 /// The group average that completes a polarizability summed over a zone (module documentation).
-pub(super) struct Completion {
-    operations: Vec<Rotated>,
+pub(super) struct Completion<R: Real = f64> {
+    operations: Vec<Rotated<R>>,
     negative: Vec<usize>,
 }
 
-impl Completion {
+impl<R: Real> Completion<R> {
     /// `(1 / 2|G|) sum_o U_o [chi + T(chi)] U_o^dagger` of `chi` (the three head rows, then the
     /// local-field vectors the completion was built for).
-    pub(super) fn complete(&self, chi: &DMatrix<C64>) -> DMatrix<C64> {
+    pub(super) fn complete(&self, chi: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
         let reversed = self.reversed(chi);
-        let mut sum = DMatrix::<C64>::zeros(chi.nrows(), chi.ncols());
+        let mut sum = DMatrix::<Complex<R>>::zeros(chi.nrows(), chi.ncols());
         for operation in &self.operations {
             sum += operation.apply(chi);
             sum += operation.apply(&reversed);
         }
-        sum / C64::new(2. * self.operations.len() as f64, 0.)
+        sum / Complex::new(R::constant(2. * self.operations.len() as f64), R::ZERO)
     }
 
     /// `T(chi)_{xy} = s_x s_y chi_{-y, -x}`: the polarizability at `-k` from the one at `k`.
-    fn reversed(&self, chi: &DMatrix<C64>) -> DMatrix<C64> {
+    fn reversed(&self, chi: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
         let n = chi.nrows();
         let flip = |x: usize| if x < 3 { x } else { 3 + self.negative[x - 3] };
-        let sign = |x: usize| if x < 3 { -1. } else { 1. };
+        let sign = |x: usize| if x < 3 { -R::ONE } else { R::ONE };
         DMatrix::from_fn(n, n, |x, y| chi[(flip(y), flip(x))] * (sign(x) * sign(y)))
     }
 
     /// `(1 / |G|) sum_o R t R^T` of a real `3 x 3` tensor summed over a zone (the first moment).
-    pub(super) fn tensor(&self, t: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    pub(super) fn tensor(&self, t: [[R; 3]; 3]) -> [[R; 3]; 3] {
         let t = Matrix3::from_fn(|a, b| t[a][b]);
         let sum = self
             .operations
             .iter()
             .fold(Matrix3::zeros(), |s, o| s + o.head * t * o.head.transpose());
-        let mean = sum / self.operations.len() as f64;
+        let mean = sum / R::constant(self.operations.len() as f64);
         std::array::from_fn(|a| std::array::from_fn(|b| mean[(a, b)]))
     }
 }
 
-impl Rotated {
+impl<R: Real> Rotated<R> {
     /// `U chi U^dagger`.
-    fn apply(&self, chi: &DMatrix<C64>) -> DMatrix<C64> {
+    fn apply(&self, chi: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
         let n = chi.nrows();
-        let mut rows = DMatrix::<C64>::zeros(n, n);
+        let mut rows = DMatrix::<Complex<R>>::zeros(n, n);
         for c in 0..n {
             for a in 0..3 {
                 rows[(a, c)] = (0..3).map(|b| chi[(b, c)] * self.head[(a, b)]).sum();
@@ -342,7 +351,7 @@ impl Rotated {
                 rows[(3 + x, c)] = phase * chi[(3 + source, c)];
             }
         }
-        let mut out = DMatrix::<C64>::zeros(n, n);
+        let mut out = DMatrix::<Complex<R>>::zeros(n, n);
         for r in 0..n {
             for a in 0..3 {
                 out[(r, a)] = (0..3).map(|d| rows[(r, d)] * self.head[(a, d)]).sum();
@@ -383,7 +392,7 @@ mod tests {
     fn the_group_permutes_the_vectors_exactly_and_puts_the_phase_of_its_translation() {
         let body = [[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]];
         let zone = zone_of(vec![quarter_turn([0.25, 0., 0.])]);
-        let completion = zone.completion(&body).unwrap().unwrap();
+        let completion = zone.completion::<f64>(&body).unwrap().unwrap();
         let operation = &completion.operations[0];
         // the row of G reads the row of R^-1 G: the vector at (1, 0, 0) is the image of (0, -1, 0)
         assert_eq!(operation.source, vec![3, 0, 1, 2]);
@@ -403,7 +412,7 @@ mod tests {
         // the quarter turn keeps three of the four, the negation of one is missing
         let three = [[1, 0, 0], [0, 1, 0], [-1, 0, 0]];
         for body in [&along_x[..], &three[..]] {
-            let error = zone.completion(body).err().unwrap();
+            let error = zone.completion::<f64>(body).err().unwrap();
             assert_eq!(declining(&error), Some(OPEN_SHELL), "{body:?}");
         }
         // a failure that is not the request's is not answered by the whole mesh

@@ -72,7 +72,28 @@ pub struct Level {
     pub energy: f64,
     /// Fermi-Dirac occupation, 0 to 1 per spinor state.
     pub occupation: f64,
+    /// The share of the level on the atom's `s`, `p`, `d` and `f` orbitals (the Loewdin weights
+    /// of `periodic::fatbands`, summing to one over the orbitals of the basis; `g` and above are
+    /// not counted). It names the shell a multiplet belongs to: the engine's levels carry no
+    /// quantum numbers, and groups of the right degeneracies are not enough to pick a shell (the
+    /// `5p3/2` quartet below the `4f5/2` sextet of holmium has those of a `d` pair).
+    pub character: [f64; 4],
 }
+
+impl Level {
+    /// A level that is not known to belong to any shell: every [`Cluster::of_shell`] accepts it.
+    /// For a hand-built spectrum.
+    pub fn unlabeled(energy: f64, occupation: f64) -> Level {
+        Level {
+            energy,
+            occupation,
+            character: [1.; 4],
+        }
+    }
+}
+
+/// The share on the orbitals of an `l` a group must have to belong to the shells of that `l`.
+pub const SHELL_CHARACTER: f64 = 0.5;
 
 /// The spinor levels of the atom at Gamma.
 #[derive(Clone, Debug)]
@@ -96,6 +117,16 @@ pub struct Cluster {
     pub count: usize,
     /// Mean occupation per state.
     pub occupation: f64,
+    /// Mean [`Level::character`] of its states.
+    pub character: [f64; 4],
+}
+
+impl Cluster {
+    /// The group is a level of a shell of angular momentum `l`: at least [`SHELL_CHARACTER`] of
+    /// it sits on the atom's orbitals of that `l`.
+    pub fn of_shell(&self, l: usize) -> bool {
+        self.character.get(l).is_some_and(|&w| w >= SHELL_CHARACTER)
+    }
 }
 
 /// Degenerate groups of ascending `levels`: a level within `tolerance` (Hartree) of the first of
@@ -105,14 +136,18 @@ pub fn clusters(levels: &[Level], tolerance: f64) -> Vec<Cluster> {
     for level in levels {
         match out.last_mut() {
             Some(c) if (level.energy - c.energy).abs() < tolerance => {
-                c.occupation =
-                    (c.occupation * c.count as f64 + level.occupation) / (c.count + 1) as f64;
+                let n = c.count as f64;
+                c.occupation = (c.occupation * n + level.occupation) / (n + 1.);
+                for (mean, w) in c.character.iter_mut().zip(level.character) {
+                    *mean = (*mean * n + w) / (n + 1.);
+                }
                 c.count += 1;
             }
             _ => out.push(Cluster {
                 energy: level.energy,
                 count: 1,
                 occupation: level.occupation,
+                character: level.character,
             }),
         }
     }

@@ -158,7 +158,7 @@ def test_a_file_that_does_not_reproduce_its_dataset_is_reported_and_not_written(
 
 def test_the_build_writes_the_record_rust_generated(tmp_path, capsys):
     """Nothing crosses the Python view on the way to the file: a cored element's file carries
-    its core states (dataset format 3), which the Python view does not model."""
+    its core states and the format-4 fields (dataset format 4), which the Python view does not model."""
     from mandacaru import _native
     from mandacaru.pseudopotentials.native_context import context
 
@@ -168,9 +168,10 @@ def test_the_build_writes_the_record_rust_generated(tmp_path, capsys):
     payload, tables = _native.paw_record_read(context(), str(tmp_path / "paw-lcao" / "Li.parquet"))
     import json
     meta = json.loads(payload)
-    assert meta["version"] == 3
+    assert meta["version"] == _native.PAW_FORMAT_VERSION == 4
+    assert meta["core_hole"] == "gs"
     assert [(s["n"], s["l"]) for s in meta["core_states"]] == [(1, 0)]
-    assert "core_wave_n1_l0" in tables
+    assert "core_wave_n1_l0" in tables and "smooth_core_tau" in tables
 
 
 def test_the_report_is_of_the_file_read_back(tmp_path, capsys):

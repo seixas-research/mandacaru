@@ -32,7 +32,7 @@ use super::{
 use crate::real::PeriodicReal;
 use mandacaru_math::{storage::MatrixSource, Context, Result, SpatialGrid, C64};
 use mandacaru_paw::{
-    onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened,
+    onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened_hybrid,
     species_tables::SpeciesTables,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -138,7 +138,7 @@ impl Hybrid {
             let view = tables.view();
             let projectors = layout(&view);
             species.push(Species::new(
-                screened(ctx, &view, &projectors, omega)?,
+                screened_hybrid(ctx, &view, &projectors, omega, fraction)?,
                 &projectors,
             ));
             layouts.push(projectors);

@@ -26,11 +26,11 @@ fn rounded<R: Real>(z: C64) -> Complex<R> {
 }
 
 /// The remainder tables of every atom with projectors, built once per setup.
-pub struct Remainders {
-    atoms: Vec<(Vec<usize>, Remainder)>,
+pub struct Remainders<R: Real = f64> {
+    atoms: Vec<(Vec<usize>, Remainder<R>)>,
 }
 
-impl Remainders {
+impl<R: Real> Remainders<R> {
     pub(crate) fn new(ctx: &Context, setup: &Setup) -> Result<Self> {
         let owners = setup.projector_atoms();
         let labels = setup.projector_labels();
@@ -77,12 +77,12 @@ impl Remainders {
     }
     /// For each atom with projectors: its columns and `E_ab(Q)` at `vectors`,
     /// `[(a * m + b) * vectors.len() + v]`.
-    pub fn tables(&self, vectors: &[[f64; 3]]) -> Result<Vec<(&[usize], Vec<C64>)>> {
+    pub fn tables(&self, vectors: &[[R; 3]]) -> Result<Vec<(&[usize], Vec<Complex<R>>)>> {
         self.atoms
             .iter()
             .map(|(columns, remainder)| {
                 let m = columns.len();
-                let mut table = vec![C64::default(); m * m * vectors.len()];
+                let mut table = vec![Complex::new(R::ZERO, R::ZERO); m * m * vectors.len()];
                 remainder.transforms(vectors, &mut table)?;
                 Ok((columns.as_slice(), table))
             })
@@ -107,14 +107,17 @@ impl<'a, R: PeriodicReal> Augmentation<'a, R> {
     pub(crate) fn new(
         crystal: &'a Crystal<R>,
         setup: &'a Setup,
-        remainders: &'a Remainders,
-        vectors: &[[f64; 3]],
+        remainders: &'a Remainders<R>,
+        vectors: &[[R; 3]],
     ) -> Result<Self> {
         let channels = crystal.channels;
         let mut shape = vec![C64::default(); channels * vectors.len()];
+        // The setup's shape tables are float64 geometry: they read the wave vectors as they were
+        // rounded into `R`.
+        let wide: Vec<[f64; 3]> = vectors.iter().map(|v| v.map(|x| x.report())).collect();
         setup
             .shapes()
-            .transforms(&setup.sites(), vectors, &mut shape, vectors.len())?;
+            .transforms(&setup.sites(), &wide, &mut shape, vectors.len())?;
         let owners = setup.projector_atoms();
         let own = setup
             .sites()
@@ -128,11 +131,7 @@ impl<'a, R: PeriodicReal> Augmentation<'a, R> {
             count: vectors.len(),
             own,
             shape: shape.into_iter().map(rounded::<R>).collect(),
-            remainders: remainders
-                .tables(vectors)?
-                .into_iter()
-                .map(|(columns, table)| (columns, table.into_iter().map(rounded::<R>).collect()))
-                .collect(),
+            remainders: remainders.tables(vectors)?,
         })
     }
     /// Adds the augmentation of the pair `(a, b)` with projector overlaps `pa = <psi_a|p>` and
@@ -201,22 +200,26 @@ pub struct Engine<R: Real = f64> {
     q_phase: Vec<Complex<R>>,
     index: Vec<usize>,
     to_g: Vec<Complex<R>>,
-    pub vectors: Vec<[f64; 3]>,
+    pub vectors: Vec<[R; 3]>,
 }
 
 impl<R: Real> Engine<R> {
-    /// `g`: integer reciprocal-lattice coordinates of the cell; `q`: Cartesian.
-    pub fn new(ctx: &Context, grid: &SpatialGrid, q: [f64; 3], g: &[[i64; 3]]) -> Result<Self> {
+    /// `g`: integer reciprocal-lattice coordinates of the cell; `q`: Cartesian. The geometry of the
+    /// grid (its step and origin, the points) is read in the scalar `R`: float64 reads it as it is
+    /// and float32 rounds it once and forms the cell, the reciprocal vectors and every phase in
+    /// float32.
+    pub fn new(ctx: &Context, grid: &SpatialGrid, q: [R; 3], g: &[[i64; 3]]) -> Result<Self> {
         let shape = grid.index.shape();
         let points = grid.index.points();
-        let cell: Matrix3<f64> =
-            grid.step * Matrix3::from_diagonal(&Vector3::from(shape.map(|n| n as f64)));
-        let reciprocal = 2.
-            * PI
-            * cell
-                .try_inverse()
-                .ok_or_else(|| invalid("singular cell"))?
-                .transpose();
+        let cell: Matrix3<R> = grid.step.map(R::constant)
+            * Matrix3::from_diagonal(&Vector3::from(shape.map(|n| R::constant(n as f64))));
+        let reciprocal = cell
+            .try_inverse()
+            .ok_or_else(|| invalid("singular cell"))?
+            .transpose()
+            * (R::constant(2.) * R::constant(PI));
+        let origin = grid.origin.map(R::constant);
+        let dv = R::constant(grid.index.dv());
         let mut index = Vec::with_capacity(g.len());
         let mut to_g = Vec::with_capacity(g.len());
         let mut vectors = Vec::with_capacity(g.len());
@@ -230,20 +233,21 @@ impl<R: Real> Engine<R> {
             let wrapped: [usize; 3] =
                 std::array::from_fn(|a| v[a].rem_euclid(shape[a] as i64) as usize);
             index.push((wrapped[0] * shape[1] + wrapped[1]) * shape[2] + wrapped[2]);
-            let k = reciprocal * Vector3::new(v[0] as f64, v[1] as f64, v[2] as f64);
-            to_g.push(rounded::<R>(C64::from_polar(
-                grid.index.dv(),
-                -(k[0] * grid.origin[0] + k[1] * grid.origin[1] + k[2] * grid.origin[2]),
-            )));
+            let k = reciprocal
+                * Vector3::new(
+                    R::constant(v[0] as f64),
+                    R::constant(v[1] as f64),
+                    R::constant(v[2] as f64),
+                );
+            let angle = -(k[0] * origin[0] + k[1] * origin[1] + k[2] * origin[2]);
+            to_g.push(Complex::new(dv * angle.cos(), dv * angle.sin()));
             vectors.push([q[0] + k[0], q[1] + k[1], q[2] + k[2]]);
         }
         let q_phase = (0..points)
             .map(|x| {
-                let r = grid.point(x);
-                rounded::<R>(C64::from_polar(
-                    1.,
-                    -(q[0] * r[0] + q[1] * r[1] + q[2] * r[2]),
-                ))
+                let r = grid.point(x).map(R::constant);
+                let angle = -(q[0] * r[0] + q[1] * r[1] + q[2] * r[2]);
+                Complex::new(angle.cos(), angle.sin())
             })
             .collect();
         let _ = ctx;

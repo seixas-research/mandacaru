@@ -225,19 +225,19 @@ pub fn diagonalize_with_exchange(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn diagonalize_with_solver(
-    c: &Crystal,
-    point: &KPoint,
-    fields: &[f64],
-    moments: &[C64],
-    kinetic: Option<&[f64]>,
-    hubbard: Option<&Matrix>,
-    exchange: Option<&Matrix>,
+pub fn diagonalize_with_solver<R: PeriodicReal>(
+    c: &Crystal<R>,
+    point: &KPoint<R>,
+    fields: &[R],
+    moments: &[Complex<R>],
+    kinetic: Option<&[R]>,
+    hubbard: Option<&DMatrix<Complex<R>>>,
+    exchange: Option<&DMatrix<Complex<R>>>,
     eigensolver: solver::Eigensolver,
     switch_tolerance: f64,
     current_residual: f64,
-    previous_y: Option<&Matrix>,
-) -> Result<(Vec<f64>, Matrix, Matrix)> {
+    previous_y: Option<&DMatrix<Complex<R>>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     if !c.spinor {
         return Err(invalid(
             "the spinor diagonalization takes a spinor crystal: a collinear one is solved by \

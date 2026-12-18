@@ -57,8 +57,21 @@ fn spec(case: &str) -> support::Spec {
     }
 }
 
-/// The crystal `case` on `ctx`.
+/// The crystal `case` on `ctx`, built without the dataset files' provenance: it keeps the datasets'
+/// linearized one-center terms (`sphere_linearization` says so): a DFT+U test of the operator, the
+/// occupations or the response does not need the exact sphere terms, which cost about a second per
+/// iteration for a d metal ([`load_with_spheres`] builds that crystal).
 pub fn load(ctx: &Context, case: &str) -> Crystal {
+    let (mut input, datasets) = spec(case).input(ctx);
+    input.dataset_files = None;
+    mandacaru_periodic::setup::create_setup(ctx, input, datasets)
+        .unwrap()
+        .build(ctx)
+        .unwrap()
+}
+
+/// The crystal `case` with the exact sphere Hartree and exchange-correlation of its datasets.
+pub fn load_with_spheres(ctx: &Context, case: &str) -> Crystal {
     spec(case).crystal(ctx)
 }
 

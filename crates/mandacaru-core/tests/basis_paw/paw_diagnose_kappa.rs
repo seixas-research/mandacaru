@@ -340,14 +340,13 @@ fn the_branch_levels_of_a_generated_dataset_are_the_recorded_ones_at_full_resolu
 /// branch phases, so the `j`-averaged checks and the branch ghosts, which it never read, are not
 /// computed for nothing. The chain `Diagnosis::run`, `with_branches`, `with_branch_phases` on one
 /// shared cache is exercised by `paw_generate_build::dirac_build_reports_j_branch_phases_in_diagnosis_and_g3`.
-#[test]
-fn diagnosis_branch_phases_populate_for_dirac_datasets() {
+fn branch_phases_populate(set: &str, element: &str) {
     use mandacaru_paw::diagnose::Diagnosis;
     use mandacaru_paw::{
         diagnose::scattering::PHASE_TOLERANCE, diagnose::scattering::RESONANCE_TOLERANCE,
     };
     let ctx = context();
-    for (set, element) in [("lda-fr", "Na"), ("lda-fr", "Fe")] {
+    {
         let ds = read(&ctx, &dataset_path(set, element));
         let atom = reference_atom(&ctx, &ds).unwrap();
         let smooth = mandacaru_paw::diagnose::view::Smooth::scalar(&ctx, &ds).unwrap();
@@ -376,4 +375,16 @@ fn diagnosis_branch_phases_populate_for_dirac_datasets() {
             );
         }
     }
+}
+
+#[test]
+fn diagnosis_branch_phases_populate_for_a_light_dirac_dataset() {
+    branch_phases_populate("lda-fr", "Na");
+}
+
+/// Calcium, a d channel above its semicore p: the reference atom is a Dirac solve of 30000
+/// points (iron's, 39000, took 38 s with the scattering on it, over the 30 s of one test).
+#[test]
+fn diagnosis_branch_phases_populate_for_a_dirac_dataset_with_d_channels() {
+    branch_phases_populate("lda-fr", "Ca");
 }

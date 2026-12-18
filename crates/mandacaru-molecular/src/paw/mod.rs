@@ -345,11 +345,16 @@ pub struct Setup {
     atoms: Vec<usize>,
     basis: Basis,
     species_terms: Vec<atom_terms::AtomTerms>,
-    /// The species-level terms of a screened hybrid, built once per screening.
-    screened: std::sync::Mutex<Vec<(f64, Arc<Vec<ScreenedAtom>>)>>,
+    /// The spheres' exact Hartree and xc of every species ([`crate::sphere_terms`]).
+    sphere_species: Vec<Arc<crate::sphere_terms::SphereSpecies>>,
+    /// The species-level terms of a screened hybrid, built once per screening and fraction.
+    screened: std::sync::Mutex<Vec<((f64, f64), Arc<Vec<ScreenedAtom>>)>>,
     hubbard: Option<mandacaru_models::hubbard_request::Request>,
     /// The basis functions that belong to a diffuse shell (flagged `"diffuse"` in the input).
     diffuse: Vec<usize>,
+    /// The Gaussian ion width (Bohr) the input pins (`"ion_width"`); `None`: the grid's default
+    /// ([`mandacaru_paw::local_split::ion_width`]).
+    ion_width: Option<f64>,
 }
 
 /// A function whose norm on the real-space grid falls below `1 - BOX_TOL` of its radial norm is
@@ -666,12 +671,16 @@ pub fn build(
     tolerance: f64,
     precision: Precision,
 ) -> Result<MolecularIntegrals> {
-    let (setup, geometry) = parse_setup(ctx, geometry, &grid, metadata, arrays)?;
+    let (setup, geometry) = match precision {
+        Precision::Float32 => parse_setup::<f32>(ctx, geometry, &grid, metadata, arrays)?,
+        Precision::Float64 => parse_setup::<f64>(ctx, geometry, &grid, metadata, arrays)?,
+    };
     setup.at_geometry(ctx, geometry, grid, kinetic, tolerance, precision)
 }
 /// [`build`] in float32 arithmetic: the integrals of the generic scalar `f32`, whose orbital
-/// samples, one-body matrices and Cholesky factors are float32 (the one-center terms of the setup
-/// stay float64 data).
+/// samples, one-body matrices and Cholesky factors are float32, and the reference atom's one-center
+/// terms (xc blocks, core exchange, `core_offset`) are formed in float32 (the rest of the species is
+/// float64 data).
 #[allow(clippy::too_many_arguments)]
 pub fn build_float32(
     ctx: &Context,
@@ -682,11 +691,13 @@ pub fn build_float32(
     kinetic: &str,
     tolerance: f64,
 ) -> Result<MolecularIntegrals<f32>> {
-    let (setup, geometry) = parse_setup(ctx, geometry, &grid, metadata, arrays)?;
+    let (setup, geometry) = parse_setup::<f32>(ctx, geometry, &grid, metadata, arrays)?;
     setup.at_geometry_float32(ctx, geometry, grid, kinetic, tolerance)
 }
-/// The setup of a molecular PAW input, and the geometry it was read against.
-fn parse_setup(
+/// The setup of a molecular PAW input, and the geometry it was read against. The reference atom's
+/// one-center terms of each species are formed in the scalar `R` of the calculation
+/// ([`Species::from_dataset_in`]).
+fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
     ctx: &Context,
     geometry: Geometry,
     grid: &SpatialGrid,
@@ -717,6 +728,17 @@ fn parse_setup(
         .get("spin_orbit")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let ion_width = match metadata.get("ion_width") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(width) if width.is_finite() && width > 0. => Some(width),
+            _ => {
+                return Err(invalid(format!(
+                    "the 'ion_width' metadata must be a positive number of Bohr, got {v}"
+                )))
+            }
+        },
+    };
     let hubbard = match metadata.get("hubbard") {
         Some(serde_json::Value::String(s)) => {
             Some(mandacaru_models::hubbard_request::Request::parse(s)?)
@@ -728,6 +750,10 @@ fn parse_setup(
             )))
         }
     };
+    // The calculation's functional, which a meta-GGA the datasets were not generated with (r2SCAN
+    // on a PBE record) reads the one-center terms of (`mandacaru_paw::meta_sphere`). A request
+    // without it reads every record as it is.
+    let functional = metadata.get("functional").and_then(|f| f.as_str());
     let species = metadata["species"]
         .as_array()
         .ok_or_else(|| invalid("missing PAW species"))?
@@ -735,7 +761,10 @@ fn parse_setup(
         .map(|s| {
             if let Some(file) = s.get("file").and_then(|f| f.as_str()) {
                 let ds = mandacaru_paw::record::PawDataset::read(ctx, std::path::Path::new(file))?;
-                Species::from_dataset(ctx, &ds, raw, allow_spin_orbit)
+                let species =
+                    Species::from_dataset_in::<R>(ctx, &ds, raw, allow_spin_orbit, functional)?;
+                let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
+                Ok((species, Some(xc)))
             } else if let Some(text) = s.get("record").and_then(|t| t.as_str()) {
                 // The dataset as its record: the payload text here, the radial tables among the
                 // arrays under the entry's `tables` prefix (`<prefix><column>`).
@@ -756,12 +785,27 @@ fn parse_setup(
                     })
                     .collect();
                 let ds = mandacaru_paw::record::PawDataset::from_parts(ctx, text, columns)?;
-                Species::from_dataset(ctx, &ds, raw, allow_spin_orbit)
+                let species =
+                    Species::from_dataset_in::<R>(ctx, &ds, raw, allow_spin_orbit, functional)?;
+                let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
+                Ok((species, Some(xc)))
             } else {
-                Species::parse_with_options(ctx, s, &mut arrays, raw, false)
+                if functional.is_some_and(|f| {
+                    mandacaru_models::functional(f).is_ok_and(|d| d.semilocal.meta())
+                }) {
+                    return Err(invalid(
+                        "a meta-GGA reads the one-center terms of a dataset record; \
+                         the species given as radial tables carry no record to derive them from",
+                    ));
+                }
+                Ok((
+                    Species::parse_with_options(ctx, s, &mut arrays, raw, false)?,
+                    None,
+                ))
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    let (species, sphere_xc): (Vec<_>, Vec<_>) = species.into_iter().unzip();
     let atoms = metadata["atoms"]
         .as_array()
         .filter(|v| v.len() == geometry.numbers().len())
@@ -827,18 +871,35 @@ fn parse_setup(
         .iter()
         .map(|s| atom_terms::build(ctx, s))
         .collect::<Result<Vec<_>>>()?;
+    let sphere_species = species
+        .iter()
+        .zip(&species_terms)
+        .zip(sphere_xc)
+        .map(|((species, terms), xc)| {
+            Arc::new(crate::sphere_terms::SphereSpecies::new(species, terms, xc))
+        })
+        .collect();
     let setup = Arc::new(Setup {
         species,
         atoms,
         basis,
         species_terms,
+        sphere_species,
         screened: std::sync::Mutex::new(Vec::new()),
         hubbard,
         diffuse,
+        ion_width,
     });
     Ok((setup, geometry))
 }
 impl Setup {
+    /// The width (Bohr) of the Gaussian ions that split the ionic potential on `grid`: the one the
+    /// input pins, else the default of the grid's coarsest spacing.
+    pub(crate) fn ion_width(&self, grid: &SpatialGrid) -> f64 {
+        self.ion_width.unwrap_or_else(|| {
+            mandacaru_paw::local_split::ion_width(grid.spacings().into_iter().fold(0., f64::max))
+        })
+    }
     pub fn at_geometry(
         self: &Arc<Self>,
         ctx: &Context,
@@ -979,7 +1040,7 @@ impl Setup {
                 leaves.push((weight, Leaf::centered(frames[a].clone(), factor.clone())?));
             }
         }
-        let sigma = 1.4 * grid.spacings().into_iter().fold(0., f64::max);
+        let sigma = self.ion_width(&grid);
         let mut external = ctx.allocate::<f64>(g)?;
         let workers = ctx.width().max(1).min(g.max(1));
         let chunk = g.div_ceil(workers).max(1);
@@ -1292,7 +1353,15 @@ impl Setup {
             .as_ref()
             .map(|request| hubbard::build(request, species, species_terms, atoms, &geometry, &c, m))
             .transpose()?;
+        let spheres = crate::sphere_terms::MolecularSpheres::new(
+            atoms
+                .iter()
+                .zip(&c)
+                .map(|(&s, c)| (self.sphere_species[s].clone(), c.clone()))
+                .collect(),
+        );
         let corrections = MolecularCorrections {
+            spheres: Some(spheres),
             dft: Some(PawKohnSham {
                 one: ks_difference,
                 // The dense leaves of `pairs`, the same matrices: held once.

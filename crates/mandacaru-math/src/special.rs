@@ -94,3 +94,68 @@ pub fn gamma_q_inverse(a: f64, y: f64) -> Result<f64> {
     }
     Ok(x)
 }
+
+/// The spherical Bessel function `j_l(x)` in the scalar of the call: the power series for small
+/// `x`, the upward recurrence from `j_0` and `j_1` beyond it. At `f64` this is the routine of
+/// `mandacaru_kernels::two_center::spherical_bessel` (series below 8, `1e-16` relative stop),
+/// operation for operation. The series of a float32 call stops at its own rounding and gives way
+/// to the recurrence at `max(4, l + 1)`: past it the terms of the series, which reach `e^x`,
+/// would leave float32 a rounding of `e^x` epsilons, while the recurrence is stable for `x > l`.
+pub fn spherical_bessel<R: crate::Real>(l: i32, x: R) -> R {
+    let (zero, one) = (R::ZERO, R::ONE);
+    if x == zero {
+        return if l == 0 { one } else { zero };
+    }
+    let abs_x = if x < zero { -x } else { x };
+    let sign = if x < zero && (l % 2 != 0) { -one } else { one };
+    let (switch, stop) = if R::PRECISION == crate::storage::Precision::Float64 {
+        (R::constant(8.), R::constant(1e-16))
+    } else {
+        (R::constant(4.0_f64.max(l as f64 + 1.)), R::EPS)
+    };
+    let val = if abs_x < switch {
+        let mut term = abs_x.powi(l);
+        for i in 1..=l {
+            term /= R::constant((2 * i + 1) as f64);
+        }
+        let mut total = term;
+        let x2 = abs_x * abs_x;
+        let mut denom = R::constant((2 * l + 3) as f64);
+        let mut k = 1;
+        while k < 60 {
+            term = -term * x2 / (R::constant(2.) * R::constant(k as f64) * denom);
+            denom += R::constant(2.);
+            total += term;
+            let (size, scale) = (
+                if term < zero { -term } else { term },
+                if total < zero { -total } else { total },
+            );
+            if size < stop * scale {
+                break;
+            }
+            k += 1;
+        }
+        total
+    } else {
+        let inv_x = one / abs_x;
+        let j0 = abs_x.sin() * inv_x;
+        if l == 0 {
+            j0
+        } else {
+            let j1 = j0 * inv_x - abs_x.cos() * inv_x;
+            if l == 1 {
+                j1
+            } else {
+                let mut jp = j0;
+                let mut jc = j1;
+                for k in 1..l {
+                    let jn = (R::constant((2 * k + 1) as f64) * inv_x) * jc - jp;
+                    jp = jc;
+                    jc = jn;
+                }
+                jc
+            }
+        }
+    };
+    sign * val
+}

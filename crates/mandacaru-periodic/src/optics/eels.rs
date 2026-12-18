@@ -12,15 +12,16 @@
 
 use super::dielectric::{adiabatic_kernel, AdiabaticKernel, Kernel};
 use crate::bloch_mesh::{MeshIndex, Sampler};
-use crate::real::read_samples;
+use crate::real::{read_samples, PeriodicReal};
 use crate::response::setup::Setup;
 use crate::screening::bloch::Bloch;
 use crate::screening::interaction::{self, CoulombTruncation};
 use crate::screening::medium::within;
 use crate::screening::transitions::{components_of, Augmentation, Engine, Remainders, Scratch};
 use crate::{invalid, Error};
-use mandacaru_math::{product, Result, C64};
+use mandacaru_math::{archive::Scalar, product, storage::Precision, Real, Result, C64};
 use nalgebra::{DMatrix, Vector3};
+use num_complex::Complex;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -95,6 +96,9 @@ pub struct EelsSpectrum {
     pub g_vectors: usize,
     /// Number of irreducible $\mathbf{k}$-points evaluated under the little group of $\mathbf{q}$.
     pub ibz_k_points: usize,
+    /// The scalar the run was computed in: float32 for a float32 crystal (the values above are
+    /// this type's, carried to `f64`, the one place they leave it), else float64.
+    pub precision: Precision,
 }
 
 struct LittleOp {
@@ -107,14 +111,26 @@ struct KOrbit {
     members: Vec<(usize, Option<usize>)>,
 }
 
-/// Computes the finite-$\mathbf{q}$ TD-DFT macroscopic dielectric function and EELS loss spectrum.
+/// Computes the finite-$\mathbf{q}$ TD-DFT macroscopic dielectric function and EELS loss spectrum,
+/// in the scalar of the crystal's precision: a float32 crystal runs the transition densities, the
+/// response and the Dyson solves in float32, and only the spectrum (the report) is `f64`.
 pub fn eels_spectrum(
     sampler: &Sampler<'_, f64>,
     mesh: &MeshIndex,
     request: &EelsRequest,
 ) -> Result<EelsSpectrum> {
     validate_request(mesh, request)?;
+    super::in_scalar!(sampler, |read| eels_in(read, mesh, request))
+}
 
+fn eels_in<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &EelsRequest,
+) -> Result<EelsSpectrum>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
     let steps: [i32; 3] =
@@ -134,9 +150,9 @@ pub fn eels_spectrum(
         }
     }
 
-    let q_cart = interaction::vector(&sampler.reciprocal, mesh, steps);
+    let q_cart = interaction::vector(&sampler.reciprocal_in(), mesh, steps);
     let q_norm = (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2]).sqrt();
-    let g = within(&sampler.lattice, q_cart, request.cutoff);
+    let g = within(&sampler.lattice_in(), q_cart, R::constant(request.cutoff));
     if g.is_empty() {
         return Err(invalid(
             "no reciprocal lattice vectors fit inside the EELS response cutoff",
@@ -147,10 +163,16 @@ pub fn eels_spectrum(
         .position(|gv| *gv == [0, 0, 0])
         .ok_or_else(|| invalid("EELS response basis does not contain G = (0, 0, 0)"))?;
 
-    let vectors: Vec<[f64; 3]> = g
+    let reciprocal_r = sampler.reciprocal_in();
+    let vectors: Vec<[R; 3]> = g
         .iter()
         .map(|gv| {
-            let gc = sampler.reciprocal * Vector3::new(gv[0] as f64, gv[1] as f64, gv[2] as f64);
+            let gc = reciprocal_r
+                * Vector3::new(
+                    R::constant(gv[0] as f64),
+                    R::constant(gv[1] as f64),
+                    R::constant(gv[2] as f64),
+                );
             [q_cart[0] + gc[0], q_cart[1] + gc[1], q_cart[2] + gc[2]]
         })
         .collect();
@@ -164,7 +186,7 @@ pub fn eels_spectrum(
     let remainders = Remainders::new(ctx, &setup)?;
     let volume = crystal.grid.index.dv() * crystal.grid.index.points() as f64;
     let points = crystal.grid.index.points();
-    let states: Vec<Vec<Bloch<'_, f64>>> = frames
+    let states: Vec<Vec<Bloch<'_, R>>> = frames
         .iter()
         .map(|channel| {
             channel
@@ -172,7 +194,7 @@ pub fn eels_spectrum(
                 .map(|frame| Bloch {
                     fractional: frame.fractional,
                     energies: frame.energies.as_slice(),
-                    target: vec![0.0; frame.energies.as_slice().len()],
+                    target: vec![R::ZERO; frame.energies.as_slice().len()],
                     samples: &frame.samples,
                     projections: Some(&frame.projections),
                     points,
@@ -186,7 +208,7 @@ pub fn eels_spectrum(
         build_q_little_group(sampler, mesh, &steps, &g, request.use_symmetry);
     let ibz_k_points = orbits.len();
 
-    let engine = Engine::<f64>::new(ctx, &crystal.grid, q_cart, &g)?;
+    let engine = Engine::<R>::new(ctx, &crystal.grid, q_cart, &g)?;
     let augmentation = Augmentation::new(crystal, &setup, &remainders, &engine.vectors)?;
     let workers = if ctx.pool().is_some() {
         ctx.width().max(1)
@@ -196,23 +218,24 @@ pub fn eels_spectrum(
     let mut scratch = (0..workers)
         .map(|_| engine.scratch(ctx))
         .collect::<Result<Vec<_>>>()?;
-    let mut batch = ctx.allocate::<C64>(product(&[BATCH, nv])?)?;
+    let mut batch = ctx.allocate::<Complex<R>>(product(&[BATCH, nv])?)?;
 
     let n_spin = states.len();
     let n_freq = request.energies.len();
-    let mut chi0_global = vec![vec![DMatrix::<C64>::zeros(nv, nv); n_freq]; n_spin];
+    let mut chi0_global = vec![vec![DMatrix::<Complex<R>>::zeros(nv, nv); n_freq]; n_spin];
 
     let fermi = sampler.state.fermi;
-    let width = sampler.state.options.width.max(1e-6);
+    let width = R::constant(sampler.state.options.width.max(1e-6));
     let smearing = sampler.state.options.smearing;
-    let degeneracy = sampler.degeneracy();
-    let inv_norm = 1.0 / (nk as f64 * volume);
-    let eta = request.damping;
+    let degeneracy = R::constant(sampler.degeneracy());
+    let inv_norm = R::constant(1.0 / (nk as f64 * volume));
+    let eta = R::constant(request.damping);
+    let frequencies: Vec<R> = request.energies.iter().map(|w| R::constant(*w)).collect();
 
     for orbit in &orbits {
         let k = orbit.rep;
         let kq = mesh.shift(k, steps);
-        let mut chi0_rep = vec![vec![DMatrix::<C64>::zeros(nv, nv); n_freq]; n_spin];
+        let mut chi0_rep = vec![vec![DMatrix::<Complex<R>>::zeros(nv, nv); n_freq]; n_spin];
 
         for (s, channel) in states.iter().enumerate() {
             let left = &channel[k];
@@ -222,25 +245,25 @@ pub fn eels_spectrum(
             let components = left.components;
             let lb = left.bands();
             let rb = right.bands();
-            let l = read_samples::<f64>(ctx, left.samples, 0, components * lb * points)?;
-            let r = read_samples::<f64>(ctx, right.samples, 0, components * rb * points)?;
+            let l = read_samples::<R>(ctx, left.samples, 0, components * lb * points)?;
+            let r = read_samples::<R>(ctx, right.samples, 0, components * rb * points)?;
 
-            let f_left: Vec<f64> = left
+            let f_left: Vec<R> = left
                 .energies
                 .iter()
                 .map(|&e| smearing.occupation((e - fermi) / width))
                 .collect();
-            let f_right: Vec<f64> = right
+            let f_right: Vec<R> = right
                 .energies
                 .iter()
                 .map(|&e| smearing.occupation((e - fermi) / width))
                 .collect();
 
-            let mut todo: Vec<(usize, usize, f64, f64)> = Vec::new();
+            let mut todo: Vec<(usize, usize, R, R)> = Vec::new();
             for a in 0..lb {
                 for b in 0..rb {
                     let df = f_left[a] - f_right[b];
-                    if df.abs() > 1e-10 {
+                    if df.mag() > R::constant(1e-10) {
                         let de = right.energies[b] - left.energies[a];
                         todo.push((a, b, degeneracy * df * inv_norm, de));
                     }
@@ -250,8 +273,8 @@ pub fn eels_spectrum(
             for chunk in todo.chunks(BATCH) {
                 let share = chunk.len().div_ceil(workers);
                 let out = &mut batch.as_mut_slice()[..chunk.len() * nv];
-                let compute = |(pieces, own): (&[(usize, usize, f64, f64)], &mut Scratch<f64>),
-                               rows: &mut [C64]|
+                let compute = |(pieces, own): (&[(usize, usize, R, R)], &mut Scratch<R>),
+                               rows: &mut [Complex<R>]|
                  -> Result<()> {
                     for (&(a, b, _, _), row) in pieces.iter().zip(rows.chunks_mut(nv)) {
                         engine.smooth_components(
@@ -282,9 +305,9 @@ pub fn eels_spectrum(
                 }
 
                 for (&(_, _, prefactor, de), row) in chunk.iter().zip(out.chunks(nv)) {
-                    for (fi, &omega) in request.energies.iter().enumerate() {
-                        let denom = C64::new(omega - de, eta);
-                        let w = C64::new(prefactor, 0.0) / denom;
+                    for (fi, &omega) in frequencies.iter().enumerate() {
+                        let denom = Complex::new(omega - de, eta);
+                        let w = Complex::new(prefactor, R::ZERO) / denom;
                         let target = &mut chi0_rep[s][fi];
                         for j in 0..nv {
                             let w_conj_j = w * row[j].conj();
@@ -309,14 +332,14 @@ pub fn eels_spectrum(
                 }
                 Some(op_idx) => {
                     let op = &little_ops[op_idx];
-                    let phase_vec: Vec<C64> = g
+                    let phase_vec: Vec<Complex<R>> = g
                         .iter()
                         .map(|gv| {
                             let dot = gv[0] as f64 * op.tau_frac[0]
                                 + gv[1] as f64 * op.tau_frac[1]
                                 + gv[2] as f64 * op.tau_frac[2];
                             let angle = -TAU * dot;
-                            C64::new(angle.cos(), angle.sin())
+                            Complex::new(R::constant(angle.cos()), R::constant(angle.sin()))
                         })
                         .collect();
                     for s in 0..n_spin {
@@ -339,7 +362,7 @@ pub fn eels_spectrum(
     }
 
     // Solve the TD-DFT Dyson equation at each frequency to obtain eps_M, loss, and eps_00.
-    let v_bare: Vec<f64> = vectors
+    let v_bare: Vec<R> = vectors
         .iter()
         .map(|&v| interaction::coulomb_kernel(v, request.truncation))
         .collect();
@@ -350,31 +373,32 @@ pub fn eels_spectrum(
         _ => None,
     };
 
+    let one = Complex::new(R::ONE, R::ZERO);
     let mut epsilon_macro = Vec::with_capacity(n_freq);
     let mut loss_function = Vec::with_capacity(n_freq);
     let mut epsilon_no_lf = Vec::with_capacity(n_freq);
 
     for fi in 0..n_freq {
-        let mut chi0_sum = DMatrix::<C64>::zeros(nv, nv);
+        let mut chi0_sum = DMatrix::<Complex<R>>::zeros(nv, nv);
         for s in 0..n_spin {
             chi0_sum += &chi0_global[s][fi];
         }
-        let eps00_nlf = C64::new(1.0, 0.0) - C64::new(v0, 0.0) * chi0_sum[(origin_idx, origin_idx)];
-        epsilon_no_lf.push(eps00_nlf);
+        let eps00_nlf = one - Complex::new(v0, R::ZERO) * chi0_sum[(origin_idx, origin_idx)];
+        epsilon_no_lf.push(report(eps00_nlf));
 
         let inv_eps00 = match request.kernel {
-            Kernel::Independent => C64::new(1.0, 0.0) / eps00_nlf,
+            Kernel::Independent => one / eps00_nlf,
             Kernel::Hartree | Kernel::LongRange => {
-                let k_diag: Vec<f64> = match request.kernel {
+                let k_diag: Vec<R> = match request.kernel {
                     Kernel::LongRange => vectors
                         .iter()
                         .zip(&v_bare)
                         .map(|(vec, &vb)| {
                             let q2 = vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2];
-                            if q2 > 1e-14 {
-                                vb - request.long_range_alpha / q2
+                            if q2 > R::constant(1e-14) {
+                                vb - R::constant(request.long_range_alpha) / q2
                             } else {
-                                0.0
+                                R::ZERO
                             }
                         })
                         .collect(),
@@ -383,20 +407,20 @@ pub fn eels_spectrum(
                 if !request.local_fields {
                     let chi00 = chi0_sum[(origin_idx, origin_idx)];
                     let chi00_full =
-                        chi00 / (C64::new(1.0, 0.0) - C64::new(k_diag[origin_idx], 0.0) * chi00);
-                    C64::new(1.0, 0.0) + C64::new(v0, 0.0) * chi00_full
+                        chi00 / (one - Complex::new(k_diag[origin_idx], R::ZERO) * chi00);
+                    one + Complex::new(v0, R::ZERO) * chi00_full
                 } else {
-                    let mut lhs = DMatrix::<C64>::identity(nv, nv);
+                    let mut lhs = DMatrix::<Complex<R>>::identity(nv, nv);
                     for i in 0..nv {
                         for j in 0..nv {
-                            lhs[(i, j)] -= chi0_sum[(i, j)] * C64::new(k_diag[j], 0.0);
+                            lhs[(i, j)] -= chi0_sum[(i, j)] * Complex::new(k_diag[j], R::ZERO);
                         }
                     }
                     let chi_full = lhs
                         .lu()
                         .solve(&chi0_sum)
                         .ok_or_else(|| invalid("singular TD-DFT Dyson matrix in EELS"))?;
-                    C64::new(1.0, 0.0) + C64::new(v0, 0.0) * chi_full[(origin_idx, origin_idx)]
+                    one + Complex::new(v0, R::ZERO) * chi_full[(origin_idx, origin_idx)]
                 }
             }
             Kernel::Adiabatic => {
@@ -407,41 +431,41 @@ pub fn eels_spectrum(
                     AdiabaticKernel::Charge(fmat) => {
                         if !request.local_fields {
                             let chi00 = chi0_sum[(origin_idx, origin_idx)];
-                            let k00 = C64::new(v0, 0.0) + fmat[(origin_idx, origin_idx)];
-                            let chi00_full = chi00 / (C64::new(1.0, 0.0) - k00 * chi00);
-                            C64::new(1.0, 0.0) + C64::new(v0, 0.0) * chi00_full
+                            let k00 = Complex::new(v0, R::ZERO) + fmat[(origin_idx, origin_idx)];
+                            let chi00_full = chi00 / (one - k00 * chi00);
+                            one + Complex::new(v0, R::ZERO) * chi00_full
                         } else {
                             let mut kmat = fmat.clone();
                             for i in 0..nv {
-                                kmat[(i, i)] += C64::new(v_bare[i], 0.0);
+                                kmat[(i, i)] += Complex::new(v_bare[i], R::ZERO);
                             }
-                            let lhs = DMatrix::<C64>::identity(nv, nv) - &chi0_sum * kmat;
+                            let lhs = DMatrix::<Complex<R>>::identity(nv, nv) - &chi0_sum * kmat;
                             let chi_full = lhs
                                 .lu()
                                 .solve(&chi0_sum)
                                 .ok_or_else(|| invalid("singular ALDA Dyson matrix in EELS"))?;
-                            C64::new(1.0, 0.0)
-                                + C64::new(v0, 0.0) * chi_full[(origin_idx, origin_idx)]
+                            one + Complex::new(v0, R::ZERO) * chi_full[(origin_idx, origin_idx)]
                         }
                     }
                     AdiabaticKernel::Spin(fss) => {
                         if n_spin != 2 {
                             return Err(invalid("spin-resolved adiabatic kernel requires spins=2"));
                         }
+                        let zero = Complex::new(R::ZERO, R::ZERO);
                         if !request.local_fields {
-                            let mut lhs = nalgebra::Matrix2::<C64>::identity();
-                            let mut rhs = nalgebra::Vector2::<C64>::zeros();
+                            let mut lhs = nalgebra::Matrix2::<Complex<R>>::identity();
+                            let mut rhs = nalgebra::Vector2::<Complex<R>>::zeros();
                             for s1 in 0..2 {
                                 rhs[s1] = chi0_global[s1][fi][(origin_idx, origin_idx)];
                                 for s2 in 0..2 {
-                                    let k00 =
-                                        C64::new(v0, 0.0) + fss[s1][s2][(origin_idx, origin_idx)];
+                                    let k00 = Complex::new(v0, R::ZERO)
+                                        + fss[s1][s2][(origin_idx, origin_idx)];
                                     lhs[(s1, s2)] -= rhs[s1] * k00;
                                 }
                             }
                             let rhs_mat = nalgebra::Matrix2::from_columns(&[
-                                nalgebra::Vector2::new(rhs[0], C64::new(0.0, 0.0)),
-                                nalgebra::Vector2::new(C64::new(0.0, 0.0), rhs[1]),
+                                nalgebra::Vector2::new(rhs[0], zero),
+                                nalgebra::Vector2::new(zero, rhs[1]),
                             ]);
                             let chi_mat = lhs.lu().solve(&rhs_mat).ok_or_else(|| {
                                 invalid("singular spin-polarized ALDA Dyson matrix")
@@ -450,11 +474,11 @@ pub fn eels_spectrum(
                                 + chi_mat[(0, 1)]
                                 + chi_mat[(1, 0)]
                                 + chi_mat[(1, 1)];
-                            C64::new(1.0, 0.0) + C64::new(v0, 0.0) * chi_tot
+                            one + Complex::new(v0, R::ZERO) * chi_tot
                         } else {
                             let dim = 2 * nv;
-                            let mut chi0_block = DMatrix::<C64>::zeros(dim, dim);
-                            let mut lhs = DMatrix::<C64>::identity(dim, dim);
+                            let mut chi0_block = DMatrix::<Complex<R>>::zeros(dim, dim);
+                            let mut lhs = DMatrix::<Complex<R>>::identity(dim, dim);
                             for s1 in 0..2 {
                                 let r0 = s1 * nv;
                                 chi0_block
@@ -464,7 +488,7 @@ pub fn eels_spectrum(
                                     let c0 = s2 * nv;
                                     let mut kmat = fss[s1][s2].clone();
                                     for i in 0..nv {
-                                        kmat[(i, i)] += C64::new(v_bare[i], 0.0);
+                                        kmat[(i, i)] += Complex::new(v_bare[i], R::ZERO);
                                     }
                                     let prod = &chi0_global[s1][fi] * kmat;
                                     let mut view = lhs.view_mut((r0, c0), (nv, nv));
@@ -478,12 +502,12 @@ pub fn eels_spectrum(
                                 + chi_full[(origin_idx, nv + origin_idx)]
                                 + chi_full[(nv + origin_idx, origin_idx)]
                                 + chi_full[(nv + origin_idx, nv + origin_idx)];
-                            C64::new(1.0, 0.0) + C64::new(v0, 0.0) * chi_tot00
+                            one + Complex::new(v0, R::ZERO) * chi_tot00
                         }
                     }
                 }
             }
-            Kernel::Bse { .. } => {
+            Kernel::Bse => {
                 return Err(Error::Unsupported(
                     "Kernel::Bse is not supported in finite-q EELS; use optics::bse at q -> 0"
                         .into(),
@@ -491,10 +515,10 @@ pub fn eels_spectrum(
             }
         };
 
-        let eps_m = C64::new(1.0, 0.0) / inv_eps00;
+        let eps_m = one / inv_eps00;
         let loss = -inv_eps00.im;
-        epsilon_macro.push(eps_m);
-        loss_function.push(loss);
+        epsilon_macro.push(report(eps_m));
+        loss_function.push(loss.report());
     }
 
     let (mut peak_e, mut peak_loss) = (0.0, f64::NEG_INFINITY);
@@ -507,8 +531,8 @@ pub fn eels_spectrum(
 
     Ok(EelsSpectrum {
         q_fractional: request.q_fractional,
-        q_cartesian: q_cart,
-        q_norm,
+        q_cartesian: q_cart.map(Real::report),
+        q_norm: q_norm.report(),
         energies: request.energies.clone(),
         epsilon_macro,
         loss_function,
@@ -517,7 +541,13 @@ pub fn eels_spectrum(
         plasmon_peak_loss: peak_loss,
         g_vectors: nv,
         ibz_k_points,
+        precision: R::PRECISION,
     })
+}
+
+/// A value of the run carried to the `f64` report.
+fn report<R: Real>(z: Complex<R>) -> C64 {
+    C64::new(z.re.report(), z.im.report())
 }
 
 fn validate_request(mesh: &MeshIndex, request: &EelsRequest) -> Result<()> {
@@ -535,7 +565,7 @@ fn validate_request(mesh: &MeshIndex, request: &EelsRequest) -> Result<()> {
     if mesh.origin.iter().any(|&x| x != 0.0) {
         return Err(invalid("finite-q EELS requires a Gamma-anchored k-mesh"));
     }
-    if matches!(request.kernel, Kernel::Bse { .. }) {
+    if matches!(request.kernel, Kernel::Bse) {
         return Err(Error::Unsupported(
             "Kernel::Bse is not supported in finite-q EELS; use optics::bse at q -> 0".into(),
         ));
@@ -543,8 +573,8 @@ fn validate_request(mesh: &MeshIndex, request: &EelsRequest) -> Result<()> {
     Ok(())
 }
 
-fn build_q_little_group(
-    sampler: &Sampler<'_, f64>,
+fn build_q_little_group<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     steps: &[i32; 3],
     g: &[[i64; 3]],

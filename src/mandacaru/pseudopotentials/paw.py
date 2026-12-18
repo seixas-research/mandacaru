@@ -357,8 +357,33 @@ def get_upaw(symbol: str, paw_dataset=None, xc: str = DEFAULT_XC) -> PAWDataset:
             f"cached for this process.  Build one once with "
             f"mandacaru-build --pp UPAW --element {symbol} --install to skip "
             f"this.", RuntimeWarning, stacklevel=2)
-        pp = generate_upaw(symbol, xc=xc)
+        pp = _with_file(generate_upaw(symbol, xc=xc), symbol, xc)
     _CACHE[key] = pp
+    return pp
+
+
+_GENERATED: list = []
+
+
+def _with_file(pp, symbol: str, xc: str):
+    """``pp`` written to a folder of this process and carrying its ``source`` and ``content_sha256``.
+
+    A crystal reads its datasets from files (the plane-wave basis and the crystal setup take a path
+    per species), so a dataset generated on demand is written once to a temporary folder, removed
+    when the process ends.
+    """
+    import atexit
+    import shutil
+    import tempfile
+    from .io import save_pseudopotential
+
+    if not _GENERATED:
+        folder = tempfile.mkdtemp(prefix="mandacaru-upaw-")
+        atexit.register(shutil.rmtree, folder, True)
+        _GENERATED.append(folder)
+    path = save_pseudopotential(pp, os.path.join(_GENERATED[0], f"{symbol}-{xc}.parquet"))
+    pp.source = os.path.realpath(path)
+    pp.content_sha256 = _native.paw_content_sha256(context(), path)
     return pp
 
 
@@ -387,58 +412,30 @@ PAW_DEFAULT_OPTIONS = {"filter_cutoff": "auto", **CONFINEMENT_DEFAULT_OPTIONS}
 PAW_EXTRA_OPTIONS = ("projector_basis",) + CONFINEMENT_OPTIONS + ("diffuse", "ghosts")
 
 
-def _register():
-    from .families import (COMMON_OPTIONS, FamilySpec, PSEUDO_FAMILIES,
-                           register_family)
-    PAW_OPTIONS = COMMON_OPTIONS + PAW_EXTRA_OPTIONS
-    if FAMILY in PSEUDO_FAMILIES:
-        return PSEUDO_FAMILIES[FAMILY]
-    return register_family(FamilySpec(
-        name=FAMILY,
-        description="projector augmented wave (Bloechl 1994), frozen core, "
-                    "multipole compensation",
-        generate=lambda symbol, **options: generate_paw(symbol, **options),
-        get=get_paw,
+def _register(name, description, generate, get, aliases=()):
+    """Register the PAW-LCAO family ``name``: the two families share their options and defaults."""
+    from .families import COMMON_OPTIONS, PSEUDO_FAMILIES, FamilySpec, register_family
 
-        norm_conserving=False,
-        aliases=(),
-        options=PAW_OPTIONS,
-        default_options=dict(PAW_DEFAULT_OPTIONS),
+    if name in PSEUDO_FAMILIES:
+        return PSEUDO_FAMILIES[name]
+    return register_family(FamilySpec(
+        name=name, description=description, generate=generate, get=get, norm_conserving=False, aliases=aliases,
+        options=COMMON_OPTIONS + PAW_EXTRA_OPTIONS, default_options=dict(PAW_DEFAULT_OPTIONS),
     ))
 
 
-def _register_upaw():
-    """Register the **unitary** PAW-LCAO family (``basis="UPAW-LCAO"``).
-
-    Same machinery as PAW-LCAO with :math:`q = 0`, so the transformation is unitary
-    and the overlap operator is the identity.  Kept as an option rather than the
-    default: Mandacaru orthogonalizes the augmented overlap anyway, the constraint
-    fixes only the monopole (the higher compensation multipoles survive), and the
-    harder waves cost about five times the grid egg-box on oxygen (measured
-    with the generator's smooth waves, ``paw::generate::waves``).
-    """
-    from .families import (COMMON_OPTIONS, PSEUDO_FAMILIES, FamilySpec,
-                           register_family)
-    PAW_OPTIONS = COMMON_OPTIONS + PAW_EXTRA_OPTIONS
-    if UPAW_FAMILY in PSEUDO_FAMILIES:
-        return PSEUDO_FAMILIES[UPAW_FAMILY]
-    return register_family(FamilySpec(
-        name=UPAW_FAMILY,
-        description="unitary projector augmented wave (Ivanov 2024, "
-                    "arXiv:2408.03159): PAW-LCAO with q = 0, so T is unitary and "
-                    "the pseudo states are orthonormal",
-        generate=lambda symbol, **options: generate_upaw(symbol, **options),
-        get=get_upaw,
-
-        norm_conserving=False,
-        aliases=("unitary-paw-lcao",),
-        options=PAW_OPTIONS,
-        # UPAW-LCAO's partial waves are the harder ones (five times water's grid
-        # egg-box at grid_spacing = 0.25), so if the filter earns its place for PAW-LCAO it
-        # earns it for UPAW-LCAO a fortiori.
-        default_options=dict(PAW_DEFAULT_OPTIONS),
-    ))
-
-
-PAW_FAMILY = _register()
-UPAW_FAMILY_SPEC = _register_upaw()
+PAW_FAMILY = _register(
+    FAMILY, "projector augmented wave (Bloechl 1994), frozen core, multipole compensation",
+    lambda symbol, **options: generate_paw(symbol, **options), get_paw,
+)
+#: The **unitary** variant (``basis="UPAW-LCAO"``): PAW-LCAO with :math:`q = 0`, so the transformation
+#: is unitary and the overlap operator the identity (Ivanov 2024, arXiv:2408.03159). Kept as an option
+#: rather than the default: Mandacaru orthogonalizes the augmented overlap anyway, the constraint fixes
+#: only the monopole, and the harder waves cost about five times the grid egg-box on oxygen (measured
+#: with the generator's smooth waves, ``paw::generate::waves``); the filter, which earns its place for
+#: PAW-LCAO, earns it for this family a fortiori.
+UPAW_FAMILY_SPEC = _register(
+    UPAW_FAMILY, "unitary projector augmented wave (Ivanov 2024, arXiv:2408.03159): PAW-LCAO with q = 0, "
+    "so T is unitary and the pseudo states are orthonormal",
+    lambda symbol, **options: generate_upaw(symbol, **options), get_upaw, aliases=("unitary-paw-lcao",),
+)

@@ -482,6 +482,25 @@ fn run_log_active_space<'py>(
     Ok((lines(py, fields)?, out))
 }
 
+/// `([EMBEDDING] lines, {table: rows})` of the embedding whose diagnostics (the JSON that
+/// `result.embedding` holds) are `diagnostics`, with the energies in `unit`.
+#[pyfunction]
+fn run_log_embedding<'py>(
+    py: Python<'py>,
+    diagnostics: &Bound<'py, PyAny>,
+    unit: &str,
+) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+    let value: serde_json::Value =
+        serde_json::from_str(&crate::request::json_text(diagnostics)?)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    let (fields, tables) = run_log::embedding(&value, unit).map_err(error)?;
+    let out = PyDict::new(py);
+    for (name, rows) in tables {
+        out.set_item(name, rows)?;
+    }
+    Ok((lines(py, fields)?, out))
+}
+
 /// `(lineage lines, start energy)` of a run that did not start from the reference. A resumed run
 /// (`resumed`, from `snapshot_lineage`, restored from `path`) states what it was restored from,
 /// and its first `dE` is measured from the restored energy. A search with `transfer=True`
@@ -1132,6 +1151,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(crate::run_log_render::run_log_parse, m)?)?;
     m.add_class::<crate::run_log_render::PyRunLogRenderer>()?;
     m.add_function(wrap_pyfunction!(run_log_active_space, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_embedding, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_optimizer_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_search_summary, m)?)?;

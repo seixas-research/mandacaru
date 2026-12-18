@@ -261,7 +261,7 @@ fn an_untruncated_spinor_double_factorization_has_the_dense_force() {
                 &ctx,
                 &[1, 1],
                 pos,
-                16.0,
+                10.0,
                 0.3,
                 (vec![sp], vec![0, 0], arrays),
                 "dual",

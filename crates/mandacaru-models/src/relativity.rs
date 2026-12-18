@@ -7,7 +7,7 @@
 //! `-(l+1)` / `+l` are the two Dirac branches. The bound-state problem stays a symmetric
 //! tridiagonal eigenproblem (`M^{-1/2} A M^{-1/2}`, eigenvalue `2 eps`), re-solved with `M`
 //! rebuilt from the previous eigenvalue.
-use super::invalid;
+use super::{invalid, radial_grid::RadialGrid};
 use mandacaru_math::{kernels, radial::gradient, Context, Result};
 
 /// Speed of light in atomic units (CODATA 2022 inverse fine-structure constant).
@@ -390,7 +390,210 @@ pub fn solve_radial(
     energy_guess: Option<f64>,
     terms: Option<&PotentialTerms>,
 ) -> Result<(Vec<f64>, f64)> {
+    solve_radial_with(
+        ctx,
+        r,
+        potential,
+        l,
+        n_nodes,
+        (treatment, kappa),
+        z,
+        (energy_guess, terms),
+        None,
+    )
+}
+
+/// The symmetric tridiagonal matrix `(diagonal, off-diagonal)` of the radial equation of `l`
+/// at the trial energy `energy`, and the eigenvalue it has there (`energy` nonrelativistically,
+/// `2 energy` for the matrix of the large component `P`). `extra` is the matrix of a kinetic
+/// operator added to the Hamiltonian ([`solve_radial_with`]); `stencil` is the `(diagonal,
+/// off-diagonal)` of `-d^2/dr^2` of a mapped grid (`radial_grid::RadialGrid::stencil`), `None`
+/// on the uniform grid, where it is `(2, -1) / step^2`.
+fn radial_matrix(
+    r: &[f64],
+    potential: &[f64],
+    l: usize,
+    (treatment, k): (Treatment, i32),
+    energy: f64,
+    terms: &PotentialTerms,
+    (extra, stencil): (Option<(&[f64], &[f64])>, Option<(&[f64], &[f64])>),
+) -> (Vec<f64>, Vec<f64>, f64) {
     let n = r.len();
+    let step = r[1] - r[0];
+    let ll = (l * (l + 1)) as f64;
+    if treatment == Treatment::None {
+        let diagonal = (0..n)
+            .map(|i| {
+                stencil.map_or(1.0 / (step * step), |(d, _)| 0.5 * d[i])
+                    + potential[i]
+                    + ll / (2.0 * r[i] * r[i])
+                    + extra.map_or(0., |(d, _)| d[i])
+            })
+            .collect::<Vec<_>>();
+        let off = (0..n - 1)
+            .map(|i| {
+                stencil.map_or(-0.5 / (step * step), |(_, o)| 0.5 * o[i])
+                    + extra.map_or(0., |(_, o)| o[i])
+            })
+            .collect::<Vec<_>>();
+        return (diagonal, off, energy);
+    }
+    let (mass, dm) = mass_factor(potential, energy, terms);
+    let darwin = terms.darwin_spin_orbit(r, k, &mass);
+    let inverse = mass.iter().map(|m| 1.0 / m.sqrt()).collect::<Vec<_>>();
+    let diagonal = (0..n)
+        .map(|i| {
+            let bracket = 2.0 * ll / (2.0 * r[i] * r[i])
+                + darwin[i]
+                + 3.0 * dm[i] * dm[i] / (4.0 * mass[i] * mass[i])
+                + 2.0 * mass[i] * potential[i];
+            (stencil.map_or(2.0 / (step * step), |(d, _)| d[i]) + bracket) * inverse[i] * inverse[i]
+                + 2. * extra.map_or(0., |(d, _)| d[i])
+        })
+        .collect::<Vec<_>>();
+    let off = (0..n - 1)
+        .map(|i| {
+            stencil.map_or(-1.0 / (step * step), |(_, o)| o[i]) * inverse[i] * inverse[i + 1]
+                + 2. * extra.map_or(0., |(_, o)| o[i])
+        })
+        .collect::<Vec<_>>();
+    (diagonal, off, 2. * energy)
+}
+
+fn nr_matrix(
+    r: &[f64],
+    potential: &[f64],
+    l: usize,
+    extras: (Option<(&[f64], &[f64])>, Option<(&[f64], &[f64])>),
+) -> (Vec<f64>, Vec<f64>, f64) {
+    let terms = PotentialTerms {
+        z: 0.,
+        dv: Vec::new(),
+        d_smooth: Vec::new(),
+        d2_smooth: Vec::new(),
+    };
+    radial_matrix(
+        r,
+        potential,
+        l,
+        (Treatment::None, SCALAR_KAPPA),
+        0.,
+        &terms,
+        extras,
+    )
+}
+
+/// [`solve_radial`] with `extra`, the symmetric tridiagonal matrix `(diagonal, off-diagonal)`
+/// of a kinetic operator added to the Hamiltonian of the large component `P` (the
+/// kinetic-energy-density term of a meta-GGA, `generalized_kohn_sham`): in a relativistic
+/// treatment it is added to the matrix of `P`, whose eigenvalue is `2 eps`, so it enters twice.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_radial_with(
+    ctx: &Context,
+    r: &[f64],
+    potential: &[f64],
+    l: usize,
+    n_nodes: usize,
+    (treatment, kappa): (Treatment, Option<i32>),
+    z: f64,
+    (energy_guess, terms): (Option<f64>, Option<&PotentialTerms>),
+    extra: Option<(&[f64], &[f64])>,
+) -> Result<(Vec<f64>, f64)> {
+    let (mut vector, eps) = eigenstate(
+        ctx,
+        r,
+        potential,
+        l,
+        n_nodes,
+        (treatment, kappa),
+        z,
+        (energy_guess, terms),
+        (extra, None),
+    )?;
+    normalize(&mut vector, r);
+    Ok((vector, eps))
+}
+
+/// The radial equation on a mapped grid ([`RadialGrid`]): `(phi, eps)` with `phi = sqrt(dr/dt)
+/// P` normalized to `sum phi^2 step = 1` (so `int P^2 dr = 1`), positive where it first leaves
+/// zero. `terms` are the derivatives of the whole potential, nucleus included
+/// ([`RadialGrid::potential_terms`]), and `energy_guess` seeds `M`. `extra` is the matrix of a
+/// kinetic operator on the Euclidean-normalized vector `phi sqrt(step)`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_radial_mapped(
+    ctx: &Context,
+    grid: &RadialGrid,
+    potential: &[f64],
+    l: usize,
+    n_nodes: usize,
+    (treatment, kappa): (Treatment, Option<i32>),
+    (energy_guess, terms): (Option<f64>, &PotentialTerms),
+    extra: Option<(&[f64], &[f64])>,
+) -> Result<(Vec<f64>, f64)> {
+    let (mut vector, eps) = eigenstate(
+        ctx,
+        grid.r(),
+        potential,
+        l,
+        n_nodes,
+        (treatment, kappa),
+        0.,
+        (energy_guess, Some(terms)),
+        (extra, grid.stencil()),
+    )?;
+    grid.normalize(&mut vector);
+    Ok((vector, eps))
+}
+
+/// The symmetric tridiagonal matrix `(diagonal, off-diagonal, eigenvalue)` of the radial
+/// equation of `l` on a mapped grid at the trial energy `energy`: the matrix
+/// [`solve_radial_mapped`] diagonalizes, for the solutions of the equation at an energy that is
+/// not an eigenvalue (scattering waves, node counts). `terms` are those of the whole potential.
+pub fn mapped_matrix(
+    grid: &RadialGrid,
+    potential: &[f64],
+    l: usize,
+    (treatment, kappa): (Treatment, Option<i32>),
+    energy: f64,
+    terms: &PotentialTerms,
+) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+    let k = match treatment {
+        Treatment::None => return Err(invalid("the mapped grid is for a relativistic equation")),
+        Treatment::Scalar => SCALAR_KAPPA,
+        Treatment::Dirac => kappa
+            .ok_or_else(|| mandacaru_math::Error::Invalid("Dirac solver requires kappa".into()))?,
+    };
+    Ok(radial_matrix(
+        grid.r(),
+        potential,
+        l,
+        (treatment, k),
+        energy,
+        terms,
+        (None, grid.stencil()),
+    ))
+}
+
+/// The eigenvector (Euclidean unit norm, any sign) and level of the radial equation, on the
+/// uniform grid or, with a `stencil`, on a mapped one.
+#[allow(clippy::too_many_arguments)]
+fn eigenstate(
+    ctx: &Context,
+    r: &[f64],
+    potential: &[f64],
+    l: usize,
+    n_nodes: usize,
+    (treatment, kappa): (Treatment, Option<i32>),
+    z: f64,
+    (energy_guess, terms): (Option<f64>, Option<&PotentialTerms>),
+    (extra, stencil): (Option<(&[f64], &[f64])>, Option<(&[f64], &[f64])>),
+) -> Result<(Vec<f64>, f64)> {
+    let n = r.len();
+    if extra.is_some_and(|(d, o)| d.len() != n || o.len() != n - 1) {
+        return Err(invalid(
+            "the extra kinetic operator does not match the grid",
+        ));
+    }
     if n < 4 || potential.len() != n {
         return Err(invalid(
             "radial solve needs matching grids of at least 4 points",
@@ -399,20 +602,13 @@ pub fn solve_radial(
     if treatment == Treatment::Dirac && kappa.is_none() {
         return Err(invalid("treatment 'dirac' needs kappa"));
     }
-    let step = r[1] - r[0];
-    let ll = (l * (l + 1)) as f64;
     let nonrelativistic = || -> Result<(Vec<f64>, f64)> {
-        let diagonal = (0..n)
-            .map(|i| 1.0 / (step * step) + potential[i] + ll / (2.0 * r[i] * r[i]))
-            .collect::<Vec<_>>();
-        let off = vec![-0.5 / (step * step); n - 1];
+        let (diagonal, off, _) = nr_matrix(r, potential, l, (extra, stencil));
         let (value, vector) = kernels::eigenpair(ctx, &diagonal, &off, n_nodes)?;
         Ok((vector.as_slice().to_vec(), value))
     };
     if treatment == Treatment::None {
-        let (mut u, eps) = nonrelativistic()?;
-        normalize(&mut u, r);
-        return Ok((u, eps));
+        return nonrelativistic();
     }
     let mut eps = match energy_guess {
         Some(e) => e,
@@ -434,21 +630,15 @@ pub fn solve_radial(
     let mut vector = Vec::new();
     let mut last_change = f64::INFINITY;
     for _ in 0..ITERATIONS {
-        let (mass, dm) = mass_factor(potential, eps, terms);
-        let darwin = terms.darwin_spin_orbit(r, k, &mass);
-        let inverse = mass.iter().map(|m| 1.0 / m.sqrt()).collect::<Vec<_>>();
-        let diagonal = (0..n)
-            .map(|i| {
-                let bracket = 2.0 * ll / (2.0 * r[i] * r[i])
-                    + darwin[i]
-                    + 3.0 * dm[i] * dm[i] / (4.0 * mass[i] * mass[i])
-                    + 2.0 * mass[i] * potential[i];
-                (2.0 / (step * step) + bracket) * inverse[i] * inverse[i]
-            })
-            .collect::<Vec<_>>();
-        let off = (0..n - 1)
-            .map(|i| -1.0 / (step * step) * inverse[i] * inverse[i + 1])
-            .collect::<Vec<_>>();
+        let (diagonal, off, _) = radial_matrix(
+            r,
+            potential,
+            l,
+            (treatment, k),
+            eps,
+            terms,
+            (extra, stencil),
+        );
         let (value, v) = kernels::eigenpair(ctx, &diagonal, &off, n_nodes)?;
         vector = v.as_slice().to_vec();
         let new = 0.5 * value;
@@ -459,6 +649,5 @@ pub fn solve_radial(
         }
         last_change = change;
     }
-    normalize(&mut vector, r);
     Ok((vector, eps))
 }

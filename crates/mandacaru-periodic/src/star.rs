@@ -533,6 +533,9 @@ pub struct ImageCensus {
     pub nontrivial_phase: usize,
     /// Images whose atoms land in another cell (`R_s tau_a + t_s - tau_b` not zero for some atom).
     pub with_lattice_shift: usize,
+    /// Images reached through time reversal: a time-reversed image of a nonmagnetic crystal, or an
+    /// antiunitary operation of a magnetic one.
+    pub reversed: usize,
 }
 
 impl Reduction {
@@ -545,6 +548,9 @@ impl Reduction {
         for (q, star) in self.stars.iter().enumerate() {
             for image in star {
                 out.images += 1;
+                if image.reversed {
+                    out.reversed += 1;
+                }
                 let fractional = inverse * self.translations[image.op];
                 if fractional.iter().any(|x| (x - x.round()).abs() > 1e-9) {
                     out.by_translation += 1;

@@ -8,10 +8,10 @@
 use super::{
     core_exchange::FrozenCore,
     invalid,
-    multipole::{angular_grid, shape_at, AZIMUTHAL_POINTS, POLAR_POINTS},
+    multipole::{angular_grid_in, shape_at, AZIMUTHAL_POINTS, POLAR_POINTS},
     onecenter_radial::{radial_coulomb, radial_coulomb_weighted},
 };
-use mandacaru_math::{product, spline::simpson_weights, Result};
+use mandacaru_math::{product, spline::simpson_weights, Real, Result};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -68,11 +68,15 @@ pub fn layout(species: &SpeciesView<'_>) -> Vec<Projector> {
     out
 }
 
-pub fn harmonic(l: usize, m: i32, point: [f64; 3]) -> f64 {
+pub fn harmonic<R: Real>(l: usize, m: i32, point: [R; 3]) -> R {
     mandacaru_math::angular::cartesian(l, m, point)
 }
 pub fn angular_rule(polar: usize, azimuthal: usize) -> Result<Vec<([f64; 3], f64)>> {
-    let (theta, phi, weights) = angular_grid(polar, azimuthal)?;
+    angular_rule_in::<f64>(polar, azimuthal)
+}
+/// [`angular_rule`] in the scalar `R`: the unit directions and the weights of the product rule.
+pub fn angular_rule_in<R: Real>(polar: usize, azimuthal: usize) -> Result<Vec<([R; 3], R)>> {
+    let (theta, phi, weights) = angular_grid_in::<R>(polar, azimuthal)?;
     Ok(theta
         .into_iter()
         .zip(phi)
@@ -93,11 +97,11 @@ fn linear(x: &[f64], y: &[f64], at: f64) -> f64 {
         y[i - 1] + (y[i] - y[i - 1]) * (at - x[i - 1]) / (x[i] - x[i - 1])
     }
 }
-pub fn coulomb(r: &[f64], a: &[f64], b: &[f64], l: usize) -> f64 {
+pub fn coulomb<R: mandacaru_math::Real>(r: &[R], a: &[R], b: &[R], l: usize) -> R {
     if r.len() < 3 {
-        return 0.;
+        return R::ZERO;
     }
-    radial_coulomb(r, a, b, l).unwrap_or(0.)
+    radial_coulomb(r, a, b, l).unwrap_or(R::ZERO)
 }
 
 /// Points of the radial quadrature of the one-center pair tables.

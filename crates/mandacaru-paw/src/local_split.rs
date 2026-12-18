@@ -16,6 +16,27 @@ use std::f64::consts::PI;
 pub const ORBIT_MATCH: f64 = 1e-3;
 /// Offset (Bohr) added to the last radius that deviates from the ionic tail.
 const TAIL_MARGIN: f64 = 0.01;
+/// The width of the Gaussian ion in units of the grid's coarsest node spacing: the one number the
+/// molecular and the crystal setups and the reciprocal tables of a species share.
+pub const ION_WIDTH_PER_SPACING: f64 = 1.4;
+/// The Gaussian ion width (Bohr) below which the default width does not follow the grid spacing:
+/// the energy does not depend on the width, so the floor bounds the cost of the crystal's dense
+/// reciprocal sums (their radius is `ION_ENVELOPE_REACH / sigma`), and a finer grid resolves a
+/// wider Gaussian just as well.
+pub const ION_WIDTH_FLOOR: f64 = 0.3;
+/// The dense sums of the Gaussian ions carry the envelope `exp(-sigma^2 G^2)` (the ions'
+/// self-interaction) and run to `G = ION_ENVELOPE_REACH / sigma` at least: the envelope there is
+/// `exp(-ION_ENVELOPE_REACH^2)`, 1e-10, and the sum's remainder, about a hundred times the
+/// envelope, stays below 1e-8 Ha. A fixed radius loses the envelope below `sigma = 0.3` bohr (the
+/// energy of fcc copper falls by 4e-5 Ha at `sigma = 0.25`, 10 mHa at 0.2, 0.17 Ha at 0.17).
+pub const ION_ENVELOPE_REACH: f64 = 4.8;
+
+/// The default Gaussian ion width (Bohr) of a grid whose coarsest node spacing is `spacing`:
+/// [`ION_WIDTH_PER_SPACING`] spacings, never below [`ION_WIDTH_FLOOR`]. The one rule of the
+/// crystal setup, the plane-wave basis, the molecular setup and the reciprocal-table report.
+pub fn ion_width(spacing: f64) -> f64 {
+    (ION_WIDTH_PER_SPACING * spacing).max(ION_WIDTH_FLOOR)
+}
 
 /// `-Z erf(r / (sqrt(2) sigma)) / r`, the potential of a Gaussian ion; the `r -> 0`
 /// limit `-Z sqrt(2/pi) / sigma` is taken explicitly.

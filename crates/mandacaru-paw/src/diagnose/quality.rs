@@ -125,6 +125,40 @@ pub fn residual_kinetic(dataset: &PawDataset) -> BTreeMap<usize, f64> {
         .collect()
 }
 
+/// The plane-wave cutoff (eV) whose wave vector the hardness of every partial wave is judged at.
+pub const PARTIAL_WAVE_CUTOFF_EV: f64 = 900.0;
+
+/// A partial wave, occupied or scattering, may keep at most this kinetic energy (Hartree) above
+/// the wave vector of [`PARTIAL_WAVE_CUTOFF_EV`]. Measured on copper (a = 3.63 Angstrom, PBE, k6,
+/// total energy and pressure at 500, 900 and 1400 eV) on eight datasets built by changing only the
+/// second p and second d references: the energy lowering from 900 to 1400 eV is 0.3 to 0.5 of the
+/// kinetic energy the partial waves hold between those two wave vectors, and the pressure holds
+/// within 1.1 GPa from 500 to 1400 eV when no wave keeps more than 0.0089 Ha above 900 eV
+/// (second d), against 2.7 GPa at 0.0139 Ha, 2.8 GPa at 0.0197 Ha, 22 GPa at 0.043 Ha and 31 GPa at
+/// 0.087 Ha (the v4 file: its second p keeps 0.087 Ha and its second d 0.043 Ha above 900 eV
+/// while its occupied waves keep 0.006 and 0.003 Ha, so G7 passed it). One partial wave above
+/// 0.01 Ha is a file whose plane-wave energy and pressure drift with the cutoff.
+pub const PARTIAL_WAVE_TAIL_TOLERANCE: f64 = 0.01;
+
+/// `{(l, index): kinetic energy above the wave vector of [`PARTIAL_WAVE_CUTOFF_EV`]}` (Hartree)
+/// of every smooth partial wave of every channel, occupied or scattering ([`kinetic_above`]).
+pub fn partial_wave_tails(
+    ctx: &Context,
+    dataset: &PawDataset,
+) -> Result<BTreeMap<(usize, usize), f64>> {
+    let q = (2. * PARTIAL_WAVE_CUTOFF_EV / mandacaru_math::units::HARTREE_TO_EV).sqrt();
+    let mut out = BTreeMap::new();
+    for (&l, channel) in &dataset.channels {
+        for index in 0..channel.residual_kinetic.data().len() {
+            out.insert(
+                (l as usize, index),
+                kinetic_above(ctx, dataset, l as usize, index, q)?,
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// The channels of [`residual_kinetic`] above [`HARDNESS_TOLERANCE`]; a residual that is not a
 /// number is hard.
 pub fn hardness(dataset: &PawDataset) -> BTreeMap<usize, f64> {

@@ -78,7 +78,7 @@ fn the_slater_integral_refuses_fewer_than_two_points() {
         }
     }
     // Two points is the smallest supported grid (a trapezoid).
-    let value = radial_coulomb(&[0., 1.], &[1., 1.], &[1., 1.], 0).unwrap();
+    let value: f64 = radial_coulomb(&[0., 1.], &[1., 1.], &[1., 1.], 0).unwrap();
     assert!(value.is_finite());
 }
 
@@ -389,7 +389,7 @@ fn a_screened_kernel_leaves_less_than_the_bare_one_and_the_exchange_symmetry_hol
 
 #[test]
 fn angular_couplings_follow_the_addition_theorem() {
-    let mut couplings = Couplings::new().unwrap();
+    let mut couplings = Couplings::<f64>::new().unwrap();
     let s = Projector { l: 0, m: 0, ..S };
     let p = Projector { l: 1, m: 0, ..S };
     assert!((couplings.angular(0, &s, &s, &s, &s).re - 1.).abs() < 1e-12);

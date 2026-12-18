@@ -508,7 +508,7 @@ fn the_unrestricted_weak_kick_response_is_the_unrestricted_casida_response_funct
         assert!(state.converged && state.method == mandacaru_models::spin::SpinRep::Unrestricted);
         let operator = Unrestricted::new(&integrals, &state, Kernel::Adiabatic).unwrap();
         let lines = unrestricted_lines(&integrals, &operator, 2);
-        let errors: Vec<f64> = [0.1, 0.05]
+        let errors: Vec<f64> = [0.2, 0.1]
             .iter()
             .map(|&dt| {
                 let request = tight([0., 0., 1.], 1e-3, Scheme::Aetrs, dt, 3.);
@@ -517,7 +517,7 @@ fn the_unrestricted_weak_kick_response_is_the_unrestricted_casida_response_funct
             })
             .collect();
         eprintln!(
-            "{method} H2+: V9 errors {:.3e} (dt 0.1), {:.3e} (dt 0.05)",
+            "{method} H2+: V9 errors {:.3e} (dt 0.2), {:.3e} (dt 0.1)",
             errors[0], errors[1]
         );
         assert!(

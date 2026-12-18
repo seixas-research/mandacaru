@@ -36,6 +36,20 @@
 //! one contraction of an effective two-body density in Coulomb forms
 //! (`Ground::hartree_fock_explicit`, forms of [`two_body`]: no `m^4` tensor).
 //!
+//! The spheres' exact one-center Hartree and exchange-correlation remainders
+//! ([`crate::sphere_terms`], the molecule's twin of the crystal's) see the density only through
+//! each atom's projected matrix, so they enter the same way: their first-order Fock
+//! (`Ground::sphere_focks`) is in `F1`, the `t^2` coefficient of their operators along `T` in the
+//! third-order term, and the explicit derivative is the bilinear force of a density and a set of
+//! operators ([`crate::paw::gradient::sphere_operator_force`]): the density is `D +- P` or
+//! `D +- T` and the operators are the reference's plus the first change along the direction (and,
+//! along `T`, the second), which `Ground::sphere_direction` forms, so no point functional is ever
+//! evaluated at the unphysical `D +- T`. The Hartree remainder is quadratic (its second change is
+//! zero); a meta-GGA, a hybrid or a nonlocal correlation keeps the sphere's linear exchange-
+//! correlation ([`crate::sphere_terms::MolecularSpheres::xc_linearization`]) and takes the
+//! Hartree remainder alone. Imaginary (antisymmetric) directions have no real symmetric part for
+//! the sphere to see.
+//!
 //! DFT+U (Dudarev and Liechtenstein) on a Kohn-Sham reference is quadratic in the shell
 //! occupations, so its first-order Fock of a general change and its imaginary Fock are exact by
 //! the shell map (`MolecularHubbard::shell_linear`), its third-order change is zero, the
@@ -66,7 +80,7 @@
 //!
 //! Atomic units: Hartree and Hartree per Bohr.
 use super::{invalid, meta, response::mo_samples, two_body, Request, Response, Spin, Unrestricted};
-use crate::paw::gradient::Occupied;
+use crate::paw::gradient::{sphere_operator_force, sphere_samples, Occupied, SphereOperators};
 use crate::real::MolecularReal;
 use crate::variational_gradient::cphf::Hessian;
 use crate::{dft, forces::Gradient, paw_forces::Frozen, MeanField, MolecularIntegrals};
@@ -246,6 +260,39 @@ struct Hybrid<R: MolecularReal> {
     )>,
 }
 
+/// The reference the spheres' remainders ([`crate::sphere_terms`]) are differentiated at: the
+/// functional and the two spins' densities (orthonormal frame; a closed shell's is held twice).
+struct SphereGround<R: MolecularReal> {
+    functional: String,
+    densities: [DMatrix<Complex<R>>; 2],
+}
+
+/// The spheres' operators of every atom and spin at a density, or one of their changes along a
+/// direction ([`Ground::sphere_value`], [`Ground::sphere_direction`]).
+pub(crate) type SphereOps<R> = SphereOperators<R>;
+
+/// `sum_i c_i ops_i`: the operators of a shifted density, from the reference's and the changes along
+/// the direction.
+pub(crate) fn combine_ops<R: MolecularReal>(terms: &[(R, &SphereOps<R>)]) -> SphereOps<R> {
+    let (_, first) = terms[0];
+    let mut out: SphereOps<R> = first
+        .iter()
+        .map(|atom| {
+            atom.iter()
+                .map(|m| DMatrix::zeros(m.nrows(), m.ncols()))
+                .collect()
+        })
+        .collect();
+    for (weight, ops) in terms {
+        for (o, p) in out.iter_mut().zip(ops.iter()) {
+            for (o, p) in o.iter_mut().zip(p) {
+                *o += p * *weight;
+            }
+        }
+    }
+    out
+}
+
 /// The ground-state pieces the Lagrangian reuses, in the canonical orbitals of the reference.
 pub(crate) struct Ground<'a, R: MolecularReal = f64> {
     integrals: &'a MolecularIntegrals<R>,
@@ -256,6 +303,14 @@ pub(crate) struct Ground<'a, R: MolecularReal = f64> {
     semilocal: Option<Semilocal<R>>,
     /// HSE06 only.
     hybrid: Option<Hybrid<R>>,
+    /// The spheres' exact Hartree and exchange-correlation remainders at the reference
+    /// (Kohn-Sham, molecules whose setup carries them).
+    spheres: Option<SphereGround<R>>,
+    /// The derivative samples of the projections, formed on the first sphere force.
+    sphere_samples: std::cell::OnceCell<Vec<[DMatrix<R>; 3]>>,
+    /// The spheres' exchange-correlation Hessians at the reference, formed on the first kernel
+    /// application of a response solve.
+    sphere_hessians: crate::sphere_terms::SphereHessians<R>,
     /// The weights of the PAW compensation pair factors (Kohn-Sham).
     weights: Vec<R>,
     /// The weights of the Coulomb pair factors (Hartree-Fock).
@@ -294,7 +349,9 @@ pub(crate) fn check<R: MolecularReal>(
         );
     }
     if request.coupling != realtime::Kernel::Adiabatic {
-        return Err(invalid("excited-state forces follow the adiabatic kernel of the functional (kernel='adiabatic')"));
+        return Err(invalid(
+            "excited-state forces follow the adiabatic kernel of the functional (kernel='adiabatic')",
+        ));
     }
     let Some(name) = reference.functional.as_deref() else {
         if integrals
@@ -302,7 +359,9 @@ pub(crate) fn check<R: MolecularReal>(
             .as_ref()
             .is_some_and(|c| c.hubbard.is_some())
         {
-            return unsupported("Hartree-Fock excited-state forces with hubbard_u are not implemented (the ground-state Hartree-Fock gradient has no +U term)");
+            return unsupported(
+                "Hartree-Fock excited-state forces with hubbard_u are not implemented (the ground-state Hartree-Fock gradient has no +U term)",
+            );
         }
         if reference.method == SpinRep::Spinor {
             integrals.require_hartree_fock_core()?;
@@ -314,9 +373,7 @@ pub(crate) fn check<R: MolecularReal>(
     let definition = mandacaru_models::functional(name)?;
     if reference.method == SpinRep::Spinor {
         return match definition.semilocal {
-            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan | Kind::Hse06 => {
-                Ok(Model::Spinor)
-            }
+            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::R2scan | Kind::Hse06 => Ok(Model::Spinor),
             _ => unsupported(
                 "excited-state forces of a spinor reference are implemented for xc='lda', xc='pbe', xc='pbe+rvv10', xc='r2scan', and xc='r2scan+rvv10'",
             ),
@@ -331,6 +388,34 @@ pub(crate) fn check<R: MolecularReal>(
             "excited-state forces are implemented for Hartree-Fock, xc='lda', xc='pbe', xc='pbe+rvv10', xc='hse06', xc='r2scan', and xc='r2scan+rvv10'",
         ),
     }
+}
+
+/// The occupied-orbital entries of symmetric matrices `(x, raw, spin, energy_weighted)`: the
+/// eigenvectors of each (carried to the raw atomic basis by `raw`) with their eigenvalues as
+/// signed weights, in the density role or, with `energy_weighted`, the overlap term's.
+pub(super) fn signed_orbitals<R: MolecularReal>(
+    matrices: &[(&DMatrix<R>, &DMatrix<R>, usize, bool)],
+) -> Result<Vec<Occupied<R>>> {
+    let mut orbitals = Vec::new();
+    let half = R::constant(0.5);
+    let cutoff = raised_tolerance::<R>(1e-14, 16);
+    for &(matrix, raw, spin, energy_role) in matrices {
+        let (values, vectors) = real_eigen((matrix + matrix.transpose()) * half)?;
+        let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
+        for (j, &value) in values.iter().enumerate() {
+            if value.mag() <= cutoff * largest {
+                continue;
+            }
+            orbitals.push(Occupied {
+                spin,
+                weight: if energy_role { R::ZERO } else { value },
+                energy: R::ZERO,
+                w_weight: if energy_role { value } else { R::ZERO },
+                ao: (raw * vectors.column(j)).iter().copied().collect(),
+            });
+        }
+    }
+    Ok(orbitals)
 }
 
 /// The ground-state force contraction at given spin densities: `valence` (`[spin][point]`, as
@@ -366,25 +451,7 @@ pub(super) fn frozen_contraction<R: MolecularReal>(
     // The contraction below holds the grid actions of every orbital: the solver and its work
     // arrays are not needed past the Hartree potential.
     drop((poisson, source, solved));
-    let mut orbitals = Vec::new();
-    let half = R::constant(0.5);
-    let cutoff = raised_tolerance::<R>(1e-14, 16);
-    for &(matrix, raw, spin, energy_role) in matrices {
-        let (values, vectors) = real_eigen((matrix + matrix.transpose()) * half)?;
-        let largest = values.iter().fold(R::ZERO, |a, v| a.larger(v.mag()));
-        for (j, &value) in values.iter().enumerate() {
-            if value.mag() <= cutoff * largest {
-                continue;
-            }
-            orbitals.push(Occupied {
-                spin,
-                weight: if energy_role { R::ZERO } else { value },
-                energy: R::ZERO,
-                w_weight: if energy_role { value } else { R::ZERO },
-                ao: (raw * vectors.column(j)).iter().copied().collect(),
-            });
-        }
-    }
+    let orbitals = signed_orbitals(matrices)?;
     let frozen = Frozen {
         functional: None,
         unrestricted: true,
@@ -445,9 +512,11 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
         let n = integrals.grid.index.points();
         let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
         let mut screened = None;
+        let mut sphere_functional = None;
         let semilocal = match model {
             Model::Semilocal(kind) => {
                 let functional = reference.functional.as_deref().unwrap_or(kind.name());
+                sphere_functional = Some(functional.to_string());
                 let screening = integrals.screening(functional)?;
                 // A meta-GGA's Fock matrix needs the orbital gradients, as in the SCF.
                 let orbital_gradients = if mandacaru_models::functional(functional)?.requires_tau {
@@ -519,7 +588,7 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             }
             Model::HartreeFock => None,
             Model::Spinor => {
-                return Err(invalid("a spinor reference has no collinear ground pieces"))
+                return Err(invalid("a spinor reference has no collinear ground pieces"));
             }
         };
         // Hartree-Fock: the pair factors of the integrals the response's Hessian uses.
@@ -598,10 +667,33 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             }
             None => None,
         };
+        let spheres = sphere_functional
+            .filter(|_| {
+                integrals
+                    .corrections
+                    .as_ref()
+                    .is_some_and(|c| c.spheres.is_some())
+            })
+            .map(|functional| {
+                let d = &reference.densities;
+                SphereGround {
+                    functional,
+                    densities: [d[0].clone(), d.get(1).unwrap_or(&d[0]).clone()],
+                }
+            });
         Ok(Self {
             integrals,
             m: integrals.m(),
             hybrid,
+            spheres,
+            sphere_samples: std::cell::OnceCell::new(),
+            sphere_hessians: crate::sphere_terms::SphereHessians::new(
+                integrals
+                    .corrections
+                    .as_ref()
+                    .and_then(|c| c.spheres.as_ref())
+                    .map_or(0, |s| s.len()),
+            ),
             channels,
             weights: match paw {
                 Some(paw) if semilocal.is_some() => paw.pairs.weights().map(R::constant).collect(),
@@ -610,6 +702,104 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             semilocal,
             factor_weights,
         })
+    }
+    /// The orthonormal-frame spin matrices of the canonical-orbital matrices `x`: `C x C^T`.
+    fn framed(&self, x: [&DMatrix<R>; 2]) -> [DMatrix<Complex<R>>; 2] {
+        [0, 1].map(|s| {
+            let c = &self.channel(s).frame;
+            (c * x[s] * c.transpose()).map(|z| Complex::new(z, R::ZERO))
+        })
+    }
+    /// The spheres of the molecule, when the reference carries their remainders.
+    fn spheres(&self) -> Option<(&crate::sphere_terms::MolecularSpheres, &SphereGround<R>)> {
+        let ground = self.spheres.as_ref()?;
+        let spheres = self.integrals.corrections.as_ref()?.spheres.as_ref()?;
+        Some((spheres, ground))
+    }
+    /// The spheres' operators at the reference density: `O_s = dE/dP_s` of every atom and spin
+    /// (projector layout). `None` without the remainders.
+    pub(crate) fn sphere_value(&self) -> Result<Option<SphereOps<R>>> {
+        let Some((spheres, ground)) = self.spheres() else {
+            return Ok(None);
+        };
+        self.sphere_operators_at(spheres, &ground.functional, &ground.densities)
+            .map(Some)
+    }
+    /// The operators of the spin densities `d` (orthonormal frame).
+    fn sphere_operators_at(
+        &self,
+        spheres: &crate::sphere_terms::MolecularSpheres,
+        functional: &str,
+        d: &[DMatrix<Complex<R>>; 2],
+    ) -> Result<SphereOps<R>> {
+        (0..spheres.len())
+            .map(|atom| {
+                let p = [0, 1].map(|s| spheres.project_real(atom, &d[s]));
+                Ok(spheres
+                    .atom(&self.integrals.context, functional, atom, &p)?
+                    .operators)
+            })
+            .collect()
+    }
+    /// The first and second change (`t` and `t^2` coefficient) of the spheres' operators at the
+    /// reference along the symmetric canonical-orbital directions `x`: per atom and spin, in the
+    /// projector layout. The second is formed only with `second`. `None` without the remainders.
+    pub(crate) fn sphere_direction(
+        &self,
+        x: [&DMatrix<R>; 2],
+        second: bool,
+    ) -> Result<Option<(SphereOps<R>, SphereOps<R>)>> {
+        let Some((spheres, ground)) = self.spheres() else {
+            return Ok(None);
+        };
+        let delta = self.framed(x);
+        let (mut first, mut twice): (SphereOps<R>, SphereOps<R>) = (vec![], vec![]);
+        for atom in 0..spheres.len() {
+            let p = [0, 1].map(|s| spheres.project_real(atom, &ground.densities[s]));
+            let dp = [0, 1].map(|s| spheres.project_real(atom, &delta[s]));
+            let change = spheres.atom_change(
+                &self.integrals.context,
+                &ground.functional,
+                true,
+                second,
+                atom,
+                &p,
+                &dp,
+                None,
+            )?;
+            first.push(change.first);
+            twice.push(change.second);
+        }
+        Ok(Some((first, twice)))
+    }
+    /// The spheres' Fock change `F1[x]` (canonical orbitals, per spin) of the symmetric
+    /// canonical-orbital directions `x`, and with `second` half the second change of their
+    /// operators along `x` (the `t^2` coefficient). `None` without the remainders.
+    #[allow(clippy::type_complexity)]
+    fn sphere_focks(
+        &self,
+        x: [&DMatrix<R>; 2],
+        second: bool,
+    ) -> Result<Option<([DMatrix<R>; 2], [DMatrix<R>; 2])>> {
+        let Some((spheres, ground)) = self.spheres() else {
+            return Ok(None);
+        };
+        let (first, twice) = spheres.changes_with(
+            &self.integrals.context,
+            &ground.functional,
+            true,
+            second,
+            &ground.densities,
+            &self.framed(x),
+            Some(&self.sphere_hessians),
+        )?;
+        let back = |f: &[DMatrix<Complex<R>>; 2]| -> [DMatrix<R>; 2] {
+            [0, 1].map(|s| {
+                let c = &self.channel(s).frame;
+                c.transpose() * f[s].map(|z| z.re) * c
+            })
+        };
+        Ok(Some((back(&first), back(&twice))))
     }
     /// The channel of spin `s`.
     fn channel(&self, s: usize) -> &Channel<R> {
@@ -1042,6 +1232,11 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
                 *f += u;
             }
         }
+        if let Some((first, _)) = self.sphere_focks(v, false)? {
+            for (f, x) in out.iter_mut().zip(first) {
+                *f += x;
+            }
+        }
         if let Some(screened) = self.screened_fock(v)? {
             for (f, x) in out.iter_mut().zip(screened) {
                 *f += x;
@@ -1176,11 +1371,37 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
     fn fixed(&self, d: [&DMatrix<R>; 2], w: Option<[&DMatrix<R>; 2]>, v: &[R]) -> Result<Vec<R>> {
         Ok(self.fixed_gradient(d, w, v)?.total.as_slice().to_vec())
     }
+    /// [`Self::fixed_gradient`] with the spheres' operators `sphere` (those of a shifted density,
+    /// as `v` holds the potentials of one) in place of the operators of `d` itself.
+    fn fixed_with_operators(
+        &self,
+        d: [&DMatrix<R>; 2],
+        w: Option<[&DMatrix<R>; 2]>,
+        v: &[R],
+        sphere: Option<&SphereOps<R>>,
+    ) -> Result<Vec<R>> {
+        Ok(self
+            .fixed_gradient_with(d, w, v, sphere)?
+            .total
+            .as_slice()
+            .to_vec())
+    }
     fn fixed_gradient(
         &self,
         d: [&DMatrix<R>; 2],
         w: Option<[&DMatrix<R>; 2]>,
         v: &[R],
+    ) -> Result<Gradient<R>> {
+        self.fixed_gradient_with(d, w, v, None)
+    }
+    /// The fixed-density gradient (module documentation) with the spheres' operators of `d`
+    /// itself (`sphere = None`) or the ones given.
+    fn fixed_gradient_with(
+        &self,
+        d: [&DMatrix<R>; 2],
+        w: Option<[&DMatrix<R>; 2]>,
+        v: &[R],
+        sphere: Option<&SphereOps<R>>,
     ) -> Result<Gradient<R>> {
         let integrals = self.integrals;
         let ctx = &integrals.context;
@@ -1202,7 +1423,36 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             matrices.push((w[0], &self.channel(0).raw, 0, true));
             matrices.push((w[1], &self.channel(1).raw, 1, true));
         }
-        frozen_contraction(integrals, setup, valence, &matrices, Some(v), true)
+        let mut gradient = frozen_contraction(integrals, setup, valence, &matrices, Some(v), true)?;
+        if let Some((spheres, ground)) = self.spheres() {
+            // The spheres' remainders see the density through the projections alone: the force at
+            // the fixed density `d` with the operators of `d` itself, or of the shifted density
+            // the caller passes (`d` is then a direction of it, not a state).
+            let own;
+            let operators = match sphere {
+                Some(operators) => operators,
+                None => {
+                    own = self.sphere_operators_at(spheres, &ground.functional, &self.framed(d))?;
+                    &own
+                }
+            };
+            let orbitals = signed_orbitals(&matrices[..2])?;
+            if self.sphere_samples.get().is_none() {
+                let _ = self.sphere_samples.set(sphere_samples(setup, integrals)?);
+            }
+            let samples = self
+                .sphere_samples
+                .get()
+                .ok_or_else(|| invalid("no samples"))?;
+            let force = sphere_operator_force(setup, integrals, &orbitals, operators, samples)?;
+            for (t, f) in gradient.total.as_mut_slice().iter_mut().zip(&force) {
+                *t += *f;
+            }
+            gradient
+                .terms
+                .push(("sphere_remainders/projection", ctx.copy_slice(&force)?));
+        }
+        Ok(gradient)
     }
 
     /// The Kohn-Sham Fock matrices in the orthonormal frame (per spin).
@@ -1234,8 +1484,25 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
         });
         let plus_d = [&d0[0] + l[0], &d0[1] + l[1]];
         let minus_d = [&d0[0] - l[0], &d0[1] - l[1]];
-        let plus = self.fixed([&plus_d[0], &plus_d[1]], None, &along(R::ONE))?;
-        let minus = self.fixed([&minus_d[0], &minus_d[1]], None, &along(-R::ONE))?;
+        // The spheres' operators of the shifted densities: the reference's and its change along `l`.
+        let ops = match (self.sphere_value()?, self.sphere_direction(l, false)?) {
+            (Some(o0), Some((first, _))) => {
+                Some([R::ONE, -R::ONE].map(|sign| combine_ops(&[(R::ONE, &o0), (sign, &first)])))
+            }
+            _ => None,
+        };
+        let plus = self.fixed_with_operators(
+            [&plus_d[0], &plus_d[1]],
+            None,
+            &along(R::ONE),
+            ops.as_ref().map(|o| &o[0]),
+        )?;
+        let minus = self.fixed_with_operators(
+            [&minus_d[0], &minus_d[1]],
+            None,
+            &along(-R::ONE),
+            ops.as_ref().map(|o| &o[1]),
+        )?;
         let half = R::constant(0.5);
         let mut total: Vec<R> = plus
             .iter()

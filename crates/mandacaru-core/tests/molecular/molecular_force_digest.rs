@@ -153,6 +153,13 @@ impl Digests {
     }
 }
 
+/// The Kohn-Sham digests of the PAW states moved on 2026-12-18, when the spheres' one-center Hartree
+/// and (for the semilocal functionals) exchange-correlation became exact: the Hartree-Fock digests
+/// (which carry the pair tensor whole) did not move, and the identity that fixes the new ones is
+/// that the force is the derivative of the energy (`molecular_sphere_terms`, the variational-force
+/// tests of `molecular_ks_variational_force`). The old and new values are in `STATUS_LOG.md`: they
+/// moved a second time the same day, when a cold SCF began to take the exact terms late (the same
+/// fixed point by another path, forces equal to the SCF's convergence: the bits of the last digits).
 /// Off the bond axis, so every direction carries a force.
 const H2_TILTED: [[f64; 3]; 2] = [[0.05, -0.03, -0.8], [0.02, 0.04, 0.8]];
 
@@ -173,7 +180,7 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
             "pbe",
             Method::Ks("pbe"),
             [1, 1],
-            "44e97f325d2cfb8b",
+            "ea0c78af220950ba",
         ),
         (
             "lda uhf",
@@ -187,7 +194,7 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
             "pbe",
             Method::Ks("pbe"),
             [2, 1],
-            "5fa2761397869f35",
+            "a20c55e1e39beed0",
         ),
         // The dataset is the PBE one, as for every meta-GGA and screened-hybrid reference.
         (
@@ -195,7 +202,7 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
             "pbe",
             Method::Ks("r2scan"),
             [1, 1],
-            "932303e6971783f9",
+            "c548d21120c73499",
         ),
     ] {
         let base = integrals(&ctx, &H2_TILTED, functional);
@@ -212,8 +219,8 @@ fn the_float64_paw_force_of_a_dft_plus_u_state_has_its_digest() {
     let request = r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#;
     let mut digests = Digests::default();
     for (label, particles, expected) in [
-        ("pbe+u rks", [1, 1], "e2faaec3206be4ae"),
-        ("pbe+u uks", [2, 1], "a37e26536f32abcd"),
+        ("pbe+u rks", [1, 1], "c5108af62863954b"),
+        ("pbe+u uks", [2, 1], "fdd33486730421ce"),
     ] {
         let base = integrals_with(
             &ctx,
@@ -245,14 +252,19 @@ fn the_float64_paw_forces_of_spinor_states_have_their_digests() {
     digests.add(
         "lda spinor ks",
         &base.gradient(&ks).unwrap(),
-        "61df9bceeb89d01e",
+        "486b995435a98fb5",
     );
     drop((ghf, ks, base));
     assert_eq!(ctx.memory_used(), 0);
     digests.assert();
 }
 
-/// The dataset is the PBE one, as for every screened-hybrid reference.
+/// The dataset is the PBE one, as for every screened-hybrid reference. The digest moved from
+/// `e0d47b619d311507` when the spheres gained the all-electron side of the grid's
+/// `hole(0) - PBE_x` replacement (`screened_atom::screened_hybrid`, 2026-12-16): a new term in the
+/// energy, with the finite-difference force checks of the same engine unchanged; and from
+/// `4224a19e26017fd1` when the spheres' one-center Hartree became exact (the quadratic remainder
+/// beyond the datasets' first order; the hybrid's exchange-correlation stays linear).
 #[test]
 fn the_float64_paw_force_of_a_hse06_state_has_its_digest() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -262,7 +274,7 @@ fn the_float64_paw_force_of_a_hse06_state_has_its_digest() {
     digests.add(
         "hse06 ks",
         &base.gradient(&state).unwrap(),
-        "e0d47b619d311507",
+        "8f0ce6d8c9162f3b",
     );
     drop((state, base));
     assert_eq!(ctx.memory_used(), 0);

@@ -45,7 +45,7 @@ fn sums(
 fn the_one_center_momentum_is_hermitian_in_both_projector_bases() {
     for basis in ["raw", "dual"] {
         let solved = solve_in(&h2_chain("lda-sr", "lda"), basis);
-        let blocks = one_center_momentum(&solved.ctx, &solved.setup).unwrap();
+        let blocks = one_center_momentum::<f64>(&solved.ctx, &solved.setup).unwrap();
         let scale = blocks.iter().map(|b| b.camax()).fold(0f64, f64::max);
         assert!(scale > 1e-6, "{basis}: the one-center momentum vanishes");
         for b in &blocks {
@@ -56,12 +56,38 @@ fn the_one_center_momentum_is_hermitian_in_both_projector_bases() {
 }
 
 #[test]
+fn the_float32_one_center_momentum_is_float32_and_follows_float64() {
+    // The radial slopes, the quadrature, the harmonics and the rotation of the sphere's gradient
+    // run in float32 (`one_center_momentum::<f32>`): the blocks are `f32` matrices that agree with
+    // the float64 ones to float32 rounding of their largest element.
+    for basis in ["raw", "dual"] {
+        let solved = solve_in(&h2_chain("lda-sr", "lda"), basis);
+        let wide = one_center_momentum::<f64>(&solved.ctx, &solved.setup).unwrap();
+        let narrow = one_center_momentum::<f32>(&solved.ctx, &solved.setup).unwrap();
+        let scale = wide.iter().map(|b| b.camax()).fold(0f64, f64::max);
+        let miss = wide
+            .iter()
+            .zip(&narrow)
+            .map(|(w, n)| {
+                w.iter()
+                    .zip(n.iter())
+                    .map(|(a, b)| (a.re - b.re as f64).hypot(a.im - b.im as f64))
+                    .fold(0f64, f64::max)
+            })
+            .fold(0f64, f64::max);
+        eprintln!("H2 {basis}: float32 Delta p off by {miss:.2e} of {scale:.3e}");
+        assert!(scale > 1e-6, "{basis}: the one-center momentum vanishes");
+        assert!(miss < 2e-4 * scale, "{basis}: float32 off by {miss:e}");
+    }
+}
+
+#[test]
 fn the_one_center_momentum_of_lithium_hydride_is_hermitian() {
     // The rock-salt LiH SZ momentum failed its bound (1.2e-2 at grid 16^3): every block of Delta p,
     // lithium's included, must be Hermitian in both projector bases.
     for basis in ["raw", "dual"] {
         let solved = solve_in(&lih("lda-sr"), basis);
-        let blocks = one_center_momentum(&solved.ctx, &solved.setup).unwrap();
+        let blocks = one_center_momentum::<f64>(&solved.ctx, &solved.setup).unwrap();
         let scale = blocks.iter().map(|b| b.camax()).fold(0f64, f64::max);
         let defect = blocks
             .iter()

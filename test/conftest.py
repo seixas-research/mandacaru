@@ -18,9 +18,13 @@ Budget a default run must stay within (the report flags any breach; shrink the
 grid or the cell of the offending test rather than the limits):
 
 * every single test  < :data:`TEST_LIMIT_S` (30 s), or < :data:`HSE06_TEST_LIMIT_S`
-  (90 s) for a test involving the HSE06 functional (``hse06`` in its node id),
+  (90 s) for a test involving the HSE06 functional (``hse06`` in its node id), or
+  < :data:`EMBEDDING_TEST_LIMIT_S` (90 s) for a projection-based embedding test
+  (``embedding`` in its node id), or < :data:`PAW_DATASET_TEST_LIMIT_S` (120 s) for a
+  PAW dataset test (a node id under ``test/pseudopotentials/``),
 * the whole session  < :data:`SESSION_LIMIT_S` (500 s),
-* peak RSS           < :data:`RSS_LIMIT_GB` (4 GB).
+* peak RSS           < :data:`RSS_LIMIT_GB` (4 GB), or < :data:`PAW_DATASET_RSS_LIMIT_GB`
+  (6 GB) in a session that ran a PAW dataset test.
 
 Beyond that report sits a rule that is enforced, on every run, the ``slow``
 tier included: no test takes :data:`HARD_LIMIT_S` (10 minutes) or more.  A
@@ -58,10 +62,21 @@ _now = time.perf_counter
 TEST_LIMIT_S = 30.0
 #: The per-test budget of a test involving the HSE06 functional.
 HSE06_TEST_LIMIT_S = 90.0
+#: The per-test budget of a projection-based embedding test (owner order 2026-12-16).
+EMBEDDING_TEST_LIMIT_S = 90.0
+#: The per-test budget of a PAW dataset test, a node id under ``test/pseudopotentials/``
+#: (owner order 2026-12-17: "We'll increase the test execution time budget when testing PAWs
+#: and also increase the RAM memory limit within this budget").
+PAW_DATASET_TEST_LIMIT_S = 120.0
+#: The node-id prefix of a PAW dataset test.
+PAW_DATASET_SCOPE = "test/pseudopotentials/"
 #: The whole suite in one session, float32 cases included (raised from 360 s by the owner: the
 #: slow rows are already minimal interface checks whose cost is the calculation itself).
 SESSION_LIMIT_S = 500.0
 RSS_LIMIT_GB = 4.0
+#: The peak RSS of a session that ran a PAW dataset test (owner order 2026-12-17), held at the
+#: machine's 6 GB budget for one run.
+PAW_DATASET_RSS_LIMIT_GB = 6.0
 #: The 10-minute rule: a hard ceiling for every test, slow tier included.
 HARD_LIMIT_S = 600.0
 #: Grace before the watchdog ends a process stuck inside native code, where the
@@ -75,8 +90,31 @@ REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def limit_for(nodeid: str) -> float:
-    """The per-test budget of ``nodeid``: :data:`HSE06_TEST_LIMIT_S` when it involves HSE06."""
-    return HSE06_TEST_LIMIT_S if "hse06" in nodeid.lower() else TEST_LIMIT_S
+    """The per-test budget of ``nodeid``.
+
+    :data:`HSE06_TEST_LIMIT_S` when it involves HSE06, :data:`EMBEDDING_TEST_LIMIT_S`
+    when it is a projection-based embedding test, :data:`PAW_DATASET_TEST_LIMIT_S` when it
+    is a PAW dataset test, :data:`TEST_LIMIT_S` otherwise.
+    """
+    name = nodeid.lower()
+    if "hse06" in name:
+        return HSE06_TEST_LIMIT_S
+    if "embedding" in name:
+        return EMBEDDING_TEST_LIMIT_S
+    if is_paw_dataset_test(nodeid):
+        return PAW_DATASET_TEST_LIMIT_S
+    return TEST_LIMIT_S
+
+
+def is_paw_dataset_test(nodeid: str) -> bool:
+    """Whether ``nodeid`` is a PAW dataset test (:data:`PAW_DATASET_SCOPE`)."""
+    return nodeid.replace("\\", "/").startswith(PAW_DATASET_SCOPE)
+
+
+def rss_limit_gb(nodeids) -> float:
+    """The peak-RSS budget of a session that ran ``nodeids``."""
+    return (PAW_DATASET_RSS_LIMIT_GB if any(is_paw_dataset_test(n) for n in nodeids)
+            else RSS_LIMIT_GB)
 
 
 def peak_rss_bytes() -> int:
@@ -129,10 +167,13 @@ class ResourceLog:
         peak_gb = self.peak_rss / 1e9
         slowest = max((s for _n, s, _r in self.records), default=0.0)
         lines.append(f"tests: {len(self.records)}   slowest test: {slowest:.2f} s "
-                     f"(limit {TEST_LIMIT_S:.0f} s, {HSE06_TEST_LIMIT_S:.0f} s with HSE06)")
+                     f"(limit {TEST_LIMIT_S:.0f} s, {HSE06_TEST_LIMIT_S:.0f} s with HSE06, "
+                     f"{EMBEDDING_TEST_LIMIT_S:.0f} s for embedding, "
+                     f"{PAW_DATASET_TEST_LIMIT_S:.0f} s for PAW datasets)")
         lines.append(f"session wall time: {total:.2f} s (limit "
                      f"{SESSION_LIMIT_S:.0f} s)")
-        lines.append(f"peak RSS: {peak_gb:.3f} GB (limit {RSS_LIMIT_GB:.0f} GB)")
+        rss_limit = rss_limit_gb(n for n, _s, _r in self.records)
+        lines.append(f"peak RSS: {peak_gb:.3f} GB (limit {rss_limit:.0f} GB)")
         breaches = []
         if slowest >= HARD_LIMIT_S:
             breaches.append(f"a test reached the {HARD_LIMIT_S:.0f} s rule "
@@ -141,7 +182,7 @@ class ResourceLog:
             breaches.append("a test exceeded the per-test limit")
         if total > SESSION_LIMIT_S:
             breaches.append("the session exceeded its limit")
-        if peak_gb > RSS_LIMIT_GB:
+        if peak_gb > rss_limit:
             breaches.append("peak RSS exceeded its limit")
         lines.append("limits: " + ("RESPECTED" if not breaches
                                    else "BREACHED -- " + "; ".join(breaches)))

@@ -53,6 +53,7 @@ pub fn all_electron_count(
         energy,
         ae.z,
         treatment,
+        ae.atom.mapped_screening(),
     )?;
     if !total.is_finite() {
         return Err(Error::Unevaluated(format!(

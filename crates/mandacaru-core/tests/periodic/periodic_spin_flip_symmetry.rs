@@ -385,7 +385,11 @@ fn a_snapshot_keeps_the_spin_flips_and_refuses_flags_that_do_not_fit() {
         kept.free_energy,
         staggering(&blockless, &kept)
     );
-    assert!((kept.free_energy - saved.free_energy).abs() < 1e-11);
+    // A crystal without its setup block has no spheres to evaluate: it runs the datasets'
+    // linearized one-center terms and says so; the saved state's exact remainders are what the
+    // two energies differ by (1.7e-4 Ha measured on this pair).
+    assert!(kept.sphere_linearization.is_some());
+    assert!((kept.free_energy - saved.free_energy).abs() < 1e-3);
     assert!(staggering(&blockless, &kept) > 0.3);
 }
 

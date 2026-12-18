@@ -368,6 +368,15 @@ stress differentiates by that re-meshing: 5e-6 eV/Å³ measured on Si with HSE06
 2.8e-5 eV/Å³ on a skew AlH cell. Converge `grid_spacing` until that is small next to
 the stress you want to resolve.
 
+The automatic Fourier-filter cutoff of the basis (`"filter_cutoff": "auto"`) is the Nyquist
+wave-vector of the grid, so it is part of that discretization: a scan of strained cells on one
+calculator holds the cutoff and ion width of its first cell at each grid count, and the stress
+agrees with the derivative of that energy surface (fcc Cu at 3.62 Å, 20 points per cell edge,
+3 x 3 x 3 mesh: ratio 1.000 to 1e-3 with the cutoff held). Independent calculations at strained
+cells each resolve their own cutoff, a different basis for every cell, and their
+finite-difference energy is not the surface the stress differentiates (the same Cu cell: 2.5
+times off at 0.2 % strain). Compare them by giving every cell the same `filter_cutoff` in eV.
+
 A hybrid crystal is built from its PAW spheres. The setup records the atom centers,
 the projector basis and, per atom, the dataset file with the SHA-256 digest of the
 dataset's physics content (`content_sha256`, the digest the `[BASIS]` run-log table

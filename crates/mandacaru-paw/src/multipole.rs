@@ -3,8 +3,8 @@
 //! harmonics, and the quadrature rule that evaluates them.
 use super::invalid;
 use mandacaru_math::Result;
-use mandacaru_math::{angular, radial::gauss_legendre};
-use num_complex::Complex64;
+use mandacaru_math::{angular, radial::gauss_legendre_in, raised_tolerance, Real};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// Polar (Gauss-Legendre) and azimuthal points of the angular rule. A product
@@ -14,14 +14,23 @@ pub const AZIMUTHAL_POINTS: usize = 48;
 
 /// `1 / int_0^{r_g} r^{2L+2} (1 - r^2/r_g^2)^3 dr`, the factor that gives the
 /// shape a unit `L` multipole moment.
-pub fn shape_norm(r_g: f64, l: usize) -> f64 {
-    let l = l as f64;
-    let bracket = 1. / (2. * l + 3.) - 3. / (2. * l + 5.) + 3. / (2. * l + 7.) - 1. / (2. * l + 9.);
-    1. / (r_g.powf(2. * l + 3.) * bracket)
+pub fn shape_norm<R: Real>(r_g: R, l: usize) -> R {
+    let l = R::constant(l as f64);
+    let (one, two, three, five, seven, nine) = (
+        R::ONE,
+        R::constant(2.),
+        R::constant(3.),
+        R::constant(5.),
+        R::constant(7.),
+        R::constant(9.),
+    );
+    let bracket = one / (two * l + three) - three / (two * l + five) + three / (two * l + seven)
+        - one / (two * l + nine);
+    one / (r_g.powf(two * l + three) * bracket)
 }
 
-fn check(r_g: f64) -> Result<()> {
-    if !r_g.is_finite() || r_g <= 0. {
+fn check<R: Real>(r_g: R) -> Result<()> {
+    if !r_g.is_finite() || r_g <= R::ZERO {
         return Err(invalid(
             "the compensation radius must be positive and finite",
         ));
@@ -30,16 +39,16 @@ fn check(r_g: f64) -> Result<()> {
 }
 
 /// Pointwise compensation shape `g_L(r) = N_L r^L (1 - r^2/r_g^2)^3` for `r < r_g`, zero beyond.
-pub fn shape_at(r: f64, r_g: f64, l: usize) -> f64 {
+pub fn shape_at<R: Real>(r: R, r_g: R, l: usize) -> R {
     if r >= r_g {
-        return 0.;
+        return R::ZERO;
     }
     let x = r / r_g;
-    shape_norm(r_g, l) * r.powi(l as i32) * (1. - x * x).powi(3)
+    shape_norm(r_g, l) * r.powi(l as i32) * (R::ONE - x * x).powi(3)
 }
 
 /// `g_L(r) = N_L r^L (1 - r^2/r_g^2)^3` inside `r_g`, zero beyond.
-pub fn shape_function(radius: &[f64], r_g: f64, l: usize) -> Result<Vec<f64>> {
+pub fn shape_function<R: Real>(radius: &[R], r_g: R, l: usize) -> Result<Vec<R>> {
     check(r_g)?;
     Ok(radius.iter().map(|&r| shape_at(r, r_g, l)).collect())
 }
@@ -90,11 +99,20 @@ pub fn shape_potential(radius: &[f64], r_g: f64, l: usize) -> Result<Vec<f64>> {
 /// `(theta, phi, weights)` of the product rule, theta slowest, normalized to
 /// `int dOmega = 4 pi`.
 pub fn angular_grid(polar: usize, azimuthal: usize) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    angular_grid_in::<f64>(polar, azimuthal)
+}
+
+/// [`angular_grid`] in the scalar `R`.
+pub fn angular_grid_in<R: Real>(
+    polar: usize,
+    azimuthal: usize,
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     if azimuthal == 0 {
         return Err(invalid("the angular rule needs azimuthal points"));
     }
-    let rule = gauss_legendre(polar)?;
-    let weight_phi = 2. * PI / azimuthal as f64;
+    let rule = gauss_legendre_in::<R>(polar)?;
+    let two_pi = R::constant(2.) * R::constant(PI);
+    let weight_phi = two_pi / R::constant(azimuthal as f64);
     let n = polar * azimuthal;
     let (mut theta, mut phi, mut weight) = (
         Vec::with_capacity(n),
@@ -104,7 +122,9 @@ pub fn angular_grid(polar: usize, azimuthal: usize) -> Result<(Vec<f64>, Vec<f64
     for (mu, w) in rule {
         for j in 0..azimuthal {
             theta.push(mu.acos());
-            phi.push(2. * PI * (j as f64 + 0.5) / azimuthal as f64);
+            phi.push(
+                two_pi * (R::constant(j as f64) + R::constant(0.5)) / R::constant(azimuthal as f64),
+            );
             weight.push(w * weight_phi);
         }
     }
@@ -112,7 +132,7 @@ pub fn angular_grid(polar: usize, azimuthal: usize) -> Result<(Vec<f64>, Vec<f64
 }
 
 /// Unit direction of every point of [`angular_grid`].
-pub fn directions(theta: &[f64], phi: &[f64]) -> Vec<[f64; 3]> {
+pub fn directions<R: Real>(theta: &[R], phi: &[R]) -> Vec<[R; 3]> {
     theta
         .iter()
         .zip(phi)
@@ -121,9 +141,9 @@ pub fn directions(theta: &[f64], phi: &[f64]) -> Vec<[f64; 3]> {
 }
 
 /// Harmonic of the requested kind (real, or complex with the Condon-Shortley phase).
-pub fn harmonic(l: usize, m: i32, direction: [f64; 3], real: bool) -> Complex64 {
+pub fn harmonic<R: Real>(l: usize, m: i32, direction: [R; 3], real: bool) -> Complex<R> {
     if real {
-        Complex64::new(angular::cartesian(l, m, direction), 0.)
+        Complex::new(angular::cartesian(l, m, direction), R::ZERO)
     } else {
         angular::complex(l, m, direction)
     }
@@ -136,22 +156,28 @@ pub fn multipole_range(l1: usize, l2: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The size below which a coefficient of [`gaunt`] is taken as zero, as it was entered (`1e-12`):
+/// a float32 sum over the quadrature's points holds the rounding of [`GAUNT_UNITS`] units.
+const GAUNT_FLOOR: f64 = 1e-12;
+const GAUNT_UNITS: u32 = 1024;
+
 /// `int Y*_LM Y*_{l1 m1} Y_{l2 m2} dOmega` (complex harmonics) or
 /// `int S_LM S_{l1 m1} S_{l2 m2} dOmega` (real), by the product rule. Zero
 /// unless the triangle and parity rules hold, and for complex harmonics unless
 /// `M = m2 - m1`; entries below 1e-12 are set to zero.
-pub fn gaunt(
+pub fn gaunt<R: Real>(
     level: [usize; 3],
     order: [i32; 3],
     real: bool,
-    grid: &(Vec<[f64; 3]>, Vec<f64>),
-) -> Complex64 {
+    grid: &(Vec<[R; 3]>, Vec<R>),
+) -> Complex<R> {
     let [l, a, b] = level;
     let [m, m1, m2] = order;
+    let zero = Complex::new(R::ZERO, R::ZERO);
     if (!real && m != m2 - m1) || l < a.abs_diff(b) || l > a + b || (l + a + b) % 2 != 0 {
-        return Complex64::new(0., 0.);
+        return zero;
     }
-    let mut total = Complex64::new(0., 0.);
+    let mut total = zero;
     for (direction, w) in grid.0.iter().zip(&grid.1) {
         let (y, y1, y2) = (
             harmonic(l, m, *direction, real),
@@ -164,8 +190,8 @@ pub fn gaunt(
             y.conj() * y1.conj() * y2
         } * *w;
     }
-    if total.norm() < 1e-12 {
-        Complex64::new(0., 0.)
+    if total.re.hyp(total.im) < raised_tolerance::<R>(GAUNT_FLOOR, GAUNT_UNITS) {
+        zero
     } else {
         total
     }
@@ -173,7 +199,12 @@ pub fn gaunt(
 
 /// The default quadrature grid of [`gaunt`].
 pub fn gaunt_grid() -> Result<(Vec<[f64; 3]>, Vec<f64>)> {
-    let (theta, phi, weight) = angular_grid(POLAR_POINTS, AZIMUTHAL_POINTS)?;
+    gaunt_grid_in::<f64>()
+}
+
+/// [`gaunt_grid`] in the scalar `R`.
+pub fn gaunt_grid_in<R: Real>() -> Result<(Vec<[R; 3]>, Vec<R>)> {
+    let (theta, phi, weight) = angular_grid_in::<R>(POLAR_POINTS, AZIMUTHAL_POINTS)?;
     Ok((directions(&theta, &phi), weight))
 }
 
@@ -181,6 +212,7 @@ pub fn gaunt_grid() -> Result<(Vec<[f64; 3]>, Vec<f64>)> {
 mod tests {
     use super::*;
     use mandacaru_math::harmonics::real_transform;
+    use num_complex::Complex64;
 
     #[test]
     fn the_shape_is_zero_at_and_beyond_its_radius() {

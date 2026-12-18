@@ -12,6 +12,13 @@ use std::{collections::BTreeMap, f64::consts::PI, sync::Mutex};
 
 /// Reciprocal radius (Bohr^-1) of the dense compensation sums.
 pub const COMPENSATION_CUTOFF: f64 = 15.;
+
+/// The radius of the dense reciprocal sums of ions of width `sigma`: [`COMPENSATION_CUTOFF`] or
+/// where the ions' envelope is below 1e-10
+/// ([`mandacaru_paw::local_split::ION_ENVELOPE_REACH`]), whichever is larger.
+pub fn dense_cutoff(sigma: f64) -> f64 {
+    COMPENSATION_CUTOFF.max(mandacaru_paw::local_split::ION_ENVELOPE_REACH / sigma)
+}
 /// A shape table spans at least this wave number, at this step.
 pub const SHAPE_TABLE_MAX: f64 = 120.;
 pub const SHAPE_TABLE_STEP: f64 = 0.01;

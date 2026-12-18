@@ -100,13 +100,24 @@ pub(crate) enum Hartree<R: MolecularReal> {
 }
 
 impl<R: MolecularReal> Hartree<R> {
-    pub(crate) fn isolated(integrals: &MolecularIntegrals<R>) -> Result<Self> {
+    /// The solver of the integrals' grid: free-space for a molecule, the lattice sum with the
+    /// `G = 0` term dropped for the periodic grid of a supercell (the Coulomb the supercell's
+    /// two-body integrals are built from).
+    pub(crate) fn for_grid(integrals: &MolecularIntegrals<R>) -> Result<Self> {
         let (ctx, grid) = (&integrals.context, &integrals.grid);
         Ok(
             if R::precision() == Precision::Float64 && integrals.precision() == Precision::Float32 {
-                Self::Narrowed(Poisson::<f32>::isolated(ctx, grid)?)
+                Self::Narrowed(if grid.periodic {
+                    Poisson::<f32>::periodic(ctx, grid)?
+                } else {
+                    Poisson::<f32>::isolated(ctx, grid)?
+                })
             } else {
-                Self::Own(Poisson::<R>::isolated(ctx, grid)?)
+                Self::Own(if grid.periodic {
+                    Poisson::<R>::periodic(ctx, grid)?
+                } else {
+                    Poisson::<R>::isolated(ctx, grid)?
+                })
             },
         )
     }

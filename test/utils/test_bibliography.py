@@ -394,8 +394,13 @@ class TestTheSelector:
         assert "Hehre1972" in citation_keys(basis="6-31G(d)")
         assert "Hehre1969" in citation_keys(basis="STO-3G")
 
-    def test_a_plane_wave_basis_cites_the_ewald_sum(self):
-        assert "Ewald1921" in citation_keys(basis="PW")
+    def test_a_plane_wave_basis_cites_its_method_solver_and_mixing(self):
+        wanted = {"Bloechl1994", "Kresse1999", "Davidson1975", "Olsen1990", "Teter1989",
+                  "Pulay1980", "Kerker1981", "Ewald1921"}
+        bib.resolve(sorted(wanted))
+        assert wanted <= set(citation_keys(basis="planewave"))
+        assert not {"Kresse1999", "Teter1989", "Olsen1990"} & set(
+            citation_keys(basis="HAO", built_basis=False))
 
     def test_hao_needs_no_basis_paper(self):
         # Bare hydrogenic orbitals generated here; nothing external to cite.
@@ -567,3 +572,24 @@ class TestWhatTheCodeImplementsIsCited:
         assert "10.1137/17M1129696" in bib.REFERENCES["Damle2018"].entry
         assert "Ivanov2025" in bib.REFERENCES and "Ivanov2024" not in bib.REFERENCES
         assert "10.1021/acs.jctc.5c00551" in bib.REFERENCES["Ivanov2025"].entry
+
+
+class TestEmbeddingCitations:
+    def test_every_embedding_localizer_and_population_has_a_paper(self):
+        base = citation_keys()
+        for localizer in _native.EMBEDDING_LOCALIZERS:
+            for population in ("lowdin", "mulliken"):
+                extra = {"wannier": {"centers": [[0.0, 0.0, 0.0]]}} if localizer == "mlwf" else {}
+                keys = citation_keys(embedding={"active_atoms": [0], "localization": localizer,
+                                                "population": population, **extra})
+                assert set(base) < set(keys)
+                assert {"ManbyStellaGoodpasterMiller2012", "Huzinaga1971"} <= set(keys)
+                # Each localizer cites its own paper.
+                paper = {"pipek-mezey": "Pipek1989", "spade": "ClaudinoMayhall2019", "mlwf": "Marzari1997"}[localizer]
+                assert paper in keys
+                assert ("Loewdin1950" if population == "lowdin" else "Mulliken1955") in keys
+
+    def test_a_restricted_open_shell_reference_cites_its_fock_operator(self):
+        keys = citation_keys(embedding={"active_atoms": [0], "reference": "roks"})
+        assert "Roothaan1960" in keys
+        assert "Roothaan1960" not in citation_keys(embedding={"active_atoms": [0]})

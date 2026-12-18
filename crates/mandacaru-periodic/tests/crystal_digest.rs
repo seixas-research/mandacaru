@@ -115,11 +115,13 @@ fn the_float64_gradient_crystal_has_its_recorded_digest() {
 
 #[test]
 fn the_float64_meta_gradient_crystal_has_its_recorded_digest() {
+    // Re-pinned 2026-12-15 on purpose: an r2SCAN crystal on the `pbe-sr` record reads its one-center
+    // terms as r2SCAN (`mandacaru_paw::meta_sphere`); the other digests here did not move.
     assert_eq!(
         digest_of("si_r2scan", silicon_r2scan(), "float64").0,
-        "energy c01ed93d873ca6c8 free c01ed93dabc07a67 fermi 3fd25594a4d98a7e iterations 10 \
-         eigenvalues 4018a77febfeca90 density 403da12ebf30172e potential c076279638fc4d58 \
-         moments bf18c39a612bf726 bc004a37cbf9c8c3 magnetization 0000000000000000"
+        "energy c01ed366102c10c8 free c01ed36625c65681 fermi 3fd270a79df59fe6 iterations 10 \
+         eigenvalues 4018c8a395597075 density 403da12e9d940181 potential c0762a49db43c889 \
+         moments bf18b95ced9a0374 bc00490527ac26be magnetization 0000000000000000"
     );
 }
 

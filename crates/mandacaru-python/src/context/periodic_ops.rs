@@ -478,6 +478,40 @@ pub(crate) fn setup_from_request(
     v: &serde_json::Value,
     dataset_paths: &[String],
 ) -> PyResult<mandacaru_periodic::setup::PeriodicSetup> {
+    let (input, datasets) = input_from_request(ctx, v, dataset_paths)?;
+    let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
+    let ghosts = mandacaru_periodic::setup::parse_ghosts_json(v).map_err(error)?;
+    let solvent = mandacaru_periodic::setup::parse::parse_solvent_json(v).map_err(error)?;
+    let electric_field =
+        mandacaru_periodic::setup::parse::parse_electric_field_json(v).map_err(error)?;
+    mandacaru_periodic::setup::create_setup_with_ghosts(ctx, input, directions, ghosts, datasets)
+        .map(|s| s.with_solvent(solvent).with_electric_field(electric_field))
+        .map_err(error)
+}
+
+/// The setup of a request for a crystal without an orbital basis (`create_medium_setup`), the
+/// medium of the plane-wave ground state: the same input and dataset files, no ghosts, solvent or
+/// field (the setup refuses what it does not build).
+pub(crate) fn medium_setup_from_request(
+    ctx: &Context,
+    v: &serde_json::Value,
+    dataset_paths: &[String],
+) -> PyResult<mandacaru_periodic::setup::PeriodicSetup> {
+    let (input, datasets) = input_from_request(ctx, v, dataset_paths)?;
+    let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
+    mandacaru_periodic::setup::create_medium_setup_directed(ctx, input, directions, datasets)
+        .map_err(error)
+}
+
+/// The parsed input of a request with the dataset files (and digests) and the loaded datasets.
+fn input_from_request(
+    ctx: &Context,
+    v: &serde_json::Value,
+    dataset_paths: &[String],
+) -> PyResult<(
+    mandacaru_periodic::setup::SetupInput,
+    Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>,
+)> {
     let mut input = mandacaru_periodic::setup::parse_input_json(v).map_err(error)?;
     if input.dataset_files.is_none() && !dataset_paths.is_empty() {
         let mut files = Vec::with_capacity(dataset_paths.len());
@@ -509,12 +543,5 @@ pub(crate) fn setup_from_request(
             mandacaru_paw::record::PawDataset::read(ctx, std::path::Path::new(p)).map_err(error)?,
         ));
     }
-    let directions = mandacaru_periodic::setup::parse_directions_json(v).map_err(error)?;
-    let ghosts = mandacaru_periodic::setup::parse_ghosts_json(v).map_err(error)?;
-    let solvent = mandacaru_periodic::setup::parse::parse_solvent_json(v).map_err(error)?;
-    let electric_field =
-        mandacaru_periodic::setup::parse::parse_electric_field_json(v).map_err(error)?;
-    mandacaru_periodic::setup::create_setup_with_ghosts(ctx, input, directions, ghosts, datasets)
-        .map(|s| s.with_solvent(solvent).with_electric_field(electric_field))
-        .map_err(error)
+    Ok((input, datasets))
 }

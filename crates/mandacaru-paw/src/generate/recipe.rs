@@ -11,7 +11,7 @@
 //! plus the j-resolved spin-orbit term ([`super::spin_orbit`]); it is the same recipe with the
 //! reference atom solved with the Dirac equation.
 use super::{
-    tables_cutoffs, tables_elements as elements, tables_elements::Subshell,
+    tables_cutoffs, tables_elements as elements, tables_elements::Subshell, tables_hardness,
     tables_repairs as repairs, tables_upaw,
 };
 use crate::{invalid, record::Family};
@@ -76,6 +76,13 @@ pub struct Recipe {
     pub nlcc: Nlcc,
     /// Empty channels added above the highest valence one.
     pub extra_l: usize,
+    /// Angular momenta below the highest valence one that carry no valence shell and still get an
+    /// empty channel of their own (the p of a copper whose 3s3p are frozen): both references
+    /// scatter, as in the channels of `extra_l`.
+    pub empty_channels: Vec<usize>,
+    /// Radius of the empty channels (those of `extra_l` and `empty_channels`); `None` is the
+    /// widest valence radius.
+    pub empty_radius: Option<f64>,
     /// The first reference energy (Hartree) of those empty channels; `None` is the rule of
     /// [`super::reference::anchors`] (the highest occupied level, falling back to the channel's
     /// own level and to scattering energies when the smooth waves gain a node).
@@ -85,6 +92,15 @@ pub struct Recipe {
     /// states reach. A channel whose references already reach the energy keeps its own; `None`
     /// is the two references of every library file.
     pub third_reference: Option<f64>,
+    /// Take the scattering references of every channel orthogonal in the sphere to the bound ones
+    /// and to each other, each of this norm there ([`super::rebasis`]): the same space, a basis
+    /// in which a third reference nearly in the span of the first two leaves `B` well conditioned.
+    /// `None` keeps the references as the all-electron atom gives them.
+    pub rebasis: Option<f64>,
+    /// The third reference goes to the channels the valence occupies only, not to the empty
+    /// channels added above them: those scatter to the same accuracy without it, and a third
+    /// reference of an empty channel is the one nearest to its span.
+    pub third_valence_only: bool,
     pub highest_channel: Option<usize>,
     /// Occupied valence subshells generated into the frozen core.
     pub frozen_subshells: Vec<Subshell>,
@@ -94,6 +110,10 @@ pub struct Recipe {
     pub reference_configuration: Vec<(Subshell, f64)>,
     /// Radius at which the frozen core is pseudized, when not the compensation radius.
     pub core_radius: Option<f64>,
+    /// Radius of the compact compensation charge `g(r) ~ (1 - r^2/r_g^2)^3`; `None` is the
+    /// smallest cutoff. A larger radius softens the charge (the plane-wave cutoff it needs) at
+    /// the price of reaching out of the smallest sphere.
+    pub compensation_radius: Option<f64>,
 }
 
 fn radii(entries: &[(usize, f64)]) -> BTreeMap<usize, f64> {
@@ -117,8 +137,48 @@ fn policy_functional(functional: &str) -> &str {
 
 impl Recipe {
     /// The PAW-LCAO recipe of `symbol` in `functional` (`"lda"`, `"pbe"`, `"reg-pbe"`, `"rpbe"`,
-    /// `"pbesol"`, or `"r2scan"`).
+    /// `"pbesol"`, or `"r2scan"`): the recipe of the library's files, empty d channel of the sp
+    /// elements included ([`elements::empty_d_anchor`]). `request::resolve` starts from this
+    /// recipe too, so a dataset generated in a process and one the library ships come from the
+    /// same table lookups.
     pub fn for_dataset(symbol: &str, functional: &str, relativity: Treatment) -> Result<Self> {
+        Ok(Self::tabulated(symbol, functional, relativity, true)?.hardened())
+    }
+
+    /// The recipe with the dataset's entry of [`tables_hardness`] laid over it: the radii, the
+    /// first reference of the empty channels and the second-reference offset that keep every
+    /// smooth partial wave soft. The PAW-LCAO family only: the UPAW-LCAO tables are its own.
+    pub(crate) fn hardened(mut self) -> Self {
+        if let Some(entry) =
+            tables_hardness::entry(&self.symbol, policy_functional(&self.functional))
+        {
+            if let Some(anchor) = entry.extra_anchor {
+                self.extra_anchor = Some(anchor);
+            }
+            if let Some(offset) = entry.energy_offset {
+                self.energy_offset = offset;
+            }
+            if let Some(q_cut) = entry.q_cut {
+                self.q_cut = q_cut;
+            }
+            if let Some(count) = entry.n_bessel {
+                self.n_bessel = count;
+            }
+            self.cutoff_table.extend(radii(entry.radii));
+            self.second_reference.extend(radii(entry.second));
+        }
+        self
+    }
+
+    /// The policy tables of `symbol`, with or without the empty d channel of the PAW-LCAO files
+    /// of the sp elements. A caller who names `extra_l` chooses the channels of the file himself
+    /// and the UPAW-LCAO family keeps its own table: both take the recipe without it.
+    pub(crate) fn tabulated(
+        symbol: &str,
+        functional: &str,
+        relativity: Treatment,
+        empty_d_channel: bool,
+    ) -> Result<Self> {
         let z = atomic_number(symbol)
             .ok_or_else(|| invalid(format!("{symbol:?} is not a chemical symbol")))?;
         if !is_supported_functional(functional) {
@@ -142,7 +202,7 @@ impl Recipe {
                 own
             }
         };
-        let recipe = Self {
+        let mut recipe = Self {
             symbol: symbol.to_string(),
             atomic_number: z,
             family: Family::PawLcao,
@@ -178,21 +238,30 @@ impl Recipe {
             r_max: elements::R_MAX,
             nlcc: Nlcc::SmoothCore,
             extra_l: 0,
+            empty_channels: Vec::new(),
+            empty_radius: None,
             extra_anchor: None,
             third_reference: None,
+            rebasis: None,
+            third_valence_only: false,
             highest_channel: elements::highest_channel(symbol),
             frozen_subshells: elements::frozen_subshells(symbol).to_vec(),
             semicore_subshells,
             reference_configuration: elements::reference_configuration(symbol).to_vec(),
             core_radius: elements::core_radius(symbol),
+            compensation_radius: None,
         };
+        if let Some(energy) = elements::empty_d_anchor(symbol).filter(|_| empty_d_channel) {
+            recipe.highest_channel = recipe.highest_channel.max(Some(2));
+            recipe.extra_anchor = Some(energy);
+        }
         Ok(recipe)
     }
 
     /// The UPAW-LCAO recipe: the PAW-LCAO one at norm deficit zero, with the family's own
     /// per-dataset options laid over the defaults.
     pub fn upaw(symbol: &str, functional: &str, relativity: Treatment) -> Result<Self> {
-        let mut recipe = Self::for_dataset(symbol, functional, relativity)?;
+        let mut recipe = Self::tabulated(symbol, functional, relativity, false)?;
         let own = tables_upaw::recipe(symbol, functional);
         recipe.family = Family::UpawLcao;
         recipe.norm_deficit = Some(0.);

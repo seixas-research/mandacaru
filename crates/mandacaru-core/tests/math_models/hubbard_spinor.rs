@@ -353,7 +353,7 @@ fn orbital_so3(l: usize, real: bool, axis: [f64; 3], angle: f64) -> DMatrix<C64>
         rot = &rot * &rot;
     }
     if real {
-        let t_flat = mandacaru_models::hubbard_slater::real_coefficients(l).unwrap();
+        let t_flat = mandacaru_models::hubbard_slater::real_coefficients::<f64>(l).unwrap();
         let t = dm(p, &t_flat);
         rot = t.map(|x| x.conj()) * rot * t.transpose();
     }
@@ -376,7 +376,7 @@ fn liechtenstein_energy_is_the_interaction_minus_the_fully_localized_double_coun
         ("f", 3, vec![4.0, 7.0, 4.76, 3.43]),
     ] {
         let u = f[0];
-        let coupling = Coupling::new(&ctx, l, Basis::Complex).unwrap();
+        let coupling = Coupling::<f64>::new(&ctx, l, Basis::Complex).unwrap();
         let j = coupling.exchange_j(&f).unwrap();
         let ratios = Ratios::new(
             l,

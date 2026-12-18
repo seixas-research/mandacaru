@@ -100,7 +100,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     named = options.get("size", "SZ")
     basis_size = named.upper() if isinstance(named, str) else "SZ"
     request = {
-        'lattice': lattice_bohr, 'grid_shape': list(g.shape), 'atoms': atoms_spec,
+        'lattice': lattice_bohr, 'grid_shape': list(getattr(g, "shape", g)), 'atoms': atoms_spec,
         # The Rust setup reduces the mesh itself: by the operations that keep it, then time
         # reversal; a magnetic crystal by the operations that keep its moments (its magnetic
         # group, for a spinor one). A hybrid too, when they beat time reversal.
@@ -113,7 +113,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     }
     from .basis_recipe import element_recipe
     cutoff = _filter_wavevector(options)
-    held = cutoff is None and options.get("filter_cutoff") is not False and driver.__dict__.get("_held", {}).get((*g.shape, atoms.get_chemical_formula()))
+    held = cutoff is None and options.get("filter_cutoff") is not False and driver.__dict__.get("_held", {}).get((*getattr(g, "shape", g), atoms.get_chemical_formula()))
     cutoff = held[0] if held else cutoff
     recipe_cutoff = None if options.get("filter_cutoff") is False else ("auto" if cutoff is None else float(cutoff))
     request["recipes"] = {symbol: element_recipe(family, options, symbol, recipe_cutoff)

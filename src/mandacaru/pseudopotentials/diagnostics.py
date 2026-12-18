@@ -103,7 +103,12 @@ def reconstruct_ae(pp, l: int, r, u) -> np.ndarray:
 
 def log_derivative_ae(r, potential, l: int, energy: float, r_cut: float, z_eff: float,
                       treatment: str = "none", kappa: int | None = None) -> float:
-    r"""All-electron logarithmic derivative :math:`R'/R` at ``r_cut``."""
+    r"""All-electron logarithmic derivative :math:`R'/R` at ``r_cut`` of the equation on the
+    uniform grid ``r`` with the ``potential`` given.  It is the equation of the potential on
+    that grid, not of an atom: a relativistic atom the generator solved on its mapped grid is
+    solved there with its own potential at the nodes of that grid, which this function cannot
+    have, so for a heavy atom's s channel near the nucleus it differs from what the dataset
+    gates (:func:`diagnose`, ``paw_validate_file``) compare with."""
     return float(_native.paw_log_derivatives_ae(
         context(), np.ascontiguousarray(r, dtype=np.float64),
         np.ascontiguousarray(potential, dtype=np.float64), int(l), [float(energy)],

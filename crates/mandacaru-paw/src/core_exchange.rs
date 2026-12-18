@@ -25,10 +25,10 @@
 //! projector basis as `V^-1 X V^-T`.
 use super::{
     invalid,
-    onecenter_radial::{long_range_radial_kernel_rows, three_j_squared},
+    onecenter_radial::{long_range_radial_kernel_rows, three_j_squared_in},
     pair_tables::coulomb,
 };
-use mandacaru_math::{radial::integrate, spline::simpson_weights, Context, Result};
+use mandacaru_math::{radial::integrate, spline::simpson_weights, Context, Real, Result};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -40,12 +40,12 @@ pub const DENSITY_TOLERANCE: f64 = 1e-7;
 pub const CHARGE_TOLERANCE: f64 = 1e-7;
 
 /// One frozen core subshell on the radial grid.
-pub struct CoreShell<'a> {
+pub struct CoreShell<'a, R: Real = f64> {
     pub l: usize,
     /// Electrons in the subshell, `0 < occupation <= 2 (2l + 1)`.
     pub occupation: f64,
-    /// `R(r) = u(r) / r` on the grid.
-    pub radial: &'a [f64],
+    /// `R(r) = u(r) / r` on the grid, in the scalar of the exchange.
+    pub radial: &'a [R],
 }
 
 /// `X_ij` of the partial waves `waves` (on `r`, in the layout the species stores them) of the
@@ -57,7 +57,27 @@ pub fn core_valence_exchange<W: AsRef<[f64]>>(
     core: &[CoreShell<'_>],
     extent: usize,
 ) -> Result<DMatrix<f64>> {
-    compute_core_valence_exchange(r, l, waves, core, extent, None)
+    core_valence_exchange_in::<f64, W>(r, l, waves, core, extent)
+}
+
+/// [`core_valence_exchange`] in the scalar `R` of the radial arrays (the one implementation:
+/// float64 is the arithmetic it always was).
+pub fn core_valence_exchange_in<R: Real, W: AsRef<[R]>>(
+    r: &[R],
+    l: usize,
+    waves: &[W],
+    core: &[CoreShell<'_, R>],
+    extent: usize,
+) -> Result<DMatrix<R>> {
+    let (pairs_of, terms) = pairs_and_terms(r, l, waves, core, extent)?;
+    Ok(assemble(
+        &r[..extent],
+        core,
+        waves.len(),
+        &pairs_of,
+        &terms,
+        None,
+    ))
 }
 
 /// Screened `erfc(omega R)/R` core-valence exchange `X_ij^SR(omega)` of the channel `l` over the
@@ -75,19 +95,31 @@ pub fn screened_core_valence_exchange<W: AsRef<[f64]>>(
         return Err(invalid("omega must be finite and nonnegative"));
     }
     if omega == 0. {
-        return compute_core_valence_exchange(r, l, waves, core, extent, None);
+        return core_valence_exchange_in::<f64, W>(r, l, waves, core, extent);
     }
-    compute_core_valence_exchange(r, l, waves, core, extent, Some((ctx, omega)))
+    let (pairs_of, terms) = pairs_and_terms(r, l, waves, core, extent)?;
+    let r = &r[..extent];
+    let screened = screened_contractions(ctx, omega, r, &pairs_of, &terms)?;
+    Ok(assemble(
+        r,
+        core,
+        waves.len(),
+        &pairs_of,
+        &terms,
+        Some(&screened),
+    ))
 }
 
-fn compute_core_valence_exchange<W: AsRef<[f64]>>(
-    r: &[f64],
+/// The core's radial functions times the waves, and the multipoles the triangle keeps (the
+/// checks of the arguments first).
+#[allow(clippy::type_complexity)]
+fn pairs_and_terms<R: Real, W: AsRef<[R]>>(
+    r: &[R],
     l: usize,
     waves: &[W],
-    core: &[CoreShell<'_>],
+    core: &[CoreShell<'_, R>],
     extent: usize,
-    screening: Option<(&Context, f64)>,
-) -> Result<DMatrix<f64>> {
+) -> Result<(Vec<Vec<Vec<R>>>, Vec<Vec<(usize, R)>>)> {
     if extent < 4 || extent > r.len() {
         return Err(invalid("invalid core radial extent"));
     }
@@ -98,9 +130,6 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
             "a wave or a core orbital is shorter than the core's extent",
         ));
     }
-    let refs = waves.len();
-    let mut out = DMatrix::zeros(refs, refs);
-    let r = &r[..extent];
     for shell in core {
         let capacity = (2 * (2 * shell.l + 1)) as f64;
         if !(shell.occupation > 0. && shell.occupation <= capacity + 1e-12) {
@@ -110,8 +139,7 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
             )));
         }
     }
-    // The core's radial functions times the waves, and the multipoles the triangle keeps.
-    let pairs_of: Vec<Vec<Vec<f64>>> = core
+    let pairs_of: Vec<Vec<Vec<R>>> = core
         .iter()
         .map(|shell| {
             waves
@@ -123,39 +151,53 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
                 .collect()
         })
         .collect();
-    let mut terms: Vec<Vec<(usize, f64)>> = Vec::with_capacity(core.len());
+    let mut terms: Vec<Vec<(usize, R)>> = Vec::with_capacity(core.len());
     for shell in core {
         let mut kept = Vec::new();
         for big_l in l.abs_diff(shell.l)..=l + shell.l {
-            let angular = three_j_squared(l, big_l, shell.l)?;
-            if angular != 0. {
+            let angular = three_j_squared_in::<R>(l, big_l, shell.l)?;
+            if angular != R::ZERO {
                 kept.push((big_l, angular));
             }
         }
         terms.push(kept);
     }
-    let screened = match screening {
-        Some((ctx, omega)) => Some(screened_contractions(ctx, omega, r, &pairs_of, &terms)?),
-        None => None,
-    };
+    Ok((pairs_of, terms))
+}
+
+/// `X_ij = sum_s sum_L -(q_s / 2) (l L l_s; 0 0 0)^2 (R^L_ij - long_ij)`, `long` the screened
+/// kernel's contraction when `screened` has it (zero otherwise).
+fn assemble<R: Real>(
+    r: &[R],
+    core: &[CoreShell<'_, R>],
+    refs: usize,
+    pairs_of: &[Vec<Vec<R>>],
+    terms: &[Vec<(usize, R)>],
+    screened: Option<&Vec<Vec<Vec<Vec<R>>>>>,
+) -> DMatrix<R> {
+    let mut out = DMatrix::<R>::zeros(refs, refs);
+    let half = R::constant(0.5);
     for (s, shell) in core.iter().enumerate() {
         let pairs = &pairs_of[s];
         for (t, &(big_l, angular)) in terms[s].iter().enumerate() {
-            let factor = -0.5 * shell.occupation * angular;
-            let contracted = screened.as_ref().map(|c| &c[s][t]);
+            let factor = -half * R::constant(shell.occupation) * angular;
+            let contracted = screened.map(|c| &c[s][t]);
             for i in 0..refs {
                 for j in i..refs {
-                    let bare = 0.5
+                    let bare = half
                         * (coulomb(r, &pairs[i], &pairs[j], big_l)
                             + coulomb(r, &pairs[j], &pairs[i], big_l));
                     let long = match &contracted {
                         Some(rows) => {
-                            let dot = |a: &[f64], b: &[f64]| -> f64 {
-                                a.iter().zip(b).map(|(x, y)| x * y).sum()
+                            let dot = |a: &[R], b: &[R]| -> R {
+                                a.iter()
+                                    .zip(b)
+                                    .map(|(x, y)| *x * *y)
+                                    .fold(-R::ZERO, |sum, term| sum + term)
                             };
-                            0.5 * (dot(&pairs[i], &rows[j]) + dot(&pairs[j], &rows[i]))
+                            half * (dot(&pairs[i], &rows[j]) + dot(&pairs[j], &rows[i]))
                         }
-                        None => 0.,
+                        None => R::ZERO,
                     };
                     let val = factor * (bare - long);
                     out[(i, j)] += val;
@@ -166,7 +208,7 @@ fn compute_core_valence_exchange<W: AsRef<[f64]>>(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Bytes of the screened kernel's rows a block of [`screened_contractions`] holds at a time.
@@ -403,6 +445,27 @@ impl FrozenCore {
         waves: &[W],
     ) -> Result<DMatrix<f64>> {
         core_valence_exchange(r, l, waves, &self.core_shells(), self.extent)
+    }
+
+    /// [`Self::exchange`] in the scalar `R`: the core's radial functions are rounded once from the
+    /// record's and the exchange is formed in `R` ([`core_valence_exchange_in`]).
+    pub fn exchange_in<R: Real>(&self, r: &[R], l: usize, waves: &[Vec<R>]) -> Result<DMatrix<R>> {
+        let radials: Vec<Vec<R>> = self
+            .shells
+            .iter()
+            .map(|(_, _, radial)| radial.iter().map(|v| R::constant(*v)).collect())
+            .collect();
+        let core: Vec<CoreShell<'_, R>> = self
+            .shells
+            .iter()
+            .zip(&radials)
+            .map(|((l, occupation, _), radial)| CoreShell {
+                l: *l,
+                occupation: *occupation,
+                radial,
+            })
+            .collect();
+        core_valence_exchange_in(r, l, waves, &core, self.extent)
     }
 
     /// Screened short-range `erfc(omega R)/R` core-valence exchange `X^SR(omega)` of `waves`.

@@ -15,6 +15,19 @@ use crate::{invalid, response::setup::Setup, setup::remainder::projector_columns
 use mandacaru_math::{product, Result, C64};
 use nalgebra::{Matrix3, Vector3};
 
+/// The relative difference of two squared distances below which two images are equally near: a
+/// float64 center is exact to `1e-9` of the distance, a float32 one (the localized center of a
+/// float32 crystal, one unit of its last place off a symmetric point) to `1e-5`. A tie broken by the
+/// rounding of the center moves a whole shell of grid points between the two images, which is
+/// not a difference the functions have.
+fn tie_tolerance(precision: mandacaru_math::storage::Precision) -> f64 {
+    if precision == mandacaru_math::storage::Precision::Float32 {
+        1e-5
+    } else {
+        1e-9
+    }
+}
+
 /// For each point, `1 / (number of equally near images)` when the point is (one of) the nearest
 /// image(s) of `center` among its translations by the supercell's lattice vectors, within the
 /// double supercell `period`; `0` otherwise: the Wigner-Seitz cell of the supercell centered
@@ -24,6 +37,7 @@ fn nearest_image(
     center: Vector3<f64>,
     supercell: &Matrix3<f64>,
     period: &Matrix3<f64>,
+    tie: f64,
 ) -> Result<Vec<f64>> {
     let inverse = period
         .try_inverse()
@@ -41,10 +55,10 @@ fn nearest_image(
             let nearest = others.iter().cloned().fold(f64::INFINITY, f64::min);
             let ties = others
                 .iter()
-                .filter(|o| **o <= own * (1. + 1e-9) + 1e-12)
+                .filter(|o| **o <= own * (1. + tie) + 1e-12)
                 .count()
                 .max(1);
-            if own <= nearest * (1. + 1e-9) + 1e-12 {
+            if own <= nearest * (1. + tie) + 1e-12 {
                 1. / ties as f64
             } else {
                 0.
@@ -63,6 +77,7 @@ pub(crate) fn padded(
     functions: &Functions,
     modes: &[Mode],
     center: [f64; 3],
+    precision: mandacaru_math::storage::Precision,
 ) -> Result<(Cell, Functions, Vec<Mode>)> {
     let ctx = &crystal.context;
     let big = Cell::new(
@@ -87,7 +102,8 @@ pub(crate) fn padded(
         origin + step * x
     });
     let _ = nx;
-    let mask = nearest_image(points, center, &cell.supercell, &period)?;
+    let tie = tie_tolerance(precision);
+    let mask = nearest_image(points, center, &cell.supercell, &period, tie)?;
     // the mask of the atom copies
     let atoms = setup.sites().atoms.len();
     let owners = setup.projector_atoms();
@@ -105,6 +121,7 @@ pub(crate) fn padded(
             center,
             &cell.supercell,
             &period,
+            tie,
         )?;
         for (t, w) in weights.iter().enumerate() {
             for j in projector_columns(&owners, atom) {

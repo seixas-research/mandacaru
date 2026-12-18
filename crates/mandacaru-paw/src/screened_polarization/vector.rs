@@ -35,8 +35,8 @@ use crate::{invalid, onecenter_radial::gradient_first_edge, onecenter_radial::tr
 use mandacaru_math::{Context, Result};
 use mandacaru_models::{
     noncollinear_gga, noncollinear_gga::CollinearPoint, noncollinear_gga::Fields,
-    noncollinear_gga::PointReal, xc::exchange_hole_batch, xc::exchange_hole_hessian_batch,
-    xc::hole_kink_gradient,
+    noncollinear_gga::PointReal, xc::exchange_hole_hessian_replaced_batch,
+    xc::exchange_hole_replaced_batch, xc::hole_kink_gradient,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -61,6 +61,7 @@ pub struct VectorTerms<R: mandacaru_math::Real = f64> {
 struct SpinScaled<'a, R> {
     ctx: &'a Context,
     omega: f64,
+    replacement: f64,
     scalar: std::marker::PhantomData<R>,
 }
 
@@ -79,7 +80,8 @@ impl<R: PointReal> SpinScaled<'_, R> {
 
 impl<R: PointReal> CollinearPoint<R> for SpinScaled<'_, R> {
     fn partials(&self, x: [R; 5]) -> Result<(R, [R; 5])> {
-        let hole = exchange_hole_batch(self.ctx, &Self::pairs(x), self.omega)?;
+        let hole =
+            exchange_hole_replaced_batch(self.ctx, &Self::pairs(x), self.omega, self.replacement)?;
         let h = hole.as_slice();
         Ok((
             lit::<R>(0.5) * (h[0] + h[3]),
@@ -94,7 +96,12 @@ impl<R: PointReal> CollinearPoint<R> for SpinScaled<'_, R> {
     }
 
     fn hessian(&self, x: [R; 5]) -> Result<(R, [R; 5], [[R; 5]; 5])> {
-        let hole = exchange_hole_hessian_batch(self.ctx, &Self::pairs(x), self.omega)?;
+        let hole = exchange_hole_hessian_replaced_batch(
+            self.ctx,
+            &Self::pairs(x),
+            self.omega,
+            self.replacement,
+        )?;
         // Per pair `(e, e_rho, e_sigma, e_rho_rho, e_rho_sigma, e_sigma_sigma)`; the two spin
         // channels do not couple.
         let (up, down) = (&hole.as_slice()[..6], &hole.as_slice()[6..12]);
@@ -209,6 +216,7 @@ impl Polarization {
         let point = SpinScaled::<R> {
             ctx,
             omega: self.omega,
+            replacement: self.replacement,
             scalar: std::marker::PhantomData,
         };
         let nodes = self.inside;

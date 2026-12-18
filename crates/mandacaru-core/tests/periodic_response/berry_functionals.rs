@@ -44,6 +44,22 @@ fn invariances(solved: &Solved, inversion: bool) {
     assert_eq!(hall.total, [0, 0, 0]);
 }
 
+/// A closed 3d shell with a Hubbard U (Zn, `U = 3 eV`) beside an H2 molecule: the DFT+U cell
+/// is not inversion symmetric, so only time reversal is asked of its Berry quantities. The
+/// energies and the string-averaged phases are printed to compare two Zn files.
+#[test]
+fn lda_hubbard_zinc_dihydrogen_berry_quantities_satisfy_time_reversal() {
+    let solved = solve(&zinc_dihydrogen());
+    let hubbard = solved.state.hubbard_energy.expect("a DFT+U run");
+    assert!(hubbard >= -1e-12, "E_U is non-negative: {hubbard}");
+    let p = polarization::polarization(&solved.sampler(), [2, 2, 2]).unwrap();
+    println!(
+        "ZN_H2 energy {:.8} E_U {:.8} electronic {:?} fractional {:?}",
+        solved.state.energy, hubbard, p.electronic, p.fractional
+    );
+    invariances(&solved, false);
+}
+
 #[test]
 fn pbe_berry_quantities_satisfy_the_symmetries() {
     invariances(&solve(&h2_chain("pbe-sr", "pbe")), true);

@@ -76,6 +76,7 @@ A periodic calculation (a crystal) writes `[SYSTEM]` (from a geometry), `[BASIS]
 | `[SYMMETRY]` | runs from a geometry | After `[ELECTRONS]`: the point group of a molecule or the space group of a crystal, and how a crystal's k mesh was reduced ([below](#run-log-symmetry)) |
 | `[SCF SETUP]`, `[SCF ITERATIONS]` | runs from a geometry | After `[ELECTRONS]`: the mean-field reference of every molecular method, and a crystal's SCF |
 | `[ACTIVE SPACE]` | quantum methods | Only when `active_space=` reduced the register |
+| `[EMBEDDING]` | quantum methods | Only when `embedding=` is set: the partition, its diagnostics and the energy terms of the embedding ([below](#run-log-embedding)) |
 | `[ENERGY MEASUREMENT]` | quantum methods | Only for a shot-based run (`shots > 0`) |
 | `[GRADIENT MEASUREMENT]` | quantum methods | Only for a measured-gradient run (`shots > 0` with `adapt-vqe`) |
 | `[OPTIMIZATION SETUP]` | quantum methods | Always for them |
@@ -222,6 +223,29 @@ the dataset files with the digest of their physics content (`content_sha256`).
         H       2      2
 ```
 
+A plane-wave basis (`basis={"name": "planewave", ...}`) states its cutoff, the plane waves of every
+k-point (the distinct counts), the number of bands and the grid, then the dataset set and the datasets
+it read in the lines of a PAW-LCAO crystal. It has no basis functions, orbital radii or `s_min`. A
+stress asked below the cutoff that makes it converged adds one `warning` line ([the plane-wave
+guide](../guide/plane_waves.md)).
+
+```text
+[BASIS]
+    name: planewave
+    family: PAW (projector augmented waves, the PAW-LCAO datasets) in a basis of plane waves
+    cutoff_energy: 300 eV
+    plane_waves: 459 / 476 / 468 per k-point
+    bands: 8
+    grid_nodes: 25 x 25 x 25
+    dataset_xc: PBE (atomic reference; the dataset's frozen one-center Hartree and exchange-correlation terms)
+    paw_dataset: pbe-sr (/path/to/mandacaru-paw/pbe-sr)
+    warning: the stress is formed at the fixed set of plane waves of 300 eV; below 327 eV it differs from the slope of the energy by more than 0.1 GPa for silicon (harder datasets need more)
+    precision: float64
+    datasets:
+        element  Z   valence_e  l_max  r_cut_bohr  file        sha256
+        ...
+```
+
 A quantum method on a crystal solves the supercell of its `kpts` mesh, which the engine builds from the
 crystal's setup request; no basis recipe is resolved in Python, so its `[BASIS]` states only what the
 engine holds: `name`, `supercell` (the mesh and the number of primitive cells), `basis_functions` and
@@ -230,7 +254,7 @@ options, the datasets and the orbital radii of a PAW-LCAO supercell are not writ
 
 `content_sha256` is the SHA-256 of what a dataset says, not of the bytes of its file: the
 scalar record and the radial tables, without the format version and the core states that
-every dataset file (format 3, the only format) carries. A dataset file and its re-encoding with
+every dataset file (format 3 or 4) carries. A dataset file and its re-encoding with
 another compression codec therefore share one digest, and any change of a stored number changes
 it. It is the digest a saved crystal pins each dataset by ([the DFT guide](../guide/dft.md)).
 
@@ -625,6 +649,79 @@ The setup values are the ones the native method declares, overridden by
 saved history of the start that won, and it has no `time` column: the native SCF
 records no clock, and the log does not invent one. The `scf_` prefix keeps these keys
 apart from the keys of `[OPTIMIZATION SETUP]` when a reader parses both.
+
+(run-log-embedding)=
+## `[EMBEDDING]`
+
+Written after `[ACTIVE SPACE]` (when the run writes one) and before `[OPTIMIZATION SETUP]`
+when `embedding=` is set. It owns the diagnostics of the
+projection-based embedding ([Embedding a quantum region in a density
+functional](../guide/embedding.md)); `result.embedding` is the same facts as a dictionary. For the
+SPADE partition of a water dimer:
+
+```text
+[EMBEDDING]
+    functional: lda
+    reference: rks
+    partition: spade
+    population: lowdin
+    threshold: 0.5
+    electrons_active: 4, 4
+    electrons_environment: 4, 4
+    sz_active: 0
+    sz_environment: 0
+    frozen_orbitals: 2
+    overlap_residual: 7.1e-14
+    projector_trace_active: -2.4e-14
+    projector_residual: 3.6e-16
+    projector_hermiticity: 0.0e+00
+    localization_converged: True
+    embedded_scf_converged: True
+    energy_nuclear_eV: ...
+    energy_madelung_eV: 0.0000000000
+    energy_quadrupole_eV: 0.0000000000
+    energy_environment_eV: ...
+    energy_frozen_core_eV: ...
+    energy_dft_whole_electronic_eV: ...
+    energy_dft_active_electronic_eV: ...
+    energy_dft_in_dft_eV: ...
+    selection:
+        shell    rule  active_orbitals  gap
+        ---------------------------------------
+        doubly   gap   4                0.8549
+    singular_values:
+        shell   index  sigma
+        ---------------------
+        doubly  0      1.0000
+        doubly  1      1.0000
+        ...
+```
+
+`partition` is the localizer (`pipek-mezey`, `spade` or `mlwf`). `electrons_*` and `sz_*` are
+`alpha, beta` counts of the two subsystems. `overlap_residual` is `max |γ_A S γ_B|` of each
+spin channel (one number per channel, comma separated); `projector_trace_active` is
+`Tr[P_B γ_A]`, `projector_residual` the residual of the Huzinaga operator on the active orbitals
+and `projector_hermiticity` `max |P_B - P_B^T|` of the projector the Hamiltonian uses; all four are
+zero to rounding for a clean partition. `energy_*` are in the log's energy unit and leave out
+`reference_energy`, which `[OPTIMIZATION SETUP]` owns; `energy_dft_in_dft` is the embedded
+Kohn-Sham energy of A, which must equal `energy_dft_whole_electronic + energy_nuclear` (plus the
+mesh's image terms) to the SCF tolerance.
+
+The tables depend on the partition. `selection` (SPADE) gives per shell the rule that cut it
+(`gap`, `threshold` for a shell of one orbital, `orbitals` or `electrons` for an override), the
+orbitals of A and the gap, and `singular_values` lists every singular value in descending order.
+`orbitals` (Pipek-Mezey and SPADE) gives each localized orbital's weight on A, whether it is in A
+and its dominant atom. `wannier` (MLWF) gives each Wannier function of each spin channel: its
+center in Bohr, its spread in Bohr², its nearest atom and distance, and whether it is in A; the
+`disentanglement_alpha`, `disentanglement_beta` (or `disentanglement_both` for a restricted
+reference) lines give the iterations and the first and last Ω_I (Bohr²) of the channel's
+disentanglement, or the reason it was skipped (no windows requested, or an outer window that
+holds exactly the occupied bands, which is the route without windows); `mesh` is the k mesh and `projection_min_singular_value`
+the smallest singular value, per shell, of the overlap of A's Wannier functions with the
+occupied space (1 when the functions lie in it).
+
+The residuals of the same facts at each k point are not repeated: the embedding of a k mesh is
+the embedding of its Born-von Karman supercell, which these lines report.
 
 ## `[ACTIVE SPACE]`
 
@@ -1381,7 +1478,8 @@ absent when its phase did not run:
 - `SCF potential`: the local potential of the current density (the exchange-correlation fields
   have their own row), once per iteration.
 - `k-point eigensolves`: the per-(spin, k-point) diagonalizations of a crystal's SCF
-  iterations, the irrep blocks included.
+  iterations, the irrep blocks included; the plane-wave route's too (its `SCF potential`,
+  `SCF occupations`, `SCF density`, `SCF energy` and `SCF mixer` rows are the same phases).
 - `SCF occupations`: the Fermi level and the occupations of every iteration.
 - `SCF density matrices`: the density matrix of every (spin, k-point) of every iteration.
 - `SCF density`: the density and compensation moments of the density matrices.
@@ -1790,6 +1888,7 @@ owner.
 | The point group or space group, the group the orbital multiplets used, how the k mesh was reduced, the magnetic and double-group lines | `[SYMMETRY]` |
 | What the mean-field reference stops on, and its iterations | `[SCF SETUP]`, `[SCF ITERATIONS]` |
 | Which orbitals were frozen, active or deleted, and a split degenerate group | `[ACTIVE SPACE]` |
+| An embedding's partition (localizer, populations, the electrons and spin of A and of B, SPADE's singular values and gap, the Wannier centers and spreads and the disentanglement of an MLWF partition, the localized orbitals' weights), its orthogonality and projector checks (`overlap_residual`, `projector_trace_active`, `projector_residual`, `projector_hermiticity`), its convergence flags and its energy terms (`energy_*`: nuclear, Madelung, quadrupole, environment, frozen core, the DFT energies of the whole system and of A, DFT-in-DFT) | `[EMBEDDING]` |
 | Optimizer, thresholds, growth budget, pool, device, shots, reference energy, lineage of a resumed run | `[OPTIMIZATION SETUP]` |
 | A search's controls (`max_steps`, moves, temperatures and their schedule, the curve of a kept transferred start, proposals, position temperature, seed) and where its chain started | `[OPTIMIZATION SETUP]` |
 | Cost of measuring the pool gradients | `[GRADIENT MEASUREMENT]` |

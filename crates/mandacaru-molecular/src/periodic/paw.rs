@@ -85,7 +85,7 @@ use std::sync::Arc;
 /// `U` with `chi^real = chi U`: per shell (the functions of one atom and one radial table), the
 /// real harmonics `Y_l0`, `sqrt(2) (-1)^m Re Y_lm` (labeled `m > 0`) and `sqrt(2) (-1)^m Im Y_lm`
 /// (labeled `-m`) from the complex Condon-Shortley `Y_{l,+-m}` (`Y_{l,-m} = (-1)^m Y_lm^*`).
-fn real_harmonics(
+pub(crate) fn real_harmonics(
     description: &mandacaru_periodic::description::Description,
     m: usize,
 ) -> Result<DMatrix<C64>> {
@@ -1986,6 +1986,7 @@ fn build<R: crate::real::MolecularReal>(
         setup: setup.clone(),
         mesh,
         electrons: cells.electrons,
+        fock: Default::default(),
         correction: Arc::new(coulomb.onsite()?),
         engine: coulomb.engine(),
         columns: Box::new(SharedColumns(Arc::clone(&coulomb))),

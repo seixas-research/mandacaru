@@ -8,50 +8,52 @@
 //! ```
 //!
 //! `Delta W` is the all-electron less the smooth-plus-compensation pair-pair Coulomb energy of each
-//! atom's projectors ([`crate::setup::remainder::onsite_remainder`]): with it the grid part of
+//! atom's projectors ([`mandacaru_paw::onecenter_dataset::onsite_remainder`]): with it the grid part of
 //! $\Sigma_x$ is the pseudo plus compensation pair density alone, whose plane-wave sum converges
 //! at the density grid, and the sharp in-sphere structure is exact instead of a truncated
 //! plane-wave series. `xc^1` is the reference atom's one-center exchange-correlation the
 //! dataset's coupling holds (the fixed Hamiltonian $V_{xc}$ is otherwise read against), and
 //! `X_core` the frozen core's exchange with the valence; both are the molecular Hartree-Fock
-//! path's own blocks ([`mandacaru_paw::atom_terms::hartree_fock_onsite_channels`]).
+//! path's own blocks, formed in the scalar of the run ([`mandacaru_paw::reference_blocks::reference_blocks`]).
 use crate::{
-    invalid, response::setup::Setup, setup::remainder::onsite_remainder,
-    setup::remainder::projector_columns, wannier::downfold::pairs::coulomb_symmetrized,
-    wannier::sampling::Frame,
+    invalid, real::PeriodicReal, response::setup::Setup, setup::remainder::projector_columns,
+    wannier::downfold::pairs::coulomb_symmetrized, wannier::sampling::Frame,
 };
-use mandacaru_math::{Context, Result, C64};
+use mandacaru_math::{Context, Result};
 use mandacaru_paw::{
-    atom_terms::{hartree_fock_onsite_channels, HartreeFockChannel},
     onecenter::{Basis, Projector},
+    onecenter_dataset::onsite_remainder_in,
+    reference_blocks::ReferenceBlocks,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::collections::BTreeMap;
 
-/// One atom's sphere terms in the crystal's projector layout (its own columns `own`).
-struct Atom {
+/// One atom's sphere terms in the crystal's projector layout (its own columns `own`), in the
+/// scalar of the run: the dataset's tables are rounded once, every block is formed in `R`.
+struct Atom<R: PeriodicReal> {
     own: Vec<usize>,
     /// `Delta W[a, b, c, d]`, `n^4`, Coulomb symmetrized.
-    w: Vec<C64>,
-    xc: DMatrix<C64>,
-    core: DMatrix<C64>,
+    w: Vec<Complex<R>>,
+    xc: DMatrix<Complex<R>>,
+    core: DMatrix<Complex<R>>,
 }
 
 /// The sphere terms of every atom with projectors.
-pub(crate) struct Spheres {
-    atoms: Vec<Atom>,
+pub(crate) struct Spheres<R: PeriodicReal> {
+    atoms: Vec<Atom<R>>,
 }
 
 /// The exchange operators `K^{st}` of one spin channel, per atom (`components^2` blocks, `s` major).
-pub(crate) struct Exchange {
-    blocks: Vec<Vec<DMatrix<C64>>>,
+pub(crate) struct Exchange<R: PeriodicReal> {
+    blocks: Vec<Vec<DMatrix<Complex<R>>>>,
 }
 
-impl Spheres {
+impl<R: PeriodicReal> Spheres<R> {
     pub(crate) fn new(ctx: &Context, setup: &Setup) -> Result<Self> {
         let owners = setup.projector_atoms();
         let labels = setup.projector_labels();
-        let mut channels: BTreeMap<usize, Vec<HartreeFockChannel>> = BTreeMap::new();
+        let mut channels: BTreeMap<usize, Vec<ReferenceBlocks<R>>> = BTreeMap::new();
         let mut atoms = Vec::new();
         for atom in 0..setup.sites().atoms.len() {
             let own = projector_columns(&owners, atom);
@@ -60,7 +62,7 @@ impl Spheres {
             }
             let key = setup.species()[atom];
             if let std::collections::btree_map::Entry::Vacant(entry) = channels.entry(key) {
-                entry.insert(hartree_fock_onsite_channels(ctx, setup.dataset(atom))?);
+                entry.insert(R::reference_blocks(ctx, setup.dataset(atom))?);
             }
             let species = &channels[&key];
             let projectors: Vec<Projector> = own
@@ -72,7 +74,7 @@ impl Spheres {
                     real: false,
                 })
                 .collect();
-            let tensor = coulomb_symmetrized(&onsite_remainder(
+            let tensor = coulomb_symmetrized(&onsite_remainder_in::<R>(
                 ctx,
                 setup.dataset(atom),
                 Basis::Raw,
@@ -84,21 +86,24 @@ impl Spheres {
                     "the one-center tensor of an atom does not match its projectors",
                 ));
             }
-            let block = |pick: fn(&HartreeFockChannel) -> &DMatrix<f64>| -> Result<DMatrix<C64>> {
-                let mut out = DMatrix::<C64>::zeros(n, n);
-                for (a, pa) in projectors.iter().enumerate() {
-                    for (b, pb) in projectors.iter().enumerate() {
-                        if pa.l != pb.l || pa.m != pb.m {
-                            continue;
+            let block =
+                |pick: fn(&ReferenceBlocks<R>) -> &DMatrix<R>| -> Result<DMatrix<Complex<R>>> {
+                    let mut out = DMatrix::<Complex<R>>::zeros(n, n);
+                    for (a, pa) in projectors.iter().enumerate() {
+                        for (b, pb) in projectors.iter().enumerate() {
+                            if pa.l != pb.l || pa.m != pb.m {
+                                continue;
+                            }
+                            let channel =
+                                species.iter().find(|c| c.l == pa.l).ok_or_else(|| {
+                                    invalid("a projector channel has no one-center block")
+                                })?;
+                            out[(a, b)] =
+                                Complex::new(pick(channel)[(pa.index, pb.index)], R::ZERO);
                         }
-                        let channel = species.iter().find(|c| c.l == pa.l).ok_or_else(|| {
-                            invalid("a projector channel has no one-center block")
-                        })?;
-                        out[(a, b)] = C64::new(pick(channel)[(pa.index, pb.index)], 0.);
                     }
-                }
-                Ok(out)
-            };
+                    Ok(out)
+                };
             atoms.push(Atom {
                 xc: block(|c| &c.xc)?,
                 core: block(|c| &c.core_exchange)?,
@@ -110,15 +115,18 @@ impl Spheres {
     }
 
     /// `K^{st}` of the channel whose `nk` frames are `channel`, with `occupied` bands filled.
-    pub(crate) fn exchange(&self, channel: &[Frame], occupied: usize) -> Exchange {
-        let nk = channel.len() as f64;
+    pub(crate) fn exchange(&self, channel: &[Frame<R>], occupied: usize) -> Exchange<R>
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+    {
+        let nk = R::constant(channel.len() as f64);
         let blocks = self
             .atoms
             .iter()
             .map(|atom| {
                 let n = atom.own.len();
                 let components = channel.first().map_or(1, |f| f.components);
-                let mut density = vec![DMatrix::<C64>::zeros(n, n); components * components];
+                let mut density = vec![DMatrix::<Complex<R>>::zeros(n, n); components * components];
                 for frame in channel {
                     let bands = frame.energies.as_slice().len();
                     for m in 0..occupied {
@@ -141,7 +149,7 @@ impl Spheres {
                     .iter()
                     .map(|d| {
                         DMatrix::from_fn(n, n, |a, e| {
-                            let mut sum = C64::default();
+                            let mut sum = Complex::new(R::ZERO, R::ZERO);
                             for b in 0..n {
                                 for c in 0..n {
                                     sum += atom.w[at(a, b, c, e)] * d[(b, c)];
@@ -157,14 +165,17 @@ impl Spheres {
     }
 
     /// `(Sigma_x^1, V_xc^1)` of band `band` of `frame` (Hartree), `exchange` its channel's `K`.
-    pub(crate) fn state(&self, exchange: &Exchange, frame: &Frame, band: usize) -> (f64, f64) {
+    pub(crate) fn state(&self, exchange: &Exchange<R>, frame: &Frame<R>, band: usize) -> (R, R)
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+    {
         let bands = frame.energies.as_slice().len();
         let components = frame.components;
-        let (mut sigma, mut vxc) = (0.0, 0.0);
+        let (mut sigma, mut vxc) = (R::ZERO, R::ZERO);
         for (atom, k) in self.atoms.iter().zip(&exchange.blocks) {
             let p = |s: usize, a: usize| frame.projections[(s * bands + band, atom.own[a])];
-            let expect = |op: &DMatrix<C64>, s: usize, t: usize| -> f64 {
-                let mut sum = C64::default();
+            let expect = |op: &DMatrix<Complex<R>>, s: usize, t: usize| -> R {
+                let mut sum = Complex::new(R::ZERO, R::ZERO);
                 for a in 0..atom.own.len() {
                     for d in 0..atom.own.len() {
                         sum += p(s, a) * op[(a, d)] * p(t, d).conj();

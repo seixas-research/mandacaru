@@ -26,7 +26,7 @@ fn hydrogen_levels_and_nodes() {
     );
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
     // Between 1s and 2s the regular solution has one node.
-    let (nodes, sum) = node_count(&ctx, &r, &v, 0, -0.2, 1., Treatment::None).unwrap();
+    let (nodes, sum) = node_count(&ctx, &r, &v, 0, -0.2, 1., Treatment::None, None).unwrap();
     assert_eq!(nodes, 1);
     assert!(sum.is_finite());
     assert!(bound_levels(&r[..3], &v[..3], 0, None, 0.).is_err());
@@ -43,7 +43,7 @@ fn logarithmic_derivatives() {
     let v = r.iter().map(|x| -1. / x).collect::<Vec<_>>();
     let l = log_derivatives_ae(
         &ctx,
-        (&r, &v),
+        (&r, &v, None),
         0,
         &[-0.5],
         (1.5, 1.),

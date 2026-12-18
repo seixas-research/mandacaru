@@ -78,6 +78,8 @@ pub struct Unrestricted<'a, R: MolecularReal = f64> {
     /// r2SCAN only).
     current: Option<Buffer<R>>,
     hubbard: Option<super::hubbard::HubbardKernel<R>>,
+    /// The kernel of the spheres' exact Hartree and exchange-correlation remainders.
+    sphere: Option<super::sphere_kernel::SphereKernel<'a, R>>,
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density change `dn_up + dn_dn`, the same potential change for both spins.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
@@ -212,6 +214,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
             meta: None,
             current: None,
             hubbard: None,
+            sphere: None,
             nonlocal: None,
             products: Products::default(),
             lanes: Lanes::default(),
@@ -224,6 +227,11 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
         match (functional.as_deref(), fields) {
             (Some(name), Some(fields)) => {
                 let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+                operator.sphere = super::sphere_kernel::SphereKernel::new(
+                    integrals,
+                    reference,
+                    coupling == realtime::Kernel::Adiabatic,
+                );
                 operator.poisson = true;
                 if let Some(paw) = paw {
                     operator.pair_weights = paw.pairs.weights().collect();
@@ -547,6 +555,23 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                 k[0] += &parts[0];
                 k[1] += &parts[1];
             }
+            if let Some(sphere) = &self.sphere {
+                let [a, b] = &self.channels;
+                let parts = sphere.unrestricted([
+                    (
+                        &a.orbitals.columns(0, a.o),
+                        &a.orbitals.columns(a.o, a.v),
+                        &y[0],
+                    ),
+                    (
+                        &b.orbitals.columns(0, b.o),
+                        &b.orbitals.columns(b.o, b.v),
+                        &y[1],
+                    ),
+                ])?;
+                k[0] += &parts[0];
+                k[1] += &parts[1];
+            }
             if let Some(kernels) = &self.polarization {
                 // The spheres' polarization functional is held in float64: the density changes
                 // are widened exactly, its Fock changes rounded once.
@@ -853,6 +878,36 @@ impl<R: MolecularReal> View<R> for UnrestrictedView<'_, '_, R> {
                     R::constant(w) * moment,
                     &mut k[s],
                 );
+            }
+        }
+        if let Some(sphere) = &p.sphere {
+            // The spheres' kernel works on each spin's whole occupied-empty block: the selected
+            // pairs are placed in it and read back.
+            let [a, b] = &p.channels;
+            let mut blocks = [DMatrix::zeros(a.o, a.v), DMatrix::zeros(b.o, b.v)];
+            for s in 0..2 {
+                for (&(i, e), &value) in sel[s].pairs.iter().zip(y[s]) {
+                    blocks[s][(i, e)] = value;
+                }
+            }
+            let parts = sphere
+                .unrestricted([
+                    (
+                        &a.orbitals.columns(0, a.o),
+                        &a.orbitals.columns(a.o, a.v),
+                        &blocks[0],
+                    ),
+                    (
+                        &b.orbitals.columns(0, b.o),
+                        &b.orbitals.columns(b.o, b.v),
+                        &blocks[1],
+                    ),
+                ])
+                .expect("the spheres' response kernel of a converged reference");
+            for s in 0..2 {
+                for (x, &(i, e)) in k[s].iter_mut().zip(&sel[s].pairs) {
+                    *x += parts[s][(i, e)];
+                }
             }
         }
         let pairs = y[0].len() + y[1].len();

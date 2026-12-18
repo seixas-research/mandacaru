@@ -26,6 +26,11 @@ pub(crate) struct Potentials<'a, R: Real = f64> {
     pub(crate) kinetic: Option<&'a [R]>,
     /// The `+U` operator in the projector space (`p x p`; a spinor's `2p x 2p`).
     pub(crate) hubbard: Option<&'a DMatrix<Complex<R>>>,
+    /// The exact sphere operator in the dual projector layout (`p x p`; a spinor's is one block
+    /// for both spins), applied through the dual projections of the point
+    /// ([`KPoint::dual_projections`]): a float32 crystal in a raw projector basis, whose sphere
+    /// terms the SCF forms in that layout ([`crate::sphere_hartree::SphereHartree::working`]).
+    pub(crate) sphere: Option<&'a DMatrix<Complex<R>>>,
     /// The exact exchange operator of the k-point (unscaled).
     pub(crate) exchange: Option<&'a DMatrix<Complex<R>>>,
 }
@@ -98,6 +103,21 @@ fn projector_operator<R: PeriodicReal>(
     Ok(operator)
 }
 
+/// The sphere operator of `state` in the dual projector layout through the dual projections of
+/// `point`: `C_dual O_dual C_dual^dagger`, `None` without one.
+fn dual_sphere<R: PeriodicReal>(
+    point: &KPoint<R>,
+    state: &Potentials<R>,
+) -> Result<Option<DMatrix<Complex<R>>>> {
+    let Some(operator) = state.sphere else {
+        return Ok(None);
+    };
+    let projections = point.dual_projections.as_ref().ok_or_else(|| {
+        invalid("the sphere operator of the dual layout needs the dual projections of the point")
+    })?;
+    Ok(Some(projections * operator * projections.adjoint()))
+}
+
 /// `blockdiag(x, x)`: a spin-independent `m x m` operator in both spin blocks.
 fn both_spins<R: Real>(x: &DMatrix<Complex<R>>, m: usize) -> DMatrix<Complex<R>> {
     let mut out = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
@@ -163,11 +183,11 @@ impl<'a, R: PeriodicReal> EnergyTerm<Point<'a, R>> for ProjectorTerm {
     ) -> Result<()> {
         let operator = projector_operator(system.c, state)?;
         let projections = &system.point.projections;
-        matrices.add(
-            0,
-            MatrixSlot::Augmentation,
-            projections * operator * projections.adjoint(),
-        );
+        let mut augmentation = projections * operator * projections.adjoint();
+        if let Some(sphere) = dual_sphere(system.point, state)? {
+            augmentation += sphere;
+        }
+        matrices.add(0, MatrixSlot::Augmentation, augmentation);
         Ok(())
     }
 }
@@ -315,13 +335,14 @@ impl<'a, R: PeriodicReal> EnergyTerm<SpinorPoint<'a, R>> for ProjectorTerm {
     ) -> Result<()> {
         let operator = projector_operator(system.c, state)?;
         let projections = &system.point.projections;
+        let mut augmentation = projections * operator * projections.adjoint();
+        if let Some(sphere) = dual_sphere(system.point, state)? {
+            augmentation += sphere;
+        }
         matrices.add(
             0,
             MatrixSlot::Augmentation,
-            both_spins(
-                &(projections * operator * projections.adjoint()),
-                system.c.m,
-            ),
+            both_spins(&augmentation, system.c.m),
         );
         Ok(())
     }

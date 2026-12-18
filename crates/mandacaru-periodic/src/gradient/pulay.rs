@@ -221,7 +221,9 @@ fn contract_matrices_with_orthonormal<R: Real, D: Derivatives<R>>(
     matrices: impl Fn(usize, usize) -> (Matrix<R>, Matrix<R>) + Sync,
 ) -> Result<Pulay<R>> {
     let l = d.layout();
-    if !ranks.is_whole() && (l.request.spinor || extra.is_some() || orthonormal.is_some()) {
+    // The `+U` operator is refused where it is made (`Hubbard::operators_on`); the sphere
+    // operator is the same on every rank, so `extra` does not stop a group.
+    if !ranks.is_whole() && (l.request.spinor || orthonormal.is_some()) {
         return Err(mandacaru_math::Error::Unsupported(
             "the force of a spin-orbit or DFT+U crystal does not split its k-points across ranks"
                 .into(),

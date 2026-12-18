@@ -1143,3 +1143,215 @@ fn open_and_absent_core_run_rhf_uhf_mp2_active_space_and_analytic_forces() {
         "open-core RHF force mismatch: analytic {analytic}, fd {fd}"
     );
 }
+
+/// The reference blocks of the GW sphere terms in the scalar of the run: float64 is bit for bit
+/// the molecule's own `xc` and core-exchange blocks, float32 follows them to its rounding (printed
+/// and bounded), for a closed 1s core, a PBE record and a multi-shell core.
+#[test]
+fn the_reference_blocks_in_float32_follow_the_molecules_float64_ones_and_float64_is_bitwise() {
+    use mandacaru_paw::reference_blocks::reference_blocks;
+    let ctx = Context::new(Some(1), 2 << 30).unwrap();
+    let (mut worst_xc, mut worst_core) = (0f64, 0f64);
+    for (set, symbol) in [("lda-sr", "O"), ("pbe-sr", "O"), ("lda-sr", "Si")] {
+        let data = dataset::read(&ctx, set, symbol);
+        let molecule = hartree_fock_onsite_channels(&ctx, &data).unwrap();
+        let wide = reference_blocks::<f64>(&ctx, &data).unwrap();
+        let narrow = reference_blocks::<f32>(&ctx, &data).unwrap();
+        assert_eq!(molecule.len(), wide.len());
+        for ((m, w), n) in molecule.iter().zip(&wide).zip(&narrow) {
+            assert_eq!(m.l, w.l);
+            for (a, b) in [(&m.xc, &w.xc), (&m.core_exchange, &w.core_exchange)] {
+                assert!(
+                    a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{set}/{symbol} l = {}: float64 blocks differ in bits",
+                    m.l
+                );
+            }
+            let miss = |a: &DMatrix<f64>, b: &DMatrix<f32>| {
+                let scale = a.iter().fold(0f64, |s, v| s.max(v.abs())).max(1e-12);
+                a.iter()
+                    .zip(b.iter())
+                    .fold(0f64, |s, (x, y)| s.max((x - f64::from(*y)).abs()))
+                    / scale
+            };
+            let (xc, core) = (miss(&m.xc, &n.xc), miss(&m.core_exchange, &n.core_exchange));
+            worst_xc = worst_xc.max(xc);
+            worst_core = worst_core.max(core);
+            println!("{set}/{symbol} l = {}: xc {xc:.2e}, core {core:.2e}", m.l);
+            assert!(
+                xc < 5e-4 && core < 1e-2,
+                "{set}/{symbol} l = {}: {xc:e} {core:e}",
+                m.l
+            );
+        }
+    }
+    println!(
+        "float32 reference blocks against float64: xc {worst_xc:.2e}, core exchange {worst_core:.2e} \
+         (relative to the largest entry)"
+    );
+}
+
+/// The species' one-center terms (`Species::from_dataset`): float64 is bit for bit the stored
+/// formulas (the reference densities, the radial functional, the trapezoid over the sphere, the
+/// constant `core_offset`, the dual basis' blocks, the core exchange), and the float32 species'
+/// terms are formed in float32 (every stored value is a float32 number widened) and follow them.
+#[test]
+fn the_species_one_center_terms_are_float64_bitwise_and_float32_formed_in_float32() {
+    use mandacaru_math::radial::integrate;
+    use mandacaru_models::spherical::exchange_correlation;
+    use mandacaru_paw::data::Species;
+    let ctx = Context::new(Some(1), 2 << 30).unwrap();
+    let rounds = |x: f64| f64::from(x as f32) == x;
+    for (set, symbol) in [("lda-sr", "O"), ("pbe-sr", "O"), ("lda-sr", "Si")] {
+        let ds = dataset::read(&ctx, set, symbol);
+        let r = ds.r.as_slice();
+        let n = r.len();
+        // The stored formulas.
+        let mut all = ds.core_density.as_slice().to_vec();
+        for (&l, channel) in &ds.channels {
+            if l >= 8 {
+                continue;
+            }
+            for (i, wave) in channel.ae_waves.iter().enumerate() {
+                for k in 0..n {
+                    all[k] +=
+                        channel.occupations.data()[i] * wave.as_slice()[k].powi(2) / (4. * PI);
+                }
+            }
+        }
+        let core = if ds.nlcc.applied {
+            ds.smooth_core_density.as_slice().to_vec()
+        } else {
+            vec![0.; n]
+        };
+        let smooth: Vec<f64> = ds
+            .valence_density
+            .as_slice()
+            .iter()
+            .zip(&core)
+            .map(|(a, b)| a + b)
+            .collect();
+        let xc = |density: &[f64]| {
+            exchange_correlation(&ctx, r, density, &ds.xc, ds.relativistic_exchange).unwrap()
+        };
+        let (ae_xc, ps_xc, bare) = (xc(&all), xc(&smooth), xc(ds.valence_density.as_slice()));
+        let weigh = |potential: &[f64]| {
+            integrate(
+                r,
+                &(0..n)
+                    .map(|k| {
+                        4. * PI * r[k].powi(2) * ds.valence_density.as_slice()[k] * potential[k]
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let offset = bare.energy - weigh(bare.potential.as_slice()) - ps_xc.energy
+            + weigh(ps_xc.potential.as_slice());
+        let wide = Species::from_dataset(&ctx, &ds, false, false).unwrap();
+        assert_eq!(
+            wide.dft_constant.to_bits(),
+            (ds.one_center_energy + offset).to_bits(),
+            "{set}/{symbol}: dft constant"
+        );
+        assert!(wide
+            .xc_reference
+            .all_electron
+            .iter()
+            .zip(&all)
+            .chain(wide.xc_reference.smooth.iter().zip(&smooth))
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let inside = wide.xc_reference.inside;
+        let frozen = wide.frozen_core.as_ref();
+        for channel in &wide.channels {
+            // The dual basis: the transform is the identity, the waves are the stored ones.
+            let refs = channel.ae.len();
+            let mut vx = DMatrix::zeros(refs, refs);
+            for i in 0..refs {
+                for j in 0..refs {
+                    let values: Vec<f64> = (0..inside)
+                        .map(|k| {
+                            (ae_xc.potential.as_slice()[k] * channel.ae[i][k] * channel.ae[j][k]
+                                - ps_xc.potential.as_slice()[k]
+                                    * channel.ps[i][k]
+                                    * channel.ps[j][k])
+                                * r[k].powi(2)
+                        })
+                        .collect();
+                    vx[(i, j)] = integrate(&r[..inside], &values).unwrap();
+                }
+            }
+            let identity = DMatrix::<f64>::identity(refs, refs);
+            let expected = &identity * vx * identity.transpose();
+            assert!(
+                channel
+                    .xc
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{set}/{symbol} l = {}: dual xc block",
+                channel.l
+            );
+            if let Some(core) = frozen {
+                let x = core.exchange(r, channel.l, &channel.ae).unwrap();
+                let expected = &identity * x * identity.transpose();
+                assert!(channel
+                    .core_exchange
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        // Float32: the same terms, formed in float32.
+        let narrow = Species::from_dataset_in::<f32>(&ctx, &ds, false, false, None).unwrap();
+        assert!(narrow.xc_reference.all_electron.iter().all(|x| rounds(*x)));
+        let (mut xc_miss, mut core_miss) = (0f64, 0f64);
+        for (a, b) in wide.channels.iter().zip(&narrow.channels) {
+            assert!(b
+                .xc
+                .iter()
+                .chain(b.core_exchange.iter())
+                .all(|x| rounds(*x)));
+            let miss = |p: &DMatrix<f64>, q: &DMatrix<f64>| {
+                let scale = p.iter().fold(0f64, |s, v| s.max(v.abs())).max(1e-12);
+                (p - q).iter().fold(0f64, |s, v| s.max(v.abs())) / scale
+            };
+            xc_miss = xc_miss.max(miss(&a.xc, &b.xc));
+            core_miss = core_miss.max(miss(&a.core_exchange, &b.core_exchange));
+        }
+        let constant = (narrow.dft_constant - wide.dft_constant).abs();
+        println!(
+            "{set}/{symbol}: float32 species xc {xc_miss:.2e}, core exchange {core_miss:.2e}, \
+             dft constant {constant:.2e} Ha ({:.6})",
+            wide.dft_constant
+        );
+        assert!(
+            xc_miss < 5e-4 && core_miss < 1e-2 && constant < 1e-3,
+            "{set}/{symbol}"
+        );
+    }
+}
+
+/// The squared 3j symbol of the core exchange in float32 (the Wigner symbol squared, no factorial
+/// formed) against the binomial formula of float64, over every triangle up to `l = 12`.
+#[test]
+fn the_float32_squared_three_j_symbol_follows_the_float64_one() {
+    use mandacaru_paw::onecenter_radial::three_j_squared_in;
+    let (mut worst, mut count) = (0f64, 0);
+    for a in 0..=12usize {
+        for b in 0..=12usize {
+            for c in 0..=12usize {
+                let wide = three_j_squared(a, b, c).unwrap();
+                let bits: f64 = three_j_squared_in::<f64>(a, b, c).unwrap();
+                assert_eq!(bits.to_bits(), wide.to_bits(), "float64 at ({a}, {b}, {c})");
+                let narrow: f32 = three_j_squared_in(a, b, c).unwrap();
+                worst = worst.max((f64::from(narrow) - wide).abs());
+                count += 1;
+            }
+        }
+    }
+    println!("float32 squared 3j over {count} triples: largest difference {worst:.2e}");
+    assert!(worst < 1e-6, "{worst:.2e}");
+}

@@ -12,6 +12,7 @@
 use crate::paw_molecular_support;
 
 use mandacaru_math::Context;
+use mandacaru_models::HSE06_EXACT_FRACTION;
 use mandacaru_molecular::paw::Arrays;
 use paw_molecular_support::{analytic_shells, dataset, grid_pairs, molecule};
 use std::f64::consts::PI;
@@ -50,7 +51,9 @@ fn the_screened_pair_integrals_of_oxygen_lose_the_unit_charge_long_range_part() 
         let (w1, w2) = (0.005, 0.01);
         let total = |omega: f64| -> Vec<f64> {
             let mut grid = grid_pairs(&ctx, &base, omega);
-            let screened = setup.screened_exchange(&base, omega).unwrap();
+            let screened = setup
+                .screened_exchange(&base, omega, HSE06_EXACT_FRACTION)
+                .unwrap();
             for a in 0..m {
                 for b in 0..m {
                     for c in 0..m {

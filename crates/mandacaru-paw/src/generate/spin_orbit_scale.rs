@@ -152,7 +152,12 @@ pub fn calibrate(
                 }
             }
             last.insert((s.l, s.state), (y, x));
-            if (engine - s.dirac).abs() > (CLOSED * s.dirac.abs()).max(CLOSED_FLOOR) {
+            // A shell measured at the open-shell width is closed once the engine is inside the
+            // interval its two comparators span (the frozen dataset does not follow a change of the
+            // shell's count as the all-electron atom does): scaling the coupling further would move
+            // the value it has at the reference occupation away.
+            let inside = s.wide && s.passes();
+            if !inside && (engine - s.dirac).abs() > (CLOSED * s.dirac.abs()).max(CLOSED_FLOOR) {
                 let lambda = damping.get(&s.l).copied().unwrap_or(1.);
                 let s_k = slope.get(&(s.l, s.state)).copied().unwrap_or(1.);
                 let ratio = (-y * lambda / s_k).exp();

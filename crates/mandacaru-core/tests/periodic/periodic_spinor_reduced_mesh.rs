@@ -24,11 +24,14 @@
 //! seconds of each phase. The sphere table forms its image-resolved values in one thread region
 //! per shell (`kernels::bloch_images`).
 //!
-//! The HSE06 gate (`magnetic_spinor_reduced_mesh_hse06`, budget 90 s) runs the displaced FeSi cell
+//! The HSE06 gate (`magnetic_spinor_reduced_mesh_hse06`, budget 90 s; it took 148.8 s on 2026-12-16
+//! at tolerances 3e-7 and 1e-9 and a mixing of 0.5, 99.3 s at 1e-6 and 1e-8, and 95.1 s at 1e-5
+//! and 1e-7 with a mixing of 0.5; at a mixing of 0.7 and the 1e-5 and 1e-7 below it took 66.2 s on
+//! a machine at load 10, every gate kept) runs the displaced FeSi cell
 //! on a 2 x 1 x 1 mesh that the magnetic group reduces to one point, on a 10^3 grid, with the
 //! default basis. It was a 2 x 2 x 2 mesh (8 -> 1 points) on a 12^3 grid and took 273 s. The
-//! shrinks that kept its gates: the mesh (2 points), the grid, a density mixing of 0.5 and SCF
-//! tolerances of 3e-7 (density) and 1e-9 Ha (at 1e-6 and 1e-8 the magnetization gap was 3.6e-6
+//! shrinks that kept its gates: the mesh (2 points), the grid, a density mixing of 0.7 and SCF
+//! tolerances of 1e-5 (density) and 1e-7 Ha (at 1e-6 and 1e-8 the magnetization gap was 3.6e-6
 //! against its 1e-5 gate, the energy gap 5e-13 and the force miss 2e-9). Those that did not: a 1.2 stretch of the lattice or a basis confined by 0.5 eV, which reached
 //! another magnetic state (|dE| 1.3e-5 to 7.6e-5 Ha between the meshes) or took 250 s; a 9^3 or an
 //! 8^3 grid (the SCF ran to its 300 iterations), a smearing of 0.3 eV and a hydrogen or carbon
@@ -340,13 +343,15 @@ fn stress_miss(sr: &Stress, sw: &Stress) -> (f64, f64) {
 fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
     let started = Instant::now();
     let ctx = context();
-    // Strained FM Ni ([2,2,2] shifted): the reduced mesh is the whole mesh, energy and stress.
-    // The shifted mesh keeps 4 of the operations (2 anti-unitary), which leave the in-plane tilt
-    // of the moment free: there are two stationary states, the tilt along +[110] or -[110]. On a
-    // 12^3 grid the whole mesh reaches the -[110] one (1.2e-6 Ha above, the charge the same to
-    // 4e-5), so the comparison is made on 16^3, where both runs reach the same state (2026-11-26;
-    // it holds with the 2 eV basis, 2026-11-29: 4e-13 Ha).
-    let ni = fm_nickel_cell("pbe", 16, ([2, 2, 2], false));
+    // Strained FM Ni on a [2,2,1] shifted mesh (4 -> 2 points): the reduced mesh is the whole mesh,
+    // energy, moment and stress. The group of the moment keeps 4 of the operations (2 anti-unitary),
+    // which leave the in-plane tilt of the moment free: on a [2,2,2] mesh the energy has two
+    // stationary states, the tilt along +[110] or -[110], and the whole mesh reached the other one
+    // (1.2e-6 Ha above on a 12^3 grid; on 2026-12-16 1.55e-6 Ha on 16^3, 36.5 s alone, 62 and 189
+    // iterations). The [2,2,1] mesh reaches one state from both runs (gap 7e-13 Ha, the moment equal
+    // to 1e-8, the stress miss 3e-12 Ha, 16 s at machine load 12 on 8 cores), at a mixing of 0.5 and
+    // tolerances of 1e-10 (density) and 1e-12 Ha; at 1e-8 and 1e-10 the stress miss was 3.3e-9 Ha.
+    let ni = fm_nickel_cell("pbe", 16, ([2, 2, 1], false));
     let whole = build_short(&ctx, &ni, Points::Whole, NICKEL_CONFINEMENT_EV);
     let reduced = build_short(
         &ctx,
@@ -357,8 +362,14 @@ fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
     assert!(!reduced.time_reversal && reduced.spinor);
     assert!(reduced.points.len() < whole.points.len());
     println!("  [builds] {:.1} s", started.elapsed().as_secs_f64());
-    let rw = run("whole", &whole, &metal());
-    let rr = run("reduced", &reduced, &metal());
+    let ni_options = Options {
+        density_tolerance: 1e-10,
+        tolerance: 1e-12,
+        mixing: 0.5,
+        ..metal()
+    };
+    let rw = run("whole", &whole, &ni_options);
+    let rr = run("reduced", &reduced, &ni_options);
     let gap = (rw.free_energy - rr.free_energy).abs();
     let mag_gap = (rw.magnetization - rr.magnetization).abs();
     let mag_norm = rr.magnetization.abs();
@@ -438,9 +449,9 @@ fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
 }
 
 /// The density mixing of the HSE06 gate (the default is 0.25): the metallic hybrid SCF of this
-/// two-atom cell converges in 47 and 46 iterations at 0.5 against 60 and 76 at 0.25 (at tolerances 1e-7 and 1e-9), and the two
-/// meshes reach the same state at either.
-const HSE06_MIXING: f64 = 0.5;
+/// two-atom cell converges in 31 and 30 iterations (whole and reduced mesh) at 0.7 against 36 and
+/// 34 at 0.5 (at tolerances 1e-5 and 1e-7), and the two meshes reach the same state at either.
+const HSE06_MIXING: f64 = 0.7;
 
 #[test]
 fn magnetic_spinor_reduced_mesh_hse06() {
@@ -460,8 +471,8 @@ fn magnetic_spinor_reduced_mesh_hse06() {
         .image_census()
         .expect("magnetic spinor HSE06 crystal has its star images");
     let mut hse_opts = metal_opts.clone();
-    hse_opts.density_tolerance = 3e-7;
-    hse_opts.tolerance = 1e-9;
+    hse_opts.density_tolerance = 1e-5;
+    hse_opts.tolerance = 1e-7;
     hse_opts.mixing = HSE06_MIXING;
     let hrw = run("whole", &hse_whole, &hse_opts);
     let hrr = run("reduced", &hse_red, &hse_opts);
@@ -479,8 +490,10 @@ fn magnetic_spinor_reduced_mesh_hse06() {
         hse_mag_gap < 1e-5,
         "HSE06 magnetization gap {hse_mag_gap:e}"
     );
-    let hse_fw = forces(&hse_whole, &hrw).expect("whole magnetic spinor HSE06 forces");
-    let hse_fr = forces(&hse_red, &hrr).expect("reduced magnetic spinor HSE06 forces");
+    let hse_fw = timed("forces whole", || forces(&hse_whole, &hrw))
+        .expect("whole magnetic spinor HSE06 forces");
+    let hse_fr = timed("forces reduced", || forces(&hse_red, &hrr))
+        .expect("reduced magnetic spinor HSE06 forces");
     let hse_fmiss = worst(&hse_fw, &hse_fr);
     let hse_fpeak = hse_fw.iter().flatten().fold(0f64, |m, x| m.max(x.abs()));
     println!(
@@ -612,9 +625,11 @@ fn three_component_moment_start_under_symmetry() {
         };
         let setup = create_setup_directed(&ctx, input, vec![dir, dir], datasets.clone()).unwrap();
         let crystal = setup.build(&ctx).unwrap();
-        let mut options = Options::default();
-        options.max_iterations = 200;
-        options.tolerance = 1e-9;
+        let options = Options {
+            max_iterations: 200,
+            tolerance: 1e-9,
+            ..Options::default()
+        };
         let res = solve(&crystal, &options);
         (res.free_energy, res.magnetization, res.history.len())
     };

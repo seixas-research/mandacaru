@@ -35,7 +35,10 @@ mod paw_record;
 mod paw_validate;
 mod periodic;
 mod periodic_group;
+mod periodic_plane_waves;
 mod persistence;
+mod plane_wave_levels;
+mod plane_wave_options;
 mod quantum;
 mod real_time;
 mod request;
@@ -127,10 +130,18 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             .collect::<Vec<_>>(),
     )?;
     m.add(
+        "EMBEDDING_LOCALIZERS",
+        mandacaru_molecular::embedding::localize::LOCALIZERS.to_vec(),
+    )?;
+    m.add(
         "ACTIVE_SPACE_METHODS",
         mandacaru_molecular::active::METHODS.to_vec(),
     )?;
     m.add("OPERATOR_POOLS", mandacaru_quantum::pools::names())?;
+    m.add(
+        "PLANE_WAVE_SCF_KEYS",
+        mandacaru_engine::plane_waves::SCF_KEYS.to_vec(),
+    )?;
     m.add(
         "ANSATZ_NAMES",
         mandacaru_engine::request::ANSATZ_NAMES.to_vec(),
@@ -155,6 +166,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<request::PySession>()?;
     m.add_function(wrap_pyfunction!(models::capability_table, m)?)?;
     m.add_function(wrap_pyfunction!(models::functional_table, m)?)?;
+    m.add_function(wrap_pyfunction!(molecular::embedding_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(molecular::embedding_citations, m)?)?;
+    m.add_function(wrap_pyfunction!(molecular::embedding_select, m)?)?;
     m.add_function(wrap_pyfunction!(models::dispersion_total, m)?)?;
     m.add_function(wrap_pyfunction!(bibliography_records, m)?)?;
     m.add_function(wrap_pyfunction!(search_citations, m)?)?;
@@ -218,6 +232,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     paw_pseudize::register(m)?;
     paw_record::register(m)?;
     paw_validate::register(m)?;
+    periodic_plane_waves::register(m)?;
+    plane_wave_levels::register(m)?;
+    plane_wave_options::register(m)?;
     parquet::register(m)?;
     basis_confinement::register(m)?;
     basis_filter::register(m)?;

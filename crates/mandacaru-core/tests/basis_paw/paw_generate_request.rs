@@ -1,7 +1,7 @@
 //! What a caller names of a generation (`paw::generate::request`): the tables answer for
 //! everything unnamed, a named choice is pinned for the search whatever its value, the family
-//! picks the recipe, and an unknown functional or treatment raises. Boron stands for an element
-//! the generating route adds nothing to (the sp elements' empty d channel is added there).
+//! picks the recipe, and an unknown functional or treatment raises. The generating route and
+//! `Recipe::for_dataset` are one recipe (the sp elements' empty d channel is in both).
 use mandacaru_models::relativity::Treatment;
 use mandacaru_paw::record::Family;
 use mandacaru_paw::{
@@ -142,4 +142,52 @@ fn a_cutoff_table_is_laid_over_the_policy_table_without_pinning() {
     };
     let (_, pinned) = resolve("Gd", Family::PawLcao, "lda", "scalar", named).unwrap();
     assert!(pinned.r_cut);
+}
+
+/// The generating route and the table are one recipe: nothing named, every element, both
+/// functionals and every treatment resolve to exactly what `Recipe::for_dataset` returns, so a
+/// dataset generated in a process and a file the library ships can never come from different
+/// recipes again. The seven sp elements carry the empty d channel anchored at 0.0 Ha; naming
+/// `extra_l` leaves the choice of channels to the caller.
+#[test]
+fn the_generating_route_and_the_table_give_the_same_recipe_for_every_element() {
+    use mandacaru_models::elements::SYMBOLS;
+    for symbol in SYMBOLS {
+        for functional in ["lda", "pbe"] {
+            for (name, treatment) in [
+                ("none", Treatment::None),
+                ("scalar", Treatment::Scalar),
+                ("dirac", Treatment::Dirac),
+            ] {
+                let table = Recipe::for_dataset(symbol, functional, treatment).unwrap();
+                let (resolved, _) = resolve(
+                    symbol,
+                    Family::PawLcao,
+                    functional,
+                    name,
+                    Overrides::default(),
+                )
+                .unwrap();
+                assert_eq!(resolved, table, "{symbol} {functional} {name}");
+            }
+        }
+    }
+    for symbol in ["C", "N", "O", "F", "Al", "Si", "Cl"] {
+        for functional in ["lda", "pbe"] {
+            let recipe = Recipe::for_dataset(symbol, functional, Treatment::Scalar).unwrap();
+            assert_eq!(recipe.highest_channel, Some(2), "{symbol}");
+            assert_eq!(recipe.extra_anchor, Some(0.0), "{symbol}");
+        }
+    }
+    for symbol in ["H", "B", "Na", "Cu"] {
+        let recipe = Recipe::for_dataset(symbol, "lda", Treatment::Scalar).unwrap();
+        assert_eq!(recipe.extra_anchor, None, "{symbol}");
+    }
+    let named = Overrides {
+        extra_l: Some(1),
+        ..Overrides::default()
+    };
+    let (recipe, _) = resolve("Si", Family::PawLcao, "lda", "scalar", named).unwrap();
+    assert_eq!(recipe.extra_anchor, None);
+    assert_eq!(recipe.extra_l, 1);
 }

@@ -83,6 +83,7 @@ use super::{
     super::{
         bloch_mesh::{MeshIndex, Sampler},
         invalid,
+        real::PeriodicReal,
         response::setup::Setup,
         screening::{
             bloch::Bloch,
@@ -93,14 +94,36 @@ use super::{
         spectrum::Smearing,
         wannier::sampling::Frame,
     },
-    dielectric::{columns, largest_window, Dielectric, Kernel, Pairs, Request as Optical},
+    dielectric::{
+        columns, largest_window, read_block, rounded, Dielectric, Kernel, Pairs, Request as Optical,
+    },
 };
 use mandacaru_math::{
-    davidson, davidson::Symmetric, gemm::complex_product, lanczos, linalg::eigen, product,
-    storage::ComplexRead, Error, Result, C64,
+    archive::Scalar, davidson, davidson::Symmetric, gemm::complex_product, lanczos, linalg::eigen,
+    product, raised_tolerance, Error, Real, Result, C64,
 };
 use nalgebra::{DMatrix, Matrix3};
+use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// `|z|` in the scalar of the operator (`hypot`).
+fn modulus<R: Real>(z: Complex<R>) -> R {
+    z.re.hyp(z.im)
+}
+
+/// The larger of two values of the scalar.
+fn larger<R: Real>(a: R, b: R) -> R {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+/// `x / largest`, with a zero `largest` (a zero matrix) read as one.
+fn relative<R: Real>(x: R, largest: R) -> R {
+    x / if largest > R::ZERO { largest } else { R::ONE }
+}
 
 /// Why the operator is built on the whole mesh (never reduced to the stars of the space group).
 /// The direct term couples every pair of mesh points through the pair densities of their own
@@ -216,16 +239,16 @@ pub struct Transition {
 }
 
 /// The Bethe-Salpeter operator of a crystal (module documentation).
-pub struct Operator {
+pub struct Operator<R: Real = f64> {
     /// `H` (Hartree), Hermitized.
-    pub hamiltonian: DMatrix<C64>,
+    pub hamiltonian: DMatrix<Complex<R>>,
     /// `D_t` (Hartree, scissor included).
-    pub energies: Vec<f64>,
+    pub energies: Vec<R>,
     pub transitions: Vec<Transition>,
     /// `h^a_t = P^a_vc / (e_c - e_v)` (Bohr).
-    pub dipoles: Vec<[C64; 3]>,
+    pub dipoles: Vec<[Complex<R>; 3]>,
     /// `s = g / (N_k Omega)`.
-    pub scale: f64,
+    pub scale: R,
     pub kernel: Kernel,
     pub spin: Spin,
     /// The `G = G' = 0` element of `W(0)` (Hartree Bohr^3); zero without the direct term.
@@ -247,7 +270,7 @@ pub struct Operator {
     /// The largest anti-Hermitian residual of `P` over the mesh.
     pub residual: f64,
     /// The blocks of the coupling form, when requested.
-    pub coupling: Option<Coupling>,
+    pub coupling: Option<Coupling<R>>,
     /// Whether crystal symmetry was used for `W(q)` and tensor symmetrization.
     pub symmetry: bool,
     /// Number of irreducible `q`-points evaluated for `W(q)`.
@@ -261,13 +284,13 @@ pub struct Operator {
 }
 
 /// The blocks of the coupling form beside `hamiltonian` (`A`; module documentation).
-pub struct Coupling {
+pub struct Coupling<R: Real = f64> {
     /// `B`, resonant rows by antiresonant columns.
-    pub resonant: DMatrix<C64>,
+    pub resonant: DMatrix<Complex<R>>,
     /// `A'`, Hermitized.
-    pub antiresonant: DMatrix<C64>,
+    pub antiresonant: DMatrix<Complex<R>>,
     /// `h~^a_t`, the head rows of `rho_cv` (Bohr).
-    pub dipoles: Vec<[C64; 3]>,
+    pub dipoles: Vec<[Complex<R>; 3]>,
     /// `max |B - B^T| / max |B|` (zero by time reversal and the symmetry of `W`).
     pub symmetry: f64,
 }
@@ -275,28 +298,28 @@ pub struct Coupling {
 /// Every eigenpair of the coupling form: `E` ascending (`n` negative, then `n` positive) and the
 /// columns `Z` (`2n x 2n`, `Z^dagger diag(1, -1) Z = sign E`).
 #[derive(Clone, Debug)]
-pub struct Branches {
-    pub energies: Vec<f64>,
-    pub vectors: DMatrix<C64>,
+pub struct Branches<R: Real = f64> {
+    pub energies: Vec<R>,
+    pub vectors: DMatrix<Complex<R>>,
 }
 
 /// The lowest excitons of an [`Operator`].
 #[derive(Clone, Debug)]
-pub struct Excitons {
+pub struct Excitons<R: Real = f64> {
     /// `E_l` (Hartree), ascending.
-    pub energies: Vec<f64>,
+    pub energies: Vec<R>,
     /// `A^l` as columns, each normalized.
-    pub vectors: DMatrix<C64>,
+    pub vectors: DMatrix<Complex<R>>,
     /// The residual norm of each root (zero for a dense solve).
-    pub residuals: Vec<f64>,
+    pub residuals: Vec<R>,
     pub converged: bool,
     /// `"dense"`, `"davidson"` or `"coupling"`.
     pub solver: &'static str,
     /// The antiresonant amplitudes `Y` of the coupling form (columns beside `vectors`, the `X`,
     /// with `X^dagger X - Y^dagger Y = 1`); `None` in the Tamm-Dancoff approximation.
-    pub antiresonant: Option<DMatrix<C64>>,
+    pub antiresonant: Option<DMatrix<Complex<R>>>,
     /// Every eigenpair of the coupling form, which its tensor sums.
-    pub branches: Option<Branches>,
+    pub branches: Option<Branches<R>>,
 }
 
 /// Summary observables extracted from a converged [`Excitons`] solution.
@@ -309,7 +332,10 @@ pub struct ExcitonSummary {
     pub dominant_channels: Vec<usize>,
 }
 
-fn check(sampler: &Sampler<'_>, request: &Request) -> Result<()> {
+fn check<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<()>
+where
+    Complex<R>: Scalar,
+{
     // A hybrid with a DFT+U table is refused by name: the exciton kernel has the constant +U
     // term and no exchange term of the hybrid, and no gate covers the pair
     // ([`Use::Excitation`](mandacaru_models::hubbard_request::Use::Excitation)).
@@ -349,9 +375,10 @@ fn check(sampler: &Sampler<'_>, request: &Request) -> Result<()> {
 
 /// The Fermi level and width that make the static weights of an insulator's frames integral:
 /// the middle of the gap over every channel (`frames[s]`, `occupied[s]` bands) and a 80th of it.
-fn midgap(frames: &[Vec<Frame>], occupied: &[usize]) -> Result<(f64, f64)> {
-    let edge =
-        |s: usize, f: &Frame, above: bool| f.energies.as_slice()[occupied[s] - usize::from(!above)];
+fn midgap<R: PeriodicReal>(frames: &[Vec<Frame<R>>], occupied: &[usize]) -> Result<(f64, f64)> {
+    let edge = |s: usize, f: &Frame<R>, above: bool| {
+        f.energies.as_slice()[occupied[s] - usize::from(!above)].report()
+    };
     let top = (0..frames.len())
         .flat_map(|s| frames[s].iter().map(move |f| (s, f)))
         .map(|(s, f)| edge(s, f, false))
@@ -370,7 +397,14 @@ fn midgap(frames: &[Vec<Frame>], occupied: &[usize]) -> Result<(f64, f64)> {
 }
 
 /// The Bethe-Salpeter operator of the insulator `sampler` holds on `mesh` for `request`.
-pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> Result<Operator> {
+pub fn operator<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &Request,
+) -> Result<Operator<R>>
+where
+    Complex<R>: Scalar,
+{
     let started = std::time::Instant::now();
     check(sampler, request)?;
     let crystal = sampler.crystal;
@@ -445,13 +479,13 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
             }
         }
     }
-    let dipoles: Vec<[C64; 3]> = (0..n)
+    let dipoles: Vec<[Complex<R>; 3]> = (0..n)
         .map(|t| {
             let column = pairs.column(t, false);
             [column[0], column[1], column[2]]
         })
         .collect();
-    let energies: Vec<f64> = match &request.qp_energies {
+    let energies: Vec<R> = match &request.qp_energies {
         Some(qp) => transitions
             .iter()
             .map(|t| {
@@ -464,20 +498,23 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
                 let ev = row
                     .get(t.valence)
                     .ok_or_else(|| invalid("BSE qp_energies band count too small"))?;
-                Ok(*ec - *ev + request.scissor)
+                Ok(R::constant(*ec - *ev + request.scissor))
             })
-            .collect::<Result<Vec<f64>>>()?,
+            .collect::<Result<Vec<R>>>()?,
         None => pairs.energies.clone(),
     };
-    let onset = energies.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut hamiltonian = DMatrix::<C64>::from_diagonal(&nalgebra::DVector::from_iterator(
+    let onset = energies
+        .iter()
+        .map(|e| e.report())
+        .fold(f64::INFINITY, f64::min);
+    let mut hamiltonian = DMatrix::<Complex<R>>::from_diagonal(&nalgebra::DVector::from_iterator(
         n,
-        energies.iter().map(|e| C64::new(*e, 0.)),
+        energies.iter().map(|e| Complex::new(*e, R::ZERO)),
     ));
     let exchanged = request.kernel != Kernel::Independent && request.spin == Spin::Singlet;
     // The coupling blocks before the direct term: `B` and `A'` of the exchange and +U.
     let mut coupled = if request.coupling {
-        let zero = || DMatrix::<C64>::zeros(n, n);
+        let zero = || DMatrix::<Complex<R>>::zeros(n, n);
         let (mut resonant, mut antiresonant) = if exchanged {
             (
                 exchange(&pairs, false, true)?,
@@ -561,7 +598,7 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
                 fraction,
             )?;
         }
-        let scale = 1. / (nk as f64 * pairs.volume);
+        let scale = R::constant(1. / (nk as f64 * pairs.volume));
         // The direct term keeps the spin: one block of each channel's transitions per pair.
         for (s, &(nv, nc)) in windows.iter().enumerate() {
             let window = Window {
@@ -598,25 +635,35 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
             }
         }
     }
-    let largest = hamiltonian.iter().map(|v| v.norm()).fold(0f64, f64::max);
-    let hermiticity = (&hamiltonian - hamiltonian.adjoint())
+    let largest = hamiltonian
         .iter()
-        .map(|v| v.norm())
-        .fold(0f64, f64::max)
-        / largest.max(f64::MIN_POSITIVE);
+        .map(|v| modulus(*v))
+        .fold(R::ZERO, larger);
+    let hermiticity = relative(
+        (&hamiltonian - hamiltonian.adjoint())
+            .iter()
+            .map(|v| modulus(*v))
+            .fold(R::ZERO, larger),
+        largest,
+    )
+    .report();
     // `A' = conj(A) + K^x_cv - conj(K^x_vc)`: the direct term's `conj(K^d)` with the exchange of
     // the antiresonant order (the unhermitized `A`, so `A'` reads the same direct blocks).
     let coupling = coupled
-        .map(|(resonant, correction)| -> Result<Coupling> {
+        .map(|(resonant, correction)| -> Result<Coupling<R>> {
             let antiresonant = hamiltonian.map(|v| v.conj()) + correction;
-            let largest = resonant.iter().map(|v| v.norm()).fold(0f64, f64::max);
-            let symmetry = (&resonant - resonant.transpose())
-                .iter()
-                .map(|v| v.norm())
-                .fold(0f64, f64::max)
-                / largest.max(f64::MIN_POSITIVE);
+            let largest = resonant.iter().map(|v| modulus(*v)).fold(R::ZERO, larger);
+            let symmetry = relative(
+                (&resonant - resonant.transpose())
+                    .iter()
+                    .map(|v| modulus(*v))
+                    .fold(R::ZERO, larger),
+                largest,
+            )
+            .report();
             Ok(Coupling {
-                antiresonant: (&antiresonant + antiresonant.adjoint()) * C64::new(0.5, 0.),
+                antiresonant: (&antiresonant + antiresonant.adjoint())
+                    * Complex::new(R::constant(0.5), R::ZERO),
                 resonant,
                 dipoles: (0..n)
                     .map(|t| {
@@ -628,8 +675,12 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
             })
         })
         .transpose()?;
-    let hamiltonian = (&hamiltonian + hamiltonian.adjoint()) * C64::new(0.5, 0.);
-    let finite = |m: &DMatrix<C64>| m.iter().all(|v| v.re.is_finite() && v.im.is_finite());
+    let hamiltonian =
+        (&hamiltonian + hamiltonian.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
+    let finite = |m: &DMatrix<Complex<R>>| {
+        m.iter()
+            .all(|v| v.re.is_finite_value() && v.im.is_finite_value())
+    };
     if !finite(&hamiltonian)
         || coupling
             .as_ref()
@@ -661,7 +712,7 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
         onset,
         electrons: pairs.electrons,
         volume: pairs.volume,
-        residual: pairs.residual,
+        residual: pairs.residual.report(),
         coupling,
         symmetry: request.symmetry,
         ibz_qpoints,
@@ -676,19 +727,23 @@ pub fn operator(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &Request) -> R
 /// every mesh vector, the `q = 0` head (returned beside it) in place, and the static
 /// macroscopic tensor with local fields of every band that screens the head.
 #[allow(clippy::too_many_arguments)]
-fn screening(
-    sampler: &Sampler<'_>,
+fn screening<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
-    frames: &[Vec<Frame>],
+    frames: &[Vec<Frame<R>>],
     occupied: &[usize],
     setup: &Setup,
-    remainders: &Remainders,
+    remainders: &Remainders<R>,
     cutoff: f64,
     truncation: interaction::CoulombTruncation,
     symmetry: bool,
     solvent_optical_mode: Option<crate::solvation::SolventOpticalMode>,
-) -> Result<(Vec<Block>, f64, [[f64; 3]; 3], usize)> {
+) -> Result<(Vec<Block<R>>, f64, [[f64; 3]; 3], usize)>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
+    let (lattice_r, reciprocal_r) = (sampler.lattice_in(), sampler.reciprocal_in());
     let ctx = &crystal.context;
     // eps_M(0) of every band with local fields: the screening of the head.
     let mut optical = Optical::new(vec![0.], 0., Kernel::Hartree);
@@ -696,8 +751,8 @@ fn screening(
     optical.reduce = symmetry;
     let macroscopic = columns(sampler, mesh, &optical, Some(frames))?;
     let static_tensor = macroscopic
-        .tensor(C64::new(0., 0.))?
-        .map(|row| row.map(|v| v.re));
+        .tensor(Complex::new(R::ZERO, R::ZERO))?
+        .map(|row| row.map(|v| v.re.report()));
     let eps = Matrix3::from_fn(|a, b| static_tensor[a][b]);
     // The q = 0 head: the mini-zone mean of the screened kernel (3D or slab); the spherical
     // truncation's kernel is finite at q = 0 and keeps the Dyson solve's own head.
@@ -720,7 +775,7 @@ fn screening(
         workers: None,
     };
     let points = crystal.grid.index.points();
-    let states: Vec<Vec<Bloch<'_>>> = frames
+    let states: Vec<Vec<Bloch<'_, R>>> = frames
         .iter()
         .map(|channel| {
             channel
@@ -728,7 +783,7 @@ fn screening(
                 .map(|frame| Bloch {
                     fractional: frame.fractional,
                     energies: frame.energies.as_slice(),
-                    target: vec![0.; frame.energies.as_slice().len()],
+                    target: vec![R::ZERO; frame.energies.as_slice().len()],
                     samples: &frame.samples,
                     projections: Some(&frame.projections),
                     points,
@@ -744,19 +799,20 @@ fn screening(
         let mut w0_ibz = Vec::with_capacity(ibz_qpoints);
         for &t in &q_reps {
             let steps = interaction::folded(mesh, t);
-            let q = interaction::vector(&sampler.reciprocal, mesh, steps);
-            let g = crate::screening::medium::within(&sampler.lattice, q, cutoff);
-            let mut pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = Vec::with_capacity(states.len() * nk);
+            let q = interaction::vector(&reciprocal_r, mesh, steps);
+            let g = crate::screening::medium::within(&lattice_r, q, R::constant(cutoff));
+            let mut pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> =
+                Vec::with_capacity(states.len() * nk);
             for channel in &states {
                 for k in 0..nk {
                     pairs.push((&channel[k], &channel[mesh.shift(k, steps)]));
                 }
             }
             let held = medium.polarizability_held_at(q, g.clone(), &pairs, nk, 0.0)?;
-            let root: Vec<f64> = held
+            let root: Vec<R> = held
                 .vectors
                 .iter()
-                .map(|&v| interaction::coulomb_kernel(v, truncation).max(0.0).sqrt())
+                .map(|&v| interaction::coulomb_root(v, truncation))
                 .collect();
             let solved = crate::screening::dyson_with_kernel(ctx, &held.chi, &held.vectors, &root)?;
             let inverse = solved.inverse_dielectric;
@@ -788,14 +844,14 @@ fn screening(
                         continue;
                     }
                     let avg = interaction::cell_average(
-                        &sampler.reciprocal,
+                        &reciprocal_r,
                         mesh,
                         centre,
                         &Matrix3::identity(),
                         HEAD_ORDER,
                     )?;
                     let v_pt = interaction::coulomb_kernel(b.vectors[i], truncation);
-                    if v_pt > 1e-14 {
+                    if v_pt > R::constant(1e-14) {
                         b.screened[(i, i)] *= avg / v_pt;
                     }
                 }
@@ -819,7 +875,7 @@ fn screening(
         if mode != crate::solvation::SolventOpticalMode::GsOnly {
             let inv_eps = 1.0 / model.optical_epsilon(mode).max(1.0);
             for b in &mut blocks {
-                b.screened *= C64::new(inv_eps, 0.0);
+                b.screened *= Complex::new(R::constant(inv_eps), R::ZERO);
             }
         }
     }
@@ -829,14 +885,17 @@ fn screening(
         .position(|g| *g == [0, 0, 0])
         .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
     if let Some(head) = head {
-        blocks[0].screened[(origin, origin)] = C64::new(head, 0.);
+        blocks[0].screened[(origin, origin)] = Complex::new(head, R::ZERO);
     }
-    let head = blocks[0].screened[(origin, origin)].re;
+    let head = blocks[0].screened[(origin, origin)].re.report();
     Ok((blocks, head, static_tensor, ibz_qpoints))
 }
 
 /// Each channel's occupied bands.
-fn occupied_bands(sampler: &Sampler<'_>) -> Result<Vec<usize>> {
+fn occupied_bands<R: PeriodicReal>(sampler: &Sampler<'_, R>) -> Result<Vec<usize>>
+where
+    Complex<R>: Scalar,
+{
     Ok(sampler
         .manifold(
             super::super::berry::Bands::Occupied,
@@ -851,13 +910,13 @@ fn occupied_bands(sampler: &Sampler<'_>) -> Result<Vec<usize>> {
 /// The pieces of the direct term, for an oracle that reads none of the operator's bookkeeping:
 /// `W(p)` of every mesh vector (the `q = 0` head in place) and the pair densities of every pair
 /// of bands across `k' = k + p`.
-pub struct DirectParts {
+pub struct DirectParts<R: PeriodicReal = f64> {
     /// The screened interaction, one block per mesh vector `p` (`Block::steps`).
-    pub blocks: Vec<Block>,
+    pub blocks: Vec<Block<R>>,
     /// `densities[s][t]`, channel `s` and block `t`: for each mesh point `k`, `(k, k', M)` with
     /// `M` the vectors of the block by `a * bands + b`, `M_{ak, bk'}(p + G)` with the complete
     /// augmentation (a spinor's summed over its components).
-    pub densities: Vec<Vec<Vec<(usize, usize, DMatrix<C64>)>>>,
+    pub densities: Vec<Vec<Vec<(usize, usize, DMatrix<Complex<R>>)>>>,
     /// The bands of every frame (every band of the crystal).
     pub bands: usize,
     /// Each channel's occupied bands.
@@ -867,7 +926,14 @@ pub struct DirectParts {
 /// The [`DirectParts`] of the insulator `sampler` on `mesh` with the screening `cutoff`, the
 /// `W` and pair densities [`operator`] builds its direct term from. Every band pair of every
 /// mesh pair is kept: a check for small cells, not a route to results.
-pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Result<DirectParts> {
+pub fn direct_parts<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    cutoff: f64,
+) -> Result<DirectParts<R>>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
     let bands = crystal.bands();
@@ -892,16 +958,16 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
     for channel in &frames {
         let mut per_block = Vec::with_capacity(blocks.len());
         for block in &blocks {
-            let engine = Engine::new(ctx, &crystal.grid, block.q, &block.g)?;
+            let engine = Engine::<R>::new(ctx, &crystal.grid, block.q, &block.g)?;
             let augmentation = Augmentation::new(crystal, &setup, &remainders, &engine.vectors)?;
             let mut scratch = engine.scratch(ctx)?;
-            let mut row = vec![C64::default(); block.g.len()];
+            let mut row = vec![Complex::<R>::default(); block.g.len()];
             let mut per_k = Vec::with_capacity(mesh.points());
             for k in 0..mesh.points() {
                 let kp = mesh.shift(k, block.steps);
                 let (left, right) = (&channel[k], &channel[kp]);
-                let (l, r) = (values(ctx, left)?, values(ctx, right)?);
-                let mut m = DMatrix::<C64>::zeros(block.g.len(), bands * bands);
+                let (l, r) = (values(left)?, values(right)?);
+                let mut m = DMatrix::<Complex<R>>::zeros(block.g.len(), bands * bands);
                 for a in 0..bands {
                     for b in 0..bands {
                         let (left, right) = ((left, &l[..]), (right, &r[..]));
@@ -933,7 +999,14 @@ pub fn direct_parts(sampler: &Sampler<'_>, mesh: &MeshIndex, cutoff: f64) -> Res
 /// `K^x` between the orders `backward` of the rows and of the columns of every transition of
 /// `pairs`: `s (V R_rows)^dagger (V R_columns)`, `R` the local-field rows of each `rho_vc`
 /// (`false`) or `rho_cv` (`true`) column, `V` the square root of `v(G)`.
-fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatrix<C64>>> {
+fn adiabatic_xc<R: PeriodicReal>(
+    pairs: &Pairs<R>,
+    rows: bool,
+    columns: bool,
+) -> Result<Option<DMatrix<Complex<R>>>>
+where
+    Complex<R>: Scalar,
+{
     use super::dielectric::AdiabaticKernel;
     let Some(fxc) = pairs.fxc() else {
         return Ok(None);
@@ -943,7 +1016,7 @@ fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatr
     if nb == 0 || n == 0 {
         return Ok(None);
     }
-    let scale = C64::new(pairs.scale(), 0.);
+    let scale = Complex::new(pairs.scale(), R::ZERO);
     match fxc {
         AdiabaticKernel::Charge(mat) => {
             let left = DMatrix::from_fn(nb, n, |g, i| pairs.column(i, rows)[3 + g]);
@@ -954,13 +1027,13 @@ fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatr
         }
         AdiabaticKernel::Spin(ss) => {
             let spins = pairs.spins();
-            let mut out = DMatrix::<C64>::zeros(nb.min(n).max(n), n);
+            let mut out = DMatrix::<Complex<R>>::zeros(nb.min(n).max(n), n);
             for sa in 0..2u8 {
                 let left = DMatrix::from_fn(nb, n, |g, i| {
                     if spins[i] == sa {
                         pairs.column(i, rows)[3 + g]
                     } else {
-                        C64::default()
+                        Complex::<R>::default()
                     }
                 });
                 for sb in 0..2u8 {
@@ -968,7 +1041,7 @@ fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatr
                         if spins[i] == sb {
                             pairs.column(i, columns)[3 + g]
                         } else {
-                            C64::default()
+                            Complex::<R>::default()
                         }
                     });
                     let mr = complex_product(
@@ -985,23 +1058,24 @@ fn adiabatic_xc(pairs: &Pairs, rows: bool, columns: bool) -> Result<Option<DMatr
     }
 }
 
-fn hybrid_exchange_blocks(
-    sampler: &Sampler<'_>,
+fn hybrid_exchange_blocks<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     cutoff: f64,
     truncation: interaction::CoulombTruncation,
     omega: f64,
     fraction: f64,
-) -> Result<Vec<Block>> {
+) -> Result<Vec<Block<R>>> {
     let nk = mesh.points();
+    let (lattice_r, reciprocal_r) = (sampler.lattice_in(), sampler.reciprocal_in());
     // The bare q = 0 term under the slab truncation: the in-plane mini-zone mean of its kernel.
     let slab_head = match truncation {
         interaction::CoulombTruncation::Slab2D { axis, thickness } => Some(
             interaction::slab_head_average(
-                &sampler.reciprocal,
+                &reciprocal_r,
                 mesh,
                 axis,
-                thickness,
+                R::constant(thickness),
                 &Matrix3::identity(),
                 SLAB_HEAD_ORDER,
             )?
@@ -1012,31 +1086,37 @@ fn hybrid_exchange_blocks(
     let mut blocks = Vec::with_capacity(nk);
     for t in 0..nk {
         let steps = interaction::folded(mesh, t);
-        let q = interaction::vector(&sampler.reciprocal, mesh, steps);
-        let g = crate::screening::medium::within(&sampler.lattice, q, cutoff);
+        let q = interaction::vector(&reciprocal_r, mesh, steps);
+        let g = crate::screening::medium::within(&lattice_r, q, R::constant(cutoff));
         let ng = g.len();
         let mut vectors = Vec::with_capacity(ng);
-        let mut screened = DMatrix::<C64>::zeros(ng, ng);
+        let mut screened = DMatrix::<Complex<R>>::zeros(ng, ng);
         for (i, gv) in g.iter().enumerate() {
-            let cart: [f64; 3] = (sampler.reciprocal
-                * nalgebra::Vector3::new(gv[0] as f64, gv[1] as f64, gv[2] as f64)
+            let cart: [R; 3] = (reciprocal_r
+                * nalgebra::Vector3::new(
+                    R::constant(gv[0] as f64),
+                    R::constant(gv[1] as f64),
+                    R::constant(gv[2] as f64),
+                )
                 + nalgebra::Vector3::from(q))
             .into();
             vectors.push(cart);
-            let q2: f64 = cart.iter().map(|x| x * x).sum();
-            let v_hf = if omega > 0.0 {
-                if q2 > 1e-12 {
-                    (4.0 * PI / q2) * (1.0 - (-q2 / (4.0 * omega * omega)).exp())
+            let q2 = cart[0] * cart[0] + cart[1] * cart[1] + cart[2] * cart[2];
+            let (small, scale) = (R::constant(1e-12), R::constant(omega));
+            let v_hf: R = if omega > 0.0 {
+                if q2 > small {
+                    (R::constant(4.0) * R::constant(PI) / q2)
+                        * (R::ONE - (-q2 / (R::constant(4.0) * scale * scale)).exp())
                 } else {
-                    PI / (omega * omega)
+                    R::constant(PI) / (scale * scale)
                 }
-            } else if q2 > 1e-12 {
+            } else if q2 > small {
                 interaction::coulomb_kernel(cart, truncation)
             } else if truncation == interaction::CoulombTruncation::None {
                 let centre: [i32; 3] =
                     std::array::from_fn(|a| steps[a] + mesh.size[a] as i32 * gv[a] as i32);
                 interaction::cell_average(
-                    &sampler.reciprocal,
+                    &reciprocal_r,
                     mesh,
                     centre,
                     &Matrix3::identity(),
@@ -1047,7 +1127,7 @@ fn hybrid_exchange_blocks(
             } else {
                 interaction::coulomb_kernel(cart, truncation)
             };
-            screened[(i, i)] = C64::new(fraction * v_hf, 0.0);
+            screened[(i, i)] = Complex::new(R::constant(fraction) * v_hf, R::ZERO);
         }
         blocks.push(Block {
             steps,
@@ -1060,7 +1140,14 @@ fn hybrid_exchange_blocks(
     Ok(blocks)
 }
 
-fn exchange(pairs: &Pairs, rows: bool, columns: bool) -> Result<DMatrix<C64>> {
+fn exchange<R: PeriodicReal>(
+    pairs: &Pairs<R>,
+    rows: bool,
+    columns: bool,
+) -> Result<DMatrix<Complex<R>>>
+where
+    Complex<R>: Scalar,
+{
     let coulomb = pairs.coulomb();
     let nb = coulomb.len();
     let n = pairs.energies.len();
@@ -1069,24 +1156,27 @@ fn exchange(pairs: &Pairs, rows: bool, columns: bool) -> Result<DMatrix<C64>> {
     };
     let (left, right) = (weighted(rows), weighted(columns));
     let product = complex_product(left.as_view(), true, right.as_view())?;
-    Ok(product * C64::new(pairs.scale(), 0.))
+    Ok(product * Complex::new(pairs.scale(), R::ZERO))
 }
 
-fn hubbard_block(
-    pairs: &Pairs,
+fn hubbard_block<R: PeriodicReal>(
+    pairs: &Pairs<R>,
     rows: bool,
     columns: bool,
     spin: Spin,
-) -> Result<Option<DMatrix<C64>>> {
+) -> Result<Option<DMatrix<Complex<R>>>>
+where
+    Complex<R>: Scalar,
+{
     let Some(hk) = pairs.hubbard() else {
         return Ok(None);
     };
-    let kernel_mat = match spin {
+    let kernel_mat = rounded::<R>(match spin {
         Spin::Triplet => hk.triplet.as_ref().ok_or_else(|| {
             invalid("Hubbard triplet optical kernel requires a restricted reference")
         })?,
         Spin::Singlet => &hk.singlet,
-    };
+    });
     let nb = pairs.coulomb().len();
     let mu = hk.size;
     let n = pairs.energies.len();
@@ -1095,8 +1185,8 @@ fn hubbard_block(
     let (left, right) = (extract(rows), extract(columns));
     let mid = complex_product(kernel_mat.as_view(), false, right.as_view())?;
     let prod = complex_product(left.as_view(), true, mid.as_view())?;
-    let scale = pairs.scale() * pairs.volume / pairs.degeneracy();
-    Ok(Some(prod * C64::new(scale, 0.)))
+    let scale = pairs.scale() * R::constant(pairs.volume) / pairs.degeneracy();
+    Ok(Some(prod * Complex::new(scale, R::ZERO)))
 }
 
 /// The band window of the direct term (indices into a frame's bands).
@@ -1108,38 +1198,46 @@ struct Window {
 }
 
 /// What the augmentation of the direct term's pair densities reads.
-struct PawParts<'a> {
+struct PawParts<'a, R: Real = f64> {
     setup: &'a Setup,
-    remainders: &'a Remainders,
+    remainders: &'a Remainders<R>,
 }
 
-fn paw_parts<'a>(setup: &'a Setup, remainders: &'a Remainders) -> PawParts<'a> {
+fn paw_parts<'a, R: Real>(setup: &'a Setup, remainders: &'a Remainders<R>) -> PawParts<'a, R> {
     PawParts { setup, remainders }
 }
 
-type DirectBlockEntry = (usize, DMatrix<C64>, Option<DMatrix<C64>>);
-type DirectPairContribution = (usize, usize, DMatrix<C64>, Option<DMatrix<C64>>);
+type DirectBlockEntry<R> = (usize, DMatrix<Complex<R>>, Option<DMatrix<Complex<R>>>);
+type DirectPairContribution<R> = (
+    usize,
+    usize,
+    DMatrix<Complex<R>>,
+    Option<DMatrix<Complex<R>>>,
+);
 
 /// The unscaled direct blocks `sum M_v^* W M_c` (rows `(v, c)`, columns `(v', c')`), for every
 /// pair `(k, k')` grouped by `k`: one task per mesh vector `p`, every `k` with `k' = k + p`.
 /// With `coupling`, beside each its block of `B`: `sum M_{vc'}^* W M_{cv'}` on the same rows and
 /// columns.
-fn direct(
-    sampler: &Sampler<'_>,
-    frames: &[Frame],
+fn direct<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    frames: &[Frame<R>],
     mesh: &MeshIndex,
-    blocks: &[Block],
+    blocks: &[Block<R>],
     window: &Window,
-    paw: &PawParts<'_>,
+    paw: &PawParts<'_, R>,
     coupling: bool,
-) -> Result<Vec<Vec<DirectBlockEntry>>> {
+) -> Result<Vec<Vec<DirectBlockEntry<R>>>>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
     let nk = mesh.points();
     let (nv, nc) = (window.valence, window.conduction);
-    let one = |t: usize| -> Result<Vec<DirectPairContribution>> {
+    let one = |t: usize| -> Result<Vec<DirectPairContribution<R>>> {
         let block = &blocks[t];
-        let engine = Engine::new(ctx, &crystal.grid, block.q, &block.g)?;
+        let engine = Engine::<R>::new(ctx, &crystal.grid, block.q, &block.g)?;
         let augmentation = Augmentation::new(crystal, paw.setup, paw.remainders, &engine.vectors)?;
         let mut scratch = engine.scratch(ctx)?;
         let ng = block.g.len();
@@ -1147,21 +1245,22 @@ fn direct(
         for k in 0..nk {
             let kp = mesh.shift(k, block.steps);
             let (left, right) = (&frames[k], &frames[kp]);
-            let (l, r) = (values(ctx, left)?, values(ctx, right)?);
-            let density = |scratch: &mut _, a: usize, b: usize, out: &mut [C64]| -> Result<()> {
-                pair_density(
-                    &engine,
-                    &augmentation,
-                    scratch,
-                    ((left, &l[..]), (right, &r[..])),
-                    (a, b),
-                    out,
-                )
-            };
+            let (l, r) = (values(left)?, values(right)?);
+            let density =
+                |scratch: &mut _, a: usize, b: usize, out: &mut [Complex<R>]| -> Result<()> {
+                    pair_density(
+                        &engine,
+                        &augmentation,
+                        scratch,
+                        ((left, &l[..]), (right, &r[..])),
+                        (a, b),
+                        out,
+                    )
+                };
             // Columns (c c') and (v v'), each the pair density over the vectors.
-            let mut conduction = DMatrix::<C64>::zeros(ng, nc * nc);
-            let mut valence = DMatrix::<C64>::zeros(ng, nv * nv);
-            let mut row = vec![C64::default(); ng];
+            let mut conduction = DMatrix::<Complex<R>>::zeros(ng, nc * nc);
+            let mut valence = DMatrix::<Complex<R>>::zeros(ng, nv * nv);
+            let mut row = vec![Complex::<R>::default(); ng];
             for c in 0..nc {
                 for cp in 0..nc {
                     density(
@@ -1187,8 +1286,8 @@ fn direct(
             // Columns (v c') and (c v') of the coupling block: valence at k with conduction at
             // k', and conduction at k with valence at k'.
             let across = if coupling {
-                let mut forward = DMatrix::<C64>::zeros(ng, nv * nc);
-                let mut backward = DMatrix::<C64>::zeros(ng, nc * nv);
+                let mut forward = DMatrix::<Complex<R>>::zeros(ng, nv * nc);
+                let mut backward = DMatrix::<Complex<R>>::zeros(ng, nc * nv);
                 for v in 0..nv {
                     for c in 0..nc {
                         density(
@@ -1226,8 +1325,7 @@ fn direct(
         Ok(out)
     };
     let solved = ctx.map_independent(blocks.len(), one)?;
-    let mut grouped: Vec<Vec<(usize, DMatrix<C64>, Option<DMatrix<C64>>)>> =
-        (0..nk).map(|_| vec![]).collect();
+    let mut grouped: Vec<Vec<DirectBlockEntry<R>>> = (0..nk).map(|_| vec![]).collect();
     for list in solved {
         for (k, kp, kernel, across) in list {
             grouped[k].push((kp, kernel, across));
@@ -1237,23 +1335,22 @@ fn direct(
 }
 
 /// Every grid value of `frame` (`[component][band][point]`).
-pub(crate) fn values<'a>(
-    ctx: &mandacaru_math::Context,
-    frame: &'a Frame,
-) -> Result<ComplexRead<'a>> {
-    frame.samples.read_range(ctx, 0, frame.samples.len())
+pub(crate) fn values<R: PeriodicReal>(
+    frame: &Frame<R>,
+) -> Result<std::borrow::Cow<'_, [Complex<R>]>> {
+    read_block::<R>(&frame.samples, 0, frame.samples.len())
 }
 
 /// The pair density `M_{ak, bk'}(q + G)` of band `a` of `left` and band `b` of `right` (their
 /// grid values `l` and `r`, a frame's layout) on the engine's vectors, with the complete PAW
 /// augmentation. A spinor frame's rows are `(component, band)`; its density sums the components.
-pub(crate) fn pair_density(
-    engine: &Engine,
-    augmentation: &Augmentation<'_>,
-    scratch: &mut Scratch,
-    ((left, l), (right, r)): ((&Frame, &[C64]), (&Frame, &[C64])),
+pub(crate) fn pair_density<R: PeriodicReal>(
+    engine: &Engine<R>,
+    augmentation: &Augmentation<'_, R>,
+    scratch: &mut Scratch<R>,
+    ((left, l), (right, r)): ((&Frame<R>, &[Complex<R>]), (&Frame<R>, &[Complex<R>])),
     (a, b): (usize, usize),
-    out: &mut [C64],
+    out: &mut [Complex<R>],
 ) -> Result<()> {
     let components = left.components;
     let (lb, rb) = (
@@ -1267,7 +1364,7 @@ pub(crate) fn pair_density(
         &components_of(r, rb, points, components, b),
         out,
     )?;
-    let projection = |frame: &Frame, band: usize, c: usize| -> Vec<C64> {
+    let projection = |frame: &Frame<R>, band: usize, c: usize| -> Vec<Complex<R>> {
         let row = c * frame.energies.as_slice().len() + band;
         (0..frame.projections.ncols())
             .map(|i| frame.projections[(row, i)])
@@ -1282,13 +1379,13 @@ pub(crate) fn pair_density(
 /// The unscaled direct block of one pair `(k, k')`: `sum_{G G'} M_vv'(G')^* W_{G'G} M_cc'(G)` with
 /// rows `(v, c)` and columns `(v', c')`, from the pair densities `valence` (vectors x `(v, v')`)
 /// and `conduction` (vectors x `(c, c')`) and `W` on the same vectors.
-pub fn contract(
-    valence: &DMatrix<C64>,
-    screened: &DMatrix<C64>,
-    conduction: &DMatrix<C64>,
+pub fn contract<R: Real>(
+    valence: &DMatrix<Complex<R>>,
+    screened: &DMatrix<Complex<R>>,
+    conduction: &DMatrix<Complex<R>>,
     nv: usize,
     nc: usize,
-) -> Result<DMatrix<C64>> {
+) -> Result<DMatrix<Complex<R>>> {
     if valence.shape() != (screened.nrows(), nv * nv)
         || conduction.shape() != (screened.ncols(), nc * nc)
     {
@@ -1306,10 +1403,10 @@ pub fn contract(
 }
 
 /// Every eigenpair of the Hermitian `h`, ascending.
-pub fn solve_dense(h: &DMatrix<C64>) -> Result<Excitons> {
+pub fn solve_dense<R: Real>(h: &DMatrix<Complex<R>>) -> Result<Excitons<R>> {
     let (energies, vectors) = eigen(h.clone())?;
     Ok(Excitons {
-        residuals: vec![0.; energies.len()],
+        residuals: vec![R::ZERO; energies.len()],
         energies,
         vectors,
         converged: true,
@@ -1321,26 +1418,27 @@ pub fn solve_dense(h: &DMatrix<C64>) -> Result<Excitons> {
 
 /// The `roots` lowest eigenpairs of the Hermitian `h` by Davidson on its real form (each root
 /// twice), then a complex Rayleigh-Ritz step on the span of the real roots.
-pub fn solve_davidson(
-    h: &DMatrix<C64>,
+pub fn solve_davidson<R: Real>(
+    h: &DMatrix<Complex<R>>,
     roots: usize,
     tolerance: f64,
     max_iterations: usize,
-) -> Result<Excitons> {
+) -> Result<Excitons<R>> {
     let n = h.nrows();
     if roots == 0 || roots > n {
         return Err(invalid(format!(
             "num_states must be between 1 and the {n} transitions of the window"
         )));
     }
-    let mut options = davidson::Options::new((2 * roots).min(2 * n));
+    let tolerance: R = raised_tolerance(tolerance, 100);
+    let mut options = davidson::Options::<R>::new((2 * roots).min(2 * n));
     options.tolerance = tolerance;
     options.max_iterations = max_iterations;
     let real = davidson::lowest(&RealForm(h), &options)?;
-    let mut basis: Vec<nalgebra::DVector<C64>> = vec![];
+    let mut basis: Vec<nalgebra::DVector<Complex<R>>> = vec![];
     for j in 0..real.vectors.ncols() {
         let mut v = nalgebra::DVector::from_fn(n, |i, _| {
-            C64::new(real.vectors[(i, j)], real.vectors[(n + i, j)])
+            Complex::new(real.vectors[(i, j)], real.vectors[(n + i, j)])
         });
         for _ in 0..2 {
             for b in &basis {
@@ -1349,8 +1447,8 @@ pub fn solve_davidson(
             }
         }
         let norm = v.norm();
-        if norm > 1e-6 {
-            basis.push(v / C64::new(norm, 0.));
+        if norm > R::constant(1e-6) {
+            basis.push(v / Complex::new(norm, R::ZERO));
         }
     }
     if basis.len() < roots {
@@ -1361,17 +1459,18 @@ pub fn solve_davidson(
     let span = DMatrix::from_columns(&basis);
     let image = complex_product(h.as_view(), false, span.as_view())?;
     let projected = complex_product(span.as_view(), true, image.as_view())?;
-    let (values, small) = eigen((&projected + projected.adjoint()) * C64::new(0.5, 0.))?;
+    let (values, small) =
+        eigen((&projected + projected.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))?;
     let vectors = &span * small.columns(0, roots);
     let residuals = (0..roots)
         .map(|l| {
             let x = vectors.column(l);
-            (h * x - x * C64::new(values[l], 0.)).norm()
+            (h * x - x * Complex::new(values[l], R::ZERO)).norm()
         })
-        .collect::<Vec<f64>>();
+        .collect::<Vec<R>>();
     Ok(Excitons {
         energies: values[..roots].to_vec(),
-        converged: real.converged && residuals.iter().all(|r| *r <= 10. * tolerance),
+        converged: real.converged && residuals.iter().all(|r| *r <= R::constant(10.) * tolerance),
         vectors,
         residuals,
         solver: "davidson",
@@ -1381,20 +1480,20 @@ pub fn solve_davidson(
 }
 
 /// The real form `[[Re H, -Im H], [Im H, Re H]]` of a Hermitian matrix.
-struct RealForm<'a>(&'a DMatrix<C64>);
+struct RealForm<'a, R: Real>(&'a DMatrix<Complex<R>>);
 
-impl Symmetric for RealForm<'_> {
+impl<R: Real> Symmetric<R> for RealForm<'_, R> {
     fn dimension(&self) -> usize {
         2 * self.0.nrows()
     }
-    fn diagonal(&self) -> Vec<f64> {
-        let d: Vec<f64> = (0..self.0.nrows()).map(|i| self.0[(i, i)].re).collect();
+    fn diagonal(&self) -> Vec<R> {
+        let d: Vec<R> = (0..self.0.nrows()).map(|i| self.0[(i, i)].re).collect();
         d.iter().chain(&d).copied().collect()
     }
-    fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn apply(&self, block: &DMatrix<R>) -> Result<DMatrix<R>> {
         let n = self.0.nrows();
         let complex = DMatrix::from_fn(n, block.ncols(), |i, j| {
-            C64::new(block[(i, j)], block[(n + i, j)])
+            Complex::new(block[(i, j)], block[(n + i, j)])
         });
         let image = complex_product(self.0.as_view(), false, complex.as_view())?;
         Ok(DMatrix::from_fn(2 * n, block.ncols(), |i, j| {
@@ -1407,15 +1506,20 @@ impl Symmetric for RealForm<'_> {
     }
 }
 
-impl Operator {
+impl<R: Real> Operator<R> {
     /// Every exciton, by a dense diagonalization.
-    pub fn dense(&self) -> Result<Excitons> {
+    pub fn dense(&self) -> Result<Excitons<R>> {
         self.context.run(|| solve_dense(&self.hamiltonian))
     }
 
     /// The `roots` lowest excitons: dense up to [`DENSE_LIMIT`] transitions, else
     /// [`solve_davidson`] with residuals below `tolerance` in at most `max_iterations` steps.
-    pub fn lowest(&self, roots: usize, tolerance: f64, max_iterations: usize) -> Result<Excitons> {
+    pub fn lowest(
+        &self,
+        roots: usize,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> Result<Excitons<R>> {
         self.context
             .run(|| self.lowest_roots(roots, tolerance, max_iterations))
     }
@@ -1425,7 +1529,7 @@ impl Operator {
         roots: usize,
         tolerance: f64,
         max_iterations: usize,
-    ) -> Result<Excitons> {
+    ) -> Result<Excitons<R>> {
         let n = self.energies.len();
         if roots == 0 || roots > n {
             return Err(invalid(format!(
@@ -1450,7 +1554,7 @@ impl Operator {
         Ok(Excitons {
             energies: all.energies[..roots].to_vec(),
             vectors: all.vectors.columns(0, roots).into_owned(),
-            residuals: vec![0.; roots],
+            residuals: vec![R::ZERO; roots],
             converged: true,
             solver: "dense",
             antiresonant: None,
@@ -1461,11 +1565,11 @@ impl Operator {
     /// Every exciton of the coupling form (module documentation): the `n` positive roots with
     /// their `X` and `Y`, and every eigenpair for the tensor. Refuses an operator built without
     /// the coupling blocks, and an `M` that is not positive definite (an unstable reference).
-    pub fn coupled(&self) -> Result<Excitons> {
+    pub fn coupled(&self) -> Result<Excitons<R>> {
         self.context.run(|| self.coupled_roots())
     }
 
-    fn coupled_roots(&self) -> Result<Excitons> {
+    fn coupled_roots(&self) -> Result<Excitons<R>> {
         let Some(coupling) = &self.coupling else {
             return Err(invalid(
                 "the operator was built in the Tamm-Dancoff approximation (Request::coupling)",
@@ -1494,9 +1598,10 @@ impl Operator {
             )
         };
         let lower = m.cholesky().ok_or_else(unstable)?.l();
+        let pivot_tolerance: R = raised_tolerance(1e-12, 8);
         if (0..2 * n).any(|i| {
             let pivot = lower[(i, i)];
-            !(pivot.re > 0. && pivot.im.abs() <= 1e-12 * pivot.re)
+            !(pivot.re > R::ZERO && pivot.im.mag() <= pivot_tolerance * pivot.re)
         }) {
             return Err(unstable());
         }
@@ -1505,20 +1610,20 @@ impl Operator {
             signed.row_mut(i).neg_mut();
         }
         let w = lower.adjoint() * &signed;
-        let (energies, u) = eigen((&w + w.adjoint()) * C64::new(0.5, 0.))?;
-        if energies[n - 1] >= 0. || energies[n] <= 0. {
+        let (energies, u) = eigen((&w + w.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))?;
+        if energies[n - 1] >= R::ZERO || energies[n] <= R::ZERO {
             return Err(invalid(
                 "the coupling form's roots do not split into n negative and n positive ones",
             ));
         }
         let mut vectors = &signed * u;
         for (l, e) in energies.iter().enumerate() {
-            vectors.column_mut(l).unscale_mut(e.abs().sqrt());
+            vectors.column_mut(l).unscale_mut(e.mag().root());
         }
         Ok(Excitons {
             energies: energies[n..].to_vec(),
             vectors: vectors.view((0, n), (n, n)).into_owned(),
-            residuals: vec![0.; n],
+            residuals: vec![R::ZERO; n],
             converged: true,
             solver: "coupling",
             antiresonant: Some(vectors.view((n, n), (n, n)).into_owned()),
@@ -1533,7 +1638,7 @@ impl Operator {
         roots: usize,
         tolerance: f64,
         max_iterations: usize,
-    ) -> Result<Excitons> {
+    ) -> Result<Excitons<R>> {
         self.context
             .run(|| self.coupled_davidson_roots(roots, tolerance, max_iterations))
     }
@@ -1543,7 +1648,7 @@ impl Operator {
         roots: usize,
         tolerance: f64,
         max_iterations: usize,
-    ) -> Result<Excitons> {
+    ) -> Result<Excitons<R>> {
         let Some(coupling) = &self.coupling else {
             return Err(invalid(
                 "the operator was built in the Tamm-Dancoff approximation (Request::coupling)",
@@ -1565,43 +1670,46 @@ impl Operator {
             &coupling.resonant,
             &coupling.antiresonant,
         );
-        let diag_a: Vec<f64> = (0..n).map(|i| a[(i, i)].re).collect();
-        let diag_a2: Vec<f64> = (0..n).map(|i| a2[(i, i)].re).collect();
+        let tolerance: R = raised_tolerance(tolerance, 100);
+        let diag_a: Vec<R> = (0..n).map(|i| a[(i, i)].re).collect();
+        let diag_a2: Vec<R> = (0..n).map(|i| a2[(i, i)].re).collect();
 
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&i, &j| diag_a[i].total_cmp(&diag_a[j]).then(i.cmp(&j)));
+        order.sort_by(|&i, &j| diag_a[i].total_order(diag_a[j]).then(i.cmp(&j)));
         let initial = (roots + 4).min(n);
         let max_subspace = (8 * roots).max(32).min(n);
 
-        let mut vx: Vec<nalgebra::DVector<C64>> = Vec::with_capacity(max_subspace);
-        let mut vy: Vec<nalgebra::DVector<C64>> = Vec::with_capacity(max_subspace);
+        let mut vx: Vec<nalgebra::DVector<Complex<R>>> = Vec::with_capacity(max_subspace);
+        let mut vy: Vec<nalgebra::DVector<Complex<R>>> = Vec::with_capacity(max_subspace);
         for &idx in order.iter().take(initial) {
-            let mut e = nalgebra::DVector::<C64>::zeros(n);
-            e[idx] = C64::new(1., 0.);
+            let mut e = nalgebra::DVector::<Complex<R>>::zeros(n);
+            e[idx] = Complex::new(R::ONE, R::ZERO);
             vx.push(e.clone());
             vy.push(e);
         }
 
-        let orthonormalize =
-            |basis: &mut Vec<nalgebra::DVector<C64>>, mut v: nalgebra::DVector<C64>| -> bool {
-                for _ in 0..2 {
-                    for u in basis.iter() {
-                        let overlap = u.dotc(&v);
-                        v -= u * overlap;
-                    }
+        let tiny: R = raised_tolerance(1e-12, 8);
+        let orthonormalize = |basis: &mut Vec<nalgebra::DVector<Complex<R>>>,
+                              mut v: nalgebra::DVector<Complex<R>>|
+         -> bool {
+            for _ in 0..2 {
+                for u in basis.iter() {
+                    let overlap = u.dotc(&v);
+                    v -= u * overlap;
                 }
-                let norm = v.norm();
-                if norm > 1e-12 {
-                    basis.push(v / C64::new(norm, 0.));
-                    true
-                } else {
-                    false
-                }
-            };
+            }
+            let norm = v.norm();
+            if norm > tiny {
+                basis.push(v / Complex::new(norm, R::ZERO));
+                true
+            } else {
+                false
+            }
+        };
 
-        let apply_block = |mat: &DMatrix<C64>,
-                           cols: &[nalgebra::DVector<C64>]|
-         -> Result<Vec<nalgebra::DVector<C64>>> {
+        let apply_block = |mat: &DMatrix<Complex<R>>,
+                           cols: &[nalgebra::DVector<Complex<R>>]|
+         -> Result<Vec<nalgebra::DVector<Complex<R>>>> {
             if cols.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1626,16 +1734,17 @@ impl Operator {
             )
         };
 
-        let mut last_energies = vec![0.; roots];
-        let mut last_x = DMatrix::<C64>::zeros(n, roots);
-        let mut last_y = DMatrix::<C64>::zeros(n, roots);
-        let mut last_residuals = vec![f64::INFINITY; roots];
+        let mut last_energies = vec![R::ZERO; roots];
+        let mut last_x = DMatrix::<Complex<R>>::zeros(n, roots);
+        let mut last_y = DMatrix::<Complex<R>>::zeros(n, roots);
+        let mut last_residuals = vec![R::constant(f64::INFINITY); roots];
         let mut converged = false;
+        let floor = R::constant(1e-4);
 
         for _iter in 0..max_iterations {
             let mx = vx.len();
             let my = vy.len();
-            let mut m_sub = DMatrix::<C64>::zeros(mx + my, mx + my);
+            let mut m_sub = DMatrix::<Complex<R>>::zeros(mx + my, mx + my);
             for i in 0..mx {
                 for j in 0..mx {
                     m_sub[(i, j)] = vx[i].dotc(&av_x[j]);
@@ -1651,12 +1760,12 @@ impl Operator {
                     m_sub[(mx + i, mx + j)] = vy[i].dotc(&a2v_y[j]);
                 }
             }
-            m_sub = (&m_sub + m_sub.adjoint()) * C64::new(0.5, 0.);
+            m_sub = (&m_sub + m_sub.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
 
             let lower = m_sub.cholesky().ok_or_else(unstable)?.l();
             if (0..mx + my).any(|i| {
                 let pivot = lower[(i, i)];
-                !(pivot.re > 0. && pivot.im.abs() <= 1e-12 * pivot.re)
+                !(pivot.re > R::ZERO && pivot.im.mag() <= tiny * pivot.re)
             }) {
                 return Err(unstable());
             }
@@ -1665,8 +1774,8 @@ impl Operator {
                 signed.row_mut(i).neg_mut();
             }
             let w = lower.adjoint() * &signed;
-            let (evals, u) = eigen((&w + w.adjoint()) * C64::new(0.5, 0.))?;
-            if evals[my - 1] >= 0. || evals[my] <= 0. {
+            let (evals, u) = eigen((&w + w.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))?;
+            if evals[my - 1] >= R::ZERO || evals[my] <= R::ZERO {
                 return Err(invalid(
                     "the coupling form's roots do not split into negative and positive ones",
                 ));
@@ -1674,7 +1783,7 @@ impl Operator {
             let keep = (2 * roots).min(mx).min(my);
             let mut z_sub = &signed * u.columns(my, keep);
             for l in 0..keep {
-                z_sub.column_mut(l).unscale_mut(evals[my + l].abs().sqrt());
+                z_sub.column_mut(l).unscale_mut(evals[my + l].mag().root());
             }
 
             let mut x_ritz = Vec::with_capacity(keep);
@@ -1682,8 +1791,8 @@ impl Operator {
             let mut ax_by_all = Vec::with_capacity(roots);
             let mut bdx_a2y_all = Vec::with_capacity(roots);
             for l in 0..keep {
-                let mut xl = nalgebra::DVector::<C64>::zeros(n);
-                let mut yl = nalgebra::DVector::<C64>::zeros(n);
+                let mut xl = nalgebra::DVector::<Complex<R>>::zeros(n);
+                let mut yl = nalgebra::DVector::<Complex<R>>::zeros(n);
                 for i in 0..mx {
                     xl += &vx[i] * z_sub[(i, l)];
                 }
@@ -1693,8 +1802,8 @@ impl Operator {
                 x_ritz.push(xl);
                 y_ritz.push(yl);
                 if l < roots {
-                    let mut ax_by = nalgebra::DVector::<C64>::zeros(n);
-                    let mut bdx_a2y = nalgebra::DVector::<C64>::zeros(n);
+                    let mut ax_by = nalgebra::DVector::<Complex<R>>::zeros(n);
+                    let mut bdx_a2y = nalgebra::DVector::<Complex<R>>::zeros(n);
                     for i in 0..mx {
                         ax_by += &av_x[i] * z_sub[(i, l)];
                         bdx_a2y += &bdv_x[i] * z_sub[(i, l)];
@@ -1715,18 +1824,18 @@ impl Operator {
                 let e = last_energies[l];
                 last_x.column_mut(l).copy_from(&x_ritz[l]);
                 last_y.column_mut(l).copy_from(&y_ritz[l]);
-                let rx = &ax_by_all[l] - &x_ritz[l] * C64::new(e, 0.);
-                let ry = -&bdx_a2y_all[l] - &y_ritz[l] * C64::new(e, 0.);
-                let res = rx.norm().hypot(ry.norm());
+                let rx = &ax_by_all[l] - &x_ritz[l] * Complex::new(e, R::ZERO);
+                let ry = -&bdx_a2y_all[l] - &y_ritz[l] * Complex::new(e, R::ZERO);
+                let res = rx.norm().hyp(ry.norm());
                 last_residuals[l] = res;
                 if res > tolerance {
                     let dx = nalgebra::DVector::from_fn(n, |i, _| {
                         let d = diag_a[i] - e;
-                        let denom = if d.abs() < 1e-4 {
-                            if d < 0. {
-                                -1e-4
+                        let denom = if d.mag() < floor {
+                            if d < R::ZERO {
+                                -floor
                             } else {
-                                1e-4
+                                floor
                             }
                         } else {
                             d
@@ -1735,11 +1844,11 @@ impl Operator {
                     });
                     let dy = nalgebra::DVector::from_fn(n, |i, _| {
                         let d = -diag_a2[i] - e;
-                        let denom = if d.abs() < 1e-4 {
-                            if d < 0. {
-                                -1e-4
+                        let denom = if d.mag() < floor {
+                            if d < R::ZERO {
+                                -floor
                             } else {
-                                1e-4
+                                floor
                             }
                         } else {
                             d
@@ -1817,43 +1926,63 @@ impl Operator {
 
     /// `o^a_l` of each exciton (Bohr): `sum_t h^a_t X^l_t`, plus `sum_t h~^a_t Y^l_t` in the
     /// coupling form.
-    pub fn dipoles_of(&self, excitons: &Excitons) -> Vec<[C64; 3]> {
+    pub fn dipoles_of(&self, excitons: &Excitons<R>) -> Vec<[Complex<R>; 3]> {
         self.amplitude_dipoles(&excitons.vectors, excitons.antiresonant.as_ref())
     }
 
     /// Summary observables of `excitons` (binding energies, line areas in `Im eps`, inverse
     /// participation ratios, k-point weights, and dominant transitions).
-    pub fn analyze(&self, excitons: &Excitons) -> ExcitonSummary {
+    pub fn analyze(&self, excitons: &Excitons<R>) -> ExcitonSummary {
         let roots = excitons.energies.len();
         let nk = self.mesh.iter().product::<usize>();
-        let binding = excitons.energies.iter().map(|e| self.onset - e).collect();
+        let binding = excitons
+            .energies
+            .iter()
+            .map(|e| self.onset - e.report())
+            .collect();
         let areas = self
             .dipoles_of(excitons)
             .iter()
-            .flat_map(|o| o.map(|v| 4. * std::f64::consts::PI.powi(2) * self.scale * v.norm_sqr()))
+            .flat_map(|o| {
+                o.map(|v| {
+                    (R::constant(4. * std::f64::consts::PI.powi(2)) * self.scale * v.norm_sqr())
+                        .report()
+                })
+            })
             .collect();
         let mut participation = Vec::with_capacity(roots);
-        let mut kpoint_weights = vec![0.; roots * nk];
+        let mut kpoint_weights = vec![R::ZERO; roots * nk];
         let mut dominant = Vec::with_capacity(roots);
         let mut dominant_channels = Vec::with_capacity(roots);
         for l in 0..roots {
             let a = excitons.vectors.column(l).normalize();
-            let ipr: f64 = a.iter().map(|x| x.norm_sqr().powi(2)).sum();
-            participation.push(1. / ipr);
+            let ipr: R = a
+                .iter()
+                .map(|x| {
+                    let weight = x.norm_sqr();
+                    weight * weight
+                })
+                .fold(R::ZERO, |sum, weight| sum + weight);
+            participation.push((R::ONE / ipr).report());
             for (t, transition) in self.transitions.iter().enumerate() {
                 kpoint_weights[l * nk + transition.k] += a[t].norm_sqr();
             }
-            let (t, weight) = a
-                .iter()
-                .enumerate()
-                .map(|(t, x)| (t, x.norm_sqr()))
-                .fold((0, -1.), |best, x| if x.1 > best.1 { x } else { best });
+            let (t, weight) = a.iter().enumerate().map(|(t, x)| (t, x.norm_sqr())).fold(
+                (0, R::constant(-1.)),
+                |best, x| {
+                    if x.1 > best.1 {
+                        x
+                    } else {
+                        best
+                    }
+                },
+            );
             let transition = self.transitions[t];
             dominant.push((
                 transition.k,
                 transition.valence,
                 transition.conduction,
-                weight,
+                weight.report(),
             ));
             dominant_channels.push(transition.channel);
         }
@@ -1861,30 +1990,34 @@ impl Operator {
             binding,
             areas,
             participation,
-            kpoint_weights,
+            kpoint_weights: kpoint_weights.into_iter().map(|w| w.report()).collect(),
             dominant,
             dominant_channels,
         }
     }
 
-    fn amplitude_dipoles(&self, x: &DMatrix<C64>, y: Option<&DMatrix<C64>>) -> Vec<[C64; 3]> {
+    fn amplitude_dipoles(
+        &self,
+        x: &DMatrix<Complex<R>>,
+        y: Option<&DMatrix<Complex<R>>>,
+    ) -> Vec<[Complex<R>; 3]> {
         (0..x.ncols())
             .map(|l| {
                 std::array::from_fn(|a| {
-                    let resonant: C64 = self
+                    let resonant: Complex<R> = self
                         .dipoles
                         .iter()
                         .enumerate()
                         .map(|(t, h)| h[a] * x[(t, l)])
                         .sum();
-                    let antiresonant: C64 = match (y, &self.coupling) {
+                    let antiresonant: Complex<R> = match (y, &self.coupling) {
                         (Some(y), Some(c)) => c
                             .dipoles
                             .iter()
                             .enumerate()
                             .map(|(t, h)| h[a] * y[(t, l)])
                             .sum(),
-                        _ => C64::new(0., 0.),
+                        _ => Complex::new(R::ZERO, R::ZERO),
                     };
                     resonant + antiresonant
                 })
@@ -1895,7 +2028,7 @@ impl Operator {
     /// `eps^{ab}(z)` from excitons (module documentation): exact with every exciton, and in the
     /// coupling form from every eigenpair of [`Operator::coupled`], symmetrized over the crystal's
     /// point group when `self.symmetry` is enabled.
-    pub fn tensor(&self, excitons: &Excitons, z: C64) -> [[C64; 3]; 3] {
+    pub fn tensor(&self, excitons: &Excitons<R>, z: Complex<R>) -> [[Complex<R>; 3]; 3] {
         let raw = if let Some(branches) = &excitons.branches {
             let n = self.energies.len();
             let x = branches.vectors.rows(0, n).into_owned();
@@ -1903,28 +2036,30 @@ impl Operator {
             let o = self.amplitude_dipoles(&x, Some(&y));
             std::array::from_fn(|a| {
                 std::array::from_fn(|b| {
-                    let chi: C64 = branches
+                    let chi: Complex<R> = branches
                         .energies
                         .iter()
                         .zip(&o)
-                        .map(|(e, o)| o[a] * o[b].conj() * e.signum() / (z - e))
-                        .sum::<C64>()
+                        .map(|(e, o)| o[a] * o[b].conj() * e.sgn() / (z - *e))
+                        .sum::<Complex<R>>()
                         * self.scale;
-                    C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
+                    Complex::new(if a == b { R::ONE } else { R::ZERO }, R::ZERO)
+                        - chi * R::constant(4. * PI)
                 })
             })
         } else {
             let o = self.dipoles_of(excitons);
             std::array::from_fn(|a| {
                 std::array::from_fn(|b| {
-                    let chi: C64 = excitons
+                    let chi: Complex<R> = excitons
                         .energies
                         .iter()
                         .zip(&o)
-                        .map(|(e, o)| o[a] * o[b].conj() / (z - e) - o[a].conj() * o[b] / (z + e))
-                        .sum::<C64>()
+                        .map(|(e, o)| o[a] * o[b].conj() / (z - *e) - o[a].conj() * o[b] / (z + *e))
+                        .sum::<Complex<R>>()
                         * self.scale;
-                    C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
+                    Complex::new(if a == b { R::ONE } else { R::ZERO }, R::ZERO)
+                        - chi * R::constant(4. * PI)
                 })
             })
         };
@@ -1937,7 +2072,7 @@ impl Operator {
 
     /// Format `[BSE EXCITONS]` text summary (energies in eV, binding, oscillator strengths,
     /// bright/dark classification, and dominant `(k, spin, v, c)` transition weights).
-    pub fn to_txt(&self, excitons: &Excitons, summary: &ExcitonSummary) -> String {
+    pub fn to_txt(&self, excitons: &Excitons<R>, summary: &ExcitonSummary) -> String {
         const HA_TO_EV: f64 = 27.211_386_245_988;
         let nk = self.mesh.iter().product::<usize>();
         let mut out = String::from("[BSE EXCITONS]\n");
@@ -1961,6 +2096,7 @@ impl Operator {
         );
         let bright = summary.is_bright(1e-3);
         for (l, &e) in excitons.energies.iter().enumerate() {
+            let e = e.report();
             let eb = summary.binding[l] * HA_TO_EV;
             let (ox, oy, oz) = (
                 summary.areas[3 * l],
@@ -1985,8 +2121,9 @@ impl Operator {
 
     /// The Haydock spectra of the operator: the Lanczos poles from `conj(e . h)` for the three
     /// axes and the three pairs of axes (`krylov` vectors each).
-    pub fn haydock(&self, ctx: &mandacaru_math::Context, krylov: usize) -> Result<Haydock> {
-        let start = |e: [f64; 3]| -> Vec<C64> {
+    pub fn haydock(&self, ctx: &mandacaru_math::Context, krylov: usize) -> Result<Haydock<R>> {
+        let start = |e: [f64; 3]| -> Vec<Complex<R>> {
+            let e = e.map(R::constant);
             self.dipoles
                 .iter()
                 .map(|h| (h[0] * e[0] + h[1] * e[1] + h[2] * e[2]).conj())
@@ -2021,32 +2158,33 @@ impl Operator {
 
 /// The Lanczos poles of the six dipole lines of an [`Operator`] (axes, then the pairs `xy`, `xz`,
 /// `yz`).
-pub struct Haydock {
-    pub poles: Vec<lanczos::Ritz>,
-    scale: f64,
+pub struct Haydock<R: Real = f64> {
+    pub poles: Vec<lanczos::Ritz<R>>,
+    scale: R,
 }
 
-impl Haydock {
+impl<R: Real> Haydock<R> {
     /// `eps^{ab}(z)`: `chi^{ee} = s [R(z) + R(-z)]` per line and the off-diagonal elements by
     /// polarization.
-    pub fn tensor(&self, z: C64) -> [[C64; 3]; 3] {
-        let chi: Vec<C64> = self
+    pub fn tensor(&self, z: Complex<R>) -> [[Complex<R>; 3]; 3] {
+        let chi: Vec<Complex<R>> = self
             .poles
             .iter()
             .map(|p| (p.resolvent(z) + p.resolvent(-z)) * self.scale)
             .collect();
-        let pair = |a: usize, b: usize| -> C64 {
+        let pair = |a: usize, b: usize| -> Complex<R> {
             let line = match (a.min(b), a.max(b)) {
                 (0, 1) => 3,
                 (0, 2) => 4,
                 _ => 5,
             };
-            (chi[line] - chi[a] - chi[b]) * 0.5
+            (chi[line] - chi[a] - chi[b]) * R::constant(0.5)
         };
         std::array::from_fn(|a| {
             std::array::from_fn(|b| {
                 let value = if a == b { chi[a] } else { pair(a, b) };
-                C64::new(f64::from(a == b), 0.) - value * (4. * PI)
+                Complex::new(if a == b { R::ONE } else { R::ZERO }, R::ZERO)
+                    - value * R::constant(4. * PI)
             })
         })
     }
@@ -2057,7 +2195,13 @@ impl Haydock {
 /// `Lambda0 = diag(z - D, -(z + D))` and `K = s R^dagger v R` on the local-field rows. By the
 /// Woodbury identity this is the Dyson equation of `pairs.tensor`: the oracle of the
 /// coupling form's exchange, one linear solve per frequency, not a route to results.
-pub fn coupled_tensor(pairs: &Pairs, z: C64) -> Result<[[C64; 3]; 3]> {
+pub fn coupled_tensor<R: PeriodicReal>(
+    pairs: &Pairs<R>,
+    z: Complex<R>,
+) -> Result<[[Complex<R>; 3]; 3]>
+where
+    Complex<R>: Scalar,
+{
     let n = pairs.energies.len();
     let coulomb = pairs.coulomb();
     let nb = coulomb.len();
@@ -2065,14 +2209,17 @@ pub fn coupled_tensor(pairs: &Pairs, z: C64) -> Result<[[C64; 3]; 3]> {
         pairs.column(i / 2, i % 2 == 1)[3 + g] * coulomb[g]
     });
     let mut kernel = complex_product(weighted.as_view(), true, weighted.as_view())?
-        * C64::new(pairs.scale(), 0.);
+        * Complex::new(pairs.scale(), R::ZERO);
     if let Some(hk) = pairs.hubbard() {
         let u_cols = DMatrix::from_fn(hk.size, 2 * n, |u, i| {
             pairs.column(i / 2, i % 2 == 1)[3 + nb + u]
         });
-        let mid = complex_product(hk.singlet.as_view(), false, u_cols.as_view())?;
+        let mid = complex_product(rounded::<R>(&hk.singlet).as_view(), false, u_cols.as_view())?;
         let hu = complex_product(u_cols.as_view(), true, mid.as_view())?
-            * C64::new(pairs.scale() * pairs.volume / pairs.degeneracy(), 0.);
+            * Complex::new(
+                pairs.scale() * R::constant(pairs.volume) / pairs.degeneracy(),
+                R::ZERO,
+            );
         kernel += hu;
     }
     let system = DMatrix::from_fn(2 * n, 2 * n, |i, j| {
@@ -2084,7 +2231,7 @@ pub fn coupled_tensor(pairs: &Pairs, z: C64) -> Result<[[C64; 3]; 3]> {
                 -(z + d)
             }
         } else {
-            C64::new(0., 0.)
+            Complex::new(R::ZERO, R::ZERO)
         };
         diagonal - kernel[(i, j)]
     });
@@ -2095,22 +2242,26 @@ pub fn coupled_tensor(pairs: &Pairs, z: C64) -> Result<[[C64; 3]; 3]> {
         .ok_or_else(|| invalid("the coupled exchange system is singular"))?;
     Ok(std::array::from_fn(|a| {
         std::array::from_fn(|b| {
-            let chi: C64 = (0..2 * n)
+            let chi: Complex<R> = (0..2 * n)
                 .map(|i| pairs.column(i / 2, i % 2 == 1)[a] * solved[(i, b)])
-                .sum::<C64>()
+                .sum::<Complex<R>>()
                 * pairs.scale();
-            C64::new(f64::from(a == b), 0.) - chi * (4. * PI)
+            Complex::new(if a == b { R::ONE } else { R::ZERO }, R::ZERO)
+                - chi * R::constant(4. * PI)
         })
     }))
 }
 
 /// The dielectric tensor of [`Kernel::Bse`] on `optical`'s frequencies: the singlet operator of
 /// the window, its excitons (dense) or its Haydock spectra.
-pub fn dielectric(
-    sampler: &Sampler<'_>,
+pub fn dielectric<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     optical: &Optical,
-) -> Result<Dielectric> {
+) -> Result<Dielectric>
+where
+    Complex<R>: Scalar,
+{
     if optical.alpha.is_some() {
         return Err(invalid(
             "alpha is the long-range kernel's: pass kernel='long-range'",
@@ -2125,7 +2276,7 @@ pub fn dielectric(
     let op = operator(sampler, mesh, &request)?;
     let ctx = &sampler.crystal.context;
     let n = op.energies.len();
-    let evaluate: Box<dyn Fn(C64) -> [[C64; 3]; 3] + Sync> = if n <= DENSE_LIMIT {
+    let evaluate: Box<dyn Fn(Complex<R>) -> [[Complex<R>; 3]; 3] + Sync> = if n <= DENSE_LIMIT {
         let all = op.dense()?;
         let op = &op;
         Box::new(move |z| op.tensor(&all, z))
@@ -2143,15 +2294,18 @@ pub fn dielectric(
     };
     let tensor = ctx.map_independent(optical.frequencies.len() + 1, |j| {
         Ok(match optical.frequencies.get(j) {
-            Some(omega) => evaluate(C64::new(*omega, optical.damping)),
-            None => evaluate(C64::new(0., 0.)),
+            Some(omega) => evaluate(Complex::new(
+                R::constant(*omega),
+                R::constant(optical.damping),
+            )),
+            None => evaluate(Complex::new(R::ZERO, R::ZERO)),
         })
     })?;
     if tensor
         .iter()
         .flatten()
         .flatten()
-        .any(|v| !v.re.is_finite() || !v.im.is_finite())
+        .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
     {
         return Err(invalid("the dielectric tensor is not finite"));
     }
@@ -2161,14 +2315,14 @@ pub fn dielectric(
     if let Some(model) = &sampler.crystal.solvent {
         let mode = optical.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {
-            let f_cav2 = model.onsager_cavity_factor(mode).powi(2);
+            let f_cav2 = R::constant(model.onsager_cavity_factor(mode).powi(2));
             for t in &mut tensor {
                 for a in 0..3 {
                     for b in 0..3 {
                         let delta = if a == b {
-                            C64::new(1.0, 0.0)
+                            Complex::new(R::ONE, R::ZERO)
                         } else {
-                            C64::default()
+                            Complex::<R>::default()
                         };
                         t[a][b] = delta + (t[a][b] - delta) * f_cav2;
                     }
@@ -2176,12 +2330,17 @@ pub fn dielectric(
             }
             for a in 0..3 {
                 for b in 0..3 {
-                    let delta = if a == b { 1.0 } else { 0.0 };
+                    let delta = if a == b { R::ONE } else { R::ZERO };
                     static_tensor[a][b] = delta + (static_tensor[a][b] - delta) * f_cav2;
                 }
             }
         }
     }
+    let tensor = tensor
+        .iter()
+        .map(|t| t.map(|row| row.map(|v| C64::new(v.re.report(), v.im.report()))))
+        .collect();
+    let static_tensor = static_tensor.map(|row| row.map(|v| v.report()));
     Ok(Dielectric {
         frequencies: optical.frequencies.clone(),
         damping: optical.damping,
@@ -2208,18 +2367,22 @@ pub fn dielectric(
         residual: op.residual,
         alpha: None,
         plasma_frequency: [[0.; 3]; 3],
+        // The scalar the operator was built and solved in.
+        precision: R::PRECISION,
     })
 }
 
 /// `N^{ab}` of the first moment of the excitonic spectrum: `eps -> delta - 4 pi N / (Omega z^2)`
 /// with `N^{ab} = 2 Omega s Re[(h^b)^dagger H h^a]` (the commutator of `H` with the dipoles).
-pub fn first_moment(op: &Operator) -> [[f64; 3]; 3] {
+pub fn first_moment<R: Real>(op: &Operator<R>) -> [[f64; 3]; 3] {
     let n = op.energies.len();
     let column =
         |a: usize| nalgebra::DVector::from_iterator(n, op.dipoles.iter().map(|h| h[a].conj()));
     let images: Vec<_> = (0..3).map(|a| &op.hamiltonian * column(a)).collect();
     std::array::from_fn(|a| {
-        std::array::from_fn(|b| 2. * op.volume * op.scale * column(b).dotc(&images[a]).re)
+        std::array::from_fn(|b| {
+            (R::constant(2. * op.volume) * op.scale * column(b).dotc(&images[a]).re).report()
+        })
     })
 }
 
@@ -2230,25 +2393,28 @@ impl ExcitonSummary {
     }
 }
 
-fn symmetrize_tensor(tensor: [[C64; 3]; 3], rotations: &[Matrix3<f64>]) -> [[C64; 3]; 3] {
+fn symmetrize_tensor<R: Real>(
+    tensor: [[Complex<R>; 3]; 3],
+    rotations: &[Matrix3<f64>],
+) -> [[Complex<R>; 3]; 3] {
     if rotations.is_empty() {
         return tensor;
     }
-    let mut acc = [[C64::default(); 3]; 3];
+    let mut acc = [[Complex::<R>::default(); 3]; 3];
     for r in rotations {
         for a in 0..3 {
             for b in 0..3 {
-                let mut sum = C64::default();
+                let mut sum = Complex::<R>::default();
                 for i in 0..3 {
                     for j in 0..3 {
-                        sum += tensor[i][j] * (r[(a, i)] * r[(b, j)]);
+                        sum += tensor[i][j] * R::constant(r[(a, i)] * r[(b, j)]);
                     }
                 }
                 acc[a][b] += sum;
             }
         }
     }
-    let inv = 1.0 / rotations.len() as f64;
+    let inv = R::constant(1.0 / rotations.len() as f64);
     acc.map(|row| row.map(|v| v * inv))
 }
 

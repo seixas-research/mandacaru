@@ -136,6 +136,18 @@ pub fn rows(ds: &PawDataset, measured: &Measured, recorded: bool) -> Vec<Row> {
                 .max_by(|a, b| a.1[index].total_cmp(&b.1[index]))
                 .map(|(k, _)| format!("worst at l={}", k.l))
                 .unwrap_or_default();
+            // Every channel's value, with the branch it belongs to, so that a refusal names the one
+            // that fails (a j branch is `l` with its `kappa`).
+            let each = listed(set.iter().map(|(k, p)| {
+                (
+                    match k.kappa {
+                        Some(kappa) => format!("l={} kappa={kappa}", k.l),
+                        None => format!("l={}", k.l),
+                    },
+                    p[index],
+                )
+            }));
+            let at = format!("{at}; {each}");
             rows.push(
                 Row::at_most(
                     "G3",
@@ -161,6 +173,39 @@ pub fn rows(ds: &PawDataset, measured: &Measured, recorded: bool) -> Vec<Row> {
         ))
         .waived_if(recorded),
     );
+
+    // The scattering around the references that hold no electron: a semicore channel's second
+    // reference sits at the energy a bonding electron has, and its phase error there is the one
+    // a bond feels (a finding, never a refusal).
+    if !d.second_phases.is_empty() {
+        for (window, index, tolerance) in [
+            ("inner window, +-0.5 Ha", 0, PHASE_TOLERANCE),
+            ("outer window, +-1 Ha", 1, RESONANCE_TOLERANCE),
+        ] {
+            let at = |k: &crate::diagnose::view::Key| format!("l={}", k.l);
+            let value = worst(
+                d.second_phases
+                    .iter()
+                    .filter(|(k, _)| k.kappa.is_none())
+                    .map(|(_, p)| p[index]),
+            );
+            rows.push(
+                Row::at_most(
+                    "G3",
+                    format!("phase error around the second references, {window} (rad)"),
+                    value,
+                    tolerance,
+                )
+                .with_detail(listed(
+                    d.second_phases
+                        .iter()
+                        .filter(|(k, _)| k.kappa.is_none())
+                        .map(|(k, p)| (at(k), p[index])),
+                ))
+                .advisory(),
+            );
+        }
+    }
 
     // The scattering above the first window, up to +3 Ha, which the empty states of a GW or BSE
     // calculation sample (G4-3). Recorded, not refused, until the library carries a third

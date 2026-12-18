@@ -22,7 +22,7 @@ use crate::{
     spectrum::Smearing,
     Crystal,
 };
-use mandacaru_math::{product, Context, Reservation, Result, SpatialGrid, C64};
+use mandacaru_math::{product, Context, Real, Reservation, Result, SpatialGrid, C64};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
 use rayon::prelude::*;
@@ -36,7 +36,7 @@ const BATCH: usize = 256;
 pub struct Paw<'a, R: PeriodicReal = f64> {
     pub(crate) crystal: &'a Crystal<R>,
     pub(crate) setup: &'a Setup,
-    pub(crate) remainders: &'a Remainders,
+    pub(crate) remainders: &'a Remainders<R>,
 }
 
 impl<R: PeriodicReal> Clone for Paw<'_, R> {
@@ -125,11 +125,11 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
     /// sum is averaged over.
     pub fn polarizability(
         &self,
-        q: [f64; 3],
+        q: [R; 3],
         g: &[[i64; 3]],
         pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
-    ) -> Result<(DMatrix<Complex<R>>, Vec<[f64; 3]>)> {
+    ) -> Result<(DMatrix<Complex<R>>, Vec<[R; 3]>)> {
         let Held { chi, vectors, .. } = self.polarizability_held(q, g.to_vec(), pairs, mesh)?;
         Ok((chi, vectors))
     }
@@ -138,7 +138,7 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
     /// handed to the caller, so that none of them ever exists unreserved.
     pub(crate) fn polarizability_held(
         &self,
-        q: [f64; 3],
+        q: [R; 3],
         g: Vec<[i64; 3]>,
         pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
@@ -148,7 +148,7 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
 
     pub(crate) fn polarizability_held_at(
         &self,
-        q: [f64; 3],
+        q: [R; 3],
         g: Vec<[i64; 3]>,
         pairs: &[(&Bloch<'_, R>, &Bloch<'_, R>)],
         mesh: usize,
@@ -284,7 +284,7 @@ impl<'a, R: PeriodicReal> Medium<'a, R> {
 pub(crate) struct Held<R: PeriodicReal = f64> {
     pub chi: DMatrix<Complex<R>>,
     /// `Q = q + G`.
-    pub vectors: Vec<[f64; 3]>,
+    pub vectors: Vec<[R; 3]>,
     /// The integer cell coordinates `G`.
     pub g: Vec<[i64; 3]>,
     _chi: Reservation,
@@ -325,22 +325,29 @@ pub const SHELL_TOLERANCE: f64 = 1e-5;
 /// taken whole (a cutoff that lies on a shell would otherwise keep part of a star, which no
 /// symmetry operation maps onto itself). Where no shell lies on the cutoff the set is the plain
 /// `|q + B g| <= cutoff`.
-pub fn within(lattice: &Matrix3<f64>, q: [f64; 3], cutoff: f64) -> Vec<[i64; 3]> {
+pub fn within<R: Real>(lattice: &Matrix3<R>, q: [R; 3], cutoff: R) -> Vec<[i64; 3]> {
     let Some(inverse) = lattice.try_inverse() else {
         return Vec::new();
     };
-    let reciprocal = 2. * PI * inverse.transpose();
+    let two_pi = R::constant(2.) * R::constant(PI);
+    let reciprocal = inverse.transpose() * two_pi;
     let q = Vector3::from(q);
-    let reach: [i64; 3] =
-        std::array::from_fn(|a| (cutoff * lattice.column(a).norm() / (2. * PI)).ceil() as i64 + 1);
-    let slack = SHELL_TOLERANCE * cutoff;
+    let reach: [i64; 3] = std::array::from_fn(|a| {
+        (cutoff * lattice.column(a).norm() / two_pi).ceil().report() as i64 + 1
+    });
+    let slack = R::constant(SHELL_TOLERANCE) * cutoff;
     // A shell reaches past the cutoff by its own spread, a few times the tolerance at most.
-    let limit = cutoff + 4. * slack;
-    let mut candidates: Vec<([i64; 3], f64)> = Vec::new();
+    let limit = cutoff + R::constant(4.) * slack;
+    let mut candidates: Vec<([i64; 3], R)> = Vec::new();
     for x in -reach[0]..=reach[0] {
         for y in -reach[1]..=reach[1] {
             for z in -reach[2]..=reach[2] {
-                let norm = (q + reciprocal * Vector3::new(x as f64, y as f64, z as f64)).norm();
+                let step = Vector3::new(
+                    R::constant(x as f64),
+                    R::constant(y as f64),
+                    R::constant(z as f64),
+                );
+                let norm = (q + reciprocal * step).norm();
                 if norm <= limit {
                     candidates.push(([x, y, z], norm));
                 }
@@ -351,12 +358,19 @@ pub fn within(lattice: &Matrix3<f64>, q: [f64; 3], cutoff: f64) -> Vec<[i64; 3]>
         return candidates.into_iter().map(|c| c.0).collect();
     }
     let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by(|&a, &b| candidates[a].1.total_cmp(&candidates[b].1));
+    order.sort_by(|&a, &b| {
+        candidates[a]
+            .1
+            .partial_cmp(&candidates[b].1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut kept = vec![false; candidates.len()];
     let mut shell: Vec<usize> = Vec::new();
-    let mut last = f64::NEG_INFINITY;
+    let mut last = R::constant(f64::NEG_INFINITY);
     for &i in order.iter().chain(std::iter::once(&usize::MAX)) {
-        let norm = candidates.get(i).map_or(f64::INFINITY, |c| c.1);
+        let norm = candidates
+            .get(i)
+            .map_or(R::constant(f64::INFINITY), |c| c.1);
         if norm - last > slack && !shell.is_empty() {
             if candidates[shell[0]].1 <= cutoff {
                 shell.iter().for_each(|&s| kept[s] = true);

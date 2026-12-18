@@ -131,3 +131,32 @@ fn what_the_generator_cannot_honor_is_refused() {
         .to_string()
         .contains("UPAW-LCAO"));
 }
+
+/// Cd and Zn, variant S3 (owner orders 2026-12-15, report section 8): the semicore stays, the s taken
+/// at 1.999 with 0.001 electron on the valence p, so that the p channel has the bound valence p as
+/// its second reference. Both functionals, scalar-relativistic and spin-orbit; no other element of
+/// the group carries it.
+#[test]
+fn the_cd_and_zn_recipes_carry_the_valence_p_as_their_second_p_reference() {
+    for (symbol, semicore, shell) in [
+        ("Cd", vec![(4, 0), (4, 1)], 5),
+        ("Zn", vec![(3, 0), (3, 1)], 4),
+    ] {
+        for functional in ["lda", "pbe"] {
+            for relativity in [Treatment::Scalar, Treatment::Dirac] {
+                let recipe = Recipe::for_dataset(symbol, functional, relativity).unwrap();
+                assert_eq!(recipe.semicore_subshells, semicore);
+                assert_eq!(
+                    recipe.reference_configuration,
+                    vec![((shell, 0), 1.999), ((shell, 1), 0.001)],
+                    "{symbol} {functional} {relativity:?}"
+                );
+                recipe.validate().unwrap();
+            }
+        }
+    }
+    for symbol in ["Hg", "Ag"] {
+        let recipe = Recipe::for_dataset(symbol, "pbe", Treatment::Scalar).unwrap();
+        assert!(recipe.reference_configuration.is_empty(), "{symbol}");
+    }
+}

@@ -869,6 +869,247 @@ pub fn active_space(
 }
 
 // ----------------------------------------------------------------------------------------------
+// [EMBEDDING]
+
+fn json_f64(value: &serde_json::Value) -> Option<f64> {
+    value.as_f64()
+}
+
+fn json_list(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    value.as_array().cloned().unwrap_or_default()
+}
+
+/// A comma-separated list of the numbers of `value` with `format` (nothing for a missing list).
+fn joined(value: &serde_json::Value, format: impl Fn(f64) -> String) -> Option<String> {
+    let list = value.as_array()?;
+    let items: Vec<String> = list.iter().filter_map(json_f64).map(&format).collect();
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+fn counts(value: &serde_json::Value) -> Option<String> {
+    joined(value, |x| format!("{x}"))
+}
+
+/// A shell's name as one table word (`doubly occupied` is `doubly-occupied`).
+fn word(value: &serde_json::Value) -> String {
+    value.as_str().unwrap_or("-").replace(' ', "-")
+}
+
+/// The `[EMBEDDING]` block of the projection-based embedding whose diagnostics are `d`
+/// (`EmbeddedProblem::diagnostics`, the dictionary `result.embedding` shows too): the partition and
+/// its checks as keyed lines, the energy terms of the embedding in `unit`, and the tables of the
+/// partition (SPADE's cut and singular values, the localized orbitals, the Wannier functions). The
+/// run's `reference_energy` is `[OPTIMIZATION SETUP]`'s and the register's sizes `[ELECTRONS]`'s,
+/// so neither is written here; the orbitals' roles are the partition's, not the active space's.
+pub fn embedding(d: &serde_json::Value, unit: &str) -> Result<(Fields, Vec<Table>)> {
+    let mut fields = Fields::new();
+    let text = |key: &str| d[key].as_str().map(str::to_string);
+    if let Some(v) = text("functional") {
+        push(&mut fields, "functional", v);
+    }
+    if let Some(v) = text("spin") {
+        push(&mut fields, "reference", v);
+    }
+    if let Some(v) = text("localizer") {
+        push(&mut fields, "partition", v);
+    }
+    if let Some(v) = text("population") {
+        push(&mut fields, "population", v);
+    }
+    if let Some(v) = json_f64(&d["threshold"]) {
+        push(&mut fields, "threshold", g(v));
+    }
+    for (key, name) in [
+        ("electrons_active", "electrons_active"),
+        ("electrons_environment", "electrons_environment"),
+    ] {
+        if let Some(v) = counts(&d[key]) {
+            push(&mut fields, name, v);
+        }
+    }
+    for key in ["sz_active", "sz_environment"] {
+        if let Some(v) = json_f64(&d[key]) {
+            push(&mut fields, key, g(v));
+        }
+    }
+    if let Some(v) = d["frozen_orbitals"].as_u64() {
+        push(&mut fields, "frozen_orbitals", v.to_string());
+    }
+    if let Some(v) = text("carrier") {
+        push(&mut fields, "carrier", v);
+    }
+    if let Some(v) = joined(&d["overlap_residual"], |x| exponential(x, 3)) {
+        push(&mut fields, "overlap_residual", v);
+    }
+    for key in [
+        "projector_trace_active",
+        "projector_residual",
+        "projector_hermiticity",
+    ] {
+        if let Some(v) = json_f64(&d[key]) {
+            push(&mut fields, key, exponential(v, 3));
+        }
+    }
+    if let Some(v) = d["ambiguous_orbitals"].as_u64() {
+        push(&mut fields, "ambiguous_orbitals", v.to_string());
+    }
+    for key in ["localization_converged", "embedded_scf_converged"] {
+        if let Some(v) = d[key].as_bool() {
+            push(&mut fields, key, boolean(v));
+        }
+    }
+    let mut energy = |name: &str, value: Option<f64>| -> Result<()> {
+        if let Some(v) = value {
+            push(
+                &mut fields,
+                format!("energy_{name}_{unit}"),
+                fixed(from_hartree(v, unit)?, 10),
+            );
+        }
+        Ok(())
+    };
+    for key in [
+        "nuclear",
+        "madelung",
+        "quadrupole",
+        "environment",
+        "frozen_core",
+        "dft_whole_electronic",
+        "dft_active_electronic",
+    ] {
+        energy(key, json_f64(&d["energy"][key]))?;
+    }
+    energy("dft_in_dft", json_f64(&d["dft_in_dft_energy"]))?;
+    // The Wannier partition's own lines.
+    let wannier = &d["mlwf"];
+    if wannier.is_object() {
+        if let Some(v) = counts(&wannier["mesh"]) {
+            push(&mut fields, "mesh", v.replace(", ", "x"));
+        }
+        if let Some(v) = joined(&wannier["projection_min_singular_value"], |x| fixed(x, 6)) {
+            push(&mut fields, "projection_min_singular_value", v);
+        }
+        for channel in json_list(&wannier["spin_channels"]).iter() {
+            let tag = channel["spin"].as_str().unwrap_or("both").to_string();
+            let disentangled = &channel["disentanglement"];
+            if let Some(history) = disentangled["omega_i"].as_array().filter(|h| !h.is_empty()) {
+                let first = history.first().and_then(json_f64).unwrap_or(0.);
+                let last = history.last().and_then(json_f64).unwrap_or(0.);
+                push(
+                    &mut fields,
+                    format!("disentanglement_{tag}"),
+                    format!(
+                        "{} iterations, omega_i {} -> {} Bohr^2, converged {}",
+                        history.len(),
+                        exponential(first, 6),
+                        exponential(last, 6),
+                        boolean(disentangled["converged"].as_bool().unwrap_or(false))
+                    ),
+                );
+            } else if let Some(why) = disentangled["skipped"].as_str() {
+                push(&mut fields, format!("disentanglement_{tag}"), why);
+            }
+        }
+    }
+    let mut tables = Vec::new();
+    let selections = json_list(&d["selection"]);
+    if !selections.is_empty() {
+        let mut rows = vec![["shell", "rule", "active_orbitals", "gap"]
+            .map(String::from)
+            .to_vec()];
+        let mut sigma = vec![["shell", "index", "sigma"].map(String::from).to_vec()];
+        for s in &selections {
+            let gap = json_f64(&s["gap"]).map_or("-".to_string(), |x| fixed(x, 4));
+            rows.push(vec![
+                word(&s["shell"]),
+                s["rule"].as_str().unwrap_or("-").to_string(),
+                s["active_orbitals"].as_u64().unwrap_or(0).to_string(),
+                gap,
+            ]);
+            for (i, v) in json_list(&s["singular_values"]).iter().enumerate() {
+                if let Some(x) = json_f64(v) {
+                    sigma.push(vec![word(&s["shell"]), i.to_string(), fixed(x, 4)]);
+                }
+            }
+        }
+        tables.push(("selection".to_string(), rows));
+        tables.push(("singular_values".to_string(), sigma));
+    }
+    let orbitals = json_list(&d["orbitals"]);
+    if !orbitals.is_empty() && wannier.is_null() {
+        let mut rows = vec![
+            ["shell", "index", "active_weight", "region", "dominant_atom"]
+                .map(String::from)
+                .to_vec(),
+        ];
+        for o in &orbitals {
+            rows.push(vec![
+                word(&o["shell"]),
+                o["index"].as_u64().unwrap_or(0).to_string(),
+                fixed(json_f64(&o["active_weight"]).unwrap_or(0.), 4),
+                if o["active"].as_bool().unwrap_or(false) {
+                    "A"
+                } else {
+                    "B"
+                }
+                .to_string(),
+                o["dominant_atom"]
+                    .as_u64()
+                    .map_or("-".to_string(), |a| a.to_string()),
+            ]);
+        }
+        tables.push(("orbitals".to_string(), rows));
+    }
+    if wannier.is_object() {
+        let mut rows = vec![[
+            "spin",
+            "index",
+            "x_bohr",
+            "y_bohr",
+            "z_bohr",
+            "spread_bohr2",
+            "nearest_atom",
+            "distance_bohr",
+            "region",
+        ]
+        .map(String::from)
+        .to_vec()];
+        for channel in json_list(&wannier["spin_channels"]) {
+            let tag = channel["spin"].as_str().unwrap_or("both").to_string();
+            for (i, f) in json_list(&channel["functions"]).iter().enumerate() {
+                let c: Vec<f64> = json_list(&f["center_bohr"])
+                    .iter()
+                    .filter_map(json_f64)
+                    .collect();
+                if c.len() != 3 {
+                    continue;
+                }
+                rows.push(vec![
+                    tag.clone(),
+                    i.to_string(),
+                    fixed(c[0], 4),
+                    fixed(c[1], 4),
+                    fixed(c[2], 4),
+                    fixed(json_f64(&f["spread_bohr2"]).unwrap_or(0.), 4),
+                    f["nearest_atom"]
+                        .as_u64()
+                        .map_or("-".to_string(), |a| a.to_string()),
+                    fixed(json_f64(&f["distance_to_atom_bohr"]).unwrap_or(0.), 4),
+                    if f["active"].as_bool().unwrap_or(false) {
+                        "A"
+                    } else {
+                        "B"
+                    }
+                    .to_string(),
+                ]);
+            }
+        }
+        tables.push(("wannier".to_string(), rows));
+    }
+    Ok((fields, tables))
+}
+
+// ----------------------------------------------------------------------------------------------
 // [OPTIMIZATION SETUP]: lineage, the search's controls, the backend
 
 /// What a resumed run was restored from: the checkpoint path and the state it held.

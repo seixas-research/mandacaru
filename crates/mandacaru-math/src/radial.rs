@@ -56,24 +56,33 @@ pub fn gradient(x: &[f64], f: &[f64]) -> Result<Vec<f64>> {
 }
 /// Gauss–Legendre nodes and weights, generated natively by Newton iteration.
 pub fn gauss_legendre(n: usize) -> Result<Vec<(f64, f64)>> {
+    gauss_legendre_in::<f64>(n)
+}
+/// [`gauss_legendre`] in the scalar `R`: the Newton iteration runs in `R` and stops at four of
+/// its machine epsilons.
+pub fn gauss_legendre_in<R: crate::Real>(n: usize) -> Result<Vec<(R, R)>> {
     if !(2..=4096).contains(&n) {
         return Err(invalid("quadrature order must be in 2..4096"));
     }
-    let mut nodes = vec![(0., 0.); n];
+    let (zero, one, two) = (R::ZERO, R::ONE, R::constant(2.));
+    let mut nodes = vec![(zero, zero); n];
     for i in 0..n.div_ceil(2) {
-        let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        let mut derivative = 0.;
+        let mut x =
+            (R::constant(PI) * R::constant(i as f64 + 0.75) / R::constant(n as f64 + 0.5)).cos();
+        let mut derivative = zero;
         for iteration in 0..100 {
-            let (mut prior, mut current) = (1., x);
+            let (mut prior, mut current) = (one, x);
             for degree in 2..=n {
-                let next = ((2 * degree - 1) as f64 * x * current - (degree - 1) as f64 * prior)
-                    / degree as f64;
+                let next = (R::constant((2 * degree - 1) as f64) * x * current
+                    - R::constant((degree - 1) as f64) * prior)
+                    / R::constant(degree as f64);
                 prior = current;
                 current = next;
             }
-            derivative = n as f64 * (x * current - prior) / (x * x - 1.);
+            derivative = R::constant(n as f64) * (x * current - prior) / (x * x - one);
             let next = x - current / derivative;
-            if (next - x).abs() < 4. * f64::EPSILON {
+            let step = next - x;
+            if (if step < zero { -step } else { step }) < R::constant(4.) * R::EPS {
                 x = next;
                 break;
             }
@@ -82,7 +91,7 @@ pub fn gauss_legendre(n: usize) -> Result<Vec<(f64, f64)>> {
             }
             x = next;
         }
-        let weight = 2. / ((1. - x * x) * derivative * derivative);
+        let weight = two / ((one - x * x) * derivative * derivative);
         nodes[i] = (-x, weight);
         nodes[n - 1 - i] = (x, weight);
     }

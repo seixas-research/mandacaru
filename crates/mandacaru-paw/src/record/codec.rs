@@ -442,6 +442,7 @@ pub(crate) fn assemble(
         core_states,
         defaults_applied,
         provenance,
+        sphere_functional: None,
         _small: small,
     };
     for (name, values) in dataset.tables() {

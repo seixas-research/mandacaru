@@ -231,7 +231,7 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join("lda-fr");
-    let build = |sym: &str, moment: f64, hub_spec: &str| {
+    let build = |sym: &str, moment: f64, hub_spec: &str, spheres: bool| {
         let species = [sym, "H"];
         let files: Vec<_> = species
             .iter()
@@ -278,7 +278,8 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
             collinear: Default::default(),
             filter_cutoff: None,
             sigma: None,
-            dataset_files: Some(files),
+            // Without the files the crystal keeps the datasets' linearized one-center terms.
+            dataset_files: spheres.then_some(files),
             hubbard_u: Some(Request::parse(hub_spec).unwrap()),
             charge: None,
         };
@@ -289,7 +290,7 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
     };
 
     // TRS spinor CuH: channels == 1, j_response == None, SOS chi0 agrees with FD.
-    let cuh = build("Cu", 0.0, r#"{"Cu": {"l": "d", "U": 0.0}}"#);
+    let cuh = build("Cu", 0.0, r#"{"Cu": {"l": "d", "U": 0.0}}"#, true);
     assert!(cuh.spinor && cuh.time_reversal);
     let cuh_state = solve(&cuh, 0.01);
     let res_trs = hubbard_response(&cuh, &cuh_state, &[0.05 / HARTREE_EV]).unwrap();
@@ -305,7 +306,7 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
     );
 
     // Magnetic spinor NiH (!time_reversal): channels == 2, j_response is Some, u_cross is Some.
-    let nih = build("Ni", 1.5, r#"{"Ni": {"l": "d", "U": 0.0}}"#);
+    let nih = build("Ni", 1.5, r#"{"Ni": {"l": "d", "U": 0.0}}"#, false);
     assert!(nih.spinor && !nih.time_reversal);
     let nih_state = solve(&nih, 0.05);
     let res_mag = hubbard_response(&nih, &nih_state, &[0.05 / HARTREE_EV]).unwrap();

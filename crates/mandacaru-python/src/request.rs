@@ -9,6 +9,21 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString};
 
+/// A Python value (a dict of options or diagnostics) as the JSON text the engine reads: the
+/// interface's own `json.dumps`, so the engine never sees another spelling.
+pub(crate) fn json_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    value
+        .py()
+        .import("json")?
+        .call_method1("dumps", (value,))?
+        .extract()
+}
+
+/// JSON text as the Python value it spells: the interface's own `json.loads`.
+pub(crate) fn json_value<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAny>> {
+    py.import("json")?.call_method1("loads", (text,))
+}
+
 pub(crate) fn raise(e: RequestError) -> PyErr {
     match e {
         RequestError::Value(m) => PyValueError::new_err(m),
@@ -534,6 +549,32 @@ impl PySession {
             }
         };
         request::grid_spacing(&v).map_err(raise)
+    }
+
+    /// `save_state=`, `load_state=`, `checkpoint=` and `resume=` checked against each other: each
+    /// is given (not `None`) or not.
+    #[staticmethod]
+    fn state_files(
+        save_state: &Bound<'_, PyAny>,
+        load_state: &Bound<'_, PyAny>,
+        checkpoint: &Bound<'_, PyAny>,
+        resume: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        request::state_files(
+            !save_state.is_none(),
+            !load_state.is_none(),
+            !checkpoint.is_none(),
+            !resume.is_none(),
+        )
+        .map_err(raise)
+    }
+
+    /// `integration=` and `irreducible=` of a density of states checked (`ValueError`); a value
+    /// that is not a string is no integration method.
+    #[staticmethod]
+    fn dos_integration(integration: &Bound<'_, PyAny>, irreducible: bool) -> PyResult<()> {
+        let named = integration.extract::<String>().unwrap_or_default();
+        request::dos_integration(&named, irreducible).map_err(raise)
     }
 
     /// `charge=` checked (exactly an `int`).

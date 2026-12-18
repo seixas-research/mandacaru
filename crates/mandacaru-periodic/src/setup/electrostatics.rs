@@ -24,9 +24,41 @@ pub fn coulomb(g: [f64; 3]) -> f64 {
     }
 }
 
+/// The Coulomb kernel of charges in a box of open boundaries: `4 pi (1 - cos(|G| R)) / G^2`, the
+/// kernel truncated at the radius `R` (spherical truncation), with `G = 0` dropped like
+/// [`coulomb`]. For a neutral set of charges that lie in a sphere of a quarter of the shortest
+/// lattice vector the periodic sum with this kernel is their open-space interaction, and the
+/// dropped `G = 0` term (the total charge times `2 pi R^2`) is zero.
+pub fn truncated_coulomb(g: [f64; 3], radius: f64) -> f64 {
+    let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    if g2 > 0. {
+        4. * PI * (1. - (g2.sqrt() * radius).cos()) / g2
+    } else {
+        0.
+    }
+}
+
+/// The kernel of `truncation`: [`coulomb`] for a periodic crystal (`None`), [`truncated_coulomb`]
+/// of that radius for a cluster in a box.
+pub fn coulomb_of(g: [f64; 3], truncation: Option<f64>) -> f64 {
+    match truncation {
+        None => coulomb(g),
+        Some(radius) => truncated_coulomb(g, radius),
+    }
+}
+
 /// The Coulomb kernel on the grid's reciprocal set (C order), alias-averaged.
 pub fn kernel(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<f64>> {
-    reciprocal::alias_mean(ctx, grid, coulomb)
+    kernel_of(ctx, grid, None)
+}
+
+/// [`kernel`] of the boundary `truncation` ([`coulomb_of`]).
+pub fn kernel_of(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    truncation: Option<f64>,
+) -> Result<Buffer<f64>> {
+    reciprocal::alias_mean(ctx, grid, move |g| coulomb_of(g, truncation))
 }
 
 /// The Gaussian ions at `g` (electron sign): `sum_A -Z_A exp(-sigma^2 G^2 / 2) exp(-i G.R_A)`.
@@ -181,6 +213,19 @@ pub struct Couplings {
 /// into a running sum joined to the total when the unit is complete; the memory limit only sizes
 /// the blocks of vectors held at a time (`Transient::chunk`), so it leaves the bits alone.
 pub fn couplings(ctx: &Context, shapes: &Shapes, sites: &Sites, cutoff: f64) -> Result<Couplings> {
+    couplings_of(ctx, shapes, sites, cutoff, None)
+}
+
+/// [`couplings`] with the kernel of the boundary `truncation` ([`coulomb_of`]). The on-site tail
+/// beyond the cutoff is the periodic kernel's: its oscillating truncated part is below the
+/// tail itself, which the compensation cutoff makes negligible.
+pub fn couplings_of(
+    ctx: &Context,
+    shapes: &Shapes,
+    sites: &Sites,
+    cutoff: f64,
+    truncation: Option<f64>,
+) -> Result<Couplings> {
     sites.check()?;
     let rows = sites.channels.len();
     let volume = sites.volume();
@@ -210,7 +255,7 @@ pub fn couplings(ctx: &Context, shapes: &Shapes, sites: &Sites, cutoff: f64) -> 
             let m = vectors.len();
             shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
             for (g, v) in vectors.iter().enumerate() {
-                k[g] = coulomb(*v);
+                k[g] = coulomb_of(*v, truncation);
                 ion[g] = ion_transform(sites, *v);
                 e_ion += 0.5 * k[g] * ion[g].norm_sqr();
             }

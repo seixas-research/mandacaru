@@ -1,17 +1,16 @@
 //! Spherical all-electron reference atoms: LDA/PBE, nonrelativistic, scalar-relativistic or
-//! Dirac, on a uniform radial grid, with density-metric DIIS.
+//! Dirac, with density-metric DIIS.
 //!
 //! The Kohn-Sham problem collapses to one radial equation per subshell for `u = r R`. A
 //! uniform grid keeps the nonrelativistic eigenproblem a symmetric tridiagonal matrix whose
 //! `k`-th eigenpair is found directly. A relativistic atom solves `models::relativity`'s
-//! operator instead (each `j` separately for Dirac) and finishes on `models::numerov`'s
-//! fourth-order shoot for the valence, so the atom and the pseudization built from it agree
-//! on where a relativistic s level is.
+//! operator instead (each `j` separately for Dirac), on the mapped grid and finite nucleus of
+//! [`RadialGrid`] that resolve the scale `Z / (2 c^2)` the uniform grid does not, and is handed
+//! back on the uniform grid of the recipe.
 use super::{
-    configuration::{self, valence_subshells},
-    invalid,
-    mixing::{density_change, PulayMixer, HISTORY},
-    numerov,
+    configuration, invalid,
+    mixing::{PulayMixer, HISTORY},
+    radial_grid::RadialGrid,
     relativity::{self, PotentialTerms, Treatment},
     selection, spherical, xc,
 };
@@ -27,9 +26,6 @@ use std::{collections::HashMap, f64::consts::PI};
 /// (`record::json::MAX_L`, 15, a file-format bound), which are different bounds.
 pub const MAX_L: usize = 8;
 
-/// Extra self-consistency rounds a relativistic atom takes with the Numerov shoot.
-pub const POLISH_ROUNDS: usize = 12;
-
 pub struct AtomOptions {
     pub points: usize,
     pub r_max: f64,
@@ -38,12 +34,10 @@ pub struct AtomOptions {
     pub mixing: f64,
 }
 
-/// What is solved: the functional and the radial equation. `polish` is ignored when
-/// `relativity` is `Treatment::None`.
+/// What is solved: the functional and the radial equation.
 pub struct AtomModel {
     pub functional: String,
     pub relativity: Treatment,
-    pub polish: usize,
     /// How an open subshell is divided between its two `j` (a Dirac atom).
     pub j_shares: configuration::JShares,
 }
@@ -53,7 +47,6 @@ impl AtomModel {
         Self {
             functional: functional.to_string(),
             relativity: Treatment::None,
-            polish: 0,
             j_shares: configuration::JShares::LowerFirst,
         }
     }
@@ -75,6 +68,12 @@ pub struct Atom {
     pub hartree: Buffer<f64>,
     pub xc: Buffer<f64>,
     pub effective: Buffer<f64>,
+    /// The Hartree and exchange-correlation potentials the atom's equation was solved with, at
+    /// the nodes of the mapped grid ([`super::radial_grid`]): empty for a nonrelativistic atom
+    /// (its grid is the uniform one) and for an atom made of external tables. The all-electron
+    /// solves of the generator ([`super::numerov`]) take it, so a reference wave is a state of
+    /// the atom's own operator, whose core the uniform grid does not resolve.
+    pub screening: Buffer<f64>,
     /// `u = r R` of each `(n, l)` entry of `occupations`; for a Dirac atom the
     /// `(2j+1)`-weighted average of its two `j` levels.
     pub orbitals: Vec<Buffer<f64>>,
@@ -87,7 +86,14 @@ pub struct Atom {
     pub energy: f64,
     pub converged: bool,
     pub iterations: usize,
-    _memory: Reservation,
+    /// The spin-summed orbital kinetic-energy density `1/2 sum f |grad phi|^2` and the
+    /// derivative of the energy in it per spin channel (`de/dtau`): filled only by a meta-GGA
+    /// atom (`meta_atom`), empty otherwise.
+    pub tau: Buffer<f64>,
+    pub tau_derivative: Buffer<f64>,
+    /// The orbital-equation operator `tau_derivative` makes (a meta-GGA atom only).
+    pub kinetic: Option<super::meta_atom::KineticWeight>,
+    pub(crate) _memory: Reservation,
 }
 
 fn integrate(values: impl Iterator<Item = f64>, n: usize, h: f64) -> f64 {
@@ -103,22 +109,37 @@ fn integrate(values: impl Iterator<Item = f64>, n: usize, h: f64) -> f64 {
 /// functional sees it clamped at zero, as it is a density.
 fn potentials(
     ctx: &Context,
-    r: &[f64],
+    grid: &RadialGrid,
     density: &[f64],
-    h: f64,
     functional: &str,
     relativistic: bool,
 ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+    let r = grid.r();
     let n = r.len();
     let hartree = spherical::hartree(ctx, r, density)?.as_slice().to_vec();
     let physical = density.iter().map(|d| d.max(0.)).collect::<Vec<_>>();
-    let field = spherical::exchange_correlation(ctx, r, &physical, functional, relativistic)?;
+    // The functional is evaluated on the uniform grid of the recipe whatever the treatment: the
+    // mapped grid resolves the nucleus for the radial equation, and a transposed gradient window
+    // on its geometric mesh puts a potential of -3.6e6 Ha on the first node of carbon. The
+    // density is interpolated onto the recipe grid and the potential back (the nodes below the
+    // first recipe node take its value).
+    let recipe = grid.recipe();
+    let on_recipe = grid
+        .to_recipe(&physical)
+        .into_iter()
+        .map(|d| d.max(0.))
+        .collect::<Vec<_>>();
+    let field = spherical::exchange_correlation(ctx, recipe, &on_recipe, functional, relativistic)?;
+    let h = recipe[0];
     let exc = integrate(
-        (0..n).map(|i| field.per_particle.as_slice()[i] * physical[i] * 4. * PI * r[i] * r[i]),
+        (0..n).map(|i| {
+            field.per_particle.as_slice()[i] * on_recipe[i] * 4. * PI * recipe[i] * recipe[i]
+        }),
         n,
         h,
     );
-    Ok((hartree, field.potential.as_slice().to_vec(), exc))
+    let vxc = grid.from_recipe(field.potential.as_slice());
+    Ok((hartree, vxc, exc))
 }
 
 /// Nonrelativistic LDA atom.
@@ -154,7 +175,7 @@ pub fn solve_functional(
 /// One orbital: its radial function and eigenvalue, for any treatment.
 struct Solver<'a> {
     ctx: &'a Context,
-    r: &'a [f64],
+    grid: &'a RadialGrid,
     z: f64,
     treatment: Treatment,
     guesses: HashMap<(usize, usize, i32), f64>,
@@ -170,18 +191,33 @@ impl Solver<'_> {
         terms: Option<&PotentialTerms>,
     ) -> Result<(Vec<f64>, f64)> {
         let key = (n, l, kappa.unwrap_or(0));
-        let (u, eps) = relativity::solve_radial(
-            self.ctx,
-            self.r,
-            potential,
-            l,
-            n - l - 1,
-            self.treatment,
-            kappa,
-            self.z,
-            self.guesses.get(&key).copied(),
-            terms,
-        )?;
+        let guess = self.guesses.get(&key).copied();
+        let (u, eps) = if self.grid.is_mapped() {
+            let terms = terms.ok_or_else(|| invalid("a mapped grid needs the potential terms"))?;
+            relativity::solve_radial_mapped(
+                self.ctx,
+                self.grid,
+                potential,
+                l,
+                n - l - 1,
+                (self.treatment, kappa),
+                (guess, terms),
+                None,
+            )?
+        } else {
+            relativity::solve_radial(
+                self.ctx,
+                self.grid.r(),
+                potential,
+                l,
+                n - l - 1,
+                self.treatment,
+                kappa,
+                self.z,
+                guess,
+                terms,
+            )?
+        };
         self.guesses.insert(key, eps);
         Ok((u, eps))
     }
@@ -198,13 +234,17 @@ pub fn solve_model(
     configuration_spec: Option<&[(usize, usize, f64)]>,
     confinement: Option<&[f64]>,
 ) -> Result<Atom> {
-    xc::semilocal_atomic(&model.functional)?;
+    if xc::semilocal_atomic(&model.functional)?.meta() {
+        if confinement.is_some() {
+            return Err(invalid("a meta-GGA atom has no confinement"));
+        }
+        return super::meta_atom::solve(ctx, z, options, model, configuration_spec);
+    }
     let functional = model.functional.as_str();
     let treatment = model.relativity;
     let relativistic = treatment.relativistic_exchange();
     let dirac = treatment == Treatment::Dirac;
     let n = options.points;
-    let h = options.r_max / (n as f64 + 1.);
     if z == 0
         || z > 118
         || n < 4
@@ -256,10 +296,12 @@ pub fn solve_model(
     let _workspace = ctx.reserve(product(&[n, 8, 64])?)?;
     let electrons = occupations.iter().map(|s| s.2).sum::<f64>();
     let z_f = z as f64;
-    let r = (1..=n).map(|i| i as f64 * h).collect::<Vec<_>>();
-    let shell = r.iter().map(|r| 4. * PI * r * r).collect::<Vec<_>>();
-    let nuclear = r.iter().map(|r| -z_f / r).collect::<Vec<_>>();
-    let wall = confinement.map_or_else(|| vec![0.; n], |v| v.to_vec());
+    let grid = RadialGrid::for_treatment(treatment, n, options.r_max, z)?;
+    let r = grid.r().to_vec();
+    let h = grid.step();
+    let shell = grid.shell();
+    let nuclear = grid.nuclear_potential();
+    let wall = confinement.map_or_else(|| vec![0.; n], |v| grid.from_recipe(v));
 
     // Thomas-Fermi-like start: a screened exponential holding Z electrons.
     let scale = z_f.cbrt().max(1.);
@@ -283,7 +325,7 @@ pub fn solve_model(
     let scalar_density = dirac && model.j_shares == configuration::JShares::Proportional;
     let mut solver = Solver {
         ctx,
-        r: &r,
+        grid: &grid,
         z: z_f,
         treatment,
         guesses: HashMap::new(),
@@ -297,7 +339,7 @@ pub fn solve_model(
     let mut converged = false;
     let mut iterations = 0;
     for iteration in 1..=options.max_iterations {
-        let (hartree, vxc, _) = potentials(ctx, &r, &density, h, functional, relativistic)?;
+        let (hartree, vxc, _) = potentials(ctx, &grid, &density, functional, relativistic)?;
         let effective = (0..n)
             .map(|i| nuclear[i] + hartree[i] + vxc[i])
             .collect::<Vec<_>>();
@@ -305,7 +347,10 @@ pub fn solve_model(
         let terms = if treatment == Treatment::None {
             None
         } else {
-            Some(PotentialTerms::new(&r, &walled, z_f)?)
+            let smooth = (0..n)
+                .map(|i| hartree[i] + vxc[i] + wall[i])
+                .collect::<Vec<_>>();
+            Some(grid.potential_terms(&smooth)?)
         };
         let mut next = vec![0.; n];
         if dirac {
@@ -333,90 +378,13 @@ pub fn solve_model(
                 eigenvalues[index] = eps;
             }
         }
-        let change = density_change(&density, &next, &r);
+        let change = grid.density_change(&density, &next);
         density = mixer.mix(&density, &next);
         iterations = iteration;
         if change < options.tolerance {
             converged = true;
             break;
         }
-    }
-
-    if treatment != Treatment::None && model.polish > 0 {
-        // Finish on Numerov orbitals: a relativistic s state, whose r^gamma cusp neither
-        // discretization resolves well, lands ~10 mHa apart in the tridiagonal and shooting
-        // solutions, and a pseudization built on a wave that is not an eigenstate of its
-        // potential leaves the ionic potential off -Z_ion/r. Only the valence is re-solved.
-        let wanted = valence_subshells(&occupations);
-        let mut polisher = PulayMixer::new(weight.clone(), options.mixing, electrons, HISTORY);
-        let states = if dirac {
-            occupations_j
-                .iter()
-                .map(|s| (s.0, s.1, Some(s.2), s.3))
-                .collect::<Vec<_>>()
-        } else {
-            occupations
-                .iter()
-                .map(|s| (s.0, s.1, None, s.2))
-                .collect::<Vec<_>>()
-        };
-        let refresh = |density: &[f64],
-                       orbitals: &mut [Vec<f64>],
-                       eigenvalues: &mut [f64],
-                       valence_only: bool|
-         -> Result<Vec<f64>> {
-            let (hartree, vxc, _) = potentials(ctx, &r, density, h, functional, relativistic)?;
-            let walled = (0..n)
-                .map(|i| nuclear[i] + hartree[i] + vxc[i] + wall[i])
-                .collect::<Vec<_>>();
-            let mut next = vec![0.; n];
-            for (index, &(nn, l, kappa, q)) in states.iter().enumerate() {
-                if q <= 0. {
-                    continue;
-                }
-                if wanted.contains(&(nn, l)) {
-                    if let Some((u, eps)) = numerov::bound_state(
-                        ctx,
-                        &r,
-                        &walled,
-                        l,
-                        eigenvalues[index],
-                        z_f,
-                        numerov::DEFAULT_WINDOW,
-                        treatment,
-                        kappa,
-                    )? {
-                        orbitals[index] = u;
-                        eigenvalues[index] = eps;
-                    }
-                }
-                if !valence_only && !scalar_density {
-                    for i in 0..n {
-                        next[i] += q * (orbitals[index][i] * orbitals[index][i]) / shell[i];
-                    }
-                }
-            }
-            if !valence_only && scalar_density {
-                next = averaged_density(orbitals, &occupations_j, &occupations, &shell, h);
-            }
-            Ok(next)
-        };
-        let (orbs, eigs) = if dirac {
-            (&mut orbitals_j, &mut eigenvalues_j)
-        } else {
-            (&mut orbitals, &mut eigenvalues)
-        };
-        for _ in 0..model.polish {
-            let next = refresh(&density, orbs, eigs, false)?;
-            let change = density_change(&density, &next, &r);
-            density = polisher.mix(&density, &next);
-            if change < options.tolerance {
-                break;
-            }
-        }
-        // One last solve in the potential that will actually be reported, so the returned
-        // eigenvalues do not belong to a potential one step behind the returned one.
-        refresh(&density, orbs, eigs, true)?;
     }
 
     if dirac {
@@ -462,10 +430,7 @@ pub fn solve_model(
     }
 
     // Final potentials consistent with the converged density.
-    let (hartree, vxc, exc) = potentials(ctx, &r, &density, h, functional, relativistic)?;
-    let effective = (0..n)
-        .map(|i| nuclear[i] + hartree[i] + vxc[i])
-        .collect::<Vec<_>>();
+    let (hartree, vxc, exc) = potentials(ctx, &grid, &density, functional, relativistic)?;
     let band = if dirac {
         occupations_j
             .iter()
@@ -485,6 +450,46 @@ pub fn solve_model(
         n,
         h,
     );
+    // The atom is reported on the uniform grid of the recipe: a mapped solve is interpolated
+    // onto it (`u = phi / sqrt(r')`, renormalized there), the potential is `-Z/r` of that grid
+    // plus the interpolated Hartree and exchange-correlation potentials.
+    let on_recipe = |phi: &[f64]| -> Vec<f64> {
+        if !grid.is_mapped() {
+            return phi.to_vec();
+        }
+        let mut u = grid.to_recipe(&grid.radial_function(phi));
+        relativity::normalize(&mut u, grid.recipe());
+        u
+    };
+    let screening = if grid.is_mapped() {
+        hartree.iter().zip(&vxc).map(|(a, b)| a + b).collect()
+    } else {
+        Vec::new()
+    };
+    let density = grid.recipe_density(&density, electrons);
+    let hartree = if grid.is_mapped() {
+        spherical::hartree(ctx, grid.recipe(), &density)?
+            .as_slice()
+            .to_vec()
+    } else {
+        hartree
+    };
+    // The reported potential is the functional of the reported density, as it is on the uniform
+    // grid (a mapped solve resamples the potential it iterated with, a cubic interpolation away
+    // from it).
+    let vxc = if grid.is_mapped() {
+        let rho = density.iter().map(|d| d.max(0.)).collect::<Vec<_>>();
+        spherical::exchange_correlation(ctx, grid.recipe(), &rho, functional, relativistic)?
+            .potential
+            .as_slice()
+            .to_vec()
+    } else {
+        vxc
+    };
+    let reported = grid.recipe_nuclear_potential();
+    let effective = (0..n)
+        .map(|i| reported[i] + hartree[i] + vxc[i])
+        .collect::<Vec<_>>();
     let j_states = occupations_j
         .iter()
         .enumerate()
@@ -495,19 +500,20 @@ pub fn solve_model(
                 kappa,
                 occupation,
                 eigenvalue: eigenvalues_j[i],
-                orbital: ctx.copy_slice(&orbitals_j[i])?,
+                orbital: ctx.copy_slice(&on_recipe(&orbitals_j[i]))?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Atom {
-        r: ctx.copy_slice(&r)?,
+        r: ctx.copy_slice(grid.recipe())?,
         density: ctx.copy_slice(&density)?,
         hartree: ctx.copy_slice(&hartree)?,
         xc: ctx.copy_slice(&vxc)?,
         effective: ctx.copy_slice(&effective)?,
+        screening: ctx.copy_slice(&screening)?,
         orbitals: orbitals
             .iter()
-            .map(|u| ctx.copy_slice(u))
+            .map(|u| ctx.copy_slice(&on_recipe(u)))
             .collect::<Result<Vec<_>>>()?,
         eigenvalues,
         occupations,
@@ -517,13 +523,22 @@ pub fn solve_model(
         energy: band - correction + exc,
         converged,
         iterations,
+        tau: ctx.allocate::<f64>(0)?,
+        tau_derivative: ctx.allocate::<f64>(0)?,
+        kinetic: None,
         _memory: memory,
     })
 }
 
-const ATOM_CACHE_MAGIC: &[u8; 8] = b"MCATOM1\0";
+const ATOM_CACHE_MAGIC: &[u8; 8] = b"MCATOM2\0";
 
 impl Atom {
+    /// The potential the atom's equation was solved with at the nodes of its mapped grid, for
+    /// the all-electron solves of [`super::numerov`]; `None` when the atom has none.
+    pub fn mapped_screening(&self) -> Option<&[f64]> {
+        Some(self.screening.as_slice()).filter(|s| !s.is_empty())
+    }
+
     /// Construct an [`Atom`] from externally provided radial tables and orbital channels.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -585,6 +600,7 @@ impl Atom {
             hartree: ctx.copy_slice(hartree)?,
             xc: ctx.copy_slice(xc)?,
             effective: ctx.copy_slice(effective)?,
+            screening: ctx.allocate::<f64>(0)?,
             orbitals: orbital_bufs,
             eigenvalues,
             occupations,
@@ -594,6 +610,9 @@ impl Atom {
             energy,
             converged,
             iterations,
+            tau: ctx.allocate::<f64>(0)?,
+            tau_derivative: ctx.allocate::<f64>(0)?,
+            kinetic: None,
             _memory: memory,
         })
     }
@@ -632,6 +651,8 @@ impl Atom {
         push_slice(&mut out, self.hartree.as_slice());
         push_slice(&mut out, self.xc.as_slice());
         push_slice(&mut out, self.effective.as_slice());
+        push_u64(&mut out, self.screening.as_slice().len() as u64);
+        push_slice(&mut out, self.screening.as_slice());
 
         push_u64(&mut out, self.orbitals.len() as u64);
         for orb in &self.orbitals {
@@ -714,6 +735,11 @@ impl Atom {
         let hartree_vec = take_vec(&mut pos, n)?;
         let xc_vec = take_vec(&mut pos, n)?;
         let effective_vec = take_vec(&mut pos, n)?;
+        let screening_len = take_usize(&mut pos)?;
+        if screening_len != 0 && screening_len != n {
+            return Err(invalid("invalid screening length in atom cache"));
+        }
+        let screening_vec = take_vec(&mut pos, screening_len)?;
 
         let n_orbitals = take_usize(&mut pos)?;
         let mut orb_vecs = Vec::with_capacity(n_orbitals);
@@ -747,7 +773,7 @@ impl Atom {
             return Err(invalid("trailing bytes in atom cache payload"));
         }
 
-        let memory = ctx.reserve(product(&[n, n_orbitals + n_j + 6, 8])?)?;
+        let memory = ctx.reserve(product(&[n, n_orbitals + n_j + 7, 8])?)?;
         let orbitals = orb_vecs
             .iter()
             .map(|u| ctx.copy_slice(u))
@@ -769,6 +795,7 @@ impl Atom {
             hartree: ctx.copy_slice(&hartree_vec)?,
             xc: ctx.copy_slice(&xc_vec)?,
             effective: ctx.copy_slice(&effective_vec)?,
+            screening: ctx.copy_slice(&screening_vec)?,
             orbitals,
             eigenvalues,
             occupations,
@@ -778,6 +805,9 @@ impl Atom {
             energy,
             converged,
             iterations,
+            tau: ctx.allocate::<f64>(0)?,
+            tau_derivative: ctx.allocate::<f64>(0)?,
+            kinetic: None,
             _memory: memory,
         })
     }

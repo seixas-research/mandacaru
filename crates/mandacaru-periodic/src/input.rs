@@ -121,6 +121,10 @@ pub struct KPoint<R: Real = f64> {
     pub overlap: DMatrix<Complex<R>>,
     pub fixed: DMatrix<Complex<R>>,
     pub projections: DMatrix<Complex<R>>,
+    /// The projections on the dual projectors, `C_raw G` ([`crate::projector_carry`]): present at
+    /// float32 in a raw projector basis, where the exact sphere terms are formed from them (their
+    /// entries are as large as the electrons, the raw ones as large as `cond(V)` times that).
+    pub dual_projections: Option<DMatrix<Complex<R>>>,
     pub lowdin: DMatrix<Complex<R>>,
     pub spin_orbit: Option<DMatrix<Complex<R>>>,
 }
@@ -133,6 +137,9 @@ pub struct Crystal<R: Real = f64> {
     /// The geometry tables a force and a stress of this crystal share across calls
     /// ([`crate::response::Cache`]); dropped with the crystal.
     pub(crate) response_tables: super::response::Cache,
+    /// The exact one-center Hartree of the spheres ([`super::sphere_hartree`]), built on first
+    /// use from the setup block.
+    pub(crate) sphere: std::sync::OnceLock<std::sync::Arc<super::sphere_hartree::SphereHartree<R>>>,
     pub context: Context,
     pub grid: SpatialGrid,
     pub m: usize,
@@ -318,6 +325,7 @@ pub fn kpoint_arrays(
         overlap,
         fixed,
         projections,
+        dual_projections: None,
         lowdin,
         spin_orbit,
     })
@@ -491,6 +499,7 @@ impl CrystalComponents {
                 overlap: narrowed_matrix(point.overlap),
                 fixed: narrowed_matrix(point.fixed),
                 projections: narrowed_matrix(point.projections),
+                dual_projections: point.dual_projections.map(narrowed_matrix),
                 lowdin: narrowed_matrix(point.lowdin),
                 spin_orbit: point.spin_orbit.map(narrowed_matrix),
             });
@@ -724,6 +733,7 @@ impl<R: Real> Crystal<R> {
         let mut crystal = Self {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
+            sphere: std::sync::OnceLock::new(),
             context: ctx.clone(),
             grid: c.grid,
             m: c.m,
@@ -795,7 +805,7 @@ impl<R: Real> Crystal<R> {
     /// Widening to `f64` is exact; narrowing to `f32` rounds each value once, as the setup does
     /// ([`CrystalComponents::narrowed`]). The converted crystal keeps this crystal's share of the
     /// k-points, so a rank's crystal converts to the rank's crystal.
-    pub fn converted<S: Real>(&self) -> Result<Crystal<S>> {
+    pub fn converted<S: crate::real::PeriodicReal>(&self) -> Result<Crystal<S>> {
         let ctx = &self.context;
         let real = |values: &Buffer<R>| -> Result<Buffer<S>> {
             let mut out = ctx.allocate::<S>(values.as_slice().len())?;
@@ -824,6 +834,7 @@ impl<R: Real> Crystal<R> {
                 overlap: matrix(&point.overlap),
                 fixed: matrix(&point.fixed),
                 projections: matrix(&point.projections),
+                dual_projections: point.dual_projections.as_ref().map(matrix),
                 lowdin: matrix(&point.lowdin),
                 spin_orbit: point.spin_orbit.as_ref().map(matrix),
             });
@@ -843,9 +854,10 @@ impl<R: Real> Crystal<R> {
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let one = |value: R| S::constant(value.report());
-        Ok(Crystal {
+        let mut converted = Crystal {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
+            sphere: std::sync::OnceLock::new(),
             context: ctx.clone(),
             grid: self.grid.clone(),
             m: self.m,
@@ -896,7 +908,11 @@ impl<R: Real> Crystal<R> {
             share: self.share.clone(),
             source,
             _memory: memory,
-        })
+        };
+        // A float32 crystal in a raw projector basis that was not set up here (a snapshot, a
+        // float64 crystal converted) gets its dual projections from its own float32 data.
+        super::projector_carry::attach(&mut converted)?;
+        Ok(converted)
     }
 }
 
@@ -1267,6 +1283,7 @@ impl Crystal {
         let mut result = Self {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
+            sphere: std::sync::OnceLock::new(),
             context: ctx.clone(),
             grid,
             m,
@@ -1559,6 +1576,7 @@ impl KPoint {
             overlap: S::from_geometry(self.overlap),
             fixed: S::from_geometry(self.fixed),
             projections: S::from_geometry(self.projections),
+            dual_projections: self.dual_projections.map(S::from_geometry),
             lowdin: S::from_geometry(self.lowdin),
             spin_orbit: self.spin_orbit.map(S::from_geometry),
         }
@@ -1578,6 +1596,7 @@ impl KPoint {
             overlap: DMatrix::zeros(0, 0),
             fixed: DMatrix::zeros(0, 0),
             projections: DMatrix::zeros(0, 0),
+            dual_projections: None,
             lowdin: DMatrix::zeros(0, 0),
             spin_orbit: None,
         })

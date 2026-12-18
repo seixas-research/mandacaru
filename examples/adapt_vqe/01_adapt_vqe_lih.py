@@ -9,7 +9,6 @@ atoms.calc = Mandacaru(method="adapt-vqe",
                        grid_spacing=0.15,
                        pool="qeb",
                        convergence={"gradient": 1e-3})
-                    #    txt="lih.txt")
 
 energy = atoms.get_potential_energy()
 result = atoms.calc.result
