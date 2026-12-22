@@ -9,13 +9,18 @@ use super::{
     hubbard_response::{
         detect_column_sources, hubbard_response_with_spec_and_symmetry, ResponseResult,
     },
-    invalid, Crystal, Options as ScfOptions, PeriodicResult,
+    invalid,
+    real::PeriodicReal,
+    solver::Solvable,
+    Crystal, Options as ScfOptions, PeriodicResult,
 };
+use mandacaru_math::archive::Scalar;
 use mandacaru_math::Result;
 use mandacaru_models::{
     hubbard::Form, hubbard_response::Fit, hubbard_response::Kernel,
     hubbard_response::Options as ResponseOptions,
 };
+use num_complex::Complex;
 
 /// Controls for the outer self-consistent linear-response loop.
 #[derive(Clone, Debug)]
@@ -48,7 +53,7 @@ impl Default for Options {
 }
 
 /// Output of the outer self-consistent linear-response loop.
-pub struct SelfConsistentResponse {
+pub struct SelfConsistentResponse<R: PeriodicReal = f64> {
     pub iterations: usize,
     pub converged: bool,
     /// Per-element `(symbol, U_Ha, J_Ha)` at termination.
@@ -57,16 +62,19 @@ pub struct SelfConsistentResponse {
     pub history: Vec<Vec<(String, f64, f64)>>,
     pub final_hubbard: Spec,
     pub response: ResponseResult,
-    pub state: PeriodicResult,
+    pub state: PeriodicResult<R>,
 }
 
 /// Runs the outer damped self-consistent linear-response loop, returning updated
 /// Hubbard shell parameters with `U_source = "lr-scf"`.
-pub fn converge_hubbard_u(
-    crystal: &Crystal,
-    initial_state: &PeriodicResult,
+pub fn converge_hubbard_u<R: Solvable>(
+    crystal: &Crystal<R>,
+    initial_state: &PeriodicResult<R>,
     options: &Options,
-) -> Result<SelfConsistentResponse> {
+) -> Result<SelfConsistentResponse<R>>
+where
+    Complex<R>: Scalar,
+{
     if options.max_iterations == 0
         || !options.tolerance.is_finite()
         || options.tolerance <= 0.
@@ -83,7 +91,7 @@ pub fn converge_hubbard_u(
         )
     })?;
     let n_shells = spec.shells.len();
-    let mut owned_state: Option<PeriodicResult> = None;
+    let mut owned_state: Option<PeriodicResult<R>> = None;
     let fit = if options.alphas.len() >= 2 {
         Fit::Richardson
     } else {

@@ -4,9 +4,8 @@
 //! values. Needs `MANDACARU_PAW_PATH`.
 use crate::berry_support::*;
 use mandacaru_math::Result;
-use mandacaru_periodic::{
-    berry::curvature, berry::polarization, berry::strings, berry::Bands, with_sampler,
-};
+use mandacaru_periodic::real::PeriodicReal;
+use mandacaru_periodic::{berry::curvature, berry::polarization, berry::strings, berry::Bands};
 
 /// The quantities of LiH on `size`, from the sampler in the precision of the solved crystal.
 struct Measured {
@@ -17,18 +16,30 @@ struct Measured {
     connection: Vec<Vec<f64>>,
 }
 
-fn measure(solved: &Solved) -> Measured {
+fn measure<R: PeriodicReal>(solved: &Solved<R>) -> Measured
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     let run = || -> Result<Measured> {
         let (crystal, state, setup) = (&*solved.crystal, &*solved.state, &*solved.setup);
-        let p = with_sampler!(crystal, state, setup, |sampler| {
-            polarization::polarization(&sampler, [3, 2, 2])
-        })?;
-        let plane = with_sampler!(crystal, state, setup, |sampler| {
-            curvature::berry_curvature(&sampler, 2, [3, 3], 0., Bands::Occupied)
-        })?;
-        let set = with_sampler!(crystal, state, setup, |sampler| {
-            strings::berry_phase(&sampler, 0, [4, 2, 2], Bands::Occupied)
-        })?;
+        let p = {
+            let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(crystal, state, setup)?;
+            {
+                polarization::polarization(&sampler, [3, 2, 2])
+            }
+        }?;
+        let plane = {
+            let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(crystal, state, setup)?;
+            {
+                curvature::berry_curvature(&sampler, 2, [3, 3], 0., Bands::Occupied)
+            }
+        }?;
+        let set = {
+            let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(crystal, state, setup)?;
+            {
+                strings::berry_phase(&sampler, 0, [4, 2, 2], Bands::Occupied)
+            }
+        }?;
         Ok(Measured {
             phases: p.phases.clone(),
             fractional: p.fractional,
@@ -59,8 +70,8 @@ const CONNECTION: f64 = 1e-5;
 #[test]
 fn the_float32_berry_quantities_follow_the_float64_ones_with_their_measured_differences() {
     let cell = lih("lda-sr");
-    let narrow = solve_in_precision(&cell, "float32");
-    let wide = solve_in_precision(&cell, "float64");
+    let narrow = solve_in_precision_f32(&cell);
+    let wide = solve(&cell);
     let (a, b) = (measure(&narrow), measure(&wide));
     let phase = a
         .phases

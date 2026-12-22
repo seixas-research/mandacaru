@@ -6,6 +6,8 @@ use crate::berry_support::*;
 use mandacaru_periodic::{wannier::setup::Wannier, wannier::Options};
 use serde_json::json;
 
+/// The localization in the scalar of the crystal's precision: a float32 crystal and its result are
+/// narrowed once and localized as `Wannier<f32>`.
 fn localize(solved: &Solved, request: serde_json::Value) -> Wannier {
     Wannier::build(
         solved.crystal.clone(),
@@ -17,11 +19,22 @@ fn localize(solved: &Solved, request: serde_json::Value) -> Wannier {
     .unwrap()
 }
 
-fn worst(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+fn localize_narrow(solved: &Solved<f32>, request: serde_json::Value) -> Wannier<f32> {
+    Wannier::build(
+        solved.crystal.clone(),
+        solved.state.clone(),
+        solved.setup.clone(),
+        &request.to_string(),
+        &Options::default(),
+    )
+    .unwrap()
+}
+
+fn worst(a: &[[f32; 3]], b: &[[f64; 3]]) -> f64 {
     a.iter()
         .flatten()
         .zip(b.iter().flatten())
-        .fold(0., |m, (x, y)| f64::max(m, (x - y).abs()))
+        .fold(0., |m, (x, y)| f64::max(m, (f64::from(*x) - y).abs()))
 }
 
 /// The most the float32 localization of the H2 chain differs from the float64 one, measured at
@@ -34,13 +47,16 @@ const OBJECTIVE: f64 = 1e-5;
 #[test]
 fn the_float32_spread_localization_follows_the_float64_one_with_its_measured_differences() {
     let cell = h2_chain("lda-sr", "lda");
-    let narrow = solve_in_precision(&cell, "float32");
-    let wide = solve_in_precision(&cell, "float64");
+    let narrow = solve_in_precision_f32(&cell);
+    let wide = solve(&cell);
     let request = json!({"size": [4, 2, 2], "trials": [{"center": [3.0, 4., 4.], "orbital": "s"}]});
-    let (a, b) = (localize(&narrow, request.clone()), localize(&wide, request));
+    let (a, b) = (
+        localize_narrow(&narrow, request.clone()),
+        localize(&wide, request),
+    );
     let (a, b) = (&a.channels[0].localized, &b.channels[0].localized);
     let centers = worst(a.spread.centers.as_slice(), b.spread.centers.as_slice());
-    let total = (a.spread.total() - b.spread.total()).abs();
+    let total = (f64::from(a.spread.total()) - b.spread.total()).abs();
     println!(
         "Wannier float32 against float64 on the H2 chain: center {centers:.3e} Bohr, spread \
          {total:.3e} Bohr^2 (float64 {:.6}), converged {} (float64 {}), steps {} (float64 {})",
@@ -58,8 +74,8 @@ fn the_float32_spread_localization_follows_the_float64_one_with_its_measured_dif
 #[test]
 fn the_float32_pipek_mezey_localization_follows_the_float64_one() {
     let cell = h2_chain("lda-sr", "lda");
-    let narrow = solve_in_precision(&cell, "float32");
-    let wide = solve_in_precision(&cell, "float64");
+    let narrow = solve_in_precision_f32(&cell);
+    let wide = solve(&cell);
     let request = json!({
         "size": [4, 2, 2],
         "trials": [
@@ -68,9 +84,12 @@ fn the_float32_pipek_mezey_localization_follows_the_float64_one() {
         ],
         "localization": "populations", "populations": "mulliken", "exponent": 2
     });
-    let (a, b) = (localize(&narrow, request.clone()), localize(&wide, request));
+    let (a, b) = (
+        localize_narrow(&narrow, request.clone()),
+        localize(&wide, request),
+    );
     let (a, b) = (&a.channels[0].localized, &b.channels[0].localized);
-    let objective = (a.objective - b.objective).abs();
+    let objective = (f64::from(a.objective) - b.objective).abs();
     println!(
         "Pipek-Mezey float32 against float64 on the H2 chain: objective {objective:.3e} \
          (float64 {:.6}), converged {} (float64 {})",

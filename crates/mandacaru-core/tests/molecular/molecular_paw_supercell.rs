@@ -961,18 +961,27 @@ fn kohn_sham_supercell_reference_force_and_model() {
     assert_eq!(model.m, integrals.m());
     assert!(solved.energy <= ks.reference_energy + integrals.nuclear + 1e-10);
 
-    // Frozen HSE06 hybrid supercell force (§1).
-    let hse = integrals
+    // The HSE06 hybrid supercell has its analytic force too (its derivative is
+    // `hse06_paw_supercell_force_and_stress_match_finite_difference`): H2 squeezed to 1.0 Bohr
+    // is pushed apart, atom 0 toward -x and atom 1 toward +x with equal and opposite forces.
+    let mut squeezed = hydrogen_chain_cell();
+    squeezed.atoms[1].1[0] = squeezed.atoms[0].1[0] + 1.0 / 5.6;
+    let squeezed_setup = Arc::new(cells_of(&ctx, "pbe-sr", false, &squeezed, 1, [0.; 3]));
+    let squeezed_integrals =
+        MolecularIntegrals::paw_supercell(&ctx, squeezed_setup, mesh, None).unwrap();
+    let hse = squeezed_integrals
         .kohn_sham("hse06", [n / 2, n / 2], false, &options)
         .unwrap();
-    let err = integrals
+    let hse_force = squeezed_integrals
         .gradient(&hse)
-        .err()
-        .expect("hse06 supercell force is frozen");
-    assert!(
-        matches!(err, mandacaru_math::Error::Unsupported(_)),
-        "{err}"
-    );
+        .expect("the hse06 supercell force is analytic");
+    // `total` is the energy gradient: a restoring force is a negative gradient on the atom whose
+    // neighbor lies at +x being pushed to -x, i.e. a positive gradient there.
+    let g = hse_force.total.as_slice();
+    assert!(g[0] > 0.05 && g[3] < -0.05, "gradient {:?}", &g[..6]);
+    // The two forces are equal and opposite up to the grid's egg box (2.4e-5 here, a 3e-4 share).
+    let drift = (0..3).map(|x| (g[x] + g[3 + x]).abs()).fold(0f64, f64::max);
+    assert!(drift < 1e-3 * g[0].abs(), "hse06 net force {drift:e}");
 
     // Deliberate §4 refusal: a metal (degenerate Fermi level) on the PAW supercell.
     let metal_cell = paw_supercell_support::Primitive {

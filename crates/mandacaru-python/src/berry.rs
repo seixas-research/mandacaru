@@ -1,6 +1,6 @@
 //! Berry-phase bindings of a converged crystal: owned arrays out, Python detached for the work.
 //! No numerics here; `mandacaru_periodic::berry` computes every value (atomic units).
-use super::{array, error, periodic::PyPeriodicResult};
+use super::{array, error, periodic::PyPeriodicResult, periodic_held::with_solved};
 use mandacaru_math::{units::from_user, units::Quantity};
 use mandacaru_periodic::{
     berry::curvature, berry::flow, berry::hall, berry::parity, berry::perturbation,
@@ -20,12 +20,14 @@ pub(crate) fn berry_phase<'py>(
     range: Option<(usize, usize)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let set = py
         .detach(|| {
-            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+            with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                 strings::berry_phase(&sampler, direction, size, bands(range))
-            })
+            }
+ })
         })
         .map_err(error)?;
     let [t0, t1] = mandacaru_periodic::berry::transverse_axes(direction).map_err(error)?;
@@ -84,11 +86,12 @@ pub(crate) fn berry_curvature<'py>(
     range: Option<(usize, usize)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let [a, b] = mandacaru_periodic::berry::plane_axes(normal).map_err(error)?;
     let plane = py
         .detach(|| {
-            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+            with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                 curvature::berry_curvature(
                     &sampler,
                     normal,
@@ -96,7 +99,8 @@ pub(crate) fn berry_curvature<'py>(
                     offset,
                     bands(range),
                 )
-            })
+            }
+ })
         })
         .map_err(error)?;
     let [na, nb] = plane.size;
@@ -145,12 +149,14 @@ pub(crate) fn polarization<'py>(
     size: [usize; 3],
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let p = py
         .detach(|| {
-            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+            with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                 polarization::polarization(&sampler, size)
-            })
+            }
+ })
         })
         .map_err(error)?;
     let out = PyDict::new(py);
@@ -193,12 +199,14 @@ pub(crate) fn anomalous_hall<'py>(
     size: [usize; 3],
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let h = py
         .detach(|| {
-            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+            with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                 hall::anomalous_hall(&sampler, size)
-            })
+            }
+ })
         })
         .map_err(error)?;
     hall_dict(py, &h, "direct")
@@ -311,12 +319,14 @@ pub(crate) fn wannier_flow<'py>(
     range: Option<(usize, usize)>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let plane = py
         .detach(|| {
-            mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+            with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                 flow::plane_flow(&sampler, normal, direction, size, offset, bands(range))
-            })
+            }
+ })
         })
         .map_err(error)?;
     flow_dict(py, &plane)
@@ -329,7 +339,6 @@ pub(crate) fn z2_invariant<'py>(
     method: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
-    let (crystal, state) = (&*result.crystal, &*result.inner);
     let out = PyDict::new(py);
     out.set_item("size", size.to_vec())?;
     out.set_item("method", method)?;
@@ -337,9 +346,12 @@ pub(crate) fn z2_invariant<'py>(
         "flow" => {
             let found = py
                 .detach(|| {
-                    mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                    with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                         flow::indices(&sampler, size)
-                    })
+                    }
+ })
                 })
                 .map_err(error)?;
             out.set_item("strong", found.strong)?;
@@ -359,9 +371,12 @@ pub(crate) fn z2_invariant<'py>(
         "parity" => {
             let found = py
                 .detach(|| {
-                    mandacaru_periodic::with_sampler!(crystal, state, &setup, |sampler| {
+                    with_solved!(&result.inner, (R, crystal, state) => {
+ let sampler = mandacaru_periodic::bloch_mesh::Sampler::new(&**crystal, &**state, &setup)?;
+ {
                         parity::parity(&sampler)
-                    })
+                    }
+ })
                 })
                 .map_err(error)?;
             out.set_item("strong", found.strong)?;
@@ -490,10 +505,11 @@ pub(crate) fn born_charges<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
     let delta = from_user(displacement, Quantity::Length, atomic_units);
-    let (ctx, crystal, state) = (&result.crystal.context, &*result.crystal, &*result.inner);
     let z = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
+            with_solved!(&result.inner, (R, crystal, state) => {
+            let ctx = &crystal.context;
+            let sampler = Sampler::new(&**crystal, &**state, &setup)?;
             let perturber = perturbation::SetupPerturber { setup: &setup };
             perturbation::born_effective_charges(
                 ctx,
@@ -504,6 +520,7 @@ pub(crate) fn born_charges<'py>(
                 richardson,
                 impose_rule,
             )
+            })
         })
         .map_err(error)?;
     born_charges_dict(py, &z)
@@ -524,10 +541,11 @@ pub(crate) fn piezoelectric<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let setup = result.resolve_setup(py)?;
     let disp_bohr = from_user(displacement, Quantity::Length, atomic_units);
-    let (ctx, crystal, state) = (&result.crystal.context, &*result.crystal, &*result.inner);
     let p = py
         .detach(|| {
-            let sampler = Sampler::new(crystal, state, &setup)?;
+            with_solved!(&result.inner, (R, crystal, state) => {
+            let ctx = &crystal.context;
+            let sampler = Sampler::new(&**crystal, &**state, &setup)?;
             let perturber = perturbation::SetupPerturber { setup: &setup };
             perturbation::piezoelectric_tensor(
                 ctx,
@@ -542,6 +560,7 @@ pub(crate) fn piezoelectric<'py>(
                 true,
                 dispersion_xc.as_deref(),
             )
+            })
         })
         .map_err(error)?;
     let out = PyDict::new(py);

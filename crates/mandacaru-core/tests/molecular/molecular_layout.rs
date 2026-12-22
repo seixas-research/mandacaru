@@ -260,7 +260,6 @@ fn chain(
         &format!(r#"{{"name":"HAO","virtual_orbitals":{virtual_orbitals}}}"#),
         "spectral",
         tolerance,
-        Default::default(),
     )
     .unwrap();
     println!(
@@ -752,7 +751,6 @@ fn the_one_body_matrices_are_bitwise_the_same_when_the_budget_cuts_the_lanes() {
             r#"{"name":"HAO","virtual_orbitals":2}"#,
             "spectral",
             None,
-            Default::default(),
         )?;
         Ok(one_body_items(&integrals))
     };

@@ -6,7 +6,7 @@ use mandacaru_math::{
     linalg::eigen,
     product, raised_tolerance, running_sum,
     storage::{MatrixSource, Precision},
-    Buffer, Real, Result, C64,
+    Buffer, Result, C64,
 };
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
@@ -14,53 +14,64 @@ pub struct Projection {
     pub weights: Buffer<f64>,
     pub hamiltonians: Buffer<C64>,
 }
+
 /// The Gaussian-broadened density of states of the converged bands on `axis` (Hartree), one
 /// column, or with `projected` one per band (the weight of the band's orthogonalized orbitals,
 /// streamed one `k`-point at a time: the result need not carry a dense (spin,k,basis,band)
-/// probability tensor). A float32 crystal is read in float32: narrowed once, exactly. Values come
-/// back as the `f64` of the interface.
-pub fn density_of_states(
-    c: &Crystal,
-    result: &PeriodicResult,
+/// probability tensor). It is calculated in the scalar of the crystal; the axis and the width
+/// are rounded once into it and the values come back as the `f64` of the interface.
+pub fn density_of_states<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     axis: &[f64],
     width: f64,
     projected: bool,
-) -> Result<Buffer<f64>> {
-    density_of_states_with_eigenvalues(c, result, &result.eigenvalues, axis, width, projected)
+) -> Result<Buffer<f64>>
+where
+    Complex<R>: Scalar,
+{
+    density_reported(c, result, &result.eigenvalues, axis, width, projected)
 }
 
-/// [`density_of_states`] with caller-supplied eigenvalues (e.g. $G_0W_0$ quasiparticle energies).
-pub fn density_of_states_with_eigenvalues(
-    c: &Crystal,
-    result: &PeriodicResult,
+/// [`density_of_states`] with caller-supplied eigenvalues (e.g. $G_0W_0$ quasiparticle energies,
+/// rounded once into the scalar of the crystal).
+pub fn density_of_states_with_eigenvalues<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     eigenvalues: &[Vec<f64>],
     axis: &[f64],
     width: f64,
     projected: bool,
-) -> Result<Buffer<f64>> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        let eig32: Vec<Vec<f32>> = eigenvalues
-            .iter()
-            .map(|row| row.iter().map(|&x| f32::constant(x)).collect())
-            .collect();
-        let axis: Vec<f32> = axis.iter().map(|x| f32::constant(*x)).collect();
-        let out = density_in(
-            &narrow,
-            &state,
-            &eig32,
-            &axis,
-            f32::constant(width),
-            projected,
-        )?;
-        let mut wide = c.context.allocate::<f64>(out.as_slice().len())?;
-        for (to, from) in wide.as_mut_slice().iter_mut().zip(out.as_slice()) {
-            *to = from.report();
-        }
-        return Ok(wide);
+) -> Result<Buffer<f64>>
+where
+    Complex<R>: Scalar,
+{
+    let rounded: Vec<Vec<R>> = eigenvalues
+        .iter()
+        .map(|row| row.iter().map(|&x| R::constant(x)).collect())
+        .collect();
+    density_reported(c, result, &rounded, axis, width, projected)
+}
+
+/// The density of states in the scalar of the crystal, reported as `f64`.
+fn density_reported<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    eigenvalues: &[Vec<R>],
+    axis: &[f64],
+    width: f64,
+    projected: bool,
+) -> Result<Buffer<f64>>
+where
+    Complex<R>: Scalar,
+{
+    let axis: Vec<R> = axis.iter().map(|&x| R::constant(x)).collect();
+    let out = density_in(c, result, eigenvalues, &axis, R::constant(width), projected)?;
+    let mut wide = c.context.allocate::<f64>(out.as_slice().len())?;
+    for (to, from) in wide.as_mut_slice().iter_mut().zip(out.as_slice()) {
+        *to = from.report();
     }
-    density_in(c, result, eigenvalues, axis, width, projected)
+    Ok(wide)
 }
 
 /// [`density_of_states`] in the scalar `R` of the crystal.
@@ -142,25 +153,11 @@ where
     }
     Ok(out)
 }
+
 /// The weight of every band on the span of the trial functions `trials` (row-major `bands x
 /// targets`) and the Hamiltonian in that span, per spin and k-point. A float32 crystal is read in
 /// float32: narrowed once, exactly. Values come back as the `f64` of the interface.
-pub fn projectability(
-    c: &Crystal,
-    result: &PeriodicResult,
-    trials: &[C64],
-    targets: usize,
-) -> Result<Projection> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        return projection_in(&narrow, &state, trials, targets);
-    }
-    projection_in(c, result, trials, targets)
-}
-
-/// [`projectability`] in the scalar `R` of the crystal; the trial functions are rounded once.
-fn projection_in<R: PeriodicReal>(
+pub fn projectability<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     trials: &[C64],
@@ -301,12 +298,15 @@ fn holds_the_points_of<R: PeriodicReal>(
 /// for bit) with the same crystal and setup, within the context's budget (see the private `kept_bands` module); a list that is the crystal's own
 /// is diagonalized from its points, which the SCF formed in that same call, so no matrix is formed.
 /// What comes back is what forming the list afresh gives, to the bit.
-pub fn bands_at(
-    c: &Crystal,
+pub fn bands_at<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &super::setup::PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     fractional_k: &[[f64; 3]],
-) -> Result<OffMeshBands> {
+) -> Result<OffMeshBands>
+where
+    Complex<R>: Scalar,
+{
     let ctx = &c.context;
     let n_k = fractional_k.len();
     if n_k == 0 {
@@ -321,14 +321,7 @@ pub fn bands_at(
     if let Some(bands) = read {
         return Ok(bands);
     }
-    let bands = if c.precision == Precision::Float32 {
-        // A float32 crystal is read in float32: narrowed once, exactly (it holds float32 values).
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(ctx)?;
-        bands_formed(&narrow, setup, &state, fractional_k)?
-    } else {
-        bands_formed(c, setup, result, fractional_k)?
-    };
+    let bands = bands_formed(c, setup, result, fractional_k)?;
     let _clock = ctx.stage("bands kept store");
     result.kept_bands.keep(ctx, owner, fractional_k, &bands)?;
     Ok(bands)
@@ -347,41 +340,19 @@ where
 {
     let ctx = &c.context;
     if holds_the_points_of(c, result, fractional_k)? {
-        return bands_of_points_in(c, result, &c.points);
+        return bands_of_points(c, result, &c.points);
     }
     let weights = vec![1.0 / fractional_k.len() as f64; fractional_k.len()];
     let points = {
         let _clock = ctx.stage("bands matrices");
-        setup
-            .matrices_at(ctx, fractional_k, &weights)?
-            .into_iter()
-            .map(|point| point.in_scalar::<R>())
-            .collect::<Vec<_>>()
+        setup.matrices_at::<R>(ctx, fractional_k, &weights)?
     };
-    bands_of_points_in(c, result, &points)
+    bands_of_points(c, result, &points)
 }
 
 /// [`bands_at`] at k-points whose matrices are already assembled (`points`, in that order). A
 /// float32 crystal is read in float32: crystal, result and points are narrowed once, exactly.
-pub fn bands_of_points(
-    c: &Crystal,
-    result: &PeriodicResult,
-    points: Vec<super::KPoint>,
-) -> Result<OffMeshBands> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        let points: Vec<_> = points
-            .into_iter()
-            .map(|point| point.in_scalar::<f32>())
-            .collect();
-        return bands_of_points_in(&narrow, &state, &points);
-    }
-    bands_of_points_in(c, result, &points)
-}
-
-/// [`bands_of_points`] in the scalar `R` of the crystal.
-fn bands_of_points_in<R: PeriodicReal>(
+pub fn bands_of_points<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     points: &[super::KPoint<R>],
@@ -519,41 +490,7 @@ fn hirshfeld_proatomic<R: PeriodicReal>(
 /// Partition periodic crystal smooth electron density plus PAW on-site augmentation charges into
 /// atomic partial charges (`"bader"`, `"hirshfeld"`, or `"voronoi"`). A float32 crystal is read
 /// in float32: narrowed once, exactly. The charges come back as the `f64` of the interface.
-pub fn partial_charges(
-    c: &Crystal,
-    result: &PeriodicResult,
-    method: &str,
-    numbers: &[u8],
-    positions: Option<&[[f64; 3]]>,
-    valence_charges: Option<&[f64]>,
-    interpolate: bool,
-) -> Result<mandacaru_math::partial_charges::PartialCharges> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        return charges_in(
-            &narrow,
-            &state,
-            method,
-            numbers,
-            positions,
-            valence_charges,
-            interpolate,
-        );
-    }
-    charges_in(
-        c,
-        result,
-        method,
-        numbers,
-        positions,
-        valence_charges,
-        interpolate,
-    )
-}
-
-/// [`partial_charges`] in the scalar `R` of the crystal.
-fn charges_in<R: PeriodicReal>(
+pub fn partial_charges<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     method: &str,
@@ -700,7 +637,7 @@ where
         interpolate,
     )?;
     if c.spins == 2 || c.spinor {
-        if let Ok(mag) = moments_in(c, result, numbers, positions, valence_charges) {
+        if let Ok(mag) = magnetic_moments(c, result, numbers, positions, valence_charges) {
             out.magnetic_moments = Some(mag);
         }
     }
@@ -709,23 +646,7 @@ where
 
 /// Compute Hirshfeld effective-to-free atomic volume ratios $V_i^{\text{AIM}} / V_i^{\text{free}}$
 /// from the converged periodic crystal smooth electron density.
-pub fn hirshfeld_volume_ratios(
-    c: &Crystal,
-    result: &PeriodicResult,
-    numbers: &[u8],
-    positions: Option<&[[f64; 3]]>,
-    valence_charges: Option<&[f64]>,
-) -> Result<Vec<f64>> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        return ratios_in(&narrow, &state, numbers, positions, valence_charges);
-    }
-    ratios_in(c, result, numbers, positions, valence_charges)
-}
-
-/// [`hirshfeld_volume_ratios`] in the scalar `R` of the crystal.
-fn ratios_in<R: PeriodicReal>(
+pub fn hirshfeld_volume_ratios<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     numbers: &[u8],
@@ -748,23 +669,7 @@ fn ratios_in<R: PeriodicReal>(
 
 /// Compute `MBD-NL` [`mandacaru_models::mbd::AimParameters`] from the converged periodic electron
 /// density via VV polarizability partitioning and jellium cutoff (`Hermann2020`).
-pub fn mbd_nl_aim_parameters(
-    c: &Crystal,
-    result: &PeriodicResult,
-    numbers: &[u8],
-    positions: Option<&[[f64; 3]]>,
-    valence_charges: Option<&[f64]>,
-    n_freq: usize,
-) -> Result<mandacaru_models::mbd::AimParameters> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        return mbd_nl_aim_in(&narrow, &state, numbers, positions, valence_charges, n_freq);
-    }
-    mbd_nl_aim_in(c, result, numbers, positions, valence_charges, n_freq)
-}
-
-fn mbd_nl_aim_in<R: PeriodicReal>(
+pub fn mbd_nl_aim_parameters<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     numbers: &[u8],
@@ -817,7 +722,7 @@ fn periodic_spin_augmentation<R: PeriodicReal>(
     }
     let mut projected = DMatrix::<Complex<R>>::zeros(p, p);
     for (point, d) in c.points.iter().zip(matrices) {
-        let pd = &point.projections * d * point.projections.adjoint();
+        let pd = point.projections.adjoint() * d * &point.projections;
         projected += pd * Complex::new(point.weight, R::ZERO);
     }
     let mut raw = vec![Complex::new(R::ZERO, R::ZERO); c.channels];
@@ -845,23 +750,7 @@ fn periodic_spin_augmentation<R: PeriodicReal>(
 
 /// Per-atom magnetic moments (in Bohr magnetons) of a periodic crystal from Hirshfeld partitioning
 /// of the spin density plus PAW on-site spin augmentation.
-pub fn magnetic_moments(
-    c: &Crystal,
-    result: &PeriodicResult,
-    numbers: &[u8],
-    positions: Option<&[[f64; 3]]>,
-    valence_charges: Option<&[f64]>,
-) -> Result<Vec<f64>> {
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        return moments_in(&narrow, &state, numbers, positions, valence_charges);
-    }
-    moments_in(c, result, numbers, positions, valence_charges)
-}
-
-/// [`magnetic_moments`] in the scalar `R` of the crystal.
-fn moments_in<R: PeriodicReal>(
+pub fn magnetic_moments<R: PeriodicReal>(
     c: &Crystal<R>,
     result: &PeriodicResult<R>,
     numbers: &[u8],

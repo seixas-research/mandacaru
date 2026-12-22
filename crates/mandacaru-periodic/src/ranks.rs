@@ -22,7 +22,9 @@
 //! single-process one at any rank count.
 use crate::{response::Response, solver::Iteration, Crystal, Options, PeriodicResult};
 use mandacaru_communications::Ranks;
-use mandacaru_math::{Error, Result, C64};
+use crate::real::PeriodicReal;
+use mandacaru_math::{Error, Result};
+use num_complex::Complex;
 use std::ops::Range;
 
 /// The crystal one rank of a group built ([`crate::setup::PeriodicSetup::build_on`]): the matrices
@@ -33,16 +35,16 @@ use std::ops::Range;
 /// a share and compute another crystal without a symptom: the three things that run on a share are
 /// its methods and [`Response::breakdown_on`] and [`Response::stress_on`]. A group of one rank
 /// holds every point and [`Distributed::into_whole`] gives the ordinary crystal back.
-pub struct Distributed {
-    crystal: Crystal,
+pub struct Distributed<R: PeriodicReal = f64> {
+    crystal: Crystal<R>,
 }
 
-impl Distributed {
-    pub(crate) fn new(crystal: Crystal) -> Self {
+impl<R: PeriodicReal> Distributed<R> {
+    pub(crate) fn new(crystal: Crystal<R>) -> Self {
         Self { crystal }
     }
 
-    pub(crate) fn crystal(&self) -> &Crystal {
+    pub(crate) fn crystal(&self) -> &Crystal<R> {
         &self.crystal
     }
 
@@ -62,13 +64,46 @@ impl Distributed {
         })
     }
 
+    /// The force and stress engine of this crystal, to be run with
+    /// [`Response::breakdown_on`] and [`Response::stress_on`].
+    pub fn response(&self) -> Result<Response<R>>
+    where
+        Complex<R>: mandacaru_math::archive::Scalar,
+    {
+        Response::new(&self.crystal)
+    }
+
+    /// What every rank holds alike of the crystal: its functional, precision, spin channels, the
+    /// k-points with their weights and the grid. Only this description is read from it: the
+    /// matrices of the points of other ranks are placeholders, so no routine that visits every
+    /// point may run on it (an interface that views the numbers of the run reads the description,
+    /// never calls the analyses).
+    pub fn replicated(&self) -> &Crystal<R> {
+        &self.crystal
+    }
+
+    /// The ordinary crystal of a group of one rank, which holds every k-point. A rank of a larger
+    /// group raises: its crystal has no matrices for the other ranks' points, so a routine that
+    /// visits every point would calculate another crystal without any other symptom.
+    pub fn into_whole(self) -> Result<Crystal<R>> {
+        self.crystal
+            .require_whole("a routine that visits every k-point")?;
+        Ok(self.crystal)
+    }
+}
+
+#[allow(private_bounds)]
+impl<R: crate::solver::scalar::Scf> Distributed<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The self-consistent state of the crystal on the group `ranks` it was built on: every rank
     /// holds the result of one process for everything that is replicated (the energies, the
     /// eigenvalues and occupations of every point, the density, the potentials, the moments),
     /// bit for bit (see [`Crystal::solve`]), and the bands of its own points only. Several ranks
     /// run scalar, semilocal crystals with no DFT+U, shifts or exchange; any other raises, as
     /// does a group other than the one the crystal was built on.
-    pub fn solve_on(&self, ranks: Ranks<'_>, options: &Options) -> Result<SharedState> {
+    pub fn solve_on(&self, ranks: Ranks<'_>, options: &Options) -> Result<SharedState<R>> {
         self.crystal.solve_on(ranks, options).map(SharedState::new)
     }
 
@@ -81,34 +116,10 @@ impl Distributed {
         ranks: Ranks<'_>,
         options: &Options,
         schedule: &mandacaru_math::checkpoint::Schedule,
-    ) -> Result<SharedState> {
+    ) -> Result<SharedState<R>> {
         self.crystal
             .solve_checkpointed_on(ranks, options, schedule)
             .map(SharedState::new)
-    }
-
-    /// The force and stress engine of this crystal, to be run with
-    /// [`Response::breakdown_on`] and [`Response::stress_on`].
-    pub fn response(&self) -> Result<Response> {
-        Response::new(&self.crystal)
-    }
-
-    /// What every rank holds alike of the crystal: its functional, precision, spin channels, the
-    /// k-points with their weights and the grid. Only this description is read from it: the
-    /// matrices of the points of other ranks are placeholders, so no routine that visits every
-    /// point may run on it (an interface that views the numbers of the run reads the description,
-    /// never calls the analyses).
-    pub fn replicated(&self) -> &Crystal {
-        &self.crystal
-    }
-
-    /// The ordinary crystal of a group of one rank, which holds every k-point. A rank of a larger
-    /// group raises: its crystal has no matrices for the other ranks' points, so a routine that
-    /// visits every point would calculate another crystal without any other symptom.
-    pub fn into_whole(self) -> Result<Crystal> {
-        self.crystal
-            .require_whole("a routine that visits every k-point")?;
-        Ok(self.crystal)
     }
 }
 
@@ -118,18 +129,18 @@ impl Distributed {
 /// [`PeriodicResult`]: a result of a whole crystal holds the bands of every point, which this rank
 /// does not, so its type offers the replicated numbers and hands the rest to the force and stress
 /// engines only ([`Response::breakdown_on`], [`Response::stress_on`]).
-pub struct SharedState {
-    result: PeriodicResult,
+pub struct SharedState<R: PeriodicReal = f64> {
+    result: PeriodicResult<R>,
 }
 
-impl SharedState {
-    fn new(result: PeriodicResult) -> Self {
+impl<R: PeriodicReal> SharedState<R> {
+    fn new(result: PeriodicResult<R>) -> Self {
         Self { result }
     }
 
     /// The result the force and stress engines differentiate, with the bands of the points this
     /// rank owns.
-    pub(crate) fn result(&self) -> &PeriodicResult {
+    pub(crate) fn result(&self) -> &PeriodicResult<R> {
         &self.result
     }
 
@@ -138,35 +149,35 @@ impl SharedState {
     }
 
     /// The total energy, Hartree.
-    pub fn energy(&self) -> f64 {
+    pub fn energy(&self) -> R {
         self.result.energy
     }
 
     /// The free energy (the energy less the smearing entropy), Hartree.
-    pub fn free_energy(&self) -> f64 {
+    pub fn free_energy(&self) -> R {
         self.result.free_energy
     }
 
-    pub fn fermi(&self) -> f64 {
+    pub fn fermi(&self) -> R {
         self.result.fermi
     }
 
-    pub fn terms(&self) -> &[f64; 5] {
+    pub fn terms(&self) -> &[R; 5] {
         &self.result.terms
     }
 
     /// The energy extrapolated to zero smearing width, Hartree.
-    pub fn extrapolated_energy(&self) -> f64 {
+    pub fn extrapolated_energy(&self) -> R {
         self.result.extrapolated_energy
     }
 
     /// The total magnetization, in Bohr magnetons.
-    pub fn magnetization(&self) -> f64 {
+    pub fn magnetization(&self) -> R {
         self.result.magnetization
     }
 
     /// The spin-orbit energy of a spinor crystal; `None` on a scalar one.
-    pub fn spin_orbit_energy(&self) -> Option<f64> {
+    pub fn spin_orbit_energy(&self) -> Option<R> {
         self.result.spin_orbit_energy
     }
 
@@ -177,7 +188,7 @@ impl SharedState {
 
     /// The electrons of each spin channel, from the occupations and weights every rank holds
     /// alike, on the crystal `d` the state was solved on.
-    pub fn electron_counts(&self, d: &Distributed) -> Result<[f64; 2]> {
+    pub fn electron_counts(&self, d: &Distributed<R>) -> Result<[f64; 2]> {
         self.result.electron_counts(d.replicated())
     }
 
@@ -186,24 +197,24 @@ impl SharedState {
     }
 
     /// The eigenvalues of every `(spin, k-point)`, in the order `spin * nk + k`.
-    pub fn eigenvalues(&self) -> &[Vec<f64>] {
+    pub fn eigenvalues(&self) -> &[Vec<R>] {
         &self.result.eigenvalues
     }
 
     /// The occupations of every `(spin, k-point)`, in the order `spin * nk + k`.
-    pub fn occupations(&self) -> &[Vec<f64>] {
+    pub fn occupations(&self) -> &[Vec<R>] {
         &self.result.occupations
     }
 
-    pub fn density(&self) -> &[f64] {
+    pub fn density(&self) -> &[R] {
         self.result.density.as_slice()
     }
 
-    pub fn potential(&self) -> &[f64] {
+    pub fn potential(&self) -> &[R] {
         self.result.potential.as_slice()
     }
 
-    pub fn moments(&self) -> &[C64] {
+    pub fn moments(&self) -> &[Complex<R>] {
         self.result.moments.as_slice()
     }
 }
@@ -247,7 +258,7 @@ pub(crate) fn refuse_on_group(features: Features) -> Result<()> {
 /// The k-points of a crystal one rank holds: the block `points` of the `total` points of the
 /// crystal, and the position of the rank in its group.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Share {
+pub struct Share {
     pub rank: usize,
     pub size: usize,
     /// The first and one past the last k-point this rank owns.

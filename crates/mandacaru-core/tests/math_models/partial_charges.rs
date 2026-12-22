@@ -283,16 +283,8 @@ fn molecular_hf_and_vqe_partial_charges_match_symmetry() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geom, [0.4 / 0.529177210903; 3], false, false).unwrap();
-    let ints = MolecularIntegrals::new(
-        &ctx,
-        geom,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let ints =
+        MolecularIntegrals::new(&ctx, geom, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap();
     let mf = ints
         .mean_field("rhf", [1, 1], &ScfOptions::default())
         .unwrap();

@@ -17,14 +17,40 @@ use super::{
     coulomb::{Cell, Kernel},
     functions::{axis_sources, shifted_coefficients, Functions},
 };
-use crate::{invalid, response::setup::Setup, screening::transitions::Remainders, Crystal};
-use mandacaru_math::{fft::Fft3, product, Buffer, Context, Result, C64};
+use crate::{
+    invalid,
+    real::PeriodicReal,
+    response::setup::Setup,
+    screening::transitions::{rounded, Remainders},
+    Crystal,
+};
+use mandacaru_math::{
+    fft::Fft3, product, raised_tolerance, running_sum, storage::Precision, Buffer, Context, Result,
+    C64,
+};
 use mandacaru_paw::{
     onecenter::Basis, onecenter::Projector as OneCenterProjector,
-    onecenter_dataset::onsite_remainder,
+    onecenter_dataset::onsite_remainder_in,
 };
 use nalgebra::{DMatrix, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// The compensation shape `g_c` of every multipole channel `c` at the wave vectors `vectors`,
+/// `[c * vectors.len() + v]`. The setup's shape tables are float64 geometry: they are read at the
+/// wave vectors as they were rounded into `R` and each value is rounded once.
+pub(crate) fn shape_table<R: PeriodicReal>(
+    setup: &Setup,
+    vectors: &[[R; 3]],
+) -> Result<Vec<Complex<R>>> {
+    let sites = setup.sites();
+    let wide: Vec<[f64; 3]> = vectors.iter().map(|v| v.map(|x| x.report())).collect();
+    let mut table = vec![C64::default(); sites.channels.len() * vectors.len()];
+    setup
+        .shapes()
+        .transforms(&sites, &wide, &mut table, vectors.len())?;
+    Ok(table.into_iter().map(rounded::<R>).collect())
+}
 
 /// One mode of a fragment: the position of its function in [`Functions::ids`] and its cell.
 #[derive(Clone, Copy, Debug)]
@@ -36,37 +62,37 @@ pub struct Mode {
 /// Reciprocal-grid blocks the lattice sums and the contractions are evaluated in.
 const BLOCK: usize = 4096;
 
-pub struct Pairs {
+pub struct Pairs<R: PeriodicReal = f64> {
     pub n: usize,
     pub points: usize,
     /// `smooth[(p * n + q) * points + g]`: the transform of the smooth product on the supercell.
-    pub smooth: Buffer<C64>,
+    pub smooth: Buffer<Complex<R>>,
     /// `charges[(c * cells + t) * n * n + p * n + q]`: `Q^{cT}_{pq}`.
-    pub charges: Vec<C64>,
+    pub charges: Vec<Complex<R>>,
     /// `sums[(c * cells + u) * n * n + p * n + q]`: `sum_T Q^{cT}_{pq} e^{-2 pi i u.T / size}`.
-    pub sums: Vec<C64>,
+    pub sums: Vec<Complex<R>>,
     /// `coefficients[((p * components + comp) * cells + t) * P + j]`: `<p_{jT}|w_{p,comp}>`.
-    pub coefficients: Vec<C64>,
+    pub coefficients: Vec<Complex<R>>,
     pub channels: usize,
     pub projectors: usize,
     pub cells: usize,
     pub components: usize,
 }
 
-impl Pairs {
+impl<R: PeriodicReal> Pairs<R> {
     /// `<p_{proj, cell_idx}|w_{mode, comp}>`.
     #[inline]
-    pub fn coeff(&self, mode: usize, comp: usize, cell_idx: usize, proj: usize) -> C64 {
+    pub fn coeff(&self, mode: usize, comp: usize, cell_idx: usize, proj: usize) -> Complex<R> {
         self.coefficients
             [((mode * self.components + comp) * self.cells + cell_idx) * self.projectors + proj]
     }
 
     /// The pair densities of `modes` (of `functions`), with the charges of every channel.
     pub(crate) fn new(
-        crystal: &Crystal,
+        crystal: &Crystal<R>,
         setup: &Setup,
         cell: &Cell,
-        functions: &Functions,
+        functions: &Functions<R>,
         modes: &[Mode],
     ) -> Result<Self> {
         let ctx = &crystal.context;
@@ -77,7 +103,7 @@ impl Pairs {
         if n == 0 || modes.iter().any(|m| m.at >= functions.ids.len()) {
             return Err(invalid("a fragment needs functions of the channel"));
         }
-        let smooth = ctx.allocate::<C64>(product(&[n, n, points])?)?;
+        let smooth = ctx.allocate::<Complex<R>>(product(&[n, n, points])?)?;
         let mut pairs = Self {
             n,
             points,
@@ -107,10 +133,10 @@ impl Pairs {
     /// themselves and form each pair density's transform when a column asks for it; of this
     /// value they read only `charges`, `sums` and `coefficients`.
     pub(crate) fn charges_only(
-        crystal: &Crystal,
+        crystal: &Crystal<R>,
         setup: &Setup,
         cell: &Cell,
-        functions: &Functions,
+        functions: &Functions<R>,
         modes: &[Mode],
     ) -> Result<Self> {
         let ctx = &crystal.context;
@@ -121,7 +147,7 @@ impl Pairs {
         let mut pairs = Self {
             n,
             points: cell.points(),
-            smooth: ctx.allocate::<C64>(0)?,
+            smooth: ctx.allocate::<Complex<R>>(0)?,
             charges: Vec::new(),
             sums: Vec::new(),
             coefficients: Vec::new(),
@@ -150,20 +176,21 @@ impl Pairs {
         &mut self,
         ctx: &Context,
         cell: &Cell,
-        functions: &Functions,
+        functions: &Functions<R>,
         modes: &[Mode],
     ) -> Result<()> {
         let n = self.n;
         let total = cell.total;
         let points = self.points;
-        let mut fft = Fft3::new(ctx, cell.total)?;
-        let mut work = ctx.allocate::<C64>(points)?;
+        let mut fft = Fft3::<R>::new(ctx, cell.total)?;
+        let mut work = ctx.allocate::<Complex<R>>(points)?;
         // dv e^{-i G.r0} per grid index.
-        let mut scale = ctx.allocate::<C64>(points)?;
+        let mut scale = ctx.allocate::<Complex<R>>(points)?;
+        let (origin, dv) = (cell.origin.map(R::constant), R::constant(cell.dv));
         for (g, slot) in scale.as_mut_slice().iter_mut().enumerate() {
-            let v = cell.wavevector(g);
-            let angle = -(v[0] * cell.origin[0] + v[1] * cell.origin[1] + v[2] * cell.origin[2]);
-            *slot = C64::from_polar(cell.dv, angle);
+            let v = cell.wavevector::<R>(g);
+            let angle = -(v[0] * origin[0] + v[1] * origin[1] + v[2] * origin[2]);
+            *slot = Complex::new(dv * angle.cos(), dv * angle.sin());
         }
         let sources: Vec<[Vec<usize>; 3]> =
             modes.iter().map(|m| axis_sources(cell, m.cell)).collect();
@@ -171,7 +198,7 @@ impl Pairs {
             for q in 0..n {
                 let (sp, sq) = (&sources[p], &sources[q]);
                 let out = work.as_mut_slice();
-                out.fill(C64::default());
+                out.fill(Complex::new(R::ZERO, R::ZERO));
                 for comp in 0..self.components {
                     let offset = comp * points;
                     let left = &functions.values[modes[p].at].as_slice()[offset..offset + points];
@@ -198,7 +225,7 @@ impl Pairs {
         Ok(())
     }
 
-    fn fill_charges(&mut self, crystal: &Crystal, setup: &Setup, cell: &Cell) -> Result<()> {
+    fn fill_charges(&mut self, crystal: &Crystal<R>, setup: &Setup, cell: &Cell) -> Result<()> {
         let (n, cells, p, channels, components) = (
             self.n,
             self.cells,
@@ -208,8 +235,9 @@ impl Pairs {
         );
         let owners = setup.projector_atoms();
         let sites = setup.sites();
-        self.charges = vec![C64::default(); channels * cells * n * n];
-        self.sums = vec![C64::default(); channels * cells * n * n];
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        self.charges = vec![zero; channels * cells * n * n];
+        self.sums = vec![zero; channels * cells * n * n];
         for (c, &(atom, l, m)) in sites.channels.iter().enumerate() {
             let own: Vec<usize> = (0..p).filter(|j| owners[*j] == atom).collect();
             // The moment blocks of the channels `+-M` of one real density are related by
@@ -220,16 +248,17 @@ impl Pairs {
                 .channels
                 .iter()
                 .position(|&(a, ll, mm)| a == atom && ll == l && mm == -m);
-            let sign = if m % 2 == 0 { 1. } else { -1. };
+            let sign = if m % 2 == 0 { R::ONE } else { -R::ONE };
+            let half = R::constant(0.5);
             let raw = |k: usize, i: usize, j: usize| crystal.blocks.as_slice()[(k * p + i) * p + j];
             let block = |i: usize, j: usize| match mirror {
-                Some(k) => 0.5 * (raw(c, i, j) + sign * raw(k, j, i).conj()),
+                Some(k) => (raw(c, i, j) + raw(k, j, i).conj().scale(sign)).scale(half),
                 None => raw(c, i, j),
             };
             for t in 0..cells {
                 for a in 0..n {
                     for b in 0..n {
-                        let mut sum = C64::default();
+                        let mut sum = zero;
                         for comp in 0..components {
                             for &i in &own {
                                 let left = self.coeff(a, comp, t, i).conj();
@@ -248,12 +277,12 @@ impl Pairs {
             for u in 0..cells {
                 let uv = vectors[u];
                 for (t, tv) in vectors.iter().enumerate() {
-                    let angle = -2.
-                        * PI
-                        * (0..3)
-                            .map(|a| (uv[a] * tv[a]) as f64 / cell.size[a] as f64)
-                            .sum::<f64>();
-                    let phase = C64::from_polar(1., angle);
+                    let angle = R::constant(-2.)
+                        * R::constant(PI)
+                        * running_sum((0..3).map(|a| {
+                            R::constant((uv[a] * tv[a]) as f64) / R::constant(cell.size[a] as f64)
+                        }));
+                    let phase = Complex::new(angle.cos(), angle.sin());
                     for ab in 0..n * n {
                         self.sums[(c * cells + u) * n * n + ab] +=
                             phase * self.charges[(c * cells + t) * n * n + ab];
@@ -268,11 +297,15 @@ impl Pairs {
     /// overlap on the grid plus the overlap correction `Delta S` of the projectors, the second
     /// from the zeroth Fourier component of the pair density, whose compensation charges carry
     /// the same overlap in their monopole. Both are the identity for orthonormal functions.
-    pub(crate) fn norms(&self, setup: &Setup, cell: &Cell) -> Result<(DMatrix<C64>, DMatrix<C64>)> {
+    pub(crate) fn norms(
+        &self,
+        setup: &Setup,
+        cell: &Cell,
+    ) -> Result<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
         let (n, points) = (self.n, self.points);
         let metric =
             self.corrected_overlap(setup, |a, b| self.smooth.as_slice()[(a * n + b) * points]);
-        let mut origin = vec![C64::default(); n * n];
+        let mut origin = vec![Complex::new(R::ZERO, R::ZERO); n * n];
         self.compact(setup, cell, &[0], &mut origin)?;
         let charge = DMatrix::from_fn(n, n, |a, b| {
             self.smooth.as_slice()[(a * n + b) * self.points] + origin[a * n + b]
@@ -285,11 +318,11 @@ impl Pairs {
     pub(crate) fn corrected_overlap(
         &self,
         setup: &Setup,
-        smooth_overlap: impl Fn(usize, usize) -> C64,
-    ) -> DMatrix<C64> {
+        smooth_overlap: impl Fn(usize, usize) -> Complex<R>,
+    ) -> DMatrix<Complex<R>> {
         let (n, cells, p, components) = (self.n, self.cells, self.projectors, self.components);
-        let correction = setup.overlap_correction();
-        let mut metric = DMatrix::<C64>::zeros(n, n);
+        let correction = setup.overlap_correction().map(rounded::<R>);
+        let mut metric = DMatrix::<Complex<R>>::zeros(n, n);
         for a in 0..n {
             for b in 0..n {
                 let mut sum = smooth_overlap(a, b);
@@ -316,14 +349,14 @@ impl Pairs {
         setup: &Setup,
         cell: &Cell,
         indices: &[usize],
-        out: &mut [C64],
+        out: &mut [Complex<R>],
     ) -> Result<()> {
         let mut vectors = Vec::with_capacity(indices.len());
         let mut cells = Vec::with_capacity(indices.len());
         let mut nyquist = Vec::with_capacity(indices.len());
         for &g in indices {
             let m = cell.frequencies(g);
-            vectors.push(cell.vector(m));
+            vectors.push(cell.vector::<R>(m));
             cells.push(cell.cell_of(m));
             nyquist.push(cell.at_nyquist(m));
         }
@@ -335,7 +368,7 @@ impl Pairs {
         for (g, flagged) in nyquist.iter().enumerate() {
             if *flagged {
                 for ab in 0..self.n * self.n {
-                    out[ab * count + g] = C64::default();
+                    out[ab * count + g] = Complex::new(R::ZERO, R::ZERO);
                 }
             }
         }
@@ -347,21 +380,17 @@ impl Pairs {
     fn compact_at(
         &self,
         setup: &Setup,
-        vectors: &[[f64; 3]],
+        vectors: &[[R; 3]],
         cells: &[usize],
-        out: &mut [C64],
+        out: &mut [Complex<R>],
     ) -> Result<()> {
         let n2 = self.n * self.n;
         let count = vectors.len();
         if out.len() != n2 * count || cells.len() != count {
             return Err(invalid("the compensation block has the wrong size"));
         }
-        out.fill(C64::default());
-        let sites = setup.sites();
-        let mut shape = vec![C64::default(); self.channels * count];
-        setup
-            .shapes()
-            .transforms(&sites, vectors, &mut shape, count)?;
+        out.fill(Complex::new(R::ZERO, R::ZERO));
+        let shape = shape_table(setup, vectors)?;
         for c in 0..self.channels {
             for (g, &u) in cells.iter().enumerate() {
                 let t = shape[c * count + g];
@@ -381,14 +410,15 @@ impl Pairs {
         &self,
         setup: &Setup,
         cell: &Cell,
-        remainders: &Remainders,
+        remainders: &Remainders<R>,
         m: &[[i64; 3]],
-    ) -> Result<Vec<C64>> {
+    ) -> Result<Vec<Complex<R>>> {
         let n2 = self.n * self.n;
         let count = m.len();
-        let vectors: Vec<[f64; 3]> = m.iter().map(|v| cell.vector(*v)).collect();
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        let vectors: Vec<[R; 3]> = m.iter().map(|v| cell.vector::<R>(*v)).collect();
         let cells: Vec<usize> = m.iter().map(|v| cell.cell_of(*v)).collect();
-        let mut out = vec![C64::default(); n2 * count];
+        let mut out = vec![zero; n2 * count];
         self.compact_at(setup, &vectors, &cells, &mut out)?;
         for (g, v) in m.iter().enumerate() {
             if (0..3).any(|a| 2 * v[a].unsigned_abs() as usize >= cell.total[a]) {
@@ -404,10 +434,16 @@ impl Pairs {
             }
         }
         // The remainder of each atom copy: sum_T e^{-iK.T} sum_AB conj(c_p) c_q E_AB(K).
-        let translations: Vec<Vector3<f64>> = (0..cell.cells)
+        let lattice = cell.lattice.map(R::constant);
+        let translations: Vec<Vector3<R>> = (0..cell.cells)
             .map(|t| {
                 let v = cell.cell_vector(t);
-                cell.lattice * Vector3::new(v[0] as f64, v[1] as f64, v[2] as f64)
+                lattice
+                    * Vector3::new(
+                        R::constant(v[0] as f64),
+                        R::constant(v[1] as f64),
+                        R::constant(v[2] as f64),
+                    )
             })
             .collect();
         let p = self.projectors;
@@ -416,12 +452,12 @@ impl Pairs {
             for pp in 0..self.n {
                 for qq in 0..self.n {
                     for (t, shift) in translations.iter().enumerate() {
-                        let mut per_cell = vec![C64::default(); count];
+                        let mut per_cell = vec![zero; count];
                         for (a, &i) in columns.iter().enumerate() {
                             let left = self.coefficients[(pp * self.cells + t) * p + i].conj();
                             for (b, &j) in columns.iter().enumerate() {
                                 let pair = left * self.coefficients[(qq * self.cells + t) * p + j];
-                                if pair.norm_sqr() == 0. {
+                                if pair.norm_sqr() == R::ZERO {
                                     continue;
                                 }
                                 let row = &table[(a * w + b) * count..(a * w + b + 1) * count];
@@ -434,7 +470,7 @@ impl Pairs {
                             let k = vectors[g];
                             let angle = -(k[0] * shift[0] + k[1] * shift[1] + k[2] * shift[2]);
                             out[(pp * self.n + qq) * count + g] +=
-                                slot * C64::from_polar(1., angle);
+                                slot * Complex::new(angle.cos(), angle.sin());
                         }
                     }
                 }
@@ -445,10 +481,10 @@ impl Pairs {
 }
 
 /// Integrals `(n1, n1, n2, n2)` in chemists' order, `[((p * n1 + q) * n2 + r) * n2 + s]`.
-pub struct Integrals {
+pub struct Integrals<R: PeriodicReal = f64> {
     pub first: usize,
     pub second: usize,
-    pub values: Vec<C64>,
+    pub values: Vec<Complex<R>>,
 }
 
 /// `(pq|rs) = int int rho_pq(r) v(r - r') rho_rs(r')` between two sets of pair densities on the
@@ -456,15 +492,15 @@ pub struct Integrals {
 /// only inside the sphere the grid carries, and each charge's own self-energy beyond it. With
 /// `grid_only` only the smooth products on the grid interact: no compensation charge, no
 /// self-energy tail, no one-center remainder.
-pub(crate) fn coulomb(
+pub(crate) fn coulomb<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
     kernel_of: Kernel,
-    first: &Pairs,
-    second: &Pairs,
+    first: &Pairs<R>,
+    second: &Pairs<R>,
     grid_only: bool,
-) -> Result<Integrals> {
+) -> Result<Integrals<R>> {
     coulomb_rows(
         ctx,
         setup,
@@ -480,14 +516,14 @@ pub(crate) fn coulomb(
 /// (`(pq|pq)`, `values[row]`; `first` and `second` the same pairs). Each integral is summed in the
 /// same order as in [`coulomb`]: a row of the pair matrix (a Cholesky column) costs one pass over
 /// the grid. Without `onsite` the one-center remainder is left out ([`onsite_factors`] holds it).
-pub(crate) fn coulomb_rows(
+pub(crate) fn coulomb_rows<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
     kernel_of: Kernel,
-    (first, second): (&Pairs, &Pairs),
+    (first, second): (&Pairs<R>, &Pairs<R>),
     (grid_only, onsite, rows, diagonal): (bool, bool, Option<&[usize]>, bool),
-) -> Result<Integrals> {
+) -> Result<Integrals<R>> {
     let values = coulomb_engine(
         ctx,
         setup,
@@ -506,22 +542,22 @@ pub(crate) fn coulomb_rows(
 
 /// What the left pairs of the Coulomb engine meet on the right.
 #[derive(Clone, Copy)]
-enum Right<'a> {
+enum Right<'a, R: PeriodicReal> {
     /// Every right pair, or (`diagonal`) each row's own pair only.
     Pairs { diagonal: bool },
     /// The right pairs contracted with each weight set.
-    Contracted(&'a [Vec<C64>]),
+    Contracted(&'a [Vec<Complex<R>>]),
 }
 
-fn coulomb_engine(
+fn coulomb_engine<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
     kernel_of: Kernel,
-    (first, second): (&Pairs, &Pairs),
+    (first, second): (&Pairs<R>, &Pairs<R>),
     (grid_only, with_onsite, rows): (bool, bool, Option<&[usize]>),
-    right_side: Right<'_>,
-) -> Result<Vec<C64>> {
+    right_side: Right<'_, R>,
+) -> Result<Vec<Complex<R>>> {
     let (n1, n2) = (first.n, second.n);
     let diagonal = matches!(right_side, Right::Pairs { diagonal: true });
     let contracted = match right_side {
@@ -548,7 +584,10 @@ fn coulomb_engine(
     if first.points != points || second.points != points {
         return Err(invalid("the pair densities belong to another supercell"));
     }
-    let sphere2 = cell.grid_sphere().powi(2);
+    let sphere2 = R::constant(cell.grid_sphere()).powi(2);
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    // The sphere's surface belongs to the tail: the slack is the rounding of `g2`, not `1e-12`.
+    let surface = sphere2 * (R::ONE - raised_tolerance::<R>(1e-12, 16));
     let (a, b) = (n1 * n1, n2 * n2);
     let block = BLOCK.min(points);
     let forms = contracted.map_or(0, |w| w.len());
@@ -560,22 +599,16 @@ fn coulomb_engine(
     };
     let targets = |pq: usize| if diagonal { pq..pq + 1 } else { 0..b };
     let _values = ctx.reserve(product(&[rows.len(), width, 16])?)?;
-    let mut values = vec![C64::default(); rows.len() * width];
-    let (mut left, mut left_compact) = (
-        vec![C64::default(); a * block],
-        vec![C64::default(); a * block],
-    );
-    let (mut right, mut right_compact) = (
-        vec![C64::default(); b * block],
-        vec![C64::default(); b * block],
-    );
-    let mut kernel = vec![0.; block];
-    let mut outside = vec![0.; block];
+    let mut values = vec![zero; rows.len() * width];
+    let (mut left, mut left_compact) = (vec![zero; a * block], vec![zero; a * block]);
+    let (mut right, mut right_compact) = (vec![zero; b * block], vec![zero; b * block]);
+    let mut kernel = vec![R::ZERO; block];
+    let mut outside = vec![R::ZERO; block];
     for start in (0..points).step_by(block) {
         let count = block.min(points - start);
         let indices: Vec<usize> = (start..start + count).collect();
         for (g, &index) in indices.iter().enumerate() {
-            let v = cell.wavevector(index);
+            let v = cell.wavevector::<R>(index);
             let g2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
             // A Nyquist plane carries no interaction: an even grid's `-N/2` has no `+N/2`
             // partner, so a real pair density's transform there is not conjugate symmetric
@@ -583,41 +616,38 @@ fn coulomb_engine(
             // component is an alias of whatever lies beyond the grid. The sphere's own surface
             // belongs to the tail (the planes touch it).
             let plane = cell.at_nyquist(cell.frequencies(index));
-            kernel[g] = if plane { 0. } else { kernel_of.value(g2) };
-            outside[g] = if g2 >= sphere2 * (1. - 1e-12) {
-                kernel[g]
-            } else {
-                0.
-            };
+            kernel[g] = if plane { R::ZERO } else { kernel_of.value(g2) };
+            outside[g] = if g2 >= surface { kernel[g] } else { R::ZERO };
         }
-        let assemble = |pairs: &Pairs, full: &mut [C64], compact: &mut [C64]| -> Result<()> {
-            let n2 = pairs.n * pairs.n;
-            if grid_only {
-                compact[..n2 * count].fill(C64::default());
-            } else {
-                pairs.compact(setup, cell, &indices, &mut compact[..n2 * count])?;
-            }
-            for ab in 0..n2 {
-                let smooth = &pairs.smooth.as_slice()[ab * points + start..][..count];
-                for g in 0..count {
-                    full[ab * count + g] = smooth[g] + compact[ab * count + g];
+        let assemble =
+            |pairs: &Pairs<R>, full: &mut [Complex<R>], compact: &mut [Complex<R>]| -> Result<()> {
+                let n2 = pairs.n * pairs.n;
+                if grid_only {
+                    compact[..n2 * count].fill(zero);
+                } else {
+                    pairs.compact(setup, cell, &indices, &mut compact[..n2 * count])?;
                 }
-            }
-            Ok(())
-        };
+                for ab in 0..n2 {
+                    let smooth = &pairs.smooth.as_slice()[ab * points + start..][..count];
+                    for g in 0..count {
+                        full[ab * count + g] = smooth[g] + compact[ab * count + g];
+                    }
+                }
+                Ok(())
+            };
         assemble(first, &mut left, &mut left_compact)?;
         assemble(second, &mut right, &mut right_compact)?;
         if let Some(weights) = contracted {
             // The right density of each set, and its compensation part, at this block.
-            let mut density = vec![C64::default(); forms * count];
-            let mut density_compact = vec![C64::default(); forms * count];
+            let mut density = vec![zero; forms * count];
+            let mut density_compact = vec![zero; forms * count];
             for (f, w) in weights.iter().enumerate() {
                 let (d, dc) = (
                     &mut density[f * count..][..count],
                     &mut density_compact[f * count..][..count],
                 );
                 for (rs, weight) in w.iter().enumerate() {
-                    if weight.norm_sqr() == 0. {
+                    if weight.norm_sqr() == R::ZERO {
                         continue;
                     }
                     let (rr, rc) = (
@@ -640,7 +670,7 @@ fn coulomb_engine(
                         &density[f * count..][..count],
                         &density_compact[f * count..][..count],
                     );
-                    let mut sum = C64::default();
+                    let mut sum = zero;
                     for g in 0..count {
                         sum += l[g].conj() * d[g] * kernel[g] - lc[g].conj() * dc[g] * outside[g];
                     }
@@ -661,7 +691,7 @@ fn coulomb_engine(
                 for r in span {
                     let rr = &right[r * count..][..count];
                     let rc = &right_compact[r * count..][..count];
-                    let mut sum = C64::default();
+                    let mut sum = zero;
                     for g in 0..count {
                         sum += l[g].conj() * rr[g] * kernel[g] - lc[g].conj() * rc[g] * outside[g];
                     }
@@ -670,9 +700,9 @@ fn coulomb_engine(
             }
         }
     }
-    let scale = 1. / cell.volume;
+    let scale = R::ONE / R::constant(cell.volume);
     for v in &mut values {
-        *v *= scale;
+        *v = v.scale(scale);
     }
     if grid_only {
         return Ok(values);
@@ -681,9 +711,11 @@ fn coulomb_engine(
     let cutoff = cell.grid_sphere();
     let sites = setup.sites();
     for (c, &(atom, l, _)) in sites.channels.iter().enumerate() {
-        let tail = setup
-            .shapes()
-            .tail(sites.atoms[atom].compensation_radius, l, cutoff)?;
+        let tail = R::constant(setup.shapes().tail(
+            sites.atoms[atom].compensation_radius,
+            l,
+            cutoff,
+        )?);
         for t in 0..cell.cells {
             let qa = &first.charges[(c * cell.cells + t) * a..][..a];
             let qb = &second.charges[(c * cell.cells + t) * b..][..b];
@@ -691,7 +723,7 @@ fn coulomb_engine(
             // (`conj(rho_qp)`): the complex harmonics `Y_LM` pair with their own conjugate, so a
             // channel's self-energy is `conj(Q^{qp}_c) Q^{rs}_c`, not `Q^{pq}_c Q^{rs}_c`.
             if let Some(weights) = contracted {
-                let charge: Vec<C64> = weights
+                let charge: Vec<Complex<R>> = weights
                     .iter()
                     .map(|w| w.iter().zip(qb).map(|(x, y)| x * y).sum())
                     .collect();
@@ -699,7 +731,7 @@ fn coulomb_engine(
                     let (p, q) = (pq / n1, pq % n1);
                     let left = qa[q * n1 + p].conj();
                     for (f, qw) in charge.iter().enumerate() {
-                        values[row * width + f] += tail * left * qw;
+                        values[row * width + f] += left.scale(tail) * qw;
                     }
                 }
                 continue;
@@ -710,7 +742,7 @@ fn coulomb_engine(
                 let span = targets(pq);
                 let offset = span.start;
                 for j in span {
-                    values[row * width + j - offset] += tail * left * qb[j];
+                    values[row * width + j - offset] += left.scale(tail) * qb[j];
                 }
             }
         }
@@ -734,22 +766,23 @@ fn coulomb_engine(
 /// The Coulomb energy inside the augmentation spheres that the smooth pair densities and their
 /// compensation charges leave out, `sum_{A,T} sum_{abcd} <w_p|a><b|w_q> DeltaW^A_{abcd} <w_r|c><d|w_s>`
 /// with `DeltaW` the one-center remainder of the dataset.
-fn onsite(
+fn onsite<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
-    first: &Pairs,
-    second: &Pairs,
+    first: &Pairs<R>,
+    second: &Pairs<R>,
     rows: &[usize],
-    right_side: Right<'_>,
-    tables: Option<&OnsiteTables>,
-    values: &mut [C64],
+    right_side: Right<'_, R>,
+    tables: Option<&OnsiteTables<R>>,
+    values: &mut [Complex<R>],
 ) -> Result<()> {
+    let zero = Complex::new(R::ZERO, R::ZERO);
     let diagonal = matches!(right_side, Right::Pairs { diagonal: true });
     let (n1, n2) = (first.n, second.n);
     let (a, b) = (rows.len(), n2 * n2);
     let built;
-    let (atoms, tensors) = match tables {
+    let (atoms, tensors, carries) = match tables {
         Some(tables) => tables,
         None => {
             built = onsite_tensors(ctx, setup, first.projectors)?;
@@ -758,22 +791,25 @@ fn onsite(
     };
     for (own, key) in atoms {
         let tensor = &tensors[key];
+        let carry = carries.get(key);
         let m = own.len();
         for t in 0..cell.cells {
             // left[pq][c][d] = sum_ab conj(a_p,a) a_q,b DeltaW[abcd]
-            let mut left = vec![C64::default(); a * m * m];
+            let mut left = vec![zero; a * m * m];
             for (row, &pq) in rows.iter().enumerate() {
                 let (pp, qq) = (pq / n1, pq % n1);
                 for comp in 0..first.components {
-                    for (ia, &ja) in own.iter().enumerate() {
-                        let ca = first.coeff(pp, comp, t, ja).conj();
-                        if ca.norm_sqr() == 0. {
+                    let left_a = own_projections(first, pp, comp, t, own, carry);
+                    let left_b = own_projections(first, qq, comp, t, own, carry);
+                    for ia in 0..m {
+                        let ca = left_a[ia].conj();
+                        if ca.norm_sqr() == R::ZERO {
                             continue;
                         }
-                        for (ib, &jb) in own.iter().enumerate() {
-                            let cb = first.coeff(qq, comp, t, jb);
+                        for ib in 0..m {
+                            let cb = left_b[ib];
                             let w = ca * cb;
-                            if w.norm_sqr() == 0. {
+                            if w.norm_sqr() == R::ZERO {
                                 continue;
                             }
                             let base = ((ia * m + ib) * m) * m;
@@ -786,19 +822,21 @@ fn onsite(
                 }
             }
             let right_of = |r: usize, s: usize| {
-                let mut right = vec![C64::default(); m * m];
+                let mut right = vec![zero; m * m];
                 for comp in 0..second.components {
-                    for (ic, &jc) in own.iter().enumerate() {
-                        let cc = second.coeff(r, comp, t, jc).conj();
-                        for (id, &jd) in own.iter().enumerate() {
-                            right[ic * m + id] += cc * second.coeff(s, comp, t, jd);
+                    let right_c = own_projections(second, r, comp, t, own, carry);
+                    let right_d = own_projections(second, s, comp, t, own, carry);
+                    for ic in 0..m {
+                        let cc = right_c[ic].conj();
+                        for id in 0..m {
+                            right[ic * m + id] += cc * right_d[id];
                         }
                     }
                 }
                 right
             };
-            let dot = |row: usize, right: &[C64]| {
-                let mut sum = C64::default();
+            let dot = |row: usize, right: &[Complex<R>]| {
+                let mut sum = zero;
                 for (x, y) in left[row * m * m..][..m * m].iter().zip(right) {
                     sum += x * y;
                 }
@@ -813,9 +851,9 @@ fn onsite(
             if let Right::Contracted(weights) = right_side {
                 let forms = weights.len();
                 for (f, w) in weights.iter().enumerate() {
-                    let mut right = vec![C64::default(); m * m];
+                    let mut right = vec![zero; m * m];
                     for (rs, weight) in w.iter().enumerate() {
-                        if weight.norm_sqr() == 0. {
+                        if weight.norm_sqr() == R::ZERO {
                             continue;
                         }
                         for (slot, x) in right.iter_mut().zip(right_of(rs / n2, rs % n2)) {
@@ -844,15 +882,15 @@ fn onsite(
 /// The one-center remainder of the contracted Coulomb rows ([`super::streamed::Streamed::contracted`]) for the left pairs `rows` of
 /// `pairs` against the weight sets `weights`, added to `values[row * weights.len() + f]`: all the
 /// remainder needs of the pairs is their projector coefficients.
-pub(crate) fn onsite_contracted(
+pub(crate) fn onsite_contracted<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
-    pairs: &Pairs,
-    tables: &OnsiteTables,
+    pairs: &Pairs<R>,
+    tables: &OnsiteTables<R>,
     rows: &[usize],
-    weights: &[Vec<C64>],
-    values: &mut [C64],
+    weights: &[Vec<Complex<R>>],
+    values: &mut [Complex<R>],
 ) -> Result<()> {
     onsite(
         ctx,
@@ -870,23 +908,66 @@ pub(crate) fn onsite_contracted(
 /// The projectors of every atom that has any and the one-center remainder of each species
 /// ([`onsite_tensors`]), which depend on the setup and the projector layout of `pairs` only: a
 /// caller that contracts the remainder many times builds them once.
-pub(crate) type OnsiteTables = (
+///
+/// A float32 crystal holds the remainder in the dual projector basis, whose entries are the size
+/// of the energies they stand for, and the third table carries a species' projections to it
+/// (`C_dual = C_raw G`, `G = V^-1`): the raw tensor's entries reach 1e5 and cancel in the
+/// contraction, so a float32 raw contraction leaves `cond(V)^2` times the rounding of its terms.
+/// A float64 crystal keeps the raw tensor and no carry.
+pub(crate) type OnsiteTables<R = f64> = (
     Vec<(Vec<usize>, usize)>,
-    std::collections::BTreeMap<usize, mandacaru_paw::onecenter::Tensor>,
+    std::collections::BTreeMap<usize, mandacaru_paw::onecenter::Tensor<R>>,
+    std::collections::BTreeMap<usize, DMatrix<R>>,
 );
 
+/// The projections of mode `mode` (component `comp`, cell `t`) on the projector columns `own` of
+/// one atom, in the basis of the remainder: the raw ones, or the dual ones `C_raw G` when the
+/// species has a `carry`.
+fn own_projections<R: PeriodicReal>(
+    pairs: &Pairs<R>,
+    mode: usize,
+    comp: usize,
+    t: usize,
+    own: &[usize],
+    carry: Option<&DMatrix<R>>,
+) -> Vec<Complex<R>> {
+    let raw: Vec<Complex<R>> = own.iter().map(|&j| pairs.coeff(mode, comp, t, j)).collect();
+    match carry {
+        None => raw,
+        Some(g) => (0..raw.len())
+            .map(|a| {
+                let mut sum = Complex::new(R::ZERO, R::ZERO);
+                for (b, x) in raw.iter().enumerate() {
+                    sum += *x * g[(b, a)];
+                }
+                sum
+            })
+            .collect(),
+    }
+}
+
 /// The [`OnsiteTables`] of `pairs`.
-pub(crate) fn onsite_tables(ctx: &Context, setup: &Setup, pairs: &Pairs) -> Result<OnsiteTables> {
+pub(crate) fn onsite_tables<R: PeriodicReal>(
+    ctx: &Context,
+    setup: &Setup,
+    pairs: &Pairs<R>,
+) -> Result<OnsiteTables<R>> {
     onsite_tensors(ctx, setup, pairs.projectors)
 }
 
 /// The projectors (columns of the `p` of the layout) of every atom that has any, with its species,
 /// and the one-center remainder `DeltaW` of each species in the complex harmonics of the layout.
-fn onsite_tensors(ctx: &Context, setup: &Setup, p: usize) -> Result<OnsiteTables> {
+fn onsite_tensors<R: PeriodicReal>(
+    ctx: &Context,
+    setup: &Setup,
+    p: usize,
+) -> Result<OnsiteTables<R>> {
     let owners = setup.projector_atoms();
     let labels = setup.projector_labels();
-    let mut cache: std::collections::BTreeMap<usize, mandacaru_paw::onecenter::Tensor> =
+    let mut cache: std::collections::BTreeMap<usize, mandacaru_paw::onecenter::Tensor<R>> =
         Default::default();
+    let mut carries: std::collections::BTreeMap<usize, DMatrix<R>> = Default::default();
+    let dual = R::PRECISION == Precision::Float32;
     let mut atoms = Vec::new();
     for atom in 0..setup.sites().atoms.len() {
         let own: Vec<usize> = (0..p).filter(|j| owners[*j] == atom).collect();
@@ -909,12 +990,44 @@ fn onsite_tensors(ctx: &Context, setup: &Setup, p: usize) -> Result<OnsiteTables
             // integral by about 1e-5 of itself: (ab|cd) = (cd|ab) and (ab|cd)^* = (ba|dc). The
             // tensor is projected onto them, which keeps the interaction's pair symmetries (and
             // so a Hermitian double counting) exact.
-            let raw = onsite_remainder(ctx, setup.dataset(atom), Basis::Raw, &projectors)?;
-            entry.insert(coulomb_symmetrized(&raw));
+            let basis = if dual { Basis::Dual } else { Basis::Raw };
+            let tensor = onsite_remainder_in::<R>(ctx, setup.dataset(atom), basis, &projectors)?;
+            entry.insert(coulomb_symmetrized(&tensor));
+            if dual {
+                carries.insert(key, dual_carry::<R>(setup.dataset(atom), &projectors)?);
+            }
         }
         atoms.push((own, key));
     }
-    Ok((atoms, cache))
+    Ok((atoms, cache, carries))
+}
+
+/// `G = V^-1` of a species on its projector list: `G[a, b] = V_l^-1[index_a, index_b]` for two
+/// projectors of one `(l, m)`, zero elsewhere, the file's `V` rounded once to `R` and inverted in
+/// `R`.
+fn dual_carry<R: PeriodicReal>(
+    record: &mandacaru_paw::record::PawDataset,
+    projectors: &[OneCenterProjector],
+) -> Result<DMatrix<R>> {
+    let n = projectors.len();
+    let mut inverses: std::collections::BTreeMap<usize, DMatrix<R>> = Default::default();
+    for projector in projectors {
+        if let std::collections::btree_map::Entry::Vacant(entry) = inverses.entry(projector.l) {
+            let (_, inverse) = crate::projector_carry::vanderbilt_pair::<R>(record, projector.l)?
+                .ok_or_else(|| {
+                invalid("a projector has an angular momentum without a channel")
+            })?;
+            entry.insert(inverse);
+        }
+    }
+    Ok(DMatrix::from_fn(n, n, |a, b| {
+        let (pa, pb) = (&projectors[a], &projectors[b]);
+        if pa.l == pb.l && pa.m == pb.m {
+            inverses[&pa.l][(pa.index, pb.index)]
+        } else {
+            R::ZERO
+        }
+    }))
 }
 
 /// The one-center remainder of the Coulomb integrals of the real functions of `pairs` (the part
@@ -925,17 +1038,18 @@ fn onsite_tensors(ctx: &Context, setup: &Setup, p: usize) -> Result<OnsiteTables
 /// `K = [[Re M, -Im M], [-Im M, -Re M]]` real symmetric, whose eigenvectors give the factors. The
 /// remainder is not positive semidefinite (a difference of two Coulomb energies inside the
 /// sphere), so it stays out of the pivoted Cholesky of the rest.
-pub(crate) fn onsite_factors(
+pub(crate) fn onsite_factors<R: PeriodicReal>(
     ctx: &Context,
     setup: &Setup,
     cell: &Cell,
-    pairs: &Pairs,
-) -> Result<(Vec<DMatrix<f64>>, Vec<f64>)> {
+    pairs: &Pairs<R>,
+) -> Result<(Vec<DMatrix<R>>, Vec<R>)> {
     let (n, p) = (pairs.n, pairs.projectors);
-    let (atoms, tensors) = onsite_tensors(ctx, setup, p)?;
+    let (atoms, tensors, carries) = onsite_tensors::<R>(ctx, setup, p)?;
     let (mut factors, mut weights) = (Vec::new(), Vec::new());
     for (own, key) in atoms {
         let tensor = &tensors[&key];
+        let carry = carries.get(&key);
         let m = own.len();
         let d = m * m;
         let k = DMatrix::from_fn(2 * d, 2 * d, |row, column| {
@@ -946,20 +1060,31 @@ pub(crate) fn onsite_factors(
                 _ => -value.im,
             }
         });
-        let eigen = ((&k + k.transpose()) * 0.5).symmetric_eigen();
-        let largest = eigen.eigenvalues.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let eigen = ((&k + k.transpose()) * R::constant(0.5)).symmetric_eigen();
+        let largest = eigen
+            .eigenvalues
+            .iter()
+            .fold(R::ZERO, |a, v| if v.mag() > a { v.mag() } else { a });
+        // The eigenvalues' resolution: `1e-14` of the largest at float64, the rounding of the
+        // largest at float32.
+        let floor = raised_tolerance::<R>(1e-14, 16) * largest;
         let kept: Vec<usize> = (0..2 * d)
-            .filter(|&j| eigen.eigenvalues[j].abs() > 1e-14 * largest)
+            .filter(|&j| eigen.eigenvalues[j].mag() > floor)
             .collect();
         for t in 0..cell.cells {
+            // The projections of every mode on this atom copy, in the basis of the tensor.
+            let projections: Vec<Vec<Vec<Complex<R>>>> = (0..n)
+                .map(|mode| {
+                    (0..pairs.components)
+                        .map(|comp| own_projections(pairs, mode, comp, t, &own, carry))
+                        .collect()
+                })
+                .collect();
             // y[(row, p * n + q)]: the real and imaginary parts of the projector pairs.
             let y = DMatrix::from_fn(2 * d, n * n, |row, pq| {
                 let (a, b) = ((row % d) / m, (row % d) % m);
-                let x: C64 = (0..pairs.components)
-                    .map(|comp| {
-                        pairs.coeff(pq / n, comp, t, own[a]).conj()
-                            * pairs.coeff(pq % n, comp, t, own[b])
-                    })
+                let x: Complex<R> = (0..pairs.components)
+                    .map(|comp| projections[pq / n][comp][a].conj() * projections[pq % n][comp][b])
                     .sum();
                 if row < d {
                     x.re
@@ -969,7 +1094,9 @@ pub(crate) fn onsite_factors(
             });
             for &j in &kept {
                 let g = eigen.eigenvectors.column(j).transpose() * &y;
-                let g = DMatrix::from_fn(n, n, |r, s| 0.5 * (g[r * n + s] + g[s * n + r]));
+                let g = DMatrix::from_fn(n, n, |r, s| {
+                    R::constant(0.5) * (g[r * n + s] + g[s * n + r])
+                });
                 factors.push(g);
                 weights.push(eigen.eigenvalues[j]);
             }

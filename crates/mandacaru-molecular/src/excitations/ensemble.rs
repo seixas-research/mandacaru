@@ -11,7 +11,6 @@ use super::{
     meta,
     response::stationary_eigenstates_complex,
     response::stationary_eigenstates_real,
-    response::{rounded, widened},
     spinor::Spinors,
     Channel, ExcitationSymmetry, Excitations, Operator, Request, Spin, Transition,
 };
@@ -91,7 +90,7 @@ struct EnsembleCollinear<'a, R: MolecularReal = f64> {
     eri: Option<std::sync::Arc<Eri<R>>>,
     factor_coulomb: bool,
     exchange: R,
-    polarization: Option<crate::paw::SphereKernels>,
+    polarization: Option<crate::paw::SphereKernels<R>>,
     pairs: Vec<(f64, DMatrix<R>)>,
     ao_samples: Option<Buffer<R>>,
     lanes: Lanes<R>,
@@ -238,17 +237,18 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
                             eri = Some(scr.eri.clone());
                             exchange = R::constant(scr.fraction);
                             if let Some(terms) = scr.spin.as_ref() {
-                                // The spheres' polarization functional is held in float64.
+                                // The spheres' polarization functional runs in the scalar of the
+                                // calculation.
                                 if unrestricted {
-                                    let d0 = reference.densities[0].map(|z| z.re.report());
-                                    let d1 = reference.densities[1].map(|z| z.re.report());
+                                    let d0 = reference.densities[0].map(|z| z.re);
+                                    let d1 = reference.densities[1].map(|z| z.re);
                                     polarization = Some(terms.polarization_kernel(
                                         &integrals.context,
                                         &d0,
                                         &d1,
                                     )?);
                                 } else if !singlet {
-                                    let d = reference.densities[0].map(|z| z.re.report());
+                                    let d = reference.densities[0].map(|z| z.re);
                                     polarization = Some(terms.polarization_kernel(
                                         &integrals.context,
                                         &d,
@@ -291,7 +291,7 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
                 let id = DMatrix::identity(m, m);
                 paw.pairs
                     .iter()
-                    .map(|(w, b)| (w, rounded::<R>(b.block(&id, &id))))
+                    .map(|(w, b)| (w, b.block(&id, &id)))
                     .collect()
             } else {
                 vec![]
@@ -451,11 +451,10 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
                 } else {
                     (dd[0].clone(), dd[1].clone())
                 };
-                // The spheres' polarization functional is held in float64.
-                let [u0, u1] = pol.apply(&widened(&d0), &widened(&d1))?;
-                f1[0] -= rounded::<R>(u0) * self.exchange;
+                let [u0, u1] = pol.apply(&d0, &d1)?;
+                f1[0] -= u0 * self.exchange;
                 if dd.len() == 2 {
-                    f1[1] -= rounded::<R>(u1) * self.exchange;
+                    f1[1] -= u1 * self.exchange;
                 }
             }
             for (s, ch) in self.channels.iter().enumerate() {

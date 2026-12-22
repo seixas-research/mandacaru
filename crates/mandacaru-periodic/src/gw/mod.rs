@@ -849,9 +849,15 @@ pub(crate) fn q0_head<R: PeriodicReal>(
     })
 }
 
-pub fn g0w0(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &GwRequest) -> Result<GwResult> {
+pub fn g0w0<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex, request: &GwRequest) -> Result<GwResult>
+where
+    Complex<R>: Scalar,
+{
     let started = std::time::Instant::now();
-    let mut result = crate::optics::in_scalar!(sampler, |read| g0w0_in(read, mesh, request))?;
+    let mut result = {
+        let read = sampler;
+        g0w0_in(read, mesh, request)
+    }?;
     result.wall_time_s = started.elapsed().as_secs_f64();
     Ok(result)
 }

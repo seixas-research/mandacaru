@@ -78,10 +78,10 @@ fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
 /// What an energy is measured of: the Hamiltonian of the problem (its precision), or an
-/// observable of the float64 factorized plan.
+/// observable of the factorized plan (the problem's precision).
 enum Observed<'a, T: Scalar> {
     Hamiltonian(&'a Operator<T>),
-    Factorized(&'a Operator),
+    Factorized(&'a Operator<T>),
 }
 impl<T: Scalar> Observed<'_, T> {
     fn width(&self) -> usize {
@@ -431,15 +431,15 @@ impl CircuitExecution<'_> {
         if let (true, Some(shots)) = (problem.is_register_free(), self.shots) {
             return self.energy_with_error(problem, circuit, shots);
         }
-        let no_rotation: &[(String, f64)] = &[];
-        let bases: Vec<(&[(String, f64)], Observed<'_, T>)> = match &problem.factorized {
+        let no_rotation: Vec<(String, f64)> = Vec::new();
+        let bases: Vec<(Vec<(String, f64)>, Observed<'_, T>)> = match &problem.factorized {
             None => vec![(no_rotation, Observed::Hamiltonian(&problem.hamiltonian))],
             Some(plan) => plan
                 .bases
                 .iter()
                 .map(|basis| {
                     (
-                        basis.rotation.as_slice(),
+                        basis.reported_rotation(),
                         Observed::Factorized(&basis.observable),
                     )
                 })
@@ -462,7 +462,7 @@ impl CircuitExecution<'_> {
             .collect::<Result<Vec<_>>>()?;
         match &problem.factorized {
             None => Ok(values[0]),
-            Some(plan) => plan.energy(&values),
+            Some(plan) => plan.energy_reported(&values),
         }
     }
 }
@@ -815,15 +815,15 @@ impl CircuitExecution<'_> {
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
-            let no_rotation: &[(String, f64)] = &[];
-            let bases: Vec<(&[(String, f64)], Observed<'_, T>)> = match &problem.factorized {
+            let no_rotation: Vec<(String, f64)> = Vec::new();
+            let bases: Vec<(Vec<(String, f64)>, Observed<'_, T>)> = match &problem.factorized {
                 None => vec![(no_rotation, Observed::Hamiltonian(&problem.hamiltonian))],
                 Some(plan) => plan
                     .bases
                     .iter()
                     .map(|basis| {
                         (
-                            basis.rotation.as_slice(),
+                            basis.reported_rotation(),
                             Observed::Factorized(&basis.observable),
                         )
                     })
@@ -857,7 +857,7 @@ impl CircuitExecution<'_> {
                 energies.push((
                     match &problem.factorized {
                         None => values[0],
-                        Some(plan) => plan.energy(&values)?,
+                        Some(plan) => plan.energy_reported(&values)?,
                     },
                     0.,
                 ));

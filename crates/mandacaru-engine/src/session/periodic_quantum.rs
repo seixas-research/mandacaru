@@ -23,6 +23,7 @@ use mandacaru_math::storage::Precision;
 use mandacaru_math::units::{self, energy_factor, EnergyConversion, Quantity};
 use mandacaru_math::{derived, Context, Error, Geometry, LengthUnit, Result};
 use mandacaru_molecular::double_factorized::Representation;
+use mandacaru_molecular::real::MolecularReal;
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 use mandacaru_quantum::hva::HvaOptions;
 use mandacaru_quantum::model::{Measurement, ProblemOptions};
@@ -518,15 +519,42 @@ impl PeriodicQuantum {
             return Err(Error::Invalid("one moment per atom".into()));
         }
         let cell = &self.supercell;
-        let integrals = MolecularIntegrals::supercell(
-            ctx,
-            geometry,
-            cell.mesh,
-            &cell.basis_spec,
-            cell.spacing_bohr,
-            cell.cholesky_tolerance,
-            cell.precision,
-        )?;
+        match cell.precision {
+            Precision::Float64 => self.supercell_energy_of(
+                MolecularIntegrals::supercell(
+                    ctx,
+                    geometry,
+                    cell.mesh,
+                    &cell.basis_spec,
+                    cell.spacing_bohr,
+                    cell.cholesky_tolerance,
+                )?,
+                geometry,
+                moments,
+            ),
+            Precision::Float32 => self.supercell_energy_of(
+                MolecularIntegrals::<f32>::supercell_in(
+                    ctx,
+                    geometry,
+                    cell.mesh,
+                    &cell.basis_spec,
+                    cell.spacing_bohr,
+                    cell.cholesky_tolerance,
+                )?,
+                geometry,
+                moments,
+            ),
+        }
+    }
+
+    /// [`Self::supercell_energy`] from the supercell integrals, in their scalar.
+    fn supercell_energy_of<R: MolecularReal>(
+        &self,
+        integrals: MolecularIntegrals<R>,
+        geometry: &Geometry,
+        moments: &[f64],
+    ) -> Result<SupercellEnergy> {
+        let cell = &self.supercell;
         let cells = integrals
             .supercell
             .as_ref()

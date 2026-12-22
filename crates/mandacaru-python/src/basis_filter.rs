@@ -73,6 +73,42 @@ fn filter_cutoff_wavevector(energy_ev: Option<f64>, spacing_bohr: Option<f64>) -
     }
 }
 
+/// `(cutoff, capped, clearly_coarser)` of the default filter cutoff on a grid whose coarsest step
+/// is `spacing_bohr` (`filter::default_cutoff`): the Nyquist cutoff of the default grid, capped by
+/// the grid in use.
+#[pyfunction]
+fn default_filter_cutoff(spacing_bohr: f64) -> PyResult<(f64, bool, bool)> {
+    let d = filter::default_cutoff(spacing_bohr).map_err(error)?;
+    Ok((d.k_c, d.capped, d.clearly_coarser))
+}
+
+/// `(cutoff, request_cutoff, capped, clearly_coarser)` of a normalized `filter_cutoff` option that is on
+/// (`True` for `"auto"`, `"default"`, or an energy in eV) on a grid whose coarsest step is
+/// `spacing_bohr` (`filter::resolve`): `request_cutoff` is `None` when the cutoff follows the grid.
+#[pyfunction]
+#[pyo3(signature = (spec, spacing_bohr=None))]
+fn filter_resolution(
+    spec: &Bound<'_, PyAny>,
+    spacing_bohr: Option<f64>,
+) -> PyResult<(f64, Option<f64>, bool, bool)> {
+    let spec = if let Ok(text) = spec.extract::<String>() {
+        match text.as_str() {
+            "default" => filter::Spec::Default,
+            _ => {
+                return Err(error(mandacaru_math::Error::Invalid(format!(
+                    "unknown filter option {text:?}"
+                ))))
+            }
+        }
+    } else if spec.is_instance_of::<pyo3::types::PyBool>() {
+        filter::Spec::Auto
+    } else {
+        filter::Spec::EnergyEv(spec.extract::<f64>()?)
+    };
+    let r = filter::resolve(spec, spacing_bohr).map_err(error)?;
+    Ok((r.k_c, r.request, r.capped, r.clearly_coarser))
+}
+
 /// `k^2 / 2` in eV for `k` in 1/Bohr (`derived::free_energy_ev`).
 #[pyfunction]
 fn free_energy_ev(k: f64) -> PyResult<f64> {
@@ -84,6 +120,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RADIAL_FILTER_METHODS", Method::NAMES.to_vec())?;
     m.add_function(wrap_pyfunction!(radial_filter, m)?)?;
     m.add_function(wrap_pyfunction!(filter_cutoff_wavevector, m)?)?;
+    m.add(
+        "DEFAULT_FILTER_SPACING_ANGSTROM",
+        filter::DEFAULT_SPACING_ANGSTROM,
+    )?;
+    m.add_function(wrap_pyfunction!(default_filter_cutoff, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_resolution, m)?)?;
     m.add_function(wrap_pyfunction!(free_energy_ev, m)?)?;
     Ok(())
 }

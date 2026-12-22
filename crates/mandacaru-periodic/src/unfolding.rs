@@ -4,10 +4,11 @@
 
 use crate::bloch_mesh::Sampler;
 use crate::invalid;
-use crate::real::read_samples;
+use crate::real::{read_samples, PeriodicReal};
 use crate::screening::transitions::components_of;
-use mandacaru_math::{fft::Fft3, Result, C64};
+use mandacaru_math::{fft::Fft3, Real, Result};
 use nalgebra::Matrix3;
+use num_complex::Complex;
 use std::f64::consts::TAU;
 
 /// Broadening lineshape for the spectral function $A(\mathbf{k}, E)$.
@@ -179,11 +180,17 @@ pub fn fold_kpoints(kpoints_pc_frac: &[[f64; 3]], m_mat: &[[i64; 3]; 3]) -> Resu
 
 /// Computes unfolded supercell band energies and spectral weights $P_{\mathbf{K}m}(\mathbf{k})$
 /// along `kpoints_pc_frac` for any diagonal or non-diagonal supercell matrix `m_mat`.
-pub fn unfold_bands(
-    sampler: &Sampler<'_, f64>,
+///
+/// The transforms and the powers are formed in the scalar `R` of the calculation; the bands and
+/// weights are reported to the float64 [`UnfoldedBands`] (the outside interface of the spectra).
+pub fn unfold_bands<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     kpoints_pc_frac: &[[f64; 3]],
     m_mat: &[[i64; 3]; 3],
-) -> Result<UnfoldedBands> {
+) -> Result<UnfoldedBands>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let folded = fold_kpoints(kpoints_pc_frac, m_mat)?;
     let crystal = sampler.crystal;
     let ctx = &crystal.context;
@@ -192,7 +199,7 @@ pub fn unfold_bands(
     let all_bands: Vec<usize> = (0..n_bands).collect();
     let shape = crystal.grid.index.shape();
     let n_pts = crystal.grid.index.points();
-    let mut fft = Fft3::<f64>::new(ctx, shape)?;
+    let mut fft = Fft3::<R>::new(ctx, shape)?;
 
     let adj = adjugate_i64(m_mat);
     let det = folded.multiplicity;
@@ -213,7 +220,7 @@ pub fn unfold_bands(
 
     // Map unique K coordinates to unique index (Sampler::visit_listed visits in listed order).
     let mut k_counter = vec![0usize; n_spin];
-    let mut work = vec![C64::new(0.0, 0.0); n_pts];
+    let mut work = vec![Complex::new(R::ZERO, R::ZERO); n_pts];
 
     sampler.visit_listed(&folded.unique_k_sc, &vec![all_bands; n_spin], |s, frame| {
         let u_idx = k_counter[s];
@@ -221,7 +228,7 @@ pub fn unfold_bands(
         let k_sc = folded.unique_k_sc[u_idx];
         let components = frame.components;
         let e_slice = frame.energies.as_slice();
-        let raw = read_samples::<f64>(ctx, &frame.samples, 0, components * n_bands * n_pts)?;
+        let raw = read_samples::<R>(ctx, &frame.samples, 0, components * n_bands * n_pts)?;
 
         // Build integer membership masks for each distinct G0 queried at this unique K.
         let queries = &queries_at_unique[u_idx];
@@ -245,8 +252,8 @@ pub fn unfold_bands(
             .collect();
 
         for band in 0..n_bands {
-            let mut g_power = vec![0.0f64; n_pts];
-            let mut total_power = 0.0f64;
+            let mut g_power = vec![R::ZERO; n_pts];
+            let mut total_power = R::ZERO;
             for c in 0..components {
                 let psi = components_of(&raw, n_bands, n_pts, components, band)[c];
                 // Strip e^{i K . r} to obtain periodic u_{Km}(r) before 3D FFT.
@@ -258,16 +265,16 @@ pub fn unfold_bands(
                     total_power += p;
                 }
             }
-            let inv_tot = if total_power > 1e-30 {
-                1.0 / total_power
+            let inv_tot = if total_power > R::constant(1e-30) {
+                R::ONE / total_power
             } else {
-                0.0
+                R::ZERO
             };
             for (q_i, &(path_idx, _)) in queries.iter().enumerate() {
-                let sub_power: f64 = masks[q_i].iter().map(|&gi| g_power[gi]).sum();
+                let sub_power: R = masks[q_i].iter().map(|&gi| g_power[gi]).sum();
                 let offset = (s * n_k_pc + path_idx) * n_bands + band;
-                eigenvalues[offset] = e_slice[band];
-                weights[offset] = sub_power * inv_tot;
+                eigenvalues[offset] = e_slice[band].report();
+                weights[offset] = (sub_power * inv_tot).report();
             }
         }
         Ok(())
@@ -480,7 +487,12 @@ fn build_fft_g_vectors(shape: [usize; 3]) -> Vec<[i64; 3]> {
     out
 }
 
-fn strip_bloch_phase(shape: [usize; 3], k_sc: [f64; 3], psi: &[C64], out: &mut [C64]) {
+fn strip_bloch_phase<R: Real>(
+    shape: [usize; 3],
+    k_sc: [f64; 3],
+    psi: &[Complex<R>],
+    out: &mut [Complex<R>],
+) {
     let [n0, n1, n2] = shape;
     let inv0 = 1.0 / n0 as f64;
     let inv1 = 1.0 / n1 as f64;
@@ -492,7 +504,8 @@ fn strip_bloch_phase(shape: [usize; 3], k_sc: [f64; 3], psi: &[C64], out: &mut [
             let f01 = f0 + i1 as f64 * inv1 * k_sc[1];
             for i2 in 0..n2 {
                 let phase = -TAU * (f01 + i2 as f64 * inv2 * k_sc[2]);
-                let rot = C64::new(phase.cos(), phase.sin());
+                let angle = R::constant(phase);
+                let rot = Complex::new(angle.cos(), angle.sin());
                 out[idx] = psi[idx] * rot;
                 idx += 1;
             }

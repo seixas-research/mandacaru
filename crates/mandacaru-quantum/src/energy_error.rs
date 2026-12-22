@@ -157,12 +157,12 @@ impl Plan {
     /// The plan of a factorized measurement: each basis is a rotation and an observable (diagonal
     /// in the standard case, or split into QWC groups when tapering conjugated a non-commuting
     /// rotation back into the observable).
-    pub fn factorized(
+    pub fn factorized<T: Scalar>(
         ctx: &Context,
-        plan: &super::factorized_measurement::FactorizedMeasurement,
+        plan: &super::factorized_measurement::FactorizedMeasurement<T>,
     ) -> Result<Self> {
         let mut bases = Vec::with_capacity(plan.bases.len());
-        let mut constant = plan.constant;
+        let mut constant = plan.constant.report();
         let mut n = 0;
         for basis in &plan.bases {
             n = basis.observable.n;
@@ -174,14 +174,14 @@ impl Plan {
                     break;
                 }
                 if t.z == 0 {
-                    constant += t.coefficient.re;
+                    constant += t.coefficient.re.report();
                 } else {
-                    strings.push((t.z, t.coefficient.re));
+                    strings.push((t.z, t.coefficient.re.report()));
                 }
             }
             if !has_x {
                 bases.push(Basis {
-                    tail: basis.rotation.clone(),
+                    tail: basis.reported_rotation(),
                     strings,
                     products: Vec::new(),
                 });
@@ -189,7 +189,7 @@ impl Plan {
                 let mut terms = Vec::new();
                 for t in &basis.observable.terms {
                     if (t.x, t.z) == (0, 0) {
-                        constant += t.coefficient.re;
+                        constant += t.coefficient.re.report();
                     } else {
                         terms.push(t);
                     }
@@ -197,7 +197,7 @@ impl Plan {
                 let labels: Vec<String> = terms.iter().map(|t| t.label(n)).collect();
                 let groups = qwc(ctx, &labels, None)?;
                 for (letters, members) in &groups.groups {
-                    let mut tail = basis.rotation.clone();
+                    let mut tail = basis.reported_rotation();
                     for (j, c) in letters.bytes().enumerate() {
                         let bit = 1u64 << (n - 1 - j);
                         let rotation = |x: u64, z: u64| Term {
@@ -216,7 +216,7 @@ impl Plan {
                     }
                     let strings: Vec<(u64, f64)> = members
                         .iter()
-                        .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re))
+                        .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re.report()))
                         .collect();
                     bases.push(Basis {
                         tail,

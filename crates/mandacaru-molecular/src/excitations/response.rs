@@ -43,15 +43,6 @@ use num_complex::Complex;
 /// Points per block of the grid passes.
 const BLOCK: usize = 2048;
 
-/// The matrix `m` widened to float64 (exact), for the PAW tables that are held in float64.
-pub(super) fn widened<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<f64> {
-    m.map(|v| v.report())
-}
-/// The float64 matrix `m` rounded once into `R`.
-pub(super) fn rounded<R: MolecularReal>(m: DMatrix<f64>) -> DMatrix<R> {
-    m.map(R::constant)
-}
-
 /// The parts of the pair factors of `eri`, in the order every walker below visits them: the
 /// corrections of an augmentation, then the Cholesky columns of its base.
 enum Part<'a, R: MolecularReal = f64> {
@@ -147,14 +138,16 @@ pub(super) fn rotated_factors<R: MolecularReal>(
     frame: &DMatrix<R>,
 ) -> Result<Vec<Leaf>> {
     let mut out = Vec::new();
-    // The leaves are float64 tables: a PAW correction rotates by the exactly widened frame, a
-    // Cholesky column is rotated in `R` and held widened (exact).
-    let wide = frame.map(|v| v.report());
+    // The leaves are stored as exact float64 widenings: a PAW correction and a Cholesky column
+    // are both rotated in `R` and held widened.
     for part in parts(eri)? {
         match part {
-            Part::Corrections(correction) => {
-                out.extend(correction.rotated(&wide).into_iter().map(|(_, leaf)| leaf))
-            }
+            Part::Corrections(correction) => out.extend(
+                correction
+                    .rotated_in(frame)
+                    .into_iter()
+                    .map(|(_, leaf)| leaf),
+            ),
             Part::Columns(eri) => {
                 for column in 0..eri.factor_count().unwrap_or(0) {
                     out.push(Leaf::dense(
@@ -176,8 +169,8 @@ pub(super) struct Factors<R: MolecularReal = f64> {
 }
 impl<R: MolecularReal> Factors<R> {
     /// The factors of `eri` (and their `oo`, `vv` blocks when `exchange`), in `orbitals`. A
-    /// Cholesky column is transformed in `R`; a PAW correction (a float64 table) is applied to
-    /// the orbitals widened exactly and rounded once.
+    /// Cholesky column is transformed in `R`; a PAW correction (a stored table) is lifted into `R`
+    /// once and applied there.
     pub(super) fn new(
         eri: &Eri<R>,
         orbitals: &DMatrix<R>,
@@ -189,7 +182,6 @@ impl<R: MolecularReal> Factors<R> {
             orbitals.columns(0, o).into_owned(),
             orbitals.columns(o, m - o).into_owned(),
         );
-        let (co_wide, cv_wide) = (widened(&co), widened(&cv));
         let mut out = Self {
             weights: vec![],
             ov: vec![],
@@ -200,10 +192,10 @@ impl<R: MolecularReal> Factors<R> {
             out.weights.push(R::constant(weight));
             match factor {
                 Factor::Correction(factor) => {
-                    out.ov.push(rounded(factor.block(&co_wide, &cv_wide)));
+                    out.ov.push(factor.block(&co, &cv));
                     if exchange {
-                        out.oo.push(rounded(factor.block(&co_wide, &co_wide)));
-                        out.vv.push(rounded(factor.block(&cv_wide, &cv_wide)));
+                        out.oo.push(factor.block(&co, &co));
+                        out.vv.push(factor.block(&cv, &cv));
                     }
                 }
                 Factor::Column(b) => {
@@ -264,7 +256,7 @@ pub struct Response<'a, R: MolecularReal = f64> {
     exchange: R,
     /// A screened hybrid's spheres and the ground-state density, for the spin-polarizing
     /// (triplet) part of their semilocal short-range exchange.
-    polarization: Option<crate::paw::SphereKernels>,
+    polarization: Option<crate::paw::SphereKernels<R>>,
     /// The r2SCAN kernel, the gradients of the canonical orbitals (`[axis][orbital][point]`) and
     /// the weights `v_tau / n` of the current-density term of `A - B` (`[spin][point]`).
     meta: Option<(xc_kernel::MetaKernel<R>, Buffer<R>, Buffer<R>)>,
@@ -669,12 +661,12 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                 response.poisson = singlet;
                 if singlet {
                     if let Some(paw) = paw {
-                        let co = widened(&response.orbitals.columns(0, o).into_owned());
-                        let cv = widened(&response.orbitals.columns(o, v).into_owned());
+                        let co = response.orbitals.columns(0, o).into_owned();
+                        let cv = response.orbitals.columns(o, v).into_owned();
                         response.pairs = paw
                             .pairs
                             .iter()
-                            .map(|(w, b)| (w, rounded(b.block(&co, &cv))))
+                            .map(|(w, b)| (w, b.block(&co, &cv)))
                             .collect();
                     }
                 }
@@ -742,8 +734,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                         response.exchange = R::constant(screening.fraction);
                         if !singlet {
                             if let Some(terms) = screening.spin.as_ref() {
-                                // The spheres' polarization functional is held in float64.
-                                let d = density.map(|z| z.re.report());
+                                let d = density.map(|z| z.re);
                                 response.polarization =
                                     Some(terms.polarization_kernel(ctx, &d, &d)?);
                             }
@@ -856,9 +847,9 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                 let c = &self.orbitals;
                 let (co, cv) = (c.columns(0, self.o), c.columns(self.o, self.v));
                 let change = co * y * cv.transpose();
-                let change = widened(&(&change + change.transpose()));
+                let change = &change + change.transpose();
                 let [up, _] = kernels.apply(&change, &(-&change))?;
-                *k -= co.transpose() * rounded::<R>(up) * cv * self.exchange;
+                *k -= co.transpose() * &up * cv * self.exchange;
             }
         }
         let pairs = self.o * self.v;

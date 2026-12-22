@@ -21,6 +21,7 @@ import pytest
 from ase import Atoms
 
 from mandacaru import Mandacaru, _native
+from mandacaru.integrations import bloch
 from mandacaru.units import HARTREE_TO_EV
 from mandacaru.utils import parse_output
 
@@ -522,7 +523,7 @@ def paw_h2_chain(method="vqe", size=(2, 1, 1), **options):
     SZ, four supercell orbitals on two cells (8 qubits)."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
                   cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-    atoms.calc = Mandacaru(method=method, basis="PAW-LCAO", grid_spacing=0.2,
+    atoms.calc = Mandacaru(method=method, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.2,
                            mapping="jordan_wigner", kpts={"size": size, "gamma": True},
                            optimizer=SLSQP, trace=False, **REAL, **options)
     return atoms
@@ -567,6 +568,24 @@ class TestThePawLcaoSupercell:
         assert spectral.ground_energy == pytest.approx(
             2 * paw_solved().calc.results["energy"], abs=1e-9)
 
+    def test_a_float32_paw_supercell_runs_in_float32_and_follows_float64(self):
+        """The Bloch analyses of a PAW-LCAO supercell run in the scalar of the calculation: the
+        unfolded bands and the spectral function of a float32 run are float32 and agree with the
+        float64 run at a per-type tolerance (measured 2026-12-21: the energy differs by 1.5e-3 eV,
+        gated at 5e-3; the sum rule to 1e-4)."""
+        wide = paw_solved().calc
+        atoms = paw_h2_chain("vqe", precision="float32")
+        atoms.get_potential_energy()
+        narrow = atoms.calc
+        assert narrow.results["energy"] == pytest.approx(wide.results["energy"], abs=5e-3)
+        bands32, weights32 = bloch.bands_at(narrow, [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+        bands64, _ = bloch.bands_at(wide, [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+        assert bands32.dtype == np.float32 and weights32.dtype == np.float32
+        assert np.allclose(bands32, bands64, atol=1e-3)
+        spectral = narrow.get_spectral_function(eta=0.1)
+        assert np.allclose(spectral.sum_rule, 1.0, atol=1e-4)
+        assert spectral.ground_energy == pytest.approx(2 * narrow.results["energy"], abs=5e-3)
+
     def test_the_analytic_force_sums_to_the_egg_box(self):
         """The calculator's force on the PAW supercell is analytic
         (the Rust gradient of the energy per cell, the Z-vector included). It sums to the slope of
@@ -596,7 +615,7 @@ class TestThePawLcaoSupercell:
         """S4-7: the split-group guard on a +-k cut of the PAW supercell (LiH, three cells)."""
         atoms = Atoms("LiH", positions=[[0.0, 0.0, 0.0], [1.6, 0.05, 0.0]],
                       cell=np.diag([3.2, 6.0, 6.0]), pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
+        atoms.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                                kpts={"size": (3, 1, 1), "gamma": True},
                                active_space={"orbitals": 3, "frozen": [0, 1]},
                                optimizer=SLSQP, trace=False, **REAL)
@@ -621,7 +640,7 @@ class TestThePawLcaoSupercell:
             def cell():
                 return bulk("Si", "diamond", a=5.43)
             size, active = (2, 1, 1), {"orbitals": 4, "frozen": [0, 1, 2, 3, 4, 5]}
-        common = dict(basis="PAW-LCAO", grid_spacing=0.25, trace=False)
+        common = dict(basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25, trace=False)
         crystal = cell()
         crystal.calc = Mandacaru(method="dft", xc="lda", kpts={"size": (1, 1, 1), "gamma": True},
                                  **common)
@@ -659,7 +678,7 @@ class TestThePawLcaoSupercell:
         analytic forces to < 1e-6 eV/A and satisfying the translational sum rule."""
         common = dict(
             method="vqe",
-            basis="PAW-LCAO",
+            basis={"name": "PAW-LCAO", "size": "SZ"},
             grid_spacing=0.25,
             mapping="jordan_wigner",
             kpts=GAMMA2,
@@ -694,12 +713,12 @@ class TestThePawLcaoSupercell:
 
         paw_k = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-        paw_k.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
+        paw_k.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                                execute_circuits=True, backend_provider="qiskit", shots=0,
                                crystal_orbitals="k-space", trace=False)
         f_circuit = paw_k.get_forces()
         paw_sv = paw_k.copy()
-        paw_sv.calc = Mandacaru(method="vqe", basis="PAW-LCAO", grid_spacing=0.25,
+        paw_sv.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                               crystal_orbitals="k-space", trace=False)
         assert np.allclose(f_circuit, paw_sv.get_forces(), atol=1e-6)
 
@@ -881,7 +900,7 @@ class TestCrystalSymmetryIntegration:
     def test_native_periodic_double_group_band_irreps_kpath_and_dipole_selection(self):
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="dft", xc="pbe", basis="PAW-LCAO", grid_spacing=0.25,
+        atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                                kpts={"size": (2, 1, 1), "gamma": True}, trace=False)
         e = atoms.get_potential_energy()
         assert np.isfinite(e)
@@ -914,7 +933,7 @@ class TestTheBasisBlockOfAPawSupercell:
     def h2_chain(**log):
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
                       cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.3,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.3,
                                kpts=GAMMA2, max_iterations=1, **REAL, **log)
         return atoms
 

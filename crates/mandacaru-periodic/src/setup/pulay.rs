@@ -25,8 +25,8 @@ use super::{
 };
 use crate::{gradient::ordered_sum, invalid, real::PeriodicReal};
 use mandacaru_math::{
-    fft::Fft3, gemm::complex_product, product, reciprocal, spline::Cubic, storage::Precision,
-    Buffer, Context, Real, Reservation, Result, SpatialGrid,
+    fft::Fft3, gemm::complex_product, product, reciprocal, spline::Cubic, Buffer, Context, Real,
+    Reservation, Result, SpatialGrid,
 };
 use mandacaru_paw::fields::place_by;
 use nalgebra::{DMatrix, DMatrixView, Matrix3, Vector3};
@@ -34,11 +34,6 @@ use num_complex::{Complex, Complex64};
 use std::ops::Range;
 
 pub type Matrix = DMatrix<Complex64>;
-
-/// `a^H a` without forming an owned adjoint of the grid-sized input.
-fn hermitian_gram(a: &Matrix) -> Result<Matrix> {
-    mandacaru_math::gemm::complex_gram(a.as_slice(), a.nrows(), a.ncols(), 1.)
-}
 
 /// The grid nodes of the home cell as the Bloch kernels read them, and the ball that bounds
 /// them.
@@ -215,7 +210,7 @@ pub fn block_len(functions: usize, points: usize, copies: usize) -> usize {
 
 /// The Bloch sums `(function, point)` of the points `range` of the mesh, with (`slopes`) their
 /// three Cartesian derivatives.
-pub fn block_samples(
+pub fn block_samples<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
@@ -223,7 +218,7 @@ pub fn block_samples(
     k: [f64; 3],
     range: &Range<usize>,
     slopes: bool,
-) -> Result<(Buffer<Complex64>, Vec<Buffer<Complex64>>)> {
+) -> Result<(Buffer<Complex<R>>, Vec<Buffer<Complex<R>>>)> {
     let (m, nb) = (shells.functions(), range.len());
     let all = mesh.points();
     let points = [
@@ -236,7 +231,7 @@ pub fn block_samples(
         region: mesh.region,
         kpoints: &[k],
     };
-    let mut values = ctx.allocate::<Complex64>(product(&[m, nb])?)?;
+    let mut values = ctx.allocate::<Complex<R>>(product(&[m, nb])?)?;
     shells.values(
         ctx,
         &sampling,
@@ -246,7 +241,7 @@ pub fn block_samples(
     let mut derivatives = Vec::new();
     if slopes {
         for axis in 0..3 {
-            let mut rows = ctx.allocate::<Complex64>(product(&[m, nb])?)?;
+            let mut rows = ctx.allocate::<Complex<R>>(product(&[m, nb])?)?;
             shells.derivatives(
                 ctx,
                 &sampling,
@@ -317,24 +312,16 @@ pub fn cross_streamed_blocks<R: PeriodicReal>(
     while start < n {
         let range = start..(start + block).min(n);
         let nb = range.len();
-        let (values, slopes) = block_samples(ctx, shells, lattice, mesh, k, &range, true)?;
-        // The weighted ket (`m x nb` of the scalar `R`), twice as the float64 form held it, and
-        // below float64 the rounded copies of the values and of the slope being read.
+        // The values and slopes of the block are formed in `R` by the shell kernels.
+        let (values, slopes) = block_samples::<R>(ctx, shells, lattice, mesh, k, &range, true)?;
+        // The weighted ket (`m x nb` of the scalar `R`), twice.
         let element = std::mem::size_of::<Complex<R>>();
-        let rounded_copies = if R::PRECISION == Precision::Float64 {
-            0
-        } else {
-            2
-        };
-        let _held = ctx.reserve(product(&[m, nb, element, 2 + rounded_copies])?)?;
-        // The geometry samples of the block, rounded once to the scalar of the contraction (at
-        // float64 they are read as they are).
-        let mut value_scratch = Vec::new();
-        let values = R::geometry(values.as_slice(), &mut value_scratch);
-        let (mut slope_scratch, mut block_scratch) = (Vec::new(), DMatrix::zeros(0, 0));
+        let _held = ctx.reserve(product(&[m, nb, element, 2])?)?;
+        let values = values.as_slice();
+        let mut block_scratch = DMatrix::zeros(0, 0);
         let dv = R::constant(mesh.dv);
         for (axis, slope) in slopes.iter().enumerate() {
-            let slope = R::geometry(slope.as_slice(), &mut slope_scratch);
+            let slope = slope.as_slice();
             for (ket, to) in kets.iter().zip(out.iter_mut()) {
                 let weighted;
                 let view = match ket {
@@ -552,39 +539,64 @@ pub fn kinetic_form(
     Ok(a.adjoint() * b)
 }
 
+/// The Hermitian Gram matrix `scale a^H a` of the samples `a` (column-major, `rows` points by
+/// `columns` functions) in the scalar `R`: the float32 one through the product that may run on
+/// the device, the float64 one the plain loops.
+pub(crate) fn gram_of<R: PeriodicReal>(
+    ctx: &Context,
+    a: &[Complex<R>],
+    rows: usize,
+    columns: usize,
+    scale: R,
+) -> Result<DMatrix<Complex<R>>> {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float32 {
+        mandacaru_math::gemm::complex_gram_in(ctx, a, rows, columns, scale)
+    } else {
+        mandacaru_math::gemm::complex_gram(a, rows, columns, scale)
+    }
+}
+
 /// Kinetic matrix with the same orbitals on both sides. Weighting the single
 /// transform by sqrt(w) gives the same bilinear form while avoiding a second
-/// full orbital-grid transform and its workspace.
-pub fn kinetic_self(
+/// full orbital-grid transform and its workspace. In the scalar of the samples.
+pub fn kinetic_self<R: PeriodicReal>(
     ctx: &Context,
     grid: &SpatialGrid,
     mesh: &Mesh,
     k: [f64; 3],
-    samples: &[Complex64],
+    samples: &[Complex<R>],
     functions: usize,
-) -> Result<Matrix> {
-    let mut fft = Fft3::new(ctx, grid.index.shape())?;
-    let mut weights = kinetic_weights(ctx, grid, mesh, k)?;
-    for weight in &mut weights {
-        *weight = weight.sqrt();
-    }
+) -> Result<DMatrix<Complex<R>>> {
+    let mut fft = Fft3::<R>::new(ctx, grid.index.shape())?;
+    let weights: Vec<R> = kinetic_weights(ctx, grid, mesh, k)?
+        .into_iter()
+        .map(|weight| R::constant(weight.sqrt()))
+        .collect();
     let (mut transformed, _held) = periodic_parts(ctx, &mut fft, mesh, k, samples, functions)?;
     for mut column in transformed.column_iter_mut() {
         for (value, weight) in column.iter_mut().zip(&weights) {
             *value *= *weight;
         }
     }
-    hermitian_gram(&transformed)
+    gram_of(
+        ctx,
+        transformed.as_slice(),
+        transformed.nrows(),
+        transformed.ncols(),
+        R::ONE,
+    )
 }
 
-/// Same-basis kinetic matrix without materializing the mesh coordinate arrays.
-pub fn kinetic_grid(
+/// Same-basis kinetic matrix without materializing the mesh coordinate arrays, in the scalar of
+/// the samples: the phase, the transform, the weights and the Gram matrix are all in `R` (the
+/// geometry tables, the Bloch phase and the weights, rounded once from float64).
+pub fn kinetic_grid<R: PeriodicReal>(
     ctx: &Context,
     grid: &SpatialGrid,
     k: [f64; 3],
-    samples: &[Complex64],
+    samples: &[Complex<R>],
     functions: usize,
-) -> Result<Matrix> {
+) -> Result<DMatrix<Complex<R>>> {
     let n = grid.index.points();
     if samples.len() != product(&[n, functions])? {
         return Err(invalid(
@@ -593,23 +605,23 @@ pub fn kinetic_grid(
     }
     let dv = grid.step.determinant().abs();
     let symbols = reciprocal::bloch(ctx, grid, k)?;
-    let _weights_held = ctx.reserve(product(&[n, 8])?)?;
-    let weights: Vec<f64> = symbols
+    let _weights_held = ctx.reserve(product(&[n, std::mem::size_of::<R>()])?)?;
+    let weights: Vec<R> = symbols
         .squares
         .as_slice()
         .iter()
-        .map(|s| (0.5 * s / (dv * n as f64)).sqrt() * dv)
+        .map(|s| R::constant((0.5 * s / (dv * n as f64)).sqrt() * dv))
         .collect();
     drop(symbols);
-    let mut phase = ctx.allocate::<Complex64>(n)?;
+    let mut phase = ctx.allocate::<Complex<R>>(n)?;
     for (j, value) in phase.as_mut_slice().iter_mut().enumerate() {
         let r = grid.point(j);
         let angle = -(k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
-        *value = Complex64::new(angle.cos(), angle.sin());
+        *value = Complex::new(R::constant(angle.cos()), R::constant(angle.sin()));
     }
-    let _held = ctx.reserve(product(&[n, functions, 16])?)?;
-    let mut transformed = vec![Complex64::new(0., 0.); n * functions];
-    let mut fft = Fft3::new(ctx, grid.index.shape())?;
+    let _held = ctx.reserve(product(&[n, functions, std::mem::size_of::<Complex<R>>()])?)?;
+    let mut transformed = vec![Complex::new(R::ZERO, R::ZERO); n * functions];
+    let mut fft = Fft3::<R>::new(ctx, grid.index.shape())?;
     for (to, from) in transformed.chunks_mut(n).zip(samples.chunks(n)) {
         for ((target, source), factor) in to.iter_mut().zip(from).zip(phase.as_slice()) {
             *target = *source * factor;
@@ -619,76 +631,24 @@ pub fn kinetic_grid(
             *target *= *factor;
         }
     }
-    let transformed = Matrix::from_vec(n, functions, transformed);
-    hermitian_gram(&transformed)
+    gram_of(ctx, &transformed, n, functions, R::ONE)
 }
 
-/// [`kinetic_grid`] of float32 samples, in float32: the phase, the transform and the weights
-/// act on complex64 rows (half the workspace of the float64 form), and the Gram matrix of the
-/// transformed rows is the small float64 result.
-pub fn kinetic_grid_f32(
-    ctx: &Context,
-    grid: &SpatialGrid,
-    k: [f64; 3],
-    samples: &[num_complex::Complex32],
-    functions: usize,
-) -> Result<Matrix> {
-    use num_complex::Complex32;
-    let n = grid.index.points();
-    if samples.len() != product(&[n, functions])? {
-        return Err(invalid(
-            "orbital samples do not match the grid and function count",
-        ));
-    }
-    let dv = grid.step.determinant().abs();
-    let symbols = reciprocal::bloch(ctx, grid, k)?;
-    let _weights_held = ctx.reserve(product(&[n, 4])?)?;
-    let weights: Vec<f32> = symbols
-        .squares
-        .as_slice()
-        .iter()
-        .map(|s| ((0.5 * s / (dv * n as f64)).sqrt() * dv) as f32)
-        .collect();
-    drop(symbols);
-    let mut phase = ctx.allocate::<Complex32>(n)?;
-    for (j, value) in phase.as_mut_slice().iter_mut().enumerate() {
-        let r = grid.point(j);
-        let angle = -(k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
-        *value = Complex32::new(angle.cos() as f32, angle.sin() as f32);
-    }
-    let _held = ctx.reserve(product(&[n, functions, 8])?)?;
-    let mut transformed = vec![Complex32::new(0., 0.); n * functions];
-    let mut fft = Fft3::<f32>::new(ctx, grid.index.shape())?;
-    for (to, from) in transformed.chunks_mut(n).zip(samples.chunks(n)) {
-        for ((target, source), factor) in to.iter_mut().zip(from).zip(phase.as_slice()) {
-            *target = *source * factor;
-        }
-        fft.transform(to, false)?;
-        for (target, factor) in to.iter_mut().zip(&weights) {
-            *target *= *factor;
-        }
-    }
-    mandacaru_math::gemm::complex_gram_f32(ctx, &transformed, n, functions, 1.)
-        .map(|gram| gram.map(|v| mandacaru_math::C64::new(f64::from(v.re), f64::from(v.im))))
-}
-
-/// [`kinetic_grid`] dispatched over [`mandacaru_math::storage::ComplexSamples`].
-pub fn kinetic_grid_samples(
+/// [`kinetic_grid`] dispatched over [`mandacaru_math::storage::ComplexSamples`]: the stack as
+/// the scalar `R` (the stored rows when held in `R`, otherwise read into a table of `R`).
+pub fn kinetic_grid_samples<R: PeriodicReal>(
     ctx: &Context,
     grid: &SpatialGrid,
     k: [f64; 3],
     samples: &mandacaru_math::storage::ComplexSamples,
     functions: usize,
-) -> Result<Matrix> {
-    use mandacaru_math::storage::ComplexSamples;
-    match samples {
-        ComplexSamples::Float64(buf) => kinetic_grid(ctx, grid, k, buf.as_slice(), functions),
-        ComplexSamples::Float32(buf) => kinetic_grid_f32(ctx, grid, k, buf.as_slice(), functions),
-        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
-            let expanded = samples.read(ctx)?;
-            kinetic_grid(ctx, grid, k, &expanded, functions)
-        }
+) -> Result<DMatrix<Complex<R>>> {
+    if let Some(values) = R::resident(samples) {
+        return kinetic_grid::<R>(ctx, grid, k, values, functions);
     }
+    let mut scratch = vec![Complex::new(R::ZERO, R::ZERO); samples.len()];
+    let rows = R::rows(samples, 0, &mut scratch)?;
+    kinetic_grid::<R>(ctx, grid, k, rows, functions)
 }
 
 /// P2: `G^a = -sum_G conj(FFT[e^{-ik.r} d_a chi_mu]) w(G) FFT[e^{-ik.r} chi_nu]`, the derivative
@@ -814,22 +774,22 @@ pub fn projection(
 /// (the projector and its sphere fixed), `-<d_a chi_mu | p_p>` summed over the images with the
 /// phases of `C`. Translation invariance of the sphere rule makes `-G_C[mu, p]` the derivative
 /// with respect to the center of the projector `p` as well: `dC = P_X G_C - G_C Q_X`.
-pub fn projection_gradient(
+pub fn projection_gradient<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     k: [f64; 3],
     projectors: &[Projector],
-) -> Result<[Matrix; 3]> {
+) -> Result<[crate::gradient::Matrix<R>; 3]> {
     let (m, p) = (shells.functions(), projectors.len());
     let mut out = [
-        Matrix::zeros(0, 0),
-        Matrix::zeros(0, 0),
-        Matrix::zeros(0, 0),
+        crate::gradient::Matrix::<R>::zeros(0, 0),
+        crate::gradient::Matrix::<R>::zeros(0, 0),
+        crate::gradient::Matrix::<R>::zeros(0, 0),
     ];
     for (axis, to) in out.iter_mut().enumerate() {
-        let c = projection_slopes(ctx, shells, lattice, &[k], projectors, Some(axis))?;
-        *to = -Matrix::from_row_slice(m, p, c.as_slice());
+        let c = projection_slopes::<R>(ctx, shells, lattice, &[k], projectors, Some(axis))?;
+        *to = -crate::gradient::Matrix::<R>::from_row_slice(m, p, c.as_slice());
     }
     Ok(out)
 }

@@ -89,11 +89,17 @@ impl Terms {
 
     /// The sum of every entry.
     pub fn total(&self) -> Tensor<f64> {
-        let mut total = [[0.; 3]; 3];
+        self.total_in::<f64>()
+    }
+
+    /// [`Self::total`] summed in the scalar `R` of the crystal (every part is an exact number of
+    /// it, carried as `f64`).
+    pub fn total_in<R: mandacaru_math::Real>(&self) -> Tensor<R> {
+        let mut total = [[R::ZERO; 3]; 3];
         for (_, part) in self.parts() {
             for a in 0..3 {
                 for b in 0..3 {
-                    total[a][b] += part[a][b];
+                    total[a][b] += R::constant(part[a][b]);
                 }
             }
         }

@@ -41,16 +41,7 @@ fn integrals(ctx: &Context, numbers: &[u8], positions: &[[f64; 3]]) -> Molecular
     )
     .unwrap();
     let grid = cube(1);
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 
 /// The middle of the box, in Angstrom.

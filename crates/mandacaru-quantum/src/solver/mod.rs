@@ -226,8 +226,6 @@ pub struct QuantumProblem<T: Scalar = f64> {
     /// `hamiltonian`, `pool` and `basis` live on the tapered register while `encoding` still
     /// describes the fermionic problem.
     pub taper: Option<Taper>,
-    // `factorized` below is a measurement plan for a circuit executor (a float64 outside
-    // interface by contract), held by a problem of any precision.
     /// The pool generators dropped as symmetry-changing by `taper`: their index in the pool as
     /// built, and their label.
     pub dropped: Vec<(usize, String)>,
@@ -235,7 +233,7 @@ pub struct QuantumProblem<T: Scalar = f64> {
     /// molecular model and asked for it (`QuantumProblem::factorize`). Circuit execution then
     /// measures the energy in its `L + 1` bases instead of the qubit-wise commuting groups of
     /// `hamiltonian`; pool gradients stay on the commuting groups.
-    pub factorized: Option<FactorizedMeasurement>,
+    pub factorized: Option<FactorizedMeasurement<T>>,
     pub momentum: Option<mandacaru_algebra::CrystalMomentum>,
     pub point_symmetry: Option<mandacaru_algebra::CrystalPointSymmetry>,
     /// What the point group did to the pool, the one owner of the pruned count the run log
@@ -556,7 +554,7 @@ impl<T: Scalar> QuantumProblem<T> {
     /// problem's encoding (`jordan_wigner`, `parity`, `parity_reduced`, or `bravyi_kitaev`) and
     /// Z2 taper when present, and works with HVA as well as excitation/Pauli pools. Refuses a plan
     /// of another register width.
-    pub fn factorize(&mut self, plan: FactorizedMeasurement) -> Result<()> {
+    pub fn factorize(&mut self, plan: FactorizedMeasurement<T>) -> Result<()> {
         if plan
             .bases
             .iter()

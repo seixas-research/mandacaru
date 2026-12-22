@@ -100,10 +100,7 @@ def _crystal(calculation):
         calculation.calculate(atoms, properties=("energy",))
     periodic = calculation.result.periodic
     if periodic is None:
-        raise ValueError(
-            "Berry phases, curvature and polarization need a periodic crystal: a molecule has no "
-            "Brillouin zone"
-        )
+        raise NotImplementedError("Berry phases, curvature and polarization of a NAO-AE crystal are not built") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("Berry phases, curvature and polarization need a periodic crystal: a molecule has no Brillouin zone")
     return periodic
 
 

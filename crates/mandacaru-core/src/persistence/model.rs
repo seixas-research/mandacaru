@@ -1,7 +1,8 @@
 //! The qubit-Hamiltonian document of a molecular [`Model`]: the molecular layer builds the model,
 //! `persistence` writes it (JSON or Parquet), so the writers live here as an extension trait.
 use super::{invalid, snapshot_table, Document, HAMILTONIAN};
-use mandacaru_math::{Context, Result, C64};
+use mandacaru_math::{Context, Result};
+use mandacaru_molecular::real::MolecularReal;
 use mandacaru_molecular::transform::Model;
 
 /// The file forms of a molecular [`Model`]'s qubit Hamiltonian.
@@ -20,7 +21,9 @@ pub trait ModelDocument {
     ) -> Result<()>;
 }
 
-impl ModelDocument for Model {
+/// The numbers of the file leave the scalar of the model as the `f64` the JSON and Parquet formats
+/// hold (the outside interface: `report`).
+impl<R: MolecularReal> ModelDocument for Model<R> {
     /// The qubit-Hamiltonian document of this model (terms and native term
     /// groups), validated, without a JSON text in between.
     fn document(&self, ctx: &Context, mapping: &str) -> Result<Document> {
@@ -28,9 +31,9 @@ impl ModelDocument for Model {
         let terms: Vec<_> = operator
             .labels()
             .into_iter()
-            .map(|(s, c)| serde_json::json!([s, c.re, c.im]))
+            .map(|(s, c)| serde_json::json!([s, c.re.report(), c.im.report()]))
             .collect();
-        let groups:Vec<_>=operator.decomposition.iter().map(|g|serde_json::json!({"num_qubits":g.n,"terms":g.labels().into_iter().map(|(s,c)|serde_json::json!([s,c.re,c.im])).collect::<Vec<_>>()})).collect();
+        let groups:Vec<_>=operator.decomposition.iter().map(|g|serde_json::json!({"num_qubits":g.n,"terms":g.labels().into_iter().map(|(s,c)|serde_json::json!([s,c.re.report(),c.im.report()])).collect::<Vec<_>>()})).collect();
         let mut value = serde_json::json!({"format":"mandacaru-qubit-hamiltonian","version":1 + u64::from(self.spinor),"num_qubits":operator.n,"mapping":mapping,"num_particles":self.particles,"n_spatial_orbitals":self.m,"metadata":{"energy_unit":"Ha","source_engine":"rust","groups":groups},"terms":terms});
         if self.spinor {
             value["metadata"]["spinor"] = true.into();
@@ -56,8 +59,9 @@ impl ModelDocument for Model {
     ) -> Result<()> {
         use std::fmt::Write as _;
         let operator = self.operator(ctx, mapping)?;
-        let text = |label: &str, c: &C64| {
-            serde_json::to_string(&(label, c.re, c.im)).map_err(|e| invalid(e.to_string()))
+        let text = |label: &str, c: &num_complex::Complex<R>| {
+            serde_json::to_string(&(label, c.re.report(), c.im.report()))
+                .map_err(|e| invalid(e.to_string()))
         };
         // Compact JSON of {"energy_unit","groups","source_engine"}, keys in
         // the order serde_json gives a map.
@@ -69,7 +73,7 @@ impl ModelDocument for Model {
             write!(metadata_json, r#"{{"num_qubits":{},"terms":["#, group.n)
                 .map_err(|e| invalid(e.to_string()))?;
             for (j, (label, c)) in group.labels().into_iter().enumerate() {
-                if !c.re.is_finite() || !c.im.is_finite() {
+                if !c.re.report().is_finite() || !c.im.report().is_finite() {
                     return Err(invalid("real coefficient must be finite"));
                 }
                 if j > 0 {
@@ -92,7 +96,7 @@ impl ModelDocument for Model {
         let terms = operator
             .labels()
             .into_iter()
-            .map(|(label, c)| (label, c.re, c.im))
+            .map(|(label, c)| (label, c.re.report(), c.im.report()))
             .collect();
         let table = snapshot_table::table_from_terms(
             ctx,

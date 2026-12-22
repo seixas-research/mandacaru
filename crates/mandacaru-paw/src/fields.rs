@@ -1,6 +1,8 @@
 //! Radial core models and bounded placement on molecular or periodic grids.
 use super::invalid;
-use mandacaru_math::{finite, product, spline::Cubic, Buffer, Context, Result, SpatialGrid};
+use mandacaru_math::{
+    finite, product, spline::Cubic, storage::Precision, Buffer, Context, Real, Result, SpatialGrid,
+};
 use nalgebra::{Matrix3, Vector3};
 
 pub struct RadialSource {
@@ -17,31 +19,44 @@ pub fn sample_many(
     sources: &[RadialSource],
     kinetic: bool,
 ) -> Result<Buffer<f64>> {
+    sample_many_in::<f64>(ctx, grid, sources, kinetic)
+}
+
+/// [`sample_many`] in the scalar `R`: the splines' curvature is formed in `R` from the stored
+/// tables ([`Cubic::new_in`]), each placed value is evaluated in `R` ([`Cubic::value_slope_in`]
+/// at the distance, a geometric float64 quantity rounded once) and the images are summed in `R`.
+/// For `R = f64` it is `sample_many`.
+pub fn sample_many_in<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    sources: &[RadialSource],
+    kinetic: bool,
+) -> Result<Buffer<R>> {
     ctx.run(|| {
-        let mut total = ctx.allocate::<f64>(grid.index.points())?;
+        let mut total = ctx.allocate::<R>(grid.index.points())?;
         for source in sources {
             let profile = match (&source.kinetic, kinetic) {
-                (Some(stored), true) => Cubic::new(
+                (Some(stored), true) => Cubic::new_in::<R>(
                     ctx,
                     ctx.copy_slice(source.knots.as_slice())?,
                     ctx.copy_slice(stored.as_slice())?,
                 )?,
                 (_, kinetic) => {
-                    let density = Cubic::new(
+                    let density = Cubic::new_in::<R>(
                         ctx,
                         ctx.copy_slice(source.knots.as_slice())?,
                         ctx.copy_slice(source.values.as_slice())?,
                     )?;
                     if kinetic {
-                        core_kinetic(ctx, &density)?
+                        core_kinetic_in::<R>(ctx, &density)?
                     } else {
                         density
                     }
                 }
             };
-            let field = place(ctx, grid, &profile, source.centers.as_slice())?;
+            let field = place_in::<R>(ctx, grid, &profile, source.centers.as_slice())?;
             for (to, from) in total.as_mut_slice().iter_mut().zip(field.as_slice()) {
-                *to += from;
+                *to += *from;
             }
         }
         Ok(total)
@@ -74,6 +89,36 @@ pub fn core_kinetic(ctx: &Context, density: &Cubic) -> Result<Cubic> {
     Cubic::new(ctx, ctx.copy_slice(density.knots.as_slice())?, values)
 }
 
+/// [`core_kinetic`] with the density's value and slope, the floor and the quotient formed in the
+/// scalar `R` from the spline's float64 tables (each rounded once), and the result's curvature
+/// formed in `R` too (float64: [`core_kinetic`] itself).
+pub fn core_kinetic_in<R: Real>(ctx: &Context, density: &Cubic) -> Result<Cubic> {
+    if R::PRECISION == Precision::Float64 {
+        return core_kinetic(ctx, density);
+    }
+    let narrow = |v: &[f64]| v.iter().map(|x| R::constant(*x)).collect::<Vec<R>>();
+    let (x, y, second) = (
+        narrow(density.knots.as_slice()),
+        narrow(density.values.as_slice()),
+        narrow(density.curvature()),
+    );
+    let floor = y
+        .iter()
+        .map(|v| v.mag())
+        .fold(R::ZERO, |m, v| if v > m { v } else { m })
+        * R::constant(1e-12);
+    let mut values = ctx.allocate::<f64>(x.len())?;
+    for (to, &r) in values.as_mut_slice().iter_mut().zip(&x) {
+        let (value, slope) = mandacaru_math::spline::eval_cubic(&x, &y, &second, r);
+        *to = if value > floor {
+            (slope * slope / (R::constant(8.) * value)).report()
+        } else {
+            0.
+        };
+    }
+    Cubic::new_in::<R>(ctx, ctx.copy_slice(density.knots.as_slice())?, values)
+}
+
 pub fn place(
     ctx: &Context,
     grid: &SpatialGrid,
@@ -82,6 +127,18 @@ pub fn place(
 ) -> Result<Buffer<f64>> {
     place_by(ctx, grid, radial, centers, &|distance, _| {
         radial.value_slope(distance).0
+    })
+}
+
+/// [`place`] in the scalar `R` (see [`sample_many_in`]).
+pub fn place_in<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    radial: &Cubic,
+    centers: &[[f64; 3]],
+) -> Result<Buffer<R>> {
+    place_by_support(ctx, grid, radial, centers, None, &|distance, _| {
+        radial.value_slope_in::<R>(R::constant(distance)).0
     })
 }
 
@@ -106,25 +163,49 @@ pub fn place_with_support(
     centers: &[[f64; 3]],
     support: f64,
 ) -> Result<Buffer<f64>> {
+    place_with_support_by(ctx, grid, radial, centers, support, &|distance, _| {
+        radial.value_slope(distance).0
+    })
+}
+
+/// [`place_with_support`] in the scalar `R` (see [`sample_many_in`]).
+pub fn place_with_support_in<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    radial: &Cubic,
+    centers: &[[f64; 3]],
+    support: f64,
+) -> Result<Buffer<R>> {
+    place_with_support_by(ctx, grid, radial, centers, support, &|distance, _| {
+        radial.value_slope_in::<R>(R::constant(distance)).0
+    })
+}
+
+fn place_with_support_by<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    radial: &Cubic,
+    centers: &[[f64; 3]],
+    support: f64,
+    sample: &dyn Fn(f64, [f64; 3]) -> R,
+) -> Result<Buffer<R>> {
     let Some(&max_knot) = radial.knots.as_slice().last() else {
         return Err(invalid("radial field table is empty"));
     };
     if !support.is_finite() || support < 0. || support > max_knot {
         return Err(invalid("radial field support is outside its table"));
     }
-    place_by_support(ctx, grid, radial, centers, Some(support), &|distance, _| {
-        radial.value_slope(distance).0
-    })
+    place_by_support(ctx, grid, radial, centers, Some(support), sample)
 }
 
-fn place_by_support(
+fn place_by_support<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
     radial: &Cubic,
     centers: &[[f64; 3]],
     explicit_support: Option<f64>,
-    sample: &dyn Fn(f64, [f64; 3]) -> f64,
-) -> Result<Buffer<f64>> {
+    sample: &dyn Fn(f64, [f64; 3]) -> R,
+) -> Result<Buffer<R>> {
     if radial.knots.as_slice()[0] < 0. {
         return Err(invalid("radial field nodes must be nonnegative"));
     }
@@ -181,7 +262,7 @@ fn place_by_support(
         }
     }
     product(&limits.map(|v| 2 * v as usize + 1))?;
-    let mut field = ctx.allocate::<f64>(grid.index.points())?;
+    let mut field = ctx.allocate::<R>(grid.index.points())?;
     if peak == 0. {
         return Ok(field);
     }

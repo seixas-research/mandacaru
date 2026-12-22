@@ -1,7 +1,7 @@
 //! The float64 one-body matrices, Lowdin frame and pivoted Cholesky factors of a water molecule
 //! on a grid, as the bit patterns of their sums. The generic scalar of the molecular integrals
 //! must leave a float64 calculation exactly as it was.
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::MolecularIntegrals;
 
 fn bits(values: impl Iterator<Item = f64>) -> u64 {
@@ -22,16 +22,9 @@ fn the_float64_water_integrals_have_their_recorded_digest() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let integrals =
+            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         let eri = integrals.eri().unwrap();
         let m = integrals.m();
         let mut pairs = vec![];
@@ -57,12 +50,14 @@ fn the_float64_water_integrals_have_their_recorded_digest() {
             report.cholesky.map(|c| c.0),
             report.cholesky.and_then(|c| c.1).map(f64::to_bits),
         );
-        // Recorded from the release before the integrals were generic in the scalar.
+        // Recorded on Linux x86_64 (rustc 1.99.1, glibc libm); the Mac aarch64 values before the
+        // integrals were generic in the scalar differed in `one` by one ulp (...a2) and in the
+        // residual (4465305214222557140): the platform's libm, as the committed HEAD gives the same.
         assert_eq!(
             found,
-            "overlap 4058f77d84e2005f kinetic 408b1d75a3494543 one c046dbfe471460a2 lowdin \
+            "overlap 4058f77d84e2005f kinetic 408b1d75a3494543 one c046dbfe471460a3 lowdin \
              401b5bb3e575d64e nuclear 4022634895f3beea eri 403c5cc7eb4c5d86 rank Some(25) \
-             residual Some(4465305214222557140)"
+             residual Some(4465305216169220260)"
         );
     }
     assert_eq!(ctx.memory_used(), 0);

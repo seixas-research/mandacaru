@@ -725,8 +725,8 @@ class TestAMoleculeInABox:
         with pytest.raises(Exception, match="only available for periodic structures"):
             atoms.get_stress()
 
-    def test_a_box_under_twice_the_extent_of_the_charge_is_refused_by_name(self):
-        atoms = self.hydrogen(box=5.0)
+    def test_a_box_under_the_extent_of_the_charge_is_refused_by_name(self):
+        atoms = self.hydrogen(box=3.0)
         atoms.calc = calculator(190.0)
-        with pytest.raises(Exception, match="truncated Coulomb kernel"):
+        with pytest.raises(Exception, match="must vanish at the faces"):
             atoms.get_potential_energy()

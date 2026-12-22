@@ -96,6 +96,22 @@ def test_spin_orbit_ghf_and_vqe_partial_charges_on_hbr():
                 # Bader and Hirshfeld capture H -> Br polarity; bisecting Voronoi
                 # assigns Br's diffuse 4p tail across R/2 to the small H atom.
                 assert q[0] > 0.05 and q[1] < -0.05, f"{method}/{pm}: {q}"
+            if pm == "bader":
+                # HBr is weakly polar (Hirshfeld +0.08): H keeps a basin of its own, so it gives
+                # up less than half an electron. An empty H basin (+0.98) or the bisecting one
+                # (-0.64) are the two ways the attractors of the pseudo-density fail.
+                assert q[0] < 0.5, f"{method}/{pm}: {q}"
+                if method == "ghf":
+                    q_hbr = q[0]
+
+    # The bound above is a sign check (q_H keeps falling with the grid: 0.45, 0.39, 0.24, 0.21
+    # at 0.5, 0.4, 0.3, 0.25 Angstrom). The physical one is the electronegativity ordering of the
+    # hydrogen halides, computed the same way: H gives up more to Cl than to Br.
+    hcl = Atoms("HCl", positions=[[0, 0, 0], [0, 0, 1.275]], cell=[6.0, 6.0, 7.0])
+    hcl.center()
+    hcl.calc = Mandacaru(method="ghf", basis=basis_fr, grid_spacing=0.5)
+    hcl.get_potential_energy()
+    assert hcl.calc.get_partial_charges("bader")[0] > q_hbr
 
 
 def test_periodic_crystal_dft_partial_charges():

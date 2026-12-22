@@ -24,9 +24,9 @@ NI_D = {"Ni": {"l": "d", "U": 3.0, "J": 0.0}}
 CU_D = {"Cu": {"l": "d", "U": 4.0}}
 
 
-def cuh():
-    """CuH in a 7 A periodic box (Gamma only)."""
-    atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[7.0] * 3, pbc=True)
+def cuh(box=7.0):
+    """CuH in a periodic cubic box of ``box`` A (Gamma only)."""
+    atoms = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.46]], cell=[box] * 3, pbc=True)
     atoms.center()
     return atoms
 
@@ -130,7 +130,10 @@ def test_a_molecule_calculates_dft_plus_u():
     assert shell["l"] == "d"
     # Re-pinned 2026-11-16 (was 4.886 on the library before its regeneration, file format 3):
     # 4.84975 on mandacaru-paw 8a6e977, extension sha256 00e4d7ff.
-    assert np.allclose(shell["trace"], [4.850], atol=1e-2)
+    # 2026-12-22: 4.850 -> 4.642 with the default basis (energy_shift 0.02 eV, two semicore
+    # zetas).  The earlier basis, written out, already gives 4.671 on the current library, so
+    # 0.18 of the move is the library and 0.03 the basis; the d shell stays 93 percent full.
+    assert np.allclose(shell["trace"], [4.642], atol=1e-2)
 
 
 H_S = {"H": {"l": "s", "U": 2.0}}
@@ -189,7 +192,7 @@ def test_the_hartree_kernel_runs_hubbard_u_in_real_time():
     molecule.calc = Mandacaru(
         method="dft", xc="pbe", hubbard_u=CU_D, trace=False, basis=SZ, grid_spacing=0.4
     )
-    run = molecule.calc.get_real_time(duration=0.1, time_step=0.01, kernel="hartree")
+    run = molecule.calc.get_real_time(duration=0.1, time_step=0.004, kernel="hartree")  # the default basis is wider (W 10.1 Ha): 0.01 gives dt W 4.18, above the propagator's bound 4
     assert run.worst_norm_error < 1e-10
     assert np.isfinite(run.dipole).all() and len(run.dipole) > 1
 
@@ -647,7 +650,7 @@ def test_amf_form_molecule_and_crystal_end_to_end(tmp_path):
     snap = tmp_path / "cuh_amf.json"
     crystal = cuh()
     crystal.calc = Mandacaru(
-        method="dft", xc="lda", basis=SZ, grid_spacing=0.5, symmetry=False,
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.4, symmetry=False,
         hubbard_u=amf_spec, save_crystal=snap, trace=False,
         smearing={"method": "fermi-dirac", "width": 0.01},
     )
@@ -670,9 +673,26 @@ def test_amf_form_molecule_and_crystal_end_to_end(tmp_path):
     )
 
 
-def test_orthonormal_projector_molecule_and_crystal_end_to_end(tmp_path):
-    """F5-C (U5): projector='orthonormal' vs 'raw' on molecule & crystal (filled-shell n -> 1, forces, stress, snapshot)."""
-    # Validation: unknown projector and mixed projectors raise ValueError
+ORTHO_SPEC = {"Cu": {"l": "d", "U": 6.0, "projector": "orthonormal"}}
+ORTHO_CRYSTAL = {"smearing": {"method": "fermi-dirac", "width": 0.01}, "symmetry": False}
+ORTHO_BOX = 5.5
+
+
+@pytest.fixture(scope="module")
+def ortho_crystal(tmp_path_factory):
+    """The orthonormal-projector CuH crystal, converged once (snapshot saved) and shared by its tests."""
+    snap = tmp_path_factory.mktemp("cuh_ortho") / "cuh_ortho.json"
+    crystal = cuh(ORTHO_BOX)
+    crystal.calc = Mandacaru(
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.4, hubbard_u=ORTHO_SPEC,
+        save_crystal=snap, trace=False, **ORTHO_CRYSTAL,
+    )
+    crystal.get_potential_energy()
+    return crystal, snap
+
+
+def test_orthonormal_projector_validation_and_molecule():
+    """F5-C (U5): unknown and mixed projectors raise; the molecule's filled 3d^10 shell is at most 1."""
     with pytest.raises(ValueError, match="projector"):
         Mandacaru(method="dft", xc="lda", hubbard_u={"Cu": {"l": "d", "U": 4.0, "projector": "invalid"}})
     with pytest.raises(ValueError, match="one projector"):
@@ -685,46 +705,39 @@ def test_orthonormal_projector_molecule_and_crystal_end_to_end(tmp_path):
             },
         )
 
-    raw_spec = {"Cu": {"l": "d", "U": 6.0, "projector": "raw"}}
-    ortho_spec = {"Cu": {"l": "d", "U": 6.0, "projector": "orthonormal"}}
-
-    # Molecule: filled 3d^10 CuH -> the orthonormal shell is filled to 0.985 and the option
-    # reaches the result. The comparison with the raw projector (step 1) and the analytic force
-    # against a central difference (step 3) of this molecule are gated in Rust, by
+    # The comparison with the raw projector (step 1) and the analytic force against a central
+    # difference (step 3) of this molecule are gated in Rust, by
     # ``molecular_hubbard.rs::orthonormal_projector_filled_shell_parity_and_analytic_forces``; the
     # crystal's raw comparison by
     # ``periodic_hubbard.rs::orthonormal_projector_filled_shell_snapshot_and_spinor_parity``.
     mol_ortho = Atoms("CuH", positions=[[3.0, 3.0, 3.0], [3.0, 3.0, 4.46]], cell=[6.0] * 3)
     mol_ortho.calc = Mandacaru(
-        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=ortho_spec, trace=False,
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, hubbard_u=ORTHO_SPEC, trace=False,
     )
     assert np.isfinite(mol_ortho.get_potential_energy())
     ortho_occ = float(mol_ortho.calc.result.hubbard[0]["trace"][0]) / 5.0
     assert mol_ortho.calc.result.hubbard[0]["projector"] == "orthonormal"
-    assert 0.985 < ortho_occ <= 1.0 + 1e-10
+    # A filled 3d^10 shell loses its occupancy only to the covalent 3d-H 1s mixing: 0.966 with the
+    # default basis, 0.982 with energy_shift 0.1 and one semicore zeta (measured 2026-12-22); the
+    # wider default orbitals mix more. Never above 1: the orthonormal shell is a projector.
+    assert ortho_occ == pytest.approx(0.966, abs=0.01) and ortho_occ <= 1.0 + 1e-10
 
-    # Crystal: SCF + forces + stress + snapshot round-trip + mismatch refusal
-    snap = tmp_path / "cuh_ortho.json"
-    crystal = cuh()
-    crystal.calc = Mandacaru(
-        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
-        hubbard_u=ortho_spec, save_crystal=snap, trace=False,
-        smearing={"method": "fermi-dirac", "width": 0.01},
-    )
+
+def test_orthonormal_projector_crystal_snapshot_round_trip(ortho_crystal):
+    """The crystal's orthonormal shell is filled to at most 1; the snapshot reloads it; a mismatch is refused."""
+    crystal, snap = ortho_crystal
     e_cry = crystal.get_potential_energy()
     assert np.isfinite(e_cry)
     assert crystal.calc.result.hubbard[0]["projector"] == "orthonormal"
     cry_occ = float(crystal.calc.result.hubbard[0]["trace"][0]) / 5.0
-    assert 0.985 < cry_occ <= 1.0 + 1e-10
-    f_cry = crystal.get_forces()
-    s_cry = crystal.get_stress()
-    assert np.isfinite(f_cry).all() and np.isfinite(s_cry).all()
+    # Measured 2026-12-22 (default basis, SZ, grid 0.4, 5.5 A box): 0.9907; the 7 A box gave 0.9956
+    # and grid 0.35 in the 7 A box 0.963 (the old pin).
+    assert cry_occ == pytest.approx(0.9907, abs=0.005) and cry_occ <= 1.0 + 1e-10
 
-    reloaded = cuh()
+    reloaded = cuh(ORTHO_BOX)
     reloaded.calc = Mandacaru(
-        method="dft", xc="lda", basis=SZ, grid_spacing=0.35, symmetry=False,
-        load_crystal=str(snap), trace=False,
-        smearing={"method": "fermi-dirac", "width": 0.01},
+        method="dft", xc="lda", basis=SZ, grid_spacing=0.4, load_crystal=str(snap),
+        trace=False, **ORTHO_CRYSTAL,
     )
     assert reloaded.get_potential_energy() == pytest.approx(e_cry, abs=1e-8)
     assert reloaded.calc.result.hubbard[0]["projector"] == "orthonormal"
@@ -732,9 +745,16 @@ def test_orthonormal_projector_molecule_and_crystal_end_to_end(tmp_path):
     # Mismatched projector against loaded crystal raises ValueError
     with pytest.raises(ValueError, match="disagrees with the crystal file"):
         Mandacaru(
-            method="dft", trace=False, load_crystal=str(snap), hubbard_u=raw_spec,
+            method="dft", trace=False, load_crystal=str(snap),
+            hubbard_u={"Cu": {"l": "d", "U": 6.0, "projector": "raw"}},
             periodic_scf_options={"max_iterations": 1},
         ).run()
+
+
+def test_orthonormal_projector_crystal_forces_and_stress(ortho_crystal):
+    """The orthonormal-projector crystal has finite forces and stress."""
+    crystal, _ = ortho_crystal
+    assert np.isfinite(crystal.get_forces()).all() and np.isfinite(crystal.get_stress()).all()
 
 
 def test_float32_dft_plus_u_matches_float64():

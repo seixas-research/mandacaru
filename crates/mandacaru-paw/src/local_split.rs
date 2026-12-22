@@ -6,7 +6,10 @@
 //! sampled values: the split is exact because the short-range part is the
 //! *difference* of that table and the Gaussian ion's potential, never an asymptote.
 use super::{invalid, pair_tables::angular_rule as unit_sphere_rule};
-use mandacaru_math::{radial::gauss_legendre, reciprocal::lattice_rotations, Context, Result};
+use mandacaru_math::{
+    radial::gauss_legendre, reciprocal::lattice_rotations, smearing::Erfc, storage::Precision,
+    Context, Real, Result,
+};
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 
@@ -41,15 +44,30 @@ pub fn ion_width(spacing: f64) -> f64 {
 /// `-Z erf(r / (sqrt(2) sigma)) / r`, the potential of a Gaussian ion; the `r -> 0`
 /// limit `-Z sqrt(2/pi) / sigma` is taken explicitly.
 pub fn long_range_potential(charge: f64, sigma: f64, radius: &[f64]) -> Vec<f64> {
-    let limit = -charge * (2. / PI).sqrt() / sigma;
+    long_range_potential_in::<f64>(charge, sigma, radius)
+}
+
+/// [`long_range_potential`] in the scalar `R`: the charge and the width are rounded once, the
+/// radii are `R`'s, the error function and the quotient are `R`'s (the floor that keeps `r` off
+/// zero is `1e-300` at float64 and the smallest normal number below it). For `R = f64` it is
+/// `long_range_potential`, operation for operation.
+pub fn long_range_potential_in<R: Real + Erfc>(charge: f64, sigma: f64, radius: &[R]) -> Vec<R> {
+    let (charge, sigma) = (R::constant(charge), R::constant(sigma));
+    let limit = -charge * R::constant((2. / PI).sqrt()) / sigma;
+    let floor = if R::PRECISION == Precision::Float64 {
+        R::constant(1e-300)
+    } else {
+        R::TINY
+    };
+    let root_two = R::constant(2f64.sqrt());
     radius
         .iter()
         .map(|&r| {
-            if r < 1e-12 * sigma {
+            if r < R::constant(1e-12) * sigma {
                 return limit;
             }
-            let safe = r.max(1e-300);
-            -charge * libm::erf(safe / (2f64.sqrt() * sigma)) / safe
+            let safe = if r > floor { r } else { floor };
+            -charge * (safe / (root_two * sigma)).erf() / safe
         })
         .collect()
 }

@@ -12,7 +12,7 @@
 use crate::paw_forces_support;
 use crate::paw_molecular_support;
 
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{paw::build, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions};
 use mandacaru_paw::{basis_recipe, basis_recipe::Recipe};
 use mandacaru_quantum::ModelProblem;
@@ -140,7 +140,6 @@ fn molecule_in(
         arrays,
         "spectral",
         1e-12,
-        Precision::Float64,
     )
     .unwrap();
     (integrals, n_diffuse)

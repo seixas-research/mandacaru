@@ -92,7 +92,7 @@ def test_the_options_reach_the_rust_basis(tmp_path):
     """A smaller shift and a softer wall change the crystal's tables."""
     import numpy as np
     default = _rust_tables(tmp_path, "Si", {"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200})
-    for change in ({"energy_shift": 0.02}, {"confinement_potential": (3.0, 0.3)}):
+    for change in ({"energy_shift": 0.1}, {"confinement_potential": (3.0, 0.3)}):
         changed = _rust_tables(tmp_path, "Si", {"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200,
                                                  **change})
         values = [np.asarray(t["values"]) for t in default], [np.asarray(t["values"]) for t in changed]
@@ -119,27 +119,40 @@ def test_a_dual_projector_crystal_builds_and_its_force_is_refused_by_name(tmp_pa
 
 
 @pytest.mark.parametrize("size", ["SZ", "DZP"])
-def test_the_paw_lcao_energy_shift_defaults_to_a_tenth_of_an_ev(tmp_path, size):
-    """Leaving ``energy_shift`` out is ``energy_shift=0.1`` (eV), for a crystal and a molecule alike
-    (an absent key once read as unconfined on the crystal route)."""
+def test_the_paw_lcao_basis_defaults_are_0_02_ev_and_two_semicore_zetas(tmp_path, size):
+    """Leaving ``energy_shift`` and ``semicore_zetas`` out is ``energy_shift=0.02`` (eV) and
+    ``semicore_zetas=2``, for a crystal (Si, no semicore; Na, 2s2p semicore) and a molecule alike; the earlier
+    default, ``energy_shift=0.1`` with ``semicore_zetas=1``, stays one explicit request away and has the
+    semicore zeta fewer."""
     import numpy as np
-    from mandacaru.pseudopotentials.confinement import DEFAULT_ENERGY_SHIFT
+    from mandacaru.pseudopotentials.confinement import DEFAULT_ENERGY_SHIFT, DEFAULT_SEMICORE_ZETAS
     from mandacaru.pseudopotentials.orbitals import pseudo_basis
     from mandacaru.pseudopotentials.paw import get_paw
-    assert DEFAULT_ENERGY_SHIFT == 0.1
+    assert (DEFAULT_ENERGY_SHIFT, DEFAULT_SEMICORE_ZETAS) == (0.02, 2)
     base = {"name": "PAW-LCAO", "size": size, "filter_cutoff": 200}
-    for name in ("implicit", "explicit"):
-        (tmp_path / name).mkdir()
-    implicit = _rust_tables(tmp_path / "implicit", "Si", base)
-    explicit = _rust_tables(tmp_path / "explicit", "Si", {**base, "energy_shift": 0.1})
-    assert [t["values"] for t in implicit] == [t["values"] for t in explicit]
+    new = {"energy_shift": 0.02, "semicore_zetas": 2}
+    old = {"energy_shift": 0.1, "semicore_zetas": 1}
+    tables = {}
+    for symbol in ("Si", "Na"):
+        for name, extra in (("implicit", {}), ("explicit", new), ("old", old)):
+            (tmp_path / symbol / name).mkdir(parents=True)
+            tables[symbol, name] = _rust_tables(tmp_path / symbol / name, symbol, {**base, **extra})
+        assert ([t["values"] for t in tables[symbol, "implicit"]]
+                == [t["values"] for t in tables[symbol, "explicit"]]), symbol
+        assert ([t["values"] for t in tables[symbol, "implicit"]]
+                != [t["values"] for t in tables[symbol, "old"]]), symbol
+    # Si has no semicore shell: only the confinement moves it. Na gains one table per semicore state
+    # (2s, 2p); its DZP polarization shell keeps the extra orbital zeta (the decision uses the
+    # reference radius, not the 0.02 eV cutoff radius), so the gain is two tables at both sizes.
+    assert len(tables["Si", "implicit"]) == len(tables["Si", "old"])
+    assert len(tables["Na", "implicit"]) == len(tables["Na", "old"]) + 2
     pp = {"Si": get_paw("Si", "lda-sr")}
     molecule = [pseudo_basis(["Si"], [[0.0, 0.0, 0.0]], pp, options=options)[0]
-                for options in ({"size": size}, {"size": size, "energy_shift": 0.1})]
+                for options in ({"size": size}, {"size": size, **new})]
     for a, b in zip(*molecule):
         np.testing.assert_array_equal(a.table.values, b.table.values)
     # and the crystal's default is the molecule's, table for table
-    assert len(implicit) == len({(f.n, f.l, f.zeta, f.polarization) for f in molecule[0]})
+    assert len(tables["Si", "implicit"]) == len({(f.n, f.l, f.zeta, f.polarization) for f in molecule[0]})
 
 
 def _pins(atoms, calc):
@@ -171,3 +184,47 @@ def test_a_fixed_count_scan_holds_the_basis_of_its_first_cell_and_a_new_count_do
     assert fresh[0] < first[0] and fresh[1] > first[1], "a new calculator derives its pins from its own cell"
     # Another count is another discretization: 10 nodes.
     assert _pins(bulk("Al", "fcc", a=4.05 * 1.5), calc) != first
+
+
+def _basis_block(txt):
+    text = txt.read_text()
+    block = text.split("[BASIS]", 1)[1].split("\n[", 1)[0]
+    return dict(line.strip().split(": ", 1) for line in block.splitlines() if ": " in line)
+
+
+def test_the_basis_block_states_the_filter_and_the_confinement_the_crystal_was_built_with(tmp_path):
+    """A crystal basis that names neither option is filtered at the default cutoff (here capped at the Nyquist
+    wave vector of its coarse grid, and the log says so) and confined at 0.02 eV; the log says so (it once read `unfiltered` and `unconfined`), and what it states is
+    what the engine built: the implicit basis equals the one that names the defaults."""
+    atoms = bulk("Si", "diamond", a=5.43)
+    txt = tmp_path / "default.txt"
+    atoms.calc = Mandacaru(method="dft", basis={"name": "PAW-LCAO", "size": "SZ"}, trace=False, txt=str(txt), grid_spacing=0.45,
+                           kpts={"size": (1, 1, 1), "gamma": True}, symmetry=False,
+                           smearing={"method": "fermi-dirac", "width": 0.3}, periodic_scf_options={"max_iterations": 1})
+    try:
+        atoms.get_potential_energy()
+    except Exception:  # noqa: BLE001 - one iteration does not converge; the block is written before the SCF
+        pass
+    block = _basis_block(txt)
+    assert block["energy_shift"] == "0.02 eV" and block["semicore_zetas"] == "2"
+    assert "Bohr^-1" in block["filter_cutoff"] and block["filter_cutoff"].endswith("capped at the Nyquist cutoff of the coarser grid in use)")
+    base = {"name": "PAW-LCAO", "size": "SZ"}
+    for name in ("implicit", "explicit"):
+        (tmp_path / name).mkdir()
+    implicit = _rust_tables(tmp_path / "implicit", "Si", base)
+    explicit = _rust_tables(tmp_path / "explicit", "Si", {**base, "filter_cutoff": "default", "energy_shift": 0.02, "semicore_zetas": 2})
+    assert [t["values"] for t in implicit] == [t["values"] for t in explicit]
+
+
+def test_the_default_filter_of_a_crystal_is_the_default_cutoff_computed_and_reported_not_the_grids_own():
+    """On a grid finer than the default (0.15 A against 0.2 A) the crystal is built at the default cutoff,
+    the same in a strained cell, and the log states that value: the request carries the resolved default
+    (it once carried none, so the engine built the automatic filter while the log read `default`)."""
+    from mandacaru.basis.filtering import DEFAULT_FILTER_SPACING_ANGSTROM, resolve_filter_cutoff
+    from mandacaru.units import to_bohr
+
+    want = resolve_filter_cutoff("default", to_bohr(DEFAULT_FILTER_SPACING_ANGSTROM))
+    for scale in (1.0, 1.04):
+        calc = _scan_calc(0.15)
+        assert _pins(bulk("Al", "fcc", a=4.05 * scale), calc)[0] == pytest.approx(want)
+        assert calc._basis_report["cutoff"] == pytest.approx(want) and not calc._basis_report["capped"]

@@ -31,7 +31,7 @@ def _reference(calculation, atoms=None):
         return calculation.result.periodic
     reference = calculation.result.reference
     if reference is None:
-        raise ValueError("this calculation kept no mean-field state to respond")
+        raise NotImplementedError("excitations and response of a NAO-AE crystal is not built (a molecule runs)") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("this calculation kept no mean-field state to respond")
     return reference
 
 

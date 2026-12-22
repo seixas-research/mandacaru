@@ -177,17 +177,18 @@ extra options), and the pseudopotential families `"PAW-LCAO"` and
 `"UPAW-LCAO"`. An unknown name or option raises `ValueError` or
 `TypeError` at construction. The PAW-LCAO and UPAW-LCAO dict options
 are: `size` (one of SZ, SZP, DZ, DZP, DZ2P, TZ, TZP, TZ2P, QZ, QZP,
-QZ2P, or an `(n_zeta, n_polarization)` pair; default `"SZ"`);
+QZ2P, or an `(n_zeta, n_polarization)` pair; default `"DZP"`);
 `zeta_split` (`"first_zeta"`, the default, or `"last_zeta"`; a
 number or list in (0, 1) sets custom tail norms for `"first_zeta"`);
 `paw_dataset` (the dataset folder, see the parameter of the same
 name); `filter_cutoff` (default `"auto"`: a Fourier filter at the
 Nyquist wave-vector of the grid; `False` or `None` switches it off;
 a positive number is a kinetic-energy cutoff in eV); `energy_shift`
-(eV, default 0.1, confines each orbital; `None` keeps the free-atom
+(eV, default 0.02, confines each orbital; `None` keeps the free-atom
 orbital); `confinement_potential` (a pair: amplitude in Hartree and
 inner radius as a fraction of the cutoff radius, default (12.0, 0.6));
-`polarization_method` (`"gaussian"` or `"orbital"`);
+`semicore_zetas` (integer, default 2: zetas of each semicore state; per-element mapping allowed);
+`polarization_method` (`"gaussian"`, `"orbital"` or `"gaussian_and_orbital"`; unwritten, the Gaussian shell, with the extra `r R_outer` zeta for an element whose occupied valence is `s` only and whose confined `s` orbital is at most 12.6 Bohr);
 `projector_basis` (`"raw"`, the default, or `"dual"`); and
 `diffuse` (diffuse shells; molecules only, a crystal raises).
 `"planewave"` is the plane-wave basis of a periodic structure or a molecule in its box: its dict takes

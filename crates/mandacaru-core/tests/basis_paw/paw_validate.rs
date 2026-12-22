@@ -258,23 +258,63 @@ fn g7_a_hard_channel_fails_and_a_coarse_spacing_is_only_reported() {
 }
 
 #[test]
-fn g7_a_hard_scattering_wave_fails_though_the_occupied_waves_are_soft() {
+fn g7_a_hard_scattering_wave_is_reported_though_the_occupied_waves_are_soft() {
     use mandacaru_models::relativity::Treatment;
     use mandacaru_paw::generate::{generate, recipe::Recipe};
     let ctx = context();
     // Neon keeps 0.55 Ha above the 900 eV wave vector in its second s wave (scattering, -0.33 Ha)
-    // while its occupied waves keep 0.02 Ha: the occupied-wave row passes, the partial-wave row not.
+    // while its occupied waves keep 0.02 Ha: the occupied-wave row passes, the partial-wave row is
+    // reported (never refused: the decision of 2026-12-20) with the wave named.
     let recipe = Recipe::for_dataset("Ne", "pbe", Treatment::Scalar).unwrap();
     let neon = generate(&ctx, &recipe).unwrap().dataset;
     let report = run(&ctx, &neon);
     assert_eq!(row(&report, "G7", "hardness").status, Status::Pass);
     let tail = row(&report, "G7", "partial waves");
-    assert_eq!(tail.status, Status::Fail);
+    assert_eq!(tail.status, Status::Reported);
     assert!(tail.value.unwrap() > 0.1, "{:?}", tail.value);
     assert!(tail.detail.contains("l=0 wave 1"), "{}", tail.detail);
     // A soft file (lithium) holds every wave under the tolerance.
     let soft = row(&run(&ctx, &good(&ctx)), "G7", "partial waves").status;
     assert_eq!(soft, Status::Pass);
+}
+
+#[test]
+fn g7_the_projector_row_measures_the_spectral_weight_above_the_900_ev_wave_vector() {
+    use mandacaru_models::relativity::Treatment;
+    use mandacaru_paw::{
+        diagnose::quality::{projector_tails, PROJECTOR_TAIL_TOLERANCE},
+        generate::{generate, recipe::Recipe},
+    };
+    let ctx = context();
+    // Every projector of a soft file keeps a fraction of its norm, never above one, over that wave
+    // vector; the row reports the worst and passes under the tolerance, whatever the partial waves
+    // keep (the neon second s wave keeps 0.55 Ha and is only reported by its own row).
+    let ds = good(&ctx);
+    let tails = projector_tails(&ctx, &ds).unwrap();
+    assert!(!tails.is_empty());
+    assert!(
+        tails.values().all(|&w| (0.0..=1.0).contains(&w)),
+        "{tails:?}"
+    );
+    let worst = tails.values().fold(0f64, |m, &w| m.max(w));
+    let report = run(&ctx, &ds);
+    let projectors = row(&report, "G7", "projectors");
+    assert!((projectors.value.unwrap() - worst).abs() < 1e-12);
+    assert_eq!(projectors.threshold, Some(PROJECTOR_TAIL_TOLERANCE));
+    assert_eq!(
+        projectors.status,
+        if worst <= PROJECTOR_TAIL_TOLERANCE {
+            Status::Pass
+        } else {
+            Status::Reported
+        }
+    );
+    // A lower cutoff only moves weight up: neon at the recipe's q_cut 6 against a damaged copy is
+    // not built here (too slow); the monotone check is on the table of one projector.
+    let recipe = Recipe::for_dataset("Ne", "pbe", Treatment::Scalar).unwrap();
+    let neon = generate(&ctx, &recipe).unwrap().dataset;
+    let neon_tails = projector_tails(&ctx, &neon).unwrap();
+    assert!(neon_tails.values().all(|w| w.is_finite()), "{neon_tails:?}");
 }
 
 #[test]

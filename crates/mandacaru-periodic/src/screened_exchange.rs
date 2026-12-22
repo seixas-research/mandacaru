@@ -75,71 +75,6 @@ pub fn screened_kernel(q2: f64, omega: f64) -> f64 {
     }
 }
 
-/// The screened Coulomb interaction `erfc(omega r) / r` cut at the radius `R` (zero beyond it), the
-/// kernel of a molecule alone in a box of side `2 R` (the spherical truncation of the Coulomb kernel,
-/// [`crate::setup::electrostatics::truncated_coulomb`], applied to the screened interaction):
-///
-/// ```text
-/// v(G) = (4 pi / G) int_0^R erfc(omega r) sin(G r) dr,
-/// v(0) = 4 pi [ R^2 erfc(omega R) / 2 + erf(omega R) / (4 omega^2) - R exp(-omega^2 R^2) / (2 sqrt(pi) omega) ].
-/// ```
-///
-/// The `G = 0` value is the closed form of the integral `4 pi int_0^R r erfc(omega r) dr` and replaces
-/// the divergence treatments of a periodic crystal. The `G > 0` integral is smooth in `r` and is done
-/// by Gauss-Legendre quadrature of an order that resolves its `G R / pi` oscillations.
-pub struct TruncatedScreened {
-    omega: f64,
-    radius: f64,
-    /// `(r, w erfc(omega r))` of the nodes on `[0, R]`.
-    nodes: Vec<(f64, f64)>,
-}
-
-impl TruncatedScreened {
-    /// The kernel for wave numbers up to `g_max` (inverse Bohr).
-    pub fn new(omega: f64, radius: f64, g_max: f64) -> Result<Self> {
-        if !(omega > 1e-12 && radius > 0.) {
-            return Err(invalid(
-                "the truncated screened kernel needs a positive range separation and radius",
-            ));
-        }
-        let order = ((g_max * radius / PI).ceil() as usize + 64).clamp(64, 4096);
-        let nodes = mandacaru_math::radial::gauss_legendre(order)?
-            .into_iter()
-            .map(|(x, w)| {
-                let r = 0.5 * radius * (x + 1.);
-                (r, 0.5 * radius * w * libm::erfc(omega * r))
-            })
-            .collect();
-        Ok(Self {
-            omega,
-            radius,
-            nodes,
-        })
-    }
-
-    /// `v(G)` for the squared wave number `g2`; the closed form at `G = 0`.
-    pub fn at(&self, g2: f64) -> f64 {
-        if g2 <= 1e-12 {
-            return self.at_zero();
-        }
-        let g = g2.sqrt();
-        4. * PI / g
-            * self
-                .nodes
-                .iter()
-                .map(|&(r, w)| w * (g * r).sin())
-                .sum::<f64>()
-    }
-
-    /// `v(0)`, the integral of the cut interaction over space.
-    pub fn at_zero(&self) -> f64 {
-        let (w, r) = (self.omega, self.radius);
-        4. * PI
-            * (0.5 * r * r * libm::erfc(w * r) + libm::erf(w * r) / (4. * w * w)
-                - r * (-w * w * r * r).exp() / (2. * PI.sqrt() * w))
-    }
-}
-
 /// Derivative `d v^omega(q^2) / d(q^2)` of the reciprocal screened Coulomb kernel.
 #[inline]
 pub fn screened_kernel_derivative(q2: f64, omega: f64) -> f64 {
@@ -1365,32 +1300,6 @@ pub fn exchange_velocity_at_k_with<R: PeriodicReal, M: MatrixSource<R>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_truncated_screened_kernel_reaches_the_screened_kernel_as_the_radius_grows() {
-        let omega = 0.11;
-        // exp(-omega^2 R^2) and erfc(omega R) are gone at R = 60 / omega ... use R = 80 Bohr.
-        let kernel = TruncatedScreened::new(omega, 80., 6.).unwrap();
-        for g in [0.05_f64, 0.3, 1.2, 5.] {
-            let exact = screened_kernel(g * g, omega);
-            assert!(
-                (kernel.at(g * g) - exact).abs() < 1e-6 * exact.max(1e-3),
-                "{g}"
-            );
-        }
-        assert!((kernel.at_zero() - PI / (omega * omega)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn the_truncated_screened_kernel_is_continuous_at_the_origin() {
-        let kernel = TruncatedScreened::new(0.11, 9., 4.).unwrap();
-        let zero = kernel.at_zero();
-        assert!((kernel.at(1e-10) - zero).abs() < 1e-9 * zero);
-        assert!((kernel.at(1e-4) - zero).abs() < 1e-3 * zero);
-        // The Coulomb limit of the truncated kernel is 2 pi R^2 (1 - cos(G R) / ...): positive and
-        // below the untruncated value.
-        assert!(zero > 0. && zero < PI / (0.11 * 0.11));
-    }
 
     #[test]
     fn gygi_baldereschi_limits_and_consistency() {

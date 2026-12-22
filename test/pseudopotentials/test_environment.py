@@ -171,7 +171,7 @@ def test_a_calculation_stops_before_it_starts(monkeypatch):
     monkeypatch.delenv("MANDACARU_PAW_PATH", raising=False)
     atoms = Atoms("H2", positions=[(3.0, 3.0, 2.63), (3.0, 3.0, 3.37)],
                   cell=[6.0, 6.0, 6.0])
-    atoms.calc = Mandacaru(basis={"name": "PAW-LCAO"})
+    atoms.calc = Mandacaru(basis={"name": "PAW-LCAO", "size": "SZ"})
     with pytest.raises(LibraryPathError, match="mandacaru-paw --set"):
         atoms.get_potential_energy()
 

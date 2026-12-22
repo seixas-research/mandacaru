@@ -12,10 +12,10 @@ use super::{
     onecenter::{Basis, Channel},
     onecenter_radial::{gradient_first_edge, radial_coulomb, three_j_squared, trapezoid},
 };
-use mandacaru_math::{Context, Result};
+use mandacaru_math::{raised_tolerance, Context, Real, Result};
 use mandacaru_models::{
     spherical,
-    xc::{exchange_hole_batch, hybrid_batch, point_batch},
+    xc::{exchange_hole_batch, hybrid_batch_as, point_batch_as, Scalar},
     Semilocal,
 };
 use nalgebra::DMatrix;
@@ -24,19 +24,44 @@ use std::f64::consts::PI;
 /// A channel with the electrons of the reference atom in each partial wave and
 /// the radius beyond which its smooth waves are the all-electron ones.
 #[derive(Clone, Copy)]
-pub struct Occupied<'a> {
-    pub channel: Channel<'a>,
-    pub occupations: &'a [f64],
+pub struct Occupied<'a, R: Real = f64> {
+    pub channel: Channel<'a, R>,
+    pub occupations: &'a [R],
     pub projector_radius: f64,
 }
 
-/// One block per channel, in the projector basis (the same block for every `m`).
-pub struct Block {
-    pub l: usize,
-    pub matrix: DMatrix<f64>,
+/// `V^{-1}` of the Vanderbilt matrix of angular momentum `l` of `record` formed in the scalar `R`:
+/// the matrix is rounded once from the file and inverted in `R`, so a float32 calculation takes
+/// its projector-basis transform from a float32 inverse (the O coupling is limited by it: the
+/// condition number of its `s` matrix is 692). The map from a raw projector basis to the dual one
+/// (`X_raw = V^T X_dual V`); `None` for an `l` without a channel (it has no projector either).
+pub fn vanderbilt_inverse_in<R: Real>(
+    record: &crate::record::PawDataset,
+    l: usize,
+) -> Result<Option<DMatrix<R>>> {
+    let Some(channel) = record.channels.get(&(l as u32)) else {
+        return Ok(None);
+    };
+    let refs = (channel.vanderbilt.data().len() as f64).sqrt().round() as usize;
+    let values: Vec<R> = channel
+        .vanderbilt
+        .data()
+        .iter()
+        .map(|&v| R::constant(v))
+        .collect();
+    DMatrix::from_row_slice(refs, refs, &values)
+        .try_inverse()
+        .map(Some)
+        .ok_or_else(|| invalid("a Vanderbilt matrix of the dataset is singular"))
 }
 
-fn sorted<'a>(channels: &[Occupied<'a>], grid: usize) -> Result<Vec<Occupied<'a>>> {
+/// One block per channel, in the projector basis (the same block for every `m`).
+pub struct Block<R: Real = f64> {
+    pub l: usize,
+    pub matrix: DMatrix<R>,
+}
+
+fn sorted<'a, R: Real>(channels: &[Occupied<'a, R>], grid: usize) -> Result<Vec<Occupied<'a, R>>> {
     let mut out = channels.to_vec();
     out.sort_by_key(|c| c.channel.l);
     for c in &out {
@@ -45,8 +70,8 @@ fn sorted<'a>(channels: &[Occupied<'a>], grid: usize) -> Result<Vec<Occupied<'a>
     Ok(out)
 }
 
-fn symmetrize(m: &DMatrix<f64>) -> DMatrix<f64> {
-    (m + m.transpose()) * 0.5
+fn symmetrize<R: Real>(m: &DMatrix<R>) -> DMatrix<R> {
+    (m + m.transpose()) * R::constant(0.5)
 }
 
 /// `searchsorted(r, radius) + 1`, capped at the grid: the nodes of a sphere.
@@ -64,65 +89,110 @@ pub enum SphereExchange {
     Replacement,
 }
 
+/// A float64 table value or constant rounded once into the scalar `R` (a function of its own: the
+/// scalars that also carry the functionals' `Scalar` have two `constant`s).
+pub(crate) fn lit<R: Real>(value: f64) -> R {
+    <R as Real>::constant(value)
+}
+
 /// The functional's energy per volume and its two potential pieces for one unpolarized
-/// radial density `(energy, d/dn, 2 d/dsigma . n')`, node by node.
-fn exchange_curves(
+/// radial density `(energy, d/dn, 2 d/dsigma . n')`, node by node, in the scalar `R` of the
+/// density.
+fn exchange_curves<R: Real + Scalar>(
     ctx: &Context,
-    density: &[f64],
-    slope: &[f64],
+    density: &[R],
+    slope: &[R],
     exchange: SphereExchange,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     let grid = density.len();
+    // Only the nodes above the floor are evaluated: the rows are independent and the others are
+    // zero. The floor is `HOLE_FLOOR` and never below `16` roundings of `R`: a float32 tail node
+    // at `1e-12` has a squared slope that underflows (`1e-45`) and the functional's derivative
+    // with respect to it is not finite, while the energy density there (`n^(4/3)`, `1e-16`) is
+    // far below the rounding of the sphere's integral.
+    let floor = raised_tolerance::<R>(HOLE_FLOOR, 16);
+    let kept: Vec<usize> = (0..grid).filter(|&i| density[i] > floor).collect();
+    // The squared slope enters the functional through products with itself and powers of the
+    // density: a float32 value below `1e-19` (a node of a flat tail, `1e-30`) underflows there and
+    // the derivative with respect to it is not finite. It is raised to `1e-19`, a reduced gradient
+    // below `1e-3` at the lowest kept density; `float64` takes the squared slope as it is.
+    let sigma = |s: R| {
+        let s2 = s * s;
+        if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+            s2
+        } else {
+            nalgebra::RealField::max(s2, lit::<R>(1e-19))
+        }
+    };
+    let mut curves = (
+        vec![R::ZERO; grid],
+        vec![R::ZERO; grid],
+        vec![R::ZERO; grid],
+    );
     match exchange {
         SphereExchange::ShortRange(omega) => {
-            let values = density
+            let values = kept
                 .iter()
-                .zip(slope)
-                .flat_map(|(n, s)| [*n, s * s])
+                .flat_map(|&i| [density[i], sigma(slope[i])])
                 .collect::<Vec<_>>();
             let hole = exchange_hole_batch(ctx, &values, omega)?;
             let hole = hole.as_slice();
-            Ok((
-                (0..grid).map(|i| hole[3 * i]).collect(),
-                (0..grid).map(|i| hole[3 * i + 1]).collect(),
-                (0..grid).map(|i| 2. * hole[3 * i + 2] * slope[i]).collect(),
-            ))
+            for (row, &i) in kept.iter().enumerate() {
+                curves.0[i] = hole[3 * row];
+                curves.1[i] = hole[3 * row + 1];
+                curves.2[i] = lit::<R>(2.) * hole[3 * row + 2] * slope[i];
+            }
         }
         SphereExchange::Replacement => {
             // The hybrid's point function with no exact exchange is PBE with its exchange replaced
             // by the hole model: less PBE's own, what remains is `hole(0) - PBE_x` (the
             // correlation cancels). The grid applies it above its density floor only.
-            let mut values = Vec::with_capacity(7 * grid);
-            for (n, s) in density.iter().zip(slope) {
-                let (half, quarter) = (0.5 * n.max(0.), 0.25 * s * s);
-                values.extend_from_slice(&[half, half, quarter, quarter, quarter, 0., 0.]);
+            let mut values = Vec::with_capacity(7 * kept.len());
+            for &i in &kept {
+                let (n, s) = (density[i], slope[i]);
+                let (half, quarter) = (
+                    lit::<R>(0.5) * nalgebra::RealField::max(n, R::ZERO),
+                    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+                        lit::<R>(0.25) * s * s
+                    } else {
+                        lit::<R>(0.25) * sigma(s)
+                    },
+                );
+                values.extend_from_slice(&[
+                    half,
+                    half,
+                    quarter,
+                    quarter,
+                    quarter,
+                    R::ZERO,
+                    R::ZERO,
+                ]);
             }
-            let hybrid = hybrid_batch(ctx, &values, 0., 0.)?;
-            let pbe = point_batch(ctx, Semilocal::Pbe, &values, false)?;
+            let hybrid = hybrid_batch_as(ctx, &values, 0., 0.)?;
+            let pbe = point_batch_as(ctx, Semilocal::Pbe, &values, false)?;
             let (hybrid, pbe) = (hybrid.as_slice(), pbe.as_slice());
-            let mut curves = (vec![0.; grid], vec![0.; grid], vec![0.; grid]);
-            for i in (0..grid).filter(|&i| density[i] > HOLE_FLOOR) {
-                let d = |k: usize| hybrid[8 * i + k] - pbe[8 * i + k];
+            for (row, &i) in kept.iter().enumerate() {
+                let d = |k: usize| hybrid[8 * row + k] - pbe[8 * row + k];
                 curves.0[i] = d(0);
-                curves.1[i] = 0.5 * (d(1) + d(2));
-                curves.2[i] = 2. * 0.25 * (d(3) + d(4) + d(5)) * slope[i];
+                curves.1[i] = lit::<R>(0.5) * (d(1) + d(2));
+                curves.2[i] = lit::<R>(2. * 0.25) * (d(3) + d(4) + d(5)) * slope[i];
             }
-            Ok(curves)
         }
     }
+    Ok(curves)
 }
 
 /// The density below which the hole model is zero (`exchange_hole_batch`).
 const HOLE_FLOOR: f64 = 1e-12;
 
 /// Radial semilocal exchange energy and potentials `(energy, local, gradient)`.
-fn radial_exchange(
+fn radial_exchange<R: Real + Scalar>(
     ctx: &Context,
     r: &[f64],
-    shell: &[f64],
-    density: &[f64],
+    shell: &[R],
+    density: &[R],
     exchange: SphereExchange,
-) -> Result<(f64, Vec<f64>, Vec<f64>)> {
+) -> Result<(R, Vec<R>, Vec<R>)> {
     let slope = gradient_first_edge(r, density)?;
     let (energy, local, gradient) = exchange_curves(ctx, density, &slope, exchange)?;
     let integrand = (0..r.len())
@@ -172,16 +242,35 @@ pub fn frozen_terms(
     exchange: SphereExchange,
     basis: Basis,
 ) -> Result<(f64, Vec<Block>)> {
+    frozen_terms_in(ctx, r, core_density, smooth_core, channels, exchange, basis)
+}
+
+/// [`frozen_terms`] in the scalar `R` of the partial waves and occupations: the radial grid and
+/// the core densities are the dataset's float64 tables (the grid is geometry, the densities enter
+/// `R` rounded once); the densities, the functional, its potentials, the quadratures and the
+/// matrix elements are `R`'s (at `f64` the same operations).
+pub fn frozen_terms_in<R: Real + Scalar>(
+    ctx: &Context,
+    r: &[f64],
+    core_density: Option<&[f64]>,
+    smooth_core: &[f64],
+    channels: &[Occupied<'_, R>],
+    exchange: SphereExchange,
+    basis: Basis,
+) -> Result<(R, Vec<Block<R>>)> {
     let grid = r.len();
     if smooth_core.len() != grid || core_density.is_some_and(|c| c.len() != grid) {
         return Err(invalid("the core density does not match the radial grid"));
     }
     let channels = sorted(channels, grid)?;
-    let shell = r.iter().map(|r| 4. * PI * r * r).collect::<Vec<_>>();
-    let mut energy = [0.; 2];
+    let shell = r
+        .iter()
+        .map(|r| lit::<R>(4. * PI * r * r))
+        .collect::<Vec<_>>();
+    let mut energy = [R::ZERO; 2];
     let mut potentials = Vec::new();
     for side in 0..2 {
-        let mut n = vec![0.; grid];
+        let mut n = vec![R::ZERO; grid];
         for c in &channels {
             for (i, occupation) in c.occupations.iter().enumerate().take(c.channel.waves) {
                 let wave = if side == 0 {
@@ -190,7 +279,7 @@ pub fn frozen_terms(
                     c.channel.ps_wave(i, grid)
                 };
                 for (n, w) in n.iter_mut().zip(wave) {
-                    *n += occupation * w * w / (4. * PI);
+                    *n += *occupation * *w * *w / lit::<R>(4. * PI);
                 }
             }
         }
@@ -201,7 +290,7 @@ pub fn frozen_terms(
         };
         if let Some(core) = added {
             for (n, core) in n.iter_mut().zip(core) {
-                *n += core;
+                *n += lit::<R>(*core);
             }
         }
         let (side_energy, local, gradient) = radial_exchange(ctx, r, &shell, &n, exchange)?;
@@ -209,8 +298,11 @@ pub fn frozen_terms(
         potentials.push((local, gradient));
     }
     let core_energy = match core_density {
-        Some(core) => radial_exchange(ctx, r, &shell, core, exchange)?.0,
-        None => 0.,
+        Some(core) => {
+            let core: Vec<R> = core.iter().map(|v| lit::<R>(*v)).collect();
+            radial_exchange(ctx, r, &shell, &core, exchange)?.0
+        }
+        None => R::ZERO,
     };
     let inside = nodes_inside(
         r,
@@ -220,11 +312,11 @@ pub fn frozen_terms(
             .fold(f64::NEG_INFINITY, f64::max),
     );
     let mut blocks = Vec::new();
-    let mut linear = 0.;
+    let mut linear = R::ZERO;
     for c in &channels {
         let size = c.channel.waves;
-        let mut v = DMatrix::<f64>::zeros(size, size);
-        for (side, sign) in [(0, 1.), (1, -1.)] {
+        let mut v = DMatrix::<R>::zeros(size, size);
+        for (side, sign) in [(0, R::ONE), (1, -R::ONE)] {
             let (local, gradient) = &potentials[side];
             for i in 0..size {
                 for j in 0..size {
@@ -236,7 +328,11 @@ pub fn frozen_terms(
                     let product = (0..grid).map(|p| wi[p] * wj[p]).collect::<Vec<_>>();
                     let slope = gradient_first_edge(r, &product)?;
                     let integrand = (0..inside)
-                        .map(|p| (local[p] * product[p] + gradient[p] * slope[p]) * r[p] * r[p])
+                        .map(|p| {
+                            (local[p] * product[p] + gradient[p] * slope[p])
+                                * lit::<R>(r[p])
+                                * lit::<R>(r[p])
+                        })
                         .collect::<Vec<_>>();
                     v[(i, j)] += sign * trapezoid(&r[..inside], &integrand);
                 }
@@ -248,8 +344,8 @@ pub fn frozen_terms(
             .iter()
             .enumerate()
             .take(size)
-            .map(|(i, o)| o * v[(i, i)])
-            .sum::<f64>();
+            .map(|(i, o)| *o * v[(i, i)])
+            .fold(-R::ZERO, |sum, term| sum + term);
         let matrix = match c.channel.transform(basis)? {
             None => v,
             Some(t) => &t * v * t.transpose(),

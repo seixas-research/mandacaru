@@ -95,8 +95,8 @@ pub(crate) fn shells_from_description<R: PeriodicReal>(
 }
 
 /// Reconstruct spin-orbit union projectors and couplings for spinor snapshots.
-fn spin_orbit_from_datasets(
-    crystal: &Crystal,
+fn spin_orbit_from_datasets<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     datasets: &[Arc<PawDataset>],
     kind: &[usize],
     centers: &[[f64; 3]],
@@ -158,7 +158,7 @@ impl PeriodicSetup {
     /// Rebuild a [`PeriodicSetup`] from a snapshot-loaded [`Crystal`] carrying a `setup`/`sites`
     /// [`Description`], enabling off-mesh k-point evaluations (`Wannier`, `cRPA` long-wavelength
     /// heads, band paths, Berry quantities) without needing Python setup objects.
-    pub fn from_crystal(crystal: &Crystal) -> Result<Self> {
+    pub fn from_crystal<R: PeriodicReal>(crystal: &Crystal<R>) -> Result<Self> {
         if let Some(cause) = &crystal.description_unavailable {
             return Err(Error::Unsupported(format!(
                 "rebuilding the periodic setup from this crystal snapshot is unavailable: {cause}"
@@ -234,7 +234,7 @@ impl PeriodicSetup {
             .iter()
             .map(|&s| datasets[s].valence_charge)
             .sum();
-        let diff = valence_sum - crystal.electrons;
+        let diff = valence_sum - crystal.electrons.report();
         let charge = (diff.abs() > 1e-12).then_some(diff);
         let relativistic = crystal.relativistic;
         let alias_operations = mandacaru_math::reciprocal::operation_count(ctx, &crystal.grid)?;
@@ -266,7 +266,7 @@ impl PeriodicSetup {
             } else {
                 (
                     crystal.points.iter().map(|p| p.fractional).collect(),
-                    crystal.points.iter().map(|p| p.weight).collect(),
+                    crystal.points.iter().map(|p| p.weight.report()).collect(),
                 )
             };
             super::parse::SetupInput {
@@ -306,7 +306,7 @@ impl PeriodicSetup {
             potentials,
             kpoints_cart: crystal.points.iter().map(|p| p.k).collect(),
             kpoints_frac: crystal.points.iter().map(|p| p.fractional).collect(),
-            weights: crystal.points.iter().map(|p| p.weight).collect(),
+            weights: crystal.points.iter().map(|p| p.weight.report()).collect(),
             atoms_species,
             centers: d.centers.clone(),
             channels: d.channels.clone(),
@@ -330,7 +330,7 @@ impl PeriodicSetup {
                 truncation: None,
                 exchange_targets: false,
             },
-            constant: crystal.constant,
+            constant: crystal.constant.report(),
             sigma: d.sigma,
             description: Some(d.try_clone(ctx)?),
             hubbard: crystal.hubbard.clone(),

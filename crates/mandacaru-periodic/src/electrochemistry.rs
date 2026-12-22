@@ -8,10 +8,11 @@
 
 use crate::{
     invalid,
-    solver::{Options, PeriodicResult},
+    solver::{scalar::Scf, Options, PeriodicResult},
     Crystal,
 };
-use mandacaru_math::Result;
+use mandacaru_math::{archive::Scalar, Result};
+use num_complex::Complex;
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
 const BOHR_TO_CM: f64 = 5.291_772_109_03e-9;
@@ -91,8 +92,8 @@ impl ElectrochemistryConfig {
 }
 
 /// Converged Grand-Canonical DFT result at constant electrode potential.
-pub struct ConstantPotentialResult {
-    pub result: PeriodicResult,
+pub struct ConstantPotentialResult<R: crate::real::PeriodicReal = f64> {
+    pub result: PeriodicResult<R>,
     pub neutral_electrons: f64,
     pub converged_electrons: f64,
     /// Excess electronic charge $q = -(N_e - N_e^0)$ (units of $e$).
@@ -119,7 +120,7 @@ pub struct ConstantPotentialResult {
     pub converged: bool,
 }
 
-impl ConstantPotentialResult {
+impl<R: crate::real::PeriodicReal> ConstantPotentialResult<R> {
     /// Format `[CONSTANT-POTENTIAL ELECTROCHEMISTRY]` report for `.txt` output.
     pub fn to_txt(&self, config: &ElectrochemistryConfig) -> String {
         let pzc_line = match self.pzc_she_v {
@@ -158,7 +159,7 @@ impl ConstantPotentialResult {
 }
 
 /// Default two-sided slab surface area $2 |\mathbf{a}_1 \times \mathbf{a}_2|$ in Bohr$^2$.
-pub fn slab_surface_area_bohr2(crystal: &Crystal) -> f64 {
+pub fn slab_surface_area_bohr2<R: crate::real::PeriodicReal>(crystal: &Crystal<R>) -> f64 {
     let shape = crystal.grid.index.shape();
     let a1 = nalgebra::Vector3::new(
         crystal.grid.step[(0, 0)] * shape[0] as f64,
@@ -175,12 +176,16 @@ pub fn slab_surface_area_bohr2(crystal: &Crystal) -> f64 {
 
 /// Solve a Grand-Canonical DFT calculation at constant potential $U$ by optimizing $N_e$
 /// until $|\varepsilon_F(N_e) - \mu_e^{\text{target}}| < \text{potential\_tol}$.
-pub fn solve_constant_potential(
-    crystal: &Crystal,
+#[allow(private_bounds)]
+pub fn solve_constant_potential<R: Scf>(
+    crystal: &Crystal<R>,
     options: &Options,
     config: &ElectrochemistryConfig,
-    neutral_reference: Option<&PeriodicResult>,
-) -> Result<ConstantPotentialResult> {
+    neutral_reference: Option<&PeriodicResult<R>>,
+) -> Result<ConstantPotentialResult<R>>
+where
+    Complex<R>: Scalar,
+{
     let model = crystal.solvent.as_ref().ok_or_else(|| {
         invalid("constant-potential GC-DFT requires an implicit solvent/electrolyte on Crystal")
     })?;
@@ -219,13 +224,14 @@ pub fn solve_constant_potential(
         .unwrap_or(default_cap_e_per_ha)
         .max(0.02);
 
-    let neutral_electrons = crystal.electrons;
+    let neutral_electrons = crystal.electrons.report();
     let bulk0 = neutral
         .solvation
         .as_ref()
         .map(|s| s.bulk_potential_plateau)
         .unwrap_or(0.0);
-    let phi_vac_0_ev = (bulk0 - neutral.fermi) * HA_TO_EV;
+    let neutral_fermi = neutral.fermi.report();
+    let phi_vac_0_ev = (bulk0 - neutral_fermi) * HA_TO_EV;
     let pzc_she_v = Some(phi_vac_0_ev - config.she_reference);
 
     let target_wf_ha = config.target_work_function_ev() / HA_TO_EV;
@@ -234,26 +240,22 @@ pub fn solve_constant_potential(
     // Evaluate mu_err(N_e) = fermi(N_e) - (bulk(N_e) - target_wf_ha).
     // Note: increasing N_e raises fermi (dfermi / dN_e > 0).
     let mut ne_curr = neutral_electrons;
-    let mut res_curr: Option<PeriodicResult> = None;
-    let mut err_curr = neutral.fermi - (bulk0 - target_wf_ha);
+    let mut res_curr: Option<PeriodicResult<R>> = None;
+    let mut err_curr = neutral_fermi - (bulk0 - target_wf_ha);
 
     // If neutral already satisfies the target potential within tolerance, return immediately.
     if err_curr.abs() <= tol_ha {
         let bulk = bulk0;
         let target_mu = bulk - target_wf_ha;
-        let wf_ev = (bulk - neutral.fermi) * HA_TO_EV;
+        let wf_ev = (bulk - neutral_fermi) * HA_TO_EV;
         let opts_clone = options.clone();
         // Re-solve with electrons_override=None only if we didn't own neutral; reuse via solve when needed.
-        let owned = if neutral_reference.is_none() {
-            let mut o = opts_clone;
-            o.electrons_override = Some(ne_curr);
-            crystal.solve(&o)?
-        } else {
+        let owned = {
             let mut o = opts_clone;
             o.electrons_override = Some(ne_curr);
             crystal.solve(&o)?
         };
-        let omega = owned.energy - target_mu * (ne_curr - neutral_electrons);
+        let omega = owned.energy.report() - target_mu * (ne_curr - neutral_electrons);
         return Ok(ConstantPotentialResult {
             result: owned,
             neutral_electrons,
@@ -262,7 +264,7 @@ pub fn solve_constant_potential(
             surface_charge_uc_cm2: 0.0,
             surface_area_bohr2: area,
             target_mu_ha: target_mu,
-            converged_fermi_ha: neutral.fermi,
+            converged_fermi_ha: neutral_fermi,
             bulk_potential_ha: bulk,
             work_function_ev: wf_ev,
             potential_she_v: wf_ev - config.she_reference,
@@ -292,7 +294,7 @@ pub fn solve_constant_potential(
             .as_ref()
             .map(|s| s.bulk_potential_plateau)
             .unwrap_or(0.0);
-        err_curr = solved.fermi - (bulk - target_wf_ha);
+        err_curr = solved.fermi.report() - (bulk - target_wf_ha);
         res_curr = Some(solved);
 
         if err_curr.abs() <= tol_ha {
@@ -323,15 +325,16 @@ pub fn solve_constant_potential(
         .map(|s| s.bulk_potential_plateau)
         .unwrap_or(0.0);
     let target_mu = bulk - target_wf_ha;
-    let wf_ev = (bulk - final_res.fermi) * HA_TO_EV;
+    let wf_ev = (bulk - final_res.fermi.report()) * HA_TO_EV;
     let excess_charge_e = -(ne_curr - neutral_electrons);
     let surface_charge_uc_cm2 = excess_charge_e * E_PER_BOHR2_TO_UC_CM2 / area;
     // Include the PAW average-potential shift c.reference * (N_e - N_e^0) so dF/dN_e == fermi.
-    let f_tot_aligned = final_res.free_energy + crystal.reference * (ne_curr - neutral_electrons);
+    let f_tot_aligned =
+        final_res.free_energy.report() + crystal.reference.report() * (ne_curr - neutral_electrons);
     let grand_potential_ha = f_tot_aligned - target_mu * (ne_curr - neutral_electrons);
 
     Ok(ConstantPotentialResult {
-        converged_fermi_ha: final_res.fermi,
+        converged_fermi_ha: final_res.fermi.report(),
         result: final_res,
         neutral_electrons,
         converged_electrons: ne_curr,
@@ -351,12 +354,16 @@ pub fn solve_constant_potential(
 
 /// Evaluate a potential sweep across `potentials_v`, returning `(ConstantPotentialResult, differential_capacitance_uF_cm2)`
 /// where differential capacitance $C_d = -\Delta \sigma / \Delta U$ is computed by central/one-sided finite differences.
-pub fn potential_sweep(
-    crystal: &Crystal,
+#[allow(private_bounds)]
+pub fn potential_sweep<R: Scf>(
+    crystal: &Crystal<R>,
     options: &Options,
     base_config: &ElectrochemistryConfig,
     potentials_v: &[f64],
-) -> Result<(Vec<ConstantPotentialResult>, Vec<f64>)> {
+) -> Result<(Vec<ConstantPotentialResult<R>>, Vec<f64>)>
+where
+    Complex<R>: Scalar,
+{
     if potentials_v.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }

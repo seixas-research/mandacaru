@@ -58,9 +58,9 @@ use crate::{
     screened_augmentation::{add_compensation, Augmentation},
     screened_exchange::{
         gygi_baldereschi_screened_kernel, screened_kernel, ExxDivTreatment, Screening,
-        TruncatedScreened,
     },
     setup::strain_grid::VOIGT,
+    solver::open::OpenCoulomb,
 };
 use mandacaru_communications::Ranks;
 use mandacaru_math::{fft::Fft3, reciprocal, Context, Real, Result};
@@ -122,19 +122,19 @@ struct Listed<R: Real> {
 
 /// How the interaction is cut and its `Q = 0` term treated: a periodic crystal takes the screened
 /// kernel with the [`ExxDivTreatment`] of its option; a molecule alone in a box
-/// ([`crate::setup::PeriodicSetup::with_open_boundaries`]) takes the screened interaction cut at
-/// the radius `R` of its truncated Coulomb kernel ([`TruncatedScreened`]), whose `Q = 0` value is
-/// the closed form and needs no treatment.
+/// ([`crate::setup::PeriodicSetup::with_open_boundaries`]) takes the screened interaction of open
+/// space on its box ([`OpenCoulomb::screened_potential`]), which has no `Q = 0` term to treat.
 #[derive(Clone, Copy, Debug)]
 pub enum Divergence {
     Periodic(ExxDivTreatment),
-    Truncated(f64),
+    /// A cluster in its box: the interaction is solved in open space ([`OpenCoulomb`]), not tabulated.
+    Truncated,
 }
 
 impl Divergence {
-    /// The option `treatment` of a crystal, or the radius `truncation` of a cluster in its box.
+    /// The option `treatment` of a crystal, or a cluster in its box (`truncation` set).
     pub fn of(treatment: ExxDivTreatment, truncation: Option<f64>) -> Self {
-        truncation.map_or(Self::Periodic(treatment), Self::Truncated)
+        truncation.map_or(Self::Periodic(treatment), |_| Self::Truncated)
     }
 }
 
@@ -154,10 +154,11 @@ fn kernel<R: PeriodicReal>(
     let squares = symbols.squares.as_slice();
     let exxdiv = match exxdiv {
         Divergence::Periodic(treatment) => treatment,
-        Divergence::Truncated(radius) => {
-            let g_max = squares.iter().fold(0., |a: f64, &q2| a.max(q2)).sqrt();
-            let cut = TruncatedScreened::new(omega, radius, g_max)?;
-            return Ok(squares.iter().map(|&q2| R::constant(cut.at(q2))).collect());
+        Divergence::Truncated if medium.open.is_some() => return Ok(Vec::new()),
+        Divergence::Truncated => {
+            return Err(invalid(
+                "a cluster in a box needs its open-space solver: the crystal has none",
+            ))
         }
     };
     Ok(squares
@@ -340,6 +341,7 @@ fn pair_potential<R: PeriodicReal>(
     moment: &[Complex<R>],
     shapes: &[Complex<R>],
     table: &[R],
+    open: Option<(&OpenCoulomb<R>, f64)>,
     buffer: &mut [Complex<R>],
     potential: &mut [Complex<R>],
 ) -> Result<()> {
@@ -356,6 +358,16 @@ fn pair_potential<R: PeriodicReal>(
         *value = value.scale(frame.to_pair);
     }
     add_compensation(buffer, moment, shapes);
+    if let Some((cluster, omega)) = open {
+        // A cluster in its box: the pair density in open space (every pair of points inside the box
+        // with its full screened interaction, no image), not the density times a cut kernel in
+        // reciprocal space.
+        potential.copy_from_slice(buffer);
+        fft.transform(potential, true)?;
+        cluster.screened_potential(omega, potential)?;
+        fft.transform(potential, false)?;
+        return Ok(());
+    }
     for (v, (rho, &weight)) in potential.iter_mut().zip(buffer.iter().zip(table)) {
         *v = rho.scale(weight);
     }
@@ -540,6 +552,7 @@ fn apply<R: PeriodicReal>(
                                 &moment,
                                 shapes,
                                 &pairs.table,
+                                medium.open.as_deref().map(|open| (open, omega)),
                                 &mut buffer,
                                 &mut potential,
                             )?;
@@ -994,6 +1007,7 @@ fn sweep<R: PeriodicReal>(
                                 &moment,
                                 shapes,
                                 &pairs.table,
+                                medium.open.as_deref().map(|open| (open, omega)),
                                 &mut buffer,
                                 &mut potential,
                             )?;
@@ -1307,7 +1321,7 @@ pub fn stress<R: PeriodicReal>(
 ) -> Result<[[R; 3]; 3]> {
     let Divergence::Periodic(treatment) = exxdiv else {
         return Err(crate::invalid(
-            "a cluster in a box has no stress: the truncated screened kernel has no strain derivative",
+            "a cluster in a box has no stress: its open-space interaction has no strain derivative",
         ));
     };
     let Screening { omega, .. } = Screening::of(medium)?;

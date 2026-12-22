@@ -193,10 +193,10 @@ fn silicon_dielectric_function_from_the_irreducible_zone_equals_the_whole_mesh()
     // The local-field matrix and tensor on a mesh odd in every direction (points that are not
     // their own `-k`); the independent-particle tensor is its head block.
     let mesh = MeshIndex::new([3, 3, 3], [0.; 3]).unwrap();
-    let (worst, bare) = polarizability(&s, &mesh, Kernel::Hartree);
+    let (worst, bare) = polarizability(s, &mesh, Kernel::Hartree);
     assert!(worst < GATE, "chi0 {worst:e}");
     assert!(bare > 1e3 * GATE, "the stars alone must miss: {bare:e}");
-    let (reduced, whole) = both(&s, &mesh, Kernel::Hartree);
+    let (reduced, whole) = both(s, &mesh, Kernel::Hartree);
     let m = miss("silicon 3^3 hartree", &reduced, &whole);
     assert!(m < GATE, "{m:e}");
     assert!(reduced.kpoints < whole.kpoints);
@@ -207,7 +207,7 @@ fn silicon_dielectric_function_from_the_irreducible_zone_equals_the_whole_mesh()
 fn silicon_independent_tensor_and_default_window_follow_the_zone_and_cut_windows_are_refused() {
     let s = ideal_silicon();
     let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
-    let (reduced, whole) = both(&s, &mesh, Kernel::Independent);
+    let (reduced, whole) = both(s, &mesh, Kernel::Independent);
     let m = miss("silicon 2^3 independent", &reduced, &whole);
     assert!(m < GATE, "{m:e}");
     // The default window of the reduced zone is the whole mesh's.

@@ -1,8 +1,8 @@
 //! Typed radial tables decoded by the Python file-format adapter.
 use super::invalid;
 use crate::{core_exchange::FrozenCore, core_exchange::StoredShell};
-use mandacaru_math::{product, Buffer, Context, Result};
-use mandacaru_math::{radial::integrate, radial::validate, spline::Cubic};
+use mandacaru_math::{product, Buffer, Context, Real, Result};
+use mandacaru_math::{radial::validate, spline::Cubic};
 use nalgebra::DMatrix;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,6 +36,25 @@ fn matrix(arrays: &mut Arrays, v: &Value, n: usize) -> Result<DMatrix<f64>> {
     }
     Ok(DMatrix::from_row_slice(n, n, values.as_slice()))
 }
+/// A reference density matrix held at the scalar `R`: at float32 the rounded matrix of a channel
+/// with a zero occupation has eigenvalues of rounding size below zero, which the screened-hybrid
+/// terms refuse as "not positive". Those within a few float32 epsilons of the largest eigenvalue
+/// are set to zero; a deeper negative one is kept, and still refused. Float64 returns the matrix
+/// unchanged.
+fn positive_in<R: Real>(matrix: DMatrix<f64>) -> DMatrix<f64> {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        return matrix;
+    }
+    let eigen = nalgebra::SymmetricEigen::new(matrix.clone());
+    let scale = eigen.eigenvalues.iter().fold(0_f64, |m, o| m.max(o.abs()));
+    let floor = -64. * f64::from(f32::EPSILON) * scale;
+    let lowest = eigen.eigenvalues.iter().fold(0_f64, |m, o| m.min(*o));
+    if lowest >= 0. || lowest < floor {
+        return matrix;
+    }
+    let values = eigen.eigenvalues.map(|o| o.max(0.));
+    &eigen.eigenvectors * DMatrix::from_diagonal(&values) * eigen.eigenvectors.transpose()
+}
 pub struct Channel {
     pub l: usize,
     pub radius: f64,
@@ -49,6 +68,9 @@ pub struct Channel {
     pub core_exchange: DMatrix<f64>,
     pub weights: Option<Vec<f64>>,
     pub sphere_fraction: Option<f64>,
+    /// The map from this channel's dual-basis waves and matrices to its own basis,
+    /// `X_own = T X_dual T^T`: `V^-1` for the raw projectors, the identity for the dual ones.
+    pub transform: DMatrix<f64>,
 }
 pub struct Species {
     pub atomic_number: u8,
@@ -83,6 +105,11 @@ pub struct Species {
     /// The reference atom's spherical densities on the knots of `ionic` that its linearized
     /// one-center exchange-correlation (`Channel::xc`) is taken at.
     pub xc_reference: XcReference,
+    /// The same species in the dual projector basis, kept beside a raw-basis species of a float32
+    /// run: the one-center terms are formed there, where the partial waves are not the large
+    /// combinations of the raw ones, and carried to the raw layout by [`Channel::transform`]
+    /// (`atom_terms::build_in`). `None` at float64, in the dual basis and for a payload species.
+    pub dual: Option<Box<Species>>,
     _memory: mandacaru_math::Reservation,
 }
 /// The densities, per volume, at which a species' one-center exchange-correlation is linearized:
@@ -113,7 +140,7 @@ pub(crate) struct CoreSupport {
 /// The [`CoreSupport`] of a species of `atomic_number` and valence `charge` whose stored core
 /// `density` is `core_charge` electrons on `r`, from its stored `states` (`None` for a record
 /// that carries none).
-fn core_support(
+fn core_support<R: Real>(
     symbol: &str,
     atomic_number: u8,
     charge: f64,
@@ -129,7 +156,7 @@ fn core_support(
         };
     }
     let electrons = atomic_number as f64 - charge;
-    match states.map(|s| FrozenCore::from_states(symbol, r, density, electrons, s)) {
+    match states.map(|s| FrozenCore::from_states_in::<R>(symbol, r, density, electrons, s)) {
         Some(Ok(core)) => {
             let hybrid = core.is_closed();
             CoreSupport {
@@ -154,6 +181,25 @@ fn core_support(
     }
 }
 
+/// The charge of the stored core density, `int 4 pi r^2 n dr` by the trapezoid, summed in the scalar
+/// `R` from the record's numbers (each rounded once; float64: the sum it always was).
+fn core_charge_in<R: Real>(r: &[f64], density: &[f64]) -> Result<f64> {
+    validate(r, density)?;
+    let four_pi = R::constant(4.) * R::constant(PI);
+    let (x, n): (Vec<R>, Vec<R>) = (
+        r.iter().map(|v| R::constant(*v)).collect(),
+        density.iter().map(|v| R::constant(*v)).collect(),
+    );
+    Ok(x.windows(2)
+        .zip(n.windows(2))
+        .map(|(x, n)| {
+            let (a, b) = (four_pi * x[0] * x[0] * n[0], four_pi * x[1] * x[1] * n[1]);
+            R::constant(0.5) * (x[1] - x[0]) * (a + b)
+        })
+        .fold(-R::ZERO, |sum, term| sum + term)
+        .report())
+}
+
 /// What a record says about its frozen core: the atomic number, the stored core charge, and the
 /// [`CoreSupport`] (the frozen core of the stored states, or the reason it has none), with the
 /// memory reserved for them. One owner for the species and for the sphere blocks of any scalar.
@@ -164,7 +210,10 @@ pub(crate) struct CoreFacts {
     pub _memory: mandacaru_math::Reservation,
 }
 
-pub(crate) fn core_facts(ctx: &Context, ds: &crate::record::PawDataset) -> Result<CoreFacts> {
+pub(crate) fn core_facts<R: Real>(
+    ctx: &Context,
+    ds: &crate::record::PawDataset,
+) -> Result<CoreFacts> {
     let atomic_number = u8::try_from(ds.atomic_number)
         .ok()
         .filter(|z| (1..=118).contains(z))
@@ -175,14 +224,7 @@ pub(crate) fn core_facts(ctx: &Context, ds: &crate::record::PawDataset) -> Resul
     validate(r_slice, ionic_slice)?;
     let core_slice = ds.core_density.as_slice();
     validate(r_slice, core_slice)?;
-    let core_charge = integrate(
-        r_slice,
-        &r_slice
-            .iter()
-            .zip(core_slice)
-            .map(|(r, n)| 4. * PI * r * r * n)
-            .collect::<Vec<_>>(),
-    )?;
+    let core_charge = core_charge_in::<R>(r_slice, core_slice)?;
     if core_slice.iter().any(|v| *v < 0.) {
         return Err(invalid("core density must be nonnegative"));
     }
@@ -202,7 +244,7 @@ pub(crate) fn core_facts(ctx: &Context, ds: &crate::record::PawDataset) -> Resul
         stored.as_ref().map_or(0, Vec::len) + 3,
         8,
     ])?)?;
-    let support = core_support(
+    let support = core_support::<R>(
         &ds.symbol,
         atomic_number,
         charge,
@@ -246,26 +288,68 @@ pub(crate) fn dual_pseudo_wave(
         .collect())
 }
 
+/// [`dual_pseudo_wave`] with the Bessel sum formed in the scalar `R` from the record's numbers
+/// (each rounded once) and the wave stored widened; at float64 it is [`dual_pseudo_wave`] itself.
+pub(crate) fn dual_pseudo_wave_in<R: Real>(
+    ctx: &Context,
+    l: usize,
+    r: &[f64],
+    radius: f64,
+    ae: &[f64],
+    q: &[f64],
+    c: &[f64],
+) -> Result<Vec<f64>> {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        return dual_pseudo_wave(ctx, l, r, radius, ae, q, c);
+    }
+    if q.len() != c.len() {
+        return Err(invalid("PAW Bessel expansion dimensions disagree"));
+    }
+    let cut = R::constant(radius);
+    let (q, c): (Vec<R>, Vec<R>) = (
+        q.iter().map(|x| R::constant(*x)).collect(),
+        c.iter().map(|x| R::constant(*x)).collect(),
+    );
+    Ok(r.iter()
+        .zip(ae)
+        .map(|(&node, &outside)| {
+            let at = R::constant(node);
+            if at <= cut {
+                (0..c.len())
+                    .map(|z| c[z] * mandacaru_math::special::spherical_bessel(l as i32, q[z] * at))
+                    .fold(-R::ZERO, |sum, term| sum + term)
+                    .report()
+            } else {
+                R::constant(outside).report()
+            }
+        })
+        .collect())
+}
+
 impl Species {
     pub fn local(&self, r: f64) -> f64 {
+        self.local_in::<f64>(r)
+    }
+    /// [`Self::local`] in the scalar `R`: the table's entries and the charge are rounded once
+    /// where they are read. For `R = f64` it is `local`, bit for bit.
+    pub fn local_in<R: Real>(&self, r: R) -> R {
         let knots = self.ionic.knots.as_slice();
-        if r > knots[knots.len() - 1] {
-            -self.charge / r
+        if r > R::constant(knots[knots.len() - 1]) {
+            -R::constant(self.charge) / r
         } else {
-            self.ionic.value_slope_regular(r, 0).0
+            self.ionic.value_slope_regular_in(r, 0).0
         }
     }
     pub fn parse(ctx: &Context, v: &Value, arrays: &mut Arrays, raw: bool) -> Result<Self> {
-        Self::parse_with_options(ctx, v, arrays, raw, false)
+        Self::parse_with_options_in::<f64>(ctx, v, arrays, raw)
     }
 
     pub fn from_dataset(
         ctx: &Context,
         ds: &crate::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
     ) -> Result<Self> {
-        Self::from_dataset_for(ctx, ds, raw, allow_spin_orbit, None)
+        Self::from_dataset_for(ctx, ds, raw, None)
     }
 
     /// [`Species::from_dataset`] for a calculation with `functional` (`None`: the record's own).
@@ -276,10 +360,9 @@ impl Species {
         ctx: &Context,
         ds: &crate::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
         functional: Option<&str>,
     ) -> Result<Self> {
-        Self::from_dataset_in::<f64>(ctx, ds, raw, allow_spin_orbit, functional)
+        Self::from_dataset_in::<f64>(ctx, ds, raw, functional)
     }
 
     /// [`Species::from_dataset_for`] with the reference atom's terms formed in the scalar `R` of
@@ -290,20 +373,14 @@ impl Species {
         ctx: &Context,
         ds: &crate::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
         functional: Option<&str>,
     ) -> Result<Self> {
-        if !allow_spin_orbit && !ds.spin_orbit.is_empty() {
-            return Err(invalid(
-                "native molecular PAW spin-orbit projector terms are not yet implemented",
-            ));
-        }
         let CoreFacts {
             atomic_number,
             core_charge,
             support,
             _memory: _core_memory,
-        } = core_facts(ctx, ds)?;
+        } = core_facts::<R>(ctx, ds)?;
         let charge = ds.valence_charge;
         let r_slice = ds.r.as_slice();
         let ionic_slice = ds.v_local.as_slice();
@@ -384,10 +461,16 @@ impl Species {
             {
                 return Err(invalid("PAW channel matrix dimensions disagree"));
             }
-            let coupling = DMatrix::from_row_slice(refs, refs, ch.coupling.data());
-            let overlap = DMatrix::from_row_slice(refs, refs, ch.overlap_correction.data());
-            let b = DMatrix::from_row_slice(refs, refs, ch.vanderbilt.data());
-            let transform = if raw {
+            // The channel's matrices are the file's numbers rounded once to `R`; the transform,
+            // the products and the mixed waves below are formed in `R`.
+            let round = |values: &[f64]| {
+                DMatrix::from_row_slice(refs, refs, values).map(|x| <R as Real>::constant(x))
+            };
+            let coupling = round(ch.coupling.data());
+            let overlap = round(ch.overlap_correction.data());
+            let b_file = DMatrix::from_row_slice(refs, refs, ch.vanderbilt.data());
+            let b = round(ch.vanderbilt.data());
+            let transform: DMatrix<R> = if raw {
                 b.clone()
                     .try_inverse()
                     .ok_or_else(|| invalid("singular PAW projector transform"))?
@@ -398,20 +481,38 @@ impl Species {
                 .map(|i| ch.ae_waves[i].as_slice().to_vec())
                 .collect();
             let mut dual_ps = Vec::with_capacity(refs);
+            // At float32 the smooth waves are the record's stored tables, each number rounded
+            // once: its Bessel sum has cancelling coefficients, whose float32 evaluation loses
+            // what the raw-basis combinations then amplify. A record without the tables (or on
+            // another grid) sums the series.
+            let stored = <R as Real>::PRECISION == mandacaru_math::storage::Precision::Float32
+                && ch.pseudo_waves.len() == refs
+                && ch
+                    .pseudo_waves
+                    .iter()
+                    .all(|w| w.as_slice().len() == r_slice.len());
             for i in 0..refs {
-                dual_ps.push(dual_pseudo_wave(
-                    ctx,
-                    l,
-                    r_slice,
-                    radius,
-                    &ae_waves[i],
-                    ch.wavevectors[i].data(),
-                    ch.wave_coefficients[i].data(),
-                )?);
+                dual_ps.push(if stored {
+                    ch.pseudo_waves[i]
+                        .as_slice()
+                        .iter()
+                        .map(|x| <R as Real>::constant(*x).report())
+                        .collect()
+                } else {
+                    dual_pseudo_wave_in::<R>(
+                        ctx,
+                        l,
+                        r_slice,
+                        radius,
+                        &ae_waves[i],
+                        ch.wavevectors[i].data(),
+                        ch.wave_coefficients[i].data(),
+                    )?
+                });
             }
             let projectors = (0..refs)
                 .map(|i| {
-                    Cubic::new(
+                    Cubic::new_in::<R>(
                         ctx,
                         ctx.copy_slice(r_slice)?,
                         ctx.copy_slice(proj_buffers[i].as_slice())?,
@@ -421,12 +522,14 @@ impl Species {
                 .collect::<Result<Vec<_>>>()?;
             let reference = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                 refs,
-                occupations.iter().map(|o| o / (2 * l + 1) as f64),
+                occupations
+                    .iter()
+                    .map(|o| <R as Real>::constant(*o) / <R as Real>::constant((2 * l + 1) as f64)),
             ));
-            let shell_weights = crate::shell::channel_weights(
+            let shell_weights = crate::shell::channel_weights_in::<R>(
                 ctx,
                 &ae_waves,
-                b.as_slice(),
+                b_file.as_slice(),
                 radius,
                 r_slice,
                 occupations,
@@ -437,10 +540,10 @@ impl Species {
                 },
             )
             .ok();
-            let shell_sphere_fraction = crate::shell::channel_sphere_fraction(
+            let shell_sphere_fraction = crate::shell::channel_sphere_fraction_in::<R>(
                 ctx,
                 &ae_waves,
-                b.as_slice(),
+                b_file.as_slice(),
                 radius,
                 r_slice,
                 occupations,
@@ -452,17 +555,18 @@ impl Species {
                 projectors,
                 ae: ae_waves,
                 ps: dual_ps,
-                coupling: &transform * coupling * transform.transpose(),
-                overlap: &transform * overlap * transform.transpose(),
-                reference: if raw {
-                    b.transpose() * reference * b
+                coupling: (&transform * coupling * transform.transpose()).map(|x| x.report()),
+                overlap: (&transform * overlap * transform.transpose()).map(|x| x.report()),
+                reference: positive_in::<R>(if raw {
+                    (b.transpose() * reference * b).map(|x| x.report())
                 } else {
-                    reference
-                },
+                    reference.map(|x| x.report())
+                }),
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
                 sphere_fraction: shell_sphere_fraction,
+                transform: transform.map(|x| x.report()),
             });
             transforms.push(transform);
         }
@@ -476,7 +580,7 @@ impl Species {
         if let Some(shift) = &shift {
             dft_constant += shift.constant;
         }
-        let xc_core = Cubic::new(
+        let xc_core = Cubic::new_in::<R>(
             ctx,
             ctx.copy_slice(r_slice)?,
             ctx.copy_slice(xc_core_slice)?,
@@ -484,12 +588,12 @@ impl Species {
         // A version 4 record stores the kinetic-energy density of its core; a version 3 one has
         // the von Weizsaecker form of the smooth core.
         let xc_core_tau = match &ds.smooth_core_tau {
-            Some(stored) => Cubic::new(
+            Some(stored) => Cubic::new_in::<R>(
                 ctx,
                 ctx.copy_slice(r_slice)?,
                 ctx.copy_slice(stored.as_slice())?,
             )?,
-            None => crate::fields::core_kinetic(ctx, &xc_core)?,
+            None => crate::fields::core_kinetic_in::<R>(ctx, &xc_core)?,
         };
         let local_radius = ds.r_cut_local;
         for ((ch, transform), block) in channels.iter_mut().zip(transforms).zip(&terms.blocks) {
@@ -502,14 +606,20 @@ impl Species {
                 // The record's coupling holds its own functional's block; the calculation's
                 // meta-GGA block replaces it (`ch.xc` stays the record's, which the Hartree-Fock
                 // removal of the semilocal part subtracts).
-                ch.coupling += &transform * block * transform.transpose();
+                let block = block.map(|x| <R as Real>::constant(x));
+                ch.coupling += (&transform * block * transform.transpose()).map(|x| x.report());
             }
             ch.core_exchange = block.core_exchange.map(|x| x.report());
             let mix = |waves: &Vec<Vec<f64>>| {
                 (0..refs)
                     .map(|i| {
                         (0..n)
-                            .map(|k| (0..refs).map(|j| transform[(i, j)] * waves[j][k]).sum())
+                            .map(|k| {
+                                (0..refs)
+                                    .map(|j| transform[(i, j)] * <R as Real>::constant(waves[j][k]))
+                                    .fold(-<R as Real>::ZERO, |sum, x| sum + x)
+                                    .report()
+                            })
                             .collect()
                     })
                     .collect()
@@ -522,36 +632,50 @@ impl Species {
             return Err(invalid("PAW charges and radii must be positive"));
         }
         let mut spin_orbit = Vec::new();
-        if allow_spin_orbit {
-            for (&l, entry) in &ds.spin_orbit {
-                let scalar = ds.channels.get(&l).ok_or_else(|| {
-                    invalid("a spin-orbit channel of the dataset has no scalar channel")
-                })?;
-                let radials = entry
-                    .projectors
-                    .iter()
-                    .map(|t| {
-                        Cubic::new(ctx, ctx.copy_slice(r_slice)?, ctx.copy_slice(t.as_slice())?)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                spin_orbit.push(SpinOrbitChannel {
-                    l: l as usize,
-                    radius: scalar.r_cut.max(ds.r_cut_local),
-                    radials,
-                    coupling: mandacaru_models::spin_orbit::Coupling {
-                        radial: entry.coupling.shape()[0],
-                        values: entry.coupling.data().to_vec(),
-                    },
-                });
-            }
+        for (&l, entry) in &ds.spin_orbit {
+            let scalar = ds.channels.get(&l).ok_or_else(|| {
+                invalid("a spin-orbit channel of the dataset has no scalar channel")
+            })?;
+            let radials = entry
+                .projectors
+                .iter()
+                .map(|t| {
+                    Cubic::new_in::<R>(
+                        ctx,
+                        ctx.copy_slice(r_slice)?,
+                        ctx.copy_slice(t.as_slice())?,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            spin_orbit.push(SpinOrbitChannel {
+                l: l as usize,
+                radius: scalar.r_cut.max(ds.r_cut_local),
+                radials,
+                coupling: mandacaru_models::spin_orbit::Coupling {
+                    radial: entry.coupling.shape()[0],
+                    values: entry.coupling.data().to_vec(),
+                },
+            });
         }
+        // A float32 run in the raw projector basis forms its one-center terms in the dual basis,
+        // where the waves are not the large combinations of the raw ones ([`Species::dual`]).
+        let dual = if raw && <R as Real>::PRECISION == mandacaru_math::storage::Precision::Float32 {
+            Some(Box::new(Self::from_dataset_in::<R>(
+                ctx,
+                ds,
+                false,
+                functional,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             atomic_number,
             charge,
             local_radius,
             compensation_radius,
             nlcc_radius: ds.nlcc.r_nlcc.filter(|_| ds.nlcc.applied),
-            ionic: Cubic::new(ctx, ctx.copy_slice(r_slice)?, ctx.copy_slice(ionic_slice)?)?,
+            ionic: Cubic::new_in::<R>(ctx, ctx.copy_slice(r_slice)?, ctx.copy_slice(ionic_slice)?)?,
             channels,
             xc_core,
             xc_core_tau,
@@ -567,20 +691,45 @@ impl Species {
                 smooth: terms.smooth.iter().map(|x| x.report()).collect(),
                 inside: terms.inside,
             },
+            dual,
             _memory: memory,
         })
     }
 
-    pub fn parse_with_options(
+    /// [`Species::parse`] with the reference atom's terms, the smooth waves, the
+    /// matrices and the splines' curvature formed in the scalar `R` of the calculation, from the
+    /// payload's float64 tables each rounded once (the same one-center terms as
+    /// [`Species::from_dataset_in`], by [`crate::reference_blocks::reference_terms_of`]); stored
+    /// widened. Float64 is the arithmetic it always was.
+    pub fn parse_with_options_in<R: Real + mandacaru_models::xc::Scalar>(
         ctx: &Context,
         v: &Value,
         arrays: &mut Arrays,
         raw: bool,
-        allow_spin_orbit: bool,
     ) -> Result<Self> {
-        if !allow_spin_orbit && v["spin_orbit"].as_bool() != Some(false) {
+        // A float32 species in the raw projector basis carries its dual-basis companion
+        // ([`Species::dual`]), read from the payload's dual projectors when it has them.
+        let mut companion: Option<Arrays> = None;
+        if raw && R::PRECISION == mandacaru_math::storage::Precision::Float32 {
+            let named = v["channels"].as_array().is_some_and(|entries| {
+                entries.iter().all(|e| {
+                    e["projectors"]
+                        .as_str()
+                        .is_some_and(|key| arrays.contains_key(key))
+                })
+            });
+            if named {
+                let mut copy = Arrays::new();
+                for (key, buffer) in arrays.iter() {
+                    copy.insert(key.clone(), ctx.copy_slice(buffer.as_slice())?);
+                }
+                companion = Some(copy);
+            }
+        }
+        if v["spin_orbit"].as_bool() != Some(false) {
             return Err(invalid(
-                "native molecular PAW spin-orbit projector terms are not yet implemented",
+                "a PAW species given as radial tables carries no spin-orbit projector terms; \
+                 give its dataset record",
             ));
         }
         let atomic_number = u8::try_from(count(&v["atomic_number"])?)
@@ -593,14 +742,7 @@ impl Species {
         validate(r.as_slice(), ionic.as_slice())?;
         let core = table(arrays, &v["core"])?;
         validate(r.as_slice(), core.as_slice())?;
-        let core_charge = integrate(
-            r.as_slice(),
-            &r.as_slice()
-                .iter()
-                .zip(core.as_slice())
-                .map(|(r, n)| 4. * PI * r * r * n)
-                .collect::<Vec<_>>(),
-        )?;
+        let core_charge = core_charge_in::<R>(r.as_slice(), core.as_slice())?;
         let entries = v["channels"]
             .as_array()
             .ok_or_else(|| invalid("PAW channels must be a list"))?;
@@ -644,7 +786,7 @@ impl Species {
             stored.as_ref().map_or(0, Vec::len) + 3,
             8,
         ])?)?;
-        let support = core_support(
+        let support = core_support::<R>(
             &format!("Z = {atomic_number}"),
             atomic_number,
             charge,
@@ -672,10 +814,21 @@ impl Species {
             .checked_add(product(&[total_refs, total_refs, 8, 12])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
-        let mut all_density = core.as_slice().to_vec();
-        let mut channels = Vec::new();
+        // The channels' tables, read first so the reference terms borrow them.
+        struct Read {
+            l: usize,
+            radius: f64,
+            occupations: Vec<f64>,
+            ae: Buffer<f64>,
+            projectors: Buffer<f64>,
+            coupling: DMatrix<f64>,
+            overlap: DMatrix<f64>,
+            vanderbilt: DMatrix<f64>,
+            wavevectors: Vec<Buffer<f64>>,
+            coefficients: Vec<Buffer<f64>>,
+        }
         let n = r.as_slice().len();
-        let mut transforms = Vec::new();
+        let mut read = Vec::new();
         for entry in entries {
             let l = count(&entry["l"])?;
             let principal_n = count(&entry["principal_n"])?;
@@ -705,57 +858,133 @@ impl Species {
             }
             let coupling = matrix(arrays, &entry["coupling"], refs)?;
             let overlap = matrix(arrays, &entry["overlap"], refs)?;
-            let b = matrix(arrays, &entry["vanderbilt"], refs)?;
-            let transform = if raw {
-                b.clone()
-                    .try_inverse()
-                    .ok_or_else(|| invalid("singular PAW projector transform"))?
-            } else {
-                DMatrix::identity(refs, refs)
-            };
-            let mut dual_ps = vec![vec![0.; n]; refs];
+            let vanderbilt = matrix(arrays, &entry["vanderbilt"], refs)?;
+            let (mut wavevectors, mut coefficients) = (Vec::new(), Vec::new());
             for i in 0..refs {
                 let q = table(arrays, &entry["wavevectors"][i])?;
                 let c = table(arrays, &entry["wave_coefficients"][i])?;
                 if q.as_slice().len() != c.as_slice().len() {
                     return Err(invalid("PAW Bessel expansion dimensions disagree"));
                 }
-                let j = mandacaru_math::kernels::bessel(ctx, l as i32, r.as_slice(), q.as_slice())?;
-                for k in 0..n {
-                    dual_ps[i][k] = if r.as_slice()[k] <= radius {
-                        (0..c.as_slice().len())
-                            .map(|z| c.as_slice()[z] * j.as_slice()[k * c.as_slice().len() + z])
-                            .sum()
-                    } else {
-                        ae.as_slice()[i * n + k]
-                    };
-                    all_density[k] += occupations[i] * ae.as_slice()[i * n + k].powi(2) / (4. * PI);
-                }
+                wavevectors.push(q);
+                coefficients.push(c);
             }
+            read.push(Read {
+                l,
+                radius,
+                occupations,
+                ae,
+                projectors,
+                coupling,
+                overlap,
+                vanderbilt,
+                wavevectors,
+                coefficients,
+            });
+        }
+        let functional = v["functional"]
+            .as_str()
+            .ok_or_else(|| invalid("missing reference functional"))?;
+        let relativistic = v["relativistic_exchange"]
+            .as_bool()
+            .ok_or_else(|| invalid("missing reference exchange convention"))?;
+        let local_radius = number(&v["local_radius"])?;
+        let flat: Vec<Vec<f64>> = read
+            .iter()
+            .map(|c| {
+                let refs = c.occupations.len();
+                (0..refs * refs)
+                    .map(|k| c.vanderbilt[(k / refs, k % refs)])
+                    .collect()
+            })
+            .collect();
+        let terms = crate::reference_blocks::reference_terms_of::<R>(
+            ctx,
+            &crate::reference_blocks::ReferenceInput {
+                r: r.as_slice(),
+                core_density: core.as_slice(),
+                valence_density: valence.as_slice(),
+                smooth_core: xc_core.as_slice(),
+                xc: functional,
+                relativistic_exchange: relativistic,
+                r_cut_local: local_radius,
+                channels: read
+                    .iter()
+                    .zip(&flat)
+                    .map(|(c, flat)| {
+                        let refs = c.occupations.len();
+                        crate::reference_blocks::ReferenceChannel {
+                            l: c.l,
+                            radius: c.radius,
+                            occupations: &c.occupations,
+                            vanderbilt: flat,
+                            ae: (0..refs)
+                                .map(|i| &c.ae.as_slice()[i * n..(i + 1) * n])
+                                .collect(),
+                            wavevectors: c.wavevectors.iter().map(|q| q.as_slice()).collect(),
+                            coefficients: c.coefficients.iter().map(|q| q.as_slice()).collect(),
+                            stored: Vec::new(),
+                        }
+                    })
+                    .collect(),
+            },
+            support.frozen.as_ref(),
+            raw,
+        )?;
+        let mut channels = Vec::new();
+        let mut transforms = Vec::new();
+        for (c, flat) in read.iter().zip(&flat) {
+            let (l, radius, occupations) = (c.l, c.radius, &c.occupations);
+            let refs = occupations.len();
+            let round = |m: &DMatrix<f64>| m.map(|x| <R as Real>::constant(x));
+            let (coupling, overlap, b) =
+                (round(&c.coupling), round(&c.overlap), round(&c.vanderbilt));
+            let transform: DMatrix<R> = if raw {
+                b.clone()
+                    .try_inverse()
+                    .ok_or_else(|| invalid("singular PAW projector transform"))?
+            } else {
+                DMatrix::identity(refs, refs)
+            };
             let ae_waves: Vec<Vec<f64>> = (0..refs)
-                .map(|i| ae.as_slice()[i * n..(i + 1) * n].to_vec())
+                .map(|i| c.ae.as_slice()[i * n..(i + 1) * n].to_vec())
                 .collect();
+            let mut dual_ps = Vec::with_capacity(refs);
+            for i in 0..refs {
+                dual_ps.push(dual_pseudo_wave_in::<R>(
+                    ctx,
+                    l,
+                    r.as_slice(),
+                    radius,
+                    &ae_waves[i],
+                    c.wavevectors[i].as_slice(),
+                    c.coefficients[i].as_slice(),
+                )?);
+            }
             let projectors = (0..refs)
                 .map(|i| {
-                    Cubic::new(
+                    Cubic::new_in::<R>(
                         ctx,
                         ctx.copy_slice(r.as_slice())?,
-                        ctx.copy_slice(&projectors.as_slice()[i * n..(i + 1) * n])?,
+                        ctx.copy_slice(&c.projectors.as_slice()[i * n..(i + 1) * n])?,
                     )
                     .map(Arc::new)
                 })
                 .collect::<Result<Vec<_>>>()?;
             let reference = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                 refs,
-                occupations.iter().map(|o| o / (2 * l + 1) as f64),
+                occupations
+                    .iter()
+                    .map(|o| <R as Real>::constant(*o) / <R as Real>::constant((2 * l + 1) as f64)),
             ));
-            let shell_weights = crate::shell::channel_weights(
+            let b_file = DMatrix::from_row_slice(refs, refs, flat);
+            let shell_weights = crate::shell::channel_weights_in::<R>(
                 ctx,
                 &ae_waves,
-                b.as_slice(),
+                b_file.as_slice(),
                 radius,
                 r.as_slice(),
-                &occupations,
+                occupations,
                 if raw {
                     crate::onecenter::Basis::Raw
                 } else {
@@ -763,13 +992,13 @@ impl Species {
                 },
             )
             .ok();
-            let shell_sphere_fraction = crate::shell::channel_sphere_fraction(
+            let shell_sphere_fraction = crate::shell::channel_sphere_fraction_in::<R>(
                 ctx,
                 &ae_waves,
-                b.as_slice(),
+                b_file.as_slice(),
                 radius,
                 r.as_slice(),
-                &occupations,
+                occupations,
             )
             .ok();
             channels.push(Channel {
@@ -778,68 +1007,24 @@ impl Species {
                 projectors,
                 ae: ae_waves,
                 ps: dual_ps,
-                coupling: &transform * coupling * transform.transpose(),
-                overlap: &transform * overlap * transform.transpose(),
-                reference: if raw {
-                    b.transpose() * reference * b
+                coupling: (&transform * coupling * transform.transpose()).map(|x| x.report()),
+                overlap: (&transform * overlap * transform.transpose()).map(|x| x.report()),
+                reference: positive_in::<R>(if raw {
+                    (b.transpose() * reference * b).map(|x| x.report())
                 } else {
-                    reference
-                },
+                    reference.map(|x| x.report())
+                }),
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
                 sphere_fraction: shell_sphere_fraction,
+                transform: transform.map(|x| x.report()),
             });
             transforms.push(transform);
         }
-        let functional = v["functional"]
-            .as_str()
-            .ok_or_else(|| invalid("missing reference functional"))?;
-        let relativistic = v["relativistic_exchange"]
-            .as_bool()
-            .ok_or_else(|| invalid("missing reference exchange convention"))?;
-        let ae_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r.as_slice(),
-            &all_density,
-            functional,
-            relativistic,
-        )?;
-        let smooth_density = valence
-            .as_slice()
-            .iter()
-            .zip(xc_core.as_slice())
-            .map(|(a, b)| a + b)
-            .collect::<Vec<_>>();
-        let ps_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r.as_slice(),
-            &smooth_density,
-            functional,
-            relativistic,
-        )?;
-        let bare_xc = mandacaru_models::spherical::exchange_correlation(
-            ctx,
-            r.as_slice(),
-            valence.as_slice(),
-            functional,
-            relativistic,
-        )?;
-        let valence_potential = |potential: &[f64]| -> Result<f64> {
-            integrate(
-                r.as_slice(),
-                &(0..n)
-                    .map(|k| {
-                        4. * PI * r.as_slice()[k].powi(2) * valence.as_slice()[k] * potential[k]
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let core_offset =
-            bare_xc.energy - valence_potential(bare_xc.potential.as_slice())? - ps_xc.energy
-                + valence_potential(ps_xc.potential.as_slice())?;
+        let core_offset = terms.core_offset.report();
         let dft_constant = number(&v["one_center_energy"])? + core_offset;
-        let xc_core = Cubic::new(ctx, ctx.copy_slice(r.as_slice())?, xc_core)?;
+        let xc_core = Cubic::new_in::<R>(ctx, ctx.copy_slice(r.as_slice())?, xc_core)?;
         // A payload that names the stored kinetic-energy density of its core (a version 4
         // record's `smooth_core_tau`) is read; one without it has the von Weizsaecker form of
         // the smooth core, as a version 3 record does.
@@ -847,41 +1032,24 @@ impl Species {
             Some(entry) => {
                 let stored = table(arrays, entry)?;
                 validate(r.as_slice(), stored.as_slice())?;
-                Cubic::new(ctx, ctx.copy_slice(r.as_slice())?, stored)?
+                Cubic::new_in::<R>(ctx, ctx.copy_slice(r.as_slice())?, stored)?
             }
-            None => crate::fields::core_kinetic(ctx, &xc_core)?,
+            None => crate::fields::core_kinetic_in::<R>(ctx, &xc_core)?,
         };
-        let local_radius = number(&v["local_radius"])?;
-        let sphere = channels
-            .iter()
-            .map(|c| c.radius)
-            .fold(local_radius, f64::max);
-        let inside = (r.as_slice().partition_point(|x| *x < sphere) + 1).min(n);
-        for (ch, transform) in channels.iter_mut().zip(transforms) {
+        for ((ch, transform), block) in channels.iter_mut().zip(transforms).zip(&terms.blocks) {
             let refs = ch.ae.len();
-            let mut vx = DMatrix::zeros(refs, refs);
-            for i in 0..refs {
-                for j in 0..refs {
-                    let values: Vec<_> = (0..inside)
-                        .map(|k| {
-                            (ae_xc.potential.as_slice()[k] * ch.ae[i][k] * ch.ae[j][k]
-                                - ps_xc.potential.as_slice()[k] * ch.ps[i][k] * ch.ps[j][k])
-                                * r.as_slice()[k].powi(2)
-                        })
-                        .collect();
-                    vx[(i, j)] = integrate(&r.as_slice()[..inside], &values)?;
-                }
-            }
-            ch.xc = &transform * vx * transform.transpose();
-            if let Some(core) = &support.frozen {
-                let exchange = core.exchange(r.as_slice(), ch.l, &ch.ae)?;
-                ch.core_exchange = &transform * exchange * transform.transpose();
-            }
+            ch.xc = block.xc.map(|x| x.report());
+            ch.core_exchange = block.core_exchange.map(|x| x.report());
             let mix = |waves: &Vec<Vec<f64>>| {
                 (0..refs)
                     .map(|i| {
                         (0..n)
-                            .map(|k| (0..refs).map(|j| transform[(i, j)] * waves[j][k]).sum())
+                            .map(|k| {
+                                (0..refs)
+                                    .map(|j| transform[(i, j)] * <R as Real>::constant(waves[j][k]))
+                                    .fold(-<R as Real>::ZERO, |sum, x| sum + x)
+                                    .report()
+                            })
                             .collect()
                     })
                     .collect()
@@ -893,13 +1061,22 @@ impl Species {
         if charge <= 0. || local_radius <= 0. || compensation_radius <= 0. {
             return Err(invalid("PAW charges and radii must be positive"));
         }
+        let dual = match companion {
+            Some(mut copy) => Some(Box::new(Self::parse_with_options_in::<R>(
+                ctx,
+                v,
+                &mut copy,
+                false,
+            )?)),
+            None => None,
+        };
         Ok(Self {
             atomic_number,
             charge,
             local_radius,
             compensation_radius,
             nlcc_radius: None,
-            ionic: Cubic::new(ctx, r, ionic)?,
+            ionic: Cubic::new_in::<R>(ctx, r, ionic)?,
             channels,
             xc_core,
             xc_core_tau,
@@ -911,10 +1088,11 @@ impl Species {
             hybrid_core_supported: support.hybrid,
             spin_orbit: Vec::new(),
             xc_reference: XcReference {
-                all_electron: all_density,
-                smooth: smooth_density,
-                inside,
+                all_electron: terms.all_electron.iter().map(|x| x.report()).collect(),
+                smooth: terms.smooth.iter().map(|x| x.report()).collect(),
+                inside: terms.inside,
             },
+            dual,
             _memory: memory,
         })
     }

@@ -11,10 +11,17 @@ here.
 ## Which model to use for geometry work
 
 The grid is uniform and does not follow the atoms. An all-electron basis
-(`HAO`, `NAO-AE`, the named Gaussian families) must resolve the nuclear 1s cusp
-on that grid, and it cannot: the energy is not converged with respect to the
-grid spacing near a core, and neither are its forces. Do not use them for
-geometry optimization or dynamics.
+on that grid (`HAO`, the named Gaussian families) must resolve the nuclear 1s
+cusp, and it cannot: the energy is not converged with respect to the grid
+spacing near a core, and neither are its forces. Do not use them for geometry
+optimization or dynamics.
+
+**`NAO-AE` is the exception among the all-electron bases.** It is integrated on
+atom-centered grids that follow the atoms, and its forces are the analytic
+derivative of that discretized energy ([NAO-AE forces](#nao-ae-forces)): they
+relax a molecule to the geometry of the all-electron functional, within the
+tier's basis error (about 0.005 to 0.015 Å in a bond at `tier=1`, shrinking
+with the tier).
 
 **PAW-LCAO is the model for forces.** Its smooth valence orbitals and
 compensation charges are resolved on the grid, so the forces are the exact
@@ -28,11 +35,13 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | Calculation | Forces |
 | --- | --- |
 | `rhf`, `uhf`, `dft` with an all-electron basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
+| `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`; restricted or unrestricted, `float64` or `float32`) with `basis="NAO-AE"` on a molecule | [analytic stationary gradient](#nao-ae-forces) on the atom-centered grid, with the exact-exchange terms of Hartree-Fock and the hybrids; no stress (isolated molecules only); `rvv10` raises `NotImplementedError` |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
 | `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions; a Z2-tapered register (`taper=True`, `vqe` and `adapt-vqe`) has the same force, its densities read through the lift to the fermionic register |
 | `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the dense force at `truncation` 0 and raises above it; `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
+| `dft` (`lda`, `pbe`) with noncollinear moments on `basis="NAO-AE"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
 | `rhf`, `uhf`, `ghf`, `dft` (`lda`, `pbe`, `r2scan`, the rVV10 pairings, `hse06`, with or without `hubbard_u`; a spinor reference with `lda`, `pbe`, `r2scan`, the rVV10 pairings or, Kramers-unpolarized, `hse06`; `hubbard_u` included but with `hse06`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
 | `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron basis raises `NotImplementedError`; stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
@@ -584,30 +593,38 @@ The egg-box is in the energy itself: the grid makes the total energy of a
 molecule ripple by a small amount as it moves through one grid period, and the
 analytic force is the exact derivative of that rippled energy. Nothing in the
 force contraction adds to it. On a PAW-LCAO basis the radial functions are
-Fourier-filtered at the grid's Nyquist wave-vector `pi / h` by default
-(`filter_cutoff="auto"`, [PAW-LCAO options](#paw-lcao-options)), and that filter
-is what keeps the ripple small.
+Fourier-filtered by default (`filter_cutoff="default"`: the Nyquist cutoff of the
+default 0.2 Å grid, 940 eV, capped by the Nyquist cutoff of a coarser grid,
+[PAW-LCAO options](#paw-lcao-options)), and that filter is what keeps the ripple
+small.
 
-Measured for neutral water with PBE (`pbe-sr`) and the `DZP` basis, with the
-default filter, in a 16 Bohr cubic cell: the molecule is shifted rigidly in
-eight steps of one eighth of the grid step along (1, 1, 1), and the table gives
-the largest component of the net force (the sum of the forces on the atoms,
-which is zero without a grid).
+Measured for neutral water with PBE (`pbe-sr`) and the `DZP` basis, in a 16 Bohr
+cubic cell, O-H bonds of 1.0 Å at 90 degrees (not the equilibrium geometry): the
+molecule is shifted rigidly in eight steps of one eighth of the grid step along
+(1, 1, 1), and the table gives the largest component of the net force (the sum
+of the forces on the atoms, which is zero without a grid), with the default
+filter and with the automatic one (`filter_cutoff="auto"`, the Nyquist cutoff of
+the grid in use).
 
-| `grid_spacing` | largest net force component |
-| --- | --- |
-| 0.2 Å (0.378 Bohr, the default) | 0.0149 eV/Å |
-| 0.159 Å (0.30 Bohr) | 0.0076 eV/Å |
-| 0.132 Å (0.25 Bohr) | 0.0035 eV/Å |
+| `grid_spacing` | default (fixed 940 eV) | automatic (Nyquist of the grid) |
+| --- | --- | --- |
+| 0.2 Å (0.378 Bohr, the default) | 0.0063 eV/Å | 0.0063 eV/Å (same basis) |
+| 0.159 Å (0.30 Bohr) | 0.0009 eV/Å | 0.0014 eV/Å |
+| 0.132 Å (0.25 Bohr) | 0.0017 eV/Å | 0.0017 eV/Å |
+
+These replace the values this guide gave before the default became a fixed
+cutoff (0.0149, 0.0076 and 0.0035 eV/Å, measured on a different geometry that
+this guide did not record, which the present drivers could not reproduce); at
+0.2 Å the default and the automatic filter are the same basis, so the 0.2 Å row
+is the old default's too.
 
 What to use:
 
 - **A force tolerance of 0.05 eV/Å** (the `fmax` of the [relaxation example](#forces-relaxation-run) below): the
-  default `grid_spacing=0.2` is enough; the egg-box is 0.0149 eV/Å there.
-- **A force tolerance of 0.01 eV/Å**: the default misses it, by a factor of 1.5.
-  The measurement reaches it at 0.159 Å (0.0076 eV/Å), and interpolating the
-  measured amplitudes puts the crossing at about 0.17 Å. Use `grid_spacing` of
-  about 0.17 Å or finer.
+  default `grid_spacing=0.2` is enough; the egg-box is 0.0063 eV/Å there.
+- **A force tolerance of 0.01 eV/Å**: the default grid meets it for this
+  molecule, with a margin of 1.6. A harder molecule can need a finer
+  grid; check by the rigid-shift measurement at the end of this section.
 
 In the force, the ripple sits in the exchange-correlation term: 0.0211 eV/Å at
 0.2 Å, against at most 0.0056 eV/Å for any other term. Inside it, the part from
@@ -616,22 +633,22 @@ core density, which water barely has, is 0.00003 eV/Å. Filtering the partial co
 would therefore not lower the ripple of water.
 
 **Keep the basis filter on for forces, relaxations and dynamics.** With
-`basis={"name": "PAW-LCAO", "filter_cutoff": False}` the same water has a net
-force egg-box of 1.75 eV/Å at a grid step of 0.38 Bohr, the neighbor of the
-default grid (the filtered 0.0149 eV/Å above is on the 0.378 Bohr grid of the
-default 0.2 Å), over 100 times the filtered value. On an identical grid, 0.159 Å
-(0.30 Bohr), the unfiltered basis gives 0.70 eV/Å against 0.0076 eV/Å, 93 times.
-That is far above any force tolerance. The unfiltered basis carries wave-vectors the grid cannot
-represent, and they alias; the filtered one does not. Filtering changes the
-basis, so it changes the energies too; for forces that is the price of a usable
-surface.
+`basis={"name": "PAW-LCAO", "filter_cutoff": False}` the water of the earlier
+measurement (a geometry this guide did not record) had a net force egg-box of
+1.75 eV/Å at a grid step of 0.38 Bohr, the neighbor of the default grid, over 100
+times the filtered 0.0149 eV/Å it was measured against, and 0.70 eV/Å against
+0.0076 eV/Å, 93 times, at 0.159 Å (0.30 Bohr). The unfiltered basis was not
+re-measured on the geometry of the table above. That is far above any force
+tolerance. The unfiltered basis carries wave-vectors the grid cannot represent,
+and they alias; the filtered one does not. Filtering changes the basis, so it
+changes the energies too; for forces that is the price of a usable surface.
 
 [`project_translation`](#forces-translation) does not remove what is left. The
 default subtracts the mean force, which removes the net force, but the ripple of
-one atom relative to the others has the same size: the per-atom force components
-vary by 0.0148, 0.0090 and 0.0028 eV/Å peak to peak across the eight shifts at
-0.2, 0.159 and 0.132 Å, against net forces of 0.0149, 0.0076 and 0.0035 eV/Å.
-Only a finer grid reduces it.
+one atom relative to the others has the same size as the net one (in the earlier
+measurement the per-atom components varied by 0.0148, 0.0090 and 0.0028 eV/Å
+peak to peak against net forces of 0.0149, 0.0076 and 0.0035 eV/Å). Only a finer
+grid reduces it.
 
 **What the measurement does not cover.** It is one molecule, water, with one
 functional, one basis size and a geometry that is not the equilibrium one, and

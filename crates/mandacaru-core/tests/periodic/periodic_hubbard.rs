@@ -904,13 +904,17 @@ fn float32_crystal_dft_plus_u_matches_float64() {
                 hubbard_u: Some(mandacaru_models::hubbard_request::Request::parse(spec).unwrap()),
                 charge: None,
             };
-            let c = mandacaru_periodic::setup::create_setup(&ctx, input, datasets.clone())
-                .unwrap()
-                .build(&ctx)
-                .unwrap();
-            let res = c.solve(&opts).unwrap();
-            assert!(res.converged, "{label} {precision} did not converge");
-            res.free_energy
+            let setup =
+                mandacaru_periodic::setup::create_setup(&ctx, input, datasets.clone()).unwrap();
+            if precision == "float32" {
+                let res = setup.build_in::<f32>(&ctx).unwrap().solve(&opts).unwrap();
+                assert!(res.converged, "{label} {precision} did not converge");
+                f64::from(res.free_energy)
+            } else {
+                let res = setup.build(&ctx).unwrap().solve(&opts).unwrap();
+                assert!(res.converged, "{label} {precision} did not converge");
+                res.free_energy
+            }
         };
         let e64 = build("float64");
         let e32 = build("float32");

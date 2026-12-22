@@ -17,6 +17,9 @@ pub struct Accumulator<R: Real> {
     pub rho: Vec<R>,
     /// `rho_ij` (`p x p`).
     pub projected: DMatrix<Complex<R>>,
+    /// The same sum formed from the dual projections ([`States::dual`]), when a float32 run in a
+    /// raw projector basis forms its sphere density in the dual layout.
+    pub dual_projected: Option<DMatrix<Complex<R>>>,
     /// `sum w f <psi| T |psi>` (Hartree).
     pub kinetic: R,
     /// The kinetic-energy density `tau(r) = 1/2 sum_k w_k sum_n f_n |grad psi_nk(r)|^2` (a meta-GGA
@@ -31,6 +34,8 @@ pub struct States<'a, R: Real> {
     pub sphere: &'a WaveSphere,
     pub kinetic: &'a [R],
     pub projections: &'a DMatrix<Complex<R>>,
+    /// The dual projections of the point, for [`Accumulator::dual_projected`].
+    pub dual: Option<&'a DMatrix<Complex<R>>>,
     /// The `n_G x bands` coefficients.
     pub vectors: &'a DMatrix<Complex<R>>,
     /// `k + G` of the vectors (three numbers each), needed for `tau`.
@@ -50,10 +55,18 @@ impl<R: Real> Accumulator<R> {
         Ok(Self {
             rho: vec![R::ZERO; points],
             projected: DMatrix::from_element(p, p, Complex::new(R::ZERO, R::ZERO)),
+            dual_projected: None,
             kinetic: R::ZERO,
             tau: None,
             boxes: ctx.allocate::<Complex<R>>(CHUNK * box_len)?,
         })
+    }
+
+    /// The same sum, also forming the occupation matrix of the dual projections.
+    pub fn with_dual(mut self) -> Self {
+        let p = self.projected.nrows();
+        self.dual_projected = Some(DMatrix::from_element(p, p, Complex::new(R::ZERO, R::ZERO)));
+        self
     }
 
     /// The same sum, also forming the kinetic-energy density.
@@ -65,7 +78,10 @@ impl<R: Real> Accumulator<R> {
     /// The numbers of the sums, as the scalar travels between ranks: the density, the kinetic-energy
     /// density if any, the occupation matrix as (real, imaginary) pairs and the kinetic energy.
     pub fn wire_len(&self) -> usize {
-        self.rho.len() * (1 + usize::from(self.tau.is_some())) + 2 * self.projected.len() + 1
+        self.rho.len() * (1 + usize::from(self.tau.is_some()))
+            + 2 * self.projected.len()
+            + self.dual_projected.as_ref().map_or(0, |d| 2 * d.len())
+            + 1
     }
 
     /// The sums written into `out` (`wire_len()` numbers), in the order [`Accumulator::unpack`]
@@ -78,7 +94,11 @@ impl<R: Real> Accumulator<R> {
             out[at..at + n].copy_from_slice(tau);
             at += n;
         }
-        for z in self.projected.iter() {
+        for z in self
+            .projected
+            .iter()
+            .chain(self.dual_projected.iter().flatten())
+        {
             out[at] = z.re;
             out[at + 1] = z.im;
             at += 2;
@@ -96,7 +116,11 @@ impl<R: Real> Accumulator<R> {
             tau.copy_from_slice(&from[at..at + n]);
             at += n;
         }
-        for z in self.projected.iter_mut() {
+        for z in self
+            .projected
+            .iter_mut()
+            .chain(self.dual_projected.iter_mut().flatten())
+        {
             *z = Complex::new(from[at], from[at + 1]);
             at += 2;
         }
@@ -171,6 +195,13 @@ impl<R: Real> Accumulator<R> {
             a[(i, band)].scale(states.weight * states.occupations[band])
         });
         self.projected += weighted * a.adjoint();
+        if let (Some(sum), Some(dual)) = (&mut self.dual_projected, states.dual) {
+            let a = dual.adjoint() * states.vectors;
+            let weighted = DMatrix::from_fn(a.nrows(), a.ncols(), |i, band| {
+                a[(i, band)].scale(states.weight * states.occupations[band])
+            });
+            *sum += weighted * a.adjoint();
+        }
         Ok(())
     }
 

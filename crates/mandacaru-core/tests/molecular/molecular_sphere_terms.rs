@@ -119,11 +119,11 @@ fn a_cold_scf_switches_the_remainders_on_and_converges_to_the_exact_state() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// A functional the evaluator does not cover keeps the linear exchange-correlation and says so:
-/// the screened hybrid has an exact Hartree remainder and none of exchange-correlation, and the
-/// functionals the evaluator covers report nothing left linear.
+/// A PBE-based hybrid takes the exact PBE remainder of exchange-correlation (so it differs from its
+/// PBE parent by the exchange terms only), keeps the short-range exchange linear in the charge of the
+/// sphere and says so; the functionals the evaluator covers report nothing left linear.
 #[test]
-fn a_hybrid_keeps_the_linear_xc_and_names_it() {
+fn a_hybrid_takes_the_pbe_remainder_and_names_what_stays_linear() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let hybrid = h2(&ctx, 1.4, "hse06");
@@ -133,9 +133,9 @@ fn a_hybrid_keeps_the_linear_xc_and_names_it() {
             .unwrap()
             .unwrap();
         assert!(hartree > 1e-4, "{hartree}");
-        assert_eq!(xc, 0.);
+        assert!(xc < -1e-5, "{xc}");
         let why = hybrid.sphere_linearization("hse06").unwrap().unwrap();
-        assert!(why.contains("a hybrid functional"), "{why}");
+        assert!(why.contains("short-range exchange of a hybrid functional"), "{why}");
         assert!(h2(&ctx, 1.4, "pbe")
             .sphere_linearization("pbe")
             .unwrap()
@@ -297,4 +297,38 @@ fn the_sphere_remainders_run_in_float32() {
         );
     }
     assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The projector-basis transform of the sphere xc of a species (`V^-1` of a Vanderbilt matrix) is
+/// inverted in the calculation's scalar: float64 is the exact inverse and float32 is a float32 inverse (every entry a float32 number) that misses the float64
+/// one by the conditioning of the matrix. Oxygen `s` has condition 692 (`lda-sr`).
+#[test]
+fn the_vanderbilt_inverse_of_the_sphere_xc_is_formed_in_the_calculations_scalar() {
+    use mandacaru_paw::onecenter_terms::vanderbilt_inverse_in;
+    let ctx = Context::new(Some(1), 1 << 28).unwrap();
+    let record = dataset::read(&ctx, "lda-sr", "O");
+    for l in 0..=1 {
+        let wide = vanderbilt_inverse_in::<f64>(&record, l).unwrap().unwrap();
+        let product = &wide
+            * nalgebra::DMatrix::from_row_slice(
+                wide.nrows(),
+                wide.ncols(),
+                record.channels[&(l as u32)].vanderbilt.data(),
+            );
+        assert!(
+            (product - nalgebra::DMatrix::identity(wide.nrows(), wide.ncols()))
+                .abs()
+                .max()
+                < 1e-10
+        );
+        let narrow = vanderbilt_inverse_in::<f32>(&record, l).unwrap().unwrap();
+        let scale = wide.iter().fold(0f64, |s, v| s.max(v.abs()));
+        let miss = wide
+            .iter()
+            .zip(narrow.iter())
+            .fold(0f64, |s, (a, b)| s.max((a - f64::from(*b)).abs()))
+            / scale;
+        println!("O l = {l}: float32 inverse misses float64 by {miss:.3e} of its largest entry");
+        assert!(miss < 1e-3, "l = {l}: {miss:e}");
+    }
 }

@@ -33,7 +33,7 @@ fn hydrogen() -> &'static Species {
         let ctx = Context::new(Some(2), 1 << 30).unwrap();
         let recipe = Recipe::for_dataset("H", "lda", Treatment::Scalar).unwrap();
         let generated = mandacaru_paw::generate::generate(&ctx, &recipe).unwrap();
-        Species::from_dataset(&ctx, &generated.dataset, true, false).unwrap()
+        Species::from_dataset(&ctx, &generated.dataset, true).unwrap()
     })
 }
 

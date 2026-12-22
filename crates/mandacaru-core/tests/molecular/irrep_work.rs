@@ -7,7 +7,7 @@
 use crate::paw_forces_support::synthetic::{integrals_with, solve, Method};
 use crate::point_group_support::{aligned_water, hao_molecule, CENTER};
 
-use mandacaru_math::{storage::Precision, Context};
+use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
 use mandacaru_molecular::{
     excitations::excitations, excitations::excited_state, excitations::pick,
@@ -178,7 +178,7 @@ fn h4_paw_work_by_irrep() {
         let (a, b) = (1.1, 1.7);
         let points = [[a, b, 0.], [a, -b, 0.], [-a, b, 0.], [-a, -b, 0.]];
         for functional in ["lda", "pbe"] {
-            let base = integrals_with(&ctx, &points, functional, Precision::Float64, 1, None);
+            let base = integrals_with(&ctx, &points, functional, 1, None);
             let reference = solve(&base, Method::Ks(functional), [2, 2]);
             for approximation in [Approximation::TammDancoff, Approximation::Casida] {
                 let label = format!("h4 paw {functional} {} singlet", approximation.name());
@@ -265,7 +265,7 @@ fn a_screened_hybrid_is_applied_whole_and_says_why() {
         let (a, b) = (1.1, 1.7);
         let points = [[a, b, 0.], [a, -b, 0.], [-a, b, 0.], [-a, -b, 0.]];
         // The dataset is the PBE one, as for every screened-hybrid reference.
-        let base = integrals_with(&ctx, &points, "pbe", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "pbe", 0, None);
         let state = solve(&base, Method::Ks("hse06"), [2, 2]);
         let mut asked = request(2, Approximation::TammDancoff, Spin::Singlet);
         assert_eq!(asked.irrep_blocks, Blocking::Auto);
@@ -292,7 +292,7 @@ fn the_excited_state_force_and_pick_do_not_depend_on_the_irrep_packing() {
     {
         let (a, b) = (1.1, 1.7);
         let points = [[a, b, 0.], [a, -b, 0.], [-a, b, 0.], [-a, -b, 0.]];
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Ks("lda"), [2, 2]);
         // The closed-shell triplet (a pass with no Hartree solve) and the Casida problem, solved
         // both ways; the force below is the Tamm-Dancoff singlet's (its gradient is the
@@ -360,7 +360,7 @@ fn the_grid_lanes_of_an_operator_return_their_reservation_when_it_is_dropped() {
     {
         let (a, b) = (1.1, 1.7);
         let points = [[a, b, 0.], [a, -b, 0.], [-a, b, 0.], [-a, -b, 0.]];
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Ks("lda"), [2, 2]);
         let asked = request(3, Approximation::TammDancoff, Spin::Singlet);
         let held = ctx.memory_used();

@@ -35,7 +35,6 @@ fn chain(ctx: &Context, atoms: usize) -> MolecularIntegrals {
         r#"{"name":"HAO","virtual_orbitals":1}"#,
         "spectral",
         None,
-        Default::default(),
     )
     .unwrap()
 }

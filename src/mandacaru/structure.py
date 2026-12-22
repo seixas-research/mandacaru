@@ -14,6 +14,10 @@ class Geometry:
     pbc: tuple[bool, bool, bool] = (False, False, False)
     units: str = "angstrom"
     magnetic_moments: np.ndarray | None = None
+    #: Indices of the ghost atoms of an all-electron numerical-orbital (``NAO-AE``) molecule or
+    #: crystal: each carries its element's basis functions and no nucleus, electrons or relativistic
+    #: potential. From ASE they are the true entries of the per-atom array ``"ghost"``.
+    ghosts: tuple[int, ...] = ()
     #: One initial moment vector per atom (``(N, 3)``, Bohr magneton) when the moments were
     #: given as vectors (a noncollinear start), else ``None``; ``magnetic_moments`` is then zero.
     moment_vectors: np.ndarray | None = field(init=False, default=None)
@@ -23,7 +27,8 @@ class Geometry:
         positions = np.array(self.positions, dtype=float, copy=True, order="C")
         cell = np.array(self.cell, dtype=float, copy=True, order="C")
         numbers = tuple(self.numbers)
-        native = _native.Geometry(numbers, positions, cell, self.pbc, self.units)
+        ghosts = tuple(self.ghosts)
+        native = _native.Geometry(numbers, positions, cell, self.pbc, self.units, *([list(ghosts)] if ghosts else []))
         moments = (
             np.zeros(len(numbers))
             if self.magnetic_moments is None
@@ -39,6 +44,7 @@ class Geometry:
         for value in (positions, cell, moments) + ((vectors,) if vectors is not None else ()):
             value.flags.writeable = False
         object.__setattr__(self, "numbers", numbers)
+        object.__setattr__(self, "ghosts", ghosts)
         object.__setattr__(self, "positions", positions)
         object.__setattr__(self, "cell", cell)
         object.__setattr__(self, "pbc", tuple(native.pbc))
@@ -52,7 +58,7 @@ class Geometry:
     def same_as(self, other):
         return (
             isinstance(other, Geometry)
-            and self.numbers == other.numbers
+            and (self.numbers, self.ghosts) == (other.numbers, other.ghosts)
             and self.units == other.units
             and self.pbc == other.pbc
             and all(
@@ -76,11 +82,10 @@ def geometry_value(value):
         return value
     if isinstance(value, _native.Geometry):
         return Geometry(
-            tuple(value.numbers),
-            value.positions_bohr,
-            value.cell_bohr,
+            tuple(value.numbers), value.positions_bohr, value.cell_bohr,
             tuple(value.pbc),
             "bohr",
+            ghosts=tuple(getattr(value, "ghosts", ())),
         )
     # Geometry protocol: accessing an ASE object does not import ASE.
     if all(
@@ -88,11 +93,9 @@ def geometry_value(value):
         for k in ("get_atomic_numbers", "get_positions", "get_cell", "get_pbc")
     ):
         return Geometry(
-            tuple(map(int, value.get_atomic_numbers())),
-            value.get_positions(),
-            value.get_cell(),
-            tuple(map(bool, value.get_pbc())),
-            magnetic_moments=value.get_initial_magnetic_moments(),
+            tuple(map(int, value.get_atomic_numbers())), value.get_positions(), value.get_cell(),
+            tuple(map(bool, value.get_pbc())), magnetic_moments=value.get_initial_magnetic_moments(),
+            ghosts=tuple(i for i, flag in enumerate(getattr(value, "arrays", {}).get("ghost", ())) if flag),
         )
     raise TypeError(
         "geometry must be a Geometry, native Geometry, or an object implementing the geometry protocol"

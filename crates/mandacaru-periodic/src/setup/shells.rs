@@ -9,20 +9,22 @@
 //!
 //! is formed one shell at a time into a buffer of its own rows, `(k, m, point)`, and handed to a
 //! [`RowSink`] row by row in the caller's point order. A shell owns disjoint rows of the basis,
-//! so the sink rounds each stored row once: the float32 path never holds a float64 copy of all
-//! `M` rows, and no kernel exists for single-precision complex values.
+//! so the sink stores each row as it is made: the float32 path forms the rows in float32 (the
+//! kernels of `mandacaru_math::kernels` run in the scalar of the call) and never holds a float64
+//! copy of all `M` rows.
 //!
 //! Only the images that reach the region are summed ([`Images`]); the points are visited in
 //! 1-Bohr bins, which does not change a value but lets the kernel cull images per block of 256
 //! consecutive points.
 use super::images::{reaching, Images, Region};
+use crate::real::PeriodicReal;
 use mandacaru_basis::table;
 use mandacaru_math::{
     kernels, kernels::ShellImages, product, storage::ComplexArchiveWriter, storage::ComplexSamples,
     Buffer, Context, Error, Result,
 };
 use nalgebra::Matrix3;
-use num_complex::Complex64;
+use num_complex::Complex;
 use std::sync::Arc;
 
 /// A tabulated radial function as the Bloch kernels read it: the breakpoints, the piecewise
@@ -81,14 +83,40 @@ impl Radial {
     pub fn extent(&self) -> f64 {
         self.breaks.as_slice()[self.breaks.as_slice().len() - 1]
     }
+    /// The tables of this function as the scalar `R` of a kernel: the stored float64 tables
+    /// themselves at float64 (no copy), otherwise each number rounded once (the dataset's own
+    /// numbers; every operation on them is then in `R`).
+    pub fn tables<R: kernels::Kernel>(&self) -> RadialTables<'_, R> {
+        RadialTables {
+            breaks: kernels::rounded(self.breaks.as_slice()),
+            coefficients: kernels::rounded(self.coefficients.as_slice()),
+            cutoff: R::c(self.cutoff),
+            support: R::c(self.support),
+        }
+    }
+}
+
+/// A [`Radial`]'s tables in the scalar of a kernel ([`Radial::tables`]).
+pub struct RadialTables<'a, R: kernels::Kernel> {
+    breaks: std::borrow::Cow<'a, [R]>,
+    coefficients: std::borrow::Cow<'a, [R]>,
+    cutoff: R,
+    support: R,
+}
+
+impl<R: kernels::Kernel + mandacaru_math::Real> RadialTables<'_, R> {
     /// The kernel's view of the spline for angular momentum `l`.
-    pub fn spline(&self, l: usize) -> Result<kernels::Spline<'_>> {
+    pub fn spline(&self, l: usize) -> Result<kernels::Spline<'_, R>> {
         kernels::Spline::new(
-            self.breaks.as_slice(),
-            self.coefficients.as_slice(),
+            &self.breaks,
+            &self.coefficients,
             self.cutoff,
             i32::try_from(l).map_err(|_| Error::Overflow)?,
         )
+    }
+    /// The radius beyond which the function counts as zero, in `R`.
+    pub fn support(&self) -> R {
+        self.support
     }
 }
 
@@ -115,18 +143,18 @@ pub struct Sampling<'a> {
 /// Where the rows of a shell go. `values` is one `(k, row)` of `points` Bloch-sum values in the
 /// order the points were given; a row no image reaches is never put and stays what the sink
 /// started as (zero).
-pub trait RowSink {
-    fn put(&mut self, k: usize, row: usize, values: &[Complex64]) -> Result<()>;
+pub trait RowSink<R = f64> {
+    fn put(&mut self, k: usize, row: usize, values: &[Complex<R>]) -> Result<()>;
 }
 
-/// A float64 `(k, function, point)` array.
-pub struct DenseRows<'a> {
-    out: &'a mut [Complex64],
+/// A `(k, function, point)` array in the scalar `R` (float64 unless said otherwise).
+pub struct DenseRows<'a, R = f64> {
+    out: &'a mut [Complex<R>],
     functions: usize,
     points: usize,
 }
-impl<'a> DenseRows<'a> {
-    pub fn new(out: &'a mut [Complex64], functions: usize, points: usize) -> Self {
+impl<'a, R> DenseRows<'a, R> {
+    pub fn new(out: &'a mut [Complex<R>], functions: usize, points: usize) -> Self {
         Self {
             out,
             functions,
@@ -134,8 +162,8 @@ impl<'a> DenseRows<'a> {
         }
     }
 }
-impl RowSink for DenseRows<'_> {
-    fn put(&mut self, k: usize, row: usize, values: &[Complex64]) -> Result<()> {
+impl<R: Copy> RowSink<R> for DenseRows<'_, R> {
+    fn put(&mut self, k: usize, row: usize, values: &[Complex<R>]) -> Result<()> {
         let start = (k * self.functions + row) * self.points;
         self.out[start..start + self.points].copy_from_slice(values);
         Ok(())
@@ -163,8 +191,8 @@ impl<'a> ComplexSamplesRows<'a> {
         self.points
     }
 }
-impl RowSink for ComplexSamplesRows<'_> {
-    fn put(&mut self, k: usize, row: usize, values: &[Complex64]) -> Result<()> {
+impl<R: mandacaru_math::Real> RowSink<R> for ComplexSamplesRows<'_> {
+    fn put(&mut self, k: usize, row: usize, values: &[Complex<R>]) -> Result<()> {
         let index = k.checked_mul(self.functions).ok_or(Error::Overflow)? + row;
         self.samples.fill_row(index, self.points, values)
     }
@@ -191,8 +219,8 @@ impl<'a> ArchiveRows<'a> {
         self.points
     }
 }
-impl RowSink for ArchiveRows<'_> {
-    fn put(&mut self, k: usize, row: usize, values: &[Complex64]) -> Result<()> {
+impl<R: mandacaru_math::Real> RowSink<R> for ArchiveRows<'_> {
+    fn put(&mut self, k: usize, row: usize, values: &[Complex<R>]) -> Result<()> {
         let index = k.checked_mul(self.functions).ok_or(Error::Overflow)? + row;
         self.writer.write_row(index, values)
     }
@@ -290,36 +318,36 @@ impl Shells {
         })
     }
     /// Bloch sums of every shell at `points`, row by row into `sink`.
-    pub fn values(
+    pub fn values<R: PeriodicReal>(
         &self,
         ctx: &Context,
         sampling: &Sampling<'_>,
         points: [&[f64]; 3],
-        sink: &mut dyn RowSink,
+        sink: &mut dyn RowSink<R>,
     ) -> Result<()> {
         self.sample(ctx, sampling, points, None, sink)
     }
     /// The Cartesian derivative `d chi / d x_axis` instead of the values (`axis` 0, 1, 2).
-    pub fn derivatives(
+    pub fn derivatives<R: PeriodicReal>(
         &self,
         ctx: &Context,
         sampling: &Sampling<'_>,
         points: [&[f64]; 3],
         axis: usize,
-        sink: &mut dyn RowSink,
+        sink: &mut dyn RowSink<R>,
     ) -> Result<()> {
         if axis > 2 {
             return Err(Error::Invalid("the derivative axis is 0, 1 or 2".into()));
         }
         self.sample(ctx, sampling, points, Some(axis), sink)
     }
-    fn sample(
+    fn sample<R: PeriodicReal>(
         &self,
         ctx: &Context,
         sampling: &Sampling<'_>,
         points: [&[f64]; 3],
         axis: Option<usize>,
-        sink: &mut dyn RowSink,
+        sink: &mut dyn RowSink<R>,
     ) -> Result<()> {
         let n = points[0].len();
         if n == 0 || points.iter().any(|p| p.len() != n) {
@@ -335,13 +363,14 @@ impl Shells {
         let _order_bytes = ctx.reserve(product(&[n, 32])?)?;
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&j| bin(points, j));
-        let sorted: Vec<Vec<f64>> = points
+        // The points are numbers given from outside: rounded once into `R` (in bin order).
+        let sorted: Vec<Vec<R>> = points
             .iter()
-            .map(|axis| order.iter().map(|&j| axis[j]).collect())
+            .map(|axis| order.iter().map(|&j| R::constant(axis[j])).collect())
             .collect();
         let widest = self.shells.iter().map(|s| s.ms.len()).max().unwrap_or(0);
-        let mut scratch = ctx.allocate::<Complex64>(product(&[nk, widest, n])?)?;
-        let mut row = ctx.allocate::<Complex64>(n)?;
+        let mut scratch = ctx.allocate::<Complex<R>>(product(&[nk, widest, n])?)?;
+        let mut row = ctx.allocate::<Complex<R>>(n)?;
         for shell in &self.shells {
             let nm = shell.ms.len();
             let images = Images::around(
@@ -354,19 +383,25 @@ impl Shells {
             if images.is_empty() {
                 continue;
             }
-            let phases = images.phases(ctx, sampling.kpoints, 1.)?;
-            let spline = shell.radial.spline(shell.l)?;
+            let phases = images.phases::<R>(ctx, sampling.kpoints, 1.)?;
+            let tables = shell.radial.tables::<R>();
+            let spline = tables.spline(shell.l)?;
+            let vectors: Vec<[R; 3]> = images
+                .vectors()
+                .iter()
+                .map(|v| v.map(R::constant))
+                .collect();
             let local: Vec<i64> = (0..nm as i64).collect();
             let out = &mut scratch.as_mut_slice()[..nk * nm * n];
-            out.fill(Complex64::new(0., 0.));
+            out.fill(Complex::new(R::ZERO, R::ZERO));
             kernels::bloch_shell(
                 ctx,
                 &ShellImages {
                     xyz: [&sorted[0], &sorted[1], &sorted[2]],
-                    center: shell.center,
-                    images: images.vectors(),
+                    center: shell.center.map(R::constant),
+                    images: &vectors,
                     phases: phases.as_slice(),
-                    support: shell.radial.support(),
+                    support: tables.support(),
                     spline: &spline,
                     ms: &shell.ms,
                     derivative: axis.map_or(-1, |a| a as i32),

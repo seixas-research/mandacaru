@@ -474,7 +474,6 @@ fn lih_supercell_with_hydrogen_at(ctx: &Context, x: f64) -> MolecularIntegrals {
         r#"{"name":"HAO"}"#,
         0.3 / 0.529177210903,
         None,
-        mandacaru_math::storage::Precision::Float64,
     )
     .unwrap()
 }

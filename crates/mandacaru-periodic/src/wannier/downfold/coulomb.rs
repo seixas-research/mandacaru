@@ -9,16 +9,17 @@
 //! two-body integrals of the PAW-LCAO supercell Hamiltonian (`molecular::periodic::paw`). Atomic
 //! units.
 use crate::{invalid, wannier::sampling};
-use mandacaru_math::{fft::frequency, Result};
+use mandacaru_math::{fft::frequency, Real, Result};
 use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 
-/// `4 pi / G^2 (1 - cos(|G| R_c))`, finite at `G = 0` (`2 pi R_c^2`).
-pub fn truncated(g2: f64, radius: f64) -> f64 {
-    if g2 > 0. {
-        4. * PI / g2 * (1. - (g2.sqrt() * radius).cos())
+/// `4 pi / G^2 (1 - cos(|G| R_c))`, finite at `G = 0` (`2 pi R_c^2`), in the scalar `R` of the
+/// calculation.
+pub fn truncated<R: Real>(g2: R, radius: R) -> R {
+    if g2 > R::ZERO {
+        R::constant(4.) * R::constant(PI) / g2 * (R::ONE - (g2.root() * radius).cos())
     } else {
-        2. * PI * radius * radius
+        R::constant(2.) * R::constant(PI) * radius * radius
     }
 }
 
@@ -32,12 +33,13 @@ pub enum Kernel {
 }
 
 impl Kernel {
-    /// The kernel at `G^2` (Bohr^-2).
-    pub fn value(&self, g2: f64) -> f64 {
+    /// The kernel at `G^2` (Bohr^-2), in the scalar of `g2`; the truncation radius is the
+    /// geometry's float64 number, rounded once.
+    pub fn value<R: Real>(&self, g2: R) -> R {
         match *self {
-            Self::Truncated(radius) => truncated(g2, radius),
-            Self::Periodic if g2 > 0. => 4. * PI / g2,
-            Self::Periodic => 0.,
+            Self::Truncated(radius) => truncated(g2, R::constant(radius)),
+            Self::Periodic if g2 > R::ZERO => R::constant(4.) * R::constant(PI) / g2,
+            Self::Periodic => R::ZERO,
         }
     }
 }
@@ -109,8 +111,9 @@ impl Cell {
             half_shortest: 0.5 * shortest,
         })
     }
-    /// The cell of a crystal's grid repeated `size` times.
-    pub fn of(crystal: &crate::Crystal, size: [usize; 3]) -> Result<Self> {
+    /// The cell of a crystal's grid repeated `size` times (the geometry is the grid's float64
+    /// data whatever the crystal's scalar).
+    pub fn of<R: Real>(crystal: &crate::Crystal<R>, size: [usize; 3]) -> Result<Self> {
         Self::new(
             sampling::lattice(&crystal.grid),
             crystal.grid.index.shape(),
@@ -133,12 +136,19 @@ impl Cell {
         let at = [index / (ny * nz), (index / nz) % ny, index % nz];
         std::array::from_fn(|a| frequency(at[a], self.total[a]) as i64)
     }
-    /// The wave vector (Bohr^-1) of those frequencies.
-    pub fn vector(&self, m: [i64; 3]) -> [f64; 3] {
-        (self.reciprocal * Vector3::new(m[0] as f64, m[1] as f64, m[2] as f64)).into()
+    /// The wave vector (Bohr^-1) of those frequencies, in the scalar `R`: the reciprocal
+    /// vectors are rounded once and the product is formed in `R`.
+    pub fn vector<R: Real>(&self, m: [i64; 3]) -> [R; 3] {
+        (self.reciprocal.map(R::constant)
+            * Vector3::new(
+                R::constant(m[0] as f64),
+                R::constant(m[1] as f64),
+                R::constant(m[2] as f64),
+            ))
+        .into()
     }
     /// The wave vector of a supercell grid index.
-    pub fn wavevector(&self, index: usize) -> [f64; 3] {
+    pub fn wavevector<R: Real>(&self, index: usize) -> [R; 3] {
         self.vector(self.frequencies(index))
     }
     /// Whether a frequency sits on a Nyquist plane of the supercell grid (an even grid's
@@ -180,14 +190,14 @@ mod tests {
     use super::*;
     #[test]
     fn the_kernel_is_finite_at_the_origin_and_matches_its_closed_form() {
-        assert!((truncated(0., 3.) - 2. * PI * 9.).abs() < 1e-14);
+        assert!((truncated::<f64>(0., 3.) - 2. * PI * 9.).abs() < 1e-14);
         let (g, r) = (0.7_f64, 4.0_f64);
         let value = truncated(g * g, r);
         assert!((value - 4. * PI / (g * g) * (1. - (g * r).cos())).abs() < 1e-13);
         // continuity of the limit: 4 pi (1 - cos(g R)) / g^2 -> 2 pi R^2 as g -> 0
         assert!((truncated(1e-6, r) - 2. * PI * r * r).abs() < 1e-3);
         assert_eq!(Kernel::Truncated(r).value(g * g), value);
-        assert_eq!(Kernel::Periodic.value(0.), 0.);
+        assert_eq!(Kernel::Periodic.value(0f64), 0.);
         assert!((Kernel::Periodic.value(g * g) - 4. * PI / (g * g)).abs() < 1e-14);
     }
 }

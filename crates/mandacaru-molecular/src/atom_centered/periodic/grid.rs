@@ -1,0 +1,451 @@
+//! The integration grid of a crystal: the atoms of one cell carry radial times angular rules, and
+//! the cell function of each atom is taken among the atoms of every lattice image, so the cell
+//! functions of all images sum to one at every point. A periodic function `f` then integrates over
+//! one cell as `sum_A int f p_A` over all space, each atom's rule reaching as far as its cell
+//! function does. Only points of nonzero weight are kept.
+//!
+//! With a space group ([`PeriodicGrid::symmetric`]) the rule of the lowest atom of every orbit is
+//! computed once, made invariant under the site symmetry, and the rules of the other atoms of the
+//! orbit are its images, so the point set is exactly invariant under the group.
+use super::lattice::Cell;
+use super::symmetry::{Operation, SpaceGroup};
+use crate::atom_centered::{angular::Sphere, grid::Level, partition::step, radial::Radial};
+use crate::invalid;
+use mandacaru_math::Result;
+use rayon::prelude::*;
+
+/// The distance ratio beyond which an atom cannot lower another's cell function: for `r_c >=
+/// 4.56 r_j` the argument of the step is below its smoothing limit.
+const SKIP: f64 = 4.56;
+
+pub struct Rule {
+    pub center: [f64; 3],
+    pub z: u8,
+    pub radial: Radial,
+    pub level: Level,
+    /// The largest distance of a point of nonzero weight from the center.
+    pub reach: f64,
+}
+
+pub struct PeriodicGrid {
+    pub cell: Cell,
+    pub rules: Vec<Rule>,
+    pub sphere: Sphere,
+    /// Every atom of every image within reach: the cell function's competitors.
+    pub images: Vec<[f64; 3]>,
+    /// The cell atom each image is a copy of.
+    pub image_of: Vec<u32>,
+    pub points: Vec<[f64; 3]>,
+    /// Radial weight times angular weight times cell function.
+    pub weight: Vec<f64>,
+    /// The cell function of the owner at the point.
+    pub share: Vec<f64>,
+    pub owner: Vec<u32>,
+    pub node: Vec<u32>,
+    pub direction: Vec<u32>,
+}
+
+/// The data of an invariant grid: the operations (rotation, translation, atom partner), the image
+/// of every point under every operation and the orbits of points. Built with the grid.
+#[derive(Clone, Debug)]
+pub struct Symmetric {
+    pub rotations: Vec<[[f64; 3]; 3]>,
+    pub translations: Vec<[f64; 3]>,
+    /// The partner of each atom under each operation.
+    pub atom: Vec<Vec<u32>>,
+    /// `perm[g][p]`: the point `g p` is the image of point `p` under operation `g`.
+    pub perm: Vec<Vec<u32>>,
+    /// One point of each orbit.
+    pub irr: Vec<u32>,
+    /// The size of the orbit of each irreducible point.
+    pub mult: Vec<f64>,
+    /// The irreducible index (into `irr`) of the orbit of every point.
+    pub of: Vec<u32>,
+}
+
+impl Symmetric {
+    pub fn len(&self) -> usize {
+        self.rotations.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rotations.is_empty()
+    }
+
+    fn orbits(&mut self) {
+        let n = self.perm[0].len();
+        let mut label = vec![u32::MAX; n];
+        self.irr.clear();
+        self.mult.clear();
+        for p in 0..n {
+            if label[p] != u32::MAX {
+                continue;
+            }
+            let index = self.irr.len() as u32;
+            let mut count = 0.;
+            for g in 0..self.perm.len() {
+                let q = self.perm[g][p] as usize;
+                if label[q] == u32::MAX {
+                    label[q] = index;
+                    count += 1.;
+                }
+            }
+            self.irr.push(p as u32);
+            self.mult.push(count);
+        }
+        self.of = label;
+    }
+
+    /// The subgroup of the operations at `keep` (indices into this group; the set must be closed
+    /// under products).
+    pub fn restrict(&self, keep: &[usize]) -> Self {
+        let mut sub = Self {
+            rotations: keep.iter().map(|&g| self.rotations[g]).collect(),
+            translations: keep.iter().map(|&g| self.translations[g]).collect(),
+            atom: keep.iter().map(|&g| self.atom[g].clone()).collect(),
+            perm: keep.iter().map(|&g| self.perm[g].clone()).collect(),
+            irr: vec![],
+            mult: vec![],
+            of: vec![],
+        };
+        sub.orbits();
+        sub
+    }
+}
+
+/// The index of the angular direction each direction of `sphere` goes to under `s` (None if the
+/// rotation does not map the rule onto itself).
+pub fn direction_map(sphere: &Sphere, s: &[[f64; 3]; 3]) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(sphere.direction.len());
+    for u in &sphere.direction {
+        let v: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| s[i][j] * u[j]).sum());
+        let found = sphere.direction.iter().position(|w| {
+            (w[0] - v[0]).abs() < 1e-9 && (w[1] - v[1]).abs() < 1e-9 && (w[2] - v[2]).abs() < 1e-9
+        })?;
+        out.push(found as u32);
+    }
+    Some(out)
+}
+
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// The cell function of image `j` at a point whose distances to the images are `r`.
+fn cell_function(j: usize, r: &[f64], images: &[[f64; 3]]) -> f64 {
+    let mut value = 1.;
+    for c in 0..images.len() {
+        if c == j || r[c] >= SKIP * r[j] {
+            continue;
+        }
+        let d = distance(images[j], images[c]);
+        value *= step((r[j] - r[c]) / d);
+        if value == 0. {
+            return 0.;
+        }
+    }
+    value
+}
+
+/// For each radial node, the `(direction, share, cell function)` of the directions of atom `a`
+/// that carry weight.
+fn rule_blocks(
+    center: [f64; 3],
+    radial: &Radial,
+    sphere: &Sphere,
+    images: &[[f64; 3]],
+    a: usize,
+) -> Vec<Vec<(usize, f64, f64)>> {
+    (0..radial.len())
+        .into_par_iter()
+        .map(|k| {
+            let mut out = vec![];
+            let mut r = vec![0.; images.len()];
+            for (d, direction) in sphere.direction.iter().enumerate() {
+                let rr = radial.r[k];
+                let p = [
+                    center[0] + rr * direction[0],
+                    center[1] + rr * direction[1],
+                    center[2] + rr * direction[2],
+                ];
+                let mut rmin = f64::INFINITY;
+                for (j, image) in images.iter().enumerate() {
+                    r[j] = distance(p, *image);
+                    rmin = rmin.min(r[j]);
+                }
+                let own = cell_function(a, &r, images);
+                if own == 0. {
+                    continue;
+                }
+                let mut total = 0.;
+                for j in 0..images.len() {
+                    if r[j] < SKIP * rmin {
+                        total += cell_function(j, &r, images);
+                    }
+                }
+                out.push((d, own / total, own));
+            }
+            out
+        })
+        .collect()
+}
+
+type Maps<'a> = Option<(&'a SpaceGroup, &'a [Vec<u32>])>;
+
+impl PeriodicGrid {
+    pub fn new(
+        cell: &Cell,
+        numbers: &[u8],
+        centers: &[[f64; 3]],
+        levels: &[Level],
+    ) -> Result<Self> {
+        Self::build(cell, numbers, centers, levels, None)
+    }
+
+    /// The grid invariant under the space group of the crystal with the group's tables, or the
+    /// legacy grid and no tables when the group is the identity alone. `same(i, j)` says whether
+    /// two atoms are equivalent (species, charge, basis, grid level, spin start); the group keeps
+    /// the k list invariant and maps the angular rule onto itself.
+    pub fn symmetric(
+        cell: &Cell,
+        numbers: &[u8],
+        centers: &[[f64; 3]],
+        levels: &[Level],
+        same: &dyn Fn(usize, usize) -> bool,
+        kpoints: &[super::lattice::KPoint],
+        tolerance: f64,
+    ) -> Result<(Self, Option<(Symmetric, SpaceGroup)>)> {
+        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
+        let sphere = Sphere::new(degree)?;
+        let mut banned: Vec<[[f64; 3]; 3]> = vec![];
+        loop {
+            let near = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| {
+                (0..3).all(|i| (0..3).all(|j| (a[i][j] - b[i][j]).abs() < 1e-8))
+            };
+            let keep = |o: &Operation| {
+                !banned.iter().any(|b| near(b, &o.rotation))
+                    && direction_map(&sphere, &o.rotation).is_some()
+            };
+            let group = SpaceGroup::detect(cell, centers, same, kpoints, tolerance, &keep);
+            if group.len() == 1 {
+                return Ok((Self::new(cell, numbers, centers, levels)?, None));
+            }
+            let maps: Vec<Vec<u32>> = group
+                .ops
+                .iter()
+                .map(|o| direction_map(&sphere, &o.rotation).unwrap_or_default())
+                .collect();
+            let grid = Self::build(
+                cell,
+                numbers,
+                &group.positions,
+                levels,
+                Some((&group, &maps)),
+            )?;
+            match grid.close(&group, &maps) {
+                Ok(sym) => return Ok((grid, Some((sym, group)))),
+                Err(lost) => banned.extend(lost.into_iter().map(|g| group.ops[g].rotation)),
+            }
+        }
+    }
+
+    /// The image of every point under every operation; the operations that leave a point without
+    /// an image are returned.
+    fn close(
+        &self,
+        group: &SpaceGroup,
+        maps: &[Vec<u32>],
+    ) -> std::result::Result<Symmetric, Vec<usize>> {
+        let na = self.sphere.weight.len();
+        let n = self.len();
+        let mut index: Vec<Vec<i64>> = self
+            .rules
+            .iter()
+            .map(|r| vec![-1; r.radial.len() * na])
+            .collect();
+        for p in 0..n {
+            let (a, k, d) = (
+                self.owner[p] as usize,
+                self.node[p] as usize,
+                self.direction[p] as usize,
+            );
+            index[a][k * na + d] = p as i64;
+        }
+        let mut perm = vec![];
+        let mut lost = vec![];
+        for (g, op) in group.ops.iter().enumerate() {
+            let image: Option<Vec<u32>> = (0..n)
+                .map(|p| {
+                    let (a, k, d) = (
+                        self.owner[p] as usize,
+                        self.node[p] as usize,
+                        self.direction[p] as usize,
+                    );
+                    let q = index[op.partner[a]][k * na + maps[g][d] as usize];
+                    (q >= 0).then_some(q as u32)
+                })
+                .collect();
+            match image {
+                Some(v) => perm.push(v),
+                None => lost.push(g),
+            }
+        }
+        if !lost.is_empty() {
+            return Err(lost);
+        }
+        let mut sym = Symmetric {
+            rotations: group.ops.iter().map(|o| o.rotation).collect(),
+            translations: group.ops.iter().map(|o| o.translation).collect(),
+            atom: group
+                .ops
+                .iter()
+                .map(|o| o.partner.iter().map(|&p| p as u32).collect())
+                .collect(),
+            perm,
+            irr: vec![],
+            mult: vec![],
+            of: vec![],
+        };
+        sym.orbits();
+        Ok(sym)
+    }
+
+    fn build(
+        cell: &Cell,
+        numbers: &[u8],
+        centers: &[[f64; 3]],
+        levels: &[Level],
+        group: Maps,
+    ) -> Result<Self> {
+        if numbers.len() != centers.len() || numbers.len() != levels.len() || numbers.is_empty() {
+            return Err(invalid("a grid needs one level per atom"));
+        }
+        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
+        let sphere = Sphere::new(degree)?;
+        let na = sphere.weight.len();
+        // The images: every translated atom within a few cells of the cell's atoms.
+        let mut nearest = f64::INFINITY;
+        for (i, a) in centers.iter().enumerate() {
+            for (j, b) in centers.iter().enumerate() {
+                if i != j {
+                    nearest = nearest.min(distance(*a, *b));
+                }
+            }
+        }
+        let length = cell.longest();
+        let reach = 3. * length + if nearest.is_finite() { nearest } else { 0. };
+        let mut images: Vec<[f64; 3]> = centers.to_vec();
+        let mut image_of: Vec<u32> = (0..centers.len() as u32).collect();
+        for (a, c) in centers.iter().enumerate() {
+            for t in cell.translations_around([0.; 3], reach) {
+                if t.n == [0, 0, 0] {
+                    continue;
+                }
+                images.push([c[0] + t.vector[0], c[1] + t.vector[1], c[2] + t.vector[2]]);
+                image_of.push(a as u32);
+            }
+        }
+        // images[a] for a < centers.len() are the atoms of the cell itself; the translated copies
+        // of every atom follow (a copy of atom b is not tagged: only positions matter).
+        let mut rules = vec![];
+        let mut points = vec![];
+        let mut weight = vec![];
+        let mut share = vec![];
+        let (mut owner, mut node, mut direction) = (vec![], vec![], vec![]);
+        // (node, direction, share) of each atom's rule, kept for the images of its orbit.
+        let mut tables: Vec<Vec<(usize, usize, f64)>> = vec![vec![]; levels.len()];
+        for (a, level) in levels.iter().enumerate() {
+            let radial = Radial::new(level.radial, level.scale)?;
+            let center = centers[a];
+            let table: Vec<(usize, usize, f64)> = match group {
+                Some((g, maps)) if g.rep[a] != a => {
+                    let map = &maps[g.source[a]];
+                    tables[g.rep[a]]
+                        .iter()
+                        .map(|&(k, d, p)| (k, map[d] as usize, p))
+                        .collect()
+                }
+                _ => {
+                    let blocks = rule_blocks(center, &radial, &sphere, &images, a);
+                    let mut table: Vec<(usize, usize, f64)> = blocks
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(k, b)| b.iter().map(move |&(d, p, _)| (k, d, p)))
+                        .collect();
+                    if let Some((g, maps)) = group {
+                        // The rule of an atom with a site symmetry is made invariant: every
+                        // direction of an orbit takes the value of its lowest member.
+                        let stabilizer: Vec<&Vec<u32>> = g
+                            .ops
+                            .iter()
+                            .zip(maps)
+                            .filter(|(o, _)| o.partner[a] == a)
+                            .map(|(_, m)| m)
+                            .collect();
+                        if stabilizer.len() > 1 {
+                            let mut value = vec![f64::NAN; radial.len() * na];
+                            for &(k, d, p) in &table {
+                                value[k * na + d] = p;
+                            }
+                            let canonical = |d: usize| {
+                                stabilizer.iter().map(|m| m[d] as usize).min().unwrap_or(d)
+                            };
+                            table = (0..radial.len())
+                                .flat_map(|k| (0..na).map(move |d| (k, d)))
+                                .filter_map(|(k, d)| {
+                                    let p = value[k * na + canonical(d)];
+                                    (!p.is_nan()).then_some((k, d, p))
+                                })
+                                .collect();
+                        }
+                    }
+                    table
+                }
+            };
+            let mut reach_a: f64 = 0.;
+            for &(k, d, p) in &table {
+                let rr = radial.r[k];
+                let u = sphere.direction[d];
+                points.push([
+                    center[0] + rr * u[0],
+                    center[1] + rr * u[1],
+                    center[2] + rr * u[2],
+                ]);
+                weight.push(radial.weight[k] * sphere.weight[d] * p);
+                share.push(p);
+                owner.push(a as u32);
+                node.push(k as u32);
+                direction.push(d as u32);
+                reach_a = reach_a.max(rr);
+            }
+            tables[a] = table;
+            rules.push(Rule {
+                center,
+                z: numbers[a],
+                radial,
+                level: *level,
+                reach: reach_a,
+            });
+        }
+        Ok(Self {
+            cell: cell.clone(),
+            rules,
+            sphere,
+            images,
+            image_of,
+            points,
+            weight,
+            share,
+            owner,
+            node,
+            direction,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}

@@ -2,7 +2,6 @@ use super::scalar::Scf;
 use super::*;
 use mandacaru_math::pulay::pulay_weights;
 use mandacaru_math::Real;
-use num_complex::Complex32 as C32;
 
 pub(super) fn pack<R: Scf>(
     c: &Crystal<R>,
@@ -83,7 +82,6 @@ pub(super) struct Mixer<R: PeriodicReal = f64> {
     pub(super) history: Vec<(StoredMatrix<R>, StoredMatrix<R>)>,
     pub(super) gram: Vec<Vec<R>>,
     pub(super) spec: Option<Buffer<Complex<R>>>,
-    pub(super) spec32: Option<Buffer<C32>>,
     /// `Some(factor)`: start the history again when the residual grows past `factor` times the
     /// smallest squared residual in it. `None` is the plain mixer.
     pub(super) restart: Option<f64>,
@@ -204,7 +202,7 @@ where
             (x, r)
         };
         let n = c.grid.index.points();
-        R::kerker(c, fft, &mut self.spec, &mut self.spec32, &mut r)?;
+        R::kerker(c, fft, &mut self.spec, &mut r)?;
         let mixing = R::constant(options.mixing);
         let spin_beta = options.spin_mixing.unwrap_or(options.mixing);
         if c.spins == 2 && (spin_beta - options.mixing).abs() > 1e-12 {

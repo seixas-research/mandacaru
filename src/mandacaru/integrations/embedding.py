@@ -16,7 +16,7 @@ class EmbeddingMixin:
     def _init_embedding(self, opts):
         """The ``embedding`` option validated in Rust (``None`` when it is not given); the diagnostics of
         a run are ``None`` until it is made."""
-        self._embedded, self._embedding = None, _native.embedding_spec(opts, self._capabilities.quantum)
+        self._embedded, self._embedded_alternatives, self._embedding = None, [], _native.embedding_spec(opts, self._capabilities.quantum)
 
     def _embedded_mean_field(self, geometry, particles):
         """The Kohn-Sham environment, and the Hamiltonian of the active subsystem embedded in it, as the reference of a quantum run."""
@@ -35,7 +35,7 @@ class EmbeddingMixin:
 
     def _require_embedding_route(self, route):
         """An embedding is a quantum method's reference: it runs on a molecule or on a Gamma-point supercell."""
-        if self._embedding is not None and route not in ("molecular_quantum", "periodic_quantum"):
+        if self._embedding is not None and route not in ("molecular_quantum", "periodic_quantum", "supplied_quantum"):
             raise NotImplementedError("embedding is a quantum method's reference: it runs on a molecule or on a Gamma-point supercell")
 
     def _quantum_over_candidates(self, reference, initial_parameters, callback):

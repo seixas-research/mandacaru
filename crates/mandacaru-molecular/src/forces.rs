@@ -30,7 +30,7 @@ pub struct Gradient<R: MolecularReal = f64> {
 impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The gradient of a converged state, in the scalar of the calculation: the PAW-LCAO
     /// collinear molecule and the all-electron basis. The spinor states and the PAW-LCAO
-    /// supercell are the scalar's own ([`MolecularReal::routed_gradient`]).
+    /// supercell is the supercell engine's ([`MolecularReal::routed_gradient`]).
     pub fn gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         if !state.converged {
             return Err(invalid("forces require a converged SCF state"));
@@ -44,6 +44,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if self.corrections.is_some() {
             return self.paw_gradient(state);
         }
+        if self.atomic.is_some() {
+            return self.atomic_gradient(state);
+        }
         self.all_electron_gradient(state)
     }
 
@@ -51,8 +54,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// state, in the scalar of the calculation.
     fn spinor_state_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
         if self.corrections.is_none() {
+            if self.atomic.is_some() {
+                return self.atomic_spinor_gradient(state);
+            }
             return Err(mandacaru_math::Error::Unsupported(
-                "spinor forces need a PAW-LCAO molecule: the all-electron generalized Hartree-Fock gradient is not implemented"
+                "spinor forces need a PAW-LCAO or NAO-AE molecule: the generalized Hartree-Fock gradient of the other bases is not implemented"
                     .into(),
             ));
         }
@@ -389,10 +395,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         })
     }
 }
-impl MolecularIntegrals {
-    /// Analytic crystal stress per primitive cell of a converged Hartree-Fock determinant on a
-    /// PAW-LCAO supercell.
-    pub fn stress(&self, state: &MeanField) -> Result<super::periodic::paw::SupercellStress> {
+impl<R: MolecularReal + mandacaru_periodic::solver::Solvable> MolecularIntegrals<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
+    /// Analytic crystal stress per primitive cell of a converged determinant on a PAW-LCAO
+    /// supercell, formed in the scalar of the calculation.
+    pub fn stress(&self, state: &MeanField<R>) -> Result<super::periodic::paw::SupercellStress> {
         if !state.converged {
             return Err(invalid("crystal stress requires a converged SCF state"));
         }
@@ -402,10 +411,5 @@ impl MolecularIntegrals {
             ));
         }
         super::periodic::paw::mean_field_stress(self, state)
-    }
-
-    /// The route of [`Self::gradient`] that is float64 alone for now: the PAW-LCAO supercell.
-    pub(crate) fn float64_gradient(&self, state: &MeanField) -> Result<Gradient> {
-        super::periodic::paw::mean_field_gradient(self, state)
     }
 }

@@ -274,7 +274,7 @@ fn frechet_inv_sqrt<R: MolecularReal>(
 /// `sum_c <Y_c, dL_c> = <Z, dW[:, S]> - <C, dW[S, S]>`.
 pub fn translated_pivot_adjoint<R: MolecularReal>(
     eri: &Eri<R>,
-    columns_source: &dyn mandacaru_paw::pair_leaves::PairColumns,
+    columns_source: &dyn mandacaru_paw::pair_leaves::PairColumns<R>,
     basis_to_lowdin: Option<&DMatrix<R>>,
     y: &DMatrix<R>,
 ) -> Result<(DMatrix<R>, DMatrix<R>)> {
@@ -375,13 +375,9 @@ pub fn translated_pivot_adjoint<R: MolecularReal>(
         let range = orbit_cols[o].clone();
         let s_o = range.len();
         let pivot_0 = stored_pivots[o];
-        // The pair columns come from the supercell engine, which is built at float64: rounded
-        // once into the scalar of the factors they continue.
-        let mut r_col_0: Vec<R> = columns_source
-            .column(pivot_0)?
-            .into_iter()
-            .map(R::constant)
-            .collect();
+        // The pair columns come from the supercell engine in the scalar of the factors they
+        // continue.
+        let mut r_col_0: Vec<R> = columns_source.column(pivot_0)?;
         if r_col_0.len() != n_pairs {
             return Err(invalid("a pair column does not match the orbitals"));
         }
@@ -501,7 +497,7 @@ pub fn translated_pivot_adjoint<R: MolecularReal>(
 fn pivot_adjoint_for_eri<R: MolecularReal>(
     eri: &Eri<R>,
     plan: &PivotPlan<R>,
-    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
     basis_to_lowdin: Option<&DMatrix<R>>,
     y: &DMatrix<R>,
     a: &DMatrix<R>,
@@ -675,7 +671,7 @@ pub fn truncation_response<R: MolecularReal>(
 pub fn truncation_response_with<R: MolecularReal>(
     ctx: &Context,
     eri: &Eri<R>,
-    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
     factorized: &DoubleFactorized<R>,
     orbitals: &DMatrix<R>,
     active_two: &[R],
@@ -874,7 +870,7 @@ pub fn spinor_truncation_response<R: MolecularReal>(
 pub fn spinor_truncation_response_with<R: MolecularReal>(
     ctx: &Context,
     eri: &Eri<R>,
-    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
     factorized: &SpinorFactorized<R>,
     full_spinors: &DMatrix<Complex<R>>,
     active_indices: &[usize],
@@ -1282,6 +1278,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         self.pair_action_gradient_prepared(&prepared, action)
     }
 
+    /// The pair-side strain contraction (`dE / d eps` per cell) of a PAW-LCAO supercell: the
+    /// shape and preparation checks at this scalar, the contraction by the supercell engine
+    /// ([`MolecularReal::supercell_pair_stress`]).
+    pub fn pair_action_stress_prepared(
+        &self,
+        prepared: &PreparedPairAction<R>,
+        action: &PairAction<'_, R>,
+    ) -> Result<([[f64; 3]; 3], DMatrix<R>)> {
+        self.require_pair_action_shapes(action)?;
+        prepared.require_matches(action)?;
+        R::supercell_pair_stress(self, action)
+    }
+
     fn require_pair_action_shapes(&self, action: &PairAction<'_, R>) -> Result<()> {
         let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
         if action.frame.nrows() != m
@@ -1573,12 +1582,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal + mandacaru_periodic::solver::Solvable> MolecularIntegrals<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     fn supercell_pair_forms_and_frame(
         &self,
-        source: &super::integrals::PawSupercellSource,
-        action: &PairAction<'_>,
-    ) -> Result<(Vec<(f64, DMatrix<f64>)>, DMatrix<f64>)> {
+        source: &super::integrals::PawSupercellSource<R>,
+        action: &PairAction<'_, R>,
+    ) -> Result<(Vec<(R, DMatrix<R>)>, DMatrix<R>)> {
         let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
         let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
         let s_half = &overlap * &self.lowdin;
@@ -1586,34 +1598,34 @@ impl MolecularIntegrals {
         let mut pivots = Vec::with_capacity(r);
         let mut unit_pairs = Vec::with_capacity(r);
         let mut z_tilde = Vec::with_capacity(r);
-        let mut forms: Vec<(f64, DMatrix<f64>)> =
-            Vec::with_capacity(2 * r + r + action.exact.len());
+        let mut forms: Vec<(R, DMatrix<R>)> = Vec::with_capacity(2 * r + r + action.exact.len());
+        let half = R::constant(0.5);
         for s in 0..r {
             let (a, b) = action.plan.orbitals(s);
             pivots.push((a, b));
-            let mut e_s = DMatrix::<f64>::zeros(m, m);
-            e_s[(a, b)] += 0.5;
-            e_s[(b, a)] += 0.5;
+            let mut e_s = DMatrix::<R>::zeros(m, m);
+            e_s[(a, b)] += half;
+            e_s[(b, a)] += half;
             let z_s = DMatrix::from_fn(q, q, |i, j| {
-                0.5 * (action.z[(i * q + j, s)] + action.z[(j * q + i, s)])
+                half * (action.z[(i * q + j, s)] + action.z[(j * q + i, s)])
             });
             let z_low = &c * z_s * c.transpose();
-            forms.push((0.5, &z_low + &e_s));
-            forms.push((-0.5, &z_low - &e_s));
+            forms.push((half, &z_low + &e_s));
+            forms.push((-half, &z_low - &e_s));
             z_tilde.push(z_low);
             unit_pairs.push(e_s);
         }
         if r > 0 {
-            let (mu, v) = real_eigen(-(&action.c + action.c.transpose()) * 0.5)?;
+            let (mu, v) = real_eigen(-(&action.c + action.c.transpose()) * half)?;
             for k in 0..r {
-                if mu[k].abs() <= 1e-16 {
+                if mu[k].mag() <= R::constant(1e-16) {
                     continue;
                 }
-                let mut rho_k = DMatrix::<f64>::zeros(m, m);
+                let mut rho_k = DMatrix::<R>::zeros(m, m);
                 for s in 0..r {
                     rho_k += &unit_pairs[s] * v[(s, k)];
                 }
-                forms.push((2. * mu[k], rho_k));
+                forms.push((R::constant(2.) * mu[k], rho_k));
             }
         }
         for form in action.exact {
@@ -1623,8 +1635,8 @@ impl MolecularIntegrals {
         for s in 0..r {
             let mut kappa = z_tilde[s].clone();
             for sp in 0..r {
-                let w = -2. * action.c[(s, sp)];
-                if w != 0. {
+                let w = R::constant(-2.) * action.c[(s, sp)];
+                if w != R::ZERO {
                     kappa += &unit_pairs[sp] * w;
                 }
             }
@@ -1635,13 +1647,13 @@ impl MolecularIntegrals {
         Ok((forms, inverse_root_adjoint(&overlap, &frame_gradient)?))
     }
 
-    /// The pair-side contraction of a PAW-LCAO supercell, whose engine is built at float64
-    /// ([`MolecularReal::supercell_pair_action`]).
+    /// The pair-side contraction of a PAW-LCAO supercell, by the supercell's engine in the scalar
+    /// of the calculation ([`MolecularReal::supercell_pair_action`]).
     pub(crate) fn paw_supercell_pair_action_gradient(
         &self,
-        source: &super::integrals::PawSupercellSource,
-        action: &PairAction<'_>,
-    ) -> Result<(Vec<f64>, DMatrix<f64>)> {
+        source: &super::integrals::PawSupercellSource<R>,
+        action: &PairAction<'_, R>,
+    ) -> Result<(Vec<R>, DMatrix<R>)> {
         let (forms, frame) = self.supercell_pair_forms_and_frame(source, action)?;
         let two = crate::periodic::paw::two_body_gradient_without_onsite_on(
             &self.context,
@@ -1654,25 +1666,24 @@ impl MolecularIntegrals {
         let cells = product(&source.mesh)?;
         let atoms = source.setup.centers.len();
         let per_atom = two.total();
-        let mut total = vec![0.; product(&[cells, atoms, 3])?];
+        let mut total = vec![R::ZERO; product(&[cells, atoms, 3])?];
         for cell in 0..cells {
             for (atom, g) in per_atom.iter().enumerate() {
                 for axis in 0..3 {
-                    total[(cell * atoms + atom) * 3 + axis] = g[axis] / cells as f64;
+                    total[(cell * atoms + atom) * 3 + axis] = g[axis] / R::constant(cells as f64);
                 }
             }
         }
         Ok((total, frame))
     }
 
-    /// The pair-side strain contraction (`dE / d eps` per cell) of a PAW-LCAO supercell.
-    pub fn pair_action_stress_prepared(
+    /// The pair-side strain contraction (`dE / d eps` per cell) of a PAW-LCAO supercell, formed in
+    /// the scalar of the calculation and reported as float64 (the checks of
+    /// [`MolecularIntegrals::pair_action_stress_prepared`] made).
+    pub(crate) fn pair_action_stress_core(
         &self,
-        prepared: &PreparedPairAction<f64>,
-        action: &PairAction<'_, f64>,
-    ) -> Result<([[f64; 3]; 3], DMatrix<f64>)> {
-        self.require_pair_action_shapes(action)?;
-        prepared.require_matches(action)?;
+        action: &PairAction<'_, R>,
+    ) -> Result<([[f64; 3]; 3], DMatrix<R>)> {
         let source = self.paw_supercell.as_ref().ok_or_else(|| {
             mandacaru_math::Error::Unsupported(
                 "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
@@ -1687,12 +1698,14 @@ impl MolecularIntegrals {
             &forms,
             &source.engine,
         )?;
-        let cells = product(&source.mesh)? as f64;
+        let cells = R::constant(product(&source.mesh)? as f64);
         let raw = two.total();
-        let scaled = std::array::from_fn(|a| std::array::from_fn(|b| raw[a][b] / cells));
+        let scaled = std::array::from_fn(|a| std::array::from_fn(|b| (raw[a][b] / cells).widen()));
         Ok((scaled, frame))
     }
+}
 
+impl MolecularIntegrals {
     /// The pivot-side differential of the Nystrom-consistent derivative of the Coulomb forms of
     /// `densities` ([`forms_pair_action`]): the correction to add to
     /// [`MolecularIntegrals::fixed_density_gradient`] (with the returned frame matrix subtracted
@@ -1723,7 +1736,7 @@ mod tests {
         w: DMatrix<f64>,
     }
 
-    impl PairColumns for MatrixCols {
+    impl PairColumns<f64> for MatrixCols {
         fn m(&self) -> usize {
             self.m
         }

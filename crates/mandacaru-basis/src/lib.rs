@@ -11,17 +11,21 @@ pub mod filter;
 pub mod ladders;
 pub mod nao_ae;
 pub mod pao;
+mod hessian;
 pub mod radial;
 pub mod sampling;
 pub mod table;
+mod zora;
+pub use zora::{kernel as zora_kernel, kernel_slope as zora_kernel_slope, source as zora_source, source_hessian as zora_source_hessian, AtomPotential, TWO_C2};
 use mandacaru_math::spline::Cubic;
+use mandacaru_math::Real;
 use mandacaru_math::SpatialGrid;
 fn invalid(message: impl Into<String>) -> mandacaru_math::Error {
     mandacaru_math::Error::Invalid(message.into())
 }
 use mandacaru_math::{product, Context, Geometry, Reservation, Result};
 use serde_json::Value;
-use std::{collections::BTreeMap, f64::consts::PI};
+use std::{collections::BTreeMap, f64::consts::PI, sync::Arc};
 
 use mandacaru_models::{elements::configuration, elements::AUFBAU};
 fn effective_charge(z: u8, n: usize, l: usize) -> Result<f64> {
@@ -62,7 +66,7 @@ fn slater(z: u8, n: usize, l: usize) -> Result<f64> {
         _ => {
             return Err(invalid(
                 "Gaussian Slater recipes support principal shells 1..6",
-            ))
+            ));
         }
     };
     Ok(charge / n_star)
@@ -91,6 +95,13 @@ pub struct Orbital {
 }
 pub struct Basis {
     pub orbitals: Vec<Orbital>,
+    /// The level (0, 1 or 2) of the atom-centered integration grid of an all-electron
+    /// numerical-orbital basis (`NAO-AE`), which no uniform grid integrates: `None` for every
+    /// other basis.
+    pub atomic_grid: Option<u8>,
+    /// The free-atom potential of each atom of a scalar-relativistic `NAO-AE` basis (its atomic
+    /// ZORA kinetic operator); empty when no atom is relativistic.
+    pub zora: Vec<Option<Arc<AtomPotential>>>,
     _memory: Vec<Reservation>,
 }
 fn integers(value: &Value) -> Result<Vec<usize>> {
@@ -356,6 +367,8 @@ impl Basis {
         ])?)?;
         Ok(Self {
             orbitals,
+            atomic_grid: None,
+            zora: vec![],
             _memory: vec![guard],
         })
     }
@@ -383,6 +396,9 @@ impl Basis {
             serde_json::from_str(data).map_err(|e| invalid(e.to_string()))?
         };
         let mut guards = Vec::new();
+        let mut atomic_grid: Option<u8> = None;
+        let mut nao_ae_orbitals = 0;
+        let mut zora: Vec<Option<Arc<AtomPotential>>> = vec![None; geometry.numbers().len()];
         for (atom, (&z, &center)) in geometry
             .numbers()
             .iter()
@@ -444,8 +460,21 @@ impl Basis {
                     }
                 }
             } else if name == "NAO-AE" {
-                for (l, table) in self::nao_ae::build(ctx, z, spec)? {
+                let level = nao_ae::integration_level(spec)?;
+                if *atomic_grid.get_or_insert(level) != level {
+                    return Err(invalid("every NAO-AE atom needs the same integration_level"));
+                }
+                let (tables, potential) = self::nao_ae::build_species(ctx, z, spec)?;
+                // `"zora": false` (a Rust-side diagnostic, not a Python option) keeps the scalar shells
+                // and the plain kinetic operator, to separate the basis from the Hamiltonian.
+                zora[atom] = if geometry.is_ghost(atom) || spec.get("zora") == Some(&Value::Bool(false)) {
+                    None
+                } else {
+                    potential.map(Arc::new)
+                };
+                for (l, table) in tables {
                     for m in -(l as i32)..=l as i32 {
+                        nao_ae_orbitals += 1;
                         guards.push(ctx.reserve(2048)?);
                         orbitals.push(Orbital {
                             atom,
@@ -565,14 +594,24 @@ impl Basis {
                 o.l
             )));
         }
+        if atomic_grid.is_some() && orbitals.len() != nao_ae_orbitals {
+            return Err(invalid(
+                "NAO-AE is integrated on atom-centered grids and cannot be mixed with another basis",
+            ));
+        }
+        if zora.iter().all(Option::is_none) {
+            zora.clear();
+        }
         Ok(Self {
             orbitals,
+            atomic_grid,
+            zora,
             _memory: guards,
         })
     }
-    /// The orbitals on the grid, one row at a time: each row is evaluated in
-    /// float64 and rounded once into a stack of the requested precision, so no
-    /// whole-stack float64 copy ever exists.
+    /// The orbitals on the grid, one row at a time: each row is evaluated in the
+    /// requested precision (float32 rows in float32, from grid points rounded once), so no
+    /// whole-stack copy of the other precision ever exists.
     pub fn sample(
         &self,
         ctx: &Context,
@@ -586,6 +625,20 @@ impl Basis {
             precision,
             product(&[self.orbitals.len(), g])?,
         )?;
+        if precision == mandacaru_math::storage::Precision::Float32 {
+            // Float32 rows are evaluated in float32: each grid point (geometry, in float64) is
+            // rounded once as it enters, and the orbital is formed in float32 from there.
+            let mut row = ctx.allocate::<f32>(g)?;
+            for (a, orbital) in self.orbitals.iter().enumerate() {
+                let mut memo = RadialMemo::default();
+                for (k, value) in row.as_mut_slice().iter_mut().enumerate() {
+                    let point = grid.point(k).map(f32::constant);
+                    *value = orbital.evaluate_with_in(point, &mut memo);
+                }
+                out.fill_row(a, g, row.as_slice())?;
+            }
+            return Ok(out);
+        }
         let mut row = ctx.allocate::<f64>(g)?;
         for (a, orbital) in self.orbitals.iter().enumerate() {
             for (k, value) in row.as_mut_slice().iter_mut().enumerate() {
@@ -608,23 +661,28 @@ impl Basis {
 /// orbital ask for it again. A caller that visits the orbitals of a point in turn passes one memo
 /// to all of them (`evaluate_with`, `gradient_with`) and the spline is evaluated once for the run.
 ///
-/// The memo returns what [`Cubic::value_slope`] returns for the same table and the same bits of
+/// The memo returns what [`Cubic::value_slope_in`] returns for the same table and the same bits of
 /// the radius, so nothing computed from it differs from the unshared evaluation; it holds a
 /// borrow of the table, so it cannot outlive it. A memo belongs to one task: a task makes its own
-/// and no two tasks share one.
-#[derive(Default)]
-pub struct RadialMemo<'a> {
-    last: Option<(&'a Cubic, u64, (f64, f64))>,
+/// and no two tasks share one. It holds samples of the scalar `R` the orbitals are evaluated in.
+pub struct RadialMemo<'a, R: Real = f64> {
+    last: Option<(&'a Cubic, u64, (R, R))>,
 }
-impl<'a> RadialMemo<'a> {
-    fn value_slope(&mut self, table: &'a Cubic, at: f64) -> (f64, f64) {
-        let key = at.to_bits();
+impl<R: Real> Default for RadialMemo<'_, R> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+impl<'a, R: Real> RadialMemo<'a, R> {
+    fn value_slope(&mut self, table: &'a Cubic, at: R) -> (R, R) {
+        // The key is the bits of the radius, a label that is never computed with.
+        let key = at.report().to_bits();
         if let Some((held, bits, sample)) = self.last {
             if std::ptr::eq(held, table) && bits == key {
                 return sample;
             }
         }
-        let sample = table.value_slope(at);
+        let sample = table.value_slope_in(at);
         self.last = Some((table, key, sample));
         sample
     }
@@ -637,40 +695,55 @@ impl Orbital {
     }
     /// [`Self::gradient`] taking the spline sample from `memo` when it holds it.
     pub fn gradient_with<'a>(&'a self, point: [f64; 3], memo: &mut RadialMemo<'a>) -> [f64; 3] {
-        use num_complex::Complex64 as C64;
-        let [x, y, z] = std::array::from_fn(|i| point[i] - self.center[i]);
+        self.gradient_with_in(point, memo)
+    }
+    /// [`Self::gradient_with`] in the scalar `R`: the point enters in `R` (the caller rounds its
+    /// coordinates once), the center and every table entry are rounded once where they are read,
+    /// and the arithmetic is `R`'s. For `R = f64` it is `gradient_with`, bit for bit.
+    pub fn gradient_with_in<'a, R: Real>(
+        &'a self,
+        point: [R; 3],
+        memo: &mut RadialMemo<'a, R>,
+    ) -> [R; 3] {
+        use num_complex::Complex;
+        let c64 = |re: R, im: R| Complex::new(re, im);
+        let zero = c64(R::ZERO, R::ZERO);
+        let [x, y, z] = std::array::from_fn(|i| point[i] - R::constant(self.center[i]));
         let r2 = x * x + y * y + z * z;
-        let r = r2.sqrt();
+        let r = r2.root();
         let order = self.m.unsigned_abs() as usize;
-        let xy = C64::new(x, y);
-        let mut norm = 1. / (4. * PI).sqrt();
+        let xy = c64(x, y);
+        let mut norm = R::ONE / R::constant(4. * PI).root();
         for k in 1..=order {
-            norm *= -((2 * k + 1) as f64 / (2 * k) as f64).sqrt();
+            norm *= -(R::constant((2 * k + 1) as f64) / R::constant((2 * k) as f64)).root();
         }
-        let mut value = norm * xy.powu(order as u32);
+        let mut value = xy.powu(order as u32) * norm;
         let factor = if order > 0 {
-            norm * order as f64 * xy.powu(order.saturating_sub(1) as u32)
+            xy.powu(order.saturating_sub(1) as u32) * (norm * R::constant(order as f64))
         } else {
-            C64::default()
+            zero
         };
-        let mut grad = [factor, factor * C64::i(), C64::default()];
+        let mut grad = [factor, factor * Complex::<R>::i(), zero];
         if self.l > order {
             let mut previous = value;
             let mut gp = grad;
-            let scale = ((2 * order + 3) as f64).sqrt();
+            let scale = R::constant((2 * order + 3) as f64).root();
             value *= scale * z;
             grad = std::array::from_fn(|i| {
-                scale * (z * grad[i] + if i == 2 { previous } else { C64::default() })
+                (grad[i] * z + if i == 2 { previous } else { zero }) * scale
             });
             for degree in order + 2..=self.l {
-                let d = degree as f64;
-                let o = order as f64;
-                let a = ((4. * d * d - 1.) / (d * d - o * o)).sqrt();
-                let b = (((d - 1.).powi(2) - o * o) / (4. * (d - 1.).powi(2) - 1.)).sqrt();
-                let next = a * (z * value - b * r2 * previous);
+                let d = R::constant(degree as f64);
+                let o = R::constant(order as f64);
+                let four = R::constant(4.);
+                let a = ((four * d * d - R::ONE) / (d * d - o * o)).root();
+                let b = (((d - R::ONE).powi(2) - o * o) / (four * (d - R::ONE).powi(2) - R::ONE))
+                    .root();
+                let next = (value * z - previous * (b * r2)) * a;
                 let next_grad = std::array::from_fn(|i| {
-                    a * ((if i == 2 { value } else { C64::default() }) + z * grad[i]
-                        - b * (2. * [x, y, z][i] * previous + r2 * gp[i]))
+                    ((if i == 2 { value } else { zero }) + grad[i] * z
+                        - (previous * (R::constant(2.) * [x, y, z][i]) + gp[i] * r2) * b)
+                        * a
                 });
                 previous = value;
                 gp = grad;
@@ -678,40 +751,48 @@ impl Orbital {
                 grad = next_grad;
             }
         }
-        let angular = |v: C64| {
+        let angular = |v: Complex<R>| {
             if self.m == 0 {
                 v.re
             } else {
-                2f64.sqrt()
-                    * if order % 2 == 0 { 1. } else { -1. }
+                R::constant(2.).root()
+                    * if order % 2 == 0 { R::ONE } else { -R::ONE }
                     * if self.m > 0 { v.re } else { v.im }
             }
         };
+        let center = center_limit(point);
         let (radial, dr) = match &self.radial {
             Radial::Tabulated(table) => {
                 let table: &'a Cubic = table;
                 let knots = table.knots.as_slice();
-                if r > knots[knots.len() - 1] {
-                    (0., 0.)
-                } else if r < knots[0] && knots[0] > 0. {
-                    let (y0, y0p) = memo.value_slope(table, knots[0]);
-                    mandacaru_math::spline::Cubic::small_r_factor(y0, y0p, self.l, knots[0], r)
+                let (first, last) = (R::constant(knots[0]), R::constant(knots[knots.len() - 1]));
+                if r > last {
+                    (R::ZERO, R::ZERO)
+                } else if r < first && first > R::ZERO {
+                    let (y0, y0p) = memo.value_slope(table, first);
+                    Cubic::<R>::small_r_factor(y0, y0p, self.l, first, r)
                 } else {
                     let (v, d) = memo.value_slope(table, r);
-                    let safe = r.max(1e-15);
-                    if self.l == 1 && r <= CENTER {
-                        (p_slope_at_center(table, memo), 0.)
+                    let safe = at_least(r, R::constant(1e-15));
+                    if self.l == 1 && r <= center {
+                        (p_slope_at_center(table, memo), R::ZERO)
                     } else {
                         let power = safe.powi(self.l as i32);
-                        (v / power, (d - self.l as f64 * v / safe) / power)
+                        (
+                            v / power,
+                            (d - R::constant(self.l as f64) * v / safe) / power,
+                        )
                     }
                 }
             }
             Radial::Numerical(table) => {
-                let safe = r.max(1e-15);
-                let (v, d) = table.value_slope(safe);
+                let safe = at_least(r, R::constant(1e-15));
+                let (v, d) = table.value_slope_in(safe);
                 let power = safe.powi(self.l as i32);
-                (v / power, (d - self.l as f64 * v / safe) / power)
+                (
+                    v / power,
+                    (d - R::constant(self.l as f64) * v / safe) / power,
+                )
             }
             Radial::Gaussian {
                 exponents,
@@ -720,39 +801,48 @@ impl Orbital {
                 let radial = exponents
                     .iter()
                     .zip(weighted)
-                    .map(|(a, w)| w * (-a * r2).exp())
-                    .sum::<f64>();
+                    .fold(-R::ZERO, |sum, (a, w)| {
+                        sum + R::constant(*w) * (-R::constant(*a) * r2).exp()
+                    });
                 let dr = exponents
                     .iter()
                     .zip(weighted)
-                    .map(|(a, w)| -2. * a * r * w * (-a * r2).exp())
-                    .sum::<f64>();
+                    .fold(-R::ZERO, |sum, (a, w)| {
+                        sum + R::constant(-2.)
+                            * R::constant(*a)
+                            * r
+                            * R::constant(*w)
+                            * (-R::constant(*a) * r2).exp()
+                    });
                 (radial, dr)
             }
             Radial::Hydrogenic { n, z, norm } => {
-                let alpha = 2. * z / (*n as f64);
+                let alpha = R::constant(2.) * R::constant(*z) / R::constant(*n as f64);
                 let rho = alpha * r;
                 let degree = n - self.l - 1;
-                let laguerre = |order: usize, a: f64| {
-                    let mut prev = 1.;
-                    let mut value = if order == 0 { 1. } else { 1. + a - rho };
+                let laguerre = |order: usize, a: R| {
+                    let mut prev = R::ONE;
+                    let mut value = if order == 0 { R::ONE } else { R::ONE + a - rho };
                     for k in 2..=order {
-                        let next = ((2. * k as f64 - 1. + a - rho) * value
-                            - (k as f64 - 1. + a) * prev)
-                            / k as f64;
+                        let kf = R::constant(k as f64);
+                        let next = ((R::constant(2.) * kf - R::ONE + a - rho) * value
+                            - (kf - R::ONE + a) * prev)
+                            / kf;
                         prev = value;
                         value = next;
                     }
                     value
                 };
-                let l = laguerre(degree, 2. * self.l as f64 + 1.);
+                let two_l = R::constant(2. * self.l as f64);
+                let l = laguerre(degree, two_l + R::ONE);
                 let dl = if degree == 0 {
-                    0.
+                    R::ZERO
                 } else {
-                    -laguerre(degree - 1, 2. * self.l as f64 + 2.)
+                    -laguerre(degree - 1, two_l + R::constant(2.))
                 };
-                let scale = norm * alpha.powi(self.l as i32) * (-rho / 2.).exp();
-                (scale * l, scale * alpha * (dl - 0.5 * l))
+                let scale =
+                    R::constant(*norm) * alpha.powi(self.l as i32) * (-rho / R::constant(2.)).exp();
+                (scale * l, scale * alpha * (dl - R::constant(0.5) * l))
             }
         };
         std::array::from_fn(|i| {
@@ -761,10 +851,10 @@ impl Orbital {
                 // two sides (zero) is the derivative a central difference of the energy gives, and
                 // a grid node that is the center only up to rounding (its offset a few 1e-15, with
                 // no direction of its own) is the center.
-                + if r > CENTER {
+                + if r > center {
                     dr * [x, y, z][i] / r * angular(value)
                 } else {
-                    0.
+                    R::ZERO
                 }
         })
     }
@@ -829,37 +919,52 @@ impl Orbital {
     }
     /// [`Self::evaluate`] taking the spline sample from `memo` when it holds it.
     pub fn evaluate_with<'a>(&'a self, point: [f64; 3], memo: &mut RadialMemo<'a>) -> f64 {
-        let [x, y, z] = std::array::from_fn(|j| point[j] - self.center[j]);
-        let r = (x * x + y * y + z * z).sqrt().max(1e-15);
-        if !r.is_finite() || r > 1e100 {
-            return 0.;
+        self.evaluate_with_in(point, memo)
+    }
+    /// [`Self::evaluate_with`] in the scalar `R`: the point enters in `R` (the caller rounds its
+    /// coordinates once), the center and every table entry are rounded once where they are read,
+    /// and the arithmetic is `R`'s. For `R = f64` it is `evaluate_with`, bit for bit.
+    pub fn evaluate_with_in<'a, R: Real>(
+        &'a self,
+        point: [R; 3],
+        memo: &mut RadialMemo<'a, R>,
+    ) -> R {
+        let [x, y, z] = std::array::from_fn(|j| point[j] - R::constant(self.center[j]));
+        let r = at_least((x * x + y * y + z * z).root(), R::constant(1e-15));
+        if !r.is_finite_value() || r > R::constant(1e100) {
+            return R::ZERO;
         }
-        self.radial_value_with(r, memo)
+        self.radial_value_with_in(r, memo)
             * mandacaru_math::angular::normalized(self.l, self.m, [x / r, y / r, z / r])
     }
     /// The radial factor `R(r)` of `R(r) Y_lm`: the orbital is `radial_value(|r - c|)` times the
     /// real spherical harmonic `math::angular::normalized` of the direction.
     pub fn radial_value(&self, r: f64) -> f64 {
-        self.radial_value_with(r, &mut RadialMemo::default())
+        self.radial_value_with_in(r, &mut RadialMemo::default())
     }
-    fn radial_value_with<'a>(&'a self, r: f64, memo: &mut RadialMemo<'a>) -> f64 {
-        let r = r.max(1e-15);
-        if !r.is_finite() || r > 1e100 {
-            return 0.;
+    /// [`Self::radial_value`] in the scalar `R` (the tables and coefficients enter `R` rounded
+    /// once; at `f64` the same operations).
+    pub fn radial_value_in<R: Real>(&self, r: R) -> R {
+        self.radial_value_with_in(r, &mut RadialMemo::default())
+    }
+    fn radial_value_with_in<'a, R: Real>(&'a self, r: R, memo: &mut RadialMemo<'a, R>) -> R {
+        let r = at_least(r, R::constant(1e-15));
+        if !r.is_finite_value() || r > R::constant(1e100) {
+            return R::ZERO;
         }
         match &self.radial {
             Radial::Tabulated(table) => {
                 let table: &'a Cubic = table;
                 let knots = table.knots.as_slice();
-                if r > knots[knots.len() - 1] {
-                    0.
+                if r > R::constant(knots[knots.len() - 1]) {
+                    R::ZERO
                 } else {
                     table
-                        .value_slope_regular_with(r, self.l, |at| memo.value_slope(table, at))
+                        .value_slope_regular_with_in(r, self.l, |at| memo.value_slope(table, at))
                         .0
                 }
             }
-            Radial::Numerical(table) => table.value_slope(r).0,
+            Radial::Numerical(table) => table.value_slope_in(r).0,
             Radial::Gaussian {
                 exponents,
                 weighted,
@@ -867,43 +972,72 @@ impl Orbital {
                 exponents
                     .iter()
                     .zip(weighted)
-                    .map(|(a, d)| d * (-a * r * r).exp())
-                    .sum::<f64>()
+                    .fold(-R::ZERO, |sum, (a, d)| {
+                        sum + R::constant(*d) * (-R::constant(*a) * r * r).exp()
+                    })
                     * r.powi(self.l as i32)
             }
             Radial::Hydrogenic { n, z, norm } => {
-                let rho = 2. * z * r / (*n as f64);
+                let rho = R::constant(2.) * R::constant(*z) * r / R::constant(*n as f64);
                 let order = n - self.l - 1;
-                let alpha = 2. * self.l as f64 + 1.;
-                let mut previous = 1.;
-                let mut value = if order == 0 { 1. } else { 1. + alpha - rho };
+                let alpha = R::constant(2. * self.l as f64 + 1.);
+                let mut previous = R::ONE;
+                let mut value = if order == 0 {
+                    R::ONE
+                } else {
+                    R::ONE + alpha - rho
+                };
                 for k in 2..=order {
-                    let next = ((2. * k as f64 - 1. + alpha - rho) * value
-                        - (k as f64 - 1. + alpha) * previous)
-                        / k as f64;
+                    let kf = R::constant(k as f64);
+                    let next = ((R::constant(2.) * kf - R::ONE + alpha - rho) * value
+                        - (kf - R::ONE + alpha) * previous)
+                        / kf;
                     previous = value;
                     value = next;
                 }
-                norm * (-rho / 2.).exp() * rho.powi(self.l as i32) * value
+                R::constant(*norm)
+                    * (-rho / R::constant(2.)).exp()
+                    * rho.powi(self.l as i32)
+                    * value
             }
         }
     }
 }
-/// Within this distance (Bohr) of its center a point is the center of the orbital: a grid node
-/// that is the center only up to rounding (an offset of a few 1e-15, with no direction of its
-/// own) must take the same gradient as one exactly on it.
-const CENTER: f64 = 1e-12;
+/// The distance (Bohr) within which a point is the center of the orbital: a grid node that is the
+/// center only up to rounding (an offset of a few 1e-15, with no direction of its own) must take
+/// the same gradient as one exactly on it. A float32 point is the center only up to the rounding
+/// of its coordinates, so there the distance is that rounding (`eps` times the larger of one
+/// Bohr and the point's largest coordinate); float64 keeps `1e-12`.
+fn center_limit<R: Real>(point: [R; 3]) -> R {
+    if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        return R::constant(1e-12);
+    }
+    let reach = point
+        .iter()
+        .fold(R::ONE, |reach, p| at_least(reach, p.mag()));
+    R::EPS * reach
+}
+
+/// `max(value, floor)` as `f64::max` takes it: a NaN `value` gives `floor`.
+#[inline]
+fn at_least<R: Real>(value: R, floor: R) -> R {
+    if value > floor {
+        value
+    } else {
+        floor
+    }
+}
 
 /// `lim R(r) / r` of a p table at its center: the spline's slope on a first node at the
 /// center, or the $r (a + b r^2)$ regular continuation coefficient `(3 y_0 - r_0 y'_0) / (2 r_0)`
 /// below a first node off it.
-fn p_slope_at_center<'a>(table: &'a Cubic, memo: &mut RadialMemo<'a>) -> f64 {
-    let knots = table.knots.as_slice();
-    if knots[0] > 0. {
-        let (y0, y0p) = memo.value_slope(table, knots[0]);
-        0.5 * (3. * y0 - knots[0] * y0p) / knots[0]
+fn p_slope_at_center<'a, R: Real>(table: &'a Cubic, memo: &mut RadialMemo<'a, R>) -> R {
+    let first = R::constant(table.knots.as_slice()[0]);
+    if first > R::ZERO {
+        let (y0, y0p) = memo.value_slope(table, first);
+        R::constant(0.5) * (R::constant(3.) * y0 - first * y0p) / first
     } else {
-        memo.value_slope(table, 0.).1
+        memo.value_slope(table, R::ZERO).1
     }
 }
 

@@ -316,7 +316,6 @@ fn bader_tracing_density<R: Real>(
     kernel: &DistanceKernel,
     density: &[R],
     centers: &[Vector3<f64>],
-    augmentation: &[f64],
 ) -> Vec<R> {
     let n_atoms = centers.len();
     let max_step = (0..3)
@@ -342,8 +341,18 @@ fn bader_tracing_density<R: Real>(
             global_max = rho;
         }
         let p = Vector3::from(grid.point(k));
+        // A point probes the core of the atom it is nearest to only: the ring of an atom with a
+        // close neighbor reaches into the neighbor's valence density, which an atom with a smooth
+        // core would read as its own hollow (a diffuse neighbor made the hydrogen of HBr hollow).
+        let mut nearest = (f64::INFINITY, 0usize);
         for a in 0..n_atoms {
             let d = kernel.distance(p, centers[a]);
+            if d < nearest.0 {
+                nearest = (d, a);
+            }
+        }
+        let (d, a) = nearest;
+        if n_atoms > 0 {
             if d <= core_probe && rho > center_max[a] {
                 center_max[a] = rho;
             }
@@ -357,8 +366,31 @@ fn bader_tracing_density<R: Real>(
     let gauss_cutoff = 5.0 * sigma;
     let r_exp = (0.15 * min_nn).clamp(0.32, 0.65);
     let exp_cutoff = (0.65 * min_nn).max(3.0 * r_exp);
+    // A hollow core is a dip of the density at the nucleus all around it. The ring of an atom with
+    // a smooth core also holds the bond direction, where the density rises toward the neighbor
+    // (the hydrogen of HBr): that is a cone, not a hollow. The ring must exceed the center in at
+    // least half of its shell for the atom to be hollow.
+    let mut shell = vec![0usize; n_atoms];
+    let mut above = vec![0usize; n_atoms];
+    for (k, &v) in density.iter().enumerate() {
+        let p = Vector3::from(grid.point(k));
+        let mut nearest = (f64::INFINITY, 0usize);
+        for a in 0..n_atoms {
+            let d = kernel.distance(p, centers[a]);
+            if d < nearest.0 {
+                nearest = (d, a);
+            }
+        }
+        let (d, a) = nearest;
+        if n_atoms > 0 && d > core_probe && d <= ring_probe {
+            shell[a] += 1;
+            if at_least(v, R::ZERO) * R::constant(0.9) > center_max[a] {
+                above[a] += 1;
+            }
+        }
+    }
     let hollow: Vec<bool> = (0..n_atoms)
-        .map(|a| center_max[a] < R::constant(0.9) * ring_max[a])
+        .map(|a| center_max[a] < R::constant(0.9) * ring_max[a] && 2 * above[a] >= shell[a])
         .collect();
 
     let mut trace = density
@@ -375,11 +407,10 @@ fn bader_tracing_density<R: Real>(
                         * R::constant((-d / r_exp).exp());
                 }
             } else if d < gauss_cutoff {
-                let amp = if augmentation[a].abs() > 0.05 {
-                    R::constant(0.5) * at_least(global_max, R::constant(0.1))
-                } else {
-                    R::constant(0.02)
-                };
+                // A smooth-core atom (a hydrogen) has no maximum of its own on the pseudo-density:
+                // its attractor must climb above the bond slope of a neighbor, whatever its
+                // augmentation charge, or its basin is empty (HBr gave the hydrogen +0.98).
+                let amp = R::constant(0.5) * at_least(global_max, R::constant(0.1));
                 *t += amp * R::constant((-0.5 * (d / sigma).powi(2)).exp());
             }
         }
@@ -488,20 +519,20 @@ fn add_voxel_weights<R: Real>(
     }
 }
 
-fn accumulate_bader<R: Real>(
+/// The steepest-ascent labelling of every voxel: the maximum it climbs to (`usize::MAX - 1`
+/// marks a symmetry-tied split) and the branches of the tied voxels.
+fn bader_labels<R: Real>(
     ctx: &Context,
     grid: &SpatialGrid,
     kernel: &DistanceKernel,
     density: &[R],
     centers: &[Vector3<f64>],
-    augmentation: &[f64],
-) -> Result<Vec<R>> {
+) -> Result<(Vec<usize>, Vec<Option<Vec<usize>>>)> {
     const TIED_MARKER: usize = usize::MAX - 1;
     let shape = grid.index.shape();
     let n_pts = density.len();
-    let n_atoms = centers.len();
     let _work = ctx.reserve(product(&[n_pts, 32])?)?;
-    let trace = bader_tracing_density(grid, kernel, density, centers, augmentation);
+    let trace = bader_tracing_density(grid, kernel, density, centers);
     let mut step_lengths = [R::ONE; 27];
     for dx in -1isize..=1 {
         for dy in -1isize..=1 {
@@ -551,6 +582,18 @@ fn accumulate_bader<R: Real>(
             }
         }
     }
+    Ok((basin, tied))
+}
+
+fn accumulate_bader<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    kernel: &DistanceKernel,
+    density: &[R],
+    centers: &[Vector3<f64>],
+) -> Result<Vec<R>> {
+    let n_atoms = centers.len();
+    let (basin, tied) = bader_labels(ctx, grid, kernel, density, centers)?;
     // Map each resolved basin (or symmetrically split saddle branch) to atom populations.
     let dv = R::constant(grid.index.dv());
     let mut pops = vec![R::ZERO; n_atoms];
@@ -572,6 +615,87 @@ fn accumulate_bader<R: Real>(
         );
     }
     Ok(pops)
+}
+
+/// The Bader basins of a density on a grid: the share of every atom in each voxel, for a caller
+/// that integrates the density on another set of points (an atom-centered grid) and needs the
+/// basin of each point.
+pub struct BaderBasins {
+    shares: Vec<Vec<(usize, f64)>>,
+    inverse: Matrix3<f64>,
+    origin: Vector3<f64>,
+    shape: [usize; 3],
+    periodic: bool,
+}
+
+impl BaderBasins {
+    /// The shares (`atom`, fraction) of the voxel nearest to `point`.
+    pub fn at(&self, point: [f64; 3]) -> &[(usize, f64)] {
+        let f = self.inverse * (Vector3::from(point) - self.origin);
+        let mut index = [0usize; 3];
+        for axis in 0..3 {
+            let limit = self.shape[axis] as isize;
+            let mut v = f[axis].round() as isize;
+            if self.periodic {
+                v = v.rem_euclid(limit);
+            } else {
+                v = v.clamp(0, limit - 1);
+            }
+            index[axis] = v as usize;
+        }
+        &self.shares[(index[0] * self.shape[1] + index[1]) * self.shape[2] + index[2]]
+    }
+}
+
+/// The basins of `density` (the steepest-ascent labelling of the populations) on `grid`.
+pub fn bader_basins<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    density: &[R],
+    positions: &[[f64; 3]],
+) -> Result<BaderBasins> {
+    let kernel = DistanceKernel::new(grid)?;
+    let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
+    let (basin, tied) = bader_labels(ctx, grid, &kernel, density, &centers)?;
+    let n_atoms = centers.len();
+    let mut scratch = vec![(0usize, 0.); n_atoms];
+    let mut visited = Vec::with_capacity(16);
+    let mut shares = Vec::with_capacity(density.len());
+    let mut pops = vec![0.0f64; n_atoms];
+    for k in 0..density.len() {
+        visited.clear();
+        pops.iter_mut().for_each(|p| *p = 0.);
+        add_voxel_weights(
+            k,
+            1.0f64,
+            &basin,
+            &tied,
+            grid,
+            &kernel,
+            &centers,
+            &mut scratch,
+            &mut pops,
+            &mut visited,
+        );
+        shares.push(
+            pops.iter()
+                .enumerate()
+                .filter(|(_, &w)| w > 0.)
+                .map(|(a, &w)| (a, w))
+                .collect(),
+        );
+    }
+    let step = grid.step;
+    let inverse = step
+        .try_inverse()
+        .ok_or_else(|| invalid("the grid step matrix is singular"))?;
+    Ok(BaderBasins {
+        shares,
+        inverse,
+        origin: Vector3::from(grid.point(0)),
+        shape: grid.index.shape(),
+        periodic: grid.periodic,
+    })
 }
 
 struct SplineScratch<R> {
@@ -883,14 +1007,7 @@ pub fn compute_partial_charges<R: Real + Sum>(
             };
             accumulate_hirshfeld(work_grid, &kernel, work_density, &centers, pro)
         }
-        _ => accumulate_bader(
-            ctx,
-            work_grid,
-            &kernel,
-            work_density,
-            &centers,
-            augmentation,
-        )?,
+        _ => accumulate_bader(ctx, work_grid, &kernel, work_density, &centers)?,
     };
     let populations: Vec<f64> = smooth_pops
         .into_iter()

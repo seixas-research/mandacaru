@@ -17,10 +17,10 @@ from .. import _native
 from ..units import to_bohr
 
 
-def _per_element(spec, symbol):
+def _per_element(spec, symbol, required=True):
     if isinstance(spec, dict):
         table = {(k if k == "*" else str(k).capitalize()): v for k, v in spec.items()}
-        if symbol.capitalize() not in table and "*" not in table:
+        if required and symbol.capitalize() not in table and "*" not in table:
             raise ValueError(f"no pseudo-basis size for element {symbol!r}; add it or a '*' "
                              "default to the size mapping")
         return table.get(symbol.capitalize(), table.get("*"))
@@ -41,31 +41,31 @@ def _diffuse(recipe):
 def element_recipe(family, options, symbol, cutoff):
     """The recipe of ``symbol``'s shells under the basis ``options`` of ``family``, filtered at
     ``cutoff`` (Bohr^-1; ``None`` unfiltered)."""
-    from ..models.radial import DEFAULT_SPLIT_NORM, resolve_split_scheme, resolve_zeta
-    from ..pseudopotentials.confinement import (DEFAULT_ENERGY_SHIFT, energy_shift_of,
-                                                resolve_polarization_method,
-                                                validate_confinement_potential)
+    from ..models.radial import DEFAULT_NAO_SIZE, DEFAULT_SPLIT_NORM, resolve_split_scheme, resolve_zeta
+    from ..pseudopotentials.confinement import (
+        DEFAULT_ENERGY_SHIFT, energy_shift_of, resolve_polarization_method, validate_confinement_potential)
     from ..pseudopotentials.diffuse import diffuse_of
 
     confinable = "energy_shift" in family.options
     # An absent key is the default shift; an explicit None is the unconfined orbital.
     spec = options.get("energy_shift", DEFAULT_ENERGY_SHIFT) if confinable else None
     shift = energy_shift_of(spec, symbol) if confinable else None
-    zetas, polarizations = resolve_zeta(_per_element(options.get("size", "SZ"), symbol))
+    zetas, polarizations = resolve_zeta(_per_element(options.get("size", DEFAULT_NAO_SIZE), symbol))
     method = (resolve_polarization_method(options.get("polarization_method"), spec, symbol)
               if confinable else "orbital")
-    if shift is None and method == "gaussian" and polarizations > 0:
+    if shift is None and method in ("gaussian", "gaussian_and_orbital") and polarizations > 0:
         raise ValueError(
-            f"polarization_method='gaussian' needs an energy_shift for {symbol!r}: the Gaussian "
+            f"polarization_method={method!r} needs an energy_shift for {symbol!r}: the Gaussian "
             "shell takes its cutoff from the confined orbital, and an unconfined orbital has none")
+    if method == "gaussian" and options.get("polarization_method") is None:
+        method = "auto"  # the Gaussian; the engine adds the orbital zeta for an s-only valence
     split, tails = resolve_split_scheme(options.get("zeta_split"))
-    diffuse = options.get("diffuse") if "diffuse" in family.options else None
     return dict(
         zetas=zetas, polarizations=polarizations, cutoff=cutoff, energy_shift=shift,
         wall=list(validate_confinement_potential(options.get("confinement_potential"))),
         split_norm=DEFAULT_SPLIT_NORM if split is None else split,
-        tail_norms=None if tails is None else list(tails), polarization=method,
-        diffuse=_diffuse(diffuse_of(diffuse, symbol) if diffuse else None))
+        tail_norms=None if tails is None else list(tails), polarization=method, polarization_channel=options.get("polarization_channel"), polarization_character=_per_element(options.get("polarization_character"), symbol, required=False), semicore_zetas=_per_element(options.get("semicore_zetas"), symbol, required=False),
+        diffuse=_diffuse(diffuse_of(options["diffuse"], symbol) if options.get("diffuse") and "diffuse" in family.options else None))
 
 
 def basis_tables(context, family, options, species, cutoff, report):

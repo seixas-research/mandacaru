@@ -705,3 +705,65 @@ impl<R: MolecularReal> TwoBody<R> {
         Ok(out)
     }
 }
+
+/// `values` in the scalar `S`, every entry taken exactly into float64 and rounded once into `S`:
+/// a calculation handed to a problem of another precision runs in the problem's.
+pub(crate) fn convert_buffer<R: MolecularReal, S: MolecularReal>(
+    ctx: &Context,
+    values: &Buffer<R>,
+) -> Result<Buffer<S>> {
+    let mut out = ctx.allocate::<S>(values.as_slice().len())?;
+    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+        *to = S::constant(from.widen());
+    }
+    Ok(out)
+}
+
+/// [`convert_buffer`] of a complex buffer.
+pub(crate) fn convert_complex_buffer<R: MolecularReal, S: MolecularReal>(
+    ctx: &Context,
+    values: &Buffer<Complex<R>>,
+) -> Result<Buffer<Complex<S>>> {
+    let mut out = ctx.allocate::<Complex<S>>(values.as_slice().len())?;
+    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
+        *to = Complex::new(S::constant(from.re.widen()), S::constant(from.im.widen()));
+    }
+    Ok(out)
+}
+
+impl PairBlocks {
+    /// The same layout, with tables of its own.
+    fn cloned(&self, ctx: &Context) -> Result<Self> {
+        let mut tables = ctx.allocate::<usize>(self.tables.as_slice().len())?;
+        tables
+            .as_mut_slice()
+            .copy_from_slice(self.tables.as_slice());
+        Ok(Self {
+            classes: self.classes,
+            pairs: self.pairs,
+            len: self.len,
+            tables,
+        })
+    }
+}
+
+impl<R: MolecularReal> TwoBody<R> {
+    /// The tensor in the scalar `S`, in the same form and at the same positions.
+    pub fn converted<S: MolecularReal>(&self, ctx: &Context) -> Result<TwoBody<S>> {
+        Ok(match self {
+            Self::Dense { n, values } => TwoBody::Dense {
+                n: *n,
+                values: convert_complex_buffer(ctx, values)?,
+            },
+            Self::Packed { n, values } => TwoBody::Packed {
+                n: *n,
+                values: convert_buffer(ctx, values)?,
+            },
+            Self::Blocked { n, blocks, values } => TwoBody::Blocked {
+                n: *n,
+                blocks: blocks.cloned(ctx)?,
+                values: convert_buffer(ctx, values)?,
+            },
+        })
+    }
+}

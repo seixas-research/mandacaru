@@ -35,6 +35,36 @@ pub use series::OperatorSeries;
 /// Cu, Ni and C, at 0.43 times the cost of degree 23, whose errors are 2e-10 and 1e-8).
 pub const SPHERE_DEGREE: usize = 17;
 
+/// The directions (`x`, `y`, `z` lists) and weights of an angular rule.
+pub type AngularRule = ([Vec<f64>; 3], Vec<f64>);
+
+/// The angular rule of the exact sphere xc of a crystal with the lattice `cell` (columns): `None`
+/// when the Lebedev rule of [`SPHERE_DEGREE`] in the Cartesian frame, which the octahedral group
+/// leaves invariant, is invariant under every point operation of the lattice (every operation a
+/// signed permutation: cubic, tetragonal and orthorhombic cells along the axes), so those
+/// crystals keep their rule exactly. Otherwise (a hexagonal or rhombohedral lattice, a cell turned
+/// off the axes) the rule of the same degree invariant under the lattice's point group
+/// ([`crate::local_split::invariant_angular_rule`]): the Cartesian Lebedev rule is not invariant
+/// under a hexagonal `C3` about `c`, and a Bloch Hamiltonian then differed between the wave
+/// vectors a `C3` relates (M of hcp Co: 7.7e-8 Ha at one grid, 3.8e-5 Ha at a finer one).
+pub fn lattice_sphere_rule(ctx: &Context, cell: &Matrix3<f64>) -> Result<Option<AngularRule>> {
+    let operations = mandacaru_math::reciprocal::lattice_rotations(ctx, cell)?;
+    let signed_permutation = |g: &Matrix3<f64>| {
+        (0..3).all(|i| {
+            (0..3).all(|j| g[(i, j)].abs() < 1e-6 || (g[(i, j)].abs() - 1.).abs() < 1e-6)
+                && (0..3).map(|j| g[(i, j)].abs()).sum::<f64>().round() == 1.
+        })
+    };
+    if operations.iter().all(signed_permutation) {
+        return Ok(None);
+    }
+    // Gauss-Legendre in `cos theta` times equal azimuths, exact to `SPHERE_DEGREE`; the azimuths
+    // a multiple of 6 so that a hexagonal axis leaves the rule as it is.
+    let polar = SPHERE_DEGREE.div_ceil(2) + usize::from(SPHERE_DEGREE % 2 == 0);
+    let azimuthal = (SPHERE_DEGREE + 1).div_ceil(6) * 6;
+    crate::local_split::invariant_angular_rule(polar, azimuthal, &operations).map(Some)
+}
+
 /// The radial nodes the sphere rule aims at: a dataset grid with more than this many nodes inside
 /// the sphere is taken at every `inside / RADIAL_NODES`-th node, at most [`MAX_RADIAL_STRIDE`].
 const RADIAL_NODES: usize = 160;
@@ -54,6 +84,24 @@ pub fn linearization_reason(functional_name: &str) -> Result<Option<&'static str
         Some("a functional with nonlocal correlation")
     } else {
         None
+    })
+}
+
+/// The functional whose exact sphere remainder a hybrid's sphere takes, `None` for a functional
+/// that is not a PBE-based hybrid (`"hse06"` and `"pbe0"`: `"pbe"`). The grid functional of such a
+/// hybrid is PBE with its exchange replaced by the hole model, less the exact-exchange share of the
+/// short-range hole: the PBE part is the same function as the semilocal one, so its remainder
+/// `E(D) - E(D0) - Tr[V(D0)(D - D0)]` is the semilocal one; the short-range and replacement parts
+/// stay linear in the charge of the sphere (their spin dependence is the
+/// [`crate::screened_polarization::Polarization`] remainder), so that a hybrid and its PBE parent
+/// differ by the exchange terms only and not by the sphere's second-order PBE energy.
+pub fn hybrid_pbe_base(functional_name: &str) -> Result<Option<&'static str>> {
+    let definition = functional(functional_name)?;
+    Ok(match (definition.screened_exchange, definition.semilocal) {
+        (Some(_), Semilocal::Hse06 | Semilocal::Pbe0) if definition.nonlocal_b.is_none() => {
+            Some("pbe")
+        }
+        _ => None,
     })
 }
 
@@ -163,15 +211,30 @@ impl<S: Real + Scalar> SphereXc<S> {
         degree: usize,
         stride: Option<usize>,
     ) -> Result<Self> {
+        Self::with_rule(species, functional_name, degree, stride, None)
+    }
+
+    /// [`Self::with_radial_stride`] on the angular `rule` given (directions and weights summing to
+    /// `4 pi`: [`lattice_sphere_rule`] for a crystal), the Lebedev rule of `degree` in the
+    /// Cartesian frame when `None`.
+    pub fn with_rule(
+        species: &Species,
+        functional_name: &str,
+        degree: usize,
+        stride: Option<usize>,
+        rule: Option<&AngularRule>,
+    ) -> Result<Self> {
         let kind = functional(functional_name)?.semilocal;
         if kind.meta() {
             return Err(invalid(
                 "the exact sphere exchange-correlation of a meta-GGA is not built yet",
             ));
         }
-        let (directions, weights) =
-            crate::lebedev::octahedral_rule(degree, &Matrix3::identity())
-                .ok_or_else(|| invalid("no angular rule reaches that degree"))?;
+        let (directions, weights) = match rule {
+            Some(rule) => rule.clone(),
+            None => crate::lebedev::octahedral_rule(degree, &Matrix3::identity())
+                .ok_or_else(|| invalid("no angular rule reaches that degree"))?,
+        };
         let directions: Vec<[f64; 3]> = (0..weights.len())
             .map(|j| [directions[0][j], directions[1][j], directions[2][j]])
             .collect();

@@ -195,6 +195,12 @@ pub(super) fn require_resolved_cut<R: MolecularReal>(
     )))
 }
 
+/// A tolerance entered in float64, met at the resolution of the scalar where its rounding
+/// allows (the entered value at float64).
+pub(super) fn floor<R: MolecularReal>(tolerance: f64) -> R {
+    R::constant(tolerance).larger(R::constant(10.) * R::SCF_RESIDUAL_FLOOR)
+}
+
 pub(super) fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
     (x + x.transpose()) * R::constant(0.5)
 }
@@ -393,15 +399,15 @@ pub struct VariationalDensities<R: MolecularReal = f64> {
 /// kept set that cuts) and the active two-body density is not exactly zero. The correction is
 /// linear and homogeneous in the density, so a zero density has none and its force is the dense
 /// route's (the baseline of a device force's error propagation asks for exactly that).
-fn truncated_leaves<'a>(
-    model: &'a super::transform::Model,
-    active_two: &[f64],
-) -> Option<&'a super::double_factorized::DoubleFactorized> {
+fn truncated_leaves<'a, R: MolecularReal>(
+    model: &'a super::transform::Model<R>,
+    active_two: &[R],
+) -> Option<&'a super::double_factorized::DoubleFactorized<R>> {
     model
         .factorized
         .as_deref()
         .filter(|f| f.truncation > 0. || f.cut)
-        .filter(|_| active_two.iter().any(|v| *v != 0.))
+        .filter(|_| active_two.iter().any(|v| *v != R::ZERO))
 }
 
 /// The relaxed densities of a variational state on a Hartree-Fock reference: the state's `gamma`,
@@ -412,13 +418,13 @@ fn truncated_leaves<'a>(
 /// for the occupied-virtual ones, all folded into fixed raw-AO densities. A truncated
 /// double-factorized model adds the derivative of its truncated leaves
 /// ([`VariationalDensities::factorized`]), for a closed-shell and an unrestricted reference alike.
-pub fn relaxed_densities(
-    integrals: &super::MolecularIntegrals,
-    reference: &super::MeanField,
-    model: &super::transform::Model,
-    active_one: &[f64],
-    active_two: &[f64],
-) -> Result<VariationalDensities> {
+pub fn relaxed_densities<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+    model: &super::transform::Model<R>,
+    active_one: &[R],
+    active_two: &[R],
+) -> Result<VariationalDensities<R>> {
     relaxed_densities_with_bloch_truncation(
         integrals, reference, model, active_one, active_two, None,
     )
@@ -426,14 +432,14 @@ pub fn relaxed_densities(
 
 /// [`relaxed_densities`] with an optional precomputed double-factorized truncation response over
 /// Bloch orbitals `(truncation, u_act)` where `u_act = C_ref^T c_act`.
-pub fn relaxed_densities_with_bloch_truncation(
-    integrals: &super::MolecularIntegrals,
-    reference: &super::MeanField,
-    model: &super::transform::Model,
-    active_one: &[f64],
-    active_two: &[f64],
-    bloch_truncation: Option<(super::cholesky_force::Truncation, DMatrix<f64>)>,
-) -> Result<VariationalDensities> {
+pub fn relaxed_densities_with_bloch_truncation<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+    model: &super::transform::Model<R>,
+    active_one: &[R],
+    active_two: &[R],
+    bloch_truncation: Option<(super::cholesky_force::Truncation<R>, DMatrix<R>)>,
+) -> Result<VariationalDensities<R>> {
     if reference.functional.is_some()
         && integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell
     {
@@ -464,15 +470,15 @@ pub fn relaxed_densities_with_bloch_truncation(
     }
 }
 
-fn closed(
-    integrals: &super::MolecularIntegrals,
-    reference: &super::MeanField,
-    model: &super::transform::Model,
-    active_one: &[f64],
-    active_two: &[f64],
-    truncated: Option<&super::double_factorized::DoubleFactorized>,
-    bloch_truncation: Option<(super::cholesky_force::Truncation, DMatrix<f64>)>,
-) -> Result<VariationalDensities> {
+fn closed<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+    model: &super::transform::Model<R>,
+    active_one: &[R],
+    active_two: &[R],
+    truncated: Option<&super::double_factorized::DoubleFactorized<R>>,
+    bloch_truncation: Option<(super::cholesky_force::Truncation<R>, DMatrix<R>)>,
+) -> Result<VariationalDensities<R>> {
     let unsupported = |what: &str| {
         mandacaru_math::Error::Unsupported(format!(
             "the analytic variational force does not support {what} yet"
@@ -496,7 +502,12 @@ fn closed(
     let m = integrals.m();
     let o = reference.particles[0];
     let c = reference.model_orbitals.map(|v| v.re);
-    if reference.model_orbitals.iter().any(|v| v.im.abs() > 1e-10) || c.shape() != (m, m) {
+    if reference
+        .model_orbitals
+        .iter()
+        .any(|v| v.im.mag() > floor::<R>(1e-10))
+        || c.shape() != (m, m)
+    {
         return Err(invalid(
             "the analytic variational force needs real reference orbitals",
         ));
@@ -516,7 +527,7 @@ fn closed(
             "frozen orbitals must be occupied and every model orbital in the basis",
         ));
     }
-    let eri = integrals.eri()?;
+    let eri = R::whole_eri(integrals)?;
     let one = DMatrix::from_row_slice(m, m, integrals.one.as_slice());
     let mut relaxed = closed_shell::relax_with_ks_and_columns(
         &integrals.context,

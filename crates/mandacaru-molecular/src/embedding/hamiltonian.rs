@@ -20,7 +20,12 @@
 //! The Hamiltonian is the Kohn-Sham model's own: its core operator (the frozen atomic one-center
 //! difference of a PAW setup included) and its Coulomb integrals ([`MolecularIntegrals::same_level_eri`]:
 //! the grid factors and the compensation pairs the Fock build's Hartree term has, not the exact
-//! one-center tensor of the Hartree-Fock model, which the Kohn-Sham Hartree term does not hold).
+//! one-center tensor of the Hartree-Fock model, which the Kohn-Sham Hartree term does not hold; a
+//! PAW-LCAO supercell, whose crystal carries the exact sphere Hartree `1/2 (X - X0) DeltaW (X - X0)`,
+//! has the quadratic part `1/2 X DeltaW X` as its one-center pair terms, the linear part in its
+//! one-body operator and the constant in its constant, with the spheres' exchange-correlation
+//! expanded to first order about the empty spheres: [`MolecularIntegrals::paw_supercell_core`],
+//! [`MolecularIntegrals::paw_supercell_constant`]).
 //! The wavefunction and the functional then differ by the exchange-correlation alone, which is what
 //! the embedding replaces, and the Hartree energy that the double-counting term subtracts is the
 //! Hartree energy the wavefunction Hamiltonian adds.
@@ -657,27 +662,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The Coulomb integrals of the Hamiltonian of an embedding: those of
     /// [`Self::eri`] with the pair correction of the Kohn-Sham model (the dense compensation
     /// leaves) in place of the Hartree-Fock model's (those and the atoms' exact one-center
-    /// tensors). An all-electron molecule has one set.
+    /// tensors). An all-electron molecule has one set. A PAW-LCAO supercell keeps its own: the
+    /// pair columns of the crystal's electrostatics and the one-center remainder
+    /// `1/2 X DeltaW X` of its spheres.
     pub fn same_level_eri(&self) -> Result<std::sync::Arc<crate::integrals::Eri<R>>> {
         use crate::integrals::Eri;
         let whole = R::whole_eri(self)?;
+        // A PAW-LCAO supercell has no Kohn-Sham pair correction of its own: its integrals are the
+        // pair columns of the crystal's electrostatics and the one-center remainder
+        // `1/2 X DeltaW X` of the spheres, which is the quadratic part of the crystal's exact sphere
+        // Hartree `1/2 (X - X0) DeltaW (X - X0)` (its linear part is in the one-body operator
+        // [`Self::paw_supercell_core`], its constant in [`Self::paw_supercell_constant`]).
         if self.paw_supercell.is_some() {
-            // The crystal's electrostatics are the pair columns alone: the supercell's exact
-            // one-center remainder is the Hartree-Fock model's (`molecular_paw_supercell`,
-            // `the_pair_integrals_carry_the_crystals_hartree_energy`).
-            let Eri::Augmented { m, base, .. } = whole.as_ref() else {
-                return Err(invalid("the Coulomb integrals of a PAW-LCAO supercell carry no pair correction to replace"));
-            };
-            return Ok(std::sync::Arc::new(Eri::Augmented {
-                m: *m,
-                base: base.clone(),
-                correction: std::sync::Arc::new(
-                    mandacaru_paw::pair_leaves::PairCorrection::dense_only(
-                        Vec::new(),
-                        self.context.reserve(0)?,
-                    ),
-                ),
-            }));
+            return Ok(whole);
         }
         let Some(ks) = self.corrections.as_ref().and_then(|c| c.dft.as_ref()) else {
             return Ok(whole);

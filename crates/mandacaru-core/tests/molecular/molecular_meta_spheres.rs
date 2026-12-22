@@ -19,7 +19,6 @@ fn h2(
     set: &str,
     bond: f64,
     functional: Option<&str>,
-    spinor: bool,
 ) -> MolecularIntegrals {
     let record = dataset::read(ctx, set, "H");
     let mut arrays = Arrays::new();
@@ -28,9 +27,6 @@ fn h2(
     let mut extra: Vec<(&str, Value)> = Vec::new();
     if let Some(name) = functional {
         extra.push(("functional", json!(name)));
-    }
-    if spinor {
-        extra.push(("spin_orbit", json!(true)));
     }
     molecule_with(
         ctx,
@@ -55,9 +51,9 @@ fn energy(integrals: &MolecularIntegrals, functional: &'static str) -> f64 {
 fn an_r2scan_run_on_a_pbe_record_has_r2scan_spheres() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
-        let pbe_spheres = energy(&h2(&ctx, "pbe-sr", 1.4, None, false), "r2scan");
-        let r2scan_spheres = energy(&h2(&ctx, "pbe-sr", 1.4, Some("r2scan"), false), "r2scan");
-        let again = energy(&h2(&ctx, "pbe-sr", 1.4, Some("r2scan"), false), "r2scan");
+        let pbe_spheres = energy(&h2(&ctx, "pbe-sr", 1.4, None), "r2scan");
+        let r2scan_spheres = energy(&h2(&ctx, "pbe-sr", 1.4, Some("r2scan")), "r2scan");
+        let again = energy(&h2(&ctx, "pbe-sr", 1.4, Some("r2scan")), "r2scan");
         println!(
             "H2 r2SCAN: PBE spheres {pbe_spheres:.9} Ha, r2SCAN spheres {r2scan_spheres:.9} Ha"
         );
@@ -80,8 +76,8 @@ fn a_functional_that_is_not_a_meta_gga_reads_the_record_as_it_is() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
         for functional in ["lda", "pbe", "hse06"] {
-            let named = h2(&ctx, "pbe-sr", 1.4, Some(functional), false);
-            let silent = h2(&ctx, "pbe-sr", 1.4, None, false);
+            let named = h2(&ctx, "pbe-sr", 1.4, Some(functional));
+            let silent = h2(&ctx, "pbe-sr", 1.4, None);
             let (a, b) = (energy(&named, functional), energy(&silent, functional));
             assert_eq!(a.to_bits(), b.to_bits(), "{functional}: {a} against {b}");
         }
@@ -96,7 +92,7 @@ fn a_functional_that_is_not_a_meta_gga_reads_the_record_as_it_is() {
 fn the_r2scan_force_of_a_compressed_bond_restores_it_and_is_the_slope_of_the_energy() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
-        let base = h2(&ctx, "pbe-sr", 1.0, Some("r2scan"), false);
+        let base = h2(&ctx, "pbe-sr", 1.0, Some("r2scan"));
         let state = solve(&base, Method::Ks("r2scan"), [1, 1]);
         let gradient = base.gradient(&state).unwrap();
         let g = gradient.total.as_slice();
@@ -121,9 +117,9 @@ fn the_r2scan_force_of_a_compressed_bond_restores_it_and_is_the_slope_of_the_ene
 fn a_float32_r2scan_molecule_runs_the_r2scan_spheres() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
-        let wide = h2(&ctx, "pbe-sr", 1.4, Some("r2scan"), false);
+        let wide = h2(&ctx, "pbe-sr", 1.4, Some("r2scan"));
         let e64 = energy(&wide, "r2scan");
-        let plain = energy(&h2(&ctx, "pbe-sr", 1.4, None, false), "r2scan");
+        let plain = energy(&h2(&ctx, "pbe-sr", 1.4, None), "r2scan");
         let record = dataset::read(&ctx, "pbe-sr", "H");
         let mut arrays = Arrays::new();
         let species = dataset::record_species(&ctx, &mut arrays, &record, "s0.");
@@ -151,7 +147,7 @@ fn a_float32_r2scan_molecule_runs_the_r2scan_spheres() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The spinor route (the fully relativistic `pbe-fr` record, `spin_orbit` in the input) reads the
+/// The spinor route (the fully relativistic `pbe-fr` record) reads the
 /// same r2SCAN spheres: its energy moves from the PBE-sphere value, and its force is finite and
 /// opposite on the two atoms.
 #[test]
@@ -161,7 +157,7 @@ fn a_spinor_r2scan_molecule_on_a_fully_relativistic_record_has_r2scan_spheres() 
         let mut o = options();
         o.tolerance = 1e-9;
         let run = |functional: Option<&str>| {
-            let base = h2(&ctx, "pbe-fr", 1.2, functional, true);
+            let base = h2(&ctx, "pbe-fr", 1.2, functional);
             let state = base.spinor_kohn_sham("r2scan", 2, &o).unwrap();
             assert!(state.converged);
             let g = base.gradient(&state).unwrap().total.as_slice().to_vec();

@@ -1,0 +1,114 @@
+"""The all-electron ``NAO-AE`` ground state of a crystal: the request, the result views.
+
+``Mandacaru(method="dft", basis="NAO-AE", kpts=...)`` on a periodic structure solves the Kohn-Sham
+problem in the tiered numerical orbitals on the atom-centered grid of one cell (cell functions
+among the lattice images, Bloch sums, the lattice multipole/Ewald electrostatics). The numerics are
+in Rust (``mandacaru_molecular::atom_centered::periodic``); this module builds the request and
+hands the solution back as a result. What the route does not build raises by name.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+
+from .. import _native
+from ..results import CalculationResult
+from ..units import to_bohr
+from .bloch import check_geometry
+from .nao_ae_field import volumetric_field
+from .nao_ae_spectrum import moments, partial_charges
+
+NAME = "NAO-AE"
+
+
+def is_route(driver, geometry) -> bool:
+    """Whether ``geometry`` is a crystal of a ``NAO-AE`` calculation (periodic along some axis; the route refuses a partial boundary)."""
+    spec = getattr(driver, "_basis_spec", None)
+    return spec is not None and spec.get("name") == NAME and geometry is not None and any(geometry.pbc)
+
+
+def route(driver, geometry, base):
+    """The run route of a ``NAO-AE`` crystal (``base`` elsewhere): ``"periodic_dft"`` for the mean-field ground state
+    (``dft``, ``rhf``, ``uhf``), ``"supplied_quantum"`` for a quantum method, which runs on the model of the
+    Hartree-Fock orbitals of the cell at Gamma (a k mesh folded into its supercell, the energy per cell). What the
+    route does not build raises by name."""
+    if not is_route(driver, geometry):
+        return base
+    _native.nao_ae_crystal_refusals(driver._constructor_options, driver.method, driver._periodic_options.get("smearing", "fermi-dirac"), list(geometry.pbc), list(geometry.magnetic_moments))
+    if driver.method in ("dft", "rhf", "uhf"):
+        return "periodic_dft"
+    check_geometry(driver, geometry)
+    request = {k: v for k, v in _request(driver, geometry).items() if k in ("numbers", "positions", "cell", "spec_json", "mesh", "charge", "precision", "ghosts", "gamma")}
+    model, _, driver.n_supercells, *report = (_native.nao_ae_crystal_embedded_model(driver.context, embedding=driver._embedding, **request) if driver._embedding is not None else _native.nao_ae_crystal_model(driver.context, **request))
+    driver._embedded = report[0] if report else None
+    driver._supplied_model = model if driver._active_spec is None else model.active_space(json.dumps(driver._active_spec))
+    return "supplied_quantum"
+
+
+def _request(driver, geometry):
+    from .ase import atoms_from_geometry
+    from ..models.setup import monkhorst_pack_kpts
+
+    atoms, (size, gamma, _), options = atoms_from_geometry(geometry), monkhorst_pack_kpts(driver._kpts_spec), driver._periodic_options
+    return dict(
+        numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(),
+        spec_json=json.dumps(driver._basis_spec), functional="hf" if driver.method in ("rhf", "uhf") else driver.xc,
+        mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted,
+        charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
+        **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations") if k in options},
+        **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}),  # only an extension that knows ghosts takes it
+    )
+
+
+class NaoAeCrystalResult(CalculationResult):
+    """The result of a ``NAO-AE`` crystal: the energy, the levels, the forces and the stress."""
+
+    def _refused(self, *args, **kwargs):
+        raise NotImplementedError("this analysis of a NAO-AE crystal is not built")
+
+    natural_orbitals, default_charge_method, volumetric_field = _refused, "mulliken", lambda self, *a, **k: volumetric_field(self, *a, **k)  # noqa: E731
+    magnetic_moments, partial_charges = (lambda self, **_: moments(self)), (lambda self, method="mulliken", **_: partial_charges(self, method))  # noqa: E731
+
+    def _derivatives(self, key):
+        if key not in self._raw:
+            self._raw.update(_native.nao_ae_crystal(self.context, **{"forces": key[0] == "f", "stress": key[0] == "s"}, **self._request))
+        return self._raw[key]
+
+    def forces(self, *, internal=False, project_translation=False, root=0):
+        if internal or root:
+            raise NotImplementedError("the forces of a NAO-AE crystal are Cartesian, of the ground state")
+        return _native.to_user_units(np.ascontiguousarray(self._derivatives("forces_hartree_bohr"), dtype=float), "force", atomic_units=self.energy_unit == "Ha")
+
+    def stress(self, voigt=True):
+        full = np.asarray(_native.to_user_units(np.ascontiguousarray(self._derivatives("stress_hartree_bohr3"), dtype=float), "stress"))
+        return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]]) if voigt else np.array(full, copy=True)
+
+    @property
+    def eigenvalues_hartree(self):
+        return np.asarray(self._raw["eigenvalues_hartree"], dtype=float)
+
+
+def solve(driver, geometry):
+    """Solve the ``NAO-AE`` ground state of the crystal ``geometry`` and return the result."""
+    request = _request(driver, geometry)
+    solved = _native.nao_ae_crystal(driver.context, **request)
+    result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units,
+                                raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]))
+    result._request = request
+    return result
+
+
+def write_log(targets, driver, result, geometry):
+    """The blocks of a ``NAO-AE`` crystal run in ``targets``: ``[SYSTEM]`` and ``[SCF SUMMARY]``."""
+    from ase.data import chemical_symbols
+
+    from ..utils.logging import Logger
+
+    with Logger(targets, n_qubits=None) as log:
+        log.write_system(symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions, units=geometry.units, cell=geometry.cell, pbc=geometry.pbc, magmoms=geometry.magnetic_moments)
+        log.write_block("SCF SUMMARY", {
+            "converged": result.success, "iterations": result._raw["iterations"],
+            f"energy_{result.energy_unit}": result.optimal_energy,
+        }, framed=True)

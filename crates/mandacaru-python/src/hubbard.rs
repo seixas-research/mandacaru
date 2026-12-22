@@ -199,14 +199,19 @@ fn hubbard_table<'py>(
 }
 
 /// Compares the option `spec` with the DFT+U table of a loaded crystal; raises on a mismatch.
-pub(crate) fn check_loaded(spec: &str, crystal: &Crystal) -> PyResult<()> {
+pub(crate) fn check_loaded<R: mandacaru_periodic::real::PeriodicReal>(
+    spec: &str,
+    crystal: &Crystal<R>,
+) -> PyResult<()> {
     let request = Request::parse(spec).map_err(error)?;
     check_table(&request, crystal.hubbard.as_ref()).map_err(error)
 }
 
 /// The DFT+U shells of a crystal as `(atom, symbol, l, u_ha, j_ha)` rows, or `None` when it has
 /// no `hubbard` object. Read from the crystal that owns the definition.
-pub(crate) fn definition(crystal: &Crystal) -> Option<Vec<(usize, String, usize, f64, f64)>> {
+pub(crate) fn definition<R: mandacaru_periodic::real::PeriodicReal>(
+    crystal: &Crystal<R>,
+) -> Option<Vec<(usize, String, usize, f64, f64)>> {
     crystal.hubbard.as_ref().map(|spec| {
         spec.shells
             .iter()
@@ -219,10 +224,10 @@ pub(crate) fn definition(crystal: &Crystal) -> Option<Vec<(usize, String, usize,
 /// `shell` letter, `u_ha`, `j_ha`, `u_eff_ha`), the occupation matrices `n` (complex,
 /// `spins x (2l+1) x (2l+1)`), their traces, and `energy_ha`, the shell's `E_U`. `None` for a
 /// run without `hubbard`.
-pub(crate) fn view<'py>(
+pub(crate) fn view<'py, R: mandacaru_periodic::real::PeriodicReal>(
     py: Python<'py>,
-    crystal: &Crystal,
-    result: &PeriodicResult,
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
 ) -> PyResult<Option<Bound<'py, PyList>>> {
     let (Some(spec), Some(report)) = (crystal.hubbard.as_ref(), result.hubbard.as_ref()) else {
         return Ok(None);
@@ -247,8 +252,11 @@ pub(crate) fn view<'py>(
         let mut traces = Vec::with_capacity(crystal.spins);
         for spin in 0..crystal.spins {
             let n = report.occupation(spin, index);
-            traces.push(report.occupation_trace(spin, index, p));
-            values.extend(n.iter().map(|z| Complex64::new(z.re, z.im)));
+            traces.push(report.occupation_trace(spin, index, p).report());
+            values.extend(
+                n.iter()
+                    .map(|z| Complex64::new(z.re.report(), z.im.report())),
+            );
         }
         let item = PyDict::new(py);
         item.set_item("atom", shell.atom)?;
@@ -258,7 +266,7 @@ pub(crate) fn view<'py>(
         item.set_item("u_ha", shell.u)?;
         item.set_item("j_ha", shell.j)?;
         item.set_item("u_eff_ha", shell.u_eff())?;
-        item.set_item("energy_ha", energies[index])?;
+        item.set_item("energy_ha", energies[index].report())?;
         item.set_item("trace", traces)?;
         item.set_item("n", array(py, &[crystal.spins, d, d], values)?)?;
         item.set_item("sphere_fraction", shell.sphere_fraction)?;

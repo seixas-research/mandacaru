@@ -31,7 +31,9 @@ impl Drop for Folder {
 }
 
 /// The message of a refused read.
-fn refusal(read: mandacaru_math::Result<mandacaru_periodic::PeriodicResult>) -> String {
+fn refusal<R: mandacaru_periodic::real::PeriodicReal>(
+    read: mandacaru_math::Result<mandacaru_periodic::PeriodicResult<R>>,
+) -> String {
     read.err().expect("the file was read").to_string()
 }
 
@@ -183,7 +185,9 @@ fn a_float32_state_is_four_bytes_a_number_and_is_read_back_to_the_bit() {
     };
     let ctx = context();
     let folder = Folder::new("float32");
-    let single = setup_with(&ctx, "lda-sr", float32).build(&ctx).unwrap();
+    let single = setup_with(&ctx, "lda-sr", float32)
+        .build_in::<f32>(&ctx)
+        .unwrap();
     let live = single.solve(&options()).unwrap();
     assert!(live.converged);
     let narrow = folder.file("single.mnd");

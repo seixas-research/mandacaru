@@ -26,16 +26,16 @@
 use super::{
     basis_gradient::ShortRange,
     images::{Images, Region},
-    pulay::Matrix,
     shells::Shells,
     sphere_table::{SphereCache, SphereTable},
     spheres::{evaluate, Projector, Sphere, CHUNK_POINTS},
 };
 use crate::invalid;
+use crate::real::PeriodicReal;
 use mandacaru_communications::Ranks;
 use mandacaru_math::{kernels, kernels::ShellImages, product, Buffer, Context, Error, Result};
 use nalgebra::Matrix3;
-use num_complex::Complex64;
+use num_complex::Complex;
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -54,31 +54,32 @@ pub type Direction = [[f64; 3]; 3];
 /// The blocks of one shell of functions that reaches a sphere: `blocks[d]` is
 /// `(image, component, member)` row-major for `d = 0` (the value) and `d = 1, 2, 3` (the
 /// derivative along `x`, `y`, `z`).
-struct ShellBlocks {
+struct ShellBlocks<R> {
     center: [f64; 3],
     /// The position of each component among the functions that reach the sphere.
     local_rows: Vec<usize>,
     images: Vec<[f64; 3]>,
     components: usize,
-    blocks: [Option<Buffer<Complex64>>; 4],
+    blocks: [Option<Buffer<Complex<R>>>; 4],
 }
 
-struct Group {
+struct Group<R> {
     center: [f64; 3],
     /// Global function index of each reached row, global projector index of each member.
     rows: Vec<usize>,
     members: Vec<usize>,
-    shells: Vec<ShellBlocks>,
+    shells: Vec<ShellBlocks<R>>,
 }
 
-/// The image-resolved projection blocks of a projector list, for every k-point.
-pub struct ProjectionTable {
+/// The image-resolved projection blocks of a projector list, for every k-point, in the scalar
+/// `R` of the kernels that formed them (float64 unless said otherwise).
+pub struct ProjectionTable<R = f64> {
     functions: usize,
     count: usize,
-    groups: Vec<Group>,
+    groups: Vec<Group<R>>,
 }
 
-impl ProjectionTable {
+impl<R: PeriodicReal> ProjectionTable<R> {
     /// Marks every block as kept only for reuse (`on`) or in use again; the bytes whose mark
     /// changed ([`Buffer::set_reclaimable`]).
     fn set_reclaimable(&mut self, on: bool) -> usize {
@@ -161,13 +162,13 @@ impl ProjectionTable {
                     continue;
                 }
                 let size = product(&[images.len(), shell.ms.len(), members.len()])?;
-                let mut blocks: [Option<Buffer<Complex64>>; 4] = [None, None, None, None];
+                let mut blocks: [Option<Buffer<Complex<R>>>; 4] = [None, None, None, None];
                 for derivative in derivatives {
                     let slot = derivative.map_or(0, |a| a + 1);
                     if slot > 3 {
                         return Err(invalid("a projection derivative axis is 0, 1 or 2"));
                     }
-                    blocks[slot] = Some(ctx.allocate::<Complex64>(size)?);
+                    blocks[slot] = Some(ctx.allocate::<Complex<R>>(size)?);
                 }
                 group.shells.push(ShellBlocks {
                     center: shell.center,
@@ -179,39 +180,47 @@ impl ProjectionTable {
                 near_shells.push(shell);
             }
             let mut columns =
-                ctx.allocate::<Complex64>(product(&[members.len(), CHUNK_POINTS])?)?;
-            let images: Vec<Vec<[f64; 3]>> =
-                group.shells.iter().map(|t| t.images.clone()).collect();
+                ctx.allocate::<Complex<R>>(product(&[members.len(), CHUNK_POINTS])?)?;
+            // The images as the kernel reads them, in `R`.
+            let images: Vec<Vec<[R; 3]>> = group
+                .shells
+                .iter()
+                .map(|t| t.images.iter().map(|v| v.map(R::constant)).collect())
+                .collect();
             // One chunk of the rule: its projector columns, then the block of every
             // `(shell, derivative)` in that order, each handed to `sink` with the shell's position
             // and the slot of the derivative. A chunk's blocks are the sum over its points alone.
             let sweep = |range: Range<usize>,
-                         columns: &mut Buffer<Complex64>,
-                         sink: &mut dyn FnMut(usize, usize, &[Complex64]) -> Result<()>|
+                         columns: &mut Buffer<Complex<R>>,
+                         sink: &mut dyn FnMut(usize, usize, &[Complex<R>]) -> Result<()>|
              -> Result<()> {
-                let points = sphere.points(range.clone());
-                let weights = sphere.weights(range.clone());
+                // The rule's points and weights are rounded once into `R` (at float64 they are
+                // the rule's own tables).
+                let rule_points = sphere.points(range.clone()).map(kernels::rounded::<R>);
+                let points = [&*rule_points[0], &*rule_points[1], &*rule_points[2]];
+                let weights = kernels::rounded::<R>(sphere.weights(range.clone()));
                 let n = weights.len();
                 let slice = &mut columns.as_mut_slice()[..members.len() * n];
                 for (row, &p) in slice.chunks_mut(n).zip(members) {
                     evaluate(ctx, &projectors[p], points, row)?;
-                    for (value, w) in row.iter_mut().zip(weights) {
-                        *value *= *w;
+                    for (value, w) in row.iter_mut().zip(weights.iter()) {
+                        *value = value.scale(*w);
                     }
                 }
                 for (s, (shell, images)) in near_shells.iter().zip(&images).enumerate() {
-                    let spline = shell.radial.spline(shell.l)?;
-                    let unit = vec![Complex64::new(1., 0.); images.len()];
+                    let tables = shell.radial.tables::<R>();
+                    let spline = tables.spline(shell.l)?;
+                    let unit = vec![Complex::new(R::ONE, R::ZERO); images.len()];
                     for derivative in derivatives {
                         let slot = derivative.map_or(0, |a| a + 1);
                         let block = kernels::bloch_project(
                             ctx,
                             &ShellImages {
                                 xyz: points,
-                                center: shell.center,
+                                center: shell.center.map(R::constant),
                                 images,
                                 phases: &unit,
-                                support: shell.radial.support(),
+                                support: tables.support(),
                                 spline: &spline,
                                 ms: &shell.ms,
                                 derivative: derivative.map_or(-1, |a| a as i32),
@@ -270,7 +279,7 @@ impl ProjectionTable {
                         .next()
                         .map_or(0, <[_]>::len);
                     let own_most = ranks.block(0..first).len();
-                    let word = std::mem::size_of::<f64>();
+                    let word = std::mem::size_of::<R>();
                     let staged = ranks
                         .hold(product(&[own_most + first, per_chunk])?)
                         .and_then(|held| match held {
@@ -309,7 +318,7 @@ impl ProjectionTable {
                                         for (x, y) in
                                             to.as_mut_slice().iter_mut().zip(chunk[at..].chunks(2))
                                         {
-                                            *x += Complex64::new(y[0], y[1]);
+                                            *x += Complex::new(y[0], y[1]);
                                         }
                                         at += 2 * to.as_slice().len();
                                     }
@@ -341,9 +350,9 @@ impl ProjectionTable {
         &self,
         k: [f64; 3],
         slot: usize,
-        weight: &dyn Fn(&Group, &ShellBlocks, [f64; 3]) -> f64,
-    ) -> Result<Matrix> {
-        let mut out = Matrix::zeros(self.functions, self.count);
+        weight: &dyn Fn(&Group<R>, &ShellBlocks<R>, [f64; 3]) -> f64,
+    ) -> Result<crate::gradient::Matrix<R>> {
+        let mut out = crate::gradient::Matrix::<R>::zeros(self.functions, self.count);
         for group in &self.groups {
             for shell in &group.shells {
                 let blocks = shell.blocks[slot]
@@ -358,8 +367,11 @@ impl ProjectionTable {
                     if w == 0. {
                         continue;
                     }
-                    let angle = -(k[0] * image[0] + k[1] * image[1] + k[2] * image[2]);
-                    let phase = Complex64::new(angle.cos(), angle.sin()) * w;
+                    // The wave vector and the image are rounded once; the angle, its cosine and
+                    // sine and the weighting are formed in `R`.
+                    let (kr, ir) = (k.map(R::constant), image.map(R::constant));
+                    let angle = -(kr[0] * ir[0] + kr[1] * ir[1] + kr[2] * ir[2]);
+                    let phase = Complex::new(angle.cos(), angle.sin()).scale(R::constant(w));
                     for (i, &local) in shell.local_rows.iter().enumerate() {
                         let mu = group.rows[local];
                         let block = &blocks[(r * shell.components + i) * members..][..members];
@@ -374,17 +386,17 @@ impl ProjectionTable {
     }
 
     /// `C_k` (`m x p`).
-    pub fn value(&self, k: [f64; 3]) -> Result<Matrix> {
+    pub fn value(&self, k: [f64; 3]) -> Result<crate::gradient::Matrix<R>> {
         self.sum(k, 0, &|_, _, _| 1.)
     }
 
     /// `G_a(k) = dC/dc_mu`, the derivative with respect to the center of the ROW function (the
     /// projector and its sphere fixed): minus the derivative blocks.
-    pub fn gradient(&self, k: [f64; 3]) -> Result<[Matrix; 3]> {
+    pub fn gradient(&self, k: [f64; 3]) -> Result<[crate::gradient::Matrix<R>; 3]> {
         let mut out = [
-            Matrix::zeros(0, 0),
-            Matrix::zeros(0, 0),
-            Matrix::zeros(0, 0),
+            crate::gradient::Matrix::<R>::zeros(0, 0),
+            crate::gradient::Matrix::<R>::zeros(0, 0),
+            crate::gradient::Matrix::<R>::zeros(0, 0),
         ];
         for (axis, to) in out.iter_mut().enumerate() {
             *to = -self.sum(k, axis + 1, &|_, _, _| 1.)?;
@@ -395,11 +407,15 @@ impl ProjectionTable {
     /// `sum_ab E_ab dC_ab` for each direction: the spheres rigid about their atoms, so that
     /// `d chi_mu(x_p) / d eps_ab = -Delta_b sum_T e^{ik.T} (d_a phi)(x_p - c_mu - T)` with
     /// `Delta = c_mu + T - R_A`.
-    pub fn strain(&self, k: [f64; 3], directions: &[Direction]) -> Result<Vec<Matrix>> {
+    pub fn strain(
+        &self,
+        k: [f64; 3],
+        directions: &[Direction],
+    ) -> Result<Vec<crate::gradient::Matrix<R>>> {
         directions
             .iter()
             .map(|e| {
-                let mut total = Matrix::zeros(self.functions, self.count);
+                let mut total = crate::gradient::Matrix::<R>::zeros(self.functions, self.count);
                 for a in 0..3 {
                     if e[a].iter().all(|x| *x == 0.) {
                         continue;
@@ -725,7 +741,7 @@ mod tests {
                     leave: leave.filter(|_| rank.rank() == 1),
                     held: RefCell::new(None),
                 };
-                let table = ProjectionTable::new_on(
+                let table = ProjectionTable::<f64>::new_on(
                     Ranks::on(&squeezed),
                     ctx,
                     &shells,

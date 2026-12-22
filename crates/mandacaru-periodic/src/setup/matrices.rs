@@ -14,7 +14,7 @@ use super::{
     basis_gradient::{short_range_cross_among, ShortRange},
     ions::LocalPotential,
     provider::Operators,
-    pulay::{kinetic_grid_samples, kinetic_self, Mesh},
+    pulay::{gram_of, kinetic_grid_samples, kinetic_self, Mesh},
     shells::{ArchiveRows, ComplexSamplesRows, DenseRows, Sampling, Shells},
     spheres::{self, Projector},
     spin_orbit,
@@ -22,6 +22,7 @@ use super::{
 use crate::{
     input::KPoint,
     ranks::{refuse_on_group, Features, Share},
+    real::PeriodicReal,
 };
 use mandacaru_math::{
     linalg::eigen,
@@ -30,11 +31,11 @@ use mandacaru_math::{
     Context, Result, SpatialGrid,
 };
 use nalgebra::{DMatrix, DVector, Matrix3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::collections::BTreeMap;
 
 /// Parameters for assembling the k-point matrices.
-pub struct MatrixAssembly<'a> {
+pub struct MatrixAssembly<'a, S: mandacaru_math::Real = f64> {
     pub grid: &'a SpatialGrid,
     pub shells: &'a Shells,
     pub projectors: &'a [Projector],
@@ -44,7 +45,8 @@ pub struct MatrixAssembly<'a> {
     pub kpoints_cart: &'a [[f64; 3]],
     pub kpoints_frac: &'a [[f64; 3]],
     pub weights: &'a [f64],
-    pub operators: &'a Operators,
+    /// The PAW operators in the scalar `S` the blocks are formed in (the setup's precision).
+    pub operators: &'a Operators<S>,
     pub spin_orbit_couplings:
         Option<&'a BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>>,
     /// The spin-orbit dataset projectors; distinct from scalar raw projectors.
@@ -58,17 +60,17 @@ pub struct MatrixAssembly<'a> {
 }
 
 /// Grid overlap of row-major orbital samples, without a conjugated grid copy.
-pub fn grid_overlap(
-    samples: &[Complex64],
+pub fn grid_overlap<R: PeriodicReal>(
+    samples: &[Complex<R>],
     functions: usize,
     points: usize,
-    dv: f64,
-) -> Result<DMatrix<Complex64>> {
+    dv: R,
+) -> Result<DMatrix<Complex<R>>> {
     if functions == 0
         || points == 0
         || samples.len() != product(&[functions, points])?
-        || !dv.is_finite()
-        || dv <= 0.
+        || !dv.is_finite_value()
+        || dv <= R::ZERO
     {
         return Err(mandacaru_math::Error::Invalid(
             "invalid orbital grid or volume element".into(),
@@ -77,15 +79,19 @@ pub fn grid_overlap(
     mandacaru_math::gemm::complex_gram(samples, points, functions, dv)
 }
 
-/// Grid overlap over [`ComplexSamples`], avoiding a full `Complex64` copy for `Float32` or
-/// archived orbital stacks.
-fn grid_overlap_samples(
+/// Grid overlap over [`ComplexSamples`], in the scalar `R` of the crystal: the stored rows when
+/// the stack is held in `R` (float32 through the product that may run on the device), tile by
+/// tile from an archive otherwise.
+fn grid_overlap_samples<R: PeriodicReal>(
     ctx: &Context,
     samples: &ComplexSamples,
     functions: usize,
     points: usize,
     dv: f64,
-) -> Result<DMatrix<Complex64>> {
+) -> Result<DMatrix<Complex<R>>>
+where
+    ComplexSamples: ComplexTiles<R>,
+{
     if functions == 0
         || points == 0
         || samples.len() != product(&[functions, points])?
@@ -96,59 +102,48 @@ fn grid_overlap_samples(
             "invalid orbital grid or volume element".into(),
         ));
     }
-    match samples {
-        ComplexSamples::Float64(buf) => {
-            mandacaru_math::gemm::complex_gram(buf.as_slice(), points, functions, dv)
-        }
-        ComplexSamples::Float32(buf) => mandacaru_math::gemm::complex_gram_f32(
-            ctx,
-            buf.as_slice(),
-            points,
-            functions,
-            dv as f32,
-        )
-        .map(|gram| gram.map(|v| Complex64::new(f64::from(v.re), f64::from(v.im)))),
-        ComplexSamples::ArchivedFloat64(_) | ComplexSamples::ArchivedFloat32(_) => {
-            let block = points.min(TILE);
-            let mut scratch = ctx.allocate::<Complex64>(ComplexTiles::<f64>::scratch_len(
-                samples, functions, block,
-            ))?;
-            let mut out = DMatrix::<Complex64>::zeros(functions, functions);
-            for start in (0..points).step_by(block) {
-                let count = block.min(points - start);
-                let tile = samples.tile(functions, points, start, count, scratch.as_mut_slice())?;
-                for i in 0..functions {
-                    let row_i = tile.row(i);
-                    for j in i..functions {
-                        let row_j = tile.row(j);
-                        let mut sum = Complex64::new(0., 0.);
-                        for (&a, &b) in row_i.iter().zip(row_j) {
-                            sum += a.conj() * b;
-                        }
-                        out[(i, j)] += sum * dv;
-                    }
+    let dv = R::constant(dv);
+    if let Some(values) = R::resident(samples) {
+        return gram_of(ctx, values, points, functions, dv);
+    }
+    let block = points.min(TILE);
+    let mut scratch = ctx.allocate::<Complex<R>>(
+        <ComplexSamples as ComplexTiles<R>>::scratch_len(samples, functions, block),
+    )?;
+    let mut out = DMatrix::<Complex<R>>::zeros(functions, functions);
+    for start in (0..points).step_by(block) {
+        let count = block.min(points - start);
+        let tile = samples.tile(functions, points, start, count, scratch.as_mut_slice())?;
+        for i in 0..functions {
+            let row_i = tile.row(i);
+            for j in i..functions {
+                let row_j = tile.row(j);
+                let mut sum = Complex::new(R::ZERO, R::ZERO);
+                for (&a, &b) in row_i.iter().zip(row_j) {
+                    sum += a.conj() * b;
                 }
+                out[(i, j)] += sum * dv;
             }
-            for i in 0..functions {
-                for j in (i + 1)..functions {
-                    out[(j, i)] = out[(i, j)].conj();
-                }
-            }
-            Ok(out)
         }
     }
+    for i in 0..functions {
+        for j in (i + 1)..functions {
+            out[(j, i)] = out[(i, j)].conj();
+        }
+    }
+    Ok(out)
 }
 
 /// Compute `C Q C^H` and `C D C^H`. The accessors permit both real and
 /// complex, row- or column-major operators without duplicating their storage.
-pub fn projector_products(
+pub fn projector_products<R: PeriodicReal>(
     ctx: &Context,
     m: usize,
     p: usize,
-    c: impl Fn(usize, usize) -> Complex64,
-    q: impl Fn(usize, usize) -> Complex64,
-    d: impl Fn(usize, usize) -> Complex64,
-) -> Result<(DMatrix<Complex64>, DMatrix<Complex64>)> {
+    c: impl Fn(usize, usize) -> Complex<R>,
+    q: impl Fn(usize, usize) -> Complex<R>,
+    d: impl Fn(usize, usize) -> Complex<R>,
+) -> Result<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)> {
     product(&[m, m])?;
     // PAW operators are normally block diagonal. Find each row's occupied
     // interval once so every orbital avoids scanning the zero-filled tails.
@@ -160,10 +155,10 @@ pub fn projector_products(
         let (mut first, mut end) = (p, 0);
         for j in 0..p {
             let (qkj, dkj) = (q(k, j), d(k, j));
-            if !qkj.re.is_finite()
-                || !qkj.im.is_finite()
-                || !dkj.re.is_finite()
-                || !dkj.im.is_finite()
+            if !qkj.re.is_finite_value()
+                || !qkj.im.is_finite_value()
+                || !dkj.re.is_finite_value()
+                || !dkj.im.is_finite_value()
             {
                 return Err(mandacaru_math::Error::Invalid(
                     "PAW projector operators must be finite".into(),
@@ -172,7 +167,7 @@ pub fn projector_products(
             if !tiled && j <= k && (qkj != q(j, k).conj() || dkj != d(j, k).conj()) {
                 hermitian = false;
             }
-            if qkj != Complex64::new(0., 0.) || dkj != Complex64::new(0., 0.) {
+            if qkj != Complex::new(R::ZERO, R::ZERO) || dkj != Complex::new(R::ZERO, R::ZERO) {
                 first = first.min(j);
                 end = j + 1;
             }
@@ -184,45 +179,45 @@ pub fn projector_products(
         for i in 0..m {
             for k in 0..p {
                 let value = c(i, k);
-                if !value.re.is_finite() || !value.im.is_finite() {
+                if !value.re.is_finite_value() || !value.im.is_finite_value() {
                     return Err(mandacaru_math::Error::Invalid(
                         "PAW projections must be finite".into(),
                     ));
                 }
             }
         }
-        let mut scratch = TiledScratch::new(ctx, m, p)?;
+        let mut scratch = TiledScratch::<R>::new(ctx, m, p)?;
         let overlap = tiled_projector_product(m, p, &c, &q, ranges.as_slice(), &mut scratch)?;
         let ionic = tiled_projector_product(m, p, &c, &d, ranges.as_slice(), &mut scratch)?;
         return Ok((overlap, ionic));
     }
     let mut overlap = DMatrix::zeros(m, m);
     let mut ionic = DMatrix::zeros(m, m);
-    let mut work = ctx.allocate::<Complex64>(product(&[2, p])?)?;
+    let mut work = ctx.allocate::<Complex<R>>(product(&[2, p])?)?;
     let (qrow, drow) = work.as_mut_slice().split_at_mut(p);
     for i in 0..m {
-        qrow.fill(Complex64::new(0., 0.));
-        drow.fill(Complex64::new(0., 0.));
+        qrow.fill(Complex::new(R::ZERO, R::ZERO));
+        drow.fill(Complex::new(R::ZERO, R::ZERO));
         for k in 0..p {
             let value = c(i, k);
-            if !value.re.is_finite() || !value.im.is_finite() {
+            if !value.re.is_finite_value() || !value.im.is_finite_value() {
                 return Err(mandacaru_math::Error::Invalid(
                     "PAW projections must be finite".into(),
                 ));
             }
             for j in ranges.as_slice()[2 * k]..ranges.as_slice()[2 * k + 1] {
                 let (qkj, dkj) = (q(k, j), d(k, j));
-                if qkj != Complex64::new(0., 0.) {
+                if qkj != Complex::new(R::ZERO, R::ZERO) {
                     qrow[j] += value * qkj;
                 }
-                if dkj != Complex64::new(0., 0.) {
+                if dkj != Complex::new(R::ZERO, R::ZERO) {
                     drow[j] += value * dkj;
                 }
             }
         }
         for j in (if hermitian { i } else { 0 })..m {
-            let mut sq = Complex64::new(0., 0.);
-            let mut sd = Complex64::new(0., 0.);
+            let mut sq = Complex::new(R::ZERO, R::ZERO);
+            let mut sd = Complex::new(R::ZERO, R::ZERO);
             for k in 0..p {
                 let right = c(j, k).conj();
                 sq += qrow[k] * right;
@@ -239,47 +234,47 @@ pub fn projector_products(
     Ok((overlap, ionic))
 }
 
-struct TiledScratch {
+struct TiledScratch<R> {
     tile: usize,
-    transformed: mandacaru_math::Buffer<f64>,
-    right: mandacaru_math::Buffer<f64>,
-    result: mandacaru_math::Buffer<f64>,
+    transformed: mandacaru_math::Buffer<R>,
+    right: mandacaru_math::Buffer<R>,
+    result: mandacaru_math::Buffer<R>,
 }
-impl TiledScratch {
+impl<R: PeriodicReal> TiledScratch<R> {
     fn new(ctx: &Context, m: usize, p: usize) -> Result<Self> {
         let tile = (m / 2).clamp(1, 32);
         Ok(Self {
             tile,
-            transformed: ctx.allocate::<f64>(product(&[2, m, p])?)?,
-            right: ctx.allocate::<f64>(product(&[2, p, tile])?)?,
-            result: ctx.allocate::<f64>(product(&[2, m, tile])?)?,
+            transformed: ctx.allocate::<R>(product(&[2, m, p])?)?,
+            right: ctx.allocate::<R>(product(&[2, p, tile])?)?,
+            result: ctx.allocate::<R>(product(&[2, m, tile])?)?,
         })
     }
 }
 
 /// Tiled real GEMMs for a complex product. Only one transformed projection
 /// and a bounded block of conjugate projections are held at a time.
-fn tiled_projector_product(
+fn tiled_projector_product<R: PeriodicReal>(
     m: usize,
     p: usize,
-    c: &impl Fn(usize, usize) -> Complex64,
-    op: &impl Fn(usize, usize) -> Complex64,
+    c: &impl Fn(usize, usize) -> Complex<R>,
+    op: &impl Fn(usize, usize) -> Complex<R>,
     ranges: &[usize],
-    scratch: &mut TiledScratch,
-) -> Result<DMatrix<Complex64>> {
+    scratch: &mut TiledScratch<R>,
+) -> Result<DMatrix<Complex<R>>> {
     use mandacaru_math::{gemm::multiply, gemm::MatrixMut, gemm::MatrixRef};
     let tile = scratch.tile;
     let mp = product(&[m, p])?;
     let pt = product(&[p, tile])?;
     let mt = product(&[m, tile])?;
-    scratch.transformed.as_mut_slice().fill(0.);
+    scratch.transformed.as_mut_slice().fill(R::ZERO);
     let (ar, ai) = scratch.transformed.as_mut_slice().split_at_mut(mp);
     for i in 0..m {
         for k in 0..p {
             let value = c(i, k);
             for j in ranges[2 * k]..ranges[2 * k + 1] {
                 let coefficient = op(k, j);
-                if coefficient != Complex64::new(0., 0.) {
+                if coefficient != Complex::new(R::ZERO, R::ZERO) {
                     let z = value * coefficient;
                     ar[i + j * m] += z.re;
                     ai[i + j * m] += z.im;
@@ -320,8 +315,8 @@ fn tiled_projector_product(
                 columns: count,
                 leading: m,
             },
-            1.,
-            0.,
+            R::ONE,
+            R::ZERO,
         )?;
         multiply(
             a(ai),
@@ -332,8 +327,8 @@ fn tiled_projector_product(
                 columns: count,
                 leading: m,
             },
-            1.,
-            1.,
+            R::ONE,
+            R::ONE,
         )?;
         multiply(
             a(ai),
@@ -344,8 +339,8 @@ fn tiled_projector_product(
                 columns: count,
                 leading: m,
             },
-            1.,
-            0.,
+            R::ONE,
+            R::ZERO,
         )?;
         multiply(
             a(ar),
@@ -356,12 +351,12 @@ fn tiled_projector_product(
                 columns: count,
                 leading: m,
             },
-            -1.,
-            1.,
+            -R::ONE,
+            R::ONE,
         )?;
         for j in 0..count {
             for i in 0..m {
-                result[(i, first + j)] = Complex64::new(rr[i + j * m], ri[i + j * m]);
+                result[(i, first + j)] = Complex::new(rr[i + j * m], ri[i + j * m]);
             }
         }
     }
@@ -413,19 +408,33 @@ pub fn assemble_paw_matrices(
 }
 
 /// Compute all k-point matrices and package them as [`KPoint`]s for [`crate::Crystal`].
-pub fn kpoint_matrices(ctx: &Context, assembly: &MatrixAssembly<'_>) -> Result<Vec<KPoint>> {
-    kpoint_matrices_for(ctx, assembly, &Share::whole(assembly.kpoints_cart.len()))
+pub fn kpoint_matrices<R: PeriodicReal>(
+    ctx: &Context,
+    assembly: &MatrixAssembly<'_, R>,
+) -> Result<Vec<KPoint<R>>>
+where
+    ComplexSamples: ComplexTiles<R>,
+{
+    kpoint_matrices_for::<R>(ctx, assembly, &Share::whole(assembly.kpoints_cart.len()))
 }
 
 /// [`kpoint_matrices`] of the points `share` owns: the other points are placeholders that keep
 /// their label and weight (`KPoint::elsewhere`). A point's matrices are the ones the whole list
 /// gives, bit for bit: every quadrature that depends on how many points are formed at once is
 /// chunked by the count of the whole list.
-pub(crate) fn kpoint_matrices_for(
+pub(crate) fn kpoint_matrices_for<R: PeriodicReal>(
     ctx: &Context,
-    assembly: &MatrixAssembly<'_>,
+    assembly: &MatrixAssembly<'_, R>,
     share: &Share,
-) -> Result<Vec<KPoint>> {
+) -> Result<Vec<KPoint<R>>>
+where
+    ComplexSamples: ComplexTiles<R>,
+{
+    if assembly.precision != R::PRECISION {
+        return Err(mandacaru_math::Error::Invalid(
+            "the k-point matrices are formed in the scalar of the setup's precision".into(),
+        ));
+    }
     let nk = assembly.kpoints_cart.len();
     // The whole list may be empty (the formation of no point is no error); a share of a group
     // owns at least one point.
@@ -455,7 +464,7 @@ pub(crate) fn kpoint_matrices_for(
     let spin_orbit_stage = ctx.stage("spin-orbit matrices");
     let so_buffer = if let Some(couplings) = assembly.spin_orbit_couplings {
         if !couplings.is_empty() {
-            Some(spin_orbit::matrices(
+            Some(spin_orbit::matrices::<R>(
                 ctx,
                 assembly.shells,
                 assembly.lattice,
@@ -478,7 +487,7 @@ pub(crate) fn kpoint_matrices_for(
 
     // Evaluate augmentation projections C once across all k-points: (nk, m, p)
     let projections_stage = ctx.stage("projector projections");
-    let all_c_buf = spheres::projections(
+    let all_c_buf = spheres::projections::<R>(
         ctx,
         assembly.shells,
         assembly.lattice,
@@ -487,21 +496,21 @@ pub(crate) fn kpoint_matrices_for(
     )?;
     let dual_c_buf = assembly
         .dual_projectors
-        .map(|dual| spheres::projections(ctx, assembly.shells, assembly.lattice, held, dual))
+        .map(|dual| spheres::projections::<R>(ctx, assembly.shells, assembly.lattice, held, dual))
         .transpose()?;
     drop(projections_stage);
 
     // Evaluate short-range local potential matrix V_sr once across the held k-points.
     let short_range_stage = ctx.stage("short-range matrices");
-    let mut all_v_sr = ctx.allocate::<Complex64>(product(&[owned.len(), m, m])?)?;
-    all_v_sr.as_mut_slice().fill(Complex64::new(0., 0.));
+    let mut all_v_sr = ctx.allocate::<Complex<R>>(product(&[owned.len(), m, m])?)?;
+    all_v_sr.as_mut_slice().fill(Complex::new(R::ZERO, R::ZERO));
     for (a_idx, pot) in assembly.potentials.iter().enumerate() {
         let sr = ShortRange {
             center: assembly.centers[a_idx],
             potential: pot,
             sigma: assembly.sigma,
         };
-        let cross = short_range_cross_among(
+        let cross = short_range_cross_among::<R>(
             ctx,
             assembly.lattice,
             (held, nk),
@@ -521,10 +530,10 @@ pub(crate) fn kpoint_matrices_for(
     let all_v_sr_slice = all_v_sr.as_slice();
     let so_slice = so_buffer.as_ref().map(|b| b.as_slice());
 
-    let build_kpoint = |k_idx: usize| -> Result<KPoint> {
+    let build_kpoint = |k_idx: usize| -> Result<KPoint<R>> {
         let k = assembly.kpoints_cart[k_idx];
         let frac = assembly.kpoints_frac[k_idx];
-        let weight = assembly.weights[k_idx];
+        let weight = R::constant(assembly.weights[k_idx]);
 
         // 1. Evaluate Bloch sums psi on the grid, streaming directly into the target precision
         // (or archive) so `Float32` never materializes a full `(m, n_points)` `Complex64` buffer.
@@ -533,11 +542,7 @@ pub(crate) fn kpoint_matrices_for(
             region: mesh.region(),
             kpoints: &[k],
         };
-        let elem_bytes = if assembly.precision == Precision::Float32 {
-            8
-        } else {
-            16
-        };
+        let elem_bytes = std::mem::size_of::<Complex<R>>();
         let sample_bytes = product(&[m, n_points, elem_bytes])?;
         let offload = ctx.offloads(sample_bytes);
         let c_stride = m * p;
@@ -545,24 +550,23 @@ pub(crate) fn kpoint_matrices_for(
         let c_slice = &all_c[held_idx * c_stride..(held_idx + 1) * c_stride];
         let c_mat = DMatrix::from_row_slice(m, p, c_slice);
 
-        let (mut s_mat, mut t_mat, psi_samples) = if assembly.precision == Precision::Float64
-            && !offload
+        let (mut s_mat, mut t_mat, psi_samples) = if R::PRECISION == Precision::Float64 && !offload
         {
-            let mut psi_buf = ctx.allocate::<Complex64>(product(&[m, n_points])?)?;
-            assembly.shells.values(
+            let mut psi_buf = ctx.allocate::<Complex<R>>(product(&[m, n_points])?)?;
+            assembly.shells.values::<R>(
                 ctx,
                 &sampling,
                 points_slice,
                 &mut DenseRows::new(psi_buf.as_mut_slice(), m, n_points),
             )?;
             let psi_slice = psi_buf.as_slice();
-            let s_mat = grid_overlap(psi_slice, m, n_points, d_v)?;
-            let t_mat = kinetic_self(ctx, assembly.grid, &mesh, k, psi_slice, m)?;
-            (s_mat, t_mat, ComplexSamples::Float64(psi_buf))
+            let s_mat = grid_overlap(psi_slice, m, n_points, R::constant(d_v))?;
+            let t_mat = kinetic_self::<R>(ctx, assembly.grid, &mesh, k, psi_slice, m)?;
+            (s_mat, t_mat, R::stored(psi_buf))
         } else {
             let psi_samples = if offload {
                 let writer = ComplexSamples::archive_writer(ctx, assembly.precision, m, n_points)?;
-                assembly.shells.values(
+                assembly.shells.values::<R>(
                     ctx,
                     &sampling,
                     points_slice,
@@ -572,7 +576,7 @@ pub(crate) fn kpoint_matrices_for(
             } else {
                 let mut buf =
                     ComplexSamples::zeros(ctx, assembly.precision, product(&[m, n_points])?)?;
-                assembly.shells.values(
+                assembly.shells.values::<R>(
                     ctx,
                     &sampling,
                     points_slice,
@@ -580,13 +584,13 @@ pub(crate) fn kpoint_matrices_for(
                 )?;
                 buf
             };
-            let s_mat = grid_overlap_samples(ctx, &psi_samples, m, n_points, d_v)?;
-            let t_mat = kinetic_grid_samples(ctx, assembly.grid, k, &psi_samples, m)?;
+            let s_mat = grid_overlap_samples::<R>(ctx, &psi_samples, m, n_points, d_v)?;
+            let t_mat = kinetic_grid_samples::<R>(ctx, assembly.grid, k, &psi_samples, m)?;
             (s_mat, t_mat, psi_samples)
         };
 
         // Add PAW augmentation overlap correction: C @ q_overlap @ C^H
-        let (augmentation, h_ion) = projector_products(
+        let (augmentation, h_ion) = projector_products::<R>(
             ctx,
             m,
             p,
@@ -597,11 +601,11 @@ pub(crate) fn kpoint_matrices_for(
         s_mat += augmentation;
 
         // Symmetrize / Hermitianize S = 0.5 * (S + S^H)
-        s_mat = (&s_mat + s_mat.adjoint()) * Complex64::new(0.5, 0.);
+        s_mat = (&s_mat + s_mat.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
 
         // Lowdin orthonormalization matrix S^{-1/2}
         let (eigenvalues, eigenvectors) = eigen(s_mat.clone())?;
-        if eigenvalues.iter().any(|&e| e <= 1e-10) {
+        if eigenvalues.iter().any(|&e| e <= R::constant(1e-10)) {
             return Err(mandacaru_math::Error::Invalid(
                 "periodic overlap is singular or indefinite".into(),
             ));
@@ -610,12 +614,12 @@ pub(crate) fn kpoint_matrices_for(
             m,
             eigenvalues
                 .iter()
-                .map(|&e| Complex64::new(1.0 / e.sqrt(), 0.0)),
+                .map(|&e| Complex::new(R::ONE / e.sqrt(), R::ZERO)),
         ));
         let lowdin = &eigenvectors * inv_sqrt_diag * eigenvectors.adjoint();
 
         // 4. Kinetic matrix T
-        t_mat = (&t_mat + t_mat.adjoint()) * Complex64::new(0.5, 0.);
+        t_mat = (&t_mat + t_mat.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
 
         // 5. Short-range local potential matrix V_sr summed over atoms
         let v_stride = m * m;
@@ -625,7 +629,7 @@ pub(crate) fn kpoint_matrices_for(
         // 6. Nonlocal ionic term C @ D_ion @ C^H
         // Total fixed Hamiltonian: fixed = T + V_sr + C @ D_ion @ C^H
         let mut fixed = t_mat + v_sr + h_ion;
-        fixed = (&fixed + fixed.adjoint()) * Complex64::new(0.5, 0.);
+        fixed = (&fixed + fixed.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
 
         // 7. Spin-orbit matrix if present
         let spin_orbit = if let Some(all_so) = so_slice {
@@ -644,7 +648,11 @@ pub(crate) fn kpoint_matrices_for(
             overlap: s_mat,
             fixed,
             dual_projections: dual_c_buf.as_ref().map(|dual| {
-                DMatrix::from_row_slice(m, p, &dual.as_slice()[held_idx * c_stride..(held_idx + 1) * c_stride])
+                DMatrix::from_row_slice(
+                    m,
+                    p,
+                    &dual.as_slice()[held_idx * c_stride..(held_idx + 1) * c_stride],
+                )
             }),
             projections: c_mat,
             lowdin,
@@ -665,11 +673,7 @@ pub(crate) fn kpoint_matrices_for(
             mandacaru_math::Level::Threads
         };
         let lane_count = if level == mandacaru_math::Level::Kpts {
-            let elem_bytes = if assembly.precision == Precision::Float32 {
-                8
-            } else {
-                16
-            };
+            let elem_bytes = std::mem::size_of::<Complex<R>>();
             let per_lane = product(&[m.saturating_mul(2).max(1), n_points, elem_bytes])?;
             ctx.fit_lanes(level, ctx.lanes(level, held_count), per_lane)?
         } else {

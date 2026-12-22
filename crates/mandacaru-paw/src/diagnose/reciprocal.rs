@@ -159,6 +159,6 @@ pub fn reciprocal_report(
     tolerances: &[f64],
     options: &TableOptions,
 ) -> Result<Report> {
-    let species = Species::from_dataset(ctx, record, raw, true)?;
+    let species = Species::from_dataset(ctx, record, raw)?;
     species_report(ctx, &species, spacings, tolerances, options)
 }

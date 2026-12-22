@@ -2,7 +2,13 @@
 //! time-to-frequency transforms of its trace: the request is copied in, Python is detached for
 //! the run, and owned arrays come back. No numerics here; `mandacaru_molecular::realtime`
 //! and `mandacaru_models::time_spectrum` compute every value (atomic units).
-use super::{array, error, molecular::PyMeanField, periodic::PyPeriodicResult, Array};
+use super::{
+    array, error,
+    molecular::{Held, PyMeanField},
+    periodic::PyPeriodicResult,
+    periodic_held::with_solved,
+    Array,
+};
 use mandacaru_math::{propagator::Scheme, Context};
 use mandacaru_models::{
     realtime::Gauge, realtime::Kick, realtime::Request, time_spectrum as spectra,
@@ -94,9 +100,9 @@ pub fn molecular_real_time<'py>(
     // A float32 molecule's reference (collinear or spinor) propagates in float32, on the float32
     // integrals its SCF ran on; a float64 one as it is.
     let runs = py
-        .detach(|| match &mean_field.narrow {
-            Some((integrals, reference)) => runs_of(integrals, reference, &request, single),
-            None => runs_of(&mean_field.integrals, &mean_field.inner, &request, single),
+        .detach(|| match &mean_field.held {
+            Held::Float32(integrals, reference) => runs_of(integrals, reference, &request, single),
+            Held::Float64(integrals, reference) => runs_of(integrals, reference, &request, single),
         })
         .map_err(error)?;
     let runs = runs.as_slice();
@@ -170,7 +176,10 @@ pub fn molecular_real_time<'py>(
         "corrector_iterations",
         runs.iter().map(|r| r.corrector_iterations).max(),
     )?;
-    out.set_item("functional", mean_field.inner.functional.clone())?;
+    out.set_item(
+        "functional",
+        crate::molecular::with_held!(&mean_field.held, (R, integrals, state) => state.functional.clone()),
+    )?;
     out.set_item("propagator", request.scheme.name())?;
     out.set_item("kick", request.kick.name())?;
     out.set_item("gauge", request.gauge.name())?;
@@ -246,16 +255,18 @@ fn directions(direction: &Bound<'_, PyAny>) -> PyResult<Option<[f64; 3]>> {
 /// the three. Also `ground_energy_ha`, `kick_energy_ha`, `energy_drift`, `width_ha`,
 /// `largest_width_ha`, `step_width`, `step_width_bound`, `aliased_weight`, `builds`,
 /// `corrector_iterations`, `electrons`, `diamagnetic` and `deficit` (one entry per run),
-/// `diamagnetic_source` (`"band sum"` or `"static field"`: DFT+U and meta-GGAs with the
-/// adiabatic or Hartree kernel, by self-consistency at a fixed field), `momentum_residual`,
+/// `diamagnetic_source` (`"band sum"` or `"static field"`: DFT+U, a PAW-LCAO crystal with the
+/// exact sphere terms and meta-GGAs with the adiabatic or Hartree kernel, by self-consistency
+/// at a fixed field), `momentum_residual`,
 /// `volume_bohr3`,
 /// `mesh`, `kpoints`, `initial_density_change`, and the request. A hybrid crystal, a meta-GGA
 /// with `kernel="hartree"` or `formulation="moved"`, a metal, a charged cell and a snapshot
 /// without a setup raise `NotImplementedError`. DFT+U is not refused, with any kernel or
-/// formulation. The mesh is reduced for a spinor crystal, for `formulation="moved"`, for DFT+U and
-/// for a meta-GGA, in every combination the refusals above leave (a meta-GGA with `"moved"` or
-/// with `kernel="hartree"` never runs, so it is never reduced); it stays whole, with the reason in
-/// `symmetry`, only when the SCF used no symmetry or `kpts` is not the SCF's mesh, and the
+/// formulation. The mesh is reduced for a spinor crystal and for `formulation="moved"`, in every
+/// combination the refusals above leave; it stays whole, with the reason in `symmetry`, when the
+/// SCF used no symmetry, `kpts` is not the SCF's mesh, or the crystal is DFT+U, has the exact sphere
+/// terms of a PAW-LCAO dataset (their projected matrices are not rotated) or is a meta-GGA
+/// (its momentum is not gated on a reduced mesh); the
 /// diamagnetic band sum is taken on the same points. A `"hartree"` run is the linear response of the
 /// functional the SCF minimizes (the on-site remainder of the PAW pair densities absent), which
 /// `get_dielectric_function(kernel="hartree")` agrees with only without that remainder; a
@@ -302,15 +313,15 @@ pub fn crystal_real_time<'py>(
     request.max_energy_drift = max_energy_drift;
     request.mesh = kpts;
     request.formulation = crystal::Formulation::parse(formulation).map_err(error)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let runs = py
         .detach(|| {
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             match single {
                 Some(_) => Ok(vec![crystal::propagate(&sampler, &request)?]),
                 None => crystal::propagate_axes(&sampler, &request),
             }
-        })
+        })})
         .map_err(error)?;
     let runs = runs.as_slice();
     let run = &runs[0];
@@ -432,7 +443,7 @@ pub fn crystal_real_time<'py>(
         runs.iter().map(|r| r.static_current).collect::<Vec<_>>(),
     )?;
     out.set_item("transfer_defect", worst(&|r| r.transfer_defect))?;
-    out.set_item("functional", periodic.functional.clone())?;
+    out.set_item("functional", result.functional_name().clone())?;
     out.set_item("propagator", request.scheme.name())?;
     out.set_item("kernel", request.kernel.name())?;
     out.set_item("kick", "density")?;
@@ -601,7 +612,6 @@ pub fn crystal_dielectric_function<'py>(
         request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
     }
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let started = std::time::Instant::now();
     let out = py
         .detach(|| {
@@ -609,12 +619,13 @@ pub fn crystal_dielectric_function<'py>(
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             // `bands=None`: the smallest window holding every transition up to the highest
             // requested energy and the independent-particle `eps(0)` to `STATIC_TOLERANCE`.
             optics::dielectric_in_default_window(&sampler, &mesh, &request)
-        })
+        })})
         .map_err(error)?;
     let along = out.along(direction).map_err(error)?;
     let n = out.frequencies.len();
@@ -680,7 +691,7 @@ pub fn crystal_dielectric_function<'py>(
     dict.set_item("vectors", out.vectors)?;
     dict.set_item("electrons", out.electrons)?;
     dict.set_item("momentum_residual", out.residual)?;
-    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("functional", result.functional_name().clone())?;
     let unit = if atomic_units { "Ha" } else { "eV" };
     dict.set_item("energy_unit", unit)?;
     let wavenumber = if atomic_units { "bohr" } else { "angstrom" };
@@ -689,7 +700,7 @@ pub fn crystal_dielectric_function<'py>(
         ("kernel".into(), out.kernel.name().into()),
         (
             "reference".into(),
-            format!("kohn-sham {}", periodic.functional),
+            format!("kohn-sham {}", result.functional_name()),
         ),
         (
             "mesh".into(),
@@ -786,17 +797,17 @@ pub fn crystal_eels_spectrum<'py>(
     request.long_range_alpha = long_range_alpha;
 
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let out = py
         .detach(|| {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             eels::eels_spectrum(&sampler, &mesh, &request)
-        })
+        })})
         .map_err(error)?;
 
     let n = out.energies.len();
@@ -965,7 +976,6 @@ pub fn crystal_excitations<'py>(
         request.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
     }
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let started = std::time::Instant::now();
     let (op, excitons, summary, txt) = py
         .detach(|| {
@@ -975,7 +985,10 @@ pub fn crystal_excitations<'py>(
             };
             // The operator and its roots are solved in the scalar of the crystal's precision;
             // their report leaves it here, once.
-            mandacaru_periodic::with_sampler!(periodic, state, &setup, |sampler| {
+            {
+ with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+ {
                 let op = bse::operator(&sampler, &MeshIndex::new(size, [0.; 3])?, &request)?;
                 let excitons = op.lowest(num_states, tolerance, max_iterations)?;
                 let summary = op.analyze(&excitons);
@@ -986,7 +999,8 @@ pub fn crystal_excitations<'py>(
                     summary,
                     txt,
                 ))
-            })
+            }
+ })}
         })
         .map_err(error)?;
     let roots = excitons.energies.len();
@@ -1026,7 +1040,7 @@ pub fn crystal_excitations<'py>(
         "cutoff",
         to_user(&[op.cutoff], Quantity::Wavenumber, atomic_units, 1).map_err(error)?[0],
     )?;
-    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("functional", result.functional_name().clone())?;
     dict.set_item("symmetry", op.symmetry)?;
     dict.set_item("ibz_qpoints", op.ibz_qpoints)?;
     dict.set_item("wall_time_s", op.wall_time_s)?;
@@ -1047,7 +1061,7 @@ pub fn crystal_excitations<'py>(
         ("spin".into(), spin.name().into()),
         (
             "reference".into(),
-            format!("kohn-sham {}", periodic.functional),
+            format!("kohn-sham {}", result.functional_name()),
         ),
         (
             "mesh".into(),
@@ -1120,7 +1134,6 @@ pub fn crystal_shg<'py>(
     request.scissor = energy(scissor);
     request.reduce = symmetry;
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let started = std::time::Instant::now();
     let out = py
         .detach(|| {
@@ -1128,10 +1141,11 @@ pub fn crystal_shg<'py>(
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             nlo::shg(&sampler, &mesh, &request)
-        })
+        })})
         .map_err(error)?;
 
     let n = out.frequencies.len();
@@ -1200,7 +1214,7 @@ pub fn crystal_shg<'py>(
     let record: Vec<(String, String)> = vec![
         (
             "reference".into(),
-            format!("kohn-sham {}", periodic.functional),
+            format!("kohn-sham {}", result.functional_name()),
         ),
         (
             "mesh".into(),
@@ -1286,17 +1300,17 @@ pub fn crystal_g0w0<'py>(
         .map_err(error)?;
 
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let out = py
         .detach(|| {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             gw::g0w0(&sampler, &mesh, &request)
-        })
+        })})
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1346,7 +1360,7 @@ pub fn crystal_g0w0<'py>(
     dict.set_item("ibz_qpoints", out.ibz_qpoints)?;
     dict.set_item("full_kpoints", out.full_kpoints)?;
     dict.set_item("wall_time_s", out.wall_time_s)?;
-    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("functional", result.functional_name().clone())?;
     dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
     let gap = |v: f64| {
         format!(
@@ -1357,7 +1371,7 @@ pub fn crystal_g0w0<'py>(
     let record: Vec<(String, String)> = vec![
         (
             "reference".into(),
-            format!("kohn-sham {}", periodic.functional),
+            format!("kohn-sham {}", result.functional_name()),
         ),
         (
             "symmetry".into(),
@@ -1413,7 +1427,6 @@ pub fn crystal_gw_bands<'py>(
     use mandacaru_periodic::{bloch_mesh::MeshIndex, gw};
 
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let gw_stub = stub_gw_result(
         qp_eigenvalues
             .iter()
@@ -1430,10 +1443,11 @@ pub fn crystal_gw_bands<'py>(
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             gw::bands::gw_band_structure(&sampler, &mesh, &gw_stub, &k_points_frac)
-        })
+        })})
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1492,7 +1506,6 @@ pub fn crystal_gw_dos<'py>(
         .collect();
     let width_ha = from_user(width, Quantity::Energy, atomic_units);
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let gw_stub = stub_gw_result(
         qp_eigenvalues
             .iter()
@@ -1506,10 +1519,11 @@ pub fn crystal_gw_dos<'py>(
     let out = py
         .detach(|| {
             let size = crystal::scf_mesh(&setup)?;
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             gw::bands::gw_dos(&sampler, &mesh, &gw_stub, &energies_ha, width_ha)
-        })
+        })})
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1587,17 +1601,17 @@ pub fn crystal_xas<'py>(
     };
 
     let setup = result.resolve_setup(py)?;
-    let (state, periodic) = (&*result.inner, &*result.crystal);
     let out = py
         .detach(|| {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
-            let sampler = Sampler::new(periodic, state, &setup)?;
+            with_solved!(&result.inner, (R, periodic, state) => {
+let sampler = Sampler::new(&**periodic, &**state, &setup)?;
             let mesh = MeshIndex::new(size, [0.; 3])?;
             xas::xas(&sampler, &mesh, &req)
-        })
+        })})
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1631,7 +1645,7 @@ pub fn crystal_xas<'py>(
     )?;
     dict.set_item("transitions", out.transitions.len())?;
     dict.set_item("warnings", out.warnings.clone())?;
-    dict.set_item("functional", periodic.functional.clone())?;
+    dict.set_item("functional", result.functional_name().clone())?;
     dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
     let energy_text = |v: f64| {
         format!(
@@ -1642,7 +1656,7 @@ pub fn crystal_xas<'py>(
     let mut record: Vec<(String, String)> = vec![
         (
             "reference".into(),
-            format!("kohn-sham {}", periodic.functional),
+            format!("kohn-sham {}", result.functional_name()),
         ),
         (
             "absorbing_atom".into(),

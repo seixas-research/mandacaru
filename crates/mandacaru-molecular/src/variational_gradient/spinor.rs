@@ -25,14 +25,19 @@
 //! state "frozen determinant times active state" embedded in the whole spinor space.
 use super::forms::{model_forms, FormSet};
 use super::{cphf, FixedDensities, VariationalDensities};
+use crate::real::MolecularReal;
 use crate::{
-    frame::DEGENERACY_TOLERANCE, invalid, transform::Model, MeanField, MolecularIntegrals,
+    frame::degeneracy_tolerance, invalid, transform::Model, MeanField, MolecularIntegrals,
 };
 use mandacaru_math::Result;
-use mandacaru_math::C64;
 use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
+
+fn cabs<R: MolecularReal>(c: Complex<R>) -> R {
+    c.re.hyp(c.im)
+}
 
 /// The generalized-Fock element between two degenerate spinors of a group the frame does not fix
 /// (more than two spinors, or a pair the spin axis does not resolve) above which the state is not
@@ -48,26 +53,26 @@ const CLUSTER_TOLERANCE: f64 = 1e-5;
 const CANONICAL_TOLERANCE: f64 = 1e-7;
 
 /// The model's tensors in the orthonormal Lowdin spinor frame, as the solve reads them.
-struct Tensors<'a> {
+struct Tensors<'a, R: MolecularReal> {
     n: usize,
-    h: Matrix,
-    g: &'a [C64],
+    h: Matrix<R>,
+    g: &'a [Complex<R>],
 }
 
-impl Tensors<'_> {
-    fn at(&self, p: usize, q: usize, r: usize, s: usize) -> C64 {
+impl<R: MolecularReal> Tensors<'_, R> {
+    fn at(&self, p: usize, q: usize, r: usize, s: usize) -> Complex<R> {
         self.g[((p * self.n + q) * self.n + r) * self.n + s]
     }
 
     /// The Hartree-Fock response `J[X] - K[X]` (Hermitian for a Hermitian `X`) of a density-operator
     /// matrix `X` (`D = sum X_rs |r><s|`): `sum_rs X_rs (g_psqr - g_psrq)`.
-    fn response(&self, x: &Matrix) -> Matrix {
+    fn response(&self, x: &Matrix<R>) -> Matrix<R> {
         let n = self.n;
-        let mut out = Matrix::zeros(n, n);
+        let mut out = Matrix::<R>::zeros(n, n);
         for r in 0..n {
             for s in 0..n {
                 let value = x[(r, s)];
-                if value == C64::default() {
+                if value == Complex::<R>::default() {
                     continue;
                 }
                 for p in 0..n {
@@ -83,26 +88,26 @@ impl Tensors<'_> {
 
 /// The orbital Hessian of the spinor reference over the real and imaginary parts of the complex
 /// occupied-virtual rotations `kappa_ai = x + i y` (the vector is `[x, y]`).
-struct Spinor<'a> {
-    tensors: &'a Tensors<'a>,
-    eps: &'a [f64],
+struct Spinor<'a, R: MolecularReal> {
+    tensors: &'a Tensors<'a, R>,
+    eps: &'a [R],
     pairs: &'a [(usize, usize)],
 }
 
-impl Spinor<'_> {
-    fn product(&self, z: &DVector<f64>) -> DVector<f64> {
+impl<R: MolecularReal> Spinor<'_, R> {
+    fn product(&self, z: &DVector<R>) -> DVector<R> {
         let d = self.pairs.len();
-        let mut x = Matrix::zeros(self.tensors.n, self.tensors.n);
+        let mut x = Matrix::<R>::zeros(self.tensors.n, self.tensors.n);
         for (row, &(a, i)) in self.pairs.iter().enumerate() {
-            let kappa = C64::new(z[row], z[d + row]);
+            let kappa = Complex::<R>::new(z[row], z[d + row]);
             x[(a, i)] = kappa;
             x[(i, a)] = kappa.conj();
         }
         let response = self.tensors.response(&x);
         let mut out = DVector::zeros(2 * d);
         for (row, &(a, i)) in self.pairs.iter().enumerate() {
-            let value =
-                response[(a, i)] + C64::new(z[row], z[d + row]) * (self.eps[a] - self.eps[i]);
+            let value = response[(a, i)]
+                + Complex::<R>::new(z[row], z[d + row]) * (self.eps[a] - self.eps[i]);
             out[row] = value.re;
             out[d + row] = value.im;
         }
@@ -110,16 +115,16 @@ impl Spinor<'_> {
     }
 }
 
-impl cphf::Hessian for Spinor<'_> {
+impl<R: MolecularReal> cphf::Hessian<R> for Spinor<'_, R> {
     fn dimension(&self) -> usize {
         2 * self.pairs.len()
     }
 
-    fn apply(&self, z: &DVector<f64>) -> Result<DVector<f64>> {
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
         Ok(self.product(z))
     }
 
-    fn energy_gaps(&self) -> DVector<f64> {
+    fn energy_gaps(&self) -> DVector<R> {
         let d = self.pairs.len();
         DVector::from_fn(2 * d, |row, _| {
             let (a, i) = self.pairs[row % d];
@@ -127,18 +132,18 @@ impl cphf::Hessian for Spinor<'_> {
         })
     }
 
-    fn dense(&self) -> Result<DMatrix<f64>> {
+    fn dense(&self) -> Result<DMatrix<R>> {
         let size = 2 * self.pairs.len();
-        let mut h = DMatrix::<f64>::zeros(size, size);
+        let mut h = DMatrix::<R>::zeros(size, size);
         for column in 0..size {
             let mut unit = DVector::zeros(size);
-            unit[column] = 1.;
+            unit[column] = R::constant(1.);
             h.set_column(column, &self.product(&unit));
         }
         // The Hessian of a real energy is symmetric in these real coordinates: a failure here is a
         // defect of the response, not of the reference.
-        let asymmetry = (&h - h.transpose()).abs().max();
-        if asymmetry > 1e-8 * (1. + h.abs().max()) {
+        let asymmetry = (&h - h.transpose()).amax();
+        if asymmetry > super::floor::<R>(1e-8) * (R::constant(1.) + h.amax()) {
             return Err(invalid(format!(
                 "the spinor orbital Hessian is not symmetric (by {asymmetry:.2e})"
             )));
@@ -163,23 +168,23 @@ impl cphf::Hessian for Spinor<'_> {
 ///
 /// A pair the axis does not resolve (or one that is not in the deterministic frame), and every
 /// cluster of more than two degenerate spinors, keep the refusal: a state whose generalized-Fock
-/// element between two such spinors exceeds [`CLUSTER_TOLERANCE`] has no force.
-fn pair_frame_source(
-    orbitals: &Matrix,
-    eps: &[f64],
+/// element between two such spinors exceeds `CLUSTER_TOLERANCE` has no force.
+fn pair_frame_source<R: MolecularReal>(
+    orbitals: &Matrix<R>,
+    eps: &[R],
     is_occupied: &dyn Fn(usize) -> bool,
-    g: &mut Matrix,
+    g: &mut Matrix<R>,
 ) -> Result<()> {
     let n = eps.len();
     let m = n / 2;
-    let [nx, ny, nz] = crate::kramers_frame::spin_axis();
-    let flip = C64::new(nx, -ny);
-    let mut turned = Matrix::zeros(n, n);
+    let [nx, ny, nz] = crate::kramers_frame::spin_axis().map(R::constant);
+    let flip = Complex::<R>::new(nx, -ny);
+    let mut turned = Matrix::<R>::zeros(n, n);
     for a in 0..m {
         for p in 0..n {
             let (up, down) = (orbitals[(a, p)], orbitals[(m + a, p)]);
-            turned[(a, p)] = nz * up + flip * down;
-            turned[(m + a, p)] = flip.conj() * up - nz * down;
+            turned[(a, p)] = up * nz + flip * down;
+            turned[(m + a, p)] = flip.conj() * up - down * nz;
         }
     }
     let spin = orbitals.adjoint() * turned;
@@ -189,12 +194,12 @@ fn pair_frame_source(
                 .filter(|&q| {
                     q != p
                         && is_occupied(p) == is_occupied(q)
-                        && (eps[p] - eps[q]).abs() < DEGENERACY_TOLERANCE
+                        && (eps[p] - eps[q]).mag() < degeneracy_tolerance::<R>()
                 })
                 .collect()
         })
         .collect();
-    let refuse = |p: usize, q: usize, element: f64, why: &str| {
+    let refuse = |p: usize, q: usize, element: R, why: &str| {
         mandacaru_math::Error::Unsupported(format!(
             "the analytic variational force of a spinor model is refused: the state is not invariant under \
              rotations between the degenerate spinors {p} and {q} (generalized-Fock element {element:.2e} Ha, \
@@ -204,17 +209,18 @@ fn pair_frame_source(
     };
     let original = g.clone();
     for p in 0..n {
-        let element = |q: usize| original[(p, q)].norm();
+        let element = |q: usize| cabs(original[(p, q)]);
         match partners[p][..] {
             [] => {}
             [q] if partners[q] == [p] => {
                 if q < p {
                     continue;
                 }
-                let split = 0.5 * (spin[(p, p)].re - spin[(q, q)].re);
-                if split.abs() < crate::kramers_frame::PAIR_RESOLUTION || spin[(p, q)].norm() > 1e-6
+                let split = R::constant(0.5) * (spin[(p, p)].re - spin[(q, q)].re);
+                if split.mag() < R::constant(crate::kramers_frame::PAIR_RESOLUTION)
+                    || cabs(spin[(p, q)]) > R::constant(1e-6)
                 {
-                    if element(q) > CLUSTER_TOLERANCE {
+                    if element(q) > super::floor::<R>(CLUSTER_TOLERANCE) {
                         return Err(refuse(
                             p,
                             q,
@@ -228,7 +234,7 @@ fn pair_frame_source(
                 let pair = [p, q];
                 let weight = |a: usize, b: usize| {
                     if a == b {
-                        C64::default()
+                        Complex::<R>::default()
                     } else {
                         original[(pair[a], pair[b])] / (levels[a] - levels[b])
                     }
@@ -244,7 +250,7 @@ fn pair_frame_source(
             }
             ref cluster => {
                 for &q in cluster.iter().filter(|&&q| q > p) {
-                    if element(q) > CLUSTER_TOLERANCE {
+                    if element(q) > super::floor::<R>(CLUSTER_TOLERANCE) {
                         return Err(refuse(
                             p,
                             q,
@@ -264,12 +270,12 @@ fn pair_frame_source(
 /// mean field as the two-body densities `Gamma_{ipiq} = Gamma_{piqi} = gamma_pq` and
 /// `Gamma_{ipqi} = Gamma_{piiq} = -gamma_pq` (`i` a core spinor, `p`, `q` active), so that
 /// `sum gamma h + 1/2 sum Gamma g` over the whole model is the energy of the active model.
-fn embed_active_state(
-    model: &Model,
+fn embed_active_state<R: MolecularReal>(
+    model: &Model<R>,
     n: usize,
-    one: &[C64],
-    two: &[C64],
-) -> Result<(Vec<C64>, Vec<C64>)> {
+    one: &[Complex<R>],
+    two: &[Complex<R>],
+) -> Result<(Vec<Complex<R>>, Vec<Complex<R>>)> {
     let (active, core) = (&model.orbital_indices, &model.frozen_indices);
     let size = active.len();
     if active.iter().chain(core).any(|&i| i >= n) {
@@ -278,8 +284,8 @@ fn embed_active_state(
         ));
     }
     let at = |p: usize, q: usize, r: usize, s: usize| ((p * n + q) * n + r) * n + s;
-    let mut full_one = vec![C64::default(); n * n];
-    let mut full_two = vec![C64::default(); n.pow(4)];
+    let mut full_one = vec![Complex::<R>::default(); n * n];
+    let mut full_two = vec![Complex::<R>::default(); n.pow(4)];
     for (j, &p) in active.iter().enumerate() {
         for (k, &q) in active.iter().enumerate() {
             full_one[p * n + q] = one[j * size + k];
@@ -290,7 +296,7 @@ fn embed_active_state(
             }
         }
     }
-    let unit = C64::new(1., 0.);
+    let unit = Complex::<R>::new(R::constant(1.), R::constant(0.));
     for &i in core {
         full_one[i * n + i] = unit;
         for &j in core.iter().filter(|&&j| j != i) {
@@ -315,31 +321,31 @@ fn embed_active_state(
 /// amplitudes, row-major) over the model's active spinors. The model is the whole spinor space of
 /// the reference or an active space with a frozen core of Kramers pairs (no rotation, a dense
 /// two-body tensor).
-pub fn relaxed_spinor_densities(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    model: &Model,
-    one: &[C64],
-    two: &[C64],
-) -> Result<VariationalDensities> {
+pub fn relaxed_spinor_densities<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    model: &Model<R>,
+    one: &[Complex<R>],
+    two: &[Complex<R>],
+) -> Result<VariationalDensities<R>> {
     relaxed_spinor_densities_with_bloch_truncation(integrals, reference, model, one, two, None)
 }
 
 /// [`relaxed_spinor_densities`] with an optional precomputed double-factorized spinor truncation
 /// response over Bloch orbitals `(truncation, u_full, u_act)` where
 /// `u_full = C_ref^+ C_bloch` and `u_act = u_full[:, active]`.
-pub fn relaxed_spinor_densities_with_bloch_truncation(
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    model: &Model,
-    one: &[C64],
-    two: &[C64],
+pub fn relaxed_spinor_densities_with_bloch_truncation<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &MeanField<R>,
+    model: &Model<R>,
+    one: &[Complex<R>],
+    two: &[Complex<R>],
     bloch_truncation: Option<(
-        super::super::cholesky_force::SpinorTruncation,
-        Matrix,
-        Matrix,
+        super::super::cholesky_force::SpinorTruncation<R>,
+        Matrix<R>,
+        Matrix<R>,
     )>,
-) -> Result<VariationalDensities> {
+) -> Result<VariationalDensities<R>> {
     reference.require_determinant("the analytic variational force")?;
     if reference.method != mandacaru_models::spin::SpinRep::Spinor {
         return Err(mandacaru_math::Error::Unsupported(
@@ -403,8 +409,8 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     let (truncation, bloch_maps) =
         match (bloch_truncation, factorized.filter(|f| f.truncation > 0.)) {
             (Some((response, u_full, u_act)), _) => (Some(response), Some((u_full, u_act))),
-            (None, Some(df)) if two.iter().any(|v| *v != C64::default()) => {
-                let eri = integrals.eri()?;
+            (None, Some(df)) if two.iter().any(|v| *v != Complex::<R>::default()) => {
+                let eri = R::whole_eri(integrals)?;
                 (
                     Some(
                         super::super::cholesky_force::spinor_truncation_response_with(
@@ -442,7 +448,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     ])?)?;
     let full_model;
     let embedded;
-    let (model, one, two): (&Model, &[C64], &[C64]) = if whole {
+    let (model, one, two): (&Model<R>, &[Complex<R>], &[Complex<R>]) = if whole {
         (model, one, two)
     } else {
         full_model = reference.model(integrals)?;
@@ -455,7 +461,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     let occupied: Vec<usize> = (0..n).filter(|&j| source(j) < electrons).collect();
     let virtuals: Vec<usize> = (0..n).filter(|&j| source(j) >= electrons).collect();
     let is_occupied = |j: usize| source(j) < electrons;
-    let eps: Vec<f64> = (0..n).map(|j| reference.energies[0][source(j)]).collect();
+    let eps: Vec<R> = (0..n).map(|j| reference.energies[0][source(j)]).collect();
     let g = model.dense_two(&integrals.context, "the analytic spinor variational force")?;
     let tensors = Tensors {
         n,
@@ -483,7 +489,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
                 ));
             }
         }
-        let mut d0 = Matrix::zeros(n, n);
+        let mut d0 = Matrix::<R>::zeros(n, n);
         for &i in &occupied {
             let col = v_ref.column(i);
             d0 += col * col.adjoint();
@@ -515,35 +521,35 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
             fock
         }
     };
-    let mut stationarity = 0f64;
-    let mut canonical = 0f64;
+    let mut stationarity = R::ZERO;
+    let mut canonical = R::ZERO;
     for p in 0..n {
-        canonical = canonical.max((fock[(p, p)].re - eps[p]).abs());
+        canonical = canonical.larger((fock[(p, p)].re - eps[p]).mag());
         for q in 0..n {
             if p == q {
                 continue;
             }
             if is_occupied(p) != is_occupied(q) {
-                stationarity = stationarity.max(fock[(p, q)].norm());
+                stationarity = stationarity.larger(cabs(fock[(p, q)]));
             } else {
-                canonical = canonical.max(fock[(p, q)].norm());
+                canonical = canonical.larger(cabs(fock[(p, q)]));
             }
         }
     }
-    if stationarity > 1e-6 {
+    if stationarity > super::floor::<R>(1e-6) {
         return Err(invalid(format!(
             "the reference is not stationary: its occupied-virtual Fock elements reach {stationarity:.2e}, above the \
              1e-6 the CPHF response assumes"
         )));
     }
-    if canonical > CANONICAL_TOLERANCE {
+    if canonical > super::floor::<R>(CANONICAL_TOLERANCE) {
         return Err(invalid(format!(
             "the spinor model frame is not the canonical one of the reference (Fock diagonal off by {canonical:.2e})"
         )));
     }
     let gamma = Matrix::from_row_slice(n, n, one);
     let sym_error = (&gamma - gamma.adjoint()).norm();
-    if sym_error > 1e-8 * (1. + gamma.norm()) {
+    if sym_error > super::floor::<R>(1e-8) * (R::constant(1.) + gamma.norm()) {
         return Err(invalid(
             "the one-body density of the state is not Hermitian",
         ));
@@ -555,7 +561,11 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         let g_row = &tensors.g[r * n3..(r + 1) * n3];
         for p in 0..n {
             let d_row = &two[p * n3..(p + 1) * n3];
-            general[(r, p)] += g_row.iter().zip(d_row).map(|(g, d)| g * d).sum::<C64>();
+            general[(r, p)] += g_row
+                .iter()
+                .zip(d_row)
+                .map(|(g, d)| g * d)
+                .sum::<Complex<R>>();
         }
     }
     let mut energy = model.constant;
@@ -565,7 +575,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         }
     }
     for (g, d) in tensors.g.iter().zip(two) {
-        energy += 0.5 * (g * d).re;
+        energy += R::constant(0.5) * (g * d).re;
     }
     if let Some(response) = &truncation {
         if let Some((u_full, u_act)) = &bloch_maps {
@@ -588,18 +598,18 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     )?;
     // The canonical occupied-occupied and virtual-virtual rotations (Z2), the complex
     // occupied-virtual solve (Z), and the density-operator matrix `Z_all = 2 Z + Z2`.
-    let mut z2 = Matrix::zeros(n, n);
+    let mut z2 = Matrix::<R>::zeros(n, n);
     for p in 0..n {
         for q in 0..n {
             if p != q
                 && is_occupied(p) == is_occupied(q)
-                && (eps[p] - eps[q]).abs() >= DEGENERACY_TOLERANCE
+                && (eps[p] - eps[q]).mag() >= degeneracy_tolerance::<R>()
             {
                 z2[(p, q)] = g_antisymmetric[(p, q)] / (eps[q] - eps[p]);
             }
         }
     }
-    let response_op = |x: &Matrix| -> Result<Matrix> {
+    let response_op = |x: &Matrix<R>| -> Result<Matrix<R>> {
         match &ks_op {
             Some((op, _, _)) => {
                 let x_ortho = v_ref * x * v_ref.adjoint();
@@ -615,14 +625,17 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         .flat_map(|&a| occupied.iter().map(move |&i| (a, i)))
         .collect();
     let d = pairs.len();
-    if pairs.iter().any(|&(a, i)| eps[a] - eps[i] <= 1e-6) {
+    if pairs
+        .iter()
+        .any(|&(a, i)| eps[a] - eps[i] <= R::constant(1e-6))
+    {
         return Err(invalid(
             "an occupied spinor lies at or above a virtual one: the orbital response is singular",
         ));
     }
     let mut relaxation = z2;
     let cphf_residual = if d == 0 {
-        0.
+        R::constant(0.)
     } else if let Some((op, _, _)) = &ks_op {
         let o_len = occupied.len();
         let v_len = virtuals.len();
@@ -644,7 +657,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         }
         let (z_ia, residual) = cphf::solve(op, &rhs_ia, cphf::MATRIX_FREE_ABOVE)?;
         let z_op = Matrix::from_fn(v_len, o_len, |a, i| {
-            C64::new(z_ia[i * v_len + a], z_ia[d + i * v_len + a])
+            Complex::<R>::new(z_ia[i * v_len + a], z_ia[d + i * v_len + a])
         });
         let z_c = map_v.adjoint() * z_op * map_o;
         for (a_idx, &a) in virtuals.iter().enumerate() {
@@ -673,27 +686,28 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         };
         let (z, residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
         for (row, &(a, i)) in pairs.iter().enumerate() {
-            let value = C64::new(z[row], z[d + row]);
+            let value = Complex::<R>::new(z[row], z[d + row]);
             relaxation[(a, i)] = value;
             relaxation[(i, a)] = value.conj();
         }
         residual
     };
-    let response_size = relaxation.iter().fold(0f64, |w, v| w.max(v.norm()));
+    let response_size = relaxation.iter().fold(R::ZERO, |w, v| w.larger(cabs(*v)));
     let xi = response_op(&relaxation)?;
     // The energy-weighted operator: (F + F^+)/2 + (eps_p + eps_q) Z_pq / 2 + (P_O Xi + Xi P_O)/2.
-    let mut weighted = (&general + general.adjoint()) * C64::new(0.5, 0.);
+    let mut weighted =
+        (&general + general.adjoint()) * Complex::<R>::new(R::constant(0.5), R::constant(0.));
     for p in 0..n {
         for q in 0..n {
-            weighted[(p, q)] += relaxation[(p, q)] * (0.5 * (eps[p] + eps[q]));
-            let mut occupied_part = C64::default();
+            weighted[(p, q)] += relaxation[(p, q)] * (R::constant(0.5) * (eps[p] + eps[q]));
+            let mut occupied_part = Complex::<R>::default();
             if is_occupied(p) {
                 occupied_part += xi[(p, q)];
             }
             if is_occupied(q) {
                 occupied_part += xi[(p, q)];
             }
-            weighted[(p, q)] += occupied_part * 0.5;
+            weighted[(p, q)] += occupied_part * R::constant(0.5);
         }
     }
     // The effective densities: for HF, gamma + Z^T and Gamma plus tr[F^x Z_all]; for KS, gamma and
@@ -721,7 +735,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
                 for p in 0..n {
                     for q in 0..n {
                         let value = relaxation[(q, p)];
-                        if value == C64::default() {
+                        if value == Complex::<R>::default() {
                             continue;
                         }
                         two_total[at(p, i, q, i)] += value;
@@ -734,25 +748,28 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
             None
         }
     };
-    one_total = (&one_total + one_total.adjoint()) * C64::new(0.5, 0.);
+    one_total =
+        (&one_total + one_total.adjoint()) * Complex::<R>::new(R::constant(0.5), R::constant(0.));
     // The raw-AO coefficients of the spinors (spin-blocked rows) and the matrices of the charge channel.
     let v = &reference.model_orbitals;
-    let lowdin = integrals.lowdin.map(|x| C64::new(x, 0.));
-    let mut a = Matrix::zeros(n, n);
+    let lowdin = integrals
+        .lowdin
+        .map(|x| Complex::<R>::new(x, R::constant(0.)));
+    let mut a = Matrix::<R>::zeros(n, n);
     a.view_mut((0, 0), (m, n))
         .copy_from(&(&lowdin * v.rows(0, m)));
     a.view_mut((m, 0), (m, n))
         .copy_from(&(&lowdin * v.rows(m, m)));
-    let to_ao = |operator: &Matrix| &a * operator * a.adjoint();
-    let charge = |x: &Matrix| -> DMatrix<f64> {
+    let to_ao = |operator: &Matrix<R>| &a * operator * a.adjoint();
+    let charge = |x: &Matrix<R>| -> DMatrix<R> {
         let block = DMatrix::from_fn(m, m, |p, q| x[(p, q)].re + x[(m + p, m + q)].re);
-        (&block + block.transpose()) * 0.5
+        (&block + block.transpose()) * R::constant(0.5)
     };
     let one_ao = to_ao(&one_total.transpose());
     let weighted_ao = to_ao(&weighted);
     // The two-body density of the pair densities in the Lowdin frame: Q^{pr}_{ab} = sum_sigma
     // conj(V_{a sigma, p}) V_{b sigma, r}, G_{abcd} = sum Gamma_pqrs Q^{pr}_{ab} Q^{qs}_{cd}.
-    let mut q_pairs = Matrix::zeros(n * n, m * m);
+    let mut q_pairs = Matrix::<R>::zeros(n * n, m * m);
     for p in 0..n {
         for r in 0..n {
             for x in 0..m {
@@ -764,8 +781,8 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
         }
     }
     let q_transposed = q_pairs.transpose();
-    let mut t = Matrix::zeros(n * n, m * m);
-    let mut gathered = DVector::<C64>::zeros(n * n);
+    let mut t = Matrix::<R>::zeros(n * n, m * m);
+    let mut gathered = DVector::<Complex<R>>::zeros(n * n);
     for p in 0..n {
         for r in 0..n {
             for q in 0..n {
@@ -782,7 +799,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     let pair_density = &q_transposed * &t;
     drop((t, q_pairs, q_transposed, two_total));
     // The model-block layout: `two[((a*m + c)*m + b)*m + d] = G_{ab,cd}` (pairs `(a, b)`, `(c, d)`).
-    let mut real_two = vec![0f64; m.pow(4)];
+    let mut real_two = vec![R::ZERO; m.pow(4)];
     for a_ in 0..m {
         for b_ in 0..m {
             for c_ in 0..m {
@@ -795,7 +812,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation(
     }
     // The density is over the orthonormal AO functions, which the frame (Lowdin) carries to the raw
     // atomic orbitals: the forms are written over the frame functions themselves.
-    let mut set = FormSet::new();
+    let mut set = FormSet::<R>::new();
     model_forms(&mut set, &real_two, m, &DMatrix::identity(m, m))?;
     let densities = FixedDensities {
         one: charge(&one_ao),

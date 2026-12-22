@@ -709,7 +709,7 @@ pub fn partial_charges<R: MolecularReal>(
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
         corr.charges.clone()
     } else {
-        numbers.iter().map(|&z| f64::from(z)).collect()
+        integrals.geometry.charges()
     };
     let analysis = analyze(integrals, reference, active)?;
     let d_re = analysis.density.map(|z| z.re);
@@ -743,6 +743,93 @@ pub fn partial_charges<R: MolecularReal>(
             total_electrons,
             net_charge,
             grid_electrons: total_electrons,
+            augmentation: vec![0.0; n_atoms],
+            interpolated: false,
+            magnetic_moments: None,
+        });
+    }
+    if let (Some(engine), true) = (
+        integrals.atomic.as_ref(),
+        ["hirshfeld", "voronoi", "bader"]
+            .iter()
+            .any(|m| method.eq_ignore_ascii_case(m)),
+    ) {
+        // The all-electron atom-centered basis integrates the populations on its own points: a
+        // uniform grid does not resolve the core of an atom. Hirshfeld weights and Voronoi cells
+        // are evaluated at the points; the Bader basins are traced on the uniform grid and each
+        // atom-centered point takes the basin of its voxel.
+        let d_ao = &integrals.lowdin * &d_re * integrals.lowdin.transpose();
+        let rho = engine.density(&d_ao);
+        let hirshfeld = method.eq_ignore_ascii_case("hirshfeld");
+        let proatomic =
+            hirshfeld.then(|| hirshfeld_proatomic(integrals, numbers, &valence_charges));
+        let basins = if method.eq_ignore_ascii_case("bader") {
+            let native_grid = grid.is_none();
+            let grid = grid.unwrap_or(&integrals.grid);
+            let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
+            Some(mandacaru_math::partial_charges::bader_basins(
+                &integrals.context,
+                grid,
+                density.as_slice(),
+                positions,
+            )?)
+        } else {
+            None
+        };
+        let mut populations = vec![R::ZERO; positions.len()];
+        let mut total = R::ZERO;
+        let mut shares: Vec<(usize, f64)> = vec![];
+        for (g, point) in engine.grid.points.iter().enumerate() {
+            let weighted = engine.grid.weight[g] * rho[g];
+            total += weighted;
+            shares.clear();
+            if let Some(basins) = &basins {
+                shares.extend_from_slice(basins.at(*point));
+            } else {
+                let distance: Vec<f64> = positions
+                    .iter()
+                    .map(|r| {
+                        let d = [point[0] - r[0], point[1] - r[1], point[2] - r[2]];
+                        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                    })
+                    .collect();
+                if let Some(proatomic) = &proatomic {
+                    let pro: Vec<f64> = proatomic
+                        .iter()
+                        .zip(&distance)
+                        .map(|(p, d)| p.evaluate(*d))
+                        .collect();
+                    let sum: f64 = pro.iter().sum();
+                    if sum > mandacaru_math::partial_charges::PROATOMIC_FLOOR {
+                        shares.extend(pro.iter().enumerate().map(|(a, p)| (a, p / sum)));
+                    }
+                } else {
+                    let nearest = distance.iter().copied().fold(f64::INFINITY, f64::min);
+                    let ties: Vec<usize> = (0..distance.len())
+                        .filter(|&a| distance[a] <= nearest + 1e-9)
+                        .collect();
+                    let fraction = 1. / ties.len() as f64;
+                    shares.extend(ties.into_iter().map(|a| (a, fraction)));
+                }
+            }
+            for &(atom, fraction) in shares.iter() {
+                populations[atom] += weighted * R::constant(fraction);
+            }
+        }
+        let populations: Vec<f64> = populations.iter().map(|p| p.report()).collect();
+        let charges: Vec<f64> = valence_charges
+            .iter()
+            .zip(&populations)
+            .map(|(&z, &p)| z - p)
+            .collect();
+        let n_atoms = positions.len();
+        return Ok(mandacaru_math::partial_charges::PartialCharges {
+            method: method.to_ascii_lowercase(),
+            net_charge: charges.iter().sum(),
+            total_electrons: populations.iter().sum(),
+            charges,
+            populations,
+            grid_electrons: total.report(),
             augmentation: vec![0.0; n_atoms],
             interpolated: false,
             magnetic_moments: None,
@@ -790,7 +877,7 @@ pub fn hirshfeld_volume_ratios<R: MolecularReal>(
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
         corr.charges.clone()
     } else {
-        numbers.iter().map(|&z| f64::from(z)).collect()
+        integrals.geometry.charges()
     };
     let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
     mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
@@ -821,7 +908,7 @@ pub fn mbd_nl_aim_parameters<R: MolecularReal>(
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
         corr.charges.clone()
     } else {
-        numbers.iter().map(|&z| f64::from(z)).collect()
+        integrals.geometry.charges()
     };
     let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
     mandacaru_models::mbd_nl::compute_mbd_nl_aim_parameters(
@@ -866,7 +953,7 @@ pub fn magnetic_moments<R: MolecularReal>(
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
         corr.charges.clone()
     } else {
-        numbers.iter().map(|&z| f64::from(z)).collect()
+        integrals.geometry.charges()
     };
     let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
     let mut spin_buffers = Vec::with_capacity(spin_matrices.len());

@@ -134,6 +134,12 @@ impl Averager {
             }
             let mut by_atom: HashMap<(usize, usize), usize> = HashMap::new();
             for (index, shell) in spec.shells.iter().enumerate() {
+                if shell.l > MAX_L {
+                    return Err(invalid(format!(
+                        "DFT+U symmetrization tabulates shells up to l = {MAX_L} (f), got l = {}",
+                        shell.l
+                    )));
+                }
                 by_atom.insert((shell.atom, shell.l), index);
             }
             for (op_idx, (rotation, map)) in
@@ -388,7 +394,7 @@ pub fn check_seed<R: Real>(spec: &Spec, c: &Crystal<R>, seed: &[Vec<C64>]) -> Re
 /// Raises when a kept operation moves an atom of a Hubbard shell. A localized potential shift
 /// (the linear response) on such an atom breaks the symmetry the reduced mesh and the density
 /// completion assume.
-pub fn require_fixed_atoms(spec: &Spec, c: &Crystal) -> Result<()> {
+pub fn require_fixed_atoms<R: crate::real::PeriodicReal>(spec: &Spec, c: &Crystal<R>) -> Result<()> {
     if c.permutations.is_empty() {
         return Ok(());
     }

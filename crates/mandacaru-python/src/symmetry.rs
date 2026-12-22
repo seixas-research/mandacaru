@@ -125,7 +125,7 @@ pub fn crystal_symmetry<'py>(
 /// crystal yet.
 pub(crate) fn used_by(crystal: Option<&crate::periodic::PyCrystal>) -> Option<bool> {
     crystal
-        .filter(|crystal| !crystal.inner.permutations.is_empty())
+        .filter(|crystal| crystal.inner.has_operations())
         .map(|crystal| crystal.inner.flipped_operations() > 0)
 }
 

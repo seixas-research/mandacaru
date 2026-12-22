@@ -67,7 +67,7 @@ pub fn bent_h3_problems(
     points: &[[f64; 3]],
     whole_pool: &str,
 ) -> (QuantumProblem, QuantumProblem, QuantumProblem) {
-    let base = integrals_with(ctx, points, "lda", Precision::Float64, 0, None);
+    let base = integrals_with(ctx, points, "lda", 0, None);
     let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
     let model = state
         .active_model(&base, r#"{"orbitals": 3, "symmetry": true}"#)
@@ -115,16 +115,7 @@ pub fn hao_molecule(
         false,
     )
     .unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 
 /// The aligned water turned about the oxygen's z axis by `angle` radians: at zero its mirrors

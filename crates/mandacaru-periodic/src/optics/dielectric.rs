@@ -392,17 +392,23 @@ fn bse_route<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Re
 
 /// The dielectric tensor of the insulator `sampler` holds on `mesh` (whole, closed under `-k`).
 /// The pair space is formed in the scalar of the crystal's precision ([`Dielectric::precision`]).
-pub fn dielectric(
-    sampler: &Sampler<'_>,
+pub fn dielectric<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &Request,
-) -> Result<Dielectric> {
+) -> Result<Dielectric>
+where
+    Complex<R>: Scalar,
+{
     let bse = bse_route(sampler, request)?;
-    super::in_scalar!(sampler, |read| if bse {
+    {
+        let read = sampler;
+        if bse {
         super::bse::dielectric(read, mesh, request)
     } else {
         tensor_of(read, mesh, request, true, &mut Kept::none())
-    })
+    }
+    }
 }
 
 /// [`dielectric`] of a request whose band window is the default one when it names none
@@ -413,23 +419,29 @@ pub fn dielectric(
 /// that is not kept is formed again, the same bits, and a pass the kept matrices left without
 /// memory runs again without them. The result is `default_window` followed by [`dielectric`], to
 /// the bit, whatever is kept.
-pub fn dielectric_in_default_window(
-    sampler: &Sampler<'_>,
+pub fn dielectric_in_default_window<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &Request,
-) -> Result<Dielectric> {
+) -> Result<Dielectric>
+where
+    Complex<R>: Scalar,
+{
     if request.window.is_some() {
         return dielectric(sampler, mesh, request);
     }
     let bse = bse_route(sampler, request)?;
-    super::in_scalar!(sampler, |read| {
+    {
+        let read = sampler;
+        {
         let (request, mut kept) = windowed(read, mesh, request)?;
         if bse {
             super::bse::dielectric(read, mesh, &request)
         } else {
             tensor_of(read, mesh, &request, true, &mut kept)
         }
-    })
+    }
+    }
 }
 
 /// `request` with the default band window of [`default_window`] when the crystal has occupied and
@@ -496,11 +508,14 @@ fn sharing<R: PeriodicReal, T>(
 /// (`periodic_realtime_hubbard.rs`), not an option: the production
 /// route keeps the complete augmentation, and the Bethe-Salpeter kernel has no such variant.
 #[doc(hidden)]
-pub fn dielectric_without_remainders(
-    sampler: &Sampler<'_>,
+pub fn dielectric_without_remainders<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &Request,
-) -> Result<Dielectric> {
+) -> Result<Dielectric>
+where
+    Complex<R>: Scalar,
+{
     if request.kernel == Kernel::Bse {
         return Err(Error::Unsupported(
             "the pair densities without the on-site remainder are a test seam of kernel='hartree';              the Bethe-Salpeter kernel has no such variant"
@@ -508,11 +523,14 @@ pub fn dielectric_without_remainders(
         ));
     }
     let bse = bse_route(sampler, request)?;
-    super::in_scalar!(sampler, |read| if bse {
+    {
+        let read = sampler;
+        if bse {
         super::bse::dielectric(read, mesh, request)
     } else {
         tensor_of(read, mesh, request, false, &mut Kept::none())
-    })
+    }
+    }
 }
 
 /// The response kernel of the spheres' exact Hartree and exchange-correlation remainders at the

@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             continue;
         }
-        let sp = Species::from_dataset(&ctx, &ds, false, true)?;
+        let sp = Species::from_dataset(&ctx, &ds, false)?;
         println!("FILE {path}");
         let recipe = Recipe::new(zetas, pols, None);
         let (shells, _report) = species(&ctx, &ds, &recipe)?;

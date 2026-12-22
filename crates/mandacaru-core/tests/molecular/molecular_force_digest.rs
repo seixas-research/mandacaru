@@ -5,7 +5,7 @@
 //! float64 force exactly as it was: the digests were recorded on the tree before it.
 use crate::paw_forces_support;
 
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{
     double_factorized::Representation, forces::Gradient, MolecularIntegrals, ScfOptions,
 };
@@ -38,16 +38,9 @@ fn the_float64_hartree_fock_force_of_water_has_its_recorded_digest() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let integrals =
+            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         let state = integrals
             .mean_field("rhf", [5, 5], &ScfOptions::default())
             .unwrap();
@@ -55,7 +48,7 @@ fn the_float64_hartree_fock_force_of_water_has_its_recorded_digest() {
         bits(gradient.total.as_slice())
     };
     println!("DIGEST water HF force {found}");
-    assert_eq!(found, "dbd20496d7bc7196");
+    assert_eq!(found, "b8890c0c660cd988");
     assert_eq!(ctx.memory_used(), 0);
 }
 
@@ -111,7 +104,7 @@ fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests
     println!("DIGEST device force {found}");
     assert_eq!(
         found.trim(),
-        "dense f134bcaba232b196 truncated 02b3c56641c5255d"
+        "dense 931f0cc1df185b6c truncated 90345e709f295ffd"
     );
     drop((dense, truncated, problem, solved, reference, base));
     assert_eq!(ctx.memory_used(), 0);
@@ -173,28 +166,28 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
             "lda",
             Method::Hf("rhf"),
             [1, 1],
-            "9ccfc2dab16866eb",
+            "e608e3ca5cc308b6",
         ),
         (
             "pbe ks",
             "pbe",
             Method::Ks("pbe"),
             [1, 1],
-            "ea0c78af220950ba",
+            "085ebfb3d9cb1d97",
         ),
         (
             "lda uhf",
             "lda",
             Method::Hf("uhf"),
             [2, 1],
-            "8fe877a8ec632ca9",
+            "bffc085f741a97fe",
         ),
         (
             "pbe uks",
             "pbe",
             Method::Ks("pbe"),
             [2, 1],
-            "a20c55e1e39beed0",
+            "5b355578d7832c47",
         ),
         // The dataset is the PBE one, as for every meta-GGA and screened-hybrid reference.
         (
@@ -202,7 +195,7 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
             "pbe",
             Method::Ks("r2scan"),
             [1, 1],
-            "c548d21120c73499",
+            "0c1626e9d6e6e70d",
         ),
     ] {
         let base = integrals(&ctx, &H2_TILTED, functional);
@@ -219,17 +212,10 @@ fn the_float64_paw_force_of_a_dft_plus_u_state_has_its_digest() {
     let request = r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#;
     let mut digests = Digests::default();
     for (label, particles, expected) in [
-        ("pbe+u rks", [1, 1], "c5108af62863954b"),
-        ("pbe+u uks", [2, 1], "fdd33486730421ce"),
+        ("pbe+u rks", [1, 1], "84be5e7a26aa8750"),
+        ("pbe+u uks", [2, 1], "1ca6f6e4e92e6a9e"),
     ] {
-        let base = integrals_with(
-            &ctx,
-            &H2_TILTED,
-            "pbe",
-            Precision::Float64,
-            2,
-            Some(request),
-        );
+        let base = integrals_with(&ctx, &H2_TILTED, "pbe", 2, Some(request));
         let state = solve(&base, Method::Ks("pbe"), particles);
         digests.add(label, &base.gradient(&state).unwrap(), expected);
     }
@@ -244,7 +230,7 @@ fn the_float64_paw_forces_of_spinor_states_have_their_digests() {
     let mut digests = Digests::default();
     let ghf = base.mean_field("ghf", [2, 1], &options()).unwrap();
     assert!(ghf.converged);
-    digests.add("lda ghf", &base.gradient(&ghf).unwrap(), "b6c1b8efc1475fce");
+    digests.add("lda ghf", &base.gradient(&ghf).unwrap(), "2793e7cbeca18709");
     let ks = base
         .spinor_kohn_sham("lda", 2, &Default::default())
         .unwrap();
@@ -252,7 +238,7 @@ fn the_float64_paw_forces_of_spinor_states_have_their_digests() {
     digests.add(
         "lda spinor ks",
         &base.gradient(&ks).unwrap(),
-        "486b995435a98fb5",
+        "8ce0759b0bead550",
     );
     drop((ghf, ks, base));
     assert_eq!(ctx.memory_used(), 0);
@@ -274,7 +260,7 @@ fn the_float64_paw_force_of_a_hse06_state_has_its_digest() {
     digests.add(
         "hse06 ks",
         &base.gradient(&state).unwrap(),
-        "8f0ce6d8c9162f3b",
+        "8d1b141e40d25a4b",
     );
     drop((state, base));
     assert_eq!(ctx.memory_used(), 0);

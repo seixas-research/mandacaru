@@ -295,8 +295,8 @@ fn images_are_the_lattice_vectors_inside_the_reach() {
     assert_eq!(images.len(), count);
     // exp(i sign k.R): the two signs are conjugates.
     let ks = [[0.1, 0.2, -0.3]];
-    let plus = images.phases(&ctx, &ks, 1.).unwrap();
-    let minus = images.phases(&ctx, &ks, -1.).unwrap();
+    let plus = images.phases::<f64>(&ctx, &ks, 1.).unwrap();
+    let minus = images.phases::<f64>(&ctx, &ks, -1.).unwrap();
     for (a, b) in plus.as_slice().iter().zip(minus.as_slice()) {
         assert!((a.conj() - b).norm() < 1e-15);
     }

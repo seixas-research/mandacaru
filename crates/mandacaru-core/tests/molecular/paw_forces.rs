@@ -13,7 +13,7 @@ use mandacaru_molecular::point_group::PointGroup;
 use mandacaru_molecular::{MeanField, MolecularIntegrals};
 use nalgebra::Vector3;
 use paw_forces_support::synthetic::{
-    displaced, integrals, integrals_in, options, solve, Method, H2,
+    displaced, integrals, integrals_float32, options, solve, Method, H2,
 };
 
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
@@ -203,7 +203,7 @@ fn a_float32_state_has_an_analytic_force_at_its_own_floor() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     {
         let reference = integrals(&ctx, &H2, "pbe");
-        let float32 = integrals_in(&ctx, &H2, "pbe", Precision::Float32);
+        let float32 = integrals_float32(&ctx, &H2, "pbe", 1);
         let g64 = reference
             .gradient(&solve(&reference, Method::Ks("pbe"), [1, 1]))
             .unwrap();
@@ -220,7 +220,7 @@ fn a_float32_state_has_an_analytic_force_at_its_own_floor() {
             .as_slice()
             .iter()
             .zip(g32.total.as_slice())
-            .fold(0f64, |a, (x, y)| a.max((x - y).abs()))
+            .fold(0f64, |a, (x, y)| a.max((x - f64::from(*y)).abs()))
             * to_ev;
         println!(
             "float32 against float64 force: {worst:.3e} eV/A, float32 stationarity {:.2e}",
@@ -390,7 +390,6 @@ fn the_analytic_paw_gradient_supports_fd_kinetic_operator_against_central_fd() {
                 base.grid.clone(),
                 "fd",
                 base.cholesky_tolerance(),
-                Precision::Float64,
             )
             .unwrap();
         let state = solve(&fd_base, Method::Ks("pbe"), [1, 1]);

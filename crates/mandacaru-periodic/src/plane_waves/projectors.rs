@@ -31,6 +31,16 @@ pub fn species_tables<R: PeriodicReal>(
     setup: &PeriodicSetup,
     basis: &Basis<R>,
 ) -> Result<Vec<SpeciesTables>> {
+    species_tables_in(ctx, setup, basis, !setup.dual)
+}
+
+/// [`species_tables`] of the raw projectors of the datasets (`raw`) or of their dual ones.
+pub fn species_tables_in<R: PeriodicReal>(
+    ctx: &Context,
+    setup: &PeriodicSetup,
+    basis: &Basis<R>,
+    raw: bool,
+) -> Result<Vec<SpeciesTables>> {
     let mut longest: f64 = 0.;
     for k in 0..basis.len() {
         let waves = basis.sphere(k).norm_squared::<f64>(ctx)?;
@@ -57,7 +67,7 @@ pub fn species_tables<R: PeriodicReal>(
         .iter()
         .map(|dataset| {
             // The reference atom's one-center terms of the species in the scalar of the run.
-            let species = R::species(ctx, dataset, !setup.dual, true)?;
+            let species = R::species(ctx, dataset, raw)?;
             SpeciesTables::new(ctx, &species, setup.sigma, &options)
         })
         .collect()
@@ -105,6 +115,18 @@ pub(super) fn spin_orbit_tables<'a>(
 /// `P` of every k-point, `n_G x p` each.
 pub struct Projections<R: Real> {
     matrices: Vec<DMatrix<Complex<R>>>,
+}
+
+impl<R: PeriodicReal> Projections<R> {
+    /// The projections on the dual projectors of the datasets, `<chi_G | p_dual>`: the
+    /// projections a float32 run in a raw projector basis forms its sphere density from
+    /// ([`crate::sphere_hartree::SphereHartree::working`]), rounded once from the file's dual
+    /// radial tables.
+    pub fn dual(ctx: &Context, setup: &PeriodicSetup, basis: &Basis<R>) -> Result<Self> {
+        let tables = species_tables_in(ctx, setup, basis, false)?;
+        let columns = column_tables(setup, &tables)?;
+        Self::on(ctx, setup, basis, &setup.projectors, &columns)
+    }
 }
 
 impl<R: Real> Projections<R> {

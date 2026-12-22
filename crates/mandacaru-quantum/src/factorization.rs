@@ -5,11 +5,11 @@ use nalgebra::{DMatrix, DVector};
 /// The checked symmetric eigen decomposition (`math::linalg::checked_symmetric`): the bare QR
 /// iteration can return orthonormal vectors with a wrong spectrum (a PAW leaf of H2O was off by
 /// 1.1e-4), which would measure a different Hamiltonian.
-struct Spectrum {
-    eigenvalues: DVector<f64>,
-    eigenvectors: DMatrix<f64>,
+struct Spectrum<R> {
+    eigenvalues: DVector<R>,
+    eigenvectors: DMatrix<R>,
 }
-fn checked(matrix: DMatrix<f64>) -> Result<Spectrum, String> {
+fn checked<R: Real>(matrix: DMatrix<R>) -> Result<Spectrum<R>, String> {
     let (eigenvalues, eigenvectors) =
         mandacaru_math::linalg::checked_symmetric(matrix).map_err(|e| e.to_string())?;
     Ok(Spectrum {
@@ -17,34 +17,35 @@ fn checked(matrix: DMatrix<f64>) -> Result<Spectrum, String> {
         eigenvectors,
     })
 }
-use num_complex::Complex64;
+use mandacaru_math::Real;
+use num_complex::Complex;
 
 #[derive(Debug, Clone)]
-pub struct FactorizationLeafData {
-    pub weight: f64,
-    pub orbitals: DMatrix<f64>,
-    pub coefficients: DVector<f64>,
+pub struct FactorizationLeafData<R = f64> {
+    pub weight: R,
+    pub orbitals: DMatrix<R>,
+    pub coefficients: DVector<R>,
 }
 
 #[derive(Debug, Clone)]
-pub struct DoubleFactorizationData {
+pub struct DoubleFactorizationData<R = f64> {
     pub n_modes: usize,
-    pub constant: f64,
-    pub one_body: DMatrix<Complex64>,
-    pub one_body_orbitals: DMatrix<f64>,
-    pub one_body_energies: DVector<f64>,
-    pub leaves: Vec<FactorizationLeafData>,
-    pub truncation_error: f64,
+    pub constant: R,
+    pub one_body: DMatrix<Complex<R>>,
+    pub one_body_orbitals: DMatrix<R>,
+    pub one_body_energies: DVector<R>,
+    pub leaves: Vec<FactorizationLeafData<R>>,
+    pub truncation_error: R,
 }
 
 /// Compute the pair spectrum (weights, vectors) of the spatial pair matrix
 /// W_{(pr),(qs)} = <pq|rs>.
-pub fn pair_spectrum(
-    eri_dense: Option<(&[f64], usize)>,
-    eri_packed: Option<(&[f64], usize)>,
-    factors: Option<(&[f64], usize, usize)>,
-    coupling: Option<(&[f64], usize)>,
-) -> Result<(DVector<f64>, DMatrix<f64>), String> {
+pub fn pair_spectrum<R: Real>(
+    eri_dense: Option<(&[R], usize)>,
+    eri_packed: Option<(&[R], usize)>,
+    factors: Option<(&[R], usize, usize)>,
+    coupling: Option<(&[R], usize)>,
+) -> Result<(DVector<R>, DMatrix<R>), String> {
     if let Some((f_slice, k, m)) = factors {
         let mut vectors = DMatrix::zeros(m * m, k);
         for i in 0..k {
@@ -61,13 +62,13 @@ pub fn pair_spectrum(
             }
             for i in 0..k {
                 for j in 0..k {
-                    k_mat[(i, j)] = 0.5 * (c_slice[i * k + j] + c_slice[j * k + i]);
+                    k_mat[(i, j)] = R::constant(0.5) * (c_slice[i * k + j] + c_slice[j * k + i]);
                 }
             }
         }
         if k >= m * m {
             let w = &vectors * &k_mat * vectors.transpose();
-            let w_sym = 0.5 * (&w + w.transpose());
+            let w_sym = (&w + w.transpose()) * R::constant(0.5);
             let eig = checked(w_sym)?;
             Ok((eig.eigenvalues, eig.eigenvectors))
         } else {
@@ -75,7 +76,7 @@ pub fn pair_spectrum(
             let q = qr.q();
             let r = qr.r();
             let small = &r * &k_mat * r.transpose();
-            let small_sym = 0.5 * (&small + small.transpose());
+            let small_sym = (&small + small.transpose()) * R::constant(0.5);
             let eig = checked(small_sym)?;
             let v = eig.eigenvectors;
             let q_v = &q * &v;
@@ -91,10 +92,16 @@ pub fn pair_spectrum(
                 cols.push(c);
             }
         }
-        let root: Vec<f64> = rows
+        let root: Vec<R> = rows
             .iter()
             .zip(cols.iter())
-            .map(|(&r, &c)| if r == c { 1.0 } else { 2.0f64.sqrt() })
+            .map(|(&r, &c)| {
+                if r == c {
+                    R::ONE
+                } else {
+                    R::constant(2.).root()
+                }
+            })
             .collect();
 
         let mut w = DMatrix::zeros(p, p);
@@ -108,7 +115,7 @@ pub fn pair_spectrum(
                 w[(u, v)] = data[idx] * root[u] * root[v];
             }
         }
-        let w_sym = 0.5 * (&w + w.transpose());
+        let w_sym = (&w + w.transpose()) * R::constant(0.5);
         let eig = checked(w_sym)?;
         let weights = eig.eigenvalues;
         let y = eig.eigenvectors;
@@ -136,7 +143,7 @@ pub fn pair_spectrum(
                         let qs = q * m + s;
                         let val_prqs = g[p * m3 + q * m2 + r * m + s];
                         let val_qspr = g[q * m3 + p * m2 + s * m + r];
-                        w[(pr, qs)] = 0.5 * (val_prqs + val_qspr);
+                        w[(pr, qs)] = R::constant(0.5) * (val_prqs + val_qspr);
                     }
                 }
             }
@@ -149,15 +156,15 @@ pub fn pair_spectrum(
 }
 
 /// Double factorization of a general spin-orbital Hamiltonian.
-pub fn double_factorization(
-    h_pq: &[f64],
-    g_pqrs: &[f64],
+pub fn double_factorization<R: Real>(
+    h_pq: &[R],
+    g_pqrs: &[R],
     m: usize,
-    tol: f64,
-    coefficient_tol: f64,
+    tol: R,
+    coefficient_tol: R,
     max_leaves: Option<usize>,
-    constant: f64,
-) -> Result<DoubleFactorizationData, String> {
+    constant: R,
+) -> Result<DoubleFactorizationData<R>, String> {
     if h_pq.len() != m * m {
         return Err(format!(
             "expected h_pq with {} elements, got {}",
@@ -179,12 +186,12 @@ pub fn double_factorization(
     let mut one_body = DMatrix::zeros(m, m);
     for p in 0..m {
         for s in 0..m {
-            let mut contracted = 0.0;
+            let mut contracted = R::ZERO;
             for q in 0..m {
                 contracted += g_pqrs[p * m3 + q * m2 + q * m + s];
             }
             let h_val = h_pq[p * m + s];
-            one_body[(p, s)] = Complex64::new(h_val - 0.5 * contracted, 0.0);
+            one_body[(p, s)] = Complex::<R>::new(h_val - R::constant(0.5) * contracted, R::ZERO);
         }
     }
 
@@ -197,7 +204,7 @@ pub fn double_factorization(
                     let qs = q * m + s;
                     let val_prqs = g_pqrs[p * m3 + q * m2 + r * m + s];
                     let val_qspr = g_pqrs[q * m3 + p * m2 + s * m + r];
-                    w[(pr, qs)] = 0.5 * (val_prqs + val_qspr);
+                    w[(pr, qs)] = R::constant(0.5) * (val_prqs + val_qspr);
                 }
             }
         }
@@ -210,30 +217,30 @@ pub fn double_factorization(
     let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by(|&a, &b| {
         weights[b]
-            .abs()
-            .partial_cmp(&weights[a].abs())
+            .mag()
+            .partial_cmp(&weights[a].mag())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let largest = if !order.is_empty() {
-        weights[order[0]].abs()
+        weights[order[0]].mag()
     } else {
-        0.0
+        R::ZERO
     };
-    let cutoff = tol * largest.max(1.0);
+    let cutoff = tol * largest.max(R::ONE);
     let max_keep = max_leaves.unwrap_or(usize::MAX);
 
     let mut keep = Vec::new();
     let mut dropped = Vec::new();
     for (rank, &idx) in order.iter().enumerate() {
         let w_val = weights[idx];
-        if w_val.abs() > cutoff && rank < max_keep {
+        if w_val.mag() > cutoff && rank < max_keep {
             keep.push(idx);
         } else {
             dropped.push(w_val);
         }
     }
-    let truncation_error = dropped.iter().map(|w| w * w).sum::<f64>().sqrt();
+    let truncation_error = dropped.iter().fold(R::ZERO, |a, w| a + *w * *w).root();
 
     let mut leaves = Vec::with_capacity(keep.len());
     for &idx in &keep {
@@ -243,15 +250,15 @@ pub fn double_factorization(
             for r in 0..m {
                 let v1 = vectors[(p * m + r, idx)];
                 let v2 = vectors[(r * m + p, idx)];
-                matrix[(p, r)] = 0.5 * (v1 + v2);
+                matrix[(p, r)] = R::constant(0.5) * (v1 + v2);
             }
         }
         let leaf_eig = checked(matrix)?;
         let mut values = leaf_eig.eigenvalues;
         let mut any_nonzero = false;
         for k in 0..m {
-            if values[k].abs() <= coefficient_tol {
-                values[k] = 0.0;
+            if values[k].mag() <= coefficient_tol {
+                values[k] = R::ZERO;
             } else {
                 any_nonzero = true;
             }
@@ -259,7 +266,7 @@ pub fn double_factorization(
         if !any_nonzero {
             continue;
         }
-        leaves.push(FactorizationLeafData {
+        leaves.push(FactorizationLeafData::<R> {
             weight,
             orbitals: leaf_eig.eigenvectors,
             coefficients: values,
@@ -269,14 +276,14 @@ pub fn double_factorization(
     let mut ob_sym = DMatrix::zeros(m, m);
     for p in 0..m {
         for s in 0..m {
-            ob_sym[(p, s)] = 0.5 * (one_body[(p, s)].re + one_body[(s, p)].re);
+            ob_sym[(p, s)] = R::constant(0.5) * (one_body[(p, s)].re + one_body[(s, p)].re);
         }
     }
     let ob_eig = checked(ob_sym)?;
     let one_body_energies = ob_eig.eigenvalues;
     let one_body_orbitals = ob_eig.eigenvectors;
 
-    Ok(DoubleFactorizationData {
+    Ok(DoubleFactorizationData::<R> {
         n_modes: m,
         constant,
         one_body,
@@ -288,18 +295,18 @@ pub fn double_factorization(
 }
 
 /// Spatial double factorization of a spin-free Hamiltonian.
-pub fn spatial_double_factorization(
-    h: &[f64],
+pub fn spatial_double_factorization<R: Real>(
+    h: &[R],
     m: usize,
-    eri_dense: Option<(&[f64], usize)>,
-    eri_packed: Option<(&[f64], usize)>,
-    factors: Option<(&[f64], usize, usize)>,
-    coupling: Option<(&[f64], usize)>,
-    tol: f64,
-    coefficient_tol: f64,
+    eri_dense: Option<(&[R], usize)>,
+    eri_packed: Option<(&[R], usize)>,
+    factors: Option<(&[R], usize, usize)>,
+    coupling: Option<(&[R], usize)>,
+    tol: R,
+    coefficient_tol: R,
     max_leaves: Option<usize>,
-    constant: f64,
-) -> Result<DoubleFactorizationData, String> {
+    constant: R,
+) -> Result<DoubleFactorizationData<R>, String> {
     if h.len() != m * m {
         return Err(format!(
             "expected h with {} elements, got {}",
@@ -317,11 +324,11 @@ pub fn spatial_double_factorization(
         if let Some((c_slice, _)) = coupling {
             for i in 0..k {
                 for j in 0..k {
-                    k_mat[(i, j)] = 0.5 * (c_slice[i * k + j] + c_slice[j * k + i]);
+                    k_mat[(i, j)] = R::constant(0.5) * (c_slice[i * k + j] + c_slice[j * k + i]);
                 }
             }
         }
-        let f_mats: Vec<DMatrix<f64>> = (0..k)
+        let f_mats: Vec<DMatrix<R>> = (0..k)
             .map(|i| DMatrix::from_fn(m, m, |r, c| f_slice[i * m * m + r * m + c]))
             .collect();
 
@@ -329,8 +336,8 @@ pub fn spatial_double_factorization(
             let mut c_i = DMatrix::zeros(m, m);
             for j in 0..k {
                 let kij = k_mat[(i, j)];
-                if kij != 0.0 {
-                    c_i += kij * &f_mats[j];
+                if kij != R::ZERO {
+                    c_i += &f_mats[j] * kij;
                 }
             }
             exchange_like += &f_mats[i] * c_i;
@@ -388,7 +395,7 @@ pub fn spatial_double_factorization(
         let m2 = m * m;
         for p in 0..m {
             for s in 0..m {
-                let mut ex = 0.0;
+                let mut ex = R::ZERO;
                 for q in 0..m {
                     ex += g[p * m3 + q * m2 + q * m + s];
                 }
@@ -402,43 +409,43 @@ pub fn spatial_double_factorization(
     let mut spatial_one = DMatrix::zeros(m, m);
     for p in 0..m {
         for s in 0..m {
-            spatial_one[(p, s)] = h[p * m + s] - 0.5 * exchange_like[(p, s)];
+            spatial_one[(p, s)] = h[p * m + s] - R::constant(0.5) * exchange_like[(p, s)];
         }
     }
 
     let (mut weights, vectors) = pair_spectrum(eri_dense, eri_packed, factors, coupling)?;
-    weights *= 2.0;
+    weights *= R::constant(2.0);
 
     let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by(|&a, &b| {
         weights[b]
-            .abs()
-            .partial_cmp(&weights[a].abs())
+            .mag()
+            .partial_cmp(&weights[a].mag())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     let largest = if !order.is_empty() {
-        weights[order[0]].abs()
+        weights[order[0]].mag()
     } else {
-        0.0
+        R::ZERO
     };
-    let cutoff = tol * largest.max(1.0);
+    let cutoff = tol * largest.max(R::ONE);
     let max_keep = max_leaves.unwrap_or(usize::MAX);
 
     let mut keep = Vec::new();
     let mut dropped = Vec::new();
     for (rank, &idx) in order.iter().enumerate() {
         let w_val = weights[idx];
-        if w_val.abs() > cutoff && rank < max_keep {
+        if w_val.mag() > cutoff && rank < max_keep {
             keep.push(idx);
         } else {
             dropped.push(w_val);
         }
     }
-    let truncation_error = dropped.iter().map(|w| w * w).sum::<f64>().sqrt();
+    let truncation_error = dropped.iter().fold(R::ZERO, |a, w| a + *w * *w).root();
 
     let n = 2 * m;
-    let root_half = 0.5f64.sqrt();
+    let root_half = R::constant(0.5).root();
     let mut leaves = Vec::with_capacity(keep.len());
 
     for &idx in &keep {
@@ -448,7 +455,7 @@ pub fn spatial_double_factorization(
             for r in 0..m {
                 let v1 = vectors[(p * m + r, idx)];
                 let v2 = vectors[(r * m + p, idx)];
-                matrix[(p, r)] = 0.5 * (v1 + v2);
+                matrix[(p, r)] = R::constant(0.5) * (v1 + v2);
             }
         }
         let leaf_eig = checked(matrix)?;
@@ -459,11 +466,11 @@ pub fn spatial_double_factorization(
         let mut any_nonzero = false;
         for i in 0..m {
             let v = values_spatial[i] * root_half;
-            let v_clamped = if v.abs() > coefficient_tol {
+            let v_clamped = if v.mag() > coefficient_tol {
                 any_nonzero = true;
                 v
             } else {
-                0.0
+                R::ZERO
             };
             values[i] = v_clamped;
             values[i + m] = v_clamped;
@@ -480,14 +487,14 @@ pub fn spatial_double_factorization(
                 orbitals[(i + m, j + m)] = val;
             }
         }
-        leaves.push(FactorizationLeafData {
+        leaves.push(FactorizationLeafData::<R> {
             weight,
             orbitals,
             coefficients: values,
         });
     }
 
-    let spatial_sym = 0.5 * (&spatial_one + spatial_one.transpose());
+    let spatial_sym = (&spatial_one + spatial_one.transpose()) * R::constant(0.5);
     let ob_eig = checked(spatial_sym)?;
     let energies_spatial = ob_eig.eigenvalues;
     let rotation_spatial = ob_eig.eigenvectors;
@@ -506,13 +513,13 @@ pub fn spatial_double_factorization(
             one_body_orbitals[(i, j)] = rot;
             one_body_orbitals[(i + m, j + m)] = rot;
 
-            let sp1 = Complex64::new(spatial_one[(i, j)], 0.0);
+            let sp1 = Complex::<R>::new(spatial_one[(i, j)], R::ZERO);
             one_body[(i, j)] = sp1;
             one_body[(i + m, j + m)] = sp1;
         }
     }
 
-    Ok(DoubleFactorizationData {
+    Ok(DoubleFactorizationData::<R> {
         n_modes: n,
         constant,
         one_body,
@@ -524,16 +531,16 @@ pub fn spatial_double_factorization(
 }
 
 /// Exact energy reconstruction from RDMs.
-pub fn factorized_energy_rdm(
-    constant: f64,
-    one_body: &[Complex64],
-    leaves_weights: &[f64],
-    leaves_orbitals: &[Vec<f64>],
-    leaves_coeffs: &[Vec<f64>],
+pub fn factorized_energy_rdm<R: Real>(
+    constant: R,
+    one_body: &[Complex<R>],
+    leaves_weights: &[R],
+    leaves_orbitals: &[Vec<R>],
+    leaves_coeffs: &[Vec<R>],
     n_modes: usize,
-    one_rdm: &[f64],
-    two_rdm: &[f64],
-) -> f64 {
+    one_rdm: &[R],
+    two_rdm: &[R],
+) -> R {
     let mut energy = constant;
     for p in 0..n_modes {
         for q in 0..n_modes {
@@ -550,10 +557,10 @@ pub fn factorized_energy_rdm(
         let coeffs = &leaves_coeffs[leaf_idx];
 
         // M_{pr} = sum_k U_{pk} * c_k * U_{rk}
-        let mut m_mat = vec![0.0f64; n2];
+        let mut m_mat = vec![R::ZERO; n2];
         for p in 0..n_modes {
             for r in 0..n_modes {
-                let mut sum = 0.0;
+                let mut sum = R::ZERO;
                 for k in 0..n_modes {
                     sum += orbitals[p * n_modes + k] * coeffs[k] * orbitals[r * n_modes + k];
                 }
@@ -562,10 +569,10 @@ pub fn factorized_energy_rdm(
         }
 
         // M^2
-        let mut m2_mat = vec![0.0f64; n2];
+        let mut m2_mat = vec![R::ZERO; n2];
         for p in 0..n_modes {
             for s in 0..n_modes {
-                let mut sum = 0.0;
+                let mut sum = R::ZERO;
                 for r in 0..n_modes {
                     sum += m_mat[p * n_modes + r] * m_mat[r * n_modes + s];
                 }
@@ -574,7 +581,7 @@ pub fn factorized_energy_rdm(
         }
 
         // Tr(M^2 @ gamma)
-        let mut tr_m2_gamma = 0.0;
+        let mut tr_m2_gamma = R::ZERO;
         for p in 0..n_modes {
             for s in 0..n_modes {
                 tr_m2_gamma += m2_mat[p * n_modes + s] * one_rdm[p * n_modes + s];
@@ -582,17 +589,17 @@ pub fn factorized_energy_rdm(
         }
 
         // sum_{p,r,q,s} M_{pr} * M_{qs} * Gamma_{pqrs}
-        let mut contraction = 0.0;
+        let mut contraction = R::ZERO;
         for p in 0..n_modes {
             for r in 0..n_modes {
                 let m_pr = m_mat[p * n_modes + r];
-                if m_pr == 0.0 {
+                if m_pr == R::ZERO {
                     continue;
                 }
                 for q in 0..n_modes {
                     for s in 0..n_modes {
                         let m_qs = m_mat[q * n_modes + s];
-                        if m_qs == 0.0 {
+                        if m_qs == R::ZERO {
                             continue;
                         }
                         let gamma2 = two_rdm[p * n3 + q * n2 + r * n_modes + s];
@@ -602,7 +609,7 @@ pub fn factorized_energy_rdm(
             }
         }
 
-        energy += 0.5 * weight * (contraction + tr_m2_gamma);
+        energy += R::constant(0.5) * weight * (contraction + tr_m2_gamma);
     }
 
     energy
@@ -612,17 +619,28 @@ pub fn factorized_energy_rdm(
 mod tests {
     use super::*;
 
+    type R = f64;
+
     #[test]
     fn test_factorization_simple() {
         let m = 2;
-        let h = vec![1.0, 0.0, 0.0, 2.0];
-        let mut g = vec![0.0; 16];
+        let h = vec![R::ONE, R::ZERO, R::ZERO, R::constant(2.0)];
+        let mut g = vec![R::ZERO; 16];
         // g[0, 0, 0, 0] = 0.5
-        g[0] = 0.5;
+        g[0] = R::constant(0.5);
         // g[1, 1, 1, 1] = 0.5
-        g[15] = 0.5;
+        g[15] = R::constant(0.5);
 
-        let res = double_factorization(&h, &g, m, 1e-8, 1e-10, None, 0.0).unwrap();
+        let res = double_factorization(
+            &h,
+            &g,
+            m,
+            R::constant(1e-8),
+            R::constant(1e-10),
+            None,
+            R::ZERO,
+        )
+        .unwrap();
         assert_eq!(res.n_modes, 2);
         assert!(!res.leaves.is_empty());
     }
@@ -630,10 +648,10 @@ mod tests {
     #[test]
     fn test_spatial_factorization_simple() {
         let m = 2;
-        let h = vec![1.0, 0.0, 0.0, 2.0];
-        let mut g = vec![0.0; 16];
-        g[0] = 0.5;
-        g[15] = 0.5;
+        let h = vec![R::ONE, R::ZERO, R::ZERO, R::constant(2.0)];
+        let mut g = vec![R::ZERO; 16];
+        g[0] = R::constant(0.5);
+        g[15] = R::constant(0.5);
 
         let res = spatial_double_factorization(
             &h,
@@ -642,10 +660,10 @@ mod tests {
             None,
             None,
             None,
-            1e-8,
-            1e-10,
+            R::constant(1e-8),
+            R::constant(1e-10),
             None,
-            0.0,
+            R::ZERO,
         )
         .unwrap();
         assert_eq!(res.n_modes, 4);

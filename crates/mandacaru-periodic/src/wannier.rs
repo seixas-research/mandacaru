@@ -864,7 +864,7 @@ fn line_search<R: PeriodicReal>(
         lo = step;
         lo_slope = point.slope;
         best = Some((step, point));
-        step = step * R::constant(2.);
+        step *= R::constant(2.);
     }
     if let Some((mut high, mut high_slope, mut uphill)) = hi {
         for _ in 0..30 {

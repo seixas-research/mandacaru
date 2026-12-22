@@ -27,6 +27,7 @@ pub trait MolecularReal:
     + mandacaru_communications::Wire
     + mandacaru_paw::pair_leaves::Element
     + crate::sphere_terms::SphereScalar
+    + mandacaru_periodic::real::PeriodicReal
 {
     /// The smallest eigenvalue of the overlap matrix of a basis on a grid that still counts the
     /// basis as linearly independent there.
@@ -119,48 +120,71 @@ pub trait MolecularReal:
         integrals: &MolecularIntegrals<Self>,
         geometry: mandacaru_math::Geometry,
     ) -> Result<MolecularIntegrals<Self>>;
-    /// The pair-side contraction of a PAW-LCAO supercell, whose engine is built at float64 alone:
-    /// float64 contracts it, float32 takes the float64 engine's result across the seam
-    /// (`integrals::seam`): the pair action widened exactly, the result rounded once.
+    /// The pair-side contraction of a PAW-LCAO supercell, by the supercell's engine in the scalar
+    /// of the calculation.
     fn supercell_pair_action(
         integrals: &MolecularIntegrals<Self>,
-        source: &crate::integrals::PawSupercellSource,
+        source: &crate::integrals::PawSupercellSource<Self>,
         action: &crate::cholesky_force::PairAction<'_, Self>,
     ) -> Result<(Vec<Self>, nalgebra::DMatrix<Self>)>;
     /// The derivative of the energy-weighted density's own terms
-    /// (`MolecularIntegrals::weighted_density_gradient`) on a PAW-LCAO supercell, whose engine is
-    /// built at float64 alone: float64 contracts it, float32 crosses the seam as above. With
-    /// `supercell_pair_action` and the supercell branch of `routed_gradient` this is the one seam
-    /// to the supercell engine, which is deleted when the engine is generic in the scalar.
+    /// (`MolecularIntegrals::weighted_density_gradient`) on a PAW-LCAO supercell.
     fn supercell_weighted_density_gradient(
         integrals: &MolecularIntegrals<Self>,
         weighted: &nalgebra::DMatrix<Self>,
     ) -> Result<Vec<Self>>;
     /// The crystal data of the supercell engine that the fixed-density gradient takes from the
     /// geometry alone (`MolecularIntegrals::prepare_fixed_density`), and the contraction of
-    /// fixed raw-AO densities with it (`fixed_density_gradient_prepared`): float64 prepares and
-    /// contracts directly, float32 crosses the same seam as the two hooks above (the densities
-    /// widened exactly, the gradient rounded once).
+    /// fixed raw-AO densities with it (`fixed_density_gradient_prepared`).
     fn prepare_supercell(
         integrals: &MolecularIntegrals<Self>,
-    ) -> Result<crate::periodic::paw::PreparedSupercell>;
+    ) -> Result<crate::periodic::paw::PreparedSupercell<Self>>;
     /// See [`Self::prepare_supercell`].
     fn supercell_fixed_density_gradient(
         integrals: &MolecularIntegrals<Self>,
-        prepared: &crate::periodic::paw::PreparedSupercell,
+        prepared: &crate::periodic::paw::PreparedSupercell<Self>,
         densities: &crate::variational_gradient::FixedDensities<Self>,
     ) -> Result<crate::forces::Gradient<Self>>;
-    /// TEMPORARY (until the supercell engine is generic in the scalar): the gradient of a
-    /// PAW-LCAO supercell state, which the float64 engine contracts. Float64 contracts it
-    /// directly; float32 crosses the supercell seam.
+    /// The strain derivative of fixed raw-AO densities on a PAW-LCAO supercell (the stress is
+    /// reported in float64, a Python-float interface; its sums are formed in the scalar).
+    fn supercell_fixed_density_stress(
+        integrals: &MolecularIntegrals<Self>,
+        prepared: &crate::periodic::paw::PreparedSupercell<Self>,
+        densities: &crate::variational_gradient::FixedDensities<Self>,
+    ) -> Result<crate::periodic::paw::SupercellStress>;
+    /// The gradient of a spin-orbit supercell's relaxed densities (`spin_orbit` the complex
+    /// raw-AO density operator).
+    fn supercell_spinor_gradient(
+        integrals: &MolecularIntegrals<Self>,
+        densities: &crate::variational_gradient::FixedDensities<Self>,
+        spin_orbit: &DMatrix<num_complex::Complex<Self>>,
+    ) -> Result<crate::forces::Gradient<Self>>;
+    /// The strain derivative of a spin-orbit supercell's relaxed densities.
+    fn supercell_spinor_stress(
+        integrals: &MolecularIntegrals<Self>,
+        densities: &crate::variational_gradient::FixedDensities<Self>,
+        spin_orbit: &DMatrix<num_complex::Complex<Self>>,
+    ) -> Result<crate::periodic::paw::SupercellStress>;
+    /// The pair-side strain contraction of a PAW-LCAO supercell (checks made by the caller).
+    fn supercell_pair_stress(
+        integrals: &MolecularIntegrals<Self>,
+        action: &crate::cholesky_force::PairAction<'_, Self>,
+    ) -> Result<([[f64; 3]; 3], DMatrix<Self>)>;
+    /// The gradient of a PAW-LCAO supercell state, contracted by the supercell's engine in the
+    /// scalar of the calculation.
     fn routed_gradient(
         integrals: &MolecularIntegrals<Self>,
         state: &crate::MeanField<Self>,
     ) -> Result<crate::forces::Gradient<Self>>;
-    /// TEMPORARY (until the supercell engine is generic in the scalar): the collinear
-    /// Kohn-Sham state of a PAW-LCAO supercell, which the float64 engine solves. Float64 returns
-    /// its state; float32 crosses the seam (the engine view of the integrals, the state rounded
-    /// once).
+    /// The analytic crystal stress of a converged determinant on a PAW-LCAO supercell
+    /// (`MolecularIntegrals::stress`): its sums are formed in the scalar of the calculation, and it
+    /// is reported as the float64 type of a Python-float interface.
+    fn supercell_stress(
+        integrals: &MolecularIntegrals<Self>,
+        state: &crate::MeanField<Self>,
+    ) -> Result<crate::periodic::paw::SupercellStress>;
+    /// The collinear Kohn-Sham state of a PAW-LCAO supercell, solved by the crystal engine in the
+    /// scalar of the calculation.
     fn supercell_kohn_sham(
         integrals: &MolecularIntegrals<Self>,
         functional: &str,
@@ -195,8 +219,7 @@ pub trait MolecularReal:
         center: [f64; 3],
         grid_overlap: &DMatrix<Self>,
     ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])>;
-    /// TEMPORARY (until the supercell engine is generic in the scalar): the spinor Kohn-Sham
-    /// state of a PAW-LCAO supercell, through the same seam as [`Self::supercell_kohn_sham`].
+    /// The spinor Kohn-Sham state of a PAW-LCAO supercell ([`Self::supercell_kohn_sham`]).
     fn supercell_spinor_kohn_sham(
         integrals: &MolecularIntegrals<Self>,
         functional: &str,
@@ -255,8 +278,152 @@ pub trait MolecularReal:
     fn to_stored<T: Sample>(self) -> T {
         T::narrow(self.widen())
     }
+    /// `values` as the `f64` complex numbers of an interface that is float64 by its type (a
+    /// device measurement plan): borrowed as they are at float64, each number widened exactly at
+    /// float32. Not an arithmetic route: nothing is computed on the widened numbers here.
+    fn reported_complex(
+        values: &[num_complex::Complex<Self>],
+    ) -> std::borrow::Cow<'_, [num_complex::Complex<f64>]>;
+    /// [`Self::reported_complex`] of real numbers.
+    fn reported_real(values: &[Self]) -> std::borrow::Cow<'_, [f64]>;
 }
+/// The hooks of the PAW-LCAO supercell engine, the same arithmetic at either scalar: the engine
+/// is generic in the scalar, but its bounds (`Solvable`, the archive scalar of its complex
+/// numbers) cannot be carried by every generic caller, so the trait names them once per scalar.
+macro_rules! supercell_hooks {
+    () => {
+        fn supercell_pair_action(
+            integrals: &MolecularIntegrals<Self>,
+            source: &crate::integrals::PawSupercellSource<Self>,
+            action: &crate::cholesky_force::PairAction<'_, Self>,
+        ) -> Result<(Vec<Self>, nalgebra::DMatrix<Self>)> {
+            integrals.paw_supercell_pair_action_gradient(source, action)
+        }
+        fn supercell_weighted_density_gradient(
+            integrals: &MolecularIntegrals<Self>,
+            weighted: &nalgebra::DMatrix<Self>,
+        ) -> Result<Vec<Self>> {
+            integrals.supercell_weighted_density_gradient(weighted)
+        }
+        fn prepare_supercell(
+            integrals: &MolecularIntegrals<Self>,
+        ) -> Result<crate::periodic::paw::PreparedSupercell<Self>> {
+            crate::periodic::paw::PreparedSupercell::new(integrals)
+        }
+        fn supercell_fixed_density_gradient(
+            integrals: &MolecularIntegrals<Self>,
+            prepared: &crate::periodic::paw::PreparedSupercell<Self>,
+            densities: &crate::variational_gradient::FixedDensities<Self>,
+        ) -> Result<crate::forces::Gradient<Self>> {
+            crate::periodic::paw::fixed_density_gradient_prepared(integrals, prepared, densities)
+        }
+        fn supercell_fixed_density_stress(
+            integrals: &MolecularIntegrals<Self>,
+            prepared: &crate::periodic::paw::PreparedSupercell<Self>,
+            densities: &crate::variational_gradient::FixedDensities<Self>,
+        ) -> Result<crate::periodic::paw::SupercellStress> {
+            crate::periodic::paw::fixed_density_stress_prepared(integrals, prepared, densities)
+        }
+        fn supercell_spinor_gradient(
+            integrals: &MolecularIntegrals<Self>,
+            densities: &crate::variational_gradient::FixedDensities<Self>,
+            spin_orbit: &DMatrix<num_complex::Complex<Self>>,
+        ) -> Result<crate::forces::Gradient<Self>> {
+            crate::periodic::paw::spinor_fixed_density_gradient(integrals, densities, spin_orbit)
+        }
+        fn supercell_spinor_stress(
+            integrals: &MolecularIntegrals<Self>,
+            densities: &crate::variational_gradient::FixedDensities<Self>,
+            spin_orbit: &DMatrix<num_complex::Complex<Self>>,
+        ) -> Result<crate::periodic::paw::SupercellStress> {
+            crate::periodic::paw::spinor_fixed_density_stress(integrals, densities, spin_orbit)
+        }
+        fn supercell_pair_stress(
+            integrals: &MolecularIntegrals<Self>,
+            action: &crate::cholesky_force::PairAction<'_, Self>,
+        ) -> Result<([[f64; 3]; 3], DMatrix<Self>)> {
+            integrals.pair_action_stress_core(action)
+        }
+        fn routed_gradient(
+            integrals: &MolecularIntegrals<Self>,
+            state: &crate::MeanField<Self>,
+        ) -> Result<crate::forces::Gradient<Self>> {
+            crate::periodic::paw::mean_field_gradient(integrals, state)
+        }
+        fn supercell_stress(
+            integrals: &MolecularIntegrals<Self>,
+            state: &crate::MeanField<Self>,
+        ) -> Result<crate::periodic::paw::SupercellStress> {
+            integrals.stress(state)
+        }
+        fn supercell_kohn_sham(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+            particles: [usize; 2],
+            unrestricted: bool,
+            options: &crate::ScfOptions,
+            (smearing, width): (&str, f64),
+        ) -> Result<crate::MeanField<Self>> {
+            crate::periodic::paw::kohn_sham_supercell(
+                integrals,
+                functional,
+                particles,
+                unrestricted,
+                options,
+                smearing,
+                width,
+            )
+        }
+        fn supercell_spinor_kohn_sham(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+            electrons: usize,
+            options: &crate::ScfOptions,
+            (smearing, width): (&str, f64),
+        ) -> Result<crate::MeanField<Self>> {
+            crate::periodic::paw::spinor_kohn_sham_supercell(
+                integrals, functional, electrons, options, smearing, width,
+            )
+        }
+        fn supercell_constant(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+        ) -> Result<Self> {
+            integrals.paw_supercell_constant(functional)
+        }
+        fn supercell_core(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+        ) -> Result<DMatrix<num_complex::Complex<Self>>> {
+            integrals.paw_supercell_core(functional)
+        }
+        fn supercell_augmentation(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+            center: [f64; 3],
+            grid_overlap: &DMatrix<Self>,
+        ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])> {
+            integrals.paw_supercell_augmentation(functional, center, grid_overlap)
+        }
+        fn supercell_fock(
+            integrals: &MolecularIntegrals<Self>,
+            functional: &str,
+            d: &[DMatrix<num_complex::Complex<Self>>],
+        ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)> {
+            integrals.paw_supercell_fock(functional, d)
+        }
+    };
+}
+
 impl MolecularReal for f64 {
+    fn reported_complex(
+        values: &[num_complex::Complex<Self>],
+    ) -> std::borrow::Cow<'_, [num_complex::Complex<f64>]> {
+        std::borrow::Cow::Borrowed(values)
+    }
+    fn reported_real(values: &[Self]) -> std::borrow::Cow<'_, [f64]> {
+        std::borrow::Cow::Borrowed(values)
+    }
     const OVERLAP_FLOOR: Self = 1e-10;
     const SCF_RESIDUAL_FLOOR: Self = 0.;
     const SCF_ENERGY_ULPS: Self = 0.;
@@ -285,90 +452,7 @@ impl MolecularReal for f64 {
     ) -> Result<MolecularIntegrals<Self>> {
         integrals.at_geometry(geometry)
     }
-    fn supercell_pair_action(
-        integrals: &MolecularIntegrals<Self>,
-        source: &crate::integrals::PawSupercellSource,
-        action: &crate::cholesky_force::PairAction<'_, Self>,
-    ) -> Result<(Vec<Self>, nalgebra::DMatrix<Self>)> {
-        integrals.paw_supercell_pair_action_gradient(source, action)
-    }
-    fn supercell_weighted_density_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        weighted: &nalgebra::DMatrix<Self>,
-    ) -> Result<Vec<Self>> {
-        integrals.supercell_weighted_density_gradient(weighted)
-    }
-    fn prepare_supercell(
-        integrals: &MolecularIntegrals<Self>,
-    ) -> Result<crate::periodic::paw::PreparedSupercell> {
-        crate::periodic::paw::PreparedSupercell::new(integrals)
-    }
-    fn supercell_fixed_density_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        prepared: &crate::periodic::paw::PreparedSupercell,
-        densities: &crate::variational_gradient::FixedDensities<Self>,
-    ) -> Result<crate::forces::Gradient<Self>> {
-        crate::periodic::paw::fixed_density_gradient_prepared(integrals, prepared, densities)
-    }
-    fn routed_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        state: &crate::MeanField<Self>,
-    ) -> Result<crate::forces::Gradient<Self>> {
-        integrals.float64_gradient(state)
-    }
-    fn supercell_kohn_sham(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        particles: [usize; 2],
-        unrestricted: bool,
-        options: &crate::ScfOptions,
-        (smearing, width): (&str, f64),
-    ) -> Result<crate::MeanField<Self>> {
-        crate::periodic::paw::kohn_sham_supercell(
-            integrals,
-            functional,
-            particles,
-            unrestricted,
-            options,
-            smearing,
-            width,
-        )
-    }
-    fn supercell_constant(integrals: &MolecularIntegrals<Self>, functional: &str) -> Result<Self> {
-        integrals.paw_supercell_constant(functional)
-    }
-    fn supercell_core(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-    ) -> Result<DMatrix<num_complex::Complex<Self>>> {
-        integrals.paw_supercell_core(functional)
-    }
-    fn supercell_augmentation(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        center: [f64; 3],
-        grid_overlap: &DMatrix<Self>,
-    ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])> {
-        integrals.paw_supercell_augmentation(functional, center, grid_overlap)
-    }
-    fn supercell_fock(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        d: &[DMatrix<num_complex::Complex<Self>>],
-    ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)> {
-        integrals.paw_supercell_fock(functional, d)
-    }
-    fn supercell_spinor_kohn_sham(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        electrons: usize,
-        options: &crate::ScfOptions,
-        (smearing, width): (&str, f64),
-    ) -> Result<crate::MeanField<Self>> {
-        crate::periodic::paw::spinor_kohn_sham_supercell(
-            integrals, functional, electrons, options, smearing, width,
-        )
-    }
+    supercell_hooks!();
     fn bridged_eri(eri: crate::integrals::Eri<f32>) -> Result<crate::integrals::Eri<Self>> {
         eri.into_float64()
     }
@@ -391,6 +475,19 @@ impl MolecularReal for f64 {
     }
 }
 impl MolecularReal for f32 {
+    fn reported_complex(
+        values: &[num_complex::Complex<Self>],
+    ) -> std::borrow::Cow<'_, [num_complex::Complex<f64>]> {
+        std::borrow::Cow::Owned(
+            values
+                .iter()
+                .map(|c| num_complex::Complex::new(f64::from(c.re), f64::from(c.im)))
+                .collect(),
+        )
+    }
+    fn reported_real(values: &[Self]) -> std::borrow::Cow<'_, [f64]> {
+        std::borrow::Cow::Owned(values.iter().map(|v| f64::from(*v)).collect())
+    }
     const OVERLAP_FLOOR: Self = 1e-6;
     const SCF_RESIDUAL_FLOOR: Self = 3e-5;
     const SCF_ENERGY_ULPS: Self = 16.;
@@ -419,121 +516,7 @@ impl MolecularReal for f32 {
     ) -> Result<MolecularIntegrals<Self>> {
         integrals.at_geometry(geometry)
     }
-    fn supercell_pair_action(
-        integrals: &MolecularIntegrals<Self>,
-        source: &crate::integrals::PawSupercellSource,
-        action: &crate::cholesky_force::PairAction<'_, Self>,
-    ) -> Result<(Vec<Self>, nalgebra::DMatrix<Self>)> {
-        use crate::integrals::seam;
-        let exact = seam::widened_forms(action.exact);
-        let (total, frame) = integrals
-            .engine_view()?
-            .paw_supercell_pair_action_gradient(
-                source,
-                &seam::widened_pair_action(action, &exact),
-            )?;
-        Ok((
-            total.into_iter().map(|v| v as f32).collect(),
-            seam::round_matrix(&frame),
-        ))
-    }
-    fn supercell_weighted_density_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        weighted: &nalgebra::DMatrix<Self>,
-    ) -> Result<Vec<Self>> {
-        use crate::integrals::seam;
-        let total = integrals
-            .engine_view()?
-            .supercell_weighted_density_gradient(&seam::widen_matrix(weighted))?;
-        Ok(total.into_iter().map(|v| v as f32).collect())
-    }
-    fn prepare_supercell(
-        integrals: &MolecularIntegrals<Self>,
-    ) -> Result<crate::periodic::paw::PreparedSupercell> {
-        crate::periodic::paw::PreparedSupercell::new(&integrals.engine_view()?)
-    }
-    fn supercell_fixed_density_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        prepared: &crate::periodic::paw::PreparedSupercell,
-        densities: &crate::variational_gradient::FixedDensities<Self>,
-    ) -> Result<crate::forces::Gradient<Self>> {
-        use crate::integrals::seam;
-        let gradient = crate::periodic::paw::fixed_density_gradient_prepared(
-            &integrals.engine_view()?,
-            prepared,
-            &seam::widened_densities(densities),
-        )?;
-        seam::rounded_gradient(&integrals.context, gradient)
-    }
-    fn routed_gradient(
-        integrals: &MolecularIntegrals<Self>,
-        state: &crate::MeanField<Self>,
-    ) -> Result<crate::forces::Gradient<Self>> {
-        let gradient = integrals
-            .engine_view()?
-            .float64_gradient(&state.widened_state(&integrals.context)?)?;
-        crate::integrals::seam::rounded_gradient(&integrals.context, gradient)
-    }
-    fn supercell_kohn_sham(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        particles: [usize; 2],
-        unrestricted: bool,
-        options: &crate::ScfOptions,
-        (smearing, width): (&str, f64),
-    ) -> Result<crate::MeanField<Self>> {
-        crate::periodic::paw::kohn_sham_supercell(
-            &integrals.engine_view()?,
-            functional,
-            particles,
-            unrestricted,
-            options,
-            smearing,
-            width,
-        )?
-        .rounded_state::<Self>(&integrals.context)
-    }
-    fn supercell_constant(integrals: &MolecularIntegrals<Self>, functional: &str) -> Result<Self> {
-        integrals.paw_supercell_constant(functional)
-    }
-    fn supercell_core(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-    ) -> Result<DMatrix<num_complex::Complex<Self>>> {
-        integrals.paw_supercell_core(functional)
-    }
-    fn supercell_augmentation(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        center: [f64; 3],
-        grid_overlap: &DMatrix<Self>,
-    ) -> Result<([DMatrix<Self>; 3], [[DMatrix<Self>; 3]; 3])> {
-        integrals.paw_supercell_augmentation(functional, center, grid_overlap)
-    }
-    fn supercell_fock(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        d: &[DMatrix<num_complex::Complex<Self>>],
-    ) -> Result<(Vec<DMatrix<num_complex::Complex<Self>>>, Self)> {
-        integrals.paw_supercell_fock(functional, d)
-    }
-    fn supercell_spinor_kohn_sham(
-        integrals: &MolecularIntegrals<Self>,
-        functional: &str,
-        electrons: usize,
-        options: &crate::ScfOptions,
-        (smearing, width): (&str, f64),
-    ) -> Result<crate::MeanField<Self>> {
-        crate::periodic::paw::spinor_kohn_sham_supercell(
-            &integrals.engine_view()?,
-            functional,
-            electrons,
-            options,
-            smearing,
-            width,
-        )?
-        .rounded_state::<Self>(&integrals.context)
-    }
+    supercell_hooks!();
     fn bridged_eri(eri: crate::integrals::Eri<f32>) -> Result<crate::integrals::Eri<Self>> {
         Ok(eri)
     }

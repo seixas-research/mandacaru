@@ -16,7 +16,7 @@ use crate::point_group_support::{
     SPIN_PAIR, WATER_OPERATIONS,
 };
 
-use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_math::{Context, C64};
 use mandacaru_molecular::{
     frame::{clusters, frame_moments},
     irreps::OrbitalIrreps,
@@ -70,7 +70,7 @@ fn cube() -> Vec<[f64; 3]> {
 fn a_tetrahedron_of_hydrogens_splits_into_a1_and_t2_with_distinct_signatures() {
     let (ctx, points) = hydrogens(&tetrahedron());
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (sym, irreps) = irreps_of(&base, &state);
         assert_eq!(
@@ -106,7 +106,7 @@ fn a_tetrahedron_of_hydrogens_splits_into_a1_and_t2_with_distinct_signatures() {
 fn a_cube_of_hydrogens_has_multiplets_1_3_3_1_with_the_d2h_decomposition_of_a_hand_table() {
     let (ctx, points) = hydrogens(&cube());
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (sym, irreps) = irreps_of(&base, &state);
         assert_eq!(sizes(&sym), [1, 1, 3, 3]);
@@ -159,7 +159,7 @@ fn an_octahedron_pair_is_resolved_by_the_group_frame_and_that_frame_ignores_the_
     ];
     let (ctx, points) = hydrogens(&points);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let mut state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (sym, irreps) = irreps_of(&base, &state);
         assert_eq!(sizes(&sym), [1, 2, 3]);
@@ -284,7 +284,7 @@ fn a_hexagonal_ring_has_multiplets_1_1_2_2_at_the_orbital_tolerance() {
         .collect();
     let (ctx, points) = hydrogens(&points);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (sym, irreps) = irreps_of(&base, &state);
         assert_eq!(sizes(&sym), [1, 1, 2, 2]);
@@ -371,7 +371,7 @@ fn a_bent_triatomic_has_two_a1_orbitals_and_one_b1_in_c2v() {
     let (a, b, c) = (1.3, 0.8, 1.0);
     let (ctx, points) = hydrogens(&[[a, 0., -b], [-a, 0., -b], [0., 0., c]]);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let mut state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (sym, irreps) = irreps_of(&base, &state);
         assert_eq!(sizes(&sym), [1, 1, 1]);
@@ -423,7 +423,7 @@ fn an_active_model_with_symmetry_carries_its_irreps_and_point_characters_and_pru
     let (a, b, c) = (1.3, 0.8, 1.0);
     let (ctx, points) = hydrogens(&[[a, 0., -b], [-a, 0., -b], [0., 0., c]]);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let mut model = state
             .active_model(&base, r#"{"orbitals": 3, "symmetry": true}"#)
@@ -662,7 +662,7 @@ fn tetrahedron_and_spinor_degenerate_clusters_resolve_via_point_group_frame() {
     let raw = [[s, s, s], [s, -s, -s], [-s, s, -s], [-s, -s, s]];
     let (ctx, points) = hydrogens(&raw);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         state.require_frame().unwrap();
         let model = state.model(&base).unwrap();

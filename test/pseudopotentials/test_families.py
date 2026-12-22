@@ -29,6 +29,15 @@ class TestBasisArgumentIsHonored:
         assert calc._basis["size"] == "DZP"
         assert calc._basis_spec is None
 
+    @pytest.mark.parametrize("name", ["PAW-LCAO", "UPAW-LCAO"])
+    def test_the_default_size_is_double_zeta_polarized(self, name):
+        from mandacaru.integrations.basis_recipe import element_recipe
+        family = resolve_family(name)
+        recipe = element_recipe(family, {}, "H", None)
+        assert (recipe["zetas"], recipe["polarizations"]) == (2, 1)
+        named = element_recipe(family, {"size": "SZ"}, "H", None)
+        assert (named["zetas"], named["polarizations"]) == (1, 0)
+
     @pytest.mark.parametrize("name", ["UPAW-LCAO", "upaw-lcao",
                                       "unitary-paw-lcao", "Unitary-PAW-LCAO"])
     def test_the_family_is_accepted_by_every_alias(self, name):

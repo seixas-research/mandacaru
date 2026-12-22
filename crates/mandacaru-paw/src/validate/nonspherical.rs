@@ -577,7 +577,7 @@ fn xc_numeric_side(
 
 /// Every term of every state of [`states`] for `ds`.
 pub fn check(ctx: &Context, ds: &PawDataset) -> Result<Vec<Report>> {
-    let species = Species::from_dataset(ctx, ds, false, true)?;
+    let species = Species::from_dataset(ctx, ds, false)?;
     let projectors = layout(&view(&species));
     let production = SphereXc::<f64>::new(&species, &ds.xc, SPHERE_DEGREE)?;
     let fine = SphereXc::<f64>::with_radial_stride(&species, &ds.xc, 47, Some(1))?;

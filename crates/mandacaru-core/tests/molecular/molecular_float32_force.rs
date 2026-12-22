@@ -44,7 +44,9 @@ const SPINOR_R2SCAN_ULPS: f64 = 1280.;
 const SPINOR_HSE06_ULPS: f64 = 1536.;
 const SPINOR_HF_ULPS: f64 = 1024.;
 const FIXED_DENSITY_ULPS: f64 = 40.;
-const SUPERCELL_ULPS: f64 = 32.;
+/// Native float32 supercell engine (state converged to 1e-6): 3.545e-6 over 0.1740 (171 epsilons);
+/// the earlier 32 was the float64 engine's result rounded once.
+const SUPERCELL_ULPS: f64 = 256.;
 
 /// `ulps` float32 epsilons times the force `scale`.
 fn bound(ulps: f64, scale: f64) -> f64 {
@@ -86,16 +88,9 @@ fn a_float32_all_electron_water_force_is_the_float64_force_to_float32_accuracy()
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
         let spec = r#"{"name":"HAO"}"#;
-        let wide = MolecularIntegrals::new(
-            &ctx,
-            geometry.clone(),
-            grid.clone(),
-            spec,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let wide =
+            MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
+                .unwrap();
         let basis = Basis::build(&ctx, &geometry, spec).unwrap();
         let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();
         let narrow = MolecularIntegrals::<f32>::build(
@@ -349,11 +344,11 @@ fn a_float32_fixed_density_gradient_is_the_float64_one_to_float32_accuracy() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The force of a PAW-LCAO supercell, whose engine is float64: a float32 supercell (its function
-/// stacks stored in float32, its one-body matrices and frame float32, its Hartree-Fock state float32)
-/// takes its force across the seam, the state widened exactly and the force rounded once.
+/// The force of a PAW-LCAO supercell, whose engine is generic in the scalar: a float32 supercell
+/// (its blocks, columns, one-body matrices, frame, Hartree-Fock state and force all float32) gives
+/// the float64 force to float32 accuracy.
 #[test]
-fn a_float32_paw_supercell_force_crosses_the_seam_and_is_the_float64_force_to_float32_accuracy() {
+fn a_float32_paw_supercell_force_is_the_float64_force_to_float32_accuracy() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let cell = hydrogen_chain_cell();
@@ -427,6 +422,51 @@ fn a_float32_paw_supercell_force_crosses_the_seam_and_is_the_float64_force_to_fl
         );
         assert_eq!(flipped, 0);
         assert!(worst <= limit, "{worst:e} > {limit:e}");
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// A float32 molecule on a periodic supercell runs end to end in float32 (the supercell is no
+/// longer a float64-only calculation): its analytic crystal stress is formed in the scalar of the
+/// calculation and agrees with the float64 stress to float32 accuracy.
+#[test]
+fn a_float32_molecule_on_a_paw_supercell_runs_and_its_stress_is_the_float64_stress() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        let cell = hydrogen_chain_cell();
+        let spacing = (0..3)
+            .map(|a| cell.lattice.column(a).norm() / cell.shape[a] as f64)
+            .fold(0f64, f64::max);
+        let setup = |precision: &str| {
+            Arc::new(cells_with_pins_in(
+                &ctx, "lda-sr", false, &cell, 1, [0.; 3], "SZ", spacing, precision,
+            ))
+        };
+        let mesh = [1, 1, 1];
+        let wide = MolecularIntegrals::paw_supercell(&ctx, setup("float64"), mesh, None).unwrap();
+        let narrow =
+            MolecularIntegrals::<f32>::paw_supercell_as(&ctx, setup("float32"), mesh, None)
+                .unwrap();
+        let n = wide.neutral_electrons();
+        let run = |tolerance: f64| ScfOptions {
+            tolerance,
+            ..ScfOptions::default()
+        };
+        let state64 = wide.mean_field("rhf", [n / 2, n / 2], &run(1e-10)).unwrap();
+        let state32 = narrow
+            .mean_field("rhf", [n / 2, n / 2], &run(1e-6))
+            .unwrap();
+        assert!(state32.converged);
+        let s64 = wide.stress(&state64).unwrap().voigt();
+        let s32 = narrow.stress(&state32).unwrap().voigt();
+        let scale = largest(&s64);
+        for (a, b) in s32.iter().zip(&s64) {
+            assert!(a.is_finite());
+            assert!(
+                (a - b).abs() <= 1e-3 * scale,
+                "float32 stress {a:e} against float64 {b:e} (largest {scale:e})"
+            );
+        }
     }
     assert_eq!(ctx.memory_used(), 0);
 }

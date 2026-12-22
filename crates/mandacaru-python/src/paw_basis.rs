@@ -99,6 +99,7 @@ fn paw_basis<'py>(
             entry.set_item("r_cut", p.r_cut)?;
             entry.set_item("r_char", p.r_char)?;
             entry.set_item("reference_radius", p.reference_radius)?;
+            entry.set_item("orbital_zeta", p.orbital_zeta)?;
             out.set_item("polarization", entry)?;
         }
     }

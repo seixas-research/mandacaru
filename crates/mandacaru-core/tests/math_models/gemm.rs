@@ -180,3 +180,66 @@ fn the_complex_product_on_interleaved_storage_is_the_planes_product() {
     complex_matmul_against_the_definition::<f64>(1e-12);
     complex_matmul_against_the_definition::<f32>(2e-4);
 }
+
+/// The platform's complex product gives the same bits whatever the address of its output: the
+/// `bands x bands` matrices of an eigensolver sit wherever the allocator puts them, and a result
+/// that depended on it would differ from one process to the next.
+fn complex_product_ignores_the_output_address<T: mandacaru_math::Real>() {
+    use mandacaru_math::gemm::{complex_multiply, ComplexMut, ComplexRef};
+    use num_complex::Complex;
+    let element = std::mem::size_of::<Complex<T>>();
+    let sample = |len: usize, seed: f64| -> Vec<Complex<T>> {
+        (0..len)
+            .map(|i| {
+                let t = i as f64 * 0.37 + seed;
+                Complex::new(T::constant(t.sin()), T::constant((1.3 * t).cos()))
+            })
+            .collect()
+    };
+    // An odd row count, the shape of a plane-wave block with a few hundred waves.
+    let (n, m, k) = (689, 8, 8);
+    let (a, b) = (sample(n * m, 0.1), sample(n * k, 0.7));
+    let mut results: Vec<Vec<Complex<T>>> = Vec::new();
+    for shift in 0..(64 / element) {
+        let mut buffer = vec![Complex::new(T::ZERO, T::ZERO); m * k + 64];
+        let start = (64 - (buffer.as_ptr() as usize) % 64) % 64 / element + shift;
+        complex_multiply(
+            true,
+            ComplexRef {
+                values: &a,
+                rows: n,
+                columns: m,
+                leading: n,
+            },
+            ComplexRef {
+                values: &b,
+                rows: n,
+                columns: k,
+                leading: n,
+            },
+            ComplexMut {
+                values: &mut buffer[start..start + m * k],
+                rows: m,
+                columns: k,
+                leading: m,
+            },
+            Complex::new(T::ONE, T::ZERO),
+            Complex::new(T::ZERO, T::ZERO),
+        )
+        .unwrap();
+        results.push(buffer[start..start + m * k].to_vec());
+    }
+    for (shift, r) in results.iter().enumerate() {
+        assert!(
+            r.iter().zip(&results[0]).all(|(x, y)| x == y),
+            "{} output shifted by {shift} elements differs from the aligned one",
+            T::PRECISION.name()
+        );
+    }
+}
+
+#[test]
+fn the_platform_complex_product_gives_the_same_bits_at_every_output_address() {
+    complex_product_ignores_the_output_address::<f64>();
+    complex_product_ignores_the_output_address::<f32>();
+}

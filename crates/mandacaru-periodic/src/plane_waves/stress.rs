@@ -543,7 +543,7 @@ where
         ctx,
         geometry.inputs(setup, &cores),
         geometry.layout(setup, medium),
-        setup.operators()?.rounded::<R>(),
+        setup.operators_in::<R>()?,
     )?
     .with_net_charge(net_charge);
     let volume = R::constant(n as f64 * medium.grid.index.dv());

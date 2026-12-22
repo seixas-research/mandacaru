@@ -77,12 +77,18 @@ fn periodic_float32_sample_storage_preserves_float64_band_matrices() {
             assert_eq!(a.overlap, b.overlap);
         }
         let a = float64.solve(&Options::default()).unwrap();
-        let b = float32.solve(&Options::default()).unwrap();
+        // A float32 file loads in the float64 container and is rounded once into `Crystal<f32>`,
+        // which solves in float32 arithmetic.
+        let b = float32
+            .converted::<f32>()
+            .unwrap()
+            .solve(&Options::default())
+            .unwrap();
         assert!(a.converged && b.converged);
         // The float32 crystal runs its SCF in float32 arithmetic: the energy agrees to what a sum
         // of the cell's terms resolves there, 16 float32 epsilons per Hartree of its magnitude
         // (measured 1.2, 1.145e-6 Ha; the plain float32 Hartree sum gave 6.0, 5.5e-6 Ha).
-        let difference = (a.extrapolated_energy - b.extrapolated_energy).abs();
+        let difference = (a.extrapolated_energy - f64::from(b.extrapolated_energy)).abs();
         let bound = 16.0 * f64::from(f32::EPSILON) * a.extrapolated_energy.abs().max(1.0);
         println!(
             "float32 silicon |dE| = {difference:.3e} Ha ({:.1} float32 epsilons per Ha of |E|; bound {bound:.3e} Ha)",

@@ -435,12 +435,19 @@ impl PointGroup {
 
     /// `(1/n) sum_s R_s g R_s^T` for a rank-2 tensor `g[a][b]` (a strain derivative).
     pub fn tensor(&self, g: &mut [[f64; 3]; 3]) {
+        self.tensor_in::<f64>(g)
+    }
+
+    /// [`Self::tensor`] of a tensor of the scalar `R`: the rotations (geometry) are rounded once
+    /// into `R` and the average is formed in it.
+    pub fn tensor_in<R: mandacaru_math::Real>(&self, g: &mut [[R; 3]; 3]) {
         let source = Matrix3::from_fn(|a, b| g[a][b]);
-        let mut sum = Matrix3::zeros();
+        let mut sum = Matrix3::<R>::zeros();
         for r in &self.rotations {
+            let r = r.map(R::constant);
             sum += r * source * r.transpose();
         }
-        sum /= self.len() as f64;
+        sum /= R::constant(self.len() as f64);
         for a in 0..3 {
             for b in 0..3 {
                 g[a][b] = sum[(a, b)];

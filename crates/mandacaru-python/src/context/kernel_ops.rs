@@ -222,30 +222,43 @@ impl PyContext {
             )
             .map_err(error)?,
         };
-        py.detach(|| match precision {
-            mandacaru_math::storage::Precision::Float32 => {
-                let basis = mandacaru_basis::Basis::build(&self.inner, &geometry, basis_spec)?;
-                let samples = basis.sample(&self.inner, &grid, precision)?;
-                molecular::PyIntegrals::float32(
-                    mandacaru_molecular::MolecularIntegrals::<f32>::build(
+        py.detach(|| {
+            // A `"hubbard"` key of the recipe is the `hubbard_u` request of an all-electron basis
+            // (the shells are formed from the built basis); the recipe reader never sees it.
+            let (basis_spec, request) = split_hubbard(basis_spec)?;
+            let basis_spec = basis_spec.as_str();
+            match precision {
+                mandacaru_math::storage::Precision::Float32 => {
+                    let basis = mandacaru_basis::Basis::build(&self.inner, &geometry, basis_spec)?;
+                    let samples = basis.sample(&self.inner, &grid, precision)?;
+                    let built = mandacaru_molecular::MolecularIntegrals::<f32>::build(
                         &self.inner,
                         (geometry, grid, basis),
                         samples,
                         (kinetic, cholesky_tolerance),
-                    )?,
-                )
+                    )?;
+                    let built = match &request {
+                        Some(request) => built.with_atomic_hubbard(request)?,
+                        None => built,
+                    };
+                    Ok(molecular::PyIntegrals::float32(built))
+                }
+                mandacaru_math::storage::Precision::Float64 => {
+                    let built = mandacaru_molecular::MolecularIntegrals::new(
+                        &self.inner,
+                        geometry,
+                        grid,
+                        basis_spec,
+                        kinetic,
+                        cholesky_tolerance,
+                    )?;
+                    let built = match &request {
+                        Some(request) => built.with_atomic_hubbard(request)?,
+                        None => built,
+                    };
+                    Ok(molecular::PyIntegrals::wide(built))
+                }
             }
-            mandacaru_math::storage::Precision::Float64 => Ok(molecular::PyIntegrals::wide(
-                mandacaru_molecular::MolecularIntegrals::new(
-                    &self.inner,
-                    geometry,
-                    grid,
-                    basis_spec,
-                    kinetic,
-                    cholesky_tolerance,
-                    precision,
-                )?,
-            )),
         })
         .map_err(error)
     }
@@ -281,8 +294,8 @@ impl PyContext {
         }
         let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
         py.detach(|| match precision {
-            mandacaru_math::storage::Precision::Float32 => {
-                molecular::PyIntegrals::float32(mandacaru_molecular::paw::build_float32(
+            mandacaru_math::storage::Precision::Float32 => Ok(molecular::PyIntegrals::float32(
+                mandacaru_molecular::paw::build_float32(
                     &self.inner,
                     geometry.inner.clone(),
                     grid.inner.clone(),
@@ -290,8 +303,8 @@ impl PyContext {
                     tables,
                     kinetic,
                     cholesky_tolerance,
-                )?)
-            }
+                )?,
+            )),
             mandacaru_math::storage::Precision::Float64 => Ok(molecular::PyIntegrals::wide(
                 mandacaru_molecular::paw::build(
                     &self.inner,
@@ -301,7 +314,6 @@ impl PyContext {
                     tables,
                     kinetic,
                     cholesky_tolerance,
-                    precision,
                 )?,
             )),
         })
@@ -642,4 +654,22 @@ impl PyContext {
             .map_err(error)?;
         array(py, &[atoms, 3], projected.as_slice().to_vec())
     }
+}
+
+/// The recipe `spec` without its `"hubbard"` key and that key's `hubbard_u` request, if any.
+fn split_hubbard(
+    spec: &str,
+) -> Result<(String, Option<mandacaru_models::hubbard_request::Request>), Error> {
+    let mut value: serde_json::Value = serde_json::from_str(spec)
+        .map_err(|e| Error::Invalid(format!("the basis recipe is not JSON: {e}")))?;
+    let Some(text) = value.as_object_mut().and_then(|o| o.remove("hubbard")) else {
+        return Ok((spec.to_string(), None));
+    };
+    let text = text.as_str().ok_or_else(|| {
+        Error::Invalid("the recipe's hubbard key is the request's JSON text".into())
+    })?;
+    Ok((
+        value.to_string(),
+        Some(mandacaru_models::hubbard_request::Request::parse(text)?),
+    ))
 }

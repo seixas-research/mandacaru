@@ -34,7 +34,6 @@ pub fn chain(ctx: &Context, atoms: usize, virtual_orbitals: usize) -> MolecularI
         &format!(r#"{{"name":"HAO","virtual_orbitals":{virtual_orbitals}}}"#),
         "spectral",
         None,
-        Default::default(),
     )
     .unwrap()
 }

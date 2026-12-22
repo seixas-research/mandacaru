@@ -6,7 +6,7 @@
 //! calculator validated as plain values, and return the engine's `(key, text)`
 //! lines as an ordered `dict`; nothing is formatted or computed here.
 use super::error;
-use super::molecular::{PyIntegrals, PyModel};
+use super::molecular::{with_molecule, with_source, PyIntegrals, PyModel};
 use super::periodic_group::PeriodicResultView;
 use super::persistence::PySnapshot;
 use super::quantum::{with_problem, PyQuantumProblem};
@@ -14,6 +14,7 @@ use mandacaru_algebra::Encoding;
 use mandacaru_engine::run_log::{self, Fields};
 use mandacaru_math::derived;
 use mandacaru_math::Real;
+use mandacaru_molecular::real::MolecularReal;
 use mandacaru_quantum::pools;
 use pyo3::conversion::FromPyObjectOwned;
 use pyo3::{
@@ -69,9 +70,9 @@ fn rows<'py>(py: Python<'py>, rows: Vec<run_log::ScfRow>) -> PyResult<Bound<'py,
 
 /// The Cholesky line's facts of the integrals (`integrals_report`), read without building them.
 fn cholesky(integrals: &PyIntegrals) -> PyResult<run_log::Cholesky> {
-    let inner = &integrals.inner;
+    with_molecule!(&integrals.inner, (R, inner) => {
     let factors = if inner.has_eri() {
-        inner.eri().map_err(error)?.report().cholesky
+        R::whole_eri(inner).map_err(error)?.report().cholesky
     } else {
         None
     };
@@ -81,11 +82,17 @@ fn cholesky(integrals: &PyIntegrals) -> PyResult<run_log::Cholesky> {
         residual_ha: factors.and_then(|(_, residual)| residual),
         basis_functions: inner.m(),
     })
+    })
 }
 
 /// What the double-factorized tensor of `model` kept, `None` for a model without one.
 fn factorized(model: &PyModel) -> Option<run_log::Factorized> {
-    let model = &model.source;
+    with_source!(&model.source, (R, model) => factorized_of(model))
+}
+/// [`factorized`] of a model at the scalar `R`.
+fn factorized_of<R: mandacaru_molecular::real::MolecularReal>(
+    model: &mandacaru_molecular::transform::Model<R>,
+) -> Option<run_log::Factorized> {
     if let Some(f) = &model.factorized {
         Some(run_log::Factorized {
             kept: f.kept,
@@ -93,12 +100,12 @@ fn factorized(model: &PyModel) -> Option<run_log::Factorized> {
             leaves: f.leaves.len(),
             candidates: f.candidates,
             stored_numbers: f.stored_numbers(),
-            error_bound_ha: f.error_bound,
+            error_bound_ha: f.error_bound.report(),
             gap: f
                 .truncation_gap
                 .as_ref()
-                .map(|gap| (gap.relative, gap.leaf)),
-            crossing_distance_bohr: f.crossing().map(|crossing| crossing.distance),
+                .map(|gap| (gap.relative.report(), gap.leaf)),
+            crossing_distance_bohr: f.crossing().map(|crossing| crossing.distance.report()),
         })
     } else {
         model
@@ -110,7 +117,7 @@ fn factorized(model: &PyModel) -> Option<run_log::Factorized> {
                 leaves: f.leaves.len(),
                 candidates: f.candidates,
                 stored_numbers: f.stored_numbers(),
-                error_bound_ha: f.error_bound,
+                error_bound_ha: f.error_bound.report(),
                 gap: None,
                 crossing_distance_bohr: None,
             })
@@ -156,13 +163,13 @@ fn run_log_electrons<'py>(
         let crystal = periodic.crystal();
         let block = run_log::crystal_electrons(&run_log::CrystalElectrons {
             grid_spacing: spacing()?,
-            grid: (&crystal.grid).into(),
+            grid: crystal.grid,
             kpoints: kpts,
-            kpoints_used: crystal.points.len(),
+            kpoints_used: crystal.points,
             charge: charge()?,
             spin_polarized: crystal.spins == 2,
             spinor: crystal.spinor,
-            basis_functions: crystal.m,
+            basis_functions: crystal.basis_functions,
             electrons: crystal.electrons,
         })
         .map_err(error)?;
@@ -199,7 +206,7 @@ fn run_log_electrons<'py>(
             };
             Some(run_log::Discretization {
                 grid_spacing: spacing()?,
-                grid: (&integrals.inner.grid).into(),
+                grid: with_molecule!(&integrals.inner, (R, inner) => &inner.grid).into(),
                 kinetic,
                 two_body,
                 kpoints: kpts,
@@ -335,7 +342,7 @@ fn run_log_crystal_scf_setup<'py>(
     let periodic = PeriodicResultView::of(&periodic)?;
     let options = periodic.options();
     let block = run_log::crystal_scf_setup(&run_log::CrystalScf {
-        functional: periodic.crystal().functional.clone(),
+        functional: periodic.crystal().functional,
         max_iterations: options.max_iterations,
         tolerance: options.tolerance,
         density_tolerance: options.density_tolerance,
@@ -456,25 +463,23 @@ fn run_log_active_space<'py>(
         .iter()
         .map(|group| require::<String>(group, "description"))
         .collect::<PyResult<Vec<_>>>()?;
-    let (fields, tables) = run_log::active_space(
+    let (fields, tables) = with_source!(&model.source, (R, source) => run_log::active_space(
         method,
-        &model.source.frozen_indices,
-        &model.source.orbital_indices,
+        &source.frozen_indices,
+        &source.orbital_indices,
         orbitals,
         &descriptions,
-        model
-            .source
+        source
             .orbital_irreps
             .as_ref()
-            .map(|irreps| irreps.summary(&model.source.orbital_indices))
+            .map(|irreps| irreps.summary(&source.orbital_indices))
             .as_deref(),
-        model
-            .source
+        source
             .two_body_blocking
             .as_ref()
             .map(|blocking| blocking.summary())
             .as_deref(),
-    );
+    ));
     let out = PyDict::new(py);
     for (name, rows) in tables {
         out.set_item(name, rows)?;
@@ -906,8 +911,9 @@ fn integrals_report<'py>(
     integrals: PyRef<'_, PyIntegrals>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    let report = if integrals.inner.has_eri() {
-        Some(integrals.inner.eri().map_err(error)?.report())
+    with_molecule!(&integrals.inner, (R, inner) => {
+    let report = if inner.has_eri() {
+        Some(R::whole_eri(inner).map_err(error)?.report())
     } else {
         None
     };
@@ -919,22 +925,15 @@ fn integrals_report<'py>(
     let cholesky = report.as_ref().and_then(|r| r.cholesky);
     out.set_item("cholesky_rank", cholesky.map(|(rank, _)| rank))?;
     out.set_item("cholesky_residual", cholesky.and_then(|(_, r)| r))?;
-    out.set_item(
-        "cholesky_tolerance_ha",
-        integrals.inner.cholesky_tolerance(),
-    )?;
-    out.set_item("n_orbitals", integrals.inner.m())?;
-    out.set_item("overlap_min", integrals.inner.overlap_min)?;
+    out.set_item("cholesky_tolerance_ha", inner.cholesky_tolerance())?;
+    out.set_item("n_orbitals", inner.m())?;
+    out.set_item("overlap_min", inner.overlap_min)?;
     out.set_item(
         "atom_of_orbital",
-        integrals
-            .inner
-            .basis
-            .orbitals
-            .iter()
-            .map(|o| o.atom)
-            .collect::<Vec<_>>(),
+        inner.basis.orbitals.iter().map(|o| o.atom).collect::<Vec<_>>(),
     )?;
+    Ok::<(), PyErr>(())
+    })?;
     Ok(out)
 }
 
@@ -1010,17 +1009,17 @@ fn paw_diffuse_box<'py>(
     integrals: PyRef<'_, PyIntegrals>,
     cuts: Vec<Vec<f64>>,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let inner = &integrals.inner;
-    let Some(setup) = inner
-        .paw_setup
-        .as_ref()
-        .filter(|s| s.diffuse_functions() > 0)
-    else {
-        return Ok(None);
-    };
-    let report = py
-        .detach(|| setup.diffuse_box(&inner.grid, &cuts))
-        .map_err(error)?;
+    let report = with_molecule!(&integrals.inner, (R, inner) => {
+        let Some(setup) = inner
+            .paw_setup
+            .as_ref()
+            .filter(|s| s.diffuse_functions() > 0)
+        else {
+            return Ok(None);
+        };
+        py.detach(|| setup.diffuse_box(&inner.grid, &cuts))
+            .map_err(error)?
+    });
     let out = PyDict::new(py);
     out.set_item("ratios", report.ratios)?;
     out.set_item("rows", report.rows)?;

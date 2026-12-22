@@ -293,19 +293,25 @@ impl Conjugation {
     }
 
     /// The functions: `X(-k)` of an operator `X(k)` in the crystal's rows.
-    pub fn operator(&self, x: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+    pub fn operator<R: mandacaru_math::Real>(
+        &self,
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
         let m = self.functions.len();
         if x.shape() != (m, m) {
             return Err(invalid("an operator block has one row per function"));
         }
         Ok(DMatrix::from_fn(m, m, |i, j| {
             let ((a, si), (b, sj)) = (self.functions[i], self.functions[j]);
-            x[(a, b)].conj() * (si * sj)
+            x[(a, b)].conj() * R::constant(si * sj)
         }))
     }
 
     /// `C(-k)` of the projections `C(k)` (functions by projectors).
-    pub fn projections(&self, c: &DMatrix<C64>) -> Result<DMatrix<C64>> {
+    pub fn projections<R: mandacaru_math::Real>(
+        &self,
+        c: &DMatrix<Complex<R>>,
+    ) -> Result<DMatrix<Complex<R>>> {
         let (m, p) = (self.functions.len(), self.projectors.len());
         if c.shape() != (m, p) {
             return Err(invalid(
@@ -314,7 +320,7 @@ impl Conjugation {
         }
         Ok(DMatrix::from_fn(m, p, |i, j| {
             let ((a, si), (b, sj)) = (self.functions[i], self.projectors[j]);
-            c[(a, b)].conj() * (si * sj)
+            c[(a, b)].conj() * R::constant(si * sj)
         }))
     }
 
@@ -398,14 +404,14 @@ impl Conjugation {
 
     /// The point at `-k` of `source`: the point listed at the fractional vector `fractional`
     /// (Cartesian `k`, weight `weight`), every block conjugated. A spin-orbit term is refused.
-    pub fn point(
+    pub fn point<R: mandacaru_math::Real>(
         &self,
         ctx: &Context,
-        source: &KPoint,
+        source: &KPoint<R>,
         fractional: [f64; 3],
         k: [f64; 3],
-        weight: f64,
-    ) -> Result<KPoint> {
+        weight: R,
+    ) -> Result<KPoint<R>> {
         if source.spin_orbit.is_some() {
             return Err(Error::Unsupported(
                 "the spin-orbit term of a crystal point is not paired by conjugation".into(),

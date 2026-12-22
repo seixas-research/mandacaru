@@ -293,25 +293,70 @@ fn chain_build(
         skew,
         environment,
         "float64",
+        None,
     )
+    .into_wide()
 }
 
 /// [`chain`] (or [`chain_symmetric`], which keeps its space group) on the context `ctx`, whatever
 /// its threads, layout and memory limit.
 pub fn chain_in(ctx: Context, size: [usize; 3], symmetry: bool) -> (Context, Wannier) {
     chain_on_context(
-        ctx, size, None, "lda-sr", false, symmetry, [0.; 2], None, "float64",
+        ctx, size, None, "lda-sr", false, symmetry, [0.; 2], None, "float64", None,
     )
+    .into_wide()
 }
 
-/// [`chain`] solved and localized in `precision` (`"float32"` or `"float64"`), on the restricted
-/// chain, or with `spinor` the noncollinear one on the `lda-fr` set.
-pub fn chain_in_precision(size: [usize; 3], precision: &str, spinor: bool) -> (Context, Wannier) {
+/// What the chain's builder localized: the float64 calculation, or the float32 one (a float32
+/// crystal and its result are narrowed once and localized, screened and downfolded as
+/// `Wannier<f32>`).
+pub enum Chain {
+    Wide(Context, Wannier),
+    Narrow(Context, Wannier<f32>),
+}
+
+impl Chain {
+    fn into_wide(self) -> (Context, Wannier) {
+        match self {
+            Chain::Wide(ctx, wannier) => (ctx, wannier),
+            Chain::Narrow(..) => panic!("a float32 chain is not a float64 one"),
+        }
+    }
+}
+
+/// The chain solved and localized in float64, on the restricted chain (`moments`: two spin
+/// channels), or with `spinor` the noncollinear one on the `lda-fr` set; `hubbard` is a DFT+U
+/// request (JSON) on the atoms.
+pub fn chain_wide(
+    size: [usize; 3],
+    spinor: bool,
+    moments: Option<[f64; 2]>,
+    hubbard: Option<&str>,
+) -> (Context, Wannier) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let set = if spinor { "lda-fr" } else { "lda-sr" };
     chain_on_context(
-        ctx, size, None, set, spinor, false, [0.; 2], None, precision,
+        ctx, size, moments, set, spinor, false, [0.; 2], None, "float64", hubbard,
     )
+    .into_wide()
+}
+
+/// [`chain_wide`] in float32: the crystal is solved in float32 and the localization, the
+/// screening and the downfolding run on the `Wannier<f32>` it returns.
+pub fn chain_narrow(
+    size: [usize; 3],
+    spinor: bool,
+    moments: Option<[f64; 2]>,
+    hubbard: Option<&str>,
+) -> (Context, Wannier<f32>) {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let set = if spinor { "lda-fr" } else { "lda-sr" };
+    match chain_on_context(
+        ctx, size, moments, set, spinor, false, [0.; 2], None, "float32", hubbard,
+    ) {
+        Chain::Narrow(ctx, wannier) => (ctx, wannier),
+        Chain::Wide(..) => panic!("a float32 chain is localized in float32"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,7 +370,8 @@ fn chain_on_context(
     skew: [f64; 2],
     environment: Option<&str>,
     precision: &str,
-) -> (Context, Wannier) {
+    hubbard: Option<&str>,
+) -> Chain {
     let root =
         std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap()).join(dataset_set);
     let path = root.join("H.parquet");
@@ -370,21 +416,46 @@ fn chain_on_context(
         filter_cutoff: None,
         sigma: None,
         dataset_files: Some(files),
-        hubbard_u: None,
+        hubbard_u: hubbard
+            .map(|spec| mandacaru_models::hubbard_request::Request::parse(spec).unwrap()),
         charge: None,
     };
     let datasets = vec![Arc::new(dataset(&ctx, dataset_set, "H"))];
     let setup = Arc::new(create_setup(&ctx, input, datasets).unwrap());
+    let scf = Scf {
+        tolerance: 1e-9,
+        density_tolerance: 1e-7,
+        ..Scf::default()
+    };
+    if precision == "float32" {
+        // The crystal is solved and localized as `Crystal<f32>`.
+        assert!(
+            environment.is_none(),
+            "the float32 chain has no environment"
+        );
+        let crystal = Arc::new(setup.build_in::<f32>(&ctx).unwrap());
+        let state = Arc::new(crystal.solve(&scf).unwrap());
+        assert!(state.converged);
+        let request = json!({
+            "size": size,
+            "trials": [
+                {"center": [2.3, 4., 4.], "orbital": "s", "label": "H0"},
+                {"center": [3.7, 4. + skew[0], 4. + skew[1]], "orbital": "s", "label": "H1"},
+            ],
+        });
+        let wannier = Wannier::build(
+            crystal,
+            state,
+            setup,
+            &request.to_string(),
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(wannier.channels[0].localized.converged);
+        return Chain::Narrow(ctx, wannier);
+    }
     let crystal = Arc::new(setup.build(&ctx).unwrap());
-    let state = Arc::new(
-        crystal
-            .solve(&Scf {
-                tolerance: 1e-9,
-                density_tolerance: 1e-7,
-                ..Scf::default()
-            })
-            .unwrap(),
-    );
+    let state = Arc::new(crystal.solve(&scf).unwrap());
     assert!(state.converged);
     let request = if environment.is_some() {
         // Every band kept, the lowest one frozen: the subspace of the one function.
@@ -413,7 +484,7 @@ fn chain_on_context(
     )
     .unwrap();
     assert!(wannier.channels[0].localized.converged);
-    (ctx, wannier)
+    Chain::Wide(ctx, wannier)
 }
 
 pub fn request(functions: Option<Vec<(usize, [i64; 3])>>) -> Request {

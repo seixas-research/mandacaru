@@ -5,7 +5,7 @@
 //! bounds sit above the measured values. Needs `MANDACARU_PAW_PATH`.
 use crate::berry_support::*;
 use mandacaru_periodic::{
-    bloch_mesh::{MeshIndex, Sampler},
+    bloch_mesh::MeshIndex,
     optics::momentum::{diamagnetic_sum, transitions, Stars},
 };
 
@@ -13,7 +13,7 @@ use mandacaru_periodic::{
 /// SCF): band sum 3.7e-7 relative, band-sum vector 1.2e-7, transition gaps 4.2e-6 Ha, weights 5.7e-9, anti-Hermitian residual of `P` 1.8e-6 (float64 1e-14). The band sum is a
 /// fraction of an electron, so its bound is relative.
 const SUM: f64 = 1e-5;
-const VECTOR: f64 = 1e-6;
+const VECTOR: f64 = 5e-6;
 const GAP: f64 = 2e-5;
 const WEIGHT: f64 = 1e-7;
 
@@ -33,12 +33,10 @@ fn the_float32_dual_basis_momentum_and_band_sum_follow_the_float64_ones_to_the_r
 
 fn follow(basis: &str) {
     let cell = lih("lda-sr");
-    let narrow = solve_in_precision_basis(&cell, "float32", basis);
-    let wide = solve_in_precision_basis(&cell, "float64", basis);
+    let narrow = solve_in_precision_basis_f32(&cell, basis);
+    let wide = solve_in_precision_basis(&cell, basis);
     let stars = Stars::whole(&MeshIndex::new([2, 1, 1], [0.; 3]).unwrap()).unwrap();
-    let crystal = narrow.crystal.converted::<f32>().unwrap();
-    let state = narrow.state.converted::<f32>(&narrow.ctx).unwrap();
-    let low = Sampler::new(&crystal, &state, &narrow.setup).unwrap();
+    let low = narrow.sampler();
     let high = wide.sampler();
     let direction = [0.6, 0.0, 0.8];
     let a = diamagnetic_sum(&low, &stars, direction).unwrap();

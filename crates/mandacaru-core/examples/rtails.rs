@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     for path in std::env::args().skip(1) {
         let ds = PawDataset::read(&ctx, std::path::Path::new(&path))?;
-        let species = Species::from_dataset(&ctx, &ds, false, true)?;
+        let species = Species::from_dataset(&ctx, &ds, false)?;
         let tables = SpeciesTables::new(&ctx, &species, 0.5, &TableOptions::default())?;
         println!("FILE {path}");
         for p in &tables.projectors {

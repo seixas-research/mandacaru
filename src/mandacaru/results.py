@@ -98,10 +98,12 @@ class CalculationResult:
         elif "energies_ha" in self._raw:
             parts = [float(self._raw["energies_ha"][0])]
         else:
-            parts = [self._raw.get(
-                "energy_ha", self._raw.get("extrapolated_energy", self._raw.get("energy"))
-            )]
+            parts = [self._raw.get("energy_ha", self._raw.get("extrapolated_energy", self._raw.get("energy")))]
         return self._total(parts, "energy")
+
+    def scaled_zora(self):
+        """Scaled-ZORA levels and total-energy correction (Hartree) of a ``relativity="scalar"`` NAO-AE state; forces follow the unscaled ZORA energy."""
+        return self._raw["scaled_zora"] if "scaled_zora" in self._raw else self._reference.scaled_zora()
 
     def in_units(self, units):
         if units == "Ha":
@@ -602,7 +604,7 @@ class CalculationResult:
     def forces(self, *, internal=False, project_translation=False, root=0):
         """Forces in eV/Angstrom, analytic.
 
-        A variational state (single-state or subspace eigenstate ``root``, PAW-LCAO only) is
+        A variational state (single-state or subspace eigenstate ``root``, PAW-LCAO and NAO-AE only) is
         differentiated with the response of its orbitals (canonical Hartree-Fock, MP2 natural
         orbitals, one CPHF solve) and the Lagrangian (Z-vector) correction of its residual
         parameter gradient; ``force_details`` reports ``stationarity``,

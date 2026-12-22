@@ -163,6 +163,29 @@ pub(crate) fn complex<R: Real>(values: &[f64]) -> Vec<Complex<R>> {
 }
 
 impl<R: Real> Crystal<R> {
+    /// The identity a loop checkpoint of the current format carries for this crystal and these
+    /// `options`: the system, the method, the option set (the iteration limit left out) and the
+    /// datasets, as four pairs. A file resumes under it; a test that edits a file writes it back
+    /// under it.
+    pub fn checkpoint_identity(&self, options: &Options) -> Vec<(String, String)> {
+        let held_to = Options {
+            max_iterations: 0,
+            ..options.clone()
+        };
+        vec![
+            ("system".to_string(), system_digest(self)),
+            (
+                "method".to_string(),
+                format!("{} at {}", self.functional, self.precision.name()),
+            ),
+            (
+                "options".to_string(),
+                sha256(format!("{held_to:?}").as_bytes()),
+            ),
+            ("datasets".to_string(), datasets_digest(self)),
+        ]
+    }
+
     /// The identity a loop checkpoint of the first format (`MNDSCF01`, no trailer) carried for
     /// this crystal and these `options`: the system, the method and the option set, as three
     /// pairs. A file of that format resumes under it; a test writes one from it.
@@ -563,11 +586,14 @@ impl Resumed {
         // The raw layout of an older file carried to the dual one: the sphere blocks are
         // transformed (`P_dual = G^T P_raw G`), linear in the state, so the sphere tail of every
         // mixer vector (inputs and residuals alike) is carried the same way.
+        let shape: Vec<usize> = sphere.iter().map(Vec::len).collect();
         let carried = |tail: &[f64]| -> Vec<f64> {
             match (self.raw_layout, to_working) {
                 (true, Some(carry)) => {
-                    let mut blocks: Vec<Vec<Complex<R>>> =
-                        sphere.iter().map(|b| vec![Complex::new(R::ZERO, R::ZERO); b.len()]).collect();
+                    let mut blocks: Vec<Vec<Complex<R>>> = shape
+                        .iter()
+                        .map(|&n| vec![Complex::new(R::ZERO, R::ZERO); n])
+                        .collect();
                     crate::hubbard::restore(&mut blocks, &complex::<R>(tail));
                     flat(crate::hubbard::flatten(&carry(&blocks)).iter())
                 }

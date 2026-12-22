@@ -399,11 +399,11 @@ def _with_file(pp, symbol: str, xc: str):
 #: it.  ``basis={"name": "PAW-LCAO", "filter_cutoff": False}`` restores
 #: the unfiltered basis exactly.
 #:
-#: ``energy_shift = 0.1`` eV makes the default PAW-LCAO basis a
+#: ``energy_shift = 0.02`` eV (with ``semicore_zetas = 2``) makes the default PAW-LCAO basis a
 #: **confined** one, as for every pseudopotential family
 #: (:data:`~.confinement.CONFINEMENT_DEFAULT_OPTIONS`); the polarization shell
 #: then defaults to the quasi-Gaussian.
-PAW_DEFAULT_OPTIONS = {"filter_cutoff": "auto", **CONFINEMENT_DEFAULT_OPTIONS}
+PAW_DEFAULT_OPTIONS = {"filter_cutoff": "default", **CONFINEMENT_DEFAULT_OPTIONS}
 
 #: What a PAW-LCAO / UPAW-LCAO basis dict may say beyond the family-independent
 #: options: which projector set is sampled, the confinement options every

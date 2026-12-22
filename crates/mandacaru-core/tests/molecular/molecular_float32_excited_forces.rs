@@ -10,15 +10,12 @@
 use crate::molecular_float32_variational::compare;
 use crate::paw_forces_support;
 
-use mandacaru_math::storage::Precision;
 use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
 use mandacaru_molecular::excitations::{
     excited_state, Approximation, Blocking, ExcitedState, Request, Spin,
 };
-use paw_forces_support::synthetic::{
-    integrals, integrals_float32, integrals_float32_on, integrals_on, options, H2,
-};
+use paw_forces_support::synthetic::{integrals_float32_on, integrals_on, options, H2};
 
 /// The bound of each part, in float32 epsilons of the largest float64 value of it. Measured 10 to
 /// 913 epsilons (the triplet total gradient the largest, the ground-state part 318 to 565: the
@@ -35,6 +32,18 @@ fn reference_options() -> mandacaru_molecular::ScfOptions {
         ..options()
     }
 }
+
+/// The grid step (Bohr) of every test here: the comparison of the two precisions does not depend
+/// on it, and the coarse grid keeps each test inside its time limit.
+const STEP: f64 = 1.0;
+
+/// The grid step of the fully polarized spinor test, whose empty channel's slopes need the finer
+/// grid (at 1.0 Bohr the force is 2363 epsilons off, at 0.5 Bohr 20).
+const SPINOR_STEP: f64 = 0.75;
+
+/// The grid step of the two-component Hartree-Fock tests, whose exact-exchange gradient pairs
+/// two spinors.
+const HF_STEP: f64 = 1.4;
 
 fn request(spin: Spin) -> Request {
     Request {
@@ -69,10 +78,10 @@ fn parts(label: &str, wide: &ExcitedState, narrow: &ExcitedState<f32>) {
 }
 
 #[test]
-fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
+fn the_float32_lda_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let wide = integrals(&ctx, &H2, "lda");
-    let narrow = integrals_float32(&ctx, &H2, "lda", 1);
+    let wide = integrals_on(&ctx, &H2, "lda", 1, None, STEP);
+    let narrow = integrals_float32_on(&ctx, &H2, "lda", 1, STEP);
     let mut loose = options();
     loose.tolerance = 1e-6;
     let ks64 = wide
@@ -91,6 +100,15 @@ fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
             &excited_state(&narrow, &ks32, &q, 0).unwrap(),
         );
     }
+}
+
+#[test]
+fn the_float32_hartree_fock_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let wide = integrals_on(&ctx, &H2, "lda", 1, None, STEP);
+    let narrow = integrals_float32_on(&ctx, &H2, "lda", 1, STEP);
+    let mut loose = options();
+    loose.tolerance = 1e-6;
     let hf64 = wide
         .mean_field("rhf", [1, 1], &reference_options())
         .unwrap();
@@ -113,8 +131,8 @@ fn the_float32_excited_state_gradient_is_the_float64_one_to_float32_accuracy() {
 fn a_float32_fully_polarized_spinor_excited_state_gradient_is_the_float64_one() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let positions = [[0., 0., -0.7], [0., 0., 0.7]];
-    let wide = integrals(&ctx, &positions, "lda");
-    let narrow = integrals_float32(&ctx, &positions, "lda", 1);
+    let wide = integrals_on(&ctx, &positions, "lda", 1, None, SPINOR_STEP);
+    let narrow = integrals_float32_on(&ctx, &positions, "lda", 1, SPINOR_STEP);
     let mut loose = options();
     loose.tolerance = 1e-6;
     let moments = [[0., 0., 0.5]; 2];
@@ -158,9 +176,9 @@ fn a_float32_fully_polarized_spinor_excited_state_gradient_is_the_float64_one() 
 fn spinor_hartree_fock_gradient(approximation: Approximation) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let positions = [[0., 0., -0.7], [0., 0., 0.7]];
-    // Both precisions on one coarse grid (1.0 Bohr): the comparison does not depend on it.
-    let wide = integrals_on(&ctx, &positions, "lda", Precision::Float64, 1, None, 1.0);
-    let narrow = integrals_float32_on(&ctx, &positions, "lda", 1, 1.0);
+    // Both precisions on one coarse grid: the comparison does not depend on it.
+    let wide = integrals_on(&ctx, &positions, "lda", 1, None, HF_STEP);
+    let narrow = integrals_float32_on(&ctx, &positions, "lda", 1, HF_STEP);
     let mut loose = options();
     loose.tolerance = 1e-6;
     let moments = [[0., 0., 0.5]; 2];

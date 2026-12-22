@@ -14,7 +14,7 @@
 //! `D_ion` (the ionic nonlocal coupling) are block-diagonal across the `(atom, l, m)` channels.
 
 use super::{provider::Operators, pulay::Matrix, shapes::Channel, spheres::Projector};
-use mandacaru_math::{product, Buffer, Context, Result};
+use mandacaru_math::{product, Buffer, Context, Real, Result};
 use mandacaru_paw::{
     multipole::gaunt, multipole::gaunt_grid, multipole_pairs::pair_cut,
     multipole_pairs::radial_moments, multipole_pairs::radial_remainder,
@@ -54,13 +54,22 @@ pub fn store_multipole_blocks(
     matrices: &[Matrix],
     p: usize,
 ) -> Result<Buffer<Complex64>> {
+    store_multipole_blocks_in::<f64>(ctx, matrices, p)
+}
+
+/// [`store_multipole_blocks`] of matrices already formed in the scalar `R`.
+pub fn store_multipole_blocks_in<R: Real>(
+    ctx: &Context,
+    matrices: &[DMatrix<Complex<R>>],
+    p: usize,
+) -> Result<Buffer<Complex<R>>> {
     if matrices.iter().any(|m| m.nrows() != p || m.ncols() != p) {
         return Err(crate::invalid(
             "multipole block dimensions do not match projectors",
         ));
     }
     let total = product(&[matrices.len(), p, p])?;
-    let mut out = ctx.allocate::<Complex64>(total)?;
+    let mut out = ctx.allocate::<Complex<R>>(total)?;
     let slice = out.as_mut_slice();
 
     for (a, mat) in matrices.iter().enumerate() {
@@ -80,6 +89,16 @@ pub fn multipole_matrices(
     datasets: &[Arc<PawDataset>],
     channels: &[Channel],
 ) -> Result<Vec<Matrix>> {
+    multipole_matrices_in::<f64>(projectors, datasets, channels)
+}
+
+/// [`multipole_matrices`] in the scalar `R`: the radial table and the Gaunt coefficient (the
+/// dataset's and the geometry's numbers) are rounded once and multiplied in `R`.
+pub fn multipole_matrices_in<R: Real>(
+    projectors: &[Projector],
+    datasets: &[Arc<PawDataset>],
+    channels: &[Channel],
+) -> Result<Vec<DMatrix<Complex<R>>>> {
     channel_matrices(projectors, datasets, channels, calculate_radial_moments)
 }
 
@@ -109,9 +128,10 @@ pub fn plane_wave_remainders(
             "a plane-wave remainder needs a finite nonnegative wave vector",
         ));
     }
-    let mut matrices = channel_matrices(projectors, datasets, channels, |ds, l1, l2, big_l| {
-        calculate_radial_remainder(ctx, ds, l1, l2, big_l, length)
-    })?;
+    let mut matrices =
+        channel_matrices::<f64>(projectors, datasets, channels, |ds, l1, l2, big_l| {
+            calculate_radial_remainder(ctx, ds, l1, l2, big_l, length)
+        })?;
     if !dual {
         to_raw_basis(matrices.iter_mut(), projectors, datasets)?;
     }
@@ -121,12 +141,12 @@ pub fn plane_wave_remainders(
 /// One `P x P` matrix per channel `(atom, L, M)`: the radial table `radial(dataset, l_a, l_b, L)`
 /// (rows and columns the radial indices of the two projector channels) times the complex Gaunt
 /// coefficient `int Y*_LM Y*_{l_a m_a} Y_{l_b m_b}`.
-fn channel_matrices(
+fn channel_matrices<R: Real>(
     projectors: &[Projector],
     datasets: &[Arc<PawDataset>],
     channels: &[Channel],
     mut radial: impl FnMut(&PawDataset, u32, u32, usize) -> Result<DMatrix<f64>>,
-) -> Result<Vec<Matrix>> {
+) -> Result<Vec<DMatrix<Complex<R>>>> {
     if projectors.iter().any(|p| p.atom >= datasets.len())
         || channels.iter().any(|&(atom, _, _)| atom >= datasets.len())
     {
@@ -150,7 +170,7 @@ fn channel_matrices(
     let mut moment_cache: HashMap<(usize, u32, u32, usize), DMatrix<f64>> = HashMap::new();
 
     for &(atom, big_l, m) in channels {
-        let mut mat = Matrix::zeros(p, p);
+        let mut mat = DMatrix::<Complex<R>>::zeros(p, p);
         if atom >= datasets.len() {
             matrices.push(mat);
             continue;
@@ -184,9 +204,16 @@ fn channel_matrices(
                 };
 
                 if ia < radial_mat.nrows() && ib < radial_mat.ncols() {
-                    let val = radial_mat[(ia, ib)] * angular;
-                    if val.norm() > 1e-15 {
-                        mat[(pa_idx, pb_idx)] += val;
+                    // Whether an entry is kept is read off the two tables (the dataset's radial
+                    // number and the geometry's Gaunt coefficient); the entry itself is their
+                    // product formed in `R`.
+                    let table_product = radial_mat[(ia, ib)] * angular;
+                    if table_product.norm() > 1e-15 {
+                        let radial_value = R::constant(radial_mat[(ia, ib)]);
+                        mat[(pa_idx, pb_idx)] += Complex::new(
+                            radial_value * R::constant(angular.re),
+                            radial_value * R::constant(angular.im),
+                        );
                     }
                 }
             }
@@ -317,21 +344,37 @@ fn calculate_radial_moments(
 
 /// The `P x P` block-diagonal nonlocal overlap matrix `q_overlap`.
 pub fn overlap_operator(projectors: &[Projector], datasets: &[Arc<PawDataset>]) -> Matrix {
+    overlap_operator_in::<f64>(projectors, datasets)
+}
+
+/// [`overlap_operator`] in the scalar `R` (each table entry rounded once).
+pub fn overlap_operator_in<R: Real>(
+    projectors: &[Projector],
+    datasets: &[Arc<PawDataset>],
+) -> DMatrix<Complex<R>> {
     assemble_diagonal_blocks(projectors, datasets, |ch| ch.overlap_correction.data())
 }
 
 /// The `P x P` block-diagonal ionic nonlocal coupling matrix `D_ion`.
 pub fn ion_operator(projectors: &[Projector], datasets: &[Arc<PawDataset>]) -> Matrix {
+    ion_operator_in::<f64>(projectors, datasets)
+}
+
+/// [`ion_operator`] in the scalar `R` (each table entry rounded once).
+pub fn ion_operator_in<R: Real>(
+    projectors: &[Projector],
+    datasets: &[Arc<PawDataset>],
+) -> DMatrix<Complex<R>> {
     assemble_diagonal_blocks(projectors, datasets, |ch| ch.coupling.data())
 }
 
-fn assemble_diagonal_blocks(
+fn assemble_diagonal_blocks<R: Real>(
     projectors: &[Projector],
     datasets: &[Arc<PawDataset>],
     block_fn: impl Fn(&mandacaru_paw::record::Channel) -> &[f64],
-) -> Matrix {
+) -> DMatrix<Complex<R>> {
     let p = projectors.len();
-    let mut out = Matrix::zeros(p, p);
+    let mut out = DMatrix::<Complex<R>>::zeros(p, p);
 
     // Group projectors by (atom, l, m)
     let mut groups: HashMap<(usize, usize, i32), Vec<(usize, usize)>> = HashMap::new();
@@ -357,7 +400,7 @@ fn assemble_diagonal_blocks(
         for &(pa_idx, ia) in &members {
             for &(pb_idx, ib) in &members {
                 if ia < n && ib < n && ia * n + ib < table.len() {
-                    out[(pa_idx, pb_idx)] = Complex64::new(table[ia * n + ib], 0.);
+                    out[(pa_idx, pb_idx)] = Complex::new(R::constant(table[ia * n + ib]), R::ZERO);
                 }
             }
         }
@@ -371,9 +414,18 @@ pub fn operators(
     datasets: &[Arc<PawDataset>],
     channels: &[Channel],
 ) -> Result<Operators> {
-    let blocks = multipole_matrices(projectors, datasets, channels)?;
-    let augmentation = overlap_operator(projectors, datasets);
-    let ion_operator = ion_operator(projectors, datasets);
+    operators_in::<f64>(projectors, datasets, channels)
+}
+
+/// [`operators`] formed in the scalar `R`.
+pub fn operators_in<R: Real>(
+    projectors: &[Projector],
+    datasets: &[Arc<PawDataset>],
+    channels: &[Channel],
+) -> Result<Operators<R>> {
+    let blocks = multipole_matrices_in::<R>(projectors, datasets, channels)?;
+    let augmentation = overlap_operator_in::<R>(projectors, datasets);
+    let ion_operator = ion_operator_in::<R>(projectors, datasets);
     Ok(Operators {
         blocks,
         augmentation,
@@ -388,7 +440,17 @@ pub fn raw_operators(
     datasets: &[Arc<PawDataset>],
     channels: &[Channel],
 ) -> Result<Operators> {
-    let mut result = operators(projectors, datasets, channels)?;
+    raw_operators_in::<f64>(projectors, datasets, channels)
+}
+
+/// [`raw_operators`] formed in the scalar `R`: the Vanderbilt matrices are inverted and applied in
+/// it.
+pub fn raw_operators_in<R: Real>(
+    projectors: &[Projector],
+    datasets: &[Arc<PawDataset>],
+    channels: &[Channel],
+) -> Result<Operators<R>> {
+    let mut result = operators_in::<R>(projectors, datasets, channels)?;
     to_raw_basis(
         std::iter::once(&mut result.augmentation)
             .chain(std::iter::once(&mut result.ion_operator))

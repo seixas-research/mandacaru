@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{invalid, real::MolecularReal, MolecularIntegrals};
 use mandacaru_basis::RadialMemo;
-use mandacaru_math::{product, Error, Result};
+use mandacaru_math::{product, projection::Series, Error, Result};
 use mandacaru_models::grid_xc::chunked_sum;
 use nalgebra::{DMatrix, DVector};
 
@@ -39,7 +39,7 @@ pub(super) fn project<R: MolecularReal>(
     } else {
         let mut matrices = Vec::new();
         for (a, &s) in setup.atoms.iter().enumerate() {
-            matrices.push(projection(
+            matrices.push(projection::<R>(
                 &integrals.context,
                 &integrals.basis,
                 &setup.species[s],
@@ -83,7 +83,7 @@ pub(super) fn derivative_samples<R: MolecularReal>(
         .map(|&s| scalar_spheres(&setup.species[s], &setup.species_terms[s]))
         .collect();
     // The `3 k m` numbers of sphere `sphere` of atom `a` (`k` columns): `[axis][column][a']`.
-    let compute_sphere = |a: usize, sphere: usize| -> Result<Vec<f64>> {
+    let compute_sphere = |a: usize, sphere: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
         let terms = &setup.species_terms[s];
@@ -94,53 +94,30 @@ pub(super) fn derivative_samples<R: MolecularReal>(
         for (j, entry) in entries.iter().enumerate() {
             slot[entry.0] = j;
         }
-        let mut samples = vec![0.; 3 * k * m];
+        let mut samples = vec![Series::<R>::new(); 3 * k * m];
         let r_proj_max = species
             .channels
             .iter()
             .map(|ch| ch.radius.max(species.local_radius))
             .fold(0.0f64, f64::max);
-        let active_orbitals: Vec<(usize, f64)> = integrals
-            .basis
-            .orbitals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, orbital)| {
-                let r_cut = match &orbital.radial {
-                    mandacaru_basis::Radial::Tabulated(table) => {
-                        *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                    }
-                    _ => f64::INFINITY,
-                };
-                let d = super::super::distance(positions[a], orbital.center);
-                if d <= r_proj_max + r_cut {
-                    Some((
-                        i,
-                        if r_cut.is_finite() {
-                            r_cut * r_cut
-                        } else {
-                            f64::INFINITY
-                        },
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let mut memo = RadialMemo::default();
+        // The points, the rule and the sphere of orbitals of the energy's projections
+        // (`project_spheres`): the derivative is taken of what the energy used.
+        let center = positions[a].map(R::constant);
+        let active_orbitals =
+            super::super::active_orbitals_in(&integrals.basis, center, R::constant(r_proj_max));
+        let mut memo = RadialMemo::<R>::default();
         projection_points(
             std::slice::from_ref(&spheres[a][sphere]),
             terms.projectors.len(),
-            |offset, target| {
+            |offset: [R; 3], target: &[R]| {
                 // `projection_points` zero-fills `target` at every point and sets only the
                 // entries of the one sphere it is given, which are the entries `slot` numbers
                 // (`scalar_spheres` gives a sphere the projectors of its channel, each once and
                 // below `p`), so a nonzero target always has a column here. The check turns a
                 // broken invariant into an error instead of an index past the samples.
-                let mut active_targets: Vec<(usize, f64)> = Vec::new();
+                let mut active_targets: Vec<(usize, R)> = Vec::new();
                 for (q, &t) in target.iter().enumerate() {
-                    if t != 0. {
+                    if t != R::ZERO {
                         if slot[q] == usize::MAX {
                             return Err(invalid(format!(
                                 "projector {q} has a nonzero target outside its sphere"
@@ -152,26 +129,23 @@ pub(super) fn derivative_samples<R: MolecularReal>(
                 if active_targets.is_empty() {
                     return Ok(());
                 }
-                let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+                let point: [R; 3] = std::array::from_fn(|i| center[i] + offset[i]);
                 for &(i, support2) in &active_orbitals {
                     let orbital = &integrals.basis.orbitals[i];
-                    let r2 = (point[0] - orbital.center[0]).powi(2)
-                        + (point[1] - orbital.center[1]).powi(2)
-                        + (point[2] - orbital.center[2]).powi(2);
-                    if r2 > support2 {
+                    if super::super::squared_from(point, orbital) > support2 {
                         continue;
                     }
-                    let gradient = orbital.gradient_with(point, &mut memo);
+                    let gradient = orbital.gradient_with_in(point, &mut memo);
                     for &(column, t) in &active_targets {
                         for axis in 0..3 {
-                            samples[(axis * k + column) * m + i] += gradient[axis] * t;
+                            samples[(axis * k + column) * m + i].add(gradient[axis] * t);
                         }
                     }
                 }
                 Ok(())
             },
         )?;
-        Ok(samples)
+        Ok(samples.iter().map(|series| series.value()).collect())
     };
 
     // Reserved before the tasks allocate: every sphere's samples are held until they are copied,
@@ -181,7 +155,7 @@ pub(super) fn derivative_samples<R: MolecularReal>(
     for (around, &s) in spheres.iter().zip(&setup.atoms) {
         let columns: usize = around.iter().map(|sphere| sphere.entries.len()).sum();
         samples_bytes = samples_bytes
-            .checked_add(product(&[3, m, columns, 8])?)
+            .checked_add(product(&[3, m, columns, size_of::<Series<R>>()])?)
             .ok_or(Error::Overflow)?;
         let projectors = setup.species_terms[s].projectors.len();
         widest = widest.max(product(&[3, m, projectors, 8])?);
@@ -217,7 +191,7 @@ pub(super) fn derivative_samples<R: MolecularReal>(
             for (axis, matrix) in matrices.iter_mut().enumerate() {
                 for (j, entry) in sphere.entries.iter().enumerate() {
                     for i in 0..m {
-                        matrix[(i, entry.0)] = R::constant(part[(axis * k + j) * m + i]);
+                        matrix[(i, entry.0)] = part[(axis * k + j) * m + i];
                     }
                 }
             }

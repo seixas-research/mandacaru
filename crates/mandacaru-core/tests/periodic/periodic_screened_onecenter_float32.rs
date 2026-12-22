@@ -114,3 +114,62 @@ fn the_float32_one_center_terms_follow_the_float64_ones() {
         );
     }
 }
+
+/// The screened hybrid terms of a species formed in float32 (`screened_hybrid_in::<f32>`: pair
+/// tables, long-range kernel, eigenproblem of the pair tensor, frozen exchange, core-valence
+/// exchange and polarization tables) against the float64 ones, relative to the largest entry of
+/// each table. Measured (oxygen, copper: dual and raw projector bases): potential `V` 5.5e-7 to
+/// 2.4e-5, core exchange 8.5e-8 to 2.6e-6, constant 2.0e-6 to 9.6e-6, largest weight 2.5e-6 to
+/// 2.1e-4 (silicon raw: constant 6.9e-5, weight 1.5e-4; hydrogen raw, a projector basis whose
+/// weights reach 5e6: potential 1.2e-3). The bounds sit above the measured oxygen and copper
+/// values.
+const POTENTIAL: f64 = 1e-4;
+const CORE: f64 = 1e-4;
+const CONSTANT: f64 = 3e-5;
+const WEIGHT: f64 = 1e-3;
+
+#[test]
+fn the_float32_screened_hybrid_terms_of_a_species_follow_the_float64_ones() {
+    use mandacaru_paw::{
+        pair_tables::layout,
+        screened_atom::{screened_hybrid, screened_hybrid_in},
+        species_tables::SpeciesTables,
+    };
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let relative = |x: &DMatrix<f64>, y: &DMatrix<f64>| {
+        (x - y).iter().fold(0f64, |m, v| m.max(v.abs()))
+            / y.iter().fold(f64::MIN_POSITIVE, |m, v| m.max(v.abs()))
+    };
+    for (symbol, basis) in [("O", Basis::Dual), ("O", Basis::Raw), ("Cu", Basis::Raw)] {
+        let record = read(&ctx, "pbe-sr", symbol);
+        let tables = SpeciesTables::from_record(&ctx, &record, basis).unwrap();
+        let view = tables.view();
+        let projectors = layout(&view);
+        let wide = screened_hybrid(&ctx, &view, &projectors, OMEGA, FRACTION).unwrap();
+        let low = screened_hybrid_in::<f32>(&ctx, &view, &projectors, OMEGA, FRACTION).unwrap();
+        let potential = relative(&low.v, &wide.v);
+        let core = relative(&low.core_exchange, &wide.core_exchange);
+        let constant = (low.constant - wide.constant).abs() / wide.constant.abs();
+        let weight = (low.weights[0] - wide.weights[0]).abs() / wide.weights[0].abs();
+        // Every float32 number is an exact float32 value (the tables are stored widened).
+        assert!(low.v.iter().all(|x| f64::from(*x as f32) == *x), "{symbol}");
+        println!(
+            "{symbol} {}: V {potential:.2e}, core exchange {core:.2e}, constant {constant:.2e}, \
+             largest weight {weight:.2e}, factors {} against {}",
+            if matches!(basis, Basis::Raw) {
+                "raw"
+            } else {
+                "dual"
+            },
+            low.factors.len(),
+            wide.factors.len()
+        );
+        assert!(potential < POTENTIAL, "{symbol}: V off by {potential:e}");
+        assert!(core < CORE, "{symbol}: core exchange off by {core:e}");
+        assert!(
+            constant < CONSTANT,
+            "{symbol}: constant off by {constant:e}"
+        );
+        assert!(weight < WEIGHT, "{symbol}: weight off by {weight:e}");
+    }
+}

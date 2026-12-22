@@ -35,7 +35,9 @@ use super::{
     tetrahedron::TetrahedronMesh,
     Crystal, PeriodicResult,
 };
-use mandacaru_math::{derived::energy_axis, product, units::HARTREE_TO_EV, Context, Error, Result};
+use mandacaru_math::{
+    derived::energy_axis, product, raised_tolerance, units::HARTREE_TO_EV, Context, Error, Result,
+};
 use nalgebra::{Matrix3, Vector3};
 use std::collections::HashMap;
 
@@ -298,18 +300,19 @@ fn find_images(
 
 /// Replaces the weights of every degenerate set of bands by their mean. `weights` is
 /// `(bands, groups)` of one `(spin, k)`; `eigenvalues` ascends.
-pub fn average_degenerate(eigenvalues: &[f64], weights: &mut [f64], groups: usize) {
+pub fn average_degenerate<R: PeriodicReal>(eigenvalues: &[R], weights: &mut [R], groups: usize) {
     let bands = eigenvalues.len();
+    let closest = raised_tolerance::<R>(DEGENERATE, 16);
     let mut start = 0;
     while start < bands {
         let mut end = start + 1;
-        while end < bands && eigenvalues[end] - eigenvalues[end - 1] <= DEGENERATE {
+        while end < bands && eigenvalues[end] - eigenvalues[end - 1] <= closest {
             end += 1;
         }
         if end - start > 1 {
             for g in 0..groups {
-                let mean = (start..end).map(|b| weights[b * groups + g]).sum::<f64>()
-                    / (end - start) as f64;
+                let mean = (start..end).map(|b| weights[b * groups + g]).sum::<R>()
+                    / R::constant((end - start) as f64);
                 for b in start..end {
                     weights[b * groups + g] = mean;
                 }
@@ -326,7 +329,7 @@ struct Shells {
 }
 
 impl Shells {
-    fn of(c: &Crystal) -> Result<Self> {
+    fn of<R: PeriodicReal>(c: &Crystal<R>) -> Result<Self> {
         let description = c.description.as_ref().ok_or_else(|| {
             invalid(
                 "a projected density needs the atom-to-orbital labels of the crystal's description",
@@ -389,14 +392,21 @@ pub struct Dos {
 
 /// The tetrahedron density of states of `result` on `reduction`'s mesh: the crystal is
 /// diagonalized at the representatives and the bands (and shell projections) are unfolded.
-pub fn tetrahedron_dos(
-    c: &Crystal,
+///
+/// The levels (the reported bands of [`analysis::bands_at`], each an exact float32 value at that
+/// precision), the shell weights and the integration are held and summed in the scalar `R`; the
+/// reported density is the float64 [`Dos`].
+pub fn tetrahedron_dos<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     reduction: &Reduction,
     axis: Axis<'_>,
     projected: bool,
-) -> Result<Dos> {
+) -> Result<Dos>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     let ctx = &c.context;
     let mesh = &reduction.mesh;
     let rows: [f64; 9] = setup
@@ -422,15 +432,22 @@ pub fn tetrahedron_dos(
             energy_axis(&solved.eigenvalues, npoints, margin_ev, 1.)?
         }
     };
-    let axis: Vec<f64> = axis_ev.iter().map(|e| e / HARTREE_TO_EV).collect();
+    let axis: Vec<R> = axis_ev
+        .iter()
+        .map(|e| R::constant(e / HARTREE_TO_EV))
+        .collect();
     let unfolding = ctx.stage("dos unfolding");
-    let mut eigenvalues = ctx.allocate::<f64>(product(&[spins, n, bands])?)?;
+    let mut eigenvalues = ctx.allocate::<R>(product(&[spins, n, bands])?)?;
     for s in 0..spins {
         for (i, &star) in mesh.mapping.iter().enumerate() {
             let from = (s * stars + star) * bands;
             let to = (s * n + i) * bands;
-            eigenvalues.as_mut_slice()[to..to + bands]
-                .copy_from_slice(&solved.eigenvalues[from..from + bands]);
+            for (slot, &level) in eigenvalues.as_mut_slice()[to..to + bands]
+                .iter_mut()
+                .zip(&solved.eigenvalues[from..from + bands])
+            {
+                *slot = R::constant(level);
+            }
         }
     }
     drop(unfolding);
@@ -438,23 +455,23 @@ pub fn tetrahedron_dos(
     let weights = match &shells {
         Some(shells) => {
             let groups = shells.groups.len();
-            let mut star_weights = vec![0.; product(&[spins, stars, bands, groups])?];
+            let mut star_weights = vec![R::ZERO; product(&[spins, stars, bands, groups])?];
             for task in 0..spins * stars {
                 let block = &mut star_weights[task * bands * groups..(task + 1) * bands * groups];
                 for (row, &group) in shells.row_group.iter().enumerate() {
                     for band in 0..bands {
                         block[band * groups + group] +=
-                            solved.projections[(task * bands + row) * bands + band];
+                            R::constant(solved.projections[(task * bands + row) * bands + band]);
                     }
                 }
-                average_degenerate(
-                    &solved.eigenvalues[task * bands..(task + 1) * bands],
-                    block,
-                    groups,
-                );
+                let levels: Vec<R> = solved.eigenvalues[task * bands..(task + 1) * bands]
+                    .iter()
+                    .map(|&level| R::constant(level))
+                    .collect();
+                average_degenerate(&levels, block, groups);
             }
             let permutations = reduction.shell_permutations(&shells.groups)?;
-            let mut unfolded = ctx.allocate::<f64>(product(&[spins, n, bands, groups])?)?;
+            let mut unfolded = ctx.allocate::<R>(product(&[spins, n, bands, groups])?)?;
             for s in 0..spins {
                 for (i, (&star, image)) in mesh.mapping.iter().zip(&reduction.images).enumerate() {
                     let permutation = &permutations[image.operation];
@@ -481,16 +498,20 @@ pub fn tetrahedron_dos(
         weights
             .as_ref()
             .map(|(values, groups)| (values.as_slice(), *groups)),
-        c.degeneracy(),
+        R::constant(c.degeneracy()),
         &axis,
     )?;
     drop(integration);
-    let per_ev =
-        |values: Vec<f64>| -> Vec<f64> { values.into_iter().map(|v| v / HARTREE_TO_EV).collect() };
+    let per_ev = |values: Vec<R>| -> Vec<f64> {
+        values
+            .into_iter()
+            .map(|v| (v / R::constant(HARTREE_TO_EV)).report())
+            .collect()
+    };
     Ok(Dos {
         axis: axis_ev,
         dos: per_ev(dos),
-        integrated,
+        integrated: integrated.into_iter().map(|v| v.report()).collect(),
         projected: projection.map(per_ev),
         groups: shells.map(|s| s.groups).unwrap_or_default(),
         representatives: stars,

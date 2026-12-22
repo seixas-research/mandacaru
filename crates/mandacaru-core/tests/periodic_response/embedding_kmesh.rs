@@ -4,7 +4,7 @@
 //! SPADE or by maximally localized Wannier functions, the embedding potential and the Huzinaga
 //! projector are formed at every k, and the embedded Kohn-Sham problem of A, solved from its core
 //! guess, must return the crystal's energy. Needs `MANDACARU_PAW_PATH`.
-use crate::berry_support::{solve, solve_in_precision, Cell, Solved};
+use crate::berry_support::{solve, solve_in_precision_f32, Cell, Solved};
 use mandacaru_molecular::embedding::bloch::{KEmbedding, KPartition, KReference};
 use mandacaru_molecular::embedding::Selection;
 use mandacaru_periodic::wannier::{populations::AtomPartition, setup::Wannier, Options};
@@ -34,7 +34,10 @@ fn chain(mesh: [usize; 3]) -> Cell {
     }
 }
 
-fn active_rows(solved: &Solved, atoms: &[usize]) -> Vec<bool> {
+fn active_rows<R: mandacaru_periodic::real::PeriodicReal>(
+    solved: &Solved<R>,
+    atoms: &[usize],
+) -> Vec<bool> {
     let partition = AtomPartition::from_setup(&solved.setup).unwrap();
     let mut rows = vec![false; partition.ao_count];
     for &atom in atoms {
@@ -162,16 +165,15 @@ fn embedding_kmesh_mlwf_recovers_the_crystal_at_non_gamma_points() {
 
 #[test]
 fn embedding_float32_kmesh_periodic_spade_recovers_the_crystal() {
-    let solved = solve_in_precision(&chain([3, 1, 1]), "float32");
-    let crystal = solved.crystal.converted::<f32>().unwrap();
-    let state = solved.state.converted::<f32>(&solved.ctx).unwrap();
-    let reference = KReference::new(&crystal, &state).unwrap();
+    let solved = solve_in_precision_f32(&chain([3, 1, 1]));
+    let (crystal, state) = (&solved.crystal, &solved.state);
+    let reference = KReference::new(crystal, state).unwrap();
     let rows = active_rows(&solved, &[0, 1]);
-    let partition = KPartition::spade(&crystal, &reference, &rows, &Selection::Auto, 0.5).unwrap();
+    let partition = KPartition::spade(crystal, &reference, &rows, &Selection::Auto, 0.5).unwrap();
     assert_eq!(partition.report.n_a, vec![1]);
-    let embedding = KEmbedding::new(&crystal, &reference, partition).unwrap();
+    let embedding = KEmbedding::new(crystal, &reference, partition).unwrap();
     let error = check(
-        &crystal,
+        crystal,
         &embedding,
         f64::from(state.energy),
         "float32 SPADE 3x1x1",
@@ -184,10 +186,9 @@ fn embedding_float32_kmesh_periodic_spade_recovers_the_crystal() {
 /// its gauge in float64; the partition narrows it once), and so does the k-resolved embedding.
 #[test]
 fn embedding_float32_kmesh_mlwf_recovers_the_crystal() {
-    let solved = solve_in_precision(&chain([3, 1, 1]), "float32");
-    let crystal = solved.crystal.converted::<f32>().unwrap();
-    let state = solved.state.converted::<f32>(&solved.ctx).unwrap();
-    let reference = KReference::new(&crystal, &state).unwrap();
+    let solved = solve_in_precision_f32(&chain([3, 1, 1]));
+    let (crystal, state) = (&solved.crystal, &solved.state);
+    let reference = KReference::new(crystal, state).unwrap();
     let request = json!({
         "size": [3, 1, 1],
         "bands": [0, 1],
@@ -205,14 +206,14 @@ fn embedding_float32_kmesh_mlwf_recovers_the_crystal() {
     )
     .unwrap();
     assert!(wannier.channels[0].localized.converged);
-    let partition = KPartition::mlwf(&crystal, &reference, &wannier, &[0, 1]).unwrap();
+    let partition = KPartition::mlwf(crystal, &reference, &wannier, &[0, 1]).unwrap();
     assert_eq!(
         (partition.report.n_a.clone(), partition.report.n_b.clone()),
         (vec![1], vec![1])
     );
-    let embedding = KEmbedding::new(&crystal, &reference, partition).unwrap();
+    let embedding = KEmbedding::new(crystal, &reference, partition).unwrap();
     let error = check(
-        &crystal,
+        crystal,
         &embedding,
         f64::from(state.energy),
         "float32 MLWF 3x1x1",

@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{bloch_mesh::MeshIndex, real::PeriodicReal, Crystal, PeriodicResult};
 use mandacaru_math::{
-    archive::Scalar, linalg::eigen, product, raised_tolerance, Buffer, Context, Real, Result, C64,
+    archive::Scalar, linalg::eigen, product, raised_tolerance, running_sum, Buffer, Context, Real,
+    Result, C64,
 };
 use nalgebra::{DVector, Matrix3};
 use num_complex::Complex;
@@ -17,13 +18,18 @@ pub struct Windows {
     pub outer: [f64; 2],
     pub frozen: Option<[f64; 2]>,
 }
-pub struct Channel {
-    pub frames: Vec<Frame>,
-    pub localized: Localized,
+/// One spin channel of a Wannier calculation in the scalar `R` of the run: the frames, the
+/// localized gauge and the Born-von Karman tables of the Kohn-Sham Hamiltonian and density are
+/// held in `R`; the Fourier-interpolation tables below them (`hoppings`, `positions_r`,
+/// `interpolation`) are the float64 values of the interface, assembled from the exactly widened
+/// `R` tables.
+pub struct Channel<R: PeriodicReal = f64> {
+    pub frames: Vec<Frame<R>>,
+    pub localized: Localized<R>,
     pub disentanglement: Vec<f64>,
     pub disentanglement_converged: bool,
-    pub hamiltonian_bvk: Buffer<C64>,
-    pub density_bvk: Buffer<C64>,
+    pub hamiltonian_bvk: Buffer<Complex<R>>,
+    pub density_bvk: Buffer<Complex<R>>,
     pub hoppings: Hoppings,
     pub positions_r: [Buffer<C64>; 3],
     pub interpolation: interpolation::Model,
@@ -75,16 +81,16 @@ pub fn polar<R: Real>(a: &Matrix<R>) -> Result<Matrix<R>> {
         * u.adjoint())
 }
 
-/// One spin channel's localization in the scalar `R` of the calculation, stored as the float64
-/// channel the results report. The tight-binding tables built from the localized gauge
-/// (`H(R)`, `A(R)`, the interpolation model) are assembled from the reported values.
+/// One spin channel's localization in the scalar `R` of the calculation, held in `R`. The
+/// interpolation tables (`H(R)`, `A(R)`, the interpolation model) are assembled from the exactly
+/// widened `R` values.
 pub fn localize_channel<R: PeriodicReal>(
     c: &Crystal<R>,
     state: &PeriodicResult<R>,
     frames: Vec<Frame<R>>,
     settings: Localization<'_, R>,
     options: &Options,
-) -> Result<Channel>
+) -> Result<Channel<R>>
 where
     Complex<R>: Scalar,
 {
@@ -254,8 +260,8 @@ where
         .collect();
     let n = product(&size)?;
     let count = product(&[n, functions, functions])?;
-    let mut hk = ctx.allocate::<C64>(count)?;
-    let mut rho = ctx.allocate::<C64>(count)?;
+    let mut hk = ctx.allocate::<Complex<R>>(count)?;
+    let mut rho = ctx.allocate::<Complex<R>>(count)?;
     for (k, (frame, gauge)) in frames.iter().zip(&localized.gauge).enumerate() {
         let h = gauge.adjoint()
             * Matrix::<R>::from_diagonal(&DVector::from_iterator(
@@ -287,7 +293,6 @@ where
             .collect::<Vec<_>>();
         let d =
             gauge.adjoint() * Matrix::<R>::from_diagonal(&DVector::from_vec(occupations)) * gauge;
-        let (h, d) = (widen(&h), widen(&d));
         for i in 0..functions {
             for j in 0..functions {
                 hk.as_mut_slice()[(k * functions + i) * functions + j] = h[(i, j)];
@@ -295,21 +300,27 @@ where
             }
         }
     }
-    // The localization is reported: the tables below are assembled from its float64 values.
-    let localized = localized.reported(ctx)?;
-    let frames = frames
-        .into_iter()
-        .map(|f| f.widened(ctx))
-        .collect::<Result<Vec<_>>>()?;
     let hamiltonian_bvk = fourier_blocks(ctx, size, functions, hk.as_slice())?;
     let density_bvk = fourier_blocks(ctx, size, functions, rho.as_slice())?;
-    let subspace_electrons: f64 = (0..functions)
-        .map(|i| density_bvk.as_slice()[i * functions + i].re)
-        .sum();
+    let subspace_electrons =
+        running_sum((0..functions).map(|i| density_bvk.as_slice()[i * functions + i].re)).report();
+    // The interpolation tables are the interface's float64 ones, assembled from the widened
+    // values of the localization.
+    let centers: Vec<[f64; 3]> = localized
+        .spread
+        .centers
+        .as_slice()
+        .iter()
+        .map(|c| c.map(|v| v.report()))
+        .collect();
+    let widened_blocks: Vec<C64> = hamiltonian_bvk
+        .as_slice()
+        .iter()
+        .map(|z| C64::new(z.re.report(), z.im.report()))
+        .collect();
     let cell = sampling::lattice(&c.grid);
-    let replica =
-        interpolation::ReplicaTable::build(cell, size, localized.spread.centers.as_slice())?;
-    let h_r = replica.scatter(ctx, hamiltonian_bvk.as_slice())?;
+    let replica = interpolation::ReplicaTable::build(cell, size, &centers)?;
+    let h_r = replica.scatter(ctx, &widened_blocks)?;
     let hoppings = Hoppings {
         vectors: ctx.copy_slice(&replica.vectors)?,
         values: replica.pack(ctx, &h_r)?,
@@ -321,7 +332,7 @@ where
         &mesh_vectors,
         &mesh_weights,
         &rotated_links,
-        localized.spread.centers.as_slice(),
+        &centers,
         h_r,
     )?;
     let positions_r = [
@@ -345,24 +356,24 @@ where
     })
 }
 
-/// H(R) = sum_k exp(-ik.R) H(k)/N, all arrays in C order.
-pub fn fourier_blocks(
+/// H(R) = sum_k exp(-ik.R) H(k)/N, all arrays in C order, in the scalar `R` of the blocks.
+pub fn fourier_blocks<R: Real>(
     ctx: &Context,
     size: [usize; 3],
     functions: usize,
-    values: &[C64],
-) -> Result<Buffer<C64>> {
+    values: &[Complex<R>],
+) -> Result<Buffer<Complex<R>>> {
     let n = product(&size)?;
     if size.contains(&0)
         || functions == 0
         || values.len() != product(&[n, functions, functions])?
         || values
             .iter()
-            .any(|v| !v.re.is_finite() || !v.im.is_finite())
+            .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
     {
         return Err(invalid("invalid Wannier Fourier table"));
     }
-    let mut out = ctx.allocate::<C64>(values.len())?;
+    let mut out = ctx.allocate::<Complex<R>>(values.len())?;
     for r in 0..n {
         let index = [
             r / (size[1] * size[2]),
@@ -371,10 +382,13 @@ pub fn fourier_blocks(
         ];
         for k in 0..n {
             let fractional = sampling::mesh_point(size, k)?;
-            let phase = C64::from_polar(
-                1. / n as f64,
-                -2. * PI * (0..3).map(|a| fractional[a] * index[a] as f64).sum::<f64>(),
-            );
+            let angle = R::constant(-2.)
+                * R::constant(PI)
+                * running_sum(
+                    (0..3).map(|a| R::constant(fractional[a]) * R::constant(index[a] as f64)),
+                );
+            let weight = R::ONE / R::constant(n as f64);
+            let phase = Complex::new(weight * angle.cos(), weight * angle.sin());
             for i in 0..functions * functions {
                 out.as_mut_slice()[r * functions * functions + i] +=
                     phase * values[k * functions * functions + i];

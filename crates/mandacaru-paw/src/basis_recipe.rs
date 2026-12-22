@@ -8,15 +8,18 @@
 //! `zetas` (`zeta_split`: every extra zeta from the first by tail norms, or from the previous one
 //! by a squared-norm fraction); semicore states keep one. Polarization is either the
 //! quasi-Gaussian shell sized from the confined orbital (`r_char = 0.25 r_c` at a fixed 0.3 eV in
-//! the default wall) with `polarizations` zetas of one `l`, or `r^k R_outer`, one shell per extra
-//! `l`. Every table is Fourier-filtered at `cutoff` unless the basis is unfiltered.
+//! the default wall) with `polarizations` zetas of one `l`, or
+//! `r^k R_{l-1}` on the first empty channel, one shell per extra `l`. Every table is
+//! Fourier-filtered at `cutoff` unless the basis is unfiltered.
 use super::confinement::{orbital, ChannelData, Orbital, Prepared};
 use super::record::PawDataset;
 use mandacaru_basis::filter;
 use mandacaru_math::{Buffer, Context, Error, Level, Result};
 
 /// The default energy shift (eV) and confining wall `(amplitude Ha, r_i / r_c)` of the basis.
-pub const DEFAULT_ENERGY_SHIFT: f64 = 0.1;
+pub const DEFAULT_ENERGY_SHIFT: f64 = 0.02;
+/// The default zetas of each semicore state (elements without semicore shells are unaffected).
+pub const DEFAULT_SEMICORE_ZETAS: usize = 2;
 pub const DEFAULT_WALL: (f64, f64) = (
     mandacaru_basis::confinement::AMPLITUDE,
     mandacaru_basis::confinement::INNER_FRACTION,
@@ -37,6 +40,37 @@ pub const DEFAULT_SPLIT_NORM: f64 = 0.15;
 const POLARIZATION_REFERENCE_SHIFT: f64 = 0.3;
 const POLARIZATION_CHARACTER_FRACTION: f64 = 0.25;
 
+/// The elements whose Gaussian polarization shell is narrower, and its fraction: the sp-bonded
+/// members of groups 13 and 14 whose solid moves toward the all-electron lattice constant at 0.18
+/// and whose molecule moves by less than 3 mA (B, C, Al, Si, Ge, Sn; at TZ2P Si +0.35 -> -0.13 %,
+/// Al +0.48 -> -0.04 %, C +0.23 -> +0.15 % against all-electron PBE). Ga and In (solid moves
+/// away), Pb (PbO +6.8 mA), the d-valence metals (Cu, Fe) and the halogens (F2, Cl2) keep the
+/// general fraction. `PAW_MIGRATION_LOG` 2026-12-21.
+const NARROW_POLARIZATION_ELEMENTS: [&str; 6] = ["B", "C", "Al", "Si", "Ge", "Sn"];
+const NARROW_POLARIZATION_CHARACTER_FRACTION: f64 = 0.18;
+
+/// The default fraction of the Gaussian polarization shell's character radius of `symbol`.
+pub fn default_character_fraction(symbol: &str) -> f64 {
+    if NARROW_POLARIZATION_ELEMENTS.contains(&symbol) {
+        NARROW_POLARIZATION_CHARACTER_FRACTION
+    } else {
+        POLARIZATION_CHARACTER_FRACTION
+    }
+}
+
+/// The largest reference radius (Bohr: the `s` orbital confined at [`POLARIZATION_REFERENCE_SHIFT`],
+/// 0.3 eV, whatever the recipe's own shift) for which the default adds the orbital zeta to the
+/// polarization shell. Measured at TZ2P on the pbe-sr set (lattice constant against the static
+/// experiment and the all-electron PBE value, `PAW_MIGRATION_LOG` 2026-12-21, at the 0.1 eV shift,
+/// where the cutoff radius cap was 12.6 Bohr): with the zeta Be, Mg, Ca, Li, Sr, Na and Ba improve
+/// or hold, while K and Rb are pushed 1.1 to 1.3 % above the all-electron value they match without
+/// it. The reference radii are Be 7.0, Mg 7.9, Ca 9.3, Li 9.4, Na 9.7, Sr 9.8, Ra 10.4, Ba 10.5
+/// against K 10.8 to 11.0, Rb 11.1 to 11.3 (lda-sr and pbe-sr): the threshold lies in that gap, and
+/// selects exactly the elements the 12.6 Bohr cutoff radius selected at 0.1 eV. A cutoff-radius cap
+/// moves with `energy_shift` (at the default 0.02 eV Li, Na, Ca, Sr, Ba and Ra reach 13.1 to 14.7
+/// Bohr and lost the zeta, so DZP was not a full DZP); the reference radius does not.
+pub const ORBITAL_ZETA_MAX_REFERENCE_RADIUS: f64 = 10.7;
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
@@ -45,6 +79,8 @@ fn invalid(message: impl Into<String>) -> Error {
 #[derive(Clone, Debug)]
 pub struct Recipe {
     pub zetas: usize,
+    /// Zetas of a semicore state (3p of Cu): [`DEFAULT_SEMICORE_ZETAS`] unless asked.
+    pub semicore_zetas: usize,
     pub polarizations: usize,
     /// `None`: unconfined.
     pub energy_shift: Option<f64>,
@@ -52,8 +88,29 @@ pub struct Recipe {
     pub split_norm: f64,
     /// `Some`: every extra zeta split from the first (`first_zeta`); `None`: from the previous one.
     pub tail_norms: Option<Vec<f64>>,
-    /// `None`: Gaussian when confined, `r^k R_outer` when not.
+    /// `None`: Gaussian when confined, `r^k R_{l-1}` on the first empty channel when not.
     pub gaussian_polarization: Option<bool>,
+    /// With the Gaussian shell: one more polarization zeta of the same `l`, the raised outermost
+    /// orbital `r R_outer` of the channel below (`polarization="gaussian_and_orbital"`). The
+    /// Gaussian alone is tight on a diffuse atom and its extra zetas are splits of it; this zeta
+    /// restores the range, so the shell set contains both and the energy can only fall.
+    /// `None` (the default, `polarization` unwritten or `"auto"`): decided per element from the
+    /// dataset, yes when its occupied valence is the `s` channel only, of principal quantum number 2 or more (the polarization shell is
+    /// then the one `p` freedom the valence electrons have, and the Gaussian alone leaves a
+    /// lattice 1 to 2.5 % short) and the reference `s` orbital's radius is at most
+    /// [`ORBITAL_ZETA_MAX_REFERENCE_RADIUS`] (of the reference orbital), no otherwise; `Some` is what was asked.
+    pub orbital_zeta: Option<bool>,
+    /// Which channel the polarization shell polarizes. `Some(false)`: the first `l`
+    /// above the valence channels that has no state of its own. `None` (the default): the same,
+    /// except that it is the `Some(true)` channel when an occupied non-semicore valence state has
+    /// a larger `l` than the outermost shell (a compact `d` under the `p`). `Some(true)`: the one above the
+    /// outermost shell (the highest `l` among the states of the largest `n`), also when a compact
+    /// state of that `l` exists already (the 3d of Ga, Ge and As, which leaves their 4p without a
+    /// diffuse `d` freedom).
+    pub outer_channel: Option<bool>,
+    /// The Gaussian shell's character radius as a fraction of the reference orbital's cutoff
+    /// radius (`None`: [`default_character_fraction`] of the element).
+    pub character_fraction: Option<f64>,
     /// The filter wave-vector (Bohr^-1); `None`: unfiltered.
     pub cutoff: Option<f64>,
     /// Diffuse shells after the ordinary ones: the channels (`None`: those present, up to
@@ -71,7 +128,11 @@ impl Recipe {
             wall: DEFAULT_WALL,
             split_norm: DEFAULT_SPLIT_NORM,
             tail_norms: Some(DEFAULT_TAIL_NORMS.to_vec()),
+            semicore_zetas: DEFAULT_SEMICORE_ZETAS,
             gaussian_polarization: None,
+            orbital_zeta: None,
+            outer_channel: None,
+            character_fraction: None,
             cutoff,
             diffuse: None,
         }
@@ -79,7 +140,7 @@ impl Recipe {
 
     /// The recipe of a request: `zetas`, `polarizations`, `cutoff` (Bohr^-1, `null` unfiltered,
     /// `"auto"` the caller's `auto_cutoff`), `energy_shift` (eV, `null` unconfined), `wall`,
-    /// `split_norm`, `tail_norms`, `polarization` (`"gaussian"` / `"orbital"`) and `diffuse`.
+    /// `split_norm`, `tail_norms`, `polarization` (`"gaussian"` / `"gaussian_and_orbital"` / `"orbital"`; `"auto"` or absent: Gaussian where confined, with the orbital zeta for an `s`-only valence) and `diffuse`.
     pub fn from_json(v: &serde_json::Value, auto_cutoff: Option<f64>) -> Result<Self> {
         use serde_json::Value;
         let count = |key: &str| -> Result<usize> {
@@ -127,11 +188,32 @@ impl Recipe {
             ),
             _ => return Err(invalid("tail_norms must be a list or null")),
         };
+        if !v["semicore_zetas"].is_null() {
+            out.semicore_zetas = count("semicore_zetas")?;
+        }
         out.gaussian_polarization = match v["polarization"].as_str() {
             None => None,
-            Some("gaussian") => Some(true),
+            Some("gaussian") => {
+                out.orbital_zeta = Some(false);
+                Some(true)
+            }
+            Some("gaussian_and_orbital") => {
+                out.orbital_zeta = Some(true);
+                Some(true)
+            }
+            Some("auto") => None,
             Some("orbital") => Some(false),
             Some(other) => return Err(invalid(format!("unknown polarization {other:?}"))),
+        };
+        out.outer_channel = match v["polarization_channel"].as_str() {
+            None | Some("auto") => None,
+            Some("valence") => Some(false),
+            Some("outer") => Some(true),
+            Some(other) => return Err(invalid(format!("unknown polarization_channel {other:?}"))),
+        };
+        out.character_fraction = match &v["polarization_character"] {
+            Value::Null => None,
+            x => Some(number(x, "polarization_character")?),
         };
         out.diffuse = match &v["diffuse"] {
             Value::Null => None,
@@ -177,6 +259,12 @@ impl Recipe {
             ));
         }
         if self
+            .character_fraction
+            .is_some_and(|x| !(x.is_finite() && x > 0.))
+        {
+            return Err(invalid("polarization_character must be a positive number"));
+        }
+        if self
             .energy_shift
             .is_some_and(|x| !(x.is_finite() && x >= MIN_ENERGY_SHIFT))
         {
@@ -192,7 +280,7 @@ impl Recipe {
         {
             return Err(invalid("the split norm and tail norms must lie in (0, 1)"));
         }
-        if self.zetas == 0 {
+        if self.zetas == 0 || self.semicore_zetas == 0 {
             return Err(invalid("a basis needs at least one zeta"));
         }
         Ok(())
@@ -229,6 +317,8 @@ pub struct GaussianShell {
     pub r_cut: f64,
     pub r_char: f64,
     pub reference_radius: f64,
+    /// The shell set includes the `r R_outer` zeta of the same `l`.
+    pub orbital_zeta: bool,
 }
 
 /// What the recipe resolved, beside the shells.
@@ -382,7 +472,30 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
     }
     // The Gaussian polarization shell is sized from a reference orbital that no state's result
     // enters: it is one more task beside the states.
-    let reference_job = gaussian_target(recipe, &valence).and_then(|(_, base)| base);
+    let outer_l = states
+        .iter()
+        .filter(|s| !s.semicore)
+        .max_by_key(|s| (s.n, s.l))
+        .map_or(0, |s| s.l);
+    // The default channel (`polarization_channel` unwritten) polarizes the outermost shell when an
+    // occupied valence state of a higher `l` but a smaller `n` (the compact 3d of Zn, Ga, Ge, As
+    // and their neighbors) would otherwise take the polarization shell: the outer `p` then keeps
+    // a `d` freedom of its own. Without such a state the two rules give the same channel.
+    let resolved;
+    let recipe = if recipe.outer_channel.is_none()
+        && states
+            .iter()
+            .any(|s| !s.semicore && !s.empty && s.l > outer_l)
+    {
+        resolved = Recipe {
+            outer_channel: Some(true),
+            ..recipe.clone()
+        };
+        &resolved
+    } else {
+        recipe
+    };
+    let reference_job = gaussian_target(recipe, &valence, outer_l).and_then(|(_, base)| base);
     let confinement = ctx.stage("basis confinement");
     let tasks = states.len() + usize::from(reference_job.is_some());
     let mut parts = tasks_within(ctx, tasks, confinement_bytes(ds), |i| -> Result<Part> {
@@ -422,7 +535,11 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
                     .to_vec(),
             ),
         };
-        let count = if semicore { 1 } else { recipe.zetas };
+        let count = if semicore {
+            recipe.semicore_zetas
+        } else {
+            recipe.zetas
+        };
         let zetas = mandacaru_basis::radial::zeta_values(
             ctx,
             r,
@@ -484,11 +601,25 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
             });
         }
     }
+    // The occupied valence of the element is its `s` channel only (an empty bound `d` level, as in
+    // Ca, Sr and Ba, does not count): the polarization shell is then the one freedom the valence
+    // electrons have above `s`. Hydrogen and helium (valence `n = 1`, no core under the orbital)
+    // are not part of the measured set and keep the Gaussian shell alone.
+    let s_only = states
+        .iter()
+        .filter(|s| !s.semicore && !s.empty)
+        .all(|s| s.l == 0 && s.n >= 2);
     polarize(
         ctx,
         ds,
         recipe,
-        (&valence, &cutoffs, &first_radials, reference),
+        (
+            &valence,
+            &cutoffs,
+            &first_radials,
+            reference,
+            (s_only, outer_l),
+        ),
         &mut unfiltered,
         &mut report,
     )?;
@@ -549,6 +680,7 @@ fn band_limit(
 fn gaussian_target(
     recipe: &Recipe,
     valence: &std::collections::BTreeMap<u32, usize>,
+    outer_l: u32,
 ) -> Option<(u32, Option<(u32, usize)>)> {
     if recipe.polarizations == 0
         || recipe.energy_shift.is_none()
@@ -558,14 +690,30 @@ fn gaussian_target(
     {
         return None;
     }
+    let (l, base) = polarization_channel(recipe, valence, outer_l)?;
+    Some((l, base.map(|base| (base, valence[&base]))))
+}
+
+/// The channel the polarization shell is built on, whatever its kind: `l` is the first channel up
+/// to the highest valence one that has no valence state (`l_max + 1` when every one has one), or
+/// the one above the outermost shell with `polarization_channel="outer"`; `base` is the channel
+/// below it when that is a valence one. `None` without a valence channel.
+fn polarization_channel(
+    recipe: &Recipe,
+    valence: &std::collections::BTreeMap<u32, usize>,
+    outer_l: u32,
+) -> Option<(u32, Option<u32>)> {
     let l_max = *valence.keys().max()?;
-    let l = (0..=l_max)
-        .find(|l| !valence.contains_key(l))
-        .unwrap_or(l_max + 1);
+    let l = if recipe.outer_channel == Some(true) {
+        outer_l + 1
+    } else {
+        (0..=l_max)
+            .find(|l| !valence.contains_key(l))
+            .unwrap_or(l_max + 1)
+    };
     Some((
         l,
-        l.checked_sub(1)
-            .and_then(|l| valence.get(&l).map(|&state| (l, state))),
+        l.checked_sub(1).filter(|below| valence.contains_key(below)),
     ))
 }
 
@@ -574,11 +722,12 @@ fn polarize(
     ctx: &Context,
     ds: &PawDataset,
     recipe: &Recipe,
-    (valence, cutoffs, first_radials, reference): (
+    (valence, cutoffs, first_radials, reference, (s_only, outer_l)): (
         &std::collections::BTreeMap<u32, usize>,
         &std::collections::BTreeMap<(u32, usize), f64>,
         &std::collections::BTreeMap<u32, Vec<f64>>,
         Option<Orbital>,
+        (bool, u32),
     ),
     shells: &mut Vec<Unfiltered>,
     report: &mut Report,
@@ -596,10 +745,17 @@ fn polarize(
         .gaussian_polarization
         .unwrap_or(recipe.energy_shift.is_some())
     {
-        // r^k R_outer: one shell per extra l, each a single zeta.
-        let outermost = &first_radials[&l_max];
+        // r^k R_{l-1}: one shell per extra l from the first empty channel `l` (the channel
+        // above the outermost one when none is empty), each a single zeta.
+        let (first, base) = polarization_channel(recipe, valence, outer_l)
+            .ok_or_else(|| invalid("polarization needs a valence channel"))?;
+        let (first, top) = match base {
+            Some(base) => (first as usize, base),
+            None => (l_max as usize + 1, l_max),
+        };
+        let outermost = &first_radials[&top];
         for offset in 0..recipe.polarizations {
-            let l = l_max as usize + 1 + offset;
+            let l = first + offset;
             let shape = mandacaru_basis::pao::power_shape(r, outermost, offset + 1)?;
             for values in
                 mandacaru_basis::radial::zeta_values(ctx, r, &shape, l, 1, recipe.split_norm, None)?
@@ -621,13 +777,17 @@ fn polarize(
             ds.symbol
         )));
     }
-    let (l, base) = gaussian_target(recipe, valence).expect("the valence channels were checked");
+    let (l, base) =
+        gaussian_target(recipe, valence, outer_l).expect("the valence channels were checked");
     let base = base.ok_or_else(|| invalid("polarization needs the preceding valence channel"))?;
     let r_cut = cutoffs[&base];
     let reference = reference
         .expect("the reference orbital was formed beside the states")
         .r_c;
-    let r_char = POLARIZATION_CHARACTER_FRACTION * reference;
+    let r_char = recipe
+        .character_fraction
+        .unwrap_or_else(|| default_character_fraction(&ds.symbol))
+        * reference;
     let shape = mandacaru_basis::pao::polarization_radial(r, l as usize, r_cut, r_char)?;
     let zetas = mandacaru_basis::radial::zeta_values_by_fraction(
         ctx,
@@ -638,6 +798,7 @@ fn polarize(
         recipe.split_norm,
         tails,
     )?;
+    let gaussian_zetas = zetas.len();
     for (index, values) in zetas.into_iter().enumerate() {
         shells.push(Unfiltered {
             n: l as usize + 1,
@@ -647,12 +808,28 @@ fn polarize(
             values,
         });
     }
+    let orbital_zeta = recipe
+        .orbital_zeta
+        .unwrap_or(s_only && reference <= ORBITAL_ZETA_MAX_REFERENCE_RADIUS);
+    if orbital_zeta {
+        let outer = first_radials
+            .get(&base.0)
+            .ok_or_else(|| invalid("the orbital polarization zeta needs the channel below"))?;
+        shells.push(Unfiltered {
+            n: l as usize + 1,
+            l: l as usize,
+            zeta: gaussian_zetas + 1,
+            polarization: true,
+            values: ctx.copy_slice(&mandacaru_basis::pao::power_shape(r, outer, 1)?)?,
+        });
+    }
     report.polarization = Some(GaussianShell {
         l: l as usize,
         base_l: base.0 as usize,
         r_cut,
         r_char,
         reference_radius: reference,
+        orbital_zeta,
     });
     Ok(())
 }

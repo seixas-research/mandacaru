@@ -73,6 +73,29 @@ pub fn interval<R: Real>(x: &[R], at: R) -> usize {
     }
 }
 
+/// [`interval`] of the float64 knots `x` for a point of the scalar `R`: each knot is rounded once
+/// to `R` where it is compared, so for `R = f64` it is `interval`, bit for bit.
+#[inline]
+pub fn interval_in<R: Real>(x: &[f64], at: R) -> usize {
+    let knot = |k: usize| R::constant(x[k]);
+    let last = x.len() - 2;
+    let span = knot(last + 1) - knot(0);
+    let mut i = ((at - knot(0)) / span * R::constant((last + 1) as f64)).report() as usize;
+    i = i.min(last);
+    if i > 0 && at < knot(i) {
+        i -= 1;
+    } else if i < last && knot(i + 1) <= at {
+        i += 1;
+    }
+    if (i == 0 || knot(i) <= at) && (i == last || at < knot(i + 1)) {
+        i
+    } else {
+        x.partition_point(|v| R::constant(*v) <= at)
+            .saturating_sub(1)
+            .min(last)
+    }
+}
+
 /// The value and the slope at `at` of the not-a-knot cubic through `(x, y)` whose curvature at the
 /// knots is `s`; `x` increases strictly (see [`interval`]).
 #[inline]
@@ -96,6 +119,93 @@ pub struct Cubic<R: Real = f64> {
     pub knots: Buffer<R>,
     pub values: Buffer<R>,
     second: Buffer<R>,
+}
+impl Cubic<f64> {
+    /// The spline of float64 tables whose curvature is formed in the scalar `R`: the knots and
+    /// values enter `R` rounded once, the tridiagonal solve runs in `R`, and the curvature is
+    /// stored widened beside the tables (the convention of a species stored in float64 storage).
+    /// For `R = f64` this is [`Cubic::new`], bit for bit.
+    pub fn new_in<R: Real>(ctx: &Context, knots: Buffer<f64>, values: Buffer<f64>) -> Result<Self> {
+        if R::PRECISION == crate::storage::Precision::Float64 {
+            return Self::new(ctx, knots, values);
+        }
+        let n = knots.as_slice().len();
+        if n < 4
+            || values.as_slice().len() != n
+            || knots.as_slice().windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(invalid(
+                "cubic spline needs four increasing knots and matching values",
+            ));
+        }
+        finite(knots.as_slice(), "spline knots")?;
+        finite(values.as_slice(), "spline values")?;
+        let round = |v: &[f64]| v.iter().map(|x| R::constant(*x)).collect::<Vec<R>>();
+        let (x, y) = (round(knots.as_slice()), round(values.as_slice()));
+        let mut second = vec![R::ZERO; n];
+        let mut upper = vec![R::ZERO; n];
+        compute_not_a_knot_second_derivatives(&x, &y, &mut second, &mut upper);
+        let mut widened = ctx.allocate::<f64>(n)?;
+        for (w, s) in widened.as_mut_slice().iter_mut().zip(&second) {
+            *w = s.report();
+        }
+        finite(widened.as_slice(), "spline curvature")?;
+        Ok(Self {
+            knots,
+            values,
+            second: widened,
+        })
+    }
+}
+impl Cubic<f64> {
+    /// The value and the slope at `at` in the scalar `R`: the tables are the stored float64
+    /// numbers, each entry the formula reads is rounded once to `R`, and the arithmetic is
+    /// `R`'s. For `R = f64` it is [`Cubic::value_slope`], bit for bit.
+    #[inline]
+    pub fn value_slope_in<R: Real>(&self, at: R) -> (R, R) {
+        let (x, y, s) = (
+            self.knots.as_slice(),
+            self.values.as_slice(),
+            self.second.as_slice(),
+        );
+        let i = interval_in(x, at);
+        let (xi, xj) = (R::constant(x[i]), R::constant(x[i + 1]));
+        let (yi, yj) = (R::constant(y[i]), R::constant(y[i + 1]));
+        let (si, sj) = (R::constant(s[i]), R::constant(s[i + 1]));
+        let h = xj - xi;
+        let b = (at - xi) / h;
+        let a = R::ONE - b;
+        let (three, six) = (R::constant(3.), R::constant(6.));
+        (
+            a * yi + b * yj + ((a * a * a - a) * si + (b * b * b - b) * sj) * h * h / six,
+            (yj - yi) / h
+                + ((R::ONE - three * a * a) * si + (three * b * b - R::ONE) * sj) * h / six,
+        )
+    }
+    /// [`Cubic::value_slope_regular`] in the scalar `R` ([`Cubic::value_slope_in`]).
+    #[inline]
+    pub fn value_slope_regular_in<R: Real>(&self, r: R, l: usize) -> (R, R) {
+        self.value_slope_regular_with_in(r, l, |at| self.value_slope_in(at))
+    }
+    /// [`Cubic::value_slope_regular_with`] in the scalar `R`: `sample` returns
+    /// `self.value_slope_in(at)` for the `at` it is given.
+    #[inline]
+    pub fn value_slope_regular_with_in<R: Real>(
+        &self,
+        r: R,
+        l: usize,
+        mut sample: impl FnMut(R) -> (R, R),
+    ) -> (R, R) {
+        let r0 = R::constant(self.knots.as_slice()[0]);
+        if r < r0 {
+            if r0 > R::ZERO {
+                let (y0, y0p) = sample(r0);
+                return Cubic::<R>::small_r_continue(y0, y0p, l, r0, r);
+            }
+            return (R::constant(self.values.as_slice()[0]), R::ZERO);
+        }
+        sample(r)
+    }
 }
 impl<R: Real> Cubic<R> {
     pub fn new(ctx: &Context, knots: Buffer<R>, values: Buffer<R>) -> Result<Self> {

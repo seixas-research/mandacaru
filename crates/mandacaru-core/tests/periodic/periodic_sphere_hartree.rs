@@ -142,7 +142,7 @@ fn real_energy(
     c: &Crystal,
     projected: &DMatrix<Complex64>,
 ) -> f64 {
-    let species = Species::from_dataset(ctx, record, true, false).unwrap();
+    let species = Species::from_dataset(ctx, record, true).unwrap();
     let terms = build(ctx, &species).unwrap();
     let delta = real_density(&species, c, projected) - real_reference(&species);
     0.5 * terms
@@ -237,8 +237,8 @@ fn complex_and_real_harmonic_routes_agree() {
 fn the_crystal_xc_remainder_is_the_evaluator_at_its_density() {
     let case = copper(false);
     let report = case.result.sphere.as_ref().unwrap();
-    let raw = Species::from_dataset(&case.ctx, &case.record, true, false).unwrap();
-    let dual = Species::from_dataset(&case.ctx, &case.record, false, true).unwrap();
+    let raw = Species::from_dataset(&case.ctx, &case.record, true).unwrap();
+    let dual = Species::from_dataset(&case.ctx, &case.record, false).unwrap();
     let projected = {
         let c = &case.crystal;
         let (nk, p) = (c.points.len(), c.p);

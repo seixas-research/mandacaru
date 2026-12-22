@@ -166,6 +166,8 @@ impl Div for Wide {
 impl Scalar for Wide {
     const POLARIZATION_GAP: f64 = <f32 as Scalar>::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = <f32 as Scalar>::GRADIENT_FLOOR;
+    /// The range is float64's: none.
+    const META_DENSITY_FLOOR: f64 = <f64 as Scalar>::META_DENSITY_FLOOR;
     const ROUNDING: f64 = <f32 as Scalar>::ROUNDING;
     const QUADRATURE_ABSOLUTE: f64 = <f32 as Scalar>::QUADRATURE_ABSOLUTE;
     const QUADRATURE_RELATIVE: f64 = <f32 as Scalar>::QUADRATURE_RELATIVE;

@@ -108,7 +108,7 @@ guide](../guide/active_space.md) lists what is refused.
 
 ## Molecular geometry response
 
-Molecular variational forces run in Rust and are analytic (PAW-LCAO only): the
+Molecular variational forces run in Rust and are analytic (PAW-LCAO and NAO-AE only): the
 state's spin-summed reduced density matrices, relaxed for the response of the
 canonical Hartree-Fock orbitals (CPHF), the MP2 natural orbitals and the MP2
 amplitudes, are contracted once with the derivative integrals. A finite-difference

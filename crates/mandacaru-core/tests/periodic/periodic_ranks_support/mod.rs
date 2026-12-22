@@ -11,6 +11,7 @@
 
 use mandacaru_communications::{InProcess, InProcessRank, Ranks, Traffic, Transport};
 use mandacaru_math::{Context, Error, Result, C64};
+use mandacaru_periodic::real::PeriodicReal;
 use mandacaru_periodic::{
     gradient::Breakdown, response::Response, setup::parse::create_setup, setup::parse::AtomSpec,
     setup::parse::SetupInput, setup::PeriodicSetup, solver::Options, stress_terms::Stress, Crystal,
@@ -219,7 +220,10 @@ fn complex(values: &[C64]) -> Vec<f64> {
 
 /// The self-consistent state as named numbers: energies, the Fermi level, every eigenvalue and
 /// occupation of every `(spin, k)`, the density, the potential and the channel moments.
-pub fn state_items(state: &PeriodicResult) -> Vec<Item> {
+pub fn state_items<R: PeriodicReal>(state: &PeriodicResult<R>) -> Vec<Item>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     named_state(
         (state.energy, state.free_energy, state.fermi),
         &state.terms,
@@ -235,7 +239,7 @@ pub fn state_items(state: &PeriodicResult) -> Vec<Item> {
 
 /// [`state_items`] of the state a rank of a split crystal holds: the same lists, read from what
 /// every rank holds alike.
-pub fn shared_items(state: &SharedState) -> Vec<Item> {
+pub fn shared_items<R: PeriodicReal>(state: &SharedState<R>) -> Vec<Item> {
     named_state(
         (state.energy(), state.free_energy(), state.fermi()),
         state.terms(),
@@ -245,38 +249,53 @@ pub fn shared_items(state: &SharedState) -> Vec<Item> {
     )
 }
 
-fn named_state(
-    (energy, free_energy, fermi): (f64, f64, f64),
-    terms: &[f64; 5],
+fn named_state<R: PeriodicReal>(
+    (energy, free_energy, fermi): (R, R, R),
+    terms: &[R; 5],
     history: &[mandacaru_periodic::solver::Iteration],
-    (eigenvalues, occupations): (&[Vec<f64>], &[Vec<f64>]),
-    (density, potential, moments): (&[f64], &[f64], &[C64]),
+    (eigenvalues, occupations): (&[Vec<R>], &[Vec<R>]),
+    (density, potential, moments): (&[R], &[R], &[num_complex::Complex<R>]),
 ) -> Vec<Item> {
+    let wide = |values: &[R]| -> Vec<f64> { values.iter().map(|v| v.report()).collect() };
     vec![
-        ("energy".into(), vec![energy]),
-        ("free energy".into(), vec![free_energy]),
-        ("fermi".into(), vec![fermi]),
-        ("terms".into(), terms.to_vec()),
+        ("energy".into(), vec![energy.report()]),
+        ("free energy".into(), vec![free_energy.report()]),
+        ("fermi".into(), vec![fermi.report()]),
+        ("terms".into(), wide(terms)),
         (
             "iterations".into(),
             history.iter().map(|it| it.free_energy).collect(),
         ),
         (
             "eigenvalues".into(),
-            eigenvalues.iter().flatten().copied().collect(),
+            eigenvalues.iter().flatten().map(|v| v.report()).collect(),
         ),
         (
             "occupations".into(),
-            occupations.iter().flatten().copied().collect(),
+            occupations.iter().flatten().map(|v| v.report()).collect(),
         ),
-        ("density".into(), density.to_vec()),
-        ("potential".into(), potential.to_vec()),
-        ("moments".into(), complex(moments)),
+        ("density".into(), wide(density)),
+        ("potential".into(), wide(potential)),
+        (
+            "moments".into(),
+            complex(
+                &moments
+                    .iter()
+                    .map(|z| C64::new(z.re.report(), z.im.report()))
+                    .collect::<Vec<_>>(),
+            ),
+        ),
     ]
 }
 
 /// The term-by-term force and the stress of the converged state as named numbers.
-pub fn derivative_items(crystal: &Crystal, state: &PeriodicResult) -> Vec<Item> {
+pub fn derivative_items<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    state: &PeriodicResult<R>,
+) -> Vec<Item>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     let response = Response::new(crystal).unwrap();
     let breakdown = response.breakdown(crystal, state).unwrap();
     let stress = response.stress(crystal, state).unwrap();
@@ -284,11 +303,14 @@ pub fn derivative_items(crystal: &Crystal, state: &PeriodicResult) -> Vec<Item> 
 }
 
 /// [`derivative_items`] of a crystal split across `ranks`.
-pub fn derivative_items_on(
+pub fn derivative_items_on<R: mandacaru_periodic::real::PeriodicReal>(
     ranks: Ranks<'_>,
-    crystal: &Distributed,
-    state: &SharedState,
-) -> Result<Vec<Item>> {
+    crystal: &Distributed<R>,
+    state: &SharedState<R>,
+) -> Result<Vec<Item>>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     let response = crystal.response()?;
     let breakdown = response.breakdown_on(ranks, crystal, state)?;
     let stress = response.stress_on(ranks, crystal, state)?;

@@ -29,7 +29,6 @@ fn h2(context: &Context) -> QuantumProblem {
         r#"{"name":"HAO"}"#,
         "spectral",
         Some(1e-12),
-        Default::default(),
     )
     .unwrap();
     let reference = integrals
@@ -183,7 +182,6 @@ fn h2_register_free(context: &Context) -> QuantumProblem {
         r#"{"name":"HAO"}"#,
         "spectral",
         None,
-        Default::default(),
     )
     .unwrap();
     let reference = integrals

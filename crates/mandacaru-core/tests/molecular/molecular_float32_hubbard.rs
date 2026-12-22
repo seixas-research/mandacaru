@@ -16,9 +16,9 @@ use paw_molecular_support::{analytic_shells, dataset, molecule_float32_with, mol
 use serde_json::json;
 
 /// The bound of the excitation energies in float32 epsilons of the largest float64 energy.
-/// Measured on this molecule: 6.6 epsilons for the lowest two singlet roots; the bound is about
-/// four times it.
-const ENERGY_ULPS: f64 = 32.;
+/// Measured on this molecule: 32.3 epsilons for the lowest two singlet roots (6.6 before the
+/// PAW corrections of a float32 molecule were formed in float32); the bound is twice it.
+const ENERGY_ULPS: f64 = 64.;
 
 fn bound(ulps: f64, scale: f64) -> f64 {
     ulps * f64::from(f32::EPSILON) * scale
@@ -162,8 +162,12 @@ fn the_analytic_hubbard_response_is_the_float64_finite_difference_response() {
 /// The relative differences of the unrestricted analytic response (float64 and float32) from the
 /// float64 finite-difference one, over the spin-resolved `U` matrix. Measured 3.5e-7 (float64)
 /// and 1.7e-6 (float32) on the spin-polarized closed shell, 3.1e-7 and 3.0e-6 on the open-shell
-/// cation; the bound is about four times the largest.
+/// cation; the bound is about four times the largest. Since the Hubbard-response kernel runs in
+/// float32 (the inversions of chi0 and chi included) the float32 analytic response measured
+/// 1.29e-5 and 1.47e-5 on the two cases: its bound is set per type to 4e-5.
 const UNRESTRICTED_RELATIVE: f64 = 1.2e-5;
+/// The float32 bound of the same comparison.
+const UNRESTRICTED_RELATIVE_F32: f64 = 4e-5;
 
 #[test]
 fn the_unrestricted_analytic_hubbard_response_is_the_finite_difference_one_at_both_precisions() {
@@ -198,9 +202,9 @@ fn unrestricted_case(ctx: &Context, pair: [usize; 2]) {
     let analytic = hubbard_response_analytic(&wide, &ks64, "lda", &alphas).unwrap();
     let single = hubbard_response(&narrow, &ks32, "lda", &alphas).unwrap();
     assert_eq!(difference.u_matrix.shape(), (2, 2));
-    for (label, other) in [
-        ("float64 analytic", &analytic),
-        ("float32 analytic", &single),
+    for (label, other, bound) in [
+        ("float64 analytic", &analytic, UNRESTRICTED_RELATIVE),
+        ("float32 analytic", &single, UNRESTRICTED_RELATIVE_F32),
     ] {
         let scale = difference.u_matrix.iter().fold(0f64, |s, v| s.max(v.abs()));
         let worst = (&difference.u_matrix - &other.u_matrix)
@@ -212,11 +216,11 @@ fn unrestricted_case(ctx: &Context, pair: [usize; 2]) {
             / difference.chi.iter().fold(0f64, |s, v| s.max(v.abs()));
         println!(
             "{label} against the float64 finite difference, unrestricted CuH: U matrix {worst:.3e} \
-             over {scale:.3e} (relative {:.2e}, bound {UNRESTRICTED_RELATIVE:e}); chi relative \
+             over {scale:.3e} (relative {:.2e}, bound {bound:e}); chi relative \
              {chi:.2e}",
             worst / scale
         );
-        assert!(worst / scale <= UNRESTRICTED_RELATIVE, "{label}");
+        assert!(worst / scale <= bound, "{label}");
     }
 }
 

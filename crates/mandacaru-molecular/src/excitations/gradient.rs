@@ -252,11 +252,11 @@ struct Hybrid<R: MolecularReal> {
     factors: Vec<Vec<Leaf>>,
     weights: Vec<R>,
     /// The spheres' spin terms, their polarization kernels at the reference and its spin
-    /// densities (orthonormal frame). The spheres' polarization functional is held in float64.
+    /// densities (orthonormal frame), in the scalar of the calculation.
     spheres: Option<(
         crate::paw::SpinTerms,
-        crate::paw::SphereKernels,
-        [DMatrix<f64>; 2],
+        crate::paw::SphereKernels<R>,
+        [DMatrix<R>; 2],
     )>,
 }
 
@@ -650,8 +650,6 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
                             let c = &channels[s.min(channels.len() - 1)];
                             c.frame.columns(0, c.o) * c.frame.columns(0, c.o).transpose()
                         });
-                        // The spheres' polarization functional is held in float64.
-                        let ground = ground.map(|d| d.map(|v| v.report()));
                         let kernels = terms.polarization_kernel(ctx, &ground[0], &ground[1])?;
                         Some((terms, kernels, ground))
                     }
@@ -1020,16 +1018,11 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             let c = &self.channel(s).frame;
             c * t[s] * c.transpose()
         });
-        let wide = |x: &DMatrix<R>| x.map(|v| v.report());
-        let second = terms.polarization_second_change(
-            &ground[0],
-            &ground[1],
-            &wide(&frame[0]),
-            &wide(&frame[1]),
-        )?;
+        let second =
+            terms.polarization_second_change(&ground[0], &ground[1], &frame[0], &frame[1])?;
         Ok(Some([0, 1].map(|s| {
             let c = &self.channel(s).frame;
-            c.transpose() * second[s].map(R::constant) * c * (R::constant(-2.) * hybrid.fraction)
+            c.transpose() * &second[s] * c * (R::constant(-2.) * hybrid.fraction)
         })))
     }
     /// `n(r) = sum_pq V_pq phi_p(r) phi_q(r)` of a symmetric orbital matrix of spin `s`.
@@ -1246,12 +1239,12 @@ impl<'a, R: MolecularReal> Ground<'a, R> {
             if let Some((_, kernels, _)) = &hybrid.spheres {
                 let frame = [0, 1].map(|s| {
                     let c = &self.channel(s).frame;
-                    (c * v[s] * c.transpose()).map(|x| x.report())
+                    c * v[s] * c.transpose()
                 });
                 let focks = kernels.apply(&frame[0], &frame[1])?;
                 for (s, f) in out.iter_mut().enumerate() {
                     let c = &self.channel(s).frame;
-                    *f -= c.transpose() * focks[s].map(R::constant) * c * hybrid.fraction;
+                    *f -= c.transpose() * &focks[s] * c * hybrid.fraction;
                 }
             }
         }

@@ -19,7 +19,7 @@
 use super::{
     basis::Basis,
     projectors::Projections,
-    scf::{coupling, diagonalize_spins, spin_couplings, total_density, Group},
+    scf::{coupling, diagonalize_spins, spin_couplings, total_density, Couplings, Group},
     spinor::SpinOrbit,
 };
 use crate::{
@@ -69,6 +69,9 @@ pub(super) struct Converged<'a, R: PeriodicReal> {
     pub hubbard: Option<(&'a crate::hubbard::Spec, &'a [Vec<Complex<R>>])>,
     /// The converged state of the spheres' exact one-center terms (empty without them).
     pub sphere: &'a [Vec<Complex<R>>],
+    /// The dual projections of a float32 run in a raw projector basis, which its sphere terms are
+    /// applied through ([`super::scf::Couplings`]).
+    pub dual_projections: Option<&'a Projections<R>>,
     /// The states of the last diagonalization (`n_G x bands` per k-point; `2 n_G` rows, the alpha
     /// block first, for a spinor).
     pub vectors: &'a [DMatrix<Complex<R>>],
@@ -501,8 +504,8 @@ pub(super) fn freeze<R: PeriodicReal>(
         }
         _ => None,
     };
-    let mut couples = if medium.spinor {
-        vec![couple]
+    let mut coupled = if medium.spinor {
+        Couplings::plain(vec![couple])
     } else {
         spin_couplings(
             c.hubbard.map(|(spec, _)| spec),
@@ -534,7 +537,7 @@ pub(super) fn freeze<R: PeriodicReal>(
                 super::spinor::split_blocks(&fock.one_center[0]),
             ));
         } else {
-            for (couple, one_center) in couples.iter_mut().zip(&fock.one_center) {
+            for (couple, one_center) in coupled.couples.iter_mut().zip(&fock.one_center) {
                 *couple += one_center;
             }
         }
@@ -561,7 +564,7 @@ pub(super) fn freeze<R: PeriodicReal>(
                 basis: c.basis,
                 projections: c.projections,
                 spin_orbit: c.spin_orbit,
-                couple: &couples[0],
+                couple: &coupled.couples[0],
                 augmentation: &operators.augmentation,
                 hubbard: hubbard_blocks.as_ref(),
                 potential: &potentials[0],
@@ -582,7 +585,8 @@ pub(super) fn freeze<R: PeriodicReal>(
             ctx,
             c.basis,
             c.projections,
-            &couples,
+            &coupled.couples,
+            coupled.sphere(c.dual_projections),
             &operators.augmentation,
             fft,
             &mut vectors,
@@ -608,7 +612,7 @@ pub(super) fn freeze<R: PeriodicReal>(
         vectors,
         eigenvalues,
         occupations,
-        couples,
+        couples: coupled.with_raw_sphere(),
         augmentation: operators.augmentation,
         hubbard_blocks,
         moment_potentials: local.moments.as_slice().to_vec(),
@@ -635,7 +639,6 @@ where
 {
     let (setup, medium) = (c.setup, c.medium);
     let ctx = &medium.context;
-    let n = medium.grid.index.points();
     let atoms = setup.centers.len();
     let mut dedr = vec![[R::ZERO; 3]; atoms];
     projector_term(c, f, &mut dedr)?;
@@ -667,13 +670,8 @@ where
         geometry.layout(setup, medium),
         setup.operators()?.rounded::<R>(),
     )?;
-    let volume = R::constant(n as f64 * medium.grid.index.dv());
-    let weights: Vec<Complex<R>> = f
-        .density_g
-        .iter()
-        .zip(medium.kernel.as_slice())
-        .map(|(w, kernel)| w.conj() * (*kernel / volume))
-        .collect();
+    let mut weights: Vec<Complex<R>> = f.density_g.clone();
+    crate::solver::fields::weigh_by_coulomb(medium, &mut weights)?;
     let frozen = gradient_frozen(weights, f, c.moments);
     let es = electrostatic::contract(&provider, &frozen)?;
     let core = core_forces::contract(&provider, &frozen)?;

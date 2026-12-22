@@ -67,7 +67,7 @@ fn fused_projector_products_match_general_complex_matrix_products() {
     .unwrap();
     assert!((&actual_q - &c * &sparse_q * c.adjoint()).norm() < 1e-12);
     assert!((&actual_d - &c * &sparse_d * c.adjoint()).norm() < 1e-12);
-    let (empty_q, empty_d) = projector_products(
+    let (empty_q, empty_d) = projector_products::<f64>(
         &ctx,
         m,
         0,
@@ -257,9 +257,9 @@ fn matrices_at_is_bit_identical_across_thread_and_auto_layouts() {
     .unwrap();
     let shifted: Vec<[f64; 3]> = (0..6).map(|i| [0.05 * i as f64, 0.11, -0.07]).collect();
     let weights = vec![1.0 / shifted.len() as f64; shifted.len()];
-    let ref_pts = setup.matrices_at(&ctx1, &shifted, &weights).unwrap();
+    let ref_pts = setup.matrices_at::<f64>(&ctx1, &shifted, &weights).unwrap();
     for ctx in [&ctx4, &ctx_auto] {
-        let got_pts = setup.matrices_at(ctx, &shifted, &weights).unwrap();
+        let got_pts = setup.matrices_at::<f64>(ctx, &shifted, &weights).unwrap();
         assert_eq!(got_pts.len(), ref_pts.len());
         for (a_pt, b_pt) in ref_pts.iter().zip(&got_pts) {
             assert_eq!(

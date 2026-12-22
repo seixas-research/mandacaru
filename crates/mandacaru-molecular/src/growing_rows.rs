@@ -11,6 +11,7 @@
 //! - the pair-major matrix `n x rank` of [`super::integrals::Eri::Cholesky`] is made at the end
 //!   by sliding the rows down to stride `rank` (into pages they already occupy) and releasing the
 //!   capacity beyond, so the factors are never held twice.
+use crate::real::{ordered_sum, MolecularReal};
 use mandacaru_math::{storage::Sample, Buffer, Context, Lazy, Result};
 use rayon::prelude::*;
 
@@ -29,19 +30,19 @@ pub(super) struct GrowingRows<'a, T: Sample = f64> {
     count: usize,
 }
 
-/// `sum_i a[i] b[i]` accumulated in `f64`, four accumulators.
-fn dot<T: Sample>(a: &[T], b: &[T]) -> f64 {
-    let mut lanes = [0f64; 4];
+/// `sum_i a[i] b[i]` accumulated in the scalar of the rows, four accumulators.
+fn dot<T: MolecularReal>(a: &[T], b: &[T]) -> T {
+    let mut lanes = [T::ZERO; 4];
     let (ha, hb) = (a.chunks_exact(4), b.chunks_exact(4));
-    let tail: f64 = ha
-        .remainder()
-        .iter()
-        .zip(hb.remainder())
-        .map(|(x, y)| x.widen() * y.widen())
-        .sum();
+    let tail: T = ordered_sum(
+        ha.remainder()
+            .iter()
+            .zip(hb.remainder())
+            .map(|(x, y)| *x * *y),
+    );
     for (x, y) in ha.zip(hb) {
         for l in 0..4 {
-            lanes[l] += x[l].widen() * y[l].widen();
+            lanes[l] += x[l] * y[l];
         }
     }
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + tail
@@ -73,16 +74,19 @@ impl<'a, T: Sample> GrowingRows<'a, T> {
     pub(super) fn row(&self, a: usize) -> &[T] {
         &self.data.as_slice()[a * self.stride..a * self.stride + self.count]
     }
+}
 
-    /// `out[a] = sum_k L[a,k] pivot[k]` for every row (`pivot` is a filled row).
-    pub(super) fn apply(&self, pivot: &[T], out: &mut [f64]) {
+impl<T: MolecularReal> GrowingRows<'_, T> {
+    /// `out[a] = sum_k L[a,k] pivot[k]` for every row (`pivot` is a filled row), accumulated in
+    /// the scalar of the rows.
+    pub(super) fn apply(&self, pivot: &[T], out: &mut [T]) {
         debug_assert_eq!(pivot.len(), self.count);
         if self.count == 0 {
-            out.fill(0.);
+            out.fill(T::ZERO);
             return;
         }
         let (stride, count) = (self.stride, self.count);
-        let work = |(row, slot): (&[T], &mut f64)| *slot = dot(&row[..count], pivot);
+        let work = |(row, slot): (&[T], &mut T)| *slot = dot(&row[..count], pivot);
         let used = &self.data.as_slice()[..self.rows * stride];
         match self.ctx.pool() {
             Some(pool) => pool.install(|| {

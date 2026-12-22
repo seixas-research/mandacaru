@@ -247,8 +247,17 @@ fn the_lehmann_sum_runs_in_float32_and_agrees_with_float64_to_float32_rounding()
                 .collect()
         })
         .collect();
-    let narrow =
-        lehmann::<f32>(&ctx, &model, [1, 1], &narrow_state, &narrow_operators, 400).unwrap();
+    // The model in float32 too (every number rounded once): the sum has one scalar.
+    let narrow_model = model.converted::<f32>(&ctx).unwrap();
+    let narrow = lehmann::<f32>(
+        &ctx,
+        &narrow_model,
+        [1, 1],
+        &narrow_state,
+        &narrow_operators,
+        400,
+    )
+    .unwrap();
     let bound = 64. * f64::from(f32::EPSILON);
     let energy_difference = (f64::from(narrow.ground_energy) - energy).abs();
     println!(

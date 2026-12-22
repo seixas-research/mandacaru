@@ -550,7 +550,8 @@ fn halved_against_whole(
 fn the_force_contraction_over_the_pairs_equals_the_whole_contraction_for_s_functions() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let make = || cells_of(&ctx, "lda-sr", false, &hydrogen_chain_cell(), 1, [0.; 3]);
-    for (mesh, visited) in [([3, 3, 1], 5)] {
+    {
+        let (mesh, visited) = ([3, 3, 1], 5);
         let out = halved_against_whole(&ctx, &make, mesh);
         println!(
             "H2 chain {mesh:?}: visited {} before, {} after; largest term {:.3e}, dense {:.3e}; miss: production route {:.2e}, engine on a whole crystal {:.2e} Ha/Bohr; contraction seconds, whole {:.3}, pairs {:.3}",

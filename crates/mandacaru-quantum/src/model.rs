@@ -7,13 +7,13 @@ use super::{
 };
 use mandacaru_algebra::{CrystalMomentum, Encoding, Operator, PointGroupKind, Scalar};
 use mandacaru_math::{storage::Precision, Context, Error, Result};
-use mandacaru_molecular::transform::Model;
+use mandacaru_molecular::{real::MolecularReal, transform::Model};
 use std::any::Any;
 
 /// What the quantum layer builds from a molecular [`Model`].
 pub trait ModelProblem {
     /// The `O(M)` basis-rotation measurement plan of the model's energy (see the implementation).
-    fn factorized_measurement(&self, ctx: &Context) -> Result<FactorizedMeasurement>;
+    fn factorized_measurement<T: Scalar>(&self, ctx: &Context) -> Result<FactorizedMeasurement<T>>;
     /// The quantum problem of the model in its particle sector (`sector`) or the whole register.
     fn problem(
         &self,
@@ -61,19 +61,23 @@ pub trait ModelProblem {
 
 /// The Hamiltonian of `model` as an operator over `T`: the model's float64 operator with every
 /// Pauli coefficient rounded once into `T` (the operator itself, unmoved, for float64).
-fn operator_as<T: Scalar>(model: &Model, ctx: &Context, mapping: &str) -> Result<Operator<T>> {
+fn operator_as<R: MolecularReal, T: Scalar>(
+    model: &Model<R>,
+    ctx: &Context,
+    mapping: &str,
+) -> Result<Operator<T>> {
     let wide = model.operator(ctx, mapping)?;
     let any: Box<dyn Any> = Box::new(wide);
     match any.downcast::<Operator<T>>() {
         Ok(same) => Ok(*same),
-        Err(other) => match other.downcast::<Operator>() {
+        Err(other) => match other.downcast::<Operator<R>>() {
             Ok(wide) => wide.rounded(ctx),
             Err(_) => unreachable!("the operator is over float64"),
         },
     }
 }
 
-impl ModelProblem for Model {
+impl<R: MolecularReal> ModelProblem for Model<R> {
     /// The `O(M)` basis-rotation measurement plan of this model's energy, Jordan-Wigner, with the
     /// Givens networks and the diagonal observables.
     ///
@@ -84,53 +88,8 @@ impl ModelProblem for Model {
     /// truncation and, over Bloch orbitals, its crystal-momentum selection. Any other model is
     /// factorized here from its dense tensor: a spinor one takes the complex plan over its `2m`
     /// spinors ([`FactorizedMeasurement::from_spinor`]), a spin-free one must have real integrals.
-    fn factorized_measurement(&self, ctx: &Context) -> Result<FactorizedMeasurement> {
-        if let Some(factorized) = &self.spinor_factorized {
-            return FactorizedMeasurement::from_spinor_pairings(
-                ctx,
-                factorized.n,
-                self.one.as_slice(),
-                factorized.pairings().map(|p| (p.sign, p.matrix)),
-                self.constant,
-            );
-        }
-        if let Some(factorized) = &self.factorized {
-            return FactorizedMeasurement::from_pairings(
-                ctx,
-                factorized.n,
-                self.one.as_slice(),
-                factorized.pairings().map(|p| (p.sign, p.matrix)),
-                self.constant,
-            );
-        }
-        if self.spinor {
-            let two = self.dense_two(ctx, "measurement_scheme='double-factorized'")?;
-            return FactorizedMeasurement::from_spinor(
-                ctx,
-                2 * self.m,
-                self.one.as_slice(),
-                &two,
-                self.constant,
-            );
-        }
-        let (one, two) = (
-            self.one.as_slice(),
-            self.two_body("measurement_scheme='double-factorized'")?,
-        );
-        let scale = one
-            .iter()
-            .fold(1., |a: f64, c| a.max(c.norm()))
-            .max(two.max_norm());
-        let imaginary = one.iter().fold(0f64, |a, c| a.max(c.im.abs()));
-        if imaginary.max(two.max_imaginary()) > 1e-10 * scale {
-            return Err(Error::Invalid(
-                "the factorized measurement needs real integrals; this model has an imaginary part"
-                    .into(),
-            ));
-        }
-        let h: Vec<f64> = one.iter().map(|c| c.re).collect();
-        let eri = two.real_dense(ctx)?;
-        FactorizedMeasurement::from_integrals(ctx, self.m, &h, eri.as_slice(), self.constant)
+    fn factorized_measurement<T: Scalar>(&self, ctx: &Context) -> Result<FactorizedMeasurement<T>> {
+        plan_of(self, ctx)?.rounded::<T>(ctx)
     }
     fn problem(
         &self,
@@ -179,14 +138,14 @@ impl ModelProblem for Model {
                 ));
             }
             let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
-            let h = operator_as::<T>(self, ctx, mapping)?;
+            let h = operator_as::<R, T>(self, ctx, mapping)?;
             // The characters of a spinor model, a molecule's or a crystal's, prune in
             // `problem_with`, which asks the method whether its pool stays whole: pruning them
             // here would prune the problem of every method, `problem` included.
             return QuantumProblem::spinor_in(ctx, encoding, h, space, dense, singles);
         }
         let encoding = Encoding::new(mapping, 2 * self.m, self.particles)?;
-        let h = operator_as::<T>(self, ctx, mapping)?;
+        let h = operator_as::<R, T>(self, ctx, mapping)?;
         QuantumProblem::new_in(ctx, encoding, h, space, dense, singles)
     }
     fn problem_with_as<T: Scalar>(
@@ -278,6 +237,57 @@ impl ModelProblem for Model {
     }
 }
 
+/// The factorized measurement plan of `model` at its own scalar: from its own double-factorized
+/// leaves, or from its dense tensor (see [`ModelProblem::factorized_measurement`]).
+fn plan_of<R: MolecularReal>(model: &Model<R>, ctx: &Context) -> Result<FactorizedMeasurement<R>> {
+    if let Some(factorized) = &model.spinor_factorized {
+        return FactorizedMeasurement::from_spinor_pairings(
+            ctx,
+            factorized.n,
+            model.one.as_slice(),
+            factorized.pairings().map(|p| (p.sign, p.matrix)),
+            model.constant,
+        );
+    }
+    if let Some(factorized) = &model.factorized {
+        return FactorizedMeasurement::from_pairings(
+            ctx,
+            factorized.n,
+            model.one.as_slice(),
+            factorized.pairings().map(|p| (p.sign, p.matrix)),
+            model.constant,
+        );
+    }
+    if model.spinor {
+        let two = model.dense_two(ctx, "measurement_scheme='double-factorized'")?;
+        return FactorizedMeasurement::from_spinor(
+            ctx,
+            2 * model.m,
+            model.one.as_slice(),
+            &two,
+            model.constant,
+        );
+    }
+    let (one, two) = (
+        model.one.as_slice(),
+        model.two_body("measurement_scheme='double-factorized'")?,
+    );
+    let scale = one
+        .iter()
+        .fold(R::ONE, |a: R, c| a.larger(c.re.hyp(c.im)))
+        .larger(two.max_norm());
+    let imaginary = one.iter().fold(R::ZERO, |a, c| a.larger(c.im.mag()));
+    if imaginary.larger(two.max_imaginary()) > R::constant(1e-10) * scale {
+        return Err(Error::Invalid(
+            "the factorized measurement needs real integrals; this model has an imaginary part"
+                .into(),
+        ));
+    }
+    let h: Vec<R> = one.iter().map(|c| c.re).collect();
+    let eri = two.real_dense(ctx)?;
+    FactorizedMeasurement::from_integrals(ctx, model.m, &h, eri.as_slice(), model.constant)
+}
+
 /// Prune the pool of `problem` by the point group of a molecular `model` built with the active
 /// space's `symmetry` on (it then carries [`Model::orbital_irreps`]): an excitation whose irrep
 /// product is not totally symmetric has a zero gradient at a determinant, so it is dropped before
@@ -289,8 +299,8 @@ impl ModelProblem for Model {
 /// lifted half turn or mirror are `+-i`, and the same routine prunes. A model without irreps
 /// (symmetry off, a crystal) is left to its own routes. With `whole_pool` (the method's reason to
 /// keep the pool whole) the pool stays whole and the record says why.
-fn prune_by_point_group<T: Scalar>(
-    model: &Model,
+fn prune_by_point_group<R: MolecularReal, T: Scalar>(
+    model: &Model<R>,
     problem: &mut QuantumProblem<T>,
     whole_pool: Option<&str>,
 ) -> Result<()> {

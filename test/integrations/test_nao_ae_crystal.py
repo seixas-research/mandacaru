@@ -1,0 +1,72 @@
+"""The all-electron NAO basis (``basis="NAO-AE"``) on a crystal: the atom-centered grid of one cell
+with the cell functions among the lattice images. A molecule alone in a large periodic cell has the
+molecular energy, the float32 crystal follows the float64 one, and a compressed bond is restored."""
+
+import numpy as np
+from ase import Atoms
+
+from mandacaru import Mandacaru
+
+BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0}
+
+
+def cell_of_h2(distance=0.74, xc="lda", precision="float64", pbc=True, size=6.0):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, distance]], cell=[size] * 3, pbc=pbc)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc=xc, precision=precision, grid_spacing=0.3, basis=BASIS, kpts=(1, 1, 1))
+    return atoms
+
+
+def test_h2_in_a_large_cell_has_the_energy_of_the_molecule():
+    molecule = cell_of_h2(pbc=False).get_potential_energy()
+    crystal = cell_of_h2().get_potential_energy()
+    assert abs(crystal - molecule) < 2e-2  # eV (a 6 A cell: the finite-size tail of the density)
+
+
+def test_the_float32_crystal_follows_the_float64_crystal():
+    wide = cell_of_h2().get_potential_energy()
+    narrow = cell_of_h2(precision="float32").get_potential_energy()
+    assert abs(narrow - wide) < 5e-2
+
+
+def test_a_compressed_bond_in_a_cell_is_pushed_apart():
+    atoms = cell_of_h2(distance=0.6, size=4.5)
+    forces = atoms.get_forces()
+    assert forces[1, 2] > 0.5 and forces[0, 2] < -0.5
+    assert abs(forces.sum()) < 1e-3
+    assert np.abs(forces[:, :2]).max() < 1e-2
+
+
+def test_a_hybrid_crystal_binds_the_molecule_like_the_isolated_hybrid():
+    atoms = cell_of_h2(size=5.0)
+    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, kpts=(1, 1, 1), basis={**BASIS, "tier": 0})
+    forces, crystal = atoms.get_forces(), atoms.get_potential_energy()
+    atoms.set_pbc(False)
+    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, basis={**BASIS, "tier": 0})
+    assert abs(crystal - atoms.get_potential_energy()) < 0.3  # eV: the exchange hole of a 5 A cell (0.22 eV; 0.10 eV at 5.8 A)
+    assert abs(forces.sum()) < 1e-3 and np.abs(forces[:, :2]).max() < 1e-2
+
+
+def test_a_scalar_relativistic_crystal_gives_the_scaled_zora_correction():
+    atoms = Atoms("Zn", positions=[[0, 0, 0]], cell=[6.4] * 3, pbc=True)
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.3, kpts=(1, 1, 1),
+                           basis={**BASIS, "tier": 0, "relativity": "scalar"})
+    atoms.get_potential_energy()
+    scaled = atoms.calc.result.scaled_zora()
+    assert 7.0 < scaled["energy_correction_hartree"] < 10.5
+    assert scaled["eigenvalues_hartree"][0][0] < 0
+
+
+def test_vqe_and_adapt_vqe_run_on_the_hartree_fock_orbitals_of_a_crystal():
+    """The quantum model of a small cell is correlated below its Hartree-Fock energy (one active
+    orbital holds the closed-shell determinant alone), and ADAPT-VQE finds the VQE energy."""
+    hartree = 27.211386245988
+    energies = {}
+    for name, method, orbitals in (("hf", "vqe", 1), ("vqe", "vqe", 2), ("adapt", "adapt-vqe", 2)):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]], cell=[3.5] * 3, pbc=True)
+        atoms.center()
+        atoms.calc = Mandacaru(method=method, grid_spacing=0.3, basis={**BASIS, "tier": 0}, kpts=(1, 1, 1),
+                               active_space={"orbitals": orbitals}, trace=False)
+        energies[name] = atoms.get_potential_energy() / hartree
+    assert energies["vqe"] < energies["hf"] - 1e-3
+    assert abs(energies["adapt"] - energies["vqe"]) < 1e-5

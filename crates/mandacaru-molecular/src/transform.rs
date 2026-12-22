@@ -8,6 +8,7 @@ use mandacaru_math::C64;
 use mandacaru_math::{product, raised_tolerance, Buffer, Context, Level, Reservation, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
+use std::sync::Arc;
 
 /// The rows of the dense visit each lane forms in one window ([`Model::feed`]): the lanes map a
 /// window of rows, then the shards of the builders take their terms from it on lanes of their
@@ -447,6 +448,60 @@ pub struct OrbitalRotation<R: MolecularReal = f64> {
     pub(crate) _memory: Reservation,
 }
 impl<R: MolecularReal> Model<R> {
+    /// This model in the scalar `S`: every number taken exactly into float64 and rounded once
+    /// into `S`, every index, label and record carried over. A calculation handed to a problem of
+    /// another precision runs in the problem's, on the reference and the model it was given.
+    pub fn converted<S: MolecularReal>(&self, ctx: &Context) -> Result<Model<S>> {
+        let n = if self.spinor { 2 * self.m } else { self.m };
+        let to = |v: R| S::constant(v.widen());
+        let rotation = match &self.orbital_rotation {
+            Some(rotation) => {
+                let (rows, cols) = rotation.matrix.shape();
+                Some(Arc::new(OrbitalRotation {
+                    matrix: rotation.matrix.map(|c| Complex::new(to(c.re), to(c.im))),
+                    occupations: rotation.occupations.iter().map(|&v| to(v)).collect(),
+                    correlation_energy: to(rotation.correlation_energy),
+                    local: rotation.local.clone(),
+                    _memory: ctx.reserve(
+                        product(&[rows, cols, 2 * std::mem::size_of::<S>()])?
+                            .checked_add(product(&[rows, std::mem::size_of::<S>()])?)
+                            .ok_or(mandacaru_math::Error::Overflow)?,
+                    )?,
+                }))
+            }
+            None => None,
+        };
+        Ok(Model {
+            m: self.m,
+            particles: self.particles,
+            one: super::two_body::convert_complex_buffer(ctx, &self.one)?,
+            two: self.two.converted(ctx)?,
+            constant: to(self.constant),
+            spinor: self.spinor,
+            orbital_indices: self.orbital_indices.clone(),
+            frozen_indices: self.frozen_indices.clone(),
+            orbital_rotation: rotation,
+            bloch_orbitals: self
+                .bloch_orbitals
+                .as_ref()
+                .map(|b| b.map(|c| Complex::new(to(c.re), to(c.im)))),
+            orbital_symmetry_sets: self.orbital_symmetry_sets.clone(),
+            crystal_point_symmetry: self.crystal_point_symmetry.clone(),
+            orbital_irreps: self.orbital_irreps.clone(),
+            frame_adapted: self.frame_adapted,
+            factorized: match &self.factorized {
+                Some(f) => Some(Arc::new(f.converted(ctx)?)),
+                None => None,
+            },
+            spinor_factorized: match &self.spinor_factorized {
+                Some(f) => Some(Arc::new(f.converted(ctx)?)),
+                None => None,
+            },
+            exchange_madelung: to(self.exchange_madelung),
+            two_body_blocking: self.two_body_blocking.clone(),
+            _memory: ctx.reserve(product(&[n.max(1), n.max(1), 64])?)?,
+        })
+    }
     /// Refuse `what` on a spinor model whose spinors are labeled by the double group. The labels
     /// are read in a frame turned inside the degenerate clusters of the reference: a molecule's
     /// active space built with `symmetry` on carries that frame in its irreps, and a spinor

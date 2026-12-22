@@ -579,14 +579,14 @@ pub fn qpe<'py>(
         Input::Float32(values, _) => run(py, operator, values, evaluation_qubits, window, keep),
     }
 }
-pub fn mp2_result<'py>(
+pub fn mp2_result<'py, R: mandacaru_molecular::real::MolecularReal + numpy::Element>(
     py: Python<'py>,
-    out: mandacaru_molecular::correlation::Mp2Result,
+    out: mandacaru_molecular::correlation::Mp2Result<R>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let result = PyDict::new(py);
     let o = out.occupied_occupations.as_slice().len();
     let v = out.virtual_occupations.as_slice().len();
-    result.set_item("correlation_energy", out.correlation_energy)?;
+    result.set_item("correlation_energy", out.correlation_energy.report())?;
     result.set_item(
         "occupied_occupations",
         array(py, &[o], out.occupied_occupations.as_slice().to_vec())?,

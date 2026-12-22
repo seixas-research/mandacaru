@@ -380,7 +380,10 @@ fn channel_windows<R: PeriodicReal>(
 /// Compute the SHG susceptibility $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$ of `sampler` on `mesh`,
 /// in the scalar of the crystal's precision: a float32 crystal runs the momentum matrices and the
 /// sum over states in float32, and only the tensor (the report) is `f64`.
-pub fn shg(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &NloRequest) -> Result<ShgSpectrum> {
+pub fn shg<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex, request: &NloRequest) -> Result<ShgSpectrum>
+where
+    Complex<R>: Scalar,
+{
     if !(request.damping.is_finite() && request.damping > 0.0) {
         return Err(invalid("SHG damping eta must be finite and positive"));
     }
@@ -390,7 +393,10 @@ pub fn shg(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &NloRequest) -> Res
     if !request.scissor.is_finite() {
         return Err(invalid("SHG scissor shift must be finite"));
     }
-    super::in_scalar!(sampler, |read| shg_in(read, mesh, request))
+    {
+        let read = sampler;
+        shg_in(read, mesh, request)
+    }
 }
 
 fn shg_in<R: PeriodicReal>(

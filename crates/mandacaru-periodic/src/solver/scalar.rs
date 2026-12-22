@@ -1,8 +1,7 @@
 //! What the self-consistent loop needs of its scalar beyond [`PeriodicReal`]: the FFT it holds,
-//! the local potential and energy built on it, and the Kerker smoothing of the mixer. `f64` keeps
-//! the [`GridFft`] it has always held (a float32 request on a float64 crystal runs the grid
-//! transforms in the float32 twin, until the entry switch removes that route); `f32` holds the
-//! float32 transform itself.
+//! the local potential and energy built on it, and the Kerker smoothing of the mixer. `f64` holds
+//! the float64 transform (a float32 crystal is solved on its float32 form, never on its float64
+//! view); `f32` holds the float32 transform.
 //!
 //! Nothing of the loop is float64 only: the scalar of the crystal is the scalar of every step.
 use super::*;
@@ -57,86 +56,71 @@ pub(crate) trait Scf: PeriodicReal {
     ) -> Result<Energies<Self>>;
 
     /// `r` (the density part, `c.grid.index.points()` values) multiplied by the Kerker factor in
-    /// reciprocal space; `spec` and `spec32` are the mixer's scratch tables.
+    /// reciprocal space; `spec` is the mixer's scratch table.
     fn kerker(
         c: &Crystal<Self>,
         fft: &mut Self::Fft,
         spec: &mut Option<Buffer<Complex<Self>>>,
-        spec32: &mut Option<Buffer<C32>>,
         r: &mut [Complex<Self>],
     ) -> Result<()>;
 }
 
 impl Scf for f64 {
-    type Fft = GridFft;
+    type Fft = Fft3<f64>;
 
-    fn fft_for(c: &Crystal) -> Result<GridFft> {
-        GridFft::for_crystal(c)
+    fn fft_for(c: &Crystal) -> Result<Fft3<f64>> {
+        if c.precision == mandacaru_math::storage::Precision::Float32 {
+            return Err(mandacaru_math::Error::Unsupported(
+                "a float32 crystal is solved on its float32 form (`Crystal::converted::<f32>`), \
+                 never on its float64 view"
+                    .into(),
+            ));
+        }
+        Fft3::new(&c.context, c.grid.index.shape())
     }
 
     fn local_potential(
         c: &Crystal,
-        fft: &mut GridFft,
+        fft: &mut Fft3<f64>,
         rho: &[f64],
         q: &[C64],
         tau: Option<&[f64]>,
     ) -> Result<LocalPotential> {
-        local_potential(c, fft, rho, q, tau)
+        let terms = fields::exchange_correlation_in(c, fft, rho, tau)?;
+        fields::local_potential_in(c, fft, rho, q, terms.potential, terms.kinetic_potential)
     }
 
     fn energy_on(
         c: &Crystal,
         ranks: Ranks<'_>,
-        fft: &mut GridFft,
+        fft: &mut Fft3<f64>,
         matrices: &[StoredMatrix],
         rho: &[f64],
         q: &[C64],
         tau: Option<&[f64]>,
     ) -> Result<Energies> {
-        energy_on(c, ranks, fft, matrices, rho, q, tau)
+        energy_in(c, ranks, fft, matrices, rho, q, tau)
     }
 
     fn kerker(
         c: &Crystal,
-        fft: &mut GridFft,
+        fft: &mut Fft3<f64>,
         spec: &mut Option<Buffer<C64>>,
-        spec32: &mut Option<Buffer<C32>>,
         r: &mut [C64],
     ) -> Result<()> {
         let n = c.grid.index.points();
-        match fft {
-            GridFft::Float64(fft) => {
-                let spec = match spec.as_mut() {
-                    Some(b) if b.as_slice().len() == n => b,
-                    _ => spec.insert(c.context.allocate::<C64>(n)?),
-                };
-                spec.as_mut_slice().copy_from_slice(&r[..n]);
-                fft.transform(spec.as_mut_slice(), false)?;
-                for k in 0..n {
-                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
-                }
-                fft.transform(spec.as_mut_slice(), true)?;
-                for (k, r) in r.iter_mut().enumerate().take(n) {
-                    *r = C64::new(spec.as_slice()[k].re, 0.);
-                }
-            }
-            GridFft::Float32(fft) => {
-                let spec = match spec32.as_mut() {
-                    Some(b) if b.as_slice().len() == n => b,
-                    _ => spec32.insert(c.context.allocate::<C32>(n)?),
-                };
-                for (dst, &src) in spec.as_mut_slice().iter_mut().zip(&r[..n]) {
-                    *dst = C32::new(src.re as f32, src.im as f32);
-                }
-                fft.transform(spec.as_mut_slice(), false)?;
-                for k in 0..n {
-                    spec.as_mut_slice()[k] *= c.kerker.as_slice()[k] as f32;
-                }
-                fft.transform(spec.as_mut_slice(), true)?;
-                for (k, r) in r.iter_mut().enumerate().take(n) {
-                    *r = C64::new(f64::from(spec.as_slice()[k].re), 0.);
-                }
-            }
+        let spec = match spec.as_mut() {
+            Some(b) if b.as_slice().len() == n => b,
+            _ => spec.insert(c.context.allocate::<C64>(n)?),
+        };
+        spec.as_mut_slice().copy_from_slice(&r[..n]);
+        fft.transform(spec.as_mut_slice(), false)?;
+        for k in 0..n {
+            spec.as_mut_slice()[k] *= c.kerker.as_slice()[k];
+        }
+        fft.transform(spec.as_mut_slice(), true)?;
+        for (k, r) in r.iter_mut().enumerate().take(n) {
+            *r = C64::new(spec.as_slice()[k].re, 0.);
         }
         Ok(())
     }
@@ -176,7 +160,6 @@ impl Scf for f32 {
         c: &Crystal<f32>,
         fft: &mut Fft3<f32>,
         spec: &mut Option<Buffer<C32>>,
-        _spec32: &mut Option<Buffer<C32>>,
         r: &mut [C32],
     ) -> Result<()> {
         let n = c.grid.index.points();

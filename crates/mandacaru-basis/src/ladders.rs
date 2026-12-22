@@ -120,7 +120,7 @@ pub fn pople(
         Some(_) if stars > 0 => {
             return Err(mandacaru_math::Error::Invalid(
                 "give a Pople polarization as '*' or in parentheses, not both".into(),
-            ))
+            ));
         }
         Some(text) => {
             let groups: Vec<&str> = text.split(',').map(str::trim).collect();

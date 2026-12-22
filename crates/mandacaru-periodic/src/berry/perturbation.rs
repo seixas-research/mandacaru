@@ -30,6 +30,9 @@ use mandacaru_math::{linalg::real_eigen, Context, Error, Geometry, LengthUnit, R
 use mandacaru_models::ts::tkatchenko_scheffler;
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use std::f64::consts::PI;
+use crate::{solver::scalar::Scf, Crystal};
+use mandacaru_math::archive::Scalar;
+use num_complex::Complex;
 
 /// The largest folded change of a coordinate (quanta) a step may make.
 pub const QUARTER: f64 = 0.25;
@@ -160,12 +163,15 @@ fn named(error: Error, name: &str) -> Error {
     }
 }
 
-fn total_forces(
-    crystal: &crate::Crystal,
-    state: &PeriodicResult,
+fn total_forces<R: Scf>(
+    crystal: &Crystal<R>,
+    state: &PeriodicResult<R>,
     setup: &PeriodicSetup,
     dispersion_xc: Option<&str>,
-) -> Result<Vec<[f64; 3]>> {
+) -> Result<Vec<[f64; 3]>>
+where
+    Complex<R>: Scalar,
+{
     let mut forces = Response::new(crystal)?.forces(crystal, state)?;
     if let Some(xc) = dispersion_xc {
         let numbers: Vec<u8> = setup
@@ -197,27 +203,34 @@ fn total_forces(
 
 /// The SCF of a perturbed setup from the ground state and its polarization on `size` (plus analytic
 /// forces when `want_forces` is set).
-pub fn perturbed_run(
+#[allow(private_bounds)]
+pub fn perturbed_run<R: Scf>(
     ctx: &Context,
-    ground: &PeriodicResult,
+    ground: &PeriodicResult<R>,
     setup: &PeriodicSetup,
     size: [usize; 3],
     perturbation: Perturbation,
-) -> Result<Run> {
+) -> Result<Run>
+where
+    Complex<R>: Scalar,
+{
     perturbed_run_with(ctx, ground, setup, size, perturbation, false, None)
 }
 
-fn perturbed_run_with(
+fn perturbed_run_with<R: Scf>(
     ctx: &Context,
-    ground: &PeriodicResult,
+    ground: &PeriodicResult<R>,
     setup: &PeriodicSetup,
     size: [usize; 3],
     perturbation: Perturbation,
     want_forces: bool,
     dispersion_xc: Option<&str>,
-) -> Result<Run> {
+) -> Result<Run>
+where
+    Complex<R>: Scalar,
+{
     let name = perturbation.name();
-    let crystal = setup.build(ctx).map_err(|e| named(e, &name))?;
+    let crystal = setup.build_in::<R>(ctx).map_err(|e| named(e, &name))?;
     let state = crystal
         .solve_with(&ground.options, Some(ground), None)
         .map_err(|e| named(e, &name))?;
@@ -227,17 +240,16 @@ fn perturbed_run_with(
             state.history.len()
         )));
     }
-    if (state.magnetization - ground.magnetization).abs() > MAGNETIZATION_TOLERANCE {
+    if (state.magnetization - ground.magnetization).abs().report() > MAGNETIZATION_TOLERANCE {
         return Err(invalid(format!(
             "{name}: the magnetization moved from {} to {} Bohr magnetons, another magnetic \
              state; use a smaller step",
-            ground.magnetization, state.magnetization
+            ground.magnetization.report(), state.magnetization.report()
         )));
     }
     let polarization = (|| {
-        crate::with_sampler!(&crystal, &state, setup, |sampler| {
-            polarization(&sampler, size)
-        })
+        let sampler = Sampler::new(&crystal, &state, setup)?;
+        polarization(&sampler, size)
     })()
     .map_err(|e| named(e, &name))?;
     let forces = if want_forces {
@@ -248,7 +260,7 @@ fn perturbed_run_with(
     Ok(Run {
         polarization,
         iterations: state.history.len(),
-        magnetization: state.magnetization,
+        magnetization: state.magnetization.report(),
         forces,
     })
 }
@@ -384,13 +396,16 @@ pub fn impose(charges: &[[[f64; 3]; 3]], rule: &SumRule) -> Vec<[[f64; 3]; 3]> {
 
 /// Checks a step size and that the SCF tolerance resolves it (`length` the step as a length,
 /// Bohr).
-fn check_step(
+fn check_step<R: Scf>(
     delta: f64,
     largest: f64,
     length: f64,
-    ground: &PeriodicResult,
+    ground: &PeriodicResult<R>,
     what: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    Complex<R>: Scalar,
+{
     if !(delta.is_finite() && delta > 0. && delta <= largest) {
         return Err(invalid(format!(
             "a {what} step must be positive and at most {largest}; got {delta}"
@@ -417,16 +432,19 @@ struct Central {
     force_diff: Option<Vec<[f64; 3]>>,
 }
 
-fn central(
+fn central<R: Scf>(
     ctx: &Context,
-    ground: &PeriodicResult,
+    ground: &PeriodicResult<R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     plus: Perturbation,
     minus: Perturbation,
     want_forces: bool,
     dispersion_xc: Option<&str>,
-) -> Result<Central> {
+) -> Result<Central>
+where
+    Complex<R>: Scalar,
+{
     let up = perturbed_run_with(
         ctx,
         ground,
@@ -463,10 +481,11 @@ fn central(
 }
 
 /// The ground polarization: its quanta and volume define every difference.
-fn ground_polarization(sampler: &Sampler, size: [usize; 3]) -> Result<Polarization> {
-    crate::with_sampler!(sampler.crystal, sampler.state, sampler.setup, |read| {
-        polarization(&read, size)
-    })
+fn ground_polarization<R: Scf>(sampler: &Sampler<'_, R>, size: [usize; 3]) -> Result<Polarization>
+where
+    Complex<R>: Scalar,
+{
+    polarization(sampler, size)
 }
 
 /// Symmetry orbit decomposition for displacement reduction over a [`PointGroup`].
@@ -733,15 +752,19 @@ pub struct BornCharges {
 /// `Z*` of every atom of the converged crystal of `sampler`, by central differences of `delta`
 /// Bohr (and `delta / 2`, combined, with `richardson`). Uses the ground crystal's space group to
 /// displace only symmetry-inequivalent `(atom, axis)` pairs when available.
-pub fn born_effective_charges(
+#[allow(private_bounds)]
+pub fn born_effective_charges<R: Scf>(
     ctx: &Context,
-    sampler: &Sampler,
+    sampler: &Sampler<'_, R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     delta: f64,
     richardson_step: bool,
     impose_rule: bool,
-) -> Result<BornCharges> {
+) -> Result<BornCharges>
+where
+    Complex<R>: Scalar,
+{
     born_effective_charges_with(
         ctx,
         sampler,
@@ -756,16 +779,20 @@ pub fn born_effective_charges(
 
 /// Like [`born_effective_charges`], with explicit control over `symmetry_reduce`.
 #[allow(clippy::too_many_arguments)]
-pub fn born_effective_charges_with(
+#[allow(private_bounds)]
+pub fn born_effective_charges_with<R: Scf>(
     ctx: &Context,
-    sampler: &Sampler,
+    sampler: &Sampler<'_, R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     delta: f64,
     richardson_step: bool,
     impose_rule: bool,
     symmetry_reduce: bool,
-) -> Result<BornCharges> {
+) -> Result<BornCharges>
+where
+    Complex<R>: Scalar,
+{
     let (charges, _) = born_charges_and_force_constants(
         ctx,
         sampler,
@@ -791,14 +818,17 @@ struct BornFlags<'a> {
     dispersion_xc: Option<&'a str>,
 }
 
-fn born_charges_and_force_constants(
+fn born_charges_and_force_constants<R: Scf>(
     ctx: &Context,
-    sampler: &Sampler,
+    sampler: &Sampler<'_, R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     delta: f64,
     flags: BornFlags<'_>,
-) -> Result<(BornCharges, Option<Vec<Vec<f64>>>)> {
+) -> Result<(BornCharges, Option<Vec<Vec<f64>>>)>
+where
+    Complex<R>: Scalar,
+{
     let BornFlags {
         richardson_step,
         impose_rule,
@@ -963,7 +993,8 @@ pub fn relaxed_piezoelectric_from_responses(
     charges: &[[[f64; 3]; 3]],
     force_constants: &[Vec<f64>],
     lambda: &[[f64; 6]],
-) -> Result<RelaxedResponse> {
+) -> Result<RelaxedResponse>
+{
     let atoms = charges.len();
     let dim = 3 * atoms;
     if atoms == 0 || force_constants.len() != dim || force_constants.iter().any(|r| r.len() != dim)
@@ -1074,14 +1105,18 @@ pub struct Piezoelectric {
 
 /// The clamped-ion tensor of the converged crystal of `sampler`, by central differences of the
 /// strain `delta` (and `delta / 2`, combined, with `richardson`).
-pub fn clamped_piezoelectric(
+#[allow(private_bounds)]
+pub fn clamped_piezoelectric<R: Scf>(
     ctx: &Context,
-    sampler: &Sampler,
+    sampler: &Sampler<'_, R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     delta: f64,
     richardson_step: bool,
-) -> Result<Piezoelectric> {
+) -> Result<Piezoelectric>
+where
+    Complex<R>: Scalar,
+{
     piezoelectric_tensor(
         ctx,
         sampler,
@@ -1099,9 +1134,10 @@ pub fn clamped_piezoelectric(
 
 /// Clamped- or relaxed-ion proper piezoelectric tensor of the converged crystal of `sampler`.
 #[allow(clippy::too_many_arguments)]
-pub fn piezoelectric_tensor(
+#[allow(private_bounds)]
+pub fn piezoelectric_tensor<R: Scf>(
     ctx: &Context,
-    sampler: &Sampler,
+    sampler: &Sampler<'_, R>,
     perturber: &dyn Perturber,
     size: [usize; 3],
     strain: f64,
@@ -1111,7 +1147,10 @@ pub fn piezoelectric_tensor(
     relaxed_ions: bool,
     symmetry_reduce: bool,
     dispersion_xc: Option<&str>,
-) -> Result<Piezoelectric> {
+) -> Result<Piezoelectric>
+where
+    Complex<R>: Scalar,
+{
     let shortest = (0..3)
         .map(|j| sampler.lattice.column(j).norm())
         .fold(f64::INFINITY, f64::min);

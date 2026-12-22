@@ -13,13 +13,14 @@
 //! carry complex harmonics.
 use super::shells::Shells;
 use super::spheres::{moment_projections, projection_slopes, projections, Projector};
+use crate::real::PeriodicReal;
 use mandacaru_math::{product, Buffer, Context, Error, Result};
 use mandacaru_models::{
     spin_orbit::channels, spin_orbit::pair, spin_orbit::Coupling, spin_orbit::Label,
     spin_orbit::Projectors,
 };
 use nalgebra::Matrix3;
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::collections::BTreeMap;
 
 /// The labels of the crystal's spin-orbit projectors, for [`mandacaru_models::spin_orbit::channels`].
@@ -37,21 +38,24 @@ pub fn labels(projectors: &[Projector]) -> Vec<Label> {
 
 /// `(k, 2M, 2M)` row-major: `h^{SO}(k)` at the Cartesian `kpoints`, Hermitian. Zero (and still
 /// that shape) when `couplings` is empty, a crystal without the term.
-pub fn matrices(
+///
+/// Formed in the scalar `R`: the projections and the contraction with the couplings run in `R`
+/// (the dataset's couplings and the angular tables are rounded once).
+pub fn matrices<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     kpoints: &[[f64; 3]],
     projectors: &[Projector],
     couplings: &BTreeMap<(usize, usize), Coupling>,
-) -> Result<Buffer<Complex64>> {
+) -> Result<Buffer<Complex<R>>> {
     let m = shells.functions();
-    let mut out = ctx.allocate::<Complex64>(product(&[kpoints.len(), 2 * m, 2 * m])?)?;
+    let mut out = ctx.allocate::<Complex<R>>(product(&[kpoints.len(), 2 * m, 2 * m])?)?;
     if couplings.is_empty() {
         return Ok(out);
     }
     let found = channels(ctx, &labels(projectors), couplings, false)?;
-    let c = projections(ctx, shells, lattice, kpoints, projectors)?;
+    let c = projections::<R>(ctx, shells, lattice, kpoints, projectors)?;
     let count = projectors.len();
     for k in 0..kpoints.len() {
         let block = &c.as_slice()[k * m * count..(k + 1) * m * count];

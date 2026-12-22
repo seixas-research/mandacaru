@@ -22,16 +22,8 @@ fn chain(a: f64) -> Geometry {
 }
 
 fn supercell(ctx: &Context, primitive: &Geometry, mesh: [usize; 3], h: f64) -> MolecularIntegrals {
-    MolecularIntegrals::supercell(
-        ctx,
-        primitive,
-        mesh,
-        r#"{"name":"HAO"}"#,
-        h / BOHR,
-        None,
-        Precision::Float64,
-    )
-    .unwrap()
+    MolecularIntegrals::supercell(ctx, primitive, mesh, r#"{"name":"HAO"}"#, h / BOHR, None)
+        .unwrap()
 }
 
 #[test]
@@ -178,7 +170,6 @@ fn unfolded_bands_at_the_mesh_points_are_the_supercell_spectrum() {
         r#"{"name":"HAO","virtual_orbitals":1}"#,
         0.4 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap();
     // A tight SCF: the reference's translation symmetry is only as good as its convergence.
@@ -377,6 +368,68 @@ fn a_band_limited_orbital_peaks_at_its_center() {
     assert!(distance < 0.2 / BOHR, "peak {point:?} vs center {center:?}");
 }
 
+/// The orbital stack and the one-body matrices of a float32 HAO supercell are the float64 ones to
+/// float32 accuracy.
+#[test]
+fn the_float32_hao_supercell_stack_follows_the_float64_stack() {
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    let primitive = chain(2.0);
+    let spacing = 0.35 / BOHR;
+    let basis = r#"{"name":"HAO"}"#;
+    let wide =
+        MolecularIntegrals::supercell(&ctx, &primitive, [2, 1, 1], basis, spacing, None).unwrap();
+    // The float32 supercell is formed in float32 (a `MolecularIntegrals<f32>`).
+    let narrow =
+        MolecularIntegrals::<f32>::supercell_in(&ctx, &primitive, [2, 1, 1], basis, spacing, None)
+            .unwrap();
+    assert_eq!(narrow.precision(), Precision::Float32);
+    let widen = |m: &mandacaru_math::Buffer<f32>| -> Vec<f64> {
+        m.as_slice().iter().map(|&v| f64::from(v)).collect()
+    };
+    // Measured: orbital rows 18 float32 epsilons of the peak, the overlap matrix 53 (the one-body
+    // matrices 8 to 26); the gate is 256 epsilons, the float32 gate of this type.
+    let gate = 256. * f64::from(f32::EPSILON);
+    let g = wide.grid.index.points();
+    for orbital in 0..wide.basis.orbitals.len() {
+        let (mut a, mut b) = (vec![0.; g], vec![0.; g]);
+        wide.samples.widen_range(orbital, &mut a).unwrap();
+        narrow.samples.widen_range(orbital, &mut b).unwrap();
+        let peak = a.iter().fold(0_f64, |m, v| m.max(v.abs()));
+        let gap = a
+            .iter()
+            .zip(&b)
+            .fold(0_f64, |m, (x, y)| m.max((x - y).abs()));
+        println!("orbital {orbital}: peak {peak:.4e} gap {gap:.3e}");
+        assert!(
+            gap < gate * peak,
+            "orbital {orbital}: gap {gap:e} of {peak:e}"
+        );
+    }
+    // The one-body matrices of the float32 supercell are contracted from its image-summed rows
+    // (re-evaluating the isolated orbitals would give another Hamiltonian).
+    for (name, a, b) in [
+        ("overlap", &wide.overlap, widen(&narrow.overlap)),
+        ("kinetic", &wide.kinetic, widen(&narrow.kinetic)),
+        ("potential", &wide.potential, widen(&narrow.potential)),
+        ("one", &wide.one, widen(&narrow.one)),
+    ] {
+        let peak = a.as_slice().iter().fold(0_f64, |m, v| m.max(v.abs()));
+        let gap = a
+            .as_slice()
+            .iter()
+            .zip(&b)
+            .fold(0_f64, |m, (x, y)| m.max((x - y).abs()));
+        println!("{name}: peak {peak:.4e} gap {gap:.3e}");
+        assert!(gap < gate * peak, "{name}: gap {gap:e} of {peak:e}");
+    }
+    assert!((wide.nuclear - f64::from(narrow.nuclear)).abs() < 1e-7 * wide.nuclear.abs());
+    // A float32 supercell is continued at a geometry in float32 too (the same geometry gives the
+    // same matrices).
+    let again = narrow.at_geometry(narrow.geometry.clone()).unwrap();
+    assert_eq!(again.precision(), Precision::Float32);
+    assert_eq!(again.one.as_slice(), narrow.one.as_slice());
+}
+
 /// `a + c / L + b / L^3` by least squares on `(L, y)` rows: `(a, c, b)`.
 fn inverse_power_fit(rows: &[(f64, f64)]) -> (f64, f64, f64) {
     let design = DMatrix::from_fn(rows.len(), 3, |i, j| rows[i].0.powi(-[0, 1, 3][j]));
@@ -535,7 +588,6 @@ fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
         r#"{"name":"HAO"}"#,
         0.45 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap();
     let rhf = integrals
@@ -637,8 +689,21 @@ fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
         .iter()
         .map(|&(ket, c)| (ket, nalgebra::Complex::new(c.re as f32, c.im as f32)))
         .collect();
-    let narrow =
-        correlated_bands(&ctx, &integrals, &rhf, &model, &narrow_state, &path_k, 64).unwrap();
+    // The reference, the integrals and the model of the float32 run are float32 ones (every
+    // number rounded once from the float64 ones), the supercell is shared.
+    let narrow_integrals = integrals.converted::<f32>().unwrap();
+    let narrow_rhf = rhf.converted::<f32>(&ctx).unwrap();
+    let narrow_model = model.converted::<f32>(&ctx).unwrap();
+    let narrow = correlated_bands(
+        &ctx,
+        &narrow_integrals,
+        &narrow_rhf,
+        &narrow_model,
+        &narrow_state,
+        &path_k,
+        64,
+    )
+    .unwrap();
     let difference = narrow
         .eigenvalues
         .iter()

@@ -10,8 +10,8 @@ use crate::setup_pulay_support;
 use mandacaru_math::{reciprocal, Context};
 use mandacaru_periodic::{
     setup::pulay::grid_cross, setup::pulay::kinetic_cross, setup::pulay::kinetic_form,
-    setup::pulay::kinetic_grid, setup::pulay::kinetic_grid_f32, setup::pulay::kinetic_self,
-    setup::pulay::samples_bytes, setup::pulay::KSamples, setup::pulay::Matrix, setup::pulay::Mesh,
+    setup::pulay::kinetic_grid, setup::pulay::kinetic_self, setup::pulay::samples_bytes,
+    setup::pulay::KSamples, setup::pulay::Matrix, setup::pulay::Mesh,
 };
 use nalgebra::DMatrix;
 use num_complex::Complex64;
@@ -83,7 +83,9 @@ fn single_transform_kinetic_matches_general_form_and_uses_less_workspace() {
                 (&promoted, m),
             )
             .unwrap();
-            let narrow_result = kinetic_grid_f32(&direct_ctx, &fx.grid, k, &narrow, m).unwrap();
+            let narrow_result = kinetic_grid::<f32>(&direct_ctx, &fx.grid, k, &narrow, m)
+                .unwrap()
+                .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)));
             // The float32 kinetic form runs its phase, transform and weights in float32: it
             // differs from the float64 form of the same samples by float32 rounding.
             let float32_gap = gap(&narrow_result, &reference);

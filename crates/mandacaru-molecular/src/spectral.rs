@@ -20,9 +20,10 @@
 //! holds sector-sized vectors: it is an exact-state analysis, never part of a shot-based run.
 //!
 //! Every number of the sum (the state, the operators' coefficients, the model Hamiltonian of each
-//! sector, the Lanczos vectors, the poles) is of the run's real scalar `T`: the model's 64-bit
-//! operator and the caller's coefficients are rounded once where they enter, and `f64` is the
-//! instance that was always there.
+//! sector, the Lanczos vectors, the poles) is of the real scalar `T` of the run, which is the
+//! scalar of the model: nothing is rounded or widened between them, and `f64` is the instance that
+//! was always there.
+use super::real::MolecularReal;
 use super::transform::Model;
 use mandacaru_algebra::{sparse::SparseMatrix, Basis, Encoding, Operator, Scalar};
 use mandacaru_math::gemm::running_sum;
@@ -60,17 +61,10 @@ pub struct Spectral<T: Scalar = f64> {
 /// `p + sigma m`) at bit `2m - 1 - j`, the convention of [`Encoding`].
 pub type OccupationState<T = f64> = [(u64, Complex<T>)];
 
-/// The model's Jordan-Wigner Hamiltonian in the precision `T` of the run: the model holds its
-/// integrals in 64 bits, and the operator is rounded once into `T` (a copy of itself at `f64`).
-fn hamiltonian<T: Scalar>(ctx: &Context, model: &Model) -> Result<Operator<T>> {
-    let wide = model.operator(ctx, "jordan_wigner")?;
-    match (Box::new(wide) as Box<dyn std::any::Any>).downcast::<Operator<T>>() {
-        Ok(same) => Ok(*same),
-        Err(other) => other
-            .downcast::<Operator<f64>>()
-            .map_err(|_| invalid("the model Hamiltonian is not a 64-bit operator"))?
-            .rounded::<T>(ctx),
-    }
+/// The model's Jordan-Wigner Hamiltonian, in the scalar of the model (and of the run: the state,
+/// the operators' coefficients and the Lanczos vectors are of it too).
+fn hamiltonian<T: MolecularReal>(ctx: &Context, model: &Model<T>) -> Result<Operator<T>> {
+    model.operator(ctx, "jordan_wigner")
 }
 
 /// Apply `sum_p w_p a+_{p + base}` (`dagger`) or `sum_p conj(w_p) a_{p + base}` to `state` of
@@ -180,9 +174,9 @@ fn prepared<T: Scalar>(
 /// spinors of the spin-`sigma` component of operator `o` (a Bloch orbital of either spin), in the
 /// state `state` of `electrons` electrons. The result has the collinear layout, `sigma` the spin
 /// of the operator; each total weight is `|w|^2` (the sum rule).
-pub fn lehmann_spinor<T: Scalar>(
+pub fn lehmann_spinor<T: MolecularReal>(
     ctx: &Context,
-    model: &Model,
+    model: &Model<T>,
     electrons: usize,
     state: &OccupationState<T>,
     operators: &[[Vec<Complex<T>>; 2]],
@@ -207,7 +201,7 @@ pub fn lehmann_spinor<T: Scalar>(
     if electrons == 0 || electrons > n {
         return Err(invalid("the state must hold between 1 and 2m electrons"));
     }
-    let hamiltonian = hamiltonian::<T>(ctx, model)?;
+    let hamiltonian = hamiltonian(ctx, model)?;
     let sector = |count: usize| -> Result<(Basis, SparseMatrix<T>)> {
         let encoding = Encoding::new("jordan_wigner", n, [count - count / 2, count / 2])?;
         let basis = Basis::total_number(ctx, &encoding)?;
@@ -257,9 +251,9 @@ pub fn lehmann_spinor<T: Scalar>(
 /// The Lehmann spectral functions of `operators` (each `m` coefficients `w_p` over the model's
 /// spatial orbitals) in the state `state` of the restricted, collinear `model`, which holds
 /// `particles` electrons. `krylov` bounds the Lanczos vectors per part.
-pub fn lehmann<T: Scalar>(
+pub fn lehmann<T: MolecularReal>(
     ctx: &Context,
-    model: &Model,
+    model: &Model<T>,
     particles: [usize; 2],
     state: &OccupationState<T>,
     operators: &[Vec<Complex<T>>],
@@ -284,7 +278,7 @@ pub fn lehmann<T: Scalar>(
             "every operator needs one finite coefficient per spatial orbital",
         ));
     }
-    let hamiltonian = hamiltonian::<T>(ctx, model)?;
+    let hamiltonian = hamiltonian(ctx, model)?;
     let sector = |p: [usize; 2]| -> Result<(Basis, SparseMatrix<T>)> {
         let encoding = Encoding::new("jordan_wigner", n, p)?;
         let basis = Basis::new(ctx, &encoding, true)?;

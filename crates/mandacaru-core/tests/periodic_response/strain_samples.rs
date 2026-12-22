@@ -125,7 +125,8 @@ fn one_image_per_call(ctx: &Context, fx: &Fixture, mesh: &Mesh, a: usize, b: usi
             shell.radial.support(),
         )
         .unwrap();
-        let spline = shell.radial.spline(shell.l).unwrap();
+        let tables = shell.radial.tables::<f64>();
+        let spline = tables.spline(shell.l).unwrap();
         let nm = shell.ms.len();
         let rows: Vec<i64> = (0..nm as i64).collect();
         for t in images.vectors() {
@@ -307,7 +308,8 @@ fn a_tangent_needs_an_axis_and_a_weight_inside_the_cell_of_indices() {
     assert!(strain.tangent(&ctx, 0, 3).is_err());
     // The raw wrapper: a value sum (no derivative) cannot be weighted.
     let shell = &fx.shells.shells()[0];
-    let spline = shell.radial.spline(shell.l).unwrap();
+    let tables = shell.radial.tables::<f64>();
+    let spline = tables.spline(shell.l).unwrap();
     let images: Vec<[f64; 3]> = vec![[0.; 3]];
     let phases = vec![Complex64::new(1., 0.)];
     let mut out = vec![Complex64::new(0., 0.); shell.ms.len() * n];

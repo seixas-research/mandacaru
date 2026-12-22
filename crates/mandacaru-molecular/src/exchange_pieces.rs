@@ -11,10 +11,12 @@
 //! which piece of the exchange energy moves with the grid, the basis or the
 //! dataset.
 use super::{integrals::Eri, scf, MolecularIntegrals};
-use mandacaru_math::{Result, C64};
+use crate::real::MolecularReal;
+use mandacaru_math::Result;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
 
 /// The terms of the hybrid's exact-exchange energy (Hartree), each with its sign.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,29 +52,41 @@ impl ExchangePieces {
     }
 }
 
-impl MolecularIntegrals {
+impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The pieces of the exact-exchange energy of `functional` at the orthonormal
     /// frame spin densities `d` (one restricted or two); `None` for a functional
-    /// without screened exchange.
+    /// without screened exchange. Every piece is formed in the scalar `R` of the calculation and
+    /// reported as the float64 number it rounds to.
     pub fn exchange_pieces(
         &self,
         functional: &str,
-        d: &[Matrix],
+        d: &[Matrix<R>],
     ) -> Result<Option<ExchangePieces>> {
         let Some(screening) = self.screening(functional)? else {
             return Ok(None);
         };
         let m = self.m();
-        let spins = if d.len() == 1 { 2. } else { 1. };
-        let a = screening.fraction;
-        let mut pieces = ExchangePieces {
-            grid: 0.,
-            one_center: 0.,
-            compensation: 0.,
-            frozen_linear: 0.,
-            constant: -a * screening.constant,
-            polarization: 0.,
-            linearization: 0.,
+        let spins = R::constant(if d.len() == 1 { 2. } else { 1. });
+        let a = R::constant(screening.fraction);
+        let half = R::constant(0.5);
+        let (mut grid, mut one_center, mut compensation) = (R::ZERO, R::ZERO, R::ZERO);
+        let (mut frozen_linear, mut polarization, mut linearization) = (R::ZERO, R::ZERO, R::ZERO);
+        let constant = -(a * R::constant(screening.constant));
+        let pieces = |grid: R,
+                      one_center: R,
+                      compensation: R,
+                      frozen_linear: R,
+                      polarization: R,
+                      linearization: R| {
+            Some(ExchangePieces {
+                grid: grid.report(),
+                one_center: one_center.report(),
+                compensation: compensation.report(),
+                frozen_linear: frozen_linear.report(),
+                constant: constant.report(),
+                polarization: polarization.report(),
+                linearization: linearization.report(),
+            })
         };
         let Eri::Augmented {
             base, correction, ..
@@ -80,35 +94,49 @@ impl MolecularIntegrals {
         else {
             for density in d {
                 let (_, k) = scf::jk(&screening.eri, m, density);
-                pieces.grid -= 0.5 * a * (density * &k).trace().re * spins;
+                grid -= half * a * (density * &k).trace().re * spins;
             }
-            return Ok(Some(pieces));
+            return Ok(pieces(
+                grid,
+                one_center,
+                compensation,
+                frozen_linear,
+                polarization,
+                linearization,
+            ));
         };
         for density in d {
             let (_, k) = scf::jk(base, m, density);
-            pieces.grid -= 0.5 * a * (density * &k).trace().re * spins;
+            grid -= half * a * (density * &k).trace().re * spins;
             let real = density.map(|v| v.re);
             for (index, (weight, factor)) in correction.iter().enumerate() {
-                let value = -0.5 * a * weight * factor.trace_square(&real) * spins;
+                let value = -half * a * R::constant(weight) * factor.trace_square(&real) * spins;
                 if index < correction.centered_count() {
-                    pieces.one_center += value;
+                    one_center += value;
                 } else {
-                    pieces.compensation += value;
+                    compensation += value;
                 }
             }
             if let Some(frozen) = &screening.one_body {
-                pieces.frozen_linear -= a * (&real * frozen).trace() * spins;
+                frozen_linear -= a * (&real * frozen.map(R::constant)).trace() * spins;
             }
         }
         if let Some(spin) = &screening.spin {
             let up = d[0].map(|v| v.re);
             let down = d.get(1).map_or_else(|| up.clone(), |d| d.map(|v| v.re));
             if d.len() == 2 {
-                pieces.polarization = -a * spin.polarization(&self.context, &up, &down)?.0;
+                polarization = -(a * spin.polarization(&self.context, &up, &down)?.0);
             }
             let (exact, frozen) = spin.semilocal(&self.context, &up, &down)?;
-            pieces.linearization = -a * (exact - frozen);
+            linearization = -(a * (exact - frozen));
         }
-        Ok(Some(pieces))
+        Ok(pieces(
+            grid,
+            one_center,
+            compensation,
+            frozen_linear,
+            polarization,
+            linearization,
+        ))
     }
 }

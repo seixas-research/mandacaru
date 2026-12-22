@@ -8,10 +8,12 @@ HARTREE_TO_EV: float
 ANGSTROM_TO_BOHR: float
 EV_TO_HARTREE: float
 DEFAULT_ENERGY_SHIFT: float
+DEFAULT_SEMICORE_ZETAS: int
 MIN_ENERGY_SHIFT: float
 CONFINEMENT_AMPLITUDE: float
 CONFINEMENT_INNER_FRACTION: float
 FILTER_NYQUIST_FRACTION: float
+DEFAULT_FILTER_SPACING_ANGSTROM: float
 PAW_FORMAT_VERSION: int
 PAW_OLDEST_FORMAT_VERSION: int
 DEFAULT_RMS_RATIO: float
@@ -176,9 +178,11 @@ class ParquetFooter(TypedDict):
 class Geometry:
     def __init__(self, numbers: Sequence[int], positions: NDArray[np.float64],
                  cell: NDArray[np.float64], pbc: Sequence[bool] = ...,
-                 units: str = "angstrom") -> None: ...
+                 units: str = "angstrom", ghosts: Sequence[int] = ...) -> None: ...
     @property
     def numbers(self) -> list[int]: ...
+    @property
+    def ghosts(self) -> list[int]: ...
     @property
     def pbc(self) -> list[bool]: ...
     @property
@@ -393,6 +397,10 @@ def to_user_units(values: float | NDArray[np.float32] | NDArray[np.float64] | ND
     """``values`` (atomic units) in user units: ``quantity`` is ``energy``, ``length``, ``force``, ``force_constant``, ``gradient_to_force``, ``stress``, ``area``, ``inverse_energy``, ``polarization`` (e/Bohr^2 to C/m^2), ``conductivity`` (e^2/(hbar Bohr) to S/cm), ``time`` (to fs), ``volume`` (to Angstrom^3), ``wavenumber`` (1/Bohr to 1/Angstrom) or ``current_density`` (e/(Bohr^2 au) to e/(Angstrom^2 fs)); ``atomic_units`` keeps atomic units; ``cells`` divides a supercell value per primitive cell; ``plus`` (user units) is added after; ``total`` sums first and returns a float (``units::to_user_values``, ``units::to_user_total``)."""
 def filter_cutoff_wavevector(*, energy_ev: float | None = None, spacing_bohr: float | None = None) -> float:
     """Resolve a radial-filter cutoff wavevector in 1/Bohr from either ``energy_ev`` or ``spacing_bohr``."""
+def default_filter_cutoff(spacing_bohr: float) -> tuple[float, bool, bool]:
+    """``(cutoff, capped, clearly_coarser)`` of the default filter cutoff on a grid whose coarsest step is ``spacing_bohr``: the Nyquist cutoff (1/Bohr) of the default grid capped by the grid in use; ``capped`` when the grid is coarser than the default's, ``clearly_coarser`` when by more than the warning ratio (``filter::default_cutoff``)."""
+def filter_resolution(spec: bool | str | float, spacing_bohr: float | None = None) -> tuple[float, float | None, bool, bool]:
+    """``(cutoff, request_cutoff, capped, clearly_coarser)`` of a normalized ``filter_cutoff`` that is on: ``True`` (``"auto"``), ``"default"`` or an energy in eV, on a grid whose coarsest step is ``spacing_bohr`` (needed unless an energy). ``request_cutoff`` is ``None`` when the cutoff follows the grid (``filter::resolve``)."""
 def free_energy_ev(k: float) -> float:
     """``k^2 / 2`` in eV of a free electron of wavevector ``k`` in 1/Bohr (``derived::free_energy_ev``)."""
 def energy_shift_radius(shift_ev: float) -> float:
@@ -636,6 +644,16 @@ def paw_reciprocal(context: Context, payload: str, tables: dict[str, NDArray[np.
     """How hard a record is for a plane-wave basis: per projector and per grid spacing (Bohr), the wave vector and kinetic energy above which less than each tolerance of the norm is left."""
 def plane_wave_ground_state(context: Context, request_json: str, dataset_paths: Sequence[str], cutoff_hartree: float, *, bands: int | None = None, fit_grid: bool = False, max_iterations: int = 60, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = 0.003674932217565499, mixing: float = 0.25, history: int = 7, forces: bool = False, stress: bool = False, eigensolver: str = "davidson", path_kpoints: Sequence[Sequence[float]] | None = None, density: bool = False, orbital: tuple[int, int, int] | None = None, save_state: str | None = None, load_state: str | None = None, isolated: bool = False, exxdiv_treatment: str = "none") -> dict[str, Any]:
     """The plane-wave PAW ground state of the crystal of a setup request (the request ``Context.periodic_problem_from_request`` takes, whole mesh without symmetry), up to the kinetic energy ``cutoff_hartree``: ``energy_hartree``, ``free_energy_hartree``, ``extrapolated_energy_hartree``, ``fermi_hartree``, ``converged``, ``iterations``, ``magnetic_moment`` (electrons; zero without ``spin``), ``spins``, ``plane_waves`` (per k-point), ``eigenvalues_hartree`` and ``occupations`` (spins x k-points x bands, spin-major, as the orbital crystal's; the occupations hold the level degeneracy, two for a filled level of a run without spin), ``levels`` (a :class:`PlaneWaveLevels`: the same arrays in the readouts of the ASE getters), ``terms_hartree`` (one-body, electrostatic, exchange-correlation, constant), ``hubbard_energy_hartree`` (the DFT+U energy, already in ``energy_hartree``; zero without ``hubbard_u``), ``sphere_linearization`` (``None`` when the PAW spheres' one-center Hartree and exchange-correlation are exact, else the reason one stays at the datasets' linearization: a meta-GGA, a hybrid, nonlocal correlation, or a spinor run), ``history`` (energy and density residual of every iteration), ``worst_residual``, ``weights`` and ``kpoints_fractional``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3, the Hellmann-Feynman force on every atom at the converged state) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, ``sigma = (g + g^T) / (2 Omega)`` with ``g = dF / d eps`` of the free energy at the fixed set of plane waves; the slope of the energy at a fixed cutoff differs from it by the basis-change stress) with ``stress_cutoff_ev``, the cutoff from which that difference is below 0.1 GPa for silicon, and ``stress_below_cutoff`` (the request's cutoff is lower). ``fit_grid`` replaces the request's grid by the smallest that holds the products of the waves of the cutoff. The solve runs at the request's precision; ``spinor`` (whether the levels are spinors), ``grid_step_bohr`` (3 x 3, one step vector per row), ``electrons`` (the valence electrons of the cell) and with ``density=True`` ``density`` (the smooth density of the occupied states summed over the spin channels, flat in grid order with ``x`` slowest, electrons per Bohr^3), ``density_integral``, ``density_norm`` and ``augmentation_charge`` (the electrons the PAW spheres hold: the valence electrons less the integral), with ``orbital=(spin, k-point, band)`` the density of that one state, normalized in the overlap metric, as ``orbital_density`` (a spinor state's is the sum of its two components), ``orbital_integral``, ``orbital_norm`` and ``orbital_augmentation``, with ``save_state`` (a path) the converged state written to it (a spinor's included) and with ``isolated=True`` the cell holds one cluster (a molecule) alone: the Coulomb kernel of the Hartree potential, the Gaussian ions, the compensation terms and the forces is truncated at half the shortest lattice translation (a Gamma-only mesh, no stress, no path; the charge must lie within a quarter of the shortest translation of the cell centre), and with ``load_state`` the self-consistency started from the state in that file (a file of another crystal, cutoff, precision, dataset or option set raises), and with ``path_kpoints`` (fractional points) ``bands_hartree`` (rows spin-major per path point: the non-self-consistent levels of the converged Hamiltonian there, a spinor's from its two-component operator and a meta-GGA's with the kinetic-energy density of the solve), ``band_shells`` (the ``(atom, l)`` channels) and ``band_weights`` (rows x bands x channels: the charge of each state, in electrons, inside the augmentation sphere of each channel: ``sum <psi|p_i> <phi_i|phi_j>_sphere <p_j|psi>`` with the all-electron partial waves; non-negative, and the channels of an atom sum to at most one); ``eigensolver`` is ``"davidson"``, ``"rmm-diis"`` or ``"mixed"`` (the dense ``"direct"`` raises); what is not built raises by name; ``exxdiv_treatment`` (``"none"`` or ``"gygi-baldereschi"``) treats the ``Q = 0`` term of the exchange kernel of a screened hybrid (``hse06``: energies, forces, stress and band path from the whole k mesh, a spinor's included) and is ignored by every other functional."""
+def nao_ae_crystal(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float = 0.0, tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, ghosts: Sequence[int] = (), forces: bool = False, stress: bool = False, precision: str = "float64", unrestricted: bool = False, gamma: bool = True, project_translation: bool = False, symmetry: bool = False, free_moment: bool = False, path_kpoints: Sequence[Sequence[float]] | None = None, field_shape: Sequence[int] | None = None) -> dict[str, Any]:
+    """The all-electron ``NAO-AE`` ground state of a crystal on the atom-centered grid (positions and cell, one lattice vector per row, in Bohr; ``spec_json`` the basis recipe): ``energy_hartree`` (the free energy when ``smearing_ha`` > 0), its terms, ``converged``, ``iterations``, ``grid_electrons``, ``fermi_hartree``, ``eigenvalues_hartree`` (k-points x bands), ``kpoints_fractional`` and ``weights``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, tensile positive); semilocal functionals only; ``moments`` (the initial magnetic moment of every atom) asks, when any is nonzero, for the collinear spin-polarized solution with their total fixed as ``N_up - N_down``; ``None`` or all zero is the restricted one (``unrestricted=True`` asks for the spin-polarized one at zero moment); unequal starts bias the first iterations toward each atom's own spin (an antiferromagnetic start); ``gamma=False`` shifts the axes of an even mesh by half a spacing (Monkhorst-Pack); ``project_translation=True`` removes the mean force; ``symmetry=True`` transforms the Fock matrices of the k-points a symmetry of the restricted crystal relates instead of building them; ``free_moment=True`` runs the collinear spin-polarized solution with free spin populations (one Fermi level for both channels, needs ``smearing_ha`` > 0; the nonzero ``moments`` only start it) and ``magnetic_moment`` then holds the self-consistent total; ``mulliken_charges``, ``mulliken_spin`` (per-atom up minus down gross populations; empty without two spin channels) and ``atomic_charges`` (Becke cell partition with the atomic-size adjustment) hold the per-atom charges; ``path_kpoints`` (fractional points, no derivatives) adds ``bands_hartree`` (spins x path points x bands): the non-self-consistent levels of the converged Hamiltonian there (a hybrid functional raises); ``field_shape`` (three grid counts along the cell vectors, no derivatives or path) adds ``field_density`` (the density of the converged state, electrons per Bohr^3, C order over the fractional grid i/n of the cell, spin-summed) and, for a spin-polarized crystal, ``field_spin_density`` (up minus down)."""
+def nao_ae_crystal_refusals(options: dict[str, Any], method: str, smearing: str, pbc: Sequence[bool], moments: Sequence[float]) -> None:
+    """Raise ``NotImplementedError`` naming every option of the constructor (``options``) that a ``NAO-AE`` crystal does not build and that is not at its default."""
+def nao_ae_crystal_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True) -> tuple[MolecularModel, float, int]:
+    """The second-quantized model of every orbital of the Hartree-Fock solution of a ``NAO-AE`` crystal at Gamma (a k mesh is folded into its supercell; positions and cell in Bohr), for ``native_model=`` of a quantum method, the Hartree-Fock energy of that supercell (Hartree) and the number of primitive cells it holds. The one-body part is the kinetic energy plus the periodic nuclear attraction, the two-body part the periodic Coulomb integrals of the orbital pairs (the zero-average lattice map), the constant the Ewald ion-ion energy plus the isolated-hole term ``v_M N / 2``."""
+def nao_ae_crystal_embedded_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, embedding: dict[str, Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True) -> tuple[MolecularModel, float, int, dict[str, Any]]:
+    """The active subsystem of a projection-based embedding in the Kohn-Sham solution of a ``NAO-AE`` crystal at Gamma (a k mesh is folded into its supercell; positions and cell in Bohr): the model of the ``embedding`` option's ``active_atoms`` of the cell (every copy of them; the environment is Kohn-Sham with its ``xc``; options the route does not build raise ``NotImplementedError`` naming them), the Kohn-Sham energy of that supercell (Hartree), the number of primitive cells and the report of the partition (``active_orbitals``, ``environment_orbitals``, ``energy_total_hartree``, ``energy_active_hartree``, ``constant_hartree``, ``weights``)."""
+def nao_ae_crystal_quantum_gradient(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, model: MolecularModel, problem: QuantumProblem, state: NDArray[Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), gamma: bool = True, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict[str, Any]:
+    """The analytic force of a variational ``state`` of the Hartree-Fock model of a ``NAO-AE`` crystal at Gamma (positions and cell in Bohr): ``forces_hartree_bohr`` per atom of the cell (the mean over the copies of the folded supercell), ``energy_ha``, ``reference_stationarity``, ``scheme`` and the stationarity keys of the molecular ``quantum_gradient``. The densities of the state are relaxed for the response of the Hartree-Fock orbitals (one coupled-perturbed solve) and differentiated on the atom-centered grid; a model that mixes exactly degenerate orbitals or carries a rotation, a factorization or Bloch orbitals raises."""
 def plane_wave_cutoff(cutoff_energy: float) -> float:
     """The cutoff ``cutoff_energy`` (eV) of a plane-wave basis in Hartree; a value that is not a positive finite number of eV (a bool, a string, zero, NaN) raises ``ValueError`` naming ``cutoff_energy``."""
 def plane_wave_basis(basis: object, grid_given: bool) -> dict[str, Any] | None:
@@ -1391,10 +1409,11 @@ class MeanField:
     @property
     def n_occupied(self) -> int: ...
     @property
-    def mo_energies(self) -> NDArray[np.float64]: ...
+    def mo_energies(self) -> NDArray[np.float64] | NDArray[np.float32]: ...  # the precision of the calculation
     @property
     def has_model(self) -> bool: ...
     def gradient(self) -> dict[str, NDArray[np.float64] | str | float]: ...
+    def scaled_zora(self) -> dict[str, Any]: ...  # levels and total-energy correction of a scalar-relativistic NAO-AE state (Hartree)
     def stress(self) -> dict[str, NDArray[np.float64] | str | float]: ...
     @property
     def converged(self) -> bool: ...
@@ -1418,8 +1437,8 @@ class MeanField:
     def embedded_model(self, spec: dict[str, Any], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False) -> tuple[MolecularModel, list[MolecularModel], dict[str, Any]]:
         """The Hamiltonian of the active subsystem of a projection-based embedding (Manby-Miller, Huzinaga projector) of this converged Kohn-Sham state, the same Hamiltonian with each other determinant of a near-degenerate open shell as its reference, and the diagnostics of the partition, the projector and the energies as a dict (``molecular::embedding``)."""
     def snapshot(self, *, include_hamiltonian: bool = False) -> dict: ...
-    def state(self, mapping: str = "jordan_wigner") -> NDArray[np.complex128]: ...
-    def rdm(self) -> NDArray[np.complex128]: ...
+    def state(self, mapping: str = "jordan_wigner") -> NDArray[np.complex128] | NDArray[np.complex64]: ...
+    def rdm(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
 
 class MolecularModel:
     @property
@@ -1430,9 +1449,9 @@ class MolecularModel:
     @property
     def crystal_point_symmetry(self) -> tuple[list[str], list[list[tuple[float, float]]]] | None: ...
     @property
-    def one_body(self) -> NDArray[np.complex128]: ...
+    def one_body(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
     @property
-    def two_body(self) -> NDArray[np.complex128]:
+    def two_body(self) -> NDArray[np.complex128] | NDArray[np.complex64]:
         """The dense ``(n, n, n, n)`` tensor; ``NotImplementedError`` on a double-factorized model."""
     @property
     def two_body_report(self) -> dict[str, Any]:
@@ -1649,7 +1668,7 @@ class PeriodicResult:
         """``E_U`` in Hartree, already inside the energy; ``None`` without a ``hubbard`` object."""
     @property
     def sphere_linearization(self) -> str | None:
-        """What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets' linearization at the reference atom, and why (a meta-GGA, a hybrid, nonlocal correlation or a magnetic spinor keep the linear exchange-correlation; a plane-wave crystal whose dataset has a projector overlap matrix of condition number above 1000, such as bcc iron, keeps both terms linear); ``None`` when both are exact."""
+        """What of the PAW spheres' one-center Hartree and exchange-correlation stays at the datasets' linearization at the reference atom, and why (a meta-GGA, a hybrid or nonlocal correlation keeps the linear exchange-correlation; a plane-wave crystal whose dataset has a projector overlap matrix of condition number above 1000, such as bcc iron, keeps both terms linear); ``None`` when both are exact."""
     @property
     def converged(self) -> bool: ...
     def require_spin_summed(self, what: str | None = None) -> None:
@@ -2059,6 +2078,8 @@ def fourier_spectrum(signal: NDArray[np.complex128], dt: float, *, elastic: floa
     """Complete Fourier spectrum view (``energies``, ``amplitudes``, ``intensities``, ``times``, ``resolution``, ``nyquist``), float64 and complex128 for a float64 signal."""
 
 def grid_step_max_norm(step: NDArray[np.float64]) -> float: ...
+def crystal_grid_spacing(lattice: NDArray[np.float64], shape: Sequence[int]) -> float:
+    """The coarsest grid step (Bohr) of a periodic grid of ``shape`` nodes over the lattice vectors held as the columns of the ``(3, 3)`` ``lattice``."""
 
 
 

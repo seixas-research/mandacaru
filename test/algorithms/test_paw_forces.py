@@ -174,7 +174,7 @@ def test_a_loose_stop_is_polished_before_its_force_and_the_run_log_says_so(tmp_p
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
     path = tmp_path / "forces.txt"
     optimizer = {"method": "BFGS", "maxiter": 6 if tol >= 1e-3 else 500, "tol": tol}
-    with Mandacaru(method="vqe", atoms=atoms, basis="PAW-LCAO", grid_spacing=.4, active_space={"orbitals": 2},
+    with Mandacaru(method="vqe", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4, active_space={"orbitals": 2},
                    optimizer=optimizer, txt=path, parallelization={"threads": 1}) as calc:
         atoms.get_forces()
         details = dict(calc.result.force_details)
@@ -207,7 +207,7 @@ def test_a_loose_stop_is_polished_before_its_force_and_the_run_log_says_so(tmp_p
 
 def test_a_subspace_force_carries_the_polish_status_of_its_ensemble():
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-    with Mandacaru(method="subspace-vasqa", atoms=atoms, basis="PAW-LCAO", grid_spacing=.4, num_states=2,
+    with Mandacaru(method="subspace-vasqa", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4, num_states=2,
                    weights=[0.7, 0.3], max_steps=12, max_length=2, seed=1,
                    parallelization={"threads": 1}) as calc:
         atoms.calc = calc
@@ -312,7 +312,7 @@ def test_two_qubit_register_forces_match_the_jordan_wigner_ones():
     4-qubit Jordan-Wigner ones."""
     def run(**options):
         atoms = dimer("H2", 1.0, 8.0)
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.25,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                                pool="fermionic", optimizer=LBFGS,
                                max_iterations=10, convergence={"gradient": 1e-6},
                                profile=False, **options)
@@ -515,7 +515,7 @@ def test_a_diffuse_basis_force_repels_a_compressed_bond():
     one diffuse s shell per atom, in a cell that holds the shells, squeezed
     to 0.55 Angstrom: the two atoms are pushed apart. (The derivative of the
     energy it equals, 4.5e-9 eV/Angstrom on 2026-11-23, is gated in Rust.)"""
-    basis = {"name": "PAW-LCAO", "diffuse": True}
+    basis = {"name": "PAW-LCAO", "size": "SZ", "diffuse": True}
     atoms = dimer("H2", 0.55, 15.4)
     atoms.calc = calculator(grid_spacing=0.3, basis=basis)
     atoms.get_forces()

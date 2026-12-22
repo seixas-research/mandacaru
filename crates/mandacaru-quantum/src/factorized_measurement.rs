@@ -32,9 +32,11 @@
 //! parts are the momentum-conserving ones. Each part is a Hermitian one-body matrix `P`, measured
 //! as `(sum_k c_k n_k)^2` after the orbital rotation that diagonalizes `P`.
 use super::factorization::{spatial_double_factorization, DoubleFactorizationData};
-use super::{algebra::Term, tapering::Taper, Encoding, Operator, C64};
+use super::{algebra::Term, tapering::Taper, Encoding, Operator};
+use mandacaru_algebra::Scalar;
 use mandacaru_math::{product, Context, Error, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
 /// Leaves whose weight is below this fraction of the largest are dropped.
 pub const LEAF_TOLERANCE: f64 = 1e-8;
@@ -44,6 +46,27 @@ pub const COEFFICIENT_TOLERANCE: f64 = 1e-10;
 pub const GIVENS_TOLERANCE: f64 = 1e-12;
 /// A coefficient below this is not written into an observable.
 const ZERO: f64 = 1e-15;
+
+/// The modulus of a complex number (hypot, the same value `Complex::norm` gives at float64).
+fn cnorm<R: Scalar>(c: Complex<R>) -> R {
+    c.re.hyp(c.im)
+}
+
+/// The argument of a complex number.
+fn carg<R: Scalar>(c: Complex<R>) -> R {
+    c.im.atan2(c.re)
+}
+
+/// A tolerance entered in float64, kept at float64 and raised to sixty-four epsilons at float32,
+/// where a smaller one asks for more than the arithmetic holds.
+fn reachable<R: Scalar>(tolerance: f64) -> R {
+    match R::PRECISION {
+        mandacaru_math::storage::Precision::Float64 => R::constant(tolerance),
+        mandacaru_math::storage::Precision::Float32 => {
+            R::constant(tolerance).max(R::constant(64.) * R::EPS)
+        }
+    }
+}
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -62,11 +85,11 @@ fn invalid(message: impl Into<String>) -> Error {
 /// hence diagonal with entries `+-1`. The signs are not needed to measure occupations (`D` sends
 /// `b_k -> +-b_k`, which leaves `b^dag_k b_k` unchanged); they are returned to check the
 /// decomposition against its input.
-pub fn givens_decomposition(
-    unitary: &[f64],
+pub fn givens_decomposition<R: Scalar>(
+    unitary: &[R],
     m: usize,
-    tol: f64,
-) -> Result<(Vec<(usize, f64)>, Vec<f64>)> {
+    tol: R,
+) -> Result<(Vec<(usize, R)>, Vec<R>)> {
     if unitary.len() != m * m {
         return Err(invalid(format!(
             "expected a square matrix, got {} elements for {m} rows",
@@ -79,8 +102,8 @@ pub fn givens_decomposition(
     let mut u = unitary.to_vec();
     for i in 0..m {
         for j in 0..m {
-            let dot: f64 = (0..m).map(|k| u[i * m + k] * u[j * m + k]).sum();
-            if (dot - f64::from(u8::from(i == j))).abs() > 1e-8 {
+            let dot: R = (0..m).fold(R::ZERO, |a, k| a + u[i * m + k] * u[j * m + k]);
+            if (dot - (if i == j { R::ONE } else { R::ZERO })).mag() > reachable::<R>(1e-8) {
                 return Err(invalid(
                     "the Givens decomposition needs a real orthogonal matrix; this one is not",
                 ));
@@ -92,7 +115,7 @@ pub fn givens_decomposition(
         for row in (column + 1..m).rev() {
             let below = u[row * m + column];
             let above = u[(row - 1) * m + column];
-            if below.abs() <= tol {
+            if below.mag() <= tol {
                 continue;
             }
             let theta = below.atan2(above);
@@ -113,7 +136,7 @@ pub fn givens_decomposition(
 /// The anti-Hermitian generator `a^dag_p a_{p+1} - a^dag_{p+1} a_p` of a Givens rotation of
 /// modes `p, p + 1` in an `n_modes` register, Jordan-Wigner: the two commuting Pauli strings with
 /// their imaginary coefficients, `(X_p Y_{p+1}, +1/2)` and `(Y_p X_{p+1}, -1/2)`.
-pub fn givens_generator(n_modes: usize, p: usize) -> Result<[(String, f64); 2]> {
+pub fn givens_generator<R: Scalar>(n_modes: usize, p: usize) -> Result<[(String, R); 2]> {
     if p + 1 >= n_modes {
         return Err(invalid(format!(
             "a Givens rotation of modes {p} and {} needs more than {n_modes} modes",
@@ -129,14 +152,17 @@ pub fn givens_generator(n_modes: usize, p: usize) -> Result<[(String, f64); 2]> 
             })
             .collect::<String>()
     };
-    Ok([(label('X', 'Y'), 0.5), (label('Y', 'X'), -0.5)])
+    Ok([
+        (label('X', 'Y'), R::constant(0.5)),
+        (label('Y', 'X'), -R::constant(0.5)),
+    ])
 }
 
 /// The circuit of one basis change: `(label, angle)` Pauli rotations in circuit order, from the
 /// Givens decomposition of `orbitals` (`m x m`, row major). The angle is `theta` times the
 /// generator's imaginary coefficient, exactly what the executor writes for an ansatz generator.
-pub fn basis_rotation(orbitals: &[f64], m: usize) -> Result<Vec<(String, f64)>> {
-    let (rotations, _signs) = givens_decomposition(orbitals, m, GIVENS_TOLERANCE)?;
+pub fn basis_rotation<R: Scalar>(orbitals: &[R], m: usize) -> Result<Vec<(String, R)>> {
+    let (rotations, _signs) = givens_decomposition(orbitals, m, R::constant(GIVENS_TOLERANCE))?;
     let mut circuit = Vec::with_capacity(2 * rotations.len());
     for (p, theta) in rotations {
         for (label, coefficient) in givens_generator(m, p)? {
@@ -154,11 +180,11 @@ pub fn basis_rotation(orbitals: &[f64], m: usize) -> Result<Vec<(String, f64)>> 
 /// `(p, p + 1)` by the real `theta`, zeroing the lower entry; `phases` is the unimodular diagonal
 /// left over. With `P_k` and `G_k` the step's phase and rotation,
 /// `G_K P_K ... G_1 P_1 U = diag(phases)`. The phases are not needed to measure occupations.
-pub fn complex_givens_decomposition(
-    unitary: &[C64],
+pub fn complex_givens_decomposition<R: Scalar>(
+    unitary: &[Complex<R>],
     n: usize,
-    tol: f64,
-) -> Result<(Vec<(usize, f64, f64)>, Vec<C64>)> {
+    tol: R,
+) -> Result<(Vec<(usize, R, R)>, Vec<Complex<R>>)> {
     if unitary.len() != n * n {
         return Err(invalid(format!(
             "expected a square matrix, got {} elements for {n} rows",
@@ -174,8 +200,10 @@ pub fn complex_givens_decomposition(
     let mut u = unitary.to_vec();
     for i in 0..n {
         for j in 0..n {
-            let dot: C64 = (0..n).map(|k| u[i * n + k] * u[j * n + k].conj()).sum();
-            if (dot - C64::new(f64::from(u8::from(i == j)), 0.)).norm() > 1e-8 {
+            let dot: Complex<R> = (0..n).map(|k| u[i * n + k] * u[j * n + k].conj()).sum();
+            if cnorm(dot - Complex::<R>::new(if i == j { R::ONE } else { R::ZERO }, R::ZERO))
+                > reachable::<R>(1e-8)
+            {
                 return Err(invalid(
                     "the complex Givens decomposition needs a unitary matrix; this one is not",
                 ));
@@ -187,16 +215,20 @@ pub fn complex_givens_decomposition(
         for row in (column + 1..n).rev() {
             let below = u[row * n + column];
             let above = u[(row - 1) * n + column];
-            if below.norm() <= tol {
+            if cnorm(below) <= tol {
                 continue;
             }
-            let reference = if above.norm() <= tol { 0. } else { above.arg() };
-            let phi = reference - below.arg();
-            let turn = C64::from_polar(1., phi);
+            let reference = if cnorm(above) <= tol {
+                R::constant(0.)
+            } else {
+                carg(above)
+            };
+            let phi = reference - carg(below);
+            let turn = Complex::<R>::new(phi.cos(), phi.sin());
             for col in 0..n {
                 u[row * n + col] *= turn;
             }
-            let theta = below.norm().atan2(above.norm());
+            let theta = cnorm(below).atan2(cnorm(above));
             let (sin, cos) = theta.sin_cos();
             for col in 0..n {
                 let first = u[(row - 1) * n + col];
@@ -216,15 +248,19 @@ pub fn complex_givens_decomposition(
 /// phase `exp(i phi n_{p+1})`, written as the `Z_{p+1}` rotation of angle `-phi / 2` (a global
 /// phase apart), then the real Givens rotation of [`basis_rotation`]; the steps run in elimination
 /// order, as there.
-pub fn complex_basis_rotation(orbitals: &[C64], n: usize) -> Result<Vec<(String, f64)>> {
-    let (steps, _phases) = complex_givens_decomposition(orbitals, n, GIVENS_TOLERANCE)?;
+pub fn complex_basis_rotation<R: Scalar>(
+    orbitals: &[Complex<R>],
+    n: usize,
+) -> Result<Vec<(String, R)>> {
+    let (steps, _phases) =
+        complex_givens_decomposition(orbitals, n, R::constant(GIVENS_TOLERANCE))?;
     let mut circuit = Vec::with_capacity(3 * steps.len());
     for (p, phi, theta) in steps {
-        if phi.abs() > GIVENS_TOLERANCE {
+        if phi.mag() > R::constant(GIVENS_TOLERANCE) {
             let label: String = (0..n).map(|k| if k == p + 1 { 'Z' } else { 'I' }).collect();
-            circuit.push((label, -0.5 * phi));
+            circuit.push((label, -R::constant(0.5) * phi));
         }
-        if theta.abs() > GIVENS_TOLERANCE {
+        if theta.mag() > R::constant(GIVENS_TOLERANCE) {
             for (label, coefficient) in givens_generator(n, p)? {
                 circuit.push((label, theta * coefficient));
             }
@@ -236,9 +272,9 @@ pub fn complex_basis_rotation(orbitals: &[C64], n: usize) -> Result<Vec<(String,
 /// The entries `(p, r, value)` of the `a`-th member of the orthonormal (Frobenius) basis of the
 /// `n x n` Hermitian matrices: `E_pp` for `a < n`, then per pair `p < r` the real
 /// `(E_pr + E_rp)/sqrt 2` and the imaginary `i (E_pr - E_rp)/sqrt 2`.
-fn hermitian_unit(n: usize, a: usize) -> Vec<(usize, usize, C64)> {
+fn hermitian_unit<R: Scalar>(n: usize, a: usize) -> Vec<(usize, usize, Complex<R>)> {
     if a < n {
-        return vec![(a, a, C64::new(1., 0.))];
+        return vec![(a, a, Complex::<R>::new(R::constant(1.), R::constant(0.)))];
     }
     let (index, imaginary) = ((a - n) / 2, (a - n) % 2 == 1);
     let mut k = index;
@@ -248,11 +284,17 @@ fn hermitian_unit(n: usize, a: usize) -> Vec<(usize, usize, C64)> {
         p += 1;
     }
     let r = p + 1 + k;
-    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let s = R::constant(std::f64::consts::FRAC_1_SQRT_2);
     if imaginary {
-        vec![(p, r, C64::new(0., s)), (r, p, C64::new(0., -s))]
+        vec![
+            (p, r, Complex::<R>::new(R::constant(0.), s)),
+            (r, p, Complex::<R>::new(R::constant(0.), -s)),
+        ]
     } else {
-        vec![(p, r, C64::new(s, 0.)), (r, p, C64::new(s, 0.))]
+        vec![
+            (p, r, Complex::<R>::new(s, R::constant(0.))),
+            (r, p, Complex::<R>::new(s, R::constant(0.))),
+        ]
     }
 }
 
@@ -262,25 +304,29 @@ fn hermitian_unit(n: usize, a: usize) -> Vec<(usize, usize, C64)> {
 /// `n_j n_k = (I - Z_j - Z_k + Z_j Z_k) / 4` for `j != k` and `n_k^2 = n_k`, so the square is
 /// `sum_k c_k^2 n_k + 2 sum_{j<k} c_j c_k n_j n_k`. The result is diagonal by construction: the
 /// whole claim of the scheme is that one computational-basis measurement answers for the leaf.
-pub fn diagonal_observable(coefficients: &[f64], weight: f64, square: bool) -> Vec<(String, f64)> {
+pub fn diagonal_observable<R: Scalar>(
+    coefficients: &[R],
+    weight: R,
+    square: bool,
+) -> Vec<(String, R)> {
     let n = coefficients.len();
     let label = |sites: &[usize]| {
         (0..n)
             .map(|k| if sites.contains(&k) { 'Z' } else { 'I' })
             .collect::<String>()
     };
-    let mut identity = 0.;
-    let mut single = vec![0.; n];
-    let mut pair = vec![0.; n * n];
+    let mut identity = R::constant(0.);
+    let mut single = vec![R::constant(0.); n];
+    let mut pair = vec![R::constant(0.); n * n];
     if square {
         for (k, &c) in coefficients.iter().enumerate() {
             // c_k^2 n_k
-            identity += 0.5 * c * c;
-            single[k] -= 0.5 * c * c;
+            identity += R::constant(0.5) * c * c;
+            single[k] -= R::constant(0.5) * c * c;
         }
         for j in 0..n {
             for k in j + 1..n {
-                let c = 2. * coefficients[j] * coefficients[k] / 4.;
+                let c = R::constant(2.) * coefficients[j] * coefficients[k] / R::constant(4.);
                 identity += c;
                 single[j] -= c;
                 single[k] -= c;
@@ -289,8 +335,8 @@ pub fn diagonal_observable(coefficients: &[f64], weight: f64, square: bool) -> V
         }
     } else {
         for (k, &c) in coefficients.iter().enumerate() {
-            identity += 0.5 * c;
-            single[k] -= 0.5 * c;
+            identity += R::constant(0.5) * c;
+            single[k] -= R::constant(0.5) * c;
         }
     }
     let mut terms = vec![(label(&[]), weight * identity)];
@@ -300,38 +346,38 @@ pub fn diagonal_observable(coefficients: &[f64], weight: f64, square: bool) -> V
             terms.push((label(&[j, k]), weight * pair[j * n + k]));
         }
     }
-    terms.retain(|(_, c)| c.abs() > ZERO);
+    terms.retain(|(_, c)| c.mag() > R::constant(ZERO));
     terms
 }
 
 /// One measurement basis: the Givens circuit that rotates into it and the diagonal observable
 /// read off the rotated register.
-pub struct FactorizedBasis {
+pub struct FactorizedBasis<R: Scalar = f64> {
     /// `(label, angle)` Pauli rotations, in circuit order, appended after the ansatz.
-    pub rotation: Vec<(String, f64)>,
+    pub rotation: Vec<(String, R)>,
     /// `weight * (sum_k c_k n_k)^2` or the one-body `sum_k e_k n_k`, `I` and `Z` only.
-    pub observable: Operator,
+    pub observable: Operator<R>,
 }
 
 /// The basis of the real Givens network of `orbitals` (`n x n`, orthogonal, one eigenvector per
 /// column) with the diagonal observable `weight * (sum_k coefficients_k n_k)`, or its square.
-fn real_basis(
+fn real_basis<R: Scalar>(
     ctx: &Context,
-    orbitals: &DMatrix<f64>,
-    coefficients: &[f64],
-    weight: f64,
+    orbitals: &DMatrix<R>,
+    coefficients: &[R],
+    weight: R,
     square: bool,
-) -> Result<FactorizedBasis> {
+) -> Result<FactorizedBasis<R>> {
     let n = orbitals.nrows();
-    let row_major: Vec<f64> = (0..n)
+    let row_major: Vec<R> = (0..n)
         .flat_map(|r| (0..n).map(move |c| (r, c)))
         .map(|(r, c)| orbitals[(r, c)])
         .collect();
     let terms: Vec<_> = diagonal_observable(coefficients, weight, square)
         .into_iter()
-        .map(|(label, c)| (label, C64::new(c, 0.)))
+        .map(|(label, c)| (label, Complex::<R>::new(c, R::constant(0.))))
         .collect();
-    Ok(FactorizedBasis {
+    Ok(FactorizedBasis::<R> {
         rotation: basis_rotation(&row_major, n)?,
         observable: Operator::new(ctx, n, &terms)?,
     })
@@ -341,50 +387,56 @@ fn real_basis(
 /// the eigenvectors of `matrix` rotate each spin block alike and every eigenvalue is the
 /// coefficient of both its modes. The eigensolver checks its own residual
 /// ([`mandacaru_math::linalg::checked_symmetric`]); no coefficient is cut.
-fn spin_free_basis(
+fn spin_free_basis<R: Scalar>(
     ctx: &Context,
-    matrix: &DMatrix<f64>,
-    weight: f64,
+    matrix: &DMatrix<R>,
+    weight: R,
     square: bool,
-) -> Result<FactorizedBasis> {
+) -> Result<FactorizedBasis<R>> {
     let m = matrix.nrows();
     let (values, vectors) = mandacaru_math::linalg::checked_symmetric(matrix.clone())?;
     let orbitals = DMatrix::from_fn(2 * m, 2 * m, |r, c| {
         if (r < m) == (c < m) {
             vectors[(r % m, c % m)]
         } else {
-            0.
+            R::constant(0.)
         }
     });
-    let coefficients: Vec<f64> = values.iter().chain(values.iter()).copied().collect();
+    let coefficients: Vec<R> = values.iter().chain(values.iter()).copied().collect();
     real_basis(ctx, &orbitals, &coefficients, weight, square)
 }
 
 /// The basis of a Hermitian `n x n` one-body matrix over `n` modes: the complex Givens network of
 /// its eigenvectors, and the diagonal observable of its eigenvalues, those at or below `tolerance`
 /// in magnitude taken as zero.
-fn complex_basis(
+fn complex_basis<R: Scalar>(
     ctx: &Context,
-    matrix: DMatrix<C64>,
-    weight: f64,
+    matrix: DMatrix<Complex<R>>,
+    weight: R,
     square: bool,
-    tolerance: f64,
-) -> Result<FactorizedBasis> {
+    tolerance: R,
+) -> Result<FactorizedBasis<R>> {
     let n = matrix.nrows();
     let (coefficients, orbitals) = mandacaru_math::linalg::eigen(matrix)?;
-    let coefficients: Vec<f64> = coefficients
+    let coefficients: Vec<R> = coefficients
         .iter()
-        .map(|&c| if c.abs() > tolerance { c } else { 0. })
+        .map(|&c| {
+            if c.mag() > tolerance {
+                c
+            } else {
+                R::constant(0.)
+            }
+        })
         .collect();
-    let row_major: Vec<C64> = (0..n)
+    let row_major: Vec<Complex<R>> = (0..n)
         .flat_map(|r| (0..n).map(move |c| (r, c)))
         .map(|(r, c)| orbitals[(r, c)])
         .collect();
     let terms: Vec<_> = diagonal_observable(&coefficients, weight, square)
         .into_iter()
-        .map(|(label, c)| (label, C64::new(c, 0.)))
+        .map(|(label, c)| (label, Complex::<R>::new(c, R::constant(0.))))
         .collect();
-    Ok(FactorizedBasis {
+    Ok(FactorizedBasis::<R> {
         rotation: complex_basis_rotation(&row_major, n)?,
         observable: Operator::new(ctx, n, &terms)?,
     })
@@ -393,20 +445,20 @@ fn complex_basis(
 /// The real symmetric `m x m` matrix whose element `(r, c)` is `at(r, c)`, refused by name when an
 /// element has an imaginary part above `1e-10 * scale` or the matrix is not symmetric: the
 /// spin-free plan rotates real orbitals only (`what` names the matrix).
-fn real_part(
+fn real_part<R: Scalar>(
     m: usize,
-    scale: f64,
+    scale: R,
     what: &str,
-    at: impl Fn(usize, usize) -> C64,
-) -> Result<DMatrix<f64>> {
-    if (0..m).any(|r| (0..m).any(|c| at(r, c).im.abs() > 1e-10 * scale)) {
+    at: impl Fn(usize, usize) -> Complex<R>,
+) -> Result<DMatrix<R>> {
+    if (0..m).any(|r| (0..m).any(|c| at(r, c).im.mag() > reachable::<R>(1e-10) * scale)) {
         return Err(invalid(format!(
             "the factorized measurement of a spin-free model needs real integrals, and {what} has \
              an imaginary part (complex Bloch orbitals): use the spinor model"
         )));
     }
     let matrix = DMatrix::from_fn(m, m, |r, c| at(r, c).re);
-    if (&matrix - matrix.transpose()).amax() > 1e-9 * scale {
+    if (&matrix - matrix.transpose()).amax() > reachable::<R>(1e-9) * scale {
         return Err(invalid(format!("{what} is not symmetric")));
     }
     Ok(matrix)
@@ -414,16 +466,26 @@ fn real_part(
 
 /// The factorized measurement plan of a molecular Hamiltonian: a constant and `L + 1` bases, the
 /// one-body term first and then one per leaf. `<H> = constant + sum_b <observable_b>_b`.
-pub struct FactorizedMeasurement {
-    pub constant: f64,
-    pub bases: Vec<FactorizedBasis>,
+pub struct FactorizedMeasurement<R: Scalar = f64> {
+    pub constant: R,
+    pub bases: Vec<FactorizedBasis<R>>,
     /// Frobenius norm of the two-body tensor the plan's own leaf cutoff discarded. Zero for a plan
     /// read from the leaves of a double-factorized model: it cuts nothing, and the model's
     /// truncation is that model's (`DoubleFactorized::error_bound`).
-    pub truncation_error: f64,
+    pub truncation_error: R,
 }
 
-impl FactorizedMeasurement {
+impl<R: Scalar> FactorizedBasis<R> {
+    /// The rotation as the `(label, angle)` pairs a circuit request takes (float64 by that interface).
+    pub fn reported_rotation(&self) -> Vec<(String, f64)> {
+        self.rotation
+            .iter()
+            .map(|(label, angle)| (label.clone(), angle.report()))
+            .collect()
+    }
+}
+
+impl<R: Scalar> FactorizedMeasurement<R> {
     /// Measurement plan of a spin-free, real Hamiltonian from its spatial integrals: the
     /// `m x m` one-body matrix `h`, the physicists' tensor `eri[p][q][r][s] = <pq|rs>` and the
     /// scalar `constant`, over `m` spatial orbitals (`2m` spin orbitals, spin-block order).
@@ -434,26 +496,29 @@ impl FactorizedMeasurement {
     pub fn from_integrals(
         ctx: &Context,
         m: usize,
-        h: &[f64],
-        eri: &[f64],
-        constant: f64,
+        h: &[R],
+        eri: &[R],
+        constant: R,
     ) -> Result<Self> {
         if h.len() != m * m || eri.len() != product(&[m, m, m, m])? {
             return Err(invalid("the integrals have the wrong size"));
         }
-        let scale = h.iter().chain(eri).fold(1., |a: f64, v| a.max(v.abs()));
+        let scale = h
+            .iter()
+            .chain(eri)
+            .fold(R::constant(1.), |a: R, v| a.max(v.mag()));
         // The pair matrix (m^2 x m^2) and its eigenvectors.
         let _memory = ctx.reserve(product(&[m, m, m, m, 8 * 3])?)?;
         for p in 0..m {
             for q in 0..m {
-                if (h[p * m + q] - h[q * m + p]).abs() > 1e-9 * scale {
+                if (h[p * m + q] - h[q * m + p]).mag() > reachable::<R>(1e-9) * scale {
                     return Err(invalid("the one-body matrix is not symmetric"));
                 }
                 for r in 0..m {
                     for s in 0..m {
                         let a = eri[((p * m + q) * m + r) * m + s];
                         let b = eri[((q * m + p) * m + s) * m + r];
-                        if (a - b).abs() > 1e-9 * scale {
+                        if (a - b).mag() > reachable::<R>(1e-9) * scale {
                             return Err(invalid(
                                 "the two-body tensor lacks the symmetry <pq|rs> = <qp|sr> the \
                                  factorization needs",
@@ -470,8 +535,8 @@ impl FactorizedMeasurement {
             None,
             None,
             None,
-            LEAF_TOLERANCE,
-            COEFFICIENT_TOLERANCE,
+            R::constant(LEAF_TOLERANCE),
+            R::constant(COEFFICIENT_TOLERANCE),
             None,
             constant,
         )
@@ -493,28 +558,32 @@ impl FactorizedMeasurement {
     pub fn from_spinor(
         ctx: &Context,
         n: usize,
-        h: &[C64],
-        g: &[C64],
-        constant: f64,
+        h: &[Complex<R>],
+        g: &[Complex<R>],
+        constant: R,
     ) -> Result<Self> {
         use mandacaru_math::linalg::real_eigen;
         if h.len() != n * n || g.len() != product(&[n, n, n, n])? || n == 0 {
             return Err(invalid("the spinor integrals have the wrong size"));
         }
         let at = |p: usize, q: usize, r: usize, s: usize| ((p * n + q) * n + r) * n + s;
-        let scale = h.iter().chain(g).fold(1., |a: f64, v| a.max(v.norm()));
+        let scale = h
+            .iter()
+            .chain(g)
+            .fold(R::constant(1.), |a: R, v| a.max(cnorm(*v)));
         // The pair matrix over the Hermitian basis (`n^4` reals) and the leaves.
         let _memory = ctx.reserve(product(&[n, n, n, n, 8 * 3])?)?;
         for p in 0..n {
             for q in 0..n {
-                if (h[p * n + q] - h[q * n + p].conj()).norm() > 1e-9 * scale {
+                if cnorm(h[p * n + q] - h[q * n + p].conj()) > reachable::<R>(1e-9) * scale {
                     return Err(invalid("the spinor one-body matrix is not Hermitian"));
                 }
                 for r in 0..n {
                     for s in 0..n {
                         let value = g[at(p, q, r, s)];
-                        if (value - g[at(q, p, s, r)]).norm() > 1e-9 * scale
-                            || (value - g[at(r, s, p, q)].conj()).norm() > 1e-9 * scale
+                        if cnorm(value - g[at(q, p, s, r)]) > reachable::<R>(1e-9) * scale
+                            || cnorm(value - g[at(r, s, p, q)].conj())
+                                > reachable::<R>(1e-9) * scale
                         {
                             return Err(invalid(
                                 "the spinor two-body tensor lacks the pair symmetry or the \
@@ -526,69 +595,72 @@ impl FactorizedMeasurement {
             }
         }
         let size = n * n;
-        let units: Vec<Vec<(usize, usize, C64)>> =
+        let units: Vec<Vec<(usize, usize, Complex<R>)>> =
             (0..size).map(|a| hermitian_unit(n, a)).collect();
-        let mut pairs = DMatrix::<f64>::zeros(size, size);
-        let mut imaginary = 0f64;
+        let mut pairs = DMatrix::<R>::zeros(size, size);
+        let mut imaginary = R::ZERO;
         for (a, left) in units.iter().enumerate() {
             for (b, right) in units.iter().enumerate() {
-                let mut value = C64::default();
+                let mut value = Complex::<R>::default();
                 for &(p, r, x) in left {
                     for &(q, s, y) in right {
                         value += x.conj() * y.conj() * g[at(p, q, r, s)];
                     }
                 }
-                imaginary = imaginary.max(value.im.abs());
+                imaginary = imaginary.max(value.im.mag());
                 pairs[(a, b)] = value.re;
             }
         }
-        if imaginary > 1e-9 * scale {
+        if imaginary > reachable::<R>(1e-9) * scale {
             return Err(invalid(
                 "the spinor two-body tensor is not a sum of products of Hermitian pair densities",
             ));
         }
-        let (weights, vectors) = real_eigen((&pairs + pairs.transpose()) * 0.5)?;
-        let largest = weights.iter().fold(0f64, |a, w| a.max(w.abs()));
+        let (weights, vectors) = real_eigen((&pairs + pairs.transpose()) * R::constant(0.5))?;
+        let largest = weights.iter().fold(R::ZERO, |a, w| a.max(w.mag()));
         let mut effective = DMatrix::from_row_slice(n, n, h);
         let mut leaves = Vec::new();
-        let mut dropped = 0.;
+        let mut dropped = R::constant(0.);
         for (k, &weight) in weights.iter().enumerate() {
-            if weight.abs() <= LEAF_TOLERANCE * largest {
+            if weight.mag() <= R::constant(LEAF_TOLERANCE) * largest {
                 dropped += weight * weight;
                 continue;
             }
-            let mut leaf = DMatrix::<C64>::zeros(n, n);
+            let mut leaf = DMatrix::<Complex<R>>::zeros(n, n);
             for (a, unit) in units.iter().enumerate() {
                 for &(p, r, x) in unit {
                     leaf[(p, r)] += x * vectors[(a, k)];
                 }
             }
-            let leaf = (&leaf + leaf.adjoint()) * C64::new(0.5, 0.);
-            effective -= &leaf * &leaf * C64::new(0.5 * weight, 0.);
+            let leaf =
+                (&leaf + leaf.adjoint()) * Complex::<R>::new(R::constant(0.5), R::constant(0.));
+            effective -=
+                &leaf * &leaf * Complex::<R>::new(R::constant(0.5) * weight, R::constant(0.));
             leaves.push((weight, leaf));
         }
-        let effective = (&effective + effective.adjoint()) * C64::new(0.5, 0.);
+        let effective = (&effective + effective.adjoint())
+            * Complex::<R>::new(R::constant(0.5), R::constant(0.));
         let mut bases = Vec::with_capacity(leaves.len() + 1);
         bases.push(complex_basis(
             ctx,
             effective,
-            1.,
+            R::constant(1.),
             false,
-            COEFFICIENT_TOLERANCE,
+            R::constant(COEFFICIENT_TOLERANCE),
         )?);
         for (weight, leaf) in leaves {
             bases.push(complex_basis(
                 ctx,
                 leaf,
-                0.5 * weight,
+                R::constant(0.5) * weight,
                 true,
-                COEFFICIENT_TOLERANCE,
+                R::constant(COEFFICIENT_TOLERANCE),
             )?);
         }
         Ok(Self {
             constant,
             bases,
-            truncation_error: dropped.sqrt(),
+            truncation_error: dropped.root(),
         })
     }
 
@@ -608,14 +680,14 @@ impl FactorizedMeasurement {
     pub fn from_pairings(
         ctx: &Context,
         m: usize,
-        h: &[C64],
-        pairings: impl IntoIterator<Item = (f64, DMatrix<C64>)>,
-        constant: f64,
+        h: &[Complex<R>],
+        pairings: impl IntoIterator<Item = (R, DMatrix<Complex<R>>)>,
+        constant: R,
     ) -> Result<Self> {
         if m == 0 || h.len() != m * m {
             return Err(invalid("the integrals have the wrong size"));
         }
-        let scale = h.iter().fold(1., |a: f64, v| a.max(v.norm()));
+        let scale = h.iter().fold(R::constant(1.), |a: R, v| a.max(cnorm(*v)));
         let _memory = ctx.reserve(product(&[m, m, 8 * 16])?)?;
         let mut effective = real_part(m, scale, "the one-body matrix", |r, c| h[r * m + c])?;
         let mut bases = Vec::new();
@@ -624,20 +696,20 @@ impl FactorizedMeasurement {
                 return Err(invalid("a pairing does not match the model's orbitals"));
             }
             let part = real_part(m, scale, "a pairing of the leaves", |r, c| part[(r, c)])?;
-            effective -= &part * &part * (0.5 * sign);
-            let basis = spin_free_basis(ctx, &part, 0.5 * sign, true)?;
+            effective -= &part * &part * (R::constant(0.5) * sign);
+            let basis = spin_free_basis(ctx, &part, R::constant(0.5) * sign, true)?;
             // A part whose square has no coefficient above the observable's floor measures
             // nothing: its one-body piece is folded above all the same.
             if !basis.observable.terms.is_empty() {
                 bases.push(basis);
             }
         }
-        let symmetric = (&effective + effective.transpose()) * 0.5;
-        bases.insert(0, spin_free_basis(ctx, &symmetric, 1., false)?);
+        let symmetric = (&effective + effective.transpose()) * R::constant(0.5);
+        bases.insert(0, spin_free_basis(ctx, &symmetric, R::constant(1.), false)?);
         Ok(Self {
             constant,
             bases,
-            truncation_error: 0.,
+            truncation_error: R::constant(0.),
         })
     }
 
@@ -652,19 +724,19 @@ impl FactorizedMeasurement {
     pub fn from_spinor_pairings(
         ctx: &Context,
         n: usize,
-        h: &[C64],
-        pairings: impl IntoIterator<Item = (f64, DMatrix<C64>)>,
-        constant: f64,
+        h: &[Complex<R>],
+        pairings: impl IntoIterator<Item = (R, DMatrix<Complex<R>>)>,
+        constant: R,
     ) -> Result<Self> {
         if n == 0 || h.len() != n * n {
             return Err(invalid("the spinor integrals have the wrong size"));
         }
-        let scale = h.iter().fold(1., |a: f64, v| a.max(v.norm()));
+        let scale = h.iter().fold(R::constant(1.), |a: R, v| a.max(cnorm(*v)));
         let _memory = ctx.reserve(product(&[n, n, 16 * 16])?)?;
         let mut effective = DMatrix::from_row_slice(n, n, h);
         if (&effective - effective.adjoint())
             .iter()
-            .any(|v| v.norm() > 1e-9 * scale)
+            .any(|v| cnorm(*v) > reachable::<R>(1e-9) * scale)
         {
             return Err(invalid("the spinor one-body matrix is not Hermitian"));
         }
@@ -673,38 +745,43 @@ impl FactorizedMeasurement {
             if part.shape() != (n, n)
                 || (&part - part.adjoint())
                     .iter()
-                    .any(|v| v.norm() > 1e-9 * scale)
+                    .any(|v| cnorm(*v) > reachable::<R>(1e-9) * scale)
             {
                 return Err(invalid(
                     "a pairing of the leaves is not a Hermitian matrix over the model's spinors",
                 ));
             }
-            effective -= &part * &part * C64::new(0.5 * sign, 0.);
-            let basis = complex_basis(ctx, part, 0.5 * sign, true, 0.)?;
+            effective -=
+                &part * &part * Complex::<R>::new(R::constant(0.5) * sign, R::constant(0.));
+            let basis = complex_basis(ctx, part, R::constant(0.5) * sign, true, R::constant(0.))?;
             if !basis.observable.terms.is_empty() {
                 bases.push(basis);
             }
         }
-        let hermitian = (&effective + effective.adjoint()) * C64::new(0.5, 0.);
-        bases.insert(0, complex_basis(ctx, hermitian, 1., false, 0.)?);
+        let hermitian = (&effective + effective.adjoint())
+            * Complex::<R>::new(R::constant(0.5), R::constant(0.));
+        bases.insert(
+            0,
+            complex_basis(ctx, hermitian, R::constant(1.), false, R::constant(0.))?,
+        );
         Ok(Self {
             constant,
             bases,
-            truncation_error: 0.,
+            truncation_error: R::constant(0.),
         })
     }
 
     /// The plan of an existing factorization (see [`Self::from_integrals`] for the conventions).
     pub fn from_factorization(
         ctx: &Context,
-        factorization: &DoubleFactorizationData,
+        factorization: &DoubleFactorizationData<R>,
     ) -> Result<Self> {
         let mut bases = Vec::with_capacity(factorization.leaves.len() + 1);
         bases.push(real_basis(
             ctx,
             &factorization.one_body_orbitals,
             factorization.one_body_energies.as_slice(),
-            1.,
+            R::constant(1.),
             false,
         )?);
         for leaf in &factorization.leaves {
@@ -712,7 +789,7 @@ impl FactorizedMeasurement {
                 ctx,
                 &leaf.orbitals,
                 leaf.coefficients.as_slice(),
-                0.5 * leaf.weight,
+                R::constant(0.5) * leaf.weight,
                 true,
             )?);
         }
@@ -729,7 +806,7 @@ impl FactorizedMeasurement {
     pub fn copy_into(&self, ctx: &Context) -> Result<Self> {
         let mut bases = Vec::with_capacity(self.bases.len());
         for basis in &self.bases {
-            bases.push(FactorizedBasis {
+            bases.push(FactorizedBasis::<R> {
                 rotation: basis.rotation.clone(),
                 observable: basis.observable.copy_into(ctx)?,
             });
@@ -741,6 +818,27 @@ impl FactorizedMeasurement {
         })
     }
 
+    /// The plan at the scalar `U`: every angle, weight and observable coefficient rounded once into
+    /// `U` (a plan is the same plan, unmoved, at its own scalar).
+    pub fn rounded<U: Scalar>(&self, ctx: &Context) -> Result<FactorizedMeasurement<U>> {
+        let mut bases = Vec::with_capacity(self.bases.len());
+        for basis in &self.bases {
+            bases.push(FactorizedBasis::<U> {
+                rotation: basis
+                    .rotation
+                    .iter()
+                    .map(|(label, angle)| (label.clone(), U::constant(angle.report())))
+                    .collect(),
+                observable: basis.observable.rounded::<U>(ctx)?,
+            });
+        }
+        Ok(FactorizedMeasurement {
+            constant: U::constant(self.constant.report()),
+            bases,
+            truncation_error: U::constant(self.truncation_error.report()),
+        })
+    }
+
     /// `L + 1`: one basis per leaf plus one for the one-body term. Each basis is a single
     /// qubit-wise commuting group (`I` and `Z` only), so this is also the number of measurement
     /// bases the energy costs.
@@ -748,8 +846,9 @@ impl FactorizedMeasurement {
         self.bases.len()
     }
 
-    /// `<H>` from the expectation value of each basis's observable, in basis order.
-    pub fn energy(&self, values: &[f64]) -> Result<f64> {
+    /// `<H>` from the readings of a device (Python floats: the one 64-bit interface), the
+    /// plan's constant reported to the same type.
+    pub fn energy_reported(&self, values: &[f64]) -> Result<f64> {
         if values.len() != self.bases.len() || values.iter().any(|v| !v.is_finite()) {
             return Err(invalid(format!(
                 "the factorized energy needs {} finite basis values, got {}",
@@ -757,7 +856,19 @@ impl FactorizedMeasurement {
                 values.len()
             )));
         }
-        Ok(self.constant + values.iter().sum::<f64>())
+        Ok(self.constant.report() + values.iter().sum::<f64>())
+    }
+
+    /// `<H>` from the expectation value of each basis's observable, in basis order.
+    pub fn energy(&self, values: &[R]) -> Result<R> {
+        if values.len() != self.bases.len() || values.iter().any(|v| !v.is_finite()) {
+            return Err(invalid(format!(
+                "the factorized energy needs {} finite basis values, got {}",
+                self.bases.len(),
+                values.len()
+            )));
+        }
+        Ok(self.constant + values.iter().fold(R::ZERO, |a, v| a + *v))
     }
 
     /// Map this Jordan-Wigner plan onto `encoding` (`jordan_wigner`, `parity`, `parity_reduced`,
@@ -775,7 +886,14 @@ impl FactorizedMeasurement {
             let observable = encoding.map_operator(ctx, &basis.observable)?;
             let mut rotation = Vec::with_capacity(basis.rotation.len());
             for (label, angle) in &basis.rotation {
-                let op = Operator::new(ctx, encoding.modes, &[(label.clone(), C64::new(1., 0.))])?;
+                let op = Operator::new(
+                    ctx,
+                    encoding.modes,
+                    &[(
+                        label.clone(),
+                        Complex::<R>::new(R::constant(1.), R::constant(0.)),
+                    )],
+                )?;
                 let mapped = encoding.map_operator(ctx, &op)?;
                 if let Some(t) = mapped.terms.first() {
                     if (t.x, t.z) != (0, 0) {
@@ -783,7 +901,7 @@ impl FactorizedMeasurement {
                     }
                 }
             }
-            bases.push(FactorizedBasis {
+            bases.push(FactorizedBasis::<R> {
                 rotation,
                 observable,
             });
@@ -809,7 +927,14 @@ impl FactorizedMeasurement {
             let mut mapped_rot = Vec::with_capacity(basis.rotation.len());
             let mut all_commute = true;
             for (label, angle) in &basis.rotation {
-                let op = Operator::new(ctx, taper.n, &[(label.clone(), C64::new(1., 0.))])?;
+                let op = Operator::new(
+                    ctx,
+                    taper.n,
+                    &[(
+                        label.clone(),
+                        Complex::<R>::new(R::constant(1.), R::constant(0.)),
+                    )],
+                )?;
                 let Some(term) = op.terms.first() else {
                     continue;
                 };
@@ -832,19 +957,19 @@ impl FactorizedMeasurement {
                         terms.push(m);
                     }
                 }
-                bases.push(FactorizedBasis {
+                bases.push(FactorizedBasis::<R> {
                     rotation: mapped_rot,
                     observable: Operator::from_terms(ctx, width, terms)?,
                 });
             } else {
-                let rotated = conjugate_by_rotations(ctx, &basis.observable, &basis.rotation)?;
+                let rotated = conjugate_by_rotations::<R>(ctx, &basis.observable, &basis.rotation)?;
                 let mut terms = Vec::with_capacity(rotated.terms.len());
                 for t in &rotated.terms {
                     if let Some(m) = taper.map_term(t)? {
                         terms.push(m);
                     }
                 }
-                bases.push(FactorizedBasis {
+                bases.push(FactorizedBasis::<R> {
                     rotation: Vec::new(),
                     observable: Operator::from_terms(ctx, width, terms)?,
                 });
@@ -860,18 +985,25 @@ impl FactorizedMeasurement {
 
 /// Conjugate `op` by the circuit `rotation` (`exp(-i angle P) op exp(i angle P)` for each
 /// `(label, angle)` in reverse circuit order).
-fn conjugate_by_rotations(
+fn conjugate_by_rotations<R: Scalar>(
     ctx: &Context,
-    op: &Operator,
-    rotation: &[(String, f64)],
-) -> Result<Operator> {
+    op: &Operator<R>,
+    rotation: &[(String, R)],
+) -> Result<Operator<R>> {
     let mut current = op.copy_into(ctx)?;
     for (label, angle) in rotation.iter().rev() {
-        let rot_op = Operator::new(ctx, current.n, &[(label.clone(), C64::new(1., 0.))])?;
+        let rot_op = Operator::new(
+            ctx,
+            current.n,
+            &[(
+                label.clone(),
+                Complex::<R>::new(R::constant(1.), R::constant(0.)),
+            )],
+        )?;
         let Some(&p) = rot_op.terms.first() else {
             continue;
         };
-        let (sin2, cos2) = (2. * *angle).sin_cos();
+        let (sin2, cos2) = (R::constant(2.) * *angle).sin_cos();
         let mut next_terms = Vec::with_capacity(current.terms.len() * 2);
         for q in &current.terms {
             let anticommutes = ((p.x & q.z).count_ones() + (p.z & q.x).count_ones()) % 2 == 1;
@@ -883,7 +1015,7 @@ fn conjugate_by_rotations(
                     ..*q
                 });
                 let mut pq = p.times(q);
-                pq.coefficient *= C64::new(0., -sin2);
+                pq.coefficient *= Complex::<R>::new(R::constant(0.), -sin2);
                 next_terms.push(pq);
             }
         }

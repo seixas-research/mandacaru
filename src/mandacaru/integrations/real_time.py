@@ -33,7 +33,7 @@ def reference(calculation, request="get_real_time"):
         return calculation.result.periodic, True
     mean_field = calculation.result.reference
     if mean_field is None:
-        raise ValueError("this calculation kept no mean-field state to propagate")
+        raise NotImplementedError("real-time propagation of a NAO-AE crystal is not built (a molecule runs)") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("this calculation kept no mean-field state to propagate")
     return mean_field, False
 
 

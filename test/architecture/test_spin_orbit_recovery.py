@@ -102,34 +102,34 @@ def test_native_soc_rejects_invalid_angular_degree_before_allocation():
 
 
 def test_periodic_spinor_bands_dos_and_time_reversal_reduction_match_the_full_vector_scf():
-    """One reduced and one full-vector spinor SCF share the silicon cell.
+    """One reduced and one full-vector spinor SCF share a one-atom silicon cell (fcc, so 8 spinors).
 
     The time-reversal-reduced run carries the ASE band, DOS and snapshot checks (Kramers pairs,
     unit state degeneracy); the full-vector run only has to reproduce its energy and density.
     """
-    atoms = bulk("Si", "diamond", a=5.43)
+    atoms = bulk("Si", "fcc", a=5.43)
     values = []
     for unrestricted in (False, True):
         with Mandacaru(method="dft", xc="pbe", paw_dataset="pbe-fr", atoms=atoms,
-                       spin=unrestricted, basis="PAW-LCAO", grid_spacing=.8,
-                       kpts={"size": (3, 1, 1), "gamma": True},
+                       spin=unrestricted, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.8,
+                       kpts={"size": (2, 1, 1), "gamma": False},
                        parallelization={"threads": 1}) as calc:
             energy = atoms.get_potential_energy()
             assert calc.result.success
             assert calc.periodic_problem.spinor
             assert calc.periodic_problem.time_reversal == (not unrestricted)
             if not unrestricted:
-                assert calc.get_number_of_bands() == 16
+                assert calc.get_number_of_bands() == 8
                 levels = calc.get_eigenvalues()
                 assert np.max(np.abs(levels[::2] - levels[1::2])) < 1e-8
-                assert np.sum(calc.get_occupation_numbers()) == pytest.approx(8., abs=1e-9)
-                assert calc.band_structure(path="GX", npoints=5).energies.shape == (1, 5, 16)
-                axis, dos = calc.dos(width=.2, npoints=3001)
-                assert np.trapezoid(dos, axis) == pytest.approx(16., abs=1e-7)
-                axis, partial = calc.pdos(width=.2, npoints=3001, energies=axis)
+                assert np.sum(calc.get_occupation_numbers()) == pytest.approx(4., abs=1e-9)
+                assert calc.band_structure(path="GX", npoints=2).energies.shape == (1, 2, 8)
+                axis, dos = calc.dos(width=.2, npoints=1201)
+                assert np.trapezoid(dos, axis) == pytest.approx(8., abs=1e-7)
+                axis, partial = calc.pdos(width=.2, npoints=1201, energies=axis)
                 assert np.allclose(sum(partial.values()), dos, atol=1e-9)
                 assert "density_matrices" not in calc.result.snapshot()
-                assert calc.result.scf.snapshot()["density_matrices"].shape[-2:] == (16, 16)
+                assert calc.result.scf.snapshot()["density_matrices"].shape[-2:] == (8, 8)
             values.append((energy, calc.result.snapshot(), calc.result.scf.spin_orbit_energy))
     reduced, full = values
     assert reduced[2] < 0.
@@ -137,3 +137,22 @@ def test_periodic_spinor_bands_dos_and_time_reversal_reduction_match_the_full_ve
     assert abs(reduced[0] - full[0]) < 1e-5
     assert np.allclose(reduced[1]["density"][0], full[1]["density"][0], atol=1e-8)
     assert abs(reduced[2] - full[2]) < 1e-9
+
+
+def test_magnetic_spinor_atomic_moments_sum_to_the_total_moment():
+    """A ferromagnetic spinor Ni crystal: the atomic spin moments (projections of the density
+    matrix on the spin Pauli matrices) have the sign and size of the total moment."""
+    atoms = bulk("Ni", "fcc", a=3.52)
+    atoms.set_initial_magnetic_moments([1.0])
+    with Mandacaru(method="dft", xc="pbe", paw_dataset="pbe-fr", atoms=atoms,
+                   basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.25,
+                   smearing={"method": "fermi-dirac", "width": 0.1},
+                   kpts={"size": (3, 3, 3), "gamma": True},
+                   parallelization={"threads": 1}) as calc:
+        atoms.get_potential_energy()
+        total = atoms.get_magnetic_moment()
+        atomic = np.asarray(calc.result.magnetic_moments())
+    assert total > 0.5
+    assert atomic.shape == (1,)
+    assert atomic.sum() > 0.
+    assert atomic.sum() == pytest.approx(total, abs=0.05 * total)

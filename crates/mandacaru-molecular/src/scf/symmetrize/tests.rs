@@ -24,16 +24,7 @@ fn aligned_water(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.20 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 
 /// The group `{E, sigma}` of one mirror, whose elements are `diag(1, 1, 1)` and `diag(1, 1, -1)`.

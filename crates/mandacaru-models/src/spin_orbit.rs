@@ -133,17 +133,15 @@ pub fn pair<R: Real>(
             });
             for sigma in 0..2 {
                 for tau in 0..2 {
-                    // The angular and radial tables multiply in float64 and round once.
+                    // The angular and radial tables are rounded once and multiply in `R`.
                     let block = DMatrix::from_fn(count, count, |i, j| {
                         let angular =
                             angular.as_slice()[(sigma * width + i / channel.radial) * 2 * width
                                 + tau * width
                                 + j / channel.radial];
-                        round(
-                            angular
-                                * channel.coupling.as_slice()
-                                    [(i % channel.radial) * channel.radial + j % channel.radial],
-                        )
+                        let coupling = channel.coupling.as_slice()
+                            [(i % channel.radial) * channel.radial + j % channel.radial];
+                        round(angular) * round(coupling)
                     });
                     let value = &l * block * r.adjoint();
                     for i in 0..rows {

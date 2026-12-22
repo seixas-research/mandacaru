@@ -25,7 +25,10 @@ use super::{
     gather::{self, Layout},
     guess::start_block,
     projectors::{species_tables, Projections},
-    scf::{coupling, diagonalize_spins, short_range_grid, spin_couplings, Group, PlaneWaveResult},
+    scf::{
+        coupling, diagonalize_spins, short_range_grid, spin_couplings, Couplings, Group,
+        PlaneWaveResult,
+    },
     spinor::{self, Frame, SpinOrbit},
     Request,
 };
@@ -152,6 +155,16 @@ pub fn bands_on<R: PeriodicReal>(
     }
     let tables = species_tables(ctx, setup, &basis)?;
     let projections = Projections::new(ctx, setup, &basis, &tables)?;
+    // A float32 run in a raw projector basis applies its sphere terms through the dual projections.
+    let dual_projections = if !spinor
+        && medium
+            .sphere_hartree()?
+            .is_some_and(|spheres| spheres.is_dual() && !solved.sphere_state.is_empty())
+    {
+        Some(Projections::dual(ctx, setup, &basis)?)
+    } else {
+        None
+    };
     let spin_orbit = if spinor {
         SpinOrbit::new(ctx, setup, &basis, &tables)?
     } else {
@@ -212,8 +225,8 @@ pub fn bands_on<R: PeriodicReal>(
         )?),
         _ => None,
     };
-    let mut couples = if spinor {
-        vec![couple]
+    let mut coupled = if spinor {
+        Couplings::plain(vec![couple])
     } else {
         spin_couplings(
             hubbard,
@@ -280,7 +293,7 @@ pub fn bands_on<R: PeriodicReal>(
                 spinor::split_blocks(&one_center[0]),
             ));
         } else {
-            for (couple, one_center) in couples.iter_mut().zip(&one_center) {
+            for (couple, one_center) in coupled.couples.iter_mut().zip(&one_center) {
                 *couple += one_center;
             }
         }
@@ -314,7 +327,7 @@ pub fn bands_on<R: PeriodicReal>(
                     basis: &basis,
                     projections: &projections,
                     spin_orbit: spin_orbit.as_ref(),
-                    couple: &couples[0],
+                    couple: &coupled.couples[0],
                     augmentation: &operators.augmentation,
                     hubbard: spin_blocks.as_ref(),
                     potential: &potentials[0],
@@ -335,7 +348,8 @@ pub fn bands_on<R: PeriodicReal>(
                 ctx,
                 &basis,
                 &projections,
-                &couples,
+                &coupled.couples,
+                coupled.sphere(dual_projections.as_ref()),
                 &operators.augmentation,
                 &mut fft,
                 &mut vectors,

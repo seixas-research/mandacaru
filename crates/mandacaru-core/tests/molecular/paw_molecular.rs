@@ -198,7 +198,6 @@ fn molecular_paw_species_from_dataset_file() {
         arrays,
         "spectral",
         1e-5,
-        mandacaru_math::storage::Precision::Float64,
     );
     assert!(result.is_ok());
 }

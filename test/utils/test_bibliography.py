@@ -379,6 +379,16 @@ class TestTheSelector:
                 "Artacho1999"} <= set(rich)
         assert "Kendall1992" not in rich
 
+    def test_a_basis_that_names_no_size_is_the_default_multiple_zeta_size(self):
+        """The default size is DZP (owner order 2026-12-21), so a bare PAW-LCAO, UPAW-LCAO or NAO
+        cites the multiple-zeta reference and a named "SZ" does not."""
+        for family in ("paw-lcao", "upaw-lcao"):
+            assert "Artacho1999" in citation_keys(family=family, basis_options={})
+            assert "Artacho1999" not in citation_keys(family=family, basis_options={"size": "SZ"})
+        for name in ("NAO", "NAO-AE"):
+            assert "Artacho1999" in citation_keys(basis=name, basis_options={})
+            assert "Artacho1999" not in citation_keys(basis=name, basis_options={"size": "SZ"})
+
     def test_diffuse_shells_cite_the_augmentation(self):
         keys = citation_keys(family="paw-lcao",
                              basis_options={"size": "SZ", "diffuse": True})

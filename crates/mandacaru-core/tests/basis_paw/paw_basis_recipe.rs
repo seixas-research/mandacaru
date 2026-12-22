@@ -2,8 +2,8 @@
 //! the Python interface reads from Rust instead of repeating them.
 use mandacaru_basis::{confinement::AMPLITUDE, confinement::INNER_FRACTION};
 use mandacaru_paw::{
-    basis_recipe::Recipe, basis_recipe::DEFAULT_ENERGY_SHIFT, basis_recipe::DEFAULT_WALL,
-    basis_recipe::MIN_ENERGY_SHIFT,
+    basis_recipe::Recipe, basis_recipe::DEFAULT_ENERGY_SHIFT, basis_recipe::DEFAULT_SEMICORE_ZETAS,
+    basis_recipe::DEFAULT_WALL, basis_recipe::MIN_ENERGY_SHIFT,
 };
 use serde_json::json;
 
@@ -11,7 +11,12 @@ use serde_json::json;
 fn the_default_wall_is_the_confinement_potentials_own() {
     assert_eq!(DEFAULT_WALL, (AMPLITUDE, INNER_FRACTION));
     assert_eq!((AMPLITUDE, INNER_FRACTION), (12., 0.6));
-    assert_eq!(DEFAULT_ENERGY_SHIFT, 0.1);
+    assert_eq!(DEFAULT_ENERGY_SHIFT, 0.02);
+    assert_eq!(DEFAULT_SEMICORE_ZETAS, 2);
+    assert_eq!(
+        Recipe::new(2, 1, None).semicore_zetas,
+        DEFAULT_SEMICORE_ZETAS
+    );
     assert_eq!(MIN_ENERGY_SHIFT, 1e-3);
 }
 

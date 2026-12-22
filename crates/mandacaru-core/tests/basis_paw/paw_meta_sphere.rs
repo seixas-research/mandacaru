@@ -157,7 +157,7 @@ fn the_shift_of_a_block_is_the_derivative_of_the_sphere_energy_in_the_occupation
     {
         for element in ["H", "O"] {
             let ds = record(&ctx, element);
-            let species = Species::from_dataset(&ctx, &ds, false, false).unwrap();
+            let species = Species::from_dataset(&ctx, &ds, false).unwrap();
             let shift = SphereShift::new(&ctx, &ds, "r2scan").unwrap();
             let step = 1e-3;
             for channel in &species.channels {
@@ -201,7 +201,7 @@ fn at_the_reference_the_linearized_change_is_the_change_of_the_sphere_energy() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     for element in ["H", "O"] {
         let ds = record(&ctx, element);
-        let species = Species::from_dataset(&ctx, &ds, false, false).unwrap();
+        let species = Species::from_dataset(&ctx, &ds, false).unwrap();
         let shift = SphereShift::new(&ctx, &ds, "r2scan").unwrap();
         let direct = sphere_energy_change(&ctx, &ds, &species, (0, 0), 0.).unwrap();
         let mut linear = shift.constant;
@@ -229,9 +229,9 @@ fn the_spheres_of_an_r2scan_run_are_r2scan_and_those_of_every_other_functional_a
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let ds = record(&ctx, "O");
-        let own = Species::from_dataset(&ctx, &ds, true, false).unwrap();
+        let own = Species::from_dataset(&ctx, &ds, true).unwrap();
         for functional in ["lda", "pbe", "hse06", "pbe+rvv10", "hf"] {
-            let same = Species::from_dataset_for(&ctx, &ds, true, false, Some(functional)).unwrap();
+            let same = Species::from_dataset_for(&ctx, &ds, true, Some(functional)).unwrap();
             assert_eq!(
                 same.dft_constant.to_bits(),
                 own.dft_constant.to_bits(),
@@ -244,9 +244,9 @@ fn the_spheres_of_an_r2scan_run_are_r2scan_and_those_of_every_other_functional_a
                 assert_eq!(bits(&a.xc), bits(&b.xc), "{functional}");
             }
         }
-        let meta = Species::from_dataset_for(&ctx, &ds, true, false, Some("r2scan")).unwrap();
+        let meta = Species::from_dataset_for(&ctx, &ds, true, Some("r2scan")).unwrap();
         let with_rvv10 =
-            Species::from_dataset_for(&ctx, &ds, true, false, Some("r2scan+rvv10")).unwrap();
+            Species::from_dataset_for(&ctx, &ds, true, Some("r2scan+rvv10")).unwrap();
         println!(
             "O constant: PBE {:.9} Ha, r2SCAN {:.9} Ha (shift {:.6e})",
             own.dft_constant,

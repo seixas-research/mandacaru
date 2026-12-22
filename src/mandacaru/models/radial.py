@@ -109,6 +109,7 @@ NAO_AE_DEFAULTS = dict(
     extra=None,
     linear_dependence_tol=1e-4,
     tail_norm=1e-4,
+    valence_tail=0.01,
     points=4000,
-    r_max=25.0,
+    r_max=25.0, integration_level=1, relativity="none", spin_orbit=False,
 )

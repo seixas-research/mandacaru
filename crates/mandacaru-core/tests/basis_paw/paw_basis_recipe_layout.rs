@@ -123,3 +123,148 @@ fn a_basis_asked_for_twice_is_built_once_and_a_limited_context_always_builds() {
     let other = basis_recipe::species(&again, &read(&again, "lda-sr", "O"), &next).unwrap();
     assert_ne!(format!("{first:?}"), format!("{other:?}"));
 }
+
+/// The polarization shells `(l, zeta)` of the basis of `symbol` under the `polarization` option,
+/// and whether the report says the orbital zeta is in.
+fn polarization_shells(symbol: &str, polarization: &str) -> (Vec<(usize, usize)>, bool) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let data = read(&ctx, "pbe-sr", symbol);
+    let (shells, report) =
+        basis_recipe::species(&ctx, &data, &recipe(json!(0.1), polarization, 6.)).unwrap();
+    let shells = shells
+        .iter()
+        .filter(|shell| shell.polarization)
+        .map(|shell| (shell.l, shell.zeta))
+        .collect();
+    (shells, report.polarization.unwrap().orbital_zeta)
+}
+
+#[test]
+fn the_default_polarization_adds_the_orbital_zeta_for_an_s_only_valence_of_moderate_radius() {
+    // Mg: the occupied valence is s, and its confined 3s is 9.3 Bohr: the zeta is in. Ca has an
+    // empty bound d level that does not count. K (13.05 Bohr) is diffuse enough to keep the
+    // Gaussian shell alone, and Al has an occupied p channel.
+    for (symbol, zeta) in [("Mg", true), ("Ca", true), ("K", false), ("Al", false)] {
+        let (auto, auto_zeta) = polarization_shells(symbol, "auto");
+        let (gaussian, gaussian_zeta) = polarization_shells(symbol, "gaussian");
+        let (both, both_zeta) = polarization_shells(symbol, "gaussian_and_orbital");
+        assert!(!gaussian_zeta && both_zeta, "{symbol}: explicit options");
+        assert_eq!(auto_zeta, zeta, "{symbol}: the default");
+        assert_eq!(
+            auto,
+            if zeta { both.clone() } else { gaussian.clone() },
+            "{symbol}: the default shells"
+        );
+        assert_eq!(both.len(), gaussian.len() + 1, "{symbol}: one more zeta");
+    }
+}
+
+/// The report of the polarization shell of `symbol` with the extra recipe keys `extra`.
+fn polarization_with(symbol: &str, extra: serde_json::Value) -> (usize, usize, f64) {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let data = read(&ctx, "pbe-sr", symbol);
+    let mut asked = json!({"zetas": 2, "polarizations": 1, "cutoff": 6., "energy_shift": 0.1,
+        "wall": [12.0, 0.6], "split_norm": 0.15, "tail_norms": [0.15, 0.31, 0.54],
+        "polarization": "gaussian", "diffuse": null});
+    for (key, value) in extra.as_object().unwrap() {
+        asked[key] = value.clone();
+    }
+    let (_, report) =
+        basis_recipe::species(&ctx, &data, &Recipe::from_json(&asked, None).unwrap()).unwrap();
+    let shell = report.polarization.unwrap();
+    (shell.l, shell.base_l, shell.r_char)
+}
+
+#[test]
+fn the_outer_polarization_channel_gives_germanium_a_d_shell_on_its_4p() {
+    // Ge holds a compact 3d state, so the default shell is the f above it; the outer channel
+    // is the d above the 4p. Si, with no d state, is the same either way. The character
+    // fraction scales the Gaussian's radius.
+    let (l, base, _) = polarization_with("Ge", json!({}));
+    assert_eq!((l, base), (3, 2), "Ge default: f on the 3d");
+    let (_, _, r_char) = polarization_with("Ge", json!({"polarization_character": 0.25}));
+    let (l, base, _) = polarization_with("Ge", json!({"polarization_channel": "outer"}));
+    assert_eq!((l, base), (2, 1), "Ge outer: d on the 4p");
+    let (si, _, _) = polarization_with("Si", json!({}));
+    let (si_outer, _, _) = polarization_with("Si", json!({"polarization_channel": "outer"}));
+    assert_eq!((si, si_outer), (2, 2));
+    let (_, _, wide) = polarization_with("Ge", json!({"polarization_character": 0.5}));
+    assert!(
+        (wide / r_char - 2.).abs() < 1e-12,
+        "{wide} against {r_char}"
+    );
+}
+
+#[test]
+fn the_narrow_polarization_character_is_a_table_of_the_sp_elements_of_groups_13_and_14() {
+    // B, C, Al, Si, Ge and Sn take 0.18 of the reference radius, every other element 0.25.
+    for (symbol, narrow) in [
+        ("Si", true),
+        ("Al", true),
+        ("C", true),
+        ("Sn", true),
+        ("Ga", false),
+        ("Pb", false),
+        ("Cu", false),
+        ("O", false),
+    ] {
+        let (_, _, default) = polarization_with(symbol, json!({}));
+        let (_, _, general) = polarization_with(symbol, json!({"polarization_character": 0.25}));
+        let ratio = default / general;
+        let want = if narrow { 0.18 / 0.25 } else { 1. };
+        assert!((ratio - want).abs() < 1e-12, "{symbol}: {ratio}");
+    }
+}
+
+/// The `l` of the polarization shells of `symbol` at `energy_shift`, the default shell kind.
+fn polarization_l(symbol: &str, energy_shift: serde_json::Value) -> Vec<usize> {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let data = read(&ctx, "pbe-sr", symbol);
+    let (shells, _) =
+        basis_recipe::species(&ctx, &data, &recipe(energy_shift, "auto", 6.)).unwrap();
+    shells
+        .iter()
+        .filter(|shell| shell.polarization)
+        .map(|shell| shell.l)
+        .collect()
+}
+
+#[test]
+fn an_unconfined_basis_polarizes_the_same_channel_as_a_confined_one() {
+    // Cu has no valence p state: the first empty channel is p, confined or not (the unconfined
+    // shell used to go to the f above the 3d). Si has no empty channel below its p, so the d
+    // above it is the shell either way.
+    assert_eq!(polarization_l("Cu", json!(0.1)), vec![1]);
+    assert_eq!(polarization_l("Cu", json!(null)), vec![1]);
+    assert_eq!(polarization_l("Si", json!(0.1)), vec![2]);
+    assert_eq!(polarization_l("Si", json!(null)), vec![2]);
+}
+
+#[test]
+fn a_second_semicore_zeta_adds_one_shell_to_each_semicore_state_and_the_default_is_two() {
+    // Cu keeps its 3s and 3p as semicore states, two zetas each by default; `semicore_zetas: 1` asks for one.
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let data = read(&ctx, "pbe-sr", "Cu");
+    let build = |extra: serde_json::Value| {
+        let mut asked = json!({"zetas": 2, "polarizations": 1, "cutoff": 6., "energy_shift": 0.1,
+            "wall": [12.0, 0.6], "split_norm": 0.15, "tail_norms": [0.15, 0.31, 0.54],
+            "polarization": "auto", "diffuse": null});
+        for (key, value) in extra.as_object().unwrap() {
+            asked[key] = value.clone();
+        }
+        basis_recipe::species(&ctx, &data, &Recipe::from_json(&asked, None).unwrap())
+            .unwrap()
+            .0
+    };
+    let default = build(json!({}));
+    assert_eq!(
+        format!("{default:?}"),
+        format!("{:?}", build(json!({"semicore_zetas": 2})))
+    );
+    let one = build(json!({"semicore_zetas": 1}));
+    assert_eq!(default.len(), one.len() + 2, "3s and 3p each lose a zeta");
+    let mut asked = json!({"zetas": 2, "polarizations": 1, "cutoff": 6., "energy_shift": 0.1,
+        "semicore_zetas": 0});
+    asked["diffuse"] = json!(null);
+    assert!(Recipe::from_json(&asked, None).is_err());
+}

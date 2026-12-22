@@ -1022,29 +1022,6 @@ pub struct MatrixMut<'a, T = f64> {
     pub columns: usize,
     pub leading: usize,
 }
-thread_local! {
-    static TEMP_SITE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
-}
-/// TEMPTOG: label of the next complex product (diagnostic).
-pub fn temp_site(site: &'static str) {
-    TEMP_SITE.with(|c| c.set(site));
-}
-fn temp_log<T: Real>(c: &ComplexMut<'_, T>, inner: usize) {
-    use std::io::Write;
-    let Ok(path) = std::env::var("PWHASH") else { return };
-    let mut hash = 0xcbf29ce484222325u64;
-    for j in 0..c.columns {
-        for z in &c.values[j * c.leading..j * c.leading + c.rows] {
-            for b in [z.re.report().to_bits(), z.im.report().to_bits()] {
-                hash ^= b;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{} {}x{}x{} {:016x}", TEMP_SITE.with(|s| s.get()), c.rows, c.columns, inner, hash);
-    }
-}
 /// A column-major complex matrix read in place: `rows x columns` with `leading` entries between
 /// the starts of consecutive columns.
 pub struct ComplexRef<'a, T> {
@@ -1115,8 +1092,7 @@ pub fn complex_multiply<T: Real>(
         }
         return Ok(());
     }
-    if T::complex_platform(adjoint_a, &a, &b, &mut c, alpha, beta) {
-        temp_log(&c, inner);
+    if platform_complex_product(adjoint_a, &a, &b, &mut c, alpha, beta) {
         return Ok(());
     }
     let left = DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
@@ -1129,6 +1105,55 @@ pub fn complex_multiply<T: Real>(
         result.gemm(alpha, &left, &right, beta);
     }
     Ok(())
+}
+
+/// The platform's complex product with its output on a 64-byte boundary. The platform product
+/// does not give the same bits for an output at any address: a small output (the `bands x bands`
+/// matrices of an eigensolver, which the allocator places anywhere) goes through another kernel
+/// when it is not 64-byte aligned (measured: Accelerate `zgemm`, `A^H B` of `689 x 8` matrices, the
+/// two classes differ in the last bits; operands `A` and `B` made no difference). A result that
+/// depends on where the allocator put the matrix would differ from one process to the next, so a
+/// misaligned output is formed in an aligned copy (read in when `beta` is not zero, written back
+/// whole): the bits are those of the aligned class at every address.
+fn platform_complex_product<T: Real>(
+    adjoint_a: bool,
+    a: &ComplexRef<'_, T>,
+    b: &ComplexRef<'_, T>,
+    c: &mut ComplexMut<'_, T>,
+    alpha: Complex<T>,
+    beta: Complex<T>,
+) -> bool {
+    const BOUNDARY: usize = 64;
+    let size = std::mem::size_of::<Complex<T>>();
+    let address = c.values.as_ptr() as usize;
+    if address % BOUNDARY == 0 {
+        return T::complex_platform(adjoint_a, a, b, c, alpha, beta);
+    }
+    let zero = Complex::new(T::ZERO, T::ZERO);
+    let mut scratch = vec![zero; c.values.len() + BOUNDARY / size];
+    let shift = (BOUNDARY - (scratch.as_ptr() as usize) % BOUNDARY) % BOUNDARY / size;
+    let length = c.values.len();
+    let aligned = &mut scratch[shift..shift + length];
+    if beta != zero {
+        aligned.copy_from_slice(c.values);
+    }
+    let done = T::complex_platform(
+        adjoint_a,
+        a,
+        b,
+        &mut ComplexMut {
+            values: aligned,
+            rows: c.rows,
+            columns: c.columns,
+            leading: c.leading,
+        },
+        alpha,
+        beta,
+    );
+    if done {
+        c.values.copy_from_slice(&scratch[shift..shift + length]);
+    }
+    done
 }
 
 /// `op(A) B` of complex matrices held whole, by [`complex_multiply`]: the columns `a_columns` of

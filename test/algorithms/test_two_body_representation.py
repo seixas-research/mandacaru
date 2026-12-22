@@ -142,7 +142,7 @@ class TestTheForceOfAFactorizedModel:
     def h2(**two_body):
         atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.0] * 3)
         atoms.calc = Mandacaru(
-            method="vqe", basis="PAW-LCAO", grid_spacing=0.4, active_space={"orbitals": 2},
+            method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.4, active_space={"orbitals": 2},
             trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
             parallelization={"threads": 1},
             two_body={"method": "cholesky", **two_body} if two_body else None)
@@ -206,7 +206,7 @@ class TestTheForceOfAFactorizedModel:
             atoms = Atoms("H3", positions=[[2.5, 2.5, 1.7], [2.8, 2.5, 2.7], [2.5, 2.7, 3.6]],
                           cell=[5.0] * 3)
             atoms.calc = Mandacaru(
-                method="vqe", basis="PAW-LCAO", grid_spacing=0.4, active_space={"orbitals": 3},
+                method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.4, active_space={"orbitals": 3},
                 trace=False,
                 optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
                 parallelization={"threads": 1},
@@ -231,7 +231,7 @@ class TestTheForceOfAFactorizedModel:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
                       cell=[[3.0, 0, 0], [0, 6.0, 0], [0, 0, 6.0]], pbc=[True, False, False])
         atoms.calc = Mandacaru(
-            method="vqe", basis="PAW-LCAO", grid_spacing=0.25, mapping="jordan_wigner",
+            method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25, mapping="jordan_wigner",
             kpts={"size": (2, 1, 1), "gamma": True}, crystal_orbitals="real-space",
             trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
             parallelization={"threads": 1},

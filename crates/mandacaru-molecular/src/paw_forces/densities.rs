@@ -113,7 +113,7 @@ pub struct PreparedFixedDensity<R: MolecularReal = f64> {
     /// Molecular PAW-LCAO prepared terms (`None` for a PAW-LCAO supercell).
     terms: Option<PreparedTerms<R>>,
     /// PAW-LCAO supercell prepared crystal data (`None` for a molecule).
-    supercell: Option<crate::periodic::paw::PreparedSupercell>,
+    supercell: Option<crate::periodic::paw::PreparedSupercell<R>>,
 }
 
 impl<R: MolecularReal> PreparedFixedDensity<R> {
@@ -160,45 +160,20 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 }
 
-impl MolecularIntegrals {
-    /// Analytic crystal stress per primitive cell at fixed raw-AO densities on a PAW-LCAO
-    /// supercell.
-    pub fn fixed_density_stress(
-        &self,
-        densities: &FixedDensities,
-    ) -> Result<crate::periodic::paw::SupercellStress> {
-        self.fixed_density_stress_prepared(&self.prepare_fixed_density()?, densities)
-    }
-
-    /// [`Self::fixed_density_stress`] with the model- and geometry-dependent part prepared once.
-    pub fn fixed_density_stress_prepared(
-        &self,
-        prepared: &PreparedFixedDensity,
-        densities: &FixedDensities,
-    ) -> Result<crate::periodic::paw::SupercellStress> {
-        let Some(supercell) = prepared.supercell.as_ref() else {
-            return Err(mandacaru_math::Error::Unsupported(
-                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
-            ));
-        };
-        if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
-            return Err(invalid(
-                "a prepared fixed-density stress belongs to another model: prepare it again for this one",
-            ));
-        }
-        crate::periodic::paw::fixed_density_stress_prepared(self, supercell, densities)
-    }
-
+impl<R: MolecularReal + mandacaru_periodic::solver::Solvable> MolecularIntegrals<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The derivative (three per atom, Hartree per Bohr) of the energy-weighted density's own
     /// term of [`Self::fixed_density_gradient`] on a PAW-LCAO supercell, whose engine names no
     /// terms: its zero-density gradient is the ion-ion part, which the difference of the gradient
     /// of `weighted` and the gradient of the zero densities removes.
     pub(crate) fn supercell_weighted_density_gradient(
         &self,
-        weighted: &DMatrix<f64>,
-    ) -> Result<Vec<f64>> {
+        weighted: &DMatrix<R>,
+    ) -> Result<Vec<R>> {
         let m = self.m();
-        let only = |weighted: DMatrix<f64>| FixedDensities {
+        let only = |weighted: DMatrix<R>| FixedDensities {
             one: DMatrix::zeros(m, m),
             weighted,
             frame: DMatrix::zeros(m, 0),
@@ -206,7 +181,7 @@ impl MolecularIntegrals {
             cluster_frame: None,
         };
         let (moved, rest) = if self.has_spin_orbit() {
-            let zero_so = DMatrix::<mandacaru_math::C64>::zeros(2 * m, 2 * m);
+            let zero_so = DMatrix::<num_complex::Complex<R>>::zeros(2 * m, 2 * m);
             (
                 crate::periodic::paw::spinor_fixed_density_gradient(
                     self,
@@ -221,8 +196,8 @@ impl MolecularIntegrals {
             )
         } else {
             (
-                self.fixed_density_gradient(&only(weighted.clone()))?,
-                self.fixed_density_gradient(&only(DMatrix::zeros(m, m)))?,
+                crate::periodic::paw::fixed_density_gradient(self, &only(weighted.clone()))?,
+                crate::periodic::paw::fixed_density_gradient(self, &only(DMatrix::zeros(m, m)))?,
             )
         };
         Ok(moved
@@ -230,14 +205,48 @@ impl MolecularIntegrals {
             .as_slice()
             .iter()
             .zip(rest.total.as_slice())
-            .map(|(moved, rest)| moved - rest)
+            .map(|(moved, rest)| *moved - *rest)
             .collect())
     }
 }
 
 impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// Analytic crystal stress per primitive cell at fixed raw-AO densities on a PAW-LCAO
+    /// supercell.
+    pub fn fixed_density_stress(
+        &self,
+        densities: &FixedDensities<R>,
+    ) -> Result<crate::periodic::paw::SupercellStress> {
+        self.fixed_density_stress_prepared(&self.prepare_fixed_density()?, densities)
+    }
+
+    /// [`Self::fixed_density_stress`] with the model- and geometry-dependent part prepared once.
+    pub fn fixed_density_stress_prepared(
+        &self,
+        prepared: &PreparedFixedDensity<R>,
+        densities: &FixedDensities<R>,
+    ) -> Result<crate::periodic::paw::SupercellStress> {
+        let Some(supercell) = prepared.supercell.as_ref() else {
+            return Err(mandacaru_math::Error::Unsupported(
+                "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
+            ));
+        };
+        if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
+            return Err(invalid(
+                "a prepared fixed-density stress belongs to another model: prepare it again for this one",
+            ));
+        }
+        R::supercell_fixed_density_stress(self, supercell, densities)
+    }
+
     /// What [`Self::fixed_density_gradient_prepared`] takes from the model and the geometry.
     pub fn prepare_fixed_density(&self) -> Result<PreparedFixedDensity<R>> {
+        if self.atomic.is_some() {
+            return Ok(PreparedFixedDensity {
+                terms: None,
+                supercell: None,
+            });
+        }
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
             return Ok(PreparedFixedDensity {
                 terms: None,
@@ -266,6 +275,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         prepared: &PreparedFixedDensity<R>,
         densities: &FixedDensities<R>,
     ) -> Result<Gradient<R>> {
+        if self.atomic.is_some() {
+            return self.atomic_fixed_density_gradient(densities);
+        }
         if let Some(supercell) = prepared.supercell.as_ref() {
             if self.kind() != crate::periodic::paw::HamiltonianKind::PawSupercell {
                 return Err(invalid(
@@ -300,7 +312,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// and the projector overlap term of `weighted`): the gradient is affine in the densities, so
     /// this is the gradient of `weighted` alone less that of the zero densities (the nuclear
     /// repulsion), taken from the two named terms rather than as a difference of two gradients.
-    /// The PAW-LCAO supercell's is the float64 engine's
+    /// The PAW-LCAO supercell's is the supercell engine's
     /// ([`MolecularReal::supercell_weighted_density_gradient`]).
     pub(crate) fn weighted_density_gradient(&self, weighted: &DMatrix<R>) -> Result<Vec<R>> {
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {

@@ -153,24 +153,26 @@ fn a_closed_s_core_reduces_to_the_single_multipole_term() {
 /// The first `extent` points of `r` that hold the core: where the trapezoid charge of `n_c`
 /// reaches `1 - 1e-14` of its total, plus two (the 1s-only path's rule).
 fn extent(r: &[f64], core: &[f64]) -> usize {
-    let cumulative = |upto: usize| -> f64 {
-        (1..upto)
-            .map(|i| {
-                0.5 * (r[i] - r[i - 1])
-                    * 4.
-                    * PI
-                    * (r[i - 1].powi(2) * core[i - 1] + r[i].powi(2) * core[i])
-            })
-            .sum()
-    };
-    let total = cumulative(r.len());
+    // The very expressions of `FrozenCore::from_states_in` (the total as a trapezoid of
+    // `4 pi r^2 n`, each interval as `4 pi (r^2 n + r^2 n)` times the half step): the
+    // `1 - 1e-14` test sits at the rounding of the sum, so another association of the same
+    // terms can land one grid point away (O of pbe-sr: 288 against 289).
+    let four_pi = 4. * PI;
+    let total = r
+        .windows(2)
+        .zip(core.windows(2))
+        .map(|(x, n)| {
+            let (a, b) = (four_pi * x[0] * x[0] * n[0], four_pi * x[1] * x[1] * n[1]);
+            0.5 * (x[1] - x[0]) * (a + b)
+        })
+        .fold(-0., |sum, term| sum + term);
     let mut integrated = 0.;
     for i in 1..r.len() {
         integrated += 0.5
             * (r[i] - r[i - 1])
             * 4.
             * PI
-            * (r[i - 1].powi(2) * core[i - 1] + r[i].powi(2) * core[i]);
+            * (r[i - 1] * r[i - 1] * core[i - 1] + r[i] * r[i] * core[i]);
         if integrated >= (1. - 1e-14) * total {
             return (i + 2).min(r.len());
         }
@@ -507,7 +509,7 @@ fn open_core_succeeds_for_hf_while_missing_core_states_are_refused_and_hse06_sta
     assert_eq!(closed_ops.len(), open_ops.len());
     // Species::from_dataset allows HF (core_refusal is None) while keeping hybrid_core_supported = false.
     let open_species =
-        mandacaru_paw::data::Species::from_dataset(&ctx, &open_data, true, true).unwrap();
+        mandacaru_paw::data::Species::from_dataset(&ctx, &open_data, true).unwrap();
     assert!(open_species.core_refusal.is_none());
     assert!(!open_species.hybrid_core_supported);
     let tables_err = mandacaru_paw::species_tables::SpeciesTables::from_record(
@@ -890,11 +892,17 @@ fn screened_atom_wires_screened_core_valence_exchange_for_multi_shell_cores() {
     };
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let root = PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"));
-    // H (no core), Si (1s2s2p) and Zn (a 3d metal core); the single-shell oxygen core is the
-    // closed 1s term of `the_operator_of_li_to_ne_is_the_closed_1s_term_in_the_raw_basis`.
+    // H (no core), Si (1s2s2p) in both projector bases and Zn (a 3d metal core) in the dual one
+    // (its raw basis is the same wiring again; with it the test ran 24.6 s of its 30 s); the single-shell oxygen core is the closed 1s term of
+    // `the_operator_of_li_to_ne_is_the_closed_1s_term_in_the_raw_basis`.
     for symbol in ["H", "Si", "Zn"] {
         let data = PawDataset::read(&ctx, &root.join(format!("pbe-sr/{symbol}.parquet"))).unwrap();
-        for basis in [Basis::Dual, Basis::Raw] {
+        let bases: &[Basis] = if symbol == "Zn" {
+            &[Basis::Dual]
+        } else {
+            &[Basis::Dual, Basis::Raw]
+        };
+        for &basis in bases {
             let tables = SpeciesTables::from_record(&ctx, &data, basis).unwrap();
             let view = tables.view();
             let projectors = layout(&view);
@@ -1250,7 +1258,7 @@ fn the_species_one_center_terms_are_float64_bitwise_and_float32_formed_in_float3
         };
         let offset = bare.energy - weigh(bare.potential.as_slice()) - ps_xc.energy
             + weigh(ps_xc.potential.as_slice());
-        let wide = Species::from_dataset(&ctx, &ds, false, false).unwrap();
+        let wide = Species::from_dataset(&ctx, &ds, false).unwrap();
         assert_eq!(
             wide.dft_constant.to_bits(),
             (ds.one_center_energy + offset).to_bits(),
@@ -1305,7 +1313,7 @@ fn the_species_one_center_terms_are_float64_bitwise_and_float32_formed_in_float3
             }
         }
         // Float32: the same terms, formed in float32.
-        let narrow = Species::from_dataset_in::<f32>(&ctx, &ds, false, false, None).unwrap();
+        let narrow = Species::from_dataset_in::<f32>(&ctx, &ds, false, None).unwrap();
         assert!(narrow.xc_reference.all_electron.iter().all(|x| rounds(*x)));
         let (mut xc_miss, mut core_miss) = (0f64, 0f64);
         for (a, b) in wide.channels.iter().zip(&narrow.channels) {
@@ -1331,6 +1339,160 @@ fn the_species_one_center_terms_are_float64_bitwise_and_float32_formed_in_float3
             xc_miss < 5e-4 && core_miss < 1e-2 && constant < 1e-3,
             "{set}/{symbol}"
         );
+    }
+}
+
+/// The species' derived terms in the scalar of the calculation (`Species::from_dataset_in`, the
+/// one-center terms `build_in` and the Hartree-Fock channels `hartree_fock_onsite_channels_in`):
+/// float64 is bit for bit the float64 route, and the float32 ones are float32 numbers (widened
+/// where stored) that follow it, in the raw projector basis and in the dual one.
+#[test]
+fn the_one_center_terms_of_a_species_are_formed_in_the_calculations_scalar() {
+    use mandacaru_paw::atom_terms::{
+        build, build_in, hartree_fock_onsite_channels, hartree_fock_onsite_channels_in,
+    };
+    use mandacaru_paw::data::Species;
+    let ctx = Context::new(Some(1), 2 << 30).unwrap();
+    let rounds = |x: f64| f64::from(x as f32) == x;
+    let miss = |p: &DMatrix<f64>, q: &DMatrix<f64>| {
+        let scale = p.iter().fold(0f64, |s, v| s.max(v.abs())).max(1e-12);
+        (p - q).iter().fold(0f64, |s, v| s.max(v.abs())) / scale
+    };
+    for (set, symbol, raw) in [
+        ("lda-sr", "O", true),
+        ("lda-sr", "O", false),
+        ("lda-sr", "Si", true),
+    ] {
+        let ds = dataset::read(&ctx, set, symbol);
+        let wide = Species::from_dataset_in::<f64>(&ctx, &ds, raw, None).unwrap();
+        let narrow = Species::from_dataset_in::<f32>(&ctx, &ds, raw, None).unwrap();
+        let (mut matrices, mut waves, mut core) = (0f64, 0f64, 0f64);
+        // The frozen core is read in the calculation's scalar and is refused where float64
+        // accepts it never: the same support, the same core-valence exchange to its rounding.
+        assert_eq!(
+            wide.frozen_core.is_some(),
+            narrow.frozen_core.is_some(),
+            "{set}/{symbol} raw={raw}: {:?} against {:?}",
+            wide.core_refusal,
+            narrow.core_refusal
+        );
+        if let (Some(a), Some(b)) = (&wide.frozen_core, &narrow.frozen_core) {
+            println!(
+                "{set}/{symbol} raw={raw}: core extent {} against {}",
+                a.extent(),
+                b.extent()
+            );
+        }
+        for (a, b) in wide.channels.iter().zip(&narrow.channels) {
+            core = core.max(miss(&a.core_exchange, &b.core_exchange));
+            for (p, q) in [
+                (&a.coupling, &b.coupling),
+                (&a.overlap, &b.overlap),
+                (&a.reference, &b.reference),
+            ] {
+                // The reference matrix is the file's values rounded once; where that rounding
+                // leaves an eigenvalue below zero (a zero occupation) the negative eigenvalues
+                // are set to zero (`positive_in`), so its entries are then no longer float32
+                // numbers but the matrix is positive to the float64 refusal bound.
+                let positive = nalgebra::SymmetricEigen::new(q.clone())
+                    .eigenvalues
+                    .iter()
+                    .all(|o| *o >= -1e-10);
+                let held =
+                    q.iter().all(|x| rounds(*x)) || (std::ptr::eq(q, &b.reference) && positive);
+                assert!(held, "{set}/{symbol} raw={raw}");
+                if std::ptr::eq(q, &b.reference) {
+                    let lowest = |m: &DMatrix<f64>| {
+                        nalgebra::SymmetricEigen::new(m.clone())
+                            .eigenvalues
+                            .iter()
+                            .fold(f64::MAX, |lo, o| lo.min(*o))
+                    };
+                    let rounded = p.map(|x| f64::from(x as f32));
+                    println!(
+                        "{set}/{symbol} raw={raw}: lowest eigenvalue of the reference: float64 \
+                         {:.3e}, float64 rounded to float32 {:.3e}, float32 species {:.3e}",
+                        lowest(p),
+                        lowest(&rounded),
+                        lowest(q)
+                    );
+                }
+                matrices = matrices.max(miss(p, q));
+            }
+            assert!(b.ae.iter().chain(b.ps.iter()).flatten().all(|x| rounds(*x)));
+            for (p, q) in a.ae.iter().zip(&b.ae).chain(a.ps.iter().zip(&b.ps)) {
+                let scale = p.iter().fold(0f64, |s, v| s.max(v.abs())).max(1e-12);
+                let off = p.iter().zip(q).fold(0f64, |s, (x, y)| s.max((x - y).abs()));
+                waves = waves.max(off / scale);
+            }
+        }
+        // The terms: float64 through `build_in` is `build`, float32 is formed in float32.
+        let reference = build(&ctx, &wide).unwrap();
+        let again = build_in::<f64>(&ctx, &wide).unwrap();
+        assert!(reference
+            .coupling
+            .iter()
+            .zip(again.coupling.iter())
+            .chain(
+                reference
+                    .ks_difference
+                    .iter()
+                    .zip(again.ks_difference.iter())
+            )
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let low = build_in::<f32>(&ctx, &narrow).unwrap();
+        assert!(low
+            .coupling
+            .iter()
+            .chain(low.overlap.iter())
+            .chain(low.ks_difference.iter())
+            .all(|x| x.is_finite()));
+        let widen = |m: &DMatrix<f32>| m.map(f64::from);
+        let coupling = miss(&reference.coupling, &widen(&low.coupling));
+        let overlap = miss(&reference.overlap, &widen(&low.overlap));
+        let multipoles = reference
+            .multipoles
+            .iter()
+            .zip(&low.multipoles)
+            .fold(0f64, |m, (a, b)| m.max(miss(&a.block, &widen(&b.block))));
+        println!(
+            "{set}/{symbol} raw={raw}: float32 species matrices {matrices:.2e}, waves {waves:.2e}, core exchange {core:.2e}, \
+             one-center coupling {coupling:.2e}, overlap {overlap:.2e}, multipoles {multipoles:.2e}"
+        );
+        assert!(matrices < 5e-4 && waves < 5e-4, "{set}/{symbol}");
+        // The smooth waves are Bessel sums with cancelling coefficients, formed in float32 here;
+        // the multipole blocks read their difference to the all-electron waves.
+        assert!(
+            coupling < 2e-3 && overlap < 5e-4 && multipoles < 5e-4,
+            "{set}/{symbol}"
+        );
+        // The Hartree-Fock channels follow the same way.
+        if raw {
+            let a = hartree_fock_onsite_channels(&ctx, &ds).unwrap();
+            let b = hartree_fock_onsite_channels_in::<f64>(&ctx, &ds).unwrap();
+            let c = hartree_fock_onsite_channels_in::<f32>(&ctx, &ds).unwrap();
+            // The channel is a difference of terms as large as the dataset's own coupling:
+            // its error is read against that scale.
+            let scale = wide
+                .channels
+                .iter()
+                .flat_map(|ch| ch.coupling.iter())
+                .fold(0f64, |m, v| m.max(v.abs()));
+            let mut worst = 0f64;
+            for ((x, y), z) in a.iter().zip(&b).zip(&c) {
+                assert!(x
+                    .onsite
+                    .iter()
+                    .zip(y.onsite.iter())
+                    .all(|(p, q)| p.to_bits() == q.to_bits()));
+                let off = (&x.onsite - widen(&z.onsite))
+                    .iter()
+                    .fold(0f64, |m, v| m.max(v.abs()));
+                worst = worst.max(off / scale);
+            }
+            println!("{set}/{symbol}: float32 Hartree-Fock one-center channels {worst:.2e} of the coupling");
+            assert!(worst < 1e-3, "{set}/{symbol}");
+        }
     }
 }
 

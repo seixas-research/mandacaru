@@ -13,15 +13,14 @@
 //!   half of a mesh gives the whole mesh's energy;
 //! * the snapshot: `save` and `load` of a hybrid + U crystal reproduce the energy to the bit,
 //!   and the loader meets the scope of the setup (a reduced mesh loads);
-//! * the refusals that remain: a spinor, and, on a converged crystal, `hubbard_response` and the
-//!   Bethe-Salpeter kernel. The cRPA
-//!   downfolding entry (`Wannier::downfold`) refuses too but is not pinned here: building a
-//!   `Wannier` needs an isolated band group and a localization, far beyond this fixture. The
-//!   force and stress of this crystal are `periodic_hubbard_hybrid_forces_and_stress.rs`.
+//! * the setup: a polarized, a reduced-mesh and a spinor crystal (hybrid + U, since v26.12.9: the
+//!   spinor request that was refused is lifted) are built, and the spinor one at `U = 0` is the
+//!   plain spinor HSE06 to 1e-10 Ha. `hubbard_response` and the Bethe-Salpeter kernel of a
+//!   converged hybrid + U crystal, and the cRPA downfolding entry (`Wannier::downfold`, which
+//!   needs an isolated band group and a localization, far beyond this fixture), are not pinned
+//!   here.
 //!
-//! Needs `MANDACARU_PAW_PATH`. Each slow test is run alone: `MANDACARU_PAW_PATH=... cargo test
-//! --profile release-test -p mandacaru-core --test periodic_hubbard_hybrid -- --ignored --exact
-//! NAME`.
+//! Needs `MANDACARU_PAW_PATH`.
 use crate::periodic_hubbard_hybrid_support;
 
 use periodic_hubbard_hybrid_support::{axial_cuh, context, skew_cuh, Cell, Mesh, CU_D};
@@ -57,4 +56,27 @@ fn the_setup_takes_a_polarized_reduced_or_spinor_cell() {
     cell.library = "pbe-fr";
     cell.spinor = true;
     assert!(setup_of(&cell).unwrap().spinor);
+}
+
+/// `U = 0` on a spinor screened hybrid is the plain spinor HSE06: the +U operator and energy
+/// vanish, so the two SCF runs follow the same iterations.
+#[test]
+fn a_spinor_hybrid_with_zero_u_is_the_plain_spinor_hse06() {
+    let ctx = context();
+    let mut cell = skew_cuh(Mesh::Gamma);
+    cell.library = "pbe-fr";
+    cell.spinor = true;
+    cell.grid = [12, 12, 12];
+    let options = periodic_hubbard_hybrid_support::tight();
+    let (_, plain) = periodic_hubbard_hybrid_support::build(&ctx, &cell, None);
+    let plain = periodic_hubbard_hybrid_support::solve(&plain, &options);
+    let zero = r#"{"Cu": {"l": "d", "U": 0.0, "J": 0.0}}"#;
+    let (_, crystal) = periodic_hubbard_hybrid_support::build(&ctx, &cell, Some(zero));
+    assert!(crystal.hubbard.is_some());
+    let with_u = periodic_hubbard_hybrid_support::solve(&crystal, &options);
+    let gap = (with_u.free_energy - plain.free_energy).abs();
+    assert!(
+        gap < 1e-10,
+        "U = 0 moved the spinor hybrid energy by {gap:e} Ha"
+    );
 }

@@ -34,9 +34,10 @@ use self::{
     screened::{correction, Rest},
 };
 use super::setup::Wannier;
-use crate::{invalid, response, screening::transitions::Remainders};
-use mandacaru_math::{Error, Result, C64};
+use crate::{invalid, real::PeriodicReal, response, screening::transitions::Remainders};
+use mandacaru_math::{running_sum, Error, Result};
 use nalgebra::Vector3;
+use num_complex::Complex;
 
 /// How the interaction is screened.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,8 +104,8 @@ pub struct Request {
 /// How many rms radii past its outermost centers a fragment's charge is taken to reach.
 pub const FRAGMENT_REACH: f64 = 1.5;
 
-pub struct Downfolded {
-    pub problem: Problem,
+pub struct Downfolded<R: PeriodicReal = f64> {
+    pub problem: Problem<R>,
     /// Notes the caller should show (a fragment reaching past the interaction's truncation).
     pub warnings: Vec<String>,
     /// Truncation radius of the interaction (Bohr).
@@ -112,17 +113,36 @@ pub struct Downfolded {
     /// Per spin channel, `<w_p|S|w_q>` of the fragment from the grid overlap and the overlap
     /// correction, and the zeroth Fourier component of its pair densities: both the identity (in
     /// the isolated box, up to the tail of a function beyond its Wigner-Seitz cell).
-    pub norms: Vec<(Matrix, Matrix)>,
+    pub norms: Vec<(Matrix<R>, Matrix<R>)>,
     /// Which mesh vectors the screening computed and why the space group was not used where it
     /// was not; `None` for a bare interaction.
     pub q_reduction: Option<QReduction>,
 }
 
+impl<R: PeriodicReal> Downfolded<R> {
+    /// The downfolded problem widened exactly to float64, which is what the interface hands over
+    /// (a float32 run's values are float32 numbers; nothing is recomputed).
+    pub fn reported(&self) -> Downfolded<f64> {
+        let widen = |m: &Matrix<R>| m.map(|z| Complex::new(z.re.report(), z.im.report()));
+        Downfolded {
+            problem: self.problem.reported(),
+            warnings: self.warnings.clone(),
+            radius: self.radius,
+            norms: self
+                .norms
+                .iter()
+                .map(|(a, b)| (widen(a), widen(b)))
+                .collect(),
+            q_reduction: self.q_reduction.clone(),
+        }
+    }
+}
+
 /// The static polarizability at one mesh point.
-pub struct Response {
+pub struct Response<R: PeriodicReal = f64> {
     /// `chi_{GG'}(q)` (Bohr^-3 Hartree^-1) on the vectors `vectors = q + G`.
-    pub chi: Matrix,
-    pub vectors: Vec<[f64; 3]>,
+    pub chi: Matrix<R>,
+    pub vectors: Vec<[R; 3]>,
     /// Integer cell coordinates of `G`.
     pub g: Vec<[i64; 3]>,
 }
@@ -131,7 +151,7 @@ pub struct Response {
 /// double counting `h^KS - V^dc` carry the exact exchange, which no gate has validated
 /// ([`Use::Wannier`](mandacaru_models::hubbard_request::Use::Wannier)). The request is the
 /// table's presence, whatever its `U`.
-fn require_scope(crystal: &crate::Crystal) -> Result<()> {
+fn require_scope<R: PeriodicReal>(crystal: &crate::Crystal<R>) -> Result<()> {
     if crystal.hubbard.is_none() {
         return Ok(());
     }
@@ -142,7 +162,10 @@ fn require_scope(crystal: &crate::Crystal) -> Result<()> {
     )
 }
 
-impl Wannier {
+impl<R: PeriodicReal> Wannier<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The static Kohn-Sham polarizability of the mesh point `q` (integer mesh coordinates): full
     /// RPA, or with `Screening::Crpa` without the transitions inside the Bloch subspace of the
     /// functions `targets`. An audit seam over the screening's building block; the screened
@@ -155,7 +178,7 @@ impl Wannier {
         cutoff: Option<f64>,
         bands: Option<usize>,
         workers: Option<usize>,
-    ) -> Result<Response> {
+    ) -> Result<Response<R>> {
         let crystal = &*self.crystal;
         require_scope(crystal)?;
         let setup = response::setup::Setup::new(crystal)?;
@@ -184,7 +207,12 @@ impl Wannier {
     /// `rho_ab(Q = 0)` of every pair of the first `bands` Kohn-Sham states of mesh point `k` in
     /// spin channel `spin`, with the PAW augmentation: `<a|S|b>`, the identity for orthonormal
     /// states. An audit seam of the transition densities.
-    pub fn transition_norms(&self, spin: usize, k: usize, bands: Option<usize>) -> Result<Matrix> {
+    pub fn transition_norms(
+        &self,
+        spin: usize,
+        k: usize,
+        bands: Option<usize>,
+    ) -> Result<Matrix<R>> {
         let crystal = &*self.crystal;
         if spin >= self.channels.len() || k >= self.channels[spin].frames.len() {
             return Err(invalid("a spin channel or mesh point that does not exist"));
@@ -207,8 +235,11 @@ impl Wannier {
     }
 }
 
-impl Wannier {
-    pub fn downfold(&self, request: &Request) -> Result<Downfolded> {
+impl<R: PeriodicReal> Wannier<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
+    pub fn downfold(&self, request: &Request) -> Result<Downfolded<R>> {
         if request.screening.is_none() && (request.cutoff.is_some() || request.bands.is_some()) {
             return Err(invalid(
                 "screening_cutoff and screening_bands need a screening ('crpa' or 'rpa')",
@@ -268,10 +299,16 @@ impl Wannier {
         // The pair densities on the supercell (the screening and the sum rules read these) and,
         // for the isolated box, the fragment alone in the doubled box (the bare integrals).
         let mut pairs = Vec::with_capacity(spins);
-        let mut alone: Vec<Pairs> = vec![];
+        let mut alone: Vec<Pairs<R>> = vec![];
         let mut doubled: Option<Cell> = None;
         for channel in &self.channels {
-            let functions = supercell_functions(crystal, channel, &cell, &ids)?;
+            let functions = supercell_functions(
+                crystal,
+                &channel.frames,
+                &channel.localized.gauge,
+                &cell,
+                &ids,
+            )?;
             pairs.push(Pairs::new(crystal, &setup, &cell, &functions, &located)?);
             if isolated {
                 let (big, padded, identity) = padded_fragment(
@@ -287,7 +324,7 @@ impl Wannier {
                 doubled = Some(big);
             }
         }
-        let (box_cell, box_pairs): (&Cell, &Vec<Pairs>) = match &doubled {
+        let (box_cell, box_pairs): (&Cell, &Vec<Pairs<R>>) = match &doubled {
             Some(big) => (big, &alone),
             None => (&cell, &pairs),
         };
@@ -346,7 +383,7 @@ impl Wannier {
         }
         let n = modes.len();
         let size = self.size;
-        let block = |table: &[C64], a: &(usize, [i64; 3]), b: &(usize, [i64; 3])| {
+        let block = |table: &[Complex<R>], a: &(usize, [i64; 3]), b: &(usize, [i64; 3])| {
             let t: [usize; 3] =
                 std::array::from_fn(|i| (b.1[i] - a.1[i]).rem_euclid(size[i] as i64) as usize);
             let r = (t[0] * size[1] + t[1]) * size[2] + t[2];
@@ -362,7 +399,7 @@ impl Wannier {
             let rho = Matrix::from_fn(n, n, |i, j| {
                 block(channel.density_bvk.as_slice(), &modes[i], &modes[j])
             });
-            kohn_sham.push((&h + h.adjoint()) * C64::new(0.5, 0.));
+            kohn_sham.push((&h + h.adjoint()) * Complex::new(R::constant(0.5), R::ZERO));
             gamma.push(rho.transpose());
         }
         let problem = assemble(
@@ -376,7 +413,7 @@ impl Wannier {
         )?;
         let mut warnings = vec![];
         for channel in &self.channels {
-            let extent = fragment_extent(self, channel, &modes);
+            let extent = fragment_extent(self, channel, &modes).report();
             if extent > radius {
                 warnings.push(format!(
                     "the fragment spans about {:.2} A ({FRAGMENT_REACH} rms radii past its outer \
@@ -398,12 +435,19 @@ impl Wannier {
     }
 }
 
-impl Wannier {
+impl<R: PeriodicReal> Wannier<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The Coulomb integrals `(pq|rs)` (chemists', Hartree, `[((p*n+q)*n+r)*n+s]`) of the smooth
     /// pseudo pair densities of the fragment `modes` in spin channel `spin` alone: the grid part
     /// of the bare interaction, without the compensation charges, the self-energy tails and the
     /// one-center remainders. An audit seam: the full integrals are [`Wannier::downfold`]'s.
-    pub fn grid_integrals(&self, spin: usize, modes: &[(usize, [i64; 3])]) -> Result<Vec<C64>> {
+    pub fn grid_integrals(
+        &self,
+        spin: usize,
+        modes: &[(usize, [i64; 3])],
+    ) -> Result<Vec<Complex<R>>> {
         let crystal = &*self.crystal;
         let channel = self
             .channels
@@ -424,7 +468,13 @@ impl Wannier {
             })
             .collect::<Result<_>>()?;
         let cell = Cell::of(crystal, self.size)?;
-        let functions = supercell_functions(crystal, channel, &cell, &ids)?;
+        let functions = supercell_functions(
+            crystal,
+            &channel.frames,
+            &channel.localized.gauge,
+            &cell,
+            &ids,
+        )?;
         let pairs = Pairs::new(crystal, &setup, &cell, &functions, &located)?;
         Ok(bare_integrals(
             &crystal.context,
@@ -440,41 +490,58 @@ impl Wannier {
 }
 
 /// The mean of the fragment's function centers (Bohr), the first spin channel's.
-fn fragment_center(wannier: &Wannier, modes: &[(usize, [i64; 3])]) -> [f64; 3] {
-    let lattice = super::sampling::lattice(&wannier.crystal.grid);
+fn fragment_center<R: PeriodicReal>(wannier: &Wannier<R>, modes: &[(usize, [i64; 3])]) -> [R; 3] {
+    let lattice = super::sampling::lattice(&wannier.crystal.grid).map(R::constant);
     let centers = wannier.channels[0].localized.spread.centers.as_slice();
-    let mut sum = Vector3::zeros();
+    let mut sum = Vector3::<R>::zeros();
     for (n, r) in modes {
         sum += Vector3::from(centers[*n])
-            + lattice * Vector3::new(r[0] as f64, r[1] as f64, r[2] as f64);
+            + lattice
+                * Vector3::new(
+                    R::constant(r[0] as f64),
+                    R::constant(r[1] as f64),
+                    R::constant(r[2] as f64),
+                );
     }
-    (sum / modes.len() as f64).into()
+    (sum / R::constant(modes.len() as f64)).into()
 }
 
 /// The fragment's diameter (Bohr): the largest distance between two of its functions' centers
 /// plus [`FRAGMENT_REACH`] root-mean-square radii of each.
-fn fragment_extent(
-    wannier: &Wannier,
-    channel: &super::model::Channel,
+fn fragment_extent<R: PeriodicReal>(
+    wannier: &Wannier<R>,
+    channel: &super::model::Channel<R>,
     modes: &[(usize, [i64; 3])],
-) -> f64 {
-    let lattice = super::sampling::lattice(&wannier.crystal.grid);
+) -> R {
+    let lattice = super::sampling::lattice(&wannier.crystal.grid).map(R::constant);
     let spread = &channel.localized.spread;
     let point = |(n, r): &(usize, [i64; 3])| {
         Vector3::from(spread.centers.as_slice()[*n])
-            + lattice * Vector3::new(r[0] as f64, r[1] as f64, r[2] as f64)
+            + lattice
+                * Vector3::new(
+                    R::constant(r[0] as f64),
+                    R::constant(r[1] as f64),
+                    R::constant(r[2] as f64),
+                )
     };
     let radius = |n: usize| {
         let c = spread.centers.as_slice()[n];
-        (spread.second_moments.as_slice()[n] - c.iter().map(|v| v * v).sum::<f64>())
-            .max(0.)
-            .sqrt()
+        let variance = spread.second_moments.as_slice()[n] - running_sum(c.iter().map(|v| *v * *v));
+        (if variance > R::ZERO {
+            variance
+        } else {
+            R::ZERO
+        })
+        .root()
     };
-    let mut extent = 0f64;
+    let reach = R::constant(FRAGMENT_REACH);
+    let mut extent = R::ZERO;
     for a in modes {
         for b in modes {
-            extent = extent
-                .max((point(a) - point(b)).norm() + FRAGMENT_REACH * (radius(a.0) + radius(b.0)));
+            let candidate = (point(a) - point(b)).norm() + reach * (radius(a.0) + radius(b.0));
+            if candidate > extent {
+                extent = candidate;
+            }
         }
     }
     extent

@@ -6,10 +6,28 @@ use std::f64::consts::PI;
 
 /// Composite trapezoid on a strictly increasing radial mesh.
 pub fn integrate(r: &[f64], values: &[f64]) -> Result<f64> {
-    validate(r, values)?;
+    integrate_in::<f64>(r, values)
+}
+
+/// [`integrate`] on a mesh and values in the scalar `R`; at `f64` it is `integrate`, operation
+/// for operation.
+pub fn integrate_in<R: crate::Real + std::iter::Sum>(r: &[R], values: &[R]) -> Result<R> {
+    if r.len() < 4
+        || values.len() != r.len()
+        || r[0] < R::ZERO
+        || r.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Err(invalid(
+            "radial arrays need at least four increasing nonnegative radii and matching values",
+        ));
+    }
+    if r.iter().chain(values).any(|v| !v.is_finite_value()) {
+        return Err(invalid("radial mesh and values must be finite"));
+    }
+    let half = R::constant(0.5);
     Ok(r.windows(2)
         .zip(values.windows(2))
-        .map(|(r, v)| 0.5 * (r[1] - r[0]) * (v[0] + v[1]))
+        .map(|(r, v)| half * (r[1] - r[0]) * (v[0] + v[1]))
         .sum())
 }
 pub fn validate(r: &[f64], values: &[f64]) -> Result<()> {

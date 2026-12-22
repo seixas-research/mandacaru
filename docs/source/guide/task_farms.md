@@ -195,7 +195,8 @@ mandacaru farm scan.toml --workers 4 --out scan.farm
 Each point has its folder `scan.farm/0003-distance_2/`, named by the scanned quantity
 (`distance` or `scale`) and its value, with the files above and its `geometry.json`. The
 gather also writes `scan.csv`, one table in scan order. This is the scan above (H2, RHF,
-PAW-LCAO, grid spacing 0.35), energies in eV with all their digits:
+PAW-LCAO with `"size": "SZ"` (the default size is DZP, so these energies are those of
+a manifest that names `SZ`), grid spacing 0.35), energies in eV with all their digits:
 
 ```text
 index,distance,energy_ev,converged,status,exit_code,run_log
@@ -218,7 +219,7 @@ and the sign of the displacement, its `step`, the same outcome columns as `scan.
 force on every atom at that geometry, `force_<atom>_<axis>`, in eV/angstrom with all their
 digits (blank for a run that failed or left no result; the row keeps its exit code).
 `summary.json` also holds each task's `forces_ev_per_angstrom` (`null` for a run without
-forces). This is the silicon scan above (two atoms, 12 tasks); the first two rows, the plus
+forces). This is the silicon scan above (two atoms, 12 tasks, run with `"size": "SZ"`); the first two rows, the plus
 and the minus displacement of atom 0 along x, are restoring forces on the displaced atom:
 
 ```text

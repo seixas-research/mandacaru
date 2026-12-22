@@ -15,84 +15,88 @@ use super::extended::{extended_densities, model_block_doubles};
 use super::forms::{cross_forms, exchange_forms, model_forms, pair_forms, Form, FormSet};
 use super::kernels::{fock_response, Factors};
 use super::{eigenframe_residual, require_resolved_cut};
+use crate::real::MolecularReal;
 use crate::{
     cholesky_force::truncation_response_with, cholesky_force::Truncation,
-    double_factorized::DoubleFactorized, frame::DEGENERACY_TOLERANCE, integrals::Eri, invalid,
+    double_factorized::DoubleFactorized, frame::degeneracy_tolerance, integrals::Eri, invalid,
     local_correlation::Selection as LocalSelection,
 };
 use mandacaru_math::{Context, Result};
 use nalgebra::{DMatrix, DVector};
 
-fn sym(x: &DMatrix<f64>) -> DMatrix<f64> {
-    (x + x.transpose()) * 0.5
+fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
+    (x + x.transpose()) * R::constant(0.5)
 }
 
 /// `4 sum_{r, k < o} Y_rk M_rk` as a matrix of the coefficients of `Y`: the response of a Fock
 /// contraction to the change of the Hartree-Fock density, `M = (J - K/2)(L)`.
-pub(super) fn add_density_response(
-    g: &mut DMatrix<f64>,
+pub(super) fn add_density_response<R: MolecularReal>(
+    g: &mut DMatrix<R>,
     o: usize,
-    m_fock: &DMatrix<f64>,
-    scale: f64,
+    m_fock: &DMatrix<R>,
+    scale: R,
 ) {
     for r in 0..g.nrows() {
         for k in 0..o {
-            g[(r, k)] += 4. * scale * m_fock[(r, k)];
+            g[(r, k)] += R::constant(4.) * scale * m_fock[(r, k)];
         }
     }
 }
 
 /// The rotation of an MP2 active space: the full rotation of the canonical orbitals to the model
 /// orbitals, the natural occupations and the correlation energy of the selector.
-pub struct Rotation<'a> {
-    pub matrix: &'a DMatrix<f64>,
-    pub occupations: &'a [f64],
-    pub correlation: f64,
+pub struct Rotation<'a, R: MolecularReal = f64> {
+    pub matrix: &'a DMatrix<R>,
+    pub occupations: &'a [R],
+    pub correlation: R,
 }
 
 /// What the closed-shell relaxation reads, all in the orthonormal basis.
-pub struct ClosedShell<'a> {
-    pub eri: &'a Eri,
+pub struct ClosedShell<'a, R: MolecularReal = f64> {
+    pub eri: &'a Eri<R>,
     /// The one-body operator `h`.
-    pub one: &'a DMatrix<f64>,
-    pub nuclear: f64,
+    pub one: &'a DMatrix<R>,
+    pub nuclear: R,
     /// The canonical orbitals (`m x m`, columns) and their energies; the lowest `occupied` are
     /// doubly occupied.
-    pub orbitals: &'a DMatrix<f64>,
-    pub energies: &'a [f64],
+    pub orbitals: &'a DMatrix<R>,
+    pub energies: &'a [R],
     pub occupied: usize,
     pub frozen: &'a [usize],
     pub active: &'a [usize],
-    pub rotation: Option<Rotation<'a>>,
+    pub rotation: Option<Rotation<'a, R>>,
     /// The active spin-summed `gamma` (`na x na`) and `Gamma` (`na^4`).
-    pub active_one: &'a [f64],
-    pub active_two: &'a [f64],
+    pub active_one: &'a [R],
+    pub active_two: &'a [R],
     /// The occupied-virtual pair count above which the CPHF Hessian is not stored.
     pub matrix_free_above: usize,
 }
 
 /// The relaxed densities in the canonical frame.
-pub struct ClosedShellDensities {
+pub struct ClosedShellDensities<R: MolecularReal = f64> {
     /// `gamma^A` with the orbital response, not symmetrized.
-    pub gamma: DMatrix<f64>,
+    pub gamma: DMatrix<R>,
     /// The coefficients of `S^(x)` in the canonical frame.
-    pub sigma: DMatrix<f64>,
+    pub sigma: DMatrix<R>,
     /// `G_pq - G_qp` on the pairs of exactly degenerate clusters (zero elsewhere).
-    pub cluster: DMatrix<f64>,
+    pub cluster: DMatrix<R>,
     /// The two-body density as Coulomb forms over the canonical orbitals.
-    pub forms: Vec<Form>,
-    pub energy: f64,
-    pub stationarity: f64,
-    pub cphf_residual: f64,
+    pub forms: Vec<Form<R>>,
+    pub energy: R,
+    pub stationarity: R,
+    pub cphf_residual: R,
     /// What the truncated double factorization adds to the derivative of the dense Cholesky
     /// model (`relax_truncated`); `None` for the dense two-body tensor.
-    pub truncation: Option<Truncation>,
-    pub(super) boys_pulay: Option<DMatrix<f64>>,
-    pub(super) boys_gradient: Option<Vec<f64>>,
-    pub(super) kohn_sham_gradient: Option<Vec<f64>>,
+    pub truncation: Option<Truncation<R>>,
+    pub(super) boys_pulay: Option<DMatrix<R>>,
+    pub(super) boys_gradient: Option<Vec<R>>,
+    pub(super) kohn_sham_gradient: Option<Vec<R>>,
 }
 
-pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensities> {
+pub fn relax<R: MolecularReal>(
+    ctx: &Context,
+    input: &ClosedShell<'_, R>,
+) -> Result<ClosedShellDensities<R>> {
     relax_truncated(ctx, input, None, None)
 }
 
@@ -101,70 +105,66 @@ pub fn relax(ctx: &Context, input: &ClosedShell<'_>) -> Result<ClosedShellDensit
 /// ([`truncation_response`]), and the pivot-side pieces of the truncated derivative are returned
 /// in [`ClosedShellDensities::truncation`] for the contraction with the grid. A `selection` made
 /// by the local correlation uses the coupled DLPNO-MP2 amplitude Lagrangian.
-pub fn relax_truncated(
+pub fn relax_truncated<R: MolecularReal>(
     ctx: &Context,
-    input: &ClosedShell<'_>,
-    truncated: Option<&DoubleFactorized>,
-    selection: Option<(&crate::MolecularIntegrals, &LocalSelection)>,
-) -> Result<ClosedShellDensities> {
+    input: &ClosedShell<'_, R>,
+    truncated: Option<&DoubleFactorized<R>>,
+    selection: Option<(&crate::MolecularIntegrals<R>, &LocalSelection)>,
+) -> Result<ClosedShellDensities<R>> {
     relax_inner(ctx, input, truncated, selection, None, None, None)
 }
 
-pub(super) fn relax_with_ks_and_columns(
+pub(super) fn relax_with_ks_and_columns<R: MolecularReal>(
     ctx: &Context,
-    input: &ClosedShell<'_>,
-    truncated: Option<&DoubleFactorized>,
-    selection: Option<(&crate::MolecularIntegrals, &LocalSelection)>,
-    ks: Option<(&crate::MolecularIntegrals, &crate::MeanField)>,
-    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
-    precomputed: Option<(Truncation, DMatrix<f64>)>,
-) -> Result<ClosedShellDensities> {
+    input: &ClosedShell<'_, R>,
+    truncated: Option<&DoubleFactorized<R>>,
+    selection: Option<(&crate::MolecularIntegrals<R>, &LocalSelection)>,
+    ks: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
+    precomputed: Option<(Truncation<R>, DMatrix<R>)>,
+) -> Result<ClosedShellDensities<R>> {
     relax_inner(ctx, input, truncated, selection, ks, columns, precomputed)
 }
 
-enum Reference<'a> {
+enum Reference<'a, R: MolecularReal> {
     HartreeFock {
-        eri: &'a Eri,
-        c: &'a DMatrix<f64>,
+        eri: &'a Eri<R>,
+        c: &'a DMatrix<R>,
         o: usize,
-        energies: &'a [f64],
+        energies: &'a [R],
     },
     KohnSham {
-        c: &'a DMatrix<f64>,
+        c: &'a DMatrix<R>,
         o: usize,
         v: usize,
-        ground: Box<crate::excitations::gradient::Ground<'a>>,
-        singlet: Box<crate::excitations::Response<'a>>,
-        map: DMatrix<f64>,
+        ground: Box<crate::excitations::gradient::Ground<'a, R>>,
+        singlet: Box<crate::excitations::Response<'a, R>>,
+        map: DMatrix<R>,
     },
 }
 
-impl Reference<'_> {
-    fn fock_matrix(&self, h: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+impl<R: MolecularReal> Reference<'_, R> {
+    fn fock_matrix(&self, h: &DMatrix<R>) -> Result<DMatrix<R>> {
         match self {
             Self::HartreeFock { eri, c, o, .. } => {
                 let m = c.ncols();
                 let co = c.columns(0, *o).into_owned();
                 let occupied_density = &co * co.transpose();
                 let (jk_j, jk_k) = crate::scf::real_jk(eri, m, &occupied_density);
-                Ok(h + c.tr_mul(&(jk_j * 2. - jk_k)) * *c)
+                Ok(h + c.tr_mul(&(jk_j * R::constant(2.) - jk_k)) * *c)
             }
             Self::KohnSham { c, ground, .. } => Ok(c.tr_mul(&ground.focks()?[0]) * *c),
         }
     }
 
-    fn fock_response(&self, x: &DMatrix<f64>) -> Result<DMatrix<f64>> {
+    fn fock_response(&self, x: &DMatrix<R>) -> Result<DMatrix<R>> {
         match self {
             Self::HartreeFock { eri, c, .. } => Ok(fock_response(eri, c, x)),
-            Self::KohnSham { ground, .. } => Ok(&ground.fock1([x, x])?.0[0] * 0.5),
+            Self::KohnSham { ground, .. } => Ok(&ground.fock1([x, x])?.0[0] * R::constant(0.5)),
         }
     }
 
-    fn solve_cphf(
-        &self,
-        rhs: &DVector<f64>,
-        matrix_free_above: usize,
-    ) -> Result<(DVector<f64>, f64)> {
+    fn solve_cphf(&self, rhs: &DVector<R>, matrix_free_above: usize) -> Result<(DVector<R>, R)> {
         match self {
             Self::HartreeFock {
                 eri,
@@ -206,38 +206,43 @@ impl Reference<'_> {
 
     fn finish_explicit(
         &self,
-        gamma_a: &mut DMatrix<f64>,
-        lambda: &DMatrix<f64>,
-        set: &mut FormSet,
-    ) -> Result<Option<Vec<f64>>> {
+        gamma_a: &mut DMatrix<R>,
+        lambda: &DMatrix<R>,
+        set: &mut FormSet<R>,
+    ) -> Result<Option<Vec<R>>> {
         let l = sym(lambda);
         match self {
             Self::HartreeFock { c, o, .. } => {
                 let m = c.ncols();
                 *gamma_a += lambda;
-                let doubly_occupied =
-                    DMatrix::from_fn(m, m, |p, q| if p == q && p < *o { 2. } else { 0. });
-                cross_forms(set, &l, &doubly_occupied, 1.);
-                exchange_forms(set, &l, &DMatrix::identity(m, *o), -1.)?;
+                let doubly_occupied = DMatrix::from_fn(m, m, |p, q| {
+                    if p == q && p < *o {
+                        R::constant(2.)
+                    } else {
+                        R::constant(0.)
+                    }
+                });
+                cross_forms(set, &l, &doubly_occupied, R::constant(1.));
+                exchange_forms(set, &l, &DMatrix::identity(m, *o), -R::constant(1.))?;
                 Ok(None)
             }
             Self::KohnSham { ground, .. } => {
-                let half = &l * 0.5;
+                let half = &l * R::constant(0.5);
                 Ok(Some(ground.ks_orbital_gradient([&half, &half])?))
             }
         }
     }
 }
 
-fn relax_inner(
+fn relax_inner<R: MolecularReal>(
     ctx: &Context,
-    input: &ClosedShell<'_>,
-    truncated: Option<&DoubleFactorized>,
-    selection: Option<(&crate::MolecularIntegrals, &LocalSelection)>,
-    ks: Option<(&crate::MolecularIntegrals, &crate::MeanField)>,
-    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns>,
-    precomputed: Option<(Truncation, DMatrix<f64>)>,
-) -> Result<ClosedShellDensities> {
+    input: &ClosedShell<'_, R>,
+    truncated: Option<&DoubleFactorized<R>>,
+    selection: Option<(&crate::MolecularIntegrals<R>, &LocalSelection)>,
+    ks: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
+    columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
+    precomputed: Option<(Truncation<R>, DMatrix<R>)>,
+) -> Result<ClosedShellDensities<R>> {
     let eri = input.eri;
     let m = eri.m();
     let o = input.occupied;
@@ -253,7 +258,7 @@ fn relax_inner(
     let r_full = match &input.rotation {
         Some(rotation) => rotation.matrix,
         None => {
-            identity = DMatrix::<f64>::identity(m, m);
+            identity = DMatrix::<R>::identity(m, m);
             &identity
         }
     };
@@ -291,13 +296,13 @@ fn relax_inner(
     // orbitals `c rt` against the canonical ones are needed (`m t^3`).
     let ct = c * &rt;
     let block = factors.model_block(c, &ct);
-    let mut f_t = DMatrix::<f64>::zeros(m, t);
+    let mut f_t = DMatrix::<R>::zeros(m, t);
     for a in 0..t {
         for b in 0..t {
             for k in 0..t {
                 for d in 0..t {
                     let density = two_t[((a * t + b) * t + k) * t + d];
-                    if density == 0. {
+                    if density == R::constant(0.) {
                         continue;
                     }
                     for r in 0..m {
@@ -328,9 +333,9 @@ fn relax_inner(
                     f_t[(r, frozen + a)] += delta[(r, a)];
                 }
             }
-            (Some(response), None, 0.)
+            (Some(response), None, R::constant(0.))
         }
-        (None, None) => (None, None, 0.),
+        (None, None) => (None, None, R::constant(0.)),
     };
     let mut fock = &h * &gamma_a + &f_t * rt.transpose();
     if let Some(extra) = extra_fock {
@@ -338,9 +343,9 @@ fn relax_inner(
     }
     let energy = input.nuclear
         + h.component_mul(&gamma_a).sum()
-        + 0.5 * rt.component_mul(&f_t).sum()
+        + R::constant(0.5) * rt.component_mul(&f_t).sum()
         + extra_energy;
-    let mut set = FormSet::new();
+    let mut set = FormSet::<R>::new();
     model_forms(&mut set, &two_t, t, &rt)?;
     drop(two_t);
     // The reference Fock matrix of the reference: h + 2J - K (HF) or F_KS (KS).
@@ -385,19 +390,19 @@ fn relax_inner(
     let fock_hf = ref_ops.fock_matrix(&h)?;
     let stationarity = (0..o)
         .flat_map(|i| (o..m).map(move |a| (i, a)))
-        .fold(0f64, |w, (i, a)| w.max(fock_hf[(a, i)].abs()));
-    if stationarity > 1e-6 {
+        .fold(R::ZERO, |w, (i, a)| w.larger(fock_hf[(a, i)].mag()));
+    if stationarity > super::floor::<R>(1e-6) {
         return Err(invalid(format!(
             "the reference is not stationary: its occupied-virtual Fock elements reach {stationarity:.2e}, above the \
              1e-6 the CPHF response assumes"
         )));
     }
-    let mut g = &fock * 2.;
+    let mut g = &fock * R::constant(2.);
     // Lambda: the coefficients of the fixed-orbital Fock matrix f^(x); sigma: of S^(x) in frame A.
-    let mut lambda = DMatrix::<f64>::zeros(m, m);
+    let mut lambda = DMatrix::<R>::zeros(m, m);
     let mut boys_pulay = None;
     let mut boys_gradient = None;
-    let mut sigma = DMatrix::<f64>::zeros(m, m);
+    let mut sigma = DMatrix::<R>::zeros(m, m);
     if let Some(rotation) = &input.rotation {
         let n = rotation.occupations;
         let r_full = rotation.matrix;
@@ -411,8 +416,8 @@ fn relax_inner(
             let rb = DMatrix::from_fn(k, k, |i, j| r_full[(block[i], block[j])]);
             let y = DMatrix::from_fn(k, k, |a, b| {
                 let (na, nb) = (n[block[a]], n[block[b]]);
-                if a == b || (nb - na).abs() < DEGENERACY_TOLERANCE {
-                    0.
+                if a == b || (nb - na).mag() < degeneracy_tolerance::<R>() {
+                    R::constant(0.)
                 } else {
                     q_phi[(block[a], block[b])] / (nb - na)
                 }
@@ -420,15 +425,15 @@ fn relax_inner(
             &rb * y * rb.transpose()
         };
         let bar_vv = adjoint(&virtuals);
-        let in_selector_frame = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
+        let in_selector_frame = |density: &DMatrix<R>, block: &[usize], offset: usize| {
             let k = block.len();
             let rb = DMatrix::from_fn(k, k, |i, j| r_full[(block[i], block[j])]);
             let local =
                 DMatrix::from_fn(k, k, |i, j| density[(block[i] - offset, block[j] - offset)]);
             rb.transpose() * local * rb
         };
-        let off_diagonal = |density: &DMatrix<f64>, block: &[usize], offset: usize| {
-            let labels: Vec<f64> = block.iter().map(|&p| n[p]).collect();
+        let off_diagonal = |density: &DMatrix<R>, block: &[usize], offset: usize| {
+            let labels: Vec<R> = block.iter().map(|&p| n[p]).collect();
             eigenframe_residual(&in_selector_frame(density, block, offset), &labels)
         };
         if let Some((integrals, local_sel)) = selection {
@@ -443,15 +448,15 @@ fn relax_inner(
             .0;
             super::require_resolved_pno(state.pno_gap)?;
             let residual = off_diagonal(&state.virtual_density, &virtuals, o);
-            if residual > 1e-11 {
+            if residual > super::floor::<R>(1e-11) {
                 return Err(invalid(format!(
                     "the natural orbitals of the active space do not diagonalize its DLPNO-MP2 \
                      density (off-diagonal {residual:.2e}): the eigenvector response needs exact \
                      eigenvectors"
                 )));
             }
-            if (state.correlation_energy - rotation.correlation).abs()
-                > 1e-9 * rotation.correlation.abs().max(1e-3)
+            if (state.correlation_energy - rotation.correlation).mag()
+                > super::floor::<R>(1e-9) * rotation.correlation.mag().larger(R::constant(1e-3))
             {
                 return Err(invalid(format!(
                     "the rebuilt DLPNO-MP2 correlation energy {:.12e} does not match the \
@@ -459,7 +464,7 @@ fn relax_inner(
                     state.correlation_energy, rotation.correlation
                 )));
             }
-            let mut bar_v_full = DMatrix::<f64>::zeros(m, m);
+            let mut bar_v_full = DMatrix::<R>::zeros(m, m);
             bar_v_full.view_mut((o, o), (v, v)).copy_from(&bar_vv);
             let n_corr = state.lmo.ncols();
             let mut rhs = Vec::with_capacity(state.pairs.len());
@@ -467,9 +472,9 @@ fn relax_inner(
             for pair in &state.pairs {
                 let bar_b = pair.c.transpose() * &bar_v_full * &pair.c;
                 let r = (&bar_b * &pair.t + &pair.t * &bar_b
-                    - &bar_b * pair.t.transpose() * 0.5
-                    - pair.t.transpose() * &bar_b * 0.5)
-                    * 4.;
+                    - &bar_b * pair.t.transpose() * R::constant(0.5)
+                    - pair.t.transpose() * &bar_b * R::constant(0.5))
+                    * R::constant(4.);
                 let size = pair.eps.len();
                 let init = DMatrix::from_fn(size, size, |a, b| {
                     r[(a, b)]
@@ -483,7 +488,7 @@ fn relax_inner(
             let mut converged = state.pairs.is_empty();
             for _ in 0..200 {
                 let mut next = Vec::with_capacity(state.pairs.len());
-                let mut largest = 0_f64;
+                let mut largest = R::ZERO;
                 for (idx_p, pair) in state.pairs.iter().enumerate() {
                     let size = pair.eps.len();
                     let mut residual = -&rhs[idx_p]
@@ -491,7 +496,7 @@ fn relax_inner(
                             (pair.eps[a] + pair.eps[b]) * t_tilde[idx_p][(a, b)]
                         });
                     for k in 0..n_corr {
-                        if state.occupied_fock[(pair.i, k)].abs() > 1e-6 {
+                        if state.occupied_fock[(pair.i, k)].mag() > R::constant(1e-6) {
                             let other_idx = state.lookup[k * n_corr + pair.j];
                             let other = &state.pairs[other_idx];
                             let s = pair.c.transpose() * &other.c;
@@ -503,7 +508,7 @@ fn relax_inner(
                             residual -=
                                 (&s * tkj * s.transpose()) * state.occupied_fock[(pair.i, k)];
                         }
-                        if state.occupied_fock[(k, pair.j)].abs() > 1e-6 {
+                        if state.occupied_fock[(k, pair.j)].mag() > R::constant(1e-6) {
                             let other_idx = state.lookup[pair.i * n_corr + k];
                             let other = &state.pairs[other_idx];
                             let s = pair.c.transpose() * &other.c;
@@ -516,7 +521,7 @@ fn relax_inner(
                                 (&s * tik * s.transpose()) * state.occupied_fock[(k, pair.j)];
                         }
                     }
-                    largest = largest.max(residual.amax());
+                    largest = largest.larger(residual.amax());
                     next.push(
                         &t_tilde[idx_p]
                             - DMatrix::from_fn(size, size, |a, b| {
@@ -528,7 +533,7 @@ fn relax_inner(
                     );
                 }
                 t_tilde = next;
-                if largest < 1e-12 {
+                if largest < super::floor::<R>(1e-12) {
                     converged = true;
                     break;
                 }
@@ -536,24 +541,28 @@ fn relax_inner(
             if !converged {
                 return Err(invalid("coupled DLPNO-MP2 Lagrangian did not converge"));
             }
-            let mut pair_mat = DMatrix::<f64>::zeros(o * v, o * v);
-            let mut f_vir = DMatrix::<f64>::zeros(m, m);
+            let mut pair_mat = DMatrix::<R>::zeros(o * v, o * v);
+            let mut f_vir = DMatrix::<R>::zeros(m, m);
             for (idx_p, pair) in state.pairs.iter().enumerate() {
                 let tt = &t_tilde[idx_p];
                 let t_canon = &pair.c * (-tt) * pair.c.transpose();
-                let weight = if pair.i == pair.j { 1. } else { 2. };
+                let weight = if pair.i == pair.j {
+                    R::constant(1.)
+                } else {
+                    R::constant(2.)
+                };
                 f_vir -= &pair.c
                     * (tt * pair.t.transpose() + tt.transpose() * &pair.t)
                     * pair.c.transpose()
                     * weight;
                 for ip in 0..o {
                     let wi = state.lmo[(ip, pair.i)];
-                    if wi == 0. {
+                    if wi == R::constant(0.) {
                         continue;
                     }
                     for jp in 0..o {
                         let wj = state.lmo[(jp, pair.j)];
-                        if wj == 0. {
+                        if wj == R::constant(0.) {
                             continue;
                         }
                         let wij = wi * wj;
@@ -567,12 +576,12 @@ fn relax_inner(
                 if pair.i != pair.j {
                     for ip in 0..o {
                         let wj = state.lmo[(ip, pair.j)];
-                        if wj == 0. {
+                        if wj == R::constant(0.) {
                             continue;
                         }
                         for jp in 0..o {
                             let wi = state.lmo[(jp, pair.i)];
-                            if wi == 0. {
+                            if wi == R::constant(0.) {
                                 continue;
                             }
                             let wji = wj * wi;
@@ -586,20 +595,27 @@ fn relax_inner(
                     }
                 }
             }
-            let mut f_occ_lmo = DMatrix::<f64>::zeros(n_corr, n_corr);
+            let mut f_occ_lmo = DMatrix::<R>::zeros(n_corr, n_corr);
             for (idx_p, pair) in state.pairs.iter().enumerate() {
                 let Some(resp) = &pair.pno_resp else {
                     continue;
                 };
                 let tt = &t_tilde[idx_p];
-                let weight = if pair.i == pair.j { 1. } else { 2. };
-                let d_vir_pair = if pair.i == pair.j {
-                    (&pair.t * 2. - pair.t.transpose()) * pair.t.transpose()
+                let weight = if pair.i == pair.j {
+                    R::constant(1.)
                 } else {
-                    (&pair.t * 2. - pair.t.transpose()) * pair.t.transpose()
-                        + (pair.t.transpose() * 2. - &pair.t) * &pair.t
+                    R::constant(2.)
                 };
-                let mut g_c = &bar_v_full * &pair.c * (&d_vir_pair + d_vir_pair.transpose()) * 2.
+                let d_vir_pair = if pair.i == pair.j {
+                    (&pair.t * R::constant(2.) - pair.t.transpose()) * pair.t.transpose()
+                } else {
+                    (&pair.t * R::constant(2.) - pair.t.transpose()) * pair.t.transpose()
+                        + (pair.t.transpose() * R::constant(2.) - &pair.t) * &pair.t
+                };
+                let mut g_c = &bar_v_full
+                    * &pair.c
+                    * (&d_vir_pair + d_vir_pair.transpose())
+                    * R::constant(2.)
                     - &resp.spin.q
                         * (&resp.k_q * (&resp.spin.v_keep * &resp.spin.w) * tt.transpose()
                             + resp.k_q.transpose() * (&resp.spin.v_keep * &resp.spin.w) * tt)
@@ -612,7 +628,7 @@ fn relax_inner(
                             + pair.t.transpose() * tt)
                         * weight;
                 for k in 0..n_corr {
-                    if state.occupied_fock[(pair.i, k)].abs() > 1e-6 {
+                    if state.occupied_fock[(pair.i, k)].mag() > R::constant(1e-6) {
                         let other_idx = state.lookup[k * n_corr + pair.j];
                         let other = &state.pairs[other_idx];
                         let tkj = if k <= pair.j {
@@ -625,7 +641,7 @@ fn relax_inner(
                                 + tkj.transpose() * (other.c.transpose() * &pair.c) * tt)
                             * (weight * state.occupied_fock[(pair.i, k)]);
                     }
-                    if state.occupied_fock[(k, pair.j)].abs() > 1e-6 {
+                    if state.occupied_fock[(k, pair.j)].mag() > R::constant(1e-6) {
                         let other_idx = state.lookup[pair.i * n_corr + k];
                         let other = &state.pairs[other_idx];
                         let tik = if pair.i <= k {
@@ -638,10 +654,14 @@ fn relax_inner(
                                 + tik.transpose() * (other.c.transpose() * &pair.c) * tt)
                             * (weight * state.occupied_fock[(k, pair.j)]);
                     }
-                    if state.occupied_fock[(k, pair.i)].abs() > 1e-6 {
+                    if state.occupied_fock[(k, pair.i)].mag() > R::constant(1e-6) {
                         let other_idx = state.lookup[k * n_corr + pair.j];
                         let other = &state.pairs[other_idx];
-                        let w_other = if k == pair.j { 1. } else { 2. };
+                        let w_other = if k == pair.j {
+                            R::constant(1.)
+                        } else {
+                            R::constant(2.)
+                        };
                         let tt_kj = if k <= pair.j {
                             t_tilde[other_idx].clone()
                         } else {
@@ -657,10 +677,14 @@ fn relax_inner(
                                 + tt_kj.transpose() * (other.c.transpose() * &pair.c) * t_ij)
                             * (w_other * state.occupied_fock[(k, pair.i)]);
                     }
-                    if state.occupied_fock[(pair.j, k)].abs() > 1e-6 {
+                    if state.occupied_fock[(pair.j, k)].mag() > R::constant(1e-6) {
                         let other_idx = state.lookup[pair.i * n_corr + k];
                         let other = &state.pairs[other_idx];
-                        let w_other = if pair.i == k { 1. } else { 2. };
+                        let w_other = if pair.i == k {
+                            R::constant(1.)
+                        } else {
+                            R::constant(2.)
+                        };
                         let tt_ik = if pair.i <= k {
                             t_tilde[other_idx].clone()
                         } else {
@@ -684,11 +708,11 @@ fn relax_inner(
                     g_sub[(d, k)] / (resp.spin.occ_keep[k] - resp.spin.occ_drop[d])
                 });
                 let bar_d = &resp.spin.v_drop * y * resp.spin.v_keep.transpose();
-                let bar_d = (&bar_d + bar_d.transpose()) * 0.5;
+                let bar_d = (&bar_d + bar_d.transpose()) * R::constant(0.5);
                 let r0 = (&bar_d * &resp.t0_q + &resp.t0_q * &bar_d
-                    - &bar_d * resp.t0_q.transpose() * 0.5
-                    - resp.t0_q.transpose() * &bar_d * 0.5)
-                    * 4.;
+                    - &bar_d * resp.t0_q.transpose() * R::constant(0.5)
+                    - resp.t0_q.transpose() * &bar_d * R::constant(0.5))
+                    * R::constant(4.);
                 let sq = resp.spin.eps_q.len();
                 let t0_tilde = DMatrix::from_fn(sq, sq, |a, b| {
                     r0[(a, b)]
@@ -703,15 +727,19 @@ fn relax_inner(
                 f_occ_lmo[(pair.i, pair.i)] += e_occ;
                 f_occ_lmo[(pair.j, pair.j)] += e_occ;
                 let t_canon = &resp.spin.q * (-&t0_tilde) * resp.spin.q.transpose();
-                let half = if pair.i == pair.j { 1. } else { 0.5 };
+                let half = if pair.i == pair.j {
+                    R::constant(1.)
+                } else {
+                    R::constant(0.5)
+                };
                 for ip in 0..o {
                     let wi = state.lmo[(ip, pair.i)];
-                    if wi == 0. {
+                    if wi == R::constant(0.) {
                         continue;
                     }
                     for jp in 0..o {
                         let wj = state.lmo[(jp, pair.j)];
-                        if wj == 0. {
+                        if wj == R::constant(0.) {
                             continue;
                         }
                         let wij = wi * wj * half;
@@ -725,12 +753,12 @@ fn relax_inner(
                 if pair.i != pair.j {
                     for ip in 0..o {
                         let wj = state.lmo[(ip, pair.j)];
-                        if wj == 0. {
+                        if wj == R::constant(0.) {
                             continue;
                         }
                         for jp in 0..o {
                             let wi = state.lmo[(jp, pair.i)];
-                            if wi == 0. {
+                            if wi == R::constant(0.) {
                                 continue;
                             }
                             let wji = wj * wi * half;
@@ -746,7 +774,7 @@ fn relax_inner(
             }
             for i in 0..n_corr {
                 for k in 0..n_corr {
-                    let mut val = 0.;
+                    let mut val = R::constant(0.);
                     for j in 0..n_corr {
                         let ij_idx = state.lookup[i * n_corr + j];
                         let kj_idx = state.lookup[k * n_corr + j];
@@ -763,19 +791,20 @@ fn relax_inner(
                         } else {
                             pkj.t.transpose()
                         };
-                        val += 2. * tt_ij.component_mul(&(&s * t_kj * s.transpose())).sum();
+                        val += R::constant(2.)
+                            * tt_ij.component_mul(&(&s * t_kj * s.transpose())).sum();
                     }
                     f_occ_lmo[(i, k)] += val;
                 }
             }
             let f_bar = sym(&(&state.lmo * &f_occ_lmo * state.lmo.transpose() + f_vir));
-            let mut g_pair_occ = DMatrix::<f64>::zeros(m, o);
+            let mut g_pair_occ = DMatrix::<R>::zeros(m, o);
             factors.blocks(&[(c, &cv), (&co, c), (&co, &cv)], |weight, blocks| {
                 let (r_a, i_r, i_a) = (&blocks[0], &blocks[1], &blocks[2]);
-                let mut y = DMatrix::<f64>::zeros(o, v);
+                let mut y = DMatrix::<R>::zeros(o, v);
                 for i in 0..o {
                     for a in 0..v {
-                        let mut sum = 0.;
+                        let mut sum = R::constant(0.);
                         for j in 0..o {
                             for b in 0..v {
                                 sum += pair_mat[(i * v + a, j * v + b)] * i_a[(j, b)];
@@ -784,12 +813,12 @@ fn relax_inner(
                         y[(i, a)] = sum;
                     }
                 }
-                let contrib = r_a * y.transpose() * (2. * weight);
+                let contrib = r_a * y.transpose() * (R::constant(2.) * weight);
                 g_pair_occ += &contrib;
                 let mut occupied_columns = g.columns_mut(0, o);
                 occupied_columns += contrib;
                 let mut virtual_columns = g.columns_mut(o, v);
-                virtual_columns += i_r.tr_mul(&y) * (2. * weight);
+                virtual_columns += i_r.tr_mul(&y) * (R::constant(2.) * weight);
             });
             let m_occ = &state.occupied_fock * (&f_occ_lmo + f_occ_lmo.transpose());
             let lmo_occ = state.lmo.rows(0, o);
@@ -806,18 +835,24 @@ fn relax_inner(
                 &g_kappa,
             )?;
             g += &boys.g_mo;
-            sigma += &boys.g_mo * 0.5;
+            sigma += &boys.g_mo * R::constant(0.5);
             boys_pulay = Some(boys.pulay);
             boys_gradient = Some(boys.ao_gradient);
-            let eo = DMatrix::<f64>::identity(m, o);
-            let ev = DMatrix::from_fn(m, v, |p, a| if p == o + a { 1. } else { 0. });
-            pair_forms(&mut set, &[(&eo, &ev)], &pair_mat, 0.5)?;
-            g += &fock_hf * &f_bar * 2.;
-            add_density_response(&mut g, o, &ref_ops.fock_response(&f_bar)?, 1.);
+            let eo = DMatrix::<R>::identity(m, o);
+            let ev = DMatrix::from_fn(m, v, |p, a| {
+                if p == o + a {
+                    R::constant(1.)
+                } else {
+                    R::constant(0.)
+                }
+            });
+            pair_forms(&mut set, &[(&eo, &ev)], &pair_mat, R::constant(0.5))?;
+            g += &fock_hf * &f_bar * R::constant(2.);
+            add_density_response(&mut g, o, &ref_ops.fock_response(&f_bar)?, R::constant(1.));
             lambda += f_bar;
         } else {
             let bar_k = adjoint(&keep);
-            let mut bar_oo = DMatrix::<f64>::zeros(o, o);
+            let mut bar_oo = DMatrix::<R>::zeros(o, o);
             for (i, &a) in keep.iter().enumerate() {
                 for (j, &b) in keep.iter().enumerate() {
                     bar_oo[(a, b)] = bar_k[(i, j)];
@@ -829,7 +864,7 @@ fn relax_inner(
             let idx = |i: usize, j: usize, a: usize, b: usize| ((i * o + j) * v + a) * v + b;
             let delta =
                 |i: usize, j: usize, a: usize, b: usize| eps[i] + eps[j] - eps[o + a] - eps[o + b];
-            let mut amp = vec![0.; o * o * v * v];
+            let mut amp = vec![R::constant(0.); o * o * v * v];
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
@@ -839,9 +874,10 @@ fn relax_inner(
                     }
                 }
             }
-            let tilde = |x: &[f64], i, j, a, b| 2. * x[idx(i, j, a, b)] - x[idx(i, j, b, a)];
+            let tilde =
+                |x: &[R], i, j, a, b| R::constant(2.) * x[idx(i, j, a, b)] - x[idx(i, j, b, a)];
             // The selector's own correlation energy: canonical MP2.
-            let mut correlation = 0.;
+            let mut correlation = R::constant(0.);
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
@@ -852,8 +888,8 @@ fn relax_inner(
                 }
             }
             // The eigenvector adjoint needs the natural orbitals to diagonalize the MP2 densities.
-            let mut dvv = DMatrix::<f64>::zeros(v, v);
-            let mut doo = DMatrix::<f64>::zeros(o, o);
+            let mut dvv = DMatrix::<R>::zeros(v, v);
+            let mut doo = DMatrix::<R>::zeros(o, o);
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
@@ -871,15 +907,15 @@ fn relax_inner(
                     }
                 }
             }
-            let residual = off_diagonal(&dvv, &virtuals, o).max(off_diagonal(&doo, &keep, 0));
-            if residual > 1e-11 {
+            let residual = off_diagonal(&dvv, &virtuals, o).larger(off_diagonal(&doo, &keep, 0));
+            if residual > super::floor::<R>(1e-11) {
                 return Err(invalid(format!(
                 "the natural orbitals of the active space do not diagonalize its MP2 densities (off-diagonal \
                  {residual:.2e}): the eigenvector response needs exact eigenvectors"
             )));
             }
-            if (correlation - rotation.correlation).abs()
-                > 1e-9 * rotation.correlation.abs().max(1e-3)
+            if (correlation - rotation.correlation).mag()
+                > super::floor::<R>(1e-9) * rotation.correlation.mag().larger(R::constant(1e-3))
             {
                 return Err(mandacaru_math::Error::Unsupported(
                 "the analytic variational force does not support the natural-orbital response of this \
@@ -889,20 +925,20 @@ fn relax_inner(
             ));
             }
             // L = <bar_oo, D_oo> + <bar_vv, D_vv> = B(t, t); dL/dt = d1 B + d2 B.
-            let mut vt = vec![0.; amp.len()];
-            let mut wt = vec![0.; amp.len()];
+            let mut vt = vec![R::constant(0.); amp.len()];
+            let mut wt = vec![R::constant(0.); amp.len()];
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
                         for b in 0..v {
-                            let (mut x, mut y) = (0., 0.);
+                            let (mut x, mut y) = (R::constant(0.), R::constant(0.));
                             for k in 0..o {
-                                x -= 2. * bar_oo[(i, k)] * amp[idx(k, j, a, b)];
-                                y -= 2. * bar_oo[(i, k)] * tilde(&amp, k, j, a, b);
+                                x -= R::constant(2.) * bar_oo[(i, k)] * amp[idx(k, j, a, b)];
+                                y -= R::constant(2.) * bar_oo[(i, k)] * tilde(&amp, k, j, a, b);
                             }
                             for e in 0..v {
-                                x += 2. * bar_vv[(a, e)] * amp[idx(i, j, e, b)];
-                                y += 2. * bar_vv[(a, e)] * tilde(&amp, i, j, e, b);
+                                x += R::constant(2.) * bar_vv[(a, e)] * amp[idx(i, j, e, b)];
+                                y += R::constant(2.) * bar_vv[(a, e)] * tilde(&amp, i, j, e, b);
                             }
                             vt[idx(i, j, a, b)] = x;
                             wt[idx(i, j, a, b)] = y;
@@ -910,12 +946,12 @@ fn relax_inner(
                     }
                 }
             }
-            let mut bar = vec![0.; amp.len()];
+            let mut bar = vec![R::constant(0.); amp.len()];
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
                         for b in 0..v {
-                            let dl = 2. * vt[idx(i, j, a, b)] - vt[idx(i, j, b, a)]
+                            let dl = R::constant(2.) * vt[idx(i, j, a, b)] - vt[idx(i, j, b, a)]
                                 + wt[idx(i, j, a, b)];
                             bar[idx(i, j, a, b)] = dl / delta(i, j, a, b);
                         }
@@ -923,24 +959,24 @@ fn relax_inner(
                 }
             }
             drop((vt, wt));
-            let bar: Vec<f64> = (0..amp.len())
+            let bar: Vec<R> = (0..amp.len())
                 .map(|f| {
                     let b = f % v;
                     let a = (f / v) % v;
                     let j = (f / (v * v)) % o;
                     let i = f / (v * v * o);
-                    0.5 * (bar[idx(i, j, a, b)] + bar[idx(j, i, b, a)])
+                    R::constant(0.5) * (bar[idx(i, j, a, b)] + bar[idx(j, i, b, a)])
                 })
                 .collect();
             // sum bar (ia|jb)^(x): Gamma_{i j a b} += 2 bar; its orbital response; the energies.
-            let mut coefficient = vec![0.; m];
+            let mut coefficient = vec![R::constant(0.); m];
             for i in 0..o {
                 for j in 0..o {
                     for a in 0..v {
                         for b in 0..v {
                             let value = bar[idx(i, j, a, b)];
-                            coefficient[i] -= 2. * value * amp[idx(i, j, a, b)];
-                            coefficient[o + a] += 2. * value * amp[idx(i, j, a, b)];
+                            coefficient[i] -= R::constant(2.) * value * amp[idx(i, j, a, b)];
+                            coefficient[o + a] += R::constant(2.) * value * amp[idx(i, j, a, b)];
                         }
                     }
                 }
@@ -949,7 +985,7 @@ fn relax_inner(
             // factor: Y_ia = sum_jb bar_ijab B_jb, then two products with the factor's slabs.
             factors.blocks(&[(c, &cv), (&co, c), (&co, &cv)], |weight, blocks| {
                 let (r_a, i_r, i_a) = (&blocks[0], &blocks[1], &blocks[2]);
-                let mut y = DMatrix::<f64>::zeros(o, v);
+                let mut y = DMatrix::<R>::zeros(o, v);
                 for i in 0..o {
                     for j in 0..o {
                         for a in 0..v {
@@ -960,12 +996,12 @@ fn relax_inner(
                     }
                 }
                 let mut occupied_columns = g.columns_mut(0, o);
-                occupied_columns += r_a * y.transpose() * (2. * weight);
+                occupied_columns += r_a * y.transpose() * (R::constant(2.) * weight);
                 let mut virtual_columns = g.columns_mut(o, v);
-                virtual_columns += i_r.tr_mul(&y) * (2. * weight);
+                virtual_columns += i_r.tr_mul(&y) * (R::constant(2.) * weight);
             });
             // The pair matrix of Gamma_{i j a b} += 2 bar, as the forms of an occupied-virtual block.
-            let mut pair = DMatrix::<f64>::zeros(o * v, o * v);
+            let mut pair = DMatrix::<R>::zeros(o * v, o * v);
             for i in 0..o {
                 for a in 0..v {
                     for j in 0..o {
@@ -976,14 +1012,25 @@ fn relax_inner(
                 }
             }
             drop(bar);
-            let eo = DMatrix::<f64>::identity(m, o);
-            let ev = DMatrix::from_fn(m, v, |p, a| if p == o + a { 1. } else { 0. });
-            pair_forms(&mut set, &[(&eo, &ev)], &pair, 0.5)?;
+            let eo = DMatrix::<R>::identity(m, o);
+            let ev = DMatrix::from_fn(m, v, |p, a| {
+                if p == o + a {
+                    R::constant(1.)
+                } else {
+                    R::constant(0.)
+                }
+            });
+            pair_forms(&mut set, &[(&eo, &ev)], &pair, R::constant(0.5))?;
             for p in 0..m {
-                g[(p, p)] += 2. * eps[p] * coefficient[p];
+                g[(p, p)] += R::constant(2.) * eps[p] * coefficient[p];
             }
             let diagonal = DMatrix::from_diagonal(&DVector::from_column_slice(&coefficient));
-            add_density_response(&mut g, o, &ref_ops.fock_response(&diagonal)?, 1.);
+            add_density_response(
+                &mut g,
+                o,
+                &ref_ops.fock_response(&diagonal)?,
+                R::constant(1.),
+            );
             lambda += diagonal;
         }
     }
@@ -991,14 +1038,14 @@ fn relax_inner(
     // cluster, the parallel-transport gauge of the displaced frames (`cluster`, through
     // `lowdin_gauge`).
     let antisymmetric = &g - g.transpose();
-    let mut omega = DMatrix::<f64>::zeros(m, m);
-    let mut cluster = DMatrix::<f64>::zeros(m, m);
+    let mut omega = DMatrix::<R>::zeros(m, m);
+    let mut cluster = DMatrix::<R>::zeros(m, m);
     for p in 0..m {
         for q in 0..m {
             if p == q || (p < o) != (q < o) {
                 continue;
             }
-            if (eps[p] - eps[q]).abs() < DEGENERACY_TOLERANCE {
+            if (eps[p] - eps[q]).mag() < degeneracy_tolerance::<R>() {
                 cluster[(p, q)] = antisymmetric[(p, q)];
             } else {
                 omega[(p, q)] = if p > q {
@@ -1010,31 +1057,35 @@ fn relax_inner(
         }
     }
     let omega_fock = ref_ops.fock_response(&omega)?;
-    add_density_response(&mut g, o, &omega_fock, -0.5);
-    lambda -= &omega * 0.5;
-    sigma += DMatrix::from_fn(m, m, |p, q| 0.25 * omega[(p, q)] * (eps[p] + eps[q]));
+    add_density_response(&mut g, o, &omega_fock, -R::constant(0.5));
+    lambda -= &omega * R::constant(0.5);
+    sigma += DMatrix::from_fn(m, m, |p, q| {
+        R::constant(0.25) * omega[(p, q)] * (eps[p] + eps[q])
+    });
     // CPHF / CPKS: (eps_a - eps_i + A) z = G_ai - G_ia.
     let rhs = DVector::from_fn(o * v, |ai, _| {
         let (a, i) = (ai / o, ai % o);
         g[(o + a, i)] - g[(i, o + a)]
     });
     let (z, cphf_residual) = ref_ops.solve_cphf(&rhs, input.matrix_free_above)?;
-    let mut zs = DMatrix::<f64>::zeros(m, m);
+    let mut zs = DMatrix::<R>::zeros(m, m);
     for a in 0..v {
         for i in 0..o {
             zs[(o + a, i)] = z[a * o + i];
             zs[(i, o + a)] = z[a * o + i];
         }
     }
-    lambda -= &zs * 0.5;
-    sigma += DMatrix::from_fn(m, m, |p, q| 0.25 * zs[(p, q)] * (eps[p] + eps[q]));
+    lambda -= &zs * R::constant(0.5);
+    sigma += DMatrix::from_fn(m, m, |p, q| {
+        R::constant(0.25) * zs[(p, q)] * (eps[p] + eps[q])
+    });
     let z_fock = ref_ops.fock_response(&zs)?;
     for r in 0..m {
         for k in 0..o {
             sigma[(r, k)] += z_fock[(r, k)];
         }
     }
-    sigma -= &g * 0.5;
+    sigma -= &g * R::constant(0.5);
     let kohn_sham_gradient = ref_ops.finish_explicit(&mut gamma_a, &lambda, &mut set)?;
     Ok(ClosedShellDensities {
         gamma: gamma_a,

@@ -53,7 +53,7 @@ fn h2(separation: f64, mesh: [usize; 3], listing: Listing) -> Spec {
     spec
 }
 
-fn medium<R: mandacaru_math::Real>(
+fn medium<R: PeriodicReal>(
     ctx: &Context,
     spec: &Spec,
     listing: Listing,

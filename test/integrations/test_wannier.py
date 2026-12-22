@@ -65,6 +65,37 @@ def test_the_bare_problem_has_a_hydrogenic_on_site_repulsion_and_the_fock_identi
     np.testing.assert_allclose(g, g.transpose(2, 3, 0, 1).conj(), atol=1e-5 * abs(g).max())
 
 
+def test_the_float32_chain_is_downfolded_in_float32_to_the_float64_model(chain):
+    """``precision="float32"`` runs the crystal, the Wannier functions and the downfold in
+    float32: the model is the float64 one to float32 accuracy and obeys the same identities."""
+    atoms = Atoms("H2", positions=[[2.3 * BOHR, 4.0 * BOHR, 4.0 * BOHR],
+                                   [3.7 * BOHR, 4.0 * BOHR, 4.0 * BOHR]],
+                  cell=CELL, pbc=True)
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis={"name": "PAW-LCAO", "size": "SZ"},
+                           grid_spacing=0.8 * BOHR, kpts={"size": (1, 1, 1), "gamma": True},
+                           precision="float32", parallelization={"threads": 2})
+    atoms.get_potential_energy()
+    wannier = atoms.calc.wannier(2, guess=atoms.positions,
+                                 kpts={"size": (3, 1, 1), "gamma": True})
+    assert wannier.converged
+    narrow, wide = wannier.downfold(), chain.downfold()
+    n = narrow.n_spatial_orbitals
+    assert n == 2 and narrow.num_particles == (1, 1)
+    scale = abs(wide.two_body).max()
+    # float32 arithmetic leaves 1e-5 of the float64 numbers: equal to float32 accuracy, but not
+    # the float64 bits (a run that silently stayed in float64 would reproduce them to 1e-12)
+    gap = abs(narrow.two_body - wide.two_body).max()
+    assert 1e-8 * scale < gap < 2e-3 * scale, gap / scale
+    np.testing.assert_allclose(narrow.two_body, wide.two_body, atol=2e-3 * scale)
+    np.testing.assert_allclose(narrow.one_body, wide.one_body, atol=2e-3)
+    g, gamma = narrow.two_body, narrow.density_matrix
+    fock = narrow.one_body.copy()
+    for p, q, r, s in itertools.product(range(n), repeat=4):
+        fock[p, q] += gamma[r, s] * (g[p, r, q, s] - 0.5 * g[p, r, s, q])
+    np.testing.assert_allclose(fock, narrow.kohn_sham, atol=1e-4)
+    np.testing.assert_allclose(g, g.transpose(1, 0, 3, 2), atol=1e-4 * scale)
+
+
 def test_the_natural_orbitals_are_the_same_model_most_occupied_first(chain):
     model = chain.downfold()
     occupations, rotation = model.natural_orbitals()

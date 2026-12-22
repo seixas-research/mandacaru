@@ -20,6 +20,12 @@ pub trait Scalar:
     /// `exp(-c / p^(1/4))` is replaced by its exact limit zero (`1e-30` in float64, `1e-12` in
     /// float32, where `p^(-5/4)` of the floor stays under the largest finite number).
     const GRADIENT_FLOOR: f64;
+    /// The spin density below which a radial meta-GGA evaluation (`spherical`) takes the point as
+    /// empty; 0 for none. In the far tail of an atom the reduced gradient `sigma / rho^(8/3)` is of
+    /// order `rho^(-2/3)`, and the powers of it that the functional forms take (`p^6` and beyond)
+    /// leave the range of float32 (3e38) at about 1e-12 (a non-finite far-tail value of the
+    /// reference spheres of a float32 molecule): 1e-9 there; float64's range (1e308) needs none.
+    const META_DENSITY_FLOOR: f64;
     /// The relative rounding of one operation, which bounds how negative a contraction assembled
     /// from three rounded products may come out.
     const ROUNDING: f64;
@@ -52,6 +58,7 @@ pub trait Scalar:
 impl Scalar for f32 {
     const POLARIZATION_GAP: f64 = 1.1920929e-7;
     const GRADIENT_FLOOR: f64 = 1e-12;
+    const META_DENSITY_FLOOR: f64 = 1e-9;
     const ROUNDING: f64 = f32::EPSILON as f64;
     const QUADRATURE_ABSOLUTE: f64 = 1e-6;
     const QUADRATURE_RELATIVE: f64 = 3e-6;
@@ -102,6 +109,7 @@ impl Scalar for f32 {
 impl Scalar for f64 {
     const POLARIZATION_GAP: f64 = 1e-12;
     const GRADIENT_FLOOR: f64 = 1e-30;
+    const META_DENSITY_FLOOR: f64 = 0.;
     const ROUNDING: f64 = f64::EPSILON;
     const QUADRATURE_ABSOLUTE: f64 = 1e-12;
     const QUADRATURE_RELATIVE: f64 = 1e-10;
@@ -152,6 +160,7 @@ impl Scalar for f64 {
 impl<S: Scalar, const N: usize> Scalar for Jet<S, N> {
     const POLARIZATION_GAP: f64 = S::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = S::GRADIENT_FLOOR;
+    const META_DENSITY_FLOOR: f64 = S::META_DENSITY_FLOOR;
     const ROUNDING: f64 = S::ROUNDING;
     const QUADRATURE_ABSOLUTE: f64 = S::QUADRATURE_ABSOLUTE;
     const QUADRATURE_RELATIVE: f64 = S::QUADRATURE_RELATIVE;
@@ -325,6 +334,7 @@ impl<T: Scalar> Div for Taylor2<T> {
 impl<T: Scalar> Scalar for Taylor2<T> {
     const POLARIZATION_GAP: f64 = T::POLARIZATION_GAP;
     const GRADIENT_FLOOR: f64 = T::GRADIENT_FLOOR;
+    const META_DENSITY_FLOOR: f64 = T::META_DENSITY_FLOOR;
     const ROUNDING: f64 = T::ROUNDING;
     const QUADRATURE_ABSOLUTE: f64 = T::QUADRATURE_ABSOLUTE;
     const QUADRATURE_RELATIVE: f64 = T::QUADRATURE_RELATIVE;

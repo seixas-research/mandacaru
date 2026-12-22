@@ -38,7 +38,7 @@ si = bulk("Si", "diamond", a=5.43)
 si.calc = Mandacaru(
     method="adapt-vqe",
     crystal_orbitals="real-space",
-    basis="PAW-LCAO",
+    basis={"name": "PAW-LCAO", "size": "SZ"},
     two_body="cholesky",
     pool="ceo",
     kpts={"size": (2, 1, 1), "gamma": True},

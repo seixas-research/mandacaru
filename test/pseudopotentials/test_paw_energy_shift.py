@@ -210,14 +210,24 @@ class TestBasis:
 #: empty p channel (HISTORY.md "LiH bisect"): free -29.043049 -> -29.022231,
 #: confined -29.436117 -> -29.420596 (gain 0.3931 -> 0.3984 eV), DZP Gaussian
 #: -31.458701 -> -31.544676, DZP unconfined -31.079967 -> -31.133553.
-UNCONFINED_EV = -29.022231
-CONFINED_EV = -29.420596
+#: Re-measured 2026-12-22 on the library installed 2026-12-21 (the hydrogen dataset was
+#: reinstalled; the 2026-12-20 library, run on the same engine, still gives -29.022226 and
+#: -29.420592, so the change is the data, not the code; STATUS_LOG 2026-12-22 basisdefault):
+#: free -29.022231 -> -29.035520, confined -29.420596 -> -29.433930 (the gain stays
+#: 0.3984 eV), DZP Gaussian -31.526417 -> -31.539765, DZP unconfined -31.102504 ->
+#: -31.115814 (explicit 0.1 eV for the confined ones).  The default basis (0.02 eV, two
+#: semicore zetas) lies between the free and the 0.1 eV one: -29.174053 (SZ),
+#: -31.483211 (DZP).
+UNCONFINED_EV = -29.035520231433605
+CONFINED_EV = -29.43393029755231
 #: The same molecule in the DZP basis with a Gaussian polarization shell,
 #: 20 qubits.  Re-measured with DEFAULT_TAIL_NORMS=(0.15, 0.31, 0.54): -31.526417.
-DZP_GAUSSIAN_EV = -31.526417
+DZP_GAUSSIAN_EV = -31.539764632208758
+#: The default basis (energy_shift 0.02 eV): looser than the 0.1 eV one, tighter than none.
+DZP_DEFAULT_EV = -31.48321062531373
 #: The same, with the confinement switched off (orbital polarization).
 #: Re-measured with DEFAULT_TAIL_NORMS=(0.15, 0.31, 0.54): -31.102504.
-DZP_UNCONFINED_EV = -31.102504
+DZP_UNCONFINED_EV = -31.115814078387796
 
 
 @needs_library
@@ -229,25 +239,28 @@ class TestMolecule:
                                trace=False, **kwargs)
         return atoms.get_potential_energy(), atoms
 
-    def test_the_default_energy_shift_is_a_tenth_of_an_ev(self):
+    def test_the_default_energy_shift_is_two_hundredths_of_an_ev(self):
         from mandacaru.pseudopotentials.confinement import DEFAULT_ENERGY_SHIFT
 
-        assert DEFAULT_ENERGY_SHIFT == 0.1
-        default, _ = self._energy({"name": "PAW-LCAO"})
-        explicit, _ = self._energy({"name": "PAW-LCAO", "energy_shift": 0.1})
+        assert DEFAULT_ENERGY_SHIFT == 0.02
+        default, _ = self._energy({"name": "PAW-LCAO", "size": "SZ"})
+        explicit, _ = self._energy({"name": "PAW-LCAO", "size": "SZ", "energy_shift": 0.02})
         assert default == explicit
+        # the earlier default is one explicit request away and is the tighter, higher-energy basis
+        earlier, _ = self._energy({"name": "PAW-LCAO", "size": "SZ", "energy_shift": 0.1})
+        assert default != earlier
 
     @pytest.mark.parametrize("off", [None, False, 0])
     def test_it_can_be_switched_off(self, off):
-        energy, atoms = self._energy({"name": "PAW-LCAO", "energy_shift": off})
+        energy, atoms = self._energy({"name": "PAW-LCAO", "size": "SZ", "energy_shift": off})
         assert energy == pytest.approx(UNCONFINED_EV, abs=2e-5)
 
     def test_confinement_improves_the_minimal_basis(self):
         # A free-atom orbital is too diffuse for a molecule; a mild confinement
         # contracts it, and the variational energy drops.  Pinned so that a
         # change to the confining potential or the root search is noticed.
-        free, _ = self._energy({"name": "PAW-LCAO", "energy_shift": None})
-        confined, _ = self._energy({"name": "PAW-LCAO", "energy_shift": 0.1})
+        free, _ = self._energy({"name": "PAW-LCAO", "size": "SZ", "energy_shift": None})
+        confined, _ = self._energy({"name": "PAW-LCAO", "size": "SZ", "energy_shift": 0.1})
         assert free == pytest.approx(UNCONFINED_EV, abs=2e-5)
         assert confined == pytest.approx(CONFINED_EV, abs=2e-5)
         assert free - confined == pytest.approx(0.3984, abs=1e-3)
@@ -257,7 +270,7 @@ class TestMolecule:
         assert orbital.r_c == pytest.approx(6.68, abs=0.05)
 
     def test_forces_differentiate_the_confined_energy(self):
-        basis = {"name": "PAW-LCAO", "energy_shift": 0.1}
+        basis = {"name": "PAW-LCAO", "size": "SZ", "energy_shift": 0.1}
         _, atoms = self._energy(basis, project_translation=False)
         analytic = atoms.get_forces()[1, 2]
         step = 0.005
@@ -296,7 +309,7 @@ class TestPlumbing:
 
     def test_upaw_has_it(self):
         Mandacaru(method="adapt-vqe",
-                  basis={"name": "UPAW-LCAO", "energy_shift": 0.1})
+                  basis={"name": "UPAW-LCAO", "size": "SZ", "energy_shift": 0.1})
 
 
 # What an independent LCAO basis generator prints for the same recipe (LDA,
@@ -446,7 +459,8 @@ class TestNewOptionsEndToEnd:
         gaussian = self._energy({"name": "PAW-LCAO", "size": "DZP",
                                  "polarization_method": "gaussian"})[0]
         assert default == pytest.approx(gaussian, abs=1e-8)
-        assert default == pytest.approx(DZP_GAUSSIAN_EV, abs=5e-5)
+        assert default == pytest.approx(DZP_DEFAULT_EV, abs=5e-5)
+        assert DZP_GAUSSIAN_EV < default
         unconfined = self._energy({"name": "PAW-LCAO", "size": "DZP",
                                    "energy_shift": None})[0]
         assert unconfined == pytest.approx(DZP_UNCONFINED_EV, abs=5e-5)
@@ -462,7 +476,7 @@ class TestNewOptionsEndToEnd:
         for bad in ((12.0, 1.5), (-1.0, 0.6), "soft", (12.0,)):
             with pytest.raises(ValueError, match="confinement_potential"):
                 Mandacaru(method="adapt-vqe",
-                          basis={"name": "PAW-LCAO",
+                          basis={"name": "PAW-LCAO", "size": "SZ",
                                  "confinement_potential": bad})
 
     @pytest.mark.parametrize("option", ["split_norm", "tail_norm"])
@@ -481,4 +495,33 @@ class TestNewOptionsEndToEnd:
                                              "zeta_split": "last_zeta"})
         with pytest.raises(ValueError, match="zeta_split"):
             Mandacaru(method="adapt-vqe",
-                      basis={"name": "PAW-LCAO", "zeta_split": "previous"})
+                      basis={"name": "PAW-LCAO", "size": "SZ", "zeta_split": "previous"})
+
+
+@needs_library
+class TestSemicoreZetas:
+    """A second zeta on the semicore 3s/3p of Cu enlarges the basis: the energy falls."""
+
+    @staticmethod
+    def _energy(a, semicore_zetas, precision):
+        from ase.build import bulk
+
+        atoms = bulk("Cu", "fcc", a=a)
+        atoms.calc = Mandacaru(
+            method="dft", xc="pbe", grid_spacing=0.5, kpts={"size": (1, 1, 1), "gamma": True},
+            basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 250.0,
+                   "semicore_zetas": semicore_zetas},
+            smearing={"method": "fermi-dirac", "width": 0.1}, precision=precision,
+            parallelization={"threads": 1}, trace=False)
+        return atoms.get_potential_energy()
+
+    @pytest.mark.parametrize("precision", ["float64", "float32"])
+    def test_a_second_semicore_zeta_lowers_the_energy(self, precision):
+        assert self._energy(3.55, 2, precision) < self._energy(3.55, 1, precision)
+
+    def test_zero_semicore_zetas_is_refused(self):
+        atoms = h2()
+        atoms.calc = Mandacaru(method="adapt-vqe", trace=False, grid_spacing=0.25,
+                               basis={"name": "PAW-LCAO", "size": "SZ", "semicore_zetas": 0})
+        with pytest.raises(ValueError, match="at least one zeta"):
+            atoms.get_potential_energy()

@@ -75,6 +75,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .collect()
                 })
             }
+            // "none" or "n:l,n:l": the subshells frozen into the core (the lanthanides' 4f)
+            "frozen" => {
+                overrides.frozen_subshells = Some(if v == "none" {
+                    Vec::new()
+                } else {
+                    v.split(',')
+                        .map(|p| {
+                            let (n, l) = p.split_once(':').expect("n:l");
+                            (n.parse().expect("n"), l.parse().expect("l"))
+                        })
+                        .collect()
+                })
+            }
             "norm_deficit" => overrides.norm_deficit = Some(Some(v.parse()?)),
             "q_cut" => overrides.q_cut = Some(v.parse()?),
             "rebasis" => overrides.rebasis = Some(v.parse()?),

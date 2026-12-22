@@ -16,15 +16,6 @@ import numpy as np
 from .. import _native
 
 
-def _filter_wavevector(options):
-    """The Fourier-filter cutoff wave-vector in Bohr^-1 for the Rust request (``None``: pi/h)."""
-    spec = options.get("filter_cutoff")
-    if spec is None or spec is True or spec == "auto":
-        return None
-    from ..basis.filtering import resolve_filter_cutoff
-    return resolve_filter_cutoff(spec)
-
-
 def spin_orbit_symbols(atoms, options: dict | None = None, family: str = "paw-lcao") -> list:
     """The chemical symbols of ``atoms`` whose datasets (of ``options``' ``paw_dataset``) carry a
     spin-orbit term, sorted; empty on a scalar set. The datasets are cached, one load per element."""
@@ -40,13 +31,15 @@ def spin_orbit_symbols(atoms, options: dict | None = None, family: str = "paw-lc
 def native_setup(driver, atoms, family, options, moments, spinor, start):
     """Set the crystal up with the Rust builder (``Context.periodic_problem_from_request``)."""
     request, dataset_paths = setup_request(driver, atoms, family, options, moments, spinor)
-    driver.periodic_problem = driver.context.periodic_problem_from_request(
-        json.dumps(request), dataset_paths
-    )
+    driver.periodic_problem = driver.context.periodic_problem_from_request(json.dumps(request), dataset_paths)
     # The automatic filter and ion width follow the grid step of the first cell at a grid count and
     # species; the later cells of a fixed-count scan hold them (``setup_request``).
     driver.__dict__.setdefault("_held", {}).setdefault((*request["grid_shape"], atoms.get_chemical_formula()), driver.periodic_problem.discretization)
     driver._orbital_groups = driver.periodic_problem.orbital_groups
+    # The log states the cutoff the setup resolved (the Nyquist wave vector of the grid for "auto"),
+    # not the absence of the option.
+    if (pins := driver.periodic_problem.discretization) is not None and driver._basis_report["options"].get("filter_cutoff") is not False:
+        driver._basis_report["cutoff"] = pins[0]
     driver._geometry_seconds = perf_counter() - start
 
 
@@ -97,8 +90,8 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     # holds them as rows, so the request carries the transpose. A symmetric cell hides the swap.
     lattice_bohr = to_bohr([float(x) for column in zip(*cell) for x in column]).tolist()
     # Each element's size travels in its recipe; the global name only has to be a valid one.
-    named = options.get("size", "SZ")
-    basis_size = named.upper() if isinstance(named, str) else "SZ"
+    from ..models.radial import DEFAULT_NAO_SIZE as default
+    basis_size = named.upper() if isinstance(named := options.get("size", default), str) else default
     request = {
         'lattice': lattice_bohr, 'grid_shape': list(getattr(g, "shape", g)), 'atoms': atoms_spec,
         # The Rust setup reduces the mesh itself: by the operations that keep it, then time
@@ -112,7 +105,8 @@ def setup_request(driver, atoms, family, options, moments, spinor):
         'projector_basis': options.get("projector_basis", "raw"),
     }
     from .basis_recipe import element_recipe
-    cutoff = _filter_wavevector(options)
+    from .filter_cap import crystal_filter_wavevector
+    cutoff, capped = crystal_filter_wavevector(family.resolved_options(options).get("filter_cutoff"), lattice_bohr, request["grid_shape"])
     held = cutoff is None and options.get("filter_cutoff") is not False and driver.__dict__.get("_held", {}).get((*getattr(g, "shape", g), atoms.get_chemical_formula()))
     cutoff = held[0] if held else cutoff
     recipe_cutoff = None if options.get("filter_cutoff") is False else ("auto" if cutoff is None else float(cutoff))
@@ -126,5 +120,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     if (ef := getattr(driver, "_electric_field_options", None)): request.update(ef)
     if ghosts_opt is not None:
         request["ghosts"] = [{"species": unique_species.index(g["symbol"]), "symbol": g["symbol"], "fractional": [float(x) for x in g["fractional"]]} if isinstance(g, dict) else int(g) for g in ghosts_opt]
-    driver._basis_report = dict(confinement={}, polarization={}, diffuse={}, options=options, cutoff=cutoff, species=dict(zip(unique_species, datasets)))
+    # The report states the options with the family's defaults, as the molecular route's does: an absent
+    # `filter_cutoff` is the automatic filter and an absent `energy_shift` is 0.1 eV, both applied above.
+    driver._basis_report = dict(confinement={}, polarization={}, diffuse={}, options=family.resolved_options(options), capped=capped, cutoff=cutoff, species=dict(zip(unique_species, datasets)))
     return request, dataset_paths

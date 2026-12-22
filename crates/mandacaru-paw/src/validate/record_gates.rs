@@ -9,11 +9,13 @@ use crate::{
     diagnose::quality::hardness,
     diagnose::quality::partial_wave_tails,
     diagnose::quality::partition_mismatch,
+    diagnose::quality::projector_tails,
     diagnose::quality::residual_kinetic,
     diagnose::quality::working_spacing,
     diagnose::quality::HARDNESS_TOLERANCE,
     diagnose::quality::PARTIAL_WAVE_CUTOFF_EV,
     diagnose::quality::PARTIAL_WAVE_TAIL_TOLERANCE,
+    diagnose::quality::PROJECTOR_TAIL_TOLERANCE,
     diagnose::sp_roots::{diagnose_sp_roots, RootKind},
     diagnose::view::Smooth,
     generate::assemble::COUPLING_ASYMMETRY_TOLERANCE,
@@ -347,6 +349,40 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
     if !hard_waves.is_empty() {
         tail_row = tail_row.with_detail(format!("hard partial waves {}", hard_waves.join(", ")));
     }
+    // Reported, never refused (decision of 2026-12-20): the tail of a partial wave does not predict
+    // the plane-wave cutoff convergence, which the T2 rows measure directly (section 15.8 of the
+    // v3-v4 comparison); the row stays in the table with its detail.
+    tail_row = tail_row.advisory();
+    // The projectors themselves: the function the nonlocal operator reads at every wave vector of a
+    // plane-wave basis. A file whose projectors keep spectral weight above the 900 eV wave vector
+    // has a crystal energy that keeps falling with the cutoff (copper at `q_cut` 5: 1.1 eV from 900
+    // to 1800 eV) and a pressure offset, whatever its partial waves keep.
+    let projector_fractions = projector_tails(ctx, ds)?;
+    let projector_worst = projector_fractions.values().fold(0., |m: f64, &e| {
+        if m.is_nan() || e.is_nan() {
+            f64::NAN
+        } else {
+            m.max(e)
+        }
+    });
+    let mut projector_row = Row::at_most(
+        "G7",
+        format!("projectors: spectral weight above the {PARTIAL_WAVE_CUTOFF_EV:.0} eV wave vector"),
+        projector_worst,
+        PROJECTOR_TAIL_TOLERANCE,
+    );
+    let hard_projectors = projector_fractions
+        .iter()
+        .filter(|(_, &e)| !(e <= PROJECTOR_TAIL_TOLERANCE))
+        .map(|(&(l, index), &e)| format!("l={l} projector {index}: {e:.3}"))
+        .collect::<Vec<_>>();
+    if !hard_projectors.is_empty() {
+        projector_row = projector_row.with_detail(format!(
+            "projectors not band-limited {}",
+            hard_projectors.join(", ")
+        ));
+    }
+    projector_row = projector_row.advisory();
     let spacing = match working_spacing(ctx, ds)? {
         Some(h) => Row::at_most(
             "G7",
@@ -366,7 +402,7 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
             row
         }
     };
-    Ok(vec![hardness_row, tail_row, spacing])
+    Ok(vec![hardness_row, tail_row, projector_row, spacing])
 }
 
 /// G8: the widest sphere against the shortest bonds of the element (`bond`, Bohr, when the caller

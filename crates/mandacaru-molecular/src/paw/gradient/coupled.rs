@@ -25,11 +25,7 @@ use num_complex::Complex;
 type CVector<R> = DVector<Complex<R>>;
 type CMatrix<R> = DMatrix<Complex<R>>;
 
-fn sym(m: &DMatrix<f64>) -> DMatrix<f64> {
-    (m + m.transpose()) * 0.5
-}
-
-/// [`sym`] in the calculation's scalar.
+/// The symmetric part of `m`, in the calculation's scalar.
 fn lifted_sym<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<R> {
     (m + m.transpose()) * R::constant(0.5)
 }
@@ -122,7 +118,7 @@ impl Setup {
             scatter(&action, grid.as_mut_slice());
         }
 
-        let atoms = self.screened_atoms(ctx, omega, exact_fraction)?;
+        let atoms = self.screened_atoms::<R>(ctx, omega, exact_fraction)?;
         let channels = compensation::screened_channels(self, integrals, omega)?;
         let nch = channels.len();
         let (_, projected) = projections::project(self, integrals, pseudo)?;
@@ -317,8 +313,8 @@ impl Setup {
     /// `M` at fixed `M`. Three per atom.
     ///
     /// The directions, the pseudo-orbitals and the force are in the scalar `R` of `integrals`;
-    /// the spheres' polarization functional (its occupations, kernel and changes) is held in
-    /// float64, as everywhere it is evaluated, and its projector operators are rounded once.
+    /// the spheres' polarization functional (its occupations, kernel and changes) is evaluated in
+    /// that scalar too.
     pub fn hybrid_sphere_derivative<R: crate::real::MolecularReal>(
         &self,
         integrals: &MolecularIntegrals<R>,
@@ -333,7 +329,7 @@ impl Setup {
         if [d0, p, t].iter().flatten().any(|x| x.shape() != (m, m)) {
             return Err(invalid("the sphere directions must match the basis"));
         }
-        let atoms = self.screened_atoms(ctx, omega, fraction)?;
+        let atoms = self.screened_atoms::<R>(ctx, omega, fraction)?;
         // Pseudo-orbitals of each matrix and spin (signed weights), tagged by their matrix.
         let mut orbitals = Vec::new();
         let mut role = Vec::new();
@@ -363,36 +359,43 @@ impl Setup {
         for (a, &species) in self.atoms.iter().enumerate() {
             let size = self.species_terms[species].projectors.len();
             // `n[matrix][spin]` in the projector layout.
-            let mut n = [[(); 2]; 3].map(|row| row.map(|_| DMatrix::<f64>::zeros(size, size)));
-            let wide: Vec<DVector<f64>> =
-                projected[a].iter().map(|x| x.map(|v| v.report())).collect();
+            let mut n = [[(); 2]; 3].map(|row| row.map(|_| DMatrix::<R>::zeros(size, size)));
             for (o, orbital) in orbitals.iter().enumerate() {
-                let x = &wide[o];
-                n[role[o]][orbital.spin] += x * x.transpose() * orbital.weight.report();
+                let x = &projected[a][o];
+                n[role[o]][orbital.spin] += x * x.transpose() * orbital.weight;
             }
             let polarization = &atoms[species].polarization;
-            let ground = polarization.evaluate(ctx, &n[0][0], &n[0][1])?;
-            let kernel = polarization.kernel(ctx, &n[0][0], &n[0][1])?;
-            let along_p = polarization.linear_response(&kernel, &n[1][0], &n[1][1])?;
-            let along_t = polarization.linear_response(&kernel, &n[2][0], &n[2][1])?;
-            let second = polarization.second_change(&n[0][0], &n[0][1], &n[2][0], &n[2][1])?;
-            let v = sym(&atoms[species].v);
+            let ground = R::polarization(polarization, ctx, &n[0][0], &n[0][1])?;
+            let kernel = R::polarization_kernel(polarization, ctx, &n[0][0], &n[0][1])?;
+            let along_p =
+                R::polarization_linear_response(polarization, &kernel, &n[1][0], &n[1][1])?;
+            let along_t =
+                R::polarization_linear_response(polarization, &kernel, &n[2][0], &n[2][1])?;
+            let second = R::polarization_second_change(
+                polarization,
+                &n[0][0],
+                &n[0][1],
+                &n[2][0],
+                &n[2][1],
+            )?;
+            let v = lifted_sym(&atoms[species].v.map(R::constant));
             let ground = [&ground.up, &ground.down];
+            let two = R::constant(2.);
             let operator = |r: usize, s: usize| match r {
-                0 => sym(&(&along_p[s] + &second[s] * 2.)),
-                1 => &v + sym(ground[s]),
-                _ => sym(&along_t[s]) * 2.,
+                0 => lifted_sym(&(&along_p[s] + &second[s] * two)),
+                1 => &v + lifted_sym(ground[s]),
+                _ => lifted_sym(&along_t[s]) * two,
             };
             let operators = [0, 1, 2].map(|r| [0, 1].map(|s| operator(r, s)));
+            let scale = R::constant(-2.);
             pi.push(
                 orbitals
                     .iter()
                     .enumerate()
                     .map(|(o, orbital)| {
-                        (&operators[role[o]][orbital.spin]
-                            * &wide[o]
-                            * (-2. * orbital.weight.report() * fraction))
-                            .map(R::constant)
+                        &operators[role[o]][orbital.spin]
+                            * &projected[a][o]
+                            * (scale * orbital.weight * R::constant(fraction))
                     })
                     .collect(),
             );

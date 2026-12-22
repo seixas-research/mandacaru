@@ -50,16 +50,7 @@ fn molecule() -> (Geometry, SpatialGrid) {
 
 fn chain_float64(ctx: &Context) -> MolecularIntegrals<f64> {
     let (geometry, grid) = molecule();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        BASIS,
-        "spectral",
-        Some(1e-10),
-        Precision::Float64,
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, BASIS, "spectral", Some(1e-10)).unwrap()
 }
 
 fn chain_float32(ctx: &Context) -> MolecularIntegrals<f32> {

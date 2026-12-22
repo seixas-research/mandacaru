@@ -16,7 +16,7 @@ from .basis_recipe import basis_entries, basis_tables
 
 def build(driver, geometry):
     from ase.data import chemical_symbols
-    from ..basis.filtering import resolve_filter_cutoff
+    from .filter_cap import resolve_filter
     from ..pseudopotentials.families import lookup_family
 
     spec = {"name": driver.basis} if isinstance(driver.basis, str) else driver.basis
@@ -49,10 +49,8 @@ def build(driver, geometry):
         # grid_spacing is in Angstrom whatever the geometry's units.
         spacing = _native.length_to_bohr(float(driver._grid_spacing), "angstrom")
         grid = _native.SpatialGrid.from_geometry(geometry.native(), [spacing, spacing, spacing])
-    cutoff = resolve_filter_cutoff(
-        options.get("filter_cutoff"), _native.grid_step_max_norm(grid.step_bohr)
-    )
-    driver._basis_report = report = dict(confinement={}, polarization={}, diffuse={}, options=options, cutoff=cutoff, species=species)
+    cutoff, _, capped = resolve_filter(options.get("filter_cutoff"), _native.grid_step_max_norm(grid.step_bohr))
+    driver._basis_report = report = dict(confinement={}, polarization={}, diffuse={}, options=options, capped=capped, cutoff=cutoff, species=species)
     tables_of = basis_tables(driver.context, family, options, species, cutoff, report)
     arrays = {}
 
@@ -69,12 +67,11 @@ def build(driver, geometry):
         atoms=[unique.index(s) for s in symbols],
         species=[],
         basis=[],
-        spin_orbit=any(species[symbol].has_spin_orbit for symbol in unique),
         **({"hubbard": driver._hubbard_u} if getattr(driver, "_hubbard_u", None) is not None else {}),
         **({"functional": driver.xc} if driver.method == "dft" else {}),
     )
     # Spin-collinear Hartree-Fock cannot carry spin-orbit coupling; GHF, DFT, and quantum solvers can.
-    if metadata["spin_orbit"] and driver.method in ("rhf", "uhf"):
+    if driver.method in ("rhf", "uhf") and any(species[symbol].has_spin_orbit for symbol in unique):
         raise NotImplementedError("spin-collinear Hartree-Fock on a spin-orbit dataset needs method='ghf', a variational solver, or 'dft'")
     for index, symbol in enumerate(unique):
         payload, record = record_of(species[symbol])

@@ -49,7 +49,7 @@ const KINETIC: u64 = 4;
 const SOLVATED: u64 = 8;
 const KINETIC_POTENTIAL: u64 = 16;
 
-fn identity(c: &Crystal, options: &Options) -> [(String, String); 4] {
+fn identity<R: PeriodicReal>(c: &Crystal<R>, options: &Options) -> [(String, String); 4] {
     [
         ("system".to_string(), system_digest(c)),
         (
@@ -174,18 +174,21 @@ fn decode_blocking(words: &[u64], shown: &dyn std::fmt::Display) -> Result<Vec<P
     Ok(out)
 }
 
-fn flat_complex<'a>(values: impl Iterator<Item = &'a Complex<f64>>) -> Vec<f64> {
+fn flat_complex<'a, R: PeriodicReal>(values: impl Iterator<Item = &'a Complex<R>>) -> Vec<R> {
     values.flat_map(|z| [z.re, z.im]).collect()
 }
 
-fn unflat(values: &[f64]) -> Vec<Complex<f64>> {
+fn unflat<R: PeriodicReal>(values: &[R]) -> Vec<Complex<R>> {
     values
         .chunks_exact(2)
         .map(|pair| Complex::new(pair[0], pair[1]))
         .collect()
 }
 
-impl Crystal {
+impl<R: PeriodicReal + mandacaru_math::storage::Sample> Crystal<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// Refuses, before any SCF, a crystal whose converged state the file does not carry: DFT+U
     /// (the shell occupations are not in it), an external electric field (its grid is not) and a
     /// crystal that holds the points of some ranks only.
@@ -203,7 +206,7 @@ impl Crystal {
     /// (atomically). Refuses a crystal or a result the file does not carry.
     pub fn save_state(
         &self,
-        result: &PeriodicResult,
+        result: &PeriodicResult<R>,
         options: &Options,
         path: &Path,
     ) -> Result<()> {
@@ -257,20 +260,20 @@ impl Crystal {
         let kpoints: Vec<f64> = self
             .points
             .iter()
-            .flat_map(|p| [p.fractional[0], p.fractional[1], p.fractional[2], p.weight])
+            .flat_map(|p| [p.fractional[0], p.fractional[1], p.fractional[2], p.weight.report()])
             .collect();
         let scalars = [
-            result.energy,
-            result.free_energy,
-            result.extrapolated_energy,
-            result.fermi,
-            result.magnetization,
-            result.terms[0],
-            result.terms[1],
-            result.terms[2],
-            result.terms[3],
-            result.terms[4],
-            result.spin_orbit_energy.unwrap_or(0.),
+            result.energy.report(),
+            result.free_energy.report(),
+            result.extrapolated_energy.report(),
+            result.fermi.report(),
+            result.magnetization.report(),
+            result.terms[0].report(),
+            result.terms[1].report(),
+            result.terms[2].report(),
+            result.terms[3].report(),
+            result.terms[4].report(),
+            result.spin_orbit_energy.map_or(0., |e| e.report()),
         ];
         let history: Vec<f64> = result
             .history
@@ -303,8 +306,8 @@ impl Crystal {
                 s.residual,
             ]
         });
-        let eigenvalues: Vec<f64> = result.eigenvalues.iter().flatten().copied().collect();
-        let occupations: Vec<f64> = result.occupations.iter().flatten().copied().collect();
+        let eigenvalues: Vec<R> = result.eigenvalues.iter().flatten().copied().collect();
+        let occupations: Vec<R> = result.occupations.iter().flatten().copied().collect();
         let mut dims = Vec::with_capacity(2 * tasks);
         write_as(path, KIND, &named, self.precision, sections, |file| {
             file.put_indices("shape", &shape)?;
@@ -351,7 +354,7 @@ impl Crystal {
     /// file written for another crystal, another PAW dataset, another functional or precision or
     /// other physical options, a damaged or edited file, and a file of another format version are
     /// refused by name; so is a section whose size is not the one this crystal gives it.
-    pub fn load_state(&self, options: &Options, path: &Path) -> Result<PeriodicResult> {
+    pub fn load_state(&self, options: &Options, path: &Path) -> Result<PeriodicResult<R>> {
         self.require_state_support()?;
         let ctx = &self.context;
         let identity = identity(self, options);
@@ -438,7 +441,7 @@ impl Crystal {
         let kpoints = exact(ctx, &mut reader, "kpoints")?;
         for (point, stored) in self.points.iter().zip(kpoints.chunks_exact(4)) {
             let same = (0..3).all(|a| stored[a].to_bits() == point.fractional[a].to_bits())
-                && stored[3].to_bits() == point.weight.to_bits();
+                && stored[3].to_bits() == point.weight.report().to_bits();
             if !same {
                 return Err(invalid(format!(
                     "{shown} holds another k-point mesh than this crystal's"
@@ -476,27 +479,27 @@ impl Crystal {
         } else {
             None
         };
-        let table = |reader: &mut Reader, name: &str| -> Result<Vec<Vec<f64>>> {
-            let flat = reader.get(name)?;
+        let table = |reader: &mut Reader, name: &str| -> Result<Vec<Vec<R>>> {
+            let flat = reader.get_as::<R>(name)?;
             let _copy = ctx.reserve(product(&[flat.len(), 8])?)?;
             Ok(flat
                 .chunks_exact(bands.max(1))
-                .map(<[f64]>::to_vec)
+                .map(<[R]>::to_vec)
                 .collect())
         };
         let eigenvalues = table(&mut reader, "eigenvalues")?;
         let occupations = table(&mut reader, "occupations")?;
-        let real = |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<f64>> {
-            let values = reader.get(name)?;
-            let mut out = ctx.allocate::<f64>(len)?;
+        let real = |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<R>> {
+            let values = reader.get_as::<R>(name)?;
+            let mut out = ctx.allocate::<R>(len)?;
             out.as_mut_slice().copy_from_slice(&values);
             Ok(out)
         };
         let complex =
-            |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<Complex<f64>>> {
-                let values = reader.get(name)?;
+            |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<Complex<R>>> {
+                let values = reader.get_as::<R>(name)?;
                 let _pairs = ctx.reserve(product(&[values.len(), 8])?)?;
-                let mut out = ctx.allocate::<Complex<f64>>(len)?;
+                let mut out = ctx.allocate::<Complex<R>>(len)?;
                 out.as_mut_slice().copy_from_slice(&unflat(&values));
                 Ok(out)
             };
@@ -511,7 +514,7 @@ impl Crystal {
             .then(|| real(&mut reader, "kinetic_potential", kinetic))
             .transpose()?;
         let archive = ctx.offloads(product(&[tasks, self.m, self.m, 32])?);
-        let stored_list = |reader: &mut Reader, group: &str| -> Result<Vec<StoredMatrix>> {
+        let stored_list = |reader: &mut Reader, group: &str| -> Result<Vec<StoredMatrix<R>>> {
             let dims = reader.get_indices(&format!("{group}dims"))?;
             if dims.len() != 2 * tasks {
                 return Err(invalid(format!(
@@ -527,7 +530,7 @@ impl Crystal {
                     )));
                 }
                 sizes(&*reader, &format!("{group}{i}"), 2 * rows * columns)?;
-                let values = reader.get(&format!("{group}{i}"))?;
+                let values = reader.get_as::<R>(&format!("{group}{i}"))?;
                 // The pairs and the matrix built from them, held beside the section.
                 let _pairs = ctx.reserve(product(&[values.len(), 8])?)?;
                 let matrix = DMatrix::from_vec(rows, columns, unflat(&values));
@@ -548,10 +551,10 @@ impl Crystal {
             decode_blocking(&words, &shown)?
         };
         let mut result = PeriodicResult {
-            energy: scalars[0],
-            free_energy: scalars[1],
-            extrapolated_energy: scalars[2],
-            fermi: scalars[3],
+            energy: R::constant(scalars[0]),
+            free_energy: R::constant(scalars[1]),
+            extrapolated_energy: R::constant(scalars[2]),
+            fermi: R::constant(scalars[3]),
             converged: flags & CONVERGED != 0,
             history,
             eigenvalues,
@@ -564,9 +567,9 @@ impl Crystal {
             moment_potential,
             kinetic_density,
             kinetic_potential,
-            terms: [scalars[5], scalars[6], scalars[7], scalars[8], scalars[9]],
-            magnetization: scalars[4],
-            spin_orbit_energy: (flags & SPIN_ORBIT != 0).then_some(scalars[10]),
+            terms: [5, 6, 7, 8, 9].map(|i| R::constant(scalars[i])),
+            magnetization: R::constant(scalars[4]),
+            spin_orbit_energy: (flags & SPIN_ORBIT != 0).then(|| R::constant(scalars[10])),
             hubbard_energy: None,
             hubbard: None,
             sphere: None,

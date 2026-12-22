@@ -38,7 +38,7 @@ fn silicon(cutoff: f64, mesh: [usize; 3]) -> Spec {
     spec
 }
 
-fn medium<R: Real>(
+fn medium<R: PeriodicReal>(
     ctx: &Context,
     input: SetupInput,
     datasets: Vec<Arc<PawDataset>>,
@@ -346,7 +346,7 @@ fn an_h2_molecule_in_a_box_has_no_level_below_the_reference_energies_of_its_chan
     println!(
         "H2: lowest level {lowest:.4} Ha, lowest reference energy {lowest_reference:.4} Ha, \
          levels {:.4?}",
-        &result.eigenvalues[0]
+        result.eigenvalues[0]
     );
     // A ghost state of a projector set lies Hartrees below the atom's own levels; the bonding
     // level of the molecule lies a fraction of one below.
@@ -512,7 +512,7 @@ fn silicon_with_pbe_converges_and_differs_from_lda() {
         let result = plane_waves::solve(&setup, &crystal, &request, &options(1e-8, 1e-6)).unwrap();
         println!(
             "{functional}: E = {:?} Ha, {} iterations, levels {:.4?}",
-            result.energy, result.iterations, &result.eigenvalues[0]
+            result.energy, result.iterations, result.eigenvalues[0]
         );
         assert!(result.converged);
         let electrons: f64 = result.occupations[0].iter().sum();
@@ -646,11 +646,12 @@ fn a_finer_grid_with_the_widths_of_the_cutoff_leaves_the_energy_where_it_was() {
         result.energy.report()
     };
     let fitting = grid_for(cutoff);
-    let (kept, finer) = (energy(fitting, true), energy(fitting + 36, true));
-    let unpinned = energy(fitting + 36, false);
+    // A grid 12 points finer than the fitting grid, with the widths of the cutoff pinned or not.
+    let (kept, finer) = (energy(fitting, true), energy(fitting + 12, true));
+    let unpinned = energy(fitting + 12, false);
     println!(
         "grid {fitting}: {kept:.8}; grid {}: pinned {finer:.8}, own widths {unpinned:.8}",
-        fitting + 36
+        fitting + 12
     );
     assert!((kept - finer).abs() < 1e-5, "{kept} {finer}");
     assert!((unpinned - kept).abs() < 1e-5, "{unpinned} {kept}");

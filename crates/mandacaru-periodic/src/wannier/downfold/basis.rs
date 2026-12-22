@@ -19,24 +19,29 @@ use super::{
     pairs::{coulomb_rows, Mode, Pairs},
     streamed::{Grid, Streamed, SupercellEngine},
 };
-use crate::{invalid, response, Crystal, KPoint};
-use mandacaru_math::{product, Buffer, Result, C64};
+use crate::{invalid, real::PeriodicReal, response, Crystal, KPoint};
+use mandacaru_math::{product, Buffer, Real, Result, C64};
 use mandacaru_paw::pair_leaves::PairColumns;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::{f64::consts::PI, sync::Arc};
 
 /// The smooth parts of the supercell functions of a frame on the supercell grid (C order of
 /// [`Cell::total`]), `values[a * points + g]`, real; with the largest imaginary part the image
 /// sums left (relative to the largest value).
-pub struct BasisSamples {
-    pub values: Vec<f64>,
+pub struct BasisSamples<R: mandacaru_math::Real = f64> {
+    pub values: Vec<R>,
     pub points: usize,
     pub imaginary: f64,
 }
 
 /// The gauge `U_{mu a}(k) = sum_R X_{R mu, a} e^{-2 pi i k.R}` of the frame `X` at each mesh point
 /// of `cell` (`points[t]` at the mesh coordinates of the cell `t`).
-fn gauges(cell: &Cell, points: &[KPoint], frame: &DMatrix<f64>) -> Result<Vec<DMatrix<C64>>> {
+fn gauges<R: PeriodicReal>(
+    cell: &Cell,
+    points: &[KPoint<R>],
+    frame: &DMatrix<R>,
+) -> Result<Vec<DMatrix<Complex<R>>>> {
     let cells = cell.cells;
     if points.len() != cells || frame.nrows() % cells != 0 {
         return Err(invalid(
@@ -51,12 +56,18 @@ fn gauges(cell: &Cell, points: &[KPoint], frame: &DMatrix<f64>) -> Result<Vec<DM
         .iter()
         .map(|point| {
             let k = point.fractional;
+            // Each phase is formed in float64 and rounded once into the scalar of the run; the
+            // sum over the cells is taken in it.
             DMatrix::from_fn(m, frame.ncols(), |mu, a| {
                 (0..cells)
                     .map(|r| {
                         let v = cell.cell_vector(r);
                         let angle = -2. * PI * (0..3).map(|x| k[x] * v[x] as f64).sum::<f64>();
-                        C64::from_polar(frame[(r * m + mu, a)], angle)
+                        let weight = frame[(r * m + mu, a)];
+                        Complex::new(
+                            weight * R::constant(angle.cos()),
+                            weight * R::constant(angle.sin()),
+                        )
                     })
                     .sum()
             })
@@ -67,20 +78,20 @@ fn gauges(cell: &Cell, points: &[KPoint], frame: &DMatrix<f64>) -> Result<Vec<DM
 /// The functions of `frame`, whose rows are the primitive functions `chi U` (`harmonics`, `U`:
 /// the crystal's rows to the supercell's), from the Bloch sums `psi` of the crystal's rows; the
 /// projections of `points` are in the supercell's rows (`U^H C`).
-fn functions(
-    crystal: &Crystal,
+fn functions<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     cell: &Cell,
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-) -> Result<super::functions::Functions> {
-    let gauges: Vec<DMatrix<C64>> = gauges(cell, points, frame)?
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+) -> Result<super::functions::Functions<R>> {
+    let gauges: Vec<DMatrix<Complex<R>>> = gauges(cell, points, frame)?
         .into_iter()
         .map(|g| harmonics * g)
         .collect();
-    let projections: Vec<DMatrix<C64>> =
+    let projections: Vec<DMatrix<Complex<R>>> =
         points.iter().map(|p| harmonics * &p.projections).collect();
-    let sources: Vec<Source<'_>> = points
+    let sources: Vec<Source<'_, R>> = points
         .iter()
         .zip(&gauges)
         .zip(&projections)
@@ -110,31 +121,33 @@ fn functions(
 /// move on the grid) on the crystal's cell grid with the matching rows of the gauges, `O(m_atom
 /// r n)` against the `O(r^2 n)` of the functions' supercell values. The values of any block of
 /// the functions are formed when asked for ([`Motion::values`]).
-struct Motion<'a> {
-    crystal: &'a Crystal,
+struct Motion<'a, R: PeriodicReal = f64> {
+    crystal: &'a Crystal<R>,
     cell: &'a Cell,
     fractional: Vec<[f64; 3]>,
     samples: Vec<mandacaru_math::storage::ComplexSamples>,
-    owned_gauges: Vec<DMatrix<C64>>,
-    coefficients: Vec<Buffer<C64>>,
+    owned_gauges: Vec<DMatrix<Complex<R>>>,
+    coefficients: Vec<Buffer<Complex<R>>>,
     /// The largest gap between the sampled Bloch sums and the crystal's own `psi` (relative to
     /// the largest value): the two must be the same functions for the derivative to be theirs.
     gap: f64,
 }
 
-impl<'a> Motion<'a> {
+impl<'a, R: PeriodicReal> Motion<'a, R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     fn new(
-        crystal: &'a Crystal,
+        crystal: &'a Crystal<R>,
         setup: &response::setup::Setup,
         cell: &'a Cell,
-        points: &[KPoint],
-        gauges: &[DMatrix<C64>],
-        gradients: &[[DMatrix<C64>; 3]],
+        points: &[KPoint<R>],
+        gauges: &[DMatrix<Complex<R>>],
+        gradients: &[[DMatrix<Complex<R>>; 3]],
         atom: usize,
         axis: usize,
     ) -> Result<Self> {
         use crate::{setup::pulay::block_samples, setup::pulay::Mesh};
-        use mandacaru_math::storage::ComplexSamples;
         let ctx = &crystal.context;
         let n = crystal.grid.index.points();
         let m = crystal.m;
@@ -151,7 +164,7 @@ impl<'a> Motion<'a> {
         let mut samples = Vec::with_capacity(points.len());
         let mut slopes = Vec::with_capacity(points.len());
         for (point, gradient) in points.iter().zip(gradients) {
-            let (values, derivatives) = block_samples(
+            let (values, derivatives) = block_samples::<R>(
                 ctx,
                 setup.shells(),
                 setup.lattice(),
@@ -160,12 +173,13 @@ impl<'a> Motion<'a> {
                 &(0..n),
                 true,
             )?;
-            let psi = point.psi.read_range(ctx, 0, m * n)?;
-            for (a, b) in values.as_slice().iter().zip(psi.iter()) {
-                gap = gap.max((a - b).norm());
-                largest = largest.max(b.norm());
+            let mut held = ctx.allocate::<Complex<R>>(m * n)?;
+            let psi = R::rows(&point.psi, 0, held.as_mut_slice())?;
+            for (a, b) in values.as_slice().iter().zip(psi) {
+                gap = gap.max(nalgebra::ComplexField::modulus(*a - *b).report());
+                largest = largest.max(nalgebra::ComplexField::modulus(*b).report());
             }
-            let mut moving = ctx.allocate::<C64>(product(&[owned.len(), n])?)?;
+            let mut moving = ctx.allocate::<Complex<R>>(product(&[owned.len(), n])?)?;
             let slope = derivatives[axis].as_slice();
             for (row, &mu) in owned.iter().enumerate() {
                 for (to, from) in moving.as_mut_slice()[row * n..][..n]
@@ -175,25 +189,25 @@ impl<'a> Motion<'a> {
                     *to = -from;
                 }
             }
-            samples.push(ComplexSamples::Float64(moving));
+            samples.push(R::stored(moving));
             let g = &gradient[axis];
             slopes.push(DMatrix::from_fn(m, crystal.p, |mu, j| {
                 let rows = if owners[mu] == atom {
                     g[(mu, j)]
                 } else {
-                    C64::default()
+                    Complex::default()
                 };
                 let columns = if projector_atoms[j] == atom {
                     g[(mu, j)]
                 } else {
-                    C64::default()
+                    Complex::default()
                 };
                 rows - columns
             }));
         }
         let frame_functions = gauges.first().map_or(0, |g| g.ncols());
         let ids: Vec<usize> = (0..frame_functions).collect();
-        let sources: Vec<ProjectorSource<'_>> = points
+        let sources: Vec<ProjectorSource<'_, R>> = points
             .iter()
             .zip(gauges)
             .zip(&slopes)
@@ -223,12 +237,12 @@ impl<'a> Motion<'a> {
     /// `d chi / d eps_ab = sum_T e^{ik.T} (d_a phi)(y) y_b` and `dC_ab` with rigid spheres).
     #[allow(clippy::too_many_arguments)]
     fn strain(
-        crystal: &'a Crystal,
+        crystal: &'a Crystal<R>,
         setup: &response::setup::Setup,
         cell: &'a Cell,
-        points: &[KPoint],
-        gauges: &[DMatrix<C64>],
-        strains: &[[[DMatrix<C64>; 3]; 3]],
+        points: &[KPoint<R>],
+        gauges: &[DMatrix<Complex<R>>],
+        strains: &[[[DMatrix<Complex<R>>; 3]; 3]],
         a: usize,
         b: usize,
     ) -> Result<Self> {
@@ -237,7 +251,6 @@ impl<'a> Motion<'a> {
             shells::{DenseRows, Sampling},
             strain_samples::weighted_derivatives,
         };
-        use mandacaru_math::storage::ComplexSamples;
         let ctx = &crystal.context;
         let n = crystal.grid.index.points();
         let m = crystal.m;
@@ -248,8 +261,8 @@ impl<'a> Motion<'a> {
         let mut samples = Vec::with_capacity(points.len());
         let mut slopes = Vec::with_capacity(points.len());
         for (point, point_strains) in points.iter().zip(strains) {
-            let mut moving = ctx.allocate::<C64>(product(&[m, n])?)?;
-            weighted_derivatives(
+            let mut moving = ctx.allocate::<Complex<R>>(product(&[m, n])?)?;
+            weighted_derivatives::<R>(
                 ctx,
                 setup.shells(),
                 &Sampling {
@@ -262,12 +275,12 @@ impl<'a> Motion<'a> {
                 b,
                 &mut DenseRows::new(moving.as_mut_slice(), m, n),
             )?;
-            samples.push(ComplexSamples::Float64(moving));
+            samples.push(R::stored(moving));
             slopes.push(point_strains[a][b].clone());
         }
         let frame_functions = gauges.first().map_or(0, |g| g.ncols());
         let ids: Vec<usize> = (0..frame_functions).collect();
-        let sources: Vec<ProjectorSource<'_>> = points
+        let sources: Vec<ProjectorSource<'_, R>> = points
             .iter()
             .zip(gauges)
             .zip(&slopes)
@@ -291,8 +304,8 @@ impl<'a> Motion<'a> {
     }
 
     /// The grid values of the functions `ids` (supercell values, `[pt]`).
-    fn values(&self, ids: std::ops::Range<usize>) -> Result<Vec<Buffer<C64>>> {
-        let sources: Vec<GridSource<'_>> = self
+    fn values(&self, ids: std::ops::Range<usize>) -> Result<Vec<Buffer<Complex<R>>>> {
+        let sources: Vec<GridSource<'_, R>> = self
             .fractional
             .iter()
             .zip(&self.samples)
@@ -315,17 +328,17 @@ impl<'a> Motion<'a> {
 /// coefficients. The frame's functions on the grid are not held: every set of functions the
 /// passes build forms them a block of grid points at a time from the Bloch samples
 /// ([`Moving::frame`]).
-struct Moving<'a> {
-    crystal: &'a Crystal,
-    points: &'a [KPoint],
+struct Moving<'a, R: PeriodicReal = f64> {
+    crystal: &'a Crystal<R>,
+    points: &'a [KPoint<R>],
     setup: Arc<response::setup::Setup>,
     cell: Cell,
-    gauges: Vec<DMatrix<C64>>,
+    gauges: Vec<DMatrix<Complex<R>>>,
     /// The frame's functions' projector coefficients (its `values` are empty).
-    coefficients: Functions,
-    grid: Arc<Grid>,
-    gradients: std::sync::OnceLock<Vec<[DMatrix<C64>; 3]>>,
-    strain_projections: std::sync::OnceLock<Vec<[[DMatrix<C64>; 3]; 3]>>,
+    coefficients: Functions<R>,
+    grid: Arc<Grid<R>>,
+    gradients: std::sync::OnceLock<Vec<[DMatrix<Complex<R>>; 3]>>,
+    strain_projections: std::sync::OnceLock<Vec<[[DMatrix<Complex<R>>; 3]; 3]>>,
 }
 
 /// The number of blocks a pass splits its `r` moving functions into: a set forms the frame's `r`
@@ -367,23 +380,26 @@ fn pass_blocks(count: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
         .map(move |start| start..(start + PASS_FORMS).min(count))
 }
 
-impl<'a> Moving<'a> {
+impl<'a, R: PeriodicReal> Moving<'a, R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     fn new(
-        crystal: &'a Crystal,
+        crystal: &'a Crystal<R>,
         size: [usize; 3],
-        points: &'a [KPoint],
-        harmonics: &DMatrix<C64>,
-        frame: &DMatrix<f64>,
-        engine: &SupercellEngine,
+        points: &'a [KPoint<R>],
+        harmonics: &DMatrix<Complex<R>>,
+        frame: &DMatrix<R>,
+        engine: &SupercellEngine<R>,
     ) -> Result<Self> {
         engine.require(crystal, size)?;
         let (setup, grid) = (engine.setup().clone(), engine.grid().clone());
         let cell = grid.cell().clone();
-        let gauges: Vec<DMatrix<C64>> = gauges(&cell, points, frame)?
+        let gauges: Vec<DMatrix<Complex<R>>> = gauges(&cell, points, frame)?
             .into_iter()
             .map(|g| harmonics * g)
             .collect();
-        let sources: Vec<ProjectorSource<'_>> = points
+        let sources: Vec<ProjectorSource<'_, R>> = points
             .iter()
             .zip(&gauges)
             .map(|(point, gauge)| ProjectorSource {
@@ -415,7 +431,7 @@ impl<'a> Moving<'a> {
     }
 
     /// The derivative functions of the motion of `atom` along `axis`.
-    fn motion(&self, atom: usize, axis: usize) -> Result<Motion<'_>> {
+    fn motion(&self, atom: usize, axis: usize) -> Result<Motion<'_, R>> {
         Motion::new(
             self.crystal,
             &self.setup,
@@ -429,7 +445,7 @@ impl<'a> Moving<'a> {
     }
 
     /// The strain tangent functions `d phi_p / d eps_ab`.
-    fn strain_motion(&self, a: usize, b: usize) -> Result<Motion<'_>> {
+    fn strain_motion(&self, a: usize, b: usize) -> Result<Motion<'_, R>> {
         Motion::strain(
             self.crystal,
             &self.setup,
@@ -444,11 +460,11 @@ impl<'a> Moving<'a> {
 
     /// `dC_ab` at every Bloch point, formed once via [`ProjectionTable`] and shared across all 9
     /// strain entries.
-    fn projection_strains(&self) -> Result<&[[[DMatrix<C64>; 3]; 3]]> {
+    fn projection_strains(&self) -> Result<&[[[DMatrix<Complex<R>>; 3]; 3]]> {
         if let Some(strains) = self.strain_projections.get() {
             return Ok(strains);
         }
-        let table = crate::setup::projection_table::ProjectionTable::new(
+        let table = crate::setup::projection_table::ProjectionTable::<R>::new(
             &self.crystal.context,
             self.setup.shells(),
             self.setup.lattice(),
@@ -465,7 +481,7 @@ impl<'a> Moving<'a> {
         let mut built = Vec::with_capacity(self.points.len());
         for point in self.points {
             let mut tangents = table.strain(point.k, &directions)?.into_iter();
-            let entry: [[DMatrix<C64>; 3]; 3] = std::array::from_fn(|_| {
+            let entry: [[DMatrix<Complex<R>>; 3]; 3] = std::array::from_fn(|_| {
                 std::array::from_fn(|_| tangents.next().unwrap_or_else(|| DMatrix::zeros(0, 0)))
             });
             built.push(entry);
@@ -477,7 +493,7 @@ impl<'a> Moving<'a> {
     /// center, `[axis]` at every Bloch point ([`crate::setup::pulay::projection_gradient`]
     /// gives the three axes at once): the same for every atom and axis, formed by the first
     /// motion and read by the others.
-    fn projection_gradients(&self) -> Result<&[[DMatrix<C64>; 3]]> {
+    fn projection_gradients(&self) -> Result<&[[DMatrix<Complex<R>>; 3]]> {
         if let Some(gradients) = self.gradients.get() {
             return Ok(gradients);
         }
@@ -485,7 +501,7 @@ impl<'a> Moving<'a> {
             .points
             .iter()
             .map(|point| {
-                crate::setup::pulay::projection_gradient(
+                crate::setup::pulay::projection_gradient::<R>(
                     &self.crystal.context,
                     self.setup.shells(),
                     self.setup.lattice(),
@@ -499,8 +515,8 @@ impl<'a> Moving<'a> {
 
     /// The frame's functions, formed from the Bloch samples a block of grid points at a time: the
     /// functions `chi U` of the crystal's rows with the gauges, none held whole on the grid.
-    fn frame(&self) -> Result<Former<'_>> {
-        let sources: Vec<GridSource<'_>> = self
+    fn frame(&self) -> Result<Former<'_, R>> {
+        let sources: Vec<GridSource<'_, R>> = self
             .points
             .iter()
             .zip(&self.gauges)
@@ -515,7 +531,7 @@ impl<'a> Moving<'a> {
     }
 
     /// The frame's own functions on the supercell's grid.
-    fn base_streamed(&self) -> Result<Streamed<'_>> {
+    fn base_streamed(&self) -> Result<Streamed<'_, R>> {
         Streamed::extended(
             self.crystal,
             &self.setup,
@@ -528,7 +544,11 @@ impl<'a> Moving<'a> {
 
     /// The frame's functions `[phi_0 .. phi_{r-1}]` (formed by blocks) and the derivative
     /// functions `ids` of `motion` after them, `[.., d phi_ids]`, on the supercell's grid.
-    fn streamed(&self, motion: &Motion<'_>, ids: std::ops::Range<usize>) -> Result<Streamed<'_>> {
+    fn streamed(
+        &self,
+        motion: &Motion<'_, R>,
+        ids: std::ops::Range<usize>,
+    ) -> Result<Streamed<'_, R>> {
         let ctx = &self.crystal.context;
         let mut coefficients = Vec::with_capacity(self.coefficients.ids.len() + ids.len());
         for c in &self.coefficients.coefficients {
@@ -561,25 +581,25 @@ impl<'a> Moving<'a> {
 /// asked for by its index and built on demand: the engine contracts [`FORM_BLOCK`] forms at a
 /// time, so a density a caller holds in factored form is never held as `r x r` matrices beside
 /// the weights and the contracted values of every form.
-pub trait CoulombForms {
+pub trait CoulombForms<R: Real = f64> {
     /// The number of forms.
     fn count(&self) -> usize;
     /// The weight `lambda_k` of form `k`.
-    fn lambda(&self, k: usize) -> f64;
+    fn lambda(&self, k: usize) -> R;
     /// The symmetric `r x r` matrix `x_k` of form `k`.
-    fn dense(&self, k: usize) -> DMatrix<f64>;
+    fn dense(&self, k: usize) -> DMatrix<R>;
 }
 
-impl CoulombForms for Vec<(f64, DMatrix<f64>)> {
+impl<R: Real> CoulombForms<R> for Vec<(R, DMatrix<R>)> {
     fn count(&self) -> usize {
         self.len()
     }
 
-    fn lambda(&self, k: usize) -> f64 {
+    fn lambda(&self, k: usize) -> R {
         self[k].0
     }
 
-    fn dense(&self, k: usize) -> DMatrix<f64> {
+    fn dense(&self, k: usize) -> DMatrix<R> {
         self[k].1.clone()
     }
 }
@@ -599,16 +619,16 @@ fn blocks(count: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
 
 /// The forms `range` of a set: their weights `lambda` and matrices `x` (`r x r`), the memory
 /// reserved for them and for the `n x n` weight sets built from them.
-struct Block {
-    lambda: Vec<f64>,
-    x: Vec<DMatrix<f64>>,
+struct Block<R: Real = f64> {
+    lambda: Vec<R>,
+    x: Vec<DMatrix<R>>,
     _held: mandacaru_math::Reservation,
 }
 
-impl Block {
+impl<R: Real> Block<R> {
     fn new(
         ctx: &mandacaru_math::Context,
-        forms: &dyn CoulombForms,
+        forms: &dyn CoulombForms<R>,
         range: std::ops::Range<usize>,
         r: usize,
         n: usize,
@@ -634,14 +654,14 @@ impl Block {
 
     /// The weight sets of the block over `n` functions (the frame's `r` first, the rest zero),
     /// `w[p * n + q] = x[p, q]`.
-    fn weights(&self, n: usize) -> Vec<Vec<C64>> {
+    fn weights(&self, n: usize) -> Vec<Vec<Complex<R>>> {
         self.x
             .iter()
             .map(|x| {
-                let mut w = vec![C64::default(); n * n];
+                let mut w = vec![Complex::new(R::ZERO, R::ZERO); n * n];
                 for p in 0..x.nrows() {
                     for q in 0..x.ncols() {
-                        w[p * n + q] = C64::new(x[(p, q)], 0.);
+                        w[p * n + q] = Complex::new(x[(p, q)], R::ZERO);
                     }
                 }
                 w
@@ -655,15 +675,18 @@ impl Block {
 /// primitive functions) on the supercell of `size`, from `points`, the Bloch points of the
 /// crystal of the mesh in the crystal's own rows: the pair engine of the supercell's integrals,
 /// the periodic kernel.
-pub fn two_body_energies(
-    crystal: &Crystal,
+pub fn two_body_energies<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
-) -> Result<Vec<f64>> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
+) -> Result<Vec<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let r = frame.ncols();
     let streamed = moving.base_streamed()?;
@@ -675,10 +698,11 @@ pub fn two_body_energies(
         let width = block.x.len();
         for (j, x) in block.x.iter().enumerate() {
             let lambda = block.lambda[j];
-            let mut energy = C64::default();
+            let mut energy = Complex::new(R::ZERO, R::ZERO);
             for p in 0..r {
                 for q in 0..r {
-                    energy += 0.5 * lambda * x[(p, q)] * values[(p * r + q) * width + j];
+                    energy += values[(p * r + q) * width + j]
+                        .scale(R::constant(0.5) * lambda * x[(p, q)]);
                 }
             }
             energies.push(energy.re);
@@ -689,21 +713,21 @@ pub fn two_body_energies(
 
 /// The explicit derivative of the two-body energy of the PAW-LCAO supercell at fixed raw-AO
 /// coefficients, per primitive atom (all its images moving with it), Hartree per Bohr.
-pub struct TwoBodyGradient {
+pub struct TwoBodyGradient<R: Real = f64> {
     /// The functions' motion: the smooth products, the coefficients of the compensation charges
     /// and of the one-center remainder (`lambda_k (d rho_k|rho_k)` at fixed shapes).
-    pub functions: Vec<[f64; 3]>,
+    pub functions: Vec<[R; 3]>,
     /// The compensation shapes' motion (`-iG` of the moving atom's channels).
-    pub shapes: Vec<[f64; 3]>,
+    pub shapes: Vec<[R; 3]>,
     /// The largest imaginary part of a term before its real part was taken.
     pub imaginary: f64,
     /// The largest gap between the sampled Bloch sums and the crystal's (relative).
     pub samples: f64,
 }
 
-impl TwoBodyGradient {
+impl<R: Real> TwoBodyGradient<R> {
     /// `functions + shapes`.
-    pub fn total(&self) -> Vec<[f64; 3]> {
+    pub fn total(&self) -> Vec<[R; 3]> {
         self.functions
             .iter()
             .zip(&self.shapes)
@@ -729,65 +753,74 @@ impl TwoBodyGradient {
 /// `engine` is the supercell's grid tables and setup, which this call reads and does not build:
 /// the energy engine's own ([`BasisCoulomb::engine`]) when its integrals are alive, or a new one
 /// ([`SupercellEngine::new`]); an engine of another crystal or supercell is refused by name.
-pub fn two_body_gradient(
-    crystal: &Crystal,
+pub fn two_body_gradient<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
-) -> Result<TwoBodyGradient> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
+) -> Result<TwoBodyGradient<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     two_body_gradient_with(crystal, size, points, harmonics, frame, forms, engine, true)
 }
 
 /// [`two_body_gradient`] without the one-center remainder (`onsite_contracted`), differentiating
 /// the smooth + compensation pair integrals of [`BasisCoulomb`] alone.
-pub fn two_body_gradient_without_onsite(
-    crystal: &Crystal,
+pub fn two_body_gradient_without_onsite<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
-) -> Result<TwoBodyGradient> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
+) -> Result<TwoBodyGradient<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     two_body_gradient_with(
         crystal, size, points, harmonics, frame, forms, engine, false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn two_body_gradient_with(
-    crystal: &Crystal,
+fn two_body_gradient_with<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
     include_onsite: bool,
-) -> Result<TwoBodyGradient> {
+) -> Result<TwoBodyGradient<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let ctx = &crystal.context;
     let r = frame.ncols();
     let atoms = moving.setup.sites().atoms.len();
     let count = forms.count();
     let mut out = TwoBodyGradient {
-        functions: vec![[0.; 3]; atoms],
-        shapes: vec![[0.; 3]; atoms],
+        functions: vec![[R::ZERO; 3]; atoms],
+        shapes: vec![[R::ZERO; 3]; atoms],
         imaginary: 0.,
         samples: 0.,
     };
     let base = moving.base_streamed()?;
-    let mut shapes = vec![[C64::default(); 3]; atoms];
+    let mut shapes = vec![[Complex::new(R::ZERO, R::ZERO); 3]; atoms];
     for range in blocks(count) {
         let block = Block::new(ctx, forms, range, r, r)?;
         let motions = base.shape_motions(&moving.setup, &block.weights(r))?;
         for (atom, motion) in motions.iter().enumerate() {
             for axis in 0..3 {
                 for (m, lambda) in motion.iter().zip(&block.lambda) {
-                    shapes[atom][axis] += m[axis] * *lambda;
+                    shapes[atom][axis] += m[axis].scale(*lambda);
                 }
             }
         }
@@ -795,7 +828,7 @@ fn two_body_gradient_with(
     for (atom, sums) in shapes.iter().enumerate() {
         for (axis, sum) in sums.iter().enumerate() {
             out.shapes[atom][axis] = sum.re;
-            out.imaginary = out.imaginary.max(sum.im.abs());
+            out.imaginary = out.imaginary.max(sum.im.mag().report());
         }
     }
     for atom in 0..atoms {
@@ -804,23 +837,26 @@ fn two_body_gradient_with(
             out.samples = out.samples.max(motion.gap);
             let sum = contract_motion(&moving, &base, &motion, r, forms, include_onsite)?;
             out.functions[atom][axis] = sum.re;
-            out.imaginary = out.imaginary.max(sum.im.abs());
+            out.imaginary = out.imaginary.max(sum.im.mag().report());
         }
     }
     Ok(out)
 }
 
-fn contract_motion(
-    moving: &Moving<'_>,
-    base: &Streamed<'_>,
-    motion: &Motion<'_>,
+fn contract_motion<R: PeriodicReal>(
+    moving: &Moving<'_, R>,
+    base: &Streamed<'_, R>,
+    motion: &Motion<'_, R>,
     r: usize,
-    forms: &dyn CoulombForms,
+    forms: &dyn CoulombForms<R>,
     include_onsite: bool,
-) -> Result<C64> {
+) -> Result<Complex<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let ctx = &moving.crystal.context;
     let count = forms.count();
-    let mut sum = C64::default();
+    let mut sum = Complex::new(R::ZERO, R::ZERO);
     for range in pass_blocks(count) {
         // The potentials of the densities of these forms come from the frame's functions
         // alone: formed once, then held while the moving functions pass in blocks.
@@ -853,7 +889,8 @@ fn contract_motion(
                     for q in 0..r {
                         let first = (k * 2 * r + q) * width + j;
                         let second = (k * 2 * r + r + q) * width + j;
-                        sum += lambda * (x[(p, q)] * values[first] + x[(q, p)] * values[second]);
+                        sum += (values[first].scale(x[(p, q)]) + values[second].scale(x[(q, p)]))
+                            .scale(lambda);
                     }
                 }
             }
@@ -864,16 +901,16 @@ fn contract_motion(
 
 /// The explicit strain derivative of the two-body energy of the PAW-LCAO supercell at fixed
 /// raw-AO coefficients, Hartree, all 9 entries `dE_2 / d eps_ab`.
-pub struct TwoBodyStress {
-    pub functions: [[f64; 3]; 3],
-    pub jacobian: [[f64; 3]; 3],
-    pub kernel: [[f64; 3]; 3],
-    pub shapes: [[f64; 3]; 3],
+pub struct TwoBodyStress<R: Real = f64> {
+    pub functions: [[R; 3]; 3],
+    pub jacobian: [[R; 3]; 3],
+    pub kernel: [[R; 3]; 3],
+    pub shapes: [[R; 3]; 3],
     pub imaginary: f64,
 }
 
-impl TwoBodyStress {
-    pub fn total(&self) -> [[f64; 3]; 3] {
+impl<R: Real> TwoBodyStress<R> {
+    pub fn total(&self) -> [[R; 3]; 3] {
         std::array::from_fn(|a| {
             std::array::from_fn(|b| {
                 self.functions[a][b] + self.jacobian[a][b] + self.kernel[a][b] + self.shapes[a][b]
@@ -884,54 +921,63 @@ impl TwoBodyStress {
 
 /// `d/d eps_ab [1/2 sum_k lambda_k (rho_k|rho_k)]` at fixed frame coefficients (counterpart of
 /// [`two_body_gradient`] for crystal strain).
-pub fn two_body_stress(
-    crystal: &Crystal,
+pub fn two_body_stress<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
-) -> Result<TwoBodyStress> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
+) -> Result<TwoBodyStress<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     two_body_stress_with(crystal, size, points, harmonics, frame, forms, engine, true)
 }
 
 /// [`two_body_stress`] without the one-center remainder (`include_onsite = false`), for
 /// `PairAction` derivatives of `Eri::Translated`.
-pub fn two_body_stress_without_onsite(
-    crystal: &Crystal,
+pub fn two_body_stress_without_onsite<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
-) -> Result<TwoBodyStress> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
+) -> Result<TwoBodyStress<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     two_body_stress_with(
         crystal, size, points, harmonics, frame, forms, engine, false,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn two_body_stress_with(
-    crystal: &Crystal,
+fn two_body_stress_with<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-    forms: &dyn CoulombForms,
-    engine: &SupercellEngine,
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    forms: &dyn CoulombForms<R>,
+    engine: &SupercellEngine<R>,
     include_onsite: bool,
-) -> Result<TwoBodyStress> {
+) -> Result<TwoBodyStress<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let ctx = &crystal.context;
     let r = frame.ncols();
     let count = forms.count();
     let mut out = TwoBodyStress {
-        functions: [[0.; 3]; 3],
-        jacobian: [[0.; 3]; 3],
-        kernel: [[0.; 3]; 3],
-        shapes: [[0.; 3]; 3],
+        functions: [[R::ZERO; 3]; 3],
+        jacobian: [[R::ZERO; 3]; 3],
+        kernel: [[R::ZERO; 3]; 3],
+        shapes: [[R::ZERO; 3]; 3],
         imaginary: 0.,
     };
     let base = moving.base_streamed()?;
@@ -941,11 +987,11 @@ fn two_body_stress_with(
         for (term, lambda) in grid_terms.iter().zip(&block.lambda) {
             for a in 0..3 {
                 for b in 0..3 {
-                    out.jacobian[a][b] += lambda * term.jacobian[a][b];
-                    out.kernel[a][b] += lambda * term.kernel[a][b];
-                    let s = term.shapes[a][b] * *lambda;
+                    out.jacobian[a][b] += *lambda * term.jacobian[a][b];
+                    out.kernel[a][b] += *lambda * term.kernel[a][b];
+                    let s = term.shapes[a][b].scale(*lambda);
                     out.shapes[a][b] += s.re;
-                    out.imaginary = out.imaginary.max(s.im.abs());
+                    out.imaginary = out.imaginary.max(s.im.mag().report());
                 }
             }
         }
@@ -955,14 +1001,14 @@ fn two_body_stress_with(
             let motion = moving.strain_motion(a, b)?;
             let sum = contract_motion(&moving, &base, &motion, r, forms, include_onsite)?;
             out.functions[a][b] = sum.re;
-            out.imaginary = out.imaginary.max(sum.im.abs());
+            out.imaginary = out.imaginary.max(sum.im.mag().report());
         }
     }
     Ok(out)
 }
 
 /// Metric and charge derivatives along Cartesian axes plus sample count.
-pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
+pub type MetricGradient<R = f64> = ([DMatrix<Complex<R>>; 3], [DMatrix<Complex<R>>; 3], f64);
 
 /// The center derivative of the frame's overlap, `d<phi_p|S|phi_q> / d tau_axis` for the motion
 /// of `atom` (arguments as in [`two_body_energies`]), from the pair densities of
@@ -970,19 +1016,22 @@ pub type MetricGradient = ([DMatrix<C64>; 3], [DMatrix<C64>; 3], f64);
 /// [`Streamed::norms`]; with the same from the pair densities' `G = 0` charge (the compensation
 /// charges' monopoles), and the gap of the sampled Bloch sums. For the gates of the derivative
 /// functions: the overlap derivative is the one the one-body part already has.
-pub fn metric_gradient(
-    crystal: &Crystal,
+pub fn metric_gradient<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
     atom: usize,
-    engine: &SupercellEngine,
-) -> Result<MetricGradient> {
+    engine: &SupercellEngine<R>,
+) -> Result<MetricGradient<R>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
     let r = frame.ncols();
-    let mut metric: [DMatrix<C64>; 3] = std::array::from_fn(|_| DMatrix::zeros(r, r));
-    let mut charge: [DMatrix<C64>; 3] = std::array::from_fn(|_| DMatrix::zeros(r, r));
+    let mut metric: [DMatrix<Complex<R>>; 3] = std::array::from_fn(|_| DMatrix::zeros(r, r));
+    let mut charge: [DMatrix<Complex<R>>; 3] = std::array::from_fn(|_| DMatrix::zeros(r, r));
     let mut samples = 0f64;
     for axis in 0..3 {
         let motion = moving.motion(atom, axis)?;
@@ -1007,29 +1056,33 @@ pub fn metric_gradient(
 
 /// The smooth parts of the functions of `frame` on the supercell of `size` (rows as in
 /// [`basis_two_body`]).
-pub fn basis_samples(
-    crystal: &Crystal,
+pub fn basis_samples<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     size: [usize; 3],
-    points: &[KPoint],
-    harmonics: &DMatrix<C64>,
-    frame: &DMatrix<f64>,
-) -> Result<BasisSamples> {
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+) -> Result<BasisSamples<R>> {
     let cell = Cell::of(crystal, size)?;
     let built = functions(crystal, &cell, points, harmonics, frame)?;
     let total = cell.points();
     let mut values = Vec::with_capacity(product(&[frame.ncols(), total])?);
-    let (mut imaginary, mut largest) = (0f64, 0f64);
+    let (mut imaginary, mut largest) = (R::ZERO, R::ZERO);
     for f in &built.values {
         for v in f.as_slice() {
-            imaginary = imaginary.max(v.im.abs());
-            largest = largest.max(v.re.abs());
+            if v.im.mag() > imaginary {
+                imaginary = v.im.mag();
+            }
+            if v.re.mag() > largest {
+                largest = v.re.mag();
+            }
             values.push(v.re);
         }
     }
     Ok(BasisSamples {
         values,
         points: total,
-        imaginary: imaginary / largest.max(1e-300),
+        imaginary: (imaginary / if largest > R::ZERO { largest } else { R::ONE }).report(),
     })
 }
 
@@ -1070,14 +1123,14 @@ impl Packing {
     }
 
     /// The real parts of the diagonal `(pr|pr)` of every packed pair.
-    fn diagonal(&self, values: &[C64]) -> Vec<f64> {
-        let imaginary = values.iter().fold(0f64, |a, v| a.max(v.im.abs()));
+    fn diagonal<R: Real>(&self, values: &[Complex<R>]) -> Vec<R> {
+        let imaginary = values.iter().fold(0f64, |a, v| a.max(v.im.mag().report()));
         self.note(imaginary, 0.);
         values.iter().map(|v| v.re).collect()
     }
 
     /// The packed real symmetric column from `values[q * n + s]`, `(pr|qs)` of one pivot.
-    fn column(&self, values: &[C64]) -> Vec<f64> {
+    fn column<R: Real>(&self, values: &[Complex<R>]) -> Vec<R> {
         let n = self.n;
         let (mut imaginary, mut asymmetry) = (0f64, 0f64);
         let column = self
@@ -1085,9 +1138,9 @@ impl Packing {
             .iter()
             .map(|&(q, s)| {
                 let (a, b) = (values[q * n + s], values[s * n + q]);
-                imaginary = imaginary.max(a.im.abs()).max(b.im.abs());
-                asymmetry = asymmetry.max((a.re - b.re).abs());
-                0.5 * (a.re + b.re)
+                imaginary = imaginary.max(a.im.mag().report()).max(b.im.mag().report());
+                asymmetry = asymmetry.max((a.re - b.re).mag().report());
+                R::constant(0.5) * (a.re + b.re)
             })
             .collect();
         self.note(imaginary, asymmetry);
@@ -1097,16 +1150,22 @@ impl Packing {
 
 /// The one-center remainder the columns of a supercell leave out, as signed rank-one pair terms
 /// ([`super::pairs::onsite_factors`]), reserved through `ctx`.
-fn onsite_correction(
+fn onsite_correction<R: PeriodicReal>(
     ctx: &mandacaru_math::Context,
     setup: &response::setup::Setup,
     cell: &Cell,
-    pairs: &Pairs,
+    pairs: &Pairs<R>,
 ) -> Result<mandacaru_paw::pair_leaves::PairCorrection> {
     let (factors, weights) = super::pairs::onsite_factors(ctx, setup, cell, pairs)?;
     let memory = ctx.reserve(product(&[factors.len().max(1), pairs.n, pairs.n, 8])?)?;
+    // The leaves are stored widened (exactly) in float64: each is rounded once into the scalar
+    // of a contraction.
     Ok(mandacaru_paw::pair_leaves::PairCorrection::dense_only(
-        weights.into_iter().zip(factors).collect(),
+        weights
+            .into_iter()
+            .zip(factors)
+            .map(|(w, f)| (w.report(), f.map(|v| v.report())))
+            .collect(),
         memory,
     ))
 }
@@ -1119,24 +1178,27 @@ fn onsite_correction(
 /// products and the compensation charges, a positive semidefinite Coulomb form; the one-center
 /// remainder, which is not one (the N2 chain's pair matrix has eigenvalues down to -4.7e-6 Ha with
 /// it), is [`BasisCoulomb::onsite`].
-pub struct BasisCoulomb {
-    engine: SupercellEngine,
-    streamed: Streamed<'static>,
+pub struct BasisCoulomb<R: PeriodicReal = f64> {
+    engine: SupercellEngine<R>,
+    streamed: Streamed<'static, R>,
     packing: Packing,
     /// `<phi_p|S|phi_q>` from the grid and the projectors: the identity for an orthonormal frame.
-    pub metric: DMatrix<C64>,
+    pub metric: DMatrix<Complex<R>>,
 }
 
-impl BasisCoulomb {
+impl<R: PeriodicReal> BasisCoulomb<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The functions of the real frame `frame` (`(N m) x n`, rows `R m + mu` of the primitive
     /// functions `chi U`, `U = harmonics`) on the supercell of `size`, from the crystal's Bloch
     /// sums `points` at the mesh coordinates of its cells.
     pub fn new(
-        crystal: &Crystal,
+        crystal: &Crystal<R>,
         size: [usize; 3],
-        points: &[KPoint],
-        harmonics: &DMatrix<C64>,
-        frame: &DMatrix<f64>,
+        points: &[KPoint<R>],
+        harmonics: &DMatrix<Complex<R>>,
+        frame: &DMatrix<R>,
     ) -> Result<Self> {
         let setup = SupercellEngine::setup_of(crystal)?;
         let cell = Cell::of(crystal, size)?;
@@ -1154,7 +1216,7 @@ impl BasisCoulomb {
 
     /// The grid tables and the setup these columns are built on: handed to the force engine
     /// ([`two_body_gradient`]) of the same supercell, which then builds neither.
-    pub fn engine(&self) -> SupercellEngine {
+    pub fn engine(&self) -> SupercellEngine<R> {
         self.engine.clone()
     }
 
@@ -1174,9 +1236,9 @@ impl BasisCoulomb {
     /// `kappas[s]` (`m x m` symmetric in the Lowdin frame) and `pivots[s] = (a_s, b_s)`.
     pub fn pair_frame_gradient(
         &self,
-        kappas: &[DMatrix<f64>],
+        kappas: &[DMatrix<R>],
         pivots: &[(usize, usize)],
-    ) -> Result<DMatrix<f64>> {
+    ) -> Result<DMatrix<R>> {
         let m = self.packing.n;
         if kappas.len() != pivots.len()
             || kappas.iter().any(|k| k.shape() != (m, m))
@@ -1186,7 +1248,7 @@ impl BasisCoulomb {
                 "the pair-frame kernels and pivots must match the Lowdin basis",
             ));
         }
-        let mut out = DMatrix::<f64>::zeros(m, m);
+        let mut out = DMatrix::<R>::zeros(m, m);
         if kappas.is_empty() {
             return Ok(out);
         }
@@ -1194,13 +1256,13 @@ impl BasisCoulomb {
         for start in (0..kappas.len()).step_by(FORM_BLOCK) {
             let end = (start + FORM_BLOCK).min(kappas.len());
             let batch = end - start;
-            let weights: Vec<Vec<C64>> = kappas[start..end]
+            let weights: Vec<Vec<Complex<R>>> = kappas[start..end]
                 .iter()
                 .map(|k| {
                     let mut w = Vec::with_capacity(m * m);
                     for p in 0..m {
                         for q in 0..m {
-                            w.push(C64::new(k[(p, q)], 0.));
+                            w.push(Complex::new(k[(p, q)], R::ZERO));
                         }
                     }
                     w
@@ -1238,7 +1300,10 @@ impl BasisCoulomb {
     }
 }
 
-impl PairColumns for BasisCoulomb {
+impl<R: PeriodicReal> PairColumns<R> for BasisCoulomb<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     fn m(&self) -> usize {
         self.packing.n
     }
@@ -1247,13 +1312,13 @@ impl PairColumns for BasisCoulomb {
         self.packing.departures()
     }
 
-    fn diagonal(&self) -> Result<Vec<f64>> {
+    fn diagonal(&self) -> Result<Vec<R>> {
         Ok(self
             .packing
             .diagonal(&self.streamed.diagonal(&self.packing.indices)?))
     }
 
-    fn column(&self, pivot: usize) -> Result<Vec<f64>> {
+    fn column(&self, pivot: usize) -> Result<Vec<R>> {
         let (p, r) = self.packing.pivot(pivot)?;
         Ok(self.packing.column(&self.streamed.column(p, r)?))
     }
@@ -1263,24 +1328,27 @@ impl PairColumns for BasisCoulomb {
 /// supercell grid, [`super::pairs::coulomb_rows`]): the reference the streamed [`BasisCoulomb`]
 /// is gated against (`paw_supercell_columns`), `n^2 x points x 16` bytes where the streamed
 /// columns hold `n x points x 16`.
-pub struct StoredColumns {
+pub struct StoredColumns<R: PeriodicReal = f64> {
     context: mandacaru_math::Context,
     setup: response::setup::Setup,
     cell: Cell,
-    pairs: Pairs,
+    pairs: Pairs<R>,
     packing: Packing,
     /// `<phi_p|S|phi_q>` from the stored pairs ([`Pairs::norms`]).
-    pub metric: DMatrix<C64>,
+    pub metric: DMatrix<Complex<R>>,
 }
 
-impl StoredColumns {
+impl<R: PeriodicReal> StoredColumns<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// The pair densities of the functions of `frame` (arguments as [`BasisCoulomb::new`]).
     pub fn new(
-        crystal: &Crystal,
+        crystal: &Crystal<R>,
         size: [usize; 3],
-        points: &[KPoint],
-        harmonics: &DMatrix<C64>,
-        frame: &DMatrix<f64>,
+        points: &[KPoint<R>],
+        harmonics: &DMatrix<Complex<R>>,
+        frame: &DMatrix<R>,
     ) -> Result<Self> {
         let setup = response::setup::Setup::new(crystal)?;
         let cell = Cell::of(crystal, size)?;
@@ -1299,7 +1367,7 @@ impl StoredColumns {
         })
     }
 
-    fn rows(&self, rows: &[usize], diagonal: bool) -> Result<Vec<C64>> {
+    fn rows(&self, rows: &[usize], diagonal: bool) -> Result<Vec<Complex<R>>> {
         Ok(coulomb_rows(
             &self.context,
             &self.setup,
@@ -1312,7 +1380,10 @@ impl StoredColumns {
     }
 }
 
-impl PairColumns for StoredColumns {
+impl<R: PeriodicReal> PairColumns<R> for StoredColumns<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     fn m(&self) -> usize {
         self.packing.n
     }
@@ -1321,7 +1392,7 @@ impl PairColumns for StoredColumns {
         self.packing.departures()
     }
 
-    fn diagonal(&self) -> Result<Vec<f64>> {
+    fn diagonal(&self) -> Result<Vec<R>> {
         let n = self.packing.n;
         let rows: Vec<usize> = self
             .packing
@@ -1332,7 +1403,7 @@ impl PairColumns for StoredColumns {
         Ok(self.packing.diagonal(&self.rows(&rows, true)?))
     }
 
-    fn column(&self, pivot: usize) -> Result<Vec<f64>> {
+    fn column(&self, pivot: usize) -> Result<Vec<R>> {
         let (p, r) = self.packing.pivot(pivot)?;
         Ok(self
             .packing
@@ -1347,13 +1418,15 @@ impl PairColumns for StoredColumns {
 /// (`paw::atom_terms::hartree_fock_onsite_channels`): the reference atom's one-center screening
 /// replaced by the interaction of the electrons themselves, and the frozen core's exchange with the
 /// valence. One owner with the molecule's Hartree-Fock Hamiltonian, which refuses the same cores.
-pub fn hartree_fock_onsite(crystal: &Crystal) -> Result<DMatrix<C64>> {
+pub fn hartree_fock_onsite<R: crate::real::PeriodicReal>(
+    crystal: &Crystal<R>,
+) -> Result<DMatrix<Complex<R>>> {
     let ctx = &crystal.context;
     let setup = response::setup::Setup::new(crystal)?;
     let p = crystal.p;
     let owners = setup.projector_atoms();
     let labels = setup.projector_labels();
-    let mut out = DMatrix::<C64>::zeros(p, p);
+    let mut out = DMatrix::<Complex<R>>::zeros(p, p);
     let mut cache: std::collections::BTreeMap<
         usize,
         Vec<mandacaru_paw::atom_terms::HartreeFockChannel>,
@@ -1377,7 +1450,7 @@ pub fn hartree_fock_onsite(crystal: &Crystal) -> Result<DMatrix<C64>> {
                 let channel = channels.iter().find(|c| c.l == li).ok_or_else(|| {
                     invalid("a projector channel has no Hartree-Fock one-center block")
                 })?;
-                out[(i, j)] = C64::new(channel.onsite[(ri, rj)], 0.);
+                out[(i, j)] = Complex::new(R::constant(channel.onsite[(ri, rj)]), R::ZERO);
             }
         }
     }

@@ -19,8 +19,58 @@ fn all_finite<T: Real>(values: &[T]) -> bool {
     values.iter().all(|v| v.is_finite_value())
 }
 
+/// A running sum of many terms in the scalar `R`: the plain running sum at float64 (bit for bit),
+/// a Neumaier-compensated one at a scalar whose long series are compensated
+/// ([`Real::COMPENSATED_SERIES`], float32), where the plain sum of tens of thousands of
+/// quadrature terms loses tens of epsilons.
+#[derive(Clone, Copy)]
+pub struct Series<R: Real> {
+    sum: R,
+    lost: R,
+}
+impl<R: Real> Series<R> {
+    /// The empty sum.
+    pub fn new() -> Self {
+        Self {
+            sum: R::ZERO,
+            lost: R::ZERO,
+        }
+    }
+    /// Add `term`.
+    #[inline]
+    pub fn add(&mut self, term: R) {
+        if R::COMPENSATED_SERIES {
+            let total = self.sum + term;
+            self.lost += if self.sum.mag() >= term.mag() {
+                (self.sum - total) + term
+            } else {
+                (term - total) + self.sum
+            };
+            self.sum = total;
+        } else {
+            self.sum += term;
+        }
+    }
+    /// The sum of the terms added.
+    pub fn value(&self) -> R {
+        self.sum + self.lost
+    }
+}
+impl<R: Real> Default for Series<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A bounded sum of outer products of streamed quadrature samples, in the precision `T`. Matrix
 /// products retain signed weights and do not change the integration rule.
+///
+/// At a scalar whose long series are compensated ([`Real::COMPENSATED_SERIES`], float32) the
+/// samples are summed in short tiles, each tile's product is added to the running matrix with a
+/// Neumaier compensation, and the compensation joins the matrix at [`Self::finish`]: a sum of
+/// tens of thousands of products keeps a few epsilons of error instead of the tens a long
+/// float32 dot product and a plain running sum lose. Float64 keeps its tiles and its plain sum,
+/// bit for bit.
 pub struct PointAccumulator<T: Real = f64> {
     context: Context,
     rows: usize,
@@ -30,10 +80,30 @@ pub struct PointAccumulator<T: Real = f64> {
     left: Buffer<T>,
     right: Buffer<T>,
     matrix: Buffer<T>,
+    /// The product of one tile and the running compensation (compensated scalars only).
+    compensation: Option<(Buffer<T>, Buffer<T>)>,
 }
 impl<T: Real> PointAccumulator<T> {
+    /// The points of a tile: 2048, and 128 for a compensated scalar (a tile's own dot product is
+    /// then short, and the tiles are added with the compensation).
+    fn tile() -> usize {
+        if T::COMPENSATED_SERIES {
+            128
+        } else {
+            2048
+        }
+    }
+    /// The bytes of an accumulator of `rows x columns`: the two tiles of samples and the matrix,
+    /// and for a compensated scalar the tile's product and the compensation.
+    pub fn bytes(rows: usize, columns: usize) -> Result<usize> {
+        let tile = Self::tile();
+        let matrices = if T::COMPENSATED_SERIES { 3 } else { 1 };
+        product(&[rows + columns, tile, size_of::<T>()])?
+            .checked_add(product(&[rows, columns, matrices, size_of::<T>()])?)
+            .ok_or(Error::Overflow)
+    }
     pub fn new(ctx: &Context, rows: usize, columns: usize) -> Result<Self> {
-        let tile = 2048;
+        let tile = Self::tile();
         Ok(Self {
             context: ctx.clone(),
             rows,
@@ -43,6 +113,14 @@ impl<T: Real> PointAccumulator<T> {
             left: ctx.allocate(product(&[rows, tile])?)?,
             right: ctx.allocate(product(&[columns, tile])?)?,
             matrix: ctx.allocate(product(&[rows, columns])?)?,
+            compensation: if T::COMPENSATED_SERIES {
+                Some((
+                    ctx.allocate(product(&[rows, columns])?)?,
+                    ctx.allocate(product(&[rows, columns])?)?,
+                ))
+            } else {
+                None
+            },
         })
     }
     pub fn push(&mut self, left: &[T], right: &[T]) -> Result<()> {
@@ -73,9 +151,7 @@ impl<T: Real> PointAccumulator<T> {
         if self.filled == 0 {
             return Ok(());
         }
-        gemm::multiply_in(
-            &self.context,
-            false,
+        let (left, right) = (
             MatrixRef {
                 values: self.left.as_slice(),
                 rows: self.rows,
@@ -88,20 +164,69 @@ impl<T: Real> PointAccumulator<T> {
                 columns: self.columns,
                 leading: self.tile,
             },
-            MatrixMut {
-                values: self.matrix.as_mut_slice(),
-                rows: self.rows,
-                columns: self.columns,
-                leading: self.rows,
-            },
-            T::ONE,
-            T::ONE,
-        )?;
+        );
+        if let Some((product, residual)) = self.compensation.as_mut() {
+            gemm::multiply_in(
+                &self.context,
+                false,
+                left,
+                right,
+                MatrixMut {
+                    values: product.as_mut_slice(),
+                    rows: self.rows,
+                    columns: self.columns,
+                    leading: self.rows,
+                },
+                T::ONE,
+                T::ZERO,
+            )?;
+            // Neumaier: the rounding of each addition is kept and added at the end.
+            for ((sum, residual), &term) in self
+                .matrix
+                .as_mut_slice()
+                .iter_mut()
+                .zip(residual.as_mut_slice())
+                .zip(product.as_slice())
+            {
+                let total = *sum + term;
+                *residual += if sum.mag() >= term.mag() {
+                    (*sum - total) + term
+                } else {
+                    (term - total) + *sum
+                };
+                *sum = total;
+            }
+        } else {
+            gemm::multiply_in(
+                &self.context,
+                false,
+                left,
+                right,
+                MatrixMut {
+                    values: self.matrix.as_mut_slice(),
+                    rows: self.rows,
+                    columns: self.columns,
+                    leading: self.rows,
+                },
+                T::ONE,
+                T::ONE,
+            )?;
+        }
         self.filled = 0;
         Ok(())
     }
     pub fn finish(mut self) -> Result<Buffer<T>> {
         self.flush()?;
+        if let Some((_, residual)) = self.compensation.take() {
+            for (sum, &kept) in self
+                .matrix
+                .as_mut_slice()
+                .iter_mut()
+                .zip(residual.as_slice())
+            {
+                *sum += kept;
+            }
+        }
         if !all_finite(self.matrix.as_slice()) {
             return Err(Error::Invalid(
                 "quadrature contraction must contain only finite values".into(),

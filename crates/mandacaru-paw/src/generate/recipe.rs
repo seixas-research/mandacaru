@@ -62,6 +62,9 @@ pub struct Recipe {
     /// Raise of the local potential at the origin (Hartree).
     pub local_shift: f64,
     pub q_cut: f64,
+    /// The cutoff of single channels (Bohr^-1), overriding `q_cut` there: a d channel can be hard
+    /// while s and p stay soft. Empty is `q_cut` everywhere.
+    pub q_cut_by_l: BTreeMap<usize, f64>,
     /// Second reference energy above the bound state (Hartree).
     pub energy_offset: f64,
     /// Absolute second reference energies of single channels (Hartree).
@@ -136,6 +139,11 @@ fn policy_functional(functional: &str) -> &str {
 }
 
 impl Recipe {
+    /// The wave-vector cutoff of channel `l` (Bohr^-1).
+    pub fn q_cut_of(&self, l: usize) -> f64 {
+        self.q_cut_by_l.get(&l).copied().unwrap_or(self.q_cut)
+    }
+
     /// The PAW-LCAO recipe of `symbol` in `functional` (`"lda"`, `"pbe"`, `"reg-pbe"`, `"rpbe"`,
     /// `"pbesol"`, or `"r2scan"`): the recipe of the library's files, empty d channel of the sp
     /// elements included ([`elements::empty_d_anchor`]). `request::resolve` starts from this
@@ -218,6 +226,7 @@ impl Recipe {
                 .or_else(|| elements::local_shift(symbol))
                 .unwrap_or(0.),
             q_cut: elements::Q_CUT,
+            q_cut_by_l: BTreeMap::new(),
             energy_offset: repairs::energy_offset(symbol, functional)
                 .or_else(|| repairs::energy_offset(symbol, policy))
                 .or_else(|| elements::energy_offset(symbol))
@@ -304,6 +313,9 @@ impl Recipe {
             ));
         }
         positive("q_cut", self.q_cut)?;
+        for &q in self.q_cut_by_l.values() {
+            positive("q_cut_by_l", q)?;
+        }
         positive("rc_factor", self.rc_factor)?;
         positive("local_factor", self.local_factor)?;
         positive("r_max", self.r_max)?;

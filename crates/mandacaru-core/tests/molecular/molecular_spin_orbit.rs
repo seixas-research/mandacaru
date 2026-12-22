@@ -102,7 +102,7 @@ fn a_gold_atom_has_the_j_split_spin_orbit_spectrum() {
             (species, vec![0], Arrays::new()),
             "raw",
             &analytic_shells(&[0, 1, 2]),
-            &[("spin_orbit", serde_json::json!(true))],
+            &[],
         );
         let h = spin_orbit_term(&integrals)
             .unwrap()

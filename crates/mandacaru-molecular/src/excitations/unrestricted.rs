@@ -22,9 +22,7 @@ use super::{
     invalid,
     lane::{GridLane, GridWork, Kernels, Lanes},
     packed::{GridUse, Group, View},
-    response::{
-        check_reference, local_elements, mo_samples, pair_density, rounded, widened, Factors,
-    },
+    response::{check_reference, local_elements, mo_samples, pair_density, Factors},
     restricted::{
         add_pair_density_on, contract, exchange_products, local_elements_on, spread, Products,
         Selection,
@@ -72,7 +70,7 @@ pub struct Unrestricted<'a, R: MolecularReal = f64> {
     xc: Option<Kernel<R>>,
     factor_coulomb: bool,
     exchange: R,
-    polarization: Option<crate::paw::SphereKernels>,
+    polarization: Option<crate::paw::SphereKernels<R>>,
     meta: Option<xc_kernel::MetaKernel<R>>,
     /// The weights `v_tau,s / n_s` of the current-density term of `A - B` (`[spin][point]`,
     /// r2SCAN only).
@@ -222,8 +220,8 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
         if coupling == realtime::Kernel::Independent {
             return Ok(operator);
         }
-        // The spheres' polarization functional is held in float64.
-        let real: Vec<DMatrix<f64>> = densities.iter().map(|d| d.map(|z| z.re.report())).collect();
+        // The spheres' polarization functional runs in the scalar of the calculation.
+        let real: Vec<DMatrix<R>> = densities.iter().map(|d| d.map(|z| z.re)).collect();
         match (functional.as_deref(), fields) {
             (Some(name), Some(fields)) => {
                 let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
@@ -237,14 +235,10 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                     operator.pair_weights = paw.pairs.weights().collect();
                     for channel in &mut operator.channels {
                         let (co, cv) = (
-                            widened(&channel.orbitals.columns(0, channel.o).into_owned()),
-                            widened(&channel.orbitals.columns(channel.o, channel.v).into_owned()),
+                            channel.orbitals.columns(0, channel.o).into_owned(),
+                            channel.orbitals.columns(channel.o, channel.v).into_owned(),
                         );
-                        channel.pairs = paw
-                            .pairs
-                            .iter()
-                            .map(|(_, b)| rounded(b.block(&co, &cv)))
-                            .collect();
+                        channel.pairs = paw.pairs.iter().map(|(_, b)| b.block(&co, &cv)).collect();
                     }
                 }
                 let requires_tau = mandacaru_models::functional(name)?.requires_tau;
@@ -573,21 +567,19 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                 k[1] += &parts[1];
             }
             if let Some(kernels) = &self.polarization {
-                // The spheres' polarization functional is held in float64: the density changes
-                // are widened exactly, its Fock changes rounded once.
-                let change: Vec<DMatrix<f64>> = (0..2)
+                let change: Vec<DMatrix<R>> = (0..2)
                     .map(|s| {
                         let c = &self.channels[s];
                         let (co, cv) = (c.orbitals.columns(0, c.o), c.orbitals.columns(c.o, c.v));
                         let d = co * &y[s] * cv.transpose();
-                        widened(&(&d + d.transpose()))
+                        &d + d.transpose()
                     })
                     .collect();
                 let focks = kernels.apply(&change[0], &change[1])?;
                 for s in 0..2 {
                     let c = &self.channels[s];
                     let (co, cv) = (c.orbitals.columns(0, c.o), c.orbitals.columns(c.o, c.v));
-                    k[s] -= co.transpose() * rounded::<R>(focks[s].clone()) * cv * self.exchange;
+                    k[s] -= co.transpose() * &focks[s] * cv * self.exchange;
                 }
             }
         }

@@ -29,8 +29,8 @@ def hydrogen(tmp_path=None, **options):
 
 
 def test_the_spectrum_peaks_at_the_bright_casida_root(tmp_path):
-    atoms = hydrogen(tmp_path)
-    rt = atoms.calc.get_real_time(duration=6.0, time_step=0.01, direction="z")
+    atoms = hydrogen(tmp_path, grid_spacing=0.4)
+    rt = atoms.calc.get_real_time(duration=6.0, time_step=0.02, direction="z")
     assert rt.times.shape == (rt.steps + 1,) and rt.dipole.shape == (rt.steps + 1, 3)
     assert rt.propagator == "etrs" and rt.kick == "density" and rt.gauge == "length"
     assert rt.step_width <= rt.step_width_bound
@@ -200,7 +200,10 @@ def test_a_crystal_propagates_in_the_velocity_gauge(tmp_path):
     assert rt.gauge == "velocity" and rt.kernel == "adiabatic" and rt.mesh == (1, 1, 1)
     assert rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
     assert rt.electrons == 2 and len(rt.diamagnetic) == 1 and rt.diamagnetic[0] > 0
-    assert rt.diamagnetic_source == "band sum"
+    # A PAW crystal carries the exact one-center Hartree (v26.12.11): its projected matrices are an
+    # Im D channel the band sum misses, so the adiabatic run measures the static response by
+    # self-consistency at a fixed field, as DFT+U and a meta-GGA do.
+    assert rt.diamagnetic_source == "static field"
     epsilon = rt.dielectric_function(np.linspace(2.0, 30.0, 8), damping=1.0)
     assert epsilon.dtype == np.complex128 and np.all(np.isfinite(epsilon))
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["real_time"]
@@ -253,12 +256,13 @@ def test_a_spin_orbit_crystal_has_its_dielectric_function_and_excitons():
     coupling is negligible, so its tensor is the collinear chain's; its excitons are spinor
     pairs, ``spin="singlet"`` only."""
     energies = [0.0, 10.0, 20.0]
-    collinear = chain().calc.get_dielectric_function(energies, damping=1.0)
-    spinor = chain(paw_dataset="lda-fr")
+    scalar = chain(grid_spacing=0.8 * BOHR)
+    collinear = scalar.calc.get_dielectric_function(energies, damping=1.0)
+    spinor = chain(paw_dataset="lda-fr", grid_spacing=0.8 * BOHR)
     view = spinor.calc.get_dielectric_function(energies, damping=1.0)
     assert np.allclose(view.tensor, collinear.tensor, rtol=1e-6, atol=1e-8)
-    excitons = spinor.calc.get_excitations(4)
-    assert excitons.transitions == 4 * chain().calc.get_excitations(1).transitions
+    excitons = spinor.calc.get_excitations(1)
+    assert excitons.transitions == 4 * scalar.calc.get_excitations(1).transitions
     with pytest.raises(ValueError, match="singlet"):
         spinor.calc.get_excitations(1, spin="triplet")
 
@@ -297,7 +301,9 @@ def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):
     block = parse_output(str(tmp_path / "run.log"))["steps"][-1]["dielectric_function"]
     assert block["kernel"] == "independent" and "static_dielectric_diagonal" in block
     assert view.kpoints_diagonalized == 1
-    assert re.fullmatch(r"operations: \d+, k-points diagonalized: 1 of 1", block["symmetry"]), block["symmetry"]
+    # The projected matrices of the sphere Hartree are not rotated, so a PAW crystal keeps the whole
+    # mesh (here one point) and says why.
+    assert block["symmetry"] == "whole mesh (the projected matrices of the sphere Hartree are not rotated)"
     bse = atoms.calc.get_dielectric_function([5.0], kernel="bse", damping=1.0)
     assert bse.kpoints_diagonalized == bse.kpoints
     assert parse_output(str(tmp_path / "run.log"))["steps"][-1]["dielectric_function"][
@@ -318,16 +324,18 @@ def test_a_crystal_has_a_frequency_domain_dielectric_function(tmp_path):
         hydrogen().calc.get_dielectric_function([5.0])
 
 
-def test_a_crystal_rvv10_propagates_and_r2scan_has_dielectric_and_bse():
-    """W2.1-A: crystal ``pbe+rvv10`` propagates in real time with norm and energy conservation,
-    and crystal ``r2scan`` computes dielectric functions (independent, hartree, long-range, bse)
-    and BSE excitons carrying the exact ``v_tau`` velocity commutator."""
-    rvv = chain(xc="pbe+rvv10", paw_dataset="pbe-sr")
+def test_a_crystal_rvv10_propagates():
+    """W2.1-A: crystal ``pbe+rvv10`` propagates in real time with norm and energy conservation."""
+    rvv = chain(xc="pbe+rvv10", paw_dataset="pbe-sr", grid_spacing=0.8 * BOHR)
     rt = rvv.calc.get_real_time(duration=0.3, time_step=0.01, direction="x")
     assert rt.periodic and rt.worst_norm_error < 1e-10 and rt.energy_drift < 0.05
     assert np.all(np.isfinite(rt.current))
 
-    meta = chain(xc="r2scan")
+
+def test_a_crystal_r2scan_has_dielectric_and_bse():
+    """W2.1-A: crystal ``r2scan`` computes dielectric functions (independent, hartree,
+    long-range, bse) and BSE excitons carrying the exact ``v_tau`` velocity commutator."""
+    meta = chain(xc="r2scan", grid_spacing=0.8 * BOHR)
     for kernel in ("independent", "hartree", "long-range", "bse"):
         view = meta.calc.get_dielectric_function([5.0, 10.0], damping=1.0, kernel=kernel)
         assert view.kernel == kernel

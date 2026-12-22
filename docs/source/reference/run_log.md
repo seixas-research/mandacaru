@@ -201,7 +201,8 @@ the dataset files with the digest of their physics content (`content_sha256`).
     zeta_split: first_zeta: tail norms 0.15, 0.31, 0.54 (norm of the tail, every zeta split from the first)
     projector_basis: raw
     polarization_method: gaussian (quasi-Gaussian: ...)
-    energy_shift: 0.1 eV
+    energy_shift: 0.02 eV
+    semicore_zetas: 2
     confinement_potential: A exp(-(r_c - r_i)/(r - r_i)) / (r_c - r), A = 12 Ha, r_i = 0.6 r_c
     diffuse: off
     filter_cutoff: 5.5415 Bohr^-1 (417.81 eV), filtered (auto: 1 x Nyquist)

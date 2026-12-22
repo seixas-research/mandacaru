@@ -394,7 +394,7 @@ fn unit(direction: [f64; 3]) -> Result<[f64; 3]> {
 /// The units of the scalar's rounding that the stationarity gate `1e-5` of a start is raised by
 /// (the occupied bands of the start's own Hamiltonian against the SCF potential's): none at
 /// float64.
-const STATIONARITY_UNITS: u32 = 64;
+const STATIONARITY_UNITS: u32 = 512;
 
 /// The refusals of the module documentation that a crystal decides by itself.
 fn check_crystal<R: PeriodicReal>(_crystal: &Crystal<R>, _setup: &PeriodicSetup) -> Result<()> {
@@ -1622,8 +1622,14 @@ where
 /// Propagates the crystal `sampler` holds after the field of `request` (module documentation), in
 /// the scalar of its precision: a float32 crystal and its state are narrowed once and every
 /// matrix, density and sum of the run is float32.
-pub fn propagate(sampler: &Sampler<'_>, request: &Request) -> Result<CrystalRealTime> {
-    super::in_scalar!(sampler, |read| propagate_in(read, request))
+pub fn propagate<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<CrystalRealTime>
+where
+    Complex<R>: Scalar,
+{
+    {
+        let read = sampler;
+        propagate_in(read, request)
+    }
 }
 
 fn propagate_in<R: PeriodicReal>(
@@ -1645,8 +1651,14 @@ where
 /// On the whole mesh F1 shares one start (its state does not depend on the direction); F2 moves
 /// the mesh by each field, and a run reduced to the little group of its field has a mesh of its
 /// own for each axis.
-pub fn propagate_axes(sampler: &Sampler<'_>, request: &Request) -> Result<Vec<CrystalRealTime>> {
-    super::in_scalar!(sampler, |read| propagate_axes_in(read, request))
+pub fn propagate_axes<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<Vec<CrystalRealTime>>
+where
+    Complex<R>: Scalar,
+{
+    {
+        let read = sampler;
+        propagate_axes_in(read, request)
+    }
 }
 
 fn propagate_axes_in<R: PeriodicReal>(

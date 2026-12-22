@@ -44,15 +44,17 @@ pub mod symmetry;
 
 use super::integrals::{MolecularIntegrals, PeriodicElectrostatics};
 use super::invalid;
+use super::real::MolecularReal;
 use mandacaru_basis::{Basis, Orbital};
 use mandacaru_math::linalg::eigen;
+use mandacaru_math::storage::RealSamples;
 use mandacaru_math::SpatialGrid;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Geometry, LengthUnit, Result};
-use mandacaru_math::{storage::Precision, storage::RealSamples};
 use mandacaru_models::spin::SpinRep;
 use mandacaru_periodic::ewald::Ewald;
 use nalgebra::{DMatrix, Matrix3, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -91,13 +93,13 @@ pub struct OrbitalCells {
     pub n_primitive: usize,
 }
 /// A mean-field band structure unfolded onto the primitive cell.
-pub struct UnfoldedBands {
+pub struct UnfoldedBands<R = f64> {
     /// `(spins, nk, bands)` eigenvalues, Hartree, ascending per k.
-    pub eigenvalues: Vec<f64>,
+    pub eigenvalues: Vec<R>,
     /// `(spins, nk, bands, n_primitive orbital)` Lowdin weights of each band on the primitive
     /// orbitals (a spinor band's summed over its two spin components); each band's weights sum
     /// to 1.
-    pub weights: Vec<f64>,
+    pub weights: Vec<R>,
     pub spins: usize,
     /// Bands per k-point and spin channel: `n_primitive`, or `2 n_primitive` for the one channel
     /// of a spinor reference.
@@ -288,12 +290,12 @@ impl Supercell {
     /// `(n_primitive, n)` matrix `w` with `c+_{k nu} = sum_p w[nu, p] a+_p`, where `a+_p`
     /// creates the column `p` of `orthonormal` (the supercell orbitals in the Lowdin basis,
     /// orthonormal columns) and `c+_{R nu}` the Lowdin orbital `nu` of cell `R`.
-    pub fn bloch_operators(
+    pub fn bloch_operators<R: MolecularReal>(
         &self,
         cells: &OrbitalCells,
-        orthonormal: &DMatrix<C64>,
+        orthonormal: &DMatrix<Complex<R>>,
         kpoints: &[[f64; 3]],
-    ) -> Result<Vec<DMatrix<C64>>> {
+    ) -> Result<Vec<DMatrix<Complex<R>>>> {
         let m = cells.cell.len();
         if orthonormal.nrows() != m {
             return Err(invalid(
@@ -301,17 +303,19 @@ impl Supercell {
             ));
         }
         let n = orthonormal.ncols();
-        let norm = 1. / (self.n_cells() as f64).sqrt();
+        let norm = R::ONE / R::constant(self.n_cells() as f64).root();
         let translations = self.cell_translations();
         kpoints
             .iter()
             .map(|k| {
                 mandacaru_math::finite(k, "k-point")?;
-                let mut w = DMatrix::<C64>::zeros(cells.n_primitive, n);
+                let mut w = DMatrix::<Complex<R>>::zeros(cells.n_primitive, n);
                 for mu in 0..m {
                     let t = translations[cells.cell[mu]];
-                    let phase =
-                        C64::from_polar(norm, 2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]));
+                    // The angle is geometry (a lattice phase of the mesh), rounded once; the
+                    // phase itself is formed in the scalar of the run.
+                    let angle = R::constant(2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]));
+                    let phase = Complex::new(norm * angle.cos(), norm * angle.sin());
                     for p in 0..n {
                         // c+_mu = sum_p conj(C[mu, p]) a+_p for a unitary C.
                         w[(cells.orbital[mu], p)] += phase * orthonormal[(mu, p)].conj();
@@ -343,14 +347,14 @@ impl Supercell {
     /// supercell image is 1, so the result is the supercell spectrum exactly (the Born-von Karman
     /// identity); between mesh points it is a Fourier interpolation whose error falls with the
     /// supercell size as the matrix elements decay.
-    pub fn unfold(
+    pub fn unfold<R: MolecularReal>(
         &self,
         cells: &OrbitalCells,
         centers: &[[f64; 3]],
-        overlap: &DMatrix<f64>,
-        fock: &[DMatrix<f64>],
+        overlap: &DMatrix<R>,
+        fock: &[DMatrix<R>],
         kpoints: &[[f64; 3]],
-    ) -> Result<UnfoldedBands> {
+    ) -> Result<UnfoldedBands<R>> {
         let m = cells.cell.len();
         let np = cells.n_primitive;
         if centers.len() != m
@@ -365,7 +369,9 @@ impl Supercell {
         let nk = kpoints.len();
         let mut eigenvalues = Vec::with_capacity(product(&[spins, nk, np])?);
         let mut weights = Vec::with_capacity(product(&[spins, nk, np, np])?);
-        let hermitian = |x: DMatrix<C64>| (&x + x.adjoint()) * C64::new(0.5, 0.);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let hermitian = |x: DMatrix<Complex<R>>| (&x + x.adjoint()) * half;
+        let real = |v: R| Complex::new(v, R::ZERO);
         for f in fock {
             for k in kpoints {
                 mandacaru_math::finite(k, "k-point")?;
@@ -373,10 +379,10 @@ impl Supercell {
                     &home,
                     &images,
                     cells,
-                    |i, j| overlap[(i, j)].into(),
+                    |i, j| real(overlap[(i, j)]),
                     k,
                 ));
-                let h = hermitian(assemble(&home, &images, cells, |i, j| f[(i, j)].into(), k));
+                let h = hermitian(assemble(&home, &images, cells, |i, j| real(f[(i, j)]), k));
                 let (bands, states) = orthonormal_bands(s, h)?;
                 eigenvalues.extend_from_slice(&bands);
                 for b in 0..np {
@@ -399,14 +405,14 @@ impl Supercell {
     /// Hermitian) atomic-orbital Fock matrix, each spin block unfolded the same way, `H(k)`
     /// assembled `2n x 2n` against `I2 x S(k)`; one channel of `2n` bands per k-point, each band's
     /// weight on a primitive orbital summed over its two spin components.
-    pub fn unfold_spinor(
+    pub fn unfold_spinor<R: MolecularReal>(
         &self,
         cells: &OrbitalCells,
         centers: &[[f64; 3]],
-        overlap: &DMatrix<f64>,
-        fock: &DMatrix<C64>,
+        overlap: &DMatrix<R>,
+        fock: &DMatrix<Complex<R>>,
         kpoints: &[[f64; 3]],
-    ) -> Result<UnfoldedBands> {
+    ) -> Result<UnfoldedBands<R>> {
         let m = cells.cell.len();
         let np = cells.n_primitive;
         if centers.len() != m || overlap.shape() != (m, m) || fock.shape() != (2 * m, 2 * m) {
@@ -418,11 +424,18 @@ impl Supercell {
         let nk = kpoints.len();
         let mut eigenvalues = Vec::with_capacity(product(&[nk, 2 * np])?);
         let mut weights = Vec::with_capacity(product(&[nk, 2 * np, np])?);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
         for k in kpoints {
             mandacaru_math::finite(k, "k-point")?;
-            let block = assemble(&home, &images, cells, |i, j| overlap[(i, j)].into(), k);
-            let mut s = DMatrix::<C64>::zeros(2 * np, 2 * np);
-            let mut h = DMatrix::<C64>::zeros(2 * np, 2 * np);
+            let block = assemble(
+                &home,
+                &images,
+                cells,
+                |i, j| Complex::new(overlap[(i, j)], R::ZERO),
+                k,
+            );
+            let mut s = DMatrix::<Complex<R>>::zeros(2 * np, 2 * np);
+            let mut h = DMatrix::<Complex<R>>::zeros(2 * np, 2 * np);
             for a in 0..2 {
                 s.view_mut((a * np, a * np), (np, np)).copy_from(&block);
                 for b in 0..2 {
@@ -436,7 +449,7 @@ impl Supercell {
                     h.view_mut((a * np, b * np), (np, np)).copy_from(&part);
                 }
             }
-            let hermitian = |x: DMatrix<C64>| (&x + x.adjoint()) * C64::new(0.5, 0.);
+            let hermitian = |x: DMatrix<Complex<R>>| (&x + x.adjoint()) * half;
             let (bands, states) = orthonormal_bands(hermitian(s), hermitian(h))?;
             eigenvalues.extend_from_slice(&bands);
             for b in 0..2 * np {
@@ -561,28 +574,33 @@ impl Supercell {
 /// pair images of [`Supercell::pair_images`] (`n x n`, not symmetrized: a spinor's off-diagonal
 /// spin blocks are Hermitized as a whole by the caller). A real entry takes the same arithmetic
 /// as before the complex blocks existed.
-fn assemble(
+fn assemble<R: MolecularReal>(
     home: &[usize],
     images: &[Vec<[f64; 3]>],
     cells: &OrbitalCells,
-    source: impl Fn(usize, usize) -> C64,
+    source: impl Fn(usize, usize) -> Complex<R>,
     k: &[f64; 3],
-) -> DMatrix<C64> {
+) -> DMatrix<Complex<R>> {
     let (m, np) = (cells.cell.len(), cells.n_primitive);
-    let mut out = DMatrix::<C64>::zeros(np, np);
+    let mut out = DMatrix::<Complex<R>>::zeros(np, np);
+    let zero = Complex::new(R::ZERO, R::ZERO);
     for (nu, &origin) in home.iter().enumerate() {
         for mu in 0..m {
             let value = source(origin, mu);
-            if value == C64::new(0., 0.) {
+            if value == zero {
                 continue;
             }
             let list = &images[nu * m + mu];
+            let count = R::constant(list.len() as f64);
             for t in list {
-                let phase = 2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]);
-                out[(nu, cells.orbital[mu])] += if value.im == 0. {
-                    C64::from_polar(value.re / list.len() as f64, phase)
+                // The angle is geometry rounded once; the phase is formed in the run's scalar.
+                let angle = R::constant(2. * PI * (k[0] * t[0] + k[1] * t[1] + k[2] * t[2]));
+                let (cos, sin) = (angle.cos(), angle.sin());
+                out[(nu, cells.orbital[mu])] += if value.im == R::ZERO {
+                    let length = value.re / count;
+                    Complex::new(length * cos, length * sin)
                 } else {
-                    value / list.len() as f64 * C64::from_polar(1., phase)
+                    value / count * Complex::new(cos, sin)
                 };
             }
         }
@@ -592,10 +610,13 @@ fn assemble(
 
 /// The eigenvalues and eigenvectors of `h` in the Lowdin-orthonormalized frame of `s` (both
 /// Hermitian); a singular `s` raises by name.
-fn orthonormal_bands(s: DMatrix<C64>, h: DMatrix<C64>) -> Result<(Vec<f64>, DMatrix<C64>)> {
+fn orthonormal_bands<R: MolecularReal>(
+    s: DMatrix<Complex<R>>,
+    h: DMatrix<Complex<R>>,
+) -> Result<(Vec<R>, DMatrix<Complex<R>>)> {
     let n = s.nrows();
     let (values, vectors) = eigen(s)?;
-    if values[0] <= 1e-10 {
+    if values[0] <= R::OVERLAP_FLOOR {
         return Err(invalid(
             "the unfolded overlap is singular at this k-point: the basis is linearly dependent",
         ));
@@ -603,12 +624,15 @@ fn orthonormal_bands(s: DMatrix<C64>, h: DMatrix<C64>) -> Result<(Vec<f64>, DMat
     let inverse_root = &vectors
         * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             n,
-            values.iter().map(|v| C64::new(1. / v.sqrt(), 0.)),
+            values
+                .iter()
+                .map(|v| Complex::new(R::ONE / v.root(), R::ZERO)),
         ))
         * vectors.adjoint();
     let orthonormal = &inverse_root * h * &inverse_root;
-    let (bands, states) = eigen((&orthonormal + orthonormal.adjoint()) * C64::new(0.5, 0.))?;
-    Ok((bands.to_vec(), states))
+    let half = Complex::new(R::constant(0.5), R::ZERO);
+    let (bands, states) = eigen((&orthonormal + orthonormal.adjoint()) * half)?;
+    Ok((bands, states))
 }
 
 /// The largest radius at which the radial factor of `orbital` exceeds `RADIAL_TOLERANCE`.
@@ -665,15 +689,16 @@ fn wavevectors(grid: &SpatialGrid) -> Result<Vec<(usize, Vector3<f64>)>> {
     Ok(out)
 }
 
-/// `sum_G c(G) exp(i G . r_n)` on the grid nodes `r_n = origin + step n` (real part).
-fn synthesize(
+/// `sum_G c(G) exp(i G . r_n)` on the grid nodes `r_n = origin + step n` (real part), in the
+/// scalar `R` of the coefficients.
+fn synthesize<R: mandacaru_math::Real>(
     ctx: &Context,
     grid: &SpatialGrid,
-    coefficients: &mut [C64],
-    out: &mut [f64],
+    coefficients: &mut [Complex<R>],
+    out: &mut [R],
 ) -> Result<()> {
-    let n = coefficients.len() as f64;
-    mandacaru_math::fft::Fft3::new(ctx, grid.index.shape())?.transform(coefficients, true)?;
+    let n = R::constant(coefficients.len() as f64);
+    mandacaru_math::fft::Fft3::<R>::new(ctx, grid.index.shape())?.transform(coefficients, true)?;
     for (value, c) in out.iter_mut().zip(coefficients.iter()) {
         *value = c.re * n;
     }
@@ -681,43 +706,47 @@ fn synthesize(
 }
 
 /// The Fourier transform of a radial factor, `F_l(k) = int R(r) j_l(k r) r^2 dr`, tabulated on
-/// `[0, k_c]` (Simpson in `r`, a cubic spline in `k`).
-fn radial_transform(
+/// `[0, k_c]` (Simpson in `r`, a cubic spline in `k`), formed in the scalar `R`: the radius, the
+/// step and the cutoff are geometry rounded once, the orbital's radial factor, the Bessel
+/// function, the weights and the sum are `R`'s (at `f64` the same operations as before).
+fn radial_transform<R: mandacaru_math::Real>(
     ctx: &Context,
     orbital: &Orbital,
     cutoff: f64,
-) -> Result<mandacaru_math::spline::Cubic> {
+) -> Result<mandacaru_math::spline::Cubic<R>> {
     let radius = support_radius(orbital)?;
     let intervals = 2 * (radius / QUADRATURE_STEP / 2.).ceil() as usize;
-    let dr = radius / intervals as f64;
-    let weighted: Vec<f64> = (0..=intervals)
+    let dr = R::constant(radius / intervals as f64);
+    let third = R::constant(3.);
+    let weighted: Vec<R> = (0..=intervals)
         .map(|j| {
-            let r = j as f64 * dr;
+            let r = R::constant(j as f64) * dr;
             let simpson = if j == 0 || j == intervals {
-                1.
+                R::ONE
             } else if j % 2 == 1 {
-                4.
+                R::constant(4.)
             } else {
-                2.
+                R::constant(2.)
             };
-            simpson * dr / 3. * orbital.radial_value(r) * r * r
+            simpson * dr / third * orbital.radial_value_in(r) * r * r
         })
         .collect();
-    let mut knots = ctx.allocate::<f64>(TRANSFORM_KNOTS)?;
-    let mut values = ctx.allocate::<f64>(TRANSFORM_KNOTS)?;
+    let mut knots = ctx.allocate::<R>(TRANSFORM_KNOTS)?;
+    let mut values = ctx.allocate::<R>(TRANSFORM_KNOTS)?;
     for i in 0..TRANSFORM_KNOTS {
-        let k = cutoff * i as f64 / (TRANSFORM_KNOTS - 1) as f64;
+        let k =
+            R::constant(cutoff) * R::constant(i as f64) / R::constant((TRANSFORM_KNOTS - 1) as f64);
         knots.as_mut_slice()[i] = k;
         values.as_mut_slice()[i] = weighted
             .iter()
             .enumerate()
             .map(|(j, w)| {
-                w * mandacaru_kernels::two_center::spherical_bessel(
+                *w * mandacaru_math::special::spherical_bessel(
                     orbital.l as i32,
-                    k * j as f64 * dr,
+                    k * R::constant(j as f64) * dr,
                 )
             })
-            .sum();
+            .fold(-R::ZERO, |sum, x| sum + x);
     }
     mandacaru_math::spline::Cubic::new(ctx, knots, values)
 }
@@ -732,7 +761,7 @@ fn radial_transform(
 /// unfiltered orbital aliases its cusp and made the energy depend on where the atoms sat on the
 /// grid (by up to 0.65 eV per cell on an H2 chain at grid_spacing 0.2 A). `primitive[a]` names
 /// the primitive orbital of orbital `a`, whose copies share one radial transform.
-pub fn sample_images(
+pub fn sample_images<R: mandacaru_math::Real>(
     ctx: &Context,
     basis: &Basis,
     grid: &SpatialGrid,
@@ -754,16 +783,20 @@ pub fn sample_images(
         .collect();
     let origin = Vector3::from(grid.origin);
     let _memory = ctx.reserve(product(&[inside.len(), 16, 2])?)?;
-    // The angular and radial factor of each primitive orbital on the inside wavevectors.
-    let mut shapes: Vec<Option<Vec<C64>>> = vec![None; primitive.iter().max().map_or(0, |p| p + 1)];
-    let mut out = RealSamples::zeros(ctx, Precision::Float64, product(&[m, g])?)?;
-    let mut coefficients = ctx.allocate::<C64>(g)?;
-    let mut row = ctx.allocate::<f64>(g)?;
+    // The angular and radial factor of each primitive orbital on the inside wavevectors. The
+    // geometry (wavevectors, directions, phase angles, the cell volume) is formed in float64
+    // and rounded once into `R`; the radial transform, the products and the FFT are `R`'s.
+    let mut shapes: Vec<Option<Vec<Complex<R>>>> =
+        vec![None; primitive.iter().max().map_or(0, |p| p + 1)];
+    let mut out = RealSamples::zeros(ctx, R::PRECISION, product(&[m, g])?)?;
+    let mut coefficients = ctx.allocate::<Complex<R>>(g)?;
+    let mut row = ctx.allocate::<R>(g)?;
     for (index, orbital) in basis.orbitals.iter().enumerate() {
         let slot = &mut shapes[primitive[index]];
         if slot.is_none() {
-            let transform = radial_transform(ctx, orbital, cutoff)?;
-            let phase = C64::new(0., -1.).powu(orbital.l as u32) * (4. * PI / volume);
+            let transform = radial_transform::<R>(ctx, orbital, cutoff)?;
+            let phase = Complex::<R>::new(R::ZERO, -R::ONE).powu(orbital.l as u32)
+                * R::constant(4. * PI / volume);
             *slot = Some(
                 inside
                     .iter()
@@ -773,10 +806,11 @@ pub fn sample_images(
                             [q[0] / k, q[1] / k, q[2] / k]
                         } else {
                             [0., 0., 1.]
-                        };
+                        }
+                        .map(R::constant);
                         phase
                             * mandacaru_math::angular::normalized(orbital.l, orbital.m, direction)
-                            * transform.value_slope(k).0
+                            * transform.value_slope(R::constant(k)).0
                     })
                     .collect(),
             );
@@ -785,10 +819,12 @@ pub fn sample_images(
             .as_ref()
             .ok_or_else(|| invalid("missing cached reciprocal orbital shape"))?;
         let center = Vector3::from(orbital.center);
-        coefficients.as_mut_slice().fill(C64::default());
+        coefficients
+            .as_mut_slice()
+            .fill(Complex::new(R::ZERO, R::ZERO));
         for ((at, q), value) in inside.iter().zip(shape) {
-            coefficients.as_mut_slice()[*at] =
-                value * C64::from_polar(1., q.dot(&(origin - center)));
+            let angle = R::constant(q.dot(&(origin - center)));
+            coefficients.as_mut_slice()[*at] = *value * Complex::new(angle.cos(), angle.sin());
         }
         synthesize(ctx, grid, coefficients.as_mut_slice(), row.as_mut_slice())?;
         out.fill_row(index, g, row.as_slice())?;
@@ -942,7 +978,7 @@ fn electrostatics(
         coefficients.as_mut_slice()[at] = structure * (-4. * PI / (volume * q2));
     }
     let mut external = ctx.allocate::<f64>(g)?;
-    synthesize(
+    synthesize::<f64>(
         ctx,
         grid,
         coefficients.as_mut_slice(),
@@ -957,15 +993,14 @@ fn electrostatics(
     })
 }
 
-/// The integrals of `supercell` on its commensurate `grid` from an assembled `basis`.
-pub(super) fn build(
-    ctx: &Context,
-    supercell: Arc<Supercell>,
-    geometry: Geometry,
-    grid: SpatialGrid,
-    basis: Basis,
-    cholesky: Option<f64>,
-) -> Result<MolecularIntegrals> {
+/// The commensurability of `grid` with `supercell` and its primitive cell, and the cell of every
+/// orbital of `basis`.
+fn commensurate(
+    supercell: &Supercell,
+    geometry: &Geometry,
+    grid: &SpatialGrid,
+    basis: &Basis,
+) -> Result<OrbitalCells> {
     let shape = grid.index.shape();
     let spanned = grid.step
         * Matrix3::from_diagonal(&Vector3::new(
@@ -986,8 +1021,20 @@ pub(super) fn build(
             ));
         }
     }
-    let cells = supercell.orbital_cells(&basis)?;
-    let samples = sample_images(ctx, &basis, &grid, &cells.orbital)?;
+    supercell.orbital_cells(basis)
+}
+
+/// The float64 integrals of `supercell` on its commensurate `grid` from an assembled `basis`.
+pub(super) fn build(
+    ctx: &Context,
+    supercell: Arc<Supercell>,
+    geometry: Geometry,
+    grid: SpatialGrid,
+    basis: Basis,
+    cholesky: Option<f64>,
+) -> Result<MolecularIntegrals> {
+    let cells = commensurate(&supercell, &geometry, &grid, &basis)?;
+    let samples = sample_images::<f64>(ctx, &basis, &grid, &cells.orbital)?;
     let terms = electrostatics(ctx, &geometry, &grid, supercell)?;
     MolecularIntegrals::assemble(
         ctx,
@@ -999,11 +1046,49 @@ pub(super) fn build(
     )
 }
 
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// [`MolecularIntegrals::supercell`] in the scalar `R`: the image-summed orbital stack is
+    /// formed in `R` and stored as `R`, and the one-body matrices, the Lowdin frame and the
+    /// orthonormal rows are contracted from the stored rows in `R`. The grid, the lattice sums
+    /// (Ewald potential, Madelung term) are geometry, formed in float64 and rounded once.
+    pub fn supercell_in(
+        ctx: &Context,
+        primitive: &Geometry,
+        mesh: [usize; 3],
+        basis_spec: &str,
+        spacing: f64,
+        cholesky: Option<f64>,
+    ) -> Result<Self> {
+        ctx.run(|| {
+            let (supercell, geometry) = Supercell::new(primitive, mesh)?;
+            let grid = supercell.grid(&geometry, spacing)?;
+            let basis = Basis::build(ctx, &geometry, basis_spec)?;
+            let supercell = Arc::new(supercell);
+            build_in::<R>(ctx, supercell, geometry, grid, basis, cholesky)
+        })
+    }
+}
+
+/// The integrals of `supercell` in the scalar `R` (see [`MolecularIntegrals::supercell_in`]).
+pub(super) fn build_in<R: MolecularReal>(
+    ctx: &Context,
+    supercell: Arc<Supercell>,
+    geometry: Geometry,
+    grid: SpatialGrid,
+    basis: Basis,
+    cholesky: Option<f64>,
+) -> Result<MolecularIntegrals<R>> {
+    let cells = commensurate(&supercell, &geometry, &grid, &basis)?;
+    let samples = sample_images::<R>(ctx, &basis, &grid, &cells.orbital)?;
+    let terms = electrostatics(ctx, &geometry, &grid, supercell)?;
+    MolecularIntegrals::<R>::build_periodic(ctx, (geometry, grid, basis), samples, cholesky, terms)
+}
+
 impl MolecularIntegrals {
     /// The Born-von Karman supercell Hamiltonian of the Gamma-centered `mesh` of `primitive`,
-    /// on the commensurate periodic grid of `spacing` (Bohr). The orbital stack is image-summed
-    /// once in float64, the one-body matrices are contracted from it, and `precision` is the
-    /// precision it is stored in (float32 rows round it once).
+    /// on the commensurate periodic grid of `spacing` (Bohr), in float64. The orbital stack is
+    /// image-summed once and the one-body matrices are contracted from it. A float32 supercell
+    /// is the same request in the scalar `f32`: [`MolecularIntegrals::supercell_in`].
     pub fn supercell(
         ctx: &Context,
         primitive: &Geometry,
@@ -1011,13 +1096,12 @@ impl MolecularIntegrals {
         basis_spec: &str,
         spacing: f64,
         cholesky: Option<f64>,
-        precision: Precision,
     ) -> Result<Self> {
         ctx.run(|| {
             let (supercell, geometry) = Supercell::new(primitive, mesh)?;
             let grid = supercell.grid(&geometry, spacing)?;
             let basis = Basis::build(ctx, &geometry, basis_spec)?;
-            build(ctx, Arc::new(supercell), geometry, grid, basis, cholesky)?.stored_in(precision)
+            build(ctx, Arc::new(supercell), geometry, grid, basis, cholesky)
         })
     }
 }
@@ -1027,11 +1111,11 @@ impl MolecularIntegrals {
 /// The Fock matrix of each spin channel is rebuilt from the converged orbitals and energies in
 /// the Lowdin frame, `F = C diag(e) C+`, taken back to the atomic orbitals,
 /// `F_AO = S^{1/2} F S^{1/2}`, and unfolded with [`Supercell::unfold`].
-pub fn mean_field_bands(
-    integrals: &MolecularIntegrals,
-    mean_field: &super::MeanField,
+pub fn mean_field_bands<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    mean_field: &super::MeanField<R>,
     kpoints: &[[f64; 3]],
-) -> Result<UnfoldedBands> {
+) -> Result<UnfoldedBands<R>> {
     let supercell = integrals.supercell.as_ref().ok_or_else(|| {
         invalid("bands on the primitive cell need a periodic supercell calculation")
     })?;
@@ -1041,6 +1125,7 @@ pub fn mean_field_bands(
     let overlap = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
     // S^{1/2} = S S^{-1/2}; `lowdin` is the symmetric S^{-1/2}.
     let root = &overlap * &integrals.lowdin;
+    let level = |v: &R| Complex::new(*v, R::ZERO);
     if mean_field.method == SpinRep::Spinor {
         // The generalized reference of a spin-orbit crystal: one 2m x 2m Fock in the Lowdin
         // frame, each spin block taken back to the atomic orbitals.
@@ -1054,11 +1139,11 @@ pub fn mean_field_bands(
         };
         let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             2 * m,
-            e.iter().map(|v| C64::new(*v, 0.)),
+            e.iter().map(level),
         ));
         let lowdin_fock = c * diagonal * c.adjoint();
-        let mut lift = DMatrix::<C64>::zeros(2 * m, 2 * m);
-        let complex_root = root.map(|v| C64::new(v, 0.));
+        let mut lift = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
+        let complex_root = root.map(|v| Complex::new(v, R::ZERO));
         lift.view_mut((0, 0), (m, m)).copy_from(&complex_root);
         lift.view_mut((m, m), (m, m)).copy_from(&complex_root);
         let fock = &lift * lowdin_fock * &lift;
@@ -1071,13 +1156,12 @@ pub fn mean_field_bands(
         if c.shape() != (m, m) || e.len() != m {
             return Err(invalid("the mean field does not span the supercell basis"));
         }
-        let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
-            m,
-            e.iter().map(|v| C64::new(*v, 0.)),
-        ));
+        let diagonal =
+            DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(m, e.iter().map(level)));
         let lowdin_fock = c * diagonal * c.adjoint();
+        let half = R::constant(0.5);
         let real = DMatrix::from_fn(m, m, |i, j| {
-            0.5 * (lowdin_fock[(i, j)].re + lowdin_fock[(j, i)].re)
+            half * (lowdin_fock[(i, j)].re + lowdin_fock[(j, i)].re)
         });
         fock.push(&root * real * &root);
     }

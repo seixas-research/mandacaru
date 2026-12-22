@@ -347,6 +347,44 @@ impl<R: MolecularReal> DoubleFactorized<R> {
         Self::build(ctx, eri, orbitals, truncation, replay, None)
     }
 
+    /// The representation in the scalar `S`: every number rounded once, the kept sets and the
+    /// momentum rule unchanged.
+    pub fn converted<S: MolecularReal>(&self, ctx: &Context) -> Result<DoubleFactorized<S>> {
+        let to = |v: R| S::constant(v.widen());
+        let leaves: Vec<Leaf<S>> = self
+            .leaves
+            .iter()
+            .map(|leaf| Leaf {
+                sign: to(leaf.sign),
+                values: leaf.values.iter().map(|&v| to(v)).collect(),
+                vectors: leaf.vectors.map(to),
+            })
+            .collect();
+        let stored = leaves
+            .iter()
+            .map(|l| l.values.len() * (self.n + 1))
+            .sum::<usize>();
+        Ok(DoubleFactorized {
+            n: self.n,
+            truncation: self.truncation,
+            leaves,
+            candidates: self.candidates,
+            eigenpairs: self.eigenpairs,
+            kept: self.kept,
+            error_bound: to(self.error_bound),
+            kept_counts: self.kept_counts.clone(),
+            augmentation: self.augmentation,
+            cut: self.cut,
+            truncation_gap: self.truncation_gap.map(|g| CutGap {
+                leaf: g.leaf,
+                relative: to(g.relative),
+            }),
+            crossing: Arc::new(Mutex::new(self.crossing())),
+            blocks: self.blocks.clone(),
+            _memory: ctx.reserve(product(&[stored.max(1), std::mem::size_of::<S>()])?)?,
+        })
+    }
+
     /// The momentum rule of the model's orbitals, when they are Bloch orbitals.
     pub fn blocks(&self) -> Option<&MomentumBlocks> {
         self.blocks.as_ref()

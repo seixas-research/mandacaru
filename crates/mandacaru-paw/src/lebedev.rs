@@ -587,6 +587,17 @@ pub(super) fn octahedral_rule(
     Some((directions, weights))
 }
 
+/// The Lebedev rule of degree at least `degree` (the smallest of 17, 23, 29 and 47) on the unit
+/// sphere in the Cartesian frame: the directions and the weights, which sum to `4 pi`. `None` above
+/// degree 47. The public reader of the stored tables, for the atom-centered integration grids.
+pub fn sphere_rule(degree: usize) -> Option<(Vec<[f64; 3]>, Vec<f64>)> {
+    let (directions, weights) = octahedral_rule(degree, &Matrix3::identity())?;
+    let points = (0..weights.len())
+        .map(|k| [directions[0][k], directions[1][k], directions[2][k]])
+        .collect();
+    Some((points, weights))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{octahedral_frame, octahedral_rule};

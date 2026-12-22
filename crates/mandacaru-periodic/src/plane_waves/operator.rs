@@ -35,6 +35,10 @@ pub struct KOperator<'a, R: Real> {
     /// The compressed exact exchange of a hybrid, `sqrt(fraction) xi` (`n_G x bands`): `H` takes
     /// `-xi xi^+`.
     exchange: Option<&'a DMatrix<Complex<R>>>,
+    /// The exact one-center terms of a float32 run in a raw projector basis, applied in the dual
+    /// layout: the dual projections `P_d` (`n_G x p`) and the dual-layout operator `O_d`
+    /// (`p x p`), `H` takes `P_d O_d P_d^H` ([`crate::sphere_hartree::SphereHartree::working`]).
+    dual_sphere: Option<(&'a DMatrix<Complex<R>>, &'a DMatrix<Complex<R>>)>,
     fft: &'a mut Fft3<R>,
     boxes: Buffer<Complex<R>>,
     /// The mean kinetic energy scale of the preconditioner is set from each residual.
@@ -65,6 +69,7 @@ impl<'a, R: Real> KOperator<'a, R> {
             potential,
             kinetic_potential: None,
             exchange: None,
+            dual_sphere: None,
             fft,
             boxes,
             applications: 0,
@@ -81,6 +86,17 @@ impl<'a, R: Real> KOperator<'a, R> {
     /// The operator with the compressed exchange `-xi xi^+` of a hybrid functional.
     pub fn with_exchange(mut self, xi: &'a DMatrix<Complex<R>>) -> Self {
         self.exchange = Some(xi);
+        self
+    }
+
+    /// The operator with the sphere terms applied through the dual projections `dual` with the
+    /// dual-layout operator `operator`: the term the raw layout loses `cond(V)^2 eps` of.
+    pub fn with_sphere(
+        mut self,
+        dual: &'a DMatrix<Complex<R>>,
+        operator: &'a DMatrix<Complex<R>>,
+    ) -> Self {
+        self.dual_sphere = Some((dual, operator));
         self
     }
 
@@ -187,9 +203,7 @@ impl<R: Real> HermitianPair<R> for KOperator<'_, R> {
         // The projector terms first, then the kinetic diagonal and the local term added.
         let bands = x.ncols();
         let p = self.projections.ncols();
-        mandacaru_math::gemm::temp_site("Hp1");
         let projected = complex_matmul(true, self.projections, 0..p, x, 0..bands)?;
-        mandacaru_math::gemm::temp_site("Hp2");
         *out = complex_matmul(
             false,
             self.projections,
@@ -201,6 +215,11 @@ impl<R: Real> HermitianPair<R> for KOperator<'_, R> {
             for (g, (to, from)) in column.iter_mut().zip(source.iter()).enumerate().take(n) {
                 *to += from.scale(self.kinetic[g]);
             }
+        }
+        if let Some((dual, operator)) = self.dual_sphere {
+            let q = dual.ncols();
+            let projected = complex_matmul(true, dual, 0..q, x, 0..bands)?;
+            *out += complex_matmul(false, dual, 0..q, &(operator * projected), 0..bands)?;
         }
         self.local(x, out)?;
         self.kinetic_term(x, out)?;
@@ -215,9 +234,7 @@ impl<R: Real> HermitianPair<R> for KOperator<'_, R> {
     fn apply_s(&mut self, x: &DMatrix<Complex<R>>, out: &mut DMatrix<Complex<R>>) -> Result<()> {
         let bands = x.ncols();
         let p = self.projections.ncols();
-        mandacaru_math::gemm::temp_site("Sp1");
         let projected = complex_matmul(true, self.projections, 0..p, x, 0..bands)?;
-        mandacaru_math::gemm::temp_site("Sp2");
         *out = x + complex_matmul(
             false,
             self.projections,

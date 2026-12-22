@@ -3,14 +3,15 @@
 //! potential, the long-range ionic potential and the partial core density.
 use super::{
     super::{
-        distance, local_sphere, long_range, sphere_pieces, PieceBytes, Setup, SphereNodes, LOCAL,
+        distance, local_sphere, long_range_in, sphere_pieces, squared_from, PieceBytes, Setup,
+        SphereNodes, LOCAL,
     },
-    radial::{core_slope, long_range_slope},
+    radial::{core_slope_in, long_range_slope_in},
     Occupied,
 };
 use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_basis::RadialMemo;
-use mandacaru_math::{product, Context, Error, Reservation, Result};
+use mandacaru_math::{product, projection::Series, Context, Error, Reservation, Result};
 use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 use nalgebra::{DMatrix, DMatrixView};
 
@@ -45,14 +46,14 @@ fn pair_scratch<R: MolecularReal>(reached: usize) -> Result<usize> {
 struct ForceScratch<R: MolecularReal> {
     phi: Vec<R>,
     half: Vec<R>,
-    active: Vec<(usize, f64)>,
+    active: Vec<(usize, R)>,
     _bytes: Reservation,
 }
 impl<R: MolecularReal> ForceScratch<R> {
     fn new(
         ctx: &Context,
         m: usize,
-        reached: impl Iterator<Item = (usize, f64)> + Clone,
+        reached: impl Iterator<Item = (usize, R)> + Clone,
     ) -> Result<Self> {
         let bytes = ctx.reserve(force_scratch::<R>(m, reached.clone().count())?)?;
         Ok(Self {
@@ -68,13 +69,13 @@ impl<R: MolecularReal> ForceScratch<R> {
 /// allocated and reachable only through this type: the list of the functions that reach the
 /// sphere, the block of values and the three blocks of slopes.
 struct PairScratch<R: MolecularReal> {
-    active: Vec<(usize, f64)>,
+    active: Vec<(usize, R)>,
     values: Vec<R>,
     slopes: [Vec<R>; 3],
     _bytes: Reservation,
 }
 impl<R: MolecularReal> PairScratch<R> {
-    fn new(ctx: &Context, reached: impl Iterator<Item = (usize, f64)> + Clone) -> Result<Self> {
+    fn new(ctx: &Context, reached: impl Iterator<Item = (usize, R)> + Clone) -> Result<Self> {
         let count = reached.clone().count();
         let bytes = ctx.reserve(pair_scratch::<R>(count)?)?;
         Ok(Self {
@@ -98,8 +99,10 @@ pub(super) fn local_force<R: MolecularReal>(
 ) -> Result<Vec<R>> {
     let m = integrals.m();
     let positions = integrals.geometry.positions();
+    let pos: Vec<[R; 3]> = positions.iter().map(|p| p.map(R::constant)).collect();
     let n_atoms = setup.atoms.len();
     let sigma = setup.ion_width(&integrals.grid);
+    let sigma_r = R::constant(sigma);
 
     let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
@@ -115,30 +118,28 @@ pub(super) fn local_force<R: MolecularReal>(
         } = ForceScratch::<R>::new(
             &integrals.context,
             m,
-            reach(integrals, positions[a], radius),
+            reach(integrals, pos[a], R::constant(radius)),
         )?;
-        let mut local_force = vec![R::ZERO; 3 * positions.len()];
-        let mut memo = RadialMemo::default();
+        let mut local_force = vec![Series::<R>::new(); 3 * positions.len()];
+        let mut memo = RadialMemo::<R>::default();
+        let charge = R::constant(species.charge);
         // `g(r)` is radial: formed once per radius, not once per direction.
-        let mut radial = (f64::NAN, 0.);
-        nodes.visit(piece, |offset, r, weight| {
+        let mut radial = (R::constant(f64::NAN), R::ZERO);
+        nodes.visit_in(piece, |offset: [R; 3], r: R, weight: R| {
             if r != radial.0 {
-                radial = (r, species.local(r) - long_range(species.charge, sigma, r));
+                radial = (r, species.local_in(r) - long_range_in(charge, sigma_r, r));
             }
             let g_r = radial.1;
-            if g_r.abs() < 1e-15 {
+            if g_r.mag() < R::constant(1e-15) {
                 return Ok(());
             }
             let g = weight * g_r;
-            let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+            let point: [R; 3] = std::array::from_fn(|i| pos[a][i] + offset[i]);
             phi.fill(R::ZERO);
             for &(i, support2) in &active_orbitals {
                 let orbital = &integrals.basis.orbitals[i];
-                let r2 = (point[0] - orbital.center[0]).powi(2)
-                    + (point[1] - orbital.center[1]).powi(2)
-                    + (point[2] - orbital.center[2]).powi(2);
-                if r2 <= support2 {
-                    phi[i] = R::constant(orbital.evaluate_with(point, &mut memo));
+                if squared_from(point, orbital) <= support2 {
+                    phi[i] = orbital.evaluate_with_in(point, &mut memo);
                 }
             }
             half.fill(R::ZERO);
@@ -158,29 +159,26 @@ pub(super) fn local_force<R: MolecularReal>(
                     continue;
                 }
                 let orbital = &integrals.basis.orbitals[i];
-                let r2 = (point[0] - orbital.center[0]).powi(2)
-                    + (point[1] - orbital.center[1]).powi(2)
-                    + (point[2] - orbital.center[2]).powi(2);
-                if r2 > support2 {
+                if squared_from(point, orbital) > support2 {
                     continue;
                 }
-                let gradient = orbital.gradient_with(point, &mut memo);
+                let gradient = orbital.gradient_with_in(point, &mut memo);
                 for axis in 0..3 {
-                    let value = R::constant(2. * g) * h * R::constant(gradient[axis]);
-                    local_force[3 * a + axis] += value;
-                    local_force[3 * orbital.atom + axis] -= value;
+                    let value = R::constant(2.) * g * h * gradient[axis];
+                    local_force[3 * a + axis].add(value);
+                    local_force[3 * orbital.atom + axis].add(-value);
                 }
             }
             Ok(())
         })?;
-        Ok(local_force)
+        Ok(local_force.iter().map(|series| series.value()).collect())
     };
 
     let mut total = vec![R::ZERO; 3 * positions.len()];
     let mut running = 0;
     for a in 0..n_atoms {
         let (radius, _) = local_sphere(&setup.species[setup.atoms[a]], sigma);
-        let reached = reach(integrals, positions[a], radius).count();
+        let reached = reach(integrals, pos[a], R::constant(radius)).count();
         running = running.max(force_scratch::<R>(m, reached)?);
     }
     sphere_pieces(
@@ -209,18 +207,18 @@ pub(super) fn local_force<R: MolecularReal>(
 /// each with the square of its support radius.
 fn active<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
-    center: [f64; 3],
-    radius: f64,
-) -> Vec<(usize, f64)> {
+    center: [R; 3],
+    radius: R,
+) -> Vec<(usize, R)> {
     reach(integrals, center, radius).collect()
 }
 
 /// The functions of [`active`], one at a time: a count of them allocates nothing.
 fn reach<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
-    center: [f64; 3],
-    radius: f64,
-) -> impl Iterator<Item = (usize, f64)> + Clone + '_ {
+    center: [R; 3],
+    radius: R,
+) -> impl Iterator<Item = (usize, R)> + Clone + '_ {
     integrals
         .basis
         .orbitals
@@ -229,18 +227,18 @@ fn reach<R: MolecularReal>(
         .filter_map(move |(i, orbital)| {
             let r_cut = match &orbital.radial {
                 mandacaru_basis::Radial::Tabulated(table) => {
-                    *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
+                    R::constant(*table.knots.as_slice().last().unwrap_or(&f64::INFINITY))
                 }
-                _ => f64::INFINITY,
+                _ => R::constant(f64::INFINITY),
             };
-            let d = distance(center, orbital.center);
+            let d = distance(center, orbital.center.map(R::constant));
             if d <= radius + r_cut {
                 Some((
                     i,
-                    if r_cut.is_finite() {
+                    if r_cut.is_finite_value() {
                         r_cut * r_cut
                     } else {
-                        f64::INFINITY
+                        r_cut
                     },
                 ))
             } else {
@@ -272,17 +270,31 @@ pub(super) fn local_pairs<R: MolecularReal>(
     setup: &Setup,
     integrals: &MolecularIntegrals<R>,
 ) -> Result<Vec<LocalPairs<R>>> {
-    let positions = integrals.geometry.positions();
+    let pos: Vec<[R; 3]> = integrals
+        .geometry
+        .positions()
+        .iter()
+        .map(|p| p.map(R::constant))
+        .collect();
     let n_atoms = setup.atoms.len();
     let sigma = setup.ion_width(&integrals.grid);
+    let sigma_r = R::constant(sigma);
 
     let active_of = |a: usize| {
         let species = &setup.species[setup.atoms[a]];
-        active(integrals, positions[a], local_sphere(species, sigma).0)
+        active(
+            integrals,
+            pos[a],
+            R::constant(local_sphere(species, sigma).0),
+        )
     };
     let reached_in = |a: usize| {
         let species = &setup.species[setup.atoms[a]];
-        reach(integrals, positions[a], local_sphere(species, sigma).0)
+        reach(
+            integrals,
+            pos[a],
+            R::constant(local_sphere(species, sigma).0),
+        )
     };
     let reached_of = |a: usize| reached_in(a).count();
     let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<[DMatrix<R>; 3]> {
@@ -309,30 +321,28 @@ pub(super) fn local_pairs<R: MolecularReal>(
                     pair.gemm(R::ONE, &gradient, &phi.transpose(), R::ONE);
                 }
             };
-        let mut memo = RadialMemo::default();
+        let mut memo = RadialMemo::<R>::default();
+        let charge = R::constant(species.charge);
         // `g(r)` is radial: formed once per radius, not once per direction.
-        let mut radial = (f64::NAN, 0.);
-        nodes.visit(piece, |offset, r, weight| {
+        let mut radial = (R::constant(f64::NAN), R::ZERO);
+        nodes.visit_in(piece, |offset: [R; 3], r: R, weight: R| {
             if r != radial.0 {
-                radial = (r, species.local(r) - long_range(species.charge, sigma, r));
+                radial = (r, species.local_in(r) - long_range_in(charge, sigma_r, r));
             }
             let g_r = radial.1;
-            if g_r.abs() < 1e-15 {
+            if g_r.mag() < R::constant(1e-15) {
                 return Ok(());
             }
             let g = weight * g_r;
-            let point = std::array::from_fn(|i| positions[a][i] + offset[i]);
+            let point: [R; 3] = std::array::from_fn(|i| pos[a][i] + offset[i]);
             for (t, &(i, support2)) in active.iter().enumerate() {
                 let orbital = &integrals.basis.orbitals[i];
-                let r2 = (point[0] - orbital.center[0]).powi(2)
-                    + (point[1] - orbital.center[1]).powi(2)
-                    + (point[2] - orbital.center[2]).powi(2);
                 let slot = held * na + t;
-                if r2 <= support2 {
-                    values[slot] = R::constant(orbital.evaluate_with(point, &mut memo));
-                    let gradient = orbital.gradient_with(point, &mut memo);
+                if squared_from(point, orbital) <= support2 {
+                    values[slot] = orbital.evaluate_with_in(point, &mut memo);
+                    let gradient = orbital.gradient_with_in(point, &mut memo);
                     for axis in 0..3 {
-                        slopes[axis][slot] = R::constant(2. * g * gradient[axis]);
+                        slopes[axis][slot] = R::constant(2.) * g * gradient[axis];
                     }
                 } else {
                     values[slot] = R::ZERO;
@@ -424,27 +434,31 @@ pub(super) fn external_force<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     rho: &[R],
 ) -> Vec<R> {
-    let positions = integrals.geometry.positions();
+    let pos: Vec<[R; 3]> = integrals
+        .geometry
+        .positions()
+        .iter()
+        .map(|p| p.map(R::constant))
+        .collect();
     let dv = R::constant(integrals.grid.index.dv());
-    let sigma = setup.ion_width(&integrals.grid);
-    let mut force = (0..3 * positions.len())
+    let sigma = R::constant(setup.ion_width(&integrals.grid));
+    let mut force = (0..3 * pos.len())
         .map(|_| RunningSum::<R>::new())
         .collect::<Vec<_>>();
     for (k, &density) in rho.iter().enumerate() {
         if density == R::ZERO {
             continue;
         }
-        let point = integrals.grid.point(k);
+        let point = integrals.grid.point(k).map(R::constant);
         for (a, &s) in setup.atoms.iter().enumerate() {
-            let delta: [f64; 3] = std::array::from_fn(|i| point[i] - positions[a][i]);
-            let d = distance(delta, [0.; 3]);
-            if d == 0. {
+            let delta: [R; 3] = std::array::from_fn(|i| point[i] - pos[a][i]);
+            let d = distance(delta, [R::ZERO; 3]);
+            if d == R::ZERO {
                 continue;
             }
-            let slope = R::constant(long_range_slope(setup.species[s].charge, sigma, d));
+            let slope = long_range_slope_in(R::constant(setup.species[s].charge), sigma, d);
             for axis in 0..3 {
-                force[3 * a + axis]
-                    .add(-(dv * density * slope * R::constant(delta[axis]) / R::constant(d)));
+                force[3 * a + axis].add(-(dv * density * slope * delta[axis] / d));
             }
         }
     }
@@ -463,6 +477,14 @@ pub(super) fn core_force<R: MolecularReal>(
 ) -> Vec<R> {
     let positions = integrals.geometry.positions();
     let dv = R::constant(integrals.grid.index.dv());
+    // The box of grid indices an atom's table reaches is bookkeeping in the geometry's own
+    // numbers; at float32 it is one cell wider on every side (see `place_cores`).
+    let margin: isize =
+        if <R as mandacaru_math::Real>::PRECISION == mandacaru_math::storage::Precision::Float32 {
+            1
+        } else {
+            0
+        };
     let shape = integrals.grid.index.shape();
     let [_, ny, nz] = shape;
     let inv_step = integrals
@@ -507,8 +529,8 @@ pub(super) fn core_force<R: MolecularReal>(
         let mut inside = true;
         for d in 0..3 {
             let delta = r_cut * row_norms[d];
-            let mn = ((c_center[d] - delta).floor() as isize).max(0) as usize;
-            let mx = (c_center[d] + delta).ceil() as isize;
+            let mn = ((c_center[d] - delta).floor() as isize - margin).max(0) as usize;
+            let mx = (c_center[d] + delta).ceil() as isize + margin;
             if mx < 0 {
                 inside = false;
                 break;
@@ -524,29 +546,28 @@ pub(super) fn core_force<R: MolecularReal>(
         if !inside {
             continue;
         }
+        let (center, r_cut) = (center.map(R::constant), R::constant(r_cut));
         for ix in min_idx[0]..=max_idx[0] {
             for iy in min_idx[1]..=max_idx[1] {
                 let base = (ix * ny + iy) * nz;
                 for iz in min_idx[2]..=max_idx[2] {
                     let k = base + iz;
-                    let point = integrals.grid.point(k);
-                    let delta: [f64; 3] = std::array::from_fn(|i| point[i] - center[i]);
-                    let d = distance(delta, [0.; 3]);
-                    if d == 0. || d > r_cut {
+                    let point = integrals.grid.point(k).map(R::constant);
+                    let delta: [R; 3] = std::array::from_fn(|i| point[i] - center[i]);
+                    let d = distance(delta, [R::ZERO; 3]);
+                    if d == R::ZERO || d > r_cut {
                         continue;
                     }
-                    let (_, slope) = core_slope(&setup.species[s].xc_core, d);
-                    let tau_slope = R::constant(
-                        tau.map_or(0., |_| core_slope(&setup.species[s].xc_core_tau, d).1),
-                    );
-                    let weight = potential[k] * R::constant(slope)
-                        + tau.map_or(R::ZERO, |t| t[k]) * tau_slope;
+                    let (_, slope) = core_slope_in(&setup.species[s].xc_core, d);
+                    let tau_slope = tau.map_or(R::ZERO, |_| {
+                        core_slope_in(&setup.species[s].xc_core_tau, d).1
+                    });
+                    let weight = potential[k] * slope + tau.map_or(R::ZERO, |t| t[k]) * tau_slope;
                     if weight == R::ZERO {
                         continue;
                     }
                     for axis in 0..3 {
-                        force[3 * a + axis]
-                            .add(-(dv * weight * R::constant(delta[axis]) / R::constant(d)));
+                        force[3 * a + axis].add(-(dv * weight * delta[axis] / d));
                     }
                 }
             }

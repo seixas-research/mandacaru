@@ -182,6 +182,19 @@ pub fn channel_sphere_fraction(
     r: &[f64],
     occupations: &[f64],
 ) -> Result<f64> {
+    channel_sphere_fraction_in::<f64>(ctx, waves, vanderbilt, r_cut, r, occupations)
+}
+
+/// [`channel_sphere_fraction`] with the integrals formed in the scalar `R` from the record's
+/// numbers, each rounded once (float64: the same operations as before).
+pub fn channel_sphere_fraction_in<R: Real>(
+    ctx: &Context,
+    waves: &[impl AsRef<[f64]>],
+    vanderbilt: &[f64],
+    r_cut: f64,
+    r: &[f64],
+    occupations: &[f64],
+) -> Result<f64> {
     let view = Channel {
         l: 0,
         waves: waves.len(),
@@ -191,7 +204,28 @@ pub fn channel_sphere_fraction(
         r_cut,
     };
     let reference = reference_parts(&view, r, occupations, |i| waves[i].as_ref())?;
-    sphere_fraction_ref(ctx, r, reference)
+    let _ = ctx;
+    let (nodes, chi) = (narrow::<R>(r), narrow::<R>(reference.chi));
+    let inner = square_norm_in(&nodes, &chi, reference.inside)?;
+    let full = square_norm_in(&nodes, &chi, r.len())?;
+    if !(inner > R::ZERO && full > R::ZERO) {
+        return Err(invalid(
+            "PAW shell: the reference wave has no norm inside the sphere",
+        ));
+    }
+    Ok((inner / full).report())
+}
+
+fn narrow<R: Real>(values: &[f64]) -> Vec<R> {
+    values.iter().map(|v| R::constant(*v)).collect()
+}
+
+/// [`square_norm`] in the scalar `R`.
+fn square_norm_in<R: Real>(r: &[R], chi: &[R], count: usize) -> Result<R> {
+    let work: Vec<R> = (0..count)
+        .map(|p| chi[p] * chi[p] * (r[p] * r[p]))
+        .collect();
+    simpson(&r[..count], &work)
 }
 
 fn sphere_fraction_ref(ctx: &Context, r: &[f64], reference: Reference<'_>) -> Result<f64> {
@@ -308,6 +342,21 @@ pub fn channel_weights(
     occupations: &[f64],
     basis: Basis,
 ) -> Result<Vec<f64>> {
+    channel_weights_in::<f64>(ctx, waves, vanderbilt, r_cut, r, occupations, basis)
+}
+
+/// [`channel_weights`] with the quadratures and the projector basis change formed in the scalar
+/// `R` from the record's numbers, each rounded once, and the weights stored widened (float64:
+/// the same operations as before).
+pub fn channel_weights_in<R: Real>(
+    ctx: &Context,
+    waves: &[impl AsRef<[f64]>],
+    vanderbilt: &[f64],
+    r_cut: f64,
+    r: &[f64],
+    occupations: &[f64],
+    basis: Basis,
+) -> Result<Vec<f64>> {
     let view = Channel {
         l: 0,
         waves: waves.len(),
@@ -316,9 +365,58 @@ pub fn channel_weights(
         vanderbilt,
         r_cut,
     };
-    let wave = |i: usize| waves[i].as_ref();
-    let reference = reference_parts(&view, r, occupations, wave)?;
-    weights_parts(ctx, &view, r, reference, basis, wave)
+    let reference = reference_parts(&view, r, occupations, |i| waves[i].as_ref())?;
+    let _ = ctx;
+    let count = reference.inside;
+    if vanderbilt.iter().any(|x| !x.is_finite()) {
+        return Err(invalid("PAW shell: the Vanderbilt matrix is not finite"));
+    }
+    let transform = match basis {
+        Basis::Dual => None,
+        Basis::Raw => Some(
+            DMatrix::from_row_slice(view.waves, view.waves, &narrow::<R>(vanderbilt))
+                .try_inverse()
+                .ok_or_else(|| invalid("the Vanderbilt matrix is singular"))?,
+        ),
+    };
+    if transform
+        .as_ref()
+        .is_some_and(|t| t.iter().any(|x| !x.is_finite_value()))
+    {
+        return Err(invalid(
+            "PAW shell: the projector basis change is not finite",
+        ));
+    }
+    let nodes = narrow::<R>(&r[..count]);
+    let chi = narrow::<R>(&reference.chi[..count]);
+    let stored: Vec<Vec<R>> = waves
+        .iter()
+        .map(|w| narrow::<R>(&w.as_ref()[..count]))
+        .collect();
+    let norm = square_norm_in(&nodes, &chi, count)?;
+    if !(norm > R::ZERO) {
+        return Err(invalid(format!(
+            "PAW shell: the channel has no bound partial wave to project on (norm {:e})",
+            norm.report()
+        )));
+    }
+    let root = norm.root();
+    let mut out = Vec::new();
+    out.try_reserve_exact(view.waves)
+        .map_err(|_| mandacaru_math::Error::Allocation)?;
+    for i in 0..view.waves {
+        let work: Vec<R> = (0..count)
+            .map(|p| {
+                let wave = match &transform {
+                    None => stored[i][p],
+                    Some(t) => (0..view.waves).fold(R::ZERO, |s, k| s + t[(i, k)] * stored[k][p]),
+                };
+                chi[p] * wave * (nodes[p] * nodes[p])
+            })
+            .collect();
+        out.push((simpson(&nodes, &work)? / root).report());
+    }
+    Ok(out)
 }
 
 fn weights_parts<'a>(
@@ -430,36 +528,47 @@ pub struct RealOrthonormalMetric {
 impl RealOrthonormalMetric {
     /// Builds `M^{1/2}` and `M^{-1/2}` from the `(2l+1) x (2l+1)` real symmetric Gram matrix `gram`.
     pub fn from_gram(gram: &DMatrix<f64>) -> Result<Self> {
+        Self::from_gram_in::<f64>(gram)
+    }
+
+    /// [`Self::from_gram`] of a Gram matrix of the scalar `R`: the symmetrization, the
+    /// eigenproblem, the square roots and the products are `R`'s, the singularity floor is
+    /// [`METRIC_FLOOR`] as entered at float64 and sixteen roundings of the Gram matrix at float32,
+    /// and the factors are kept as the exact float64 widenings of the `R` values (the derivative
+    /// engine that reads them is float64). At `f64` the same operations as `from_gram`.
+    pub fn from_gram_in<R: Real>(gram: &DMatrix<R>) -> Result<Self> {
         let p = gram.nrows();
-        if p == 0 || gram.ncols() != p || gram.iter().any(|x| !x.is_finite()) {
+        if p == 0 || gram.ncols() != p || gram.iter().any(|x| !x.is_finite_value()) {
             return Err(invalid(
                 "PAW shell: Hubbard Gram matrix must be square and finite",
             ));
         }
-        let sym = (gram + gram.transpose()) * 0.5;
+        let sym = (gram + gram.transpose()) * R::constant(0.5);
         let (values, vectors) = mandacaru_math::linalg::real_eigen(sym)?;
-        if values.iter().any(|&v| !v.is_finite() || v <= METRIC_FLOOR) {
+        let floor = mandacaru_math::raised_tolerance::<R>(METRIC_FLOOR, 16);
+        if values.iter().any(|&v| !v.is_finite_value() || v <= floor) {
             return Err(invalid(format!(
                 "PAW shell: Hubbard orthonormal projector Gram matrix is singular \
                  (min eigenvalue {:e})",
-                values.first().copied().unwrap_or(0.0)
+                values.first().map_or(0.0, |v| v.report())
             )));
         }
         let sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             p,
-            values.iter().map(|v| v.sqrt()),
+            values.iter().map(|v| v.root()),
         ));
         let inv_sqrt_diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             p,
-            values.iter().map(|v| 1.0 / v.sqrt()),
+            values.iter().map(|v| R::ONE / v.root()),
         ));
         let sqrt = &vectors * sqrt_diag * vectors.transpose();
         let inv_sqrt = &vectors * inv_sqrt_diag * vectors.transpose();
+        let widen = |m: &DMatrix<R>| m.map(|v| v.report());
         Ok(Self {
-            sqrt,
-            inv_sqrt,
-            eigenvectors: vectors,
-            eigenvalues: values,
+            sqrt: widen(&sqrt),
+            inv_sqrt: widen(&inv_sqrt),
+            eigenvectors: widen(&vectors),
+            eigenvalues: values.iter().map(|v| v.report()).collect(),
         })
     }
 

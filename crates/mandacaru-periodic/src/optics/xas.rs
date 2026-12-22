@@ -426,11 +426,17 @@ fn core_dipole_table(
 /// Evaluate PAW XAS / XANES cross-section on a converged periodic/box DFT state, in the scalar
 /// of the crystal's precision: a float32 crystal runs the amplitudes, the oscillator strengths
 /// and the broadened sums in float32, and only the spectrum (the report) is `f64`.
-pub fn xas(sampler: &Sampler<'_>, mesh: &MeshIndex, request: &XasRequest) -> Result<XasResult> {
+pub fn xas<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex, request: &XasRequest) -> Result<XasResult>
+where
+    Complex<R>: Scalar,
+{
     if request.energies_ha.is_empty() {
         return Err(invalid("XAS calculation requires a nonempty energy grid"));
     }
-    super::in_scalar!(sampler, |read| xas_in(read, mesh, request))
+    {
+        let read = sampler;
+        xas_in(read, mesh, request)
+    }
 }
 
 fn xas_in<R: PeriodicReal>(

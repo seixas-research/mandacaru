@@ -198,6 +198,10 @@ pub struct Crystal<R: Real = f64> {
     pub electric_field: Option<super::electric_field::ElectricFieldSpec>,
     /// Exact excess electron count $N_e - N_e^0$ during GC-DFT SCF (stored as `f64::to_bits`).
     pub(crate) solvation_excess_electrons: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The Coulomb interaction of a cluster alone in its box (`PeriodicSetup::with_open_boundaries`):
+    /// the solver of the box's charge in open space, which replaces the product with `kernel` in
+    /// the Hartree solve, the moments and the force weights. `None` for a periodic crystal.
+    pub(crate) open: Option<std::sync::Arc<super::solver::open::OpenCoulomb<R>>>,
     /// The last solved solvent potential, the starting point of the next solve (the SCF and the
     /// GC-DFT loop change it little between calls). Empty until the first solve.
     pub(crate) solvation_guess: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
@@ -379,7 +383,10 @@ pub(super) fn has_partner<R: Real>(points: &[KPoint<R>], q: usize) -> bool {
 /// each one missing its partner counted twice, must have equal weights, and no symmetry table may
 /// stand beside several points (an irreducible wedge of the point group would give a wrong
 /// energy and wrong bands with no error). One Gamma point is complete whatever the table says.
-pub(super) fn hybrid_needs_a_complete_mesh(points: &[KPoint], permutations: usize) -> Result<()> {
+pub(super) fn hybrid_needs_a_complete_mesh<R: Real>(
+    points: &[KPoint<R>],
+    permutations: usize,
+) -> Result<()> {
     // A table of more than the identity is the point-group reduction of the mesh: the
     // exchange rotates the states of every listed point to the rest of its star
     // (`star::Reduction`, which also checks the weights against the stars).
@@ -387,7 +394,7 @@ pub(super) fn hybrid_needs_a_complete_mesh(points: &[KPoint], permutations: usiz
         return Ok(());
     }
     let unfolded = |q: usize| {
-        let weight = points[q].weight;
+        let weight = points[q].weight.report();
         if has_partner(points, q) {
             weight
         } else {
@@ -455,97 +462,17 @@ pub struct CrystalComponents<R: Real = f64> {
     pub electric_field: Option<super::electric_field::ElectricFieldSpec>,
 }
 
-/// The buffer of float64 values as `R`, each rounded once; the float64 buffer is released first.
-fn narrowed_real<R: Real>(ctx: &Context, values: Buffer<f64>) -> Result<Buffer<R>> {
-    let mut out = ctx.allocate::<R>(values.as_slice().len())?;
-    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
-        *to = R::constant(*from);
-    }
-    Ok(out)
-}
-
-/// [`narrowed_real`] for complex values.
-fn narrowed_complex<R: Real>(
-    ctx: &Context,
-    values: Buffer<Complex<f64>>,
-) -> Result<Buffer<Complex<R>>> {
-    let mut out = ctx.allocate::<Complex<R>>(values.as_slice().len())?;
-    for (to, from) in out.as_mut_slice().iter_mut().zip(values.as_slice()) {
-        *to = Complex::new(R::constant(from.re), R::constant(from.im));
-    }
-    Ok(out)
-}
-
-fn narrowed_matrix<R: Real>(matrix: DMatrix<Complex<f64>>) -> DMatrix<Complex<R>> {
-    matrix.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
-}
-
-impl CrystalComponents {
-    /// The components in the scalar `R`: every table, matrix and constant rounded once from the
-    /// float64 the setup engines build in, the Bloch samples and the hat functions stored at
-    /// `R`'s precision. The way a float32 crystal is assembled: the setup is exact and the
-    /// solve is in `R`.
-    pub fn narrowed<R: Real>(self, ctx: &Context) -> Result<CrystalComponents<R>> {
-        let archive = |samples: ComplexSamples| -> Result<ComplexSamples> {
-            samples.into_precision(ctx, R::PRECISION)
-        };
-        let mut points = Vec::with_capacity(self.points.len());
-        for point in self.points {
-            points.push(KPoint {
-                k: point.k,
-                fractional: point.fractional,
-                weight: R::constant(point.weight),
-                psi: archive(point.psi)?,
-                overlap: narrowed_matrix(point.overlap),
-                fixed: narrowed_matrix(point.fixed),
-                projections: narrowed_matrix(point.projections),
-                dual_projections: point.dual_projections.map(narrowed_matrix),
-                lowdin: narrowed_matrix(point.lowdin),
-                spin_orbit: point.spin_orbit.map(narrowed_matrix),
-            });
+impl<R: Real> CrystalComponents<R> {
+    /// The components of a crystal solved in `R`: the calculation's precision is `R`'s and the
+    /// Bloch samples are stored at it.
+    pub(crate) fn stored_in_scalar(&mut self, ctx: &Context) -> Result<()> {
+        self.precision = R::PRECISION;
+        for point in &mut self.points {
+            let psi =
+                std::mem::replace(&mut point.psi, ComplexSamples::zeros(ctx, R::PRECISION, 0)?);
+            point.psi = psi.into_precision(ctx, R::PRECISION)?;
         }
-        Ok(CrystalComponents {
-            grid: self.grid,
-            m: self.m,
-            p: self.p,
-            channels: self.channels,
-            points,
-            blocks: narrowed_complex(ctx, self.blocks)?,
-            core: narrowed_real(ctx, self.core)?,
-            core_tau: self.core_tau.map(|t| narrowed_real(ctx, t)).transpose()?,
-            precision: R::PRECISION,
-            initial: narrowed_real(ctx, self.initial)?,
-            initial_m: narrowed_real(ctx, self.initial_m)?,
-            initial_q: narrowed_complex(ctx, self.initial_q)?,
-            kernel: narrowed_real(ctx, self.kernel)?,
-            xc_wave: narrowed_real(ctx, self.xc_wave)?,
-            phase: narrowed_complex(ctx, self.phase)?,
-            kerker: narrowed_real(ctx, self.kerker)?,
-            ion: narrowed_complex(ctx, self.ion)?,
-            hats: archive(self.hats)?,
-            u: narrowed_complex(ctx, self.u)?,
-            uion: narrowed_complex(ctx, self.uion)?,
-            linear: narrowed_complex(ctx, self.linear)?,
-            eion: R::constant(self.eion),
-            ion_constant: R::constant(self.ion_constant),
-            constant: R::constant(self.constant),
-            reference: R::constant(self.reference),
-            electrons: R::constant(self.electrons),
-            spins: self.spins,
-            spinor: self.spinor,
-            time_reversal: self.time_reversal,
-            functional: self.functional,
-            relativistic: self.relativistic,
-            permutations: self.permutations,
-            spin_flip: self.spin_flip,
-            qsym: narrowed_complex(ctx, self.qsym)?,
-            hubbard: self.hubbard,
-            hybrid: self.hybrid,
-            description: self.description,
-            description_unavailable: self.description_unavailable,
-            solvent: self.solvent,
-            electric_field: self.electric_field,
-        })
+        Ok(())
     }
 }
 
@@ -775,6 +702,7 @@ impl<R: Real> Crystal<R> {
             description_unavailable: c.description_unavailable,
             solvent: c.solvent,
             electric_field: c.electric_field,
+            open: None,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             solvation_guess: Default::default(),
             share,
@@ -786,9 +714,10 @@ impl<R: Real> Crystal<R> {
         Ok(crystal)
     }
 
-    /// A crystal of the float32 precision solves on its float32 conversion
-    /// ([`Crystal::converted`]), which shares the Bloch samples and the hat functions with it:
-    /// they are made shareable (read-only) when the crystal is built, so nothing is stored twice.
+    /// A crystal read from a float32 file holds its samples at float32 and is rounded into
+    /// `Crystal<f32>` by [`Crystal::converted`], which shares the Bloch samples and the hat
+    /// functions with it: they are made shareable (read-only) when the crystal is built, so
+    /// nothing is stored twice.
     fn share_samples_of_float32(&mut self) {
         if self.precision != Precision::Float32 {
             return;
@@ -903,6 +832,11 @@ impl<R: Real> Crystal<R> {
             description_unavailable: self.description_unavailable.clone(),
             solvent: self.solvent.clone(),
             electric_field: self.electric_field.clone(),
+            open: self
+                .open
+                .as_ref()
+                .map(|open| open.converted::<S>(&self.grid).map(std::sync::Arc::new))
+                .transpose()?,
             solvation_excess_electrons: self.solvation_excess_electrons.clone(),
             solvation_guess: Default::default(),
             share: self.share.clone(),
@@ -913,6 +847,123 @@ impl<R: Real> Crystal<R> {
         // float64 crystal converted) gets its dual projections from its own float32 data.
         super::projector_carry::attach(&mut converted)?;
         Ok(converted)
+    }
+
+    /// Replaces the list of k-points of a crystal that holds every point of its list (not built
+    /// on a group of ranks) and makes the share follow: the new list is the crystal's whole.
+    /// The PAW-LCAO supercell builds its crystal at the points a time-reversal pairing
+    /// computes and lists every mesh point, each partner the conjugate of its source; assigning
+    /// the points alone would leave the share on the computed ones, and every sum that keeps the
+    /// points of its share would drop the rest.
+    pub fn list_points(&mut self, points: Vec<KPoint<R>>) -> Result<()> {
+        self.require_own_every_point("replacing the k-point list")?;
+        if points.is_empty() {
+            return Err(mandacaru_math::Error::Invalid(
+                "a crystal lists at least one k-point".into(),
+            ));
+        }
+        self.share = super::ranks::Share::whole(points.len());
+        self.points = points;
+        // Another list is another crystal for every store keyed by the crystal's identity (the
+        // kept bands): a fresh identity keeps them from serving the old list's bands.
+        self.identity = super::kept_bands::Identity::fresh();
+        Ok(())
+    }
+}
+
+impl<R: crate::real::PeriodicReal> Crystal<R> {
+    /// The crystal as the JSON a load reads back; its numbers are the `f64` the file holds (a
+    /// float32 crystal writes its float32 values exactly).
+    pub fn save(&self, path: &str) -> Result<()> {
+        let mut value: Value = serde_json::from_str(&self.source.text(&self.context)?)
+            .map_err(|e| invalid(e.to_string()))?;
+        value["functional"] = serde_json::json!(self.functional);
+        value["precision"] = serde_json::json!(self.precision.name());
+        value["spinor"] = serde_json::json!(self.spinor);
+        value["time_reversal"] = serde_json::json!(self.time_reversal);
+        if let Some(core) = &self.core_tau {
+            value["core_tau"] = serde_json::json!(core.as_slice().iter().map(|x| x.report()).collect::<Vec<_>>());
+        }
+        for (key, buffer) in [
+            ("blocks", &self.blocks),
+            ("initial_q", &self.initial_q),
+            ("phase", &self.phase),
+            ("ion", &self.ion),
+            ("u", &self.u),
+            ("uion", &self.uion),
+            ("linear", &self.linear),
+            ("qsym", &self.qsym),
+        ] {
+            value[key] = serde_json::json!(buffer
+                .as_slice()
+                .iter()
+                .map(|x| [x.re.report(), x.im.report()])
+                .collect::<Vec<_>>());
+        }
+        value["hats"] = serde_json::json!(self
+            .hats
+            .read(&self.context)?
+            .iter()
+            .map(|v| [v.re.report(), v.im.report()])
+            .collect::<Vec<_>>());
+        for (key, buffer) in [
+            ("core", &self.core),
+            ("initial", &self.initial),
+            ("initial_m", &self.initial_m),
+            ("kernel", &self.kernel),
+            ("xc_wave", &self.xc_wave),
+            ("kerker", &self.kerker),
+        ] {
+            value[key] = serde_json::json!(buffer.as_slice().iter().map(|x| x.report()).collect::<Vec<_>>());
+        }
+        // The file keeps one table of images per operation (the crystal holds only the affine
+        // maps): the rows are written out here, one operation at a time.
+        value["permutations"] = Value::Array(
+            self.permutations
+                .iter()
+                .map(|map| {
+                    let mut row = Vec::with_capacity(self.grid.index.points());
+                    map.for_each(|_, image| row.push(Value::from(image)));
+                    Value::Array(row)
+                })
+                .collect(),
+        );
+        if let Some(hubbard) = &self.hubbard {
+            value["hubbard"] = hubbard.to_json();
+        }
+        for (row, point) in value["kpoints"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("missing kpoint metadata"))?
+            .iter_mut()
+            .zip(&self.points)
+        {
+            row["psi"] = serde_json::json!(point
+                .psi
+                .read(&self.context)?
+                .iter()
+                .map(|x| [x.re.report(), x.im.report()])
+                .collect::<Vec<_>>());
+            if let Some(matrix) = &point.spin_orbit {
+                row["spin_orbit"] = serde_json::json!((0..matrix.nrows())
+                    .flat_map(|i| (0..matrix.ncols())
+                        .map(move |j| [matrix[(i, j)].re.report(), matrix[(i, j)].im.report()]))
+                    .collect::<Vec<_>>());
+            }
+            for (key, matrix) in [
+                ("overlap", &point.overlap),
+                ("fixed", &point.fixed),
+                ("projections", &point.projections),
+            ] {
+                row[key] = serde_json::json!((0..matrix.nrows())
+                    .flat_map(|i| (0..matrix.ncols())
+                        .map(move |j| [matrix[(i, j)].re.report(), matrix[(i, j)].im.report()]))
+                    .collect::<Vec<_>>());
+            }
+        }
+        mandacaru_math::files::atomic_write(std::path::Path::new(path), |writer| {
+            serde_json::to_writer(writer, &value)
+                .map_err(|e| invalid(format!("crystal output: {e}")))
+        })
     }
 }
 
@@ -1102,9 +1153,17 @@ impl Crystal {
             let a = DMatrix::from_row_slice(p, p, &blocks.as_slice()[i * p * p..(i + 1) * p * p]);
             let b = DMatrix::from_row_slice(p, p, &blocks.as_slice()[j * p * p..(j + 1) * p * p]);
             let phase = if m_order.abs() % 2 == 0 { 1. } else { -1. };
+            // The tolerance is per type: 1e-9 for float64, a few float32 epsilons of the
+            // block scale for float32 blocks (a float32 file rounds each entry once).
+            let tolerance = if precision == Precision::Float32 {
+                let scale = a.iter().chain(b.iter()).map(|v| v.norm()).fold(1., f64::max);
+                32. * f64::from(f32::EPSILON) * scale
+            } else {
+                1e-9
+            };
             if (a.adjoint() * C64::new(phase, 0.) - b)
                 .iter()
-                .any(|v| v.norm() > 1e-9)
+                .any(|v| v.norm() > tolerance)
             {
                 return Err(invalid(
                     "moment blocks violate spherical-harmonic conjugation",
@@ -1354,6 +1413,7 @@ impl Crystal {
             description_unavailable,
             solvent: None,
             electric_field: None,
+            open: None,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             solvation_guess: Default::default(),
             share,
@@ -1450,118 +1510,6 @@ impl Crystal {
             std::fs::read_to_string(path).map_err(|e| invalid(format!("crystal input: {e}")))?;
         Self::from_json(ctx, &text)
     }
-    pub fn save(&self, path: &str) -> Result<()> {
-        let mut value: Value = serde_json::from_str(&self.source.text(&self.context)?)
-            .map_err(|e| invalid(e.to_string()))?;
-        value["functional"] = serde_json::json!(self.functional);
-        value["precision"] = serde_json::json!(self.precision.name());
-        value["spinor"] = serde_json::json!(self.spinor);
-        value["time_reversal"] = serde_json::json!(self.time_reversal);
-        if let Some(core) = &self.core_tau {
-            value["core_tau"] = serde_json::json!(core.as_slice());
-        }
-        for (key, buffer) in [
-            ("blocks", &self.blocks),
-            ("initial_q", &self.initial_q),
-            ("phase", &self.phase),
-            ("ion", &self.ion),
-            ("u", &self.u),
-            ("uion", &self.uion),
-            ("linear", &self.linear),
-            ("qsym", &self.qsym),
-        ] {
-            value[key] = serde_json::json!(buffer
-                .as_slice()
-                .iter()
-                .map(|x| [x.re, x.im])
-                .collect::<Vec<_>>());
-        }
-        value["hats"] = serde_json::json!(self
-            .hats
-            .read(&self.context)?
-            .iter()
-            .map(|v| [v.re, v.im])
-            .collect::<Vec<_>>());
-        for (key, buffer) in [
-            ("core", &self.core),
-            ("initial", &self.initial),
-            ("initial_m", &self.initial_m),
-            ("kernel", &self.kernel),
-            ("xc_wave", &self.xc_wave),
-            ("kerker", &self.kerker),
-        ] {
-            value[key] = serde_json::json!(buffer.as_slice());
-        }
-        // The file keeps one table of images per operation (the crystal holds only the affine
-        // maps): the rows are written out here, one operation at a time.
-        value["permutations"] = Value::Array(
-            self.permutations
-                .iter()
-                .map(|map| {
-                    let mut row = Vec::with_capacity(self.grid.index.points());
-                    map.for_each(|_, image| row.push(Value::from(image)));
-                    Value::Array(row)
-                })
-                .collect(),
-        );
-        if let Some(hubbard) = &self.hubbard {
-            value["hubbard"] = hubbard.to_json();
-        }
-        for (row, point) in value["kpoints"]
-            .as_array_mut()
-            .ok_or_else(|| invalid("missing kpoint metadata"))?
-            .iter_mut()
-            .zip(&self.points)
-        {
-            row["psi"] = serde_json::json!(point
-                .psi
-                .read(&self.context)?
-                .iter()
-                .map(|x| [x.re, x.im])
-                .collect::<Vec<_>>());
-            if let Some(matrix) = &point.spin_orbit {
-                row["spin_orbit"] = serde_json::json!((0..matrix.nrows())
-                    .flat_map(|i| (0..matrix.ncols())
-                        .map(move |j| [matrix[(i, j)].re, matrix[(i, j)].im]))
-                    .collect::<Vec<_>>());
-            }
-            for (key, matrix) in [
-                ("overlap", &point.overlap),
-                ("fixed", &point.fixed),
-                ("projections", &point.projections),
-            ] {
-                row[key] = serde_json::json!((0..matrix.nrows())
-                    .flat_map(|i| (0..matrix.ncols())
-                        .map(move |j| [matrix[(i, j)].re, matrix[(i, j)].im]))
-                    .collect::<Vec<_>>());
-            }
-        }
-        mandacaru_math::files::atomic_write(std::path::Path::new(path), |writer| {
-            serde_json::to_writer(writer, &value)
-                .map_err(|e| invalid(format!("crystal output: {e}")))
-        })
-    }
-
-    /// Replaces the list of k-points of a crystal that holds every point of its list (not built
-    /// on a group of ranks) and makes the share follow: the new list is the crystal's whole.
-    /// The PAW-LCAO supercell builds its crystal at the points a time-reversal pairing
-    /// computes and lists every mesh point, each partner the conjugate of its source; assigning
-    /// the points alone would leave the share on the computed ones, and every sum that keeps the
-    /// points of its share would drop the rest.
-    pub fn list_points(&mut self, points: Vec<KPoint>) -> Result<()> {
-        self.require_own_every_point("replacing the k-point list")?;
-        if points.is_empty() {
-            return Err(mandacaru_math::Error::Invalid(
-                "a crystal lists at least one k-point".into(),
-            ));
-        }
-        self.share = super::ranks::Share::whole(points.len());
-        self.points = points;
-        // Another list is another crystal for every store keyed by the crystal's identity (the
-        // kept bands): a fresh identity keeps them from serving the old list's bands.
-        self.identity = super::kept_bands::Identity::fresh();
-        Ok(())
-    }
 }
 
 impl KPoint {
@@ -1581,7 +1529,9 @@ impl KPoint {
             spin_orbit: self.spin_orbit.map(S::from_geometry),
         }
     }
+}
 
+impl<R: Real> KPoint<R> {
     /// The record of a point another rank holds: its label and weight, and no matrices.
     pub(crate) fn elsewhere(
         ctx: &Context,
@@ -1591,7 +1541,7 @@ impl KPoint {
         Ok(Self {
             k,
             fractional,
-            weight,
+            weight: R::constant(weight),
             psi: ComplexSamples::zeros(ctx, precision, 0)?,
             overlap: DMatrix::zeros(0, 0),
             fixed: DMatrix::zeros(0, 0),

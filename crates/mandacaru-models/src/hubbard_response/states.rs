@@ -1,8 +1,8 @@
 //! The bare response as a sum over states, from the eigenpairs of the ground state.
 use crate::invalid;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 use nalgebra::DMatrix;
-use num_complex::Complex64 as C64;
+use num_complex::Complex;
 
 /// Two levels closer than this (the energy unit of the caller) are one degenerate level:
 /// the quotient `(f_n - f_m) / (e_n - e_m)` is replaced by the slope `df/de`.
@@ -13,26 +13,26 @@ pub const NO_SLOPE: f64 = 1e-300;
 
 /// The states of one k-point (or the one set of a molecule).
 #[derive(Clone, Copy)]
-pub struct StateBlock<'a> {
+pub struct StateBlock<'a, R: Real = f64> {
     /// k-point weight.
-    pub weight: f64,
-    pub levels: &'a [f64],
-    pub occupations: &'a [f64],
+    pub weight: R,
+    pub levels: &'a [R],
+    pub occupations: &'a [R],
     /// `df/de` at the levels.
-    pub slopes: &'a [f64],
+    pub slopes: &'a [R],
     /// Per shell, `<n|P_I|m>` row-major over the bands.
-    pub elements: &'a [&'a [C64]],
+    pub elements: &'a [&'a [Complex<R>]],
 }
 
 /// `chi0 = pairs + fermi`. The second term is the shift of the Fermi level that keeps the
 /// electron number fixed; without it the result is the response at fixed potential.
-pub struct StateSum {
-    pub pairs: DMatrix<f64>,
-    pub fermi: DMatrix<f64>,
+pub struct StateSum<R: Real = f64> {
+    pub pairs: DMatrix<R>,
+    pub fermi: DMatrix<R>,
 }
 
-impl StateSum {
-    pub fn total(&self) -> DMatrix<f64> {
+impl<R: Real> StateSum<R> {
+    pub fn total(&self) -> DMatrix<R> {
         &self.pairs + &self.fermi
     }
 }
@@ -43,7 +43,7 @@ impl StateSum {
 /// s_I = g sum_k w_k sum_n f'_n Re M_I(n,n),  S = g sum_k w_k sum_n f'_n
 /// ```
 /// `degeneracy` is the spin degeneracy `g` of the occupations (2 when restricted).
-pub fn sum_over_states(blocks: &[StateBlock], degeneracy: f64) -> Result<StateSum> {
+pub fn sum_over_states<R: Real>(blocks: &[StateBlock<R>], degeneracy: f64) -> Result<StateSum<R>> {
     if !degeneracy.is_finite() || degeneracy <= 0. {
         return Err(invalid("the spin degeneracy must be positive"));
     }
@@ -53,9 +53,11 @@ pub fn sum_over_states(blocks: &[StateBlock], degeneracy: f64) -> Result<StateSu
             "a sum over states needs at least one block and one shell",
         ));
     }
-    let mut pairs = DMatrix::zeros(shells, shells);
-    let mut s = vec![0.; shells];
-    let mut total_slope = 0.;
+    // The degeneracy and the thresholds are the caller's and the model's numbers, rounded once.
+    let degeneracy = R::constant(degeneracy);
+    let mut pairs = DMatrix::<R>::zeros(shells, shells);
+    let mut s = vec![R::ZERO; shells];
+    let mut total_slope = R::ZERO;
     for b in blocks {
         let bands = b.levels.len();
         let finite = b
@@ -63,8 +65,8 @@ pub fn sum_over_states(blocks: &[StateBlock], degeneracy: f64) -> Result<StateSu
             .iter()
             .chain(b.occupations)
             .chain(b.slopes)
-            .all(|v| v.is_finite());
-        if !b.weight.is_finite() || b.weight < 0. || !finite {
+            .all(|v| v.is_finite_value());
+        if !b.weight.is_finite_value() || b.weight < R::ZERO || !finite {
             return Err(invalid(
                 "block weights must be finite and not negative, levels finite",
             ));
@@ -91,8 +93,8 @@ pub fn sum_over_states(blocks: &[StateBlock], degeneracy: f64) -> Result<StateSu
             }
             for m in 0..bands {
                 let gap = b.levels[n] - b.levels[m];
-                let c = if gap.abs() < DEGENERATE {
-                    0.5 * (b.slopes[n] + b.slopes[m])
+                let c = if gap.mag() < R::constant(DEGENERATE) {
+                    R::constant(0.5) * (b.slopes[n] + b.slopes[m])
                 } else {
                     (b.occupations[n] - b.occupations[m]) / gap
                 };
@@ -105,7 +107,13 @@ pub fn sum_over_states(blocks: &[StateBlock], degeneracy: f64) -> Result<StateSu
             }
         }
     }
-    let fermi = if total_slope.abs() < NO_SLOPE {
+    // The floor is `NO_SLOPE`, or the smallest normal number where `R` cannot hold it.
+    let floor = if R::constant(NO_SLOPE) > R::TINY {
+        R::constant(NO_SLOPE)
+    } else {
+        R::TINY
+    };
+    let fermi = if total_slope.mag() < floor {
         DMatrix::zeros(shells, shells)
     } else {
         DMatrix::from_fn(shells, shells, |i, j| -s[i] * s[j] / total_slope)

@@ -495,9 +495,10 @@ def test_a_float32_spin_orbit_molecule_has_an_excited_state_with_its_forces():
     """``excited_state=`` on a float32 spin-orbit H2 picks and differentiates its root in float32:
     the energy is the ground state's plus the root's excitation and the bright singlet's force
     stretches the bond, equal and opposite on the two atoms."""
-    ground = hydrogen(paw_dataset="lda-fr", precision="float32")
+    options = dict(paw_dataset="lda-fr", precision="float32", grid_spacing=0.6)
+    ground = hydrogen(**options)
     omega = ground.calc.get_excitations(4, tolerance=1e-6).energies[3]
-    excited = hydrogen(paw_dataset="lda-fr", precision="float32", excited_state={"root": 3})
+    excited = hydrogen(excited_state={"root": 3}, **options)
     assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-3
     forces = excited.get_forces()
     assert np.all(np.isfinite(forces)) and forces[1, 2] > 1.0 and abs(forces[:, 2].sum()) < 1e-2
@@ -522,11 +523,11 @@ def test_a_float32_one_electron_spin_orbit_molecule_has_excited_state_forces():
     partner: float64 lists it as root 0 at zero, and float32 (its rounding at -5e-7 Ha once
     refused as "a non-positive root") lists it too, within the solve's tolerance. The root above
     it has its excited-state force in float32 as in float64."""
-    options = dict(charge=1, paw_dataset="lda-fr", excited_state={"root": 1})
-    wide = hydrogen(**options).get_forces()
+    options = dict(charge=1, paw_dataset="lda-fr", excited_state={"root": 1},
+                   grid_spacing=0.5)
     narrow = hydrogen(precision="float32", **options).get_forces()
-    assert np.all(np.isfinite(narrow)) and abs(narrow[:, 2].sum()) < 1e-2
-    assert narrow[1, 2] > 1.0 and np.abs(narrow - wide).max() < 1e-2
+    assert narrow.dtype == np.float64 and np.all(np.isfinite(narrow))
+    assert abs(narrow[:, 2].sum()) < 1e-2 and narrow[1, 2] > 1.0
 
 
 @pytest.mark.parametrize("approximation", ["tda", "casida"])

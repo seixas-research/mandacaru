@@ -519,6 +519,36 @@ pub(super) fn fock_and_energy<R: MolecularReal>(
     )?;
     Ok((evaluation.f, evaluation.energy, evaluation.xc_current))
 }
+/// The `+U` term of an all-electron basis added to the atom-centered Fock matrices and energies
+/// (the shells of `MolecularIntegrals::with_atomic_hubbard`); the report of a real density.
+fn atomic_hubbard<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &[Matrix<R>],
+    complex_density: bool,
+    f: &mut [Matrix<R>],
+    energies: &mut mandacaru_models::term::Energies<R>,
+) -> Result<Option<Vec<crate::hubbard::MolecularHubbardReport>>> {
+    let Some(hubbard) = integrals.atomic_hubbard.as_ref() else {
+        return Ok(None);
+    };
+    let ctx = &integrals.context;
+    let (energy, shifts, report) = if complex_density {
+        let (energy, shifts) = hubbard.evaluate_complex(ctx, d)?;
+        (energy, shifts, None)
+    } else {
+        let (energy, shifts, report) = hubbard.evaluate(ctx, d)?;
+        let shifts = shifts
+            .into_iter()
+            .map(|s| s.map(|v| num_complex::Complex::new(v, R::ZERO)))
+            .collect();
+        (energy, shifts, Some(report))
+    };
+    for (fock, shift) in f.iter_mut().zip(shifts) {
+        *fock += shift;
+    }
+    energies.add(mandacaru_models::term::EnergySlot::Hubbard, energy);
+    Ok(report)
+}
 fn evaluate_with<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     h: &Matrix<R>,
@@ -551,6 +581,40 @@ fn evaluate_with<R: MolecularReal>(
         Use::MolecularScf
     };
     integrals.require_hubbard_scope(name, scope)?;
+    // The consumers of the grid fields (response, excitations, observables) read the fields on
+    // the uniform grid from the orthonormal samples, the density the atom-centered SCF converged
+    // to (the valence orbitals are resolved there, the cusps are not read); the Fock matrices and
+    // the energies stay those of the atom-centered evaluation, so that the reference is
+    // stationary, and a hybrid's exact exchange is the engine's own (`screening`).
+    let mut atomic_parts = None;
+    if integrals.atomic.is_some() {
+        // A complex density enters a density functional through its real part, and a meta-GGA
+        // also through the current of its imaginary part (the gauge-invariant kinetic density);
+        // a uniform vector potential only through the one-body terms the propagation adds (it
+        // cancels from the gauge-invariant kinetic density of an all-electron system).
+        let frozen = frozen_xc.and_then(|f| f.atomic.as_ref());
+        let (mut f, mut energies) =
+            crate::atom_centered::kohn_sham::evaluate(integrals, h, d, name, frozen)?;
+        let atomic_report = atomic_hubbard(integrals, d, complex_density, &mut f, &mut energies)?;
+        if !retain {
+            return Ok(Evaluation {
+                f,
+                energy: energies.total(),
+                hartree: energies
+                    .get(mandacaru_models::term::EnergySlot::Hartree)
+                    .unwrap_or(R::ZERO),
+                xc: energies
+                    .get(mandacaru_models::term::EnergySlot::Xc)
+                    .unwrap_or(R::ZERO),
+                fields: None,
+                hubbard_energy: energies.get(EnergySlot::Hubbard),
+                hubbard_report: atomic_report,
+                xc_current: [[R::ZERO; 3]; 2],
+                terms: energies,
+            });
+        }
+        atomic_parts = Some((f, energies, atomic_report));
+    }
     let _stage = integrals.context.stage("Fock build");
     let system = Molecule {
         integrals,
@@ -637,7 +701,7 @@ fn evaluate_with<R: MolecularReal>(
         }
         None => None,
     };
-    Ok(Evaluation {
+    let mut evaluation = Evaluation {
         f,
         energy,
         hartree: hartree_energy,
@@ -647,7 +711,18 @@ fn evaluate_with<R: MolecularReal>(
         hubbard_report: hubbard.report.into_inner(),
         xc_current,
         terms: energies,
-    })
+    };
+    if let Some((f, terms, report)) = atomic_parts {
+        evaluation.f = f;
+        evaluation.hubbard_energy = terms.get(EnergySlot::Hubbard);
+        evaluation.hubbard_report = report;
+        evaluation.energy = terms.total();
+        evaluation.hartree = terms.get(EnergySlot::Hartree).unwrap_or(R::ZERO);
+        evaluation.xc = terms.get(EnergySlot::Xc).unwrap_or(R::ZERO)
+            + terms.get(EnergySlot::ExactExchange).unwrap_or(R::ZERO);
+        evaluation.terms = terms;
+    }
+    Ok(evaluation)
 }
 /// A screened hybrid's exact exchange: the short-range pair integrals, the
 /// exact-exchange fraction and, on PAW-LCAO, the frozen short-range semilocal
@@ -662,6 +737,8 @@ pub(crate) struct FrozenXc<R: MolecularReal = f64> {
     pub(crate) valence: Buffer<R>,
     /// The spheres' exchange-correlation frozen with it (their Hartree remainder stays dynamic).
     pub(crate) spheres: Option<crate::sphere_terms::FrozenSpheres<R>>,
+    /// The all-electron atom-centered basis's reference (it forms no uniform-grid potentials).
+    pub(crate) atomic: Option<crate::atom_centered::kohn_sham::AtomicFrozen<R>>,
 }
 impl<R: MolecularReal> FrozenXc<R> {
     pub(crate) fn new(
@@ -669,6 +746,17 @@ impl<R: MolecularReal> FrozenXc<R> {
         d: &[Matrix<R>],
         name: &str,
     ) -> Result<Self> {
+        if integrals.atomic.is_some() {
+            return Ok(Self {
+                potentials: integrals.context.allocate::<R>(1)?,
+                energy: R::ZERO,
+                valence: integrals.context.allocate::<R>(1)?,
+                spheres: None,
+                atomic: Some(crate::atom_centered::kohn_sham::AtomicFrozen::new(
+                    integrals, d, name,
+                )?),
+            });
+        }
         let (_, fields, _, _) = response_with_parts(integrals, d, name)?;
         let spheres = integrals
             .corrections
@@ -681,6 +769,7 @@ impl<R: MolecularReal> FrozenXc<R> {
             energy: fields.terms.energy,
             valence: fields.valence,
             spheres,
+            atomic: None,
         })
     }
 }
@@ -696,10 +785,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// Refuses the `hubbard_u` request of these integrals, if there is one, when the consumer
     /// `scope` does not take it with `functional` (`models::hubbard_request::check_scope`).
     pub(super) fn require_hubbard_scope(&self, functional: &str, scope: Use) -> Result<()> {
-        if self
-            .corrections
-            .as_ref()
-            .is_some_and(|c| c.hubbard.is_some())
+        if self.atomic_hubbard.is_some()
+            || self
+                .corrections
+                .as_ref()
+                .is_some_and(|c| c.hubbard.is_some())
         {
             let precision = match self.precision() {
                 mandacaru_math::storage::Precision::Float64 => "float64",
@@ -723,6 +813,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let Some((omega, fraction)) = mandacaru_models::functional(name)?.screened_exchange else {
             return Ok(None);
         };
+        if self.atomic.is_some() {
+            // The atom-centered engine forms its own exact exchange: the Fock matrices of its
+            // SCF are built from it, and the response reads the same pair integrals.
+            let eri = if omega == 0. {
+                self.grid_eri()?
+            } else {
+                crate::atom_centered::kohn_sham::short_range_eri(self, omega)?
+            };
+            return Ok(Some(Screening {
+                eri,
+                fraction,
+                one_body: None,
+                constant: 0.,
+                spin: None,
+            }));
+        }
         if let Some(c) = self
             .corrections
             .as_ref()
@@ -796,7 +902,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// rounded once into the scalar of the calculation).
     pub(crate) fn kohn_sham_core(&self) -> Matrix<R> {
         let m = self.m();
-        Matrix::<R>::from_fn(m, m, |a, b| {
+        // The corrections of a float32 stack are symmetric to their rounding: its core takes the
+        // Hermitian part (a float64 stack's is returned as it is).
+        self.fock_hermitian(Matrix::<R>::from_fn(m, m, |a, b| {
             Complex::new(
                 self.one.as_slice()[a * m + b]
                     + self
@@ -806,7 +914,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                         .map_or(R::ZERO, |p| R::constant(p.one[(a, b)])),
                 R::ZERO,
             )
-        })
+        }))
     }
 }
 impl MolecularIntegrals {

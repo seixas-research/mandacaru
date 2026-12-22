@@ -39,6 +39,8 @@ pub struct Overrides {
     pub local_factor: Option<f64>,
     pub local_shift: Option<f64>,
     pub q_cut: Option<f64>,
+    /// Cutoffs of single channels (see [`Recipe::q_cut_by_l`]).
+    pub q_cut_by_l: Option<BTreeMap<usize, f64>>,
     pub energy_offset: Option<f64>,
     pub second_reference: Option<BTreeMap<usize, f64>>,
     pub n_bessel: Option<usize>,
@@ -88,6 +90,7 @@ impl Overrides {
             local_factor,
             local_shift,
             q_cut,
+            q_cut_by_l,
             third_valence_only,
             energy_offset,
             second_reference,

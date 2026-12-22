@@ -64,6 +64,7 @@ fn overrides(options: &Bound<'_, PyDict>) -> PyResult<Overrides> {
             "local_factor" => out.local_factor = Some(float()?),
             "local_shift" => out.local_shift = Some(float()?),
             "q_cut" => out.q_cut = Some(float()?),
+            "q_cut_by_l" => out.q_cut_by_l = Some(by_l(&name, &value)?),
             "energy_offset" => out.energy_offset = Some(float()?),
             "second_reference" => out.second_reference = Some(by_l(&name, &value)?),
             "n_bessel" => out.n_bessel = Some(count()?),

@@ -43,7 +43,7 @@ fn silicon() -> Silicon {
 }
 impl Silicon {
     fn block(&self, ks: &[[f64; 3]]) -> Vec<Complex64> {
-        matrices(
+        matrices::<f64>(
             &self.ctx,
             &self.basis.shells,
             &self.cell.lattice,
@@ -177,7 +177,7 @@ fn channels_follow_the_projectors_and_refuse_incomplete_ones() {
     }
     assert!(channels(&t.ctx, &t.projectors, &wrong).is_err());
     // A crystal without the term: zeros of the same shape.
-    let none = matrices(
+    let none = matrices::<f64>(
         &t.ctx,
         &t.basis.shells,
         &t.cell.lattice,
@@ -188,4 +188,53 @@ fn channels_follow_the_projectors_and_refuse_incomplete_ones() {
     .unwrap();
     assert_eq!(none.as_slice().len(), 4 * 64);
     assert!(none.as_slice().iter().all(|v| v.norm() == 0.));
+}
+
+/// At float32 the block is formed in float32 (the projections and the contraction), not the
+/// float64 block rounded once: it follows the float64 block to the float32 error of its
+/// projections (amplified by the cancellation of the sum) and more than a tenth of its entries
+/// differ from that block rounded to float32.
+#[test]
+fn the_float32_block_is_formed_in_float32_and_follows_the_float64_one() {
+    let t = silicon();
+    let ks = mesh();
+    let wide = t.block(&ks);
+    let narrow = matrices::<f32>(
+        &t.ctx,
+        &t.basis.shells,
+        &t.cell.lattice,
+        &ks,
+        &t.projectors,
+        &t.couplings,
+    )
+    .unwrap();
+    let narrow = narrow.as_slice();
+    assert_eq!(narrow.len(), wide.len());
+    let scale = wide.iter().map(|v| v.norm()).fold(0., f64::max);
+    assert!(scale > 1e-4);
+    let (mut gap, mut differ) = (0f64, 0usize);
+    for (a, b) in narrow.iter().zip(&wide) {
+        let (re, im) = (b.re as f32, b.im as f32);
+        if a.re != re || a.im != im {
+            differ += 1;
+        }
+        gap = gap.max((Complex64::new(a.re as f64, a.im as f64) - b).norm());
+    }
+    println!(
+        "float32 spin-orbit block: gap {:.3e} (scale {scale:.3e}), {differ}/{} differ",
+        gap / scale,
+        wide.len()
+    );
+    // The block is a cancellation: 64 projector products of size ~0.1 sum to entries of 6e-4, so
+    // the 1e-6 error of the float32 projections (11 epsilons) reaches 1.5e-4 Ha in the block
+    // (measured). The per-type gate is 3e-4 Ha, half the block's own scale.
+    assert!(
+        gap < 3e-4 && gap < 0.5 * scale,
+        "float32 block mismatch {gap:e}"
+    );
+    assert!(
+        differ * 10 > wide.len(),
+        "block looks rounded once: {differ}/{}",
+        wide.len()
+    );
 }

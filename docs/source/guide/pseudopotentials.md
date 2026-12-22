@@ -56,7 +56,9 @@ full nonlinear compensation multipoles) and adds the exact one-center Hartree
 and (LDA and GGA) exchange–correlation remainders beyond the linear term in a
 crystal (a molecule's Kohn–Sham state keeps both linear); a meta-GGA, a hybrid
 or a functional with nonlocal correlation keeps the linear
-exchange–correlation, and the crystal result names it (`sphere_linearization`), while **Hartree–Fock and variational
+exchange–correlation, and the crystal result names it (`sphere_linearization`); a magnetic spinor crystal (no
+time reversal) evaluates the exact noncollinear exchange–correlation remainder on the four Pauli channels of each
+sphere, while **Hartree–Fock and variational
 quantum methods** evaluate the exact one-center Coulomb tensor $\Delta W$ and
 exact core–valence exchange from `core_states` inside each augmentation sphere
 (keeping the one-center XC offset frozen at $D^0$). When `nlcc` is active, the
@@ -71,18 +73,27 @@ option such as `tier`, is refused before an integral is computed.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `size` | `"SZ"` | Multiple-zeta and polarization hierarchy, same names as [the NAO sizes](#basis-sizes) |
+| `size` | `"DZP"` | Multiple-zeta and polarization hierarchy, same names as [the NAO sizes](#basis-sizes) |
 | `zeta_split` | `"first_zeta"` | Split-valence scheme ([owner](#basis-zeta-split)) |
-| `energy_shift` | `0.1` (eV) | Confinement of the first zeta; `None`, `False` or `0` keeps the free-atom orbital |
+| `energy_shift` | `0.02` (eV) | Confinement of the first zeta; `None`, `False` or `0` keeps the free-atom orbital |
 | `confinement_potential` | `(12.0, 0.6)` | Amplitude (Hartree) and inner radius (fraction of the cutoff) of the smooth confining potential |
-| `polarization_method` | `"gaussian"` when confined, else `"orbital"` | Polarization shell: a quasi-Gaussian or the raised outermost orbital |
+| `polarization_method` | `"gaussian"` when confined, else `"orbital"`; an element whose occupied valence is `s` only and whose confined `s` orbital is at most 12.6 Bohr (Li, Be, Na, Mg, Ca, Sr, Ba) also gets the `"gaussian_and_orbital"` zeta | Polarization shell: a quasi-Gaussian, the raised outermost orbital, or `"gaussian_and_orbital"` (the Gaussian shells plus one `r R_outer` zeta of the same `l`); written explicitly, it applies to every element |
+| `semicore_zetas` | `2` | Zetas of each semicore state (the 3s and 3p of Cu); elements whose dataset has no semicore shell are unaffected. The second, split zeta lowers the energy most at short distances (a pressure effect in crystals of 3d, 4d and 5d metals). `semicore_zetas=1` with `energy_shift=0.1` is the earlier default (the convention of external LCAO comparisons). An integer of at least 1, or a per-element mapping |
 | `diffuse` | off | [Diffuse shells](#paw-lcao-diffuse) |
-| `filter_cutoff` | `"auto"` | Fourier filter of the radial functions |
+| `filter_cutoff` | `"default"` | Fourier filter of the radial functions: the Nyquist cutoff of the default grid (940 eV), capped by the grid in use |
 | `projector_basis` | `"raw"` | `"raw"` or `"dual"` projector set; the energies are identical, only the resolution report differs |
 | `paw_dataset` | the functional's set | Dataset folder inside the library ([below](#paw-lcao-libraries)) |
 
+**Size sets the accuracy of a structure.** A bond length or lattice constant converges slowly from above with
+the basis, and `"DZP"` is not converged: at `grid_spacing=0.2` (PBE, shipped `pbe-sr` set) the CO bond is 1.1585,
+1.1417 and 1.1400 Angstrom with `"DZP"`, `"TZ2P"` and `"QZ2P"` (all-electron PBE 1.136), H2 is 0.774, 0.761 and
+0.752 (0.750), HF is 0.932 at `"TZ2P"` (0.932), and fcc Al is 4.081 and 4.061 Angstrom at `"DZP"` and `"TZ2P"`
+(all-electron PBE 4.054). A second polarization shell and a third zeta both matter (`"TZP"` stops at 1.1513 for CO).
+Use `"TZ2P"` for geometries and lattice constants; `"DZP"` is for screening. A hard bond-length limit is a basis
+question before it is an engine one.
+
 `energy_shift` is in eV, like the NAO option of the same name, but its default
-differs: a plain `basis="PAW-LCAO"` is a confined basis (0.1 eV), while the NAO
+differs: a plain `basis="PAW-LCAO"` is a confined basis (0.02 eV), while the NAO
 default is 0.03 eV. The confined orbital is the lowest solution of the dataset's
 own radial problem with a smooth confining potential added; its cutoff radius is
 the one at which the eigenvalue lies `energy_shift` above the free one. The
@@ -92,15 +103,36 @@ atom shares its range.
 
 `filter_cutoff` removes from each radial function the wave-vectors the grid
 cannot represent, which would otherwise alias and make the energy depend on where
-a nucleus sits between nodes. `"auto"` (or `True`) ties the cutoff to the grid
-spacing, a positive number is a kinetic-energy cutoff in eV, and `False` keeps
-the raw basis. Filtering changes the basis, so it changes the numbers; compare
+a nucleus sits between nodes. `"default"` is the Nyquist cutoff of the default
+`grid_spacing` (0.2 Å, 940 eV), so a finer grid keeps the same basis and a coarser
+grid caps it at its own Nyquist cutoff (the `[BASIS]` block says so, and a grid more
+than 10 % coarser than the default warns); `"auto"` (or `True`) ties the cutoff to
+the grid spacing of the grid in use, a positive number is a kinetic-energy cutoff in
+eV, and `False` keeps the raw basis. Filtering changes the basis, so it changes the numbers; compare
 against `False` when you need the unfiltered result. Keep it on for forces,
 relaxations and dynamics: the unfiltered basis has a net-force egg-box about 100
 times larger, and the measured size and the `grid_spacing` to use are in
 [the egg-box of a PAW-LCAO force](#forces-eggbox).
 
-For a crystal, the automatic cutoff and the Gaussian width of the local-potential split are
+**The default filter does not follow a finer grid; the automatic one does.** The default cutoff is fixed at the
+Nyquist cutoff of the default grid (owner decision 2026-12-20), so at the default `grid_spacing` and finer the
+basis, and with it the energy, the force and the crystal stress surface, does not change with the grid. Where the
+grid is coarser, the cutoff is capped at the grid's own Nyquist cutoff and the basis follows the grid again: the
+analytic crystal stress then omits that change of the basis and warns (fcc Cu on a 12^3 grid: the finite
+difference of the free energy has the opposite sign). The measurements below are with `filter_cutoff="auto"`.
+Its cutoff is the Nyquist wave-vector of
+the grid, so refining `grid_spacing` also enlarges the basis, and the energy keeps falling with
+every refinement when the dataset has partial waves with kinetic energy above that wave-vector (a
+hard dataset). That is a larger basis, not a grid error: the
+plane-wave route of the same dataset falls with its cutoff the same way. Measured with the shipped
+N set, DZP, PBE, N2 at 1.128 Å in a 9.6 x 10.8 x 12.0 Å box, the binding energy at `grid_spacing`
+0.2, 0.15 and 0.1 Å is 10.047, 10.001 and 9.926 eV with the automatic filter (cutoffs 940, 1671 and
+3760 eV), 10.043 and 10.041 eV at 0.15 and 0.1 Å with the default (fixed 940 eV; same box in 8.7 Å: 10.040,
+10.043, 10.041), and 10.098, 10.095 and 10.093 eV with `filter_cutoff=700` on the same three grids. To
+converge the grid alone, pin `filter_cutoff` in eV (every orbital then holds the same plane waves,
+and the energy is flat in the grid to a few meV); to converge the basis, refine both.
+
+For a crystal, the automatic cutoff (and the default's cap) and the Gaussian width of the local-potential split are
 taken from the grid step of the first cell a calculator sees at a given grid count, and held for
 every later cell of that calculator with the same count and species. An equation-of-state scan
 or a cell relaxation at a fixed number of grid nodes therefore keeps one basis along the curve,

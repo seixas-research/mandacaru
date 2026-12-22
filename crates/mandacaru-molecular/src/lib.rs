@@ -1,5 +1,6 @@
 //! All-electron molecular engine. Atomic units and physicists' ERI notation.
 pub mod active;
+pub mod atom_centered;
 mod active_spinor;
 pub mod bloch_path;
 pub mod cholesky_force;

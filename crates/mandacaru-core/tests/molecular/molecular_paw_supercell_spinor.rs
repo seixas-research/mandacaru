@@ -333,13 +333,13 @@ fn adapt_vqe_on_the_supercells_spinor_model_reaches_the_exact_level() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let Chain { integrals, state } = live(Group::LiveA);
     // The state feels the term: its spin-orbit energy is not roundoff.
-    let term = mandacaru_molecular::spinor_dft::spin_orbit_term(&integrals)
+    let term = mandacaru_molecular::spinor_dft::spin_orbit_term(integrals)
         .unwrap()
         .expect("the supercell carries its spin-orbit term");
     let spin_orbit_energy = (&state.densities[0] * &term).trace().re;
     println!("HCl Gamma supercell: spin-orbit energy {spin_orbit_energy:.6e} Ha");
     assert!(spin_orbit_energy.abs() > 1e-7, "{spin_orbit_energy:e}");
-    let model = state.model(&integrals).unwrap();
+    let model = state.model(integrals).unwrap();
     assert!(model.spinor);
     let operator = model.operator(&ctx, "jordan_wigner").unwrap();
     assert!(

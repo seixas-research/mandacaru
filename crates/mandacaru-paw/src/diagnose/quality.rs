@@ -159,6 +159,44 @@ pub fn partial_wave_tails(
     Ok(out)
 }
 
+/// A projector may keep at most this fraction of its spectral norm above the wave vector of
+/// [`PARTIAL_WAVE_CUTOFF_EV`]. The plane-wave energy and pressure of a crystal stop drifting with
+/// the cutoff only when the projectors, the functions the nonlocal operator reads at every wave
+/// vector of the basis, are band-limited. Measured on copper (Gamma, PBE, a = 3.64 Angstrom,
+/// 900/1300/1800 eV): installed (`q_cut` 5, largest projector fraction 0.33) lowers the energy by
+/// 1.11 eV from 900 to 1800 eV and holds a -14 GPa pressure offset; `q_cut` 5.5 (0.19) leaves -5
+/// GPa; the same file with `q_cut` 7 for `l = 1, 2` only (0.008) 16 meV; `q_cut` 7 (0.007) 3 meV.
+/// Raising only `l = 2` (0.33 left in `l = 1`) still drifts 0.51 eV, only `l = 1` 0.60 eV and only
+/// `l = 0` 1.10 eV: the worst projector decides. Iron at `q_cut` 6 (0.024) keeps a -1.5 GPa
+/// offset. The kinetic tail of the partial waves ([`partial_wave_tails`]) does not separate these
+/// files: the converged `q_cut` 7 copper keeps 0.08 Ha in its second `p` wave.
+pub const PROJECTOR_TAIL_TOLERANCE: f64 = 0.03;
+
+/// `{(l, index): fraction of the spectral norm of the projector above the wave vector of
+/// [`PARTIAL_WAVE_CUTOFF_EV`]}` of every projector of the record, from its reciprocal table.
+pub fn projector_tails(
+    ctx: &Context,
+    dataset: &PawDataset,
+) -> Result<BTreeMap<(usize, usize), f64>> {
+    use crate::reciprocal_tables::{ReciprocalTable, TableOptions};
+    let q = (2. * PARTIAL_WAVE_CUTOFF_EV / mandacaru_math::units::HARTREE_TO_EV).sqrt();
+    let r = dataset.r.as_slice();
+    let mut out = BTreeMap::new();
+    for (&l, channel) in &dataset.channels {
+        for (index, projector) in channel.projectors.iter().enumerate() {
+            let table = ReciprocalTable::transform(
+                ctx,
+                l as usize,
+                r,
+                projector.as_slice(),
+                &TableOptions::default(),
+            )?;
+            out.insert((l as usize, index), table.weight_above(q)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The channels of [`residual_kinetic`] above [`HARDNESS_TOLERANCE`]; a residual that is not a
 /// number is hard.
 pub fn hardness(dataset: &PawDataset) -> BTreeMap<usize, f64> {

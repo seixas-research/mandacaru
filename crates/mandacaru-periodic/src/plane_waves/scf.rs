@@ -317,6 +317,9 @@ pub(super) struct Problem<'a, R: PeriodicReal> {
     pub kinetic_potential: Option<&'a [R]>,
     /// The compressed exchange of a hybrid, one block per k-point of the channel.
     pub exchange: Option<&'a [DMatrix<Complex<R>>]>,
+    /// The exact sphere terms in the dual layout (a float32 run in a raw projector basis): the
+    /// dual projections and the operator of the channel ([`Couplings`]).
+    pub sphere: Option<(&'a Projections<R>, &'a DMatrix<Complex<R>>)>,
     /// Whether the bands are corrected by RMM-DIIS from the vectors they hold ([`uses_rmm`]).
     pub rmm: bool,
 }
@@ -402,6 +405,9 @@ fn diagonalize_point<R: PeriodicReal>(
     }
     if let Some(xi) = problem.exchange {
         operator = operator.with_exchange(&xi[k]);
+    }
+    if let Some((dual, sphere)) = problem.sphere {
+        operator = operator.with_sphere(dual.matrix(k), sphere);
     }
     let solution: Solution<R> =
         solve_bands(problem.ctx, &mut operator, start, options, problem.rmm)?;
@@ -852,7 +858,7 @@ where
         .saturating_mul(spins);
     let _state_memory = ctx.reserve(state_bytes)?;
 
-    let operators = setup.operators()?.rounded::<R>();
+    let operators = setup.operators_in::<R>()?;
     let mut fft = Fft3::<R>::new(ctx, medium.grid.index.shape())?;
     let v_sr = short_range_grid(ctx, setup, &tables, &mut fft)?;
 
@@ -871,9 +877,22 @@ where
     // The exact one-center terms of the spheres: their blocks are mixed with the density, and their
     // operator is added to the coupling of every spin channel like the DFT+U one.
     let sphere = medium.sphere_hartree()?;
+    // A float32 run in a raw projector basis forms them in the dual layout: from the projections
+    // on the dual projectors, with the working spheres ([`SphereHartree::working`]).
+    let sphere_dual = sphere.as_ref().is_some_and(|s| s.is_dual());
+    let _dual_memory = ctx.reserve(if sphere_dual {
+        Projections::<R>::bytes(&counts, p)
+    } else {
+        0
+    })?;
+    let dual_projections: Option<Projections<R>> = if sphere_dual {
+        Some(Projections::dual(ctx, setup, &basis)?)
+    } else {
+        None
+    };
     let mut sphere_in: Vec<Vec<Complex<R>>> = sphere
         .as_ref()
-        .map_or_else(Vec::new, |s| s.reference_blocks());
+        .map_or_else(Vec::new, |s| s.working().reference_blocks());
     let mut saved_occupations = Vec::new();
     // The band occupations the exchange of a hybrid is built from: those of the iteration before, or
     // of the saved state at the first.
@@ -905,7 +924,10 @@ where
                     "the saved state holds sphere blocks of another size than this crystal's",
                 ));
             }
-            sphere_in = start.sphere_state;
+            sphere_in = match &sphere {
+                Some(spheres) => spheres.to_working(&start.sphere_state),
+                None => start.sphere_state,
+            };
         }
         if hybrid && start.occupations.len() == nsets {
             last_occupations = start.occupations;
@@ -915,7 +937,7 @@ where
     // continues from a state with sphere blocks has them from the start.
     let mut sphere_live = sphere
         .as_ref()
-        .is_some_and(|spheres| sphere_in != spheres.reference_blocks());
+        .is_some_and(|spheres| sphere_in != spheres.working().reference_blocks());
     // A meta-GGA's kinetic-energy density starts from the Thomas-Fermi value of the density and is
     // replaced by that of the first states; from then on it is mixed with the density.
     let mut tau_in: Option<Vec<R>> = meta.then(|| thomas_fermi(&rho_in, spins, n));
@@ -986,16 +1008,25 @@ where
             .collect();
         let couple = coupling(medium, &operators.ion_operator, local.moments.as_slice());
         let sphere_evaluation = match &sphere {
-            Some(spheres) if sphere_live => Some(spheres.evaluate(ctx, p, &sphere_in)?),
+            Some(spheres) if sphere_live => Some(spheres.working().evaluate(ctx, p, &sphere_in)?),
             _ => None,
         };
+        // The dual layout's operator is applied through the dual projections, apart from the
+        // coupling of the raw projections.
         let mut couples = spin_couplings_with(
             hubbard,
             medium,
             &couple,
             &n_in,
-            sphere_evaluation.as_ref().map(|e| e.operators.as_slice()),
+            sphere_evaluation
+                .as_ref()
+                .filter(|_| !sphere_dual)
+                .map(|e| e.operators.as_slice()),
         )?;
+        let dual_operators: Option<&[DMatrix<Complex<R>>]> = sphere_evaluation
+            .as_ref()
+            .filter(|_| sphere_dual)
+            .map(|e| e.operators.as_slice());
         if hybrid && !last_occupations.is_empty() {
             // Every point's states are the sources of the exchange of a rank's own targets.
             let brought = gather::fill_foreign(ranks, ctx, &layout, &mut vectors)?;
@@ -1058,6 +1089,7 @@ where
             &basis,
             &projections,
             &couples,
+            dual_projections.as_ref().zip(dual_operators),
             &operators.augmentation,
             &mut fft,
             &mut vectors,
@@ -1100,10 +1132,14 @@ where
         let mut channels = vec![R::ZERO; spins * n];
         let mut tau_channels = vec![R::ZERO; if meta { spins * n } else { 0 }];
         let mut spin_projected: Vec<DMatrix<Complex<R>>> = Vec::with_capacity(spins);
+        let mut spin_dual: Vec<DMatrix<Complex<R>>> = Vec::with_capacity(spins);
         for s in 0..spins {
             let mut one = Accumulator::<R>::new(ctx, n, p, medium.grid.index.points())?;
             if meta {
                 one = one.with_tau();
+            }
+            if sphere_dual {
+                one = one.with_dual();
             }
             // The points are added in their order: the accumulator passes from rank to rank, each
             // adding its block to what the lower ranks left (a single process adds all of them).
@@ -1118,6 +1154,7 @@ where
                             sphere: basis.sphere(k),
                             kinetic: basis.kinetic(k),
                             projections: projections.matrix(k),
+                            dual: dual_projections.as_ref().map(|d| d.matrix(k)),
                             momenta: basis.momenta(k),
                             vectors: &vectors[s * nk + k],
                             occupations: &occupations[s * nk + k],
@@ -1138,6 +1175,9 @@ where
             sums.kinetic += one.kinetic;
             if hubbard.is_some() || sphere.is_some() {
                 spin_projected.push(one.projected.clone());
+            }
+            if let Some(dual) = &one.dual_projected {
+                spin_dual.push(dual.clone());
             }
         }
         let q_out = sums.moments(
@@ -1173,13 +1213,18 @@ where
         // operations like the moments: the state the mixer carries and the energies it adds.
         let (sphere_out, sphere_hartree, sphere_xc) = match &sphere {
             Some(spheres) => {
-                let mut blocks = spheres.blocks(&spin_projected);
-                spheres.complete(medium, &mut blocks)?;
+                let mut blocks = spheres.working().blocks(if sphere_dual {
+                    &spin_dual
+                } else {
+                    &spin_projected
+                });
+                spheres.working().complete(medium, &mut blocks)?;
                 // The energies of the output state from the evaluation at the input state that made
                 // the Hamiltonian (exact Hartree, first-order step of the xc).
                 match &sphere_evaluation {
                     Some(at) => {
-                        let (hartree, xc) = spheres.energies_toward(at, &sphere_in, &blocks)?;
+                        let (hartree, xc) =
+                            spheres.working().energies_toward(at, &sphere_in, &blocks)?;
                         (blocks, hartree, xc)
                     }
                     None => (blocks, R::ZERO, R::ZERO),
@@ -1275,6 +1320,10 @@ where
             } else {
                 None
             };
+            // A result's sphere state is in the raw layout of the crystal.
+            let sphere_raw: Vec<Vec<Complex<R>>> = sphere
+                .as_ref()
+                .map_or_else(Vec::new, |spheres| spheres.to_raw(&sphere_out));
             let (forces, stress) = if request.forces || request.stress {
                 let converged = super::forces::Converged {
                     setup,
@@ -1288,7 +1337,8 @@ where
                     tau: tau_out.as_deref(),
                     moments: &q_out,
                     hubbard: hubbard.map(|spec| (spec, n_out.as_slice())),
-                    sphere: sphere_out.as_slice(),
+                    sphere: sphere_raw.as_slice(),
+                    dual_projections: dual_projections.as_ref(),
                     vectors: &vectors,
                     occupations: &occupations,
                     options,
@@ -1343,7 +1393,7 @@ where
                 exchange_energy: exchange,
                 hubbard_occupations: n_out,
                 // Empty before the terms were switched on: a resume then starts them afresh.
-                sphere_state: if sphere_live { sphere_out } else { Vec::new() },
+                sphere_state: if sphere_live { sphere_raw } else { Vec::new() },
                 sphere_linearization: if sphere.is_some() && !sphere_live {
                     Some("the SCF stopped before the sphere terms were switched on".to_string())
                 } else {
@@ -1411,18 +1461,80 @@ pub(super) fn spin_couplings<R: PeriodicReal>(
     couple: &DMatrix<Complex<R>>,
     n: &[Vec<Complex<R>>],
     sphere: &[Vec<Complex<R>>],
-) -> Result<Vec<DMatrix<Complex<R>>>> {
-    // The operators of the spheres' exact one-center terms at the state `sphere`, per spin channel
-    // (an empty state: the terms are not switched on yet, or this route keeps the linear ones).
-    let operators = match medium.sphere_hartree()?.filter(|_| !sphere.is_empty()) {
-        Some(spheres) => Some(
-            spheres
-                .evaluate(&medium.context, medium.p, sphere)?
-                .operators,
-        ),
-        None => None,
+) -> Result<Couplings<R>> {
+    // The operators of the spheres' exact one-center terms at the state `sphere` (the raw layout
+    // of a result), per spin channel (an empty state: the terms are not switched on yet, or this
+    // route keeps the linear ones).
+    let spheres = medium.sphere_hartree()?.filter(|_| !sphere.is_empty());
+    let Some(spheres) = spheres else {
+        return Ok(Couplings {
+            couples: spin_couplings_with(hubbard, medium, couple, n, None)?,
+            dual: None,
+        });
     };
-    spin_couplings_with(hubbard, medium, couple, n, operators.as_deref())
+    let evaluated = spheres
+        .working()
+        .evaluate(&medium.context, medium.p, &spheres.to_working(sphere))?
+        .operators;
+    if spheres.is_dual() {
+        Ok(Couplings {
+            couples: spin_couplings_with(hubbard, medium, couple, n, None)?,
+            dual: Some(DualOperators {
+                raw: spheres.operators_to_raw(medium.p, &evaluated),
+                dual: evaluated,
+            }),
+        })
+    } else {
+        Ok(Couplings {
+            couples: spin_couplings_with(hubbard, medium, couple, n, Some(&evaluated))?,
+            dual: None,
+        })
+    }
+}
+
+/// The exact sphere operators of a float32 run in a raw projector basis, per spin channel: in the
+/// dual layout (applied through the dual projections) and in the raw one (what the forces and the
+/// stress contract the raw projector derivatives with).
+pub(super) struct DualOperators<R: PeriodicReal> {
+    pub dual: Vec<DMatrix<Complex<R>>>,
+    pub raw: Vec<DMatrix<Complex<R>>>,
+}
+
+/// The coupling of every spin channel and, when the sphere terms are formed in the dual layout,
+/// their operators apart (`couples` then holds none of them).
+pub(super) struct Couplings<R: PeriodicReal> {
+    pub couples: Vec<DMatrix<Complex<R>>>,
+    pub dual: Option<DualOperators<R>>,
+}
+
+impl<R: PeriodicReal> Couplings<R> {
+    /// A coupling without a dual-layout sphere term.
+    pub(super) fn plain(couples: Vec<DMatrix<Complex<R>>>) -> Self {
+        Self {
+            couples,
+            dual: None,
+        }
+    }
+
+    /// The couplings with the raw-layout sphere operator included, the form the derivatives of the
+    /// raw projectors are contracted with.
+    pub(super) fn with_raw_sphere(&self) -> Vec<DMatrix<Complex<R>>> {
+        let mut couples = self.couples.clone();
+        if let Some(sphere) = &self.dual {
+            for (couple, operator) in couples.iter_mut().zip(&sphere.raw) {
+                *couple += operator;
+            }
+        }
+        couples
+    }
+
+    /// The dual projections and the dual operators in the form [`diagonalize_spins`] takes.
+    pub(super) fn sphere<'a>(
+        &'a self,
+        projections: Option<&'a Projections<R>>,
+    ) -> Option<(&'a Projections<R>, &'a [DMatrix<Complex<R>>])> {
+        projections.zip(self.dual.as_ref().map(|d| d.dual.as_slice()))
+    }
 }
 
 /// [`spin_couplings`] with the sphere operators already evaluated.
@@ -1551,6 +1663,7 @@ pub(super) fn diagonalize_spins<R: PeriodicReal>(
     basis: &Basis<R>,
     projections: &Projections<R>,
     couples: &[DMatrix<Complex<R>>],
+    sphere: Option<(&Projections<R>, &[DMatrix<Complex<R>>])>,
     augmentation: &DMatrix<Complex<R>>,
     fft: &mut Fft3<R>,
     vectors: &mut [DMatrix<Complex<R>>],
@@ -1573,6 +1686,7 @@ pub(super) fn diagonalize_spins<R: PeriodicReal>(
                 potential,
                 kinetic_potential: kinetic.map(|v| v[s].as_slice()),
                 exchange: exchange.map(|x| &x[s * nk..(s + 1) * nk]),
+                sphere: sphere.map(|(dual, ops)| (dual, &ops[s.min(ops.len() - 1)])),
                 rmm,
             },
             fft,

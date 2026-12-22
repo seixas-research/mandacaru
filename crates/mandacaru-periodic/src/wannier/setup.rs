@@ -11,20 +11,26 @@ use super::{
     Localization, Options,
 };
 use crate::{
-    berry::hall::Hall, bloch_mesh::check_isolated, bloch_mesh::MeshIndex, setup::PeriodicSetup,
+    berry::hall::Hall,
+    bloch_mesh::{check_isolated, MeshIndex, Sampler},
+    real::PeriodicReal,
+    setup::PeriodicSetup,
     Crystal, PeriodicResult,
 };
 use mandacaru_math::{product, Reservation, Result, C64};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub struct Wannier {
-    pub crystal: Arc<Crystal>,
-    pub state: Arc<PeriodicResult>,
+/// The Wannier calculation of a converged crystal in the scalar `R` of the crystal: a float32
+/// crystal is localized, screened and downfolded in float32 ([`Crystal::converted`] makes the
+/// float32 crystal of a float64 container that holds float32 values).
+pub struct Wannier<R: PeriodicReal = f64> {
+    pub crystal: Arc<Crystal<R>>,
+    pub state: Arc<PeriodicResult<R>>,
     pub size: [usize; 3],
     pub bands: Vec<usize>,
     pub trials: Vec<Trial>,
-    pub channels: Vec<Channel>,
+    pub channels: Vec<Channel<R>>,
     pub localization: Localization,
     /// The periodic setup the crystal was built from, which makes states at any k-point (the
     /// mesh frames, and the long-wavelength limit of the screening).
@@ -421,9 +427,9 @@ fn trials(value: &Value, cell: nalgebra::Matrix3<f64>) -> Result<Vec<Trial>> {
 
 /// The request of one spin channel: the trial functions (`trials`, or a `guess` resolved to them),
 /// the energy windows and the bands, validated against the crystal.
-fn channel_request(
+fn channel_request<R: PeriodicReal>(
     raw: &Value,
-    crystal: &Crystal,
+    crystal: &Crystal<R>,
     cell: nalgebra::Matrix3<f64>,
 ) -> Result<ChannelRequest> {
     // The `guess=` option resolved here (`guess_trials`), or trial records given directly.
@@ -498,7 +504,10 @@ fn channel_request(
     })
 }
 
-impl Wannier {
+impl<R: PeriodicReal> Wannier<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// Localize the Bloch states of a converged crystal as `source` (JSON: `size`, `trials`,
     /// optional `n_functions`, `windows` in Hartree on the eigenvalue scale, `bands`) asks. The
     /// frames of the full Gamma-anchored mesh are made from `setup`; the PAW one-center geometry
@@ -506,18 +515,25 @@ impl Wannier {
     /// at every mesh point. A spinor crystal without time reversal is refused when its subspace
     /// carries a Chern number ([`super::chern_guard`]).
     pub fn build(
-        crystal: Arc<Crystal>,
-        state: Arc<PeriodicResult>,
+        crystal: Arc<Crystal<R>>,
+        state: Arc<PeriodicResult<R>>,
         setup: Arc<PeriodicSetup>,
         source: &str,
         options: &Options,
     ) -> Result<Self> {
+        if crystal.precision != R::PRECISION {
+            return Err(invalid(format!(
+                "a {} crystal is localized in {}: convert it first (`Crystal::converted`)",
+                crystal.precision.name(),
+                crystal.precision.name()
+            )));
+        }
         let ctx = crystal.context.clone();
         ctx.run(|| Self::build_inner(crystal, state, setup, source, options))
     }
     fn build_inner(
-        crystal: Arc<Crystal>,
-        state: Arc<PeriodicResult>,
+        crystal: Arc<Crystal<R>>,
+        state: Arc<PeriodicResult<R>>,
         setup: Arc<PeriodicSetup>,
         source: &str,
         options: &Options,
@@ -604,11 +620,9 @@ impl Wannier {
             ..*options
         };
 
-        let channels: Vec<Channel> = crate::with_sampler!(
-            &*crystal,
-            &*state,
-            &*setup,
-            |sampler| {
+        let channels: Vec<Channel<R>> = {
+            {
+                let sampler = Sampler::new(&crystal, &state, &setup)?;
                 let sorted: Vec<Vec<usize>> = requests
                     .iter()
                     .map(|r| {
@@ -674,13 +688,13 @@ impl Wannier {
                             &channel_options,
                         )
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Result<Vec<_>>>()?
             }
-        )?;
+        };
         // The first channel's bands and trials stand for the crystal (every channel's, unless
         // `spin_channels` gave each its own).
         let first = requests.swap_remove(0);
-        Ok(Wannier {
+        Ok(Self {
             crystal,
             state,
             size,
@@ -698,20 +712,20 @@ impl Wannier {
         let models: Vec<&interpolation::Model> =
             self.channels.iter().map(|c| &c.interpolation).collect();
         let total_subspace_e: f64 = self.channels.iter().map(|c| c.subspace_electrons).sum();
-        let target_electrons = if self.bands.first() == Some(&0)
-            && (total_subspace_e - self.crystal.electrons).abs() < 1e-2
-        {
-            self.crystal.electrons
-        } else {
-            total_subspace_e
-        };
+        let electrons = self.crystal.electrons.report();
+        let target_electrons =
+            if self.bands.first() == Some(&0) && (total_subspace_e - electrons).abs() < 1e-2 {
+                electrons
+            } else {
+                total_subspace_e
+            };
         interpolation::anomalous_hall(
             &self.crystal.context,
             &models,
             size,
             interpolation::HallOccupation {
                 target_electrons,
-                fermi_scf: self.state.fermi,
+                fermi_scf: self.state.fermi.report(),
                 smearing: self.state.options.smearing,
                 width: self.state.options.width,
                 degeneracy: self.crystal.degeneracy(),

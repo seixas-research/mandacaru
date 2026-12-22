@@ -283,8 +283,10 @@ fn contract_with<R: Real, S: Strain<R>>(
     }
     let [overlap, kinetic, local, short_range, projection, kinetic_density, spin_orbit] =
         std::array::from_fn(|i| {
-            let numbers: Vec<f64> = sums[i].iter().map(|x| x.report()).collect();
-            directions.assemble(&numbers)
+            // Assembled in the crystal's scalar; the tensor is carried as exact `f64` numbers.
+            directions
+                .assemble_in(&sums[i])
+                .map(|row| row.map(|x| x.report()))
         });
     Ok(Terms {
         overlap,

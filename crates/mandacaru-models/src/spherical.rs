@@ -259,11 +259,16 @@ fn evaluate<R: Real + xc::Scalar>(
                 }
             }
         };
-        let (f, df) = xc::point_partials_as(
-            kind,
-            [density, density, sigma, sigma, sigma, tau, tau],
-            relativistic,
-        )?;
+        // The far tail of a float32 atom, below the range of the functional's powers, is empty.
+        let (f, df) = if kind.meta() && density.report() <= <R as xc::Scalar>::META_DENSITY_FLOOR {
+            (R::ZERO, [R::ZERO; 7])
+        } else {
+            xc::point_partials_as(
+                kind,
+                [density, density, sigma, sigma, sigma, tau, tau],
+                relativistic,
+            )?
+        };
         energy += weight * f;
         per_particle.as_mut_slice()[i] = if rho[i] > R::ZERO {
             f / rho[i]

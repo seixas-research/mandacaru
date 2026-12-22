@@ -9,18 +9,18 @@ use std::ops::Range;
 /// What a PAW-LCAO supercell Hamiltonian keeps of its build (`molecular::periodic::paw`): the
 /// recipe its geometry continuation rebuilds from, its valence electron count, and the column
 /// source of the two-body integrals of its Lowdin frame, which [`MolecularIntegrals::eri`] factors.
-pub struct PawSupercellSource {
+pub struct PawSupercellSource<R: mandacaru_periodic::real::PeriodicReal = f64> {
     pub setup: Arc<mandacaru_periodic::setup::PeriodicSetup>,
     pub mesh: [usize; 3],
     pub electrons: usize,
-    pub columns: Box<dyn PairColumns>,
+    pub columns: Box<dyn PairColumns<R>>,
     /// The concrete PAW-LCAO supercell Coulomb source backing `columns`, used by the analytic
     /// pair-action gradient to contract Lowdin-frame derivatives with the PAW compensation charges.
-    pub coulomb: Arc<mandacaru_periodic::wannier::downfold::basis::BasisCoulomb>,
+    pub coulomb: Arc<mandacaru_periodic::wannier::downfold::basis::BasisCoulomb<R>>,
     /// The grid tables and the PAW setup the columns are built on (the same objects, shared, not
     /// copies): the analytic force's pair engine of this supercell reads them instead of building
     /// its own.
-    pub engine: mandacaru_periodic::wannier::downfold::SupercellEngine,
+    pub engine: mandacaru_periodic::wannier::downfold::SupercellEngine<R>,
     /// The part of the pair integrals the columns leave out (the one-center remainder, not
     /// positive semidefinite), added to their Cholesky factors as an augmentation.
     pub correction: Arc<PairCorrection>,
@@ -31,7 +31,7 @@ pub struct PawSupercellSource {
     pub translations: Arc<Translations>,
     /// The spin-orbit term of a spin-orbit dataset in the orthonormal frame, `2m x 2m`,
     /// `(I_2 x L)^T h^SO (I_2 x L)` ([`super::spinor_dft::spin_orbit_term`]); `None` otherwise.
-    pub spin_orbit: Option<Arc<DMatrix<mandacaru_math::C64>>>,
+    pub spin_orbit: Option<Arc<DMatrix<num_complex::Complex<R>>>>,
     /// The crystal whose unit cell is the supercell, built when a density of the supercell asks
     /// for its Kohn-Sham matrix ([`crate::periodic::paw_fock`]).
     pub fock: crate::periodic::paw_fock::Cache,
@@ -771,93 +771,14 @@ pub(super) fn stored_kinetic<R: MolecularReal>(
     }
     Ok(())
 }
-/// Kinetic matrix `t[a * m + b] = -1/2 <psi_a, laplacian psi_b>` of exact
-/// float64 orbitals for a float32 stack, whose stored rows would put a
-/// rounding error of 1e-7 relative on each side. Laplacian rows are resident
-/// one third of the orbitals at a time (about 2.7 stack-lengths of float64 per
-/// third), and the other side is re-evaluated in point blocks. Pairs with the
-/// row group at or below the Laplacian group are computed once and mirrored.
-pub(super) fn exact_kinetic(
-    ctx: &Context,
-    basis: &Basis,
-    grid: &SpatialGrid,
-    kinetic: &str,
-    t: &mut [f64],
-) -> Result<()> {
-    let m = basis.orbitals.len();
-    let g = grid.index.points();
-    let group = m.div_ceil(3).max(1);
-    let stride = g.min(SampleBlocks::BLOCK);
-    let mut laplacians = ctx.allocate::<f64>(product(&[group, g])?)?;
-    let mut row = ctx.allocate::<f64>(g)?;
-    let mut block = ctx.allocate::<f64>(product(&[group, stride])?)?;
-    let mut raw = vec![0.; group];
-    for b0 in (0..m).step_by(group) {
-        let nb = group.min(m - b0);
-        for j in 0..nb {
-            for (k, value) in row.as_mut_slice().iter_mut().enumerate() {
-                *value = basis.orbitals[b0 + j].evaluate(grid.point(k));
-            }
-            let lap = laplacian_of(ctx, grid, kinetic, row.as_slice())?;
-            laplacians.as_mut_slice()[j * g..(j + 1) * g].copy_from_slice(lap.as_slice());
-        }
-        for a0 in (0..=b0).step_by(group) {
-            let na = group.min(m - a0);
-            for start in (0..g).step_by(stride) {
-                let count = stride.min(g - start);
-                for i in 0..count {
-                    basis.evaluate_at(a0, grid.point(start + i), &mut raw[..na]);
-                    for (a, value) in raw[..na].iter().enumerate() {
-                        block.as_mut_slice()[a * stride + i] = *value;
-                    }
-                }
-                for a in 0..na {
-                    let left = &block.as_slice()[a * stride..a * stride + count];
-                    for j in 0..nb {
-                        let right = &laplacians.as_slice()[j * g + start..j * g + start + count];
-                        let mut sum = t[(a0 + a) * m + b0 + j];
-                        for i in 0..count {
-                            sum += left[i] * right[i];
-                        }
-                        t[(a0 + a) * m + b0 + j] = sum;
-                    }
-                }
-            }
-        }
-    }
-    let scale = -0.5 * grid.index.dv();
-    for (a, b) in (0..m).flat_map(|a| (0..m).map(move |b| (a, b))) {
-        if a / group <= b / group {
-            t[a * m + b] *= scale;
-        }
-    }
-    // Mirror the pairs that were evaluated with the left orbital in an
-    // earlier group than the Laplacian row.
-    for a in 0..m {
-        for b in 0..m {
-            if a / group < b / group {
-                t[b * m + a] = t[a * m + b];
-            }
-        }
-    }
-    Ok(())
-}
-/// The exact float64 values of all orbitals on a block of grid points. A
-/// float64 stack IS the exact value, so its block is widened from storage; a
-/// float32 stack has already been rounded, so the block is re-evaluated from
-/// the orbitals. Everything that must not inherit rounding noise (overlap,
-/// potential, the orthonormal rows) reads this, never the stored float32 rows.
+/// The exact float64 values of all orbitals on a block of grid points, read from the float64
+/// stack that IS the exact value. Everything that must not inherit rounding noise (overlap,
+/// potential, the orthonormal rows) reads this. A float32 stack is another scalar of
+/// `MolecularIntegrals` and never comes here.
 pub(super) struct ExactBlocks<'a> {
-    basis: &'a Basis,
-    grid: &'a SpatialGrid,
     pub(super) stride: usize,
     points: usize,
-    raw: Vec<f64>,
-    source: ExactSource<'a>,
-}
-pub(super) enum ExactSource<'a> {
-    Stored(SampleBlocks<'a>),
-    Evaluated(Buffer<f64>),
+    blocks: SampleBlocks<'a>,
 }
 impl<'a> ExactBlocks<'a> {
     pub(super) fn new(
@@ -867,40 +788,91 @@ impl<'a> ExactBlocks<'a> {
         samples: &'a RealSamples,
     ) -> Result<Self> {
         let (m, points) = (basis.orbitals.len(), grid.index.points());
-        let stride = points.min(SampleBlocks::BLOCK);
-        let source = match samples.precision() {
-            Precision::Float64 => ExactSource::Stored(SampleBlocks::new(ctx, samples, m, points)?),
-            Precision::Float32 => ExactSource::Evaluated(ctx.allocate(product(&[m, stride])?)?),
-        };
         Ok(Self {
-            basis,
-            grid,
-            stride,
+            stride: points.min(SampleBlocks::BLOCK),
             points,
-            raw: vec![0.; m],
-            source,
+            blocks: SampleBlocks::new(ctx, samples, m, points)?,
         })
     }
     /// Orbital `a` of the loaded block is at `a * stride`; returns the point
     /// count and all values.
     pub(super) fn load(&mut self, start: usize) -> Result<(usize, &[f64])> {
         let count = self.stride.min(self.points - start);
-        match &mut self.source {
-            ExactSource::Stored(blocks) => {
-                blocks.load(start)?;
-                Ok((count, blocks.values()))
-            }
-            ExactSource::Evaluated(block) => {
-                for i in 0..count {
-                    self.basis
-                        .evaluate_at(0, self.grid.point(start + i), &mut self.raw);
-                    for (a, value) in self.raw.iter().enumerate() {
-                        block.as_mut_slice()[a * self.stride + i] = *value;
-                    }
-                }
-                Ok((count, block.as_slice()))
-            }
+        self.blocks.load(start)?;
+        Ok((count, self.blocks.values()))
+    }
+}
+
+impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// The PAW-LCAO supercell Hamiltonian from its assembled parts (`molecular::periodic::paw`):
+    /// the raw overlap `S`, the raw bare one-body operator split as `fixed` (kinetic, short-range
+    /// local and one-center: stored as `kinetic`) and the field of the Gaussian ions (stored as
+    /// `potential`), the Lowdin frame, the smooth samples of the raw and orthonormal functions on
+    /// the supercell grid, and the constants. The parts are formed in the scalar `R` of the object
+    /// (the Madelung term, a geometric constant of the cell, is rounded once into it).
+    pub(crate) fn from_paw_supercell(
+        ctx: &Context,
+        (geometry, grid, basis): (Geometry, SpatialGrid, Basis),
+        (samples, orthonormal_samples): (RealSamples, RealSamples),
+        (overlap, fixed, field): (&DMatrix<R>, &DMatrix<R>, &DMatrix<R>),
+        (lowdin, overlap_min): (DMatrix<R>, R),
+        (ions, madelung): (R, f64),
+        (cholesky, supercell, source): (
+            Option<f64>,
+            Arc<crate::periodic::Supercell>,
+            PawSupercellSource<R>,
+        ),
+    ) -> Result<Self> {
+        let m = lowdin.nrows();
+        if basis.orbitals.len() != m || overlap.shape() != (m, m) || fixed.shape() != (m, m) {
+            return Err(invalid("the PAW supercell parts disagree with its basis"));
         }
+        let matrices = ctx.reserve(product(&[m, m, 8, 12])?)?;
+        let buffer = |matrix: &DMatrix<R>| -> Result<Buffer<R>> {
+            let mut out = ctx.allocate::<R>(m * m)?;
+            for a in 0..m {
+                for b in 0..m {
+                    out.as_mut_slice()[a * m + b] = matrix[(a, b)];
+                }
+            }
+            Ok(out)
+        };
+        let h = lowdin.transpose() * (fixed + field) * &lowdin;
+        let h = (&h + h.transpose()) * R::constant(0.5);
+        let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
+        if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
+            return Err(invalid("Cholesky tolerance must be finite and positive"));
+        }
+        Ok(Self {
+            context: ctx.clone(),
+            geometry,
+            grid,
+            basis,
+            samples: Arc::new(samples),
+            orthonormal_samples: Arc::new(orthonormal_samples),
+            overlap: buffer(overlap)?,
+            kinetic: buffer(fixed)?,
+            potential: buffer(field)?,
+            lowdin: lowdin.clone(),
+            one: buffer(&h)?,
+            eri: Mutex::new(None),
+            cholesky_tolerance,
+            fixed_pivots: None,
+            fixed_kept: None,
+            nuclear: ions + R::constant(madelung),
+            kinetic_method: "spectral".into(),
+            overlap_min,
+            resolution_ratios: Vec::new(),
+            corrections: None,
+            paw_setup: None,
+            supercell: Some(supercell),
+            madelung,
+            paw_supercell: Some(Arc::new(source)),
+            atomic: None,
+            atomic_hubbard: None,
+            spin_orbit: Default::default(),
+            _matrices: matrices,
+        })
     }
 }
 

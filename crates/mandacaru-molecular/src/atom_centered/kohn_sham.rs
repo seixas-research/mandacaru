@@ -1,0 +1,246 @@
+//! The Kohn-Sham Fock matrices of an atom-centered all-electron molecule: the evaluation the
+//! uniform-grid term system (`dft::evaluate_with`) hands over when the integrals carry an engine.
+use crate::{invalid, real::MolecularReal, MolecularIntegrals};
+use mandacaru_models::term::{Energies, EnergySlot};
+use nalgebra::DMatrix;
+use num_complex::Complex;
+
+type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The exchange-correlation of a reference (the real-time Hartree kernel): its energy, potential
+/// matrices and density matrices in the nonorthogonal basis, per spin channel; the term at another
+/// density is `E_0 + sum_s tr[V_0,s (D_s - D_0,s)]` with the same matrices.
+pub(crate) struct AtomicFrozen<R: MolecularReal> {
+    pub(crate) energy: R,
+    pub(crate) potentials: Vec<DMatrix<R>>,
+    pub(crate) densities: Vec<DMatrix<R>>,
+}
+
+impl<R: MolecularReal> AtomicFrozen<R> {
+    /// The reference of the orthonormal-frame spin densities `d`.
+    pub(crate) fn new(
+        integrals: &MolecularIntegrals<R>,
+        d: &[Matrix<R>],
+        name: &str,
+    ) -> mandacaru_math::Result<Self> {
+        let engine = integrals
+            .atomic
+            .as_ref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let l = &integrals.lowdin;
+        let spins: Vec<DMatrix<R>> = d
+            .iter()
+            .map(|density| l * density.map(|c| c.re) * l.transpose())
+            .collect();
+        let (mut energy, mut potentials) = engine.exchange_correlation(name, &spins)?;
+        if let Some((e_nl, v_nl)) = nonlocal_terms(integrals, name, &spins)? {
+            energy += e_nl;
+            for (v, extra) in potentials.iter_mut().zip(&v_nl) {
+                *v += extra;
+            }
+        }
+        Ok(Self {
+            energy,
+            potentials,
+            densities: spins,
+        })
+    }
+}
+
+/// The rVV10 nonlocal correlation of `name` of the AO spin densities, or `None` for a functional
+/// without one: the pair sum over the points is quadratic in their number and the kernel is smooth
+/// (at least 1.4 bohr wide), so it runs on the coarsest atom-centered rule.
+#[allow(clippy::type_complexity)]
+fn nonlocal_terms<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    name: &str,
+    spins: &[DMatrix<R>],
+) -> mandacaru_math::Result<Option<(R, Vec<DMatrix<R>>)>> {
+    match mandacaru_models::functional(name)?.nonlocal_b {
+        Some(b) => Ok(Some(
+            nonlocal_engine(integrals)?.nonlocal_correlation(b, spins)?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The Fock matrices (orthonormal frame, one per spin channel of `d`) and the energy slots of the
+/// spin densities `d` (a single matrix stands for two equal spins) with the one-body matrix `h`.
+pub(crate) fn evaluate<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
+    name: &str,
+    frozen: Option<&AtomicFrozen<R>>,
+) -> mandacaru_math::Result<(Vec<Matrix<R>>, Energies<R>)> {
+    let engine = integrals
+        .atomic
+        .as_ref()
+        .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    let definition = mandacaru_models::functional(name)?;
+    let exact = definition.screened_exchange;
+    let m = integrals.m();
+    let l = &integrals.lowdin;
+    let ao = |density: &Matrix<R>| -> DMatrix<R> {
+        let real = density.map(|c| c.re);
+        l * real * l.transpose()
+    };
+    let spins: Vec<DMatrix<R>> = d.iter().map(ao).collect();
+    let imaginary: Vec<DMatrix<R>> = if definition.requires_tau
+        && d.iter()
+            .any(|density| density.iter().any(|c| c.im != R::ZERO))
+    {
+        d.iter()
+            .map(|density| {
+                let im = density.map(|c| c.im);
+                l * im * l.transpose()
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let restricted = d.len() == 1;
+    let total = if restricted {
+        &spins[0] * R::constant(2.)
+    } else {
+        &spins[0] + &spins[1]
+    };
+    let (e_hartree, coulomb) = engine.coulomb(&total)?;
+    let (e_xc, v, current) = match frozen {
+        // The reference's potential matrices, to first order in the density change.
+        Some(frozen) => {
+            let mut e = frozen.energy;
+            for (s, v0) in frozen.potentials.iter().enumerate() {
+                let weight = if restricted { R::constant(2.) } else { R::ONE };
+                let change = &spins[s] - &frozen.densities[s];
+                e += weight * (v0.transpose() * change).trace();
+            }
+            (e, frozen.potentials.clone(), vec![])
+        }
+        None => {
+            let (mut e, mut v, current) =
+                engine.exchange_correlation_current(name, &spins, &imaginary)?;
+            if let Some((e_nl, v_nl)) = nonlocal_terms(integrals, name, &spins)? {
+                e += e_nl;
+                for (v, extra) in v.iter_mut().zip(&v_nl) {
+                    *v += extra;
+                }
+            }
+            (e, v, current)
+        }
+    };
+    let eri = match exact {
+        Some((0., _)) => Some(integrals.grid_eri()?),
+        Some((omega, _)) => Some(short_range_eri(integrals, omega)?),
+        None => None,
+    };
+    let mut f = vec![];
+    let mut one_body = R::ZERO;
+    let mut e_exact = R::ZERO;
+    for (s, density) in d.iter().enumerate() {
+        let weight = if restricted { R::constant(2.) } else { R::ONE };
+        for a in 0..m {
+            for b in 0..m {
+                one_body += weight * density[(a, b)].re * h[(b, a)].re;
+            }
+        }
+        let g = l.transpose() * (&coulomb + &v[s]) * l;
+        let c = current.get(s).map(|c| l.transpose() * c * l);
+        let mut fock = Matrix::<R>::from_fn(m, m, |a, b| {
+            Complex::new(
+                h[(a, b)].re + R::constant(0.5) * (g[(a, b)] + g[(b, a)]),
+                c.as_ref().map_or(R::ZERO, |c| c[(a, b)]),
+            )
+        });
+        if let (Some((_, fraction)), Some(eri)) = (exact, &eri) {
+            let fraction = R::constant(fraction);
+            let (_, k) = crate::scf::jk(eri, m, density);
+            // `Re tr[D K]` of the (possibly complex, real-time) density and exchange matrix.
+            let mut trace = R::ZERO;
+            for a in 0..m {
+                for b in 0..m {
+                    trace += density[(a, b)].re * k[(b, a)].re - density[(a, b)].im * k[(b, a)].im;
+                }
+            }
+            e_exact -= R::constant(0.5) * fraction * trace * weight;
+            fock -= k.map(|v| Complex::new(fraction * v.re, fraction * v.im));
+        }
+        f.push(fock);
+    }
+    let mut energies = Energies::default();
+    energies.add(EnergySlot::OneBody, one_body);
+    energies.add(EnergySlot::Hartree, e_hartree);
+    energies.add(EnergySlot::Xc, e_xc);
+    if exact.is_some() {
+        energies.add(EnergySlot::ExactExchange, e_exact);
+    }
+    Ok((f, energies))
+}
+
+/// The Cholesky factors of the short-range interaction `erfc(w r) / r` between the orthonormal
+/// orbitals, built once per `omega` (the pair matrix of the multipole map with the error-function
+/// kernel taken out of the Coulomb one).
+pub(crate) fn short_range_eri<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    omega: f64,
+) -> mandacaru_math::Result<std::sync::Arc<crate::integrals::Eri<R>>> {
+    let engine = integrals
+        .atomic
+        .as_ref()
+        .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    let key = omega.to_bits();
+    let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, factors)) = held.iter().find(|(bits, _)| *bits == key) {
+        if let Ok(eri) = factors.clone().downcast::<crate::integrals::Eri<R>>() {
+            return Ok(eri);
+        }
+    }
+    let kernel = engine.kernel(omega);
+    let values = engine.pair_matrix_with(&integrals.context, &integrals.lowdin, Some(&kernel))?;
+    let packed = crate::integrals::Eri::Packed {
+        m: integrals.m(),
+        values,
+    };
+    let eri =
+        std::sync::Arc::new(packed.cholesky(&integrals.context, integrals.cholesky_tolerance())?);
+    held.retain(|(bits, _)| *bits != key);
+    held.push((key, eri.clone()));
+    Ok(eri)
+}
+
+/// The engine the nonlocal correlation is summed on: the coarsest rule (level 0) of the same
+/// basis, built once and kept with the engine; the engine itself when it is already that rule.
+pub(crate) fn nonlocal_engine<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> mandacaru_math::Result<std::sync::Arc<crate::atom_centered::Engine<R>>> {
+    use crate::atom_centered::Level;
+    let engine = integrals
+        .atomic
+        .as_ref()
+        .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    if integrals.basis.atomic_grid.unwrap_or(0) == 0 {
+        return Ok(engine.clone());
+    }
+    const KEY: u64 = u64::MAX;
+    let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, any)) = held.iter().find(|(key, _)| *key == KEY) {
+        if let Ok(coarse) = any.clone().downcast::<crate::atom_centered::Engine<R>>() {
+            return Ok(coarse);
+        }
+    }
+    let levels = engine
+        .numbers
+        .iter()
+        .map(|&z| Level::preset(0, z))
+        .collect::<mandacaru_math::Result<Vec<_>>>()?;
+    let coarse = std::sync::Arc::new(crate::atom_centered::Engine::<R>::new(
+        &integrals.context,
+        &integrals.basis,
+        &engine.numbers,
+        &engine.grid.centers,
+        &levels,
+    )?
+    .with_charges(engine.charges.clone()));
+    held.push((KEY, coarse.clone()));
+    Ok(coarse)
+}

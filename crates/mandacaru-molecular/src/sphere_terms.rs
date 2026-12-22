@@ -13,7 +13,10 @@
 //!   functionals the evaluator covers: the crystal's own
 //!   [`XcRemainder`](mandacaru_periodic::sphere_xc::XcRemainder), here carried from the molecule's
 //!   projector layout to the evaluator's by the inverse Vanderbilt matrix of a raw projector basis;
-//!   a meta-GGA, a hybrid and a functional with nonlocal correlation keep the linear term.
+//!   a meta-GGA, a hybrid other than a PBE-based one and a functional with nonlocal correlation
+//!   keep the linear term. A PBE-based hybrid (`hse06`, `pbe0`) takes the PBE remainder, so that it
+//!   and its PBE parent differ by the exchange terms only; its short-range exchange stays linear
+//!   in the sphere's charge (its spin dependence is exact, `Polarization`).
 //!
 //! A dataset whose raw projectors are ill conditioned
 //! ([`mandacaru_paw::onecenter_dataset::exact_terms_refusal`], the crystal's gate) keeps both
@@ -33,12 +36,10 @@ use mandacaru_math::{Context, Result};
 use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices, MatrixSlot};
 use mandacaru_paw::onecenter_xc::{Hessian, PauliTapes};
 use mandacaru_paw::{
-    atom_terms::AtomTerms,
-    data::Species,
-    onecenter_dataset::{exact_terms_refusal, vanderbilt_inverse},
-    onecenter_xc::linearization_reason,
-    pair_tables::layout,
-    record::PawDataset,
+    atom_terms::AtomTerms, data::Species, onecenter_dataset::exact_terms_refusal,
+    onecenter_terms::vanderbilt_inverse_in,
+    onecenter_xc::{hybrid_pbe_base, linearization_reason},
+    pair_tables::layout, record::PawDataset,
 };
 use mandacaru_periodic::{real::PeriodicReal, sphere_xc::XcRemainder};
 use nalgebra::DMatrix;
@@ -207,7 +208,7 @@ impl SpeciesXc {
         record: &PawDataset,
         raw: bool,
     ) -> Result<Self> {
-        let species = Species::from_dataset_in::<R>(ctx, record, false, true, None)?;
+        let species = Species::from_dataset_in::<R>(ctx, record, false, None)?;
         let real = layout(&mandacaru_paw::atom_terms::view(&species));
         let n = real.len();
         if species
@@ -225,7 +226,7 @@ impl SpeciesXc {
         for (x, q) in real.iter().enumerate() {
             let inverse = if raw {
                 Some(
-                    vanderbilt_inverse(record, q.l)?
+                    vanderbilt_inverse_in::<R>(record, q.l)?
                         .ok_or_else(|| invalid("a dataset channel has no Vanderbilt matrix"))?,
                 )
             } else {
@@ -236,7 +237,7 @@ impl SpeciesXc {
                     continue;
                 }
                 transform[(x, a)] = match &inverse {
-                    Some(inverse) => inverse[(p.radial, q.radial)],
+                    Some(inverse) => inverse[(p.radial, q.radial)].report(),
                     None => f64::from(u8::from(p.radial == q.radial)),
                 };
             }
@@ -263,7 +264,7 @@ impl SpeciesXc {
             return Ok(built.clone());
         }
         let built = Arc::new(Built {
-            remainder: XcRemainder::new(ctx, &self.species, functional)?,
+            remainder: XcRemainder::new(ctx, &self.species, functional, None)?,
             transform: self.transform.map(R::constant),
         });
         held.push((functional.to_string(), built.clone()));
@@ -426,10 +427,14 @@ impl MolecularSpheres {
         self.live.store(live, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The frames in the orthonormal basis `lowdin` (`C^T X`).
-    pub(crate) fn set_frame(&mut self, lowdin: &DMatrix<f64>) {
+    /// The frames in the orthonormal basis `lowdin` (`C^T X`), the products formed in the scalar
+    /// `R` of `lowdin` (each frame
+    /// enters `R` rounded once, an exact number when it was formed in `R`) and stored as the exact
+    /// float64 widening of the result.
+    pub(crate) fn set_frame_in<R: MolecularReal>(&mut self, lowdin: &DMatrix<R>) {
         for atom in &mut self.atoms {
-            atom.q = lowdin.transpose() * &atom.q;
+            atom.q = (lowdin.transpose() * atom.q.map(R::constant))
+                .map(mandacaru_math::storage::Sample::widen);
         }
     }
 
@@ -449,6 +454,13 @@ impl MolecularSpheres {
     pub fn xc_linearization(&self, functional: &str) -> Result<Option<String>> {
         if let Some(why) = self.atoms.iter().find_map(|a| a.species.refusal()) {
             return Ok(Some(why.to_string()));
+        }
+        if hybrid_pbe_base(functional)?.is_some() {
+            return Ok(Some(
+                "the short-range exchange of a hybrid functional stays linearized in the charge of \
+                 the sphere (its PBE part and its spin dependence are exact)"
+                    .to_string(),
+            ));
         }
         if let Some(why) = linearization_reason(functional)? {
             return Ok(Some(format!(
@@ -471,11 +483,14 @@ impl MolecularSpheres {
         atom: usize,
     ) -> Result<Option<Arc<Built<R>>>> {
         let species = &self.atoms[atom].species;
-        if linearization_reason(functional)?.is_some() {
-            return Ok(None);
-        }
+        // A PBE-based hybrid takes its PBE part's remainder; every other hybrid keeps the linear term.
+        let name = match hybrid_pbe_base(functional)? {
+            Some(base) => base,
+            None if linearization_reason(functional)?.is_some() => return Ok(None),
+            None => functional,
+        };
         match &species.xc {
-            Some(exact) if exact.refusal.is_none() => exact.built::<R>(ctx, functional).map(Some),
+            Some(exact) if exact.refusal.is_none() => exact.built::<R>(ctx, name).map(Some),
             _ => Ok(None),
         }
     }
@@ -1013,7 +1028,7 @@ impl<'a, 's, R: MolecularReal> EnergyTerm<Molecule<'a, 's, R>> for SphereTerm<'_
     }
 }
 
-impl crate::MolecularIntegrals {
+impl<R: MolecularReal> crate::MolecularIntegrals<R> {
     /// The Hartree and exchange-correlation remainders (Hartree) of the spheres at the
     /// orthonormal-frame spin densities `d` (one per-spin matrix of a restricted state, or both
     /// spins): what a Kohn-Sham energy of `functional` carries beyond the datasets' linearized

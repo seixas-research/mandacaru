@@ -8,7 +8,7 @@
 use super::shapes::visit_lattice;
 use mandacaru_math::{Buffer, Context, Reservation, Result};
 use nalgebra::{Matrix3, Vector3};
-use num_complex::Complex64;
+use num_complex::Complex;
 use std::collections::HashMap;
 
 /// A ball of points: the home cell's bounding ball, or a quadrature sphere.
@@ -94,21 +94,26 @@ impl Images {
     /// `exp(i sign k.R)` for every k-point (row) and image (column), row-major. A Bloch sum of
     /// values takes `sign = +1`; the projection of a Bloch sum, which conjugates the function,
     /// takes `sign = -1`.
-    pub fn phases(
+    pub fn phases<R: mandacaru_math::kernels::Kernel + mandacaru_math::Real>(
         &self,
         ctx: &Context,
         kpoints: &[[f64; 3]],
         sign: f64,
-    ) -> Result<Buffer<Complex64>> {
-        let mut out = ctx.allocate::<Complex64>(kpoints.len().saturating_mul(self.len()))?;
+    ) -> Result<Buffer<Complex<R>>> {
+        let mut out = ctx.allocate::<Complex<R>>(kpoints.len().saturating_mul(self.len()))?;
+        let sign = R::constant(sign);
         for (row, k) in out
             .as_mut_slice()
             .chunks_mut(self.len().max(1))
             .zip(kpoints)
         {
+            // The wave vector and the image are numbers given from outside, rounded once; the
+            // angle and its cosine and sine are formed in `R`.
+            let k = k.map(R::constant);
             for (phase, r) in row.iter_mut().zip(&self.vectors) {
+                let r = r.map(R::constant);
                 let angle = sign * (k[0] * r[0] + k[1] * r[1] + k[2] * r[2]);
-                *phase = Complex64::new(angle.cos(), angle.sin());
+                *phase = Complex::new(angle.cos(), angle.sin());
             }
         }
         Ok(out)

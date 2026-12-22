@@ -76,6 +76,8 @@ def basis_specification(value):
         if set(spec) - NAO_AE_DEFAULTS.keys():
             raise TypeError(f"NAO-AE accepts {tuple(NAO_AE_DEFAULTS)}")
         result = dict(NAO_AE_DEFAULTS, **spec)
+        if result["spin_orbit"] and result["relativity"] != "scalar":
+            raise ValueError('NAO-AE spin_orbit=True needs relativity="scalar" (the ZORA spin-orbit term of the scalar-relativistic basis)')
         result["onset"], result["width"], result["wall_radius"] = _native.nao_ae_wall_radii(result["onset"], result["width"])
         return dict(name=name, **result)
     if name in ("per_element", "gaussian"):

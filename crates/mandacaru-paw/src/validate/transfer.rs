@@ -85,6 +85,9 @@ pub struct Terms {
     pub xc: f64,
     pub onecenter_hartree: f64,
     pub onecenter_xc: f64,
+    /// The compression wall of [`RadialAtom::with_wall`] at the strength of the solve (zero
+    /// without one).
+    pub wall: f64,
 }
 
 impl Terms {
@@ -97,6 +100,7 @@ impl Terms {
             + self.xc
             + self.onecenter_hartree
             + self.onecenter_xc
+            + self.wall
     }
     fn add(&mut self, other: &Terms, weight: f64) {
         self.kinetic += weight * other.kinetic;
@@ -107,6 +111,7 @@ impl Terms {
         self.xc += weight * other.xc;
         self.onecenter_hartree += weight * other.onecenter_hartree;
         self.onecenter_xc += weight * other.onecenter_xc;
+        self.wall += weight * other.wall;
     }
 }
 
@@ -124,6 +129,10 @@ pub struct Level {
 #[derive(Clone, Debug)]
 pub struct Converged {
     pub levels: Vec<Level>,
+    /// `sum_i f_i <u_i| w |u_i>` (Hartree per unit strength): the derivative of the energy with
+    /// respect to the strength of the wall of [`RadialAtom::with_wall`] (Hellmann-Feynman); zero
+    /// without one.
+    pub wall_derivative: f64,
     pub iterations: usize,
     pub change: f64,
 }
@@ -138,6 +147,9 @@ struct ChannelTables {
     reference: Vec<f64>,
     /// The principal quantum number of the lowest valence state.
     first_n: u32,
+    /// The one-center matrix of the wall at unit strength, `<phi_i|w|phi_j> - <phi~_i|w|phi~_j>`
+    /// (zero without a wall: [`RadialAtom::with_wall`]).
+    wall_delta: DMatrix<f64>,
 }
 
 /// The dataset's tables on the nodes of the radial box and the one-center terms of its sphere.
@@ -152,6 +164,11 @@ pub struct RadialAtom {
     relativistic: bool,
     reference_density: Vec<f64>,
     exact: Option<Exact>,
+    /// The shape (Hartree at unit strength) of an external compression wall on the nodes; empty
+    /// without one.
+    wall: Vec<f64>,
+    /// The wall's energy on the frozen core at unit strength (Hartree).
+    wall_core: f64,
 }
 
 struct Exact {
@@ -215,6 +232,7 @@ impl RadialAtom {
                 overlap: DMatrix::from_row_slice(rank, rank, ch.overlap_correction.data()),
                 reference: ch.occupations.data().to_vec(),
                 first_n,
+                wall_delta: DMatrix::zeros(rank, rank),
             });
         }
         let exact = if exact {
@@ -233,7 +251,49 @@ impl RadialAtom {
             functional: ds.xc.clone(),
             relativistic: ds.relativistic_exchange,
             exact,
+            wall: Vec::new(),
+            wall_core: 0.,
         })
+    }
+
+    /// The same atom with an external potential `strength * shape(r)` (`strength` is given at each
+    /// solve). The smooth Hamiltonian carries it on the nodes, the one-center terms carry
+    /// `<phi_i|w|phi_j> - <phi~_i|w|phi~_j>` of the partial waves, stored as `R(r)` so the radial weight is `r^2` (a wall that reaches into a
+    /// sphere acts on the all-electron waves there), and the frozen core carries its own energy
+    /// in it; a wall that starts outside every sphere has no one-center part.
+    pub fn with_wall(mut self, ds: &PawDataset, shape: impl Fn(f64) -> f64) -> Result<Self> {
+        self.wall = self.nodes.iter().map(|&r| shape(r)).collect();
+        let table = ds.r.as_slice();
+        let h0 = ds.step();
+        let w: Vec<f64> = table.iter().map(|&r| shape(r)).collect();
+        for c in &mut self.channels {
+            let ch = ds
+                .channels
+                .get(&(c.l as u32))
+                .ok_or_else(|| invalid("a channel of the radial atom is missing in the record"))?;
+            if ch.ae_waves.len() != c.rank || ch.pseudo_waves.len() != c.rank {
+                return Err(invalid("the partial waves do not match the projectors"));
+            }
+            for i in 0..c.rank {
+                for j in 0..c.rank {
+                    let (ae_i, ae_j) = (ch.ae_waves[i].as_slice(), ch.ae_waves[j].as_slice());
+                    let (ps_i, ps_j) =
+                        (ch.pseudo_waves[i].as_slice(), ch.pseudo_waves[j].as_slice());
+                    c.wall_delta[(i, j)] = h0
+                        * (0..table.len())
+                            .map(|k| {
+                                w[k] * table[k] * table[k] * (ae_i[k] * ae_j[k] - ps_i[k] * ps_j[k])
+                            })
+                            .sum::<f64>();
+                }
+            }
+        }
+        let core = ds.core_density.as_slice();
+        self.wall_core = h0
+            * (0..table.len())
+                .map(|k| 4. * PI * table[k] * table[k] * core[k] * w[k])
+                .sum::<f64>();
+        Ok(self)
     }
 
     fn channel_of(&self, l: u32) -> Result<&ChannelTables> {
@@ -263,6 +323,16 @@ impl RadialAtom {
     /// The self-consistent atom of the valence `shells` (a shell of another principal number than
     /// the channel's states is refused; a core shell is not valence and is left out).
     pub fn solve(&self, ctx: &Context, shells: &[Shell]) -> Result<Converged> {
+        self.solve_at(ctx, shells, 0.)
+    }
+
+    /// [`Self::solve`] with the wall of [`Self::with_wall`] at `strength`.
+    pub fn solve_at(&self, ctx: &Context, shells: &[Shell], strength: f64) -> Result<Converged> {
+        let wall: Vec<f64> = if self.wall.is_empty() {
+            vec![0.; self.nodes.len()]
+        } else {
+            self.wall.clone()
+        };
         let nodes = &self.nodes;
         let count = nodes.len();
         let h = self.step;
@@ -284,6 +354,7 @@ impl RadialAtom {
             .collect();
         let mut result: Vec<(Shell, f64, Terms)> = Vec::new();
         let (mut iterations, mut change) = (0, f64::INFINITY);
+        let mut wall_derivative = 0.;
         let mut mix = 0.5;
         let mut previous = f64::INFINITY;
         for iteration in 1..=600 {
@@ -343,6 +414,7 @@ impl RadialAtom {
                 .map(|c| DMatrix::zeros(c.rank, c.rank))
                 .collect();
             result.clear();
+            wall_derivative = 0.;
             for (ci, c) in self.channels.iter().enumerate() {
                 let wanted: Vec<&Shell> = valence.iter().filter(|s| s.l as usize == c.l).collect();
                 let Some(top) = wanted.iter().map(|s| (s.n - c.first_n) as usize).max() else {
@@ -351,10 +423,17 @@ impl RadialAtom {
                 let l = c.l as f64;
                 let potential: Vec<f64> = (0..count)
                     .map(|i| {
-                        self.v_ion[i] + v_h[i] + v_xc[i] + l * (l + 1.) / (2. * nodes[i] * nodes[i])
+                        self.v_ion[i]
+                            + v_h[i]
+                            + v_xc[i]
+                            + l * (l + 1.) / (2. * nodes[i] * nodes[i])
+                            + strength * wall[i]
                     })
                     .collect();
                 let mut coupling = c.coupling.clone() + &c.overlap * compensation_integral;
+                if strength != 0. {
+                    coupling += &c.wall_delta * strength;
+                }
                 let mut o_h = DMatrix::zeros(c.rank, c.rank);
                 let mut o_xc = DMatrix::zeros(c.rank, c.rank);
                 if let Some((hartree, xc)) = &remainders {
@@ -419,6 +498,7 @@ impl RadialAtom {
                     let kinetic = h * (0..count).map(|n| u[n] * u[n]).sum::<f64>() / (h * h)
                         - h * (0..count - 1).map(|n| u[n] * u[n + 1]).sum::<f64>() / (h * h)
                         + local(&|n| l * (l + 1.) / (2. * nodes[n] * nodes[n]));
+                    let wall_unit = local(&|n| wall[n]) + quad(&c.wall_delta);
                     let terms = Terms {
                         kinetic,
                         ion: local(&|n| self.v_ion[n]),
@@ -428,10 +508,13 @@ impl RadialAtom {
                         xc: local(&|n| v_xc[n]),
                         onecenter_hartree: quad(&o_h),
                         onecenter_xc: quad(&o_xc),
+                        wall: strength * wall_unit,
                     };
+                    wall_derivative += f * wall_unit;
                     result.push((**shell, pair.energy, terms));
                 }
             }
+            wall_derivative += self.wall_core;
             // Mix and test.
             let mut worst = 0f64;
             for n in 0..count {
@@ -461,6 +544,7 @@ impl RadialAtom {
             )));
         }
         Ok(Converged {
+            wall_derivative,
             levels: result
                 .into_iter()
                 .map(|(s, energy, terms)| Level {
@@ -544,7 +628,7 @@ impl RadialAtom {
 
 impl Exact {
     fn new(ctx: &Context, ds: &PawDataset) -> Result<Self> {
-        let species = Species::from_dataset(ctx, ds, false, true)?;
+        let species = Species::from_dataset(ctx, ds, false)?;
         let sphere = SphereXc::new(&species, &ds.xc, SPHERE_DEGREE)?;
         let real = layout(&view(&species));
         let n = real.len();
@@ -684,6 +768,52 @@ pub fn configurations(symbol: &str) -> Vec<Configuration> {
             make("3d7 4s1", &[(3, 2, 7.), (4, 0, 1.)]),
             make("3d6 4s1 (+)", &[(3, 2, 6.), (4, 0, 1.)]),
         ],
+        // Hydrogen has one bound shell: a half-ionized atom (one half electron removed) is the
+        // cation the radial solver can treat without an empty atom, and the anion is not bound.
+        "H" => vec![
+            make("1s1", &[(1, 0, 1.)]),
+            make("1s0.5 (+1/2)", &[(1, 0, 0.5)]),
+        ],
+        "Si" => vec![
+            make("3s2 3p2", &[(3, 0, 2.), (3, 1, 2.)]),
+            make("3s1 3p3", &[(3, 0, 1.), (3, 1, 3.)]),
+            make("3s2 3p1 (+)", &[(3, 0, 2.), (3, 1, 1.)]),
+        ],
+        "Al" => vec![
+            make("3s2 3p1", &[(3, 0, 2.), (3, 1, 1.)]),
+            make("3s1 3p2", &[(3, 0, 1.), (3, 1, 2.)]),
+            make("3s2 3p0 (+)", &[(3, 0, 2.), (3, 1, 0.)]),
+        ],
+        "Mg" => vec![
+            make("3s2", &[(3, 0, 2.), (3, 1, 0.)]),
+            make("3s1 3p1", &[(3, 0, 1.), (3, 1, 1.)]),
+            make("3s1 (+)", &[(3, 0, 1.), (3, 1, 0.)]),
+        ],
+        "Na" => vec![
+            make("3s1", &[(3, 0, 1.), (3, 1, 0.)]),
+            make("3s0 3p1", &[(3, 0, 0.), (3, 1, 1.)]),
+            make("3s0 (+)", &[(3, 0, 0.), (3, 1, 0.)]),
+        ],
+        "Ti" => vec![
+            make("3d2 4s2", &[(3, 2, 2.), (4, 0, 2.)]),
+            make("3d3 4s1", &[(3, 2, 3.), (4, 0, 1.)]),
+            make("3d2 4s1 (+)", &[(3, 2, 2.), (4, 0, 1.)]),
+        ],
+        "Zn" => vec![
+            make("3d10 4s2", &[(3, 2, 10.), (4, 0, 2.), (4, 1, 0.)]),
+            make("3d10 4s1 4p1", &[(3, 2, 10.), (4, 0, 1.), (4, 1, 1.)]),
+            make("3d10 4s1 (+)", &[(3, 2, 10.), (4, 0, 1.), (4, 1, 0.)]),
+        ],
+        "Ga" => vec![
+            make("4s2 4p1", &[(4, 0, 2.), (4, 1, 1.)]),
+            make("4s1 4p2", &[(4, 0, 1.), (4, 1, 2.)]),
+            make("4s2 4p0 (+)", &[(4, 0, 2.), (4, 1, 0.)]),
+        ],
+        "As" => vec![
+            make("4s2 4p3", &[(4, 0, 2.), (4, 1, 3.)]),
+            make("4s1 4p4", &[(4, 0, 1.), (4, 1, 4.)]),
+            make("4s2 4p2 (+)", &[(4, 0, 2.), (4, 1, 2.)]),
+        ],
         _ => Vec::new(),
     }
 }
@@ -717,7 +847,24 @@ fn all_electron_solution(
     ds: &PawDataset,
     config: &Configuration,
 ) -> Result<atom::Atom> {
+    all_electron_walled(ctx, ds, config, None)
+}
+
+/// [`all_electron_atom`] inside an external potential `wall(r)` (Hartree, `r` in Bohr) added to
+/// the Kohn-Sham potential: its energy includes the wall (the band energy carries it), so the
+/// difference of two walled atoms is the energy of the compression.
+pub fn all_electron_walled(
+    ctx: &Context,
+    ds: &PawDataset,
+    config: &Configuration,
+    wall: Option<&dyn Fn(f64) -> f64>,
+) -> Result<atom::Atom> {
     let recipe = recipe_of(ds)?;
+    // The recipe grid of the radial solver: `r_i = i h`, `h = r_max / (points + 1)`.
+    let confinement: Option<Vec<f64>> = wall.map(|w| {
+        let h = recipe.r_max / (recipe.points as f64 + 1.);
+        (1..=recipe.points).map(|i| w(i as f64 * h)).collect()
+    });
     let z = recipe.atomic_number;
     let mut occupations = relaxed_configuration(
         ctx,
@@ -752,7 +899,7 @@ fn all_electron_solution(
                 j_shares: JShares::Proportional,
             },
             Some(&occupations),
-            None,
+            confinement.as_deref(),
         )
     };
     solve_with_retries(REFERENCE_MIXING, REFERENCE_RETRY_MIXINGS, solve)
@@ -838,15 +985,19 @@ const HARTREE_MEV: f64 = 27_211.386_245_988;
 /// The bound (meV) on the PAW-minus-all-electron error of an excitation or ionization energy of
 /// the configurations of [`configurations`], measured on datasets whose reference is the
 /// element's ground state: carbon 2s2 2p2 to 2s1 2p3 and to 2s2 2p1 differ by 0.7 and 0.1 meV
-/// from the all-electron atom, so the first-row bound is 2 meV. A 3d element laid on its ground
-/// state carries the error of moving one electron away from its reference, about 170 meV for Cu
-/// at d9s2 or d10s1 and 4 to 6 meV at the half-way reference (d9.5 s1.5), so its bound is
-/// 10 meV: a dataset has to be generated for the configurations it will be used at. Other
-/// elements are measured and not bounded.
+/// from the all-electron atom. The first-row bound is 10 meV (0.23 kcal/mol, a tenth of the
+/// 2 kcal/mol molecular atomization bound), raised from 2 meV by the owner's order of
+/// 2026-12-20 to stop rejecting files on errors far below what the molecules and solids
+/// resolve. A 3d element laid on its ground state carries the error of moving one electron
+/// away from its reference, about 170 meV for Cu at d9s2 or d10s1 and 4 to 6 meV at the
+/// half-way reference (d9.5 s1.5), so its bound is 25 meV (raised from 10 meV on the same
+/// date): a dataset has to be generated for the configurations it will be used at. The sp
+/// elements H, Si, Al, Mg, Na, Ga and As carry the 10 meV bound and the d elements Ti and Zn the
+/// 25 meV bound (order of 2026-12-20). Other elements are measured and not bounded.
 pub fn bound_mev(symbol: &str) -> Option<f64> {
     match symbol {
-        "C" | "N" | "O" | "F" => Some(2.),
-        "Fe" | "Ni" | "Cu" => Some(10.),
+        "H" | "C" | "N" | "O" | "F" | "Si" | "Al" | "Mg" | "Na" | "Ga" | "As" => Some(10.),
+        "Fe" | "Ni" | "Cu" | "Ti" | "Zn" => Some(25.),
         _ => None,
     }
 }

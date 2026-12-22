@@ -50,12 +50,13 @@ use crate::{
     input::KPoint,
     invalid,
     ranks::{refuse_on_group, Distributed, Features, Share},
+    real::PeriodicReal,
 };
 use mandacaru_communications::Ranks;
 use mandacaru_math::{product, storage::Precision, Context, Result, SpatialGrid};
 use mandacaru_paw::record::PawDataset;
 use nalgebra::Matrix3;
-use num_complex::Complex64;
+use num_complex::Complex;
 use std::sync::Arc;
 
 /// Retained discretizations held constant under strain differencing and analytic stress.
@@ -162,11 +163,17 @@ impl PeriodicSetup {
 
     /// Build the nonlocal and multipole operators for the setup's atoms.
     pub fn operators(&self) -> Result<Operators> {
+        self.operators_in::<f64>()
+    }
+
+    /// [`Self::operators`] formed in the scalar `R` (the dataset's tables rounded once, every
+    /// product and the Vanderbilt inverse of a raw basis formed in `R`).
+    pub fn operators_in<R: mandacaru_math::Real>(&self) -> Result<Operators<R>> {
         let datasets = self.atom_datasets()?;
         if self.dual {
-            blocks::operators(&self.projectors, &datasets, &self.channels)
+            blocks::operators_in::<R>(&self.projectors, &datasets, &self.channels)
         } else {
-            blocks::raw_operators(&self.projectors, &datasets, &self.channels)
+            blocks::raw_operators_in::<R>(&self.projectors, &datasets, &self.channels)
         }
     }
 
@@ -185,9 +192,25 @@ impl PeriodicSetup {
         )
     }
 
-    /// Build the full [`Crystal`] structure ready for the Kohn-Sham SCF solver.
+    /// Build the full [`Crystal`] structure ready for the Kohn-Sham SCF solver. The crystal of a
+    /// float64 setup; a float32 setup builds its crystal in float32 ([`Self::build_in`]).
     pub fn build(&self, ctx: &Context) -> Result<Crystal> {
-        self.build_share(ctx, Ranks::whole(), &Share::whole(self.kpoints_cart.len()))
+        self.require_precision::<f64>("build")?;
+        self.build_in::<f64>(ctx)
+    }
+
+    /// Refuses a setup of the other precision than `R`: its crystal is of its own scalar.
+    fn require_precision<R: PeriodicReal>(&self, what: &str) -> Result<()> {
+        if self.precision == R::PRECISION {
+            return Ok(());
+        }
+        Err(mandacaru_math::Error::Unsupported(format!(
+            "`{what}` returns the crystal of a {} setup, and this setup is {}: its crystal is \
+             `{what}_in::<{}>`",
+            R::PRECISION.name(),
+            self.precision.name(),
+            self.precision.name().replace("float", "f"),
+        )))
     }
 
     /// Build the crystal of this rank of `ranks`: the matrices of the k-points the rank owns
@@ -197,6 +220,12 @@ impl PeriodicSetup {
     /// [`Response::breakdown_on`](crate::response::Response::breakdown_on)). One rank builds
     /// the whole crystal, on its context. A group of more ranks than k-points raises.
     pub fn build_on(&self, ranks: Ranks<'_>) -> Result<Distributed> {
+        self.require_precision::<f64>("build_on")?;
+        self.build_on_in::<f64>(ranks)
+    }
+
+    /// [`Self::build_on`] in the scalar `R` of the setup.
+    pub fn build_on_in<R: PeriodicReal>(&self, ranks: Ranks<'_>) -> Result<Distributed<R>> {
         let ctx = ranks
             .context()
             .ok_or_else(|| invalid("a crystal built on one process takes its own context"))?;
@@ -218,39 +247,40 @@ impl PeriodicSetup {
                 shifts: false,
             })?;
         }
-        Ok(Distributed::new(self.build_share(ctx, ranks, &share)?))
+        Ok(Distributed::new(self.build_share::<R>(ctx, ranks, &share)?))
     }
 
-    /// The crystal with the k-points of `share`; the k-independent shape tables are formed by
-    /// the ranks of `ranks` together.
-    fn build_share(&self, ctx: &Context, ranks: Ranks<'_>, share: &Share) -> Result<Crystal> {
-        let components = self.components(ctx, ranks, share)?;
-        let _assembly = ctx.stage("setup assembly");
-        let mut crystal = Crystal::from_components(ctx, components)?;
-        crystal.share = share.clone();
-        Ok(crystal)
-    }
-
-    /// The crystal in the scalar `R`: the setup is built in float64 and its components rounded
-    /// once to `R` ([`CrystalComponents::narrowed`]).
-    pub fn build_in<R: mandacaru_math::Real>(&self, ctx: &Context) -> Result<Crystal<R>> {
-        let share = Share::whole(self.kpoints_cart.len());
-        let components = self
-            .components(ctx, Ranks::whole(), &share)?
-            .narrowed::<R>(ctx)?;
-        let _assembly = ctx.stage("setup assembly");
-        let mut crystal = Crystal::from_components(ctx, components)?;
-        crystal.share = share;
-        Ok(crystal)
-    }
-
-    /// The float64 components of the crystal with the k-points of `share`.
-    fn components(
+    /// The crystal with the k-points of `share` in the scalar `R`; the k-independent shape tables
+    /// are formed by the ranks of `ranks` together.
+    fn build_share<R: PeriodicReal>(
         &self,
         ctx: &Context,
         ranks: Ranks<'_>,
         share: &Share,
-    ) -> Result<CrystalComponents> {
+    ) -> Result<Crystal<R>> {
+        let mut components = self.components_in::<R>(ctx, ranks, share)?;
+        components.stored_in_scalar(ctx)?;
+        let _assembly = ctx.stage("setup assembly");
+        let mut crystal = Crystal::from_components(ctx, components)?;
+        crystal.share = share.clone();
+        crystal.open = self.open_coulomb(ctx)?;
+        Ok(crystal)
+    }
+
+    /// The crystal in the scalar `R`: the electrostatic fields (kernel, ions, compensation shapes,
+    /// couplings) and the k-point blocks are formed in `R`, and a crystal of a float64 setup is
+    /// rounded once into float32.
+    pub fn build_in<R: PeriodicReal>(&self, ctx: &Context) -> Result<Crystal<R>> {
+        self.build_share::<R>(ctx, Ranks::whole(), &Share::whole(self.kpoints_cart.len()))
+    }
+
+    /// The components of the crystal with the k-points of `share`, formed in the scalar `R`.
+    fn components_in<R: PeriodicReal>(
+        &self,
+        ctx: &Context,
+        ranks: Ranks<'_>,
+        share: &Share,
+    ) -> Result<CrystalComponents<R>> {
         if !self.has_orbitals() {
             return Err(mandacaru_math::Error::Unsupported(
                 "this setup has no orbital basis, so it has no orbital crystal: build its \
@@ -258,7 +288,7 @@ impl PeriodicSetup {
                     .into(),
             ));
         }
-        self.components_with(ctx, ranks, share)
+        self.components_with::<R>(ctx, ranks, share)
     }
 
     /// The projectors of a float32 setup in a raw projector basis on the dual radial functions of
@@ -279,64 +309,26 @@ impl PeriodicSetup {
 
     /// [`Self::components`] for a setup with or without orbitals: the k points of a setup
     /// without them are records of a label and a weight.
-    fn components_with(
+    fn components_with<R: PeriodicReal>(
         &self,
         ctx: &Context,
         ranks: Ranks<'_>,
         share: &Share,
-    ) -> Result<CrystalComponents> {
+    ) -> Result<CrystalComponents<R>> {
         let m = self.shells.functions();
         let p = self.projectors.len();
         let n_ch = self.channels.len();
 
-        // 1. Build state-independent operators
-        let operators_stage = ctx.stage("setup operators");
-        let datasets_by_atom = self.atom_datasets()?;
-        let ops = if self.dual {
-            blocks::operators(&self.projectors, &datasets_by_atom, &self.channels)?
-        } else {
-            blocks::raw_operators(&self.projectors, &datasets_by_atom, &self.channels)?
-        };
-        drop(operators_stage);
-
-        // 2. Build k-point matrices
-        let dual = self.dual_projectors(ctx)?;
-        let points = if self.has_orbitals() {
-            let assembly = MatrixAssembly {
-                grid: &self.grid,
-                shells: &self.shells,
-                projectors: &self.projectors,
-                potentials: &self.potentials,
-                centers: &self.centers,
-                lattice: &self.lattice,
-                kpoints_cart: &self.kpoints_cart,
-                kpoints_frac: &self.kpoints_frac,
-                weights: &self.weights,
-                operators: &ops,
-                spin_orbit_couplings: self.spinor.then_some(&self.spin_orbit_couplings),
-                spin_orbit_projectors: self.spinor.then_some(self.spin_orbit_projectors.as_slice()),
-                sigma: self.sigma,
-                precision: self.precision,
-                dual_projectors: dual.as_deref(),
-            };
-            matrices::kpoint_matrices_for(ctx, &assembly, share)?
-        } else {
-            (0..self.kpoints_cart.len())
-                .map(|k| {
-                    KPoint::elsewhere(
-                        ctx,
-                        self.precision,
-                        (self.kpoints_cart[k], self.kpoints_frac[k], self.weights[k]),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-
-        // 3. Compensation multipole blocks
-        // Reuse the operators already assembled for the k-point matrices.
+        // 1-3. The state-independent operators, the k-point matrices and the compensation
+        // multipole blocks (the operators assembled once serve both).
+        let (points, blocks) = self.points_and_blocks::<R>(
+            ctx,
+            (&self.kpoints_cart, &self.kpoints_frac, &self.weights),
+            share,
+            Some(p),
+        )?;
+        let blocks = blocks.ok_or_else(|| invalid("the multipole blocks were not formed"))?;
         let electrostatics_stage = ctx.stage("setup electrostatics");
-        let blocks = blocks::store_multipole_blocks(ctx, &ops.blocks, p)?;
-        drop(ops);
 
         // 4. Sites and Shapes
         let atoms: Vec<shapes::Atom> = self
@@ -366,18 +358,14 @@ impl PeriodicSetup {
         };
 
         let q_max = electrostatics::max_wavenumber(ctx, &self.grid)?;
-        let shapes = shapes::Shapes::new_on(ranks, ctx, &sites, q_max)?;
+        let shapes = shapes::Shapes::<R>::new_on_in(ranks, ctx, &sites, q_max)?;
 
         // 5. Electrostatic fields
-        let kernel = electrostatics::kernel_of(ctx, &self.grid, self.pins.truncation)?;
-        let ion = electrostatics::ion_charge(ctx, &self.grid, &sites)?;
-        let hats = electrostatics::hats_samples(ctx, &self.grid, &shapes, &sites, self.precision)?;
+        let kernel = electrostatics::kernel_in::<R>(ctx, &self.grid, self.pins.truncation)?;
+        let ion = electrostatics::ion_charge_in::<R>(ctx, &self.grid, &sites)?;
+        let hats = R::stored(electrostatics::hats_in(ctx, &self.grid, &shapes, &sites)?);
         let hats = {
-            let elem_bytes = if self.precision == Precision::Float32 {
-                8
-            } else {
-                16
-            };
+            let elem_bytes = 2 * std::mem::size_of::<R>();
             if ctx.offloads(product(&[n_ch, self.grid.index.points(), elem_bytes])?) {
                 hats.into_archived(ctx)?
             } else {
@@ -385,7 +373,7 @@ impl PeriodicSetup {
             }
         };
         let couplings_stage = ctx.stage("setup couplings");
-        let couplings = electrostatics::couplings_of(
+        let couplings = electrostatics::couplings_in(
             ctx,
             &shapes,
             &sites,
@@ -421,13 +409,13 @@ impl PeriodicSetup {
         // A cluster in a box has no such shift: the truncated kernel is the open-space one, whose
         // potential is zero at infinity, so the levels are measured from the vacuum.
         let reference = if self.pins.truncation.is_some() {
-            0.0
+            R::ZERO
         } else {
-            fields::reference(&sites)
+            fields::reference_in::<R>(&sites)
         };
-        let ion_constant = ions::ion_constants(&sites)? - reference * charge;
-        let linear_vec = ions::linear(ctx, &sites, &self.potentials)?;
-        let mut linear = ctx.allocate::<Complex64>(linear_vec.len())?;
+        let ion_constant = ions::ion_constants_in::<R>(&sites)? - reference * R::constant(charge);
+        let linear_vec = ions::linear_in::<R>(ctx, &sites, &self.potentials)?;
+        let mut linear = ctx.allocate::<Complex<R>>(linear_vec.len())?;
         linear.as_mut_slice().copy_from_slice(&linear_vec);
 
         // 7. Density-independent fields
@@ -457,10 +445,10 @@ impl PeriodicSetup {
             .map(|(_, (&center, &species))| fields::Placed { species, center })
             .collect();
 
-        let core = fields::core(ctx, &self.grid, &species_tables, &placed_atoms, false)?;
+        let core = fields::core_in::<R>(ctx, &self.grid, &species_tables, &placed_atoms, false)?;
         let definition = mandacaru_models::functional(&self.functional)?;
         let core_tau = if definition.requires_tau {
-            Some(fields::core(
+            Some(fields::core_in::<R>(
                 ctx,
                 &self.grid,
                 &species_tables,
@@ -471,7 +459,8 @@ impl PeriodicSetup {
             None
         };
 
-        let initial = fields::initial_density(ctx, &self.grid, &species_tables, &placed_atoms)?;
+        let initial =
+            fields::initial_density_in::<R>(ctx, &self.grid, &species_tables, &placed_atoms)?;
         let charges: Vec<f64> = self
             .atoms_species
             .iter()
@@ -487,7 +476,7 @@ impl PeriodicSetup {
             .map(|(_, &m)| m)
             .collect();
         let magnetization = |moments: &[f64]| {
-            fields::initial_magnetization(
+            fields::initial_magnetization_in::<R>(
                 ctx,
                 &self.grid,
                 &species_tables,
@@ -499,7 +488,7 @@ impl PeriodicSetup {
         let initial_m = if self.spinor {
             // `m_x, m_y, m_z` as three blocks: each atom's moment along its own direction.
             let n = self.grid.index.points();
-            let mut vector = ctx.allocate::<f64>(product(&[3, n])?)?;
+            let mut vector = ctx.allocate::<R>(product(&[3, n])?)?;
             for axis in 0..3 {
                 let along: Vec<f64> = self
                     .moments
@@ -529,18 +518,18 @@ impl PeriodicSetup {
                 }
             })
             .collect();
-        let init_q_vec = fields::initial_charges(&sites, &comp_charges)?;
-        let mut initial_q = ctx.allocate::<Complex64>(init_q_vec.len())?;
+        let init_q_vec = fields::initial_charges_in::<R>(&sites, &comp_charges)?;
+        let mut initial_q = ctx.allocate::<Complex<R>>(init_q_vec.len())?;
         initial_q.as_mut_slice().copy_from_slice(&init_q_vec);
 
-        let kerker = fields::kerker(ctx, &self.grid)?;
-        let phase = fields::phase(ctx, &self.grid)?;
-        let xc_wave = mandacaru_math::reciprocal::symmetric_wavevectors(ctx, &self.grid)?;
+        let kerker = fields::kerker_in::<R>(ctx, &self.grid)?;
+        let phase = fields::phase_in::<R>(ctx, &self.grid)?;
+        let xc_wave = mandacaru_math::reciprocal::symmetric_wavevectors_in::<R>(ctx, &self.grid)?;
 
         // The core offset belongs to the dataset's own functional and
         // exchange convention, which may differ from the requested functional.
-        let mut constants = vec![None; self.datasets.len()];
-        let mut total_constant = 0.;
+        let mut constants: Vec<Option<R>> = vec![None; self.datasets.len()];
+        let mut total_constant = R::ZERO;
         for (i, &species) in self.atoms_species.iter().enumerate() {
             if self.is_ghost(i) {
                 continue;
@@ -551,7 +540,7 @@ impl PeriodicSetup {
                     let ds = &self.datasets[species];
                     let table = &species_tables[species];
                     let xc = if ds.xc.is_empty() { "lda" } else { &ds.xc };
-                    let c = fields::species_constant(
+                    let c = fields::species_constant_in::<R>(
                         ctx,
                         ds.one_center_energy,
                         table.radius,
@@ -572,13 +561,13 @@ impl PeriodicSetup {
         // 8. Symmetry
         let maps_stage = ctx.stage("setup symmetry maps");
         let qsym = if let Some(ref sym) = self.symmetry {
-            sym.qsym(ctx, &self.channels)?
+            sym.qsym_in::<R>(ctx, &self.channels)?
         } else {
-            let mut eye = ctx.allocate::<Complex64>(product(&[n_ch, n_ch])?)?;
+            let mut eye = ctx.allocate::<Complex<R>>(product(&[n_ch, n_ch])?)?;
             let slice = eye.as_mut_slice();
-            slice.fill(Complex64::new(0., 0.));
+            slice.fill(Complex::new(R::ZERO, R::ZERO));
             for i in 0..n_ch {
-                slice[i * n_ch + i] = Complex64::new(1., 0.);
+                slice[i * n_ch + i] = Complex::new(R::ONE, R::ZERO);
             }
             eye
         };
@@ -647,7 +636,7 @@ impl PeriodicSetup {
             ion_constant,
             constant: total_constant,
             reference,
-            electrons,
+            electrons: R::constant(electrons),
             spins: self.spins,
             spinor: self.spinor,
             time_reversal: self.time_reversal,
@@ -696,18 +685,66 @@ impl PeriodicSetup {
         Ok(cart)
     }
 
-    /// Compute k-point matrices at arbitrary fractional k-points (off-mesh band structures).
-    pub fn matrices_at(
+    /// The k-point blocks at `points` (Cartesian, fractional, weights) in the scalar `R`, and the
+    /// compensation multipole blocks of `p` projectors when asked. The operators are formed in the
+    /// scalar of the setup's precision (the dataset's tables rounded once, every product in it):
+    /// at float32 the whole route is float32; a float64 setup read as a float32 crystal forms
+    /// float64 blocks and rounds them once ([`KPoint::in_scalar`]).
+    fn points_and_blocks<R: PeriodicReal>(
         &self,
         ctx: &Context,
-        fractional_k: &[[f64; 3]],
-        weights: &[f64],
-    ) -> Result<Vec<KPoint>> {
-        let cart = self.cartesian_kpoints(fractional_k)?;
+        points: (&[[f64; 3]], &[[f64; 3]], &[f64]),
+        share: &Share,
+        blocks_of: Option<usize>,
+    ) -> Result<(Vec<KPoint<R>>, Option<mandacaru_math::Buffer<Complex<R>>>)> {
+        match (self.precision, R::PRECISION) {
+            (Precision::Float64, Precision::Float64) | (Precision::Float32, Precision::Float32) => {
+                let ops = self.operators_in::<R>()?;
+                let kpoints = self.kpoints_in::<R>(ctx, points, share, &ops)?;
+                let blocks = blocks_of
+                    .map(|p| blocks::store_multipole_blocks_in::<R>(ctx, &ops.blocks, p))
+                    .transpose()?;
+                Ok((kpoints, blocks))
+            }
+            (Precision::Float64, Precision::Float32) => {
+                let ops = self.operators_in::<f64>()?;
+                let kpoints = self
+                    .kpoints_in::<f64>(ctx, points, share, &ops)?
+                    .into_iter()
+                    .map(KPoint::in_scalar::<R>)
+                    .collect();
+                let blocks = blocks_of
+                    .map(|p| {
+                        let rounded: Vec<_> = ops
+                            .blocks
+                            .iter()
+                            .map(crate::gradient::matrix_at::<R>)
+                            .collect();
+                        blocks::store_multipole_blocks_in::<R>(ctx, &rounded, p)
+                    })
+                    .transpose()?;
+                Ok((kpoints, blocks))
+            }
+            (Precision::Float32, Precision::Float64) => Err(mandacaru_math::Error::Unsupported(
+                "the crystal of a float32 setup is a float32 crystal".into(),
+            )),
+        }
+    }
 
-        let ops = self.operators()?;
+    /// The k-point matrices of `points` formed in the scalar `S` of the setup's precision.
+    fn kpoints_in<S: PeriodicReal>(
+        &self,
+        ctx: &Context,
+        (cart, frac, weights): (&[[f64; 3]], &[[f64; 3]], &[f64]),
+        share: &Share,
+        ops: &Operators<S>,
+    ) -> Result<Vec<KPoint<S>>> {
+        if !self.has_orbitals() {
+            return (0..cart.len())
+                .map(|k| KPoint::elsewhere(ctx, self.precision, (cart[k], frac[k], weights[k])))
+                .collect();
+        }
         let dual = self.dual_projectors(ctx)?;
-
         let assembly = MatrixAssembly {
             grid: &self.grid,
             shells: &self.shells,
@@ -715,18 +752,35 @@ impl PeriodicSetup {
             potentials: &self.potentials,
             centers: &self.centers,
             lattice: &self.lattice,
-            kpoints_cart: &cart,
-            kpoints_frac: fractional_k,
+            kpoints_cart: cart,
+            kpoints_frac: frac,
             weights,
-            operators: &ops,
+            operators: ops,
             spin_orbit_couplings: self.spinor.then_some(&self.spin_orbit_couplings),
             spin_orbit_projectors: self.spinor.then_some(self.spin_orbit_projectors.as_slice()),
             sigma: self.sigma,
             precision: self.precision,
             dual_projectors: dual.as_deref(),
         };
+        S::kpoint_matrices(ctx, &assembly, share)
+    }
 
-        matrices::kpoint_matrices(ctx, &assembly)
+    /// Compute k-point matrices at arbitrary fractional k-points (off-mesh band structures).
+    pub fn matrices_at<R: PeriodicReal>(
+        &self,
+        ctx: &Context,
+        fractional_k: &[[f64; 3]],
+        weights: &[f64],
+    ) -> Result<Vec<KPoint<R>>> {
+        let cart = self.cartesian_kpoints(fractional_k)?;
+        Ok(self
+            .points_and_blocks::<R>(
+                ctx,
+                (&cart, fractional_k, weights),
+                &Share::whole(fractional_k.len()),
+                None,
+            )?
+            .0)
     }
 
     /// Strain the crystal cell with pinned discretizations held constant ([`Pins`]).

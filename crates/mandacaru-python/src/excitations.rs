@@ -1,7 +1,11 @@
 //! Linear-response excitations of a converged molecular reference: the request is copied in,
 //! Python is detached for the solve, and owned arrays come back. No numerics here;
 //! `mandacaru_molecular::excitations` computes every value (atomic units).
-use super::{array, error, molecular::PyMeanField, Array, PySpatialGrid};
+use super::{
+    array, error,
+    molecular::{Held, PyMeanField},
+    Array, PySpatialGrid,
+};
 use mandacaru_math::{units, Context};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{spectrum::line_spectrum as broaden, spectrum::LineShape};
@@ -467,16 +471,16 @@ pub fn molecular_excitations(
     };
     // A float32 molecule's reference (collinear or spinor) responds in float32, on the float32
     // integrals its SCF ran on: the operator, the kernel, the Davidson search and the moments.
-    let solved = match &mean_field.narrow {
-        Some((integrals, reference)) => {
+    let solved = match &mean_field.held {
+        Held::Float32(integrals, reference) => {
             let (integrals, reference) = (integrals.clone(), reference.clone());
             let inner = py
                 .detach(|| excitations::excitations(&integrals, &reference, &request))
                 .map_err(error)?;
             Solved::Float32(inner, integrals)
         }
-        None => {
-            let (integrals, reference) = (mean_field.integrals.clone(), mean_field.inner.clone());
+        Held::Float64(integrals, reference) => {
+            let (integrals, reference) = (integrals.clone(), reference.clone());
             let inner = py
                 .detach(|| excitations::excitations(&integrals, &reference, &request))
                 .map_err(error)?;
@@ -693,19 +697,17 @@ where
 pub(crate) fn excited_gradient<'py>(
     py: Python<'py>,
     excited: &Excited,
-    integrals: &MolecularIntegrals,
-    reference: &MeanField,
-    narrow: Option<&(Arc<MolecularIntegrals<f32>>, Arc<MeanField<f32>>)>,
+    held: &Held,
 ) -> PyResult<Bound<'py, PyDict>> {
-    match (&excited.picked, narrow) {
-        (Pick::Float64(picked, held), _) => {
-            gradient_of(py, excited, (picked, held), integrals, reference)
+    match (&excited.picked, held) {
+        (Pick::Float64(picked, cell), Held::Float64(integrals, reference)) => {
+            gradient_of(py, excited, (picked, cell), integrals, reference)
         }
-        (Pick::Float32(picked, held), Some((integrals, reference))) => {
-            gradient_of(py, excited, (picked, held), integrals, reference)
+        (Pick::Float32(picked, cell), Held::Float32(integrals, reference)) => {
+            gradient_of(py, excited, (picked, cell), integrals, reference)
         }
-        (Pick::Float32(..), None) => Err(error(mandacaru_math::Error::Invalid(
-            "a float32 excited state needs the float32 reference it was picked on".into(),
+        _ => Err(error(mandacaru_math::Error::Invalid(
+            "an excited state needs the reference, at its precision, that it was picked on".into(),
         ))),
     }
 }

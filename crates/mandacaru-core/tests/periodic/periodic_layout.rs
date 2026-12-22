@@ -441,7 +441,7 @@ fn a_gamma_hybrid_is_the_same_on_every_band_layout() {
 
 #[test]
 fn band_lanes_that_do_not_fit_in_the_budget_are_refused_with_the_largest_that_does() {
-    // The budget of a run with one band lane: 512 band lanes need at least 512 times the weighted
+    // The budget of a run with one band lane: 1024 band lanes need at least 1024 times the weighted
     // pairs of the target basis (8 functions x 1000 points x 16 bytes each), more than all of it.
     let probe = Context::new(Some(1), 1 << 30).unwrap();
     let options = Options {
@@ -454,21 +454,21 @@ fn band_lanes_that_do_not_fit_in_the_budget_are_refused_with_the_largest_that_do
         probe.memory_peak()
     };
     assert!(
-        512 * 8 * 1000 * 16 > needed,
+        1024 * 8 * 1000 * 16 > needed,
         "the probe peak {needed} is too large for the test"
     );
     let ctx = Context::new(Some(1), needed)
         .unwrap()
-        .with_layout(1, 512)
+        .with_layout(1, 1024)
         .unwrap();
     let c = gamma_hybrid(&ctx, "si_crystal.json");
     let error = c
         .solve(&options)
         .err()
-        .expect("512 band lanes in a budget sized for one");
+        .expect("1024 band lanes in a budget sized for one");
     assert!(matches!(error, Error::LayoutBudget(_)), "{error:?}");
     assert!(
-        error.to_string().contains("bands=512")
+        error.to_string().contains("bands=1024")
             && error.to_string().contains("the largest bands that fits is"),
         "{error}"
     );

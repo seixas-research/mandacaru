@@ -13,7 +13,6 @@ use super::{
     scf::{MeanField, ScfOptions},
 };
 use mandacaru_math::smearing::Smearing;
-use mandacaru_math::C64;
 use mandacaru_math::{raised_tolerance, Result};
 use mandacaru_models::{
     hubbard::Form, hubbard_response as model_hr, hubbard_response::sum_over_states,
@@ -89,10 +88,10 @@ fn build_shift_matrices<R: MolecularReal>(
     spinor: bool,
     channels: usize,
     axes: &[[f64; 3]],
-    shifts: &[f64],
+    shifts: &[R],
 ) -> Vec<Matrix<R>> {
-    // The shifts and axes are float64 inputs of the finite difference, rounded once.
-    let c = |re: f64, im: f64| Complex::new(R::constant(re), R::constant(im));
+    // The shifts are the finite-difference steps in `R`; the axes are geometry, rounded once.
+    let c = |re: R, im: R| Complex::new(re, im);
     if spinor {
         let mut op = Matrix::<R>::zeros(2 * m, 2 * m);
         for (i, shell) in hub.shells.iter().enumerate() {
@@ -103,16 +102,17 @@ fn build_shift_matrices<R: MolecularReal>(
                 block += &proj * s;
             };
             if channels == 1 {
-                let a = c(shifts[i], 0.);
+                let a = c(shifts[i], R::ZERO);
                 add_block(&mut op, 0, 0, a);
                 add_block(&mut op, m, m, a);
             } else {
                 let (ap, am) = (shifts[2 * i], shifts[2 * i + 1]);
-                let avg = 0.5 * (ap + am);
-                let diff = 0.5 * (ap - am);
-                let [mx, my, mz] = axes[i];
-                add_block(&mut op, 0, 0, c(avg + diff * mz, 0.));
-                add_block(&mut op, m, m, c(avg - diff * mz, 0.));
+                let half = R::constant(0.5);
+                let avg = half * (ap + am);
+                let diff = half * (ap - am);
+                let [mx, my, mz] = axes[i].map(R::constant);
+                add_block(&mut op, 0, 0, c(avg + diff * mz, R::ZERO));
+                add_block(&mut op, m, m, c(avg - diff * mz, R::ZERO));
                 add_block(&mut op, 0, m, c(diff * mx, -diff * my));
                 add_block(&mut op, m, 0, c(diff * mx, diff * my));
             }
@@ -125,8 +125,8 @@ fn build_shift_matrices<R: MolecularReal>(
         let proj = &q * q.transpose();
         for s in 0..channels {
             let alpha = shifts[i * channels + s];
-            if alpha != 0. {
-                ops[s] += &proj * c(alpha, 0.);
+            if alpha != R::ZERO {
+                ops[s] += &proj * c(alpha, R::ZERO);
             }
         }
     }
@@ -141,7 +141,7 @@ fn extract_shell_occupations<R: MolecularReal>(
     channels: usize,
     degen: f64,
     axes: &[[f64; 3]],
-) -> Vec<f64> {
+) -> Vec<R> {
     let mut out = Vec::with_capacity(hub.shells.len() * channels);
     if spinor {
         let dm = &d[0];
@@ -150,7 +150,7 @@ fn extract_shell_occupations<R: MolecularReal>(
             let uu = (&q.transpose() * dm.view((0, 0), (m, m)) * &q).trace().re;
             let dd = (&q.transpose() * dm.view((m, m), (m, m)) * &q).trace().re;
             if channels == 1 {
-                out.push((uu + dd).report());
+                out.push(uu + dd);
             } else {
                 let ud = (&q.transpose() * dm.view((0, m), (m, m)) * &q).trace();
                 let du = (&q.transpose() * dm.view((m, 0), (m, m)) * &q).trace();
@@ -161,8 +161,8 @@ fn extract_shell_occupations<R: MolecularReal>(
                 let [hx, hy, hz] = axes[i].map(R::constant);
                 let m_proj = hx * mx + hy * my + hz * mz;
                 let half = R::constant(0.5);
-                out.push((half * (n_tot + m_proj)).report());
-                out.push((half * (n_tot - m_proj)).report());
+                out.push(half * (n_tot + m_proj));
+                out.push(half * (n_tot - m_proj));
             }
         }
         return out;
@@ -170,7 +170,7 @@ fn extract_shell_occupations<R: MolecularReal>(
     for shell in &hub.shells {
         let q = projector::<R>(&shell.q);
         for ds in d.iter().take(channels) {
-            out.push((R::constant(degen) * (&q.transpose() * ds * &q).trace().re).report());
+            out.push(R::constant(degen) * (&q.transpose() * ds * &q).trace().re);
         }
     }
     out
@@ -199,13 +199,9 @@ impl<'a, R: MolecularReal> MolecularProbe<'a, R> {
         ground_state: &'a MeanField<R>,
         functional: &'a str,
     ) -> Result<Self> {
-        let hub = integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| c.hubbard.as_ref())
-            .ok_or_else(|| {
-                invalid("molecular hubbard_response requires a molecule with hubbard_u shells")
-            })?;
+        let hub = integrals.hubbard().ok_or_else(|| {
+            invalid("molecular hubbard_response requires a molecule with hubbard_u shells")
+        })?;
         if !ground_state.converged {
             return Err(invalid(
                 "molecular hubbard_response requires a converged SCF reference",
@@ -254,25 +250,19 @@ impl<'a, R: MolecularReal> MolecularProbe<'a, R> {
     }
 }
 
-impl<'a, R: MolecularReal> Probe for MolecularProbe<'a, R> {
+impl<'a, R: MolecularReal> Probe<R> for MolecularProbe<'a, R> {
     fn shells(&self) -> usize {
-        self.integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| c.hubbard.as_ref())
-            .map_or(0, |h| h.shells.len())
+        self.integrals.hubbard().map_or(0, |h| h.shells.len())
     }
 
     fn channels(&self) -> usize {
         self.channels
     }
 
-    fn frozen(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn frozen(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         let hub = self
             .integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| c.hubbard.as_ref())
+            .hubbard()
             .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
         let s_ops =
@@ -301,12 +291,10 @@ impl<'a, R: MolecularReal> Probe for MolecularProbe<'a, R> {
         ))
     }
 
-    fn scf(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn scf(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         let hub = self
             .integrals
-            .corrections
-            .as_ref()
-            .and_then(|c| c.hubbard.as_ref())
+            .hubbard()
             .ok_or_else(|| invalid("Hubbard response requires Hubbard corrections"))?;
         let m = self.integrals.m();
         let s_ops =
@@ -418,26 +406,24 @@ impl ResponseResult {
     }
 }
 
-/// The elements of a shell's matrix over the states, row-major, as reported complex numbers.
-fn reported_elements<R: MolecularReal>(matrix: &Matrix<R>, n_orb: usize) -> Vec<C64> {
+/// The elements of a shell's matrix over the states, row-major.
+fn shell_elements<R: MolecularReal>(matrix: &Matrix<R>, n_orb: usize) -> Vec<Complex<R>> {
     (0..n_orb)
         .flat_map(|r| (0..n_orb).map(move |s| (r, s)))
-        .map(|(r, s)| C64::new(matrix[(r, s)].re.report(), matrix[(r, s)].im.report()))
+        .map(|(r, s)| matrix[(r, s)])
         .collect()
 }
 
 /// Analytic non-interacting response $\chi^0$ via sum-over-states (`StateBlock`) on a molecule:
 /// the shell matrices over the states are formed at `R` from the state's orbitals, and the
-/// states, levels and occupations enter the sum over states as float64 reports.
+/// states, levels and occupations enter the sum over states in the same scalar.
 pub fn sum_over_states_chi0<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     ground_state: &MeanField<R>,
     width: f64,
-) -> Result<DMatrix<f64>> {
+) -> Result<DMatrix<R>> {
     let hub = integrals
-        .corrections
-        .as_ref()
-        .and_then(|c| c.hubbard.as_ref())
+        .hubbard()
         .ok_or_else(|| invalid("sum_over_states_chi0 requires a molecule with hubbard_u shells"))?;
     if let Some(name) = ground_state.functional.as_deref() {
         integrals.require_hubbard_scope(name, mandacaru_models::hubbard_request::Use::Response)?;
@@ -445,33 +431,34 @@ pub fn sum_over_states_chi0<R: MolecularReal>(
     let m = integrals.m();
     let (spinor, channels, degen, axes) = response_layout(hub, ground_state, m);
     let shells = hub.shells.len();
-    let mu_fermi = |levels: &[f64], occ: &[f64]| -> f64 {
-        let mut pairs: Vec<(f64, f64)> = levels.iter().copied().zip(occ.iter().copied()).collect();
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some(pos) = pairs.iter().position(|(_, f)| *f < 0.5) {
+    let width = R::constant(width);
+    let (half, ten) = (R::constant(0.5), R::constant(10.));
+    let mu_fermi = |levels: &[R], occ: &[R]| -> R {
+        let mut pairs: Vec<(R, R)> = levels.iter().copied().zip(occ.iter().copied()).collect();
+        pairs.sort_by(|a, b| a.0.total_order(b.0));
+        if let Some(pos) = pairs.iter().position(|(_, f)| *f < half) {
             if pos > 0 {
-                0.5 * (pairs[pos - 1].0 + pairs[pos].0)
+                half * (pairs[pos - 1].0 + pairs[pos].0)
             } else {
-                pairs[0].0 - 10.0 * width
+                pairs[0].0 - ten * width
             }
         } else {
-            pairs.last().map_or(0.0, |(e, _)| e + 10.0 * width)
+            pairs.last().map_or(R::ZERO, |(e, _)| *e + ten * width)
         }
     };
 
-    let report_all = |values: &[R]| -> Vec<f64> { values.iter().map(|v| v.report()).collect() };
     let c64 = |re: f64, im: f64| Complex::new(R::constant(re), R::constant(im));
     if ground_state.densities.len() == 1 {
         let c = &ground_state.coefficients[0];
-        let levels = report_all(&ground_state.energies[0]);
+        let levels = ground_state.energies[0].clone();
         let levels = &levels;
         let n_orb = levels.len();
-        let occ = report_all(&ground_state.occupations[0]);
+        let occ = ground_state.occupations[0].clone();
         let occ = &occ;
         let mu = mu_fermi(levels, occ);
-        let slopes: Vec<f64> = levels
+        let slopes: Vec<R> = levels
             .iter()
-            .map(|e| Smearing::FermiDirac.slope((e - mu) / width) / width)
+            .map(|e| Smearing::FermiDirac.slope((*e - mu) / width) / width)
             .collect();
         let mut matrices = Vec::with_capacity(shells * channels);
         for (i, shell) in hub.shells.iter().enumerate() {
@@ -479,7 +466,7 @@ pub fn sum_over_states_chi0<R: MolecularReal>(
             if !spinor {
                 let a = c.adjoint() * &q;
                 let mat = &a * a.adjoint();
-                matrices.push(reported_elements(&mat, n_orb));
+                matrices.push(shell_elements(&mat, n_orb));
             } else {
                 let u_a = c.rows(0, m).adjoint() * &q;
                 let d_a = c.rows(m, m).adjoint() * &q;
@@ -487,7 +474,7 @@ pub fn sum_over_states_chi0<R: MolecularReal>(
                 let dd = &d_a * d_a.adjoint();
                 if channels == 1 {
                     let mat = &uu + &dd;
-                    matrices.push(reported_elements(&mat, n_orb));
+                    matrices.push(shell_elements(&mat, n_orb));
                 } else {
                     let ud = &u_a * d_a.adjoint();
                     let du = &d_a * u_a.adjoint();
@@ -498,14 +485,14 @@ pub fn sum_over_states_chi0<R: MolecularReal>(
                             + (&uu - &dd) * c64(0.5 * sgn * mz, 0.0)
                             + &ud * c64(0.5 * sgn * mx, -0.5 * sgn * my)
                             + &du * c64(0.5 * sgn * mx, 0.5 * sgn * my);
-                        matrices.push(reported_elements(&mat, n_orb));
+                        matrices.push(shell_elements(&mat, n_orb));
                     }
                 }
             }
         }
-        let slices: Vec<&[C64]> = matrices.iter().map(Vec::as_slice).collect();
+        let slices: Vec<&[Complex<R>]> = matrices.iter().map(Vec::as_slice).collect();
         let blocks = [StateBlock {
-            weight: 1.0,
+            weight: R::ONE,
             levels,
             occupations: occ,
             slopes: &slopes,
@@ -519,29 +506,29 @@ pub fn sum_over_states_chi0<R: MolecularReal>(
     // placed on the block-diagonal channels in `2*shells x 2*shells`? Wait: in Probe each spin N_s is
     // held fixed separately, so each spin solves its own chemical potential -> chi0_spin is diagonal in
     // spin, identically matching two independent single-spin sum-over-states calls!).
-    let mut chi0 = DMatrix::zeros(shells * 2, shells * 2);
+    let mut chi0 = DMatrix::<R>::zeros(shells * 2, shells * 2);
     for spin in 0..2 {
         let c = &ground_state.coefficients[spin];
-        let levels = report_all(&ground_state.energies[spin]);
+        let levels = ground_state.energies[spin].clone();
         let levels = &levels;
         let n_orb = levels.len();
-        let occ = report_all(&ground_state.occupations[spin]);
+        let occ = ground_state.occupations[spin].clone();
         let occ = &occ;
         let mu = mu_fermi(levels, occ);
-        let slopes: Vec<f64> = levels
+        let slopes: Vec<R> = levels
             .iter()
-            .map(|e| Smearing::FermiDirac.slope((e - mu) / width) / width)
+            .map(|e| Smearing::FermiDirac.slope((*e - mu) / width) / width)
             .collect();
         let mut matrices = Vec::with_capacity(shells);
         for shell in &hub.shells {
             let q = projector::<R>(&shell.q);
             let a = c.adjoint() * &q;
             let mat = &a * a.adjoint();
-            matrices.push(reported_elements(&mat, n_orb));
+            matrices.push(shell_elements(&mat, n_orb));
         }
-        let slices: Vec<&[C64]> = matrices.iter().map(Vec::as_slice).collect();
+        let slices: Vec<&[Complex<R>]> = matrices.iter().map(Vec::as_slice).collect();
         let blocks = [StateBlock {
-            weight: 1.0,
+            weight: R::ONE,
             levels,
             occupations: occ,
             slopes: &slopes,
@@ -565,12 +552,12 @@ pub fn hubbard_response<R: MolecularReal>(
     functional: &str,
     alphas: &[f64],
 ) -> Result<ResponseResult> {
-    let options = default_options(alphas)?;
+    let options = default_options::<R>(alphas)?;
     hubbard_response_with_options(integrals, ground_state, functional, &options)
 }
 
 /// The fit of a list of shifts: a central difference of one, Richardson over several.
-fn default_options(alphas: &[f64]) -> Result<Options> {
+fn default_options<R: MolecularReal>(alphas: &[f64]) -> Result<Options> {
     if alphas.is_empty() {
         return Err(invalid("alphas cannot be empty"));
     }
@@ -579,7 +566,13 @@ fn default_options(alphas: &[f64]) -> Result<Options> {
     } else {
         Fit::Central
     };
-    Options::new(alphas, fit)
+    let mut options = Options::new(alphas, fit)?;
+    // The occupation quotients of a float32 cycle carry its rounding noise divided by the shift:
+    // the asymmetry gate is set per type (a float32 response is solved, never refused).
+    if std::mem::size_of::<R>() == 4 {
+        options.asymmetry_limit = 1e-2;
+    }
+    Ok(options)
 }
 
 /// Evaluates molecular linear-response Hubbard `U` parameters with custom response options. A
@@ -611,7 +604,7 @@ pub fn hubbard_response_analytic<R: MolecularReal>(
     functional: &str,
     alphas: &[f64],
 ) -> Result<ResponseResult> {
-    let options = default_options(alphas)?;
+    let options = default_options::<R>(alphas)?;
     analytic_with_options(integrals, ground_state, functional, &options)
 }
 
@@ -639,7 +632,7 @@ fn analytic_with_options<R: MolecularReal>(
 /// The result of a measured response: the kernels and the symbols of the shells.
 fn finish<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
-    response: Response,
+    response: Response<R>,
     options: &Options,
 ) -> Result<ResponseResult> {
     let u_charge = if response.channels == 1 {
@@ -653,19 +646,20 @@ fn finish<R: MolecularReal>(
         None
     };
     let symbols = integrals
-        .corrections
-        .as_ref()
-        .and_then(|c| c.hubbard.as_ref())
+        .hubbard()
         .map(|h| h.shells.iter().map(|s| s.symbol.clone()).collect())
         .unwrap_or_default();
+    // The report boundary: the kernel ran in the scalar of the reference; each number is an exact
+    // `R` value, widened once into the `f64` the result (Python floats, Hubbard parameters) holds.
+    let wide = |m: &DMatrix<R>| m.map(|x| x.report());
     Ok(ResponseResult {
-        u_matrix: response.u.clone(),
-        u_charge,
-        chi0: response.chi0.clone(),
-        chi: response.chi.clone(),
+        u_matrix: wide(&response.u),
+        u_charge: wide(&u_charge),
+        chi0: wide(&response.chi0),
+        chi: wide(&response.chi),
         alphas: options.alphas.clone(),
-        j_response,
+        j_response: j_response.map(|j| j.into_iter().map(|x| x.report()).collect()),
         symbols,
-        response,
+        response: response.reported(),
     })
 }

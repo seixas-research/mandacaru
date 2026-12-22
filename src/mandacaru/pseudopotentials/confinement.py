@@ -72,19 +72,19 @@ from .native_context import context as _context
 
 #: Amplitude ``A`` (Hartree) of the confining potential, its inner radius as a fraction of
 #: ``r_c`` (below it the atom is untouched), the ``energy_shift`` (eV) a pseudopotential basis
-#: uses when the basis dict does not say (``"energy_shift": None`` restores the unconfined
-#: free-atom orbital) and the smallest one accepted: one definition each, in Rust.
-CONFINEMENT_AMPLITUDE = _native.CONFINEMENT_AMPLITUDE
-CONFINEMENT_INNER_FRACTION = _native.CONFINEMENT_INNER_FRACTION
+#: uses when the basis dict does not say (``None`` restores the unconfined free-atom orbital),
+#: the zetas of each semicore state and the smallest ``energy_shift`` accepted: one definition each, in Rust.
+CONFINEMENT_AMPLITUDE, CONFINEMENT_INNER_FRACTION = _native.CONFINEMENT_AMPLITUDE, _native.CONFINEMENT_INNER_FRACTION
 DEFAULT_ENERGY_SHIFT = _native.DEFAULT_ENERGY_SHIFT
+DEFAULT_SEMICORE_ZETAS = _native.DEFAULT_SEMICORE_ZETAS
 MIN_ENERGY_SHIFT = _native.MIN_ENERGY_SHIFT
 
 #: The basis options this module provides to PAW-LCAO and UPAW-LCAO, whose
 #: datasets define ``channel_operator_on``, and their defaults (the polarization shell is derived from the
 #: confinement, :func:`resolve_polarization_method`, so it has none of its own).
 CONFINEMENT_OPTIONS = ("energy_shift", "confinement_potential",
-                       "polarization_method")
-CONFINEMENT_DEFAULT_OPTIONS = {"energy_shift": DEFAULT_ENERGY_SHIFT}
+                       "polarization_method", "polarization_channel", "polarization_character", "semicore_zetas")
+CONFINEMENT_DEFAULT_OPTIONS = {"energy_shift": DEFAULT_ENERGY_SHIFT, "semicore_zetas": DEFAULT_SEMICORE_ZETAS}
 
 #: Which polarization shell a pseudopotential basis builds
 #: (``polarization_method=``).
@@ -93,7 +93,11 @@ CONFINEMENT_DEFAULT_OPTIONS = {"energy_shift": DEFAULT_ENERGY_SHIFT}
 #: cutoff from the confined orbital.  ``"orbital"``: :math:`r^k R_{outer}(r)`,
 #: split off the outermost channel -- Mandacaru's original, and what an
 #: unconfined element falls back to when the option is left unwritten.
-POLARIZATION_KINDS = ("gaussian", "orbital")
+#: ``"gaussian_and_orbital"``: the Gaussian shells plus one more zeta of the same
+#: ``l``, :math:`r R_{outer}(r)` of the channel below, which restores the range a
+#: tight Gaussian lacks on a diffuse atom (it needs a confined orbital, like the
+#: Gaussian).
+POLARIZATION_KINDS = ("gaussian", "orbital", "gaussian_and_orbital")
 
 
 # --------------------------------------------------------------------------- #
@@ -157,7 +161,8 @@ def resolve_polarization_method(kind, energy_shift, symbol=None) -> str:
 
     Written explicitly, it is what was written.  Left unwritten, it is
     ``"gaussian"`` where the orbital is confined and ``"orbital"`` where it is
-    not -- for ``symbol`` when one is given, else for the basis as a whole
+    not (the orbital shell then sits on the first empty channel, the one the
+    Gaussian shell uses) -- for ``symbol`` when one is given, else for the basis as a whole
     (Gaussian as soon as any element is confined).
     """
     kind = validate_polarization_method(kind)

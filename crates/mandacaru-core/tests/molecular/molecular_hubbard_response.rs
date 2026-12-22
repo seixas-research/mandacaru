@@ -22,11 +22,7 @@ fn cuh_with_hubbard(library: &str) -> (Context, MolecularIntegrals) {
     let h_sp = dataset::species(&ctx, &mut arrays, &h_ds);
     let shells = analytic_shells(&[0, 1, 2]);
     let spec_str = json!({"Cu": {"l": "d", "U": 0.0}}).to_string();
-    let extra = if library.ends_with("-fr") {
-        vec![("hubbard", json!(spec_str)), ("spin_orbit", json!(true))]
-    } else {
-        vec![("hubbard", json!(spec_str))]
-    };
+    let extra = vec![("hubbard", json!(spec_str))];
     let integrals = molecule_with(
         &ctx,
         &[29, 1],

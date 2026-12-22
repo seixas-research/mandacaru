@@ -189,8 +189,8 @@ fn the_dual_projectors_give_another_projection_than_the_raw_ones() {
     let raw = projector_list(&ctx, &ds, &cell.centers, true);
     let dual = projector_list(&ctx, &ds, &cell.centers, false);
     let ks = probe().kpoints;
-    let c = projections(&ctx, &basis.shells, &cell.lattice, &ks[..1], &raw).unwrap();
-    let other = projections(&ctx, &basis.shells, &cell.lattice, &ks[..1], &dual).unwrap();
+    let c = projections::<f64>(&ctx, &basis.shells, &cell.lattice, &ks[..1], &raw).unwrap();
+    let other = projections::<f64>(&ctx, &basis.shells, &cell.lattice, &ks[..1], &dual).unwrap();
     assert_eq!(c.as_slice().len(), basis.shells.functions() * raw.len());
     assert!(relative(other.as_slice(), c.as_slice()) > 1e-3);
 }
@@ -215,7 +215,8 @@ fn the_projections_are_bitwise_the_same_on_every_thread_count() {
         let projectors = projector_list(&ctx, &ds, &cell.centers, true);
         let kpoints = probe().kpoints;
         let before = ctx.memory_used();
-        let c = projections(&ctx, &basis.shells, &cell.lattice, &kpoints, &projectors).unwrap();
+        let c =
+            projections::<f64>(&ctx, &basis.shells, &cell.lattice, &kpoints, &projectors).unwrap();
         let bits: Vec<(u64, u64)> = c
             .as_slice()
             .iter()
@@ -260,15 +261,15 @@ fn bad_projections_raise_and_a_small_budget_is_released() {
     let basis = minimal_basis(&ctx, &ds, &cell.centers, cell.filter_wavevector);
     let mut raw = projector_list(&ctx, &ds, &cell.centers, true);
     let k = [[0.1, 0.2, 0.3]];
-    assert!(projections(&ctx, &basis.shells, &cell.lattice, &[], &raw).is_err());
+    assert!(projections::<f64>(&ctx, &basis.shells, &cell.lattice, &[], &raw).is_err());
     raw[3].r_cut = f64::NAN;
     assert!(matches!(
-        projections(&ctx, &basis.shells, &cell.lattice, &k, &raw),
+        projections::<f64>(&ctx, &basis.shells, &cell.lattice, &k, &raw),
         Err(Error::Invalid(_))
     ));
     raw[3].r_cut = raw[2].r_cut;
     let small = mandacaru_math::Context::new(Some(1), 1 << 20).unwrap();
-    let result = projections(&small, &basis.shells, &cell.lattice, &k, &raw);
+    let result = projections::<f64>(&small, &basis.shells, &cell.lattice, &k, &raw);
     assert!(matches!(result, Err(Error::Budget { .. })), "{result:?}");
     assert_eq!(small.memory_used(), 0);
 }
@@ -352,7 +353,7 @@ fn the_weighted_gram_of_the_short_range_potential_is_the_same_with_the_set_as_it
     }
     // A weight per point is required.
     let sphere = Sphere::projector(&ctx, &skew(), [0.; 3], 1.).unwrap();
-    assert!(weighted_gram(
+    assert!(weighted_gram::<f64>(
         &ctx,
         &basis.shells,
         None,

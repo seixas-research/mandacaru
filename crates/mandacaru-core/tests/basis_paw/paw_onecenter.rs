@@ -1139,7 +1139,7 @@ fn the_two_one_center_tensor_paths_agree_across_bare_and_screened_terms() {
     let oc_bare = one_center_tensor(&ctx, &sphere, Basis::Dual, &oc_projectors, 0.0)
         .unwrap()
         .exchange_symmetrized();
-    let pt_bare = pair_tensor(&Tables::new(&view, &pt_projectors).unwrap(), None).unwrap();
+    let pt_bare = pair_tensor(&Tables::<f64>::new(&view, &pt_projectors).unwrap(), None).unwrap();
     let mut max_bare_diff = 0.0f64;
     for ab in 0..n * n {
         for cd in 0..n * n {

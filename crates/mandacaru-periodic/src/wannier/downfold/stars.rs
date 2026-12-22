@@ -23,20 +23,24 @@
 //! without operations, a spinor, hybrid or magnetic-flip crystal is declined by name there.
 use super::coulomb::Cell;
 use crate::{
-    bloch_mesh::{degenerate_sets, SEPARATION},
+    bloch_mesh::{degenerate_sets, separation},
+    real::PeriodicReal,
     spectrum,
     unfold::{integer_action, Image, Reduction},
     Crystal,
 };
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{running_sum, Error, Real, Result};
 use nalgebra::Matrix3;
 use std::{cell::Cell as Counter, collections::HashMap, ops::Range};
 
 /// The weights of a degenerate set agree to this between star members, and inside the set. It is
-/// the resolution the rest of the code gives a degenerate set ([`SEPARATION`], Hartree: states
-/// closer than that are one set), taken for the weights, which follow the states and are no better
-/// resolved than their energies are.
-pub(crate) const WEIGHT_TOLERANCE: f64 = SEPARATION;
+/// the resolution the rest of the code gives a degenerate set ([`separation`], Hartree: states
+/// closer than that are one set, `1e-6` at float64, raised at float32 to what its levels
+/// resolve), taken for the weights, which follow the states and are no better resolved than their
+/// energies are.
+fn weight_tolerance<R: Real>() -> R {
+    separation::<R>()
+}
 /// A translation within this of a lattice vector is none.
 const TRANSLATION_TOLERANCE: f64 = 1e-8;
 
@@ -93,20 +97,21 @@ fn cell_index(n: [i64; 3], size: [usize; 3]) -> usize {
 
 /// The mean weight of each degenerate set of a point and the largest spread of the weights
 /// inside a set.
-fn by_set(levels: &[f64], weights: &[f64]) -> (Vec<Range<usize>>, Vec<f64>, f64) {
+fn by_set<R: Real>(levels: &[R], weights: &[R]) -> (Vec<Range<usize>>, Vec<R>, R) {
     let runs = degenerate_sets(levels);
-    let mut spread = 0f64;
+    let mut spread = R::ZERO;
     let means = runs
         .iter()
         .map(|run| {
             let set = &weights[run.clone()];
-            let (low, high) = set
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), w| {
-                    (l.min(*w), h.max(*w))
-                });
-            spread = spread.max(high - low);
-            set.iter().sum::<f64>() / set.len() as f64
+            let (low, high) = set.iter().fold(
+                (R::constant(f64::INFINITY), R::constant(f64::NEG_INFINITY)),
+                |(l, h), w| (if *w < l { *w } else { l }, if *w > h { *w } else { h }),
+            );
+            if high - low > spread {
+                spread = high - low;
+            }
+            running_sum(set.iter().copied()) / R::constant(set.len() as f64)
         })
         .collect();
     (runs, means, spread)
@@ -116,19 +121,19 @@ fn by_set(levels: &[f64], weights: &[f64]) -> (Vec<Range<usize>>, Vec<f64>, f64)
 /// mesh cell, and the levels `energies[channel][cell]` of those states that group them into
 /// degenerate sets.
 #[derive(Clone, Copy)]
-pub(crate) struct Constrained<'a> {
-    pub weights: &'a [Vec<Vec<f64>>],
-    pub energies: &'a [Vec<&'a [f64]>],
+pub(crate) struct Constrained<'a, R: Real = f64> {
+    pub weights: &'a [Vec<Vec<R>>],
+    pub energies: &'a [Vec<&'a [R]>],
 }
 
-impl Constrained<'_> {
+impl<R: Real> Constrained<'_, R> {
     /// The largest mismatch between each mesh cell and the cell the operation `rotation` (with
     /// `sign`, `-1` for an anti-unitary one) carries it to: the spread of the weights inside a
     /// set (a closed subspace weighs every state of a set alike), the difference of the set means
     /// of the two cells, and 1 where the two cells group their bands differently.
-    fn mismatch(&self, size: [usize; 3], rotation: &[[i64; 3]; 3], sign: i64) -> f64 {
+    fn mismatch(&self, size: [usize; 3], rotation: &[[i64; 3]; 3], sign: i64) -> R {
         let cells = size[0] * size[1] * size[2];
-        let mut worst = 0f64;
+        let mut worst = R::ZERO;
         for t in 0..cells {
             let n = [
                 (t / (size[1] * size[2])) as i64,
@@ -142,13 +147,20 @@ impl Constrained<'_> {
             for (channel, levels) in self.weights.iter().zip(self.energies) {
                 let (runs, means, spread) = by_set(levels[t], &channel[t]);
                 let (image_runs, image_means, _) = by_set(levels[moved], &channel[moved]);
-                worst = worst.max(spread);
+                if spread > worst {
+                    worst = spread;
+                }
                 if runs != image_runs {
-                    worst = worst.max(1.);
+                    if R::ONE > worst {
+                        worst = R::ONE;
+                    }
                     continue;
                 }
                 for (a, b) in means.iter().zip(&image_means) {
-                    worst = worst.max((a - b).abs());
+                    let gap = (*a - *b).mag();
+                    if gap > worst {
+                        worst = gap;
+                    }
                 }
             }
         }
@@ -158,22 +170,26 @@ impl Constrained<'_> {
 
 /// Whether the constrained weights are even under `k -> -k`, which pairs the screening at `q`
 /// with the one at `-q`: the one rule of the time-reversal pairing, here and in the stars.
-pub(crate) fn even_under_inversion(constrained: Constrained<'_>, size: [usize; 3]) -> bool {
+pub(crate) fn even_under_inversion<R: Real>(
+    constrained: Constrained<'_, R>,
+    size: [usize; 3],
+) -> bool {
     integer_action(&-Matrix3::<f64>::identity(), size)
-        .is_some_and(|r| constrained.mismatch(size, &r, 1) < WEIGHT_TOLERANCE)
+        .is_some_and(|r| constrained.mismatch(size, &r, 1) < weight_tolerance::<R>())
 }
 
 /// The stars of the screening's mesh vectors under the operations of `crystal` that leave the
 /// constrained weights alone.
-pub(crate) fn find(
-    crystal: &Crystal,
+pub(crate) fn find<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     cell: &Cell,
-    constrained: Constrained<'_>,
+    constrained: Constrained<'_, R>,
 ) -> Result<ScreeningPlan> {
     let size = cell.size;
     let cells = cell.cells;
     let uneven = Counter::new(0usize);
-    let worst = Counter::new(0f64);
+    let worst = Counter::new(R::ZERO);
+    let tolerance = weight_tolerance::<R>();
     let translated = Counter::new(0usize);
     let unmapped = Counter::new(0usize);
     let admits = |action: &Matrix3<f64>, anti: bool, translation: [f64; 3]| {
@@ -189,11 +205,13 @@ pub(crate) fn find(
             return false;
         };
         let mismatch = constrained.mismatch(size, &rotation, if anti { -1 } else { 1 });
-        if mismatch >= WEIGHT_TOLERANCE {
+        if mismatch >= tolerance {
             uneven.set(uneven.get() + 1);
-            worst.set(worst.get().max(mismatch));
+            if mismatch > worst.get() {
+                worst.set(mismatch);
+            }
         }
-        mismatch < WEIGHT_TOLERANCE
+        mismatch < tolerance
     };
     // Time reversal joins the group as it does in every star of a scalar crystal (a spinor crystal
     // is declined below), where the weights are even under `k -> -k`.
@@ -272,9 +290,10 @@ pub(crate) fn find(
         if uneven.get() > 0 {
             why.push_str(&format!(
                 "; {} operations leave the constrained weights uneven (largest mismatch {:.1e}, \
-                 gate {WEIGHT_TOLERANCE:.0e})",
+                 gate {:.0e})",
                 uneven.get(),
-                worst.get()
+                worst.get().report(),
+                tolerance.report()
             ));
         }
         if unmapped.get() > 0 {

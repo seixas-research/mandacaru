@@ -87,14 +87,16 @@ pub fn angular_rule_in<R: Real>(polar: usize, azimuthal: usize) -> Result<Vec<([
         })
         .collect())
 }
-fn linear(x: &[f64], y: &[f64], at: f64) -> f64 {
-    let i = x.partition_point(|v| *v <= at);
+/// The table `y` on the knots `x` (the record's numbers, each rounded once to `R`) at `at`.
+fn linear<R: Real>(x: &[f64], y: &[f64], at: R) -> R {
+    let (knot, value) = (|k: usize| R::constant(x[k]), |k: usize| R::constant(y[k]));
+    let i = x.partition_point(|v| R::constant(*v) <= at);
     if i == 0 {
-        y[0]
+        value(0)
     } else if i == x.len() {
-        y[x.len() - 1]
+        value(x.len() - 1)
     } else {
-        y[i - 1] + (y[i] - y[i - 1]) * (at - x[i - 1]) / (x[i] - x[i - 1])
+        value(i - 1) + (value(i) - value(i - 1)) * (at - knot(i - 1)) / (knot(i) - knot(i - 1))
     }
 }
 pub fn coulomb<R: mandacaru_math::Real>(r: &[R], a: &[R], b: &[R], l: usize) -> R {
@@ -110,26 +112,28 @@ pub const POINTS: usize = 600;
 /// The radial pair tables of a species, shared by the bare and the screened
 /// one-center tensors: the Gaunt blocks of every multipole, the all-electron
 /// pair densities and the smooth ones compensated, per level.
-pub struct Tables {
+pub struct Tables<R: Real = f64> {
     pub p: usize,
     pub lmax: usize,
-    pub gaunts: Vec<(usize, i32, DMatrix<f64>)>,
-    pub r: Vec<f64>,
-    pub ae_pair: Vec<Vec<f64>>,
-    pub compensated: Vec<Vec<Vec<f64>>>,
+    pub gaunts: Vec<(usize, i32, DMatrix<R>)>,
+    pub r: Vec<R>,
+    pub ae_pair: Vec<Vec<R>>,
+    pub compensated: Vec<Vec<Vec<R>>>,
 }
-impl Tables {
+impl<R: Real> Tables<R> {
+    /// The tables formed in the scalar `R` from the record's float64 numbers, each rounded once
+    /// where it enters.
     pub fn new(species: &SpeciesView<'_>, projectors: &[Projector]) -> Result<Self> {
         let p = projectors.len();
         let pp = product(&[p, p])?;
         let lmax = projectors.iter().map(|p| p.l).max().unwrap_or(0) * 2;
-        let angular = angular_rule(POLAR_POINTS, AZIMUTHAL_POINTS)?;
+        let angular = angular_rule_in::<R>(POLAR_POINTS, AZIMUTHAL_POINTS)?;
         let mut gaunts = Vec::new();
         for l in 0..=lmax {
             for m in -(l as i32)..=l as i32 {
-                let mut g = DMatrix::<f64>::zeros(p, p);
+                let mut g = DMatrix::<R>::zeros(p, p);
                 for (direction, weight) in &angular {
-                    let top = harmonic(l, m, *direction) * weight;
+                    let top = harmonic(l, m, *direction) * *weight;
                     let values: Vec<_> = projectors
                         .iter()
                         .map(|a| harmonic(a.l, a.m, *direction))
@@ -146,24 +150,26 @@ impl Tables {
                     }
                 }
                 for value in g.iter_mut() {
-                    if value.abs() < 1e-12 {
-                        *value = 0.;
+                    if value.mag() < R::constant(1e-12) {
+                        *value = R::ZERO;
                     }
                 }
                 gaunts.push((l, m, g));
             }
         }
         let source = species.knots;
-        let radius = species
-            .channels
-            .iter()
-            .map(|ch| ch.radius)
-            .fold(0., f64::max);
-        let r: Vec<_> = (0..POINTS)
-            .map(|i| radius * i as f64 / (POINTS - 1) as f64)
+        let radius = R::constant(
+            species
+                .channels
+                .iter()
+                .map(|ch| ch.radius)
+                .fold(0., f64::max),
+        );
+        let r: Vec<R> = (0..POINTS)
+            .map(|i| radius * R::constant(i as f64) / R::constant((POINTS - 1) as f64))
             .collect();
-        let mut ae_pair = vec![vec![0.; POINTS]; pp];
-        let mut ps_pair = vec![vec![0.; POINTS]; pp];
+        let mut ae_pair = vec![vec![R::ZERO; POINTS]; pp];
+        let mut ps_pair = vec![vec![R::ZERO; POINTS]; pp];
         for (a, pa) in projectors.iter().enumerate() {
             for (b, pb) in projectors.iter().enumerate() {
                 let ca = &species.channels[pa.channel];
@@ -182,13 +188,15 @@ impl Tables {
             let mut pairs = Vec::new();
             let power = (l + 2) as i32;
             for ab in 0..pp {
-                let moment: f64 = (0..POINTS)
+                let moment: R = (0..POINTS)
                     .map(|k| simpson_w[k] * (ae_pair[ab][k] - ps_pair[ab][k]) * r[k].powi(power))
-                    .sum();
+                    .fold(-R::ZERO, |sum, x| sum + x);
                 pairs.push(
                     (0..POINTS)
                         .map(|k| {
-                            ps_pair[ab][k] + moment * shape_at(r[k], species.compensation_radius, l)
+                            ps_pair[ab][k]
+                                + moment
+                                    * shape_at(r[k], R::constant(species.compensation_radius), l)
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -210,32 +218,33 @@ impl Tables {
 /// compensated smooth one, summed over multipole levels with the Gaunt weights;
 /// under `erfc(omega R)/R` when `long_range` is given (the bare kernel's value
 /// minus the `erf` part), under `1/R` otherwise.
-pub fn pair_tensor(
-    t: &Tables,
-    long_range: Option<&super::screened_atom::LongRange>,
-) -> Result<DMatrix<f64>> {
+pub fn pair_tensor<R: Real>(
+    t: &Tables<R>,
+    long_range: Option<&super::screened_atom::LongRange<R>>,
+) -> Result<DMatrix<R>> {
     let p = t.p;
     let pp = p * p;
     let r = &t.r;
     let simpson_w = simpson_weights(r)?;
     let mut w = DMatrix::zeros(pp, pp);
+    let half = R::constant(0.5);
     for ab in 0..pp {
         for cd in ab..pp {
-            let mut value = 0.;
+            let mut value = R::ZERO;
             for (l, compensated) in t.compensated.iter().enumerate() {
-                let angular: f64 = t
+                let angular: R = t
                     .gaunts
                     .iter()
                     .filter(|(level, _, _)| *level == l)
                     .map(|(_, _, g)| g[(ab / p, ab % p)] * g[(cd / p, cd % p)])
-                    .sum::<f64>()
-                    * 4.
-                    * PI
-                    / (2 * l + 1) as f64;
-                if angular.abs() < 1e-14 {
+                    .fold(-R::ZERO, |sum, x| sum + x)
+                    * R::constant(4.)
+                    * R::constant(PI)
+                    / R::constant((2 * l + 1) as f64);
+                if angular.mag() < R::constant(1e-14) {
                     continue;
                 }
-                let bare = 0.5
+                let bare = half
                     * (radial_coulomb_weighted(r, &t.ae_pair[ab], &t.ae_pair[cd], l, &simpson_w)?
                         + radial_coulomb_weighted(
                             r,
@@ -244,7 +253,7 @@ pub fn pair_tensor(
                             l,
                             &simpson_w,
                         )?);
-                let smooth = 0.5
+                let smooth = half
                     * (radial_coulomb_weighted(
                         r,
                         &compensated[ab],

@@ -9,7 +9,7 @@
 //! nonzero multiple of `N` on some axis; the count depends on that zone choice, the rule does not.
 use super::bloch_momentum_blocks::{chain, PLAIN};
 use mandacaru_algebra::{CrystalMomentum, MomentumBlocks};
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, C64};
+use mandacaru_math::{Context, Geometry, LengthUnit, C64};
 use mandacaru_molecular::{
     double_factorized::{momentum_pairings, Representation},
     transform, MeanField, MolecularIntegrals, ScfOptions,
@@ -32,16 +32,8 @@ fn hexagonal_layer(ctx: &Context, mesh: [usize; 3]) -> (MolecularIntegrals, Mean
         LengthUnit::Angstrom,
     )
     .unwrap();
-    let integrals = MolecularIntegrals::supercell(
-        ctx,
-        &primitive,
-        mesh,
-        PLAIN,
-        0.45 / BOHR,
-        None,
-        Precision::Float64,
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::supercell(ctx, &primitive, mesh, PLAIN, 0.45 / BOHR, None).unwrap();
     let cells = mesh.iter().product::<usize>();
     let rhf = integrals
         .mean_field(

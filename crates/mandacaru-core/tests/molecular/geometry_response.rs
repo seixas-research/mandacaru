@@ -92,7 +92,6 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
             r#"{"name":"HAO"}"#,
             "spectral",
             Some(1e-12),
-            Default::default(),
         )
         .unwrap();
         let reference = integrals
@@ -125,7 +124,10 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
             matches!(error, mandacaru_math::Error::Unsupported(_)),
             "{error}"
         );
-        assert!(error.to_string().contains("PAW-LCAO only"), "{error}");
+        assert!(
+            error.to_string().contains("PAW-LCAO and NAO-AE only"),
+            "{error}"
+        );
         let mut reversed = DMatrix::identity(3, 3).map(|v| C64::new(v, 0.));
         reversed.swap_columns(0, 1);
         reversed.column_mut(2).scale_mut(-1.);

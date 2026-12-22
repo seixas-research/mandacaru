@@ -1,0 +1,121 @@
+//! The second-quantized model of a converged crystal state at Gamma: the one-body matrix
+//! `h = C^dagger (T + V_nuc) C`, the two-body tensor `<pq|rs> = (pr|qs)` from the periodic pair
+//! potentials of the orbital pair densities (the same zero-average map the exchange of a hybrid
+//! uses), and the constant (the Ewald ion-ion energy and the isolated-hole term `v_M N / 2` the
+//! hybrid route adds, so that the Hartree-Fock energy of the determinant is the `hf` one).
+use super::{real_phase, Solid, State};
+use crate::{invalid, real::MolecularReal, transform::Model};
+use mandacaru_math::{product, Context, Result};
+use num_complex::Complex;
+
+impl<R: MolecularReal> Solid<R> {
+    /// The model of every orbital of `state` (a Gamma, spin-restricted, closed-shell solution).
+    /// `Model::with_active_space` selects the frozen core and the active orbitals from it.
+    pub fn model(&self, ctx: &Context, state: &State<R>) -> Result<Model<R>> {
+        if self.kpoints.len() != 1 || state.channels != 1 {
+            return Err(invalid(
+                "the quantum model of a NAO-AE crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
+            ));
+        }
+        let electrons: R = state.occupations[0].iter().copied().sum();
+        let count = electrons.report().round();
+        if (electrons.report() - count).abs() > 1e-6 || count as usize % 2 != 0 {
+            return Err(invalid(
+                "the quantum model of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+            ));
+        }
+        let mut c = state.coefficients[0].clone();
+        real_phase(&mut c);
+        let one_body = &self.kinetic[0] + &self.nuclear[0];
+        self.model_in(ctx, &c, &one_body, count as usize, R::ZERO)
+    }
+
+    /// The model of the orbitals `c` (columns, any orthonormal set of the whole space) with the
+    /// one-body operator `one_body` (atomic orbital basis), `count` electrons and `extra` added to
+    /// the constant: the Hartree-Fock constant `E_nn + v_M count / 2` plus `extra`.
+    pub(super) fn model_in(
+        &self,
+        ctx: &Context,
+        c: &super::Matrix<R>,
+        one_body: &super::Matrix<R>,
+        count: usize,
+        extra: R,
+    ) -> Result<Model<R>> {
+        let m = self.m();
+        let count = count as f64;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[m, m])?)?;
+        let h = c.adjoint() * one_body * c;
+        for p in 0..m {
+            for q in 0..m {
+                one.as_mut_slice()[p * m + q] = h[(p, q)];
+            }
+        }
+        let two = self.pair_tensor(ctx, c)?;
+        let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
+        let constant = R::constant(self.es.nuclear_repulsion + vm * count / 2.) + extra;
+        let occupied = count as usize / 2;
+        Model::new(ctx, m, [occupied, occupied], one, two, constant, false)
+    }
+
+    /// The two-body tensor `<pq|rs> = (pr|qs)` (row-major `m^4`) of the orbitals `c` (columns).
+    pub(super) fn pair_tensor(
+        &self,
+        ctx: &Context,
+        c: &super::Matrix<R>,
+    ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
+        let m = self.m();
+        let n = self.grid.len();
+        let (pr, pi) = self.bloch[0].value.bands(c);
+        // The pair densities rho_pr = conj(psi_p) psi_r and the potentials of the pairs q <= s.
+        let pair = |p: usize, r: usize| -> (Vec<R>, Vec<R>) {
+            let re = (0..n)
+                .map(|g| pr[(g, p)] * pr[(g, r)] + pi[(g, p)] * pi[(g, r)])
+                .collect();
+            let im = (0..n)
+                .map(|g| pr[(g, p)] * pi[(g, r)] - pi[(g, p)] * pr[(g, r)])
+                .collect();
+            (re, im)
+        };
+        let half = R::constant(0.5);
+        let mean = |x: &[R]| -> Result<Vec<R>> {
+            let v = self.es.hartree(&self.grid, x)?;
+            let u = self.es.hartree_adjoint(&self.grid, x)?;
+            Ok(v.iter().zip(&u).map(|(a, b)| (*a + *b) * half).collect())
+        };
+        let small = R::constant(1e-9);
+        let mut two = ctx.allocate::<Complex<R>>(product(&[m, m, m, m])?)?;
+        let densities: Vec<(Vec<R>, Vec<R>)> = (0..m * m).map(|k| pair(k / m, k % m)).collect();
+        for q in 0..m {
+            for s in q..m {
+                let (re, im) = &densities[q * m + s];
+                let vr = mean(re)?;
+                let vi = if im.iter().any(|v| v.mag() > small) {
+                    mean(im)?
+                } else {
+                    vec![R::ZERO; n]
+                };
+                for p in 0..m {
+                    for r in 0..m {
+                        let (dr, di) = &densities[p * m + r];
+                        let (mut a, mut b, mut a2, mut b2) = (R::ZERO, R::ZERO, R::ZERO, R::ZERO);
+                        for g in 0..n {
+                            let w = self.weight[g];
+                            a += w * (dr[g] * vr[g] - di[g] * vi[g]);
+                            b += w * (dr[g] * vi[g] + di[g] * vr[g]);
+                            // The pair (s, q) is the conjugate density, so its potential is too.
+                            a2 += w * (dr[g] * vr[g] + di[g] * vi[g]);
+                            b2 += w * (di[g] * vr[g] - dr[g] * vi[g]);
+                        }
+                        // <pq|rs> = (pr|qs) and <ps|rq> = (pr|sq).
+                        two.as_mut_slice()[((p * m + q) * m + r) * m + s] = Complex::new(a, b);
+                        if s != q {
+                            two.as_mut_slice()[((p * m + s) * m + r) * m + q] =
+                                Complex::new(a2, b2);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(two)
+    }
+}

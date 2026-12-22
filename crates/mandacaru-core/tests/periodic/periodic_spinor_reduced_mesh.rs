@@ -132,7 +132,7 @@ const FESI_CONFINEMENT_EV: f64 = 0.5;
 /// at 6 to 7 s (its floor, before the 2026-11-30 fix), so the stretch stops there.
 const COBALT_STRETCH: f64 = 1.25;
 /// See [`COBALT_STRETCH`].
-const FESI_STRETCH: f64 = 1.2;
+const FESI_STRETCH: f64 = 1.25;
 
 /// The crystal of `cell` on `points`, with the basis confined by `shift_ev`.
 fn build_short(ctx: &Context, cell: &Cell, points: Points, shift_ev: f64) -> Crystal {
@@ -351,7 +351,7 @@ fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
     // iterations). The [2,2,1] mesh reaches one state from both runs (gap 7e-13 Ha, the moment equal
     // to 1e-8, the stress miss 3e-12 Ha, 16 s at machine load 12 on 8 cores), at a mixing of 0.5 and
     // tolerances of 1e-10 (density) and 1e-12 Ha; at 1e-8 and 1e-10 the stress miss was 3.3e-9 Ha.
-    let ni = fm_nickel_cell("pbe", 16, ([2, 2, 1], false));
+    let ni = fm_nickel_cell("pbe", 10, ([2, 2, 1], false));
     let whole = build_short(&ctx, &ni, Points::Whole, NICKEL_CONFINEMENT_EV);
     let reduced = build_short(
         &ctx,
@@ -361,6 +361,8 @@ fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
     );
     assert!(!reduced.time_reversal && reduced.spinor);
     assert!(reduced.points.len() < whole.points.len());
+    // The spheres' exchange-correlation is the exact Pauli one, completed over the magnetic group.
+    assert_eq!(reduced.sphere_linearization(), None);
     println!("  [builds] {:.1} s", started.elapsed().as_secs_f64());
     let ni_options = Options {
         density_tolerance: 1e-10,
@@ -397,7 +399,16 @@ fn magnetic_spinor_reduced_mesh_matches_whole_mesh() {
 fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
     let started = Instant::now();
     let ctx = context();
-    let co = fm_hcp_cobalt_cell([12, 12, 20], ([3, 3, 2], true), COBALT_STRETCH);
+    // The small cell: once the whole-mesh SCF is converged below the gate the two meshes agree to
+    // 4e-13 Ha in the energy and 3e-11 in the moment (2026-12-22). They agree because the exact
+    // sphere xc uses an angular rule invariant under the lattice point group (6/mmm), so the Bloch
+    // Hamiltonians of the star M1, M2, M3 are C3 images to 1e-14; the Lebedev rule of the sphere,
+    // invariant only under the cubic group, broke the C3 at 7.7e-8 Ha ([8,8,12]) to 3.8e-5 Ha
+    // ([10,10,15]) and made the reduced mesh (which rotates M1 into M2, M3) differ from the whole one.
+    // The stress of the two meshes agrees too (miss 3.4e-10 Ha, peak 0.62 Ha, measured 2026-12-22),
+    // but the pair of first stresses (8.5 s and 10.1 s: the sphere tables) took the test to 34.7 s,
+    // so the stress is gated by the uniaxial symmetry of the reduced mesh in the next test.
+    let co = fm_hcp_cobalt_cell([8, 8, 12], ([2, 2, 1], true), COBALT_STRETCH);
     let whole = build_short(&ctx, &co, Points::Whole, COBALT_CONFINEMENT_EV);
     let reduced = build_short(
         &ctx,
@@ -422,18 +433,18 @@ fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
         "hcp keeps a screw or glide with a half translation along c"
     );
     println!("  [builds] {:.1} s", started.elapsed().as_secs_f64());
-    let rw = run("whole", &whole, &metal());
-    let rr = run("reduced", &reduced, &metal());
+    let options = Options {
+        max_iterations: 150,
+        mixing: 0.6,
+        ..metal()
+    };
+    let rw = run("whole", &whole, &options);
+    let rr = run("reduced", &reduced, &options);
     let gap = (rw.free_energy - rr.free_energy).abs();
     let mag_gap = (rw.magnetization - rr.magnetization).abs();
-    let (fw, sw) = differentiate("whole", &whole, &rw, true, true);
-    let (fr, sr) = differentiate("reduced", &reduced, &rr, true, true);
-    let force_miss = worst(&fw.unwrap(), &fr.unwrap());
-    let (miss, peak) = stress_miss(&sr.unwrap(), &sw.unwrap());
     println!(
         "FM hcp Co PBE spinor: {} -> {} pts, {} operations, |dE|={gap:.2e} Ha, |M|={:.4}, \
-         |dM|={mag_gap:.2e}, force miss {force_miss:.2e}, stress peak {peak:.3e}, miss {miss:.2e} \
-         ({:.1} s)",
+         |dM|={mag_gap:.2e} ({:.1} s)",
         whole.points.len(),
         reduced.points.len(),
         ops.rotations.len(),
@@ -442,10 +453,64 @@ fn magnetic_spinor_reduced_mesh_is_whole_mesh_for_a_nonsymmorphic_group() {
     );
     assert!(rr.magnetization.abs() > 0.5, "Co must stay magnetic");
     assert!(gap < 1e-10, "energy gap {gap:e}");
-    assert!(mag_gap < 1e-5, "magnetization gap {mag_gap:e}");
-    assert!(force_miss < 1e-9, "force miss {force_miss:e}");
-    assert!(peak > 1e-3, "stress must be non-trivial ({peak:e})");
-    assert!(miss < 1e-9, "stress miss {miss:e}");
+    assert!(mag_gap < 1e-9, "magnetization gap {mag_gap:e}");
+}
+
+/// The force and the stress of the reduced mesh of the nonsymmorphic hcp Co group are exactly
+/// those of its symmetry: each atom sits on a site of the group, so the force vanishes, and the
+/// stress is the uniaxial tensor of a hexagonal crystal (`xx = yy`, no shear). A reduced mesh
+/// completes its star with the group operations, the 6_3 screw among them (fractional translation
+/// along `c`), so a missing translation in the force or stress symmetrization breaks these.
+/// Measured (scratch run at the whole mesh, 2026-12-21): the whole mesh, which is not symmetrized,
+/// gives a force of 1.09e-7 Ha/Bohr on each atom and a stress that differs from the reduced one by
+/// 4.5e-7 Ha/Bohr^3, independently of the SCF tolerance (1e-8 to 1e-11); that was the C3 break of
+/// the exact sphere xc (fixed 2026-12-22, the two meshes now differ by 3.4e-10 Ha in the stress).
+/// The whole-mesh stress does not fit the 30 s of a test, hence this gate carries the symmetry.
+#[test]
+fn magnetic_spinor_reduced_mesh_force_and_stress_follow_a_nonsymmorphic_group() {
+    let started = Instant::now();
+    let ctx = context();
+    let co = fm_hcp_cobalt_cell([8, 8, 12], ([2, 2, 1], true), COBALT_STRETCH);
+    let reduced = build_short(
+        &ctx,
+        &co,
+        Points::Reduced { symmetry: true },
+        COBALT_CONFINEMENT_EV,
+    );
+    assert!(!reduced.time_reversal && reduced.spinor);
+    let options = Options {
+        max_iterations: 150,
+        mixing: 0.6,
+        ..metal()
+    };
+    let result = run("reduced", &reduced, &options);
+    assert!(result.magnetization.abs() > 0.5, "Co must stay magnetic");
+    let (f, s) = differentiate("reduced", &reduced, &result, true, true);
+    let (f, s) = (f.unwrap(), s.unwrap());
+    let fpeak = f.iter().flatten().fold(0f64, |m, x| m.max(x.abs()));
+    let g = s.gradient;
+    println!(
+        "FM hcp Co reduced mesh: force peak {fpeak:.2e}, stress xx {:.6e} yy {:.6e} zz {:.6e} \
+         ({:.1} s)",
+        g[0][0],
+        g[1][1],
+        g[2][2],
+        started.elapsed().as_secs_f64()
+    );
+    assert!(fpeak < 1e-9, "force on a site of the group {fpeak:e}");
+    assert!((g[0][0] - g[1][1]).abs() < 1e-9, "hexagonal xx != yy");
+    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+        assert!(
+            g[i][j].abs() < 1e-9,
+            "shear stress [{i}][{j}] {:e}",
+            g[i][j]
+        );
+    }
+    assert!(g[0][0].abs() > 1e-2, "the strained cell has a stress");
+    assert!(
+        (g[2][2] - g[0][0]).abs() > 1e-2,
+        "c strained: uniaxial stress"
+    );
 }
 
 /// The density mixing of the HSE06 gate (the default is 0.25): the metallic hybrid SCF of this
@@ -510,7 +575,7 @@ fn magnetic_spinor_reduced_mesh_hse06() {
 fn magnetic_spinor_reduced_mesh_forces_match_whole_mesh() {
     let started = Instant::now();
     let ctx = context();
-    let cell = displaced_fm_fesi_cell("pbe", 12, ([2, 2, 2], true), FESI_STRETCH);
+    let cell = displaced_fm_fesi_cell("pbe", 10, ([2, 2, 1], true), FESI_STRETCH);
     let whole = build_short(&ctx, &cell, Points::Whole, FESI_CONFINEMENT_EV);
     let reduced = build_short(
         &ctx,

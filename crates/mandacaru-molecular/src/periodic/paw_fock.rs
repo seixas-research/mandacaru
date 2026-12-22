@@ -17,7 +17,7 @@ use crate::real::MolecularReal;
 use crate::{invalid, MolecularIntegrals};
 use mandacaru_math::archive::Scalar;
 use mandacaru_math::Result;
-use mandacaru_periodic::fock_at::{core_at, fock_at, supercell_setup};
+use mandacaru_periodic::fock_at::{core_with, fock_at, supercell_setup, SphereZero};
 use mandacaru_periodic::real::PeriodicReal;
 use mandacaru_periodic::Crystal;
 use nalgebra::DMatrix;
@@ -36,6 +36,9 @@ pub struct BigCell<R: PeriodicReal> {
     spins: usize,
     /// `(atom, l, m)` of every compensation channel of the crystal's blocks.
     channels: Vec<(usize, usize, i32)>,
+    /// The crystal's PAW spheres at zero valence density, the point the model expands their
+    /// exchange-correlation about (`None` for a crystal without sphere terms).
+    zero: Option<SphereZero<R>>,
 }
 
 /// The big cell the supercell integrals last built, for the functional and spin channels it
@@ -52,7 +55,7 @@ where
     Complex<R>: Scalar,
 {
     fn big_cell(&self, functional: &str, spins: usize) -> Result<Arc<BigCell<R>>> {
-        let source: &PawSupercellSource = self.paw_supercell.as_ref().ok_or_else(|| {
+        let source: &PawSupercellSource<R> = self.paw_supercell.as_ref().ok_or_else(|| {
             invalid("the Kohn-Sham matrix at a density needs a PAW-LCAO supercell")
         })?;
         let mut held = source
@@ -104,8 +107,10 @@ where
                 "the big cell's overlap differs from the supercell's by {miss:e}: the frames are not aligned"
             )));
         }
+        let zero = SphereZero::of(&crystal)?;
         let cell = Arc::new(BigCell {
             crystal,
+            zero,
             harmonics,
             functional: functional.to_string(),
             spins,
@@ -168,15 +173,21 @@ where
     }
 
     /// The energy of the crystal at the Lowdin-frame spin densities `d` without its
-    /// exchange-correlation slot: the part the embedded Hamiltonian reproduces with its own
-    /// one-body operator and Coulomb integrals, `E - E_xc = X0 + Tr[h d] + 1/2 (d|d)`. Hartree;
-    /// the nuclear repulsion of the integrals is not removed (the constant of the model is part
-    /// of it).
+    /// exchange-correlation slot, but with the first-order part of the spheres' exact
+    /// exchange-correlation about zero valence density: the part the embedded Hamiltonian
+    /// reproduces with its own one-body operator and Coulomb integrals,
+    /// `E - E_xc + xc_sph^(1) = X0 + Tr[h d] + 1/2 (d|d)`. The grid's exchange-correlation and
+    /// the spheres' beyond first order are what the wavefunction replaces. Hartree; the nuclear
+    /// repulsion of the integrals is not removed (the constant of the model is part of it).
     pub fn paw_supercell_energy_without_xc(&self, functional: &str, d: &[Matrix<R>]) -> Result<R> {
         let cell = self.big_cell(functional, d.len())?;
         let densities = self.crystal_densities(&cell, d);
         let fock = fock_at(&cell.crystal, &densities)?;
-        Ok(fock.energy - fock.xc)
+        let first_order = match &cell.zero {
+            Some(zero) => zero.xc_first_order(&fock.sphere_blocks)?,
+            None => R::ZERO,
+        };
+        Ok(fock.energy - fock.xc + first_order)
     }
 
     /// The constant `X0` of the Kohn-Sham model of this supercell: its energy without
@@ -191,14 +202,16 @@ where
 
     /// The one-body operator of the crystal whose unit cell is this supercell, in the Lowdin
     /// frame: the part of its Kohn-Sham matrix that does not depend on the density (its kinetic and
-    /// PAW terms, the Gaussian ions' field and the compensation charges' coupling to it), with no
-    /// Hartree and no exchange-correlation. The supercell's own `one` is the folded primitive
+    /// PAW terms, the Gaussian ions' field and the compensation charges' coupling to it, and the
+    /// spheres' operator at zero valence density: `-DeltaW X0` of the Hartree term and the
+    /// first-order slope of the exact exchange-correlation), with no Hartree of the density and no
+    /// grid exchange-correlation. The supercell's own `one` is the folded primitive
     /// mesh's; the two differ by the big cell's reference of the potential and by what its grid
     /// resolves differently, which the crystal's energy at every electron count fixes: the embedded
     /// Hamiltonian takes this one, so that its energy is the crystal's.
     pub fn paw_supercell_core(&self, functional: &str) -> Result<Matrix<R>> {
         let cell = self.big_cell(functional, self.held_spins(functional)?)?;
-        let h = core_at(&cell.crystal)?;
+        let h = core_with(&cell.crystal, cell.zero.as_ref())?;
         let l = self.lowdin.map(|v| Complex::new(v, R::ZERO));
         let low = &l * (cell.harmonics.adjoint() * h * &cell.harmonics) * &l;
         Ok((&low + low.adjoint()) * Complex::new(R::constant(0.5), R::ZERO))

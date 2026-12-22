@@ -32,18 +32,12 @@
 use super::integrals::MolecularIntegrals;
 use super::real::MolecularReal;
 use crate::invalid;
-use mandacaru_math::{storage::RealSamples, storage::SampleBlocks, Buffer, Result, C64};
+use mandacaru_math::{storage::RealSamples, storage::SampleBlocks, Buffer, Result};
 use mandacaru_models::{noncollinear, spin::SpinRep, xc};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
 type Matrix<R = f64> = DMatrix<Complex<R>>;
-
-/// A float64 complex table of an outside interface (the setup's spin-orbit term) in the scalar of
-/// the calculation: each entry rounded once.
-fn narrowed<R: MolecularReal>(table: &DMatrix<C64>) -> DMatrix<Complex<R>> {
-    table.map(|v| Complex::new(R::narrow(v.re), R::narrow(v.im)))
-}
 
 /// The energy and `2m x 2m` Fock of a spinor density.
 pub struct SpinorEvaluation<R: MolecularReal = f64> {
@@ -306,10 +300,17 @@ pub(crate) fn current_matrix<R: MolecularReal>(
 pub fn spin_orbit_term<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
 ) -> Result<Option<DMatrix<Complex<R>>>> {
+    if integrals.atomic.is_some() {
+        if let Some(term) = integrals.spin_orbit.get() {
+            return Ok(term.clone());
+        }
+        let term = crate::atom_centered::spinor::spin_orbit_term(integrals)?;
+        return Ok(integrals.spin_orbit.get_or_init(|| term).clone());
+    }
     // A supercell holds its folded term already (a float64 table of the setup, joined once to the
     // scalar of the calculation).
     if let Some(source) = integrals.paw_supercell.as_ref() {
-        return Ok(source.spin_orbit.as_ref().map(|term| narrowed(term)));
+        return Ok(source.spin_orbit.as_ref().map(|term| (**term).clone()));
     }
     // A molecule's is formed once per integrals (the SCF, its final operator, the response and the
     // gradients all ask for it); an error is not kept, so a failed build is retried and raises again.
@@ -356,6 +357,15 @@ pub fn spinor_response<R: MolecularReal>(
     name: &str,
     spin_orbit: Option<&Matrix<R>>,
 ) -> Result<SpinorEvaluation<R>> {
+    if integrals.atomic.is_some() {
+        check(integrals, name)?;
+        return crate::atom_centered::spinor::evaluate(
+            integrals,
+            &crate::atom_centered::spinor::one_body(integrals)?,
+            d,
+            name,
+        );
+    }
     let shared = Shared::new(integrals, name)?;
     Ok(spinor_parts(integrals, d, name, spin_orbit, &shared)?.0)
 }
@@ -439,6 +449,12 @@ fn spinor_parts_with<R: MolecularReal>(
     super::dft::Fields<R>,
     ChannelPotentials<R>,
 )> {
+    if integrals.atomic.is_some() {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the grid fields, forces and response of the spinor Kohn-Sham of the NAO-AE basis are not implemented"
+                .into(),
+        ));
+    }
     use crate::spinor_terms::{
         ConstantTerm, ExchangeTerm, HartreeTerm, HubbardTerm, OneBodyTerm, PauliXcTerm, SphereTerm,
         Spinor, SpinorFields,
@@ -596,7 +612,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         options: &super::scf::ScfOptions,
     ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_noncollinear_inner(
-            functional, charge, moments, electrons, options, None,
+            functional,
+            charge,
+            moments,
+            electrons,
+            options,
+            None,
+            super::occupation::DEFAULT_WIDTH,
         )
     }
     /// Spinor Kohn-Sham from a noncollinear start with `smearing` ensemble occupations at
@@ -618,6 +640,31 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             electrons,
             options,
             Some((smearing, width)),
+            super::occupation::DEFAULT_WIDTH,
+        )
+    }
+    /// [`Self::spinor_kohn_sham_noncollinear_with_smearing`] with the collinear stage at its own
+    /// Fermi-Dirac width `start_width`: a wide one spreads an open shell's last electrons over the
+    /// degenerate orbitals, so the spinor stage starts from a nearly spherical shell instead of
+    /// the real orbital the collinear stage happened to settle in.
+    pub fn spinor_kohn_sham_noncollinear_wide_start(
+        &self,
+        functional: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        (smearing, width): (mandacaru_math::smearing::Smearing, f64),
+        start_width: f64,
+        options: &super::scf::ScfOptions,
+    ) -> Result<super::scf::MeanField<R>> {
+        self.spinor_kohn_sham_noncollinear_inner(
+            functional,
+            charge,
+            moments,
+            electrons,
+            options,
+            Some((smearing, width)),
+            start_width,
         )
     }
     fn spinor_kohn_sham_noncollinear_inner(
@@ -628,6 +675,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         electrons: Option<usize>,
         options: &super::scf::ScfOptions,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
+        collinear_width: f64,
     ) -> Result<super::scf::MeanField<R>> {
         // Before the collinear stage, which would otherwise run projected and refuse afterwards.
         options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
@@ -639,7 +687,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             true,
             options,
             "fermi-dirac",
-            super::occupation::DEFAULT_WIDTH,
+            collinear_width,
         )?;
         let start = self.rotate_collinear_density_to_spinor(
             &collinear.densities[0],
@@ -745,6 +793,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         density: &Matrix<R>,
     ) -> Result<(Matrix<R>, R)> {
         check(self, functional)?;
+        if self.atomic.is_some() {
+            let e = crate::atom_centered::spinor::evaluate(
+                self,
+                &crate::atom_centered::spinor::one_body(self)?,
+                density,
+                functional,
+            )?;
+            return Ok((e.fock, e.energy));
+        }
         let spin_orbit = spin_orbit_term(self)?;
         let shared = Shared::new(self, functional)?;
         let e = spinor_parts(self, density, functional, spin_orbit.as_ref(), &shared)?.0;
@@ -812,10 +869,21 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             if let Some(so) = &spin_orbit {
                 h += so;
             }
+            let atomic_h = self.atomic.is_some().then(|| h.clone());
             let (core_levels, core) = mandacaru_math::linalg::eigen(h)?;
-            let shared = Shared::new(self, functional)?;
+            let shared = if self.atomic.is_some() {
+                None
+            } else {
+                Some(Shared::new(self, functional)?)
+            };
             let evaluate = |d: &Matrix<R>| -> Result<SpinorEvaluation<R>> {
-                let mut e = spinor_parts(self, d, functional, spin_orbit.as_ref(), &shared)?.0;
+                let mut e = match (atomic_h.as_ref(), shared.as_ref()) {
+                    (Some(h), _) => crate::atom_centered::spinor::evaluate(self, h, d, functional)?,
+                    (None, Some(shared)) => {
+                        spinor_parts(self, d, functional, spin_orbit.as_ref(), shared)?.0
+                    }
+                    _ => return Err(invalid("a spinor evaluation without its shared state")),
+                };
                 if let Some(sh) = shift {
                     e.fock += sh;
                     e.energy += (d * sh).trace().re;

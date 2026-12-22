@@ -80,16 +80,9 @@ pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, E
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [spacing / 0.529177210903; 3], false, false).unwrap();
-    let integrals = MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let reference = integrals
         .mean_field(
             "rhf",

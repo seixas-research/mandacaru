@@ -25,10 +25,12 @@
 //! projector basis as `V^-1 X V^-T`.
 use super::{
     invalid,
-    onecenter_radial::{long_range_radial_kernel_rows, three_j_squared_in},
+    onecenter_radial::{long_range_radial_kernel_rows_in, three_j_squared_in},
     pair_tables::coulomb,
 };
-use mandacaru_math::{radial::integrate, spline::simpson_weights, Context, Real, Result};
+use mandacaru_math::{
+    raised_tolerance, smearing::Erfc, spline::simpson_weights, Context, Real, Result,
+};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -91,11 +93,26 @@ pub fn screened_core_valence_exchange<W: AsRef<[f64]>>(
     extent: usize,
     omega: f64,
 ) -> Result<DMatrix<f64>> {
+    screened_core_valence_exchange_in(ctx, r, l, waves, core, extent, omega)
+}
+
+/// [`screened_core_valence_exchange`] in the scalar `R` of the radial grid, the waves and the
+/// core: the screened kernel, its contractions and the multipole sums are `R`'s (at `f64` the same
+/// operations).
+pub fn screened_core_valence_exchange_in<R: Real + Erfc, W: AsRef<[R]>>(
+    ctx: &Context,
+    r: &[R],
+    l: usize,
+    waves: &[W],
+    core: &[CoreShell<'_, R>],
+    extent: usize,
+    omega: f64,
+) -> Result<DMatrix<R>> {
     if !omega.is_finite() || omega < 0. {
         return Err(invalid("omega must be finite and nonnegative"));
     }
     if omega == 0. {
-        return core_valence_exchange_in::<f64, W>(r, l, waves, core, extent);
+        return core_valence_exchange_in::<R, W>(r, l, waves, core, extent);
     }
     let (pairs_of, terms) = pairs_and_terms(r, l, waves, core, extent)?;
     let r = &r[..extent];
@@ -221,13 +238,13 @@ const KERNEL_BLOCK_BYTES: usize = 64 << 20;
 /// is made [`KERNEL_BLOCK_BYTES`] of rows at a time and contracted at once: each entry of a
 /// row is the same number the whole kernel holds, summed in the same order, so the result is the
 /// one the dense kernel gives.
-fn screened_contractions(
+fn screened_contractions<R: Real + Erfc>(
     ctx: &Context,
     omega: f64,
-    r: &[f64],
-    pairs_of: &[Vec<Vec<f64>>],
-    terms: &[Vec<(usize, f64)>],
-) -> Result<Vec<Vec<Vec<Vec<f64>>>>> {
+    r: &[R],
+    pairs_of: &[Vec<Vec<R>>],
+    terms: &[Vec<(usize, R)>],
+) -> Result<Vec<Vec<Vec<Vec<R>>>>> {
     let extent = r.len();
     let mut levels: Vec<usize> = terms.iter().flatten().map(|&(big_l, _)| big_l).collect();
     levels.sort_unstable();
@@ -240,23 +257,23 @@ fn screened_contractions(
         extent,
         8,
     ])?)?;
-    let weights: Vec<f64> = simpson_weights(r)?
+    let weights: Vec<R> = simpson_weights(r)?
         .into_iter()
         .zip(r)
         .map(|(w, &rk)| w * rk * rk)
         .collect();
-    let weighted: Vec<Vec<Vec<f64>>> = pairs_of
+    let weighted: Vec<Vec<Vec<R>>> = pairs_of
         .iter()
         .map(|pairs| {
             pairs
                 .iter()
-                .map(|pair| pair.iter().zip(&weights).map(|(p, w)| p * w).collect())
+                .map(|pair| pair.iter().zip(&weights).map(|(p, w)| *p * *w).collect())
                 .collect()
         })
         .collect();
-    let mut out: Vec<Vec<Vec<Vec<f64>>>> = terms
+    let mut out: Vec<Vec<Vec<Vec<R>>>> = terms
         .iter()
-        .map(|shell| vec![vec![vec![0.; extent]; waves]; shell.len()])
+        .map(|shell| vec![vec![vec![R::ZERO; extent]; waves]; shell.len()])
         .collect();
     if levels.is_empty() || extent == 0 {
         return Ok(out);
@@ -266,7 +283,8 @@ fn screened_contractions(
     let mut start = 0;
     while start < extent {
         let end = (start + block).min(extent);
-        let kernels = long_range_radial_kernel_rows(ctx, r, r, &levels, omega, None, start..end)?;
+        let kernels =
+            long_range_radial_kernel_rows_in(ctx, r, r, &levels, omega, None, start..end)?;
         for (s, shell_terms) in terms.iter().enumerate() {
             for (t, &(big_l, _)) in shell_terms.iter().enumerate() {
                 let idx = levels
@@ -280,8 +298,8 @@ fn screened_contractions(
                             * kernel[at..at + extent]
                                 .iter()
                                 .zip(vector)
-                                .map(|(k, v)| k * v)
-                                .sum::<f64>();
+                                .map(|(k, v)| *k * *v)
+                                .fold(-R::ZERO, |sum, term| sum + term);
                     }
                 }
             }
@@ -315,6 +333,11 @@ impl FrozenCore {
         self.closed
     }
 
+    /// The number of grid points the core-valence integrals run over.
+    pub fn extent(&self) -> usize {
+        self.extent
+    }
+
     /// The core of `symbol` from its stored subshells, or the reason the Hartree-Fock exchange of
     /// this core has no operator: states missing for a nonzero core, an unphysical subshell
     /// occupation, states that do not hold the `electrons` of the core, or states that do not
@@ -322,6 +345,20 @@ impl FrozenCore {
     /// corrupted or mismatched file). Open subshells (`0 < q_c < 2(2l_c + 1)`) use the
     /// spin-averaged fractional occupancy `q_c / (2(2l_c + 1))`.
     pub fn from_states(
+        symbol: &str,
+        r: &[f64],
+        density: &[f64],
+        electrons: f64,
+        states: &[StoredShell<'_>],
+    ) -> std::result::Result<Self, String> {
+        Self::from_states_in::<f64>(symbol, r, density, electrons, states)
+    }
+
+    /// [`Self::from_states`] with the radial functions, the rebuilt density and the integrals
+    /// formed in the scalar `R` from the record's numbers (each rounded once), the radial functions
+    /// stored widened. The tolerances of the checks are the entered ones, never below a few
+    /// roundings of the quantity they bound (float64: as entered, the same operations as before).
+    pub fn from_states_in<R: Real>(
         symbol: &str,
         r: &[f64],
         density: &[f64],
@@ -338,9 +375,12 @@ impl FrozenCore {
             }
             return Err(format!("{symbol}: the dataset lists no core states"));
         }
-        let mut held = 0.;
+        let (zero, four_pi) = (R::ZERO, R::constant(4.) * R::constant(PI));
+        let nodes: Vec<R> = r.iter().map(|x| R::constant(*x)).collect();
+        let stored: Vec<R> = density.iter().map(|x| R::constant(*x)).collect();
+        let mut held = zero;
         let mut closed = true;
-        let mut rebuilt = vec![0.; r.len()];
+        let mut rebuilt = vec![zero; r.len()];
         let mut shells = Vec::with_capacity(states.len());
         for s in states {
             let capacity = (2 * (2 * s.l + 1)) as f64;
@@ -362,59 +402,100 @@ impl FrozenCore {
                     r.len()
                 ));
             }
-            held += s.occupation;
-            let radial: Vec<f64> = s.orbital.iter().zip(r).map(|(u, x)| u / x).collect();
+            let occupation = R::constant(s.occupation);
+            held += occupation;
+            let radial: Vec<R> = s
+                .orbital
+                .iter()
+                .zip(&nodes)
+                .map(|(u, x)| R::constant(*u) / *x)
+                .collect();
             for (rho, f) in rebuilt.iter_mut().zip(&radial) {
-                *rho += s.occupation * f * f / (4. * PI);
+                *rho += occupation * *f * *f / four_pi;
             }
             if s.occupation > 0. {
-                shells.push((s.l as usize, s.occupation, radial));
+                shells.push((
+                    s.l as usize,
+                    s.occupation,
+                    radial.iter().map(|v| v.report()).collect(),
+                ));
             }
         }
-        if (held - electrons).abs() > CHARGE_TOLERANCE {
+        if (held - R::constant(electrons)).mag() > raised_tolerance::<R>(CHARGE_TOLERANCE, 64) {
             return Err(format!(
-                "{symbol}: the core states hold {held} electrons, the dataset's core {electrons}"
+                "{symbol}: the core states hold {} electrons, the dataset's core {electrons}",
+                held.report()
             ));
         }
-        let peak = density.iter().fold(0f64, |m, v| m.max(v.abs()));
-        let deviation = if peak == 0. {
-            if rebuilt.iter().all(|v| v.abs() <= 1e-12) {
-                0.
+        let peak = stored
+            .iter()
+            .fold(zero, |m, v| if v.mag() > m { v.mag() } else { m });
+        let deviation = if peak == zero {
+            if rebuilt.iter().all(|v| v.mag() <= R::constant(1e-12)) {
+                zero
             } else {
-                f64::INFINITY
+                R::constant(f64::INFINITY)
             }
         } else {
-            rebuilt
-                .iter()
-                .zip(density)
-                .fold(0f64, |m, (a, b)| m.max((a - b).abs()))
-                / peak
+            rebuilt.iter().zip(&stored).fold(zero, |m, (a, b)| {
+                let d = (*a - *b).mag();
+                if d > m {
+                    d
+                } else {
+                    m
+                }
+            }) / peak
         };
-        if !(deviation <= DENSITY_TOLERANCE) {
+        let tolerance = raised_tolerance::<R>(DENSITY_TOLERANCE, 64);
+        if !(deviation <= tolerance) {
             return Err(format!(
-                "{symbol}: the core states differ from the stored core density by {deviation:.2e} of \
-                 its peak (tolerance {DENSITY_TOLERANCE:e})"
+                "{symbol}: the core states differ from the stored core density by {:.2e} of \
+                 its peak (tolerance {:e})",
+                deviation.report(),
+                tolerance.report()
             ));
         }
-        let total = integrate(
-            r,
-            &r.iter()
-                .zip(density)
-                .map(|(r, n)| 4. * PI * r * r * n)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| format!("{symbol}: {e}"))?;
-        let mut integrated = 0.;
+        mandacaru_math::radial::validate(r, density).map_err(|e| format!("{symbol}: {e}"))?;
+        let half = R::constant(0.5);
+        let total = nodes
+            .windows(2)
+            .zip(stored.windows(2))
+            .map(|(x, n)| {
+                let (a, b) = (four_pi * x[0] * x[0] * n[0], four_pi * x[1] * x[1] * n[1]);
+                half * (x[1] - x[0]) * (a + b)
+            })
+            .fold(-zero, |sum, term| sum + term);
         let mut extent = r.len();
-        for i in 1..r.len() {
-            integrated += 0.5
-                * (r[i] - r[i - 1])
-                * 4.
-                * PI
-                * (r[i - 1] * r[i - 1] * density[i - 1] + r[i] * r[i] * density[i]);
-            if integrated >= (1. - 1e-14) * total {
-                extent = (i + 2).min(r.len());
-                break;
+        let interval = |i: usize| {
+            half * (nodes[i] - nodes[i - 1])
+                * R::constant(4.)
+                * R::constant(PI)
+                * (nodes[i - 1] * nodes[i - 1] * stored[i - 1] + nodes[i] * nodes[i] * stored[i])
+        };
+        if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+            let mut integrated = zero;
+            let reach = R::ONE - R::constant(1e-14);
+            for i in 1..r.len() {
+                integrated += interval(i);
+                if integrated >= reach * total {
+                    extent = (i + 2).min(r.len());
+                    break;
+                }
+            }
+        } else {
+            // `1 - 1e-14` is not a float32 number: the charge still outside the first `i`
+            // intervals is summed inward from the far end and compared with `1e-14` of the total,
+            // the same test (the core-valence exchange reads the orbitals' tails, which the
+            // density's tail squares, so a looser reach would cut the exchange itself).
+            let mut outside = vec![zero; r.len()];
+            for i in (1..r.len() - 1).rev() {
+                outside[i] = outside[i + 1] + interval(i + 1);
+            }
+            for (i, remaining) in outside.iter().enumerate().skip(1) {
+                if *remaining <= R::constant(1e-14) * total {
+                    extent = (i + 2).min(r.len());
+                    break;
+                }
             }
         }
         extent = extent.max(4.min(r.len()));
@@ -478,5 +559,34 @@ impl FrozenCore {
         omega: f64,
     ) -> Result<DMatrix<f64>> {
         screened_core_valence_exchange(ctx, r, l, waves, &self.core_shells(), self.extent, omega)
+    }
+
+    /// [`Self::screened_exchange`] in the scalar `R`: the core's radial functions are rounded once
+    /// from the record's and the screened exchange is formed in `R`
+    /// ([`screened_core_valence_exchange_in`]).
+    pub fn screened_exchange_in<R: Real + Erfc>(
+        &self,
+        ctx: &Context,
+        r: &[R],
+        l: usize,
+        waves: &[Vec<R>],
+        omega: f64,
+    ) -> Result<DMatrix<R>> {
+        let radials: Vec<Vec<R>> = self
+            .shells
+            .iter()
+            .map(|(_, _, radial)| radial.iter().map(|v| R::constant(*v)).collect())
+            .collect();
+        let core: Vec<CoreShell<'_, R>> = self
+            .shells
+            .iter()
+            .zip(&radials)
+            .map(|((l, occupation, _), radial)| CoreShell {
+                l: *l,
+                occupation: *occupation,
+                radial,
+            })
+            .collect();
+        screened_core_valence_exchange_in(ctx, r, l, waves, &core, self.extent, omega)
     }
 }

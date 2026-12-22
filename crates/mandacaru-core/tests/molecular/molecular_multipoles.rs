@@ -23,16 +23,7 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 
 fn check_origin(integrals: &MolecularIntegrals, label: &str) {

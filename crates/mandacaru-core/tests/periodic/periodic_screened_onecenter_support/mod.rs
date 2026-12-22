@@ -5,7 +5,8 @@
 use mandacaru_math::{Context, C64};
 use mandacaru_paw::{
     onecenter::Basis, pair_tables::layout, pair_tables::Projector, record::PawDataset,
-    screened_atom::screened, screened_atom::ScreenedAtom, species_tables::SpeciesTables,
+    screened_atom::screened, screened_atom::screened_hybrid, screened_atom::ScreenedAtom,
+    species_tables::SpeciesTables,
 };
 use mandacaru_periodic::screened_onecenter::harmonic_rotation;
 use nalgebra::DMatrix;
@@ -34,6 +35,25 @@ pub fn terms(
     let projectors = layout(&view);
     (
         screened(ctx, &view, &projectors, OMEGA).unwrap(),
+        projectors,
+    )
+}
+
+/// [`terms`] of the screened hybrid the crystal forms its spheres from
+/// (`screened_hybrid`: the frozen exchange of the sphere replaced at weight one inside `V` and the
+/// constant, for the exact-exchange `FRACTION`).
+pub fn hybrid_terms(
+    ctx: &Context,
+    set: &str,
+    symbol: &str,
+    basis: Basis,
+) -> (ScreenedAtom, Vec<Projector>) {
+    let record = read(ctx, set, symbol);
+    let tables = SpeciesTables::from_record(ctx, &record, basis).unwrap();
+    let view = tables.view();
+    let projectors = layout(&view);
+    (
+        screened_hybrid(ctx, &view, &projectors, OMEGA, FRACTION).unwrap(),
         projectors,
     )
 }

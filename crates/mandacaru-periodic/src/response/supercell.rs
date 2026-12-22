@@ -28,43 +28,47 @@ use super::{
         invalid,
         pairing::{Conjugation, Pairing},
         setup::{
-            electrostatics::ion_charge,
+            electrostatics::ion_charge_in,
             gradients::ion_constants_strain,
             provider::{Fields, SetupDerivatives},
             strain_grid::{ions_strain, kernel_strain},
             strain_provider::{StrainFields, StrainSetup, XcFields},
         },
-        solver,
+        solver::{self, Solvable},
         stress_terms::{self, electrostatic::voigt, Directions, Strain},
         Crystal,
     },
     setup::Setup,
 };
-use mandacaru_math::{storage::StoredMatrix, Error, Result, C64};
+use mandacaru_math::{archive::Scalar, fft::Fft3, storage::StoredMatrix, Error, Real, Result};
+use num_complex::Complex;
 
-struct PreparedOneBody {
+struct PreparedOneBody<R: Real> {
     setup: Setup,
     layout: crate::gradient::Layout,
     so_projectors: Vec<crate::setup::spheres::Projector>,
     so_couplings:
         std::collections::BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>,
-    density_g: Vec<C64>,
-    weights: Vec<C64>,
-    q: Vec<C64>,
-    potential: Vec<f64>,
-    moments: Vec<C64>,
-    extra: [Matrix; 1],
-    volume: f64,
+    density_g: Vec<Complex<R>>,
+    weights: Vec<Complex<R>>,
+    q: Vec<Complex<R>>,
+    potential: Vec<R>,
+    moments: Vec<Complex<R>>,
+    extra: [Matrix<R>; 1],
+    volume: R,
     cells: usize,
 }
 
-fn prepare_one_body(
-    c: &Crystal,
-    densities: &[Matrix],
-    weighted: &[Matrix],
-    onsite: &Matrix,
+fn prepare_one_body<R: Solvable>(
+    c: &Crystal<R>,
+    densities: &[Matrix<R>],
+    weighted: &[Matrix<R>],
+    onsite: &Matrix<R>,
     pairing: &Pairing,
-) -> Result<PreparedOneBody> {
+) -> Result<PreparedOneBody<R>>
+where
+    Complex<R>: Scalar,
+{
     if c.spins != 1 || c.hubbard.is_some() || c.hybrid.is_some() {
         return Err(Error::Unsupported(
             "the PAW-LCAO supercell's force takes a crystal with one spin channel (scalar or \
@@ -111,22 +115,22 @@ fn prepare_one_body(
     let (rho, q) = if c.spinor {
         solver::density(c, &stored)?
     } else {
-        let at: Vec<(usize, f64)> = visited.iter().copied().zip(k_weights).collect();
+        let at: Vec<(usize, R)> = visited
+            .iter()
+            .copied()
+            .zip(k_weights.iter().map(|w| R::constant(*w)))
+            .collect();
         let pairs = pairing
             .is_paired()
             .then(|| Conjugation::of(super::description(c)?))
             .transpose()?;
         solver::density_over(c, &stored, &at, pairs.as_ref())?
     };
-    let mut fft = solver::GridFft::for_crystal(c)?;
-    let density_g = solver::reciprocal(c, &mut fft, &rho.as_slice()[..n])?;
-    let volume = n as f64 * c.grid.index.dv();
-    let weights: Vec<C64> = density_g
-        .as_slice()
-        .iter()
-        .zip(c.kernel.as_slice())
-        .map(|(g, kernel)| g.conj() * (kernel / volume))
-        .collect();
+    let mut fft = Fft3::<R>::new(&c.context, c.grid.index.shape())?;
+    let density_g = solver::reciprocal_in(c, &mut fft, &rho.as_slice()[..n])?;
+    let volume = R::constant(n as f64 * c.grid.index.dv());
+    let mut weights: Vec<Complex<R>> = density_g.as_slice().to_vec();
+    crate::solver::fields::weigh_by_coulomb(c, &mut weights)?;
     let (potential, moments) = solver::bare_fields(c)?;
     let extra = [if c.spinor {
         crate::gradient::spinor::doubled(onsite)
@@ -170,13 +174,16 @@ fn prepare_one_body(
 /// spin-major): its provider works in the doubled frame (`I2 x` the scalar operators, the
 /// one-center operator doubled here), which contracts the spin-free operators with
 /// `D_uu + D_dd`, and adds the spin-orbit projector term (`spin_orbit_rows` / `_columns`).
-pub fn one_body_gradient(
-    c: &Crystal,
-    densities: &[Matrix],
-    weighted: &[Matrix],
-    onsite: &Matrix,
+pub fn one_body_gradient<R: Solvable>(
+    c: &Crystal<R>,
+    densities: &[Matrix<R>],
+    weighted: &[Matrix<R>],
+    onsite: &Matrix<R>,
     pairing: &Pairing,
-) -> Result<Breakdown> {
+) -> Result<Breakdown>
+where
+    Complex<R>: Scalar,
+{
     let prepared = prepare_one_body(c, densities, weighted, onsite, pairing)?;
     let ctx = &c.context;
     let cores = prepared.setup.cores()?;
@@ -184,7 +191,7 @@ pub fn one_body_gradient(
         ctx,
         prepared.setup.inputs(c, &cores),
         prepared.layout,
-        prepared.setup.operators(),
+        prepared.setup.operators().rounded::<R>(),
     )?;
     if c.spinor {
         provider = provider.with_spin_orbit(&prepared.so_projectors, &prepared.so_couplings)?;
@@ -192,7 +199,7 @@ pub fn one_body_gradient(
     let n = c.grid.index.points();
     let fields = Fields::new(
         vec![prepared.potential],
-        vec![0.; n],
+        vec![R::ZERO; n],
         prepared.weights,
         prepared.moments,
     );
@@ -200,15 +207,17 @@ pub fn one_body_gradient(
         (densities[k].clone(), weighted[k].clone())
     })?;
     let atoms = provider.layout().atoms;
-    let scale = prepared.cells as f64;
+    let scale = R::constant(prepared.cells as f64);
     let q = &prepared.q;
+    let reported =
+        |v: Vec<[R; 3]>| -> Vec<[f64; 3]> { v.into_iter().map(|row| row.map(R::report)).collect() };
     let mut breakdown = Breakdown {
-        overlap: matrix.overlap,
-        kinetic: matrix.kinetic,
-        local: matrix.local,
-        short_range: matrix.short_range,
-        projection_rows: matrix.rows,
-        projection_columns: matrix.columns,
+        overlap: reported(matrix.overlap),
+        kinetic: reported(matrix.kinetic),
+        local: reported(matrix.local),
+        short_range: reported(matrix.short_range),
+        projection_rows: reported(matrix.rows),
+        projection_columns: reported(matrix.columns),
         hats: vec![[0.; 3]; atoms],
         ion: vec![[0.; 3]; atoms],
         dense: vec![[0.; 3]; atoms],
@@ -216,8 +225,8 @@ pub fn one_body_gradient(
         core: vec![[0.; 3]; atoms],
         kinetic_density: vec![[0.; 3]; atoms],
         core_kinetic: vec![[0.; 3]; atoms],
-        spin_orbit_rows: matrix.spin_orbit.rows,
-        spin_orbit_columns: matrix.spin_orbit.columns,
+        spin_orbit_rows: reported(matrix.spin_orbit.rows),
+        spin_orbit_columns: reported(matrix.spin_orbit.columns),
         exchange_phase: vec![[0.; 3]; atoms],
         exchange_functions: vec![[0.; 3]; atoms],
         exchange_rows: vec![[0.; 3]; atoms],
@@ -225,16 +234,19 @@ pub fn one_body_gradient(
     };
     for atom in 0..atoms {
         for axis in 0..3 {
-            breakdown.ion[atom][axis] = provider.ion_overlap(&fields, atom, axis)?
-                + scale * provider.ion_energy(atom, axis)?;
+            breakdown.ion[atom][axis] = (provider.ion_overlap(&fields, atom, axis)?
+                + scale * provider.ion_energy(atom, axis)?)
+            .report();
             let dense = provider.dense(atom, axis)?;
             breakdown.dense[atom][axis] = q
                 .iter()
                 .enumerate()
-                .map(|(a, qa)| qa.conj() * dense.uion[a] + qa * dense.linear[a])
-                .sum::<C64>()
-                .re;
-            breakdown.constants[atom][axis] = scale * provider.constant(atom, axis)?;
+                .fold(Complex::new(R::ZERO, R::ZERO), |sum, (a, qa)| {
+                    sum + qa.conj() * dense.uion[a] + *qa * dense.linear[a]
+                })
+                .re
+                .report();
+            breakdown.constants[atom][axis] = (scale * provider.constant(atom, axis)?).report();
         }
     }
     Ok(breakdown)
@@ -242,18 +254,26 @@ pub fn one_body_gradient(
 
 /// `dE/d eps_ab` (Hartree, all 9 entries) of `sum_k w_k Re tr[D(k) h(k) - W(k) S(k)] + N (e_ion + c_ion)`
 /// on the crystal `c` of the supercell's mesh (counterpart of [`one_body_gradient`] for crystal strain).
-pub fn one_body_stress(
-    c: &Crystal,
-    densities: &[Matrix],
-    weighted: &[Matrix],
-    onsite: &Matrix,
+pub fn one_body_stress<R: Solvable>(
+    c: &Crystal<R>,
+    densities: &[Matrix<R>],
+    weighted: &[Matrix<R>],
+    onsite: &Matrix<R>,
     pairing: &Pairing,
-) -> Result<stress_terms::Breakdown> {
+) -> Result<stress_terms::Breakdown>
+where
+    Complex<R>: Scalar,
+{
     let prepared = prepare_one_body(c, densities, weighted, onsite, pairing)?;
     let ctx = &c.context;
     let cores = prepared.setup.cores()?;
     let inputs = prepared.setup.inputs(c, &cores);
-    let mut strain = StrainSetup::new(ctx, inputs, prepared.layout, prepared.setup.operators())?;
+    let mut strain = StrainSetup::new(
+        ctx,
+        inputs,
+        prepared.layout,
+        prepared.setup.operators().rounded::<R>(),
+    )?;
     strain.set_directions(Directions::all_entries(None));
     if c.spinor {
         strain = strain.with_spin_orbit(&prepared.so_projectors, &prepared.so_couplings)?;
@@ -265,8 +285,8 @@ pub fn one_body_stress(
         weights: prepared.weights.clone(),
         density: prepared.density_g.clone(),
         xc: XcFields {
-            energy: 0.,
-            potential: vec![0.; n],
+            energy: R::ZERO,
+            potential: vec![R::ZERO; n],
             gradients: None,
             flux: None,
             nonlocal: None,
@@ -277,48 +297,49 @@ pub fn one_body_stress(
         stress_terms::pulay::contract_matrices(&strain, &fields, Some(&prepared.extra), |_, k| {
             (densities[k].clone(), weighted[k].clone())
         })?;
-    let dk = kernel_strain::<f64>(ctx, &c.grid)?;
-    let di = ions_strain(ctx, &c.grid, &inputs.sites)?;
-    let ion_g = ion_charge(ctx, &c.grid, &inputs.sites)?;
+    let dk = kernel_strain::<R>(ctx, &c.grid)?;
+    let di = ions_strain::<R>(ctx, &c.grid, &inputs.sites)?;
+    let ion_g = ion_charge_in::<R>(ctx, &c.grid, &inputs.sites)?;
     let dense_data = strain.dense()?;
     let const_s = ion_constants_strain(&inputs.sites)?;
-    let scale = prepared.cells as f64;
+    let scale = R::constant(prepared.cells as f64);
     let mut kernel = [[0.; 3]; 3];
     let mut ions = [[0.; 3]; 3];
     let mut dense = [[0.; 3]; 3];
     let mut linear = [[0.; 3]; 3];
     let mut constants = [[0.; 3]; 3];
+    let zero = R::ZERO;
     for a in 0..3 {
         for b in 0..3 {
             let row = voigt(a, b);
             let dk_row = &dk.as_slice()[row * n..(row + 1) * n];
             let di_row = &di.as_slice()[row * n..(row + 1) * n];
-            kernel[a][b] = dk_row
+            kernel[a][b] = (dk_row
                 .iter()
                 .zip(prepared.density_g.iter().zip(ion_g.as_slice()))
-                .map(|(d, (r, i))| d * (r.conj() * i).re)
-                .sum::<f64>()
-                / prepared.volume;
-            ions[a][b] = prepared
+                .fold(zero, |sum, (d, (r, i))| sum + *d * (r.conj() * *i).re)
+                / prepared.volume)
+                .report();
+            ions[a][b] = (prepared
                 .weights
                 .iter()
                 .zip(di_row)
-                .map(|(w, d)| (w * d).re)
-                .sum::<f64>()
-                + scale * dense_data.e_ion[a][b];
+                .fold(zero, |sum, (w, d)| sum + (*w * *d).re)
+                + scale * dense_data.e_ion[a][b])
+                .report();
             dense[a][b] = prepared
                 .q
                 .iter()
                 .zip(&dense_data.u_ion[a][b])
-                .map(|(qa, u)| (qa.conj() * u).re)
-                .sum();
+                .fold(zero, |sum, (qa, u)| sum + (qa.conj() * *u).re)
+                .report();
             linear[a][b] = prepared
                 .q
                 .iter()
                 .zip(&dense_data.linear[a][b])
-                .map(|(qa, l)| (qa * l).re)
-                .sum();
-            constants[a][b] = scale * const_s[a][b];
+                .fold(zero, |sum, (qa, l)| sum + (*qa * *l).re)
+                .report();
+            constants[a][b] = (scale * R::constant(const_s[a][b])).report();
         }
     }
     Ok(stress_terms::Breakdown {

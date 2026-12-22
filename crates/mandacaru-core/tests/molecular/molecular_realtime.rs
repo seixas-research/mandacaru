@@ -924,7 +924,6 @@ fn in_the_velocity_gauge_tau_tilde_keeps_the_partial_cores_share() {
 
 #[test]
 fn float32_molecular_realtime_matches_float64() {
-    use mandacaru_math::storage::Precision;
     use mandacaru_math::{Geometry, LengthUnit, SpatialGrid};
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let geometry = Geometry::new(
@@ -938,15 +937,18 @@ fn float32_molecular_realtime_matches_float64() {
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
 
-    let run = |prec: Precision| {
-        let integrals = MolecularIntegrals::new(
-            &ctx,
+    fn run<R: mandacaru_molecular::real::MolecularReal>(
+        ctx: &Context,
+        geometry: &Geometry,
+        grid: &SpatialGrid,
+    ) -> RealTime {
+        let integrals = MolecularIntegrals::<R>::new_in(
+            ctx,
             geometry.clone(),
             grid.clone(),
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            prec,
         )
         .unwrap();
         let state = integrals
@@ -967,10 +969,10 @@ fn float32_molecular_realtime_matches_float64() {
             max_energy_drift: None,
         };
         propagate(&integrals, &state, &req).unwrap()
-    };
+    }
 
-    let r64 = run(Precision::Float64);
-    let r32 = run(Precision::Float32);
+    let r64 = run::<f64>(&ctx, &geometry, &grid);
+    let r32 = run::<f32>(&ctx, &geometry, &grid);
     for (a, b) in r64.dipole.iter().zip(&r32.dipole) {
         for i in 0..3 {
             assert!(

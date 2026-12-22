@@ -25,7 +25,6 @@ fn integrals(ctx: &Context, numbers: Vec<u8>, positions: Vec<[f64; 3]>) -> Molec
         r#"{"name":"HAO","virtual_orbitals":1}"#,
         "spectral",
         None,
-        Default::default(),
     )
     .unwrap()
 }

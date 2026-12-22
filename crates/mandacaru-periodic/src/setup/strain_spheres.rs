@@ -48,7 +48,7 @@ pub fn projection_strain(
     k: [f64; 3],
     projectors: &[Projector],
 ) -> Result<[[Matrix; 3]; 3]> {
-    let table = ProjectionTable::new(
+    let table = ProjectionTable::<f64>::new(
         ctx,
         shells,
         lattice,

@@ -156,10 +156,11 @@ fn embedding_a_cell_of_a_paw_supercell_recovers_the_whole_chain() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The same-level model of the supercell (its one-body operator, its Coulomb integrals without
-/// the Hartree-Fock model's one-center remainder, and the constant of the crystal) reproduces the
-/// crystal's energy without its exchange-correlation at densities of any electron count: the
-/// whole chain, one cell, the other cells, and a mixture.
+/// The same-level model of the supercell (its one-body operator, its Coulomb integrals with the
+/// spheres' one-center pair terms `1/2 X DeltaW X`, and the constant of the crystal) reproduces
+/// the crystal's energy without its exchange-correlation (the grid's, and the spheres' beyond
+/// first order about the empty spheres) at densities of any electron count: the whole chain, one
+/// cell, the other cells, and a mixture.
 #[test]
 fn embedding_paw_supercell_same_level_model_is_the_crystals_energy_without_exchange_correlation() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
@@ -287,10 +288,11 @@ fn embedding_paw_supercell_float32_recovers_the_whole_chain() {
                 },
             )
             .unwrap();
-        // The float64 value of the same offset is -0.0057 Ha (three cells), with the image terms.
+        // The float64 value of the same offset is 0.0136 Ha (three cells, 0.013583), with the image
+        // terms and the spheres' exact one-center terms in the model.
         let offset = built.report.reference_energy - whole;
         eprintln!("float32 PAW supercell chain: active offset {offset:.6} Ha");
-        assert!((offset + 0.0057).abs() < 3e-3, "{offset:e}");
+        assert!((offset - 0.0136).abs() < 3e-3, "{offset:e}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }

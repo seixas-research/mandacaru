@@ -253,11 +253,18 @@ impl Breakdown {
 
     /// `g_ab = dF/d eps_ab`, the sum of every term.
     pub fn gradient(&self) -> Tensor<f64> {
-        let mut total = [[0.; 3]; 3];
+        self.gradient_in::<f64>()
+    }
+
+    /// [`Self::gradient`] summed in the scalar `R`: each term (every value an exact number of
+    /// `R` for a crystal of that scalar, carried as `f64`) is added in `R`, in the same order, so
+    /// a float32 total carries no float64 accumulation. At `f64` it is [`Self::gradient`].
+    pub fn gradient_in<R: Real>(&self) -> Tensor<R> {
+        let mut total = [[R::ZERO; 3]; 3];
         for (_, term) in self.terms() {
             for a in 0..3 {
                 for b in 0..3 {
-                    total[a][b] += term[a][b];
+                    total[a][b] += R::constant(term[a][b]);
                 }
             }
         }
@@ -267,32 +274,35 @@ impl Breakdown {
 
 /// The stress of a converged crystal.
 #[derive(Clone, Debug)]
-pub struct Stress {
+pub struct Stress<R = f64> {
     pub breakdown: Breakdown,
     /// `g_ab = dF/d eps_ab` (Hartree). For the invariant contraction it is the symmetric part
     /// averaged over the point group (the part `sigma` is made of); for
     /// [`Directions::all_entries`] it is the unsymmetrized `g_ab` (averaged over the group).
-    pub gradient: Tensor<f64>,
+    pub gradient: Tensor<R>,
     /// The cell volume (Bohr^3).
     pub volume: f64,
     /// `sigma_ab = (g_ab + g_ba) / (2 Omega)` (Hartree/Bohr^3).
-    pub sigma: Tensor<f64>,
+    pub sigma: Tensor<R>,
     /// `(g_ab - g_ba) / 2` (Hartree): the torque diagnostic, only for [`Directions::all_entries`]
     /// (it vanishes up to the grid floor for a non-magnetic state with complete (atom, l, m)
     /// shells). `None` otherwise: the symmetric contraction does not see it, and a zero would
     /// read as "no torque".
-    pub antisymmetric: Option<Tensor<f64>>,
+    pub antisymmetric: Option<Tensor<R>>,
 }
 
-impl Stress {
+impl<R: Real> Stress<R> {
+    /// The stress of `breakdown`, summed and divided by the volume in the scalar `R` (the volume
+    /// is geometry, rounded once into it).
     fn new(breakdown: Breakdown, volume: f64, all_entries: bool) -> Self {
-        let gradient = breakdown.gradient();
+        let gradient = breakdown.gradient_in::<R>();
+        let (half, cell) = (R::constant(0.5), R::constant(volume));
         let sigma = std::array::from_fn(|a| {
-            std::array::from_fn(|b| 0.5 * (gradient[a][b] + gradient[b][a]) / volume)
+            std::array::from_fn(|b| half * (gradient[a][b] + gradient[b][a]) / cell)
         });
         let antisymmetric = all_entries.then(|| {
             std::array::from_fn(|a| {
-                std::array::from_fn(|b| 0.5 * (gradient[a][b] - gradient[b][a]))
+                std::array::from_fn(|b| half * (gradient[a][b] - gradient[b][a]))
             })
         });
         Self {
@@ -305,8 +315,21 @@ impl Stress {
     }
 
     /// `-tr(sigma) / 3`.
-    pub fn pressure(&self) -> f64 {
-        -(self.sigma[0][0] + self.sigma[1][1] + self.sigma[2][2]) / 3.
+    pub fn pressure(&self) -> R {
+        -(self.sigma[0][0] + self.sigma[1][1] + self.sigma[2][2]) / R::constant(3.)
+    }
+
+    /// The stress as the `f64` numbers an outside report holds (a Python array, a JSON number):
+    /// every entry is an exact number of `R`, widened here and nowhere inside the calculation.
+    pub fn reported(&self) -> Stress<f64> {
+        let wide = |t: &Tensor<R>| -> Tensor<f64> { t.map(|row| row.map(R::report)) };
+        Stress {
+            breakdown: self.breakdown.clone(),
+            gradient: wide(&self.gradient),
+            volume: self.volume,
+            sigma: wide(&self.sigma),
+            antisymmetric: self.antisymmetric.as_ref().map(wide),
+        }
     }
 }
 
@@ -387,7 +410,7 @@ fn validate<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Resu
 
 /// The stress of a consistent frozen state (no re-diagonalization): refuses what is not
 /// differentiated, contracts every term.
-pub fn stress<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<Stress> {
+pub fn stress<R: Real, S: Strain<R>>(s: &S, frozen: &Frozen<S::Fields, R>) -> Result<Stress<R>> {
     stress_on(s, Ranks::whole(), frozen)
 }
 
@@ -396,7 +419,7 @@ pub(crate) fn stress_on<R: Real, S: Strain<R>>(
     s: &S,
     ranks: Ranks<'_>,
     frozen: &Frozen<S::Fields, R>,
-) -> Result<Stress> {
+) -> Result<Stress<R>> {
     check_request(s.layout())?;
     validate::<R, S>(s, frozen)?;
     Ok(Stress::new(
@@ -413,11 +436,11 @@ pub fn stress_hybrid<R: Real, S: Strain<R>>(
     s: &S,
     frozen: &Frozen<S::Fields, R>,
     exchange: hybrid::Terms,
-) -> Result<Stress> {
+) -> Result<Stress<R>> {
     check_hybrid_request(s.layout())?;
     validate::<R, S>(s, frozen)?;
     let mut breakdown = contract(s, frozen)?;
-    breakdown.exchange = exchange.total();
+    breakdown.exchange = exchange.total_in::<R>().map(|row| row.map(R::report));
     breakdown.exchange_parts = Some(exchange);
     Ok(Stress::new(
         breakdown,

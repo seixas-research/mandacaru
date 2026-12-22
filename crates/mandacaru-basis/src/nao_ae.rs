@@ -1,13 +1,20 @@
 //! All-electron numerical species: confined LDA reference, radial tiers and
 //! three-pass channel Gram–Schmidt. No precomputed atomic orbital tables.
-use super::{invalid, radial::Table};
+use super::{invalid, radial::Table, AtomPotential};
 use mandacaru_math::{kernels, Buffer, Context, Result};
 use mandacaru_models::{
     atom,
-    atom::{AtomOptions, MAX_L},
+    atom::{AtomModel, AtomOptions, MAX_L},
+    configuration::JShares,
+    relativity::Treatment,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+/// The largest `Z h` (`h` the radial step) at which the uniform radial grid is taken to resolve
+/// the 1s core.
+const RESOLUTION: f64 = 0.2;
+/// The highest wall (Hartree) of the scalar-relativistic reference atom.
+const WALL_CAP: f64 = 1e3;
 struct Function {
     l: usize,
     u: Buffer<f64>,
@@ -21,6 +28,19 @@ fn trap(values: impl Iterator<Item = f64>, n: usize, h: f64) -> f64 {
         .sum::<f64>()
         * h
 }
+/// One up to `start`, zero from `end`, a quintic smooth step between (value, slope and curvature
+/// continuous at both ends, and the cube of the distance to the wall near it).
+fn fade(r: f64, start: f64, end: f64) -> f64 {
+    if r <= start {
+        return 1.;
+    }
+    if r >= end {
+        return 0.;
+    }
+    let y = (end - r) / (end - start);
+    y * y * y * (10. - 15. * y + 6. * y * y)
+}
+
 fn wall(r: f64, onset: f64, width: f64, scale: f64) -> f64 {
     if r <= onset {
         0.
@@ -114,13 +134,57 @@ pub fn wall_radii(onset_angstrom: f64, width_angstrom: f64) -> (f64, f64, f64) {
     let width = mandacaru_math::LengthUnit::Angstrom.to_bohr(width_angstrom);
     (onset, width, onset + width)
 }
+/// The radius beyond which every outermost-principal-shell orbital of a free atom holds less
+/// than `fraction` of its charge (the largest over those orbitals).
+fn valence_radius(free: &atom::Atom, fraction: f64) -> f64 {
+    let outer = free.occupations.iter().map(|s| s.0).max().unwrap_or(0);
+    let r = free.r.as_slice();
+    let mut radius = 0f64;
+    for (i, &(n, _, _)) in free.occupations.iter().enumerate() {
+        if n != outer {
+            continue;
+        }
+        let density: Vec<f64> = free.orbitals[i].as_slice().iter().map(|v| v * v).collect();
+        let total: f64 = density.iter().sum();
+        let mut inner = 0.;
+        for (j, d) in density.iter().enumerate() {
+            inner += d;
+            if 1. - inner / total < fraction {
+                radius = radius.max(r[j]);
+                break;
+            }
+        }
+    }
+    radius
+}
 fn real(spec: &Value, name: &str) -> Result<f64> {
     spec[name]
         .as_f64()
         .filter(|v| v.is_finite())
         .ok_or_else(|| invalid(format!("NAO-AE {name} must be finite")))
 }
+/// The level of the atom-centered integration grid a specification asks for (0, 1 or 2; default 1).
+pub fn integration_level(spec: &Value) -> Result<u8> {
+    match spec.get("integration_level") {
+        None => Ok(1),
+        Some(v) if v.is_null() => Ok(1),
+        Some(v) => v
+            .as_u64()
+            .filter(|v| *v <= 2)
+            .map(|v| v as u8)
+            .ok_or_else(|| invalid("NAO-AE integration_level must be 0, 1 or 2")),
+    }
+}
 pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table>)>> {
+    Ok(build_species(ctx, z, spec)?.0)
+}
+/// [`build`] with the free-atom potential of the atomic ZORA kinetic operator when
+/// `relativity` is `"scalar"`.
+pub fn build_species(
+    ctx: &Context,
+    z: u8,
+    spec: &Value,
+) -> Result<(Vec<(usize, Arc<Table>)>, Option<AtomPotential>)> {
     let points = spec["points"]
         .as_u64()
         .and_then(|v| usize::try_from(v).ok())
@@ -154,24 +218,74 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
     {
         return Err(invalid("invalid NAO-AE radial grid, wall or norm options"));
     }
+    // The radial grid is uniform: it resolves the 1s core (width 1/Z) only while `Z h` is small,
+    // so a heavy element gets as many points as that takes (nothing changes up to Z = 32).
+    let points = points.max((z as f64 * r_max / RESOLUTION).ceil() as usize);
+    let relativity = match spec.get("relativity").and_then(Value::as_str) {
+        None | Some("none") => Treatment::None,
+        Some("scalar") => Treatment::Scalar,
+        Some(_) => return Err(invalid("NAO-AE relativity must be \"none\" or \"scalar\"")),
+    };
     let h = r_max / (points as f64 + 1.);
+    let options = AtomOptions {
+        points,
+        r_max,
+        max_iterations: 200,
+        tolerance: 1e-6,
+        mixing: 0.3,
+    };
+    // `valence_tail` (absent, null or 0 switches it off) keeps the wall outside the charge of the
+    // outermost free-atom shell: the wall starts no closer than the radius beyond which that
+    // shell holds less than this fraction of its charge. A diffuse valence shell (an alkali's
+    // s, a group-13 p) is otherwise squeezed by the default onset, which lifts its level by tens
+    // of mHa and lengthens or shortens the bonds.
+    let (onset, end) = match spec.get("valence_tail").filter(|v| !v.is_null()) {
+        None => (onset, end),
+        Some(v) => {
+            let fraction = v
+                .as_f64()
+                .filter(|t| (0. ..1.).contains(t))
+                .ok_or_else(|| invalid("NAO-AE valence_tail must be in [0, 1)"))?;
+            if fraction == 0. {
+                (onset, end)
+            } else {
+                let free = atom::solve(ctx, z, &options, None, None)?;
+                let floor = valence_radius(&free, fraction);
+                if floor > onset {
+                    if floor + width > r_max {
+                        return Err(invalid("NAO-AE valence_tail needs a wall beyond r_max"));
+                    }
+                    (floor, floor + width)
+                } else {
+                    (onset, end)
+                }
+            }
+        }
+    };
     let mut confinement = ctx.allocate::<f64>(points)?;
     for i in 0..points {
         confinement.as_mut_slice()[i] = wall((i + 1) as f64 * h, onset, width, scale);
     }
-    let atom = atom::solve(
-        ctx,
-        z,
-        &AtomOptions {
-            points,
-            r_max,
-            max_iterations: 200,
-            tolerance: 1e-6,
-            mixing: 0.3,
-        },
-        None,
-        Some(confinement.as_slice()),
-    )?;
+    let capped: Vec<f64> = confinement
+        .as_slice()
+        .iter()
+        .map(|v| v.min(WALL_CAP))
+        .collect();
+    let atom = if relativity == Treatment::None {
+        atom::solve(ctx, z, &options, None, Some(confinement.as_slice()))?
+    } else {
+        let model = AtomModel {
+            functional: "lda".to_string(),
+            relativity,
+            j_shares: JShares::LowerFirst,
+        };
+        // The scalar-relativistic radial equation carries the mass factor
+        // `1 + (E - V) alpha^2 / 2`, which the full wall (1e5 Ha) turns negative inside it:
+        // the equation then has spurious nucleus-localized states of energy -1e8 Ha. The wall
+        // of the relativistic atom is capped where the factor stays positive (1e3 Ha still
+        // confines: the decay constant is 45 per Bohr).
+        atom::solve_model(ctx, z, &options, &model, None, Some(&capped))?
+    };
     if !atom.converged {
         return Err(invalid(
             "the native confined LDA reference atom did not converge",
@@ -183,14 +297,53 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
         potential.as_mut_slice()[i] = atom.effective.as_slice()[i] + confinement.as_slice()[i];
     }
     let mut functions = vec![];
-    for &(n, l, _) in &atom.occupations {
-        let (u, energy) = radial_state(ctx, r, potential.as_slice(), l, n, onset + width)?;
+    for (i, &(n, l, _)) in atom.occupations.iter().enumerate() {
+        // The scalar-relativistic shells are the atom's own (its radial equation carries the mass
+        // and Darwin terms); the others are bound states of the confined effective potential.
+        let (u, energy) = if relativity == Treatment::None {
+            radial_state(ctx, r, potential.as_slice(), l, n, onset + width)?
+        } else {
+            let mut u = ctx.allocate::<f64>(points)?;
+            u.as_mut_slice()
+                .copy_from_slice(atom.orbitals[i].as_slice());
+            (u, atom.eigenvalues[i])
+        };
         functions.push(Function {
             l,
             u,
             energy,
             minimal: true,
         });
+    }
+    // The guards against a spurious reference shell: a shell must be normalizable, carry the node
+    // count its label says, and (scalar-relativistic) keep the mass factor positive on the grid.
+    let alpha2 = 1. / (137.035999084_f64 * 137.035999084);
+    for (i, &(n, l, _)) in atom.occupations.iter().enumerate() {
+        let f = &functions[i];
+        let u = f.u.as_slice();
+        let norm2 = trap(u.iter().map(|v| v * v), points, h);
+        let peak = u.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let mut nodes = 0;
+        let mut sign = 0.;
+        for (v, &radius) in u.iter().zip(r) {
+            if radius < end && v.abs() > 1e-6 * peak {
+                if sign * v < 0. {
+                    nodes += 1;
+                }
+                sign = v.signum();
+            }
+        }
+        let mass = (0..points)
+            .map(|k| 1. + (f.energy - atom.effective.as_slice()[k] - capped[k]) * alpha2 / 2.)
+            .fold(f64::INFINITY, f64::min);
+        if !(norm2 > 1e-6) || nodes != n - l - 1 || (relativity != Treatment::None && mass <= 0.) {
+            return Err(invalid(format!(
+                "the NAO-AE reference shell {n}{} of element {z} is spurious (energy {:e} Ha, norm^2 {:e}, {nodes} nodes, smallest mass factor {mass:e}): the wall or the element is outside what the reference atom supports",
+                ["s", "p", "d", "f", "g"].get(l).copied().unwrap_or("?"),
+                f.energy,
+                norm2
+            )));
+        }
     }
     let outer = atom
         .occupations
@@ -215,6 +368,20 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
     let mut extras = vec![];
     if tier >= 1 {
         extras.push((l_max + 2, l_max + 1, outer_radius));
+        // The outermost shell needs its own polarization function. When an inner shell of a
+        // higher angular momentum is valence (the d shell of a transition metal or of a post-
+        // transition element), the function above `l_max` is not it: Br2 without this d shell
+        // is 0.1 A too long and the transition metals have no p function at all.
+        let l_outer = atom
+            .occupations
+            .iter()
+            .filter(|s| s.0 == outer)
+            .map(|s| s.1)
+            .max()
+            .unwrap_or(l_max);
+        if l_outer < l_max {
+            extras.push((l_outer + 2, l_outer + 1, outer_radius));
+        }
         for (&l, &(n, radius)) in &valence {
             extras.push((n + 1, l, 2. * radius));
         }
@@ -263,6 +430,16 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
                 (onset, width, scale),
                 tail,
             )?);
+        }
+    }
+    // The confined solution reaches the wall as a power of the distance to it, so its tabulated
+    // tail would end with a kink (a jump in the slope): it is multiplied by
+    // a quintic smooth step before the functions are orthonormalized, so that every
+    // matrix element is a smooth function of the atoms' positions as a grid point crosses the wall.
+    let window_start = end - 0.5 * width.min(end);
+    for f in functions.iter_mut() {
+        for (u, r) in f.u.as_mut_slice().iter_mut().zip(r) {
+            *u *= fade(*r, window_start, end);
         }
     }
     functions.sort_by_key(|f| {
@@ -344,5 +521,14 @@ pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table
             Arc::new(Table::with_radius(ctx, h, values, f.energy, f.l, end)?),
         ));
     }
-    Ok(tables)
+    let potential = (relativity != Treatment::None).then(|| {
+        let values: Vec<f64> = (0..keep)
+            .map(|i| {
+                let radius = (i + 1) as f64 * h;
+                radius * atom.effective.as_slice()[i] * fade(radius, window_start, end)
+            })
+            .collect();
+        AtomPotential::new(h, z as f64, &values, end)
+    });
+    Ok((tables, potential))
 }

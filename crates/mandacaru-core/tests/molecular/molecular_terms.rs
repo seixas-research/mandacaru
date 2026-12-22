@@ -5,7 +5,7 @@
 //! `d` channel is among them (LDA and PBE; the screened hybrid runs without it).
 use crate::paw_forces_support;
 
-use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_math::{Context, C64};
 use mandacaru_models::term::EnergySlot;
 use mandacaru_molecular::spinor_dft::spinor_response;
 use paw_forces_support::synthetic::{integrals_with, H2};
@@ -28,8 +28,8 @@ fn every_term_agrees_across_the_restricted_unrestricted_and_spinor_forms_of_a_st
         let hubbard = r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#;
         // The synthetic species' spheres are PBE's; the hybrid reads them as the SCF does. The
         // spinor hybrid takes no `+U`: it runs on its own integrals.
-        let corrected = integrals_with(&ctx, &H2, "pbe", Precision::Float64, 2, Some(hubbard));
-        let plain = integrals_with(&ctx, &H2, "pbe", Precision::Float64, 2, None);
+        let corrected = integrals_with(&ctx, &H2, "pbe", 2, Some(hubbard));
+        let plain = integrals_with(&ctx, &H2, "pbe", 2, None);
         let m = corrected.m();
         let d = Matrix::from_fn(m, m, |i, j| {
             let value = if i == j && i < 2 {

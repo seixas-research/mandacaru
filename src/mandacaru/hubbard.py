@@ -66,7 +66,8 @@ def paw_basis(spec, basis):
     option.
 
     The Hubbard shell is the projection on a PAW partial wave of the dataset, so a basis with
-    no dataset (``HAO``, Gaussian families, per-element bases) cannot carry the option.
+    no dataset (``HAO``, Gaussian families, per-element bases) cannot carry the option. The ``NAO-AE``
+    basis takes it on a molecule (the Loewdin-orthonormalized first radial function of the channel).
     """
     if spec is None:
         return None
@@ -74,13 +75,13 @@ def paw_basis(spec, basis):
 
     name, options = resolve_basis(basis)
     family = pseudopotential_family(name)
-    if family is None or family.name not in ("paw-lcao", "upaw-lcao"):
+    if name != "NAO-AE" and (family is None or family.name not in ("paw-lcao", "upaw-lcao")):
         raise ValueError(
             "hubbard_u needs a PAW-LCAO or UPAW-LCAO basis: the correlated shell is the "
             f"projection on a PAW partial wave of the dataset, and basis {name!r} has none; "
             "give basis='PAW-LCAO' (or 'UPAW-LCAO')"
         )
-    return family.name, dict(options)
+    return None if name == "NAO-AE" else (family.name, dict(options))
 
 
 def _occupations(dataset, l: int) -> list[float]:

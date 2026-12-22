@@ -154,6 +154,15 @@ fn a_float32_fully_polarized_spinor_r2scan_reference_responds() {
     let s32 = narrow
         .spinor_kohn_sham_noncollinear("r2scan", 1, &moments, None, &loose)
         .unwrap();
+    println!(
+        "reference: float64 converged {} in {} iterations at {:.9}, float32 converged {} in {} at {:.9}",
+        s64.converged,
+        s64.iterations.len(),
+        s64.electronic_energy,
+        s32.converged,
+        s32.iterations.len(),
+        s32.electronic_energy
+    );
     let mut q = request(None, Approximation::TammDancoff);
     q.num_states = 2;
     q.tolerance = 1e-5;

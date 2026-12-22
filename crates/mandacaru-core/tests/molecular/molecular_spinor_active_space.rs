@@ -105,7 +105,6 @@ fn zero_soc_spinor_mp2_matches_collinear_rhf_mp2() {
             r#"{"name":"HAO","virtual_orbitals":1}"#,
             "spectral",
             None,
-            Default::default(),
         )
         .unwrap();
         let options = ScfOptions {

@@ -3,7 +3,7 @@
 //! Huzinaga projector and the embedded Hamiltonian are the molecule's code. One primitive cell of
 //! a hydrogen-dimer chain is the active subsystem, the rest of the chain its environment.
 use crate::embedding_hamiltonian::parts;
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit};
+use mandacaru_math::{Context, Geometry, LengthUnit};
 use mandacaru_molecular::embedding::{ActiveOptions, EmbeddingOptions, EmbeddingSpec};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
@@ -25,7 +25,6 @@ fn chain(ctx: &Context, cells: usize) -> MolecularIntegrals {
         r#"{"name":"HAO"}"#,
         0.45 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap()
 }

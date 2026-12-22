@@ -17,6 +17,114 @@ use std::f64::consts::PI;
 /// every smaller fraction is worse in both ripple and cost.
 pub const NYQUIST_FRACTION: f64 = 1.0;
 
+/// The grid spacing, in Angstrom, whose Nyquist cutoff is the default filter cutoff: the default
+/// `grid_spacing` of a calculation, so a cell at the default grid gets the same cutoff as the
+/// automatic (Nyquist) filter gives it, and a finer grid keeps the basis.
+pub const DEFAULT_SPACING_ANGSTROM: f64 = 0.2;
+
+/// The default cutoff is reported as capped, with a warning, when the grid spacing in use exceeds
+/// the default's by more than this ratio: a crystal's node count is rounded, which moves its
+/// spacing by a few percent either way.
+pub const CAP_WARN_RATIO: f64 = 1.1;
+
+/// The default filter cutoff on a grid: the Nyquist cutoff of the default grid, capped by the
+/// Nyquist cutoff of the grid in use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DefaultCutoff {
+    /// The cutoff wave vector (1/Bohr).
+    pub k_c: f64,
+    /// The grid in use is coarser than the default grid, so the cap is the cutoff.
+    pub capped: bool,
+    /// The grid is coarser than the default by more than [`CAP_WARN_RATIO`].
+    pub clearly_coarser: bool,
+}
+
+/// The default cutoff for a grid whose coarsest step is `spacing_bohr`.
+pub fn default_cutoff(spacing_bohr: f64) -> Result<DefaultCutoff> {
+    let default_spacing = DEFAULT_SPACING_ANGSTROM * mandacaru_math::units::ANGSTROM_TO_BOHR;
+    let k_default = mandacaru_math::derived::nyquist_wavevector(NYQUIST_FRACTION, default_spacing)?;
+    let k_grid = mandacaru_math::derived::nyquist_wavevector(NYQUIST_FRACTION, spacing_bohr)?;
+    // A spacing equal to the default's up to rounding of its last digits is the default grid.
+    let capped = spacing_bohr > default_spacing * (1.0 + 1e-9);
+    Ok(DefaultCutoff {
+        k_c: if capped { k_grid } else { k_default },
+        capped,
+        clearly_coarser: spacing_bohr > CAP_WARN_RATIO * default_spacing,
+    })
+}
+
+/// What a `filter_cutoff` option that is on says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spec {
+    /// The Nyquist cutoff of the grid in use (`"auto"`).
+    Auto,
+    /// The Nyquist cutoff of the default grid, capped by the grid in use (`"default"`).
+    Default,
+    /// A kinetic-energy cutoff in eV.
+    EnergyEv(f64),
+}
+
+/// A resolved `filter_cutoff` option.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resolution {
+    /// The cutoff wave vector (1/Bohr).
+    pub k_c: f64,
+    /// What a crystal request carries: `None` when the cutoff follows the grid in use (`Auto`, or
+    /// `Default` capped), which the setup holds across a fixed-count scan; else `k_c`.
+    pub request: Option<f64>,
+    /// The default is capped by a grid coarser than the default grid.
+    pub capped: bool,
+    /// The grid is coarser than the default by more than [`CAP_WARN_RATIO`].
+    pub clearly_coarser: bool,
+}
+
+/// Resolve `spec` on a grid whose coarsest step is `spacing_bohr` (needed unless `spec` is an energy).
+pub fn resolve(spec: Spec, spacing_bohr: Option<f64>) -> Result<Resolution> {
+    let spacing = |name: &str| -> Result<f64> {
+        let h = spacing_bohr.ok_or_else(|| {
+            invalid(format!(
+                "filter_cutoff={name:?} needs the grid spacing; pass spacing_bohr (or give an explicit cutoff in eV)"
+            ))
+        })?;
+        if h <= 0.0 {
+            return Err(invalid(format!(
+                "the grid spacing must be positive, got {h}"
+            )));
+        }
+        Ok(h)
+    };
+    match spec {
+        Spec::EnergyEv(e) => {
+            let k_c = mandacaru_math::derived::free_wavevector(e)?;
+            Ok(Resolution {
+                k_c,
+                request: Some(k_c),
+                capped: false,
+                clearly_coarser: false,
+            })
+        }
+        Spec::Auto => {
+            let k_c =
+                mandacaru_math::derived::nyquist_wavevector(NYQUIST_FRACTION, spacing("auto")?)?;
+            Ok(Resolution {
+                k_c,
+                request: None,
+                capped: false,
+                clearly_coarser: false,
+            })
+        }
+        Spec::Default => {
+            let d = default_cutoff(spacing("default")?)?;
+            Ok(Resolution {
+                k_c: d.k_c,
+                request: if d.capped { None } else { Some(d.k_c) },
+                capped: d.capped,
+                clearly_coarser: d.clearly_coarser,
+            })
+        }
+    }
+}
+
 /// Width of the `k`-space roll-off, as a fraction of `k_c`: the window is 1 below
 /// `(1 - rolloff) k_c` and reaches 0 at `k_c`. A hard step rings with a
 /// `sin(k_c r)/r` tail that only decays as `1/r`; a raised cosine over a quarter of

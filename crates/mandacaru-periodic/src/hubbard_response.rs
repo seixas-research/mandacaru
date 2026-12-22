@@ -11,9 +11,11 @@
 
 use super::{invalid, Crystal, Options as PeriodicOptions, PeriodicResult};
 use crate::hubbard::Spec;
+use crate::real::PeriodicReal;
+use crate::solver::Solvable;
+use mandacaru_math::archive::Scalar;
 use mandacaru_math::storage::MatrixSource;
 use mandacaru_math::Result;
-use mandacaru_math::C64;
 use mandacaru_models::hubbard::Form;
 use mandacaru_models::{
     hubbard_response as model_hr, hubbard_response::sum_over_states,
@@ -23,14 +25,15 @@ use mandacaru_models::{
     hubbard_response::NO_SLOPE,
 };
 use nalgebra::DMatrix;
+use num_complex::Complex;
 
-type Matrix = DMatrix<C64>;
+type Matrix<R> = DMatrix<Complex<R>>;
 
 /// The linear response of the shell occupations is refused for a hybrid, by name: its exchange
 /// kernel responds, so the Kohn-Sham `chi^0` is not defined
 /// ([`Use::Response`](mandacaru_models::hubbard_request::Use::Response); permanent). Both entries
 /// of this module check it, before the crystal's table is read.
-fn require_scope(crystal: &Crystal) -> Result<()> {
+fn require_scope<R: PeriodicReal>(crystal: &Crystal<R>) -> Result<()> {
     mandacaru_models::hubbard_request::check_scope(
         &crystal.functional,
         crystal.precision.name(),
@@ -40,7 +43,7 @@ fn require_scope(crystal: &Crystal) -> Result<()> {
 
 /// Number of response channels per Hubbard shell: `2` for collinear spin-polarized or magnetic
 /// spinor crystals (`!crystal.time_reversal`), `1` for restricted or time-reversal spinor crystals.
-pub(crate) fn response_channels(c: &Crystal) -> usize {
+pub(crate) fn response_channels<R: PeriodicReal>(c: &Crystal<R>) -> usize {
     if c.spinor && !c.time_reversal {
         2
     } else {
@@ -48,14 +51,20 @@ pub(crate) fn response_channels(c: &Crystal) -> usize {
     }
 }
 
-/// Unit magnetization direction $\hat{\mathbf{m}}_I$ for each spinor shell (`[0, 0, 1]` fallback).
-fn shell_spin_axes(c: &Crystal, spec: &Spec, result: &PeriodicResult) -> Vec<[f64; 3]> {
+/// Unit magnetization direction $\hat{\mathbf{m}}_I$ for each spinor shell (`[0, 0, 1]` fallback),
+/// formed in the scalar of the crystal.
+fn shell_spin_axes<R: PeriodicReal>(
+    c: &Crystal<R>,
+    spec: &Spec,
+    result: &PeriodicResult<R>,
+) -> Vec<[R; 3]> {
     let shells = spec.shells.len();
+    let up = [R::ZERO, R::ZERO, R::ONE];
     if !c.spinor || c.time_reversal {
-        return vec![[0., 0., 1.]; shells];
+        return vec![up; shells];
     }
     let Some(report) = &result.hubbard else {
-        return vec![[0., 0., 1.]; shells];
+        return vec![up; shells];
     };
     (0..shells)
         .map(|i| {
@@ -63,60 +72,64 @@ fn shell_spin_axes(c: &Crystal, spec: &Spec, result: &PeriodicResult) -> Vec<[f6
             let d = 2 * p;
             let occ = report.occupation(0, i);
             if occ.len() != d * d {
-                return [0., 0., 1.];
+                return up;
             }
-            let (mut mx, mut my, mut mz) = (0.0, 0.0, 0.0);
+            let (mut mx, mut my, mut mz) = (R::ZERO, R::ZERO, R::ZERO);
             for a in 0..p {
                 let ud = occ[a * d + (p + a)];
                 let du = occ[(p + a) * d + a];
                 let uu = occ[a * d + a].re;
                 let dd = occ[(p + a) * d + (p + a)].re;
                 mx += (ud + du).re;
-                my += (C64::new(0., 1.) * (ud - du)).re;
+                // Re[i (ud - du)] = -Im(ud - du)
+                my -= (ud - du).im;
                 mz += uu - dd;
             }
-            let norm = (mx * mx + my * my + mz * mz).sqrt();
-            if norm > 1e-4 {
+            let norm = (mx * mx + my * my + mz * mz).root();
+            if norm > R::constant(1e-4) {
                 [mx / norm, my / norm, mz / norm]
             } else {
-                [0., 0., 1.]
+                up
             }
         })
         .collect()
 }
 
-/// Spinor `2x2` matrix for `alpha_+ P_+ + alpha_- P_-` along unit axis `axis`.
-fn spin_shift_matrix(
+/// Spinor `2x2` matrix for `alpha_+ P_+ + alpha_- P_-` along unit axis `axis`; the shifts are the
+/// finite-difference steps of the response kernel, already in the scalar.
+fn spin_shift_matrix<R: PeriodicReal>(
     channels: usize,
-    shifts: &[f64],
+    shifts: &[R],
     shell_idx: usize,
-    axis: [f64; 3],
-) -> [C64; 4] {
+    axis: [R; 3],
+) -> [Complex<R>; 4] {
+    let zero = Complex::new(R::ZERO, R::ZERO);
     if channels == 1 {
-        let a = C64::new(shifts[shell_idx], 0.);
-        return [a, C64::default(), C64::default(), a];
+        let a = Complex::new(shifts[shell_idx], R::ZERO);
+        return [a, zero, zero, a];
     }
     let (ap, am) = (shifts[2 * shell_idx], shifts[2 * shell_idx + 1]);
-    let avg = 0.5 * (ap + am);
-    let diff = 0.5 * (ap - am);
+    let half = R::constant(0.5);
+    let avg = half * (ap + am);
+    let diff = half * (ap - am);
     let [mx, my, mz] = axis;
     [
-        C64::new(avg + diff * mz, 0.),
-        C64::new(diff * mx, -diff * my),
-        C64::new(diff * mx, diff * my),
-        C64::new(avg - diff * mz, 0.),
+        Complex::new(avg + diff * mz, R::ZERO),
+        Complex::new(diff * mx, -(diff * my)),
+        Complex::new(diff * mx, diff * my),
+        Complex::new(avg - diff * mz, R::ZERO),
     ]
 }
 
 /// Assembles PAW projector shift operators (`p x p` scalar, `2p x 2p` spinor).
 /// For `Projector::Raw`, returns `c.spins` k-independent matrices; for `Projector::Orthonormal`,
 /// returns `c.spins * nk` per-k matrices (`spin * nk + k`) with `W (alpha M(k)^{-1}) W^T`.
-fn shift_operators(
-    c: &Crystal,
+fn shift_operators<R: PeriodicReal>(
+    c: &Crystal<R>,
     spec: &Spec,
-    axes: &[[f64; 3]],
-    shifts: &[f64],
-) -> Result<Vec<Matrix>> {
+    axes: &[[R; 3]],
+    shifts: &[R],
+) -> Result<Vec<Matrix<R>>> {
     let p = c.p;
     let channels = response_channels(c);
     if spec.projector == mandacaru_models::hubbard::Projector::Orthonormal {
@@ -124,10 +137,10 @@ fn shift_operators(
         if c.spinor {
             let mut per_k = Vec::with_capacity(nk);
             for point in &c.points {
-                let mut op = Matrix::zeros(2 * p, 2 * p);
+                let mut op = Matrix::<R>::zeros(2 * p, 2 * p);
                 for (shell_idx, shell) in spec.shells.iter().enumerate() {
                     let v = spin_shift_matrix(channels, shifts, shell_idx, axes[shell_idx]);
-                    if v.iter().all(|z| z.norm() == 0.) {
+                    if v.iter().all(|z| z.re == R::ZERO && z.im == R::ZERO) {
                         continue;
                     }
                     let metric = Spec::shell_metric(shell, point)?;
@@ -140,7 +153,7 @@ fn shift_operators(
                                 for j in 0..w {
                                     let pi = shell.projectors[a * w + i];
                                     let pj = shell.projectors[b * w + j];
-                                    let weight = shell.weights[i] * shell.weights[j];
+                                    let weight = R::constant(shell.weights[i] * shell.weights[j]);
                                     for s in 0..2 {
                                         for t in 0..2 {
                                             op[(s * p + pi, t * p + pj)] +=
@@ -159,14 +172,14 @@ fn shift_operators(
         let mut operators = Vec::with_capacity(c.spins * nk);
         for spin in 0..c.spins {
             for point in &c.points {
-                let mut op = Matrix::zeros(p, p);
+                let mut op = Matrix::<R>::zeros(p, p);
                 for (shell_idx, shell) in spec.shells.iter().enumerate() {
                     let alpha = if channels == 1 {
                         shifts[shell_idx]
                     } else {
                         shifts[shell_idx * channels + spin]
                     };
-                    if alpha == 0.0 {
+                    if alpha == R::ZERO {
                         continue;
                     }
                     let metric = Spec::shell_metric(shell, point)?;
@@ -179,7 +192,7 @@ fn shift_operators(
                                 for j in 0..w {
                                     let pi = shell.projectors[a * w + i];
                                     let pj = shell.projectors[b * w + j];
-                                    let weight = shell.weights[i] * shell.weights[j];
+                                    let weight = R::constant(shell.weights[i] * shell.weights[j]);
                                     op[(pi, pj)] += val * weight;
                                 }
                             }
@@ -192,10 +205,10 @@ fn shift_operators(
         return Ok(operators);
     }
     if c.spinor {
-        let mut op = Matrix::zeros(2 * p, 2 * p);
+        let mut op = Matrix::<R>::zeros(2 * p, 2 * p);
         for (shell_idx, shell) in spec.shells.iter().enumerate() {
             let v = spin_shift_matrix(channels, shifts, shell_idx, axes[shell_idx]);
-            if v.iter().all(|z| z.norm() == 0.) {
+            if v.iter().all(|z| z.re == R::ZERO && z.im == R::ZERO) {
                 continue;
             }
             let (p_shell, w) = (shell.size(), shell.weights.len());
@@ -204,7 +217,7 @@ fn shift_operators(
                     for j in 0..w {
                         let pi = shell.projectors[a * w + i];
                         let pj = shell.projectors[a * w + j];
-                        let weight = shell.weights[i] * shell.weights[j];
+                        let weight = R::constant(shell.weights[i] * shell.weights[j]);
                         for s in 0..2 {
                             for t in 0..2 {
                                 op[(s * p + pi, t * p + pj)] += v[s * 2 + t] * weight;
@@ -216,7 +229,7 @@ fn shift_operators(
         }
         return Ok(vec![op]);
     }
-    let mut operators = vec![Matrix::zeros(p, p); c.spins];
+    let mut operators = vec![Matrix::<R>::zeros(p, p); c.spins];
     for (shell_idx, shell) in spec.shells.iter().enumerate() {
         let (p_shell, w) = (shell.size(), shell.weights.len());
         for spin in 0..c.spins {
@@ -225,7 +238,7 @@ fn shift_operators(
             } else {
                 shifts[shell_idx * channels + spin]
             };
-            if alpha == 0.0 {
+            if alpha == R::ZERO {
                 continue;
             }
             let op = &mut operators[spin];
@@ -234,8 +247,8 @@ fn shift_operators(
                     for j in 0..w {
                         let pi = shell.projectors[a * w + i];
                         let pj = shell.projectors[a * w + j];
-                        let weight = shell.weights[i] * shell.weights[j];
-                        op[(pi, pj)] += C64::new(alpha * weight, 0.);
+                        let weight = R::constant(shell.weights[i] * shell.weights[j]);
+                        op[(pi, pj)] += Complex::new(alpha * weight, R::ZERO);
                     }
                 }
             }
@@ -244,17 +257,18 @@ fn shift_operators(
     Ok(operators)
 }
 
-/// Extracts scalar occupations matching the `Probe` convention:
+/// Extracts scalar occupations matching the `Probe` convention (formed in the scalar of the
+/// crystal, which is the scalar the response kernel runs in):
 /// - Restricted ($c.spins == 1$, non-spinor): $2 \times \mathrm{Tr}(n)$.
 /// - Time-reversal spinor: $\mathrm{Tr}(n)$ (`channels = 1`).
 /// - Magnetic spinor: $(N_+, N_-)$ projected along $\hat{\mathbf{m}}_I$ (`channels = 2`).
 /// - Collinear spin-polarized ($c.spins == 2$): per-spin $\mathrm{Tr}(n_s)$ (`channels = 2`).
-fn extract_scalar_occupations(
-    c: &Crystal,
+fn extract_scalar_occupations<R: PeriodicReal>(
+    c: &Crystal<R>,
     spec: &Spec,
-    axes: &[[f64; 3]],
-    matrices: &[Vec<C64>],
-) -> Result<Vec<f64>> {
+    axes: &[[R; 3]],
+    matrices: &[Vec<Complex<R>>],
+) -> Result<Vec<R>> {
     let shells = spec.shells.len();
     let channels = response_channels(c);
     let mut out = Vec::with_capacity(shells * channels);
@@ -263,7 +277,7 @@ fn extract_scalar_occupations(
             let p = shell.size();
             let d = 2 * p;
             let occ = &matrices[shell_idx];
-            let (mut n_tot, mut mx, mut my, mut mz) = (0.0, 0.0, 0.0, 0.0);
+            let (mut n_tot, mut mx, mut my, mut mz) = (R::ZERO, R::ZERO, R::ZERO, R::ZERO);
             for a in 0..p {
                 let uu = occ[a * d + a].re;
                 let dd = occ[(p + a) * d + (p + a)].re;
@@ -271,13 +285,14 @@ fn extract_scalar_occupations(
                 let du = occ[(p + a) * d + a];
                 n_tot += uu + dd;
                 mx += (ud + du).re;
-                my += (C64::new(0., 1.) * (ud - du)).re;
+                my -= (ud - du).im;
                 mz += uu - dd;
             }
             let [hx, hy, hz] = axes[shell_idx];
             let m_proj = hx * mx + hy * my + hz * mz;
-            out.push(0.5 * (n_tot + m_proj));
-            out.push(0.5 * (n_tot - m_proj));
+            let half = R::constant(0.5);
+            out.push(half * (n_tot + m_proj));
+            out.push(half * (n_tot - m_proj));
         }
         return Ok(out);
     }
@@ -286,30 +301,33 @@ fn extract_scalar_occupations(
         let d = if c.spinor { 2 * p } else { p };
         for spin in 0..channels {
             let occ = &matrices[spin * shells + shell_idx];
-            let trace = (0..d).map(|a| occ[a * d + a].re).sum::<f64>();
-            out.push(c.degeneracy() * trace);
+            let trace = (0..d).fold(R::ZERO, |sum, a| sum + occ[a * d + a].re);
+            out.push(R::constant(c.degeneracy()) * trace);
         }
     }
     Ok(out)
 }
 
 /// A linear-response probe evaluating crystal shell occupations under potential shifts.
-pub struct PeriodicProbe<'a> {
-    pub crystal: &'a Crystal,
-    pub ground_state: &'a PeriodicResult,
+pub struct PeriodicProbe<'a, R: PeriodicReal = f64> {
+    pub crystal: &'a Crystal<R>,
+    pub ground_state: &'a PeriodicResult<R>,
     pub options: PeriodicOptions,
     hubbard_override: Option<Spec>,
-    axes: Vec<[f64; 3]>,
+    axes: Vec<[R; 3]>,
 }
 
-impl<'a> PeriodicProbe<'a> {
-    pub fn new(crystal: &'a Crystal, ground_state: &'a PeriodicResult) -> Result<Self> {
+impl<'a, R: Solvable> PeriodicProbe<'a, R>
+where
+    Complex<R>: Scalar,
+{
+    pub fn new(crystal: &'a Crystal<R>, ground_state: &'a PeriodicResult<R>) -> Result<Self> {
         Self::with_hubbard(crystal, ground_state, None)
     }
 
     pub fn with_hubbard(
-        crystal: &'a Crystal,
-        ground_state: &'a PeriodicResult,
+        crystal: &'a Crystal<R>,
+        ground_state: &'a PeriodicResult<R>,
         hubbard_override: Option<Spec>,
     ) -> Result<Self> {
         require_scope(crystal)?;
@@ -343,7 +361,10 @@ impl<'a> PeriodicProbe<'a> {
     }
 }
 
-impl<'a> Probe for PeriodicProbe<'a> {
+impl<'a, R: Solvable> Probe<R> for PeriodicProbe<'a, R>
+where
+    Complex<R>: Scalar,
+{
     fn shells(&self) -> usize {
         self.hubbard_override
             .as_ref()
@@ -355,7 +376,7 @@ impl<'a> Probe for PeriodicProbe<'a> {
         response_channels(self.crystal)
     }
 
-    fn frozen(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn frozen(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         let hub = self.hubbard_spec()?;
         let s_ops = shift_operators(self.crystal, hub, &self.axes, shifts)?;
         let occ_matrices = self.crystal.frozen_occupations_with(
@@ -366,7 +387,7 @@ impl<'a> Probe for PeriodicProbe<'a> {
         extract_scalar_occupations(self.crystal, hub, &self.axes, &occ_matrices)
     }
 
-    fn scf(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn scf(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         let hub = self.hubbard_spec()?;
         let s_ops = shift_operators(self.crystal, hub, &self.axes, shifts)?;
         let res = self.crystal.solve_with_hubbard(
@@ -466,8 +487,60 @@ impl ResponseResult {
     }
 }
 
-/// Evaluates the non-interacting response matrix $\chi^0$ analytically via sum-over-states.
-pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Result<DMatrix<f64>> {
+/// The matrix elements of a shell over the bands, row-major, as the complex numbers the sum over
+/// states takes.
+fn shell_elements<R: PeriodicReal>(
+    matrix: &Matrix<R>,
+    bands: usize,
+    transposed: bool,
+) -> Vec<Complex<R>> {
+    (0..bands)
+        .flat_map(|n| (0..bands).map(move |m| (n, m)))
+        .map(|(n, m)| {
+            if transposed {
+                matrix[(m, n)]
+            } else {
+                matrix[(n, m)]
+            }
+        })
+        .collect()
+}
+
+/// The slopes `f'` of the levels, formed in the scalar of the crystal.
+fn slopes_of<R: PeriodicReal>(levels: &[R], result: &PeriodicResult<R>) -> Vec<R> {
+    let width = R::constant(result.options.width);
+    levels
+        .iter()
+        .map(|e| result.options.smearing.slope((*e - result.fermi) / width) / width)
+        .collect()
+}
+
+/// The shell projector of `shell` at k-point `k`, orthonormalized when the spec asks for it.
+fn effective_projector<R: PeriodicReal>(
+    hub: &Spec,
+    shell: &crate::hubbard::Shell,
+    point: &crate::KPoint<R>,
+) -> Result<Matrix<R>> {
+    let q_raw = Spec::shell_q_raw(shell, &point.projections);
+    if hub.projector == mandacaru_models::hubbard::Projector::Orthonormal {
+        let metric = Spec::shell_metric(shell, point)?;
+        Ok(&q_raw * &metric.inv_sqrt)
+    } else {
+        Ok(q_raw)
+    }
+}
+
+/// Evaluates the non-interacting response matrix $\chi^0$ analytically via sum-over-states: the
+/// shell matrices over the bands are formed in the scalar of the crystal from its eigenvectors, and
+/// the levels, occupations and slopes enter the sum over states of the response kernel in the same
+/// scalar.
+pub fn sum_over_states_chi0<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
+) -> Result<DMatrix<R>>
+where
+    Complex<R>: Scalar,
+{
     require_scope(crystal)?;
     let hub = crystal.hubbard.as_ref().ok_or_else(|| {
         invalid("sum_over_states_chi0 requires a crystal with a hubbard specification")
@@ -477,24 +550,17 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
     let nk = crystal.points.len();
     let m = crystal.bands();
     let degeneracy = crystal.degeneracy();
-    let width = result.options.width;
-    let smearing = result.options.smearing;
     let axes = shell_spin_axes(crystal, hub, result);
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let half = R::constant(0.5);
 
     if crystal.spins == 1 {
-        let mut blocks = Vec::with_capacity(nk);
-        let mut all_elements: Vec<Vec<Vec<C64>>> = Vec::with_capacity(nk);
+        let mut all_elements: Vec<Vec<Vec<Complex<R>>>> = Vec::with_capacity(nk);
         for k in 0..nk {
             let coeff = result.coefficients[k].matrix(&crystal.context)?;
             let mut shell_matrices = Vec::with_capacity(shells * channels);
             for (shell_idx, shell) in hub.shells.iter().enumerate() {
-                let q_raw = Spec::shell_q_raw(shell, &crystal.points[k].projections);
-                let q_eff = if hub.projector == mandacaru_models::hubbard::Projector::Orthonormal {
-                    let metric = Spec::shell_metric(shell, &crystal.points[k])?;
-                    &q_raw * &metric.inv_sqrt
-                } else {
-                    q_raw
-                };
+                let q_eff = effective_projector(hub, shell, &crystal.points[k])?;
                 if crystal.spinor && channels == 2 {
                     let u_mat = coeff.rows(0, crystal.m).adjoint() * &q_eff;
                     let d_mat = coeff.rows(crystal.m, crystal.m).adjoint() * &q_eff;
@@ -504,17 +570,13 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
                     let du = &d_mat * u_mat.adjoint();
                     let [mx, my, mz] = axes[shell_idx];
                     for ch in 0..2 {
-                        let sign = if ch == 0 { 1.0 } else { -1.0 };
-                        let p00 = C64::new(0.5 * (1.0 + sign * mz), 0.0);
-                        let p11 = C64::new(0.5 * (1.0 - sign * mz), 0.0);
-                        let p01 = C64::new(0.5 * sign * mx, -0.5 * sign * my);
-                        let p10 = C64::new(0.5 * sign * mx, 0.5 * sign * my);
+                        let sign = if ch == 0 { R::ONE } else { -R::ONE };
+                        let p00 = Complex::new(half * (R::ONE + sign * mz), R::ZERO);
+                        let p11 = Complex::new(half * (R::ONE - sign * mz), R::ZERO);
+                        let p01 = Complex::new(half * sign * mx, -(half * sign * my));
+                        let p10 = Complex::new(half * sign * mx, half * sign * my);
                         let mat = &uu * p00 + &ud * p01 + &du * p10 + &dd * p11;
-                        let mat_ref = &mat;
-                        let m_shell: Vec<C64> = (0..m)
-                            .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(n_idx, m_idx)]))
-                            .collect();
-                        shell_matrices.push(m_shell);
+                        shell_matrices.push(shell_elements(&mat, m, false));
                     }
                 } else {
                     let mat = if crystal.spinor {
@@ -525,83 +587,61 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
                         let a_mat = coeff.adjoint() * &q_eff;
                         &a_mat * a_mat.adjoint()
                     };
-                    let mat_ref = &mat;
-                    let m_shell: Vec<C64> = (0..m)
-                        .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(m_idx, n_idx)]))
-                        .collect();
-                    shell_matrices.push(m_shell);
+                    shell_matrices.push(shell_elements(&mat, m, true));
                 }
             }
             all_elements.push(shell_matrices);
         }
+        let _ = zero;
 
+        let mut levels = Vec::with_capacity(nk);
         let mut occ_storage = Vec::with_capacity(nk);
         let mut slope_storage = Vec::with_capacity(nk);
         for k in 0..nk {
-            let occ: Vec<f64> = result.occupations[k]
-                .iter()
-                .map(|f| f / degeneracy)
-                .collect();
-            let slopes: Vec<f64> = result.eigenvalues[k]
-                .iter()
-                .map(|e| smearing.slope((e - result.fermi) / width) / width)
-                .collect();
-            occ_storage.push(occ);
-            slope_storage.push(slopes);
+            levels.push(result.eigenvalues[k].clone());
+            occ_storage.push(
+                result.occupations[k]
+                    .iter()
+                    .map(|f| *f / R::constant(degeneracy))
+                    .collect::<Vec<R>>(),
+            );
+            slope_storage.push(slopes_of(&result.eigenvalues[k], result));
         }
-
-        let mut block_slices = Vec::with_capacity(nk);
-        for k in 0..nk {
-            let slices: Vec<&[C64]> = all_elements[k].iter().map(|v| v.as_slice()).collect();
-            block_slices.push(slices);
-        }
-
-        for k in 0..nk {
-            blocks.push(StateBlock {
+        let block_slices: Vec<Vec<&[Complex<R>]>> = all_elements
+            .iter()
+            .map(|shell| shell.iter().map(Vec::as_slice).collect())
+            .collect();
+        let blocks: Vec<StateBlock<R>> = (0..nk)
+            .map(|k| StateBlock {
                 weight: crystal.points[k].weight,
-                levels: &result.eigenvalues[k],
+                levels: &levels[k],
                 occupations: &occ_storage[k],
                 slopes: &slope_storage[k],
                 elements: &block_slices[k],
-            });
-        }
-
+            })
+            .collect();
         let sum = sum_over_states(&blocks, degeneracy)?;
         Ok(sum.total())
     } else {
         let n_dim = shells * channels;
-        let mut pairs = DMatrix::zeros(n_dim, n_dim);
-        let mut s_vec = vec![0.0; n_dim];
-        let mut total_slope = 0.0;
+        let mut pairs = DMatrix::<R>::zeros(n_dim, n_dim);
+        let mut s_vec = vec![R::ZERO; n_dim];
+        let mut total_slope = R::ZERO;
 
         for spin in 0..2 {
             for k in 0..nk {
                 let weight = crystal.points[k].weight;
                 let coeff = result.coefficients[spin * nk + k].matrix(&crystal.context)?;
-                let levels = &result.eigenvalues[spin * nk + k];
-                let occ: Vec<f64> = result.occupations[spin * nk + k].clone();
-                let slopes: Vec<f64> = levels
-                    .iter()
-                    .map(|e| smearing.slope((e - result.fermi) / width) / width)
-                    .collect();
+                let levels = result.eigenvalues[spin * nk + k].clone();
+                let occ = result.occupations[spin * nk + k].clone();
+                let slopes = slopes_of(&result.eigenvalues[spin * nk + k], result);
 
                 let mut shell_matrices = Vec::with_capacity(shells);
                 for shell in &hub.shells {
-                    let q_raw = Spec::shell_q_raw(shell, &crystal.points[k].projections);
-                    let q_eff =
-                        if hub.projector == mandacaru_models::hubbard::Projector::Orthonormal {
-                            let metric = Spec::shell_metric(shell, &crystal.points[k])?;
-                            &q_raw * &metric.inv_sqrt
-                        } else {
-                            q_raw
-                        };
+                    let q_eff = effective_projector(hub, shell, &crystal.points[k])?;
                     let a_mat = coeff.adjoint() * &q_eff;
                     let mat = &a_mat * a_mat.adjoint();
-                    let mat_ref = &mat;
-                    let m_shell: Vec<C64> = (0..m)
-                        .flat_map(|n_idx| (0..m).map(move |m_idx| mat_ref[(m_idx, n_idx)]))
-                        .collect();
-                    shell_matrices.push(m_shell);
+                    shell_matrices.push(shell_elements(&mat, m, true));
                 }
 
                 for n_idx in 0..m {
@@ -613,8 +653,8 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
                     }
                     for m_idx in 0..m {
                         let gap = levels[n_idx] - levels[m_idx];
-                        let c = if gap.abs() < DEGENERATE {
-                            0.5 * (slopes[n_idx] + slopes[m_idx])
+                        let c = if gap.mag() < R::constant(DEGENERATE) {
+                            half * (slopes[n_idx] + slopes[m_idx])
                         } else {
                             (occ[n_idx] - occ[m_idx]) / gap
                         };
@@ -632,7 +672,13 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
             }
         }
 
-        let fermi = if total_slope.abs() < NO_SLOPE {
+        // `NO_SLOPE`, or the smallest normal number where `R` cannot hold it.
+        let floor = if R::constant(NO_SLOPE) > R::TINY {
+            R::constant(NO_SLOPE)
+        } else {
+            R::TINY
+        };
+        let fermi = if total_slope.mag() < floor {
             DMatrix::zeros(n_dim, n_dim)
         } else {
             DMatrix::from_fn(n_dim, n_dim, |i, j| -s_vec[i] * s_vec[j] / total_slope)
@@ -643,11 +689,14 @@ pub fn sum_over_states_chi0(crystal: &Crystal, result: &PeriodicResult) -> Resul
 }
 
 /// Evaluates the linear-response Hubbard interaction matrix using the converged ground state of `crystal`.
-pub fn hubbard_response(
-    crystal: &Crystal,
-    result: &PeriodicResult,
+pub fn hubbard_response<R: Solvable>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
     alphas: &[f64],
-) -> Result<ResponseResult> {
+) -> Result<ResponseResult>
+where
+    Complex<R>: Scalar,
+{
     if alphas.is_empty() {
         return Err(invalid("alphas cannot be empty"));
     }
@@ -663,7 +712,10 @@ pub fn hubbard_response(
 /// Identifies symmetry-equivalent full-mesh shell columns when crystal space-group
 /// operations map Hubbard shells bijectively with matching species, `l`, `U`, `J`, total charge,
 /// and magnetic moment magnitude (`flip` if moments reverse sign).
-pub fn detect_column_sources(crystal: &Crystal, result: &PeriodicResult) -> Vec<ColumnSource> {
+pub fn detect_column_sources<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
+) -> Vec<ColumnSource> {
     let Some(spec) = &crystal.hubbard else {
         return Vec::new();
     };
@@ -688,15 +740,17 @@ pub fn detect_column_sources(crystal: &Crystal, result: &PeriodicResult) -> Vec<
         .map(|i| {
             let p = spec.shells[i].size();
             (0..crystal.spins)
-                .map(|s| crystal.degeneracy() * report.occupation_trace(s, i, p))
-                .sum()
+                .fold(R::ZERO, |sum, s| {
+                    sum + R::constant(crystal.degeneracy()) * report.occupation_trace(s, i, p)
+                })
+                .report()
         })
         .collect();
     let moments: Vec<f64> = if crystal.spins == 2 {
         (0..n)
             .map(|i| {
                 let p = spec.shells[i].size();
-                report.occupation_trace(0, i, p) - report.occupation_trace(1, i, p)
+                (report.occupation_trace(0, i, p) - report.occupation_trace(1, i, p)).report()
             })
             .collect()
     } else if crystal.spinor && !crystal.time_reversal {
@@ -706,15 +760,15 @@ pub fn detect_column_sources(crystal: &Crystal, result: &PeriodicResult) -> Vec<
                 let p = spec.shells[i].size();
                 let d = 2 * p;
                 let occ = report.occupation(0, i);
-                let (mut mx, mut my, mut mz) = (0., 0., 0.);
+                let (mut mx, mut my, mut mz) = (R::ZERO, R::ZERO, R::ZERO);
                 for a in 0..p {
                     let ud = occ[a * d + (p + a)];
                     let du = occ[(p + a) * d + a];
                     mx += (ud + du).re;
-                    my += (C64::new(0., 1.) * (ud - du)).re;
+                    my -= (ud - du).im;
                     mz += occ[a * d + a].re - occ[(p + a) * d + (p + a)].re;
                 }
-                mx * axes[i][0] + my * axes[i][1] + mz * axes[i][2]
+                (mx * axes[i][0] + my * axes[i][1] + mz * axes[i][2]).report()
             })
             .collect()
     } else {
@@ -799,23 +853,29 @@ pub fn detect_column_sources(crystal: &Crystal, result: &PeriodicResult) -> Vec<
 }
 
 /// Evaluates linear-response Hubbard parameters with custom response options.
-pub fn hubbard_response_with_options(
-    crystal: &Crystal,
-    result: &PeriodicResult,
+pub fn hubbard_response_with_options<R: Solvable>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
     options: &Options,
-) -> Result<ResponseResult> {
+) -> Result<ResponseResult>
+where
+    Complex<R>: Scalar,
+{
     let column_sources = detect_column_sources(crystal, result);
     hubbard_response_with_symmetry(crystal, result, options, &column_sources)
 }
 
 /// Evaluates linear-response Hubbard parameters with an explicit `Spec` and `ColumnSource` map.
-pub fn hubbard_response_with_spec_and_symmetry(
-    crystal: &Crystal,
-    result: &PeriodicResult,
+pub fn hubbard_response_with_spec_and_symmetry<R: Solvable>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
     hubbard_override: Option<&Spec>,
     options: &Options,
     column_sources: &[ColumnSource],
-) -> Result<ResponseResult> {
+) -> Result<ResponseResult>
+where
+    Complex<R>: Scalar,
+{
     let mut probe = PeriodicProbe::with_hubbard(crystal, result, hubbard_override.cloned())?;
     let response =
         model_hr::measure_with_symmetry(&crystal.context, &mut probe, options, column_sources)?;
@@ -833,25 +893,31 @@ pub fn hubbard_response_with_spec_and_symmetry(
         .or(crystal.hubbard.as_ref())
         .map(|h| h.shells.iter().map(|s| s.symbol.clone()).collect())
         .unwrap_or_default();
+    // The report boundary: the kernel ran in the crystal's scalar; each number is an exact `R`
+    // value, widened once into the `f64` the result (Python floats, Hubbard parameters) holds.
+    let wide = |m: &DMatrix<R>| m.map(|x| x.report());
     Ok(ResponseResult {
-        u_matrix: response.u.clone(),
-        u_charge,
-        chi0: response.chi0.clone(),
-        chi: response.chi.clone(),
+        u_matrix: wide(&response.u),
+        u_charge: wide(&u_charge),
+        chi0: wide(&response.chi0),
+        chi: wide(&response.chi),
         alphas: options.alphas.clone(),
-        j_response,
+        j_response: j_response.map(|j| j.into_iter().map(|x| x.report()).collect()),
         symbols,
         self_consistent: false,
-        response,
+        response: response.reported(),
     })
 }
 
 /// Evaluates linear-response Hubbard parameters with explicit `ColumnSource` symmetry map.
-pub fn hubbard_response_with_symmetry(
-    crystal: &Crystal,
-    result: &PeriodicResult,
+pub fn hubbard_response_with_symmetry<R: Solvable>(
+    crystal: &Crystal<R>,
+    result: &PeriodicResult<R>,
     options: &Options,
     column_sources: &[ColumnSource],
-) -> Result<ResponseResult> {
+) -> Result<ResponseResult>
+where
+    Complex<R>: Scalar,
+{
     hubbard_response_with_spec_and_symmetry(crystal, result, None, options, column_sources)
 }

@@ -572,18 +572,13 @@ impl<R: MolecularReal> EnergyTerm<Spinor<'_, R>> for ExchangeTerm {
             -R::constant(fraction * screening.constant),
         );
         if let (Some(spin), None) = (screening.spin.as_ref(), system.shared.gradients.as_ref()) {
-            // The spheres' polarization functional is float64: the channels widened exactly, its
-            // operators rounded once.
-            let pauli: [DMatrix<f64>; 4] =
-                std::array::from_fn(|c| fields.channels[c].map(|v| v.widen()));
+            // The spheres' polarization functional runs in the scalar of the calculation.
+            let pauli: [DMatrix<R>; 4] = std::array::from_fn(|c| fields.channels[c].clone());
             let (polarization, operators) = spin.vector_polarization(ctx, &pauli)?;
-            energies.add(
-                EnergySlot::ExactExchange,
-                -R::constant(fraction * polarization),
-            );
+            energies.add(EnergySlot::ExactExchange, -(a * polarization));
             let channels: Vec<Matrix<R>> = operators
                 .iter()
-                .map(|o| round_real::<R>(&(o * -fraction)))
+                .map(|o| o.map(|v| Complex::new(-(v * a), R::ZERO)))
                 .collect();
             matrices.add(0, MatrixSlot::Exchange, lift(&channels, m));
         }

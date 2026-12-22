@@ -5,17 +5,19 @@
 use crate::arrays::{array, copy, error};
 use crate::context::PyContext;
 use crate::geometry::PyGeometry;
-use crate::molecular::{PyIntegrals, PyMeanField, PyModel};
+use crate::molecular::{with_held, Held, Native, PyIntegrals, PyMeanField, PyModel, Source};
 use crate::quantum::{input_state, Input, Problem, PyQuantumProblem};
 use crate::request::{entries, raise};
 use mandacaru_math::storage::Precision;
 use mandacaru_math::units::HARTREE_TO_EV;
+use mandacaru_math::Real;
 use mandacaru_molecular::bloch_path::bloch_path_spectral;
 use mandacaru_molecular::spectral::Poles;
-use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_molecular::transform::Model;
 use mandacaru_molecular::{
     periodic::bloch_spectral, periodic::correlated_bands, periodic::mean_field_bands,
 };
+use mandacaru_molecular::{MeanField, MolecularIntegrals};
 use mandacaru_periodic::space_group::{detect, Magnetism, Structure, Tolerances};
 use mandacaru_periodic::tetrahedron::TetrahedronMesh;
 use num_complex::Complex;
@@ -42,20 +44,36 @@ pub fn supercell_integrals(
 ) -> PyResult<PyIntegrals> {
     let precision = Precision::parse(precision).map_err(error)?;
     let geometry = primitive.inner.clone();
-    let inner = py
-        .detach(|| {
-            MolecularIntegrals::supercell(
-                &context.inner,
-                &geometry,
-                mesh,
-                basis_spec,
-                spacing_bohr,
-                cholesky_tolerance,
-                precision,
-            )
-        })
-        .map_err(error)?;
-    Ok(PyIntegrals::wide(inner))
+    // A float32 run's integrals are formed in float32: the image-summed orbital stack, the
+    // one-body matrices, the Lowdin frame and every consumer.
+    match precision {
+        Precision::Float64 => Ok(PyIntegrals::wide(
+            py.detach(|| {
+                MolecularIntegrals::supercell(
+                    &context.inner,
+                    &geometry,
+                    mesh,
+                    basis_spec,
+                    spacing_bohr,
+                    cholesky_tolerance,
+                )
+            })
+            .map_err(error)?,
+        )),
+        Precision::Float32 => Ok(PyIntegrals::float32(
+            py.detach(|| {
+                MolecularIntegrals::<f32>::supercell_in(
+                    &context.inner,
+                    &geometry,
+                    mesh,
+                    basis_spec,
+                    spacing_bohr,
+                    cholesky_tolerance,
+                )
+            })
+            .map_err(error)?,
+        )),
+    }
 }
 
 /// The PAW-LCAO supercell integrals of the Gamma-centered `mesh` of the crystal of a setup request
@@ -89,12 +107,26 @@ pub fn paw_supercell_integrals(
         &request,
         &dataset_paths,
     )?);
-    let inner = py
-        .detach(|| {
-            MolecularIntegrals::paw_supercell(&context.inner, setup, mesh, cholesky_tolerance)
-        })
-        .map_err(error)?;
-    Ok(PyIntegrals::wide(inner))
+    // The supercell is formed in the scalar of its setup: a float32 setup gives float32 integrals.
+    match setup.precision {
+        Precision::Float64 => Ok(PyIntegrals::wide(
+            py.detach(|| {
+                MolecularIntegrals::paw_supercell(&context.inner, setup, mesh, cholesky_tolerance)
+            })
+            .map_err(error)?,
+        )),
+        Precision::Float32 => Ok(PyIntegrals::float32(
+            py.detach(|| {
+                MolecularIntegrals::<f32>::paw_supercell_as(
+                    &context.inner,
+                    setup,
+                    mesh,
+                    cholesky_tolerance,
+                )
+            })
+            .map_err(error)?,
+        )),
+    }
 }
 
 /// The central-difference crystal force of a quantum method on the HAO supercell, run by the
@@ -186,7 +218,14 @@ pub fn bloch_supercell<'py>(
     py: Python<'py>,
     integrals: &PyIntegrals,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let inner = &integrals.inner;
+    crate::molecular::with_molecule!(&integrals.inner, (R, inner) => supercell_dict(py, inner))
+}
+
+/// [`bloch_supercell`] of the integrals at their scalar.
+fn supercell_dict<'py, R: Native>(
+    py: Python<'py>,
+    inner: &MolecularIntegrals<R>,
+) -> PyResult<Bound<'py, PyDict>> {
     let supercell = inner
         .supercell
         .as_ref()
@@ -225,23 +264,22 @@ pub fn bloch_bands<'py>(
     if kpoints.is_empty() {
         return Err(PyValueError::new_err("kpoints cannot be empty"));
     }
-    let integrals = &mean_field.integrals;
-    let bands = py
-        .detach(|| mean_field_bands(integrals, &mean_field.inner, &kpoints))
-        .map_err(error)?;
-    let (s, nk, b, n) = (bands.spins, kpoints.len(), bands.bands, bands.n_primitive);
-    let out = PyDict::new(py);
-    out.set_item("eigenvalues", array(py, &[s, nk, b], bands.eigenvalues)?)?;
-    out.set_item("weights", array(py, &[s, nk, b, n], bands.weights)?)?;
-    out.set_item(
-        "uniform_weights",
-        array(
-            py,
-            &[nk],
-            mandacaru_math::derived::uniform_weights(nk).map_err(error)?,
-        )?,
-    )?;
-    Ok(out)
+    crate::molecular::with_held!(&mean_field.held, (R, integrals, state) => {
+        let bands = py
+            .detach(|| mean_field_bands(integrals, state, &kpoints))
+            .map_err(error)?;
+        let (s, nk, b, n) = (bands.spins, kpoints.len(), bands.bands, bands.n_primitive);
+        let out = PyDict::new(py);
+        out.set_item("eigenvalues", array(py, &[s, nk, b], bands.eigenvalues)?)?;
+        out.set_item("weights", array(py, &[s, nk, b, n], bands.weights)?)?;
+        let uniform: Vec<R> = mandacaru_math::derived::uniform_weights(nk)
+            .map_err(error)?
+            .into_iter()
+            .map(R::constant)
+            .collect();
+        out.set_item("uniform_weights", array(py, &[nk], uniform)?)?;
+        Ok(out)
+    })
 }
 
 /// Correlated quasiparticle bands interpolated from the commensurate mesh onto `kpoints`
@@ -263,19 +301,18 @@ pub fn bloch_correlated_bands<'py>(
     if kpoints.is_empty() {
         return Err(PyValueError::new_err("kpoints cannot be empty"));
     }
-    let ctx = &mean_field.integrals.context;
-    let integrals = &mean_field.integrals;
+    let occupations = occupation_state(mean_field.held.context(), problem, &state)?;
     let nk = kpoints.len();
-    match occupation_state(ctx, problem, &state)? {
-        Occupations::Float64(o) => correlated_dict(
+    match pieces(&mean_field.held, model, &occupations)? {
+        Pieces::Float64(integrals, reference, source, o) => correlated_dict(
             py,
             py.detach(|| {
                 correlated_bands(
-                    ctx,
+                    &integrals.context,
                     integrals,
-                    &mean_field.inner,
-                    &model.source,
-                    &o,
+                    reference,
+                    source,
+                    o,
                     &kpoints,
                     krylov,
                 )
@@ -283,15 +320,15 @@ pub fn bloch_correlated_bands<'py>(
             .map_err(error)?,
             nk,
         ),
-        Occupations::Float32(o) => correlated_dict(
+        Pieces::Float32(integrals, reference, source, o) => correlated_dict(
             py,
             py.detach(|| {
                 correlated_bands(
-                    ctx,
+                    &integrals.context,
                     integrals,
-                    &mean_field.inner,
-                    &model.source,
-                    &o,
+                    reference,
+                    source,
+                    o,
                     &kpoints,
                     krylov,
                 )
@@ -299,6 +336,40 @@ pub fn bloch_correlated_bands<'py>(
             .map_err(error)?,
             nk,
         ),
+    }
+}
+
+/// The integrals, the reference, the model and the state vector of a run at one scalar: the four
+/// are of one precision, and a mix of two raises (nothing is rounded between them).
+enum Pieces<'a> {
+    Float64(
+        &'a MolecularIntegrals<f64>,
+        &'a MeanField<f64>,
+        &'a Model<f64>,
+        &'a [(u64, Complex<f64>)],
+    ),
+    Float32(
+        &'a MolecularIntegrals<f32>,
+        &'a MeanField<f32>,
+        &'a Model<f32>,
+        &'a [(u64, Complex<f32>)],
+    ),
+}
+
+/// The pieces of a run, at the scalar they share.
+fn pieces<'a>(
+    held: &'a Held,
+    model: &'a PyModel,
+    occupations: &'a Occupations,
+) -> PyResult<Pieces<'a>> {
+    match (held, &model.source, occupations) {
+        (Held::Float64(i, s), Source::Float64(m), Occupations::Float64(o)) => {
+            Ok(Pieces::Float64(i, s, m, o))
+        }
+        (Held::Float32(i, s), Source::Float32(m), Occupations::Float32(o)) => {
+            Ok(Pieces::Float32(i, s, m, o))
+        }
+        _ => Err(crate::molecular::precisions_differ()),
     }
 }
 
@@ -397,7 +468,7 @@ pub fn bloch_spectral_function<'py>(
     points: usize,
     krylov: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let ctx = &mean_field.integrals.context;
+    let ctx = mean_field.held.context();
     let occupations = occupation_state(ctx, problem, &state)?;
     let given = match &axis_ha {
         Some(a) => Some(copy(ctx, a)?),
@@ -405,24 +476,20 @@ pub fn bloch_spectral_function<'py>(
     };
     let axis = given.as_ref().map(|(a, _)| a.as_slice());
     let run = Run {
-        mean_field,
-        model,
         kpoints: &kpoints,
         eta_ha,
         axis_ha: axis,
         points,
         krylov,
     };
-    match &occupations {
-        Occupations::Float64(o) => run.spectral(py, o),
-        Occupations::Float32(o) => run.spectral(py, o),
+    match pieces(&mean_field.held, model, &occupations)? {
+        Pieces::Float64(i, s, m, o) => run.spectral(py, (i, s, m), o),
+        Pieces::Float32(i, s, m, o) => run.spectral(py, (i, s, m), o),
     }
 }
 
 /// The arguments of a Bloch spectral function, shared by the two precisions it runs in.
 struct Run<'a> {
-    mean_field: &'a PyMeanField,
-    model: &'a PyModel,
     kpoints: &'a [[f64; 3]],
     eta_ha: f64,
     axis_ha: Option<&'a [f64]>,
@@ -431,21 +498,22 @@ struct Run<'a> {
 }
 impl Run<'_> {
     /// The spectral function at the mesh `kpoints`, in the precision of the state.
-    fn spectral<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+    fn spectral<'py, T: Native + numpy::Element>(
         &self,
         py: Python<'py>,
+        (integrals, state, source): (&MolecularIntegrals<T>, &MeanField<T>, &Model<T>),
         occupations: &[(u64, Complex<T>)],
     ) -> PyResult<Bound<'py, PyDict>> {
-        let ctx = &self.mean_field.integrals.context;
+        let ctx = &integrals.context;
         let eta = T::constant(self.eta_ha);
         let given: Option<Vec<T>> = self.axis_ha.map(crate::quantum::entered::<T>);
         let (spectral, axis, values) = py
             .detach(|| -> mandacaru_math::Result<_> {
                 let spectral = bloch_spectral(
                     ctx,
-                    &self.mean_field.integrals,
-                    &self.mean_field.inner,
-                    &self.model.source,
+                    integrals,
+                    state,
+                    source,
                     occupations,
                     self.kpoints,
                     self.krylov,
@@ -486,9 +554,8 @@ pub fn bloch_path_spectral_function<'py>(
     points: usize,
     krylov: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let integrals = &mean_field.integrals;
-    let ctx = &integrals.context;
-    if integrals.supercell.is_none() {
+    let ctx = mean_field.held.context();
+    if with_held!(&mean_field.held, (R, integrals, state) => integrals.supercell.is_none()) {
         return Err(PyValueError::new_err(
             "a spectral function along a path needs a periodic supercell calculation",
         ));
@@ -501,26 +568,25 @@ pub fn bloch_path_spectral_function<'py>(
         None => None,
     };
     let run = Run {
-        mean_field,
-        model,
         kpoints: &[],
         eta_ha,
         axis_ha: given.as_ref().map(|(a, _)| a.as_slice()),
         points,
         krylov,
     };
-    match &occupations {
-        Occupations::Float64(o) => run.path(py, o, (&band, &metric), irreducible),
-        Occupations::Float32(o) => run.path(py, o, (&band, &metric), irreducible),
+    match pieces(&mean_field.held, model, &occupations)? {
+        Pieces::Float64(i, s, m, o) => run.path(py, (i, s, m), o, (&band, &metric), irreducible),
+        Pieces::Float32(i, s, m, o) => run.path(py, (i, s, m), o, (&band, &metric), irreducible),
     }
 }
 
 impl Run<'_> {
     /// The spectral function along a band path, in the precision of the state: the audit's
     /// residual is a report and reaches Python as a float.
-    fn path<'py, T: mandacaru_algebra::Scalar + numpy::Element>(
+    fn path<'py, T: Native + numpy::Element>(
         &self,
         py: Python<'py>,
+        (integrals, state, source): (&MolecularIntegrals<T>, &MeanField<T>, &Model<T>),
         occupations: &[(u64, Complex<T>)],
         (band, metric): (
             &mandacaru_periodic::kpath::BandPath,
@@ -528,7 +594,6 @@ impl Run<'_> {
         ),
         irreducible: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let integrals = &self.mean_field.integrals;
         let ctx = &integrals.context;
         let supercell = integrals.supercell.as_ref().ok_or_else(|| {
             PyValueError::new_err(
@@ -566,8 +631,8 @@ impl Run<'_> {
                 let result = bloch_path_spectral(
                     ctx,
                     integrals,
-                    &self.mean_field.inner,
-                    &self.model.source,
+                    state,
+                    source,
                     occupations,
                     (&selected, zone.as_ref()),
                     mandacaru_molecular::bloch_path::PathSpectralOptions {

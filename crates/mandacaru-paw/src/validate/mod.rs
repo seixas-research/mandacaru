@@ -30,6 +30,7 @@ pub mod geometry;
 pub mod nonspherical;
 pub mod record_gates;
 pub mod report;
+pub mod solid;
 pub mod spin_orbit;
 pub mod transfer;
 

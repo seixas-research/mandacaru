@@ -449,11 +449,10 @@ impl<R: PeriodicReal> IrrepProjectors<R> {
         let dg_k = DoubleGroup::from_description(ops, &lattice, Some(point.fractional))?;
         let layout = crystal_ao_layout(c)?;
         let overlap = full_overlap(c, point);
-        // The matrices of the operations on the basis are geometry (float64 tables): rounded
-        // once to the scalar of the crystal.
+        // The matrices of the operations on the basis are formed in the scalar of the crystal
+        // (the group's tables are rounded once).
         let projectors = match Self::from_source(&c.context, dg_k, &overlap, |dg, g| {
-            let exact = layout.action(dg, &dg.unitary[g])?;
-            Ok(exact.map(|z| Complex::new(R::constant(z.re), R::constant(z.im))))
+            layout.action::<R>(dg, &dg.unitary[g])
         })? {
             Ok(projectors) => projectors,
             Err(reason) => return Ok(Err(reason)),
@@ -628,12 +627,12 @@ pub(crate) fn irrep_blocking_among<R: PeriodicReal>(
 
 /// Build unitary representation matrices `U_band[g] = C^H * S * D_ao[g] * C` on a degenerate cluster
 /// and classify it against `dg_k.irreps` (`ao_actions[g]` corresponds to `dg_k.unitary[g]`).
-pub fn classify_bloch_bands(
+pub fn classify_bloch_bands<R: PeriodicReal>(
     dg_k: &DoubleGroup,
-    energies: &[f64],
-    overlap: &DMatrix<C64>,
-    coeffs: &DMatrix<C64>,
-    ao_actions: &[DMatrix<C64>],
+    energies: &[R],
+    overlap: &DMatrix<Complex<R>>,
+    coeffs: &DMatrix<Complex<R>>,
+    ao_actions: &[DMatrix<Complex<R>>],
     degeneracy_tol: f64,
 ) -> Result<BandIrreps> {
     let n_basis = overlap.nrows();
@@ -648,13 +647,14 @@ pub fn classify_bloch_bands(
             "band irrep classification inputs have inconsistent dimensions",
         ));
     }
-    let s_d_ops: Vec<DMatrix<C64>> = ao_actions.iter().map(|d| overlap * d).collect();
+    let s_d_ops: Vec<DMatrix<Complex<R>>> = ao_actions.iter().map(|d| overlap * d).collect();
+    let degeneracy = raised_tolerance::<R>(degeneracy_tol, 16);
     let mut clusters = Vec::new();
     let mut max_unitarity_error = 0.0_f64;
     let mut lo = 0;
     while lo < n_bands {
         let mut hi = lo + 1;
-        while hi < n_bands && (energies[hi] - energies[lo]).abs() <= degeneracy_tol {
+        while hi < n_bands && (energies[hi] - energies[lo]).mag() <= degeneracy {
             hi += 1;
         }
         let d = hi - lo;
@@ -662,9 +662,9 @@ pub fn classify_bloch_bands(
         let mut mats = Vec::with_capacity(dg_k.unitary.len());
         for sd in &s_d_ops {
             let m_g = c_sub.adjoint() * sd * c_sub;
-            let err = (&m_g * m_g.adjoint() - DMatrix::<C64>::identity(d, d))
+            let err = (&m_g * m_g.adjoint() - DMatrix::<Complex<R>>::identity(d, d))
                 .iter()
-                .map(|c| c.norm())
+                .map(|c| nalgebra::ComplexField::modulus(*c).report())
                 .fold(0., f64::max);
             max_unitarity_error = max_unitarity_error.max(err);
             mats.push(m_g);
@@ -679,7 +679,7 @@ pub fn classify_bloch_bands(
         clusters.push(BandCluster {
             lo,
             hi,
-            energy: energies[lo..hi].iter().sum::<f64>() / d as f64,
+            energy: (energies[lo..hi].iter().copied().sum::<R>() / R::constant(d as f64)).report(),
             irreps,
             dominant_irrep,
             corep,
@@ -694,32 +694,32 @@ pub fn classify_bloch_bands(
 
 /// Track band-cluster connectivity between two nearby `k`-points via Bloch overlap `|C_a^H S C_b|`,
 /// returning `(cluster_a, cluster_b, total_overlap_weight)` pairs.
-pub fn track_band_connectivity(
+pub fn track_band_connectivity<R: PeriodicReal>(
     clusters_a: &BandIrreps,
-    coeffs_a: &DMatrix<C64>,
-    overlap_ab: &DMatrix<C64>,
+    coeffs_a: &DMatrix<Complex<R>>,
+    overlap_ab: &DMatrix<Complex<R>>,
     clusters_b: &BandIrreps,
-    coeffs_b: &DMatrix<C64>,
+    coeffs_b: &DMatrix<Complex<R>>,
 ) -> Vec<(usize, usize, f64)> {
     let over = coeffs_a.adjoint() * overlap_ab * coeffs_b;
     let mut matches = Vec::with_capacity(clusters_a.clusters.len());
     for (ia, ca) in clusters_a.clusters.iter().enumerate() {
         let mut best_b = 0;
-        let mut best_w = -1.0_f64;
+        let mut best_w = -R::ONE;
         for (ib, cb) in clusters_b.clusters.iter().enumerate() {
-            let mut w = 0.0_f64;
+            let mut w = R::ZERO;
             for r in ca.lo..ca.hi {
                 for c in cb.lo..cb.hi {
                     w += over[(r, c)].norm_sqr();
                 }
             }
-            let norm_w = w / (ca.hi - ca.lo).max(1) as f64;
+            let norm_w = w / R::constant((ca.hi - ca.lo).max(1) as f64);
             if norm_w > best_w {
                 best_w = norm_w;
                 best_b = ib;
             }
         }
-        matches.push((ia, best_b, best_w));
+        matches.push((ia, best_b, best_w.report()));
     }
     matches
 }
@@ -834,7 +834,10 @@ fn kept_operations<R: PeriodicReal>(
 /// Build `DoubleGroup` at `k_frac` from `Crystal` (uses `description.operations` when present,
 /// otherwise derives spatial space-group operations on `description.centers` for nonmagnetic or
 /// time-reversal-invariant crystals).
-pub fn crystal_double_group(c: &Crystal, k_frac: [f64; 3]) -> Result<DoubleGroup> {
+pub fn crystal_double_group<R: PeriodicReal>(
+    c: &Crystal<R>,
+    k_frac: [f64; 3],
+) -> Result<DoubleGroup> {
     let desc = c.description.as_ref().ok_or_else(|| {
         invalid("crystal double-group analysis needs the setup description block")
     })?;
@@ -960,7 +963,11 @@ impl AoLayout {
     /// spinor layout, `(m, m)` otherwise, from the complex Condon-Shortley harmonic rotations
     /// (`Y_lm(R^-1 u) = sum_{m'} Y_{lm'}(u) T^l_{m m'}(R)^*`), the Bloch lattice shifts
     /// `exp(-2 pi i k . n_a)` and the `SU(2)` spinor matrices.
-    pub fn action(&self, dg_k: &DoubleGroup, el: &DoubleElement) -> Result<DMatrix<C64>> {
+    pub fn action<R: Real>(
+        &self,
+        dg_k: &DoubleGroup,
+        el: &DoubleElement,
+    ) -> Result<DMatrix<Complex<R>>> {
         let Self {
             m,
             lattice,
@@ -1004,10 +1011,11 @@ impl AoLayout {
             let dot = dg_k.k_frac[0] * best_shift[0]
                 + dg_k.k_frac[1] * best_shift[1]
                 + dg_k.k_frac[2] * best_shift[2];
-            atom_phase.push(C64::from_polar(1., -2. * PI * dot));
+            let angle = R::constant(-2. * PI * dot);
+            atom_phase.push(Complex::new(angle.cos(), angle.sin()));
         }
 
-        let mut d_spatial = DMatrix::<C64>::zeros(m, m);
+        let mut d_spatial = DMatrix::<Complex<R>>::zeros(m, m);
         for orb_a in 0..m {
             let (a, l, m_a, rank) = (atom_of[orb_a], l_of[orb_a], m_of[orb_a], shell_rank[orb_a]);
             let b = atom_map[a];
@@ -1016,8 +1024,9 @@ impl AoLayout {
             let col_a = (m_a + l as i32) as usize;
             for m_b in -(l as i32)..=(l as i32) {
                 let row_b = (m_b + l as i32) as usize;
-                let coeff = phase * t_l[(col_a, row_b)].conj();
-                if coeff.norm() < 1e-14 {
+                let table = t_l[(col_a, row_b)].conj();
+                let coeff = phase * Complex::new(R::constant(table.re), R::constant(table.im));
+                if nalgebra::ComplexField::modulus(coeff) < R::constant(1e-14) {
                     continue;
                 }
                 let targets = slot_by_key.get(&(b, l, rank, m_b)).ok_or_else(|| {
@@ -1031,13 +1040,14 @@ impl AoLayout {
         }
 
         if spinor {
-            let mut d_full = DMatrix::<C64>::zeros(2 * m, 2 * m);
+            let mut d_full = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
             for s_out in 0..2 {
                 for s_in in 0..2 {
-                    let spin_coeff = el.su2[s_out][s_in];
-                    if spin_coeff == C64::new(0., 0.) {
+                    let table = el.su2[s_out][s_in];
+                    if table == C64::new(0., 0.) {
                         continue;
                     }
+                    let spin_coeff = Complex::new(R::constant(table.re), R::constant(table.im));
                     let mut view = d_full.view_mut((s_out * m, s_in * m), (m, m));
                     view.copy_from(&(&d_spatial * spin_coeff));
                 }
@@ -1074,7 +1084,10 @@ pub fn crystal_ao_layout<R: PeriodicReal>(c: &Crystal<R>) -> Result<AoLayout> {
 
 /// The matrices `D_ao[g]` of every element of `dg_k` on the basis of a [`Crystal`], held at once
 /// (a classification, which needs them all; the projectors take them one at a time).
-pub fn paw_ao_actions(dg_k: &DoubleGroup, c: &Crystal) -> Result<Vec<DMatrix<C64>>> {
+pub fn paw_ao_actions<R: PeriodicReal>(
+    dg_k: &DoubleGroup,
+    c: &Crystal<R>,
+) -> Result<Vec<DMatrix<Complex<R>>>> {
     let layout = crystal_ao_layout(c)?;
     dg_k.unitary
         .iter()
@@ -1082,12 +1095,15 @@ pub fn paw_ao_actions(dg_k: &DoubleGroup, c: &Crystal) -> Result<Vec<DMatrix<C64
         .collect()
 }
 
-fn point_exchange(
-    c: &Crystal,
-    result: &PeriodicResult,
-    point: &KPoint,
+fn point_exchange<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    point: &KPoint<R>,
     spin: usize,
-) -> Result<Option<DMatrix<C64>>> {
+) -> Result<Option<DMatrix<Complex<R>>>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if c.screened_exchange()?.is_some() {
         Ok(Some(c.hybrid_exchange_at_k(
             &result.matrices,
@@ -1102,12 +1118,15 @@ fn point_exchange(
 
 /// Assemble `(hamiltonian, full_overlap)` in the AO (or spin-major spinor AO) basis for `point`
 /// and spin channel `spin` from a converged `PeriodicResult`.
-pub fn crystal_hamiltonian_and_overlap(
-    c: &Crystal,
-    result: &PeriodicResult,
-    point: &KPoint,
+pub fn crystal_hamiltonian_and_overlap<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    point: &KPoint<R>,
     spin: usize,
-) -> Result<(DMatrix<C64>, DMatrix<C64>)> {
+) -> Result<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if spin >= c.spins {
         return Err(invalid(format!(
             "spin index {spin} out of range for crystal with {} spin channel(s)",
@@ -1141,12 +1160,12 @@ pub fn crystal_hamiltonian_and_overlap(
 }
 
 /// Classify a `KPoint`'s converged eigenvalues and AO eigenvectors under `dg_k`.
-fn classify_point_states(
-    c: &Crystal,
-    point: &KPoint,
+fn classify_point_states<R: PeriodicReal>(
+    c: &Crystal<R>,
+    point: &KPoint<R>,
     k_frac: [f64; 3],
-    energies: &[f64],
-    coeffs: &DMatrix<C64>,
+    energies: &[R],
+    coeffs: &DMatrix<Complex<R>>,
     degeneracy_tol: f64,
 ) -> Result<CrystalBandIrreps> {
     let dg_k = crystal_double_group(c, k_frac)?;
@@ -1169,13 +1188,16 @@ fn classify_point_states(
 }
 
 /// Classify the converged Bloch bands at mesh point `k_index` (`spin` channel) under `dg_k`.
-pub fn classify_crystal_kpoint(
-    c: &Crystal,
-    result: &PeriodicResult,
+pub fn classify_crystal_kpoint<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     spin: usize,
     k_index: usize,
     degeneracy_tol: f64,
-) -> Result<CrystalBandIrreps> {
+) -> Result<CrystalBandIrreps>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if spin >= c.spins || k_index >= c.points.len() {
         return Err(invalid("spin or k_index out of bounds for crystal result"));
     }
@@ -1194,12 +1216,15 @@ pub fn classify_crystal_kpoint(
 
 /// Solve converged eigenvalues (including `c.reference`) and AO eigenvectors at an assembled
 /// off-mesh `point` for `spin` channel.
-fn solve_point_states(
-    c: &Crystal,
-    result: &PeriodicResult,
-    point: &KPoint,
+fn solve_point_states<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
+    point: &KPoint<R>,
     spin: usize,
-) -> Result<(Vec<f64>, DMatrix<C64>)> {
+) -> Result<(Vec<R>, DMatrix<Complex<R>>)>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if spin >= c.spins {
         return Err(invalid("spin index out of range for crystal"));
     }
@@ -1219,24 +1244,27 @@ fn solve_point_states(
         result.projector_operator(spin),
         exchange.as_ref(),
     )?;
-    let energies: Vec<f64> = eps.iter().map(|&e| e + c.reference).collect();
+    let energies: Vec<R> = eps.iter().map(|&e| e + c.reference).collect();
     Ok((energies, coeffs))
 }
 
 /// Solve converged states at an arbitrary high-symmetry `k_frac` using `setup` and classify
 /// every degenerate Bloch band cluster under the crystallographic/magnetic double little group.
-pub fn classify_crystal_at(
-    c: &Crystal,
+pub fn classify_crystal_at<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     spin: usize,
     k_frac: [f64; 3],
     degeneracy_tol: f64,
-) -> Result<(CrystalBandIrreps, Vec<f64>, DMatrix<C64>)> {
+) -> Result<(CrystalBandIrreps, Vec<R>, DMatrix<Complex<R>>)>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if spin >= c.spins {
         return Err(invalid("spin index out of range for crystal"));
     }
-    let points = setup.matrices_at(&c.context, &[k_frac], &[1.0])?;
+    let points = setup.matrices_at::<R>(&c.context, &[k_frac], &[1.0])?;
     let point = &points[0];
     let (energies, coeffs) = solve_point_states(c, result, point, spin)?;
     let classified = classify_point_states(c, point, k_frac, &energies, &coeffs, degeneracy_tol)?;
@@ -1256,14 +1284,17 @@ pub struct KPathStepIrreps {
 /// Solve converged Bloch states along `path_k`, classify every step under its crystallographic or
 /// magnetic double little group `G_k`, and track continuous band-cluster connectivity across
 /// consecutive steps along the path.
-pub fn classify_kpath(
-    c: &Crystal,
+pub fn classify_kpath<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     spin: usize,
     path_k: &[[f64; 3]],
     degeneracy_tol: f64,
-) -> Result<Vec<KPathStepIrreps>> {
+) -> Result<Vec<KPathStepIrreps>>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     if spin >= c.spins {
         return Err(invalid("spin index out of range for crystal"));
     }
@@ -1271,9 +1302,9 @@ pub fn classify_kpath(
         return Err(invalid("band path k-point list cannot be empty"));
     }
     let weights = vec![1.0 / path_k.len() as f64; path_k.len()];
-    let points = setup.matrices_at(&c.context, path_k, &weights)?;
+    let points = setup.matrices_at::<R>(&c.context, path_k, &weights)?;
     let mut out = Vec::with_capacity(path_k.len());
-    let mut prev: Option<(BandIrreps, DMatrix<C64>)> = None;
+    let mut prev: Option<(BandIrreps, DMatrix<Complex<R>>)> = None;
     for (&k_frac, point) in path_k.iter().zip(&points) {
         let (energies, coeffs) = solve_point_states(c, result, point, spin)?;
         let classification =
@@ -1295,7 +1326,7 @@ pub fn classify_kpath(
         out.push(KPathStepIrreps {
             k_frac,
             classification,
-            energies,
+            energies: energies.iter().map(|e| e.report()).collect(),
             links_from_prev,
         });
     }
@@ -1387,23 +1418,26 @@ pub fn dipole_selection_from_classification(
     })
 }
 
-fn default_valence_count(c: &Crystal, energies: &[f64]) -> usize {
+fn default_valence_count<R: PeriodicReal, T>(c: &Crystal<R>, energies: &[T]) -> usize {
     if c.spinor || c.spins == 2 {
-        (c.electrons.round() as usize).clamp(1, energies.len().saturating_sub(1))
+        (c.electrons.report().round() as usize).clamp(1, energies.len().saturating_sub(1))
     } else {
-        ((c.electrons / 2.0).round() as usize).clamp(1, energies.len().saturating_sub(1))
+        ((c.electrons.report() / 2.0).round() as usize).clamp(1, energies.len().saturating_sub(1))
     }
 }
 
 /// Classify a converged mesh `k_index` and compute its Cartesian dipole selection masks between
 /// occupied and unoccupied bands.
-pub fn crystal_dipole_selection(
-    c: &Crystal,
-    result: &PeriodicResult,
+pub fn crystal_dipole_selection<R: PeriodicReal>(
+    c: &Crystal<R>,
+    result: &PeriodicResult<R>,
     spin: usize,
     k_index: usize,
     degeneracy_tol: f64,
-) -> Result<DipoleSelection> {
+) -> Result<DipoleSelection>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let classified = classify_crystal_kpoint(c, result, spin, k_index, degeneracy_tol)?;
     let idx = spin * c.points.len() + k_index;
     let nv = default_valence_count(c, &result.eigenvalues[idx]);
@@ -1412,14 +1446,17 @@ pub fn crystal_dipole_selection(
 
 /// Solve converged states at arbitrary `k_frac` using `setup` and compute its double-group
 /// Cartesian dipole selection masks.
-pub fn crystal_dipole_selection_at(
-    c: &Crystal,
+pub fn crystal_dipole_selection_at<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     spin: usize,
     k_frac: [f64; 3],
     degeneracy_tol: f64,
-) -> Result<DipoleSelection> {
+) -> Result<DipoleSelection>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let (classified, energies, _) =
         classify_crystal_at(c, setup, result, spin, k_frac, degeneracy_tol)?;
     let nv = default_valence_count(c, &energies);

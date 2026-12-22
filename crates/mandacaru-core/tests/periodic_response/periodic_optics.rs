@@ -315,7 +315,7 @@ fn a_molecule_in_a_box_has_the_molecular_velocity_strengths() {
         let step = 1e-4;
         let points = solved
             .setup
-            .matrices_at(ctx, &[[step, 0., 0.], [-step, 0., 0.]], &[0.5, 0.5])
+            .matrices_at::<f64>(ctx, &[[step, 0., 0.], [-step, 0., 0.]], &[0.5, 0.5])
             .unwrap();
         let dk = 2. * step * 2. * std::f64::consts::PI / length;
         let overlap = (&points[0].overlap - &points[1].overlap).camax() / dk;

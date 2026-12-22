@@ -27,6 +27,20 @@ pub fn position_integrals<R: MolecularReal>(
             "position integrals are defined for an isolated molecule, not a periodic grid",
         ));
     }
+    if let Some(engine) = integrals.atomic.as_ref() {
+        // The all-electron atom-centered basis integrates its positions on its own points (the
+        // uniform samples do not resolve the cusps).
+        let lowdin = &integrals.lowdin;
+        return Ok(std::array::from_fn(|axis| {
+            let field: Vec<R> = engine
+                .grid
+                .points
+                .iter()
+                .map(|p| R::constant(p[axis] - origin[axis]))
+                .collect();
+            lowdin.transpose() * engine.matrix_of(&field) * lowdin
+        }));
+    }
     let ctx = &integrals.context;
     let m = integrals.m();
     let n = integrals.grid.index.points();
@@ -124,6 +138,20 @@ pub fn gradient_integrals<R: MolecularReal>(
         return Err(invalid(
             "gradient integrals are defined for an isolated molecule, not a periodic grid",
         ));
+    }
+    if let Some(engine) = integrals.atomic.as_ref() {
+        // `int phi_a d phi_b` on the atom-centered points, antisymmetrized (the operator is).
+        let weighted = |axis: usize| -> DMatrix<R> {
+            let scaled: Vec<R> = engine.grid.weight.clone();
+            let raw = mandacaru_math::gemm::real_product(
+                &crate::atom_centered::engine::column_scaled(&engine.phi, &scaled),
+                &engine.dphi[axis].transpose(),
+            );
+            (&raw - raw.transpose()) * R::constant(0.5)
+        };
+        return Ok(std::array::from_fn(|axis| {
+            integrals.lowdin.transpose() * weighted(axis) * &integrals.lowdin
+        }));
     }
     let ctx = &integrals.context;
     let m = integrals.m();
@@ -227,7 +255,7 @@ pub fn dipole_moment<R: MolecularReal>(
             integrals
                 .corrections
                 .as_ref()
-                .map_or(numbers[i] as f64, |c| c.charges[i])
+                .map_or(integrals.geometry.charges()[i], |c| c.charges[i])
         })
         .collect();
     // The ions' charges and positions are float64 tables, rounded once into the scalar of the

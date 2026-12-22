@@ -95,6 +95,7 @@ fn the_kinetic_energy_density_of_the_bands_integrates_to_their_kinetic_energy() 
                 sphere: basis.sphere(k),
                 kinetic: basis.kinetic(k),
                 projections: &projections,
+                dual: None,
                 momenta: basis.momenta(k),
                 vectors: &vectors,
                 occupations: &[2., 1., 0.5],

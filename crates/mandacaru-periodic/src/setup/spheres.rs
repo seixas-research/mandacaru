@@ -16,13 +16,14 @@
 use super::images::{Images, Region};
 use super::ions::LocalPotential;
 use super::shells::{DenseRows, Radial, Sampling, Shell, Shells};
+use crate::real::PeriodicReal;
 use mandacaru_math::{
     gemm::complex_product, kernels, kernels::ShellImages, product, Buffer, Context, Error, Level,
     Reservation, Result,
 };
 use mandacaru_paw::{local_split::lattice_angular_rule, local_split::radial_rule_panels};
 use nalgebra::{DMatrix, DMatrixView, Matrix3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 /// Radial, polar and azimuthal points of a projector sphere.
@@ -228,23 +229,24 @@ pub struct Projector {
 }
 
 /// `p(x)` on `points` into `out`, by the Bloch kernel with the single image at the center.
-pub(crate) fn evaluate(
+pub(crate) fn evaluate<R: PeriodicReal>(
     ctx: &Context,
     projector: &Projector,
-    points: [&[f64]; 3],
-    out: &mut [Complex64],
+    points: [&[R]; 3],
+    out: &mut [Complex<R>],
 ) -> Result<()> {
-    let spline = projector.radial.spline(projector.l)?;
+    let tables = projector.radial.tables::<R>();
+    let spline = tables.spline(projector.l)?;
     // The function ends at the last node of its table (an endpoint-exclusive support).
-    let support = f64::from_bits(projector.radial.extent().to_bits() + 1);
-    out.fill(Complex64::new(0., 0.));
+    let support = R::c(f64::from_bits(projector.radial.extent().to_bits() + 1));
+    out.fill(Complex::new(R::ZERO, R::ZERO));
     kernels::bloch_shell(
         ctx,
         &ShellImages {
             xyz: points,
-            center: projector.center,
-            images: &[[0.; 3]],
-            phases: &[Complex64::new(1., 0.)],
+            center: projector.center.map(R::constant),
+            images: &[[R::ZERO; 3]],
+            phases: &[Complex::new(R::ONE, R::ZERO)],
             support,
             spline: &spline,
             ms: &[projector.m],
@@ -277,8 +279,15 @@ pub fn add_projections(
             "projection columns or output do not match the points".into(),
         ));
     }
-    let pieces = projection_shells(ctx, shells, lattice, kpoints, region)?;
-    let blocks = projection_blocks(ctx, &pieces, points, columns, None)?;
+    let pieces = projection_shells::<f64>(ctx, shells, lattice, kpoints, region)?;
+    let points = points.map(kernels::rounded::<f64>);
+    let blocks = projection_blocks(
+        ctx,
+        &pieces,
+        [&points[0], &points[1], &points[2]],
+        columns,
+        None,
+    )?;
     add_projection_blocks(&pieces, kpoints.len(), functions, count, &blocks, out);
     Ok(())
 }
@@ -287,44 +296,57 @@ pub fn add_projections(
 /// for every chunk of the sphere: its images that reach the sphere, their phases at the k-points
 /// (a projection conjugates the function: sign `-1`), the kernel's spline and the images
 /// alone for the kernel, which sums over the points image by image.
-struct ProjectionShell<'a> {
+struct ProjectionShell<'a, R: PeriodicReal> {
     shell: &'a Shell,
     images: Images,
-    phases: Buffer<Complex64>,
-    unit: Vec<Complex64>,
-    spline: kernels::Spline<'a>,
+    /// The images as the kernel reads them, in `R`.
+    vectors: Vec<[R; 3]>,
+    center: [R; 3],
+    phases: Buffer<Complex<R>>,
+    unit: Vec<Complex<R>>,
+    tables: super::shells::RadialTables<'a, R>,
 }
 
 /// The shells of `shells` with an image that reaches `region`, ready to project.
-fn projection_shells<'a>(
+fn projection_shells<'a, R: PeriodicReal>(
     ctx: &Context,
     shells: &'a Shells,
     lattice: &Matrix3<f64>,
     kpoints: &[[f64; 3]],
     region: &Region,
-) -> Result<Vec<ProjectionShell<'a>>> {
+) -> Result<Vec<ProjectionShell<'a, R>>> {
     let mut pieces = Vec::new();
     for shell in shells.shells() {
         let images = Images::around(ctx, lattice, region, shell.center, shell.radial.support())?;
         if images.is_empty() {
             continue;
         }
-        let spline = shell.radial.spline(shell.l)?;
-        let unit = vec![Complex64::new(1., 0.); images.len()];
-        let phases = images.phases(ctx, kpoints, -1.)?;
+        let tables = shell.radial.tables::<R>();
+        let unit = vec![Complex::new(R::ONE, R::ZERO); images.len()];
+        let phases = images.phases::<R>(ctx, kpoints, -1.)?;
+        let vectors = images
+            .vectors()
+            .iter()
+            .map(|v| v.map(R::constant))
+            .collect();
         pieces.push(ProjectionShell {
             shell,
             images,
+            vectors,
+            center: shell.center.map(R::constant),
             phases,
             unit,
-            spline,
+            tables,
         });
     }
     Ok(pieces)
 }
 
 /// The bytes of the blocks [`projection_blocks`] returns for `count` columns.
-fn projection_bytes(pieces: &[ProjectionShell<'_>], count: usize) -> Result<usize> {
+fn projection_bytes<R: PeriodicReal>(
+    pieces: &[ProjectionShell<'_, R>],
+    count: usize,
+) -> Result<usize> {
     pieces.iter().try_fold(0usize, |bytes, piece| {
         bytes
             .checked_add(product(&[
@@ -343,13 +365,13 @@ fn projection_bytes(pieces: &[ProjectionShell<'_>], count: usize) -> Result<usiz
 /// their Cartesian derivative along it (`conj(d chi / d x_axis)`: the projection's derivative with
 /// respect to minus the center of the function, the projector and its quadrature sphere held
 /// fixed). Each call forms its blocks from zero and reads nothing of any other chunk.
-fn projection_blocks(
+fn projection_blocks<R: PeriodicReal>(
     ctx: &Context,
-    pieces: &[ProjectionShell<'_>],
-    points: [&[f64]; 3],
-    columns: &[Complex64],
+    pieces: &[ProjectionShell<'_, R>],
+    points: [&[R]; 3],
+    columns: &[Complex<R>],
     axis: Option<usize>,
-) -> Result<Vec<Buffer<Complex64>>> {
+) -> Result<Vec<Buffer<Complex<R>>>> {
     let derivative = axis.map_or(-1, |a| a.min(3) as i32);
     let n = points[0].len();
     if n == 0 || columns.len() % n != 0 {
@@ -360,15 +382,16 @@ fn projection_blocks(
     pieces
         .iter()
         .map(|piece| {
+            let spline = piece.tables.spline(piece.shell.l)?;
             kernels::bloch_project(
                 ctx,
                 &ShellImages {
                     xyz: points,
-                    center: piece.shell.center,
-                    images: piece.images.vectors(),
+                    center: piece.center,
+                    images: &piece.vectors,
                     phases: &piece.unit,
-                    support: piece.shell.radial.support(),
-                    spline: &piece.spline,
+                    support: piece.tables.support(),
+                    spline: &spline,
                     ms: &piece.shell.ms,
                     derivative,
                 },
@@ -381,13 +404,13 @@ fn projection_blocks(
 /// Adds the `blocks` of one chunk ([`projection_blocks`]) with the k-point phases into
 /// `out[(k * functions + mu) * count + p]`. The chunks of a sphere are added in the order of the
 /// sphere's rule, each entry receiving its image terms one after another.
-fn add_projection_blocks(
-    pieces: &[ProjectionShell<'_>],
+fn add_projection_blocks<R: PeriodicReal>(
+    pieces: &[ProjectionShell<'_, R>],
     kpoints: usize,
     functions: usize,
     count: usize,
-    blocks: &[Buffer<Complex64>],
-    out: &mut [Complex64],
+    blocks: &[Buffer<Complex<R>>],
+    out: &mut [Complex<R>],
 ) {
     for (piece, blocks) in pieces.iter().zip(blocks) {
         let nm = piece.shell.ms.len();
@@ -409,27 +432,27 @@ fn add_projection_blocks(
 /// `C[k, mu, p] = <chi_{mu k} | p_p>`, `(k, function, projector)` row-major.
 ///
 /// Projectors of one atom with the same cutoff share one sphere and one set of Bloch-sum images.
-pub fn projections(
+pub fn projections<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     kpoints: &[[f64; 3]],
     projectors: &[Projector],
-) -> Result<Buffer<Complex64>> {
-    projection_slopes(ctx, shells, lattice, kpoints, projectors, None)
+) -> Result<Buffer<Complex<R>>> {
+    projection_slopes::<R>(ctx, shells, lattice, kpoints, projectors, None)
 }
 
 /// [`projections`] with the functions replaced by their Cartesian derivative along `axis`
 /// (`<d_axis chi_mu | p_p>`; the center derivative of `C` is minus this, see
 /// [`super::pulay::projection_gradient`]).
-pub fn projection_slopes(
+pub fn projection_slopes<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
     kpoints: &[[f64; 3]],
     projectors: &[Projector],
     axis: Option<usize>,
-) -> Result<Buffer<Complex64>> {
+) -> Result<Buffer<Complex<R>>> {
     weighted_projections(
         ctx,
         shells,
@@ -529,7 +552,7 @@ enum Weight {
     Phase([f64; 3]),
 }
 
-fn weighted_projections(
+fn weighted_projections<R: PeriodicReal>(
     ctx: &Context,
     shells: &Shells,
     lattice: &Matrix3<f64>,
@@ -537,12 +560,12 @@ fn weighted_projections(
     projectors: &[Projector],
     axis: Option<usize>,
     weight: Weight,
-) -> Result<Buffer<Complex64>> {
+) -> Result<Buffer<Complex<R>>> {
     let (functions, count) = (shells.functions(), projectors.len());
     if kpoints.is_empty() {
         return Err(Error::Invalid("projections need a k-point".into()));
     }
-    let mut out = ctx.allocate::<Complex64>(product(&[kpoints.len(), functions, count])?)?;
+    let mut out = ctx.allocate::<Complex<R>>(product(&[kpoints.len(), functions, count])?)?;
     let mut spheres: BTreeMap<(usize, i64), Vec<usize>> = BTreeMap::new();
     for (p, projector) in projectors.iter().enumerate() {
         if !(projector.r_cut.is_finite() && projector.r_cut > 0.) {
@@ -568,8 +591,8 @@ fn weighted_projections(
         let sphere = Sphere::projector(ctx, lattice, first.center, first.r_cut)?;
         let near = reached.rows.len();
         let mut block =
-            ctx.allocate::<Complex64>(product(&[kpoints.len(), near, members.len()])?)?;
-        let pieces = projection_shells(ctx, &reached.shells, lattice, kpoints, &region)?;
+            ctx.allocate::<Complex<R>>(product(&[kpoints.len(), near, members.len()])?)?;
+        let pieces = projection_shells::<R>(ctx, &reached.shells, lattice, kpoints, &region)?;
         // One chunk of the rule is formed whole and independently of every other (its weighted
         // columns, then its image blocks from zero); the blocks are added to the sphere's in the
         // order of the chunks, so the sum does not depend on which lane formed which chunk. The
@@ -596,35 +619,42 @@ fn weighted_projections(
                 batch.len(),
                 |_, i| {
                     let range = batch[i].clone();
-                    let points = sphere.points(range.clone());
-                    let weights = sphere.weights(range);
+                    // The sphere's points and weights are the rule's own numbers: rounded once
+                    // into `R` (at float64 the rule's tables themselves).
+                    let rule_points = sphere.points(range.clone()).map(kernels::rounded::<R>);
+                    let points = [&*rule_points[0], &*rule_points[1], &*rule_points[2]];
+                    let weights = kernels::rounded::<R>(sphere.weights(range));
                     let chunk_len = weights.len();
                     let mut columns =
-                        ctx.allocate::<Complex64>(product(&[members.len(), chunk_len])?)?;
+                        ctx.allocate::<Complex<R>>(product(&[members.len(), chunk_len])?)?;
                     for (row, &p) in columns.as_mut_slice().chunks_mut(chunk_len).zip(members) {
                         evaluate(ctx, &projectors[p], points, row)?;
-                        for (value, w) in row.iter_mut().zip(weights) {
-                            *value *= *w;
+                        for (value, w) in row.iter_mut().zip(weights.iter()) {
+                            *value = value.scale(*w);
                         }
-                        let center = projectors[p].center;
+                        let center = projectors[p].center.map(R::constant);
                         match weight {
                             Weight::Plain => {}
                             Weight::Moment(a) => {
                                 for (value, x) in row.iter_mut().zip(points[a]) {
-                                    *value *= x - center[a];
+                                    *value = value.scale(*x - center[a]);
                                 }
                             }
                             Weight::SecondMoment(a, b) => {
                                 for (i, value) in row.iter_mut().enumerate() {
-                                    *value *=
-                                        (points[a][i] - center[a]) * (points[b][i] - center[b]);
+                                    *value = value.scale(
+                                        (points[a][i] - center[a]) * (points[b][i] - center[b]),
+                                    );
                                 }
                             }
                             Weight::Phase(field) => {
+                                let field = field.map(R::constant);
                                 for (i, value) in row.iter_mut().enumerate() {
-                                    let phase: f64 =
+                                    let phase: R =
                                         (0..3).map(|a| field[a] * (points[a][i] - center[a])).sum();
-                                    *value *= Complex64::from_polar(1., -phase);
+                                    let angle = -phase;
+                                    *value *=
+                                        Complex::new(R::ONE * angle.cos(), R::ONE * angle.sin());
                                 }
                             }
                         }
@@ -659,17 +689,17 @@ fn weighted_projections(
 /// that reach it: `values` is `(k, rows, columns)` row-major, with the positions of the rows and
 /// the columns in the full bases.
 #[derive(Debug)]
-pub struct Gram {
+pub struct Gram<R = f64> {
     pub rows: Vec<usize>,
     pub columns: Vec<usize>,
-    pub values: Buffer<Complex64>,
+    pub values: Buffer<Complex<R>>,
 }
 
 /// `<bra_k | w | ket_k>` over `sphere` for every k-point; `ket = None` is the bra set again (its
 /// Bloch sums are then formed once). `weights` is one value per point of the sphere, in its
 /// order (quadrature weight times the radial potential), streamed in chunks of
 /// [`chunk_size`] points. Only the functions that reach the sphere appear.
-pub fn weighted_gram(
+pub fn weighted_gram<R: PeriodicReal>(
     ctx: &Context,
     bra: &Shells,
     ket: Option<&Shells>,
@@ -677,14 +707,14 @@ pub fn weighted_gram(
     kpoints: &[[f64; 3]],
     sphere: &Sphere,
     weights: &[f64],
-) -> Result<Gram> {
+) -> Result<Gram<R>> {
     weighted_cross(ctx, bra, None, ket, lattice, kpoints, sphere, weights)
 }
 
 /// [`weighted_gram`] with the bra functions replaced by their Cartesian derivative along
 /// `bra_axis` (`<d_axis chi_a | w | chi_b>`, the row-center derivative of a matrix term with the
 /// sphere fixed). A derivative bra needs a ket set of its own.
-pub fn weighted_cross(
+pub fn weighted_cross<R: PeriodicReal>(
     ctx: &Context,
     bra: &Shells,
     bra_axis: Option<usize>,
@@ -693,7 +723,7 @@ pub fn weighted_cross(
     kpoints: &[[f64; 3]],
     sphere: &Sphere,
     weights: &[f64],
-) -> Result<Gram> {
+) -> Result<Gram<R>> {
     weighted_cross_among(
         ctx,
         bra,
@@ -709,7 +739,7 @@ pub fn weighted_cross(
 /// [`weighted_cross`] for the `kpoints` that are some of the `among` points of a crystal: the
 /// chunk size of the quadrature is that of the whole list ([`chunk_size`]), so a point's matrix
 /// is the one the whole list gives, bit for bit, whichever points the call holds.
-pub(crate) fn weighted_cross_among(
+pub(crate) fn weighted_cross_among<R: PeriodicReal>(
     ctx: &Context,
     bra: &Shells,
     bra_axis: Option<usize>,
@@ -718,7 +748,7 @@ pub(crate) fn weighted_cross_among(
     (kpoints, among): (&[[f64; 3]], usize),
     sphere: &Sphere,
     weights: &[f64],
-) -> Result<Gram> {
+) -> Result<Gram<R>> {
     if weights.len() != sphere.len() || kpoints.is_empty() || among < kpoints.len() {
         return Err(Error::Invalid(
             "a sphere matrix needs one weight per point and a k-point".into(),
@@ -737,7 +767,7 @@ pub(crate) fn weighted_cross_among(
     };
     let columns = right.as_ref().map_or(left.rows.clone(), |r| r.rows.clone());
     let (nb, nc, nk) = (left.rows.len(), columns.len(), kpoints.len());
-    let mut values = ctx.allocate::<Complex64>(product(&[nk, nb, nc])?)?;
+    let mut values = ctx.allocate::<Complex<R>>(product(&[nk, nb, nc])?)?;
     if nb == 0 || nc == 0 {
         return Ok(Gram {
             rows: left.rows,
@@ -754,10 +784,10 @@ pub(crate) fn weighted_cross_among(
     let size = chunk_size(among, functions);
     // One chunk's `nk` blocks `<bra_k| w |ket_k>`, its Bloch sums formed by single-threaded
     // kernels on the lane that runs it.
-    let chunk = |range: Range<usize>| -> Result<Vec<DMatrix<Complex64>>> {
+    let chunk = |range: Range<usize>| -> Result<Vec<DMatrix<Complex<R>>>> {
         let points = sphere.points(range.clone());
         let n = range.len();
-        let mut chi_b = ctx.allocate::<Complex64>(product(&[nk, nb, n])?)?;
+        let mut chi_b = ctx.allocate::<Complex<R>>(product(&[nk, nb, n])?)?;
         let mut sink = DenseRows::new(chi_b.as_mut_slice(), nb, n);
         match bra_axis {
             None => left.shells.values(ctx, &sampling, points, &mut sink)?,
@@ -767,7 +797,7 @@ pub(crate) fn weighted_cross_among(
         }
         let mut chi_c = None;
         if let Some(reached) = &right {
-            let mut buffer = ctx.allocate::<Complex64>(product(&[nk, nc, n])?)?;
+            let mut buffer = ctx.allocate::<Complex<R>>(product(&[nk, nc, n])?)?;
             reached.shells.values(
                 ctx,
                 &sampling,
@@ -784,7 +814,7 @@ pub(crate) fn weighted_cross_among(
                 let a =
                     DMatrixView::from_slice(&chi_b.as_slice()[k * nb * n..(k + 1) * nb * n], n, nb);
                 let source = &ket_rows.as_slice()[k * nc * n..(k + 1) * nc * n];
-                let b = DMatrix::from_fn(n, nc, |x, j| source[j * n + x] * w[x]);
+                let b = DMatrix::from_fn(n, nc, |x, j| source[j * n + x] * R::constant(w[x]));
                 // The platform product of the real planes, not nalgebra's generic complex loops.
                 complex_product(a, true, b.as_view())
             })

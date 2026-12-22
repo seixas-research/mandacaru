@@ -8,7 +8,7 @@ options the calculator validated, and returns the block's lines in order.
 from types import SimpleNamespace
 from .. import _native
 from ..utils.logging import Logger, STDOUT
-from . import plane_waves
+from . import nao_ae_crystal, plane_waves
 from .basis_report import basis_report
 
 
@@ -237,8 +237,8 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
     targets = _targets(driver)
     if not targets:
         return
-    if driver._plane_waves is not None:
-        return plane_waves.write_log(targets, driver, result, geometry)
+    if driver._plane_waves is not None or isinstance(result, nao_ae_crystal.NaoAeCrystalResult):
+        return (plane_waves if driver._plane_waves is not None else nao_ae_crystal).write_log(targets, driver, result, geometry)
     quantum = result._problem is not None
     # A crystal has no register.
     with Logger(targets, n_qubits=driver.n_qubits if quantum else None) as log:

@@ -247,8 +247,8 @@ OPTION_VALIDATORS: dict[str, Callable] = {
     "size": _check_size, "zeta_split": _check_zeta_split, "paw_dataset": _check_paw_dataset,
     "filter_cutoff": _check_filter_cutoff, "projector_basis": _check_projector_basis,
     "energy_shift": _check_energy_shift, "confinement_potential": _check_confinement_potential,
-    "polarization_method": _check_polarization_method, "diffuse": _check_diffuse,
-    "ghosts": _check_ghosts,
+    "polarization_method": _check_polarization_method, "diffuse": _check_diffuse, "polarization_channel": str, "polarization_character": lambda v: [float(x) for x in (v.values() if isinstance(v, dict) else [v])],  # the engine refuses an unknown channel
+    "ghosts": _check_ghosts, "semicore_zetas": int,  # the engine refuses < 1
 }
 
 #: Registry ``name -> FamilySpec`` (canonical names only; see :func:`resolve_family`).

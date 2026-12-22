@@ -12,7 +12,7 @@
 use mandacaru_algebra::{
     Basis, CrystalMomentum, CrystalPointSymmetry, Encoding, Generator, Operator,
 };
-use mandacaru_math::{storage::Precision, Context, C64};
+use mandacaru_math::{Context, C64};
 use mandacaru_quantum::ModelProblem;
 use mandacaru_quantum::{
     evolution::evaluate,
@@ -1943,7 +1943,6 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
         r#"{"name":"HAO"}"#,
         0.45 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap();
     let rhf = integrals
@@ -2140,21 +2139,12 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
                 r#"{"name":"HAO"}"#,
                 0.45 / BOHR,
                 None,
-                Precision::Float64,
             )
             .unwrap()
         } else {
             let grid = SpatialGrid::from_geometry(&geom, [0.45 / BOHR; 3], false, false).unwrap();
-            MolecularIntegrals::new(
-                &ctx,
-                geom,
-                grid,
-                r#"{"name":"HAO"}"#,
-                "spectral",
-                None,
-                Precision::Float64,
-            )
-            .unwrap()
+            MolecularIntegrals::new(&ctx, geom, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap()
         };
         let mf = integrals
             .mean_field(
@@ -2254,7 +2244,6 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
         r#"{"name":"HAO"}"#,
         0.45 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap();
     let unseen_mf = unseen_int
@@ -2335,7 +2324,6 @@ fn crystal_point_group_symmetry_prunes_momentum_allowed_excitations_across_solve
         r#"{"name":"HAO"}"#,
         0.85,
         Some(1e-9),
-        Precision::Float64,
     )
     .unwrap();
     let mf = integrals

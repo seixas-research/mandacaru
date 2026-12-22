@@ -29,8 +29,8 @@
 //! ([`mandacaru_paw::onecenter_xc`]) is the exact semilocal sphere energy less what the dataset
 //! already holds to first order, `E_xc(D) - E_xc(D0) - Tr[V_stored (D - D0)]`, and needs the spin
 //! channels: a collinear spin-polarized crystal keeps one projected matrix per atom and spin.
-//! A functional the evaluator does not cover (a meta-GGA) and a magnetic spinor keep the dataset's
-//! linearized xc ([`SphereHartree::exact_xc`] is `false`).
+//! A functional the evaluator does not cover (a meta-GGA) keeps the dataset's linearized xc
+//! ([`SphereHartree::exact_xc`] is `false`); a magnetic spinor carries the four Pauli channels.
 use super::{
     description::Description,
     hubbard::{OpticalKernel, OpticalShell},
@@ -47,19 +47,22 @@ use mandacaru_paw::{
     atom_terms::view,
     onecenter::Basis,
     onecenter::Projector,
-    onecenter_dataset::{
-        contract_row, exact_terms_refusal, onsite_remainder_in,
-    },
-    onecenter_xc::real_from_complex,
+    onecenter_dataset::{contract_row, exact_terms_refusal, onsite_remainder_in},
+    onecenter_xc::{lattice_sphere_rule, real_from_complex, AngularRule},
     pair_tables::layout,
     record::PawDataset,
 };
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::{Complex, Complex64};
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-/// Rotation tables are tabulated up to the largest shell (`f`).
-const MAX_L: usize = 3;
+/// The largest projector angular momentum of a dataset, whose rotation and harmonic tables the
+/// sphere terms tabulate (those of `l = 0..=max_l`; the tables exist for any `l`).
+fn largest_l(locals: &[(usize, i32, usize)]) -> usize {
+    locals.iter().map(|&(l, _, _)| l).max().unwrap_or(0)
+}
+/// The blocks per atom of a full-vector spinor state: the Pauli channels `[n, m_x, m_y, m_z]`.
+pub(crate) const PAULI_CHANNELS: usize = 4;
 /// The rotation of an operation is orthogonal to this (Cartesian entries).
 const ORTHOGONALITY: f64 = 1e-6;
 
@@ -102,10 +105,11 @@ impl<R: PeriodicReal> XcSphere<R> {
         basis: Basis,
         locals: &[(usize, i32, usize)],
         functional: &str,
+        rule: Option<&AngularRule>,
     ) -> Result<Self> {
         // The evaluator works on the dual partial waves; a raw projector basis is carried to them
         // by the inverse Vanderbilt matrix below.
-        let species = R::species(ctx, record, false, true)?;
+        let species = R::species(ctx, record, false)?;
         let real = layout(&view(&species));
         let n = locals.len();
         if species
@@ -124,11 +128,12 @@ impl<R: PeriodicReal> XcSphere<R> {
             ));
         }
         // `U[x, a]` between the complex-harmonic projector `a` and the real-harmonic `x`.
+        let max_l = largest_l(locals);
         let tables: Vec<DMatrix<Complex64>> =
-            (0..=MAX_L).map(real_from_complex).collect::<Result<_>>()?;
+            (0..=max_l).map(real_from_complex).collect::<Result<_>>()?;
         // `V^{-1}` of a raw projector basis (`X_raw = V^T X_dual V`), per angular momentum (an
         // angular momentum without a channel has no projector either).
-        let inverses: Vec<Option<DMatrix<R>>> = (0..=MAX_L)
+        let inverses: Vec<Option<DMatrix<R>>> = (0..=max_l)
             .map(|l| {
                 if basis == Basis::Raw {
                     Ok(crate::projector_carry::vanderbilt_pair::<R>(record, l)?.map(|(_, g)| g))
@@ -157,7 +162,7 @@ impl<R: PeriodicReal> XcSphere<R> {
             }
         }
         Ok(Self {
-            remainder: XcRemainder::new(ctx, &species, functional)?,
+            remainder: XcRemainder::new(ctx, &species, functional, rule)?,
             unitary,
         })
     }
@@ -176,7 +181,13 @@ impl<R: PeriodicReal> XcSphere<R> {
         rho: &[DMatrix<Complex<R>>],
     ) -> Result<(R, Vec<DMatrix<Complex<R>>>)> {
         let d: Vec<DMatrix<R>> = rho.iter().map(|r| self.real_density(r)).collect();
-        let (energy, potentials) = self.remainder.evaluate(ctx, &d)?;
+        let (energy, potentials) = if let Ok(pauli) = <&[DMatrix<R>; 4]>::try_from(d.as_slice()) {
+            // The four Pauli channels `[n, m_x, m_y, m_z]` of a full-vector spinor.
+            let (energy, potentials) = self.remainder.evaluate_pauli(ctx, pauli)?;
+            (energy, Vec::from(potentials))
+        } else {
+            self.remainder.evaluate(ctx, &d)?
+        };
         let operators = potentials
             .iter()
             .map(|v| {
@@ -260,15 +271,21 @@ pub struct Report<R: Real> {
     pub hartree: R,
     /// The xc part (already inside the result's energy).
     pub xc: R,
+    /// The projectors of the crystal: a scalar crystal's operators are `p x p`, a spinor's `2p x 2p`.
+    pub p: usize,
 }
 
-/// `sphere` (`p x p`) as the projector-space operator of the run: itself, or `diag(sphere,
-/// sphere)` for a spinor's `2p x 2p`.
-pub(crate) fn lifted<R: Real>(spinor: bool, sphere: &DMatrix<Complex<R>>) -> DMatrix<Complex<R>> {
-    if !spinor {
+/// `sphere` as the projector-space operator of the run (`p` projectors): itself, or `diag(sphere,
+/// sphere)` for a spinor's `2p x 2p` when it is the `p x p` one; a Pauli state's spinor operator
+/// is `2p x 2p` already.
+pub(crate) fn lifted<R: Real>(
+    spinor: bool,
+    p: usize,
+    sphere: &DMatrix<Complex<R>>,
+) -> DMatrix<Complex<R>> {
+    if !spinor || sphere.nrows() != p {
         return sphere.clone();
     }
-    let p = sphere.nrows();
     let mut out = DMatrix::zeros(2 * p, 2 * p);
     add_to(&mut out, sphere);
     out
@@ -296,12 +313,14 @@ impl<R: Real> Report<R> {
                 .map(|ops| ops.iter().map(|o| o.map(|z| one(&z))).collect()),
             hartree: S::constant(self.hartree.report()),
             xc: S::constant(self.xc.report()),
+            p: self.p,
         }
     }
 }
 
-/// `sphere` (`p x p`) added to the projector-space operator `operator` of a crystal with `p`
-/// projectors: to it as it is, or to both spin blocks of a spinor's `2p x 2p` one.
+/// `sphere` added to the projector-space operator `operator` of a crystal: to it as it is when
+/// they have the same size (a `p x p` one of a scalar crystal, a Pauli state's `2p x 2p` of a
+/// spinor), or to both spin blocks of a spinor's `2p x 2p` one for a `p x p` sphere.
 pub(crate) fn add_to<R: Real>(operator: &mut DMatrix<Complex<R>>, sphere: &DMatrix<Complex<R>>) {
     let p = sphere.nrows();
     if operator.nrows() == p {
@@ -325,8 +344,7 @@ pub(crate) fn combined_operators<R: Real>(
         (None, None) => Vec::new(),
         (Some(h), None) => h.operators.clone(),
         (hubbard, Some(sphere)) => {
-            let p = sphere.operators[0].nrows();
-            let size = if spinor { 2 * p } else { p };
+            let size = if spinor { 2 * sphere.p } else { sphere.p };
             (0..sphere.operators.len())
                 .map(|s| {
                     let mut sum = match hubbard {
@@ -411,9 +429,8 @@ impl<R: PeriodicReal> crate::solver::PeriodicResult<R> {
             return operator;
         };
         let own = &sphere.operators[spin.min(sphere.operators.len() - 1)];
-        let p = own.nrows();
         let mut sum = operator.unwrap_or_else(|| {
-            let size = if spinor { 2 * p } else { p };
+            let size = if spinor { 2 * sphere.p } else { sphere.p };
             DMatrix::zeros(size, size)
         });
         add_to(&mut sum, own);
@@ -439,15 +456,17 @@ impl<R: PeriodicReal> SphereHartree<R> {
                 dual_operators: None,
                 hartree: energies.0,
                 xc: energies.1,
+                p,
             });
         };
         let dual = route.sphere.evaluate(ctx, p, &state)?.operators;
         Ok(Report {
             state: self.convert_blocks(&state, true),
-            operators: self.operators_to_raw(&dual),
+            operators: self.operators_to_raw(p, &dual),
             dual_operators: Some(dual),
             hartree: energies.0,
             xc: energies.1,
+            p,
         })
     }
 
@@ -509,22 +528,32 @@ impl<R: PeriodicReal> SphereHartree<R> {
 
     /// `O_raw = G O_dual G^T` of the operators `dual` (`p x p`, block diagonal in the atoms): the
     /// dual-layout operator in the raw projector layout of the crystal.
-    fn operators_to_raw(&self, dual: &[DMatrix<Complex<R>>]) -> Vec<DMatrix<Complex<R>>> {
+    pub(crate) fn operators_to_raw(
+        &self,
+        p: usize,
+        dual: &[DMatrix<Complex<R>>],
+    ) -> Vec<DMatrix<Complex<R>>> {
         let Some(route) = &self.dual else {
             return dual.to_vec();
         };
         dual.iter()
             .map(|operator| {
                 let mut raw = DMatrix::<Complex<R>>::zeros(operator.nrows(), operator.ncols());
-                for atom in &self.atoms {
-                    let g = &route.carry[atom.species].1;
-                    let n = atom.columns.len();
-                    let block =
-                        DMatrix::from_fn(n, n, |a, b| operator[(atom.columns[a], atom.columns[b])]);
-                    let moved = g * block * g.transpose();
-                    for (a, &i) in atom.columns.iter().enumerate() {
-                        for (b, &j) in atom.columns.iter().enumerate() {
-                            raw[(i, j)] = moved[(a, b)];
+                // A spinor's `2p x 2p` operator carries the carry in each of its spin blocks.
+                for (row, column) in (0..operator.nrows() / p)
+                    .flat_map(|r| (0..operator.ncols() / p).map(move |c| (r * p, c * p)))
+                {
+                    for atom in &self.atoms {
+                        let g = &route.carry[atom.species].1;
+                        let n = atom.columns.len();
+                        let block = DMatrix::from_fn(n, n, |a, b| {
+                            operator[(row + atom.columns[a], column + atom.columns[b])]
+                        });
+                        let moved = g * block * g.transpose();
+                        for (a, &i) in atom.columns.iter().enumerate() {
+                            for (b, &j) in atom.columns.iter().enumerate() {
+                                raw[(row + i, column + j)] = moved[(a, b)];
+                            }
                         }
                     }
                 }
@@ -535,14 +564,17 @@ impl<R: PeriodicReal> SphereHartree<R> {
 
     /// The sphere terms of the crystal described by `description` (its projector list, dataset
     /// files and projector basis), each file read once and refused when its content digest is
-    /// not the recorded one.
+    /// not the recorded one. `cell` is the crystal's lattice (the columns), whose point group
+    /// the exact xc sphere's angular rule is invariant under
+    /// ([`mandacaru_paw::onecenter_xc::lattice_sphere_rule`]).
     pub fn build(
         ctx: &Context,
         description: &Description,
         xc: Option<&str>,
         channels: usize,
+        cell: &Matrix3<f64>,
     ) -> Result<Self> {
-        Self::build_with(ctx, description, xc, channels, false)
+        Self::build_with(ctx, description, xc, channels, false, cell)
     }
 
     /// [`Self::build`], with the dual-layout companion of a raw projector basis when `carried`
@@ -553,7 +585,13 @@ impl<R: PeriodicReal> SphereHartree<R> {
         xc: Option<&str>,
         channels: usize,
         carried: bool,
+        cell: &Matrix3<f64>,
     ) -> Result<Self> {
+        let rule = match xc {
+            Some(_) => lattice_sphere_rule(ctx, cell)?,
+            None => None,
+        };
+        let rule = rule.as_ref();
         let basis = Basis::parse(&description.projector_basis)?;
         let carried = carried && basis == Basis::Raw;
         let mut species: Vec<Species<R>> = Vec::new();
@@ -604,10 +642,11 @@ impl<R: PeriodicReal> SphereHartree<R> {
                             Basis::Dual,
                             locals.clone(),
                             xc,
+                            rule,
                         )?);
                         carry.push(species_carry(&record, &locals)?);
                     }
-                    species.push(Species::build(ctx, &record, basis, locals, xc)?);
+                    species.push(Species::build(ctx, &record, basis, locals, xc, rule)?);
                     known.insert(key, species.len() - 1);
                     species.len() - 1
                 }
@@ -701,7 +740,12 @@ impl<R: PeriodicReal> SphereHartree<R> {
     /// The reference state: the blocks of `D0` (shared among the spin channels), where the
     /// sphere's remainder is zero.
     pub fn reference_blocks(&self) -> Vec<Vec<Complex<R>>> {
-        let share = R::constant(1. / self.channels as f64);
+        // The reference is unpolarized: a Pauli state holds it all in its charge channel.
+        let share = R::constant(if self.pauli() {
+            1.
+        } else {
+            1. / self.channels as f64
+        });
         let mut out = Vec::with_capacity(self.atoms.len() * self.channels);
         for atom in &self.atoms {
             // `X0[a, b] = P0[b, a]` and `X0` is real symmetric.
@@ -710,11 +754,43 @@ impl<R: PeriodicReal> SphereHartree<R> {
                 .iter()
                 .map(|x| Complex::new(*x * share, R::ZERO))
                 .collect();
-            for _ in 0..self.channels {
-                out.push(block.clone());
+            for channel in 0..self.channels {
+                if self.pauli() && channel > 0 {
+                    out.push(vec![Complex::new(R::ZERO, R::ZERO); block.len()]);
+                } else {
+                    out.push(block.clone());
+                }
             }
         }
         out
+    }
+
+    /// Whether the state is the four Pauli channels `[n, m_x, m_y, m_z]` of a full-vector spinor
+    /// (no time reversal): the exchange-correlation of the sphere is then the noncollinear one.
+    pub fn pauli(&self) -> bool {
+        self.channels == PAULI_CHANNELS
+    }
+
+    /// `dX[a * n + b] = Q[b, a] - X0[a, b]` of the blocks of one atom: `Q` is the sum of the
+    /// collinear channels, or the charge channel of a Pauli state.
+    fn charge_change(
+        &self,
+        species: &Species<R>,
+        blocks: &[Vec<Complex<R>>],
+        n: usize,
+    ) -> Vec<Complex<R>> {
+        let charged = if self.pauli() { &blocks[..1] } else { blocks };
+        (0..n * n)
+            .map(|ab| {
+                let (a, b) = (ab / n, ab % n);
+                let charge = charged
+                    .iter()
+                    .fold(Complex::new(R::ZERO, R::ZERO), |sum, block| {
+                        sum + block[b * n + a]
+                    });
+                charge - Complex::new(species.reference[ab], R::ZERO)
+            })
+            .collect()
     }
 
     /// The Hartree and xc energies and the per-channel operators of the blocks `state`
@@ -743,18 +819,9 @@ impl<R: PeriodicReal> SphereHartree<R> {
             if blocks.iter().any(|b| b.len() != n * n) {
                 return Err(invalid("a sphere block has the wrong size"));
             }
-            // dX[a * n + b] = Q[b, a] - X0[a, b], `Q` the charge (the channels' sum).
-            let delta: Vec<Complex<R>> = (0..n * n)
-                .map(|ab| {
-                    let (a, b) = (ab / n, ab % n);
-                    let charge = blocks
-                        .iter()
-                        .fold(Complex::new(R::ZERO, R::ZERO), |sum, block| {
-                            sum + block[b * n + a]
-                        });
-                    charge - Complex::new(species.reference[ab], R::ZERO)
-                })
-                .collect();
+            // dX[a * n + b] = Q[b, a] - X0[a, b], `Q` the charge (the collinear channels' sum, or
+            // the Pauli charge channel).
+            let delta = self.charge_change(species, blocks, n);
             let mut y = vec![Complex::new(R::ZERO, R::ZERO); n * n];
             for (ab, y) in y.iter_mut().enumerate() {
                 *y = contract_row(&species.tensor[ab * n * n..(ab + 1) * n * n], &delta);
@@ -762,7 +829,9 @@ impl<R: PeriodicReal> SphereHartree<R> {
             for ab in 0..n * n {
                 hartree += half * (delta[ab] * y[ab]).re;
             }
-            for operator in operators.iter_mut() {
+            // The Hartree term depends on the charge alone: the Pauli state has it in channel 0.
+            let hartree_channels = if self.pauli() { 1 } else { channels };
+            for operator in operators.iter_mut().take(hartree_channels) {
                 for (a, &i) in atom.columns.iter().enumerate() {
                     for (b, &j) in atom.columns.iter().enumerate() {
                         operator[(i, j)] += y[a * n + b];
@@ -794,6 +863,13 @@ impl<R: PeriodicReal> SphereHartree<R> {
         let half = R::constant(0.5);
         for operator in operators.iter_mut().chain(xc_operators.iter_mut()) {
             *operator = (&*operator + operator.adjoint()).map(|z| z * half);
+        }
+        // A Pauli state's operator is the one `2p x 2p` spinor operator `sum_c sigma_c x O_c`; its
+        // `xc_operators` stay the four channel matrices the energy steps with.
+        if self.pauli() {
+            let mut spinor = DMatrix::<Complex<R>>::zeros(2 * p, 2 * p);
+            mandacaru_models::noncollinear::assemble_into(&mut spinor, &operators, p);
+            operators = vec![spinor];
         }
         Ok(Evaluation {
             hartree,
@@ -831,17 +907,7 @@ impl<R: PeriodicReal> SphereHartree<R> {
             if own.iter().chain(before).any(|b| b.len() != n * n) {
                 return Err(invalid("a sphere block has the wrong size"));
             }
-            let delta: Vec<Complex<R>> = (0..n * n)
-                .map(|ab| {
-                    let (a, b) = (ab / n, ab % n);
-                    let charge = own
-                        .iter()
-                        .fold(Complex::new(R::ZERO, R::ZERO), |sum, block| {
-                            sum + block[b * n + a]
-                        });
-                    charge - Complex::new(species.reference[ab], R::ZERO)
-                })
-                .collect();
+            let delta = self.charge_change(species, own, n);
             for ab in 0..n * n {
                 let sum = contract_row(&species.tensor[ab * n * n..(ab + 1) * n * n], &delta);
                 hartree += half * (delta[ab] * sum).re;
@@ -958,6 +1024,18 @@ impl<R: PeriodicReal> SphereHartree<R> {
         } else {
             None
         };
+        // The magnetization channels of a Pauli state turn as an axial vector, with the sign of
+        // time reversal for an anti-unitary operation (what the grid's Pauli fields do,
+        // [`crate::solver::sym_pauli_fields`]): the transpose of `sigma det(R) R` takes the image
+        // atom's channels back to the frame of the atom.
+        let axial: Vec<nalgebra::Matrix3<f64>> = if self.pauli() {
+            crate::solver::magnetic_axial_rotations(c)?
+                .iter()
+                .map(|m| m.transpose())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut plain: Vec<Vec<Complex<R>>> = Vec::with_capacity(state.len());
         let mut turned: Vec<Vec<Complex<R>>> = Vec::with_capacity(state.len());
         for (atom, block) in self
@@ -1006,8 +1084,14 @@ impl<R: PeriodicReal> SphereHartree<R> {
             .flat_map(|a| std::iter::repeat_n(a, channels))
             .map(|a| DMatrix::zeros(a.columns.len(), a.columns.len()))
             .collect();
+        let max_l = self
+            .species
+            .iter()
+            .map(|s| largest_l(&s.locals))
+            .max()
+            .unwrap_or(0);
         for (op, (rotation, map)) in group.rotations().iter().zip(group.atom_maps()).enumerate() {
-            let tables = rotation_tables(rotation, MAX_L, ORTHOGONALITY)?;
+            let tables = rotation_tables(rotation, max_l, ORTHOGONALITY)?;
             let anti = anti_unitary.is_some_and(|flags| flags[op]);
             let flip = usize::from(flips.is_some_and(|f| f[op]));
             for (index, atom) in self.atoms.iter().enumerate() {
@@ -1034,6 +1118,25 @@ impl<R: PeriodicReal> SphereHartree<R> {
                             t[(a, b)] = Complex::new(R::constant(v.re), R::constant(v.im));
                         }
                     }
+                }
+                if self.pauli() {
+                    let images: Vec<DMatrix<Complex<R>>> = (0..channels)
+                        .map(|c| {
+                            let at = image * channels + c;
+                            let source = if anti { &turned[at] } else { &plain[at] };
+                            &t * DMatrix::from_row_slice(n, n, source) * t.adjoint()
+                        })
+                        .collect();
+                    sums[index * channels] += &images[0];
+                    // The rotation is geometry (float64), rounded once to the scalar of the run.
+                    let matrix = axial[op];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let weight = Complex::new(R::constant(matrix[(a, b)]), R::ZERO);
+                            sums[index * channels + 1 + a] += &images[1 + b] * weight;
+                        }
+                    }
+                    continue;
                 }
                 for s in 0..channels {
                     // A spin flip maps channel `s` onto the other channel of the image atom.
@@ -1063,6 +1166,7 @@ impl<R: PeriodicReal> Species<R> {
         basis: Basis,
         locals: Vec<(usize, i32, usize)>,
         xc: Option<&str>,
+        rule: Option<&AngularRule>,
     ) -> Result<Self> {
         let projectors: Vec<Projector> = locals
             .iter()
@@ -1107,7 +1211,7 @@ impl<R: PeriodicReal> Species<R> {
             }
         }
         let xc = match xc {
-            Some(name) => Some(XcSphere::build(ctx, record, basis, &locals, name)?),
+            Some(name) => Some(XcSphere::build(ctx, record, basis, &locals, name, rule)?),
             None => None,
         };
         Ok(Self {
@@ -1184,6 +1288,49 @@ impl<R: PeriodicReal> XcSphere<R> {
     }
 }
 
+impl<R: PeriodicReal> XcSphere<R> {
+    /// [`Self::pair_kernel`] of a Pauli state at the blocks `rho` (`[n, m_x, m_y, m_z]`): the second
+    /// derivative of the sphere's energy in the charge matrix at fixed magnetization,
+    /// `d2E / dD_n dD_n`, `n^2 x n^2`. The evaluator's analytic change of the charge operator along
+    /// each symmetric unit change of `D_n` ([`XcRemainder::pauli_first`], the Hessian tapes of
+    /// the state kept) is its column; the pair `(x, y)` and `(y, x)` share it.
+    fn pair_kernel_pauli(
+        &self,
+        ctx: &Context,
+        rho: &[DMatrix<Complex<R>>],
+    ) -> Result<DMatrix<Complex<R>>> {
+        let d: [DMatrix<R>; 4] = std::array::from_fn(|c| self.real_density(&rho[c]));
+        let n = self.unitary.nrows();
+        let zero = || DMatrix::<R>::zeros(n, n);
+        let mut tapes = None;
+        let mut hessian = DMatrix::<R>::zeros(n * n, n * n);
+        for x in 0..n {
+            for y in x..n {
+                let mut unit = zero();
+                unit[(x, y)] = R::ONE;
+                unit[(y, x)] = R::ONE;
+                let delta = [unit, zero(), zero(), zero()];
+                let change = self.remainder.pauli_first(ctx, &d, &delta, &mut tapes)?;
+                // `delta` is `E_xy + E_yx` (once for `x = y`): the column of either order is half
+                // the response of a pair off the diagonal.
+                let share = R::constant(if x == y { 1. } else { 0.5 });
+                for a in 0..n {
+                    for b in 0..n {
+                        let value = change[0][(a, b)] * share;
+                        hessian[(a * n + b, x * n + y)] = value;
+                        hessian[(a * n + b, y * n + x)] = value;
+                    }
+                }
+            }
+        }
+        let m = DMatrix::<Complex<R>>::from_fn(n * n, n * n, |xy, ab| {
+            self.unitary[(xy / n, ab / n)] * self.unitary[(xy % n, ab % n)].conj()
+        });
+        let h = hessian.map(|x| Complex::new(x, R::ZERO));
+        Ok(m.transpose() * (h * &m))
+    }
+}
+
 impl<R: PeriodicReal> SphereHartree<R> {
     /// The response kernel of the spheres' one-center Hartree and exchange-correlation remainders
     /// at the converged blocks `state` ([`Self::blocks`]), for the optical pair space
@@ -1237,7 +1384,14 @@ impl<R: PeriodicReal> SphereHartree<R> {
                         .iter()
                         .map(|b| DMatrix::from_fn(n, n, |a, c| b[a * n + c]))
                         .collect();
-                    let [uu, ud, du, dd] = exact.pair_kernel(ctx, &rho)?;
+                    let [uu, ud, du, dd] = if self.pauli() {
+                        // A Pauli state's pair density is the charge's: the kernel is the
+                        // charge-charge second derivative (`(uu + ud) / 2` below).
+                        let nn = exact.pair_kernel_pauli(ctx, &rho)?;
+                        [nn.clone(), nn.clone(), nn.clone(), nn]
+                    } else {
+                        exact.pair_kernel(ctx, &rho)?
+                    };
                     let swap = |m: DMatrix<Complex<R>>| {
                         DMatrix::from_fn(block, block, |row, col| m[((row % n) * n + row / n, col)])
                     };
@@ -1315,8 +1469,12 @@ impl<R: PeriodicReal> Crystal<R> {
         dual: bool,
     ) -> Result<Vec<DMatrix<Complex<R>>>> {
         let (p, nk) = (self.p, self.points.len());
-        let channels = if self.spinor { 1 } else { self.spins };
-        if matrices.len() != channels * nk {
+        // The density matrices: one per spin channel of a scalar crystal, one spinor matrix per
+        // k-point of a spinor; the projected matrices: the spin channels, or for a spinor without
+        // time reversal the four Pauli channels (the charge alone with it).
+        let inputs = if self.spinor { 1 } else { self.spins };
+        let channels = self.sphere_channels();
+        if matrices.len() != inputs * nk {
             return Err(invalid(
                 "the projected matrix needs one density matrix per spin channel and k-point",
             ));
@@ -1332,14 +1490,15 @@ impl<R: PeriodicReal> Crystal<R> {
                     &point.projections
                 };
                 for (s, slot) in projected.iter_mut().enumerate() {
-                    let d = matrices[s * nk + k].matrix(&self.context)?;
-                    let charge = if self.spinor {
-                        component(&d, self.m, 0)
+                    let d = matrices[(if self.spinor { 0 } else { s }) * nk + k]
+                        .matrix(&self.context)?;
+                    let channel = if self.spinor {
+                        component(&d, self.m, s)
                     } else {
                         (*d).clone()
                     };
                     *slot += projections.adjoint()
-                        * charge
+                        * channel
                         * projections
                         * Complex::new(point.weight, R::ZERO);
                 }
@@ -1421,13 +1580,24 @@ impl<R: PeriodicReal> Crystal<R> {
         self.sphere_hartree().is_ok_and(|s| s.is_some())
     }
 
+    /// The blocks per atom of the sphere state: the spin channels of a collinear spin-polarized
+    /// crystal (one when restricted), the charge of a spinor with time reversal, and the four
+    /// Pauli channels of a spinor without it (a magnetic one).
+    pub(crate) fn sphere_channels(&self) -> usize {
+        match (self.spinor, self.time_reversal) {
+            (false, _) => self.spins,
+            (true, true) => 1,
+            (true, false) => PAULI_CHANNELS,
+        }
+    }
+
     /// Why the sphere exchange-correlation of this crystal is not the exact one (`None` when it
     /// is): a functional the evaluator does not cover keeps the dataset's linearized term.
     fn exact_xc_reason(&self) -> Result<Option<String>> {
-        if let Some(why) = mandacaru_paw::onecenter_xc::linearization_reason(&self.functional)? {
-            return Ok(Some(why.to_string()));
-        }
-        Ok((self.spinor && !self.time_reversal).then(|| "a magnetic spinor".to_string()))
+        Ok(
+            mandacaru_paw::onecenter_xc::linearization_reason(&self.functional)?
+                .map(|why| why.to_string()),
+        )
     }
 
     /// What the SCF of this crystal leaves at the dataset's linearization at the reference atom,
@@ -1475,23 +1645,30 @@ impl<R: PeriodicReal> Crystal<R> {
         if let Some(built) = self.sphere.get() {
             return Ok(built.gated.is_none().then(|| built.clone()));
         }
-        // The exact sphere xc covers the semilocal functionals; a meta-GGA, a hybrid and a
-        // magnetic spinor keep the dataset's linearized xc.
+        // The exact sphere xc covers the semilocal functionals; a meta-GGA and a hybrid
+        // keep the dataset's linearized xc.
         let exact_xc = self.exact_xc_reason()?.is_none();
-        let channels = if self.spinor { 1 } else { self.spins };
+        let channels = self.sphere_channels();
         // A float32 crystal in a raw projector basis holds the dual projections of its points
-        // (formed in float64 by the setup): its SCF runs on the dual-layout companion.
+        // (projected on the file's dual radial projectors, in float32): its SCF runs on the dual-layout companion.
+        // A plane-wave medium has no orbitals and no projections of its points: its run forms
+        // the dual projections itself ([`crate::plane_waves::Projections::dual`]).
         let carried = R::PRECISION == Precision::Float32
-            && self
+            && (self
                 .points
                 .iter()
-                .any(|point| point.dual_projections.is_some());
+                .any(|point| point.dual_projections.is_some())
+                || (self.m == 0 && !self.points.is_empty()));
         let built = Arc::new(SphereHartree::build_with(
             &self.context,
             description,
             exact_xc.then_some(self.functional.as_str()),
             channels,
             carried,
+            &(self.grid.step
+                * Matrix3::from_diagonal(&Vector3::from_fn(|i, _| {
+                    self.grid.index.shape()[i] as f64
+                }))),
         )?);
         // Two threads that race build the same tables; the first one stays.
         let _ = self.sphere.set(built);

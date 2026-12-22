@@ -50,61 +50,75 @@ const WINDOW_CHUNKS: usize = 8;
 /// lane.
 const WINDOW_BYTES: usize = 256 << 20;
 
-/// The real and imaginary planes of `bra^+ ket` (`active x active`) for the derivative samples
-/// `slope` (`(function, point)` rows) of the `active` image functions on a chunk of `n` points,
-/// `ket` being the weighted values as two real `n x active` planes. The four products of the
-/// axis run under `unit` when the platform's matrix unit is shared ([`SHARED_MATRIX_UNIT`]), so
-/// the lanes of a window take turns at them while the others sample their next chunk.
+/// The real and imaginary planes of `bra^+ ket` (`active x active`, column-major) for one axis of a
+/// chunk. The complex image functions are `f_i = ua_i a_k + ub_i b_k` of the real functions
+/// `a_k = Re f_k`, `b_k = Im f_k` of their frame function `k` (the `+m` component of an order, whose
+/// `-m` partner is `(-1)^m conj(f_k)`), so `bra^+ ket` is the one real product `bra_r ket_r` of the
+/// `columns` real functions, expanded by `conj(u_ip) u_jq` over each function's `terms`
+/// (`(column, coefficient)`). `ket` is the weighted values as an `n x columns` plane, `slope` the
+/// derivative samples of the frame functions (`(function, point)` rows), read at `picks`
+/// (`(frame function, imaginary part)` of each real column) into the real `columns x n` `bra`. The
+/// product runs under `unit` when the platform's matrix unit is shared ([`SHARED_MATRIX_UNIT`]), so
+/// the lanes of a window take turns at it while the others sample their next chunk.
 fn axis_products(
     ctx: &Context,
     unit: &Mutex<()>,
     slope: &[Complex64],
-    ket: &[Buffer<f64>; 2],
-    active: &[usize],
+    ket: &Buffer<f64>,
+    (picks, terms): (&[(usize, bool)], &[Vec<(usize, Complex64)>]),
     n: usize,
-    bra: &mut [Buffer<f64>; 2],
+    bra: &mut Buffer<f64>,
 ) -> Result<[Buffer<f64>; 2]> {
-    let live = active.len();
-    // The conjugate transpose of the derivative as two real `a x n` planes (`bra`, whole every time).
-    for (c, &i) in active.iter().enumerate() {
+    let columns = picks.len();
+    let live = terms.len();
+    for (c, &(i, imaginary)) in picks.iter().enumerate() {
         for (x, value) in slope[i * n..(i + 1) * n].iter().enumerate() {
-            bra[0].as_mut_slice()[c + x * live] = value.re;
-            bra[1].as_mut_slice()[c + x * live] = -value.im;
+            bra.as_mut_slice()[c + x * columns] = if imaginary { value.im } else { value.re };
         }
+    }
+    let mut real = ctx.allocate::<f64>(product(&[columns, columns])?)?;
+    real.as_mut_slice().fill(0.);
+    {
+        let _alone = SHARED_MATRIX_UNIT.then(|| unit.lock().unwrap_or_else(|e| e.into_inner()));
+        multiply(
+            MatrixRef {
+                values: bra.as_slice(),
+                rows: columns,
+                columns: n,
+                leading: columns,
+            },
+            MatrixRef {
+                values: ket.as_slice(),
+                rows: n,
+                columns,
+                leading: n,
+            },
+            MatrixMut {
+                values: real.as_mut_slice(),
+                rows: columns,
+                columns,
+                leading: columns,
+            },
+            1.,
+            1.,
+        )?;
     }
     let mut planes = [
         ctx.allocate::<f64>(product(&[live, live])?)?,
         ctx.allocate::<f64>(product(&[live, live])?)?,
     ];
-    for plane in planes.iter_mut() {
-        plane.as_mut_slice().fill(0.);
-    }
-    let _alone = SHARED_MATRIX_UNIT.then(|| unit.lock().unwrap_or_else(|e| e.into_inner()));
-    // (Ar + i Ai)(Br + i Bi) with A = bra^+ and B = ket.
-    for (plane, left, right, alpha) in [(0, 0, 0, 1.), (0, 1, 1, -1.), (1, 0, 1, 1.), (1, 1, 0, 1.)]
-    {
-        multiply(
-            MatrixRef {
-                values: bra[left].as_slice(),
-                rows: live,
-                columns: n,
-                leading: live,
-            },
-            MatrixRef {
-                values: ket[right].as_slice(),
-                rows: n,
-                columns: live,
-                leading: n,
-            },
-            MatrixMut {
-                values: planes[plane].as_mut_slice(),
-                rows: live,
-                columns: live,
-                leading: live,
-            },
-            alpha,
-            1.,
-        )?;
+    let real = real.as_slice();
+    for (cj, bra_terms) in terms.iter().enumerate() {
+        for (ci, ket_terms) in terms.iter().enumerate() {
+            let mut sum = Complex64::new(0., 0.);
+            for &(p, up) in ket_terms {
+                for &(q, uq) in bra_terms {
+                    sum += up.conj() * uq * real[p + q * columns];
+                }
+            }
+            planes[0].as_mut_slice()[ci + cj * live] = sum.re;
+            planes[1].as_mut_slice()[ci + cj * live] = sum.im;
+        }
     }
     Ok(planes)
 }
@@ -313,13 +327,41 @@ impl SphereTable {
         let mut function = Vec::new();
         let mut shift = Vec::new();
         let mut lever = Vec::new();
+        // The frame of each image function (see `axis_products`): its frame function and the
+        // coefficients of `Re` and `Im` of it.
+        let mut frame: Vec<(usize, Complex64, Complex64)> = Vec::new();
         let mut blocks = Vec::new();
         for shell in reached.shells.shells() {
             let images =
                 Images::around(ctx, lattice, &region, shell.center, shell.radial.support())?;
             let base = function.len();
-            for image in images.vectors() {
-                for &local in &shell.rows {
+            for (at, image) in images.vectors().iter().enumerate() {
+                let first = base + at * shell.rows.len();
+                for (component, &local) in shell.rows.iter().enumerate() {
+                    let order = shell.ms[component];
+                    let partner = (order < 0)
+                        .then(|| shell.ms.iter().position(|&m| m == -order))
+                        .flatten();
+                    frame.push(match partner {
+                        Some(p) => {
+                            let sign = if order % 2 == 0 { 1. } else { -1. };
+                            (
+                                first + p,
+                                Complex64::new(sign, 0.),
+                                Complex64::new(0., -sign),
+                            )
+                        }
+                        None if order == 0 => (
+                            first + component,
+                            Complex64::new(1., 0.),
+                            Complex64::new(0., 0.),
+                        ),
+                        None => (
+                            first + component,
+                            Complex64::new(1., 0.),
+                            Complex64::new(0., 1.),
+                        ),
+                    });
                     function.push(reached.rows[local]);
                     shift.push(*image);
                     lever.push(std::array::from_fn(|b| {
@@ -348,25 +390,41 @@ impl SphereTable {
         // One chunk of the rule, formed whole and independently of every other: the sums over the
         // chunks are added afterwards in chunk order, so the table does not depend on which worker
         // formed which chunk.
-        let form = |range: Range<usize>, axes: &[usize]| -> Result<Option<Chunk>> {
+        let widest = chunk.min(rule.len());
+        let form = |lane: &mut Option<[Buffer<Complex64>; 4]>,
+                    range: Range<usize>,
+                    axes: &[usize]|
+         -> Result<Option<Chunk>> {
             let points = rule.points(range.clone());
             let n = range.len();
             let w = &weights[range];
             // Value and derivative samples of every image function, `(function, point)`.
-            let sample = || ctx.allocate::<Complex64>(product(&[count, n])?);
-            let mut phi = [sample()?, sample()?, sample()?, sample()?];
+            // The four sample arrays of the lane, allocated once at the widest chunk and zeroed
+            // for each chunk (the kernel adds into them): a fresh allocation per chunk costs
+            // more in page faults than the kernel does.
+            let sample = || ctx.allocate::<Complex64>(product(&[count, widest])?);
+            if lane.is_none() {
+                let mut made = [sample()?, sample()?, sample()?, sample()?];
+                for buffer in made.iter_mut() {
+                    buffer.as_mut_slice().fill(Complex64::new(0., 0.));
+                }
+                *lane = Some(made);
+            }
+            // The arrays are all zero here: a chunk zeroes the rows it wrote before it returns.
+            let phi = lane.as_mut().expect("the lane's buffers were just made");
             // One call per shell, over all its images and the four samples: the images of a shell
             // are consecutive `(image, component, point)` rows of each array of `phi`, which is
             // the layout of `bloch_images`.
             for (shell, block) in reached.shells.shells().iter().zip(&blocks) {
-                let spline = shell.radial.spline(shell.l)?;
+                let tables = shell.radial.tables::<f64>();
+                let spline = tables.spline(shell.l)?;
                 let images = block.images.vectors();
                 if images.is_empty() {
                     continue;
                 }
                 let start = block.base * n;
                 let length = images.len() * shell.ms.len() * n;
-                let [value, along_x, along_y, along_z] = &mut phi;
+                let [value, along_x, along_y, along_z] = &mut *phi;
                 kernels::bloch_images(
                     ctx,
                     &ShellPoints {
@@ -391,32 +449,57 @@ impl SphereTable {
             let active: Vec<usize> = (0..count)
                 .filter(|&i| {
                     phi.iter().any(|buffer| {
+                        // Any nonzero part, the sign of a zero aside: the OR of the shifted bit
+                        // patterns, which the compiler vectorizes.
                         buffer.as_slice()[i * n..(i + 1) * n]
                             .iter()
-                            .any(|v| v.re != 0. || v.im != 0.)
+                            .fold(0u64, |bits, v| {
+                                bits | (v.re.to_bits() << 1) | (v.im.to_bits() << 1)
+                            })
+                            != 0
                     })
                 })
                 .collect();
             let live = active.len();
+            let clean = |phi: &mut [Buffer<Complex64>; 4]| {
+                for buffer in phi.iter_mut() {
+                    for &i in &active {
+                        buffer.as_mut_slice()[i * n..(i + 1) * n].fill(Complex64::new(0., 0.));
+                    }
+                }
+            };
             if live == 0 {
                 return Ok(None);
             }
-            // The weighted ket `w phi` as two real `n x a` planes (column `c` is image function
-            // `active[c]`).
-            let mut ket = [
-                ctx.allocate::<f64>(product(&[n, live])?)?,
-                ctx.allocate::<f64>(product(&[n, live])?)?,
-            ];
-            for (c, &j) in active.iter().enumerate() {
+            // The real functions of the active image functions: `Re` and `Im` of the frame function
+            // of each (the `-m` component of an order shares those of its `+m` partner).
+            let mut picks: Vec<(usize, bool)> = Vec::new();
+            let mut column = std::collections::HashMap::new();
+            let mut terms: Vec<Vec<(usize, Complex64)>> = Vec::with_capacity(live);
+            for &i in &active {
+                let (key, real, imaginary) = frame[i];
+                let mut of = |imaginary: bool| {
+                    *column.entry((key, imaginary)).or_insert_with(|| {
+                        picks.push((key, imaginary));
+                        picks.len() - 1
+                    })
+                };
+                let mut own = vec![(of(false), real)];
+                if imaginary != Complex64::new(0., 0.) {
+                    own.push((of(true), imaginary));
+                }
+                terms.push(own);
+            }
+            let columns = picks.len();
+            // The weighted ket `w phi` of the real functions, an `n x columns` plane.
+            let mut ket = ctx.allocate::<f64>(product(&[n, columns])?)?;
+            for (c, &(j, imaginary)) in picks.iter().enumerate() {
                 for (x, value) in phi[0].as_slice()[j * n..(j + 1) * n].iter().enumerate() {
-                    ket[0].as_mut_slice()[c * n + x] = value.re * w[x];
-                    ket[1].as_mut_slice()[c * n + x] = value.im * w[x];
+                    ket.as_mut_slice()[c * n + x] =
+                        if imaginary { value.im } else { value.re } * w[x];
                 }
             }
-            let mut bra = [
-                ctx.allocate::<f64>(product(&[live, n])?)?,
-                ctx.allocate::<f64>(product(&[live, n])?)?,
-            ];
+            let mut bra = ctx.allocate::<f64>(product(&[columns, n])?)?;
             let products = axes
                 .iter()
                 .map(|&axis| {
@@ -425,12 +508,13 @@ impl SphereTable {
                         &unit,
                         phi[1 + axis].as_slice(),
                         &ket,
-                        &active,
+                        (&picks, &terms),
                         n,
                         &mut bra,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
+            clean(phi);
             Ok(Some(Chunk { active, products }))
         };
         let ranges: Vec<Range<usize>> = rule.chunks(chunk).collect();
@@ -482,13 +566,16 @@ impl SphereTable {
         // `axes` added, in chunk order, to the rows `rows` of the tables.
         let pass =
             |axes: &[usize], rows: &Range<usize>, tables: &mut [Buffer<Complex64>]| -> Result<()> {
+                // The sample arrays of each lane live as long as the pass.
+                let mut spare: Vec<Option<[Buffer<Complex64>; 4]>> =
+                    (0..lanes.max(1)).map(|_| None).collect();
                 for tasks in ranges.chunks(window * ranks_count) {
                     let own = ranks.block(0..tasks.len());
                     let formed = ctx.map_tasks(
                         Level::Threads,
-                        &mut vec![(); lanes.min(own.len()).max(1)],
+                        &mut spare[..lanes.min(own.len()).max(1)],
                         own.len(),
-                        |_, w| form(tasks[own.start + w].clone(), axes),
+                        |lane, w| form(lane, tasks[own.start + w].clone(), axes),
                     )?;
                     if ranks.is_whole() {
                         for chunk in formed.into_iter().flatten() {

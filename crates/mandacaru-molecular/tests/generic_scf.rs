@@ -4,7 +4,7 @@
 //! from float64 and fail only on a crash, a non-finite number or a state that did not converge.
 //! The float64 driver itself is pinned by `float64_digest.rs`.
 use mandacaru_basis::Basis;
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
 
 /// A water molecule (Angstrom) in a 8 Angstrom cell, its twofold axis along z through the oxygen
@@ -37,16 +37,7 @@ fn reference(ctx: &Context) -> MolecularIntegrals {
     let geometry = water();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Precision::Float64,
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 
 fn options(symmetrize: bool) -> ScfOptions {
@@ -130,16 +121,9 @@ fn benzene_wide(ctx: &Context) -> (MeanField, f64) {
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
     let start = std::time::Instant::now();
-    let integrals = MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Precision::Float64,
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let state = integrals
         .mean_field("rhf", [21, 21], &ScfOptions::default())
         .unwrap();

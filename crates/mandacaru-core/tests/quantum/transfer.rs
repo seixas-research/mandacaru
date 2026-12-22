@@ -24,7 +24,6 @@ fn molecular_transfer_tracks_orbital_signs_and_preserves_the_physical_density() 
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            Default::default(),
         )
         .unwrap();
         let old = integrals
@@ -142,7 +141,6 @@ fn a_float32_handover_carries_float32_angles_and_hessian_through_a_sign_flip() {
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            Default::default(),
         )
         .unwrap();
         let old = integrals
@@ -263,7 +261,6 @@ fn a_coupled_exchange_ansatz_follows_orbital_sign_flips() {
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            Default::default(),
         )
         .unwrap();
         let old = integrals
@@ -425,15 +422,8 @@ fn captured_handover_releases_the_previous_frame_before_the_next_budgeted_build(
             LengthUnit::Bohr,
         )?;
         let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false)?;
-        let integrals = MolecularIntegrals::new(
-            ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )?;
+        let integrals =
+            MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)?;
         let reference = integrals.mean_field("rhf", [1, 1], &Default::default())?;
         let model = reference.model(&integrals)?;
         let problem = model.problem(ctx, "jordan_wigner", true, false, true)?;
@@ -505,16 +495,9 @@ fn an_incompatible_system_is_told_apart_from_a_geometry_whose_overlaps_are_refus
         )
         .unwrap();
         let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-        let integrals = MolecularIntegrals::new(
-            ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )
-        .unwrap();
+        let integrals =
+            MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         // H2 and H3+ both hold two electrons.
         let reference = integrals
             .mean_field("rhf", [1, 1], &Default::default())

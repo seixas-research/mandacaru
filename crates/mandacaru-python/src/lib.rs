@@ -34,7 +34,9 @@ mod paw_pseudize;
 mod paw_record;
 mod paw_validate;
 mod periodic;
+mod periodic_held;
 mod periodic_group;
+mod nao_ae_crystal;
 mod periodic_plane_waves;
 mod persistence;
 mod plane_wave_levels;
@@ -82,6 +84,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "DEFAULT_ENERGY_SHIFT",
         mandacaru_paw::basis_recipe::DEFAULT_ENERGY_SHIFT,
+    )?;
+    m.add(
+        "DEFAULT_SEMICORE_ZETAS",
+        mandacaru_paw::basis_recipe::DEFAULT_SEMICORE_ZETAS,
     )?;
     m.add(
         "MIN_ENERGY_SHIFT",
@@ -232,6 +238,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     paw_pseudize::register(m)?;
     paw_record::register(m)?;
     paw_validate::register(m)?;
+    nao_ae_crystal::register(m)?;
     periodic_plane_waves::register(m)?;
     plane_wave_levels::register(m)?;
     plane_wave_options::register(m)?;

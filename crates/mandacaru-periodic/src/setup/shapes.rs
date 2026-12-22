@@ -2,13 +2,16 @@
 //! the transient-memory budget, the radial shape tables `F_L(q)` and the
 //! channel transforms `4 pi (-i)^L Y_LM(G) F_L(|G|) exp(-i G.R)`.
 use crate::invalid;
+use crate::real::PeriodicReal;
 use mandacaru_communications::Ranks;
-use mandacaru_kernels::two_center::spherical_bessel;
-use mandacaru_math::{angular, radial::integrate, Context, Level, Reservation, Result};
+use mandacaru_math::{
+    angular, radial::integrate_in, special::spherical_bessel, storage::Precision, Context, Level,
+    Real, Reservation, Result,
+};
 use mandacaru_paw::{multipole::shape_function, pseudize_tables::linspace};
 use nalgebra::{Matrix3, Vector3};
-use num_complex::Complex64;
-use std::{collections::BTreeMap, f64::consts::PI, sync::Mutex};
+use num_complex::Complex;
+use std::{any::Any, collections::BTreeMap, f64::consts::PI, sync::Mutex};
 
 /// Reciprocal radius (Bohr^-1) of the dense compensation sums.
 pub const COMPENSATION_CUTOFF: f64 = 15.;
@@ -214,18 +217,18 @@ pub fn visit_lattice(
 /// lane forms them. The `q` are cut into tasks of rows of the Bessel matrix, run on the
 /// context's lanes with one scratch each; the scratch of every lane together is reserved from the
 /// context within `chunk_bytes` (a limit too small for one row raises `Budget`).
-pub fn radial_transform(
+pub fn radial_transform<R: Real + std::iter::Sum>(
     ctx: &Context,
-    r: &[f64],
-    values: &[f64],
+    r: &[R],
+    values: &[R],
     l: usize,
-    q: &[f64],
+    q: &[R],
     chunk_bytes: usize,
-) -> Result<Vec<f64>> {
+) -> Result<Vec<R>> {
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let per_row = 8 * r.len().max(1);
+    let per_row = std::mem::size_of::<R>() * r.len().max(1);
     let lanes = ctx
         .lanes(Level::Threads, q.len())
         .min((chunk_bytes / per_row).max(1));
@@ -233,9 +236,9 @@ pub fn radial_transform(
     let tasks = q.len().div_ceil(rows);
     let lanes = lanes.min(tasks);
     let mut scratch = (0..lanes)
-        .map(|_| ctx.allocate::<f64>(rows * r.len()))
+        .map(|_| ctx.allocate::<R>(rows * r.len()))
         .collect::<Result<Vec<_>>>()?;
-    let weighted: Vec<f64> = r.iter().zip(values).map(|(r, v)| v * r * r).collect();
+    let weighted: Vec<R> = r.iter().zip(values).map(|(r, v)| *v * *r * *r).collect();
     let parts = ctx.map_tasks(Level::Threads, &mut scratch, tasks, |scratch, task| {
         let chunk = &q[task * rows..((task + 1) * rows).min(q.len())];
         for (row, &x) in scratch.as_mut_slice().chunks_mut(r.len()).zip(chunk) {
@@ -247,21 +250,24 @@ pub fn radial_transform(
             .as_slice()
             .chunks(r.len())
             .take(chunk.len())
-            .map(|row| integrate(r, row))
-            .collect::<Result<Vec<f64>>>()
+            .map(|row| integrate_in(r, row))
+            .collect::<Result<Vec<R>>>()
     })?;
     Ok(parts.into_iter().flatten().collect())
 }
 
-/// `F_L(q)` of one shape on a smooth C^2 not-a-knot cubic spline table.
+/// `F_L(q)` of one shape on a smooth C^2 not-a-knot cubic spline table, in the scalar `R`.
 #[derive(Clone, Debug)]
-pub struct ShapeTable {
-    pub q: Vec<f64>,
-    pub f: Vec<f64>,
-    m: Vec<f64>,
+pub struct ShapeTable<R: Real = f64> {
+    pub q: Vec<R>,
+    pub f: Vec<R>,
+    m: Vec<R>,
 }
 
-static CACHED_SHAPE_TABLES: Mutex<Option<BTreeMap<(i64, usize), ShapeTable>>> = Mutex::new(None);
+/// The process-wide shape tables, one set per scalar: `(float32?, radius key, L)`. A table is
+/// stored type-erased and read back as the scalar of the caller.
+type SharedTables = BTreeMap<(bool, i64, usize), Box<dyn Any + Send>>;
+static CACHED_SHAPE_TABLES: Mutex<Option<SharedTables>> = Mutex::new(None);
 
 pub fn clear_shape_cache() {
     if let Ok(mut lock) = CACHED_SHAPE_TABLES.lock() {
@@ -270,12 +276,12 @@ pub fn clear_shape_cache() {
         }
     }
 }
-impl ShapeTable {
-    fn build(q: Vec<f64>, f: Vec<f64>) -> Self {
+impl<R: Real> ShapeTable<R> {
+    fn build(q: Vec<R>, f: Vec<R>) -> Self {
         let n = q.len();
-        let mut m = vec![0.; n];
+        let mut m = vec![R::ZERO; n];
         if n >= 4 {
-            let mut upper = vec![0.; n];
+            let mut upper = vec![R::ZERO; n];
             mandacaru_math::spline::compute_not_a_knot_second_derivatives(
                 &q, &f, &mut m, &mut upper,
             );
@@ -284,7 +290,7 @@ impl ShapeTable {
     }
 
     /// Cubic spline value clamped outside the table.
-    pub fn at(&self, x: f64) -> f64 {
+    pub fn at(&self, x: R) -> R {
         let n = self.q.len();
         if x <= self.q[0] {
             return self.f[0];
@@ -296,25 +302,25 @@ impl ShapeTable {
     }
     /// `d at / dx`: the smooth C^1 derivative of the cubic spline inside the table
     /// (zero outside `[q[0], q[n - 1]]`).
-    pub fn slope(&self, x: f64) -> f64 {
+    pub fn slope(&self, x: R) -> R {
         let n = self.q.len();
         if x <= self.q[0] || x >= self.q[n - 1] {
-            return 0.;
+            return R::ZERO;
         }
         mandacaru_math::spline::eval_cubic(&self.q, &self.f, &self.m, x).1
     }
 }
 
 /// The shape tables of a crystal's channels, built once per (radius, L).
-pub struct Shapes {
-    tables: BTreeMap<(i64, usize), ShapeTable>,
+pub struct Shapes<R: Real = f64> {
+    tables: BTreeMap<(i64, usize), ShapeTable<R>>,
     top: f64,
     _storage: Reservation,
 }
 fn key(radius: f64, l: usize) -> (i64, usize) {
     ((radius * 1e12).round() as i64, l)
 }
-impl Shapes {
+impl Shapes<f64> {
     /// Reuse precomputed shape tables, preserving their exact interpolation nodes.
     pub fn from_tables(
         ctx: &Context,
@@ -369,13 +375,30 @@ impl Shapes {
         Self::new_on(Ranks::whole(), ctx, sites, q_max)
     }
 
-    /// [`Shapes::new`] formed by the ranks of a group together: a rank evaluates a contiguous
+    /// [`Shapes::new_on_in`] in float64.
+    pub(crate) fn new_on(
+        ranks: Ranks<'_>,
+        ctx: &Context,
+        sites: &Sites,
+        q_max: f64,
+    ) -> Result<Self> {
+        Self::new_on_in(ranks, ctx, sites, q_max)
+    }
+}
+
+impl<R: PeriodicReal> Shapes<R> {
+    /// [`Shapes::new`] in the scalar `R`.
+    pub fn new_in(ctx: &Context, sites: &Sites, q_max: f64) -> Result<Self> {
+        Self::new_on_in(Ranks::whole(), ctx, sites, q_max)
+    }
+
+    /// [`Shapes::new`] in the scalar `R`, formed by the ranks of a group together: a rank evaluates a contiguous
     /// block of the wave numbers of each table (every wave number is an integral of its own, so
     /// the table is the one-process table by bits) and receives the others'. A group does not
     /// read or write the process-wide cache of tables: its ranks are separate processes under MPI
     /// and would not share it, and a table of the cache is no evidence of what the ranks form.
     /// Collective on a group.
-    pub(crate) fn new_on(
+    pub(crate) fn new_on_in(
         ranks: Ranks<'_>,
         ctx: &Context,
         sites: &Sites,
@@ -384,7 +407,11 @@ impl Shapes {
         sites.check()?;
         let top = q_max.max(COMPENSATION_CUTOFF).max(SHAPE_TABLE_MAX);
         let points = (top / SHAPE_TABLE_STEP) as usize + 1;
-        let q = linspace(0., top, points);
+        // The wave numbers and the radial mesh are float64 geometry, rounded once into `R`.
+        let q: Vec<R> = linspace(0., top, points)
+            .into_iter()
+            .map(R::constant)
+            .collect();
         let mut tables = BTreeMap::new();
         let mut distinct: Vec<(f64, usize)> = Vec::new();
         for &(atom, l, _) in sites.channels {
@@ -393,7 +420,11 @@ impl Shapes {
                 distinct.push((radius, l));
             }
         }
-        let storage = ctx.reserve(mandacaru_math::product(&[distinct.len(), points, 16])?)?;
+        let storage = ctx.reserve(mandacaru_math::product(&[
+            distinct.len(),
+            points,
+            2 * std::mem::size_of::<R>(),
+        ])?)?;
 
         let mut needed: Vec<(f64, usize)> = Vec::new();
         if !ranks.is_whole() {
@@ -402,8 +433,11 @@ impl Shapes {
             let cache = cache_guard.get_or_insert_with(BTreeMap::new);
             for &(radius, l) in &distinct {
                 let k = key(radius, l);
-                if let Some(cached) = cache.get(&k) {
-                    if cached.q.last().copied().unwrap_or(0.0) >= top - 1e-9 {
+                let held = cache
+                    .get(&(R::PRECISION == Precision::Float32, k.0, k.1))
+                    .and_then(|table| table.downcast_ref::<ShapeTable<R>>());
+                if let Some(cached) = held {
+                    if cached.q.last().map_or(0.0, |v| v.report()) >= top - 1e-9 {
                         tables.insert(k, cached.clone());
                         continue;
                     }
@@ -418,8 +452,11 @@ impl Shapes {
             let _stage = ctx.stage("shape tables");
             let mut newly_computed = Vec::new();
             for (radius, l) in needed {
-                let r = linspace(0., radius, SHAPE_POINTS);
-                let shape = shape_function(&r, radius, l)?;
+                let r: Vec<R> = linspace(0., radius, SHAPE_POINTS)
+                    .into_iter()
+                    .map(R::constant)
+                    .collect();
+                let shape = shape_function(&r, R::constant(radius), l)?;
                 let bytes = Transient::of(ctx).radial_bytes;
                 let f = if ranks.is_whole() {
                     radial_transform(ctx, &r, &shape, l, &q, bytes)?
@@ -441,7 +478,10 @@ impl Shapes {
             } else if let Ok(mut cache_guard) = CACHED_SHAPE_TABLES.lock() {
                 let cache = cache_guard.get_or_insert_with(BTreeMap::new);
                 for (k, table) in newly_computed {
-                    cache.insert(k, table.clone());
+                    cache.insert(
+                        (R::PRECISION == Precision::Float32, k.0, k.1),
+                        Box::new(table.clone()),
+                    );
                     tables.insert(k, table);
                 }
             } else {
@@ -457,22 +497,29 @@ impl Shapes {
             _storage: storage,
         })
     }
+}
+
+impl<R: Real> Shapes<R> {
     /// Largest wave number the tables cover; a transform beyond it raises.
     pub fn top(&self) -> f64 {
         self.top
     }
-    pub fn table(&self, radius: f64, l: usize) -> Result<&ShapeTable> {
+    pub fn table(&self, radius: f64, l: usize) -> Result<&ShapeTable<R>> {
         self.tables
             .get(&key(radius, l))
             .ok_or_else(|| invalid("no shape table for this (radius, L)"))
     }
     /// `8 int_cutoff^inf F_L(q)^2 dq` on the table, trapezoid: the on-site
     /// self-energy of a unit `g_L Y_LM` beyond the dense sum's cutoff.
-    pub fn tail(&self, radius: f64, l: usize, cutoff: f64) -> Result<f64> {
+    pub fn tail(&self, radius: f64, l: usize, cutoff: f64) -> Result<R>
+    where
+        R: std::iter::Sum,
+    {
         let table = self.table(radius, l)?;
+        let cutoff = R::constant(cutoff);
         let from = table.q.partition_point(|v| *v < cutoff);
-        let squares: Vec<f64> = table.f[from..].iter().map(|f| f * f).collect();
-        Ok(8. * integrate(&table.q[from..], &squares)?)
+        let squares: Vec<R> = table.f[from..].iter().map(|f| *f * *f).collect();
+        Ok(R::constant(8.) * integrate_in(&table.q[from..], &squares)?)
     }
 
     /// Every channel's compensation shape at `vectors`:
@@ -481,7 +528,7 @@ impl Shapes {
         &self,
         sites: &Sites,
         vectors: &[[f64; 3]],
-        out: &mut [Complex64],
+        out: &mut [Complex<R>],
         stride: usize,
     ) -> Result<()> {
         self.evaluate(sites, vectors, out, stride, false)
@@ -499,7 +546,7 @@ impl Shapes {
         &self,
         sites: &Sites,
         vectors: &[[f64; 3]],
-        out: &mut [Complex64],
+        out: &mut [Complex<R>],
         stride: usize,
     ) -> Result<()> {
         self.evaluate(sites, vectors, out, stride, true)
@@ -509,7 +556,7 @@ impl Shapes {
         &self,
         sites: &Sites,
         vectors: &[[f64; 3]],
-        out: &mut [Complex64],
+        out: &mut [Complex<R>],
         stride: usize,
         gradient: bool,
     ) -> Result<()> {
@@ -547,29 +594,44 @@ impl Shapes {
                     .ok_or_else(|| invalid("missing radial shape key"))
             })
             .collect::<Result<_>>()?;
+        let zero = Complex::new(R::ZERO, R::ZERO);
         let (mut harmonic, mut shape, mut phase) = (
-            vec![Complex64::default(); lm.len()],
-            vec![0.; radial.len()],
-            vec![Complex64::default(); sites.atoms.len()],
+            vec![zero; lm.len()],
+            vec![R::ZERO; radial.len()],
+            vec![zero; sites.atoms.len()],
         );
-        let (mut harmonic_slope, mut shape_slope) = (
-            vec![[Complex64::default(); 3]; lm.len()],
-            vec![0.; radial.len()],
-        );
+        let (mut harmonic_slope, mut shape_slope) =
+            (vec![[zero; 3]; lm.len()], vec![R::ZERO; radial.len()]);
+        // The wave vectors and the atom centers are float64 geometry, rounded once into `R`.
+        let centers: Vec<[R; 3]> = sites
+            .atoms
+            .iter()
+            .map(|atom| atom.center.map(R::constant))
+            .collect();
+        let top = R::constant(self.top);
+        let four_pi = R::constant(4. * PI);
+        let units = [
+            Complex::new(R::ONE, R::ZERO),
+            Complex::new(R::ZERO, -R::ONE),
+            Complex::new(-R::ONE, R::ZERO),
+            Complex::new(R::ZERO, R::ONE),
+        ];
         for (v, g) in vectors.iter().enumerate() {
+            let g = g.map(R::constant);
             let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            if norm > self.top {
+            if norm > top {
                 return Err(invalid(format!(
-                    "wave number {norm} is beyond the shape tables ({}); build them with a larger q_max",
+                    "wave number {} is beyond the shape tables ({}); build them with a larger q_max",
+                    norm.report(),
                     self.top
                 )));
             }
             // The zero vector reads as +x, as the spherical coordinates of the
             // oracle do; every L > 0 shape vanishes there.
-            let direction = if norm > 0. {
+            let direction = if norm > R::ZERO {
                 [g[0] / norm, g[1] / norm, g[2] / norm]
             } else {
-                [1., 0., 0.]
+                [R::ONE, R::ZERO, R::ZERO]
             };
             for (value, &(l, m)) in harmonic.iter_mut().zip(&lm) {
                 *value = angular::complex(l, m, direction);
@@ -579,39 +641,33 @@ impl Shapes {
             }
             if gradient {
                 for (value, &(l, m)) in harmonic_slope.iter_mut().zip(&lm) {
-                    *value = angular::complex_gradient(l, m, *g);
+                    *value = angular::complex_gradient(l, m, g);
                 }
                 for (value, table) in shape_slope.iter_mut().zip(&radial) {
                     *value = table.slope(norm);
                 }
             }
-            for (value, atom) in phase.iter_mut().zip(sites.atoms) {
-                let angle =
-                    -(g[0] * atom.center[0] + g[1] * atom.center[1] + g[2] * atom.center[2]);
-                *value = Complex64::new(angle.cos(), angle.sin());
+            for (value, center) in phase.iter_mut().zip(&centers) {
+                let angle = -(g[0] * center[0] + g[1] * center[1] + g[2] * center[2]);
+                *value = Complex::new(angle.cos(), angle.sin());
             }
             for (row, &(atom, l, _)) in channels.iter().enumerate() {
                 let (h, s) = (harmonic[lm_of[row]], shape[shape_of[row]]);
-                let unit = [
-                    Complex64::new(1., 0.),
-                    Complex64::new(0., -1.),
-                    Complex64::new(-1., 0.),
-                    Complex64::new(0., 1.),
-                ][l % 4];
+                let unit = units[l % 4];
                 if !gradient {
-                    out[row * stride + v] = unit * h * phase[atom] * (4. * PI * s);
+                    out[row * stride + v] = unit * h * phase[atom] * (four_pi * s);
                     continue;
                 }
                 for b in 0..3 {
                     // d(F Y)/dG_b = F' G^_b Y + F dY/dG_b; the direction gradient carries 1/|G|.
-                    let radial_part = if norm > 0. {
+                    let radial_part = if norm > R::ZERO {
                         h * (shape_slope[shape_of[row]] * g[b] / norm)
                     } else {
-                        Complex64::default()
+                        zero
                     };
                     let angular_part = harmonic_slope[lm_of[row]][b] * s;
                     out[(row * 3 + b) * stride + v] =
-                        unit * (radial_part + angular_part) * phase[atom] * (4. * PI);
+                        unit * (radial_part + angular_part) * phase[atom] * four_pi;
                 }
             }
         }

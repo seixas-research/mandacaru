@@ -54,7 +54,7 @@ fn native_hubbard_rejects_an_invalid_option() {
 }
 
 #[test]
-fn native_hubbard_accepts_semilocal_spin_orbit_and_refuses_hybrid_spin_orbit() {
+fn native_hubbard_accepts_semilocal_and_hybrid_spin_orbit() {
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
     let root = std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH is unset");
     let path = PathBuf::from(&root).join("lda-fr/Fe.parquet");
@@ -69,15 +69,12 @@ fn native_hubbard_accepts_semilocal_spin_orbit_and_refuses_hybrid_spin_orbit() {
     assert!(setup.hubbard.is_some());
     assert!(!setup.spin_orbit_projectors.is_empty());
 
+    // Every spinor DFT+U crystal is in scope for a screened hybrid too (`check_crystal_case`).
     raw["functional"] = json!("hse06");
-    let error = match create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![dataset]) {
-        Ok(_) => panic!("hybrid spin-orbit DFT+U was accepted"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("spinor") || error.to_string().contains("hse06"),
-        "{error}"
-    );
+    let hybrid = create_setup(&ctx, parse_input_json(&raw).unwrap(), vec![dataset])
+        .expect("hybrid spin-orbit DFT+U is supported");
+    assert!(hybrid.spinor && hybrid.hubbard.is_some());
+    assert!(!hybrid.spin_orbit_projectors.is_empty());
 }
 
 #[test]
@@ -398,7 +395,10 @@ fn semicore_shells_match_the_existing_basis_and_share_species_data() {
             {"species":0,"symbol":"Na","fractional":[0.,0.,0.]},
             {"species":0,"symbol":"Na","fractional":[0.5,0.5,0.5]}
         ],
-        "symmetry": false
+        "symmetry": false,
+        // The earlier default (0.1 eV, one zeta per semicore state) of the pinned samples below.
+        "recipes": {"Na": {"zetas": 1, "polarizations": 0, "cutoff": "auto",
+            "energy_shift": 0.1, "semicore_zetas": 1}}
     });
     let setup = create_setup(&ctx, parse_input_json(&request).unwrap(), vec![sodium]).unwrap();
     let shells = setup.shells.shells();
@@ -458,7 +458,7 @@ fn semicore_shells_match_the_existing_basis_and_share_species_data() {
     assert_eq!(description.tables.len(), 3);
     assert_eq!(description.function_table, [0, 1, 2, 2, 2, 0, 1, 2, 2, 2]);
     // Samples from the active SZ pseudo_basis path with the same lattice grid,
-    // default confinement and cutoff pi/1.5 Bohr^-1, using lda-sr/Na.parquet
+    // the 0.1 eV confinement and cutoff pi/1.5 Bohr^-1, using lda-sr/Na.parquet
     // (SHA-256 b7f3e0493bcfaedb4d9f83f800200d8c52521163d85b88303f38b1da0a696b31).
     let reference = [
         [
@@ -585,14 +585,25 @@ fn spinor_setup_keeps_distinct_spin_orbit_projectors() {
 #[test]
 fn empty_bound_channels_follow_the_active_basis_selection() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    for (symbol, expected_l) in [("Ca", vec![0, 0, 1, 2]), ("Li", vec![0]), ("Be", vec![0])] {
+    // Ca at its earlier default (`energy_shift` 0.1 eV, one zeta per semicore state) keeps the pinned d
+    // orbital; at the default (0.02 eV, two zetas) it has the same channels with two more s and p shells.
+    for (symbol, legacy, expected_l) in [
+        ("Ca", true, vec![0, 0, 1, 2]),
+        ("Ca", false, vec![0, 0, 0, 1, 1, 2]),
+        ("Li", false, vec![0]),
+        ("Be", false, vec![0]),
+    ] {
         let ds = dataset(&ctx, "lda-sr", symbol);
-        let input = json!({
+        let mut input = json!({
             "lattice": [14.,0.,0., 0.,14.,0., 0.,0.,14.],
             "grid_shape": [8,8,8],
             "atoms": [{"species":0,"symbol":symbol,"fractional":[0.,0.,0.]}],
             "symmetry": false
         });
+        if legacy {
+            input["recipes"] = json!({symbol: {"zetas": 1, "polarizations": 0, "cutoff": "auto",
+                "energy_shift": 0.1, "semicore_zetas": 1}});
+        }
         let setup = create_setup(&ctx, parse_input_json(&input).unwrap(), vec![ds]).unwrap();
         assert_eq!(
             setup
@@ -604,7 +615,7 @@ fn empty_bound_channels_follow_the_active_basis_selection() {
             expected_l,
             "{symbol}"
         );
-        if symbol == "Ca" {
+        if symbol == "Ca" && legacy {
             let table = &setup.description.as_ref().unwrap().tables[3];
             // Production SZ calcium d orbital at the same confinement and filter cutoff.
             for (i, expected) in [
@@ -623,7 +634,7 @@ fn empty_bound_channels_follow_the_active_basis_selection() {
 }
 
 #[test]
-fn multiple_zeta_tables_match_the_active_basis_and_keep_semicore_single() {
+fn multiple_zeta_tables_match_the_active_basis_and_double_the_semicore_zetas() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let mut input = request();
     input["atoms"][0]["symbol"] = json!("Si");
@@ -688,7 +699,7 @@ fn multiple_zeta_tables_match_the_active_basis_and_keep_semicore_single() {
             .iter()
             .map(|s| s.l)
             .collect::<Vec<_>>(),
-        [0, 0, 0, 1, 2, 2]
+        [0, 0, 0, 0, 1, 1, 2, 2]
     );
     for (size, expected) in [("TZ", 6), ("QZ", 8)] {
         let mut input = input.clone();
@@ -790,7 +801,8 @@ fn mixed_channel_moments_match_the_existing_silicon_builder() {
     let zero = [0.];
     let images = [[0., 0., 0.]];
     let phases = [num_complex::Complex64::new(1., 0.)];
-    let spline = projector.radial.spline(0).unwrap();
+    let tables = projector.radial.tables::<f64>();
+    let spline = tables.spline(0).unwrap();
     let call = mandacaru_math::kernels::ShellImages {
         xyz: [&x, &zero, &zero],
         center: projector.center,

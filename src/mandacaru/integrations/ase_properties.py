@@ -4,7 +4,7 @@ import numpy as np
 from .. import _native
 from . import bloch as _bloch
 from . import kspace as _kspace
-from . import plane_wave_analysis, plane_waves
+from . import nao_ae_bands, nao_ae_spectrum, plane_wave_analysis, plane_waves
 from .orbital_fields import OrbitalFields
 
 
@@ -529,10 +529,7 @@ class ASEProperties(OrbitalFields):
         """Finite-momentum-transfer (``q != 0``) TD-DFT dielectric function and EELS loss spectrum."""
         from .real_time import eels_spectrum
 
-        return eels_spectrum(self._calculation_owner(), q_fractional, energies, damping,
-                             cutoff=cutoff, kernel=kernel, local_fields=local_fields,
-                             use_symmetry=use_symmetry, kpts=kpts,
-                             long_range_alpha=long_range_alpha)
+        return eels_spectrum(self._calculation_owner(), q_fractional, energies, damping, cutoff=cutoff, kernel=kernel, local_fields=local_fields, use_symmetry=use_symmetry, kpts=kpts, long_range_alpha=long_range_alpha)
 
     def _calculation_owner(self):
         return plane_waves.refuse_analysis(getattr(self, "calculation", self))
@@ -551,6 +548,7 @@ class ASEProperties(OrbitalFields):
         calculation = self._calculation_owner()
         if calculation.result is None:
             raise RuntimeError("run a calculation before requesting electronic levels")
+        if (found := nao_ae_spectrum.levels(calculation)) is not None: return found
         if _bloch.is_supercell(calculation):
             # The supercell mean field unfolded onto the mesh points, per primitive cell.
             points = _bloch.supercell(calculation)["kpoints"]
@@ -569,6 +567,7 @@ class ASEProperties(OrbitalFields):
         calculation = self._calculation_owner()
         if calculation.result is None:
             raise RuntimeError("run a calculation before requesting electronic levels")
+        if (level := nao_ae_spectrum.fermi(calculation)) is not None: return _native.to_user_units(float(level), "energy")
         if calculation.result.periodic is not None:
             return _native.to_user_units(float(self._periodic_snapshot()["fermi_level"]), "energy")
         if calculation.native_reference is None:
@@ -617,7 +616,7 @@ class ASEProperties(OrbitalFields):
             return np.asarray(_bloch.supercell(calculation)["kpoints"])
         if calculation.result is not None and calculation.result.periodic is not None:
             return self._periodic_snapshot()["fractional_kpoints"]
-        return np.zeros((1, 3))
+        return np.asarray((getattr(calculation.result, "_raw", None) or {}).get("kpoints_fractional", np.zeros((1, 3))))
 
     def get_k_point_weights(self):
         """The k-point weights (adding up to 1): the share of the whole mesh each point stands for, for
@@ -702,11 +701,11 @@ class ASEProperties(OrbitalFields):
         Raises ``NotImplementedError`` for a
         structure with no symmetry, for a molecule with initial magnetic moments, for positions
         that left the group, for a change of a crystal's cell and for a repeat into a supercell;
-        ``ValueError`` outside a PAW-LCAO or UPAW-LCAO basis and for a selection of the atoms.
+        ``ValueError`` outside a PAW-LCAO, UPAW-LCAO or NAO-AE basis and for a selection of the atoms.
         """
         calculation = self._calculation_owner()
-        if calculation._basis_spec is not None:
-            raise ValueError("a symmetry constraint needs a PAW-LCAO or UPAW-LCAO calculation: relaxation uses no other forces")
+        if calculation._basis_spec is not None and calculation._basis_spec.get("name") != "NAO-AE":
+            raise ValueError("a symmetry constraint needs a PAW-LCAO, UPAW-LCAO or NAO-AE calculation: relaxation uses no other forces")
         geometry, options = _kspace.detection_arguments(calculation)
         return _native.SymmetryConstraint(geometry, context=calculation.context, **options)
 
@@ -767,7 +766,7 @@ class ASEProperties(OrbitalFields):
         """
         from ase.spectrum.band_structure import BandStructure
 
-        calculation = self._calculation_owner()
+        if (found := nao_ae_bands.band_structure(calculation := self._calculation_owner(), path, npoints, correlated, _kspace.ase_path)) is not None: return found
         is_supercell = _bloch.is_supercell(calculation)
         if correlated and not is_supercell:
             raise NotImplementedError("correlated band structure requires a periodic quantum supercell")

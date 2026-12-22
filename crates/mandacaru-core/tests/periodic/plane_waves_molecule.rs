@@ -9,6 +9,7 @@ use mandacaru_math::Context;
 use mandacaru_periodic::{
     plane_waves::{self, PlaneWaveResult, Request},
     setup::{parse::create_medium_setup, PeriodicSetup},
+    solver::open::cluster_shift,
     Crystal, Options,
 };
 use nalgebra::Matrix3;
@@ -149,10 +150,10 @@ fn a_cluster_has_no_stress_and_no_k_mesh() {
 }
 
 #[test]
-fn a_box_under_twice_the_extent_of_the_charge_is_refused_by_name() {
+fn a_box_under_the_extent_of_the_charge_is_refused_by_name() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let mut spec = setup_support::silicon();
-    spec.lattice = Matrix3::identity() * 10.;
+    spec.lattice = Matrix3::identity() * 7.;
     spec.grid = [24, 24, 24];
     spec.symbols = vec!["H", "H"];
     spec.fractional = vec![[0.5, 0.5, 0.4], [0.5, 0.5, 0.6]];
@@ -163,6 +164,92 @@ fn a_box_under_twice_the_extent_of_the_charge_is_refused_by_name() {
     let setup = create_medium_setup(&ctx, input, datasets).unwrap();
     let refused = setup.with_open_boundaries().err().unwrap().to_string();
     assert!(
-        refused.contains("truncated Coulomb kernel") && refused.contains("use a box of at least")
+        refused.contains("must vanish at the faces") && refused.contains("use a box of at least")
     );
+}
+
+/// A carbon atom without spin in the middle of a cubic box of `side` Bohr: the superposed atomic
+/// charge, open or periodic.
+fn carbon(ctx: &Context, side: f64, open: bool, cutoff: f64) -> Crystal<f64> {
+    let mut spec = setup_support::silicon();
+    spec.library = "pbe-sr";
+    spec.functional = "pbe";
+    spec.lattice = Matrix3::identity() * side;
+    spec.grid = plane_waves::fitting_shape(&spec.lattice, cutoff).unwrap();
+    spec.mesh = [1, 1, 1];
+    spec.reduce = false;
+    spec.symbols = vec!["C"];
+    spec.fractional = vec![[0.5; 3]];
+    spec.moments = vec![0.];
+    let (input, datasets) = spec.input(ctx);
+    let setup = create_medium_setup(ctx, input, datasets).unwrap();
+    let setup = if open {
+        setup.with_open_boundaries().unwrap()
+    } else {
+        setup
+    };
+    setup.medium_in::<f64>(ctx).unwrap()
+}
+
+#[test]
+fn the_cluster_is_moved_to_the_middle_of_its_box_by_whole_grid_steps() {
+    let shape = [20, 24, 30];
+    // In the middle already: no shift. On the origin, or split over the faces: half a box.
+    assert_eq!(cluster_shift(shape, &[[0.5; 3]]), [0, 0, 0]);
+    assert_eq!(cluster_shift(shape, &[[0.; 3]]), [10, 12, 15]);
+    assert_eq!(
+        cluster_shift(shape, &[[0.95, 0.5, 0.5], [0.05, 0.5, 0.5]]),
+        [10, 0, 0]
+    );
+    // A pair of atoms about the middle along `z` is centered, whatever the order they are listed in.
+    let pair = [[0.5, 0.5, 0.4], [0.5, 0.5, 0.6]];
+    assert_eq!(cluster_shift(shape, &pair), [0, 0, 0]);
+    assert_eq!(cluster_shift(shape, &[pair[1], pair[0]]), [0, 0, 0]);
+}
+
+#[test]
+fn the_electrostatics_of_an_atom_in_a_box_is_that_of_open_space_in_a_small_box_too() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let cutoff = 6.;
+    // A neutral spherical charge has no multipole, so its periodic electrostatics is the open-space
+    // one up to the overlap of the charge with its own images: the two are the same number at every
+    // box. The kernel cut at half the box lost the repulsion of the density's tail with its far
+    // side, and fell below the periodic value by a tenth of a milli-Hartree at the smaller box.
+    let mut gaps = vec![];
+    for side in [7., 12.] {
+        let open = carbon(&ctx, side, true, cutoff)
+            .atomic_electrostatic_energy()
+            .unwrap();
+        let periodic = carbon(&ctx, side, false, cutoff)
+            .atomic_electrostatic_energy()
+            .unwrap();
+        println!("C atom, box {side} Bohr: open {open:.9}, periodic {periodic:.9} Ha");
+        gaps.push(open - periodic);
+    }
+    println!("gaps {gaps:?}");
+    assert!(gaps.iter().all(|g| g.abs() < 1e-5), "{gaps:?}");
+}
+
+#[test]
+fn the_energy_of_a_hydrogen_atom_in_a_small_box_is_that_of_the_periodic_route() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    // The plane-wave set of a box is the same for the open and the periodic route, so their
+    // difference is the electrostatics alone: the atom is a neutral spherical charge, whose energy in
+    // a periodic cell is its open-space one up to the overlap with its own images.
+    let mut gaps = vec![];
+    let mut open_energies = vec![];
+    for side in [12., 14.] {
+        let (setup, medium) = hydrogen(&ctx, side, None, true, CUTOFF);
+        let open = solve(&setup, &medium, false, CUTOFF).energy;
+        let (setup, medium) = hydrogen(&ctx, side, None, false, CUTOFF);
+        let periodic = solve(&setup, &medium, false, CUTOFF).energy;
+        println!("H atom, box {side} Bohr: open {open:.8}, periodic {periodic:.8} Ha");
+        gaps.push(open - periodic);
+        open_energies.push(open);
+    }
+    println!(
+        "gaps {gaps:?}, open 12 - open 14 {:.3e}",
+        open_energies[0] - open_energies[1]
+    );
+    assert!(gaps.iter().all(|g| g.abs() < 2e-5), "{gaps:?}");
 }

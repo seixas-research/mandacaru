@@ -165,7 +165,7 @@ pub fn generate_with_atom(ctx: &Context, recipe: &Recipe, atom: &Atom) -> Result
                     energies: &reference.energies,
                     waves: &reference.waves,
                     smooth: &pseudized.smooth[&l],
-                    q_cut: recipe.q_cut,
+                    q_cut: recipe.q_cut_of(l),
                     occupations: &reference.occupations(),
                 },
                 true,

@@ -20,7 +20,7 @@ def test_native_precision_changes_sample_storage_and_preserves_total_energy():
             assert snapshot["precision"] == precision
             assert snapshot["samples"].dtype == dtype
             assert snapshot["orthonormal_samples"].dtype == dtype
-            assert snapshot["one_body"].dtype == np.float64
+            assert snapshot["one_body"].dtype == dtype
             samples.append(snapshot["samples"])
             assert calc.result.success
     assert samples[1].nbytes * 2 == samples[0].nbytes
@@ -31,7 +31,10 @@ def test_native_precision_changes_sample_storage_and_preserves_total_energy():
     print(f"float32 energy differs from float64 by {difference:.3e} eV "
           f"(float32 resolves {resolved:.3e} eV)")
     assert difference < max(1e-5, resolved)
-    assert np.array_equal(samples[1], samples[0].astype(np.float32))
+    # The float32 samples are formed in float32, not rounded once from float64: they agree to
+    # a few float32 epsilons of the largest sample.
+    bound = 16 * np.finfo(np.float32).eps * np.abs(samples[0]).max()
+    assert np.abs(samples[1].astype(np.float64) - samples[0]).max() < bound
 
 
 @pytest.mark.parametrize("name", ["single", "double", "Float32", "FLOAT64", " float64",
@@ -52,7 +55,7 @@ def test_the_default_precision_is_float64():
 
 def test_periodic_float32_precision_and_repeated_ase_cell_updates():
     atoms = bulk("Al", "fcc", a=4.05)
-    with Mandacaru(method="dft", xc="lda", atoms=atoms, basis="PAW-LCAO",
+    with Mandacaru(method="dft", xc="lda", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"},
                    grid_spacing=.8, precision="float32",
                    parallelization={"threads": 1}) as calc:
         original = atoms.get_potential_energy()
@@ -93,7 +96,7 @@ class TestRouteRefusals:
 
     def test_float32_forces_of_a_quantum_method_are_not_refused(self, monkeypatch):
         atoms = _h2()
-        calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO"}, precision="float32",
+        calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, precision="float32",
                          grid_spacing=.5, parallelization={"threads": 1})
         reached = []
 
@@ -107,7 +110,7 @@ class TestRouteRefusals:
         assert reached
 
     def test_float32_forces_of_a_mean_field_paw_molecule_are_not_refused(self, monkeypatch):
-        calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO"}, precision="float32",
+        calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"}, precision="float32",
                          grid_spacing=.5, parallelization={"threads": 1})
         reached = []
 
@@ -121,7 +124,7 @@ class TestRouteRefusals:
         assert reached
 
     def test_float64_forces_pass_the_refusal(self, monkeypatch):
-        calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO"}, precision="float64",
+        calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"}, precision="float64",
                          grid_spacing=.5, parallelization={"threads": 1})
         reached = []
 
@@ -196,7 +199,7 @@ class TestQuantumStateVector:
         forces = {}
         for precision in ("float64", "float32"):
             atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-            with Mandacaru(method=method, basis="PAW-LCAO", grid_spacing=.4,
+            with Mandacaru(method=method, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4,
                            active_space={"orbitals": 2}, precision=precision,
                            parallelization={"threads": 1}) as calc:
                 atoms.calc = calc
@@ -213,7 +216,7 @@ class TestQuantumStateVector:
         e_plus, e_minus = [], []
         for sign, target in ((1.0, e_plus), (-1.0, e_minus)):
             atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9 + sign * h]], cell=[5.] * 3)
-            with Mandacaru(method=method, basis="PAW-LCAO", grid_spacing=.4,
+            with Mandacaru(method=method, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.4,
                            active_space={"orbitals": 2}, precision="float32",
                            parallelization={"threads": 1}) as calc:
                 atoms.calc = calc
@@ -236,7 +239,7 @@ def files(tmp_path_factory):
     for precision in ("float64", "float32"):
         path = str(folder / f"al_{precision}.json")
         atoms = bulk("Al", "fcc", a=4.05)
-        with Mandacaru(method="dft", xc="lda", atoms=atoms, basis="PAW-LCAO",
+        with Mandacaru(method="dft", xc="lda", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"},
                        grid_spacing=.8, precision=precision, save_crystal=path,
                        parallelization={"threads": 1}):
             atoms.get_potential_energy()

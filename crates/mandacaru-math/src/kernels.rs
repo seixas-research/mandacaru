@@ -5,6 +5,20 @@
 
 use crate::{finite, product, Buffer, Complex64, Context, Error, Grid, Result};
 use mandacaru_kernels::{bloch, one_body, radial, two_center};
+use num_complex::Complex;
+
+/// The scalar a Bloch kernel runs in ([`mandacaru_kernels::bloch::Kernel`]), as a bound.
+pub use mandacaru_kernels::bloch::Kernel;
+
+/// A float64 table as the scalar `R` of a kernel: the table itself at float64 (no copy), otherwise
+/// each number rounded once. The tables are numbers that come from outside the kernel (the
+/// radial splines of a dataset, the coordinates of a mesh); the arithmetic on them is in `R`.
+pub fn rounded<R: Kernel>(from: &[f64]) -> std::borrow::Cow<'_, [R]> {
+    match R::same_table(from) {
+        Some(same) => std::borrow::Cow::Borrowed(same),
+        None => std::borrow::Cow::Owned(from.iter().map(|&v| R::c(v)).collect()),
+    }
+}
 
 fn dimension(n: usize) -> Result<i32> {
     if n == 0 {
@@ -294,20 +308,20 @@ pub fn numerov(
     Ok(output)
 }
 
-pub struct Spline<'a> {
-    breaks: &'a [f64],
-    coefficients: &'a [f64],
-    cutoff: f64,
+pub struct Spline<'a, R = f64> {
+    breaks: &'a [R],
+    coefficients: &'a [R],
+    cutoff: R,
     l: i32,
 }
-impl<'a> Spline<'a> {
-    pub fn new(breaks: &'a [f64], coefficients: &'a [f64], cutoff: f64, l: i32) -> Result<Self> {
+impl<'a, R: Kernel + crate::Real> Spline<'a, R> {
+    pub fn new(breaks: &'a [R], coefficients: &'a [R], cutoff: R, l: i32) -> Result<Self> {
         angular(l)?;
         dimension(breaks.len())?;
         if breaks.len() < 2
             || breaks.windows(2).any(|w| w[1] <= w[0])
-            || cutoff <= 0.0
-            || cutoff.is_nan()
+            || cutoff <= R::NIL
+            || cutoff.partial_cmp(&cutoff).is_none()
         {
             return Err(Error::Invalid(
                 "spline needs increasing knots and positive cutoff".into(),
@@ -397,10 +411,16 @@ use num_complex::Complex64 as C64;
 const _: () = {
     assert!(std::mem::size_of::<C64>() == std::mem::size_of::<Complex64>());
     assert!(std::mem::align_of::<C64>() == std::mem::align_of::<Complex64>());
+    assert!(std::mem::size_of::<Complex<f32>>() == std::mem::size_of::<bloch::Cx<f32>>());
+    assert!(std::mem::align_of::<Complex<f32>>() == std::mem::align_of::<bloch::Cx<f32>>());
 };
 
 fn c64_finite(values: &[C64], name: &str) -> Result<()> {
-    if values.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
+    complex_finite_in(values, name)
+}
+
+fn complex_finite_in<R: Kernel>(values: &[Complex<R>], name: &str) -> Result<()> {
+    if values.iter().all(|v| v.re.finite_k() && v.im.finite_k()) {
         Ok(())
     } else {
         Err(Error::Invalid(format!(
@@ -412,16 +432,16 @@ fn c64_finite(values: &[C64], name: &str) -> Result<()> {
 /// What an image-resolved shell is sampled on ([`bloch_images`]): the points, the lattice images
 /// that reach them and the radial function. It has no phases and no derivative axis, which
 /// [`ShellImages`] adds for the summed Bloch kernels.
-pub struct ShellPoints<'a> {
-    pub xyz: [&'a [f64]; 3],
-    pub center: [f64; 3],
-    pub images: &'a [[f64; 3]],
-    pub support: f64,
-    pub spline: &'a Spline<'a>,
+pub struct ShellPoints<'a, R = f64> {
+    pub xyz: [&'a [R]; 3],
+    pub center: [R; 3],
+    pub images: &'a [[R; 3]],
+    pub support: R,
+    pub spline: &'a Spline<'a, R>,
     pub ms: &'a [i32],
 }
 
-impl ShellPoints<'_> {
+impl<R: Kernel + crate::Real> ShellPoints<'_, R> {
     /// Validates the shape of the call; returns the number of points.
     fn check(&self) -> Result<usize> {
         let points = self.xyz[0].len();
@@ -429,8 +449,8 @@ impl ShellPoints<'_> {
         dimension(points)?;
         dimension(images)?;
         dimension(nm)?;
-        if !self.support.is_finite()
-            || self.support <= 0.0
+        if !self.support.finite_k()
+            || self.support <= R::NIL
             || self.ms.iter().any(|&m| m.abs() > self.spline.l)
         {
             return Err(Error::Invalid(
@@ -442,7 +462,7 @@ impl ShellPoints<'_> {
             finite(axis, "shell coordinates")?;
         }
         finite(&self.center, "shell center")?;
-        if self.images.iter().any(|t| t.iter().any(|x| !x.is_finite())) {
+        if self.images.iter().any(|t| t.iter().any(|x| !x.finite_k())) {
             return Err(Error::Invalid("lattice images must be finite".into()));
         }
         Ok(points)
@@ -451,19 +471,19 @@ impl ShellPoints<'_> {
 
 /// What one atom-centered shell is sampled on: the points, the lattice images that reach them and
 /// the radial function. `phases` is `(k, image)` row-major, one row per k-point.
-pub struct ShellImages<'a> {
-    pub xyz: [&'a [f64]; 3],
-    pub center: [f64; 3],
-    pub images: &'a [[f64; 3]],
-    pub phases: &'a [C64],
-    pub support: f64,
-    pub spline: &'a Spline<'a>,
+pub struct ShellImages<'a, R = f64> {
+    pub xyz: [&'a [R]; 3],
+    pub center: [R; 3],
+    pub images: &'a [[R; 3]],
+    pub phases: &'a [Complex<R>],
+    pub support: R,
+    pub spline: &'a Spline<'a, R>,
     pub ms: &'a [i32],
     /// `-1` the values, `0..=2` the Cartesian derivative.
     pub derivative: i32,
 }
 
-impl ShellImages<'_> {
+impl<R: Kernel + crate::Real> ShellImages<'_, R> {
     /// Validates the shape of the call; returns the number of k-points and of points.
     fn check(&self) -> Result<(usize, usize)> {
         let points = ShellPoints {
@@ -485,7 +505,7 @@ impl ShellImages<'_> {
                 self.phases.len()
             )));
         }
-        c64_finite(self.phases, "k-point phases")?;
+        complex_finite_in(self.phases, "k-point phases")?;
         Ok((self.phases.len() / images, points))
     }
 }
@@ -495,12 +515,12 @@ impl ShellImages<'_> {
 /// `rows` places each `m` of the shell; the rows must be distinct and inside `m_dim`, and `out`
 /// holds `k * m_dim * points` entries. The kernel accumulates, so `out` starts at zero for a plain
 /// Bloch sum. A shell owns its rows: shells never share one.
-pub fn bloch_shell(
+pub fn bloch_shell<R: Kernel + crate::Real>(
     ctx: &Context,
-    call: &ShellImages<'_>,
+    call: &ShellImages<'_, R>,
     rows: &[i64],
     m_dim: usize,
-    out: &mut [C64],
+    out: &mut [Complex<R>],
 ) -> Result<()> {
     let (nk, points) = call.check()?;
     length(rows.len(), call.ms.len(), "shell rows")?;
@@ -524,9 +544,9 @@ pub fn bloch_shell(
             call.xyz[2].as_ptr(),
             points_i,
             call.center.as_ptr(),
-            call.images.as_ptr().cast::<f64>(),
+            call.images.as_ptr().cast::<R>(),
             call.images.len() as i32,
-            call.phases.as_ptr().cast::<Complex64>(),
+            call.phases.as_ptr().cast::<bloch::Cx<R>>(),
             nk as i32,
             call.support,
             spline.breaks.as_ptr(),
@@ -539,21 +559,21 @@ pub fn bloch_shell(
             rows.as_ptr(),
             call.ms.len() as i32,
             m_dim_i,
-            out.as_mut_ptr().cast::<Complex64>(),
+            out.as_mut_ptr().cast::<bloch::Cx<R>>(),
         )
     });
-    c64_finite(out, "Bloch sums")
+    complex_finite_in(out, "Bloch sums")
 }
 
 /// `out[image, m, p] = sum_j conj(phi_m(r_j - center - R_image)) columns[p, j]` over the points
 /// inside the support, for every image of `call` (its `phases` are not read; pass the images
 /// alone through [`ShellImages::phases`] as one row of ones). The k-point phases are applied by
 /// the caller, which is what makes the work independent of the number of k-points.
-pub fn bloch_project(
+pub fn bloch_project<R: Kernel + crate::Real>(
     ctx: &Context,
-    call: &ShellImages<'_>,
-    columns: &[C64],
-) -> Result<Buffer<C64>> {
+    call: &ShellImages<'_, R>,
+    columns: &[Complex<R>],
+) -> Result<Buffer<Complex<R>>> {
     let (_, points) = call.check()?;
     let projectors = columns.len() / points;
     length(
@@ -562,9 +582,9 @@ pub fn bloch_project(
         "projector columns",
     )?;
     dimension(projectors)?;
-    c64_finite(columns, "projector columns")?;
+    complex_finite_in(columns, "projector columns")?;
     let size = product(&[call.images.len(), call.ms.len(), projectors])?;
-    let mut output = ctx.allocate::<C64>(size)?;
+    let mut output = ctx.allocate::<Complex<R>>(size)?;
     // Each worker keeps a private partial of the output for the images it owns
     // (`bloch::bloch_project`): at most one per thread of the width.
     let _scratch = ctx.reserve(product(&[ctx.width(), size, 16])?)?;
@@ -580,7 +600,7 @@ pub fn bloch_project(
             call.xyz[2].as_ptr(),
             points_i,
             call.center.as_ptr(),
-            call.images.as_ptr().cast::<f64>(),
+            call.images.as_ptr().cast::<R>(),
             call.images.len() as i32,
             call.support,
             spline.breaks.as_ptr(),
@@ -591,12 +611,12 @@ pub fn bloch_project(
             call.derivative,
             call.ms.as_ptr(),
             call.ms.len() as i32,
-            columns.as_ptr().cast::<Complex64>(),
+            columns.as_ptr().cast::<bloch::Cx<R>>(),
             projectors as i32,
-            output.as_mut_slice().as_mut_ptr().cast::<Complex64>(),
+            output.as_mut_slice().as_mut_ptr().cast::<bloch::Cx<R>>(),
         )
     });
-    c64_finite(output.as_slice(), "Bloch projections")?;
+    complex_finite_in(output.as_slice(), "Bloch projections")?;
     Ok(output)
 }
 
@@ -712,13 +732,13 @@ const _: () = {
 /// for nodes and image centers that move with the cell; the weight sits inside the image sum, so
 /// it cannot be built from the summed derivatives. The checks are those of [`bloch_shell`] plus
 /// the two bounds; `out` accumulates.
-pub fn bloch_shell_weighted(
+pub fn bloch_shell_weighted<R: Kernel + crate::Real>(
     ctx: &Context,
-    call: &ShellImages<'_>,
+    call: &ShellImages<'_, R>,
     weight: usize,
     rows: &[i64],
     m_dim: usize,
-    out: &mut [C64],
+    out: &mut [Complex<R>],
 ) -> Result<()> {
     if weight > 2 || !(0..=2).contains(&call.derivative) {
         return Err(Error::Invalid(
@@ -747,9 +767,9 @@ pub fn bloch_shell_weighted(
             call.xyz[2].as_ptr(),
             points_i,
             call.center.as_ptr(),
-            call.images.as_ptr().cast::<f64>(),
+            call.images.as_ptr().cast::<R>(),
             call.images.len() as i32,
-            call.phases.as_ptr().cast::<Complex64>(),
+            call.phases.as_ptr().cast::<bloch::Cx<R>>(),
             nk as i32,
             call.support,
             spline.breaks.as_ptr(),
@@ -763,8 +783,8 @@ pub fn bloch_shell_weighted(
             rows.as_ptr(),
             call.ms.len() as i32,
             m_dim_i,
-            out.as_mut_ptr().cast::<Complex64>(),
+            out.as_mut_ptr().cast::<bloch::Cx<R>>(),
         )
     });
-    c64_finite(out, "Bloch sums")
+    complex_finite_in(out, "Bloch sums")
 }

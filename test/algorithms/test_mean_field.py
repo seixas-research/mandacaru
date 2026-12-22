@@ -190,7 +190,7 @@ def test_search_controls_are_refused_outside_the_search_methods(method, option):
     ("vqe", {"xc": "pbe"}), ("adapt-vqe", {"xc": "pbe"}),
     ("rhf", {"spin": True}), ("ghf", {"unrestricted": True}),
     ("adapt-vqe", {"spin": True}),
-    ("rhf", {"kpts": (2, 1, 1)}), ("adapt-vqe", {"smearing": 0.1}),
+    ("subspace-vqe", {"kpts": (2, 1, 1)}), ("adapt-vqe", {"smearing": 0.1}),
     ("vqe", {"periodic_scf_options": {"mixing": 0.2}}),
     ("rhf", {"hubbard_u": {"Ni": {"l": "d", "U": 3.0}}}),
     ("adapt-vqe", {"hubbard_u": {"Ni": {"l": "d", "U": 3.0}}}),

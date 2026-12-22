@@ -78,7 +78,7 @@ def _pairs(name: str, value) -> list:
 def _options(family: str, xc, relativity, ghosts, atom, r_cut, rc_factor, r_cut_local,
              local_factor, local_shift, q_cut, energy_offset, second_reference,
              n_bessel, norm_deficit, points, r_max, nlcc, extra_l, frozen_subshells,
-             semicore_subshells, reference_configuration) -> dict:
+             semicore_subshells, reference_configuration, q_cut_by_l=None) -> dict:
     """The options the caller named, validated, for ``_native.paw_generate``."""
     if xc not in ("lda", "pbe", "reg-pbe", "rpbe", "pbesol", "r2scan"): raise ValueError(f"expected canonical XC name in ('lda', 'pbe', 'reg-pbe', 'rpbe', 'pbesol', 'r2scan'), got {xc!r}")  # noqa: E701
     options = {"family": family, "xc": xc,
@@ -103,6 +103,8 @@ def _options(family: str, xc, relativity, ghosts, atom, r_cut, rc_factor, r_cut_
     if second_reference is not None:
         options["second_reference"] = {int(l): float(e)
                                        for l, e in second_reference.items()}
+    if q_cut_by_l is not None:
+        options["q_cut_by_l"] = {int(l): float(q) for l, q in q_cut_by_l.items()}
     if nlcc is not None:
         options["nlcc"] = nlcc if isinstance(nlcc, bool) else float(nlcc)
     if frozen_subshells is not None:
@@ -137,7 +139,7 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
                  points=None, r_max=None, atom=None, xc: str = "lda",
                  relativity: str = "scalar", nlcc=None, extra_l=None,
                  frozen_subshells=None, semicore_subshells=None,
-                 reference_configuration=None, ghosts: str = "repair"):
+                 reference_configuration=None, ghosts: str = "repair", q_cut_by_l=None):
     r"""Generate a PAW-LCAO dataset for ``symbol``.
 
     Every option left at ``None`` takes the value the policy tables give the element and
@@ -162,6 +164,9 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
         (Hartree), the knob against ghost states of a deep local potential.
     q_cut : float, optional
         Wave-vector cutoff of the residual kinetic energy (Bohr^-1; default 5).
+    q_cut_by_l : dict, optional
+        ``{l: q_cut}``: the cutoff of single channels, ``q_cut`` elsewhere (a hard d channel
+        with soft s and p).
     energy_offset : float, optional
         Second reference energy above the bound state (Hartree).
     second_reference : dict, optional
@@ -202,7 +207,8 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
                      r_max=r_max, nlcc=nlcc, extra_l=extra_l,
                      frozen_subshells=frozen_subshells,
                      semicore_subshells=semicore_subshells,
-                     reference_configuration=reference_configuration)
+                     reference_configuration=reference_configuration,
+                     q_cut_by_l=q_cut_by_l)
 
 
 def generate_upaw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,

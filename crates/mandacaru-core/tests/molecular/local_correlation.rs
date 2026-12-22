@@ -26,7 +26,6 @@ fn full_domains_and_zero_pno_cutoff_recover_canonical_mp2_energy_and_density() {
             r#"{"name":"HAO"}"#,
             "spectral",
             Some(1e-10),
-            Default::default(),
         )
         .unwrap();
         let reference = integrals
@@ -119,7 +118,6 @@ fn open_shell_dlpno_mp2_matches_rhf_on_closed_shell_and_canonical_ump2_at_full_d
             r#"{"name":"HAO"}"#,
             "spectral",
             Some(1e-10),
-            Default::default(),
         )
         .unwrap();
         let rhf = int4.mean_field("rhf", [2, 2], &Default::default()).unwrap();
@@ -165,7 +163,6 @@ fn open_shell_dlpno_mp2_matches_rhf_on_closed_shell_and_canonical_ump2_at_full_d
             r#"{"name":"HAO"}"#,
             "spectral",
             Some(1e-10),
-            Default::default(),
         )
         .unwrap();
         let uhf3 = int3.mean_field("uhf", [2, 1], &Default::default()).unwrap();

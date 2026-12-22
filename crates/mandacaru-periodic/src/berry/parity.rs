@@ -233,10 +233,9 @@ where
         let fractional = [0.5 * n[0] as f64, 0.5 * n[1] as f64, 0.5 * n[2] as f64];
         let point = sampler
             .setup
-            .matrices_at(ctx, &[fractional], &[1.])?
+            .matrices_at::<R>(ctx, &[fractional], &[1.])?
             .pop()
-            .ok_or_else(|| invalid("the setup made no k-point"))?
-            .in_scalar::<R>();
+            .ok_or_else(|| invalid("the setup made no k-point"))?;
         // The occupied bands and the lowest empty ones, cut where no multiplet is split.
         let all = c.bands();
         let mut selected = (occupied + EMPTY_LEVELS).min(all);

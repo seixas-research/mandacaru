@@ -159,7 +159,7 @@ fn the_factorized_measurement_of_a_spinor_model_is_its_energy_on_any_state() {
             true,
         )
         .unwrap();
-        let plan = model.factorized_measurement(&ctx).unwrap();
+        let plan = model.factorized_measurement::<f64>(&ctx).unwrap();
         assert!(plan
             .bases
             .iter()
@@ -342,7 +342,7 @@ fn spinor_double_factorized_consumers_avoid_dense_expansion() {
             }
 
             // 3. Double-factorized measurement plan (complex Givens networks) matches operator.
-            let plan = df_reduced.factorized_measurement(&ctx).unwrap();
+            let plan = df_reduced.factorized_measurement::<f64>(&ctx).unwrap();
             let hamiltonian = df_reduced.operator(&ctx, "jordan_wigner").unwrap();
             let n_qubits = 2 * df_reduced.m;
             let register = Basis::register(&ctx, n_qubits).unwrap();

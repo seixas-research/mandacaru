@@ -9,13 +9,20 @@ use mandacaru_math::{
     Context, Result,
 };
 use mandacaru_models::grid_xc::GridReal;
-use mandacaru_paw::screened_polarization::{vector::VectorTerms, Polarization, PolarizationTerms};
+use mandacaru_paw::screened_polarization::{
+    vector::VectorTerms, Kernel, Polarization, PolarizationTerms,
+};
 use nalgebra::{DMatrix, DMatrixView};
 use num_complex::Complex;
 
 /// A real type a [`crate::Crystal`] can be solved in.
 pub trait PeriodicReal:
-    GridReal + Erfc + std::iter::Sum + crate::setup::strain_grid::Mean + mandacaru_communications::Wire
+    GridReal
+    + Erfc
+    + std::iter::Sum
+    + crate::setup::strain_grid::Mean
+    + mandacaru_communications::Wire
+    + mandacaru_math::kernels::Kernel
 {
     /// The exact exchange-correlation sphere of a PAW species in this scalar
     /// ([`mandacaru_paw::onecenter_xc::SphereXc`]; the generic evaluator is reached only here so
@@ -24,7 +31,19 @@ pub trait PeriodicReal:
         species: &mandacaru_paw::data::Species,
         functional: &str,
         degree: usize,
+        rule: Option<&mandacaru_paw::onecenter_xc::AngularRule>,
     ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<Self>>;
+
+    /// The radial exchange-correlation of a density on a radial mesh in this scalar
+    /// ([`mandacaru_models::spherical::exchange_correlation_in`]; reached only here, as
+    /// [`Self::sphere_xc`] is).
+    fn radial_xc(
+        ctx: &Context,
+        r: &[Self],
+        rho: &[Self],
+        functional: &str,
+        relativistic: bool,
+    ) -> Result<mandacaru_models::spherical::RadialXc<Self>>;
 
     /// The reference atom's one-center exchange-correlation and frozen-core exchange blocks of a
     /// dataset in this scalar ([`mandacaru_paw::reference_blocks::reference_blocks`]).
@@ -40,8 +59,18 @@ pub trait PeriodicReal:
         ctx: &Context,
         dataset: &mandacaru_paw::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
     ) -> Result<mandacaru_paw::data::Species>;
+
+    /// The screened-hybrid one-center terms of a species in this scalar
+    /// ([`mandacaru_paw::screened_atom::screened_hybrid_in`]; reached only here, as
+    /// [`Self::sphere_xc`] is).
+    fn screened_hybrid_atom(
+        ctx: &Context,
+        species: &mandacaru_paw::pair_tables::SpeciesView<'_>,
+        projectors: &[mandacaru_paw::pair_tables::Projector],
+        omega: f64,
+        fraction: f64,
+    ) -> Result<mandacaru_paw::screened_atom::ScreenedAtom>;
 
     /// The energy and per-spin potentials of [`Self::sphere_xc`] at the density matrices `d`.
     fn sphere_xc_evaluate(
@@ -129,6 +158,9 @@ pub trait PeriodicReal:
     /// The whole stored table when it is resident in this scalar (no copy to make), else `None`.
     fn resident(samples: &ComplexSamples) -> Option<&[Complex<Self>]>;
 
+    /// A table of this scalar already in memory as stored samples (no copy).
+    fn stored(values: mandacaru_math::Buffer<Complex<Self>>) -> ComplexSamples;
+
     /// `values` written to the scratch folder as a stack of samples in this scalar (the Bloch
     /// states of a frame, which a pass reads back tile by tile).
     fn archived(ctx: &Context, values: &[Complex<Self>]) -> Result<ComplexSamples>;
@@ -143,6 +175,15 @@ pub trait PeriodicReal:
     /// A float64 geometry matrix as this scalar, rounded once; at float64 the matrix itself (moved,
     /// not copied).
     fn from_geometry(m: DMatrix<Complex<f64>>) -> DMatrix<Complex<Self>>;
+
+    #[doc(hidden)]
+    /// The k-point blocks of `assembly` formed in this scalar (the setup's precision is this
+    /// scalar's: [`crate::setup::PeriodicSetup`] picks the route of the other).
+    fn kpoint_matrices(
+        ctx: &Context,
+        assembly: &crate::setup::matrices::MatrixAssembly<'_, Self>,
+        share: &crate::ranks::Share,
+    ) -> Result<Vec<crate::KPoint<Self>>>;
 
     /// The fields of the output density the force engine reads ([`crate::gradient::scf`]), on a grid
     /// transform of this scalar. The float64 view of a float32 crystal refuses: it is never
@@ -193,6 +234,34 @@ pub trait PeriodicReal:
         up: &DMatrix<Self>,
         down: &DMatrix<Self>,
     ) -> Result<PolarizationTerms<Self>>;
+
+    /// The kernel of one sphere's polarization at the spin densities `up`, `down`
+    /// ([`Polarization::kernel`]), in this scalar.
+    fn polarization_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        up: &DMatrix<Self>,
+        down: &DMatrix<Self>,
+    ) -> Result<Kernel<Self>>;
+
+    /// The first-order change of one sphere's polarization derivatives along `d_up`, `d_down`
+    /// ([`Polarization::linear_response`]), in this scalar.
+    fn polarization_linear_response(
+        sphere: &Polarization,
+        kernel: &Kernel<Self>,
+        d_up: &DMatrix<Self>,
+        d_down: &DMatrix<Self>,
+    ) -> Result<[DMatrix<Self>; 2]>;
+
+    /// The second change of one sphere's polarization derivatives ([`Polarization::second_change`]),
+    /// in this scalar.
+    fn polarization_second_change(
+        sphere: &Polarization,
+        up: &DMatrix<Self>,
+        down: &DMatrix<Self>,
+        d_up: &DMatrix<Self>,
+        d_down: &DMatrix<Self>,
+    ) -> Result<[DMatrix<Self>; 2]>;
 
     /// The non-collinear remainder of one sphere ([`Polarization::evaluate_vector_gradient`]) for
     /// the four Pauli components of its projected density, in this scalar.
@@ -257,14 +326,35 @@ impl PeriodicReal for f64 {
         ctx: &Context,
         dataset: &mandacaru_paw::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
     ) -> Result<mandacaru_paw::data::Species> {
-        mandacaru_paw::data::Species::from_dataset_in::<f64>(
+        mandacaru_paw::data::Species::from_dataset_in::<f64>(ctx, dataset, raw, None)
+    }
+
+    fn screened_hybrid_atom(
+        ctx: &Context,
+        species: &mandacaru_paw::pair_tables::SpeciesView<'_>,
+        projectors: &[mandacaru_paw::pair_tables::Projector],
+        omega: f64,
+        fraction: f64,
+    ) -> Result<mandacaru_paw::screened_atom::ScreenedAtom> {
+        mandacaru_paw::screened_atom::screened_hybrid_in::<f64>(
+            ctx, species, projectors, omega, fraction,
+        )
+    }
+
+    fn radial_xc(
+        ctx: &Context,
+        r: &[f64],
+        rho: &[f64],
+        functional: &str,
+        relativistic: bool,
+    ) -> Result<mandacaru_models::spherical::RadialXc<f64>> {
+        mandacaru_models::spherical::exchange_correlation_in::<f64>(
             ctx,
-            dataset,
-            raw,
-            allow_spin_orbit,
-            None,
+            r,
+            rho,
+            functional,
+            relativistic,
         )
     }
 
@@ -272,8 +362,9 @@ impl PeriodicReal for f64 {
         species: &mandacaru_paw::data::Species,
         functional: &str,
         degree: usize,
+        rule: Option<&mandacaru_paw::onecenter_xc::AngularRule>,
     ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<f64>> {
-        mandacaru_paw::onecenter_xc::SphereXc::new(species, functional, degree)
+        mandacaru_paw::onecenter_xc::SphereXc::with_rule(species, functional, degree, None, rule)
     }
 
     fn sphere_xc_evaluate(
@@ -365,8 +456,20 @@ impl PeriodicReal for f64 {
         }
     }
 
+    fn stored(values: mandacaru_math::Buffer<Complex<f64>>) -> ComplexSamples {
+        ComplexSamples::Float64(values)
+    }
+
     fn archived(ctx: &Context, values: &[Complex<f64>]) -> Result<ComplexSamples> {
         ComplexSamples::archived_copy(ctx, values, mandacaru_math::storage::Precision::Float64)
+    }
+
+    fn kpoint_matrices(
+        ctx: &Context,
+        assembly: &crate::setup::matrices::MatrixAssembly<'_, Self>,
+        share: &crate::ranks::Share,
+    ) -> Result<Vec<crate::KPoint<f64>>> {
+        crate::setup::matrices::kpoint_matrices_for::<f64>(ctx, assembly, share)
     }
 
     fn from_geometry(m: DMatrix<Complex<f64>>) -> DMatrix<Complex<f64>> {
@@ -423,6 +526,34 @@ impl PeriodicReal for f64 {
         sphere.evaluate(ctx, up, down)
     }
 
+    fn polarization_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        up: &DMatrix<f64>,
+        down: &DMatrix<f64>,
+    ) -> Result<Kernel<f64>> {
+        sphere.kernel(ctx, up, down)
+    }
+
+    fn polarization_linear_response(
+        sphere: &Polarization,
+        kernel: &Kernel<f64>,
+        d_up: &DMatrix<f64>,
+        d_down: &DMatrix<f64>,
+    ) -> Result<[DMatrix<f64>; 2]> {
+        sphere.linear_response(kernel, d_up, d_down)
+    }
+
+    fn polarization_second_change(
+        sphere: &Polarization,
+        up: &DMatrix<f64>,
+        down: &DMatrix<f64>,
+        d_up: &DMatrix<f64>,
+        d_down: &DMatrix<f64>,
+    ) -> Result<[DMatrix<f64>; 2]> {
+        sphere.second_change(up, down, d_up, d_down)
+    }
+
     fn polarization_vector(
         sphere: &Polarization,
         ctx: &Context,
@@ -448,14 +579,35 @@ impl PeriodicReal for f32 {
         ctx: &Context,
         dataset: &mandacaru_paw::record::PawDataset,
         raw: bool,
-        allow_spin_orbit: bool,
     ) -> Result<mandacaru_paw::data::Species> {
-        mandacaru_paw::data::Species::from_dataset_in::<f32>(
+        mandacaru_paw::data::Species::from_dataset_in::<f32>(ctx, dataset, raw, None)
+    }
+
+    fn screened_hybrid_atom(
+        ctx: &Context,
+        species: &mandacaru_paw::pair_tables::SpeciesView<'_>,
+        projectors: &[mandacaru_paw::pair_tables::Projector],
+        omega: f64,
+        fraction: f64,
+    ) -> Result<mandacaru_paw::screened_atom::ScreenedAtom> {
+        mandacaru_paw::screened_atom::screened_hybrid_in::<f32>(
+            ctx, species, projectors, omega, fraction,
+        )
+    }
+
+    fn radial_xc(
+        ctx: &Context,
+        r: &[f32],
+        rho: &[f32],
+        functional: &str,
+        relativistic: bool,
+    ) -> Result<mandacaru_models::spherical::RadialXc<f32>> {
+        mandacaru_models::spherical::exchange_correlation_in::<f32>(
             ctx,
-            dataset,
-            raw,
-            allow_spin_orbit,
-            None,
+            r,
+            rho,
+            functional,
+            relativistic,
         )
     }
 
@@ -463,8 +615,9 @@ impl PeriodicReal for f32 {
         species: &mandacaru_paw::data::Species,
         functional: &str,
         degree: usize,
+        rule: Option<&mandacaru_paw::onecenter_xc::AngularRule>,
     ) -> Result<mandacaru_paw::onecenter_xc::SphereXc<f32>> {
-        mandacaru_paw::onecenter_xc::SphereXc::new(species, functional, degree)
+        mandacaru_paw::onecenter_xc::SphereXc::with_rule(species, functional, degree, None, rule)
     }
 
     fn sphere_xc_evaluate(
@@ -556,6 +709,10 @@ impl PeriodicReal for f32 {
         }
     }
 
+    fn stored(values: mandacaru_math::Buffer<Complex<f32>>) -> ComplexSamples {
+        ComplexSamples::Float32(values)
+    }
+
     fn archived(ctx: &Context, values: &[Complex<f32>]) -> Result<ComplexSamples> {
         ComplexSamples::copy_float32(
             ctx,
@@ -563,6 +720,14 @@ impl PeriodicReal for f32 {
             mandacaru_math::storage::Precision::Float32,
             true,
         )
+    }
+
+    fn kpoint_matrices(
+        ctx: &Context,
+        assembly: &crate::setup::matrices::MatrixAssembly<'_, Self>,
+        share: &crate::ranks::Share,
+    ) -> Result<Vec<crate::KPoint<f32>>> {
+        crate::setup::matrices::kpoint_matrices_for::<f32>(ctx, assembly, share)
     }
 
     fn from_geometry(m: DMatrix<Complex<f64>>) -> DMatrix<Complex<f32>> {
@@ -621,6 +786,34 @@ impl PeriodicReal for f32 {
         down: &DMatrix<f32>,
     ) -> Result<PolarizationTerms<f32>> {
         sphere.evaluate(ctx, up, down)
+    }
+
+    fn polarization_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        up: &DMatrix<f32>,
+        down: &DMatrix<f32>,
+    ) -> Result<Kernel<f32>> {
+        sphere.kernel(ctx, up, down)
+    }
+
+    fn polarization_linear_response(
+        sphere: &Polarization,
+        kernel: &Kernel<f32>,
+        d_up: &DMatrix<f32>,
+        d_down: &DMatrix<f32>,
+    ) -> Result<[DMatrix<f32>; 2]> {
+        sphere.linear_response(kernel, d_up, d_down)
+    }
+
+    fn polarization_second_change(
+        sphere: &Polarization,
+        up: &DMatrix<f32>,
+        down: &DMatrix<f32>,
+        d_up: &DMatrix<f32>,
+        d_down: &DMatrix<f32>,
+    ) -> Result<[DMatrix<f32>; 2]> {
+        sphere.second_change(up, down, d_up, d_down)
     }
 
     fn polarization_vector(

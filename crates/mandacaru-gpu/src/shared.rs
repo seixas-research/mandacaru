@@ -93,10 +93,6 @@ impl<T: Plain> Shared<T> {
     pub fn capacity_bytes(&self) -> usize {
         self.layout.size()
     }
-
-    pub(crate) fn base(&self) -> NonNull<std::ffi::c_void> {
-        self.ptr.cast()
-    }
 }
 
 impl<T: Plain> Drop for Shared<T> {

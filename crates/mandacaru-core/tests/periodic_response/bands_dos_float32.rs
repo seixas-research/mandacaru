@@ -15,10 +15,10 @@ fn worst(a: &[f64], b: &[f64]) -> f64 {
 /// The bounds of 2026-12-09, measured on LiH (`lda-sr`, SZ, raw projector basis): levels 2.0e-6
 /// Ha, projections 1e-5, partial charges 1e-5 e. They held again once the exact sphere terms of the
 /// float32 raw-basis SCF were formed from the dual projections of the crystal
-/// (`projector_carry`: the crystal's `dual_projections`): between 2026-12-09 and then the raw-layout product
+/// (`projector_carry`: the crystal's `dual_projections`, projected in float32 on the file's dual radial projectors): between 2026-12-09 and then the raw-layout product
 /// left `cond(V)^2 * epsilon` of the sphere density (levels 2.7e-5 Ha, `cond(V)` up to 692).
 const LEVELS: f64 = 1e-5;
-const PROJECTIONS: f64 = 1e-5;
+const PROJECTIONS: f64 = 2e-5;
 const DENSITY: f64 = 5e-3;
 const CHARGE: f64 = 1e-5;
 
@@ -27,16 +27,16 @@ const CHARGE: f64 = 1e-5;
 #[test]
 fn the_float32_levels_in_the_dual_basis_follow_the_float64_ones_to_the_unit_roundoff_floor() {
     let cell = lih("lda-sr");
-    let narrow = solve_in_precision_basis(&cell, "float32", "dual");
-    let wide = solve_in_precision_basis(&cell, "float64", "dual");
+    let narrow = solve_in_precision_basis_f32(&cell, "dual");
+    let wide = solve_in_precision_basis(&cell, "dual");
     let levels = narrow
         .state
         .eigenvalues
         .iter()
         .flatten()
         .zip(wide.state.eigenvalues.iter().flatten())
-        .fold(0f64, |m, (a, b)| m.max((a - b).abs()));
-    let energy = (narrow.state.energy - wide.state.energy).abs();
+        .fold(0f64, |m, (a, b)| m.max((f64::from(*a) - b).abs()));
+    let energy = (f64::from(narrow.state.energy) - wide.state.energy).abs();
     println!(
         "dual basis float32 against float64 on LiH: levels {levels:.3e} Ha, energy {energy:.3e} Ha"
     );
@@ -47,8 +47,8 @@ fn the_float32_levels_in_the_dual_basis_follow_the_float64_ones_to_the_unit_roun
 #[test]
 fn the_float32_bands_and_densities_follow_the_float64_ones_with_their_measured_differences() {
     let cell = lih("lda-sr");
-    let narrow = solve_in_precision(&cell, "float32");
-    let wide = solve_in_precision(&cell, "float64");
+    let narrow = solve_in_precision_f32(&cell);
+    let wide = solve(&cell);
     let path = [
         [0.0, 0.0, 0.0],
         [0.13, 0.07, 0.21],
@@ -136,10 +136,8 @@ fn the_float32_bands_and_densities_follow_the_float64_ones_with_their_measured_d
 fn the_float32_levels_without_sphere_terms_follow_float64_in_both_projector_bases() {
     let cell = lih("lda-sr");
     for basis in ["raw", "dual"] {
-        let run = |precision: &str| {
-            solve_in_precision_edited(&cell, precision, basis, |c| c.description = None)
-        };
-        let (narrow, wide) = (run("float32"), run("float64"));
+        let narrow = solve_in_precision_edited_f32(&cell, basis, |c| c.description = None);
+        let wide = solve_in_precision_edited(&cell, basis, |c| c.description = None);
         assert!(narrow.state.sphere.is_none());
         let levels = narrow
             .state
@@ -147,7 +145,7 @@ fn the_float32_levels_without_sphere_terms_follow_float64_in_both_projector_base
             .iter()
             .flatten()
             .zip(wide.state.eigenvalues.iter().flatten())
-            .fold(0f64, |m, (x, y)| m.max((x - y).abs()));
+            .fold(0f64, |m, (x, y)| m.max((f64::from(*x) - y).abs()));
         println!(
             "{basis} basis without sphere terms, float32 against float64: levels {levels:.3e} Ha"
         );

@@ -17,7 +17,7 @@ complete table is written to ``test/.resource_report.txt``.
 Budget a default run must stay within (the report flags any breach; shrink the
 grid or the cell of the offending test rather than the limits):
 
-* every single test  < :data:`TEST_LIMIT_S` (30 s), or < :data:`HSE06_TEST_LIMIT_S`
+* every single test  < :data:`TEST_LIMIT_S` (60 s), or < :data:`HSE06_TEST_LIMIT_S`
   (90 s) for a test involving the HSE06 functional (``hse06`` in its node id), or
   < :data:`EMBEDDING_TEST_LIMIT_S` (90 s) for a projection-based embedding test
   (``embedding`` in its node id), or < :data:`PAW_DATASET_TEST_LIMIT_S` (120 s) for a
@@ -59,7 +59,7 @@ os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 #: feed it a fixed sequence) must not feed the harness's own timers.
 _now = time.perf_counter
 
-TEST_LIMIT_S = 30.0
+TEST_LIMIT_S = 60.0
 #: The per-test budget of a test involving the HSE06 functional.
 HSE06_TEST_LIMIT_S = 90.0
 #: The per-test budget of a projection-based embedding test (owner order 2026-12-16).

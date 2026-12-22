@@ -25,8 +25,8 @@ functional theory and two-body wave-function methods.
    functionals (LDA and GGA; `mandacaru-paw` `onecenter_xc`, evaluated on the
    dataset's radial nodes times a Lebedev rule), with their operators in the
    Hamiltonian and their derivatives in the forces and the stress
-   (`periodic/sphere_hartree.rs`). A meta-GGA, a hybrid, a functional with
-   nonlocal correlation and (for a crystal) a magnetic spinor keep the linear
+   (`periodic/sphere_hartree.rs`). A meta-GGA, a hybrid and a functional with
+   nonlocal correlation keep the linear
    exchange–correlation, and the plane-wave spinor route and the molecular
    Kohn–Sham routes keep both terms linearized; the result names it
    (`sphere_linearization` of the crystal result). Dropping the remainders

@@ -1063,7 +1063,7 @@ where
             .fold(0usize, usize::saturating_add),
     )?;
 
-    let operators = setup.operators()?.rounded::<R>();
+    let operators = setup.operators_in::<R>()?;
     let mut fft = Fft3::<R>::new(ctx, medium.grid.index.shape())?;
     let v_sr = short_range_grid(ctx, setup, &tables, &mut fft)?;
 
@@ -1449,6 +1449,7 @@ where
                     moments: &q_out,
                     hubbard: hubbard.map(|spec| (spec, n_out.as_slice())),
                     sphere: &[],
+                    dual_projections: None,
                     vectors: &vectors,
                     occupations: &occupations,
                     options,

@@ -9,14 +9,15 @@ use super::invalid;
 use crate::{integrals::MolecularCorrections, integrals::PawKohnSham, MolecularIntegrals};
 use mandacaru_basis::{Basis, Orbital, Radial, RadialMemo};
 use mandacaru_math::{
-    linalg::real_eigen, product, projection::PointAccumulator, spline::Cubic, storage::Precision,
-    storage::RealSamples, storage::Sample, Context, Geometry, Result, SpatialGrid,
+    linalg::real_eigen, product, projection::PointAccumulator, projection::Series, smearing::Erfc,
+    spline::Cubic, storage::Precision, storage::RealSamples, storage::Sample, Context, Geometry,
+    Real, Result, SpatialGrid,
 };
 use mandacaru_paw::atom_terms;
 pub use mandacaru_paw::data::Arrays;
 use mandacaru_paw::screened_atom::ScreenedAtom;
 use mandacaru_paw::{data::count, data::table, data::Species};
-use mandacaru_paw::{multipole::shape_at, multipole::shape_potential_at};
+use mandacaru_paw::{multipole::shape_at, multipole::shape_potential_at_in};
 use mandacaru_paw::{pair_leaves::Leaf, pair_leaves::PairCorrection};
 use mandacaru_paw::{pair_tables::angular_rule, pair_tables::harmonic};
 use nalgebra::DMatrix;
@@ -43,34 +44,120 @@ fn field_like<T: Sample>(
     ctx.allocate::<T>(len)
 }
 
-fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+fn distance<R: Real>(a: [R; 3], b: [R; 3]) -> R {
+    (0..3)
+        .fold(-R::ZERO, |sum, i| sum + (a[i] - b[i]).powi(2))
+        .root()
 }
-fn long_range(charge: f64, sigma: f64, radius: f64) -> f64 {
-    if radius < 1e-12 * sigma {
-        -charge * (2. / PI).sqrt() / sigma
+/// The partial cores (or their kinetic densities) of `atoms` summed on the grid, one table per
+/// species (`table`), the sum formed in the scalar `R` and stored widened: every grid point is
+/// rounded once as it enters, each table is sampled in `R`, and the negative part of a sample is
+/// cut. The box of grid indices an atom's table reaches is bookkeeping in the geometry's own
+/// numbers; at float32 it is one cell wider on every side, so that a point whose rounded
+/// distance falls within the table's last radius is never left out.
+fn place_cores<'a, R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    geometry: &Geometry,
+    atoms: &[usize],
+    table: impl Fn(usize) -> &'a Cubic,
+) -> Result<mandacaru_math::Buffer<f64>> {
+    let g = grid.index.points();
+    let mut sum = ctx.allocate::<R>(g)?;
+    let shape = grid.index.shape();
+    let [_, ny, nz] = shape;
+    let inv_step = grid
+        .step
+        .try_inverse()
+        .unwrap_or(nalgebra::Matrix3::identity());
+    let row_norms: [f64; 3] = std::array::from_fn(|d| {
+        (inv_step[(d, 0)].powi(2) + inv_step[(d, 1)].powi(2) + inv_step[(d, 2)].powi(2)).sqrt()
+    });
+    let margin = if R::PRECISION == Precision::Float32 {
+        1
     } else {
-        -charge * libm::erf(radius / (2f64.sqrt() * sigma)) / radius
+        0
+    };
+    for (a, &s) in atoms.iter().enumerate() {
+        let radial = table(s);
+        let r_cut = *radial.knots.as_slice().last().unwrap_or(&0.0);
+        if r_cut <= 0. {
+            continue;
+        }
+        let center = geometry.positions()[a];
+        let c_center =
+            inv_step * (nalgebra::Vector3::from(center) - nalgebra::Vector3::from(grid.origin));
+        let mut min_idx = [0; 3];
+        let mut max_idx = [0; 3];
+        let mut inside = true;
+        for d in 0..3 {
+            let delta = r_cut * row_norms[d];
+            let mn = ((c_center[d] - delta).floor() as isize - margin).max(0) as usize;
+            let mx = (c_center[d] + delta).ceil() as isize + margin;
+            if mx < 0 {
+                inside = false;
+                break;
+            }
+            let mx = (mx as usize).min(shape[d] - 1);
+            if mn > mx {
+                inside = false;
+                break;
+            }
+            min_idx[d] = mn;
+            max_idx[d] = mx;
+        }
+        if !inside {
+            continue;
+        }
+        let (center, r_cut) = (center.map(R::constant), R::constant(r_cut));
+        for ix in min_idx[0]..=max_idx[0] {
+            for iy in min_idx[1]..=max_idx[1] {
+                let base = (ix * ny + iy) * nz;
+                for iz in min_idx[2]..=max_idx[2] {
+                    let k = base + iz;
+                    let r = distance(grid.point(k).map(R::constant), center);
+                    if r <= r_cut {
+                        let value = radial.value_slope_regular_in(r, 0).0;
+                        sum.as_mut_slice()[k] += if value > R::ZERO { value } else { R::ZERO };
+                    }
+                }
+            }
+        }
+    }
+    let mut out = ctx.allocate::<f64>(g)?;
+    for (to, from) in out.as_mut_slice().iter_mut().zip(sum.as_slice()) {
+        *to = from.report();
+    }
+    Ok(out)
+}
+
+/// The potential of a Gaussian ion's long-range part (charge `charge`, width `sigma`) at `radius`,
+/// in the scalar `R`.
+fn long_range_in<R: Erfc>(charge: R, sigma: R, radius: R) -> R {
+    if radius < R::constant(1e-12) * sigma {
+        -charge * (R::constant(2.) / R::constant(PI)).root() / sigma
+    } else {
+        -charge * (radius / (R::constant(2.).root() * sigma)).erf() / radius
     }
 }
-fn sphere(
+fn sphere<R: Real>(
     radius: f64,
     panel: f64,
     radial: usize,
     polar: usize,
     azimuthal: usize,
-    visit: impl FnMut([f64; 3], f64, f64) -> Result<()>,
+    visit: impl FnMut([R; 3], R, R) -> Result<()>,
 ) -> Result<()> {
     sphere_panels(radius, &[panel], radial, polar, azimuthal, visit)
 }
 /// [`sphere`] with one radial panel per gap of `panels` (`radial_rule_panels`).
-fn sphere_panels(
+fn sphere_panels<R: Real>(
     radius: f64,
     panels: &[f64],
     radial: usize,
     polar: usize,
     azimuthal: usize,
-    mut visit: impl FnMut([f64; 3], f64, f64) -> Result<()>,
+    mut visit: impl FnMut([R; 3], R, R) -> Result<()>,
 ) -> Result<()> {
     let nodes = SphereNodes::new(
         radius,
@@ -79,7 +166,7 @@ fn sphere_panels(
         &SphereNodes::angular_rule(polar, azimuthal)?,
     )?;
     for piece in 0..SPHERE_PIECES {
-        nodes.visit(piece, &mut visit)?;
+        nodes.visit_in(piece, &mut visit)?;
     }
     Ok(())
 }
@@ -113,14 +200,15 @@ fn scalar_spheres<'a>(
         .collect()
 }
 
-/// The quadrature of the projections of one atom, offsets from its center: the projector values
-/// of every sphere, already carrying the quadrature weight, one entry per projector (`columns`).
-fn projection_points(
+/// The quadrature of the projections of one atom in the scalar `R`, offsets from its center: the
+/// projector values of every sphere, already carrying the quadrature weight, one entry per
+/// projector (`columns`). The rule's numbers and the tables' entries enter `R` rounded once.
+fn projection_points<R: Real>(
     spheres: &[ProjectorSphere<'_>],
     columns: usize,
-    mut visit: impl FnMut([f64; 3], &[f64]) -> Result<()>,
+    mut visit: impl FnMut([R; 3], &[R]) -> Result<()>,
 ) -> Result<()> {
-    let mut target = vec![0.; columns];
+    let mut target = vec![R::ZERO; columns];
     for sphere_entry in spheres {
         sphere(
             sphere_entry.radius,
@@ -128,10 +216,10 @@ fn projection_points(
             PROJECTION[0],
             PROJECTION[1],
             PROJECTION[2],
-            |offset, r, weight| {
-                target.fill(0.);
+            |offset: [R; 3], r: R, weight: R| {
+                target.fill(R::ZERO);
                 for &(b, radial, l, m) in &sphere_entry.entries {
-                    target[b] = radial.value_slope(r).0 * harmonic(l, m, offset) * weight;
+                    target[b] = radial.value_slope_in(r).0 * harmonic(l, m, offset) * weight;
                 }
                 visit(offset, &target)
             },
@@ -140,14 +228,14 @@ fn projection_points(
     Ok(())
 }
 
-fn projection(
+fn projection<R: Real>(
     ctx: &Context,
     basis: &Basis,
     species: &Species,
     terms: &atom_terms::AtomTerms,
     center: [f64; 3],
 ) -> Result<DMatrix<f64>> {
-    project_spheres(
+    project_spheres::<R>(
         ctx,
         basis,
         &scalar_spheres(species, terms),
@@ -156,9 +244,48 @@ fn projection(
     )
 }
 
+/// The orbitals of `basis` whose support reaches within `radius` of `center`, each with the
+/// square of its support radius (infinite for an orbital with none), in the scalar `R`: the
+/// center and the supports enter rounded once.
+fn active_orbitals_in<R: Real>(basis: &Basis, center: [R; 3], radius: R) -> Vec<(usize, R)> {
+    basis
+        .orbitals
+        .iter()
+        .enumerate()
+        .filter_map(|(i, orbital)| {
+            let r_cut = match &orbital.radial {
+                mandacaru_basis::Radial::Tabulated(table) => {
+                    R::constant(*table.knots.as_slice().last().unwrap_or(&f64::INFINITY))
+                }
+                _ => R::constant(f64::INFINITY),
+            };
+            let d = distance(center, orbital.center.map(R::constant));
+            if d <= radius + r_cut {
+                Some((
+                    i,
+                    if r_cut.is_finite_value() {
+                        r_cut * r_cut
+                    } else {
+                        r_cut
+                    },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The squared distance of the point `at` from the center of `orbital`, in the scalar `R`.
+fn squared_from<R: Real>(at: [R; 3], orbital: &Orbital) -> R {
+    let center = orbital.center.map(R::constant);
+    (at[0] - center[0]).powi(2) + (at[1] - center[1]).powi(2) + (at[2] - center[2]).powi(2)
+}
+
 /// `<chi_mu | p_b>` of every basis function and every projector of `spheres` about `center`
-/// (`m x columns`), by the spheres' quadrature.
-fn project_spheres(
+/// (`m x columns`), by the spheres' quadrature, formed in the scalar `R` from `center` rounded
+/// once and stored widened.
+fn project_spheres<R: Real>(
     ctx: &Context,
     basis: &Basis,
     spheres: &[ProjectorSphere<'_>],
@@ -167,66 +294,45 @@ fn project_spheres(
 ) -> Result<DMatrix<f64>> {
     let m = basis.orbitals.len();
     let p = columns;
+    let width = size_of::<R>();
     let _memory = ctx.reserve(
-        product(&[m, p, 8, 2])?
-            .checked_add(product(&[m, 8, 2])?)
+        product(&[m, p, width, 2])?
+            .checked_add(product(&[m, width, 2])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let mut accumulator = PointAccumulator::new(ctx, m, p)?;
-    let mut phi = vec![0.; m];
-    let max_radius = spheres.iter().map(|s| s.radius).fold(0.0f64, f64::max);
-    let active_orbitals: Vec<(usize, f64)> = basis
-        .orbitals
-        .iter()
-        .enumerate()
-        .filter_map(|(i, orbital)| {
-            let r_cut = match &orbital.radial {
-                mandacaru_basis::Radial::Tabulated(table) => {
-                    *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                }
-                _ => f64::INFINITY,
-            };
-            let d = distance(center, orbital.center);
-            if d <= max_radius + r_cut {
-                Some((
-                    i,
-                    if r_cut.is_finite() {
-                        r_cut * r_cut
-                    } else {
-                        f64::INFINITY
-                    },
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut memo = RadialMemo::default();
-    projection_points(spheres, p, |offset, target| {
-        if target.iter().all(|&t| t == 0.) {
+    let mut accumulator = PointAccumulator::<R>::new(ctx, m, p)?;
+    let mut phi = vec![R::ZERO; m];
+    let center = center.map(R::constant);
+    let max_radius = R::constant(spheres.iter().map(|s| s.radius).fold(0.0f64, f64::max));
+    let active_orbitals = active_orbitals_in(basis, center, max_radius);
+    let mut memo = RadialMemo::<R>::default();
+    projection_points(spheres, p, |offset: [R; 3], target: &[R]| {
+        if target.iter().all(|&t| t == R::ZERO) {
             return Ok(());
         }
         let point = std::array::from_fn(|i| center[i] + offset[i]);
-        phi.fill(0.);
+        phi.fill(R::ZERO);
         for &(i, support2) in &active_orbitals {
             let orbital = &basis.orbitals[i];
-            let r2 = (point[0] - orbital.center[0]).powi(2)
-                + (point[1] - orbital.center[1]).powi(2)
-                + (point[2] - orbital.center[2]).powi(2);
-            if r2 <= support2 {
-                phi[i] = orbital.evaluate_with(point, &mut memo);
+            if squared_from(point, orbital) <= support2 {
+                phi[i] = orbital.evaluate_with_in(point, &mut memo);
             }
         }
         accumulator.push(&phi, target)
     })?;
     let values = accumulator.finish()?;
-    Ok(DMatrix::from_column_slice(m, p, values.as_slice()))
+    Ok(DMatrix::from_iterator(
+        m,
+        p,
+        values.as_slice().iter().map(|v| v.report()),
+    ))
 }
 
 /// `G[mu, b] = <grad chi_mu | p_b>` (one `m x columns` matrix per axis) of every basis function
 /// and every projector of `spheres` about `center`, on the spheres' quadrature: the derivative the
-/// ownership identity turns into `dC / dR` (`gradient/projections.rs`).
-fn project_sphere_gradients(
+/// ownership identity turns into `dC / dR` (`gradient/projections.rs`). Formed in the scalar `R`
+/// like [`project_spheres`], with the same rule and the same points.
+fn project_sphere_gradients<R: Real>(
     ctx: &Context,
     basis: &Basis,
     spheres: &[ProjectorSphere<'_>],
@@ -234,44 +340,22 @@ fn project_sphere_gradients(
     center: [f64; 3],
 ) -> Result<[DMatrix<f64>; 3]> {
     let m = basis.orbitals.len();
-    let _memory = ctx.reserve(product(&[m, columns, 8, 3])?)?;
-    let mut out = [(); 3].map(|_| DMatrix::<f64>::zeros(m, columns));
-    let max_radius = spheres.iter().map(|s| s.radius).fold(0.0f64, f64::max);
-    let active: Vec<(usize, f64)> = basis
-        .orbitals
-        .iter()
-        .enumerate()
-        .filter_map(|(i, orbital)| {
-            let r_cut = match &orbital.radial {
-                mandacaru_basis::Radial::Tabulated(table) => {
-                    *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                }
-                _ => f64::INFINITY,
-            };
-            (distance(center, orbital.center) <= max_radius + r_cut).then_some((
-                i,
-                if r_cut.is_finite() {
-                    r_cut * r_cut
-                } else {
-                    f64::INFINITY
-                },
-            ))
-        })
-        .collect();
-    let mut memo = RadialMemo::default();
-    projection_points(spheres, columns, |offset, target| {
-        let point: [f64; 3] = std::array::from_fn(|i| center[i] + offset[i]);
+    let _memory = ctx.reserve(product(&[m, columns, size_of::<R>(), 3])?)?;
+    let mut out = [(); 3].map(|_| DMatrix::<R>::zeros(m, columns));
+    let center = center.map(R::constant);
+    let max_radius = R::constant(spheres.iter().map(|s| s.radius).fold(0.0f64, f64::max));
+    let active = active_orbitals_in(basis, center, max_radius);
+    let mut memo = RadialMemo::<R>::default();
+    projection_points(spheres, columns, |offset: [R; 3], target: &[R]| {
+        let point: [R; 3] = std::array::from_fn(|i| center[i] + offset[i]);
         for &(i, support2) in &active {
             let orbital = &basis.orbitals[i];
-            let r2 = (0..3)
-                .map(|k| (point[k] - orbital.center[k]).powi(2))
-                .sum::<f64>();
-            if r2 > support2 {
+            if squared_from(point, orbital) > support2 {
                 continue;
             }
-            let gradient = orbital.gradient_with(point, &mut memo);
+            let gradient = orbital.gradient_with_in(point, &mut memo);
             for (b, &t) in target.iter().enumerate() {
-                if t != 0. {
+                if t != R::ZERO {
                     for axis in 0..3 {
                         out[axis][(i, b)] += gradient[axis] * t;
                     }
@@ -280,7 +364,7 @@ fn project_sphere_gradients(
         }
         Ok(())
     })?;
-    Ok(out)
+    Ok(out.map(|matrix| matrix.map(|v| v.report())))
 }
 
 /// The spin-orbit projectors of one atom as spheres, with their labels in column order
@@ -335,7 +419,6 @@ struct GlobalMultipole {
     atom: usize,
     l: usize,
     m: i32,
-    q: DMatrix<f64>,
 }
 /// Atom-independent PAW tables and one-center contractions owned by a
 /// calculator. Geometry-dependent projections and Coulomb terms are rebuilt
@@ -348,7 +431,7 @@ pub struct Setup {
     /// The spheres' exact Hartree and xc of every species ([`crate::sphere_terms`]).
     sphere_species: Vec<Arc<crate::sphere_terms::SphereSpecies>>,
     /// The species-level terms of a screened hybrid, built once per screening and fraction.
-    screened: std::sync::Mutex<Vec<((f64, f64), Arc<Vec<ScreenedAtom>>)>>,
+    screened: std::sync::Mutex<Vec<((f64, f64, bool), Arc<Vec<ScreenedAtom>>)>>,
     hubbard: Option<mandacaru_models::hubbard_request::Request>,
     /// The basis functions that belong to a diffuse shell (flagged `"diffuse"` in the input).
     diffuse: Vec<usize>,
@@ -500,14 +583,14 @@ impl Setup {
                 continue;
             }
             let (spheres, own) = spin_orbit_spheres(species, atom);
-            values.push(project_spheres(
+            values.push(project_spheres::<R>(
                 ctx,
                 &basis,
                 &spheres,
                 own.len(),
                 positions[atom],
             )?);
-            slopes.push(project_sphere_gradients(
+            slopes.push(project_sphere_gradients::<R>(
                 ctx,
                 &basis,
                 &spheres,
@@ -616,7 +699,7 @@ impl Setup {
                 continue;
             }
             let (spheres, own) = spin_orbit_spheres(species, atom);
-            blocks.push(project_spheres(
+            blocks.push(project_spheres::<R>(
                 ctx,
                 &basis,
                 &spheres,
@@ -669,13 +752,9 @@ pub fn build(
     arrays: Arrays,
     kinetic: &str,
     tolerance: f64,
-    precision: Precision,
 ) -> Result<MolecularIntegrals> {
-    let (setup, geometry) = match precision {
-        Precision::Float32 => parse_setup::<f32>(ctx, geometry, &grid, metadata, arrays)?,
-        Precision::Float64 => parse_setup::<f64>(ctx, geometry, &grid, metadata, arrays)?,
-    };
-    setup.at_geometry(ctx, geometry, grid, kinetic, tolerance, precision)
+    let (setup, geometry) = parse_setup::<f64>(ctx, geometry, &grid, metadata, arrays)?;
+    setup.at_geometry(ctx, geometry, grid, kinetic, tolerance)
 }
 /// [`build`] in float32 arithmetic: the integrals of the generic scalar `f32`, whose orbital
 /// samples, one-body matrices and Cholesky factors are float32, and the reference atom's one-center
@@ -722,12 +801,6 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
         Some("dual") => false,
         _ => return Err(invalid("PAW projector basis must be raw or dual")),
     };
-    // A molecule for spinor Kohn-Sham keeps its datasets' spin-orbit terms; every other one refuses
-    // them (`Species::from_dataset`).
-    let allow_spin_orbit = metadata
-        .get("spin_orbit")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let ion_width = match metadata.get("ion_width") {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => match v.as_f64() {
@@ -735,7 +808,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
             _ => {
                 return Err(invalid(format!(
                     "the 'ion_width' metadata must be a positive number of Bohr, got {v}"
-                )))
+                )));
             }
         },
     };
@@ -747,7 +820,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
         Some(other) => {
             return Err(invalid(format!(
                 "the 'hubbard' metadata must be the JSON text of the hubbard_u mapping, got {other}"
-            )))
+            )));
         }
     };
     // The calculation's functional, which a meta-GGA the datasets were not generated with (r2SCAN
@@ -762,7 +835,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
             if let Some(file) = s.get("file").and_then(|f| f.as_str()) {
                 let ds = mandacaru_paw::record::PawDataset::read(ctx, std::path::Path::new(file))?;
                 let species =
-                    Species::from_dataset_in::<R>(ctx, &ds, raw, allow_spin_orbit, functional)?;
+                    Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
                 let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
                 Ok((species, Some(xc)))
             } else if let Some(text) = s.get("record").and_then(|t| t.as_str()) {
@@ -786,7 +859,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
                     .collect();
                 let ds = mandacaru_paw::record::PawDataset::from_parts(ctx, text, columns)?;
                 let species =
-                    Species::from_dataset_in::<R>(ctx, &ds, raw, allow_spin_orbit, functional)?;
+                    Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
                 let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
                 Ok((species, Some(xc)))
             } else {
@@ -799,7 +872,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
                     ));
                 }
                 Ok((
-                    Species::parse_with_options(ctx, s, &mut arrays, raw, false)?,
+                    Species::parse_with_options_in::<R>(ctx, s, &mut arrays, raw)?,
                     None,
                 ))
             }
@@ -851,7 +924,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
             if r.as_slice().first().is_none_or(|r| *r < 0.) {
                 return Err(invalid("basis radii must be nonnegative"));
             }
-            let radial = Arc::new(Cubic::new(ctx, r, values)?);
+            let radial = Arc::new(Cubic::new_in::<R>(ctx, r, values)?);
             cache.insert(key, radial.clone());
             radial
         };
@@ -907,10 +980,9 @@ impl Setup {
         grid: SpatialGrid,
         kinetic: &str,
         tolerance: f64,
-        precision: Precision,
     ) -> Result<MolecularIntegrals> {
         let (geometry, grid, basis, samples, corrections) =
-            self.corrections_at(ctx, geometry, grid, precision)?;
+            self.corrections_at::<f64>(ctx, geometry, grid)?;
         let mut integrals = MolecularIntegrals::from_basis(
             ctx,
             geometry,
@@ -934,7 +1006,7 @@ impl Setup {
         tolerance: f64,
     ) -> Result<MolecularIntegrals<f32>> {
         let (geometry, grid, basis, samples, corrections) =
-            self.corrections_at(ctx, geometry, grid, Precision::Float32)?;
+            self.corrections_at::<f32>(ctx, geometry, grid)?;
         let mut integrals = MolecularIntegrals::<f32>::build_with(
             ctx,
             (geometry, grid, basis),
@@ -945,14 +1017,13 @@ impl Setup {
         integrals.paw_setup = Some(self.clone());
         Ok(integrals)
     }
-    /// The basis at the geometry, its orbital samples on the grid in `precision`, and the
+    /// The basis at the geometry, its orbital samples on the grid in the scalar `R`, and the
     /// one-center corrections of the setup: what both assemblies of the integrals take.
-    fn corrections_at(
+    fn corrections_at<R: Real + Erfc + Sample>(
         self: &Arc<Self>,
         ctx: &Context,
         geometry: Geometry,
         grid: SpatialGrid,
-        precision: Precision,
     ) -> Result<(
         Geometry,
         SpatialGrid,
@@ -988,21 +1059,36 @@ impl Setup {
                     let sp = &species[s];
                     let st = &species_terms[s];
                     let pos = geom_ref.positions()[a];
-                    move || projection(ctx, basis_ref, sp, st, pos)
+                    move || projection::<R>(ctx, basis_ref, sp, st, pos)
                 }))
                 .into_iter()
                 .collect::<Result<Vec<_>>>()
             })?
         };
+        // Everything below is formed in the scalar `R` of the calculation. The geometry (atom
+        // positions, grid points) is float64 input rounded once as it enters; the setup's
+        // matrices (one-center terms, tables) are the stored numbers rounded once where they
+        // are read; every product and sum is `R`'s; the matrices the integrals keep are stored
+        // widened.
+        let lift = |matrix: &DMatrix<f64>| matrix.map(R::constant);
+        let widen = |matrix: &DMatrix<R>| matrix.map(|v| v.report());
+        let pos: Vec<[R; 3]> = geometry
+            .positions()
+            .iter()
+            .map(|p| p.map(R::constant))
+            .collect();
+        let c_r: Vec<DMatrix<R>> = c.iter().map(&lift).collect();
         let mut multipoles = Vec::new();
+        let mut q_r: Vec<DMatrix<R>> = Vec::new();
         for (a, &s) in atoms.iter().enumerate() {
             for ch in &species_terms[s].multipoles {
+                let q = &c_r[a] * lift(&ch.block) * c_r[a].transpose();
                 multipoles.push(GlobalMultipole {
                     atom: a,
                     l: ch.l,
                     m: ch.m,
-                    q: &c[a] * &ch.block * c[a].transpose(),
                 });
+                q_r.push(q);
             }
         }
         let nch = multipoles.len();
@@ -1025,28 +1111,28 @@ impl Setup {
                 .checked_add(product(&[nch, nch, 8, 12])?)
                 .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
-        let mut overlap = DMatrix::zeros(m, m);
-        let mut v = DMatrix::zeros(m, m);
-        let mut ks_difference = DMatrix::zeros(m, m);
+        let mut overlap = DMatrix::<R>::zeros(m, m);
+        let mut v = DMatrix::<R>::zeros(m, m);
+        let mut ks_difference = DMatrix::<R>::zeros(m, m);
         // The one-center leaves `C_a K C_a^T` stay a frame per atom and a core per leaf.
         let frames: Vec<Arc<DMatrix<f64>>> = c.iter().map(|c| Arc::new(c.clone())).collect();
         let mut leaves: Vec<(f64, Leaf)> = Vec::new();
         for (a, &s) in atoms.iter().enumerate() {
             let terms = &species_terms[s];
-            overlap += &c[a] * &terms.overlap * c[a].transpose();
-            v += &c[a] * &terms.coupling * c[a].transpose();
-            ks_difference += &c[a] * &terms.ks_difference * c[a].transpose();
+            overlap += &c_r[a] * lift(&terms.overlap) * c_r[a].transpose();
+            v += &c_r[a] * lift(&terms.coupling) * c_r[a].transpose();
+            ks_difference += &c_r[a] * lift(&terms.ks_difference) * c_r[a].transpose();
             for (factor, &weight) in terms.factors.iter().zip(&terms.weights) {
                 leaves.push((weight, Leaf::centered(frames[a].clone(), factor.clone())?));
             }
         }
-        let sigma = self.ion_width(&grid);
+        let sigma = R::constant(self.ion_width(&grid));
         let mut external = ctx.allocate::<f64>(g)?;
         let workers = ctx.width().max(1).min(g.max(1));
         let chunk = g.div_ceil(workers).max(1);
         let ext_slice = external.as_mut_slice();
         let grid_ref = &grid;
-        let geom_ref = &geometry;
+        let pos_ref = &pos;
         let species_ref = species;
         let atoms_ref = atoms;
         ctx.run(|| {
@@ -1056,17 +1142,18 @@ impl Setup {
                     scope.spawn(move || {
                         for (i, val) in part.iter_mut().enumerate() {
                             let k = start + i;
+                            let point = grid_ref.point(k).map(R::constant);
                             *val = atoms_ref
                                 .iter()
                                 .enumerate()
-                                .map(|(a, &s)| {
-                                    long_range(
-                                        species_ref[s].charge,
+                                .fold(-R::ZERO, |sum, (a, &s)| {
+                                    sum + long_range_in(
+                                        R::constant(species_ref[s].charge),
                                         sigma,
-                                        distance(grid_ref.point(k), geom_ref.positions()[a]),
+                                        distance(point, pos_ref[a]),
                                     )
                                 })
-                                .sum();
+                                .report();
                         }
                     });
                 }
@@ -1075,63 +1162,35 @@ impl Setup {
         // One accumulator per radial piece of each atom's sphere, the partial matrices added in
         // piece order, atom after atom ([`sphere_pieces`]): every route forms and adds the same
         // partials, so the matrix does not depend on the thread count.
-        let active_of = |a: usize, radius: f64| -> Vec<(usize, f64)> {
-            let pos = geometry.positions()[a];
-            basis
-                .orbitals
-                .iter()
-                .enumerate()
-                .filter_map(|(i, orbital)| {
-                    let r_cut = match &orbital.radial {
-                        mandacaru_basis::Radial::Tabulated(table) => {
-                            *table.knots.as_slice().last().unwrap_or(&f64::INFINITY)
-                        }
-                        _ => f64::INFINITY,
-                    };
-                    let d = distance(pos, orbital.center);
-                    if d <= radius + r_cut {
-                        Some((
-                            i,
-                            if r_cut.is_finite() {
-                                r_cut * r_cut
-                            } else {
-                                f64::INFINITY
-                            },
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+        let active_of = |a: usize, radius: f64| -> Vec<(usize, R)> {
+            active_orbitals_in(&basis, pos[a], R::constant(radius))
         };
-        let local_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<f64>> {
+        let local_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
             let sp = &species[atoms[a]];
-            let pos = geometry.positions()[a];
-            let active_orbitals = active_of(a, local_sphere(sp, sigma).0);
-            let mut phi = vec![0.; m];
-            let mut weighted = vec![0.; m];
-            let mut local = PointAccumulator::new(ctx, m, m)?;
-            let mut memo = RadialMemo::default();
+            let at = pos[a];
+            let active_orbitals = active_of(a, local_sphere(sp, self.ion_width(&grid)).0);
+            let mut phi = vec![R::ZERO; m];
+            let mut weighted = vec![R::ZERO; m];
+            let mut local = PointAccumulator::<R>::new(ctx, m, m)?;
+            let mut memo = RadialMemo::<R>::default();
+            let charge = R::constant(sp.charge);
             // `g(r)` is radial: formed once per radius, not once per direction.
-            let mut radial = (f64::NAN, 0.);
-            nodes.visit(piece, |offset, r, weight| {
+            let mut radial = (R::constant(f64::NAN), R::ZERO);
+            nodes.visit_in(piece, |offset: [R; 3], r: R, weight: R| {
                 if r != radial.0 {
-                    radial = (r, sp.local(r) - long_range(sp.charge, sigma, r));
+                    radial = (r, sp.local_in(r) - long_range_in(charge, sigma, r));
                 }
                 let g_r = radial.1;
-                if g_r.abs() < 1e-15 {
+                if g_r.mag() < R::constant(1e-15) {
                     return Ok(());
                 }
                 let weight = weight * g_r;
-                let point = std::array::from_fn(|i| pos[i] + offset[i]);
-                phi.fill(0.);
+                let point: [R; 3] = std::array::from_fn(|i| at[i] + offset[i]);
+                phi.fill(R::ZERO);
                 for &(i, support2) in &active_orbitals {
                     let orbital = &basis.orbitals[i];
-                    let r2 = (point[0] - orbital.center[0]).powi(2)
-                        + (point[1] - orbital.center[1]).powi(2)
-                        + (point[2] - orbital.center[2]).powi(2);
-                    if r2 <= support2 {
-                        phi[i] = orbital.evaluate_with(point, &mut memo);
+                    if squared_from(point, orbital) <= support2 {
+                        phi[i] = orbital.evaluate_with_in(point, &mut memo);
                     }
                 }
                 for &(i, _) in &active_orbitals {
@@ -1142,23 +1201,23 @@ impl Setup {
             // The window of [`sphere_pieces`] reserves the result: it carries none of its own.
             Ok(local.finish()?.into_parts().0)
         };
-        let mut values = ctx.allocate::<f64>(m * m)?;
+        let mut values = ctx.allocate::<R>(m * m)?;
         sphere_pieces(
             ctx,
             "PAW sphere pieces",
             atoms.len(),
             LOCAL,
             PieceBytes {
-                // A piece's `PointAccumulator`: two tiles of 2048 points and the matrix.
-                running: product(&[m, 2 * 2048 + m, 8])?,
+                // A piece's `PointAccumulator`: its tiles and the matrix.
+                running: PointAccumulator::<R>::bytes(m, m)?,
                 // Its result is that matrix.
-                held: product(&[m, m, 8])?,
+                held: product(&[m, m, size_of::<R>()])?,
             },
-            |a| local_sphere(&species[atoms[a]], sigma),
+            |a| local_sphere(&species[atoms[a]], self.ion_width(&grid)),
             local_piece,
             |_, partial| {
                 for (tot, val) in values.as_mut_slice().iter_mut().zip(&partial) {
-                    *tot += val;
+                    *tot += *val;
                 }
                 Ok(())
             },
@@ -1168,15 +1227,18 @@ impl Setup {
         // The stack is built once, in the calculation's precision, and handed
         // to the integrals below; the projector and its field scratch end with
         // this block.
-        let samples = basis.sample(ctx, &grid, precision)?;
+        let samples = basis.sample(ctx, &grid, <R as Real>::PRECISION)?;
         // Cross-term `ws[a] = int phi_i phi_j V_a(r - R_A) dr`: evaluated on the spatial grid
         // rather than atom-centered quadratures because `phi_i phi_j` spans two-center products
         // against long-range multipole potentials `V_a` (`~1/r^(L+1)`). It carries ~1-2% (H2) to
         // ~15-26% (O2, H2O, CO) of the fixed-grid egg-box ripple, converges monotonically with grid
         // spacing, and is differentiated consistently in `compensation_center` + `compensation_basis`
         // (`crates/mandacaru-core/tests/paw_audit.rs`).
-        let mut ws = vec![DMatrix::zeros(m, m); nch];
-        mandacaru_math::with_rows!(samples.rows(), |stored| {
+        let mut ws = vec![DMatrix::<R>::zeros(m, m); nch];
+        {
+            let stored = R::view(&samples).ok_or_else(|| {
+                invalid("the orbital samples are not in the precision of the setup")
+            })?;
             let mut projector = if m >= 16 {
                 Some(mandacaru_math::projection::RealProjector::new(
                     ctx, stored, m, g,
@@ -1188,10 +1250,11 @@ impl Setup {
             let mut field = field_like(ctx, stored, g)?;
             let workers = ctx.width().max(1).min(g.max(1));
             let chunk = g.div_ceil(workers).max(1);
+            let dv = R::constant(grid.index.dv());
             for (a, ch) in multipoles.iter().enumerate() {
                 let sp = &species[atoms[ch.atom]];
-                let ch_atom_pos = geometry.positions()[ch.atom];
-                let dv = grid.index.dv();
+                let ch_atom_pos = pos[ch.atom];
+                let radius = R::constant(sp.compensation_radius);
                 let field_slice = field.as_mut_slice();
                 let grid_ref = &grid;
                 ctx.run(|| {
@@ -1201,17 +1264,15 @@ impl Setup {
                             scope.spawn(move || {
                                 for (i, val) in part.iter_mut().enumerate() {
                                     let k = start + i;
-                                    let offset = std::array::from_fn(|dim| {
-                                        grid_ref.point(k)[dim] - ch_atom_pos[dim]
-                                    });
-                                    *val = Sample::narrow(
-                                        shape_potential_at(
-                                            distance(offset, [0.; 3]),
-                                            sp.compensation_radius,
-                                            ch.l,
-                                        ) * harmonic(ch.l, ch.m, offset)
-                                            * dv,
-                                    );
+                                    let point = grid_ref.point(k).map(R::constant);
+                                    let offset: [R; 3] =
+                                        std::array::from_fn(|dim| point[dim] - ch_atom_pos[dim]);
+                                    *val = shape_potential_at_in(
+                                        distance(offset, [R::ZERO; 3]),
+                                        radius,
+                                        ch.l,
+                                    ) * harmonic(ch.l, ch.m, offset)
+                                        * dv;
                                 }
                             });
                         }
@@ -1223,52 +1284,50 @@ impl Setup {
                         .iter_mut()
                         .zip(projector.project(field.as_slice())?)
                     {
-                        *to = from.widen();
+                        *to = *from;
                     }
                 } else {
                     for i in 0..m {
                         for j in 0..m {
                             for k in 0..g {
-                                ws[a][(i, j)] += field_slice[k].widen()
-                                    * stored[i * g + k].widen()
-                                    * stored[j * g + k].widen();
+                                ws[a][(i, j)] +=
+                                    field_slice[k] * stored[i * g + k] * stored[j * g + k];
                             }
                         }
                     }
                 }
             }
-        });
-        let mut total_ionic = vec![0.; nch];
+        }
+        let mut total_ionic = vec![R::ZERO; nch];
         // As for the local matrix: one accumulator per atom, the partials added in atom order.
-        let electrostatic_of = |b: usize| -> Result<(mandacaru_math::Buffer<f64>, Vec<f64>)> {
+        let electrostatic_of = |b: usize| -> Result<(mandacaru_math::Buffer<R>, Vec<R>)> {
             let sp = &species[atoms[b]];
-            let pos = geometry.positions()[b];
-            let mut electrostatic = PointAccumulator::new(ctx, nch, nch)?;
-            let mut potentials = vec![0.; nch];
-            let mut densities = vec![0.; nch];
-            let mut ionic = vec![0.; nch];
+            let at = pos[b];
+            let radius = R::constant(sp.compensation_radius);
+            let mut electrostatic = PointAccumulator::<R>::new(ctx, nch, nch)?;
+            let mut potentials = vec![R::ZERO; nch];
+            let mut densities = vec![R::ZERO; nch];
+            let mut ionic = vec![Series::<R>::new(); nch];
             sphere(
                 sp.compensation_radius,
                 0.,
                 ELECTROSTATIC[0],
                 ELECTROSTATIC[1],
                 ELECTROSTATIC[2],
-                |offset, r, weight| {
-                    let point: [f64; 3] = std::array::from_fn(|i| pos[i] + offset[i]);
+                |offset: [R; 3], r: R, weight: R| {
+                    let point: [R; 3] = std::array::from_fn(|i| at[i] + offset[i]);
                     for (i, ci) in multipoles.iter().enumerate() {
-                        let delta =
-                            std::array::from_fn(|k| point[k] - geometry.positions()[ci.atom][k]);
-                        potentials[i] = shape_potential_at(
-                            distance(delta, [0.; 3]),
-                            species[atoms[ci.atom]].compensation_radius,
+                        let delta: [R; 3] = std::array::from_fn(|k| point[k] - pos[ci.atom][k]);
+                        potentials[i] = shape_potential_at_in(
+                            distance(delta, [R::ZERO; 3]),
+                            R::constant(species[atoms[ci.atom]].compensation_radius),
                             ci.l,
                         ) * harmonic(ci.l, ci.m, delta);
                     }
-                    densities.fill(0.);
+                    densities.fill(R::ZERO);
                     for (j, cj) in multipoles.iter().enumerate().filter(|(_, ch)| ch.atom == b) {
-                        densities[j] = shape_at(r, sp.compensation_radius, cj.l)
-                            * harmonic(cj.l, cj.m, offset)
-                            * weight;
+                        densities[j] =
+                            shape_at(r, radius, cj.l) * harmonic(cj.l, cj.m, offset) * weight;
                     }
                     electrostatic.push(&potentials, &densities)
                 },
@@ -1279,26 +1338,32 @@ impl Setup {
                 IONIC[0],
                 IONIC[1],
                 IONIC[2],
-                |offset, r, weight| {
-                    let point = std::array::from_fn(|i| pos[i] + offset[i]);
-                    let value: f64 = atoms
+                |offset: [R; 3], r: R, weight: R| {
+                    let point: [R; 3] = std::array::from_fn(|i| at[i] + offset[i]);
+                    let value: R = atoms
                         .iter()
                         .enumerate()
                         .filter(|(a, _)| *a != b)
-                        .map(|(a, &s)| species[s].local(distance(point, geometry.positions()[a])))
-                        .sum();
+                        .fold(-R::ZERO, |sum, (a, &s)| {
+                            sum + species[s].local_in(distance(point, pos[a]))
+                        });
                     for (i, ch) in multipoles.iter().enumerate().filter(|(_, ch)| ch.atom == b) {
-                        ionic[i] += weight
-                            * value
-                            * shape_at(r, sp.compensation_radius, ch.l)
-                            * harmonic(ch.l, ch.m, offset);
+                        ionic[i].add(
+                            weight
+                                * value
+                                * shape_at(r, radius, ch.l)
+                                * harmonic(ch.l, ch.m, offset),
+                        );
                     }
                     Ok(())
                 },
             )?;
-            Ok((electrostatic.finish()?, ionic))
+            Ok((
+                electrostatic.finish()?,
+                ionic.iter().map(|series| series.value()).collect(),
+            ))
         };
-        let partials: Vec<Result<(mandacaru_math::Buffer<f64>, Vec<f64>)>> = {
+        let partials: Vec<Result<(mandacaru_math::Buffer<R>, Vec<R>)>> = {
             let electrostatic_of = &electrostatic_of;
             ctx.run(|| {
                 mandacaru_kernels::runtime::run_tasks(
@@ -1306,39 +1371,22 @@ impl Setup {
                 )
             })
         };
-        let mut u = DMatrix::zeros(nch, nch);
-        let mut ionic = vec![0.; nch];
+        let mut u = DMatrix::<R>::zeros(nch, nch);
+        let mut ionic = vec![R::ZERO; nch];
         for partial in partials {
             let (values, ion) = partial?;
             u += DMatrix::from_column_slice(nch, nch, values.as_slice());
             for (tot, val) in ionic.iter_mut().zip(&ion) {
-                *tot += val;
+                *tot += *val;
             }
         }
-        for (i, (ch, &value)) in multipoles.iter().zip(&ionic).enumerate() {
-            v += &ch.q * value;
+        for (i, &value) in ionic.iter().enumerate() {
+            v += &q_r[i] * value;
             total_ionic[i] += value;
         }
         if nch > 0 {
-            let coupled = DMatrix::from_fn(2 * nch, 2 * nch, |a, b| {
-                if a < nch && b < nch {
-                    0.5 * (u[(a, b)] + u[(b, a)])
-                } else if a.abs_diff(b) == nch {
-                    1.
-                } else {
-                    0.
-                }
-            });
-            let (values, vectors) = real_eigen(coupled)?;
-            for (k, weight) in values.into_iter().enumerate() {
-                if weight == 0. {
-                    continue;
-                }
-                let mut factor = DMatrix::zeros(m, m);
-                for a in 0..nch {
-                    factor += &multipoles[a].q * vectors[(a, k)] + &ws[a] * vectors[(a + nch, k)];
-                }
-                leaves.push((weight, Leaf::dense(factor)));
+            for (weight, factor) in coupled_leaves(&u, &q_r, &ws, m)? {
+                leaves.push((weight.report(), Leaf::dense(widen(&factor))));
             }
         }
         let pairs = PairCorrection::new(leaves, memory)?;
@@ -1363,156 +1411,20 @@ impl Setup {
         let corrections = MolecularCorrections {
             spheres: Some(spheres),
             dft: Some(PawKohnSham {
-                one: ks_difference,
+                one: widen(&ks_difference),
                 // The dense leaves of `pairs`, the same matrices: held once.
                 pairs: pairs.dense_part(ctx.reserve(0)?),
-                core: {
-                    let mut core = ctx.allocate::<f64>(g)?;
-                    let shape = grid.index.shape();
-                    let [_, ny, nz] = shape;
-                    let inv_step = grid
-                        .step
-                        .try_inverse()
-                        .unwrap_or(nalgebra::Matrix3::identity());
-                    let row_norms = [
-                        (inv_step[(0, 0)].powi(2)
-                            + inv_step[(0, 1)].powi(2)
-                            + inv_step[(0, 2)].powi(2))
-                        .sqrt(),
-                        (inv_step[(1, 0)].powi(2)
-                            + inv_step[(1, 1)].powi(2)
-                            + inv_step[(1, 2)].powi(2))
-                        .sqrt(),
-                        (inv_step[(2, 0)].powi(2)
-                            + inv_step[(2, 1)].powi(2)
-                            + inv_step[(2, 2)].powi(2))
-                        .sqrt(),
-                    ];
-                    for (a, &s) in atoms.iter().enumerate() {
-                        let radial = &species[s].xc_core;
-                        let r_cut = *radial.knots.as_slice().last().unwrap_or(&0.0);
-                        if r_cut <= 0. {
-                            continue;
-                        }
-                        let center = geometry.positions()[a];
-                        let c_center = inv_step
-                            * (nalgebra::Vector3::from(center)
-                                - nalgebra::Vector3::from(grid.origin));
-                        let mut min_idx = [0; 3];
-                        let mut max_idx = [0; 3];
-                        let mut inside = true;
-                        for d in 0..3 {
-                            let delta = r_cut * row_norms[d];
-                            let mn = ((c_center[d] - delta).floor() as isize).max(0) as usize;
-                            let mx = (c_center[d] + delta).ceil() as isize;
-                            if mx < 0 {
-                                inside = false;
-                                break;
-                            }
-                            let mx = (mx as usize).min(shape[d] - 1);
-                            if mn > mx {
-                                inside = false;
-                                break;
-                            }
-                            min_idx[d] = mn;
-                            max_idx[d] = mx;
-                        }
-                        if !inside {
-                            continue;
-                        }
-                        for ix in min_idx[0]..=max_idx[0] {
-                            for iy in min_idx[1]..=max_idx[1] {
-                                let base = (ix * ny + iy) * nz;
-                                for iz in min_idx[2]..=max_idx[2] {
-                                    let k = base + iz;
-                                    let r = distance(grid.point(k), center);
-                                    if r <= r_cut {
-                                        core.as_mut_slice()[k] +=
-                                            radial.value_slope_regular(r, 0).0.max(0.);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    core
-                },
-                core_tau: {
-                    let mut tau = ctx.allocate::<f64>(g)?;
-                    let shape = grid.index.shape();
-                    let [_, ny, nz] = shape;
-                    let inv_step = grid
-                        .step
-                        .try_inverse()
-                        .unwrap_or(nalgebra::Matrix3::identity());
-                    let row_norms = [
-                        (inv_step[(0, 0)].powi(2)
-                            + inv_step[(0, 1)].powi(2)
-                            + inv_step[(0, 2)].powi(2))
-                        .sqrt(),
-                        (inv_step[(1, 0)].powi(2)
-                            + inv_step[(1, 1)].powi(2)
-                            + inv_step[(1, 2)].powi(2))
-                        .sqrt(),
-                        (inv_step[(2, 0)].powi(2)
-                            + inv_step[(2, 1)].powi(2)
-                            + inv_step[(2, 2)].powi(2))
-                        .sqrt(),
-                    ];
-                    for (a, &s) in atoms.iter().enumerate() {
-                        let radial = &species[s].xc_core_tau;
-                        let r_cut = *radial.knots.as_slice().last().unwrap_or(&0.0);
-                        if r_cut <= 0. {
-                            continue;
-                        }
-                        let center = geometry.positions()[a];
-                        let c_center = inv_step
-                            * (nalgebra::Vector3::from(center)
-                                - nalgebra::Vector3::from(grid.origin));
-                        let mut min_idx = [0; 3];
-                        let mut max_idx = [0; 3];
-                        let mut inside = true;
-                        for d in 0..3 {
-                            let delta = r_cut * row_norms[d];
-                            let mn = ((c_center[d] - delta).floor() as isize).max(0) as usize;
-                            let mx = (c_center[d] + delta).ceil() as isize;
-                            if mx < 0 {
-                                inside = false;
-                                break;
-                            }
-                            let mx = (mx as usize).min(shape[d] - 1);
-                            if mn > mx {
-                                inside = false;
-                                break;
-                            }
-                            min_idx[d] = mn;
-                            max_idx[d] = mx;
-                        }
-                        if !inside {
-                            continue;
-                        }
-                        for ix in min_idx[0]..=max_idx[0] {
-                            for iy in min_idx[1]..=max_idx[1] {
-                                let base = (ix * ny + iy) * nz;
-                                for iz in min_idx[2]..=max_idx[2] {
-                                    let k = base + iz;
-                                    let r = distance(grid.point(k), center);
-                                    if r <= r_cut {
-                                        tau.as_mut_slice()[k] +=
-                                            radial.value_slope_regular(r, 0).0.max(0.);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    tau
-                },
+                core: place_cores::<R>(ctx, &grid, &geometry, atoms, |s| &species[s].xc_core)?,
+                core_tau: place_cores::<R>(ctx, &grid, &geometry, atoms, |s| {
+                    &species[s].xc_core_tau
+                })?,
                 constant: atoms.iter().map(|&s| species[s].dft_constant).sum(),
                 relativistic_exchange: species.iter().any(|s| s.relativistic_exchange),
                 memory: ctx.reserve(product(&[m, m, 8])?)?,
             }),
             external,
-            overlap,
-            potential: v,
+            overlap: widen(&overlap),
+            potential: widen(&v),
             pairs: Arc::new(pairs),
             charges,
             electrons: count.round() as usize,
@@ -1520,9 +1432,77 @@ impl Setup {
             hybrid_core_supported: species.iter().all(|s| s.hybrid_core_supported),
             hubbard,
             projections: Some(c),
-            electrostatic: Some(u),
-            ionic: Some(total_ionic),
+            electrostatic: Some(widen(&u)),
+            ionic: Some(total_ionic.iter().map(|v| v.report()).collect()),
         };
         Ok((geometry, grid, basis, samples, corrections))
     }
+}
+
+/// The dense leaves `(w_k, L_k)` of the quadratic form `sum_ab U_ab Q_a (x) Q_b + sum_a (Q_a (x) W_a
+/// + W_a (x) Q_a)` of the compensation channels: `Q` are the projections `q`, `W` the wave
+/// projections `ws`, `U` the (symmetrized) electrostatic matrix.
+///
+/// At float64 the form is factored through the eigenproblem of `[[U, 1], [1, 0]]`, which is the
+/// factorization the float64 results are recorded against. At float32 that eigenproblem loses
+/// the small negative eigenvalues (`-1/U`) to the rounding of the large ones (its leaves are a
+/// cancellation of terms 16 times the sum): the same form is written as `x (x) y + y (x) x` with
+/// `x_a = Q_a` and `y_a = W_a + (1/2) sum_b U_ab Q_b` (the congruence `[[1, 0], [U/2, 1]]` of
+/// `[[0, 1], [1, 0]]`), whose leaves are `(x_a +- y_a) / sqrt 2` with the weights `+-1`, with no
+/// eigensolver; `x` and `y` are balanced by an exact power of two per channel so the two leaves
+/// do not cancel.
+fn coupled_leaves<R: Real>(
+    u: &DMatrix<R>,
+    q: &[DMatrix<R>],
+    ws: &[DMatrix<R>],
+    m: usize,
+) -> Result<Vec<(R, DMatrix<R>)>> {
+    let nch = q.len();
+    let half = R::constant(0.5);
+    if <R as Real>::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        let coupled = DMatrix::from_fn(2 * nch, 2 * nch, |a, b| {
+            if a < nch && b < nch {
+                half * (u[(a, b)] + u[(b, a)])
+            } else if a.abs_diff(b) == nch {
+                R::ONE
+            } else {
+                R::ZERO
+            }
+        });
+        let (values, vectors) = real_eigen(coupled)?;
+        let mut leaves = Vec::with_capacity(2 * nch);
+        for (k, weight) in values.into_iter().enumerate() {
+            if weight == R::ZERO {
+                continue;
+            }
+            let mut factor = DMatrix::<R>::zeros(m, m);
+            for a in 0..nch {
+                factor += &q[a] * vectors[(a, k)] + &ws[a] * vectors[(a + nch, k)];
+            }
+            leaves.push((weight, factor));
+        }
+        return Ok(leaves);
+    }
+    let norm = |matrix: &DMatrix<R>| matrix.iter().fold(R::ZERO, |sum, &v| sum + v * v).root();
+    let mut leaves = Vec::with_capacity(2 * nch);
+    for a in 0..nch {
+        let mut y = ws[a].clone();
+        for b in 0..nch {
+            y += &q[b] * (half * (half * (u[(a, b)] + u[(b, a)])));
+        }
+        let (nx, ny) = (norm(&q[a]), norm(&y));
+        let scale = if nx > R::ZERO && ny > R::ZERO {
+            // The power of two nearest to sqrt(|y| / |x|).
+            let exponent = ((ny / nx).report().log2() * 0.5).round().clamp(-30., 30.);
+            R::constant(exponent.exp2())
+        } else {
+            R::ONE
+        };
+        let x = &q[a] * scale;
+        let y = y / scale;
+        let root = R::constant(std::f64::consts::FRAC_1_SQRT_2);
+        leaves.push((R::ONE, (&x + &y) * root));
+        leaves.push((-R::ONE, (&x - &y) * root));
+    }
+    Ok(leaves)
 }

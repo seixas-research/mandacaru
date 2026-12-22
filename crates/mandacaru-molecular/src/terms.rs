@@ -18,7 +18,7 @@ use crate::hubbard::{MolecularHubbard, MolecularHubbardReport};
 use crate::real::MolecularReal;
 use crate::{scf, MolecularIntegrals};
 use mandacaru_math::fft::Poisson;
-use mandacaru_math::storage::{Precision, RealSamples, SampleBlocks};
+use mandacaru_math::storage::{RealSamples, SampleBlocks};
 use mandacaru_math::{product, Buffer, Context, Result, C64};
 use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices, MatrixSlot, System};
 use mandacaru_models::xc;
@@ -29,45 +29,9 @@ use std::marker::PhantomData;
 
 type Matrix<R = f64> = DMatrix<Complex<R>>;
 
-/// A float64 grid field as a float32 one.
-fn narrowed(ctx: &Context, values: &[f64]) -> Result<Buffer<f32>> {
-    let mut out = ctx.allocate::<f32>(values.len())?;
-    for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
-        *target = *source as f32;
-    }
-    Ok(out)
-}
-
-/// A float32 grid field as the float64 one.
-fn widened(ctx: &Context, values: &[f32]) -> Result<Buffer<f64>> {
-    let mut out = ctx.allocate::<f64>(values.len())?;
-    for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
-        *target = f64::from(*source);
-    }
-    Ok(out)
-}
-
 /// A float64 complex matrix rounded once into the scalar `R`.
 fn round_matrix<R: MolecularReal>(matrix: &Matrix) -> Matrix<R> {
     matrix.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)))
-}
-
-/// A grid field widened exactly to float64.
-fn widen_all<R: MolecularReal>(ctx: &Context, values: &[R]) -> Result<Buffer<f64>> {
-    let mut out = ctx.allocate::<f64>(values.len())?;
-    for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
-        *target = source.widen();
-    }
-    Ok(out)
-}
-
-/// A float64 grid field rounded once into the scalar `R`.
-fn round_all<R: MolecularReal>(ctx: &Context, values: &[f64]) -> Result<Buffer<R>> {
-    let mut out = ctx.allocate::<R>(values.len())?;
-    for (target, source) in out.as_mut_slice().iter_mut().zip(values) {
-        *target = R::constant(*source);
-    }
-    Ok(out)
 }
 
 /// What the Hartree term needs of a Poisson solver: the potential of a density on the grid.
@@ -91,12 +55,22 @@ impl<R: MolecularReal> HartreeSolver<R> for Poisson<R> {
     }
 }
 
-/// The Hartree solver of a calculation's integrals: the solver of the scalar `R`, or, for a
-/// float32 molecule held in the float64 type (the bridge, deleted with it), the float32 solver
-/// that narrows the density once and widens the potential once.
+/// The Hartree solver of a calculation's integrals: the solver of the scalar `R`.
 pub(crate) enum Hartree<R: MolecularReal> {
     Own(Poisson<R>),
-    Narrowed(Poisson<f32>),
+}
+
+impl<R: MolecularReal> HartreeSolver<R> for Hartree<R> {
+    fn solve_into(
+        &mut self,
+        _ctx: &Context,
+        rho: &[Complex<R>],
+        out: &mut [Complex<R>],
+    ) -> Result<()> {
+        match self {
+            Self::Own(solver) => solver.solve_into(rho, out),
+        }
+    }
 }
 
 impl<R: MolecularReal> Hartree<R> {
@@ -105,52 +79,11 @@ impl<R: MolecularReal> Hartree<R> {
     /// two-body integrals are built from).
     pub(crate) fn for_grid(integrals: &MolecularIntegrals<R>) -> Result<Self> {
         let (ctx, grid) = (&integrals.context, &integrals.grid);
-        Ok(
-            if R::precision() == Precision::Float64 && integrals.precision() == Precision::Float32 {
-                Self::Narrowed(if grid.periodic {
-                    Poisson::<f32>::periodic(ctx, grid)?
-                } else {
-                    Poisson::<f32>::isolated(ctx, grid)?
-                })
-            } else {
-                Self::Own(if grid.periodic {
-                    Poisson::<R>::periodic(ctx, grid)?
-                } else {
-                    Poisson::<R>::isolated(ctx, grid)?
-                })
-            },
-        )
-    }
-}
-
-impl<R: MolecularReal> HartreeSolver<R> for Hartree<R> {
-    fn solve_into(
-        &mut self,
-        ctx: &Context,
-        rho: &[Complex<R>],
-        out: &mut [Complex<R>],
-    ) -> Result<()> {
-        match self {
-            Self::Own(solver) => solver.solve_into(rho, out),
-            Self::Narrowed(solver) => {
-                if out.len() != rho.len() {
-                    return Err(crate::invalid("Poisson output must match its density"));
-                }
-                let mut density = ctx.allocate::<Complex<f32>>(rho.len())?;
-                let mut potential = ctx.allocate::<Complex<f32>>(rho.len())?;
-                for (narrow, wide) in density.as_mut_slice().iter_mut().zip(rho) {
-                    *narrow = Complex::new(wide.re.widen() as f32, wide.im.widen() as f32);
-                }
-                solver.solve_into(density.as_slice(), potential.as_mut_slice())?;
-                for (wide, narrow) in out.iter_mut().zip(potential.as_slice()) {
-                    *wide = Complex::new(
-                        R::constant(f64::from(narrow.re)),
-                        R::constant(f64::from(narrow.im)),
-                    );
-                }
-                Ok(())
-            }
-        }
+        Ok(Self::Own(if grid.periodic {
+            Poisson::<R>::periodic(ctx, grid)?
+        } else {
+            Poisson::<R>::isolated(ctx, grid)?
+        }))
     }
 }
 
@@ -596,50 +529,15 @@ impl<'a, 's, R: MolecularReal> EnergyTerm<Molecule<'a, 's, R>> for XcTerm {
             && mandacaru_models::functional(name)?
                 .semilocal
                 .relativistic_exchange();
-        let mut terms = if R::precision() == Precision::Float64
-            && integrals.precision() == Precision::Float32
-        {
-            // A float32 molecule held in the float64 type (the bridge): the grid evaluation runs
-            // in float32 on narrowed copies and its result is widened back (deleted with the
-            // bridge).
-            let narrow = |values: &[R]| -> Result<Buffer<f32>> {
-                narrowed(ctx, widen_all(ctx, values)?.as_slice())
-            };
-            let rho32 = narrow(rho.as_slice())?;
-            let kinetic32 = kinetic.as_ref().map(|v| narrow(v.as_slice())).transpose()?;
-            let gradient32 = gradient
-                .as_ref()
-                .map(|v| narrow(v.as_slice()))
-                .transpose()?;
-            let single = xc::evaluate_fields_in::<f32>(
-                ctx,
-                &integrals.grid,
-                rho32.as_slice(),
-                kinetic32.as_ref().map(|v| v.as_slice()),
-                gradient32.as_ref().map(|v| v.as_slice()),
-                name,
-                relativistic,
-            )?;
-            let back = |values: &Buffer<f32>| -> Result<Buffer<R>> {
-                round_all(ctx, widened(ctx, values.as_slice())?.as_slice())
-            };
-            xc::Xc {
-                energy: R::constant(f64::from(single.energy)),
-                potentials: back(&single.potentials)?,
-                tau_potentials: single.tau_potentials.as_ref().map(&back).transpose()?,
-                gradient_potentials: single.gradient_potentials.as_ref().map(&back).transpose()?,
-            }
-        } else {
-            xc::evaluate_fields_in::<R>(
-                ctx,
-                &integrals.grid,
-                rho.as_slice(),
-                kinetic.as_ref().map(|v| v.as_slice()),
-                gradient.as_ref().map(|v| v.as_slice()),
-                name,
-                relativistic,
-            )?
-        };
+        let mut terms = xc::evaluate_fields_in::<R>(
+            ctx,
+            &integrals.grid,
+            rho.as_slice(),
+            kinetic.as_ref().map(|v| v.as_slice()),
+            gradient.as_ref().map(|v| v.as_slice()),
+            name,
+            relativistic,
+        )?;
         // The current's share of the Fock matrix: at fixed tau and j,
         // d tau~ / d n_s = |j_s|^2 / (2 n_s^2) adds v_tau |j|^2 / (2 n^2) to the local potential,
         // and d tau~ / d D_ba through j gives the imaginary-antisymmetric
@@ -858,7 +756,7 @@ impl<'a, 's, R: MolecularReal> EnergyTerm<Molecule<'a, 's, R>> for ExchangeTerm 
             Screening {
                 spin: Some(spin), ..
             } if d.len() == 2 => {
-                let (up, down) = (d[0].map(|v| v.re.widen()), d[1].map(|v| v.re.widen()));
+                let (up, down) = (d[0].map(|v| v.re), d[1].map(|v| v.re));
                 Some(spin.polarization(ctx, &up, &down)?)
             }
             _ => None,
@@ -886,7 +784,7 @@ impl<'a, 's, R: MolecularReal> EnergyTerm<Molecule<'a, 's, R>> for ExchangeTerm 
                 matrices.add(
                     s,
                     MatrixSlot::Exchange,
-                    -(spheres[s].map(|v| Complex::new(R::constant(v), R::ZERO)) * fraction),
+                    -(spheres[s].map(|v| Complex::new(v, R::ZERO)) * fraction),
                 );
             }
         }
@@ -897,7 +795,7 @@ impl<'a, 's, R: MolecularReal> EnergyTerm<Molecule<'a, 's, R>> for ExchangeTerm 
         if let Some((energy, _)) = &polarization {
             energies.add(
                 EnergySlot::ExactExchange,
-                -R::constant(screening.fraction * energy),
+                -(R::constant(screening.fraction) * *energy),
             );
         }
         Ok(())

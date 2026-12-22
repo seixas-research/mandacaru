@@ -5,7 +5,7 @@
 //! downfold in float32 and follows the float64 one of the same cell with the measured differences
 //! printed. Needs `MANDACARU_PAW_PATH`.
 use crate::wannier_downfold_support::{
-    chain, chain_in_precision, chain_set, chain_symmetric, chain_with, request,
+    chain, chain_narrow, chain_set, chain_symmetric, chain_wide, chain_with, request,
 };
 use mandacaru_math::C64;
 use mandacaru_periodic::wannier::{
@@ -94,11 +94,13 @@ fn miss(a: &[mandacaru_math::C64], b: &[mandacaru_math::C64]) -> (f64, f64) {
 }
 
 /// The float32 downfold of a cell against the float64 one, bare and screened, as the largest
-/// difference of each block relative to the largest entry of the float64 one, and the head.
-fn follow(narrow: &Wannier, wide: &Wannier, asks: &[(&str, Request)], bound: f64, head: f64) {
+/// difference of each block relative to the largest entry of the float64 one, and the head. The
+/// float32 downfold is the `Wannier<f32>`'s own: its problem is widened exactly to compare.
+fn follow(narrow: &Wannier<f32>, wide: &Wannier, asks: &[(&str, Request)], bound: f64, head: f64) {
+    let mut failed = Vec::new();
     for (name, ask) in asks {
         let (n, w) = (
-            narrow.downfold(ask).unwrap().problem,
+            narrow.downfold(ask).unwrap().reported().problem,
             wide.downfold(ask).unwrap().problem,
         );
         let mut blocks = vec![(&w.wannier.two_body[0], &n.wannier.two_body[0], "two-body")];
@@ -110,16 +112,18 @@ fn follow(narrow: &Wannier, wide: &Wannier, asks: &[(&str, Request)], bound: f64
         for (a, b, what) in blocks {
             let (off, scale) = miss(a, b);
             println!("float32 downfold {name}: {what} off by {off:.2e} of {scale:.2e}");
-            assert!(
-                off <= bound * scale,
-                "{name} {what}: {off:.2e} of {scale:.2e}"
-            );
+            if off > bound * scale {
+                failed.push(format!("{name} {what}: {off:.2e} of {scale:.2e}"));
+            }
         }
         if let (Some(a), Some(b)) = (w.dielectric_head, n.dielectric_head) {
             println!("float32 downfold {name}: head {b:.6} against {a:.6}");
-            assert!((a - b).abs() < head, "{name} head {b} against {a}");
+            if (a - b).abs() >= head {
+                failed.push(format!("{name} head {b} against {a}"));
+            }
         }
     }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// A float32 crystal's downfold, bare, screened and isolated, against the float64 one of the
@@ -127,8 +131,8 @@ fn follow(narrow: &Wannier, wide: &Wannier, asks: &[(&str, Request)], bound: f64
 /// the insulator (the middle of its gap) keeps on the float64 value.
 #[test]
 fn the_float32_downfold_follows_the_float64_one() {
-    let (_a, narrow) = chain_in_precision([2, 1, 1], "float32", false);
-    let (_b, wide) = chain_in_precision([2, 1, 1], "float64", false);
+    let (_a, narrow) = chain_narrow([2, 1, 1], false, None, None);
+    let (_b, wide) = chain_wide([2, 1, 1], false, None, None);
     let isolated = Request {
         coulomb: CoulombBox::Isolated,
         ..request(None)
@@ -150,8 +154,8 @@ fn the_float32_downfold_follows_the_float64_one() {
 /// The same on the noncollinear chain of the spin-orbit set.
 #[test]
 fn the_float32_spinor_downfold_follows_the_float64_one() {
-    let (_a, narrow) = chain_in_precision([2, 1, 1], "float32", true);
-    let (_b, wide) = chain_in_precision([2, 1, 1], "float64", true);
+    let (_a, narrow) = chain_narrow([2, 1, 1], true, None, None);
+    let (_b, wide) = chain_wide([2, 1, 1], true, None, None);
     follow(
         &narrow,
         &wide,
@@ -159,4 +163,42 @@ fn the_float32_spinor_downfold_follows_the_float64_one() {
         1e-4,
         1e-4,
     );
+}
+
+/// The same on the magnetic chain: two spin channels, the constrained RPA between them.
+#[test]
+fn the_float32_magnetic_downfold_follows_the_float64_one() {
+    let moments = Some([1., -1.]);
+    let (_a, narrow) = chain_narrow([2, 1, 1], false, moments, None);
+    let (_b, wide) = chain_wide([2, 1, 1], false, moments, None);
+    let crpa = Request {
+        num_particles: Some([1, 1]),
+        ..screened(Screening::Crpa)
+    };
+    follow(
+        &narrow,
+        &wide,
+        &[
+            (
+                "magnetic bare",
+                Request {
+                    num_particles: Some([1, 1]),
+                    ..request(None)
+                },
+            ),
+            ("magnetic crpa", crpa),
+        ],
+        1e-4,
+        1e-4,
+    );
+}
+
+/// The same with a DFT+U shell on the hydrogen `s` functions: the frames diagonalize the
+/// Hubbard operator in float32.
+#[test]
+fn the_float32_dft_plus_u_downfold_follows_the_float64_one() {
+    let hubbard = Some(r#"{"H": {"l": "s", "U": 2.0, "projector": "orthonormal"}}"#);
+    let (_a, narrow) = chain_narrow([2, 1, 1], false, None, hubbard);
+    let (_b, wide) = chain_wide([2, 1, 1], false, None, hubbard);
+    follow(&narrow, &wide, &[("dft+u bare", request(None))], 1e-4, 1e-4);
 }

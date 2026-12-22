@@ -49,8 +49,7 @@ use super::{
 use crate::real::PeriodicReal;
 use mandacaru_communications::Ranks;
 use mandacaru_math::{
-    archive::Scalar, product, storage::MatrixSource, storage::Precision, Context, Error, Reclaim,
-    Result,
+    archive::Scalar, product, storage::MatrixSource, Context, Error, Reclaim, Result,
 };
 use num_complex::Complex;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -197,7 +196,7 @@ impl Lease {
 }
 
 /// A fingerprint of what the geometry tables of `c` are formed from.
-fn geometry_key(c: &Crystal, setup: &Setup) -> Result<u64> {
+fn geometry_key<R: PeriodicReal>(c: &Crystal<R>, setup: &Setup) -> Result<u64> {
     use std::hash::{Hash, Hasher};
     let d = description(c)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -238,7 +237,7 @@ pub(crate) fn description<R: PeriodicReal>(c: &Crystal<R>) -> Result<&Descriptio
 /// exists exactly when its crystal carried a table (an inert one included), so a snapshot edited
 /// or saved without its `hubbard` table, reloaded and handed the result of the crystal it was saved
 /// from, would be differentiated as the plain functional at a density that is not its own.
-fn belongs(c: &Crystal, r: &PeriodicResult) -> Result<()> {
+fn belongs<R: PeriodicReal>(c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<()> {
     match (&c.hubbard, &r.hubbard) {
         (None, Some(_)) => Err(invalid(
             "the result carries a DFT+U report but this crystal has no +U table: a snapshot \
@@ -308,84 +307,41 @@ fn reserve_state<R: PeriodicReal>(c: &Crystal<R>) -> Result<mandacaru_math::Rese
     ])?)
 }
 
-/// Whether the forces and the stress of `c` run in float32: a float32 crystal, semilocal or hybrid.
-fn runs_in_float32(c: &Crystal) -> Result<bool> {
-    Ok(c.precision == Precision::Float32)
-}
-
-/// The float32 crystal and result a float32 force runs on (the float64 view of the run, narrowed
-/// once: its Bloch samples are shared, the rest rounded once), with the engine's own state and
-/// frozen output density at float32, formed once.
-struct Narrow {
-    crystal: Crystal<f32>,
-    result: PeriodicResult<f32>,
-    state: OnceLock<State<f32>>,
-    frozen: OnceLock<Frozen<Fields<f32>, f32>>,
-}
-
-impl Narrow {
-    /// The converged bands as the float32 engine's state, formed once.
-    fn state(&self, forming: &Mutex<()>) -> Result<&State<f32>> {
-        let _forming = forming.lock().unwrap_or_else(|e| e.into_inner());
-        if self.state.get().is_none() {
-            let _ = self.state.set(state(&self.crystal, &self.result)?);
-        }
-        self.state
-            .get()
-            .ok_or_else(|| invalid("the engine's bands were not formed"))
-    }
-
-    /// The frozen output density at float32, formed once with `provider`.
-    fn frozen(
-        &self,
-        forming: &Mutex<()>,
-        ranks: Ranks<'_>,
-        provider: &SetupDerivatives<'_, f32>,
-    ) -> Result<&Frozen<Fields<f32>, f32>> {
-        let state = self.state(forming)?;
-        let _forming = forming.lock().unwrap_or_else(|e| e.into_inner());
-        if self.frozen.get().is_none() {
-            let frozen = freeze_on(provider, ranks, state, self.crystal.hubbard_hook())?;
-            let _ = self.frozen.set(frozen);
-        }
-        self.frozen
-            .get()
-            .ok_or_else(|| invalid("the frozen state was not formed"))
-    }
-}
-
 /// The operations of the crystal's reduced mesh, `None` for a whole mesh.
-fn own_group(c: &Crystal) -> Option<PointGroup> {
+fn own_group<R: PeriodicReal>(c: &Crystal<R>) -> Option<PointGroup> {
     c.description.as_ref().and_then(|d| d.point_group.clone())
 }
 
 /// What a force and a stress of one converged crystal share: the geometry rebuilt from the
 /// snapshot, the quadrature of the projections of every k-point, the engine's copy of the bands and
-/// the frozen output-density state (potentials and re-diagonalized bands). The first call forms
-/// each, the next ones read it; build one per [`PeriodicResult`] and ask it for both.
-pub struct Response {
+/// the frozen output-density state (potentials and re-diagonalized bands), all in the scalar `R`
+/// of the crystal. The first call forms each, the next ones read it; build one per
+/// [`PeriodicResult`] and ask it for both. The geometry stays the float64 setup, rounded once
+/// where the engines read it.
+pub struct Response<R: PeriodicReal = f64> {
     setup: Setup,
     projections: Lease,
-    state: OnceLock<State>,
-    frozen: OnceLock<Frozen<Fields>>,
-    narrow: OnceLock<Narrow>,
+    state: OnceLock<State<R>>,
+    frozen: OnceLock<Frozen<Fields<R>, R>>,
     forming: Mutex<()>,
 }
 
-impl Drop for Response {
+impl<R: PeriodicReal> Drop for Response<R> {
     fn drop(&mut self) {
         // What the engine formed holds handles on the tables too: they go first, so that the
         // tables can be given back to the crystal's cache as the last reader's.
-        self.narrow.take();
         self.frozen.take();
         self.state.take();
     }
 }
 
-impl Response {
+impl<R: PeriodicReal> Response<R>
+where
+    Complex<R>: Scalar,
+{
     /// Rebuilds the geometry of `c` from its snapshot; raises, naming the cause, for a crystal
     /// the engines do not differentiate.
-    pub fn new(c: &Crystal) -> Result<Self> {
+    pub fn new(c: &Crystal<R>) -> Result<Self> {
         // A reduced mesh's cause first: without its operations the setup block is moot.
         if scf::is_reduced(c) {
             scf::reduced_mesh(c).map_err(|cause| {
@@ -403,12 +359,11 @@ impl Response {
             projections,
             state: OnceLock::new(),
             frozen: OnceLock::new(),
-            narrow: OnceLock::new(),
             forming: Mutex::new(()),
         })
     }
 
-    fn state(&self, c: &Crystal, r: &PeriodicResult) -> Result<&State> {
+    fn state(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<&State<R>> {
         let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
         if self.state.get().is_none() {
             let _ = self.state.set(state(c, r)?);
@@ -422,10 +377,10 @@ impl Response {
     fn frozen<'s>(
         &'s self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
-        provider: &SetupDerivatives<'_>,
-    ) -> Result<&'s Frozen<Fields>> {
+        c: &Crystal<R>,
+        r: &PeriodicResult<R>,
+        provider: &SetupDerivatives<'_, R>,
+    ) -> Result<&'s Frozen<Fields<R>, R>> {
         let state = self.state(c, r)?;
         let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
         if self.frozen.get().is_none() {
@@ -439,78 +394,38 @@ impl Response {
 
     /// Whether this engine and `other` read the same geometry tables.
     #[doc(hidden)]
-    pub fn shares_tables_with(&self, other: &Response) -> bool {
+    pub fn shares_tables_with(&self, other: &Response<R>) -> bool {
         Arc::ptr_eq(&self.projections.tables, &other.projections.tables)
     }
 
-    /// The float32 crystal and result of `c` and `r`, narrowed once.
-    fn narrow(&self, c: &Crystal, r: &PeriodicResult) -> Result<&Narrow> {
-        let _forming = self.forming.lock().unwrap_or_else(|e| e.into_inner());
-        if self.narrow.get().is_none() {
-            let narrow = Narrow {
-                crystal: c.converted::<f32>()?,
-                result: r.converted::<f32>(&c.context)?,
-                state: OnceLock::new(),
-                frozen: OnceLock::new(),
-            };
-            let _ = self.narrow.set(narrow);
-        }
-        self.narrow
-            .get()
-            .ok_or_else(|| invalid("the float32 crystal was not formed"))
-    }
-
-    /// The forces of a float32 crystal in float32: the geometry stays the float64 setup, rounded
-    /// once where the engine reads it, and every state, field and contraction is `f32`.
-    fn breakdown_narrow(
-        &self,
-        ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
-        group: Option<PointGroup>,
-    ) -> Result<Breakdown> {
-        let narrow = self.narrow(c, r)?;
-        c.agree(ranks)?;
-        let _stage = c.context.stage("crystal forces");
-        self.with_provider_in(
-            ranks,
-            (c, r),
-            (&narrow.crystal, &narrow.result),
-            group,
-            |provider| {
-                check_request(&provider.layout().request, Derivative::Force)?;
-                let frozen = narrow.frozen(&self.forming, ranks, provider)?;
-                contract_forces_on(provider, ranks, frozen)
-            },
-        )
-    }
-
     /// What the ties of the geometry to the SCF crystal measured (ion table, spin-orbit block)
-    /// against their per-type gates, on the route the forces take: the diagnostic the float32
-    /// force test prints next to the gates.
+    /// against their per-type gates: the diagnostic the float32 force test prints next to the
+    /// gates.
     #[doc(hidden)]
-    pub fn ties(&self, c: &Crystal, r: &PeriodicResult) -> Result<Ties> {
-        if runs_in_float32(c)? {
-            let narrow = self.narrow(c, r)?;
-            return self.with_provider_in(
-                Ranks::whole(),
-                (c, r),
-                (&narrow.crystal, &narrow.result),
-                None,
-                |provider| Ok(provider.ties()),
-            );
-        }
+    pub fn ties(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Ties> {
         self.with_provider(Ranks::whole(), c, r, None, |provider| Ok(provider.ties()))
     }
 
     /// `-dF/dtau` per atom (Hartree/Bohr), the engines' sum of every term averaged over the
     /// symmetry operations of a reduced mesh.
-    pub fn forces(&self, c: &Crystal, r: &PeriodicResult) -> Result<Vec<[f64; 3]>> {
-        Ok(self.breakdown(c, r)?.forces())
+    ///
+    /// The terms are summed in the scalar of the crystal and reported as `f64` here (the report
+    /// boundary of the force); [`Response::forces_in`] keeps them in it.
+    pub fn forces(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Vec<[f64; 3]>> {
+        Ok(self
+            .forces_in(c, r)?
+            .into_iter()
+            .map(|f| f.map(R::report))
+            .collect())
+    }
+
+    /// [`Response::forces`] in the scalar of the crystal.
+    pub fn forces_in(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Vec<[R; 3]>> {
+        Ok(self.breakdown(c, r)?.forces_in::<R>())
     }
 
     /// The per-term [`Breakdown`] (`dF/dtau`) behind [`Response::forces`].
-    pub fn breakdown(&self, c: &Crystal, r: &PeriodicResult) -> Result<Breakdown> {
+    pub fn breakdown(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Breakdown> {
         self.breakdown_with_group(Ranks::whole(), c, r, own_group(c))
     }
 
@@ -526,8 +441,8 @@ impl Response {
     pub fn breakdown_on(
         &self,
         ranks: Ranks<'_>,
-        d: &Distributed,
-        r: &SharedState,
+        d: &Distributed<R>,
+        r: &SharedState<R>,
     ) -> Result<Breakdown> {
         d.require_splittable(ranks)?;
         let c = d.crystal();
@@ -539,42 +454,24 @@ impl Response {
     fn with_provider<T>(
         &self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
-        group: Option<PointGroup>,
-        f: impl FnOnce(&SetupDerivatives<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.with_provider_in(ranks, (c, r), (c, r), group, f)
-    }
-
-    /// [`Self::with_provider`] in the scalar `R` of `solved`, the crystal and result the provider
-    /// is tied to: the setup reads `original` (the float64 crystal the geometry is rebuilt from)
-    /// and `solved` is that crystal itself at float64 or its narrowing at float32.
-    fn with_provider_in<R: PeriodicReal, T>(
-        &self,
-        ranks: Ranks<'_>,
-        original: (&Crystal, &PeriodicResult),
-        solved: (&Crystal<R>, &PeriodicResult<R>),
+        c: &Crystal<R>,
+        r: &PeriodicResult<R>,
         group: Option<PointGroup>,
         f: impl FnOnce(&SetupDerivatives<'_, R>) -> Result<T>,
-    ) -> Result<T>
-    where
-        Complex<R>: Scalar,
-    {
-        let ((c, r), (cr, rr)) = (original, solved);
+    ) -> Result<T> {
         belongs(c, r)?;
-        crate::scope::forces(cr)?;
-        let _held = reserve_state(cr)?;
+        crate::scope::forces(c)?;
+        let _held = reserve_state(c)?;
         let setup = &self.setup;
         let cores = setup.cores()?;
         let (so_projectors, so_couplings) = setup.spin_orbit(c)?;
         let mut provider = SetupDerivatives::new(
-            &cr.context,
+            &c.context,
             setup.inputs(c, &cores),
             setup.layout(c),
             setup.operators().rounded::<R>(),
         )?
-        .with_scf(cr, rr.options.clone())?
+        .with_scf(c, r.options.clone())?
         .with_projections(self.projections.tables.clone());
         // The tables of a group are formed by all of its ranks together, at `prepare`.
         self.projections.tables.serve(ranks);
@@ -588,9 +485,9 @@ impl Response {
     fn ensure_frozen(
         &self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
-    ) -> Result<&Frozen<Fields>> {
+        c: &Crystal<R>,
+        r: &PeriodicResult<R>,
+    ) -> Result<&Frozen<Fields<R>, R>> {
         match self.frozen.get() {
             Some(frozen) => Ok(frozen),
             None => self.with_provider(ranks, c, r, None, |provider| {
@@ -602,13 +499,10 @@ impl Response {
     fn breakdown_with_group(
         &self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
+        c: &Crystal<R>,
+        r: &PeriodicResult<R>,
         group: Option<PointGroup>,
     ) -> Result<Breakdown> {
-        if runs_in_float32(c)? {
-            return self.breakdown_narrow(ranks, c, r, group);
-        }
         c.agree(ranks)?;
         let _stage = c.context.stage("crystal forces");
         self.with_provider(ranks, c, r, group, |provider| {
@@ -620,100 +514,41 @@ impl Response {
     /// The analytic stress of the converged crystal `r` at the pins of its snapshot (node counts,
     /// ion width, basis): `g_ab = dF/d eps_ab` and `sigma = (g + g^T) / (2 Omega)`, averaged over
     /// the symmetry operations of a reduced mesh.
-    pub fn stress(&self, c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
+    ///
+    /// The numbers are summed in the scalar of the crystal and reported as `f64` here (the
+    /// report boundary of the stress: [`stress_terms::Stress::reported`]); [`Response::stress_in`]
+    /// keeps them in it.
+    pub fn stress(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Stress> {
+        Ok(self.stress_in(c, r)?.reported())
+    }
+
+    /// [`Response::stress`] in the scalar of the crystal.
+    pub fn stress_in(&self, c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Stress<R>> {
         self.stress_along(Ranks::whole(), c, r, own_group(c), None)
     }
 
     /// [`Response::stress`] of a crystal split across `ranks` (see [`Response::breakdown_on`]).
-    pub fn stress_on(&self, ranks: Ranks<'_>, d: &Distributed, r: &SharedState) -> Result<Stress> {
-        d.require_splittable(ranks)?;
-        let c = d.crystal();
-        self.stress_along(ranks, c, r.result(), own_group(c), None)
-    }
-
-    /// The stress of a float32 crystal in float32 (semilocal, meta-GGA, spinor, DFT+U): the
-    /// strain provider and its frozen output density run on the narrowed crystal, the geometry
-    /// stays float64 and is rounded once where the contraction reads it.
-    fn stress_narrow(
+    pub fn stress_on(
         &self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
-        group: Option<PointGroup>,
-        entries: Option<Directions>,
+        d: &Distributed<R>,
+        r: &SharedState<R>,
     ) -> Result<Stress> {
-        c.agree(ranks)?;
-        belongs(c, r)?;
-        let narrow = self.narrow(c, r)?;
-        crate::scope::stress(&narrow.crystal)?;
-        let _held = reserve_state(&narrow.crystal)?;
-        let setup = &self.setup;
-        let cores = setup.cores()?;
-        let (so_projectors, so_couplings) = setup.spin_orbit(c)?;
-        let spin_orbit = c.spinor.then_some(SpinOrbitInputs {
-            projectors: &so_projectors,
-            couplings: &so_couplings,
-        });
-        let state = narrow.state(&self.forming)?;
-        let frozen = match narrow.frozen.get() {
-            Some(frozen) => frozen,
-            None => self.with_provider_in(
-                ranks,
-                (c, r),
-                (&narrow.crystal, &narrow.result),
-                None,
-                |provider| narrow.frozen(&self.forming, ranks, provider),
-            )?,
-        };
-        let reuse = Reuse {
-            frozen: Some(frozen),
-            projections: Some(self.projections.tables.clone()),
-        };
-        if c.screened_exchange()?.is_some() {
-            // The hybrid keeps the directions the float64 route gives it.
-            let entries = match entries {
-                Some(entries) => Some(entries),
-                None if crate::star::reduced(c) => Some(Directions::invariant(group.as_ref())?),
-                None => None,
-            };
-            return crystal_stress_along(
-                &c.context,
-                setup.inputs(c, &cores),
-                (setup.layout(c), setup.operators().rounded::<f32>()),
-                &narrow.crystal,
-                (&narrow.result.options, state),
-                (spin_orbit, entries),
-                reuse,
-            );
-        }
-        let mut strain = crystal_strain_reusing_on(
-            &c.context,
-            ranks,
-            setup.inputs(c, &cores),
-            (setup.layout(c), setup.operators().rounded::<f32>()),
-            &narrow.crystal,
-            (&narrow.result.options, state),
-            spin_orbit,
-            reuse,
-        )?;
-        match entries {
-            Some(entries) => strain.strain.set_directions(entries),
-            None => strain.strain.set_point_group(group)?,
-        }
-        stress_on(&strain.strain, ranks, &strain.frozen)
+        d.require_splittable(ranks)?;
+        let c = d.crystal();
+        Ok(self
+            .stress_along(ranks, c, r.result(), own_group(c), None)?
+            .reported())
     }
 
     fn stress_along(
         &self,
         ranks: Ranks<'_>,
-        c: &Crystal,
-        r: &PeriodicResult,
+        c: &Crystal<R>,
+        r: &PeriodicResult<R>,
         group: Option<PointGroup>,
         entries: Option<Directions>,
-    ) -> Result<Stress> {
-        if runs_in_float32(c)? {
-            return self.stress_narrow(ranks, c, r, group, entries);
-        }
+    ) -> Result<Stress<R>> {
         c.agree(ranks)?;
         belongs(c, r)?;
         crate::scope::stress(c)?;
@@ -730,8 +565,11 @@ impl Response {
             frozen: Some(self.ensure_frozen(ranks, c, r)?),
             projections: Some(self.projections.tables.clone()),
         };
-        let (inputs, layout, operators) =
-            (setup.inputs(c, &cores), setup.layout(c), setup.operators());
+        let (inputs, layout, operators) = (
+            setup.inputs(c, &cores),
+            setup.layout(c),
+            setup.operators().rounded::<R>(),
+        );
         if c.screened_exchange()?.is_some() {
             // On a reduced mesh the directions of the group handed in (invariant tensors, or the
             // six symmetric ones without it: the unaveraged control), as the semilocal stress takes
@@ -772,7 +610,10 @@ impl Response {
 /// `-dF/dtau` per atom (Hartree/Bohr) of the converged crystal `r`, the engines' sum of every term
 /// averaged over the symmetry operations of a reduced mesh. A fresh [`Response`]: a caller that
 /// asks for the stress too builds one and asks it for both.
-pub fn forces(c: &Crystal, r: &PeriodicResult) -> Result<Vec<[f64; 3]>> {
+pub fn forces<R: PeriodicReal>(c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Vec<[f64; 3]>>
+where
+    Complex<R>: Scalar,
+{
     Response::new(c)?.forces(c, r)
 }
 
@@ -781,38 +622,55 @@ pub fn forces(c: &Crystal, r: &PeriodicResult) -> Result<Vec<[f64; 3]>> {
 /// runs the k-sum of a reduced mesh UNAVERAGED, a symmetry-broken number: hidden from the docs like
 /// the other test seams, and [`forces`] never takes it.
 #[doc(hidden)]
-pub fn forces_with_group(
-    c: &Crystal,
-    r: &PeriodicResult,
+pub fn forces_with_group<R: PeriodicReal>(
+    c: &Crystal<R>,
+    r: &PeriodicResult<R>,
     group: Option<PointGroup>,
-) -> Result<Vec<[f64; 3]>> {
+) -> Result<Vec<[f64; 3]>>
+where
+    Complex<R>: Scalar,
+{
     Ok(Response::new(c)?
         .breakdown_with_group(Ranks::whole(), c, r, group)?
-        .forces())
+        .forces_in::<R>()
+        .into_iter()
+        .map(|f| f.map(R::report))
+        .collect())
 }
 
 /// The per-term [`Breakdown`] (`dF/dtau`) behind [`forces`], for the tests that check a term is
 /// not vacuous. A caller of the engine uses [`forces`].
 #[doc(hidden)]
-pub fn breakdown(c: &Crystal, r: &PeriodicResult) -> Result<Breakdown> {
+pub fn breakdown<R: PeriodicReal>(c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Breakdown>
+where
+    Complex<R>: Scalar,
+{
     Response::new(c)?.breakdown(c, r)
 }
 
 /// The analytic stress of the converged crystal `r` ([`Response::stress`]) from a fresh
 /// [`Response`].
-pub fn stress(c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
+pub fn stress<R: PeriodicReal>(c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Stress>
+where
+    Complex<R>: Scalar,
+{
     Response::new(c)?.stress(c, r)
 }
 
 /// [`stress`] with the averaging over `group` instead of the crystal's own (see
 /// [`forces_with_group`]); a hybrid takes none. Hidden for the same reason.
 #[doc(hidden)]
-pub fn stress_with_group(
-    c: &Crystal,
-    r: &PeriodicResult,
+pub fn stress_with_group<R: PeriodicReal>(
+    c: &Crystal<R>,
+    r: &PeriodicResult<R>,
     group: Option<PointGroup>,
-) -> Result<Stress> {
-    Response::new(c)?.stress_along(Ranks::whole(), c, r, group.clone(), None)
+) -> Result<Stress>
+where
+    Complex<R>: Scalar,
+{
+    Ok(Response::new(c)?
+        .stress_along(Ranks::whole(), c, r, group.clone(), None)?
+        .reported())
 }
 
 /// The stress along the nine unit strain tensors ([`Directions::all_entries`]): every entry of
@@ -820,13 +678,18 @@ pub fn stress_with_group(
 /// The finite-difference tests gate these entries; the production stress contracts along the
 /// invariant directions only.
 #[doc(hidden)]
-pub fn stress_all_entries(c: &Crystal, r: &PeriodicResult) -> Result<Stress> {
+pub fn stress_all_entries<R: PeriodicReal>(c: &Crystal<R>, r: &PeriodicResult<R>) -> Result<Stress>
+where
+    Complex<R>: Scalar,
+{
     let group = own_group(c);
-    Response::new(c)?.stress_along(
-        Ranks::whole(),
-        c,
-        r,
-        group.clone(),
-        Some(Directions::all_entries(group)),
-    )
+    Ok(Response::new(c)?
+        .stress_along(
+            Ranks::whole(),
+            c,
+            r,
+            group.clone(),
+            Some(Directions::all_entries(group)),
+        )?
+        .reported())
 }

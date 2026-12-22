@@ -320,7 +320,7 @@ class TestNativeFilter:
 
 class TestOption:
     @pytest.mark.parametrize("spec, expected", [
-        (None, False), (False, False), (True, True), ("auto", True),
+        (None, False), (False, False), (True, True), ("auto", True), ("default", "default"), (" Default ", "default"),
         ("AUTO", True), (" auto ", True), (500.0, 500.0), (500, 500.0),
     ])
     def test_accepted_spellings(self, spec, expected):
@@ -384,7 +384,7 @@ class TestOption:
 
 class TestDefault:
     @pytest.mark.parametrize("family, expected", [
-        ("paw-lcao", "auto"), ("upaw-lcao", "auto"),
+        ("paw-lcao", "default"), ("upaw-lcao", "default"),
     ])
     def test_declared_in_the_registry(self, family, expected):
         """The default lives in one place -- the family spec -- so a new
@@ -445,7 +445,7 @@ class TestDefault:
 
 
     @pytest.mark.parametrize("spec, text", [
-        (False, "unfiltered"), (True, "auto"), (500.0, "500 eV")])
+        (False, "unfiltered"), (True, "auto"), ("default", "default"), (500.0, "500 eV")])
     def test_filter_label(self, spec, text):
         assert text in filter_label(spec)
 
@@ -472,7 +472,7 @@ class TestWhatItBuys:
         projected out.
         """
         atoms = h2(0.75)
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=0.25,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
                                pool="fermionic", profile=False, trace=False,
                                project_translation=False)
         step = 0.005
@@ -497,8 +497,8 @@ class TestWhatItBuys:
         magnitude.
         """
         forces = {}
-        for label, basis in (("off", {"name": "PAW-LCAO", "filter_cutoff": False}),
-                             ("on", "PAW-LCAO")):
+        for label, basis in (("off", {"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": False}),
+                             ("on", {"name": "PAW-LCAO", "size": "SZ"})):
             atoms = h2(0.90)
             atoms.calc = Mandacaru(method="adapt-vqe", basis=basis, grid_spacing=0.25,
                                    pool="fermionic", profile=False,

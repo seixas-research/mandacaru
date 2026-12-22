@@ -878,8 +878,8 @@ impl<R: MolecularReal> crate::MolecularIntegrals<R> {
 /// The Wannier functions of channel `channel` with their center, spread and the atom they sit
 /// nearest to (the images of the cell within two translations included); a function is active
 /// when that atom is one of `active_atoms`.
-pub fn classify_wannier(
-    wannier: &mandacaru_periodic::wannier::setup::Wannier,
+pub fn classify_wannier<Q: PeriodicReal>(
+    wannier: &mandacaru_periodic::wannier::setup::Wannier<Q>,
     channel: usize,
     active_atoms: &[usize],
 ) -> Result<Vec<WannierRecord>> {
@@ -895,8 +895,21 @@ pub fn classify_wannier(
         .channels
         .get(channel)
         .ok_or_else(|| invalid("the Wannier localization has no such spin channel"))?;
-    let centers = channel.localized.spread.centers.as_slice();
-    let spreads = channel.localized.spread.spreads();
+    let centers: Vec<[f64; 3]> = channel
+        .localized
+        .spread
+        .centers
+        .as_slice()
+        .iter()
+        .map(|c| c.map(|v| v.report()))
+        .collect();
+    let spreads: Vec<f64> = channel
+        .localized
+        .spread
+        .spreads()
+        .iter()
+        .map(|v| v.report())
+        .collect();
     let mut list = Vec::new();
     for (n, center) in centers.iter().enumerate() {
         let mut best = (f64::INFINITY, 0usize);
@@ -929,25 +942,27 @@ pub fn classify_wannier(
 }
 
 /// The crystal's own band-by-function gauge of channel `channel` in the atomic-orbital basis,
-/// `C(k) U(k)`, per k point (float64 values: the periodic engine reports its Wannier results in
-/// float64, also when it ran in float32).
-fn atomic_gauge(
-    wannier: &mandacaru_periodic::wannier::setup::Wannier,
+/// `C(k) U(k)`, per k point: the product is formed in the scalar `Q` of the Wannier calculation
+/// and each value is widened exactly to float64 (the interface of the embedding's gauge).
+fn atomic_gauge<Q: PeriodicReal>(
+    wannier: &mandacaru_periodic::wannier::setup::Wannier<Q>,
     channel: usize,
 ) -> Vec<Matrix<f64>> {
     let c = &wannier.channels[channel];
     c.frames
         .iter()
         .zip(&c.localized.gauge)
-        .map(|(frame, gauge)| &frame.coefficients * gauge)
+        .map(|(frame, gauge)| {
+            (&frame.coefficients * gauge).map(|z| Complex::new(z.re.report(), z.im.report()))
+        })
         .collect()
 }
 
 /// The functions of `records` marked active, in the Bloch gauge at each k point of `crystal`:
 /// the fractional points and, at each, the atomic-orbital coefficients of those functions.
-pub fn active_gauge(
-    crystal: &Crystal<f64>,
-    wannier: &mandacaru_periodic::wannier::setup::Wannier,
+pub fn active_gauge<Q: PeriodicReal>(
+    crystal: &Crystal<Q>,
+    wannier: &mandacaru_periodic::wannier::setup::Wannier<Q>,
     channel: usize,
     records: &[WannierRecord],
 ) -> (Vec<[f64; 3]>, Vec<DMatrix<mandacaru_math::C64>>) {
@@ -1011,10 +1026,10 @@ where
     /// `gamma_A(k)` and `gamma_B(k)`; the centers and spreads are in the report. The periodic
     /// engine reports a Wannier localization in float64 also when it ran in float32; the gauge is
     /// narrowed to `R` once here.
-    pub fn mlwf(
+    pub fn mlwf<Q: PeriodicReal>(
         crystal: &Crystal<R>,
         reference: &KReference<R>,
-        wannier: &mandacaru_periodic::wannier::setup::Wannier,
+        wannier: &mandacaru_periodic::wannier::setup::Wannier<Q>,
         active_atoms: &[usize],
     ) -> Result<Self> {
         let (channels, nk) = (reference.channels, reference.points);
@@ -1064,7 +1079,7 @@ where
     }
 }
 
-impl<R: MolecularReal + PeriodicReal> crate::MolecularIntegrals<R>
+impl<R: MolecularReal + mandacaru_periodic::solver::Solvable> crate::MolecularIntegrals<R>
 where
     Complex<R>: Scalar,
 {
@@ -1196,7 +1211,7 @@ where
         if narrow {
             setup.precision = mandacaru_math::storage::Precision::Float32;
         }
-        let crystal = Arc::new(setup.build(&self.context)?);
+        let crystal = Arc::new(setup.build_in::<R>(&self.context)?);
         if crystal.spins != channels {
             return Err(invalid(format!(
                 "the crystal of the mesh has {} spin channels, the reference {channels}",
@@ -1255,7 +1270,10 @@ where
                 let occupied = counts[s];
                 let exact = (0..nk).all(|k| {
                     let e = &result.eigenvalues[s * nk + k];
-                    e.len() > occupied && e[0] >= lo && e[occupied - 1] <= hi && e[occupied] > hi
+                    e.len() > occupied
+                        && e[0].report() >= lo
+                        && e[occupied - 1].report() <= hi
+                        && e[occupied].report() > hi
                 });
                 if exact {
                     skipped[s] = Some("none: the outer window holds exactly the occupied bands");
@@ -1266,9 +1284,9 @@ where
             requests.push(one);
         }
         let disentangled = requests.iter().any(|r| r.get("windows").is_some());
-        let localized = Wannier::build(
-            crystal.clone(),
-            result.clone(),
+        let localized = Wannier::<R>::build(
+            Arc::clone(&crystal),
+            Arc::clone(&result),
             setup,
             &json!({"size": mesh, "spin_channels": requests}).to_string(),
             &WannierOptions::default(),

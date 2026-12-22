@@ -388,17 +388,27 @@ pub fn exchange_hole_replaced_curve(
     omega: f64,
     replacement: f64,
 ) -> Result<([f64; 3], [f64; 3])> {
+    exchange_hole_replaced_curve_in::<f64>(rho, sigma, omega, replacement)
+}
+/// [`exchange_hole_replaced_curve`] along a curve of the scalar `S`: the expression, its
+/// quadrature and the Taylor coefficients are `S`'s. At `f64` the same operations.
+pub fn exchange_hole_replaced_curve_in<S: Real + Scalar>(
+    rho: [S; 3],
+    sigma: [S; 3],
+    omega: f64,
+    replacement: f64,
+) -> Result<([S; 3], [S; 3])> {
     if !omega.is_finite()
         || omega < 0.
         || !replacement.is_finite()
-        || rho.iter().chain(&sigma).any(|v| !v.is_finite())
+        || rho.iter().chain(&sigma).any(|v| !Real::is_finite_value(*v))
     {
         return Err(invalid(
             "exchange hole requires a finite curve and screening",
         ));
     }
-    if rho[0] <= 1e-12 {
-        return Ok(([0.; 3], [0.; 3]));
+    if Scalar::re(rho[0]) <= 1e-12 {
+        return Ok(([S::ZERO; 3], [S::ZERO; 3]));
     }
     let e = replaced_hole(
         Jet::variable(Taylor2::new(rho), 0),
@@ -407,7 +417,7 @@ pub fn exchange_hole_replaced_curve(
         replacement,
     )?;
     let (a, b) = (e.d[0].c, e.d[1].c);
-    if a.iter().chain(&b).any(|v| !v.is_finite()) {
+    if a.iter().chain(&b).any(|v| !Real::is_finite_value(*v)) {
         return Err(invalid("nonfinite exchange hole curve"));
     }
     Ok((a, b))
@@ -471,19 +481,29 @@ pub fn hybrid_batch(
     omega: f64,
     fraction: f64,
 ) -> Result<Buffer<f64>> {
+    hybrid_batch_as(ctx, values, omega, fraction)
+}
+/// [`hybrid_batch`] in the arithmetic of `S` (the one expression of the functional, formed from
+/// `S` variables): eight numbers per row of seven.
+pub fn hybrid_batch_as<S: Real + Scalar>(
+    ctx: &Context,
+    values: &[S],
+    omega: f64,
+    fraction: f64,
+) -> Result<Buffer<S>> {
     ctx.run(|| {
         if !omega.is_finite()
             || omega < 0.
             || !fraction.is_finite()
             || !(0. ..=1.).contains(&fraction)
             || values.len() % 7 != 0
-            || values.iter().any(|v| !v.is_finite())
+            || values.iter().any(|v| !Real::is_finite_value(*v))
         {
             return Err(invalid(
                 "invalid hybrid fields, screening or exact-exchange fraction",
             ));
         }
-        let mut out = ctx.allocate::<f64>(product(&[values.len() / 7, 8])?)?;
+        let mut out = ctx.allocate::<S>(product(&[values.len() / 7, 8])?)?;
         for (x, y) in values
             .chunks_exact(7)
             .zip(out.as_mut_slice().chunks_exact_mut(8))

@@ -1,17 +1,17 @@
 //! Orbital-aware molecular ansatz handover between independent geometries.
-use super::{response, QuantumProblem, Scalar, C64};
+use super::{response, QuantumProblem, Scalar};
 use mandacaru_basis::{Basis, Radial};
 use mandacaru_math::{
     product, raised_tolerance, storage::SampleBlocks, Error, Real, Reservation, Result,
 };
-use mandacaru_molecular::{transform::Model, MeanField, MolecularIntegrals};
+use mandacaru_molecular::{real::MolecularReal, transform::Model, MeanField, MolecularIntegrals};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 use std::collections::BTreeMap;
-pub struct Frame<'a, T: Scalar = f64> {
-    pub integrals: &'a MolecularIntegrals,
-    pub reference: &'a MeanField,
-    pub model: &'a Model,
+pub struct Frame<'a, T: Scalar = f64, R: MolecularReal = f64> {
+    pub integrals: &'a MolecularIntegrals<R>,
+    pub reference: &'a MeanField<R>,
+    pub model: &'a Model<R>,
     pub problem: &'a QuantumProblem<T>,
 }
 /// Immutable handover data without an integral cache, Hamiltonian or solver workspace. The angles,
@@ -46,13 +46,14 @@ impl<T: Scalar> Handover<T> {
 }
 /// The orbitals of the molecular engine (`f64`, as it stores them) in the Lowdin-orthonormal
 /// frame, both factors rounded once into `T` and multiplied in it.
-fn lowdin_coefficients<T: Real>(
-    lowdin: &DMatrix<f64>,
-    orbitals: &DMatrix<C64>,
+fn lowdin_coefficients<T: Real, R: MolecularReal>(
+    lowdin: &DMatrix<R>,
+    orbitals: &DMatrix<Complex<R>>,
     spinor: bool,
 ) -> DMatrix<Complex<T>> {
-    let lowdin_c = lowdin.map(|v| Complex::new(T::constant(v), T::ZERO));
-    let orbitals = orbitals.map(|z| Complex::new(T::constant(z.re), T::constant(z.im)));
+    let lowdin_c = lowdin.map(|v| Complex::new(T::constant(v.report()), T::ZERO));
+    let orbitals =
+        orbitals.map(|z| Complex::new(T::constant(z.re.report()), T::constant(z.im.report())));
     if !spinor {
         return lowdin_c * orbitals;
     }
@@ -69,8 +70,8 @@ fn lowdin_coefficients<T: Real>(
     })
 }
 
-pub fn capture<T: Scalar>(
-    previous: Frame<'_, T>,
+pub fn capture<T: Scalar, R: MolecularReal>(
+    previous: Frame<'_, T, R>,
     indices: &[usize],
     parameters: &[T],
 ) -> Result<Handover<T>> {
@@ -117,7 +118,7 @@ pub fn capture<T: Scalar>(
         )?;
         let _work = ctx.reserve(product(&[orb.nrows(), orb.nrows(), element, 8])?)?;
         let coefficients =
-            lowdin_coefficients::<T>(&previous.integrals.lowdin, &orb, previous.model.spinor);
+            lowdin_coefficients::<T, R>(&previous.integrals.lowdin, &orb, previous.model.spinor);
         let basis = Basis::from_orbitals(ctx, previous.integrals.basis.orbitals.clone())?;
         Ok(Handover {
             basis,
@@ -170,9 +171,9 @@ fn refused<T: Scalar>(reason: impl Into<String>, confidence: f64) -> Seed<T> {
 /// the sampled norms, formed in the precision `T` of the frame: the grid contractions run over
 /// point blocks (the previous basis functions evaluated per point and rounded once, the current
 /// stored rows read per block), and the small orbital transforms keep their complex phases.
-fn normalized_overlap<P: Scalar, T: Scalar>(
+fn normalized_overlap<P: Scalar, T: Scalar, R: MolecularReal>(
     previous: &Handover<P>,
-    current: &Frame<'_, T>,
+    current: &Frame<'_, T, R>,
 ) -> Result<DMatrix<Complex<T>>> {
     let ctx = &current.integrals.context;
     let grid = &current.integrals.grid;
@@ -228,7 +229,7 @@ fn normalized_overlap<P: Scalar, T: Scalar>(
         .map(|z| Complex::new(T::constant(z.re.report()), T::constant(z.im.report())));
     let new_orb = response::orbitals(current.reference, current.model)?;
     let new_coeff =
-        lowdin_coefficients::<T>(&current.integrals.lowdin, &new_orb, current.model.spinor);
+        lowdin_coefficients::<T, R>(&current.integrals.lowdin, &new_orb, current.model.spinor);
     let cross_c = cross.map(|v| Complex::new(v, T::ZERO));
     let old_m_c = old_metric.map(|v| Complex::new(v, T::ZERO));
     let new_m_c = new_metric.map(|v| Complex::new(v, T::ZERO));
@@ -412,9 +413,9 @@ fn rename_spinor<T: Real>(
 /// active register, occupation or mapping is `incompatible`. The handover is of the precision `P`
 /// it was captured at and the seed of the precision `T` of the frame it is carried to: each angle
 /// and Hessian entry is rounded once into `T` (the identity when the two are one).
-pub fn carry<T: Scalar, P: Scalar>(
+pub fn carry<T: Scalar, P: Scalar, R: MolecularReal>(
     previous: &Handover<P>,
-    current: Frame<'_, T>,
+    current: Frame<'_, T, R>,
     threshold: f64,
 ) -> Result<Seed<T>> {
     if !threshold.is_finite() || !(0. ..=1.).contains(&threshold) {

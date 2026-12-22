@@ -46,8 +46,7 @@ Extra zetas supply the first, polarization shells at $l+1$ the second.
 | `QZ2P` | 4 | 2 |
 
 An explicit `(n_zeta, n_polarization)` pair works too. Sizes are
-case-insensitive. **The default `size` of `"NAO"` is `"DZP"`**; that of a
-PAW-LCAO basis is `"SZ"`.
+case-insensitive. **The default `size` of `"NAO"`, `"PAW-LCAO"` and `"UPAW-LCAO"` is `"DZP"`.**
 
 The `NAO` dictionary accepts `size`, `r_c`, `n_grid`, `energy_shift` and
 `zeta_split`, and nothing else. `energy_shift` (eV, default 0.03) sets the

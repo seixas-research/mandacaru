@@ -8,15 +8,24 @@ use std::iter::Sum;
 /// The complementary error function of a [`Real`], in its own precision.
 pub trait Erfc: Real {
     fn erfc(self) -> Self;
+    /// The error function, in the precision of the scalar (not `1 - erfc`, which loses the
+    /// small arguments at float32).
+    fn erf(self) -> Self;
 }
 impl Erfc for f64 {
     fn erfc(self) -> Self {
         libm::erfc(self)
     }
+    fn erf(self) -> Self {
+        libm::erf(self)
+    }
 }
 impl Erfc for f32 {
     fn erfc(self) -> Self {
         libm::erfcf(self)
+    }
+    fn erf(self) -> Self {
+        libm::erff(self)
     }
 }
 

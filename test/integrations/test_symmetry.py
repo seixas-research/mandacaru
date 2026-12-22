@@ -215,7 +215,7 @@ def test_the_symmetry_detection_runs_without_a_context_of_its_own():
     assert "P4/mmm" in _native.crystal_symmetry(geometry_value(atoms).native())["international"]
 
 
-def attached(basis="PAW-LCAO", **atoms_options):
+def attached(basis={"name": "PAW-LCAO", "size": "SZ"}, **atoms_options):
     """Water, or a cesium chloride crystal when ``cell`` is given, with a calculator attached."""
     if "cell" in atoms_options:
         atoms = Atoms("CsClCl", scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.3], [0.5, 0.5, 0.7]],
@@ -246,5 +246,5 @@ def test_the_calculator_passes_its_spinor_flag_and_its_moments_to_the_constraint
 
 
 def test_the_calculator_refuses_the_constraint_outside_a_paw_basis():
-    with pytest.raises(ValueError, match="PAW-LCAO or UPAW-LCAO"):
+    with pytest.raises(ValueError, match="PAW-LCAO, UPAW-LCAO or NAO-AE"):
         attached(basis="HAO").calc.symmetry_constraint()

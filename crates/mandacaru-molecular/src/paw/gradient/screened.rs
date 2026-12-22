@@ -43,7 +43,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
         let integrals: &MolecularIntegrals<R> = self.integrals;
         let atoms = self
             .setup
-            .screened_atoms(&integrals.context, omega, fraction)?;
+            .screened_atoms::<R>(&integrals.context, omega, fraction)?;
         let fraction = R::constant(fraction);
         let channels = compensation::screened_channels(self.setup, integrals, omega)?;
         // Screened channels: their U and ionic terms are recomputed under erfc(omega r)/r;
@@ -194,19 +194,20 @@ impl<R: MolecularReal> HybridResponse<'_, R> {
                 let x = &parent.projected[a][o];
                 density[orbital.spin] += x * x.transpose() * orbital.weight;
             }
-            let wide = density.each_ref().map(|d| d.map(|v| v.report()));
-            let terms =
-                self.atoms[s]
-                    .polarization
-                    .evaluate(&integrals.context, &wide[0], &wide[1])?;
+            let terms = R::polarization(
+                &self.atoms[s].polarization,
+                &integrals.context,
+                &density[0],
+                &density[1],
+            )?;
             let fock = [terms.up, terms.down];
             pi.push(
                 occupied
                     .iter()
                     .enumerate()
                     .map(|(o, orbital)| {
-                        let f = ((&fock[orbital.spin] + fock[orbital.spin].transpose()) * 0.5)
-                            .map(R::constant);
+                        let f = (&fock[orbital.spin] + fock[orbital.spin].transpose())
+                            * R::constant(0.5);
                         &f * &parent.projected[a][o] * (R::constant(-2.) * orbital.weight)
                     })
                     .collect(),

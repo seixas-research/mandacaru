@@ -56,32 +56,51 @@ pub fn shape_function<R: Real>(radius: &[R], r_g: R, l: usize) -> Result<Vec<R>>
 /// Interior and exterior radial parts `(inner, outer)` of the compensation multipole potential
 /// without the harmonic (`shape_potential_at = inner + outer`).
 pub fn shape_potential_parts(r: f64, r_g: f64, l: usize) -> (f64, f64) {
-    let prefactor = 4. * PI / (2 * l + 1) as f64;
+    shape_potential_parts_in::<f64>(r, r_g, l)
+}
+
+/// [`shape_potential_parts`] in the scalar `R`. For `R = f64` it is `shape_potential_parts`, bit
+/// for bit.
+pub fn shape_potential_parts_in<R: Real>(r: R, r_g: R, l: usize) -> (R, R) {
+    let prefactor = R::constant(4. * PI) / R::constant((2 * l + 1) as f64);
+    // The floor that keeps `r^(l+1)` off zero: `1e-300` is below float32's range.
+    let tiny = if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+        R::constant(1e-300)
+    } else {
+        R::TINY
+    };
+    let at_least = |value: R, floor: R| if value > floor { value } else { floor };
     if r >= r_g {
-        return (prefactor / r.max(1e-300).powi(l as i32 + 1), 0.);
+        return (prefactor / at_least(r, tiny).powi(l as i32 + 1), R::ZERO);
     }
     let norm = shape_norm(r_g, l);
-    let x = (r / r_g).max(0.);
-    let (mut inner, mut tail) = (0., 0.);
+    let x = at_least(r / r_g, R::ZERO);
+    let (mut inner, mut tail) = (R::ZERO, R::ZERO);
     for (k, c) in [1., -3., 3., -1.].into_iter().enumerate() {
+        let c = R::constant(c);
         let power = (2 * l + 3 + 2 * k) as i32;
-        inner += c * x.powi(power) / power as f64;
+        inner += c * x.powi(power) / R::constant(power as f64);
         let exponent = 2 * k as i32 + 2;
-        tail += c * (1. - x.powi(exponent)) / exponent as f64;
+        tail += c * (R::ONE - x.powi(exponent)) / R::constant(exponent as f64);
     }
     inner *= norm * r_g.powi(2 * l as i32 + 3);
     tail *= norm * r_g * r_g;
-    let enclosed = if r > 0. {
-        inner / r.max(1e-300).powi(l as i32 + 1)
+    let enclosed = if r > R::ZERO {
+        inner / at_least(r, tiny).powi(l as i32 + 1)
     } else {
-        0.
+        R::ZERO
     };
     (prefactor * enclosed, prefactor * r.powi(l as i32) * tail)
 }
 
 /// Pointwise Coulomb potential of `g_L Y_LM` without the harmonic.
 pub fn shape_potential_at(r: f64, r_g: f64, l: usize) -> f64 {
-    let (inner, outer) = shape_potential_parts(r, r_g, l);
+    shape_potential_at_in::<f64>(r, r_g, l)
+}
+
+/// [`shape_potential_at`] in the scalar `R`.
+pub fn shape_potential_at_in<R: Real>(r: R, r_g: R, l: usize) -> R {
+    let (inner, outer) = shape_potential_parts_in(r, r_g, l);
     inner + outer
 }
 

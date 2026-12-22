@@ -6,13 +6,14 @@
 //! Every dense sum runs in column blocks whose bytes are reserved from the
 //! context; the block size follows `Transient::dense_bytes`, never the grid.
 use super::shapes::{visit_lattice, Shapes, Sites, Transient, Units};
-use mandacaru_math::{
-    reciprocal,
-    storage::{ComplexSamples, Precision},
-    Buffer, Context, Result, SpatialGrid,
-};
-use num_complex::{Complex32, Complex64};
+use crate::real::PeriodicReal;
+use mandacaru_math::{reciprocal, storage::Precision, Buffer, Context, Real, Result, SpatialGrid};
+use num_complex::{Complex, Complex64};
 use std::f64::consts::PI;
+
+/// A float32 sum of the dense lattice sums closes its unit after this many times fewer wave
+/// vectors than a float64 one.
+const UNIT_FLOAT32: usize = 64;
 
 /// `4 pi / G^2`, with `G = 0` dropped.
 pub fn coulomb(g: [f64; 3]) -> f64 {
@@ -41,9 +42,20 @@ pub fn truncated_coulomb(g: [f64; 3], radius: f64) -> f64 {
 /// The kernel of `truncation`: [`coulomb`] for a periodic crystal (`None`), [`truncated_coulomb`]
 /// of that radius for a cluster in a box.
 pub fn coulomb_of(g: [f64; 3], truncation: Option<f64>) -> f64 {
+    coulomb_in::<f64>(g, truncation)
+}
+
+/// [`coulomb_of`] at a wave vector in the scalar `R`; at `f64` it is `coulomb_of`, operation for
+/// operation.
+pub fn coulomb_in<R: Real>(g: [R; 3], truncation: Option<f64>) -> R {
+    let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    if g2 <= R::ZERO {
+        return R::ZERO;
+    }
+    let four_pi = R::constant(4. * PI);
     match truncation {
-        None => coulomb(g),
-        Some(radius) => truncated_coulomb(g, radius),
+        None => four_pi / g2,
+        Some(radius) => four_pi * (R::ONE - (g2.sqrt() * R::constant(radius)).cos()) / g2,
     }
 }
 
@@ -58,25 +70,52 @@ pub fn kernel_of(
     grid: &SpatialGrid,
     truncation: Option<f64>,
 ) -> Result<Buffer<f64>> {
-    reciprocal::alias_mean(ctx, grid, move |g| coulomb_of(g, truncation))
+    kernel_in::<f64>(ctx, grid, truncation)
+}
+
+/// [`kernel_of`] in the scalar `R`: the wave vectors rounded once, the kernel and its alias
+/// average formed in `R`.
+pub fn kernel_in<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    truncation: Option<f64>,
+) -> Result<Buffer<R>> {
+    reciprocal::alias_mean_in::<R, R>(ctx, grid, move |g| coulomb_in(g, truncation))
 }
 
 /// The Gaussian ions at `g` (electron sign): `sum_A -Z_A exp(-sigma^2 G^2 / 2) exp(-i G.R_A)`.
 pub fn ion_transform(sites: &Sites, g: [f64; 3]) -> Complex64 {
+    ion_transform_in::<f64>(sites, g)
+}
+
+/// [`ion_transform`] at a wave vector in the scalar `R` (the centers, charges and the width are
+/// rounded once); at `f64` it is `ion_transform`, operation for operation.
+pub fn ion_transform_in<R: Real>(sites: &Sites, g: [R; 3]) -> Complex<R> {
     let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-    let envelope = (-0.5 * sites.sigma * sites.sigma * g2).exp();
-    let mut total = Complex64::default();
+    let sigma = R::constant(sites.sigma);
+    let envelope = (R::constant(-0.5) * sigma * sigma * g2).exp();
+    let mut total = Complex::new(R::ZERO, R::ZERO);
     for atom in sites.atoms {
-        let angle = -(g[0] * atom.center[0] + g[1] * atom.center[1] + g[2] * atom.center[2]);
-        total += Complex64::new(angle.cos(), angle.sin()) * (-atom.charge * envelope);
+        let center = atom.center.map(R::constant);
+        let angle = -(g[0] * center[0] + g[1] * center[1] + g[2] * center[2]);
+        total += Complex::new(angle.cos(), angle.sin()) * (-R::constant(atom.charge) * envelope);
     }
     total
 }
 
 /// The Gaussian ions on the grid's reciprocal set, alias-averaged.
 pub fn ion_charge(ctx: &Context, grid: &SpatialGrid, sites: &Sites) -> Result<Buffer<Complex64>> {
+    ion_charge_in::<f64>(ctx, grid, sites)
+}
+
+/// [`ion_charge`] in the scalar `R`.
+pub fn ion_charge_in<R: Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    sites: &Sites,
+) -> Result<Buffer<Complex<R>>> {
     sites.check()?;
-    reciprocal::alias_mean(ctx, grid, |g| ion_transform(sites, g))
+    reciprocal::alias_mean_in::<R, Complex<R>>(ctx, grid, |g| ion_transform_in(sites, g))
 }
 
 /// Largest wave number `hats` and `ion_charge` evaluate on this grid, aliases
@@ -92,8 +131,14 @@ pub fn max_wavenumber(ctx: &Context, grid: &SpatialGrid) -> Result<f64> {
         .fold(0., f64::max))
 }
 
-fn columns(ctx: &Context, rows: usize) -> usize {
-    (Transient::of(ctx).dense_bytes / (rows * 16 + 64)).max(1)
+/// The bytes one wave vector of a block of `rows` transforms holds in the scalar `R` (16 per row
+/// at float64).
+fn vector_bytes<R>(rows: usize) -> usize {
+    rows * 2 * std::mem::size_of::<R>() + 64
+}
+
+fn columns<R>(ctx: &Context, rows: usize) -> usize {
+    (Transient::of(ctx).dense_bytes / vector_bytes::<R>(rows)).max(1)
 }
 
 /// `(channels, n)` row-major: every channel's compensation shape on the grid's
@@ -105,16 +150,27 @@ pub fn hats(
     shapes: &Shapes,
     sites: &Sites,
 ) -> Result<Buffer<Complex64>> {
+    hats_in::<f64>(ctx, grid, shapes, sites)
+}
+
+/// [`hats`] in the scalar `R`, formed and alias-averaged in `R` (the shape tables are `R`'s).
+pub fn hats_in<R: PeriodicReal>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    shapes: &Shapes<R>,
+    sites: &Sites,
+) -> Result<Buffer<Complex<R>>> {
     sites.check()?;
     let rows = sites.channels.len();
     let shape = grid.index.shape();
     let n = grid.index.points();
-    let mut out = ctx.allocate::<Complex64>(rows * n)?;
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut out = ctx.allocate::<Complex<R>>(rows * n)?;
     if rows == 0 {
         return Ok(out);
     }
-    let block = columns(ctx, rows);
-    let _scratch = ctx.reserve(mandacaru_math::product(&[block, rows * 16 + 64])?)?;
+    let block = columns::<R>(ctx, rows);
+    let _scratch = ctx.reserve(mandacaru_math::product(&[block, vector_bytes::<R>(rows)])?)?;
     let b = reciprocal::reciprocal_cell(grid)?;
     for start in (0..n).step_by(block) {
         let vectors: Vec<[f64; 3]> = (start..(start + block).min(n))
@@ -123,15 +179,15 @@ pub fn hats(
         shapes.transforms(sites, &vectors, &mut out.as_mut_slice()[start..], n)?;
     }
     let table = reciprocal::alias_table(ctx, grid)?;
-    let mut alias = vec![Complex64::default(); block.min(table.len()).max(1) * rows];
+    let mut alias = vec![zero; block.min(table.len()).max(1) * rows];
     for range in table.blocks(block) {
         let count = range.len();
         if alias.len() < count * rows {
-            alias.resize(count * rows, Complex64::default());
+            alias.resize(count * rows, zero);
         }
         shapes.transforms(sites, &table.vectors[range.clone()], &mut alias, count)?;
         for row in 0..rows {
-            table.combine(
+            table.combine_in::<R, Complex<R>>(
                 &mut out.as_mut_slice()[row * n..(row + 1) * n],
                 range.clone(),
                 &alias[row * count..(row + 1) * count],
@@ -141,68 +197,11 @@ pub fn hats(
     Ok(out)
 }
 
-/// [`hats`] stored in the requested [`Precision`]. For `Precision::Float32`, writes directly into a
-/// `Complex32` buffer without materializing a full `(channels, n)` `Complex64` allocation.
-pub fn hats_samples(
-    ctx: &Context,
-    grid: &SpatialGrid,
-    shapes: &Shapes,
-    sites: &Sites,
-    precision: Precision,
-) -> Result<ComplexSamples> {
-    if precision == Precision::Float64 {
-        return hats(ctx, grid, shapes, sites).map(ComplexSamples::Float64);
-    }
-    sites.check()?;
-    let rows = sites.channels.len();
-    let shape = grid.index.shape();
-    let n = grid.index.points();
-    let mut out = ctx.allocate::<Complex32>(mandacaru_math::product(&[rows, n])?)?;
-    if rows == 0 {
-        return Ok(ComplexSamples::Float32(out));
-    }
-    let block = columns(ctx, rows);
-    let _scratch = ctx.reserve(mandacaru_math::product(&[block, rows * 16 + 64])?)?;
-    let b = reciprocal::reciprocal_cell(grid)?;
-    let mut block_buf = vec![Complex64::default(); block.min(n).max(1) * rows];
-    for start in (0..n).step_by(block) {
-        let count = (start + block).min(n) - start;
-        let vectors: Vec<[f64; 3]> = (start..start + count)
-            .map(|at| reciprocal::box_vector(&b, shape, at))
-            .collect();
-        shapes.transforms(sites, &vectors, &mut block_buf[..rows * count], count)?;
-        for row in 0..rows {
-            let dst = &mut out.as_mut_slice()[row * n + start..row * n + start + count];
-            let src = &block_buf[row * count..(row + 1) * count];
-            for (d, s) in dst.iter_mut().zip(src) {
-                *d = Complex32::new(s.re as f32, s.im as f32);
-            }
-        }
-    }
-    let table = reciprocal::alias_table(ctx, grid)?;
-    let mut alias = vec![Complex64::default(); block.min(table.len()).max(1) * rows];
-    for range in table.blocks(block) {
-        let count = range.len();
-        if alias.len() < count * rows {
-            alias.resize(count * rows, Complex64::default());
-        }
-        shapes.transforms(sites, &table.vectors[range.clone()], &mut alias, count)?;
-        for row in 0..rows {
-            table.combine_f32(
-                &mut out.as_mut_slice()[row * n..(row + 1) * n],
-                range.clone(),
-                &alias[row * count..(row + 1) * count],
-            );
-        }
-    }
-    Ok(ComplexSamples::Float32(out))
-}
-
 /// `U[a, b]` (row-major, `channels x channels`), `U_ion[a]` and `E_ion`.
-pub struct Couplings {
-    pub u: Buffer<Complex64>,
-    pub u_ion: Buffer<Complex64>,
-    pub e_ion: f64,
+pub struct Couplings<R: Real = f64> {
+    pub u: Buffer<Complex<R>>,
+    pub u_ion: Buffer<Complex<R>>,
+    pub e_ion: R,
 }
 
 /// `U[a,b] = (1/Omega) sum_{G != 0, |G| <= cutoff} g_a^*(G) (4 pi / G^2) g_b(G)`
@@ -226,38 +225,73 @@ pub fn couplings_of(
     cutoff: f64,
     truncation: Option<f64>,
 ) -> Result<Couplings> {
+    couplings_in::<f64>(ctx, shapes, sites, cutoff, truncation)
+}
+
+/// [`couplings_of`] in the scalar `R`: the shape transforms, the kernel, the products and the
+/// running sums are `R`'s. A float32 sum closes its unit every `UNIT_FLOAT32` times fewer wave
+/// vectors than the float64 one (a long sequential float32 sum of positive terms loses
+/// `sqrt(n)` epsilons); the float64 grouping is untouched.
+pub fn couplings_in<R: PeriodicReal>(
+    ctx: &Context,
+    shapes: &Shapes<R>,
+    sites: &Sites,
+    cutoff: f64,
+    truncation: Option<f64>,
+) -> Result<Couplings<R>> {
     sites.check()?;
     let rows = sites.channels.len();
-    let volume = sites.volume();
-    let mut u = ctx.allocate::<Complex64>(rows * rows)?;
-    let mut u_ion = ctx.allocate::<Complex64>(rows)?;
-    let mut e_ion = 0.;
-    let per_vector = rows.max(1) * 16 + 64;
-    let block = Transient::of(ctx).chunk(per_vector);
-    let _scratch = ctx.reserve(mandacaru_math::product(&[block, rows * 16 + 64])?)?;
-    let _running = ctx.reserve(mandacaru_math::product(&[rows * rows + rows, 16])?)?;
-    let mut f = vec![Complex64::default(); rows * block];
-    let mut weighted = vec![Complex64::default(); block];
-    let (mut k, mut ion) = (vec![0.; block], vec![Complex64::default(); block]);
+    let volume = R::constant(sites.volume());
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut u = ctx.allocate::<Complex<R>>(rows * rows)?;
+    let mut u_ion = ctx.allocate::<Complex<R>>(rows)?;
+    let mut e_ion = R::ZERO;
+    let per_vector = vector_bytes::<R>(rows.max(1));
+    let finer = if R::PRECISION == Precision::Float32 {
+        UNIT_FLOAT32
+    } else {
+        1
+    };
+    let unit = Transient::unit(per_vector * finer);
+    let block = Transient::of(ctx).chunk(per_vector).min(unit);
+    let _scratch = ctx.reserve(mandacaru_math::product(&[block, vector_bytes::<R>(rows)])?)?;
+    let _running = ctx.reserve(mandacaru_math::product(&[
+        rows * rows + rows,
+        2 * std::mem::size_of::<R>(),
+    ])?)?;
+    let mut f = vec![zero; rows * block];
+    let mut weighted = vec![zero; block];
+    let (mut k, mut ion) = (vec![R::ZERO; block], vec![zero; block]);
     // The running sums of the open unit, added to `u` and `u_ion` when it closes.
-    let mut unit_u = vec![Complex64::default(); rows * rows];
-    let mut unit_ion = vec![Complex64::default(); rows];
-    let close = |total: &mut [Complex64], running: &mut [Complex64]| {
+    let mut unit_u = vec![zero; rows * rows];
+    let mut unit_ion = vec![zero; rows];
+    let close = |total: &mut [Complex<R>], running: &mut [Complex<R>]| {
         for (t, r) in total.iter_mut().zip(running.iter_mut()) {
             *t += *r;
-            *r = Complex64::default();
+            *r = zero;
         }
     };
-    let mut units = Units::new(Transient::unit(per_vector));
+    // `E_ion` follows the same grouping at float32 (its terms are all positive, so a sequential
+    // float32 sum over every wave vector loses `sqrt(n)` epsilons); the float64 sum stays one
+    // sequential accumulator, bit for bit.
+    let grouped = R::PRECISION == Precision::Float32;
+    let mut unit_e = R::ZERO;
+    let mut units = Units::new(unit);
     visit_lattice(&sites.reciprocal()?, cutoff, true, block, &mut |all| {
         for (piece, closes) in units.pieces(all.len()) {
             let vectors = &all[piece];
             let m = vectors.len();
             shapes.transforms(sites, vectors, &mut f[..rows * m], m)?;
             for (g, v) in vectors.iter().enumerate() {
-                k[g] = coulomb_of(*v, truncation);
-                ion[g] = ion_transform(sites, *v);
-                e_ion += 0.5 * k[g] * ion[g].norm_sqr();
+                let v = v.map(R::constant);
+                k[g] = coulomb_in(v, truncation);
+                ion[g] = ion_transform_in(sites, v);
+                let term = R::constant(0.5) * k[g] * ion[g].norm_sqr();
+                if grouped {
+                    unit_e += term;
+                } else {
+                    e_ion += term;
+                }
             }
             for a in 0..rows {
                 for g in 0..m {
@@ -279,6 +313,7 @@ pub fn couplings_of(
             if closes {
                 close(u.as_mut_slice(), &mut unit_u);
                 close(u_ion.as_mut_slice(), &mut unit_ion);
+                e_ion += std::mem::replace(&mut unit_e, R::ZERO);
             }
         }
         Ok(())
@@ -286,6 +321,26 @@ pub fn couplings_of(
     if units.open() {
         close(u.as_mut_slice(), &mut unit_u);
         close(u_ion.as_mut_slice(), &mut unit_ion);
+        e_ion += std::mem::replace(&mut unit_e, R::ZERO);
+    }
+    if let Some(radius) = truncation {
+        // The sums above leave out `G = 0`, where a periodic crystal's neutral cell has no term.
+        // A cluster in a box has it: the interaction of the compact charges among themselves is
+        // the whole `1 / r` inside the cut, and the density's own interaction with them and with
+        // itself is solved in open space on the grid ([`crate::solver::open`]), not by the
+        // kernel, so nothing else carries the `G = 0` term of the kernel's `2 pi R^2` times the
+        // product of their charges.
+        let k0 = R::constant(2. * PI * radius * radius);
+        let mut at_zero = vec![zero; rows];
+        shapes.transforms(sites, &[[0.; 3]], &mut at_zero, 1)?;
+        let ion_zero = ion_transform_in(sites, [R::ZERO; 3]);
+        e_ion += R::constant(0.5) * k0 * ion_zero.norm_sqr();
+        for a in 0..rows {
+            for b in a..rows {
+                u.as_mut_slice()[a * rows + b] += at_zero[a].conj() * k0 * at_zero[b];
+            }
+            u_ion.as_mut_slice()[a] += at_zero[a].conj() * k0 * ion_zero;
+        }
     }
     for a in 0..rows {
         for b in a..rows {

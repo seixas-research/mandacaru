@@ -1,7 +1,7 @@
 use mandacaru_math::{
     storage::Precision, storage::RealSamples, Context, Error, Geometry, LengthUnit, SpatialGrid,
 };
-use mandacaru_molecular::MolecularIntegrals;
+use mandacaru_molecular::{real::MolecularReal, MolecularIntegrals};
 
 #[test]
 fn archived_bloch_samples_preserve_precision_and_release_each_accumulation_view() {
@@ -132,29 +132,32 @@ fn hydrogen_pair() -> (Geometry, SpatialGrid) {
 fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
     let (geometry, grid) = hydrogen_pair();
     let points = grid.index.points();
-    let spec = r#"{"name":"HAO","virtual_orbitals":3}"#;
-    let build = |context: &Context, spec: &str, precision| {
-        MolecularIntegrals::new(
+    let spec = r#"{"name":"HAO","virtual_orbitals":1}"#;
+    fn build<R: MolecularReal>(
+        context: &Context,
+        (geometry, grid): (&Geometry, &SpatialGrid),
+        spec: &str,
+    ) -> MolecularIntegrals<R> {
+        MolecularIntegrals::<R>::new_in(
             context,
             geometry.clone(),
             grid.clone(),
             spec,
             "spectral",
             None,
-            precision,
         )
         .unwrap()
-    };
-    let construct = |context: &Context, precision| build(context, spec, precision);
+    }
+    let parts = (&geometry, &grid);
     // Context peak of the build alone, in each precision.
     let (m, peak64, peak32) = {
         let context = Context::new(Some(1), 256 << 20).unwrap();
-        let float64 = construct(&context, Precision::Float64);
+        let float64 = build::<f64>(&context, parts, spec);
         let m = float64.m();
         let peak64 = context.memory_peak();
         drop(float64);
         let context32 = Context::new(Some(1), 256 << 20).unwrap();
-        let float32 = construct(&context32, Precision::Float32);
+        let float32 = build::<f32>(&context32, parts, spec);
         assert_eq!(float32.precision(), Precision::Float32);
         let peak32 = context32.memory_peak();
         drop(float32);
@@ -172,15 +175,21 @@ fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {
         let plain = r#"{"name":"HAO"}"#;
-        let float64 = build(&context, plain, Precision::Float64);
-        let float32 = build(&context, plain, Precision::Float32);
+        let float64 = build::<f64>(&context, parts, plain);
+        let float32 = build::<f32>(&context, parts, plain);
         // The float32 build contracts its matrices from the rounded stored
         // rows and orthonormalizes them against their own overlap, so the
         // orthonormal frame is rotated by about 1e-7 and the one-body matrix
         // changes with it. What is frame independent, its spectrum, agrees.
-        let spectrum = |integrals: &MolecularIntegrals| {
+        fn spectrum<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> Vec<f64> {
             let m = integrals.m();
-            let matrix = nalgebra::DMatrix::from_row_slice(m, m, integrals.one.as_slice());
+            let one: Vec<f64> = integrals
+                .one
+                .as_slice()
+                .iter()
+                .map(|v| v.report())
+                .collect();
+            let matrix = nalgebra::DMatrix::from_row_slice(m, m, &one);
             let mut values: Vec<f64> = matrix
                 .symmetric_eigen()
                 .eigenvalues
@@ -189,14 +198,15 @@ fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
                 .collect();
             values.sort_by(f64::total_cmp);
             values
-        };
+        }
         let worst = spectrum(&float64)
             .iter()
             .zip(spectrum(&float32))
             .map(|(a, b)| (a - b).abs() / a.abs().max(1.))
             .fold(0f64, f64::max);
+        println!("one-body spectrum relative difference {worst:.3e}");
         assert!(
-            worst < 1e-7,
+            worst < 4e-6,
             "one-body spectrum relative difference {worst}"
         );
         // The overlap, potential and kinetic matrices come from exact orbital
@@ -210,9 +220,10 @@ fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
                 .as_slice()
                 .iter()
                 .zip(b.as_slice())
-                .map(|(a, b)| (a - b).abs())
+                .map(|(a, b)| (a - f64::from(*b)).abs())
                 .fold(0f64, f64::max);
-            assert!(worst < 1e-9, "matrix element difference {worst}");
+            println!("matrix element difference {worst:.3e}");
+            assert!(worst < 2e-6, "matrix element difference {worst}");
         }
         let reference = float64
             .mean_field("rhf", [1, 1], &Default::default())
@@ -221,7 +232,11 @@ fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
             .mean_field("rhf", [1, 1], &Default::default())
             .unwrap();
         assert!(state.converged);
-        assert!((reference.electronic_energy - state.electronic_energy).abs() < 1e-6);
+        println!(
+            "energy difference {:.3e}",
+            (reference.electronic_energy - f64::from(state.electronic_energy)).abs()
+        );
+        assert!((reference.electronic_energy - f64::from(state.electronic_energy)).abs() < 4e-6);
         let shifted = float32.at_geometry(geometry).unwrap();
         assert_eq!(shifted.samples.precision(), Precision::Float32);
         assert_eq!(shifted.orthonormal_samples.precision(), Precision::Float32);

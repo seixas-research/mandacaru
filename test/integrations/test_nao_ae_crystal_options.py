@@ -1,0 +1,113 @@
+"""The options of a ``NAO-AE`` crystal: each one either works or raises ``NotImplementedError`` naming it;
+none is ignored. A k mesh of a quantum method reports the energy per cell, and the mean-field
+Hartree-Fock crystal runs."""
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+from mandacaru import Mandacaru
+
+BASIS = {"name": "NAO-AE", "tier": 0, "integration_level": 0}
+HARTREE = 27.211386245988
+
+
+def helium(size=4.5, copies=1, pbc=True, **options):
+    atoms = Atoms("He" * copies, positions=[[i * size, 0, 0] for i in range(copies)], cell=[size * copies, size, size], pbc=pbc)
+    atoms.center()
+    method = options.pop("method", "dft")
+    atoms.calc = Mandacaru(method=method, grid_spacing=0.3, basis=BASIS, **options)
+    return atoms
+
+
+@pytest.mark.parametrize("name,options,method", [
+    ("vdw", {"vdw": "ts"}, "dft"),
+    ("periodic_scf_options", {"periodic_scf_options": {"mixing": 0.3}}, "dft"),
+    ("smearing", {"smearing": "gaussian"}, "dft"),
+    ("active_space", {"active_space": {"orbitals": 1}}, "dft"),
+    ("localization", {"embedding": {"active_atoms": [0], "localization": "spade"}}, "vqe"),
+    ("ghf", {}, "ghf"),
+])
+def test_an_option_a_crystal_does_not_build_raises_naming_it(name, options, method):
+    atoms = helium(kpts=(1, 1, 1), method=method, **options)
+    with pytest.raises(NotImplementedError, match=name):
+        atoms.get_potential_energy()
+
+
+def test_a_slab_raises():
+    with pytest.raises(NotImplementedError, match="periodic along some axes only"):
+        helium(pbc=[True, True, False], kpts=(1, 1, 1)).get_potential_energy()
+
+
+def test_the_energy_of_a_k_mesh_of_a_quantum_method_is_per_cell():
+    """A Gamma-centered 2x1x1 mesh of one helium cell has the energy per cell of the 2-cell supercell at Gamma
+    (the exchange of a cell depends on its size, so the one-cell Gamma energy is not the reference)."""
+    two = helium(copies=2, kpts=(1, 1, 1), method="rhf")
+    mesh = helium(kpts={"size": (2, 1, 1), "gamma": True}, method="rhf")
+    assert abs(mesh.get_potential_energy() - two.get_potential_energy() / 2) < 1e-3
+    assert list(mesh.calc.result._raw["weights"]) and len(mesh.calc.get_ibz_k_points()) == len(mesh.calc.result._raw["weights"])
+    folded = helium(kpts={"size": (2, 1, 1), "gamma": True}, method="vqe", active_space={"orbitals": 2}).get_potential_energy()
+    assert -0.5 < folded - mesh.get_potential_energy() <= 1e-6  # correlated below Hartree-Fock, per cell (undivided it is twice as deep)
+
+
+def test_the_levels_of_a_crystal_are_read_through_the_ase_calls():
+    """Eigenvalues at the SCF k-points, their weights and the Fermi level of a hydrogen cell (two bands)."""
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[4.0] * 3, pbc=True)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+    atoms.get_potential_energy()
+    calc = atoms.calc
+    levels = calc.get_eigenvalues(kpt=0, spin=0)
+    assert (calc.get_number_of_spins(), calc.get_number_of_bands(), len(calc.get_ibz_k_points())) == (1, 2, 1)
+    assert calc.get_k_point_weights().sum() == pytest.approx(1.0)
+    assert levels[0] < calc.get_fermi_level() < levels[1]
+
+
+def test_the_partial_charges_of_a_crystal_are_mulliken_charges_that_sum_to_the_cell_charge():
+    atoms = Atoms("HF", positions=[[0, 0, 0], [0, 0, 0.92]], cell=[4.5] * 3, pbc=True)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+    atoms.get_potential_energy()
+    charges = atoms.get_charges()
+    assert abs(charges.sum()) < 1e-3 and charges[0] > 0.05 and charges[1] < -0.05
+    assert atoms.calc.result.partial_charges("becke")["charges"].sum() == pytest.approx(0.0, abs=1e-3)
+    with pytest.raises(NotImplementedError, match="mulliken"):
+        atoms.calc.result.partial_charges("hirshfeld")
+
+
+def test_a_free_moment_crystal_keeps_the_moment_of_its_start():
+    atoms = Atoms("H", positions=[[0, 0, 0]], cell=[6.0] * 3, pbc=True)
+    atoms.set_initial_magnetic_moments([1.0])
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False, periodic_scf_options={"free_moment": True})
+    atoms.get_potential_energy()
+    assert atoms.calc.result._raw["magnetic_moment"] == pytest.approx(1.0, abs=1e-2)
+
+
+def test_the_band_structure_along_a_path_through_the_scf_k_points_gives_the_scf_levels():
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3.0, 3.0, 3.0], pbc=True)
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis={"name": "NAO-AE", "tier": 0, "integration_level": 0}, kpts=(3, 1, 1), trace=False)
+    atoms.get_potential_energy()
+    levels = atoms.calc.get_eigenvalues(kpt=0)
+    bands = atoms.calc.band_structure(path=[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], npoints=2)
+    assert np.allclose(np.asarray(bands.energies)[0, 0], levels, atol=1e-4)
+
+
+def test_the_per_atom_moments_of_a_spin_polarized_crystal_sum_to_its_moment():
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 3.0]], cell=[8.0, 8.0, 8.0], pbc=True)
+    atoms.set_initial_magnetic_moments([1.0, 1.0])
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+    atoms.get_potential_energy()
+    moments = atoms.get_magnetic_moments()
+    assert moments.sum() == pytest.approx(2.0, abs=0.2) and (moments > 0.5).all()
+
+
+def test_the_density_of_a_crystal_integrates_to_its_electrons_and_the_spin_density_to_its_moment(tmp_path):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3.0, 3.0, 3.0], pbc=True)
+    atoms.set_initial_magnetic_moments([1.0, 1.0])
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+    atoms.get_potential_energy()
+    density = atoms.calc.result.volumetric_field("density", grid=(24, 24, 24))
+    spin = atoms.calc.result.volumetric_field("spin_density", grid=(24, 24, 24))
+    assert density.integral == pytest.approx(2.0, abs=0.02) and spin.integral == pytest.approx(2.0, abs=0.02)
+    density.write(str(tmp_path / "rho.cube"))
+    assert (tmp_path / "rho.cube").stat().st_size > 1000

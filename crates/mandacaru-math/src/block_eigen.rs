@@ -247,10 +247,8 @@ impl<T: Real> Basis<T> {
             Complex::new(T::ONE, T::ZERO),
         );
         for _ in 0..2 {
-            crate::gemm::temp_site("po_c");
             let c = complex_matmul(true, &self.sv, 0..count, w, 0..k)?;
             for (target, basis) in [(&mut *w, &self.v), (&mut *sw, &self.sv)] {
-                crate::gemm::temp_site("po_upd");
                 complex_multiply(
                     false,
                     complex_columns(basis, 0..count),
@@ -407,17 +405,12 @@ pub fn lowest<T: Real, Op: HermitianPair<T>>(
     loop {
         iterations += 1;
         let m = basis.size;
-        crate::gemm::temp_site("hs");
         let hs = hermitized(complex_matmul(true, &basis.v, 0..m, &basis.hv, 0..m)?);
-        crate::gemm::temp_site("ss");
         let ss = hermitized(complex_matmul(true, &basis.v, 0..m, &basis.sv, 0..m)?);
         let (theta, coefficients) = subspace(hs, ss)?;
         let c = coefficients.columns(0, bands).into_owned();
-        crate::gemm::temp_site("x");
         let x = complex_matmul(false, &basis.v, 0..m, &c, 0..bands)?;
-        crate::gemm::temp_site("hx");
         let hx = complex_matmul(false, &basis.hv, 0..m, &c, 0..bands)?;
-        crate::gemm::temp_site("sx");
         let sx = complex_matmul(false, &basis.sv, 0..m, &c, 0..bands)?;
         // The residuals and the floor the arithmetic resolves them to.
         let mut residual = hx.clone();

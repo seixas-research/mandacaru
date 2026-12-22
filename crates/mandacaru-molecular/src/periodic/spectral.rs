@@ -1,6 +1,7 @@
 use super::momentum::BlochBasis;
 use super::*;
 use mandacaru_algebra::Scalar;
+use mandacaru_math::gemm::running_sum;
 use num_complex::Complex;
 
 /// The Lehmann spectral function of a correlated supercell state at the mesh points:
@@ -16,21 +17,16 @@ pub struct BlochSpectral<T: Scalar = f64> {
     pub parts: crate::spectral::Spectral<T>,
 }
 
-/// A 64-bit coefficient of a Bloch operator (geometry data) rounded once into the run's type.
-fn entered<T: Scalar>(value: C64) -> Complex<T> {
-    Complex::new(T::constant(value.re), T::constant(value.im))
-}
-
 /// `A(k, omega)` of `state` (occupation form, the model's spin-orbital order) in the supercell
 /// model `model` built on the orbitals of `mean_field`. The model must span every supercell
 /// orbital with no frozen core and no rotation, since the Bloch operators are expansions over
 /// all of them; `kpoints` must be mesh points (the commensurate ones are the only ones a
 /// supercell state resolves).
-pub fn bloch_spectral<T: Scalar>(
+pub fn bloch_spectral<T: MolecularReal>(
     ctx: &Context,
-    integrals: &MolecularIntegrals,
-    mean_field: &crate::MeanField,
-    model: &crate::transform::Model,
+    integrals: &MolecularIntegrals<T>,
+    mean_field: &crate::MeanField<T>,
+    model: &crate::transform::Model<T>,
     state: &crate::spectral::OccupationState<T>,
     kpoints: &[[f64; 3]],
     krylov: usize,
@@ -74,7 +70,7 @@ pub fn bloch_spectral<T: Scalar>(
             .bloch_orbitals
             .as_ref()
             .unwrap_or(&mean_field.model_orbitals);
-        let blocks: Vec<Vec<DMatrix<C64>>> = (0..2)
+        let blocks: Vec<Vec<DMatrix<Complex<T>>>> = (0..2)
             .map(|s| {
                 let rows = spinors.rows(s * m, m).into_owned();
                 supercell.bloch_operators(&cells, &rows, kpoints)
@@ -85,7 +81,7 @@ pub fn bloch_spectral<T: Scalar>(
             for nu in 0..cells.n_primitive {
                 let row = |s: usize| {
                     (0..2 * m)
-                        .map(|p| entered(blocks[s][k][(nu, p)]))
+                        .map(|p| blocks[s][k][(nu, p)])
                         .collect::<Vec<_>>()
                 };
                 rows.push([row(0), row(1)]);
@@ -108,7 +104,7 @@ pub fn bloch_spectral<T: Scalar>(
     let mut rows = Vec::with_capacity(kpoints.len() * cells.n_primitive);
     for w in &operators {
         for nu in 0..cells.n_primitive {
-            rows.push((0..m).map(|p| entered(w[(nu, p)])).collect::<Vec<_>>());
+            rows.push((0..m).map(|p| w[(nu, p)]).collect::<Vec<_>>());
         }
     }
     let parts =
@@ -237,7 +233,7 @@ impl<T: Scalar> BlochSpectral<T> {
     }
 }
 
-impl crate::MeanField {
+impl<R: MolecularReal> crate::MeanField<R> {
     /// The `k`-space Bloch model of a generalized (spinor) reference of a spin-orbit crystal: the
     /// Bloch sums of each spin block (`I2 x U`) block-diagonalize its `2m x 2m` Fock by crystal
     /// momentum (checked; spin-orbit coupling conserves it, not the spin), each `2n x 2n` block
@@ -254,11 +250,11 @@ impl crate::MeanField {
     /// leaves diagonal and conserved are attached; without it none is.
     fn spinor_bloch_model(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: Option<&str>,
         representation: crate::double_factorized::Representation,
     ) -> Result<(
-        Arc<crate::transform::Model>,
+        Arc<crate::transform::Model<R>>,
         mandacaru_algebra::CrystalMomentum,
     )> {
         use crate::active::{core_orbitals, indices, ActiveSpaceMethod};
@@ -310,8 +306,8 @@ impl crate::MeanField {
         // `I2 x U`: column `s m + q n + b` is the Bloch sum of primitive orbital `b`, momentum `q`,
         // spin `s`.
         let translations = supercell.cell_translations();
-        let norm = 1. / (nk as f64).sqrt();
-        let mut u = DMatrix::<C64>::zeros(n, n);
+        let norm = R::ONE / R::constant(nk as f64).root();
+        let mut u = DMatrix::<Complex<R>>::zeros(n, n);
         let mut momenta = Vec::with_capacity(nk);
         for q0 in 0..mesh[0] {
             for q1 in 0..mesh[1] {
@@ -320,14 +316,17 @@ impl crate::MeanField {
                     momenta.push([q0, q1, q2]);
                     for mu in 0..m {
                         let t = translations[cells.cell[mu]];
-                        let phase = 2.
-                            * PI
-                            * (q0 as f64 * t[0] / mesh[0] as f64
-                                + q1 as f64 * t[1] / mesh[1] as f64
-                                + q2 as f64 * t[2] / mesh[2] as f64);
+                        // The angle is the geometry of the mesh, rounded once; the phase is
+                        // formed in the scalar of the run.
+                        let angle = R::constant(
+                            2. * PI
+                                * (q0 as f64 * t[0] / mesh[0] as f64
+                                    + q1 as f64 * t[1] / mesh[1] as f64
+                                    + q2 as f64 * t[2] / mesh[2] as f64),
+                        );
+                        let phase = Complex::new(norm * angle.cos(), norm * angle.sin());
                         for s in 0..2 {
-                            u[(s * m + mu, s * m + q * np + cells.orbital[mu])] =
-                                C64::from_polar(norm, phase);
+                            u[(s * m + mu, s * m + q * np + cells.orbital[mu])] = phase;
                         }
                     }
                 }
@@ -335,13 +334,18 @@ impl crate::MeanField {
         }
         let levels = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
             n,
-            self.energies[0].iter().map(|v| C64::new(*v, 0.)),
+            self.energies[0].iter().map(|v| Complex::new(*v, R::ZERO)),
         ));
+        let half = Complex::new(R::constant(0.5), R::ZERO);
         let fock = u.adjoint() * coefficients * levels * coefficients.adjoint() * &u;
         let momentum_of = |r: usize| (r % m) / np;
+        // A block coupling the rounding of the scalar's arithmetic is not a broken symmetry.
+        let coupling = mandacaru_math::gemm::raised_tolerance::<R>(1e-6, 64);
         for r in 0..n {
             for c in 0..n {
-                if momentum_of(r) != momentum_of(c) && fock[(r, c)].norm() > 1e-6 {
+                if momentum_of(r) != momentum_of(c)
+                    && nalgebra::ComplexField::modulus(fock[(r, c)]) > coupling
+                {
                     return Err(invalid(
                         "the spinor mean-field Fock matrix breaks crystal translation symmetry across k-blocks",
                     ));
@@ -354,9 +358,9 @@ impl crate::MeanField {
                 .flat_map(|s| (0..np).map(move |b| s * m + q * np + b))
                 .collect();
             let block = DMatrix::from_fn(2 * np, 2 * np, |i, j| fock[(slots[i], slots[j])]);
-            let (values, vectors) = eigen((&block + block.adjoint()) * C64::new(0.5, 0.))?;
+            let (values, vectors) = eigen((&block + block.adjoint()) * half)?;
             for b in 0..2 * np {
-                let column: Vec<C64> = (0..n)
+                let column: Vec<Complex<R>> = (0..n)
                     .map(|row| {
                         slots
                             .iter()
@@ -369,13 +373,13 @@ impl crate::MeanField {
             }
         }
         orbitals.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
+            a.0.total_order(b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
         // Canonical spinor slot layout: pair `p` occupies slots `p` and `m + p`, so the reference
         // determinant occupies `[0..n_a, m..m + n_b]`, the `n_e` lowest-energy Bloch spinors.
-        let mut bloch = DMatrix::<C64>::zeros(n, n);
+        let mut bloch = DMatrix::<Complex<R>>::zeros(n, n);
         let mut labels = vec![[0i64; 3]; n];
         let mut sorted_energies = Vec::with_capacity(n);
         for (idx, (energy, k, _, values)) in orbitals.into_iter().enumerate() {
@@ -398,10 +402,17 @@ impl crate::MeanField {
             let order: Vec<usize> = (0..n)
                 .map(|s| if s % 2 == 0 { s / 2 } else { m + s / 2 })
                 .collect();
+            // The levels as reported (the clusters are read off numbers, not computed with).
             let keyed: Vec<f64> = sorted_energies
                 .iter()
                 .enumerate()
-                .map(|(s, e)| if s < electrons { *e } else { *e + 1e3 })
+                .map(|(s, e)| {
+                    if s < electrons {
+                        e.report()
+                    } else {
+                        e.report() + 1e3
+                    }
+                })
                 .collect();
             let detection = super::symmetry::supercell_detection(integrals)?;
             let mut sorted = DMatrix::from_fn(n, n, |r, c| bloch[(r, order[c])]);
@@ -427,7 +438,7 @@ impl crate::MeanField {
                 integrals, &detection, &bloch,
             )?);
         }
-        let attach = |model: &mut crate::transform::Model, active: &[usize]| -> Result<()> {
+        let attach = |model: &mut crate::transform::Model<R>, active: &[usize]| -> Result<()> {
             if let Some(reps) = &characters {
                 model.crystal_point_symmetry = super::symmetry::verified_point_symmetry(
                     &reps.labels,
@@ -541,19 +552,19 @@ impl crate::MeanField {
         if frozen.iter().any(|&k| k >= full) {
             return Err(invalid("frozen Kramers pairs must be fully occupied"));
         }
-        let mut mp2_rotation = DMatrix::<C64>::identity(n, n);
+        let mut mp2_rotation = DMatrix::<Complex<R>>::identity(n, n);
         let mut mp2_occupations = Vec::new();
         let mut mp2_energy = None;
         let mut mp2_occ_density = None;
         if method == ActiveSpaceMethod::Mp2 {
-            let eri = integrals.eri()?;
+            let eri = R::whole_eri(integrals)?;
             let mp2 = crate::correlation::spinor_natural_orbitals(
                 &integrals.context,
                 &eri,
                 &bloch,
                 &sorted_energies,
                 electrons,
-                integrals.exchange_madelung()?,
+                R::constant(integrals.exchange_madelung()?),
                 Some((mesh, &labels)),
             )?;
             bloch = &bloch * &mp2.rotation;
@@ -566,7 +577,7 @@ impl crate::MeanField {
             mp2_occ_density = Some(mp2.occupied_density);
             if let Some(t) = threshold {
                 for (k, &occ) in mp2_occupations[..full].iter().enumerate() {
-                    if 2. - occ < t && !frozen.contains(&k) {
+                    if R::constant(2.) - occ < R::constant(t) && !frozen.contains(&k) {
                         frozen.push(k);
                     }
                 }
@@ -623,7 +634,7 @@ impl crate::MeanField {
             _ => return Err(invalid("invalid active orbital selection")),
         };
         if let Some(t) = threshold {
-            active.retain(|&k| k < occupied_pairs || mp2_occupations[k] >= t);
+            active.retain(|&k| k < occupied_pairs || mp2_occupations[k] >= R::constant(t));
         }
         if active.is_empty()
             || active.iter().any(|k| frozen.contains(k))
@@ -651,7 +662,7 @@ impl crate::MeanField {
                         "the active space splits an exactly degenerate group of Bloch natural \
                          spinor pairs (Kramers pairs {group:?}, occupation {:.9}): choose an \
                          active space that keeps the group whole",
-                        mp2_occupations[group[0]],
+                        mp2_occupations[group[0]].report(),
                     )));
                 }
             }
@@ -672,7 +683,7 @@ impl crate::MeanField {
                         "the active space splits an exactly degenerate group of Bloch spinors \
                          (spinors {group:?}, level {:.9} Ha, Kramers pairs {:?}): choose an active \
                          space that keeps the group whole",
-                        sorted_energies[group[0]],
+                        sorted_energies[group[0]].report(),
                         group
                             .iter()
                             .map(|s| s / 2)
@@ -712,7 +723,7 @@ impl crate::MeanField {
                     integrals.nuclear,
                     true,
                 )?;
-                reference.exchange_madelung = integrals.exchange_madelung()?;
+                reference.exchange_madelung = R::constant(integrals.exchange_madelung()?);
                 let position = |k: &usize| selected.iter().position(|s| s == k).unwrap_or(0);
                 reference.reduce(
                     ctx,
@@ -724,7 +735,7 @@ impl crate::MeanField {
                 let columns: Vec<usize> = core.iter().chain(&kept).copied().collect();
                 let selected_orbitals =
                     DMatrix::from_fn(n, columns.len(), |r, c| bloch[(r, columns[c])]);
-                let eri = integrals.eri()?;
+                let eri = R::whole_eri(integrals)?;
                 let basis = BlochBasis {
                     mesh,
                     sums: &u,
@@ -744,8 +755,8 @@ impl crate::MeanField {
                     * integrals.core_operator(self.method)?
                     * &selected_orbitals;
                 let mut constant = integrals.nuclear + terms.constant;
-                constant += (0..core.len()).map(|i| h[(i, i)].re).sum::<f64>();
-                let mut one = ctx.allocate::<C64>(product(&[size, size])?)?;
+                constant += running_sum((0..core.len()).map(|i| h[(i, i)].re));
+                let mut one = ctx.allocate::<Complex<R>>(product(&[size, size])?)?;
                 for p in 0..size {
                     for q in 0..size {
                         one.as_mut_slice()[p * size + q] =
@@ -760,7 +771,7 @@ impl crate::MeanField {
                     factorized,
                     constant,
                 )?;
-                model.exchange_madelung = integrals.exchange_madelung()?;
+                model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
                 model
             }
         };
@@ -790,11 +801,11 @@ impl crate::MeanField {
     /// references as well as optional active-space JSON specifications and two-body representations.
     pub fn bloch_model(
         &self,
-        integrals: &MolecularIntegrals,
+        integrals: &MolecularIntegrals<R>,
         specification: Option<&str>,
         representation: crate::double_factorized::Representation,
     ) -> Result<(
-        Arc<crate::transform::Model>,
+        Arc<crate::transform::Model<R>>,
         mandacaru_algebra::CrystalMomentum,
     )> {
         use crate::double_factorized::{DoubleFactorized, Representation};
@@ -821,8 +832,8 @@ impl crate::MeanField {
             return Err(invalid("the mean field does not span the supercell basis"));
         }
         let translations = supercell.cell_translations();
-        let norm = 1. / (nk as f64).sqrt();
-        let mut u = DMatrix::<C64>::zeros(m, m);
+        let norm = R::ONE / R::constant(nk as f64).root();
+        let mut u = DMatrix::<Complex<R>>::zeros(m, m);
         let mut q_coords = Vec::with_capacity(nk);
         for q0 in 0..mesh[0] {
             for q1 in 0..mesh[1] {
@@ -831,20 +842,29 @@ impl crate::MeanField {
                     q_coords.push([q0, q1, q2]);
                     for mu in 0..m {
                         let t = translations[cells.cell[mu]];
-                        let phase = 2.
-                            * PI
-                            * (q0 as f64 * t[0] / mesh[0] as f64
-                                + q1 as f64 * t[1] / mesh[1] as f64
-                                + q2 as f64 * t[2] / mesh[2] as f64);
-                        u[(mu, q_idx * np + cells.orbital[mu])] = C64::from_polar(norm, phase);
+                        // The angle is the geometry of the mesh, rounded once; the phase is
+                        // formed in the scalar of the run.
+                        let angle = R::constant(
+                            2. * PI
+                                * (q0 as f64 * t[0] / mesh[0] as f64
+                                    + q1 as f64 * t[1] / mesh[1] as f64
+                                    + q2 as f64 * t[2] / mesh[2] as f64),
+                        );
+                        u[(mu, q_idx * np + cells.orbital[mu])] =
+                            Complex::new(norm * angle.cos(), norm * angle.sin());
                     }
                 }
             }
         }
-        let check_bloch_symmetry = |op_bloch: &DMatrix<C64>, label: &str| -> Result<()> {
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        // A block coupling the rounding of the scalar's arithmetic is not a broken symmetry.
+        let coupling = mandacaru_math::gemm::raised_tolerance::<R>(1e-6, 64);
+        let check_bloch_symmetry = |op_bloch: &DMatrix<Complex<R>>, label: &str| -> Result<()> {
             for r in 0..m {
                 for col in 0..m {
-                    if r / np != col / np && op_bloch[(r, col)].norm() > 1e-6 {
+                    if r / np != col / np
+                        && nalgebra::ComplexField::modulus(op_bloch[(r, col)]) > coupling
+                    {
                         return Err(invalid(format!(
                             "{label} breaks crystal translation symmetry across k-blocks"
                         )));
@@ -867,7 +887,7 @@ impl crate::MeanField {
         } else {
             let diag = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                 m,
-                self.energies[0].iter().map(|v| C64::new(*v, 0.)),
+                self.energies[0].iter().map(|v| Complex::new(*v, R::ZERO)),
             ));
             let f_low = &self.model_orbitals * diag * self.model_orbitals.adjoint();
             let f_bloch = u.adjoint() * f_low * &u;
@@ -877,20 +897,20 @@ impl crate::MeanField {
         let mut orbitals = Vec::with_capacity(m);
         for (q_idx, &k) in q_coords.iter().enumerate() {
             let block = op_bloch.view((q_idx * np, q_idx * np), (np, np));
-            let herm = (block + block.adjoint()) * C64::new(0.5, 0.);
+            let herm = (block + block.adjoint()) * half;
             let (vals, vecs) = eigen(herm)?;
             let full_vecs = u.columns(q_idx * np, np) * vecs;
             for b in 0..np {
-                let col: Vec<C64> = (0..m).map(|row| full_vecs[(row, b)]).collect();
+                let col: Vec<Complex<R>> = (0..m).map(|row| full_vecs[(row, b)]).collect();
                 orbitals.push((vals[b], k, b, col));
             }
         }
         orbitals.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
+            a.0.total_order(b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        let mut c_bloch = DMatrix::<C64>::zeros(m, m);
+        let mut c_bloch = DMatrix::<Complex<R>>::zeros(m, m);
         let mut orbital_k = Vec::with_capacity(m);
         let mut sorted_vals = Vec::with_capacity(m);
         for (col_idx, (val, k, _, col)) in orbitals.into_iter().enumerate() {
@@ -904,14 +924,16 @@ impl crate::MeanField {
         let detection = super::symmetry::supercell_detection(integrals)?;
         let initial_reps =
             super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
+        // The levels as reported: the clusters are read off numbers, not computed with.
+        let reported: Vec<f64> = sorted_vals.iter().map(|v| v.report()).collect();
         super::symmetry::symmetrize_degenerate_blocks(
-            &sorted_vals,
+            &reported,
             Some(&orbital_k),
             &mut c_bloch,
             &initial_reps.matrices,
         )?;
         let reps = super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
-        let attach_crystal_symmetry = |model: &mut crate::transform::Model,
+        let attach_crystal_symmetry = |model: &mut crate::transform::Model<R>,
                                        active_indices: &[usize]|
          -> Result<()> {
             let mut pos_of = vec![None; m];
@@ -1043,19 +1065,19 @@ impl crate::MeanField {
         if frozen.iter().any(|&i| i >= doubly) {
             return Err(invalid("frozen orbitals must be doubly occupied"));
         }
-        let mut mp2_rotation = DMatrix::<C64>::identity(m, m);
+        let mut mp2_rotation = DMatrix::<Complex<R>>::identity(m, m);
         let mut mp2_occupations = Vec::new();
         let mut mp2_energy = None;
         let mut mp2_occ_density = None;
         if method == crate::active::ActiveSpaceMethod::Mp2 {
-            let eri = integrals.eri()?;
+            let eri = R::whole_eri(integrals)?;
             let mp2 = crate::correlation::complex_natural_orbitals(
                 &integrals.context,
                 &eri,
                 &c_bloch,
                 &sorted_vals,
                 occupied,
-                integrals.exchange_madelung()?,
+                R::constant(integrals.exchange_madelung()?),
                 Some((mesh, &orbital_k)),
             )?;
             c_bloch = &c_bloch * &mp2.rotation;
@@ -1071,7 +1093,7 @@ impl crate::MeanField {
             mp2_occ_density = Some(mp2.occupied_density);
             if let Some(t) = threshold {
                 for (i, &occ) in mp2_occupations[..doubly].iter().enumerate() {
-                    if 2. - occ < t && !frozen.contains(&i) {
+                    if R::constant(2.) - occ < R::constant(t) && !frozen.contains(&i) {
                         frozen.push(i);
                     }
                 }
@@ -1128,8 +1150,11 @@ impl crate::MeanField {
             }
         };
         if let Some(t) = threshold.filter(|_| !symmetry) {
-            active.retain(|&i| i < occupied || mp2_occupations[i] >= t);
+            active.retain(|&i| i < occupied || mp2_occupations[i] >= R::constant(t));
         }
+        // Two levels are one cluster within 1e-7 as entered, never within less than the rounding
+        // of the scalar that made them.
+        let degenerate = mandacaru_math::gemm::raised_tolerance::<R>(1e-7, 64);
         if symmetry && !active.is_empty() {
             let mut expanded = active.clone();
             if method == crate::active::ActiveSpaceMethod::Mp2 {
@@ -1137,7 +1162,7 @@ impl crate::MeanField {
                     let occ = mp2_occupations[idx];
                     for j in 0..m {
                         if !frozen.contains(&j)
-                            && (mp2_occupations[j] - occ).abs() <= 1e-7
+                            && (mp2_occupations[j] - occ).mag() <= degenerate
                             && !expanded.contains(&j)
                         {
                             expanded.push(j);
@@ -1157,7 +1182,7 @@ impl crate::MeanField {
                     }
                     for j in 0..m {
                         if !frozen.contains(&j)
-                            && (sorted_vals[j] - e).abs() <= 1e-7
+                            && (sorted_vals[j] - e).mag() <= degenerate
                             && !expanded.contains(&j)
                         {
                             expanded.push(j);
@@ -1190,14 +1215,14 @@ impl crate::MeanField {
                     let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
                         density[(indices[r], indices[c])]
                     });
-                    let herm = (&sub + sub.adjoint()) * C64::new(0.5, 0.);
+                    let herm = (&sub + sub.adjoint()) * half;
                     let (vals, vecs) = eigen(herm)?;
                     let len = indices.len();
                     for (j, &target) in indices.iter().enumerate() {
                         let src_col = len - 1 - j;
                         mp2_occupations[target] = vals[src_col];
-                        let mut new_col = DMatrix::<C64>::zeros(m, 1);
-                        let mut new_rot = DMatrix::<C64>::zeros(m, 1);
+                        let mut new_col = DMatrix::<Complex<R>>::zeros(m, 1);
+                        let mut new_rot = DMatrix::<Complex<R>>::zeros(m, 1);
                         for (r, &source) in indices.iter().enumerate() {
                             new_col += orig_bloch.column(source) * vecs[(r, src_col)];
                             new_rot += orig_rot.column(source) * vecs[(r, src_col)];
@@ -1210,10 +1235,10 @@ impl crate::MeanField {
         }
 
         let ctx = &integrals.context;
-        let eri = integrals.eri()?;
+        let eri = R::whole_eri(integrals)?;
         let c_active = DMatrix::from_fn(m, active.len(), |r, c| c_bloch[(r, active[c])]);
         let h_full = DMatrix::from_fn(m, m, |i, j| {
-            C64::new(integrals.one.as_slice()[i * m + j], 0.)
+            Complex::new(integrals.one.as_slice()[i * m + j], R::ZERO)
         });
         let mut effective = h_full.clone();
         let mut constant = integrals.nuclear;
@@ -1221,15 +1246,14 @@ impl crate::MeanField {
             let core = DMatrix::from_fn(m, frozen.len(), |r, c| c_bloch[(r, frozen[c])]);
             let d_core = &core * core.adjoint();
             let (j_mat, k_mat) = scf::jk(&eri, m, &d_core);
-            let potential = j_mat * C64::new(2., 0.) - k_mat;
-            constant += (d_core.clone() * (h_full * C64::new(2., 0.) + &potential))
-                .trace()
-                .re;
+            let two = Complex::new(R::constant(2.), R::ZERO);
+            let potential = j_mat * two - k_mat;
+            constant += (d_core.clone() * (h_full * two + &potential)).trace().re;
             effective += potential;
         }
         let n = active.len();
         let h_act = c_active.adjoint() * effective * &c_active;
-        let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
         for i in 0..n {
             for j in 0..n {
                 one.as_mut_slice()[i * n + j] = h_act[(i, j)];
@@ -1255,7 +1279,7 @@ impl crate::MeanField {
         model.orbital_indices = active.clone();
         model.frozen_indices = frozen;
         model.bloch_orbitals = Some(c_bloch);
-        model.exchange_madelung = integrals.exchange_madelung()?;
+        model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         if method == crate::active::ActiveSpaceMethod::Energy {
             attach_crystal_symmetry(&mut model, &active)?;
         }
@@ -1295,14 +1319,14 @@ pub struct CorrelatedBands<T: Scalar = f64> {
 /// Interpolate the correlated quasiparticle bands onto `kpoints` (fractional, primitive
 /// reciprocal lattice) from the Lehmann spectral function on the commensurate mesh. The
 /// spectral function, the shift of the quasiparticle energies off the mean-field bands, its
-/// Fourier interpolation and the bands are numbers of the run's type `T`; the mean-field bands of
-/// the molecular engine (64-bit data of the reference) and the phases of the lattice vectors
-/// (geometry) are rounded once into it as they enter.
-pub fn correlated_bands<T: Scalar>(
+/// Fourier interpolation and the bands are numbers of the run's type `T`, the type of the
+/// reference and the model too; the angles of the lattice vectors (geometry) are rounded once and
+/// their phases formed in it.
+pub fn correlated_bands<T: MolecularReal>(
     ctx: &Context,
-    integrals: &MolecularIntegrals,
-    mean_field: &crate::MeanField,
-    model: &crate::transform::Model,
+    integrals: &MolecularIntegrals<T>,
+    mean_field: &crate::MeanField<T>,
+    model: &crate::transform::Model<T>,
     state: &crate::spectral::OccupationState<T>,
     kpoints: &[[f64; 3]],
     krylov: usize,
@@ -1347,24 +1371,18 @@ pub fn correlated_bands<T: Scalar>(
             qp_at_k.sort_by(|a, b| a.total_order(*b));
             for b in 0..bands {
                 let idx = (s * nk_mesh + k_idx) * bands + b;
-                delta_mesh[idx] = qp_at_k[b] - T::constant(mf_mesh.eigenvalues[idx]);
+                delta_mesh[idx] = qp_at_k[b] - mf_mesh.eigenvalues[idx];
             }
         }
     }
     let ws = supercell.wigner_seitz_vectors();
     let inv_nk = T::ONE / T::constant(nk_mesh as f64);
-    let mut eigenvalues: Vec<T> = mf_target
-        .eigenvalues
-        .iter()
-        .map(|&e| T::constant(e))
-        .collect();
-    // The phases of the lattice vectors at the mesh and at the target points (geometry, rounded
-    // once into `T`), the same for every band.
+    let mut eigenvalues: Vec<T> = mf_target.eigenvalues.clone();
+    // The phases of the lattice vectors at the mesh and at the target points (the angle is
+    // geometry, rounded once into `T`; the phase is formed in it), the same for every band.
     let phase = |k: &[f64; 3], r: &[f64; 3], sign: f64| -> Complex<T> {
-        entered(C64::from_polar(
-            1.,
-            sign * 2.0 * PI * (k[0] * r[0] + k[1] * r[1] + k[2] * r[2]),
-        ))
+        let angle = T::constant(sign * 2.0 * PI * (k[0] * r[0] + k[1] * r[1] + k[2] * r[2]));
+        Complex::new(angle.cos(), angle.sin())
     };
     let _phases = ctx.reserve(product(&[
         ws.len(),

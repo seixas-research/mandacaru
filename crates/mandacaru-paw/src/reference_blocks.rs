@@ -49,7 +49,7 @@ pub fn reference_blocks<R: Real + Scalar>(
     ctx: &Context,
     ds: &PawDataset,
 ) -> Result<Vec<ReferenceBlocks<R>>> {
-    let facts = core_facts(ctx, ds)?;
+    let facts = core_facts::<R>(ctx, ds)?;
     if let Some(reason) = facts.support.refusal {
         return Err(invalid(reason));
     }
@@ -87,17 +87,93 @@ pub(crate) fn reference_terms<R: Real + Scalar>(
             "native PAW reference XC currently reads the dataset's stored smooth-core correction",
         ));
     }
-    let r_slice = ds.r.as_slice();
+    let zeros = vec![0.0; ds.r.as_slice().len()];
+    let mut channels = Vec::new();
+    for (&l_u32, ch) in &ds.channels {
+        let l = l_u32 as usize;
+        if l >= 8 {
+            continue;
+        }
+        if ch.n as usize <= l || ch.r_cut <= 0. || ch.occupations.data().is_empty() {
+            return Err(invalid("invalid PAW channel"));
+        }
+        if ch.ae_waves.len() != ch.occupations.data().len() {
+            return Err(invalid("invalid PAW channel"));
+        }
+        channels.push(ReferenceChannel {
+            l,
+            radius: ch.r_cut,
+            occupations: ch.occupations.data(),
+            vanderbilt: ch.vanderbilt.data(),
+            ae: ch.ae_waves.iter().map(|w| w.as_slice()).collect(),
+            wavevectors: ch.wavevectors.iter().map(|w| w.data()).collect(),
+            coefficients: ch.wave_coefficients.iter().map(|w| w.data()).collect(),
+            stored: ch.pseudo_waves.iter().map(|w| w.as_slice()).collect(),
+        });
+    }
+    reference_terms_of(
+        ctx,
+        &ReferenceInput {
+            r: ds.r.as_slice(),
+            core_density: ds.core_density.as_slice(),
+            valence_density: ds.valence_density.as_slice(),
+            smooth_core: if ds.nlcc.applied {
+                ds.smooth_core_density.as_slice()
+            } else {
+                &zeros
+            },
+            xc: &ds.xc,
+            relativistic_exchange: ds.relativistic_exchange,
+            r_cut_local: ds.r_cut_local,
+            channels,
+        },
+        frozen,
+        raw,
+    )
+}
+
+/// One channel of a [`ReferenceInput`]: the record's numbers, borrowed.
+pub(crate) struct ReferenceChannel<'a> {
+    pub l: usize,
+    pub radius: f64,
+    pub occupations: &'a [f64],
+    /// The `refs x refs` Vanderbilt matrix, row-major.
+    pub vanderbilt: &'a [f64],
+    pub ae: Vec<&'a [f64]>,
+    pub wavevectors: Vec<&'a [f64]>,
+    pub coefficients: Vec<&'a [f64]>,
+    /// The record's stored smooth waves (empty: none). At float32 they stand in for the Bessel
+    /// sums, whose cancelling coefficients lose what the raw-basis combinations amplify.
+    pub stored: Vec<&'a [f64]>,
+}
+
+/// The numbers [`reference_terms_of`] reads, from a dataset record or from a species given as
+/// radial tables (the payload route): one implementation of the reference atom's terms for both.
+pub(crate) struct ReferenceInput<'a> {
+    pub r: &'a [f64],
+    pub core_density: &'a [f64],
+    pub valence_density: &'a [f64],
+    /// The smooth core density (zeros when the record applies none).
+    pub smooth_core: &'a [f64],
+    pub xc: &'a str,
+    pub relativistic_exchange: bool,
+    pub r_cut_local: f64,
+    pub channels: Vec<ReferenceChannel<'a>>,
+}
+
+/// [`reference_terms`] over the borrowed numbers of `input`.
+pub(crate) fn reference_terms_of<R: Real + Scalar>(
+    ctx: &Context,
+    input: &ReferenceInput<'_>,
+    frozen: Option<&FrozenCore>,
+    raw: bool,
+) -> Result<ReferenceTerms<R>> {
+    let r_slice = input.r;
     let n = r_slice.len();
     let r: Vec<R> = narrow(r_slice);
-    let zeros = vec![0.0; n];
-    let smooth_core: &[f64] = if ds.nlcc.applied {
-        ds.smooth_core_density.as_slice()
-    } else {
-        &zeros
-    };
+    let smooth_core = input.smooth_core;
     let four_pi = <R as Real>::constant(4.) * <R as Real>::constant(PI);
-    let mut all_density: Vec<R> = narrow(ds.core_density.as_slice());
+    let mut all_density: Vec<R> = narrow(input.core_density);
     struct Waves<R: Real> {
         l: usize,
         radius: f64,
@@ -106,37 +182,33 @@ pub(crate) fn reference_terms<R: Real + Scalar>(
         transform: DMatrix<R>,
     }
     let mut channels: Vec<Waves<R>> = Vec::new();
-    for (&l_u32, ch) in &ds.channels {
-        let l = l_u32 as usize;
-        if l >= 8 {
-            continue;
-        }
-        let radius = ch.r_cut;
-        let occupations = ch.occupations.data();
+    for ch in &input.channels {
+        let (l, radius) = (ch.l, ch.radius);
+        let occupations = ch.occupations;
         let refs = occupations.len();
-        if ch.n as usize <= l || radius <= 0. || refs == 0 || ch.ae_waves.len() != refs {
-            return Err(invalid("invalid PAW channel"));
-        }
         let transform = if raw {
-            DMatrix::from_row_slice(refs, refs, ch.vanderbilt.data())
+            DMatrix::from_row_slice(refs, refs, ch.vanderbilt)
                 .map(<R as Real>::constant)
                 .try_inverse()
                 .ok_or_else(|| invalid("singular PAW projector transform"))?
         } else {
             DMatrix::identity(refs, refs)
         };
-        let ae: Vec<Vec<R>> = (0..refs)
-            .map(|i| narrow(ch.ae_waves[i].as_slice()))
-            .collect();
+        let ae: Vec<Vec<R>> = ch.ae.iter().map(|w| narrow(w)).collect();
         let mut ps = Vec::with_capacity(refs);
+        let stored = <R as Real>::PRECISION == mandacaru_math::storage::Precision::Float32
+            && ch.stored.len() == refs
+            && ch.stored.iter().all(|w| w.len() == n);
         for i in 0..refs {
-            let q: Vec<R> = narrow(ch.wavevectors[i].data());
-            let c: Vec<R> = narrow(ch.wave_coefficients[i].data());
+            let q: Vec<R> = narrow(ch.wavevectors[i]);
+            let c: Vec<R> = narrow(ch.coefficients[i]);
             if q.len() != c.len() {
                 return Err(invalid("PAW Bessel expansion dimensions disagree"));
             }
             let cut = <R as Real>::constant(radius);
-            ps.push(
+            ps.push(if stored {
+                narrow(ch.stored[i])
+            } else {
                 (0..n)
                     .map(|k| {
                         if r[k] <= cut {
@@ -147,8 +219,8 @@ pub(crate) fn reference_terms<R: Real + Scalar>(
                             ae[i][k]
                         }
                     })
-                    .collect::<Vec<R>>(),
-            );
+                    .collect::<Vec<R>>()
+            });
             let occupation = <R as Real>::constant(occupations[i]);
             for k in 0..n {
                 all_density[k] += occupation * ae[i][k].powi(2) / four_pi;
@@ -162,20 +234,25 @@ pub(crate) fn reference_terms<R: Real + Scalar>(
             transform,
         });
     }
-    let smooth_density: Vec<R> = ds
+    let smooth_density: Vec<R> = input
         .valence_density
-        .as_slice()
         .iter()
         .zip(smooth_core)
         .map(|(a, b)| <R as Real>::constant(*a) + <R as Real>::constant(*b))
         .collect();
-    let ae_xc = exchange_correlation_in(ctx, &r, &all_density, &ds.xc, ds.relativistic_exchange)?;
-    let ps_xc =
-        exchange_correlation_in(ctx, &r, &smooth_density, &ds.xc, ds.relativistic_exchange)?;
+    let ae_xc =
+        exchange_correlation_in(ctx, &r, &all_density, input.xc, input.relativistic_exchange)?;
+    let ps_xc = exchange_correlation_in(
+        ctx,
+        &r,
+        &smooth_density,
+        input.xc,
+        input.relativistic_exchange,
+    )?;
     let sphere = channels
         .iter()
         .map(|c| c.radius)
-        .fold(ds.r_cut_local, f64::max);
+        .fold(input.r_cut_local, f64::max);
     let inside = (r_slice.partition_point(|x| *x < sphere) + 1).min(n);
     let mut out = Vec::with_capacity(channels.len());
     for c in channels {
@@ -207,8 +284,9 @@ pub(crate) fn reference_terms<R: Real + Scalar>(
             core_exchange,
         });
     }
-    let valence: Vec<R> = narrow(ds.valence_density.as_slice());
-    let bare_xc = exchange_correlation_in(ctx, &r, &valence, &ds.xc, ds.relativistic_exchange)?;
+    let valence: Vec<R> = narrow(input.valence_density);
+    let bare_xc =
+        exchange_correlation_in(ctx, &r, &valence, input.xc, input.relativistic_exchange)?;
     let valence_potential = |potential: &[R]| -> Result<R> {
         trapezoid(
             &r,

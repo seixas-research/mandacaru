@@ -9,7 +9,7 @@
 use crate::real::PeriodicReal;
 use crate::setup::PeriodicSetup;
 use crate::{invalid, Crystal, PeriodicResult};
-use mandacaru_math::{archive::Scalar, product, storage::Precision, Result, C64};
+use mandacaru_math::{archive::Scalar, product, Result, C64};
 use num_complex::Complex;
 use rayon::prelude::*;
 
@@ -51,30 +51,21 @@ pub struct FatbandsData {
 
 /// Computes fatbands (eigenvalues, real-orbital Löwdin weights, and optional SOC spin textures)
 /// at the given `fractional_k` points.
-pub fn fatbands_at(
-    c: &Crystal,
+pub fn fatbands_at<R: PeriodicReal>(
+    c: &Crystal<R>,
     setup: &PeriodicSetup,
-    result: &PeriodicResult,
+    result: &PeriodicResult<R>,
     fractional_k: &[[f64; 3]],
-) -> Result<FatbandsData> {
+) -> Result<FatbandsData>
+where
+    Complex<R>: Scalar,
+{
     if fractional_k.is_empty() {
         return Err(invalid("fatbands require a non-empty k-point list"));
     }
-    if c.precision == Precision::Float32 {
-        let narrow = c.converted::<f32>()?;
-        let state = result.converted::<f32>(&c.context)?;
-        let weights = vec![1.0 / fractional_k.len() as f64; fractional_k.len()];
-        let points: Vec<_> = setup
-            .matrices_at(&c.context, fractional_k, &weights)?
-            .into_iter()
-            .map(|p| p.in_scalar::<f32>())
-            .collect();
-        fatbands_in(&narrow, setup, &state, &points)
-    } else {
-        let weights = vec![1.0 / fractional_k.len() as f64; fractional_k.len()];
-        let points = setup.matrices_at(&c.context, fractional_k, &weights)?;
-        fatbands_in(c, setup, result, &points)
-    }
+    let weights = vec![1.0 / fractional_k.len() as f64; fractional_k.len()];
+    let points = setup.matrices_at::<R>(&c.context, fractional_k, &weights)?;
+    fatbands_in(c, setup, result, &points)
 }
 
 fn real_harmonic_label(l: usize, m: i32) -> String {

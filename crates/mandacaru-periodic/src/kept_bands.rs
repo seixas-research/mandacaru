@@ -53,7 +53,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    pub fn of(c: &Crystal, setup: &PeriodicSetup) -> Self {
+    pub fn of<R: crate::real::PeriodicReal>(c: &Crystal<R>, setup: &PeriodicSetup) -> Self {
         Self {
             crystal: c.identity,
             setup: setup.identity,

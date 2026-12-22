@@ -89,6 +89,7 @@ class TestUnitarity:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             dataset = generate_upaw("H", relativity="none", nlcc=False)
+        # 1 + sum |p> q <p| with q = 0 exactly.
         for channel in dataset.channels.values():
             assert channel.overlap_minimum == pytest.approx(1.0, abs=1e-9)
 
@@ -172,7 +173,7 @@ class TestFamilyRegistration:
 class TestCalculatorPath:
     def test_the_basis_name_runs_end_to_end(self):
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="UPAW-LCAO", grid_spacing=0.3,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "UPAW-LCAO", "size": "SZ"}, grid_spacing=0.3,
                                pool="fermionic", max_iterations=8,
                                convergence={"gradient": 1e-5}, profile=False,
                                trace=False)

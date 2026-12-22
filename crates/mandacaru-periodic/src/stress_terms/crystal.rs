@@ -350,7 +350,7 @@ pub fn crystal_stress_along<'a, R: PeriodicReal>(
     (options, state): (&Options, &State<R>),
     (spin_orbit, directions): (Option<SpinOrbitInputs<'a>>, Option<Directions>),
     reuse: Reuse<'_, R>,
-) -> Result<Stress>
+) -> Result<Stress<R>>
 where
     Complex<R>: Scalar,
 {

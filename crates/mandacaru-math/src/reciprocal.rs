@@ -498,6 +498,19 @@ impl AliasTable {
     where
         T: Copy + Add<Output = T> + Sub<Output = T> + Mul<f64, Output = T>,
     {
+        self.combine_in::<f64, T>(row, range, alias_values)
+    }
+
+    /// [`Self::combine`] with the weights rounded once into the scalar `R` of the values: the
+    /// whole update runs in `R` (at `f64` it is `combine`, operation for operation).
+    pub fn combine_in<R: crate::Real, T>(
+        &self,
+        row: &mut [T],
+        range: Range<usize>,
+        alias_values: &[T],
+    ) where
+        T: Copy + Add<Output = T> + Sub<Output = T> + Mul<R, Output = T>,
+    {
         let (mut last, mut base) = (usize::MAX, None);
         for (k, entry) in range.enumerate() {
             let at = self.index[entry];
@@ -510,34 +523,7 @@ impl AliasTable {
                     b
                 }
             };
-            row[at] = row[at] + (alias_values[k] - current) * self.weights[entry];
-        }
-    }
-
-    /// Single-precision variant of [`Self::combine`], accumulating in `Complex64` and storing
-    /// `Complex32`.
-    pub fn combine_f32(
-        &self,
-        row: &mut [num_complex::Complex32],
-        range: Range<usize>,
-        alias_values: &[num_complex::Complex64],
-    ) {
-        let (mut last, mut base) = (usize::MAX, None);
-        for (k, entry) in range.enumerate() {
-            let at = self.index[entry];
-            let current = match base {
-                Some(b) if at == last => b,
-                _ => {
-                    last = at;
-                    let b =
-                        num_complex::Complex64::new(f64::from(row[at].re), f64::from(row[at].im));
-                    base = Some(b);
-                    b
-                }
-            };
-            let prev = num_complex::Complex64::new(f64::from(row[at].re), f64::from(row[at].im));
-            let updated = prev + (alias_values[k] - current) * self.weights[entry];
-            row[at] = num_complex::Complex32::new(updated.re as f32, updated.im as f32);
+            row[at] = row[at] + (alias_values[k] - current) * R::constant(self.weights[entry]);
         }
     }
 }
@@ -607,15 +593,30 @@ pub fn alias_mean<T>(
 where
     T: Default + Copy + Add<Output = T> + Sub<Output = T> + Mul<f64, Output = T>,
 {
+    alias_mean_in::<f64, T>(ctx, grid, function)
+}
+
+/// [`alias_mean`] in the scalar `R`: the wave vectors (float64 geometry) and the alias weights
+/// are rounded once into `R`, `function` and the averaging run in `R`. At `f64` it is
+/// `alias_mean`, operation for operation.
+pub fn alias_mean_in<R: crate::Real, T>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+    function: impl Fn([R; 3]) -> T,
+) -> Result<Buffer<T>>
+where
+    T: Default + Copy + Add<Output = T> + Sub<Output = T> + Mul<R, Output = T>,
+{
     let table = alias_table(ctx, grid)?;
     let b = reciprocal_cell(grid)?;
     let shape = grid.index.shape();
+    let round = |v: [f64; 3]| v.map(R::constant);
     let mut out = ctx.allocate::<T>(grid.index.points())?;
     for (at, value) in out.as_mut_slice().iter_mut().enumerate() {
-        *value = function(box_vector(&b, shape, at));
+        *value = function(round(box_vector(&b, shape, at)));
     }
-    let alias: Vec<T> = table.vectors.iter().map(|v| function(*v)).collect();
-    table.combine(out.as_mut_slice(), 0..table.len(), &alias);
+    let alias: Vec<T> = table.vectors.iter().map(|v| function(round(*v))).collect();
+    table.combine_in::<R, T>(out.as_mut_slice(), 0..table.len(), &alias);
     Ok(out)
 }
 
@@ -624,6 +625,17 @@ where
 /// zeroed (the inversion averages `+-n/2`), a skewed one takes
 /// `B (m + mean_V V^-1 (box(V m) - V m))`. Commutes with every operation.
 pub fn symmetric_wavevectors(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer<f64>> {
+    symmetric_wavevectors_in::<f64>(ctx, grid)
+}
+
+/// [`symmetric_wavevectors`] stored in the scalar `R`: the vectors are a decision of the lattice
+/// (the frequencies, their symmetrization and the cell), formed once and rounded once, as every
+/// wave vector of the reciprocal fields is. For `R = f64` it is `symmetric_wavevectors`, bit for
+/// bit.
+pub fn symmetric_wavevectors_in<R: crate::Real>(
+    ctx: &Context,
+    grid: &SpatialGrid,
+) -> Result<Buffer<R>> {
     let shape = grid.index.shape();
     let n = grid.index.points();
     let lattice = lattice(ctx, grid)?;
@@ -631,7 +643,7 @@ pub fn symmetric_wavevectors(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer
         .operations
         .iter()
         .all(|v| (0..3).all(|i| (0..3).map(|j| v[(i, j)].abs()).sum::<f64>() == 1.));
-    let mut out = ctx.allocate::<f64>(crate::product(&[3, n])?)?;
+    let mut out = ctx.allocate::<R>(crate::product(&[3, n])?)?;
     for at in 0..n {
         let index = [
             at / (shape[1] * shape[2]),
@@ -656,7 +668,7 @@ pub fn symmetric_wavevectors(ctx: &Context, grid: &SpatialGrid) -> Result<Buffer
         }
         let wave = lattice.reciprocal * m;
         for a in 0..3 {
-            out.as_mut_slice()[a * n + at] = wave[a];
+            out.as_mut_slice()[a * n + at] = R::constant(wave[a]);
         }
     }
     Ok(out)

@@ -35,7 +35,7 @@ use crate::{
     MolecularIntegrals,
 };
 use mandacaru_math::{fft::Poisson, linalg::eigen, linalg::real_eigen};
-use mandacaru_math::{product, Buffer, Result, C64};
+use mandacaru_math::{product, Buffer, Result};
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::{
     noncollinear, noncollinear_xc::SpinorMetaKernel, xc_kernel::NoncollinearKernel,
@@ -242,7 +242,7 @@ enum Exchange<R: MolecularReal = f64> {
     Screened {
         eri: std::sync::Arc<crate::integrals::Eri<R>>,
         fraction: R,
-        spheres: Option<crate::paw::SphereKernels>,
+        spheres: Option<crate::paw::SphereKernels<R>>,
     },
 }
 
@@ -478,9 +478,7 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 if let Some(screening) = integrals.screening(name)? {
                     let spheres = match screening.spin.as_ref() {
                         Some(terms) if built.unpolarized() => {
-                            // The spheres' polarization functional is held in float64, as the
-                            // collinear response's.
-                            let half = channels[0].map(|x| x.report()) * 0.5;
+                            let half = &channels[0] * R::constant(0.5);
                             Some(terms.polarization_kernel(ctx, &half, &half)?)
                         }
                         Some(_) => {
@@ -966,17 +964,16 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 spinor_dft::ChannelPotentials { v: xc, meta: None },
             )
         };
-        // The compensation pairs see the charge: `w_k tr[B_k D_0]`. The pair factors are held
-        // in float64 (`PawKohnSham::pairs`), so their term is taken there and rounded once, as
-        // the SCF takes it.
+        // The compensation pairs see the charge: `w_k tr[B_k D_0]`, the factors lifted into `R`
+        // once (`PawKohnSham::pairs` stores them as float64 tables).
         if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
-            let charge = noncollinear::component(x, m, 0).map(|z| z.re.report());
-            let mut pairs = DMatrix::<C64>::zeros(m, m);
+            let charge = noncollinear::component(x, m, 0).map(|z| z.re);
+            let mut pairs = DMatrix::<R>::zeros(m, m);
             for (w, b) in paw.pairs.iter() {
-                let weight = w * b.dot(&charge);
-                b.add_scaled(&mut pairs, C64::new(weight, 0.));
+                let weight = R::constant(w) * b.dot(&charge);
+                b.add_scaled(&mut pairs, weight);
             }
-            let pairs = pairs.map(|z| Complex::new(R::constant(z.re), R::constant(z.im)));
+            let pairs = pairs.map(|z| Complex::new(z, R::ZERO));
             noncollinear::assemble_into(&mut fock, &[pairs], m);
         }
         if let Some(Exchange::Screened {
@@ -1184,16 +1181,14 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
     /// directions share one kernel (the collinear one along each axis).
     fn sphere_change(
         &self,
-        kernels: &crate::paw::SphereKernels,
+        kernels: &crate::paw::SphereKernels<R>,
         x: &DMatrix<Complex<R>>,
     ) -> Result<DMatrix<Complex<R>>> {
-        // The spheres' polarization kernel is held in float64 (as the collinear response's):
-        // the change is read there and the result rounded once.
         let m = self.m;
-        let c: Vec<DMatrix<f64>> = (0..4)
-            .map(|a| noncollinear::component(x, m, a).map(|z| z.re.report()))
+        let c: Vec<DMatrix<R>> = (0..4)
+            .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
             .collect();
-        let half = |matrix: &DMatrix<f64>| matrix * 0.5;
+        let half = |matrix: &DMatrix<R>| matrix * R::constant(0.5);
         let [up, down] =
             kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
         let mut channels = vec![
@@ -1209,7 +1204,7 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         let mut out = DMatrix::zeros(2 * m, 2 * m);
         let complex: Vec<DMatrix<Complex<R>>> = channels
             .iter()
-            .map(|v| v.map(|y| Complex::new(R::constant(y), R::ZERO)))
+            .map(|v| v.map(|y| Complex::new(y, R::ZERO)))
             .collect();
         noncollinear::assemble_into(&mut out, &complex, m);
         Ok(out)

@@ -55,7 +55,7 @@ pub fn smooth_waves(
             waves: &channel.waves,
             energies: &channel.energies,
             r_cut: channel.r_cut,
-            q_cut: recipe.q_cut,
+            q_cut: recipe.q_cut_of(channel.l),
             n_bessel: recipe.n_bessel,
             norm,
             equation: equation(recipe, atom),

@@ -10,7 +10,7 @@
 //! The unrestricted state of this water is not pinned: its two starts reach two states 3.4 mHa
 //! apart, and a perturbation of 1e-15 Hartree of the core Hamiltonian decides which one wins
 //! (measured at the release), so no digest of it outlasts the rounding of an eigensolver.
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
 /// A water molecule (Angstrom) in a 8 Angstrom cell, its twofold axis along z through the oxygen
@@ -32,16 +32,9 @@ fn digest(method: &str, particles: [usize; 2], symmetrize: bool) -> String {
         let geometry = water();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let integrals =
+            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         let options = ScfOptions {
             symmetrize,
             ..Default::default()

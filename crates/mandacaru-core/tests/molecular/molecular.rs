@@ -16,16 +16,7 @@ fn integrals(ctx: &Context) -> MolecularIntegrals {
     let geometry = geometry();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 #[test]
 fn displaced_coulomb_factors_follow_reference_pivots_and_match_independent_columns() {
@@ -41,7 +32,6 @@ fn displaced_coulomb_factors_follow_reference_pivots_and_match_independent_colum
             r#"{"name":"HAO","virtual_orbitals":1}"#,
             "spectral",
             Some(1e-2),
-            Default::default(),
         )
         .unwrap();
         let original = reference.eri().unwrap();
@@ -219,7 +209,6 @@ fn frozen_core_and_cholesky_keep_the_reference_energy() {
         r#"{"name":"HAO"}"#,
         "spectral",
         Some(1e-11),
-        Default::default(),
     )
     .unwrap();
     let result = chol.mean_field("rhf", [1, 1], &Default::default()).unwrap();
@@ -238,7 +227,6 @@ fn selected_models_keep_their_rotation_and_release_budget_after_the_reference_is
             r#"{"name":"HAO","virtual_orbitals":1}"#,
             "spectral",
             Some(1e-10),
-            Default::default(),
         )
         .unwrap();
         let reference = integrals
@@ -377,15 +365,7 @@ fn errors_and_budget_exhaustion_release_molecular_storage() {
     let geometry = geometry();
     let grid = SpatialGrid::from_geometry(&geometry, [0.5; 3], false, false).unwrap();
     assert!(matches!(
-        MolecularIntegrals::new(
-            &tiny,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default()
-        ),
+        MolecularIntegrals::new(&tiny, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None),
         Err(Error::Budget { .. })
     ));
     assert_eq!(tiny.memory_used(), 0);
@@ -491,7 +471,7 @@ fn the_factorization_report_describes_the_cholesky_pivots_it_holds() {
 
 #[test]
 fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
-    use mandacaru_math::storage::{Precision, RealSamples};
+    use mandacaru_math::storage::RealSamples;
     use mandacaru_molecular::integrals::Eri;
     let lih = Geometry::new(
         vec![3, 1],
@@ -503,19 +483,21 @@ fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
     .unwrap();
     let grid = SpatialGrid::from_geometry(&lih, [0.35 / 0.529177210903; 3], false, false).unwrap();
 
-    let run = |precision: Precision| {
+    fn run<R: mandacaru_molecular::real::MolecularReal>(
+        lih: &Geometry,
+        grid: &SpatialGrid,
+    ) -> (bool, f64, f64, f64, usize) {
         let ctx = Context::new(Some(1), 512 << 20).unwrap();
-        let integrals = MolecularIntegrals::new(
+        let integrals = MolecularIntegrals::<R>::new_in(
             &ctx,
             lih.clone(),
             grid.clone(),
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            precision,
         )
         .unwrap();
-        let eri = integrals.eri().unwrap();
+        let eri = integrals.grid_eri().unwrap();
         let is_f32 = matches!(
             eri.as_ref(),
             Eri::Cholesky {
@@ -526,12 +508,13 @@ fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
         let rhf_res = integrals
             .mean_field("rhf", [2, 2], &ScfOptions::default())
             .unwrap();
-        let rhf = rhf_res.electronic_energy + integrals.nuclear;
-        let uhf = integrals
+        let rhf = (rhf_res.electronic_energy + integrals.nuclear).report();
+        let uhf = (integrals
             .mean_field("uhf", [2, 1], &ScfOptions::default())
             .unwrap()
             .electronic_energy
-            + integrals.nuclear;
+            + integrals.nuclear)
+            .report();
         let vqe = rhf_res
             .model(&integrals)
             .unwrap()
@@ -541,10 +524,10 @@ fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
             .unwrap()
             .energy;
         (is_f32, rhf, uhf, vqe, ctx.memory_peak())
-    };
+    }
 
-    let (is_f32_64, rhf64, uhf64, vqe64, peak64) = run(Precision::Float64);
-    let (is_f32_32, rhf32, uhf32, vqe32, peak32) = run(Precision::Float32);
+    let (is_f32_64, rhf64, uhf64, vqe64, peak64) = run::<f64>(&lih, &grid);
+    let (is_f32_32, rhf32, uhf32, vqe32, peak32) = run::<f32>(&lih, &grid);
     assert!(!is_f32_64);
     assert!(is_f32_32);
     assert!(

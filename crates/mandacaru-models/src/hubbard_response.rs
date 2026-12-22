@@ -36,7 +36,7 @@ mod states;
 
 use super::invalid;
 use mandacaru_math::linalg::real_eigen;
-use mandacaru_math::{product, Context, Result};
+use mandacaru_math::{product, Context, Real, Result};
 use nalgebra::DMatrix;
 use std::mem::size_of;
 
@@ -50,16 +50,22 @@ pub const NONLINEARITY_LIMIT: f64 = 1e-2;
 /// Largest `max|A - A^T| / max|A|` of `chi0` or `chi`.
 pub const ASYMMETRY_LIMIT: f64 = 1e-3;
 
-/// Occupations of the correlated shells under a shift.
-pub trait Probe {
+/// Occupations of the correlated shells under a shift. The kernel reads only the difference of
+/// the `+alpha` and `-alpha` occupations, so a probe whose occupations are exactly linear in
+/// the shift may leave out the constant that does not depend on it.
+///
+/// The occupations and the shifts are numbers of the scalar `R` of the calculation behind the
+/// probe (a shift is the `f64` the caller chose, rounded once): the finite differences, the fits,
+/// the inversions and the diagnostics of the kernel are formed in `R`.
+pub trait Probe<R: Real = f64> {
     fn shells(&self) -> usize;
     /// Spin channels per shell: 1 (spin-summed or spinor trace) or 2 (collinear).
     fn channels(&self) -> usize;
     /// Occupations with the potential frozen at the ground state, electron number fixed.
-    fn frozen(&mut self, shifts: &[f64]) -> Result<Vec<f64>>;
+    fn frozen(&mut self, shifts: &[R]) -> Result<Vec<R>>;
     /// Occupations after the self-consistent cycle is restarted with the shift, electron
     /// number fixed. A cycle that does not converge is an error, never a number.
-    fn scf(&mut self, shifts: &[f64]) -> Result<Vec<f64>>;
+    fn scf(&mut self, shifts: &[R]) -> Result<Vec<R>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,27 +133,50 @@ impl Options {
 
 /// The measured matrices, over the `shells * channels` pairs in probe order.
 #[derive(Clone, Debug)]
-pub struct Response {
+pub struct Response<R: Real = f64> {
     pub shells: usize,
     pub channels: usize,
     /// Symmetrized frozen response.
-    pub chi0: DMatrix<f64>,
+    pub chi0: DMatrix<R>,
     /// Symmetrized self-consistent response.
-    pub chi: DMatrix<f64>,
+    pub chi: DMatrix<R>,
     /// `chi0^-1 - chi^-1`.
-    pub u: DMatrix<f64>,
+    pub u: DMatrix<R>,
     /// Relative drift of the difference quotient across the alphas (larger of the two
     /// passes); `None` for a single alpha, which has no linearity control.
-    pub nonlinearity: Option<f64>,
+    pub nonlinearity: Option<R>,
     /// `max|A - A^T| / max|A|` before symmetrizing (larger of the two).
-    pub asymmetry: f64,
+    pub asymmetry: R,
     /// Largest column-sum residual relative to `max|A|` (larger of the two).
-    pub sum_rule: f64,
-    pub condition_chi0: f64,
-    pub condition_chi: f64,
+    pub sum_rule: R,
+    pub condition_chi0: R,
+    pub condition_chi: R,
     /// Number of probe calls.
     pub evaluations: usize,
     limit: f64,
+}
+
+impl<R: Real> Response<R> {
+    /// The response as the `f64` numbers an outside report holds (Python floats, the Hubbard
+    /// parameters of a specification): each entry is an exact number of `R`, widened here and
+    /// nowhere inside the measurement.
+    pub fn reported(&self) -> Response<f64> {
+        let wide = |m: &DMatrix<R>| m.map(|x| x.report());
+        Response {
+            shells: self.shells,
+            channels: self.channels,
+            chi0: wide(&self.chi0),
+            chi: wide(&self.chi),
+            u: wide(&self.u),
+            nonlinearity: self.nonlinearity.map(|x| x.report()),
+            asymmetry: self.asymmetry.report(),
+            sum_rule: self.sum_rule.report(),
+            condition_chi0: self.condition_chi0.report(),
+            condition_chi: self.condition_chi.report(),
+            evaluations: self.evaluations,
+            limit: self.limit,
+        }
+    }
 }
 
 /// How a shell column `j` in the linear-response matrix is obtained.
@@ -170,34 +199,45 @@ enum Pass {
     Scf,
 }
 
-fn peak(m: &DMatrix<f64>) -> f64 {
-    m.iter().fold(0., |a, v| f64::max(a, v.abs()))
+/// The larger of two numbers (`f64::max` for `R`: a NaN loses to a number).
+fn larger<R: Real>(a: R, b: R) -> R {
+    if b > a || a.partial_cmp(&a).is_none() {
+        b
+    } else {
+        a
+    }
 }
 
-fn relative(numerator: f64, scale: f64) -> f64 {
-    if scale > 0. {
+fn peak<R: Real>(m: &DMatrix<R>) -> R {
+    m.iter().fold(R::ZERO, |a, v| larger(a, v.mag()))
+}
+
+fn relative<R: Real>(numerator: R, scale: R) -> R {
+    if scale > R::ZERO {
         numerator / scale
-    } else if numerator > 0. {
-        f64::INFINITY
+    } else if numerator > R::ZERO {
+        R::constant(f64::INFINITY)
     } else {
-        0.
+        R::ZERO
     }
 }
 
 /// `D(a)` for every alpha using symmetry-reduced columns where provided.
-fn quotients(
-    probe: &mut dyn Probe,
+fn quotients<R: Real>(
+    probe: &mut dyn Probe<R>,
     pass: Pass,
     alphas: &[f64],
     shells: usize,
     channels: usize,
     sources: &[ColumnSource],
     calls: &mut usize,
-) -> Result<Vec<DMatrix<f64>>> {
+) -> Result<Vec<DMatrix<R>>> {
     let n = shells * channels;
     let mut out = Vec::with_capacity(alphas.len());
     for &alpha in alphas {
-        let mut d = DMatrix::zeros(n, n);
+        // The shift is the caller's number, rounded once; the quotient divides by twice it.
+        let alpha = R::constant(alpha);
+        let mut d = DMatrix::<R>::zeros(n, n);
         let mut computed = vec![false; shells];
         for (shell_j, source) in sources.iter().enumerate() {
             let ColumnSource::Direct = source else {
@@ -205,9 +245,9 @@ fn quotients(
             };
             for ch in 0..channels {
                 let j = shell_j * channels + ch;
-                let mut shifts = vec![0.; n];
+                let mut shifts = vec![R::ZERO; n];
                 let mut columns = Vec::with_capacity(2);
-                for sign in [1., -1.] {
+                for sign in [R::ONE, -R::ONE] {
                     shifts[j] = sign * alpha;
                     let occupations = match pass {
                         Pass::Frozen => probe.frozen(&shifts)?,
@@ -220,13 +260,13 @@ fn quotients(
                             occupations.len()
                         )));
                     }
-                    if occupations.iter().any(|x| !x.is_finite()) {
+                    if occupations.iter().any(|x| !x.is_finite_value()) {
                         return Err(invalid("the probe returned a non-finite occupation"));
                     }
                     columns.push(occupations);
                 }
                 for i in 0..n {
-                    d[(i, j)] = (columns[0][i] - columns[1][i]) / (2. * alpha);
+                    d[(i, j)] = (columns[0][i] - columns[1][i]) / (R::constant(2.) * alpha);
                 }
             }
             computed[shell_j] = true;
@@ -267,61 +307,73 @@ fn quotients(
     Ok(out)
 }
 
-fn estimate(fit: Fit, alphas: &[f64], q: &[DMatrix<f64>]) -> DMatrix<f64> {
+fn estimate<R: Real>(fit: Fit, alphas: &[f64], q: &[DMatrix<R>]) -> DMatrix<R> {
     match fit {
         Fit::Central => q[0].clone(),
         Fit::Richardson => {
-            let r2 = (alphas[1] / alphas[0]).powi(2);
-            (&q[0] * r2 - &q[1]) / (r2 - 1.)
+            // The ratio of the two shifts is the caller's geometry: formed once, rounded once.
+            let r2 = R::constant((alphas[1] / alphas[0]).powi(2));
+            (&q[0] * r2 - &q[1]) / (r2 - R::ONE)
         }
     }
 }
 
-fn drift(q: &[DMatrix<f64>]) -> Option<f64> {
+fn drift<R: Real>(q: &[DMatrix<R>]) -> Option<R> {
     let (first, last) = (q.first()?, q.last()?);
     (q.len() > 1).then(|| relative(peak(&(last - first)), peak(first)))
 }
 
-fn asymmetry(a: &DMatrix<f64>) -> f64 {
+fn asymmetry<R: Real>(a: &DMatrix<R>) -> R {
     relative(peak(&(a - a.transpose())), peak(a))
 }
 
-fn column_sums(a: &DMatrix<f64>) -> f64 {
+fn column_sums<R: Real>(a: &DMatrix<R>) -> R {
     let worst = (0..a.ncols())
-        .map(|j| a.column(j).sum().abs())
-        .fold(0., f64::max);
+        .map(|j| a.column(j).iter().fold(R::ZERO, |s, v| s + *v).mag())
+        .fold(R::ZERO, larger);
     relative(worst, peak(a))
 }
 
 /// An inverse that knows when it should not exist.
-pub struct Inverse {
-    pub matrix: DMatrix<f64>,
-    pub condition: f64,
+pub struct Inverse<R: Real = f64> {
+    pub matrix: DMatrix<R>,
+    pub condition: R,
     /// Largest eigenvalue (negative for a negative definite matrix).
-    pub largest: f64,
+    pub largest: R,
 }
 
 /// Inverse of a symmetric matrix through its eigendecomposition. Refuses a zero or an
 /// ill-conditioned spectrum (`max|l| / min|l|` above `limit`), naming the condition
 /// number; `hint` is appended to that message.
-pub fn checked_inverse(
-    matrix: &DMatrix<f64>,
+pub fn checked_inverse<R: Real>(
+    matrix: &DMatrix<R>,
     limit: f64,
     name: &str,
     hint: &str,
-) -> Result<Inverse> {
+) -> Result<Inverse<R>> {
     let (values, vectors) = real_eigen(matrix.clone())?;
-    let high = values.iter().fold(0f64, |m, v| m.max(v.abs()));
-    let low = values.iter().fold(f64::INFINITY, |m, v| m.min(v.abs()));
-    let condition = if low > 0. { high / low } else { f64::INFINITY };
-    if low == 0. || high == 0. || !(condition <= limit) {
+    let high = values.iter().fold(R::ZERO, |m, v| larger(m, v.mag()));
+    let low = values.iter().fold(R::constant(f64::INFINITY), |m, v| {
+        if v.mag() < m {
+            v.mag()
+        } else {
+            m
+        }
+    });
+    let condition = if low > R::ZERO {
+        high / low
+    } else {
+        R::constant(f64::INFINITY)
+    };
+    if low == R::ZERO || high == R::ZERO || !(condition <= R::constant(limit)) {
         return Err(invalid(format!(
-            "{name} is singular or ill conditioned: condition number {condition:.3e} exceeds {limit:e}{hint}"
+            "{name} is singular or ill conditioned: condition number {:.3e} exceeds {limit:e}{hint}",
+            condition.report()
         )));
     }
     let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
         values.len(),
-        values.iter().map(|v| 1. / v),
+        values.iter().map(|v| R::ONE / *v),
     ));
     Ok(Inverse {
         matrix: &vectors * diagonal * vectors.transpose(),
@@ -332,18 +384,22 @@ pub fn checked_inverse(
 
 /// Measures `chi0`, `chi` and `U` with `probe`. The matrices are reserved from `ctx`
 /// before the first probe call.
-pub fn measure(ctx: &Context, probe: &mut dyn Probe, options: &Options) -> Result<Response> {
+pub fn measure<R: Real>(
+    ctx: &Context,
+    probe: &mut dyn Probe<R>,
+    options: &Options,
+) -> Result<Response<R>> {
     let sources = vec![ColumnSource::Direct; probe.shells()];
     measure_with_symmetry(ctx, probe, options, &sources)
 }
 
 /// Measures `chi0`, `chi` and `U` with symmetry-reduced perturbation columns (`sources`).
-pub fn measure_with_symmetry(
+pub fn measure_with_symmetry<R: Real>(
     ctx: &Context,
-    probe: &mut dyn Probe,
+    probe: &mut dyn Probe<R>,
     options: &Options,
     sources: &[ColumnSource],
-) -> Result<Response> {
+) -> Result<Response<R>> {
     options.validate()?;
     let (shells, channels) = (probe.shells(), probe.channels());
     if shells == 0 || !(1..=2).contains(&channels) {
@@ -359,7 +415,7 @@ pub fn measure_with_symmetry(
     }
     let n = shells * channels;
     let copies = 2 * options.alphas.len() + 14;
-    let _reservation = ctx.reserve(product(&[n, n, size_of::<f64>(), copies])?)?;
+    let _reservation = ctx.reserve(product(&[n, n, size_of::<R>(), copies])?)?;
     let mut calls = 0;
     let q0 = quotients(
         probe,
@@ -383,9 +439,10 @@ pub fn measure_with_symmetry(
         (Some(a), Some(b)) => Some(a.max(b)),
         _ => None,
     };
-    if let Some(x) = nonlinearity.filter(|x| !(*x <= options.nonlinearity_limit)) {
+    if let Some(x) = nonlinearity.filter(|x| !(*x <= R::constant(options.nonlinearity_limit))) {
         return Err(invalid(format!(
-            "the response is not linear in the shifts: nonlinearity {x:.3e} exceeds {:e}; use smaller alphas",
+            "the response is not linear in the shifts: nonlinearity {:.3e} exceeds {:e}; use smaller alphas",
+            x.report(),
             options.nonlinearity_limit
         )));
     }
@@ -393,31 +450,37 @@ pub fn measure_with_symmetry(
         estimate(options.fit, &options.alphas, &q0),
         estimate(options.fit, &options.alphas, &q),
     );
-    let skew = asymmetry(&raw0).max(asymmetry(&raw));
-    if !(skew <= options.asymmetry_limit) {
+    let skew = larger(asymmetry(&raw0), asymmetry(&raw));
+    if !(skew <= R::constant(options.asymmetry_limit)) {
         return Err(invalid(format!(
-            "the response is asymmetric: max|A - A^T| / max|A| = {skew:.3e} exceeds {:e}",
+            "the response is asymmetric: max|A - A^T| / max|A| = {:.3e} exceeds {:e}",
+            skew.report(),
             options.asymmetry_limit
         )));
     }
-    let symmetrize = |a: &DMatrix<f64>| (a + a.transpose()) * 0.5;
+    let half = R::constant(0.5);
+    let symmetrize = |a: &DMatrix<R>| (a + a.transpose()) * half;
     let (chi0, chi) = (symmetrize(&raw0), symmetrize(&raw));
-    let sum_rule = column_sums(&chi0).max(column_sums(&chi));
-    if let Some(limit) = options.sum_rule_limit.filter(|l| !(sum_rule <= *l)) {
+    let sum_rule = larger(column_sums(&chi0), column_sums(&chi));
+    if let Some(limit) = options
+        .sum_rule_limit
+        .filter(|l| !(sum_rule <= R::constant(*l)))
+    {
         return Err(invalid(format!(
-            "the fixed-N sum rule fails: column sums are {sum_rule:.3e} of the largest entry, more than {limit:e}; the probe does not conserve the electron number"
+            "the fixed-N sum rule fails: column sums are {:.3e} of the largest entry, more than {limit:e}; the probe does not conserve the electron number",
+            sum_rule.report()
         )));
     }
-    let hint = if sum_rule < 1e-6 {
+    let hint = if sum_rule < R::constant(1e-6) {
         "; the columns sum to zero (fixed-N sum rule): every electron-holding site is correlated, so U is undefined"
     } else {
         ""
     };
     let inverse0 = checked_inverse(&chi0, options.condition_limit, "chi0", hint)?;
-    if inverse0.largest >= 0. {
+    if inverse0.largest >= R::ZERO {
         return Err(invalid(format!(
             "chi0 is not negative definite (largest eigenvalue {:.3e}): occupations must fall as the shift rises",
-            inverse0.largest
+            inverse0.largest.report()
         )));
     }
     let inverse = checked_inverse(&chi, options.condition_limit, "chi", hint)?;

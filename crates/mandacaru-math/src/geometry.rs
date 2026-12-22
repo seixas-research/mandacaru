@@ -7,6 +7,8 @@ pub struct Geometry {
     positions: Vec<[f64; 3]>,
     cell: [[f64; 3]; 3],
     pbc: [bool; 3],
+    /// Ghost atoms (empty: none): a ghost carries its element's basis functions and nothing else.
+    ghosts: Vec<bool>,
 }
 
 impl Geometry {
@@ -62,7 +64,38 @@ impl Geometry {
             positions,
             cell,
             pbc,
+            ghosts: Vec::new(),
         })
+    }
+    /// The same geometry with the atoms flagged in `ghosts` as ghosts (one flag per atom).
+    pub fn with_ghosts(mut self, ghosts: Vec<bool>) -> Result<Self> {
+        if ghosts.len() != self.numbers.len() {
+            return Err(Error::Invalid("ghosts need one flag per atom".into()));
+        }
+        self.ghosts = if ghosts.iter().any(|&g| g) {
+            ghosts
+        } else {
+            Vec::new()
+        };
+        Ok(self)
+    }
+    pub fn is_ghost(&self, atom: usize) -> bool {
+        self.ghosts.get(atom).copied().unwrap_or(false)
+    }
+    pub fn has_ghosts(&self) -> bool {
+        !self.ghosts.is_empty()
+    }
+    /// The ghost flags (empty when there is none).
+    pub fn ghosts(&self) -> &[bool] {
+        &self.ghosts
+    }
+    /// The nuclear charge of each atom: the atomic number, zero for a ghost.
+    pub fn charges(&self) -> Vec<f64> {
+        self.numbers
+            .iter()
+            .enumerate()
+            .map(|(a, &z)| if self.is_ghost(a) { 0. } else { f64::from(z) })
+            .collect()
     }
     pub fn numbers(&self) -> &[u8] {
         &self.numbers

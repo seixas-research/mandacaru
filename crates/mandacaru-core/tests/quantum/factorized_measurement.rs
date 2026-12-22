@@ -39,16 +39,9 @@ fn model(ctx: &Context, name: &str) -> Model {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals = MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let electrons = if name == "H2" { 1 } else { 2 };
     let reference = integrals
         .mean_field("rhf", [electrons, electrons], &Default::default())
@@ -91,7 +84,7 @@ fn givens_generators_are_the_pair_of_commuting_strings_of_two_neighbor_modes() {
             );
         }
     }
-    assert!(givens_generator(4, 3).is_err());
+    assert!(givens_generator::<f64>(4, 3).is_err());
 }
 
 #[test]
@@ -181,7 +174,9 @@ fn diagonal_observables_are_the_squared_occupation_sums() {
 fn the_plan_of_a_model_is_one_diagonal_measurement_per_leaf_and_one_for_the_one_body_term() {
     for name in ["H2", "LiH"] {
         let ctx = context();
-        let plan = model(&ctx, name).factorized_measurement(&ctx).unwrap();
+        let plan = model(&ctx, name)
+            .factorized_measurement::<f64>(&ctx)
+            .unwrap();
         assert_eq!(plan.measurement_bases(), plan.bases.len());
         assert!(plan.bases.len() >= 2, "{name}: a one-body basis and a leaf");
         assert!(plan.truncation_error < 1e-8, "{name}");
@@ -207,7 +202,7 @@ fn complex_spin_free_integrals_and_a_tensor_without_pair_symmetry_are_refused() 
     let mut complex = model(&ctx, "H2");
     complex.one.as_mut_slice()[0].im = 0.1;
     // The same kind as the spin-free plan's own refusal of a complex part (`ValueError` in Python).
-    let refusal = complex.factorized_measurement(&ctx).err().unwrap();
+    let refusal = complex.factorized_measurement::<f64>(&ctx).err().unwrap();
     assert!(
         matches!(refusal, mandacaru_math::Error::Invalid(_)),
         "{refusal}"
@@ -226,7 +221,7 @@ fn complex_spin_free_integrals_and_a_tensor_without_pair_symmetry_are_refused() 
         false,
     )
     .unwrap();
-    assert!(asymmetric.factorized_measurement(&ctx).is_err());
+    assert!(asymmetric.factorized_measurement::<f64>(&ctx).is_err());
 }
 
 /// What a device was asked: executor calls (one per measurement) and circuits (one per request).
@@ -662,7 +657,6 @@ fn a_cholesky_vector_is_decomposed_and_double_factorized_to_rounding() {
 /// double-factorized model, which is read from that model's own leaves (not factorized again).
 #[test]
 fn the_measured_energy_of_a_bloch_chain_is_its_classical_energy() {
-    use mandacaru_math::storage::Precision;
     use mandacaru_molecular::{double_factorized::Representation, ScfOptions};
     const BOHR: f64 = 0.529177210903;
     let ctx = context();
@@ -681,7 +675,6 @@ fn the_measured_energy_of_a_bloch_chain_is_its_classical_energy() {
         r#"{"name":"HAO"}"#,
         0.45 / BOHR,
         None,
-        Precision::Float64,
     )
     .unwrap();
     let rhf = integrals

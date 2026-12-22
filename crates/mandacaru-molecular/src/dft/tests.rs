@@ -17,16 +17,9 @@ fn paw_core_and_signed_compensation_fock_differentiate_the_same_energy() {
         .unwrap();
         let grid = SpatialGrid::from_geometry(&geometry, [1.; 3], false, false).unwrap();
         let n = grid.index.points();
-        let mut integrals = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )
-        .unwrap();
+        let mut integrals =
+            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         let m = integrals.m();
         let mut core = ctx.allocate::<f64>(n).unwrap();
         let mut tau = ctx.allocate::<f64>(n).unwrap();
@@ -163,16 +156,9 @@ fn meta_gga_fock_is_the_derivative_of_its_discrete_density_energy() {
         false,
     )
     .unwrap();
-    let integrals = MolecularIntegrals::new(
-        &ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let m = integrals.m();
     let gradients = orbital_gradients(&integrals).unwrap();
     let h = Matrix::from_fn(m, m, |a, b| {
@@ -222,16 +208,9 @@ fn a_one_orbital_density_is_iso_orbital_with_the_orbital_product_rule_gradient()
         false,
     )
     .unwrap();
-    let integrals = MolecularIntegrals::new(
-        &ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let n = integrals.grid.index.points();
     // One orbital per spin: rho = psi^2, so tau = |grad psi|^2 / 2 and the
     // Weizsaecker kinetic density |grad rho|^2 / 8 rho must equal it.
@@ -289,16 +268,9 @@ fn gaussian_and_methfessel_paxton_smearing_converge_to_zero_width_energy() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.4; 3], false, false).unwrap();
-    let integrals = MolecularIntegrals::new(
-        &ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let integrals =
+        MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+            .unwrap();
     let particles = integrals.particles(0, 0., None).unwrap();
     let options = ScfOptions::default();
     let fd = integrals

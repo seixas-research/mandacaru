@@ -30,7 +30,6 @@ fn chain(ctx: &Context, atoms: usize) -> MolecularIntegrals {
         r#"{"name":"HAO","virtual_orbitals":1}"#,
         "spectral",
         None,
-        Default::default(),
     )
     .unwrap()
 }
@@ -173,7 +172,7 @@ fn readers_of_the_dense_tensor_refuse_it_by_name() {
     message(factorized.two_body("a reader").unwrap_err());
     message(factorized.dense_two(&ctx, "a reader").err().unwrap());
     // The measurement plan is no reader of the dense tensor: it reads the model's own leaves.
-    assert!(factorized.factorized_measurement(&ctx).is_ok());
+    assert!(factorized.factorized_measurement::<f64>(&ctx).is_ok());
 }
 
 #[test]

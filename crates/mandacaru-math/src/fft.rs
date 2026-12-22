@@ -519,7 +519,18 @@ impl<T: Real> Poisson<T> {
     /// Isolated erfc(omega R)/R. Subtract the smooth long-range kernel from
     /// the isolated Coulomb discretization on the same non-wrapping box.
     pub fn screened(ctx: &Context, grid: &SpatialGrid, omega: f64) -> Result<Self> {
-        if !omega.is_finite() || omega < 0. || grid.periodic {
+        if grid.periodic {
+            return Err(invalid(
+                "screened molecular Coulomb requires an isolated grid and nonnegative screening",
+            ));
+        }
+        Self::screened_open(ctx, grid, omega)
+    }
+    /// [`Poisson::screened`] of the box of any grid: the density in the corner of a padded box,
+    /// every pair inside the box with its full interaction and no image (a cluster in the cell of
+    /// a plane-wave crystal).
+    pub fn screened_open(ctx: &Context, grid: &SpatialGrid, omega: f64) -> Result<Self> {
+        if !omega.is_finite() || omega < 0. {
             return Err(invalid(
                 "screened molecular Coulomb requires an isolated grid and nonnegative screening",
             ));

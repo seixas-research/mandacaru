@@ -920,7 +920,7 @@ fn check_hbr_soc_excited_force(name: &str) {
             ),
             "raw",
             &analytic_shells(&[0, 1]),
-            &[("spin_orbit", serde_json::json!(true))],
+            &[],
         );
         // One root: the force is that of the lowest state, and a Davidson solve for one root does
         // a third of the response products of the solve for three. Its residual norm is 1e-6: the
@@ -1047,7 +1047,7 @@ fn ghf_soc_excited_forces_are_analytic() {
             ),
             "raw",
             &analytic_shells(&[0, 1]),
-            &[("spin_orbit", serde_json::json!(true))],
+            &[],
         );
         // As the Kohn-Sham tests of this file: one root, at a residual norm of 1e-6 (the energy is
         // quadratic in it, the gradient linear), and one start of the SCF (the core orbitals: the
@@ -1204,7 +1204,7 @@ fn magnetized_hbr_cation_soc_excited_force_is_finite_and_symmetric() {
             ),
             "raw",
             &analytic_shells(&[0, 1]),
-            &[("spin_orbit", serde_json::json!(true))],
+            &[],
         );
         // 7 valence electrons (HBr+ Kramers doublet) -> magnetized spinor reference with SOC.
         let mut req = request(None, Approximation::TammDancoff, 2);

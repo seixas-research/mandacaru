@@ -10,7 +10,7 @@ use crate::point_group_support::{
 };
 
 use mandacaru_algebra::{CrystalPointSymmetry, PointGroupKind};
-use mandacaru_math::{storage::Precision, Context};
+use mandacaru_math::Context;
 use mandacaru_molecular::ScfOptions;
 use mandacaru_quantum::{
     model::ProblemOptions,
@@ -231,7 +231,7 @@ fn orbitals_without_a_signature_leave_the_pool_whole_and_the_record_names_them()
     let (a, b, c) = (1.3, 0.8, 1.0);
     let (ctx, points) = hydrogens(&[[a, 0., -b], [-a, 0., -b], [0., 0., c]]);
     {
-        let base = integrals_with(&ctx, &points, "lda", Precision::Float64, 0, None);
+        let base = integrals_with(&ctx, &points, "lda", 0, None);
         let mut state = solve(&base, Method::Hf("rhf"), SPIN_PAIR);
         let (_, irreps) = irreps_of(&base, &state);
         // The virtual a1 (the last of the two) and the virtual b1: two empty orbitals, so the

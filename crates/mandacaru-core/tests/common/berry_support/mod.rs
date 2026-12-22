@@ -6,9 +6,9 @@ use crate::setup_shells_support::dataset;
 use mandacaru_math::Context;
 use mandacaru_models::hubbard_request::Request;
 use mandacaru_periodic::{
-    bloch_mesh::Sampler, setup::parse::create_setup, setup::parse::create_setup_directed,
-    setup::parse::AtomSpec, setup::parse::SetupInput, setup::PeriodicSetup, solver::Options,
-    wannier::sampling, Crystal, PeriodicResult,
+    bloch_mesh::Sampler, real::PeriodicReal, setup::parse::create_setup,
+    setup::parse::create_setup_directed, setup::parse::AtomSpec, setup::parse::SetupInput,
+    setup::PeriodicSetup, solver::Options, wannier::sampling, Crystal, PeriodicResult,
 };
 use nalgebra::{Matrix3, Vector3};
 use std::sync::Arc;
@@ -33,15 +33,19 @@ pub struct Cell {
     pub width: f64,
 }
 
-pub struct Solved {
+/// A converged crystal at its scalar: `Solved` is float64, `Solved<f32>` the float32 calculation.
+pub struct Solved<R: PeriodicReal = f64> {
     pub ctx: Context,
     pub setup: Arc<PeriodicSetup>,
-    pub crystal: Arc<Crystal>,
-    pub state: Arc<PeriodicResult>,
+    pub crystal: Arc<Crystal<R>>,
+    pub state: Arc<PeriodicResult<R>>,
 }
 
-impl Solved {
-    pub fn sampler(&self) -> Sampler<'_> {
+impl<R: PeriodicReal> Solved<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
+    pub fn sampler(&self) -> Sampler<'_, R> {
         Sampler::new(&self.crystal, &self.state, &self.setup).unwrap()
     }
 }
@@ -107,7 +111,6 @@ pub fn solve_scaled_spin_orbit(cell: &Cell, size: &str, scale: f64) -> Solved {
         size,
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
-        "float64",
         |setup| {
             for coupling in setup.spin_orbit_couplings.values_mut() {
                 coupling.values.iter_mut().for_each(|v| *v *= scale);
@@ -131,7 +134,6 @@ pub fn solve_scaled_directed(
         size,
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
-        "float64",
         |setup| {
             for coupling in setup.spin_orbit_couplings.values_mut() {
                 coupling.values.iter_mut().for_each(|v| *v *= scale);
@@ -152,167 +154,174 @@ pub fn solve_edited(
     scalar: bool,
     edit: impl FnOnce(&mut Crystal),
 ) -> Solved {
-    solve_set(
-        cell,
-        projector_basis,
-        size,
-        ctx,
-        scalar,
-        "float64",
-        |_| {},
-        edit,
-    )
+    solve_set(cell, projector_basis, size, ctx, scalar, |_| {}, edit)
 }
 
-/// [`solve`] of `cell` in the `precision` (`"float64"` or `"float32"`) of the whole calculation:
-/// the float32 SCF stops at the default tolerances, which its arithmetic reaches.
-pub fn solve_in_precision(cell: &Cell, precision: &str) -> Solved {
-    solve_in_precision_basis(cell, precision, "raw")
+/// [`solve`] of `cell` in float32 arithmetic throughout: the float32 SCF stops at the default
+/// tolerances, which its arithmetic reaches.
+pub fn solve_in_precision_f32(cell: &Cell) -> Solved<f32> {
+    solve_in_precision_basis_f32(cell, "raw")
 }
 
-/// [`solve_in_precision`] in the projector basis `basis` (`"raw"`, the default, or `"dual"`).
-pub fn solve_in_precision_basis(cell: &Cell, precision: &str, basis: &str) -> Solved {
-    solve_set(
+/// [`solve_in_precision_f32`] in the projector basis `basis` (`"raw"`, the default, or `"dual"`).
+pub fn solve_in_precision_basis_f32(cell: &Cell, basis: &str) -> Solved<f32> {
+    solve_in_precision_edited_f32(cell, basis, |_| {})
+}
+
+/// [`solve_in_precision_basis_f32`] with `edit` applied to the built crystal before its SCF.
+pub fn solve_in_precision_edited_f32(
+    cell: &Cell,
+    basis: &str,
+    edit: impl FnOnce(&mut Crystal<f32>),
+) -> Solved<f32> {
+    solve_set_f32(
         cell,
         basis,
         "SZ",
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
-        precision,
         |_| {},
-        |_| {},
+        edit,
     )
+}
+
+/// [`solve_in_precision_basis_f32`] at float64 (the reference of the float32 comparisons).
+pub fn solve_in_precision_basis(cell: &Cell, basis: &str) -> Solved {
+    solve_sized(cell, basis, "SZ")
 }
 
 /// [`solve_in_precision_basis`] with `edit` applied to the built crystal before its SCF.
 pub fn solve_in_precision_edited(
     cell: &Cell,
-    precision: &str,
     basis: &str,
     edit: impl FnOnce(&mut Crystal),
 ) -> Solved {
-    solve_set(
+    solve_edited(
         cell,
         basis,
         "SZ",
         Context::new(Some(2), 1 << 30).unwrap(),
         false,
-        precision,
-        |_| {},
         edit,
     )
 }
 
-/// [`solve_edited`] with `prepare` applied to the setup before the crystal is built.
-fn solve_set(
-    cell: &Cell,
-    projector_basis: &str,
-    size: &str,
-    ctx: Context,
-    scalar: bool,
-    precision: &str,
-    prepare: impl FnOnce(&mut PeriodicSetup),
-    edit: impl FnOnce(&mut Crystal),
-) -> Solved {
-    let mut species: Vec<&str> = vec![];
-    for symbol in &cell.symbols {
-        if !species.contains(symbol) {
-            species.push(symbol);
-        }
-    }
-    let root = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
-        .join(cell.library);
-    let files = species
-        .iter()
-        .map(|symbol| {
-            let path = root.join(format!("{symbol}.parquet"));
-            (
-                path.to_string_lossy().into_owned(),
-                mandacaru_paw::digest::dataset_content_sha256(
-                    &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
-                    &path,
-                )
-                .unwrap(),
-            )
-        })
-        .collect();
-    let datasets = species
-        .iter()
-        .map(|symbol| {
-            let mut record = dataset(&ctx, cell.library, symbol);
-            if scalar {
-                record.spin_orbit.clear();
+macro_rules! solve_set_in {
+    ($name:ident, $r:ty, $precision:expr) => {
+        /// [`solve_edited`] with `prepare` applied to the setup before the crystal is built.
+        fn $name(
+            cell: &Cell,
+            projector_basis: &str,
+            size: &str,
+            ctx: Context,
+            scalar: bool,
+            prepare: impl FnOnce(&mut PeriodicSetup),
+            edit: impl FnOnce(&mut Crystal<$r>),
+        ) -> Solved<$r> {
+            let precision = $precision;
+            let mut species: Vec<&str> = vec![];
+            for symbol in &cell.symbols {
+                if !species.contains(symbol) {
+                    species.push(symbol);
+                }
             }
-            Arc::new(record)
-        })
-        .collect();
-    let count: usize = cell.mesh.iter().product();
-    let input = SetupInput {
-        mesh: None,
-        recipes: None,
-        projector_basis: projector_basis.into(),
-        lattice: cell.lattice,
-        grid_shape: cell.grid,
-        atoms: cell
-            .symbols
-            .iter()
-            .zip(&cell.fractional)
-            .zip(&cell.moments)
-            .map(|((symbol, fractional), moment)| AtomSpec {
-                species: species.iter().position(|s| s == symbol).unwrap(),
-                symbol: (*symbol).into(),
-                fractional: *fractional,
-                moment: *moment,
-            })
-            .collect(),
-        kpoints_frac: (0..count)
-            .map(|k| sampling::mesh_point(cell.mesh, k).unwrap())
-            .collect(),
-        weights: vec![1. / count as f64; count],
-        functional: cell.functional.into(),
-        precision: precision.into(),
-        basis_size: size.into(),
-        spinor: cell.spinor,
-        spin: cell.spin,
-        symmetry: false,
-        collinear: Default::default(),
-        filter_cutoff: None,
-        sigma: None,
-        dataset_files: Some(files),
-        hubbard_u: cell.hubbard.map(|text| Request::parse(text).unwrap()),
-        charge: None,
+            let root = std::path::PathBuf::from(std::env::var_os("MANDACARU_PAW_PATH").unwrap())
+                .join(cell.library);
+            let files = species
+                .iter()
+                .map(|symbol| {
+                    let path = root.join(format!("{symbol}.parquet"));
+                    (
+                        path.to_string_lossy().into_owned(),
+                        mandacaru_paw::digest::dataset_content_sha256(
+                            &mandacaru_math::Context::new(Some(1), 1 << 30).unwrap(),
+                            &path,
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            let datasets = species
+                .iter()
+                .map(|symbol| {
+                    let mut record = dataset(&ctx, cell.library, symbol);
+                    if scalar {
+                        record.spin_orbit.clear();
+                    }
+                    Arc::new(record)
+                })
+                .collect();
+            let count: usize = cell.mesh.iter().product();
+            let input = SetupInput {
+                mesh: None,
+                recipes: None,
+                projector_basis: projector_basis.into(),
+                lattice: cell.lattice,
+                grid_shape: cell.grid,
+                atoms: cell
+                    .symbols
+                    .iter()
+                    .zip(&cell.fractional)
+                    .zip(&cell.moments)
+                    .map(|((symbol, fractional), moment)| AtomSpec {
+                        species: species.iter().position(|s| s == symbol).unwrap(),
+                        symbol: (*symbol).into(),
+                        fractional: *fractional,
+                        moment: *moment,
+                    })
+                    .collect(),
+                kpoints_frac: (0..count)
+                    .map(|k| sampling::mesh_point(cell.mesh, k).unwrap())
+                    .collect(),
+                weights: vec![1. / count as f64; count],
+                functional: cell.functional.into(),
+                precision: precision.into(),
+                basis_size: size.into(),
+                spinor: cell.spinor,
+                spin: cell.spin,
+                symmetry: false,
+                collinear: Default::default(),
+                filter_cutoff: None,
+                sigma: None,
+                dataset_files: Some(files),
+                hubbard_u: cell.hubbard.map(|text| Request::parse(text).unwrap()),
+                charge: None,
+            };
+            let mut setup = create_setup(&ctx, input, datasets).unwrap();
+            prepare(&mut setup);
+            let setup = Arc::new(setup);
+            let mut crystal = setup.build_in::<$r>(&ctx).unwrap();
+            edit(&mut crystal);
+            let crystal = Arc::new(crystal);
+            let state = Arc::new(
+                crystal
+                    .solve(&if precision == "float32" {
+                        Options {
+                            width: cell.width,
+                            ..Options::default()
+                        }
+                    } else {
+                        Options {
+                            tolerance: 1e-10,
+                            density_tolerance: 1e-8,
+                            width: cell.width,
+                            ..Options::default()
+                        }
+                    })
+                    .unwrap(),
+            );
+            assert!(state.converged, "the SCF of the test cell did not converge");
+            Solved {
+                ctx,
+                setup,
+                crystal,
+                state,
+            }
+        }
     };
-    let mut setup = create_setup(&ctx, input, datasets).unwrap();
-    prepare(&mut setup);
-    let setup = Arc::new(setup);
-    let mut crystal = setup.build(&ctx).unwrap();
-    edit(&mut crystal);
-    let crystal = Arc::new(crystal);
-    let state = Arc::new(
-        crystal
-            .solve(&if precision == "float32" {
-                Options {
-                    width: cell.width,
-                    ..Options::default()
-                }
-            } else {
-                Options {
-                    tolerance: 1e-10,
-                    density_tolerance: 1e-8,
-                    width: cell.width,
-                    ..Options::default()
-                }
-            })
-            .unwrap(),
-    );
-    assert!(state.converged, "the SCF of the test cell did not converge");
-    Solved {
-        ctx,
-        setup,
-        crystal,
-        state,
-    }
 }
+solve_set_in!(solve_set, f64, "float64");
+solve_set_in!(solve_set_f32, f32, "float32");
 
 /// The SCF tolerances of [`solve_directed`]: the energy and the density.
 #[derive(Clone, Copy, Debug)]
@@ -321,50 +330,56 @@ pub struct ScfTolerance {
     pub density: f64,
 }
 
-/// The SCF of `input` (its datasets `datasets`) to `tolerance`, with the setup kept for the
-/// propagations and the Berry quantities that follow; the initial moment of atom `a` points along
-/// the unit vector `directions[a]`.
-pub fn solve_directed(
-    ctx: &Context,
-    input: SetupInput,
-    datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
-    directions: Vec<[f64; 3]>,
-    tolerance: ScfTolerance,
-) -> (Arc<PeriodicSetup>, Solved) {
-    let setup = Arc::new(create_setup_directed(ctx, input, directions, datasets).unwrap());
-    let crystal = Arc::new(setup.build(ctx).unwrap());
-    let state = Arc::new(
-        crystal
-            .solve(&Options {
-                tolerance: tolerance.energy,
-                density_tolerance: tolerance.density,
-                width: 1e-3,
-                ..Options::default()
-            })
-            .unwrap(),
-    );
-    assert!(state.converged, "the SCF did not converge");
-    (
-        setup.clone(),
-        Solved {
-            ctx: ctx.clone(),
-            setup,
-            crystal,
-            state,
-        },
-    )
-}
+macro_rules! solve_directed_in {
+    ($name:ident, $input:ident, $r:ty) => {
+        /// The SCF of `input` (its datasets `datasets`) to `tolerance`, with the setup kept for
+        /// the propagations and the Berry quantities that follow; the initial moment of atom `a`
+        /// points along the unit vector `directions[a]`.
+        pub fn $name(
+            ctx: &Context,
+            input: SetupInput,
+            datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
+            directions: Vec<[f64; 3]>,
+            tolerance: ScfTolerance,
+        ) -> (Arc<PeriodicSetup>, Solved<$r>) {
+            let setup = Arc::new(create_setup_directed(ctx, input, directions, datasets).unwrap());
+            let crystal = Arc::new(setup.build_in::<$r>(ctx).unwrap());
+            let state = Arc::new(
+                crystal
+                    .solve(&Options {
+                        tolerance: tolerance.energy,
+                        density_tolerance: tolerance.density,
+                        width: 1e-3,
+                        ..Options::default()
+                    })
+                    .unwrap(),
+            );
+            assert!(state.converged, "the SCF did not converge");
+            (
+                setup.clone(),
+                Solved {
+                    ctx: ctx.clone(),
+                    setup,
+                    crystal,
+                    state,
+                },
+            )
+        }
 
-/// [`solve_directed`] with every initial moment along `+z`.
-pub fn solve_input(
-    ctx: &Context,
-    input: SetupInput,
-    datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
-    tolerance: ScfTolerance,
-) -> (Arc<PeriodicSetup>, Solved) {
-    let directions = vec![[0., 0., 1.]; input.atoms.len()];
-    solve_directed(ctx, input, datasets, directions, tolerance)
+        /// The SCF of `input` with every initial moment along `+z`.
+        pub fn $input(
+            ctx: &Context,
+            input: SetupInput,
+            datasets: Vec<Arc<mandacaru_paw::record::PawDataset>>,
+            tolerance: ScfTolerance,
+        ) -> (Arc<PeriodicSetup>, Solved<$r>) {
+            let directions = vec![[0., 0., 1.]; input.atoms.len()];
+            $name(ctx, input, datasets, directions, tolerance)
+        }
+    };
 }
+solve_directed_in!(solve_directed, solve_input, f64);
+solve_directed_in!(solve_directed_f32, solve_input_f32, f32);
 
 /// Silicon (fcc, 10.26 Bohr, SZ, `lda-sr` datasets, a 16^3 grid) of `functional` (with the
 /// `hubbard_u` request `hubbard`, JSON text) on the Gamma-centered k `mesh`, solved with its
@@ -377,21 +392,31 @@ pub fn silicon_scf(
     hubbard: Option<&str>,
     tolerance: ScfTolerance,
 ) -> (Arc<PeriodicSetup>, Solved) {
-    silicon_scf_in(
-        ctx, mesh, symmetry, functional, hubbard, tolerance, "float64",
-    )
+    let (input, datasets) = silicon_input(ctx, mesh, symmetry, functional, hubbard, "float64");
+    solve_input(ctx, input, datasets, tolerance)
 }
 
-/// [`silicon_scf`] in the `precision` (`"float64"` or `"float32"`) of the whole calculation.
-pub fn silicon_scf_in(
+/// [`silicon_scf`] in float32 arithmetic throughout.
+pub fn silicon_scf_f32(
     ctx: &Context,
     mesh: [usize; 3],
     symmetry: bool,
     functional: &'static str,
     hubbard: Option<&str>,
     tolerance: ScfTolerance,
+) -> (Arc<PeriodicSetup>, Solved<f32>) {
+    let (input, datasets) = silicon_input(ctx, mesh, symmetry, functional, hubbard, "float32");
+    solve_input_f32(ctx, input, datasets, tolerance)
+}
+
+fn silicon_input(
+    ctx: &Context,
+    mesh: [usize; 3],
+    symmetry: bool,
+    functional: &'static str,
+    hubbard: Option<&str>,
     precision: &str,
-) -> (Arc<PeriodicSetup>, Solved) {
+) -> (SetupInput, Vec<Arc<mandacaru_paw::record::PawDataset>>) {
     let a = 10.26 / 2.;
     let datasets = vec![Arc::new(dataset(ctx, "lda-sr", "Si"))];
     let input = SetupInput {
@@ -428,7 +453,7 @@ pub fn silicon_scf_in(
         hubbard_u: hubbard.map(|text| Request::parse(text).unwrap()),
         charge: None,
     };
-    solve_input(ctx, input, datasets, tolerance)
+    (input, datasets)
 }
 
 /// `cell` with the PAW-LCAO basis `size`, solved on its Gamma-centered `mesh` reduced by its

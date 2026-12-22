@@ -125,7 +125,7 @@ def test_dft_crystal_spin_polarized_forces_and_stress_supported():
 def _paw_h2(method, z, grid=None, **options):
     """H2 on a coarse PAW-LCAO grid in its two lowest orbitals (the analytic variational force)."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, z]], cell=[5.0] * 3)
-    atoms.calc = Mandacaru(method=method, basis="PAW-LCAO", grid=grid, grid_spacing=0.4,
+    atoms.calc = Mandacaru(method=method, basis={"name": "PAW-LCAO", "size": "SZ"}, grid=grid, grid_spacing=0.4,
                            active_space={"orbitals": 2}, parallelization={"threads": 1}, **options)
     return atoms
 

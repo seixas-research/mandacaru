@@ -13,18 +13,29 @@
 //! ([`bloch_functions`], `psi_mk` the Bloch sum of the function `m` and `U(k)` the phases of
 //! the supercell functions' cells and their Lowdin frame).
 use super::coulomb::Cell;
-use crate::{invalid, wannier::model::Channel, wannier::Matrix, Crystal};
-use mandacaru_math::{product, Buffer, Result, C64};
+use crate::{invalid, real::PeriodicReal, wannier::sampling::Frame, wannier::Matrix, Crystal};
+use mandacaru_math::{product, running_sum, Buffer, Result};
+use num_complex::Complex;
 use std::f64::consts::PI;
+
+/// `e^{i angle} / cells` of the phase `2 pi k.T` of the fractional wave vector `k` and the cell
+/// vector `T`, formed in `R` from the geometry's float64 numbers rounded once.
+fn cell_phase<R: PeriodicReal>(fractional: [f64; 3], vector: [i64; 3], cells: usize) -> Complex<R> {
+    let angle = R::constant(2.)
+        * R::constant(PI)
+        * running_sum((0..3).map(|a| R::constant(fractional[a]) * R::constant(vector[a] as f64)));
+    let r = R::constant(1.) / R::constant(cells as f64);
+    Complex::new(r * angle.cos(), r * angle.sin())
+}
 
 /// The home-cell functions `ids` of a channel: their supercell values and the coefficients on the
 /// projectors of every cell.
-pub struct Functions {
+pub struct Functions<R: PeriodicReal = f64> {
     pub ids: Vec<usize>,
     /// `values[i]`: the supercell grid values (C order), `[comp * cell.points() + pt]`.
-    pub values: Vec<Buffer<C64>>,
+    pub values: Vec<Buffer<Complex<R>>>,
     /// `coefficients[i][((comp * cells) + t) * p + j]`: `<p_{j, T_t}|w_{ids[i], comp}>`.
-    pub coefficients: Vec<Buffer<C64>>,
+    pub coefficients: Vec<Buffer<Complex<R>>>,
     pub projectors: usize,
     pub components: usize,
 }
@@ -43,14 +54,14 @@ pub fn axis_sources(cell: &Cell, shift: [i64; 3]) -> [Vec<usize>; 3] {
 }
 
 /// The projector coefficients of the function `ids[at]` moved by `shift`, `[((comp * cells) + t) * p + j]`.
-pub fn shifted_coefficients(
-    functions: &Functions,
+pub fn shifted_coefficients<R: PeriodicReal>(
+    functions: &Functions<R>,
     cell: &Cell,
     at: usize,
     shift: [i64; 3],
-) -> Vec<C64> {
+) -> Vec<Complex<R>> {
     let (p, components) = (functions.projectors, functions.components);
-    let mut out = vec![C64::default(); components * cell.cells * p];
+    let mut out = vec![Complex::new(R::ZERO, R::ZERO); components * cell.cells * p];
     let src = functions.coefficients[at].as_slice();
     for comp in 0..components {
         let comp_offset = comp * cell.cells * p;
@@ -64,29 +75,30 @@ pub fn shifted_coefficients(
     out
 }
 
-/// The supercell functions `ids` of `channel`. Every frame is read once; the supercell values and
-/// the projector coefficients are reserved from the crystal's context before they are filled.
-pub fn supercell_functions(
-    crystal: &Crystal,
-    channel: &Channel,
+/// The supercell functions `ids` of a channel, from its `frames` and localized `gauges`. Every
+/// frame is read once; the supercell values and the projector coefficients are reserved from the
+/// crystal's context before they are filled.
+pub fn supercell_functions<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    frames: &[Frame<R>],
+    gauges: &[Matrix<R>],
     cell: &Cell,
     ids: &[usize],
-) -> Result<Functions> {
-    let functions = channel.localized.gauge.first().map_or(0, |g| g.ncols());
+) -> Result<Functions<R>> {
+    let functions = gauges.first().map_or(0, |g| g.ncols());
     if ids.is_empty() || ids.iter().any(|n| *n >= functions) {
         return Err(invalid(
             "a fragment names a Wannier function that does not exist",
         ));
     }
-    if channel.frames.len() != cell.cells || channel.localized.gauge.len() != cell.cells {
+    if frames.len() != cell.cells || gauges.len() != cell.cells {
         return Err(invalid("the channel does not fill the supercell's mesh"));
     }
     let expected_components = if crystal.spinor { 2 } else { 1 };
-    let bands = channel.localized.gauge[0].nrows();
-    let sources = channel
-        .frames
+    let bands = gauges[0].nrows();
+    let sources = frames
         .iter()
-        .zip(&channel.localized.gauge)
+        .zip(gauges)
         .map(|(frame, gauge)| {
             if frame.components != expected_components || gauge.nrows() != bands {
                 return Err(invalid(
@@ -108,16 +120,16 @@ pub fn supercell_functions(
 /// The Bloch states of one mesh point a set of supercell functions is formed from: the states
 /// `psi_mk` on the cell grid (rows), their projections `<psi_mk|p_j>` and the gauge `U(k)` whose
 /// columns are the functions.
-pub struct Source<'a> {
+pub struct Source<'a, R: PeriodicReal = f64> {
     pub fractional: [f64; 3],
     pub samples: &'a mandacaru_math::storage::ComplexSamples,
-    pub projections: &'a Matrix,
-    pub gauge: &'a Matrix,
+    pub projections: &'a Matrix<R>,
+    pub gauge: &'a Matrix<R>,
     pub components: usize,
 }
 
-impl<'a> Source<'a> {
-    fn on_grid(&self) -> GridSource<'a> {
+impl<'a, R: PeriodicReal> Source<'a, R> {
+    fn on_grid(&self) -> GridSource<'a, R> {
         GridSource {
             fractional: self.fractional,
             samples: self.samples,
@@ -126,7 +138,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn on_projectors(&self) -> ProjectorSource<'a> {
+    fn on_projectors(&self) -> ProjectorSource<'a, R> {
         ProjectorSource {
             fractional: self.fractional,
             projections: self.projections,
@@ -139,28 +151,28 @@ impl<'a> Source<'a> {
 /// What the grid values of supercell functions need of one mesh point: the states on the cell
 /// grid and the gauge `U(k)` over exactly those states (a source may hold the rows that are not
 /// zero only: the gauge's rows are the samples' rows).
-pub struct GridSource<'a> {
+pub struct GridSource<'a, R: PeriodicReal = f64> {
     pub fractional: [f64; 3],
     pub samples: &'a mandacaru_math::storage::ComplexSamples,
-    pub gauge: &'a Matrix,
+    pub gauge: &'a Matrix<R>,
     pub components: usize,
 }
 
 /// What the projector coefficients of supercell functions need of one mesh point: the
 /// projections `<psi_mk|p_j>` of the states and the gauge over those states.
-pub struct ProjectorSource<'a> {
+pub struct ProjectorSource<'a, R: PeriodicReal = f64> {
     pub fractional: [f64; 3],
-    pub projections: &'a Matrix,
-    pub gauge: &'a Matrix,
+    pub projections: &'a Matrix<R>,
+    pub gauge: &'a Matrix<R>,
     pub components: usize,
 }
 
 /// The shared checks of the two halves of [`bloch_functions`]: one source per mesh point, the
 /// columns `ids` exist, the components agree. Returns the number of functions and components.
-fn checked(
+fn checked<R: PeriodicReal>(
     cell: &Cell,
     sources: usize,
-    first: Option<(&Matrix, usize)>,
+    first: Option<(&Matrix<R>, usize)>,
     uniform: bool,
     ids: &[usize],
 ) -> Result<(usize, usize)> {
@@ -182,14 +194,15 @@ fn checked(
 /// The supercell functions `w_n(r + T) = (1/N) sum_k e^{ik.T} sum_m U_mn(k) psi_mk(r)` of the
 /// columns `ids` of the gauges of `sources` (one per mesh point of `cell`), with their projector
 /// coefficients `<p_{jT}|w_n>`: [`bloch_values`] and [`bloch_coefficients`].
-pub fn bloch_functions(
-    crystal: &Crystal,
+pub fn bloch_functions<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     cell: &Cell,
-    sources: &[Source<'_>],
+    sources: &[Source<'_, R>],
     ids: &[usize],
-) -> Result<Functions> {
-    let grid: Vec<GridSource<'_>> = sources.iter().map(Source::on_grid).collect();
-    let projectors: Vec<ProjectorSource<'_>> = sources.iter().map(Source::on_projectors).collect();
+) -> Result<Functions<R>> {
+    let grid: Vec<GridSource<'_, R>> = sources.iter().map(Source::on_grid).collect();
+    let projectors: Vec<ProjectorSource<'_, R>> =
+        sources.iter().map(Source::on_projectors).collect();
     let values = bloch_values(crystal, cell, &grid, ids)?;
     let coefficients = bloch_coefficients(crystal, cell, &projectors, ids)?;
     Ok(Functions {
@@ -205,12 +218,12 @@ pub fn bloch_functions(
 /// of the gauges of `sources` (one per mesh point of `cell`), `[comp * cell.points() + pt]` for
 /// each. Any subset of the gauge's columns may be asked for: the value of a function does not
 /// depend on the others in the call.
-pub fn bloch_values(
-    crystal: &Crystal,
+pub fn bloch_values<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     cell: &Cell,
-    sources: &[GridSource<'_>],
+    sources: &[GridSource<'_, R>],
     ids: &[usize],
-) -> Result<Vec<Buffer<C64>>> {
+) -> Result<Vec<Buffer<Complex<R>>>> {
     let ctx = &crystal.context;
     let (functions, components) = checked(
         cell,
@@ -226,7 +239,7 @@ pub fn bloch_values(
     let bands = sources[0].gauge.nrows();
     let mut values = ids
         .iter()
-        .map(|_| ctx.allocate::<C64>(product(&[components, cell.cells, n])?))
+        .map(|_| ctx.allocate::<Complex<R>>(product(&[components, cell.cells, n])?))
         .collect::<Result<Vec<_>>>()?;
     let _work = ctx.reserve(product(&[ids.len() + 2, n, 16])?)?;
     let local: Vec<[usize; 3]> = (0..n)
@@ -236,9 +249,11 @@ pub fn bloch_values(
         })
         .collect();
     let cells: Vec<[i64; 3]> = (0..cell.cells).map(|t| cell.cell_vector(t)).collect();
-    let mut phi = vec![vec![C64::default(); n]; ids.len()];
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut phi = vec![vec![zero; n]; ids.len()];
+    let mut scratch = vec![zero; n];
     for source in sources {
-        let gauge: &Matrix = source.gauge;
+        let gauge: &Matrix<R> = source.gauge;
         if gauge.nrows() != bands || gauge.ncols() != functions {
             return Err(invalid(
                 "the sources of supercell functions must share their band space",
@@ -246,13 +261,13 @@ pub fn bloch_values(
         }
         for comp in 0..components {
             for row in phi.iter_mut() {
-                row.fill(C64::default());
+                row.fill(zero);
             }
             for m in 0..bands {
-                let sample = source.samples.read_range(ctx, (comp * bands + m) * n, n)?;
+                let sample = R::rows(source.samples, (comp * bands + m) * n, &mut scratch)?;
                 for (i, id) in ids.iter().enumerate() {
                     let u = gauge[(m, *id)];
-                    if u.norm_sqr() == 0. {
+                    if u.norm_sqr() == R::ZERO {
                         continue;
                     }
                     for (to, from) in phi[i].iter_mut().zip(sample.iter()) {
@@ -263,12 +278,7 @@ pub fn bloch_values(
             let val_offset = comp * cell_points;
             for i in 0..ids.len() {
                 for vector in cells.iter() {
-                    let angle = 2.
-                        * PI
-                        * (0..3)
-                            .map(|a| source.fractional[a] * vector[a] as f64)
-                            .sum::<f64>();
-                    let phase = C64::from_polar(1. / cell.cells as f64, angle);
+                    let phase = cell_phase::<R>(source.fractional, *vector, cell.cells);
                     let target =
                         &mut values[i].as_mut_slice()[val_offset..val_offset + cell_points];
                     let t3 = [vector[0] as usize, vector[1] as usize, vector[2] as usize];
@@ -292,25 +302,24 @@ pub fn bloch_values(
 /// The block is every cell for a range of cell-grid points, not a range of supercell points: the
 /// gauge sum `sum_m U_mn(k) psi_mk(j)` of a mesh point is shared by the `N` cells of the point `j`
 /// and is formed once, where `N` ranges of supercell points would form it `N` times.
-pub struct Former<'a> {
-    context: mandacaru_math::Context,
+pub struct Former<'a, R: PeriodicReal = f64> {
     cell: Cell,
-    sources: Vec<GridSource<'a>>,
+    sources: Vec<GridSource<'a, R>>,
     ids: Vec<usize>,
     /// The cell-grid coordinates of each cell-grid point.
     local: Vec<[usize; 3]>,
     cells: Vec<[usize; 3]>,
     /// `phases[k][t] = e^{i k.T_t} / N`.
-    phases: Vec<Vec<C64>>,
+    phases: Vec<Vec<Complex<R>>>,
 }
 
-impl<'a> Former<'a> {
+impl<'a, R: PeriodicReal> Former<'a, R> {
     /// The former of the columns `ids` of the gauges of `sources` (one per mesh point of `cell`,
     /// one spin component).
     pub fn new(
-        crystal: &Crystal,
+        crystal: &Crystal<R>,
         cell: &Cell,
-        sources: Vec<GridSource<'a>>,
+        sources: Vec<GridSource<'a, R>>,
         ids: &[usize],
     ) -> Result<Self> {
         let (_, components) = checked(
@@ -344,19 +353,11 @@ impl<'a> Former<'a> {
             .map(|source| {
                 vectors
                     .iter()
-                    .map(|vector| {
-                        let angle = 2.
-                            * PI
-                            * (0..3)
-                                .map(|a| source.fractional[a] * vector[a] as f64)
-                                .sum::<f64>();
-                        C64::from_polar(1. / cell.cells as f64, angle)
-                    })
+                    .map(|vector| cell_phase::<R>(source.fractional, *vector, cell.cells))
                     .collect()
             })
             .collect();
         Ok(Self {
-            context: crystal.context.clone(),
             cell: cell.clone(),
             sources,
             ids: ids.to_vec(),
@@ -389,7 +390,7 @@ impl<'a> Former<'a> {
         j0: usize,
         width: usize,
         points: &mut Vec<usize>,
-        values: &mut Vec<C64>,
+        values: &mut Vec<Complex<R>>,
     ) -> Result<()> {
         let (n, cells) = (self.local.len(), self.cells.len());
         if width == 0 || j0 + width > n {
@@ -407,18 +408,18 @@ impl<'a> Former<'a> {
             );
         }
         values.clear();
-        values.resize(self.ids.len() * stride, C64::default());
-        let mut phi = vec![C64::default(); self.ids.len() * width];
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        values.resize(self.ids.len() * stride, zero);
+        let mut phi = vec![zero; self.ids.len() * width];
+        let mut scratch = vec![zero; width];
         for (source, phases) in self.sources.iter().zip(&self.phases) {
             let gauge = source.gauge;
-            phi.fill(C64::default());
+            phi.fill(zero);
             for m in 0..gauge.nrows() {
-                let sample = source
-                    .samples
-                    .read_range(&self.context, m * n + j0, width)?;
+                let sample = R::rows(source.samples, m * n + j0, &mut scratch)?;
                 for (i, id) in self.ids.iter().enumerate() {
                     let u = gauge[(m, *id)];
-                    if u.norm_sqr() == 0. {
+                    if u.norm_sqr() == R::ZERO {
                         continue;
                     }
                     for (to, from) in phi[i * width..][..width].iter_mut().zip(sample.iter()) {
@@ -444,12 +445,12 @@ impl<'a> Former<'a> {
 
 /// The projector coefficients `<p_{jT}|w_n>` of the columns `ids` of the gauges of `sources`,
 /// `[((comp * cells) + t) * p + j]` for each.
-pub fn bloch_coefficients(
-    crystal: &Crystal,
+pub fn bloch_coefficients<R: PeriodicReal>(
+    crystal: &Crystal<R>,
     cell: &Cell,
-    sources: &[ProjectorSource<'_>],
+    sources: &[ProjectorSource<'_, R>],
     ids: &[usize],
-) -> Result<Vec<Buffer<C64>>> {
+) -> Result<Vec<Buffer<Complex<R>>>> {
     let ctx = &crystal.context;
     let (functions, components) = checked(
         cell,
@@ -464,11 +465,11 @@ pub fn bloch_coefficients(
     let bands = sources[0].gauge.nrows();
     let mut coefficients = ids
         .iter()
-        .map(|_| ctx.allocate::<C64>(product(&[components, cell.cells, p])?))
+        .map(|_| ctx.allocate::<Complex<R>>(product(&[components, cell.cells, p])?))
         .collect::<Result<Vec<_>>>()?;
     let cells: Vec<[i64; 3]> = (0..cell.cells).map(|t| cell.cell_vector(t)).collect();
     for source in sources {
-        let gauge: &Matrix = source.gauge;
+        let gauge: &Matrix<R> = source.gauge;
         if gauge.nrows() != bands
             || gauge.ncols() != functions
             || source.projections.nrows() != components * bands
@@ -483,7 +484,7 @@ pub fn bloch_coefficients(
             let coeff_offset = comp * cell.cells * p;
             // <p_j|w> of this k: conj(<psi_m|p_j>) U_mn
             for (i, id) in ids.iter().enumerate() {
-                let mut a = vec![C64::default(); p];
+                let mut a = vec![Complex::new(R::ZERO, R::ZERO); p];
                 for m in 0..bands {
                     let u = gauge[(m, *id)];
                     for (j, slot) in a.iter_mut().enumerate() {
@@ -491,12 +492,7 @@ pub fn bloch_coefficients(
                     }
                 }
                 for (t, vector) in cells.iter().enumerate() {
-                    let angle = 2.
-                        * PI
-                        * (0..3)
-                            .map(|a| source.fractional[a] * vector[a] as f64)
-                            .sum::<f64>();
-                    let phase = C64::from_polar(1. / cell.cells as f64, angle);
+                    let phase = cell_phase::<R>(source.fractional, *vector, cell.cells);
                     for (j, value) in a.iter().enumerate() {
                         coefficients[i].as_mut_slice()[coeff_offset + t * p + j] += phase * value;
                     }

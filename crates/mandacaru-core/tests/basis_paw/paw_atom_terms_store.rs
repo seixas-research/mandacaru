@@ -18,7 +18,7 @@ fn species(ctx: &Context, symbol: &str) -> Species {
         .expect("MANDACARU_PAW_PATH is unset");
     let path = PathBuf::from(root).join(format!("lda-sr/{symbol}.parquet"));
     let ds = PawDataset::read(ctx, &path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    Species::from_dataset(ctx, &ds, true, false).unwrap()
+    Species::from_dataset(ctx, &ds, true).unwrap()
 }
 
 /// Every number of the terms, as the text that prints every bit.

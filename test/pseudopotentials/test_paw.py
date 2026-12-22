@@ -232,8 +232,24 @@ PAW_BEFORE_BASIS_FILTER = {
 #: and 2026-10-25 (the regenerated hydrogen dataset, as above):
 #:   H2  rhf -1.067378 -> -1.066706, adapt -1.081798 -> -1.081229
 #:   LiH rhf -0.726425 -> -0.726037, adapt -0.739036 -> -0.738683
-PAW_DEFAULT = {"H2": {"rhf": -1.066706, "adapt": -1.081229},
-               "LiH": {"rhf": -0.726037, "adapt": -0.738683}}
+#: Re-measured 2026-12-21: lda-sr H regenerated with its release recipe (the
+#: 16:00 install; confirmed by running the replaced file, git blob 11f9cf0d,
+#: which reproduces H2 adapt -1.081228 and LiH adapt -0.738676 to 1e-6).  Old -> new,
+#: rhf / adapt:
+#:   H2  -1.066706 / -1.081229 -> -1.067188 / -1.081718
+#:   LiH -0.726037 / -0.738683 -> -0.726226 / -0.738879
+#: The other tables (``PAW`` and its variants) are no longer compared with a
+#: molecular energy except through ``PAW["adapt"]`` bounds that still hold;
+#: they were not re-measured.
+#: Re-measured 2026-12-22, when the default basis became energy_shift 0.02 eV with two
+#: semicore zetas (DECISIONS 2026-12-22 08:45).  The earlier basis, written out as
+#: ``energy_shift=0.1, semicore_zetas=1``, reproduces the table above to 1e-6 (H2 rhf
+#: -1.067188, adapt -1.081718; LiH -0.726226 / -0.738879), so the whole move is the
+#: basis.  Old -> new, rhf / adapt:
+#:   H2  -1.067188 / -1.081718 -> -1.058008 / -1.072127  (less confined: 9.2 / 9.6 mHa higher)
+#:   LiH -0.726226 / -0.738879 -> -0.727771 / -0.740001  (the second 1s zeta: 1.5 / 1.1 mHa lower)
+PAW_DEFAULT = {"H2": {"rhf": -1.058008, "adapt": -1.072127},
+               "LiH": {"rhf": -0.727771, "adapt": -0.740001}}
 #: Same table before the 2026-09-17 fix (do not restore -- they are wrong).
 PAW_BEFORE_COMPENSATION_ATTRACTION = {
     "H2": {"rhf": -1.053292, "adapt": -1.067402},
@@ -571,11 +587,18 @@ class TestAtomic:
         pp = generated("Na")
         states = [(s.n, s.l, s.index, s.semicore) for s in basis_states(pp) if not s.empty]
         assert states == [(2, 0, 0, True), (3, 0, 1, False), (2, 1, 0, True)]
-        unconfined = {"energy_shift": None}
-        minimal, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "SZ", **unconfined})
+        # One semicore zeta (the default before 2026-12-22): each state one function.
+        single = {"energy_shift": None, "semicore_zetas": 1}
+        minimal, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "SZ", **single})
         assert [(f.n, f.l) for f in minimal] == [(2, 0), (3, 0)] + [(2, 1)] * 3
-        dzp, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "DZP", **unconfined})
+        dzp, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "DZP", **single})
         assert [f.l for f in dzp] == [0, 0, 0] + [1] * 6
+        # The default is two semicore zetas: the 2s and the 2p come twice, the 3s once (SZ).
+        unconfined = {"energy_shift": None}
+        double, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "SZ", **unconfined})
+        assert [(f.n, f.l) for f in double] == [(2, 0), (2, 0), (3, 0)] + [(2, 1)] * 6
+        dzp2, _ = pseudo_basis(["Na"], [[0, 0, 0]], {"Na": pp}, options={"size": "DZP", **unconfined})
+        assert [f.l for f in dzp2] == [0, 0, 0, 0] + [1] * 9
 
     def test_a_semicore_channel_confines_its_valence_state(self):
         """The second eigenstate of sodium's s channel is the 3s: confined at
@@ -980,7 +1003,7 @@ class TestMolecular:
     def test_adapt_vqe(self, name):
         factory, h = SYSTEMS[name]
         atoms = factory()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", grid_spacing=h,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=h,
                                pool="qeb", max_iterations=4,
                                profile=False)
         with warnings.catch_warnings():

@@ -526,7 +526,7 @@ impl<R: MolecularReal> Embedding<R> {
     }
 }
 
-impl<R: MolecularReal + mandacaru_periodic::real::PeriodicReal> MolecularIntegrals<R>
+impl<R: MolecularReal + mandacaru_periodic::solver::Solvable> MolecularIntegrals<R>
 where
     num_complex::Complex<R>: mandacaru_math::archive::Scalar,
 {

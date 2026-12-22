@@ -115,7 +115,8 @@ pub fn build(
                 if around.is_empty() {
                     continue;
                 }
-                let spline = shell.radial.spline(shell.l).unwrap();
+                let tables = shell.radial.tables::<f64>();
+                let spline = tables.spline(shell.l).unwrap();
                 let nm = shell.ms.len();
                 for axis in 0..3 {
                     let blocks = bloch_project(

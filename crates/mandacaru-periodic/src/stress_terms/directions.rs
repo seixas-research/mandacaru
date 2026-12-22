@@ -21,7 +21,8 @@
 //! afterwards as the nine-tangent contraction did.
 use super::Tensor;
 use crate::{invalid, point_group::PointGroup};
-use mandacaru_math::Result;
+use mandacaru_math::gemm::running_sum;
+use mandacaru_math::{Real, Result};
 
 /// A strain direction: `E_ab` multiplies `d / d eps_ab`.
 pub type Direction = [[f64; 3]; 3];
@@ -132,29 +133,54 @@ impl Directions {
 
     /// `sum_i values_i E_i`, averaged over the group of [`Directions::all_entries`].
     pub fn assemble(&self, values: &[f64]) -> Tensor<f64> {
+        self.assemble_in::<f64>(values)
+    }
+
+    /// [`Self::assemble`] in the scalar `R` of the numbers: the basis (geometry) is rounded once
+    /// into `R` and the sum and the group average are formed in it.
+    pub fn assemble_in<R: Real>(&self, values: &[R]) -> Tensor<R> {
         debug_assert_eq!(values.len(), self.basis.len());
-        let mut out = [[0.; 3]; 3];
+        let mut out = [[R::ZERO; 3]; 3];
         for (value, e) in values.iter().zip(&self.basis) {
             for a in 0..3 {
                 for b in 0..3 {
-                    out[a][b] += value * e[a][b];
+                    out[a][b] += *value * R::constant(e[a][b]);
                 }
             }
         }
         if let Some(group) = &self.average {
-            group.tensor(&mut out);
+            group.tensor_in(&mut out);
         }
         out
     }
 
     /// The part of a full tensor `g_ab` this contraction reports: `<g, E_i>` rebuilt.
     pub fn project(&self, g: &Tensor<f64>) -> Tensor<f64> {
-        let values: Vec<f64> = self.basis.iter().map(|e| dot(g, e)).collect();
-        self.assemble(&values)
+        self.project_in::<f64>(g)
+    }
+
+    /// [`Self::project`] in the scalar `R` of the tensor.
+    pub fn project_in<R: Real>(&self, g: &Tensor<R>) -> Tensor<R> {
+        let values = self.along_in(g);
+        self.assemble_in(&values)
     }
 
     /// `sum_ab E_ab t_ab` of a full tensor.
     pub fn along(&self, g: &Tensor<f64>) -> Vec<f64> {
-        self.basis.iter().map(|e| dot(g, e)).collect()
+        self.along_in::<f64>(g)
+    }
+
+    /// [`Self::along`] in the scalar `R` of the tensor.
+    pub fn along_in<R: Real>(&self, g: &Tensor<R>) -> Vec<R> {
+        self.basis
+            .iter()
+            .map(|e| {
+                running_sum(
+                    (0..3)
+                        .flat_map(|i| (0..3).map(move |j| (i, j)))
+                        .map(|(i, j)| g[i][j] * R::constant(e[i][j])),
+                )
+            })
+            .collect()
     }
 }

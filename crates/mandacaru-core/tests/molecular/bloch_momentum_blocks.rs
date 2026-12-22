@@ -5,7 +5,7 @@
 //! translation invariant and the model leaves zero.
 use crate::point_group_support::adapt_options;
 use mandacaru_algebra::{CrystalMomentum, MomentumBlocks};
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, C64};
+use mandacaru_math::{Context, Geometry, LengthUnit, C64};
 use mandacaru_molecular::{
     double_factorized::Representation, periodic::symmetry::symmetrize_degenerate_blocks, transform,
     MeanField, MolecularIntegrals, ScfOptions,
@@ -44,16 +44,7 @@ fn crystal(ctx: &Context, cells: usize, basis: &str) -> MolecularIntegrals {
         LengthUnit::Angstrom,
     )
     .unwrap();
-    MolecularIntegrals::supercell(
-        ctx,
-        &primitive,
-        [cells, 1, 1],
-        basis,
-        0.45 / BOHR,
-        None,
-        Precision::Float64,
-    )
-    .unwrap()
+    MolecularIntegrals::supercell(ctx, &primitive, [cells, 1, 1], basis, 0.45 / BOHR, None).unwrap()
 }
 
 /// The closed-shell reference of the chain, a gapped insulator whose momentum blocks are the mesh

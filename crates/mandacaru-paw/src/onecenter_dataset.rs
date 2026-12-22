@@ -3,8 +3,7 @@
 //! sphere (`Delta W[a, b, c, d]`). The crystal's sphere Hartree (`mandacaru-periodic`) and the
 //! radial atom ([`crate::validate::transfer`]) both read it here.
 use crate::{
-    generate::assemble::PROJECTOR_CONDITION_MAXIMUM, invalid,
-    validate::record_gates::projector_condition,
+    generate::assemble::PROJECTOR_CONDITION_MAXIMUM, validate::record_gates::projector_condition,
 };
 use crate::{
     multipole_pairs::smooth_waves, multipole_pairs::ChannelWaves, onecenter::one_center_tensor,
@@ -12,7 +11,6 @@ use crate::{
     onecenter::Tensor, record::PawDataset,
 };
 use mandacaru_math::{Context, Real, Result};
-use nalgebra::DMatrix;
 use std::ops::{AddAssign, Mul};
 
 /// One channel's partial waves on the dataset grid: the all-electron waves, the smooth waves
@@ -142,20 +140,6 @@ where
         sum += *w * *d;
     }
     sum
-}
-
-/// `V^{-1}` of the Vanderbilt matrix of angular momentum `l` of `record`, the map from a raw
-/// projector basis to the dual one (`X_raw = V^T X_dual V`); `None` for an `l` without a channel
-/// (it has no projector either). The one place a route takes the inverse.
-pub fn vanderbilt_inverse(record: &PawDataset, l: usize) -> Result<Option<DMatrix<f64>>> {
-    let Some(channel) = record.channels.get(&(l as u32)) else {
-        return Ok(None);
-    };
-    let refs = (channel.vanderbilt.data().len() as f64).sqrt().round() as usize;
-    DMatrix::from_row_slice(refs, refs, channel.vanderbilt.data())
-        .try_inverse()
-        .map(Some)
-        .ok_or_else(|| invalid("a Vanderbilt matrix of the dataset is singular"))
 }
 
 /// The largest condition number of a channel's Vanderbilt matrix of `record` and its angular

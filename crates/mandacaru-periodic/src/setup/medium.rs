@@ -6,13 +6,19 @@
 //! orbital crystal of the same request holds, bit for bit.
 
 use super::PeriodicSetup;
-use crate::{input::Crystal, ranks::Share, real::PeriodicReal, solver::fields};
+use crate::{
+    input::Crystal,
+    ranks::Share,
+    real::PeriodicReal,
+    solver::{fields, open::OpenCoulomb},
+};
 use mandacaru_communications::Ranks;
 use mandacaru_math::{fft::Fft3, Context, Real, Result};
 
 /// The reach of a molecule's density beyond its outermost atoms (Bohr) that the box of a cluster must
-/// hold: the density there is below 1e-3 of the bonded value for the light elements.
-const CLUSTER_TAIL: f64 = 3.;
+/// hold, measured on the carbon atom: the electrostatic energy of its density in a box of 7 Bohr
+/// agrees with the periodic route to 6e-6 Ha, and the gap grows to 2.8e-4 Ha (7.7 meV) at 6 Bohr.
+const CLUSTER_TAIL: f64 = 3.5;
 
 impl PeriodicSetup {
     /// Whether the setup has an atomic-orbital basis; a setup made by
@@ -62,9 +68,9 @@ impl PeriodicSetup {
             return Err(crate::invalid("the cell of a cluster has no finite volume"));
         }
         let radius = 0.5 * shortest;
-        // The truncated kernel is the open-space interaction only for charge that lies inside a
-        // sphere of diameter `radius` (the box is then twice the molecule's extent): the atoms'
-        // largest separation plus the density's tail on both ends.
+        // The interaction of the box with itself is the open-space one for charge that vanishes at the
+        // faces of the box (the density wraps around them otherwise): the atoms' largest separation
+        // plus the density's tail on both ends must fit the shortest translation.
         let mut separation: f64 = 0.;
         for (i, a) in self.centers.iter().enumerate() {
             for b in &self.centers[i + 1..] {
@@ -74,13 +80,12 @@ impl PeriodicSetup {
             }
         }
         let extent = separation + 2. * CLUSTER_TAIL;
-        if extent > radius {
+        if extent > shortest {
             return Err(crate::invalid(format!(
                 "the molecule's charge extends over {extent:.2} Bohr (its largest interatomic \
                  distance {separation:.2} plus {CLUSTER_TAIL} Bohr of density on each side) but \
-                 the truncated Coulomb kernel of this cell is exact only within {radius:.2} Bohr, \
-                 half its shortest lattice vector: use a box of at least {:.2} Bohr",
-                2. * extent
+                 the density of a cluster must vanish at the faces of its box, whose shortest \
+                 lattice vector is {shortest:.2} Bohr: use a box of at least {extent:.2} Bohr"
             )));
         }
         self.pins.truncation = Some(radius);
@@ -91,7 +96,7 @@ impl PeriodicSetup {
     /// density level and the k points with their weights, with no orbital matrix (`m = 0`, and
     /// each k point is the record of a label and a weight). The setup is built in float64 and
     /// its tables rounded once to `R`, as [`PeriodicSetup::build_in`] does.
-    pub fn medium_in<R: Real>(&self, ctx: &Context) -> Result<Crystal<R>> {
+    pub fn medium_in<R: PeriodicReal>(&self, ctx: &Context) -> Result<Crystal<R>> {
         if self.has_orbitals() {
             return Err(mandacaru_math::Error::Unsupported(
                 "the medium is the density level of a setup without an orbital basis: build a \
@@ -100,13 +105,27 @@ impl PeriodicSetup {
             ));
         }
         let share = Share::whole(self.kpoints_cart.len());
-        let components = self
-            .components_with(ctx, Ranks::whole(), &share)?
-            .narrowed::<R>(ctx)?;
+        let mut components = self.components_with::<R>(ctx, Ranks::whole(), &share)?;
+        components.stored_in_scalar(ctx)?;
         let _assembly = ctx.stage("setup assembly");
         let mut crystal = Crystal::from_components(ctx, components)?;
         crystal.share = share;
+        crystal.open = self.open_coulomb(ctx)?;
         Ok(crystal)
+    }
+
+    /// The solver of the open-space Coulomb interaction of a cluster in its box
+    /// ([`PeriodicSetup::with_open_boundaries`]), in the scalar `R` of the crystal that holds it;
+    /// `None` for a periodic crystal.
+    pub(super) fn open_coulomb<R: Real>(
+        &self,
+        ctx: &Context,
+    ) -> Result<Option<std::sync::Arc<OpenCoulomb<R>>>> {
+        if self.pins.truncation.is_none() {
+            return Ok(None);
+        }
+        OpenCoulomb::new(ctx, &self.grid, &self.lattice, &self.centers)
+            .map(|open| Some(std::sync::Arc::new(open)))
     }
 }
 

@@ -11,12 +11,12 @@ use super::{
     shells::{Shell, Shells},
     spheres::{weighted_cross_among, Sphere},
 };
-use crate::invalid;
+use crate::{invalid, real::PeriodicReal};
 use mandacaru_basis::table;
 use mandacaru_math::{kernels, kernels::ShellImages, product, Buffer, Context, Result};
 use mandacaru_paw::local_split::short_range_potential;
 use nalgebra::Matrix3;
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 
 /// `dR/dr` of a tabulated radial function (the not-a-knot spline of its table) at `nodes`, with
 /// the continuation `R(r_0) (r / r_0)^l` below the first node and zero past the last.
@@ -46,7 +46,8 @@ pub fn basis_gradient(
             "a gradient needs an axis 0..=2 and a component of the shell",
         ));
     }
-    let spline = shell.radial.spline(shell.l)?;
+    let tables = shell.radial.tables::<f64>();
+    let spline = tables.spline(shell.l)?;
     // The function ends at the last node of its table (an endpoint-exclusive support).
     let support = f64::from_bits(shell.radial.extent().to_bits() + 1);
     let mut out = ctx.allocate::<Complex64>(points[0].len())?;
@@ -110,7 +111,7 @@ pub struct ShortRange<'a> {
 /// `(k, bra, ket)` row-major: `<bra_k | V^sr | ket_k>` between the two sets of functions, zero
 /// for a pair no image of which reaches the sphere. With `bra_axis` the bra functions are
 /// replaced by their derivative along that axis.
-pub fn short_range_cross(
+pub fn short_range_cross<R: PeriodicReal>(
     ctx: &Context,
     lattice: &Matrix3<f64>,
     kpoints: &[[f64; 3]],
@@ -118,7 +119,7 @@ pub fn short_range_cross(
     bra: &Shells,
     bra_axis: Option<usize>,
     ket: &Shells,
-) -> Result<Buffer<Complex64>> {
+) -> Result<Buffer<Complex<R>>> {
     short_range_cross_among(
         ctx,
         lattice,
@@ -133,7 +134,7 @@ pub fn short_range_cross(
 /// [`short_range_cross`] for the `kpoints` that are some of the `among` points of a crystal: the
 /// quadrature is chunked as the whole list's is ([`weighted_cross_among`]), so each point's
 /// matrix is the one the whole list gives, bit for bit.
-pub(crate) fn short_range_cross_among(
+pub(crate) fn short_range_cross_among<R: PeriodicReal>(
     ctx: &Context,
     lattice: &Matrix3<f64>,
     (kpoints, among): (&[[f64; 3]], usize),
@@ -141,9 +142,9 @@ pub(crate) fn short_range_cross_among(
     bra: &Shells,
     bra_axis: Option<usize>,
     ket: &Shells,
-) -> Result<Buffer<Complex64>> {
+) -> Result<Buffer<Complex<R>>> {
     let (nk, nb, nc) = (kpoints.len(), bra.functions(), ket.functions());
-    let mut out = ctx.allocate::<Complex64>(product(&[nk, nb, nc])?)?;
+    let mut out = ctx.allocate::<Complex<R>>(product(&[nk, nb, nc])?)?;
     let rule = Sphere::short_range(ctx, lattice, sphere.center, sphere.potential, sphere.sigma)?;
     let all = 0..rule.len();
     let radii = rule.radii(all.clone());

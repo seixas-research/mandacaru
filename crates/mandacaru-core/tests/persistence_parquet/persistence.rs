@@ -851,7 +851,7 @@ mod hamiltonian_parquet {
     /// row number, so no duplicates) with pseudo-random real parts.
     fn big_table(ctx: &Context, rows: usize, qubits: usize) -> Table {
         let mask = (1u64 << (2 * qubits)) - 1;
-        let letters = [b'I', b'X', b'Y', b'Z'];
+        let letters = b"IXYZ";
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let labels: Vec<String> = (0..rows as u64)
             .map(|i| {

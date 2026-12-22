@@ -12,6 +12,8 @@ use numpy::{
 use periodic::PyCrystal;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::sync::Arc;
+use super::periodic_held::Built;
+use super::periodic_group::Split;
 type GateRecord = (String, usize, Option<usize>, Option<f64>);
 type GroupedColumns<'py> = (Vec<String>, Vec<Array<'py, f64>>);
 type QwcTerm = (String, f64, f64);
@@ -680,12 +682,11 @@ impl PyContext {
         let _input = self.inner.reserve(snapshot_json.len()).map_err(error)?;
         let owned = snapshot_json.to_owned();
         let inner = py
-            .detach(|| Crystal::from_arrays(&self.inner, &owned, arrays))
+            .detach(|| {
+                Built::from_loaded(Crystal::from_arrays(&self.inner, &owned, arrays)?)
+            })
             .map_err(error)?;
-        Ok(PyCrystal {
-            inner: Arc::new(inner),
-            setup: None,
-        })
+        Ok(PyCrystal { inner, setup: None })
     }
     #[pyo3(signature = (request_json, dataset_paths))]
     fn periodic_problem_from_request(
@@ -710,9 +711,18 @@ impl PyContext {
         let setup = setup_from_request(&self.inner, &v, &dataset_paths)?;
         let setup_arc = std::sync::Arc::new(setup);
         let setup_for_build = setup_arc.clone();
+        let float32 = setup_arc.precision == mandacaru_math::storage::Precision::Float32;
         if crate::group::size() > 1 {
             let share = py
-                .detach(|| crate::group::with_ranks(|ranks| setup_for_build.build_on(ranks)))
+                .detach(|| {
+                    crate::group::with_ranks(|ranks| {
+                        Ok(if float32 {
+                            Split::Float32(Arc::new(setup_for_build.build_on_in::<f32>(ranks)?))
+                        } else {
+                            Split::Float64(Arc::new(setup_for_build.build_on_in::<f64>(ranks)?))
+                        })
+                    })
+                })
                 .map_err(error)?;
             return Ok(Py::new(
                 py,
@@ -721,12 +731,18 @@ impl PyContext {
             .into_any());
         }
         let crystal = py
-            .detach(|| setup_for_build.build(&self.inner))
+            .detach(|| {
+                Ok::<_, mandacaru_math::Error>(if float32 {
+                    Built::Float32(Arc::new(setup_for_build.build_in::<f32>(&self.inner)?))
+                } else {
+                    Built::Float64(Arc::new(setup_for_build.build_in::<f64>(&self.inner)?))
+                })
+            })
             .map_err(error)?;
         Ok(Py::new(
             py,
             periodic::PyCrystal {
-                inner: std::sync::Arc::new(crystal),
+                inner: crystal,
                 setup: Some(setup_arc),
             },
         )?
@@ -735,12 +751,9 @@ impl PyContext {
     fn load_crystal(&self, py: Python<'_>, path: &str) -> PyResult<PyCrystal> {
         crate::group::require_alone("loading a saved crystal").map_err(error)?;
         let inner = py
-            .detach(|| Crystal::load(&self.inner, path))
+            .detach(|| Built::from_loaded(Crystal::load(&self.inner, path)?))
             .map_err(error)?;
-        Ok(PyCrystal {
-            inner: Arc::new(inner),
-            setup: None,
-        })
+        Ok(PyCrystal { inner, setup: None })
     }
     #[pyo3(signature=(size,*,gamma=false,rotations=Vec::new(),time_reversal=true))]
     fn kmesh<'py>(

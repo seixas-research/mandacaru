@@ -114,7 +114,7 @@ class TestBoxDiagnostic:
     @staticmethod
     def _run(cell):
         atoms = h2(cell)
-        atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "diffuse": True},
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ", "diffuse": True},
                                grid_spacing=0.35)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -334,23 +334,23 @@ class TestMolecule:
 
     def test_it_lowers_the_energy_in_a_box_that_holds_it(self):
         atoms = h2(15.4)
-        atoms.calc = self._calculator({"name": "PAW-LCAO"})
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "size": "SZ"})
         plain = atoms.get_potential_energy()
         atoms = h2(15.4)
-        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "size": "SZ", "diffuse": True})
         diffuse = atoms.get_potential_energy()
         assert diffuse < plain
 
     def test_a_small_box_is_warned_about(self):
         atoms = h2(7.0)
-        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "size": "SZ", "diffuse": True})
         with pytest.warns(RuntimeWarning, match="the cell cuts"):
             atoms.get_potential_energy()
 
     def _cut_warnings(self, cell, request):
         """The texts of the cut-cell warnings that ``request(atoms)`` raises on an H2 in ``cell``."""
         atoms = h2(cell)
-        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "size": "SZ", "diffuse": True})
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             request(atoms)
@@ -366,7 +366,7 @@ class TestMolecule:
 
     def test_a_force_after_the_energy_in_a_cut_box_warns_again(self):
         atoms = h2(7.0)
-        atoms.calc = self._calculator({"name": "PAW-LCAO", "diffuse": True})
+        atoms.calc = self._calculator({"name": "PAW-LCAO", "size": "SZ", "diffuse": True})
         atoms.get_potential_energy()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -414,9 +414,9 @@ class TestMolecule:
 
     def test_upaw_has_it(self):
         atoms = h2(15.4)
-        atoms.calc = self._calculator({"name": "UPAW-LCAO", "diffuse": True})
+        atoms.calc = self._calculator({"name": "UPAW-LCAO", "size": "SZ", "diffuse": True})
         plain = h2(15.4)
-        plain.calc = self._calculator({"name": "UPAW-LCAO"})
+        plain.calc = self._calculator({"name": "UPAW-LCAO", "size": "SZ"})
         assert atoms.get_potential_energy() < plain.get_potential_energy()
 
     def test_a_bad_value_is_refused_by_the_constructor(self):

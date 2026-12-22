@@ -1,7 +1,7 @@
 //! Real, closed-shell MP2 and frozen virtual natural orbitals (physicists' ERIs).
 use super::invalid;
 use crate::real::{ordered_sum, MolecularReal};
-use mandacaru_math::{product, raised_tolerance, Buffer, Context, Result, C64};
+use mandacaru_math::{product, raised_tolerance, Buffer, Context, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
@@ -566,12 +566,12 @@ fn canonical_k(mesh: [usize; 3], k: [i64; 3]) -> [i64; 3] {
 }
 
 /// Complex (or Bloch k-blocked) closed-shell MP2 natural orbitals.
-pub struct ComplexMp2Result {
-    pub correlation_energy: f64,
-    pub occupied_occupations: Vec<f64>,
-    pub virtual_occupations: Vec<f64>,
-    pub rotation: DMatrix<C64>,
-    pub occupied_density: DMatrix<C64>,
+pub struct ComplexMp2Result<R: MolecularReal = f64> {
+    pub correlation_energy: R,
+    pub occupied_occupations: Vec<R>,
+    pub virtual_occupations: Vec<R>,
+    pub rotation: DMatrix<Complex<R>>,
+    pub occupied_density: DMatrix<Complex<R>>,
     pub virtual_momenta: Option<Vec<[i64; 3]>>,
 }
 
@@ -579,15 +579,15 @@ pub struct ComplexMp2Result {
 /// When `momenta` is `Some((mesh, orbital_k))`, momentum conservation is enforced on `(ij|ab)` and
 /// the virtual 1-RDM is diagonalized per crystal momentum `k` so every natural orbital retains
 /// a pure crystal momentum.
-pub fn complex_natural_orbitals(
+pub fn complex_natural_orbitals<R: MolecularReal>(
     ctx: &Context,
-    eri: &super::integrals::Eri,
-    orbitals: &DMatrix<C64>,
-    energies: &[f64],
+    eri: &super::integrals::Eri<R>,
+    orbitals: &DMatrix<Complex<R>>,
+    energies: &[R],
     occupied: usize,
-    occupied_shift: f64,
+    occupied_shift: R,
     momenta: Option<([usize; 3], &[[i64; 3]])>,
-) -> Result<ComplexMp2Result> {
+) -> Result<ComplexMp2Result<R>> {
     let m = orbitals.ncols();
     if occupied == 0 || occupied >= m || orbitals.nrows() != m || energies.len() != m {
         return Err(invalid(
@@ -602,8 +602,11 @@ pub fn complex_natural_orbitals(
         let g = super::transform::four(ctx, eri, [&co, &co, &cv, &cv])?;
         let levels = denominator_levels(energies, occupied, occupied_shift);
         let at = |i: usize, j: usize, a: usize, b: usize| ((i * occupied + j) * v + a) * v + b;
-        let mut t = vec![C64::default(); g.as_slice().len()];
-        let mut energy = 0f64;
+        let smallest = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
+        let two = R::constant(2.);
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let mut t = vec![Complex::<R>::default(); g.as_slice().len()];
+        let mut energy = R::ZERO;
         for i in 0..occupied {
             for j in 0..occupied {
                 for a in 0..v {
@@ -620,7 +623,7 @@ pub fn complex_natural_orbitals(
                             }
                         }
                         let denom = levels[i] + levels[j] - levels[occupied + a] - levels[occupied + b];
-                        if !denom.is_finite() || denom.abs() < 1e-6 {
+                        if !denom.is_finite_value() || denom.mag() < smallest {
                             return Err(invalid(
                                 "MP2 denominator is below 1e-6 Ha or overflows; choose a multireference active space",
                             ));
@@ -631,7 +634,7 @@ pub fn complex_natural_orbitals(
                 }
             }
         }
-        let tilde = |i, j, a, b| t[at(i, j, a, b)] * 2. - t[at(i, j, b, a)];
+        let tilde = |i, j, a, b| t[at(i, j, a, b)] * two - t[at(i, j, b, a)];
         for i in 0..occupied {
             for j in 0..occupied {
                 for a in 0..v {
@@ -641,10 +644,10 @@ pub fn complex_natural_orbitals(
                 }
             }
         }
-        let mut occupied_density = DMatrix::<C64>::zeros(occupied, occupied);
+        let mut occupied_density = DMatrix::<Complex<R>>::zeros(occupied, occupied);
         for i in 0..occupied {
             for j in 0..occupied {
-                let mut val = C64::default();
+                let mut val = Complex::<R>::default();
                 for k in 0..occupied {
                     for a in 0..v {
                         for b in 0..v {
@@ -653,13 +656,13 @@ pub fn complex_natural_orbitals(
                         }
                     }
                 }
-                occupied_density[(i, j)] = val + if i == j { C64::new(2., 0.) } else { C64::default() };
+                occupied_density[(i, j)] = val + if i == j { Complex::new(two, R::ZERO) } else { Complex::<R>::default() };
             }
         }
-        let mut dvv = DMatrix::<C64>::zeros(v, v);
+        let mut dvv = DMatrix::<Complex<R>>::zeros(v, v);
         for a in 0..v {
             for b in 0..v {
-                let mut val = C64::default();
+                let mut val = Complex::<R>::default();
                 for i in 0..occupied {
                     for j in 0..occupied {
                         for c in 0..v {
@@ -671,16 +674,16 @@ pub fn complex_natural_orbitals(
                 dvv[(a, b)] = val;
             }
         }
-        if !energy.is_finite()
+        if !energy.is_finite_value()
             || occupied_density
                 .iter()
                 .chain(dvv.iter())
-                .any(|x| !x.re.is_finite() || !x.im.is_finite())
+                .any(|x| !x.re.is_finite_value() || !x.im.is_finite_value())
         {
             return Err(invalid("MP2 density or correlation energy overflows"));
         }
-        let occupied_occupations: Vec<f64> = (0..occupied).map(|i| occupied_density[(i, i)].re).collect();
-        let mut rotation = DMatrix::<C64>::identity(m, m);
+        let occupied_occupations: Vec<R> = (0..occupied).map(|i| occupied_density[(i, i)].re).collect();
+        let mut rotation = DMatrix::<Complex<R>>::identity(m, m);
         let mut virtual_occupations = Vec::with_capacity(v);
         let mut virtual_momenta = momenta.map(|_| Vec::with_capacity(v));
         if let Some((_, ks)) = momenta {
@@ -689,15 +692,15 @@ pub fn complex_natural_orbitals(
             for a in 0..v {
                 by_k.entry(ks[occupied + a]).or_default().push(a);
             }
-            let mut entries: Vec<(f64, [i64; 3], usize, Vec<C64>)> = Vec::with_capacity(v);
+            let mut entries: Vec<(R, [i64; 3], usize, Vec<Complex<R>>)> = Vec::with_capacity(v);
             for (k, indices) in by_k {
                 let sub = DMatrix::from_fn(indices.len(), indices.len(), |r, c| {
                     dvv[(indices[r], indices[c])]
                 });
-                let herm = (&sub + sub.adjoint()) * C64::new(0.5, 0.);
+                let herm = (&sub + sub.adjoint()) * half;
                 let (vals, vecs) = mandacaru_math::linalg::eigen(herm)?;
                 for col in 0..indices.len() {
-                    let mut full_vec = vec![C64::default(); v];
+                    let mut full_vec = vec![Complex::<R>::default(); v];
                     for (r, &orig) in indices.iter().enumerate() {
                         full_vec[orig] = vecs[(r, col)];
                     }
@@ -705,7 +708,7 @@ pub fn complex_natural_orbitals(
                 }
             }
             entries.sort_by(|a, b| {
-                b.0.total_cmp(&a.0)
+                b.0.total_order(a.0)
                     .then_with(|| a.1.cmp(&b.1))
                     .then_with(|| a.2.cmp(&b.2))
             });
@@ -719,7 +722,7 @@ pub fn complex_natural_orbitals(
                 }
             }
         } else {
-            let herm = (&dvv + dvv.adjoint()) * C64::new(0.5, 0.);
+            let herm = (&dvv + dvv.adjoint()) * half;
             let (vals, vecs) = mandacaru_math::linalg::eigen(herm)?;
             for col in 0..v {
                 let src = v - 1 - col;

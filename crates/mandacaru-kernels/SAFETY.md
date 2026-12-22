@@ -40,7 +40,9 @@ The checked Phase 1 interfaces cover one-body, both real Laplacian precisions,
 complex projectors, Bessel/Fourier-Bessel, radial eigenpairs, Numerov, real
 shells, and the Bloch shells and Bloch projections of the periodic setup
 (`kernels::bloch_shell`, `kernels::bloch_shell_weighted`, `kernels::bloch_images`, `kernels::bloch_project`: the two complex types share
-layout, asserted at compile time). They validate integer conversions, shape products, finiteness, spline
+layout, asserted at compile time, for `f64` and for `f32`: `bloch_shell`, `bloch_shell_weighted` and `bloch_project` are generic in the
+scalar `Kernel` (`f32`, `f64`) and read and write `Cx<S>` values with the same pointer contract at either
+scalar, every length counted in elements of `S`; the float64 instance is the float64 kernel to the bit). They validate integer conversions, shape products, finiteness, spline
 sizes and angular/derivative bounds before allocating independent outputs and
 entering unsafe kernels. The remaining raw functions (the one-center radial
 Coulomb) are validated by their `mandacaru-core` caller.

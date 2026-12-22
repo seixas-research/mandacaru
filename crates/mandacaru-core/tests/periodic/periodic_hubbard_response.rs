@@ -326,3 +326,93 @@ fn spinor_crystal_linear_response_respects_trs_and_measures_magnetic_j() {
         );
     }
 }
+
+/// The linear response of a float32 crystal runs in float32 (the shifts, the projector
+/// operators, the shifted SCF and the occupations): `chi0`, `chi` and `U` of the H-Cu crystal
+/// against the float64 crystal's, and the analytic `chi0` of both against their own finite
+/// difference.
+#[test]
+fn float32_crystal_linear_response_follows_the_float64_response() {
+    let ctx = context();
+    let datasets: Vec<_> = ["Cu", "H"]
+        .iter()
+        .map(|s| Arc::new(dataset(&ctx, "lda-sr", s)))
+        .collect();
+    let options = Options {
+        width: 0.05 / HARTREE_EV,
+        ..Default::default()
+    };
+    let alphas = [0.05 / HARTREE_EV, 0.1 / HARTREE_EV];
+    let input = |precision: &str| SetupInput {
+        mesh: None,
+        recipes: None,
+        projector_basis: "raw".into(),
+        lattice: Matrix3::from_diagonal(&nalgebra::Vector3::new(7.5, 7.5, 7.5)),
+        grid_shape: [16, 16, 16],
+        atoms: vec![
+            AtomSpec {
+                species: 0,
+                symbol: "Cu".into(),
+                fractional: [0.15, 0.2, 0.2],
+                moment: 0.0,
+            },
+            AtomSpec {
+                species: 1,
+                symbol: "H".into(),
+                fractional: [0.50, 0.2, 0.2],
+                moment: 0.0,
+            },
+        ],
+        kpoints_frac: vec![[0.0, 0.0, 0.0]],
+        weights: vec![1.0],
+        functional: "lda".into(),
+        precision: precision.into(),
+        basis_size: "SZ".into(),
+        spinor: false,
+        spin: false,
+        symmetry: false,
+        collinear: Default::default(),
+        filter_cutoff: None,
+        sigma: None,
+        dataset_files: None,
+        hubbard_u: Some(
+            Request::parse(r#"{"Cu": {"l": "d", "U": 0.0, "J": 0.0, "form": "dudarev"}}"#).unwrap(),
+        ),
+        charge: None,
+    };
+    let setup64 = create_setup(&ctx, input("float64"), datasets.clone()).unwrap();
+    let c64 = setup64.build(&ctx).unwrap();
+    let s64 = c64.solve(&options).unwrap();
+    assert!(s64.converged);
+    let r64 = hubbard_response(&c64, &s64, &alphas).unwrap();
+    let setup32 = create_setup(&ctx, input("float32"), datasets).unwrap();
+    let c32 = setup32.build_in::<f32>(&ctx).unwrap();
+    let s32 = c32.solve(&options).unwrap();
+    assert!(s32.converged);
+    let r32 = hubbard_response(&c32, &s32, &alphas).unwrap();
+    let analytic32 = sum_over_states_chi0(&c32, &s32).unwrap()[(0, 0)] as f64;
+    let (x0, x, u) = (
+        (r32.chi0[(0, 0)] - r64.chi0[(0, 0)]).abs() / r64.chi0[(0, 0)].abs(),
+        (r32.chi[(0, 0)] - r64.chi[(0, 0)]).abs() / r64.chi[(0, 0)].abs(),
+        (r32.u_matrix[(0, 0)] - r64.u_matrix[(0, 0)]).abs() / r64.u_matrix[(0, 0)].abs(),
+    );
+    let fd = (analytic32 - r32.chi0[(0, 0)]).abs();
+    println!(
+        "float32 vs float64 relative misses: chi0 {x0:.3e}, chi {x:.3e}, U {u:.3e}; analytic chi0 vs finite difference {fd:.3e}"
+    );
+    assert!(
+        r32.chi0[(0, 0)] < 0. && r32.chi[(0, 0)] > r32.chi0[(0, 0)] && r32.u_matrix[(0, 0)] > 0.
+    );
+    // The shifts are 1.8e-3 and 3.7e-3 Ha: a difference quotient of float32 occupations
+    // (1.2e-7 each) amplifies their rounding by 1/alpha, about 1e-4 relative at best.
+    for (name, miss) in [("chi0", x0), ("chi", x), ("U", u)] {
+        assert!(
+            miss < 3e-2,
+            "{name} differs by {miss:e} of its float64 value"
+        );
+    }
+    assert!(
+        fd < 1e-2,
+        "analytic chi0 misses the finite difference by {fd:e}"
+    );
+}

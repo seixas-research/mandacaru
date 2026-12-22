@@ -53,7 +53,7 @@ def calculate(calculation, n_functions, *, guess, windows, bands, kpts,
               max_iterations, tolerance, step, localization="spread",
               populations="mulliken", exponent=2):
     if calculation.result is None or calculation.result.periodic is None:
-        raise RuntimeError("run periodic DFT before constructing Wannier functions")
+        raise NotImplementedError("Wannier functions of a NAO-AE crystal are not built") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else RuntimeError("run periodic DFT before constructing Wannier functions")
     spec = dict(size=_mesh_size(kpts, calculation._kpts_spec), bands=bands,
                 n_functions=n_functions, **_guess(guess, calculation),
                 localization=str(localization), populations=str(populations),

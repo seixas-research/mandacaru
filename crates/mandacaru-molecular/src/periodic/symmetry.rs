@@ -458,16 +458,20 @@ fn representations_of<R: MolecularReal>(
 /// keeps (Gamma), so two clusters could choose different spin axes among operations that
 /// anticommute, and no character would be diagonal on all of them. Offering every cluster the same
 /// operations, those that keep all momenta, makes each cluster take the same first of them.
-pub(crate) fn operations_keeping_every_momentum(
-    matrices: &[DMatrix<C64>],
+pub(crate) fn operations_keeping_every_momentum<R: MolecularReal>(
+    matrices: &[DMatrix<Complex<R>>],
     momenta: &[[i64; 3]],
-) -> Vec<DMatrix<C64>> {
+) -> Vec<DMatrix<Complex<R>>> {
+    // A block of 1e-4 as entered, never below the rounding of the scalar that formed it.
+    let coupling = raised_tolerance::<R>(1e-4, UNITARITY_UNITS);
     matrices
         .iter()
         .filter(|matrix| {
             (0..momenta.len()).all(|r| {
-                (0..momenta.len())
-                    .all(|c| momenta[r] == momenta[c] || matrix[(r, c)].norm() <= 1e-4)
+                (0..momenta.len()).all(|c| {
+                    momenta[r] == momenta[c]
+                        || nalgebra::ComplexField::modulus(matrix[(r, c)]) <= coupling
+                })
             })
         })
         .cloned()
@@ -636,11 +640,15 @@ pub(crate) fn require_dense_spinor_labels(dense: bool) -> Result<()> {
     Ok(())
 }
 /// Extract non-trivial diagonal unit-modulus [`CrystalPointSymmetry`] characters verified against `model`.
-pub fn verified_point_symmetry(
+///
+/// The diagonal characters are found and compared in the scalar of the representation matrices;
+/// the table that is kept (and the model's check of it) takes each character exactly into the
+/// `f64` the label table of [`CrystalPointSymmetry`] holds.
+pub fn verified_point_symmetry<R: MolecularReal>(
     labels: &[String],
-    matrices: &[DMatrix<C64>],
+    matrices: &[DMatrix<Complex<R>>],
     active: &[usize],
-    model: &crate::transform::Model,
+    model: &crate::transform::Model<R>,
 ) -> Result<Option<CrystalPointSymmetry>> {
     let n = active.len();
     // A spinor model lists its `2m` spinors.
@@ -648,19 +656,22 @@ pub fn verified_point_symmetry(
     if n == 0 || width != n {
         return Ok(None);
     }
+    // The characters are unit phases to 1e-4 as entered, never below the rounding of the scalar.
+    let tolerance = raised_tolerance::<R>(1e-4, UNITARITY_UNITS);
+    let modulus = |v: Complex<R>| nalgebra::ComplexField::modulus(v);
     let mut kept_labels: Vec<String> = Vec::new();
-    let mut kept_chars: Vec<Vec<C64>> = Vec::new();
+    let mut kept_chars: Vec<Vec<Complex<R>>> = Vec::new();
     for (label, mat) in labels.iter().zip(matrices) {
         let mut is_diag = true;
         let mut row = Vec::with_capacity(n);
         for (a, &pa) in active.iter().enumerate() {
             let d = mat[(pa, pa)];
-            if (d.norm() - 1.).abs() > 1e-4 {
+            if (modulus(d) - R::ONE).mag() > tolerance {
                 is_diag = false;
                 break;
             }
             for (b, &pb) in active.iter().enumerate() {
-                if a != b && mat[(pa, pb)].norm() > 1e-4 {
+                if a != b && modulus(mat[(pa, pb)]) > tolerance {
                     is_diag = false;
                     break;
                 }
@@ -668,24 +679,28 @@ pub fn verified_point_symmetry(
             if !is_diag {
                 break;
             }
-            row.push(d / d.norm());
+            row.push(d / modulus(d));
         }
         if !is_diag {
             continue;
         }
-        let non_trivial = row.iter().any(|c| (*c - row[0]).norm() > 1e-4);
-        if !non_trivial || !model.conserves_point_characters(&row) {
+        let non_trivial = row.iter().any(|c| modulus(*c - row[0]) > tolerance);
+        let table: Vec<C64> = row
+            .iter()
+            .map(|c| C64::new(c.re.report(), c.im.report()))
+            .collect();
+        if !non_trivial || !model.conserves_point_characters(&table) {
             continue;
         }
-        let dup = kept_chars.iter().any(|existing: &Vec<C64>| {
+        let dup = kept_chars.iter().any(|existing: &Vec<Complex<R>>| {
             let same = existing
                 .iter()
                 .zip(&row)
-                .all(|(x, y)| (x * y.conj() - existing[0] * row[0].conj()).norm() < 1e-4);
+                .all(|(x, y)| modulus(x * y.conj() - existing[0] * row[0].conj()) < tolerance);
             let conj = existing
                 .iter()
                 .zip(&row)
-                .all(|(x, y)| (x * y - existing[0] * row[0]).norm() < 1e-4);
+                .all(|(x, y)| modulus(x * y - existing[0] * row[0]) < tolerance);
             same || conj
         });
         if !dup {
@@ -696,6 +711,14 @@ pub fn verified_point_symmetry(
     if kept_chars.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(CrystalPointSymmetry::new(kept_labels, kept_chars)?))
+        let table = kept_chars
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| C64::new(c.re.report(), c.im.report()))
+                    .collect()
+            })
+            .collect();
+        Ok(Some(CrystalPointSymmetry::new(kept_labels, table)?))
     }
 }

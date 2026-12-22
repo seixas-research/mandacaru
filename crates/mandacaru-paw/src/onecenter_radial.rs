@@ -5,7 +5,7 @@
 //! squared 3j symbol).
 use super::{invalid, multipole::shape_function};
 use mandacaru_math::{
-    radial::gauss_legendre, spline::simpson_weights, spline::Cubic, Accumulator, Context, Real,
+    radial::gauss_legendre_in, spline::simpson_weights, spline::Cubic, Accumulator, Context, Real,
     Result,
 };
 use std::f64::consts::PI;
@@ -64,13 +64,18 @@ pub fn radial_coulomb_weighted<R: Real>(
         }
     };
     let half = R::constant(0.5);
+    // The cumulative integrals are long running sums whose tails are differenced below: float32
+    // keeps each rounding in a compensation ([`Accumulator`]), float64 is the plain sum.
+    let (mut inner, mut outer) = (Accumulator::new(zero), Accumulator::new(zero));
     for i in 1..n {
         let h = half * (r[i] - r[i - 1]);
-        below[i] = below[i - 1] + h * (weight_in(i - 1) + weight_in(i));
-        above[i] = above[i - 1] + h * (weight_out(i - 1) + weight_out(i));
+        inner.add(h * (weight_in(i - 1) + weight_in(i)));
+        outer.add(h * (weight_out(i - 1) + weight_out(i)));
+        below[i] = inner.total();
+        above[i] = outer.total();
     }
     let total = above[n - 1];
-    let mut sum = zero;
+    let mut sum = Accumulator::new(zero);
     for i in 0..n {
         let tail = total - above[i];
         let potential = if r[i] > zero {
@@ -82,9 +87,9 @@ pub fn radial_coulomb_weighted<R: Real>(
         if !sample.is_finite() {
             return Err(invalid("quadrature samples must be finite"));
         }
-        sum += weights[i] * sample;
+        sum.add(weights[i] * sample);
     }
-    Ok(sum)
+    Ok(sum.total())
 }
 
 /// `int int rho_1(r) rho_2(r') r_<^L / r_>^(L+1) r^2 r'^2 dr dr'`: the inner
@@ -111,12 +116,19 @@ pub fn radial_coulomb<R: Real>(r: &[R], rho_1: &[R], rho_2: &[R], l: usize) -> R
 
 /// `P_L(x)` by the three-term recurrence.
 pub fn legendre(l: usize, x: f64) -> f64 {
-    let (mut prior, mut current) = (1., x);
+    legendre_in(l, x)
+}
+/// [`legendre`] in the scalar `R` (the degrees are exact small integers; at `f64` the same
+/// operations).
+pub fn legendre_in<R: Real>(l: usize, x: R) -> R {
+    let (mut prior, mut current) = (R::ONE, x);
     if l == 0 {
         return prior;
     }
     for k in 2..=l {
-        let next = ((2 * k - 1) as f64 * x * current - (k - 1) as f64 * prior) / k as f64;
+        let next = (R::constant((2 * k - 1) as f64) * x * current
+            - R::constant((k - 1) as f64) * prior)
+            / R::constant(k as f64);
         prior = current;
         current = next;
     }
@@ -152,6 +164,22 @@ pub fn long_range_radial_kernel_rows(
     points: Option<usize>,
     rows: std::ops::Range<usize>,
 ) -> Result<Vec<Vec<f64>>> {
+    long_range_radial_kernel_rows_in(ctx, r1, r2, levels, omega, points, rows)
+}
+
+/// [`long_range_radial_kernel_rows`] in the scalar `R` of the radial nodes: the Gauss-Legendre
+/// rule and its Legendre projections are formed in `R`, the screening `omega` is rounded once, and
+/// the error function, the distances and the sum over the nodes are `R`'s (at `f64` the same
+/// operations as the float64 kernel).
+pub fn long_range_radial_kernel_rows_in<R: Real + mandacaru_math::smearing::Erfc>(
+    ctx: &Context,
+    r1: &[R],
+    r2: &[R],
+    levels: &[usize],
+    omega: f64,
+    points: Option<usize>,
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<Vec<R>>> {
     if !omega.is_finite() || omega < 0. {
         return Err(invalid("omega must be finite and nonnegative"));
     }
@@ -162,14 +190,14 @@ pub fn long_range_radial_kernel_rows(
         .checked_mul(r2.len())
         .ok_or(mandacaru_math::Error::Overflow)?;
     let _memory = ctx.reserve(mandacaru_math::product(&[cells, levels.len(), 8])?)?;
-    let mut out = vec![vec![0.; cells]; levels.len()];
+    let mut out = vec![vec![R::ZERO; cells]; levels.len()];
     if omega == 0. || levels.is_empty() || cells == 0 {
         return Ok(out);
     }
     let points = match points {
         Some(p) => p,
         None => {
-            let reach = omega * r1.iter().chain(r2).fold(0_f64, |m, v| m.max(*v));
+            let reach = omega * r1.iter().chain(r2).fold(0_f64, |m, v| m.max(v.report()));
             KERNEL_POINTS + (KERNEL_POINTS_PER_OMEGA_R * reach).ceil() as usize
         }
     };
@@ -179,30 +207,31 @@ pub fn long_range_radial_kernel_rows(
              radius is too large); the rule supports {MAX_KERNEL_POINTS}"
         )));
     }
-    let rule = gauss_legendre(points)?;
+    let rule = gauss_legendre_in::<R>(points)?;
     let projections = rule
         .iter()
         .map(|(mu, w)| {
             levels
                 .iter()
-                .map(|&l| 0.5 * (2 * l + 1) as f64 * w * legendre(l, *mu))
+                .map(|&l| R::constant(0.5 * (2 * l + 1) as f64) * *w * legendre_in(l, *mu))
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let limit = 2. * omega / PI.sqrt();
+    let (limit, screening) = (R::constant(2. * omega / PI.sqrt()), R::constant(omega));
+    let (small, third, two) = (R::constant(1e-4), R::constant(3.), R::constant(2.));
     for (i, &a) in r1[rows].iter().enumerate() {
         for (j, &b) in r2.iter().enumerate() {
             for ((mu, _), projection) in rule.iter().zip(&projections) {
-                let square = (a * a + b * b - 2. * a * b * mu).max(0.);
-                let r = square.sqrt();
-                let x = omega * r;
-                let f = if x < 1e-4 {
-                    limit * (1. - x * x / 3.)
+                let square = nalgebra::RealField::max(a * a + b * b - two * a * b * *mu, R::ZERO);
+                let r = square.root();
+                let x = screening * r;
+                let f = if x < small {
+                    limit * (R::ONE - x * x / third)
                 } else {
-                    libm::erf(x) / r
+                    mandacaru_math::smearing::Erfc::erf(x) / r
                 };
                 for (level, value) in out.iter_mut().zip(projection) {
-                    level[i * r2.len() + j] += f * value;
+                    level[i * r2.len() + j] += f * *value;
                 }
             }
         }
@@ -221,23 +250,53 @@ pub fn long_range_shape_potential(
     l: usize,
     omega: f64,
 ) -> Result<Vec<f64>> {
+    long_range_shape_potential_in::<f64>(ctx, radius, r_g, l, omega)
+}
+
+/// [`long_range_shape_potential`] at radii of the scalar `R`: the table is formed in `R`
+/// ([`long_range_shape_spline_in`]) and interpolated in `R`. At `f64` the same operations.
+pub fn long_range_shape_potential_in<R: Real + mandacaru_math::smearing::Erfc>(
+    ctx: &Context,
+    radius: &[R],
+    r_g: f64,
+    l: usize,
+    omega: f64,
+) -> Result<Vec<R>> {
     if omega == 0. {
-        return Ok(vec![0.; radius.len()]);
+        return Ok(vec![R::ZERO; radius.len()]);
     }
-    let spline = long_range_shape_spline(
+    let spline = long_range_shape_spline_in::<R>(
         ctx,
-        radius.iter().fold(0_f64, |m, v| m.max(*v)),
+        radius.iter().fold(0_f64, |m, v| m.max(v.report())),
         r_g,
         l,
         omega,
     )?;
-    Ok(radius.iter().map(|&r| spline.value_slope(r).0).collect())
+    Ok(radius
+        .iter()
+        .map(|&r| spline.value_slope_in::<R>(r).0)
+        .collect())
 }
 
 /// The spline of [`long_range_shape_potential`] for radii up to `largest`: its
 /// value is the potential and its slope is the exact derivative of that
 /// potential as the setup evaluates it.
 pub fn long_range_shape_spline(
+    ctx: &Context,
+    largest: f64,
+    r_g: f64,
+    l: usize,
+    omega: f64,
+) -> Result<Cubic> {
+    long_range_shape_spline_in::<f64>(ctx, largest, r_g, l, omega)
+}
+
+/// [`long_range_shape_spline`] with the table formed in the scalar `R`: the radial nodes of the
+/// table are geometry rounded once, the Gauss-Legendre rule over the shape, the shape, its weights,
+/// the screened kernel and the sum over the nodes are `R`'s, and the spline's curvature is `R`'s
+/// ([`Cubic::new_in`]); the table is stored as the exact float64 widening of the `R` values. At
+/// `f64` the same operations as [`long_range_shape_spline`].
+pub fn long_range_shape_spline_in<R: Real + mandacaru_math::smearing::Erfc>(
     ctx: &Context,
     largest: f64,
     r_g: f64,
@@ -254,29 +313,34 @@ pub fn long_range_shape_spline(
     let table = (0..count)
         .map(|i| i as f64 * SHAPE_TABLE_STEP)
         .collect::<Vec<_>>();
-    let rule = gauss_legendre(SHAPE_POINTS)?;
+    let nodes: Vec<R> = table.iter().map(|&r| R::constant(r)).collect();
+    let rule = gauss_legendre_in::<R>(SHAPE_POINTS)?;
+    let radius = R::constant(r_g);
+    let (half, one) = (R::constant(0.5), R::ONE);
     let s = rule
         .iter()
-        .map(|(x, _)| 0.5 * r_g * (x + 1.))
+        .map(|(x, _)| half * radius * (*x + one))
         .collect::<Vec<_>>();
-    let shape = shape_function(&s, r_g, l)?;
+    let shape = shape_function(&s, radius, l)?;
     let weight = rule
         .iter()
         .zip(&s)
         .zip(&shape)
-        .map(|(((_, w), s), g)| 0.5 * r_g * w * s * s * g)
+        .map(|(((_, w), s), g)| half * radius * *w * *s * *s * *g)
         .collect::<Vec<_>>();
-    let kernel = long_range_radial_kernel(ctx, &table, &s, &[l], omega, None)?;
-    let scale = 4. * PI / (2 * l + 1) as f64;
+    let kernel =
+        long_range_radial_kernel_rows_in::<R>(ctx, &nodes, &s, &[l], omega, None, 0..nodes.len())?;
+    let scale = R::constant(4. * PI / (2 * l + 1) as f64);
     let values = (0..table.len())
         .map(|i| {
             scale
-                * (0..s.len())
-                    .map(|j| kernel[0][i * s.len() + j] * weight[j])
-                    .sum::<f64>()
+                * (0..s.len()).fold(-R::ZERO, |sum, j| {
+                    sum + kernel[0][i * s.len() + j] * weight[j]
+                })
         })
         .collect::<Vec<_>>();
-    Cubic::new(ctx, ctx.copy_slice(&table)?, ctx.copy_slice(&values)?)
+    let widened: Vec<f64> = values.iter().map(|v| v.report()).collect();
+    Cubic::new_in::<R>(ctx, ctx.copy_slice(&table)?, ctx.copy_slice(&widened)?)
 }
 
 /// `np.gradient(f, x)` with the default first-order edges.

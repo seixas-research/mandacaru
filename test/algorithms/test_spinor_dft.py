@@ -18,6 +18,8 @@ from mandacaru import Mandacaru
 from mandacaru.units import HARTREE_TO_EV
 
 SZ = {"name": "PAW-LCAO", "size": "SZ"}
+#: The 0.1 eV confinement with one semicore zeta: a small basis for a test of the response, not of the default basis.
+SZ_COMPACT = {**SZ, "energy_shift": 0.1, "semicore_zetas": 1}
 
 
 def _oh():
@@ -356,13 +358,13 @@ class TestFloat32SpinorCrystals:
         assert np.allclose(gamma[0::2], gamma[1::2], atol=1e-4)
 
 
-def _cuh(charge=0, moments=None, **options):
+def _cuh(charge=0, moments=None, basis=SZ, grid_spacing=0.35, **options):
     """CuH on ``lda-fr`` with a Cu 3d Hubbard shell at ``U = 0`` (the reference of the response)."""
     atoms = Atoms("CuH", positions=[[4.0, 4.0, 3.25], [4.0, 4.0, 4.75]], cell=[8.0] * 3, pbc=False)
     if moments is not None:
         atoms.set_initial_magnetic_moments(moments)
     atoms.calc = Mandacaru(
-        method="dft", xc="lda", paw_dataset="lda-fr", basis=SZ, grid_spacing=0.35,
+        method="dft", xc="lda", paw_dataset="lda-fr", basis=basis, grid_spacing=grid_spacing,
         hubbard_u={"Cu": {"l": "d", "U": 0.0}}, charge=charge, trace=False, **options)
     atoms.get_potential_energy()
     return atoms
@@ -395,7 +397,7 @@ class TestSpinorMoleculeLinearResponse:
 
     def test_a_magnetic_cation_has_two_spin_channels_and_a_j(self):
         # A Fermi-Dirac filling is time-reversal symmetric: the magnetic state is the noncollinear start's.
-        atoms = _cuh(charge=1, moments=[[0.36, 0.48, 0.8], [0.0] * 3])
+        atoms = _cuh(charge=1, moments=[[0.36, 0.48, 0.8], [0.0] * 3], basis=SZ_COMPACT, grid_spacing=0.5)
         resp = atoms.calc.hubbard_response(alphas=(0.05,))
         assert resp.channels == 2 and resp.j_response is not None
 

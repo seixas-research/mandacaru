@@ -191,3 +191,17 @@ fn the_generating_route_and_the_table_give_the_same_recipe_for_every_element() {
     assert_eq!(recipe.extra_anchor, None);
     assert_eq!(recipe.extra_l, 1);
 }
+
+#[test]
+fn per_channel_q_cut_is_applied_and_validated() {
+    let named = Overrides {
+        q_cut_by_l: Some(BTreeMap::from([(1, 7.0)])),
+        ..Overrides::default()
+    };
+    let (recipe, _) = resolve("B", Family::PawLcao, "lda", "scalar", named).unwrap();
+    assert_eq!(recipe.q_cut_of(1), 7.0);
+    assert_eq!(recipe.q_cut_of(0), recipe.q_cut);
+    let mut broken = recipe.clone();
+    broken.q_cut_by_l.insert(2, 0.);
+    assert!(broken.validate().is_err());
+}

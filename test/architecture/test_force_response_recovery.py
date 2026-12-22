@@ -14,7 +14,7 @@ def lih():
 
 def test_owned_paw_setup_rebuilds_after_the_creating_calculator_is_closed():
     atoms = lih()
-    with Mandacaru(method="rhf", atoms=atoms, basis="PAW-LCAO", grid_spacing=.5,
+    with Mandacaru(method="rhf", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.5,
                    parallelization={"threads": 1}) as calc:
         atoms.get_potential_energy()
         owned = calc.integrals
@@ -22,7 +22,7 @@ def test_owned_paw_setup_rebuilds_after_the_creating_calculator_is_closed():
     geometry = Geometry(tuple(atoms.numbers), atoms.positions, atoms.cell.array)
     rebuilt = owned.at_geometry(geometry.native())
     rebuilt_reference = rebuilt.mean_field("rhf", (1, 1))
-    with Mandacaru(method="rhf", atoms=atoms, basis="PAW-LCAO", grid=owned.grid,
+    with Mandacaru(method="rhf", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid=owned.grid,
                    grid_spacing=.5, parallelization={"threads": 1}) as fresh:
         fresh.run()
         assert rebuilt_reference.snapshot()["electronic_energy"] == pytest.approx(
@@ -34,7 +34,7 @@ def test_paw_variational_force_uses_native_response_and_matches_reoptimized_bond
     import scipy.optimize
 
     atoms = lih()
-    with Mandacaru(method="adapt-vqe", atoms=atoms, basis="PAW-LCAO", grid_spacing=.5,
+    with Mandacaru(method="adapt-vqe", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.5,
                    parallelization={"threads": 1}) as calc:
         atoms.get_potential_energy()
         result = calc.result
@@ -61,7 +61,7 @@ def test_paw_variational_force_uses_native_response_and_matches_reoptimized_bond
         moved = lih()
         moved.positions[0, 2] -= offset / 2
         moved.positions[1, 2] += offset / 2
-        with Mandacaru(method="adapt-vqe", atoms=moved, basis="PAW-LCAO", grid=grid,
+        with Mandacaru(method="adapt-vqe", atoms=moved, basis={"name": "PAW-LCAO", "size": "SZ"}, grid=grid,
                        grid_spacing=.5, parallelization={"threads": 1}):
             energies.append(moved.get_potential_energy())
     assert force[1, 2] == pytest.approx(-(energies[0] - energies[1]) / (2 * step), abs=1e-4)
@@ -72,7 +72,7 @@ def test_an_all_electron_variational_force_raises_by_name():
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
     with Mandacaru(method="adapt-vqe", atoms=atoms, basis="HAO", grid_spacing=.5,
                    project_translation=False, parallelization={"threads": 1}):
-        with pytest.raises(NotImplementedError, match="PAW-LCAO only"):
+        with pytest.raises(NotImplementedError, match="PAW-LCAO and NAO-AE only"):
             atoms.get_forces()
 
 
@@ -114,7 +114,7 @@ def test_relaxation_log_records_the_used_forces_and_ase_completion_verdict(tmp_p
 
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
     path = tmp_path / "relaxation.txt"
-    with Mandacaru(method="adapt-vqe", atoms=atoms, basis="PAW-LCAO", grid_spacing=.5,
+    with Mandacaru(method="adapt-vqe", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.5,
                    active_space={"orbitals": 2}, txt=path, parallelization={"threads": 1}) as calc:
         optimizer = BFGS(atoms, logfile=None)
         optimizer.run(fmax=.02, steps=2)
@@ -144,7 +144,7 @@ def _h2_force(optimizer, grid=None, method="vqe"):
     from mandacaru.units import BOHR_TO_ANGSTROM, HARTREE_TO_EV
 
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-    with Mandacaru(method=method, atoms=atoms, basis="PAW-LCAO", grid=grid, grid_spacing=.5,
+    with Mandacaru(method=method, atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid=grid, grid_spacing=.5,
                    active_space={"orbitals": 2}, optimizer=optimizer, parallelization={"threads": 1}) as calc:
         calc.run()
         result = calc.result
@@ -183,7 +183,7 @@ def test_lagrangian_correction_of_a_loose_adapt_lih_state_matches_the_converged_
 
     def run(optimizer, grid=None):
         atoms = lih()
-        with Mandacaru(method="adapt-vqe", atoms=atoms, basis="PAW-LCAO", grid=grid, grid_spacing=.5,
+        with Mandacaru(method="adapt-vqe", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid=grid, grid_spacing=.5,
                        optimizer=optimizer, max_iterations=3, convergence={"gradient": 1e-9},
                        parallelization={"threads": 1}) as calc:
             with pytest.warns(RuntimeWarning) if optimizer["tol"] > 1e-8 else nullcontext():
@@ -213,7 +213,7 @@ def test_search_methods_report_stationarity_and_subspace_result_forces_with_root
     with Mandacaru(
         method="subspace-vasqa",
         atoms=atoms,
-        basis="PAW-LCAO",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
         grid_spacing=.5,
         num_states=2,
         weights=weights,
@@ -239,7 +239,7 @@ def test_search_methods_report_stationarity_and_subspace_result_forces_with_root
         with pytest.raises(ValueError, match="invalid root"):
             calc.result.forces(root=-1)
 
-    with Mandacaru(method="vasqa", atoms=atoms, basis="PAW-LCAO", grid_spacing=.5,
+    with Mandacaru(method="vasqa", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=.5,
                    max_steps=4, max_length=2, seed=1,
                    screen_hamiltonian_terms=4, parallelization={"threads": 1}) as single:
         single.run()
@@ -255,7 +255,7 @@ def test_subspace_quantum_gradient_and_fit_edit_proposal():
     with Mandacaru(
         method="subspace-vasqa",
         atoms=atoms,
-        basis="PAW-LCAO",
+        basis={"name": "PAW-LCAO", "size": "SZ"},
         grid_spacing=.5,
         num_states=2,
         weights=weights,

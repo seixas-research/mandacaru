@@ -401,7 +401,7 @@ fn two_gaussian_charges_see_the_truncated_kernel_at_their_closed_form() {
             .transform(&mut rho, false)
             .unwrap();
         for (g, v) in rho.iter_mut().enumerate() {
-            let k = cell.wavevector(g);
+            let k = cell.wavevector::<f64>(g);
             let angle = -(k[0] * cell.origin[0] + k[1] * cell.origin[1] + k[2] * cell.origin[2]);
             *v *= C64::from_polar(cell.dv, angle);
         }
@@ -413,7 +413,7 @@ fn two_gaussian_charges_see_the_truncated_kernel_at_their_closed_form() {
         let b = transform(gaussian([7. + d, 7., 7.]));
         let mut energy = 0.;
         for g in 0..cell.points() {
-            let k = cell.wavevector(g);
+            let k = cell.wavevector::<f64>(g);
             let g2 = k.iter().map(|v| v * v).sum::<f64>();
             energy += (a[g].conj() * b[g]).re * truncated(g2, radius);
         }

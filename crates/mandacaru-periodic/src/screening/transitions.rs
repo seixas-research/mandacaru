@@ -21,7 +21,7 @@ use std::f64::consts::PI;
 
 /// A table of the geometry (float64: the compensation shapes, the remainder transforms, the
 /// phases of the grid) rounded once into the scalar `R` of the calculation.
-fn rounded<R: Real>(z: C64) -> Complex<R> {
+pub(crate) fn rounded<R: Real>(z: C64) -> Complex<R> {
     Complex::new(R::constant(z.re), R::constant(z.im))
 }
 

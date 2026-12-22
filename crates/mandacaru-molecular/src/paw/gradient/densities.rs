@@ -68,8 +68,8 @@ pub struct PreparedTerms<R: MolecularReal = f64> {
     ionic: Vec<R>,
     samples: OnceLock<Vec<[DMatrix<R>; 3]>>,
     local: OnceLock<Vec<spheres::LocalPairs<R>>>,
-    ionic_pairs: OnceLock<Vec<f64>>,
-    electrostatic: OnceLock<Vec<f64>>,
+    ionic_pairs: OnceLock<Vec<R>>,
+    electrostatic: OnceLock<Vec<R>>,
     field: OnceLock<Vec<[Vec<R>; 3]>>,
 }
 
@@ -161,8 +161,8 @@ impl<R: MolecularReal> PreparedTerms<R> {
                 .local
                 .get()
                 .map_or(0, |l| l.iter().map(|p| p.bytes()).sum::<usize>())
-            + self.ionic_pairs.get().map_or(0, |p| 8 * p.len())
-            + self.electrostatic.get().map_or(0, |p| 8 * p.len())
+            + self.ionic_pairs.get().map_or(0, |p| word * p.len())
+            + self.electrostatic.get().map_or(0, |p| word * p.len())
             + self.field.get().map_or(0, |f| {
                 f.iter().flatten().map(|p| word * p.len()).sum::<usize>()
             })

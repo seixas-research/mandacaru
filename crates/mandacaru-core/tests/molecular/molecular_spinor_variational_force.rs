@@ -115,7 +115,7 @@ fn hbr(ctx: &Context) -> MolecularIntegrals {
         ),
         "raw",
         &analytic_shells(&[0, 1]),
-        &[("spin_orbit", serde_json::json!(true))],
+        &[],
     )
 }
 

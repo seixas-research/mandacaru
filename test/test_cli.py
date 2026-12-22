@@ -682,12 +682,12 @@ class TestFarmScan:
         tasks = json.loads((out / "summary.json").read_text())["tasks"]
         assert [task["method"] for task in tasks] == ["adapt-vqe"] * 3
         assert [task["converged"] for task in tasks] == [True] * 3
-        # The curve of this minimal-basis model on this grid: its minimum lies near 0.9
-        # angstrom, so 1.0 is lower than the compressed 0.74 and than the stretched 2.0. (An
-        # all-electron basis on a grid this coarse would not do: the nuclear cusp is
+        # The curve of this model (PAW-LCAO, default DZP) on this grid: its minimum lies near the
+        # equilibrium bond, 0.74 angstrom, so the energy rises as the bond is stretched to 1.0 and
+        # to 2.0. (An all-electron basis on a grid this coarse would not do: the nuclear cusp is
         # unresolved and the energy depends on where a nucleus falls on the grid.)
         energies = [task["energy_ev"] for task in tasks]
-        assert energies[1] < energies[0] and energies[1] < energies[2]
+        assert energies[0] < energies[1] < energies[2]
         rows = [line.split(",") for line in (out / "scan.csv").read_text().splitlines()[1:]]
         assert [row[1] for row in rows] == ["0.74", "1.0", "2.0"]
         assert [row[4] for row in rows] == ["ok"] * 3

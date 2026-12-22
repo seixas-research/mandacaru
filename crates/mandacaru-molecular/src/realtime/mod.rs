@@ -552,11 +552,16 @@ fn run<R: MolecularReal>(
     }
     let mut propagator = Propagator::new(ctx, map, channels, 0., options)?;
     let ground = ground_energy.report();
+    // The energy of an atom-centered all-electron basis is a sum over tens of thousands of weighted
+    // points with large cancelling terms: its float32 rounding is measured at about 4 times the
+    // resolution of the uniform-grid energy (H2 NAO-AE, 50 steps, default kick: 7e-5 Ha against
+    // 2e-5 allowed), so its allowance is 8 times the base. Zero at float64.
+    let atomic_noise = if integrals.atomic.is_some() { 8. } else { 1. };
     let trace = mandacaru_math::propagator::drive(
         &mut propagator,
         request.steps,
         ground,
-        mandacaru_math::propagator::energy_resolution(integrals.precision(), ground),
+        atomic_noise * mandacaru_math::propagator::energy_resolution(integrals.precision(), ground),
         true,
         request.max_energy_drift,
         |propagator, time| {

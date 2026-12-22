@@ -4,7 +4,7 @@
 //! signed one-center Coulomb factors and the local potential. Real datasets
 //! (partial core, closed-1s core exchange) are covered in `paw_forces_dataset`.
 #![allow(dead_code)]
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{
     paw::build, paw::build_float32, paw::Arrays, MeanField, MolecularIntegrals, ScfOptions,
 };
@@ -122,15 +122,7 @@ pub fn species_to(ctx: &Context, arrays: &mut Arrays, functional: &str, lmax: us
     })
 }
 pub fn integrals(ctx: &Context, positions: &[[f64; 3]], functional: &str) -> MolecularIntegrals {
-    integrals_in(ctx, positions, functional, Precision::Float64)
-}
-pub fn integrals_in(
-    ctx: &Context,
-    positions: &[[f64; 3]],
-    functional: &str,
-    precision: Precision,
-) -> MolecularIntegrals {
-    integrals_with(ctx, positions, functional, precision, 1, None)
+    integrals_with(ctx, positions, functional, 1, None)
 }
 /// The integrals of the species with channels and basis functions up to `lmax`, and the
 /// `hubbard_u` request (its JSON text) the setup carries, if any.
@@ -138,18 +130,16 @@ pub fn integrals_with(
     ctx: &Context,
     positions: &[[f64; 3]],
     functional: &str,
-    precision: Precision,
     lmax: usize,
     hubbard: Option<&str>,
 ) -> MolecularIntegrals {
-    try_integrals_with(ctx, positions, functional, precision, lmax, hubbard).unwrap()
+    try_integrals_with(ctx, positions, functional, lmax, hubbard).unwrap()
 }
 /// [`integrals_with`] returning the build's error.
 pub fn try_integrals_with(
     ctx: &Context,
     positions: &[[f64; 3]],
     functional: &str,
-    precision: Precision,
     lmax: usize,
     hubbard: Option<&str>,
 ) -> mandacaru_math::Result<MolecularIntegrals> {
@@ -157,7 +147,6 @@ pub fn try_integrals_with(
         ctx,
         positions,
         functional,
-        precision,
         lmax,
         hubbard.map(|request| Value::String(request.to_string())),
     )
@@ -168,13 +157,10 @@ pub fn try_integrals_with_metadata(
     ctx: &Context,
     positions: &[[f64; 3]],
     functional: &str,
-    precision: Precision,
     lmax: usize,
     hubbard: Option<Value>,
 ) -> mandacaru_math::Result<MolecularIntegrals> {
-    try_integrals_on(
-        ctx, positions, functional, precision, lmax, hubbard, SPACING,
-    )
+    try_integrals_on(ctx, positions, functional, lmax, hubbard, SPACING)
 }
 /// [`integrals_with`] on a grid of step `spacing` (Bohr) instead of [`SPACING`]: a test whose check
 /// does not depend on the grid takes a coarser one to fit its time limit.
@@ -182,7 +168,6 @@ pub fn integrals_on(
     ctx: &Context,
     positions: &[[f64; 3]],
     functional: &str,
-    precision: Precision,
     lmax: usize,
     hubbard: Option<&str>,
     spacing: f64,
@@ -191,7 +176,6 @@ pub fn integrals_on(
         ctx,
         positions,
         functional,
-        precision,
         lmax,
         hubbard.map(|request| Value::String(request.to_string())),
         spacing,
@@ -202,16 +186,13 @@ fn try_integrals_on(
     ctx: &Context,
     positions: &[[f64; 3]],
     functional: &str,
-    precision: Precision,
     lmax: usize,
     hubbard: Option<Value>,
     spacing: f64,
 ) -> mandacaru_math::Result<MolecularIntegrals> {
     let (geometry, grid, metadata, arrays) =
         synthetic_input(ctx, positions, functional, lmax, hubbard, spacing);
-    build(
-        ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12, precision,
-    )
+    build(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12)
 }
 /// [`integrals_with`] built in float32 arithmetic (`MolecularIntegrals<f32>`).
 pub fn integrals_float32(
@@ -221,6 +202,24 @@ pub fn integrals_float32(
     lmax: usize,
 ) -> MolecularIntegrals<f32> {
     integrals_float32_on(ctx, positions, functional, lmax, SPACING)
+}
+/// [`integrals_float32`] with the `hubbard` request of [`integrals_with`].
+pub fn integrals_float32_with(
+    ctx: &Context,
+    positions: &[[f64; 3]],
+    functional: &str,
+    lmax: usize,
+    hubbard: Option<&str>,
+) -> MolecularIntegrals<f32> {
+    let (geometry, grid, metadata, arrays) = synthetic_input(
+        ctx,
+        positions,
+        functional,
+        lmax,
+        hubbard.map(|request| Value::String(request.to_string())),
+        SPACING,
+    );
+    build_float32(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12).unwrap()
 }
 /// [`integrals_float32`] on a grid of step `spacing` (Bohr).
 pub fn integrals_float32_on(

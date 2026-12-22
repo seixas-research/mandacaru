@@ -79,11 +79,11 @@ fn hydrogen_pair(ctx: &Context) -> mandacaru_periodic::Crystal {
         hubbard_u: None,
         charge: None,
     };
-    let crystal = create_setup(ctx, input, vec![Arc::new(dataset(ctx, "lda-sr", "H"))])
+    
+    create_setup(ctx, input, vec![Arc::new(dataset(ctx, "lda-sr", "H"))])
         .unwrap()
         .build(ctx)
-        .unwrap();
-    crystal
+        .unwrap()
 }
 
 fn molecule_in_a_box(ctx: &Context) -> (Vec<Item>, Footprint) {

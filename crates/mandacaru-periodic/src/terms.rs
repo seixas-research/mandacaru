@@ -335,15 +335,37 @@ impl<'a, R: PeriodicReal> EnergyTerm<SpinorPoint<'a, R>> for ProjectorTerm {
     ) -> Result<()> {
         let operator = projector_operator(system.c, state)?;
         let projections = &system.point.projections;
+        let (m, p) = (system.c.m, system.c.p);
         let mut augmentation = projections * operator * projections.adjoint();
-        if let Some(sphere) = dual_sphere(system.point, state)? {
-            augmentation += sphere;
+        let mut spinor_sphere = None;
+        if let Some(sphere) = state.sphere {
+            if sphere.nrows() == p {
+                if let Some(sphere) = dual_sphere(system.point, state)? {
+                    augmentation += sphere;
+                }
+            } else {
+                spinor_sphere = Some(sphere);
+            }
         }
-        matrices.add(
-            0,
-            MatrixSlot::Augmentation,
-            both_spins(&augmentation, system.c.m),
-        );
+        let mut full = both_spins(&augmentation, m);
+        // A Pauli state's sphere operator is `2p x 2p`: each spin block goes through the dual
+        // projections of the point.
+        if let Some(sphere) = spinor_sphere {
+            let projections = system.point.dual_projections.as_ref().ok_or_else(|| {
+                invalid(
+                    "the sphere operator of the dual layout needs the dual projections of the point",
+                )
+            })?;
+            for r in 0..2 {
+                for c in 0..2 {
+                    let block = sphere.view((r * p, c * p), (p, p));
+                    let carried = projections * block * projections.adjoint();
+                    let mut part = full.view_mut((r * m, c * m), (m, m));
+                    part += carried;
+                }
+            }
+        }
+        matrices.add(0, MatrixSlot::Augmentation, full);
         Ok(())
     }
 }

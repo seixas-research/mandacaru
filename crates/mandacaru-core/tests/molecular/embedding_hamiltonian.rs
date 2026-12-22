@@ -110,16 +110,9 @@ fn embedding_coulomb_and_one_body_energies_are_the_kohn_sham_engines() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
-        let all_electron = MolecularIntegrals::new(
-            &ctx,
-            geometry,
-            grid,
-            r#"{"name":"HAO"}"#,
-            "spectral",
-            None,
-            Default::default(),
-        )
-        .unwrap();
+        let all_electron =
+            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
+                .unwrap();
         let paw = molecule_and_atom(&ctx);
         for (name, integrals) in [("all-electron", &all_electron), ("PAW-LCAO", &paw)] {
             for (hamiltonian, engine) in parts(integrals, [2, 1], true) {

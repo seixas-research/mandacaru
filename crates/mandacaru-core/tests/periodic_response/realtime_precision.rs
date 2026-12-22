@@ -95,7 +95,23 @@ const SPINOR_R2SCAN: Model = Model {
 
 /// Hydrogen molecules (bond 1.4 Bohr along `z`, in a 6 Bohr cube, `SZ`) as a crystal of `model`
 /// solved with its symmetry on the Gamma-centered `mesh`.
-fn dihydrogen(ctx: &Context, mesh: [usize; 3], model: Model, precision: &str) -> Solved {
+fn dihydrogen(ctx: &Context, mesh: [usize; 3], model: Model) -> Solved {
+    let (input, datasets) = dihydrogen_input(ctx, mesh, model, "float64");
+    solve_input(ctx, input, datasets, TIGHT).1
+}
+
+/// [`dihydrogen`] in float32 arithmetic throughout; its SCF stops where float32 reaches.
+fn dihydrogen_f32(ctx: &Context, mesh: [usize; 3], model: Model) -> Solved<f32> {
+    let (input, datasets) = dihydrogen_input(ctx, mesh, model, "float32");
+    solve_input_f32(ctx, input, datasets, LOOSE).1
+}
+
+fn dihydrogen_input(
+    ctx: &Context,
+    mesh: [usize; 3],
+    model: Model,
+    precision: &str,
+) -> (SetupInput, Vec<Arc<mandacaru_paw::record::PawDataset>>) {
     let library = if model.spinor { "lda-fr" } else { "lda-sr" };
     let datasets = vec![Arc::new(setup_shells_support::dataset(ctx, library, "H"))];
     let half_bond = 0.7 / 6.;
@@ -131,9 +147,7 @@ fn dihydrogen(ctx: &Context, mesh: [usize; 3], model: Model, precision: &str) ->
             .map(|text| mandacaru_models::hubbard_request::Request::parse(text).unwrap()),
         charge: None,
     };
-    // A float32 SCF stops where its arithmetic reaches.
-    let tolerance = if precision == "float32" { LOOSE } else { TIGHT };
-    solve_input(ctx, input, datasets, tolerance).1
+    (input, datasets)
 }
 
 fn kick(direction: [f64; 3], steps: usize, formulation: Formulation) -> Request {
@@ -185,7 +199,7 @@ fn float64_realtime_bits_of_silicon_over_the_stars() {
 #[test]
 fn float64_realtime_bits_of_dft_plus_u_collinear() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let solved = dihydrogen(&ctx, [2, 2, 1], COLLINEAR_U, "float64");
+    let solved = dihydrogen(&ctx, [2, 2, 1], COLLINEAR_U);
     let sampler = solved.sampler();
     for formulation in [Formulation::Fixed, Formulation::Moved] {
         let run = propagate(&sampler, &kick([0., 0., 1.], 2, formulation)).unwrap();
@@ -196,7 +210,7 @@ fn float64_realtime_bits_of_dft_plus_u_collinear() {
 #[test]
 fn float64_realtime_bits_of_spinor_dft_plus_u() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let solved = dihydrogen(&ctx, [2, 2, 1], SPINOR_U, "float64");
+    let solved = dihydrogen(&ctx, [2, 2, 1], SPINOR_U);
     let sampler = solved.sampler();
     let run = propagate(&sampler, &kick([0., 0., 1.], 2, Formulation::Fixed)).unwrap();
     report("H2 spinor U Fixed", &run);
@@ -205,7 +219,7 @@ fn float64_realtime_bits_of_spinor_dft_plus_u() {
 #[test]
 fn float64_realtime_bits_of_a_spinor_meta_gga() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let solved = dihydrogen(&ctx, [2, 2, 1], SPINOR_R2SCAN, "float64");
+    let solved = dihydrogen(&ctx, [2, 2, 1], SPINOR_R2SCAN);
     let sampler = solved.sampler();
     let mut request = kick([0., 0., 1.], 2, Formulation::Fixed);
     request.statics = Some([0.; 3]);
@@ -255,7 +269,7 @@ fn follows_float64(label: &str, r64: &CrystalRealTime, r32: &CrystalRealTime, re
 fn float32_realtime_kernels_run_in_float32_and_follow_float64_on_lih() {
     let mut cell = lih("lda-sr");
     cell.grid = [12, 11, 13];
-    let (s64, s32) = (solve(&cell), solve_in_precision(&cell, "float32"));
+    let (s64, s32) = (solve(&cell), solve_in_precision_f32(&cell));
     for kernel in [Kernel::Adiabatic, Kernel::Independent, Kernel::Hartree] {
         let mut request = Request::new([1., 0., 0.], 0.01, 0.2, 2);
         request.kernel = kernel;
@@ -266,24 +280,25 @@ fn float32_realtime_kernels_run_in_float32_and_follow_float64_on_lih() {
 }
 
 #[test]
-fn float32_realtime_meta_gga_runs_in_float32_and_follows_float64_on_lih() {
-    let mut cell = lih("lda-sr");
-    cell.functional = "r2scan";
-    cell.grid = [14, 13, 15];
-    let (s64, s32) = (solve(&cell), solve_in_precision(&cell, "float32"));
+fn float32_realtime_meta_gga_runs_in_float32_and_follows_float64_on_the_hydrogen_chain() {
+    // LiH at 14 x 13 x 15 measured 27.7 s (limit 30 s), whatever its grid and step count: the
+    // two self-consistent LiH cells are the cost. The hydrogen chain carries the same meta-GGA.
+    let mut cell = h2_chain("lda-sr", "r2scan");
+    cell.grid = [12, 16, 16];
+    let (s64, s32) = (solve(&cell), solve_in_precision_f32(&cell));
     for (kernel, formulation) in [
         (Kernel::Adiabatic, Formulation::Fixed),
         (Kernel::Hartree, Formulation::Fixed),
         (Kernel::Adiabatic, Formulation::Moved),
     ] {
-        let mut request = Request::new([1., 0.3, 0.], 0.01, 0.2, 3);
+        let mut request = Request::new([1., 0.3, 0.], 0.01, 0.2, 2);
         request.kernel = kernel;
         request.formulation = formulation;
         request.statics = Some([0.; 3]);
         let r64 = propagate(&s64.sampler(), &request).unwrap();
         let r32 = propagate(&s32.sampler(), &request).unwrap();
         follows_float64(
-            &format!("LiH r2SCAN {kernel:?} {formulation:?}"),
+            &format!("H2 chain r2SCAN {kernel:?} {formulation:?}"),
             &r64,
             &r32,
             1e-2,
@@ -294,8 +309,8 @@ fn float32_realtime_meta_gga_runs_in_float32_and_follows_float64_on_lih() {
 #[test]
 fn float32_realtime_dft_plus_u_measures_its_static_response_in_float32() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let s64 = dihydrogen(&ctx, [2, 2, 1], COLLINEAR_U, "float64");
-    let s32 = dihydrogen(&ctx, [2, 2, 1], COLLINEAR_U, "float32");
+    let s64 = dihydrogen(&ctx, [2, 2, 1], COLLINEAR_U);
+    let s32 = dihydrogen_f32(&ctx, [2, 2, 1], COLLINEAR_U);
     let request = kick([0., 0., 1.], 2, Formulation::Fixed);
     let r64 = propagate(&s64.sampler(), &request).unwrap();
     let r32 = propagate(&s32.sampler(), &request).unwrap();
@@ -310,7 +325,7 @@ fn float32_realtime_dft_plus_u_measures_its_static_response_in_float32() {
 fn float32_realtime_runs_on_the_little_group_of_silicon() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let (_, s64) = silicon_scf(&ctx, [2, 2, 2], true, "lda", None, TIGHT);
-    let (_, s32) = silicon_scf_in(&ctx, [2, 2, 2], true, "lda", None, LOOSE, "float32");
+    let (_, s32) = silicon_scf_f32(&ctx, [2, 2, 2], true, "lda", None, LOOSE);
     for formulation in [Formulation::Fixed, Formulation::Moved] {
         let request = kick([0., 0., 1.], 2, formulation);
         let r64 = propagate(&s64.sampler(), &request).unwrap();

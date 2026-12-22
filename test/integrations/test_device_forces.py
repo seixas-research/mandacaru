@@ -20,7 +20,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 from mandacaru.units import BOHR_TO_ANGSTROM, HARTREE_TO_EV
 
-OPTIONS = dict(method="vqe", basis="PAW-LCAO", grid_spacing=0.6, active_space={"orbitals": 2},
+OPTIONS = dict(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.6, active_space={"orbitals": 2},
                trace=False, optimizer={"method": "COBYLA", "maxiter": 6, "tol": 1e-6},
                parallelization={"threads": 1})
 

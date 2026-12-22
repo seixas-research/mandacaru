@@ -176,6 +176,41 @@ pub struct CoreTerms<R = f64> {
 }
 
 impl<R: MolecularReal> SpinorFactorized<R> {
+    /// The representation in the scalar `S`: every number rounded once, the kept sets and the
+    /// momentum rule unchanged.
+    pub fn converted<S: MolecularReal>(&self, ctx: &Context) -> Result<SpinorFactorized<S>> {
+        let to = |v: R| S::constant(v.widen());
+        let leaves: Vec<SpinorLeaf<S>> = self
+            .leaves
+            .iter()
+            .map(|leaf| SpinorLeaf {
+                sign: to(leaf.sign),
+                values: leaf.values.iter().map(|&v| to(v)).collect(),
+                vectors: leaf.vectors.map(|c| Complex::new(to(c.re), to(c.im))),
+            })
+            .collect();
+        let stored = leaves
+            .iter()
+            .map(|l| l.values.len() * (self.n + 1))
+            .sum::<usize>();
+        Ok(SpinorFactorized {
+            n: self.n,
+            truncation: self.truncation,
+            leaves,
+            candidates: self.candidates,
+            eigenpairs: self.eigenpairs,
+            kept: self.kept,
+            error_bound: to(self.error_bound),
+            augmentation: self.augmentation,
+            kept_counts: self.kept_counts.clone(),
+            blocks: self.blocks.clone(),
+            crossing: Arc::new(Mutex::new(
+                *self.crossing.lock().unwrap_or_else(|e| e.into_inner()),
+            )),
+            _memory: ctx.reserve(product(&[stored.max(1), 2 * std::mem::size_of::<S>()])?)?,
+        })
+    }
+
     /// The representation of `eri` over the active spinors, the columns of `spinors` (`2m x
     /// (core + n)`, over the spin-blocked orthonormal frame) after its first `core` columns, which
     /// are the frozen core: their mean field is folded into [`CoreTerms`] with the leaves whole,

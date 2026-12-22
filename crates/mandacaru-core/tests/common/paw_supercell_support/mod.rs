@@ -339,7 +339,6 @@ pub fn molecular_integrals(ctx: &Context, setup: &PeriodicSetup) -> MolecularInt
         "atoms": (0..setup.centers.len()).collect::<Vec<_>>(),
         "species": species,
         "basis": basis,
-        "spin_orbit": setup.spinor,
     });
     let numbers = setup
         .atoms_species
@@ -369,7 +368,6 @@ pub fn molecular_integrals(ctx: &Context, setup: &PeriodicSetup) -> MolecularInt
         arrays,
         "spectral",
         1e-10,
-        mandacaru_math::storage::Precision::Float64,
     )
     .unwrap()
 }

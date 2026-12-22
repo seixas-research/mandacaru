@@ -299,7 +299,7 @@ pub(crate) fn stress<R: Real, S: Strain<R>>(
     let hartree = Term {
         owner: Owner { prefixes: &[] },
         explicit: (|t: &Stress<R, S>, pieces: &mut Pieces<Tensor<f64>>| {
-            let project = |x: Tensor<R>| t.s.directions().project(&wide(x));
+            let project = |x: Tensor<R>| wide(t.s.directions().project_in(&x));
             let hartree = t.s.hartree(&t.frozen.fields, &t.frozen.q)?;
             pieces.push("hartree", project(hartree.jacobian))?;
             pieces.push("kernel", project(hartree.kernel))?;
@@ -316,7 +316,7 @@ pub(crate) fn stress<R: Real, S: Strain<R>>(
             prefixes: &["kinetic_density"],
         },
         explicit: (|t: &Stress<R, S>, pieces: &mut Pieces<Tensor<f64>>| {
-            let project = |x: Tensor<R>| t.s.directions().project(&wide(x));
+            let project = |x: Tensor<R>| wide(t.s.directions().project_in(&x));
             let xc = t.s.xc(&t.frozen.fields)?;
             pieces.push("xc_jacobian", project(xc.jacobian))?;
             pieces.push("xc_gradient", project(xc.gradient))?;

@@ -507,8 +507,7 @@ class TestBasisBlock:
         atoms = Atoms("H2", positions=[[4, 4, 3.63], [4, 4, 4.37]],
                       cell=[8.0, 8.0, 8.0])
         atoms.calc = Mandacaru(method="adapt-vqe",
-                               basis={"name": "PAW-LCAO", "size": "DZ",
-                                      "energy_shift": 0.1},
+                               basis={"name": "PAW-LCAO", "size": "DZ"},
                                grid_spacing=0.30, pool="fermionic", max_iterations=1,
                                txt=out)
         atoms.get_potential_energy()
@@ -537,11 +536,12 @@ class TestBasisBlock:
             f"first_zeta: tail norms {norms} (norm")
         # The shell follows the confinement: the Gaussian when confined.
         assert block["polarization_method"].startswith("gaussian")
-        assert block["energy_shift"] == "0.1 eV"
+        assert block["energy_shift"] == "0.02 eV" and block["semicore_zetas"] == "2"
         assert "A = 12 Ha" in block["confinement_potential"]
-        # On by default for PAW-LCAO, with the cutoff the grid resolved it to.
+        # On by default for PAW-LCAO (the default grid's Nyquist cutoff, owner decision 2026-12-20), here
+        # capped by the coarser 0.30 A grid, and the log says so.
         assert "Bohr^-1" in block["filter_cutoff"]
-        assert block["filter_cutoff"].endswith("filtered (auto: 1 x Nyquist)")
+        assert block["filter_cutoff"].endswith("filtered (default: Nyquist cutoff of the 0.2 A grid, capped at the Nyquist cutoff of the coarser grid in use)")
         assert block["local_potential"].startswith("range-separated")
         assert block["dataset_xc"].startswith("LDA")
         # The folder is stated once, by name and path; the table names files.
@@ -571,10 +571,11 @@ class TestBasisBlock:
         # not a basis function and has no row (the function count below is the 1s alone).
         (orbital,) = block["orbitals"]
         assert orbital["symbol"] == "H"
-        expected = confined_orbital(get_paw("H"), 0, 0.1)
+        from mandacaru.pseudopotentials.confinement import DEFAULT_ENERGY_SHIFT
+        expected = confined_orbital(get_paw("H"), 0, DEFAULT_ENERGY_SHIFT)
         assert orbital["l"] == 0 and orbital["zetas"] == 2
         assert orbital["r_c_Bohr"] == pytest.approx(expected.r_c, abs=1e-4)
-        assert orbital["shift_eV"] == pytest.approx(0.1, abs=1e-3)
+        assert orbital["shift_eV"] == pytest.approx(DEFAULT_ENERGY_SHIFT, abs=1e-3)
         assert orbital["eps_basis_eV"] - orbital["eps_free_eV"] == \
             pytest.approx(orbital["shift_eV"], abs=1e-5)
         assert block["functions"] == [
@@ -591,7 +592,7 @@ class TestBasisBlock:
         atoms = Atoms("H2", positions=[[4, 4, 3.63], [4, 4, 4.37]],
                       cell=[8.0, 8.0, 8.0])
         atoms.calc = Mandacaru(method="adapt-vqe",
-                               basis={"name": "PAW-LCAO", "energy_shift": None},
+                               basis={"name": "PAW-LCAO", "size": "SZ", "energy_shift": None},
                                grid_spacing=0.30, pool="fermionic", max_iterations=1,
                                txt=out)
         atoms.get_potential_energy()
@@ -755,7 +756,7 @@ class TestNothingIsSaidTwice:
         out = str(tmp_path_factory.mktemp("owners") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=2, txt=out)
         atoms.get_forces()
         return out
@@ -878,7 +879,7 @@ class TestPerformanceBlock:
         out = str(tmp_path_factory.mktemp("perf") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=4,
                                convergence={"gradient": 1e-3}, txt=out,
                                parallelization={"threads": 2})
@@ -940,7 +941,7 @@ class TestPerformanceBlock:
     def test_a_direct_run_writes_no_performance_block(self, tmp_path):
         out = str(tmp_path / "output.txt")
         atoms = h2()
-        calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                          pool="fermionic", max_iterations=2, profile=False, txt=out)
         calc.run(atoms)
         text = open(out, encoding="utf-8").read()
@@ -949,7 +950,7 @@ class TestPerformanceBlock:
     def test_forces_on_a_cached_result_get_a_block_of_their_own(self, tmp_path):
         out = str(tmp_path / "output.txt")
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=2, profile=False, txt=out)
         atoms.get_potential_energy()
         atoms.get_forces()
@@ -1054,7 +1055,7 @@ class TestRelaxationLog:
         out = str(tmp_path_factory.mktemp("relax") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=4,
                                convergence={"gradient": 1e-3}, txt=out)
         opt = BFGS(atoms, logfile=None)
@@ -1110,7 +1111,7 @@ class TestGeometryOptimizationSummary:
         out = str(tmp_path_factory.mktemp("relaxsummary") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=4,
                                convergence={"gradient": 1e-3}, txt=out)
         opt = BFGS(atoms, logfile=None)
@@ -1206,7 +1207,7 @@ class TestGeometryOptimizationSummary:
         out = str(tmp_path / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=2,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_forces()
@@ -1319,7 +1320,7 @@ class TestCompletionIsNotAssumed:
     def test_the_exit_hook_does_not_claim_completion(self, tmp_path):
         out = str(tmp_path / "output.txt")
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=2, profile=False,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_forces()
@@ -1337,7 +1338,7 @@ class TestCompletionIsNotAssumed:
     def test_the_exit_hook_never_raises(self, tmp_path, monkeypatch):
         out = str(tmp_path / "output.txt")
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=2, profile=False,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_forces()
@@ -1357,7 +1358,7 @@ class TestCompletionIsNotAssumed:
         import weakref
 
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=2, profile=False,
                                txt=str(tmp_path / "output.txt"))
         atoms.get_forces()
@@ -1369,7 +1370,7 @@ class TestCompletionIsNotAssumed:
         assert reference() is None
 
     def test_an_empty_trajectory_is_not_forced(self, tmp_path):
-        calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2},
+        calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2},
                          txt=str(tmp_path / "output.txt"))
         # Used to raise IndexError.
         assert calc.write_optimization_summary(force=True) is False
@@ -1377,7 +1378,7 @@ class TestCompletionIsNotAssumed:
     def test_a_failed_write_can_be_retried(self, tmp_path, monkeypatch):
         out = str(tmp_path / "output.txt")
         atoms = h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="PAW-LCAO", active_space={"orbitals": 2}, grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, active_space={"orbitals": 2}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=2, profile=False,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_forces()

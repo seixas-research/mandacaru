@@ -252,16 +252,42 @@ fn a_carbon_atom_in_a_box_of_unequal_sides_settles_in_its_broken_symmetry_state(
 }
 
 #[test]
-fn the_float32_carbon_atom_in_a_box_of_unequal_sides_has_the_float64_moment() {
-    let atom = carbon_in_an_open_box::<f32>(110.);
-    let up: Vec<f64> = atom.occupations[0].iter().map(|o| o.report()).collect();
-    println!(
-        "float32 C: moment {:.5}, {} iterations, converged {}, up occupations {:?}",
-        atom.magnetization,
-        atom.iterations,
-        atom.converged,
-        &up[..4]
+fn the_float32_carbon_atom_in_a_box_of_unequal_sides_settles_where_float64_does() {
+    let wide = carbon_in_an_open_box::<f64>(110.);
+    let narrow = carbon_in_an_open_box::<f32>(110.);
+    let occupations = |r: &[f64]| r[..4].to_vec();
+    let up64 = occupations(
+        &wide.occupations[0]
+            .iter()
+            .map(|o| o.report())
+            .collect::<Vec<_>>(),
     );
-    assert!(atom.converged);
-    assert!((atom.magnetization.report() - 2.).abs() < 1e-2);
+    let up32 = occupations(
+        &narrow.occupations[0]
+            .iter()
+            .map(|o| o.report())
+            .collect::<Vec<_>>(),
+    );
+    println!(
+        "C in an open box, 110 eV: float64 {} iterations, {:.8} Ha, {:?}; float32 {} iterations, {:.8} Ha, {:?}",
+        wide.iterations, wide.free_energy, up64, narrow.iterations, narrow.free_energy.report(), up32
+    );
+    assert!(wide.converged && narrow.converged);
+    // The same electronic state: the broken-symmetry occupations (two p levels held, one nearly
+    // empty), the same moment, the same energy to float32's rounding of a total of 5 Hartree.
+    assert!((narrow.magnetization.report() - 2.).abs() < 1e-2);
+    // The empty level of the broken-symmetry state sits on a flat energy surface: float32 runs
+    // that agree with float64 to 4e-6 Ha in the total (and among themselves to 1e-5) put 0.080 to
+    // 0.086 of an electron on it against float64's 0.0798, so the occupations are compared to 1e-2.
+    for (a, b) in up64.iter().zip(&up32) {
+        assert!((a - b).abs() < 1e-2, "{up64:?} against {up32:?}");
+    }
+    assert!(up32[1] > 0.9 && up32[2] > 0.9 && up32[3] < 0.15, "{up32:?}");
+    assert!((narrow.free_energy.report() - wide.free_energy).abs() < 1e-4);
+    assert!(
+        narrow.iterations * 10 <= wide.iterations * 13,
+        "{} iterations against {}",
+        narrow.iterations,
+        wide.iterations
+    );
 }

@@ -22,7 +22,7 @@ print(f"Initial lattice parameter: a = 5.5000 Angstrom | Volume = {initial_volum
 calc = Mandacaru(
     method="adapt-vqe",
     crystal_orbitals="real-space",
-    basis="PAW-LCAO",
+    basis={"name": "PAW-LCAO", "size": "SZ"},
     two_body="cholesky",
     kpts=(1, 1, 1),
     max_iterations=2,

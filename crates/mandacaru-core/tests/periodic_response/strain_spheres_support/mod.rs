@@ -89,7 +89,8 @@ fn columns(
     let mut out = vec![Complex64::new(0., 0.); members.len() * n];
     for (row, &p) in out.chunks_mut(n).zip(members) {
         let projector = &projectors[p];
-        let spline = projector.radial.spline(projector.l).unwrap();
+        let tables = projector.radial.tables::<f64>();
+        let spline = tables.spline(projector.l).unwrap();
         // The function ends at the last node of its table.
         let support = f64::from_bits(projector.radial.extent().to_bits() + 1);
         bloch_shell(
@@ -293,7 +294,8 @@ pub fn image_resolved_with(
                 if images.is_empty() {
                     continue;
                 }
-                let spline = shell.radial.spline(shell.l).unwrap();
+                let tables = shell.radial.tables::<f64>();
+                let spline = tables.spline(shell.l).unwrap();
                 let nm = shell.ms.len();
                 for &a in axes {
                     let blocks = bloch_project(

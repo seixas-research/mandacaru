@@ -96,9 +96,11 @@ fn bulk_si_g0w0_opens_gap_and_bse_enhances_absorption() {
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
 
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.8;
-    gw_req.bands = Some((4, 4));
+    let gw_req = GwRequest {
+        cutoff: 1.8,
+        bands: Some((4, 4)),
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     eprintln!(
@@ -160,9 +162,11 @@ fn bulk_lif_strong_exciton_g0w0_and_bse() {
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
 
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.8;
-    gw_req.bands = Some((3, 1));
+    let gw_req = GwRequest {
+        cutoff: 1.8,
+        bands: Some((3, 1)),
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     eprintln!(
@@ -202,10 +206,12 @@ fn monolayer_hbn_2d_slab_truncation_g0w0_and_bse() {
         thickness: 16.0,
     };
 
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.5;
-    gw_req.bands = Some((2, 2));
-    gw_req.truncation = trunc;
+    let gw_req = GwRequest {
+        cutoff: 1.5,
+        bands: Some((2, 2)),
+        truncation: trunc,
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     eprintln!(
@@ -238,10 +244,12 @@ fn bulk_si_g0w0_symmetry_equivalence_and_speedup() {
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([2, 2, 2], [0.; 3]).unwrap();
 
-    let mut req_sym = GwRequest::default();
-    req_sym.cutoff = 1.8;
-    req_sym.bands = Some((4, 4));
-    req_sym.symmetry = true;
+    let req_sym = GwRequest {
+        cutoff: 1.8,
+        bands: Some((4, 4)),
+        symmetry: true,
+        ..GwRequest::default()
+    };
     let gw_sym = g0w0(&sampler, &mesh, &req_sym).unwrap();
 
     let mut req_nosym = req_sym.clone();
@@ -385,9 +393,11 @@ fn spin_polarized_g0w0_resolves_up_and_down_channels() {
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
 
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.6;
-    gw_req.bands = Some((3, 3));
+    let gw_req = GwRequest {
+        cutoff: 1.6,
+        bands: Some((3, 3)),
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     let up_states: Vec<_> = gw.states.iter().filter(|s| s.spin == 0).collect();
@@ -454,9 +464,11 @@ fn mos2_soc_g0w0_band_gap_and_vb_splitting() {
         .iter()
         .filter(|&&f| f > 0.5)
         .count();
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.5;
-    gw_req.bands = Some((4.min(n_occ), 4));
+    let mut gw_req = GwRequest {
+        cutoff: 1.5,
+        bands: Some((4.min(n_occ), 4)),
+        ..GwRequest::default()
+    };
     gw_req.truncation = CoulombTruncation::Slab2D {
         axis: 2,
         thickness: c,
@@ -601,9 +613,11 @@ fn triplet_o2_spin_polarized_g0w0_and_bse() {
     let sampler = solved.sampler();
     let mesh = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
 
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.6;
-    gw_req.bands = None;
+    let gw_req = GwRequest {
+        cutoff: 1.6,
+        bands: None,
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     let mut bse_req = BseRequest::new(Kernel::Bse, Spin::Singlet);
@@ -668,10 +682,12 @@ fn mos2_soc_g0w0_and_bse_a_b_excitons() {
         axis: 2,
         thickness: c,
     };
-    let mut gw_req = GwRequest::default();
-    gw_req.cutoff = 1.5;
-    gw_req.bands = Some((4.min(n_occ), 4));
-    gw_req.truncation = trunc;
+    let gw_req = GwRequest {
+        cutoff: 1.5,
+        bands: Some((4.min(n_occ), 4)),
+        truncation: trunc,
+        ..GwRequest::default()
+    };
     let gw = g0w0(&sampler, &mesh, &gw_req).unwrap();
 
     let mut bse_req = BseRequest::new(Kernel::Bse, Spin::Singlet);

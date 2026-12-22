@@ -49,7 +49,7 @@ pub use exchange::{
 };
 pub use fields::{orbital_density, total_density, Field};
 pub use operator::KOperator;
-pub use projectors::{species_tables, Projections};
+pub use projectors::{species_tables, species_tables_in, Projections};
 pub use scf::{solve, solve_from, solve_from_on, solve_on, PlaneWaveResult, Request, Start};
 pub use spinor::{SpinOrbit, SpinorOperator};
 pub use state::{load_state, save_state, save_state_on};

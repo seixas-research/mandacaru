@@ -177,7 +177,7 @@ impl Setup {
 
         let full_range = omega == 0.;
         let atoms = (!full_range)
-            .then(|| self.screened_atoms(ctx, omega, exact_fraction))
+            .then(|| self.screened_atoms::<R>(ctx, omega, exact_fraction))
             .transpose()?;
         // The one-center factors and weights of a species: the screened tensor or the bare one.
         let one_center = |species: usize| -> (&[DMatrix<f64>], &[f64]) {

@@ -33,7 +33,7 @@ fn case_of(set: &str) -> Case {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let path = library().join(set).join("O.parquet");
     let ds = PawDataset::read(&ctx, &path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let species = Species::from_dataset(&ctx, &ds, false, true).unwrap();
+    let species = Species::from_dataset(&ctx, &ds, false).unwrap();
     let sphere = SphereXc::new(&species, &ds.xc, 23).unwrap();
     let projectors = layout(&view(&species));
     let mut d0 = DMatrix::zeros(projectors.len(), projectors.len());
@@ -224,7 +224,7 @@ fn the_angular_rule_of_the_crystal_is_converged() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let path = library().join("pbe-sr").join("Cu.parquet");
     let ds = PawDataset::read(&ctx, &path).unwrap();
-    let species = Species::from_dataset(&ctx, &ds, false, true).unwrap();
+    let species = Species::from_dataset(&ctx, &ds, false).unwrap();
     let projectors = layout(&view(&species));
     let p = projectors.len();
     let mut d0 = DMatrix::zeros(p, p);
@@ -258,7 +258,7 @@ fn the_radial_rule_of_the_crystal_keeps_the_remainder() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let path = library().join("pbe-sr").join("Cu.parquet");
     let ds = PawDataset::read(&ctx, &path).unwrap();
-    let species = Species::from_dataset(&ctx, &ds, false, true).unwrap();
+    let species = Species::from_dataset(&ctx, &ds, false).unwrap();
     let projectors = layout(&view(&species));
     let p = projectors.len();
     let mut d0 = DMatrix::zeros(p, p);

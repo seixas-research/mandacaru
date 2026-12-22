@@ -1,6 +1,5 @@
 //! Transition moments, oscillator strengths, dominant transitions, natural transition orbitals
 //! and the one-center diagnostic of the solved roots.
-use super::response::{rounded, widened};
 use super::{
     invalid, response::Response, unrestricted::Unrestricted, Channel, ExcitationSymmetry,
     Excitations, Request, Solved, Spin, Transition,
@@ -53,7 +52,7 @@ pub(super) fn assemble<R: MolecularReal>(
         None
     };
     // The one-center Coulomb factors the Kohn-Sham energy linearizes (PAW-LCAO only): the
-    // dataset's tables are applied to the orbitals widened exactly and rounded once.
+    // dataset's tables are lifted into `R` once and applied to the orbitals there.
     let one_center = match (
         &integrals.paw_setup,
         reference.functional.is_some(),
@@ -66,11 +65,11 @@ pub(super) fn assemble<R: MolecularReal>(
                     "PAW one-center factors disagree with the pair corrections",
                 ));
             }
-            let (co, cv) = (widened(&co.into_owned()), widened(&cv.into_owned()));
+            let (co, cv) = (co.into_owned(), cv.into_owned());
             Some(
                 pairs
                     .centered()
-                    .map(|(w, b)| (w, rounded::<R>(b.block(&co, &cv))))
+                    .map(|(w, b)| (w, b.block(&co, &cv)))
                     .collect::<Vec<_>>(),
             )
         }
@@ -321,14 +320,11 @@ pub(super) fn assemble_unrestricted<R: MolecularReal>(
         let c = operator.orbitals(spin);
         c.columns(0, o).transpose() * m * c.columns(o, v)
     };
-    // The dataset's tables apply to the orbitals widened exactly; the result is rounded once.
+    // The dataset's tables are lifted into `R` once and apply to the orbitals there.
     let leaf_blocks = |leaf: PairFactor<'_>, spin: usize| {
         let (o, v) = operator.channel(spin);
         let c = operator.orbitals(spin);
-        rounded::<R>(leaf.block(
-            &widened(&c.columns(0, o).into_owned()),
-            &widened(&c.columns(o, v).into_owned()),
-        ))
+        leaf.block(&c.columns(0, o).into_owned(), &c.columns(o, v).into_owned())
     };
     let r = position_integrals(integrals, [0.; 3])?;
     let g = gradient_integrals(integrals)?;

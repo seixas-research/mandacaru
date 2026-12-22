@@ -109,7 +109,7 @@ class TestConvergence:
             atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 4.0]],
                           cell=[8, 8, 12])
             atoms.center()
-            _run(atoms, xc=xc, grid_spacing=0.25, basis={"name": "PAW-LCAO"})
+            _run(atoms, xc=xc, grid_spacing=0.25, basis={"name": "PAW-LCAO", "size": "SZ"})
             assert atoms.calc.result.scf.n_iterations < 30
 
     @pytest.mark.parametrize("basis,atomic_units", [
@@ -138,8 +138,19 @@ class TestConvergence:
         rows = scf.snapshot()["history"]
         assert [row[0] for row in rows] == list(range(1, scf.n_iterations + 1))
         assert rows[0][2] is None
+        # A cold PAW run takes the exact sphere terms (the late switch-on, SPHERE_START_RESIDUAL =
+        # 1e-2) at the iteration after the first whose density residual is below 1e-2, and restarts
+        # its energy comparison there (the energies before and after describe two Hamiltonians):
+        # that row, and only that row after the first, has no change, a dash.
+        dashes = [i for i, row in enumerate(rows) if row[2] is None]
+        if basis == "HAO":
+            assert dashes == [0]
+        else:
+            first_small = next(i for i, row in enumerate(rows) if row[3] < 1e-2)
+            assert dashes == [0, first_small + 1]
         for before, after in zip(rows, rows[1:]):
-            assert after[2] == pytest.approx(after[1] - before[1], abs=2e-10)
+            if after[2] is not None:
+                assert after[2] == pytest.approx(after[1] - before[1], abs=2e-10)
         assert rows[-1][3] < 1e-8                    # what stopped it
         assert rows[-1][1] == pytest.approx(
             scf.snapshot()["electronic_energy"], abs=1e-9)
@@ -193,7 +204,7 @@ class TestPAWLCAO:
             warnings.simplefilter("error", RuntimeWarning)
             for xc in ("lda", "pbe", "r2scan"):
                 atoms = h2()
-                energy = _run(atoms, xc=xc, grid_spacing=0.3, basis={"name": "PAW-LCAO"})
+                energy = _run(atoms, xc=xc, grid_spacing=0.3, basis={"name": "PAW-LCAO", "size": "SZ"})
                 assert np.isfinite(energy)
                 folder = default_library_folder(xc)
                 assert folder == ("lda-sr" if xc == "lda" else "pbe-sr")
@@ -204,11 +215,11 @@ class TestPAWLCAO:
         # The warning names the folder of the PBE datasets.
         with pytest.warns(RuntimeWarning, match="different functionals; "
                           r"Mandacaru\(paw_dataset='pbe-sr'\)"):
-            _run(h2(), xc="r2scan", grid_spacing=0.3, basis={"name": "PAW-LCAO"},
+            _run(h2(), xc="r2scan", grid_spacing=0.3, basis={"name": "PAW-LCAO", "size": "SZ"},
                  paw_dataset="lda-sr")
         with pytest.warns(RuntimeWarning, match="different functionals; "
                           r"Mandacaru\(paw_dataset='lda-sr'\)"):
-            _run(h2(), xc="lda", grid_spacing=0.3, basis={"name": "PAW-LCAO"},
+            _run(h2(), xc="lda", grid_spacing=0.3, basis={"name": "PAW-LCAO", "size": "SZ"},
                  paw_dataset="pbe-sr")
 
     def test_a_paw_hybrid_converges_with_screened_pair_integrals(self):
@@ -226,7 +237,15 @@ class TestPAWLCAO:
         # (H2 has no core, so the core-valence exchange does not enter). Then
         # -30.146537 eV on 2026-12-16, when the spheres took the all-electron side of the
         # grid's hole(0) - PBE_x replacement (-7.0 meV on H2).
-        assert energy == pytest.approx(-30.146537, abs=1e-3)
+        # 2026-12-22: -30.146537 -> -29.924484 eV with the default basis at energy_shift 0.02 eV
+        # (was 0.1): a single-zeta orbital confined less is a worse variational basis (the same
+        # SZ H2 gains 0.40 eV from confining at all, test_paw_energy_shift), so the minimal-basis
+        # energy rises by 0.22 eV; DECISIONS 2026-12-22 08:45 (the larger basis acts through the
+        # added zetas, not the SZ shift).
+        # 2026-12-22: -29.924484 -> -29.933235 eV (-8.8 meV): a hybrid's spheres now take the PBE
+        # exchange-correlation remainder of the exact sphere terms, like the PBE parent, and keep
+        # only the short-range exchange linear (HSE06 - PBE no longer carries the PBE remainder).
+        assert energy == pytest.approx(-29.933235, abs=1e-3)
         energies = result.scf.snapshot()
         assert energies["functional"] == "hse06"
         assert energies["xc_energy"] < 0.0 < energies["hartree_energy"]
@@ -254,10 +273,14 @@ class TestPAWLCAO:
             energy[xc] = _run(atoms, xc=xc, grid_spacing=0.25,
                               basis={"name": "PAW-LCAO", "size": "DZP"})
         difference = to_hartree(energy["hse06"] - energy["pbe"], "eV")
-        assert difference == pytest.approx(-0.001869, abs=0.00005)
+        # 2026-12-22: -1.869 -> -1.665 mHa. A hybrid's spheres took the exact Hartree remainder but
+        # kept xc linear on 2026-12-17, which moved HSE06 - PBE by the PBE sphere remainder
+        # (+0.026 mHa measured at HEAD); they now take the PBE xc remainder like the parent and
+        # keep only the short-range exchange linear. 0.15 mHa from the exact -1.517 (was 0.35).
+        assert difference == pytest.approx(-0.001665, abs=0.00005)
 
     @pytest.mark.parametrize("molecule_, h, shift, homo", [
-        ("H2O", 0.3, 0.016225, -1.599), ("H2", 0.25, -0.003948, -1.237)])
+        ("H2O", 0.3, 0.018403, -1.498), ("H2", 0.25, -0.003956, -1.218)])
     def test_the_paw_hybrid_shift_of_a_closed_shell_is_pinned(
             self, molecule_, h, shift, homo):
         """HSE06 - PBE and the HOMO shift (PAW-LCAO DZP, pbe-sr, 9 Angstrom
@@ -267,6 +290,11 @@ class TestPAWLCAO:
         replacement (water -1.04 mHa, hydrogen -0.34 mHa, measured on the v4 set
         against +17.26 and -3.61 mHa before it; the +17.07 pin was already stale on
         the v4 set).
+        Re-pinned on 2026-12-22 from +16.23 mHa / -1.599 eV and -3.948 mHa / -1.237 eV to
+        +18.40 mHa / -1.498 eV and -3.956 mHa / -1.218 eV: the spheres of a hybrid take the PBE
+        exchange-correlation remainder like the PBE parent (only the short-range exchange stays
+        linear), so HSE06 - PBE no longer carries the PBE sphere remainder. Water moves toward
+        the all-electron valence-only +20.98 mHa, hydrogen's energy shift by 8 micro-Ha.
         Water was +13.49 mHa and -1.616 eV (the Python-era engine, and the
         first native one) before the oxygen 1s core exchanged with the valence
         under the screened kernel; hydrogen has no core and did not move.
@@ -611,17 +639,20 @@ class TestUnrestricted:
         """Spin-restricted O2 holds one electron of each spin in each of its two
         degenerate pi* orbitals: Fermi-Dirac occupations of an exactly
         degenerate shell, whatever the width, so the energy is the
-        zero-temperature ensemble's. Hund's triplet lies 0.778 eV below it (SZ,
-        LDA), the 0.778 eV the crystal path finds between its unpolarized and
-        triplet O2 independently (Gamma, 1 mHa smearing). Filling one member
+        zero-temperature ensemble's. Hund's triplet lies 0.945 eV below it (SZ,
+        LDA, default basis; 0.943 eV with the earlier 0.1 eV confinement; the
+        crystal path found 0.778 eV with the library of the first pin). Filling one member
         instead gave a symmetry-broken determinant 0.52 eV higher, or a
         stationary point tens of eV higher, reported as converged."""
         singlet = _oxygen([0.0, 0.0])
         e_singlet = _run(singlet, xc="lda", grid_spacing=0.3,
                          basis={"name": "PAW-LCAO", "size": "SZ"})
         e_triplet = oxygen_triplet.get_potential_energy()
-        assert e_triplet - e_singlet == pytest.approx(-0.778, abs=0.01)
-        assert e_singlet == pytest.approx(-860.0362, abs=1e-3)
+        # 2026-12-22: -860.0362 -> -860.06079 eV, -0.778 -> -0.94495 eV (STATUS_LOG
+        # 2026-12-22 basisdefault; the same run with the earlier 0.1 eV basis gives
+        # -860.11345 eV, 0.054 eV lower: a less confined minimal basis is a worse one).
+        assert e_triplet - e_singlet == pytest.approx(-0.94495, abs=0.01)
+        assert e_singlet == pytest.approx(-860.06079, abs=1e-3)
         # The Mermin free energy is lower by the width times the entropy of
         # four half-filled spin orbitals, 4 ln 2.
         width = 1e-4 * 27.211386245988
@@ -662,8 +693,9 @@ class TestUnrestricted:
             assert snapshot["ensemble"] == (label == "closed")
         # -860.038117 eV with the dataset library of the first pin; the
         # regenerated library gives -860.038343 eV (2.3e-4 eV lower).
-        assert energies["closed"] == pytest.approx(-860.038343, abs=1e-4)
-        assert energies["triplet"] - energies["closed"] == pytest.approx(-0.776, abs=0.01)
+        # 2026-12-22: -860.038343 -> -860.062656 eV with the default basis.
+        assert energies["closed"] == pytest.approx(-860.062656, abs=1e-4)
+        assert energies["triplet"] - energies["closed"] == pytest.approx(-0.94505, abs=0.01)
 
     def test_the_ensemble_force_repels_a_compressed_bond(self):
         """OH on its axis, squeezed to 0.80 Angstrom: the beta electron of the
@@ -728,7 +760,7 @@ class TestUnrestricted:
             return atoms
         wide = run("dft", {"method": "fermi-dirac", "width": 1e-3 * 27.211386245988})
         e_fd = wide.get_potential_energy()
-        assert e_fd == pytest.approx(-860.0362, abs=1e-3)
+        assert e_fd == pytest.approx(-860.06079, abs=1e-3)
         assert "width 1.0e-3 Ha" in wide.calc.native_reference.occupation
         for method in ("gaussian", "methfessel-paxton"):
             smeared = run("dft", (method, 1e-3 * 27.211386245988))
@@ -806,9 +838,12 @@ class TestUnrestricted:
         # eV at 3e-3, 1e-3, 3e-4 and 1e-4 Ha, measured with the dataset library
         # of that day. With the regenerated library the default width gives
         # -446.048767 eV, the same to 1e-12 eV at a tolerance of 1e-12: the
-        # pin moved by 1.7e-4 eV with the data, not with the SCF.
+        # pin moved by 1.7e-4 eV with the data, not with the SCF. 2026-12-22: the
+        # default basis (energy_shift 0.02 eV, two semicore zetas) gives -446.504197 eV,
+        # 0.455 eV below the pin (the earlier 0.1 eV basis gives -446.180959 eV on today's
+        # library: the extra zetas of the default gain 0.32 eV in DZP).
         assert atoms.calc.native_reference.snapshot()["ensemble"]
-        assert atoms.get_potential_energy() == pytest.approx(-446.048767,
+        assert atoms.get_potential_energy() == pytest.approx(-446.504197,
                                                              abs=1e-4)
 
 

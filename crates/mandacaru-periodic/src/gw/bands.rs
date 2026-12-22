@@ -86,12 +86,15 @@ impl GwBandStructure {
 
 /// Compute GW band structure along `k_points_frac` by Fourier-interpolating $\Delta E^{\text{QP}}$
 /// from `mesh` onto the $\mathbf{k}$-path and adding to KS eigenvalues from `bands_at`.
-pub fn gw_band_structure(
-    sampler: &Sampler<'_>,
+pub fn gw_band_structure<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     gw: &GwResult,
     k_points_frac: &[[f64; 3]],
-) -> Result<GwBandStructure> {
+) -> Result<GwBandStructure>
+where
+    Complex<R>: Scalar,
+{
     if k_points_frac.is_empty() {
         return Err(invalid("GW band structure requires at least one k-point"));
     }
@@ -107,18 +110,21 @@ pub fn gw_band_structure(
         .map(|s| {
             state.occupations[s * nk_mesh]
                 .iter()
-                .filter(|&&f| f > 0.5 * crystal.degeneracy())
+                .filter(|&&f| f > R::constant(0.5 * crystal.degeneracy()))
                 .count()
         })
         .collect();
-    crate::optics::in_scalar!(sampler, |read| band_structure_in(
+    {
+        let read = sampler;
+        band_structure_in(
         read,
         mesh,
         gw,
         k_points_frac,
         &path_bands.eigenvalues,
         &occ_per_spin
-    ))
+    )
+    }
 }
 
 /// The interpolation and the gaps, in the scalar of the crystal: the corrections `E_QP - E_KS`
@@ -307,13 +313,16 @@ impl GwDos {
 }
 
 /// Compute GW Total DOS and PAW-projected PDOS using $G_0W_0$ quasiparticle eigenvalues.
-pub fn gw_dos(
-    sampler: &Sampler<'_>,
+pub fn gw_dos<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     gw: &GwResult,
     energies_ha: &[f64],
     width_ha: f64,
-) -> Result<GwDos> {
+) -> Result<GwDos>
+where
+    Complex<R>: Scalar,
+{
     let crystal = sampler.crystal;
     let state = sampler.state;
     if energies_ha.is_empty() || !(width_ha.is_finite() && width_ha > 0.0) {
@@ -349,7 +358,7 @@ pub fn gw_dos(
     for s in 0..crystal.spins {
         let occ = state.occupations[s * nk_ibz]
             .iter()
-            .filter(|&&f| f > 0.5 * crystal.degeneracy())
+            .filter(|&&f| f > R::constant(0.5 * crystal.degeneracy()))
             .count();
         if occ > 0 {
             for k in 0..nk_ibz {

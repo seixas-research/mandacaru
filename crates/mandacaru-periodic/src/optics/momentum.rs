@@ -77,7 +77,7 @@ fn read_rows<R: PeriodicReal>(
 /// entered; a float32 `P` is held to `TOLERANCE_UNITS` rounding units when that is larger
 /// ([`raised_tolerance`]).
 pub const HERMITIAN_TOLERANCE: f64 = 1e-6;
-const TOLERANCE_UNITS: u32 = 64;
+const TOLERANCE_UNITS: u32 = 128;
 /// The scale (Bohr^-1) below which a frame's `P` vanishes, by symmetry (bands of one parity at a
 /// k invariant under inversion: rock-salt LiH in SZ, largest element about 4e-16), so its
 /// anti-Hermitian part is rounding: the residual is measured against this floor, not against

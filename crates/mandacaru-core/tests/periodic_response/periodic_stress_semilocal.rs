@@ -120,10 +120,11 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     let refused = |edit: &dyn Fn(&mut mandacaru_periodic::gradient::Layout)| {
         w.with_layout(None, |l| edit(l), |setup, frozen| stress(setup, frozen))
     };
-    for (what, edit) in [(
+    {
+        let (what, edit) = (
         "hybrid",
         Box::new(|l: &mut _| set(l, "hse06")) as Box<dyn Fn(&mut _)>,
-    )] {
+    );
         match refused(&*edit) {
             Err(Error::Unsupported(message)) => {
                 assert!(

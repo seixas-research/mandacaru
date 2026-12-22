@@ -181,15 +181,17 @@ impl PairFactor<'_> {
             }
         }
     }
-    /// `tr(d L d L)` of a real `d`.
-    pub fn trace_square(&self, d: &DMatrix<f64>) -> f64 {
+    /// `tr(d L d L)` of a real `d`, in the scalar `T` of `d` (the leaf is lifted, each value
+    /// rounded once).
+    pub fn trace_square<T: Element>(&self, d: &DMatrix<T>) -> T {
         match *self {
             PairFactor::Dense(matrix) => {
-                let product = d * matrix;
+                let product = d * &*T::lift(matrix);
                 (&product * &product).trace()
             }
             PairFactor::Centered { frame, core } => {
-                let inner = core * (frame.transpose() * d * frame);
+                let (f, k) = (T::lift(frame), T::lift(core));
+                let inner = &*k * (f.transpose() * d * &*f);
                 inner.component_mul(&inner.transpose()).sum()
             }
         }
@@ -304,23 +306,41 @@ impl PairCorrection {
     /// being formed twice per leaf, and the two sums, which share nothing but `d`, run side by
     /// side on the workers of the calling thread, each in leaf order.
     pub fn add_real_jk(&self, d: &DMatrix<f64>, j: &mut DMatrix<f64>, k: &mut DMatrix<f64>) {
+        self.add_real_jk_in(d, j, k);
+    }
+    /// [`Self::add_real_jk`] in the scalar `R` of the density: the leaves are lifted (each value
+    /// rounded once from the float64 they are stored in, an exact number when they were formed in
+    /// `R`) and every trace, projection and product is `R`'s. At `f64` the leaves are borrowed and
+    /// the operations are those of the float64 route.
+    pub fn add_real_jk_in<R: Real + Element>(
+        &self,
+        d: &DMatrix<R>,
+        j: &mut DMatrix<R>,
+        k: &mut DMatrix<R>,
+    ) {
         // The projection of the leaf's frame, formed again only when the frame changes.
-        fn projection<'a>(
-            held: &'a mut Option<(*const DMatrix<f64>, DMatrix<f64>)>,
+        type Held<R> = Option<(*const DMatrix<f64>, DMatrix<R>)>;
+        fn projection<'a, R: Real + Element>(
+            held: &'a mut Held<R>,
             frame: &DMatrix<f64>,
-            d: &DMatrix<f64>,
-        ) -> &'a DMatrix<f64> {
+            d: &DMatrix<R>,
+        ) -> &'a DMatrix<R> {
             if held
                 .as_ref()
                 .is_none_or(|(at, _)| !std::ptr::eq(*at, frame))
             {
-                *held = Some((frame as *const DMatrix<f64>, frame.transpose() * d * frame));
+                let lifted = R::lift(frame);
+                *held = Some((
+                    frame as *const DMatrix<f64>,
+                    lifted.transpose() * d * &*lifted,
+                ));
             }
             &held.as_ref().expect("held").1
         }
         let coulomb = || {
             let mut held = None;
             for (weight, factor) in self.iter() {
+                let weight = R::constant(weight);
                 match factor {
                     PairFactor::Dense(_) => {
                         let charge = factor.trace_with(d);
@@ -328,9 +348,10 @@ impl PairCorrection {
                     }
                     PairFactor::Centered { frame, core } => {
                         let projected = projection(&mut held, frame, d);
+                        let (lifted, core) = (R::lift(frame), R::lift(core));
                         let charge = core.dot(&projected.transpose());
-                        let left = frame * (core * (charge * weight));
-                        j.gemm(1., &left, &frame.transpose(), 1.);
+                        let left = &*lifted * (&*core * (charge * weight));
+                        j.gemm(R::ONE, &left, &lifted.transpose(), R::ONE);
                     }
                 }
             }
@@ -338,12 +359,14 @@ impl PairCorrection {
         let exchange = || {
             let mut held = None;
             for (weight, factor) in self.iter() {
+                let weight = R::constant(weight);
                 match factor {
                     PairFactor::Dense(_) => factor.add_conjugate(d, k, weight),
                     PairFactor::Centered { frame, core } => {
                         let projected = projection(&mut held, frame, d);
-                        let inner = (core * projected * core) * weight;
-                        k.gemm(1., &(frame * inner), &frame.transpose(), 1.);
+                        let (lifted, core) = (R::lift(frame), R::lift(core));
+                        let inner = (&*core * projected * &*core) * weight;
+                        k.gemm(R::ONE, &(&*lifted * inner), &lifted.transpose(), R::ONE);
                     }
                 }
             }
@@ -433,14 +456,22 @@ impl PairCorrection {
     /// The leaves in the basis `c^T . c` (columns of `c`): a dense leaf `c^T B c`, a centered
     /// one `(c^T F) K (c^T F)^T`, the frame of an atom rotated once.
     pub fn rotated(&self, c: &DMatrix<f64>) -> Vec<(f64, Leaf)> {
+        self.rotated_in(c)
+    }
+    /// [`Self::rotated`] with the products formed in the scalar `R` of `c`, stored widened (as
+    /// [`Self::congruence_in`]).
+    pub fn rotated_in<R: Real + Element>(&self, c: &DMatrix<R>) -> Vec<(f64, Leaf)> {
+        let widen = |m: DMatrix<R>| m.map(|x| x.report());
         let mut done = Vec::new();
         self.leaves
             .iter()
             .map(|(w, leaf)| {
                 let rotated = match leaf {
-                    Leaf::Dense(matrix) => Leaf::Dense(Arc::new(c.transpose() * &**matrix * c)),
+                    Leaf::Dense(matrix) => {
+                        Leaf::Dense(Arc::new(widen(c.transpose() * &*R::lift(matrix) * c)))
+                    }
                     Leaf::Centered { frame, core } => Leaf::Centered {
-                        frame: mapped(&mut done, frame, |f| c.transpose() * f),
+                        frame: mapped(&mut done, frame, |f| widen(c.transpose() * &*R::lift(f))),
                         core: core.clone(),
                     },
                 };
@@ -453,6 +484,14 @@ impl PairCorrection {
     /// old dense matrix is released as soon as every holder has the new one, so the transform
     /// holds one extra matrix at a time.
     pub fn congruence(stores: &mut [&mut PairCorrection], l: &DMatrix<f64>) {
+        Self::congruence_in(stores, l);
+    }
+    /// [`Self::congruence`] with the products formed in the scalar `R` of `l` (the calculation's
+    /// frame): each stored matrix enters `R` rounded once (an exact number when it was formed in
+    /// `R`), `l^T B l` is `R`'s, and the result is stored as its exact float64 widening, the
+    /// convention of the leaves. At `f64` the same operations as before.
+    pub fn congruence_in<R: Real + Element>(stores: &mut [&mut PairCorrection], l: &DMatrix<R>) {
+        let widen = |m: DMatrix<R>| m.map(|x| x.report());
         let mut frames = Vec::new();
         // The results held so far: a store reached later finds them already mapped and shared.
         let mut results: Vec<Arc<DMatrix<f64>>> = Vec::new();
@@ -466,7 +505,7 @@ impl PairCorrection {
                         if results.iter().any(|done| Arc::ptr_eq(done, matrix)) {
                             continue;
                         }
-                        let new = Arc::new(l.transpose() * &**matrix * l);
+                        let new = Arc::new(widen(l.transpose() * &*R::lift(matrix) * l));
                         results.push(new.clone());
                         let others = later
                             .iter_mut()
@@ -481,7 +520,8 @@ impl PairCorrection {
                         *matrix = new;
                     }
                     Leaf::Centered { frame, .. } => {
-                        *frame = mapped(&mut frames, frame, |f| l.transpose() * f);
+                        *frame =
+                            mapped(&mut frames, frame, |f| widen(l.transpose() * &*R::lift(f)));
                     }
                 }
             }
@@ -492,12 +532,14 @@ impl PairCorrection {
 /// The Coulomb pair matrix `(pr|qs)` of `m` real orbitals, read one Cholesky column at a time
 /// (pairs packed as `molecular::integrals::pair`, `p >= r`): the two-body source a Hamiltonian that has no orbital
 /// samples to integrate on its grid factors through `molecular::integrals::cholesky_from_columns`.
-pub trait PairColumns: Send + Sync {
+///
+/// `R` is the scalar the columns are formed in (`f64` unless a source says otherwise).
+pub trait PairColumns<R: Real = f64>: Send + Sync {
     fn m(&self) -> usize;
     /// `(pr|pr)` of every packed pair.
-    fn diagonal(&self) -> Result<Vec<f64>>;
+    fn diagonal(&self) -> Result<Vec<R>>;
     /// `(pr|qs)` of the packed pair `pivot = pair(p, r)` against every packed pair `(q, s)`.
-    fn column(&self, pivot: usize) -> Result<Vec<f64>>;
+    fn column(&self, pivot: usize) -> Result<Vec<R>>;
     /// The largest imaginary part and the largest departure from the pair symmetry the columns
     /// read so far carried before they were made real and symmetric (Hartree).
     fn departures(&self) -> (f64, f64);

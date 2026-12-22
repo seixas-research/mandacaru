@@ -318,7 +318,7 @@ fn spinor_ks_with_spin_orbit_has_a_finite_force_along_the_bond() {
             ),
             "raw",
             &analytic_shells(&[0, 1]),
-            &[("spin_orbit", serde_json::json!(true))],
+            &[],
         );
         // A finite force along the bond does not need the tolerance of the finite-difference
         // tests: 1e-6 keeps the spheres' exact terms inside the test's time limit.

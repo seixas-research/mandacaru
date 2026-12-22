@@ -21,7 +21,7 @@ fn power<R: Real>(x: R, n: u32) -> R {
         }
         base = base * base;
         if rest & 1 == 1 {
-            result = result * base;
+            result *= base;
         }
     }
 }

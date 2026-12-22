@@ -117,6 +117,7 @@ pub fn orbital_density<R: PeriodicReal>(
             sphere: basis.sphere(kpoint),
             kinetic: basis.kinetic(kpoint),
             projections: projections.matrix(kpoint),
+            dual: None,
             vectors: &column,
             momenta: None,
             occupations: &[R::ONE],

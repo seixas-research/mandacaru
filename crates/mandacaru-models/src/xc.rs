@@ -21,7 +21,8 @@ pub(crate) use ad::{Jet, Taylor2};
 pub use hybrid::{
     exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch,
     exchange_hole_hessian_replaced_batch, exchange_hole_replaced_batch,
-    exchange_hole_replaced_curve, hole_kink_gradient, hybrid_batch, point_batch, point_batch_as,
+    exchange_hole_replaced_curve, exchange_hole_replaced_curve_in, hole_kink_gradient,
+    hybrid_batch, hybrid_batch_as, point_batch, point_batch_as,
 };
 use hybrid::{
     hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,

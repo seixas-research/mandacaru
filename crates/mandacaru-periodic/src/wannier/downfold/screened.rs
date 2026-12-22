@@ -19,7 +19,7 @@ use super::{
     Screening,
 };
 use crate::{
-    invalid, response::setup::Setup, screening::bloch::Bloch, screening::dyson,
+    invalid, real::PeriodicReal, response::setup::Setup, screening::bloch::Bloch, screening::dyson,
     screening::interaction::conjugate_polarizability, screening::interaction::over_mesh,
     screening::interaction::solve, screening::medium::frames_bytes, screening::medium::within,
     screening::medium::Held, screening::medium::Medium, screening::medium::Paw,
@@ -27,8 +27,9 @@ use crate::{
     screening::transitions::Engine, screening::transitions::Remainders, wannier::model::Channel,
     wannier::sampling::Frame, wannier::setup::Wannier, Crystal,
 };
-use mandacaru_math::{product, Error, Result, C64};
+use mandacaru_math::{product, running_sum, Error, Real, Result};
 use nalgebra::{DMatrix, Vector3};
+use num_complex::Complex;
 use std::f64::consts::PI;
 
 /// Cutoff of the screened vectors when none is given (Bohr^-1).
@@ -37,26 +38,26 @@ pub const SCREENING_CUTOFF: f64 = 3.;
 pub const HEAD_WAVEVECTOR: f64 = 0.02;
 
 /// `W - v` on the vectors of one mesh point.
-pub struct Block {
+pub struct Block<R: Real = f64> {
     /// Supercell frequencies `S g + q` of the vectors.
     pub m: Vec<[i64; 3]>,
-    pub delta: DMatrix<C64>,
+    pub delta: DMatrix<Complex<R>>,
 }
 
 /// `W - v` of one mesh vector and the integer coordinates `G` of its vectors.
-type Solved = (DMatrix<C64>, Vec<[i64; 3]>);
+type Solved<R> = (DMatrix<Complex<R>>, Vec<[i64; 3]>);
 
-pub struct Screened {
-    pub blocks: Vec<Block>,
+pub struct Screened<R: Real = f64> {
+    pub blocks: Vec<Block<R>>,
     /// `eps^-1_00(q -> 0)`.
-    pub head: f64,
+    pub head: R,
     /// Which mesh vectors were computed and how the others followed.
     pub q_reduction: QReduction,
 }
 
 /// The weights `p_a(k) = sum_{n in T} |U_an(k)|^2` of the first `bands` states of a channel's
 /// frames in the Bloch subspace of the functions `targets` (zeros without targets).
-fn weights(channel: &Channel, targets: &[usize], bands: usize) -> Vec<Vec<f64>> {
+fn weights<R: PeriodicReal>(channel: &Channel<R>, targets: &[usize], bands: usize) -> Vec<Vec<R>> {
     channel
         .localized
         .gauge
@@ -64,18 +65,24 @@ fn weights(channel: &Channel, targets: &[usize], bands: usize) -> Vec<Vec<f64>> 
         .map(|gauge| {
             (0..bands)
                 .map(|a| {
-                    targets
-                        .iter()
-                        .map(|&n| gauge[(a, n)].norm_sqr())
-                        .sum::<f64>()
-                        .min(1.)
+                    let weight = running_sum(targets.iter().map(|&n| gauge[(a, n)].norm_sqr()));
+                    if weight < R::ONE {
+                        weight
+                    } else {
+                        R::ONE
+                    }
                 })
                 .collect()
         })
         .collect()
 }
 
-fn view<'a>(frame: &'a Frame, target: Vec<f64>, bands: usize, points: usize) -> Bloch<'a> {
+fn view<R: PeriodicReal>(
+    frame: &Frame<R>,
+    target: Vec<R>,
+    bands: usize,
+    points: usize,
+) -> Bloch<'_, R> {
     Bloch {
         fractional: frame.fractional,
         energies: &frame.energies.as_slice()[..bands],
@@ -111,11 +118,11 @@ fn negated(t: usize, cell: &Cell) -> usize {
 
 /// The Kohn-Sham states of a Wannier calculation as the response reads them: every spin channel's
 /// states on the mesh with their weights in the correlated subspace, and the medium.
-pub(crate) struct Rest<'a> {
-    wannier: &'a Wannier,
-    pub medium: Medium<'a>,
-    states: Vec<Vec<Bloch<'a>>>,
-    weights: Vec<Vec<Vec<f64>>>,
+pub(crate) struct Rest<'a, R: PeriodicReal = f64> {
+    wannier: &'a Wannier<R>,
+    pub medium: Medium<'a, R>,
+    states: Vec<Vec<Bloch<'a, R>>>,
+    weights: Vec<Vec<Vec<R>>>,
     pub cell: &'a Cell,
     pub cutoff: f64,
     pub bands: usize,
@@ -124,20 +131,23 @@ pub(crate) struct Rest<'a> {
     pub reduce: bool,
 }
 
-impl<'a> Rest<'a> {
+impl<'a, R: PeriodicReal> Rest<'a, R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     /// `ids`: the functions of the home cell whose Bloch subspace is the correlated one (constrained
     /// RPA; ignored for the full RPA).
     pub(crate) fn new(
-        wannier: &'a Wannier,
+        wannier: &'a Wannier<R>,
         setup: &'a Setup,
-        remainders: &'a Remainders,
+        remainders: &'a Remainders<R>,
         cell: &'a Cell,
         ids: &[usize],
         screening: Screening,
         cutoff: Option<f64>,
         bands: Option<usize>,
     ) -> Result<Self> {
-        let crystal: &Crystal = &wannier.crystal;
+        let crystal: &Crystal<R> = &wannier.crystal;
         let frame_bands = wannier.channels[0].frames[0].energies.as_slice().len();
         let bands = bands.unwrap_or(frame_bands);
         if bands > frame_bands {
@@ -153,7 +163,7 @@ impl<'a> Rest<'a> {
         } else {
             &[]
         };
-        let weights: Vec<Vec<Vec<f64>>> = wannier
+        let weights: Vec<Vec<Vec<R>>> = wannier
             .channels
             .iter()
             .map(|c| weights(c, targets, bands))
@@ -175,7 +185,7 @@ impl<'a> Rest<'a> {
             ctx: &crystal.context,
             grid: &crystal.grid,
             volume: cell.lattice.determinant().abs(),
-            fermi: wannier.state.fermi,
+            fermi: wannier.state.fermi.report(),
             width: wannier.state.options.width,
             degeneracy: crystal.degeneracy(),
             smearing: wannier.state.options.smearing,
@@ -200,12 +210,13 @@ impl<'a> Rest<'a> {
     }
 
     /// `(chi, Q, G)` at the mesh point `q_cell` (integer mesh coordinates), reserved.
-    pub(crate) fn polarizability(&self, q_cell: [i64; 3]) -> Result<Held> {
+    pub(crate) fn polarizability(&self, q_cell: [i64; 3]) -> Result<Held<R>> {
         let cell = self.cell;
         let mesh = cell.cells;
-        let q = cell.vector(q_cell);
-        let g = within(&cell.lattice, q, self.cutoff);
-        let mut pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = Vec::with_capacity(self.states.len() * mesh);
+        let q = cell.vector::<R>(q_cell);
+        let g = within(&cell.lattice.map(R::constant), q, R::constant(self.cutoff));
+        let mut pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> =
+            Vec::with_capacity(self.states.len() * mesh);
         for channel in &self.states {
             for k in 0..mesh {
                 pairs.push((&channel[k], &channel[partner(k, q_cell, cell.size)]));
@@ -220,29 +231,31 @@ impl<'a> Rest<'a> {
     }
 
     /// `rho_ab(Q = 0)` of every pair of states of mesh point `k` of a spin channel.
-    pub(crate) fn norms(&self, spin: usize, k: usize) -> Result<DMatrix<C64>> {
+    pub(crate) fn norms(&self, spin: usize, k: usize) -> Result<DMatrix<Complex<R>>> {
         let ctx = self.medium.ctx;
         let paw = self
             .medium
             .paw
             .ok_or_else(|| invalid("screened downfold requires PAW data"))?;
         let state = &self.states[spin][k];
-        let engine = Engine::new(ctx, self.medium.grid, [0.; 3], &[[0, 0, 0]])?;
+        let engine = Engine::new(ctx, self.medium.grid, [R::ZERO; 3], &[[0, 0, 0]])?;
         let mut scratch = engine.scratch(ctx)?;
         let augmentation =
             Augmentation::new(paw.crystal, paw.setup, paw.remainders, &engine.vectors)?;
         let n = state.points;
         let components = state.components;
         let bands = state.bands();
-        let samples = state.samples.read_range(ctx, 0, components * bands * n)?;
-        let mut out = DMatrix::<C64>::zeros(bands, bands);
-        let mut density = [C64::default()];
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        let mut scratch_samples = vec![zero; components * bands * n];
+        let samples = R::rows(state.samples, 0, &mut scratch_samples)?;
+        let mut out = DMatrix::<Complex<R>>::zeros(bands, bands);
+        let mut density = [zero];
         for a in 0..bands {
             for b in 0..bands {
                 engine.smooth_components(
                     &mut scratch,
-                    &components_of(&samples, bands, n, components, a),
-                    &components_of(&samples, bands, n, components, b),
+                    &components_of(samples, bands, n, components, a),
+                    &components_of(samples, bands, n, components, b),
                     &mut density,
                 )?;
                 for c in 0..components {
@@ -259,13 +272,13 @@ impl<'a> Rest<'a> {
     }
 
     /// `W - v` of every mesh point and the long-wavelength head.
-    pub(crate) fn interaction(&self, radius: f64) -> Result<Screened> {
+    pub(crate) fn interaction(&self, radius: f64) -> Result<Screened<R>> {
         let cell = self.cell;
         // The mesh points on the lanes of the shared loop of `periodic::screening::interaction`:
         // each vector is one serial polarizability and Dyson solve.
         // When the crystal is time-reversal invariant and the constrained target weights keep
         // `p_a(-k) = p_a(k)`, pair `(q, -q)` via `chi_{GG'}(-q)^* = chi_{-G,-G'}(q)`.
-        let energies: Vec<Vec<&[f64]>> = self
+        let energies: Vec<Vec<&[R]>> = self
             .states
             .iter()
             .map(|channel| channel.iter().map(|state| state.energies).collect())
@@ -340,7 +353,10 @@ impl<'a> Rest<'a> {
             .iter()
             .position(|v| *v == [0, 0, 0])
             .ok_or_else(|| invalid("the screened vectors of q = 0 lack G = 0"))?;
-        blocks[0].delta[(at, at)] = C64::new((head - 1.) * truncated(0., radius), 0.);
+        blocks[0].delta[(at, at)] = Complex::new(
+            (head - R::ONE) * truncated(R::ZERO, R::constant(radius)),
+            R::ZERO,
+        );
         Ok(Screened {
             blocks,
             head,
@@ -349,17 +365,16 @@ impl<'a> Rest<'a> {
     }
 
     /// `W - v` of every mesh point, one polarizability each, or one per time-reversal pair.
-    fn paired_blocks(&self, can_reduce_q: bool) -> Result<Vec<Block>> {
+    fn paired_blocks(&self, can_reduce_q: bool) -> Result<Vec<Block<R>>> {
         let cell = self.cell;
         let ctx = self.medium.ctx;
         let mut blocks = Vec::with_capacity(cell.cells);
-        let reciprocal = 2.0
-            * std::f64::consts::PI
-            * cell
-                .lattice
-                .try_inverse()
-                .ok_or_else(|| invalid("degenerate cell lattice in screened downfolding"))?
-                .transpose();
+        let lattice = cell.lattice.map(R::constant);
+        let reciprocal = lattice
+            .try_inverse()
+            .ok_or_else(|| invalid("degenerate cell lattice in screened downfolding"))?
+            .transpose()
+            * (R::constant(2.0) * R::constant(PI));
         // The vectors that are computed: every one, or with time reversal the smaller of each
         // pair `(q, -q)`, whose task derives the other's polarizability by conjugation. A task is
         // one serial computation, so a vector's matrix is the same whatever lane ran it.
@@ -374,14 +389,15 @@ impl<'a> Rest<'a> {
                 .flat_map(|&t| [cell.cell_vector(t), cell.cell_vector(negated(t, cell))]),
         );
         let solve_one =
-            |chi: &DMatrix<C64>, vectors: &[[f64; 3]], g: Vec<[i64; 3]>| -> Result<Solved> {
-                Ok((dyson(ctx, chi, vectors)?.correction, g))
-            };
+            |chi: &DMatrix<Complex<R>>,
+             vectors: &[[R; 3]],
+             g: Vec<[i64; 3]>|
+             -> Result<Solved<R>> { Ok((dyson(ctx, chi, vectors)?.correction, g)) };
         let tasks = over_mesh(
             &self.medium,
             computed.len(),
             self.medium.lane_bytes(widest, self.frames()),
-            |i| -> Result<Vec<(usize, Solved)>> {
+            |i| -> Result<Vec<(usize, Solved<R>)>> {
                 let t = computed[i];
                 let held = self.polarizability(cell.cell_vector(t))?;
                 let mut solved = Vec::with_capacity(2);
@@ -394,19 +410,23 @@ impl<'a> Rest<'a> {
                     // vector sets do not match.
                     let q_cell = cell.cell_vector(neg_t);
                     let neg_q_cell = cell.cell_vector(t);
-                    let q_phys = cell.vector(q_cell);
-                    let partner_g = within(&cell.lattice, q_phys, self.cutoff);
+                    let q_phys = cell.vector::<R>(q_cell);
+                    let partner_g = within(&lattice, q_phys, R::constant(self.cutoff));
                     let g_shift =
                         std::array::from_fn(|a| (q_cell[a] + neg_q_cell[a]) / cell.size[a] as i64);
                     let n = partner_g.len();
                     let _partner = ctx.reserve(product(&[n, n, 16])?.saturating_add(n * 48))?;
                     match conjugate_polarizability(&held.chi, &held.g, &partner_g, g_shift) {
                         Some(conjugated) => {
-                            let vectors: Vec<[f64; 3]> = partner_g
+                            let vectors: Vec<[R; 3]> = partner_g
                                 .iter()
                                 .map(|gi| {
                                     let g_cart = reciprocal
-                                        * Vector3::new(gi[0] as f64, gi[1] as f64, gi[2] as f64);
+                                        * Vector3::new(
+                                            R::constant(gi[0] as f64),
+                                            R::constant(gi[1] as f64),
+                                            R::constant(gi[2] as f64),
+                                        );
                                     [
                                         q_phys[0] + g_cart[0],
                                         q_phys[1] + g_cart[1],
@@ -425,7 +445,7 @@ impl<'a> Rest<'a> {
                 Ok(solved)
             },
         )?;
-        let mut by_vector: Vec<Option<Solved>> = (0..cell.cells).map(|_| None).collect();
+        let mut by_vector: Vec<Option<Solved<R>>> = (0..cell.cells).map(|_| None).collect();
         for (t, solved) in tasks.into_iter().flatten() {
             by_vector[t] = Some(solved);
         }
@@ -447,7 +467,14 @@ impl<'a> Rest<'a> {
     /// the mesh holds at its widest.
     fn widest(&self, cells: impl Iterator<Item = [i64; 3]>) -> usize {
         cells
-            .map(|q| within(&self.cell.lattice, self.cell.vector(q), self.cutoff).len())
+            .map(|q| {
+                within(
+                    &self.cell.lattice.map(R::constant),
+                    self.cell.vector::<R>(q),
+                    R::constant(self.cutoff),
+                )
+                .len()
+            })
             .max()
             .unwrap_or(0)
     }
@@ -455,7 +482,7 @@ impl<'a> Rest<'a> {
     /// `W - v` of every mesh point from the star representatives alone: each representative's
     /// block is solved, and a star member's is the same matrix on the rotated vectors
     /// (conjugated after time reversal), `delta_{W^-T Q, W^-T Q'}(W^-T q) = delta_{QQ'}(q)`.
-    fn starred_blocks(&self, stars: &ScreeningPlan) -> Result<Vec<Block>> {
+    fn starred_blocks(&self, stars: &ScreeningPlan) -> Result<Vec<Block<R>>> {
         let ScreeningPlan::Reduced {
             reach,
             representatives,
@@ -510,17 +537,20 @@ impl<'a> Rest<'a> {
 /// `eps^-1_00(q -> 0)` from the polarizability at `q = HEAD_WAVEVECTOR` along each Cartesian
 /// axis, averaged: the states at `k + q` come from the setup's matrices at the shifted points,
 /// each keeping the weight of its band at `k`.
-fn long_wavelength_head(
-    wannier: &Wannier,
-    medium: &Medium<'_>,
+fn long_wavelength_head<R: PeriodicReal>(
+    wannier: &Wannier<R>,
+    medium: &Medium<'_, R>,
     cell: &Cell,
-    states: &[Vec<Bloch<'_>>],
-    target_weights: &[Vec<Vec<f64>>],
+    states: &[Vec<Bloch<'_, R>>],
+    target_weights: &[Vec<Vec<R>>],
     cutoff: f64,
     bands: usize,
-) -> Result<f64> {
+) -> Result<R>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
     let provider = &wannier.setup;
-    let crystal: &Crystal = &wannier.crystal;
+    let crystal: &Crystal<R> = &wannier.crystal;
     let ctx = &crystal.context;
     let points = crystal.grid.index.points();
     let mesh = cell.cells;
@@ -532,7 +562,7 @@ fn long_wavelength_head(
     // would multiply) and the eigensolves, one per point and spin, follow. Every point is
     // independent, so an axis's points run on the layout's lanes; each frame is computed
     // alone, so nothing depends on the number of workers.
-    let shifted_frames = |axis: usize| -> Result<Vec<Vec<Frame>>> {
+    let shifted_frames = |axis: usize| -> Result<Vec<Vec<Frame<R>>>> {
         let mut q = [0.; 3];
         q[axis] = HEAD_WAVEVECTOR;
         let shift = Vector3::from(q);
@@ -544,18 +574,19 @@ fn long_wavelength_head(
                 })
             })
             .collect();
-        let kpoints = provider.matrices_at(ctx, &fractional, &weights)?;
-        let one = |point: &crate::KPoint| -> Result<Vec<Frame>> {
+        let kpoints: Vec<crate::KPoint<R>> = provider.matrices_at(ctx, &fractional, &weights)?;
+        let one = |point: &crate::KPoint<R>| -> Result<Vec<Frame<R>>> {
             (0..spins)
                 .map(|spin| Frame::from_point(crystal, &wannier.state, point, spin, &wannier.bands))
                 .collect()
         };
-        let per_point: Vec<Vec<Frame>> = if parallel {
+        let per_point: Vec<Vec<Frame<R>>> = if parallel {
             ctx.map_independent(kpoints.len(), |k| one(&kpoints[k]))?
         } else {
             kpoints.iter().map(one).collect::<Result<Vec<_>>>()?
         };
-        let mut shifted: Vec<Vec<Frame>> = (0..spins).map(|_| Vec::with_capacity(mesh)).collect();
+        let mut shifted: Vec<Vec<Frame<R>>> =
+            (0..spins).map(|_| Vec::with_capacity(mesh)).collect();
         for frames in per_point {
             for (spin, frame) in frames.into_iter().enumerate() {
                 shifted[spin].push(frame);
@@ -565,22 +596,23 @@ fn long_wavelength_head(
     };
     // The axes one after another (each sets its shifted matrices up through the setup, which may
     // use the pool), the points of an axis on the lanes: one level of lanes, never nested.
-    let axes: Vec<Vec<Vec<Frame>>> = (0..3).map(shifted_frames).collect::<Result<Vec<_>>>()?;
+    let axes: Vec<Vec<Vec<Frame<R>>>> = (0..3).map(shifted_frames).collect::<Result<Vec<_>>>()?;
     // One polarizability and Dyson solve per axis, the three of them on lanes like the mesh
     // vectors; the axes' heads are added in axis order.
-    let wavevector = |axis: usize| -> [f64; 3] {
-        let mut q = [0.; 3];
-        q[axis] = HEAD_WAVEVECTOR;
+    let wavevector = |axis: usize| -> [R; 3] {
+        let mut q = [R::ZERO; 3];
+        q[axis] = R::constant(HEAD_WAVEVECTOR);
         q
     };
+    let lattice = cell.lattice.map(R::constant);
     let widest = (0..3)
-        .map(|axis| within(&cell.lattice, wavevector(axis), cutoff).len())
+        .map(|axis| within(&lattice, wavevector(axis), R::constant(cutoff)).len())
         .max()
         .unwrap_or(0);
-    let head_of = |axis: usize| -> Result<f64> {
+    let head_of = |axis: usize| -> Result<R> {
         let shifted = &axes[axis];
         let q = wavevector(axis);
-        let views: Vec<Vec<Bloch<'_>>> = shifted
+        let views: Vec<Vec<Bloch<'_, R>>> = shifted
             .iter()
             .zip(target_weights)
             .map(|(frames, weight)| {
@@ -591,12 +623,12 @@ fn long_wavelength_head(
                     .collect()
             })
             .collect();
-        let g = within(&cell.lattice, q, cutoff);
+        let g = within(&lattice, q, R::constant(cutoff));
         let head = g
             .iter()
             .position(|v| *v == [0, 0, 0])
             .ok_or_else(|| invalid("the head vectors lack G = 0"))?;
-        let pairs: Vec<(&Bloch<'_>, &Bloch<'_>)> = states
+        let pairs: Vec<(&Bloch<'_, R>, &Bloch<'_, R>)> = states
             .iter()
             .zip(&views)
             .flat_map(|(own, moved)| own.iter().zip(moved))
@@ -607,24 +639,25 @@ fn long_wavelength_head(
     };
     let frames = frames_bytes(states.iter().flatten());
     let heads = over_mesh(medium, 3, medium.lane_bytes(widest, frames), head_of)?;
-    let total = heads.iter().fold(0., |sum, head| sum + head);
-    Ok(total / 3.)
+    let total = heads.iter().fold(R::ZERO, |sum, head| sum + *head);
+    Ok(total / R::constant(3.))
 }
 
 /// What the screening adds to the bare integrals,
 /// `1/Omega_s sum_{q G G'} rho_qp(q+G)^* [W - v]_{GG'}(q) rho_rs(q+G')`, between the pair
 /// densities of two spin channels (each with its augmentation remainder).
-pub(crate) fn correction(
+pub(crate) fn correction<R: PeriodicReal>(
     setup: &Setup,
-    remainders: &Remainders,
+    remainders: &Remainders<R>,
     cell: &Cell,
-    first: &Pairs,
-    second: &Pairs,
-    screened: &Screened,
-) -> Result<Integrals> {
+    first: &Pairs<R>,
+    second: &Pairs<R>,
+    screened: &Screened<R>,
+) -> Result<Integrals<R>> {
     let (n1, n2) = (first.n, second.n);
     let (a, b) = (n1 * n1, n2 * n2);
-    let mut values = vec![C64::default(); a * b];
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut values = vec![zero; a * b];
     for block in &screened.blocks {
         let count = block.m.len();
         let left = first.at(setup, cell, remainders, &block.m)?;
@@ -636,9 +669,9 @@ pub(crate) fn correction(
                 let swapped = &left[(q * n1 + p) * count..][..count];
                 for r in 0..b {
                     let column = &right[r * count..][..count];
-                    let mut sum = C64::default();
+                    let mut sum = zero;
                     for (g, l) in swapped.iter().enumerate() {
-                        let mut row = C64::default();
+                        let mut row = zero;
                         for (h, c) in column.iter().enumerate() {
                             row += block.delta[(g, h)] * c;
                         }
@@ -649,9 +682,9 @@ pub(crate) fn correction(
             }
         }
     }
-    let scale = 1. / cell.volume;
+    let scale = R::ONE / R::constant(cell.volume);
     for v in &mut values {
-        *v *= scale;
+        *v = v.scale(scale);
     }
     Ok(Integrals {
         first: n1,

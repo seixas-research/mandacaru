@@ -44,11 +44,13 @@ def test_a_run_without_the_correction_writes_no_hubbard_lines(tmp_path):
 def test_an_aufbau_inverted_scf_writes_not_aufbau_in_scf_summary(tmp_path):
     """Pin the ``occupation: not aufbau`` label in ``[SCF SUMMARY]``."""
     log = tmp_path / "not_aufbau.log"
-    atoms = Atoms("O2", positions=[[0, 0, 0], [0.02, 0, 1.21]], cell=[6.0, 6.0, 7.0])
+    # A spin-restricted O atom (four p electrons in a three-fold shell at width 1e-6): the
+    # molecule it replaced needed 27 iterations and 85 s on the loaded box (measured 2026-12-22).
+    atoms = Atoms("O", positions=[[0, 0, 0]], cell=[5.0, 5.0, 6.0])
     atoms.center()
     atoms.calc = Mandacaru(
-        method="dft", xc="lda", grid_spacing=0.5, trace=False, txt=str(log),
-        basis={"name": "PAW-LCAO", "size": "SZ"},
+        method="dft", xc="lda", grid_spacing=0.6, trace=False, txt=str(log),
+        basis={"name": "PAW-LCAO", "size": "SZ", "energy_shift": 0.1, "semicore_zetas": 1},
         smearing={"method": "fermi-dirac", "width": 1e-6},
     )
     atoms.get_potential_energy()

@@ -113,7 +113,7 @@ impl Setup {
                 if is_ghost[atom] {
                     LocalPotential::zero(ctx)
                 } else {
-                    LocalPotential::from_dataset(ctx, &records[k])
+                    LocalPotential::from_dataset_in::<R>(ctx, &records[k])
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -250,9 +250,9 @@ impl Setup {
             .collect()
     }
 
-    pub(super) fn inputs<'a>(
+    pub(super) fn inputs<'a, R: PeriodicReal>(
         &'a self,
-        c: &'a Crystal,
+        c: &'a Crystal<R>,
         cores: &'a [Option<Core<'a>>],
     ) -> Inputs<'a> {
         Inputs {
@@ -274,17 +274,17 @@ impl Setup {
         }
     }
 
-    pub(super) fn layout(&self, c: &Crystal) -> Layout {
+    pub(super) fn layout<R: PeriodicReal>(&self, c: &Crystal<R>) -> Layout {
         Layout {
             atoms: self.atoms.len(),
             m: c.m,
             p: c.p,
             spins: c.spins,
             degeneracy: c.degeneracy(),
-            weights: c.points.iter().map(|p| p.weight).collect(),
+            weights: c.points.iter().map(|p| p.weight.report()).collect(),
             row_owner: self.owner.clone(),
             projector_owner: self.projectors.iter().map(|p| p.atom).collect(),
-            reference: c.reference,
+            reference: c.reference.report(),
             request: scf::request(c),
         }
     }
@@ -299,9 +299,9 @@ impl Setup {
 
     /// The spin-orbit union projectors of every atom (the dataset's dual tables) and the radial
     /// couplings per `(atom, l)`; empty for a scalar crystal.
-    pub(super) fn spin_orbit(
+    pub(super) fn spin_orbit<R: PeriodicReal>(
         &self,
-        c: &Crystal,
+        c: &Crystal<R>,
     ) -> Result<(
         Vec<Projector>,
         BTreeMap<(usize, usize), mandacaru_models::spin_orbit::Coupling>,

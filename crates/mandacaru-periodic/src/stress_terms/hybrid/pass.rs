@@ -290,16 +290,20 @@ where
             add(&mut out, &share);
         }
     }
-    // The terms are presented in float64: each number is formed in the crystal's scalar.
-    let report = |values: &[R]| values.iter().map(|v| v.report()).collect::<Vec<f64>>();
+    // Each tensor is assembled in the crystal's scalar and carried as exact `f64` numbers.
+    let report = |values: &[R]| {
+        directions
+            .assemble_in(values)
+            .map(|row| row.map(|x| x.report()))
+    };
     Ok(Terms {
         energy: out.energy.report(),
-        jacobian: directions.assemble(&report(&out.jacobian)),
-        kernel: directions.assemble(&report(&out.kernel)),
-        shape_volume: directions.assemble(&report(&out.shape_volume)),
-        shape_form: directions.assemble(&report(&out.shape_form)),
-        bra: directions.assemble(&report(&out.bra)),
-        ket: directions.assemble(&report(&out.ket)),
+        jacobian: report(&out.jacobian),
+        kernel: report(&out.kernel),
+        shape_volume: report(&out.shape_volume),
+        shape_form: report(&out.shape_form),
+        bra: report(&out.bra),
+        ket: report(&out.ket),
         ..Terms::default()
     })
 }

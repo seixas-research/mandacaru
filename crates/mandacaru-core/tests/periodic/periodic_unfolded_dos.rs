@@ -20,7 +20,7 @@
 //!   `a_hybrid_crystal_has_no_irreducible_zone` does the same for a hybrid.
 //!
 //! The gate is 1e-12 of the peak of the density (states per eV per cell), printed with the
-//! absolute miss; silicon's own gate is 1e-8 of the peak (`SILICON_GATE`), the floor of its
+//! absolute miss; silicon's own gate is 5e-8 of the peak (`SILICON_GATE`), the floor of its
 //! independent diagonalizations. The low-symmetry cell is also checked against the route the door
 //! took before (every point diagonalized, per-orbital projections). Needs `MANDACARU_PAW_PATH`. Run one test: `cargo test --profile release-test -p
 //! mandacaru-core --test periodic periodic_unfolded_dos::<name> -- --exact --nocapture`.
@@ -40,10 +40,12 @@ use mandacaru_periodic::{
 use nalgebra::{Matrix3, Vector3};
 
 const GATE: f64 = 1e-12;
-/// Silicon's own gate (of the peak): about ten times the miss measured with this SCF, 1.3e-9.
+/// Silicon's own gate (of the peak): twice the miss measured on the Linux toolchain (9.4e-8
+/// absolute, 2.4e-8 of the peak; the committed HEAD gives the same value there, a platform
+/// floor of the independent diagonalizations; it was 1.3e-9 of the peak on the Mac, gate 1e-8).
 /// The cause is the eigenvalue spread of independent diagonalizations along a star, printed by the
 /// test; a wrong star or atom map would miss by 1e-3.
-const SILICON_GATE: f64 = 1e-8;
+const SILICON_GATE: f64 = 5e-8;
 const MESH: [usize; 3] = [4, 4, 4];
 
 /// An SCF loose enough to be quick: the eigenvalue identity does not depend on convergence.

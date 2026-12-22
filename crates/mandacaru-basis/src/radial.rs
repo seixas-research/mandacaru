@@ -101,6 +101,50 @@ impl Table {
     pub fn radius(&self) -> f64 {
         self.end
     }
+    /// [`Self::value_slope`] in the scalar `R`: the step, the radius and every table entry the
+    /// formula reads are rounded once to `R`, and the arithmetic is `R`'s. For `R = f64` it is
+    /// `value_slope`, bit for bit.
+    /// The second derivative of the interpolant at `r`, in the scalar `R`.
+    pub fn curvature_in<R: mandacaru_math::Real>(&self, r: R) -> R {
+        if r >= R::constant(self.radius()) || !r.is_finite_value() || r < R::ZERO {
+            return R::ZERO;
+        }
+        let step = R::constant(self.step);
+        let n = self.values.as_slice().len();
+        let i = ((r / step).floor().report() as usize).min(n - 2);
+        let h = if i == n - 2 {
+            R::constant(self.end) - R::constant(i as f64) * step
+        } else {
+            step
+        };
+        let b = (r - R::constant(i as f64) * step) / h;
+        let m = self.second.as_slice();
+        (R::ONE - b) * R::constant(m[i]) + b * R::constant(m[i + 1])
+    }
+    pub fn value_slope_in<R: mandacaru_math::Real>(&self, r: R) -> (R, R) {
+        if r >= R::constant(self.radius()) || !r.is_finite_value() || r < R::ZERO {
+            return (R::ZERO, R::ZERO);
+        }
+        let step = R::constant(self.step);
+        let n = self.values.as_slice().len();
+        let i = ((r / step).floor().report() as usize).min(n - 2);
+        let h = if i == n - 2 {
+            R::constant(self.end) - R::constant(i as f64) * step
+        } else {
+            step
+        };
+        let b = (r - R::constant(i as f64) * step) / h;
+        let a = R::ONE - b;
+        let (y, m) = (self.values.as_slice(), self.second.as_slice());
+        let (yi, yj) = (R::constant(y[i]), R::constant(y[i + 1]));
+        let (mi, mj) = (R::constant(m[i]), R::constant(m[i + 1]));
+        let (three, six) = (R::constant(3.), R::constant(6.));
+        (
+            a * yi + b * yj + ((a * a * a - a) * mi + (b * b * b - b) * mj) * h * h / six,
+            (yj - yi) / h
+                + ((-three * a * a + R::ONE) * mi + (three * b * b - R::ONE) * mj) * h / six,
+        )
+    }
     pub fn value_slope(&self, r: f64) -> (f64, f64) {
         if r >= self.radius() || !r.is_finite() || r < 0. {
             return (0., 0.);

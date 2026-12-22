@@ -45,7 +45,7 @@ fn a_step_that_does_not_converge_is_retried_with_the_next_and_a_converged_one_is
     );
     let fast = neon(&ctx, 0.4, cap);
     assert!(fast.converged, "the retry step must converge in the cap");
-    let retried = solve_with_retries(0.005, &[0.001, 0.4], &solve).unwrap();
+    let retried = solve_with_retries(0.005, &[0.001, 0.4], solve).unwrap();
     assert!(retried.converged);
     assert_eq!(
         calls.get(),
@@ -56,14 +56,14 @@ fn a_step_that_does_not_converge_is_retried_with_the_next_and_a_converged_one_is
 
     // A first step that converges is returned as it was, with no retry.
     calls.set(0);
-    let kept = solve_with_retries(0.4, &[0.1], &solve).unwrap();
+    let kept = solve_with_retries(0.4, &[0.1], solve).unwrap();
     assert_eq!(calls.get(), 1);
     assert_eq!(kept.energy, fast.energy);
 
     // When none converges the first atom comes back, unconverged, so the caller refuses it (a
     // cap of three iterations settles no step).
     let starved = |mixing: f64| Ok(neon(&ctx, mixing, 3));
-    let none = solve_with_retries(0.005, &[0.002, 0.4], &starved).unwrap();
+    let none = solve_with_retries(0.005, &[0.002, 0.4], starved).unwrap();
     assert!(!none.converged);
     assert_eq!(none.energy, neon(&ctx, 0.005, 3).energy);
 }

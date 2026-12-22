@@ -10,13 +10,14 @@ pub(crate) struct PyGeometry {
 #[pymethods]
 impl PyGeometry {
     #[new]
-    #[pyo3(signature = (numbers, positions, cell, pbc=[false;3], units="angstrom"))]
+    #[pyo3(signature = (numbers, positions, cell, pbc=[false;3], units="angstrom", ghosts=Vec::new()))]
     fn new(
         numbers: Vec<u8>,
         positions: PyReadonlyArray2<'_, f64>,
         cell: PyReadonlyArray2<'_, f64>,
         pbc: [bool; 3],
         units: &str,
+        ghosts: Vec<usize>,
     ) -> PyResult<Self> {
         layout(&positions)?;
         layout(&cell)?;
@@ -31,6 +32,12 @@ impl PyGeometry {
             .map(|r| [r[0], r[1], r[2]])
             .collect();
         let c = cell.as_slice()?;
+        let mut flags = vec![false; numbers.len()];
+        for &atom in &ghosts {
+            *flags.get_mut(atom).ok_or_else(|| {
+                PyValueError::new_err(format!("ghost atom {atom} is not an atom of the geometry"))
+            })? = true;
+        }
         Ok(Self {
             inner: Geometry::new(
                 numbers,
@@ -39,8 +46,16 @@ impl PyGeometry {
                 pbc,
                 LengthUnit::parse(units).map_err(error)?,
             )
+            .and_then(|g| g.with_ghosts(flags))
             .map_err(error)?,
         })
+    }
+    /// The indices of the ghost atoms.
+    #[getter]
+    fn ghosts(&self) -> Vec<usize> {
+        (0..self.inner.numbers().len())
+            .filter(|&a| self.inner.is_ghost(a))
+            .collect()
     }
     #[getter]
     fn numbers(&self) -> Vec<u16> {
@@ -536,6 +551,25 @@ pub fn grid_step_max_norm(step: PyReadonlyArray2<'_, f64>) -> PyResult<f64> {
     Ok(grid::step_max_norm(&s))
 }
 
+/// The coarsest grid step (Bohr) of a periodic grid of `shape` nodes over the lattice vectors held
+/// as the columns of the row-major 3 x 3 `lattice`.
+#[pyfunction]
+pub fn crystal_grid_spacing(
+    lattice: PyReadonlyArray2<'_, f64>,
+    shape: [usize; 3],
+) -> PyResult<f64> {
+    layout(&lattice)?;
+    let l: [f64; 9] = lattice
+        .as_slice()?
+        .try_into()
+        .map_err(|_| PyValueError::new_err("lattice must have shape (3,3)"))?;
+    if shape.contains(&0) {
+        return Err(PyValueError::new_err("the grid shape must be positive"));
+    }
+    let step: [f64; 9] = std::array::from_fn(|i| l[i] / shape[i % 3] as f64);
+    Ok(grid::step_max_norm(&step))
+}
+
 fn rows(cell: &PyReadonlyArray2<'_, f64>) -> PyResult<[[f64; 3]; 3]> {
     layout(cell)?;
     if cell.shape() != [3, 3] {
@@ -606,5 +640,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fractional_coordinates, m)?)?;
     m.add_function(wrap_pyfunction!(repeat_cell, m)?)?;
     m.add_function(wrap_pyfunction!(grid_step_max_norm, m)?)?;
+    m.add_function(wrap_pyfunction!(crystal_grid_spacing, m)?)?;
     Ok(())
 }

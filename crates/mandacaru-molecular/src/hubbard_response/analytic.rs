@@ -41,7 +41,7 @@ use crate::integrals::MolecularIntegrals;
 use crate::invalid;
 use crate::real::{ordered_sum, MolecularReal};
 use crate::scf::MeanField;
-use mandacaru_math::{raised_tolerance, Result};
+use mandacaru_math::{gemm::running_sum, raised_tolerance, Result};
 use mandacaru_models::hubbard_response::Probe;
 use mandacaru_models::realtime::Kernel;
 use mandacaru_models::spin::SpinRep;
@@ -65,43 +65,51 @@ const ITERATIONS: usize = 400;
 
 /// A probe whose shell occupations are linear in the shift: `N0 + chi alpha` with the frozen
 /// `chi0` or the self-consistent `chi`.
-pub(super) struct Linearized {
+pub(super) struct Linearized<R: MolecularReal> {
     shells: usize,
     channels: usize,
-    occupations: Vec<f64>,
-    chi0: DMatrix<f64>,
-    chi: DMatrix<f64>,
+    occupations: Vec<R>,
+    chi0: DMatrix<R>,
+    chi: DMatrix<R>,
 }
 
-impl Linearized {
-    fn occupations_under(&self, chi: &DMatrix<f64>, shifts: &[f64]) -> Result<Vec<f64>> {
+impl<R: MolecularReal> Linearized<R> {
+    fn occupations_under(&self, chi: &DMatrix<R>, shifts: &[R]) -> Result<Vec<R>> {
         if shifts.len() != self.occupations.len() {
             return Err(invalid(
                 "a shift is needed for every shell and spin channel",
             ));
         }
+        // The kernel reads only the difference of the `+alpha` and `-alpha` occupations, in which
+        // the constant `N0` cancels. A float32 sum `N0 + chi alpha` rounds `chi alpha` (1e-3 of
+        // `N0`) to 6e-4 of itself before the difference is taken, so a float32 probe reports the
+        // shift-dependent part alone; float64 keeps the occupations as it always did.
+        let constant =
+            <R as mandacaru_math::Real>::PRECISION == mandacaru_math::storage::Precision::Float64;
         Ok((0..shifts.len())
             .map(|k| {
-                self.occupations[k]
-                    + (0..shifts.len())
-                        .map(|l| chi[(k, l)] * shifts[l])
-                        .sum::<f64>()
+                let moved = running_sum((0..shifts.len()).map(|l| chi[(k, l)] * shifts[l]));
+                if constant {
+                    self.occupations[k] + moved
+                } else {
+                    moved
+                }
             })
             .collect())
     }
 }
 
-impl Probe for Linearized {
+impl<R: MolecularReal> Probe<R> for Linearized<R> {
     fn shells(&self) -> usize {
         self.shells
     }
     fn channels(&self) -> usize {
         self.channels
     }
-    fn frozen(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn frozen(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         self.occupations_under(&self.chi0, shifts)
     }
-    fn scf(&mut self, shifts: &[f64]) -> Result<Vec<f64>> {
+    fn scf(&mut self, shifts: &[R]) -> Result<Vec<R>> {
         self.occupations_under(&self.chi, shifts)
     }
 }
@@ -121,6 +129,9 @@ pub(super) fn refusal<R: MolecularReal>(
     }
     if integrals.has_spin_orbit() {
         return Some("a spin-orbit reference has no analytic response");
+    }
+    if integrals.atomic_hubbard.is_some() {
+        return Some("an all-electron +U shell has no analytic response kernel yet");
     }
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Some("a periodic supercell has no analytic response");
@@ -264,11 +275,9 @@ fn shift_columns<R: MolecularReal>(
 pub(super) fn linearize<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     ground_state: &MeanField<R>,
-) -> Result<Linearized> {
+) -> Result<Linearized<R>> {
     let hub = integrals
-        .corrections
-        .as_ref()
-        .and_then(|c| c.hubbard.as_ref())
+        .hubbard()
         .ok_or_else(|| invalid("the analytic Hubbard response needs hubbard_u shells"))?;
     let m = integrals.m();
     let (_, channels, degeneracy, axes) = response_layout(hub, ground_state, m);
@@ -311,7 +320,6 @@ pub(super) fn linearize<R: MolecularReal>(
     let frozen = DMatrix::from_fn(count, count, |i, j| {
         -two * g * ordered_sum((0..size).map(|k| rhs[(k, i)] * rhs[(k, j)] / delta[k]))
     });
-    let report = |matrix: &DMatrix<R>| matrix.map(|value| value.report());
     Ok(Linearized {
         shells,
         channels,
@@ -324,8 +332,8 @@ pub(super) fn linearize<R: MolecularReal>(
             degeneracy,
             &axes,
         ),
-        chi0: report(&frozen),
-        chi: report(&response),
+        chi0: frozen,
+        chi: response,
     })
 }
 

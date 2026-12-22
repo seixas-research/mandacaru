@@ -94,14 +94,14 @@ def hao_forces(calculation, geometry, result):
     (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair: net force 0.016 eV/A,
     components changing with the step, nonzero forces across a mirror plane).
     """
+    if (calculation._basis_spec or {}).get("name") == "NAO-AE": from .nao_ae_forces import quantum_forces; return quantum_forces(calculation, geometry, result)
     result._reference.require_unsplit(result.hamiltonian, "the crystal force of a quantum method")
-    active = calculation._active_spec
     raw = _native.periodic_quantum_finite_difference_forces(
         calculation.context, geometry.native(), [float(m) for m in geometry.magnetic_moments],
         _native.Session.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]),
         method=calculation.method, **hao_supercell_options(calculation), charge=calculation._charge,
         n_electrons=calculation._n_electrons, crystal_orbitals=calculation._crystal_orbitals,
-        active_space=None if active is None else json.dumps(active),
+        active_space=None if calculation._active_spec is None else json.dumps(calculation._active_spec),
         representation=calculation._two_body_representation, truncation=calculation._two_body_truncation_ha,
         scf_options=calculation._scf_options, problem_options=calculation._quantum_problem_kwargs(),
         hva=calculation._hva, solve_options=calculation._quantum_solve_options())
@@ -131,11 +131,9 @@ def check_derivatives(calculation, properties):
     per cell in the second difference of E under a 1 percent uniaxial strain, H2 chain at
     grid_spacing 0.2 and 0.25).
     """
+    if (calculation._basis_spec or {}).get("name") == "NAO-AE": from .nao_ae_forces import check; return check(calculation, properties)
     if "stress" in properties and calculation._basis_spec is not None:
-        raise NotImplementedError(
-            "no stress for a quantum method on a crystal: a strain changes the set of plane "
-            "waves inside the band limit of the supercell orbitals, so a finite difference of "
-            "the energy jumps; use method='dft' or a PAW-LCAO basis for stress")
+        raise NotImplementedError("no stress for a quantum method on a crystal: a strain changes the set of plane waves inside the band limit of the supercell orbitals, so a finite difference of the energy jumps; use method='dft' or a PAW-LCAO basis for stress")
     if "forces" in properties and calculation._basis_spec is not None:
         if calculation._execute_circuits:
             raise NotImplementedError(

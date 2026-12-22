@@ -20,7 +20,7 @@ use crate::{
 use mandacaru_math::{Buffer, Context, Result};
 use mandacaru_paw::{multipole::angular_grid, multipole::directions};
 use nalgebra::{DMatrix, Matrix3, Vector3};
-use num_complex::Complex64;
+use num_complex::{Complex, Complex64};
 use std::collections::{HashMap, HashSet};
 
 /// How far `R e` may miss `e` for an operation to belong to the little group of a field along
@@ -336,11 +336,22 @@ impl Symmetry {
     /// multipoles `q[(atom, L, M)]` to their symmetrized values, row `a` of the
     /// returned `(n_ch, n_ch)` matrix. `channels` is sorted; the identity when trivial.
     pub fn qsym(&self, ctx: &Context, channels: &[Channel]) -> Result<Buffer<Complex64>> {
+        self.qsym_in::<f64>(ctx, channels)
+    }
+
+    /// [`Self::qsym`] in the scalar `R`: the rotation tables of the harmonics are the group's
+    /// (formed once from its geometry, each entry rounded once) and the weight `1 / n_ops` is
+    /// rounded once; the products and the sum over the operations are `R`'s.
+    pub fn qsym_in<R: mandacaru_math::Real>(
+        &self,
+        ctx: &Context,
+        channels: &[Channel],
+    ) -> Result<Buffer<Complex<R>>> {
         let count = channels.len();
         if channels.windows(2).any(|w| w[0] >= w[1]) {
             return Err(invalid("channels must be sorted and distinct"));
         }
-        let mut out = ctx.allocate::<Complex64>(
+        let mut out = ctx.allocate::<Complex<R>>(
             count
                 .checked_mul(count)
                 .ok_or(mandacaru_math::Error::Overflow)?,
@@ -348,7 +359,7 @@ impl Symmetry {
         let rows = out.as_mut_slice();
         if self.is_trivial() {
             for a in 0..count {
-                rows[a * count + a] = Complex64::new(1., 0.);
+                rows[a * count + a] = Complex::new(R::ONE, R::ZERO);
             }
             return Ok(out);
         }
@@ -363,7 +374,7 @@ impl Symmetry {
                 .entry((atom, l))
                 .or_insert_with(|| vec![None; 2 * l + 1])[(m + l as i32) as usize] = Some(i);
         }
-        let weight = 1. / self.len() as f64;
+        let weight = R::constant(1. / self.len() as f64);
         let mut image = vec![0; self.ops().representative_maps.first().map_or(0, Vec::len)];
         for k in 0..self.len() {
             self.atom_map(k, &mut image);
@@ -374,7 +385,9 @@ impl Symmetry {
                 let table = self.harmonic(k, l);
                 for (other, slot) in source.iter().enumerate() {
                     if let Some(j) = slot {
-                        rows[a * count + j] += table[((m + l as i32) as usize, other)] * weight;
+                        let entry = table[((m + l as i32) as usize, other)];
+                        rows[a * count + j] +=
+                            Complex::new(R::constant(entry.re), R::constant(entry.im)) * weight;
                     }
                 }
             }

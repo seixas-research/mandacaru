@@ -501,12 +501,7 @@ where
                             _ => None,
                         };
                         let weights = vec![1. / fractional.len() as f64; fractional.len()];
-                        let points = self
-                            .setup
-                            .matrices_at(ctx, &fractional, &weights)?
-                            .into_iter()
-                            .map(|point| point.in_scalar::<R>())
-                            .collect::<Vec<_>>();
+                        let points = self.setup.matrices_at::<R>(ctx, &fractional, &weights)?;
                         if points.len() != fractional.len() {
                             return Err(invalid(
                                 "the setup made the wrong number of mesh k-points",
@@ -594,31 +589,4 @@ pub fn check_isolated<R: PeriodicReal>(
         }
     }
     Ok(())
-}
-
-/// Whether a crystal of this precision is read in float32 (its states are narrowed once to `f32`
-/// for the Bloch-state quantities), else in float64.
-pub fn reads_in_float32(crystal: &Crystal) -> bool {
-    crystal.precision == mandacaru_math::storage::Precision::Float32
-}
-
-/// Runs `$body` with `$sampler` the [`Sampler`] of the crystal in the scalar of its precision: a
-/// float32 crystal and its result are narrowed once (exactly: they hold float32 values) and read
-/// in float32, any other in float64. `$body` is compiled for both scalars, so it names no
-/// precision; it may use `?` (the macro is used inside a function returning
-/// `mandacaru_math::Result`).
-#[macro_export]
-macro_rules! with_sampler {
-    ($crystal:expr, $state:expr, $setup:expr, |$sampler:ident| $body:expr) => {{
-        let (crystal, state, setup) = ($crystal, $state, $setup);
-        if $crate::bloch_mesh::reads_in_float32(crystal) {
-            let narrow = crystal.converted::<f32>()?;
-            let narrow_state = state.converted::<f32>(&crystal.context)?;
-            let $sampler = $crate::bloch_mesh::Sampler::new(&narrow, &narrow_state, setup)?;
-            $body
-        } else {
-            let $sampler = $crate::bloch_mesh::Sampler::new(crystal, state, setup)?;
-            $body
-        }
-    }};
 }

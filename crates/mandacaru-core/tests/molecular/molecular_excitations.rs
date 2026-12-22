@@ -45,16 +45,7 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(
-        ctx,
-        geometry,
-        grid,
-        r#"{"name":"HAO"}"#,
-        "spectral",
-        None,
-        Default::default(),
-    )
-    .unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
 }
 /// H2 on the synthetic PAW species with the radial shells `shells` (`[0]` is two-level).
 fn paw_hydrogen(ctx: &Context, shells: &[usize]) -> MolecularIntegrals {
@@ -2008,7 +1999,6 @@ fn irrep_blocked_unrestricted_roots_equal_the_unblocked_roots() {
 
 #[test]
 fn float32_linear_response_matches_float64() {
-    use mandacaru_math::storage::Precision;
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let geometry = Geometry::new(
         vec![1, 1],
@@ -2021,15 +2011,18 @@ fn float32_linear_response_matches_float64() {
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
 
-    let run = |prec: Precision| {
-        let integrals = MolecularIntegrals::new(
-            &ctx,
+    fn run<R: mandacaru_molecular::real::MolecularReal>(
+        ctx: &Context,
+        geometry: &Geometry,
+        grid: &SpatialGrid,
+    ) -> Excitations<R> {
+        let integrals = MolecularIntegrals::<R>::new_in(
+            ctx,
             geometry.clone(),
             grid.clone(),
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            prec,
         )
         .unwrap();
         let state = integrals
@@ -2050,14 +2043,14 @@ fn float32_linear_response_matches_float64() {
             },
         )
         .unwrap()
-    };
+    }
 
-    let e64 = run(Precision::Float64);
-    let e32 = run(Precision::Float32);
+    let e64 = run::<f64>(&ctx, &geometry, &grid);
+    let e32 = run::<f32>(&ctx, &geometry, &grid);
     assert_eq!(e64.energies.len(), e32.energies.len());
     for (a, b) in e64.energies.iter().zip(&e32.energies) {
         assert!(
-            (a - b).abs() < 1e-4,
+            (a - f64::from(*b)).abs() < 1e-4,
             "float32 excitation {b} vs float64 {a}"
         );
     }

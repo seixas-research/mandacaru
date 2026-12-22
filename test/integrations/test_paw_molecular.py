@@ -172,3 +172,26 @@ def test_spin_orbit_variational_force_refuses_what_it_does_not_cover():
     atoms.calc = Mandacaru(method="subspace-vqe", basis=basis_fr, grid_spacing=0.45, trace=False)
     with pytest.raises(NotImplementedError, match="spinor"):
         atoms.get_forces()
+
+
+def test_spin_orbit_dft_molecule_energy_and_force_in_both_precisions():
+    """``method="dft"`` on a spin-orbit dataset (HBr on ``pbe-fr``) is a spinor Kohn-Sham run with
+    analytic forces: a compressed bond is repelled along the bond, equal and opposite, and float32
+    follows float64 (the energy to 1e-4 relative, the bond force to 5e-2 eV/Angstrom)."""
+    basis_fr = {"name": "PAW-LCAO", "size": "SZ", "paw_dataset": "pbe-fr"}
+    results = {}
+    for precision in ("float64", "float32"):
+        atoms = _spin_orbit_hbr(-0.35)
+        atoms.calc = Mandacaru(method="dft", xc="pbe", basis=basis_fr, grid_spacing=0.45,
+                               trace=False, precision=precision)
+        energy = atoms.get_potential_energy()
+        forces = atoms.get_forces()
+        assert atoms.calc.result.force_details["scheme"] == "analytic"
+        assert np.isfinite(energy) and np.all(np.isfinite(forces))
+        along_bond = _bond(atoms) @ (forces[1] - forces[0]) / 2
+        assert along_bond > 0.5, along_bond
+        assert np.abs(forces.sum(axis=0)).max() < 1e-3
+        results[precision] = (energy, along_bond)
+    (e64, f64), (e32, f32) = results["float64"], results["float32"]
+    assert abs(e32 - e64) < 1e-4 * abs(e64)
+    assert abs(f32 - f64) < 5e-2

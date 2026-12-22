@@ -4,16 +4,17 @@
 //! Needs `MANDACARU_PAW_PATH` for the water.
 use crate::paw_molecular_support;
 
-use mandacaru_math::{storage::Precision, Context, Geometry, LengthUnit, SpatialGrid};
-use mandacaru_molecular::{paw::Arrays, MolecularIntegrals, ScfOptions};
-use paw_molecular_support::{analytic_shells, dataset, molecule_with_precision};
+use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
+use mandacaru_molecular::{paw::Arrays, real::MolecularReal, MolecularIntegrals, ScfOptions};
+use paw_molecular_support::{analytic_shells, dataset, molecule_float32, molecule_with};
+use serde_json::Value;
 use std::time::Instant;
 
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
 
-/// Water on the shipped `lda-sr` set with both O-H bonds `length` long (Bohr), the H-O-H angle
-/// 104.5 degrees (O, then the two H).
-fn water(ctx: &Context, length: f64, precision: Precision) -> MolecularIntegrals {
+/// The input of water on the shipped `lda-sr` set with both O-H bonds `length` long (Bohr), the
+/// H-O-H angle 104.5 degrees (O, then the two H): positions and the species.
+fn water_input(ctx: &Context, length: f64) -> ([[f64; 3]; 3], (Vec<Value>, Vec<usize>, Arrays)) {
     let (sin, cos) = (52.25f64.to_radians().sin(), 52.25f64.to_radians().cos());
     let positions = [
         [0., 0., 0.],
@@ -26,24 +27,44 @@ fn water(ctx: &Context, length: f64, precision: Precision) -> MolecularIntegrals
         let data = dataset::read(ctx, "lda-sr", element);
         species.push(dataset::species(ctx, &mut arrays, &data));
     }
-    molecule_with_precision(
+    (positions, (species, vec![0, 1, 1], arrays))
+}
+
+fn water_float64(ctx: &Context, length: f64) -> MolecularIntegrals {
+    let (positions, parts) = water_input(ctx, length);
+    molecule_with(
         ctx,
         &[8, 1, 1],
         &positions,
         12.,
         0.5,
-        (species, vec![0, 1, 1], arrays),
+        parts,
         "raw",
         &analytic_shells(&[0, 1, 2]),
         &[],
-        precision,
     )
 }
 
-/// The Kohn-Sham total energy (Ha) and the analytic forces (eV/Angstrom) of water at the
-/// O-H distance `length` (Bohr), and the seconds the SCF and the forces took.
-fn solve_water(ctx: &Context, length: f64, precision: Precision) -> (f64, Vec<f64>, f64) {
-    let integrals = water(ctx, length, precision);
+fn water_float32(ctx: &Context, length: f64) -> MolecularIntegrals<f32> {
+    let (positions, parts) = water_input(ctx, length);
+    molecule_float32(
+        ctx,
+        &[8, 1, 1],
+        &positions,
+        12.,
+        0.5,
+        parts,
+        "raw",
+        &analytic_shells(&[0, 1, 2]),
+    )
+}
+
+/// The Kohn-Sham total energy (Ha) and the analytic forces (eV/Angstrom) of water, and the
+/// seconds the SCF and the forces took.
+fn solve_water<R: MolecularReal>(
+    ctx: &Context,
+    integrals: MolecularIntegrals<R>,
+) -> (f64, Vec<f64>, f64) {
     let particles = dataset::neutral(ctx, "lda-sr", &["O", "H", "H"], [4, 4]);
     let options = ScfOptions {
         tolerance: 1e-6,
@@ -56,7 +77,8 @@ fn solve_water(ctx: &Context, length: f64, precision: Precision) -> (f64, Vec<f6
         .unwrap();
     assert!(
         state.converged,
-        "{precision:?}: {} iterations",
+        "{}: {} iterations",
+        std::any::type_name::<R>(),
         state.iterations.len()
     );
     let gradient = integrals.gradient(&state).unwrap();
@@ -65,17 +87,21 @@ fn solve_water(ctx: &Context, length: f64, precision: Precision) -> (f64, Vec<f6
         .total
         .as_slice()
         .iter()
-        .map(|g| -g * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM)
+        .map(|g| -g.report() * HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM)
         .collect();
-    (state.free_energy() + integrals.nuclear, forces, seconds)
+    (
+        (state.free_energy() + integrals.nuclear).report(),
+        forces,
+        seconds,
+    )
 }
 
 #[test]
 fn a_float32_water_has_the_float64_energy_and_forces_to_float32_accuracy() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let (e64, f64_forces, t64) = solve_water(&ctx, 1.81, Precision::Float64);
-        let (e32, f32_forces, t32) = solve_water(&ctx, 1.81, Precision::Float32);
+        let (e64, f64_forces, t64) = solve_water(&ctx, water_float64(&ctx, 1.81));
+        let (e32, f32_forces, t32) = solve_water(&ctx, water_float32(&ctx, 1.81));
         let de = (e32 - e64).abs();
         let df = f64_forces
             .iter()
@@ -100,8 +126,8 @@ fn a_compressed_bond_is_still_repelled_at_float32() {
         // first hydrogen has a positive component along the bond (away from the oxygen), and
         // the float64 force is the same to float32 accuracy.
         let length = 0.74 / 0.529177210903;
-        let (_, forces64, _) = solve_water(&ctx, length, Precision::Float64);
-        let (_, forces32, _) = solve_water(&ctx, length, Precision::Float32);
+        let (_, forces64, _) = solve_water(&ctx, water_float64(&ctx, length));
+        let (_, forces32, _) = solve_water(&ctx, water_float32(&ctx, length));
         let (sin, cos) = (52.25f64.to_radians().sin(), 52.25f64.to_radians().cos());
         let along = |forces: &[f64]| forces[3] * sin + forces[5] * cos;
         println!(
@@ -143,27 +169,26 @@ fn a_float32_benzene_runs_end_to_end_and_reports_its_energy_difference() {
     let geometry = benzene();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
-    let run = |precision: Precision| {
+    fn run<R: MolecularReal>(geometry: &Geometry, grid: &SpatialGrid) -> (f64, f64, usize) {
         let ctx = Context::new(Some(4), 2 << 30).unwrap();
         let start = Instant::now();
-        let integrals = MolecularIntegrals::new(
+        let integrals = MolecularIntegrals::<R>::new_in(
             &ctx,
             geometry.clone(),
             grid.clone(),
             r#"{"name":"HAO"}"#,
             "spectral",
             None,
-            precision,
         )
         .unwrap();
         let state = integrals
             .mean_field("rhf", [21, 21], &ScfOptions::default())
             .unwrap();
-        let energy = state.electronic_energy + integrals.nuclear;
+        let energy = (state.electronic_energy + integrals.nuclear).report();
         (energy, start.elapsed().as_secs_f64(), ctx.memory_peak())
-    };
-    let (e64, t64, peak64) = run(Precision::Float64);
-    let (e32, t32, peak32) = run(Precision::Float32);
+    }
+    let (e64, t64, peak64) = run::<f64>(&geometry, &grid);
+    let (e32, t32, peak32) = run::<f32>(&geometry, &grid);
     println!(
         "benzene HAO RHF: dE {:.3e} Ha, {t64:.2} s float64 (peak {} MB), {t32:.2} s float32 \
          (peak {} MB)",

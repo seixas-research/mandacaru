@@ -14,7 +14,9 @@ fn two_ranks_of_a_float32_crystal_end_with_the_bits_of_one_process() {
         input.precision = "float32".into();
     };
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let whole = setup_with(&ctx, "lda-sr", float32).build(&ctx).unwrap();
+    let whole = setup_with(&ctx, "lda-sr", float32)
+        .build_in::<f32>(&ctx)
+        .unwrap();
     let reference = whole.solve(&options()).unwrap();
     assert!(
         reference.converged,
@@ -25,7 +27,8 @@ fn two_ranks_of_a_float32_crystal_end_with_the_bits_of_one_process() {
     let runs = group(2)
         .run(|rank| {
             let ranks = Ranks::on(rank);
-            let crystal = setup_with(rank.context(), "lda-sr", float32).build_on(ranks)?;
+            let crystal =
+                setup_with(rank.context(), "lda-sr", float32).build_on_in::<f32>(ranks)?;
             let state = crystal.solve_on(ranks, &options())?;
             Ok((state.converged(), shared_items(&state)))
         })

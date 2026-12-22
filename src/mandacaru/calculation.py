@@ -19,7 +19,8 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 
 from . import _native, hubbard, spinor_pool
-from .integrations import plane_wave_analysis, plane_waves
+from .integrations import filter_cap, nao_ae_crystal, plane_wave_analysis, plane_waves, transfer as xfer
+from .integrations.attached_atoms import WeakAttachedAtoms
 from .integrations.embedding import EmbeddingMixin
 from .integrations.ase_properties import ASEProperties
 from .resources import CalculationResources, parse_parallelization
@@ -100,12 +101,11 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     def _init_controls(self, opts):
         from .backends.providers import normalize_provider
-        from .integrations.transfer import configure as configure_transfer
 
         self._execute_circuits = self._session.execution(opts, normalize_provider)
         self._precision, self._device, self._shots, self._profile = opts["precision"], opts["device"], opts["shots"], opts["profile"]
         self._quenching, self._tetris, self._prune = opts["quenching"], opts["tetris"], opts["prune"]
-        configure_transfer(
+        xfer.configure(
             self, transfer=opts["transfer"], transfer_threshold=opts["transfer_threshold"],
             transfer_steps=opts["transfer_steps"], update_between_geometries=opts["update_between_geometries"], resume=opts["resume"],
             transfer_from=opts["transfer_from"],
@@ -481,7 +481,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
             return build(self, geometry)
         return self.context.molecular_integrals(
-            geometry.native(), basis_spec=json.dumps(self._basis_spec),
+            geometry.native(), basis_spec=json.dumps(self._basis_spec if self._hubbard_u is None else {**self._basis_spec, "hubbard": self._hubbard_u}),
             spacing_bohr=to_bohr(float(self._grid_spacing)), grid=self._grid(geometry),
             kinetic=self._kinetic, cholesky_tolerance=self._cholesky_tolerance, precision=self._precision,
         )
@@ -674,8 +674,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         return result
 
     def _periodic(self, geometry):
-        if self._plane_waves is not None:
-            return plane_waves.solve(self, geometry)
+        if self._plane_waves is not None or nao_ae_crystal.is_route(self, geometry):
+            return (plane_waves if self._plane_waves is not None else nao_ae_crystal).solve(self, geometry)
         self._session.validate_periodic_entry("excited_state" in self._scf_options, self.xc)
         if self._load_crystal is not None:
             self.periodic_problem = self.context.load_crystal(str(self._load_crystal))
@@ -739,6 +739,9 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def _has_spin_orbit_dataset(self, value):
         from ase.data import chemical_symbols
 
+        if isinstance(self._basis_spec, dict) and self._basis_spec.get("name") == "NAO-AE":
+            return bool(self._basis_spec.get("spin_orbit"))  # the ZORA spin-orbit term of a relativity="scalar" basis
+
         dataset = getattr(self, "_paw_dataset", None)
         if dataset is None and isinstance(self._basis, dict):
             dataset = self._basis.get("paw_dataset")
@@ -758,20 +761,18 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             source = geometry if geometry is not None else self._attached_atoms
             value = geometry_value(source) if source is not None else self._geometry
             self._search_geometry = value
-            from .integrations.transfer import capture as capture_transfer
-
-            capture_transfer(self)
+            xfer.capture(self)
             self.result = self.solver = self.checkpoint = self.native_reference = self.problem = self._resume_lineage = None
             self.results, self.n_supercells = {}, 1
             is_periodic = plane_waves.require_cell(self, value) or (value is not None and any(value.pbc))
-            route = self._session.validate_run(
+            route = nao_ae_crystal.route(self, value, self._session.validate_run(
                 log_expressivity=log_expressivity, shots=float(self._shots),
                 symmetry_sector=self._symmetry_sector, has_geometry=value is not None, is_periodic=is_periodic,
                 has_load_crystal=self._load_crystal is not None,
                 has_supplied_quantum=any(x is not None for x in (self._load_hamiltonian, self._supplied_model, self._supplied_hamiltonian)),
                 crystal_orbitals=self._crystal_orbitals, kpts_workers=self.context.kpts, bands_workers=self.context.bands,
                 exxdiv_treatment=self._periodic_options["exxdiv_treatment"], xc=self._xc,
-            )
+            ))
             from .utils.logging import live_targets
 
             # The rows of the run reach the log as each iteration ends; its record replaces them.
@@ -798,8 +799,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                     self.atoms = source.copy()
                 self.result = hubbard.warn_shells(result)
                 cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None)) else None
-                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None and self._plane_waves is None) else None
+                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None or nao_ae_crystal.is_route(self, value))) else None
+                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None and self._plane_waves is None and not nao_ae_crystal.is_route(self, value)) else None
                 self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
                                                          cells=cells, periodic_magmom=periodic_magmom, particles=particles)
                 if self._charge_analysis:
@@ -897,7 +898,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             if plan["want_stress"] and "stress" not in self.results:
                 with self._stage("stress tensor"):
                     self.results["stress"] = result.stress()
-            if "charges" in properties and "charges" not in self.results: self.results["charges"] = np.asarray(result.partial_charges("bader")["charges"], dtype=float)
+            if "charges" in properties and "charges" not in self.results: self.results["charges"] = np.asarray(result.partial_charges(getattr(result, "default_charge_method", "bader"))["charges"], dtype=float)
             if "magmoms" in properties and "magmoms" not in self.results: self.results["magmoms"] = np.asarray(result.magnetic_moments(), dtype=float)
             if self.trace or self.txt is not None:
                 from .integrations.reporting import write_performance
@@ -931,6 +932,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     def set_atoms(self, atoms): self._attached_atoms = atoms
 
+    _attached_atoms = WeakAttachedAtoms()
+
     def get_property(self, name, atoms=None, allow_calculation=True):
         with self.resources.lock:
             if self.resources.closed:
@@ -957,7 +960,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def get_forces(self, atoms=None): return self.get_property("forces", atoms)
 
     def get_stress(self, atoms=None, voigt=True):
-        val = self.get_property("stress", atoms)
+        val = filter_cap.stress_checked(self, self.get_property("stress", atoms))
         if not voigt and hasattr(val, "shape") and val.shape == (6,):
             from ase.stress import voigt_6_to_full_3x3_stress
 
@@ -993,7 +996,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                     raise NotImplementedError("self_consistent hubbard_response is only implemented for crystals")
                 resp = self.native_reference.hubbard_response(self._xc, alphas=alphas_ha, energy_scale=energy_scale, unit=unit)
             else:
-                raise ValueError("hubbard_response requires a converged DFT crystal or molecular PAW-LCAO calculation")
+                raise ValueError("hubbard_response requires a converged DFT crystal or molecular PAW-LCAO or NAO-AE calculation")
             from .integrations import reporting
 
             reporting.write_hubbard_response(self, resp)

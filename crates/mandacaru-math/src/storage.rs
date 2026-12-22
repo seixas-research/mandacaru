@@ -502,53 +502,56 @@ impl ComplexSamples {
             Precision::Float32 => Self::Float32(ctx.allocate::<Complex32>(len)?),
         })
     }
-    /// Round `values` once into the stack starting at `offset`.
-    pub fn fill_range(&mut self, offset: usize, values: &[Complex64]) -> Result<()> {
+    /// `values` (complex numbers of the scalar `T`) written into the stack starting at `offset`:
+    /// a stack of the same width stores them as they are, a narrower one rounds each once.
+    pub fn fill_range<T: Real>(&mut self, offset: usize, values: &[Complex<T>]) -> Result<()> {
         let end = offset
             .checked_add(values.len())
             .filter(|end| *end <= self.len())
             .ok_or_else(|| Error::Invalid("sample range is out of bounds".into()))?;
+        let wide = |from: &Complex<T>| Complex64::new(from.re.report(), from.im.report());
+        let narrow = |from: &Complex<T>| -> Result<Complex32> {
+            let v = Complex32::new(from.re.report() as f32, from.im.report() as f32);
+            if v.re.is_finite() && v.im.is_finite() {
+                Ok(v)
+            } else {
+                Err(Error::Invalid(
+                    "Bloch samples exceed the finite range of float32".into(),
+                ))
+            }
+        };
+        let finite = |from: &Complex<T>| from.re.is_finite_value() && from.im.is_finite_value();
         match self {
             Self::Float64(to) => {
-                if values
-                    .iter()
-                    .any(|v| !v.re.is_finite() || !v.im.is_finite())
-                {
+                if !values.iter().all(finite) {
                     return Err(Error::Invalid("Bloch samples must be finite".into()));
                 }
-                to.as_mut_slice()[offset..end].copy_from_slice(values);
+                for (to, from) in to.as_mut_slice()[offset..end].iter_mut().zip(values) {
+                    *to = wide(from);
+                }
             }
             Self::Float32(to) => {
-                for (to, &from) in to.as_mut_slice()[offset..end].iter_mut().zip(values) {
-                    let v = Complex32::new(from.re as f32, from.im as f32);
-                    if !v.re.is_finite() || !v.im.is_finite() {
-                        return Err(Error::Invalid(
-                            "Bloch samples exceed the finite range of float32".into(),
-                        ));
-                    }
-                    *to = v;
+                for (to, from) in to.as_mut_slice()[offset..end].iter_mut().zip(values) {
+                    *to = narrow(from)?;
                 }
             }
             Self::ArchivedFloat64(archive) => {
-                if values
-                    .iter()
-                    .any(|v| !v.re.is_finite() || !v.im.is_finite())
-                {
+                if !values.iter().all(finite) {
                     return Err(Error::Invalid("Bloch samples must be finite".into()));
                 }
-                archive.write_range(offset, values)?;
+                let mut buf = [Complex64::new(0.0, 0.0); 512];
+                for (chunk_idx, chunk) in values.chunks(512).enumerate() {
+                    for (to, from) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                        *to = wide(from);
+                    }
+                    archive.write_range(offset + chunk_idx * 512, &buf[..chunk.len()])?;
+                }
             }
             Self::ArchivedFloat32(archive) => {
                 let mut buf = [Complex32::new(0.0, 0.0); 512];
                 for (chunk_idx, chunk) in values.chunks(512).enumerate() {
-                    for (to, &from) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                        let v = Complex32::new(from.re as f32, from.im as f32);
-                        if !v.re.is_finite() || !v.im.is_finite() {
-                            return Err(Error::Invalid(
-                                "Bloch samples exceed the finite range of float32".into(),
-                            ));
-                        }
-                        *to = v;
+                    for (to, from) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                        *to = narrow(from)?;
                     }
                     archive.write_range(offset + chunk_idx * 512, &buf[..chunk.len()])?;
                 }
@@ -557,7 +560,12 @@ impl ComplexSamples {
         Ok(())
     }
     /// Row `row` of a stack with `points` values per row.
-    pub fn fill_row(&mut self, row: usize, points: usize, values: &[Complex64]) -> Result<()> {
+    pub fn fill_row<T: Real>(
+        &mut self,
+        row: usize,
+        points: usize,
+        values: &[Complex<T>],
+    ) -> Result<()> {
         if values.len() != points {
             return Err(Error::Invalid(
                 "a sample row must hold one value per grid point".into(),
@@ -1098,7 +1106,7 @@ impl ComplexArchiveWriter {
     }
 
     /// Write row `row` positional without requiring strict sequential order.
-    pub fn write_row(&self, row: usize, values: &[Complex64]) -> Result<()> {
+    pub fn write_row<T: Real>(&self, row: usize, values: &[Complex<T>]) -> Result<()> {
         let (rows, points) = (self.rows(), self.points());
         if row >= rows {
             return Err(Error::Invalid("archive row index is out of bounds".into()));
@@ -1113,17 +1121,23 @@ impl ComplexArchiveWriter {
             Self::Float64 { archive, .. } => {
                 if values
                     .iter()
-                    .any(|v| !v.re.is_finite() || !v.im.is_finite())
+                    .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
                 {
                     return Err(Error::Invalid("Bloch samples must be finite".into()));
                 }
-                archive.write_range(offset, values)?;
+                let mut buf = [Complex64::new(0.0, 0.0); 512];
+                for (chunk_idx, chunk) in values.chunks(512).enumerate() {
+                    for (to, from) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                        *to = Complex64::new(from.re.report(), from.im.report());
+                    }
+                    archive.write_range(offset + chunk_idx * 512, &buf[..chunk.len()])?;
+                }
             }
             Self::Float32 { archive, .. } => {
                 let mut buf = [Complex32::new(0.0, 0.0); 512];
                 for (chunk_idx, chunk) in values.chunks(512).enumerate() {
-                    for (to, &from) in buf[..chunk.len()].iter_mut().zip(chunk) {
-                        let v = Complex32::new(from.re as f32, from.im as f32);
+                    for (to, from) in buf[..chunk.len()].iter_mut().zip(chunk) {
+                        let v = Complex32::new(from.re.report() as f32, from.im.report() as f32);
                         if !v.re.is_finite() || !v.im.is_finite() {
                             return Err(Error::Invalid(
                                 "Bloch samples exceed the finite range of float32".into(),
@@ -1139,7 +1153,7 @@ impl ComplexArchiveWriter {
     }
 
     /// Push row sequentially, incrementing the internal row counter.
-    pub fn push_row(&mut self, values: &[Complex64]) -> Result<()> {
+    pub fn push_row<T: Real>(&mut self, values: &[Complex<T>]) -> Result<()> {
         let row = match self {
             Self::Float64 { next_row, .. } | Self::Float32 { next_row, .. } => *next_row,
         };

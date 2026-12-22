@@ -51,7 +51,7 @@ fn linear(x: &[f64], y: &[f64], at: f64) -> f64 {
 
 /// Tables on `[0, rmax]` with `n` points (the sphere's own when `rmax` is the channel radius).
 fn tables(view: &SpeciesView<'_>, projectors: &[Projector], rmax: f64, n: usize) -> Tables {
-    let mut t = Tables::new(view, projectors).unwrap();
+    let mut t = Tables::<f64>::new(view, projectors).unwrap();
     let p = projectors.len();
     let r: Vec<f64> = (0..n).map(|i| rmax * i as f64 / (n - 1) as f64).collect();
     let mut ae = vec![vec![0.; n]; p * p];

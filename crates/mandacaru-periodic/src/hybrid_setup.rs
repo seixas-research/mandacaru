@@ -30,10 +30,9 @@ use super::{
     Crystal, KPoint,
 };
 use crate::real::PeriodicReal;
-use mandacaru_math::{storage::MatrixSource, Context, Result, SpatialGrid, C64};
+use mandacaru_math::{storage::MatrixSource, Context, Result, SpatialGrid};
 use mandacaru_paw::{
-    onecenter::Basis, pair_tables::layout, record::PawDataset, screened_atom::screened_hybrid,
-    species_tables::SpeciesTables,
+    onecenter::Basis, pair_tables::layout, record::PawDataset, species_tables::SpeciesTables,
 };
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
@@ -82,10 +81,10 @@ fn time_reversal_map(
 impl Hybrid {
     /// Builds the spheres. `labels` are the snapshot's moment channels `(atom, L, M)` and
     /// `blocks` its moment matrices (`channels x p x p`).
-    pub(super) fn parse(
+    pub(super) fn parse<R: PeriodicReal>(
         ctx: &Context,
         grid: &SpatialGrid,
-        (p, labels, blocks): (usize, &[Channel], &[C64]),
+        (p, labels, blocks): (usize, &[Channel], &[Complex<R>]),
         sites: &Value,
         (omega, fraction): (f64, f64),
         (spinor, time_reversal): (bool, bool),
@@ -138,7 +137,7 @@ impl Hybrid {
             let view = tables.view();
             let projectors = layout(&view);
             species.push(Species::new(
-                screened_hybrid(ctx, &view, &projectors, omega, fraction)?,
+                R::screened_hybrid_atom(ctx, &view, &projectors, omega, fraction)?,
                 &projectors,
             ));
             layouts.push(projectors);
@@ -179,7 +178,8 @@ impl Hybrid {
             let own = sphere.offset..sphere.offset + species[sphere.species].projectors();
             let block = &blocks[a * p * p..(a + 1) * p * p];
             if (0..p * p).any(|ij| {
-                !(own.contains(&(ij / p)) && own.contains(&(ij % p))) && block[ij].norm() > 1e-12
+                !(own.contains(&(ij / p)) && own.contains(&(ij % p)))
+                    && block[ij].norm_sqr().root().report() > 1e-12
             }) {
                 return Err(invalid(
                     "the datasets' projector layout is not the layout of the moment blocks",

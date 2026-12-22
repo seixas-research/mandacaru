@@ -11,6 +11,7 @@
 //! degenerate shell (the restricted reference of a half-filled square lattice, whose X and Y
 //! points are degenerate) breaks the symmetry and the residual shows it.
 use super::periodic::{bloch_spectral, BlochSpectral};
+use super::real::MolecularReal;
 use super::{transform::Model, MeanField, MolecularIntegrals};
 use crate::{spectral::OccupationState, spectral::Spectral};
 use mandacaru_algebra::Scalar;
@@ -83,11 +84,11 @@ pub struct PathSpectralOptions<'a, T: Scalar = f64> {
     pub krylov: usize,
 }
 
-pub fn bloch_path_spectral<T: Scalar>(
+pub fn bloch_path_spectral<T: MolecularReal>(
     ctx: &Context,
-    integrals: &MolecularIntegrals,
-    mean_field: &MeanField,
-    model: &Model,
+    integrals: &MolecularIntegrals<T>,
+    mean_field: &MeanField<T>,
+    model: &Model<T>,
     state: &OccupationState<T>,
     (path, zone): (&PathPoints, Option<&Zone>),
     options: PathSpectralOptions<'_, T>,
@@ -138,11 +139,11 @@ pub fn bloch_path_spectral<T: Scalar>(
     })
 }
 
-fn audit<T: Scalar>(
+fn audit<T: MolecularReal>(
     ctx: &Context,
-    integrals: &MolecularIntegrals,
-    mean_field: &MeanField,
-    model: &Model,
+    integrals: &MolecularIntegrals<T>,
+    mean_field: &MeanField<T>,
+    model: &Model<T>,
     state: &OccupationState<T>,
     zone: &Zone,
     (axis, eta, krylov): (&[T], T, usize),

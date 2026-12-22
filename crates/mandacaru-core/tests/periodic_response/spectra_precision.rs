@@ -186,7 +186,7 @@ fn flat(z: &[C64]) -> Vec<f64> {
 
 #[test]
 fn float32_eels_runs_in_float32_and_follows_float64_on_lih() {
-    let (solved64, solved32) = (lih_solved(), solve_in_precision(&lih("lda-sr"), "float32"));
+    let (solved64, solved32) = (lih_solved(), solve_in_precision_f32(&lih("lda-sr")));
     let (s64, s32) = (solved64.sampler(), solved32.sampler());
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     for kernel in [Kernel::Independent, Kernel::Hartree, Kernel::Adiabatic] {
@@ -215,81 +215,85 @@ fn float32_eels_runs_in_float32_and_follows_float64_on_lih() {
 /// A hexagonal boron nitride monolayer (D3h, polar: its second-harmonic tensor is not zero), PBE,
 /// on the 2x2x1 mesh reduced by its space group, solved in `precision`: the float32 iteration
 /// stops at the density its arithmetic reaches.
-fn boron_nitride(ctx: &Context, precision: &str) -> Solved {
-    let a = 4.73;
-    let datasets = vec![
-        Arc::new(crate::setup_shells_support::dataset(ctx, "pbe-sr", "B")),
-        Arc::new(crate::setup_shells_support::dataset(ctx, "pbe-sr", "N")),
-    ];
-    let atom = |species: usize, symbol: &str, f: f64| AtomSpec {
-        species,
-        symbol: symbol.into(),
-        fractional: [f, f, 0.5],
-        moment: 0.0,
+macro_rules! boron_nitride_in {
+    ($name:ident, $r:ty, $precision:expr) => {
+        fn $name(ctx: &Context) -> Solved<$r> {
+            let precision = $precision;
+            let a = 4.73;
+            let datasets = vec![
+                Arc::new(crate::setup_shells_support::dataset(ctx, "pbe-sr", "B")),
+                Arc::new(crate::setup_shells_support::dataset(ctx, "pbe-sr", "N")),
+            ];
+            let atom = |species: usize, symbol: &str, f: f64| AtomSpec {
+                species,
+                symbol: symbol.into(),
+                fractional: [f, f, 0.5],
+                moment: 0.0,
+            };
+            let input = SetupInput {
+                mesh: Some(([2, 2, 1], true)),
+                recipes: None,
+                projector_basis: "raw".into(),
+                lattice: Matrix3::new(
+                    a,
+                    0.5 * a,
+                    0.0,
+                    0.0,
+                    0.5 * 3.0f64.sqrt() * a,
+                    0.0,
+                    0.0,
+                    0.0,
+                    16.0,
+                ),
+                grid_shape: [10, 10, 20],
+                atoms: vec![atom(0, "B", 1.0 / 3.0), atom(1, "N", 2.0 / 3.0)],
+                kpoints_frac: vec![],
+                weights: vec![],
+                functional: "pbe".into(),
+                precision: precision.into(),
+                basis_size: "SZ".into(),
+                spinor: false,
+                spin: false,
+                symmetry: true,
+                collinear: Default::default(),
+                filter_cutoff: None,
+                sigma: None,
+                dataset_files: None,
+                hubbard_u: None,
+                charge: None,
+            };
+            let setup = Arc::new(create_setup(ctx, input, datasets).unwrap());
+            let crystal = Arc::new(setup.build_in::<$r>(ctx).unwrap());
+            let state = Arc::new(
+                crystal
+                    .solve(&Options {
+                        tolerance: 1e-6,
+                        density_tolerance: 1e-5,
+                        width: 1e-4,
+                        ..Options::default()
+                    })
+                    .unwrap(),
+            );
+            assert!(
+                state.converged,
+                "the SCF of h-BN at {precision} did not converge"
+            );
+            Solved {
+                ctx: ctx.clone(),
+                setup,
+                crystal,
+                state,
+            }
+        }
     };
-    let input = SetupInput {
-        mesh: Some(([2, 2, 1], true)),
-        recipes: None,
-        projector_basis: "raw".into(),
-        lattice: Matrix3::new(
-            a,
-            0.5 * a,
-            0.0,
-            0.0,
-            0.5 * 3.0f64.sqrt() * a,
-            0.0,
-            0.0,
-            0.0,
-            16.0,
-        ),
-        grid_shape: [10, 10, 20],
-        atoms: vec![atom(0, "B", 1.0 / 3.0), atom(1, "N", 2.0 / 3.0)],
-        kpoints_frac: vec![],
-        weights: vec![],
-        functional: "pbe".into(),
-        precision: precision.into(),
-        basis_size: "SZ".into(),
-        spinor: false,
-        spin: false,
-        symmetry: true,
-        collinear: Default::default(),
-        filter_cutoff: None,
-        sigma: None,
-        dataset_files: None,
-        hubbard_u: None,
-        charge: None,
-    };
-    let setup = Arc::new(create_setup(ctx, input, datasets).unwrap());
-    let crystal = Arc::new(setup.build(ctx).unwrap());
-    let state = Arc::new(
-        crystal
-            .solve(&Options {
-                tolerance: 1e-6,
-                density_tolerance: 1e-5,
-                width: 1e-4,
-                ..Options::default()
-            })
-            .unwrap(),
-    );
-    assert!(
-        state.converged,
-        "the SCF of h-BN at {precision} did not converge"
-    );
-    Solved {
-        ctx: ctx.clone(),
-        setup,
-        crystal,
-        state,
-    }
 }
+boron_nitride_in!(boron_nitride, f64, "float64");
+boron_nitride_in!(boron_nitride_f32, f32, "float32");
 
 #[test]
 fn float32_second_harmonic_runs_in_float32_and_follows_float64_on_boron_nitride() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let (solved64, solved32) = (
-        boron_nitride(&ctx, "float64"),
-        boron_nitride(&ctx, "float32"),
-    );
+    let (solved64, solved32) = (boron_nitride(&ctx), boron_nitride_f32(&ctx));
     let (s64, s32) = (solved64.sampler(), solved32.sampler());
     let mesh = MeshIndex::new([2, 2, 1], [0.; 3]).unwrap();
     let request = NloRequest::new(vec![0.02], 0.005);
@@ -323,7 +327,7 @@ fn float32_second_harmonic_runs_in_float32_and_follows_float64_on_boron_nitride(
 
 #[test]
 fn float32_g0w0_runs_in_float32_and_follows_float64_on_lih() {
-    let (solved64, solved32) = (lih_solved(), solve_in_precision(&lih("lda-sr"), "float32"));
+    let (solved64, solved32) = (lih_solved(), solve_in_precision_f32(&lih("lda-sr")));
     let (s64, s32) = (solved64.sampler(), solved32.sampler());
     let mesh = MeshIndex::new([2, 1, 1], [0.; 3]).unwrap();
     let a = g0w0(&s64, &mesh, &gw_request()).unwrap();
@@ -366,73 +370,79 @@ fn float32_g0w0_runs_in_float32_and_follows_float64_on_lih() {
 }
 
 /// The C K edge of carbon monoxide with a half core hole, solved in `precision` at Gamma.
-fn co_k_edge(
-    ctx: &Context,
-    precision: &str,
-) -> (
-    Arc<mandacaru_periodic::setup::PeriodicSetup>,
-    Arc<mandacaru_periodic::Crystal>,
-    Arc<mandacaru_periodic::PeriodicResult>,
-) {
-    let l = 12.0;
-    let dz = 2.132 / l;
-    let atom = |species: usize, symbol: &str, z: f64| AtomSpec {
-        species,
-        symbol: symbol.into(),
-        fractional: [0.5, 0.5, z],
-        moment: 0.0,
+macro_rules! co_k_edge_in {
+    ($name:ident, $r:ty, $precision:expr) => {
+        fn $name(
+            ctx: &Context,
+        ) -> (
+            Arc<mandacaru_periodic::setup::PeriodicSetup>,
+            Arc<mandacaru_periodic::Crystal<$r>>,
+            Arc<mandacaru_periodic::PeriodicResult<$r>>,
+        ) {
+            let precision = $precision;
+            let l = 12.0;
+            let dz = 2.132 / l;
+            let atom = |species: usize, symbol: &str, z: f64| AtomSpec {
+                species,
+                symbol: symbol.into(),
+                fractional: [0.5, 0.5, z],
+                moment: 0.0,
+            };
+            let dataset = |symbol: &str, hole: &str| {
+                Arc::new(
+                    generate_core_hole(
+                        ctx,
+                        symbol,
+                        "pbe",
+                        mandacaru_models::relativity::Treatment::Scalar,
+                        &CoreHole::parse(hole).unwrap(),
+                    )
+                    .unwrap()
+                    .dataset,
+                )
+            };
+            let input = SetupInput {
+                lattice: Matrix3::new(l, 0., 0., 0., l, 0., 0., 0., l),
+                grid_shape: [12, 12, 12],
+                atoms: vec![atom(0, "C", 0.5 - 0.5 * dz), atom(1, "O", 0.5 + 0.5 * dz)],
+                kpoints_frac: Vec::new(),
+                weights: Vec::new(),
+                mesh: Some(([1, 1, 1], true)),
+                functional: "pbe".into(),
+                precision: precision.into(),
+                basis_size: "SZ".into(),
+                spinor: false,
+                spin: false,
+                symmetry: false,
+                collinear: Default::default(),
+                filter_cutoff: None,
+                sigma: None,
+                dataset_files: None,
+                hubbard_u: None,
+                charge: None,
+                recipes: None,
+                projector_basis: "raw".into(),
+            };
+            let setup = Arc::new(
+                create_setup(ctx, input, vec![dataset("C", "hch1s"), dataset("O", "gs")]).unwrap(),
+            );
+            let crystal = Arc::new(setup.build_in::<$r>(ctx).unwrap());
+            let state = Arc::new(
+                crystal
+                    .solve(&Options {
+                        tolerance: 1e-5,
+                        density_tolerance: 1e-4,
+                        width: 1e-4,
+                        ..Options::default()
+                    })
+                    .unwrap(),
+            );
+            (setup, crystal, state)
+        }
     };
-    let dataset = |symbol: &str, hole: &str| {
-        Arc::new(
-            generate_core_hole(
-                ctx,
-                symbol,
-                "pbe",
-                mandacaru_models::relativity::Treatment::Scalar,
-                &CoreHole::parse(hole).unwrap(),
-            )
-            .unwrap()
-            .dataset,
-        )
-    };
-    let input = SetupInput {
-        lattice: Matrix3::new(l, 0., 0., 0., l, 0., 0., 0., l),
-        grid_shape: [12, 12, 12],
-        atoms: vec![atom(0, "C", 0.5 - 0.5 * dz), atom(1, "O", 0.5 + 0.5 * dz)],
-        kpoints_frac: Vec::new(),
-        weights: Vec::new(),
-        mesh: Some(([1, 1, 1], true)),
-        functional: "pbe".into(),
-        precision: precision.into(),
-        basis_size: "SZ".into(),
-        spinor: false,
-        spin: false,
-        symmetry: false,
-        collinear: Default::default(),
-        filter_cutoff: None,
-        sigma: None,
-        dataset_files: None,
-        hubbard_u: None,
-        charge: None,
-        recipes: None,
-        projector_basis: "raw".into(),
-    };
-    let setup = Arc::new(
-        create_setup(ctx, input, vec![dataset("C", "hch1s"), dataset("O", "gs")]).unwrap(),
-    );
-    let crystal = Arc::new(setup.build(ctx).unwrap());
-    let state = Arc::new(
-        crystal
-            .solve(&Options {
-                tolerance: 1e-5,
-                density_tolerance: 1e-4,
-                width: 1e-4,
-                ..Options::default()
-            })
-            .unwrap(),
-    );
-    (setup, crystal, state)
 }
+co_k_edge_in!(co_k_edge, f64, "float64");
+co_k_edge_in!(co_k_edge_f32, f32, "float32");
 
 #[test]
 fn float32_x_ray_absorption_runs_in_float32_and_follows_float64_on_co() {
@@ -446,8 +456,8 @@ fn float32_x_ray_absorption_runs_in_float32_and_follows_float64_on_co() {
         polarization: Some([0., 0., 1.]),
     };
     let mesh = MeshIndex::new([1, 1, 1], [0.; 3]).unwrap();
-    let (setup64, crystal64, state64) = co_k_edge(&ctx, "float64");
-    let (setup32, crystal32, state32) = co_k_edge(&ctx, "float32");
+    let (setup64, crystal64, state64) = co_k_edge(&ctx);
+    let (setup32, crystal32, state32) = co_k_edge_f32(&ctx);
     let a = xas(
         &Sampler::new(&crystal64, &state64, &setup64).unwrap(),
         &mesh,
@@ -501,39 +511,42 @@ fn float32_scf_of_gallium_arsenide_stops_at_the_floor_of_its_arithmetic() {
         fractional: [f; 3],
         moment: 0.0,
     };
-    let solve = |precision: &str| {
-        let input = SetupInput {
-            mesh: None,
-            recipes: None,
-            projector_basis: "raw".into(),
-            lattice: Matrix3::new(0.0, h, h, h, 0.0, h, h, h, 0.0),
-            grid_shape: [12, 12, 12],
-            atoms: vec![atom(0, "Ga", 0.0), atom(1, "As", 0.25)],
-            kpoints_frac: vec![[0., 0., 0.]],
-            weights: vec![1.],
-            functional: "pbe".into(),
-            precision: precision.into(),
-            basis_size: "SZ".into(),
-            spinor: false,
-            spin: false,
-            symmetry: false,
-            collinear: Default::default(),
-            filter_cutoff: None,
-            sigma: None,
-            dataset_files: None,
-            hubbard_u: None,
-            charge: None,
-        };
-        let setup = create_setup(&ctx, input, datasets.clone()).unwrap();
-        let crystal = setup.build(&ctx).unwrap();
-        crystal
-            .solve(&Options {
-                width: 1e-4,
-                ..Options::default()
-            })
-            .unwrap()
-    };
-    let (s64, s32) = (solve("float64"), solve("float32"));
+    macro_rules! solve_in {
+        ($r:ty, $precision:expr) => {{
+            let precision: &str = $precision;
+            let input = SetupInput {
+                mesh: None,
+                recipes: None,
+                projector_basis: "raw".into(),
+                lattice: Matrix3::new(0.0, h, h, h, 0.0, h, h, h, 0.0),
+                grid_shape: [12, 12, 12],
+                atoms: vec![atom(0, "Ga", 0.0), atom(1, "As", 0.25)],
+                kpoints_frac: vec![[0., 0., 0.]],
+                weights: vec![1.],
+                functional: "pbe".into(),
+                precision: precision.into(),
+                basis_size: "SZ".into(),
+                spinor: false,
+                spin: false,
+                symmetry: false,
+                collinear: Default::default(),
+                filter_cutoff: None,
+                sigma: None,
+                dataset_files: None,
+                hubbard_u: None,
+                charge: None,
+            };
+            let setup = create_setup(&ctx, input, datasets.clone()).unwrap();
+            let crystal = setup.build_in::<$r>(&ctx).unwrap();
+            crystal
+                .solve(&Options {
+                    width: 1e-4,
+                    ..Options::default()
+                })
+                .unwrap()
+        }};
+    }
+    let (s64, s32) = (solve_in!(f64, "float64"), solve_in!(f32, "float32"));
     eprintln!(
         "float32 GaAs SCF: converged {} in {} iterations (float64 {} in {}), energy {:.8} against {:.8}",
         s32.converged,
@@ -545,5 +558,5 @@ fn float32_scf_of_gallium_arsenide_stops_at_the_floor_of_its_arithmetic() {
     );
     assert!(s64.converged && s32.converged);
     assert!(s32.history.len() < 300, "ran the iterations out");
-    assert!((s32.energy - s64.energy).abs() < 1e-3);
+    assert!((f64::from(s32.energy) - s64.energy).abs() < 1e-3);
 }

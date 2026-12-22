@@ -55,15 +55,14 @@ def _confinement_fields(family, options, confined, fields):
     from ..pseudopotentials.confinement import (
         energy_shift_label, resolve_polarization_method, validate_confinement_potential)
 
+    method = resolve_polarization_method(options.get("polarization_method"),
+                                         options.get("energy_shift"))
     fields["polarization_method"] = (
-        "gaussian (quasi-Gaussian: r^l [exp(-r^2/r_char^2) - (a - b r^2)], further "
-        "shells split from it)"
-        if resolve_polarization_method(options.get("polarization_method"),
-                                       options.get("energy_shift")) == "gaussian"
-        else "orbital (r^k R_outer(r), one shell per added l)")
+        "orbital (r^k R_{l-1}(r) on the first empty channel, one shell per added l)" if method == "orbital" else
+        "gaussian (quasi-Gaussian: r^l [exp(-r^2/r_char^2) - (a - b r^2)], further shells split "
+        "from it; the polarization_shells table marks the elements that add one zeta r R_outer(r))")
     # The label reads "energy_shift 0.1 eV"; the key already says so.
-    fields["energy_shift"] = energy_shift_label(
-        options.get("energy_shift")).removeprefix("energy_shift ")
+    fields.update(energy_shift=energy_shift_label(options.get("energy_shift")).removeprefix("energy_shift "), semicore_zetas=_option_text(options.get("semicore_zetas")))  # elements without semicore shells ignore the latter
     if confined:
         amplitude, inner = validate_confinement_potential(options.get("confinement_potential"))
         fields["confinement_potential"] = (
@@ -108,26 +107,27 @@ def _orbital_rows(symbol, pp, report):
     and Be) is not a basis function and has no row. The zetas of a state and the polarization
     shells are those the engine built (``_native.paw_basis`` shells), not a restatement of the
     recipe: the polarization count sits on the row of the valence state the shells are built from,
-    the ``base_l`` the engine reports for a Gaussian shell, the outermost valence ``l`` for the
-    ``r^k R_outer`` shells.
+    the ``base_l`` the engine reports for a Gaussian shell, the valence ``l`` below the first
+    ``r^k`` shell for those (the outermost one when none is below).
     """
     from ..pseudopotentials.confinement import free_energy
     from ..pseudopotentials.orbitals import basis_states
 
     confined = report["confinement"]
     shells = report["shells"][symbol]
-    n_polarization = len([shell for shell in shells if shell.polarization])
+    polarization = [shell.l for shell in shells if shell.polarization]
     zetas = Counter((shell.n, shell.l) for shell in shells
                     if not shell.polarization and not shell.diffuse)
     states = basis_states(pp)
     valence = [state for state in states if not state.semicore]
-    gaussian = report["polarization"].get(symbol)
-    base_l = gaussian.base_l if gaussian else max(state.l for state in valence)
+    # The r^k shells sit on the valence channel below their first l.
+    base_l = gaussian.base_l if (gaussian := report["polarization"].get(symbol)) else max(
+        filter([*polarization, 9][0].__gt__, (state.l for state in valence)))
     base = max((state for state in valence if state.l == base_l), key=lambda state: state.index)
     table = []
     for state in states:
         orbital = confined.get(symbol, {}).get((int(state.l), int(state.index)))
-        count = n_polarization if state is base else 0
+        count = len(polarization) if state is base else 0
         if orbital is None:
             free = from_hartree(float(free_energy(pp, state.l, state.index)), "eV")
             cells = ("unconfined", "unconfined", f"{free:.6f}", f"{free:.6f}", "0.000000")
@@ -151,9 +151,9 @@ def _tables(species, options, report, symbols):
     tables = {"datasets": datasets, "orbitals": orbitals}
     if report["polarization"]:
         tables["polarization_shells"] = [
-            ("symbol", "l", "based_on_l", "r_cut_Bohr", "r_char_Bohr", "r_c_at_0.3eV_Bohr")
+            ("symbol", "l", "based_on_l", "r_cut_Bohr", "r_char_Bohr", "r_c_at_0.3eV_Bohr", "orbital_zeta")
         ] + [(symbol, shell.l, shell.base_l, f"{shell.r_cut:.4f}", f"{shell.r_char:.4f}",
-              f"{shell.reference_radius:.4f}")
+              f"{shell.reference_radius:.4f}", f"{shell.orbital_zeta}")
              for symbol, shell in report["polarization"].items()]
     if report.get("diffuse"):
         from ..pseudopotentials.diffuse import shells_table
@@ -166,6 +166,7 @@ def _tables(species, options, report, symbols):
 
 def _paw(driver, symbols, fields):
     from ..basis.filtering import cutoff_energy_ev, filter_label
+    from ..models.radial import DEFAULT_NAO_SIZE
     from ..pseudopotentials.families import lookup_family
 
     report = driver._basis_report
@@ -173,7 +174,7 @@ def _paw(driver, symbols, fields):
     basis = driver._periodic_basis if driver.integrals is None else driver.basis
     family = lookup_family(basis if isinstance(basis, str) else basis["name"])
     fields["family"] = f"{family.label} ({family.description})"
-    fields["size"] = _option_text(options.get("size", "SZ"))
+    fields["size"] = _option_text(options.get("size", DEFAULT_NAO_SIZE))
     fields["zeta_split"] = _zeta_text(options)
     if "projector_basis" in family.options:
         fields["projector_basis"] = options.get("projector_basis", "raw")
@@ -183,7 +184,7 @@ def _paw(driver, symbols, fields):
         from ..pseudopotentials.diffuse import diffuse_recipe_text
         fields["diffuse"] = diffuse_recipe_text(options.get("diffuse"))
     cutoff = report["cutoff"]
-    fields["filter_cutoff"] = "unfiltered" if cutoff is None else f"{cutoff:.4f} Bohr^-1 ({cutoff_energy_ev(cutoff):.2f} eV), " + filter_label(options.get("filter_cutoff"))
+    fields["filter_cutoff"] = "unfiltered" if cutoff is None else f"{cutoff:.4f} Bohr^-1 ({cutoff_energy_ev(cutoff):.2f} eV), " + filter_label(options.get("filter_cutoff"), report.get("capped", False))
     fields["local_potential"] = "range-separated: long range on the grid, short range on atom-centered quadrature"
     _dataset_fields(driver, species, fields)
     if "shells" in report:

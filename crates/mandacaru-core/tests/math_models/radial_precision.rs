@@ -58,3 +58,35 @@ fn a_float32_simpson_rule_follows_the_float64_one() {
     let sum: f32 = weights.iter().sum();
     assert!((sum as f64 - (x[599] - x[0])).abs() < 1e-5);
 }
+
+#[test]
+fn a_spline_with_its_curvature_formed_in_a_scalar_is_float64_bit_for_bit_and_float32_rounded() {
+    let ctx = Context::new(Some(1), 1 << 28).unwrap();
+    let (x, y) = table(300);
+    let make =
+        |scalar: fn(&Context, Vec<f64>, Vec<f64>) -> Cubic| scalar(&ctx, x.clone(), y.clone());
+    let plain = make(|c, x, y| {
+        Cubic::new(c, c.copy_slice(&x).unwrap(), c.copy_slice(&y).unwrap()).unwrap()
+    });
+    let same = make(|c, x, y| {
+        Cubic::new_in::<f64>(c, c.copy_slice(&x).unwrap(), c.copy_slice(&y).unwrap()).unwrap()
+    });
+    assert!(plain
+        .curvature()
+        .iter()
+        .zip(same.curvature())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    let low = make(|c, x, y| {
+        Cubic::new_in::<f32>(c, c.copy_slice(&x).unwrap(), c.copy_slice(&y).unwrap()).unwrap()
+    });
+    // The curvature is a float32 number stored widened, and follows the float64 one.
+    assert!(low.curvature().iter().all(|s| f64::from(*s as f32) == *s));
+    let scale = plain.curvature().iter().fold(0f64, |m, s| m.max(s.abs()));
+    let off = plain
+        .curvature()
+        .iter()
+        .zip(low.curvature())
+        .fold(0f64, |m, (a, b)| m.max((a - b).abs()));
+    println!("float32 curvature off by {:.2e} of its scale", off / scale);
+    assert!(off < 1e-2 * scale, "{off} of {scale}");
+}

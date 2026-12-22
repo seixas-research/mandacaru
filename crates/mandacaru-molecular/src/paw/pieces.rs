@@ -7,7 +7,7 @@
 //!
 //! What the run holds is reserved from the context before it is allocated: the nodes of every
 //! sphere and the window of results. A budget that cannot hold them raises `Budget`.
-use mandacaru_math::{product, Context, Error, Level, Reservation, Result};
+use mandacaru_math::{product, Context, Error, Level, Real, Reservation, Result};
 use mandacaru_paw::local_split::radial_rule_panels;
 use mandacaru_paw::pair_tables::angular_rule;
 use std::sync::Arc;
@@ -72,15 +72,21 @@ impl SphereNodes {
         piece * n / SPHERE_PIECES..(piece + 1) * n / SPHERE_PIECES
     }
     /// `visit(offset, r, weight)` over the points of piece `piece`, radius by radius.
-    pub(super) fn visit(
+    /// In the scalar `R`: the rule's radii, weights and directions (stored
+    /// numbers) are rounded once as they are visited, and the offsets and weights are formed in
+    /// `R`.
+    pub(super) fn visit_in<R: Real>(
         &self,
         piece: usize,
-        mut visit: impl FnMut([f64; 3], f64, f64) -> Result<()>,
+        mut visit: impl FnMut([R; 3], R, R) -> Result<()>,
     ) -> Result<()> {
         for node in self.range(piece) {
-            let (r, w) = (self.radii[node], self.weights[node]);
+            let (r, w) = (
+                R::constant(self.radii[node]),
+                R::constant(self.weights[node]),
+            );
             for (u, v) in self.angular.iter() {
-                visit(u.map(|x| x * r), r, w * v)?;
+                visit(u.map(|x| R::constant(x) * r), r, w * R::constant(*v))?;
             }
         }
         Ok(())
@@ -222,7 +228,7 @@ mod tests {
                         >= atoms * nodes.resident_bytes() + SphereNodes::rule_bytes(&nodes.angular)
                 );
                 let mut points = 0usize;
-                nodes.visit(p, |_, _, _| {
+                nodes.visit_in::<f64>(p, |_, _, _| {
                     points += 1;
                     Ok(())
                 })?;
@@ -360,7 +366,7 @@ mod tests {
                 // One rule: the run's and one share of each sphere, not a rule per sphere.
                 assert_eq!(Arc::strong_count(&nodes.angular), atoms + 1);
                 let mut bits = Vec::new();
-                nodes.visit(p, |offset, r, weight| {
+                nodes.visit_in::<f64>(p, |offset: [f64; 3], r: f64, weight: f64| {
                     bits.extend(offset.map(f64::to_bits));
                     bits.extend([r.to_bits(), weight.to_bits()]);
                     Ok(())

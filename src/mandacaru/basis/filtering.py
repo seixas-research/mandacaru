@@ -189,6 +189,14 @@ FILTER_METHODS = tuple(_native.RADIAL_FILTER_METHODS)
 #: The default, chosen on the measurements tabulated in the module docstring.
 DEFAULT_FILTER_METHOD = FILTER_METHODS[0]
 
+#: The grid spacing, in Angstrom, whose Nyquist cutoff is the default ``filter_cutoff``
+#: (``"default"``): the default ``grid_spacing`` of :class:`~mandacaru.Mandacaru`, so a cell
+#: at the default grid has exactly the cutoff ``"auto"`` gives it (about 940 eV).  A finer grid
+#: keeps this cutoff, so the basis, and with it the energy, force and stress surface, does not
+#: change with the grid; a coarser grid caps it at its own Nyquist cutoff.  Defined in Rust
+#: (``mandacaru_basis::filter``), with the rule that applies the cap.
+DEFAULT_FILTER_SPACING_ANGSTROM = _native.DEFAULT_FILTER_SPACING_ANGSTROM
+
 
 
 # --------------------------------------------------------------------------- #
@@ -204,6 +212,9 @@ def validate_filter_cutoff(spec):
     ``None`` / ``False``
         off -- the default, and byte-identical to a basis built without the
         option at all;
+    ``"default"``
+        the default of the PAW-LCAO families: the Nyquist cutoff of the default grid
+        (:data:`DEFAULT_FILTER_SPACING_ANGSTROM`), capped by the Nyquist cutoff of the grid in use;
     ``True`` / ``"auto"``
         tie the cutoff to the grid, :math:`k_c =`
         :data:`FILTER_NYQUIST_FRACTION` :math:`\\times\\,\\pi/h`;
@@ -211,17 +222,17 @@ def validate_filter_cutoff(spec):
         a **kinetic-energy cutoff in eV** (user-facing energies are eV
         everywhere in Mandacaru), i.e. :math:`k_c = \\sqrt{2E}` in atomic units.
 
-    Returns ``False``, ``True`` or a ``float``.
+    Returns ``False``, ``True``, ``"default"`` or a ``float``.
     """
     if spec is None or spec is False:
         return False
     if spec is True:
         return True
     if isinstance(spec, str):
-        if spec.strip().lower() == "auto":
-            return True
+        if (word := spec.strip().lower()) in ("auto", "default"):
+            return word == "auto" or word
         raise ValueError(
-            f"unknown filter_cutoff {spec!r}; use 'auto' or True to tie the "
+            f"unknown filter_cutoff {spec!r}; use 'default', 'auto' or True to tie the "
             "cutoff to the grid spacing, a positive number for an explicit "
             "kinetic-energy cutoff in eV, or False to switch filtering off")
     if isinstance(spec, (int, float, np.integer, np.floating)):
@@ -240,30 +251,21 @@ def resolve_filter_cutoff(spec, spacing_bohr=None) -> float | None:
     """The cutoff wave-vector :math:`k_c` in Bohr\\ :sup:`-1`, or ``None`` when off.
 
     ``spacing_bohr`` is the **coarsest** grid spacing (the worst axis of an
-    anisotropic grid is what limits the representable band), needed only for
-    the ``True`` / ``"auto"`` form.
+    anisotropic grid is what limits the representable band), needed unless ``spec``
+    is an energy; the rule is Rust (``mandacaru_basis::filter::resolve``).
     """
     spec = validate_filter_cutoff(spec)
-    if spec is False:
-        return None
-    if spec is True:
-        if spacing_bohr is None:
-            raise ValueError(
-                "filter_cutoff='auto' needs the grid spacing; pass "
-                "spacing_bohr (or "
-                "give an explicit cutoff in eV)")
-        spacing = float(spacing_bohr)
-        if spacing <= 0.0:
-            raise ValueError(f"the grid spacing must be positive, got {spacing!r}")
-        return _native.filter_cutoff_wavevector(spacing_bohr=spacing)
-    return _native.filter_cutoff_wavevector(energy_ev=float(spec))
+    return None if spec is False else _native.filter_resolution(spec, spacing_bohr)[0]
 
 
-def filter_label(spec) -> str:
+def filter_label(spec, capped=False) -> str:
     """One short phrase describing the option, for the dry run and the log."""
     spec = validate_filter_cutoff(spec)
     if spec is False:
         return "unfiltered"
+    if spec == "default":
+        return (f"filtered (default: Nyquist cutoff of the {DEFAULT_FILTER_SPACING_ANGSTROM:g} A grid"
+                + (", capped at the Nyquist cutoff of the coarser grid in use)" if capped else ")"))
     if spec is True:
         return (f"filtered (auto: {FILTER_NYQUIST_FRACTION:g} x Nyquist)")
     return f"filtered ({spec:g} eV)"

@@ -496,9 +496,32 @@ impl Breakdown {
         total
     }
 
+    /// [`Self::gradient`] summed in the scalar `R`: each term (every value an exact number of
+    /// `R` for a crystal of that scalar, reported as `f64`) is added in `R`, in the same order,
+    /// so a float32 total carries no float64 accumulation. At `f64` it is [`Self::gradient`].
+    pub fn gradient_in<R: Real>(&self) -> Vec<[R; 3]> {
+        let mut total = vec![[R::ZERO; 3]; self.overlap.len()];
+        for (_, term) in self.terms() {
+            for (sum, x) in total.iter_mut().zip(term) {
+                for a in 0..3 {
+                    sum[a] += R::constant(x[a]);
+                }
+            }
+        }
+        total
+    }
+
     /// The force `-dE/dtau` per atom.
     pub fn forces(&self) -> Vec<[f64; 3]> {
         self.gradient().iter().map(|g| g.map(|x| -x)).collect()
+    }
+
+    /// [`Self::forces`] summed in the scalar `R` ([`Self::gradient_in`]).
+    pub fn forces_in<R: Real>(&self) -> Vec<[R; 3]> {
+        self.gradient_in::<R>()
+            .into_iter()
+            .map(|g| g.map(|x| -x))
+            .collect()
     }
 }
 

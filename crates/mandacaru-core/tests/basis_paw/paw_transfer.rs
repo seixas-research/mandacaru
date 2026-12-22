@@ -7,12 +7,18 @@
 //! measurement.
 use mandacaru_math::Context;
 use mandacaru_models::relativity::Treatment;
-use mandacaru_paw::generate::{generate, recipe::Recipe};
+use mandacaru_paw::generate::{
+    generate,
+    recipe::{Nlcc, Recipe},
+    request::{resolve, Overrides},
+};
+use mandacaru_paw::record::Family;
 use mandacaru_paw::record::PawDataset;
 use mandacaru_paw::validate::report::Status;
 use mandacaru_paw::validate::transfer::{
-    all_electron_energy, configurations, rows, RadialAtom, STRIDE,
+    all_electron_energy, bound_mev, configurations, rows, RadialAtom, STRIDE,
 };
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const HARTREE_MEV: f64 = 27_211.386_245_988;
@@ -87,4 +93,58 @@ fn the_transfer_rows_pass_for_carbon_and_skip_the_anion_the_box_would_bind() {
         assert_eq!(row.status, Status::Pass, "{}", row.line());
     }
     assert_eq!(rows[2].status, Status::NotApplicable, "{}", rows[2].line());
+}
+
+#[test]
+fn every_library_element_with_a_bound_has_a_reference_and_two_changes_and_silicon_passes_them() {
+    // The elements of the order of 2026-12-20: an excitation and a cation over the reference, the
+    // sp elements bound at 10 meV and the d elements (Ti, Zn) at 25 meV.
+    for symbol in [
+        "H", "C", "N", "O", "F", "Si", "Al", "Mg", "Na", "Ga", "As", "Ti", "Zn", "Fe", "Ni", "Cu",
+    ] {
+        let configs = configurations(symbol);
+        assert!(
+            configs.len() >= 2,
+            "{symbol}: {} configurations",
+            configs.len()
+        );
+        let bound = bound_mev(symbol).unwrap();
+        assert_eq!(
+            bound,
+            if ["Ti", "Zn", "Fe", "Ni", "Cu"].contains(&symbol) {
+                25.
+            } else {
+                10.
+            }
+        );
+    }
+    let ctx = context();
+    // The recipe of the shipped silicon record (the radii, local radius, q_cut, offset, Bessel
+    // count, smooth core and second references the library file was built from).
+    let overrides = Overrides {
+        cutoff_table: Some(BTreeMap::from([
+            (0, 2.199_895),
+            (1, 2.199_895),
+            (2, 2.199_895),
+        ])),
+        r_cut_local: Some(1.979_906),
+        local_shift: Some(0.),
+        q_cut: Some(5.),
+        energy_offset: Some(1.),
+        norm_deficit: Some(Some(0.)),
+        n_bessel: Some(8),
+        nlcc: Some(Nlcc::Radius(2.199_895)),
+        semicore_subshells: Some(Vec::new()),
+        extra_l: Some(1),
+        extra_anchor: Some(0.),
+        second_reference: Some(BTreeMap::from([(0, 0.603_114), (1, 0.849_971)])),
+        ..Default::default()
+    };
+    let (recipe, _) = resolve("Si", Family::PawLcao, "pbe", "scalar", overrides).unwrap();
+    let silicon = generate(&ctx, &recipe).unwrap().dataset;
+    let rows = rows(&ctx, &silicon).unwrap();
+    assert_eq!(rows.len(), 2, "excitation and ionization");
+    for row in &rows {
+        assert_eq!(row.status, Status::Pass, "{}", row.line());
+    }
 }

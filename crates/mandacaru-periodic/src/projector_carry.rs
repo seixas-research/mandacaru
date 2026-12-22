@@ -19,10 +19,7 @@
 use crate::{
     description::Description,
     invalid,
-    setup::{
-        shells::Radial,
-        spheres::Projector,
-    },
+    setup::{shells::Radial, spheres::Projector},
     Crystal,
 };
 use mandacaru_math::{storage::Precision, Context, Real, Result};
@@ -88,8 +85,8 @@ pub(crate) fn vanderbilt_pair<R: Real>(
         return Ok(None);
     };
     let refs = (channel.vanderbilt.data().len() as f64).sqrt().round() as usize;
-    let forward = DMatrix::from_row_slice(refs, refs, channel.vanderbilt.data())
-        .map(|x| R::constant(x));
+    let forward =
+        DMatrix::from_row_slice(refs, refs, channel.vanderbilt.data()).map(|x| R::constant(x));
     let inverse = forward
         .clone()
         .try_inverse()
@@ -138,7 +135,8 @@ pub(crate) fn dual_map<R: Real>(
 /// Gives every point of a float32 crystal in a raw projector basis that lacks them its dual
 /// projections, `C_raw G` formed in float32 ([`dual_map`]). A crystal at float64, in the dual
 /// basis, without a recorded setup or with the projections already is left as it is. The
-/// plane-wave crystals have no projections to carry.
+/// plane-wave crystals have no projections to carry: their SCF forms the dual projections on the
+/// reciprocal tables itself (`plane_waves::Projections::dual`).
 pub(crate) fn attach<R: crate::real::PeriodicReal>(crystal: &mut Crystal<R>) -> Result<()> {
     if R::PRECISION != Precision::Float32
         || crystal

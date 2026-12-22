@@ -7,9 +7,7 @@
 
 pub mod dataset;
 
-use mandacaru_math::{
-    fft::Poisson, storage::Precision, Context, Geometry, LengthUnit, SpatialGrid, C64,
-};
+use mandacaru_math::{fft::Poisson, Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_molecular::{paw::build, paw::build_float32, paw::Arrays, MolecularIntegrals};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value};
@@ -164,7 +162,7 @@ pub fn molecule(
     )
 }
 
-/// [`molecule`] with `extra` metadata keys (for example `("spin_orbit", true)`).
+/// [`molecule`] with `extra` metadata keys (for example `("functional", "pbe")`).
 #[allow(clippy::too_many_arguments)]
 pub fn molecule_with(
     ctx: &Context,
@@ -177,7 +175,7 @@ pub fn molecule_with(
     shells: &[Shell],
     extra: &[(&str, Value)],
 ) -> MolecularIntegrals {
-    molecule_with_precision(
+    let (geometry, grid, metadata, arrays) = molecular_input(
         ctx,
         numbers,
         positions,
@@ -187,30 +185,8 @@ pub fn molecule_with(
         basis_kind,
         shells,
         extra,
-        Precision::Float64,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn molecule_with_precision(
-    ctx: &Context,
-    numbers: &[u8],
-    positions: &[[f64; 3]],
-    cell: f64,
-    spacing: f64,
-    parts: (Vec<Value>, Vec<usize>, Arrays),
-    basis_kind: &str,
-    shells: &[Shell],
-    extra: &[(&str, Value)],
-    precision: Precision,
-) -> MolecularIntegrals {
-    let (geometry, grid, metadata, arrays) = molecular_input(
-        ctx, numbers, positions, cell, spacing, parts, basis_kind, shells, extra,
     );
-    build(
-        ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12, precision,
-    )
-    .unwrap()
+    build(ctx, geometry, grid, &metadata, arrays, "spectral", 1e-12).unwrap()
 }
 
 /// [`molecule_with`] built in float32 arithmetic (`MolecularIntegrals<f32>`).

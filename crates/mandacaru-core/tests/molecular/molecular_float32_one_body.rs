@@ -34,16 +34,9 @@ fn the_float32_one_body_build_is_the_float64_one_to_float32_accuracy() {
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
         let spec = r#"{"name":"HAO"}"#;
-        let wide = MolecularIntegrals::new(
-            &ctx,
-            geometry.clone(),
-            grid.clone(),
-            spec,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let wide =
+            MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
+                .unwrap();
         let basis = Basis::build(&ctx, &geometry, spec).unwrap();
         let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();
         let parts = (geometry, grid, basis);
@@ -73,16 +66,9 @@ fn the_float32_cholesky_factors_reproduce_the_pair_integrals() {
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
         let spec = r#"{"name":"HAO"}"#;
-        let wide = MolecularIntegrals::new(
-            &ctx,
-            geometry.clone(),
-            grid.clone(),
-            spec,
-            "spectral",
-            None,
-            Precision::Float64,
-        )
-        .unwrap();
+        let wide =
+            MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
+                .unwrap();
         let basis = Basis::build(&ctx, &geometry, spec).unwrap();
         let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();
         let parts = (geometry, grid, basis);
@@ -129,7 +115,6 @@ fn the_float32_cholesky_rank_follows_the_tolerance_down_to_its_floor() {
                 spec,
                 "spectral",
                 Some(tolerance),
-                Precision::Float64,
             )
             .unwrap();
             let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();

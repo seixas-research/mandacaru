@@ -61,8 +61,10 @@ fn co_hyperpolarizability_pbe_and_b3lyp_symmetry_and_values() {
     };
 
     for xc in ["pbe", "b3lyp"] {
-        let mut req = MolecularNloRequest::default();
-        req.compute_gamma = xc == "pbe";
+        let req = MolecularNloRequest {
+            compute_gamma: xc == "pbe",
+            ..MolecularNloRequest::default()
+        };
         let res = hyperpolarizability(
             &mut integrals,
             &NloMethod::KohnSham {

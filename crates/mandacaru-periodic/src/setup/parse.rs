@@ -746,7 +746,15 @@ fn create_setup_with(
         let pot = if let Some(ref pot) = species_potentials[species_idx] {
             pot
         } else {
-            species_potentials[species_idx].insert(LocalPotential::from_dataset(ctx, ds)?)
+            let made = match mandacaru_math::storage::Precision::parse(&input.precision)? {
+                mandacaru_math::storage::Precision::Float32 => {
+                    LocalPotential::from_dataset_in::<f32>(ctx, ds)?
+                }
+                mandacaru_math::storage::Precision::Float64 => {
+                    LocalPotential::from_dataset(ctx, ds)?
+                }
+            };
+            species_potentials[species_idx].insert(made)
         };
         potentials.push(pot.clone());
     }

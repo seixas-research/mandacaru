@@ -114,13 +114,19 @@ struct KOrbit {
 /// Computes the finite-$\mathbf{q}$ TD-DFT macroscopic dielectric function and EELS loss spectrum,
 /// in the scalar of the crystal's precision: a float32 crystal runs the transition densities, the
 /// response and the Dyson solves in float32, and only the spectrum (the report) is `f64`.
-pub fn eels_spectrum(
-    sampler: &Sampler<'_, f64>,
+pub fn eels_spectrum<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
     mesh: &MeshIndex,
     request: &EelsRequest,
-) -> Result<EelsSpectrum> {
+) -> Result<EelsSpectrum>
+where
+    Complex<R>: Scalar,
+{
     validate_request(mesh, request)?;
-    super::in_scalar!(sampler, |read| eels_in(read, mesh, request))
+    {
+        let read = sampler;
+        eels_in(read, mesh, request)
+    }
 }
 
 fn eels_in<R: PeriodicReal>(

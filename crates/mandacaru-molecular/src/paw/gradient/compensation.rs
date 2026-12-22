@@ -11,14 +11,15 @@
 //! rewriting of this form and is never differentiated.
 use super::{
     super::{atom_terms::Multipole, distance, harmonic, sphere, Setup, ELECTROSTATIC, IONIC},
-    radial::{local_slope, potential_slope, radial_gradient},
+    radial::{local_slope_in, potential_slope, radial_gradient},
     Occupied,
 };
 use crate::{real::MolecularReal, MolecularIntegrals};
 use mandacaru_math::{product, spline::Cubic, storage::SampleBlocks, Result};
 use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 use mandacaru_paw::{
-    multipole::shape_at, multipole::shape_potential_at, onecenter_radial::long_range_shape_spline,
+    multipole::shape_at, multipole::shape_potential_at_in,
+    onecenter_radial::long_range_shape_spline_in,
 };
 use nalgebra::{DMatrix, DMatrixView, DMatrixViewMut, DVector};
 use std::sync::Arc;
@@ -27,9 +28,10 @@ use std::sync::Arc;
 /// screened channel carries the spline of the potential's long-range part and
 /// has the short-range potential (bare minus long range) of a screened hybrid.
 ///
-/// The setup's tables (the block, the radius, the potential) are float64 and the field a channel
-/// evaluates is geometry, so it is float64 too; `lifted` is the block as the calculation's scalar
-/// reads it, rounded once.
+/// The setup's tables (the block, the radius, the potential spline) are stored as float64 numbers;
+/// `lifted` is the block as the calculation's scalar reads it, rounded once. The field and the
+/// gradient of a channel are evaluated in `R`: the offset from the atom (geometry, float64) and
+/// every table entry are rounded once where they are read.
 pub(super) struct Channel<'a, R: MolecularReal = f64> {
     pub atom: usize,
     pub l: usize,
@@ -90,7 +92,8 @@ pub(super) fn screened_channels<'a, R: MolecularReal>(
         let spline = match cache.iter().find(|(k, _)| *k == key) {
             Some((_, spline)) => spline.clone(),
             None => {
-                let spline = Arc::new(long_range_shape_spline(
+                // The table and its curvature are formed in the scalar of the calculation.
+                let spline = Arc::new(long_range_shape_spline_in::<R>(
                     &integrals.context,
                     largest,
                     channel.radius,
@@ -107,30 +110,46 @@ pub(super) fn screened_channels<'a, R: MolecularReal>(
 }
 impl<R: MolecularReal> Channel<'_, R> {
     /// `(value, slope)` of the radial potential at `r`.
-    fn radial(&self, r: f64) -> (f64, f64) {
-        let (value, slope) = potential_slope(r, self.radius, self.l);
+    fn radial(&self, r: R) -> (R, R) {
+        let (value, slope) = potential_slope(r, R::constant(self.radius), self.l);
         match &self.long_range {
             Some(long) => {
-                let (lv, ls) = long.value_slope(r);
+                let (lv, ls) = long.value_slope_in::<R>(r);
                 (value - lv, slope - ls)
             }
             None => (value, slope),
         }
     }
     /// The potential of the multipole at the offset `delta` from its atom.
-    pub fn field(&self, delta: [f64; 3]) -> f64 {
-        let r = distance(delta, [0.; 3]);
+    pub fn field(&self, delta: [f64; 3]) -> R {
+        let delta = delta.map(R::constant);
+        let r = distance(delta, [R::ZERO; 3]);
+        let radius = R::constant(self.radius);
         let value = match &self.long_range {
-            Some(long) => shape_potential_at(r, self.radius, self.l) - long.value_slope(r).0,
-            None => shape_potential_at(r, self.radius, self.l),
+            Some(long) => shape_potential_at_in(r, radius, self.l) - long.value_slope_in::<R>(r).0,
+            None => shape_potential_at_in(r, radius, self.l),
         };
         value * harmonic(self.l, self.m, delta)
     }
     /// Its gradient with respect to `delta`.
-    pub fn gradient(&self, delta: [f64; 3]) -> [f64; 3] {
-        let (value, slope) = self.radial(distance(delta, [0.; 3]));
+    pub fn gradient(&self, delta: [f64; 3]) -> [R; 3] {
+        let delta = delta.map(R::constant);
+        let (value, slope) = self.radial(distance(delta, [R::ZERO; 3]));
         radial_gradient(value, slope, self.l, self.m, delta)
     }
+}
+
+/// The shape of multipole `(l, m)` at a quadrature point of its own sphere, weighted:
+/// `g_l(r) Y_lm(offset) weight`, formed in `R` (the quadrature node, its offset and weight are
+/// geometry, each rounded once as it enters).
+fn weighted_shape<R: MolecularReal>(
+    (r, radius, weight): (f64, f64, f64),
+    (l, m): (usize, i32),
+    offset: [f64; 3],
+) -> R {
+    shape_at(R::constant(r), R::constant(radius), l)
+        * harmonic(l, m, offset.map(R::constant))
+        * R::constant(weight)
 }
 
 /// Moments and pair quadratures of the occupied orbitals.
@@ -172,7 +191,7 @@ pub(super) fn grid_field<R: MolecularReal>(
     let center = integrals.geometry.positions()[channel.atom];
     for (k, value) in out.iter_mut().enumerate() {
         let point = integrals.grid.point(k);
-        *value = R::constant(channel.field(std::array::from_fn(|i| point[i] - center[i])));
+        *value = channel.field(std::array::from_fn(|i| point[i] - center[i]));
     }
 }
 
@@ -194,8 +213,8 @@ pub(super) fn coupling<R: MolecularReal>(
     }
     let nch = channels.len();
     let positions = integrals.geometry.positions();
-    let mut u = DMatrix::<f64>::zeros(nch, nch);
-    let mut ionic = vec![0.; nch];
+    let mut u = DMatrix::<R>::zeros(nch, nch);
+    let mut ionic = vec![R::ZERO; nch];
     for (b, &s) in setup.atoms.iter().enumerate() {
         let radius = setup.species[s].compensation_radius;
         sphere(
@@ -207,7 +226,7 @@ pub(super) fn coupling<R: MolecularReal>(
             |offset, r, weight| {
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
                 for (j, cj) in channels.iter().enumerate().filter(|(_, c)| c.atom == b) {
-                    let density = shape_at(r, radius, cj.l) * harmonic(cj.l, cj.m, offset) * weight;
+                    let density = weighted_shape::<R>((r, radius, weight), (cj.l, cj.m), offset);
                     for (i, ci) in channels.iter().enumerate() {
                         let delta = std::array::from_fn(|k| point[k] - positions[ci.atom][k]);
                         u[(i, j)] += ci.field(delta) * density;
@@ -224,25 +243,28 @@ pub(super) fn coupling<R: MolecularReal>(
             IONIC[2],
             |offset, r, weight| {
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
-                let value: f64 = setup
+                let value = setup
                     .atoms
                     .iter()
                     .enumerate()
                     .filter(|(a, _)| *a != b)
-                    .map(|(a, &sa)| setup.species[sa].local(distance(point, positions[a])))
-                    .sum();
+                    .map(|(a, &sa)| {
+                        let delta: [f64; 3] = std::array::from_fn(|k| point[k] - positions[a][k]);
+                        setup.species[sa].local_in(distance(delta.map(R::constant), [R::ZERO; 3]))
+                    })
+                    .fold(R::ZERO, |sum, v| sum + v);
+                let offset_in = offset.map(R::constant);
                 for (i, ch) in channels.iter().enumerate().filter(|(_, c)| c.atom == b) {
-                    ionic[i] +=
-                        weight * value * shape_at(r, radius, ch.l) * harmonic(ch.l, ch.m, offset);
+                    ionic[i] += R::constant(weight)
+                        * value
+                        * shape_at(R::constant(r), R::constant(radius), ch.l)
+                        * harmonic(ch.l, ch.m, offset_in);
                 }
                 Ok(())
             },
         )?;
     }
-    Ok((
-        u.map(R::constant),
-        ionic.into_iter().map(R::constant).collect(),
-    ))
+    Ok((u, ionic))
 }
 
 /// `electrostatics` is the setup's own `(U, ionic)` for these `channels`, when the caller has it:
@@ -400,9 +422,9 @@ pub(super) fn electrostatic_force<R: MolecularReal>(
             |offset, r, weight| {
                 let mut any_non_zero = false;
                 for (idx, &(_, l, m)) in b_channels.iter().enumerate() {
-                    let val = shape_at(r, radius, l) * harmonic(l, m, offset) * weight;
-                    a_j[idx] = R::constant(val);
-                    if val != 0. {
+                    let val = weighted_shape::<R>((r, radius, weight), (l, m), offset);
+                    a_j[idx] = val;
+                    if val != R::ZERO {
                         any_non_zero = true;
                     }
                 }
@@ -429,7 +451,7 @@ pub(super) fn electrostatic_force<R: MolecularReal>(
                     let delta = std::array::from_fn(|k| point[k] - positions[ci.atom][k]);
                     let gradient = ci.gradient(delta);
                     for axis in 0..3 {
-                        let value = R::constant(gradient[axis]) * src;
+                        let value = gradient[axis] * src;
                         force[3 * ci.atom + axis] -= value;
                         force[3 * b + axis] += value;
                     }
@@ -474,6 +496,7 @@ pub(super) fn ionic_force<R: MolecularReal>(
             IONIC[2],
             |offset, r, weight| {
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
+                let offset_in = offset.map(R::constant);
                 let source: R = chunked_sum(
                     channels
                         .iter()
@@ -481,8 +504,8 @@ pub(super) fn ionic_force<R: MolecularReal>(
                         .filter(|(_, c)| c.atom == b)
                         .map(|(i, c)| {
                             coefficient[i]
-                                * R::constant(shape_at(r, radius, c.l))
-                                * R::constant(harmonic(c.l, c.m, offset))
+                                * shape_at(R::constant(r), R::constant(radius), c.l)
+                                * harmonic(c.l, c.m, offset_in)
                                 * R::constant(weight)
                         }),
                 );
@@ -491,10 +514,11 @@ pub(super) fn ionic_force<R: MolecularReal>(
                 }
                 for (a, &sa) in setup.atoms.iter().enumerate().filter(|(a, _)| *a != b) {
                     let delta: [f64; 3] = std::array::from_fn(|k| point[k] - positions[a][k]);
-                    let d = distance(delta, [0.; 3]);
-                    let slope = R::constant(local_slope(&setup.species[sa], d));
+                    let delta = delta.map(R::constant);
+                    let d = distance(delta, [R::ZERO; 3]);
+                    let slope = local_slope_in(&setup.species[sa], d);
                     for axis in 0..3 {
-                        let value = source * slope * R::constant(delta[axis]) / R::constant(d);
+                        let value = source * slope * delta[axis] / d;
                         force[3 * a + axis] -= value;
                         force[3 * b + axis] += value;
                     }
@@ -531,7 +555,7 @@ pub(super) fn field_force<R: MolecularReal>(
             let delta = std::array::from_fn(|i| point[i] - center[i]);
             let gradient = channel.gradient(delta);
             for axis in 0..3 {
-                sum[axis].add(-(w * R::constant(gradient[axis])));
+                sum[axis].add(-(w * gradient[axis]));
             }
         }
         sum.map(|s| s.value())
@@ -561,13 +585,13 @@ pub(super) fn electrostatic_pairs<R: MolecularReal>(
     setup: &Setup,
     integrals: &MolecularIntegrals<R>,
     channels: &[Channel<'_, R>],
-) -> Result<Vec<f64>> {
+) -> Result<Vec<R>> {
     let positions = integrals.geometry.positions();
     let n_atoms = setup.atoms.len();
     let nch = channels.len();
-    let compute_atom = |b: usize| -> Result<Vec<f64>> {
+    let compute_atom = |b: usize| -> Result<Vec<R>> {
         let radius = setup.species[setup.atoms[b]].compensation_radius;
-        let mut pairs = vec![0.; nch * nch * 3];
+        let mut pairs = vec![R::ZERO; nch * nch * 3];
         let own: Vec<(usize, usize, i32)> = channels
             .iter()
             .enumerate()
@@ -582,15 +606,15 @@ pub(super) fn electrostatic_pairs<R: MolecularReal>(
         // components of every multipole of another atom and `shapes` the weighted shapes of the
         // sphere's own multipoles; one product per block adds their outer sums to `sums`.
         let rows = 3 * other.len();
-        let mut slopes = vec![0.; rows * ELECTROSTATIC_BLOCK];
-        let mut shapes = vec![0.; own.len() * ELECTROSTATIC_BLOCK];
-        let mut sums = DMatrix::<f64>::zeros(rows, own.len());
+        let mut slopes = vec![R::ZERO; rows * ELECTROSTATIC_BLOCK];
+        let mut shapes = vec![R::ZERO; own.len() * ELECTROSTATIC_BLOCK];
+        let mut sums = DMatrix::<R>::zeros(rows, own.len());
         let mut held = 0;
-        let flush = |held: usize, slopes: &[f64], shapes: &[f64], sums: &mut DMatrix<f64>| {
+        let flush = |held: usize, slopes: &[R], shapes: &[R], sums: &mut DMatrix<R>| {
             if held > 0 {
                 let slopes = DMatrixView::from_slice(&slopes[..rows * held], rows, held);
                 let shapes = DMatrixView::from_slice(&shapes[..own.len() * held], own.len(), held);
-                sums.gemm(1., &slopes, &shapes.transpose(), 1.);
+                sums.gemm(R::ONE, &slopes, &shapes.transpose(), R::ONE);
             }
         };
         sphere(
@@ -603,8 +627,8 @@ pub(super) fn electrostatic_pairs<R: MolecularReal>(
                 let column = &mut shapes[held * own.len()..(held + 1) * own.len()];
                 let mut any_non_zero = false;
                 for (value, &(_, l, m)) in column.iter_mut().zip(&own) {
-                    *value = shape_at(r, radius, l) * harmonic(l, m, offset) * weight;
-                    any_non_zero |= *value != 0.;
+                    *value = weighted_shape::<R>((r, radius, weight), (l, m), offset);
+                    any_non_zero |= *value != R::ZERO;
                 }
                 if !any_non_zero {
                     return Ok(());
@@ -634,7 +658,7 @@ pub(super) fn electrostatic_pairs<R: MolecularReal>(
         }
         Ok(pairs)
     };
-    let mut total = vec![0.; nch * nch * 3];
+    let mut total = vec![R::ZERO; nch * nch * 3];
     integrals
         .context
         .run(|| {
@@ -661,7 +685,7 @@ pub(super) fn electrostatic_pairs<R: MolecularReal>(
 /// [`electrostatic_pairs`].
 pub(super) fn electrostatic_apply<R: MolecularReal>(
     channels: &[Channel<'_, R>],
-    pairs: &[f64],
+    pairs: &[R],
     weights: &DMatrix<R>,
     atoms: usize,
 ) -> Vec<R> {
@@ -677,7 +701,7 @@ pub(super) fn electrostatic_apply<R: MolecularReal>(
                 continue;
             }
             for (axis, e) in entry.iter().enumerate() {
-                let value = w * R::constant(*e);
+                let value = w * *e;
                 force[3 * ci.atom + axis] -= value;
                 force[3 * cj.atom + axis] += value;
             }
@@ -694,10 +718,10 @@ pub(super) fn ionic_pairs<R: MolecularReal>(
     setup: &Setup,
     integrals: &MolecularIntegrals<R>,
     channels: &[Channel<'_, R>],
-) -> Result<Vec<f64>> {
+) -> Result<Vec<R>> {
     let positions = integrals.geometry.positions();
     let atoms = setup.atoms.len();
-    let mut pairs = vec![0.; channels.len() * atoms * 3];
+    let mut pairs = vec![R::ZERO; channels.len() * atoms * 3];
     for (b, &s) in setup.atoms.iter().enumerate() {
         let radius = setup.species[s].compensation_radius;
         let own: Vec<usize> = (0..channels.len())
@@ -714,19 +738,20 @@ pub(super) fn ionic_pairs<R: MolecularReal>(
             IONIC[2],
             |offset, r, weight| {
                 let point: [f64; 3] = std::array::from_fn(|i| positions[b][i] + offset[i]);
-                let sources: Vec<f64> = own
+                let sources: Vec<R> = own
                     .iter()
                     .map(|&i| {
                         let c = &channels[i];
-                        shape_at(r, radius, c.l) * harmonic(c.l, c.m, offset) * weight
+                        weighted_shape::<R>((r, radius, weight), (c.l, c.m), offset)
                     })
                     .collect();
                 for (a, &sa) in setup.atoms.iter().enumerate().filter(|(a, _)| *a != b) {
                     let delta: [f64; 3] = std::array::from_fn(|k| point[k] - positions[a][k]);
-                    let d = distance(delta, [0.; 3]);
-                    let slope = local_slope(&setup.species[sa], d);
+                    let delta = delta.map(R::constant);
+                    let d = distance(delta, [R::ZERO; 3]);
+                    let slope = local_slope_in(&setup.species[sa], d);
                     for (&i, &source) in own.iter().zip(&sources) {
-                        if source == 0. {
+                        if source == R::ZERO {
                             continue;
                         }
                         for axis in 0..3 {
@@ -744,7 +769,7 @@ pub(super) fn ionic_pairs<R: MolecularReal>(
 /// The force of [`ionic_force`] for `coefficient`, from the `pairs` of [`ionic_pairs`].
 pub(super) fn ionic_apply<R: MolecularReal>(
     channels: &[Channel<'_, R>],
-    pairs: &[f64],
+    pairs: &[R],
     coefficient: &[R],
     atoms: usize,
 ) -> Vec<R> {
@@ -755,7 +780,7 @@ pub(super) fn ionic_apply<R: MolecularReal>(
         }
         for a in (0..atoms).filter(|&a| a != c.atom) {
             for axis in 0..3 {
-                let value = coefficient[i] * R::constant(pairs[(i * atoms + a) * 3 + axis]);
+                let value = coefficient[i] * pairs[(i * atoms + a) * 3 + axis];
                 force[3 * a + axis] -= value;
                 force[3 * c.atom + axis] += value;
             }
@@ -806,7 +831,7 @@ pub(super) fn field_pairs<R: MolecularReal>(
                     let delta = std::array::from_fn(|i| point[i] - center[i]);
                     let g = channels[a].gradient(delta);
                     for axis in 0..3 {
-                        gradient[axis][k] = R::constant(g[axis]);
+                        gradient[axis][k] = g[axis];
                     }
                 }
                 for (axis, weights) in gradient.iter().enumerate() {

@@ -15,7 +15,9 @@ use mandacaru_math::{Context, Result};
 use mandacaru_paw::{
     atom_terms::view,
     data::Species,
-    onecenter_xc::{Hessian, OperatorSeries, PauliSeries, PauliTapes, SphereXc, SPHERE_DEGREE},
+    onecenter_xc::{
+        AngularRule, Hessian, OperatorSeries, PauliSeries, PauliTapes, SphereXc, SPHERE_DEGREE,
+    },
     pair_tables::layout,
 };
 use nalgebra::DMatrix;
@@ -33,9 +35,16 @@ pub struct XcRemainder<R> {
 
 impl<R: PeriodicReal> XcRemainder<R> {
     /// The sphere of `species` (read on its dual partial waves) for `functional`, its reference
-    /// energy and potential taken with the evaluator's rule.
-    pub fn new(ctx: &Context, species: &Species, functional: &str) -> Result<Self> {
-        let sphere = R::sphere_xc(species, functional, SPHERE_DEGREE)?;
+    /// energy and potential taken with the evaluator's rule: the angular `rule` of the crystal's
+    /// lattice ([`mandacaru_paw::onecenter_xc::lattice_sphere_rule`]), the Cartesian Lebedev rule
+    /// for `None` (a molecule).
+    pub fn new(
+        ctx: &Context,
+        species: &Species,
+        functional: &str,
+        rule: Option<&AngularRule>,
+    ) -> Result<Self> {
+        let sphere = R::sphere_xc(species, functional, SPHERE_DEGREE, rule)?;
         let real = layout(&view(species));
         let n = real.len();
         let mut d0 = DMatrix::<f64>::zeros(n, n);

@@ -10,41 +10,56 @@
 use super::{
     invalid,
     onecenter::{Basis as ProjectorBasis, Channel as WaveChannel},
-    onecenter_terms::{frozen_terms, Occupied, SphereExchange},
+    onecenter_terms::{frozen_terms_in, lit, Occupied, SphereExchange},
     pair_tables::{check, pair_tensor, Projector, SpeciesView, Tables, POINTS},
     screened_polarization::Polarization,
 };
-use mandacaru_math::{linalg::real_eigen, product, spline::simpson_weights, Context, Result};
+use mandacaru_math::{
+    linalg::real_eigen, product, raised_tolerance, smearing::Erfc, spline::simpson_weights,
+    Context, Real, Result,
+};
+use mandacaru_models::xc::Scalar;
 use nalgebra::DMatrix;
+
+/// The scalars the one-center screened terms of a species can be formed in: the arithmetic of the
+/// radial kernels, the error function and the semilocal exchange functionals.
+pub trait ScreenedReal: Real + Erfc + Scalar {}
+impl<T: Real + Erfc + Scalar> ScreenedReal for T {}
 
 /// The long-range part `erf(omega R)/R` of the Coulomb kernel, contracted once
 /// with every pair table: `ae[l][pair][i] = w_i (K_l (w rho_pair))_i`, so that the
 /// long-range form of two pair densities is a dot product.
-pub struct LongRange {
-    pub ae: Vec<Vec<Vec<f64>>>,
-    pub compensated: Vec<Vec<Vec<f64>>>,
+pub struct LongRange<R: Real = f64> {
+    pub ae: Vec<Vec<Vec<R>>>,
+    pub compensated: Vec<Vec<Vec<R>>>,
 }
-impl LongRange {
-    fn new(ctx: &Context, t: &Tables, omega: f64) -> Result<Self> {
+impl<R: Real + Erfc> LongRange<R> {
+    fn new(ctx: &Context, t: &Tables<R>, omega: f64) -> Result<Self> {
         let levels: Vec<usize> = (0..=t.lmax).collect();
-        let kernels = crate::onecenter_radial::long_range_radial_kernel(
-            ctx, &t.r, &t.r, &levels, omega, None,
+        let kernels = crate::onecenter_radial::long_range_radial_kernel_rows_in(
+            ctx,
+            &t.r,
+            &t.r,
+            &levels,
+            omega,
+            None,
+            0..t.r.len(),
         )?;
-        let weights: Vec<f64> = simpson_weights(&t.r)?
+        let weights: Vec<R> = simpson_weights(&t.r)?
             .into_iter()
             .zip(&t.r)
             .map(|(w, &r)| w * r * r)
             .collect();
-        let contract = |kernel: &[f64], pair: &[f64]| -> Vec<f64> {
-            let weighted: Vec<f64> = pair.iter().zip(&weights).map(|(v, w)| v * w).collect();
+        let contract = |kernel: &[R], pair: &[R]| -> Vec<R> {
+            let weighted: Vec<R> = pair.iter().zip(&weights).map(|(v, w)| *v * *w).collect();
             (0..POINTS)
                 .map(|i| {
                     weights[i]
                         * kernel[i * POINTS..(i + 1) * POINTS]
                             .iter()
                             .zip(&weighted)
-                            .map(|(k, v)| k * v)
-                            .sum::<f64>()
+                            .map(|(k, v)| *k * *v)
+                            .fold(-R::ZERO, |sum, term| sum + term)
                 })
                 .collect()
         };
@@ -65,12 +80,19 @@ impl LongRange {
                 .collect(),
         })
     }
+}
+impl<R: Real> LongRange<R> {
     /// The long-range form of the pair densities `ab` and `cd` at level `l`, from
     /// their raw tables and the contracted ones, averaged over the two orders (the
     /// kernel is symmetric; this removes the round-off).
-    pub fn form(raw: [&[f64]; 2], contracted: [&[f64]; 2]) -> f64 {
-        let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(a, b)| a * b).sum() };
-        0.5 * (dot(raw[0], contracted[1]) + dot(raw[1], contracted[0]))
+    pub fn form(raw: [&[R]; 2], contracted: [&[R]; 2]) -> R {
+        let dot = |a: &[R], b: &[R]| -> R {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| *a * *b)
+                .fold(-R::ZERO, |sum, x| sum + x)
+        };
+        R::constant(0.5) * (dot(raw[0], contracted[1]) + dot(raw[1], contracted[0]))
     }
 }
 /// The one-center terms of a screened hybrid for one species, geometry independent.
@@ -100,6 +122,22 @@ pub fn screened(
     projectors: &[Projector],
     omega: f64,
 ) -> Result<ScreenedAtom> {
+    screened_in::<f64>(ctx, species, projectors, omega)
+}
+
+/// [`screened`] formed in the scalar `R`: the species' float64 tables enter `R` rounded once, and
+/// the pair tables, the long-range kernel, the eigenproblem of the pair tensor, the frozen
+/// semilocal exchange and the core-valence exchange are `R`'s (at `f64` the same operations).
+/// The result is stored as the exact float64 widenings of the `R` numbers (the species' table
+/// convention), so a calculation in `R` reads them back without rounding. The threshold below
+/// which an eigenvalue of the pair tensor is dropped, `1e-10` of the largest, is never below the
+/// rounding of `R`.
+pub fn screened_in<R: ScreenedReal>(
+    ctx: &Context,
+    species: &SpeciesView<'_>,
+    projectors: &[Projector],
+    omega: f64,
+) -> Result<ScreenedAtom> {
     if !omega.is_finite() || omega < 0. {
         return Err(invalid("the screening of a hybrid must be nonnegative"));
     }
@@ -113,7 +151,7 @@ pub fn screened(
             .and_then(|v| v.checked_add(product(&[POINTS, POINTS, lmax + 1, 8]).ok()?))
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let tables = Tables::new(species, projectors)?;
+    let tables = Tables::<R>::new(species, projectors)?;
     let long_range = if omega > 0. {
         Some(LongRange::new(ctx, &tables, omega)?)
     } else {
@@ -121,24 +159,34 @@ pub fn screened(
     };
     let w = pair_tensor(&tables, long_range.as_ref())?;
     let (values, vectors) = real_eigen(w)?;
-    let floor = values.iter().map(|v| v.abs()).fold(0., f64::max) * 1e-10;
+    let floor = values
+        .iter()
+        .map(|v| v.mag())
+        .fold(R::ZERO, |m, v| nalgebra::RealField::max(m, v))
+        * raised_tolerance::<R>(1e-10, 16);
     let keep: Vec<_> = values
         .iter()
         .enumerate()
-        .filter(|(_, v)| v.abs() > floor)
+        .filter(|(_, v)| v.mag() > floor)
         .map(|(i, _)| i)
         .collect();
-    let polarization = Polarization::new(species, projectors, omega)?;
-    let (constant, blocks) = frozen_exchange(ctx, species, SphereExchange::ShortRange(omega))?;
+    let polarization = Polarization::new_in::<R>(species, projectors, omega)?;
+    let (constant, blocks) = frozen_exchange::<R>(ctx, species, SphereExchange::ShortRange(omega))?;
     let mut v = projector_layout(projectors, &blocks, p);
-    let mut core_exchange = DMatrix::zeros(p, p);
+    let mut core_exchange = DMatrix::<R>::zeros(p, p);
     if let Some(core) = species.frozen_core {
+        let knots: Vec<R> = species.knots.iter().map(|k| lit::<R>(*k)).collect();
         let mut channel_blocks = Vec::with_capacity(species.channels.len());
         for ch in &species.channels {
+            let waves: Vec<Vec<R>> = ch
+                .ae
+                .iter()
+                .map(|w| w.iter().map(|x| lit::<R>(*x)).collect())
+                .collect();
             let block = if omega > 0. {
-                core.screened_exchange(ctx, species.knots, ch.l, &ch.ae, omega)?
+                core.screened_exchange_in(ctx, &knots, ch.l, &waves, omega)?
             } else {
-                core.exchange(species.knots, ch.l, &ch.ae)?
+                core.exchange_in(&knots, ch.l, &waves)?
             };
             channel_blocks.push(block);
         }
@@ -156,19 +204,23 @@ pub fn screened(
             .iter()
             .map(|&k| {
                 DMatrix::from_fn(p, p, |a, b| {
-                    0.5 * (vectors[(a * p + b, k)] + vectors[(b * p + a, k)])
+                    (lit::<R>(0.5) * (vectors[(a * p + b, k)] + vectors[(b * p + a, k)])).report()
                 })
             })
             .collect(),
-        weights: keep.iter().map(|&k| values[k]).collect(),
-        v,
-        core_exchange,
-        constant,
+        weights: keep.iter().map(|&k| values[k].report()).collect(),
+        v: v.map(|x| x.report()),
+        core_exchange: core_exchange.map(|x| x.report()),
+        constant: constant.report(),
         polarization,
     })
 }
 /// The channel blocks `blocks` as one matrix in the projector layout.
-fn projector_layout(projectors: &[Projector], blocks: &[DMatrix<f64>], p: usize) -> DMatrix<f64> {
+fn projector_layout<R: Real>(
+    projectors: &[Projector],
+    blocks: &[DMatrix<R>],
+    p: usize,
+) -> DMatrix<R> {
     let mut v = DMatrix::zeros(p, p);
     for (a, pa) in projectors.iter().enumerate() {
         for (b, pb) in projectors.iter().enumerate() {
@@ -194,18 +246,33 @@ pub fn screened_hybrid(
     omega: f64,
     fraction: f64,
 ) -> Result<ScreenedAtom> {
-    let mut atom = screened(ctx, species, projectors, omega)?;
+    screened_hybrid_in::<f64>(ctx, species, projectors, omega, fraction)
+}
+
+/// [`screened_hybrid`] formed in the scalar `R` ([`screened_in`]); the replacement terms, their
+/// division by `fraction` and the polarization's replacement weight (`1/fraction` rounded once
+/// into `R` and stored widened) are `R`'s.
+pub fn screened_hybrid_in<R: ScreenedReal>(
+    ctx: &Context,
+    species: &SpeciesView<'_>,
+    projectors: &[Projector],
+    omega: f64,
+    fraction: f64,
+) -> Result<ScreenedAtom> {
+    let mut atom = screened_in::<R>(ctx, species, projectors, omega)?;
     if omega > 0. {
         if !fraction.is_finite() || fraction <= 0. || fraction > 1. {
             return Err(invalid(
                 "the exact-exchange fraction of a screened hybrid must be in (0, 1]",
             ));
         }
-        let (constant, blocks) = frozen_exchange(ctx, species, SphereExchange::Replacement)?;
+        let (constant, blocks) = frozen_exchange::<R>(ctx, species, SphereExchange::Replacement)?;
         let p = projectors.len();
-        atom.constant -= constant / fraction;
-        atom.polarization.replacing(1. / fraction);
-        atom.v -= projector_layout(projectors, &blocks, p) / fraction;
+        let fraction = lit::<R>(fraction);
+        atom.constant = (lit::<R>(atom.constant) - constant / fraction).report();
+        atom.polarization.replacing((R::ONE / fraction).report());
+        let replaced = projector_layout(projectors, &blocks, p) / fraction;
+        atom.v = (atom.v.map(lit::<R>) - replaced).map(|x| x.report());
     }
     Ok(atom)
 }
@@ -218,40 +285,41 @@ pub fn screened_hybrid(
 /// The reference density matrix of a channel need not be diagonal in the projector
 /// basis, so its waves are rotated to the eigenvectors of that matrix, where it is
 /// the occupation list [`frozen_exchange_terms`] takes, and `V` is rotated back.
-fn frozen_exchange(
+fn frozen_exchange<R: ScreenedReal>(
     ctx: &Context,
     species: &SpeciesView<'_>,
     exchange: SphereExchange,
-) -> Result<(f64, Vec<DMatrix<f64>>)> {
+) -> Result<(R, Vec<DMatrix<R>>)> {
     let grid = species.knots;
     let n = grid.len();
     let mut order: Vec<usize> = (0..species.channels.len()).collect();
     order.sort_by_key(|&idx| species.channels[idx].l);
     let mut rotated = Vec::new();
+    let floor = -raised_tolerance::<R>(1e-10, 64);
     for ch in &species.channels {
         let refs = ch.ae.len();
-        let eigen = nalgebra::SymmetricEigen::new(ch.reference.clone());
-        let mix = |waves: &[&[f64]]| -> Vec<f64> {
-            let mut out = vec![0.; refs * n];
+        let eigen = nalgebra::SymmetricEigen::new(ch.reference.map(lit::<R>));
+        let mix = |waves: &[&[f64]]| -> Vec<R> {
+            let mut out = vec![R::ZERO; refs * n];
             for k in 0..refs {
                 for (i, wave) in waves.iter().enumerate() {
                     let weight = eigen.eigenvectors[(i, k)];
                     for (slot, value) in out[k * n..(k + 1) * n].iter_mut().zip(wave.iter()) {
-                        *slot += weight * value;
+                        *slot += weight * lit::<R>(*value);
                     }
                 }
             }
             out
         };
-        if eigen.eigenvalues.iter().any(|o| *o < -1e-10) {
+        if eigen.eigenvalues.iter().any(|o| *o < floor) {
             return Err(invalid("a PAW reference density matrix must be positive"));
         }
-        let occupations: Vec<f64> = eigen
+        let occupations: Vec<R> = eigen
             .eigenvalues
             .iter()
-            .map(|o| o.max(0.) * (2 * ch.l + 1) as f64)
+            .map(|o| nalgebra::RealField::max(*o, R::ZERO) * lit::<R>((2 * ch.l + 1) as f64))
             .collect();
-        let identity: Vec<f64> = DMatrix::<f64>::identity(refs, refs)
+        let identity: Vec<R> = DMatrix::<R>::identity(refs, refs)
             .transpose()
             .as_slice()
             .to_vec();
@@ -263,7 +331,7 @@ fn frozen_exchange(
             eigen.eigenvectors,
         ));
     }
-    let occupied: Vec<Occupied<'_>> = species
+    let occupied: Vec<Occupied<'_, R>> = species
         .channels
         .iter()
         .zip(&rotated)
@@ -274,13 +342,13 @@ fn frozen_exchange(
                 ae,
                 ps,
                 vanderbilt: identity,
-                r_cut: ch.radius,
+                r_cut: lit::<R>(ch.radius),
             },
             occupations,
             projector_radius: ch.radius,
         })
         .collect();
-    let (constant, blocks) = frozen_terms(
+    let (constant, blocks) = frozen_terms_in(
         ctx,
         grid,
         species.core_density,
@@ -342,7 +410,7 @@ mod tests {
             compensation_radius: 1.5,
         };
         let (constant, matrices) =
-            frozen_exchange(&ctx, &view, SphereExchange::ShortRange(0.11)).unwrap();
+            frozen_exchange::<f64>(&ctx, &view, SphereExchange::ShortRange(0.11)).unwrap();
         assert!(constant.is_finite());
         assert_eq!(matrices.len(), 2);
         assert!(matrices.iter().all(|m| m[(0, 0)].is_finite()));

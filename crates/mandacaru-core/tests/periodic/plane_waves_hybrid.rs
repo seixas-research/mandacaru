@@ -1,9 +1,9 @@
 //! The screened hybrid HSE06 on plane waves: H2 in a small periodic box (bound, a gap above PBE's, a negative
 //! exchange energy) and silicon at Gamma (converged at both precisions, a Hermitian exchange
-//! operator), with their forces and stress, and H2 alone in a box with the screened interaction cut at half the box. The reduced meshes, the band path and the rVV10 pairing are in `plane_waves_hybrid_reduced`, `_bands` and `_rvv10`.
+//! operator), with their forces and stress, and H2 alone in a box with the screened interaction of open space. The reduced meshes, the band path and the rVV10 pairing are in `plane_waves_hybrid_reduced`, `_bands` and `_rvv10`.
 
 use crate::setup_support::{self, Spec};
-use mandacaru_math::{fft::Fft3, Context, Real};
+use mandacaru_math::{fft::Fft3, Context};
 use mandacaru_periodic::{
     plane_waves::{
         self, build_exchange, species_tables, Basis, Divergence, PlaneWaveResult, Projections,
@@ -23,7 +23,7 @@ const CUTOFF: f64 = 5.;
 
 /// Hydrogen atoms in a cubic box of 8 Bohr on the Gamma point: two, `separation` Bohr apart
 /// along `z`, or one spin-polarized atom.
-fn hydrogen<R: Real>(
+fn hydrogen<R: PeriodicReal>(
     ctx: &Context,
     functional: &'static str,
     separation: Option<f64>,
@@ -56,7 +56,7 @@ fn hydrogen<R: Real>(
 }
 
 /// Silicon (two atoms) at Gamma with the grid of `cutoff`.
-fn silicon<R: Real>(
+fn silicon<R: PeriodicReal>(
     ctx: &Context,
     functional: &'static str,
     cutoff: f64,
@@ -70,7 +70,7 @@ fn silicon<R: Real>(
     medium(ctx, &spec)
 }
 
-fn medium<R: Real>(ctx: &Context, spec: &Spec) -> (PeriodicSetup, Crystal<R>) {
+fn medium<R: PeriodicReal>(ctx: &Context, spec: &Spec) -> (PeriodicSetup, Crystal<R>) {
     let (input, datasets) = spec.input(ctx);
     let setup = create_medium_setup(ctx, input, datasets).unwrap();
     let crystal = setup.medium_in::<R>(ctx).unwrap();
@@ -302,8 +302,16 @@ fn hse06_spin_polarized_atom_has_no_force_and_an_isotropic_stress() {
 }
 
 /// H2 alone in a box of 15 Bohr (the box rule: twice the extent of the pair plus its tails) with the
-/// screened interaction cut at half the box, `solve` of the sphere and grid exchange together.
+/// screened interaction of open space, `solve` of the sphere and grid exchange together.
 fn isolated_h2(functional: &'static str, tolerance: f64) -> PlaneWaveResult<f64> {
+    isolated_h2_at::<f64>(functional, tolerance)
+}
+
+/// [`isolated_h2`] at the precision `R`.
+fn isolated_h2_at<R: PeriodicReal>(functional: &'static str, tolerance: f64) -> PlaneWaveResult<R>
+where
+    num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+{
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let side = 15.;
     let mut spec = setup_support::silicon();
@@ -324,7 +332,7 @@ fn isolated_h2(functional: &'static str, tolerance: f64) -> PlaneWaveResult<f64>
         .unwrap()
         .with_open_boundaries()
         .unwrap();
-    let crystal = setup.medium_in::<f64>(&ctx).unwrap();
+    let crystal = setup.medium_in::<R>(&ctx).unwrap();
     let asked = request(3., Some(1));
     let result = plane_waves::solve(
         &setup,
@@ -338,7 +346,7 @@ fn isolated_h2(functional: &'static str, tolerance: f64) -> PlaneWaveResult<f64>
 }
 
 #[test]
-fn hse06_isolated_h2_lowers_the_energy_with_the_screened_interaction_cut_at_half_the_box() {
+fn hse06_isolated_h2_lowers_the_energy_with_the_screened_interaction_of_open_space() {
     let pbe = isolated_h2("pbe", 1e-5);
     let hse = isolated_h2("hse06", 1e-5);
     let shift = (hse.energy - pbe.energy) * EV;
@@ -350,4 +358,21 @@ fn hse06_isolated_h2_lowers_the_energy_with_the_screened_interaction_cut_at_half
     // A hybrid lowers the energy of H2 (about -0.1 eV against the semilocal total); the periodic
     // images of an 8 Bohr box with the uncut kernel give the opposite sign (+0.09 eV).
     assert!(shift < -0.05 && shift > -0.3, "{shift}");
+}
+
+#[test]
+fn hse06_isolated_h2_in_float32_is_the_float64_one_to_its_rounding() {
+    // The open-space exchange (the screened Hockney solve on the box) runs in the scalar of the
+    // crystal: the float32 energy and exchange are the float64 ones to float32 rounding.
+    let wide = isolated_h2_at::<f64>("hse06", 1e-5);
+    let narrow = isolated_h2_at::<f32>("hse06", 1e-4);
+    let energy = f64::from(narrow.energy) - wide.energy;
+    let exchange = f64::from(narrow.exchange_energy) - wide.exchange_energy;
+    println!(
+        "isolated H2 HSE06 float32 against float64: energy {energy:.2e} Ha, exchange {exchange:.2e} Ha"
+    );
+    assert!(
+        energy.abs() < 4e-4 && exchange.abs() < 4e-4,
+        "{energy} {exchange}"
+    );
 }

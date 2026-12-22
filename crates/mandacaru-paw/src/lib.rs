@@ -13,7 +13,7 @@ pub mod digest;
 pub mod engine_spin_orbit;
 pub mod fields;
 pub mod generate;
-mod lebedev;
+pub mod lebedev;
 pub mod local_split;
 pub mod meta_sphere;
 pub mod momentum;

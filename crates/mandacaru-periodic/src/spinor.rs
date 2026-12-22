@@ -24,48 +24,7 @@ pub fn exchange_correlation(
     fields: &[f64],
     tau: Option<&[f64]>,
 ) -> Result<super::fields::Terms> {
-    exchange_correlation_with(c, solver::GridFftRef::Float64(fft), fields, tau)
-}
-
-pub(crate) fn exchange_correlation_with(
-    c: &Crystal,
-    fft: solver::GridFftRef<'_>,
-    fields: &[f64],
-    tau: Option<&[f64]>,
-) -> Result<super::fields::Terms> {
-    let fft = match fft {
-        solver::GridFftRef::Float64(fft) => return exchange_correlation_in(c, fft, fields, tau),
-        fft => fft,
-    };
-    if c.time_reversal {
-        return super::fields::evaluate_with(c, fft, fields, tau, 1);
-    }
-    if let Some(tau) = tau {
-        return meta_exchange_correlation(c, fft, fields, tau);
-    }
-    let n = c.grid.index.points();
-    let kind = mandacaru_models::functional(&c.functional)?.semilocal;
-    let mut pauli = c.context.copy_slice(fields)?;
-    for k in 0..n {
-        pauli.as_mut_slice()[k] += c.core.as_slice()[k];
-    }
-    let lifted = mandacaru_models::noncollinear_xc::evaluate_on(
-        &c.context,
-        &c.grid,
-        &mut solver::Spectral::new(c, fft)?,
-        pauli.as_slice(),
-        &c.functional,
-        c.relativistic && kind.relativistic_exchange(),
-        true,
-    )?;
-    Ok(super::fields::Terms {
-        energy: lifted.energy,
-        potential: lifted.potentials,
-        kinetic_potential: None,
-        gradients: lifted.gradients,
-        flux: lifted.flux,
-        nonlocal_source: lifted.nonlocal_source,
-    })
+    exchange_correlation_in(c, fft, fields, tau)
 }
 
 /// [`exchange_correlation`] in the scalar `R` of the crystal.
@@ -121,41 +80,6 @@ pub(crate) fn exchange_correlation_in<R: PeriodicReal>(
         kinetic_potential: None,
         gradients: lifted.gradients,
         flux: lifted.flux,
-        nonlocal_source: lifted.nonlocal_source,
-    })
-}
-
-/// The spinor meta-GGA (r2SCAN, r2SCAN+rVV10): the four-branch lift of the Pauli fields and
-/// kinetic densities (`models::noncollinear_xc::evaluate_meta_on`) with the crystal's
-/// spectral gradients and divergence, the partial core in the charge and its kinetic density in
-/// `tau_0`: so the charge and `tau_0` potentials are `dE / d core` and `dE / d core_tau` themselves.
-fn meta_exchange_correlation(
-    c: &Crystal,
-    fft: solver::GridFftRef<'_>,
-    fields: &[f64],
-    tau: &[f64],
-) -> Result<super::fields::Terms> {
-    let n = c.grid.index.points();
-    let mut pauli = c.context.copy_slice(fields)?;
-    let mut kinetic = c.context.copy_slice(tau)?;
-    for k in 0..n {
-        pauli.as_mut_slice()[k] += c.core.as_slice()[k];
-        kinetic.as_mut_slice()[k] += c.core_tau.as_ref().map_or(0., |t| t.as_slice()[k]);
-    }
-    let lifted = mandacaru_models::noncollinear_xc::evaluate_meta_on(
-        &c.context,
-        &c.grid,
-        &mut solver::Spectral::new(c, fft)?,
-        (pauli.as_slice(), kinetic.as_slice(), None),
-        &c.functional,
-        (c.relativistic, true),
-    )?;
-    Ok(super::fields::Terms {
-        energy: lifted.energy,
-        potential: lifted.potentials,
-        kinetic_potential: Some(lifted.kinetic),
-        gradients: Some(lifted.gradients),
-        flux: Some(lifted.flux),
         nonlocal_source: lifted.nonlocal_source,
     })
 }

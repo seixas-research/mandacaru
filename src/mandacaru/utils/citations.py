@@ -23,6 +23,7 @@ to the table, teaching a new option to cite it is an edit here.
 from __future__ import annotations
 
 from .. import _native
+from ..models.radial import DEFAULT_NAO_SIZE
 from .bibliography import REFERENCES
 
 
@@ -225,7 +226,7 @@ def _basis_keys(name, options) -> list:
     elif upper[:1].isdigit() and "G" in upper:
         # A Pople name: 6-31G(d), 6-311+G(2df,2p), 3-21G, ...
         keys += ["Slater1930", "Hehre1969", "Hehre1972"]
-    if upper in ("NAO", "NAO-AE") and options.get("size") not in (None, "SZ"):
+    if upper in ("NAO", "NAO-AE") and options.get("size", DEFAULT_NAO_SIZE) != "SZ":
         keys.append("Artacho1999")
     return keys
 
@@ -266,9 +267,7 @@ def provenance_keys(datasets) -> list:
 
 def _pseudo_keys(family, options) -> list:
     """References for a pseudopotential family and the options that built it."""
-    keys = list(_FAMILY_KEYS.get(family, ()))
-    if options.get("size") not in (None, "SZ"):
-        keys.append("Artacho1999")
+    keys = list(_FAMILY_KEYS.get(family, ())) + ["Artacho1999"] * (options.get("size", DEFAULT_NAO_SIZE) != "SZ")
     # A confined first zeta is the Sankey/Junquera construction, whatever the
     # dataset it is applied to; an unconfined one is the free-atom orbital.
     if options.get("energy_shift"):

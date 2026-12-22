@@ -8,7 +8,7 @@ use super::{
 };
 use mandacaru_math::gemm::real_product;
 use mandacaru_math::linalg::{eigen, real_eigen};
-use mandacaru_math::storage::{Precision, Sample};
+use mandacaru_math::storage::Precision;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Reservation, Result};
 use mandacaru_models::spin::SpinRep;
@@ -18,18 +18,9 @@ use std::sync::{Arc, Mutex};
 
 /// A complex matrix of the calculation's scalar.
 type Matrix<R = f64> = DMatrix<Complex<R>>;
-/// `m` as float64 numbers: the PAW pair factors an augmented Coulomb operator carries are float64
-/// tables (an outside interface), so a calculation in another scalar crosses to them here.
-fn widened<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<f64> {
-    m.map(Sample::widen)
-}
-/// [`widened`] of a complex matrix.
+/// A complex matrix as float64 numbers.
 fn widened_complex<R: MolecularReal>(m: &Matrix<R>) -> Matrix<f64> {
     m.map(|v| C64::new(v.re.widen(), v.im.widen()))
-}
-/// The inverse of [`widened`], from the float64 factors back to the calculation's scalar.
-fn narrowed<R: MolecularReal>(m: &DMatrix<f64>) -> DMatrix<R> {
-    m.map(R::narrow)
 }
 /// The inverse of [`widened_complex`].
 fn narrowed_complex<R: MolecularReal>(m: &Matrix<f64>) -> Matrix<R> {
@@ -124,7 +115,7 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// The point group the density was projected onto (`ScfOptions::symmetrize`); `None` when the
     /// SCF did not project. The one record of the group, which the run log reports.
     pub projection: Option<ProjectionGroup>,
-    pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference>>,
+    pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference<R>>>,
     _memory: Reservation,
 }
 pub(super) fn density<R: MolecularReal>(c: &Matrix<R>, n: usize) -> Matrix<R> {
@@ -305,10 +296,9 @@ pub(crate) fn add_correction<R: MolecularReal>(
     d: &DMatrix<R>,
     correction: &mandacaru_paw::pair_leaves::PairCorrection,
 ) {
-    let (mut wide_j, mut wide_k, wide_d) = (widened(j), widened(k), widened(d));
-    correction.add_real_jk(&wide_d, &mut wide_j, &mut wide_k);
-    *j = narrowed(&wide_j);
-    *k = narrowed(&wide_k);
+    // The leaves are lifted into the scalar of the calculation (rounded once from their float64
+    // storage) and every trace, projection and product is formed in it.
+    correction.add_real_jk_in(d, j, k);
 }
 /// The two-electron operator a Fock matrix is built from: the Coulomb and exchange matrices of
 /// a density. The whole factors of one process ([`Eri`](super::integrals::Eri)) and one rank's
@@ -911,10 +901,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
 }
 mod checkpoint;
 mod driver;
-mod seam;
+mod convert;
 mod stability;
 mod symmetrize;
-mod widen;
 use stability::{
     follow_instabilities, lowest_mode, second_order_descent, HESSIAN_TOLERANCE, SETTLE_ITERATIONS,
     SETTLE_SHIFT,

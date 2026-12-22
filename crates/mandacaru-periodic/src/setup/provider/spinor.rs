@@ -165,10 +165,11 @@ where
             let peak = theirs.iter().map(size).fold(0f64, f64::max);
             let gap = (&ours - theirs).iter().map(size).fold(0f64, f64::max);
             // The floor below which a block is numerically zero in `R`: [`BLOCK_ZERO`], or what the
-            // cancellation of the products `c^+ B c` leaves at 16 epsilons of `R` of their size.
+            // cancellation of the products `c^+ B c` leaves at 64 epsilons of `R` of their size (the two
+            // matrices are formed by different routes: each product and sum rounds in `R`).
             let size_b = so.operator.operator().iter().map(size).fold(0f64, f64::max);
             let size_c = c.iter().map(size).fold(0f64, f64::max);
-            let floor = BLOCK_ZERO.max(16.0 * R::EPS.report() * size_b * size_c * size_c);
+            let floor = BLOCK_ZERO.max(64.0 * R::EPS.report() * size_b * size_c * size_c);
             if gap > worst.0 {
                 worst = (gap, peak, floor);
             }

@@ -470,36 +470,49 @@ fn relaxed_ion_piezoelectric_of_the_polar_lih_chain_refuses_its_soft_rotational_
 /// difference is the noise of the float32 polarization over the step).
 #[test]
 fn float32_crystal_born_charges_run_and_are_compared_with_float64() {
+    // The chain's point group reduces the displacements to its symmetry orbits (the test must fit
+    // its 30 s limit: 37 s measured with all six displacements at each precision).
     let cell = berry_support::h2_chain("lda-sr", "lda");
     let base = berry_support::solve(&cell);
-    let mut f32_recipe = base.setup.recipe.clone().unwrap();
-    f32_recipe.precision = "float32".into();
-    let f32_setup = create_setup(&base.ctx, f32_recipe, base.setup.datasets.clone()).unwrap();
-    let f32_crystal = f32_setup.build(&base.ctx).unwrap();
-    let f32_state = f32_crystal
-        .solve(&Options {
-            width: cell.width,
-            ..Options::default()
-        })
-        .unwrap();
-    let born = |sampler: &Sampler, perturber: &dyn Perturber| {
-        born_effective_charges_with(
-            &base.ctx,
-            sampler,
-            perturber,
-            [3, 2, 2],
-            0.02,
-            false,
-            false,
-            true,
-        )
-        .unwrap()
+    let setup_in = |precision: &str| {
+        let mut recipe = base.setup.recipe.clone().unwrap();
+        recipe.precision = precision.into();
+        recipe.symmetry = true;
+        recipe.mesh = Some(([1, 1, 1], true));
+        recipe.kpoints_frac.clear();
+        recipe.weights.clear();
+        let setup = create_setup(&base.ctx, recipe, base.setup.datasets.clone()).unwrap();
+        assert!(setup.symmetry.as_ref().is_some_and(|s| s.len() > 1));
+        setup
     };
+    let options = Options {
+        width: cell.width,
+        ..Options::default()
+    };
+    let f64_setup = setup_in("float64");
+    let f64_crystal = f64_setup.build(&base.ctx).unwrap();
+    let f64_state = f64_crystal.solve(&options).unwrap();
+    let f32_setup = setup_in("float32");
+    let f32_crystal = f32_setup.build_in::<f32>(&base.ctx).unwrap();
+    let f32_state = f32_crystal.solve(&options).unwrap();
+    fn born<R: mandacaru_periodic::solver::Solvable>(
+        ctx: &mandacaru_math::Context,
+        sampler: &Sampler<R>,
+        perturber: &dyn Perturber,
+    ) -> mandacaru_periodic::berry::perturbation::BornCharges
+    where
+        num_complex::Complex<R>: mandacaru_math::archive::Scalar,
+    {
+        born_effective_charges_with(ctx, sampler, perturber, [2, 2, 2], 0.02, false, false, true)
+            .unwrap()
+    }
     let wide = born(
-        &Sampler::new(&base.crystal, &base.state, &base.setup).unwrap(),
-        &SetupPerturber { setup: &base.setup },
+        &base.ctx,
+        &Sampler::new(&f64_crystal, &f64_state, &f64_setup).unwrap(),
+        &SetupPerturber { setup: &f64_setup },
     );
     let narrow = born(
+        &base.ctx,
         &Sampler::new(&f32_crystal, &f32_state, &f32_setup).unwrap(),
         &SetupPerturber { setup: &f32_setup },
     );

@@ -137,8 +137,16 @@ pub fn state_energy(c: &Crystal, densities: &[StoredMatrix]) -> Result<f64> {
         return Err(invalid("one density matrix per spin and k-point"));
     }
     let (rho, q) = solver::density(c, densities)?;
-    let mut fft = solver::GridFft::for_crystal(c)?;
-    let mut terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
+    let mut fft = mandacaru_math::fft::Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut terms = solver::energy_in(
+        c,
+        mandacaru_communications::Ranks::whole(),
+        &mut fft,
+        densities,
+        rho.as_slice(),
+        q.as_slice(),
+        None,
+    )?;
     terms.add(EnergySlot::Hubbard, hubbard_energy(c, densities)?);
     let (sphere_hartree, sphere_xc) = sphere_energies(c, densities)?;
     terms.add(EnergySlot::Hartree, sphere_hartree);
@@ -184,8 +192,16 @@ pub fn hybrid_state_energy(
         return Err(invalid("one density matrix per spin and k-point"));
     }
     let (rho, q) = solver::density(c, densities)?;
-    let mut fft = solver::GridFft::for_crystal(c)?;
-    let mut terms = solver::energy(c, &mut fft, densities, rho.as_slice(), q.as_slice(), None)?;
+    let mut fft = mandacaru_math::fft::Fft3::new(&c.context, c.grid.index.shape())?;
+    let mut terms = solver::energy_in(
+        c,
+        mandacaru_communications::Ranks::whole(),
+        &mut fft,
+        densities,
+        rho.as_slice(),
+        q.as_slice(),
+        None,
+    )?;
     // The SCF's own sum: the exact exchange in the exchange-correlation slot.
     terms.add(EnergySlot::Xc, c.hybrid_exchange(densities, exxdiv)?.energy);
     terms.add(EnergySlot::Hubbard, hubbard_energy(c, densities)?);
@@ -266,7 +282,7 @@ fn add_sphere<R: PeriodicReal>(
     if operators.is_empty() {
         let channels = if c.spinor { 1 } else { c.spins };
         *operators = (0..channels)
-            .map(|s| crate::sphere_hartree::lifted(c.spinor, own(s)))
+            .map(|s| crate::sphere_hartree::lifted(c.spinor, c.p, own(s)))
             .collect();
         return;
     }
@@ -316,7 +332,7 @@ where
             operators = (0..channels)
                 .map(|s| {
                     let own = &sphere.operators[s.min(sphere.operators.len() - 1)];
-                    vec![crate::sphere_hartree::lifted(c.spinor, own); nk]
+                    vec![crate::sphere_hartree::lifted(c.spinor, c.p, own); nk]
                 })
                 .collect();
         } else {
@@ -450,10 +466,7 @@ where
         *to = ordered_sum((0..c.spins).map(|s| rho.as_slice()[s * n + k]));
     }
     let mut weights = solver::reciprocal_in(c, &mut fft, total.as_slice())?;
-    let volume = R::constant(n as f64 * c.grid.index.dv());
-    for (w, kernel) in weights.as_mut_slice().iter_mut().zip(c.kernel.as_slice()) {
-        *w = w.conj() * (*kernel / volume);
-    }
+    solver::fields::weigh_by_coulomb(c, weights.as_mut_slice())?;
     Ok(OutputFields {
         local: potential.local,
         moments: potential.moments,

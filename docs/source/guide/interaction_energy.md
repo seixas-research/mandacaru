@@ -16,12 +16,12 @@ it costs electronvolts, and the "interaction energy" then measures the grid and
 not the chemistry. The same reasoning is why a force calculation freezes its grid
 ([Forces](forces_relaxation.md)).
 
-A helper that builds the grid once and evaluates the complex and each fragment on
-it, and the counterpoise correction for the basis-set superposition error (ghost
-atoms carrying basis functions but no nucleus, pseudopotential or electrons), are
-not yet available; see [not yet available](#not-yet-available).
+A helper that builds the grid once and evaluates the complex and each fragment on it is
+not yet available; see [not yet available](#not-yet-available). The counterpoise correction for
+the basis-set superposition error (ghost atoms carrying basis functions but no nucleus or
+electrons) exists for the all-electron `NAO-AE` basis only ([ghost atoms](nao_ae.md)).
 
-Until they are, two choices keep a hand-made difference honest:
+Until the helper exists, two choices keep a hand-made difference honest:
 
 - use a PAW-LCAO basis, whose valence orbitals are resolved on the grid (an
   all-electron core is not), with a mean-field method as a cheap check before any

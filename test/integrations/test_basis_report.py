@@ -115,10 +115,17 @@ class TestThePawOrbitalRows:
         engine, rows = _orbital_table("Ca", size="DZP", energy_shift=0.1)
         # The engine's p shell is built from the 4s (the valence leaves l = 1 empty) ...
         assert engine["polarization"]["Ca"].l == 1 and engine["polarization"]["Ca"].base_l == 0
-        # ... so the count is on the 4s row and nowhere else, the 3d row included.
+        # ... so the count is on the 4s row and nowhere else, the 3d row included: the Gaussian
+        # zeta and, by default for an s-only valence of moderate radius, the orbital zeta (was 1
+        # before the per-element default of 2026-12-21).
         count = {(row[1], row[2]): row[4] for row in rows}
-        assert count == {(3, 0): 0, (4, 0): 1, (3, 1): 0, (3, 2): 0}
+        assert count == {(3, 0): 0, (4, 0): 2, (3, 1): 0, (3, 2): 0}
         assert all(row[6] != "unconfined" for row in rows)
+
+    def test_the_default_keeps_the_gaussian_alone_for_a_diffuse_s_orbital(self):
+        # Potassium's confined 4s (13.05 Bohr) is past the radius where the orbital zeta helps.
+        _engine, rows = _orbital_table("K", size="DZP", energy_shift=0.1)
+        assert {(row[1], row[2]): row[4] for row in rows}[(4, 0)] == 1
 
     def test_an_unconfined_row_appears_only_when_asked_for(self):
         _engine, rows = _orbital_table("H", size="DZP", energy_shift=None)
@@ -131,6 +138,12 @@ class TestThePawOrbitalRows:
                                        polarization_method=method)
         count = {(row[1], row[2]): row[4] for row in rows}
         assert count == {(2, 0): 0, (2, 1): 1}
+
+    def test_the_superset_polarization_adds_one_orbital_zeta_to_the_gaussian(self):
+        _engine, rows = _orbital_table("O", size="DZP", energy_shift=0.1,
+                                       polarization_method="gaussian_and_orbital")
+        count = {(row[1], row[2]): row[4] for row in rows}
+        assert count == {(2, 0): 0, (2, 1): 2}
 
 
 class TestTheDatasetFunctional:

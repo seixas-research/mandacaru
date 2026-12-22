@@ -6,6 +6,7 @@
 //! UHF, spinor Kohn-Sham, and spinor Hartree-Fock methods (covering LDA, GGA, meta-GGA, hybrids,
 //! and SOC).
 
+use crate::real::MolecularReal;
 use crate::{invalid, multipoles, MeanField, MolecularIntegrals, ScfOptions};
 use mandacaru_math::Result;
 use nalgebra::DMatrix;
@@ -160,8 +161,8 @@ fn eval_dipole_at_field(
 /// Applies a static 3D external electric field `field` (Hartree/Bohr) to `integrals`
 /// by perturbing `integrals.one` (`H_core += E . (r - origin)`) and `integrals.nuclear`
 /// (`E_nuc -= sum_I Z_I E . (R_I - origin)`).
-pub fn apply_electric_field(
-    integrals: &mut MolecularIntegrals<f64>,
+pub fn apply_electric_field<R: MolecularReal>(
+    integrals: &mut MolecularIntegrals<R>,
     field: [f64; 3],
     origin: [f64; 3],
 ) -> Result<()> {
@@ -171,12 +172,13 @@ pub fn apply_electric_field(
     let pos_mats = multipoles::one_center_positions(integrals, origin)?
         .ok_or_else(|| invalid("molecular basis lacks dipole position integrals"))?;
     let m = integrals.m();
+    let field_in = field.map(R::constant);
     let dst = integrals.one.as_mut_slice();
     for a in 0..m {
         for b in 0..m {
-            let mut shift = 0.0;
+            let mut shift = R::ZERO;
             for axis in 0..3 {
-                shift += field[axis] * pos_mats[axis][(a, b)];
+                shift += field_in[axis] * pos_mats[axis][(a, b)];
             }
             dst[a * m + b] += shift;
         }
@@ -195,7 +197,7 @@ pub fn apply_electric_field(
             + field[2] * (pos[2] - origin[2]);
         e_nuc_shift -= z * dot;
     }
-    integrals.nuclear += e_nuc_shift;
+    integrals.nuclear += R::constant(e_nuc_shift);
     Ok(())
 }
 

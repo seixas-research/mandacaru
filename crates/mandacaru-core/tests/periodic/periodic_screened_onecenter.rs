@@ -120,7 +120,9 @@ fn the_oxygen_terms_of_the_record_are_one_physical_object_in_both_projector_base
             "O pbe-sr {name}: |Delta W^SR| {overlaps:.10} (weights {weights:.10}), constant {:.10}",
             atom.constant
         );
-        assert!(overlaps > 1., "{name}: an empty tensor");
+        // Non-empty, not a size: the norm depends on the projector radii of the file (the
+        // 2026-12-21 pbe-sr O, p radius 1.25, gives 0.80 in the dual basis).
+        assert!(overlaps > 1e-2, "{name}: an empty tensor");
         assert!(
             (overlaps - weights).abs() < 1e-9 * weights,
             "{name}: {overlaps} against {weights}"

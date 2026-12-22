@@ -671,24 +671,30 @@ impl DoubleGroup {
 
     /// Classify an arbitrary representation (`mats[g]` for every unitary element `g in 0..unitary.len()`)
     /// into `(irrep_index, multiplicity)` pairs.
-    pub fn classify_representation(&self, mats: &[DMatrix<C64>]) -> Result<Vec<(usize, f64)>> {
+    pub fn classify_representation<R: crate::real::PeriodicReal>(
+        &self,
+        mats: &[DMatrix<num_complex::Complex<R>>],
+    ) -> Result<Vec<(usize, f64)>> {
         if mats.len() != self.unitary.len() {
             return Err(invalid(
                 "representation matrices must match double group unitary elements",
             ));
         }
-        let traces: Vec<C64> = mats.iter().map(DMatrix::trace).collect();
-        let inv_n = 1. / self.unitary.len() as f64;
+        let traces: Vec<num_complex::Complex<R>> = mats.iter().map(DMatrix::trace).collect();
+        let inv_n = R::ONE / R::constant(self.unitary.len() as f64);
         let mut out = Vec::new();
         for irrep in &self.irreps {
             let mult = traces
                 .iter()
                 .zip(&irrep.characters)
-                .map(|(t, c)| (c.conj() * t).re)
-                .sum::<f64>()
+                .map(|(t, c)| {
+                    let table = num_complex::Complex::new(R::constant(c.re), R::constant(c.im));
+                    (table.conj() * *t).re
+                })
+                .sum::<R>()
                 * inv_n;
-            if mult > 1e-4 {
-                out.push((irrep.index, mult));
+            if mult > R::constant(1e-4) {
+                out.push((irrep.index, mult.report()));
             }
         }
         Ok(out)
